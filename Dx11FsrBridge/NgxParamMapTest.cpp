@@ -783,7 +783,7 @@ void test_quality_from_ranges()
     CHECK(range_upper_tolerance(127)  == 1);
     CHECK(range_upper_tolerance(1280) == 20);
     CHECK(range_upper_tolerance(2560) == 40);
-    // ★ 明确钉住"不是 2 像素"：OPEN-ISSUES §4 原文写「1/64（约 2 像素）」，
+    // ★ 明确钉住"不是 2 像素"：需求原文写「1/64（约 2 像素）」，
     //   而公式在 1280 上是 20 像素。以公式为准，此断言防止后人按文字改成常量 2。
     CHECK(range_upper_tolerance(1280) != 2);
 

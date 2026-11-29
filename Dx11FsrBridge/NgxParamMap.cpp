@@ -146,8 +146,9 @@ bool reactive_size_ok(std::uint32_t pool_w, std::uint32_t pool_h,
 // ---------------------------------------------------------------------------
 // f) 按 NGX 报告的合法 render 尺寸区间选档（2026-11-13 新增）
 // ---------------------------------------------------------------------------
-// 本段**没有**「重构前原文」可抄：它是新判据，不是搬运。依据是 OPEN-ISSUES §4 的
-// 「推进需要」，以及 third_party/ngx/nvsdk_ngx_helpers.h:65 的 NGX_DLSS_GET_OPTIMAL_SETTINGS
+// 本段**没有**「重构前原文」可抄：它是新判据，不是搬运。依据是「档位能接受的 render
+// 尺寸区间由驱动/实现决定、不是比例」这条事实，以及
+// third_party/ngx/nvsdk_ngx_helpers.h:65 的 NGX_DLSS_GET_OPTIMAL_SETTINGS
 // （查询侧在 NgxBackend.cpp 里照那个实现重写）。
 // ⇒ 本段的行为由 NgxParamMapTest.cpp 第 [10] 节的契约断言钉住，而不是 oracle 对照。
 const char *perf_quality_name(int index)

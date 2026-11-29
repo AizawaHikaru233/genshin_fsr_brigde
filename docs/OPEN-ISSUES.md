@@ -141,361 +141,6 @@ DLL 大小 660,480 B 未变。
 
 ---
 
-## 4. DLSS 选档的**实机验收**尚未完成（机制已实现）
-
-**现状**
-
-- 选档判据已改为向 NGX 查询合法 render 尺寸区间：`Dx11FsrBridge/NgxBackend.cpp` 的
-  `query_dlss_optimal_range()`（照 `NGX_DLSS_GET_OPTIMAL_SETTINGS` 的逻辑重写）、
-  `refresh_optimal_ranges()`（六档各查一次，按 display 尺寸缓存）、
-  `resolve_create_quality()`（挑区间包含当前 render 尺寸的那一档；都不包含或查询失败则
-  回退 `quality_from_ratio()` + `perf_quality_for_create()`）。纯计算部分在
-  `Dx11FsrBridge/NgxParamMap.h` 的 `render_range_contains()` / `pick_quality_from_ranges()`。
-- 三个调用点同源：`create_feature` 写 `PerfQualityValue`、`diag_check_create_params` 的回读期望值、
-  以及 `make_feature_input_key_from` 的 `perf_quality` 字段 —— 都调 `resolve_create_quality()`。
-- 已在本机做过全档位实机核对（见下方「实机验证」）：9 个非默认渲染精度全部
-  `create_feature ok=1`。但**仍只覆盖一台机器、一个 DLSS 版本、一种显示分辨率**；
-  `NgxParamMapTest` 能证明选档器的行为（区间包含、容差、重叠、回退），
-  仍证明不了「真实驱动返回的区间在本机之外的显卡 / DLSS 版本上也成立」。
-
-**影响**
-
-- 若驱动返回的区间与假设不符，可能出现三种情况，日志里都能区分：
-  ① `pq_select mode=ratio reason=query_unavailable` ⇒ 查询本身不可用（可能是
-  `shared_singleton`，即 provider 返回了同一个参数对象），选档退回旧比例表 ⇒ 0.8~0.999 仍会
-  走 `perf_quality_for_create` 兜底；
-  ② `pq_select mode=ratio reason=no_interval ranges_ok=6` ⇒ 区间查到了但都不包含当前尺寸
-  ⇒ 也退回旧比例表；③ `pq_select mode=interval` ⇒ 查询路径生效。
-
-**推进需要**
-
-- 实机验收（需有游戏 + N 卡环境）：渲染精度依次取 0.999 / 0.9 / 0.8 / 0.7，每一个都确认
-  `create_feature ok=1`，并逐条对账：`pq_range` 六行给出的区间 → `pq_select mode=interval picked=N`
-  → `pq=N` → `create_feature ok=1`。
-- 反向对照：把 `NgxProvider` 切到 `external`（OptiScaler），确认若对方返回单例参数对象，
-  日志出现 `pq_query_params ok=0 reason=shared_singleton` 且选档退回比例表 —— 即
-  「宁可不查，也不污染共享对象」这条防线确实生效。
-- 记录至少一台机器、一个 DLSS 版本的 `pq_range` 六行原文：这是判断「区间是不是比例」的
-  唯一一手数据，也是本机制日后回归的基线。
-
-**注意**
-
-- 只改「选哪个档」，不改 create flags、不碰资源与实例生命周期。
-- 三个调用点必须走同一条选档链，否则 `set_mismatch` 会误报。
-- 判据：渲染精度 0.8~0.999 时 `create_feature ok=1`，且日志里的 `pq=` 与区间查询结果一致；
-  对照 0.999 旧行为是 `ok=0 rc=0xBAD00010`。
-- 容差按 `upper/64` 计算（与原文「约 2 像素」不符，见 `range_upper_tolerance` 的注释）；
-  `pq_range` 行会打出实际容差，实机可据此校核。
-- **NGX 的 optimal settings 与 `CreateFeature` 的校验可能不是同一套规则**（推断，未验证）。
-  `NGX_DLSS_GET_OPTIMAL_SETTINGS` 返回的是「该档能接受哪些 render 尺寸」，而 `CreateFeature`
-  另有自己的 `PerfQualityValue` × 分辨率校验；两者是否逐条一致，本轮**没有**一手证据。
-  - 已守住的一个方向：区间选出的档**仍要过一遍** `perf_quality_for_create`（UltraQuality → MaxQuality），
-    所以即使驱动报「UltraQuality 区间包含你」，也不会把 UltraQuality 送进 NGX。
-  - **反向风险仍在**：若区间查询比 `CreateFeature` 宽松，就可能选到更激进的档；
-    `perf_quality_for_create` **拦不住**这种情况（它只拦 UltraQuality 一个值）。
-    推断的后果与今天同形：`create_feature ok=0 rc=0xBAD00010`（`create_feature` 参数性失败的重试路径会兜住一部分，见文末「已解决」的《`create_feature` 参数性失败按输入 key 重试》）。
-  - 缓解：选档规则是「**最贴近 optimal** 的那一档」（`pick_quality_from_ranges` 按 optimal 尺寸
-    与实际 render 尺寸的距离取最近），**不是**「最接近区间上限的那档」⇒ 结果倾向保守而不是激进。
-  - 目前唯一能证实或证伪它的手段仍是**实机**：看 `pq_select mode=interval picked=N` 之后是否
-    `create_feature ok=1`（见上文「推进需要」）。
-
-**相关代码**
-
-- `Dx11FsrBridge/NgxBackend.cpp`：`query_dlss_optimal_range` / `refresh_optimal_ranges` /
-  `resolve_create_quality` / `ensure_query_params` / `release_query_params`；
-  `Dx11FsrBridge/NgxParamMap.h`：`render_range_contains` / `pick_quality_from_ranges`；
-  `Dx11FsrBridge/NgxParamMapTest.cpp` 第 [10] 节；`Dx11FsrBridge/third_party/ngx/nvsdk_ngx_defs.h`
-
-**实机验证（2026-11-13 21:51，N 卡 + 驱动自带 NGX）**
-
-只跑了一次有效会话（渲染精度 0.999），一次创建成功。日志原文：
-
-```
-pq_range pq=0 name=MaxPerf          dw=3840 dh=2160 opt=1920x1080 min=1920x1080 max=3840x2160 tol=60x33
-pq_range pq=1 name=Balanced         dw=3840 dh=2160 opt=2227x1253 min=1920x1080 max=3840x2160 tol=60x33
-pq_range pq=2 name=MaxQuality       dw=3840 dh=2160 opt=2560x1440 min=1920x1080 max=3840x2160 tol=60x33
-pq_range pq=3 name=UltraPerformance dw=3840 dh=2160 opt=1280x720  min=1280x720  max=1280x720  tol=20x11
-pq_range pq=5 name=DLAA             dw=3840 dh=2160 opt=3840x2160 min=3802x2138 max=3840x2160 tol=60x33
-
-pq_select mode=interval picked=5 picked_name=DLAA pq=5 pq_name=DLAA r=3836x2156 d=3840x2160 tol=60x33 ranges_ok=5
-create_feature ok=1 preset=0 rc=0x1
-```
-
-核实到的事实：
-
-- 查询路径生效：`mode=interval`，无 `mode=ratio` / `query_unavailable` / `shared_singleton`
-  ⇒ 独立参数对象可用，「宁可不查也不污染 `g_params`」这条防线未被触发。
-- **0.999 精度（ratio 1.001）由区间查询选中 `DLAA` 并 `ok=1`**，而不是靠
-  `perf_quality_for_create` 把 UltraQuality 硬改成 MaxQuality ⇒ 治本路径在本例有效。
-  对照旧行为：同一精度在 `b632cc5` 之前的失败**据该提交的说明**是 `ok=0 rc=0xBAD00010`，
-  但本次会话日志里没有该精度的失败记录可供复现（`b632cc5` 的提交说明记载它来自
-  另一份未随仓库分发的环境日志）。
-- **`ranges_ok=5` 而非 6**：本机驱动没有返回 `pq=4`（UltraQuality）的区间行，
-  即该档查询无结果。`pick_quality_from_ranges` 只在已查到的档里挑，不影响正确性，
-  但说明「六档全查到」不是普遍情况，回退路径要能容忍部分档缺失。
-- **容差是分档的，不是统一值**：`pq=0/1/2/5` 是 `60x33`（`3840/64`、`2160/64`），
-  而 `pq=3` 是 `20x11`（它的上限只有 1280x720）。与 `range_upper_tolerance(upper)=upper/64`
-  的实现一致，也再次说明原文「约 2 像素」不成立。
-
-**全档位实机核对（本机 3840x2160 + 驱动自带 NGX，两次会话）**
-
-9 个非默认渲染精度全部走过，`create_feature ok=1` 9/9，零失败。
-其中 0.2~0.9 在 2026-11-13 23:12–23:21 两次会话内测得；0.999 来自同日 21:51 的
-另一次会话（该会话只有这一个精度）。
-
-| 精度 | render | ratio | mode | 选中 | 结果 | 会话 |
-|---|---|---|---|---|---|---|
-| 0.2 | 768x432 | 5.00 | `ratio` | UltraPerformance | `ok=1` | 23:13 |
-| 0.3 | 1152x648 | 3.33 | `ratio` | UltraPerformance | `ok=1` | 23:13 |
-| 0.4 | 1536x864 | 2.50 | `ratio` | UltraPerformance | `ok=1` | 23:13 |
-| 0.5 | 1920x1080 | 2.00 | `interval` | MaxPerf | `ok=1` | 23:20 |
-| 0.6 | 2304x1296 | 1.67 | `interval` | Balanced | `ok=1` | 23:20 |
-| 0.7 | 2688x1512 | 1.43 | `interval` | MaxQuality | `ok=1` | 23:20 |
-| 0.8 | 3072x1728 | 1.25 | `interval` | MaxQuality | `ok=1` | 23:21 |
-| 0.9 | 3456x1944 | 1.11 | `interval` | MaxQuality | `ok=1` | 23:21 |
-| 0.999 | 3836x2156 | 1.001 | `interval` | DLAA | `ok=1` | 21:51 |
-
-- **分界线在 ratio 2.0**：`≤ 2.0` 走 `interval`（render 落在某档区间内），
-  `> 2.0` 走 `ratio` 回退（`reason=no_interval`）。
-  回退路径已实测可用，不是纸上设计。
-  注：`> 2.0` 的两个具体成因不同 —— 0.2/0.3 低于所有档位的 `min`；
-  0.4（1536x864）则是**高于** `pq=3` 的 `max+tol`（1300x731）、
-  又低于其余档位的 `min`（1920x1080），同样落空。
-- **0.2 / 0.3 的档位归属（2026-11-13 改）**：两者 `ratio > 3.0`，原本落
-  `quality_from_ratio` 的 `else` ⇒ DLAA（不放大）。改成 UltraPerformance 的理由是
-  **语义一致**：3.3x / 5.0x 属于极端降采样，对应最高档的 UltraPerformance，
-  而 DLAA 是「不放大」的档位。这是一次判据对齐，**不是画质改善**。
-  实测这两个精度声明 UltraPerformance 后 `create_feature` 均 `ok=1`；
-  与改前声明 DLAA 相比画面观感差异很小，未做 A/B 量化对比 ⇒ **画质优劣未验证**。
-  `ratio ≤ 1.0`（原分辨率 / 超采样）仍返回 DLAA，两个分支刻意分开。
-- ★ **一条被证伪的推断**：此前认为「实际倍率超出档位名义能力时 NGX 会拒绝」
-  （0.2 需 5x、0.3 需 3.3x，而 UltraPerformance 名义 3x）。实测两者均 `ok=1`
-  ⇒ NGX 未拒绝。证据只有这两个尺寸，不要据此断言 NGX 对所有尺寸都放宽。
-
-**未覆盖**（不得据此认为已充分验证）：
-
-- 全部数据来自**一台机器、一个 DLSS 版本、3840x2160 一种显示分辨率**。
-- 反向对照（`NgxProvider=external` 时对方返回单例 ⇒ `shared_singleton` 回退）**未做**。
-- §4「注意」里那条「区间可能比 CreateFeature 宽松」的反向风险，本轮反而得到**间接佐证**：
-  `UltraPerformance` 的区间是 `min=max=1280x720`（一个点），而 0.3/0.4 声明该档仍
-  `ok=1` ⇒ `CreateFeature` 的校验确实比 optimal settings 宽松。
-
----
-
-## 6. 焦点日志块只描述 FFX 直连路径，看不出后端与真正上屏的超分模型
-
-**现状**
-
-- `Dx11FsrBridge/Dx11FsrBridge.cpp:3397-3411` 的 `log_focus_block()` 固定输出三行
-  `GPU :` / `SDK :` / `FSR : FSRx.y.z [OK|FAILED]`，取路由摘要（`:594-596`，由
-  `record_adapter_info()` 写入）与 `ffx12::matched_version_name()`。
-  （注：本节所引行号是写下时的口径，代码演进后会漂移；需要精确位置时以 `git grep` 为准。）
-- 只有两个调用点，都在 FFX 直连派发上：`:13028`（首次 dispatch 成功）与 `:13305`
-  （首次失败，`sdk234_fail_count==1`）。`Ffx12Backend=ngx` 时不走该路径 ⇒ **整块不出现**，
-  只有 `ngx_core …` 的零散行（provider / featuredirs / init / create_feature）。
-- 桥能确定的事实只有四类：自身后端（`ffx12::backend()`）、自己派发的 FSR 版本
-  （`matched_version_name()`，含 4.x→3.x→2.x 降级）、NGX provider（`NgxBackend.cpp:1471`
-  的 `hit.kind` / `hit.path`，目前**只打日志、未持久化**）、NGX 特征目录
-  （`resolve_feature_dirs()` `:947-976`，`PathListInfo` 首项 = `g_feature_dir_storage.front()`）。
-- `nvngx_dlss.dll` 的模型版本目前没有任何一行：仓库不链 `version.lib`，全库也没有
-  `GetFileVersionInfo` / `VerQueryValue` / `VS_FIXEDFILEINFO`。
-
-**影响**
-
-- 「这局到底谁在超分」在日志里答不出来：FFX 模式写 `FSR`，但外接 OptiScaler 时最终上屏
-  实现可能不是桥；NGX 模式则完全没有摘要块，只能翻 5~6 行分散日志。
-- 装/换 `nvngx_dlss.dll` 后想确认「新的 DLSS 到底生效没有」，现在没有任何一手判据。
-
-**推进需要**
-
-P1（只报事实，可独立验收）
-
-- 焦点块加 `BACKEND :` 行（`native` / `ngx`；`Ffx12Backend=auto` 时带落位摘要
-  落位摘要 `auto=… vendor=…`），现有 `SDK :` 行改名为 `FFX SDK :` 以区分后端。
-- NGX 侧新增焦点块，触发点必须用**一次性闸门**（`create_feature` 每次 key 变化都会重跑，
-  `:1884` 不能直接当触发点）：块内 `BACKEND : ngx` + `UPSCALER : NVIDIA DLSS <FileVersion> [OK]`。
-- `ngx::` 增加两个只读 getter：provider kind/path（把 `:1471` 的 `hit.*` 存全局，与现有
-  `active()` / `available()` 同级），以及 DLSS 运行时版本。
-- DLSS 版本取「传给 NGX 的首个特征目录里 `nvngx_dlss.dll` 的 FileVersion」：实测
-  `payload\NVIDIA\DLSS\nvngx_dlss.dll` 的 FileVersion 为 `310,9,16,0`，打印成 `DLSS 310.9.16`。
-  初始化路径上读一次缓存即可（非热路径）。
-- 读版本需要 `version.dll`：`GetFileVersionInfoSizeW` → `GetFileVersionInfoW` → `VerQueryValueW`。
-  新增 import 还是 `GetModuleHandleW` + `GetProcAddress`（不加 import）在 `CMakeLists.txt`
-  里写明选择；两种都只能读**文件**版本，不代表已加载模块在内存里的版本。
-- provider 为 `external`（OptiScaler 之类别家实现）时打
-  `UPSCALER : <模块文件名> 外部 NGX 实现（实际模型由该实现决定）`——不猜模型名。
-- 该块用 `log_focus_line()`（`cat::core` INFO），不要用 `log_ngx_error()`：
-  `NgxLogLevel=0` 会把后者一起关掉，摘要不该受单后端日志等级影响。
-
-P2（可选，只报配置意图，与 P1 的测量行分开）
-
-- 已有现成读取器 `unsafe_dx11_on12_backend_selected()` `:9318-9357`：读
-  `<exe 目录>\OptiScaler.ini` 的 `[Upscalers] Dx11Upscaler`（带 250 ms 限流缓存）。
-  把「读值」抽成独立函数，块内加
-  `COEXIST : OptiScaler Dx11Upscaler=<值> source=optiscaler_ini(未核实)`。
-- 该行只能说明 OptiScaler 被**配置**成什么，不能说明它这局真的用了；不得与 P1 的测量行
-  混排（AGENTS.md §五.1：判据与动作分离，观测源必须是事实源头）。
-
-P3（可选）
-
-- 桥未接管时也打一次块（`state=SKIP` + 跳过原因），避免「日志里没有块 = 一切正常」的误读。
-
-**注意**
-
-- 所有取值一次性缓存，块走一次性闸门。禁止在每帧 / 每 draw 读 ini 或文件版本。
-- `matched_version_name()` 是**桥自己派发**的版本，不是游戏原本请求的版本
-  （另有 `selected_version_name()` `Ffx12Backend.cpp:3164`，两者别混用）。
-- 块排版沿用现状（分隔线上下各一个空行、`  KEY : ` 两空格 + 键 + 分隔符）；
-  行数变化若被文档或测试引用，需同步。
-- README 的验收判据里已有 `ngx_core provider resolved=… module=…` 行；新块引用同一事实时
-  复用该行的字段名，不要再造第二套口径。
-
-**相关代码**
-
-- `Dx11FsrBridge/Dx11FsrBridge.cpp:594-596`、`:3397-3411`、`:9318-9357`、`:13028`、`:13305`、
-  `record_adapter_info`、`resolve_backend_auto`（按函数名定位）
-- `Dx11FsrBridge/NgxBackend.cpp:947-976`、`:1104-1106`、`:1422-1472`、`:1884`；`Dx11FsrBridge/NgxBackend.h`
-- `Dx11FsrBridge/Ffx12Backend.cpp:2633-2721`、`:3164`、`:3169-3172`
-
-**评估结论（2026-11-14）**
-
-**一、事实核验：6 条断言与代码不符**
-
-逐条复核「现状」段，有 6 处描述与代码不符。**下列行号均指修复前的代码位置**
-（`f945231` 之前；修复后 `log_focus_block` 在 `:3413`，两个调用点在 `:13063` / `:13340`，
-`record_adapter_info` 在 `:15414`）：
-
-1. 「`Ffx12Backend=ngx` 时整块不出现」——**实际会出现**，且报的是未被使用的 AMD SDK 与
-   `FSR?`（详见下节，这是要修的真实缺陷）。`ffx12::dispatch()` 在 ngx 模式下同样返回 true
-   （`Ffx12Backend.cpp:2934-2956` 分流后走 `ngx::dispatch`），`Dx11FsrBridge.cpp:13028` 的成功分支
-   照常执行 ⇒ 块照常打印。
-2. 「全库没有 `GetFileVersionInfo`/`VerQueryValue`」——`FufuGraphicsPlugin/FufuGraphicsPlugin.cpp:252-269`
-   已有完整实现，`FufuGraphicsPlugin/CMakeLists.txt:41` 已链 `version`；只有 `Dx11FsrBridge` 没链。
-3. `resolve_feature_dirs()` 位置——实际在 `NgxBackend.cpp:1068-1098`；`:947-976` 是三个日志闸门。
-4. `NgxBackend.cpp:1471` 的 `hit.kind` / `hit.path`——该行是 `g_init_retry_after_us`；真正赋值在
-   `:1378-1379` / `:1415-1416` / `:1439-1440`，唯一消费点 `:1597-1598`。「只打日志、未持久化」
-   属实：`ProviderHit` 是 `ensure_init` 内的局部量（`:1551`）。
-5. `:1884` 不能当触发点——该行是 `build_create_flags` 里的 `cf.depth_inverted`；`create_feature`
-   定义在 `:2500`，调用点 `:4041`。
-6. 「DLSS 版本没有任何一行」——日志里已有
-   `[NGXSecureLoadFeature:1621] ... nvngx_dlss.dll version: 310.9.16`，由 `ngx_log_cb`
-   （`NgxBackend.cpp:984-998`）原样透传。但它受 `NgxLogLevel>0` 与回调内 200 条硬限流约束，
-   `NgxLogLevel=0` 时整条消失。
-
-**属实的断言（已核验）**
-
-- `log_focus_block` 的位置与三行内容（`Dx11FsrBridge.cpp:3397-3411`）、两个调用点（`:13028`、`:13305`）、
-  路由摘要（`RouteSnapshot` 快照）、`record_adapter_info`。
-- `unsafe_dx11_on12_backend_selected()`（`:9318-9357`）读的 ini 键 `[Upscalers] Dx11Upscaler`
-  与 250 ms 限流缓存。
-- `log_focus_line`（恒 `core` INFO）与 `log_ngx_error`（恒 Error、无计数闸门）的等级差异。
-- `matched_version_name()`（`Ffx12Backend.cpp:3169`）与 `selected_version_name()`（`:3164`）并存，
-  且前者只在 native 侧匹配成功时被赋值（`:2710`）——ngx 模式下它保持初值 `"?"`。
-- 实测 `nvngx_dlss.dll` 的 FileVersion = `310,9,16,0`，条目里的版本号准确。
-
-**二、真实问题比条目描述的更严重**
-
-不是「缺摘要」，是「有摘要，但内容是错的」。`backend=ngx` 的会话实测：
-
-```
-  GPU : NVIDIA GeForce RTX 4070 SUPER (vendor=0x10DE)
-  SDK : ...\payload\AMD\amd_fidelityfx_upscaler_dx12.dll
-  FSR : FSR?  [OK]
-```
-
-同一次会话里 `ngx_core provider resolved=nvidia_registry module=...\_nvngx.dll`——真正上屏的是
-DLSS，块里报的却是 AMD 的 FFX SDK 与 `FSR?`。读日志的人会据此认定「这局在跑 FSR」，方向正好相反。
-
-原因：`ffx12::dispatch()` 在 ngx 模式下同样返回 true（`Ffx12Backend.cpp:2934-2956` 分流后走
-`ngx::dispatch`），所以焦点块的触发条件成立；而块里取的 SDK 路径（由
-`record_adapter_info` 从 `g_config.ffx12_dll_path` 抄来）与 `matched_version_name()` 在 ngx 下
-从未被赋值 ⇒ 两行都是「默认值」而非「事实」。
-
-**三、已做的修复**
-
-四处改动均已落到工作区，构建与单测通过（证据见节末）：
-
-- 焦点块加 `BACKEND :` 行（`native` / `ngx`；`Ffx12Backend=auto` 时带落位摘要
-  的 `auto=… vendor=…`），排在 `GPU :` 之后。后端取 `ffx12::backend()` 的真值而非 ini 字面量
-  ——`Ffx12Backend=auto` 时 ini 里写的是 `auto`，实际落位由型号决定。
-- `SDK :` → `FFX SDK :`、`FSR :` → `FFX :`；ngx 模式下这两行明确标注 `(unused, backend=ngx)`，
-  不再把未使用的 AMD SDK 与 `FSR?` 当成「这局在用什么」。
-  注意 `BACKEND :` 行**无条件打印**、两个改名对 native 同样生效，故 native 下也从三行变四行。
-- `ngx_core init ok=1` 行追加 `dlss=<版本>`、`source=<来源>`、`provider=<kind>` 与 `entry=<路径>`：
-  `ProviderHit` 的 `kind` 提升为全局供该行读取；`source` 取 `loaded` / `file` / `none`，
-  用来区分「本进程已装载的模块」与「特征目录里的候选文件」—— 两条路可能给出同一版本号，只看数值无法区分。
-  DLSS 版本取**已加载模块**的 FileVersion（`GetModuleHandleW` +
-  `GetModuleFileNameW` + 版本 API），模块未加载时才退回特征目录里的文件。取不到打 `dlss=?`，
-  不省略字段，保持行格式稳定便于脚本比对。版本只在首次初始化成功时读一次（锁存），
-  不在每帧路径上。锁存条件是**取到非空**：原实现先置标志再读，首次读失败会把 `?` 永久锁存。
-  ⚠️ 该修复在**本会话内不可观测** —— 这段代码在 `g_inited = true` 之后，而 `ensure_init` 首行是
-  `if (g_inited) return g_available`，一旦成功就再不会走到这里；退避窗口只用于**失败**的 init。
-  真正会重读的只有 `shutdown_all()` 之后重建的情形。
-  `entry=<路径>` 是**真正被绑上 10 个 `NVSDK_NGX_D3D11_*` 导出的已装载模块**的完整路径，
-  与 `provider=<kind>`（从哪条路找来的）是两个不同事实：装 OptiScaler 时 `provider=` 常指向
-  DriverStore 那份 `_nvngx.dll`，而真正提供 `CreateFeature` 入口的是 `OptiScaler.dll`
-  —— 它劫持 `LoadLibraryW` 并返回自身 HMODULE。取不到打 `entry=(unknown)`。
-  该值只在导出绑定成功的唯一出口写一次，故恒等于最终采纳的那个模块（中途失败的候选不写）。
-- `Dx11FsrBridge/CMakeLists.txt` 链 `version` 库。用直接链接而非 `GetProcAddress`：
-  少一条运行期失败路径，且依赖在加载期就暴露，不必等第一次读版本时才发现
-  （与 `FufuGraphicsPlugin/CMakeLists.txt` 同写法）。
-  ⚠️ 风险面如实记录：`version.dll` **不是** KnownDLL（本机 Windows 10.0.26300 实测
-  KnownDLLs 共 38 项，其中无 VERSION），
-  这条 import 走标准 DLL 搜索顺序，**游戏 exe 目录优先于 System32**。
-  这与仓库既有的 `user32` / `d3d11` / `dxgi` 等 import 属同一类风险面，不是本改动新引入的类别。
-
-改后 `backend=ngx` 的会话里，焦点块输出四行：`GPU : …` / `BACKEND : ngx` /
-`FFX SDK : (unused, backend=ngx)` / `FFX : (unused, backend=ngx)`；
-`ngx_core init ok=1 … dlss=310.9.16 source=loaded provider=nvidia_registry`
-给出真正上屏的实现与版本。
-
-**构建核验（2026-11-14）**
-
-- 构建：0 error / 0 warning。改动源文件的构建里均能看到 `Building CXX object`
-  与 `NgxBackend.cpp.obj` / `Dx11FsrBridge.cpp.obj`（非只有 Linking）。
-- `NgxParamMapTest`：3657 checks / 0 failures，ALL PASS。
-- DLL 660,480 B（改前 656,896 B，+3,584 B）。产物内确有 ASCII `BACKEND : ` ×1、
-  `FFX SDK : ` ×2、`(unused, backend=ngx)` ×2，以及 UTF-16 `dlss=%s source=%s provider=%s` ×1。
-  PE 导入表含 `VERSION.dll` 与 `GetFileVersionInfoSizeW` / `GetFileVersionInfoW` / `VerQueryValueW`。
-- 版本解析独立探针：`payload\NVIDIA\DLSS\nvngx_dlss.dll` → `310.9.16`；
-  另一份副本解出 `310.9.1`。⚠️ 那**不是特征目录**，只能算「不同副本版本确实不同」的旁证，
-  不能单独证明「必须按已加载模块取值」—— 后者由实机 `source=loaded` 直接给出。按特征目录
-  取会报错。
-
-**实机验证（2026-11-14，两次真实 ngx 会话）**
-
-- 焦点块输出 `GPU : …` / `BACKEND : ngx` / `FFX SDK : (unused, backend=ngx)` /
-  `FFX : (unused, backend=ngx)` 四行，两次会话一致。
-- `init ok=1 available=1 rc=0x1 dlss=310.9.16 source=loaded provider=nvidia_registry`。
-- 零回归：两次会话均为 `create_feature ok=1` 一次、`DISPATCH_FAILED` 零次；
-  `DISPATCH_OK` 各 7 行 —— 注意这是**日志行数不是累计派发次数**：该行只在
-  `dcount<=8 || dcount%1024==0` 时打印，实际派发次数远多于此。
-- **`source=loaded` 有独立价值**：它证明版本确实取自**本进程已装载的模块**，而不是特征目录里的
-  候选文件。两条路可能给出同一个版本号，只看 `dlss=` 的数值无法区分 —— 这正是加这个字段的原因。
-  实测同时说明 NGX 在 `ensure_init` 返回前就已装载 `nvngx_dlss.dll`，故「已加载模块优先」
-  这条路径真的会命中。
-
-**尚未验证**
-
-- **native 模式的实际输出**未实机确认。注意 native 下的块**并非**与改前逐字一致：
-  `BACKEND` 行无条件打印、`SDK :`→`FFX SDK :`、`FSR :`→`FFX :` 同样作用于 native，
-  故 native 从三行变四行、两行改名。
-- `hit.path` **未持久化**：只保留了有消费者的 `kind`，不引入没有读者的状态。
-
-**四、未做与理由**
-
-- **P2（读 OptiScaler.ini 的 `Dx11Upscaler`）不做**：`unsafe_dx11_on12_backend_selected()`
-  （`:9318-9357`）返回的是 bool 不是值，要改签名；且它读的是**游戏 exe 目录**的 ini，仓库里
-  只有 `SharedResources/OptiScaler/runtime/OptiScaler.ini` 这份模板（打包进
-  `payload\default_config\`），真实运行目录里的那份由谁写入、何时写入未核实。它报的也只是
-  「配置意图」不是事实，价值低。
-- **P3（未接管时打 `state=SKIP`）不做**：`ngx_core backend=`、`fsr2_translation_blocked` 等已有
-  信号，新增块的收益不抵噪声。
-- **独立 NGX 摘要块不做**：把 `BACKEND :` 与 DLSS 版本并入现有行已覆盖主要痛点，独立块与
-  焦点块内容重复。
-
----
-
 ## 9. 发布构建默认不装 `Present` 钩子 ⇒ Present 路径功能不可达（原「从不执行」结论已证伪）
 
 > **2026-11-28 实机 E2 更正**：下方「游戏调用 `Present1`、钩子从不执行」的推断已被推翻。诊断构建里设 `Ffx12PresentProbe=1` 后，
@@ -936,6 +581,154 @@ motion 写 `{-1, …}` 并派发（正确）；第 2 帧 depth 判「`1` 没变�
 
 **相关代码位置**：`Dx11FsrBridge/Dx11FsrBridge.cpp` 的 `DllMain` 的 `DLL_PROCESS_DETACH` 分支、`hooked_present`、运行期心跳的发射点；`Dx11FsrBridge/TransparentJitterHook.cpp` 的 `shutdown()`；`Dx11FsrBridge/BridgeLogger.cpp` 的 `blog::shutdown()`。
 
+### 焦点日志块按后端分流，ngx 下不再把未使用的 AMD SDK 当成「这局在用什么」（2026-11-14 修，2026-11-29 收口）
+
+**解决提交**：`f945231`《fix(ngx): 焦点块在 ngx 后端下不再报 FFX 信息》、`1a9df8f`《diag(ngx): init 行补 entry= 字段，标明谁提供 CreateFeature 入口》、`987e43d`《fix(ngx): 更正焦点块修复里的三处错误论断与一处锁存缺陷》。
+
+**结论**：已修；native / ngx（注册表 NGX）/ ngx（外部实现）三种组合都实机确认过块的内容。
+
+- **缺陷原状比条目描述的更严重**：不是「缺摘要」，是「有摘要，但内容是错的」。`backend=ngx` 的会话里焦点块照常打印三行，报的却是 AMD 的 FFX SDK 与 `FSR?` —— `ffx12::dispatch()` 在 ngx 模式下同样返回 true（分流后走 `ngx::dispatch`），而块里取的 SDK 路径与 `matched_version_name()` 在 ngx 下从未被赋值 ⇒ 两行都是默认值。读日志的人会据此认定「这局在跑 FSR」，方向正好相反。
+- **四处改动**：
+  ① 焦点块加 `BACKEND :` 行（`native` / `ngx`；`Ffx12Backend=auto` 时带 `auto=… vendor=…` 落位摘要），排在 `GPU :` 之后；取 `ffx12::backend()` 的真值而非 ini 字面量 —— `auto` 时 ini 里写的是 `auto`，实际落位由型号决定。
+  ② `SDK :` → `FFX SDK :`、`FSR :` → `FFX :`；ngx 模式下两行标注 `(unused, backend=ngx)`，不再把未使用的 AMD SDK 与 `FSR?` 当成「这局在用什么」。两处改名与 `BACKEND :` 行**无条件生效**，故 native 也从三行变四行。
+  ③ `ngx_core init ok=1` 行追加 `dlss=` / `source=` / `provider=` / `entry=`：`source` 取 `loaded` / `file` / `none`，用来区分「本进程已装载的模块」与「特征目录里的候选文件」；`dlss=` 取**已加载模块**的 FileVersion，模块未加载才退回特征目录里的文件，取不到打 `dlss=?` 而不省略字段（行格式要稳定，便于脚本比对）；`entry=` 是真正被绑上十个 `NVSDK_NGX_D3D11_*` 导出的模块路径，与「从哪条路找来的」`provider=` 是两个不同事实 —— 装外部实现时 `provider=` 常指向它自己，而真正提供入口的是另一份模块。版本与 entry 只在首次初始化成功时读一次、写一次。
+  ④ `Dx11FsrBridge/CMakeLists.txt` 链 `version` 库；用直接链接而非 `GetProcAddress`（少一条运行期失败路径，依赖在加载期暴露，与 `FufuGraphicsPlugin/CMakeLists.txt` 同写法）。
+- **原条目「DLSS 版本没有任何一行」不完全成立**：`ngx_log_cb` 透传的 `[NGXSecureLoadFeature] … nvngx_dlss.dll version: 310.9.16` 就是版本行，但它受 `NgxLogLevel>0` 与回调内 200 条硬限流约束，`NgxLogLevel=0` 时整条消失 ⇒ 需要一个不依赖日志等级、行格式稳定的自有字段。
+- **⚠️ 如实记录的风险面**：`version.dll` **不是** KnownDLL（本机实测 KnownDLLs 共 38 项、无 VERSION）⇒ 这条 import 走标准 DLL 搜索顺序，**游戏 exe 目录优先于 System32**。这与仓库既有的 `user32` / `d3d11` / `dxgi` 属同一类风险面，不是本改动新引入的类别。
+- **锁存缺陷（`987e43d` 修）**：版本读取原先「先置标志再读」，首次读失败会把 `dlss=?` 永久锁存；现改为**取到非空才锁存**。另：该行的版本字段在**首次初始化成功的那一局**内不可观测（代码在 `g_inited = true` 之后，而 `ensure_init` 首行即 `if (g_inited) return`，退避窗口只用于失败的 init），只有 `shutdown_all()` 之后重建才重读。
+
+**实机验证**
+
+- **2026-11-14，两次真实 ngx 会话（注册表 NGX）**：焦点块四行一致 —— `GPU : …` / `BACKEND : ngx` / `FFX SDK : (unused, backend=ngx)` / `FFX : (unused, backend=ngx)`；`ngx_core init ok=1 available=1 rc=0x1 dlss=310.9.16 source=loaded provider=nvidia_registry`。零回归：`create_feature ok=1` 各一次、`DISPATCH_FAILED` 零次。`source=loaded` 有独立价值：它证明版本取自本进程**已装载**的模块，而不是特征目录里的候选文件 —— 两条路可能给出同一版本号，只看数值无法区分。
+- **2026-11-29，native 模式（本条原先唯一未验证项）**：`Ffx12Backend=native` 一局，块输出四行、无 `(unused…)` 标注：
+
+  ```
+    GPU : NVIDIA GeForce RTX 4070 SUPER (vendor=0x10DE)
+    BACKEND : native
+    FFX SDK : …\payload\AMD\amd_fidelityfx_upscaler_dx12.dll
+    FFX : FSR3.1.5  [OK]
+  ```
+
+  `DISPATCH_OK` 18 行、`DISPATCH_FAILED` 0 行；块只出现一次（首帧派发成功的一次性闸门）。
+- **2026-11-29，ngx + 外部实现（外部实现冒充 `_nvngx.dll` 提供入口）**：`BACKEND : ngx` 与两行 `(unused, backend=ngx)` 同形；`init ok=1 … dlss=310.9.16 source=loaded provider=nvngx_load entry=…\OptiScaler\OptiScaler.dll`；`DISPATCH_OK` 8 行、`DISPATCH_FAILED` 0 行。这一局顺带证明 `provider=` 与 `entry=` 确实是两个事实：走的是裸名装载（`provider=nvngx_load module=_nvngx.dll`），真正提供入口的是另一份模块。
+
+**未做与理由（定案，不是漏做）**
+
+- 读 `OptiScaler.ini` 的 `[Upscalers] Dx11Upscaler` 不做：现成读取器 `unsafe_dx11_on12_backend_selected()` 返回 bool 不是值，要改签名；且它读的是游戏 exe 目录的 ini，仓库里只有模板，真实运行目录那份由谁写入、何时写入未核实；它报的也只是「配置意图」不是事实。
+- 块在桥未接管时打 `state=SKIP` 不做：已有 `ngx_core backend=`、`fsr2_translation_blocked` 等信号，新增块的收益不抵噪声。
+- 独立 NGX 摘要块不做：把 `BACKEND :` 与 DLSS 版本并入现有行已覆盖主要痛点，独立块与焦点块内容重复。
+- `hit.path` 不持久化：只保留有消费者的 `kind`，不引入没有读者的状态。
+
+**相关代码位置**：`Dx11FsrBridge/Dx11FsrBridge.cpp` 的 `log_focus_block()` 与两个调用点、`record_adapter_info()`；`Dx11FsrBridge/NgxBackend.cpp` 的 `ngx_core init` 行、DLSS 版本读取与锁存、`ProviderHit`、`try_external()` / `scan_loaded_modules()`、`resolve_feature_dirs()`；`Dx11FsrBridge/CMakeLists.txt`。
+
+### DLSS 选档的实机验收：9/9 非默认精度全部创建成功（2026-11-13 测，2026-11-29 收口）
+
+**解决提交**：`5f37dd6`《feat(ngx): DLSS 档位改用 NGX 合法区间查询，失败按输入 key 重试》、`a37c965`《fix(ngx): ratio > 3.0 的渲染精度改选 UltraPerformance》。
+
+**结论**：机制已实现并验收 —— 本机 9 个非默认渲染精度全部 `create_feature ok=1`（9/9）。
+设计与取舍（为什么不用 `AllocateParameters`、为什么不释放 `g_params`、三个调用点为何必须同源）见
+《DLSS 选档改由 NGX 区间查询决定（2026-11-13）》，本条目只留**验收数据与边界**。
+
+**验收判据**：`pq_range` 六行 → `pq_select mode=… picked=N` → `pq=N` → `create_feature ok=1`，四者逐条对账；
+对照 0.999 在 `b632cc5` 之前的旧行为是 `ok=0 rc=0xBAD00010`。
+
+**实机验证一（2026-11-13 21:51，N 卡 + 驱动自带 NGX，3840x2160，渲染精度 0.999）**
+
+```
+pq_range pq=0 name=MaxPerf          dw=3840 dh=2160 opt=1920x1080 min=1920x1080 max=3840x2160 tol=60x33
+pq_range pq=1 name=Balanced         dw=3840 dh=2160 opt=2227x1253 min=1920x1080 max=3840x2160 tol=60x33
+pq_range pq=2 name=MaxQuality       dw=3840 dh=2160 opt=2560x1440 min=1920x1080 max=3840x2160 tol=60x33
+pq_range pq=3 name=UltraPerformance dw=3840 dh=2160 opt=1280x720  min=1280x720  max=1280x720  tol=20x11
+pq_range pq=5 name=DLAA             dw=3840 dh=2160 opt=3840x2160 min=3802x2138 max=3840x2160 tol=60x33
+
+pq_select mode=interval picked=5 picked_name=DLAA pq=5 pq_name=DLAA r=3836x2156 d=3840x2160 tol=60x33 ranges_ok=5
+create_feature ok=1 preset=0 rc=0x1
+```
+
+- 查询路径生效：`mode=interval`，无 `mode=ratio` / `query_unavailable` / `shared_singleton`
+  ⇒ 独立参数对象可用，「宁可不查也不污染 `g_params`」这条防线未被触发。
+- **0.999（ratio 1.001）由区间查询选中 `DLAA` 并 `ok=1`**，而不是靠 `perf_quality_for_create`
+  把 UltraQuality 硬改成 MaxQuality ⇒ 治本路径在本例有效。
+- **`ranges_ok=5` 而非 6**：这一局的 provider 没有返回 `pq=4`（UltraQuality）的区间行 ⇒
+  「六档全查到」不是普遍情况（对照：2026-11-29 的外部实现返回 6 档，见验证二）。
+  `pick_quality_from_ranges` 只在已查到的档里挑，不影响正确性，但回退路径要能容忍部分档缺失。
+- **容差是分档的，不是统一值**：`pq=0/1/2/5` 是 `60x33`（`3840/64`、`2160/64`），
+  而 `pq=3` 是 `20x11`（它的上限只有 1280x720）。与 `range_upper_tolerance(upper)=upper/64` 一致，
+  也说明原文「约 2 像素」不成立。
+
+**全档位实机核对（本机 3840x2160 + 驱动自带 NGX，两次会话）**
+
+9 个非默认渲染精度全部走过，`create_feature ok=1` 9/9，零失败。
+其中 0.2~0.9 在 2026-11-13 23:12–23:21 两次会话内测得；0.999 来自同日 21:51 的另一次会话（该会话只有这一个精度）。
+
+| 精度 | render | ratio | mode | 选中 | 结果 | 会话 |
+|---|---|---|---|---|---|---|
+| 0.2 | 768x432 | 5.00 | `ratio` | UltraPerformance | `ok=1` | 23:13 |
+| 0.3 | 1152x648 | 3.33 | `ratio` | UltraPerformance | `ok=1` | 23:13 |
+| 0.4 | 1536x864 | 2.50 | `ratio` | UltraPerformance | `ok=1` | 23:13 |
+| 0.5 | 1920x1080 | 2.00 | `interval` | MaxPerf | `ok=1` | 23:20 |
+| 0.6 | 2304x1296 | 1.67 | `interval` | Balanced | `ok=1` | 23:20 |
+| 0.7 | 2688x1512 | 1.43 | `interval` | MaxQuality | `ok=1` | 23:21 |
+| 0.8 | 3072x1728 | 1.25 | `interval` | MaxQuality | `ok=1` | 23:21 |
+| 0.9 | 3456x1944 | 1.11 | `interval` | MaxQuality | `ok=1` | 23:21 |
+| 0.999 | 3836x2156 | 1.001 | `interval` | DLAA | `ok=1` | 21:51 |
+
+- **分界线在 ratio 2.0**：`≤ 2.0` 走 `interval`（render 落在某档区间内），`> 2.0` 走 `ratio` 回退（`reason=no_interval`）。
+  回退路径已实测可用，不是纸上设计。注：`> 2.0` 的两个具体成因不同 —— 0.2/0.3 低于所有档位的 `min`；
+  0.4（1536x864）则是**高于** `pq=3` 的 `max+tol`（1300x731）、又低于其余档位的 `min`（1920x1080），同样落空。
+- **0.2 / 0.3 的档位归属**：两者 `ratio > 3.0`，原本落 `quality_from_ratio` 的 `else` ⇒ DLAA（不放大）。
+  改成 UltraPerformance 的理由是**语义一致**：3.3x / 5.0x 属于极端降采样，对应最高档的 UltraPerformance，
+  而 DLAA 是「不放大」的档位。这是一次判据对齐，**不是画质改善**（画质优劣未做 A/B 量化对比）。
+  `ratio ≤ 1.0`（原分辨率 / 超采样）仍返回 DLAA，两个分支刻意分开。
+- ★ **一条被证伪的推断**：此前认为「实际倍率超出档位名义能力时 NGX 会拒绝」（0.2 需 5x、0.3 需 3.3x，
+  而 UltraPerformance 名义 3x）。实测两者均 `ok=1` ⇒ NGX 未拒绝。证据只有这两个尺寸，
+  不要据此断言 NGX 对所有尺寸都放宽。
+
+**实机验证二（2026-11-29，`NgxProvider=external` 反向对照，外部实现充当 NGX provider）**
+
+```
+ngx_core provider_mode=external
+ngx_core provider pick mode=external registry=- external=1 decision=use_external
+ngx_core provider resolved=nvngx_load module=_nvngx.dll
+ngx_core init ok=1 available=1 rc=0x1 dlss=310.9.16 source=loaded provider=nvngx_load entry=…\OptiScaler\OptiScaler.dll
+ngx_core pq_query_params ok=1
+pq_select mode=interval picked=0 picked_name=MaxPerf pq=0 pq_name=MaxPerf r=1920x1080 d=3840x2160 tol=60x33 ranges_ok=6
+create_feature ok=1 preset=0 rc=0x1
+```
+
+- **外部实现返回的是独立参数对象**（`pq_query_params ok=1`）⇒「共享单例」这条防线**没有被触发**。
+  日志里 `shared_singleton` 0 条、`mode=ratio` 0 条。
+- **同一显示尺寸下区间数值随 provider 变化**，`ranges_ok` 也从 5 变 6（下表）。这是「档位不是比例」的又一条一手证据：
+  判据必须问运行时，不能写死一张比例表。
+- **零回归**：`create_feature ok=1`、`DISPATCH_OK` 8 / `DISPATCH_FAILED` 0、`set_mismatch` 0。
+  该局 render=1920x1080（ratio 2.00）落在 `pq=0` 区间内 ⇒ 选 MaxPerf，与全档位表中 0.5 那一行一致。
+
+| 档位 | 驱动自带 NGX（2026-11-13） | 外部实现（2026-11-29） |
+|---|---|---|
+| `pq=0` MaxPerf | opt=1920x1080 min=1920x1080 max=3840x2160 tol=60x33 | 同左 |
+| `pq=1` Balanced | opt=2227x1253 min=1920x1080 max=3840x2160 tol=60x33 | opt=2258x1270 min=1920x1080 max=3840x2160 tol=60x33 |
+| `pq=2` MaxQuality | opt=2560x1440 min=1920x1080 max=3840x2160 tol=60x33 | 同左 |
+| `pq=3` UltraPerformance | opt=1280x720 min=1280x720 max=1280x720 tol=20x11 | opt=1280x720 min=1280x720 max=3840x2160 tol=60x33 |
+| `pq=4` UltraQuality | 无区间行 | opt=2953x1661 min=1920x1080 max=3840x2160 tol=60x33 |
+| `pq=5` DLAA | opt=3840x2160 min=3802x2138 max=3840x2160 tol=60x33 | opt=3840x2160 min=3840x2160 max=3840x2160 tol=60x33 |
+
+**诚实边界（不得据此认为已充分验证）**
+
+- 全部数据来自**一台机器、一个 DLSS 版本（310.9.16）、3840x2160 一种显示分辨率**。
+- **`shared_singleton` 分支没有实机证据，且本机做不出来**：两条 provider 路线（注册表真 NGX、外部实现）
+  都返回独立对象。判据本身是 `ensure_query_params()` 里三行指针比较（`qs == g_params`），可按 E0 阅读；
+  它的**下游**（查询失败 ⇒ 选档回退比例表、可用性不降级）已由 2026-11-13 的 `mode=ratio`
+  （渲染精度 0.2/0.3/0.4，`reason=no_interval`）实测覆盖。要真正覆到该分支，需要一份
+  「同一进程内两次 `GetCapabilityParameters` 返回同一对象」的实现 —— 本机没有，这是**缺条件**，不是没测。
+- 「区间可能比 `CreateFeature` 宽松」仍只有间接证据：驱动侧 UltraPerformance 区间是 `min=max=1280x720` 一个点，
+  而 0.3/0.4 声明该档仍 `ok=1`；外部实现把它的 `max` 放宽到 `3840x2160`，方向一致但是第二个 provider 的样本，
+  仍只覆盖两个尺寸。缓解措施（选「最贴近 optimal」的档而不是「最贴近上限」的档）已实现并有单测。
+
+**相关代码位置**：`Dx11FsrBridge/NgxBackend.cpp` 的 `query_dlss_optimal_range()` / `refresh_optimal_ranges()` /
+`ensure_query_params()` / `release_query_params()` / `resolve_create_quality()`；
+`Dx11FsrBridge/NgxParamMap.h` 的 `render_range_contains()` / `pick_quality_from_ranges()` / `range_upper_tolerance()`；
+`Dx11FsrBridge/NgxParamMapTest.cpp` 第 [10] 节。
+
 ### NGX 后端的画面与平台验证（2026-11-13）
 
 **解决提交**：`40a6d8e`《fix(ngx): NgxHdr 默认改为 0，避免 IsHDR 导致的拖影》、`d76a437`《feat(ngx): 新增 D3D11 NGX (DLSS) 超分后端》、`9e1d301`《chore(release): 版本号迭代到 2.5.0》。
@@ -988,7 +781,7 @@ motion 写 `{-1, …}` 并派发（正确）；第 2 帧 depth 判「`1` 没变�
 **结论**：机制已实现，构建 / 单测 / **实机验证均通过**。
 
 - **实机验证（2026-11-13 22:02–22:03，同一次游戏运行内完成，未重启）**：
-  为复现失败，临时加入诊断开关强制走"§4 之前"的旧选档（绕过区间查询与
+  为复现失败，临时加入诊断开关强制走区间查询之前的旧选档（绕过区间查询与
   `UltraQuality`→`MaxQuality` 兜底；该开关验证后已删除，未进入任何提交）。日志时序：
   ```
   22:02:29  pq_select mode=legacy_diag pq=4 UltraQuality r=3072x1728
@@ -1005,7 +798,7 @@ motion 写 `{-1, …}` 并派发（正确）；第 2 帧 depth 判「`1` 没变�
   ③ `family_release` 在失败瞬间解除 family skip 且**只打一次**（无日志洪水）；
   ④ **key 相同不重试**（22:02:48）；⑤ **key 变化才重试并成功**（22:03:13）；
   ⑥ **全程无需重启游戏**。
-- 注意：本次是通过诊断开关构造的失败。正常路径下 §4 的区间查询已能选到合法档位
+- 注意：本次是通过诊断开关构造的失败。正常路径下区间查询已能选到合法档位
   （同日 21:51 实测 0.999 精度 `picked=DLAA` → `create_feature ok=1`），
   因此该重试路径在未注入失败的会话中通常不会触发 —— 这是预期行为，不是未生效。
 
@@ -1116,8 +909,12 @@ motion 写 `{-1, …}` 并派发（正确）；第 2 帧 depth 判「`1` 没变�
   改为 UltraPerformance 属于判据对齐（倍率语义），**不是画质改善**；
   实测两个精度均 `ok=1`，与改前的画面观感差异很小，未做 A/B 量化对比
   ⇒ 画质优劣未验证。`ratio ≤ 1.0` 仍返回 DLAA，两分支刻意分开。
-- **覆盖范围有限**：一台机器、一个 DLSS 版本、3840x2160 一种分辨率；
-  external provider 的单例回退对照未做。
+- **2026-11-29 补测（`NgxProvider=external`，外部实现充当 NGX provider）**：返回 **6 档**（含 `pq=4` UltraQuality）、
+  区间数值与驱动自带 NGX 不同 ⇒ 档位是否齐全**取决于 provider**，不是驱动的固定行为；
+  该局 `create_feature ok=1`、`DISPATCH_FAILED` 0。接受对照的完整数据见
+  《DLSS 选档的实机验收：9/9 非默认精度全部创建成功（2026-11-13 测，2026-11-29 收口）》。
+- **覆盖范围有限**：一台机器、一个 DLSS 版本、3840x2160 一种分辨率；两条 provider 路线都返回
+  独立参数对象 ⇒ `shared_singleton` 分支仍无实机证据（原因见上述验收条目）。
 
 ### 帧生成开启 HDR 时画面发灰（上游 OptiScaler 缺陷，本地补丁绕过并实测通过，2026-11-12）
 

@@ -1872,7 +1872,7 @@ static bool soft_fail_init(const std::wstring &detail)
 // 唯一调用点：ngx::dispatch() 内部、GetDevice 之后（§3.4.1）。**没有公开 init()**。
 // 幂等；只在首次成功时 AddRef 存 g_device；失败路径不设 g_inited。
 // ============================================================================
-// 2026-11-13（OPEN-ISSUES §4）：第 10b 步要用到独立的查询参数对象，而它的定义在
+// 2026-11-13：第 10b 步要用到独立的查询参数对象，而它的定义在
 //   "§3.8.1 辅助函数"段（本函数之后）—— 直接调即 C3861（本项目已因"定义在后"烧过两次）。
 //   这里只放声明；理由写在此处，免得下一个人把它当成可以随意挪动的顺序。
 static bool ensure_query_params(const char **why);
@@ -2615,8 +2615,8 @@ static bool ensure_init(ID3D11Device *dev)
     // ★★ 2026-11-29（审核 r1 MINOR-1）：**溢出时的真实后果是"尾部字段被吃掉"，不是"整行消失"**。
     //   上一版这里写的是"buf 为空 ⇒ 整行丢失"，与 MSVC 行为相反 —— 已实测证伪：
     //   `_vsnwprintf_s(buf, 1024, _TRUNCATE, L"%s", 1299 个 x)` 返回 -1，但 buf 里**保留前 1023
-    //   个宽字符**（wcslen=1023，实测见 local-only/_vsnwprintf_check.cpp 的 case2/case3：
-    //   cap=32 时同样保留 31 个）。所以行还在，被静默截掉的是**尾部字段**，本行最后一个是 `proxy=`。
+    //   个宽字符**（wcslen=1023；另测 `_vsnwprintf_s` 传 cap=32 时同样只保留 31 个）。
+    //   所以行还在，被静默截掉的是**尾部字段**，本行最后一个是 `proxy=`。
     //   ⇒ ① entry 封顶 %.260s、flags 只留一个 other= 的目的应读作"**保住尾部字段**"，
     //        不是"保住整行"；
     //     ② 这种截断**不增加** BridgeLogger 的 `dropped=` 计数（那是队列满时丢最旧条目的计数，
@@ -2812,15 +2812,15 @@ static bool ensure_init(ID3D11Device *dev)
     //   而真相是「守卫接线了，只是没走到这里」，**空真**（§五.4）。
     //   这正是 SDS §7① 明写「**不能用 ensure_init 成功路径**」的原因。
 
-    // ---- 第 10b 步（2026-11-13，OPEN-ISSUES §4）：为选档准备**独立的**查询参数对象 ----
+    // ---- 第 10b 步（2026-11-13）：为选档准备**独立的**查询参数对象 ----
     // 为什么放在这里、而不是第一次选档时懒建：
     //   ① 建这个对象要多调一次 GetCapabilityParameters，SDK 文档明说它"预置能力项"因而
     //      有开销（nvsdk_ngx.h:394-396）；放在初始化路径上，代价只付一次、且不落在
     //      CreateFeature 之前那一瞬间（那里已经是尺寸刚变、正要重建的时刻）。
-    //   ② 失败无害：建不出来只是选档回退到比例表，**不影响可用性**（§4 明文要求）。
+    //   ② 失败无害：建不出来只是选档回退到比例表，**不影响可用性** —— 这是硬要求。
     //      ⇒ 这里只记日志，不返回失败、不置任何锁存。
-    // ★ 失败原因写进行内（no_entry / no_params / shared_singleton），便于按 §4 判据验收时
-    //   区分"查询不可用所以走的比例表"与"区间查了但都不包含"。
+    // ★ 失败原因写进行内（no_entry / no_params / shared_singleton），便于验收时区分
+    //   "查询不可用所以走的比例表"与"区间查了但都不包含"。
     {
         const char *why = "ok";
         if (!ensure_query_params(&why))
@@ -3161,7 +3161,7 @@ static NVSDK_NGX_PerfQuality_Value perf_quality_for_create(NVSDK_NGX_PerfQuality
 }
 
 // ============================================================================
-// 2026-11-13（OPEN-ISSUES §4 治本）：DLSS 选档改由 NGX 报告的合法尺寸区间决定
+// 2026-11-13（治本）：DLSS 选档改由 NGX 报告的合法尺寸区间决定
 // ============================================================================
 // 背景（为什么改判据，而不是继续加兜底）：
 //   quality_from_ratio() 假设「档位 = 固定 display/render 比例」（1.3/1.5/1.7/2.0/3.0）。
@@ -3387,7 +3387,7 @@ static bool ensure_query_params(const char **why)
 //      Get(name, float*)。语义一一对应（见 nvsdk_ngx_params.h:53-74 的接口定义）。
 //   ② 上游不检查每次 Get 的返回值；这里记录最后一次的 rc 并在退化区间上返回失败
 //      （宁可不选该档，也不要拿 0 当区间 —— 那会被判成"不包含"，等价于静默降档）。
-//   ③ Sharpness 照上游取回，但**不使用**：本次只改"选哪个档"，不碰锐化（§4「注意」）。
+//   ③ Sharpness 照上游取回，但**不使用**：本次只改"选哪个档"，不碰锐化。
 static bool query_dlss_optimal_range(NVSDK_NGX_Parameter *p,
                                      std::uint32_t display_w, std::uint32_t display_h,
                                      int perf_quality,
@@ -3574,7 +3574,7 @@ static int resolve_create_quality(std::uint32_t render_w, std::uint32_t render_h
     if (!pick.matched)
     {
         // 六档的区间都不包含当前 render 尺寸。**不能**瞎猜一个档：回退到比例表，
-        // 至少保住改动前的可用性（§4「推进需要」明确要求）。
+        // 至少保住改动前的可用性 —— 这是硬要求。
         if (log_decision)
         {
             log_ngx_core(blog::Level::Error,
@@ -3593,7 +3593,7 @@ static int resolve_create_quality(std::uint32_t render_w, std::uint32_t render_h
         perf_quality_for_create(static_cast<NVSDK_NGX_PerfQuality_Value>(pick.index)));
     if (log_decision)
     {
-        // pq= 是验收字段（§4 判据：日志里的 pq= 必须与区间查询结果一致）；
+        // pq= 是验收字段（日志里的 pq= 必须与区间查询结果一致）；
         // picked= 是区间查询的原始结论，两者不同即说明被 perf_quality_for_create 改写。
         log_ngx_core(blog::Level::Error,
                      L"ngx_core pq_select mode=interval picked=%d picked_name=%hs pq=%d pq_name=%hs "
@@ -3665,8 +3665,8 @@ static CreateFeatureInputKey make_feature_input_key_from(const NgxInstance &inst
     k.render_h      = inst.rh;
     k.display_w     = inst.dw;
     k.display_h     = inst.dh;
-    // 2026-11-13（OPEN-ISSUES §4）：本字段的口径 = "create_feature 实际 Set 进 NGX 的那个值"。
-    //   §4 的改动把选档换成 resolve_create_quality（区间查询 → 回退比例表 → 兜底），
+    // 2026-11-13：本字段的口径 = "create_feature 实际 Set 进 NGX 的那个值"。
+    //   本次改动把选档换成 resolve_create_quality（区间查询 → 回退比例表 → 兜底），
     //   这里若继续用旧的 perf_quality_for_create(quality_from_ratio(...))，key 里记的
     //   pq 就**不是**实际写进去的那个 ⇒ 区间查询选了别的档时 key 判据看不到变化
     //   （key 相同 ⇒ 不重试）。⇒ 与 create_feature 走同一个函数。
@@ -4140,7 +4140,7 @@ static bool create_feature(NgxInstance &inst, const ffx12::FrameInput &in,
     ngxguard::set_u32(g_params, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, inst.rh, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, gr);
     // 4. PerfQualityValue
-    // 2026-11-13（OPEN-ISSUES §4 治本）：选档改走 resolve_create_quality ——
+    // 2026-11-13（治本）：选档改走 resolve_create_quality ——
     //   ① 先向 NGX 查询六个档位各自的合法 render 尺寸区间，挑区间包含当前 render 尺寸的那档；
     //   ② 查询不可用 / 六档都不包含 ⇒ 回退 quality_from_ratio + perf_quality_for_create
     //      （= 改动前的行为，逐字不变）；
@@ -5292,9 +5292,9 @@ static void diag_check_create_params(const NgxInstance &inst)
         oh != inst.dh)           { mismatch("OutHeight"); return; }
     // PerfQualityValue 是 CreateFeature 时写进去的，值来自 resolve_create_quality
     // （NGX 区间查询 → 回退 quality_from_ratio → 再经 perf_quality_for_create 兜底）。
-    // ★★ 期望值必须**同样走这条链**，否则误报 set_mismatch（OPEN-ISSUES §4「注意」第二条）。
+    // ★★ 期望值必须**同样走这条链**，否则误报 set_mismatch。
     //   本次改动（2026-11-13）把这一行从"直接算比例表"改成调同一个函数 —— 这正是
-    //   §4 点名要求的那一条：两个调用点同源。
+    //   这是硬要求：两个调用点必须同源。
     // ★ 下面传 log_decision=false：本函数在统计口径上不是"决策点" —— 决策已在 create_feature
     //   里打过一条 pq_select。本函数传 log_decision=false，故不会重复打 pq= 行；否则日志里
     //   会出现两条 pq= 行，验收时无法判断哪条对应 CreateFeature。区间查询本身有缓存 ⇒ 这里
@@ -5754,7 +5754,7 @@ void shutdown_all()
     // ---- 4. 清设备与参数 ----
     // ★ 不调 DestroyParameters：g_params 是 NGX 内部分配的，v1 不释放（§3.9.5）。
     //
-    // 2026-11-13（OPEN-ISSUES §4）：独立查询对象**要释放**，且必须在这里（设备级关停）释放。
+    // 2026-11-13：独立查询对象**要释放**，且必须在这里（设备级关停）释放。
     //   为什么这里释放、而 g_params 不释放：两者来源相同（都是 GetCapabilityParameters），
     //   但 g_params 的"不释放"是既有契约（§3.9.5，本次不改它）；查询对象是本次改动
     //   **新多要来的一份**，按 SDK 文档（nvsdk_ngx.h:398-401）应由调用方 DestroyParameters。
