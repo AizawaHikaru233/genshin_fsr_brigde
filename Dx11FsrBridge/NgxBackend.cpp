@@ -3983,7 +3983,7 @@ static ID3D11Texture2D *zc_output_tex(const NgxInstance &inst, const ffx12::Fram
 // ★ 本函数**不**决定是否置 g_release_all —— 那是调用点的事（白名单外的 rc 才置）。
 //
 // ⚠️ 2026-11-13（独立审查第 2 条）：**必须打 retry_eligible 字段**。
-//   原实现没有这个字段，而 docs/OPEN-ISSUES.md 的 §5 验收步骤写着
+//   原实现没有这个字段，而验收步骤写着
 //   「确认日志出现 create_feature key_fail … retry_eligible=1」—— 那条 grep 恒为 0 命中，
 //   验收步骤永远"不通过"。这正是 AGENTS.md §三 #21 的形态：文档里的验收判据
 //   与代码实际打出的字段对不上，而两边各自看都"没问题"。

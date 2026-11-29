@@ -141,72 +141,6 @@ DLL 大小 660,480 B 未变。
 
 ---
 
-## 3. 上游 OptiScaler 的已知缺陷（非本仓库代码，本仓库无法修复）
-
-### 帧生成开启 HDR 时画面发灰（2026-11-12）
-
-**结论：已定位为上游 OptiScaler 缺陷，本仓库已用本地补丁绕过并实测通过。**
-
-**现象**：HDR10 输出 + `FGInput=Upscaler` + `FGOutput=DLSSG`（XeFG 相同）时，画面整体发灰、
-对比度塌陷；把 `FGOutput` 改成 `nofg` 立刻恢复正常。与是否真的开启插帧无关 ——
-即使在菜单里不启用帧生成，只要 `FGOutput != nofg` 就发灰。
-
-**根因**：`Dx11wDx12` 互操作路径下，真正上屏的是 FG 交换链：
-
-```
-Dx11wDx12SC::Present
-  _CopyDx11BackBufferToShared(...)         D3D11 后缓冲 -> 共享纹理
-  _CopyDx11SharedToDx12FGBackBuffer(...)   共享纹理 -> D3D12 FG 后缓冲
-  _fgSwapChain->Present(...)               实际呈现
-```
-
-但 `_fgSwapChain` 的 HDR 色彩空间**从未被设置**：游戏调用的是 `WrappedIDXGISwapChain4::SetColorSpace1`，
-它只转发给真实 D3D11 交换链；`Dx11wDx12SC::SetColorSpace1` 虽实现了转发到 `_fgSwapChain` 的逻辑，
-但实测调用次数为 **0**。于是后缓冲是 PQ 编码、呈现链按 SDR 解释，画面发灰。
-
-**修复**：在 `Dx11wDx12SC::Present` 首帧把 `State::outputColorSpace`（`WrappedIDXGISwapChain4`
-记录的游戏设置值）同步给 `_fgSwapChain`，并加 `_fgColorSpaceSynced` 保证只做一次。
-补丁 +34 行，改 `dx11_with_dx12_sc.cpp` / `.h` 两个文件。
-
-**验证**：修复后日志出现 `FG swapchain colour space set to 12`（12 = `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`），
-仅在首帧一次；实机确认不再发灰。对照：官方 nightly-20261106（commit `d6b02459`）原版同样发灰，
-加此补丁后正常。
-
-**上游状态**：已检索 OptiScaler 全部 issue（`HDR+swapchain` / `HDR+framegen` / `HDR state:open` / `washed`），
-无相关报告；上游 master 至今仍是原始实现。
-
-**复现与维护要点**：
-
-- 构建必须用与已部署依赖匹配的 commit。用 master HEAD 会因 59 个提交差异导致 Streamline
-  初始化崩溃（日志 `Exception detected` + 迷你转储）。
-- 项目默认 `PlatformToolset=v143`（VS 2022）；只有 VS 18 的环境需改为 `v145`。
-- 上游若修复此处，本地补丁即可移除。
-
-### 游戏退出后进程卡死需手动结束（2026-11-12）
-
-**结论：上游 OptiScaler 缺陷，本仓库无法从桥侧修复。已归档，不再投入。**
-
-**现象**：关闭游戏窗口后 `YuanShen.exe` 残留，占用 4–5 GB 内存，必须任务管理器
-「结束任务」才能再次启动。每次退出都发生。
-
-**对照实验**：关闭 OptiScaler 后进程 3 秒内正常退出；开启时残留进程表现为
-线程数 1、模块数 0、`Stop-Process -Force` 被拒绝（内核已标记 terminating）。
-
-**根因定位**：OptiScaler.log 最后一行是 `DLSSG_Common::Deactivate`，之后无输出。
-该函数（`framegen/dlssg/DLSSG_Common.cpp:32`）以
-`queueParallelismMode = eBlockPresentingClientQueue` 调用 `sl::DLSSGSetOptions()`，
-上游在此处自带注释 `// Potential crash point on exit`。进程退出期间 present 队列
-已不可用，于是永久阻塞。
-
-配套的三个结构性问题（均在 `dllmain.cpp`）：`DLL_PROCESS_DETACH` 里所有 hook 卸载
-被注释（注释说明"causing issues during shutdown"）；`CreateThread(getGpuInfo)` 句柄
-丢弃无法等待；`isShuttingDown` 只是标志，没有真正的线程 join。
-
-**上游状态**：issue #512（2025-06-09，已关闭）报告了同一现象，维护者回复
-"known issue ... Will be eventually fixed"，此后 5 个月无修复。
-
-**为何不修**：阻塞发生在 OptiScaler 自身的 DLL 卸载路径，桥无法介入。
-
 ## 4. DLSS 选档的**实机验收**尚未完成（机制已实现）
 
 **现状**
@@ -259,7 +193,7 @@ Dx11wDx12SC::Present
     所以即使驱动报「UltraQuality 区间包含你」，也不会把 UltraQuality 送进 NGX。
   - **反向风险仍在**：若区间查询比 `CreateFeature` 宽松，就可能选到更激进的档；
     `perf_quality_for_create` **拦不住**这种情况（它只拦 UltraQuality 一个值）。
-    推断的后果与今天同形：`create_feature ok=0 rc=0xBAD00010`（§5 的重试路径会兜住一部分）。
+    推断的后果与今天同形：`create_feature ok=0 rc=0xBAD00010`（`create_feature` 参数性失败的重试路径会兜住一部分，见文末「已解决」的《`create_feature` 参数性失败按输入 key 重试》）。
   - 缓解：选档规则是「**最贴近 optimal** 的那一档」（`pick_quality_from_ranges` 按 optimal 尺寸
     与实际 render 尺寸的距离取最近），**不是**「最接近区间上限的那档」⇒ 结果倾向保守而不是激进。
   - 目前唯一能证实或证伪它的手段仍是**实机**：看 `pq_select mode=interval picked=N` 之后是否
@@ -345,65 +279,6 @@ create_feature ok=1 preset=0 rc=0x1
 - §4「注意」里那条「区间可能比 CreateFeature 宽松」的反向风险，本轮反而得到**间接佐证**：
   `UltraPerformance` 的区间是 `min=max=1280x720`（一个点），而 0.3/0.4 声明该档仍
   `ok=1` ⇒ `CreateFeature` 的校验确实比 optimal settings 宽松。
-
----
-
-## 5. `create_feature` 参数性失败的自愈路径**未经实机验证**（机制已实现）
-
-**现状**
-
-- 机制已实现（见文末「已解决」的《`create_feature` 参数性失败按输入 key 重试》）：`0xBAD00010`
-  （`UnsupportedParameter`）失败不再置 `g_release_all`，改为记录一份输入 key；key 变化时重试一次。
-- 已在本机做过一次实机验证（见下方「实机验证」）：失败 → 记录 key → 改精度 → 重试成功，
-  全程无需重启游戏。但那次失败是**用临时诊断开关构造的**——正常路径下 §4 的区间查询
-  已能选到合法档位，自然状态下构造不出 `0xBAD00010`，因此该路径在真实玩家的
-  「参数配错」场景中是否同样表现良好，仍缺观测。
-
-**影响**
-
-- 若判据有误，可能的表现是：① 自愈不生效（日志有 `key_fail retry_eligible=1` 但**没有**
-  `key_retry` 行 ⇒ 说明 key 判据恒假）；② 自愈了但不出图（有 `key_retry_result ok=1` 而
-  `DISPATCH_OK` 仍为 0）；③ 参数持续失败时反复重试造成卡顿（`key_retry` 行的出现频次
-  高于每 2 秒一次）。
-
-**推进需要**
-
-- 实机验收（需有游戏 + N 卡的环境）：
-  1. 把渲染精度调到会造成 `create_feature ok=0 rc=0xBAD00010` 的档位（历史实测 0.8 / 0.9 / 0.999），
-     确认日志出现 `create_feature key_fail … cfmt=<n> ofmt=<n> rc=0xBAD00010 retry_eligible=1`；
-     ★ `retry_eligible=1` 这个字段是**代码侧**补上的验收判据（原代码没打它 ⇒ 本条 grep 恒 0 命中）。
-  2. 改回安全精度（如 0.5 / 0.7），确认出现 `key_retry` 与 `key_retry_result ok=1`，
-     且随后 `DISPATCH_OK` 递增、画面出 DLSS；
-     ★ 同时确认**不再**每帧刷 `ngx_hdr_decision`（该行在失败判据路径上已静默，见 §5 的 `log_decision`）。
-  3. 反向对照：不改任何设置，确认**不会**出现 `key_retry`（key 相同必须不重试）。
-  4. 冻帧对照（第 1 条修复）：确认失败发生后**不出现**「画面冻在最后一帧最多 500ms」。
-     机制：白名单 rc 不置 `g_release_all`，故 `fsr2_family_should_skip_draw` 那道 gate
-     不会关闭；现在由 `create_feature` 失败分支当场调
-     `fsr2_family_takeover::notify_accumulate_result(false, …)` 解除「跳过预处理 pass」许可。
-- 若第 3 步不成立（即不做任何操作也反复重试），说明某个每帧变化的量混进了 key，
-  必须查 `CreateFeatureInputKey` 的 10 个字段是否都在运行期稳定
-  （`NgxParamMapTest` 第 [11] 节对每个字段各有一条敏感断言，加字段必须同步加断言）。
-
-**相关代码**
-
-- `Dx11FsrBridge/NgxBackend.cpp`：`CreateFeatureInputKey` / `same_feature_input_key` /
-  `kFeatureCreateRetryMinMs`（结构定义与比较）、`make_feature_input_key[_from]`、
-  `record_feature_create_failure`（记录 key）、`create_feature` 的 `rr != Success` 分支
-  （rc 白名单）、`dispatch` 第 5 步之后的 `feature_create_failed` 分支（重试判据与三行日志）。
-
-**实机验证（2026-11-13 22:02–22:03）**
-
-四条验收项逐条通过，日志时序与结论见文末「已解决」的
-《`create_feature` 参数性失败按输入 key 重试》。
-
-- 失败被复现：`key_fail … retry_eligible=1`（`rc=0xBAD00010`）。
-- 改精度后出现 `key_retry` 与 `key_retry_result ok=1`，随后出图。
-- 反向对照：精度不变时**没有** `key_retry`（22:02:48 那次失败未触发重试）。
-- 冻帧对照：失败瞬间出现 `family_release … cleared=1`，未观察到冻帧；该行只打一次。
-
-复现方式：正常路径下 §4 的区间查询已能选到合法档位（实测 0.999 精度
-`picked=DLAA` → `create_feature ok=1`），自然构造不出 `0xBAD00010`；
-2026-11-13 验证时用临时诊断开关强制走旧选档造失败，该开关验证后已删除、未进入提交。
 
 ---
 
@@ -618,87 +493,6 @@ DLSS，块里报的却是 AMD 的 FFX SDK 与 `FSR?`。读日志的人会据此�
   信号，新增块的收益不抵噪声。
 - **独立 NGX 摘要块不做**：把 `BACKEND :` 与 DLSS 版本并入现有行已覆盖主要痛点，独立块与
   焦点块内容重复。
-
-## 7. 随包分发的 OptiScaler 二进制在启动期缺线程 TLS 槽导致崩溃（issue 已关闭，非本仓库可修）
-
-> **状态（2026-11-23）**：对应 issue 已以 `not planned` 关闭。**没有修复**，关闭理由是
-> 「崩溃点在第三方二进制内部，本仓库没有可执行的修复动作」。报告者已有可用**绕过**方案
-> （`StreamlineSpoofing=false`，可选再加本地二进制补丁），本仓库不发布该补丁。
-> 下面保留全部技术结论，供下一个遇到同样崩溃的人检索，也作为报上游的起点。
-
-**现状**
-
-- 已关闭 issue #20（2.5.0、Windows 11 Insider、RTX 3080）：启用 OptiScaler 后启动即 `0xc0000005`，
-  事件日志故障模块 `OptiScaler.dll`、模块内偏移 `0x3e87a`；该 DLL 的 SHA-256 与发布包内那份逐字节相同，
-  即不是被替换或改过的版本。
-- 该偏移的指令是 `48 8B 04 C8`（`mov rax, [rax+rcx*8]`），按 `gs:[0x58]` 索引线程 TLS 数组
-  ⇒ 崩在 **`gs:[0x58]` 自身为空**，即该线程没有 TLS 数组；不是「索引越界」。
-  同一 DLL 的静态 TLS 模板 `+0x14` 初值是 `0x80000000`，不是 `-2`（报告者实验里把 `-2` 写进去，那是合成值）。
-- 报告者用以临时启动的 35 字节原地补丁落在指令边界上（`0x3E866..0x3E888`，收在 `jle` 末尾），
-  但本仓库**不发布**上游二进制的十六进制补丁：组件链靠上游官方 SHA-256 锁定与校验，
-  打补丁会让校验链失效，且每次上游发版都要重算地址。
-- 曾向报告者提出、**始终未获答复**的判别项：只把 `StreamlineSpoofing` 设为 `false`、不打补丁，是否足够
-  —— 这一条决定 TLS 路径是唯一触发点，还是两个触发点之一。关闭时仍未答，不影响关闭结论，
-  但**这条判别项至今悬空**：不要把它当成「已确认 StreamlineSpoofing 就够」。
-
-**影响**
-
-- 本仓库无法修复：崩溃发生在第三方二进制内部。
-- 桥的两条加载路线都是 `LoadLibrary`，且桥先于 OptiScaler 载入，并会在每个模块加载完成时改写其
-  `LoadLibrary*` / `GetProcAddress` 导入表 —— 但**没有任何证据**把这件事与缺 TLS 槽联系起来。
-  这是开放问题：既不能当结论，也不能反过来当成「已排除」。
-
-**推进需要**
-
-1. 本仓库已无动作可做（issue 已关闭）。若要继续下推，应报给上游 OptiScaler 仓库，并附：
-   `0x3E87A` 的指令语义、静态 TLS 模板 `+0x14` 的初值、两个 TLS 回调的 RVA（`0x3349FC` / `0x335074`）。
-2. Windows 11 Insider（Build 29704）是否相关仍未确认 —— 若上游需要，应补一个稳定版 Windows 的对照。
-3. 不要把「桥注入导致 TLS 缺失」当作结论 —— 现有证据只支持「该二进制在这个线程状态下会空索引」。
-4. 用户侧可用的**绕过**（非修复）：`StreamlineSpoofing=false`。不要宣传成修复。
-
-**相关代码位置**
-
-- 触发点不在本仓库代码内。桥侧只有注入与导入表改写（`Dx11FsrBridge/Dx11FsrBridge.cpp` 的模块加载钩子）。
-
----
-
-## 8. 本游戏的退出路径不执行 `DllMain(DLL_PROCESS_DETACH)` 与 CRT `atexit`
-
-**现状**
-
-- 桥 DLL 由启动器**运行时注入**（不是静态导入）。实测（2026-11-23，一局约 1 分 34 秒）：
-  进程结束时 `DllMain(DLL_PROCESS_DETACH)` 与 CRT `atexit` 处理器**都没有执行**。
-- 判据（任一命中即说明 DETACH 期代码跑过）：日志里出现 **不含 `periodic=` 的** `transparent_jitter_stats` 行、
-  `[SHUTDOWN]`、`uninstall_hooks`、`blog_shutdown`。**26 份历史日志里这几项各 0 命中**，而每一份都有安装期行。
-  ⚠️ **必须排除 `periodic=1` 的行**：该前缀另有**运行期心跳**输出（标签 `periodic=1`，字段为
-  `period_s` / `calls_total` / `overridden_total` / `saw_*_sticky` / `has_obs` / `last_value` / `dispatch_total`，
-  由 FSR2 dispatch 成功路径每 30 秒发一次）。心跳与退出路径无关，把它当判据会得到**必然为真**的假阳性。
-- 同一局的侧车诊断 trace 也停在安装期，`DETACH` 阶段一行都没有；同时**没有**错误通道记录
-  ⇒ 是「没执行」，不是「执行了但写入失败」。
-- 启动器日志里没有结束游戏/终止进程的记录，也没有崩溃记录 ⇒ 是**游戏自己在退出时终止进程**，
-  这是带自我保护的游戏面对注入型 DLL 时的常见做法。
-
-**影响**
-
-- **任何放在 DETACH / `atexit` 里的代码在本游戏上等于死代码**，包括：
-  - `transparent_jitter::shutdown()` 的会话汇总行 —— 该功能上线以来日志里从未出现过；
-  - `DetourDetach` 的钩子摘除（进程即将结束，不影响运行；但「卸载钩子」这条路径从未被执行过，
-    任何依赖它的推断都不成立）；
-  - `blog::shutdown()` 的收尾（日志结尾不是它刷出来的，而是靠周期性 flush）。
-- 因此**不能用「退出时打一行汇总」作为任何功能的观测手段** —— 看起来最自然的位置恰好不执行。
-
-**推进需要**
-
-- 会话级统计必须改成**运行期低频输出**（心跳），不能依赖退出路径。
-- 若确实需要在退出时做事，必须先证明哪种退出方式会执行 DETACH。已知它并非**永远**不执行
-  （有过一次记录到 DETACH 期的运行）⇒ 排查任何「退出时没生效」的问题时，
-  **必须先确认这次退出到底走没走到 DETACH**，不能假设。
-
-**相关代码位置**
-
-- `Dx11FsrBridge/Dx11FsrBridge.cpp`：`DllMain` 的 `DLL_PROCESS_DETACH` 分支、`hooked_present`
-- `Dx11FsrBridge/TransparentJitterHook.cpp`：`shutdown()`
-- `Dx11FsrBridge/BridgeLogger.cpp`：`blog::shutdown()`
 
 ---
 
@@ -1112,6 +906,36 @@ motion 写 `{-1, …}` 并派发（正确）；第 2 帧 depth 判「`1` 没变�
 
 **相关代码位置**：`Dx11FsrBridge/Dx11FsrBridge.cpp` 的 `clone_and_patch_vtable`、`cloned_vtable_capacity`、`k_idx_set_hdr_metadata`、七个 `g_original_*_by_vtable` 表。
 
+### 随包 OptiScaler 在启动期缺线程 TLS 槽导致崩溃（issue #20 `not planned` 关闭，绕过方案 `StreamlineSpoofing=false`，2026-11-23）
+
+**解决提交**：`f334ce7`《docs(open-issues): OptiScaler TLS 崩溃条目改为已关闭状态》
+
+**结论**：**无修复**。崩溃点在第三方二进制内部，本仓库没有可执行的修复动作，issue 已以 `not planned` 关闭。用户侧唯一可用的是**绕过**（`StreamlineSpoofing=false`，可选再加一份本地二进制补丁），本仓库不发布该补丁。以下技术结论保留，供下一个遇到同样崩溃的人检索，也作为报上游的起点。
+
+- 崩溃形态：2.5.0、Windows 11 Insider、RTX 3080，启用 OptiScaler 后启动即 `0xc0000005`；事件日志故障模块 `OptiScaler.dll`、模块内偏移 `0x3e87a`。该 DLL 的 SHA-256 与发布包内那份**逐字节相同** ⇒ 不是被替换或改过的版本。
+- 该偏移的指令是 `48 8B 04 C8`（`mov rax, [rax+rcx*8]`），按 `gs:[0x58]` 索引线程 TLS 数组 ⇒ 崩在 **`gs:[0x58]` 自身为空**，即该线程没有 TLS 数组；**不是**「索引越界」。同一 DLL 的静态 TLS 模板 `+0x14` 初值是 `0x80000000`，不是 `-2`（报告者实验里把 `-2` 写进去，那是合成值）。两个 TLS 回调的 RVA 为 `0x3349FC` / `0x335074`。
+- 报告者用以临时启动的 35 字节原地补丁落在指令边界上（`0x3E866..0x3E888`，收在 `jle` 末尾）。**本仓库不发布**上游二进制的十六进制补丁：组件链靠上游官方 SHA-256 锁定与校验，打补丁会让校验链失效，且每次上游发版都要重算地址。
+- **悬空的判别项（不得当成已确认）**：曾向报告者提出「只把 `StreamlineSpoofing` 设为 `false`、不打补丁，是否足够」，**始终未获答复**。这一条决定 TLS 路径是唯一触发点还是两个触发点之一，关闭时仍未答。
+- **「桥注入导致 TLS 缺失」不是结论**，也不能反过来当成「已排除」：桥的两条加载路线都是 `LoadLibrary`，桥先于 OptiScaler 载入，并会在每个模块加载完成时改写其 `LoadLibrary*` / `GetProcAddress` 导入表 —— 但**没有任何证据**把这件事与缺 TLS 槽联系起来。
+- 继续下推需报给上游 OptiScaler 仓库，并附上面三项证据（指令语义、静态 TLS 模板 `+0x14` 初值、两个回调 RVA）；Windows 11 Insider（Build 29704）是否相关仍未确认，若上游需要应补一个稳定版 Windows 的对照。
+
+**相关代码位置**：触发点不在本仓库代码内。桥侧只有注入与导入表改写（`Dx11FsrBridge/Dx11FsrBridge.cpp` 的模块加载钩子）。
+
+### 本游戏退出路径不执行 `DllMain(DLL_PROCESS_DETACH)` 与 CRT `atexit`（平台事实，会话统计已改为运行期心跳，2026-11-23）
+
+**解决提交**：`fbf650e`《fix(bridge): 透明队列抖动的会话汇总改为运行期输出（每 30 秒）》（缓解）。本条**不是可修的缺陷**，是必须遵守的平台事实。
+
+**结论**：进程结束时 `DllMain(DLL_PROCESS_DETACH)` 与 CRT `atexit` 处理器**都不执行**（实测 2026-11-23，一局约 1 分 34 秒）。已按此事实改掉唯一依赖退出路径的功能：会话统计改为运行期低频输出（`transparent_jitter_stats periodic=1 period_s=30`），不再依赖退出路径。
+
+- **判据**（任一命中即说明 DETACH 期代码跑过）：日志里出现**不含 `periodic=` 的** `transparent_jitter_stats` 行、`[SHUTDOWN]`、`uninstall_hooks`、`blog_shutdown`。**26 份历史日志里这几项各 0 命中**，而每一份都有安装期行。
+  ⚠️ **必须排除 `periodic=1` 的行**：该前缀另有**运行期心跳**输出（字段 `period_s` / `calls_total` / `overridden_total` / `saw_*_sticky` / `has_obs` / `last_value` / `dispatch_total`，每 30 秒一次）。心跳与退出路径无关，把它当判据会得到**必然为真**的假阳性。
+- 同一局的侧车诊断 trace 也停在安装期，`DETACH` 阶段一行都没有；同时**没有**错误通道记录 ⇒ 是「没执行」，不是「执行了但写入失败」。启动器日志里没有结束游戏/终止进程的记录，也没有崩溃记录 ⇒ 是**游戏自己在退出时终止进程**，这是带自我保护的游戏面对注入型 DLL 时的常见做法。
+- **影响**：**任何放在 DETACH / `atexit` 里的代码在本游戏上等于死代码**，包括 `transparent_jitter::shutdown()` 的会话汇总行、`DetourDetach` 的钩子摘除（「卸载钩子」这条路径从未被执行 ⇒ 任何依赖它的推断都不成立）、`blog::shutdown()` 的收尾（日志结尾不是它刷出来的，而是靠周期性 flush）。⇒ **不能用「退出时打一行汇总」作为任何功能的观测手段**。
+- **配套的三条结构性事实**（原登记在上游退出卡死条目里，与本事实同源，只在此处保留）：OptiScaler `dllmain.cpp` 的 `DLL_PROCESS_DETACH` 里所有 hook 卸载被注释（注释说明 "causing issues during shutdown"）；`CreateThread(getGpuInfo)` 句柄丢弃、无法等待；`isShuttingDown` 只是标志，没有真正的线程 join。
+- **例外（不要当成永远不执行）**：有过一次记录到 DETACH 期的运行 ⇒ 排查任何「退出时没生效」的问题时，**必须先确认这次退出到底走没走到 DETACH**，不能假设。
+
+**相关代码位置**：`Dx11FsrBridge/Dx11FsrBridge.cpp` 的 `DllMain` 的 `DLL_PROCESS_DETACH` 分支、`hooked_present`、运行期心跳的发射点；`Dx11FsrBridge/TransparentJitterHook.cpp` 的 `shutdown()`；`Dx11FsrBridge/BridgeLogger.cpp` 的 `blog::shutdown()`。
+
 ### NGX 后端的画面与平台验证（2026-11-13）
 
 **解决提交**：`40a6d8e`《fix(ngx): NgxHdr 默认改为 0，避免 IsHDR 导致的拖影》、`d76a437`《feat(ngx): 新增 D3D11 NGX (DLSS) 超分后端》、`9e1d301`《chore(release): 版本号迭代到 2.5.0》。
@@ -1184,6 +1008,11 @@ motion 写 `{-1, …}` 并派发（正确）；第 2 帧 depth 判「`1` 没变�
 - 注意：本次是通过诊断开关构造的失败。正常路径下 §4 的区间查询已能选到合法档位
   （同日 21:51 实测 0.999 精度 `picked=DLAA` → `create_feature ok=1`），
   因此该重试路径在未注入失败的会话中通常不会触发 —— 这是预期行为，不是未生效。
+
+- **判据若失效会长这样**（原按「未验证」登记的三条症状，实测通过后并入本条，供日后排障对照）：
+  ① **自愈不生效** —— 有 `key_fail retry_eligible=1` 但**没有** `key_retry` 行 ⇒ 说明 key 判据恒假；
+  ② **自愈了但不出图** —— 有 `key_retry_result ok=1` 而 `DISPATCH_OK` 仍为 0；
+  ③ **反复重试造成卡顿** —— `key_retry` 的出现频次高于每 2 秒一次（最小重试间隔 2000 ms 失效）。
 
 - 缺陷原状（用户提供的事故日志）：`create_feature ok=0 rc=0xBAD00010` 后，用户把渲染精度
   由 0.999 改回 0.5，日志仍 `DISPATCH_FAILED` 一路失败到结束 —— 只能重启游戏。
@@ -1289,6 +1118,32 @@ motion 写 `{-1, …}` 并派发（正确）；第 2 帧 depth 判「`1` 没变�
   ⇒ 画质优劣未验证。`ratio ≤ 1.0` 仍返回 DLAA，两分支刻意分开。
 - **覆盖范围有限**：一台机器、一个 DLSS 版本、3840x2160 一种分辨率；
   external provider 的单例回退对照未做。
+
+### 帧生成开启 HDR 时画面发灰（上游 OptiScaler 缺陷，本地补丁绕过并实测通过，2026-11-12）
+
+**解决提交**：`d95e4e1`《docs(open-issues): 记录帧生成 HDR 发灰的上游根因与本地绕过方案》（根因与绕过方案入库；补丁本身改的是 OptiScaler 源码，不在本仓库）
+
+**结论**：已定位为上游 OptiScaler 缺陷，本仓库已用本地补丁绕过并**实机实测通过**。
+
+- **现象**：HDR10 输出 + `FGInput=Upscaler` + `FGOutput=DLSSG`（XeFG 相同）时画面整体发灰、对比度塌陷；把 `FGOutput` 改成 `nofg` 立刻恢复正常。与是否真的开启插帧无关 —— 即使菜单里不启用帧生成，只要 `FGOutput != nofg` 就发灰。
+- **根因**：`Dx11wDx12` 互操作路径下真正上屏的是 FG 交换链（`_CopyDx11BackBufferToShared` → `_CopyDx11SharedToDx12FGBackBuffer` → `_fgSwapChain->Present`），但 `_fgSwapChain` 的 HDR 色彩空间**从未被设置**。游戏调用的是 `WrappedIDXGISwapChain4::SetColorSpace1`，它只转发给真实 D3D11 交换链；`Dx11wDx12SC::SetColorSpace1` 虽实现了转发到 `_fgSwapChain` 的逻辑，但实测调用次数为 **0** ⇒ 后缓冲是 PQ 编码、呈现链按 SDR 解释，画面发灰。
+- **修复**：在 `Dx11wDx12SC::Present` 首帧把 `State::outputColorSpace`（`WrappedIDXGISwapChain4` 记录的游戏设置值）同步给 `_fgSwapChain`，并加 `_fgColorSpaceSynced` 保证只做一次。补丁 +34 行，改 `dx11_with_dx12_sc.cpp` / `.h` 两个文件。
+- **验证**：修复后日志出现 `FG swapchain colour space set to 12`（12 = `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`），**仅首帧一次**；实机确认不再发灰。对照：官方 nightly-20261106（commit `d6b02459`）原版同样发灰，加此补丁后正常。
+- **上游状态**：已检索 OptiScaler 全部 issue（`HDR+swapchain` / `HDR+framegen` / `HDR state:open` / `washed`），无相关报告；上游 master 至今仍是原始实现。
+- **维护要点**：构建必须用与已部署依赖匹配的 commit —— 用 master HEAD 会因 59 个提交差异导致 Streamline 初始化崩溃（日志 `Exception detected` + 迷你转储）；项目默认 `PlatformToolset=v143`（VS 2022），只有 VS 18 的环境需改为 `v145`；上游若修复此处，本地补丁即可移除。
+
+### 游戏退出后进程卡死需手动结束（上游 OptiScaler 缺陷，issue #512 未修，本仓库无动作，2026-11-12）
+
+**解决提交**：`02a36b2`《docs(open-issues): 记录游戏退出后进程卡死属上游 OptiScaler 缺陷》
+
+**结论**：上游 OptiScaler 缺陷，本仓库无法从桥侧修复。**已归档，不再投入。**
+
+- **现象**：关闭游戏窗口后 `YuanShen.exe` 残留，占用 4–5 GB 内存，必须任务管理器「结束任务」才能再次启动。每次退出都发生。
+- **对照实验**：关闭 OptiScaler 后进程 3 秒内正常退出；开启时残留进程表现为线程数 1、模块数 0、`Stop-Process -Force` 被拒绝（内核已标记 terminating）。
+- **根因**：OptiScaler.log 最后一行是 `DLSSG_Common::Deactivate`，之后无输出。该函数（`framegen/dlssg/DLSSG_Common.cpp:32`）以 `queueParallelismMode = eBlockPresentingClientQueue` 调用 `sl::DLSSGSetOptions()`，上游在此处自带注释 `// Potential crash point on exit`。进程退出期间 present 队列已不可用，于是永久阻塞。
+- **上游状态**：issue #512（2025-06-09，已关闭）报告了同一现象，维护者回复 "known issue ... Will be eventually fixed"，此后 5 个月无修复。
+- **为何不修**：阻塞发生在 OptiScaler 自身的 DLL 卸载路径，桥无法介入。
+- **配套的三条结构性事实**（`dllmain.cpp`：`DLL_PROCESS_DETACH` 里 hook 卸载被注释、`getGpuInfo` 线程句柄丢弃、`isShuttingDown` 无 join）与本仓库的退出路径约束同源，已并入本区《本游戏退出路径不执行 `DllMain(DLL_PROCESS_DETACH)` 与 CRT `atexit`》条目，不在此重复。
 
 ### 发布管线不启用 NGX 构型（2026-11-10）
 
