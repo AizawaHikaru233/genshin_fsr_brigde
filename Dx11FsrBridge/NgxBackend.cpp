@@ -3928,7 +3928,7 @@ static void zc_evaluate(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
             // ★ 已知未覆盖（与输出方向同理）：这里只查 OM，不查「是否同时被绑成 UAV」。若游戏
             //   把同一张纹理也绑成 UAV，NGX 的 SRV 读与那个 UAV 写并发属于未定义读。诊断构建有
             //   一条只记录不处置的取证行覆盖**输出**方向（`ngx_zero_copy uav_hit`）；颜色方向
-            //   目前只有本行注释作为已知风险登记（docs/OPEN-ISSUES.md §15 待办第 3 条）。
+            //   目前只有本行注释作为已知风险登记（本项未验证、无修复计划）。
             inst.zc_reason_in = L"om_bound";
         }
         else
