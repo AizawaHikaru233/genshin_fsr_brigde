@@ -1914,10 +1914,21 @@ inline const char *draw_entry_filter_state_name()
     return draw_entry_filter_configured() ? "on" : "off";
 }
 
+// 2026-12-04（热路径瘦身）：2 的幂 stride（如默认 64）用位掩码替代 64 位整数除法；
+// 非 2 的幂仍走精确取模，语义逐位等价。
+inline bool stride_divides(std::uint64_t sequence, std::uint32_t stride)
+{
+    return (stride & (stride - 1u)) == 0u
+        ? ((sequence & static_cast<std::uint64_t>(stride - 1u)) == 0u)
+        : ((sequence % stride) == 0u);
+}
+
 // **入口判据**（每次内省调用一次，零 COM）：
 //   - `element_count == 3` ⇒ 放行（真机里唯一有 hits 的桶）；
 //   - 过滤器未生效（ini 关 / 已自我证伪）⇒ 放行（**原路径**，fail-open）；
 //   - 否则按 canary 步长抽样：抽中 ⇒ 放行并标记 `canary`；未抽中 ⇒ `admitted=false`。
+// 2026-12-04：skipped/canary 统计计数在无诊断发布构建下仅门控进 DIAGNOSTICS，
+// 省去每次非 3 顶点绘制上的第二条原子 lock xadd；诊断构建与单测语义不变。
 inline DrawEntryAdmit draw_entry_filter_admit(std::uint32_t element_count)
 {
     DrawEntryAdmit result;
@@ -1929,7 +1940,9 @@ inline DrawEntryAdmit draw_entry_filter_admit(std::uint32_t element_count)
     if (stride == 0)
     {
         // 不放行 canary：判据被完全信任（**保险此时只能记账**，见上面的诚实标注）。
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
         detail::g_entry_filter_skipped.fetch_add(1, std::memory_order_relaxed);
+#endif
         result.admitted = false;
         return result;
     }
@@ -1937,14 +1950,18 @@ inline DrawEntryAdmit draw_entry_filter_admit(std::uint32_t element_count)
     {
         const std::uint64_t sequence =
             detail::g_entry_filter_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
-        if ((sequence % stride) != 0)
+        if (!stride_divides(sequence, stride))
         {
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
             detail::g_entry_filter_skipped.fetch_add(1, std::memory_order_relaxed);
+#endif
             result.admitted = false;
             return result;
         }
     }
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     detail::g_entry_filter_canary.fetch_add(1, std::memory_order_relaxed);
+#endif
     result.canary = true;
     return result;
 }
@@ -2219,7 +2236,9 @@ inline PsGateAdmit ps_gate_admit(std::uint64_t ps_key)
     const std::uint32_t stride = detail::g_ps_gate_stride.load(std::memory_order_relaxed);
     if (stride == 0)
     {
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
         detail::g_ps_gate_skipped.fetch_add(1, std::memory_order_relaxed);
+#endif
         result.admitted = false;
         return result;
     }
@@ -2227,14 +2246,18 @@ inline PsGateAdmit ps_gate_admit(std::uint64_t ps_key)
     {
         const std::uint64_t sequence =
             detail::g_ps_gate_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
-        if ((sequence % stride) != 0)
+        if (!stride_divides(sequence, stride))
         {
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
             detail::g_ps_gate_skipped.fetch_add(1, std::memory_order_relaxed);
+#endif
             result.admitted = false;
             return result;
         }
     }
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     detail::g_ps_gate_canary.fetch_add(1, std::memory_order_relaxed);
+#endif
     result.canary = true;
     return result;
 }

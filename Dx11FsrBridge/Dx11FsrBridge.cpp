@@ -9690,7 +9690,8 @@ std::optional<TargetUpscalerDrawInfo> inspect_target_upscaler_draw(UINT element_
 std::optional<TargetUpscalerDrawInfo> inspect_target_upscaler_draw_on_demand(
     ID3D11DeviceContext *context,
     UINT element_count,
-    const perf_probe::DrawShapeMarkArmed &draw_shape_mark = perf_probe::DrawShapeMarkArmed {})
+    const perf_probe::DrawShapeMarkArmed &draw_shape_mark = perf_probe::DrawShapeMarkArmed {},
+    const perf_probe::DrawEntryAdmit *prechecked_entry_admit = nullptr)
 {
     // 【诊断】B106 漏斗（默认关，跟 `PerfProbe` 总开关）：给这条函数的**每一道判定**
     // 之后"还剩多少"记一个抽样计数 ⇒ 才能回答"哪一道最便宜且最有区分度"。
@@ -9741,7 +9742,9 @@ std::optional<TargetUpscalerDrawInfo> inspect_target_upscaler_draw_on_demand(
     //     漏斗行 `… | entry_filter=… stride=… skip=… canary=… non3_id=… disable_ec=… disable_entry=…`。
     // =======================================================================
     const perf_probe::DrawEntryAdmit entry_admit =
-        perf_probe::draw_entry_filter_admit(element_count);
+        prechecked_entry_admit != nullptr
+            ? *prechecked_entry_admit
+            : perf_probe::draw_entry_filter_admit(element_count);
     if (!entry_admit.admitted)
         return std::nullopt;
     // 【诊断】B107 形状分桶：`hooked_draw_*` 已经在钩子入口用**调用实参**算好了形状
@@ -10262,11 +10265,12 @@ std::optional<TargetUpscalerDrawInfo> inspect_target_upscaler_draw_on_demand(
 std::optional<TargetUpscalerDrawInfo> inspect_target_upscaler_draw(
     ID3D11DeviceContext *context,
     UINT element_count,
-    const perf_probe::DrawShapeMarkArmed &draw_shape_mark = perf_probe::DrawShapeMarkArmed {})
+    const perf_probe::DrawShapeMarkArmed &draw_shape_mark = perf_probe::DrawShapeMarkArmed {},
+    const perf_probe::DrawEntryAdmit *prechecked_entry_admit = nullptr)
 {
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
     if (g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state)
-        return inspect_target_upscaler_draw_on_demand(context, element_count, draw_shape_mark);
+        return inspect_target_upscaler_draw_on_demand(context, element_count, draw_shape_mark, prechecked_entry_admit);
 #endif
 #if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
     const std::uint64_t fast_target_hash = g_mode2_fast_target_ps_hash.load(std::memory_order_relaxed);
@@ -15263,6 +15267,30 @@ void note_family_notify(bool handled, const TargetUpscalerDrawInfo *target_draw_
 
 void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT index_count, UINT start_index_location, INT base_vertex_location)
 {
+    static std::atomic_bool hook_logged { false };
+#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME) && !defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS) && \
+    !defined(DX11FSRBRIDGE_FINAL_SCENE_PROBE) && defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
+    // 2026-12-04（CPU 热路径快出口）：无诊断 Release 模式下，全游戏 ~92% 非 3 顶点绘制在
+    // draw_entry_filter_admit 拒绝后必然直通原函数（后续 7 处检查均对 count!=3 或 mode==2 为空操作）。
+    // 提前尾调用直通，省去 std::optional 构造、多层分支与闭包准备；canary 放行时把结果透传下去，
+    // 避免被二次过滤、保持自我证伪保险语义完整。
+    // 说明（诚实记录）：帧数收益尚未经无诊断构建 + PresentMon 实测。
+    perf_probe::DrawEntryAdmit prechecked_admit {};
+    const perf_probe::DrawEntryAdmit *prechecked_admit_ptr = nullptr;
+    if (index_count != 3 &&
+        hook_logged.load(std::memory_order_relaxed) &&
+        !g_config.hdr_composite_probe &&
+        g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state)
+    {
+        prechecked_admit = perf_probe::draw_entry_filter_admit(index_count);
+        if (!prechecked_admit.admitted)
+        {
+            g_original_draw_indexed(context, index_count, start_index_location, base_vertex_location);
+            return;
+        }
+        prechecked_admit_ptr = &prechecked_admit;
+    }
+#endif
     // 【诊断】PerfProbe：draw 钩子整体（**抽样**计时，绝不逐 draw 取时间）。
     // 放在函数最前面 ⇒ 所有 return 路径都被计入（这正是要测的"钩子总开销"）。
     // ⚠️ 2026-09-27（B105）：直方图槽 0 的落桶**搬进了 SampledScope 的析构**
@@ -15300,7 +15328,6 @@ void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT in
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
     capture_runtime_snapshot_if_requested();
 #endif
-    static std::atomic_bool hook_logged { false };
     if (!hook_logged.load(std::memory_order_relaxed) &&
         !hook_logged.exchange(true, std::memory_order_relaxed))
         LOG_INFO(blog::cat::core, "draw_indexed_hook_active");
@@ -15324,7 +15351,13 @@ void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT in
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     perf_inspect_scope.start();
 #endif
+#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME) && !defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS) && \
+    !defined(DX11FSRBRIDGE_FINAL_SCENE_PROBE)
+    const auto target_draw_info =
+        inspect_target_upscaler_draw(context, index_count, perf_draw_shape, prechecked_admit_ptr);
+#else
     const auto target_draw_info = inspect_target_upscaler_draw(context, index_count, perf_draw_shape);
+#endif
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     perf_inspect_scope.stop();
 #endif
@@ -15385,6 +15418,27 @@ void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT in
 // ---------------------------------------------------------------------------
 void STDMETHODCALLTYPE hooked_draw(ID3D11DeviceContext *context, UINT vertex_count, UINT start_vertex_location)
 {
+    static std::atomic_bool hook_logged { false };
+#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME) && !defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS) && \
+    !defined(DX11FSRBRIDGE_FINAL_SCENE_PROBE) && defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
+    // 2026-12-04（CPU 热路径快出口）：与 hooked_draw_indexed 同构，非 3 顶点被入口过滤器拒绝时
+    // 直接尾调用原函数返回；canary 放行时透传结果避免二次过滤。
+    perf_probe::DrawEntryAdmit prechecked_admit {};
+    const perf_probe::DrawEntryAdmit *prechecked_admit_ptr = nullptr;
+    if (vertex_count != 3 &&
+        hook_logged.load(std::memory_order_relaxed) &&
+        !g_config.hdr_composite_probe &&
+        g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state)
+    {
+        prechecked_admit = perf_probe::draw_entry_filter_admit(vertex_count);
+        if (!prechecked_admit.admitted)
+        {
+            g_original_draw(context, vertex_count, start_vertex_location);
+            return;
+        }
+        prechecked_admit_ptr = &prechecked_admit;
+    }
+#endif
     // 【诊断】PerfProbe：与 hooked_draw_indexed 同一处置（抽样计时，含所有 return 路径；
     // 直方图槽 0 的落桶在 SampledScope 析构里，见 B105）。
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
@@ -15410,7 +15464,6 @@ void STDMETHODCALLTYPE hooked_draw(ID3D11DeviceContext *context, UINT vertex_cou
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
     capture_runtime_snapshot_if_requested();
 #endif
-    static std::atomic_bool hook_logged { false };
     if (!hook_logged.load(std::memory_order_relaxed) &&
         !hook_logged.exchange(true, std::memory_order_relaxed))
         LOG_INFO(blog::cat::core, "draw_hook_active");
@@ -15432,7 +15485,13 @@ void STDMETHODCALLTYPE hooked_draw(ID3D11DeviceContext *context, UINT vertex_cou
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     perf_inspect_scope.start();
 #endif
+#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME) && !defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS) && \
+    !defined(DX11FSRBRIDGE_FINAL_SCENE_PROBE)
+    const auto target_draw_info =
+        inspect_target_upscaler_draw(context, vertex_count, perf_draw_shape, prechecked_admit_ptr);
+#else
     const auto target_draw_info = inspect_target_upscaler_draw(context, vertex_count, perf_draw_shape);
+#endif
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     perf_inspect_scope.stop();
 #endif
