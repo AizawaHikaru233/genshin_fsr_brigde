@@ -89,6 +89,10 @@ bool g_uses_on12_queue = false;   // 恒 false：On12 引导路径已移除（�
 // 画面交替）——安装器/芙芙启动器按显卡写入 ini Ffx12AsyncUpscale=0（RDNA2）或
 // =1（其他显卡）；此处缺省值为非 RDNA2 的默认。
 bool g_async_upscale = true;
+// 2026-12-04（Ffx12ComputeQueue，opt-in，默认 false）：请求使用 D3D12_COMMAND_LIST_TYPE_COMPUTE。
+// 仅在 init_locked 创建队列时读取（启动期常量）；实际落位类型写入 g_queue_type_name（失败自动回退 "direct"）。
+std::atomic_bool g_compute_queue { false };
+std::atomic<const char *> g_queue_type_name { "direct" };
 
 // ---- 输入颜色零拷贝（Ffx12ZeroCopy，opt-in，默认 0）----
 // 2026-11-28（Stage 1）：桥在 CreateTexture2D 钩子里给游戏颜色纹理注入
@@ -2960,20 +2964,49 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
     std::printf("[sdk234] init: d3d12 device ok\n");
     std::fflush(stdout);
 #endif
+    D3D12_COMMAND_LIST_TYPE active_queue_type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    const auto try_create_queue_and_cmd = [&](D3D12_COMMAND_LIST_TYPE qtype) -> bool
     {
+        g_cmdlist.Reset();
+        g_allocator.Reset();
+        g_queue.Reset();
         D3D12_COMMAND_QUEUE_DESC qd {};
-        qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        qd.Type = qtype;
         qd.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
         if (FAILED(g_d12dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&g_queue))))
             return false;
+        if (FAILED(g_d12dev->CreateCommandAllocator(qtype, IID_PPV_ARGS(&g_allocator))))
+            return false;
+        if (FAILED(g_d12dev->CreateCommandList(0, qtype, g_allocator.Get(), nullptr,
+                                               IID_PPV_ARGS(&g_cmdlist))))
+            return false;
+        // CreateCommandList 创建的 cmdlist 处于 open 状态；Reset 要求 closed → 创建后立即 Close
+        if (FAILED(g_cmdlist->Close()))
+            return false;
+        return true;
+    };
+    if (g_compute_queue.load(std::memory_order_relaxed))
+    {
+        if (try_create_queue_and_cmd(D3D12_COMMAND_LIST_TYPE_COMPUTE))
+        {
+            active_queue_type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        }
+        else
+        {
+            sdk_note(L"compute queue create failed stage=init, fallback=direct");
+            if (!try_create_queue_and_cmd(D3D12_COMMAND_LIST_TYPE_DIRECT))
+                return false;
+        }
     }
-    if (FAILED(g_d12dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_allocator))))
-        return false;
-    if (FAILED(g_d12dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_allocator.Get(), nullptr,
-                                           IID_PPV_ARGS(&g_cmdlist))))
-        return false;
-    // CreateCommandList 创建的 cmdlist 处于 open 状态；Reset 要求 closed → 创建后立即 Close
-    g_cmdlist->Close();
+    else
+    {
+        if (!try_create_queue_and_cmd(D3D12_COMMAND_LIST_TYPE_DIRECT))
+            return false;
+    }
+    g_queue_type_name.store(
+        active_queue_type == D3D12_COMMAND_LIST_TYPE_COMPUTE ? "compute" : "direct",
+        std::memory_order_relaxed);
+    sdk_note(L"d3d12 queue ready type=%S", g_queue_type_name.load(std::memory_order_relaxed));
     g_cmdlist_open = false;
     if (FAILED(g_d12dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_fence))))
         return false;
@@ -3142,9 +3175,9 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
     {
         for (On12CommandSlot &slot : g_on12_command_slots)
         {
-            if (FAILED(g_d12dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+            if (FAILED(g_d12dev->CreateCommandAllocator(active_queue_type,
                                                          IID_PPV_ARGS(&slot.allocator))) ||
-                FAILED(g_d12dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                FAILED(g_d12dev->CreateCommandList(0, active_queue_type,
                                                     slot.allocator.Get(), nullptr,
                                                     IID_PPV_ARGS(&slot.list))) ||
                 FAILED(slot.list->Close()))
@@ -3384,6 +3417,7 @@ void shutdown()
     g_uses_on12_queue = false;
     g_gpu_only_transport_available = false;
     g_queue.Reset();
+    g_queue_type_name.store("direct", std::memory_order_relaxed);
     g_d12dev.Reset();
     // preload 缓存：**每个**候选句柄都要释放。旧实现只 FreeLibrary(g_sdk_module)，
     // 而 g_sdk_module 只是 g_preloaded 里第一个命中项，其余候选（默认 4.1.1 + 402c
@@ -3469,6 +3503,7 @@ void recover_device_removed_locked()
     g_shared_fence_value = 0;
     g_d12dev.Reset();
     g_queue.Reset();
+    g_queue_type_name.store("direct", std::memory_order_relaxed);
     g_allocator.Reset();
     g_cmdlist.Reset();
     g_fence.Reset();
@@ -3811,6 +3846,16 @@ bool async_upscale_enabled()
 {
     std::lock_guard<std::timed_mutex> lock(g_mutex);
     return g_async_upscale;
+}
+
+void set_compute_queue(bool enable)
+{
+    g_compute_queue.store(enable, std::memory_order_relaxed);
+}
+
+const char *queue_type_name()
+{
+    return g_queue_type_name.load(std::memory_order_relaxed);
 }
 
 bool zero_copy_last_in()

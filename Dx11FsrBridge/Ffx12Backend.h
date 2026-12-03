@@ -181,6 +181,16 @@ bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::u
 void set_async_upscale(bool enable);
 bool async_upscale_enabled();
 
+// 2026-12-04（选项 B，Ffx12ComputeQueue，opt-in，默认 0）：
+// true = 使用 D3D12_COMMAND_LIST_TYPE_COMPUTE 队列执行 FFX12（创建失败时自动回退 DIRECT）；
+// false（默认）= 使用 D3D12_COMMAND_LIST_TYPE_DIRECT。
+// RX 9070 XT E1 实测：4.1.2/3.1.6/2.3.4 在 COMPUTE 队列均 diff_pixels=0 且 D3D12 校验 0 错；
+// 异步交叠（Ffx12AsyncUpscale=1）下与 D3D11 ROP/UI 负载并行有硬件 ACE 交叠收益，
+// 同步模式（Ffx12AsyncUpscale=0）下无交叠且单次耗时略慢 ~70 us，仅建议配合异步模式测试。
+void set_compute_queue(bool enable);
+// 实际已建队列类型名（"compute" / "direct"），无锁只读（供启动横幅与日志上报）。
+const char *queue_type_name();
+
 // ---- 输入颜色零拷贝（Ffx12ZeroCopy，opt-in，默认 0）----
 // 2026-11-28（Stage 1）：桥在 `ID3D11Device::CreateTexture2D` 钩子里给游戏自己创建的颜色
 // 纹理注入 SHARED|SHARED_NTHANDLE(0x802)；后端在 dispatch 时用同一套 `open_shared_nt`

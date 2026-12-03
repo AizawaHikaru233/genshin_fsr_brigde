@@ -471,6 +471,31 @@ motion 写 `{-1, …}` 并派发（正确）；第 2 帧 depth 判「`1` 没变�
 
 ---
 
+## 18. `Ffx12ComputeQueue`（D3D12 异步计算队列，实验键，默认 `0`）：仅在 RX 9070 XT 实测，跨厂商与正式帧率 A/B 待补
+
+**现状**：`Dx11FsrBridge.ini` 的 `[Dx11FsrBridge]` 段新增实验键 `Ffx12ComputeQueue`（默认 `0`）。
+
+- 键=`0`（默认）：继续使用 `D3D12_COMMAND_LIST_TYPE_DIRECT`，行为与改动前一致；启动横幅打印 `queue=direct`。
+- 键=`1`：在 `Ffx12Backend.cpp` 的 `init_locked()` 中尝试以 `D3D12_COMMAND_LIST_TYPE_COMPUTE` 创建队列与 3 槽命令环（创建失败时自动回退 `DIRECT`）；启动横幅打印 `queue=compute`（回退时为 `queue=direct`）。`dispatch_gpu_shared` 内的资源屏障全部为 `COMMON <-> NON_PIXEL_SHADER_RESOURCE / UNORDERED_ACCESS`，与 `COMPUTE` 队列契约兼容。
+- **部署脚本例外**：`scripts/Deploy-Bridge.ps1` 的 `$configValues` **有意不包含**本键（与 `Ffx12ZeroCopy` / `NgxRefuseUnsupported` 同理，避免部署覆盖用户手改的 opt-in）。
+
+**已实测（2026-12-04，AMD Radeon RX 9070 XT，`0x1002` / `0x7550`）**：
+
+- **E1 离线探针**（实包 `amd_fidelityfx_upscaler_dx12.dll`）：
+  - D3D12 Debug Layer 校验：`4.1.2` / `3.1.6` / `2.3.4` 三版本在 `COMPUTE` 队列上均 `init=1 rc=0`、`errors=0 warnings=0`；FSR 4.1.2 4K 输出与 `DIRECT` 逐像素完全一致（`diff_pixels=0`、`max_ch_diff=0`）。
+  - 交叠基准（`/O2`，无 Debug Layer，A/B/B/A）：同步无交叠时 `COMPUTE` 略慢约 70–80 µs（GPU `1264.2 µs` vs `1186.1 µs`）⇒ **仅建议配合 `Ffx12AsyncUpscale=1` 使用**；异步模式下与 `0.733 ms` D3D11 4K alpha-blend ROP/UI 负载并行时，`DIRECT` 几乎串行（`2.010–2.026 ms`），`COMPUTE` 经硬件 ACE 并行降至 `1.874–1.884 ms`（`−0.136 ms/帧`，`−6.8%`）；与 100% 占满 CU/TMU 的重度像素着色器并行时两者持平（差 0.4–0.7%）。
+- **E2 实机**（发布构建 + `Ffx12AsyncUpscale=1` + `Ffx12ComputeQueue=1` + `level=INFO`）：启动横幅命中 `FFX : FSR4.1.2  [OK]  queue=compute`，连续运行 `17,408` 帧（2 个实例、登录→大世界切换）、`ffx_rc=0`、0 `[ERROR]`，用户确认画面全程正常、无异常。
+
+**未验证 / 待办**：
+
+1. **跨厂商与多代 GPU 兼容性**：NVIDIA、Intel Arc 及 AMD RDNA2/RDNA3 尚未实测 `COMPUTE` 队列上的 FFX 派发稳定性与驱动开销（故默认保持 `0`）。
+2. **与 OptiScaler / OptiFG 共存**：尚未在加载 OptiScaler / OptiFG 的组合下实测 `Ffx12ComputeQueue=1`。
+3. **正式性能 A/B**：尚缺同场景无诊断构建 + PresentMon 的 `Ffx12ComputeQueue=0` vs `1` 三段 A/B 数据；在补齐跨厂商兼容性与 PresentMon A/B 之前不将默认值改为 `1`。
+
+**相关代码位置**：`Dx11FsrBridge/Ffx12Backend.h`（`set_compute_queue` / `queue_type_name`）、`Dx11FsrBridge/Ffx12Backend.cpp`（`g_compute_queue`、`g_queue_type_name`、`init_locked` 队列与命令环创建、`shutdown` / `recover_device_removed_locked` 复位）、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`load_config` 读取点与 `log_focus_block` 横幅）、`Dx11FsrBridge/Dx11FsrBridge.package.ini`。
+
+---
+
 ## 已解决
 
 ### NGX 参数袋（`NVSDK_NGX_Parameter` 虚表）厂商调用补 SEH 守卫（2026-11-24）
