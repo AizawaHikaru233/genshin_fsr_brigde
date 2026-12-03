@@ -9072,6 +9072,20 @@ bool need_create_texture_hook()
         g_config.ffx12_zero_copy;
 }
 
+// 2026-12-04（CPU 热路径精简）：cb0 快照链（CreateBuffer / Map / Unmap / UpdateSubresource +
+// register_cb0_for_jitter）安装的统一谓词。全仓审计证实 target_jitter_pixels 已为 0 调用者
+// （抖动统一走 Fsr2Il2CppHook），其余 g_buffer_info / g_buffer_snapshots 读者全部位于非 Release
+// 诊断转储或 g_config.ffx12_probe 下 ⇒ Release on-demand 默认模式无需 patch 这四个高频槽位。
+// 说明（诚实记录）：帧数收益尚未经无诊断构建 + PresentMon 实测。
+bool need_cb0_tracking_hooks()
+{
+#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
+    return !(g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state);
+#else
+    return true;
+#endif
+}
+
 void ensure_context_device_texture_hook(ID3D11DeviceContext *context)
 {
     if (!need_create_texture_hook() || context == nullptr)
@@ -9412,7 +9426,7 @@ std::optional<TargetUpscalerDrawInfo> try_upscaler_path_cache_fast(
 // cb0 注册（jitter map/unmap 快照链自愈）——完整识别与快速路径共用
 void register_cb0_for_jitter(ID3D11Buffer *constant_buffer)
 {
-    if (constant_buffer == nullptr)
+    if (!need_cb0_tracking_hooks() || constant_buffer == nullptr)
         return;
     D3D11_BUFFER_DESC desc {};
     constant_buffer->GetDesc(&desc);
@@ -9899,7 +9913,9 @@ std::optional<TargetUpscalerDrawInfo> inspect_target_upscaler_draw_on_demand(
     std::array<ID3D11ShaderResourceView *, 7> shader_resources {};
     ID3D11Buffer *constant_buffer = nullptr;
     context->PSGetShaderResources(0, static_cast<UINT>(shader_resources.size()), shader_resources.data());
-    context->PSGetConstantBuffers(0, 1, &constant_buffer);
+    const bool track_cb0 = need_cb0_tracking_hooks();
+    if (track_cb0)
+        context->PSGetConstantBuffers(0, 1, &constant_buffer);
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     perf_funnel.mark(perf_probe::FunnelStage::after_ps_query);
 #endif
@@ -9975,6 +9991,9 @@ std::optional<TargetUpscalerDrawInfo> inspect_target_upscaler_draw_on_demand(
     //   - `constant_buffer == nullptr` ⇒ desc 保持零初始化 ⇒ ByteWidth = 0 < 464 ⇒ 同上被拒。
     // ⇒ 不满足本条判据的 draw 在两套签名下**都必被拒** ⇒ 前移不改变任何 draw 的最终结果。
     // 收益：省掉 `RSGetViewports` + 读 2 个 RTV + 读 7 个 SRV（把 `GetDesc` 提前，总次数不变）。
+    // 2026-12-04：!track_cb0 时在正缓存快路径未命中后才补查 cb0，省掉每帧快路径上的 PSGetConstantBuffers + Release。
+    if (!track_cb0)
+        context->PSGetConstantBuffers(0, 1, &constant_buffer);
     D3D11_BUFFER_DESC constant_buffer_description {};
     if (constant_buffer != nullptr)
         constant_buffer->GetDesc(&constant_buffer_description);
@@ -15781,10 +15800,15 @@ void install_context_hooks(ID3D11DeviceContext *context)
         { k_idx_ps_set_shader, reinterpret_cast<void *>(&hooked_ps_set_shader) },
         { k_idx_draw_indexed, reinterpret_cast<void *>(&hooked_draw_indexed) },
         { k_idx_draw, reinterpret_cast<void *>(&hooked_draw) },
-        { k_idx_map, reinterpret_cast<void *>(&hooked_map) },
-        { k_idx_unmap, reinterpret_cast<void *>(&hooked_unmap) },
-        { k_idx_update_subresource, reinterpret_cast<void *>(&hooked_update_subresource) },
     };
+    if (need_cb0_tracking_hooks())
+    {
+        patches.insert(patches.end(), {
+            { k_idx_map, reinterpret_cast<void *>(&hooked_map) },
+            { k_idx_unmap, reinterpret_cast<void *>(&hooked_unmap) },
+            { k_idx_update_subresource, reinterpret_cast<void *>(&hooked_update_subresource) },
+        });
+    }
 #if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
     // Release on-demand 默认模式（mode==2 && on_demand_state）下，PSSetShaderResources /
     // PSSetConstantBuffers / RSSetViewports / OMSetRenderTargets* 钩子函数体本身就是
@@ -16537,9 +16561,12 @@ void install_device_hooks(ID3D11Device *device)
         g_original_create_compute_shader = reinterpret_cast<create_compute_shader_fn>(vtable[k_idx_device_create_compute_shader]);
 
     std::vector<std::pair<std::size_t, void *>> patches {
-        { k_idx_device_create_buffer, reinterpret_cast<void *>(&hooked_create_buffer) },
         { k_idx_device_create_pixel_shader, reinterpret_cast<void *>(&hooked_create_pixel_shader) },
     };
+    if (need_cb0_tracking_hooks())
+    {
+        patches.emplace_back(k_idx_device_create_buffer, reinterpret_cast<void *>(&hooked_create_buffer));
+    }
     if (need_create_texture_hook())
     {
         patches.emplace_back(k_idx_device_create_texture_2d, reinterpret_cast<void *>(&hooked_create_texture_2d));
