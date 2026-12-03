@@ -2114,7 +2114,8 @@ inline DrawEntryFilterSnapshot read_draw_entry_filter()
 struct PsGateAdmit
 {
     bool admitted = true;
-    bool canary = false;   // true = 未学习过的 PS 被抽样放行（给门控自己取证）
+    bool canary = false;      // true = 未学习过的 PS 被抽样放行（给门控自己取证）
+    bool first_sight = false; // true = 首次见到的未知 PS 无条件放行一次（压 ~1s 窗口至 1 帧）
 };
 
 namespace detail
@@ -2128,10 +2129,20 @@ inline std::atomic<std::uint32_t> g_ps_gate_stride { 64 };
 inline std::atomic_uint64_t g_ps_gate_sequence { 0 };            // canary 抽样序号（非区间计数）
 inline std::atomic_uint64_t g_ps_gate_skipped { 0 };             // 区间：被门控拒掉的调用数
 inline std::atomic_uint64_t g_ps_gate_canary { 0 };              // 区间：被抽样放行的调用数
+inline std::atomic_uint64_t g_ps_gate_first_sight { 0 };         // 区间：首次见到未知 PS 而无条件放行的次数
 inline std::atomic_uint64_t g_ps_gate_learned { 0 };             // 区间：新学到的 PS 数
 inline std::atomic_uint64_t g_ps_gate_learned_via_canary { 0 };  // 区间：经 canary 才学到的 PS 数
 inline std::atomic<std::uint32_t> g_ps_gate_disable_reason { 0 }; // 0=none 1=overflow
 inline std::atomic_uint64_t g_ps_gate_disable_key { 0 };
+
+// 2026-12-04（OPEN-ISSUES §11）：无锁「已见未知 PS」环形表。
+// 为什么选 64 槽而非 8 槽：B107/B109 实测每帧 element_count==3 的全屏绘制约 ~38 次；
+// 若只用 8 槽，每帧超过 8 个非目标后处理 PS 会互相驱逐导致环形表抖动、退化为每帧放行。
+// 64 槽（512 B，2 的幂可用位掩码）可容纳整帧非目标全屏 PS；扫描上限按 min(cursor, 64) 截断，
+// 且白名单命中的热路径完全不触碰该表。
+inline constexpr std::size_t k_ps_gate_seen_slots = 64;
+inline std::atomic_uint64_t g_ps_gate_seen_keys[k_ps_gate_seen_slots] {};
+inline std::atomic_uint64_t g_ps_gate_seen_cursor { 0 };
 } // namespace detail
 
 // 门控状态名（写进汇总/漏斗行；`cold` = 还没有任何白名单条目）。
@@ -2217,10 +2228,33 @@ inline bool ps_gate_note_identified(std::uint64_t ps_key, bool canary)
     return ps_gate_learn(ps_key);
 }
 
+// 2026-12-04（OPEN-ISSUES §11）：查询并记录"首次见到的未知 PS"。
+// 返回 true = 该 key 当前不在已见环形表内（已写入下一槽位，调用方应无条件放行一次）；
+// 返回 false = 已见过，交给后续 stride 抽样/拒绝。
+// 并发极小窗口下两线程同时首次见到同一 key 最多多放行一次（fail-open，安全）。
+inline bool ps_gate_note_first_sight(std::uint64_t key)
+{
+    const std::uint64_t seen_total = detail::g_ps_gate_seen_cursor.load(std::memory_order_relaxed);
+    const std::size_t limit = seen_total < detail::k_ps_gate_seen_slots
+        ? static_cast<std::size_t>(seen_total)
+        : detail::k_ps_gate_seen_slots;
+    for (std::size_t i = 0; i < limit; ++i)
+    {
+        if (detail::g_ps_gate_seen_keys[i].load(std::memory_order_relaxed) == key)
+            return false;
+    }
+    const std::uint64_t slot_seq = detail::g_ps_gate_seen_cursor.fetch_add(1, std::memory_order_relaxed);
+    detail::g_ps_gate_seen_keys[slot_seq & (detail::k_ps_gate_seen_slots - 1)]
+        .store(key, std::memory_order_relaxed);
+    return true;
+}
+
 // **门控判据**（每次内省调用一次，零 COM、零锁）：
 //   - 拿不到当前 PS（`key == 0`：钩子没覆盖 / PSSetShader(nullptr)）⇒ 放行（fail-open）；
 //   - 门控已停用 / 白名单为空（冷启动）⇒ 放行；
 //   - PS 已在白名单 ⇒ 放行；
+//   - 未知 PS 首次出现（不在 64 槽已见环形表）⇒ 记录并无条件放行一次（`first_sight = true`），
+//     将切技能/新 shader 时的学习延迟由最坏 ~64 帧压到 1 帧；
 //   - 否则按 stride 抽样：抽中 ⇒ 放行并标 `canary`；未抽中 ⇒ `admitted = false`。
 inline PsGateAdmit ps_gate_admit(std::uint64_t ps_key)
 {
@@ -2233,6 +2267,14 @@ inline PsGateAdmit ps_gate_admit(std::uint64_t ps_key)
         return result;   // 冷启动：没有任何证据 ⇒ 一律放行
     if (ps_gate_contains(ps_key))
         return result;
+    if (ps_gate_note_first_sight(ps_key))
+    {
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+        detail::g_ps_gate_first_sight.fetch_add(1, std::memory_order_relaxed);
+#endif
+        result.first_sight = true;
+        return result;
+    }
     const std::uint32_t stride = detail::g_ps_gate_stride.load(std::memory_order_relaxed);
     if (stride == 0)
     {
@@ -2272,6 +2314,7 @@ struct PsGateSnapshot
     std::uint64_t disable_key = 0;
     std::uint64_t skipped = 0;
     std::uint64_t canary = 0;
+    std::uint64_t first_sight = 0;          // 本区间因首次见到未知 PS 而无条件放行的次数
     std::uint64_t learned_now = 0;          // 本区间新学到的 PS 数
     std::uint64_t learned_via_canary = 0;   // 本区间经 canary 才学到的 PS 数
 };
@@ -2292,6 +2335,7 @@ inline PsGateSnapshot snapshot_ps_gate()
     fill_ps_gate_state(snapshot);
     snapshot.skipped = detail::g_ps_gate_skipped.exchange(0, std::memory_order_relaxed);
     snapshot.canary = detail::g_ps_gate_canary.exchange(0, std::memory_order_relaxed);
+    snapshot.first_sight = detail::g_ps_gate_first_sight.exchange(0, std::memory_order_relaxed);
     snapshot.learned_now = detail::g_ps_gate_learned.exchange(0, std::memory_order_relaxed);
     snapshot.learned_via_canary =
         detail::g_ps_gate_learned_via_canary.exchange(0, std::memory_order_relaxed);
@@ -2305,6 +2349,7 @@ inline PsGateSnapshot read_ps_gate()
     fill_ps_gate_state(snapshot);
     snapshot.skipped = detail::g_ps_gate_skipped.load(std::memory_order_relaxed);
     snapshot.canary = detail::g_ps_gate_canary.load(std::memory_order_relaxed);
+    snapshot.first_sight = detail::g_ps_gate_first_sight.load(std::memory_order_relaxed);
     snapshot.learned_now = detail::g_ps_gate_learned.load(std::memory_order_relaxed);
     snapshot.learned_via_canary =
         detail::g_ps_gate_learned_via_canary.load(std::memory_order_relaxed);
@@ -2321,10 +2366,14 @@ inline void ps_gate_reset()
     detail::g_ps_gate_sequence.store(0, std::memory_order_relaxed);
     detail::g_ps_gate_skipped.store(0, std::memory_order_relaxed);
     detail::g_ps_gate_canary.store(0, std::memory_order_relaxed);
+    detail::g_ps_gate_first_sight.store(0, std::memory_order_relaxed);
     detail::g_ps_gate_learned.store(0, std::memory_order_relaxed);
     detail::g_ps_gate_learned_via_canary.store(0, std::memory_order_relaxed);
     detail::g_ps_gate_disable_reason.store(0, std::memory_order_relaxed);
     detail::g_ps_gate_disable_key.store(0, std::memory_order_relaxed);
+    for (std::size_t i = 0; i < detail::k_ps_gate_seen_slots; ++i)
+        detail::g_ps_gate_seen_keys[i].store(0, std::memory_order_relaxed);
+    detail::g_ps_gate_seen_cursor.store(0, std::memory_order_relaxed);
 }
 
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
@@ -2699,14 +2748,14 @@ inline void flush_now()
         // **非抽样**的识别成功总数 ⇒ 可与形状行的 `identified=` 直接比（必须相等）。
         if (funnel_sampled != 0)
         {
-            char funnel_line[896] {};
+            char funnel_line[1024] {};
             std::snprintf(funnel_line, sizeof(funnel_line),
                 "perf_probe_funnel_draw ms=%.0f calls=%llu sampled=%llu stride=%u"
                 " | views=%llu views_per_call=%.2f identified_total=%llu"
                 " | entry_filter=%s canary_stride=%u skip=%llu canary=%llu non3_id=%llu"
                 " disable_ec=%u disable_entry=%s"
-                " | ps_gate=%s stride=%u learned=%u skip=%llu canary=%llu learned_now=%llu"
-                " via_canary=%llu disable_reason=%s |",
+                " | ps_gate=%s stride=%u learned=%u skip=%llu canary=%llu first_sight=%llu"
+                " learned_now=%llu via_canary=%llu disable_reason=%s |",
                 elapsed_ms,
                 static_cast<unsigned long long>(funnel_calls),
                 static_cast<unsigned long long>(funnel_sampled),
@@ -2728,6 +2777,7 @@ inline void flush_now()
                 static_cast<unsigned>(ps_gate.learned),
                 static_cast<unsigned long long>(ps_gate.skipped),
                 static_cast<unsigned long long>(ps_gate.canary),
+                static_cast<unsigned long long>(ps_gate.first_sight),
                 static_cast<unsigned long long>(ps_gate.learned_now),
                 static_cast<unsigned long long>(ps_gate.learned_via_canary),
                 ps_gate_disable_reason_name(ps_gate.disable_reason));

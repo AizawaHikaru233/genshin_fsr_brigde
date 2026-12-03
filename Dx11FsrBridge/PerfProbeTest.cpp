@@ -1490,25 +1490,30 @@ void test_draw_entry_filter_canary()
 // success reports the element count of that draw, and a single non-3 identification must
 // disable the filter permanently and loudly. After that every draw takes the original path
 // again -- fail-open, so the worst case is the old (slower) behaviour, never a lost target.
-// 2026-11-27: the PS gate (learned whitelist + canary + fail-open). It runs before any COM
-// call on the draw path, so its whole contract is "which decisions are allowed":
+// 2026-11-27: the PS gate (learned whitelist + canary + fail-open).
+// 2026-12-04 (OPEN-ISSUES §11): added a 64-slot lock-free seen-PS ring buffer so each unknown PS
+// is unconditionally admitted once on first sight (cutting new-shader latency from ~64 frames to
+// 1 frame), and only falls back to stride sampling/rejection on subsequent appearances:
 //   1. cold start (empty whitelist) admits everything -- no evidence, no rejection;
-//   2. a learned PS is admitted and is not a canary;
-//   3. an unknown PS follows the stride: 0 => reject, N => 1/N sampled as canary;
-//   4. key==0 (no shadow value: PSSetShader not observed) is never rejected;
-//   5. a whitelist overflow disables the gate exactly once and records why.
+//   2. a learned PS is admitted and is neither canary nor first_sight;
+//   3. an unknown PS is admitted once with first_sight=true (canary=false);
+//   4. subsequent calls for that seen unknown PS follow the stride: 0 => reject, N => 1/N canary;
+//   5. key==0 (no shadow value: PSSetShader not observed) is never rejected;
+//   6. a whitelist overflow disables the gate exactly once and records why.
 void test_ps_gate_cold_start_and_learning()
 {
     perf_probe::reset_for_test();
-    perf_probe::configure_ps_gate(0);   // strictest: unknown keys are rejected
+    perf_probe::configure_ps_gate(0);   // strictest: seen unknown keys are rejected
 
     for (int i = 0; i < 4; ++i)
     {
         const perf_probe::PsGateAdmit admit = perf_probe::ps_gate_admit(0xAAAA);
         CHECK(admit.admitted, "ps gate: cold start admits every key");
         CHECK(!admit.canary, "ps gate: a cold-start admission is not a canary");
+        CHECK(!admit.first_sight, "ps gate: cold start does not use first-sight ring");
     }
     CHECK(perf_probe::read_ps_gate().skipped == 0, "ps gate: cold start records no skip");
+    CHECK(perf_probe::read_ps_gate().first_sight == 0, "ps gate: cold start records no first_sight");
     CHECK(std::strcmp(perf_probe::ps_gate_state_name(), "cold") == 0, "ps gate: state is cold");
 
     perf_probe::ps_gate_note_identified(0xAAAA, false);
@@ -1516,8 +1521,15 @@ void test_ps_gate_cold_start_and_learning()
     CHECK(std::strcmp(perf_probe::ps_gate_state_name(), "on") == 0, "ps gate: state is on");
     CHECK(perf_probe::ps_gate_admit(0xAAAA).admitted, "ps gate: a learned key is admitted");
     CHECK(!perf_probe::ps_gate_admit(0xAAAA).canary, "ps gate: a learned key is not a canary");
+    CHECK(!perf_probe::ps_gate_admit(0xAAAA).first_sight,
+          "ps gate: a learned key bypasses first-sight ring");
+
+    const perf_probe::PsGateAdmit first_b = perf_probe::ps_gate_admit(0xBBBB);
+    CHECK(first_b.admitted && first_b.first_sight && !first_b.canary,
+          "ps gate: an unknown key is admitted once on first sight");
+    CHECK(perf_probe::read_ps_gate().first_sight == 1, "ps gate: first_sight counter follows");
     CHECK(!perf_probe::ps_gate_admit(0xBBBB).admitted,
-          "ps gate: an unknown key is rejected when the stride is 0");
+          "ps gate: a seen unknown key is rejected on second sight when stride is 0");
     CHECK(perf_probe::read_ps_gate().skipped == 1, "ps gate: the skip counter follows");
 
     // key==0 = no shadow value (PSSetShader never observed on this context) => fail-open.
@@ -1530,6 +1542,11 @@ void test_ps_gate_canary_and_overflow()
     perf_probe::configure_ps_gate(4);
     perf_probe::ps_gate_note_identified(0x1000, false);   // whitelist must be non-empty
 
+    // First appearance of 0x2000 is unconditionally admitted as first_sight (not canary).
+    const perf_probe::PsGateAdmit first_admit = perf_probe::ps_gate_admit(0x2000);
+    CHECK(first_admit.admitted && first_admit.first_sight && !first_admit.canary,
+          "ps gate: first sight of unknown key admits unconditionally without canary flag");
+
     std::uint64_t admitted = 0;
     for (int i = 0; i < 12; ++i)
     {
@@ -1537,11 +1554,13 @@ void test_ps_gate_canary_and_overflow()
         if (admit.admitted)
         {
             ++admitted;
-            CHECK(admit.canary, "ps gate: a sampled admission is flagged as a canary");
+            CHECK(admit.canary && !admit.first_sight,
+                  "ps gate: a sampled admission after first sight is flagged as a canary");
         }
     }
-    CHECK(admitted == 3, "ps gate: stride 4 over 12 unknown-key draws admits 3");
+    CHECK(admitted == 3, "ps gate: stride 4 over 12 seen unknown-key draws admits 3");
     perf_probe::PsGateSnapshot snapshot = perf_probe::read_ps_gate();
+    CHECK(snapshot.first_sight == 1, "ps gate: first_sight counter matches initial sight");
     CHECK(snapshot.canary == 3, "ps gate: the canary counter matches the admissions");
     CHECK(snapshot.skipped == 9, "ps gate: the other 9 unknown-key draws are skipped");
 
@@ -1562,7 +1581,10 @@ void test_ps_gate_canary_and_overflow()
         just_disabled = perf_probe::ps_gate_note_identified(key, false) || just_disabled;
     CHECK(!just_disabled, "ps gate: filling exactly 8 slots does not disable");
     CHECK(perf_probe::read_ps_gate().learned == 8, "ps gate: all 8 slots are used");
-    CHECK(!perf_probe::ps_gate_admit(0x9999).admitted, "ps gate: a 9th key is still rejected");
+    CHECK(perf_probe::ps_gate_admit(0x9999).first_sight,
+          "ps gate: 9th key is admitted once on first sight before being seen");
+    CHECK(!perf_probe::ps_gate_admit(0x9999).admitted,
+          "ps gate: a seen 9th key is still rejected");
     CHECK(perf_probe::ps_gate_note_identified(0x9999, false),
           "ps gate: the 9th key reports the one-shot disable");
     snapshot = perf_probe::read_ps_gate();
@@ -1574,6 +1596,88 @@ void test_ps_gate_canary_and_overflow()
     CHECK(perf_probe::ps_gate_admit(0x9999).admitted, "ps gate: disabled => every draw is admitted");
     CHECK(!perf_probe::ps_gate_note_identified(0x9998, false),
           "ps gate: a disabled gate never reports a second disable");
+}
+
+void test_ps_gate_first_sight_ring_buffer()
+{
+    perf_probe::reset_for_test();
+    perf_probe::set_log_sink(&capture_sink);
+    perf_probe::configure_ps_gate(0);
+    perf_probe::ps_gate_note_identified(0x1000, false);
+
+    // 1) New target shader (e.g. skill TAAU) is admitted on its very first frame, learned
+    //    immediately without counting as learned_via_canary.
+    const perf_probe::PsGateAdmit skill_first = perf_probe::ps_gate_admit(0x2000);
+    CHECK(skill_first.admitted && skill_first.first_sight && !skill_first.canary,
+          "ps gate first-sight: new skill PS admitted on frame 1");
+    perf_probe::ps_gate_note_identified(0x2000, skill_first.canary);
+    perf_probe::PsGateSnapshot snap = perf_probe::read_ps_gate();
+    CHECK(snap.learned == 2, "ps gate first-sight: skill PS learned immediately");
+    CHECK(snap.learned_via_canary == 0,
+          "ps gate first-sight: frame-1 learning does not increment learned_via_canary");
+    const perf_probe::PsGateAdmit skill_second = perf_probe::ps_gate_admit(0x2000);
+    CHECK(skill_second.admitted && !skill_second.first_sight && !skill_second.canary,
+          "ps gate first-sight: subsequent frames hit whitelist directly");
+
+    // 2) Fill all 64 slots of the seen ring buffer with distinct non-target PS keys.
+    //    No thrashing should occur while working set <= 64.
+    perf_probe::reset_for_test();
+    perf_probe::configure_ps_gate(0);
+    perf_probe::ps_gate_note_identified(0x1000, false);
+    const std::size_t ring_cap = perf_probe::detail::k_ps_gate_seen_slots;
+    for (std::size_t i = 0; i < ring_cap; ++i)
+    {
+        const perf_probe::PsGateAdmit a = perf_probe::ps_gate_admit(0x5000 + i);
+        CHECK(a.admitted && a.first_sight && !a.canary,
+              "ps gate ring: each distinct key triggers first_sight once");
+    }
+    CHECK(perf_probe::read_ps_gate().first_sight == ring_cap,
+          "ps gate ring: first_sight count matches full ring capacity");
+    for (std::size_t i = 0; i < ring_cap; ++i)
+    {
+        const perf_probe::PsGateAdmit a = perf_probe::ps_gate_admit(0x5000 + i);
+        CHECK(!a.admitted && !a.first_sight,
+              "ps gate ring: all 64 seen keys stay remembered without thrashing");
+    }
+    CHECK(perf_probe::read_ps_gate().skipped == ring_cap,
+          "ps gate ring: second pass rejects all 64 seen keys");
+
+    // 3) 65th distinct key wraps around and evicts slot 0 (0x5000).
+    const perf_probe::PsGateAdmit wrap = perf_probe::ps_gate_admit(0x6000);
+    CHECK(wrap.admitted && wrap.first_sight, "ps gate ring: 65th key triggers first_sight");
+    const perf_probe::PsGateAdmit evicted = perf_probe::ps_gate_admit(0x5000);
+    CHECK(evicted.admitted && evicted.first_sight,
+          "ps gate ring: evicted oldest key triggers first_sight again");
+    const perf_probe::PsGateAdmit still_seen = perf_probe::ps_gate_admit(0x5002);
+    CHECK(!still_seen.admitted && !still_seen.first_sight,
+          "ps gate ring: non-evicted key stays remembered");
+
+    // 4) snapshot_ps_gate resets interval first_sight; funnel line prints first_sight=.
+    const perf_probe::PsGateSnapshot taken = perf_probe::snapshot_ps_gate();
+    CHECK(taken.first_sight == ring_cap + 2,
+          "ps gate ring: snapshot returns accumulated first_sight");
+    CHECK(perf_probe::read_ps_gate().first_sight == 0,
+          "ps gate ring: snapshot resets interval first_sight");
+
+    perf_probe::reset_for_test();
+    perf_probe::set_log_sink(&capture_sink);
+    perf_probe::configure(true, 60000, 1);
+    perf_probe::configure_ps_gate(64);
+    perf_probe::ps_gate_note_identified(0x1000, false);
+    clear_captured();
+    {
+        perf_probe::FunnelScope funnel;
+        funnel.mark(perf_probe::FunnelStage::entry);
+        (void)perf_probe::ps_gate_admit(0x7001);
+        (void)perf_probe::ps_gate_admit(0x7002);
+        (void)perf_probe::ps_gate_admit(0x7001);
+    }
+    perf_probe::flush_now();
+    CHECK(!g_funnel_line.empty(), "ps gate funnel: funnel line is emitted");
+    CHECK(g_funnel_line.find("first_sight=2") != std::string::npos,
+          "ps gate funnel: funnel line reports first_sight=2");
+    CHECK(g_funnel_line.find("via_canary=0") != std::string::npos,
+          "ps gate funnel: funnel line reports via_canary=0");
 }
 
 void test_draw_entry_filter_failsafe_fail_open()
@@ -2068,6 +2172,7 @@ int main()
     test_draw_entry_filter_canary();
     test_ps_gate_cold_start_and_learning();
     test_ps_gate_canary_and_overflow();
+    test_ps_gate_first_sight_ring_buffer();
     test_draw_entry_filter_failsafe_fail_open();
     test_draw_entry_filter_off_records_falsification();
     test_draw_entry_filter_line();

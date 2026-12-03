@@ -6,7 +6,7 @@
 > 条目关闭后直接删除；要留结论就移入文末「已解决」，并注明解决它的提交。
 > **章节号一经分配不再复用** —— 条目删除后编号留空（例如 13 之后直接是 16），因为代码注释按编号引用，重编号会让旧注释指向错误条目。
 
-最后更新：2026-11-29
+最后更新：2026-12-04
 
 ---
 
@@ -251,30 +251,6 @@ DLL 大小 660,480 B 未变。
 
 ---
 
-## 11. Draw 路径的 PS 门控：新 shader 首次出现时可能漏掉 ~1 秒的上采样
-
-**现状**：2026-11-27 起，`inspect_target_upscaler_draw_on_demand` 在任何 COM 调用之前用
-「当前绑定的 Pixel Shader 指针」做门控：只放行**曾经识别成功过**的 PS，未学习过的 PS 按
-`stride=64` 抽样放行（命中即学习）。白名单空（冷启动）或拿不到 PS 时一律放行。
-
-**影响**：白名单里只有主路径的 PS 时，若游戏在某个场景里换用**另一个** PS 跑同一套 TAAU
-参数（代码注释记录的"技能等不同 shader"场景），该场景下目标绘制要被抽中才进内省
-⇒ 最坏约 64 帧（≈1 秒）没有上采样，之后学习完成即恢复正常。
-这是**一次性**代价（每个 shader 每进程一次），但表现为短暂的画面突变。
-
-**推进需要什么**：
-- 在门控里加一条「每个未知 key 首次出现时无条件放行一次」的就近环形表
-  （例如 8 条，未命中即记录并放行，之后才按 stride 抽样）——可把上述 1 秒窗口压到 1 帧；
-- 同时加一个 `first_sight` 计数进漏斗行，便于判断"到底有多少个不同 PS 在跑"；
-- 用 `perf_probe_funnel_draw` 的一行做验收：`ps_gate=… via_canary=` 持续为 0 说明门控没在
-  误杀；若 `via_canary` 反复增长，说明 stride 偏大。
-
-**相关代码位置**：`Dx11FsrBridge/PerfProbe.h` 的 PS 门控段（`ps_gate_admit` / `ps_gate_learn` /
-`PsGateSnapshot`）；`Dx11FsrBridge/Dx11FsrBridge.cpp` 的 `g_on_demand_ps_key`、
-`hooked_ps_set_shader` 的 on-demand 分支、`inspect_target_upscaler_draw_on_demand` 的门控与两处学习点。
-
----
-
 ## 12. Fufu 插件清单的版本号来源改为「只由包内 config.ini 提供」后，宿主行为未实地验证
 
 **现状**：2026-11-27 起两个 Lua 安装脚本（`FufuGraphicsPlugin/Install-FufuPlugin.lua`、
@@ -497,6 +473,17 @@ motion 写 `{-1, …}` 并派发（正确）；第 2 帧 depth 判「`1` 没变�
 ---
 
 ## 已解决
+
+### Draw 路径的 PS 门控新 shader 首见延迟（原 §11，2026-12-04）
+
+**解决提交**：《perf(drawhook): PS 门控新增 64 槽无锁已见环形表与 first_sight 观测》（`git log --oneline --grep=first_sight` 可定位）
+
+**结论**：在 `Dx11FsrBridge/PerfProbe.h` 的 PS 门控段新增 64 槽无锁「已见未知 PS」环形表（`k_ps_gate_seen_slots = 64`、`g_ps_gate_seen_keys`、`g_ps_gate_seen_cursor`）与 `first_sight` 区间计数（写入 `perf_probe_funnel_draw` 漏斗行）。白名单命中路径不触碰该表；白名单未命中且不在已见环形表内的未知 PS 立即记录并**无条件放行一次**（`first_sight = true, canary = false`），二次及以后再按 `stride=64` 抽样/拒绝。
+
+- 选用 64 槽（512 B）而非 8 槽：单帧 `element_count == 3` 的全屏绘制约 ~38 次，8 槽会在每帧非目标后处理 PS 间互相驱逐导致抖动；64 槽可容纳整帧工作集且按 `min(cursor, 64)` 截断扫描上限。
+- 统计计数 `g_ps_gate_first_sight` 门控在 `DX11FSRBRIDGE_ENABLE_DIAGNOSTICS` 下，无诊断发布构建零额外计数原子操作。
+- **验证**：三套构型（Release NGX ON / Diagnostics+Tests / Release NGX OFF）零错误重编，Release `.map` 确证含 `g_ps_gate_seen_cursor` / `g_ps_gate_seen_keys`；`PerfProbeTest` 839/839 全过（含首帧学习不计 `via_canary`、64 槽无抖动、第 65 个 key 绕回驱逐与漏斗行 `first_sight=` 输出；自开销 `ps_gate_hit=0.44 ns`、`ps_gate_reject=4.35 ns`）；RX 9070 XT 实机发布构建回归约 3.3 分钟 / `44,032+` 帧，0 `[ERROR]`，画面无异常。
+- **未验证边界**：本次实机为无诊断发布构建，`perf_probe_funnel_draw` 里的现场 `first_sight=` / `via_canary=` 分布尚未在诊断构建下采样采集。
 
 ### NGX 参数袋（`NVSDK_NGX_Parameter` 虚表）厂商调用补 SEH 守卫（2026-11-24）
 
