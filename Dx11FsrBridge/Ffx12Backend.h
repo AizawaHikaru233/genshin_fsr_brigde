@@ -190,7 +190,7 @@ bool async_upscale_enabled();
 // 就渲染下一帧、覆写同一张纹理）、且 D3D12 设备/队列已就绪 —— 见 zero_copy_enabled()。
 // set_zero_copy：桥在 load_config 调用一次；厂商门禁不支持时启动期再调一次 false。
 // 两次都实际早于首个 dispatch；即便与 dispatch 并发也只写原子位，最坏一帧读到旧值。
-// 仅 NVIDIA（vendor 0x10DE）生效 —— 其它厂商与未识别厂商时本键等同 0（桥侧不注入）。
+// 仅 NVIDIA（0x10DE）与 AMD（0x1002）生效 —— 其它厂商与未识别厂商时本键等同 0（桥侧不注入）。
 void set_zero_copy(bool enable);
 // 当前是否**真正可用**（请求位 + native + 同步 + 设备/队列就绪）。
 // ⚠️ 内部不取 g_mutex：调用方 dispatch_gpu_shared 已持有它，而它是 std::timed_mutex
@@ -217,7 +217,7 @@ bool zero_copy_requested();
 // 2026-11-28（Stage 2）：桥在创建钩子里给**游戏自己的输出 RT**（23/TYPELESS、display 尺寸、
 // bind 含 RT|SRV，实测 0xA8）注入 SHARED|SHARED_NTHANDLE(0x802)；**不改 BindFlags**（UAV 本来就有），
 // 后端在 dispatch 时打开它、让 FFX 的 UAV 直接写进这张纹理，跳过每帧一次全分辨率 D3D11 CopyResource。
-// 门禁继承输入侧：只有厂商门禁判 allow（NVIDIA + native + 同步）时桥才注入；判 deny 时桥会把
+// 门禁继承输入侧：只有厂商门禁判 allow（NVIDIA/AMD + native + 同步）时桥才注入；判 deny 时桥会把
 // set_zero_copy_output(false) 一并清掉 ⇒ 语义上本键只在 Ffx12ZeroCopy=1 时才有意义。
 // ⚠️ 后端侧实现**绝不取 g_mutex**：dispatch_gpu_shared 已持有它（std::timed_mutex 非递归，再取即自锁）。
 void set_zero_copy_output(bool enable);

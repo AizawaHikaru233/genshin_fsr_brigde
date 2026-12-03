@@ -1230,18 +1230,22 @@ std::array<std::atomic<std::uintptr_t>, k_zc_out_mark_slots> g_zc_out_marks {};
 std::atomic_uint32_t g_zc_out_mark_count { 0 }; // 累计标记次数；槽号 = (count-1) % 8（不是张数上限）
 #endif
 // ---- 输入颜色零拷贝的厂商门禁（2026-11-28：未实测厂商一律 fail-closed；且门禁判定必须与后端开关同源）----
-// ① 为什么只允许 NVIDIA（0x10DE）：Stage 1 只在 RTX 4070 SUPER 上做过 E1 实测（probe
-//   `celia24_zc`：23/TYPELESS + 0x802 → D3D12 opened flags=0x21、typed SRV diff_bytes=0）。
-//   AMD / Intel 驱动对「D3D11 创建时注入 0x802 的游戏纹理能否被 D3D12 正确打开并按 typed
-//   SRV 读」没有证据，而失败形态是黑屏/花屏而不是报错 ⇒ 未实测厂商一律 fail-closed。
+// ① 允许厂商列表与证据：
+//   · NVIDIA（0x10DE）：2026-11-28 RTX 4070 SUPER 完成 E1 探针（23/TYPELESS + 0x802 → D3D12
+//     opened flags=0x21，typed SRV diff_bytes=0）与 E2 实机。
+//   · AMD（0x1002）：2026-12-04 RX 9070 XT（0x1002/0x7550）完成 E1 探针（输入 1080p fmt23 bind=0x28
+//     misc=0x802 → d12_flags=0x21 diff_bytes=0；输出 4K fmt23 bind=0xA8 misc=0x802 → allow_uav=1
+//     d12_flags=0x25 diff_bytes=0）与 E2 实机（19,456 帧、zc_in=1 / zc_out=1、0 ERROR、画面正常）。
+//   · Intel 及未知厂商（0）：尚无 E1/E2 证据，失败形态为黑屏/花屏而非报错 ⇒ 一律 fail-closed。
 // ② 为什么门禁放在注入条件里，而不是塞进 need_create_texture_hook()：
 //   install_device_hooks（:16563 / :16607）在 route_from_d3d11_device（:16566 / :16610）之前
 //   执行 ⇒ 安装钩子时 vendor 必然未知，谓词若掺厂商条件会永远为假、钩子永不安装；
 //   而且该谓词由 trace_texture_creates / native_ldr_final_target_unorm 共用，掺进去会连带
 //   废掉两个诊断键。Gate 必须晚于 vendor 落值（record_adapter_info），故放在纹理创建时判定。
-// ③ 为什么这里重复写 0x10DE：GpuBackendPick.h:55 已有同一判据（那里决定 auto 是否选 NGX）。
+// ③ 为什么这里重复写 0x10DE / 0x1002：GpuBackendPick.h 已有同一类厂商常量（那里决定 auto 是否选 NGX）。
 //   抽公共常量要动那个头文件并让本文件 include 它 —— 超出本次改动范围，故刻意重复并在此注明。
 constexpr std::uint32_t k_zc_vendor_nvidia = 0x10DEu;
+constexpr std::uint32_t k_zc_vendor_amd = 0x1002u;
 std::atomic_uint32_t g_adapter_vendor { 0 };        // 首个成功路由的适配器厂商；0=未知(fail-closed)
 std::atomic_bool g_zc_vendor_gate_logged { false }; // 门禁行每进程一次
 // 门禁的粘滞结论：三态而不是 bool —— k_zc_gate_undecided=未判定、k_zc_gate_allow=放行、
@@ -1271,8 +1275,8 @@ std::atomic_bool g_zc_gate_loser_seen { false };
 //   · 纹理钩子若经 ensure_context_device_texture_hook 迟到安装、路由从未跑过，vendor 恒 0
 //     ⇒ 键=1 也等同键=0。
 //   · route 的 IDXGIDevice / GetAdapter / GetDesc 任一失败 ⇒ 不落 vendor ⇒ 同样 fail-closed。
-// ⑥ 要放行其它厂商（AMD/Intel）时，判据只有下面 inject 计算里的 vendor_allowed 这一处，改它即可；
-//   但必须先在该厂商上完成 E1 探针（注入 0x802 的纹理能否被 D3D12 打开、typed SRV 是否逐字节一致）
+// ⑥ 要放行其它厂商（如 Intel）时，判据只有下面 inject 计算里的 vendor_allowed 这一处，改它并同步 need= 日志即可；
+//   但必须先在该厂商上完成 E1 探针（注入 0x802 的纹理能否被 D3D12 打开、typed SRV/UAV 是否逐字节一致）
 //   与 E2 实机 —— 该路径的失败形态是黑屏/花屏而不是报错，不能靠代码推断。完整步骤（含必须遵守的
 //   四处边界、放行后仍可能被后端/异步条件挡掉）见 docs/OPEN-ISSUES.md §13「厂商门禁的扩展步骤」。
 
@@ -16185,7 +16189,7 @@ HRESULT STDMETHODCALLTYPE hooked_create_texture_2d(ID3D11Device *device, const D
         // 不支持时**不 return** —— native_ldr 改写与正常创建路径必须照常走；注入这一段整体
         // 落在注入闸门 `if (gate_state_now == k_zc_gate_allow)` 里，结论为 deny 时根本不进。
         // 日志口径（§五.6：这一行是**每进程一次的事件快照**，字段都是当时状态）：
-        //   vendor=<当时读到的适配器厂商>  supported=1|0  need=<常量 k_zc_vendor_nvidia 格式化>
+        //   vendor=<当时读到的适配器厂商>  supported=1|0  need=<允许厂商集合，当前 0x10DE|0x1002>
         //   action=allow|deny —— **只表示厂商门禁**是否放行，不代表这张纹理进了候选/预算
         //   zc_req=on|off —— 门禁判定**之前**的请求位快照（set_zero_copy(false) 会清掉真值，
         //     若在关之后再读就会永远打 off、看不出「用户其实开了键」）
@@ -16202,7 +16206,10 @@ HRESULT STDMETHODCALLTYPE hooked_create_texture_2d(ID3D11Device *device, const D
             !g_zc_vendor_gate_logged.exchange(true, std::memory_order_acq_rel))
         {
             const std::uint32_t gate_vendor = g_adapter_vendor.load(std::memory_order_relaxed);
-            const bool vendor_allowed = gate_vendor == k_zc_vendor_nvidia;
+            // 2026-12-04（AMD 零拷贝门禁放行）：RX 9070 XT 完成 E1 探针（输入/输出均 diff_bytes=0）
+            // 与 E2 实机（19,456 帧 zc_in=1 / zc_out=1、0 ERROR），按 docs/OPEN-ISSUES.md §13 扩展。
+            const bool vendor_allowed =
+                (gate_vendor == k_zc_vendor_nvidia || gate_vendor == k_zc_vendor_amd);
             bool backend_native = false;
             bool async_overlap = false;
             const bool injectable = ffx12::zero_copy_injectable(backend_native, async_overlap);
@@ -16230,9 +16237,9 @@ HRESULT STDMETHODCALLTYPE hooked_create_texture_2d(ID3D11Device *device, const D
             else if (async_overlap)
                 reason = "async";
             char vendor_hex[16] {};
-            char need_hex[16] {};
+            char need_hex[24] {};
             std::snprintf(vendor_hex, sizeof(vendor_hex), "0x%04X", gate_vendor);
-            std::snprintf(need_hex, sizeof(need_hex), "0x%04X", k_zc_vendor_nvidia);
+            std::snprintf(need_hex, sizeof(need_hex), "0x%04X|0x%04X", k_zc_vendor_nvidia, k_zc_vendor_amd);
             LOG_INFO(blog::cat::core, std::string("zc_vendor_gate vendor=") + vendor_hex +
                 " supported=" + (vendor_allowed ? "1" : "0") + " need=" + need_hex +
                 " action=" + (vendor_allowed ? "allow" : "deny") +

@@ -299,15 +299,24 @@ DLL 大小 660,480 B 未变。
 
 ---
 
-## 13. `Ffx12ZeroCopy`（输入颜色零拷贝，实验键）只在 NVIDIA + native 同步路径生效
+## 13. `Ffx12ZeroCopy` / `Ffx12ZeroCopyOutput`（输入/输出零拷贝，实验键）只在 NVIDIA / AMD + native 同步路径生效
 
-**现状**：`Dx11FsrBridge.ini` 的 `[Dx11FsrBridge]` 段新增 `Ffx12ZeroCopy`（默认 `0`）。开启且 `Ffx12Backend=native`、`Ffx12AsyncUpscale=0` 时，桥在 `ID3D11Device::CreateTexture2D` 里给候选颜色纹理加 `D3D11_RESOURCE_MISC_SHARED | SHARED_NTHANDLE`（不改 BindFlags），D3D12 侧直接打开共享纹理作为 FFX 的输入颜色，跳过每帧一次输入 `CopyResource`；输出仍走原拷贝，深度/运动、NGX 后端、异步模式一律走原路径。预算为进程生命期最多 16 张 / 256 MiB（张数上限 2026-11-28 由 8 抬到 16，依据见下「已知缺陷」段的 E2 观测）。
+**现状**：`Dx11FsrBridge.ini` 的 `[Dx11FsrBridge]` 段提供 `Ffx12ZeroCopy`（输入颜色零拷贝，默认 `0`）与 `Ffx12ZeroCopyOutput`（输出 RT 零拷贝，默认 `0`，依赖 `Ffx12ZeroCopy=1`）。开启且 `Ffx12Backend=native`、`Ffx12AsyncUpscale=0` 时，桥在 `ID3D11Device::CreateTexture2D` 里给候选颜色/输出纹理加 `D3D11_RESOURCE_MISC_SHARED | SHARED_NTHANDLE`（不改 BindFlags），D3D12 侧直接打开共享纹理供 FFX 读输入 / 写输出，跳过每帧对应的 `CopyResource`；深度/运动、NGX 后端、异步模式一律走原路径。输入侧预算为进程生命期最多 16 张 / 256 MiB（张数上限 2026-11-28 由 8 抬到 16，依据见下「已知缺陷」段的 E2 观测）。
 
-**厂商门禁（2026-11-28 起）**：该键**只在 NVIDIA（PCI vendor `0x10DE`）上生效**。桥在**首次**纹理创建时按「首个成功路由的适配器厂商」判一次（每进程一次，结论粘滞），非 NVIDIA（含厂商未识别=0）时：不注入共享标志、不下调候选/预算，并同时关掉后端的零拷贝请求位 ⇒ 渲染与后端口径都与键=0 相同；日志只留一条 `zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=on|off`（同一行还带 `backend=`/`async=`/`inject=`/`reason=` 四个字段，读法见下「已修复」）。
+**厂商门禁（2026-11-28 建立；2026-12-04 扩展至 AMD）**：该键**只在 NVIDIA（`0x10DE`）与 AMD（`0x1002`）上生效**。桥在**首次**纹理创建时按「首个成功路由的适配器厂商」判一次（每进程一次，结论粘滞），其余厂商（含 Intel 与厂商未识别=0）时：不注入共享标志、不下调候选/预算，并同时关掉后端的输入/输出零拷贝请求位 ⇒ 渲染与后端口径都与键=0 相同；日志只留一条 `zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE|0x1002 action=allow|deny zc_req=on|off out_req=on|off backend=native|ngx async=0|1 inject=on|off inject_out=on|off reason=…`。
 
-> 注意：非 NVIDIA + 键=1 时日志里仍会看到 `vtable_clone_result what=device … patches=3`（键=0 为 2）并多出 `device_extended` 的补丁与 5 条 `texture_device_interface_hook` DEBUG —— 纹理钩子照装、门禁在钩子内部把关，**这是预期差异**，不是门禁失效。
+> 注意：非放行厂商 + 键=1 时日志里仍会看到 `vtable_clone_result what=device … patches=3`（键=0 为 2）并多出 `device_extended` 的补丁与 5 条 `texture_device_interface_hook` DEBUG —— 纹理钩子照装、门禁在钩子内部把关，**这是预期差异**，不是门禁失效。
 
-**已实测（2026-11-28，RTX 4070 SUPER）**：
+**已实测（2026-11-28 RTX 4070 SUPER + 2026-12-04 RX 9070 XT）**：
+
+- **AMD（2026-12-04，AMD Radeon RX 9070 XT，`0x1002` / `0x7550`）**：
+  - **E1 离线探针**：输入 `1920×1080` `fmt23` `bind=0x28` `misc=0x802` → D3D12 `OpenSharedHandle` + typed SRV 读 `d11_srv=1 open=1 d12_flags=0x21 diff_bytes=0`（8,294,400 B 全字节一致）；输出 `3840×2160` `fmt23` `bind=0xA8` `misc=0x802` → D3D12 typed UAV 写 → D3D11 读回 `open=1 allow_uav=1 d12_flags=0x25 diff_bytes=0`（33,177,600 B 全字节一致）；同卡 GPU 时间戳测得两路 `CopyResource` 中位数 `8.64 + 25.52 = 34.16 µs/帧`。
+  - **E2 实机**（发布构建 + `Ffx12AsyncUpscale=0` + `Ffx12ZeroCopy=1` + `Ffx12ZeroCopyOutput=1` + `upscale=debug`，约 1.5 分钟 / `19,456` 帧，覆盖 3 个实例、多次场景切换及游戏内渲染精度 `0.5 → 0.2 → 0.5` 切换）：
+    - `zc_vendor_gate vendor=0x1002 supported=1 need=0x10DE|0x1002 action=allow zc_req=on out_req=on backend=native async=0 inject=on inject_out=on reason=ok`；
+    - 输出零拷贝：27/27（100%）采样行 `zc_out=1 zc_out_reason=ok`，`zc_out_fallback=0`；
+    - 输入零拷贝：24/24（100%）`1920×1080` 采样行 `zc_in=1 zc_reason=ok`（首帧 `zc_in_cache=0`，后续 23/23 `zc_in_cache=1`；`zc_mark_of_input` 2→5→6→10→13）；切至 `0.2`（`768×432`，低于 `1280×720` 候选下限）时 3/3 正常回退 `zc_in=0 zc_reason=not_shared` 且 `zc_out=1` 仍生效，切回 `0.5`（`recreates=2`）后立刻恢复 `zc_in=1 zc_in_cache=1 zc_mark_of_input=13`；
+    - 全程 0 `[ERROR]`，用户确认画面全程正常、无黑屏/花屏/闪烁；本局 `zc_mark` 累计至 `14 / 16`（未触发耗尽，但也印证频繁切场景/精度会推进静态预算）。
+- **NVIDIA（2026-11-28，RTX 4070 SUPER）**：
 
 - Stage 1（门禁前，3840x2160 全屏）：正向 `zc_mark` 命中 6 张、全部采样派发行 `zc_in=1`（首帧 `zc_in_cache=0`，之后 `=1`）；键 `0` 时纹理创建钩子根本不安装、行为与改动前一致；`async=1` 与 `Ffx12Backend=ngx` 两个负例均 `zc_in=0` 并回退原拷贝。四轮均无错误日志、画面正常。
 - 厂商门禁（2026-11-28，native + 同步 + `upscale=debug`，该轮构建；**旧格式** —— 当前构建的这一行已追加 `backend=`/`async=`/`inject=`/`reason=`）：NVIDIA 正向 `zc_vendor_gate vendor=0x10DE supported=1 need=0x10DE action=allow zc_req=on`（每进程 1 条）、`patches=3`、`zc_mark=8`、19/19 条 `zc_in=1 zc_reason=ok`（首帧 `zc_in_cache=0`）、153 FPS、画面正常；同构建键 `0` 对照：0 条 `zc_vendor_gate`、`patches=2`、`zc_mark=0`、35/35 条 `zc_in=0 zc_reason=off`、0 错误。
@@ -336,19 +345,18 @@ zc_budget_exhausted marked=8 reserved=8 reserved_bytes=66355200 skipped=1 limit_
 
 **未验证**：
 
-- 非 NVIDIA 平台（尤其 AMD RDNA2 —— 安装器默认给 RDNA2 的正是同步模式）：**自 2026-11-28 起由厂商门禁刻意回退**，键=1 等同键=0；门禁的「非 NVIDIA」分支只有代码层证据（本仓库维护者无 AMD GPU），配方见下方。
-- 门禁的 `vendor=0`（未识别）分支：实机不可控地复现 ⇒ 只有代码层 fail-closed 依据（`record_adapter_info` 在 `vendor==0` 早退、路由的 `IDXGIDevice::GetAdapter`/`GetDesc` 失败不落值、门禁对未知厂商判 deny）。
-- 游戏内改分辨率/窗口模式触发 `ensure_pool` 重建后的缓存失效路径：试过 `Alt+Enter`，日志里没有出现新的 `CreateSwapChainForHwnd` / `ResizeBuffers` ⇒ 该组合键在本游戏不生效或未送达，**这条路径仍完全未验证**。
-- 预算耗尽后的回退行为本身（上文的“过标”已证实会走到耗尽，但“耗尽后是否稳定回退且无副作用”只有代码层证据）。
+- Intel（`0x8086`）与未识别厂商（`vendor=0`）：仍由厂商门禁 fail-closed 回退（键=1 等同键=0）；AMD RDNA2/RDNA3 等其它代际尚未逐代实测（已实测 RDNA4 / RX 9070 XT）。
+- AMD 10 分钟以上长会话稳定性（当前 RX 9070 XT E2 覆盖 19,456 帧 / 3 实例 / 2 次精度重建，但时长约 1.5 分钟）。
+- 交换链 `ResizeBuffers` / 窗口模式切换导致的输出尺寸变化路径仍未验证（游戏内渲染精度缩放触发的 `ensure_pool` 重建 `recreates=0→1→2` 已在 2026-12-04 RX 9070 XT E2 实测恢复正常）。
+- 预算耗尽后的回退行为本身（16 张静态进程预算只增不减，2026-12-04 实机 3 实例 + 2 次精度切换已推进到 `14/16`；「耗尽后是否稳定回退且无副作用」仍只有代码层证据）。
 - 性能收益：未做 PresentMon A/B，**不得**对外声称改善帧率。
 
 **推进需要什么**：
 
-1. **非 NVIDIA 行为确认（需要外部测试者，当前维护者无 AMD GPU）**：把本仓库的发布包装到 RDNA2 机器上，在 `Dx11FsrBridge.ini` 的 `[Dx11FsrBridge]` 段设 `Ffx12ZeroCopy=1`、`Ffx12Backend=native`、`Ffx12AsyncUpscale=0`、`[Log.Categories] upscale=debug`，正常进游戏跑 3~5 分钟，然后回贴：`zc_vendor_gate` 行的 `vendor=` / `supported=` / `action=` / `zc_req=`、`ffx12_dispatch` 行里的 `zc_in=` / `zc_in_cache=` / `zc_reason=`、有无 `zc_mark`/`zc_budget_exhausted`/`zc_create_fallback`、有无 `[ERROR]`、画面是否正常。**非 0x10DE 时合格结果 = `supported=0`、`action=deny`、`zc_req=off`、`zc_mark=0`、`zc_in=0`、`zc_reason=off`**；看到 `patches=3` 与 `device_extended` 补丁属预期（见上），不是挂载失败。再跑一遍键 `0` 作对照（`patches=2`、0 条 gate 行、`zc_in=0 reason=off`）。
-   - 若要在 RDNA2 上**实测零拷贝本身**（不是门禁），必须用一次性试验构建把门禁常量放开（把 `k_zc_vendor_nvidia` 改成本机厂商号或临时去掉判据，构建产物不入库），再按上面同一套观测口径看 `zc_mark`/`zc_in`。**不要**用发布包在 AMD 上找 `zc_mark` —— 门禁会把它挡掉，这是设计行为。
+1. **AMD 长跑与 RDNA2 实测**：在 RDNA2（默认同步模式）或 RDNA4 上以 `Ffx12ZeroCopy=1`、`Ffx12ZeroCopyOutput=1`、`Ffx12AsyncUpscale=0` 跑 10 分钟以上长会话，确认无画面异常与内存/句柄问题；若需放行 Intel（`0x8086`），须先完成 E1 探针 + E2 实机。
    - 失败/回退记录：2026-11-28 12:09 首次以门禁构建进入世界时游戏在 `ReShade64.dll`（RenoDX）崩溃一次（0xC0000005 @0x1311ce，Windows 事件日志 Application Error 12:09:30），随后同构建重跑 3 次均正常（正向 20 条 dispatch / 键=0 17 条 / 0x1002 与最终回归见下），判定为 ReShade/RenoDX 侧偶发、与门禁无因果证据；如再复现需按同样方式记录。
-2. **性能**：用 `DX11FSRBRIDGE_DIAGNOSTICS=OFF` 发布构建 + PresentMon 做键 `0`/`1` 三段 A/B，改善 <1% 就按规范写“未测出收益”。注意 PresentMon 需要管理员权限（非提权运行会以 `failed to start trace session: access denied` 退出）。
-3. **是否默认开**：若上述两项通过并决定默认开，需先把该键加进 `scripts/Deploy-Bridge.ps1` 的 `$configValues`（当前有意不加：该脚本每次部署都会覆盖 ini，会抹掉用户手改的 opt-in）。
+2. **性能**：用 `DX11FSRBRIDGE_DIAGNOSTICS=OFF` 发布构建（且关闭 `upscale=debug`）+ PresentMon 做键 `0`/`1` 三段 A/B，改善 <1% 就按规范写“未测出收益”。注意 PresentMon 需要管理员权限（非提权运行会以 `failed to start trace session: access denied` 退出）。
+3. **静态 16 张预算与默认开启**：长会话高频切场景/改精度可能触顶 16 张静态预算；若后续考虑默认开启，应先补足预算回收/淘汰或提高安全上限，并将两键加进 `scripts/Deploy-Bridge.ps1` 的 `$configValues`（当前有意不加：该脚本每次部署都会覆盖 ini，会抹掉用户手改的 opt-in）。
 
 **已修复（2026-11-28）：注入判据现在也看「后端会不会真的用它」**
 
@@ -371,9 +379,9 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 **相关代码位置**：`Dx11FsrBridge/Dx11FsrBridge.cpp` 的 `Config::ffx12_zero_copy`、`need_create_texture_hook()`、`zc_input_candidate()`、`hooked_create_texture_2d()`、注入门禁的 `k_zc_vendor_nvidia`/`g_adapter_vendor`/`g_zc_gate_state`（三态常量 `k_zc_gate_undecided`/`k_zc_gate_allow`/`k_zc_gate_deny`）/`g_zc_gate_loser_seen`/`zc_vendor_gate`/`zc_gate_loser_skip` 与 `record_adapter_info()`；`Dx11FsrBridge/Ffx12Backend.h` 的 `zero_copy_injectable()`/`zero_copy_requested()`；`Dx11FsrBridge/Ffx12Backend.cpp` 的 `ZcInput`、`set_zero_copy()`、`zero_copy_enabled()`、dispatch 决策块、`release_zc_inputs()`；`Dx11FsrBridge/Dx11FsrBridge.package.ini` 的 `Ffx12ZeroCopy`。
 
-### 厂商门禁的扩展步骤（面向后续接手者，2026-11-28 补）
+### 厂商门禁的扩展步骤（面向后续接手者，2026-11-28 补；2026-12-04 更新）
 
-门禁**只有一处判据**：纹理创建钩子里的 `vendor_allowed = gate_vendor == k_zc_vendor_nvidia`；结论写入粘滞三态 `g_zc_gate_state`（`undecided` / `allow` / `deny`），一次判定、本进程不再重判。要放行别的厂商，**只改那一处谓词**（例如改成允许集合判断 `v == 0x10DEu || v == 0x1002u`），不需要动其它任何地方。
+门禁**只有一处判据**：纹理创建钩子里的 `vendor_allowed = (gate_vendor == k_zc_vendor_nvidia || gate_vendor == k_zc_vendor_amd)`；结论写入粘滞三态 `g_zc_gate_state`（`undecided` / `allow` / `deny`），一次判定、本进程不再重判。要继续放行其它厂商（如 Intel `0x8086`），**只改那一处谓词并同步 `need=` 允许集合格式串**，不需要动其它任何地方。
 
 **必须遵守的边界**（改动下面任一处都会让门禁失效或误伤别的键）：
 
@@ -390,7 +398,7 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 2. **E2 实机**：用放行后的构建按本节的观测口径跑（输入侧 `zc_mark` / `zc_first_hit` / 采样派发行的 `zc_in=1`；输出侧 `zc_out_mark` 与 `zc_out=1`），至少覆盖两次场景切换与 10 分钟以上连续运行。
 3. **失败即回退**：若出现黑屏/花屏/崩溃，保留失败记录并把门禁改回单厂商（按仓库规范标注被证伪的结论，而不是删掉记录）。
 
-**长期支持多厂商时需要补的**：门禁日志行现在只有单值 `need=0x…`。多厂商放行后应改成打「允许集合」或逐厂商分行，否则日志无法区分「实测放行的厂商」与「默认拒绝的厂商」。
+**多厂商日志口径（2026-12-04 已落地）**：门禁日志行的 `need=` 已改为允许集合格式（当前 `need=0x10DE|0x1002`），后续再扩展厂商时同步追加至该集合即可。
 
 **刻意不做的事**：目前**不**提供 ini 键或环境变量来关闭厂商门禁。理由：该路径的失败形态是黑屏，把开关暴露给用户等于把未验证组合的风险直接下放；实验者要验证，请改上面这一处谓词并自行构建（产物不随包分发）。
 ---
