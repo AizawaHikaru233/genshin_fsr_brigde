@@ -1,5 +1,6 @@
 #include "Fsr2FamilyTakeover.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 
@@ -14,12 +15,91 @@ std::atomic_uint64_t g_replaced { 0 };
 std::atomic_uint64_t g_leave_releases { 0 };
 // 2026-11-13（独立审查第二轮 · 建议 5）：见头上 accumulate_cleared_count() 的说明。
 std::atomic_uint64_t g_accumulate_cleared { 0 };
+
+// 2026-12-04（CPU 热路径去锁）：预 pass PS 指针无锁表（16 槽 = 2 个缓存行，覆盖 4 个
+// 预 pass 哈希含多次设备重建仍有充裕余量；写侧由调用方持 g_shader_info_mutex 串行化）。
+constexpr std::size_t k_pre_pass_ps_capacity = 16;
+std::array<std::atomic_uint64_t, k_pre_pass_ps_capacity> g_pre_ps_keys {};
+std::atomic_uint32_t g_pre_ps_hwm { 0 };
+std::atomic_bool g_pre_ps_overflow { false };
 } // namespace
 
 void reset()
 {
     g_accumulate_replaced.store(false, std::memory_order_relaxed);
     g_accumulate_tick.store(0, std::memory_order_relaxed);
+    g_pre_ps_hwm.store(0, std::memory_order_release);
+    g_pre_ps_overflow.store(false, std::memory_order_release);
+    for (std::atomic_uint64_t &slot : g_pre_ps_keys)
+        slot.store(0, std::memory_order_relaxed);
+}
+
+std::size_t pre_pass_ps_table_capacity()
+{
+    return k_pre_pass_ps_capacity;
+}
+
+void note_pixel_shader_created(std::uint64_t ps_key, std::uint64_t bytecode_hash)
+{
+    if (ps_key == 0)
+        return;
+
+    const std::uint32_t hwm = g_pre_ps_hwm.load(std::memory_order_relaxed);
+    if (!is_pre_pass(bytecode_hash))
+    {
+        // 地址复用防御：旧预 pass PS 销毁后若被非预 pass PS 复用同一地址，立即摘除该槽。
+        for (std::uint32_t i = 0; i < hwm; ++i)
+        {
+            if (g_pre_ps_keys[i].load(std::memory_order_relaxed) == ps_key)
+                g_pre_ps_keys[i].store(0, std::memory_order_release);
+        }
+        return;
+    }
+
+    // 已登记（含同址重创）：保持幂等，不重复占槽。
+    std::uint32_t empty_slot = static_cast<std::uint32_t>(k_pre_pass_ps_capacity);
+    for (std::uint32_t i = 0; i < hwm; ++i)
+    {
+        const std::uint64_t cur = g_pre_ps_keys[i].load(std::memory_order_relaxed);
+        if (cur == ps_key)
+            return;
+        if (cur == 0 && empty_slot == k_pre_pass_ps_capacity)
+            empty_slot = i;
+    }
+
+    if (empty_slot < k_pre_pass_ps_capacity)
+    {
+        g_pre_ps_keys[empty_slot].store(ps_key, std::memory_order_release);
+        return;
+    }
+
+    if (hwm < k_pre_pass_ps_capacity)
+    {
+        // 先写指针再 release 推进水位，保证读侧 acquire 看到新水位时指针已就绪。
+        g_pre_ps_keys[hwm].store(ps_key, std::memory_order_relaxed);
+        g_pre_ps_hwm.store(hwm + 1u, std::memory_order_release);
+        return;
+    }
+
+    g_pre_ps_overflow.store(true, std::memory_order_release);
+}
+
+bool match_pre_pass_ps(std::uint64_t ps_key, bool &overflow_out)
+{
+    overflow_out = g_pre_ps_overflow.load(std::memory_order_acquire);
+    if (overflow_out || ps_key == 0)
+        return false;
+
+    const std::uint32_t hwm = g_pre_ps_hwm.load(std::memory_order_acquire);
+    if (hwm == 0)
+        return false;
+
+    for (std::uint32_t i = 0; i < hwm; ++i)
+    {
+        if (g_pre_ps_keys[i].load(std::memory_order_acquire) == ps_key)
+            return true;
+    }
+    return false;
 }
 
 bool is_pre_pass(std::uint64_t hash)

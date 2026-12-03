@@ -621,6 +621,68 @@ int main()
                "cleared_count: second notify(false) -> +2 (cumulative, not sticky)");
     }
 
+    // ---- 10. 2026-12-04：预 pass PS 指针无锁快查表 ----
+    //   覆盖：冷启动空表 / 登记 4 个预 pass 命中 / 非预 pass 未命中 / 重复登记不重复占槽 /
+    //         地址复用（同地址换非预 pass 必须立即清除并释放空槽）/ 满表后溢出回退 / reset。
+    {
+        reset();
+        const std::size_t cap = pre_pass_ps_table_capacity();
+        expect(cap >= 4, "pre_ps_table: capacity >= 4");
+
+        bool overflow = true;
+        expect(!match_pre_pass_ps(0x1001ull, overflow) && !overflow,
+               "pre_ps_table: cold start returns false without overflow");
+        expect(!match_pre_pass_ps(0, overflow) && !overflow,
+               "pre_ps_table: zero key returns false without overflow");
+
+        // 登记非预 pass 与 4 个预 pass
+        note_pixel_shader_created(0x2000ull, k_accumulate_hash);
+        note_pixel_shader_created(0x2001ull, k_smaa_hash);
+        note_pixel_shader_created(0x1001ull, k_pre_hash_1);
+        note_pixel_shader_created(0x1002ull, k_pre_hash_2);
+        note_pixel_shader_created(0x1003ull, k_pre_hash_3);
+        note_pixel_shader_created(0x1004ull, k_pre_hash_4);
+
+        expect(match_pre_pass_ps(0x1001ull, overflow) && !overflow, "pre_ps_table: hit pre1");
+        expect(match_pre_pass_ps(0x1002ull, overflow) && !overflow, "pre_ps_table: hit pre2");
+        expect(match_pre_pass_ps(0x1003ull, overflow) && !overflow, "pre_ps_table: hit pre3");
+        expect(match_pre_pass_ps(0x1004ull, overflow) && !overflow, "pre_ps_table: hit pre4");
+        expect(!match_pre_pass_ps(0x2000ull, overflow) && !overflow, "pre_ps_table: miss accumulate");
+        expect(!match_pre_pass_ps(0x2001ull, overflow) && !overflow, "pre_ps_table: miss smaa");
+        expect(!match_pre_pass_ps(0x9999ull, overflow) && !overflow, "pre_ps_table: miss unknown");
+
+        // 地址复用：0x1002 被非预 pass 复用后必须立刻失效
+        note_pixel_shader_created(0x1002ull, 0xDEADBEEFull);
+        expect(!match_pre_pass_ps(0x1002ull, overflow) && !overflow,
+               "pre_ps_table: reused address for non-pre shader is evicted");
+        // 同地址再次成为预 pass 时可复用空槽重新命中
+        note_pixel_shader_created(0x1002ull, k_pre_hash_2);
+        expect(match_pre_pass_ps(0x1002ull, overflow) && !overflow,
+               "pre_ps_table: re-registered address hits again");
+
+        // 重复登记同一指针不得挤爆表（幂等）
+        for (std::size_t i = 0; i < cap * 2; ++i)
+            note_pixel_shader_created(0x1001ull, k_pre_hash_1);
+        expect(match_pre_pass_ps(0x1001ull, overflow) && !overflow,
+               "pre_ps_table: duplicate registrations do not trigger overflow");
+
+        // 填满容量（当前已有 4 个：0x1001..0x1004），再填 cap-4 个不溢出
+        for (std::size_t i = 4; i < cap; ++i)
+            note_pixel_shader_created(0x3000ull + i, k_pre_hash_1);
+        expect(match_pre_pass_ps(0x3000ull + cap - 1, overflow) && !overflow,
+               "pre_ps_table: exact capacity fits without overflow");
+
+        // 第 cap+1 个不同预 pass 指针触发溢出标志（读侧感知并回退慢路径）
+        note_pixel_shader_created(0x4000ull, k_pre_hash_4);
+        expect(!match_pre_pass_ps(0x1001ull, overflow) && overflow,
+               "pre_ps_table: beyond capacity sets overflow_out=true");
+
+        // reset 清空表与溢出标志
+        reset();
+        expect(!match_pre_pass_ps(0x1001ull, overflow) && !overflow,
+               "pre_ps_table: reset clears entries and overflow");
+    }
+
     if (g_failures == 0)
     {
         std::printf("Fsr2FamilyTakeoverTest: ALL PASS (skipped=%llu replaced=%llu leave=%llu cleared=%llu)\n",

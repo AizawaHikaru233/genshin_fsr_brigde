@@ -1182,6 +1182,11 @@ std::unordered_map<void *, void **> g_cloned_vtables;
 std::unordered_map<void *, void **> g_original_vtables;
 std::mutex g_context_device_hook_mutex;
 std::unordered_set<std::uint64_t> g_context_device_hook_attempts;
+// 2026-12-04（CPU 热路径去锁）：缓存最近已完成设备纹理钩子检查的 context 指针。
+// 开启 Ffx12ZeroCopy=1 后，need_create_texture_hook() 为真，原先每次 OMSetRenderTargets
+// 都要走 GetDevice + g_context_device_hook_mutex + unordered_set::insert + Release；
+// 这里在 install_device_hooks 完成后 release 发布指针，热路径 1 次 acquire 读即返回。
+std::atomic<std::uintptr_t> g_context_device_hook_fast_ctx { 0 };
 std::atomic_uint32_t g_native_ldr_final_target_candidate_count { 0 };
 std::atomic_uint32_t g_native_ldr_texture_create_observed_count { 0 };
 // ---- 输入颜色零拷贝（2026-11-28，L2 #24② Stage 1，opt-in Ffx12ZeroCopy）----
@@ -8918,16 +8923,14 @@ void STDMETHODCALLTYPE hooked_vs_set_constant_buffers(ID3D11DeviceContext *conte
 
 void STDMETHODCALLTYPE hooked_ps_set_shader(ID3D11DeviceContext *context, ID3D11PixelShader *shader, ID3D11ClassInstance *const *class_instances, UINT class_instances_count)
 {
+    // 2026-12-04（CPU 热路径去锁）：无条件记录当前绑定的 PS 指针（1 次 relaxed store），
+    // 供 on-demand PS 门控与 fsr2_family_should_skip_draw 无锁快查共用（所有构建构型一致）。
+    // ⚠️ 已知局限（未验证）：这是全局影子，若多 immediate context 交替驱动，抓取可能读到
+    //    另一 context 的 PS（与原 PS 门控同一权衡；本游戏实机未观测到多 immediate context）。
+    g_on_demand_ps_key.store(reinterpret_cast<std::uint64_t>(shader), std::memory_order_relaxed);
 #if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
     if (g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state)
     {
-        // 2026-11-27：只多存一个指针（1 次 relaxed store），供 on-demand 路径的 PS 门控做
-        // 无锁前置过滤。**不**在这里查 shader 哈希表、不进锁、不维护 g_state 镜像
-        // —— 那条路径的既有开销与语义一点不变（下面两个 early-return 分支同理）。
-        // ⚠️ 已知局限（未验证）：这是**一个全局**影子。若同一渲染线程上交替驱动多个
-        //    immediate context（本游戏未观测到），抓取时可能读到另一个 context 的 PS；
-        //    那种情形的后果是"该 draw 被门控误拒" ⇒ 靠 canary 抽样 + 学习自愈。
-        g_on_demand_ps_key.store(reinterpret_cast<std::uint64_t>(shader), std::memory_order_relaxed);
         g_original_ps_set_shader(context, shader, class_instances, class_instances_count);
         return;
     }
@@ -9065,6 +9068,12 @@ void ensure_context_device_texture_hook(ID3D11DeviceContext *context)
     if (!need_create_texture_hook() || context == nullptr)
         return;
 
+    // 2026-12-04（CPU 热路径去锁）：同一 context 已装过设备纹理钩子时直接返回，
+    // 消除 Ffx12ZeroCopy=1 下每次 OMSetRenderTargets 的 GetDevice + 锁 + 哈希集合查找。
+    const std::uintptr_t context_bits = reinterpret_cast<std::uintptr_t>(context);
+    if (g_context_device_hook_fast_ctx.load(std::memory_order_acquire) == context_bits)
+        return;
+
     ID3D11Device *device = nullptr;
     context->GetDevice(&device);
     if (device == nullptr)
@@ -9085,6 +9094,7 @@ void ensure_context_device_texture_hook(ID3D11DeviceContext *context)
         install_device_hooks(device);
         LOG_DEBUG(blog::cat::hook, "context_device_texture_hook device=" + hex64(device_key));
     }
+    g_context_device_hook_fast_ctx.store(context_bits, std::memory_order_release);
     device->Release();
 }
 
@@ -15059,8 +15069,25 @@ bool fsr2_family_should_skip_draw(ID3D11DeviceContext *context)
     if (single_instance_takeover_effective() &&
         g_sdk234_multi_instance.load(std::memory_order_relaxed) != 0)
         return false;
-    // cached_ps 由缓存持有引用：D3D11 对象地址在释放后可能被复用，不持引用就会
-    // 把"新对象的地址恰好等于旧对象"误判为缓存命中。只在渲染线程访问，无需加锁。
+
+    // 2026-12-04（CPU 热路径去锁）：默认走无锁快查表（CreatePixelShader 仅登记 4 个
+    // 预 pass 哈希对应的 PS 指针，地址复用时自动淘汰），彻底消除每个 3 顶点 draw 上的
+    // PSGetShader/Release COM 调用、g_shader_info_mutex 锁竞争与 unordered_map 查找。
+    // 仅在 16 槽表溢出时回退原慢路径（fail-safe，不缩小跳过集合）。
+    // 说明（诚实记录）：本次改为代码级可数开销消除，帧数收益尚未经无诊断构建 + PresentMon 实测。
+    const std::uint64_t current_ps_key = g_on_demand_ps_key.load(std::memory_order_relaxed);
+    bool pre_ps_overflow = false;
+    if (fsr2_family_takeover::match_pre_pass_ps(current_ps_key, pre_ps_overflow))
+    {
+        return fsr2_family_takeover::should_skip_pre(
+            fsr2_family_takeover::k_pre_hash_1,
+            GetTickCount64(),
+            g_config.fsr2_family_expire_ms);
+    }
+    if (!pre_ps_overflow)
+        return false;
+
+    // 溢出兜底慢路径（极罕见：进程内同时存在 >16 个预 pass PS 对象时才到达）
     static ID3D11PixelShader *cached_ps = nullptr;
     static std::uint64_t cached_hash = 0;
 
@@ -15070,13 +15097,11 @@ bool fsr2_family_should_skip_draw(ID3D11DeviceContext *context)
     std::uint64_t hash = 0;
     if (ps != nullptr && ps == cached_ps)
     {
-        hash = cached_hash;           // 命中：省掉一次全局 shader 表加锁查找
+        hash = cached_hash;
     }
     else
     {
         hash = ps ? lookup_pixel_shader_info(ps).hash : 0;
-        // 只在查到时才更新缓存：hash==0 表示该 PS 不在桥的 shader 表里（未追踪），
-        // 把它缓存下来会让同一个未追踪 PS 每次都走"未命中"分支，缓存等于白做。
         if (hash != 0)
         {
             if (cached_ps != nullptr)
@@ -15087,7 +15112,7 @@ bool fsr2_family_should_skip_draw(ID3D11DeviceContext *context)
         }
     }
     if (ps != nullptr)
-        ps->Release();                // PSGetShader 给的引用
+        ps->Release();
 
     return hash != 0 &&
         fsr2_family_takeover::should_skip_pre(hash, GetTickCount64(), g_config.fsr2_family_expire_ms);
@@ -15515,15 +15540,27 @@ void STDMETHODCALLTYPE hooked_rs_set_viewports(ID3D11DeviceContext *context, UIN
 
 void STDMETHODCALLTYPE hooked_copy_resource(ID3D11DeviceContext *context, ID3D11Resource *dst, ID3D11Resource *src)
 {
+    static std::atomic_uint32_t sdk234_copy_chain_logs { 0 };
 #if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    // Release 只为 sdk234 输出链追踪 CopyResource。未命中时不查询资源描述，保持原样透传。
+    // Release 只为 sdk234 输出链追踪 CopyResource（最多 64 条 DEBUG 日志）。
+    // 2026-12-04：超过 64 条或未开启其它消费者时直接透传，避免每帧输出拷贝继续付
+    // 2× read_resource_info_from_resource（QI + GetDesc + Release）与原子自增。
+    const bool copy_chain_still_needed =
+        g_config.log_resource_ops || g_config.hdr_composite_probe ||
+        (sdk234_copy_chain_logs.load(std::memory_order_relaxed) < 64 &&
+         BLOG_ENABLED(blog::Level::Debug, blog::cat::upscale));
+    if (!copy_chain_still_needed)
+    {
+        g_original_copy_resource(context, dst, src);
+        return;
+    }
     const std::uint64_t sdk_output_fast = g_sdk234_output_ptr;
     const std::uint64_t sdk_tick_fast = g_sdk234_output_tick.load(std::memory_order_relaxed);
     const bool sdk_copy_candidate = g_config.ffx12 && sdk_output_fast != 0 &&
         sdk_tick_fast != 0 && GetTickCount64() - sdk_tick_fast < 300 &&
         (reinterpret_cast<std::uint64_t>(dst) == sdk_output_fast ||
          reinterpret_cast<std::uint64_t>(src) == sdk_output_fast);
-    if (!sdk_copy_candidate)
+    if (!sdk_copy_candidate && !g_config.log_resource_ops && !g_config.hdr_composite_probe)
     {
         g_original_copy_resource(context, dst, src);
         return;
@@ -15542,7 +15579,6 @@ void STDMETHODCALLTYPE hooked_copy_resource(ID3D11DeviceContext *context, ID3D11
         (reinterpret_cast<std::uint64_t>(dst) == sdk_output ||
          reinterpret_cast<std::uint64_t>(src) == sdk_output))
     {
-        static std::atomic_uint32_t sdk234_copy_chain_logs { 0 };
         const std::uint32_t n = sdk234_copy_chain_logs.fetch_add(1, std::memory_order_relaxed);
         if (n < 64)
         {
@@ -15727,22 +15763,54 @@ void install_context_hooks(ID3D11DeviceContext *context)
     if (g_original_clear_dsv == nullptr)
         g_original_clear_dsv = reinterpret_cast<clear_dsv_fn>(vtable[k_idx_clear_dsv]);
 
+    // 2026-12-04（CPU 热路径精简）：在安装 context 钩子时一次性确保其所属设备的
+    // CreateTexture2D 钩子就位（D3D11 context 与 device 终生一对一绑定），不再依赖
+    // 每次 OMSetRenderTargets 调用来兜底。
+    ensure_context_device_texture_hook(context);
+
     std::vector<std::pair<std::size_t, void *>> patches {
-        { k_idx_ps_set_shader_resources, reinterpret_cast<void *>(&hooked_ps_set_shader_resources) },
         { k_idx_ps_set_shader, reinterpret_cast<void *>(&hooked_ps_set_shader) },
-        { k_idx_ps_set_constant_buffers, reinterpret_cast<void *>(&hooked_ps_set_constant_buffers) },
-        { k_idx_om_set_render_targets, reinterpret_cast<void *>(&hooked_om_set_render_targets) },
-        { k_idx_om_set_render_targets_and_uavs, reinterpret_cast<void *>(&hooked_om_set_render_targets_and_uavs) },
         { k_idx_draw_indexed, reinterpret_cast<void *>(&hooked_draw_indexed) },
         { k_idx_draw, reinterpret_cast<void *>(&hooked_draw) },
         { k_idx_map, reinterpret_cast<void *>(&hooked_map) },
         { k_idx_unmap, reinterpret_cast<void *>(&hooked_unmap) },
-        { k_idx_rs_set_viewports, reinterpret_cast<void *>(&hooked_rs_set_viewports) },
-        { k_idx_copy_resource, reinterpret_cast<void *>(&hooked_copy_resource) },
         { k_idx_update_subresource, reinterpret_cast<void *>(&hooked_update_subresource) },
     };
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
+#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
+    // Release on-demand 默认模式（mode==2 && on_demand_state）下，PSSetShaderResources /
+    // PSSetConstantBuffers / RSSetViewports / OMSetRenderTargets* 钩子函数体本身就是
+    // 判断启动期常量后直接转发原函数；这里直接不 patch 这些高频槽位，减少每帧数千次
+    // 间接封装调用（上方 g_original_* 仍已采集，内部回放与色调映射路径不受影响）。
+    // 说明（诚实记录）：帧数收益尚未经无诊断构建 + PresentMon 实测。
+    const bool release_on_demand_minimal =
+        g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state;
+    if (!release_on_demand_minimal)
+    {
+        patches.insert(patches.end(), {
+            { k_idx_ps_set_shader_resources, reinterpret_cast<void *>(&hooked_ps_set_shader_resources) },
+            { k_idx_ps_set_constant_buffers, reinterpret_cast<void *>(&hooked_ps_set_constant_buffers) },
+            { k_idx_om_set_render_targets, reinterpret_cast<void *>(&hooked_om_set_render_targets) },
+            { k_idx_rs_set_viewports, reinterpret_cast<void *>(&hooked_rs_set_viewports) },
+        });
+    }
+    if (!release_on_demand_minimal || g_config.dx11_on12_swapchain)
+    {
+        patches.emplace_back(k_idx_om_set_render_targets_and_uavs,
+                             reinterpret_cast<void *>(&hooked_om_set_render_targets_and_uavs));
+    }
+    if (!release_on_demand_minimal || g_config.log_resource_ops || g_config.hdr_composite_probe ||
+        BLOG_ENABLED(blog::Level::Debug, blog::cat::upscale))
+    {
+        patches.emplace_back(k_idx_copy_resource, reinterpret_cast<void *>(&hooked_copy_resource));
+    }
+#else
     patches.insert(patches.end(), {
+        { k_idx_ps_set_shader_resources, reinterpret_cast<void *>(&hooked_ps_set_shader_resources) },
+        { k_idx_ps_set_constant_buffers, reinterpret_cast<void *>(&hooked_ps_set_constant_buffers) },
+        { k_idx_om_set_render_targets, reinterpret_cast<void *>(&hooked_om_set_render_targets) },
+        { k_idx_om_set_render_targets_and_uavs, reinterpret_cast<void *>(&hooked_om_set_render_targets_and_uavs) },
+        { k_idx_rs_set_viewports, reinterpret_cast<void *>(&hooked_rs_set_viewports) },
+        { k_idx_copy_resource, reinterpret_cast<void *>(&hooked_copy_resource) },
         { k_idx_vs_set_constant_buffers, reinterpret_cast<void *>(&hooked_vs_set_constant_buffers) },
         { k_idx_vs_set_shader, reinterpret_cast<void *>(&hooked_vs_set_shader) },
         { k_idx_cs_set_shader_resources, reinterpret_cast<void *>(&hooked_cs_set_shader_resources) },
@@ -16381,6 +16449,9 @@ HRESULT STDMETHODCALLTYPE hooked_create_pixel_shader(ID3D11Device *device, const
         {
             std::lock_guard lock(g_shader_info_mutex);
             g_pixel_shader_info[key] = { bytecode_hash, static_cast<std::size_t>(bytecode_length) };
+            // 2026-12-04（CPU 热路径去锁）：在既有锁内同步维护无锁预 pass PS 指针表
+            // （命中 4 个预 pass 哈希即登记，同址换非预 pass 时立即清除防误判）。
+            fsr2_family_takeover::note_pixel_shader_created(key, bytecode_hash);
         }
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
         dump_pixel_shader_bytecode(bytecode_hash, shader_bytecode, static_cast<std::size_t>(bytecode_length));

@@ -336,4 +336,28 @@ JitterFreshness classify_jitter_freshness(float current_x, float current_y,
 // 统计（限频日志用）
 std::uint64_t skipped_count();
 std::uint64_t accumulate_replaced_count();
+
+// ---------------------------------------------------------------------------
+// 2026-12-04（CPU 热路径去锁）：预 pass PS 指针的无锁快查表。
+//
+// 为什么需要这张表：
+//   `fsr2_family_should_skip_draw` 在**每个 3 顶点 draw** 上先于 PS 门控执行。
+//   旧实现每次调 `context->PSGetShader` + `Release`（COM 引用计数），再靠 1 槽
+//   `cached_ps` 缓存 hash（且明确不缓存 `hash == 0` 的 PS）⇒ 全屏多 pass 轮换时
+//   频繁未命中，落入 `lookup_pixel_shader_info` 抢全局 `g_shader_info_mutex` +
+//   查 `std::unordered_map`。
+//   而 `is_pre_pass` 只匹配 4 个固定字节码哈希（`k_pre_hash_1..4`）⇒ 在
+//   `CreatePixelShader` 命中时直接记下 PS 指针，draw 热路径只比对 ≤16 个原子指针，
+//   彻底去掉 COM 调用、全局锁与哈希表查找。
+//
+// 地址复用与溢出兜底（AGENTS.md §五.4）：
+//   - 非预 pass PS 在相同地址创建时，必须从表里清除旧槽（否则复用地址会被误判成预 pass）；
+//   - 槽位满后置 `overflow` 标志，读侧立刻感知并回退原 `PSGetShader + lookup_pixel_shader_info`
+//     慢路径（fail-safe，不缩小跳过集合）。
+//   - 写侧（`note_pixel_shader_created`）由调用方在既有 `g_shader_info_mutex` 内串行调用；
+//     读侧（`match_pre_pass_ps`）全程无锁。
+// ---------------------------------------------------------------------------
+std::size_t pre_pass_ps_table_capacity();
+void note_pixel_shader_created(std::uint64_t ps_key, std::uint64_t bytecode_hash);
+bool match_pre_pass_ps(std::uint64_t ps_key, bool &overflow_out);
 } // namespace fsr2_family_takeover
