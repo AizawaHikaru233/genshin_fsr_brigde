@@ -58,9 +58,12 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 )";
 
-// 合并变体（2026-11-27）：深度提取 + motion 平方解码在一次派发里完成。
-//   t0 = 游戏深度，t1 = 游戏 motion；u0 = 提取后的深度，u1 = 解码 motion，u2 = reactive。
+// 合并变体（2026-11-27）：深度提取 + motion 默认平方解码在一次派发里完成。
+//   t0 = 游戏深度，t1 = 游戏 motion；u0 = 提取后的深度，u1 = 解码 motion，u2 = reactive（可选）。
 //   b0 只有一份 cbuffer（原 DepthParams / MotionParams 合并）：x=depth_scale，y=flip。
+//   2026-12-04：新增 FFX12_MERGED_NO_REACTIVE 宏变体（默认 Fsr2UseReactiveMask=0 时由
+//   Ffx12Backend 选用），省略 u2 声明与整图写回，避免默认配置每帧白写一张 render 尺寸 UAV。
+//   不定义该宏时产物与改动前逐字一致（NgxBackend 与开启 reactive 的 Ffx12 共用）。
 // 为什么只合并"默认解码"这一种：Ffx12MotionDecode=0（RAW）与 Ffx12MotionDeadzone=1
 //   是诊断开关，命中时仍走上面两份字符串的两次派发 —— 合并变体只服务于生产默认路径，
 //   这样诊断开关的行为与合并前逐位相同，不会被"顺手"改掉。
@@ -78,7 +81,9 @@ Texture2D<float4> in_depth : register(t0);
 Texture2D<float4> in_mv : register(t1);
 RWTexture2D<float> out_depth : register(u0);
 RWTexture2D<float2> out_mv : register(u1);
+#if !defined(FFX12_MERGED_NO_REACTIVE)
 RWTexture2D<float> out_reactive : register(u2);
+#endif
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -87,7 +92,9 @@ void main(uint3 id : SV_DispatchThreadID)
     float2 d = c.rg - 0.498039;
     float2 mv = -sign(d) * (4.0 * d * d) * g_flip;
     out_mv[id.xy] = mv;
+#if !defined(FFX12_MERGED_NO_REACTIVE)
     out_reactive[id.xy] = c.b; // motion B 通道（bits 20..29）= reactive 源（历史第 62 轮实证）
+#endif
 }
 )";
 

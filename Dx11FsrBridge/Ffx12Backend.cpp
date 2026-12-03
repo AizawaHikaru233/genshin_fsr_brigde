@@ -129,16 +129,8 @@ std::array<On12CommandSlot, 3> g_on12_command_slots {};
 std::uint32_t g_on12_command_slot_cursor = 0;
 std::atomic_uint64_t g_on12_direct_dispatch_count { 0 };
 
-// 每帧耗时统计（诊断 GPU 空载：QPC 计时，节流输出）
-//  - prep_wait_us：dispatch 内 Wait(v_prev)（等上一轮 D3D12 完成）
-//  - prep_cs_us  ：D3D11 输入准备（深度/运动 CS + CopyResource 输入）
-//  - prep_flush_us：Flush 提交段（去 Flush 后应≈0）
-//  - signal_us   ：ctx4->Signal(v1)（隐含提交 D3D11 命令批——跨 API 交接成本）
-//  - wait12_us   ：g_queue->Wait(v1)（D3D12 队列插入等待——CPU 侧应≈0）
-//  - submit_us   ：D3D12 侧（Reset + barrier + FFX dispatch + Execute + 双 Signal）
-//  - wait_us     ：finish_pending 的 ctx4->Wait 阻塞（= FFX 未提前完成的时间）
-//  - copy_us     ：输出拷贝调用本身（去 Flush 后应≈0）
-//  - total_us    ：dispatch 调用总耗时
+// 每帧耗时统计（2026-12-04：仅诊断构建编译，发布构建消除每帧 ~13 次 QPC 与 10 次原子累加）
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
 struct FrameTimingStats
 {
     std::atomic_uint64_t prep_wait_us { 0 };
@@ -157,11 +149,16 @@ FrameTimingStats g_timing {};
 
 static std::uint64_t qpc_us()
 {
-    LARGE_INTEGER f, c;
-    QueryPerformanceFrequency(&f);
+    static const LONGLONG freq = []() {
+        LARGE_INTEGER f {};
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart;
+    }();
+    LARGE_INTEGER c {};
     QueryPerformanceCounter(&c);
-    return f.QuadPart ? (std::uint64_t)((double)c.QuadPart * 1000000.0 / (double)f.QuadPart) : 0;
+    return freq ? static_cast<std::uint64_t>(static_cast<double>(c.QuadPart) * 1000000.0 / static_cast<double>(freq)) : 0;
 }
+#endif
 
 // ffx-api runtime entry points.  Keeping the module loaded for the lifetime of
 // every context is required because the provider owns the temporal history.
@@ -226,12 +223,12 @@ struct ZcOutput
 // 值，多实例交替 Signal 同一 fence 的等待语义依然成立（协议见 dispatch_gpu_shared 注释）。
 struct InstanceRes
 {
-    // ---- 共享纹理：render 尺寸 5 张 + display 尺寸输出 1 张 ----
+    // ---- 共享纹理：render 尺寸 4 张 + display 尺寸输出 1 张 ----
+    // 2026-12-04：移除只建不用的 tex_motion（解码 CS 直接读游戏 motion SRV）。
     SharedTex tex_color;            // 游戏颜色（同格式；D3D11 CopyResource 写入）
-    SharedTex tex_motion;           // 游戏运动 raw（同格式）——只建不用（保留旧行为）
     SharedTex tex_depth_share;      // R32_FLOAT 深度提取输出（D3D11 CS 写 → D3D12 直读）
     SharedTex tex_motion_cvt_share; // R16G16_FLOAT 运动解码输出（同上）
-    SharedTex tex_reactive_share;   // R8_UNORM reactive（motion B 通道，同 CS 的 u1）
+    SharedTex tex_reactive_share;   // R8_UNORM reactive（motion B 通道，同 CS 的 u2）
     SharedTex tex_output;           // display 尺寸；FFX UAV 输出 → D3D11 CopyResource 回游戏
     // 这套池的尺寸 = **按实例的判等键**（甲实例改尺寸不得重建乙实例的纹理）
     std::uint32_t rw = 0, rh = 0, dw = 0, dh = 0;
@@ -275,6 +272,10 @@ struct InstanceRes
     // 新 context 误判成旧的、继续拿已失效的 ctx4 去 Signal），也让 ctx4 永远来自同一对象。
     ComPtr<ID3D11DeviceContext> ctx_src;
     ComPtr<ID3D11DeviceContext4> game_ctx4;
+    // 2026-12-04（去重复跨 API Wait）：记录当前 game_ctx4 最近一次已 Wait 成功的共享 fence 值。
+    // 同步出口与异步 finish_instance 都会 Wait(v2)，下一帧入口的 Wait(g_shared_fence_value)
+    // 若值相同即可跳过；换 context 或释放实例资源时必须归零。
+    UINT64 last_waited_fence = 0;
     // ---- 单槽 pending（异步交叠；每实例一份）----
     bool pending = false;
     UINT64 pending_v2 = 0;
@@ -423,8 +424,10 @@ ComPtr<ID3D11ComputeShader> g_motion_decode_cs;   // D3D11 decode compute
 ComPtr<ID3D11ComputeShader> g_motion_decode_dz_cs; // 静止死区变体
 ComPtr<ID3D11ComputeShader> g_motion_raw_cs;       // 不解码变体（Ffx12MotionDecode=0 时选用）
 // 合并变体（2026-11-27）：深度提取 + motion 默认解码一次派发（省 1 次 Dispatch 与一半状态切换）。
-// 为空时每帧自动退回上面两条独立派发 —— 它是可选优化，不是必需资源。
+// 2026-12-04：新增无 reactive 的 2-UAV 变体（默认 Fsr2UseReactiveMask=0 时选用，省整图 UAV 写）。
+// 两者均为空时每帧自动退回上面两条独立派发 —— 它们都是可选优化，不是必需资源。
 ComPtr<ID3D11ComputeShader> g_depth_motion_cs;
+ComPtr<ID3D11ComputeShader> g_depth_motion_no_reactive_cs;
 bool g_motion_deadzone = false;                  // =true 用死区变体（微小 motion 归零）
 // P2 诊断（**默认关**，由桥的 Ffx12SingleInstanceDiag 打开）：池重建 / context 重建留痕。
 // 上限 32 条：g_sdk_messages 是 8192 字符的累积缓冲，不设上限会把其它消息挤掉。
@@ -1697,7 +1700,7 @@ bool ensure_pool(const FrameInput &input, SdkContext &sc)
     const bool pool_ok =
         r.tex_color.d11 != nullptr &&
         (!g_gpu_interop_ready ||
-         (r.tex_motion.d11 != nullptr && r.tex_depth_share.d11 != nullptr && r.tex_output.d11 != nullptr)) &&
+         (r.tex_depth_share.d11 != nullptr && r.tex_motion_cvt_share.d11 != nullptr && r.tex_output.d11 != nullptr)) &&
         r.rw == input.render_w && r.rh == input.render_h &&
         r.dw == input.display_w && r.dh == input.display_h;
     if (pool_ok)
@@ -1764,11 +1767,10 @@ bool ensure_pool(const FrameInput &input, SdkContext &sc)
         g_render_h = input.render_h;
         g_display_w = input.display_w;
         g_display_h = input.display_h;
-        // 共享输入（游戏同格式；颜色/运动 R10G10B10A2_TYPELESS，probe 验证可共享）
+        // 共享输入（游戏同格式；颜色 R10G10B10A2_TYPELESS，probe 验证可共享；
+        // 2026-12-04：不再分配只建不用的 raw tex_motion，省每实例 ~8-14 MB VRAM 与 1 次共享句柄）
         r.tex_color.d11 = make_shared_texture_nt(input.render_w, input.render_h, color_fmt,
                                                  D3D11_BIND_SHADER_RESOURCE);
-        r.tex_motion.d11 = make_shared_texture_nt(input.render_w, input.render_h, motion_fmt,
-                                                  D3D11_BIND_SHADER_RESOURCE);
         // 共享深度：R32_FLOAT（游戏 R32G8X24 不可共享 → 每帧 D3D11 CS 提取到这里）
         r.tex_depth_share.d11 = make_shared_texture_nt(input.render_w, input.render_h,
                                                        DXGI_FORMAT_R32_FLOAT,
@@ -1784,14 +1786,14 @@ bool ensure_pool(const FrameInput &input, SdkContext &sc)
         // 共享输出（FFX UAV 输出目标；随后 D3D11 GPU CopyResource 回游戏输出）
         r.tex_output.d11 = make_shared_texture_nt(input.display_w, input.display_h, output_fmt,
                                                   D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE);
-        r.tex_color.w = r.tex_motion.w = r.tex_depth_share.w = r.tex_motion_cvt_share.w = r.tex_reactive_share.w = input.render_w;
-        r.tex_color.h = r.tex_motion.h = r.tex_depth_share.h = r.tex_motion_cvt_share.h = r.tex_reactive_share.h = input.render_h;
+        r.tex_color.w = r.tex_depth_share.w = r.tex_motion_cvt_share.w = r.tex_reactive_share.w = input.render_w;
+        r.tex_color.h = r.tex_depth_share.h = r.tex_motion_cvt_share.h = r.tex_reactive_share.h = input.render_h;
         r.tex_output.w = input.display_w;
         r.tex_output.h = input.display_h;
-        if (!r.tex_color.d11 || !r.tex_motion.d11 || !r.tex_depth_share.d11 ||
+        if (!r.tex_color.d11 || !r.tex_depth_share.d11 ||
             !r.tex_motion_cvt_share.d11 || !r.tex_reactive_share.d11 || !r.tex_output.d11)
             return false;
-        if (!open_shared_nt(r.tex_color) || !open_shared_nt(r.tex_motion) ||
+        if (!open_shared_nt(r.tex_color) ||
             !open_shared_nt(r.tex_depth_share) || !open_shared_nt(r.tex_motion_cvt_share) ||
             !open_shared_nt(r.tex_reactive_share) || !open_shared_nt(r.tex_output))
             return false;
@@ -2113,6 +2115,7 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
     if (r.ctx_src.Get() != game_context || !r.game_ctx4)
     {
         r.game_ctx4.Reset();
+        r.last_waited_fence = 0; // 换 context 时重置已等待水位，避免跨 context 误跳过 Wait
         r.ctx_src = game_context; // AddRef：判等可靠（对象不会被释放后地址被复用）
         r.ctx_wrong_device = false;
         // 跨设备保护（见 InstanceRes::ctx_wrong_device）：本后端的共享纹理都建在
@@ -2161,16 +2164,24 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
     // 上一轮 D3D12 对共享输入/输出的使用必须已完成（否则 D3D11 复用会踩未完结的 GPU 工作）。
     // P2 起这里等的是**全局最近一次** D3D12 完成（可能来自另一实例）——比"只等自己那个"
     // 更保守（更安全，代价是跨实例少一点并行；它们本来就在同一队列上串行）。
-    const std::uint64_t t_prep_wait_start = qpc_us();
-    if (g_shared_fence_value != 0 &&
-        FAILED(r.game_ctx4->Wait(g_shared_fence11.Get(), g_shared_fence_value)))
-        return false;
-    g_timing.prep_wait_us.fetch_add(qpc_us() - t_prep_wait_start, std::memory_order_relaxed);
-    // 【诊断】PerfProbe：复用上面已有的 qpc_us 测量（**不额外取时间**）。
+    // 2026-12-04（去重复跨 API Wait）：同步出口与异步 finish_instance 都会在同 context 上
+    // Wait(v2)；若全局 fence 未被其它实例继续推进（last_waited_fence >= g_shared_fence_value），
+    // 跳过这次完全冗余的 Wait。
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    perf_probe::add_span_us(perf_probe::Segment::interop_queue_wait, qpc_us() - t_prep_wait_start);
+    const std::uint64_t t_prep_wait_start = qpc_us();
 #endif
+    if (g_shared_fence_value != 0 && r.last_waited_fence < g_shared_fence_value)
+    {
+        if (FAILED(r.game_ctx4->Wait(g_shared_fence11.Get(), g_shared_fence_value)))
+            return false;
+        r.last_waited_fence = g_shared_fence_value;
+    }
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    const std::uint64_t t_prep_wait_dt = qpc_us() - t_prep_wait_start;
+    g_timing.prep_wait_us.fetch_add(t_prep_wait_dt, std::memory_order_relaxed);
+    perf_probe::add_span_us(perf_probe::Segment::interop_queue_wait, t_prep_wait_dt);
     const std::uint64_t t_prep_start = qpc_us();
+#endif
 
     // ---- ① D3D11 侧：深度提取（CS）＋ 输入 GPU 拷贝 ----
     // 2026-11-27：两条 CS 的调度结构完全一致（`[numthreads(8,8,1)]` + 整数坐标 Load，无采样器），
@@ -2267,10 +2278,14 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
         motion_ready = r.motion_src_srv != nullptr;
     }
 
-    // ---- ①-a 合并派发（默认解码 + 同尺寸 → 一次写完三张 UAV）----
+    // ---- ①-a 合并派发（默认解码 + 同尺寸 → 一次写完 2 张或 3 张 UAV）----
+    // 2026-12-04：出厂默认 Fsr2UseReactiveMask=0 时改走 2-UAV 变体（仅写 u0 深度 + u1 motion），
+    // 省去每帧整图 reactive UAV 写带宽；未编出 2-UAV 变体或开启 reactive 时走原 3-UAV 变体。
     bool merged_done = false;
-    if (depth_ready && motion_ready && motion_is_default && g_depth_motion_cs && r.merged_cb &&
-        r.reactive_share_uav && r.depth_src_w != 0 && r.depth_src_w == r.motion_src_w &&
+    const bool merged_2uav = !input.use_reactive_mask && g_depth_motion_no_reactive_cs != nullptr;
+    const bool merged_3uav = !merged_2uav && g_depth_motion_cs != nullptr && r.reactive_share_uav != nullptr;
+    if (depth_ready && motion_ready && motion_is_default && r.merged_cb &&
+        (merged_2uav || merged_3uav) && r.depth_src_w != 0 && r.depth_src_w == r.motion_src_w &&
         r.depth_src_h == r.motion_src_h)
     {
         // 两个参数一起上传：合并 b0 的 x=depth_scale、y=flip
@@ -2281,18 +2296,20 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
             r.merged_cb_uploaded_depth = g_depth_scale;
             r.merged_cb_uploaded_flip  = g_motion_flip;
         }
-        game_context->CSSetShader(g_depth_motion_cs.Get(), nullptr, 0);
+        game_context->CSSetShader(
+            merged_2uav ? g_depth_motion_no_reactive_cs.Get() : g_depth_motion_cs.Get(), nullptr, 0);
         ID3D11ShaderResourceView *msrvs[2] = { r.depth_src_srv.Get(), r.motion_src_srv.Get() };
         game_context->CSSetShaderResources(0, 2, msrvs);
         ID3D11Buffer *mcbs[1] = { r.merged_cb.Get() };
         game_context->CSSetConstantBuffers(0, 1, mcbs);
-        // ★ 槽序不可换：u0 = 提取后的深度（R32），u1 = 解码 motion（R16G16），u2 = reactive（R8）
+        // ★ 槽序不可换：u0 = 提取后的深度（R32），u1 = 解码 motion（R16G16），u2 = reactive（R8，仅 3-UAV）
+        const UINT uav_count = merged_2uav ? 2u : 3u;
         ID3D11UnorderedAccessView *muavs[3] = { r.depth_share_uav.Get(), r.motion_cvt_share_uav.Get(),
-                                                r.reactive_share_uav.Get() };
-        game_context->CSSetUnorderedAccessViews(0, 3, muavs, nullptr);
+                                                merged_2uav ? nullptr : r.reactive_share_uav.Get() };
+        game_context->CSSetUnorderedAccessViews(0, uav_count, muavs, nullptr);
         game_context->Dispatch((r.rw + 7u) / 8u, (r.rh + 7u) / 8u, 1u);
         ID3D11UnorderedAccessView *null_uavs[3] = { nullptr, nullptr, nullptr };
-        game_context->CSSetUnorderedAccessViews(0, 3, null_uavs, nullptr);
+        game_context->CSSetUnorderedAccessViews(0, uav_count, null_uavs, nullptr);
         ID3D11ShaderResourceView *null_srvs[2] = { nullptr, nullptr };
         game_context->CSSetShaderResources(0, 2, null_srvs);
         // CB 不解绑：与下面两条独立路径保持同一约定（历史口径，本次不改其语义）
@@ -2484,40 +2501,42 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
     }
     // motion 不再拷贝进共享 raw 纹理——解码 CS 已直接读游戏纹理，
     // 解码结果（共享 R16G16）才是 FFX 的 motion 输入。
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     const std::uint64_t t_cs_end = qpc_us();
     g_timing.prep_cs_us.fetch_add(t_cs_end - t_prep_start, std::memory_order_relaxed);
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     perf_probe::add_span_us(perf_probe::Segment::interop_prep, t_cs_end - t_prep_start);
-#endif
-    // 实验：不显式 Flush——测试 ctx4->Signal(v1) 是否隐含提交排队命令
-    // （D3D11 输入 CS + 拷贝）。若驱动在 Signal 时提交，pflush 222us 归零。
-    // 风险：Signal 不隐含提交 → D3D12 Wait(v1) 超时（1s 保护）→ dispatch 失败
-    // fail-open 回退原生 FSR（不崩游戏）。有异常立即恢复 Flush。
     const std::uint64_t t_prep_end = qpc_us();
     g_timing.prep_flush_us.fetch_add(t_prep_end - t_cs_end, std::memory_order_relaxed);
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     perf_probe::add_span_us(perf_probe::Segment::interop_prep, t_prep_end - t_cs_end);
-#endif
     g_timing.prep_us.fetch_add(t_prep_end - t_prep_start, std::memory_order_relaxed);
+#endif
     const std::uint64_t v1 = g_shared_fence_value + 1;
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     const std::uint64_t t_sig_start = qpc_us();
+#endif
     if (FAILED(r.game_ctx4->Signal(g_shared_fence11.Get(), v1)))
         return false;
-    g_timing.signal_us.fetch_add(qpc_us() - t_sig_start, std::memory_order_relaxed);
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    perf_probe::add_span_us(perf_probe::Segment::interop_signal, qpc_us() - t_sig_start);
+    const std::uint64_t t_sig_dt = qpc_us() - t_sig_start;
+    g_timing.signal_us.fetch_add(t_sig_dt, std::memory_order_relaxed);
+    perf_probe::add_span_us(perf_probe::Segment::interop_signal, t_sig_dt);
 #endif
     g_shared_fence_value = v1;
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     const std::uint64_t t_w12_start = qpc_us();
+#endif
     if (FAILED(g_queue->Wait(g_shared_fence.Get(), v1)))
         return false;
-    g_timing.wait12_us.fetch_add(qpc_us() - t_w12_start, std::memory_order_relaxed);
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    perf_probe::add_span_us(perf_probe::Segment::interop_queue_wait, qpc_us() - t_w12_start);
+    const std::uint64_t t_w12_dt = qpc_us() - t_w12_start;
+    g_timing.wait12_us.fetch_add(t_w12_dt, std::memory_order_relaxed);
+    perf_probe::add_span_us(perf_probe::Segment::interop_queue_wait, t_w12_dt);
 #endif
 
     // ---- ② D3D12 侧：motion 解码 + FFX（共享纹理直读） ----
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     const std::uint64_t t_submit_start = qpc_us();
+#endif
     On12CommandSlot &slot = g_on12_command_slots[
         g_on12_command_slot_cursor++ % static_cast<std::uint32_t>(g_on12_command_slots.size())];
     if (!slot.allocator || !slot.list)
@@ -2534,18 +2553,22 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
     if (FAILED(slot.allocator->Reset()) || FAILED(slot.list->Reset(slot.allocator.Get(), nullptr)))
         return false;
     ID3D12GraphicsCommandList *const cmd = slot.list.Get();
-    const auto barrier = [&](ID3D12Resource *resource, D3D12_RESOURCE_STATES before,
-                             D3D12_RESOURCE_STATES after)
+    // 2026-12-04（批量 Barrier）：FFX 前后各合并成 1 次 ResourceBarrier 数组提交
+    // （原先逐资源调用最多 10 次）。
+    const auto push_barrier = [](D3D12_RESOURCE_BARRIER *arr, UINT &count,
+                                 ID3D12Resource *resource,
+                                 D3D12_RESOURCE_STATES before,
+                                 D3D12_RESOURCE_STATES after)
     {
         if (resource == nullptr || before == after)
             return;
-        D3D12_RESOURCE_BARRIER item {};
+        D3D12_RESOURCE_BARRIER &item = arr[count++];
+        item = {};
         item.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         item.Transition.pResource = resource;
         item.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         item.Transition.StateBefore = before;
         item.Transition.StateAfter = after;
-        cmd->ResourceBarrier(1, &item);
     };
 
     // 共享输入统一先到 NON_PIXEL_SHADER_RESOURCE（FFX 将从这里再转自身需要的状态）
@@ -2557,16 +2580,20 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
     inputs[2] = r.tex_motion_cvt_share.d12.Get();
     if (input.use_reactive_mask && r.tex_reactive_share.d12)
         inputs[3] = r.tex_reactive_share.d12.Get();
-    for (ID3D12Resource *resource : inputs)
-        barrier(resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    ID3D12Resource *const active_output_d12 = zc_out != nullptr ? zc_out : r.tex_output.d12.Get();
 
+    D3D12_RESOURCE_BARRIER pre_barriers[5] {};
+    UINT pre_barrier_count = 0;
+    for (ID3D12Resource *resource : inputs)
+        push_barrier(pre_barriers, pre_barrier_count, resource,
+                     D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     // FFX：color/depth/motion 全为共享纹理（SRV），输出直写共享输出（UAV）
     // 2026-11-28（Stage 2）：输出零拷贝命中时写的是**游戏自己的输出纹理**，自建共享输出纹理
     // 本帧不参与（它的两条 barrier 一并跳过 —— 对没用到的资源做 transition 会让驱动白等）。
-    if (zc_out != nullptr)
-        barrier(zc_out, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    else
-        barrier(r.tex_output.d12.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    push_barrier(pre_barriers, pre_barrier_count, active_output_d12,
+                 D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (pre_barrier_count != 0)
+        cmd->ResourceBarrier(pre_barrier_count, pre_barriers);
     ffxDispatchDescUpscale dispatch {};
     dispatch.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
     dispatch.commandList = cmd;
@@ -2611,14 +2638,15 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
         sdk_note(L"gpu ffxDispatch rc=%d stage=direct", static_cast<int>(rc));
 
     // 全部归还 COMMON（跨 API 交接契约），再交给 D3D11 侧
-    if (zc_out != nullptr)
-        barrier(zc_out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
-    else
-        barrier(r.tex_output.d12.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COMMON);
+    D3D12_RESOURCE_BARRIER post_barriers[5] {};
+    UINT post_barrier_count = 0;
+    push_barrier(post_barriers, post_barrier_count, active_output_d12,
+                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
     for (ID3D12Resource *resource : inputs)
-        barrier(resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                D3D12_RESOURCE_STATE_COMMON);
+        push_barrier(post_barriers, post_barrier_count, resource,
+                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+    if (post_barrier_count != 0)
+        cmd->ResourceBarrier(post_barrier_count, post_barriers);
     if (FAILED(cmd->Close()))
         return false;
     ID3D12CommandList *lists[] = {cmd};
@@ -2631,11 +2659,12 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
         return false;
     slot.fence_value = ring_signal;
     g_shared_fence_value = v2;
-    g_timing.submit_us.fetch_add(qpc_us() - t_submit_start, std::memory_order_relaxed);
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    const std::uint64_t t_submit_dt = qpc_us() - t_submit_start;
+    g_timing.submit_us.fetch_add(t_submit_dt, std::memory_order_relaxed);
     // 【诊断】PerfProbe：submit 段**包含 ring 槽位阻塞等待**（见下方
     // `wait_single_object_counted`）⇒ 若它偏大且 waitobj 计数 > 0，就是"每帧在等"。
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    perf_probe::add_span_us(perf_probe::Segment::interop_submit, qpc_us() - t_submit_start);
+    perf_probe::add_span_us(perf_probe::Segment::interop_submit, t_submit_dt);
 #endif
     // （submit = D3D12 侧：Wait(v1) + allocator/list Reset + barrier + FFX dispatch + Execute + 双 Signal）
 
@@ -2644,12 +2673,14 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
     {
         if (FAILED(r.game_ctx4->Wait(g_shared_fence11.Get(), v2)))
             return false;
+        r.last_waited_fence = v2;
         // 2026-11-28（Stage 2）：输出零拷贝命中 ⇒ FFX 已直接写进游戏输出纹理，跳过这次全分辨率拷贝。
         // ⚠️ 上面的 Wait(v2) 必须保留：它才是「FFX 写完 → 游戏可读」的交接点，删掉就会读到半成品。
-        // Flush 本轮同样保留（删它属于另一次单独评估的改动，不与本次混在一起归因）。
+        // 2026-12-04：移除原末尾 game_context->Flush()（与 finish_instance 一致）—— Wait(v2) 与
+        // CopyResource 都在游戏同一 immediate context 队列里，随后的游戏后处理 / Present 自然保序并提交。
+        // 说明（诚实记录）：帧数收益尚未经无诊断构建 + PresentMon 实测。
         if (input.output_target && zc_out == nullptr)
             game_context->CopyResource(input.output_target, r.tex_output.d11.Get());
-        game_context->Flush();
     }
     else
     {
@@ -2701,27 +2732,35 @@ bool finish_instance(SdkContext &sc)
     }
     // 等待 FFX 输出完成（fence 通常已 Signal——GPU 上 FFX 与游戏后续工作并行，
     // 此处仅当游戏提前到达 Present 才短暂阻塞）
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     const std::uint64_t t_wait_start = qpc_us();
+#endif
     if (FAILED(r.game_ctx4->Wait(g_shared_fence11.Get(), r.pending_v2)))
     {
         drop_instance_pending(r);
         return false;
     }
-    g_timing.wait_us.fetch_add(qpc_us() - t_wait_start, std::memory_order_relaxed);
+    if (r.pending_v2 > r.last_waited_fence)
+        r.last_waited_fence = r.pending_v2;
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    perf_probe::add_span_us(perf_probe::Segment::finish_wait, qpc_us() - t_wait_start);
+    const std::uint64_t t_wait_dt = qpc_us() - t_wait_start;
+    g_timing.wait_us.fetch_add(t_wait_dt, std::memory_order_relaxed);
+    perf_probe::add_span_us(perf_probe::Segment::finish_wait, t_wait_dt);
 #endif
     ID3D11Texture2D *output = r.pending_output_target.Get();
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     const std::uint64_t t_copy_start = qpc_us();
+#endif
     if (output && r.tex_output.d11)
         game_context->CopyResource(output, r.tex_output.d11.Get());
     // 不显式 Flush：拷贝命令留在 D3D11 队列，由游戏随后的 Present（或下一批
     // 提交）自然带走——省一次显式提交的驱动往返（copy 196us 大头之一）。
     // 正确性：DXGI Present 会确保 backbuffer 内容就绪（隐含提交排队命令）；
     // 若游戏在拷贝后不再提交任何命令，Present 仍会带走它。
-    g_timing.copy_us.fetch_add(qpc_us() - t_copy_start, std::memory_order_relaxed);
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    perf_probe::add_span_us(perf_probe::Segment::finish_copy, qpc_us() - t_copy_start);
+    const std::uint64_t t_copy_dt = qpc_us() - t_copy_start;
+    g_timing.copy_us.fetch_add(t_copy_dt, std::memory_order_relaxed);
+    perf_probe::add_span_us(perf_probe::Segment::finish_copy, t_copy_dt);
 #endif
     drop_instance_pending(r);
     return true;
@@ -2790,7 +2829,6 @@ void release_instance_res(SdkContext &sc)
     if (g_mirror_output_tex.Get() == r.tex_output.d11.Get())
         g_mirror_output_tex.Reset();
     release_shared(r.tex_color);
-    release_shared(r.tex_motion);
     release_shared(r.tex_output);
     release_shared_nt(r.tex_depth_share);
     release_shared_nt(r.tex_motion_cvt_share);
@@ -2814,6 +2852,7 @@ void release_instance_res(SdkContext &sc)
     r.motion_src_w = r.motion_src_h = 0;
     r.ctx_src.Reset();
     r.game_ctx4.Reset();
+    r.last_waited_fence = 0;
     r.ctx_wrong_device = false;
     r.rw = r.rh = r.dw = r.dh = 0;
     r.output_enc_format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -3053,6 +3092,30 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
             else
             {
                 sdk_note(L"merged cs ready: depth+mv 单次派发");
+            }
+            // 2026-12-04：2-UAV 合并变体（默认 Fsr2UseReactiveMask=0 时省整图 reactive UAV 写）。
+            // 同样可选：失败不置 setup_ok=false，退回上面的 3-UAV 合并变体或两次派发。
+            ComPtr<ID3DBlob> blob2, err2;
+            const D3D_SHADER_MACRO defs2[] = {{"FFX12_MERGED_NO_REACTIVE", "1"}, {nullptr, nullptr}};
+            const HRESULT chr2 = D3DCompile(g_depth_motion_merged_hlsl,
+                                            std::strlen(g_depth_motion_merged_hlsl),
+                                            "ffx12_depth_motion_merged_2uav", defs2, nullptr,
+                                            "main", "cs_5_0", 0, 0, &blob2, &err2);
+            if (FAILED(chr2) || !blob2)
+            {
+                sdk_note(L"merged 2uav cs compile failed hr=0x%08X", static_cast<unsigned>(chr2));
+            }
+            else if (FAILED(g_d11dev->CreateComputeShader(
+                             blob2->GetBufferPointer(), blob2->GetBufferSize(), nullptr,
+                             &g_depth_motion_no_reactive_cs)) ||
+                     !g_depth_motion_no_reactive_cs)
+            {
+                g_depth_motion_no_reactive_cs.Reset();
+                sdk_note(L"merged 2uav cs create failed stage=init");
+            }
+            else
+            {
+                sdk_note(L"merged 2uav cs ready: depth+mv 无 reactive 写入");
             }
         }
         if (setup_ok)
@@ -3294,6 +3357,7 @@ void shutdown()
     g_motion_decode_dz_cs.Reset();
     g_motion_raw_cs.Reset();
     g_depth_motion_cs.Reset();
+    g_depth_motion_no_reactive_cs.Reset();
     g_shared_fence.Reset();
     g_shared_fence11.Reset();
     g_d11_5.Reset();
@@ -3400,6 +3464,7 @@ void recover_device_removed_locked()
     g_motion_decode_dz_cs.Reset();
     g_motion_raw_cs.Reset();
     g_depth_motion_cs.Reset();
+    g_depth_motion_no_reactive_cs.Reset();
     g_gpu_interop_ready = false;
     g_shared_fence_value = 0;
     g_d12dev.Reset();
@@ -3477,7 +3542,9 @@ bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::u
         return ok;
     }
 #endif
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     const std::uint64_t t_dispatch_start = qpc_us();
+#endif
     g_dispatch_counter.fetch_add(1, std::memory_order_relaxed);
     g_last_ffx_dispatch_rc.store(kFfxDispatchNotReached, std::memory_order_relaxed);
 #if defined(FFX12_DEBUG_STEPS)
@@ -3596,7 +3663,8 @@ bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::u
             return false;
     }
     const bool ok = dispatch_gpu_shared(input, game_context, *sc, reset);
-    // 计时统计：prep/submit 在 dispatch_gpu_shared 内分记；此处记 total
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    // 计时统计（仅诊断构建编译）：prep/submit 在 dispatch_gpu_shared 内分记；此处记 total
     // （异步=提交即返，同步=含等待+拷贝）。wait/copy 在 finish_instance 内记。
     {
         const std::uint64_t t_now = qpc_us();
@@ -3627,9 +3695,6 @@ bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::u
                 (std::uint32_t)(g_timing.total_us.load(std::memory_order_relaxed) / n);
             sdk_note(L"timing async=%d pwait=%uus pcs=%uus pflush=%uus sig=%uus w12=%uus submit=%uus wait=%uus copy=%uus total=%uus frames=%u",
                      g_async_upscale ? 1 : 0, avg_pw, avg_pc, avg_pf, avg_sig, avg_w12, avg_s, avg_w, avg_c, avg_t, n);
-            // 独立落盘已移除（调试痕迹）：timing 经 sdk_note → 桥读取时拼入
-            // ffx12_path 行（等级 2 debug），LogLevel>=2 才写主日志——正式版
-            // 默认 LogLevel=1 不产生 timing 输出。
             g_timing.prep_wait_us.store(0, std::memory_order_relaxed);
             g_timing.prep_cs_us.store(0, std::memory_order_relaxed);
             g_timing.prep_flush_us.store(0, std::memory_order_relaxed);
@@ -3643,6 +3708,7 @@ bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::u
             g_timing.frames.store(0, std::memory_order_relaxed);
         }
     }
+#endif
     return ok;
 }
 
