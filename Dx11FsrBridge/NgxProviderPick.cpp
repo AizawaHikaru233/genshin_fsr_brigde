@@ -112,4 +112,10 @@ bool is_soft_failure(Decision decision)
     return decision == Decision::SoftFailNoProvider;
 }
 
+int settle_wait_ms(int proxy)
+{
+    // 白名单（== 0）而不是 `proxy <= 0`：-1 表示"不知道"，把它当真 NGX 等于凭空加 500 ms（超配动作）。
+    return (proxy == 0) ? kSettleWaitMs : 0;
+}
+
 } // namespace ngx_provider_pick

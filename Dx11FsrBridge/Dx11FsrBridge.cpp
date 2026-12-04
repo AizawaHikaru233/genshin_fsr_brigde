@@ -4699,17 +4699,15 @@ void load_config()
     }
     ngx::set_feature_dirs(ngx_dirs);
 
-    // ---- 键 4：NgxHdr（T-8 三态：auto / 1 / 0；默认 0 = 强制 SDR）----
-    // 为什么默认从 auto 改成 0（实机 E2 证据，同机同场景对比）：
-    //   NgxHdr=auto ⇒ 解析成 HDR（create_flags=0xB，含 IsHDR）⇒ 角色走动/转视角时拖影明显；
-    //   NgxHdr=0    ⇒ create_flags=0xA（无 IsHDR）⇒ 拖影大幅改善。
+    // ---- 键 4：NgxHdr（两态：1 = 强制 HDR / 0 = 强制 SDR；默认 0）----
+    // 为什么默认 0（实机 E2 证据，同机同场景对比）：
+    //   NgxHdr=1 ⇒ create_flags=0xB（含 IsHDR）⇒ 角色走动/转视角时拖影明显；
+    //   NgxHdr=0 ⇒ create_flags=0xA（无 IsHDR）⇒ 拖影大幅改善。
     // 机制：桥交给 NGX 的是 **PQ 码值**，不是线性光。置 IsHDR 会让 DLSS 按 HDR 管线解释这些
     //   码值，色调映射与运动补偿的判断偏离画面实际内容 ⇒ 走动/转视角时大面积拖影。
     // ⚠️ 该结论只在**绕过 OptiScaler** 时才能测出 —— OptiScaler 会把 IsHDR 强制改回 1。
-    // auto 三态仍然可用（只是不再是默认）：
-    //   auto = 自动探测（① swapchain color space > ② swapchain 缓冲格式 > ③ 输入纹理格式）；
-    //   1 = 强制 HDR；0 = 强制 SDR。旧配置写 1/0 仍然有效。
-    //   需要复现原行为（HDR 会话解析成 HDR）时，显式写 auto。
+    // 2026-12-01（两态化）：auto 四级探测链已整段删除；旧配置里的 auto / 空 / 无法识别
+    //   一律映射为 0（强制 SDR）并记 config_warn 位 hdr_mode_invalid，原始串随快照打印。
     {
         wchar_t hdr_buf[32] {};
         GetPrivateProfileStringW(L"Dx11FsrBridge", L"NgxHdr", L"0",
@@ -4721,11 +4719,15 @@ void load_config()
         const auto e = hdr_s.find_last_not_of(L" \t");
         hdr_s = (b == std::wstring::npos) ? std::wstring() : hdr_s.substr(b, e - b + 1);
         for (auto &ch : hdr_s) ch = static_cast<wchar_t>(towlower(ch));
-        int hdr_mode = 0;   // auto
-        if (hdr_s == L"1" || hdr_s == L"true" || hdr_s == L"on")       hdr_mode = 1;
-        else if (hdr_s == L"0" || hdr_s == L"false" || hdr_s == L"off") hdr_mode = 2;
-        // 其它（含 "auto"、空、无法识别）一律 auto
-        ngx::set_hdr_mode(hdr_mode);
+        int hdr_mode = 0;
+        bool hdr_invalid = false;
+        if (hdr_s == L"1" || hdr_s == L"true" || hdr_s == L"on")
+            hdr_mode = 1;
+        else if (hdr_s == L"0" || hdr_s == L"false" || hdr_s == L"off")
+            hdr_mode = 0;
+        else
+            hdr_invalid = true;
+        ngx::set_hdr_mode(hdr_mode, hdr_s.c_str(), hdr_invalid);
     }
 
     // ---- 键 5：NgxRenderPreset（P-11：默认 0 = 不设 preset，跟随 NGX 自身规则）----
@@ -8560,13 +8562,10 @@ HRESULT STDMETHODCALLTYPE hooked_resize_buffers(
         //      update_swapchain_backbuffer_resources 都受诊断开关门控 ——
         //      hdr_swapchain_force_active 在发布构型恒返回 false ⇒ 根本不执行。）
         //   ★ 失败处理：GetDesc 失败 ⇒ 保持旧值不动。切勿写 UNKNOWN(0) ——
-        //     写 0 不是「把未知当探测」：refresh_hdr_probe_cache 对 fmt_raw==0 是
-        //     显式跳过（判断条件是 if (fmt_raw != 0)），不会产出 1/2 的假信号。
-        //     真实风险是清掉已知值：原本有效的 24/29 被清成未知 ⇒ ③ 归零 ⇒ 若 ① 与 ②
-        //     也都为 0 就掉到 ④ 输入纹理格式兜底 ⇒ 翻转 HDR 决策（比「没更新」更糟）。
-        //     ★ 2026-11-21（层级修正）：此处原写「①②③ 三级都拿不到值」，不准确 ——
-        //     本分支清掉的只是 ③（g_swapchain_format），②（g_displayconfig_hdr_state，
-        //     由 ensure_init 的 probe_displayconfig_hdr 写）与 ① 都不受影响。
+        //     0 的语义是「未知」，is_hdr10_color_space() 读到它会直接判否；
+        //     清掉原本有效的 24/29 只会让「G10 + FP16」判据静默失真（比「没更新」更糟）。
+        //     ★ 2026-12-01（两态化）：本函数写入的格式已不参与 HDR 决策，只服务
+        //     is_hdr10_color_space() 的 G10 判据 —— 写 0 的后果同上，仍不得写。
         //   ★ 必须留在 ENABLE_NGX 守卫内：OFF 构型没有 NgxBackend.cpp（否则 LNK2019）。
         if (swapchain != nullptr)
         {
@@ -8646,16 +8645,15 @@ bool is_hdr10_color_space(DXGI_COLOR_SPACE_TYPE color_space)
     //     「自动管理颜色」(ACM) 开启但显示器为 SDR 时对 SDR 交换链使用的标准值**
     //     ⇒ 无条件判 HDR 会把 SDR 内容喂成 IsHDR=1，违反本仓库既有裁决
     //     「宁可判 SDR 也不误报 HDR」（package.ini 的 NgxHdr 段 / NgxBackend.cpp 的
-    //     resolve_is_hdr 上方「M3 修复」段，搜「回退层保守化」；
+    //     resolve_is_hdr 上方「2026-12-01（NgxHdr 两态化）」段、NgxDecisions.h 的
+    //     hdr_source_name —— 搜「invalid-fallback」，非法值一律回退 0；
     //     **按内容定位，不写绝对行号** —— 行号随改动漂移，写了必然过期）。
     //
     //   ★★ 「SDR 不会是 FP16」是**假设**，不是定理，不得当确定前提用。
     //      本仓库自己就有反例（就地引用）：
-    //        · NgxBackend.cpp 的 srv_typed_format（搜「SDR 半浮点」）明文写这三种是
-    //          「本机/目标平台真会出现的 **SDR** 半浮点与广色域格式」，其中
-    //            case DXGI_FORMAT_R16G16B16A16_UNORM:   // 11
-    //            case DXGI_FORMAT_R16G16B16A16_SNORM:   // 13
-    //          ⇒ **SDR 会话可以是 16-bit 半浮点**，故「SDR 不会是 FP16」为假。
+    //        · 颜色侧 2026-11-08 实测：SDR 会话给的是 R8G8B8A8_TYPELESS(27)，旧映射漏了它 ⇒ 不出图；
+    //          同一处还列出 SDR 半浮点 R16G16B16A16_UNORM(11) / _SNORM(13) 为「真会出现」的格式
+    //          （详见 NgxDepthSrvFmt.h 头部注释里的两条硬结论）
     //        · 真正撑住本判据的是**取值范围**，不是位深：真 scRGB HDR 需要用 >1.0
     //          表示超出 SDR 白点的亮度，只有 FLOAT(10) 有这个扩展范围；UNORM(11) 钳在
     //          [0,1]、SNORM(13) 钳在 [-1,1]，装不下超白点 ⇒ 它们即便 16-bit 也只能是 SDR。
@@ -8676,6 +8674,12 @@ bool is_hdr10_color_space(DXGI_COLOR_SPACE_TYPE color_space)
     //        HDR = build-t6verify/t8-run1.log:460、build-t6verify/perf-latest.log:460
     //        SDR = build-t6verify/t8-sdr.log:457 与 :553、
     //              build-t6verify/perf-sdr.log:463 与 :552
+    //      ★ 2026-12-01（NgxHdr 两态化）：上面是**历史格式**的逐字引用，保留不改 ——
+    //        sw_known / sw_hdr 两个字段已随 auto 四级探测链删除，当前格式见
+    //        NgxBackend.cpp 的 build_create_flags 发射点（搜「ngx_hdr_decision is_hdr=」）。
+    //        当前样例（两态，src 三值之一）：
+    //        ngx_hdr_decision is_hdr=1 src=forced-on mode=1 sw_fmt=24 color_fmt=23 depth_inv=1 flags=0xB
+    //        ngx_hdr_decision is_hdr=0 src=forced-off mode=0 sw_fmt=29 color_fmt=27 depth_inv=1 flags=0xA
     //      ★ 与 VERIFY_T8 的关系（勿再误判为「照 schema 补全」）：
     //        docs/agent/evidence/VERIFY_T8_NGXHDR_AUTODETECT.md 的帧率表只摘了 9 个字段
     //        中的 5 个（is_hdr / src / sw_fmt / color_fmt / flags），未列
@@ -14524,6 +14528,15 @@ bool try_fsr2_translation_draw(
                     {
                         std::uint32_t f_color = 0, f_depth = 0, f_motion = 0, f_output = 0;
                         ffx12::input_formats(f_color, f_depth, f_motion, f_output);
+                        // 2026-12-04（§36）：backend=ngx 时这四个值恒为 g_input_*_fmt 的**初值镜像** —— 写点只有
+                        //   Ffx12Backend::ensure_pool() 与 dispatch_gpu_shared() 两处，而两者都在 ffx12::dispatch 的
+                        //   ngx 分流早退之后 ⇒ 直接打出来会被读成「游戏这一帧给的真实格式」，进而被当成扩深度格式
+                        //   映射表的样本。这里改打 -/-/-/- 并标注 fmt_src=init_mirror；真实输入格式只看 ngx_in 的 fmt=（3 槽；output 无观测源）。
+                        const bool ngx_backend = ffx12::backend() == ffx12::BackendKind::Ngx;
+                        const std::string fmt_field =
+                            ngx_backend ? " fmt=-/-/-/- fmt_src=init_mirror"
+                                        : " fmt=" + std::to_string(f_color) + "/" + std::to_string(f_depth) + "/" +
+                                              std::to_string(f_motion) + "/" + std::to_string(f_output);
                         bool dbg_reset = false;
                         std::uint64_t dbg_recreates = 0;
                         ffx12::debug_state(dbg_reset, dbg_recreates);
@@ -14545,8 +14558,7 @@ bool try_fsr2_translation_draw(
                             " slots=" + std::to_string(color_slot) + "/" +
                             std::to_string(depth_slot) + "/" + std::to_string(motion_slot) +
                             "/" + std::to_string(output_slot) +
-                            " fmt=" + std::to_string(f_color) + "/" + std::to_string(f_depth) +
-                            "/" + std::to_string(f_motion) + "/" + std::to_string(f_output) +
+                            fmt_field +
                             " reset=" + std::to_string(dbg_reset ? 1 : 0) +
                             " recreates=" + std::to_string(dbg_recreates) +
                             " depth_inv=" + std::to_string(g_config.ffx12_depth_inverted ? 1 : 0) +
@@ -16943,22 +16955,9 @@ void install_swapchain_hooks(IDXGISwapChain *swapchain)
                 // 另一项此前未写明的后果（同为本分支的既有行为）：本分支不只是丢掉 color space 钩子 ——
                 // ngx::set_swapchain_format(desc.BufferDesc.Format) 也在下方 if (should_hook_color &&
                 // has_color_interface) 块内，本分支把 has_color_interface 变为假 ⇒ 该项同样不再被写入。
-                // 而 ngx 的 HDR 探测是**四级**（权威表述见 NgxBackend.h:25-31）：
-                //   ① swapchain color space（SetColorSpace1 hook）＞ ② Windows 显示配置 API
-                //   （probe_displayconfig_hdr，ensure_init 时探一次）＞ ③ swapchain buffer 格式
-                //   （set_swapchain_format，即本项）＞ ④ 输入纹理格式（最后兜底）。
-                // 所以本分支丢掉的是 ① 与 ③，**不是**「前两个来源」。② 由 ensure_init 里的
-                // QueryDisplayConfig 独立探测（写入点见 NgxBackend.cpp 的 probe_displayconfig_hdr），
-                // 完全不经过 install_swapchain_hooks，不受本分支影响。因此只要 ② 已知
-                // （有活动显示器的机器上会返回 1 或 2），HDR 判定就落在 ② 这一级，**不会**退化到
-                // 「最不可靠的输入纹理格式」；只有 ② 也为 0（无活动显示路径、显式查询失败）时
-                // 才落到 ④。是否可接受未实机评估：本分支无复现条件。
-                // ★ 2026-11-21（② 的性质，别读错）：② 是**进程级一次性锁存**，不是「随时可能变成已知」。
-                //   它的探测写在 NgxBackend.cpp:1908 的 !g_logged_config.exchange(true) 块里
-                //   （第 0 步配置快照旁边），而 g_logged_config 在 shutdown_all 中被**刻意保留**
-                //   （见该函数末尾「以下故意不清」的清单）⇒ 整个进程生命周期内只探这一次。
-                //   后果：首次 ensure_init 若探测失败返回 0，则后续设备重建**不会重探**，② 恒为 0。
-                //   所以「只要 ② 已知」这句有前提 —— ② 已知与否在进程早期就定死了。
+                // ★ 2026-12-01（NgxHdr 两态化）：HDR 判定已改成两态，本项丢失只影响
+                //   is_hdr10_color_space() 的「G10 + FP16」判据（③ 仍由 set_swapchain_format 写入、
+                //   供它使用），不再影响 IsHDR 决策。是否可接受未实机评估：本分支无复现条件。
             }
             else
             {
@@ -17001,17 +17000,9 @@ void install_swapchain_hooks(IDXGISwapChain *swapchain)
                 // ⚠ 2026-11-20（补记此前未写明的后果）：丢掉的不止 color space 钩子 ——
                 // ngx::set_swapchain_format(desc.BufferDesc.Format) 也在下方 if (should_hook_color &&
                 // has_color_interface) 块内，本分支把 has_color_interface 变为假 ⇒ 该项同样不再写入。
-                // ngx 的 HDR 探测是**四级**（权威表述见 NgxBackend.h:25-31），与上面 SW4 分支同一口径：
-                //   ① color space（hook）＞ ② Windows 显示配置 API（probe_displayconfig_hdr）＞
-                //   ③ swapchain buffer 格式（本项）＞ ④ 输入纹理格式（最后兜底）。
-                // ⇒ 本分支丢掉的是 ① 与 ③，**不是**「前两个来源」：② 由 ensure_init 独立探测、
-                // 不经 install_swapchain_hooks，本分支不影响它；只要 ② 已知（有活动显示器时返回
-                // 1 或 2），判定就落在 ②，**不会**退化到「最不可靠的输入纹理格式」；只有 ② 也为 0
-                // 时才落到 ④。
-                // ★ 2026-11-21（② 的性质，与上面 SW4 分支同一条）：② 是**进程级一次性锁存** ——
-                //   探测只在 NgxBackend.cpp:1908 的 !g_logged_config.exchange(true) 块里做一次，
-                //   而 g_logged_config 在 shutdown_all 中被刻意保留 ⇒ 后续设备重建不会重探。
-                //   首次 ensure_init 探测失败返回 0 的话，② 在整个进程里恒为 0。
+                // ★ 2026-12-01（NgxHdr 两态化）：HDR 判定已改成两态，本项丢失只影响
+                //   is_hdr10_color_space() 的「G10 + FP16」判据（③ 仍由 set_swapchain_format 写入、
+                //   供它使用），不再影响 IsHDR 决策。
                 hook_method_count = k_swapchain3_vtable_size;
             }
             else
@@ -17269,23 +17260,13 @@ void install_swapchain_hooks(IDXGISwapChain *swapchain)
                 " size=" + std::to_string(desc.BufferDesc.Width) + "x" + std::to_string(desc.BufferDesc.Height) +
                 " swapchain4=" + std::to_string(supports_hdr_metadata ? 1 : 0));
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
-            // T-8 M4-b（路径 A）：把后缓冲格式主动交给 NGX 侧，作为 HDR 判定的第三来源（③）。
+            // T-8 M4-b（路径 A）：把后缓冲格式主动交给 NGX 侧，供 is_hdr10_color_space() 使用。
             // 为什么需要"主动"：DXGI **没有** GetColorSpace（IDXGISwapChain3 只有
             //   CheckColorSpaceSupport / SetColorSpace1，已 grep Windows SDK
             //   10.0.26100.0/shared/dxgi1_4.h:121/127 确认），读不回"当前" color space。
-            //   ★ 2026-11-21（层级修正）：此处原写「若游戏从不调 SetColorSpace1，auto 探测就
-            //   只能退到输入纹理格式这一最不可靠的来源」—— **该说法是错的，漏掉了 ②**。
-            //   ngx 的 auto 探测是**四级**（权威表述见 NgxBackend.h:25-31，实现见
-            //   NgxBackend.cpp 的 resolve_is_hdr）：① swapchain color space（SetColorSpace1 hook）
-            //   ＞ ② Windows 显示配置 API（probe_displayconfig_hdr，ensure_init 时探一次）
-            //   ＞ ③ swapchain buffer 格式（即本项）＞ ④ 输入纹理格式（最后兜底）。
-            //   ② 由 ensure_init 经 QueryDisplayConfig 独立取得，完全不经过 SetColorSpace1
-            //   ⇒ 游戏不调 SetColorSpace1 时判定落在 ②，并不会直接掉到 ④。
-            //   本项补的是 ② 也拿不到值的场合（无活动显示路径、显式查询失败 ⇒ ② 为 0）。
-            //   这里读的是 swapchain 自述的 BufferDesc.Format —— 它不依赖任何 hook 时机，
-            //   是本进程内能拿到的、与 HDR 相关的最早一手信息。
-            // ★ 它只是"能力级"信号（后缓冲是 16F 还是 8-bit），不是"状态级"；
-            //   所以它在四级里的位置是 ③：低于 color space（hook）与 DisplayConfig，高于输入纹理格式。
+            // ★ 它只是"能力级"信号（后缓冲是 16F 还是 8-bit），不是"状态级"。
+            //   2026-12-01（NgxHdr 两态化）：HDR 判定已删四级链，本项只服务 is_hdr10_color_space()
+            //   的「G10 + FP16」判据；③ 仍由本函数写入、供它使用。
             // ★ 必须在 ENABLE_NGX 守卫内：OFF 构型没有 NgxBackend.cpp，否则 LNK2019。
             ngx::set_swapchain_format(desc.BufferDesc.Format);
 #endif

@@ -72,6 +72,9 @@ option(DX11FSRBRIDGE_BUILD_TESTS "Build the SDK-free unit tests (il2cpp callsite
 option(DX11FSRBRIDGE_DIAGNOSTICS
     "Compile diagnostics/probes (PerfProbe, Fsr2InputDump, *Probe*, Trace*, Dump*) - keep OFF for release" OFF)
 
+# ---- 诊断：强制 NGX 放手（仅实机取证；默认关，不进发布）----
+option(DX11FSRBRIDGE_FORCE_NGX_RELEASE "Force NGX global release after first successful init (diagnostic only, keep OFF for release)" OFF)
+
 # ---- D3D11 NGX（DLSS 超分）后端开关 ----
 # NGX 头已随仓库分发（`third_party/ngx/`，许可与来源见该目录 `NOTICE.md`）⇒ 全新检出默认
 # 就能编出 NGX 构型，与发布包一致。仍保留「头缺失 ⇒ 自动降级为 OFF，只打一行 STATUS、
@@ -170,6 +173,9 @@ add_library(Dx11FsrBridge SHARED
 # 源码文件本身**保留在仓库里**（不删），靠本开关切换。
 if(DX11FSRBRIDGE_DIAGNOSTICS_ON)
     target_sources(Dx11FsrBridge PRIVATE Fsr2InputDump.cpp)
+    # 2026-12-04（阶段 6-3a）：GPU 拷贝计时段（原 NgxBackend.cpp 的 S8 段，372 行）外移成独立 TU。
+    #   与上一行同一开关：release 构型这个 .cpp 一行都不编译 ⇒ 产物里连 copy_gpu 字符串都没有。
+    target_sources(Dx11FsrBridge PRIVATE NgxDiagCopyGpu.cpp)
 endif()
 
 # 侧车 trace 探针：**只在显式打开时**进源列表并定义宏（默认 OFF ⇒ 一行都不编译）。
@@ -187,6 +193,12 @@ endif()
 # `#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)` 块整体不参与编译）。
 if(DX11FSRBRIDGE_DIAGNOSTICS_ON)
     target_compile_definitions(Dx11FsrBridge PRIVATE DX11FSRBRIDGE_ENABLE_DIAGNOSTICS=1)
+endif()
+
+# 强制放手开关宏：只有打开时才定义（发布构建**不定义** ⇒ 整块不参与编译）。
+if(DX11FSRBRIDGE_FORCE_NGX_RELEASE)
+    target_compile_definitions(Dx11FsrBridge PRIVATE DX11FSRBRIDGE_FORCE_NGX_RELEASE)
+    message(STATUS "Dx11FsrBridge: 强制 NGX 放手 **参与编译**（诊断构建）")
 endif()
 
 # NGX 后端接线（SDS §5.1）。★ 三行缺一不可：只写 include 目录与宏、不写 target_sources
@@ -526,8 +538,20 @@ if(DX11FSRBRIDGE_BUILD_BACKEND_TEST)
     #   （#if defined(DX11FSRBRIDGE_ENABLE_NGX) 内）不参与编译 ⇒ 测试不覆盖 NGX 路径。
     #   理由：本 test 在隔离 harness 下已知运行崩溃（见上方 message），扩展其覆盖面
     #   没有价值；NGX 路径的编译覆盖由 .github/workflows/compile-check.yml 的
-    #   build-ngx-on job 覆盖；但该 job 已配置、从未在 GitHub 上运行过，
-    #   因此编译覆盖目前是 NOT VERIFIED。
+    #   NGX ON job 承担。它只在 PR 与 workflow_dispatch 时触发，不覆盖每个提交 ⇒
+    #   「某提交的 NGX 编译覆盖」须按运行记录逐条判断（看 headSha 与触发方式），本注释
+    #   不维护逐提交状态。以下两条为已核实的运行记录（非穷举，不代表撰写时最新）：
+    #     d58b077  — run 46269829330（dnjcgqz/genshin_fsr_brigde，workflow_dispatch，2026-11-29T13:53Z，NGX ON job success）
+    #     be5e096a — run 45058555434（AizawaHikaru233/genshin_fsr_brigde，workflow_dispatch，2026-11-22T19:03Z，success）
+    #   复核：`gh run list -R dnjcgqz/genshin_fsr_brigde --workflow=compile-check.yml --limit 100`（fork）
+    #   与 `gh run list -R AizawaHikaru233/genshin_fsr_brigde --workflow=compile-check.yml --limit 100`（upstream）；
+    #   单条用 `gh run view <id> -R <repo> --json headSha,createdAt,event`。
+    #   注意：PR 触发的运行构建 refs/pull/N/merge 的合并树，headSha 仍是 PR 头提交 ⇒
+    #   即使 headSha 匹配，被编译的也只是合并树（未必等于该提交的树），需另行判断。
+    #   2026-11-29 两次更正：①「该 job 已配置、从未在 GitHub 上运行过」与记录不符；
+    #   ② 首版更正写「…其后 36 个提交未被编译 ⇒ 该时点的 NGX 编译覆盖仍为 NOT VERIFIED」
+    #   亦不成立 —— d58b077 本身已被 run 46269829330 编译（NGX ON job success）。故本注释
+    #   不再陈述任何「当前覆盖状态」，一律按运行记录判断。
     add_executable(Ffx12BackendTest
         Ffx12BackendTest.cpp
         Ffx12Backend.cpp

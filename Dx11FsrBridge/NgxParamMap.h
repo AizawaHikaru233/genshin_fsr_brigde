@@ -229,7 +229,7 @@ struct RangeQuery
 };
 
 // 选档结果。matched=false ⇒ 没有任何档位的区间包含当前 render 尺寸，
-// 调用方必须回退到既有的比例表（quality_from_ratio + perf_quality_for_create）。
+// 调用方必须回退到 `ngx_param_map` 的比例表（`quality_from_ratio` + `perf_quality_for_create`）—— 两者已在同一命名空间。
 struct QualityPick
 {
     bool          matched = false;
@@ -305,5 +305,83 @@ struct CreateFeatureInputKey
 // 本注释与代码的一致性由"全仓 grep 该函数名"核对：除本文件与本单测外，只应出现
 // NgxBackend.cpp 的**限定的**调用点与解释性注释，不应出现第二个定义或同名包装。
 bool same_feature_input_key(const CreateFeatureInputKey &a, const CreateFeatureInputKey &b);
+
+// ===========================================================================
+// h) 选档链（2026-12-01 新增；批次：选档与区间的纯函数化）
+// ===========================================================================
+// 为什么搬到本层：这条链决定写进 NGX 的 PerfQualityValue，是「档位选错」的唯一来源；
+//   它原来整个住在后端主文件里，而那个文件不进任何测试 target —— 判据只能靠读代码。
+//   搬到这里后 NgxParamMapTest 能钉住三个出口与改写语义，主文件只剩
+//   「刷新区间缓存 → 调本函数 → 按 path 打日志」。
+//
+// ★ 本段的四个函数**只接收已查好的区间**：不查询、不碰全局状态、不写日志。
+//   查询由调用方负责（refresh_optimal_ranges）。纯函数才能在单测里穷举。
+//
+// ★ ranges_ok 是**入参**，不是本层重新统计的：它与 ranges[i].ok 的条数恒等
+//   （调用方在四条 return 路径上都满足该恒等性）。传入可避免本层再造一个第二事实源。
+//
+// 档位整数与 NVSDK_NGX_PerfQuality_Value 的对应关系由后端六条 static_assert 钉死
+//   （Dlaa == 5 等）；本层不 include 任何 NGX 头。
+
+enum class QualityPath
+{
+    ratio_query_unavailable = 0,   // 出口①：区间查询不可用（ranges_ok == 0）=> 走比例表
+    ratio_no_interval       = 1,   // 出口②：六档区间都不包含 => 走比例表
+    interval                = 2,   // 出口③：命中某一档
+};
+
+// 出口③的「兜底改写」结论。
+// 为什么改写存在：实测 UltraQuality 在多个精度下被 NGX 拒收（rc=0xBAD00010），
+//   在拿到「区间查询选出的 UltraQuality 能建成功」的实机证据之前不改写 =>
+//   出口③仍要过 perf_quality_for_create。
+// ★ 唯一例外（P1-2）：目标档 MaxQuality 自己的区间（ok == true）**不包含**当前 render 尺寸
+//   => 放弃改写、保留 picked（skipped_target_out_of_range）。理由：此时改写只会换到一个
+//   更不覆盖该分辨率的档位。该理由属 E0（本机**驱动**侧 ranges_ok=5、缺 pq=4；代理侧六档齐但 pq=4
+//   与 pq=2 上下界同、optimal 不同（2560x1440/2953x1661）⇒ 只按「区间证据」放宽，**不**放宽到「NGX 接受」。
+// ★ rewrite 只描述「本函数做了什么」，**不是**「NGX 接受了什么」：
+//   none                         = 未改写（picked 原样返回）
+//   max_quality                  = 改写为 MaxQuality（基线行为）
+//   skipped_target_out_of_range  = 目标档自己的区间不包含当前 render 尺寸 => 放弃改写
+struct QualityRewrite
+{
+    int         index   = -1;
+    const char *rewrite = "none";
+};
+
+// 三条出口的完整结论。所有字段只由入参决定，与调用顺序无关。
+struct QualityDecision
+{
+    QualityPath   path     = QualityPath::ratio_query_unavailable;
+    int           pq       = 0;      // 最终写进 PerfQualityValue 的档位
+    int           picked   = -1;     // 区间查询的原始结论（仅 path == interval 有效）
+    std::uint32_t tol_w    = 0;      // 命中档位的上界容差（同上）
+    std::uint32_t tol_h    = 0;
+    const char   *rewrite  = "none"; // 同上；取值见 QualityRewrite
+};
+
+// 比例表：display / render 的倍率 => 档位。与重构前逐例等价：
+//   公式、比较方向（全是左开右闭）、短路顺序、render_w == 0 的防御逐字不变。
+// 返回 int（= static_cast<int>(PerfQuality)）；与 NGX 枚举的一致性由后端 static_assert 保证。
+int quality_from_ratio(std::uint32_t render_w, std::uint32_t display_w);
+
+// 兜底改写：唯一会改写的是 UltraQuality => MaxQuality，其余原样返回。
+// ★ 这里**不做区间校验**（P1-2 的校验在 rewrite_interval_pick 里）：保持「只看档位」的
+//   单一职责，任何区间知识都不进来。
+int perf_quality_for_create(int quality);
+
+// 出口③的改写步骤（P1-2）：先过兜底改写，再在「目标档被自己的区间正向否证」时放弃改写。
+//   · ranges[MaxQuality].ok && !render_range_contains(...) => 保留 picked（本条修复）
+//   · ranges[MaxQuality].ok == false                     => 不知道，不猜 => 维持改写
+//   · picked 未被改写（不是 UltraQuality）               => rewrite = "none"
+// ranges/count 必须与 pick_quality_from_ranges 的入参同源；越界按「不知道」处理。
+QualityRewrite rewrite_interval_pick(int picked, const RangeQuery *ranges, int count,
+                                     std::uint32_t render_w, std::uint32_t render_h);
+
+// 三条出口的唯一实现点。返回值同时供「写参数袋」与「打日志」使用（单一事实源：
+//   create_feature 写入的档位与日志里的 pq= 必须来自同一个返回值）。
+// ★ 本函数不写日志、不改全局状态：要不要打日志由调用方决定。
+QualityDecision decide_create_quality(const RangeQuery *ranges, int count, int ranges_ok,
+                                      std::uint32_t render_w, std::uint32_t render_h,
+                                      std::uint32_t display_w);
 
 } // namespace ngx_param_map
