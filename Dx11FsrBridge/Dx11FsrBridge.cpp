@@ -8190,7 +8190,11 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_in
     poll_final_scene_snapshot(swapchain);
 #endif
 
-    if (g_logging_enabled.load(std::memory_order_relaxed))
+    // 2026-12-04（OPEN-ISSUES §9）：present frame= 补计数闸门（前 4 帧 + 每 1024 帧一次），
+    // 避免诊断构建启用 Present 钩子时每帧构造字符串并写 INFO 日志（曾 4 分钟产出 35,102 条 /
+    // 2.78 MB，违反 AGENTS.md §二.5 热路径红线与 §五.6 计数闸门约定）。
+    if (g_logging_enabled.load(std::memory_order_relaxed) &&
+        (frame_index <= 4 || (frame_index % 1024u) == 0))
         LOG_INFO(blog::cat::core, "present frame=" + std::to_string(frame_index) +
             " size=" + std::to_string(backbuffer_width) + "x" + std::to_string(backbuffer_height));
     // ---- Present 参数与帧间隔诊断（Ffx12PresentProbe=1）----
@@ -16794,6 +16798,9 @@ void update_swapchain_backbuffer_resources(IDXGISwapChain *swapchain)
 // 历史上两处各写一份条件，外层含 hdr_composite_probe、内层不含，导致
 // “只开 HdrCompositeProbe 时外层放行、内层 return，Present 钩子从未安装”。
 // 任何新增开关都必须只改这里。
+// 2026-12-04（OPEN-ISSUES §9 裁决）：发布构建按设计不默认安装 Present 钩子（零 Present 热路径
+// 开销，异步交叠已在下帧 dispatch 内完成）；Present 钩子路径功能（present_probe /
+// fsr2_runtime_status / tone_map_hdr_backbuffer_to_sdr / final_scene_probe）仅诊断构建按需启用。
 bool swapchain_present_hook_needed()
 {
     return g_config.hook_present || g_config.final_scene_probe || g_config.final_scene_snapshot ||

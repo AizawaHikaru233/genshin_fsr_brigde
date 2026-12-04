@@ -314,6 +314,15 @@ void run_install_tests()
     CHECK(transparent_jitter::overridden_count() == 0,
           "observe: force=0 时一次改写都没有（overridden_count=0）");
 
+    // 2026-12-04（OPEN-ISSUES §9）：发布构建未装 Present 钩子时 provider 非空但恒返回 0，
+    // 必须回退至调用计数而非记录假的 0。
+    g_fake_frame = 0;
+    const bool r3 = flag(camera, false);
+    CHECK(r3 == false, "pass-through: provider 返回 0 时原逻辑不变");
+    const std::uint64_t expected_calls = transparent_jitter::observed_count();
+    CHECK(transparent_jitter::last_observation(&value, &cam, &frame) && frame == expected_calls && frame != 0,
+          "observe: provider 返回 0 时 last_frame 回退为 calls 计数（非 0）");
+
     // ★ 日志降噪（正式版要求）：钩子每次调用**一行都不打**。
     // 1000 次等值调用后日志行数必须与调用前完全一致。
     const std::size_t lines_before_noise = g_line_count;

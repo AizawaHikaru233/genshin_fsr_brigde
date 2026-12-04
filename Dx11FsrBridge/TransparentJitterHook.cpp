@@ -173,9 +173,11 @@ __declspec(noinline) std::uint64_t on_flag_setter_enter(void *camera_ptr, std::u
     g_last_camera.store(reinterpret_cast<std::uint64_t>(camera_ptr), std::memory_order_relaxed);
 
     const FrameProvider provider = g_frame_provider.load(std::memory_order_relaxed);
-    // 没有帧号来源时退回调用计数（setter 每帧一次 ⇒ 二者等价），
-    // 这样 frame 字段不会永远是假的 0。
-    const std::uint64_t frame = provider != nullptr ? provider() : g_calls.load(std::memory_order_relaxed);
+    // 2026-12-04（OPEN-ISSUES §9）：发布构建按设计不装 Present 钩子 ⇒ 注入的 provider
+    // 恒返回 0（g_state.frame_index 从未自增）。provider 为空或返回 0 时统一退回调用计数
+    // （setter 每帧一次 ⇒ 二者等价），这样 frame 字段不会永远是假的 0。
+    const std::uint64_t provided_frame = provider != nullptr ? provider() : 0;
+    const std::uint64_t frame = provided_frame != 0 ? provided_frame : g_calls.load(std::memory_order_relaxed);
     g_last_frame.store(frame, std::memory_order_relaxed);
 
     return forwarded;

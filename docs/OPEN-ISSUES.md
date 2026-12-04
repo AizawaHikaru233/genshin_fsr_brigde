@@ -10,56 +10,6 @@
 
 ---
 
-## 9. 发布构建默认不装 `Present` 钩子 ⇒ Present 路径功能不可达（原「从不执行」结论已证伪）
-
-> **2026-11-28 实机 E2 更正**：下方「游戏调用 `Present1`、钩子从不执行」的推断已被推翻。诊断构建里设 `Ffx12PresentProbe=1` 后，
-> `swapchain_hook_decision install=1 present=1 controls=1 color=1`、`vtable_clone_result patches=8`（controls 4 + color 3 + present 1），
-> `present frame=` 35,102 条（frame 1→35,102）、`present_probe` 495 条 ⇒ **游戏确实调用 `IDXGISwapChain::Present`（vtable 槽 8）**，
-> `g_state.frame_index` 也正常自增。旧日志 `patches=7` = 4+3+0，即 present 槽位从未 patch。
-> 根因（E0，代码确定）：`swapchain_present_hook_needed()` 的五个输入里，`hook_present` / `final_scene_probe` / `final_scene_snapshot` 全仓无赋值点，
-> `hdr_composite_probe` / `ffx12_present_probe` 只在 `#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)` 内读取；发布构建 ⇒ 该函数恒 false，钩子**按设计不装**。
-> ⇒ 下面的影响列表仍然成立（发布构建里这些功能不执行），但原因不是 Present1；推进条件改为「产品决策是否默认装钩子」。
-
-**现状**
-
-- 实测 **26/26 份日志**里 `present frame=` 出现 **0 次**（该行是 `[INFO]` 级、`[core]` 分类，
-  日志级别为 `INFO` 时会写出，所以不是被等级挡掉的）。
-- 同一份日志里 **26/26** 都有 `warning no d3d11 create import hooks found; possible reasons:
-  already-created device, GetProcAddress path, or module loaded later`（启动器在设备创建后注入）。
-- 但交换链 vtable **确实被打了补丁**：`vtable_clone_result what=swapchain … patches=7 action=installed`。
-- 仓库只钩了 `k_idx_present = k_swapchain_base_methods + 0`（即 `IDXGISwapChain::Present`），
-  **全仓库没有 `Present1` 的处理**。若游戏调用 `IDXGISwapChain1::Present1`（不同 vtable 槽位），
-  本钩子就永远不会被调用。
-
-**影响**
-
-- **所有挂在 Present 路径上的功能都是死代码**（本游戏上），包括：`present frame=` 日志、
-  `present_probe`、`fsr2_runtime_status`、`tone_map_hdr_backbuffer_to_sdr`、`flush_final_scene_probe`、
-  `poll_final_scene_snapshot`、异步交叠（`async_upscale`）等。
-- **`g_state.frame_index` 恒为 0**（它只在 Present 钩子里自增）⇒ 任何拿它当帧号的字段（含
-  `TransparentJitterHook` 的 `last_frame`）都恒为 0，看起来像"功能没跑"，实际是**帧号来源失效**。
-- 推论：**不要把需要确定性执行的东西放在 Present 路径上**。会话汇总一次就栽在这里
-  （放在 Present 里的心跳在实机上一行都没出来）。
-
-**推进需要**
-
-- **2026-11-28 更新**：证实步骤已完成 —— 游戏调用 `Present`，`Present1` 假设作废。剩下的是产品决策：发布构建是否默认安装 Present 钩子以恢复 `present_probe` / `fsr2_runtime_status` / `tone_map_hdr_backbuffer_to_sdr` / `finish_pending` 等功能；若安装，需先按 §二.5 证明每帧 `hooked_present` 与新增日志无扰动。若不安装，应把这些功能明确标为「诊断构建可用」，并让依赖 `frame_index` 的判据改用调用计数。
-- ⚠️ 若决定默认装钩子：`hooked_present` 的 `present frame=` 是**每帧 INFO**（本次 E2 4 分钟 35,102 条、日志 2.78 MB），必须先把该行改成诊断门控，否则每帧字符串构造 + I/O 违反 §二.5 热路径红线。
-- 原计划（已不需要）：先**证实**游戏到底调哪个：在交换链 vtable 的 `Present` 与 `Present1` 两个槽位分别下钩并各自打一条
-  一次性日志（或在 `hooked_present` 里打一条**不受等级门控**的探针）。**在证伪 `Present1` 假设之前，
-  不要据此改架构**。
-- 若确认是 `Present1`：需要同时钩两个槽位，或改在二者共同的下游（如游戏的 FFX2 dispatch 路径）取帧号。
-- 帧号来源修复前，任何依赖帧号的判据都应改用**调用计数**（`TransparentJitterHook` 已有 `calls` 回退，
-  但它只在 `frame_provider` 为空时才生效，而 provider 恒非空 ⇒ 回退从来不走）。
-
-**相关代码位置**
-
-- `Dx11FsrBridge/Dx11FsrBridge.cpp`：`k_idx_present`、`hooked_present`、`g_state.frame_index` 的自增点、
-  `transparent_jitter_frame()`
-- `Dx11FsrBridge/TransparentJitterHook.cpp`：`frame_provider` 的取值与「无 provider 时回退到 `calls`」分支
-
----
-
 ## 10. NGX 路径的独立 motion 解码 CS 读错 b0 槽位（把 `depth_scale` 当成了 `flip`）
 
 > **状态（2026-11-28）**：代码已修（E1 已过），**实机 E2 仍待做** —— 该路径没有运行时开关
@@ -285,6 +235,17 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 ---
 
 ## 已解决
+
+### 发布构建 Present 钩子策略定案与 `TransparentJitterHook` 帧号回退修复（原 §9，2026-12-04）
+
+**解决提交**：《fix(bridge): 明确发布构建不装 Present 钩子，补 TransparentJitterHook 帧号回退与 present 日志闸门》（`git log --oneline --grep=TransparentJitterHook` 可定位）
+
+**结论**：
+- **产品决策定案**：发布构建**按设计不默认安装 `Present` 钩子**（保持零 Present 热路径开销；异步交叠已在下帧 `dispatch()` 内收帧完成），Present 钩子路径功能（`present_probe` / `fsr2_runtime_status` / `tone_map_hdr_backbuffer_to_sdr` / `final_scene_probe`）明确归属诊断构建按需启用（已在 `swapchain_present_hook_needed()` 注释注明）。
+- **修两处遗留缺口**：
+  1. `Dx11FsrBridge/TransparentJitterHook.cpp`：`frame_provider` 返回 `0`（发布构建 `g_state.frame_index` 恒 0）时与 `provider == nullptr` 同样回退至 `g_calls` 调用计数，消除 `last_frame` 恒为假 `0`；`TransparentJitterHookTest.cpp` 补单测锁定该语义（71/71 通过）。
+  2. `Dx11FsrBridge/Dx11FsrBridge.cpp`（`hooked_present`）：`present frame=` 补计数闸门（`frame_index <= 4 || (frame_index % 1024u) == 0`），消除诊断构建开启 Present 钩子时每帧构造字符串并写 INFO 日志（曾 4 分钟产出 35,102 条 / 2.78 MB）。
+- **验证**：三套构型零错误重编并通过全量单测（`ctest` 3/3 + 8/8 + `TransparentJitterHookTest` 71/71 + `Fsr2FamilyTakeoverTest`）。
 
 ### 长期未定案路线问题归档关闭（原 §1，2026-12-04）
 
