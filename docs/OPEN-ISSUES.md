@@ -315,7 +315,9 @@ zc_budget_exhausted marked=8 reserved=8 reserved_bytes=66355200 skipped=1 limit_
 
 ⇒ 8 张上限只覆盖前两批：第 3 批输入 = 8 仍在限内，**第 4 批输入 = 11 超出 ⇒ 静默退化为全拷贝**。原「长会话可能静默退化」的推断由此获得实测链条（`zc_mark_of_input` 2→5）。
 
-**处置（已实施）**：① **抬上限**：`k_zc_max_textures` 8 → **16**（字节上限保持 256 MiB：1080p 每张 8.29 MB ⇒ 16 张 132.7 MB 由张数先触顶；1440p 渲染 14.06 MB/张时 256 MiB 允许 18 张）⇒ 覆盖 5 批（输入到 14）。② **不收紧候选**（`BindFlags` 精确相等会冒漏真实输入的风险，后端本就不读 `BindFlags`）；③ 原「可选修法」中的「② 记录真实输入是第几号 mark」已实施，`zc_budget_exhausted` 也已带 `limit=` 四态。后续判据：若某轮出现 `mark_of_input=0`（输入不在表里）或 `zc_in=0` + `reason=not_shared` 且 `zc_mark` 已达上限，按当时的 `limit=` 再评估上限。
+**处置（已实施）**：① **抬上限**：`k_zc_max_textures` 8 → **16**（字节上限保持 256 MiB：1080p 每张 8.29 MB ⇒ 16 张 132.7 MB 由张数先触顶；1440p 渲染 14.06 MB/张时 256 MiB 允许 18 张）。② **不收紧候选**（`BindFlags` 精确相等会冒漏真实输入的风险，后端本就不读 `BindFlags`）；③ 记录真实输入是第几号 mark，`zc_budget_exhausted` 带 `limit=` 四态；④ **弱引用生命周期自动回收（2026-12-04 已实施）**：注入成功后通过 `ID3D11Texture2D::SetPrivateDataInterface` 挂载无锁 `ZcBudgetToken`（不增加纹理强引用；挂接失败时 `disarm()` 安全退回静态占额），当游戏与后端 `release_zc_inputs()` 释放旧纹理、D3D11 销毁纹理对象时自动归还 `g_zc_reserved` / `g_zc_reserved_bytes` 并递增 `g_zc_reclaimed`，使 16 张 / 256 MiB 从「进程静态配额」变为**活跃在位预算**；同时 `zc_register_mark` 改为 32 槽环形覆写，`zc_mark` 改用单调 `g_zc_marked` 保持前 16 条 INFO / 后续 DEBUG 计数闸门。
+  - **E1 实证（RX 9070 XT，D3D11+D3D12）**：连续 30 批 × 3 张 = 90 张 1080p `0x802` 共享纹理 + 30 次 D3D12 `OpenSharedHandle` 全部成功，释放后 `reserved=0 bytes=0 reclaimed=90`；同时存活 16 张时第 17 张仍被拦截，释放 1 张后立刻放行。
+  - **E2 实机（2026-12-04，RX 9070 XT，`Ffx12AsyncUpscale=0` + `Ffx12ComputeQueue=1` + `Ffx12ZeroCopy=1` + `Ffx12ZeroCopyOutput=1` + `upscale=debug`）**：经历登录→大世界与 `0.5 → 0.3 → 0.2 → 0.5` 精度切换，观测到活跃预算实时回收且恒等式 `zc_live + zc_reclaimed == zc_mark` 全程成立（`3+0=3` → 切场景 `5+1=6` → 切低精度 `2+4=6` 释放 3 张 → 切回 `0.5` 后 `5+4=9`）；25/25 条 1080p 采样行 `zc_in=1 zc_reason=ok`、30/30 条 `zc_out=1 zc_out_reason=ok`、0 条 `zc_budget_exhausted`、0 `[ERROR]`、画面无异常。
 
 > 原可选修法（备查，已不采用）：① 收紧候选（`BindFlags` 精确等于 `RT|SRV`、排除已知中间 RT）；② dispatch 首次命中时记录“真实输入是第几号 mark”，据此判断 8 张够不够；③ 保留现判据，但把 `zc_budget_exhausted` 提升为可见告警，并在低频行里区分「候选已满」与「非候选」。
 
@@ -324,7 +326,7 @@ zc_budget_exhausted marked=8 reserved=8 reserved_bytes=66355200 skipped=1 limit_
 - Intel（`0x8086`）与未识别厂商（`vendor=0`）：仍由厂商门禁 fail-closed 回退（键=1 等同键=0）；AMD RDNA2/RDNA3 等其它代际尚未逐代实测（已实测 RDNA4 / RX 9070 XT）。
 - AMD 10 分钟以上长会话稳定性（当前 RX 9070 XT E2 覆盖 19,456 帧 / 3 实例 / 2 次精度重建，但时长约 1.5 分钟）。
 - 交换链 `ResizeBuffers` / 窗口模式切换导致的输出尺寸变化路径仍未验证（游戏内渲染精度缩放触发的 `ensure_pool` 重建 `recreates=0→1→2` 已在 2026-12-04 RX 9070 XT E2 实测恢复正常）。
-- 预算耗尽后的回退行为本身（16 张静态进程预算只增不减，2026-12-04 实机 3 实例 + 2 次精度切换已推进到 `14/16`；「耗尽后是否稳定回退且无副作用」仍只有代码层证据）。
+- 并发存活超过 16 张触发预算上限后的实机回退行为本身（E1 探针已验证第 17 张并发存活被拒并在回收后放行；实机因为活跃预算自动回收，常驻仅 2–5 张未触顶）。
 - 性能收益：未做 PresentMon A/B，**不得**对外声称改善帧率。
 
 **推进需要什么**：
@@ -332,7 +334,7 @@ zc_budget_exhausted marked=8 reserved=8 reserved_bytes=66355200 skipped=1 limit_
 1. **AMD 长跑与 RDNA2 实测**：在 RDNA2（默认同步模式）或 RDNA4 上以 `Ffx12ZeroCopy=1`、`Ffx12ZeroCopyOutput=1`、`Ffx12AsyncUpscale=0` 跑 10 分钟以上长会话，确认无画面异常与内存/句柄问题；若需放行 Intel（`0x8086`），须先完成 E1 探针 + E2 实机。
    - 失败/回退记录：2026-11-28 12:09 首次以门禁构建进入世界时游戏在 `ReShade64.dll`（RenoDX）崩溃一次（0xC0000005 @0x1311ce，Windows 事件日志 Application Error 12:09:30），随后同构建重跑 3 次均正常（正向 20 条 dispatch / 键=0 17 条 / 0x1002 与最终回归见下），判定为 ReShade/RenoDX 侧偶发、与门禁无因果证据；如再复现需按同样方式记录。
 2. **性能**：用 `DX11FSRBRIDGE_DIAGNOSTICS=OFF` 发布构建（且关闭 `upscale=debug`）+ PresentMon 做键 `0`/`1` 三段 A/B，改善 <1% 就按规范写“未测出收益”。注意 PresentMon 需要管理员权限（非提权运行会以 `failed to start trace session: access denied` 退出）。
-3. **静态 16 张预算与默认开启**：长会话高频切场景/改精度可能触顶 16 张静态预算；若后续考虑默认开启，应先补足预算回收/淘汰或提高安全上限，并将两键加进 `scripts/Deploy-Bridge.ps1` 的 `$configValues`（当前有意不加：该脚本每次部署都会覆盖 ini，会抹掉用户手改的 opt-in）。
+3. **默认开启决策**：活跃预算回收已落地，但跨厂商/长跑与 PresentMon A/B 仍待补齐；若后续决定默认开启，需同时将两键加进 `scripts/Deploy-Bridge.ps1` 的 `$configValues`（当前有意不加：该脚本每次部署都会覆盖 ini，会抹掉用户手改的 opt-in）。
 
 **已修复（2026-11-28）：注入判据现在也看「后端会不会真的用它」**
 

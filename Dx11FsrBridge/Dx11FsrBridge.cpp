@@ -1194,9 +1194,10 @@ std::atomic_uint32_t g_native_ldr_texture_create_observed_count { 0 };
 // 要用 g_zc_marked，不能引用"定义在它之后"的变量（C++ 要求先声明）。
 constexpr std::uint32_t k_zc_max_textures = 16;
 constexpr std::uint64_t k_zc_max_bytes = 256ull * 1024ull * 1024ull;
-std::atomic_uint32_t g_zc_marked { 0 };          // 注入成功（真正标记）的张数，低频日志用
-std::atomic_uint32_t g_zc_reserved { 0 };        // 预算已预留张数（含尚未 CreateTexture2D 的）
-std::atomic_uint64_t g_zc_reserved_bytes { 0 };  // 预算已预留字节数
+std::atomic_uint32_t g_zc_marked { 0 };          // 进程累计注入成功（真正标记）的张数
+std::atomic_uint32_t g_zc_reserved { 0 };        // 当前活跃在位预留张数（含尚未 CreateTexture2D 的；纹理销毁时自动归还）
+std::atomic_uint64_t g_zc_reserved_bytes { 0 };  // 当前活跃在位预留字节数（纹理销毁时自动归还）
+std::atomic_uint32_t g_zc_reclaimed { 0 };       // 累计因纹理真实销毁而自动归还的张数（2026-12-04，OPEN-ISSUES §13）
 std::atomic_uint32_t g_zc_skipped { 0 };         // 因预算耗尽而放弃注入的次数
 std::atomic_uint32_t g_zc_create_fallbacks { 0 }; // 注入 create 失败、按原 desc 重试成功的次数
 std::atomic_bool g_zc_budget_exhausted_logged { false };
@@ -14564,6 +14565,8 @@ bool try_fsr2_translation_draw(
                             " zc_in=" + std::to_string(ffx12::zero_copy_last_in() ? 1 : 0) +
                             " zc_in_cache=" + std::to_string(ffx12::zero_copy_last_in_cached() ? 1 : 0) +
                             " zc_mark=" + std::to_string(g_zc_marked.load(std::memory_order_relaxed)) +
+                            " zc_live=" + std::to_string(g_zc_reserved.load(std::memory_order_relaxed)) +
+                            " zc_reclaimed=" + std::to_string(g_zc_reclaimed.load(std::memory_order_relaxed)) +
                             " zc_reason=" + ffx12::zero_copy_reason() +
                             // zc_mark_of_input=本帧真实输入纹理在标记表里的序号（0=不在表里）
                             " zc_mark_of_input=" + std::to_string(zc_mark_index_of(color_tex)) +
@@ -16015,9 +16018,10 @@ void zc_register_mark(ID3D11Texture2D *texture, std::uint32_t index)
             return;
         }
     }
-    const std::uint32_t slot = g_zc_marks_registered.fetch_add(1, std::memory_order_acq_rel);
-    if (slot >= k_zc_mark_table_capacity)
-        return; // 表满：只少一条观测记录
+    // 2026-12-04（OPEN-ISSUES §13）：预算改为活跃回收后，长会话累计标记张数会超过 32 ⇒
+    // 满表时按取模环形覆写最老槽位，避免第 33 张起 zc_mark_of_input 永久报 0。
+    const std::uint32_t seq = g_zc_marks_registered.fetch_add(1, std::memory_order_acq_rel);
+    const std::uint32_t slot = seq % k_zc_mark_table_capacity;
     g_zc_marks[slot].index.store(index, std::memory_order_relaxed);
     g_zc_marks[slot].texture.store(texture, std::memory_order_release);
 }
@@ -16036,10 +16040,10 @@ enum class ZcLimit
     Both,
 };
 
-// 预留一张纹理的预算。成功时 `index` = 第几张（1 基，用于日志与 INFO/DEBUG 分档）；
-// 失败时返回撞到的上限（供 zc_budget_exhausted 的 limit= 字段）。
-// 调用方在注入的 CreateTexture2D 失败时必须调 zc_rollback_budget() 归还。
-ZcLimit zc_reserve_budget(std::uint64_t bytes, std::uint32_t &index)
+// 预留一张纹理的活跃在位预算。失败时返回撞到的上限（供 zc_budget_exhausted 的 limit= 字段）。
+// 调用方在 CreateTexture2D 失败或未返回纹理对象时必须调 zc_rollback_budget() 归还；
+// 创建成功后挂载 ZcBudgetToken（SetPrivateDataInterface），由纹理真实销毁时自动归还。
+ZcLimit zc_reserve_budget(std::uint64_t bytes)
 {
     const std::uint32_t reserved = g_zc_reserved.fetch_add(1, std::memory_order_relaxed) + 1;
     // 两个上限都先各算一次，不短路：否则 limit= 的 Both 永远打不出来（见 ZcLimit 注释）。
@@ -16056,10 +16060,7 @@ ZcLimit zc_reserve_budget(std::uint64_t bytes, std::uint32_t &index)
     for (;;)
     {
         if (g_zc_reserved_bytes.compare_exchange_weak(current, current + bytes, std::memory_order_relaxed))
-        {
-            index = reserved;
             return ZcLimit::None;
-        }
         // CAS 竞争：别人先占了字节额度 ⇒ 这一轮才看见超限。此处张数未超 ⇒ 只可能是 Bytes
         // （准确反映「挡住它的是字节上限」，不需要也不该再判 Both）。
         if (current + bytes > k_zc_max_bytes)
@@ -16072,16 +16073,83 @@ ZcLimit zc_reserve_budget(std::uint64_t bytes, std::uint32_t &index)
 
 void zc_rollback_budget(std::uint64_t bytes)
 {
-    g_zc_reserved.fetch_sub(1, std::memory_order_relaxed);
+    // 先扣字节再扣张数：与 zc_reserve_budget（先加张数再加字节）反序，避免释放窗口内新预留
+    // 通过张数检查却仍看到旧字节数。
     g_zc_reserved_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+    g_zc_reserved.fetch_sub(1, std::memory_order_relaxed);
 }
+
+// 2026-12-04（OPEN-ISSUES §13）：挂在注入纹理私有接口槽上的弱生命周期令牌。
+// 为什么用 SetPrivateDataInterface：
+//   - 不增加纹理的强引用（零泄漏风险）；游戏与后端全部 Release 该纹理、D3D11 销毁纹理对象时，
+//     自动调用本对象的 Release()（1→0），实时把该张纹理占用的活跃张数与字节预算归还；
+//   - 回调内严禁取锁、打日志或访问全局容器（仅做原子减与 delete this），避免在任意线程或持锁
+//     释放纹理时产生死锁与热路径扰动。
+// {8F4D2A71-6C3E-4B19-9A55-2E7B1C84D306}
+constexpr GUID k_zc_budget_token_guid =
+{ 0x8f4d2a71, 0x6c3e, 0x4b19, { 0x9a, 0x55, 0x2e, 0x7b, 0x1c, 0x84, 0xd3, 0x06 } };
+
+class ZcBudgetToken final : public IUnknown
+{
+public:
+    explicit ZcBudgetToken(std::uint64_t bytes) noexcept
+        : m_bytes(bytes)
+    {
+    }
+
+    // SetPrivateDataInterface 失败时调用：撤销回收动作，使 Release 仅释放本对象而不误扣活纹理预算。
+    void disarm() noexcept
+    {
+        m_released.store(true, std::memory_order_relaxed);
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv_object) noexcept override
+    {
+        if (ppv_object == nullptr)
+            return E_POINTER;
+        if (riid == IID_IUnknown)
+        {
+            *ppv_object = static_cast<IUnknown *>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv_object = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override
+    {
+        return m_ref.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() noexcept override
+    {
+        const ULONG next = m_ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (next == 0)
+        {
+            if (!m_released.exchange(true, std::memory_order_relaxed))
+            {
+                zc_rollback_budget(m_bytes);
+                g_zc_reclaimed.fetch_add(1, std::memory_order_relaxed);
+            }
+            delete this;
+        }
+        return next;
+    }
+
+private:
+    std::atomic<ULONG> m_ref { 1 };
+    std::uint64_t m_bytes = 0;
+    std::atomic_bool m_released { false };
+};
 
 // 预算耗尽的一次性留痕。没有这一行，日志里只会看到前 16 张 zc_mark、之后全是
 // zc_in=0，看起来像"零拷贝只生效了几张就坏了"——必须说明是预算封顶而不是失败。
 // 字段口径（§五.6：累计值 / 当时值写进字段名，不许含糊）：
 //   marked_total        —— 累计注入成功张数
-//   reserved_now        —— 当时已预留张数（含尚未创建成功的）
-//   reserved_bytes_now  —— 当时已预留字节数
+//   reserved_now        —— 当时活跃在位预留张数（含尚未创建成功的）
+//   reserved_bytes_now  —— 当时活跃在位预留字节数
+//   reclaimed_total     —— 累计因纹理销毁而自动回收的张数
 //   skipped_total       —— 累计因预算放弃注入的次数（本行只在第 1 次打印，故通常为 1）
 //   limit               —— 挡住的到底是哪个上限：textures / bytes / textures+bytes（None 时为 none）
 void zc_note_budget_skip(ZcLimit limit)
@@ -16097,6 +16165,7 @@ void zc_note_budget_skip(ZcLimit limit)
             std::to_string(g_zc_marked.load(std::memory_order_relaxed)) +
             " reserved_now=" + std::to_string(g_zc_reserved.load(std::memory_order_relaxed)) +
             " reserved_bytes_now=" + std::to_string(g_zc_reserved_bytes.load(std::memory_order_relaxed)) +
+            " reclaimed_total=" + std::to_string(g_zc_reclaimed.load(std::memory_order_relaxed)) +
             " skipped_total=" + std::to_string(skipped) +
             " limit=" + limit_name +
             " limit_textures=" + std::to_string(k_zc_max_textures) +
@@ -16255,7 +16324,6 @@ HRESULT STDMETHODCALLTYPE hooked_create_texture_2d(ID3D11Device *device, const D
     D3D11_TEXTURE2D_DESC zc_texture_desc {};
     const D3D11_TEXTURE2D_DESC *create_desc = effective_desc;
     bool zc_injected = false;
-    std::uint32_t zc_mark_index = 0;
     std::uint64_t zc_mark_bytes = 0;
     // ---- 输出零拷贝注入（2026-11-28，L2 Stage 2）----
     // 与输入侧共用 create_desc / 同一条 fail-open 重试；区别是**不占预算**：输出纹理每实例只有
@@ -16367,7 +16435,7 @@ HRESULT STDMETHODCALLTYPE hooked_create_texture_2d(ID3D11Device *device, const D
                 // 23/TYPELESS = 4 B/px，1 mip / 1 array / 1 sample ⇒ 字节数可直接算
                 zc_mark_bytes = static_cast<std::uint64_t>(effective_desc->Width) *
                     static_cast<std::uint64_t>(effective_desc->Height) * 4ull;
-                const ZcLimit zc_limit = zc_reserve_budget(zc_mark_bytes, zc_mark_index);
+                const ZcLimit zc_limit = zc_reserve_budget(zc_mark_bytes);
                 if (zc_limit == ZcLimit::None)
                 {
                     zc_texture_desc = *effective_desc;
@@ -16439,28 +16507,44 @@ HRESULT STDMETHODCALLTYPE hooked_create_texture_2d(ID3D11Device *device, const D
     }
     if (zc_injected && SUCCEEDED(result))
     {
-        g_zc_marked.fetch_add(1, std::memory_order_relaxed);
-        // 出参必须判空再取（同本函数末尾 native_ldr_final_target_created 的写法）：CreateTexture2D
-        // 成功也可能返回空指针（驱动/参数组合），不判空就解引用会崩游戏。
-        // 只在这个「注入成功」分支注册指针表；rollback 路径不写（那张纹理最终没带共享标志）。
+        // 出参必须判空再取：D3D11 允许传入 texture == nullptr 作参数验证调用（返回 S_FALSE 且不创建对象），
+        // 此时必须归还预算且不记入 g_zc_marked。
         ID3D11Texture2D *created_texture = (texture != nullptr) ? *texture : nullptr;
-        const std::uint64_t zc_mark_ptr = reinterpret_cast<std::uintptr_t>(created_texture);
-        if (created_texture != nullptr)
-            zc_register_mark(created_texture, zc_mark_index);
-        const std::string zc_line = "zc_mark index=" + std::to_string(zc_mark_index) +
-            " size=" + std::to_string(effective_desc->Width) + "x" + std::to_string(effective_desc->Height) +
-            " format=" + describe_dxgi_format(effective_desc->Format) +
-            " bind=" + hex64(effective_desc->BindFlags) +
-            " misc=" + hex64(zc_texture_desc.MiscFlags) +
-            " bytes=" + std::to_string(zc_mark_bytes) +
-            " ptr=" + hex64(zc_mark_ptr);
-        // 上限就是 16 ⇒ 这个判断恒成立、每张都走 INFO（不是「只记前 16 张」的截断语义）。
-        // 保留判断的原因：若以后把上限再改大，这里自动退回「前 16 张 INFO、之后 DEBUG」的
-        // 限流语义（AGENTS.md §五.6：诊断日志必须有计数闸门）。
-        if (zc_mark_index <= 16)
-            LOG_INFO(blog::cat::core, zc_line);
+        if (created_texture == nullptr)
+        {
+            zc_rollback_budget(zc_mark_bytes);
+        }
         else
-            LOG_DEBUG(blog::cat::core, zc_line);
+        {
+            // 2026-12-04（OPEN-ISSUES §13）：挂弱生命周期令牌，纹理真正销毁时自动归还预算。
+            // 挂接失败时必须 disarm() 再 Release，避免把仍在使用的共享纹理预算提前扣掉。
+            auto *token = new (std::nothrow) ZcBudgetToken(zc_mark_bytes);
+            if (token != nullptr)
+            {
+                const HRESULT pd_hr = created_texture->SetPrivateDataInterface(k_zc_budget_token_guid, token);
+                if (FAILED(pd_hr))
+                    token->disarm();
+                token->Release();
+            }
+            const std::uint32_t mark_seq = g_zc_marked.fetch_add(1, std::memory_order_relaxed) + 1;
+            const std::uint64_t zc_mark_ptr = reinterpret_cast<std::uintptr_t>(created_texture);
+            zc_register_mark(created_texture, mark_seq);
+            const std::string zc_line = "zc_mark index=" + std::to_string(mark_seq) +
+                " size=" + std::to_string(effective_desc->Width) + "x" + std::to_string(effective_desc->Height) +
+                " format=" + describe_dxgi_format(effective_desc->Format) +
+                " bind=" + hex64(effective_desc->BindFlags) +
+                " misc=" + hex64(zc_texture_desc.MiscFlags) +
+                " bytes=" + std::to_string(zc_mark_bytes) +
+                " reserved_now=" + std::to_string(g_zc_reserved.load(std::memory_order_relaxed)) +
+                " reclaimed_total=" + std::to_string(g_zc_reclaimed.load(std::memory_order_relaxed)) +
+                " ptr=" + hex64(zc_mark_ptr);
+            // 计数闸门（AGENTS.md §五.6）：前 16 条走 INFO，第 17 条起改走 DEBUG，避免预算回收后
+            // 长会话切场景无限刷 INFO 日志。
+            if (mark_seq <= k_zc_max_textures)
+                LOG_INFO(blog::cat::core, zc_line);
+            else
+                LOG_DEBUG(blog::cat::core, zc_line);
+        }
     }
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     // ---- 输出零拷贝标记留痕（2026-11-28，Stage 2；**只在诊断构建**）----
