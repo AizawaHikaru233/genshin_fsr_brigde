@@ -10,21 +10,6 @@
 
 ---
 
-## 1. 长期未定案的路线问题
-
-- **DX11 FSR2 导出层路线**：是否把 FSR2 以导出层形式暴露，至今未定案。
-- **OptiScaler `Dx11wDx12` 开启帧生成会闪退**：现象稳定复现，根因未定位。
-
-> **2026-11-12 补充（不修改上方原文）**
->
-> 关于「`Dx11wDx12` 开启帧生成会闪退」这条：
-> · 该结论对应 `Ffx12Backend=native`（FFX 后端）下、以 FFX 作为帧生成输入的情形。
-> · 2026-11-12 实测 `Ffx12Backend=ngx` + `FGInput=Upscaler` + `FGOutput=DLSSG` + HDR10，
->   连续多轮累计数万帧无崩溃，说明该闪退不是帧生成整体的限制。
-> · 两条后端路径的 FG 实现不同，需分别验证；上方描述的 FFX 路径闪退本次未复测。
-
----
-
 ## 9. 发布构建默认不装 `Present` 钩子 ⇒ Present 路径功能不可达（原「从不执行」结论已证伪）
 
 > **2026-11-28 实机 E2 更正**：下方「游戏调用 `Present1`、钩子从不执行」的推断已被推翻。诊断构建里设 `Ffx12PresentProbe=1` 后，
@@ -300,6 +285,14 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 ---
 
 ## 已解决
+
+### 长期未定案路线问题归档关闭（原 §1，2026-12-04）
+
+**关闭提交**：《docs(open-issues): 归档关闭原 §1 长期未定案路线问题》（`git log --oneline --grep=归档关闭原` 可定位）
+
+**结论**：用户裁决直接关闭，不再投入：
+- **DX11 FSR2 导出层路线**：现行 `Ffx12Backend`（native/ngx）主路线已稳定，不再推进 DX11 FSR2 导出层。
+- **OptiScaler `Dx11wDx12` 帧生成闪退**：已知现象对应 `Ffx12Backend=native` + FFX FG 输入路径；`Ffx12Backend=ngx` + `FGInput=Upscaler` + `FGOutput=DLSSG` + HDR10 已于 2026-11-12 实测数万帧无崩溃，原 FFX 路径闪退不再跟进。
 
 ### Fufu Lua 安装脚本移除 `install.write_config`，直接沿用包内 `config.ini`（原 §12，2026-12-04）
 
