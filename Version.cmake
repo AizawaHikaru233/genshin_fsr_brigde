@@ -28,13 +28,11 @@
 #    并断言 `config.ini` 与包版本一致（`Assert-FufuInstallerVersionSynced`）。
 #    改完用 `git grep -n FSR_SUITE_VERSION` 复核。
 #
-#  ⇒ 两个 Lua 安装脚本**不再写版本号**（2026-11-27 用户要求，取代 2026-10-16 的
-#    "两个 Lua 必须跟号"规则）：`install.write_config(plugin_dir, 表)` 会把表渲染进
-#    插件清单，表里带 `Version` 就会**覆盖**包内 `config.ini` 的值 —— 2.3.1 那次事故
-#    正是 Lua 里的旧版本号盖掉了清单里的新版本号。
-#    ⇒ 现在版本只有 `config.ini` 一个来源；打包脚本**反向断言**"两个 Lua 里不许出现
-#      `Version = "x.y.z"`"，规则被改回去会当场失败。
-#    ⚠️ 未验证：宿主在表里没有 `Version` 键时，是保留清单现有那一行，还是整份重渲染后
-#      丢掉该键 —— 装包后要实地看一眼插件版本号是否仍显示正确（见 docs/OPEN-ISSUES.md）。
+#  ⇒ 两个 Lua 安装脚本**不再调用 `install.write_config`**（2026-12-04 实机证实后收口）：
+#    FufuLauncher 的 `install.write_config` 会整份重渲染覆盖 `config.ini` —— 表里带 `Version`
+#    会把包内新号盖回旧号（2.3.1 事故），表里省去 `Version` 则会直接把包内 `Version` 行删除
+#    （2.5.1 实测证实）。因此两个 Lua 仅校验包内解压出的 `config.ini` 存在，完全不动它；
+#    `FufuGraphicsPlugin/config.ini` 自身包含完整配置节与唯一版本号来源，打包脚本反向断言
+#    两个 Lua 中不得出现 `install.write_config` 或 `Version = "x.y.z"`。
 # ============================================================================
 set(FSR_SUITE_VERSION 2.5.1.0)

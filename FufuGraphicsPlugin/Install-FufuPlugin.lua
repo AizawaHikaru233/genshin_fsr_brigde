@@ -62,58 +62,17 @@ if not install.file_exists(opti_root_dir .. "\\amd_fidelityfx_upscaler_dx12.dll"
 end
 install.log("OptiScaler 组件目录: " .. opti_component_dir)
 
-install.set_progress(82, "正在写入插件配置")
+install.set_progress(82, "正在校验插件配置")
 if is_nvidia then
-    install.log("检测到 NVIDIA 显卡：TextureLoader 默认关闭，可在插件配置界面手动开启（N 卡不推荐）")
+    install.log("检测到 NVIDIA 显卡：ReShade 与 TextureLoader 默认关闭，可在插件配置界面手动开启")
 end
-install.write_config(plugin_dir, {
-    General = {
-        Name = "原神FSR2桥接插件",
-        Description = "支持把原神的FSR2转换为FSR4（A卡 RX 9000/7000/6000 系独显与 RDNA3/3.5 核显）、DLSS/XeSS/FSR4 INT8（其余显卡）",
-        Developer = "シリアCelia",
-        File = "FSR-Bridge-Plugin.dll"
-    },
-    EnableBridge = {
-        Name = "启用 FSR Bridge",
-        Type = "bool",
-        Value = "1"
-    },
-    EnableOptiScaler = {
-        Name = "启用 OptiScaler（需要 Bridge）",
-        Type = "bool",
-        Value = "1"
-    },
-    EnableReShade = {
-        Name = "启用 ReShade",
-        Type = "bool",
-        Value = is_nvidia and "0" or "1"
-    },
-    EnableTextureLoader = {
-        Name = "启用纹理/Mod 加载器（N 卡不推荐：可能加载丢失，非完全不可用）",
-        Type = "bool",
-        Value = "0"
-    },
-    TextureLoaderModPath = {
-        Name = "Mod 加载路径（留空 = 插件目录内 Mods）",
-        Type = "string",
-        Value = ""
-    },
-    IssueFeedback = {
-        Name = "问题反馈",
-        Type = "string",
-        Value = "https://github.com/AizawaHikaru233/genshin_fsr_brigde/issues"
-    },
-    CommunityGroup = {
-        Name = "交流群",
-        Type = "string",
-        Value = "928147257"
-    },
-    ResetConfigurations = {
-        Name = "重置所有配置文件（自行更换插件版本或出现问题时使用）",
-        Type = "bool",
-        Value = "1"
-    }
-})
+if not install.file_exists(plugin_dir .. "\\config.ini") then
+    local error_message = "插件包缺少 config.ini，无法完成安装"
+    install.log(error_message)
+    install.show_notification("安装错误", error_message, "error", 5000)
+    return
+end
+install.log("已保留插件包内置 config.ini（含版本号与默认开关）")
 
 install.set_progress(90, "正在准备组件初始配置")
 if install.file_exists(plugin_dir .. "\\FSR4Policy.ini") then

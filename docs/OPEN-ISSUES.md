@@ -135,30 +135,6 @@
 
 ---
 
-## 12. Fufu 插件清单的版本号来源改为「只由包内 config.ini 提供」后，宿主行为未实地验证
-
-**现状**：2026-11-27 起两个 Lua 安装脚本（`FufuGraphicsPlugin/Install-FufuPlugin.lua`、
-`Install-FufuPlugin-Marketplace.lua`）的 `install.write_config` 表里**不再有 `Version` 字段**，
-版本号只写在包内 `FufuGraphicsPlugin/config.ini`（打包时会按 `Version.cmake` 改写并由
-`Assert-FufuInstallerVersionSynced` 断言）。此前规则相反：Lua 必须跟着写同一个版本号，
-因为 `write_config` 会把表渲染进插件清单、覆盖包内的值（2.3.1 那次事故）。
-
-**影响 / 未知点**：宿主的 `install.write_config` 在表里**没有** `Version` 键时到底怎么处理，
-没有实测证据，有两种可能：
-- 保留清单现有那一行 ⇒ 安装后插件版本号 = 包内 `config.ini`（期望行为）；
-- 整份重渲染并丢掉该键 ⇒ 安装后插件清单里**没有** `Version`，宿主可能显示为空或未知版本。
-
-**推进需要什么**：用 2.5.1 的芙芙包在真实 FufuLauncher 上装一次，然后看宿主里该插件的版本号
-与插件目录下 `config.ini` 是否仍为 `2.5.1`。若版本号丢失，两个方案：
-① 由 `Build-OnlineInstaller.ps1` 在打包时把版本号写进 Lua（即回到旧规则，但要自动化，别再靠手改）；
-② 保留 Lua 的 `Version` 但改成由打包脚本注入，与 `config.ini` 同源改写。
-
-**相关代码位置**：`FufuGraphicsPlugin/Install-FufuPlugin.lua`、`Install-FufuPlugin-Marketplace.lua`
-的 `install.write_config` 表；`Build-OnlineInstaller.ps1` 的 `Assert-FufuInstallerVersionSynced`；
-`Version.cmake` 顶部的版本规则说明。
-
----
-
 ## 13. `Ffx12ZeroCopy` / `Ffx12ZeroCopyOutput`（输入/输出零拷贝，实验键）只在 NVIDIA / AMD + native 同步路径生效
 
 **现状**：`Dx11FsrBridge.ini` 的 `[Dx11FsrBridge]` 段提供 `Ffx12ZeroCopy`（输入颜色零拷贝，默认 `0`）与 `Ffx12ZeroCopyOutput`（输出 RT 零拷贝，默认 `0`，依赖 `Ffx12ZeroCopy=1`）。开启且 `Ffx12Backend=native`、`Ffx12AsyncUpscale=0` 时，桥在 `ID3D11Device::CreateTexture2D` 里给候选颜色/输出纹理加 `D3D11_RESOURCE_MISC_SHARED | SHARED_NTHANDLE`（不改 BindFlags），D3D12 侧直接打开共享纹理供 FFX 读输入 / 写输出，跳过每帧对应的 `CopyResource`；深度/运动、NGX 后端、异步模式一律走原路径。输入侧预算为进程生命期最多 16 张 / 256 MiB（张数上限 2026-11-28 由 8 抬到 16，依据见下「已知缺陷」段的 E2 观测）。
@@ -324,6 +300,16 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 ---
 
 ## 已解决
+
+### Fufu Lua 安装脚本移除 `install.write_config`，直接沿用包内 `config.ini`（原 §12，2026-12-04）
+
+**解决提交**：《fix(fufu): 移除 Lua 安装脚本中的 install.write_config，直接沿用包内 config.ini》（`git log --oneline --grep=install.write_config` 可定位）
+
+**结论**：真实 FufuLauncher 实测证实 `install.write_config` 会**整份重渲染覆盖** `config.ini`（表里写死 `Version` 会把新包版本盖回旧号，省略 `Version` 则会直接删除包内 `Version = x.y.z`）。改为：
+- 两个 Lua 安装脚本（`Install-FufuPlugin.lua`、`Install-FufuPlugin-Marketplace.lua`）彻底移除 `install.write_config` 调用，仅校验解压出的 `plugin_dir\config.ini` 存在，不再触碰清单与版本号（保持无 BOM、纯 CRLF、零注释）；
+- 包内 `FufuGraphicsPlugin/config.ini` 补齐 `[TextureLoaderModPath]` 段、`[EnableReShade]` 保持 `Value = 0`（全显卡默认关，用户按需开启）、`[ResetConfigurations]` 设为 `Value = 1`（安装/升级后首次启动自动重置一次下层组件 ini 并自动写回 `0`），`Version` 仍由 `Version.cmake` 单一事实源维护；
+- `Build-OnlineInstaller.ps1` 的 `Assert-FufuInstallerVersionSynced` 升级为反向断言两个 Lua 不含 `install.write_config` 与 `Version = "..."`，并校验 `config.ini` 版本与必备配置节；`Version.cmake` 规则注释同步。
+- **验证**：Lua 编码/CRLF/零注释与 PS 5.1 `[Parser]::ParseFile` + 断言正反隔离实跑全通过，并经真实 FufuLauncher 安装验证通过。
 
 ### 代码注释悬空编号清理与 `NgxBackend.cpp` 行号自引用锚点化（原 §2，2026-11-14 / 2026-12-04）
 

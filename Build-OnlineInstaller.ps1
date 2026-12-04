@@ -687,23 +687,24 @@ function Build-FpsPackage {
 }
 
 function Assert-FufuInstallerVersionSynced {
-    # 2026-11-27（用户要求）：两个 Lua 安装脚本**不再写版本号** —— 版本只由包内
-    # `FufuGraphicsPlugin/config.ini` 提供；`install.write_config` 不再拿一个字面量去
-    # 覆盖它（2.3.1 那次事故正是 Lua 里的旧版本号盖掉了包内清单）。
-    # 本函数因此**反过来**断言两件事：
-    #   ① 两个脚本里绝不能出现 `Version = "..."`（防止这条规则被悄悄改回去）；
-    #   ② 包内 `config.ini` 的 `Version` 必须等于本次包版本（唯一事实源）。
-    # ⚠️ 未验证：宿主的 `install.write_config` 在表里**没有** `Version` 键时，是保留
-    #   现有 config.ini 的该行、还是整份重渲染后丢掉该键。两种实现下"安装后插件显示的
-    #   版本"都可能不同，必须在装包后实地看一眼（见 docs/OPEN-ISSUES.md）。
+    # 2026-12-04（OPEN-ISSUES §12 实机证实后收口）：FufuLauncher 的 `install.write_config`
+    # 会**整份重渲染覆盖** `config.ini` —— 写死 `Version` 会把包内新号覆盖回旧号（2.3.1 事故），
+    # 省略 `Version` 则会直接把包内 `Version = x.y.z` 删掉（2.5.1 实测证实）。
+    # 因此两个 Lua 安装脚本**完全不调用 `install.write_config`**，直接沿用包内自带的 `config.ini`；
+    # 本函数断言两件事：
+    #   ① 两个 Lua 脚本中不得出现 `install.write_config` 或 `Version = "..."`（防回退）；
+    #   ② 包内 `FufuGraphicsPlugin/config.ini` 的 `Version` 必须等于本次包版本（唯一事实源），
+    #      且包含 `[TextureLoaderModPath]` 与 `[ResetConfigurations]` 节。
     param([Parameter(Mandatory)][string]$Version)
     foreach ($name in @('Install-FufuPlugin.lua', 'Install-FufuPlugin-Marketplace.lua')) {
         $path = Join-Path $fufuSource $name
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "缺少 Fufu 安装脚本：$path" }
         $text = [IO.File]::ReadAllText($path)
+        if ([regex]::IsMatch($text, '\binstall\.write_config\b')) {
+            throw "$name 里出现了 install.write_config：宿主会整份重渲染覆盖包内 config.ini 并抹掉或覆盖 Version，请直接沿用包内 config.ini"
+        }
         if ([regex]::IsMatch($text, '(?m)^\s*Version\s*=\s*"')) {
-            throw "$name 里出现了 Version = `"x.y.z`"：版本号只允许写在包内 config.ini，" +
-                "Lua 写版本会在安装时覆盖它（2026-11-27 起的规则）"
+            throw "$name 里出现了 Version = `"x.y.z`"：版本号只允许写在包内 config.ini"
         }
     }
     $configPath = Join-Path $fufuSource 'config.ini'
@@ -713,6 +714,11 @@ function Assert-FufuInstallerVersionSynced {
     if (-not $found.Success) { throw "config.ini 里找不到 Version = x.y.z 行：$configPath" }
     if ($found.Groups[1].Value -ne $Version) {
         throw "config.ini 版本未同步：实际 $($found.Groups[1].Value)，期望 $Version"
+    }
+    foreach ($sec in @('TextureLoaderModPath', 'ResetConfigurations')) {
+        if (-not [regex]::IsMatch($configText, "(?m)^\[$sec\]\s*$")) {
+            throw "config.ini 缺少 [$sec] 节：$configPath"
+        }
     }
 }
 
