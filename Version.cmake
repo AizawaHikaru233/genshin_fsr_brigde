@@ -35,4 +35,4 @@
 #    `FufuGraphicsPlugin/config.ini` 自身包含完整配置节与唯一版本号来源，打包脚本反向断言
 #    两个 Lua 中不得出现 `install.write_config` 或 `Version = "x.y.z"`。
 # ============================================================================
-set(FSR_SUITE_VERSION 2.6.0.0)
+set(FSR_SUITE_VERSION 2.6.1.0)
