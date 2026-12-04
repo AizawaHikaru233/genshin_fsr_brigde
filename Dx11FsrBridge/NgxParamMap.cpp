@@ -259,4 +259,148 @@ bool same_feature_input_key(const CreateFeatureInputKey &a, const CreateFeatureI
            a.is_hdr        == b.is_hdr;
 }
 
+// ===========================================================================
+// h) 选档链
+// ===========================================================================
+// ---- 以下注释块自 NgxBackend.cpp 原样搬来（2026-12-01），只改三处必假/失实的措辞 ----
+
+// 3.8.3 六档映射。一律返回 PerfQuality 枚举名，不写整数字面量（防 Ffx12CameraNear 式静默失效）。
+// 本机 3840/1920 = 2.0 => 落 MaxPerf。
+// ★ 比较方向**全部**是左开右闭（如 ratio > 1.3f && ratio <= 1.5f）：改任一方向都会让
+//   边界上的分辨率落到相邻档，而这类差异在 4K 下看不出来、在 1080p 下会明显变糊。
+//   差分夹具（NgxParamMapTest 的 30 万例）唯一目的就是钉住这些边界。
+// ★ 本段原住在 NgxBackend.cpp（2026-12-01 搬到本层）：搬它的理由是那个文件不进任何
+//   测试 target，判据只能靠读代码；搬到本层后由 NgxParamMapTest 逐例钉住。
+//   搬移前它在后端只有 **1 个**调用点（resolve_create_quality 的兜底 lambda）。
+int quality_from_ratio(std::uint32_t render_w, std::uint32_t display_w)
+{
+    if (render_w == 0)
+        return static_cast<int>(PerfQuality::MaxPerformance);   // 防御除零
+
+    const float ratio = static_cast<float>(display_w) / static_cast<float>(render_w);
+    if (ratio > 2.0f && ratio <= 3.0f)
+        return static_cast<int>(PerfQuality::UltraPerformance);
+    if (ratio > 1.7f && ratio <= 2.0f)
+        return static_cast<int>(PerfQuality::MaxPerformance);      // <- 本机 2.0x
+    if (ratio > 1.5f && ratio <= 1.7f)
+        return static_cast<int>(PerfQuality::Balanced);
+    if (ratio > 1.3f && ratio <= 1.5f)
+        return static_cast<int>(PerfQuality::MaxQuality);
+    if (ratio > 1.0f && ratio <= 1.3f)
+        return static_cast<int>(PerfQuality::UltraQuality);
+    // 2026-11-13（ratio > 3.0 的档位归属）：原本落本函数末尾的 else ⇒ DLAA（不放大），
+    //   改为 UltraPerformance。
+    // 为什么：渲染精度 0.2（ratio 5.0）/ 0.3（ratio 3.33）的 render 尺寸低于所有档位的
+    //   optimal 区间 ⇒ 区间查询必然 no_interval ⇒ 落这条回退分支。这两个倍率对应的是
+    //   "极端降采样"，语义上属于最高档的 UltraPerformance，而 DLAA 是"不放大"的档位，
+    //   与 3.3x / 5x 的实际倍率不符。本改动的目的是让档位与倍率的语义一致，
+    //   **不是**改善画质。
+    // 实测：这两个精度声明 UltraPerformance 后 create_feature 均 ok=1；与改前声明 DLAA 相比，
+    //   画面观感差异很小，未做两者的 A/B 量化对比 ⇒ **画质优劣未验证**，不要据此宣称提升。
+    // ★ 一条被证伪的推断：曾认为「实际倍率超出档位名义能力时 NGX 会拒绝」（0.2 需 5x、
+    //   0.3 需 3.3x，而 UltraPerformance 名义 3x）。实测两者均 ok=1 ⇒ NGX 未拒绝。
+    //   证据只有这两个尺寸，不要据此断言 NGX 对所有尺寸都放宽。
+    if (ratio > 3.0f)
+        return static_cast<int>(PerfQuality::UltraPerformance);
+    // ratio <= 1.0（render >= display：原分辨率或超采样）必须留 DLAA —— 这是唯一
+    //   "不放大"的档位。若与上面合并成同一个 else，会把它错选成 UltraPerformance
+    //   （放大 3x），画面对不上。当前档位表最大 0.999（ratio 1.001 > 1.0）不触发，
+    //   属"碰巧安全"，不是结构安全 ⇒ 两个分支必须分开。
+    return static_cast<int>(PerfQuality::Dlaa);
+}
+
+// 2026-11-13（0.8~0.999 渲染精度超分失效）：UltraQuality 兜底成 MaxQuality。
+// 为什么：DLSS 的 UltraQuality 对应固定 ratio ≈ 1.30，而 quality_from_ratio 把整个
+//   1.0~1.3 区间都映射到它。实测这些精度（ratio = display_w / render_w）：
+//   0.9 ⇒ ratio 1.11 ⇒ CreateFeature 失败，rc=0xBAD00010
+//   = NVSDK_NGX_Result_FAIL_UnsupportedParameter（nvsdk_ngx_defs.h:169）
+//   —— NGX 认为「声明的档位」与「实际分辨率」不符。
+//   0.7 ⇒ ratio 1.43 落 MaxQuality，故不受影响，修复前后都正常。
+//   （0.8 ⇒ 1.25、0.999 ⇒ 1.0016 与本条同落 UltraQuality 分支，但**未单独实测**；
+//    当时它们的失败记录在另一份环境日志里，未随仓库分发。）
+// 依据：上游 OptiScaler 同样在 CreateFeature 前做这一转换
+//   （upscalers/dlss/DLSSFeature.cpp:254-259，PerfQualityValue == UltraQuality 无条件改 MaxQuality）。
+// ★ 调用点（搬移前住在 NgxBackend.cpp，共 **2 处**，都在 resolve_create_quality 内）：
+//   出口③，以及出口①② 共用的兜底 lambda（它的返回值经 create_feature 写入 PerfQualityValue）。
+//   搬到本层后由 decide_create_quality 的出口①② 与 rewrite_interval_pick 共用同一份实现。
+//   ★ 注意（P1-2 之后）：出口③ 的**终值**可能不经本函数改写 —— 目标档 MaxQuality 自己的
+//   区间不包含当前 render 尺寸时，rewrite_interval_pick 会放弃改写、保留 picked（可能是
+//   UltraQuality）。也就是说 CreateFeature 路径上 UltraQuality **仍可能**到达 NGX，这是
+//   有意行为（判据见 rewrite_interval_pick 上方）。quality_from_ratio 自己的六档表未改。
+//   「MaxQuality 能接受 1.0~1.5 之间的任意 ratio」是**推断**（由 quality_from_ratio 相邻两条
+//   区间 1.0~1.3 与 1.3~1.5 合并得出、并经 0.9 实机验证），不是逐档实测。
+//   取舍：宁可保守选低一档，也不要 CreateFeature 失败导致整场上采样失效。
+// ★ 本函数必须被所有「决定写进 PerfQualityValue 的档位」的路径共用，否则期望值与实际写入值
+//   不同源 ⇒ set_mismatch 误报。
+// ★ 本函数**不做区间校验**：P1-2 的校验在 rewrite_interval_pick 里。保持「只看档位」的
+//   单一职责，任何区间知识都不进来。
+int perf_quality_for_create(int quality)
+{
+    const auto pq = static_cast<PerfQuality>(quality);
+    if (pq == PerfQuality::UltraQuality)
+        return static_cast<int>(PerfQuality::MaxQuality);
+    return quality;
+}
+
+QualityRewrite rewrite_interval_pick(int picked, const RangeQuery *ranges, int count,
+                                     std::uint32_t render_w, std::uint32_t render_h)
+{
+    QualityRewrite out {};
+    out.index = perf_quality_for_create(picked);
+    if (out.index == picked)
+    {
+        out.rewrite = "none";   // 未经改写 => 没有「改写被否证」这回事
+        return out;
+    }
+    out.rewrite = "max_quality";
+
+    const int target = static_cast<int>(PerfQuality::MaxQuality);
+    if (ranges == nullptr || target < 0 || target >= count)
+        return out;
+    if (!ranges[target].ok)
+        return out;             // 不知道 => 不猜，维持基线行为
+
+    if (!render_range_contains(ranges[target].range, render_w, render_h))
+    {
+        out.index   = picked;    // 目标档被它自己的区间**正向否证** => 放弃改写
+        out.rewrite = "skipped_target_out_of_range";
+    }
+    return out;
+}
+
+QualityDecision decide_create_quality(const RangeQuery *ranges, int count, int ranges_ok,
+                                      std::uint32_t render_w, std::uint32_t render_h,
+                                      std::uint32_t display_w)
+{
+    QualityDecision d {};
+
+    if (ranges_ok == 0)
+    {
+        // 出口①：区间查询不可用（含显示尺寸为 0、查询对象失败两种情形）。
+        // 不能瞎猜档位：回退比例表，至少保住改动前的可用性 —— 这是硬要求。
+        d.path = QualityPath::ratio_query_unavailable;
+        d.pq   = perf_quality_for_create(quality_from_ratio(render_w, display_w));
+        return d;
+    }
+
+    const QualityPick pick = pick_quality_from_ranges(ranges, count, render_w, render_h);
+    if (!pick.matched)
+    {
+        // 出口②：六档区间都不包含当前 render 尺寸。同样不猜，回退比例表。
+        d.path = QualityPath::ratio_no_interval;
+        d.pq   = perf_quality_for_create(quality_from_ratio(render_w, display_w));
+        return d;
+    }
+
+    // 出口③：命中。picked 是区间查询的原始结论，pq 是过完兜底改写（含 P1-2 校验）后的终值。
+    const QualityRewrite rw = rewrite_interval_pick(pick.index, ranges, count, render_w, render_h);
+    d.path    = QualityPath::interval;
+    d.picked  = pick.index;
+    d.tol_w   = pick.tol_w;
+    d.tol_h   = pick.tol_h;
+    d.pq      = rw.index;
+    d.rewrite = rw.rewrite;
+    return d;
+}
+
 } // namespace ngx_param_map

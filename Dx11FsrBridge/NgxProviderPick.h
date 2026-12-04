@@ -144,4 +144,18 @@ bool is_failure(Decision decision);
 // 该决策是否属于「软失败」（历史行为：不置 g_release_all，因为外部实现可能还没加载完）。
 bool is_soft_failure(Decision decision);
 
+// ---- 第 9 步的等待：只有"真 NGX 在回答"才付 E1 那 500 ms ----
+// 判据为什么是 proxy 而不是"命中来自哪条发现路径"：注册表命中只说明这条路找到了模块，
+//   **不表示谁在回答** —— 本机实测日志里就有 `provider=nvidia_registry` 而
+//   `entry=...\OptiScaler\OptiScaler.dll` 的构型。proxy 由**实际被绑定的入口模块**派生
+//   （0 = 真 NGX / 1 = 代理 / -1 = 取不到），与第 5c 步拒绝闸门用的是同一个量
+//   —— 两处共用同一个派生值，不各自再推一遍（派生只在 ③ 归因一处）。
+// 为什么 -1 / 1 都返回 0：-1 是"不知道"，当它是"真 NGX"等于凭空加 500 ms。⚠️ "代理不付"是
+//   **取舍**不是推导（0 正向样本）：付错只多一次可见卡顿；该付的没付时，rc 不在白名单就会置
+//   **不可逆**的 `g_release_all`（本进程本局永久退回原生）⇒ 该判断必须由真机实测放行。
+// 返回 int 而不是 DWORD：本层不包含平台类型（见文件头）；调用方自己转 DWORD 再交给 Sleep。
+inline constexpr int kSettleWaitMs = 500;
+
+int settle_wait_ms(int proxy);
+
 } // namespace ngx_provider_pick

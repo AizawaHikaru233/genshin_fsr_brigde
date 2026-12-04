@@ -32,9 +32,10 @@
 //   ③ 帧计数 g_ngx_frame_count + 三个日志闸门（§3.10.1 的 ngx_in / ngx_out / ngx_core eval）
 //   ④ §4.2 第 18/19/20 行的诊断抽检（全部包在 DX11FSRBRIDGE_ENABLE_DIAGNOSTICS 内）
 //
-// 【T-3 阶段状态】新增五个匿名命名空间内的函数（定义顺序即依赖顺序）：
-//   set_tex（§3.9.6）/ build_create_flags（§3.8.2）/ quality_from_ratio（§3.8.3）/
+// 【T-3 阶段状态】新增四个匿名命名空间内的函数（定义顺序即依赖顺序）：
+//   set_tex（§3.9.6）/ build_create_flags（§3.8.2）/
 //   apply_render_preset（§3.8.3）/ create_feature（§3.8.1，含授权的偏离 1 / 2 / 3）。
+//   quality_from_ratio 已搬到 ngx_param_map 的 h) 段（2026-12-01）。
 //   本阶段仍不出图：dispatch() 里的 TODO(T-5) 一字未动。
 
 // ---- ① 标准库 ----
@@ -47,6 +48,7 @@
 #include <limits>         // std::numeric_limits<float>::quiet_NaN()（cb_uploaded_* 初值）
 #include <mutex>          // std::once_flag / std::call_once（ngx_vt_guard armed 行只打一次，T3a）
 #include <string>         // std::wstring / std::string（flags_to_string / warn_to_string）
+#include <type_traits>
 #include <unordered_map>  // 仅日志/诊断辅助；实例本身是全局单例（v8）
 #include <utility>        // std::move
 #include <vector>         // g_feature_dirs / g_feature_dir_ptrs
@@ -68,6 +70,12 @@
 //   ensure_init 第 5c 步只调这里的 decide() / refusal_reason()，**不做任何位比较** ——
 //   判据常量单一来源（AGENTS.md §五.2）；该头内没有 D3D / NGX / 全局，本 TU 引入它不增加任何依赖。
 #include "NgxFeatureGate.h"
+// 2026-12-03（深度输入 SRV 格式映射）：纹理格式 → 视图格式的纯映射层（零设备依赖，只 include
+//   <cstddef> / <dxgiformat.h>），由 NgxDepthSrvFmtTest 逐格式钉住。为什么不放进 NgxParamMap.h：
+//   那个头明文规定自己不 include dxgi.h（它要能在裁剪了 D3D 头的检出下编译），把 DXGI_FORMAT
+//   拉进去会破坏那条硬约束。
+#include "NgxDepthSrvFmt.h"
+#include "NgxDiagCopyGpu.h"   // 2026-12-04（6-3a）：GPU 拷贝计时段已外移到 NgxDiagCopyGpu.cpp（release 不声明符号）
 // ★ 2026-11-24（T3b）：NGX 参数袋 SEH 守卫的粘滞位（ngxguard::ngx_guard_tripped()）。
 //   should_release_all() 的第二个输入来自这里；守卫本身（9 个包装 + 3 个计数）全在该 header 内，
 //   本 TU 只用它的三个只读访问器。为什么日志不放进那个 header：它必须是 POD-only（C2712），
@@ -78,6 +86,7 @@
 // 由 NgxParamMapTest.cpp 做离线位级回归（NGX=OFF 也能构建）。
 #include "NgxParamMap.h"
 #include "NgxProviderPick.h"   // 实现来源选择（纯函数，零平台依赖；PR A / A2）
+#include "NgxDecisions.h"   // 纯决策层：HDR 两态判定 + CreateFlags 输入位图（A-1 / A-3）
 // ★ 2026-11-13（独立审查第 1 条）：白名单 rc 失败时必须回报"累积 pass 未被替换"，
 //   否则 FSR2 族预处理 pass 会继续被跳过、而这一路没有桥输出 ⇒ 冻帧到 500ms 过期。
 //   为什么**可以**从这里直接调（跨模块耦合的评估结论）：
@@ -131,6 +140,59 @@ static_assert(ngx_param_map::kFlagMvJittered == NVSDK_NGX_DLSS_Feature_Flags_MVJ
               "NgxParamMap::kFlagMvJittered 与 NGX 头不一致");
 static_assert(ngx_param_map::kFlagDepthInverted == NVSDK_NGX_DLSS_Feature_Flags_DepthInverted,
               "NgxParamMap::kFlagDepthInverted 与 NGX 头不一致");
+
+// ===========================================================================
+// 2026-12-02：NVSDK_NGX_Parameter::Set 的 8 个重载 —— 编译期绑定
+//
+// 为什么还需要这一组：typed setter 表把「名字 → kind」钉死，但 kind 最终要落到
+//   params.h:55-62 的真实虚表重载上。下面 8 个别名 + 8 条 is_same 检查 + 8 条
+//   static_cast 检查，保证「别名拼错 / 重载被改签名 / 厂商头少一个重载」都会在编译期报错，
+//   而不是等到运行期把值写进错误的槽。
+//   本块不引用 ngxguard::set_（避免被 T-1 的窄口径扫描当成调用点）。
+// ===========================================================================
+
+using NgxSetULL = void (NVSDK_NGX_Parameter::*)(const char *, unsigned long long);
+using NgxSetFloat = void (NVSDK_NGX_Parameter::*)(const char *, float);
+using NgxSetDouble = void (NVSDK_NGX_Parameter::*)(const char *, double);
+using NgxSetU32 = void (NVSDK_NGX_Parameter::*)(const char *, unsigned int);
+using NgxSetI32 = void (NVSDK_NGX_Parameter::*)(const char *, int);
+using NgxSetD3D11 = void (NVSDK_NGX_Parameter::*)(const char *, ID3D11Resource *);
+using NgxSetD3D12 = void (NVSDK_NGX_Parameter::*)(const char *, ID3D12Resource *);
+using NgxSetVoidPtr = void (NVSDK_NGX_Parameter::*)(const char *, void *);
+
+static_assert(std::is_same_v<NgxSetULL, void (NVSDK_NGX_Parameter::*)(const char *, unsigned long long)>,
+              "NgxSetULL 必须是 Set(const char*, unsigned long long)");
+static_assert(std::is_same_v<NgxSetFloat, void (NVSDK_NGX_Parameter::*)(const char *, float)>,
+              "NgxSetFloat 必须是 Set(const char*, float)");
+static_assert(std::is_same_v<NgxSetDouble, void (NVSDK_NGX_Parameter::*)(const char *, double)>,
+              "NgxSetDouble 必须是 Set(const char*, double)");
+static_assert(std::is_same_v<NgxSetU32, void (NVSDK_NGX_Parameter::*)(const char *, unsigned int)>,
+              "NgxSetU32 必须是 Set(const char*, unsigned int)");
+static_assert(std::is_same_v<NgxSetI32, void (NVSDK_NGX_Parameter::*)(const char *, int)>,
+              "NgxSetI32 必须是 Set(const char*, int)");
+static_assert(std::is_same_v<NgxSetD3D11, void (NVSDK_NGX_Parameter::*)(const char *, ID3D11Resource *)>,
+              "NgxSetD3D11 必须是 Set(const char*, ID3D11Resource*)");
+static_assert(std::is_same_v<NgxSetD3D12, void (NVSDK_NGX_Parameter::*)(const char *, ID3D12Resource *)>,
+              "NgxSetD3D12 必须是 Set(const char*, ID3D12Resource*)");
+static_assert(std::is_same_v<NgxSetVoidPtr, void (NVSDK_NGX_Parameter::*)(const char *, void *)>,
+              "NgxSetVoidPtr 必须是 Set(const char*, void*)");
+
+static_assert(static_cast<NgxSetULL>(&NVSDK_NGX_Parameter::Set) != nullptr,
+              "params.h:55 的 Set(const char*, unsigned long long) 不存在或被改了参数类型");
+static_assert(static_cast<NgxSetFloat>(&NVSDK_NGX_Parameter::Set) != nullptr,
+              "params.h:56 的 Set(const char*, float) 不存在或被改了参数类型");
+static_assert(static_cast<NgxSetDouble>(&NVSDK_NGX_Parameter::Set) != nullptr,
+              "params.h:57 的 Set(const char*, double) 不存在或被改了参数类型");
+static_assert(static_cast<NgxSetU32>(&NVSDK_NGX_Parameter::Set) != nullptr,
+              "params.h:58 的 Set(const char*, unsigned int) 不存在或被改了参数类型");
+static_assert(static_cast<NgxSetI32>(&NVSDK_NGX_Parameter::Set) != nullptr,
+              "params.h:59 的 Set(const char*, int) 不存在或被改了参数类型");
+static_assert(static_cast<NgxSetD3D11>(&NVSDK_NGX_Parameter::Set) != nullptr,
+              "params.h:60 的 Set(const char*, ID3D11Resource*) 不存在或被改了参数类型");
+static_assert(static_cast<NgxSetD3D12>(&NVSDK_NGX_Parameter::Set) != nullptr,
+              "params.h:61 的 Set(const char*, ID3D12Resource*) 不存在或被改了参数类型");
+static_assert(static_cast<NgxSetVoidPtr>(&NVSDK_NGX_Parameter::Set) != nullptr,
+              "params.h:62 的 Set(const char*, void*) 不存在或被改了参数类型");
 
 namespace ngx {
 
@@ -245,7 +307,9 @@ using CreateFeatureInputKey = ngx_param_map::CreateFeatureInputKey;
 //   ★ 是否保留 2000 的结论：**保留**。理由与方向无关 —— 只要 CreateFeature 失败
 //     会阻塞，就需要一个频率上限；而"频率上限"正是本常量唯一的职责。
 //     （审查也问了"是否该保留"：保留，但理由换成上面这条真实理由。）
-static constexpr std::uint64_t kFeatureCreateRetryMinMs = 2000;
+// ★ 2026-11-30（阶段 2b A-4）：本常量已搬进纯决策层（ngx_decide::kFeatureCreateRetryMinMs，
+//   NgxDecisions.h），全仓库只有那一份定义；减法与比较也只在 ngx_decide::should_retry_create
+//   里做。上面「为什么是 2000」的整段理由随值一起有效，不再在本文件保留副本。
 
 // key 相等判据：**直接调用纯函数层**，本文件不再自己抄一份比较、也不加同名的中转包装。
 //
@@ -277,7 +341,7 @@ struct NgxInstance
 
     // ---- 自建资源池（5 张纹理，全部 MiscFlags=0，见 §3.12.4）----
     // ★ T-2 只声明字段、**不创建任何资源**（资源池是 T-4 的交付物）。
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> color;     // render 尺寸，绑定 SRV（两条 CS 的 t0 来源）
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> color;     // render 尺寸，无 CS 绑定点；唯一消费者是 NGX 的 Color 参数
     Microsoft::WRL::ComPtr<ID3D11Texture2D> depth;     // render 尺寸，绑定 UAV（深度 CS 的输出）
     Microsoft::WRL::ComPtr<ID3D11Texture2D> motion;    // render 尺寸，绑定 UAV（motion CS 的 u0）
     Microsoft::WRL::ComPtr<ID3D11Texture2D> reactive;  // render 尺寸 R8_UNORM，绑定 UAV（motion CS 的 u1）
@@ -285,7 +349,6 @@ struct NgxInstance
                                                        // 且**保持 TYPELESS**（= output_fmt），否则 CopyResource 会失败
 
     // ---- 池内视图（仅供我们自己的 CS 绑定；**不进 NGX 参数**，见 §3.9.6 的 set_tex 强制）----
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>  color_srv;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> depth_uav;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> motion_uav;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> reactive_uav;
@@ -325,7 +388,6 @@ struct NgxInstance
 
     // ---- NGX feature ----
     NVSDK_NGX_Handle *feature = nullptr;   // CreateFeature 的句柄；**实例切换销毁前必须 ReleaseFeature**（v8：无驱逐）
-    int  feature_preset       = 0;         // **仅日志与 Q18 对账用，不在重建判据内**（ini 无热重载 ⇒ 运行期不变）
     // ★ v7 改（S-81）：**同一对象生命周期内永不清除**。尺寸/格式变化只释放资源、不重试 CreateFeature。
     //   只有设备更换/丢失触发 shutdown_all() 时随实例表整体销毁 —— 那是"对象没了"，不是"清锁重试"。
     //   ⚠️ 上面这条 S-81 结论**已被部分推翻**（2026-11-13，见下方"为什么放宽"），原文保留不删。
@@ -391,9 +453,6 @@ struct NgxInstance
     bool          first            = true; // 初值 true；尺寸变化置 true；成功 EvaluateFeature 后置 false（F-32）
     std::uint32_t eval_fail_streak = 0;    // 连续 EvaluateFeature 失败次数；达 3 置 g_release_all（D9 条件 3）
     std::uint64_t eval_fail_total  = 0;    // 累计失败次数（**只用于日志**，不参与任何判定）
-    std::uint32_t pool_rebuilds    = 0;    // 本实例建池次数（**只用于日志**）
-    std::uint32_t lru_evict        = 0;    // **v8 起恒为 0**（单实例无驱逐）；保留字段仅为日志格式兼容
-    std::uint64_t last_used_tick   = 0;    // 最后使用时刻（GetTickCount64）；v8 起不用于 LRU，仅日志
 
     // ---- NgxZeroCopy 的**决策缓存**（每帧 dispatch 写一次，四个使用点只读）----
     // ★ 为什么放在实例里而不是 dispatch 的局部量：create_feature 的签名由 SDS 3.8.1 写死
@@ -420,6 +479,10 @@ struct NgxInstance
 
 // ---- 进程级状态位 ----
 std::atomic<bool> g_release_all { false };   // D9 全局放手；0→1 后不可逆，只读于两道 gate
+// 放手后已归还过一次（见 dispatch 第 2b 步）。普通 bool，不是 atomic：只在
+//   ffx12::dispatch() 持 g_mutex 的调用栈内读写；同段 g_inited / g_available 与 shader 段的
+//   g_shader_object_failed 都是普通 bool，原则见 g_passthrough / g_ngx_frame_count 旁的注释。
+bool g_let_go_released = false;
 bool g_inited    = false;   // ensure_init 成功过（**失败路径不置位**，见 §3.4.2 与 B-9 的更正）
 bool g_available = false;   // SuperSampling 可用
 
@@ -427,9 +490,9 @@ bool g_available = false;   // SuperSampling 可用
 // 为什么要把 ensure_init 里的局部量搬到这里：ProviderHit（§3.4.3A）在 ensure_init 里是
 //   **栈上局部量**，原先唯一消费点是紧随其后的一行 "provider resolved=" 日志；而"这局到底
 //   谁在超分"现在还要写进 "ngx_core init ok=1" 行（provider= 字段），出了作用域就取不到了。
-//   放在 g_inited / g_available 旁边（同为进程级事实），与 active() / available() 那组查询
+//   放在 g_inited / g_available 旁边（同为进程级事实），与 active() 那组查询
 //   同级，不另起一段、也不在别处再造第二份口径（AGENTS.md §五.2）。
-// ★ 只存 kind，不存 ProviderHit 的 module / path：module 句柄按 §6-13 惯例不持有，
+// ★ 只存 kind，不存 module / path：module 句柄按 §6-13 惯例不持有，
 //   而 hit.path 已经打在紧邻的 "provider resolved=… module=…" 行上；再存一份**没有读取点**的
 //   副本只会变成死状态（本仓库对"加了字段却没人读"的历史事故有明确记录）。
 // ★ 形态纪律不变：它**不是** atomic —— 写方（ensure_init）与读方（日志）都在
@@ -468,6 +531,18 @@ enum NgxProviderMode : int {
     kProviderNvidia   = 1,   // 只走真 NGX（注册表），失败即确定性失败（= v1 行为）
     kProviderExternal = 2,   // 只走外部实现（OptiScaler 之类）
 };
+
+// 2026-12-04：三态值与纯决策层的 Mode 之间没有任何语言层绑定 —— 原本只靠两侧注释写「同值」。
+//   任一侧改值（或插入/重排一项）时编译期无提示，而 clamp_mode() 的 default 分支会把未识别的整数
+//   折回 Auto ⇒「只走外部实现」静默变成「先注册表后外部」，日志里 mode= 打出来的正是 Auto。
+//   写法照同族既有先例（本文件下方把 ngx_gate 常量与 SDK 枚举绑死的那几条编译期断言）。
+static_assert(kProviderAuto == static_cast<int>(ngx_provider_pick::Mode::Auto),
+              "provider mode drift: kProviderAuto");
+static_assert(kProviderNvidia == static_cast<int>(ngx_provider_pick::Mode::Nvidia),
+              "provider mode drift: kProviderNvidia");
+static_assert(kProviderExternal == static_cast<int>(ngx_provider_pick::Mode::External),
+              "provider mode drift: kProviderExternal");
+
 int g_provider_mode = kProviderAuto;
 
 // ---- 入口（10 个函数指针，§3.4.3 / §3.4.6）----
@@ -537,23 +612,13 @@ std::atomic<unsigned>     g_swapchain_hdr_state { 0 };   // SetColorSpace1 探�
 //   同样跨线程（install_swapchain_hooks 写、dispatch 读）⇒ 同款 atomic。
 std::atomic<unsigned>     g_swapchain_format { 0 };          // 0 = 未知（DXGI_FORMAT_UNKNOWN）
 
-// T-10：Windows 显示配置 API 探测结果（0=未探测 1=SDR 2=HDR）。
-// ★ 独立于 g_swapchain_hdr_state：那是游戏主动声明的意图，这是系统级真实状态，两者互为校验。
-std::atomic<unsigned>     g_displayconfig_hdr_state { 0 };
-
-// ★ T-11：①②③ 三级探测的**预计算结果**（0=未定 1=SDR 2=HDR）。
-//   设计原则：探测源都是**事件驱动**的（hook / ensure_init），不是每帧变化的，
-//   所以不该在每帧路径上重复读+重复判断。写入方在状态变化后立即调
-//   refresh_hdr_probe_cache() 刷新本缓存，每帧只做一次 atomic load。
-//   ★ 只有缓存为 0（①②③ 都没探测到）时，才回落到 ④ 的「按输入纹理格式猜」。
-std::atomic<unsigned>     g_hdr_probe_cache { 0 };
-
 // ★ m4：g_hdr_mode **故意保持普通 int**：它只由 load_config() 在 blog::init() 之前写入，
 //   之后运行期只读，配置无热重载（桥侧已核实：load_config 只在模块初始化时调一次，
 //   改 ini 需重启游戏才生效；OptiScaler 亦然，但那一半不在本仓库内，未就地核实）
 //   ⇒ 不存在跨线程写，加 atomic 是纯开销。
 //   g_hdr 同理（且它已退化为「本次决策的回写镜像」，见 resolve_is_hdr 的注释）。
-int                       g_hdr_mode      = 0;         // 0=auto 1=force-on 2=force-off
+int                       g_hdr_mode      = 0;         // 0 = 强制 SDR，1 = 强制 HDR（NgxHdr 合法域 {0,1}）
+std::wstring              g_hdr_raw;                    // NgxHdr 原始串（非法值取证用；空 = 未提供）
 int                       g_render_preset = 0;          // P-11：默认 0 = 不设 preset，跟随 NGX 自身规则
 bool                      g_dt_enabled    = true;
 bool                      g_use_reactive  = false;
@@ -642,14 +707,17 @@ enum NgxConfigWarn : unsigned {
     kWarnAppIdZero      = 1u << 0,   // NgxApplicationId=0 → 强制 1337
     kWarnPresetInvalid  = 1u << 1,   // NgxRenderPreset 越界 → 回退 0
     // 2026-11-10（B154）：NgxProvider 不是 auto/nvidia/external ⇒ 回退 auto。
-    // ★ 与 NgxHdr 的处理不同：Hdr 的越界静默归 auto 就够（auto 本来就是它的默认语义），
-    //   而 provider 拼错（ngx / NVIDIA / 外部 / 空值）会让人以为"已经切到外部实现"，
+    //   拼错（ngx / NVIDIA / 外部 / 空值）会让人以为"已经切到外部实现"，
     //   所以必须留下一条位名，随配置快照一起打出来。
     kWarnProviderInvalid = 1u << 2,  // NgxProvider 非法值 → 回退 auto
     // 2026-11-17（NgxDepthScale 非法值静默回退）：必须留一条位名，理由与 provider 那条同理 ——
     //   1.0 恰好也是"压根没写这个键"的默认值，非法值回退 1.0 之后，用户看到的行为与
     //   "旋钮没生效"完全一样，没有位名就分不出「输入被拒」与「输入正常且等于默认」。
     kWarnDepthScaleInvalid = 1u << 3,  // NgxDepthScale 非法值 → 回退 1.0
+    // 2026-12-01（NgxHdr 两态化）：auto / 空 / 无法识别 ⇒ 回退 0（强制 SDR）并留位名。
+    //   理由同 provider / depth_scale：不回退成"自动"，也不静默 —— 否则用户看到的
+    //   行为与"显式写 0"完全一样，分不出"输入被拒"与"输入正常"。
+    kWarnHdrModeInvalid = 1u << 4,  // NgxHdr 非法值 → 回退 0
 };
 unsigned g_config_warn = 0;
 
@@ -689,8 +757,8 @@ void log_ngx_error(const wchar_t *fmt, ...);                  // 恒以 Level::E
 //   共享同一个计数器，后出现的那个 tag 的**首现会被吞掉**。当时发现不了的原因：哈希值无法从
 //   tag 名一眼看出（撞槽只能靠事后核对发现），而那条断言核对的是常量表、不是实际传入的 tag。
 //   ★ 只把槽位换成模板参数仍不够：断言若只做到"传进来的值在常量表里"，**另起一个取同值的常量、
-//     不登记进表**照样编译通过（slot_is_registered(3) 会因为 3 已被 ColorSrvFail 占用而返回
-//     true），两个调用点于是静默共用 count<3>，新调用点的首现被吞。
+//     不登记进表**照样编译通过（slot_is_registered(17) 会因为 17 已被 InstReuse 占用而返回
+//     true），两个调用点于是静默共用 count<17>，新调用点的首现被吞。
 //     g++ 与 MSVC 双编译器实测复现过这条路径：新调用点首现打印次数 = 0。
 //   ⇒ 现在的做法：**enum 与常量表由同一份 LOG_SLOT_LIST 展开**（见下方命名空间）。
 //     ★ 能保证的只有「**经 LOG_SLOT_LIST 新增**的枚举子与表项同时产生、逐项对应」——
@@ -722,9 +790,12 @@ namespace log_throttle_slot
 //   命中，后续调用全部短路），故同样必须走闸门 —— 否则粘滞置位后一次 dispatch 就能刷
 //   十几条。★ 短路（gr.skipped）**不走本槽、也不打任何行**：粘滞后每 dispatch 十几条
 //   短路，打出来就是日志风暴（AGENTS.md §五.6 防风暴纪律）。
+// 2026-12-04（37a：静默失败补日志）：下面四个槽都是**每帧可能进入**的失败路径 ——
+//   feature 重试闸门（锁存期内每帧走到）/ motion 输入缺失 / motion 建 SRV 失败 / 深度输入缺失。
+//   按 AGENTS.md §五.6「诊断日志必须有计数闸门」全部走本闸门；motion 的两条是两个独立调用点
+//   ⇒ 各占一个槽（按调用点独立限频，否则一条的首现会被另一条吞掉）。
 #define LOG_SLOT_LIST(X) \
     X(PoolTexFail,       14) \
-    X(ColorSrvFail,       3) \
     X(UavFail,           20) \
     X(CbFail,             5) \
     X(SampleStagingFail, 26) \
@@ -732,7 +803,13 @@ namespace log_throttle_slot
     X(InstReuse,         17) \
     X(InstReuseSkip,     18) \
     X(EvalCrash,         21) \
-    X(VtGuardTrip,       22)
+    X(VtGuardTrip,       22) \
+    X(DepthSrvFmtUnmapped, 6) \
+    X(DepthSrvFail,       7) \
+    X(FeatureRetryGate,  8) \
+    X(MotionSrvNull,     9) \
+    X(MotionSrvCreate,   10) \
+    X(DepthNull,         11)
 
 // ① 调用点可以传的**全部**槽位（模板参数的类型就是它）。
 #define LOG_SLOT_ENUM_ITEM(name, value) name = value,
@@ -750,7 +827,7 @@ constexpr unsigned kUsedSlotCount = sizeof(kUsedSlots) / sizeof(kUsedSlots[0]);
 
 // 表内两两互异。★ X-macro 只保证 enum 与表**逐项对应**，它管不住两个枚举子被显式赋成
 //   **同一个槽号** —— 那等于两个调用点共用同一个计数器、后出现者的首现被吞，必须编译期拦下。
-//   6 个元素 ⇒ 15 次比较，编译期零成本。
+//   两两比较次数 n(n-1)/2（随表项数自动变化），编译期零成本。
 constexpr bool slots_all_distinct()
 {
     for (unsigned i = 0; i < kUsedSlotCount; ++i)
@@ -772,99 +849,20 @@ void log_ngx_error_throttled(const wchar_t *fmt, ...);
 std::string flags_to_string(unsigned int flags);
 std::string warn_to_string(unsigned int bits);
 
-// T-10：用 Windows 显示配置 API 探测显示器真实 HDR 状态。
-// 返回 0=探测失败/未知，1=SDR，2=HDR（任一活动显示器开着 advanced color 即判 HDR）。
-// ★ 只在 ensure_init 调用一次（QueryDisplayConfig 有枚举开销，不能每帧调）。
-// ★ 失败不置 g_release_all：探测失败只是少一个信息源，不是致命错误。
-static unsigned probe_displayconfig_hdr()
-{
-    UINT32 path_count = 0, mode_count = 0;
-    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) != ERROR_SUCCESS)
-        return 0;
-    if (path_count == 0)
-        return 0;
-
-    std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
-    std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count > 0 ? mode_count : 1);
-
-    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(),
-                           &mode_count, modes.data(), nullptr) != ERROR_SUCCESS)
-        return 0;
-
-    bool any_hdr = false;
-    bool any_ok  = false;
-    for (UINT32 i = 0; i < path_count; ++i)
-    {
-        DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO info {};
-        info.header.type      = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
-        info.header.size      = sizeof(info);
-        info.header.adapterId = paths[i].targetInfo.adapterId;
-        info.header.id        = paths[i].targetInfo.id;
-
-        if (DisplayConfigGetDeviceInfo(&info.header) != ERROR_SUCCESS)
-            continue;
-
-        any_ok = true;
-        if (info.advancedColorEnabled)
-            any_hdr = true;
-    }
-
-    if (!any_ok) return 0;
-    return any_hdr ? 2u : 1u;
-}
-
-// T-11：重算 ①②③ 三级的合并结果并写入 g_hdr_probe_cache。
-// 由四个写入点调用（set_swapchain_hdr / set_swapchain_format /
-// ensure_init 的 DisplayConfig 探测 / set_hdr_mode）。
-// ★ 优先级与 resolve_is_hdr 一致：① > ② > ③；都为 0 时缓存置 0（交给 ④ 兜底）。
-static void refresh_hdr_probe_cache()
-{
-    const unsigned sw = g_swapchain_hdr_state.load(std::memory_order_relaxed);
-    if (sw != 0)
-    {
-        g_hdr_probe_cache.store(sw, std::memory_order_relaxed);
-        return;
-    }
-
-    const unsigned dc = g_displayconfig_hdr_state.load(std::memory_order_relaxed);
-    if (dc != 0)
-    {
-        g_hdr_probe_cache.store(dc, std::memory_order_relaxed);
-        return;
-    }
-
-    const unsigned fmt_raw = g_swapchain_format.load(std::memory_order_relaxed);
-    if (fmt_raw != 0)
-    {
-        const DXGI_FORMAT fmt = static_cast<DXGI_FORMAT>(fmt_raw);
-        const bool hdr = (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ||
-                          fmt == DXGI_FORMAT_R16G16B16A16_TYPELESS);
-        g_hdr_probe_cache.store(hdr ? 2u : 1u, std::memory_order_relaxed);
-        return;
-    }
-
-    g_hdr_probe_cache.store(0u, std::memory_order_relaxed);   // ①②③ 都未定 ⇒ ④ 兜底
-}
-
 // ---- T-8：IsHDR 决策（定义在 §3.8.2 开头的 build_create_flags 之前）----
 // ★ 必须在这里前置声明：§3.10.2 的配置快照第 3 行（log_config_snapshot，定义在 §3.9A.1 之后、
 //   §3.8 之前）就要用它来取"与 build_create_flags 同源的 HDR 决策"（M2 修复）。
 //   漏这一行 ⇒ C3861（DIAG 构型实测：NgxBackend.cpp(730) error C3861: "resolve_is_hdr"）。
 //   注意：函数体的定义位置**不变**（仍在 build_create_flags 之前），此处只补声明 ——
 //   不要为了消这个错把函数体搬到前面，那会打乱 §3.8 一节「定义顺序写死」的约定。
-//
-// ★ MINOR-1（T-8 第 3 轮收尾）：新增可选出参 sw_state_out（默认 nullptr）。
-//   用途只有一个：让调用方能拿到**决策所依据的那一次** g_swapchain_hdr_state load 的原始值，
-//   使「决策」与「日志里的 sw_known/sw_hdr」同源，杜绝两次 load 之间被写方翻转造成的自相矛盾日志。
-//   默认 nullptr ⇒ 既有调用点（log_config_snapshot / flags_input_bits）**不需要改**、行为不变。
-//   默认实参只写在**本条声明**上，定义处不得重复写（否则是重定义默认实参，编译错误）。
-static bool resolve_is_hdr(DXGI_FORMAT color_fmt, const char **src, unsigned *sw_state_out = nullptr);
+//   2026-12-01（NgxHdr 两态化）：签名收敛为只回填来源串；决策只读 g_hdr_mode。
+static bool resolve_is_hdr(const char **src);
 
 // ---- §3.10.3 的两级叠加第 1 级：NgxLogLevel 档位换算 ----
 // 两把尺子的刻度不同：NgxLogLevel 是 1=error / 2=info / 3=debug，而 blog::Level 是
 // Error=1 / Warn=2 / Info=3 / Debug=4 / Trace=5。**必须先换算再比较** —— 直接拿 blog::Level 的
-// 数值去比 g_log_level，会在 NgxLogLevel=2 时把 info 行（数值 3）误杀，而那正是 §7.4 规定
-// "级别 2 加 eval 成功行 / ngx_in / ngx_out 逐帧"的前提。
+// 数值去比 g_log_level，会在 NgxLogLevel=2 时把 info 行（数值 3）误杀 —— 2 档要放行的是
+// eval 成功行与 ngx_in 逐帧；ngx_out 逐帧属 debug 档（3 档才可见，见该行的调用点注释）。
 static int ngx_level_of(blog::Level lv)
 {
     switch (lv)
@@ -1008,7 +1006,6 @@ void log_ngx_error_throttled(const wchar_t *fmt, ...)
     va_end(args);   // ★ 同一 va_list 只能消费一次；再消费前必须重新 va_start，否则 CRT 以 0xC0000409 终止进程
 }
 
-
 // ============================================================================
 // 2026-11-24（T3a）：NGX 参数袋 SEH 守卫的**日志**（SDS §7 的三种行）
 // ============================================================================
@@ -1102,71 +1099,30 @@ void ngx_vt_guard_report_armed()
             ngx_vt_guard_report_state(gr);                    \
     } while (0)
 
-// §3.9A.1：输入是 9 个 bit 的 OR 结果；输出形如 IsHDR|MVLowRes|DepthInverted（无位时为 None）。
-// 位名与顺序写死（与 §3.8.2 的 bit 表同序），分隔符只有 '|'（§3.10.1 的"本表是唯一定义"）。
-// ★ 不列 DoSharpening(1<<5)：SR_DEPRECATED_SHARPENING 在 MSVC 下展开成 [[deprecated]]
-//   （nvsdk_ngx_defs.h:60 / :296），引用该枚举值即 C4996；且本设计恒不设该位。
-std::string flags_to_string(unsigned int flags)
+// 2026-12-04（阶段 6 / B-8）：两张位名表原本各抄一遍同样的拼装逻辑（只差表与零值字面量）。
+//   抽成一份实现：表驱动 + 未知位尾巴；零值由调用方给（flags 要 "None"、warn 要空串）。
+namespace
 {
-    struct BitName { unsigned int bit; const char *name; };
-    const BitName names[] = {
-        { NVSDK_NGX_DLSS_Feature_Flags_IsHDR,          "IsHDR" },
-        { NVSDK_NGX_DLSS_Feature_Flags_MVLowRes,       "MVLowRes" },
-        { NVSDK_NGX_DLSS_Feature_Flags_MVJittered,     "MVJittered" },
-        { NVSDK_NGX_DLSS_Feature_Flags_DepthInverted,  "DepthInverted" },
-        { NVSDK_NGX_DLSS_Feature_Flags_AutoExposure,   "AutoExposure" },
-        { NVSDK_NGX_DLSS_Feature_Flags_AlphaUpscaling, "AlphaUpscaling" },
-    };
-    if (flags == 0)
-        return std::string("None");
-    std::string out;
-    unsigned int known = 0;
-    for (const BitName &b : names)
-    {
-        known |= b.bit;
-        if ((flags & b.bit) == 0)
-            continue;
-        if (!out.empty())
-            out += "|";
-        out += b.name;
-    }
-    const unsigned int rest = flags & ~known;
-    if (rest != 0)
-    {
-        char tail[32] {};
-        std::snprintf(tail, sizeof(tail), "unknown(0x%X)", rest);
-        if (!out.empty())
-            out += "|";
-        out += tail;
-    }
-    return out;
-}
+struct BitName
+{
+    unsigned int bit;
+    const char *name;
+};
 
-// §3.13 末：配置位 → 位名。**四位**（appid_zero / preset_invalid / provider_invalid /
-// depth_scale_invalid；第三位 NgxProvider 非法值，第四位 2026-11-17 增的 NgxDepthScale 非法值）。
-// backend_invalid 不在此位图（它走 pending_warnings，因为 Native 回退后 ensure_init 不可达）。
-// bits == 0 返回空串（调用方只在 g_config_warn != 0 时调，见 §3.13.2 第 2 条）。
-std::string warn_to_string(unsigned int bits)
+std::string bits_to_string(unsigned int bits, const BitName *names, size_t count, const char *zero_text)
 {
-    struct BitName { unsigned int bit; const char *name; };
-    const BitName names[] = {
-        { kWarnAppIdZero,      "appid_zero" },
-        { kWarnPresetInvalid,  "preset_invalid" },
-        { kWarnProviderInvalid, "provider_invalid" },
-        { kWarnDepthScaleInvalid, "depth_scale_invalid" },
-    };
     if (bits == 0)
-        return std::string {};
+        return std::string(zero_text);
     std::string out;
     unsigned int known = 0;
-    for (const BitName &b : names)
+    for (size_t i = 0; i < count; ++i)
     {
-        known |= b.bit;
-        if ((bits & b.bit) == 0)
+        known |= names[i].bit;
+        if ((bits & names[i].bit) == 0)
             continue;
         if (!out.empty())
             out += "|";
-        out += b.name;
+        out += names[i].name;
     }
     const unsigned int rest = bits & ~known;
     if (rest != 0)
@@ -1178,6 +1134,40 @@ std::string warn_to_string(unsigned int bits)
         out += tail;
     }
     return out;
+}
+}   // namespace
+
+// §3.9A.1：输入是 9 个 bit 的 OR 结果；输出形如 IsHDR|MVLowRes|DepthInverted（无位时为 None）。
+// 位名与顺序写死（与 §3.8.2 的 bit 表同序），分隔符只有 '|'（§3.10.1 的"本表是唯一定义"）。
+// ★ 不列 DoSharpening(1<<5)：SR_DEPRECATED_SHARPENING 在 MSVC 下展开成 [[deprecated]]
+//   （nvsdk_ngx_defs.h:60 / :296），引用该枚举值即 C4996；且本设计恒不设该位。
+std::string flags_to_string(unsigned int flags)
+{
+    static const BitName kNames[] = {
+        { NVSDK_NGX_DLSS_Feature_Flags_IsHDR,          "IsHDR" },
+        { NVSDK_NGX_DLSS_Feature_Flags_MVLowRes,       "MVLowRes" },
+        { NVSDK_NGX_DLSS_Feature_Flags_MVJittered,     "MVJittered" },
+        { NVSDK_NGX_DLSS_Feature_Flags_DepthInverted,  "DepthInverted" },
+        { NVSDK_NGX_DLSS_Feature_Flags_AutoExposure,   "AutoExposure" },
+        { NVSDK_NGX_DLSS_Feature_Flags_AlphaUpscaling, "AlphaUpscaling" },
+    };
+    return bits_to_string(flags, kNames, sizeof(kNames) / sizeof(kNames[0]), "None");
+}
+
+// §3.13 末：配置位 → 位名。**五位**（appid_zero / preset_invalid / provider_invalid /
+// depth_scale_invalid / hdr_mode_invalid）。
+// backend_invalid 不在此位图（它走 pending_warnings，因为 Native 回退后 ensure_init 不可达）。
+// bits == 0 返回空串（调用方只在 g_config_warn != 0 时调，见 §3.13.2 第 2 条）。
+std::string warn_to_string(unsigned int bits)
+{
+    static const BitName kNames[] = {
+        { kWarnAppIdZero,      "appid_zero" },
+        { kWarnPresetInvalid,  "preset_invalid" },
+        { kWarnProviderInvalid, "provider_invalid" },
+        { kWarnDepthScaleInvalid, "depth_scale_invalid" },
+        { kWarnHdrModeInvalid, "hdr_mode_invalid" },
+    };
+    return bits_to_string(bits, kNames, sizeof(kNames) / sizeof(kNames[0]), "");
 }
 
 // 2026-11-10（B154）：provider 模式的**窄串**名字（给 %hs 用）。
@@ -1556,11 +1546,16 @@ static void log_config_snapshot()
     //   ⇒ 实测出现 hdr_flag=1 / src=ngx_hdr(1) / ffx12_hdr=0 这种自相矛盾的错误证据
     //   （ffx12_hdr=0 明明是 SDR，hdr_flag 却是 1）。这是“制造证据”，比不打印更糟。
     //
+    // ★★ 2026-12-01（NgxHdr 两态化）：src_kind 现在只有三个值 —— forced-on / forced-off /
+    //   invalid-fallback（后者的成因是解析层把 auto/空/无法识别映射成 0，见 set_hdr_mode）。
+    //   本行仍与 build_create_flags 同源（同一个 resolve_is_hdr）；color_fmt 仍打印，它
+    //   只是**当前输入纹理格式**的如实反映，不再参与 HDR 判定。
+    //   紧随其后的 hdr_mode 行给出「原始串 / 生效值 / 是否非法」，与位图 hdr_mode_invalid 互为佐证。
+    //
     // ★ 本函数由 ensure_init() 第 0 步调用，此时 g_inst.key_valid 仍为 false、
-    //   g_inst.color_fmt 仍是初值 DXGI_FORMAT_UNKNOWN(0) —— 这是**正常且应如实体现**的：
-    //   此时没有输入纹理，resolve_is_hdr 走 format 回退并把 src 置为 “unknown”
-    //   （而不是伪装成已知值）。真正的决策取证行是 build_create_flags 里的
-    //   ngx_hdr_decision（M1 修好后在默认 NgxLogLevel=1 下可见）。
+    //   g_inst.color_fmt 仍是初值 DXGI_FORMAT_UNKNOWN(0) —— 这是**正常且应如实体现**的。
+    //   真正的决策取证行是 build_create_flags 里的 ngx_hdr_decision
+    //   （M1 修好后在默认 NgxLogLevel=1 下可见）。
     //
     // ★ 字段名不得删改：§7.1-8 的 grep 判据依赖 hdr_flag= / src=ngx_hdr( / ffx12_hdr=。
     //   src_ngx_hdr(%d) 里的数字现在就是同一个 is_hdr（旧字段名的语义被修正为“实际决策”）。
@@ -1570,10 +1565,16 @@ static void log_config_snapshot()
         const DXGI_FORMAT snap_fmt = g_inst.key_valid ? g_inst.color_fmt
                                                       : DXGI_FORMAT_UNKNOWN;
         const char *snap_src = "?";
-        const bool snap_hdr = resolve_is_hdr(snap_fmt, &snap_src);
+        const bool snap_hdr = resolve_is_hdr(&snap_src);
         log_ngx_error(L"ngx_core hdr_flag=%d src=ngx_hdr(%d) ffx12_hdr=%d src_kind=%hs color_fmt=%d",
                       snap_hdr ? 1 : 0, snap_hdr ? 1 : 0, ffx12::hdr_input() ? 1 : 0,
                       snap_src, static_cast<int>(snap_fmt));
+        // 2026-12-01（NgxHdr 两态化）：非法值的三件证据一起打 —— 原始串（用户到底写了什么）、
+        //   生效值（实际用了什么）、invalid 位（输入是否被拒）。缺任一件，用户看到的行为与
+        //   「显式写 0」完全一样，分不出「输入被拒」与「输入正常」。
+        log_ngx_error(L"ngx_core hdr_mode raw=%s effective=%d invalid=%d",
+                      g_hdr_raw.empty() ? L"(none)" : g_hdr_raw.c_str(),
+                      g_hdr_mode, (g_config_warn & kWarnHdrModeInvalid) ? 1 : 0);
     }
 
     // 第 4 行：PathListInfo 的条目数与首项（%s 在 _vsnwprintf_s 里是**宽**串）。
@@ -1689,13 +1690,15 @@ static bool bind_entries_from(HMODULE module, std::string *missing)
     return true;
 }
 
-// ---- 命中的 provider（只用于日志与"要不要付 E1 的 500 ms"）----
+// ---- 命中的 provider（只用于日志：kind 与 path）----
+// ★ 2026-12-01：删掉原来的 `bool nvidia` 字段。它只表示"走的是注册表发现路径"，**不表示
+//   谁在回答**（见 ③ 归因段）；第 9 步的 500 ms 判据已改由 `proxy` 决定
+//   （`ngx_provider_pick::settle_wait_ms`）。留着它等于留一份会被误读成"真 NGX"的假状态：
+//   本文件已有一整段注释专门解释"为什么归因不能用它"。
 struct ProviderHit
 {
-    HMODULE module = nullptr;
     const wchar_t *kind = L"unknown";   // nvidia_registry / nvngx_load / loaded_module
     std::wstring path;                  // 诊断用（可为空）
-    bool nvidia = false;                // true = 真 NGX ⇒ 第 9 步要 Sleep(500)（E1）
 };
 
 // 注册表这条路的三个失败档位（v1 的三条 reason 原样对应）
@@ -1742,10 +1745,8 @@ static ProviderStage try_nvidia_registry(ProviderHit *hit, unsigned *rc)
     if (!bind_entries_from(module, nullptr))
         return ProviderStage::missing_entry;
 
-    hit->module = module;
     hit->kind   = L"nvidia_registry";
     hit->path   = nvngx_path;
-    hit->nvidia = true;
     return ProviderStage::ok;
 }
 
@@ -1779,7 +1780,6 @@ static bool scan_loaded_modules(ProviderHit *hit, unsigned *scanned)
             continue;
         if (!bind_entries_from(me.hModule, nullptr))
             continue;   // 只导出了部分入口 ⇒ 不是完整 provider，继续找
-        hit->module = me.hModule;
         hit->kind   = L"loaded_module";
         hit->path   = me.szExePath;
         found = true;
@@ -1803,7 +1803,6 @@ static bool try_external(ProviderHit *hit, std::wstring *detail)
     const unsigned load_err = (module == nullptr) ? static_cast<unsigned>(GetLastError()) : 0u;
     if (module != nullptr && bind_entries_from(module, nullptr))
     {
-        hit->module = module;
         hit->kind   = L"nvngx_load";
         hit->path   = L"_nvngx.dll";
         return true;
@@ -1822,13 +1821,13 @@ static bool try_external(ProviderHit *hit, std::wstring *detail)
     return false;
 }
 
-
 // ============================================================================
 // §3.4.2 每条失败路径的统一收尾
 //   ① 打 init ok=0 available=0 rc=0x%X reason=<why>（§3.10.1 的 ngx_core 形态）
 //   ② 置 g_release_all —— §4.2 矩阵里 ensure_init 的 8 条失败（第 1-8 行）全是**确定性**的
 //      （注册表/装载/入口/目录/目录创建/Init_Ext/取参数/可用性），重试不会好，让原生接手（§4.3）
-//   ③ 置 5 秒退避窗口（§3.4.1）——**不设 g_inited**
+//      ★ 退避窗口不再由本函数设置（2026-12-04）：g_release_all 置位后 should_release_all() 恒真，
+//        下一次 dispatch 在第 2b 步就早退，窗口永远读不到。**不设 g_inited** 的语义不变。
 // ★ 2026-11-10（B154）：只有 external provider 走**软失败** soft_fail_init()（不置 g_release_all、
 //   可重试 12 次）；其余失败路径的语义不变 —— 「provider 尚未就绪」（软）≠「provider 根本不存在」（硬）。
 // ============================================================================
@@ -1836,7 +1835,6 @@ static bool fail_init(const wchar_t *reason, unsigned rc)
 {
     log_ngx_error(L"ngx_core init ok=0 available=0 rc=0x%X reason=%s", rc, reason);
     g_release_all.store(true, std::memory_order_relaxed);
-    g_init_retry_after_us = qpc_us() + 5000000ull;   // 5000 ms，写死，不做 ini 键（§3.4.1）
     return false;
 }
 
@@ -2101,12 +2099,279 @@ __declspec(noinline) static bool guarded_destroy(NVSDK_NGX_Parameter *params, un
     }
 }
 
-static bool ensure_init(ID3D11Device *dev)
-{
-    // ---- 幂等契约（§3.4.1 第一行）----
-    if (g_inited)
-        return g_available;
+// ============================================================================
+// 2026-12-04（阶段 5a）：ensure_init 的 764 行拆成 6 个顶层函数 + 6 个叶子 helper。
+//   为什么拆：原函数 764 行 / 12 个 return，任何一个失败都只能靠日志行反推走到哪一步；
+//   拆分后每段一个名字、一个出口语义，冷启动 golden 日志可逐段对账（SDS_STAGE5A §2）。
+//   ★ 拆分**不改行为**：控制流、条件表达式、求值顺序、Sleep 参数、key 比对全部逐行照搬；
+//     各段之间的「是否继续」仍由 wrapper 里原文的同一个条件决定，不许拿返回值/obs 当跳过依据。
+//   定义顺序写死（SDS §2.0）：FeatureReqObservation → InitContext → 6 个叶子 helper → F1..F6 → wrapper。
+// ============================================================================
 
+// 第 5b 步的观测结果（13 个字段）。只做打包：字段类型 / 初值 / 写入条件 / 写入顺序与拆分前的
+//   13 行局部量声明逐字一致（原文 2332–2344）。
+// ★ 初值必须写成**默认成员初始化器**（NSDMI），**禁止**改成 `FeatureReqObservation obs {};` 这种
+//   聚合零初始化：那样会把 3 个 std::string 变空串、why 变 nullptr（%hs 打 (null)）、
+//   supported/proxy 变 0 ——「不可判定 / 不知道」两个语义会静默消失，日志与判据同时变形。
+// ★ raw_str 必须是**定长数组** char[16] {}：它的 sizeof 被下面两次 snprintf 使用，改类型即越界或语义变。
+// ★ why 只写不读：唯一读取点是 F3 末尾那条日志（%hs）。helper 不得据它跳过任何代码。
+struct FeatureReqObservation
+{
+    int         ok        = 0;
+    unsigned    rc        = 0;
+    unsigned    ex        = 0;
+    const char *why       = "adapter_unavailable";   // 窄串，日志用 %hs；初值即适配器失败分支的取值，其余分支都会覆盖它
+    int         supported = -1;          // -1 = ok==0 ⇒ 不可判定（**不是**"不支持"）
+    unsigned    raw       = 0;
+    char        raw_str[16] {};          // "n/a" 或 "0x%X" 的**字符串**形态（M2-1，见下方打印处）
+    std::string flags_str = "-";         // 逗号拼接（§5-g）；未知位按位或后只打一个 other=0x%X
+    unsigned    min_arch  = 0;
+    std::string min_os_str = "-";        // 有界拷贝 + 可打印性检查（§5-g 的 min_os 处理）
+    unsigned    min_os_len = 0;          // strnlen(源,255)：与显示长度分离 ⇒ 截断可辨（MINOR-5）
+    std::string pci_str   = "none";      // 取不到时打 none，**不打 0000:0000**（§5-b）
+    int         proxy     = -1;          // 1=非 _nvngx.dll、0=是、-1=取不到（§5-g / M2-3）
+};
+
+// 拆分后跨越多个顶层函数的**唯一**状态载体：wrapper 在栈上持有，各段只收引用。
+// ★ 为什么不用全局变量：原文这些量全是 ensure_init 的栈局部量，生命周期 = 一次调用；
+//   改成全局会让「每次重新初始化」变成「沿用上一轮的值」（失败重试 / 设备重建都会读到旧值）。
+// ★ 字段顺序无关语义（每个都有 NSDMI 或由 F1/F2/F5 显式赋值）；dev 由 wrapper 最先写入。
+struct InitContext
+{
+    ID3D11Device *dev = nullptr;             // wrapper 写入（原文的入参 dev）
+    ProviderHit hit;                         // F2 填充（原文是局部量，靠 ProviderHit 自己的 NSDMI）
+    NVSDK_NGX_FeatureCommonInfo fc {};       // F2 填充（第 4 步；F3 取 &ctx.fc，F5 传 &ctx.fc）
+    // ★ 只能是**指针**（2026-12-04 代码审核指出：值成员会把路径复制进 ctx，而 ctx 是栈局部量）：
+    //   绑的是它函数内的 **static**（1483，进程级生命周期；1479–1480 的注释就是这条不变式）。
+    //   改成值成员 = 把路径复制进 ctx，而 ctx 是 ensure_init 的栈局部量 ⇒ 交给 NGX 的 `c_str()`
+    //   在 ensure_init 返回之后悬垂（NGX 可能在 Init_Ext 之后继续使用该路径）。
+    const std::wstring *appdata = nullptr;   // F2 填入那个 static 的地址（第 5 步）；F3/F5 解引用
+    unsigned long long init_t0 = 0;          // F1 产出（首初始化计时起点），F6 读
+    unsigned sleep_ms = 0;                   // F5 产出（settle_wait_ms；0 = 不 Sleep），F6 读
+    FeatureReqObservation obs;               // F3 填充（靠上面的 NSDMI），F4/F5 读
+};
+
+// F1 的两个出口：Backoff = 5 秒退避窗口内，直接放弃；Proceed = 继续第 0 步之后的各步。
+// ★ 没有 AlreadyInited：`g_inited` 短路是 wrapper 的第一句（原文 2104–2105），F1 根本不会被调到。
+enum class PreludeResult { Backoff, Proceed };
+
+// ============================================================================
+// 6 个叶子 helper（SDS §2.4）：只把原文的**叶子赋值块**搬过来，不参与任何判定。
+//   ★ 判据（SDS V4④）：helper 的 return 只结束自己，F3 不得用它的返回值/obs.why 决定是否跳过后续段；
+//     因此入口判空 / adapter / requirements 的**控制流骨架仍留在 F3**，只有纯赋值叶子在这里。
+// ============================================================================
+
+// ②-b 的叶子：PCI id 从物理 adapter 取（原文 2380–2391）。控制流仍留在 F3 的 else 分支里。
+// ★ 实参用 adapter.Get()：原文对 ComPtr 写的是 `adapter->GetDesc`，传裸指针后的
+//   `adapter->GetDesc` 是同一次调用、同一个指针（不改语义）。
+static void observe_pci(FeatureReqObservation &obs, IDXGIAdapter *adapter)
+{
+    // pci= 的取值点就在这里：厂商实现自己也会去 GetDesc，日志里同一份事实
+    // 用同一来源（DXGI_ADAPTER_DESC），可与"用户报的显卡型号"直接对表。
+    DXGI_ADAPTER_DESC desc {};
+    if (SUCCEEDED(adapter->GetDesc(&desc)))
+    {
+        char tmp[32] {};
+        std::snprintf(tmp, sizeof(tmp), "%04X:%04X",
+                      static_cast<unsigned>(desc.VendorId),
+                      static_cast<unsigned>(desc.DeviceId));
+        obs.pci_str = tmp;
+    }
+    // GetDesc 失败 ⇒ pci 保持初值 none（**不写 0000:0000**：那是一个看起来像真值的假事实）
+}
+
+// ④ 成功支的标量叶子（原文 2424–2432）。
+// ★ 写入顺序不动：raw 必须**先**落 obs，supported 才是由它派生的。
+static void observe_success_scalars(FeatureReqObservation &obs, const NVSDK_NGX_FeatureRequirement &req)
+{
+    obs.ok  = 1;
+    obs.why = "ok";
+    obs.raw       = static_cast<unsigned>(req.FeatureSupported);
+    obs.min_arch  = static_cast<unsigned>(req.MinHWArchitecture);
+
+    // ---- supported：由 raw 派生（M3-1 的交叉一致性由这三行结构保证）----
+    //   0 = 支持 ⇒ 1；非 0 = 不支持 ⇒ 0。`ok==0` 那一支的 -1 在下方专门给，
+    //   **不能**在这里用一个"else -1"顺手带过 —— 那会把"没答上来"混进"支持/不支持"。
+    obs.supported = (obs.raw == 0) ? 1 : 0;
+}
+
+// ④a flags 拼接（原文 2434–2473，35 代码行）。控制流（raw==0 的早分叉）本来就是原文自带的。
+static void observe_flags(FeatureReqObservation &obs)
+{
+    // ---- flags：raw 是位域（NVSDK_NGX_Feature_Support_Result）----
+    //   Supported(0) / CheckNotPresent(1) / DriverVersionUnsupported(2) /
+    //   AdapterUnsupported(4) / OSVersionBelowMinimumSupported(8) / NotImplemented(16)。
+    //   已知位给名字，**全部未知位按位或后只打一个** other=0x%X（不逐位重复输出）。
+    //   ★ 驱动版本维度（raw==2）本批**不拒绝**，只为后人留样本（§16-M4-1）。
+    if (obs.raw == 0)
+    {
+        obs.flags_str = "-";
+    }
+    else
+    {
+        struct ReqBit { unsigned bit; const char *name; };
+        const ReqBit bits[] = {
+            { NVSDK_NGX_FeatureSupportResult_CheckNotPresent,                "check_not_present" },
+            { NVSDK_NGX_FeatureSupportResult_DriverVersionUnsupported,      "driver_ver" },
+            { NVSDK_NGX_FeatureSupportResult_AdapterUnsupported,            "adapter" },
+            { NVSDK_NGX_FeatureSupportResult_OSVersionBelowMinimumSupported,"os_below_min" },
+            { NVSDK_NGX_FeatureSupportResult_NotImplemented,                "not_impl" },
+        };
+        unsigned known = 0;
+        obs.flags_str.clear();
+        for (const ReqBit &b : bits)
+        {
+            known |= b.bit;
+            if ((obs.raw & b.bit) == 0)
+                continue;
+            if (!obs.flags_str.empty())
+                obs.flags_str += ",";
+            obs.flags_str += b.name;
+        }
+        const unsigned rest = obs.raw & ~known;
+        if (rest != 0)
+        {
+            char tail[32] {};
+            std::snprintf(tail, sizeof(tail), "other=0x%X", rest);
+            if (!obs.flags_str.empty())
+                obs.flags_str += ",";
+            obs.flags_str += tail;
+        }
+    }
+}
+
+// ④b min_os 派生（原文 2475–2543，39 代码行）。实参就是 req.MinOSVersion。
+// ★ 判定条件与界内证明见函数内原注释（审核 r1 MAJOR 的结论），本批只搬不改。
+static void observe_min_os(FeatureReqObservation &obs, const char *min_os_src)
+{
+    // ---- min_os：有界拷贝 + 可打印性检查（§5-g「min_os 处理」/ MINOR-4②、MINOR-5）----
+    //   MinOSVersion 是 `char[255]`，**不保证** NUL 结尾（失败/截断都见过）⇒
+    //     ① min_os_len 用 strnlen(源,255)：它报的是"源里的真实长度"，
+    //        与显示长度分离 ⇒ 被截断时可辨（MINOR-5：memchr 判不了截断）；
+    //     ② 拷贝到 char[65] 并**每一位**校验 0x20..0x7E：控制字符 / 非 ASCII 本来就等价于
+    //        "这串不是可读的版本号"，照抄进日志只会让现场多一行没法引用的乱码；
+    //     ③ 任一位不合法或 64 字节内没有 NUL ⇒ 改打 min_os=0x + 前 8 字节 hex，
+    //        既有界、又保留了"里面到底是什么"的线索。
+    //   ★ 空串 ⇒ `-`（M2-2）：已支持的 feature 很可能返回空 MinOSVersion，
+    //     打一个空字段会让日志形态断言误红。
+    obs.min_os_len = static_cast<unsigned>(strnlen(min_os_src, 255));
+    if (obs.min_os_len == 0)
+    {
+        obs.min_os_str = "-";
+    }
+    else
+    {
+        const unsigned n = (obs.min_os_len < 64) ? obs.min_os_len : 64;
+        bool printable = true;
+        for (unsigned i = 0; i < n; ++i)
+        {
+            const unsigned char c = static_cast<unsigned char>(min_os_src[i]);
+            if (c < 0x20 || c > 0x7E)
+            {
+                printable = false;
+                break;
+            }
+        }
+        // ★★ 2026-11-29（审核 r1 MAJOR）：判定条件只有 `min_os_len <= 64`，**不要**再
+        //   加 `|| req.MinOSVersion[n] == '\0'`（上一版正是这么写的，条件写反了）。
+        //   ① 语义：`min_os_len = strnlen(源,255)` 就是"首个 NUL 的下标"（255 = 255 字节内无 NUL）
+        //      ⇒ `min_os_len <= 64` **当且仅当** NUL 的下标 ≤ 64，也就是"连同终止符
+        //      正好放得进 char[65]、一个字节都不用丢"。
+        //      而 `min_os_len > 64` 恰恰是"会被截断"的那一侧 —— 上一版把它放进了
+        //      "当正常版本串拷贝"的分支，等于把超长脏串静默截成 64 字符、当正常版本号
+        //      打印出来，让"形如 ^\d+\.\d+"的形态断言**假绿**（§三 #21：旁证成立≠内容正确）。
+        //   ② 安全：`min_os_len <= 64` 成立时 `n == min_os_len`，`dst[n]` 落在 char[65]
+        //      的最后一格；不成立时 `n == 64`。两种情形 `memcpy(dst, 源, n)` 都界内。
+        //      上一版那个下标读取 `req.MinOSVersion[n]` 在 `n == 64` 时读的是源的第 65 字节，
+        //      虽然仍界内（源是 char[255]），但它**不能**证明"有 NUL"（只证明第 65 字节是 0），
+        //      是一次既多余又误导的读取 —— 已删。
+        //   ③ 于是"看见 hex 形态"严格等价于"这串不是一个 ≤64 字节的可读版本号"。
+        if (printable && obs.min_os_len <= 64)
+        {
+            char dst[65] {};
+            memcpy(dst, min_os_src, n);
+            dst[n] = '\0';
+            obs.min_os_str = dst;
+        }
+        else
+        {
+            // ★ 2026-11-29（审核 r1 追加）：上界必须是 `i < min_os_len`，**不能**只写 `i < 8`。
+            //   源是 char[255]、`req {}` 已零初始化 ⇒ 只写 `i < 8` 也**界内**，但当
+            //   `min_os_len < 8`（如一个 6 字节的脏串）时，第 7、8 字节是**零填充**、
+            //   **不是这串的内容**；把它打进日志等于凭空多出两个不存在的字节，
+            //   读者会据此以为这串有 8 字节（§二.2「日志不许撒谎」）。
+            //   故按**真实长度**取：`i < 8 && i < min_os_len`。
+            char hex[32] {};
+            int used = std::snprintf(hex, sizeof(hex), "0x");
+            for (unsigned i = 0; i < 8 && i < obs.min_os_len
+                           && used > 0 && used < static_cast<int>(sizeof(hex)); ++i)
+            {
+                used += std::snprintf(hex + used, sizeof(hex) - static_cast<std::size_t>(used),
+                                      "%02X",
+                                      static_cast<unsigned char>(min_os_src[i]));
+            }
+            obs.min_os_str = hex;
+        }
+    }
+}
+
+// ⑤ proxy 归因的叶子（原文 2561–2581，9 代码行）。
+// ★ 控制流仍由 F3 **顶层无条件调用**决定：原文这两段在 if/else 之外（缩进 4），
+//   这里只把 if 判断体搬进来；helper 自身**不得**依据 obs.ok/obs.why 提前返回。
+static void observe_proxy(FeatureReqObservation &obs, const ProviderHit &hit)
+{
+    // ---- ③ 归因：proxy 由**完整**入口路径派生（§5-g / M2-3）----
+    //   ★ 必须用完整的 g_entry_module_path，**不能**用下面日志里 %.260s 截断后的显示串：
+    //     截断可能正好切掉 "_nvngx.dll" 这个基名，proxy 就会变成一个随路径长度变化的假值。
+    //   ★ 合取 `kind != nvngx_load`：`nvngx_load` 是"按裸名 LoadLibrary 装载成功"，
+    //     它并不保证被装载的就是真 NGX（DLL 搜索顺序会把同名文件解析到别处）。
+    //   ★ 2026-11-29（审核 r1 MINOR-2）：`hit.kind` 有**四**个取值（见 ProviderHit 的初值），
+    //     第四个是 `unknown` —— 它表示"不知道是谁在回答"。结构上走不到（ensure_init 早前
+    //     已对 is_failure 早退），但一旦走到，用路径名硬判 0/1 就是在**没有证据**的情况下
+    //     断言"这就是真 NGX / 这就是代理"。故同样排除 ⇒ proxy 落到 -1（不知道），
+    //     与"取不到入口路径"合并成同一个含义：**信息不足，不下结论**。
+    //   ★ 1 = 由非 _nvngx.dll 的名字在回答（OptiScaler 一类代理）；0 = 真 NGX；
+    //     -1 = 取不到入口路径 / kind 为 nvngx_load 或 unknown ⇒ **不知道**，不是"真 NGX"。
+    if (!g_entry_module_path.empty() && _wcsicmp(hit.kind, L"nvngx_load") != 0
+        && _wcsicmp(hit.kind, L"unknown") != 0)
+    {
+        const std::size_t slash = g_entry_module_path.find_last_of(L"\\/");
+        const wchar_t *base_name = (slash == std::wstring::npos)
+                                       ? g_entry_module_path.c_str()
+                                       : g_entry_module_path.c_str() + slash + 1;
+        obs.proxy = (_wcsicmp(base_name, L"_nvngx.dll") == 0) ? 0 : 1;
+    }
+}
+
+// ⑥ raw_str 显示形态的叶子（原文 2583–2594，4 代码行）。内部的 if (ok==1) 是原文自带的。
+// ★ sizeof(obs.raw_str) 仍是 16（定长数组成员，不是指针）：改成 std::string 会让两次 snprintf 语义变。
+static void observe_raw_str(FeatureReqObservation &obs)
+{
+    // ---- ④ raw 的**显示形态**：ok==0 一律打字面 `n/a`（§16-M2-1，对 §5-g 的加严）----
+    //   ★ 为什么不能统一打 `0x0`：`raw=0x0` 正是 "Supported" 的指纹（M0 实测 17-3：成功路径
+    //     就是 raw=0x0）。查询没成功时打 `raw=0x0`，等于给现场发了一个**和"本机支持"
+    //     一模一样**的值；同行的 `ok=0` 只在**同一行内**消歧，挡不住"抄一行出去"——
+    //     把 `raw=0x0` 单独抄进报告、没带 `ok=0`，结论就变成"本机支持"。
+    //   ★ 故 ok==0 打字面 `n/a`：它不可能被误读成任何取值，跨行抄录也安全。
+    //   ★ 仍是**一个**格式串：只把数值位换成字符串位，实参是 char[] ⇒ 宽格式里必须用 **%hs**
+    //     （用 %s 会把窄串当宽串读，打出乱码）；`raw_str` 因此只放 "n/a" / "0x…" 两种形态。
+    if (obs.ok == 1)
+        std::snprintf(obs.raw_str, sizeof(obs.raw_str), "0x%X", obs.raw);
+    else
+        std::snprintf(obs.raw_str, sizeof(obs.raw_str), "n/a");
+}
+
+// ============================================================================
+// F1 ensure_init_prelude：入口闸门 + 第 0 步（原文 2103–2147）。
+//   出口只有两种：Backoff（5 秒退避窗口内，直接放弃，不做任何工作）/ Proceed（继续向下）。
+//   ★ `g_inited` 短路**不在这里**：它是 wrapper 的第一句（原文 2104–2105）⇒ AlreadyInited 路径
+//     不进本函数、也不打本段的进入日志；每帧只付那一次判断（§二.5 热路径红线）。
+//   ★ ngx_vt_guard_report_armed() 必须在退避判断**之前**（原文 2120）：它要覆盖全部早退路径。
+// ============================================================================
+// ★ 只收 `init_t0` 一个出参（2026-12-04 代码审核指出：退避窗口内每帧构造 ctx 与本注矛盾）：本函数是唯一会在 5 秒退避窗口内被调到的段，
+//   窗口内的工作量必须只有一次 qpc_us() 比较（原文 2123–2129）⇒ 它不持有 InitContext。
+static PreludeResult ensure_init_prelude(unsigned long long &init_t0)
+{
     // 2026-11-24（T3a，修正发射位置）：NGX 参数袋 SEH 守卫的**一次性正向行**
     //   ngx_vt_guard armed wrappers=<kGuardWrapperCount>
     // ★ 为什么在**这里**（ensure_init 入口、且在所有早退之前）：
@@ -2127,9 +2392,14 @@ static bool ensure_init(ID3D11Device *dev)
     {
         const std::uint64_t now = qpc_us();
         if (now < g_init_retry_after_us)
-            return false;
+            return PreludeResult::Backoff;
         g_init_retry_after_us = 0;   // 窗口过期：允许重试一次
     }
+
+    log_ngx_core(blog::Level::Info, L"ngx_core stage=enter fn=ensure_init_prelude app_id=%llu", g_app_id);
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    const std::uint64_t t0 = qpc_us();
+#endif
 
     // ---- 首初始化计时（2026-11-09，PR #12 审查次要项 8）----
     // 为什么在这里：本函数在 draw 钩子内首次被调到（dispatch 第 3 步），
@@ -2139,25 +2409,41 @@ static bool ensure_init(ID3D11Device *dev)
     // ★ 起点取在退避窗口之后：窗口内的早退不做任何工作，计它会把"没初始化"算成"初始化很慢"。
     // ★ 本计时**只在首次初始化路径上**（g_inited 短路 + 5 秒退避窗口之外），
     //   不是每帧探针 ⇒ 不触犯 §二.5 的热路径红线。
-    const std::uint64_t init_t0 = qpc_us();
+    init_t0 = qpc_us();
 
     // ---- 第 0 步：配置快照（只打一次，由 g_logged_config 保证）----
     if (!g_logged_config.exchange(true, std::memory_order_relaxed))
     {
         // ★ 目录表必须先解析：第 4 行要打真实的条目数，而 §3.4.2 要求快照在 LoadLibrary **之前**。
         resolve_feature_dirs();
-        // T-10：探测显示器真实 HDR 状态（只探一次；QueryDisplayConfig 有枚举开销）
-        g_displayconfig_hdr_state.store(probe_displayconfig_hdr(), std::memory_order_relaxed);
-        refresh_hdr_probe_cache();   // ★ T-11：② 级探测落地后立刻刷新预计算缓存
         log_config_snapshot();
     }
 
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    log_ngx_core(blog::Level::Info, L"ngx_core stage=exit fn=ensure_init_prelude dur_us=%.1f",
+                 static_cast<double>(qpc_us() - t0));
+#endif
+    return PreludeResult::Proceed;
+}
+
+// ============================================================================
+// F2 ensure_init_prepare：第 1–5 步（原文 2149–2290）。
+//   解析 provider（两轮决策）→ provider resolved 取证 → 组装 fc（第 4 步）→ appdata（第 5 步）。
+//   ★ 失败语义全部照搬：fail_init（硬失败，置不可逆 g_release_all）/ soft_fail_init（可重试 12 次）。
+//   ★ hit / fc / appdata 的**存储**在 wrapper 的 ctx 上（原文它们本来就是 ensure_init 的局部量，
+//     生命周期一致）；本函数只往 ctx 里写，不额外持有第二份。
+// ============================================================================
+static bool ensure_init_prepare(InitContext &ctx)
+{
+    log_ngx_core(blog::Level::Info, L"ngx_core stage=enter fn=ensure_init_prepare mode=%hs",
+                 provider_mode_name(g_provider_mode));
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    const std::uint64_t t0 = qpc_us();
+#endif
     // ---- 第 1..3 步：解析 provider 并绑定 10 个入口（2026-11-10 起有两条来源，B154）----
     // 来源由 NgxProvider 决定（g_provider_mode）：nvidia / external / auto（默认：先 nvidia 再 external）。
     // ★ 绑定之后的第 4..10 步与 v1 **逐字相同** —— 本改动只换「谁是 NGX 实现」，不换流程。
-    ProviderHit hit;
     std::wstring fallback_detail;   // auto/external 失败时的诊断（只出现在 soft_fail 行里）
-
     // ---- 2026-11-17：选择顺序抽成纯函数，探测调用留在原地 ----
     //
     // 为什么这么切：**探测**（读注册表 / LoadLibrary / 扫模块）必须碰平台，
@@ -2188,7 +2474,7 @@ static bool ensure_init(ID3D11Device *dev)
 
     if (g_provider_mode != kProviderExternal)
     {
-        const ProviderStage stage = try_nvidia_registry(&hit, &nvidia_rc);
+        const ProviderStage stage = try_nvidia_registry(&ctx.hit, &nvidia_rc);
         switch (stage)
         {
         case ProviderStage::ok:            probes.registry = ngx_provider_pick::RegistryStage::Ok; break;
@@ -2228,7 +2514,7 @@ static bool ensure_init(ID3D11Device *dev)
     // 回填的是 try_external() 的真实结局，它同时是"load 与 scan 的先后顺序"的唯一出处
     // （见该函数内部）；决策层只关心"命中 / 未命中"，不复制它的优先级。
     if (first.decision != ngx_provider_pick::Decision::UseRegistry)
-        probes.external_found = try_external(&hit, &ext_detail);
+        probes.external_found = try_external(&ctx.hit, &ext_detail);
 
     // 第二轮：带外部结果重新裁决 —— **这一轮才是最终结局**。
     const ngx_provider_pick::PickOutcome outcome = ngx_provider_pick::pick(pick_mode, probes);
@@ -2272,29 +2558,52 @@ static bool ensure_init(ID3D11Device *dev)
     // ---- 第 3 步收尾：来源取证（Error 级 ⇒ 默认 NgxLogLevel=1 就可见）----
     // 为什么要单独一行：`Ffx12Backend=ngx` 只说明"用户要 ngx"，这一行才说明"实际用的是谁"。
     log_ngx_error(L"ngx_core provider resolved=%s module=%s",
-                  hit.kind, hit.path.empty() ? L"(unknown)" : hit.path.c_str());
+                  ctx.hit.kind, ctx.hit.path.empty() ? L"(unknown)" : ctx.hit.path.c_str());
     // 2026-11-14：同一份事实**另存一份到全局**，供第 10 步的 init 行打印 provider= 字段。
     //   为什么不能只靠上面那行：init 行与它相隔 50 行、中间还有 6 条失败早退路径，
     //   排查时要同时看到"谁在超分 + 运行时版本 + 初始化成功"才够一次定位；而 hit 是局部量。
     //   存的是同一份数据（不重新解析），故不产生第二套口径。
-    g_provider_kind = hit.kind;
+    g_provider_kind = ctx.hit.kind;
 
     // ---- 第 4 步：组装 NVSDK_NGX_FeatureCommonInfo（§3.4.5）----
-    NVSDK_NGX_FeatureCommonInfo fc {};
-    fc.PathListInfo.Path   = g_feature_dir_ptrs.empty() ? nullptr : g_feature_dir_ptrs.data();
-    fc.PathListInfo.Length = static_cast<unsigned int>(g_feature_dir_ptrs.size());
-    fc.InternalData        = nullptr;
-    fc.LoggingInfo.LoggingCallback        = (g_log_level > 0) ? &ngx_log_cb : nullptr;
-    fc.LoggingInfo.MinimumLoggingLevel    = (g_log_level > 0) ? NVSDK_NGX_LOGGING_LEVEL_ON
-                                                              : NVSDK_NGX_LOGGING_LEVEL_OFF;
-    fc.LoggingInfo.DisableOtherLoggingSinks = false;   // 保持 false：让 NGX 自己的 nvngx.log 也继续写
+    ctx.fc.PathListInfo.Path   = g_feature_dir_ptrs.empty() ? nullptr : g_feature_dir_ptrs.data();
+    ctx.fc.PathListInfo.Length = static_cast<unsigned int>(g_feature_dir_ptrs.size());
+    ctx.fc.InternalData        = nullptr;
+    ctx.fc.LoggingInfo.LoggingCallback        = (g_log_level > 0) ? &ngx_log_cb : nullptr;
+    ctx.fc.LoggingInfo.MinimumLoggingLevel    = (g_log_level > 0) ? NVSDK_NGX_LOGGING_LEVEL_ON
+                                                                  : NVSDK_NGX_LOGGING_LEVEL_OFF;
+    ctx.fc.LoggingInfo.DisableOtherLoggingSinks = false;   // 保持 false：让 NGX 自己的 nvngx.log 也继续写
 
     // ---- 第 5 步：InApplicationDataPath（§3.4.4）+ CreateDirectoryW ----
-    const std::wstring &appdata = resolve_appdata_path();
-    if (appdata.empty())
+    ctx.appdata = &resolve_appdata_path();   // ★ 存地址：持有者是该函数内的 static（见 InitContext 注释）
+    if (ctx.appdata->empty())
         return fail_init(L"no_appdata", static_cast<unsigned>(GetLastError()));
-    log_ngx_error(L"ngx_core appdata=%s", appdata.c_str());
+    log_ngx_error(L"ngx_core appdata=%s", ctx.appdata->c_str());
 
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    log_ngx_core(blog::Level::Info, L"ngx_core stage=exit fn=ensure_init_prepare dur_us=%.1f",
+                 static_cast<double>(qpc_us() - t0));
+#endif
+    return true;
+}
+
+// ============================================================================
+// F3 ensure_init_observe_feature_req：第 5b 步（原文 2292–2637，346 行）。
+//   结构不变式（原文 2596–2624 的注释 + 2632–2637 的日志就是这条）：**全段只有一处 log_ngx_error、只有一个末尾 return、
+//   任何分支都不早退** —— 「每次 ensure_init 恰好一条 feature_req 行」由这个形状保证。
+//   ★ 控制流骨架（入口判空 / adapter / requirements / 分支链）留在本函数：它们的条件用量
+//     （g_req / hr / adapter / req_crash / req_rc）**产生在本函数内**，做成 helper 就只能拿返回值或
+//     obs.why 当跳过依据 ⇒ 违反计划 V4④ 与 R5（把归因串变成控制量）。
+//   ★ 只有 6 个**叶子赋值块**在 helper 里（⑥ 个 observe_*），它们不参与任何判定。
+//   ★ observe_proxy / observe_raw_str 必须**顶层无条件调用**（原文 2559 关闭 if/else 之后的两条
+//     顶层语句，缩进 4）：放进任何 if、或用 obs.ok/obs.why 前置跳过都会改行为。
+// ============================================================================
+static void ensure_init_observe_feature_req(InitContext &ctx)
+{
+    log_ngx_core(blog::Level::Info, L"ngx_core stage=enter fn=ensure_init_observe_feature_req at=preinit");
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    const std::uint64_t t0 = qpc_us();
+#endif
     // ========================================================================
     // 2026-11-29（#11）：第 5b 步 —— NGX **初始化之前**的能力查询（只观测，不参与任何判定）
     // ========================================================================
@@ -2335,19 +2644,8 @@ static bool ensure_init(ID3D11Device *dev)
     //   ★ 也不许出现提前退出本段的跳转（return / goto / 跳出本段的外层 continue）：
     //     任何一个都会让那一行凭空消失，而"少了一行"在日志里看起来和"这次没走到这一步"
     //     一模一样。（上面 flags 循环里的 `continue` 只是跳过本趟迭代，不跳出本段，不受此限。）
-    int         ok        = 0;
-    unsigned    rc        = 0;
-    unsigned    ex        = 0;
-    const char *why       = "adapter_unavailable";   // 窄串，日志用 %hs；初值即适配器失败分支的取值，其余分支都会覆盖它
-    int         supported = -1;          // -1 = ok==0 ⇒ 不可判定（**不是**"不支持"）
-    unsigned    raw       = 0;
-    char        raw_str[16] {};          // "n/a" 或 "0x%X" 的**字符串**形态（M2-1，见下方打印处）
-    std::string flags_str = "-";         // 逗号拼接（§5-g）；未知位按位或后只打一个 other=0x%X
-    unsigned    min_arch  = 0;
-    std::string min_os_str = "-";        // 有界拷贝 + 可打印性检查（§5-g 的 min_os 处理）
-    unsigned    min_os_len = 0;          // strnlen(源,255)：与显示长度分离 ⇒ 截断可辨（MINOR-5）
-    std::string pci_str   = "none";      // 取不到时打 none，**不打 0000:0000**（§5-b）
-    int         proxy     = -1;          // 1=非 _nvngx.dll、0=是、-1=取不到（§5-g / M2-3）
+
+    FeatureReqObservation &obs = ctx.obs;
 
     // ---- ① 入口判空：最便宜的检查最先做（它一旦成立，adapter / DiscoveryInfo 全都不必算）----
     //   **正常路径不可达**：本段在 bind_entries_from 之后，而它的不变式是"十项全有或全清"
@@ -2359,7 +2657,7 @@ static bool ensure_init(ID3D11Device *dev)
     //     它返回的 rc 仍是通用 Fail；区分"入口没了"与"实现返回 Fail"需要调用方这一处判断。
     if (g_req == nullptr)
     {
-        why = "no_entry";
+        obs.why = "no_entry";
     }
     else
     {
@@ -2372,29 +2670,18 @@ static bool ensure_init(ID3D11Device *dev)
         //     不需要手写配对的 `->Release()`（§三 #12：失败路径漏 Release 是本仓库抓到过的缺陷）。
         Microsoft::WRL::ComPtr<IDXGIDevice>  dxgi_dev;
         Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
-        HRESULT hr = dev->QueryInterface(IID_PPV_ARGS(dxgi_dev.GetAddressOf()));
+        HRESULT hr = ctx.dev->QueryInterface(IID_PPV_ARGS(dxgi_dev.GetAddressOf()));
         if (SUCCEEDED(hr))
             hr = dxgi_dev->GetAdapter(adapter.GetAddressOf());
         if (FAILED(hr) || adapter.Get() == nullptr)
         {
             // 连 adapter 都没有 ⇒ 后面两个必填参数（adapter / pci）都无从谈起，
             // 直接落到末尾那一行打印（why=adapter_unavailable，其余字段保持初值）。
-            why = "adapter_unavailable";
+            obs.why = "adapter_unavailable";
         }
         else
         {
-            // pci= 的取值点就在这里：厂商实现自己也会去 GetDesc，日志里同一份事实
-            // 用同一来源（DXGI_ADAPTER_DESC），可与"用户报的显卡型号"直接对表。
-            DXGI_ADAPTER_DESC desc {};
-            if (SUCCEEDED(adapter->GetDesc(&desc)))
-            {
-                char tmp[32] {};
-                std::snprintf(tmp, sizeof(tmp), "%04X:%04X",
-                              static_cast<unsigned>(desc.VendorId),
-                              static_cast<unsigned>(desc.DeviceId));
-                pci_str = tmp;
-            }
-            // GetDesc 失败 ⇒ pci 保持初值 none（**不写 0000:0000**：那是一个看起来像真值的假事实）
+            observe_pci(obs, adapter.Get());
 
             // ---- ② 组装 DiscoveryInfo（§5-c，六个字段与 Init 同源）----
             //   ★ 是 `Identifier.v.ApplicationId`（union v），不是 Identifier.ApplicationId。
@@ -2406,8 +2693,8 @@ static bool ensure_init(ID3D11Device *dev)
             di.FeatureID                = NVSDK_NGX_Feature_SuperSampling;
             di.Identifier.IdentifierType = NVSDK_NGX_Application_Identifier_Type_Application_Id;
             di.Identifier.v.ApplicationId = g_app_id;
-            di.ApplicationDataPath      = appdata.c_str();
-            di.FeatureInfo              = &fc;
+            di.ApplicationDataPath      = ctx.appdata->c_str();
+            di.FeatureInfo              = &ctx.fc;
 
             // 出参：值初始化。成功路径上厂商实现会写，失败路径上**一个字节都不写**
             //   （M0 实测 17-2：失败时 written_bytes=0）⇒ 若不初始化，读到的就是栈上垃圾值。
@@ -2418,135 +2705,20 @@ static bool ensure_init(ID3D11Device *dev)
 
             // rc 与 ex **无条件**先落到局部量：成功路径也要打（ex=0x0），否则
             //   "这一行到底跑没跑"就没法用同一形状比对（§5-g：ex 恒打印）。
-            rc = static_cast<unsigned>(req_rc);
-            ex = static_cast<unsigned>(req_crash);
+            obs.rc = static_cast<unsigned>(req_rc);
+            obs.ex = static_cast<unsigned>(req_crash);
             if (req_crash != 0)
             {
                 // 厂商实现接住的是异常 ⇒ 答案完全不可判定（不是"不支持"）。
-                why = "crash";
+                obs.why = "crash";
             }
             else if (req_rc == NVSDK_NGX_Result_Success)   // ★ 成功码是 0x1，**不是** 0
             {
-                ok  = 1;
-                why = "ok";
-                raw       = static_cast<unsigned>(req.FeatureSupported);
-                min_arch  = static_cast<unsigned>(req.MinHWArchitecture);
+                observe_success_scalars(obs, req);
 
-                // ---- supported：由 raw 派生（M3-1 的交叉一致性由这三行结构保证）----
-                //   0 = 支持 ⇒ 1；非 0 = 不支持 ⇒ 0。`ok==0` 那一支的 -1 在下方专门给，
-                //   **不能**在这里用一个"else -1"顺手带过 —— 那会把"没答上来"混进"支持/不支持"。
-                supported = (raw == 0) ? 1 : 0;
+                observe_flags(obs);
 
-                // ---- flags：raw 是位域（NVSDK_NGX_Feature_Support_Result）----
-                //   Supported(0) / CheckNotPresent(1) / DriverVersionUnsupported(2) /
-                //   AdapterUnsupported(4) / OSVersionBelowMinimumSupported(8) / NotImplemented(16)。
-                //   已知位给名字，**全部未知位按位或后只打一个** other=0x%X（不逐位重复输出）。
-                //   ★ 驱动版本维度（raw==2）本批**不拒绝**，只为后人留样本（§16-M4-1）。
-                if (raw == 0)
-                {
-                    flags_str = "-";
-                }
-                else
-                {
-                    struct ReqBit { unsigned bit; const char *name; };
-                    const ReqBit bits[] = {
-                        { NVSDK_NGX_FeatureSupportResult_CheckNotPresent,                "check_not_present" },
-                        { NVSDK_NGX_FeatureSupportResult_DriverVersionUnsupported,      "driver_ver" },
-                        { NVSDK_NGX_FeatureSupportResult_AdapterUnsupported,            "adapter" },
-                        { NVSDK_NGX_FeatureSupportResult_OSVersionBelowMinimumSupported,"os_below_min" },
-                        { NVSDK_NGX_FeatureSupportResult_NotImplemented,                "not_impl" },
-                    };
-                    unsigned known = 0;
-                    flags_str.clear();
-                    for (const ReqBit &b : bits)
-                    {
-                        known |= b.bit;
-                        if ((raw & b.bit) == 0)
-                            continue;
-                        if (!flags_str.empty())
-                            flags_str += ",";
-                        flags_str += b.name;
-                    }
-                    const unsigned rest = raw & ~known;
-                    if (rest != 0)
-                    {
-                        char tail[32] {};
-                        std::snprintf(tail, sizeof(tail), "other=0x%X", rest);
-                        if (!flags_str.empty())
-                            flags_str += ",";
-                        flags_str += tail;
-                    }
-                }
-
-                // ---- min_os：有界拷贝 + 可打印性检查（§5-g「min_os 处理」/ MINOR-4②、MINOR-5）----
-                //   MinOSVersion 是 `char[255]`，**不保证** NUL 结尾（失败/截断都见过）⇒
-                //     ① min_os_len 用 strnlen(源,255)：它报的是"源里的真实长度"，
-                //        与显示长度分离 ⇒ 被截断时可辨（MINOR-5：memchr 判不了截断）；
-                //     ② 拷贝到 char[65] 并**每一位**校验 0x20..0x7E：控制字符 / 非 ASCII 本来就等价于
-                //        "这串不是可读的版本号"，照抄进日志只会让现场多一行没法引用的乱码；
-                //     ③ 任一位不合法或 64 字节内没有 NUL ⇒ 改打 min_os=0x + 前 8 字节 hex，
-                //        既有界、又保留了"里面到底是什么"的线索。
-                //   ★ 空串 ⇒ `-`（M2-2）：已支持的 feature 很可能返回空 MinOSVersion，
-                //     打一个空字段会让日志形态断言误红。
-                min_os_len = static_cast<unsigned>(strnlen(req.MinOSVersion, 255));
-                if (min_os_len == 0)
-                {
-                    min_os_str = "-";
-                }
-                else
-                {
-                    const unsigned n = (min_os_len < 64) ? min_os_len : 64;
-                    bool printable = true;
-                    for (unsigned i = 0; i < n; ++i)
-                    {
-                        const unsigned char c = static_cast<unsigned char>(req.MinOSVersion[i]);
-                        if (c < 0x20 || c > 0x7E)
-                        {
-                            printable = false;
-                            break;
-                        }
-                    }
-                    // ★★ 2026-11-29（审核 r1 MAJOR）：判定条件只有 `min_os_len <= 64`，**不要**再
-                    //   加 `|| req.MinOSVersion[n] == '\0'`（上一版正是这么写的，条件写反了）。
-                    //   ① 语义：`min_os_len = strnlen(源,255)` 就是"首个 NUL 的下标"（255 = 255 字节内无 NUL）
-                    //      ⇒ `min_os_len <= 64` **当且仅当** NUL 的下标 ≤ 64，也就是"连同终止符
-                    //      正好放得进 char[65]、一个字节都不用丢"。
-                    //      而 `min_os_len > 64` 恰恰是"会被截断"的那一侧 —— 上一版把它放进了
-                    //      "当正常版本串拷贝"的分支，等于把超长脏串静默截成 64 字符、当正常版本号
-                    //      打印出来，让"形如 ^\d+\.\d+"的形态断言**假绿**（§三 #21：旁证成立≠内容正确）。
-                    //   ② 安全：`min_os_len <= 64` 成立时 `n == min_os_len`，`dst[n]` 落在 char[65]
-                    //      的最后一格；不成立时 `n == 64`。两种情形 `memcpy(dst, 源, n)` 都界内。
-                    //      上一版那个下标读取 `req.MinOSVersion[n]` 在 `n == 64` 时读的是源的第 65 字节，
-                    //      虽然仍界内（源是 char[255]），但它**不能**证明"有 NUL"（只证明第 65 字节是 0），
-                    //      是一次既多余又误导的读取 —— 已删。
-                    //   ③ 于是"看见 hex 形态"严格等价于"这串不是一个 ≤64 字节的可读版本号"。
-                    if (printable && min_os_len <= 64)
-                    {
-                        char dst[65] {};
-                        memcpy(dst, req.MinOSVersion, n);
-                        dst[n] = '\0';
-                        min_os_str = dst;
-                    }
-                    else
-                    {
-                        // ★ 2026-11-29（审核 r1 追加）：上界必须是 `i < min_os_len`，**不能**只写 `i < 8`。
-                        //   源是 char[255]、`req {}` 已零初始化 ⇒ 只写 `i < 8` 也**界内**，但当
-                        //   `min_os_len < 8`（如一个 6 字节的脏串）时，第 7、8 字节是**零填充**、
-                        //   **不是这串的内容**；把它打进日志等于凭空多出两个不存在的字节，
-                        //   读者会据此以为这串有 8 字节（§二.2「日志不许撒谎」）。
-                        //   故按**真实长度**取：`i < 8 && i < min_os_len`。
-                        char hex[32] {};
-                        int used = std::snprintf(hex, sizeof(hex), "0x");
-                        for (unsigned i = 0; i < 8 && i < min_os_len
-                                       && used > 0 && used < static_cast<int>(sizeof(hex)); ++i)
-                        {
-                            used += std::snprintf(hex + used, sizeof(hex) - static_cast<std::size_t>(used),
-                                                  "%02X",
-                                                  static_cast<unsigned char>(req.MinOSVersion[i]));
-                        }
-                        min_os_str = hex;
-                    }
-                }
+                observe_min_os(obs, req.MinOSVersion);
             }
             else if (req_rc == NVSDK_NGX_Result_FAIL_NotImplemented)   // 0xBAD00012
             {
@@ -2554,50 +2726,18 @@ static bool ensure_init(ID3D11Device *dev)
                 //   厂商实现返回 NotImplemented，且**一个字节都不写结构体**。
                 //   ⇒ 这是**运行环境**问题（feature DLL 找不到），不是"硬件不支持"。
                 //   单独起一个 why 值，就是为了不让它被读成"不支持"。
-                why = "no_feature_dll";
+                obs.why = "no_feature_dll";
             }
             else
             {
                 // 其余失败码（0xBAD0000x 系列 / 通用 Fail）：只记 rc，不解释。
-                why = "rc_failed";
+                obs.why = "rc_failed";
             }
         }
     }
 
-    // ---- ③ 归因：proxy 由**完整**入口路径派生（§5-g / M2-3）----
-    //   ★ 必须用完整的 g_entry_module_path，**不能**用下面日志里 %.260s 截断后的显示串：
-    //     截断可能正好切掉 "_nvngx.dll" 这个基名，proxy 就会变成一个随路径长度变化的假值。
-    //   ★ 合取 `kind != nvngx_load`：`nvngx_load` 是"按裸名 LoadLibrary 装载成功"，
-    //     它并不保证被装载的就是真 NGX（DLL 搜索顺序会把同名文件解析到别处）。
-    //   ★ 2026-11-29（审核 r1 MINOR-2）：`hit.kind` 有**四**个取值（见 ProviderHit 的初值），
-    //     第四个是 `unknown` —— 它表示"不知道是谁在回答"。结构上走不到（ensure_init 早前
-    //     已对 is_failure 早退），但一旦走到，用路径名硬判 0/1 就是在**没有证据**的情况下
-    //     断言"这就是真 NGX / 这就是代理"。故同样排除 ⇒ proxy 落到 -1（不知道），
-    //     与"取不到入口路径"合并成同一个含义：**信息不足，不下结论**。
-    //   ★ 1 = 由非 _nvngx.dll 的名字在回答（OptiScaler 一类代理）；0 = 真 NGX；
-    //     -1 = 取不到入口路径 / kind 为 nvngx_load 或 unknown ⇒ **不知道**，不是"真 NGX"。
-    if (!g_entry_module_path.empty() && _wcsicmp(hit.kind, L"nvngx_load") != 0
-        && _wcsicmp(hit.kind, L"unknown") != 0)
-    {
-        const std::size_t slash = g_entry_module_path.find_last_of(L"\\/");
-        const wchar_t *base_name = (slash == std::wstring::npos)
-                                       ? g_entry_module_path.c_str()
-                                       : g_entry_module_path.c_str() + slash + 1;
-        proxy = (_wcsicmp(base_name, L"_nvngx.dll") == 0) ? 0 : 1;
-    }
-
-    // ---- ④ raw 的**显示形态**：ok==0 一律打字面 `n/a`（§16-M2-1，对 §5-g 的加严）----
-    //   ★ 为什么不能统一打 `0x0`：`raw=0x0` 正是 "Supported" 的指纹（M0 实测 17-3：成功路径
-    //     就是 raw=0x0）。查询没成功时打 `raw=0x0`，等于给现场发了一个**和"本机支持"
-    //     一模一样**的值；同行的 `ok=0` 只在**同一行内**消歧，挡不住"抄一行出去"——
-    //     把 `raw=0x0` 单独抄进报告、没带 `ok=0`，结论就变成"本机支持"。
-    //   ★ 故 ok==0 打字面 `n/a`：它不可能被误读成任何取值，跨行抄录也安全。
-    //   ★ 仍是**一个**格式串：只把数值位换成字符串位，实参是 char[] ⇒ 宽格式里必须用 **%hs**
-    //     （用 %s 会把窄串当宽串读，打出乱码）；`raw_str` 因此只放 "n/a" / "0x…" 两种形态。
-    if (ok == 1)
-        std::snprintf(raw_str, sizeof(raw_str), "0x%X", raw);
-    else
-        std::snprintf(raw_str, sizeof(raw_str), "n/a");
+    observe_proxy(obs, ctx.hit);     // 原文 2573–2581：顶层无条件（不在任何 if 内）
+    observe_raw_str(obs);            // 原文 2591–2594：顶层无条件（内部的 if 是原文自带的）
 
     // ★★ 结构不变式（§3-2 / MINOR-1）：下面**是**本段唯一的 log_ngx_error 调用点，
     //   **是**唯一格式串，且**无条件**执行 —— 上面每个分支只给局部量赋值，没有一个分支
@@ -2624,10 +2764,12 @@ static bool ensure_init(ID3D11Device *dev)
     //        现场看到一行缺了尾巴，**不能**据此断定"没丢日志"。
     //   ★ 上式的 raw 一项按数值形态（≤10 字符）算；改成 "n/a" 后只会更短，上界仍然成立。
     //
-    // 【为什么是 hit.kind / entry 而不是 hit.nvidia】
-    //   hit.nvidia 只表示"走的是注册表发现路径"，**不表示谁在回答**：本机实测日志里
-    //   `provider=nvidia_registry` 而 `entry=...OptiScaler.dll` —— 用 hit.nvidia 归因会把
+    // 【为什么归因用 hit.kind / entry，而不是"命中来自哪条发现路径"】
+    //   注册表命中只说明"这条路找到了模块"，**不表示谁在回答**：本机实测日志里
+    //   `provider=nvidia_registry` 而 `entry=...OptiScaler.dll` —— 用发现路径归因会把
     //   代理合成的答案标成真 NGX。
+    //   ★ 2026-12-01：原先这里写的是 `hit.nvidia`（该字段已删）；第 9 步的 500 ms 判据
+    //     同样改为读 `proxy`，两条判据从此共用"谁在回答"这一个口径。
     //
     // 【ok=0 与 raw 的 NotImplemented 位（0x10）是两件不同的事，永不可混为一谈（§17.9-3）】
     //   `ok=0` = **这次查询没成功**（厂商实现没答，或答了但我们不敢读）⇒ supported=-1 不可判定；
@@ -2636,18 +2778,42 @@ static bool ensure_init(ID3D11Device *dev)
     log_ngx_error(L"ngx_core feature_req at=preinit ok=%d rc=0x%X ex=0x%X why=%hs supported=%d "
                   L"raw=%hs flags=%hs min_arch=%u min_os=%hs min_os_len=%u pci=%hs kind=%s "
                   L"entry=%.260s proxy=%d",
-                  ok, rc, ex, why, supported, raw_str, flags_str.c_str(), min_arch, min_os_str.c_str(),
-                  min_os_len, pci_str.c_str(), hit.kind,
-                  g_entry_module_path.empty() ? L"(unknown)" : g_entry_module_path.c_str(), proxy);
+                  obs.ok, obs.rc, obs.ex, obs.why, obs.supported, obs.raw_str, obs.flags_str.c_str(), obs.min_arch,
+                  obs.min_os_str.c_str(), obs.min_os_len, obs.pci_str.c_str(), ctx.hit.kind,
+                  g_entry_module_path.empty() ? L"(unknown)" : g_entry_module_path.c_str(), obs.proxy);
 
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    log_ngx_core(blog::Level::Info, L"ngx_core stage=exit fn=ensure_init_observe_feature_req dur_us=%.1f",
+                 static_cast<double>(qpc_us() - t0));
+#endif
+    return;
+}
+
+// ============================================================================
+// F4 ensure_init_admission：第 5c 步（原文 2639–2687）。
+//   用 F3 已算出的三个观测值（proxy / ok / raw）问「这一局要不要在 Init_Ext 之前收场」。
+//   判定本身不在本文件：全部在 NgxFeatureGate.h 的 ngx_gate::decide()（纯函数，判据常量单一来源）。
+//   ★ 拒绝路径要复刻 fail_init 的收尾语义（一条日志 + 置不可逆 g_release_all + 5 s 退避 + return false），
+//     但格式串带 reason= 而不带 rc=（拒绝没有厂商 rc 可打，写 rc=0x0 等于伪造成功码形态的事实）。
+//   ★ 放行出口返回 true；只有拒绝那一条 return false —— wrapper 据此决定是否继续。
+// ============================================================================
+static bool ensure_init_admission(InitContext &ctx)
+{
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    const std::uint64_t t0 = qpc_us();
+#endif
+    const FeatureReqObservation &obs = ctx.obs;   // 只读视图（F3 已填好）
     // ========================================================================
     // 2026-11-29（#11 阶段 B）：第 5c 步 —— 准入判定（键 NgxRefuseUnsupported，默认 0）
     // ========================================================================
     // 【它在做什么】
     //   用上一步**已经算出来**的三个观测值（proxy / ok / raw）问一句「这一局要不要在 Init_Ext
     //   之前收场」。判定本身**不在这里**：全部在 NgxFeatureGate.h 的 ngx_gate::decide()（纯函数）。
-    //   本文件因此不做任何位比较（AGENTS.md §五.2 判据常量单一来源）—— `raw == 4` 一类只许出现在
-    //   那个头里；两处各写一份，改一处忘一处就是两套口径，失败形态是「该拒的不拒」这种静默偏差。
+    //   本文件因此不做**判定用**位比较（AGENTS.md §五.2 判据常量单一来源）—— `raw == 4` 一类判据
+    //   常量只许出现在那个头里；两处各写一份，改一处忘一处就是两套口径，失败形态是「该拒的不拒」
+    //   这种静默偏差。
+    //   ★ 本文对 raw 仍有位读（`supported = (raw == 0)` 与 `flags=` 的位名拼装，见下面的派生函数）——
+    //     那是**日志取证**，不参与准入判定。别按字面把取证位读当成违规删掉，也别在这里新增判定用位比较。
     // 【为什么拒绝必须上 proxy==0 锁】
     //   代理（OptiScaler 一类）会**硬编码**答「支持」：2026-11-29 01:16 实测同字段但 min_arch=0、
     //   entry=…\OptiScaler.dll、proxy=1 —— 它的答案不是 NGX 的事实。只按 raw 判会让代理用户的机器
@@ -2663,6 +2829,8 @@ static bool ensure_init(ID3D11Device *dev)
     // ★ 形态与 ngx_vt_guard_report_armed()（本文件 1083-1089 行）逐字同形：函数内
     //   static std::once_flag + std::call_once ⇒ 全进程至多一条（不因 shutdown_all 之后的设备重建
     //   重复），且不新增任何全局计数器。
+    log_ngx_core(blog::Level::Info, L"ngx_core stage=enter fn=ensure_init_admission refuse=%d",
+                 g_refuse_unsupported ? 1 : 0);
     if (g_refuse_unsupported)
     {
         static std::once_flag once;
@@ -2672,29 +2840,47 @@ static bool ensure_init(ID3D11Device *dev)
     // ★ 拒绝行至多一条（§5.2 第 4 条，结构保证）：本分支置 g_release_all，而它**全文件没有
     //   store(false)**、shutdown_all 也故意不清 ⇒ 置位后 dispatch 的第 2b 步就在第 3 步 ensure_init
     //   之前早退，不会再走到这里。
-    if (g_refuse_unsupported && ngx_gate::decide(proxy, ok, raw) == ngx_gate::Decision::Refuse)
+    if (g_refuse_unsupported && ngx_gate::decide(obs.proxy, obs.ok, obs.raw) == ngx_gate::Decision::Refuse)
     {
-        // ★★ 同步锚点（改一处必须改两处）：下面**四行**的语义与 fail_init()（本文件 1835-1841 行）
-        //    逐条等价 —— 一条日志行（那边在 1837）+ 置不可逆的全局放手位（1838）+ 5 s 退避窗口（1839）
-        //    + return false（1840）。两处若不同步，拒绝路径与失败路径的「放手段 / 退避语义」会静默分叉。
+        // ★★ 同步锚点（改一处必须改两处）：下面**三行**的语义与 fail_init() 逐条等价 ——
+        //    一条日志行 + 置不可逆的全局放手位 + return false（两处都不再设 5 s 退避窗口，见 fail_init 头注释）。
         // ★ 为什么不复用 fail_init()：它的格式串带 rc=（语义是「厂商调用失败」），而拒绝是
         //    「我们按证据选择**不调**那次 Init_Ext」—— 没有厂商 rc 可打，写 rc=0x0 等于伪造一个
         //    「成功码形态」的事实。两条行的 reason= 取值域也**不相交**（这里只有 adapter_unsupported
         //    与 os_below_min），现场据此能一眼区分「拒绝」与「厂商调用失败」。
         log_ngx_error(L"ngx_core init refused at=preinit reason=%hs raw=0x%X min_arch=%u "
                       L"min_os=%hs pci=%hs proxy=%d",
-                      ngx_gate::refusal_reason(raw), raw, min_arch,
-                      min_os_str.c_str(), pci_str.c_str(), proxy);
+                      ngx_gate::refusal_reason(obs.raw), obs.raw, obs.min_arch,
+                      obs.min_os_str.c_str(), obs.pci_str.c_str(), obs.proxy);
         g_release_all.store(true, std::memory_order_relaxed);
-        g_init_retry_after_us = qpc_us() + 5000000ull;
         return false;
     }
 
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    log_ngx_core(blog::Level::Info, L"ngx_core stage=exit fn=ensure_init_admission dur_us=%.1f",
+                 static_cast<double>(qpc_us() - t0));
+#endif
+    return true;
+}
+
+// ============================================================================
+// F5 ensure_init_call_vendor：第 6–9 步（原文 2689–2756）。
+//   Init_Ext → 编译期绑定（static_assert）→ GetCapabilityParameters → SuperSampling.Available → Sleep。
+//   ★ 5 条 fail_init 全部照搬；Sleep 的 500 ms 只在 proxy==0（真 NGX）时付，判据来自 F3 的 obs.proxy。
+//   ★ sleep_ms 落 ctx：第 10 步的 init_slow 行要打印它（原文是同一作用域的局部量）。
+// ============================================================================
+static bool ensure_init_call_vendor(InitContext &ctx)
+{
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    const std::uint64_t t0 = qpc_us();
+#endif
     // ---- 第 6 步：Init_Ext(app_id, appdata, dev, NVSDK_NGX_Version_API, &fc) ← 第 5 参是 fc ----
     // 2026-11-17：改走 SEH 守卫（§3.4.0）。g_init_ext 是厂商 DLL 实现，AV 会带走整进程。
+    log_ngx_core(blog::Level::Info, L"ngx_core stage=enter fn=ensure_init_call_vendor proxy=%d",
+                 ctx.obs.proxy);
     unsigned long init_crash = 0;
     const NVSDK_NGX_Result init_rc =
-        guarded_init_ext(g_app_id, appdata.c_str(), dev, NVSDK_NGX_Version_API, &fc, &init_crash);
+        guarded_init_ext(g_app_id, ctx.appdata->c_str(), ctx.dev, NVSDK_NGX_Version_API, &ctx.fc, &init_crash);
     if (init_crash != 0)
         return fail_init(L"init_crash", init_crash);
     if (init_rc != NVSDK_NGX_Result_Success)
@@ -2743,19 +2929,47 @@ static bool ensure_init(ID3D11Device *dev)
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_SuperSampling_Available, gr);
     if (avail_rc != NVSDK_NGX_Result_Success || avail == 0)
         return fail_init(L"unavailable", static_cast<unsigned>(avail_rc));
-
     // ---- 第 9 步：Sleep(500)（E1：Sleep(500) 后 CreateFeature 才有效；只在首次初始化付一次）----
-    // ★ 2026-11-10（B154）：只在**真 NGX**（nvidia provider）上付这 500 ms。E1 说的是
-    //   NVIDIA 运行时在校验/落盘之后才让 CreateFeature 有效；外部 provider（OptiScaler）
-    //   没有这个延迟，在 draw 钩子内白等 500 ms 只换来一次可见卡顿。
-    const int sleep_ms = hit.nvidia ? 500 : 0;
-    if (sleep_ms > 0)
-        Sleep(500);
+    // ★ 2026-11-10（B154）：只在**真 NGX** 上付这 500 ms。E1 说的是 NVIDIA 运行时在校验/
+    //   落盘之后才让 CreateFeature 有效；当时认为外部 provider（OptiScaler）没有这个延迟，
+    //   在 draw 钩子内付 500 ms 只换来一次可见卡顿 —— 该判断**没有测量样本**（见下一条）。
+    // ★ 2026-12-01（判据修正）：上面那句"真 NGX"此前判的是 `hit.nvidia`（= 走的是注册表
+    //   发现路径），与本函数 feature_req 行上方的注释自相矛盾 —— 注册表命中只说明路径找到了
+    //   模块，不说明谁在回答。本机 26 局 `init ok=1` 的日志里，10 局是
+    //   `provider=nvidia_registry` + `entry=...\OptiScaler\OptiScaler.dll`，10/10 都是
+    //   `sleep_ms=500`。现判据改为 `proxy`（③ 归因：0 = 真 NGX / 1 = 代理 / -1 = 不知道）；
+    //   0 付、1 与 -1 不付。⚠️ 「代理不需要这 500 ms」本机 **0 正向样本**（10 局都是付了才成功）
+    //   ⇒ 这是**取舍**不是推导，后果不对称：rc 不在白名单会置**不可逆**的 `g_release_all`，只能靠真机实测放行。
+    ctx.sleep_ms = static_cast<unsigned>(ngx_provider_pick::settle_wait_ms(ctx.obs.proxy));
+    if (ctx.sleep_ms > 0)
+        Sleep(static_cast<DWORD>(ctx.sleep_ms));
 
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    log_ngx_core(blog::Level::Info, L"ngx_core stage=exit fn=ensure_init_call_vendor dur_us=%.1f",
+                 static_cast<double>(qpc_us() - t0));
+#endif
+    return true;
+}
+
+// ============================================================================
+// F6 ensure_init_publish：第 10–10b 步 + 收尾（原文 2758–2863）。
+//   ★ 唯一的失败语义是「10b 的建不出查询参数对象」—— 它**只记日志、不返回失败**（硬要求：不影响可用性）。
+//   ★ 原 `return true;` 已上移到 wrapper：本函数只有成功路径，返回 void。
+// ============================================================================
+static void ensure_init_publish(InitContext &ctx)
+{
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    const std::uint64_t t0 = qpc_us();
+#endif
     // ---- 第 10 步：成功 ----
+    log_ngx_core(blog::Level::Info, L"ngx_core stage=enter fn=ensure_init_publish preset=%d",
+                 g_render_preset);
     g_inited    = true;
     g_available = true;
-    g_device    = dev;   // ComPtr::operator= 即 AddRef；只在首次成功时走到这里（g_inited 短路）
+    g_device    = ctx.dev;   // ComPtr::operator= 即 AddRef；只在首次成功时走到这里（g_inited 短路）
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    ngxdiag::copy_gpu_bind(g_device.Get(), &log_ngx_core, &log_ngx_error);   // 6-3a：设备+日志 sink（必须在 g_device 赋值之后）
+#endif
     // 2026-11-14（焦点块在 ngx 模式下把 AMD SDK 当成当前实现）：这一行原本只报 rc，
     //   排查者从它看不出"实际在跑哪个 DLSS、由谁提供"。补 dlss= 与 provider= 两个字段，
     //   与 provider resolved= 行同源（provider 直接取上一步存下的全局），不新增判据。
@@ -2800,7 +3014,6 @@ static bool ensure_init(ID3D11Device *dev)
                   g_dlss_source.empty() ? L"none" : g_dlss_source.c_str(),
                   g_provider_kind,
                   g_entry_module_path.empty() ? L"(unknown)" : g_entry_module_path.c_str());
-
     // 2026-11-24（T3a）：`armed` 一次性正向行的发射点**已从本段移到 ensure_init 入口**。
     // ★ 为什么移走（2026-11-24 代码审核，**功能缺陷**不是风格问题）：
     //   放在这里时，本函数内**在 armed 之后**还有 **7 条**早退（reason ≈ provider 阶段判定 / no_appdata /
@@ -2846,15 +3059,69 @@ static bool ensure_init(ID3D11Device *dev)
     // ★ 2026-11-10（B154）：追加 sleep_ms 字段 —— 外部 provider 跳过 500 ms 后，
     //   两个构型的 first_init_us 不再可直接对比；写明这一段睡了多少才谈得上对比。
     log_ngx_error(L"ngx_core init_slow first_init_us=%.1f sleep_ms=%d",
-                  static_cast<double>(qpc_us() - init_t0), sleep_ms);
+                  static_cast<double>(qpc_us() - ctx.init_t0), static_cast<int>(ctx.sleep_ms));
+#if defined(DX11FSRBRIDGE_FORCE_NGX_RELEASE)
+    // 2026-12-01（#28）：诊断构建专用（默认 OFF，发布构建整块不参与编译）。
+    //   首个 ensure_init 成功后置全局放手，使**下一帧**的 dispatch 第 2b 步走真实归还路径：
+    //   本帧第 4/5 步仍会建出真实 pool 与 feature ⇒ 下一帧销毁的是真实资源，不是空实例。
+    //   若改在 load_config 里置位：首帧 2b 就早退，ensure_init/建池/建 feature 从未执行，
+    //   destroy_instance() 只是空 no-op，取不到任何证据。
+    //   必须用 g_release_all（0→1 不可逆）：改用参数袋粘滞位会让 9 个参数袋包装全部短路，
+    //   且 create_feature 走 feature_create_failed 路径，污染本开关要取的那份证据。
+    g_release_all.store(true, std::memory_order_relaxed);
+#endif
+
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    log_ngx_core(blog::Level::Info, L"ngx_core stage=exit fn=ensure_init_publish dur_us=%.1f",
+                 static_cast<double>(qpc_us() - t0));
+#endif
+}
+
+// ============================================================================
+// §3.4 ensure_init()：十一步，**顺序写死，不得调整**（§3.4.2）
+// 唯一调用点：ngx::dispatch() 内部、GetDevice 之后（§3.4.1）。**没有公开 init()**。
+// 幂等；只在首次成功时 AddRef 存 g_device；失败路径不设 g_inited。
+// ============================================================================
+// 2026-12-04（阶段 5a）：本函数从 764 行拆成上面 6 个顶层函数 + 6 个叶子 helper，只剩这条调用链。
+//   ★ 「是否继续」全部由原文的同一条件表达式决定（各段返回 bool / PreludeResult）；
+//     F3 无返回值：它不参与任何判定（只观测），第 5b 步原本就没有失败出口。
+//   ★ 每帧只付第一句的 g_inited 判断；退避窗口内的帧再多付一次 qpc_us() 比较（InitContext 的
+//     构造已推迟到「确定要继续」之后，见函数内注释）；6 次调用只在首次初始化 / 窗口过期后的
+//     那一次重试时执行。
+static bool ensure_init(ID3D11Device *dev)
+{
+    // ---- 幂等契约（§3.4.1 第一行）----
+    if (g_inited)
+        return g_available;
+
+    // 2026-12-04（代码审核指出：退避窗口内不该每帧构造 InitContext）：**推迟到确定要继续之后**。
+    //   原文在退避窗口内只做一次 qpc_us() 比较就 return（2123–2129），`ProviderHit hit;` 也是
+    //   退避门之后才声明（2152）⇒ 这里照原样：先只带 init_t0 进 F1，Proceed 之后再构造 ctx。
+    unsigned long long init_t0 = 0;
+    const PreludeResult pr = ensure_init_prelude(init_t0);
+    if (pr == PreludeResult::Backoff)
+        return false;
+
+    InitContext ctx;
+    ctx.dev = dev;
+    ctx.init_t0 = init_t0;
+    if (!ensure_init_prepare(ctx))
+        return false;
+    ensure_init_observe_feature_req(ctx);
+    if (!ensure_init_admission(ctx))
+        return false;
+    if (!ensure_init_call_vendor(ctx))
+        return false;
+    ensure_init_publish(ctx);
     return true;
 }
 
 // ============================================================================
-// §3.8.1 / §3.8.2 / §3.8.3 / §3.9.6 的五个辅助函数（T-3）
-// ★ 定义顺序写死：set_tex -> build_create_flags -> quality_from_ratio ->
-//   apply_render_preset -> create_feature。后者调用前四个，顺序颠倒必 C3861
+// §3.8.1 / §3.8.2 / §3.8.3 / §3.9.6 的四个辅助函数（T-3）
+// ★ 定义顺序写死：set_tex -> build_create_flags ->
+//   apply_render_preset -> create_feature。后者调用前三个，顺序颠倒必 C3861
 //   （SDS §3.8 开头的 v7 修复 D3 警告）。
+//   quality_from_ratio 已搬到 ngx_param_map 的 h) 段（2026-12-01）。
 // ============================================================================
 
 // 3.9.6 唯一的资源参数写法：传 SRV/UAV 会在这里编译失败（无隐式转换），
@@ -2878,128 +3145,54 @@ inline void set_tex(NVSDK_NGX_Parameter *p, const char *name, ID3D11Texture2D *t
 }
 
 // T-8：决定 IsHDR 标志。返回 true 表示置 IsHDR。
-// 优先级：强制模式 > swapchain color space（SetColorSpace1 hook）> swapchain buffer 格式
-//         > 输入纹理格式（最后兜底）。
-// src 输出决策来源，供日志用（"forced-on"/"forced-off"/"swapchain"/"swapchain_format"/"format"/"unknown"）。
-//
-// ★★ M2 修复（T-8 审核）：本函数现在是 **IsHDR 的唯一决策点**。
-//   两行日志（§3.10.2 快照第 3 行、§3.10.1 第 5 层的 create_flags 行）都改为**调用本函数**取值，
-//   不再各自读 g_hdr。g_hdr 退化为"上一次决策的回写镜像"（见函数末尾），只为旧字段名/旧配置兼容而留。
-//   理由：桥侧 set_hdr() 已零调用点 ⇒ g_hdr 恒 = true（初始值），把它当"HDR 取值"打印就是在
-//   制造错误证据（实测：SDR 会话打出 hdr_flag=1 src=ngx_hdr(1) ffx12_hdr=0 而 create_flags 含 IsHDR）。
-//
-// ★★ M3 修复（T-8 审核，主会话裁决）：**回退层保守化**。
-//   原实现把 R10G10B10A2_* 与 R16G16B16A16_TYPELESS 一并判成 HDR，而本机**存在 10-bit SDR 会话**
-//   ⇒ 恰好复现 T-8 要消除的形态（10-bit SDR 下误报 HDR，Create_Flags 带 IsHDR 喂给 DLSS）。
-//   裁决：swapchain 探测是首选来源，回退层只在探测失败时生效，因此必须"宁可判 SDR 也不误报 HDR"。
-//   ⇒ 只有浮点 HDR（R16G16B16A16_FLOAT）才在回退层返回 true；
-//     R10G10B10A2_TYPELESS / R10G10B10A2_UNORM / R16G16B16A16_TYPELESS / 其余一律 false（SDR）。
-//   代价（已知、可接受）：真正的 10-bit HDR 会话若探测也失效，会少置一个 IsHDR 标志；
-//   它属于"画质可能不最优"，而反过来是"喂错标志"，后者正是本轮要修的正确性问题。
-// ★★ MINOR-1：探测状态在**函数入口 load 一次**，并把原始三态经 sw_state_out 交给调用方。
-//   · 为什么放在强制模式判断**之前**：日志里的 sw_known / sw_hdr 是"探测到了什么"的取证字段，
-//     与"IsHDR 取什么值"不是一回事。强制模式只改变**决策**，不该让取证字段变成假的 sw_known=0
-//     ——否则 NgxHdr=1/0 的会话里就再也看不到 swapchain 探测结果，恰好是本轮要的证据。
-//   · 为什么**只 load 一次**：两处各自 load 会重新引入撕裂（见下），这正是本条要消除的。
-// ★★ T-11：①②③ 三级改为**读预计算缓存** g_hdr_probe_cache（事件驱动，写入方见
-//   refresh_hdr_probe_cache 的注释）。本函数不再在每帧路径上重复「三次 load + 三层分支」。
-//   · 热路径（src == nullptr，即 flags_input_bits 的每帧调用）：**只有 1 次 atomic load**。
-//   · 冷路径（src != nullptr，仅日志/建 feature 时）：额外读两次 atomic 只为标注**来源**，
-//     这不影响决策、也不在每帧路径上 —— 可观测性保留在冷路径，热路径零额外成本。
-static bool resolve_is_hdr(DXGI_FORMAT color_fmt, const char **src, unsigned *sw_state_out)
+// 2026-12-01（NgxHdr 两态化）：判据只剩 g_hdr_mode —— 1 = 强制 HDR，0 = 强制 SDR（默认 0）。
+//   原 auto 四级探测链（swapchain color space / Windows 显示配置 API / swapchain buffer 格式 /
+//   输入纹理格式）已整段删除：它的读数在装了 OptiScaler 的机器上不可靠，同一场景会出现
+//   IsHDR 时 1 时 0 的抖动；两态化把选择权交回用户，NgxHdr=1 的输出与改动前逐字节相同。
+// g_hdr 保留为「本次决策的回写镜像」（死写清理属阶段 6，本批搬而不改）。
+// 三个来源串的唯一产出点是纯层 ngx_decide::hdr_source_name；本文件不再产出这些字面量。
+// 热路径（src == nullptr，即 flags_input_bits 的每帧调用）只读 g_hdr_mode 与 g_config_warn
+//   的一个位 —— **零 atomic load**，比改动前（1 次）更省。
+static bool resolve_is_hdr(const char **src)
 {
-    // ★ MINOR-1：探测状态是**一个** atomic<unsigned> 里的三态（0=未知 1=SDR 2=HDR），
-    //   所以这里**一次 load** 就拿到完整状态：单次 load 天然无撕裂，
-    //   **不存在「两个变量之间被改写」的窗口**（旧的双 atomic 写法正是错在这里）。
-    //   ★ 本行是**全函数唯一**的 load（g_swapchain_hdr_state），决策与日志共用它。
-    const unsigned sw_state = g_swapchain_hdr_state.load(std::memory_order_relaxed);
-    if (sw_state_out) *sw_state_out = sw_state;   // ★ MINOR-1：**决策与日志共用的唯一一次 load**
-
-    if (g_hdr_mode == 1)
-    {
-        if (src)
-            *src = "forced-on";
-        g_hdr = true;
-        return true;
-    }
-    if (g_hdr_mode == 2)
-    {
-        if (src)
-            *src = "forced-off";
-        g_hdr = false;
-        return false;
-    }
-
-    // ---- auto：①②③ 的预计算结果（T-11：事件驱动，不在每帧重算）----
-    // ① SetColorSpace1 hook（最准）> ② Windows 显示配置 API（T-10）> ③ swapchain buffer 格式（M4-b）。
-    // 三者的合并与优先级由 refresh_hdr_probe_cache() 在**写入点**完成；此处只读一个 atomic。
-    // ★ 为什么 ③ 的判据是「只有 16F 浮点后缓冲才倾向 HDR」：DXGI **没有** GetColorSpace
-    //   （已 grep Windows SDK 10.0.26100.0/shared/dxgi1_4.h：IDXGISwapChain3 只有
-    //   CheckColorSpaceSupport(:121) / SetColorSpace1(:127)），BufferDesc.Format 只是**能力级**信号；
-    //   且本机存在 10-bit SDR 会话 ⇒ 10-bit 一律按 SDR（M3 裁决口径，见上文）。
-    const unsigned cached = g_hdr_probe_cache.load(std::memory_order_relaxed);
-    if (cached != 0)
-    {
-        const bool hdr = (cached == 2);
-        if (src)
-        {
-            // 取证：说明是哪一级贡献的（仍然要能区分，便于实机排查）。
-            // ★ 这两次 load **只在冷路径**（src != nullptr）发生；每帧的 flags_input_bits
-            //   传的是 nullptr ⇒ 热路径上只有上面那一次 cached 的 load。
-            const unsigned sw = g_swapchain_hdr_state.load(std::memory_order_relaxed);
-            if (sw != 0)                     *src = "swapchain";
-            else if (g_displayconfig_hdr_state.load(std::memory_order_relaxed) != 0)
-                                             *src = "displayconfig";
-            else                             *src = "swapchain_format";
-        }
-        g_hdr = hdr;
-        return hdr;
-    }
-
-    // ---- auto：④ 输入纹理格式（最后兜底；见上文的 M3 裁决）----
-    if (src) *src = (color_fmt == DXGI_FORMAT_UNKNOWN) ? "unknown" : "format";
-    const bool fmt_is_hdr = (color_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT);
-    g_hdr = fmt_is_hdr;   // M2：回写镜像，让旧字段（及旧日志判据）与实际决策一致
-    return fmt_is_hdr;
+    const bool invalid = (g_config_warn & kWarnHdrModeInvalid) != 0;
+    const bool is_hdr = ngx_decide::hdr_value(g_hdr_mode);
+    if (src)
+        *src = ngx_decide::hdr_source_name(g_hdr_mode, invalid);
+    g_hdr = is_hdr;   // M2：回写镜像，让旧字段（及旧日志判据）与实际决策一致
+    return is_hdr;
 }
 
 // T-8 M4-a：把 CreateFlags 的**全部可变输入**压成一个位图，供 create_feature 记录、
-// dispatch 第 5 步比对。新增一个可变输入时：在这里加一个 bit，并把记录/比较点都不用动
-// （比较点只比整数）。**这是本文件唯一允许定义该位图的地方**，不要在别处另立一套。
-//   bit0 = IsHDR          （resolve_is_hdr 的决策；T-8）
-//   bit1 = DepthInverted  （ffx12::depth_inverted()；T-9 接线 —— 同样是 CreateFlags 的输入，
-//                          若不纳入判据，换 Ffx12DepthInverted 后不会重建 feature，
-//                          等于 T-9 只在首次 CreateFeature 生效，与 M4 同族）
-//   bit2 = MVJittered     （ffx12::motion_vectors_jittered()；同上）
-enum : unsigned {
-    kFlagsInputIsHdr        = 1u << 0,
-    kFlagsInputDepthInvert  = 1u << 1,
-    kFlagsInputMvJittered   = 1u << 2,
-};
-
+// dispatch 第 5 步比对。新增一个可变输入时：在 ngx_decide 里加一个 bit，再改本文件的位图构造点
+// （记录/比较点只比整数，不用动）。
+// ★★ 阶段 2b A-3：位定义（kFlagsInput*）与「三个 bool → 三个位」的映射**都已搬进纯层**
+//   NgxDecisions.h（宿主单测 8 格穷举）。本文件只引用，不再定义 —— 原先那套 enum 已删除
+//   （两份并存 = 两处漂移，正是本次搬家要消除的东西）。
+//   bit0 = IsHDR（resolve_is_hdr 的决策；T-8）/ bit1 = DepthInverted（T-9 接线：不纳入判据则
+//   换 Ffx12DepthInverted 后不会重建 feature）/ bit2 = MVJittered。
+//
 // M4-a 的热路径取值器：**只算位图，不打日志、不碰 NGX 参数袋**。
 // ★ 为什么不能直接调用 build_create_flags() 来比较：那个函数会打 ngx_hdr_decision（Error 级），
 //   在 dispatch 第 5 步这种每帧路径上调它等于每帧一条日志 ⇒ 日志洪水 + 每帧格式化开销。
 //   本函数是纯计算（只有 resolve_is_hdr 会回写 g_hdr 镜像，那是刻意的），可以安全每帧调用。
-// ★ 位定义与 build_create_flags 里的 ev.bits **必须一致** —— 两者都只从下面这三个来源取，
-//   新增一个可变输入时**两处都要加**（这是本文件第二个也是最后一个需要同步的点）。
-static unsigned flags_input_bits(DXGI_FORMAT color_fmt)
+static unsigned flags_input_bits()
 {
-    unsigned bits = 0;
-    // ★ 不取探测状态快照：本函数只算位图，不打日志（见上方注释）。第 3 参用默认值。
-    // ★★ T-11：这是**每帧**路径（dispatch 第 5 步）。resolve_is_hdr 现在只做
-    //   「1 次 g_hdr_probe_cache 的 atomic load」—— ①②③ 三级的读+判断已搬到写入点
-    //   （refresh_hdr_probe_cache），不再每帧重复；src == nullptr ⇒ 不做来源取证 load。
-    if (resolve_is_hdr(color_fmt, nullptr))          bits |= kFlagsInputIsHdr;
-    if (ffx12::depth_inverted())                     bits |= kFlagsInputDepthInvert;
-    if (ffx12::motion_vectors_jittered())            bits |= kFlagsInputMvJittered;
-    return bits;
+    // ★ 不取探测状态快照：本函数只算位图、不打日志。两个 ini 缓存 accessor **仍各读一次**（次数与重构前
+    //   一致），各进一个临时量后再传参 —— 与重构前的三句依次执行同形。
+    // ★★ 2026-12-01（NgxHdr 两态化）：这是**每帧**路径（dispatch 第 5 步）。resolve_is_hdr 现在只读
+    //   g_hdr_mode（普通 int，配置期写入、运行期只读）与 g_config_warn 的一个位 —— **零 atomic load**；
+    //   src == nullptr ⇒ 不做来源取证。auto 四级探测链已整段删除，本路径不再有缓存/探测读。
+    const bool is_hdr = resolve_is_hdr(nullptr);
+    const bool depth_inv = ffx12::depth_inverted();
+    const bool mv_jit = ffx12::motion_vectors_jittered();
+    return ngx_decide::flags_input_bits(is_hdr, depth_inv, mv_jit);
 }
 
 // flags_input_bits / build_create_flags 共用的一次求值结果。
 // ★ 为什么要"一次求值、多处取用"，而不是让每个调用点各自调 resolve_is_hdr：
-//   resolve_is_hdr 读的是跨线程的 atomic 探测状态（g_swapchain_hdr_state / g_swapchain_format）。
-//   同一个函数里调两次，两次之间写方可能更新 ⇒ 会出现"日志说 A、实际写进 NGX 的是 B"。
+//   resolve_is_hdr 每次调用都按**当时的** g_hdr_mode / g_config_warn 取值；同一个函数里调两次，
+//   两次之间配置状态若变化 ⇒ 会出现"日志说 A、实际写进 NGX 的是 B"。
 //   本次审核的 M2 正是"日志与决策不同源"这一类缺陷，不能再用同样的形态修它。
 struct CreateFlagsEval
 {
@@ -3007,14 +3200,6 @@ struct CreateFlagsEval
     unsigned     bits  = 0;          // 同一组可变输入的位图（M4-a 的重建判据）
     bool         is_hdr = false;     // flags 里 IsHDR 位的来源，供日志取用
     const char  *hdr_src = "?";      // resolve_is_hdr 给出的决策来源
-    unsigned     sw_state = 0;       // ★ MINOR-1：决策所依据的那一次 swapchain 三态
-                                     //   load（0=未知 1=SDR 2=HDR），供日志派生 sw_known/sw_hdr。
-                                     //   与 is_hdr 同源于 resolve_is_hdr 入口的那一次 load
-                                     //   ⇒ **同一次求值内**日志的两个字段不会互相矛盾。
-                                     //   ★ 不是"永远"：强制模式（NgxHdr=1/0）下 is_hdr 由
-                                     //     g_hdr_mode 决定、与 sw_state 无关，此时
-                                     //     is_hdr=1 + sw_hdr=0 是**正常**形态（见 resolve_is_hdr
-                                     //     的 MINOR-1 注释），不是撕裂。
 };
 
 // 3.8.2：九 bit 只设四个。绝不设 DoSharpening（SR_DEPRECATED_SHARPENING 在 MSVC 下
@@ -3048,8 +3233,7 @@ struct CreateFlagsEval
 static CreateFlagsEval build_create_flags(DXGI_FORMAT color_fmt, bool log_decision = true)
 {
     CreateFlagsEval ev;
-    // ★ MINOR-1：把探测状态一并取出 ⇒ 决策（is_hdr）与下方日志（sw_known/sw_hdr）来自同一次 load。
-    ev.is_hdr  = resolve_is_hdr(color_fmt, &ev.hdr_src, &ev.sw_state);
+    ev.is_hdr = resolve_is_hdr(&ev.hdr_src);
     // ---- A 阶段（2026-11-10）：flags 的决策部分搬进纯函数 NgxParamMap.cpp ----
     // ★ 逐位等价：同一组输入（is_hdr / depth_inverted / mv_jittered），输出与
     //   重构前的四行 `|=` **完全相同**，包括那行**恒设**的 MVLowRes。
@@ -3062,25 +3246,25 @@ static CreateFlagsEval build_create_flags(DXGI_FORMAT color_fmt, bool log_decisi
     cf.mv_jittered    = ffx12::motion_vectors_jittered();
     ev.flags = ngx_param_map::map_create_flags(cf).flags;
     // ---- 同一组输入的位图（M4-a）----
-    // ★ 位图**保持原样不搬**：它是本文件的日志/重建判据，不属于 NGX 参数映射；
-    //   且它读的是同一组输入 —— 搬进纯函数反而要把两位配置值再传回来。
-    //   ★ 下面三行的读法（再各读一次 accessor）**与重构前逐字一致**，不改读次数。
-    if (ev.is_hdr)                              ev.bits |= kFlagsInputIsHdr;
-    if (ffx12::depth_inverted())                ev.bits |= kFlagsInputDepthInvert;
-    if (ffx12::motion_vectors_jittered())       ev.bits |= kFlagsInputMvJittered;
+    // ★ 位图是日志/重建判据，不属于 NGX 参数映射；映射已搬进 ngx_decide::flags_input_bits
+    //   （与上面 flags_input_bits 同一份，防两处漂移）。
+    //   ★ 唯一不许搬的是**读数**：下面两个 accessor 仍在这里各读一次（各进一个临时量），与重构前
+    //   逐字同次数、同顺序；并进纯函数 = 少读两次 = 直接破硬边界（两个 accessor 各只许读一次，读数次数不随重构变化）。
+    //   ★ 赋值为什么等价于旧的三条 |=：CreateFlagsEval::bits 的默认成员初始化是 `= 0`（见结构体定义），
+    //   ev 是刚构造的局部量 ⇒ ev.bits 从 0 起，赋值 == 从 0 起 OR。这里**不需要**再加清零。
+    const bool depth_inv = ffx12::depth_inverted();
+    const bool mv_jit = ffx12::motion_vectors_jittered();
+    ev.bits = ngx_decide::flags_input_bits(ev.is_hdr, depth_inv, mv_jit);
     // 1<<4 Reserved_0 / 1<<5 DoSharpening / 1<<6 AutoExposure / 1<<7 AlphaUpscaling / 1<<8 Reserved_8 一律不设
     // T-8：把决策来源打进日志（便于实机排查）。
     // ★★ M1 修复：**必须是 blog::Level::Error**。NgxLogLevel 默认 1 = error，而
     //   ngx_level_of(Info) = 2 ⇒ Info 档位在默认配置下**永不打印**，本行等于不存在，
     //   本轮改动也就无法验收。依据是本文件 log_ngx_core / NgxLogLevel 档位说明注释的明文约定
     //   「取证行必须用 Error，才能在默认 NgxLogLevel=1 下取值」。
-    // ★ MINOR-1：sw_known / sw_hdr **必须由同一次 load 派生**（两个字段名保留 = grep 判据不变）。
-    //   分两次 load 会重新引入撕裂：中间写方可能改写，日志就会打出「known=0 但 hdr=1」
-    //   或「known=1 hdr=0」这类物理上不存在的组合，那正是本条要消除的假证据。
-    //   ★ 已改为复用 resolve_is_hdr 通过 &ev.sw_state 交回的那次 load —— 本函数**不再自己 load**。
-    //   ★ ev.sw_state 是 resolve_is_hdr **入口处**那唯一一次 load 的原始值，因此它描述的是
-    //     「swapchain 探测到了什么」，**与是否处于强制模式无关**：NgxHdr=1/0 时 sw_known/sw_hdr
-    //     仍然如实反映探测结果（改动前正是如此，本项改动不改变这两个字段的语义）。
+    // ★★ 2026-12-01（NgxHdr 两态化）：删 sw_known= / sw_hdr= 两个字段 —— 它们的观测源
+    //   （swapchain 与显示器探测两个三态原子）已随 auto 四级探测链删除。
+    //   src 现在只有三个值（forced-on / forced-off / invalid-fallback），mode 只打 0/1；
+    //   sw_fmt 保留（它来自 g_swapchain_format，该全局按契约 §1.2 不动）。
     // ★★ 2026-11-13（独立审查第 3 条）：**只有 log_decision 为真才格式化并打印**。
     //   失败判据那一路（dispatch 的 feature_create_failed 分支）传 false ⇒
     //   一旦锁存就不再每帧刷这条 Error 日志。
@@ -3091,73 +3275,14 @@ static CreateFlagsEval build_create_flags(DXGI_FORMAT color_fmt, bool log_decisi
     if (log_decision)
     {
         log_ngx_core(blog::Level::Error,
-                     L"ngx_hdr_decision is_hdr=%d src=%hs mode=%d sw_known=%d sw_hdr=%d "
-                     L"sw_fmt=%u color_fmt=%d depth_inv=%d flags=0x%X",
+                     L"ngx_hdr_decision is_hdr=%d src=%hs mode=%d sw_fmt=%u color_fmt=%d "
+                     L"depth_inv=%d flags=0x%X",
                      ev.is_hdr ? 1 : 0, ev.hdr_src, g_hdr_mode,
-                     (ev.sw_state != 0) ? 1 : 0,
-                     (ev.sw_state == 2) ? 1 : 0,
                      g_swapchain_format.load(std::memory_order_relaxed),
                      static_cast<int>(color_fmt),
-                     (ev.bits & kFlagsInputDepthInvert) ? 1 : 0, ev.flags);
+                     (ev.bits & ngx_decide::kFlagsInputDepthInvert) ? 1 : 0, ev.flags);
     }
     return ev;
-}
-
-// 3.8.3 六档映射。一律返回枚举名，不写整数字面量（防 Ffx12CameraNear 式静默失效）。
-// 本机 3840/1920 = 2.0 => 落 MaxPerf。
-static NVSDK_NGX_PerfQuality_Value quality_from_ratio(std::uint32_t render_w, std::uint32_t display_w)
-{
-    if (render_w == 0) return NVSDK_NGX_PerfQuality_Value_MaxPerf;   // 防御除零
-
-    const float ratio = static_cast<float>(display_w) / static_cast<float>(render_w);
-    if (ratio > 2.0f && ratio <= 3.0f) return NVSDK_NGX_PerfQuality_Value_UltraPerformance;
-    if (ratio > 1.7f && ratio <= 2.0f) return NVSDK_NGX_PerfQuality_Value_MaxPerf;      // <- 本机 2.0x
-    if (ratio > 1.5f && ratio <= 1.7f) return NVSDK_NGX_PerfQuality_Value_Balanced;
-    if (ratio > 1.3f && ratio <= 1.5f) return NVSDK_NGX_PerfQuality_Value_MaxQuality;
-    if (ratio > 1.0f && ratio <= 1.3f) return NVSDK_NGX_PerfQuality_Value_UltraQuality;
-    // 2026-11-13（ratio > 3.0 的档位归属）：原本落本函数末尾的 else ⇒ DLAA（不放大），
-    //   改为 UltraPerformance。
-    // 为什么：渲染精度 0.2（ratio 5.0）/ 0.3（ratio 3.33）的 render 尺寸低于所有档位的
-    //   optimal 区间 ⇒ 区间查询必然 no_interval ⇒ 落这条回退分支。这两个倍率对应的是
-    //   "极端降采样"，语义上属于最高档的 UltraPerformance，而 DLAA 是"不放大"的档位，
-    //   与 3.3x / 5x 的实际倍率不符。本改动的目的是让档位与倍率的语义一致，
-    //   **不是**改善画质。
-    // 实测：这两个精度声明 UltraPerformance 后 create_feature 均 ok=1；与改前声明 DLAA 相比，
-    //   画面观感差异很小，未做两者的 A/B 量化对比 ⇒ **画质优劣未验证**，不要据此宣称提升。
-    // ★ 一条被证伪的推断：曾认为「实际倍率超出档位名义能力时 NGX 会拒绝」（0.2 需 5x、
-    //   0.3 需 3.3x，而 UltraPerformance 名义 3x）。实测两者均 ok=1 ⇒ NGX 未拒绝。
-    //   证据只有这两个尺寸，不要据此断言 NGX 对所有尺寸都放宽。
-    if (ratio > 3.0f) return NVSDK_NGX_PerfQuality_Value_UltraPerformance;
-    // ratio <= 1.0（render >= display：原分辨率或超采样）必须留 DLAA —— 这是唯一
-    //   "不放大"的档位。若与上面合并成同一个 else，会把它错选成 UltraPerformance
-    //   （放大 3x），画面对不上。当前档位表最大 0.999（ratio 1.001 > 1.0）不触发，
-    //   属"碰巧安全"，不是结构安全 ⇒ 两个分支必须分开。
-    return NVSDK_NGX_PerfQuality_Value_DLAA;
-}
-
-// 2026-11-13（0.8~0.999 渲染精度超分失效）：UltraQuality 兜底成 MaxQuality。
-// 为什么：DLSS 的 UltraQuality 对应固定 ratio ≈ 1.30，而 quality_from_ratio 把整个
-//   1.0~1.3 区间都映射到它。实测这些精度（ratio = display_w / render_w）：
-//   0.9 ⇒ ratio 1.11 ⇒ CreateFeature 失败，rc=0xBAD00010
-//   = NVSDK_NGX_Result_FAIL_UnsupportedParameter（nvsdk_ngx_defs.h:169）
-//   —— NGX 认为「声明的档位」与「实际分辨率」不符。
-//   0.7 ⇒ ratio 1.43 落 MaxQuality，故不受影响，修复前后都正常。
-//   （0.8 ⇒ 1.25、0.999 ⇒ 1.0016 与本条同落 UltraQuality 分支，但**未单独实测**；
-//    当时它们的失败记录在另一份环境日志里，未随仓库分发。）
-// 依据：上游 OptiScaler 同样在 CreateFeature 前做这一转换
-//   （upscalers/dlss/DLSSFeature.cpp:254-259，PerfQualityValue == UltraQuality 无条件改 MaxQuality）。
-// 注意：本文件是全仓唯一使用 quality_from_ratio 的地方，共两个调用点 —— Set()（下方 create_feature）
-//   与 diag_check_create_params 的回读校验。两处都已走本函数，因此 CreateFeature 路径上
-//   UltraQuality 不再到达 NGX（这是本修复的目的）；quality_from_ratio 自己的六档表未改。
-//   「MaxQuality 能接受 1.0~1.5 之间的任意 ratio」是**推断**（由 quality_from_ratio 相邻两条
-//   区间 1.0~1.3 与 1.3~1.5 合并得出、并经 0.9 实机验证），不是逐档实测。
-//   取舍：宁可保守选低一档，也不要 CreateFeature 失败导致整场上采样失效。
-// ★ 本函数必须同时用于 Set() 与 diag_check_create_params 的回读校验，否则对账会误报 set_mismatch。
-static NVSDK_NGX_PerfQuality_Value perf_quality_for_create(NVSDK_NGX_PerfQuality_Value q)
-{
-    if (q == NVSDK_NGX_PerfQuality_Value_UltraQuality)
-        return NVSDK_NGX_PerfQuality_Value_MaxQuality;
-    return q;
 }
 
 // ============================================================================
@@ -3242,8 +3367,8 @@ const char *g_query_params_fail = nullptr;   // "no_entry" / "no_params" / "shar
 //
 // ★★ 本文件里有两级**不同**的"粘滞失败"，不要混为一谈（2026-11-13 补记）：
 //    ① 本结构的 q[]/fails = **半粘滞**：refresh_optimal_ranges 里 c.valid 是**无条件**置 true
-//       （不看成功性），fails 只用于日志与验收 ⇒ 一旦首查六档全失败，只要 display 尺寸不变，
-//       就一直命中缓存、一直回退比例表，**不会重试**；直到尺寸再变才重新查一次。
+//       （不看成功性），fails 同时用于缓存命中路径反算 ranges_ok ⇒ 一旦首查六档全失败，只要
+//       display 尺寸不变，就一直命中缓存、一直回退比例表，**不会重试**；直到尺寸再变才重查一次。
 //    ② g_query_params_fail（下方）= **真粘滞**：查询对象本身建不起来（入口缺失 / 返回空 /
 //       单例共享），记下原因后全局永久放弃，直到 shutdown_all 才清。
 //    ⇒ 两者后果不同：①是"这一组 display 尺寸下没有区间可用"（换尺寸即可恢复），
@@ -3252,7 +3377,7 @@ struct OptimalRangeCache
 {
     bool          valid = false;
     std::uint32_t dw = 0, dh = 0;
-    int           fails = 0;                       // 本批查询里失败的档位数（日志/验收用）
+    int           fails = 0;                       // 本批查询里失败的档位数（日志 + 反算 ranges_ok 用）
     ngx_param_map::RangeQuery q[ngx_param_map::kPerfQualityCount] {};
 };
 OptimalRangeCache g_pq_range_cache;
@@ -3387,12 +3512,11 @@ static bool ensure_query_params(const char **why)
 //      Get(name, float*)。语义一一对应（见 nvsdk_ngx_params.h:53-74 的接口定义）。
 //   ② 上游不检查每次 Get 的返回值；这里记录最后一次的 rc 并在退化区间上返回失败
 //      （宁可不选该档，也不要拿 0 当区间 —— 那会被判成"不包含"，等价于静默降档）。
-//   ③ Sharpness 照上游取回，但**不使用**：本次只改"选哪个档"，不碰锐化。
+//   ③ 不再取回 Sharpness：原实现取回后也不使用（出参恒为 nullptr），2026-12-04 连同出参一起删除。
 static bool query_dlss_optimal_range(NVSDK_NGX_Parameter *p,
                                      std::uint32_t display_w, std::uint32_t display_h,
                                      int perf_quality,
-                                     ngx_param_map::RenderRange *out,
-                                     float *sharpness_out)
+                                     ngx_param_map::RenderRange *out)
 {
     if (p == nullptr || out == nullptr)
         return false;
@@ -3463,17 +3587,6 @@ static bool query_dlss_optimal_range(NVSDK_NGX_Parameter *p,
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, gr);
     // ★ 老 DLL 没有这四个键时 Get 返回失败，上面的初始化让 max=min=optimal（与上游同口径）。
 
-    if (sharpness_out != nullptr)
-    {
-        float sharp = 0.0f;
-        // 本块只有一次调用 ⇒ 先取 rc、再按原判据回填（trip 证据不会被下一次调用抹掉）。
-        const NVSDK_NGX_Result sharp_rc =
-            ngxguard::get_f32(p, NVSDK_NGX_Parameter_Sharpness, &sharp, &gr);
-        NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Sharpness, gr);
-        if (sharp_rc == NVSDK_NGX_Result_Success)
-            *sharpness_out = sharp;
-    }
-
     out->opt_w = ow; out->opt_h = oh;
     out->min_w = mnw; out->min_h = mnh;
     out->max_w = mxw; out->max_h = mxh;
@@ -3514,7 +3627,7 @@ static int refresh_optimal_ranges(std::uint32_t display_w, std::uint32_t display
     for (int i = 0; i < ngx_param_map::kPerfQualityCount; ++i)
     {
         ngx_param_map::RenderRange r {};
-        if (!query_dlss_optimal_range(g_query_params, display_w, display_h, i, &r, nullptr))
+        if (!query_dlss_optimal_range(g_query_params, display_w, display_h, i, &r))
             continue;                        // 该档查询失败：q[i].ok 保持 false
         c.q[i].ok = true;
         c.q[i].range = r;
@@ -3532,7 +3645,8 @@ static int refresh_optimal_ranges(std::uint32_t display_w, std::uint32_t display
     c.fails = ngx_param_map::kPerfQualityCount - ok_count;
     // ★ 半粘滞（见 OptimalRangeCache 的注释）：本行**无条件**置位，即使上面六档全部失败也一样
     //   ⇒ 同一 display 尺寸下不再重试，一直回退比例表；尺寸一变才重来。
-    //   fails 只用于日志与验收，不参与任何判据。
+    //   fails 同时用于缓存命中路径反算 ranges_ok（kPerfQualityCount - fails），因此**参与判据**；
+    //   改它等于改出口①的判据。
     c.valid = true;                          // ★ 只缓存"已经查过"这个事实，不缓存成功性
     return ok_count;
 }
@@ -3540,69 +3654,49 @@ static int refresh_optimal_ranges(std::uint32_t display_w, std::uint32_t display
 // 选档链：区间查询优先，任何异常都回退到既有的比例表 + 兜底。
 // 形参顺序刻意与 NgxInstance 的字段顺序一致（rw, rh, dw, dh）—— 四个尺寸都是
 // std::uint32_t，传反了编译器不报错，只能用命名与顺序来防。
-// ★ 两个调用点（create_feature 的 Set、diag_check_create_params 的回读校验）**必须**
-//   都调本函数，否则期望值与实际写入值不同源 ⇒ set_mismatch 误报。
-//   本函数是**纯函数式**的：不写 g_params、不改实例、不碰资源与生命周期。
+// ★ 三个调用点（make_feature_input_key_from、create_feature 的 Set、diag_check_create_params
+//   的回读校验）**必须**都调本函数，否则期望值与实际写入值不同源 => set_mismatch 误报。
+//   本函数是**纯函数式**的：不写 g_params、不改实例、不碰资源与生命周期；
+//   三条出口的判据全在 ngx_param_map::decide_create_quality（纯函数层，有单测）。
 static int resolve_create_quality(std::uint32_t render_w, std::uint32_t render_h,
                                   std::uint32_t display_w, std::uint32_t display_h,
                                   bool log_decision)
 {
-    // ---- 回退路径（与改动前逐字等价）----
-    // quality_from_ratio 的两参是 (render_w, display_w)，与既有调用点同序。
-    const auto fallback = [&]()
-    {
-        return static_cast<int>(perf_quality_for_create(quality_from_ratio(render_w, display_w)));
-    };
+    const int ranges_ok = refresh_optimal_ranges(display_w, display_h);
+    const ngx_param_map::QualityDecision d = ngx_param_map::decide_create_quality(
+        g_pq_range_cache.q, ngx_param_map::kPerfQualityCount, ranges_ok, render_w, render_h,
+        display_w);
 
-    const int ok_count = refresh_optimal_ranges(display_w, display_h);
-    if (ok_count == 0)
-    {
-        if (log_decision)
-        {
-            log_ngx_core(blog::Level::Error,
-                         L"ngx_core pq_select mode=ratio pq=%d r=%ux%u d=%ux%u "
-                         L"reason=query_unavailable",
-                         fallback(), render_w, render_h, display_w, display_h);
-        }
-        return fallback();
-    }
+    if (!log_decision)
+        return d.pq;
 
-    const ngx_param_map::QualityPick pick =
-        ngx_param_map::pick_quality_from_ranges(g_pq_range_cache.q,
-                                                ngx_param_map::kPerfQualityCount,
-                                                render_w, render_h);
-    if (!pick.matched)
+    switch (d.path)
     {
-        // 六档的区间都不包含当前 render 尺寸。**不能**瞎猜一个档：回退到比例表，
-        // 至少保住改动前的可用性 —— 这是硬要求。
-        if (log_decision)
-        {
-            log_ngx_core(blog::Level::Error,
-                         L"ngx_core pq_select mode=ratio pq=%d r=%ux%u d=%ux%u "
-                         L"reason=no_interval ranges_ok=%d",
-                         fallback(), render_w, render_h, display_w, display_h, ok_count);
-        }
-        return fallback();
-    }
-
-    // ★ 仍要过 perf_quality_for_create：它是"最后一道兜底"（保留不动）。
-    //   区间查询若把 UltraQuality 选出来，仍按 b632cc5 的口径改成 MaxQuality ——
-    //   实测 UltraQuality 在多个精度下都被 NGX 拒绝（0xBAD00010），在拿到
-    //   "区间查询选出的 UltraQuality 能建成功"的实机证据之前，不放宽这一步。
-    const int final_pq = static_cast<int>(
-        perf_quality_for_create(static_cast<NVSDK_NGX_PerfQuality_Value>(pick.index)));
-    if (log_decision)
-    {
-        // pq= 是验收字段（日志里的 pq= 必须与区间查询结果一致）；
-        // picked= 是区间查询的原始结论，两者不同即说明被 perf_quality_for_create 改写。
+    case ngx_param_map::QualityPath::ratio_query_unavailable:
+        log_ngx_core(blog::Level::Error,
+                     L"ngx_core pq_select mode=ratio pq=%d r=%ux%u d=%ux%u reason=query_unavailable",
+                     d.pq, render_w, render_h, display_w, display_h);
+        break;
+    case ngx_param_map::QualityPath::ratio_no_interval:
+        log_ngx_core(blog::Level::Error,
+                     L"ngx_core pq_select mode=ratio pq=%d r=%ux%u d=%ux%u "
+                     L"reason=no_interval ranges_ok=%d",
+                     d.pq, render_w, render_h, display_w, display_h, ranges_ok);
+        break;
+    case ngx_param_map::QualityPath::interval:
+        // pq= 是验收字段（必须与写进参数袋的值一致）；picked= 是区间查询的原始结论，
+        // 两者不同即说明被兜底改写；rewrite= 说明改写是「做了」还是「被区间否证后放弃」。
+        // ★ rewrite=skipped_target_out_of_range 时 pq= 会等于 picked=，这不是漏改写。
         log_ngx_core(blog::Level::Error,
                      L"ngx_core pq_select mode=interval picked=%d picked_name=%hs pq=%d pq_name=%hs "
-                     L"r=%ux%u d=%ux%u tol=%ux%u ranges_ok=%d",
-                     pick.index, ngx_param_map::perf_quality_name(pick.index),
-                     final_pq, ngx_param_map::perf_quality_name(final_pq),
-                     render_w, render_h, display_w, display_h, pick.tol_w, pick.tol_h, ok_count);
+                     L"r=%ux%u d=%ux%u tol=%ux%u ranges_ok=%d rewrite=%hs",
+                     d.picked, ngx_param_map::perf_quality_name(d.picked),
+                     d.pq, ngx_param_map::perf_quality_name(d.pq),
+                     render_w, render_h, display_w, display_h, d.tol_w, d.tol_h, ranges_ok,
+                     d.rewrite);
+        break;
     }
-    return final_pq;
+    return d.pq;
 }
 
 // 3.8.3：v1 六档全设同一值（等价于 OptiScaler 的 RenderPresetForAll）。
@@ -3623,17 +3717,17 @@ static void apply_render_preset(int v)
     //   一个函数体只声明一个出参局部量，6 处共用（SDS §2.4）。
     //   顺序与键名逐字保留：DLAA → Quality → Balanced → Performance → UltraPerformance → UltraQuality。
     NgxGuardResult gr {};
-    ngxguard::set_i32(g_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, v, &gr);
+    ngxguard::set_typed<ngxguard::kParamPresetDLAA>(g_params, v, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, gr);
-    ngxguard::set_i32(g_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality, v, &gr);
+    ngxguard::set_typed<ngxguard::kParamPresetQuality>(g_params, v, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality, gr);
-    ngxguard::set_i32(g_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced, v, &gr);
+    ngxguard::set_typed<ngxguard::kParamPresetBalanced>(g_params, v, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced, gr);
-    ngxguard::set_i32(g_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance, v, &gr);
+    ngxguard::set_typed<ngxguard::kParamPresetPerformance>(g_params, v, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance, gr);
-    ngxguard::set_i32(g_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance, v, &gr);
+    ngxguard::set_typed<ngxguard::kParamPresetUltraPerformance>(g_params, v, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance, gr);
-    ngxguard::set_i32(g_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality, v, &gr);
+    ngxguard::set_typed<ngxguard::kParamPresetUltraQuality>(g_params, v, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality, gr);
 }
 
@@ -3655,8 +3749,9 @@ static void apply_render_preset(int v)
 
 // 从**已有的**一次 CreateFlagsEval 求值构造 key —— 供 create_feature 失败路径复用：
 //   那里已经为 Set() 调过一次 build_create_flags（存进 flag_eval），再调一次会多打一条
-//   ngx_hdr_decision、且两次求值之间探测状态可能被写方改写（CreateFlagsEval 的注释记过
-//   这个"M2 同族"的撕裂风险）。所以失败路径必须走本重载，**不要**在那里另调一次。
+//   ngx_hdr_decision（Error 级）、且两次求值之间 g_hdr_mode / g_config_warn 若被配置重读
+//   改写（CreateFlagsEval 的注释记过这个"M2 同族"的撕裂风险），两份结果就会不同。
+//   所以失败路径必须走本重载，**不要**在那里另调一次。
 static CreateFeatureInputKey make_feature_input_key_from(const NgxInstance &inst,
                                                          const CreateFlagsEval &ev)
 {
@@ -3676,9 +3771,9 @@ static CreateFeatureInputKey make_feature_input_key_from(const NgxInstance &inst
     k.render_preset = g_render_preset;
     k.create_flags  = ev.flags;
     // 2026-11-13（独立审查第 5 条）：**格式也是 CreateFeature 的输入**，必须进 key。
-    //   反例：后缓冲 R10G10B10A2 → R16G16B16A16_FLOAT。两者在 resolve_is_hdr 的回退层
-    //   取值不同，但只要 IsHDR 位恰好不变（例如 swapchain 探测成功且判 SDR），
-    //   create_flags 就不变 ⇒ 旧 key 判"相同"⇒ 该重试的自愈被漏掉。
+    //   反例：后缓冲 R10G10B10A2 → R16G16B16A16_FLOAT。两态化后 IsHDR 只由 NgxHdr 决定，
+    //   格式怎么变它都不动（NgxHdr=0 时两个格式都是 SDR），create_flags 也就不变
+    //   ⇒ 旧 key 判"相同"⇒ 该重试的自愈被漏掉。
     //   格式另外还决定资源池按什么建（create_pool 直接读 inst.color_fmt/output_fmt），
     //   所以它对本判据是"实打实的输入"，不是旁证。
     //   ★ 取 inst 的字段而不是形参：与 create_feature 里 Set() 的取值来源同源
@@ -3865,85 +3960,117 @@ static bool zc_color_in_om_set(ID3D11DeviceContext *ctx, ID3D11Texture2D *color)
 }
 
 // 判据求值：每帧一次，结果**写进实例**（决策缓存），四个使用点只读。
+// 2026-11-30（阶段 2b A-6）：判定树已搬进 ngx_decide::zc_gate_early / zc_decide_dir，本函数只剩
+//   ① 采集事实（纯 bool）② 调纯函数 ③ 按返回值写实例字段（8 个宽串字面量逐字节不变）。
+//   ★ 采集成序是硬约束，不是风格：zc_same_device 解引用纹理指针，只能在非空闸门之后调用；
+//   zc_texture_ok / zc_color_in_om_set 是逐帧 D3D 调用，调用次数必须与搬家前逐路径相同 ⇒ 纯层只收
+//   bool，这三个函数的返回值**不许**提前算好当实参（会把短路省掉的调用变成必做）。
 static void zc_evaluate(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
                         const D3D11_TEXTURE2D_DESC &cdesc, const D3D11_TEXTURE2D_DESC &odesc,
                         NgxInstance &inst)
 {
-    // 先复位：任何一条不成立都必须留下与事实一致的原因，不允许残留上一帧的 ok/reason。
+    // 步 1：先复位：任何一条不成立都必须留下与事实一致的原因，不允许残留上一帧的 ok/reason。
     inst.zc_in_ok      = false;
     inst.zc_out_ok     = false;
     inst.zc_reason_in  = L"off";
     inst.zc_reason_out = L"off";
 
-    // ① 键=0 ⇒ 立即返回（**零 D3D 调用**，R-11）
-    if (!zero_copy_requested())
-        return;
-    // 粘滞关闭（D2）：一次 zc 归因的 eval 失败后，本进程不再尝试。
-    //   reason 仍写 off（语义是「未生效」），而「为什么未生效」由那条一次性的
-    //   ngx_zero_copy fail 行回答 —— 它带着 rc 与当帧的 reason_in/out。
-    if (g_zero_copy_disabled.load(std::memory_order_relaxed))
-        return;
-    // ② 后端必须是 ngx —— 读**解析后的**值，不读 ini 原文（口径单一，同 cross_key_reuse）
-    if (ffx12::backend() != ffx12::BackendKind::Ngx)
+    // 步 2：四个廉价读取各恰好一次（纯层不读任何 g_*）。★ 诚实标注（计划 v2.2/N-5）：零拷贝关闭时
+    //   旧代码在第一条 return 就返回、不会读后三个；改成无条件读 = 净新增 1 次 relaxed atomic load +
+    //   1 次跨 TU 调用 + 1 次 bool 读（三者都不含 D3D 调用，不违反零拷贝路径「每帧不新增 D3D 查询」的既有约束），但**未实机测量**。
+    const bool zc_req         = zero_copy_requested();
+    const bool zc_sticky      = g_zero_copy_disabled.load(std::memory_order_relaxed);
+    const bool backend_is_ngx = (ffx12::backend() == ffx12::BackendKind::Ngx);
+    const bool passthrough    = g_passthrough;
+
+    // 步 3：第一级闸门（①–④）。off 同时承接「键=0」与「粘滞关闭」（旧代码两者都只 return、都不写
+    //   reason ⇒ 复位四行写的 off 就是它们的最终值；合并是有意的，见头注）。
+    ngx_decide::ZcEarlyFacts facts {
+        .zc_requested       = zc_req,
+        .zc_sticky_disabled = zc_sticky,
+        .backend_is_ngx     = backend_is_ngx,
+        .passthrough        = passthrough,
+        .color_null         = false,   // 后三个 false 是占位：真正的值在零拷贝第一级闸门 pass 之后才填（见步 4）
+        .output_null        = false,
+        .same_tex           = false,
+    };  // ★ 2026-11-30（B-8a）：指定初始化器；位置聚合换序会静默调包语义（6c 实测），成员换序 ⇒ error C5337（NgxDecisions.h 里已升级，见该处 #pragma）。
+    const ngx_decide::ZcEarly early = ngx_decide::zc_gate_early(facts);
+    if (early != ngx_decide::ZcEarly::pass)
     {
-        inst.zc_reason_in  = L"not_ngx";
-        inst.zc_reason_out = L"not_ngx";
+        if (early == ngx_decide::ZcEarly::not_ngx)
+        {
+            inst.zc_reason_in  = L"not_ngx";
+            inst.zc_reason_out = L"not_ngx";
+        }
+        else if (early == ngx_decide::ZcEarly::passthrough)
+        {
+            inst.zc_reason_in  = L"passthrough";
+            inst.zc_reason_out = L"passthrough";
+        }
         return;
     }
-    // ③ passthrough 时 NGX 根本不接管本帧（第 0 步就返回），零拷贝无意义
-    if (g_passthrough)
-    {
-        inst.zc_reason_in  = L"passthrough";
-        inst.zc_reason_out = L"passthrough";
-        return;
-    }
-    // ④ 非空（dispatch 第 1 步已判过，此处只是让判据自洽：本函数不依赖调用顺序）
-    if (in.color == nullptr || in.output_target == nullptr)
+
+    // 步 4：三个纯指针 fact（判空 / 比较，无 D3D、无解引用）—— 只在第一级 pass 之后才填，与旧代码
+    //   「非空 → 同纹理」次序一致；第二次调用只为把后三个 fact 送进同一棵闸门树（计划 §A-6「最终形态」
+    //   写死的两调用形态，不改变任何路径的 D3D 调用次数）。
+    facts.color_null  = (in.color == nullptr);
+    facts.output_null = (in.output_target == nullptr);
+    facts.same_tex    = (static_cast<const void *>(in.color) == static_cast<const void *>(in.output_target));
+    const ngx_decide::ZcEarly late = ngx_decide::zc_gate_early(facts);
+    if (late == ngx_decide::ZcEarly::null_tex)
     {
         inst.zc_reason_in  = L"null";
         inst.zc_reason_out = L"null";
         return;
     }
-    // ⑥ 两张不能是同一张资源（同一资源同时当 Color(SRV) 与 Output(UAV) 是 UB）
-    if (static_cast<const void *>(in.color) == static_cast<const void *>(in.output_target))
+    if (late == ngx_decide::ZcEarly::same_tex)
     {
         inst.zc_reason_in  = L"same_tex";
         inst.zc_reason_out = L"same_tex";
         return;
     }
-    // ⑤ 设备一致（逐方向：只有失败的那一侧写 device）
+
+    // 步 5：设备一致（逐方向：只有失败的那一侧写 device）。两行**无条件各调一次**，与旧代码
+    //   与重构前「两个方向各查一次设备」的调用次数逐路径一致；zc_same_device 会解引用纹理指针 ⇒ 必须排在非空闸门之后。
     const bool color_dev = zc_same_device(in.color);
     const bool out_dev   = zc_same_device(in.output_target);
 
-    // ⑦–⑬ 颜色方向
-    if (!color_dev)
+    // 步 6 颜色方向（⑦–⑬）：两行 && 短路保留原调用条件 —— zc_texture_ok 只在 color_dev 为真时才调；
+    //   zc_color_in_om_set 只在 color_dev && desc_ok_in 时才调（OM 查询逐帧 D3D，多调一次就是多一组
+    //   查询）。★ 不要改成「先算三个结果再传参」。
+    const bool desc_ok_in = color_dev &&
+        zc_texture_ok(cdesc, inst.rw, inst.rh, inst.color_fmt, D3D11_BIND_SHADER_RESOURCE,
+                      &inst.zc_reason_in);
+    const bool om_in = desc_ok_in && zc_color_in_om_set(ctx, in.color);
+    const ngx_decide::ZcDir dir_in = ngx_decide::zc_decide_dir(color_dev, desc_ok_in, om_in);
+    if (dir_in == ngx_decide::ZcDir::device)
         inst.zc_reason_in = L"device";
-    else if (zc_texture_ok(cdesc, inst.rw, inst.rh, inst.color_fmt,
-                           D3D11_BIND_SHADER_RESOURCE, &inst.zc_reason_in))
+    else if (dir_in == ngx_decide::ZcDir::om_bound)
     {
-        if (zc_color_in_om_set(ctx, in.color))
-        {
-            // ⑬ 颜色在 OM 集合里：拒绝。此时这张纹理正被当作 RTV 写，
-            //   而 NGX 会把它当 SRV 读 —— 假拒绝只损失一半收益，方向安全。
-            // ★ 已知未覆盖（与输出方向同理）：这里只查 OM，不查「是否同时被绑成 UAV」。若游戏
-            //   把同一张纹理也绑成 UAV，NGX 的 SRV 读与那个 UAV 写并发属于未定义读。诊断构建有
-            //   一条只记录不处置的取证行覆盖**输出**方向（`ngx_zero_copy uav_hit`）；颜色方向
-            //   目前只有本行注释作为已知风险登记（本项未验证、无修复计划）。
-            inst.zc_reason_in = L"om_bound";
-        }
-        else
-        {
-            inst.zc_in_ok     = true;
-            inst.zc_reason_in = L"ok";
-        }
+        // ⑬ 颜色在 OM 集合里：拒绝。此时这张纹理正被当作 RTV 写，
+        //   而 NGX 会把它当 SRV 读 —— 假拒绝只损失一半收益，方向安全。
+        // ★ 已知未覆盖（与输出方向同理）：这里只查 OM，不查「是否同时被绑成 UAV」。若游戏
+        //   把同一张纹理也绑成 UAV，NGX 的 SRV 读与那个 UAV 写并发属于未定义读。诊断构建有
+        //   一条只记录不处置的取证行覆盖**输出**方向（`ngx_zero_copy uav_hit`）；颜色方向
+        //   目前只有本行注释作为已知风险登记（本项未验证、无修复计划）。
+        inst.zc_reason_in = L"om_bound";
     }
-    // (zc_texture_ok 失败时它已写好具体原因 desc/bind/format/size，此处不覆盖)
+    else if (dir_in == ngx_decide::ZcDir::ok)
+    {
+        inst.zc_in_ok     = true;
+        inst.zc_reason_in = L"ok";
+    }
+    // (dir_in == desc_fail：zc_texture_ok 失败时它已写好具体原因 desc/bind/format/size，此处不覆盖)
 
-    // ⑦–⑫ 输出方向（★ 没有 OM 判据：输出在 OM 集合里是常态，由第 10b 步解绑保护）
-    if (!out_dev)
+    // 步 6 输出方向（⑦–⑫；★ 没有 OM 判据：输出在 OM 集合里是常态，由第 10b 步解绑保护）。
+    //   in_om_set 恒传 false —— 全文件 zc_color_in_om_set 只有颜色方向一处调用（账本按调用计数钉住）。
+    const bool desc_ok_out = out_dev &&
+        zc_texture_ok(odesc, inst.dw, inst.dh, inst.output_fmt, D3D11_BIND_UNORDERED_ACCESS,
+                      &inst.zc_reason_out);
+    const ngx_decide::ZcDir dir_out = ngx_decide::zc_decide_dir(out_dev, desc_ok_out, false);
+    if (dir_out == ngx_decide::ZcDir::device)
         inst.zc_reason_out = L"device";
-    else if (zc_texture_ok(odesc, inst.dw, inst.dh, inst.output_fmt,
-                           D3D11_BIND_UNORDERED_ACCESS, &inst.zc_reason_out))
+    else if (dir_out == ngx_decide::ZcDir::ok)
     {
         inst.zc_out_ok     = true;
         inst.zc_reason_out = L"ok";
@@ -4084,7 +4211,7 @@ static bool create_feature(NgxInstance &inst, const ffx12::FrameInput &in,
     // 偏离 2（T-3 强制要求，E1 实测）：NGX 的 CreateFeature 完全不校验 resource 参数 ——
     //   四个纹理全传 nullptr 仍返回 0x1 Success 并给出有效 handle。若 T-5 接线出错，
     //   本函数会打出一条 ok=1 的假成功日志，而后续 EvaluateFeature 的失败码无法区分
-    //   「参数错」还是「资源空」（同源证据：SDS :231 的 F-47b）。
+    //   「参数错」还是「资源空」（同源证据：EvaluateFeature 对这两类失败共用同一个失败码，无法据码反推）。
     //   => 四资源各做一次显式空判；缺哪个就把名字打出来，且与 ok=1 行可区分。
     {
         std::string missing;
@@ -4125,41 +4252,42 @@ static bool create_feature(NgxInstance &inst, const ffx12::FrameInput &in,
     // 2026-11-24（T2b）：本函数剩余的 8 处虚表写入改走 SEH 守卫。
     //   inst.rw/rh/dw/dh 都是 std::uint32_t（struct NgxInstance 字段声明）⇒ unsigned int 重载
     //   （params.h:58）⇒ set_u32。写成 set_i32 会静默改槽、编译零告警（SDS §2.2b）。
-    ngxguard::set_u32(g_params, NVSDK_NGX_Parameter_Width, inst.rw, &gr);
+    ngxguard::set_typed<ngxguard::kParamWidth>(g_params, inst.rw, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Width, gr);
-    ngxguard::set_u32(g_params, NVSDK_NGX_Parameter_Height, inst.rh, &gr);
+    ngxguard::set_typed<ngxguard::kParamHeight>(g_params, inst.rh, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Height, gr);
     // 2. OutWidth / OutHeight
-    ngxguard::set_u32(g_params, NVSDK_NGX_Parameter_OutWidth, inst.dw, &gr);
+    ngxguard::set_typed<ngxguard::kParamOutWidth>(g_params, inst.dw, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_OutWidth, gr);
-    ngxguard::set_u32(g_params, NVSDK_NGX_Parameter_OutHeight, inst.dh, &gr);
+    ngxguard::set_typed<ngxguard::kParamOutHeight>(g_params, inst.dh, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_OutHeight, gr);
     // 3. Render.Subrect.Dimensions（= 无动态分辨率时的全屏子矩形）
-    ngxguard::set_u32(g_params, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, inst.rw, &gr);
+    ngxguard::set_typed<ngxguard::kParamSubrectWidth>(g_params, inst.rw, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, gr);
-    ngxguard::set_u32(g_params, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, inst.rh, &gr);
+    ngxguard::set_typed<ngxguard::kParamSubrectHeight>(g_params, inst.rh, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, gr);
     // 4. PerfQualityValue
     // 2026-11-13（治本）：选档改走 resolve_create_quality ——
     //   ① 先向 NGX 查询六个档位各自的合法 render 尺寸区间，挑区间包含当前 render 尺寸的那档；
     //   ② 查询不可用 / 六档都不包含 ⇒ 回退 quality_from_ratio + perf_quality_for_create
     //      （= 改动前的行为，逐字不变）；
-    //   ③ 仍然过 perf_quality_for_create（UltraQuality → MaxQuality 的兜底保留）。
-    // ★ 参数顺序（render, display, render_h, display_h）见该函数的声明处；
-    //   quality_from_ratio 内部的形参序是 (render_w, display_w)，两处不要弄反。
+    //   ③ 仍然过 `perf_quality_for_create`（UltraQuality → MaxQuality 的兜底），但目标档自己的
+    //   区间不包含当前 render 尺寸时放弃改写（见 `rewrite=` 字段）。
+    // ★ 参数顺序 `(rw, rh, dw, dh)` 见该函数的声明处；
+    //   `quality_from_ratio`（现住 `ngx_param_map`）的形参序是 `(render_w, display_w)` —— 调用它时不要弄反。
     // ★★ 本函数**只决定"选哪个档"**：create flags、资源、实例生命周期一律不动。
     // ★★★ 必须与 diag_check_create_params 的回读校验同源，否则 set_mismatch 误报。
     const int perf_quality = resolve_create_quality(inst.rw, inst.rh, inst.dw, inst.dh, true);
     // perf_quality 是局部 const int ⇒ set_i32（params.h:59）。★ 与 diag_check_create_params 的
     //   回读（本批同样走 get_i32）必须同源同重载，否则回读会比出假 mismatch（SDS §2.2b）。
-    ngxguard::set_i32(g_params, NVSDK_NGX_Parameter_PerfQualityValue, perf_quality, &gr);
+    ngxguard::set_typed<ngxguard::kParamPerfQualityValue>(g_params, perf_quality, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_PerfQualityValue, gr);
     // 5. Create.Flags（3.8.2）
     // ★ T-8：同一份求值结果既用于 Set()、也用于日志与快照（见 CreateFlagsEval 的注释）。
     const CreateFlagsEval flag_eval = build_create_flags(inst.color_fmt);
     const unsigned int flags = flag_eval.flags;
     // flags 是 const unsigned int ⇒ set_u32（params.h:58）。
-    ngxguard::set_u32(g_params, NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, flags, &gr);
+    ngxguard::set_typed<ngxguard::kParamCreateFlags>(g_params, flags, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, gr);
     // 6. 四个纹理（走 set_tex，杜绝传视图）
     // 2026-11-24（T2a）：4 处调用补 &gr。外壳只做类型转换 + 转发，虚表调用在
@@ -4245,7 +4373,9 @@ static bool create_feature(NgxInstance &inst, const ffx12::FrameInput &in,
         //   （AGENTS.md §一.6：默认行为要保守；新增量不能自动获得重试权）。
         //   特别是 S-81 记录过的 0xBAD0000B（PathListInfo 配错）**不在白名单**里 ⇒
         //   它照旧置 g_release_all ⇒ 仍然不会每帧重试（S-81 的 0xBAD0000B 每帧重试教训不受影响）。
-        const bool retry_eligible = (rr == NVSDK_NGX_Result_FAIL_UnsupportedParameter);
+        // 判据已搬进纯层（ngx_decide::is_retry_eligible_rc）：本行只做 rc 的数值化，输出与原
+        //   `rr == 常量` 逐值相同（0xBAD00010 = NVSDK_NGX_Result_FAIL_UnsupportedParameter）。
+        const bool retry_eligible = ngx_decide::is_retry_eligible_rc(static_cast<unsigned int>(rr));
         if (retry_eligible)
         {
             // 只有白名单 rc 才记 key（= 才允许 dispatch 里那个"key 变化则重试"的判据生效）。
@@ -4312,9 +4442,6 @@ static bool create_feature(NgxInstance &inst, const ffx12::FrameInput &in,
         g_release_all.store(true, std::memory_order_relaxed);
         return false;                          // 其余一切 rc：不重试（3.9.7 / S-81）
     }
-    // 偏离 3b：3.12.1 注 5 要求成功时写 feature_preset，而 3.8.1 的代码块漏了。
-    //   该字段只用于日志与 Q18 对账，不参与重建判据。
-    inst.feature_preset = g_render_preset;
 
     // ---- T-8 M4-a：记录本次 CreateFeature 实际使用的 CreateFlags 可变输入快照 ----
     // ★ 写入点唯一：只有这里（create_feature 成功之后）。dispatch 第 5 步只**比较**，不改写。
@@ -4434,10 +4561,9 @@ static void release_pool_resources(NgxInstance &inst)
     inst.color.Reset();  inst.depth.Reset();  inst.motion.Reset();
     inst.reactive.Reset(); inst.output.Reset();
 
-    // ---- 池内视图 + cb：1 SRV + 3 UAV + 2 cb（共享 b0 + 独立 motion 专用 b0）----
+    // ---- 池内视图 + cb：3 UAV + 2 cb（共享 b0 + 独立 motion 专用 b0）----
     // ★ 只 Reset 真实存在的字段。**没有** output_uav / depth_srv / motion_srv / reactive_srv
     //   （§3.3.4.1 明文「v1 不用，不要加」；写过它们会 C2039）
-    inst.color_srv.Reset();
     inst.depth_uav.Reset(); inst.motion_uav.Reset();
     inst.reactive_uav.Reset(); inst.cb.Reset();
     inst.motion_cb.Reset();   // 2026-11-28（§10）：独立 motion CS 的专用 b0，与 cb 同生共死
@@ -4449,8 +4575,8 @@ static void release_pool_resources(NgxInstance &inst)
     inst.depth_src_w = inst.depth_src_h = 0;
     inst.motion_src_w = inst.motion_src_h = 0;
 
-    // ★★ 必须同步复位 cb 的缓存判据（SDS §3.12.3 规则 2 明文要求「cb + 3 UAV + 3 SRV」——
-    //   SDS 早期把 SRV 数误记为 4，实际只有 color_srv + depth_src_srv + motion_src_srv 这 3 个，
+    // ★★ 必须同步复位 cb 的缓存判据（SDS §3.12.3 规则 2 明文要求「cb + 3 UAV + 2 SRV」——
+    //   SDS 早期把 SRV 数误记为 4，实际只有 depth_src_srv + motion_src_srv 这 2 个，
     //   而 cb 的缓存判据是 cb 状态的一部分）。否则陷阱 1 / 1b 会在两条路径上复活：
     //     ① 实例重建路径（make/destroy 之间）；
     //     ② 已建池实例上的 create_pool 重入路径（T-5 §3.7 第 5 步）。
@@ -4476,37 +4602,6 @@ static void release_pool_resources(NgxInstance &inst)
     inst.zc_out_ok     = false;
     inst.zc_reason_in  = L"off";
     inst.zc_reason_out = L"off";
-}
-
-// TYPELESS 资源建 SRV 时必须显式给 typed 格式（D3D11 规定）：
-// TYPELESS 在 CreateTexture2D 合法，但在 CreateShaderResourceView 的 desc 里**非法**，
-// 会返回 E_INVALIDARG(0x80070057)。这是编译期零告警、只在运行期炸的形态。
-// ★ 本机实测（2026-11-08）：SDR 下游戏给 R8G8B8A8_TYPELESS(27)，
-//   旧代码只映射 R10G10B10A2_TYPELESS ⇒ 每帧 color_srv fail ⇒ NGX 完全不出图；
-//   开 HDR 时游戏给 R8G8B8A8_UNORM(28)（已是 typed）⇒ 侥幸绕过，缺陷被掩盖。
-static DXGI_FORMAT srv_typed_format(DXGI_FORMAT f)
-{
-    switch (f)
-    {
-    case DXGI_FORMAT_R8G8B8A8_TYPELESS:     return DXGI_FORMAT_R8G8B8A8_UNORM;
-    case DXGI_FORMAT_R10G10B10A2_TYPELESS:  return DXGI_FORMAT_R10G10B10A2_UNORM;
-    case DXGI_FORMAT_B8G8R8A8_TYPELESS:     return DXGI_FORMAT_B8G8R8A8_UNORM;
-    case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
-    // ---- T-8 m1：补齐 3 个既有 typed 格式 ----
-    // 这三个**本身已是 typed**，形式上 default 也能原样返回 —— 那为什么还要显式列出来？
-    //   因为这三种是本机/目标平台真会出现的 SDR 半浮点与广色域格式，而 default 分支的语义是
-    //   "我不认识它、默认它合法"。T-7 的 BLOCKER 正是"default 把未知格式原样放行"造成的，
-    //   所以凡是**已知会出现**的 typed 格式都写明在这里：既是文档，也让将来若改 default 策略
-    //   （例如对未知格式 fail-closed）时不会误伤这三个。
-    // ★ 注意：这三个不是 TYPELESS 的孪生，映射是恒等映射（typed -> 同名 typed）。
-    case DXGI_FORMAT_R16G16B16A16_UNORM:    return DXGI_FORMAT_R16G16B16A16_UNORM;      // 11
-    case DXGI_FORMAT_R16G16B16A16_SNORM:    return DXGI_FORMAT_R16G16B16A16_SNORM;      // 13
-    // R10G10B10_XR_BIAS_A2_UNORM(89)：DXGI 里**没有**它的 TYPELESS 孪生（TYPELESS 只有
-    //   R10G10B10A2_TYPELESS(23)），所以它是"本身已是 typed、无需映射"的那一类，
-    //   这里同样是恒等映射 —— 列出来只为覆盖"广色域 10-bit 后缓冲"这一已知形态。
-    case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM: return DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM;  // 89
-    default:                                 return f;   // 其余已是 typed，原样返回
-    }
 }
 
 // ★★ T-4 第 2 轮修复（MAJOR-1）：「create_pool 可从任意状态调用」是本函数的契约。
@@ -4564,22 +4659,9 @@ static bool create_pool(ID3D11Device *dev, NgxInstance &inst,
         if (!make_pool_texture(dev, texs[k], w, h, *dst[k], id)) return fail();
     }
 
-    // 池内视图：color_srv（SRV）+ depth_uav / motion_uav / reactive_uav（UAV）
-    // ★ output 不建 UAV（§3.12.1 规则③：NGX 自己按 typed 孪生建）
-    D3D11_SHADER_RESOURCE_VIEW_DESC sd {};
-    sd.Format        = srv_typed_format(color_fmt);
-    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-    sd.Texture2D.MipLevels = 1;
-    HRESULT hr = dev->CreateShaderResourceView(inst.color.Get(), &sd, inst.color_srv.GetAddressOf());
-    // 非致命重复性错误（每次建池都可能重犯）⇒ 按槽独立限频。
-    if (FAILED(hr))
-    {
-        log_ngx_error_throttled<log_throttle_slot::Slot::ColorSrvFail>(
-            L"ngx_inst color_srv fail hr=0x%08X", static_cast<unsigned>(hr));
-        return fail();
-    }
+    HRESULT hr = S_OK;   // 2026-12-04：本声明供下方 UAV / cb / motion_cb 三次 Create 共用（原 color SRV 段已删）
 
-    // 三个 UAV：TYPELESS 资源必须显式给 typed 格式（D3D11 规定）
+    // 三个 UAV：TYPELESS 资源必须显式给 typed 格式（D3D11 规定）；output 不建 UAV（NGX 按 typed 孪生自建）
     // ★★ 同上：std::addressof，不要 &inst.X（否则三个 UAV 源纹理被置空 ⇒ E_INVALIDARG）
     ComPtr<ID3D11Texture2D> *uav_tex[3] = {
         std::addressof(inst.depth), std::addressof(inst.motion), std::addressof(inst.reactive)
@@ -4668,7 +4750,7 @@ static void destroy_instance()
     //   若此时位图恰好不同，第 5 步会判定 flags_changed 再白重建一次刚建好的资源池。
     g_inst.feature_flags_bits  = 0;
     g_inst.feature_flags_valid = false;
-    // 5 纹理 + cb + 3 UAV + 3 SRV 全是 ComPtr，置空即自动 Release
+    // 5 纹理 + cb + 3 UAV + 2 SRV 全是 ComPtr，置空即自动 Release
     // （★ 含 cb_uploaded_* 复位与 depth_src_last / motion_src_last 归零）
     release_pool_resources(g_inst);
     g_inst.key_valid = false;
@@ -4705,73 +4787,91 @@ static bool ensure_instance(std::uint64_t key, ID3D11Device *dev,
                             std::uint32_t dw, std::uint32_t dh,
                             DXGI_FORMAT color_fmt, DXGI_FORMAT output_fmt)
 {
-    // 同 key 且已建好：直接复用。
-    // ★ key == 0 是合法值（§4.4 B-7），**不能**用 key != 0 判断「已建」。
-    if (g_inst.key_valid && g_inst.key == key)
-    {
-        g_inst.last_used_tick = GetTickCount64();
-        return true;
-    }
-
+    // ★ 2026-11-30（阶段 2b A-5）：四条复用判据已收进 ngx_decide::instance_reuse（纯层）。
+    //   本函数只做两件事：① 采 facts（一次填完，不拆成多次调用）；② 按返回的 ReuseAction 分派动作。
+    //   判据/动作的分界就是下面的 switch：每个 case 里的语句全是动作（写实例字段 / 打日志 / 重建），
+    //   纯层一行都没有。账本条目见 NgxDecisionsTest 的 kSideEffects（A-5 段）。
+    //
+    // ★★ 顺序纪律（本批最容易写错的一处）：同 key 判据（key_valid && key_equal）**不经过任何门控**，
+    //    必须先于 cross_key_enabled 判定 —— 倒过来，NgxCrossKeyReuse=0 的机器上「key 没变」也会落到
+    //    重建分支，即每帧 destroy_instance() + create_instance()（原来是一条 return true 的快速路径）。
+    //
+    // ★★ 危险边界（本批不消除，只登记）：六项尺寸/格式比较仍在壳侧压成一个 geom_equal 传入 ——
+    //    纯层不重算（那是另一件事）。⇒ 纯层矩阵**永远看不见**六项里漏一项 / 两边接反 / == 写成 !=；
+    //    这三类由 NgxDecisionsTest 的 L1 账本整块子串条目 + 六条对抗实验钉住。
+    //
+    // 事实采集代价（E0，未测）：每 dispatch 一次 6 个标量读 + 5 次 ComPtr 判空 + 1 次 relaxed atomic
+    //    load。★ 与改动前唯一的读数差异：原码在同 key 快速路径命中时既不算六项也不读门控，现在无条件
+    //    求值一次；它不是探针 / I/O / 字符串拼接（AGENTS.md §二.5 三条禁令都不触发），真实代价未测。
+    //
     // ★★ 跨 key 复用（配置键 NgxCrossKeyReuse，默认开）：key 变了，但建池/建 feature 真正
     //    依赖的「尺寸 + 格式」全等 ⇒ 现有池与 feature 描述的仍是同一个东西，销毁再建纯属浪费。
     //    实机 E2 证据：6 次 ngx_inst switch 的 sw_fmt/color_fmt/depth_inv/flags 完全相同，
     //    却每次都花 ~502ms 在 destroy_instance() 的 g_release(feature) 上；
     //    无 feature 可释放的那次只用 520us。E1 日志：switch 1 次 / reuse 13 次 / rebuild_us=0。
     //    ★ 只放行「尺寸与格式全等」：任一项不同都落到下面的 destroy + create，行为不变。
-    //    ★ 必须把 key 写回 g_inst.key：否则上面那条同 key 分支永远不命中，
-    //      每帧都会重新进本分支（虽然不崩，但会每帧刷一条日志）。
-    //
-    // ★★ 配置门控：cross_key_reuse() 关掉时，本 if 的第一个子表达式即假 ⇒ 整条分支不可达，
-    //    控制流**直接落到下面的 destroy_instance() + create_instance()**，与引入本键之前的
-    //    路径逐字节一致（唯一的差别是本条 if 求值了一次 atomic relaxed load）。
-    //    这是刻意把门控放在**条件最前面**而不是包一层 if：包一层会多一层缩进、
-    //    且将来改判定逻辑时更容易只改到其中一层。
-    if (cross_key_reuse() &&
-        g_inst.key_valid &&
-        g_inst.rw == rw && g_inst.rh == rh && g_inst.dw == dw && g_inst.dh == dh &&
-        g_inst.color_fmt == color_fmt && g_inst.output_fmt == output_fmt)
+    //    ★ 必须把 key 写回 g_inst.key：否则同 key 分支永远不命中，每帧都会重新进跨 key 分支。
+    //    ★ 配置门控放在条件最前面：门控关时整条跨 key 分支不可达，控制流直接落到
+    //      destroy_instance() + create_instance()，与引入本键之前的路径逐字节一致
+    //      （唯一的差别是求值了一次 atomic relaxed load）。
+    const bool geom_equal = g_inst.rw == rw && g_inst.rh == rh && g_inst.dw == dw && g_inst.dh == dh &&
+                            g_inst.color_fmt == color_fmt && g_inst.output_fmt == output_fmt;
+    // ★★ 安全校验（宁可慢也不出错）：尺寸/格式全等**只说明 key 背后的语义等价**，
+    //    并不证明现有资源仍然可用。以下两类东西可能在别处被释放/半成品化：
+    //      · feature 句柄（裸 handle，不归 ComPtr 管）；
+    //      · 池内 5 张纹理（ComPtr，理论上 key_valid 为真时非空，但 key_valid 只是一个
+    //        bool，任何一处漏置位都会让它与真实状态脱钩）。
+    //    复用一份半成品资源去 EvaluateFeature，后果是**画面错误或驱动崩溃**，
+    //    且远比起一次重建难排查 ⇒ 任一不满足就**放弃复用**，落到 destroy + create。
+    const bool feature_ok = (g_inst.feature != nullptr);
+    const bool pool_ok    = (g_inst.color && g_inst.depth && g_inst.motion &&
+                             g_inst.reactive && g_inst.output);
+    // 六个事实按**声明顺序**逐字段点名（不用位置初始化：六个字段全是 bool，位置写反不会报错，只会把
+    //   语义悄悄调包 —— 正是本批要防的那类错误）。
+    // ★ 同 key 且已建好 ⇒ 直接复用；key == 0 是合法值（§4.4 B-7），**不能**用 key != 0 判断「已建」。
+    const ngx_decide::ReuseFacts reuse_facts = {
+        .cross_key_enabled = cross_key_reuse(),
+        .key_valid         = g_inst.key_valid,
+        .key_equal         = g_inst.key == key,
+        .geom_equal        = geom_equal,
+        .feature_ok        = feature_ok,
+        .pool_ok           = pool_ok,
+    };
+    switch (ngx_decide::instance_reuse(reuse_facts))
     {
-        // ★★ 安全校验（宁可慢也不出错）：尺寸/格式全等**只说明 key 背后的语义等价**，
-        //    并不证明现有资源仍然可用。以下两类东西可能在别处被释放/半成品化：
-        //      · feature 句柄（裸 handle，不归 ComPtr 管）；
-        //      · 池内 5 张纹理（ComPtr，理论上 key_valid 为真时非空，但 key_valid 只是一个
-        //        bool，任何一处漏置位都会让它与真实状态脱钩）。
-        //    复用一份半成品资源去 EvaluateFeature，后果是**画面错误或驱动崩溃**，
-        //    且远比起一次重建难排查 ⇒ 任一不满足就**放弃复用**，落到 destroy + create。
-        //    ★ 注意这不是"静默降级"：下面的 warn 行会说明是哪一项不满足，
-        //      而且这条路径与 cross_key_reuse=0 时的路径**完全相同**（都会重建），
-        //      所以最坏情况就是退回到引入本键之前的性能，不会更差，也不会每帧重复降级。
-        const bool feature_ok = (g_inst.feature != nullptr);
-        const bool pool_ok    = (g_inst.color && g_inst.depth && g_inst.motion &&
-                                 g_inst.reactive && g_inst.output);
-        if (!feature_ok || !pool_ok)
-        {
-            // 用限频槽打：这条在"资源真出问题"时会**每次 key 变化都命中**，与 reuse 行同族，
-            //   必须限频；同样保证首现可见（前 8 条全打）。
-            // ★ 必须用**独立槽** InstReuseSkip：与上面的 InstReuse 共用槽号会让两个调用点
-            //   共享同一个计数器 ⇒ 后出现者的首现被吞（见 LOG_SLOT_LIST 上方"残余 ①"）。
-            log_ngx_error_throttled<log_throttle_slot::Slot::InstReuseSkip>(
-                L"ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d "
-                L"from=0x%llX to=0x%llX",
-                feature_ok ? 1 : 0, pool_ok ? 1 : 0,
-                static_cast<unsigned long long>(g_inst.key),
-                static_cast<unsigned long long>(key));
-        }
-        else
-        {
-            log_ngx_inst_reuse(g_inst.key, key);
-            g_inst.key            = key;
-            // ★ 2026-11-10（独立审核 MINOR-1）：复用**必须**补一次 Reset。
-            //   改动前 key 变化走 destroy+create，create_instance 置 first=true ⇒ 下一帧 Reset=1
-            //   ⇒ NGX 时域历史归零。复用路径不重建 feature，若不置 first，就会让新 key
-            //   继承旧 key 的历史（两个不同视图的时域累积互相污染）。
-            //   成本可忽略：只多一次 Reset 标志，不重建 feature。
-            g_inst.first          = true;
-            g_inst.last_used_tick = GetTickCount64();
-            g_prev_key            = key;
-            return true;
-        }
+    case ngx_decide::ReuseAction::SameKey:
+        return true;
+
+    case ngx_decide::ReuseAction::CrossReuseSkipResources:
+        // 用限频槽打：这条在"资源真出问题"时会**每次 key 变化都命中**，与 reuse 行同族，
+        //   必须限频；同样保证首现可见（前 8 条全打）。
+        // ★ 必须用**独立槽** InstReuseSkip：与上面的 InstReuse 共用槽号会让两个调用点
+        //   共享同一个计数器 ⇒ 后出现者的首现被吞（见 LOG_SLOT_LIST 上方"残余 ①"）。
+        // ★ 注意这不是"静默降级"：下面这条 warn 行说明是哪一项不满足，而且这条路径与
+        //   cross_key_reuse=0 时的路径**完全相同**（都会重建），所以最坏情况就是退回到
+        //   引入本键之前的性能，不会更差，也不会每帧重复降级。
+        log_ngx_error_throttled<log_throttle_slot::Slot::InstReuseSkip>(
+            L"ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d "
+            L"from=0x%llX to=0x%llX",
+            feature_ok ? 1 : 0, pool_ok ? 1 : 0,
+            static_cast<unsigned long long>(g_inst.key),
+            static_cast<unsigned long long>(key));
+        break;
+
+    case ngx_decide::ReuseAction::CrossReuse:
+        log_ngx_inst_reuse(g_inst.key, key);
+        g_inst.key            = key;
+        // ★ 2026-11-10（独立审核 MINOR-1）：复用**必须**补一次 Reset。
+        //   改动前 key 变化走 destroy+create，create_instance 置 first=true ⇒ 下一帧 Reset=1
+        //   ⇒ NGX 时域历史归零。复用路径不重建 feature，若不置 first，就会让新 key
+        //   继承旧 key 的历史（两个不同视图的时域累积互相污染）。
+        //   成本可忽略：只多一次 Reset 标志，不重建 feature。
+        g_inst.first          = true;
+        g_prev_key            = key;
+        return true;
+
+    case ngx_decide::ReuseAction::Rebuild:
+        break;
     }
 
     // ---- 切换：先释放，再重建 ----
@@ -4955,32 +5055,35 @@ static bool ensure_depth_src_srv(const ffx12::FrameInput &in, NgxInstance &inst)
     //   **E0 推断**（空指针解引用；未做崩溃复现归档故不标 E1，见 SDS §0 的 S-109）：注入型 DLL 里是游戏进程崩溃而非 fail-open。
     //   契约与函数尾部一致：false ⇒ 本帧放弃（fail-open，调用方走原生放行）。
     //   ★ 必须在 GetDesc 之前 —— 挪到后面等于没修。
+    // 2026-12-04（37a）：这条早退是 T-4 修的崩溃点，但修完仍**无痕** —— 深度输入缺失与
+    //   「格式不在映射表里」（已有 depth_srv_fmt_unmapped）是两件不同的事实，不能靠后者推断。
     if (in.depth == nullptr)
+    {
+        log_ngx_error_throttled<log_throttle_slot::Slot::DepthNull>(
+            L"ngx_core depth_srv_skip reason=depth_null");
         return false;
+    }
 
-    DXGI_FORMAT srv_fmt = DXGI_FORMAT_R32_FLOAT;
     D3D11_TEXTURE2D_DESC dtd {};
     in.depth->GetDesc(&dtd);
     // 尺寸供合并判据用（本函数反正每帧已经取过 desc，多存两个整数不额外花代价）
     inst.depth_src_w = dtd.Width;
     inst.depth_src_h = dtd.Height;
-    switch (dtd.Format)
+
+    // 2026-12-03（深度输入 SRV 格式映射）：格式选择搬到 NgxDepthSrvFmt.h 的纯函数里（零依赖、
+    //   由 NgxDepthSrvFmtTest 逐格式钉住）。这里只做接线：
+    //   · mapped == false ⇒ 这个族不在表里，走了保底 R32_FLOAT。保底对 R32_TYPELESS(39) /
+    //     R32_FLOAT(41) 恰好正确，对其余族会被 D3D 拒绝并落到下面那条 depth_srv_fail ——
+    //     两种情况都要留痕，否则「超分没生效」永远没有日志可查。
+    //   ★ 每帧 GetDesc 保持原样：它属于「每帧内省 vs 只在身份变化时内省」的等价类改动，与格式
+    //     表无关，混在一起会同时改两类事实、无法归因（docs/OPEN-ISSUES.md 已单列一条）。
+    bool fmt_mapped = false;
+    const DXGI_FORMAT srv_fmt = ngx_depth_srv::depth_srv_format(dtd.Format, &fmt_mapped);
+    if (!fmt_mapped)
     {
-        case DXGI_FORMAT_R24G8_TYPELESS:
-        case DXGI_FORMAT_D24_UNORM_S8_UINT:
-        case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
-            srv_fmt = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
-            break;
-        case DXGI_FORMAT_R32G8X24_TYPELESS:
-        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-        case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
-            // 官方约定：D32S8/R32G8X24 深度需用 R32_FLOAT_X8X24 视图读深度分量
-            // （普通 R32_FLOAT 视图读不到）
-            srv_fmt = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
-            break;
-        default:
-            srv_fmt = DXGI_FORMAT_R32_FLOAT;
-            break;
+        log_ngx_error_throttled<log_throttle_slot::Slot::DepthSrvFmtUnmapped>(
+            L"ngx_core depth_srv_fmt_unmapped fmt=0x%03X w=%u h=%u",
+            static_cast<unsigned>(dtd.Format), dtd.Width, dtd.Height);
     }
 
     if (!inst.depth_src_srv || inst.depth_src_last != in.depth)
@@ -4990,8 +5093,15 @@ static bool ensure_depth_src_srv(const ffx12::FrameInput &in, NgxInstance &inst)
         srv.Format = srv_fmt;
         srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
         srv.Texture2D.MipLevels = 1;
-        if (FAILED(g_device->CreateShaderResourceView(in.depth, &srv, inst.depth_src_srv.GetAddressOf())))
+        // ★ 失败必须留痕：本函数的 false 只让调用方 fail-open 到原生，玩家侧没有任何提示。
+        const HRESULT srv_hr = g_device->CreateShaderResourceView(in.depth, &srv, inst.depth_src_srv.GetAddressOf());
+        if (FAILED(srv_hr))
+        {
+            log_ngx_error_throttled<log_throttle_slot::Slot::DepthSrvFail>(
+                L"ngx_core depth_srv_fail fmt=0x%03X hr=0x%08X w=%u h=%u",
+                static_cast<unsigned>(dtd.Format), static_cast<unsigned>(srv_hr), dtd.Width, dtd.Height);
             inst.depth_src_srv.Reset();
+        }
         inst.depth_src_last = inst.depth_src_srv ? in.depth : nullptr;
     }
     return inst.depth_src_srv != nullptr;
@@ -5006,8 +5116,14 @@ static bool ensure_motion_src_srv(const ffx12::FrameInput &in, NgxInstance &inst
     //   本函数当前不会崩（不调 GetDesc），但不判空时 CreateShaderResourceView(nullptr)
     //   只是碰巧失败并被下面的 FAILED 分支吃掉 —— 依赖"碰巧"是缺陷，显式判空。
     //   同族函数行为必须对称（审核 MAJOR-2 的原始意见）。
+    // 2026-12-04（37a）：这条早退此前**无痕** —— 日志里「motion 视图没建出来」与「建视图失败」
+    //   是同一种症状（都只表现为 motion_src_srv 为空），无法归因；补一条独立槽位的日志。
     if (in.motion == nullptr)
+    {
+        log_ngx_error_throttled<log_throttle_slot::Slot::MotionSrvNull>(
+            L"ngx_core motion_srv_fail reason=null");
         return false;
+    }
 
     if (!inst.motion_src_srv || inst.motion_src_last != in.motion)
     {
@@ -5021,8 +5137,16 @@ static bool ensure_motion_src_srv(const ffx12::FrameInput &in, NgxInstance &inst
         srv.Format        = DXGI_FORMAT_R10G10B10A2_UNORM;   // 固定
         srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
         srv.Texture2D.MipLevels = 1;
-        if (FAILED(g_device->CreateShaderResourceView(in.motion, &srv, inst.motion_src_srv.GetAddressOf())))
+        // 2026-12-04（37a）：hr 是区分「格式/族不支持」与「设备/资源状态异常」的唯一线索，此前
+        //   只有静默 Reset；写法照 ensure_depth_src_srv（先存 HRESULT 再判 FAILED）。
+        const HRESULT srv_hr = g_device->CreateShaderResourceView(in.motion, &srv, inst.motion_src_srv.GetAddressOf());
+        if (FAILED(srv_hr))
+        {
+            log_ngx_error_throttled<log_throttle_slot::Slot::MotionSrvCreate>(
+                L"ngx_core motion_srv_fail reason=srv hr=0x%08X",
+                static_cast<unsigned>(srv_hr));
             inst.motion_src_srv.Reset();
+        }
         inst.motion_src_last = inst.motion_src_srv ? in.motion : nullptr;
     }
     return inst.motion_src_srv != nullptr;
@@ -5266,7 +5390,10 @@ static void diag_check_create_params(const NgxInstance &inst)
     };
 
     // 2026-11-24（T2b）：5 处回读改走 SEH 守卫，共用一个出参（SDS §2.4）。
-    //   w/h/ow/oh 是 unsigned int ⇒ get_u32（params.h:67）；pq 是 int ⇒ get_i32（params.h:68）。
+    // 2026-12-03（§29 第 2 件）：5 处 Get 改走 typed 表项（get_typed<kParamXxx>）——
+    //   名字与 kind 都只来自 NgxParamGuard.h 的 28 条表项，不再手写宏名、也不再手选 get_u32/get_i32
+    //   重载；w/h/ow/oh 的表项 kind 是 u32、pq 的是 i32，由表项决定选哪个重载。
+    //   调用序列与参数一字不变（get_typed 只是编译期转发到同一个 get_u32/get_i32）。
     // ★ 判据与返回行为**一字不动**：原先是「Get 失败 || 值不等」两条件同处一个 if 的短路，
     //   这里只是把 Get 提到 if 之前取回 rc，条件表达式与短路顺序保持原样。
     //   为什么不写成一个 if 里调包装：每次包装入口都会先清零 gr，两处调用挤进同一条语句时
@@ -5274,19 +5401,19 @@ static void diag_check_create_params(const NgxInstance &inst)
     NgxGuardResult gr {};
     unsigned int w = 0, h = 0, ow = 0, oh = 0;
     int pq = -1;
-    const NVSDK_NGX_Result w_rc = ngxguard::get_u32(g_params, NVSDK_NGX_Parameter_Width, &w, &gr);
+    const NVSDK_NGX_Result w_rc = ngxguard::get_typed<ngxguard::kParamWidth>(g_params, &w, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Width, gr);
     if (w_rc != NVSDK_NGX_Result_Success ||
         w != inst.rw)            { mismatch("Width");  return; }
-    const NVSDK_NGX_Result h_rc = ngxguard::get_u32(g_params, NVSDK_NGX_Parameter_Height, &h, &gr);
+    const NVSDK_NGX_Result h_rc = ngxguard::get_typed<ngxguard::kParamHeight>(g_params, &h, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Height, gr);
     if (h_rc != NVSDK_NGX_Result_Success ||
         h != inst.rh)            { mismatch("Height"); return; }
-    const NVSDK_NGX_Result ow_rc = ngxguard::get_u32(g_params, NVSDK_NGX_Parameter_OutWidth, &ow, &gr);
+    const NVSDK_NGX_Result ow_rc = ngxguard::get_typed<ngxguard::kParamOutWidth>(g_params, &ow, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_OutWidth, gr);
     if (ow_rc != NVSDK_NGX_Result_Success ||
         ow != inst.dw)           { mismatch("OutWidth");  return; }
-    const NVSDK_NGX_Result oh_rc = ngxguard::get_u32(g_params, NVSDK_NGX_Parameter_OutHeight, &oh, &gr);
+    const NVSDK_NGX_Result oh_rc = ngxguard::get_typed<ngxguard::kParamOutHeight>(g_params, &oh, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_OutHeight, gr);
     if (oh_rc != NVSDK_NGX_Result_Success ||
         oh != inst.dh)           { mismatch("OutHeight"); return; }
@@ -5299,9 +5426,10 @@ static void diag_check_create_params(const NgxInstance &inst)
     //   里打过一条 pq_select。本函数传 log_decision=false，故不会重复打 pq= 行；否则日志里
     //   会出现两条 pq= 行，验收时无法判断哪条对应 CreateFeature。区间查询本身有缓存 ⇒ 这里
     //   不走查询、只取缓存。
-    // pq 是 int ⇒ get_i32（params.h:68）。★ 必须与 create_feature 的 set_i32 同一重载：
+    // pq 的表项 kParamPerfQualityValue 的 kind 是 i32 ⇒ get_typed 在编译期选到 get_i32 重载。
+    //   ★ 必须与 create_feature 的 set_i32 同一重载：
     //   写错重载会让回读拿不到 Set 进去的那一格，比出**假** mismatch（SDS §2.2b 末段）。
-    const NVSDK_NGX_Result pq_rc = ngxguard::get_i32(g_params, NVSDK_NGX_Parameter_PerfQualityValue, &pq, &gr);
+    const NVSDK_NGX_Result pq_rc = ngxguard::get_typed<ngxguard::kParamPerfQualityValue>(g_params, &pq, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_PerfQualityValue, gr);
     if (pq_rc != NVSDK_NGX_Result_Success ||
         pq != resolve_create_quality(inst.rw, inst.rh, inst.dw, inst.dh, false))
@@ -5313,379 +5441,6 @@ static void diag_check_create_params(const NgxInstance &inst)
 
 // 第 20 行：首帧 Evaluate 全黑检测。**每个进程只做一次**（g_diag_first_eval_done）。
 static bool g_diag_first_eval_done = false;
-#endif // DX11FSRBRIDGE_ENABLE_DIAGNOSTICS
-
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-// ============================================================================
-// 2026-11-28（task-22 二轮）：两条整纹理 CopyResource 的 **GPU 侧**耗时（timestamp query）
-//
-// ★ 为什么必须上 GPU 计时：CPU 侧 qpc_us() 量到的只是「提交命令的耗时」—— CopyResource 是
-//   异步 GPU 命令，调用立即返回。同机实机实测（2026-11-28 16:36；4K 输出拷贝、153 fps
-//   场景）38 个 CPU 样本 p50=0.0 µs、mean=0.76 µs、max=13 µs —— 这些数字描述的是驱动/
-//   运行时的提交开销，**不是**拷贝在 GPU 上占用的时间 ⇒ 不能用它回答「这条拷贝值不值得
-//   消除」。CPU 提交开销留在 ngx_in / ngx_out 的 copy_us，本行给 GPU 侧成本（带宽代价），
-//   两者口径不同、不可互相替代。
-//
-// 设计要点（评审关注项逐条对应）：
-//   ① **绝不阻塞渲染线程**：只用 D3D11_ASYNC_GETDATA_DONOTFLUSH 取结果，拿不到（S_FALSE）就
-//      留到下一帧再取；不 Flush、不等待、不轮询 ⇒ 计时不会把 GPU 队列拉直。
-//   ② **Disjoint 必须丢**：D3D11_QUERY_DATA_TIMESTAMP_DISJOINT.Disjoint=TRUE 表示该区间内
-//      GPU 时基被重置/切换（驱动降频、设备丢失、休眠唤醒）⇒ 两个时间戳之差无意义。这类样本
-//      整段丢弃并单独计数（in_disjoint/out_disjoint），不进 avg/max —— 否则一次时钟复位就能
-//      把均值拉成荒谬的数。
-//   ③ **不覆盖未读结果**：2 组 query 轮转；某组结果还没取回就不复用它（记 in_busy/out_busy），
-//      绝不在同一组上重新 Begin（那会丢掉上一条结果）。帧率再高也只是少采几帧，不会算错。
-//      ★ 判读方法：`samples` 恒 0 且 `busy` 持续增长 ⇒ 这台设备/驱动根本没把 query 跑完
-//      （例如 ctx 是延迟上下文、或该划线的设备不支持时间戳）⇒ 本行不可用，不代表拷贝为 0。
-//   ④ **只有诊断构建编译**：query 对象、字段名、格式串、每帧三处调用在发布构建里全部不存在。
-//   ⑤ **建一次、失败即粘性放弃**：CreateQuery 在不支持时间戳的设备上会失败 ⇒ 打一条原因行
-//      后彻底放弃；拷贝路径本身完全不受影响（诊断设施不许把功能带下水）。
-//   ⑥ **生命周期跟设备走**：query 由设备创建，随 shutdown_all()（换设备 / 设备丢失）一起
-//      Reset，绝不让旧设备的 query 到新设备上 Begin。
-// ============================================================================
-
-constexpr int kCopyGpuSets = 2;   // 每组 = TIMESTAMP_DISJOINT + 2×TIMESTAMP；2 组轮转
-
-struct CopyGpuQuerySet
-{
-    Microsoft::WRL::ComPtr<ID3D11Query> disjoint;
-    Microsoft::WRL::ComPtr<ID3D11Query> begin;
-    Microsoft::WRL::ComPtr<ID3D11Query> end;
-    bool pending = false;   // 已 End、结果还没取回；pending 期间禁止复用本组
-};
-
-// 一个方向（输入 / 输出）的计时器 + **窗口**统计（窗口 = 上一条本行到本条之间的帧数）
-struct CopyGpuTimer
-{
-    CopyGpuQuerySet sets[kCopyGpuSets];
-    int cur = -1;                          // 本帧正在写哪一组；-1 = 本帧没测
-    unsigned long long win_samples  = 0;   // 窗口内**有效**样本数
-    unsigned long long win_disjoint = 0;   // 窗口内因 Disjoint=TRUE 丢弃的样本数
-    unsigned long long win_busy     = 0;   // 窗口内因两组都在飞而放弃测量的次数
-    // 2026-11-28（NgxZeroCopy）：窗口内**跳过拷贝**的帧数。为什么必须单独计数：零拷贝生效
-    //   时本方向的样本数会掉到 0，若只看 samples=0，读者要么以为"拷贝耗时降到 0"，要么以为
-    //   "计时设施坏了"；有了 skip 就能直接对上"这一窗口里有多少帧压根没拷贝"（§五.6）。
-    unsigned long long win_skip     = 0;
-    double win_sum_us = 0.0;               // 窗口内有效样本 µs 累加（打印时才求 avg）
-    double win_max_us = 0.0;               // 窗口内最大 µs
-};
-
-CopyGpuTimer g_copy_gpu_in;
-CopyGpuTimer g_copy_gpu_out;
-bool g_copy_gpu_ready = false;               // 12 个 query 已建好
-bool g_copy_gpu_failed = false;              // 建失败/不支持 ⇒ 粘性放弃
-bool g_copy_gpu_fail_logged = false;         // 原因行只打一条（进程级）
-unsigned long long g_copy_gpu_freq_hz = 0;   // 最近一次读到的 GPU 时基（Hz）；换设备即清
-
-// 只丢弃 query 对象与在途状态（不动「是否放弃」的粘性位、不动窗口统计）。
-static void copy_gpu_drop_queries()
-{
-    CopyGpuTimer *timers[2] = { &g_copy_gpu_in, &g_copy_gpu_out };
-    for (CopyGpuTimer *t : timers)
-    {
-        for (int i = 0; i < kCopyGpuSets; ++i)
-        {
-            t->sets[i].disjoint.Reset();
-            t->sets[i].begin.Reset();
-            t->sets[i].end.Reset();
-            t->sets[i].pending = false;
-        }
-        // cur 必须一起清：关停时若停在「已 Begin 未 End」的半个区间上，残留的 cur 会让下一次
-        // dispatch 拿新设备的 query 去收尾旧区间（未定义行为）。
-        t->cur = -1;
-    }
-}
-
-// 设备级关停（shutdown_all 的「清设备」段调用）：释放 query + 复位全部设备级读数。
-static void copy_gpu_on_device_lost()
-{
-    copy_gpu_drop_queries();
-    g_copy_gpu_ready = false;
-    g_copy_gpu_failed = false;   // 新设备值得重试一次（旧设备不支持不代表新设备不支持）
-    g_copy_gpu_freq_hz = 0;      // 时基随设备/驱动变，必须清
-    CopyGpuTimer *timers[2] = { &g_copy_gpu_in, &g_copy_gpu_out };
-    for (CopyGpuTimer *t : timers)
-    {
-        // 窗口统计是设备级读数：换设备后旧样本既不可比也取不回来 ⇒ 一起清。
-        t->win_samples  = 0;
-        t->win_disjoint = 0;
-        t->win_busy     = 0;
-        t->win_skip     = 0;   // 设备级读数，随窗口统计一起清（理由同上）
-        t->win_sum_us   = 0.0;
-        t->win_max_us   = 0.0;
-    }
-    // g_copy_gpu_fail_logged 故意不清：进程级，避免每次设备重建再刷一条同样的原因行。
-}
-
-// 懒创建：首次进入计时路径时建 12 个 query。为什么不放进 ensure_init：query 只是诊断设施，
-// 创建失败必须**只影响诊断**，绝不能牵进初始化成功判据（那会把诊断故障变成功能性故障）。
-static void copy_gpu_create(ID3D11Device *dev)
-{
-    if (g_copy_gpu_ready || g_copy_gpu_failed)
-        return;
-    if (dev == nullptr)
-    {
-        g_copy_gpu_failed = true;   // 没有设备对象就没法建 query；粘性放弃直到换设备
-        return;
-    }
-
-    const D3D11_QUERY_DESC ts_desc { D3D11_QUERY_TIMESTAMP, 0 };
-    const D3D11_QUERY_DESC dj_desc { D3D11_QUERY_TIMESTAMP_DISJOINT, 0 };
-    CopyGpuTimer *timers[2] = { &g_copy_gpu_in, &g_copy_gpu_out };
-    bool ok = true;
-    for (CopyGpuTimer *t : timers)
-    {
-        for (int i = 0; i < kCopyGpuSets && ok; ++i)
-        {
-            CopyGpuQuerySet &s = t->sets[i];
-            ok = SUCCEEDED(dev->CreateQuery(&dj_desc, s.disjoint.GetAddressOf())) &&
-                 SUCCEEDED(dev->CreateQuery(&ts_desc, s.begin.GetAddressOf())) &&
-                 SUCCEEDED(dev->CreateQuery(&ts_desc, s.end.GetAddressOf()));
-        }
-    }
-    if (!ok)
-    {
-        g_copy_gpu_failed = true;
-        copy_gpu_drop_queries();   // 已建好的几组也一并放掉，不留半套
-        if (!g_copy_gpu_fail_logged)
-        {
-            g_copy_gpu_fail_logged = true;
-            log_ngx_core(blog::Level::Info,
-                         L"ngx_copy_gpu available=0 reason=create_query "
-                         L"(正常设备上不会出现本条；拷贝路径不受影响)");
-        }
-        return;
-    }
-    g_copy_gpu_ready = true;
-}
-
-// 取回一组结果（异步、绝不阻塞）。返回 true = 这一组已经取完，可以复用。
-static bool copy_gpu_harvest(ID3D11DeviceContext *ctx, CopyGpuQuerySet &s, CopyGpuTimer &t)
-{
-    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj {};
-    if (ctx->GetData(s.disjoint.Get(), &dj, sizeof(dj), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK)
-        return false;   // GPU 还没算到 disjoint 的 End：保持 pending，下一帧再取（不丢、不覆盖）
-    // Disjoint=TRUE / Frequency=0 ⇒ 该区间时基不可信 ⇒ 整段丢弃，只计数，不进 avg/max。
-    if (dj.Disjoint != FALSE || dj.Frequency == 0)
-    {
-        ++t.win_disjoint;
-        return true;
-    }
-    std::uint64_t t0 = 0;
-    std::uint64_t t1 = 0;
-    if (ctx->GetData(s.begin.Get(), &t0, sizeof(t0), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK ||
-        ctx->GetData(s.end.Get(), &t1, sizeof(t1), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK)
-        return false;   // disjoint 已就绪但时间戳还没好（少见）：继续挂着，下一帧再取
-    if (t1 < t0)
-    {
-        ++t.win_disjoint;   // 计数器回绕/异常：按不可用处理，绝不产生负值样本
-        return true;
-    }
-    const double us = static_cast<double>(t1 - t0) * 1000000.0 / static_cast<double>(dj.Frequency);
-    t.win_sum_us += us;
-    if (us > t.win_max_us)
-        t.win_max_us = us;
-    ++t.win_samples;
-    g_copy_gpu_freq_hz = dj.Frequency;
-    return true;
-}
-
-// 拷贝**之前**调用：先收割上一轮结果，再挑一组空闲 query 打 Begin(disjoint) + 起始时间戳。
-static void copy_gpu_begin(ID3D11DeviceContext *ctx, CopyGpuTimer &t)
-{
-    t.cur = -1;
-    if (ctx == nullptr)
-        return;
-    copy_gpu_create(g_device.Get());
-    if (!g_copy_gpu_ready)
-        return;
-
-    for (int i = 0; i < kCopyGpuSets; ++i)
-    {
-        if (t.sets[i].pending && copy_gpu_harvest(ctx, t.sets[i], t))
-            t.sets[i].pending = false;
-    }
-
-    int pick = -1;
-    for (int i = 0; i < kCopyGpuSets; ++i)
-    {
-        if (!t.sets[i].pending)
-        {
-            pick = i;
-            break;
-        }
-    }
-    if (pick < 0)
-    {
-        ++t.win_busy;   // 两组都还没取回：本帧不测（绝不在未取回的组上重新 Begin）
-        return;
-    }
-    CopyGpuQuerySet &s = t.sets[pick];
-    ctx->Begin(s.disjoint.Get());
-    ctx->End(s.begin.Get());   // D3D11_QUERY_TIMESTAMP 的打点方式是 End()
-    t.cur = pick;
-}
-
-// 拷贝**之后**调用：打结束时间戳、结束 disjoint 区间。只在 begin 成功时配对调用。
-static void copy_gpu_end(ID3D11DeviceContext *ctx, CopyGpuTimer &t)
-{
-    if (t.cur < 0)
-        return;
-    CopyGpuQuerySet &s = t.sets[t.cur];
-    ctx->End(s.end.Get());
-    ctx->End(s.disjoint.Get());   // 顺序硬约束：disjoint 必须最后 End，否则它盖不住结束时间戳
-    s.pending = true;
-    t.cur = -1;
-}
-
-// 2026-11-28（NgxZeroCopy）：本帧**跳过**了整条拷贝时调用（与 begin/end 成对跳过，三者
-// 不会同时出现）。只计数、**不碰 query**：没有 Begin 就没有结果可言，凭空 Begin 一组只会
-// 制造"未配对区间"（那是计时设施的故障形态，不是本功能的形态）。
-// ★ 本函数是 ngx_copy_gpu 行 in_skip/out_skip 的唯一来源：跳过帧的 GPU 成本**就是零**，
-//   而样本数下降本身有歧义（"拷贝变快"还是"没拷"），必须有显式字段说明跳过了多少帧。
-static void copy_gpu_skip(CopyGpuTimer &t)
-{
-    ++t.win_skip;
-}
-
-// 打印窗口统计并清零（窗口 = 上一条本行到本条之间的帧数；首条 = 第 1 帧到本条）。
-// ★ 口径（§五.6）：in_*/out_* 全是**窗口**计数；freq_hz 是**当前**时基；
-//   samples=0 时 avg_us 无意义（打 0.0，不代表「耗时为 0」）。
-// ★ 样本有 1~2 帧延迟：结果在**下一次**拷贝前才异步取回（不阻塞的代价）。
-// ★ 可见性前提：本行是 Info 级 ⇒ 需 NgxLogLevel>=2 才可见（实机诊断一般用 3）；默认值 1（error）
-//   时**不会**出现在日志里 —— 这是 §3.10.3 的等级口径，不是本行失效。
-static void copy_gpu_log(std::uint64_t frame_count)
-{
-    // 2026-11-28（NgxZeroCopy）：原来的守卫是 !g_copy_gpu_ready 就 return，而 query 是在
-    //   **拷贝路径**上懒创建的 ⇒ 若本局从头到尾都跳过拷贝（zc 两个方向全生效），ready 永远
-    //   为假、本行永远不打 ⇒ in_skip/out_skip **没有任何可观测出口**，E2 验收判据恒 0 命中。
-    //   ⇒ 守卫放宽为"没有样本也没有跳过才 return"；此时 samples=0 / freq_hz=0 是诚实读数
-    //   （本方向这一窗口没测过拷贝），skip 字段照常给出跳过的帧数。
-    const bool any_skip = g_copy_gpu_in.win_skip != 0 || g_copy_gpu_out.win_skip != 0;
-    if (!g_copy_gpu_ready && !any_skip)
-        return;
-    static std::uint64_t s_last_window_frame = 0;
-    const std::uint64_t window =
-        (s_last_window_frame == 0) ? frame_count : (frame_count - s_last_window_frame);
-    s_last_window_frame = frame_count;
-
-    double in_avg_us = 0.0;
-    double out_avg_us = 0.0;
-    if (g_copy_gpu_in.win_samples != 0)
-        in_avg_us = g_copy_gpu_in.win_sum_us / static_cast<double>(g_copy_gpu_in.win_samples);
-    if (g_copy_gpu_out.win_samples != 0)
-        out_avg_us = g_copy_gpu_out.win_sum_us / static_cast<double>(g_copy_gpu_out.win_samples);
-
-    log_ngx_core(blog::Level::Info,
-                 L"ngx_copy_gpu window=%llu in_samples=%llu in_avg_us=%.1f in_max_us=%.1f "
-                 L"in_disjoint=%llu in_busy=%llu out_samples=%llu out_avg_us=%.1f "
-                 L"out_max_us=%.1f out_disjoint=%llu out_busy=%llu in_skip=%llu "
-                 L"out_skip=%llu freq_hz=%llu",
-                 static_cast<unsigned long long>(window),
-                 static_cast<unsigned long long>(g_copy_gpu_in.win_samples),
-                 in_avg_us, g_copy_gpu_in.win_max_us,
-                 static_cast<unsigned long long>(g_copy_gpu_in.win_disjoint),
-                 static_cast<unsigned long long>(g_copy_gpu_in.win_busy),
-                 static_cast<unsigned long long>(g_copy_gpu_out.win_samples),
-                 out_avg_us, g_copy_gpu_out.win_max_us,
-                 static_cast<unsigned long long>(g_copy_gpu_out.win_disjoint),
-                 static_cast<unsigned long long>(g_copy_gpu_out.win_busy),
-                 static_cast<unsigned long long>(g_copy_gpu_in.win_skip),
-                 static_cast<unsigned long long>(g_copy_gpu_out.win_skip),
-                 static_cast<unsigned long long>(g_copy_gpu_freq_hz));
-
-    CopyGpuTimer *timers[2] = { &g_copy_gpu_in, &g_copy_gpu_out };
-    for (CopyGpuTimer *t : timers)
-    {
-        t->win_samples  = 0;
-        t->win_disjoint = 0;
-        t->win_busy     = 0;
-        t->win_skip     = 0;
-        t->win_sum_us   = 0.0;
-        t->win_max_us   = 0.0;
-    }
-}
-
-// 2026-11-28（NgxZeroCopy，**诊断专用取证，不改任何行为**）：输出纹理是否躺在 UAV 槽里。
-// 为什么要有这条：本功能的写向保护只解除 OM（RTV/DSV）。UAV 槽是另一处绑定点 —— 若游戏在
-//   dispatch 时把 in.output_target 同时绑成 UAV，NGX 再把它当 UAV 写就与游戏是两个写者写
-//   同一张图（D3D11 允许同一 UAV 绑多处，但结果未定义）。目前**没有任何证据**说明会发生，
-//   故这里只**记录**、不做处置：命中就说明保护范围将来可能需要扩到 UAV 槽。
-// ★ D3D11 只有两个取回 UAV 绑定的入口（没有 PSGetUnorderedAccessViews，这点在首版写错、
-//   由诊断构建的编译错误当场纠正）：CS 侧 CSGetUnorderedAccessViews；PS 侧的 UAV 是
-//   通过 OMSetRenderTargetsAndUnorderedAccessViews 绑的，对偶取回是
-//   OMGetRenderTargetsAndUnorderedAccessViews（UAV 槽从 1 开始，槽 0 与 RTV 共用）。
-// ★ 只在键=1、未粘滞关闭、且该指针**最近没探过**时进入：它比 OM 查询贵（每个槽一次 GetResource），
-//   不该逐帧做；而「指针变化」正是绑定集合可能变化的时刻。只探前 8 个槽（CS/OM 各有 64 个 UAV
-//   槽位，探满会让这条纯取证项变贵；游戏的常用槽在低序号，命中就足以说明问题）。
-// ★★ 为什么要「最近 4 个指针」而不是一个：输出纹理可能是双/多缓冲，指针每帧都变 ⇒ 单槽缓存
-//   会退化成「每帧都探」。4 槽环形足以覆盖常见的双缓冲 + 偶尔切换，仍保持 O(1)。
-// ★★ 命中日志必须**有计数闸门**（AGENTS.md §五.6）：命中若发生在多缓冲上会是每帧一条 Error。
-//   这里只打前 2 条（`s_hits`），其余记数不打 —— 命中本身已足够说明保护范围需要扩展。
-static void diag_zc_probe_output_uav(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex,
-                                     std::uint64_t instance_key)
-{
-    static const void *s_cache[4] = {nullptr, nullptr, nullptr, nullptr};
-    static std::uint32_t s_next = 0;
-    static std::atomic<unsigned> s_hits { 0 };
-    const void *probed = static_cast<const void *>(tex);
-    if (ctx == nullptr || tex == nullptr)
-        return;
-    for (const void *seen : s_cache)
-    {
-        if (seen == probed)
-            return;
-    }
-    s_cache[s_next] = probed;
-    s_next = (s_next + 1u) % 4u;
-
-    // 命中判定的小工具：数一个视图数组里指向 tex 的项数，并**全部 Release**（取回接口
-    //   给每个返回的视图都 AddRef 一次；漏一个就是每次探测泄漏一个引用计数）。
-    const auto count_hits = [tex](ID3D11UnorderedAccessView *const *views, UINT n) -> UINT
-    {
-        UINT hits = 0;
-        for (UINT i = 0; i < n; ++i)
-        {
-            ID3D11UnorderedAccessView *v = views[i];
-            if (v == nullptr)
-                continue;
-            ID3D11Resource *res = nullptr;
-            v->GetResource(&res);
-            if (res != nullptr && res == static_cast<ID3D11Resource *>(tex))
-                ++hits;
-            if (res != nullptr)
-                res->Release();
-            v->Release();
-        }
-        return hits;
-    };
-
-    // CS 侧：UAV 槽 0..7
-    ID3D11UnorderedAccessView *cs_views[8] {};
-    ctx->CSGetUnorderedAccessViews(0, 8, cs_views);
-    const UINT hit_cs = count_hits(cs_views, 8);
-
-    // OM（PS）侧：UAV 槽从 1 开始 ⇒ 取 1..7 共 7 个；同时取回 RTV 槽 0 与 DSV（必须逐个 Release）。
-    ID3D11RenderTargetView *rtv0[1] {};
-    ID3D11DepthStencilView *dsv = nullptr;
-    ID3D11UnorderedAccessView *om_views[7] {};
-    ctx->OMGetRenderTargetsAndUnorderedAccessViews(1, rtv0, &dsv, 1, 7, om_views);
-    const UINT hit_ps = count_hits(om_views, 7);
-    if (rtv0[0] != nullptr)
-        rtv0[0]->Release();
-    if (dsv != nullptr)
-        dsv->Release();
-
-    if (hit_cs != 0 || hit_ps != 0)
-    {
-        // 前 2 条必打（首现留证），之后只计数不打（§五.6：诊断行不能逐帧刷屏）。
-        if (s_hits.fetch_add(1, std::memory_order_relaxed) < 2u)
-        {
-            log_ngx_error(L"ngx_zero_copy uav_hit cs=%u om=%u inst=0x%llX", hit_cs, hit_ps,
-                          static_cast<unsigned long long>(instance_key));
-        }
-    }
-}
 #endif // DX11FSRBRIDGE_ENABLE_DIAGNOSTICS
 
 // ============================================================================
@@ -5775,7 +5530,7 @@ void shutdown_all()
     //   设备丢失后旧 query 留在全局，下一次 dispatch 会拿旧设备的 query 去新设备上 Begin
     //   （未定义行为）。位置：g_device.Reset() **之前**（query 是由这个设备创建的）。
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    copy_gpu_on_device_lost();
+    ngxdiag::copy_gpu_on_device_lost();
 #endif
     g_device.Reset();
     g_params = nullptr;
@@ -5821,17 +5576,16 @@ void set_hdr(bool on)
     g_hdr = on;
 }
 
-void set_hdr_mode(int mode)
+void set_hdr_mode(int mode, const wchar_t *raw, bool invalid)
 {
-    // T-8：0=auto 1=force-on 2=force-off；越界静默回 auto（不占用 config_warn 位：
-    // kWarnPresetInvalid 语义是「NgxRenderPreset 越界」，与本键无关）。
-    if (mode == 0 || mode == 1 || mode == 2)
-        g_hdr_mode = mode;
+    // 2026-12-01（NgxHdr 两态化）：合法域 {0,1}；auto / 空 / 无法识别由解析层映射成 0 + invalid。
+    //   raw 必须在这里拷贝 —— load_config 的局部串在本函数返回后就析构了。
+    g_hdr_mode = (mode == 1) ? 1 : 0;
+    g_hdr_raw = (raw != nullptr) ? raw : L"";
+    if (invalid)
+        g_config_warn |= kWarnHdrModeInvalid;
     else
-        g_hdr_mode = 0;
-    // ★ T-11：本函数改的是强制模式、**不改变缓存内容**；这里刷新是为了让
-    //   「NgxHdr=auto 切换进来」时缓存一定与当前 ①②③ 探测一致（幂等，无副作用）。
-    refresh_hdr_probe_cache();
+        g_config_warn &= ~static_cast<unsigned>(kWarnHdrModeInvalid);
 }
 
 void set_swapchain_hdr(bool hdr)
@@ -5844,22 +5598,19 @@ void set_swapchain_hdr(bool hdr)
     //   ⇒ HDR 会话被短暂判成 SDR。打包成一个 atomic 后，读方一次 load 只能看到
     //   某一个完整的旧三态或新三态，**不存在中间态**。
     g_swapchain_hdr_state.store(hdr ? 2u : 1u, std::memory_order_relaxed);
-    refresh_hdr_probe_cache();   // ★ T-11：探测变了，立刻刷新预计算缓存
 }
 
 // T-8 M4-b（路径 A）：swapchain 后缓冲格式。由 install_swapchain_hooks() 在第一次
 // 装 hook 时主动调用 —— 不依赖 SetColorSpace1 是否被调用过。
 // ★ 为什么这是"能力级"而非"状态级"信号：DXGI 没有 GetColorSpace，读不回当前 color space；
-//   BufferDesc.Format 只说明"后缓冲是什么格式"。但它对"游戏从不调 SetColorSpace1"这类
-//   情况是净收益；在四级判据里它是 ③，高于 ④ 输入纹理格式（权威表述见 NgxBackend.h:25-31，
-//   实现见下方 resolve_is_hdr）。
-//   2026-11-21（层级修正）：此处原写「见 resolve_is_hdr 的三级判据」—— 判据实为四级，
-//   且 ① 与 ② 都写在 ensure_init / hook 里、不在本函数；本项是 ③。
-// ★ DXGI_FORMAT_UNKNOWN(0) = 未知，resolve_is_hdr 会跳过它。
+//   BufferDesc.Format 只说明"后缓冲是什么格式"。
+//   2026-12-01（NgxHdr 两态化）：四级判据已删，本函数的写入**只写不读** —— 保留它是因为
+//   is_hdr10_color_space() 仍要读这个值判断「G10 色空间 + FP16 后缓冲」；
+//   不得以"没人读 HDR 判据"为由删除（契约 §1.2/§1.3）。
+// ★ DXGI_FORMAT_UNKNOWN(0) = 未知，is_hdr10_color_space 会跳过它。
 void set_swapchain_format(DXGI_FORMAT f)
 {
     g_swapchain_format.store(static_cast<unsigned>(f), std::memory_order_relaxed);
-    refresh_hdr_probe_cache();   // ★ T-11：探测变了，立刻刷新预计算缓存
 }
 
 // 读回后缓冲格式，供 Dx11FsrBridge 的 is_hdr10_color_space 判断
@@ -5935,8 +5686,9 @@ void set_refuse_unsupported(bool on)
 }
 
 // 2026-11-10（B154）：NgxProvider 三态。越界（含 load_config 送来的 -1）静默回 auto，
-// 但**记位** —— provider 拼错（ngx / NVIDIA / 外部 / 空值）会让人以为"已经切到外部实现"，
-// 与 NgxHdr 越界（不记位）刻意不同：Hdr 的 auto 本来就是它的默认语义，provider 的不是。
+// 但**记位** —— provider 拼错（ngx / NVIDIA / 外部 / 空值）会让人以为"已经切到外部实现"。
+// 2026-12-01（NgxHdr 两态化）：Hdr 侧此后也记位（hdr_mode_invalid），两条的处理已一致；
+// 差别只在回退目标：provider 回 auto，NgxHdr 回 0（强制 SDR）。
 void set_provider_mode(int mode)
 {
     if (mode == kProviderNvidia || mode == kProviderExternal)
@@ -5970,11 +5722,6 @@ void set_zero_copy(bool on)
 bool active()
 {
     return g_inited && g_available && !g_release_all.load(std::memory_order_relaxed);
-}
-
-bool available()
-{
-    return g_available;
 }
 
 bool passthrough()
@@ -6076,8 +5823,26 @@ private:
 //   ② 第 7-9 步（写资源**内容**）必须早于第 10 步（把资源**绑定**进参数袋）——
 //      顺序颠倒的形态是「静止正常、一动就糊」，零错误码（§3.7.1 约束 2 / 陷阱 1）。
 //   ③ 所有 return 路径都必须成对 Release dev（第 2b 步的 early return 尤其容易漏）。
-bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
-              std::uint64_t instance_key)
+enum class StepResult { Proceed, Stop };
+
+// dispatch 的跨步状态。★ in 是引用成员（结构体因此不可赋值，只就地构造一次）；
+//   dev 的所有权在第 2b / 3 / 4 步显式归还（3 处 Release），inst 指向进程级唯一实例。
+struct DispatchContext
+{
+    const ffx12::FrameInput &in;
+    ID3D11DeviceContext *ctx;
+    std::uint64_t instance_key;
+    ID3D11Device *dev = nullptr;
+    std::uint64_t frame_count = 0;
+    D3D11_TEXTURE2D_DESC cdesc {};
+    D3D11_TEXTURE2D_DESC odesc {};
+    NgxInstance *inst = nullptr;
+    std::int64_t in_copy_us = -1;   // 第 7 步写（仅诊断构型），第 10 步读
+};
+
+using DispatchStepFn = StepResult (*)(DispatchContext &c);
+
+static StepResult dispatch_step_passthrough(DispatchContext &c)
 {
     // ---- 第 0 步（§3.7）：passthrough 时不建池、不编 CS、不 CopyResource，成本必须是 0 ----
     // 位置硬约束：必须在 ensure_init 之前、且不持任何锁；这一行由 dispatch 入口自己打
@@ -6104,37 +5869,50 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
         const std::uint64_t pt_count = ++g_ngx_passthrough_count;
         if (g_log_level < 3 || pt_count <= 8u || (pt_count % 256u) == 0u)
             log_ngx_core(blog::Level::Error, L"ngx_core passthrough=1 backend=ngx");
-        return false;
+        return StepResult::Stop;
     }
+    return StepResult::Proceed;
+}
 
+static StepResult dispatch_step_prologue(DispatchContext &c)
+{
+    ID3D11DeviceContext *ctx = c.ctx;
+    const ffx12::FrameInput &in = c.in;
     // ---- 第 1 步：取设备（GetDevice 返回 void，失败时仍是 nullptr）----
     if (ctx == nullptr)
-        return false;   // 防御：调用方保证非空；不改变正常路径行为
+        return StepResult::Stop;   // 防御：调用方保证非空；不改变正常路径行为
 
     // ★ 输入判空与尺寸判零前移到此处（而非第 4 步）：第 4 步一进来就 in.color->GetDesc()，
     //   空指针解引用在注入型 DLL 里是**游戏进程崩溃**，不是 fail-open。
     //   T-6 的分流点还会再判一遍（§3.3.2 复刻 native 的两道判空），这里判是自保，不是重复。
     //   B-1：四个尺寸任一为 0 ⇒ CopyResource / CreateTexture2D 都不接受。
     if (in.color == nullptr || in.output_target == nullptr)
-        return false;
+        return StepResult::Stop;
     if (in.render_w == 0 || in.render_h == 0 || in.display_w == 0 || in.display_h == 0)
-        return false;
+        return StepResult::Stop;
 
     ID3D11Device *dev = nullptr;
     ctx->GetDevice(&dev);
+    c.dev = dev;
     if (dev == nullptr)
-        return false;
+        return StepResult::Stop;
 
     // 帧计数（§3.10.1 三条逐帧日志的闸门输入）。放在第 1 步之后：passthrough / 判空失败的
     // 调用不构成"一帧"，不能挤占前 8 帧的全量日志额度。
-    const std::uint64_t frame_count = ++g_ngx_frame_count;
+    c.frame_count = ++g_ngx_frame_count;
 
     // ---- 第 2 步：设备变化 ⇒ 整体关停（多设备 / 设备重建，§3.9.7 / D14.0-b2）----
     // ★ 必须在 ensure_init **之前**：设备换了，旧 NGX 绑定的是旧设备，不清就是 UB。
     //   g_device / g_params / 实例表 / g_inited 必须一起清（shutdown_all 的契约）。
     if (dev != g_device.Get())
         shutdown_all();
+    return StepResult::Proceed;
+}
 
+static StepResult dispatch_step_release_gate(DispatchContext &c)
+{
+    const std::uint64_t instance_key = c.instance_key;
+    ID3D11Device *dev = c.dev;
     // ---- 第 2b 步：全局放手 **或** 参数袋不可用 ⇒ 本帧什么都不做（S-84 / 计划 D14.4 第 1b 步）----
     // ★ 判据是 should_release_all()，它在 2026-11-24（T3b / 决策：粘滞位独立、不置 g_release_all）由「只有全局放手」
     //   扩展为「全局放手 **或** NGX 守卫粘滞位已置位（参数袋不可用）」。两种情形对**本帧**的
@@ -6145,33 +5923,74 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
     // ★ 位置：第 2 步之后（设备更换仍需先清理）、ensure_init 与建实例之前（成本为 0）。
     if (should_release_all())
     {
+        // 2026-11-30：放手后归还一次。两个源（g_release_all 与参数袋粘滞位）与
+        //   全部 9 个置位点都汇到这一步 ⇒ 这里是唯一的归还点。
+        // ★ 一次性闸门：脱手后每帧都会走到这里，没有它就是每帧重复 Reset 一遍 ComPtr。
+        if (!g_let_go_released)
+        {
+            // 2026-12-01（#29）：归还动作此前没有独立日志行 —— 上面的 release_all 行只证明
+            //   「放手条件成立」，不证明「归还真的执行」。had_* 是归还**之前**的快照：
+            //   destroy_instance() 幂等、空实例调用也是 no-op，不记快照就无法区分「对着真实
+            //   资源调了一次」与「对着一个空实例空转」。
+            const int had_feature = (g_inst.feature != nullptr) ? 1 : 0;
+            const int had_pool    = g_inst.key_valid ? 1 : 0;
+            g_let_go_released = true;
+            destroy_instance();
+            log_ngx_error(L"ngx_core let_go destroy_called=1 inst=0x%llX had_feature=%d had_pool=%d",
+                          static_cast<unsigned long long>(instance_key), had_feature, had_pool);
+        }
         dev->Release();
-        return false;
+        return StepResult::Stop;
     }
+    return StepResult::Proceed;
+}
 
+static StepResult dispatch_step_init(DispatchContext &c)
+{
+    ID3D11Device *dev = c.dev;
     // ---- 第 3 步：ensure_init（幂等；首次成功才 AddRef）----
     // ★ 只在**失败**路径 Release。成功路径的 Release 在第 4 步末尾（见 ①）。
     if (!ensure_init(dev))
     {
         dev->Release();
-        return false;
+        return StepResult::Stop;
     }
+    return StepResult::Proceed;
+}
 
+static StepResult dispatch_step_instance(DispatchContext &c)
+{
+    const ffx12::FrameInput &in = c.in;
+    const std::uint64_t instance_key = c.instance_key;
+    ID3D11Device *dev = c.dev;
     // ---- 第 4 步：单实例取/建（形参显式传入，§3.12.2 骨架）----
     // 先读出实际格式：create_pool 要用，且必须先于 ensure_instance（它是形参）。
     D3D11_TEXTURE2D_DESC cdesc {}, odesc {};
     in.color->GetDesc(&cdesc);
     in.output_target->GetDesc(&odesc);
+    c.cdesc = cdesc;
+    c.odesc = odesc;
     const bool inst_ok = ensure_instance(instance_key, dev, in.render_w, in.render_h,
                                          in.display_w, in.display_h,
                                          cdesc.Format, odesc.Format);
     // ★★ 成对释放：dev 已用完，且必须在所有使用点之后、所有 return 之前。
     //    成功路径**只有这一处** Release —— 第 3 步不再释放（见 ①）。
     dev->Release();
+    c.dev = nullptr;
+    c.inst = &g_inst;
     if (!inst_ok)
-        return false;
+        return StepResult::Stop;
     NgxInstance &inst = g_inst;   // 全局唯一实例：无 map、无 LRU、无驱逐（v8 / S-90）
+    return StepResult::Proceed;
+}
 
+static StepResult dispatch_step_pool(DispatchContext &c)
+{
+    const ffx12::FrameInput &in = c.in;
+    const std::uint64_t instance_key = c.instance_key;
+    NgxInstance &inst = *c.inst;
+    const D3D11_TEXTURE2D_DESC &cdesc = c.cdesc;
+    const D3D11_TEXTURE2D_DESC &odesc = c.odesc;
     // ---- 第 5 步：尺寸/格式六元组变化 **或 CreateFlags 输入变化** ⇒ 重建资源池 + feature（§3.12.3）----
     // ★★ T-8 M4-a（T-8 审核 MAJOR）：判据里**必须**含 CreateFlags 的可变输入（见 flags_input_bits）。
     //   缺陷原状：Create_Flags 只在 create_feature 时写进 g_params，EvaluateFeature 不重算；
@@ -6212,7 +6031,7 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
     //     后者会打一条 Error 级日志，放在这里就是每帧一条（日志洪水 + 每帧格式化开销）。
     const bool flags_changed = !inst.feature_create_failed &&
                                inst.feature_flags_valid &&
-                               (flags_input_bits(cdesc.Format) != inst.feature_flags_bits);
+                               (flags_input_bits() != inst.feature_flags_bits);
     if (in.render_w != inst.rw || in.render_h != inst.rh ||
         in.display_w != inst.dw || in.display_h != inst.dh ||
         cdesc.Format != inst.color_fmt || odesc.Format != inst.output_fmt ||
@@ -6240,12 +6059,22 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
         if (!create_pool(g_device.Get(), inst, inst.rw, inst.rh, inst.dw, inst.dh, instance_key))
         {
             inst.key_valid = false;        // 见 ②：让下一帧经 ensure_instance 重建
-            return false;                  // 建池失败：本帧放弃（create_pool 已自行清干净）
+            return StepResult::Stop;                  // 建池失败：本帧放弃（create_pool 已自行清干净）
         }
-        ++inst.pool_rebuilds;              // §3.12.2：本字段的唯一写入点
         inst.first = true;                 // 尺寸变化 ⇒ 历史失效 ⇒ 下一帧 Reset
     }
+    return StepResult::Proceed;
+}
 
+static StepResult dispatch_step_zerocopy(DispatchContext &c)
+{
+    ID3D11DeviceContext *ctx = c.ctx;
+    const ffx12::FrameInput &in = c.in;
+    const std::uint64_t instance_key = c.instance_key;
+    const std::uint64_t frame_count = c.frame_count;
+    NgxInstance &inst = *c.inst;
+    const D3D11_TEXTURE2D_DESC &cdesc = c.cdesc;
+    const D3D11_TEXTURE2D_DESC &odesc = c.odesc;
     // ---- 第 5b 步：NgxZeroCopy 判据（每帧一次；结果写进实例，四个使用点只读）----
     // ★ 为什么放在第 5 步**之后**：第 5 步可能重建资源池并改写 inst.rw/rh/dw/dh/color_fmt/
     //   output_fmt，而判据的第 ⑨ ⑩ 条正是拿这几个字段做比较 —— 只有放在这里才用到本帧的
@@ -6301,9 +6130,17 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
     //   理由见 diag_zc_probe_output_uav 的头注）。只在键=1 且未粘滞关闭时进入 ⇒ 键=0 时保持零
     //   新增 D3D 调用；粘滞关闭后本进程已不再尝试零拷贝，再探也只会浪费取回开销。
     if (zero_copy_requested() && !g_zero_copy_disabled.load(std::memory_order_relaxed))
-        diag_zc_probe_output_uav(ctx, in.output_target, instance_key);
+        ngxdiag::diag_zc_probe_output_uav(ctx, in.output_target, instance_key);
 #endif
+    return StepResult::Proceed;
+}
 
+static StepResult dispatch_step_feature(DispatchContext &c)
+{
+    ID3D11DeviceContext *ctx = c.ctx;
+    const ffx12::FrameInput &in = c.in;
+    NgxInstance &inst = *c.inst;
+    const D3D11_TEXTURE2D_DESC &cdesc = c.cdesc;
     // ---- 第 5 步之后：feature 的建与不建 ----
     // 永久不重试（§3.9.7 / S-81）：CreateFeature 失败的根因（PathListInfo 配错）不会自愈，
     // 相同输入重试只会每帧阻塞 + 每帧重复日志。锁存只在对象销毁时随对象消失。
@@ -6354,15 +6191,32 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
         if (inst.feature_fail_key_valid)
             now_key = make_feature_input_key(inst, cdesc.Format);
         // ★ 只在 key 确实变化且过了最小间隔时才重试；否则与改前**逐字相同**地放弃。
-        const bool key_changed = inst.feature_fail_key_valid &&
-                                 !ngx_param_map::same_feature_input_key(now_key, inst.feature_fail_key);
-        const bool interval_ok = inst.feature_fail_key_valid &&
-                                 (GetTickCount64() - inst.feature_fail_tick) >= kFeatureCreateRetryMinMs;
-        if (!key_changed || !interval_ok)
-            return false;
+        // 组合判据已搬进纯层（ngx_decide::should_retry_create）。★ 下面「各一次」只指两处**函数调用**：
+        //   same_feature_input_key 与 GetTickCount64 在 key_valid 为真时各调用一次、位置不变（原两句
+        //   && 的短路口径逐次相同）；**不**指 inst.feature_fail_* 字段的读取次数（feature_fail_key_valid
+        //   由 2 次变 4 次等属普通标量读：有默认初始化、同线程、无原子无副作用，2026-11-30 审核
+        //   INFO-2 已裁决接受）。now_ms 的 0 只是占位 —— key_valid 为假时纯层在减法之前就返回 false。
+        const bool key_equal = inst.feature_fail_key_valid &&
+                               ngx_param_map::same_feature_input_key(now_key, inst.feature_fail_key);
+        const std::uint64_t now_ms = inst.feature_fail_key_valid ? GetTickCount64() : 0;
+        // 2026-12-04（37a）：这条闸门在 feature 创建失败**锁存期内每帧**都会被走到；它为假有三类
+        //   原因（未记录 key / key 未变 / 间隔不足 2000ms），此前一律静默 return —— 日志里只会缺掉
+        //   本帧的 `ngx_core eval ok=` 行，分不出"还在等间隔"与"key 没变、永远不会再重试"。判据与返回值不变。
+        if (!ngx_decide::should_retry_create(inst.feature_fail_key_valid, key_equal, now_ms,
+                                             inst.feature_fail_tick))
+        {
+            log_ngx_error_throttled<log_throttle_slot::Slot::FeatureRetryGate>(
+                L"ngx_core create_feature retry_gate key_valid=%d key_equal=%d since_ms=%llu prev_rc=0x%X",
+                inst.feature_fail_key_valid ? 1 : 0, key_equal ? 1 : 0,
+                static_cast<unsigned long long>(now_ms >= inst.feature_fail_tick
+                                                    ? now_ms - inst.feature_fail_tick
+                                                    : 0),
+                inst.feature_fail_rc);
+            return StepResult::Stop;
+        }
         // ---- 到这里：白名单 rc 失败 + 输入 key 变化 + 间隔足够 ⇒ 清锁重试一次 ----
         // ★ 为什么三个字段要一起清：任何一项残留都会让下一帧重新进入本分支
-        //   （key_valid 残留 ⇒ key_changed 恒假 ⇒ 永远不重试；tick 残留 ⇒ 间隔判据错）。
+        //   （key_valid 残留 ⇒ key_equal 恒真 ⇒ 永远不重试；tick 残留 ⇒ 间隔判据错）。
         // ★ 2026-11-13（独立审查第 5 条）：补 cfmt=/ofmt= —— key 新增了这两个字段，
         //   日志不同步就会出现"判据用了格式、验收时看不见格式"的取证缺口。
         log_ngx_error(L"ngx_core create_feature key_retry rw=%u rh=%u dw=%u dh=%u pq=%d preset=%d "
@@ -6430,7 +6284,7 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
             //     而 g_release_all **视失败类型而定**（白名单 rc 与守卫早退都不置它，
             //     整体放手由 should_release_all() 的粘滞位分支承担）。
             //   原句把两者并列，在 T3c 之后对路径 ② 而言会变成假话（AGENTS.md §二.2）。
-            return false;
+            return StepResult::Stop;
         }
         if (is_retry)
         {
@@ -6442,7 +6296,13 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
         diag_check_create_params(inst);
 #endif
     }
+    return StepResult::Proceed;
+}
 
+static StepResult dispatch_step_shaders(DispatchContext &c)
+{
+    const std::uint64_t instance_key = c.instance_key;
+    NgxInstance &inst = *c.inst;
     // ---- 第 6 步：两个自写 CS（§3.5.4）----
     // ★ 置位是**调用方**的责任：ensure_shaders 自己只返回 false（它还要区分进程级/设备级锁存）。
     // ★ 只在 g_release_all **首次 0→1** 时打 release_all 行（exchange 的返回值即旧值）。
@@ -6458,9 +6318,16 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
                           L"shader_failure",
                           static_cast<unsigned long long>(instance_key),
                           static_cast<int>(inst.eval_fail_streak));
-        return false;
+        return StepResult::Stop;
     }
+    return StepResult::Proceed;
+}
 
+static StepResult dispatch_step_inputs(DispatchContext &c)
+{
+    ID3D11DeviceContext *ctx = c.ctx;
+    const ffx12::FrameInput &in = c.in;
+    NgxInstance &inst = *c.inst;
     // ---- 第 7 步：color 用游戏原格式 TYPELESS 原样拷（§4.2 第 17 行）----
     // ★ CopyResource 返回 void，**无法检测失败**；正确性靠建池时的同 desc 构造性约束。
     // ★ 必须在第 8/9 步之前，但**不是**因为 CS 要读 inst.color —— 这条旧注释是错的，已按
@@ -6469,7 +6336,6 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
     //       ensure_depth_src_srv / ensure_motion_src_srv 建的两个 SRV 绑在 t0），
     //       inst.color 在整条 CS 路径上**没有任何绑定点**；
     //     · inst.color 的唯一消费者是 NGX（CreateFeature/Evaluate 的 Color 参数）；
-    //     · 池内的 color_srv 全仓**零绑定点**（只在 create_pool 里建、release 里 Reset）。
     //   ⇒ 本步真正的顺序约束只有一条：必须在第 10/11 步（参数袋 + Evaluate）之前，
     //     因为 Color 参数指向它。旧注释把两件不相关的事写成因果，会误导后续以为
     //     「跳过拷贝会让 CS 读到脏数据」—— 并不存在这条依赖（2026-11-28 核对）。
@@ -6501,17 +6367,18 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
     if (!inst.zc_in_ok)
     {
         const std::uint64_t in_copy_t0 = qpc_us();
-        copy_gpu_begin(ctx, g_copy_gpu_in);   // GPU 侧：起始时间戳（异步结果，不阻塞）
+        ngxdiag::copy_gpu_begin_input(ctx);   // GPU 侧：起始时间戳（异步结果，不阻塞）
         ctx->CopyResource(inst.color.Get(), in.color);
-        copy_gpu_end(ctx, g_copy_gpu_in);     // GPU 侧：结束时间戳 + 结束 disjoint 区间
+        ngxdiag::copy_gpu_end_input(ctx);     // GPU 侧：结束时间戳 + 结束 disjoint 区间
         // 2026-11-28（审查 P2-1）：取样点必须与输出侧**同口径** —— 输出侧 copy_us 在
         //   copy_gpu_end 之后取，故这里也放到 copy_gpu_end 之后：两个方向的 CPU 计时都包含
         //   「结束时间戳入队」这一步，否则输入侧会少算一次 End 提交，两个数不可直接对照。
         in_copy_us = static_cast<std::int64_t>(qpc_us() - in_copy_t0);
+        c.in_copy_us = in_copy_us;
     }
     else
     {
-        copy_gpu_skip(g_copy_gpu_in);   // 成对跳过 begin/end，只记窗口内的 skip 计数
+        ngxdiag::copy_gpu_skip_input();   // 成对跳过 begin/end，只记窗口内的 skip 计数
     }
 #else
     if (!inst.zc_in_ok)
@@ -6520,7 +6387,7 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
 
     // ---- 第 8 步：深度提取 + motion 解码（§3.6.1 / §3.6.2 / §3.6.3）----
     if (!ensure_depth_src_srv(in, inst))
-        return false;
+        return StepResult::Stop;
     // 2026-11-17（PR A / A3）：depth_scale 不再硬编码 —— 接 g_depth_scale（默认 1.0，
     //   与改动前等价）。原神 reverse-z 值域约 [0, 0.03]，是否要放大需实机 A/B。
     //   flip 仍恒 1.0（写在 b0.y；合并变体读 b0.y）。
@@ -6530,7 +6397,7 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
     upload_cb(ctx, inst, g_depth_scale, 1.0f);
     upload_motion_cb(ctx, inst, 1.0f);
     if (!ensure_motion_src_srv(in, inst))
-        return false;
+        return StepResult::Stop;
     // 2026-11-27：两条 CS 的调度结构完全一致（[numthreads(8,8,1)] + 整数坐标 Load、无采样器），
     //   故默认配置下合并成**一次**派发。任一前提不成立就退回原来的两次派发，行为与合并前相同：
     //     · 合并 CS 编译/建对象成功（失败不锁存，只是退回）；
@@ -6547,7 +6414,15 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
         dispatch_depth_cs(ctx, inst);
         dispatch_motion_cs(ctx, inst);
     }
+    return StepResult::Proceed;
+}
 
+static StepResult dispatch_step_params(DispatchContext &c)
+{
+    const ffx12::FrameInput &in = c.in;
+    const std::uint64_t frame_count = c.frame_count;
+    NgxInstance &inst = *c.inst;
+    const D3D11_TEXTURE2D_DESC &cdesc = c.cdesc;
     // ---- 第 10 步：写 §3.9.1 的十四行逐帧参数（协议 A：**不重写创建期七项**，§3.9.1a）----
     // ★★ 顺序硬约束（§3.7.1 约束 2）：本步绑的是 inst.* 的**资源**，第 7-9 步写入的是这些
     //    资源的**内容**。颠倒不报错，但 NGX 读到上一帧/未初始化内容 ⇒「静止正常、一动就糊」。
@@ -6555,7 +6430,7 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
     //    void* ⇒ 编译通过、无警告、运行时静默错误。
     // ★ 第 14 项 ExposureTexture **明确不设**（桥从不提供曝光纹理，F-21）。
     if (g_params == nullptr)
-        return false;   // 防御：ensure_init 成功即非空，但不拿空指针去解引用（同陷阱 2 的纪律）
+        return StepResult::Stop;   // 防御：ensure_init 成功即非空，但不拿空指针去解引用（同陷阱 2 的纪律）
 
     // A 阶段（2026-11-10）：判定搬进纯函数（零行为变更）。
     // ★ 重构前原文：const int reset_val = (in.reset || inst.first) ? 1 : 0;
@@ -6591,7 +6466,7 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
                      static_cast<int>(cdesc.Format), static_cast<int>(ddesc.Format),
                      static_cast<int>(mdesc.Format)
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-                     , static_cast<double>(in_copy_us)
+                     , static_cast<double>(c.in_copy_us)
 #endif
                      );
     }
@@ -6624,33 +6499,33 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
     //   （本函数内、由 `map_reset` 求得）⇒ set_i32（params.h:59）；inst.rw/rh 是 std::uint32_t（struct NgxInstance）
     //   ⇒ set_u32（params.h:58）；1.0f 是 float 字面量 ⇒ set_f32。
     //   选错重载**编译不报错**，只会静默换到另一个槽（SDS §2.2b 的裁决）。
-    ngxguard::set_f32(g_params, NVSDK_NGX_Parameter_Jitter_Offset_X, in.jitter_x, &gr);
+    ngxguard::set_typed<ngxguard::kParamJitterOffsetX>(g_params, in.jitter_x, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Jitter_Offset_X, gr);
-    ngxguard::set_f32(g_params, NVSDK_NGX_Parameter_Jitter_Offset_Y, in.jitter_y, &gr);
+    ngxguard::set_typed<ngxguard::kParamJitterOffsetY>(g_params, in.jitter_y, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Jitter_Offset_Y, gr);
     // 6：motion 缩放 —— 原样透传（符号已由 E3 确证，D5）
-    ngxguard::set_f32(g_params, NVSDK_NGX_Parameter_MV_Scale_X, in.motion_scale_x, &gr);
+    ngxguard::set_typed<ngxguard::kParamMvScaleX>(g_params, in.motion_scale_x, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_MV_Scale_X, gr);
-    ngxguard::set_f32(g_params, NVSDK_NGX_Parameter_MV_Scale_Y, in.motion_scale_y, &gr);
+    ngxguard::set_typed<ngxguard::kParamMvScaleY>(g_params, in.motion_scale_y, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_MV_Scale_Y, gr);
     // 7：Reset —— in.reset 或本实例首帧（F-32）。int 重载 ⇒ set_i32（reset_val 是 const int）。
-    ngxguard::set_i32(g_params, NVSDK_NGX_Parameter_Reset, reset_val, &gr);
+    ngxguard::set_typed<ngxguard::kParamReset>(g_params, reset_val, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Reset, gr);
     // 8：Width / Height —— **每帧也要设**（不只 CreateFeature），取当前实例的重建尺寸
-    ngxguard::set_u32(g_params, NVSDK_NGX_Parameter_Width,  inst.rw, &gr);
+    ngxguard::set_typed<ngxguard::kParamWidth>(g_params, inst.rw, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Width, gr);
-    ngxguard::set_u32(g_params, NVSDK_NGX_Parameter_Height, inst.rh, &gr);
+    ngxguard::set_typed<ngxguard::kParamHeight>(g_params, inst.rh, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Height, gr);
     // 9：Render.Subrect 维度 —— 无动态分辨率时等于全屏子矩形
-    ngxguard::set_u32(g_params, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width,  inst.rw, &gr);
+    ngxguard::set_typed<ngxguard::kParamSubrectWidth>(g_params, inst.rw, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, gr);
-    ngxguard::set_u32(g_params, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, inst.rh, &gr);
+    ngxguard::set_typed<ngxguard::kParamSubrectHeight>(g_params, inst.rh, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, gr);
     // 10：Exposure_Scale **恒 1.0f**；与第 11 项是两个不同参数，都要设
-    ngxguard::set_f32(g_params, NVSDK_NGX_Parameter_DLSS_Exposure_Scale, 1.0f, &gr);
+    ngxguard::set_typed<ngxguard::kParamExposureScale>(g_params, 1.0f, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Exposure_Scale, gr);
     // 11：Pre_Exposure = in.pre_exposure（当前恒 1.0）。**不设 Flags_AutoExposure**（D8）
-    ngxguard::set_f32(g_params, NVSDK_NGX_Parameter_DLSS_Pre_Exposure, in.pre_exposure, &gr);
+    ngxguard::set_typed<ngxguard::kParamPreExposure>(g_params, in.pre_exposure, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, gr);
     // 12：FrameTimeDeltaInMsec —— **仅当 NgxSetFrameTimeDelta=1**。桥侧已 clamp [1,100]，
     //     此处**不重复 clamp**（B-4：过滤会掩盖上游 bug）。
@@ -6658,7 +6533,7 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
     //     否则日志会变成每帧无条件执行（AGENTS.md §五.6 防风暴纪律）。判据一字未动。
     if (g_dt_enabled)
     {
-        ngxguard::set_f32(g_params, NVSDK_NGX_Parameter_FrameTimeDeltaInMsec, in.frame_time_delta_ms, &gr);
+        ngxguard::set_typed<ngxguard::kParamFrameTimeDeltaInMsec>(g_params, in.frame_time_delta_ms, &gr);
         NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_FrameTimeDeltaInMsec, gr);
     }
     // 13：reactive mask —— **仅当 NgxUseReactiveMask=1**，且必须先过尺寸守卫（§3.9.2）。
@@ -6674,12 +6549,22 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
         set_tex(g_params, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, inst.reactive.Get(), &gr);
         NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, gr);
     }
+    return StepResult::Proceed;
+}
 
+static StepResult dispatch_step_eval(DispatchContext &c)
+{
+    ID3D11DeviceContext *ctx = c.ctx;
+    const ffx12::FrameInput &in = c.in;
+    const std::uint64_t instance_key = c.instance_key;
+    const std::uint64_t frame_count = c.frame_count;
+    NgxInstance &inst = *c.inst;
+    const D3D11_TEXTURE2D_DESC &odesc = c.odesc;
     // ---- 第 11 步：EvaluateFeature（含 eval_us 计时，§3.10.1）----
     // ★★ 陷阱 2：g_eval 是**函数指针**，nullptr 时直接调用 = 空指针崩溃
     //    （注入型 DLL 里是整个游戏进程崩，不是 fail-open）。
     if (g_eval == nullptr)
-        return false;
+        return StepResult::Stop;
 
     // ---- 第 10b 步：OM 绑定保护（P0-2；机制与理由见 OmBindGuard 的头注）----
     // ★ 整块（**含 OMGetRenderTargets 本身**）被 inst.zc_out_ok 短路 ⇒ 键=0 / 非 zc 帧
@@ -6794,7 +6679,7 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
                           static_cast<unsigned>(drr),
                           static_cast<unsigned long long>(instance_key));
             shutdown_all();
-            return false;
+            return StepResult::Stop;
         }
 
         // 连续 3 次才放手（§4.2 第 11 行）：过滤偶发单帧抖动。
@@ -6807,7 +6692,7 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
                               static_cast<unsigned long long>(instance_key),
                               static_cast<int>(inst.eval_fail_streak));
         }
-        return false;
+        return StepResult::Stop;
     }
 
     // ---- 成功：清零 streak、清 first、回写游戏 ----
@@ -6823,18 +6708,18 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
     {
         const std::uint64_t copy_t0 = qpc_us();
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-        copy_gpu_begin(ctx, g_copy_gpu_out);   // GPU 侧：起始时间戳（异步结果，不阻塞）
+        ngxdiag::copy_gpu_begin_output(ctx);   // GPU 侧：起始时间戳（异步结果，不阻塞）
 #endif
         ctx->CopyResource(in.output_target, inst.output.Get());
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-        copy_gpu_end(ctx, g_copy_gpu_out);     // GPU 侧：结束时间戳 + 结束 disjoint 区间
+        ngxdiag::copy_gpu_end_output(ctx);     // GPU 侧：结束时间戳 + 结束 disjoint 区间
 #endif
         copy_us = static_cast<std::int64_t>(qpc_us() - copy_t0);
     }
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     else
     {
-        copy_gpu_skip(g_copy_gpu_out);
+        ngxdiag::copy_gpu_skip_output();
     }
 #endif
 
@@ -6849,7 +6734,7 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
         // 2026-11-28：两条整纹理拷贝的 **GPU 侧**成本。CPU 侧 copy_us 只量到提交开销
         //   （实机 p50=0.0 µs），真实带宽成本只能由 timestamp query 给出；样本有 1~2 帧
         //   延迟（异步取回，绝不阻塞）。字段口径见 copy_gpu_* 块的说明。
-        copy_gpu_log(frame_count);
+        ngxdiag::copy_gpu_log(frame_count);
 #endif
     }
 
@@ -6935,7 +6820,23 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
         }
     }
 #endif // DX11FSRBRIDGE_ENABLE_DIAGNOSTICS
+    return StepResult::Proceed;
+}
 
+static constexpr DispatchStepFn kDispatchSteps[] = {
+    dispatch_step_passthrough, dispatch_step_prologue, dispatch_step_release_gate,
+    dispatch_step_init, dispatch_step_instance, dispatch_step_pool,
+    dispatch_step_zerocopy, dispatch_step_feature, dispatch_step_shaders,
+    dispatch_step_inputs, dispatch_step_params, dispatch_step_eval,
+};
+
+bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
+              std::uint64_t instance_key)
+{
+    DispatchContext c { in, ctx, instance_key };
+    for (const DispatchStepFn fn : kDispatchSteps)
+        if (fn(c) == StepResult::Stop)
+            return false;
     return true;
 }
 

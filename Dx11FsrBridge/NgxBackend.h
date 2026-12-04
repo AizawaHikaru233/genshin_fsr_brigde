@@ -21,18 +21,14 @@ namespace ngx {
 void set_application_id(unsigned long long id);             // NgxApplicationId，默认 1337
 void set_feature_dirs(const std::vector<std::wstring> &d);  // NgxFeatureDirs；空 = 自动探测
 void set_hdr(bool on);                                      // NgxHdr，默认 true（旧接口；T-8 起由 set_hdr_mode 取代，保留不删）
-// T-8：HDR 三态。mode: 0=auto（默认，自动探测）1=强制HDR 2=强制SDR。
-// auto 时按**四级**顺序探测（与 NgxBackend.cpp 的 resolve_is_hdr 一一对应）：
-//   ① swapchain color space（set_swapchain_hdr，由 SetColorSpace1 hook 调用）——最准；
-//   ② Windows 显示配置 API（probe_displayconfig_hdr，ensure_init 时探一次）——
-//      系统级真实 HDR 状态，不依赖游戏是否调 SetColorSpace1；
-//   ③ swapchain buffer 格式（set_swapchain_format，由 install_swapchain_hooks 主动读）——
-//      覆盖"游戏从不调 SetColorSpace1"的场合；
-//   ④ 输入纹理格式（resolve_is_hdr 的 color_fmt 参数）——最后兜底。
-// ★ 缓存策略：①②③ 都是事件驱动的（hook / ensure_init 写入），所以在**写入点**
-//   预计算进 g_hdr_probe_cache，每帧只读一次；只有 ④ 依赖每帧的 color_fmt。
-//   2026-11-09（PR #12 审查 E 项）：原注释写「三级」，实现已是四级，此处同步。
-void set_hdr_mode(int mode);                 // NgxHdr = auto / 1 / 0
+// NgxHdr 两态。mode: 1 = 强制 HDR / 0 = 强制 SDR（默认 0）。
+// 2026-12-01（两态化）：原「auto 四级探测链」已整段删除 —— auto / 空 / 无法识别一律由解析层
+//   映射成 0 并置 config_warn 的 hdr_mode_invalid 位，原始串随配置快照打印。
+//   删除理由（实测证据）：auto 依赖的三级探测（swapchain color space / Windows 显示配置 API /
+//   swapchain buffer 格式）在 OptiScaler 存在的机器上读数不可靠，NgxHdr=auto 会出现
+//   「同一场景有时 IsHDR=1 有时 =0」的抖动；两态化把选择权完全交回用户，默认 0 与发布 ini 一致。
+//   set_swapchain_hdr / set_swapchain_format 的写入点保留（只写不读，属契约 §1.2/§1.3，不得删）。
+void set_hdr_mode(int mode, const wchar_t *raw = nullptr, bool invalid = false);  // NgxHdr = 1 / 0；auto 等非法值回退 0
 void set_swapchain_hdr(bool hdr);            // 由 Dx11FsrBridge 的 SetColorSpace1 hook 调用
 // T-8 M4-b：swapchain 后缓冲格式（DXGI_SWAP_CHAIN_DESC::BufferDesc.Format）。
 // ★ 为什么需要它：DXGI **没有** GetColorSpace（IDXGISwapChain3 只有
@@ -40,7 +36,8 @@ void set_swapchain_hdr(bool hdr);            // 由 Dx11FsrBridge 的 SetColorSp
 //   若游戏从不调用 SetColorSpace1，上面的 set_swapchain_hdr 永远不会被调到 ⇒
 //   只能靠 install_swapchain_hooks() 主动读 BufferDesc.Format 补上这一级。
 //   2026-11-21（层级修正）：此处原写「作为第二来源」—— 在四级判据里它是 **③**（② 是
-//   probe_displayconfig_hdr，与 SetColorSpace1 是否被调用无关），见本文件上方 25-31 行。
+//   系统级显示配置探测，与 SetColorSpace1 是否被调用无关）。2026-12-01（两态化）：四级判据已删，
+//   本函数降为纯粹的格式记录点，见本文件 set_hdr_mode 的说明。
 //   DXGI_FORMAT_UNKNOWN(0) 表示"未知/不参与判定"。
 void set_swapchain_format(DXGI_FORMAT f);    // 由 install_swapchain_hooks() 主动调用
 
@@ -107,7 +104,6 @@ void set_provider_mode(int mode);                           // NgxProvider（0=a
 //   半个 should_release_all()；且 active() 全仓 0 个调用者，早退判据统一走 should_release_all()
 //   （SDS §0.1 第 3 条：active() 的代码一行不动）。
 bool active();
-bool available();       // 最近一次探测结果
 bool passthrough();
 // 当前是否允许跨 key 复用（返回下游消费者读到的**同一个值**，见 NgxCrossKeyReuse）。
 bool cross_key_reuse();

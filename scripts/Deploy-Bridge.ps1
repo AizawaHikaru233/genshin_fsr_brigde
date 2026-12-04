@@ -125,8 +125,8 @@ $configValues = [ordered]@{
     # ⚠️ Ffx12Backend **故意不在本表里**：见文件顶部"故意不写"的例外清单（那里不再写数字，避免与条目数漂移）。
     'NgxApplicationId'          = '1337'
     'NgxFeatureDirs'            = ''    # 空 = 自动探测含 nvngx_dlss.dll 的目录
-    'NgxHdr'                    = '0'    # 0 = 强制 SDR（默认，NGX 收到 IsHDR 会拖影）/ auto 自动探测 / 1 强制 HDR
-    'NgxRenderPreset'           = '0'   # 0 = 六个 preset 参数都不设（跟随 NGX 自身规则）；5..15 可显式指定
+    'NgxHdr'                    = '0'    # 0 = 强制 SDR（默认，NGX 收到 IsHDR 会拖影）/ 1 = 强制 HDR
+    'NgxRenderPreset'           = '0'   # 0 = 六个 preset 参数都不设（默认，跟随 NGX）；5..15 可指定，5/6 废弃(E/F)、7~9/14/15 回退默认；越界回退 0 并告警
     'NgxSetFrameTimeDelta'      = '1'
     'NgxUseReactiveMask'        = '0'
     'NgxDepthScale'             = '1.0' # 深度提取归一化倍数（b0.x）。1.0 = 不改行为（默认）；>0 且 <=64。是否要非 1.0 需实机 A/B
@@ -238,7 +238,7 @@ function Add-LogSection {
     return $true
 }
 
-# 2026-11-10（与仓库规范对齐）：规范 §8.5 要求备份名 `Xxx.dll.bak-YYYYMMDD-HHMM`（时分
+# 2026-11-10（与仓库规范对齐）：备份名统一为 `Xxx.dll.bak-YYYYMMDD-HHMM`（时分
 #   HHMM 两位、不带秒），原格式带秒。改前已 grep 全仓库确认**没有任何代码解析这个 stamp**：
 #   它只用于拼备份文件名，而 -Rollback 与 Toggle-BridgeDll.ps1 都用 'Dx11FsrBridge.dll.bak-*'
 #   通配枚举、不解析时间串 ⇒ 改短不影响任何调用方，历史带秒的备份仍能被通配匹配到。
