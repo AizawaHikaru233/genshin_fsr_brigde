@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-04T06:54:41.0547653Z",
+  "generatedAt": "2026-12-04T11:07:25.0013695Z",
   "optiscaler": {
     "Tag": "v0.9.5",
     "Asset": "Optiscaler_0.9.5-final.20261116.7z",
@@ -13,9 +13,9 @@
     "DllSha256": "D00B5B0AB29C3CA101B70C3A5ECB3A01B7EF33766A3383A28A18623083E6123E"
   },
   "fpsunlock": {
-    "Tag": "v3.6.1",
+    "Tag": "v3.6.2",
     "Asset": "unlockfps_nc.exe",
-    "Sha256": "44C714D4E7EC8F8521981C944AC3E719721C79552222C16B84772093AC7D45B8"
+    "Sha256": "4E4E744597B90976447B5E6F313D75BDD6697AFD1943E8AF22395500EA55C177"
   },
   "reshade": {
     "Version": "6.8.0",
