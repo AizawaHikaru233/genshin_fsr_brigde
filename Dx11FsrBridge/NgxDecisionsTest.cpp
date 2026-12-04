@@ -2725,7 +2725,7 @@ const std::vector<SideEffectEntry> kSideEffects = {
      "const bool depth_inv = ffx12::depth_inverted();\n    const bool mv_jit = "
      "ffx12::motion_vectors_jittered();\n    ev.bits = ngx_decide::flags_input_bits(ev.is_hdr, depth_inv, mv_jit);",
      1, "E-2"},
-    // ★★ A-6 的十四条：本批搬的是**判定树**，8 个宽串、17 行 inst.zc_reason_* 赋值与三个 D3D 函数的
+    // ★★ A-6 的十五条：本批搬的是**判定树**，8 个宽串、17 行 inst.zc_reason_* 赋值与三个 D3D 函数的
     //   调用/采集成序全部留壳。十四条各钉一件事：
     //   ①②③ 三个 D3D 判定函数的**定义 + 调用点计数**（3/3/2）：纯层只收 bool，调用次数必须逐路径守恒
     //      —— 把求值体搬进纯层、或漏调/多调一次，计数立刻变（R-6 的机械判据）。
@@ -2843,7 +2843,7 @@ const std::vector<SideEffectEntry> kSideEffects = {
      "inst.output_fmt, D3D11_BIND_UNORDERED_ACCESS,\n                      &inst.zc_reason_out);\n"
      "    const ngx_decide::ZcDir dir_out = ngx_decide::zc_decide_dir(out_dev, desc_ok_out, false);",
      1, "E-2"},
-    // ★★ A-4 的九条：本批搬的是**判据**，动作一条都不搬（计划 §A-4 第 284-286 行）。
+    // ★★ A-4 的十二条：本批搬的是**判据**，动作一条都不搬（计划 §A-4 第 284-286 行）。
     //   A-3 那三条钉「读数不搬」，这九条钉「动作不搬 + 判据确实被调用 + 壳侧派生变量本身正确」：
     //   ①② 失败记录 = 4 个实例字段写 + key_fail 日志（按站点计 1 次；`record_feature_create_failure(`
     //      这个裸子串剥注释后实测 2 次 = 定义 1 + 调用 1，故拆成两条、不汇总成 2）；
@@ -2870,6 +2870,16 @@ const std::vector<SideEffectEntry> kSideEffects = {
      1, "E-2"},
     {"A-4", "key_fail 日志标记 @ a8274c8:3986",
      "L\"ngx_core create_feature key_fail rw=%u rh=%u dw=%u dh=%u pq=%d preset=%d \"", 1, "E-2"},
+    // ★ 2026-12-05（OPEN-ISSUES §26）：这条守卫原先不在任何条目里 —— 把
+    //   `if (rr != NVSDK_NGX_Result_Success)` 改成 `if (true)`，全套判据仍绿（实测）。
+    //   本条把「守卫行 + `{` + 块首两条语句」四行整块钉住：改守卫 / 删守卫 /
+    //   把块首语句移出块，任一改动都会让整块消失 ⇒ 红。
+    //   已知代价：`count=1` 是「恰好等于」，将来若在别处再出现同样四行会误红 —— 与账本既有风格一致。
+    {"A-4", "create_feature 失败分支守卫 @ 35e558c:4354-4357（守卫行 + { + 块首两条语句）",
+     "    if (rr != NVSDK_NGX_Result_Success)\n"
+     "    {\n"
+     "        inst.feature = nullptr;\n"
+     "        inst.feature_create_failed = true;", 1, "E-2"},
     {"A-4", "create_feature 失败分支 @ a8274c8:4248-4249（判据调用 + if 使用点；取反就红）",
      "const bool retry_eligible = ngx_decide::is_retry_eligible_rc(static_cast<unsigned int>(rr));\n"
      "        if (retry_eligible)",
@@ -2984,6 +2994,11 @@ const std::vector<SideEffectEntry> kSideEffects = {
      "    return g_cross_key_reuse.load(std::memory_order_relaxed);\n"
      "}",
      1, "E-2"},
+    // ★ 2026-12-05（§26）：重试闸门守卫原先不在任何条目里 —— 改成 `if (true)` 全套仍绿（实测）。
+    //   块首语句 `CreateFeatureInputKey now_key;` 在 8 行注释之后（剥注释后是 8 个空格的空白行），与守卫**不连续**，
+    //   故本条只能钉到 `{`；该语句本身已由本数组的 dispatch 条目单独钉住（实字符开头、不钉行首缩进）。
+    {"A-4", "dispatch 第 5 步后重试闸门守卫 @ 35e558c:6180-6181（守卫行 + {）",
+     "    if (inst.feature_create_failed)\n    {", 1, "E-2"},
     // ★ A-4 第 10 条（2026-11-30 审核）：`now_key` 的**读数条件**原先无条目 —— 改成无条件读
     //   （`if (inst.feature_fail_key_valid)` → `if (true)`）后全套判据仍绿，与 A-1 的 displayconfig 同型。
     //   整块钉住 guard + 构造两行：删 guard / 取反 / 换读数来源都让整块消失 ⇒ 红。
@@ -3008,6 +3023,12 @@ const std::vector<SideEffectEntry> kSideEffects = {
      "        inst.feature_fail_key       = CreateFeatureInputKey {};\n"
      "        inst.feature_fail_rc        = 0;\n        inst.feature_fail_tick      = 0;",
      1, "E-2"},
+    // ★ 2026-12-05（§26）：`if (rr != NVSDK_NGX_Result_Success)` 在源码出现 2 次（4354 / 6588）。
+    //   上面第一条已把 4354 那处连块首语句整块钉住（count=1），6588 那处必须另给**唯一**锚：
+    //   它的上一句是 `om_guard.restore();`（全文件唯一，本身也是副作用），再加一个空行。
+    //   ⚠️ 这段必须保持「一行 restore + 一行空行 + 一行守卫 + 一行 `{`」；把空行换成注释会假红。
+    {"A-6", "dispatch eval 失败分支守卫 @ 35e558c:6586-6589（以 om_guard.restore() 为唯一锚）",
+     "    om_guard.restore();\n\n    if (rr != NVSDK_NGX_Result_Success)\n    {", 1, "E-2"},
 };
 
 // criteria 白名单。合法值 = 计划 §C-4「等价判据三段式」里**本账本能证明的段**，共 2 个：
@@ -3912,7 +3933,7 @@ void print_usage(const char *argv0)
                 self);
     std::printf("  %s <源码目录> --all          同上 + L1 副作用账本\n", self);
     std::printf("  %s <源码目录> --ledger       L2 + L1 账本（扫 NgxBackend.cpp；A-1 3 条 + A-3 3 条 + "
-                "A-4 10 条 + A-5 11 条 + A-6 14 条 = 41 条）\n",
+                "A-4 12 条 + A-5 11 条 + A-6 15 条 = 44 条）\n",
                 self);
     std::printf("  %s <源码目录> --ledger-selftest  账本自证：9 条内存/落盘变异\n", self);
     std::printf("  %s <源码目录> --dump-matrix  打印 A-1 7 格 + A-3 8 格 + A-4 120 格 + A-5 28 格 + "
