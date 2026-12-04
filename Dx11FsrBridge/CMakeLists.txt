@@ -445,6 +445,55 @@ add_executable(NgxFeatureGateTest
 fsrbridge_configure_test(NgxFeatureGateTest)
 target_include_directories(NgxFeatureGateTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME NgxFeatureGateTest COMMAND NgxFeatureGateTest)
+# ---- NgxDepthSrvFmtTest：深度输入纹理格式 → SRV 视图格式的纯映射 ----
+# 与 NgxFeatureGateTest 同性质：`NgxDepthSrvFmt.h` 零 D3D 设备 / 零 NGX / 零全局 / 零 I/O，
+# 只 include <cstddef> 与 <dxgiformat.h>（纯枚举头，无 LIB / 无 COM）⇒ 不需要任何开关，不需要
+# GPU / 游戏 / NGX 头 / 注册表，默认构建即编译。
+# 它钉住的是 ensure_depth_src_srv 的「纹理格式 → 视图格式」表：选错族时 D3D11 只在运行期返回
+# E_INVALIDARG，而失败路径静默 fail-open 到原生（玩家只看到超分没生效）⇒ 只能靠测试把
+# 「实现 == 映射表」钉死。★ 真设备上的族合法性由独立探针取证，不由本 target 声称。
+add_executable(NgxDepthSrvFmtTest
+    NgxDepthSrvFmtTest.cpp
+)
+fsrbridge_configure_test(NgxDepthSrvFmtTest)
+target_include_directories(NgxDepthSrvFmtTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME NgxDepthSrvFmtTest COMMAND NgxDepthSrvFmtTest)
+
+# ---- NgxShapeGuardTest：NGX 决策层的结构形状回归守卫（阶段 2a）----
+# 与上述四个 target 同性质：只读 10 个源文件的**文本**（外加 NgxFeatureGate.h 的纯函数），
+# 零 D3D / 零 NGX / 零全局 / 零 I/O，因此不需要任何开关，默认构建即编译。
+# 它把「守卫调用点配对率 / 判定位单一来源 / key 字段集 / 三调用点同源 / 日志标记集合」这些
+# 此前只能靠人读代码核对的**结构约束**变成会变红的断言；行数基线与 41 个内存变异都在测试
+# 二进制内部（--selfcheck），因此 CI 里永久携带负例。
+# ⚠️ add_test 的工作目录默认是 CMAKE_CURRENT_BINARY_DIR ⇒ 必须显式把源码目录当实参传进去，
+#    否则测试按「源目录兜底三条」全失败并 FAIL（那是设计行为，不是环境问题）。
+add_executable(NgxShapeGuardTest
+    NgxShapeGuardTest.cpp
+)
+fsrbridge_configure_test(NgxShapeGuardTest)
+target_include_directories(NgxShapeGuardTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME NgxShapeGuardTest COMMAND NgxShapeGuardTest "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME NgxShapeGuardTestSelfCheck
+    COMMAND NgxShapeGuardTest --selfcheck "${CMAKE_CURRENT_SOURCE_DIR}")
+# ---- NgxDecisionsTest：纯决策层 ngx_decide 的宿主测试脚手架（阶段 2b）----
+# 与 NgxShapeGuardTest 同性质：零 D3D / 零 NGX / 零全局 / 零 I/O，只读 NgxDecisions.h 的文本
+# 并调纯函数，不需要任何开关，默认构建即编译。当前只做 L2 洁净扫描 + L1 账本一致性（本层还
+# 没有决策函数，cases 恒为 0），决策差分矩阵由后续批次逐条登记进账本。
+# ⚠️ add_test 的工作目录默认是 CMAKE_CURRENT_BINARY_DIR ⇒ 必须显式把源码目录当实参传进去；
+#    缺了这个参数，测试会打印 usage 并以退出码 1 结束（那是设计行为，不是环境问题）。
+add_executable(NgxDecisionsTest
+    NgxDecisionsTest.cpp
+)
+fsrbridge_configure_test(NgxDecisionsTest)
+target_include_directories(NgxDecisionsTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME NgxDecisionsTest COMMAND NgxDecisionsTest "${CMAKE_CURRENT_SOURCE_DIR}")
+# 为什么账本自证必须自己是一条 ctest：它不在任何其它闸门里 —— NgxDecisionsTest 的 add_test 只传
+#   源码目录（不跑 --ledger-selftest）；CI 的 $expected 只按测试名查「已注册 + Passed」；每批的
+#   固定命令清单也不含它。若不单独注册，「账本判据还能不能红」就没有任何自动化门禁：CI 全绿只
+#   覆盖「测试跑过」，不覆盖「自证还活着」—— 而这必须在账本第一次装进真实条目之前就成立，否则
+#   那之后的绿灯证明不了判据仍在工作。
+add_test(NAME NgxDecisionsLedgerSelftest
+    COMMAND NgxDecisionsTest "${CMAKE_CURRENT_SOURCE_DIR}" --ledger-selftest)
 
 if(DX11FSRBRIDGE_BUILD_TESTS)
     # il2cpp callsite hook：观察/跳过/还原模式 + per-instance 隔离 + 相机 hook。

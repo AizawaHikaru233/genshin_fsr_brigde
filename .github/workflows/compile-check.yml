@@ -237,6 +237,38 @@ jobs:
           # 550000 留约 14% 余量；NGX ON 比 OFF 多出 NgxBackend 一整块，故下界更高。
           if ($size -lt 550000) { throw "DLL suspiciously small ($size bytes)" }
 
+      - name: Run NGX unit tests (ctest)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # NGX 单测由 add_test 无条件注册（add_test 位于 if(DX11FSRBRIDGE_BUILD_TESTS) 之外），
+          # 且 add_executable 未用 EXCLUDE_FROM_ALL ⇒ `cmake --build build-on` 已把它们编出来，
+          # 因此本 step 不需要任何额外 CMake 开关。
+          $expected = @('NgxParamMapTest', 'NgxProviderPickTest', 'NgxFeatureGateTest',
+                        'NgxDepthSrvFmtTest', 'NgxShapeGuardTest',
+                        'NgxShapeGuardTestSelfCheck', 'NgxDecisionsTest',
+                        'NgxDecisionsLedgerSelftest')
+          # 闸门 1：这些测试**确实被注册**。--no-tests=error 只能拦「一个都没有」，
+          # 拦不住「少了一个」（实测：少一个时 ctest 仍退出 0）⇒ 必须逐名查注册表。
+          $listed = ctest --test-dir build-on -N 2>&1 | Out-String
+          foreach ($n in $expected) {
+              if ($listed -notmatch ('(?m)^\s*Test #\d+: ' + [regex]::Escape($n))) {
+                  throw "test '$n' is not registered (ctest -N)"
+              }
+          }
+          # 闸门 2：真正执行，0 个测试也算失败。
+          $log = ctest --test-dir build-on --output-on-failure --no-tests=error 2>&1 | Out-String
+          Write-Host $log
+          # PowerShell 对原生命令的非零退出码默认不抛异常，必须显式检查。
+          if ($LASTEXITCODE -ne 0) { throw "ctest failed (exit=$LASTEXITCODE)" }
+          # 闸门 3：对着内容查，每个测试名必须各自出现一行 Passed。
+          foreach ($n in $expected) {
+              if ($log -notmatch ('(?m)^\s*\d+/\d+ Test #\d+: ' + [regex]::Escape($n) + '\s[^\r\n]*Passed')) {
+                  throw "test '$n' did not report Passed"
+              }
+          }
+          Write-Host '8/8 NGX unit tests passed'
+
       - name: Verify NGX symbols present
         shell: pwsh
         run: |

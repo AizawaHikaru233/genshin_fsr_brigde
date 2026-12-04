@@ -19,6 +19,9 @@
 //   状态**，测试通过与否和生产行为无关（这正是该缺陷长期没被发现的原因）。
 //   现在任何断言都必须能对应到一条真实的两轮调用序列上。
 //
+// 例外（不套两轮模型）：`test_names()` 只钉日志口径（mode= / registry= / decision= 三个字段），
+//   末尾的 `test_settle_wait_ms()` 钉 `pick()` 之后那一步的等待判据 —— 它们不参与"选哪条来源"。
+//
 // 断言风格与 NgxParamMapTest.cpp 一致（自计数 + 失败行），不引第三方框架。
 
 #include "NgxProviderPick.h"
@@ -317,6 +320,28 @@ static void test_names()
     CHECK(std::string(decision_name(Decision::SoftFailNoProvider)) == "soft_fail_no_provider");
 }
 
+// ---- 第 9 步「要不要付 E1 那 500 ms」：判据是"谁在回答"，不是"走哪条发现路径" ----
+// ★ 这一组**不套两轮模型**（本文件上半部分的 `pick_twice()`）：`settle_wait_ms` 管的是 `pick()`
+//   结出结论**之后**、建 feature **之前**那一步，入参是生产侧已经算好的 `proxy`，没有"第二轮"。
+//   硬套两轮只会造出生产里不存在的调用序列（本文件头说过：每个断言都要能对应真实序列）。
+static void test_settle_wait_ms()
+{
+    // 常量本身也钉住：它是 E1 实测的 500 ms，改它必须有新的 E1 证据。
+    CHECK(kSettleWaitMs == 500);
+
+    // 白名单：只有 0（真 NGX 在回答）才付；1（代理在回答）与 -1（不知道）都不付。
+    CHECK(settle_wait_ms(0) == kSettleWaitMs);
+    CHECK(settle_wait_ms(1) == 0);
+    CHECK(settle_wait_ms(-1) == 0);
+
+    // 域外值一律"不付"：`proxy` 只有 -1 / 0 / 1 三个合法值，越界不得突然开始等待。
+    CHECK(settle_wait_ms(2) == 0);
+    CHECK(settle_wait_ms(-7) == 0);
+
+    // 返回值直接喂 `Sleep(static_cast<DWORD>(...))`：必须非负，否则会变成一个巨大的等待。
+    CHECK(settle_wait_ms(0) >= 0 && settle_wait_ms(1) >= 0 && settle_wait_ms(-1) >= 0);
+}
+
 int main()
 {
     test_clamp_mode();
@@ -326,6 +351,7 @@ int main()
     test_equivalence_with_pre_change_inline_logic();
     test_failure_classification();
     test_names();
+    test_settle_wait_ms();
 
     std::printf("NgxProviderPickTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
