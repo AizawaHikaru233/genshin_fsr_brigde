@@ -229,7 +229,7 @@ using CreateFeatureInputKey = ngx_param_map::CreateFeatureInputKey;
 //     它们都不随帧变化 ⇒ 就算没有任何间隔保护，"key 变化"本身也已经是低频事件，
 //     不会退化成每帧重试。拿"尺寸抖动"当理由，等于给一个不存在的风险配保险。
 //   ⇒ 真实理由（这才是 2000 该被保留的原因）：**DLSS 的 CreateFeature 在失败时会阻塞**。
-//     依据见本文件 dispatch "第 5 步之后" 的注释（③）与 :1891 附近"每帧阻塞"的记录：
+//     依据见本文件 dispatch "第 5 步之后" 的注释（③）与 feature_create_failed 锁存段"每帧阻塞"的记录：
 //     S-81 当初把"永久不重试"定下来的直接动因就是"相同输入重试只会每帧阻塞 + 每帧重复日志"。
 //     参数性失败虽可自愈，但**自愈之前**每一次尝试仍要付这笔阻塞代价。
 //     间隔保护把"最坏情况下连续阻塞"压成"每 2 秒最多一次阻塞"，
@@ -339,7 +339,7 @@ struct NgxInstance
     //     00:18:30  selection_changed index=3 scale=0.500000   <- 用户已把精度改回安全值
     //     00:18:30  DISPATCH_FAILED ...                    <- 仍一路失败 43517 次到日志结束
     //   ⇒ 用户改回安全精度后本应自愈，却因锁存而进程内永久失败，只能重启游戏。
-    // 放宽到什么程度（**必须窄**，见 :2005 记过的 0xBAD0000B 每帧重试教训）：
+    // 放宽到什么程度（**必须窄**，见 create_feature() 的 retry_eligible 白名单注释中 0xBAD0000B 每帧重试教训）：
     //   ① 只有 rc == NVSDK_NGX_Result_FAIL_UnsupportedParameter 的失败**不置** g_release_all；
     //      其余一切 rc（含未知 rc、含 0xBAD0000B）维持原样置 g_release_all（白名单，不是黑名单）。
     //   ② 且只有**下列 10 个输入**中的任何一个变化才允许重试一次 —— 它们就是下面这份 key。
@@ -348,7 +348,7 @@ struct NgxInstance
     //        参数持续失败时把重试变成每帧一次 CreateFeature」—— 该理由**不成立**：
     //        构成 key 的 10 个字段全是低频、事件驱动的量（没有一个是帧级量），
     //        "尺寸逐帧抖动"在本 key 上不会发生。③ 的真实理由是 **CreateFeature 失败时会
-    //        阻塞**（见 :1891 附近"每帧阻塞"与 kFeatureCreateRetryMinMs 的注释），
+    //        阻塞**（见 dispatch 入口 feature_create_failed 锁存段"每帧阻塞"与 kFeatureCreateRetryMinMs 的注释），
     //        需要给连续失败一个频率上限。原文保留（要求：被推翻的旧注释不删，就地标注）。
     //
     // key 的字段选择依据（为什么是这几个、而不是别的）：
@@ -361,9 +361,9 @@ struct NgxInstance
     //     漏掉它们的反例：后缓冲 R10G10B10A2 → R16G16B16A16_FLOAT 而 create_flags 不变
     //     ⇒ 旧 key 判"相同" ⇒ 该重试的自愈被漏掉。
     // ★ HDR **必须**取 resolve_is_hdr 的决策，不能用 g_hdr：后者只是回写镜像、与真实决策
-    //   可能不同（见 :1076-1077 的 M2 修复注释）。
+    //   可能不同（见 log_init_config_once() 的 M2 修复注释）。
     // ★ 刻意**不**把尺寸/格式之外的运行期状态（jitter、frame_index、reset）纳入 key：
-    //   它们每帧都变 ⇒ key 每帧都"变化" ⇒ 等于无条件解锁，正是 §一.5 / :2005 的禁区。
+    //   它们每帧都变 ⇒ key 每帧都"变化" ⇒ 等于无条件解锁，正是 §一.5 / S-81 0xBAD0000B 每帧重试的禁区。
     CreateFeatureInputKey feature_fail_key {};       // 失败时那一次的输入 key（类型见下方定义）
     bool                 feature_fail_key_valid = false;   // 区分"没记录过"与"记录过且全 0"
     std::uint32_t        feature_fail_rc = 0;        // 失败那一次的 rc，供"同一个 rc / 不同 rc"日志
@@ -3026,7 +3026,7 @@ struct CreateFlagsEval
 //   缺陷原状：本函数**无条件**打一条 Error 级 ngx_hdr_decision。而 dispatch 在
 //   inst.feature_create_failed && inst.feature_fail_key_valid（= 白名单 rc 的失败）时，
 //   **每帧**都会调 make_feature_input_key() → 本函数 ⇒ 每帧一条 Error 日志 + 每帧格式化。
-//   这与本文件 :1765 附近"不能每帧调 build_create_flags，因为它会打日志"的注释直接矛盾
+//   这与本文件 flags_input_bits() 上方"不能每帧调 build_create_flags，因为它会打日志"的注释直接矛盾
 //   —— 那条注释描述的规避手法只用在 flags_input_bits 那一路，而失败判据那一路没躲开。
 //   AGENTS.md §二.5 热路径红线 + 错误 #9（日志参数在等级过滤之前求值）。
 //
@@ -3036,7 +3036,7 @@ struct CreateFlagsEval
 //     B) 加一个 bool 形参，失败判据那一路传 false ⇒ **只跳过日志，不跳过计算**。
 //        计算仍每次重算 ⇒ 绝不漏判 flags 变化（那才是本 key 存在的意义）。
 //     C) 复用 inst 里已有的 feature_flags_bits 快照 —— **不可行**：那份快照只在
-//        create_feature **成功**后写（见 :2470 附近的注释），失败路径上它是旧值/全 0，
+//        create_feature **成功**后写（见 create_feature() 写入 inst.feature_flags_bits 的注释），失败路径上它是旧值/全 0，
 //        用它当 key 的 create_flags 会得到一个**与本次失败无关**的数。
 //   ⇒ B 是唯一既满足"热路径不刷日志"、又不削弱判据的选项。
 //
@@ -3072,7 +3072,7 @@ static CreateFlagsEval build_create_flags(DXGI_FORMAT color_fmt, bool log_decisi
     // T-8：把决策来源打进日志（便于实机排查）。
     // ★★ M1 修复：**必须是 blog::Level::Error**。NgxLogLevel 默认 1 = error，而
     //   ngx_level_of(Info) = 2 ⇒ Info 档位在默认配置下**永不打印**，本行等于不存在，
-    //   本轮改动也就无法验收。依据是本文件 §3.10.2 上方 655-659 行的明文约定
+    //   本轮改动也就无法验收。依据是本文件 log_ngx_core / NgxLogLevel 档位说明注释的明文约定
     //   「取证行必须用 Error，才能在默认 NgxLogLevel=1 下取值」。
     // ★ MINOR-1：sw_known / sw_hdr **必须由同一次 load 派生**（两个字段名保留 = grep 判据不变）。
     //   分两次 load 会重新引入撕裂：中间写方可能改写，日志就会打出「known=0 但 hdr=1」
@@ -3204,7 +3204,7 @@ static NVSDK_NGX_PerfQuality_Value perf_quality_for_create(NVSDK_NGX_PerfQuality
 //   ★ 但真实的最坏路径比上面两条都糟，而且它**确实每帧**（2026-11-13 补记）：dispatch 在
 //     inst.feature_create_failed 为真、且已记下失败输入 key（= 白名单 rc 的失败）时，
 //     每帧都会调 make_feature_input_key() → build_create_flags()，而后者**无条件**打
-//     一条 Error 级 ngx_hdr_decision（:1845 附近）⇒ 一旦锁存，就是每帧一条 Error 日志、
+//     一条 Error 级 ngx_hdr_decision（见 build_create_flags() 末尾日志点）⇒ 一旦锁存，就是每帧一条 Error 日志、
 //     外加每帧一次格式化，与"尺寸是否抖动"无关。
 //     ★ 本段**不修**那条（它属 §5 的失败分支与 build_create_flags 的调用点，另案处理），
 //       缓存也治不了它 —— 缓存能省的只是它顺带调到的选档（见下）。写在这里是要让读者知道
@@ -3685,7 +3685,7 @@ static CreateFeatureInputKey make_feature_input_key_from(const NgxInstance &inst
     //     （那里也是 inst.color_fmt）。DXGI_FORMAT 在这里转 int，保持本 key 零 D3D 依赖。
     k.color_fmt     = static_cast<int>(inst.color_fmt);
     k.output_fmt    = static_cast<int>(inst.output_fmt);
-    k.is_hdr        = ev.is_hdr;     // ★ 取 resolve_is_hdr 的决策，**不是** g_hdr（见 :1076-1077）
+    k.is_hdr        = ev.is_hdr;     // ★ 取 resolve_is_hdr 的决策，**不是** g_hdr（见 log_init_config_once() 的 M2 修复注释）
     return k;
 }
 
@@ -4123,7 +4123,7 @@ static bool create_feature(NgxInstance &inst, const ffx12::FrameInput &in,
 
     // 1. Width / Height
     // 2026-11-24（T2b）：本函数剩余的 8 处虚表写入改走 SEH 守卫。
-    //   inst.rw/rh/dw/dh 都是 std::uint32_t（NgxInstance:269-270）⇒ unsigned int 重载
+    //   inst.rw/rh/dw/dh 都是 std::uint32_t（struct NgxInstance 字段声明）⇒ unsigned int 重载
     //   （params.h:58）⇒ set_u32。写成 set_i32 会静默改槽、编译零告警（SDS §2.2b）。
     ngxguard::set_u32(g_params, NVSDK_NGX_Parameter_Width, inst.rw, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Width, gr);
@@ -4244,7 +4244,7 @@ static bool create_feature(NgxInstance &inst, const ffx12::FrameInput &in,
         //   将来 NGX 新增任何 rc 时，默认落回 else 分支 ⇒ 仍是保守的"放手让原生接手"
         //   （AGENTS.md §一.6：默认行为要保守；新增量不能自动获得重试权）。
         //   特别是 S-81 记录过的 0xBAD0000B（PathListInfo 配错）**不在白名单**里 ⇒
-        //   它照旧置 g_release_all ⇒ 仍然不会每帧重试（:2005 记过的教训不受影响）。
+        //   它照旧置 g_release_all ⇒ 仍然不会每帧重试（S-81 的 0xBAD0000B 每帧重试教训不受影响）。
         const bool retry_eligible = (rr == NVSDK_NGX_Result_FAIL_UnsupportedParameter);
         if (retry_eligible)
         {
@@ -6322,7 +6322,7 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
     //       构成 key 的 10 个字段全是低频、事件驱动的量（尺寸随玩家改设置、格式随后缓冲
     //       切换、flags/HDR 由 ini 与 swapchain 探测决定），没有一个随帧变化。
     //       "尺寸逐帧抖动"在本 key 上压根不会发生 ⇒ 无间隔保护也不会退化成每帧重试。
-    //     真实理由：**DLSS CreateFeature 在失败时会阻塞**（:1891 附近"每帧阻塞"的记录，
+    //     真实理由：**DLSS CreateFeature 在失败时会阻塞**（见 kFeatureCreateRetryMinMs 常量注释"每帧阻塞"的记录，
     //       也正是 S-81 当初定"永久不重试"的直接动因）。参数性失败虽可自愈，但自愈之前
     //       每一次尝试都要付这笔阻塞代价 ⇒ 需要给"连续失败"一个频率上限。
     //       ③ 的职责就是那个上限：最坏情况下每 2 秒最多阻塞一次。
@@ -6345,8 +6345,8 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
         // ★ 第 1-5 步已核对**无昂贵操作**（静态分析结论，未实机测帧数）：
         //   第 1 步 GetDevice（COM，AddRef + 随后的 Release）；第 2 步设备指针比较；
         //   第 2b 步一次 atomic load；第 3 步 ensure_init —— g_inited 为真时**首行短路**
-        //   （:1389，只有首次调用会走注册表/LoadLibrary）；第 4 步两次 GetDesc + 一次
-        //   ensure_instance（key 未变时**首行短路**，:2243）；第 5 步六元组比较 + 一次
+        //   （ensure_init() 首行短路，只有首次调用会走注册表/LoadLibrary）；第 4 步两次 GetDesc + 一次
+        //   ensure_instance（key 未变时**首行短路**）；第 5 步六元组比较 + 一次
         //   flags_input_bits（1 次 atomic load）。⇒ **create_pool 在 key 未变时不会被调用**，
         //   没有每帧重复分配。真正会被重跑的是第 5 步的建池判据与下面的 key 比较，都是常数级。
         //   ⚠️ 诚实标注：以上为**读代码得出的结论**，未在实机测帧数（无游戏进程条件）。
@@ -6621,7 +6621,7 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
     // ★ 重载逐个查证（SDS §2.2b 为权威）：`in` 是 `const ffx12::FrameInput &`（`dispatch` 的形参），
     //   jitter_x/jitter_y/motion_scale_x/motion_scale_y/pre_exposure/frame_time_delta_ms 都是
     //   float（Ffx12Backend.h:28/29/33/34）⇒ set_f32（params.h:56）；`reset_val` 是 `const int`
-    //   （本函数内、由 `map_reset` 求得）⇒ set_i32（params.h:59）；inst.rw/rh 是 std::uint32_t（NgxInstance:269）
+    //   （本函数内、由 `map_reset` 求得）⇒ set_i32（params.h:59）；inst.rw/rh 是 std::uint32_t（struct NgxInstance）
     //   ⇒ set_u32（params.h:58）；1.0f 是 float 字面量 ⇒ set_f32。
     //   选错重载**编译不报错**，只会静默换到另一个槽（SDS §2.2b 的裁决）。
     ngxguard::set_f32(g_params, NVSDK_NGX_Parameter_Jitter_Offset_X, in.jitter_x, &gr);
