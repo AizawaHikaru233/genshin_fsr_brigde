@@ -379,41 +379,6 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 **刻意不做的事**：目前**不**提供 ini 键或环境变量来关闭厂商门禁。理由：该路径的失败形态是黑屏，把开关暴露给用户等于把未验证组合的风险直接下放；实验者要验证，请改上面这一处谓词并自行构建（产物不随包分发）。
 ---
 
-## 16. Ffx12 后端的 depth 提取与独立 motion 解码共用同一份 b0（镜像隐患，当前不可达）
-
-**现状**：`Ffx12Backend.cpp` 的 `r.motion_cb`（字段在 `:254`）被两处写、两处绑：
-
-- `:2306-2317` depth 提取：值变才写 `{g_depth_scale, 0, 0, 0}`，缓存 `r.cb_uploaded_depth`；
-- `:2333-2342` 独立 motion 解码：值变才写 `{g_motion_flip, 0, 0, 0}`，缓存 `r.cb_uploaded_flip`。
-
-两份缓存各自独立，而缓冲只有一份 ⇒ 两个值**不同**时，第 2 帧起先跑的那一方会跳过上传、读到另一方刚写的值。
-具体后果：设 `g_motion_flip = -1`、`g_depth_scale = 1`。第 1 帧 depth 写 `{1, …}` 并派发（正确）、
-motion 写 `{-1, …}` 并派发（正确）；第 2 帧 depth 判「`1` 没变」跳过上传 ⇒ depth 提取 CS 读到
-`g_depth_scale = -1` ⇒ 深度被整体取负。这与 §10 是同一个错误的镜像（§10 是 motion 读到 depth 的值），
-成因也相同：一份 16 B 缓冲的 `b0.x` 装不下两个不同语义的值。
-
-**来源（不是 §10 的修复引入的）**：该共用关系自 `f9e52b3`（2026-09-28）起就存在 —— 当时实例上只有**一份**
-`motion_cb`，depth 提取写 `dscale`、motion 解码写 `flip`，两处各自记缓存；`5412121`（2026-11-27）把这两段代码
-重排并**新增**了一份独立的 `merged_cb`（其注释还专门写了「为什么不与 motion_cb 共用」），但 depth 与 motion 的
-共用关系原样保留。2026-11-28 的 NGX 修复**没有触碰** `Ffx12Backend.cpp`，本条只是把既有隐患补记入库。
-
-**影响 / 可达性**：`ffx12::set_depth_scale()` 与 `ffx12::set_motion_flip()` 目前**没有任何调用者**
-（`Dx11FsrBridge.cpp` 只调 `ngx::set_depth_scale()`），两个全局量恒为 `1.0f` ⇒ 数值相同、症状被掩盖，
-**当前不可达**。一旦接上 XeSS/DLSS 取向开关（`set_motion_flip(-1.0)` 是显然的下一步），就会静默出现
-上面的错值，且日志不会有任何异常。
-
-**推进需要什么**：照 NGX 侧 2026-11-28 的做法，给 depth 提取与独立 motion 各配一份 16 B 缓冲
-（`merged_cb` 已经是独立的一份，可作模板）；改完用同一套离线探针思路（直接 `#include` 生产头里的 HLSL 字符串、在真 D3D11 device 上按两种填法各派发一次、逐位比较读回结果）
-对比 `depth_scale != flip` 时两条派发路径的输出。若短期不修，唯一的临时约束是「不得单独调用
-`set_motion_flip()`」—— 但没有机制保证，所以更稳的做法是修掉。
-
-**相关代码位置**：`Dx11FsrBridge/Ffx12Backend.cpp` 的 `:254`（`motion_cb`）、`:255-256`（两份缓存）、
-`:257-264`（`merged_cb` 及其注释）、`:2306-2330`（depth 提取的两次派发段）、`:2331-2360`（独立 motion 段）、
-`:3857-3865`（`set_motion_flip()` / `set_depth_scale()`，当前无调用者）；
-`Dx11FsrBridge/Ffx12ShaderSource.h` 的 `g_depth_extract_hlsl`（读 `b0.x`）与 `g_motion_decode_d11_hlsl`（读 `b0.x`）。
-
----
-
 ## 17. NGX 初始化前的能力拒绝（实验键 `NgxRefuseUnsupported`）：判定前提零样本，默认关
 
 **现状**：`Dx11FsrBridge.ini` 的 `[Dx11FsrBridge]` 段新增 `NgxRefuseUnsupported`（默认 `0`，实验键）。
@@ -473,6 +438,19 @@ motion 写 `{-1, …}` 并派发（正确）；第 2 帧 depth 判「`1` 没变�
 ---
 
 ## 已解决
+
+### Ffx12 后端独立 depth 提取与 motion 解码拆分常数缓冲（原 §16，2026-12-04）
+
+**解决提交**：《fix(ffx12): 独立 depth 提取拆出专属 depth_cb，消除与 motion_cb 共用 b0 隐患》（`git log --oneline --grep=depth_cb` 可定位）
+
+**结论**：在 `Dx11FsrBridge/Ffx12Backend.cpp` 的 `InstanceRes` 中新增独立 16 B 常数缓冲 `depth_cb`（由 `ensure_pool` 创建、`release_instance_res` 释放），退回两次派发的 depth 提取段（`!merged_done && depth_ready`）改写并绑定 `r.depth_cb`（缓存 `cb_uploaded_depth`），`r.motion_cb` 专供独立 motion 解码（缓存 `cb_uploaded_flip`），与 `r.merged_cb` 三者彻底隔离。
+
+- **E1 离线实测**（真卡 AMD Radeon RX 9070 XT `0x1002`，D3D11 硬件设备，直接 `#include "Ffx12ShaderSource.h"`）：
+  - `D3DReflect` 确认 `DepthParams: g_depth_scale@0`、`MotionParams: g_flip@0`、`MergedParams: g_depth_scale@0 g_flip@4`；
+  - 旧单缓冲语义（6 组参数 × 3 帧）：`PASS=8 FAIL=10`，全部 `depth_scale != flip` 用例在第 2/3 帧深度 100% 像素错值；
+  - 新双缓冲语义：**`PASS=18 FAIL=0`**，全部 6 组（含 `1/-1`、`2/1`、`0.5/-1`、`1/0`、`3/-1` 及 `1×1`/`17×13`/`33×19`）× 3 帧的 depth / mv / reactive 与合并派发逐位一致。
+- **构建与 E2 回归**：三套构型零错误重编并通过全部单测；RX 9070 XT 实机发布构建回归约 3.7 分钟 / 6 个实例 / `46,080` 帧，0 `[ERROR]`，画面无异常。
+- **未验证边界**：`ffx12::set_motion_flip()` / `set_depth_scale()` 当前全仓仍无调用者且生产默认走合并派发，故 `depth_scale != flip` 的独立两次派发路径由真卡 E1 探针覆盖，实机仅覆盖常规建池与实例切换回归。
 
 ### Draw 路径的 PS 门控新 shader 首见延迟（原 §11，2026-12-04）
 

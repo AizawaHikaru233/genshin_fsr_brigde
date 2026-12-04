@@ -249,11 +249,14 @@ struct InstanceRes
     ComPtr<ID3D11ShaderResourceView> motion_src_srv; // 游戏 motion SRV（按纹理缓存）
     ID3D11Texture2D *motion_src_last = nullptr;
     UINT motion_src_w = 0, motion_src_h = 0;
-    // ---- b0 常数缓冲：depth 提取写 b0.x=g_depth_scale，motion 解码写 b0.x=g_motion_flip ----
-    // 两个"已上传值"缓存必须各自一份：共用一个变量时两个值不同就会每帧互相判定"变了"
-    // 而反复上传（比不缓存更糟）。NaN 哨兵保证首帧必定上传一次。
-    ComPtr<ID3D11Buffer> motion_cb;
+    // ---- b0 常数缓冲（2026-12-04，OPEN-ISSUES §16）：depth 提取与独立 motion 各独占一份 16 B 缓冲 ----
+    // 为什么不能共用 motion_cb：两条路径的"已上传值"缓存各自独立，共用同一缓冲时只要
+    // g_depth_scale != g_motion_flip，第 2 帧先跑的 depth 提取判"depth 没变"跳过上传，
+    // 就会读到上一帧 motion 写进 b0.x 的 g_motion_flip（例如 -1 ⇒ 深度整体取负）。
+    // NaN 哨兵保证首帧必定上传一次，之后值未变零上传。
+    ComPtr<ID3D11Buffer> depth_cb;
     float cb_uploaded_depth = std::numeric_limits<float>::quiet_NaN();
+    ComPtr<ID3D11Buffer> motion_cb;
     float cb_uploaded_flip = std::numeric_limits<float>::quiet_NaN();
     // ---- 合并变体的 b0（2026-11-27）：{g_depth_scale, g_flip, 0, 0} ----
     // 为什么不与上面的 motion_cb 共用：两条路径的"已上传值"缓存会互相失配 —— 合并路径
@@ -1834,9 +1837,20 @@ bool ensure_pool(const FrameInput &input, SdkContext &sc)
                 !r.reactive_share_uav)
                 return false;
         }
-        // b0 常数缓冲（depth 提取 / motion 解码共用）：P2 起**每实例一份**。
-        // 原先在 init_locked 建全局一份；全局一份时两实例会互相把 b0.x 刷成对方的值
-        // （各自"已上传值"缓存判据失效），而 b0.x 恰好同时被两条路径使用。
+        // b0 常数缓冲（2026-12-04，OPEN-ISSUES §16）：depth 提取与独立 motion 各独占一份 16 B 缓冲，
+        // 避免 g_depth_scale != g_motion_flip 时两份上传缓存互相覆盖同一 b0.x。
+        if (!r.depth_cb)
+        {
+            D3D11_BUFFER_DESC dcb {};
+            dcb.ByteWidth = 16;
+            dcb.Usage = D3D11_USAGE_DEFAULT;
+            dcb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            const float dcb_init[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+            D3D11_SUBRESOURCE_DATA dcb_data { dcb_init, 0, 0 };
+            if (FAILED(g_d11dev->CreateBuffer(&dcb, &dcb_data, &r.depth_cb)) || !r.depth_cb)
+                return false;
+            r.cb_uploaded_depth = std::numeric_limits<float>::quiet_NaN();
+        }
         if (!r.motion_cb)
         {
             D3D11_BUFFER_DESC mcb {};
@@ -1847,7 +1861,6 @@ bool ensure_pool(const FrameInput &input, SdkContext &sc)
             D3D11_SUBRESOURCE_DATA mcb_data { mcb_init, 0, 0 };
             if (FAILED(g_d11dev->CreateBuffer(&mcb, &mcb_data, &r.motion_cb)) || !r.motion_cb)
                 return false;
-            r.cb_uploaded_depth = std::numeric_limits<float>::quiet_NaN();
             r.cb_uploaded_flip = std::numeric_limits<float>::quiet_NaN();
         }
         // 合并变体的 b0（2026-11-27）：与 motion_cb 同规格，只服务合并派发。
@@ -2324,16 +2337,16 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
     // ---- ①-b 退回两次派发（诊断变体 / 尺寸不同 / 合并资源缺失时的原路径）----
     if (!merged_done && depth_ready)
     {
-        if (r.motion_cb)
+        if (r.depth_cb)
         {
-            // 复用 16B 常数缓冲（b0）：depth 提取用 g_depth_scale（XeSS 激活时归一化 [0,1]）
+            // 独立 16B 常数缓冲（b0）：depth 提取专用 g_depth_scale（2026-12-04 拆离 motion_cb，见 §16）
             if (r.cb_uploaded_depth != g_depth_scale)
             {
                 const float dscale[4] = {g_depth_scale, 0.0f, 0.0f, 0.0f};
-                game_context->UpdateSubresource(r.motion_cb.Get(), 0, nullptr, dscale, 0, 0);
+                game_context->UpdateSubresource(r.depth_cb.Get(), 0, nullptr, dscale, 0, 0);
                 r.cb_uploaded_depth = g_depth_scale;
             }
-            ID3D11Buffer *cbs[] = {r.motion_cb.Get()};
+            ID3D11Buffer *cbs[] = {r.depth_cb.Get()};
             game_context->CSSetConstantBuffers(0, 1, cbs);
         }
         game_context->CSSetShader(g_depth_extract_cs.Get(), nullptr, 0);
@@ -2844,6 +2857,7 @@ void release_instance_res(SdkContext &sc)
     r.depth_src_last = nullptr;
     r.motion_src_srv.Reset();
     r.motion_src_last = nullptr;
+    r.depth_cb.Reset();
     r.motion_cb.Reset();
     // b0 缓存失效：缓冲已释放，重建后必须重新上传一次
     r.cb_uploaded_depth = std::numeric_limits<float>::quiet_NaN();
