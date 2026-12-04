@@ -234,6 +234,303 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 ---
 
+> 本文用 E0–E3 标注证据强度：E0 静态阅读 / E1 离线可复现实验 / E2 实机运行日志 / E3 玩家侧反馈。
+
+## 24. 纯决策层的壳侧接线无法被纯函数矩阵检验，只能靠整块文本账本
+
+**现状**
+
+- 判据搬进 header-only 纯函数之后，纯函数矩阵覆盖的是「输入取值组合」；下面四类事情它**一次也覆盖不到**：
+  ① 哪个事实喂进哪个字段（wiring）；② 该事实在什么条件下被读、读几次；③ 一段事实采集相对某个调用的**前后位置**；
+  ④ 纯函数返回的枚举被分派到哪个分支、写哪条日志。
+- 在本仓库已搬迁的判据上（HDR 四级判定、`flags_input_bits`、重试判据、`instance_reuse`、零拷贝两级门控），
+  用**同长度文本变异**逐类实测过：上述四类改动**全部可以让纯函数矩阵与全部形状判据保持全绿**。
+  已实测到的危险改法包括：白名单语义整体取反（`is_retry_eligible_rc`）、把分派 `switch` 用一句提前 `return true`
+  整体旁路（实例永不创建或永不重建）、把两次 D3D 设备查询提到空指针闸门之前（空纹理解引用）、
+  把一个 `case` 的 `break` 改成 `return true`。
+- **现有对策（已落地）**：`NgxDecisionsTest` 的副作用账本（`--ledger`）按**整块子串**（多行、`count=1`）钉住站点，
+  每块包含「事实来源行 + 读取条件 + 必须相邻的分派/日志行」；`--selfcheck` 配了一组常驻**对抗变异**，
+  证明这些块在改坏时会红（改坏不红即视为判据失效）。
+- **净数式条目不足**：只统计某个 token 出现次数的条目，对「顺序调换」「条件整块删除」「同长度取反」三类都不敏感，
+  在本仓库实测**拦不住**上述四类改动。
+
+**影响**
+
+- 纯层矩阵全绿很容易被误读成「这次搬运是安全的」；实际四类接线错误一条都不会被它发现，
+  而其中至少两类（分派被旁路、采集顺序被提前）会直接导致崩溃或功能永久失效。
+- 若后续阶段按「纯函数矩阵 = 判据」的思路验收，会把「已覆盖」与「未覆盖」混为一谈。
+
+**推进需要**
+
+- 以后每次把判据搬进纯层，**必须同时**交付两样：① 覆盖「事实来源 → 传递 → 分派」的**整块站点条目**
+  （`count=1`、多行子串、含读取条件与相邻分派）；② 至少一条**对抗变异**，并实测「恰好红这一条」。
+  缺任一条，该次搬运视为**未完成**（与本仓库既有口径「新增判据不测不算」同源）。
+- 账本条目的子串要包含「决定性那一行 + 它必须相邻的分派/日志行」；只钉赋值行会漏掉位置关系。
+- 纯函数返回值的分派映射（`case` 标签 ↔ 壳侧动作/日志）建议单独成一条整块条目，不要与事实采集块合并。
+
+**已知残留（有意的取舍）**
+
+- 整块文本判据对空白/缩进敏感：被钉块内的正当注释、对齐调整都会误红。这是有意选择「宁可误红，不可漏红」，
+  代价是维护成本 —— 改动这些块时必须同步改子串，且改完要再跑一次对抗变异确认仍然「恰好红这一条」。
+- **账本条目的 `old_span` 行号没有机械校验**：条目里的 `@ <提交>:<行号>` 只作为报错/成功消息的字段
+  （`cand=… old_span="…" stmt=…`）输出，**不参与任何比对** —— 独立审核实测：把某条 `old_span` 的中文描述整段
+  换成占位串、另编一个变体可执行文件，再跑**未变异**的源码，账本 44 条仍全绿。风险是源码演进后行号漂移无人发现：
+  维护者按它定位会找错地方，对外报告若引用这些行号会给出错误位置。**当前决定不做机械校验** ——
+  「取该行号处前 N 字符、断言与 `stmt` 首行一致」这类自检在源码一改行号时就会误红，收益/成本不划算；
+  引用这些行号时必须当成「写作时点的线索」，定位以符号名 + `stmt` 子串为准。
+- **`stmt` 以实字符开头的条目不受行首锚定保护**（行首锚定落地后剩下的洞）：44 条账本条目里有 **30 条**
+  `stmt` 以实字符开头（如 `g_hdr = `、`zc_texture_ok(`、`*src = "forced-on"`；按源码逐条统计），
+  这类子串本来就出现在行内、匹配起点无法在缩进空白里滑动，行首锚定对它不适用 ⇒ 把**块首行缩进 +4**
+  仍然全绿（提交方已实测复现）。**决定接受，理由**：① 单纯改缩进在 C++ 里**语义惰性**（缩进不参与语法结构）；
+  ② 「把语句移入/移出一个 `if` / `for` 块」**只有在该语句是同一条目里首次出现的那一处、且前移跨过邻居时**，
+  才会被账本的「相对顺序未倒退」判据抓住（实测：把首个赋值提前 ⇒ 红）。**非首次出现**的搬移、以及
+  **只改写守卫条件**（如 `if (mode == 1)` → `if (true)`）**不在任何现有判据的覆盖内**（实测：账本 44/44 绿、
+  决策矩阵 286/0、形状守卫 13/0）—— 这一类单独记为本文第 26 节；
+  ③ 因此「只改首行缩进、不动其它任何字符」这个自由度，能放过的最坏情况就是**不改变语义的排版**。
+  若日后仍要机械化，可对这类子串改用「符号 + 前后实字符」锚定，代价是误红率上升（当前不做）。
+
+**相关代码位置**
+
+- `Dx11FsrBridge/NgxDecisions.h`：纯函数与事实结构体（各判据的输入域定义）。
+- `Dx11FsrBridge/NgxDecisionsTest.cpp`：`--ledger` 的账本条目集合、`--selfcheck` 的变异集、`check_reuse_domain_pin()` 等出口可达性检查。
+- `Dx11FsrBridge/NgxBackend.cpp`：壳侧事实采集点与分派点（账本子串真正钉住的对象）。
+
+---
+
+## 25. `instance_reuse` 的出口分布极不均衡，且纯函数矩阵不断言壳侧动作
+
+**现状**
+
+- `ngx_decide::instance_reuse` 返回四个值：同 key（`SameKey`）、跨 key 复用（`CrossReuse`）、
+  跨 key 但资源无效（`CrossReuseSkipResources`）、重建（`Rebuild`）。
+- 壳侧事实域按 `2×2×2×4×2×5` 共 **320 格**穷举，四个出口分别落在 **80 / 1 / 9 / 230** 格；
+  测试自带的 28 例矩阵（22 行覆盖表 + 6 例定向）里是 **6 / 1 / 2 / 19**（顺序同上）。
+- 也就是说：「跨 key 复用」全库只有 **1 格**可达，「跨 key 但资源无效」只有 **9 格**；
+  22 行覆盖表自身一格都到不了这两个出口，它们完全由 6 例定向用例见证（测试里有机械断言要求覆盖表到不了它们）。
+
+**影响**
+
+- 「跨 key 复用」只有 1 格可达 ⇒ 覆盖表里几乎不可见，任何对 `ReuseFacts` 字段语义或读取顺序的改动都可能不被察觉；
+  该出口当前只有「定向用例 + 账本条目」两道保险。
+- 矩阵只断言**纯层返回值**，不断言**壳侧动作**：因此「两个 `case` 标签互换」「某个 `case` 的 `break` 改成 `return true`」
+  「`switch` 之后补一句提前 `return`」这类改动，矩阵**永远看不见**。壳侧分派目前只由副作用账本的整块条目负责
+  （见本文第 24 节），一旦账本漏了对应块，该 `case` 等于裸奔。
+
+**推进需要**
+
+- 若要提高出口覆盖，需要为正/负出口各补定向用例，尤其是「跨 key 复用成立」与「资源无效」两族：
+  每族至少一条「唯一可行元组」用例，并在注释里写明它见证的是哪个出口。
+- 把「**出口可达性**」明确写成验收指标之一（**见本文第 22 节**：每个出口至少 1 格，且要能指出是哪一例到过它）。
+- 以后新增出口时，必须同批补它的「唯一可行元组」定向例与壳侧动作整块账本条目；只加枚举值视为未完成。
+
+**相关代码位置**
+
+- `Dx11FsrBridge/NgxDecisions.h`：`instance_reuse()`、`ReuseAction` 枚举、`ReuseFacts` 字段定义。
+- `Dx11FsrBridge/NgxDecisionsTest.cpp`：`kReuseRows`（22 行覆盖表）、`kReuseDirected`（6 例定向）、
+  `compare_reuse_matrix()`、`check_reuse_domain_pin()`（320 格穷举与出口分布断言）。
+- `Dx11FsrBridge/NgxBackend.cpp`：`ensure_instance()` 的复用 `switch` 与各分支的壳侧动作。
+
+---
+
+## 26. 副作用账本不覆盖守卫条件行与非首次出现的语句搬移
+
+**现状**
+
+- 账本条目钉的是**语句文本**（含块内换行与缩进），**不钉** `if` / `for` 的**守卫表达式行**，也**不区分**同一语句的第 N 次出现。
+- 条件结构只能被**间接**覆盖：同一条目的「相对顺序未倒退」（按首次命中行号升序）与块内文本；一旦改动既不移动**首次**出现、也不改语句文本，现存判据全绿。
+
+**实测（可复现口径）**
+
+- 把某条 `if (g_hdr_mode == 1)` 的守卫改成 `if (true)`（守卫被去掉）：账本 **44/44 绿**、决策矩阵 **286/0**、形状守卫 **13/0** —— 无判据红。
+- 把**第二处** `g_hdr = false;` 移出它的 `if` 块：同样全绿 —— 无判据红；而语义后果是真的：forced-off 分支不再回写 `g_hdr`，并会继续往下走、可能走到 `return true`。
+- 把**首个** `g_hdr = true;` 提到 `if` 之前：**红** —— 被账本的「相对顺序未倒退」判据抓住（首次出现位置前移、跨过了邻居）。
+
+**影响**
+
+- 守卫被删 / 被恒真化、非首处语句被移出条件块，都是**会改变行为**的改动，目前只能靠人读 diff 发现；判据全绿会被误读成「这次改动没碰判据覆盖的东西」。
+
+**推进需要**
+
+- 短期（已审计过的站点）：把「守卫行 + `{` + 块首语句」作为**一个连续整块**入账 —— `if (true)` 与「把语句移出块」都会让整块消失 ⇒ 红。
+- 长期：把「守卫表达式」纳入条目形态，或让账本支持**结构锚**（钉住 `if` 行与其后继块的相对关系），而不是只钉语句文本。
+- 本条与本文第 24 节是同一主题的两个层次（第 24 节讲方法学「必须靠整块账本」，本条讲「账本当前形态还缺什么」），**不要合并**。
+
+**相关代码位置**
+
+- `Dx11FsrBridge/NgxDecisionsTest.cpp`：`kSideEffects` 的条目结构（`stmt` / `old_span` / `count` / `criteria`）与 `evaluate_side_effects()`（出现次数 + 首次命中相对顺序）。
+- `Dx11FsrBridge/NgxBackend.cpp`：`resolve_is_hdr()` 的三处 `g_hdr` 回写与两处 `g_hdr_mode` 守卫（本条实测的示例站点：`if (g_hdr_mode == 1)` / `if (g_hdr_mode == 2)`）。
+
+---
+
+## 27. 跨 key 复用被跳过时的那条日志分支，从未在真实运行里出现过
+
+**现状**
+
+`NgxCrossKeyReuse` 缺省为开（ini 里 `=1`）。开了之后，`instance_key` 变化时有一条降级分支：几何尺寸没变、但 feature 或资源池不可用 ⇒ **不重建、也不复用**，打一条
+
+```text
+ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0x%llX
+```
+
+然后走与「关掉跨 key 复用」完全相同的重建路径。
+
+该行在以下样本里的命中数**全部为 0**：2026-11-30 真机回归验收的 5 次运行（含一次 `NgxLogLevel=3` 的 debug 级运行）、同一台机器上上一版本的运行日志、仓库内 7 份历史 `Dx11FsrBridge.log` 样本。
+
+**影响**
+
+- 这条分支的运行时契约（日志字段是否齐全、`feature`/`pool` 两个标志位的取值是否与真实资源状态一致、限频槽是否只影响它自己）**没有任何实测证据**，只有代码阅读与形状守卫（`NgxShapeGuardTest` 里有一条 `{"ngx_inst reuse skip reason=", 1}` 断言该字符串存在）。
+- 真机上这一路是否按设计工作，现阶段**属于「未验证」，不属于「已验证」**。
+- 风险不在崩溃（这条路径与「关掉跨 key 复用」的路径相同，最坏退回引入该键之前的性能），而在于：资源真出问题时，本该用它定位的人**会看到什么**，目前没人实测过。
+
+**推进需要什么**
+
+1. 构造场景：让 `instance_key` 变化而几何尺寸不变、同时 `feature` 或资源池不可用。可行手段是运行中切换画质档位或触发资源池重建（例如切分辨率再切回来、或 `release_all` 之后立刻换 key），观察该行是否出现；
+2. 若构造不出来，就应明确写下「这条路径在当前版本不可达或极难达成」，并让形状守卫的断言不承担「行为已验证」的含义；
+3. 无论哪种结果，都要回答：`feature=%d pool=%d` 两个标志位与实际资源状态是否同源（避免「日志说 pool=1，实际池里少一张纹理」）。
+
+**相关代码位置**
+
+- `Dx11FsrBridge/NgxBackend.cpp`：`instance_reuse()` 的 `ReuseAction::CrossReuseSkipResources` 分支（该日志行的唯一出处），以及同函数上方 `ReuseFacts` 的 `feature_ok` / `pool_ok` 取值处；
+- `Dx11FsrBridge/NgxDecisions.h`：`ReuseFacts` 结构与 `instance_reuse()` 的纯函数实现（`cross_key_enabled` / `geom_equal` / `feature_ok` / `pool_ok` 四个输入决定该出口）；
+- `Dx11FsrBridge/NgxShapeGuardTest.cpp`：该日志字符串的形状断言（存在性检查，不含行为语义）；
+- `Dx11FsrBridge/NgxBackend.cpp` 的 `g_cross_key_reuse`（缺省 `true`）与 `Dx11FsrBridge/Dx11FsrBridge.cpp` 里 `NgxCrossKeyReuse` 的读取处（缺省 1）。
+
+---
+
+## 28. NGX 归还之后「已释放资源没有被再次使用」仍无运行时证据
+
+**现状**
+
+`NgxBackend` 在 `should_release_all()` 为真时（全局放手，或参数袋粘滞位已置位）会在同一步归还 feature 句柄与资源池，并由形状守卫的 T-13 钉住其唯一性、位置与一次性前提（下文 `T-nn` 均指 `Dx11FsrBridge/NgxShapeGuardTest.cpp` 里的 `check_tnn` 检查项，编号可在该文件里直接 grep）。
+
+归还动作本身现在**有**运行时证据：`dispatch` 的放手块在 `destroy_instance()` 之后打一行带计数闸门的 `ngx_core let_go destroy_called=1 inst=… had_feature=N had_pool=N`（一次 DLL 装载内至多一行）；诊断构建可用编译期宏 `DX11FSRBRIDGE_FORCE_NGX_RELEASE`（`option` 默认 OFF，发布构建的 `DEFINES` 里不存在该宏）在 `ensure_init` 成功尾部置位 `g_release_all`，从而在同一次会话里**必然**走到放手分支。
+
+但「**释放之后没人再用那块资源**」仍然只有**静态**证据：T-13 的唯一性 + 单实例无 map/LRU + `destroy_instance()` 幂等。实机会话能证明的是「放手后 NGX 不再被介入」（放手后 `ngx_in jitter=` / `ngx_out copy out=` / `ngx_core eval ok=` / `ngx_inst switch` 全为 0，无崩溃、无花屏），**不**能证明「假如有别的路径去用已释放对象会怎样」。
+
+**影响**
+
+形状判据能拦住「归还被删 / 被移出块 / 一次性前提丢失」，运行时日志能拦住「归还没执行」，但都拦不住「归还本身有缺陷」（例如某条罕见路径在释放后又取用 feature 句柄或资源池）。该分支在正常对局里的触发条件是 `CreateFeature` 或建池失败、init 失败、以及厂商参数袋调用命中结构化异常；正常通关的对局一次都走不到。
+
+**推进需要什么**
+
+一次**真故障注入**的实机会话 —— 需要一个能让参数袋守卫命中的注入手段（例如让某个 `set_u32` / `set_tex` 包装收到越界指针），由此在放手之后仍继续驱动 NGX 调用，按「置位 → 下一帧归还 → 释放后仍被调用时不崩溃 / 不花屏」判读。当前没有该注入手段。
+
+**相关代码位置**
+
+- `Dx11FsrBridge/NgxBackend.cpp` 的 `should_release_all()`、`dispatch` 的全局放手早退步（`if (should_release_all())` 内的 `if (!g_let_go_released)` 块）与 `ensure_init` 尾部；粘滞位定义在 `Dx11FsrBridge/NgxParamGuard.h`；日志标记表在 `Dx11FsrBridge/NgxShapeGuardTest.cpp` 的 `kLogMarkers`；诊断开关在 `Dx11FsrBridge/CMakeLists.txt` 的 `DX11FSRBRIDGE_FORCE_NGX_RELEASE`。
+
+---
+
+## 29. NGX 参数袋的 typed setter：Set 侧非 tex 20 处与读取侧 5 处已迁移，剩余读取点与生成侧清单仍未统一（文本判据面收敛于 T-15 / T-16）
+
+**现状**
+
+- `Dx11FsrBridge/NgxParamGuard.h` 里有 `enum class ParamKind : unsigned char { unknown, u32, i32, f32, tex }`、`struct ParamSpec { const char *name; ParamKind kind; }`、**28 条** `inline constexpr ParamSpec kParamXxx{...}` 表项（名字 → kind 的编译期唯一表），以及 `template <ParamSpec Spec, typename T> set_typed(NVSDK_NGX_Parameter *, T, NgxGuardResult *)`：后者用 `static_assert` 钉住「表项 kind 不是 `unknown`」与「值类型等于 `kind_value_t<Spec.kind>`」，再经 `Setter<Spec.kind>::fn` 转发到裸 setter。
+- `Dx11FsrBridge/NgxBackend.cpp` 的 `apply_render_preset` 里 **6 处** Set 改成了 `set_typed<ngxguard::kParamPreset...>(...)`（`kParamPresetDLAA` / `kParamPresetQuality` / `kParamPresetBalanced` / `kParamPresetPerformance` / `kParamPresetUltraPerformance` / `kParamPresetUltraQuality`）；同文件的 `create_feature` 与 `dispatch` 的**非 tex 20 处已全部迁移**到 `set_typed`（2026-12-03，见本节后续条目）；**tex 9 处**（`create_feature` 4 处 + `dispatch` 5 处，后者含 reactive mask）仍走同文件的内联包装 `set_tex` —— **有意保留**：包装形参是 `ID3D11Texture2D *`，比 `set_typed<tex>` 的 `ID3D11Resource *` 更严格，而 tex 只有一个 setter，迁过去只放宽类型、不增加 kind 安全。
+- 28 条表项中有 **9 个名字（合计 13 个写入点：tex 9 处 + `query_dlss_optimal_range` 的 4 处裸 setter）**以 `NVSDK_NGX_Parameter_*` 宏**字面**写在调用点上；其余 **19 个名字**（含 6 个 preset）的写入点全部由 `set_typed<表项>` 从表项取名；`Width` / `Height` / `PerfQualityValue` 属**混合名**（既有 typed 写入点、也有裸写入点）。「表项集合与调用点集合双向相等」由形状守卫的 **T-15**（`Dx11FsrBridge/NgxShapeGuardTest.cpp` 的 `check_t15`）维护：它把两侧各解析成一个 `名字|kind` 集合（`table_pairs` / `code_pairs`），两个方向各判一次「表里有、代码里没有」与「代码里有、表里没有」，并以 `code_matches` 为 0 做 fail-closed。这是**文本判据，不是编译期保证**。
+- 编译期守「任意 `set_typed<Spec>` 调用点：模板实参的 kind 与值类型一致」与「表项 kind ≠ `unknown`」；同 kind 互换（例如两个 i32 预设名写反）编译期与 T-15 的集合相等都看不出来 —— T-15 另有一条语义通道（typed 调用行下一条非空行若是 `NGX_VT_GUARD_LOG(<宏>, ...)`，该宏必须等于表项宏），它只在该日志行原地不动时把互换变红；调用行与日志行整体互换仍绿。
+- 「生成（`Dx11FsrBridge/NgxParamMap.h` 的 `CreateFeatureInputKey` 字段与 `same_feature_input_key` 比较链）」「取值（`Dx11FsrBridge/NgxBackend.cpp` 的 `make_feature_input_key_from` 逐字段填值）」「回读校验（同文件 `diag_check_create_params` 的 5 个 Get：`Width` / `Height` / `OutWidth` / `OutHeight` 经 `get_typed` 转发到 `get_u32`，`PerfQualityValue` 经 `get_typed` 转发到 `get_i32`）」三处仍是各自维护的名字清单、彼此没有统一：生成 / 取值两处与 28 条表项没有编译期或文本联系，回读校验的 5 处已改走 `get_typed`（见下）；~~读取侧没有任何 typed 包装~~ **已订正（2026-12-03）**：`get_typed<Spec>` + `Getter<K>` 已落地，`diag_check_create_params` 的 5 处回读已迁移；全仓 `get_typed` 实测 **34 行 / 40 次出现**（按出现次数：`NgxBackend.cpp` 8、`NgxParamGuard.h` 4、`NgxShapeGuardTest.cpp` 19、本文档 9；合计 40），其中**真实调用 5 处**（`NgxBackend.cpp:5193 / 5197 / 5201 / 5205 / 5221`）。
+
+**影响**
+
+- 新增或改名一个 NGX 参数仍需改 4 处（生成 / 取值 / Set / 回读校验），漏一处编译器发现不了：写错 kind 在**任意** `set_typed` 调用点都被 `static_assert` 拦住；裸 `set_u32/set_i32/set_f32` 的残留写点（`query_dlss_optimal_range` 的 4 处）与生成侧清单仍无编译期保护；**其余读取点（`query_dlss_optimal_range` 等 2 处表内名 + 7 处非表名）仍未迁移**，故「4 处同步」这件事本身没有消除。
+- **（历史记录，2026-11-24 那批的状态；后续批次已改动 `dispatch` / `create_feature` 的调用点，见上）** 这次改动没有动 `dispatch` / `create_feature` 的任何调用点，也没有做任何帧时间测量；「多一层常量函数指针转发（`Setter<K>::fn`）在每帧路径上是否有可测开销」**未测** —— 已迁移的 6 处只在 `create_feature` 的单次创建路径内（`apply_render_preset` 由它调用），而 `dispatch` 才是每帧唯一入口。
+
+**推进需要**
+
+- ~~把 `dispatch` 的 17 处与 `create_feature` 的 12 处 Set 迁到 `set_typed`~~ **已完成（非 tex 的 20 处；tex 9 处有意保留，见下方说明）**。
+
+> **2026-12-03 §29 第 1 件结果（E2 实机已过）**：**非 tex 的 20 处已按下面第 1 条迁完**（`dispatch` 12 + `create_feature` 8），**tex 的 9 处有意保留**本地外壳 `set_tex`。理由：本地外壳收 `ID3D11Texture2D *`，而 `set_typed<tex>` 的形参是 `ID3D11Resource *` —— 迁过去会把「必须是 2D 纹理」**放宽**成「任何资源」，是类型安全性下降，属负收益（tex 只有一个 setter，本就不存在「选错 kind」的风险）。
+> **E2 实测**（一次单局会话，22:03:17–22:07:56 / 4 分 39 秒 / 帧号到 36130）：`ngx_core init ok=1` **1** 条、`create_feature ok=1` **1** 条、`ngx_core eval ok=` **37** 条、**`set_mismatch` 0 条**（这是 20 处 kind 正确性的实机判据）、`ngx_vt_guard trip` **0** 条、`ngx_vt_guard armed wrappers=9` 正常、画面正常（153 FPS）。该次会话的日志未随仓库提供。
+> **诚实边界**：本批**未能**取得「机器码逐字节相同」这条原始判据（`.text` 与两个函数区间均变，`dispatch` −224 B / `create_feature` −16 B）；结构比对支持「无行为差异」但那是形态证据。放行依据改为 **实机日志 + 编译期 `static_assert` 链 + 单元测试套件**，不是机器码相同。
+- ~~给 `diag_check_create_params` 的 Get 侧补对称的 typed 读取（`get_typed<Spec>`）与 kind 断言~~ **已完成（2026-12-03）**：`Getter<K>`（u32/i32/f32 三个特化；`tex` 不提供 —— Get 侧指针包装出参是 `void **`，与表项类型不匹配，误用即编译失败）+ `get_typed<Spec>`，5 处回读改为 `get_typed`；T-15 增 Get 侧三条腿（表项必须存在 / 调用点数 == `kExpectedGetTypedCalls` / 语义通道）。残余：调用行与日志行**整体互换**仍绿（与 Set 侧的同类残余同型，未覆盖）。
+- ~~把生成侧 `CreateFeatureInputKey` 的字段清单收敛到同一张表~~ **已改判：延后到主链重排之后**。理由有两条：① key 的唯一使用点是 `dispatch` 的重试判据，而该处（含 key 比对）本来就要在主链重排里重写，现在改会被推翻；② 「收敛到同一张表」这个前提只对一半字段成立 —— 10 个 key 字段里 6 个与 NGX 参数 1:1（`render_w` / `render_h` → Width / Height，`display_w` / `display_h` → OutWidth / OutHeight，`perf_quality` → PerfQualityValue，`create_flags` → DLSS_Feature_Create_Flags），`render_preset` 是 1:6（`apply_render_preset` 写 6 个 preset 键），而 `color_fmt` / `output_fmt` / `is_hdr` **根本不是 NGX 参数**（前者是 DXGI 格式，后者是 `resolve_is_hdr` 的决策结果）⇒ 硬并成一张表只会造出四不像。
+
+> **2026-12-03 §29 第 3 件的替代手段：T-16（`Dx11FsrBridge/NgxShapeGuardTest.cpp` 的 `check_t16`）**
+> T-6 只钉「结构体声明 / 比较链 / 单测扰动三处字段集相等」；若有人给 `create_feature` 新加一个 Set 而三处**一致地**都不加 key 字段，T-6 全绿，而后果是 key 判「相同」⇒ 该重试的自愈被静默跳过。T-16 补的正是这一形态：把 `create_feature` 函数体内的写入点集合与 `CreateFeatureInputKey` 的字段集合做**双向**核对 —— 每个写入点必须映射到一个 key 字段，或进豁免表并写明理由；每个 key 字段必须有来源。写入点总数由登记表条数派生（当前映射 7 + 豁免 6 = 13），另有 N25 / N26 / N27 三个内存变异与两条 fail-closed 子用例自证能变红。
+> ⚠️ **T-16 不覆盖**（不得据此认为问题已消除）：`make_feature_input_key_from` 是否真的把 `inst.*` 填进对应 key 字段（填值链路）；`diag_check_create_params` 的 `get_typed` 回读与 Set 是否同源；豁免理由的语义正确性（只能人复核）；token 文法之外的写入形态（裸 `g_params->Set(...)`、不在行首的 `apply_*`、将来新加的写入包装）—— 判据只识别 `set_typed<...>` / `set_tex|set_u32|set_i32|set_f32(…NVSDK_NGX_Parameter_…)` / 行首 `apply_*()` 三种写法，改 `create_feature` 的写法时必须同步扩文法，否则腿 b 的计数闸门发现不了这种漏抓。
+> 其余边界（与代码注释同口径）：① T-16 是**文本判据**，只证明源码文本对得上，不证明运行时行为；② 只看到 `call:apply_render_preset` 一处，**不覆盖 `apply_render_preset` 内部**的 6 个 preset 键（那层由 T-15 兜住）；③ 「表里多一条」**没有专属负例** —— 单边改动被腿 b（14≠13）与 d′ 挡住，只有「表 +1 且源码同时多一个重复站点」这种刻意双边改动才可能全绿；④ 第三张表 `kKeyFieldExempt[]` 是**文档性豁免**（腿 f 只单向使用它），表里多写一行不会红。
+> 现存兜底不变：T-6 守三处一致；T-15 守参数表 ↔ 调用点。`kKeyFieldCount`（= 10）与 `kFiles[]` 的行数基线同样是**有意硬编码**的基线：结构体加减字段时必须同时改它。
+- 每搬一块，对应单测从 0 条变成 ≥1 条；每块独立提交，按 `AGENTS.md` §一.3 一次只做一件事。
+
+**相关代码位置**
+
+- `Dx11FsrBridge/NgxParamGuard.h` 的 `enum class ParamKind`、`struct ParamSpec`、28 条 `kParamXxx` 表项、`set_typed`、`Setter<K>::fn`、`kind_value_t`。
+- `Dx11FsrBridge/NgxBackend.cpp` 的 `apply_render_preset`（6 处已迁移）、`dispatch`（tex 5 处仍走本地 `set_tex`）、`create_feature`（tex 4 处仍走本地 `set_tex`）、`diag_check_create_params`（5 个 Get）、`make_feature_input_key_from`。
+- `Dx11FsrBridge/NgxShapeGuardTest.cpp` 的 `check_t15`（表与调用点同集判据，靠 `table_pairs` / `code_pairs` 双向相等与 `code_matches` 的 fail-closed，另有 `NGX_VT_GUARD_LOG` 语义通道）；`check_t16`（`create_feature` 写入点 ↔ `CreateFeatureInputKey` 字段的双向交叉判据，含三张登记表）；`Dx11FsrBridge/NgxParamMap.h` 的 `CreateFeatureInputKey` 与 `same_feature_input_key`。
+
+---
+
+## 31. `ensure_depth_src_srv` 每帧重复取一次纹理描述
+
+**现状**
+
+- `Dx11FsrBridge/NgxBackend.cpp` 的 `ensure_depth_src_srv()` 每帧调用 `GetDesc(&dtd)`（改后仍保留原位置），只为拿「格式 + 宽高」；而同文件 `ensure_motion_src_srv()` 的 desc 是在视图重建判据之内才取的。
+- 宽高已写入 `inst.depth_src_w/depth_src_h` 缓存，但下一帧仍会重新 GetDesc；格式也每帧重算。
+- 本批有意不改：它是「每帧内省 vs 身份变化时才内省」的等价类改动，与格式映射无关，混在一起无法归因。
+
+**影响**
+
+- 纯开销问题（一次虚调用 + 结构拷贝），不是正确性问题；在每帧路径上，收益需要实测才能证明（§二.5 禁探针，故无人测过）。
+
+**推进需要**
+
+- 若要改：先出独立计划，把「desc 挂到 `depth_src_last` 身份缓存上」作为一个等价类改动单独提交，并回答「身份相等 ⇒ desc 必相等」这个判据前提（`AGENTS.md` §五.1 观测源问题）。帧成本仍**无法验证** —— 本机 PresentMon 非管理员运行直接 exit=1 且无任何输出，ETW 采集需要管理员权限；因此缺少「管理员权限的 ETW 采集」或「GPU timestamp query 探针（但 §二.5 禁每帧探针）」这两个条件之一，本条的收益至今没有任何实测数据。
+
+**相关代码位置**
+
+- `Dx11FsrBridge/NgxBackend.cpp` 的 `ensure_depth_src_srv()`（GetDesc 一行）与 `ensure_motion_src_srv()`（重建判据内的 GetDesc）；`NgxInstance` 的 `depth_src_last` / `depth_src_w` / `depth_src_h`。
+
+---
+
+## 38. 收尾清理时判定「不划算」而留下的清理项（2026-12-04）
+
+**现状**：本轮重构的收尾清理已删掉 460 行死代码与重复代码（`NgxBackend.cpp` 7276 → 6816），下面四组经实测判定「收益与风险不匹配」而**主动留下**，不是遗漏。
+
+**一、`g_hdr` / `set_hdr` 死状态（约 7 行）**
+- 现状：`g_hdr` 只剩「声明 + 一次回写镜像 + `set_hdr()` 定义」，全仓零读取；但 `NgxBackend.cpp` 里有 **8 处注释**在解释「为什么不能用 `g_hdr` 当 HDR 决策」。
+- 影响：无功能影响；留着会让人以为它还有语义。
+- 推进需要：删变量时必须同时重写那 8 处注释（否则注释变成悬空指代）、并删掉 `NgxDecisionsTest` 里一条钉 `g_hdr =` 出现次数的账本条目（账本 41 → 40）。
+- 相关代码：`Dx11FsrBridge/NgxBackend.cpp` 的 `g_hdr` 声明、`resolve_is_hdr` 的回写行、`set_hdr` 定义；`Dx11FsrBridge/NgxBackend.h` 的 `set_hdr` 声明。
+
+**二、`feature_fail_key_valid` 的三次读取（约 −2 行）**
+- 现状：同一条件在 3 行里各读一次；可压成一个局部量。
+- 影响：无；只是重复读取。
+- 推进需要：改 4 条账本字面（它们把这三行当副作用序列钉住）。2 行收益换 4 条账本改动，不划算。
+
+**三、诊断段剩余 295 行（原计划整体外移 667 行，已完成 372 行）**
+- 剩余：`sample_1x1_zero` + `diag_check_create_params`（151 行，含 5 处 `get_typed` ⇒ 会动 T-15 的扫描口径）、`dispatch_step_eval` 内的四段（88 行，在 dispatch 区内 ⇒ 会动 T-19 的 `#if` 对数）、六个 `ensure_init_*` 的 `qpc_us` 计时对（42 行，外移需要一个 `qpc_us` sink，实测只能省约 24 行）、`shutdown_all`/`dispatch_step_feature` 的 2 个小块（约 7 行）。
+- 另一个小块（`dispatch_step_zerocopy` 里的探针调用）**不能**去掉 `#if`：它外层是 `zero_copy_requested()` + 原子读，release 下若保留调用会变成每帧两次原子读 —— 违反热路径红线。
+- 推进需要：按段独立评估；`sample_1x1_zero` + `diag_check_create_params` 那一段与 `dispatch_step_eval` 内的四段这两块必须先改判据（T-15 的文件范围、T-19 的腿 h 期望值），属于「改判据比改代码多」的典型。
+
+**四、剩余去重项（SEH 样板 7 处 / 三段 `D3DCompile` / 三条 CS 派发 / 深度格式映射 / `shutdown_all` 与 `destroy_instance` / 十入口三张清单 / 两个 provider 枚举 / 两处小重复）**
+- 现状：每条都逐行比对到「只差一个标识符」的粒度，但每条都要改**release 热路径**代码（SEH 包装、CS 派发、设备关停），且每条都会动到 1–3 条账本或形状判据。
+- **实测教训**：唯一做掉的一条（两张位名表合并）估算 −25 行，实际 **−8 行** —— 因为公共实现自身 37 行。其余条目的「可减行数」同样是上限而非净收益，按同比例折算，这些剩余去重项合计 433 行的估算可能只有一半。
+- 推进需要：逐条单独走 L1（计划 + 审核 + 实测），不建议打包做。
+
+**影响（四组合计）**：不改不影响正确性；它们只是「还能再瘦一点」的空间。
+
+**相关代码**：`Dx11FsrBridge/NgxBackend.cpp`、`Dx11FsrBridge/NgxParamGuard.h`、`Dx11FsrBridge/NgxDecisionsTest.cpp`、`Dx11FsrBridge/NgxShapeGuardTest.cpp`。
+
+
+## 39. 主链重排后仍未开工的两条清单收敛（2026-12-04）
+
+**现状**：主链重排已落地（`ensure_init` 六段 + `dispatch` 十二步 + 18 处失败返回全部有具名归属），但原计划排在它之后的两条**清单收敛**工作尚未开工：
+
+- **生成侧 `CreateFeatureInputKey` 的字段清单**：key 的字段由 `make_feature_input_key_from()` 一处填充（`make_feature_input_key()` 只是它的薄封装），但「哪些字段进 key」目前只体现为结构体成员与那段填充代码，没有独立可核对的清单；
+- **参数袋读侧清单与生成侧统一**：`NgxParamMap.h` 的 `ParamKind` / `Getter` 侧与 key 的字段名各维护一份，新增字段时容易只改一侧。
+
+**影响**：不新增字段就不会出问题。一旦要加字段（新的 HDR 形态、新的格式位、新的 quality 维度），漏改任一侧的失败形态是**该重建时不重建** —— 画面停在旧尺寸/旧格式，而日志里 key 看起来「没变」，与「本来就不该变」无法区分。
+
+**推进需要**：先定「字段清单单一来源」落在哪个头（`NgxDecisions.h` 的 `CreateFeatureInputKey` 旁，还是 `NgxParamMap.h`），再按 L1 走计划与独立审核。两条可合批，但必须先有清单形态的决定，不能边写边定。
+
+**相关代码位置**
+
+- `Dx11FsrBridge/NgxBackend.cpp` 的 `make_feature_input_key_from()` / `make_feature_input_key()`
+- `Dx11FsrBridge/NgxParamMap.h` 的 `same_feature_input_key()` 声明与 `ParamKind` / `Getter` 定义
+
+---
+
 ## 已解决
 
 ### 发布构建 Present 钩子策略定案与 `TransparentJitterHook` 帧号回退修复（原 §9，2026-12-04）
@@ -793,3 +1090,198 @@ create_feature ok=1 preset=0 rc=0x1
 **解决提交**：《chore(ngx): NVIDIA NGX 头随仓库分发，发布构型启用 NGX 后端》（`git log --oneline --grep=chore(ngx)` 可定位）。
 
 按现状重写：只列已入库的 2 个头、说明为何不能 include 第三个（会触发 `__imp_NVSDK_NGX_D3D11_*` 链接失败）、写明 CMake 默认 ON 且**不存在** `DX11FSRBRIDGE_NGX_INCLUDE_DIR` 变量、给出升级 5 步（含刷新 NOTICE 表与许可原文）。
+
+### NGX 第 9 步的 500 ms 等待：代理是否需要它没有任何正向证据（2026-12-02）
+
+**解决提交**：《refactor(ngx): 首次初始化的结算等待改由入口归因决定，并抽成纯层常量》
+
+**结论**：`ensure_init()` 第 9 步在初始化成功后、`CreateFeature` 之前等的那 500 ms，原先按「命中来自哪条发现路径」决定：注册表命中就付。可注册表只说明那条路找到了模块，**不说明谁在回答** —— 代理劫持 `LoadLibraryW` 把 `_nvngx.dll` 换掉之后，代理合成的答案会被当成真 NGX 而白付这笔等待。判据改为由**实际被绑定的入口模块基名**派生的 `proxy`（`0` = 真 NGX / `1` = 代理 / `-1` = 取不到），与同一处的拒绝闸门共用同一次派生；只有 `proxy == 0` 付，`1` 与 `-1` 都不付（`-1` 是「不知道」，把它当真 NGX 等于凭空加一次等待）。等待量抽成纯层函数 `ngx_provider_pick::settle_wait_ms()` 与常量 `kSettleWaitMs`，由单测钉住映射、常量值与返回值非负（返回值要喂 `Sleep`，负值会变成巨大等待），生产侧只剩一处调用；只表示发现路径的 `ProviderHit::nvidia` 字段一并删除，避免被后来者误读成「谁在回答」。本条缺的正是「代理在回答、且不付这 500 ms 也成功」的正向样本 —— 下面两局给出了它。
+
+**验证（E2，实机）**：2026-12-02 连续两局，用同一份构建产物，中途只把启动器插件的 OptiScaler 开关由关改开（跑完已改回）。**代理在回答的一局**：启动器插件日志先证明 OptiScaler 已装进进程（`optiscaler_load_success`），随后桥打印 `ngx_core init ok=1 available=1 rc=0x1 … provider=nvidia_registry entry=…\payload\OptiScaler\OptiScaler.dll`（入口模块基名不是 `_nvngx.dll` ⇒ `proxy = 1`；同局的 `ngx_core feature_req at=preinit … proxy=1` 是逐字记录，不是事后派生）、`ngx_core init_slow first_init_us=1861964.0 sleep_ms=0`，紧接着 `ngx_core create_feature ok=1 preset=0 rc=0x1`，同局无 `ngx_core init refused`、无崩溃/黑屏。**真 NGX 的一局**：`entry=…\_nvngx.dll` ⇒ `proxy = 0`，`ngx_core init_slow first_init_us=4714097.0 sleep_ms=500`、`create_feature ok=1` ⇒ 该付的那支照付，没有误伤。（两局原始日志随后都被同目录轮转覆盖，读数取自当次验收记录；代理那局的独立旁证是启动器插件日志里的 optiscaler_load_success 与当次逐字抄录。）真 NGX 为什么必须付这 500 ms：2026-11-10 实测「不付则 CreateFeature 无效」（代码旁注仍在 ensure_init() 第 9 步）。两局 `init_slow` 各 1 条、都等于同局 `init ok=1` 的条数。旧判据是「注册表命中就付」，所以在 `provider=nvidia_registry` 的局旧构建必定打 500 ⇒ 这行 `sleep_ms=0` 本身即证明新判据在这份产物里生效，不是旧产物重放的假象。
+
+**诚实边界**：插件清单里 OptiScaler 开关的默认值就是开（两个安装脚本无条件写 `1`，只有 ReShade 按显卡策略收敛）⇒ 按仓库默认安装得到的就是代理构型，这条收益走的是**默认路径**；本机这台机器的开关此前被手工关成 `0`，这次为取样本放回默认值、跑完已还原。仍不能据此断言「所有用户都开着」——老包与用户手改都会关掉它。另外 `first_init_us` 的前后差值**不能当判据**：它是墙钟量，跨局极差远大于 500 ms；真正的证据是 `sleep_ms=0` 这个**判据输出值本身**。本批未做帧数测量 —— `sleep_ms` 是一次性初始化等待，不在每帧路径上。
+
+**相关代码位置**：`Dx11FsrBridge/NgxBackend.cpp` 的 `ensure_init()` 第 9 步（`settle_wait_ms(proxy)` 的调用点）与「③ 归因」段的 `proxy` 派生处；`Dx11FsrBridge/NgxProviderPick.h` 的 `settle_wait_ms` 声明与 `kSettleWaitMs` 常量；`Dx11FsrBridge/NgxProviderPick.cpp` 的 `settle_wait_ms()` 函数体；`Dx11FsrBridge/NgxProviderPickTest.cpp` 的 `test_settle_wait_ms()`。
+
+---
+
+### NGX 选档与区间判据搬进纯函数层，兜底改写增加区间否证（2026-12-01）
+
+**解决提交**：《refactor(ngx): 把选档与区间判定搬进纯函数层》、《refactor(ngx): 兜底改写加区间否证，取证行追加 rewrite 字段》、《docs(ngx): 修正兜底改写落地后失实的注释》、《test(ngx): 骨架选档场景补 rewrite 断言》
+
+**结论**：`resolve_create_quality` 的三条出口（`query_unavailable` / `no_interval` / `interval`）判据搬成纯函数 `decide_create_quality`，连同 `quality_from_ratio` / `perf_quality_for_create` / `rewrite_interval_pick` 一起落在 `NgxParamMap` 层，后端只剩薄转发。本条的实质问题得到处理：当 `picked == 4`（UltraQuality）且驱动报告的 MaxQuality 区间确实存在却不包含当前渲染尺寸时**放弃改写**（`pq` 保留 4），因为改写只会换到一个更不覆盖该分辨率的档位；`ranges[2].ok == false` 视为「不知道」⇒ 维持改写。`pq_select mode=interval` 取证行尾追加 ` rewrite=%hs`（`none` / `max_quality` / `skipped_target_out_of_range`），把「区间查询的原始结论」与「兜底改写后的终值」分开暴露，`picked=` 与 `pq=` 因此可能相等也可能不等。`perf_quality_for_create` 本身保持无条件 `UltraQuality → MaxQuality`、不携带任何区间知识；区间否证只发生在 `rewrite_interval_pick` 这一处。`refresh_optimal_ranges` / `OptimalRangeCache` / `render_range_contains` / `pick_quality_from_ranges` / `range_upper_tolerance` 零改动。
+
+**验证（E1，宿主单测）**：`NgxShapeGuardTest` 15 checks / 0 failures（判据数 14 → 15，新增一条三腿守卫：函数定义唯一在 `.cpp`、声明唯一在 `.h`、后端零引用；其变异自检 22 个变异全部被捕获）；`NgxDecisionsTest` 203 例 0 失败；`--selfcheck` 92 checks / 0 failures；`--ledger` 41 条全绿；`ctest` 7/7；差分夹具 `declared-difference` 200 例、`3769 checks / 0 failures`。三条夹具变异各自打红、逐条恢复后复绿：① 把比例阈值 `ratio > 3.0f` 改成 `>=`（6 处失败）；② 去掉 `!render_range_contains(...)` 的 `!`（7 处失败）；③ 把 `ranges_ok == 0` 改成 `<= 1`（24 处失败）。单测 CHECK 调用点 135 → 217。发布 DLL `748032 B`、`DllMain` 归属 `Dx11FsrBridge.cpp.obj`、`kLogMarkerCount` 保持 15。
+
+**验证（E2，实机）**：新 DLL 部署后单局 10 分 27 秒 / 90137 帧，`pq_select mode=interval picked=0 … ranges_ok=5 rewrite=none` 恰 1 行；对照旧 DLL 基线同局 ` rewrite=` **0 行** ⇒ 新字段确已编入产物（不是「只 Linking 没重编」）。`mode=interval` 1 条 == `rewrite=none` 1 条、`rewrite=max_quality` 0 条、`rewrite=skipped_target_out_of_range` 0 条；`picked=4` 0 次；同 `(dw, dh)` 最近一块 `pq_range` 5 行与 `ranges_ok=5` 自洽、`pq=0` 区间 `1920x1080 .. 3840x2160` 含 `r=1920x1080`；无 `0xBAD00010`、无 `create_feature ok=0`、Windows 应用日志无 `YuanShen.exe` 的 1000/1001/1002。选档结果 `picked=0` / `pq=0` / `create_feature ok=1` 与旧 DLL 逐项相同 ⇒ 搬家未改变出口③ 的结果。
+
+**诚实边界**：「放弃改写」这一分支在真机**不可达** —— 本机驱动不返回 UltraQuality（`pq=4`）那一档的区间（`ranges_ok=5` 而非 6），`picked=4` 出现 0 次，故 `rewrite=max_quality` 与 `rewrite=skipped_target_out_of_range` 两个取值只有 E1 证据。实机只能证明「字段已编入且分支未触发、行为与基线一致」，不能证明分支本体正确。
+
+**相关代码位置**：`Dx11FsrBridge/NgxParamMap.cpp` 的 `quality_from_ratio` / `perf_quality_for_create` / `rewrite_interval_pick` / `decide_create_quality`；`Dx11FsrBridge/NgxParamMap.h` 的对应声明与 `QualityDecision`；`Dx11FsrBridge/NgxBackend.cpp` 的 `resolve_create_quality` 薄转发与 `pq_select mode=interval` 日志格式串；`Dx11FsrBridge/NgxParamMapTest.cpp` 与 `NgxDecisionsTest.cpp` 的骨架场景与声明差异用例；`Dx11FsrBridge/NgxShapeGuardTest.cpp` 的 T-14 守卫。
+
+---
+
+### NGX 归还动作有了独立日志行与可复现的强制放手手段（2026-12-01）
+
+**解决提交**：《diag(ngx): 归还路径加一次性日志并支持强制放手诊断开关》
+
+**结论**：`dispatch` 的全局放手早退步在 `destroy_instance()` **之后**打一行 `ngx_core let_go destroy_called=1 inst=0x<句柄> had_feature=<0|1> had_pool=<0|1>`，外层是既有的一次性闸门 `if (!g_let_go_released)` ⇒ 一次 DLL 装载内至多一行；`had_feature` / `had_pool` 是归还**之前**的快照（在闸门赋值之前取），因此能区分「真的建过 feature / 池」与「空手归还」。同批新增编译期宏 `DX11FSRBRIDGE_FORCE_NGX_RELEASE`（`option(... OFF)`，只作用于诊断构建）在 `ensure_init` 成功尾部把 `g_release_all` 由 0 置 1，使放手分支在一次会话内必然被走到 —— 这是「能复现地观测归还」的手段；不改变任何既有判据语义、不改 9 个既有 `g_release_all` 写点、不改 `destroy_instance()` 与 `release_pool_resources()`。
+
+**验证（E1，宿主单测）**：`NgxShapeGuardTest` 14 checks / 0 failures（T-8 新增标记 `ngx_core let_go `、声明次数 1，合计 17 / 基线 17；T-13 e 腿守卫体 8 行 == { 快照2 闸门 调用 日志2 }）；`--selfcheck` 0 failures（N15–N20 全被 T-13 捕获）；`NgxDecisionsTest` cases=203 / failures=0；`--selfcheck` 92 checks / 0 failures；`--ledger` 41 条全绿且实读行数 6898 == `kBackendLines`；`ctest` 7/7。发布 DLL 749056 B、`DllMain` 归属 `Dx11FsrBridge.cpp.obj`；`build-package-bridge` 的 `build.ninja` 中 `DX11FSRBRIDGE_FORCE_NGX_RELEASE` 命中 0 次，诊断构建命中 11 次。
+
+**验证（E2，实机）**：正常局 `ngx_core let_go ` **0 行**（同局 `init ok=1` / `create_feature ok=1` / `eval ok=1` 34 行 ⇒ 路径确实跑起来了）；诊断强制放手局两次独立启动各**恰 1 行** `let_go destroy_called=1 had_feature=1 had_pool=1`，分别位于 `init ok=1` 之后 87 ms 与 81 ms；放手后 204 s / 232 s 的窗口内 `ngx_in jitter=` / `ngx_out copy out=` / `ngx_core eval ok=` / `ngx_inst switch` 全为 0，无崩溃嫌疑行，Windows 应用日志无 `YuanShen.exe` 的 1000/1001/1002，两次相隔约 6 s 的截图显示画面持续更新、无黑屏花屏；回退到发布构建后 `let_go` 仍为 0 行。
+
+**相关代码位置**：`Dx11FsrBridge/NgxBackend.cpp` 的 `dispatch` 全局放手早退步内的 `if (!g_let_go_released)` 块与 `ensure_init` 尾部；`Dx11FsrBridge/NgxShapeGuardTest.cpp` 的 `kLogMarkers[]` / `kLogMarkerCount` / T-13；`Dx11FsrBridge/CMakeLists.txt` 的 `DX11FSRBRIDGE_FORCE_NGX_RELEASE`。
+
+---
+
+### `NgxHdr` 从三态 + auto 四级探测链收敛为两态 `{0,1}`（2026-12-01）
+
+**解决提交**：《refactor(ngx): NgxHdr 改为两态 {0,1} 并删除 auto 四级探测链》
+
+**结论**：`NgxHdr` 的合法域收窄为 `{0,1}`（`1` = 强制 HDR，`0` = 强制 SDR，默认 `0`）。`auto` / 空 / 无法识别一律映射为 `0` 并记 `config_warn` 位 `hdr_mode_invalid`，同时在配置快照里打一行 `ngx_core hdr_mode raw=%s effective=%d invalid=%d`（原始串 + 生效值 + 非法位）。auto 四级探测链（`refresh_hdr_probe_cache()` / `probe_displayconfig_hdr()` / 两个探测原子 / `resolve_is_hdr()` 的 auto 分支 / `ensure_init()` 的 DisplayConfig 探测）整段删除；`ngx_hdr_decision` 行删 `sw_known=` / `sw_hdr=` 两个字段，`src` 收敛为 `forced-on` / `forced-off` / `invalid-fallback` 三个值。`set_hdr(bool)` 旧接口、`g_swapchain_format` / `swapchain_format()`、`set_swapchain_hdr()` / `set_swapchain_format()` 的写入、`NgxHdr=1` 逃生舱均保留。
+
+**验证（E1，宿主单测）**：`NgxDecisionsTest.exe` 默认矩阵 203 例 0 失败；`--selfcheck` 92 checks / 0 failures（23 个内存变异）；`--ledger` 41 条全绿；`NgxShapeGuardTest.exe` 14 checks / 0 failures；`ctest` 7/7。
+
+**验证（E2，实机）**：三局对照（`NgxHdr` = `0` / `1` / `auto`）逐条符合：`0` → `is_hdr=0 src=forced-off mode=0 flags=0xA`；`1` → `is_hdr=1 src=forced-on mode=1 flags=0xB`（逃生舱未受影响）；`auto` → `hdr_mode raw=auto effective=0 invalid=1` + `config_warn bits=hdr_mode_invalid` + `src=invalid-fallback`。三局均无 `sw_known=` / `sw_hdr=` 残留，无崩溃、无花屏。
+
+**相关代码位置**：`Dx11FsrBridge/Dx11FsrBridge.cpp` 的 `load_config()` 内 `NgxHdr` 读取块；`Dx11FsrBridge/NgxBackend.cpp` 的 `set_hdr_mode()` / `resolve_is_hdr()` / `build_create_flags()` / `log_config_snapshot()`；`Dx11FsrBridge/NgxDecisions.h` 的 `hdr_value()` / `hdr_source_name()`；`Dx11FsrBridge/NgxBackend.h` 的 `set_hdr_mode()` 声明与注释。
+
+---
+
+### 文档里的裸行号引用统一改为「符号名 + 特征串」定位（2026-12-01）
+
+**解决提交**：《docs(open-issues): 裸行号引用改为符号名 + 特征串定位》
+
+**结论**：本文件里所有指向**本仓库代码**的裸行号（`File.cpp:123`、`File.cpp` 后跟 `:123` 的相对写法）已全部改为按符号名/特征串定位；上游 SDK 头文件（`third_party/ngx/*.h`，按版本固定）与 2026-11-24 那张历史快照表保留原样（后者已就地标注「行号已失效，勿按之定位」）。同步在文件头加了「引用代码位置不写裸行号」的约定。
+
+---
+
+### 重建尾部的 `g_prev_key` 回写补上整块账本条目与对抗变异（2026-11-30）
+
+**解决提交**：《test(ngx): 为重建尾部的 g_prev_key 回写补判据》
+
+**结论**：`g_prev_key` 的两处回写现在**各自**有一条整块账本条目，互不误伤：
+① `ensure_instance()` 的 `CrossReuse` 分支三行整块（8 空格对齐形态，早前已钉）；
+② `switch` **之后**的重建尾部两行整块（`log_ngx_inst_switch(g_prev_key, key, dt);` + 4 空格缩进的 `g_prev_key = key;`），
+本次新增，`count=1`、`E-3` 全局终值等价口径。
+同批新增常驻对抗变异 **A-5-M6**：把 4 空格形态同长度改成 `g_prev_key = 0;`（行数不变），
+要求 `--ledger` **恰好红新增这一条**、且 8 空格形态的三行条目不被误伤。账本条数 43 → **44**（`A-5` 由 10 条增至 11 条）。
+
+**相关代码位置**：`Dx11FsrBridge/NgxBackend.cpp` 的 `ensure_instance()`（`CrossReuse` 分支与 `switch` 之后的重建尾部、
+`g_prev_key` 定义、`log_ngx_inst_switch()`）；`Dx11FsrBridge/NgxDecisionsTest.cpp` 的 `kSideEffects` 中 `A-5` 条目与
+`run_decision_selftest()` 的 `A-5-M6`
+
+### `ensure_instance` 跨 key 复用动作块的三行补上整块账本条目（2026-11-30）
+
+**解决提交**：《refactor(ngx): 把跨 key 实例复用判据搬进纯决策层》
+
+**结论**：`CrossReuse` 分支里连续三行 `g_inst.first = true;` / `g_inst.last_used_tick = GetTickCount64();` / `g_prev_key            = key;` 原先只被账本条目的描述提到、子串里没有 ⇒ 把任意一行做同长度变异（`true`→`false`、tick→`0`、`= key;`→`= 0;`）时普通跑与 `--ledger` 都全绿。返工后登记为**一条三行整块**条目（`count=1`、`criteria` 取 `E-3`（全局终值等价）），三次同长度对抗变异均被判红；4 空格形态的 Rebuild 分支不在该条目内（见上文第 23 条，仍是待办）。
+
+**相关代码位置**：`Dx11FsrBridge/NgxDecisionsTest.cpp` 的 L1 账本三行整块条目；`Dx11FsrBridge/NgxBackend.cpp` 的 `ensure_instance()` `CrossReuse` 分支三行块。
+
+### Ninja + MSVC 的头文件依赖记录失效已由构建入口的码页闸兜住（2026-12-04）
+
+**解决提交**：《chore(build): 构建入口加控制台码页闸与构建目录码页认证》与《chore(build): 补两条 $LASTEXITCODE 时序护栏注释》。
+
+**结论**：`Build-OnlineInstaller.ps1` 与 `TextureLoader/build.ps1` 两个构建入口现在都先调 `Set-ConsoleCodePage65001` —— 把控制台活动代码页切到 65001 并**回读确认**（判据是「回读值 ≠ 65001 ⇒ 硬失败」，因为 `chcp` 失败时自身 exit=0 且回读的是原码页，靠空值或 exit code 都判不出来），随后对已存在的构建目录做码页自洽认证：三步（删 `CMakeCache.txt` → 在 65001 下重配 → **同一个 65001 环境内**执行 `--clean-first`）缺一不可、顺序不可换。
+
+**仍然成立的判据**：验证任何头文件改动时，构建日志里必须出现 `Building CXX object …`；只有 `Linking` 就是没重编 —— hash 变化、DLL 大小变化、时间戳都不能替代这一条。
+
+### 枚举型判据的出口可达性已写成会自我告警的断言（2026-12-04）
+
+**解决提交**：无单独提交（规则随 `instance_reuse` 的矩阵一起落地）。
+
+**结论**：这条从来不是待修缺陷，而是方法学纪律。落地形态：22 行覆盖表在 116 个字段对上全覆盖（「未覆盖 0」由机械枚举得出，不是写死）+ 6 例定向用例（`CrossReuse` / `CrossReuseSkipResources` 两个出口的唯一证人）+ `check_reuse_domain_pin()` 断言「22 行覆盖表到不了这两个出口」仍然成立 —— 一旦有人改覆盖表让它意外到达，判据就红，逼其重新核对覆盖故事。
+
+**仍然有效的规则**：凡是输出是枚举 / 多出口的判据，覆盖表之外必须额外枚举完整输入域、数每个出口命中的格数、断言每个出口至少被一行或一例到达；定向用例的注释必须写明「它是哪个出口的唯一证人」，否则后来人删掉它时不知道删掉的是唯一覆盖。
+
+### `NgxRenderPreset` 的 5..15 决定维持现状（2026-12-04）
+
+**解决提交**：《docs(ngx): 修正 NgxRenderPreset 取值说明并登记废弃预设的静默回退风险》（把逐值语义写进两处配置注释）。
+
+**结论**：**决策为维持现状** —— 不收窄接受区间、不新增告警位。三条理由：① 收窄区间是渲染行为变更（写 5 的用户从「得到 E」变成「回到 NGX 自选」），且会改变已发布 ini 的语义；② 新增告警位需要厂商语义映射，而头文件只是厂商声明、不是本仓库实测；③ `5..15` 全部原样交给 NGX，行为与改动前逐字节一致。
+
+逐值语义（5/6 已废弃，7~9 与 14/15 会被 DLSS 回退，10~13 是当前有效预设）已写进 `Dx11FsrBridge/Dx11FsrBridge.package.ini` 与 `scripts/Deploy-Bridge.ps1` 的注释。若将来要改，须作为独立改动立项，并先补齐「NGX 对 5..9 / 14 / 15 的实际处理」的实机证据。
+
+### `D*` 深度纹理在任何 bind 组合下都建不出 SRV（2026-12-04）
+
+**解决提交**：无（结论性条目，实测来自深度格式映射批次）。
+
+**结论**：真设备（RTX 4070 SUPER，FL 11_0，非 WARP）11×3 矩阵闭合 —— `D32_FLOAT`(40) / `D16_UNORM`(55) / `D24_UNORM_S8_UINT`(45) / `D32_FLOAT_S8X24_UINT`(20) 这类 `D*` 格式：带 `DEPTH_STENCIL | SHADER_RESOURCE` 建资源就连 `CreateTexture2D` 都失败（5/5 `0x80070057`）；只带 `DEPTH_STENCIL` 资源能建，但在这张资源上建任何 SRV 都失败（4/4）；只带 `SHADER_RESOURCE` 建不出资源。⇒ `D*` 不存在「既作深度缓冲、又能建出 SRV」的配置，桥侧无论怎么选视图格式都救不了。
+
+**桥能做的**只有失败留痕（`depth_srv_fail` 带 `fmt=`，把静默 fail-open 变成可观测 fail-open）。真正支持需在资源创建侧解决（游戏用 `*_TYPELESS` 创建后按需建 `D*` DSV / typed SRV），不属本桥范围。
+
+**残留**：跨厂商复现未做（结论只在 NVIDIA 一台机器上实测）。若有人报某 A 卡能建 `D*` 的 SRV，按同一 A/B 组方法重跑后再改本条。
+
+### `depth_srv_fmt_unmapped` 的 Error 等级维持现状（2026-12-04）
+
+**解决提交**：无（证据闭环 + 书面化取舍）。
+
+**结论**：两份独立实机会话（合计 2,086 行日志）显示本场景的深度缓冲格式是 `DXGI_FORMAT_R32G8X24_TYPELESS`(19)，`depth_srv_fmt_unmapped` **0 行** ⇒ 健康会话不会产生这条 Error。现状**有意保留**：走独立限频槽（首 8 条、之后每 1024 条一条），调用位置在 SRV 重建判据之前（缓存命中时每帧一次 relaxed 原子加；关日志时零成本）。
+
+**理由**：`depth_srv_fail` / `depth_srv_fmt_unmapped` 是「超分没生效」的唯一日志线索，观测性优先于省一次原子加。若将来真实深度格式变成 39/41 一类「保底恰好正确」的格式并真的刷出 Error，再按「降等级 / 挪位置」两条路单独立项 —— 后者是行为变更，须单独取证，不能与等级调整混做。
+
+### provider 三态值与纯决策层的 `Mode` 已编译期绑死；位比较注释已收窄（2026-12-04）
+
+**解决提交**：《refactor(ngx): 把 provider 三态值与纯决策层的 Mode 在编译期绑死》。
+
+**结论**：① `kProviderAuto` / `kProviderNvidia` / `kProviderExternal` 现在各有一条 `static_assert` 与 `ngx_provider_pick::Mode::Auto / Nvidia / External` 绑死，任一侧改值（或插入、重排一项）即编译失败。此前两侧同值只靠注释，错位时 `clamp_mode()` 的 `default` 分支会把未识别的整数折回 `Auto` ——「只走外部实现」静默变成「先注册表后外部」，而日志里 `mode=` 打出来的正是 `Auto`。② 「本文件因此不做任何位比较」这条与代码不符的注释已收窄为「不做**判定用**位比较」，并就地写明：本文对 `raw` 仍有位读（`supported = (raw == 0)` 与 `flags=` 的位名拼装），那是日志取证、不参与准入判定。
+
+
+### 主链失败返回补日志与 `qpc_us` 处置（原 §37，2026-12-04）
+
+**解决提交**：《feat(ngx): 给四条静默失败路径补限频日志》。
+
+**结论（补日志）**：四条静默路径现在各有一条限频日志（前 8 条全打、之后每 1024 条一条），各用独立槽位：
+
+- `dispatch_step_feature` 的重试闸门 → `ngx_core create_feature retry_gate key_valid= key_equal= since_ms= prev_rc=`（锁存期内每帧走到，用于区分「还在等间隔」与「key 未变」）；
+- `ensure_motion_src_srv` 的 motion 缺失 / 建 SRV 失败 → `ngx_core motion_srv_fail reason=null` 与 `reason=srv hr=0x…`（两条独立槽，否则一条的首现会被另一条吞掉）；
+- `ensure_depth_src_srv` 的深度缺失 → `ngx_core depth_srv_skip reason=depth_null`（与「格式不在映射表」区分开）。
+
+判据与返回值一字未动（A 仍 `return Stop`，B/C 仍 `return false`）；形状守卫的日志标记由 17 条增至 20 条（motion 那条 `declared=2`）。
+
+**结论（`qpc_us` 处置 = 保留）**：原文写「6 处 `qpc_us()`（3 个计时点）」，**实测更正为：release 2 个计时点 / 4 次；diag 3 个 / 6 次** —— 输入拷贝计时在 `DX11FSRBRIDGE_ENABLE_DIAGNOSTICS` 内，release 分支只有 `CopyResource`。
+
+微基准（`cl /O2`，5,000,000 轮 ×3 次）：release 形态 4 次 = **38.55 ns/帧**（0.0386 µs，占 16.7 ms 帧预算 **0.00023%**）；diag 形态 6 次 = **57.99 ns/帧**（**0.00035%**）。⇒ 比热路径红线那次事故（每 draw 2×QPC + 4 原子 ⇒ 7~8% 帧数）低四个数量级；删掉只省 0.0002%，却失去「输入拷贝 / Evaluate / 输出拷贝」三段耗时的唯一来源 ⇒ **保留**，也不再立项做「关/开探针」的整机 A/B（该实验自身的噪声远大于待测开销）。
+
+**验证**：`ctest` 8 项全绿（`NgxShapeGuardTest` / `NgxShapeGuardTestSelfCheck` / `NgxDecisionsTest` / `NgxDecisionsLedgerSelftest` / `NgxParamMapTest` / `NgxProviderPickTest` / `NgxFeatureGateTest` / `NgxDepthSrvFmtTest`）；release DLL 758,272 → 758,784 B（+512 B，四条日志的字符串与分支），`DllMain` 归属不变；E2 实机冷启动 593 行、三条新日志 **0 命中**、`eval ok=0` 0 次、黄金段 **45 行 `PASS ×3`** 且与改动前逐行 diff = 0 —— 即健康会话完全不受影响。
+
+**剩余**：原 §37 的第 3 项（字段清单收敛 / 参数袋读侧统一）未开工，已另立 §39。
+
+### 深度格式映射表的两份表差异与未覆盖格式族：决定维持现状（原 §32，2026-12-04）
+
+**解决提交**：无单独提交（决策条目；`NgxDepthSrvFmt.h` 的 9 行表与 `Ffx12Backend.cpp` 的 6 case 均保持原样）。
+
+**结论：不扩表、不新开批次、不对齐两份表。** 三条依据：
+
+1. 两份独立实机会话（1006 + 1080 行）里 `47` / `46` / `39` / `56` / `22` 命中**全为 0**；`19` 出现 105 次（全部在 `ngx_in` 的深度槽）、`41` 出现 104 次（全部在 `ffx12_dispatch` 的深度槽 —— 那是静态默认值镜像，不是真实游戏格式）。`47` 的「实测可达」来自 11×3 宿主探针矩阵，不是游戏样本 ⇒ 扩 `47 → 46` 仍缺「真实游戏出现过该格式」这一层证据。
+2. 本条自定的规则是「每一扩一行都要独立取证（探针 + 实机），不许凭族表推测扩」⇒ 拿到游戏侧样本之前不扩。
+3. 两份表**结构本就不同**（`Ffx12Backend.cpp` 的 `GetDesc` 在重建判据内、且该 TU 没有限频日志基建），不能共用一张表 ⇒「不一致」不是缺陷，不需要对齐。
+
+**已写清的关键事实（避免后来人重新推导）**：`X24_TYPELESS_G8_UINT`(47) 是 `SRV`-only 可达资源（`DS` / `DS|SRV` 都 FAILED、纯 `SRV` OK），当前落 `default` 得到 `R32_FLOAT` 视图 ⇒ 实测 `E_INVALIDARG`（异族）⇒ 必失败；它的正确映射是 **`47 → R24_UNORM_X8_TYPELESS`(46)**。`R32_TYPELESS`(39) 落 `default` 得 `R32_FLOAT` 与 39 同族 ⇒ 碰巧正确，无需登记。`R32_FLOAT`(41) / `R16_UNORM`(56) / `X32_TYPELESS_G8X24_UINT`(22) 未取证（41 保底同族 = 正确；56 / 22 保底异族 = 必失败）。
+
+**重新开启的条件**：实机日志里出现 `fmt=47`（或 `0x2F`）/ `0x038`(56) / `0x016`(22) 时，按「独立取证 + 单独一次改动」推进 —— 尤其 56 / 22 一旦真出现就必失败。
+
+### `ffx12_dispatch` 的 `fmt=` 在 ngx 后端下改为显式「不适用」（原 §36，2026-12-04）
+
+**解决提交**：《feat(diag): ngx 后端下 ffx12_dispatch 的 fmt= 不再镜像初值》。
+
+**做法（§36 的选项 ②）**：保留该行、位置与条数不变，在 `backend=ngx` 时改打 `fmt=-/-/-/-` 并追加 `fmt_src=init_mirror`；`backend=ffx12` 分支的拼接与改动前**逐字节相同**（token 级 1950/1950 一致，12 组输入求值全等）。
+
+**为什么不选选项 ①（把整条日志搬进 ffx12 路径）**：那会改变 ngx 会话的日志行序列，需要重采全部基线，收益（少一行日志）远小于风险；选项 ② 只改一行内容，行数与出现时机都不变。
+
+**原文两处事实需更正**：
+1. 原文写「`g_input_*_fmt` 的全部写点都在 `Ffx12Backend::ensure_pool()` 里」—— 实际是**两处**：`ensure_pool()` 内一处与 `dispatch_gpu_shared()` 内一处；两处都在 `ffx12::dispatch` 的 ngx 分流早退之后，故「ngx 下是初值镜像」的结论不变。
+2. 原文写「唯一可信的格式观测源是 `ngx_in` 行的 `fmt=`」—— 该行只有 color / depth / motion **三个**槽位，**output 格式没有观测源**（真要看输出格式只能另加日志，本批不做）。
+
+**验证（E2 实机，冷启动会话）**：
+
+- `backend=ngx` 会话里 `ffx12_dispatch` 行的 `fmt=28/41/34/28` 命中 **0**；`fmt=-/-/-/- fmt_src=init_mirror` 命中 **= 该行条数**（9~10 条，随会话长度）；
+- `ngx_in` 行的 `fmt=23/19/23` 仍在（9~10 条）；`eval ok=0` / `release_all` / `dev_removed` 命中 **0**；
+- 该行的字段结构与改动前相比**只多一个 `fmt_src` 键**，其余 36 个键的名称与顺序逐一同序；
+- 黄金段 **45 行**、`PASS ×3`，与改动前逐行 diff **= 0**。
+
+**为什么「总行数精确相等」没被当作判据**：同一冷启动流程的两次会话总行数分别为 603 / 615 行（`ffx12_dispatch` 条数 9 / 10），差异来自会话帧数而非本改动 ⇒ 该判据不可用；改用上表的结构比对。
+
+**NOT VERIFIED**：`backend=ffx12` 会话未实机跑（改动分支的逐字节同构由代码 token 比对 + 12 组输入求值保证，不是实机证据）。
