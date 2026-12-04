@@ -2,7 +2,10 @@
 param(
     [string]$WorkspaceRoot = [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $PSCommandPath) '..')),
     [ValidateSet('All', 'OptiScaler', 'Dlss', 'ReShade', 'FpsUnlocker', 'FfxSdk')]
-    [string]$Component = 'All'
+    [string]$Component = 'All',
+    # FPS Unlocker（本项目维护的 fork）取哪个版本：留空 = 最新正式版；指定 tag（例如 v3.6.0）= 锁定基线、可复现。
+    # 该 fork 自 v3.6.0 起由本项目自行维护、质量可控，所以默认跟随最新；要复现旧包时用这个参数钉住。
+    [string]$FpsUnlockerTag = ''
 )
 
 Set-StrictMode -Version Latest
@@ -25,7 +28,8 @@ $userAgent = 'GenshinFsrBridge-UpstreamUpdater'
 #   - OptiScaler   : 固定 v0.9.5 正式版（构建基线，含 FFX 运行时 FSR 4.1.2 / XeSS 2.0.2 / XeLL 1.3.2 / D3D12Core）
 #   - DLSS         : NVIDIA Streamline 最新正式版（提取 nvngx_dlss.dll + license）
 #   - ReShade      : reshade.me 官方最新正式版（Setup exe 提取 ReShade64.dll）
-#   - FPS Unlocker : 本项目维护的 fork（AizawaHikaru233/genshin-fps-unlock），固定 v3.6.0
+#   - FPS Unlocker : 本项目维护的 fork（AizawaHikaru233/genshin-fps-unlock），默认取最新正式版
+#                    （打包基线以 upstream-versions.json 记录的 tag/SHA 为准；要钉版本用 -FpsUnlockerTag）
 #   - FFX SDK      : GPUOpen-LibrariesAndSDKs/FidelityFX-SDK 最新 tag（AMD 官方渠道，
 #                    取 Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_dx12.dll + 许可证）
 #   - RenoDX       : 闭源组件，作者书面授权随包分发，不自动获取
@@ -201,12 +205,16 @@ function Update-Dlss {
 }
 
 function Update-FpsUnlocker {
+    param([string]$Tag)
     # AizawaHikaru233/genshin-fps-unlock：本项目的 fork（上游 34736384，MIT，基线 netcore @ 2b85d61 = v3.5.0），
-    # 从 v3.6.0 起带「高帧防检测」（客户端读到的帧率夹到 60/45/30，实际帧率不变）。
-    # 固定 tag 而不是追 latest：打包基线要可复现，换版本只改这一行。
+    # 从 v3.6.0 起带「高帧防检测」（客户端读到的帧率夹到 60/45/30，实际帧率不变），v3.6.1 起带界面汉化。
+    # 默认取**最新正式版**：该 fork 已由本项目自行维护，稳定性可控，换版本不必改脚本；
+    # 需要可复现的旧基线时用 -FpsUnlockerTag 钉住具体 tag。
+    # 实际取到的 tag/SHA 会写进 upstream-versions.json，打包按那份记录校验 ⇒「跟随最新」不等于「不可追溯」。
     # 必须用未签名版（unlockfps_nc.exe）才能用 DllList 加载第三方 DLL。
-    Write-Host '--- FPS Unlocker (fork v3.6.0) ---' -ForegroundColor Cyan
-    $asset = Get-GitHubReleaseAsset -Repository 'AizawaHikaru233/genshin-fps-unlock' -Tag 'v3.6.0' -AssetFilter { $_.name -eq 'unlockfps_nc.exe' }
+    $label = if ([string]::IsNullOrWhiteSpace($Tag)) { 'latest' } else { $Tag }
+    Write-Host "--- FPS Unlocker (fork $label) ---" -ForegroundColor Cyan
+    $asset = Get-GitHubReleaseAsset -Repository 'AizawaHikaru233/genshin-fps-unlock' -Tag $Tag -AssetFilter { $_.name -eq 'unlockfps_nc.exe' }
     $work = Join-Path $env:TEMP ("GenshinUpstream-Unlocker-" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Force -Path $work | Out-Null
     try {
@@ -350,7 +358,7 @@ Write-Host '==============================================' -ForegroundColor Cya
 $opti = $null; $dlss = $null; $fps = $null; $reshade = $null; $ffx = $null
 if ($Component -in @('All', 'OptiScaler')) { $opti = Update-OptiScaler }
 if ($Component -in @('All', 'Dlss')) { $dlss = Update-Dlss }
-if ($Component -in @('All', 'FpsUnlocker')) { $fps = Update-FpsUnlocker }
+if ($Component -in @('All', 'FpsUnlocker')) { $fps = Update-FpsUnlocker -Tag $FpsUnlockerTag }
 if ($Component -in @('All', 'ReShade')) { $reshade = Update-ReShade }
 if ($Component -in @('All', 'FfxSdk')) { $ffx = Update-FfxSdk }
 

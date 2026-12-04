@@ -1,36 +1,36 @@
 {
-    "generatedAt":  "2026-11-18T07:15:16.4807418Z",
-    "optiscaler":  {
-                       "Tag":  "v0.9.5",
-                       "Asset":  "Optiscaler_0.9.5-final.20261116.7z",
-                       "ArchiveSha256":  "77E3ED76BED04E1FB32BACB5A72799FF172F3DA22ED5231C0CF3E84FE6761662",
-                       "FileVersion":  "0.9.5.5"
-                   },
-    "dlss":  {
-                 "Tag":  "v2.14.16",
-                 "Asset":  "streamline-sdk-v2.14.16.zip",
-                 "ArchiveSha256":  "32041E51DB0CAB709A271B72A352281B690C2ABBD669A827809401A5DD23956B",
-                 "DllSha256":  "D00B5B0AB29C3CA101B70C3A5ECB3A01B7EF33766A3383A28A18623083E6123E"
-             },
-    "fpsunlock":  {
-                      "Tag":  "v3.6.0",
-                      "Asset":  "unlockfps_nc.exe",
-                      "Sha256":  "1C0A86705C83661CA67F704482839E6B30AE3673D4D6A7A065ED1534BCF77243"
-                  },
-    "reshade":  {
-                    "Version":  "6.8.0",
-                    "SetupUrl":  "https://reshade.me/downloads/ReShade_Setup_6.8.0_Addon.exe",
-                    "SetupSha256":  "AFE4C8F13048306307983B8B3D41D5BF00A86820440B0E57DEA10950E1176445",
-                    "DllSha256":  "0CEE63F9C9F13F3AC909C5B4903F4DBB4B719A7AB3B4F13B0DEAF83C814B94F7",
-                    "DllVersion":  "6.8.0.2155"
-                },
-    "ffx":  {
-                "Tag":  "v2.4.0",
-                "DllVersion":  "4.1.2.4555",
-                "DllSha256":  "AAD4FCCCCB29084A655F9A4F9F613BD22C8C03FB4A0F8840148CC6543B4CCACE"
-            },
-    "renodx":  {
-                   "Version":  "0.2026.1012.0135",
-                   "Source":  "authorized-redistribution"
-               }
+  "generatedAt": "2026-12-04T06:54:41.0547653Z",
+  "optiscaler": {
+    "Tag": "v0.9.5",
+    "Asset": "Optiscaler_0.9.5-final.20261116.7z",
+    "ArchiveSha256": "77E3ED76BED04E1FB32BACB5A72799FF172F3DA22ED5231C0CF3E84FE6761662",
+    "FileVersion": "0.9.5.5"
+  },
+  "dlss": {
+    "Tag": "v2.14.16",
+    "Asset": "streamline-sdk-v2.14.16.zip",
+    "ArchiveSha256": "32041E51DB0CAB709A271B72A352281B690C2ABBD669A827809401A5DD23956B",
+    "DllSha256": "D00B5B0AB29C3CA101B70C3A5ECB3A01B7EF33766A3383A28A18623083E6123E"
+  },
+  "fpsunlock": {
+    "Tag": "v3.6.1",
+    "Asset": "unlockfps_nc.exe",
+    "Sha256": "44C714D4E7EC8F8521981C944AC3E719721C79552222C16B84772093AC7D45B8"
+  },
+  "reshade": {
+    "Version": "6.8.0",
+    "SetupUrl": "https://reshade.me/downloads/ReShade_Setup_6.8.0_Addon.exe",
+    "SetupSha256": "AFE4C8F13048306307983B8B3D41D5BF00A86820440B0E57DEA10950E1176445",
+    "DllSha256": "0CEE63F9C9F13F3AC909C5B4903F4DBB4B719A7AB3B4F13B0DEAF83C814B94F7",
+    "DllVersion": "6.8.0.2155"
+  },
+  "ffx": {
+    "Tag": "v2.4.0",
+    "DllVersion": "4.1.2.4555",
+    "DllSha256": "AAD4FCCCCB29084A655F9A4F9F613BD22C8C03FB4A0F8840148CC6543B4CCACE"
+  },
+  "renodx": {
+    "Version": "0.2026.1012.0135",
+    "Source": "authorized-redistribution"
+  }
 }
