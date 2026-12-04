@@ -13239,12 +13239,20 @@ bool try_fsr2_translation_draw(
             }
             st->last_sdk_output_gen = 0;
             const bool consumed = il2cpp_callsite::consume_render_token_for(match_inst, call_gen);
-            LOG_INFO(blog::cat::upscale, "ffx12_result rc=" + std::string(reason) +
-                " gen=" + std::to_string(call_gen) +
-                " inst=" + hex64(match_inst & 0xFFFFFFFFull) +
-                " frame=" + std::to_string(call_params.frame_index) +
-                " token_consumed=" + std::to_string(consumed ? 1 : 0) +
-                " action=invalidate_reset");
+            // 2026-12-04（OPEN-ISSUES §17 第 6 点）：补计数闸门（与相邻 ffx12_failed 同口径：前 8 次 +
+            // 每 256 次），避免 NGX/FFX 整局 fail-open 放手时每帧构造字符串刷数万条 INFO 日志（§五.6）。
+            static std::atomic_uint64_t invalidate_log_count { 0 };
+            const std::uint64_t ic = invalidate_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (ic <= 8 || (ic % 256u) == 0)
+            {
+                LOG_INFO(blog::cat::upscale, "ffx12_result rc=" + std::string(reason) +
+                    " count=" + std::to_string(ic) +
+                    " gen=" + std::to_string(call_gen) +
+                    " inst=" + hex64(match_inst & 0xFFFFFFFFull) +
+                    " frame=" + std::to_string(call_params.frame_index) +
+                    " token_consumed=" + std::to_string(consumed ? 1 : 0) +
+                    " action=invalidate_reset");
+            }
         };
 
         // 4) 每实例 gate：只允许新 Render generation 推进 temporal history。
