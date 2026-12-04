@@ -44,6 +44,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <string>   // std::string（第 [10] 节的档位名断言）
 
@@ -912,6 +913,626 @@ void test_quality_from_ranges()
     CHECK(render_range_contains(real[2].range, 2556, 1438));       // MaxQuality 确实包含
 }
 
+// ===========================================================================
+// [12] quality_from_ratio：六档边界 + 零值防御 + 三条契约 + 30 万例差分
+// ===========================================================================
+// 来源：NgxBackend.cpp:2961-2991（612e079 的 quality_from_ratio，另抄一份）。
+// 唯一改动：NVSDK_NGX_PerfQuality_Value_* 的枚举名按值换成 0..5 整数字面量
+//   （本测试不 include NGX 头；PerfQuality 的整数值见 NgxParamMap.h）。
+int oracle_quality_from_ratio(std::uint32_t render_w, std::uint32_t display_w)
+{
+    if (render_w == 0)
+        return 0;   // NVSDK_NGX_PerfQuality_Value_MaxPerf
+
+    const float ratio = static_cast<float>(display_w) / static_cast<float>(render_w);
+    if (ratio > 2.0f && ratio <= 3.0f)
+        return 3;   // NVSDK_NGX_PerfQuality_Value_UltraPerformance
+    if (ratio > 1.7f && ratio <= 2.0f)
+        return 0;   // NVSDK_NGX_PerfQuality_Value_MaxPerf
+    if (ratio > 1.5f && ratio <= 1.7f)
+        return 1;   // NVSDK_NGX_PerfQuality_Value_Balanced
+    if (ratio > 1.3f && ratio <= 1.5f)
+        return 2;   // NVSDK_NGX_PerfQuality_Value_MaxQuality
+    if (ratio > 1.0f && ratio <= 1.3f)
+        return 4;   // NVSDK_NGX_PerfQuality_Value_UltraQuality
+    if (ratio > 3.0f)
+        return 3;   // NVSDK_NGX_PerfQuality_Value_UltraPerformance
+    return 5;       // NVSDK_NGX_PerfQuality_Value_DLAA
+}
+
+// 语义排序：倍率越大 ⇒ 档位越低。DLAA(5) 最高，UltraPerformance(3) 最低。
+int quality_rank(int q)
+{
+    switch (q)
+    {
+    case 3: return 0;   // UltraPerformance
+    case 0: return 1;   // MaxPerformance
+    case 1: return 2;   // Balanced
+    case 2: return 3;   // MaxQuality
+    case 4: return 4;   // UltraQuality
+    case 5: return 5;   // Dlaa
+    default: return -1;
+    }
+}
+
+void test_quality_from_ratio()
+{
+    // ---- 六档边界 6 例（每档取名义区间的上界点）----
+    CHECK(quality_from_ratio(1000, 2000) == static_cast<int>(PerfQuality::MaxPerformance));
+    CHECK(quality_from_ratio(1000, 1700) == static_cast<int>(PerfQuality::Balanced));
+    CHECK(quality_from_ratio(1000, 1500) == static_cast<int>(PerfQuality::MaxQuality));
+    CHECK(quality_from_ratio(1000, 3000) == static_cast<int>(PerfQuality::UltraPerformance));
+    CHECK(quality_from_ratio(1000, 1300) == static_cast<int>(PerfQuality::UltraQuality));
+    CHECK(quality_from_ratio(1000, 1000) == static_cast<int>(PerfQuality::Dlaa));
+
+    // ---- 零渲染宽 1 + display_w==0 1 + ratio>3 越界 1 ----
+    CHECK(quality_from_ratio(0, 1920) == static_cast<int>(PerfQuality::MaxPerformance));
+    CHECK(quality_from_ratio(1920, 0) == static_cast<int>(PerfQuality::Dlaa));
+    CHECK(quality_from_ratio(100, 1000) == static_cast<int>(PerfQuality::UltraPerformance));
+
+    // ---- 三条契约（确定性 / 值域 / 单调）各 1 ----
+    bool deterministic = true;
+    for (std::uint32_t rw = 1; rw <= 256; ++rw)
+    {
+        const std::uint32_t dw = rw * 2 + 7;
+        deterministic = deterministic && quality_from_ratio(rw, dw) == quality_from_ratio(rw, dw);
+    }
+    CHECK(deterministic);
+
+    bool in_range = true;
+    for (std::uint32_t rw = 1; rw <= 1920; rw += 37)
+    {
+        for (std::uint32_t dw = 0; dw <= 4000; dw += 41)
+        {
+            const int q = quality_from_ratio(rw, dw);
+            in_range = in_range && q >= 0 && q <= 5;
+        }
+    }
+    CHECK(in_range);
+
+    bool monotonic = true;
+    for (std::uint32_t rw = 1; rw <= 256; ++rw)
+    {
+        int prev = 6;
+        for (std::uint32_t dw = 0; dw <= 4000; dw += 7)
+        {
+            const int rank = quality_rank(quality_from_ratio(rw, dw));
+            monotonic = monotonic && rank >= 0 && rank <= prev;
+            prev = rank;
+        }
+    }
+    CHECK(monotonic);
+
+    // ---- 四条补充边界：恰为 1.0 / 恰为 1.3 / 恰为 2.0 / ratio 极小 ----
+    CHECK(quality_from_ratio(1280, 1280) == static_cast<int>(PerfQuality::Dlaa));
+    CHECK(quality_from_ratio(1000, 1300) == static_cast<int>(PerfQuality::UltraQuality));
+    CHECK(quality_from_ratio(1000, 2000) == static_cast<int>(PerfQuality::MaxPerformance));
+    CHECK(quality_from_ratio(100000, 1) == static_cast<int>(PerfQuality::Dlaa));
+
+    // ---- 30 万例差分（30.72 万 = 1920 × 160），累计 1 条 ----
+    constexpr std::uint32_t kScanRenderMax = 1920;
+    constexpr std::uint32_t kScanDisplayMax = 1600;
+    constexpr std::uint32_t kScanDisplayStep = 10;
+    int mismatches = 0;
+    int printed = 0;
+    for (std::uint32_t rw = 1; rw <= kScanRenderMax; ++rw)
+    {
+        for (std::uint32_t dw = kScanDisplayStep; dw <= kScanDisplayMax; dw += kScanDisplayStep)
+        {
+            const int want = oracle_quality_from_ratio(rw, dw);
+            const int got  = quality_from_ratio(rw, dw);
+            if (want == got)
+                continue;
+            ++mismatches;
+            if (printed < 5)
+            {
+                std::printf("FAIL quality_from_ratio input=(%u,%u) expected=%d actual=%d\n",
+                            rw, dw, want, got);
+                ++printed;
+            }
+        }
+    }
+    if (mismatches != 0)
+        std::printf("FAIL quality_from_ratio 差分不一致 %d 例（扫描 1920×160）\n", mismatches);
+    CHECK(mismatches == 0);
+}
+
+// ===========================================================================
+// [13] perf_quality_for_create：六档恒等 + 越界输入钳制
+// ===========================================================================
+void test_perf_quality_for_create()
+{
+    CHECK(perf_quality_for_create(0) == 0);
+    CHECK(perf_quality_for_create(1) == 1);
+    CHECK(perf_quality_for_create(2) == 2);
+    CHECK(perf_quality_for_create(3) == 3);
+    CHECK(perf_quality_for_create(4) == static_cast<int>(PerfQuality::MaxQuality));
+    CHECK(perf_quality_for_create(5) == 5);
+    // 越界输入钳制：非 UltraQuality 原样返回（与基线一致，不抛错、不改写）。
+    CHECK(perf_quality_for_create(-1) == -1 && perf_quality_for_create(7) == 7 &&
+          perf_quality_for_create(100) == 100);
+}
+
+// ===========================================================================
+// [14] decide_create_quality：三出口 + 改写 + 容差边界 + 手写骨架 + 5.12 万例差分
+// ===========================================================================
+// 区间构造（ok=true）。字段顺序 = RenderRange 的声明顺序。
+RangeQuery make_range(std::uint32_t opt_w, std::uint32_t opt_h, std::uint32_t min_w,
+                      std::uint32_t min_h, std::uint32_t max_w, std::uint32_t max_h)
+{
+    RangeQuery q {};
+    q.ok = true;
+    q.range = { opt_w, opt_h, min_w, min_h, max_w, max_h };
+    return q;
+}
+
+// 六元组比较（最初只有五元组，补 rewrite 那次才凑齐六项）。特意不拿默认构造做期望值：默认值会掩盖漏赋值。
+// want_rewrite 为 nullptr 时只比前五项（出口①/② 的 10 条用例保持原样）；非空时追加一次
+//   rewrite 字符串比较（比内容不比指针）。失配时打印「字段 + 期望 + 实际 + 输入」，输入取该用例的
+//   期望元组 —— 骨架场景没有把区间表传进来，期望元组就是它的身份。
+// ★ rewrite 字段单独计一条 check()：骨架场景每个只占 1 个 CHECK 调用点，而门禁要能从 G5 的
+//   checks 数看出这些断言确实跑了（每个场景多 1 次内层 check ⇒ 3739 → 3769；第 31 例再 +2 ⇒ 3771）。
+bool same_decision(const QualityDecision &d, QualityPath path, int pq, int picked,
+                   std::uint32_t tol_w, std::uint32_t tol_h, const char *want_rewrite = nullptr)
+{
+    const bool fields_ok = d.path == path && d.pq == pq && d.picked == picked &&
+                           d.tol_w == tol_w && d.tol_h == tol_h;
+    if (want_rewrite == nullptr)
+        return fields_ok;
+
+    const char *actual = (d.rewrite == nullptr) ? "<null>" : d.rewrite;
+    const bool rewrite_ok = std::strcmp(actual, want_rewrite) == 0;
+    if (!rewrite_ok)
+        std::printf("FAIL same_decision field=rewrite input=(path=%d,pq=%d,picked=%d,tol=%u,%u) "
+                    "expected=%s actual=%s\n",
+                    static_cast<int>(path), pq, picked, tol_w, tol_h, want_rewrite, actual);
+    check(rewrite_ok, "same_decision.rewrite", __FILE__, __LINE__);
+    return fields_ok && rewrite_ok;
+}
+
+// `rewrite` 二元组比较（QualityDecision 的第六个字段）。rewrite 是三值字符串 ⇒ 比内容不比指针；
+//   失配时打印「字段 + 期望 + 实际 + 输入」，让判据本身可被证伪（变异自证就靠这行）。
+bool same_rewrite(const char *tag, const QualityRewrite &got, int want_index,
+                  const char *want_rewrite, int picked, std::uint32_t max_w,
+                  std::uint32_t render_w, std::uint32_t render_h)
+{
+    const char *actual = (got.rewrite == nullptr) ? "<null>" : got.rewrite;
+    const bool ok = got.index == want_index && std::strcmp(actual, want_rewrite) == 0;
+    if (!ok)
+        std::printf("FAIL rewrite case=%s input=(picked=%d,max_w=%u,render_w=%u,render_h=%u) "
+                    "expected=(index=%d,rewrite=%s) actual=(index=%d,rewrite=%s)\n",
+                    tag, picked, max_w, render_w, render_h, want_index, want_rewrite, got.index,
+                    actual);
+    return ok;
+}
+
+// 基线 resolve_create_quality 的骨架（612e079 的 :3395-3461，另抄一份）：
+// 出口① ranges_ok==0 → 比例表；出口② 区间不命中 → 比例表；出口③ → 兜底改写。
+struct OracleDecision
+{
+    int           path   = 0;
+    int           pq     = 0;
+    int           picked = -1;
+    std::uint32_t tol_w  = 0;
+    std::uint32_t tol_h  = 0;
+};
+
+int oracle_perf_quality_for_create(int quality)
+{
+    if (quality == 4)   // NVSDK_NGX_PerfQuality_Value_UltraQuality
+        return 2;       // NVSDK_NGX_PerfQuality_Value_MaxQuality
+    return quality;
+}
+
+OracleDecision oracle_decide_create_quality(const RangeQuery *ranges, int count, int ranges_ok,
+                                            std::uint32_t render_w, std::uint32_t render_h,
+                                            std::uint32_t display_w)
+{
+    OracleDecision d;
+    if (ranges_ok == 0)
+    {
+        d.path = 0;     // ratio_query_unavailable
+        d.pq   = oracle_perf_quality_for_create(oracle_quality_from_ratio(render_w, display_w));
+        return d;
+    }
+    const QualityPick pick = pick_quality_from_ranges(ranges, count, render_w, render_h);
+    if (!pick.matched)
+    {
+        d.path = 1;     // ratio_no_interval
+        d.pq   = oracle_perf_quality_for_create(oracle_quality_from_ratio(render_w, display_w));
+        return d;
+    }
+    d.path   = 2;       // interval
+    d.picked = pick.index;
+    d.tol_w  = pick.tol_w;
+    d.tol_h  = pick.tol_h;
+    d.pq     = oracle_perf_quality_for_create(pick.index);
+    return d;
+}
+
+void test_decide_create_quality()
+{
+    // ---- 出口① 5 例（ranges_ok == 0，一律回退比例表）----
+    {
+        const QualityDecision d = decide_create_quality(nullptr, 0, 0, 1920, 1080, 2560);
+        CHECK(same_decision(d, QualityPath::ratio_query_unavailable, 2, -1, 0, 0));
+    }
+    {
+        const QualityDecision d = decide_create_quality(nullptr, 0, 0, 1280, 720, 3840);
+        CHECK(same_decision(d, QualityPath::ratio_query_unavailable, 3, -1, 0, 0));
+    }
+    {
+        const QualityDecision d = decide_create_quality(nullptr, 0, 0, 1920, 1080, 0);
+        CHECK(same_decision(d, QualityPath::ratio_query_unavailable, 5, -1, 0, 0));
+    }
+    {
+        const QualityDecision d = decide_create_quality(nullptr, 0, 0, 0, 1080, 1920);
+        CHECK(same_decision(d, QualityPath::ratio_query_unavailable, 0, -1, 0, 0));
+    }
+    {
+        RangeQuery t[6] {};
+        t[2] = make_range(1476, 830, 960, 540, 1920, 1080);
+        const QualityDecision d = decide_create_quality(t, 6, 0, 1920, 1080, 2880);
+        CHECK(same_decision(d, QualityPath::ratio_query_unavailable, 2, -1, 0, 0));
+    }
+
+    // ---- 出口② 5 例（六档都不包含，回退比例表）----
+    RangeQuery far[6] {};
+    for (int i = 0; i < 6; ++i)
+        far[i] = make_range(320, 180, 160, 90, 400, 225);
+    {
+        const QualityDecision d = decide_create_quality(far, 6, 6, 1920, 1080, 1920);
+        CHECK(same_decision(d, QualityPath::ratio_no_interval, 5, -1, 0, 0));
+    }
+    {
+        const QualityDecision d = decide_create_quality(far, 6, 6, 1920, 1080, 2560);
+        CHECK(same_decision(d, QualityPath::ratio_no_interval, 2, -1, 0, 0));
+    }
+    {
+        const QualityDecision d = decide_create_quality(far, 6, 6, 1920, 1080, 3200);
+        CHECK(same_decision(d, QualityPath::ratio_no_interval, 1, -1, 0, 0));
+    }
+    {
+        const QualityDecision d = decide_create_quality(far, 6, 6, 1920, 1080, 3840);
+        CHECK(same_decision(d, QualityPath::ratio_no_interval, 0, -1, 0, 0));
+    }
+    {
+        const QualityDecision d = decide_create_quality(far, 6, 6, 1920, 1080, 5760);
+        CHECK(same_decision(d, QualityPath::ratio_no_interval, 3, -1, 0, 0));
+    }
+
+    // ---- 出口③ 5 例（picked / pq / tol_w / tol_h / path）----
+    RangeQuery one[6] {};
+    one[2] = make_range(1600, 900, 960, 540, 1920, 1080);
+    {
+        const QualityDecision d = decide_create_quality(one, 6, 1, 1600, 900, 2560);
+        if (!(d.path == QualityPath::interval))
+            std::printf("FAIL decide path expected=%d actual=%d ranges_ok=1\n",
+                        static_cast<int>(QualityPath::interval), static_cast<int>(d.path));
+        CHECK(d.path == QualityPath::interval);
+        CHECK(d.pq == static_cast<int>(PerfQuality::MaxQuality));
+        CHECK(d.picked == static_cast<int>(PerfQuality::MaxQuality));
+        CHECK(d.tol_w == 30);   // 1920 / 64
+        CHECK(d.tol_h == 16);   // 1080 / 64
+    }
+
+    // ---- 改写四态 4 例 ----
+    {
+        RangeQuery t[6] {};
+        t[4] = make_range(1270, 714, 880, 500, 1600, 900);
+        const QualityDecision d = decide_create_quality(t, 6, 1, 1270, 714, 1280);
+        CHECK(d.picked == static_cast<int>(PerfQuality::UltraQuality) &&
+              d.pq == static_cast<int>(PerfQuality::MaxQuality));
+    }
+    {
+        RangeQuery t[6] {};
+        t[0] = make_range(1920, 1080, 960, 540, 2560, 1440);
+        const QualityDecision d = decide_create_quality(t, 6, 1, 1920, 1080, 1920);
+        CHECK(d.picked == static_cast<int>(PerfQuality::MaxPerformance) &&
+              d.pq == static_cast<int>(PerfQuality::MaxPerformance));
+    }
+    {
+        RangeQuery t[6] {};
+        t[2] = make_range(1600, 900, 960, 540, 1920, 1080);
+        const QualityDecision d = decide_create_quality(t, 6, 1, 1600, 900, 1920);
+        CHECK(d.picked == static_cast<int>(PerfQuality::MaxQuality) &&
+              d.pq == static_cast<int>(PerfQuality::MaxQuality));
+    }
+    {
+        RangeQuery t[6] {};
+        t[5] = make_range(1280, 720, 1280, 720, 1280, 720);
+        const QualityDecision d = decide_create_quality(t, 6, 1, 1280, 720, 1280);
+        CHECK(d.picked == static_cast<int>(PerfQuality::Dlaa) &&
+              d.pq == static_cast<int>(PerfQuality::Dlaa));
+    }
+
+    // ---- 容差边界 2 例（max + max/64 与 +1）----
+    // max_w=1280 ⇒ tol_w=20；max_h=720 ⇒ tol_h=11。
+    // rewrite 断言与上一条同处（不新增调用点）：边界内侧被改写 ⇒ max_quality；
+    //   外侧 pick 不命中 ⇒ 走出口②，rewrite 必须是默认的 none（改写只发生在出口③）。
+    RangeQuery tolerance[6] {};
+    tolerance[4] = make_range(1280, 720, 640, 360, 1280, 720);
+    {
+        const QualityDecision d = decide_create_quality(tolerance, 6, 1, 1300, 731, 1280);
+        CHECK(d.path == QualityPath::interval && d.picked == static_cast<int>(PerfQuality::UltraQuality) &&
+              d.pq == static_cast<int>(PerfQuality::MaxQuality) &&
+              std::strcmp(d.rewrite, "max_quality") == 0);
+    }
+    {
+        const QualityDecision d = decide_create_quality(tolerance, 6, 1, 1301, 731, 1280);
+        CHECK(d.path == QualityPath::ratio_no_interval && std::strcmp(d.rewrite, "none") == 0);
+    }
+
+    // ---- 声明差异 6 例：兜底改写被目标档自己的区间正向否证时放弃（六行语义见下）----
+    // 这是本文件唯一允许的声明差异域：picked 为 UltraQuality 时，兜底改写会被目标档
+    //   ranges[MaxQuality] 自己的区间「正向否证」而放弃 —— index 保留 4，rewrite 记下放弃原因。
+    const int kUltra = static_cast<int>(PerfQuality::UltraQuality);
+    const int kMaxQ  = static_cast<int>(PerfQuality::MaxQuality);
+    {
+        // 例 1：picked 不是 UltraQuality ⇒ 兜底改写不动它；目标档 ok 且不包含也不影响结论。
+        RangeQuery t[6] {};
+        t[2] = make_range(1920, 1080, 960, 540, 1920, 1080);   // 上界含容差 = 1950x1096
+        const int picked = static_cast<int>(PerfQuality::MaxPerformance);
+        const QualityRewrite res = rewrite_interval_pick(picked, t, 6, 2560, 1440);
+        CHECK(same_rewrite("1", res, picked, "none", picked, 1920, 2560, 1440));
+    }
+    {
+        // 例 2：picked == UltraQuality 但目标档 ok=false ⇒「不知道」不等于「不包含」⇒ 维持改写。
+        RangeQuery t[6] {};
+        const QualityRewrite res = rewrite_interval_pick(kUltra, t, 6, 1600, 900);
+        CHECK(same_rewrite("2", res, kMaxQ, "max_quality", kUltra, 0, 1600, 900));
+    }
+    {
+        // 例 3：目标档 ok=true 但区间不包含（2560x1440 超出 1950x1096）⇒ 放弃改写，index 保留 4。
+        RangeQuery t[6] {};
+        t[2] = make_range(1920, 1080, 960, 540, 1920, 1080);
+        const QualityRewrite res = rewrite_interval_pick(kUltra, t, 6, 2560, 1440);
+        CHECK(same_rewrite("3", res, kUltra, "skipped_target_out_of_range", kUltra, 1920, 2560, 1440));
+    }
+    {
+        // 例 4：目标档确实覆盖该分辨率 ⇒ 照旧改写（P1-2 不是「一律不改写」）。
+        RangeQuery t[6] {};
+        t[2] = make_range(1920, 1080, 960, 540, 1920, 1080);
+        const QualityRewrite res = rewrite_interval_pick(kUltra, t, 6, 1920, 1080);
+        CHECK(same_rewrite("4", res, kMaxQ, "max_quality", kUltra, 1920, 1920, 1080));
+    }
+    {
+        // 例 5：容差边界内侧（render_w == max_w + max_w/64 == 1300）⇒ 仍包含 ⇒ 照旧改写。
+        RangeQuery t[6] {};
+        t[2] = make_range(1280, 720, 640, 360, 1280, 720);      // tol_w=20, tol_h=11
+        const QualityRewrite res = rewrite_interval_pick(kUltra, t, 6, 1300, 720);
+        CHECK(same_rewrite("5", res, kMaxQ, "max_quality", kUltra, 1280, 1300, 720));
+    }
+    {
+        // 例 6：容差边界外侧（+1 像素）⇒ 不包含 ⇒ 放弃改写。行为恰好在一个像素处翻转。
+        RangeQuery t[6] {};
+        t[2] = make_range(1280, 720, 640, 360, 1280, 720);
+        const QualityRewrite res = rewrite_interval_pick(kUltra, t, 6, 1301, 720);
+        CHECK(same_rewrite("6", res, kUltra, "skipped_target_out_of_range", kUltra, 1280, 1301, 720));
+    }
+
+    // ---- 手写骨架场景 31 例（每个场景 1 条，比六元组）----
+    RangeQuery a0[6] {};
+    a0[0] = make_range(1920, 1080, 960, 540, 2560, 1440);
+    RangeQuery a1[6] {};
+    a1[1] = make_range(1706, 960, 960, 540, 2560, 1440);
+    RangeQuery a2[6] {};
+    a2[2] = make_range(1476, 830, 960, 540, 2560, 1440);
+    RangeQuery a3[6] {};
+    a3[3] = make_range(2560, 1440, 1280, 720, 3840, 2160);
+    RangeQuery a4[6] {};
+    a4[4] = make_range(1270, 714, 880, 500, 1600, 900);
+    RangeQuery a5[6] {};
+    a5[5] = make_range(1280, 720, 1280, 720, 1280, 720);
+    RangeQuery same_all[6] {};
+    for (int i = 0; i < 6; ++i)
+        same_all[i] = make_range(1280, 720, 640, 360, 1920, 1080);
+    RangeQuery over2[6] {};
+    over2[0] = make_range(1920, 1080, 960, 540, 2560, 1440);
+    over2[2] = make_range(1600, 900, 960, 540, 2560, 1440);
+    RangeQuery over0[6] {};
+    over0[0] = make_range(1600, 900, 960, 540, 2560, 1440);
+    over0[2] = make_range(1920, 1080, 960, 540, 2560, 1440);
+    RangeQuery tie02[6] {};
+    tie02[0] = make_range(1600, 900, 960, 540, 2560, 1440);
+    tie02[2] = make_range(1600, 900, 960, 540, 2560, 1440);
+    RangeQuery degenerate[6] {};
+    degenerate[2] = make_range(1600, 900, 1900, 1100, 1800, 1000);
+    RangeQuery zero_min[6] {};
+    zero_min[0] = make_range(1600, 900, 0, 540, 1920, 1080);
+    RangeQuery wide[6] {};
+    for (int i = 0; i < 6; ++i)
+        wide[i] = make_range(1280 + 100 * static_cast<std::uint32_t>(i), 720, 640, 360, 4000, 3000);
+
+    RangeQuery ultra_over[6] {};
+    ultra_over[2] = make_range(1476, 830, 960, 540, 1920, 1080);
+    ultra_over[4] = make_range(2560, 1440, 1700, 960, 3840, 2160);
+    // 场景 1~6：单档命中（逐档）
+    // 场景 1：a0 只设 [0]，1920x1080 命中 q0 ⇒ 出口③；picked=0（非 UltraQuality）⇒ rewrite=none。
+    CHECK(same_decision(decide_create_quality(a0, 6, 1, 1920, 1080, 1920),
+                        QualityPath::interval, 0, 0, 40, 22, "none"));
+    // 场景 2：a1 只设 [1]，1700x1000 命中 q1 ⇒ 出口③；picked=1 ⇒ rewrite=none。
+    CHECK(same_decision(decide_create_quality(a1, 6, 1, 1700, 1000, 1920),
+                        QualityPath::interval, 1, 1, 40, 22, "none"));
+    // 场景 3：a2 只设 [2]，1476x830 命中 q2 ⇒ 出口③；picked=2 ⇒ rewrite=none。
+    CHECK(same_decision(decide_create_quality(a2, 6, 1, 1476, 830, 1920),
+                        QualityPath::interval, 2, 2, 40, 22, "none"));
+    // 场景 4：a3 只设 [3]，2560x1440 命中 q3 ⇒ 出口③；picked=3 ⇒ rewrite=none。
+    CHECK(same_decision(decide_create_quality(a3, 6, 1, 2560, 1440, 3840),
+                        QualityPath::interval, 3, 3, 60, 33, "none"));
+    // 场景 5：a4 只设 [4]，1270x714 命中 q4 ⇒ 出口③；picked=4 且 ranges[2].ok=false（不知道不猜）
+    //   ⇒ 维持兜底改写，rewrite=max_quality。
+    CHECK(same_decision(decide_create_quality(a4, 6, 1, 1270, 714, 1280),
+                        QualityPath::interval, 2, 4, 25, 14, "max_quality"));
+    // 场景 6：a5 只设 [5]，1280x720 命中 q5 ⇒ 出口③；picked=5 ⇒ rewrite=none。
+    CHECK(same_decision(decide_create_quality(a5, 6, 1, 1280, 720, 1280),
+                        QualityPath::interval, 5, 5, 20, 11, "none"));
+
+    // 场景 7~10：出口①的四种输入
+    // 场景 7：ranges_ok=0 ⇒ 出口①，只回退比例表 ⇒ rewrite 取结构体默认值 none。
+    CHECK(same_decision(decide_create_quality(nullptr, 0, 0, 1280, 720, 3840),
+                        QualityPath::ratio_query_unavailable, 3, -1, 0, 0, "none"));
+    // 场景 8：ranges_ok=0 ⇒ 出口①；display_w=0 ⇒ ratio 0 落 Dlaa(5) ⇒ rewrite=默认 none。
+    CHECK(same_decision(decide_create_quality(nullptr, 0, 0, 1920, 1080, 0),
+                        QualityPath::ratio_query_unavailable, 5, -1, 0, 0, "none"));
+    // 场景 9：ranges_ok=0 ⇒ 出口①；render_w=0 走防御分支 ⇒ MaxPerf(0) ⇒ rewrite=默认 none。
+    CHECK(same_decision(decide_create_quality(nullptr, 0, 0, 0, 1080, 1920),
+                        QualityPath::ratio_query_unavailable, 0, -1, 0, 0, "none"));
+    // 场景 10：ranges_ok=0 ⇒ 出口①（区间表非空也不查）⇒ rewrite=默认 none。
+    CHECK(same_decision(decide_create_quality(a4, 6, 0, 1280, 720, 1920),
+                        QualityPath::ratio_query_unavailable, 2, -1, 0, 0, "none"));
+
+    // 场景 11~15：出口②的五种 display 倍率
+    // 场景 11：far 六档只覆盖 320x180，1920x1080 不命中 ⇒ 出口②；ratio 1.0 落 Dlaa ⇒ rewrite=默认 none。
+    CHECK(same_decision(decide_create_quality(far, 6, 6, 1920, 1080, 1920),
+                        QualityPath::ratio_no_interval, 5, -1, 0, 0, "none"));
+    // 场景 12：far 同样不命中 ⇒ 出口②；display_w=2560 ⇒ ratio 1.33 落 MaxQuality ⇒ rewrite=默认 none。
+    CHECK(same_decision(decide_create_quality(far, 6, 6, 1920, 1080, 2560),
+                        QualityPath::ratio_no_interval, 2, -1, 0, 0, "none"));
+    // 场景 13：far 同样不命中 ⇒ 出口②；display_w=3200 ⇒ ratio 1.67 落 Balanced ⇒ rewrite=默认 none。
+    CHECK(same_decision(decide_create_quality(far, 6, 6, 1920, 1080, 3200),
+                        QualityPath::ratio_no_interval, 1, -1, 0, 0, "none"));
+    // 场景 14：far 同样不命中 ⇒ 出口②；display_w=3840 ⇒ ratio 2.0 落 MaxPerf ⇒ rewrite=默认 none。
+    CHECK(same_decision(decide_create_quality(far, 6, 6, 1920, 1080, 3840),
+                        QualityPath::ratio_no_interval, 0, -1, 0, 0, "none"));
+    // 场景 15：far 同样不命中 ⇒ 出口②；display_w=5760 ⇒ ratio 3.0 落 UltraPerformance ⇒ rewrite=默认 none。
+    CHECK(same_decision(decide_create_quality(far, 6, 6, 1920, 1080, 5760),
+                        QualityPath::ratio_no_interval, 3, -1, 0, 0, "none"));
+
+    // 场景 16~18：重叠区间的距离优先（q2 更近 / q0 更近 / 完全平局取 q2）
+    // 场景 16：over2 的 q0/q2 都包含，q2 更近 ⇒ 出口③；picked=2 ⇒ rewrite=none。
+    CHECK(same_decision(decide_create_quality(over2, 6, 2, 1600, 900, 1920),
+                        QualityPath::interval, 2, 2, 40, 22, "none"));
+    // 场景 17：over0 的 q0 更近 ⇒ 出口③；picked=0 ⇒ rewrite=none。
+    CHECK(same_decision(decide_create_quality(over0, 6, 2, 1600, 900, 1920),
+                        QualityPath::interval, 0, 0, 40, 22, "none"));
+    // 场景 18：tie02 两档完全平局，按优先序取 q2 ⇒ 出口③；picked=2 ⇒ rewrite=none。
+    CHECK(same_decision(decide_create_quality(tie02, 6, 2, 1600, 900, 1920),
+                        QualityPath::interval, 2, 2, 40, 22, "none"));
+
+    // 场景 19~22：退化区间 / 零尺寸输入
+    // 场景 19：degenerate 的 min>max（区间不可用）⇒ 不包含 ⇒ 出口② ⇒ rewrite=默认 none。
+    CHECK(same_decision(decide_create_quality(degenerate, 6, 1, 1600, 900, 1920),
+                        QualityPath::ratio_no_interval, 2, -1, 0, 0, "none"));
+    // 场景 20：zero_min 的 min_w=0（区间不可用）⇒ 不包含 ⇒ 出口② ⇒ rewrite=默认 none。
+    CHECK(same_decision(decide_create_quality(zero_min, 6, 1, 1600, 900, 2560),
+                        QualityPath::ratio_no_interval, 1, -1, 0, 0, "none"));
+    // 场景 21：render_w=0 ⇒ 区间不包含 ⇒ 出口②（ratio 0 落 MaxPerf）⇒ rewrite=默认 none。
+    CHECK(same_decision(decide_create_quality(far, 6, 6, 0, 1080, 1920),
+                        QualityPath::ratio_no_interval, 0, -1, 0, 0, "none"));
+    // 场景 22：render_h=0 ⇒ 区间不包含 ⇒ 出口②（ratio 1.0 落 Dlaa）⇒ rewrite=默认 none。
+    CHECK(same_decision(decide_create_quality(wide, 6, 6, 1920, 0, 1920),
+                        QualityPath::ratio_no_interval, 5, -1, 0, 0, "none"));
+
+    // 场景 23~26：count 截断 / count=0 / 指针为空
+    // 场景 23：count=5 ⇒ 只查 [0..4]，q0 命中 ⇒ 出口③；picked=0 ⇒ rewrite=none。
+    CHECK(same_decision(decide_create_quality(a0, 5, 1, 1920, 1080, 1920),
+                        QualityPath::interval, 0, 0, 40, 22, "none"));
+    // 场景 24：count=0 ⇒ 一档都不查 ⇒ 出口② ⇒ rewrite=默认 none。
+    CHECK(same_decision(decide_create_quality(a0, 0, 1, 1920, 1080, 1920),
+                        QualityPath::ratio_no_interval, 5, -1, 0, 0, "none"));
+    // 场景 25：a5 只设 [5]，count=5 把它截掉 ⇒ 出口② ⇒ rewrite=默认 none。
+    CHECK(same_decision(decide_create_quality(a5, 5, 1, 1280, 720, 1280),
+                        QualityPath::ratio_no_interval, 5, -1, 0, 0, "none"));
+    // 场景 26：ranges=nullptr 但 ranges_ok=1 ⇒ 出口②（查询无结果）⇒ rewrite=默认 none。
+    CHECK(same_decision(decide_create_quality(nullptr, 6, 1, 1920, 1080, 1920),
+                        QualityPath::ratio_no_interval, 5, -1, 0, 0, "none"));
+
+    // 场景 27~30：全同区间平局 / 近邻选择 / 极宽区间 / display_w==0
+    // 场景 27：same_all 六档全同 ⇒ 平局取 q2 ⇒ 出口③；picked=2 ⇒ rewrite=none。
+    CHECK(same_decision(decide_create_quality(same_all, 6, 6, 1280, 720, 1280),
+                        QualityPath::interval, 2, 2, 30, 16, "none"));
+    // 场景 28：wide 六档全包含 1500x900，q2 最近 ⇒ 出口③；picked=2 ⇒ rewrite=none。
+    CHECK(same_decision(decide_create_quality(wide, 6, 6, 1500, 900, 1920),
+                        QualityPath::interval, 2, 2, 62, 46, "none"));
+    // 场景 29：wide 六档全包含 1700x900，q4 最近 ⇒ 出口③；picked=4 且 ranges[2].ok 且其区间包含
+    //   1700x900 ⇒ 照旧改写，rewrite=max_quality。
+    CHECK(same_decision(decide_create_quality(wide, 6, 6, 1700, 900, 1920),
+                        QualityPath::interval, 2, 4, 62, 46, "max_quality"));
+    // 场景 30：display_w=0 ⇒ 出口②（ratio 0 落 Dlaa）⇒ rewrite=默认 none。
+    CHECK(same_decision(decide_create_quality(far, 6, 6, 1920, 1080, 0),
+                        QualityPath::ratio_no_interval, 5, -1, 0, 0, "none"));
+    // 场景 31：ultra_over —— picked=4 且 ranges[2].ok 为真、但那个区间**不包含** 2560x1440
+    //   ⇒ 兜底改写被正向否证 ⇒ 放弃改写（pq 保留 4，rewrite 记原因）。前 30 例只覆盖了"照旧改写"。
+    CHECK(same_decision(decide_create_quality(ultra_over, 6, 2, 2560, 1440, 3840),
+                        QualityPath::interval, 4, 4, 60, 33, "skipped_target_out_of_range"));
+
+    // ---- 5.12 万例差分（5 张区间表 × 640 render_w × 4 render_h × 4 display_w），累计 1 条 ----
+    RangeQuery diff_empty[6] {};
+    RangeQuery diff_real[6] {};
+    diff_real[0] = make_range(1920, 1080, 1280, 720, 2560, 1440);
+    diff_real[1] = make_range(1662, 935, 1120, 630, 2200, 1240);
+    diff_real[2] = make_range(1476, 830, 1000, 560, 1920, 1080);
+    diff_real[3] = make_range(2560, 1440, 1700, 960, 3840, 2160);
+    diff_real[4] = make_range(1270, 714, 880, 500, 1600, 900);
+    diff_real[5] = make_range(1280, 720, 1280, 720, 1280, 720);
+    RangeQuery diff_same[6] {};
+    for (int i = 0; i < 6; ++i)
+        diff_same[i] = make_range(1280, 720, 640, 360, 1920, 1080);
+    RangeQuery diff_bands[6] {};
+    diff_bands[0] = make_range(700, 400, 320, 180, 800, 450);
+    diff_bands[1] = make_range(900, 500, 800, 450, 1000, 560);
+    diff_bands[2] = make_range(1100, 620, 1000, 560, 1200, 680);
+    diff_bands[3] = make_range(1300, 730, 1200, 680, 1400, 790);
+    diff_bands[4] = make_range(1500, 840, 1400, 790, 1600, 900);
+    diff_bands[5] = make_range(1700, 960, 1600, 900, 1800, 1010);
+    RangeQuery diff_mixed[6] {};
+    diff_mixed[2] = make_range(1476, 830, 960, 540, 1920, 1080);
+    diff_mixed[4] = make_range(1270, 714, 880, 500, 1600, 900);
+    const RangeQuery *tables[5] = { diff_empty, diff_real, diff_same, diff_bands, diff_mixed };
+    int diff_mismatches = 0;
+    int diff_printed = 0;
+    int diff_declared = 0;   // P1-2 声明差异域的命中数（证据：白名单不是空集）
+    for (int ti = 0; ti < 5; ++ti)
+    {
+        int ranges_ok = 0;
+        for (int i = 0; i < 6; ++i)
+            ranges_ok += tables[ti][i].ok ? 1 : 0;
+        for (std::uint32_t rw = 4; rw <= 2560; rw += 4)
+        {
+            for (std::uint32_t rh : { 720u, 1080u, 1440u, 2160u })
+            {
+                for (std::uint32_t dw : { 1280u, 1920u, 2560u, 3840u })
+                {
+                    const OracleDecision want =
+                        oracle_decide_create_quality(tables[ti], 6, ranges_ok, rw, rh, dw);
+                    const QualityDecision got = decide_create_quality(tables[ti], 6, ranges_ok, rw, rh, dw);
+                    // 唯一允许的声明差异域：出口③ 命中 UltraQuality 且目标档 MaxQuality 自己的区间
+                    //   不包含当前 render 尺寸 ⇒ 放弃改写（pq 保留 4），而基线 oracle 无条件改写成 2。
+                    //   除此之外必须逐例相同 —— 这一条就是本函数「只放宽区间证据」的边界。
+                    bool p1_2 = false;
+                    if (want.pq != got.pq)
+                        p1_2 = want.pq == kMaxQ && got.pq == kUltra && got.picked == kUltra &&
+                               want.picked == kUltra && tables[ti][2].ok &&
+                               !render_range_contains(tables[ti][2].range, rw, rh) &&
+                               std::strcmp(got.rewrite, "skipped_target_out_of_range") == 0;
+                    if (p1_2)
+                        ++diff_declared;
+                    const bool same = want.path == static_cast<int>(got.path) &&
+                                      want.picked == got.picked && want.tol_w == got.tol_w &&
+                                      want.tol_h == got.tol_h && (want.pq == got.pq || p1_2);
+                    if (same)
+                        continue;
+                    ++diff_mismatches;
+                    if (diff_printed < 5)
+                    {
+                        std::printf("FAIL decide input=(%u,%u,%u) table=%d expected=(path=%d,pq=%d,picked=%d,tol=%u,%u) "
+                                    "actual=(path=%d,pq=%d,picked=%d,tol=%u,%u)\n",
+                                    rw, rh, dw, ti, want.path, want.pq, want.picked, want.tol_w,
+                                    want.tol_h, static_cast<int>(got.path), got.pq, got.picked,
+                                    got.tol_w, got.tol_h);
+                        ++diff_printed;
+                    }
+                }
+            }
+        }
+    }
+    std::printf("declared-difference P1-2 cases = %d\n", diff_declared);
+    if (diff_mismatches != 0)
+        std::printf("FAIL decide_create_quality 差分不一致 %d 例（扫描 5×640×4×4）\n", diff_mismatches);
+    CHECK(diff_mismatches == 0);
+}
+
 } // namespace
 
 int main()
@@ -928,6 +1549,9 @@ int main()
     test_jitter_valid_bit();
     test_quality_from_ranges();
     test_same_feature_input_key();
+    test_quality_from_ratio();
+    test_perf_quality_for_create();
+    test_decide_create_quality();
 
     std::printf("=== %d checks, %d failures ===\n", g_checks, g_failures);
     if (g_failures == 0)
