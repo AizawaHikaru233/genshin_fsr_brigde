@@ -580,6 +580,8 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 
 **验证（E1）**：六道门全绿（形状守卫 19/0、形状守卫自证 0 失败、账本 203 例 0 失败、决策自证 120/0、参数映射 3771/0、ctest 8/8）；中间负例：删后 `g_hdr` 回写探针归零，账本 A-1#3 条目 expected=2 actual=0 变红，其余 49 条绿且顺序未倒退。
 
+**验证（E2，实机，2026-12-06）**：以 `NgxHdr=0`（强制 SDR）启动实机，桥加载成功（`Dx11FsrBridge active`、`hooked D3D11CreateDevice`、交换链 3840x2160），NGX 后端初始化与特征创建全部成功。关键判定行 `ngx_core hdr_flag=0 src=ngx_hdr(0) ffx12_hdr=0 src_kind=forced-off color_fmt=0` 与 `ngx_hdr_decision is_hdr=0 src=forced-off mode=0 sw_fmt=24 color_fmt=23 depth_inv=1 flags=0xA`：`hdr_flag` / `src` / `ffx12_hdr` 三者同源且一致（`flags` 无 IsHDR 位），`ngx_core create_feature ok=1 preset=0 rc=0x1`。与改动前同配置那次运行逐行比对，上述 NGX 判定行**除时间戳外逐字节相同**；两版日志归一化后的消息形状集合差异仅 4 条（均为 `fsr2_on_demand_lowres` 的纹理尺寸变体与 `ffx12_single_instance_passthrough` 分支），**无新增 error / warn / crash 形状**。连续运行 90 s 以上无 `crash` / `device_removed` / `DXGI_ERROR` 标记，画面正常。
+
 ### 参数袋读侧的「回读覆盖」由形状守卫覆盖（原 §39 第二件，2026-12-05）
 
 **解决提交**：《test(ngx): create_feature 写入点增加回读覆盖判据》（`git log --oneline --grep="create_feature 写入点增加回读覆盖判据"` 可定位）
