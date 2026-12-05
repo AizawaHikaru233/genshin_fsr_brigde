@@ -590,7 +590,7 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 
 ### 零拷贝三条 D3D 副作用入账（原 §40，2026-12-05）
 
-**解决提交**：《fix(ngx): 零拷贝三条 D3D 副作用入账》（`git log --oneline --grep=零拷贝三条 D3D 副作用入账` 可定位）
+**解决提交**：《fix(ngx): 零拷贝三条 D3D 副作用入账》（`git log --oneline --grep="零拷贝三条 D3D 副作用入账"` 可定位；含空格，引号不能省）
 
 **结论**：
 - `kSideEffects` 44 → **48** 条：颜色方向的「守卫 + `CopyResource`」、输出方向的「守卫 + `save_and_unbind`」、
@@ -602,9 +602,10 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 计划审核实测发现输出方向的整纹理回写（`if (!inst.zc_out_ok)` 守卫 + `CopyResource`）同样未入账 ——
 补完前两处后把该守卫取反 / 恒真化，46 条账本仍全绿 ⇒ 一并入账。
 
-**已知边界**：
+**已知边界**（都是实测出来的，不是推测）：
 - `count=1` 是「恰好等于」，将来别处出现同样两行文本会误红；
-- `#if` 诊断分支的同类调用（`dispatch_step_inputs` 的 `:6369-6384`）仍未入账，本次只钉 release 分支。
+- **第三处（输出方向回写）的守卫与语句分两条钉**（因为两者之间隔着 5 行，含 `#if` 诊断块与计时行；拼整块会把诊断宏一起钉死）：把 `ctx->CopyResource(in.output_target, inst.output.Get());` 整行**挪到守卫块之外**（行数不变）**所有判据仍绿**。前两处不受影响（语句是守卫的下一行，两行整块，挪走即整块消失）。这属于第 26 节已登记的「非首次出现的语句搬移不覆盖」同一类限制 —— 账本按子串匹配，钉不住「归属关系」；要堵只能加按括号深度的结构判据（属第 26 节的方法学缺口，不在本条范围）。守卫的**取反 / 恒真化**与语句的**实参互换**都已被 A-6-M9 / M10 抓住。
+- `#if` 诊断分支的同类调用（`dispatch_step_inputs` 的 `:6369-6384`，基线 `b4072fa`）仍未入账，本次只钉 release 分支。
 
 ### 发布构建 Present 钩子策略定案与 `TransparentJitterHook` 帧号回退修复（原 §9，2026-12-04）
 
