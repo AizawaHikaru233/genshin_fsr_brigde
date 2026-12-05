@@ -2777,6 +2777,30 @@ bool run_decision_selftest(const std::string &dir)
         }
     }
 
+    // A-6-M13（2026-12-05）：把 `++inst.eval_fail_streak;` **移出**它嵌套的那个
+    //   `if (!device_removed && !zc_frame)` —— 行数不变，只把行首缩进 12 空格改 8 空格。
+    //   移出去之后设备丢失帧与零拷贝帧的 eval 失败也会累加 streak，§3.9.7「3 次后回落原生
+    //   上采样」的判据口径就被污染（那两类失败明确**不累加** streak）。
+    {
+        std::vector<std::string> fails;
+        std::string err;
+        const bool only_one = run_ledger_mutation(
+            dir,
+            "            ++inst.eval_fail_streak;",
+            "        ++inst.eval_fail_streak;", fails, err);
+        if (!err.empty())
+            std::printf("  [A-6-M13] 变异载入失败：%s\n", err.c_str());
+        std::printf("  [A-6-M13] 账本失败=%zu（期望恰好 1 条）\n", fails.size());
+        expect_red(fails, "cand=A-6", "expected=1 actual=0",
+                   "++inst.eval_fail_streak;",
+                   "A-6-M13 失败 streak 自增移出嵌套 if");
+        if (!only_one && !fails.empty())
+        {
+            ++failures;
+            std::printf("  FAIL [A-6-M13] 只红这一条：实测 %zu 条\n", fails.size());
+        }
+    }
+
     std::printf("=== selfcheck: %d checks, %d failures ===\n", checks, failures);
     if (failures == 0)
         std::printf("ALL PASS\n");
@@ -3177,6 +3201,12 @@ const std::vector<SideEffectEntry> kSideEffects = {
     //   ⇒ 挪到块外（4 空格）即视同该文本不存在 ⇒ 红。自证变异 A-6-M12。
     {"A-6", "dispatch_step_eval @ ca9f103:6588 守卫块内（eval 失败计数自增；钉 8 空格缩进）",
      "        ++inst.eval_fail_total;", 1, "E-2"},
+    // 2026-12-05：`++inst.eval_fail_streak;` 原先未入账 —— 把它挪出那个嵌套 if（行数不变）账本全绿。
+    //   子串以 12 空格开头 ⇒ 强制行首锚定 ⇒ 挪到 if 外（8 空格）即视同该文本不存在 ⇒ 红。
+    //   它嵌套在 `if (!device_removed && !zc_frame)` 里：挪出去之后设备丢失与零拷贝帧的失败也会
+    //   累加 streak，§3.9.7「3 次后回落原生上采样」的判据口径就被污染。自证变异 A-6-M13。
+    {"A-6", "dispatch_step_eval @ ca9f103:6607（eval 失败 streak 自增；钉 12 空格缩进）",
+     "            ++inst.eval_fail_streak;", 1, "E-2"},
     // 2026-12-05 计划审核实测发现：原 §40 只列了前两处，这一处同样整个副作用未入账 ——
     //   补完前两条后（那时账本 46 条）把下述守卫取反 / 恒真化，账本仍全绿。守卫与语句分两条钉：
     //   它们之间隔着 5 行（含 `#if` 诊断块与计时行），拼成一个整块会把诊断宏一起钉住。
