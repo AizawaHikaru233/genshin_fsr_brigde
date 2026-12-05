@@ -456,11 +456,11 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 - `Dx11FsrBridge/NgxBackend.cpp` 的 `apply_render_preset` 里 **6 处** Set 改成了 `set_typed<ngxguard::kParamPreset...>(...)`（`kParamPresetDLAA` / `kParamPresetQuality` / `kParamPresetBalanced` / `kParamPresetPerformance` / `kParamPresetUltraPerformance` / `kParamPresetUltraQuality`）；同文件的 `create_feature` 与 `dispatch` 的**非 tex 20 处已全部迁移**到 `set_typed`（2026-12-03，见本节后续条目）；**tex 9 处**（`create_feature` 4 处 + `dispatch` 5 处，后者含 reactive mask）已于 2026-12-05 迁到同文件的模板外壳 `set_tex<表项>` —— 形参仍是 `ID3D11Texture2D *`（比 `set_typed<tex>` 的 `ID3D11Resource *` 更严格，迁过去不放宽），参数名与 kind 只来自表项，外壳以 `static_assert(Spec.kind == ParamKind::tex, ...)` 钉住 tex 侧 kind。
 - 28 条表项的名字**全部**由表项取名：**23 个名字**（含 6 个 preset）的写入点走 `set_typed<表项>`，**5 个 tex 名字**（合计 9 个写入点）走同文件的 `set_tex<表项>`；调用点上已无 `NVSDK_NGX_Parameter_*` 宏**字面**写点（`query_dlss_optimal_range` 的 4 处与 tex 9 处均已于 2026-12-05 迁完）。「表项集合与调用点集合双向相等」由形状守卫的 **T-15**（`Dx11FsrBridge/NgxShapeGuardTest.cpp` 的 `check_t15`）维护：它把两侧各解析成一个 `名字|kind` 集合（`table_pairs` / `code_pairs`），两个方向各判一次「表里有、代码里没有」与「代码里有、表里没有」，并以 `code_matches` 为 0 做 fail-closed。这是**文本判据，不是编译期保证**。
 - 编译期守「任意 `set_typed<Spec>` 调用点：模板实参的 kind 与值类型一致」与「表项 kind ≠ `unknown`」；同 kind 互换（例如两个 i32 预设名写反）编译期与 T-15 的集合相等都看不出来 —— T-15 另有一条语义通道（typed 调用行下一条非空行若是 `NGX_VT_GUARD_LOG(<宏>, ...)`，该宏必须等于表项宏），它只在该日志行原地不动时把互换变红；调用行与日志行整体互换仍绿。tex 侧同形：`set_tex<表项>` 也纳入这条语义通道，并有 `tex_logs==9` 的覆盖闸门（9 条日志整批消失会红）。
-- 「生成（`Dx11FsrBridge/NgxParamMap.h` 的 `CreateFeatureInputKey` 字段与 `same_feature_input_key` 比较链）」「取值（`Dx11FsrBridge/NgxBackend.cpp` 的 `make_feature_input_key_from` 逐字段填值）」「回读校验（同文件 `diag_check_create_params` 的 5 个 Get：`Width` / `Height` / `OutWidth` / `OutHeight` 经 `get_typed` 转发到 `get_u32`，`PerfQualityValue` 经 `get_typed` 转发到 `get_i32`）」三处仍是各自维护的名字清单、彼此没有统一：生成 / 取值两处与 28 条表项没有编译期或文本联系，回读校验的 5 处已改走 `get_typed`（见下）；~~读取侧没有任何 typed 包装~~ **已订正（2026-12-03）**：`get_typed<Spec>` + `Getter<K>` 已落地，`diag_check_create_params` 的 5 处回读已迁移；`Dx11FsrBridge/NgxBackend.cpp` 里**真实调用 7 处**（`diag_check_create_params` 5 处 + `query_dlss_optimal_range` 2 处）；其余出现是 `NgxParamGuard.h` 的定义与模板、测试与本文档里的提及 —— 这里**不写全仓行数/次数**：它每改一次文档就会变，历史上已因此过期两次。
+- 「生成（`Dx11FsrBridge/NgxParamMap.h` 的 `CreateFeatureInputKey` 字段与 `same_feature_input_key` 比较链）」「取值（`Dx11FsrBridge/NgxBackend.cpp` 的 `make_feature_input_key_from` 逐字段填值）」「回读校验（同文件 `diag_check_create_params` 的 5 个 Get：`Width` / `Height` / `OutWidth` / `OutHeight` 经 `get_typed` 转发到 `get_u32`，`PerfQualityValue` 经 `get_typed` 转发到 `get_i32`）」三处仍是各自维护的名字清单、彼此没有统一（字段集合本身的一致性已由形状守卫的 T-6 互校，但清单仍是几份手抄）：生成 / 取值两处与 28 条表项没有编译期或文本联系，回读校验的 5 处已改走 `get_typed`（见下）；~~读取侧没有任何 typed 包装~~ **已订正（2026-12-03）**：`get_typed<Spec>` + `Getter<K>` 已落地，`diag_check_create_params` 的 5 处回读已迁移；`Dx11FsrBridge/NgxBackend.cpp` 里**真实调用 7 处**（`diag_check_create_params` 5 处 + `query_dlss_optimal_range` 2 处）；其余出现是 `NgxParamGuard.h` 的定义与模板、测试与本文档里的提及 —— 这里**不写全仓行数/次数**：它每改一次文档就会变，历史上已因此过期两次。
 
 **影响**
 
-- 新增或改名一个 NGX 参数仍需改 4 处（生成 / 取值 / Set / 回读校验），漏一处编译器发现不了：写错 kind 在**任意** `set_typed` 调用点都被 `static_assert` 拦住；生成侧清单仍无编译期保护；**其余读取点（`query_dlss_optimal_range` 的 2 处表内名已迁，剩 6 处非表名）仍未迁移**，故「4 处同步」这件事本身没有消除。
+- 新增或改名一个 NGX 参数仍需改 4 处（生成 / 取值 / Set / 回读校验），漏一处编译器发现不了：写错 kind 在**任意** `set_typed` 调用点都被 `static_assert` 拦住；生成侧清单仍无编译期保护（填值链路已由 T-6 的 F4 覆盖，2026-12-05）；**其余读取点（`query_dlss_optimal_range` 的 2 处表内名已迁，剩 6 处非表名）仍未迁移**，故「4 处同步」这件事本身没有消除。
 - **（历史记录，2026-11-24 那批的状态；后续批次已改动 `dispatch` / `create_feature` 的调用点，见上）** 这次改动没有动 `dispatch` / `create_feature` 的任何调用点，也没有做任何帧时间测量；「多一层常量函数指针转发（`Setter<K>::fn`）在每帧路径上是否有可测开销」**未测** —— 已迁移的 6 处只在 `create_feature` 的单次创建路径内（`apply_render_preset` 由它调用），而 `dispatch` 才是每帧唯一入口。
 
 **推进需要**
@@ -568,16 +568,15 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 **相关代码**：`Dx11FsrBridge/NgxBackend.cpp`、`Dx11FsrBridge/NgxParamGuard.h`、`Dx11FsrBridge/NgxDecisionsTest.cpp`、`Dx11FsrBridge/NgxShapeGuardTest.cpp`。
 
 
-## 39. 主链重排后仍未开工的两条清单收敛（2026-12-04）
+## 39. 主链重排后仍未开工的清单收敛：参数袋读侧与生成侧统一（2026-12-04）
 
-**现状**：主链重排已落地（`ensure_init` 六段 + `dispatch` 十二步 + 18 处失败返回全部有具名归属），但原计划排在它之后的两条**清单收敛**工作尚未开工：
+**现状**：主链重排已落地（`ensure_init` 六段 + `dispatch` 十二步 + 18 处失败返回全部有具名归属）。原计划排在它之后的两条**清单收敛**工作中，**第一条（生成侧 `CreateFeatureInputKey` 的字段清单）已关闭**（见「已解决」一节），只剩一条尚未开工：
 
-- **生成侧 `CreateFeatureInputKey` 的字段清单**：key 的字段由 `make_feature_input_key_from()` 一处填充（`make_feature_input_key()` 只是它的薄封装），但「哪些字段进 key」目前只体现为结构体成员与那段填充代码，没有独立可核对的清单；
 - **参数袋读侧清单与生成侧统一**：`NgxParamMap.h` 的 `ParamKind` / `Getter` 侧与 key 的字段名各维护一份，新增字段时容易只改一侧。
 
-**影响**：不新增字段就不会出问题。一旦要加字段（新的 HDR 形态、新的格式位、新的 quality 维度），漏改任一侧的失败形态是**该重建时不重建** —— 画面停在旧尺寸/旧格式，而日志里 key 看起来「没变」，与「本来就不该变」无法区分。
+**影响**：不新增字段就不会出问题。一旦要加字段（新的 HDR 形态、新的格式位、新的 quality 维度），**「生成的字段清单漏改」这一形态已由形状守卫的 T-6 挡住**（六处手抄的字段集合两两互校，任一处漏字段即红）；剩下的失败形态是**该重建时不重建** —— 画面停在旧尺寸/旧格式，而日志里 key 看起来「没变」，与「本来就不该变」无法区分。
 
-**推进需要**：先定「字段清单单一来源」落在哪个头（`NgxDecisions.h` 的 `CreateFeatureInputKey` 旁，还是 `NgxParamMap.h`），再按 L1 走计划与独立审核。两条可合批，但必须先有清单形态的决定，不能边写边定。
+**推进需要**：先定「字段清单单一来源」落在哪个头（`NgxDecisions.h` 的 `CreateFeatureInputKey` 旁，还是 `NgxParamMap.h`），再按 L1 走计划与独立审核。
 
 **相关代码位置**
 
@@ -587,6 +586,21 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 ---
 
 ## 已解决
+
+### 生成侧 `CreateFeatureInputKey` 的字段清单改由形状守卫覆盖（原 §39 第一件，2026-12-05）
+
+**解决提交**：《test(ngx): key 字段集互校由三处扩到六处并钉住填值点来源》（`git log --oneline --grep="key 字段集互校由三处扩到六处"` 可定位）
+
+**结论**：`Dx11FsrBridge/NgxShapeGuardTest.cpp` 的 `check_t6` 从「三处字段集合互校」扩到**六处**：
+结构体声明 / 比较链 / 单测扰动表 / 填值点 `make_feature_input_key_from` / `key_fail` 日志实参 /
+`key_retry` 日志实参，六者两两互校且都必须等于字段数基线（10）。填值点另钉两条来源锚：
+`perf_quality` 必须来自 `resolve_create_quality`、`is_hdr` 必须取 `ev.is_hdr`。`--selfcheck` 增一条变异
+（填值点把 `k.is_hdr` 改名成结构体里没有的名字），只让这一条判据变红。
+
+**已知边界**（如实记录，不夸大）：
+- 只覆盖「字段是否被赋值 / 是否被打印」，**不覆盖其余 8 个字段的取值来源对错**（把 `k.render_w` 填成常量 0 仍全绿）；
+- 填值点里同一字段被赋值两次不会红：判据取的是集合，会去重；
+- 这是文本判据，不是编译期保证。
 
 ### 零拷贝三条 D3D 副作用入账（原 §40，2026-12-05）
 

@@ -4,7 +4,8 @@
 //   **行为契约**钉死了，但那些「结构约束」此前只能靠人读代码核对，一条可执行断言都没有：
 //     · 45 处厂商守卫调用点必须有 44 处紧跟观测宏；
 //     · 判定位 4 / 8 的比较只许出现在 NgxFeatureGate.h；
-//     · CreateFeatureInputKey 的三个字段集（结构体声明 / 比较链 / 单测扰动）必须相等；
+//     · CreateFeatureInputKey 的六个字段集（结构体声明 / 比较链 / 单测扰动 / 填值点 /
+//       两条 key 日志实参）必须相等；
 //     · resolve_create_quality 的三处调用点必须同源、且定义侧形参顺序不许对调；
 //     · 20 个日志标记的集合只许不缩；
 //     · release_all 的两处发射点必须是「exchange(true) 收值 + if (!<变量>) 才打日志」。
@@ -20,7 +21,7 @@
 //   ⇒ 它不能替代实机验证，也不声称任何行为等价：形状未退化 ≠ 行为正确。
 //
 // 证据自证（一个从不变红的判据与没有判据等价）：
-//   · --selfcheck：在**内存副本**上对真实源码施加 41 个变异，逐个断言「变红集合 == 期望集合」；
+//   · --selfcheck：在**内存副本**上对真实源码施加 42 个变异，逐个断言「变红集合 == 期望集合」；
 //   · --lexselftest：9 个剥注释器样例（字符串里出现注释符、原始字符串必须 FAIL 等）；
 //   · fail-closed：源目录空 / 缺文件 / 行数与基线不符一律 FAIL，绝不「读到 0 行 ⇒ 0 命中 ⇒ 通过」；
 //   · 正对照：每条「0 命中」判据都配一条「同一正则在有命中处必须命中」的对照；
@@ -28,7 +29,7 @@
 //
 // 用法：
 //   NgxShapeGuardTest <源码目录>                扫描真实源码，全绿返回 0
-//   NgxShapeGuardTest --selfcheck <源码目录>    先跑真实源码，再跑 41 个内存变异 + fail-closed + ±1 标定
+//   NgxShapeGuardTest --selfcheck <源码目录>    先跑真实源码，再跑 42 个内存变异 + fail-closed + ±1 标定
 //   NgxShapeGuardTest --lexselftest             只跑剥注释器的 9 个样例
 //   源码目录缺失时按 argv[1] → __FILE__ 所在目录 → 环境变量 NGX_SOURCE_DIR 三条兜底，全失败即 FAIL；
 //   argv[1] 给了但不可用时会打一行 warning 再兜底（不许「静默换目录、来源只在最后一行」）。
@@ -1273,25 +1274,40 @@ bool check_t5(const Sources &src, Ctx &c)
 }
 
 // ===========================================================================
-// 十、T-6：CreateFeatureInputKey 的三个字段集必须相等
+// 十、T-6：CreateFeatureInputKey 的六个字段集必须相等
 //
 // 背景：这个结构体是「自愈重试」判据的比较对象。少一个字段 ⇒ 该重试的没重试（自愈失效）；
 //   多认一个每帧变的量 ⇒ 每帧重试（卡顿）。两种失效都不崩、不报错、编译零告警。
 //   NgxParamMapTest 已经逐字段扰动过**当前**这 10 个字段，但它无法发现「结构体加了字段、比较链和
 //   扰动表没跟」—— 那正是本判据要抓的形态。
-// 三个集合：
+// 六个集合：「key 加了字段」这六处必须一起跟（F4/F5/F6 是 2026-12-05 补的，理由见下）：
 //   F1 = NgxParamMap.h 里 struct CreateFeatureInputKey 体内的字段名（正则见下，不枚举具体类型）；
 //   F2 = NgxParamMap.cpp 里 same_feature_input_key 函数体内 a.<字段> 的集合；
 //   F3 = NgxParamMapTest.cpp 里 test_same_feature_input_key 函数体内 k.<字段> 与 k2.<字段> 的并集
-//        （扰动表；k2 分支单独存在，故选并集而不是只看 k）。
-// 判据：三者两两相等，且 |F1| == |F2| == |F3| == kKeyFieldCount（基线 10 = 结构体字段数，见下方常量）。
-// 正对照：|F1| >= 3（若作用域没找到、集合为空，等于「什么都没比」，必须当失败而不是通过）。
+//        （扰动表；k2 分支单独存在，故选并集而不是只看 k）；
+//   F4 = NgxBackend.cpp 的 make_feature_input_key_from 体内 k.<字段> 赋值的集合（填值点）；
+//   F5 = 同文件 record_feature_create_failure 体内 key.<字段> 的集合（key_fail 日志实参表）；
+//   F6 = 同文件全文件的 now_key.<字段> 的集合（key_retry 日志实参表；now_key 是局部量）。
+// 判据：六者两两相等，且 |F1| == … == |F6| == kKeyFieldCount（基线 10 = 结构体字段数，见下方常量）。
+// 正对照：每个集合都 >= 3（若作用域没找到、集合为空，等于「什么都没比」，必须当失败而不是通过）。
+//
+// 为什么要 F4/F5/F6（2026-12-05）：原判据只钉前三处，于是「给 key 加了字段、三处都跟上了，但填值点
+//   忘了赋值」这一形态全绿 —— 该字段恒为默认值 ⇒ key 判「相同」⇒ 该重试的自愈被静默跳过，
+//   编译零告警、T-6 与 T-16 也全绿。key_fail / key_retry 两条日志的实参表同样是手抄的 10 个字段
+//   （源码注释明确要求「key 加了字段日志必须跟」），此前同样没有任何判据。
+// ★ F4 的边界（不得夸大）：它只证明「每个字段都被赋值过」，不证明**来源对** —— 把 k.render_w
+//   改成常量 0，F4 不变、仍然绿。所以除集合相等外另钉两条来源锚（历史上真出过错的 perf_quality
+//   与 is_hdr，见下方正文）；其余 8 个字段的来源不钉，属已知边界。
+// ★ 另一个已知边界：F4 是**集合**，同一字段在填值点里被赋值两次不会红（集合去重）。要钉「恰好一次」
+//   得另计出现次数，代价与收益不成比例（重复赋值时最后一行生效，语义上仍是「被赋值」），本次不做。
 // 自证负例：--selfcheck 的 N7（结构体加一个 bool zc = false; 字段）与 N13（加一个
-//   std::uint64_t zc_probe = 0; 字段，其类型不在早期白名单里）都必须只让 T-6 变红。
+//   std::uint64_t zc_probe = 0; 字段，其类型不在早期白名单里）都必须只让 T-6 变红；
+//   N42（填值点把 k.is_hdr 改名成结构体里没有的 k.is_hdrr，行数不变）同样只红 T-6 —— 它证明
+//   F4 咬得住「填值点与结构体不一致」这一形态（F4 少一个成员正是「加字段忘填」的等价形态）。
 //   ★ N13 存在的唯一理由：早期版本把类型写成封闭白名单
 //     (?:std::uint32_t|int|unsigned int|bool)，于是 std::uint64_t / unsigned / std::size_t / float
 //     这些类型的字段**一个都抓不到** —— 结构体加了字段、比较链和扰动表没跟，T-6 仍然全绿。
-//     实测复现：往结构体里加 std::uint64_t zc_probe = 0;（比较链不动）⇒ |F1|=|F2|=|F3|=10、
+//     实测复现：往结构体里加 std::uint64_t zc_probe = 0;（比较链不动）⇒ 三个集合都仍是 10、
 //     T-6 PASS。现在类型部分改成不封闭形态（见 re_field），即「一个或多个标识符 token + 字段名
 //     + 等号」。作用域已限定在 struct 定义行到结束的"};"之间，放宽后不会误收文件其它位置
 //     （|F1| 实测仍为 10）。
@@ -1375,10 +1391,24 @@ bool check_t6(const Sources &src, Ctx &c)
     const std::regex re_func("^bool same_feature_input_key\\(");
     const std::regex re_test("^(?:static\\s+)?void\\s+test_same_feature_input_key\\s*\\(");
 
+    // F4/F5/F6 的锚点与正则（2026-12-05）。F4/F5 走「定义行 + block_span」，F6 走全文件口径：
+    //   block_span 要求结束行是**列 0 且 trim 后恰好是 "}"** 的行 —— 实测这两个函数都是这种收尾，
+    //   函数体内没有列 0 的内层花括号 ⇒ 不会提前截断。
+    const std::regex re_def_fill("^static CreateFeatureInputKey make_feature_input_key_from\\(");
+    const std::regex re_use_fill("k\\.(\\w+)\\s*=(?!=)");
+    const std::regex re_def_fail("^static void record_feature_create_failure\\(");
+    const std::regex re_use_key("key\\.(\\w+)");
+    const std::regex re_use_now("now_key\\.(\\w+)");
+    // F4 的 span 内原文：来源锚只在 span 内查（见本函数末尾）。
+    std::string fill_text;
+
     bool ok = true;
     std::set<std::string> f1;
     std::set<std::string> f2;
     std::set<std::string> f3;
+    std::set<std::string> f4;
+    std::set<std::string> f5;
+    std::set<std::string> f6;
 
     // F1（结构体字段集）的解析与正则都抽在 extract_key_fields 里，与 T-16 共用；
     //   失败消息文本与旧版逐字相同（只有判据编号不同），T-6 的判定语义不变。
@@ -1450,15 +1480,121 @@ bool check_t6(const Sources &src, Ctx &c)
         }
     }
 
+    // F4（填值点）：主持「给 key 加了字段、填值点忘了赋值」这一形态。
+    const std::vector<std::string> &back = src.stripped[F_BACKEND];
     {
-        char buf[288];
-        std::snprintf(buf, sizeof(buf), "[T-6] |F1|=%zu |F2|=%zu |F3|=%zu（基线 %zu / %zu / %zu）",
-                      f1.size(), f2.size(), f3.size(), kKeyFieldCount, kKeyFieldCount, kKeyFieldCount);
+        size_t kf = 0;
+        bool kf_found = false;
+        for (size_t i = 0; i < back.size(); ++i)
+        {
+            if (line_matches(back[i], re_def_fill))
+            {
+                kf = i;
+                kf_found = true;
+                break;
+            }
+        }
+        if (!kf_found)
+        {
+            c.bad("T-6", "NgxBackend.cpp 里找不到 make_feature_input_key_from( 的定义行");
+            ok = false;
+        }
+        else
+        {
+            Span span;
+            if (!block_span(back, kf, span))
+            {
+                c.bad("T-6", "make_feature_input_key_from 的函数体没有找到结束的右花括号");
+                ok = false;
+            }
+            else
+            {
+                for (size_t i = span.begin; i <= span.end; ++i)
+                {
+                    collect_group1(back[i], re_use_fill, f4);
+                    fill_text += back[i];
+                    fill_text += '\n';
+                }
+            }
+        }
+    }
+
+    // F5（key_fail 日志实参）：源码注释要求「key 加了字段日志必须跟」，此前无判据。
+    {
+        size_t rf = 0;
+        bool rf_found = false;
+        for (size_t i = 0; i < back.size(); ++i)
+        {
+            if (line_matches(back[i], re_def_fail))
+            {
+                rf = i;
+                rf_found = true;
+                break;
+            }
+        }
+        if (!rf_found)
+        {
+            c.bad("T-6", "NgxBackend.cpp 里找不到 record_feature_create_failure( 的定义行");
+            ok = false;
+        }
+        else
+        {
+            Span span;
+            if (!block_span(back, rf, span))
+            {
+                c.bad("T-6", "record_feature_create_failure 的函数体没有找到结束的右花括号");
+                ok = false;
+            }
+            else
+            {
+                for (size_t i = span.begin; i <= span.end; ++i)
+                    collect_group1(back[i], re_use_key, f5);
+            }
+        }
+    }
+
+    // F6（key_retry 日志实参）：now_key 是局部量，全文件只在这条日志里按字段访问 ⇒ 全文件口径即可
+    //   （若将来别处也写 now_key.<字段>，集合仍要求 == F1，不会漏）。
+    for (const std::string &line : back)
+        collect_group1(line, re_use_now, f6);
+
+    {
+        char buf[320];
+        std::snprintf(buf, sizeof(buf),
+                      "[T-6] |F1|=%zu |F2|=%zu |F3|=%zu |F4|=%zu |F5|=%zu |F6|=%zu"
+                      "（基线 %zu / %zu / %zu / %zu / %zu / %zu）",
+                      f1.size(), f2.size(), f3.size(), f4.size(), f5.size(), f6.size(), kKeyFieldCount,
+                      kKeyFieldCount, kKeyFieldCount, kKeyFieldCount, kKeyFieldCount, kKeyFieldCount);
         c.note(buf);
     }
     if (f1.size() < 3)
     {
         c.bad("T-6", "F1 少于 3 个字段 ⇒ 作用域没找到或结构体被清空（正对照失败）");
+        ok = false;
+    }
+    if (f2.size() < 3)
+    {
+        c.bad("T-6", "F2 少于 3 个字段 ⇒ same_feature_input_key 的作用域没找到（正对照失败）");
+        ok = false;
+    }
+    if (f3.size() < 3)
+    {
+        c.bad("T-6", "F3 少于 3 个字段 ⇒ 单测扰动表的作用域没找到（正对照失败）");
+        ok = false;
+    }
+    if (f4.size() < 3)
+    {
+        c.bad("T-6", "F4 少于 3 个字段 ⇒ 填值点的作用域没找到（正对照失败）");
+        ok = false;
+    }
+    if (f5.size() < 3)
+    {
+        c.bad("T-6", "F5 少于 3 个字段 ⇒ key_fail 日志的作用域没找到（正对照失败）");
+        ok = false;
+    }
+    if (f6.size() < 3)
+    {
+        c.bad("T-6", "F6 少于 3 个字段 ⇒ key_retry 日志的字段访问没找到（正对照失败）");
         ok = false;
     }
 
@@ -1477,10 +1613,33 @@ bool check_t6(const Sources &src, Ctx &c)
     report_diff("T-6", f2, "F2(比较链)", f1, "F1(结构体)");
     report_diff("T-6", f1, "F1(结构体)", f3, "F3(单测扰动)");
     report_diff("T-6", f3, "F3(单测扰动)", f1, "F1(结构体)");
-    if (f1.size() != f2.size() || f1.size() != f3.size() || f1.size() != kKeyFieldCount)
+    report_diff("T-6", f1, "F1(结构体)", f4, "F4(填值点)");
+    report_diff("T-6", f4, "F4(填值点)", f1, "F1(结构体)");
+    report_diff("T-6", f1, "F1(结构体)", f5, "F5(key_fail 日志)");
+    report_diff("T-6", f5, "F5(key_fail 日志)", f1, "F1(结构体)");
+    report_diff("T-6", f1, "F1(结构体)", f6, "F6(key_retry 日志)");
+    report_diff("T-6", f6, "F6(key_retry 日志)", f1, "F1(结构体)");
+    if (f1.size() != f2.size() || f1.size() != f3.size() || f1.size() != f4.size() ||
+        f1.size() != f5.size() || f1.size() != f6.size() || f1.size() != kKeyFieldCount)
     {
-        c.bad("T-6", "三个字段集不只两两相等，或大小 != " + std::to_string(kKeyFieldCount) +
+        c.bad("T-6", "六个字段集不只两两相等，或大小 != " + std::to_string(kKeyFieldCount) +
                           "（基线 " + std::to_string(kKeyFieldCount) + "）");
+        ok = false;
+    }
+    // 来源锚（2026-12-05）：F4 只保证「被赋值过」，不保证来源对。这两处是历史上真出过错的地方 ——
+    //   perf_quality 曾用 perf_quality_for_create(quality_from_ratio(...))，key 里记的 pq 因此不是实际
+    //   写进参数袋的那个；is_hdr 曾取 g_hdr（死状态），于是永远判不出 HDR 变化。各用一个子串钉住。
+    //   ★ 必须只在 fill_text（= F4 的 span 拼接）里查：这两个子串在全文件里都不唯一（实测
+    //     "= resolve_create_quality(" 3 处、"= ev.is_hdr;" 2 处）⇒ 全文件 find 会假绿。
+    if (fill_text.find("= resolve_create_quality(") == std::string::npos)
+    {
+        c.bad("T-6", "填值点里 k.perf_quality 不再来自 resolve_create_quality"
+                     "（与 create_feature 不同源 ⇒ key 记的 pq 不是实际写进去的那个）");
+        ok = false;
+    }
+    if (fill_text.find("= ev.is_hdr;") == std::string::npos)
+    {
+        c.bad("T-6", "填值点里 k.is_hdr 不再取 ev.is_hdr（取 g_hdr 会永远判不出 HDR 变化）");
         ok = false;
     }
     return ok;
@@ -3057,7 +3216,8 @@ bool check_t15(const Sources &src, Ctx &c)
 // ★ 边界（不得夸大，与 SDS §7 同一口径）：
 //   1. 这是**文本判据**：只证明「源码写入点 ↔ 登记表、结构体字段 ↔ 来源」对得上，不证明运行时行为；
 //   2. 豁免理由的语义正确性只能人复核，判据查不出来；
-//   3. **不覆盖填值链路**：make_feature_input_key_from 是否真的把 inst.* 填进对应 key 字段，本判据看不见；
+//   3. ~~**不覆盖填值链路**~~ **已由 T-6 的 F4 覆盖（2026-12-05）**：只覆盖「每个字段都被赋值过」，
+//      不覆盖来源对错；`perf_quality` 与 `is_hdr` 两处另有来源锚，其余 8 个字段的来源仍看不见；
 //   4. **不覆盖回读**：diag_check_create_params 的 get_typed 与 Set 是否同源，不在本判据范围；
 //   5. **不覆盖 apply_render_preset 内部**：只看到 call:apply_render_preset 一处，内部 6 个 preset 键
 //      由 T-15 兜住；
@@ -4168,7 +4328,7 @@ std::string mask_to_names(int mask)
 }
 
 // ===========================================================================
-// 十八、内存变异：41 个自证负例
+// 十八、内存变异：42 个自证负例
 //
 // 每个变异只改**内存里的副本**（不写盘），施加后重跑全部 19 条判据，断言变红集合**恰好等于**
 // 期望集合。期望集合写死的理由：一个变异若顺带让别的判据变红，说明判据之间耦合了，
@@ -4206,7 +4366,7 @@ std::string mask_to_names(int mask)
 //   N23 dispatch 侧 Color 的模板实参换成 kParamDepth（日志不动） -> T-15
 //   N24 第 4 个 scope 文件里注释掉一个用例调用 -> T-10
 //   N25 create_feature 里插入未登记的写入点    -> T-16      （b 腿：总数 14≠13；c 腿：token 未登记）
-//   N26 key 字段三处一致改名                   -> T-16      （e 腿：映射指向的字段不存在；f 腿：新名无来源。
+//   N26 key 字段各处一致改名                   -> T-16      （e 腿：映射指向的字段不存在；f 腿：新名无来源。
 //                                                            T-6 的字段集仍相等 ⇒ T-6 绿，这正是 T-16 存在的理由）
 //   N27 create_feature 内 Width 那一对换成 Height -> T-16   （d′ 腿：已登记的 typed:kParamWidth 不再出现；
 //                                                            总数仍 13、token 仍合法 ⇒ b/c 绿，只有 d′ 红）
@@ -4221,7 +4381,7 @@ std::string mask_to_names(int mask)
 //   N34 observe_proxy 前插一行 switch (ctx.obs.ok)          -> T-17  （d 腿：switch 的语句体，缩进仍是 4 ——
 //                                                                    R2 复核实测的关键字盲区 p_switch）
 // ===========================================================================
-constexpr int kMutationCount = 41;
+constexpr int kMutationCount = 42;
 
 bool find_unique_line(const std::vector<std::string> &lines, const char *needle, const char *prev_needle,
                       size_t &idx, std::string &err)
@@ -4592,7 +4752,7 @@ bool apply_mutation(int n, Sources &src, std::string &err)
     }
     case 26:
     {
-        // N26（T-16 腿 e/f 的负例，2026-12-03）：把 key 字段 perf_quality 在**三处一致地**改名
+        // N26（T-16 腿 e/f 的负例，2026-12-03）：把 key 字段 perf_quality 在**各出现处一致地**改名
         //   perf_quality_x —— T-6 的字段集仍然相等（绿），但映射表指向的字段不存在、新字段也没有来源
         //   ⇒ 只打红 T-16。这正是 T-6 抓不到、T-16 必须抓的形态。
         //   ★ 必须整段改完：只改扰动表会让 F3 同时含新旧名 ⇒ T-6 也红，掩盖「T-16 单独有牙」（§一.4）。
@@ -4645,9 +4805,43 @@ bool apply_mutation(int n, Sources &src, std::string &err)
             }
             rename_span(src.raw[F_PARAMMAP_TEST], span.begin, span.end);
         }
+        // 2026-12-05：T-6 的字段集从三个扩到六个（多了填值点与两条 key 日志实参），因此「一致改名」
+        //   也必须改到那三处 —— 否则 T-6 会因「填值点 / 日志还是旧名」变红，N26 就退化成与 N7/N13
+        //   同型的负例，丢掉「T-6 绿、只有 T-16 红」这条证明。
+        size_t kf = 0;
+        if (!find_unique_line(src.raw[F_BACKEND],
+                              "static CreateFeatureInputKey make_feature_input_key_from(", nullptr, kf,
+                              err))
+            return false;
+        {
+            Span span;
+            if (!block_span(src.raw[F_BACKEND], kf, span))
+            {
+                err = "make_feature_input_key_from 的函数体没有找到结束的右花括号";
+                return false;
+            }
+            rename_span(src.raw[F_BACKEND], span.begin, span.end);
+        }
+        size_t rf = 0;
+        if (!find_unique_line(src.raw[F_BACKEND],
+                              "static void record_feature_create_failure(", nullptr, rf, err))
+            return false;
+        {
+            Span span;
+            if (!block_span(src.raw[F_BACKEND], rf, span))
+            {
+                err = "record_feature_create_failure 的函数体没有找到结束的右花括号";
+                return false;
+            }
+            rename_span(src.raw[F_BACKEND], span.begin, span.end);
+        }
+        // key_retry 那条日志的实参是 dispatch 体内的局部量 now_key，按内容定位（行号会随主链重排漂移）。
+        if (!replace_in_line(src.raw[F_BACKEND], "now_key.perf_quality", nullptr, "now_key.perf_quality",
+                             "now_key.perf_quality_x", err))
+            return false;
         if (renamed == 0)
         {
-            err = "N26 在三个 span 内一个整词 perf_quality 都没改到（锚点漂移）";
+            err = "N26 在各作用域内一个整词 perf_quality 都没改到（锚点漂移）";
             return false;
         }
         return true;
@@ -5085,6 +5279,16 @@ bool apply_mutation(int n, Sources &src, std::string &err)
         raw.erase(raw.begin() + static_cast<long>(idx));
         return true;
     }
+    case 42:
+    {
+        // N42（T-6 的 F4 腿负例，2026-12-05）：填值点把 k.is_hdr 改名成结构体里没有的 k.is_hdrr。
+        //   ★ 用「改名」而不是「删行」：删行会先撞 kFiles[] 的行数基线（T-1），红的不止 T-6，
+        //     破坏「一个变异只红一条」的定位能力。改名保持行数不变，且正是「加了字段忘填」的
+        //     等价形态（F4 少一个成员、多一个表外名字）。
+        //   锚点 k.is_hdr 在 NgxBackend.cpp 未剥注释的原文里恰好 1 行（实测），且 replace_in_line
+        //   自带唯一性 fail-closed（命中 != 1 行即失败），不靠人工盯着锚点。
+        return replace_in_line(src.raw[F_BACKEND], "k.is_hdr", nullptr, "k.is_hdr", "k.is_hdrr", err);
+    }
     default:
         err = "未知变异编号";
         return false;
@@ -5156,6 +5360,8 @@ int expected_red_mask(int n)
     case 40:
     case 41:
         return (1 << 18); // T-19 = kCheckNames[18]
+    case 42:
+        return (1 << 6); // T-6 = kCheckNames[6]
     default:
         return 0;
     }
@@ -5216,7 +5422,7 @@ const char *mutation_desc(int n)
     case 25:
         return "create_feature 里插入一对未登记的 Set + 观测（kParamReset）";
     case 26:
-        return "key 字段 perf_quality 三处一致改名 perf_quality_x（T-6 仍绿、T-16 红）";
+        return "key 字段 perf_quality 各处一致改名 perf_quality_x（T-6 仍绿、T-16 红）";
     case 27:
         return "create_feature 内把 Width 那一对 Set + 观测整体改成 Height";
     case 28:
@@ -5247,6 +5453,8 @@ const char *mutation_desc(int n)
         return "把 dispatch_step_zerocopy 内的 #endif 挪到函数外";
     case 41:
         return "删掉 dispatch_step_instance 里的 c.dev = nullptr;";
+    case 42:
+        return "填值点把 k.is_hdr 改名成结构体里没有的 k.is_hdrr";
     default:
         return "?";
     }
