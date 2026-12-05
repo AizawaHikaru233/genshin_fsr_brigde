@@ -3138,10 +3138,12 @@ static bool ensure_init(ID3D11Device *dev)
 //     可编译（当时 dispatch 内 5 处按旧批次划分归 T2c），但那会制造一条**静默未接线**的路径 ——
 //     漏传实参时编译不报错、日志一行没有、计数也没有痕迹，正是本项目反复吃亏的形态。
 //     现改为 9 处调用点全部显式传 &gr（create_feature 4 + dispatch 5），签名与 SDS §2.4 冻结
-//     形态一致：4 参、无默认值。⇒ 以后新增调用点若无 gr 可用，会**编译失败**而不是静默降级。
-inline void set_tex(NVSDK_NGX_Parameter *p, const char *name, ID3D11Texture2D *t, NgxGuardResult *gr)
+//     形态一致：4 参、无默认值。⇒ 以后新增调用点若无 gr 可用，会**编译失败**而不是静默降级。参数名与 kind 都来自表项，写错表项/写错宏都不再可能。
+template <ngxguard::ParamSpec Spec>
+inline void set_tex(NVSDK_NGX_Parameter *p, ID3D11Texture2D *t, NgxGuardResult *gr)
 {
-    ngxguard::set_tex(p, name, static_cast<ID3D11Resource *>(t), gr);
+    static_assert(Spec.kind == ngxguard::ParamKind::tex, "set_tex: 表项 kind 不是 tex");
+    ngxguard::set_tex(p, Spec.name, static_cast<ID3D11Resource *>(t), gr);
 }
 
 // T-8：决定 IsHDR 标志。返回 true 表示置 IsHDR。
@@ -4296,13 +4298,13 @@ static bool create_feature(NgxInstance &inst, const ffx12::FrameInput &in,
     //   create_feature 与 eval **两处必须一起切**，且必须取同一个函数的结果。只切一处是
     //   最典型的静默错图形态：CreateFeature 按游戏纹理记录形状、Evaluate 却喂池纹理
     //   （或反之），NGX 不报错、只出错帧。判据本身不在这里重算（判据单源，R-7）。
-    set_tex(g_params, NVSDK_NGX_Parameter_Color,         zc_color_tex(inst, in),  &gr);
+    set_tex<ngxguard::kParamColor>(g_params, zc_color_tex(inst, in), &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Color, gr);
-    set_tex(g_params, NVSDK_NGX_Parameter_Depth,         inst.depth.Get(),  &gr);
+    set_tex<ngxguard::kParamDepth>(g_params, inst.depth.Get(), &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Depth, gr);
-    set_tex(g_params, NVSDK_NGX_Parameter_MotionVectors, inst.motion.Get(), &gr);
+    set_tex<ngxguard::kParamMotionVectors>(g_params, inst.motion.Get(), &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_MotionVectors, gr);
-    set_tex(g_params, NVSDK_NGX_Parameter_Output,        zc_output_tex(inst, in), &gr);
+    set_tex<ngxguard::kParamOutput>(g_params, zc_output_tex(inst, in), &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Output, gr);
     // 7. 六个 preset 键（v1 全设同一值）
     apply_render_preset(g_render_preset);
@@ -6482,13 +6484,13 @@ static StepResult dispatch_step_params(DispatchContext &c)
     // ★ 2026-11-28（NgxZeroCopy / D1）：Color 与 Output 改为 zc_color_tex / zc_output_tex ——
     //   与 create_feature 是**同一对函数、同一份判据结论**。两处必须永远一起读：一处读
     //   游戏纹理、另一处读池纹理是"NGX 不报错、画面错"的典型形态（D1 的裁决理由）。
-    set_tex(g_params, NVSDK_NGX_Parameter_Color,         zc_color_tex(inst, in),  &gr);
+    set_tex<ngxguard::kParamColor>(g_params, zc_color_tex(inst, in), &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Color, gr);
-    set_tex(g_params, NVSDK_NGX_Parameter_Depth,         inst.depth.Get(),  &gr);
+    set_tex<ngxguard::kParamDepth>(g_params, inst.depth.Get(), &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Depth, gr);
-    set_tex(g_params, NVSDK_NGX_Parameter_MotionVectors, inst.motion.Get(), &gr);
+    set_tex<ngxguard::kParamMotionVectors>(g_params, inst.motion.Get(), &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_MotionVectors, gr);
-    set_tex(g_params, NVSDK_NGX_Parameter_Output,        zc_output_tex(inst, in), &gr);
+    set_tex<ngxguard::kParamOutput>(g_params, zc_output_tex(inst, in), &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Output, gr);
     // 5：jitter —— **像素单位，直接透传**（不乘 render_w、不加 0.5，D4）
     // 2026-11-24（T2c）：dispatch 最后 12 处虚表写入改走 SEH 守卫，全部复用 T2a 在
@@ -6546,7 +6548,7 @@ static StepResult dispatch_step_params(DispatchContext &c)
     {
         // 判据与上文注释都不动；只加一个块壳，让「调用 + 日志」两条语句同属这一个条件
         //   —— 若不用块壳，后面的日志会变成**每帧无条件**执行（AGENTS.md §五.6 防风暴纪律）。
-        set_tex(g_params, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, inst.reactive.Get(), &gr);
+        set_tex<ngxguard::kParamBiasCurrentColorMask>(g_params, inst.reactive.Get(), &gr);
         NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, gr);
     }
     return StepResult::Proceed;

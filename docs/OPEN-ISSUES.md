@@ -348,7 +348,7 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
   而「**移出块**」**一定红**：移到守卫之前 ⇒ order 红（`order=38`，`cur=6180 < prev=6183`）；移到块之后 ⇒ `order=39` 红。
 - `6588` 那个块内**没有任何账本条目**（本批后 44 条里，除 E-6588 自身命中止于 6589 的 `{` 外，其余 43 条最大首现行是 6230（该条覆盖到 6234）），
   块内语句被**搬走**（保持行数不变）**仍无判据**（实测：把 `6602` 的 `++inst.eval_fail_total;` 移出该块 ⇒ 0 条 findings）；
-  **整行删除**则行数变 6870、先被 `L1-load` 拦下（那是另一回事）。
+  **整行删除**则行数变 6872、先被 `L1-load` 拦下（那是另一回事）。
 - **非首次出现的语句搬移仍完全不覆盖**（可复现反例见下）。
 - 条件结构只能被**间接**覆盖：同一条目的「相对顺序未倒退」（按首次命中位置升序）与块内文本；
   一旦改动既不移动**首次**出现、也不改语句文本，现存判据全绿。
@@ -453,9 +453,9 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 **现状**
 
 - `Dx11FsrBridge/NgxParamGuard.h` 里有 `enum class ParamKind : unsigned char { unknown, u32, i32, f32, tex }`、`struct ParamSpec { const char *name; ParamKind kind; }`、**28 条** `inline constexpr ParamSpec kParamXxx{...}` 表项（名字 → kind 的编译期唯一表），以及 `template <ParamSpec Spec, typename T> set_typed(NVSDK_NGX_Parameter *, T, NgxGuardResult *)`：后者用 `static_assert` 钉住「表项 kind 不是 `unknown`」与「值类型等于 `kind_value_t<Spec.kind>`」，再经 `Setter<Spec.kind>::fn` 转发到裸 setter。
-- `Dx11FsrBridge/NgxBackend.cpp` 的 `apply_render_preset` 里 **6 处** Set 改成了 `set_typed<ngxguard::kParamPreset...>(...)`（`kParamPresetDLAA` / `kParamPresetQuality` / `kParamPresetBalanced` / `kParamPresetPerformance` / `kParamPresetUltraPerformance` / `kParamPresetUltraQuality`）；同文件的 `create_feature` 与 `dispatch` 的**非 tex 20 处已全部迁移**到 `set_typed`（2026-12-03，见本节后续条目）；**tex 9 处**（`create_feature` 4 处 + `dispatch` 5 处，后者含 reactive mask）仍走同文件的内联包装 `set_tex` —— **有意保留**：包装形参是 `ID3D11Texture2D *`，比 `set_typed<tex>` 的 `ID3D11Resource *` 更严格，而 tex 只有一个 setter，迁过去只放宽类型、不增加 kind 安全。
-- 28 条表项中有 **5 个名字（合计 9 个写入点，全部是 tex）**以 `NVSDK_NGX_Parameter_*` 宏**字面**写在调用点上；其余 **23 个名字**（含 6 个 preset）的写入点全部由 `set_typed<表项>` 从表项取名；**不再有混合名**（`query_dlss_optimal_range` 的 4 处已于 2026-12-05 迁到 `set_typed`）。「表项集合与调用点集合双向相等」由形状守卫的 **T-15**（`Dx11FsrBridge/NgxShapeGuardTest.cpp` 的 `check_t15`）维护：它把两侧各解析成一个 `名字|kind` 集合（`table_pairs` / `code_pairs`），两个方向各判一次「表里有、代码里没有」与「代码里有、表里没有」，并以 `code_matches` 为 0 做 fail-closed。这是**文本判据，不是编译期保证**。
-- 编译期守「任意 `set_typed<Spec>` 调用点：模板实参的 kind 与值类型一致」与「表项 kind ≠ `unknown`」；同 kind 互换（例如两个 i32 预设名写反）编译期与 T-15 的集合相等都看不出来 —— T-15 另有一条语义通道（typed 调用行下一条非空行若是 `NGX_VT_GUARD_LOG(<宏>, ...)`，该宏必须等于表项宏），它只在该日志行原地不动时把互换变红；调用行与日志行整体互换仍绿。
+- `Dx11FsrBridge/NgxBackend.cpp` 的 `apply_render_preset` 里 **6 处** Set 改成了 `set_typed<ngxguard::kParamPreset...>(...)`（`kParamPresetDLAA` / `kParamPresetQuality` / `kParamPresetBalanced` / `kParamPresetPerformance` / `kParamPresetUltraPerformance` / `kParamPresetUltraQuality`）；同文件的 `create_feature` 与 `dispatch` 的**非 tex 20 处已全部迁移**到 `set_typed`（2026-12-03，见本节后续条目）；**tex 9 处**（`create_feature` 4 处 + `dispatch` 5 处，后者含 reactive mask）已于 2026-12-05 迁到同文件的模板外壳 `set_tex<表项>` —— 形参仍是 `ID3D11Texture2D *`（比 `set_typed<tex>` 的 `ID3D11Resource *` 更严格，迁过去不放宽），参数名与 kind 只来自表项，外壳以 `static_assert(Spec.kind == ParamKind::tex, ...)` 钉住 tex 侧 kind。
+- 28 条表项的名字**全部**由表项取名：**23 个名字**（含 6 个 preset）的写入点走 `set_typed<表项>`，**5 个 tex 名字**（合计 9 个写入点）走同文件的 `set_tex<表项>`；调用点上已无 `NVSDK_NGX_Parameter_*` 宏**字面**写点（`query_dlss_optimal_range` 的 4 处与 tex 9 处均已于 2026-12-05 迁完）。「表项集合与调用点集合双向相等」由形状守卫的 **T-15**（`Dx11FsrBridge/NgxShapeGuardTest.cpp` 的 `check_t15`）维护：它把两侧各解析成一个 `名字|kind` 集合（`table_pairs` / `code_pairs`），两个方向各判一次「表里有、代码里没有」与「代码里有、表里没有」，并以 `code_matches` 为 0 做 fail-closed。这是**文本判据，不是编译期保证**。
+- 编译期守「任意 `set_typed<Spec>` 调用点：模板实参的 kind 与值类型一致」与「表项 kind ≠ `unknown`」；同 kind 互换（例如两个 i32 预设名写反）编译期与 T-15 的集合相等都看不出来 —— T-15 另有一条语义通道（typed 调用行下一条非空行若是 `NGX_VT_GUARD_LOG(<宏>, ...)`，该宏必须等于表项宏），它只在该日志行原地不动时把互换变红；调用行与日志行整体互换仍绿。tex 侧同形：`set_tex<表项>` 也纳入这条语义通道，并有 `tex_logs==9` 的覆盖闸门（9 条日志整批消失会红）。
 - 「生成（`Dx11FsrBridge/NgxParamMap.h` 的 `CreateFeatureInputKey` 字段与 `same_feature_input_key` 比较链）」「取值（`Dx11FsrBridge/NgxBackend.cpp` 的 `make_feature_input_key_from` 逐字段填值）」「回读校验（同文件 `diag_check_create_params` 的 5 个 Get：`Width` / `Height` / `OutWidth` / `OutHeight` 经 `get_typed` 转发到 `get_u32`，`PerfQualityValue` 经 `get_typed` 转发到 `get_i32`）」三处仍是各自维护的名字清单、彼此没有统一：生成 / 取值两处与 28 条表项没有编译期或文本联系，回读校验的 5 处已改走 `get_typed`（见下）；~~读取侧没有任何 typed 包装~~ **已订正（2026-12-03）**：`get_typed<Spec>` + `Getter<K>` 已落地，`diag_check_create_params` 的 5 处回读已迁移；全仓 `get_typed` 实测 **34 行 / 40 次出现**（按出现次数：`NgxBackend.cpp` 8、`NgxParamGuard.h` 4、`NgxShapeGuardTest.cpp` 19、本文档 9；合计 40），其中**真实调用 7 处**（`diag_check_create_params` 5 处 + `query_dlss_optimal_range` 2 处）。
 
 **影响**
@@ -479,6 +479,21 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 > **残余**：tex 9 处仍走本地 `set_tex`（有意保留，见上）；读取侧（`query_dlss_optimal_range` 等 2 处表内名 + 7 处非表名）未迁；生成侧 `CreateFeatureInputKey` 清单与表项仍无联系。
 > **同类注释遗留（下一批纯注释清理，未在本批做）**：`Dx11FsrBridge/NgxBackend.cpp` 的 `3715` / `4254` / `4281` / `4289` / `5430` / `6498` / `6499` / `6500` / `6511` 仍写着「⇒ set_u32 / ⇒ set_i32」，而它们下方已经是 `set_typed`（2026-12-03 那批遗留）；`Dx11FsrBridge/NgxParamGuard.h:476` 的「39 处 set_* 调用各自手写」与 `Dx11FsrBridge/NgxShapeGuardTest.cpp:2618` 的「39 处 set_* 调用（33 处未迁移 + 6 处 set_typed）」也已过期（现状 9 处未迁移 + 30 处 `set_typed`）。本批按「一次只做一件事」不动它们。
 
+> **2026-12-05 §29 第 5 件结果（E1 已完成，E2 待办）**：tex 9 处已从同文件的内联包装 `set_tex(p, name, tex, &gr)` 迁到模板外壳 `set_tex<表项>`；读取侧 `query_dlss_optimal_range` 的 `OutWidth` / `OutHeight` 2 处已从手写 `get_u32` 迁到 `get_typed<表项>`。外壳保留 `ID3D11Texture2D *` 形参，并以 `static_assert(Spec.kind == ngxguard::ParamKind::tex, ...)` 钉住 tex 侧 kind。
+> **E1 实测**（C2 提交前）：`NgxBackend.cpp` **6873** 行；形状守卫 **19 checks, 0 failures**；`--selfcheck` **0 failures**；决策账本 **cases=203, failures=0**；`--selfcheck: 92 checks, 0 failures`；六道门 6/6 `EXIT=0` 且 `CONTENT=OK`（含 ctest 8/8）。负例三条：dispatch 侧一处 `set_tex<kParamColor>` 的模板实参换成 `kParamDepth`（日志行不动）⇒ 只红 T-15；表里 `kParamColor` 的 kind 由 `tex` 改成 `i32` ⇒ 编译失败 `C2338 static assertion failed: 'set_tex: 表项 kind 不是 tex'`；读取侧一处 `get_typed<kParamOutWidth>` 改回 `get_u32` ⇒ 只红 T-15（`Get 侧 typed 6 处，期望 7`）。
+> **判据面净变化（计划 §四原样，如实登记）**：
+>
+> | 能力 | 迁前 | 迁后 |
+> |---|---|---|
+> | 「调用点写错宏名（Color 写成 Depth）」 | **文本抓不到**（集合相等，互换仍绿） | **不可能发生**（名字只来自表项） |
+> | 「表里 kind 写错」 | 文本抓得到 | **文本抓不到**（旧 N23 迁后 `got [<全绿>]`），改由编译期 `static_assert` 承担 |
+> | 「漏掉/多出一处调用」 | 没有闸门 | T-15 两条计数闸门（30 / 9）+ T-2 的 C 腿（9）+ T-19 g 腿（组内 5） |
+> | 「模板实参换成同 kind 的另一表项而日志不动」 | 语义通道抓得到 | 语义通道抓得到（tex 也纳入，并有 `tex_logs==9` 覆盖闸门） |
+> | `ID3D11Texture2D *` 严格性 | 保留 | **保留**（本方案不动形参类型） |
+>
+> **编译期保护的前提**：这条保护要求「每个 tex 表项至少有一个 `set_tex<表项>` 调用点」（当前 5 个 tex 表项 / 9 个调用点，全覆盖）。新增第 6 个 tex 表项而没有调用点时，这条保护不成立。
+> **E2 待办**：本批止于 E1（判据 + 构建 + 单测 + 六门）；实机一轮（单局会话里 `set_mismatch` 0 条、`ngx_vt_guard trip` 0 条、`init ok=1` / `create_feature ok=1` / 画面正常）另起一轮，验收义务不在本批关闭。
+
 - ~~给 `diag_check_create_params` 的 Get 侧补对称的 typed 读取（`get_typed<Spec>`）与 kind 断言~~ **已完成（2026-12-03）**：`Getter<K>`（u32/i32/f32 三个特化；`tex` 不提供 —— Get 侧指针包装出参是 `void **`，与表项类型不匹配，误用即编译失败）+ `get_typed<Spec>`，5 处回读改为 `get_typed`；T-15 增 Get 侧三条腿（表项必须存在 / 调用点数 == `kExpectedGetTypedCalls` / 语义通道）。残余：调用行与日志行**整体互换**仍绿（与 Set 侧的同类残余同型，未覆盖）。
 - ~~把生成侧 `CreateFeatureInputKey` 的字段清单收敛到同一张表~~ **已改判：延后到主链重排之后**。理由有两条：① key 的唯一使用点是 `dispatch` 的重试判据，而该处（含 key 比对）本来就要在主链重排里重写，现在改会被推翻；② 「收敛到同一张表」这个前提只对一半字段成立 —— 10 个 key 字段里 6 个与 NGX 参数 1:1（`render_w` / `render_h` → Width / Height，`display_w` / `display_h` → OutWidth / OutHeight，`perf_quality` → PerfQualityValue，`create_flags` → DLSS_Feature_Create_Flags），`render_preset` 是 1:6（`apply_render_preset` 写 6 个 preset 键），而 `color_fmt` / `output_fmt` / `is_hdr` **根本不是 NGX 参数**（前者是 DXGI 格式，后者是 `resolve_is_hdr` 的决策结果）⇒ 硬并成一张表只会造出四不像。
 
@@ -492,7 +507,7 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 **相关代码位置**
 
 - `Dx11FsrBridge/NgxParamGuard.h` 的 `enum class ParamKind`、`struct ParamSpec`、28 条 `kParamXxx` 表项、`set_typed`、`Setter<K>::fn`、`kind_value_t`。
-- `Dx11FsrBridge/NgxBackend.cpp` 的 `apply_render_preset`（6 处已迁移）、`dispatch`（tex 5 处仍走本地 `set_tex`）、`create_feature`（tex 4 处仍走本地 `set_tex`）、`diag_check_create_params`（5 个 `get_typed` 回读）、`make_feature_input_key_from`。
+- `Dx11FsrBridge/NgxBackend.cpp` 的 `apply_render_preset`（6 处已迁移）、`dispatch`（5 处 `set_tex<表项>`）、`create_feature`（4 处 `set_tex<表项>`）、`diag_check_create_params`（5 个 `get_typed` 回读）、`query_dlss_optimal_range`（4 处 `set_typed` + 2 处 `get_typed`）、`make_feature_input_key_from`。
 - `Dx11FsrBridge/NgxShapeGuardTest.cpp` 的 `check_t15`（表与调用点同集判据，靠 `table_pairs` / `code_pairs` 双向相等与 `code_matches` 的 fail-closed，另有 `NGX_VT_GUARD_LOG` 语义通道）；`check_t16`（`create_feature` 写入点 ↔ `CreateFeatureInputKey` 字段的双向交叉判据，含三张登记表）；`Dx11FsrBridge/NgxParamMap.h` 的 `CreateFeatureInputKey` 与 `same_feature_input_key`。
 
 ---
@@ -521,7 +536,7 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 
 ## 38. 收尾清理时判定「不划算」而留下的清理项（2026-12-04）
 
-**现状**：本轮重构的收尾清理已删掉 460 行死代码与重复代码（`NgxBackend.cpp` 7276 → 6816；此后「四条静默失败路径补限频日志」再 +55 行，当前 **6871**），下面四组经实测判定「收益与风险不匹配」而**主动留下**，不是遗漏。
+**现状**：本轮重构的收尾清理已删掉 460 行死代码与重复代码（`NgxBackend.cpp` 7276 → 6816；此后「四条静默失败路径补限频日志」再 +55 行，当前 **6873**），下面四组经实测判定「收益与风险不匹配」而**主动留下**，不是遗漏。
 
 **一、`g_hdr` / `set_hdr` 死状态（约 7 行）**
 - 现状：`g_hdr` 只剩「声明 + 一次回写镜像 + `set_hdr()` 定义」，全仓零读取；但 `NgxBackend.cpp` 里有 **8 处注释**在解释「为什么不能用 `g_hdr` 当 HDR 决策」。
@@ -588,7 +603,7 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 **影响**：这两处是零拷贝路径上的 D3D 调用。把守卫**恒真化 / 取反**（行数不变）之后，零拷贝的实际行为会改变
 （多做一次 `CopyResource`、或在非零拷贝帧上多绑一次 OM），而**不触发任何判据** —— `--ledger` 全绿、
 决策矩阵与形状守卫都不会红。判据全绿会被误读成「这次改动没碰判据覆盖的东西」。
-**整行删除**则行数变 6870、先被 `L1-load` 与形状守卫的行数基线拦下（那是另一回事，见第 26 节）。
+**整行删除**则行数变 6872、先被 `L1-load` 与形状守卫的行数基线拦下（那是另一回事，见第 26 节）。
 
 **推进需要**：补 2 条账本条目（整块两行、`count=1`、`criteria="E-2"`）+ 2 条 `--selfcheck` 变异
 （各自「恰好红这一条」）。补齐后 `print_usage()` 里 `--ledger` 那一档的条数必须与 `kSideEffects` 的实际条数

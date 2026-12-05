@@ -418,7 +418,7 @@ struct FileSpec
 };
 
 const FileSpec kFiles[] = {
-    {"NgxBackend.cpp", 6871},        // 0
+    {"NgxBackend.cpp", 6873},        // 0
     {"NgxParamMap.h", 387},          // 1
     {"NgxParamMap.cpp", 406},        // 2
     {"NgxParamGuard.h", 788},        // 3
@@ -714,7 +714,7 @@ bool check_t0(Ctx &c)
 //
 // T-2（宽口径，含转发包装与全部调用点）：
 //   B = 剥注释后含 NGX_VT_GUARD_LOG 的行，排除宏定义行 ⇒ >= 53（当前 53）；
-//   C = 剥注释后含 set_tex( 的行，排除 ngxguard::set_tex( 行、排除 ^inline void set_tex\( 定义行、
+//   C = 剥注释后含 set_tex< 的行，排除 ngxguard::set_tex( 行、排除 ^inline void set_tex\( 定义行、
 //       排除 #define 行 ⇒ >= 9（当前 9），且 C 的每一行都必须被「下一非空行含观测宏」配对（当前 9/9）。
 //   ★ 这两条必须同时存在：只测窄口径抓不到「转发包装的调用点漏观测」，只测宽口径抓不到
 //     「包装函数被整体删掉」。
@@ -835,7 +835,7 @@ bool check_t2(const Sources &src, Ctx &c)
     std::vector<size_t> cc;
     for (size_t i = 0; i < lines.size(); ++i)
     {
-        if (!has(lines[i], "set_tex("))
+        if (!has(lines[i], "set_tex<"))
             continue;
         if (has(lines[i], "ngxguard::set_tex("))
             continue;
@@ -2618,9 +2618,9 @@ bool check_t14(const Sources &src, Ctx &c)
 // 实测（2026-12-05）：39 处 set_* 调用（30 处 set_typed + 9 处 set_tex 本地外壳）、28 个表项、28 个 pair；已无裸 set_u32/set_i32/set_f32 写点。
 // 2026-12-03（§29 第 2 件）：另固定 7 处 get_typed（diag_check_create_params 5 + query_dlss_optimal_range 2，
 //   2026-12-05 由 5 增至 7），由 kExpectedGetTypedCalls 钉住。
-// P2 注意：若改成别的写法（先取函数指针再调用等），必须同步改四类正则（共 5 个 std::regex 对象：
-//   表项 / Set 调用点 / Get 调用点 / 日志行，其中日志行那一个 set、get 两侧共用）；
-//   否则 code_matches / get_typed_matches 计数对不上
+// P2 注意：若改成别的写法（先取函数指针再调用等），必须同步改四类正则（共 6 个 std::regex 对象：
+//   表项 / Set 调用点（typed、untyped、tex 三个）/ Get 调用点 / 日志行，其中日志行那一个
+//   set、tex、get 三侧共用）；否则 code_matches / get_typed_matches 计数对不上
 //   会 fail-closed 红，而不是静默绿。
 // ===========================================================================
 
@@ -2632,6 +2632,13 @@ bool check_t14(const Sources &src, Ctx &c)
 // 将来若合法增删 Get 侧 typed 调用，必须同步改这里：有意为之，强制改动者看一眼
 //   （与 kFiles[] 行数基线 / kBackendLines / kCheckCount 同一种基线风格）。
 constexpr size_t kExpectedGetTypedCalls = 7;
+
+// Set 侧调用点的期望计数（T-15 b 腿，2026-12-05 增）：set_typed 30 处（apply_render_preset 6 +
+//   create_feature 8 + dispatch 12 + query_dlss_optimal_range 4）+ set_tex 9 处（create_feature 4 +
+//   dispatch 5，含 reactive mask）。为什么两个数分开钉：code_matches 是三侧之和，一侧漏一处会被
+//   别处掩盖；两侧各自一个计数，才等价于 Get 侧 g2 的那颗牙。
+constexpr size_t kExpectedSetTypedCalls = 30;
+constexpr size_t kExpectedTexSetTypedCalls = 9;
 
 bool check_t15(const Sources &src, Ctx &c)
 {
@@ -2759,6 +2766,7 @@ bool check_t15(const Sources &src, Ctx &c)
     std::set<std::string> code_pairs;
     std::set<std::string> code_names;
     size_t code_matches = 0;
+    size_t typed_sites = 0;
     const std::regex typed_re(
         "(?:ngxguard::)?set_typed\\s*<\\s*(?:ngxguard::)?(kParam[A-Za-z0-9_]+)\\s*>\\s*\\("
         "\\s*[A-Za-z_][A-Za-z0-9_]*\\s*,");
@@ -2783,6 +2791,7 @@ bool check_t15(const Sources &src, Ctx &c)
         code_pairs.insert(tmacro[idx] + "|" + tkind[idx]);
         code_names.insert(tmacro[idx]);
         ++code_matches;
+        ++typed_sites;
     }
     const std::regex untyped_re(
         "(?:ngxguard::)?set_(u32|i32|f32|tex)\\s*\\(\\s*[A-Za-z_][A-Za-z0-9_]*\\s*,\\s*"
@@ -2794,6 +2803,36 @@ bool check_t15(const Sources &src, Ctx &c)
         code_pairs.insert(name + "|" + kind);
         code_names.insert(name);
         ++code_matches;
+    }
+    // 2026-12-05（§29 第 5 件）：tex 调用点改走表项模板 set_tex<表项>，与 typed 侧同构解析。
+    //   ★ 单独一份循环（不复用 untyped_re）：untyped_re 只认 set_tex( 第一实参是宏的旧形态，
+    //     迁后命中 0；模板形态的表项名在尖括号里，必须单独取。
+    size_t tex_sites = 0;
+    const std::regex tex_re(
+        "(?:ngxguard::)?set_tex\\s*<\\s*(?:ngxguard::)?(kParam[A-Za-z0-9_]+)\\s*>\\s*\\("
+        "\\s*[A-Za-z_][A-Za-z0-9_]*\\s*,");
+    for (std::sregex_iterator it(back_text.begin(), back_text.end(), tex_re), end; it != end; ++it)
+    {
+        const std::string v = (*it)[1].str();
+        size_t idx = tvar.size();
+        for (size_t i = 0; i < tvar.size(); ++i)
+        {
+            if (tvar[i] == v)
+            {
+                idx = i;
+                break;
+            }
+        }
+        if (idx == tvar.size())
+        {
+            c.bad("T-15", "代码引用了表里没有的表项: " + v + "（表漏行或写成别的标识符）");
+            ok = false;
+            continue;
+        }
+        code_pairs.insert(tmacro[idx] + "|" + tkind[idx]);
+        code_names.insert(tmacro[idx]);
+        ++code_matches;
+        ++tex_sites;
     }
     // f 语义通道（2026-12-02 增，R2-A6）：typed 调用行的下一非空行若是
     //   NGX_VT_GUARD_LOG(<宏>, ...)，则该宏必须等于该表项初始化式里的宏。编译器只看值类型，
@@ -2825,6 +2864,54 @@ bool check_t15(const Sources &src, Ctx &c)
     if (typed_logs == 0)
     {
         c.bad("T-15", "试点行都没有可对照的 NGX_VT_GUARD_LOG（语义通道判据无法变红，fail-closed）");
+        ok = false;
+    }
+    // f 语义通道（tex 侧，2026-12-05 增）：与 typed 侧同构；tex 用自己的计数器，不并进 typed_logs。
+    //   为什么必须另设覆盖闸门 tex_logs == 9：9 条 tex 日志若被整批删掉，逐条比对循环一次都不进，
+    //   只靠「不匹配才红」会安静地全绿（与 Get 侧 g2 同型的弱化）。
+    size_t tex_logs = 0;
+    for (size_t i = 0; i < back.size(); ++i)
+    {
+        std::smatch tm;
+        if (!std::regex_search(back[i], tm, tex_re))
+            continue;
+        size_t idx = 0;
+        while (idx < tvar.size() && tvar[idx] != tm[1].str())
+            ++idx;
+        size_t j = i + 1;
+        while (j < back.size() && back[j].find_first_not_of(" \t") == std::string::npos)
+            ++j;
+        std::smatch lm;
+        if (idx == tvar.size() || j == back.size() || !std::regex_search(back[j], lm, log_re))
+            continue;
+        ++tex_logs;
+        if (lm[1].str() != tmacro[idx])
+        {
+            c.bad("T-15", "tex 语义通道不符: " + tvar[idx] + " 的表项宏是 " + tmacro[idx] +
+                              "，紧跟的日志写的是 " + lm[1].str());
+            ok = false;
+        }
+    }
+    if (tex_logs != kExpectedTexSetTypedCalls)
+    {
+        c.bad("T-15", "tex 语义通道只有 " + std::to_string(tex_logs) + " 处可对照，期望 " +
+                          std::to_string(kExpectedTexSetTypedCalls) + "（判据弱化，fail-closed）");
+        ok = false;
+    }
+    // b 计数闸门（2026-12-05 增）：code_matches 是 typed + untyped + tex 之和（迁后 untyped 命中 0），
+    //   不能拿它当 30 的闸门 ⇒ set_typed 与 set_tex 各钉一个独立计数。
+    if (typed_sites != kExpectedSetTypedCalls)
+    {
+        c.bad("T-15", "Set 侧 set_typed 调用点 " + std::to_string(typed_sites) + " 处，期望 " +
+                          std::to_string(kExpectedSetTypedCalls) +
+                          " 处（有调用点回退成手写 set_*，或新增/删除后没同步 kExpectedSetTypedCalls）");
+        ok = false;
+    }
+    if (tex_sites != kExpectedTexSetTypedCalls)
+    {
+        c.bad("T-15", "Set 侧 set_tex 调用点 " + std::to_string(tex_sites) + " 处，期望 " +
+                          std::to_string(kExpectedTexSetTypedCalls) +
+                          " 处（有调用点回退成旧写法，或新增/删除后没同步 kExpectedTexSetTypedCalls）");
         ok = false;
     }
     if (code_matches == 0)
@@ -2950,9 +3037,10 @@ bool check_t15(const Sources &src, Ctx &c)
 // 为什么不直接重构 key：10 个 key 字段里只有 6 个与 NGX 参数 1:1（render_preset 是 1:6，
 //   color_fmt / output_fmt / is_hdr 根本不是 NGX 参数）⇒ 硬并成一张参数表只会造出四不像；
 //   且 key 的唯一使用点是 dispatch 的重试判据，路线图把该处（含 key 比对）排在阶段 5 重排。
-// token 文法（三种写法，**刻意不互相换算**）：
+// token 文法（四种写法，**刻意不互相换算**）：
 //   typed:kParamXxx   ← set_typed<[ngxguard::]kParamXxx>(...)
 //   macro:Xxx         ← set_tex/set_u32/set_i32/set_f32(第一实参, [ngxguard::]NVSDK_NGX_Parameter_Xxx,
+//   tex:kParamXxx     ← set_tex<[ngxguard::]kParamXxx>(...)
 //   call:apply_xxx    ← 行首缩进后紧跟的 apply_* 调用
 //   若某处从 set_typed<kParamWidth> 改写成裸 set_u32(p, NVSDK_NGX_Parameter_Width, ...)，token 从
 //   typed:Width 变成 macro:Width ⇒ 判据红并要求重新登记：写法变更本身值得确认一次。
@@ -2974,8 +3062,8 @@ bool check_t15(const Sources &src, Ctx &c)
 //   5. **不覆盖 apply_render_preset 内部**：只看到 call:apply_render_preset 一处，内部 6 个 preset 键
 //      由 T-15 兜住；
 //   6. **不覆盖 token 文法之外的写入形态**：裸 g_params->Set(...)、不在行首的 apply_*、将来新加的
-//      参数袋写入包装，都不在上面三种文法内 ⇒ 腿 b 的计数闸门只能发现「已识别写法」的漏抓与增减。
-//      改 create_feature 的写法时必须同步扩上面三条正则 —— 这是判据的已知盲区；
+//      参数袋写入包装，都不在上面四种文法内 ⇒ 腿 b 的计数闸门只能发现「已识别写法」的漏抓与增减。
+//      改 create_feature 的写法时必须同步扩上面四条正则 —— 这是判据的已知盲区；
 //   7. **「表里多一条」**：单边改动被腿 b（14≠13）与 d′ 挡住；只有「表 +1 且源码同时多一个重复
 //      站点」这种刻意双边改动才可能全绿 —— 没有为此设计负例（已知边界）；
 //   8. **第三张表 kKeyFieldExempt[] 是文档性豁免**：腿 f 只单向使用它（F1 ⊆ 映射 ∪ 豁免），
@@ -3015,10 +3103,10 @@ const KeyMapRow kCreateSetKeyMap[] = {
 const SetExemptRow kCreateSetExempt[] = {
     {"typed:kParamSubrectWidth", "由 inst.rw 直接填入，与 Width 同源同值 ⇒ 自由度已被 render_w 覆盖"},
     {"typed:kParamSubrectHeight", "由 inst.rh 直接填入，同上（render_h）"},
-    {"macro:Color", "资源句柄不是参数；尺寸变化经 inst.rw/rh 体现、格式变化经 color_fmt 体现"},
-    {"macro:Depth", "同上（尺寸经 render_w/h）"},
-    {"macro:MotionVectors", "同上"},
-    {"macro:Output", "同上（尺寸经 display_w/h）"},
+    {"tex:kParamColor", "资源句柄不是参数；尺寸变化经 inst.rw/rh 体现、格式变化经 color_fmt 体现"},
+    {"tex:kParamDepth", "同上（尺寸经 render_w/h）"},
+    {"tex:kParamMotionVectors", "同上"},
+    {"tex:kParamOutput", "同上（尺寸经 display_w/h）"},
 };
 
 // key 字段豁免（3 条）：结构体里不需要「写入点来源」的字段。★ 文档性豁免，腿 f 只单向使用。
@@ -3071,12 +3159,15 @@ bool check_t16(const Sources &src, Ctx &c)
         "(?:ngxguard::)?set_(?:tex|u32|i32|f32)\\s*\\(\\s*[A-Za-z_][A-Za-z0-9_]*\\s*,\\s*"
         "(?:ngxguard::)?NVSDK_NGX_Parameter_([A-Za-z0-9_]+)");
     const std::regex re_call("^[ \\t]+(apply_[A-Za-z0-9_]+)\\s*\\(");
+    const std::regex re_tex("(?:ngxguard::)?set_tex\\s*<\\s*(?:ngxguard::)?(kParam[A-Za-z0-9_]+)\\s*>");
 
     std::vector<std::string> sites;
     for (size_t i = span.begin; i <= span.end; ++i)
     {
         for (std::sregex_iterator it(back[i].begin(), back[i].end(), re_typed), end; it != end; ++it)
             sites.push_back("typed:" + (*it)[1].str());
+        for (std::sregex_iterator it(back[i].begin(), back[i].end(), re_tex), end; it != end; ++it)
+            sites.push_back("tex:" + (*it)[1].str());
         for (std::sregex_iterator it(back[i].begin(), back[i].end(), re_macro), end; it != end; ++it)
             sites.push_back("macro:" + (*it)[1].str());
         std::smatch cm;
@@ -3864,7 +3955,7 @@ bool check_t19(const Sources &src, Ctx &c)
             };
             static const TokenCount kTokens[] = {
                 {"log_ngx_core(", 5},  {"log_ngx_error(", 15}, {"log_gate_", 4},
-                {"qpc_us(", 6},        {"NGX_VT_GUARD_LOG", 17}, {"set_tex(", 5},
+                {"qpc_us(", 6},        {"NGX_VT_GUARD_LOG", 17}, {"set_tex<", 5},
             };
             for (const TokenCount &tc : kTokens)
             {
@@ -4085,8 +4176,8 @@ std::string mask_to_names(int mask)
 //
 // 期望变红集合（其余 18 条必须保持绿）：
 //   N1 删一条观测宏              -> T-1 T-2   （配对率 -1，观测宏总数必然 -1）
-//   N2 删外层 set_tex 调用后的宏  -> T-2 T-19  （C 的配对率破，B 也 -1 ⇒ 同一判据；T-19 腿 g 的
-//                                                NGX_VT_GUARD_LOG 17→16）
+//   N2 删外层 set_tex 调用后的宏  -> T-2 T-15 T-19 （C 的配对率破，B 也 -1 ⇒ 同一判据；T-15 的 tex
+//                                                覆盖闸门 9→8；T-19 腿 g 的 NGX_VT_GUARD_LOG 17→16）
 //   N3 常量换成字面量 9          -> T-3
 //   N4 文件末尾追加 raw == 4     -> T-4       （其余扫描类判据保持绿）
 //   N5 调用点去掉模块前缀        -> T-5
@@ -4112,7 +4203,7 @@ std::string mask_to_names(int mask)
 //                                                T-19 落地后它不再只红 T-13）
 //   N21 后端插入一处 quality_from_ratio 调用 -> T-14  （c 腿：后端剥注释后该名字 1 次）
 //   N22 .h 把 perf_quality_for_create 的声明换成定义 -> T-14  （a 腿：.h 定义 1 处；b 腿：.h 声明 0 处）
-//   N23 表里 Color 的 ParamKind 从 tex 改成 i32 -> T-15
+//   N23 dispatch 侧 Color 的模板实参换成 kParamDepth（日志不动） -> T-15
 //   N24 第 4 个 scope 文件里注释掉一个用例调用 -> T-10
 //   N25 create_feature 里插入未登记的写入点    -> T-16      （b 腿：总数 14≠13；c 腿：token 未登记）
 //   N26 key 字段三处一致改名                   -> T-16      （e 腿：映射指向的字段不存在；f 腿：新名无来源。
@@ -4249,8 +4340,7 @@ bool apply_mutation(int n, Sources &src, std::string &err)
         size_t idx = 0;
         if (!find_unique_line(src.raw[F_BACKEND],
                               "NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, gr);",
-                              "set_tex(g_params, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask", idx,
-                              err))
+                              "set_tex<ngxguard::kParamBiasCurrentColorMask>(g_params,", idx, err))
             return false;
         src.raw[F_BACKEND].erase(src.raw[F_BACKEND].begin() + static_cast<long>(idx));
         return true;
@@ -4457,10 +4547,12 @@ bool apply_mutation(int n, Sources &src, std::string &err)
     }
     case 23:
     {
-        // N23：把表里 Color 的 kind 从 tex 改成 i32（只改表，不改调用点）⇒ T-15 必须红。
-        return replace_in_line(src.raw[F_GUARD_H], "NVSDK_NGX_Parameter_Color, ParamKind::tex", nullptr,
-                               "NVSDK_NGX_Parameter_Color, ParamKind::tex",
-                               "NVSDK_NGX_Parameter_Color, ParamKind::i32", err);
+        // N23（2026-12-05，§29 第 5 件）：把 dispatch/params 侧那处 set_tex<kParamColor> 的模板实参
+        //   换成 kParamDepth、日志行不动 ⇒ T-15 的 tex 语义通道（f 腿）必须红。
+        //   ★ 不能用裸 find_unique_line()：create_feature 侧与 dispatch 侧两行字节相同（会 fail-closed）。
+        //   用 prev_needle 钉站点：该串只在 dispatch 侧 Color 的上一行出现（全仓 1 处）。
+        return replace_in_line(src.raw[F_BACKEND], "set_tex<ngxguard::kParamColor>(g_params,",
+                               "游戏纹理、另一处读池纹理是", "kParamColor", "kParamDepth", err);
     }
     case 24:
     {
@@ -4479,7 +4571,10 @@ bool apply_mutation(int n, Sources &src, std::string &err)
     case 25:
     {
         // N25（T-16 腿 b/c 的负例，2026-12-03）：在 create_feature 函数体内插入一对「Set + 观测」，
-        //   让写入点总数 13 → 14、且新 token（typed:kParamReset）未登记 ⇒ 只打红 T-16。
+        //   让写入点总数 13 → 14、且新 token（macro:Reset）未登记 ⇒ 只打红 T-16。
+        //   ★ 2026-12-05：插入的那处 Set 用**裸 set_i32** 形态而不是 set_typed<kParamReset> ——
+        //     T-15 新加了「Set 侧 set_typed 调用点 == 30」的计数闸门，插入一处 set_typed 会让它
+        //     连带变红，破坏本变异「只红 T-16」的单变量前提；裸形态只增加未登记写入点，不进该计数。
         //   ★ 锚点必须在**函数体内**且全文件唯一：kParamCreateFlags 的写点实测只有这一行。
         //     教训（计划 R1 B1）：拿 dispatch 里的行当锚点会把变异施到函数外，T-16 根本不红。
         //   ★ 成对插入：只插 Set 会先打红 T-1/T-2 的配对判据 —— 那不是本变异要证明的东西（§一.4 单变量）。
@@ -4490,7 +4585,7 @@ bool apply_mutation(int n, Sources &src, std::string &err)
             return false;
         std::vector<std::string> &raw = src.raw[F_BACKEND];
         raw.insert(raw.begin() + static_cast<long>(idx),
-                   "    ngxguard::set_typed<ngxguard::kParamReset>(g_params, 0, &gr);");
+                   "    ngxguard::set_i32(g_params, NVSDK_NGX_Parameter_Reset, 0, &gr);");
         raw.insert(raw.begin() + static_cast<long>(idx) + 1,
                    "    NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Reset, gr);");
         return true;
@@ -5003,7 +5098,7 @@ int expected_red_mask(int n)
     case 1:
         return (1 << 1) | (1 << 2);
     case 2:
-        return (1 << 2) | (1 << 18); // T-2 + T-19（删观测宏 ⇒ T-19 腿 g 的 NGX_VT_GUARD_LOG 17→16）
+        return (1 << 2) | (1 << 15) | (1 << 18); // T-2 + T-15 + T-19（T-15 tex 日志覆盖 9→8；T-19 腿 g 计数 17→16）
     case 3:
         return (1 << 3);
     case 4:
@@ -5073,7 +5168,7 @@ const char *mutation_desc(int n)
     case 1:
         return "删掉 query_dlss_optimal_range 里紧跟 set_typed(Width) 的观测宏";
     case 2:
-        return "删掉 reactive 分支里 set_tex(Input_Bias) 之后的观测宏";
+        return "删掉 reactive 分支里 set_tex<kParamBiasCurrentColorMask> 之后的观测宏";
     case 3:
         return "armed 日志行把 ngxguard::kGuardWrapperCount 换成字面量 9";
     case 4:
@@ -5115,7 +5210,7 @@ const char *mutation_desc(int n)
     case 22:
         return "NgxParamMap.h 里把 perf_quality_for_create 的声明换成 inline 定义";
     case 23:
-        return "表里 Color 的 ParamKind 从 tex 改成 i32";
+        return "dispatch 侧 set_tex<kParamColor> 的模板实参换成 kParamDepth（日志行不动）";
     case 24:
         return "第 4 个 scope 文件里注释掉一个用例调用";
     case 25:
