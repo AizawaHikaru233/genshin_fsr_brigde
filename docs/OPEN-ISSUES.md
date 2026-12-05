@@ -567,25 +567,37 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 
 **相关代码**：`Dx11FsrBridge/NgxBackend.cpp`、`Dx11FsrBridge/NgxParamGuard.h`、`Dx11FsrBridge/NgxDecisionsTest.cpp`、`Dx11FsrBridge/NgxShapeGuardTest.cpp`。
 
-
-## 39. 主链重排后仍未开工的清单收敛：参数袋读侧与生成侧统一（2026-12-04）
-
-**现状**：主链重排已落地（`ensure_init` 六段 + `dispatch` 十二步 + 18 处失败返回全部有具名归属）。原计划排在它之后的两条**清单收敛**工作中，**第一条（生成侧 `CreateFeatureInputKey` 的字段清单）已关闭**（见「已解决」一节），只剩一条尚未开工：
-
-- **参数袋读侧清单与生成侧统一**：`NgxParamMap.h` 的 `ParamKind` / `Getter` 侧与 key 的字段名各维护一份，新增字段时容易只改一侧。
-
-**影响**：不新增字段就不会出问题。一旦要加字段（新的 HDR 形态、新的格式位、新的 quality 维度），**「生成的字段清单漏改」这一形态已由形状守卫的 T-6 挡住**（六处手抄的字段集合两两互校，任一处漏字段即红）；剩下的失败形态是**该重建时不重建** —— 画面停在旧尺寸/旧格式，而日志里 key 看起来「没变」，与「本来就不该变」无法区分。
-
-**推进需要**：先定「字段清单单一来源」落在哪个头（`NgxDecisions.h` 的 `CreateFeatureInputKey` 旁，还是 `NgxParamMap.h`），再按 L1 走计划与独立审核。
-
-**相关代码位置**
-
-- `Dx11FsrBridge/NgxBackend.cpp` 的 `make_feature_input_key_from()` / `make_feature_input_key()`
-- `Dx11FsrBridge/NgxParamMap.h` 的 `same_feature_input_key()` 声明与 `ParamKind` / `Getter` 定义
-
 ---
 
 ## 已解决
+
+### 参数袋读侧的「回读覆盖」由形状守卫覆盖（原 §39 第二件，2026-12-05）
+
+**解决提交**：《test(ngx): create_feature 写入点增加回读覆盖判据》（`git log --oneline --grep="create_feature 写入点增加回读覆盖判据"` 可定位）
+
+**结论**：`Dx11FsrBridge/NgxShapeGuardTest.cpp` 的 `check_t16` 新增腿 i（回读覆盖）：
+从 `NgxBackend.cpp` 的 `diag_check_create_params` 函数体区间解析出「已回读」的参数表项集合
+（`get_typed<ngxguard::kParamXxx>`），`create_feature` 的 13 个写入点每一个都必须
+「在回读集合里」或「在新增的 `kReadBackExempt` 表里写明为什么不回读」，否则变红。
+实测：**回读 5 处 / 写入点 13 处 / 豁免 8 条**。另配两条正对照（回读集合 < 3 处即红；
+回读项必须对得上某个 `typed:` 写入点）与一条反向核对（豁免表里的 token 必须真的出现在
+写入点里），防止「作用域读空反而更容易全绿」与「豁免表腐烂后留着死条目」。
+`--selfcheck` 增一条变异（把第一对回读成对改成 `kParamReset`），只让这一条判据变红；
+`kCheckCount` 不变（仍 19 条判据）。
+
+**已知边界**（如实记录，不夸大）：
+- 本腿只保证「每个写入点都有回读或被明确豁免」，**不保证**回读的期望值来源正确（拿到哪个值、
+  与谁比），也**不保证**新增回读调用在真机不会误报；
+- **`kParamCreateFlags` 的 Get 回读未做、也未在真机验证** —— 这是**已知缺口**，不是已解决：
+  本腿只是让它显式出现在豁免表里，理由写的是「误报会走 `set_mismatch` ⇒ `g_release_all`，
+  代价远大于收益」；`kParamSubrectWidth` / `kParamSubrectHeight` 同理（与 Width/Height 同源同值，
+  回读 Width/Height 已覆盖同源风险）；
+- 4 个 `tex:` 写入点与 `call:apply_render_preset` 是**整体豁免**：`tex` 无法用 `get_typed` 回读
+  （`Getter<tex>` 不存在，Get 侧出参是 `void **`），`apply_render_preset` 一次调用写 6 个 preset 键；
+- 豁免理由的语义正确性无法机械验证，只能人复核（与 T-16 既有的 6 条写入点豁免同性质）。
+
+**为什么先做判据、不直接加回读**：新增真实回读会改变 `set_mismatch` 的触发面（误报即整局放手），
+必须实机验证；本条只把「该不该回读」变成必须做的决定，不改任何运行时行为。
 
 ### 生成侧 `CreateFeatureInputKey` 的字段清单改由形状守卫覆盖（原 §39 第一件，2026-12-05）
 
@@ -1335,7 +1347,7 @@ create_feature ok=1 preset=0 rc=0x1
 
 **验证**：`ctest` 8 项全绿（`NgxShapeGuardTest` / `NgxShapeGuardTestSelfCheck` / `NgxDecisionsTest` / `NgxDecisionsLedgerSelftest` / `NgxParamMapTest` / `NgxProviderPickTest` / `NgxFeatureGateTest` / `NgxDepthSrvFmtTest`）；release DLL 758,272 → 758,784 B（+512 B，四条日志的字符串与分支），`DllMain` 归属不变；E2 实机冷启动 593 行、三条新日志 **0 命中**、`eval ok=0` 0 次、黄金段 **45 行 `PASS ×3`** 且与改动前逐行 diff = 0 —— 即健康会话完全不受影响。
 
-**剩余**：原 §37 的第 3 项（字段清单收敛 / 参数袋读侧统一）未开工，已另立 §39。
+**剩余**：原 §37 的第 3 项（字段清单收敛 / 参数袋读侧统一）未开工，已另立 §39；§39 已于 2026-12-05 关闭（见「已解决」节的「参数袋读侧的回读覆盖」条）。
 
 ### 深度格式映射表的两份表差异与未覆盖格式族：决定维持现状（原 §32，2026-12-04）
 

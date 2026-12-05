@@ -21,7 +21,7 @@
 //   ⇒ 它不能替代实机验证，也不声称任何行为等价：形状未退化 ≠ 行为正确。
 //
 // 证据自证（一个从不变红的判据与没有判据等价）：
-//   · --selfcheck：在**内存副本**上对真实源码施加 42 个变异，逐个断言「变红集合 == 期望集合」；
+//   · --selfcheck：在**内存副本**上对真实源码施加 43 个变异，逐个断言「变红集合 == 期望集合」；
 //   · --lexselftest：9 个剥注释器样例（字符串里出现注释符、原始字符串必须 FAIL 等）；
 //   · fail-closed：源目录空 / 缺文件 / 行数与基线不符一律 FAIL，绝不「读到 0 行 ⇒ 0 命中 ⇒ 通过」；
 //   · 正对照：每条「0 命中」判据都配一条「同一正则在有命中处必须命中」的对照；
@@ -29,7 +29,7 @@
 //
 // 用法：
 //   NgxShapeGuardTest <源码目录>                扫描真实源码，全绿返回 0
-//   NgxShapeGuardTest --selfcheck <源码目录>    先跑真实源码，再跑 42 个内存变异 + fail-closed + ±1 标定
+//   NgxShapeGuardTest --selfcheck <源码目录>    先跑真实源码，再跑 43 个内存变异 + fail-closed + ±1 标定
 //   NgxShapeGuardTest --lexselftest             只跑剥注释器的 9 个样例
 //   源码目录缺失时按 argv[1] → __FILE__ 所在目录 → 环境变量 NGX_SOURCE_DIR 三条兜底，全失败即 FAIL；
 //   argv[1] 给了但不可用时会打一行 warning 再兜底（不许「静默换目录、来源只在最后一行」）。
@@ -2774,7 +2774,9 @@ bool check_t14(const Sources &src, Ctx &c)
 //     g2 解析到的 get_typed 调用点数必须恰好等于 kExpectedGetTypedCalls（漏迁/多迁都红）；
 //     g3 语义通道：get_typed 调用行的下一非空行若是 NGX_VT_GUARD_LOG(<宏>, ...)，
 //        该宏必须等于表项宏（仅日志行不动时，同 kind 换表项会红；调用行与日志行**整体互换**
-//        仍绿 —— 与 Set 侧 R2b 同型的残余，未覆盖）。
+//        仍绿 —— 与 Set 侧 R2b 同型的残余，本腿不覆盖）。
+//        ★ 2026-12-05 补：整体互换会让被换掉的那个写入点**失去回读**（回读集合是集合，
+//          重复项不计数）⇒ T-16 腿 i 咬得住，N43 就是这一形态。
 //   ★ Get 侧不并入 c 的 code_pairs/table_pairs，也不扩 untyped_re：NgxBackend.cpp 另有
 //     6 处 get_* 用的参数名（SuperSampling_Available / DLSSOptimalSettingsCallback /
 //     DLSS_Get_Dynamic_Max/Min_Render_Width/Height）不在 28 条表里，纳入会造假红
@@ -3210,7 +3212,7 @@ bool check_t15(const Sources &src, Ctx &c)
 //   call:apply_xxx    ← 行首缩进后紧跟的 apply_* 调用
 //   若某处从 set_typed<kParamWidth> 改写成裸 set_u32(p, NVSDK_NGX_Parameter_Width, ...)，token 从
 //   typed:Width 变成 macro:Width ⇒ 判据红并要求重新登记：写法变更本身值得确认一次。
-// 判据（7 条腿，任一腿红 ⇒ T-16 红）：
+// 判据（8 条腿，任一腿红 ⇒ T-16 红）：
 //   a  剥注释后后端文本里 ^static bool create_feature\( 恰好 1 处，且函数体可定位（否则直接红）；
 //   b  函数体内解析到的写入点**总数** == 映射表条数 + 豁免点表条数（两个数字由 sizeof 派生）；
 //   c  每个解析到的 token 必须已登记（映射表 ∪ 豁免点表）；
@@ -3218,14 +3220,19 @@ bool check_t15(const Sources &src, Ctx &c)
 //   e  每条映射的 key_field 必须真的在结构体字段集 F1 里；
 //   f  F1 的每个字段必须有来源（映射表 key_field ∪ key 字段豁免表）；
 //   g  |F1| == kKeyFieldCount（字段数基线）。
-// 负例对照（SDS §2.5，每条腿都有可执行负例）：a←selfcheck 8a；b/c←N25；d′←N27；
+//   i  回读覆盖（2026-12-05；腿名沿用计划里的 i：本条现有 a–g、d′ 是 a 的衍生，h 已被 T-19
+//      的 `#if` / `#endif` 腿占用）：每个写入点必须「已被 diag_check_create_params 回读」或在
+//      kReadBackExempt 里写明理由。另配两条正对照（回读集合 < 3 处 ⇒ 红；回读项必须对得上
+//      typed: 写入点）与一条反向核对（豁免表里的 token 必须真的出现在写入点里）。
+// 负例对照（SDS §2.5，每条腿都有可执行负例）：a←selfcheck 8a；b/c←N25；d′←N27；i←N43；
 //   e←N26；f←N26 / N7 / N13；g←8b / N7 / N13。
 // ★ 边界（不得夸大，与 SDS §7 同一口径）：
 //   1. 这是**文本判据**：只证明「源码写入点 ↔ 登记表、结构体字段 ↔ 来源」对得上，不证明运行时行为；
 //   2. 豁免理由的语义正确性只能人复核，判据查不出来；
 //   3. ~~**不覆盖填值链路**~~ **已由 T-6 的 F4 覆盖（2026-12-05）**：只覆盖「每个字段都被赋值过」，
 //      不覆盖来源对错；`perf_quality` 与 `is_hdr` 两处另有来源锚，其余 8 个字段的来源仍看不见；
-//   4. **不覆盖回读**：diag_check_create_params 的 get_typed 与 Set 是否同源，不在本判据范围；
+//   4. **不覆盖回读的期望值来源**：腿 i 只保证「每个写入点有回读或被明确豁免」，不保证回读
+//      拿到哪个值、与谁比（即与 Set 是否同源），也不保证新增回读在真机不会误报；
 //   5. **不覆盖 apply_render_preset 内部**：只看到 call:apply_render_preset 一处，内部 6 个 preset 键
 //      由 T-15 兜住；
 //   6. **不覆盖 token 文法之外的写入形态**：裸 g_params->Set(...)、不在行首的 apply_*、将来新加的
@@ -3235,6 +3242,13 @@ bool check_t15(const Sources &src, Ctx &c)
 //      站点」这种刻意双边改动才可能全绿 —— 没有为此设计负例（已知边界）；
 //   8. **第三张表 kKeyFieldExempt[] 是文档性豁免**：腿 f 只单向使用它（F1 ⊆ 映射 ∪ 豁免），
 //      表里多写一行不会红；它不参与站点计数、也没有专属负例。
+//   9. **回读缺口本身没有被消除**：kParamCreateFlags / kParamSubrectWidth / kParamSubrectHeight
+//      三处仍没有回读，腿 i 只是让它们**显式**出现在 kReadBackExempt 里并写明理由；
+//      `kParamCreateFlags` 的 Get 回读**未在真机验证过**（误报会走 set_mismatch ⇒
+//      g_release_all），属已知缺口，不是已解决。
+//  10. **第四张表 kReadBackExempt[] 与 kKeyFieldExempt 不同**：腿 i 双向使用它（表里多一条 ⇒
+//      红）；且 macro: / call: 两类 token 只查豁免表、不与回读集合比（名字空间不同）；
+//      豁免理由的正确性仍是人复核项，判据查不出来。
 // ===========================================================================
 struct KeyMapRow
 {
@@ -3246,6 +3260,12 @@ struct SetExemptRow
 {
     const char *token;
     const char *reason;      // 必须写清「为什么这个写入点不需要进 key」
+};
+
+struct ReadBackExemptRow
+{
+    const char *token;       // 与 kCreateSetKeyMap / kCreateSetExempt 同一 token 文法
+    const char *why;         // 必须写清「为什么这个写入点不回读」（不是「不需要」）
 };
 
 struct KeyFieldExemptRow
@@ -3276,6 +3296,22 @@ const SetExemptRow kCreateSetExempt[] = {
     {"tex:kParamOutput", "同上（尺寸经 display_w/h）"},
 };
 
+// 回读豁免（8 条）：这 8 个写入点不回读，理由必须成立 —— 新增写入点若既不回读也不在这里 ⇒ 腿 i 红。
+//   ★ 理由必须是真的（§二.2）：kParamCreateFlags 那条是「没做且未在真机验证」，不是「不需要」。
+const ReadBackExemptRow kReadBackExempt[] = {
+    {"typed:kParamCreateFlags",
+     "Get 回读未在真机验证过；误报会走 set_mismatch ⇒ g_release_all（整局放手），代价远大于收益"},
+    {"typed:kParamSubrectWidth", "与 Width 同源同值（都由 inst.rw 填入），回读 Width 已覆盖同源风险"},
+    {"typed:kParamSubrectHeight", "与 Height 同源同值，同上"},
+    {"tex:kParamColor",
+     "tex 无法用 get_typed 回读（Getter<tex> 不存在；Get 侧出参是 void **），且资源句柄不是可比较的值"},
+    {"tex:kParamDepth", "同上"},
+    {"tex:kParamMotionVectors", "同上"},
+    {"tex:kParamOutput", "同上"},
+    {"call:apply_render_preset",
+     "一次调用写 6 个 preset 键；逐个回读属另一个话题（preset 写错的表现是画面档位不对，不是静默丢弃）"},
+};
+
 // key 字段豁免（3 条）：结构体里不需要「写入点来源」的字段。★ 文档性豁免，腿 f 只单向使用。
 const KeyFieldExemptRow kKeyFieldExempt[] = {
     {"color_fmt", "不是 NGX 参数；决定 Create.Flags 的 IsHDR 位来源与资源池建法"},
@@ -3287,6 +3323,9 @@ const KeyFieldExemptRow kKeyFieldExempt[] = {
 constexpr size_t kCreateSetKeyMapCount = sizeof(kCreateSetKeyMap) / sizeof(kCreateSetKeyMap[0]);
 constexpr size_t kCreateSetExemptCount = sizeof(kCreateSetExempt) / sizeof(kCreateSetExempt[0]);
 constexpr size_t kExpectedCreateFeatureSetSites = kCreateSetKeyMapCount + kCreateSetExemptCount;
+
+// 回读豁免表条数（腿 i）：同样从表派生 —— 不许在 note 行或判定里写死第二个 8。
+constexpr size_t kReadBackExemptCount = sizeof(kReadBackExempt) / sizeof(kReadBackExempt[0]);
 
 bool check_t16(const Sources &src, Ctx &c)
 {
@@ -3390,6 +3429,87 @@ bool check_t16(const Sources &src, Ctx &c)
         }
     }
 
+    // i 回读覆盖（2026-12-05）：写入点必须「已被 diag_check_create_params 回读」或在
+    //   kReadBackExempt 里写明为什么不回读 —— 回读是 Set 被 NGX 静默丢弃时**唯一**的发现手段
+    //   （Ffx12CameraNear：名字看着合理、NGX 未定义、Set 被直接丢弃），漏一个写入点就等于那一格
+    //   永远没人查。
+    //   两侧名字空间不同，判定口径**写死**（照字面拿 token 去比回读集合会把 8 条豁免全判成未覆盖）：
+    //     · typed: / tex: 取**裸表项名**（kParamXxx）与回读集合比；
+    //     · macro: / call: 只查豁免表 —— 宏后缀、以及「一次调用写 6 个 key」都不在 get_typed 的
+    //       表项名空间里，硬比必然假红。
+    std::set<std::string> readback;
+    {
+        const std::regex re_diag_def("^static void diag_check_create_params\\(");
+        const std::regex re_diag_get("get_typed<ngxguard::(kParam[A-Za-z0-9_]+)>");
+        size_t dd = 0;
+        size_t dd_hits = 0;
+        for (size_t i = 0; i < back.size(); ++i)
+        {
+            if (line_matches(trim_copy(back[i]), re_diag_def))
+            {
+                ++dd_hits;
+                dd = i;
+            }
+        }
+        Span dspan;
+        if (dd_hits != 1 || !block_span(back, dd, dspan))
+        {
+            c.bad("T-16", "diag_check_create_params 定义行命中 " + std::to_string(dd_hits) +
+                              " 行（要求恰好 1 行）或函数体定位失败 ⇒ 回读集合读不到，按 fail-closed"
+                              " 报红（不许「读不到 ⇒ 0 处 ⇒ 恰好覆盖」）");
+            ok = false;
+        }
+        else
+        {
+            for (size_t i = dspan.begin; i <= dspan.end; ++i)
+                collect_group1(back[i], re_diag_get, readback);
+            // 正对照 ①：回读集合塌成空/个位数时「覆盖」反而更容易成立，必须报红。
+            if (readback.size() < 3)
+            {
+                c.bad("T-16", "diag_check_create_params 区间内只解析到 " +
+                                  std::to_string(readback.size()) +
+                                  " 处 get_typed（< 3 ⇒ 作用域或正则失效，判据无法变红）");
+                ok = false;
+            }
+            // 正对照 ②：回读项必须对得上某个 typed: 写入点（防回读集合漂移到无关表项后仍然「覆盖」）。
+            for (const std::string &rb : readback)
+            {
+                if (site_set.count("typed:" + rb) == 0)
+                {
+                    c.bad("T-16", "回读项 " + rb +
+                                      " 在 create_feature 里没有对应的 typed: 写入点（回读集合已漂移）");
+                    ok = false;
+                }
+            }
+            std::set<std::string> rb_exempt;
+            for (const ReadBackExemptRow &r : kReadBackExempt)
+                rb_exempt.insert(r.token);
+            // 漏项：既没回读也不在豁免表 ⇒ 一条一报。
+            for (const std::string &t : site_set)
+            {
+                std::string name = t;
+                if (t.compare(0, 6, "typed:") == 0 || t.compare(0, 4, "tex:") == 0)
+                    name = t.substr(t.find(':') + 1);
+                if (readback.count(name) == 0 && rb_exempt.count(t) == 0)
+                {
+                    c.bad("T-16", "写入点既没有回读也没有豁免理由: " + t +
+                                      "（要么补回读，要么在 kReadBackExempt 里写明为什么不回读）");
+                    ok = false;
+                }
+            }
+            // 反向：豁免表里的 token 必须真的出现在写入点里（防豁免表腐烂后留着死条目）。
+            for (const ReadBackExemptRow &r : kReadBackExempt)
+            {
+                if (site_set.count(r.token) == 0)
+                {
+                    c.bad("T-16", "回读豁免表登记了 " + std::string(r.token) +
+                                      "，但 create_feature 函数体里没有这个写入点");
+                    ok = false;
+                }
+            }
+        }
+    }
+
     // e / f / g 需要 F1（结构体 key 字段集）。解析失败（定义行/结束行缺失）已经 bad 过一条，
     //   这里继续跑 e/f/g 会再报若干条 —— 属 normal 方向的 fail-closed，不清洗。
     std::set<std::string> f1;
@@ -3435,7 +3555,9 @@ bool check_t16(const Sources &src, Ctx &c)
 
     c.note("[T-16] 写入点 " + std::to_string(sites.size()) + " 处（映射 " +
            std::to_string(kCreateSetKeyMapCount) + " / 豁免 " +
-           std::to_string(kCreateSetExemptCount) + "）| key 字段 " + std::to_string(f1.size()) +
+           std::to_string(kCreateSetExemptCount) + "）| 回读 " + std::to_string(readback.size()) +
+           " 处 / 写入点 " + std::to_string(sites.size()) + " 处 / 豁免 " +
+           std::to_string(kReadBackExemptCount) + " 条 | key 字段 " + std::to_string(f1.size()) +
            " 个");
     return ok;
 }
@@ -4335,7 +4457,7 @@ std::string mask_to_names(int mask)
 }
 
 // ===========================================================================
-// 十八、内存变异：42 个自证负例
+// 十八、内存变异：43 个自证负例
 //
 // 每个变异只改**内存里的副本**（不写盘），施加后重跑全部 19 条判据，断言变红集合**恰好等于**
 // 期望集合。期望集合写死的理由：一个变异若顺带让别的判据变红，说明判据之间耦合了，
@@ -4388,7 +4510,7 @@ std::string mask_to_names(int mask)
 //   N34 observe_proxy 前插一行 switch (ctx.obs.ok)          -> T-17  （d 腿：switch 的语句体，缩进仍是 4 ——
 //                                                                    R2 复核实测的关键字盲区 p_switch）
 // ===========================================================================
-constexpr int kMutationCount = 42;
+constexpr int kMutationCount = 43;
 
 bool find_unique_line(const std::vector<std::string> &lines, const char *needle, const char *prev_needle,
                       size_t &idx, std::string &err)
@@ -5300,6 +5422,44 @@ bool apply_mutation(int n, Sources &src, std::string &err)
         //   自带唯一性 fail-closed（命中 != 1 行即失败），不靠人工盯着锚点。
         return replace_in_line(src.raw[F_BACKEND], "k.is_hdr", nullptr, "k.is_hdr", "k.is_hdrr", err);
     }
+    case 43:
+    {
+        // N43（T-16 腿 i 的负例，2026-12-05）：diag_check_create_params 里第一对回读
+        //   get_typed<kParamWidth> + 紧跟的观测宏**成对**改成 kParamReset / NVSDK_NGX_Parameter_Reset。
+        //   效果：回读集合从 {Width,Height,OutWidth,OutHeight,PerfQualityValue} 变成
+        //   {Reset,Height,OutWidth,OutHeight,PerfQualityValue} ⇒ typed:kParamWidth 既没回读也不在
+        //   豁免表 ⇒ 腿 i 红（只红 T-16）。
+        //   ★ 必须成对改：只改模板实参时观测行仍是 ..._Width ⇒ T-15 的 g3 语义通道（表项宏 vs
+        //     日志宏）跟着红，掩码变成 (1<<15)|(1<<16)、N43 MISMATCH。成对改后 g3 两侧仍一致。
+        //   ★ 锚点不能用观测行：NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Width, gr); 全文件 4 处；
+        //     用 get_typed<ngxguard::kParamWidth> 那一行（全文件 1 处）定位，再改它的下一行。
+        std::vector<std::string> &raw = src.raw[F_BACKEND];
+        size_t idx = 0;
+        if (!find_unique_line(raw, "get_typed<ngxguard::kParamWidth>", nullptr, idx, err))
+            return false;
+        if (idx + 1 >= raw.size() ||
+            !has(raw[idx + 1], "NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Width,"))
+        {
+            err = "N43 回读调用行的下一行不是 NVSDK_NGX_Parameter_Width 的观测行（回读序列已变）";
+            return false;
+        }
+        const size_t get_pos = raw[idx].find("kParamWidth>");
+        if (get_pos == std::string::npos)
+        {
+            err = "N43 回读调用行里找不到 kParamWidth>";
+            return false;
+        }
+        raw[idx].replace(get_pos, std::strlen("kParamWidth>"), "kParamReset>");
+        const size_t log_pos = raw[idx + 1].find("NVSDK_NGX_Parameter_Width");
+        if (log_pos == std::string::npos)
+        {
+            err = "N43 观测行里找不到 NVSDK_NGX_Parameter_Width";
+            return false;
+        }
+        raw[idx + 1].replace(log_pos, std::strlen("NVSDK_NGX_Parameter_Width"),
+                              "NVSDK_NGX_Parameter_Reset");
+        return true;
+    }
     default:
         err = "未知变异编号";
         return false;
@@ -5373,6 +5533,8 @@ int expected_red_mask(int n)
         return (1 << 18); // T-19 = kCheckNames[18]
     case 42:
         return (1 << 6); // T-6 = kCheckNames[6]
+    case 43:
+        return (1 << 16); // T-16 = kCheckNames[16]（腿 i：Width 失去回读；成对改名故 T-15 仍绿）
     default:
         return 0;
     }
@@ -5466,6 +5628,8 @@ const char *mutation_desc(int n)
         return "删掉 dispatch_step_instance 里的 c.dev = nullptr;";
     case 42:
         return "填值点把 k.is_hdr 改名成结构体里没有的 k.is_hdrr";
+    case 43:
+        return "diag_check_create_params 里第一对回读（get_typed + 观测宏）整体改成 kParamReset";
     default:
         return "?";
     }
