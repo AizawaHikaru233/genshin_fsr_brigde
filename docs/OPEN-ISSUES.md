@@ -545,7 +545,7 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 **一、`g_hdr` / `set_hdr` 死状态（约 7 行）**
 - 现状：`g_hdr` 只剩「声明 + 一次回写镜像 + `set_hdr()` 定义」，全仓零读取；但 `NgxBackend.cpp` 里有 **8 处注释**在解释「为什么不能用 `g_hdr` 当 HDR 决策」。
 - 影响：无功能影响；留着会让人以为它还有语义。
-- 推进需要：删变量时必须同时重写那 8 处注释（否则注释变成悬空指代）、并删掉 `NgxDecisionsTest` 里一条钉 `g_hdr =` 出现次数的账本条目（账本 **44 → 43**）。
+- 推进需要：删变量时必须同时重写那 8 处注释（否则注释变成悬空指代）、并删掉 `NgxDecisionsTest` 里一条钉 `g_hdr =` 出现次数的账本条目（账本 **48 → 47**）。
 - 相关代码：`Dx11FsrBridge/NgxBackend.cpp` 的 `g_hdr` 声明、`resolve_is_hdr` 的回写行、`set_hdr` 定义；`Dx11FsrBridge/NgxBackend.h` 的 `set_hdr` 声明。
 
 **二、`feature_fail_key_valid` 的三次读取（约 −2 行）**
@@ -586,41 +586,25 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 
 ---
 
-## 40. 账本未登记的两处 D3D 副作用（守卫与语句都不在任何条目里）
-
-**现状**：`kSideEffects` 里有两条零拷贝路径的 D3D 调用**整个副作用**都没有入账 —— 不是「守卫行没被钉住」，
-而是它连同语句本身都不在任何条目里（`--ledger` 的 44 条中没有任何一条的 `stmt` 命中这两处）：
-
-- `Dx11FsrBridge/NgxBackend.cpp` 的 `if (!inst.zc_in_ok)` 守卫 `ctx->CopyResource(inst.color.Get(), in.color);`
-  （守卫无花括号，被守卫语句紧跟其下一行，整块即两行）；
-- 同文件的 `if (inst.zc_out_ok)` 守卫 `om_guard.save_and_unbind(ctx);`（同形：守卫无花括号，整块两行）。
-
-两处的 `zc_in_ok` / `zc_out_ok` 是零拷贝判定（`zc_evaluate`）的观察结果：前者表示本帧 Color 直接指向游戏的
-`in.color`，后者表示本帧 Output 直接指向游戏的 `in.output_target`。
-
-**为什么不并入第 26 节**：第 26 节讲的是「守卫条件行没有被钉住」—— 它成立的前提是该副作用**已经有**账本条目
-（E-4354 / E-6180 / E-6588 钉的都是「语句已在账本里」的站点）。这两处是「整个副作用没入账」，
-属第 24 节的方法学缺口，不是同一类问题。按第 24 节的口径，补法应为：先把「守卫行 + 被守卫的语句」作为
-**一条连续整块站点条目**补进 `kSideEffects`（两处的 `count` 均为 1、`criteria` 均为 `E-2`），
-再各配一条**对抗变异**证明「改坏必红」（各自「恰好红这一条」）。
-
-**影响**：这两处是零拷贝路径上的 D3D 调用。把守卫**恒真化 / 取反**（行数不变）之后，零拷贝的实际行为会改变
-（多做一次 `CopyResource`、或在非零拷贝帧上多绑一次 OM），而**不触发任何判据** —— `--ledger` 全绿、
-决策矩阵与形状守卫都不会红。判据全绿会被误读成「这次改动没碰判据覆盖的东西」。
-**整行删除**则行数变 6872、先被 `L1-load` 与形状守卫的行数基线拦下（那是另一回事，见第 26 节）。
-
-**推进需要**：补 2 条账本条目（整块两行、`count=1`、`criteria="E-2"`）+ 2 条 `--selfcheck` 变异
-（各自「恰好红这一条」）。补齐后 `print_usage()` 里 `--ledger` 那一档的条数必须与 `kSideEffects` 的实际条数
-同步（见该函数里 `A-4 … 条 + A-5 … 条 + A-6 … 条 = … 条` 那一句，改条目时必须一起改）。
-
-**相关代码位置**
-
-- `Dx11FsrBridge/NgxDecisionsTest.cpp`：`kSideEffects`（条目集合）与 `--selfcheck` 的变异集。
-- `Dx11FsrBridge/NgxBackend.cpp`：`:6384` 的 `if (!inst.zc_in_ok)`（颜色方向）与 `:6573` 的 `if (inst.zc_out_ok)`（OM 绑定）两处。
-
----
-
 ## 已解决
+
+### 零拷贝三条 D3D 副作用入账（原 §40，2026-12-05）
+
+**解决提交**：《fix(ngx): 零拷贝三条 D3D 副作用入账》（`git log --oneline --grep=零拷贝三条 D3D 副作用入账` 可定位）
+
+**结论**：
+- `kSideEffects` 44 → **48** 条：颜色方向的「守卫 + `CopyResource`」、输出方向的「守卫 + `save_and_unbind`」、
+  输出方向回写的「守卫 + `{`」与「语句本身」共 4 条，各 `count=1`、`criteria=E-2`；
+- 4 条 `--selfcheck` 变异（守卫取反 / 恒真化 / 回写守卫取反 / 回写实参互换）各自「恰好红这一条」；
+  `--selfcheck` 的 checks 由 92 增至 **108**。
+
+**为什么是三条不是两条**：原条目只列了颜色方向的 `CopyResource` 与输出方向的 `save_and_unbind` 两处。
+计划审核实测发现输出方向的整纹理回写（`if (!inst.zc_out_ok)` 守卫 + `CopyResource`）同样未入账 ——
+补完前两处后把该守卫取反 / 恒真化，46 条账本仍全绿 ⇒ 一并入账。
+
+**已知边界**：
+- `count=1` 是「恰好等于」，将来别处出现同样两行文本会误红；
+- `#if` 诊断分支的同类调用（`dispatch_step_inputs` 的 `:6369-6384`）仍未入账，本次只钉 release 分支。
 
 ### 发布构建 Present 钩子策略定案与 `TransparentJitterHook` 帧号回退修复（原 §9，2026-12-04）
 

@@ -78,7 +78,7 @@
 //     让账本对上壳侧两个 inst.zc_reason_* 写入点。输出方向的 in_om_set=true 那一格按纯层语义期望
 //     om_bound，登记为**防御性输入**、不得当活证据；「壳对输出恒传 false」是 E0 / 代码审核（账本第
 //     ⑩ 条钉那一行实参），夹具不断言。
-//   --selfcheck 变异自证：A-1 两条 + A-3 四条 + A-4 五条 + A-5 六条 + A-6 六条（共 23 条）内存变异副本
+//   --selfcheck 变异自证：A-1 两条 + A-3 四条 + A-4 五条 + A-5 六条 + A-6 十条（共 27 条）内存变异副本
 //     必须被各自的矩阵抓红（A-3-M3/M4、A-4-M3/M4/M5 直接改 NgxBackend.cpp 的剥注释文本、
 //     走账本判据），且红行带
 //     field / expected / actual / input 四要素（不放宽成「只要红了就算」）。
@@ -2644,6 +2644,92 @@ bool run_decision_selftest(const std::string &dir)
         }
     }
 
+    // A-6-M7（2026-12-05，OPEN-ISSUES 原 §40）：颜色方向零拷贝守卫取反（`!inst.zc_in_ok` → `inst.zc_in_ok`）。
+    //   行数不变、行为反过来（zc 帧才拷、非 zc 帧不拷）；§40 记的正是「这条判据补之前全绿」。
+    //   锚点用两行整块：单看 `if (!inst.zc_in_ok)` 会命中两次（诊断分支 + release 分支）而不唯一。
+    {
+        std::vector<std::string> fails;
+        std::string err;
+        const bool only_one = run_ledger_mutation(
+            dir,
+            "    if (!inst.zc_in_ok)\n        ctx->CopyResource(",
+            "    if (inst.zc_in_ok)\n        ctx->CopyResource(", fails, err);
+        if (!err.empty())
+            std::printf("  [A-6-M7] 变异载入失败：%s\n", err.c_str());
+        std::printf("  [A-6-M7] 账本失败=%zu（期望恰好 1 条）\n", fails.size());
+        expect_red(fails, "cand=A-6", "expected=1 actual=0",
+                   "    if (!inst.zc_in_ok)", "A-6-M7 颜色方向零拷贝守卫取反");
+        if (!only_one && !fails.empty())
+        {
+            ++failures;
+            std::printf("  FAIL [A-6-M7] 只红这一条：实测 %zu 条\n", fails.size());
+        }
+    }
+
+    // A-6-M8（2026-12-05，OPEN-ISSUES 原 §40）：输出方向 OM 解绑守卫恒真化（`if (inst.zc_out_ok)` → `if (true)`）。
+    //   行数不变、每帧都做一次 OM 解绑；§40 记的另一半。
+    {
+        std::vector<std::string> fails;
+        std::string err;
+        const bool only_one = run_ledger_mutation(
+            dir,
+            "    if (inst.zc_out_ok)\n        om_guard.save_and_unbind(ctx);",
+            "    if (true)\n        om_guard.save_and_unbind(ctx);", fails, err);
+        if (!err.empty())
+            std::printf("  [A-6-M8] 变异载入失败：%s\n", err.c_str());
+        std::printf("  [A-6-M8] 账本失败=%zu（期望恰好 1 条）\n", fails.size());
+        expect_red(fails, "cand=A-6", "expected=1 actual=0",
+                   "    if (inst.zc_out_ok)", "A-6-M8 输出方向零拷贝守卫恒真化");
+        if (!only_one && !fails.empty())
+        {
+            ++failures;
+            std::printf("  FAIL [A-6-M8] 只红这一条：实测 %zu 条\n", fails.size());
+        }
+    }
+
+    // A-6-M9（2026-12-05，计划审核实测发现的第三处）：`if (!inst.zc_out_ok)` 取反。
+    //   取反后 zc 帧反而拷回、非 zc 帧不拷 —— 正是 `:6704-6707` 注释说的「用上一帧旧图覆盖 NGX 结果」。
+    {
+        std::vector<std::string> fails;
+        std::string err;
+        const bool only_one = run_ledger_mutation(
+            dir,
+            "    if (!inst.zc_out_ok)\n    {",
+            "    if (inst.zc_out_ok)\n    {", fails, err);
+        if (!err.empty())
+            std::printf("  [A-6-M9] 变异载入失败：%s\n", err.c_str());
+        std::printf("  [A-6-M9] 账本失败=%zu（期望恰好 1 条）\n", fails.size());
+        expect_red(fails, "cand=A-6", "expected=1 actual=0",
+                   "    if (!inst.zc_out_ok)", "A-6-M9 输出方向回写守卫取反");
+        if (!only_one && !fails.empty())
+        {
+            ++failures;
+            std::printf("  FAIL [A-6-M9] 只红这一条：实测 %zu 条\n", fails.size());
+        }
+    }
+
+    // A-6-M10（2026-12-05）：`CopyResource(dst, src)` 两个实参互换。行数不变，
+    //   效果是把池纹理拷进游戏后缓冲（方向反了），而 NGX 那帧的结果被丢弃。
+    {
+        std::vector<std::string> fails;
+        std::string err;
+        const bool only_one = run_ledger_mutation(
+            dir,
+            "ctx->CopyResource(in.output_target, inst.output.Get());",
+            "ctx->CopyResource(inst.output.Get(), in.output_target);", fails, err);
+        if (!err.empty())
+            std::printf("  [A-6-M10] 变异载入失败：%s\n", err.c_str());
+        std::printf("  [A-6-M10] 账本失败=%zu（期望恰好 1 条）\n", fails.size());
+        expect_red(fails, "cand=A-6", "expected=1 actual=0",
+                   "ctx->CopyResource(in.output_target, inst.output.Get());",
+                   "A-6-M10 输出方向回写实参互换");
+        if (!only_one && !fails.empty())
+        {
+            ++failures;
+            std::printf("  FAIL [A-6-M10] 只红这一条：实测 %zu 条\n", fails.size());
+        }
+    }
+
     std::printf("=== selfcheck: %d checks, %d failures ===\n", checks, failures);
     if (failures == 0)
         std::printf("ALL PASS\n");
@@ -3023,12 +3109,30 @@ const std::vector<SideEffectEntry> kSideEffects = {
      "        inst.feature_fail_key       = CreateFeatureInputKey {};\n"
      "        inst.feature_fail_rc        = 0;\n        inst.feature_fail_tick      = 0;",
      1, "E-2"},
+    // ★ 2026-12-05（OPEN-ISSUES 原 §40）：零拷贝方向的这三个 D3D 调用原先**整个副作用**都不在任何条目里 ——
+    //   把守卫恒真化 / 取反（行数不变）之后零拷贝行为会变，而 `--ledger`、决策矩阵、形状守卫全绿。
+    //   本条钉「守卫行 + 被守卫语句」两行整块（守卫无花括号，被守卫语句紧跟其下一行）：
+    //   改守卫、删守卫、把语句移出守卫，任一改动都让整块消失 ⇒ 红。
+    //   已知代价：count=1 是「恰好等于」，将来别处出现同样两行会误红 —— 与账本既有风格一致。
+    {"A-6", "dispatch_step_inputs @ ca9f103:6386-6387（颜色方向零拷贝守卫 + 被守卫的 CopyResource；整块两行）",
+     "    if (!inst.zc_in_ok)\n        ctx->CopyResource(inst.color.Get(), in.color);", 1, "E-2"},
+    // 同上（原 §40 第二处）：输出方向的 OM 解绑。`save_and_unbind` 全文件唯一调用点。
+    {"A-6", "dispatch_step_eval @ ca9f103:6575-6576（输出方向零拷贝守卫 + 被守卫的 save_and_unbind；整块两行）",
+     "    if (inst.zc_out_ok)\n        om_guard.save_and_unbind(ctx);", 1, "E-2"},
     // ★ 2026-12-05（§26）：`if (rr != NVSDK_NGX_Result_Success)` 在源码出现 2 次（4354 / 6588）。
     //   上面第一条已把 4354 那处连块首语句整块钉住（count=1），6588 那处必须另给**唯一**锚：
     //   它的上一句是 `om_guard.restore();`（全文件唯一，本身也是副作用），再加一个空行。
     //   ⚠️ 这段必须保持「一行 restore + 一行空行 + 一行守卫 + 一行 `{`」；把空行换成注释会假红。
     {"A-6", "dispatch eval 失败分支守卫 @ 35e558c:6586-6589（以 om_guard.restore() 为唯一锚）",
      "    om_guard.restore();\n\n    if (rr != NVSDK_NGX_Result_Success)\n    {", 1, "E-2"},
+    // 2026-12-05 计划审核实测发现：§40 只列了前两处，这一处同样整个副作用未入账 ——
+    //   补完前两条后把 `:6709` 的守卫取反 / 恒真化，46 条账本仍全绿。守卫与语句分两条钉：
+    //   它们之间隔着 5 行（含 `#if` 诊断块与计时行），拼成一个整块会把诊断宏一起钉住。
+    {"A-6", "dispatch_step_eval @ ca9f103:6709-6710（输出方向回写守卫 + {；取反 / 恒真化即消失）",
+     "    if (!inst.zc_out_ok)\n    {", 1, "E-2"},
+    // 实字符开头 ⇒ 只钉语句文本本身，不钉行首缩进（与账本既有风格一致）。
+    {"A-6", "dispatch_step_eval @ ca9f103:6715（输出方向回写 CopyResource；全文件唯一）",
+     "ctx->CopyResource(in.output_target, inst.output.Get());", 1, "E-2"},
 };
 
 // criteria 白名单。合法值 = 计划 §C-4「等价判据三段式」里**本账本能证明的段**，共 2 个：
@@ -3933,13 +4037,13 @@ void print_usage(const char *argv0)
                 self);
     std::printf("  %s <源码目录> --all          同上 + L1 副作用账本\n", self);
     std::printf("  %s <源码目录> --ledger       L2 + L1 账本（扫 NgxBackend.cpp；A-1 3 条 + A-3 3 条 + "
-                "A-4 12 条 + A-5 11 条 + A-6 15 条 = 44 条）\n",
+                "A-4 12 条 + A-5 11 条 + A-6 19 条 = 48 条）\n",
                 self);
     std::printf("  %s <源码目录> --ledger-selftest  账本自证：9 条内存/落盘变异\n", self);
     std::printf("  %s <源码目录> --dump-matrix  打印 A-1 7 格 + A-3 8 格 + A-4 120 格 + A-5 28 格 + "
                 "A-6 40 格实测值\n",
                 self);
-    std::printf("  %s --selfcheck <源码目录>    变异自证：23 条（A-1 2 + A-3 4 + A-4 5 + A-5 6 + A-6 6）"
+    std::printf("  %s --selfcheck <源码目录>    变异自证：27 条（A-1 2 + A-3 4 + A-4 5 + A-5 6 + A-6 10）"
                 "必须被各自矩阵/账本抓红\n",
                 self);
     std::printf("  %s --help                   打印本说明\n", self);
