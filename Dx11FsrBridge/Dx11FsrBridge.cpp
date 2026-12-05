@@ -8670,10 +8670,10 @@ bool is_hdr10_color_space(DXGI_COLOR_SPACE_TYPE color_space)
     //                  sw_hdr=1 sw_fmt=24 color_fmt=23 depth_inv=1 flags=0xB
     //        SDR 会话：ngx_hdr_decision is_hdr=0 src=swapchain_format mode=0 sw_known=0
     //                  sw_hdr=0 sw_fmt=29 color_fmt=27 depth_inv=1 flags=0xA
-    //      出处（归档日志，可直接逐字 grep 复核）：
-    //        HDR = build-t6verify/t8-run1.log:460、build-t6verify/perf-latest.log:460
-    //        SDR = build-t6verify/t8-sdr.log:457 与 :553、
-    //              build-t6verify/perf-sdr.log:463 与 :552
+    //      出处（实机运行日志；日志文件不入库，以下逐字行即证据本体）：
+    //        HDR 会话：两份独立会话各命中 1 行，逐字一致（2026-11-09 实机）
+    //        SDR 会话：两份独立会话各命中 2 行，逐字一致（2026-11-09 实机）
+    //        （三行结论与上方逐字行一一对应，无需外部文件即可复核）
     //      ★ 2026-12-01（NgxHdr 两态化）：上面是**历史格式**的逐字引用，保留不改 ——
     //        sw_known / sw_hdr 两个字段已随 auto 四级探测链删除，当前格式见
     //        NgxBackend.cpp 的 build_create_flags 发射点（搜「ngx_hdr_decision is_hdr=」）。

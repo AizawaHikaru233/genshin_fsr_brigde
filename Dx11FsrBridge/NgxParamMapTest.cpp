@@ -33,7 +33,7 @@
 //     mode 3 是 -(n*W) + 0.5。若 n 是裸的 [0,1) 相位（例如 n=0.5、W=2556），
 //     输出是 -1277.5 —— 远离 [-0.5, 0.5)。
 //     它只在 **n = halton/W** 这个语义下才落在范围里（实机取证：游戏字段存的是
-//     halton/renderW，见 build-t6verify/_ref-dlss-input 的 DlssInput.h 注释），
+//     halton/renderW，见 DLSS 参考实现的 `DlssInput` 注释），
 //     且此时输出是 **(-0.5, +0.5]**（左开右闭），不是 [-0.5, 0.5)。
 //     ⇒ 本测试断言的是**真实成立的那个命题**，并额外断言"裸相位下确实超界"，
 //       把这条边界写进代码，防止后人按任务书的措辞去"修"公式。
@@ -177,7 +177,7 @@ bool oracle_reactive_size_ok(std::uint32_t pw, std::uint32_t ph,
     return pw >= rw && ph >= rh;
 }
 
-// Halton(base) —— 实机取证里游戏字段的分子（见 DlssInput.h 的注释）。
+// Halton(base) —— 实机取证里游戏字段的分子（见 DLSS 参考实现的 `DlssInput` 注释）。
 float halton(int i, int b)
 {
     double f = 1.0, r = 0.0;
