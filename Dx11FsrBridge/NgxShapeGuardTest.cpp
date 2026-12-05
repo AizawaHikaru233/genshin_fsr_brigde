@@ -21,7 +21,7 @@
 //   ⇒ 它不能替代实机验证，也不声称任何行为等价：形状未退化 ≠ 行为正确。
 //
 // 证据自证（一个从不变红的判据与没有判据等价）：
-//   · --selfcheck：在**内存副本**上对真实源码施加 43 个变异，逐个断言「变红集合 == 期望集合」；
+//   · --selfcheck：在**内存副本**上对真实源码施加 44 个变异，逐个断言「变红集合 == 期望集合」；
 //   · --lexselftest：9 个剥注释器样例（字符串里出现注释符、原始字符串必须 FAIL 等）；
 //   · fail-closed：源目录空 / 缺文件 / 行数与基线不符一律 FAIL，绝不「读到 0 行 ⇒ 0 命中 ⇒ 通过」；
 //   · 正对照：每条「0 命中」判据都配一条「同一正则在有命中处必须命中」的对照；
@@ -29,7 +29,7 @@
 //
 // 用法：
 //   NgxShapeGuardTest <源码目录>                扫描真实源码，全绿返回 0
-//   NgxShapeGuardTest --selfcheck <源码目录>    先跑真实源码，再跑 43 个内存变异 + fail-closed + ±1 标定
+//   NgxShapeGuardTest --selfcheck <源码目录>    先跑真实源码，再跑 44 个内存变异 + fail-closed + ±1 标定
 //   NgxShapeGuardTest --lexselftest             只跑剥注释器的 9 个样例
 //   源码目录缺失时按 argv[1] → __FILE__ 所在目录 → 环境变量 NGX_SOURCE_DIR 三条兜底，全失败即 FAIL；
 //   argv[1] 给了但不可用时会打一行 warning 再兜底（不许「静默换目录、来源只在最后一行」）。
@@ -3226,7 +3226,7 @@ bool check_t15(const Sources &src, Ctx &c)
 //      typed: 写入点）与两条反向核对（豁免表里的 token 必须真的出现在写入点里；豁免行**不得**
 //      指向已经被回读的表项 —— 否则它是一张永久的「不回读许可证」）。回读解析与 T-15 的
 //      get_typed_re 逐字同源。
-// 负例对照（SDS §2.5，每条腿都有可执行负例）：a←selfcheck 8a；b/c←N25；d′←N27；i←N43；
+// 负例对照（SDS §2.5，每条腿都有可执行负例）：a←selfcheck 8a；b/c←N25；d′←N27；i←N43 / N44；
 //   e←N26；f←N26 / N7 / N13；g←8b / N7 / N13。
 // ★ 边界（不得夸大，与 SDS §7 同一口径）：
 //   1. 这是**文本判据**：只证明「源码写入点 ↔ 登记表、结构体字段 ↔ 来源」对得上，不证明运行时行为；
@@ -3522,7 +3522,10 @@ bool check_t16(const Sources &src, Ctx &c)
                     c.bad("T-16", "回读豁免表登记了 " + std::string(r.token) +
                                       "，但 create_feature 函数体里没有这个写入点");
                     ok = false;
-                    continue; // 表里多一条已在上面报过；再判回读只会多出一条误导性报文
+                    // 2026-12-05 订正（原注释写的理由不成立，两轮审核实测指出）：下面的新判定要求
+                    //   token **在** site_set 里，与本分支（token 不在 site_set）互斥 ⇒ 本 continue
+                    //   跳不到它；它只挡「死条目 ∩ 已回读」这种非合法形态，避免同一缺陷出两条报文。
+                    continue;
                 }
                 // 2026-12-05（对照审核实测）：豁免行不得指向**已经被回读**的表项 ——
                 //   否则它是一张永久的「不回读许可证」：今天多写一行没人管，将来把回读删掉也没人管
@@ -4484,7 +4487,7 @@ std::string mask_to_names(int mask)
 }
 
 // ===========================================================================
-// 十八、内存变异：43 个自证负例
+// 十八、内存变异：44 个自证负例
 //
 // 每个变异只改**内存里的副本**（不写盘），施加后重跑全部 19 条判据，断言变红集合**恰好等于**
 // 期望集合。期望集合写死的理由：一个变异若顺带让别的判据变红，说明判据之间耦合了，
@@ -4537,7 +4540,7 @@ std::string mask_to_names(int mask)
 //   N34 observe_proxy 前插一行 switch (ctx.obs.ok)          -> T-17  （d 腿：switch 的语句体，缩进仍是 4 ——
 //                                                                    R2 复核实测的关键字盲区 p_switch）
 // ===========================================================================
-constexpr int kMutationCount = 43;
+constexpr int kMutationCount = 44;
 
 bool find_unique_line(const std::vector<std::string> &lines, const char *needle, const char *prev_needle,
                       size_t &idx, std::string &err)
@@ -5487,6 +5490,46 @@ bool apply_mutation(int n, Sources &src, std::string &err)
                               "NVSDK_NGX_Parameter_Reset");
         return true;
     }
+    case 44:
+    {
+        // N44（T-16 腿 i 的「豁免 ∩ 回读」负例，2026-12-05）：diag_check_create_params 里
+        //   PerfQualityValue 那一对回读**成对**改成 kParamSubrectWidth / 它的表项宏。
+        //   效果：回读集合从 {Width,Height,OutWidth,OutHeight,PerfQualityValue} 变成
+        //   {SubrectWidth,Height,OutWidth,OutHeight} ⇒ 两条报文都落在 T-16 内：
+        //     ① typed:kParamPerfQualityValue 既没回读也不在豁免表 ⇒ 漏项；
+        //     ② typed:kParamSubrectWidth 在豁免表里、现在又被回读 ⇒ 豁免 ∩ 回读。
+        //   ★ 为什么挑 SubrectWidth：它在 kReadBackExempt 里（N43 用的 kParamReset 不在表里，
+        //     只能触发①），且它本身是 create_feature 的已登记写入点 ⇒ 正对照② 仍绿。
+        //   ★ 必须成对改：只改模板实参时观测行仍是 ..._PerfQualityValue ⇒ T-15 的 g3 语义通道
+        //     跟着红，掩码变成 (1<<15)|(1<<16)。成对改后 g3 两侧仍一致（实测只红 T-16）。
+        //   ★ 锚点用 get_typed<...> 调用行（全文件 1 处），再改它的下一行。
+        std::vector<std::string> &raw = src.raw[F_BACKEND];
+        size_t idx = 0;
+        if (!find_unique_line(raw, "get_typed<ngxguard::kParamPerfQualityValue>", nullptr, idx, err))
+            return false;
+        if (idx + 1 >= raw.size() ||
+            !has(raw[idx + 1], "NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_PerfQualityValue,"))
+        {
+            err = "N44 回读调用行的下一行不是 NVSDK_NGX_Parameter_PerfQualityValue 的观测行";
+            return false;
+        }
+        const size_t get_pos = raw[idx].find("kParamPerfQualityValue>");
+        if (get_pos == std::string::npos)
+        {
+            err = "N44 回读调用行里找不到 kParamPerfQualityValue>";
+            return false;
+        }
+        raw[idx].replace(get_pos, std::strlen("kParamPerfQualityValue>"), "kParamSubrectWidth>");
+        const size_t log_pos = raw[idx + 1].find("NVSDK_NGX_Parameter_PerfQualityValue");
+        if (log_pos == std::string::npos)
+        {
+            err = "N44 观测行里找不到 NVSDK_NGX_Parameter_PerfQualityValue";
+            return false;
+        }
+        raw[idx + 1].replace(log_pos, std::strlen("NVSDK_NGX_Parameter_PerfQualityValue"),
+                              "NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width");
+        return true;
+    }
     default:
         err = "未知变异编号";
         return false;
@@ -5562,6 +5605,8 @@ int expected_red_mask(int n)
         return (1 << 6); // T-6 = kCheckNames[6]
     case 43:
         return (1 << 16); // T-16 = kCheckNames[16]（腿 i：Width 失去回读；成对改名故 T-15 仍绿）
+    case 44:
+        return (1 << 16); // T-16 = kCheckNames[16]（腿 i：漏项 + 豁免∩回读各一条；成对改名故 T-15 仍绿）
     default:
         return 0;
     }
@@ -5657,6 +5702,8 @@ const char *mutation_desc(int n)
         return "填值点把 k.is_hdr 改名成结构体里没有的 k.is_hdrr";
     case 43:
         return "diag_check_create_params 里第一对回读（get_typed + 观测宏）整体改成 kParamReset";
+    case 44:
+        return "diag_check_create_params 里 PerfQualityValue 那一对回读整体改成 kParamSubrectWidth";
     default:
         return "?";
     }
