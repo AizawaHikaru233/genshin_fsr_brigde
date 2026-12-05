@@ -479,7 +479,7 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 > **残余**：tex 9 处仍走本地 `set_tex`（有意保留，见上）；读取侧（`query_dlss_optimal_range` 等 2 处表内名 + 7 处非表名）未迁；生成侧 `CreateFeatureInputKey` 清单与表项仍无联系。
 > **同类注释遗留（下一批纯注释清理，未在本批做）**：`Dx11FsrBridge/NgxBackend.cpp` 的 `3715` / `4254` / `4281` / `4289` / `5430` / `6498` / `6499` / `6500` / `6511` 仍写着「⇒ set_u32 / ⇒ set_i32」，而它们下方已经是 `set_typed`（2026-12-03 那批遗留）；`Dx11FsrBridge/NgxParamGuard.h:476` 的「39 处 set_* 调用各自手写」与 `Dx11FsrBridge/NgxShapeGuardTest.cpp:2618` 的「39 处 set_* 调用（33 处未迁移 + 6 处 set_typed）」也已过期（现状 9 处未迁移 + 30 处 `set_typed`）。本批按「一次只做一件事」不动它们。
 
-> **2026-12-05 §29 第 5 件结果（E1 已完成，E2 待办）**：tex 9 处已从同文件的内联包装 `set_tex(p, name, tex, &gr)` 迁到模板外壳 `set_tex<表项>`；读取侧 `query_dlss_optimal_range` 的 `OutWidth` / `OutHeight` 2 处已从手写 `get_u32` 迁到 `get_typed<表项>`。外壳保留 `ID3D11Texture2D *` 形参，并以 `static_assert(Spec.kind == ngxguard::ParamKind::tex, ...)` 钉住 tex 侧 kind。
+> **2026-12-05 §29 第 5 件结果（E1 + E2 均已完成）**：tex 9 处已从同文件的内联包装 `set_tex(p, name, tex, &gr)` 迁到模板外壳 `set_tex<表项>`；读取侧 `query_dlss_optimal_range` 的 `OutWidth` / `OutHeight` 2 处已从手写 `get_u32` 迁到 `get_typed<表项>`。外壳保留 `ID3D11Texture2D *` 形参，并以 `static_assert(Spec.kind == ngxguard::ParamKind::tex, ...)` 钉住 tex 侧 kind。
 > **E1 实测**（C2 提交前）：`NgxBackend.cpp` **6873** 行；形状守卫 **19 checks, 0 failures**；`--selfcheck` **0 failures**；决策账本 **cases=203, failures=0**；`--selfcheck: 92 checks, 0 failures`；六道门 6/6 `EXIT=0` 且 `CONTENT=OK`（含 ctest 8/8）。负例三条：dispatch 侧一处 `set_tex<kParamColor>` 的模板实参换成 `kParamDepth`（日志行不动）⇒ 只红 T-15；表里 `kParamColor` 的 kind 由 `tex` 改成 `i32` ⇒ 编译失败 `C2338 static assertion failed: 'set_tex: 表项 kind 不是 tex'`；读取侧一处 `get_typed<kParamOutWidth>` 改回 `get_u32` ⇒ 只红 T-15（`Get 侧 typed 6 处，期望 7`）。
 > **判据面净变化（计划 §四原样，如实登记）**：
 >
@@ -492,7 +492,9 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 > | `ID3D11Texture2D *` 严格性 | 保留 | **保留**（本方案不动形参类型） |
 >
 > **编译期保护的前提**：这条保护要求「每个 tex 表项至少有一个 `set_tex<表项>` 调用点」（当前 5 个 tex 表项 / 9 个调用点，全覆盖）。新增第 6 个 tex 表项而没有调用点时，这条保护不成立。
-> **E2 待办**：本批止于 E1（判据 + 构建 + 单测 + 六门）；实机一轮（单局会话里 `set_mismatch` 0 条、`ngx_vt_guard trip` 0 条、`init ok=1` / `create_feature ok=1` / 画面正常）另起一轮，验收义务不在本批关闭。
+> **E2 实测（2026-12-05 13:02:09–13:06:08 / 约 4 分钟 / 单局会话 / 153 FPS）**：`ngx_core backend=ngx`；`ngx_core init ok=1` **1** 条；`ngx_core create_feature ok=1` **1** 条；**`ngx_core eval ok=1` 25 条**（`eval ok=0` **0** 条）；**`set_mismatch` 0 条**；`ngx_vt_guard trip` 0 条（`ngx_vt_guard armed wrappers=9` 正常）；`ngx_zero_copy used_in=1 used_out=1`；render 1920x1080 → output 3840x2160（fmt 23）；画面正常（角色、地形、植被、光照与远景都正确，无黑屏、无块状、无颜色错位），帧数稳定 153。
+> **迁移路径的直接证据（`get_typed` 侧）**：`query_dlss_optimal_range` 本次对**全部 6 个档位各查一次**、全部成功，且比例正确 —— `pq=0 MaxPerf opt=1920x1080`（50.0%）、`pq=1 Balanced opt=2258x1270`（58.8%）、`pq=2 MaxQuality opt=2560x1440`（66.7%）、`pq=3 UltraPerformance opt=1280x720`（33.3%）、`pq=4 UltraQuality opt=2953x1661`（76.9%）、`pq=5 DLAA opt=3840x2160`（100.0%）。6 次查询共用同一对 `Width`/`Height`（u32）而 `PerfQualityValue`（i32）逐档不同：两处 `get_typed` 或四处 `set_typed` 里只要有一处写错槽位，厂商回调就会读到错误尺寸或读不到档位，区间不可能恰好是这组比例。
+> **迁移路径的直接证据（`set_tex<表项>` 侧）**：`create_feature ok=1` 说明 `create_feature` 侧 4 处 `set_tex<表项>` + 8 处 `set_typed` 全部被 NGX 接受；`ngx_zero_copy used_in=1 used_out=1` 说明送进 Color / Output 两个键的确实是游戏纹理本体（NGX 未以「资源不可用」拒绝）。若把某个 tex 表项写错成另一个纹理（例如 Color 写成 Depth），最轻的表现是 `ngx_zero_copy fail` 后粘滞关零拷贝，最重的表现是画面错 —— 本次两者都没有。
 > **连带改动**：形状守卫 **T-16** 的 token 文法从三种扩到四种（新增 `tex:kParamXxx`，对应 `set_tex<表项>`），`kCreateSetExempt` 里 4 条 `macro:Color/Depth/MotionVectors/Output` 随之改成 `tex:kParamColor/kParamDepth/kParamMotionVectors/kParamOutput`；写入点总数仍是映射 7 + 豁免 6 = **13**。
 > **阅读提示**：本节上方 `:479`「残余」与 `:480`「同类注释遗留」是**第 4 件当时**的状态（那次之后注释清理与 tex 迁移都已做掉），`:502` 关于 T-16「只识别三种写法」也是**第 3 件当时**的口径 —— 三处均按「历史记录不改写」保留，现状以本条为准。
 
