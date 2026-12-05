@@ -4110,7 +4110,7 @@ std::string mask_to_names(int mask)
 //                                                T-19 落地后它不再只红 T-13）
 //   N21 后端插入一处 quality_from_ratio 调用 -> T-14  （c 腿：后端剥注释后该名字 1 次）
 //   N22 .h 把 perf_quality_for_create 的声明换成定义 -> T-14  （a 腿：.h 定义 1 处；b 腿：.h 声明 0 处）
-//   N23 表里 Width 的 ParamKind 从 u32 改成 i32 -> T-15
+//   N23 表里 Color 的 ParamKind 从 tex 改成 i32 -> T-15
 //   N24 第 4 个 scope 文件里注释掉一个用例调用 -> T-10
 //   N25 create_feature 里插入未登记的写入点    -> T-16      （b 腿：总数 14≠13；c 腿：token 未登记）
 //   N26 key 字段三处一致改名                   -> T-16      （e 腿：映射指向的字段不存在；f 腿：新名无来源。
@@ -4237,7 +4237,7 @@ bool apply_mutation(int n, Sources &src, std::string &err)
     {
         size_t idx = 0;
         if (!find_unique_line(src.raw[F_BACKEND], "NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Width, gr);",
-                              "ngxguard::set_u32(p, NVSDK_NGX_Parameter_Width, display_w", idx, err))
+                              "ngxguard::set_typed<ngxguard::kParamWidth>(p, display_w", idx, err))
             return false;
         src.raw[F_BACKEND].erase(src.raw[F_BACKEND].begin() + static_cast<long>(idx));
         return true;
@@ -4455,10 +4455,10 @@ bool apply_mutation(int n, Sources &src, std::string &err)
     }
     case 23:
     {
-        // N23：把表里 Width 的 kind 从 u32 改成 i32（只改表，不改调用点）⇒ T-15 必须红。
-        return replace_in_line(src.raw[F_GUARD_H], "NVSDK_NGX_Parameter_Width, ParamKind::u32", nullptr,
-                               "NVSDK_NGX_Parameter_Width, ParamKind::u32",
-                               "NVSDK_NGX_Parameter_Width, ParamKind::i32", err);
+        // N23：把表里 Color 的 kind 从 tex 改成 i32（只改表，不改调用点）⇒ T-15 必须红。
+        return replace_in_line(src.raw[F_GUARD_H], "NVSDK_NGX_Parameter_Color, ParamKind::tex", nullptr,
+                               "NVSDK_NGX_Parameter_Color, ParamKind::tex",
+                               "NVSDK_NGX_Parameter_Color, ParamKind::i32", err);
     }
     case 24:
     {
@@ -5069,7 +5069,7 @@ const char *mutation_desc(int n)
     switch (n)
     {
     case 1:
-        return "删掉 create_feature 里紧跟 set_u32(Width) 的观测宏";
+        return "删掉 query_dlss_optimal_range 里紧跟 set_typed(Width) 的观测宏";
     case 2:
         return "删掉 reactive 分支里 set_tex(Input_Bias) 之后的观测宏";
     case 3:
@@ -5113,7 +5113,7 @@ const char *mutation_desc(int n)
     case 22:
         return "NgxParamMap.h 里把 perf_quality_for_create 的声明换成 inline 定义";
     case 23:
-        return "表里 Width 的 ParamKind 从 u32 改成 i32";
+        return "表里 Color 的 ParamKind 从 tex 改成 i32";
     case 24:
         return "第 4 个 scope 文件里注释掉一个用例调用";
     case 25:

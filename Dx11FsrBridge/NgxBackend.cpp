@@ -3537,18 +3537,18 @@ static bool query_dlss_optimal_range(NVSDK_NGX_Parameter *p,
         return false;
 
     // 用户选择的输出尺寸（= 游戏 display 尺寸），不是 render 尺寸。
-    // display_w/display_h 是 std::uint32_t ⇒ unsigned int 重载（params.h:58）⇒ set_u32。
-    ngxguard::set_u32(p, NVSDK_NGX_Parameter_Width, display_w, &gr);
+    // display_w/display_h 的 kind 是 u32（表项 kParamWidth / kParamHeight）；值类型由表项决定，不符即编译期被 static_assert 拦住。
+    ngxguard::set_typed<ngxguard::kParamWidth>(p, display_w, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Width, gr);
-    ngxguard::set_u32(p, NVSDK_NGX_Parameter_Height, display_h, &gr);
+    ngxguard::set_typed<ngxguard::kParamHeight>(p, display_h, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Height, gr);
-    // perf_quality 是本函数的形参 `int perf_quality`（在函数签名里）⇒ set_i32（params.h:59）。
-    //   ★ 不能写 set_u32：int 会隐式转成 unsigned，静默改调另一个槽且编译零告警（SDS §2.2b）。
-    ngxguard::set_i32(p, NVSDK_NGX_Parameter_PerfQualityValue, perf_quality, &gr);
+    // perf_quality 是本函数的形参 `int perf_quality`；表项 kParamPerfQualityValue 的 kind 是 i32 ⇒ 值类型必须是 int。
+    //   迁前写错值类型只会静默隐式转换成另一个槽且编译零告警；现在值类型必须是 int，写成 unsigned 编译期即报错。
+    ngxguard::set_typed<ngxguard::kParamPerfQualityValue>(p, perf_quality, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_PerfQualityValue, gr);
-    // 老版本 DLSS DLL 仍会读这个键（上游注释原文：Some older DLSS dlls still expect this value）。
-    // 字面量 0 的类型是 int ⇒ set_i32（与改动前的 Set(int) 同一槽；当成 u32 就会改槽）。
-    ngxguard::set_i32(p, NVSDK_NGX_Parameter_RTXValue, 0, &gr);
+    // 老版本 DLSS DLL 仍会读这个键（上游注释原文：Some older DLSS dlls still expect this value），故不能省。
+    // 字面量 0 的类型是 int，与表项 kParamRtxValue 的 i32 一致（与改动前的 Set(int) 同一槽）。
+    ngxguard::set_typed<ngxguard::kParamRtxValue>(p, 0, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_RTXValue, gr);
 
     const auto cb = reinterpret_cast<PFN_NVSDK_NGX_DLSS_GetOptimalSettingsCallback>(callback);
