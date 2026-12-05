@@ -3677,7 +3677,7 @@ bool load_side_effect_source(const std::string &path, std::vector<std::string> &
 //     交叉校验只防单边漂移，不是独立 oracle；③ 只证明「这两处文本在本文件里各恰好出现 1 次且行数对」，
 //     不证明「本文件是唯一真身」（换一份同时满足这三条的文件仍绿 —— 那是有意伪造，文本判据管不了）。
 //   失败信息必须写明处置：截断 / 换错文件 ⇒ 红；确属有意改动 NgxBackend.cpp ⇒ **同批**更新锚点与两处基线。
-constexpr size_t kBackendLines = 6867; // 与 NgxShapeGuardTest.cpp 的 kFiles[0] 交叉校验相等（见 ①）
+constexpr size_t kBackendLines = 6859; // 与 NgxShapeGuardTest.cpp 的 kFiles[0] 交叉校验相等（见 ①）
 const char *kShapeGuardRel = "NgxShapeGuardTest.cpp";
 
 // 内容锚（③）。选锚纪律：与 resolve_is_hdr / g_hdr 无关 —— 下一批把头部判据搬进纯层时不该因此被打断；

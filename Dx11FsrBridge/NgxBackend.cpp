@@ -1604,6 +1604,24 @@ static void log_config_snapshot()
 // 本层只做一件事：给定"来源"，把 10 个入口绑定好；绑定之后的流程一字未变。
 // ============================================================================
 
+// 统一的入口绑定：把「取地址 + 判空 + 记缺失名」收进一次调用。
+// 2026-12-06：此前这里是两份各 10 行的清单（十个 GetProcAddress、十个 note），
+//   新增入口点时只补前者会让空指针**静默**通过校验（note 没跑），直到 create_feature
+//   才以「指针空判」暴露 —— 合并后这类漏改在结构上不可能出现。
+// ★ 不在首个缺失处提前返回：§4.2 第 3 行要求「打印所有 null 的名字」，
+//   少一个入口与少五个入口是两条不同的诊断结论。
+template <typename T>
+static bool bind_one_entry(HMODULE module, const char *name, T &slot, std::string &miss)
+{
+    slot = reinterpret_cast<T>(GetProcAddress(module, name));
+    if (slot != nullptr)
+        return true;
+    if (!miss.empty())
+        miss += ",";
+    miss += name;
+    return false;
+}
+
 // ---- 10 个入口的统一绑定（原第 3 步，抽出来给两条来源复用）----
 // 返回 true = 10 个都在。失败时把**十个指针全部清回 nullptr**：
 //   同一进程里可能先后试过多个候选模块，留下"半套指针"会让后续出现"部分可用"
@@ -1611,51 +1629,25 @@ static void log_config_snapshot()
 static bool bind_entries_from(HMODULE module, std::string *missing)
 {
     // ★ 名字一律用 §3.4.3 表里核实过的导出名；**不从 nvsdk_ngx.h 抄**（头文件与真实 DLL 有 4 处差异）。
-    g_init_ext = reinterpret_cast<PFN_NGX_Init_Ext>(
-        GetProcAddress(module, "NVSDK_NGX_D3D11_Init_Ext"));
-    g_get_caps = reinterpret_cast<PFN_NGX_GetCapabilityParameters>(
-        GetProcAddress(module, "NVSDK_NGX_D3D11_GetCapabilityParameters"));
-    g_create = reinterpret_cast<PFN_NGX_CreateFeature>(
-        GetProcAddress(module, "NVSDK_NGX_D3D11_CreateFeature"));
-    g_release = reinterpret_cast<PFN_NGX_ReleaseFeature>(
-        GetProcAddress(module, "NVSDK_NGX_D3D11_ReleaseFeature"));
-    g_eval = reinterpret_cast<PFN_NGX_EvaluateFeature>(
-        GetProcAddress(module, "NVSDK_NGX_D3D11_EvaluateFeature"));
-    g_shutdown = reinterpret_cast<PFN_NGX_Shutdown1>(
-        GetProcAddress(module, "NVSDK_NGX_D3D11_Shutdown1"));
-    g_alloc = reinterpret_cast<PFN_NGX_AllocateParameters>(
-        GetProcAddress(module, "NVSDK_NGX_D3D11_AllocateParameters"));
-    g_destroy = reinterpret_cast<PFN_NGX_DestroyParameters>(
-        GetProcAddress(module, "NVSDK_NGX_D3D11_DestroyParameters"));
-    g_scratch = reinterpret_cast<PFN_NGX_GetScratchBufferSize>(
-        GetProcAddress(module, "NVSDK_NGX_D3D11_GetScratchBufferSize"));
-    g_req = reinterpret_cast<PFN_NGX_GetFeatureRequirements>(
-        GetProcAddress(module, "NVSDK_NGX_D3D11_GetFeatureRequirements"));
-
-    // §4.2 第 3 行：**打印所有 null 的名字**，不是只报第一个 —— 少一个入口和少五个
-    // 在某台机器上是完全不同的诊断结论。
     std::string miss;
-    auto note = [&miss](bool present, const char *name)
-    {
-        if (present)
-            return;
-        if (!miss.empty())
-            miss += ",";
-        miss += name;
-    };
-    note(g_init_ext != nullptr, "NVSDK_NGX_D3D11_Init_Ext");
-    note(g_get_caps != nullptr, "NVSDK_NGX_D3D11_GetCapabilityParameters");
-    note(g_create   != nullptr, "NVSDK_NGX_D3D11_CreateFeature");
-    note(g_release  != nullptr, "NVSDK_NGX_D3D11_ReleaseFeature");
-    note(g_eval     != nullptr, "NVSDK_NGX_D3D11_EvaluateFeature");
-    note(g_shutdown != nullptr, "NVSDK_NGX_D3D11_Shutdown1");
-    note(g_alloc    != nullptr, "NVSDK_NGX_D3D11_AllocateParameters");
-    note(g_destroy  != nullptr, "NVSDK_NGX_D3D11_DestroyParameters");
-    note(g_scratch  != nullptr, "NVSDK_NGX_D3D11_GetScratchBufferSize");
-    note(g_req      != nullptr, "NVSDK_NGX_D3D11_GetFeatureRequirements");
-    if (!miss.empty())
+    bool ok = true;
+    // ★ 一律用 &= 而非 &&：每个缺失名都要记进 miss（见辅助函数头注释）。
+    ok &= bind_one_entry(module, "NVSDK_NGX_D3D11_Init_Ext",              g_init_ext, miss);
+    ok &= bind_one_entry(module, "NVSDK_NGX_D3D11_GetCapabilityParameters", g_get_caps, miss);
+    ok &= bind_one_entry(module, "NVSDK_NGX_D3D11_CreateFeature",          g_create,   miss);
+    ok &= bind_one_entry(module, "NVSDK_NGX_D3D11_ReleaseFeature",         g_release,  miss);
+    ok &= bind_one_entry(module, "NVSDK_NGX_D3D11_EvaluateFeature",        g_eval,     miss);
+    ok &= bind_one_entry(module, "NVSDK_NGX_D3D11_Shutdown1",              g_shutdown, miss);
+    ok &= bind_one_entry(module, "NVSDK_NGX_D3D11_AllocateParameters",     g_alloc,    miss);
+    ok &= bind_one_entry(module, "NVSDK_NGX_D3D11_DestroyParameters",      g_destroy,  miss);
+    ok &= bind_one_entry(module, "NVSDK_NGX_D3D11_GetScratchBufferSize",   g_scratch,  miss);
+    ok &= bind_one_entry(module, "NVSDK_NGX_D3D11_GetFeatureRequirements", g_req,      miss);
+    if (!ok)
     {
         // 清回全套 nullptr（见函数头注释）；顺序与上面一致，方便对照
+        // ★ 唯一保留的手工同步点：十个指针类型互不相同，与绑定清单合并成一张表
+        //   必须走 reinterpret_cast<void **> 之类的类型双关（未定义行为），故不合并。
+        //   新增入口点时本段必须与上面的 bind_one_entry 调用同步。
         g_init_ext = nullptr;
         g_get_caps = nullptr;
         g_create   = nullptr;
