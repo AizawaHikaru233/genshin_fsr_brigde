@@ -2730,6 +2730,30 @@ bool run_decision_selftest(const std::string &dir)
         }
     }
 
+    // A-6-M11（2026-12-05）：把输出方向回写的 CopyResource **整行挪出守卫块** —— 行数不变，
+    //   只把行首缩进从 8 空格改成 4 空格（即落到 `if` 的同级）。守卫不再守着它，
+    //   于是零拷贝生效时这条 51.4 µs 的回写照旧执行、用上一帧的旧图覆盖 NGX 刚写好的结果。
+    //   账本那条语句的子串以空白开头 ⇒ 强制行首锚定 ⇒ 缩进一变即视同该文本不存在 ⇒ 红。
+    {
+        std::vector<std::string> fails;
+        std::string err;
+        const bool only_one = run_ledger_mutation(
+            dir,
+            "        ctx->CopyResource(in.output_target, inst.output.Get());",
+            "    ctx->CopyResource(in.output_target, inst.output.Get());", fails, err);
+        if (!err.empty())
+            std::printf("  [A-6-M11] 变异载入失败：%s\n", err.c_str());
+        std::printf("  [A-6-M11] 账本失败=%zu（期望恰好 1 条）\n", fails.size());
+        expect_red(fails, "cand=A-6", "expected=1 actual=0",
+                   "ctx->CopyResource(in.output_target, inst.output.Get());",
+                   "A-6-M11 回写语句移出守卫块");
+        if (!only_one && !fails.empty())
+        {
+            ++failures;
+            std::printf("  FAIL [A-6-M11] 只红这一条：实测 %zu 条\n", fails.size());
+        }
+    }
+
     std::printf("=== selfcheck: %d checks, %d failures ===\n", checks, failures);
     if (failures == 0)
         std::printf("ALL PASS\n");
@@ -3128,14 +3152,19 @@ const std::vector<SideEffectEntry> kSideEffects = {
     // 2026-12-05 计划审核实测发现：原 §40 只列了前两处，这一处同样整个副作用未入账 ——
     //   补完前两条后（那时账本 46 条）把下述守卫取反 / 恒真化，账本仍全绿。守卫与语句分两条钉：
     //   它们之间隔着 5 行（含 `#if` 诊断块与计时行），拼成一个整块会把诊断宏一起钉住。
-    //   ⚠️ 代价（实测）：把下一行那条语句**整行挪出守卫块**（行数不变）不会红 ——
-    //   账本按子串匹配，钉不住「归属关系」，这属 OPEN-ISSUES 第 26 节已登记的限制；
-    //   守卫的取反 / 恒真化与语句的实参互换都已被 A-6-M9 / M10 抓住。
+    //   2026-12-05（补 A-6-M11）：那条语句的子串原先以实字符开头 ⇒ 不钉行首缩进 ⇒ 把它**整行挪出
+    //   守卫块**（行数不变）账本仍全绿。现改为以空白开头、强制行首锚定 ⇒ 挪出去（缩进变小）会红。
+    //   ⚠️ 残余（如实记录）：若有人挪出去后又刻意补回 8 个空格缩进，字面匹配仍看不出来 —— 账本拿不到
+    //   结构信息，这属 OPEN-ISSUES 第 26 节的限制。
+    //   守卫的取反 / 恒真化、语句的实参互换、语句移出守卫块，现分别由 A-6-M9 / M10 / M11 抓住。
     {"A-6", "dispatch_step_eval @ ca9f103:6709-6710（输出方向回写守卫 + {；取反 / 恒真化即消失）",
      "    if (!inst.zc_out_ok)\n    {", 1, "E-2"},
-    // 实字符开头 ⇒ 只钉语句文本本身，不钉行首缩进（与账本既有风格一致）。
-    {"A-6", "dispatch_step_eval @ ca9f103:6715（输出方向回写 CopyResource；全文件唯一）",
-     "ctx->CopyResource(in.output_target, inst.output.Get());", 1, "E-2"},
+    // ★ 这条**故意**以空白开头（8 空格），与上面 ① 类条目的风格相反 —— 它要证明的是「语句归属这个
+    //   守卫块」，而账本只做字面匹配、拿不到结构信息 ⇒ 行首缩进是唯一能表达归属的文本特征。
+    //   以空白开头的子串会被**强制行首锚定**（见 stmt_blank_kind / count_stmt），缩进一变就视同这段
+    //   文本不存在 ⇒ 把语句挪到守卫块外（按自然缩进 4 空格）会红。
+    {"A-6", "dispatch_step_eval @ ca9f103:6715（输出方向回写 CopyResource；全文件唯一；钉 8 空格缩进）",
+     "        ctx->CopyResource(in.output_target, inst.output.Get());", 1, "E-2"},
 };
 
 // criteria 白名单。合法值 = 计划 §C-4「等价判据三段式」里**本账本能证明的段**，共 2 个：
