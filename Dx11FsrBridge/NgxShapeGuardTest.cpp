@@ -1397,7 +1397,7 @@ bool check_t6(const Sources &src, Ctx &c)
     const std::regex re_def_fill("^static CreateFeatureInputKey make_feature_input_key_from\\(");
     const std::regex re_use_fill("k\\.(\\w+)\\s*=(?!=)");
     const std::regex re_def_fail("^static void record_feature_create_failure\\(");
-    const std::regex re_use_key("key\\.(\\w+)");
+    const std::regex re_use_key("\\bkey\\.(\\w+)");
     const std::regex re_use_now("now_key\\.(\\w+)");
     // F4 的 span 内原文：来源锚只在 span 内查（见本函数末尾）。
     std::string fill_text;
@@ -1520,6 +1520,8 @@ bool check_t6(const Sources &src, Ctx &c)
     }
 
     // F5（key_fail 日志实参）：源码注释要求「key 加了字段日志必须跟」，此前无判据。
+    //   ★ 正则必须带词边界 \b：不带时 key\.(\w+) 是子串匹配，now_key.<字段> / <xxx>_key.<字段>
+    //     都会被误收 ⇒ 把某处 key.<字段> 改成 now_key.<同一字段>，|F5| 仍是 10、T-6 假绿（审核实测）。
     {
         size_t rf = 0;
         bool rf_found = false;
@@ -1628,16 +1630,20 @@ bool check_t6(const Sources &src, Ctx &c)
     }
     // 来源锚（2026-12-05）：F4 只保证「被赋值过」，不保证来源对。这两处是历史上真出过错的地方 ——
     //   perf_quality 曾用 perf_quality_for_create(quality_from_ratio(...))，key 里记的 pq 因此不是实际
-    //   写进参数袋的那个；is_hdr 曾取 g_hdr（死状态），于是永远判不出 HDR 变化。各用一个子串钉住。
-    //   ★ 必须只在 fill_text（= F4 的 span 拼接）里查：这两个子串在全文件里都不唯一（实测
-    //     "= resolve_create_quality(" 3 处、"= ev.is_hdr;" 2 处）⇒ 全文件 find 会假绿。
-    if (fill_text.find("= resolve_create_quality(") == std::string::npos)
+    //   写进参数袋的那个；is_hdr 曾取 g_hdr（死状态），于是永远判不出 HDR 变化。各钉一条正则。
+    //   ★ 正则必须**绑定字段名**（k.<字段> = <来源>），不能只查来源子串：只查来源时把
+    //     k.perf_quality 与 k.render_preset 的右值互换，两条锚都仍命中 ⇒ 假绿（审核实测）。
+    //   ★ 仍然只在 fill_text（= F4 的 span 拼接）里查：这两个来源在全文件里都不唯一（实测
+    //     "= resolve_create_quality(" 3 处、"= ev.is_hdr;" 2 处）⇒ 全文件查会假绿。
+    const std::regex re_pq_src("k\\.perf_quality\\s*=\\s*resolve_create_quality\\(");
+    const std::regex re_hdr_src("k\\.is_hdr\\s*=\\s*ev\\.is_hdr;");
+    if (!std::regex_search(fill_text, re_pq_src))
     {
         c.bad("T-6", "填值点里 k.perf_quality 不再来自 resolve_create_quality"
                      "（与 create_feature 不同源 ⇒ key 记的 pq 不是实际写进去的那个）");
         ok = false;
     }
-    if (fill_text.find("= ev.is_hdr;") == std::string::npos)
+    if (!std::regex_search(fill_text, re_hdr_src))
     {
         c.bad("T-6", "填值点里 k.is_hdr 不再取 ev.is_hdr（取 g_hdr 会永远判不出 HDR 变化）");
         ok = false;
@@ -3190,7 +3196,8 @@ bool check_t15(const Sources &src, Ctx &c)
 // 十五之五、T-16：create_feature 的每个参数袋写入点必须能追到 key 字段或显式豁免
 //
 // 背景（2026-12-03，OPEN-ISSUES §29 第 3 件的替代手段）：T-6 只钉「CreateFeatureInputKey 的
-//   结构体声明 / 比较链 / 单测扰动三处字段集相等」。若有人给 create_feature 新加一个 Set 而三处
+//   结构体声明 / 比较链 / 单测扰动三处字段集相等」（2026-12-05 起扩到**六处**：另加填值点、
+//   `key_fail` 日志实参、`key_retry` 日志实参）。若有人给 create_feature 新加一个 Set 而各处
 //   **一致地**都不加 key 字段，T-6 全绿 —— 后果是 key 判「相同」⇒ 该重试的自愈被静默跳过。
 //   本判据补的就是这一形态：函数体内的写入点集合 ↔ 结构体 key 字段集合，两个方向交叉核对。
 // 为什么不直接重构 key：10 个 key 字段里只有 6 个与 NGX 参数 1:1（render_preset 是 1:6，
@@ -4342,7 +4349,7 @@ std::string mask_to_names(int mask)
 //   N4 文件末尾追加 raw == 4     -> T-4       （其余扫描类判据保持绿）
 //   N5 调用点去掉模块前缀        -> T-5
 //   N6 再定义一份同名函数        -> T-5
-//   N7 结构体加一个字段          -> T-6 T-16  （T-6：三处字段集不等；T-16：新字段无来源 + 计数 11≠10）
+//   N7 结构体加一个字段          -> T-6 T-16  （T-6：六处字段集不等；T-16：新字段无来源 + 计数 11≠10）
 //   N8 调用点实参对调            -> T-7
 //   N9 枚举取值 +1               -> T-9
 //   N10 main 里注释掉一个用例    -> T-10
@@ -4752,17 +4759,20 @@ bool apply_mutation(int n, Sources &src, std::string &err)
     }
     case 26:
     {
-        // N26（T-16 腿 e/f 的负例，2026-12-03）：把 key 字段 perf_quality 在**各出现处一致地**改名
-        //   perf_quality_x —— T-6 的字段集仍然相等（绿），但映射表指向的字段不存在、新字段也没有来源
+        // N26（T-16 腿 e/f 的负例，2026-12-03）：把 key 字段 create_flags 在**各出现处一致地**改名
+        //   create_flags_x —— T-6 的字段集仍然相等（绿），但映射表指向的字段不存在、新字段也没有来源
         //   ⇒ 只打红 T-16。这正是 T-6 抓不到、T-16 必须抓的形态。
         //   ★ 必须整段改完：只改扰动表会让 F3 同时含新旧名 ⇒ T-6 也红，掩盖「T-16 单独有牙」（§一.4）。
-        //   ★ 「整词」用 \b 边界：perf_quality_for_create / perf_quality_name 不会被误改。
-        const std::regex re_word("\\bperf_quality\\b");
+        //   ★ 选 create_flags 而不是 perf_quality（2026-12-05 订正）：T-6 的填值点来源锚把
+        //     「k.perf_quality = resolve_create_quality(」整段钉住，任何对 perf_quality 的改名都会
+        //     连带打红 T-6 ⇒ 本变异就不再是「只红 T-16」。改钉一个没有来源锚的字段，语义不变。
+        //   ★ 「整词」用 \b 边界：build_create_flags / create_flags_x 这类名字不会被误改。
+        const std::regex re_word("\\bcreate_flags\\b");
         size_t renamed = 0;
         auto rename_span = [&](std::vector<std::string> &lines, size_t begin, size_t end) {
             for (size_t i = begin; i <= end; ++i)
             {
-                const std::string replaced = std::regex_replace(lines[i], re_word, "perf_quality_x");
+                const std::string replaced = std::regex_replace(lines[i], re_word, "create_flags_x");
                 if (replaced != lines[i])
                 {
                     lines[i] = replaced;
@@ -4806,8 +4816,9 @@ bool apply_mutation(int n, Sources &src, std::string &err)
             rename_span(src.raw[F_PARAMMAP_TEST], span.begin, span.end);
         }
         // 2026-12-05：T-6 的字段集从三个扩到六个（多了填值点与两条 key 日志实参），因此「一致改名」
-        //   也必须改到那三处 —— 否则 T-6 会因「填值点 / 日志还是旧名」变红，N26 就退化成与 N7/N13
-        //   同型的负例，丢掉「T-6 绿、只有 T-16 红」这条证明。
+        //   也必须把这六处全改到（三处旧字段集 + 新增的填值点与两条 key 日志实参）—— 否则 T-6 会因
+        //   「填值点 / 日志还是旧名」变红，N26 就退化成与 N7/N13 同型的负例，
+        //   丢掉「T-6 绿、只有 T-16 红」这条证明。
         size_t kf = 0;
         if (!find_unique_line(src.raw[F_BACKEND],
                               "static CreateFeatureInputKey make_feature_input_key_from(", nullptr, kf,
@@ -4836,12 +4847,12 @@ bool apply_mutation(int n, Sources &src, std::string &err)
             rename_span(src.raw[F_BACKEND], span.begin, span.end);
         }
         // key_retry 那条日志的实参是 dispatch 体内的局部量 now_key，按内容定位（行号会随主链重排漂移）。
-        if (!replace_in_line(src.raw[F_BACKEND], "now_key.perf_quality", nullptr, "now_key.perf_quality",
-                             "now_key.perf_quality_x", err))
+        if (!replace_in_line(src.raw[F_BACKEND], "now_key.create_flags", nullptr, "now_key.create_flags",
+                             "now_key.create_flags_x", err))
             return false;
         if (renamed == 0)
         {
-            err = "N26 在各作用域内一个整词 perf_quality 都没改到（锚点漂移）";
+            err = "N26 在各作用域内一个整词 create_flags 都没改到（锚点漂移）";
             return false;
         }
         return true;
@@ -5422,7 +5433,7 @@ const char *mutation_desc(int n)
     case 25:
         return "create_feature 里插入一对未登记的 Set + 观测（kParamReset）";
     case 26:
-        return "key 字段 perf_quality 各处一致改名 perf_quality_x（T-6 仍绿、T-16 红）";
+        return "key 字段 create_flags 各处一致改名 create_flags_x（T-6 仍绿、T-16 红）";
     case 27:
         return "create_feature 内把 Width 那一对 Set + 观测整体改成 Height";
     case 28:
