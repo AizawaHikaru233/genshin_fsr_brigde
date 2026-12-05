@@ -493,6 +493,8 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 >
 > **编译期保护的前提**：这条保护要求「每个 tex 表项至少有一个 `set_tex<表项>` 调用点」（当前 5 个 tex 表项 / 9 个调用点，全覆盖）。新增第 6 个 tex 表项而没有调用点时，这条保护不成立。
 > **E2 待办**：本批止于 E1（判据 + 构建 + 单测 + 六门）；实机一轮（单局会话里 `set_mismatch` 0 条、`ngx_vt_guard trip` 0 条、`init ok=1` / `create_feature ok=1` / 画面正常）另起一轮，验收义务不在本批关闭。
+> **连带改动**：形状守卫 **T-16** 的 token 文法从三种扩到四种（新增 `tex:kParamXxx`，对应 `set_tex<表项>`），`kCreateSetExempt` 里 4 条 `macro:Color/Depth/MotionVectors/Output` 随之改成 `tex:kParamColor/kParamDepth/kParamMotionVectors/kParamOutput`；写入点总数仍是映射 7 + 豁免 6 = **13**。
+> **阅读提示**：本节上方 `:479`「残余」与 `:480`「同类注释遗留」是**第 4 件当时**的状态（那次之后注释清理与 tex 迁移都已做掉），`:502` 关于 T-16「只识别三种写法」也是**第 3 件当时**的口径 —— 三处均按「历史记录不改写」保留，现状以本条为准。
 
 - ~~给 `diag_check_create_params` 的 Get 侧补对称的 typed 读取（`get_typed<Spec>`）与 kind 断言~~ **已完成（2026-12-03）**：`Getter<K>`（u32/i32/f32 三个特化；`tex` 不提供 —— Get 侧指针包装出参是 `void **`，与表项类型不匹配，误用即编译失败）+ `get_typed<Spec>`，5 处回读改为 `get_typed`；T-15 增 Get 侧三条腿（表项必须存在 / 调用点数 == `kExpectedGetTypedCalls` / 语义通道）。残余：调用行与日志行**整体互换**仍绿（与 Set 侧的同类残余同型，未覆盖）。
 - ~~把生成侧 `CreateFeatureInputKey` 的字段清单收敛到同一张表~~ **已改判：延后到主链重排之后**。理由有两条：① key 的唯一使用点是 `dispatch` 的重试判据，而该处（含 key 比对）本来就要在主链重排里重写，现在改会被推翻；② 「收敛到同一张表」这个前提只对一半字段成立 —— 10 个 key 字段里 6 个与 NGX 参数 1:1（`render_w` / `render_h` → Width / Height，`display_w` / `display_h` → OutWidth / OutHeight，`perf_quality` → PerfQualityValue，`create_flags` → DLSS_Feature_Create_Flags），`render_preset` 是 1:6（`apply_render_preset` 写 6 个 preset 键），而 `color_fmt` / `output_fmt` / `is_hdr` **根本不是 NGX 参数**（前者是 DXGI 格式，后者是 `resolve_is_hdr` 的决策结果）⇒ 硬并成一张表只会造出四不像。

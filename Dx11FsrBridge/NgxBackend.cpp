@@ -3138,7 +3138,7 @@ static bool ensure_init(ID3D11Device *dev)
 //     可编译（当时 dispatch 内 5 处按旧批次划分归 T2c），但那会制造一条**静默未接线**的路径 ——
 //     漏传实参时编译不报错、日志一行没有、计数也没有痕迹，正是本项目反复吃亏的形态。
 //     现改为 9 处调用点全部显式传 &gr（create_feature 4 + dispatch 5），签名与 SDS §2.4 冻结
-//     形态一致：4 参、无默认值。⇒ 以后新增调用点若无 gr 可用，会**编译失败**而不是静默降级。参数名与 kind 都来自表项，写错表项/写错宏都不再可能。
+//     形态一致：4 参、无默认值。⇒ 新增调用点若无 gr 可用会**编译失败**而非静默降级；参数名与 kind 只来自表项：写错宏不可能，同 kind 换表项只能由 T-15 语义通道兜住。
 template <ngxguard::ParamSpec Spec>
 inline void set_tex(NVSDK_NGX_Parameter *p, ID3D11Texture2D *t, NgxGuardResult *gr)
 {
