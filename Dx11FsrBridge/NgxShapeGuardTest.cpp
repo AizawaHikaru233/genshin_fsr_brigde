@@ -419,7 +419,7 @@ struct FileSpec
 };
 
 const FileSpec kFiles[] = {
-    {"NgxBackend.cpp", 7005},        // 0
+    {"NgxBackend.cpp", 7012},        // 0
     {"NgxParamMap.h", 387},          // 1
     {"NgxParamMap.cpp", 406},        // 2
     {"NgxParamGuard.h", 788},        // 3

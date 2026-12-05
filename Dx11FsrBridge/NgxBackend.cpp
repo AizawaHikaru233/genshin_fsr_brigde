@@ -5149,31 +5149,38 @@ static bool ensure_depth_src_srv(const ffx12::FrameInput &in, NgxInstance &inst)
         return false;
     }
 
-    D3D11_TEXTURE2D_DESC dtd {};
-    in.depth->GetDesc(&dtd);
-    // 尺寸供合并判据用（本函数反正每帧已经取过 desc，多存两个整数不额外花代价）
-    inst.depth_src_w = dtd.Width;
-    inst.depth_src_h = dtd.Height;
-
     // 2026-12-03（深度输入 SRV 格式映射）：格式选择搬到 NgxDepthSrvFmt.h 的纯函数里（零依赖、
     //   由 NgxDepthSrvFmtTest 逐格式钉住）。这里只做接线：
     //   · mapped == false ⇒ 这个族不在表里，走了保底 R32_FLOAT。保底对 R32_TYPELESS(39) /
     //     R32_FLOAT(41) 恰好正确，对其余族会被 D3D 拒绝并落到下面那条 depth_srv_fail ——
     //     两种情况都要留痕，否则「超分没生效」永远没有日志可查。
-    //   ★ 每帧 GetDesc 保持原样：它属于「每帧内省 vs 只在身份变化时内省」的等价类改动，与格式
-    //     表无关，混在一起会同时改两类事实、无法归因（docs/OPEN-ISSUES.md 已单列一条）。
-    bool fmt_mapped = false;
-    const DXGI_FORMAT srv_fmt = ngx_depth_srv::depth_srv_format(dtd.Format, &fmt_mapped);
-    if (!fmt_mapped)
-    {
-        log_ngx_error_throttled<log_throttle_slot::Slot::DepthSrvFmtUnmapped>(
-            L"ngx_core depth_srv_fmt_unmapped fmt=0x%03X w=%u h=%u",
-            static_cast<unsigned>(dtd.Format), dtd.Width, dtd.Height);
-    }
+    // 2026-12-06：GetDesc 已移入重建分支（原「每帧内省」的等价类改动，见文末「已解决」的
+    //   ensure_depth_src_srv 条目）。同一 ID3D11Texture2D 对象 ⇒ 同一份 desc（D3D11 资源创建后
+    //   尺寸与格式不可变，无 resize 接口），故身份缓存命中时无需再内省。
 
     if (!inst.depth_src_srv || inst.depth_src_last != in.depth)
     {
         inst.depth_src_srv.Reset();
+        // 0 = 未知（照 Ffx12Backend 的既有写法）：重建中途读到的宽高一律视为未知。
+        inst.depth_src_w = inst.depth_src_h = 0;
+
+        D3D11_TEXTURE2D_DESC dtd {};
+        in.depth->GetDesc(&dtd);
+        // 尺寸在重建时随 desc 一并缓存，供合并判据用。
+        inst.depth_src_w = dtd.Width;
+        inst.depth_src_h = dtd.Height;
+
+        bool fmt_mapped = false;
+        const DXGI_FORMAT srv_fmt = ngx_depth_srv::depth_srv_format(dtd.Format, &fmt_mapped);
+        // ★ 本行的节奏因此由「每帧（限流后）」变为「每次重建一次」：格式是纹理属性而非每帧事实，
+        //   重建时记一次足够定位（见文末「已解决」的 ensure_depth_src_srv 条目）。
+        if (!fmt_mapped)
+        {
+            log_ngx_error_throttled<log_throttle_slot::Slot::DepthSrvFmtUnmapped>(
+                L"ngx_core depth_srv_fmt_unmapped fmt=0x%03X w=%u h=%u",
+                static_cast<unsigned>(dtd.Format), dtd.Width, dtd.Height);
+        }
+
         D3D11_SHADER_RESOURCE_VIEW_DESC srv {};
         srv.Format = srv_fmt;
         srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;

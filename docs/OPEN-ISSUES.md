@@ -521,31 +521,9 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 
 ---
 
-## 31. `ensure_depth_src_srv` 每帧重复取一次纹理描述
-
-**现状**
-
-- `Dx11FsrBridge/NgxBackend.cpp` 的 `ensure_depth_src_srv()` 每帧调用 `GetDesc(&dtd)`（改后仍保留原位置），只为拿「格式 + 宽高」；而同文件 `ensure_motion_src_srv()` 的 desc 是在视图重建判据之内才取的。
-- 宽高已写入 `inst.depth_src_w/depth_src_h` 缓存，但下一帧仍会重新 GetDesc；格式也每帧重算。
-- 本批有意不改：它是「每帧内省 vs 身份变化时才内省」的等价类改动，与格式映射无关，混在一起无法归因。
-
-**影响**
-
-- 纯开销问题（一次虚调用 + 结构拷贝），不是正确性问题；在每帧路径上，收益需要实测才能证明（§二.5 禁探针，故无人测过）。
-
-**推进需要**
-
-- 若要改：先出独立计划，把「desc 挂到 `depth_src_last` 身份缓存上」作为一个等价类改动单独提交，并回答「身份相等 ⇒ desc 必相等」这个判据前提（`AGENTS.md` §五.1 观测源问题）。帧成本仍**无法验证** —— 本机 PresentMon 非管理员运行直接 exit=1 且无任何输出，ETW 采集需要管理员权限；因此缺少「管理员权限的 ETW 采集」或「GPU timestamp query 探针（但 §二.5 禁每帧探针）」这两个条件之一，本条的收益至今没有任何实测数据。
-
-**相关代码位置**
-
-- `Dx11FsrBridge/NgxBackend.cpp` 的 `ensure_depth_src_srv()`（GetDesc 一行）与 `ensure_motion_src_srv()`（重建判据内的 GetDesc）；`NgxInstance` 的 `depth_src_last` / `depth_src_w` / `depth_src_h`。
-
----
-
 ## 38. 收尾清理时判定「不划算」而留下的清理项（2026-12-04）
 
-**现状**：本轮重构的收尾清理已删掉 460 行死代码与重复代码（`NgxBackend.cpp` 7276 → 6816；此后「四条静默失败路径补限频日志」再 +55 行；2026-12-06 再把十入口绑定与校验两份清单合并为一份，当前 **6859**），下面三组（原第一组已于 2026-12-05 完成，见文末「已解决」）经实测判定「收益与风险不匹配」而**主动留下**，不是遗漏。
+**现状**：本轮重构的收尾清理已删掉 460 行死代码与重复代码（`NgxBackend.cpp` 7276 → 6816；此后「四条静默失败路径补限频日志」再 +55 行；2026-12-06 再把十入口绑定与校验两份清单合并为一份、随后按需选用无 reactive 写回的 CS 变体并缓存深度视图 desc，当前 **7012**），下面三组（原第一组已于 2026-12-05 完成，见文末「已解决」）经实测判定「收益与风险不匹配」而**主动留下**，不是遗漏。
 
 **二、`feature_fail_key_valid` 的三次读取（约 −2 行）**
 - 现状：同一条件在 3 行里各读一次；可压成一个局部量。
@@ -1423,3 +1401,17 @@ create_feature ok=1 preset=0 rc=0x1
 **为什么「总行数精确相等」没被当作判据**：同一冷启动流程的两次会话总行数分别为 603 / 615 行（`ffx12_dispatch` 条数 9 / 10），差异来自会话帧数而非本改动 ⇒ 该判据不可用；改用上表的结构比对。
 
 **NOT VERIFIED**：`backend=ffx12` 会话未实机跑（改动分支的逐字节同构由代码 token 比对 + 12 组输入求值保证，不是实机证据）。
+
+### `ensure_depth_src_srv` 的 desc 每帧内省改为身份缓存（原 §31，2026-12-06）
+
+**解决提交**：《refactor(ngx): 深度 t0 视图的 desc 改为身份变化时才取》（`git log --oneline --grep="深度 t0 视图的 desc"` 可定位）
+
+**结论**：`ensure_depth_src_srv` 原先每帧无条件 `GetDesc`（一次虚调用 + 一整份 `D3D11_TEXTURE2D_DESC` 拷贝），而 `ensure_motion_src_srv` 与 `Ffx12Backend` 的同类实现都只在纹理身份变化时取。本次对齐：`GetDesc`、尺寸缓存、格式映射与 unmapped 日志整体移入重建分支；重建分支入口先把 `depth_src_w/h` 置 0（照 `Ffx12Backend` 的既有写法）。缓存命中路径不再有任何 D3D 调用。
+
+**判据前提**：同一 `ID3D11Texture2D` 对象 ⇒ 同一份 desc —— 依据 D3D11 API 契约（资源创建后 `Width/Height/Format` 不可变，无 resize 接口；`ResizeBuffers` 只作用于 swapchain 后备缓冲且会重建资源对象）。
+
+**验证（E1）**：六道门全绿；diff 逐行核对缓存命中路径无 `GetDesc` / `CreateShaderResourceView`。
+
+**验证（E2，实机）**：`Ffx12Backend=ngx`、发布构建、`NgxLogLevel=1` 单局。`ngx_core create_feature ok=1`；深度相关失败行为 0 条（`depth_srv_fail` / `depth_srv_fmt_unmapped` / `depth_srv_skip` 均未出现）；NGX 标记的种类与条数与改动前同一配置的对照运行**完全一致**（`ngx_core`×24、`ngx_hdr_decision`×1、`ngx_inst`×1、`ngx_vt_guard`×1、`ngx_zero_copy`×3）；无崩溃标记，画面正常渲染。
+
+**已知未验证 / 遗留**：① 帧成本收益**无法测量**（本机 PresentMon 非管理员运行直接 exit=1、ETW 采集需管理员权限，且 §二.5 禁止在每帧路径加计时探针）——本改动只声称「每帧少一次虚调用与一次结构拷贝」这一代码层面可数的事实。② `depth_srv_fmt_unmapped` 日志节奏由「每帧（限流后）」变为「每次重建一次」；格式是纹理属性而非每帧事实，每次重建记一次足够定位。③ 地址复用（游戏释放纹理、新纹理落在同一地址、裸指针比对假命中）为**既有风险**，与 `ensure_motion_src_srv` / `Ffx12Backend` 暴露面一致，根治需引用计数或代次计数，另立项。
