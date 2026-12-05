@@ -2754,6 +2754,29 @@ bool run_decision_selftest(const std::string &dir)
         }
     }
 
+    // A-6-M12（2026-12-05）：把 `++inst.eval_fail_total;` **移出** `if (rr != Success)` 守卫块 ——
+    //   行数不变，只把行首缩进 8 空格改 4 空格。移出去之后它在**设备丢失**的分支里也会自增，
+    //   `log_gate_fail8_every256` 那条取证行的样本口径就被污染了。
+    {
+        std::vector<std::string> fails;
+        std::string err;
+        const bool only_one = run_ledger_mutation(
+            dir,
+            "        ++inst.eval_fail_total;",
+            "    ++inst.eval_fail_total;", fails, err);
+        if (!err.empty())
+            std::printf("  [A-6-M12] 变异载入失败：%s\n", err.c_str());
+        std::printf("  [A-6-M12] 账本失败=%zu（期望恰好 1 条）\n", fails.size());
+        expect_red(fails, "cand=A-6", "expected=1 actual=0",
+                   "++inst.eval_fail_total;",
+                   "A-6-M12 失败计数自增移出守卫块");
+        if (!only_one && !fails.empty())
+        {
+            ++failures;
+            std::printf("  FAIL [A-6-M12] 只红这一条：实测 %zu 条\n", fails.size());
+        }
+    }
+
     std::printf("=== selfcheck: %d checks, %d failures ===\n", checks, failures);
     if (failures == 0)
         std::printf("ALL PASS\n");
@@ -3149,6 +3172,11 @@ const std::vector<SideEffectEntry> kSideEffects = {
     //   ⚠️ 这段必须保持「一行 restore + 一行空行 + 一行守卫 + 一行 `{`」；把空行换成注释会假红。
     {"A-6", "dispatch eval 失败分支守卫 @ 35e558c:6586-6589（以 om_guard.restore() 为唯一锚）",
      "    om_guard.restore();\n\n    if (rr != NVSDK_NGX_Result_Success)\n    {", 1, "E-2"},
+    // 2026-12-05：`++inst.eval_fail_total;` 原先**块内没有任何条目** —— 把它挪出 `if (rr != Success)`
+    //   守卫块（行数不变）账本全绿（OPEN-ISSUES 第 26 节登记的洞）。子串以 8 空格开头 ⇒ 强制行首锚定
+    //   ⇒ 挪到块外（4 空格）即视同该文本不存在 ⇒ 红。自证变异 A-6-M12。
+    {"A-6", "dispatch_step_eval @ ca9f103:6588 守卫块内（eval 失败计数自增；钉 8 空格缩进）",
+     "        ++inst.eval_fail_total;", 1, "E-2"},
     // 2026-12-05 计划审核实测发现：原 §40 只列了前两处，这一处同样整个副作用未入账 ——
     //   补完前两条后（那时账本 46 条）把下述守卫取反 / 恒真化，账本仍全绿。守卫与语句分两条钉：
     //   它们之间隔着 5 行（含 `#if` 诊断块与计时行），拼成一个整块会把诊断宏一起钉住。
