@@ -448,7 +448,7 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 
 ---
 
-## 29. NGX 参数袋的表项化：Set 侧 39 处已全部由表项取名，读取侧 7 处已迁，剩 6 处非表名读取与生成侧清单仍未统一（文本判据面收敛于 T-15 / T-16）
+## 29. NGX 参数袋的表项化：Set 侧 39 处已全部由表项取名，读取侧 7 处已迁，剩 6 处非表名读取（文本判据面收敛于 T-15 / T-16 / T-16 腿 i）
 
 **现状**
 
@@ -460,7 +460,7 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 
 **影响**
 
-- 新增或改名一个 NGX 参数仍需改 4 处（生成 / 取值 / Set / 回读校验），漏一处编译器发现不了：写错 kind 在**任意** `set_typed` 调用点都被 `static_assert` 拦住；生成侧清单仍无编译期保护（填值链路已由 T-6 的 F4 覆盖，2026-12-05）；**其余读取点（`query_dlss_optimal_range` 的 2 处表内名已迁，剩 6 处非表名）仍未迁移**，故「4 处同步」这件事本身没有消除。
+- 新增或改名一个 NGX 参数仍需改 4 处（生成 / 取值 / Set / 回读校验），漏一处编译器发现不了：写错 kind 在**任意** `set_typed` 调用点都被 `static_assert` 拦住；生成侧清单仍无编译期保护（填值链路已由 T-6 的 F4 覆盖、回读覆盖已由 T-16 腿 i 覆盖，均 2026-12-05）；**其余读取点（`query_dlss_optimal_range` 的 2 处表内名已迁，剩 6 处非表名）仍未迁移**，故「4 处同步」这件事本身没有消除。
 - **（历史记录，2026-11-24 那批的状态；后续批次已改动 `dispatch` / `create_feature` 的调用点，见上）** 这次改动没有动 `dispatch` / `create_feature` 的任何调用点，也没有做任何帧时间测量；「多一层常量函数指针转发（`Setter<K>::fn`）在每帧路径上是否有可测开销」**未测** —— 已迁移的 6 处只在 `create_feature` 的单次创建路径内（`apply_render_preset` 由它调用），而 `dispatch` 才是每帧唯一入口。
 
 **推进需要**
@@ -499,7 +499,7 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 > **阅读提示**：本节上方 `:479`「残余」与 `:480`「同类注释遗留」是**第 4 件当时**的状态（那次之后注释清理与 tex 迁移都已做掉），`:502` 关于 T-16「只识别三种写法」也是**第 3 件当时**的口径 —— 三处均按「历史记录不改写」保留，现状以本条为准。
 
 - ~~给 `diag_check_create_params` 的 Get 侧补对称的 typed 读取（`get_typed<Spec>`）与 kind 断言~~ **已完成（2026-12-03）**：`Getter<K>`（u32/i32/f32 三个特化；`tex` 不提供 —— Get 侧指针包装出参是 `void **`，与表项类型不匹配，误用即编译失败）+ `get_typed<Spec>`，5 处回读改为 `get_typed`；T-15 增 Get 侧三条腿（表项必须存在 / 调用点数 == `kExpectedGetTypedCalls` / 语义通道）。残余：调用行与日志行**整体互换**仍绿（与 Set 侧的同类残余同型，未覆盖）。
-- ~~把生成侧 `CreateFeatureInputKey` 的字段清单收敛到同一张表~~ **已改判：延后到主链重排之后**。理由有两条：① key 的唯一使用点是 `dispatch` 的重试判据，而该处（含 key 比对）本来就要在主链重排里重写，现在改会被推翻；② 「收敛到同一张表」这个前提只对一半字段成立 —— 10 个 key 字段里 6 个与 NGX 参数 1:1（`render_w` / `render_h` → Width / Height，`display_w` / `display_h` → OutWidth / OutHeight，`perf_quality` → PerfQualityValue，`create_flags` → DLSS_Feature_Create_Flags），`render_preset` 是 1:6（`apply_render_preset` 写 6 个 preset 键），而 `color_fmt` / `output_fmt` / `is_hdr` **根本不是 NGX 参数**（前者是 DXGI 格式，后者是 `resolve_is_hdr` 的决策结果）⇒ 硬并成一张表只会造出四不像。
+- ~~把生成侧 `CreateFeatureInputKey` 的字段清单收敛到同一张表~~ **已改判：不做单一来源，改为「多份手抄 + 判据互校」，并已于 2026-12-05 关闭（见「已解决」两节）**。理由有两条：① key 的唯一使用点是 `dispatch` 的重试判据，而该处（含 key 比对）本来就要在主链重排里重写，现在改会被推翻；② 「收敛到同一张表」这个前提只对一半字段成立 —— 10 个 key 字段里 6 个与 NGX 参数 1:1（`render_w` / `render_h` → Width / Height，`display_w` / `display_h` → OutWidth / OutHeight，`perf_quality` → PerfQualityValue，`create_flags` → DLSS_Feature_Create_Flags），`render_preset` 是 1:6（`apply_render_preset` 写 6 个 preset 键），而 `color_fmt` / `output_fmt` / `is_hdr` **根本不是 NGX 参数**（前者是 DXGI 格式，后者是 `resolve_is_hdr` 的决策结果）⇒ 硬并成一张表只会造出四不像。
 
 > **2026-12-03 §29 第 3 件的替代手段：T-16（`Dx11FsrBridge/NgxShapeGuardTest.cpp` 的 `check_t16`）**
 > T-6 只钉「结构体声明 / 比较链 / 单测扰动三处字段集相等」；若有人给 `create_feature` 新加一个 Set 而三处**一致地**都不加 key 字段，T-6 全绿，而后果是 key 判「相同」⇒ 该重试的自愈被静默跳过。T-16 补的正是这一形态：把 `create_feature` 函数体内的写入点集合与 `CreateFeatureInputKey` 的字段集合做**双向**核对 —— 每个写入点必须映射到一个 key 字段，或进豁免表并写明理由；每个 key 字段必须有来源。写入点总数由登记表条数派生（当前映射 7 + 豁免 6 = 13），另有 N25 / N26 / N27 三个内存变异与两条 fail-closed 子用例自证能变红。
