@@ -422,8 +422,8 @@ struct NgxInstance
     //     IsHDR 位的来源判定，也决定资源池按什么格式建（create_pool 直读这两个字段）。
     //     漏掉它们的反例：后缓冲 R10G10B10A2 → R16G16B16A16_FLOAT 而 create_flags 不变
     //     ⇒ 旧 key 判"相同" ⇒ 该重试的自愈被漏掉。
-    // ★ HDR **必须**取 resolve_is_hdr 的决策，不能用 g_hdr：后者只是回写镜像、与真实决策
-    //   可能不同（见 log_init_config_once() 的 M2 修复注释）。
+    // ★ HDR **必须**取 resolve_is_hdr 的决策（唯一决策源；历史教训：曾存在与之矛盾的
+    //   回写镜像并被当 HDR 值打印，见 log_init_config_once() 的 M2 修复注释）。
     // ★ 刻意**不**把尺寸/格式之外的运行期状态（jitter、frame_index、reset）纳入 key：
     //   它们每帧都变 ⇒ key 每帧都"变化" ⇒ 等于无条件解锁，正是 §一.5 / S-81 0xBAD0000B 每帧重试的禁区。
     CreateFeatureInputKey feature_fail_key {};       // 失败时那一次的输入 key（类型见下方定义）
@@ -591,7 +591,6 @@ std::vector<const wchar_t *> g_feature_dir_ptrs;       // PathListInfo.Path 指�
 // ★ 类型说明：SDS §3.3.4.2 把 g_feature_dir_storage 写成 std::wstring，但 §3.4.5 的持有纪律表
 //   （"字符串本体 = static std::vector<std::wstring>"）与计划 v18-r12 §D14.0-c2 都要求 vector，
 //   且每个目录是一条独立字符串 ⇒ 取 vector（计划优先；§3.4.5 是同一份纪律的正文处）。
-bool                      g_hdr           = true;      // 保留：旧 set_hdr 的语义（强制值）
 // T-8：三态与探测状态
 // ★ m4（T-8 审核）：探测状态是**跨线程**的——
 //   写方 = hooked_set_color_space1（在游戏的 Present/Init 线程上跑），
@@ -616,7 +615,6 @@ std::atomic<unsigned>     g_swapchain_format { 0 };          // 0 = 未知（DXG
 //   之后运行期只读，配置无热重载（桥侧已核实：load_config 只在模块初始化时调一次，
 //   改 ini 需重启游戏才生效；OptiScaler 亦然，但那一半不在本仓库内，未就地核实）
 //   ⇒ 不存在跨线程写，加 atomic 是纯开销。
-//   g_hdr 同理（且它已退化为「本次决策的回写镜像」，见 resolve_is_hdr 的注释）。
 int                       g_hdr_mode      = 0;         // 0 = 强制 SDR，1 = 强制 HDR（NgxHdr 合法域 {0,1}）
 std::wstring              g_hdr_raw;                    // NgxHdr 原始串（非法值取证用；空 = 未提供）
 int                       g_render_preset = 0;          // P-11：默认 0 = 不设 preset，跟随 NGX 自身规则
@@ -1545,6 +1543,7 @@ static void log_config_snapshot()
     //   ⇒ g_hdr 恒为初始值 true；本行却把它当“HDR 取值”打印
     //   ⇒ 实测出现 hdr_flag=1 / src=ngx_hdr(1) / ffx12_hdr=0 这种自相矛盾的错误证据
     //   （ffx12_hdr=0 明明是 SDR，hdr_flag 却是 1）。这是“制造证据”，比不打印更糟。
+    //   （2026-12-05：g_hdr 与 set_hdr 已作为死状态删除；本段保留为缺陷史。）
     //
     // ★★ 2026-12-01（NgxHdr 两态化）：src_kind 现在只有三个值 —— forced-on / forced-off /
     //   invalid-fallback（后者的成因是解析层把 auto/空/无法识别映射成 0，见 set_hdr_mode）。
@@ -3151,7 +3150,7 @@ inline void set_tex(NVSDK_NGX_Parameter *p, ID3D11Texture2D *t, NgxGuardResult *
 //   原 auto 四级探测链（swapchain color space / Windows 显示配置 API / swapchain buffer 格式 /
 //   输入纹理格式）已整段删除：它的读数在装了 OptiScaler 的机器上不可靠，同一场景会出现
 //   IsHDR 时 1 时 0 的抖动；两态化把选择权交回用户，NgxHdr=1 的输出与改动前逐字节相同。
-// g_hdr 保留为「本次决策的回写镜像」（死写清理属阶段 6，本批搬而不改）。
+// （2026-12-05：原「回写镜像 + set_hdr 旧接口」已作为死状态删除 —— 全仓零读取，死写清理完成。）
 // 三个来源串的唯一产出点是纯层 ngx_decide::hdr_source_name；本文件不再产出这些字面量。
 // 热路径（src == nullptr，即 flags_input_bits 的每帧调用）只读 g_hdr_mode 与 g_config_warn
 //   的一个位 —— **零 atomic load**，比改动前（1 次）更省。
@@ -3161,7 +3160,6 @@ static bool resolve_is_hdr(const char **src)
     const bool is_hdr = ngx_decide::hdr_value(g_hdr_mode);
     if (src)
         *src = ngx_decide::hdr_source_name(g_hdr_mode, invalid);
-    g_hdr = is_hdr;   // M2：回写镜像，让旧字段（及旧日志判据）与实际决策一致
     return is_hdr;
 }
 
@@ -3177,7 +3175,7 @@ static bool resolve_is_hdr(const char **src)
 // M4-a 的热路径取值器：**只算位图，不打日志、不碰 NGX 参数袋**。
 // ★ 为什么不能直接调用 build_create_flags() 来比较：那个函数会打 ngx_hdr_decision（Error 级），
 //   在 dispatch 第 5 步这种每帧路径上调它等于每帧一条日志 ⇒ 日志洪水 + 每帧格式化开销。
-//   本函数是纯计算（只有 resolve_is_hdr 会回写 g_hdr 镜像，那是刻意的），可以安全每帧调用。
+//   本函数是纯计算（resolve_is_hdr 以 src=nullptr 调用时零副作用），可以安全每帧调用。
 static unsigned flags_input_bits()
 {
     // ★ 不取探测状态快照：本函数只算位图、不打日志。两个 ini 缓存 accessor **仍各读一次**（次数与重构前
@@ -3782,7 +3780,7 @@ static CreateFeatureInputKey make_feature_input_key_from(const NgxInstance &inst
     //     （那里也是 inst.color_fmt）。DXGI_FORMAT 在这里转 int，保持本 key 零 D3D 依赖。
     k.color_fmt     = static_cast<int>(inst.color_fmt);
     k.output_fmt    = static_cast<int>(inst.output_fmt);
-    k.is_hdr        = ev.is_hdr;     // ★ 取 resolve_is_hdr 的决策，**不是** g_hdr（见 log_init_config_once() 的 M2 修复注释）
+    k.is_hdr        = ev.is_hdr;     // ★ 取 resolve_is_hdr 的决策（ev.is_hdr 与 build_create_flags 同源）
     return k;
 }
 
@@ -4459,6 +4457,7 @@ static bool create_feature(NgxInstance &inst, const ffx12::FrameInput &in,
     // ★★ M2 修复（T-8 审核）：hdr_flag= 与 src_ngx_hdr= **必须与 flags 里的 IsHDR 位同源**。
     //   缺陷原状：本行打的是 g_hdr，而 g_hdr 恒 true（set_hdr 已零调用点）
     //   ⇒ SDR 会话打出 hdr_flag=1 而 create_flags 含 IsHDR，等于用日志给错误决策背书。
+    //   （2026-12-05：g_hdr 与 set_hdr 已作为死状态删除；本段保留为缺陷史。）
     //   现在：hdr_flag 直接取 flags 的 IsHDR 位（= build_create_flags 实际写进 NGX 的那一位），
     //   src_ngx_hdr 取同一次 resolve_is_hdr 的决策（与 M1 的 ngx_hdr_decision 行严格一致）。
     //   ⇒ 二者同源于**本函数里 build_create_flags(inst.color_fmt) 的那一次调用**：
@@ -5571,11 +5570,6 @@ void set_application_id(unsigned long long id)
 void set_feature_dirs(const std::vector<std::wstring> &d)
 {
     g_feature_dirs = d;   // 解析/探测在 ensure_init 的第 0 步（resolve_feature_dirs）
-}
-
-void set_hdr(bool on)
-{
-    g_hdr = on;
 }
 
 void set_hdr_mode(int mode, const wchar_t *raw, bool invalid)

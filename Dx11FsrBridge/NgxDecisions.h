@@ -66,7 +66,7 @@
 //   判定；当时同批引入 <dxgiformat.h>、壳侧保留原签名与 4 处 g_hdr 回写（2026-12-01 两态化已取代，见下）。
 // 2026-12-01（阶段 4 批次 1）：NgxHdr 三态 → 两态。hdr_value 收成 hdr_value(int)、hdr_source_name
 //   收成 hdr_source_name(int, bool)，三个来源串的唯一产出点搬进本层；<dxgiformat.h> 随之移除
-//   （本层不再出现任何 DXGI 类型）。壳侧 g_hdr 回写由 4 处收敛为 1 处。
+//   （本层不再出现任何 DXGI 类型）。壳侧 g_hdr 回写由 4 处收敛为 1 处（最后 1 处已于 2026-12-05 随死状态清理删除）。
 // 2026-11-30（阶段 2b A-3）：新增 flags_input_bits，并把三个位常量自 NgxBackend.cpp 搬入本层。
 //   壳侧两处（flags_input_bits / build_create_flags）改成引用同一份映射；两个 accessor 的读取位置、
 //   次数与顺序一律不动（原 a8274c8:3064-3070 的硬边界，见下方 A-3 段）。
@@ -111,12 +111,12 @@ static_assert(sizeof(std::uint32_t) == sizeof(unsigned),
 // 契约：NgxHdr 只有 {0,1} 两个合法值；auto 四级探测链（swapchain color space / DisplayConfig /
 //   swapchain buffer 格式 / 输入纹理格式）整段删除；取代它的是下面「决策」节的两态口径。
 // 日志契约：hdr_source_name 返回的三个窄串逐字节进 ngx_hdr_decision 行，改一个字就是改日志；
-//   hdr_value 只决定 CreateFlags 的 IsHDR 位与 g_hdr 镜像，不进日志文本。
+//   hdr_value 只决定 CreateFlags 的 IsHDR 位，不进日志文本。
 // ★ 破例说明：本文件上方形态节写「每批只追加、不改前一批的函数」。本批是契约变更，
 //   A-1 的两个函数签名与实现**必须**同批改，否则壳侧会留下只被单测调用的死代码。
 
 // 决策：hdr_mode 只有 0/1 两个合法值；2 及以外是防御性输入（返回 false）。
-// ① 替的是 resolve_is_hdr 的返回值判定；② 入参无日志契约；③ 不读全局 / 不写 g_hdr / 不产出串。
+// ① 替的是 resolve_is_hdr 的返回值判定；② 入参无日志契约；③ 不读全局 / 无副作用 / 不产出串。
 inline bool hdr_value(int hdr_mode)
 {
     return hdr_mode == 1;

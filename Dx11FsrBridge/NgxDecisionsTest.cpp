@@ -32,7 +32,7 @@
 //     一行不动）剥注释后的文本：逐条断言子串出现次数**恰好等于**登记值、首次命中的相对顺序不倒退。
 //     为什么必须是「恰好等于」而不是「≥」：把 exchange 换成 store 会让日志从 1 条变 2 条，计数只少不多
 //     —— ≥ 反而更绿（计划 §C-4 已写明 2a 的 T-8 抓不到这一类）。
-//     A-1 起账本有真实条目（1 处 g_hdr 回写（`resolve_is_hdr`）+ 1 处 `set_hdr` 写 + 3 条纯层取证串）；
+//     A-1 起账本有真实条目（判据整块 + 来源串产出点，共 2 条；原第 3 条钉 g_hdr 回写，已随 2026-12-05 死状态清理删除）；
 //     A-3 再追加 3 条站点级条目钉住「两个 ffx12:: accessor 的读数不搬进纯层」（三个读取站点各 1 次、逐站点钉住）
 //     （这条硬边界此前零机械判据）；A-4 追加 10 条钉「失败记录 / 清锁重试两组动作不搬 + 两条日志标记 +
 //     两个纯函数的唯一调用点（后者连 if 使用点一起钉）+ 壳侧 key_equal 派生 / now_ms / 调用实参三处接线 +
@@ -2252,7 +2252,7 @@ bool run_decision_selftest(const std::string &dir)
     }
     // A-1-M3/M4/M5/M6 已随本批删除：M3/M4 变异的是 dc 的条件读，M5/M6 变异的是壳侧 forced 分支与
     //   g_hdr 回写 —— 这两处代码与两个 HDR 探测原子（显示器状态 / 预计算缓存）一起被删掉了，
-    //   变异锚点不存在。契约变更本身由 7 格矩阵 + 3 条账本覆盖。
+    //   变异锚点不存在。契约变更本身由 7 格矩阵 + 2 条账本覆盖。
     {
         std::vector<std::string> fails;
         const int cases = compare_flags_matrix(flags_input_bits_mut_dup_bit, false, fails);
@@ -2829,7 +2829,7 @@ struct SideEffectEntry
 //      能在这一行的缩进空白里后移 —— 12 空格前缀在 16 空格缩进下，后 12 个空格 + 语句依然命中，
 //      count 不变 ⇒ 块首行缩进 +1 / +4 / +8 全绿。故 evaluate_side_effects 对这类子串**强制行首锚定**
 //      （见 stmt_blank_kind / count_stmt），缩进改了就视同该段文本不存在。
-//   ② 以实字符开头（如 g_hdr = 、zc_texture_ok( ）：只钉**语句文本本身**（多行子串另钉它自己内部的换行与
+//   ② 以实字符开头（如 zc_texture_ok( ）：只钉**语句文本本身**（多行子串另钉它自己内部的换行与
 //      续行缩进），**不**钉该语句在自己那一行的起始列 —— 这类子串含不到行首缩进，别把①的强度写到它头上。
 //      注意 ①②的分界是**首字节**，不是「有没有多行」：多行子串若首字节是实字符（如
 //      const bool depth_inv = … 开头的三行块），仍属② —— 只钉文本与块内换行，块首行的缩进照样不钉。
@@ -2837,12 +2837,12 @@ struct SideEffectEntry
 // criteria 选 E-2（不是 E-3）：这两条钉的是「留在调用点的语句集合不变」（读数没被搬进纯层），
 //   而不是「全局终值不变」；终值是 E-3 的推理结论，语句集合不变是它的前提。
 // ★ A-1 是本账本的第一批真实条目。只登记**留在调用点**的副作用语句（纯层零副作用由 L2 证明）；
-//   次数全部先实测再登记，不许猜 —— `g_hdr = ` 全文件实测 2 次
-//   （resolve_is_hdr 的 1 处回写 + set_hdr 的 1 处）。
+//   次数全部先实测再登记，不许猜 —— 现存 A-1 两条（判据整块、来源串产出点）
+//   都是先实测各恰好 1 次再登记的。
 //   2026-12-01（NgxHdr 两态化）：原 9 条收缩为 3 条 —— forced-on / forced-off 两块、两处 `*src=`、
 //   cached 闸门、dc 三行、sw_state echo 全部随 auto 四级链删除；剩下的是两态判据的整块与两处写。
-//   ★ 登记次序必须是 ③→①→②（evaluate_side_effects 要求首次命中行号严格递增）：
-//   ③ 整块的首行在 resolve_is_hdr 入口，早于 ① 的来源调用与 ② 的回写。
+//   ★ 登记次序必须是 ③→①（evaluate_side_effects 要求首次命中行号严格递增）：
+//   ③ 整块的首行在 resolve_is_hdr 入口，早于 ① 的来源调用。
 const std::vector<SideEffectEntry> kSideEffects = {
     {"A-1", "resolve_is_hdr（两态判据三行整块：invalid 取位 + hdr_value 判定 + 来源回填守卫；"
              "恒真化 / 删读 / 换序都会让整块消失）",
@@ -2852,8 +2852,6 @@ const std::vector<SideEffectEntry> kSideEffects = {
      1, "E-2"},
     {"A-1", "resolve_is_hdr（来源串唯一产出点：纯层 hdr_source_name；改成壳侧字面量会让本行消失）",
      "*src = ngx_decide::hdr_source_name(", 1, "E-2"},
-    {"A-1", "resolve_is_hdr + set_hdr（两次回写：resolve 的镜像 + set_hdr 的旧接口）",
-     "g_hdr = ", 2, "E-3"},
     // ★★ A-3 的三条不是「映射」的账本（映射零副作用，编 count=0 就是恒真空断言），而是本批**真正的**
     //   硬边界：两个 ini 缓存 accessor 的**读数必须留在调用点**（计划文档 §A-3 第 266-268 行「不改读次数」）。
     //   没有它们时，这条边界只能靠人剥注释数 —— 审核实测：L2 只扫 NgxDecisions.h、2a 的 T-0…T-12
@@ -3679,7 +3677,7 @@ bool load_side_effect_source(const std::string &path, std::vector<std::string> &
 //     交叉校验只防单边漂移，不是独立 oracle；③ 只证明「这两处文本在本文件里各恰好出现 1 次且行数对」，
 //     不证明「本文件是唯一真身」（换一份同时满足这三条的文件仍绿 —— 那是有意伪造，文本判据管不了）。
 //   失败信息必须写明处置：截断 / 换错文件 ⇒ 红；确属有意改动 NgxBackend.cpp ⇒ **同批**更新锚点与两处基线。
-constexpr size_t kBackendLines = 6873; // 与 NgxShapeGuardTest.cpp 的 kFiles[0] 交叉校验相等（见 ①）
+constexpr size_t kBackendLines = 6867; // 与 NgxShapeGuardTest.cpp 的 kFiles[0] 交叉校验相等（见 ①）
 const char *kShapeGuardRel = "NgxShapeGuardTest.cpp";
 
 // 内容锚（③）。选锚纪律：与 resolve_is_hdr / g_hdr 无关 —— 下一批把头部判据搬进纯层时不该因此被打断；
@@ -4126,8 +4124,8 @@ void print_usage(const char *argv0)
                 "A-4 120 格 + A-5 28 格 + A-6 40 格矩阵\n",
                 self);
     std::printf("  %s <源码目录> --all          同上 + L1 副作用账本\n", self);
-    std::printf("  %s <源码目录> --ledger       L2 + L1 账本（扫 NgxBackend.cpp；A-1 3 条 + A-3 3 条 + "
-                "A-4 12 条 + A-5 11 条 + A-6 19 条 = 48 条）\n",
+    std::printf("  %s <源码目录> --ledger       L2 + L1 账本（扫 NgxBackend.cpp；A-1 2 条 + A-3 3 条 + "
+                "A-4 12 条 + A-5 11 条 + A-6 21 条 = 49 条）\n",
                 self);
     std::printf("  %s <源码目录> --ledger-selftest  账本自证：9 条内存/落盘变异\n", self);
     std::printf("  %s <源码目录> --dump-matrix  打印 A-1 7 格 + A-3 8 格 + A-4 120 格 + A-5 28 格 + "

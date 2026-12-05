@@ -20,7 +20,6 @@ namespace ngx {
 //   理由：分流点在 ffx12::dispatch() 体内，该 TU 没有 using ngx::…（第七轮 BLK-4）。
 void set_application_id(unsigned long long id);             // NgxApplicationId，默认 1337
 void set_feature_dirs(const std::vector<std::wstring> &d);  // NgxFeatureDirs；空 = 自动探测
-void set_hdr(bool on);                                      // NgxHdr，默认 true（旧接口；T-8 起由 set_hdr_mode 取代，保留不删）
 // NgxHdr 两态。mode: 1 = 强制 HDR / 0 = 强制 SDR（默认 0）。
 // 2026-12-01（两态化）：原「auto 四级探测链」已整段删除 —— auto / 空 / 无法识别一律由解析层
 //   映射成 0 并置 config_warn 的 hdr_mode_invalid 位，原始串随配置快照打印。

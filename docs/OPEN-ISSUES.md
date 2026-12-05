@@ -278,8 +278,8 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
   维护者按它定位会找错地方，对外报告若引用这些行号会给出错误位置。**当前决定不做机械校验** ——
   「取该行号处前 N 字符、断言与 `stmt` 首行一致」这类自检在源码一改行号时就会误红，收益/成本不划算；
   引用这些行号时必须当成「写作时点的线索」，定位以符号名 + `stmt` 子串为准。
-- **`stmt` 以实字符开头的条目不受行首锚定保护**（行首锚定落地后剩下的洞）：44 条账本条目里有 **27 条**
-  `stmt` 以实字符开头（如 `g_hdr = `、`zc_texture_ok(`、`*src = ngx_decide::hdr_source_name(`；按源码逐条统计），
+- **`stmt` 以实字符开头的条目不受行首锚定保护**（行首锚定落地后剩下的洞）：49 条账本条目里有 **26 条**
+  `stmt` 以实字符开头（如 `zc_texture_ok(`、`*src = ngx_decide::hdr_source_name(`；按源码逐条统计），
   这类子串本来就出现在行内、匹配起点无法在缩进空白里滑动，行首锚定对它不适用 ⇒ 把**块首行缩进 +4**
   仍然全绿（提交方已实测复现）。**决定接受，理由**：① 单纯改缩进在 C++ 里**语义惰性**（缩进不参与语法结构）；
   ② 「把语句移入/移出一个 `if` / `for` 块」**只有在该语句是同一条目里首次出现的那一处、且前移跨过邻居时**，
@@ -389,8 +389,8 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 **相关代码位置**
 
 - `Dx11FsrBridge/NgxDecisionsTest.cpp`：`kSideEffects` 的条目结构（`stmt` / `old_span` / `count` / `criteria`）与 `evaluate_side_effects()`。
-- `Dx11FsrBridge/NgxBackend.cpp`：`resolve_is_hdr()` 与 `set_hdr()` **各一处** `g_hdr` 回写
-  （`3162` 的 `g_hdr = is_hdr;`、`5576` 的 `g_hdr = on;`）；判定读数走 `ngx_decide::hdr_value()`。
+- `Dx11FsrBridge/NgxBackend.cpp`：`resolve_is_hdr()` 是唯一判定点（原 `resolve_is_hdr()` 与 `set_hdr()`
+  各一处的 `g_hdr` 回写已于 2026-12-05 随死状态清理删除）；判定读数走 `ngx_decide::hdr_value()`。
 
 ---
 
@@ -545,13 +545,7 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 
 ## 38. 收尾清理时判定「不划算」而留下的清理项（2026-12-04）
 
-**现状**：本轮重构的收尾清理已删掉 460 行死代码与重复代码（`NgxBackend.cpp` 7276 → 6816；此后「四条静默失败路径补限频日志」再 +55 行，当前 **6873**），下面四组经实测判定「收益与风险不匹配」而**主动留下**，不是遗漏。
-
-**一、`g_hdr` / `set_hdr` 死状态（约 7 行）**
-- 现状：`g_hdr` 只剩「声明 + 一次回写镜像 + `set_hdr()` 定义」，全仓零读取；但 `NgxBackend.cpp` 里有 **8 处注释**在解释「为什么不能用 `g_hdr` 当 HDR 决策」。
-- 影响：无功能影响；留着会让人以为它还有语义。
-- 推进需要：删变量时必须同时重写那 8 处注释（否则注释变成悬空指代）、并删掉 `NgxDecisionsTest` 里一条钉 `g_hdr =` 出现次数的账本条目（账本 **48 → 47**）。
-- 相关代码：`Dx11FsrBridge/NgxBackend.cpp` 的 `g_hdr` 声明、`resolve_is_hdr` 的回写行、`set_hdr` 定义；`Dx11FsrBridge/NgxBackend.h` 的 `set_hdr` 声明。
+**现状**：本轮重构的收尾清理已删掉 460 行死代码与重复代码（`NgxBackend.cpp` 7276 → 6816；此后「四条静默失败路径补限频日志」再 +55 行，当前 **6867**），下面三组（原第一组已于 2026-12-05 完成，见文末「已解决」）经实测判定「收益与风险不匹配」而**主动留下**，不是遗漏。
 
 **二、`feature_fail_key_valid` 的三次读取（约 −2 行）**
 - 现状：同一条件在 3 行里各读一次；可压成一个局部量。
@@ -568,13 +562,23 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 - **实测教训**：唯一做掉的一条（两张位名表合并）估算 −25 行，实际 **−8 行** —— 因为公共实现自身 37 行。其余条目的「可减行数」同样是上限而非净收益，按同比例折算，这些剩余去重项合计 433 行的估算可能只有一半。
 - 推进需要：逐条单独走 L1（计划 + 审核 + 实测），不建议打包做。
 
-**影响（四组合计）**：不改不影响正确性；它们只是「还能再瘦一点」的空间。
+**影响（三组合计）**：不改不影响正确性；它们只是「还能再瘦一点」的空间。
 
 **相关代码**：`Dx11FsrBridge/NgxBackend.cpp`、`Dx11FsrBridge/NgxParamGuard.h`、`Dx11FsrBridge/NgxDecisionsTest.cpp`、`Dx11FsrBridge/NgxShapeGuardTest.cpp`。
 
 ---
 
 ## 已解决
+
+### `g_hdr` / `set_hdr` 死状态清理（原 §38 第一组，2026-12-05）
+
+**解决提交**：《refactor(ngx): 删除 g_hdr/set_hdr 死状态，同步副作用账本与行数基线》（`git log --oneline --grep="删除 g_hdr/set_hdr 死状态"` 可定位）
+
+**结论**：删除只写不读的全局 `g_hdr`（声明 + 两处回写）与零调用的 `set_hdr(bool)` 旧接口（声明 + 定义）。`g_hdr` 全仓零读取、`set_hdr(bool)` 全仓零调用（grep 事实），删除不产生任何可观察行为变化。
+
+**级联同步**：副作用账本 50 → 49 条（删去钉 `g_hdr` 回写次数的 1 条）；`NgxBackend.cpp` 行数基线 6873 → 6867（两处：`NgxDecisionsTest.cpp` 的 `kBackendLines` 与 `NgxShapeGuardTest.cpp` 的 `kFiles[0]`，交叉校验相等）；`--help` 的账本条数串改为内部自洽（原「A-6 19 条 = 48 条」在 HEAD 即已过期 —— 实测 A-6×21 条、总数 50 条；现 A-1×2 + A-3×3 + A-4×12 + A-5×11 + A-6×21 = 49）；相关注释原位改写/标注，消除悬空指代。
+
+**验证（E1）**：六道门全绿（形状守卫 19/0、形状守卫自证 0 失败、账本 203 例 0 失败、决策自证 120/0、参数映射 3771/0、ctest 8/8）；中间负例：删后 `g_hdr` 回写探针归零，账本 A-1#3 条目 expected=2 actual=0 变红，其余 49 条绿且顺序未倒退。
 
 ### 参数袋读侧的「回读覆盖」由形状守卫覆盖（原 §39 第二件，2026-12-05）
 
@@ -1271,7 +1275,7 @@ create_feature ok=1 preset=0 rc=0x1
 
 **解决提交**：《refactor(ngx): NgxHdr 改为两态 {0,1} 并删除 auto 四级探测链》
 
-**结论**：`NgxHdr` 的合法域收窄为 `{0,1}`（`1` = 强制 HDR，`0` = 强制 SDR，默认 `0`）。`auto` / 空 / 无法识别一律映射为 `0` 并记 `config_warn` 位 `hdr_mode_invalid`，同时在配置快照里打一行 `ngx_core hdr_mode raw=%s effective=%d invalid=%d`（原始串 + 生效值 + 非法位）。auto 四级探测链（`refresh_hdr_probe_cache()` / `probe_displayconfig_hdr()` / 两个探测原子 / `resolve_is_hdr()` 的 auto 分支 / `ensure_init()` 的 DisplayConfig 探测）整段删除；`ngx_hdr_decision` 行删 `sw_known=` / `sw_hdr=` 两个字段，`src` 收敛为 `forced-on` / `forced-off` / `invalid-fallback` 三个值。`set_hdr(bool)` 旧接口、`g_swapchain_format` / `swapchain_format()`、`set_swapchain_hdr()` / `set_swapchain_format()` 的写入、`NgxHdr=1` 逃生舱均保留。
+**结论**：`NgxHdr` 的合法域收窄为 `{0,1}`（`1` = 强制 HDR，`0` = 强制 SDR，默认 `0`）。`auto` / 空 / 无法识别一律映射为 `0` 并记 `config_warn` 位 `hdr_mode_invalid`，同时在配置快照里打一行 `ngx_core hdr_mode raw=%s effective=%d invalid=%d`（原始串 + 生效值 + 非法位）。auto 四级探测链（`refresh_hdr_probe_cache()` / `probe_displayconfig_hdr()` / 两个探测原子 / `resolve_is_hdr()` 的 auto 分支 / `ensure_init()` 的 DisplayConfig 探测）整段删除；`ngx_hdr_decision` 行删 `sw_known=` / `sw_hdr=` 两个字段，`src` 收敛为 `forced-on` / `forced-off` / `invalid-fallback` 三个值。`set_hdr(bool)` 旧接口、`g_swapchain_format` / `swapchain_format()`、`set_swapchain_hdr()` / `set_swapchain_format()` 的写入、`NgxHdr=1` 逃生舱均保留。（2026-12-05：`set_hdr(bool)` 已随死状态清理删除，见文末「`g_hdr` / `set_hdr` 死状态清理」条；本句「均保留」为 2026-12-01 时态）
 
 **验证（E1，宿主单测）**：`NgxDecisionsTest.exe` 默认矩阵 203 例 0 失败；`--selfcheck` 92 checks / 0 failures（23 个内存变异）；`--ledger` 41 条全绿；`NgxShapeGuardTest.exe` 14 checks / 0 failures；`ctest` 7/7。
 
