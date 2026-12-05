@@ -456,11 +456,11 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 - `Dx11FsrBridge/NgxBackend.cpp` 的 `apply_render_preset` 里 **6 处** Set 改成了 `set_typed<ngxguard::kParamPreset...>(...)`（`kParamPresetDLAA` / `kParamPresetQuality` / `kParamPresetBalanced` / `kParamPresetPerformance` / `kParamPresetUltraPerformance` / `kParamPresetUltraQuality`）；同文件的 `create_feature` 与 `dispatch` 的**非 tex 20 处已全部迁移**到 `set_typed`（2026-12-03，见本节后续条目）；**tex 9 处**（`create_feature` 4 处 + `dispatch` 5 处，后者含 reactive mask）仍走同文件的内联包装 `set_tex` —— **有意保留**：包装形参是 `ID3D11Texture2D *`，比 `set_typed<tex>` 的 `ID3D11Resource *` 更严格，而 tex 只有一个 setter，迁过去只放宽类型、不增加 kind 安全。
 - 28 条表项中有 **5 个名字（合计 9 个写入点，全部是 tex）**以 `NVSDK_NGX_Parameter_*` 宏**字面**写在调用点上；其余 **23 个名字**（含 6 个 preset）的写入点全部由 `set_typed<表项>` 从表项取名；**不再有混合名**（`query_dlss_optimal_range` 的 4 处已于 2026-12-05 迁到 `set_typed`）。「表项集合与调用点集合双向相等」由形状守卫的 **T-15**（`Dx11FsrBridge/NgxShapeGuardTest.cpp` 的 `check_t15`）维护：它把两侧各解析成一个 `名字|kind` 集合（`table_pairs` / `code_pairs`），两个方向各判一次「表里有、代码里没有」与「代码里有、表里没有」，并以 `code_matches` 为 0 做 fail-closed。这是**文本判据，不是编译期保证**。
 - 编译期守「任意 `set_typed<Spec>` 调用点：模板实参的 kind 与值类型一致」与「表项 kind ≠ `unknown`」；同 kind 互换（例如两个 i32 预设名写反）编译期与 T-15 的集合相等都看不出来 —— T-15 另有一条语义通道（typed 调用行下一条非空行若是 `NGX_VT_GUARD_LOG(<宏>, ...)`，该宏必须等于表项宏），它只在该日志行原地不动时把互换变红；调用行与日志行整体互换仍绿。
-- 「生成（`Dx11FsrBridge/NgxParamMap.h` 的 `CreateFeatureInputKey` 字段与 `same_feature_input_key` 比较链）」「取值（`Dx11FsrBridge/NgxBackend.cpp` 的 `make_feature_input_key_from` 逐字段填值）」「回读校验（同文件 `diag_check_create_params` 的 5 个 Get：`Width` / `Height` / `OutWidth` / `OutHeight` 经 `get_typed` 转发到 `get_u32`，`PerfQualityValue` 经 `get_typed` 转发到 `get_i32`）」三处仍是各自维护的名字清单、彼此没有统一：生成 / 取值两处与 28 条表项没有编译期或文本联系，回读校验的 5 处已改走 `get_typed`（见下）；~~读取侧没有任何 typed 包装~~ **已订正（2026-12-03）**：`get_typed<Spec>` + `Getter<K>` 已落地，`diag_check_create_params` 的 5 处回读已迁移；全仓 `get_typed` 实测 **34 行 / 40 次出现**（按出现次数：`NgxBackend.cpp` 8、`NgxParamGuard.h` 4、`NgxShapeGuardTest.cpp` 19、本文档 9；合计 40），其中**真实调用 5 处**（`NgxBackend.cpp:5193 / 5197 / 5201 / 5205 / 5221`）。
+- 「生成（`Dx11FsrBridge/NgxParamMap.h` 的 `CreateFeatureInputKey` 字段与 `same_feature_input_key` 比较链）」「取值（`Dx11FsrBridge/NgxBackend.cpp` 的 `make_feature_input_key_from` 逐字段填值）」「回读校验（同文件 `diag_check_create_params` 的 5 个 Get：`Width` / `Height` / `OutWidth` / `OutHeight` 经 `get_typed` 转发到 `get_u32`，`PerfQualityValue` 经 `get_typed` 转发到 `get_i32`）」三处仍是各自维护的名字清单、彼此没有统一：生成 / 取值两处与 28 条表项没有编译期或文本联系，回读校验的 5 处已改走 `get_typed`（见下）；~~读取侧没有任何 typed 包装~~ **已订正（2026-12-03）**：`get_typed<Spec>` + `Getter<K>` 已落地，`diag_check_create_params` 的 5 处回读已迁移；全仓 `get_typed` 实测 **34 行 / 40 次出现**（按出现次数：`NgxBackend.cpp` 8、`NgxParamGuard.h` 4、`NgxShapeGuardTest.cpp` 19、本文档 9；合计 40），其中**真实调用 7 处**（`diag_check_create_params` 5 处 + `query_dlss_optimal_range` 2 处）。
 
 **影响**
 
-- 新增或改名一个 NGX 参数仍需改 4 处（生成 / 取值 / Set / 回读校验），漏一处编译器发现不了：写错 kind 在**任意** `set_typed` 调用点都被 `static_assert` 拦住；生成侧清单仍无编译期保护；**其余读取点（`query_dlss_optimal_range` 等 2 处表内名 + 7 处非表名）仍未迁移**，故「4 处同步」这件事本身没有消除。
+- 新增或改名一个 NGX 参数仍需改 4 处（生成 / 取值 / Set / 回读校验），漏一处编译器发现不了：写错 kind 在**任意** `set_typed` 调用点都被 `static_assert` 拦住；生成侧清单仍无编译期保护；**其余读取点（`query_dlss_optimal_range` 的 2 处表内名已迁，剩 6 处非表名）仍未迁移**，故「4 处同步」这件事本身没有消除。
 - **（历史记录，2026-11-24 那批的状态；后续批次已改动 `dispatch` / `create_feature` 的调用点，见上）** 这次改动没有动 `dispatch` / `create_feature` 的任何调用点，也没有做任何帧时间测量；「多一层常量函数指针转发（`Setter<K>::fn`）在每帧路径上是否有可测开销」**未测** —— 已迁移的 6 处只在 `create_feature` 的单次创建路径内（`apply_render_preset` 由它调用），而 `dispatch` 才是每帧唯一入口。
 
 **推进需要**
@@ -492,7 +492,7 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 **相关代码位置**
 
 - `Dx11FsrBridge/NgxParamGuard.h` 的 `enum class ParamKind`、`struct ParamSpec`、28 条 `kParamXxx` 表项、`set_typed`、`Setter<K>::fn`、`kind_value_t`。
-- `Dx11FsrBridge/NgxBackend.cpp` 的 `apply_render_preset`（6 处已迁移）、`dispatch`（tex 5 处仍走本地 `set_tex`）、`create_feature`（tex 4 处仍走本地 `set_tex`）、`diag_check_create_params`（5 个 Get）、`make_feature_input_key_from`。
+- `Dx11FsrBridge/NgxBackend.cpp` 的 `apply_render_preset`（6 处已迁移）、`dispatch`（tex 5 处仍走本地 `set_tex`）、`create_feature`（tex 4 处仍走本地 `set_tex`）、`diag_check_create_params`（5 个 `get_typed` 回读）、`make_feature_input_key_from`。
 - `Dx11FsrBridge/NgxShapeGuardTest.cpp` 的 `check_t15`（表与调用点同集判据，靠 `table_pairs` / `code_pairs` 双向相等与 `code_matches` 的 fail-closed，另有 `NGX_VT_GUARD_LOG` 语义通道）；`check_t16`（`create_feature` 写入点 ↔ `CreateFeatureInputKey` 字段的双向交叉判据，含三张登记表）；`Dx11FsrBridge/NgxParamMap.h` 的 `CreateFeatureInputKey` 与 `same_feature_input_key`。
 
 ---

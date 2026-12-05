@@ -2603,7 +2603,7 @@ bool check_t14(const Sources &src, Ctx &c)
 //   f 语义通道：typed 调用行的下一非空行若是 NGX_VT_GUARD_LOG(<宏>, ...)，
 //     则该宏必须等于表项初始化式里的宏（仅日志行不动时，同 kind 试点互换会红；整体互换抓不到）。
 // Get 侧三条腿（g，2026-12-03 增，§29 第 2 件）：与 Set 侧不同，Get 侧**不做**集合相等 ——
-//   28 条表项并非每条都有 Get 调用点，合法覆盖只有 diag_check_create_params 的 5 处回读，
+//   28 条表项并非每条都有 Get 调用点，合法覆盖是 diag_check_create_params 的 5 处回读 + query_dlss_optimal_range 的 2 处（OutWidth/OutHeight），
 //   故用「期望计数」判据（kExpectedGetTypedCalls），部分回退成手写 get_* 就红。三条腿：
 //     g1 每个 get_typed<kParamXxx> 引用的表项必须存在于表里（否则红）；
 //     g2 解析到的 get_typed 调用点数必须恰好等于 kExpectedGetTypedCalls（漏迁/多迁都红）；
@@ -2611,25 +2611,27 @@ bool check_t14(const Sources &src, Ctx &c)
 //        该宏必须等于表项宏（仅日志行不动时，同 kind 换表项会红；调用行与日志行**整体互换**
 //        仍绿 —— 与 Set 侧 R2b 同型的残余，未覆盖）。
 //   ★ Get 侧不并入 c 的 code_pairs/table_pairs，也不扩 untyped_re：NgxBackend.cpp 另有
-//     7 处 get_* 用的参数名（SuperSampling_Available / DLSSOptimalSettingsCallback /
-//     DLSS_Get_Dynamic_Max/Min_Render_Width/Height / Sharpness）不在 28 条表里，纳入会造假红；
-//     另有 2 处 get_u32 用的是**表内**名（OutWidth / OutHeight，在 query_dlss_optimal_range），
-//     它们是查询类调用、不是 Set/Get 配对回读，同样不纳入集合。
+//     6 处 get_* 用的参数名（SuperSampling_Available / DLSSOptimalSettingsCallback /
+//     DLSS_Get_Dynamic_Max/Min_Render_Width/Height）不在 28 条表里，纳入会造假红
+//     （Sharpness 的 Get 已于 2026-12-04 删除，不再有调用点）；
+//     OutWidth / OutHeight 两处（在 query_dlss_optimal_range）已改走 get_typed，纳入 g2/g3。
 // 实测（2026-12-05）：39 处 set_* 调用（30 处 set_typed + 9 处 set_tex 本地外壳）、28 个表项、28 个 pair；已无裸 set_u32/set_i32/set_f32 写点。
-// 2026-12-03（§29 第 2 件）：另固定 5 处 get_typed（diag_check_create_params 的 5 个回读），由 kExpectedGetTypedCalls 钉住。
+// 2026-12-03（§29 第 2 件）：另固定 7 处 get_typed（diag_check_create_params 5 + query_dlss_optimal_range 2，
+//   2026-12-05 由 5 增至 7），由 kExpectedGetTypedCalls 钉住。
 // P2 注意：若改成别的写法（先取函数指针再调用等），必须同步改四类正则（共 5 个 std::regex 对象：
 //   表项 / Set 调用点 / Get 调用点 / 日志行，其中日志行那一个 set、get 两侧共用）；
 //   否则 code_matches / get_typed_matches 计数对不上
 //   会 fail-closed 红，而不是静默绿。
 // ===========================================================================
 
-// Get 侧 typed 调用点的期望计数（T-15 g 腿，2026-12-03）：合法覆盖只有
-// diag_check_create_params 的 5 处回读（Width / Height / OutWidth / OutHeight / PerfQualityValue）。
+// Get 侧 typed 调用点的期望计数（T-15 g 腿，2026-12-03）：合法覆盖是 diag_check_create_params
+// 的 5 处回读（Width / Height / OutWidth / OutHeight / PerfQualityValue）+ query_dlss_optimal_range
+// 的 2 处（OutWidth / OutHeight，2026-12-05 纳入）⇒ 7 处调用只涉及 5 个表项。
 // 为什么钉死计数而不是判「> 0」：Get 侧没有与 28 条表项一一对应的调用点，集合相等无从做起；
-//   钉死期望值后，5 处里回退 1 处（4 != 5）也会红 —— 这正是「部分回退」这条缺陷形态。
+//   钉死期望值后，7 处里回退 1 处（6 != 7）也会红 —— 这正是「部分回退」这条缺陷形态。
 // 将来若合法增删 Get 侧 typed 调用，必须同步改这里：有意为之，强制改动者看一眼
 //   （与 kFiles[] 行数基线 / kBackendLines / kCheckCount 同一种基线风格）。
-constexpr size_t kExpectedGetTypedCalls = 5;
+constexpr size_t kExpectedGetTypedCalls = 7;
 
 bool check_t15(const Sources &src, Ctx &c)
 {

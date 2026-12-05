@@ -3562,16 +3562,16 @@ static bool query_dlss_optimal_range(NVSDK_NGX_Parameter *p,
 
     // optimal：先取值，再作为 max/min 的默认值（兼容不带 Dynamic.* 的老 DLL）。
     unsigned int ow = 0, oh = 0;
-    // ow/oh/mx*/mn* 都是 unsigned int ⇒ get_u32（params.h:67）。
+    // ow/oh 走表项 kParamOutWidth/kParamOutHeight（kind u32）；mx*/mn* 是非表名键、仍手写 get_u32。
     // ★ 原先是同一个 if 的两个短路条件，这里拆成两条独立语句：每个包装入口都会先把 gr
     //   清零（NgxParamGuard.h:157-163），共用一处语句时前一个调用的 trip 证据会被后一个
     //   抹掉，而 state 行是「本局发生过降级」的唯一记录（SDS §7③），不能丢。
     //   判据与顺序逐字保留：第一条失败即 return、第二条不会被调用 —— 与原短路语义相同。
-    const NVSDK_NGX_Result ow_rc = ngxguard::get_u32(p, NVSDK_NGX_Parameter_OutWidth, &ow, &gr);
+    const NVSDK_NGX_Result ow_rc = ngxguard::get_typed<ngxguard::kParamOutWidth>(p, &ow, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_OutWidth, gr);
     if (ow_rc != NVSDK_NGX_Result_Success)
         return false;
-    const NVSDK_NGX_Result oh_rc = ngxguard::get_u32(p, NVSDK_NGX_Parameter_OutHeight, &oh, &gr);
+    const NVSDK_NGX_Result oh_rc = ngxguard::get_typed<ngxguard::kParamOutHeight>(p, &oh, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_OutHeight, gr);
     if (oh_rc != NVSDK_NGX_Result_Success)
         return false;
