@@ -448,7 +448,7 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 
 ---
 
-## 29. NGX 参数袋的 typed setter：Set 侧非 tex 24 处与读取侧 5 处已迁移，剩余读取点与生成侧清单仍未统一（文本判据面收敛于 T-15 / T-16）
+## 29. NGX 参数袋的表项化：Set 侧 39 处已全部由表项取名，读取侧 7 处已迁，剩 6 处非表名读取与生成侧清单仍未统一（文本判据面收敛于 T-15 / T-16）
 
 **现状**
 
@@ -465,7 +465,7 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 
 **推进需要**
 
-- ~~把 `dispatch` 的 17 处与 `create_feature` 的 12 处 Set 迁到 `set_typed`~~ **已完成（非 tex 的 20 处；tex 9 处有意保留，见下方说明）**。
+- ~~把 `dispatch` 的 17 处与 `create_feature` 的 12 处 Set 迁到 `set_typed`~~ **已完成（非 tex 的 20 处；tex 9 处当时有意保留，后于 2026-12-05 迁走，见下方说明）**。
 
 > **2026-12-03 §29 第 1 件结果（E2 实机已过）**：**非 tex 的 20 处已按下面第 1 条迁完**（`dispatch` 12 + `create_feature` 8），**tex 的 9 处有意保留**本地外壳 `set_tex`。理由：本地外壳收 `ID3D11Texture2D *`，而 `set_typed<tex>` 的形参是 `ID3D11Resource *` —— 迁过去会把「必须是 2D 纹理」**放宽**成「任何资源」，是类型安全性下降，属负收益（tex 只有一个 setter，本就不存在「选错 kind」的风险）。
 > **E2 实测**（一次单局会话，22:03:17–22:07:56 / 4 分 39 秒 / 帧号到 36130）：`ngx_core init ok=1` **1** 条、`create_feature ok=1` **1** 条、`ngx_core eval ok=` **37** 条、**`set_mismatch` 0 条**（这是 20 处 kind 正确性的实机判据）、`ngx_vt_guard trip` **0** 条、`ngx_vt_guard armed wrappers=9` 正常、画面正常（153 FPS）。该次会话的日志未随仓库提供。
