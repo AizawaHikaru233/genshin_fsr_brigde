@@ -2615,7 +2615,7 @@ bool check_t14(const Sources &src, Ctx &c)
 //     DLSS_Get_Dynamic_Max/Min_Render_Width/Height / Sharpness）不在 28 条表里，纳入会造假红；
 //     另有 2 处 get_u32 用的是**表内**名（OutWidth / OutHeight，在 query_dlss_optimal_range），
 //     它们是查询类调用、不是 Set/Get 配对回读，同样不纳入集合。
-// 实测（C1 之后）：39 处 set_* 调用（33 处未迁移 + 6 处 set_typed）、28 个表项、28 个 pair；7543d1f 时那 6 处仍是 set_i32。
+// 实测（2026-12-05）：39 处 set_* 调用（30 处 set_typed + 9 处 set_tex 本地外壳）、28 个表项、28 个 pair；已无裸 set_u32/set_i32/set_f32 写点。
 // 2026-12-03（§29 第 2 件）：另固定 5 处 get_typed（diag_check_create_params 的 5 个回读），由 kExpectedGetTypedCalls 钉住。
 // P2 注意：若改成别的写法（先取函数指针再调用等），必须同步改四类正则（共 5 个 std::regex 对象：
 //   表项 / Set 调用点 / Get 调用点 / 日志行，其中日志行那一个 set、get 两侧共用）；

@@ -473,7 +473,7 @@ inline __declspec(noinline) void set_tex(NVSDK_NGX_Parameter *param, const char 
 
 // ---- typed setter 表（2026-12-02）----
 //
-// 为什么需要这张表：NgxBackend.cpp 里 39 处 set_* 调用各自手写「参数名 + setter 后缀」。
+// 为什么需要这张表：迁前 NgxBackend.cpp 里 39 处 set_* 调用各自手写「参数名 + setter 后缀」。
 //   两者一旦配错（例如名字是 Width、后缀却写成 f32），编译器不会报错，只会静默写进另一个槽。
 //   本表把「参数名 → 期望的 C++ 类型 / 通道」集中成一份编译期输入：每个参数一个 constexpr 表项，
 //   调用点把表项本身写成模板实参（set_typed<kParamWidth>），名字与 kind 都只来自表项。

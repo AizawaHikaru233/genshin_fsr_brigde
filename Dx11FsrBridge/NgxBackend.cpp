@@ -3712,8 +3712,8 @@ static void apply_render_preset(int v)
     if (v <= 0) return;
     // 2026-11-24（T2b）：本函数 6 处虚表写入改走 SEH 守卫（SDS §8.1 实测就是 6 处，
     //   不是历史误记的 14 —— 另 8 处在 create_feature）。
-    //   v 是形参 int ⇒ set_i32（params.h:59）。★ 不能写 set_u32：int 会隐式转 unsigned，
-    //   静默调到另一个槽且编译零告警（SDS §2.2b 的裁决）。
+    //   v 是形参 int；6 个 preset 表项的 kind 都是 i32 ⇒ 值类型由表项决定、不符即编译期报错。
+    //   （迁前手写重载时 int 会隐式转 unsigned、静默换到另一个槽且编译零告警，见 SDS §2.2b。）
     //   一个函数体只声明一个出参局部量，6 处共用（SDS §2.4）。
     //   顺序与键名逐字保留：DLAA → Quality → Balanced → Performance → UltraPerformance → UltraQuality。
     NgxGuardResult gr {};
@@ -4250,8 +4250,8 @@ static bool create_feature(NgxInstance &inst, const ffx12::FrameInput &in,
 
     // 1. Width / Height
     // 2026-11-24（T2b）：本函数剩余的 8 处虚表写入改走 SEH 守卫。
-    //   inst.rw/rh/dw/dh 都是 std::uint32_t（struct NgxInstance 字段声明）⇒ unsigned int 重载
-    //   （params.h:58）⇒ set_u32。写成 set_i32 会静默改槽、编译零告警（SDS §2.2b）。
+    //   inst.rw/rh/dw/dh 都是 std::uint32_t（struct NgxInstance 字段声明）；对应表项 kind 是 u32，
+    //   值类型不符会在编译期被 set_typed 的 static_assert 拦住，不再有静默换槽（SDS §2.2b）。
     ngxguard::set_typed<ngxguard::kParamWidth>(g_params, inst.rw, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Width, gr);
     ngxguard::set_typed<ngxguard::kParamHeight>(g_params, inst.rh, &gr);
@@ -4278,15 +4278,15 @@ static bool create_feature(NgxInstance &inst, const ffx12::FrameInput &in,
     // ★★ 本函数**只决定"选哪个档"**：create flags、资源、实例生命周期一律不动。
     // ★★★ 必须与 diag_check_create_params 的回读校验同源，否则 set_mismatch 误报。
     const int perf_quality = resolve_create_quality(inst.rw, inst.rh, inst.dw, inst.dh, true);
-    // perf_quality 是局部 const int ⇒ set_i32（params.h:59）。★ 与 diag_check_create_params 的
-    //   回读（本批同样走 get_i32）必须同源同重载，否则回读会比出假 mismatch（SDS §2.2b）。
+    // perf_quality 是局部 const int，表项 kParamPerfQualityValue 的 kind 是 i32。★ 必须与
+    //   diag_check_create_params 的回读（get_typed<同一表项>）同源，否则回读会比出假 mismatch。
     ngxguard::set_typed<ngxguard::kParamPerfQualityValue>(g_params, perf_quality, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_PerfQualityValue, gr);
     // 5. Create.Flags（3.8.2）
     // ★ T-8：同一份求值结果既用于 Set()、也用于日志与快照（见 CreateFlagsEval 的注释）。
     const CreateFlagsEval flag_eval = build_create_flags(inst.color_fmt);
     const unsigned int flags = flag_eval.flags;
-    // flags 是 const unsigned int ⇒ set_u32（params.h:58）。
+    // flags 是 const unsigned int，表项 kParamCreateFlags 的 kind 是 u32。
     ngxguard::set_typed<ngxguard::kParamCreateFlags>(g_params, flags, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, gr);
     // 6. 四个纹理（走 set_tex，杜绝传视图）
@@ -4307,7 +4307,7 @@ static bool create_feature(NgxInstance &inst, const ffx12::FrameInput &in,
     // 7. 六个 preset 键（v1 全设同一值）
     apply_render_preset(g_render_preset);
 
-    // 2026-11-24（T3c / S11 同帧闭合）：到这里参数袋已写完（8 处 set_u32/set_i32 +
+    // 2026-11-24（T3c / S11 同帧闭合）：到这里参数袋已写完（8 处 set_typed +
     //   4 处 set_tex + apply_render_preset 的 6 处）。若**同一帧内**某个守卫已经命中，
     //   粘滞位已置 ⇒ 后面的写入全被短路，这个参数袋只剩**半套**。
     //   此时再调 guarded_create 就是拿半套参数喂 NGX，后果有两条：
@@ -5427,8 +5427,8 @@ static void diag_check_create_params(const NgxInstance &inst)
     //   会出现两条 pq= 行，验收时无法判断哪条对应 CreateFeature。区间查询本身有缓存 ⇒ 这里
     //   不走查询、只取缓存。
     // pq 的表项 kParamPerfQualityValue 的 kind 是 i32 ⇒ get_typed 在编译期选到 get_i32 重载。
-    //   ★ 必须与 create_feature 的 set_i32 同一重载：
-    //   写错重载会让回读拿不到 Set 进去的那一格，比出**假** mismatch（SDS §2.2b 末段）。
+    //   ★ 必须与 create_feature 里写的是同一个表项（值类型同为 int）：
+    //   两边若指向不同槽，回读就拿不到 Set 进去的那一格，会比出**假** mismatch（SDS §2.2b 末段）。
     const NVSDK_NGX_Result pq_rc = ngxguard::get_typed<ngxguard::kParamPerfQualityValue>(g_params, &pq, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_PerfQualityValue, gr);
     if (pq_rc != NVSDK_NGX_Result_Success ||
@@ -6495,10 +6495,10 @@ static StepResult dispatch_step_params(DispatchContext &c)
     //   本函数**参数段**声明的同一个 `NgxGuardResult gr {}`（SDS §2.4：不要每个调用点各声明一个）。
     // ★ 重载逐个查证（SDS §2.2b 为权威）：`in` 是 `const ffx12::FrameInput &`（`dispatch` 的形参），
     //   jitter_x/jitter_y/motion_scale_x/motion_scale_y/pre_exposure/frame_time_delta_ms 都是
-    //   float（Ffx12Backend.h:28/29/33/34）⇒ set_f32（params.h:56）；`reset_val` 是 `const int`
-    //   （本函数内、由 `map_reset` 求得）⇒ set_i32（params.h:59）；inst.rw/rh 是 std::uint32_t（struct NgxInstance）
-    //   ⇒ set_u32（params.h:58）；1.0f 是 float 字面量 ⇒ set_f32。
-    //   选错重载**编译不报错**，只会静默换到另一个槽（SDS §2.2b 的裁决）。
+    //   float（Ffx12Backend.h:28/29/33/34）；`reset_val` 是 `const int`（本函数内、由 `map_reset`
+    //   求得）；inst.rw/rh 是 std::uint32_t（struct NgxInstance）；1.0f 是 float 字面量 ——
+    //   每个值类型都必须等于对应表项的 kind_value_t，由 set_typed 的 static_assert 在编译期钉住。
+    //   （迁前手写重载时选错重载编译不报错、只会静默换槽，见 SDS §2.2b 的裁决。）
     ngxguard::set_typed<ngxguard::kParamJitterOffsetX>(g_params, in.jitter_x, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Jitter_Offset_X, gr);
     ngxguard::set_typed<ngxguard::kParamJitterOffsetY>(g_params, in.jitter_y, &gr);
@@ -6508,7 +6508,7 @@ static StepResult dispatch_step_params(DispatchContext &c)
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_MV_Scale_X, gr);
     ngxguard::set_typed<ngxguard::kParamMvScaleY>(g_params, in.motion_scale_y, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_MV_Scale_Y, gr);
-    // 7：Reset —— in.reset 或本实例首帧（F-32）。int 重载 ⇒ set_i32（reset_val 是 const int）。
+    // 7：Reset —— in.reset 或本实例首帧（F-32）。reset_val 是 const int，表项 kind 是 i32。
     ngxguard::set_typed<ngxguard::kParamReset>(g_params, reset_val, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Reset, gr);
     // 8：Width / Height —— **每帧也要设**（不只 CreateFeature），取当前实例的重建尺寸
