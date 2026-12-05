@@ -3223,7 +3223,9 @@ bool check_t15(const Sources &src, Ctx &c)
 //   i  回读覆盖（2026-12-05；腿名沿用计划里的 i：本条现有 a–g、d′ 是 a 的衍生，h 已被 T-19
 //      的 `#if` / `#endif` 腿占用）：每个写入点必须「已被 diag_check_create_params 回读」或在
 //      kReadBackExempt 里写明理由。另配两条正对照（回读集合 < 3 处 ⇒ 红；回读项必须对得上
-//      typed: 写入点）与一条反向核对（豁免表里的 token 必须真的出现在写入点里）。
+//      typed: 写入点）与两条反向核对（豁免表里的 token 必须真的出现在写入点里；豁免行**不得**
+//      指向已经被回读的表项 —— 否则它是一张永久的「不回读许可证」）。回读解析与 T-15 的
+//      get_typed_re 逐字同源。
 // 负例对照（SDS §2.5，每条腿都有可执行负例）：a←selfcheck 8a；b/c←N25；d′←N27；i←N43；
 //   e←N26；f←N26 / N7 / N13；g←8b / N7 / N13。
 // ★ 边界（不得夸大，与 SDS §7 同一口径）：
@@ -3246,9 +3248,9 @@ bool check_t15(const Sources &src, Ctx &c)
 //      三处仍没有回读，腿 i 只是让它们**显式**出现在 kReadBackExempt 里并写明理由；
 //      `kParamCreateFlags` 的 Get 回读**未在真机验证过**（误报会走 set_mismatch ⇒
 //      g_release_all），属已知缺口，不是已解决。
-//  10. **第四张表 kReadBackExempt[] 与 kKeyFieldExempt 不同**：腿 i 双向使用它（表里多一条 ⇒
-//      红）；且 macro: / call: 两类 token 只查豁免表、不与回读集合比（名字空间不同）；
-//      豁免理由的正确性仍是人复核项，判据查不出来。
+//  10. **第四张表 kReadBackExempt[] 与 kKeyFieldExempt 不同**：腿 i 三向使用它（表里多一条 ⇒
+//      红；豁免行指向已被回读的表项 ⇒ 红）；且 macro: / call: 两类 token 只查豁免表、不与回读
+//      集合比（名字空间不同）；豁免理由的正确性仍是人复核项，判据查不出来。
 // ===========================================================================
 struct KeyMapRow
 {
@@ -3440,7 +3442,15 @@ bool check_t16(const Sources &src, Ctx &c)
     std::set<std::string> readback;
     {
         const std::regex re_diag_def("^static void diag_check_create_params\\(");
-        const std::regex re_diag_get("get_typed<ngxguard::(kParam[A-Za-z0-9_]+)>");
+        // 2026-12-05（对照审核实测）：回读解析与 T-15 的 get_typed_re（:3092-3094）**逐字同源**，
+        //   改一处必须改两处 —— 不同源会让同一处写法改动出现 T-15 绿 / T-16 红的矛盾。
+        //   旧正则写死 ngxguard:: 前缀、且不要求后面跟着调用：前者是**假红**（换个写法就红，报文
+        //   还误导成「代码没回读」），后者是**假绿**（函数体内任意一处文本提及也算已回读）。
+        //   ★ 残余（本次未根除）：剥注释器保留字符串内容 ⇒ 字符串字面量里的调用形状仍算「已回读」；
+        //     要根除得让它同时抹掉字符串内容，那会动到所有判据共用的基础设施（不在本次范围）。
+        const std::regex re_diag_get(
+            "(?:ngxguard::)?get_typed\\s*<\\s*(?:ngxguard::)?(kParam[A-Za-z0-9_]+)\\s*>\\s*\\("
+            "\\s*[A-Za-z_][A-Za-z0-9_]*\\s*,");
         size_t dd = 0;
         size_t dd_hits = 0;
         for (size_t i = 0; i < back.size(); ++i)
@@ -3484,12 +3494,19 @@ bool check_t16(const Sources &src, Ctx &c)
             std::set<std::string> rb_exempt;
             for (const ReadBackExemptRow &r : kReadBackExempt)
                 rb_exempt.insert(r.token);
+            // 裸名派生（腿 i 的「漏项」与「豁免 ∩ 回读」两处判定共用这一份，别再抄第二份）：
+            //   typed: / tex: 去掉前缀后与回读集合比；macro: / call: 不在 get_typed 的表项名空间里，
+            //   原样返回（永远比不中，只由豁免表登记）。
+            auto bare_site_name = [](const std::string &t)
+            {
+                if (t.compare(0, 6, "typed:") == 0 || t.compare(0, 4, "tex:") == 0)
+                    return t.substr(t.find(':') + 1);
+                return t;
+            };
             // 漏项：既没回读也不在豁免表 ⇒ 一条一报。
             for (const std::string &t : site_set)
             {
-                std::string name = t;
-                if (t.compare(0, 6, "typed:") == 0 || t.compare(0, 4, "tex:") == 0)
-                    name = t.substr(t.find(':') + 1);
+                const std::string name = bare_site_name(t);
                 if (readback.count(name) == 0 && rb_exempt.count(t) == 0)
                 {
                     c.bad("T-16", "写入点既没有回读也没有豁免理由: " + t +
@@ -3504,6 +3521,16 @@ bool check_t16(const Sources &src, Ctx &c)
                 {
                     c.bad("T-16", "回读豁免表登记了 " + std::string(r.token) +
                                       "，但 create_feature 函数体里没有这个写入点");
+                    ok = false;
+                    continue; // 表里多一条已在上面报过；再判回读只会多出一条误导性报文
+                }
+                // 2026-12-05（对照审核实测）：豁免行不得指向**已经被回读**的表项 ——
+                //   否则它是一张永久的「不回读许可证」：今天多写一行没人管，将来把回读删掉也没人管
+                //   （上面那条短路的反面：没被回读才看豁免，被回读之后豁免表根本不参与判定）。
+                if (readback.count(bare_site_name(r.token)) != 0)
+                {
+                    c.bad("T-16", "回读豁免表登记了 " + std::string(r.token) +
+                                      "，但它已经被回读 ⇒ 删掉这条豁免（否则将来删回读也不会红）");
                     ok = false;
                 }
             }
