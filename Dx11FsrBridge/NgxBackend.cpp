@@ -6193,7 +6193,8 @@ static StepResult dispatch_step_zerocopy(DispatchContext &c)
     //   配额一起烧掉。等级 Error ⇒ 默认 NgxLogLevel=1 可见（E2 就在默认档位下取证）。
     if (zero_copy_requested())
     {
-        if (!g_zc_logged_judge.exchange(true, std::memory_order_relaxed))
+        if (!g_zc_logged_judge.load(std::memory_order_relaxed) &&
+            !g_zc_logged_judge.exchange(true, std::memory_order_relaxed))
         {
             log_ngx_error(L"ngx_zero_copy used_in=%d used_out=%d reason_in=%s reason_out=%s "
                           L"color_fmt=%d out_fmt=%d color_misc=0x%X out_misc=0x%X "
@@ -6206,7 +6207,8 @@ static StepResult dispatch_step_zerocopy(DispatchContext &c)
                           inst.rw, inst.rh, inst.dw, inst.dh,
                           static_cast<unsigned long long>(frame_count));
         }
-        if (inst.zc_in_ok && !g_zc_logged_in.exchange(true, std::memory_order_relaxed))
+        if (inst.zc_in_ok && !g_zc_logged_in.load(std::memory_order_relaxed) &&
+            !g_zc_logged_in.exchange(true, std::memory_order_relaxed))
         {
             log_ngx_error(L"ngx_zero_copy used_in_first frame=%llu color_fmt=%d color_misc=0x%X "
                           L"rw=%u rh=%u inst=0x%llX",
@@ -6214,7 +6216,8 @@ static StepResult dispatch_step_zerocopy(DispatchContext &c)
                           static_cast<int>(cdesc.Format), static_cast<unsigned>(cdesc.MiscFlags),
                           inst.rw, inst.rh, static_cast<unsigned long long>(instance_key));
         }
-        if (inst.zc_out_ok && !g_zc_logged_out.exchange(true, std::memory_order_relaxed))
+        if (inst.zc_out_ok && !g_zc_logged_out.load(std::memory_order_relaxed) &&
+            !g_zc_logged_out.exchange(true, std::memory_order_relaxed))
         {
             log_ngx_error(L"ngx_zero_copy used_out_first frame=%llu out_fmt=%d out_misc=0x%X "
                           L"dw=%u dh=%u inst=0x%llX",
