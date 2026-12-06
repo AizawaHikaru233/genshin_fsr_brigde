@@ -397,6 +397,37 @@ static bool table_span(const std::vector<std::string> &stripped, Span &span, std
     return false;
 }
 
+// 定位 NgxBackend.cpp 中的 struct DispatchContext { ... };（fail-closed：定义行必须恰好 1 行，
+// 且结束行必须是列 0 的 "};"，避免内部嵌套声明或大括号初始化提前截断）。
+static bool find_dispatch_context_span(const std::vector<std::string> &st, Span &span, std::string &err)
+{
+    span.valid = false;
+    std::vector<size_t> defs;
+    for (size_t i = 0; i < st.size(); ++i)
+    {
+        if (trim_copy(st[i]) == "struct DispatchContext")
+            defs.push_back(i);
+    }
+    if (defs.size() != 1)
+    {
+        err = "struct DispatchContext 定义行实测 " + std::to_string(defs.size()) + " 行（期望 1）";
+        return false;
+    }
+    const size_t begin = defs[0];
+    for (size_t j = begin + 1; j < st.size(); ++j)
+    {
+        if (!st[j].empty() && st[j][0] == '}' && trim_copy(st[j]) == "};")
+        {
+            span.begin = begin;
+            span.end = j;
+            span.valid = true;
+            return true;
+        }
+    }
+    err = "第 " + std::to_string(begin + 1) + " 行的 struct DispatchContext 未找到列 0 的 };";
+    return false;
+}
+
 // ===========================================================================
 // 四、输入白名单 + 头尾内容锚点身份校验（fail-closed 的闸门）
 //
@@ -2376,8 +2407,8 @@ bool check_t12(const Sources &src, Ctx &c)
 //   a. `destroy_instance();` 恰 3 行：少 ⇒ 归还被删；多 ⇒ 多出未登记的归还点。
 //      基线 2 = create_instance 自身回滚 + create_recovery 回滚（两行行尾都带注释，必须先剥注释再 trim）。
 //   b. `if (should_release_all())` 恰 1 行；从它到块内**第一个** `return StepResult::Stop;`（上限 24 行）之间
-//      `destroy_instance();` 与 `dev->Release();` 各恰 1 行：早退块里既要有归还、也要有 Release。
-//      ★ 不能套 kEmitWindow(=6)：if 到 return StepResult::Stop; 相距 19 行（2026-12-01 加日志行后）⇒ 必须容得下 19、但不能碰到下一处 `return StepResult::Stop;` 的 27。
+//      `destroy_instance();` 恰 1 行、`->Release(` 为 0 次（2026-12-06 M-3：dev 改由 ComPtr RAII 托管）。
+//      ★ 不能套 kEmitWindow(=6)：if 到 return StepResult::Stop; 相距 18 行（M-3 去掉手写 Release 后）⇒ 必须容得下 18、但不能碰到下一处 `return StepResult::Stop;` 的 26。
 //   c. `g_let_go_released = true;` 恰 1 行，且其后 kEmitWindow 行内恰 1 行 `destroy_instance();`：
 //      闸门丢了（或与调用脱节）就是每帧重复 Reset 一遍池资源的 ComPtr。
 //   d. `bool g_let_go_released = false;` 恰 1 行，且在 `std::atomic<bool> g_release_all` 之后 60 行内。
@@ -2386,8 +2417,8 @@ bool check_t12(const Sources &src, Ctx &c)
 //      的 8 个非空行依次是 `{` / `had_feature` / `had_pool` / 闸门 / 调用 / `log_ngx_error(L"ngx_core let_go …` / `static_cast<…>(instance_key), had_feature, had_pool);` / `}`。
 //      丢了大括号 ⇒ 只有闸门赋值受 if 保护、调用每帧执行；destroy_instance() 幂等，
 //      每帧把 5 张池纹理的 ComPtr 全 Reset 一遍：不崩、不打日志、玩家看不见 ⇒ 只能靠这条形状判据拦。
-//   f. b 的同一个块内 `dev->Release();` 恰 1 行：丢了就是每帧泄漏一个 device 引用计数
-//      （该块自己的注释正是这条）。
+//   f. `struct DispatchContext` 内 `ComPtr<ID3D11Device> dev;` 恰 1 行（RAII 保证早退 Stop 不漏释放），
+//      且 b 的同一个块内 `->Release(` 为 0 处（防 ComPtr 与裸 Release 混用导致双重释放）。
 //
 // fail-closed：数量不符 / 找不到 / 越界 ⇒ 红；绝不「0 命中 ⇒ 通过」；不用「≥ 下界」。
 // ===========================================================================
@@ -2423,6 +2454,7 @@ bool check_t13(const Sources &src, Ctx &c)
     size_t i1 = 0;
     size_t in_block_destroy = 0;
     size_t in_block_release = 0;
+    size_t dc_comptr = 0;
     if (ifs.size() != 1)
     {
         c.bad("T-13", "if (should_release_all()) 行实测 " + std::to_string(ifs.size()) +
@@ -2456,8 +2488,7 @@ bool check_t13(const Sources &src, Ctx &c)
                 const std::string t = trim_copy(lines[j]);
                 if (t == "destroy_instance();")
                     ++in_block_destroy;
-                if (t == "dev->Release();")
-                    ++in_block_release;
+                in_block_release += occurrences(lines[j], "->Release(");
             }
             if (in_block_destroy != 1)
             {
@@ -2466,13 +2497,39 @@ bool check_t13(const Sources &src, Ctx &c)
                                   std::to_string(in_block_destroy) + " 行（基线 1）⇒ 归还被挪出块或被删");
                 ok = false;
             }
-            // f. 同一个块内 dev->Release(); 恰 1 行。
-            if (in_block_release != 1)
+            // f. 放手块内绝不残留手写 ->Release(（防与 ComPtr 双重释放）。
+            if (in_block_release != 0)
             {
                 c.bad("T-13", "第 " + std::to_string(i0 + 1) + " 行的放手块（到第 " +
-                                  std::to_string(i1 + 1) + " 行的 return StepResult::Stop;）内 dev->Release(); 实测 " +
+                                  std::to_string(i1 + 1) + " 行的 return StepResult::Stop;）内 ->Release( 实测 " +
                                   std::to_string(in_block_release) +
-                                  " 行（基线 1）⇒ 丢一行就是每帧泄漏一个 device 引用计数");
+                                  " 处（期望 0：ComPtr RAII 下严禁混用裸 Release）");
+                ok = false;
+            }
+        }
+    }
+
+    // f. struct DispatchContext 内必须以 ComPtr<ID3D11Device> dev; 托管所有权（保障放手早退自动释放）。
+    {
+        Span dc_span;
+        std::string dc_err;
+        if (!find_dispatch_context_span(lines, dc_span, dc_err))
+        {
+            c.bad("T-13", dc_err);
+            ok = false;
+        }
+        else
+        {
+            for (size_t j = dc_span.begin; j <= dc_span.end; ++j)
+            {
+                if (trim_copy(lines[j]) == "ComPtr<ID3D11Device> dev;")
+                    ++dc_comptr;
+            }
+            if (dc_comptr != 1)
+            {
+                c.bad("T-13", "struct DispatchContext 内 ComPtr<ID3D11Device> dev; 实测 " +
+                                  std::to_string(dc_comptr) +
+                                  " 行（基线 1）⇒ 退回裸指针会导致放手早退每帧泄漏 device 引用计数");
                 ok = false;
             }
         }
@@ -2607,8 +2664,9 @@ bool check_t13(const Sources &src, Ctx &c)
 
     if (ok)
         c.note("[T-13] 归还点唯一：destroy_instance(); " + std::to_string(destroys.size()) + " 行（放手块内 " +
-               std::to_string(in_block_destroy) + " 行）/ 块内 Release " + std::to_string(in_block_release) +
-               " 行 / 闸门 " + std::to_string(gates.size()) + " 行且其后 " + std::to_string(kEmitWindow) +
+               std::to_string(in_block_destroy) + " 行）/ ComPtr<ID3D11Device> dev; " + std::to_string(dc_comptr) +
+               " 行 / 块内 ->Release( " + std::to_string(in_block_release) +
+               " 处 / 闸门 " + std::to_string(gates.size()) + " 行且其后 " + std::to_string(kEmitWindow) +
                " 行内有调用 " + std::to_string(gate_near) + " 行 / 声明 " + std::to_string(decls.size()) +
                " 行 / 守卫体 " + std::to_string(body_lines) + " 行 == { 快照2 闸门 调用 日志2 }");
     return ok;
@@ -3935,7 +3993,7 @@ bool check_t17(const Sources &src, Ctx &c)
 //     · 交换表内两项（执行顺序变了）；
 //     · 某一步的 `Stop` 改成 `Proceed`（失败被吞）；
 //     · 驱动里塞业务语句（表被绕过）；
-//     · 漏写 `c.dev = nullptr;`（dev 悬垂）；
+//     · 漏写 `c.dev.Reset();`（dev 引用拖过第 5~11 步）；
 //     · 把 `#endif` 挪出函数（诊断段错位）。
 //
 // 判据（全部扫 NgxBackend.cpp 剥注释后的文本；行号会腐烂，只认签名 + `block_span`）：
@@ -3947,11 +4005,13 @@ bool check_t17(const Sources &src, Ctx &c)
 //   d. 12 个步骤函数内 `return StepResult::Stop;`（**行前缀**，不能整行相等 —— 3 行带行尾注释）
 //      合计 19，分布 1/4/1/1/1/1/0/2/1/2/2/3；驱动 0；
 //   e. 表内每个名字恰 1 次、且集合 == 12 个签名名；
-//   f. 范围内 `dev->Release();` 恰 3 处，且必须**逐 span 归属**：release_gate / init / instance 各 1 处；
-//      每处之后 2 行内必须是 `return StepResult::Stop;` 或 `c.dev = nullptr;`；
+//   f. `struct DispatchContext` 内 `ComPtr<ID3D11Device> dev;` 恰 1 行；
+//      范围内 `ctx->GetDevice(c.dev.ReleaseAndGetAddressOf());` 恰 1 行且落在 `dispatch_step_prologue` 内；
+//      范围内 `GetDevice(` 恰 1 次（防未登记裸取）、`->Release(` 0 次（防双重释放）、`.Detach(` 0 次（防所有权泄漏）；
 //   g. 范围内 6 个日志/探针子串计数（剥注释后）与拆前逐项相同：5 / 15 / 4 / 6 / 17 / 5；
 //   h. `#if` / `#endif` 各 10 处，且每对落在同一个步骤函数内；表与驱动内 0；
-//   i. `c.dev = nullptr;` 恰 1 处，在 dispatch_step_instance 内、紧跟 `dev->Release();`。
+//   i. `c.dev.Reset();` 恰 1 处（`c.dev.Reset(` 1 次、`c.dev = nullptr;` 0 处），在 `dispatch_step_instance` 内
+//      顶层 4 空格缩进、位于 `ensure_instance(` 之后、前一行以 `;` 结尾（防无花括号条件吞掉）、紧接 `c.inst = &g_inst;`。
 //
 // fail-closed：签名找不到 / 函数体定位不到 / 计数不符 ⇒ 红（绝不「0 命中 ⇒ 通过」）。
 // 负例（--selfcheck 的 N35–N41，各自只打红本条）：
@@ -3959,9 +4019,9 @@ bool check_t17(const Sources &src, Ctx &c)
 //   N36 表里交换 feature / shaders 两项 → c
 //   N37 dispatch_step_shaders 的 Stop 改成 Proceed → d
 //   N38 驱动里插一句 if (c.frame_count == 0) return false; → b
-//   N39 删掉 dispatch_step_init 里的 dev->Release(); → f
+//   N39 dispatch_step_prologue 改成裸 GetDevice + c.dev = raw_dev（二次 AddRef 泄漏）→ f
 //   N40 把 dispatch_step_zerocopy 内的 #endif 挪到函数外 → h
-//   N41 删掉 dispatch_step_instance 里的 c.dev = nullptr; → f / i
+//   N41 删掉 dispatch_step_instance 里的 c.dev.Reset(); → i
 //
 // 已知边界（如实登记，不夸大）：本条只认结构与文本计数，不证明各步职责正确，
 //   也不证明拆分前后行为等价 —— 后者只能靠实机 golden 日志。
@@ -4221,59 +4281,71 @@ bool check_t19(const Sources &src, Ctx &c)
         }
         const size_t group_end = drv.end;
 
-        // ---- f 腿：范围内 3 处 dev->Release();（逐 span 各 1 处），每处之后 2 行内有 Stop 或 c.dev = nullptr; ----
+        // ---- f 腿：ComPtr RAII 接管 + 无二次 AddRef + 零裸 Release / Detach ----
         {
-            std::vector<size_t> rels;
-            for (size_t j = group_begin; j <= group_end; ++j)
+            Span dc_span;
+            std::string dc_err;
+            if (!find_dispatch_context_span(st, dc_span, dc_err))
             {
-                if (trim_copy(st[j]) == "dev->Release();")
-                    rels.push_back(j);
-            }
-            if (rels.size() != 3)
-            {
-                c.bad("T-19", "范围内 dev->Release(); " + std::to_string(rels.size()) + " 处 / 期望 3");
+                c.bad("T-19", dc_err);
                 ok = false;
             }
-            // ★ 逐 span 归属（R1 MINOR-1）：三处必须分别落在 release_gate / init / instance 内各 1 处。
-            //   只数总数会被「把 init 的 dev->Release(); 搬到 shaders 的 Stop 前」骗过 —— 行数、总数、
-            //   「每处后 2 行内有 Stop」全部不变，但三个早退路径的归还点错位 ⇒ 每帧泄漏 + 用后释放。
-            static const char *const kReleaseOwners[3] = {"release_gate", "init", "instance"};
-            for (int i = 0; i < 3; ++i)
+            else
             {
-                const int si = 2 + i;   // kStepNames 顺序：2 = release_gate / 3 = init / 4 = instance
-                size_t n = 0;
-                for (size_t r : rels)
+                size_t dc_comptr = 0;
+                for (size_t j = dc_span.begin; j <= dc_span.end; ++j)
                 {
-                    if (r >= spans[si].begin && r <= spans[si].end)
-                        ++n;
+                    if (trim_copy(st[j]) == "ComPtr<ID3D11Device> dev;")
+                        ++dc_comptr;
                 }
-                if (n != 1)
+                if (dc_comptr != 1)
                 {
-                    c.bad("T-19", std::string("dev->Release(); 落在 dispatch_step_") + kReleaseOwners[i] +
-                                      " 内 " + std::to_string(n) +
-                                      " 处 / 期望 1 处（三处函数名序列必须是 release_gate, init, instance）");
+                    c.bad("T-19", "struct DispatchContext 内 ComPtr<ID3D11Device> dev; 实测 " +
+                                      std::to_string(dc_comptr) + " 行 / 期望 1");
                     ok = false;
                 }
             }
-            for (size_t r : rels)
+
+            std::vector<size_t> acq_lines;
+            size_t getdev_calls = 0;
+            size_t raw_releases = 0;
+            size_t detaches = 0;
+            for (size_t j = group_begin; j <= group_end; ++j)
             {
-                bool found = false;
-                const size_t last = (r + 2 < group_end) ? (r + 2) : group_end;
-                for (size_t j = r + 1; j <= last; ++j)
-                {
-                    const std::string t = trim_copy(st[j]);
-                    if (t == "return StepResult::Stop;" || t == "c.dev = nullptr;")
-                    {
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found)
-                {
-                    c.bad("T-19", "第 " + std::to_string(r + 1) +
-                                      " 行 dev->Release(); 之后 2 行内既无 Stop 也无 c.dev = nullptr;");
-                    ok = false;
-                }
+                if (trim_copy(st[j]) == "ctx->GetDevice(c.dev.ReleaseAndGetAddressOf());")
+                    acq_lines.push_back(j);
+                getdev_calls += occurrences(st[j], "GetDevice(");
+                raw_releases += occurrences(st[j], "->Release(");
+                detaches += occurrences(st[j], ".Detach(");
+            }
+            if (acq_lines.size() != 1)
+            {
+                c.bad("T-19", "ctx->GetDevice(c.dev.ReleaseAndGetAddressOf()); 实测 " +
+                                  std::to_string(acq_lines.size()) + " 处 / 期望 1（防二次 AddRef）");
+                ok = false;
+            }
+            else if (acq_lines[0] < spans[1].begin || acq_lines[0] > spans[1].end)
+            {
+                c.bad("T-19", "ctx->GetDevice(c.dev.ReleaseAndGetAddressOf()); 不在 dispatch_step_prologue 内");
+                ok = false;
+            }
+            if (getdev_calls != 1)
+            {
+                c.bad("T-19", "范围内 GetDevice( 调用实测 " + std::to_string(getdev_calls) +
+                                  " 处 / 期望 1");
+                ok = false;
+            }
+            if (raw_releases != 0)
+            {
+                c.bad("T-19", "范围内 ->Release( 实测 " + std::to_string(raw_releases) +
+                                  " 处 / 期望 0（ComPtr RAII 下严禁裸 Release）");
+                ok = false;
+            }
+            if (detaches != 0)
+            {
+                c.bad("T-19", "范围内 .Detach( 实测 " + std::to_string(detaches) +
+                                  " 处 / 期望 0（防所有权脱管泄漏）");
+                ok = false;
             }
         }
 
@@ -4391,34 +4463,78 @@ bool check_t19(const Sources &src, Ctx &c)
             }
         }
 
-        // ---- i 腿：c.dev = nullptr; 恰 1 处，在 dispatch_step_instance 内、紧跟 dev->Release(); ----
+        // ---- i 腿：c.dev.Reset(); 恰 1 处，在 dispatch_step_instance 内无条件早释（紧跟 ensure_instance 之后、紧接 c.inst = &g_inst;） ----
         {
-            std::vector<size_t> cdev;
+            std::vector<size_t> rst_lines;
+            size_t rst_calls = 0;
+            size_t old_null = 0;
             for (size_t j = group_begin; j <= group_end; ++j)
             {
-                if (trim_copy(st[j]) == "c.dev = nullptr;")
-                    cdev.push_back(j);
+                if (trim_copy(st[j]) == "c.dev.Reset();")
+                    rst_lines.push_back(j);
+                rst_calls += occurrences(st[j], "c.dev.Reset(");
+                old_null += occurrences(st[j], "c.dev = nullptr;");
             }
-            if (cdev.size() != 1)
+            if (old_null != 0)
             {
-                c.bad("T-19", "c.dev = nullptr; " + std::to_string(cdev.size()) + " 处 / 期望 1");
+                c.bad("T-19", "范围内残留 c.dev = nullptr; " + std::to_string(old_null) + " 处 / 期望 0");
+                ok = false;
+            }
+            if (rst_calls != 1 || rst_lines.size() != 1)
+            {
+                c.bad("T-19", "c.dev.Reset() 出现 " + std::to_string(rst_calls) + " 次 / 整行 " +
+                                  std::to_string(rst_lines.size()) + " 处（期望均 1）");
                 ok = false;
             }
             else
             {
-                const size_t j = cdev[0];
-                if (j < spans[4].begin || j > spans[4].end)
+                const size_t r = rst_lines[0];
+                if (r < spans[4].begin || r > spans[4].end)
                 {
-                    c.bad("T-19", "c.dev = nullptr; 不在 dispatch_step_instance 内");
+                    c.bad("T-19", "c.dev.Reset(); 不在 dispatch_step_instance 内");
                     ok = false;
                 }
-                size_t k = j;
-                while (k > 0 && is_blank(st[k - 1]))
-                    --k;
-                if (k == 0 || trim_copy(st[k - 1]) != "dev->Release();")
+                else
                 {
-                    c.bad("T-19", "c.dev = nullptr; 上一非空行不是 dev->Release();");
-                    ok = false;
+                    size_t ens_calls = 0;
+                    size_t ens_line = 0;
+                    for (size_t j = spans[4].begin; j <= spans[4].end; ++j)
+                    {
+                        const size_t n = occurrences(st[j], "ensure_instance(");
+                        if (n > 0)
+                        {
+                            ens_calls += n;
+                            ens_line = j;
+                        }
+                    }
+                    if (ens_calls != 1 || ens_line >= r)
+                    {
+                        c.bad("T-19", "dispatch_step_instance 内 ensure_instance( 计数 " +
+                                          std::to_string(ens_calls) + " 且必须在 c.dev.Reset(); 之前");
+                        ok = false;
+                    }
+                    if (st[r].rfind("    ", 0) != 0 || st[r].size() <= 4 || st[r][4] == ' ')
+                    {
+                        c.bad("T-19", "c.dev.Reset(); 不是顶层 4 空格缩进（防被包进条件分支）");
+                        ok = false;
+                    }
+                    size_t p = r;
+                    while (p > spans[4].begin && is_blank(st[p - 1]))
+                        --p;
+                    const std::string prev_t = (p > spans[4].begin) ? trim_copy(st[p - 1]) : std::string();
+                    if (prev_t.empty() || prev_t.back() != ';')
+                    {
+                        c.bad("T-19", "c.dev.Reset(); 上一非空行不以 ; 结尾（防无花括号条件吞掉）");
+                        ok = false;
+                    }
+                    size_t q = r + 1;
+                    while (q <= spans[4].end && is_blank(st[q]))
+                        ++q;
+                    if (q > spans[4].end || trim_copy(st[q]) != "c.inst = &g_inst;")
+                    {
+                        c.bad("T-19", "c.dev.Reset(); 下一非空行不是 c.inst = &g_inst;");
+                        ok = false;
+                    }
                 }
             }
         }
@@ -4530,8 +4646,7 @@ std::string mask_to_names(int mask)
 //   N17 归还调用挪到 return 之后   -> T-13      （b 腿；紧邻才不会连带打红 c，但 e 的八行体仍断在第 5 个非空行）
 //   N18 删 if (!g_let_go_released) -> T-13      （e 腿；a/b/c/d/f 仍全绿）
 //   N19 删内层 { 一行              -> T-13      （e 腿：八行体从第 1 个非空行就断）
-//   N20 删块内 dev->Release();     -> T-13 T-19 （f 腿；a/b/c/d/e 仍全绿。T-19 腿 f 的 3 处降为 2 处 ——
-//                                                T-19 落地后它不再只红 T-13）
+//   N20 DispatchContext::dev 退回裸指针 -> T-13 T-19 （f 腿；a/b/c/d/e 仍全绿。T-19 腿 f 也检查 ComPtr）
 //   N21 后端插入一处 quality_from_ratio 调用 -> T-14  （c 腿：后端剥注释后该名字 1 次）
 //   N22 .h 把 perf_quality_for_create 的声明换成定义 -> T-14  （a 腿：.h 定义 1 处；b 腿：.h 声明 0 处）
 //   N23 dispatch 侧 Color 的模板实参换成 kParamDepth（日志不动） -> T-15
@@ -4840,30 +4955,35 @@ bool apply_mutation(int n, Sources &src, std::string &err)
     }
     case 20:
     {
-        // 删掉放手块里的 dev->Release(); —— 与 find_shader_emit_line 同一惯用法：
-        //   以唯一判据行为锚，向后窗口内找目标行。
-        //   ★ 不能用 prev_needle（它判**紧邻上一行**，而该行的上一行是闸门体的 `}`）；
-        //   实测 dev->Release(); 全文件 4 处，其中块内那处的上一行是 `}`。
-        size_t gate = 0;
-        if (!find_unique_line(src.raw[F_BACKEND], "g_let_go_released = true;", nullptr, gate, err))
+        // N20（2026-12-06 M-3）：把 DispatchContext::dev 从 ComPtr<ID3D11Device> 退回裸指针 ⇒
+        //   同时打红 T-13 f 腿与 T-19 f 腿。用 find_dispatch_context_span 限定作用域（不全局搜文本，防注释撞词）。
+        Span dc_span;
+        if (!find_dispatch_context_span(src.stripped[F_BACKEND], dc_span, err))
             return false;
-        size_t idx = 0;
-        bool found = false;
-        for (size_t j = gate + 1; j < src.raw[F_BACKEND].size() && j <= gate + 16; ++j)
+        size_t hit = 0;
+        size_t hits = 0;
+        for (size_t j = dc_span.begin; j <= dc_span.end; ++j)
         {
-            if (has(src.raw[F_BACKEND][j], "dev->Release();"))
+            if (trim_copy(src.stripped[F_BACKEND][j]) == "ComPtr<ID3D11Device> dev;")
             {
-                idx = j;
-                found = true;
-                break;
+                hit = j;
+                ++hits;
             }
         }
-        if (!found)
+        if (hits != 1)
         {
-            err = "g_let_go_released = true; 之后 16 行内没有 dev->Release();（放手块形态已变）";
+            err = "N20 锚点在 struct DispatchContext 内命中 " + std::to_string(hits) + " 行（要求恰好 1 行）";
             return false;
         }
-        src.raw[F_BACKEND].erase(src.raw[F_BACKEND].begin() + static_cast<long>(idx));
+        const std::string &line = src.raw[F_BACKEND][hit];
+        const size_t pos = line.find("ComPtr<ID3D11Device> dev;");
+        if (pos == std::string::npos)
+        {
+            err = "N20 在原文对应行找不到 ComPtr<ID3D11Device> dev;";
+            return false;
+        }
+        src.raw[F_BACKEND][hit] =
+            line.substr(0, pos) + "ID3D11Device *dev = nullptr;" + line.substr(pos + std::strlen("ComPtr<ID3D11Device> dev;"));
         return true;
     }
     case 21:
@@ -5381,16 +5501,17 @@ bool apply_mutation(int n, Sources &src, std::string &err)
     }
     case 39:
     {
-        // N39（T-19 f 腿的负例，2026-12-04）：删掉 dispatch_step_init 里的 dev->Release(); ⇒ 早退路径漏归还。
+        // N39（T-19 f 腿的负例，2026-12-06 M-3）：把 dispatch_step_prologue 的 ReleaseAndGetAddressOf
+        //   改成裸 GetDevice(&raw_dev) + c.dev = raw_dev;（COM 二次 AddRef 每帧泄漏）。
         std::vector<std::string> &raw = src.raw[F_BACKEND];
         Span sp;
-        if (!step_span(raw, src.stripped[F_BACKEND], "init", sp, err))
+        if (!step_span(raw, src.stripped[F_BACKEND], "prologue", sp, err))
             return false;
         size_t hit = 0;
         size_t hits = 0;
         for (size_t j = sp.begin; j <= sp.end; ++j)
         {
-            if (trim_copy(raw[j]) == "dev->Release();")
+            if (trim_copy(src.stripped[F_BACKEND][j]) == "ctx->GetDevice(c.dev.ReleaseAndGetAddressOf());")
             {
                 hit = j;
                 ++hits;
@@ -5398,10 +5519,10 @@ bool apply_mutation(int n, Sources &src, std::string &err)
         }
         if (hits != 1)
         {
-            err = "N39 锚点命中 " + std::to_string(hits) + " 行（要求恰好 1 行）";
+            err = "N39 锚点在 dispatch_step_prologue 内命中 " + std::to_string(hits) + " 行（要求恰好 1 行）";
             return false;
         }
-        raw.erase(raw.begin() + static_cast<long>(hit));
+        raw[hit] = "    ID3D11Device *raw_dev = nullptr; ctx->GetDevice(&raw_dev); c.dev = raw_dev;";
         return true;
     }
     case 40:
@@ -5443,21 +5564,27 @@ bool apply_mutation(int n, Sources &src, std::string &err)
     }
     case 41:
     {
-        // N41（T-19 f/i 腿的负例，2026-12-04）：删掉 dispatch_step_instance 里的 c.dev = nullptr;。
-        //   ★ 腿 i 直接红；该处 dev->Release(); 之后 2 行内再无可接受文本 ⇒ 腿 f 也红（SDS §8.2）。
+        // N41（T-19 i 腿的负例，2026-12-06 M-3）：删掉 dispatch_step_instance 里的 c.dev.Reset();。
         std::vector<std::string> &raw = src.raw[F_BACKEND];
         Span sp;
         if (!step_span(raw, src.stripped[F_BACKEND], "instance", sp, err))
             return false;
-        size_t idx = 0;
-        if (!find_unique_line(raw, "    c.dev = nullptr;", nullptr, idx, err))
-            return false;
-        if (idx < sp.begin || idx > sp.end)
+        size_t hit = 0;
+        size_t hits = 0;
+        for (size_t j = sp.begin; j <= sp.end; ++j)
         {
-            err = "N41 锚点不在 dispatch_step_instance 内";
+            if (trim_copy(src.stripped[F_BACKEND][j]) == "c.dev.Reset();")
+            {
+                hit = j;
+                ++hits;
+            }
+        }
+        if (hits != 1)
+        {
+            err = "N41 锚点在 dispatch_step_instance 内命中 " + std::to_string(hits) + " 行（要求恰好 1 行）";
             return false;
         }
-        raw.erase(raw.begin() + static_cast<long>(idx));
+        raw.erase(raw.begin() + static_cast<long>(hit));
         return true;
     }
     case 42:
@@ -5590,7 +5717,7 @@ int expected_red_mask(int n)
     case 19:
         return (1 << 13); // T-13 = kCheckNames[13]
     case 20:
-        return (1 << 13) | (1 << 18); // T-13 + T-19（删 dev->Release(); ⇒ T-19 腿 f 3→2）
+        return (1 << 13) | (1 << 18); // T-13 + T-19（DispatchContext::dev 退回裸指针）
     case 21:
     case 22:
         return (1 << 14); // T-14 = kCheckNames[14]
@@ -5672,7 +5799,7 @@ const char *mutation_desc(int n)
     case 19:
         return "删掉内层 { 一行、保留 }（只有闸门赋值受 if 保护，调用每帧执行）";
     case 20:
-        return "删掉块内 dev->Release(); 一行（每帧泄漏一个 device 引用计数）";
+        return "DispatchContext::dev 从 ComPtr<ID3D11Device> 退回裸指针（早退路径失去 RAII 释放）";
     case 21:
         return "后端插入一处 quality_from_ratio 调用（该名字重新出现在后端）";
     case 22:
@@ -5710,11 +5837,11 @@ const char *mutation_desc(int n)
     case 38:
         return "驱动里插一句 if (c.frame_count == 0) return false;";
     case 39:
-        return "删掉 dispatch_step_init 里的 dev->Release();";
+        return "dispatch_step_prologue 改用裸 GetDevice + c.dev = raw_dev（二次 AddRef 泄漏）";
     case 40:
         return "把 dispatch_step_zerocopy 内的 #endif 挪到函数外";
     case 41:
-        return "删掉 dispatch_step_instance 里的 c.dev = nullptr;";
+        return "删掉 dispatch_step_instance 里的 c.dev.Reset();";
     case 42:
         return "填值点把 k.is_hdr 改名成结构体里没有的 k.is_hdrr";
     case 43:

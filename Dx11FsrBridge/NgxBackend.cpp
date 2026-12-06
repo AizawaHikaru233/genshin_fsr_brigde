@@ -28,7 +28,7 @@
 // 【T-5 阶段状态】dispatch 十二步全部接线 + shutdown_all 完整实现：
 //   ① shutdown_all()（§3.9A.1 只给了签名，函数体按 §3.7 第 2 步 / §3.9.7 共同纪律逐条落地）
 //   ② dispatch 的第 2 / 2b / 4-11 步（第 0 / 1 / 3 步 T-2 已有；第 3 步的 dev->Release()
-//      按 SDS 挪到第 4 步末尾 —— 第 4 步建池还要用 dev）
+//      按 SDS 挪到第 4 步末尾 —— 第 4 步建池还要用 dev；2026-12-06 M-3 改由 ComPtr RAII + 第 4 步 c.dev.Reset() 管理）
 //   ③ 帧计数 g_ngx_frame_count + 三个日志闸门（§3.10.1 的 ngx_in / ngx_out / ngx_core eval）
 //   ④ §4.2 第 18/19/20 行的诊断抽检（全部包在 DX11FSRBRIDGE_ENABLE_DIAGNOSTICS 内）
 //
@@ -5982,21 +5982,22 @@ private:
 // §3.7 的十二步（第 0 步 + 11 步）全部在此落地。**顺序写死，不得调整**（§3.7.1 三条硬约束）。
 //
 // ★★ 三条最容易写错、且都**不报编译错**的地方（每条都是本项目真实烧过时间的坑）：
-//   ① 第 3 步成功路径**不能** dev->Release() —— 第 4 步建池还要用 dev（§7.3「先放后用」）。
-//      释放点只有一个：第 4 步末尾、ensure_instance 之后。
+//   ① 第 3 步成功路径**不能**提前 Reset c.dev —— 第 4 步 ensure_instance 还要用 c.dev.Get()（§7.3「先放后用」）。
+//      显式早释点只有一个：第 4 步末尾、ensure_instance 之后调用 c.dev.Reset()。
 //   ② 第 7-9 步（写资源**内容**）必须早于第 10 步（把资源**绑定**进参数袋）——
 //      顺序颠倒的形态是「静止正常、一动就糊」，零错误码（§3.7.1 约束 2 / 陷阱 1）。
-//   ③ 所有 return 路径都必须成对 Release dev（第 2b 步的 early return 尤其容易漏）。
+//   ③ DispatchContext::dev 为 ComPtr<ID3D11Device>（RAII 托管；第 1 步通过 ReleaseAndGetAddressOf
+//      直接接管 GetDevice 的唯一引用计数，不触发二次 AddRef；所有早退 Stop 路径由析构自动释放）。
 enum class StepResult { Proceed, Stop };
 
 // dispatch 的跨步状态。★ in 是引用成员（结构体因此不可赋值，只就地构造一次）；
-//   dev 的所有权在第 2b / 3 / 4 步显式归还（3 处 Release），inst 指向进程级唯一实例。
+//   dev 由 ComPtr RAII 托管并在第 4 步末尾显式 c.dev.Reset() 早释，inst 指向进程级唯一实例。
 struct DispatchContext
 {
     const ffx12::FrameInput &in;
     ID3D11DeviceContext *ctx;
     std::uint64_t instance_key;
-    ID3D11Device *dev = nullptr;
+    ComPtr<ID3D11Device> dev;
     std::uint64_t frame_count = 0;
     D3D11_TEXTURE2D_DESC cdesc {};
     D3D11_TEXTURE2D_DESC odesc {};
@@ -6055,10 +6056,9 @@ static StepResult dispatch_step_prologue(DispatchContext &c)
     if (in.render_w == 0 || in.render_h == 0 || in.display_w == 0 || in.display_h == 0)
         return StepResult::Stop;
 
-    ID3D11Device *dev = nullptr;
-    ctx->GetDevice(&dev);
-    c.dev = dev;
-    if (dev == nullptr)
+    // 2026-12-06（M-3）：ReleaseAndGetAddressOf 直接接管 GetDevice 返回的唯一引用计数（不触发二次 AddRef）。
+    ctx->GetDevice(c.dev.ReleaseAndGetAddressOf());
+    if (!c.dev)
         return StepResult::Stop;
 
     // 帧计数（§3.10.1 三条逐帧日志的闸门输入）。放在第 1 步之后：passthrough / 判空失败的
@@ -6068,7 +6068,7 @@ static StepResult dispatch_step_prologue(DispatchContext &c)
     // ---- 第 2 步：设备变化 ⇒ 整体关停（多设备 / 设备重建，§3.9.7 / D14.0-b2）----
     // ★ 必须在 ensure_init **之前**：设备换了，旧 NGX 绑定的是旧设备，不清就是 UB。
     //   g_device / g_params / 实例表 / g_inited 必须一起清（shutdown_all 的契约）。
-    if (dev != g_device.Get())
+    if (c.dev.Get() != g_device.Get())
         shutdown_all();
     return StepResult::Proceed;
 }
@@ -6076,14 +6076,13 @@ static StepResult dispatch_step_prologue(DispatchContext &c)
 static StepResult dispatch_step_release_gate(DispatchContext &c)
 {
     const std::uint64_t instance_key = c.instance_key;
-    ID3D11Device *dev = c.dev;
     // ---- 第 2b 步：全局放手 **或** 参数袋不可用 ⇒ 本帧什么都不做（S-84 / 计划 D14.4 第 1b 步）----
     // ★ 判据是 should_release_all()，它在 2026-11-24（T3b / 决策：粘滞位独立、不置 g_release_all）由「只有全局放手」
     //   扩展为「全局放手 **或** NGX 守卫粘滞位已置位（参数袋不可用）」。两种情形对**本帧**的
     //   含义相同：不要再让 NGX 接管，放行原生上采样。
     //   ★ 注意这不是「唯一的早退判据」—— 第 3 步的 ensure_init 失败、第 4 步的建实例失败
     //   同样 return false；本条只是**全局性**的那一个（不看本帧输入，看进程级状态）。
-    // ★★ 必须成对 Release：此时抢在第 3 步之前返回，漏了就**每帧泄漏一个 device 引用计数**。
+    // ★★ 2026-12-06（M-3）：c.dev 由 ComPtr RAII 托管，返回 StepResult::Stop 退出 dispatch() 时自动 Release。
     // ★ 位置：第 2 步之后（设备更换仍需先清理）、ensure_init 与建实例之前（成本为 0）。
     if (should_release_all())
     {
@@ -6103,7 +6102,6 @@ static StepResult dispatch_step_release_gate(DispatchContext &c)
             log_ngx_error(L"ngx_core let_go destroy_called=1 inst=0x%llX had_feature=%d had_pool=%d",
                           static_cast<unsigned long long>(instance_key), had_feature, had_pool);
         }
-        dev->Release();
         return StepResult::Stop;
     }
     return StepResult::Proceed;
@@ -6111,14 +6109,11 @@ static StepResult dispatch_step_release_gate(DispatchContext &c)
 
 static StepResult dispatch_step_init(DispatchContext &c)
 {
-    ID3D11Device *dev = c.dev;
     // ---- 第 3 步：ensure_init（幂等；首次成功才 AddRef）----
-    // ★ 只在**失败**路径 Release。成功路径的 Release 在第 4 步末尾（见 ①）。
-    if (!ensure_init(dev))
-    {
-        dev->Release();
+    // ★ 2026-12-06（M-3）：失败路径返回 Stop 时由 DispatchContext 析构（ComPtr RAII）自动 Release；
+    //   成功路径的显式早释在第 4 步末尾 c.dev.Reset()（见 ①）。
+    if (!ensure_init(c.dev.Get()))
         return StepResult::Stop;
-    }
     return StepResult::Proceed;
 }
 
@@ -6126,7 +6121,6 @@ static StepResult dispatch_step_instance(DispatchContext &c)
 {
     const ffx12::FrameInput &in = c.in;
     const std::uint64_t instance_key = c.instance_key;
-    ID3D11Device *dev = c.dev;
     // ---- 第 4 步：单实例取/建（形参显式传入，§3.12.2 骨架）----
     // 先读出实际格式：create_pool 要用，且必须先于 ensure_instance（它是形参）。
     D3D11_TEXTURE2D_DESC cdesc {}, odesc {};
@@ -6134,13 +6128,12 @@ static StepResult dispatch_step_instance(DispatchContext &c)
     in.output_target->GetDesc(&odesc);
     c.cdesc = cdesc;
     c.odesc = odesc;
-    const bool inst_ok = ensure_instance(instance_key, dev, in.render_w, in.render_h,
+    const bool inst_ok = ensure_instance(instance_key, c.dev.Get(), in.render_w, in.render_h,
                                          in.display_w, in.display_h,
                                          cdesc.Format, odesc.Format);
-    // ★★ 成对释放：dev 已用完，且必须在所有使用点之后、所有 return 之前。
-    //    成功路径**只有这一处** Release —— 第 3 步不再释放（见 ①）。
-    dev->Release();
-    c.dev = nullptr;
+    // ★★ 2026-12-06（M-3）：dev 已用完，在此主动 Reset 提前归还引用（不把 device 引用拖过
+    //    第 5~11 步的 CopyResource / EvaluateFeature）；早退路径由 ComPtr RAII 析构兜底。
+    c.dev.Reset();
     c.inst = &g_inst;
     if (!inst_ok)
         return StepResult::Stop;
