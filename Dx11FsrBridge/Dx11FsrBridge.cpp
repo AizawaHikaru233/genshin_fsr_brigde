@@ -4861,22 +4861,26 @@ void load_config()
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxCrossKeyReuse", 1, config_path.c_str());
     ngx::set_cross_key_reuse(ngx_ckr != 0);
 
-    // ---- 键 12：NgxZeroCopy（2026-11-28 增；默认 0）----
+    // ---- 键 12：NgxZeroCopy（2026-11-28 增；**2026-12-07 起默认 1**）----
     // 1 = NGX 的 Color 直接指向游戏的 in.color、Output 直接指向游戏的 in.output_target，
     //     省掉每帧两次整纹理 CopyResource（实机诊断构建实测中位合计 64.7 µs/帧 = 153 fps 下 0.99%，
     //     输入 13.3 µs @1080p / 输出 51.4 µs @4K）；
     // 0 = 与引入本键之前**逐字节同一条路径**（池纹理 + 两次拷贝）。
     // ★ 只在 Ffx12Backend=ngx 且未 passthrough 时可能生效：判据读的是**解析后的**后端
     //   （ffx12::backend()），不是本文件读到的 ini 原文 ⇒ 后端=native 时键=1 也一律退回拷贝。
-    // ★ 默认 0 的理由：零拷贝把「游戏纹理能不能直接喂 NGX」（格式/绑定/尺寸/OM 状态全满足）
-    //   这个**尚未实机验证**的前提压进每帧路径，而失败形态是静默错图、不是报错 ⇒ 先默认关，
-    //   实机 A/B 之后再决定默认值（至今未验的三项：发布构建下的 PresentMon 键 0/1 A/B、AMD/Intel
-    //   平台、Ffx12ZeroCopy=1 时的 MiscFlags=0x802 组合 —— 本行即留档，不再另建待办条目）。
+    // ★ 2026-12-07 改默认值（用户裁决）：此前默认 0，理由是「游戏纹理能不能直接喂 NGX」
+    //   （格式/绑定/尺寸/OM 状态全满足）这个前提**尚未实机验证**，而失败形态是静默错图、不是报错。
+    //   改为默认 1 后，该前提仍**未经 A/B 验证**（三项未验：发布构建下的 PresentMon 键 0/1 A/B、
+    //   AMD/Intel 平台、Ffx12ZeroCopy=1 时的 MiscFlags=0x802 组合）⇒ 上面 64.7 µs/帧 的收益属
+    //   **诊断构型旧测量，不能当作本默认值的性能依据**。
+    //   出错时的取证与回退：壳侧 `ngx_zero_copy used_in=… reason_in=…` 与 `ngx_zero_copy fail rc=…`
+    //   均为 Error 级（默认 NgxLogLevel=1 可见）；判据不满足时纯函数返回 off，必然退回拷贝路径；
+    //   若观察到错图，把 ini 的 NgxZeroCopy 显式写 0 即可回到旧路径。
     // ★ 与 Ffx12ZeroCopy 的关系：那个键是**创建期**给游戏纹理注入 SHARED|SHARED_NTHANDLE，
     //   会让本键的 MiscFlags 判据看到 0x802 而不是 0 —— 判据已按该组合放行（不是子集判定，
     //   而是只允许 0 或恰好 0x802），两个键可以同开。
     const int ngx_zc =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxZeroCopy", 0, config_path.c_str());
+        GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxZeroCopy", 1, config_path.c_str());
     ngx::set_zero_copy(ngx_zc != 0);
 
     // ---- 键 13：NgxRefuseUnsupported（2026-11-29 增；默认 0）----
