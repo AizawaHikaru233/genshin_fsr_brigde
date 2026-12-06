@@ -1588,9 +1588,9 @@ static void log_config_snapshot()
                   g_feature_dir_storage.size(),
                   g_feature_dir_storage.empty() ? L"(none)" : g_feature_dir_storage.front().c_str());
 
-    // 第 5 行：FrameTimeDelta 与 reactive。
-    log_ngx_error(L"ngx_core dt_flag=%d reactive=%d",
-                  g_dt_enabled ? 1 : 0, g_use_reactive ? 1 : 0);
+    // 第 5 行：FrameTimeDelta、reactive 与 depth_scale（%.6g 输出生效值，供调参正向取证）。
+    log_ngx_error(L"ngx_core dt_flag=%d reactive=%d depth_scale=%.6g",
+                  g_dt_enabled ? 1 : 0, g_use_reactive ? 1 : 0, static_cast<double>(g_depth_scale));
 
     // 2026-11-10（B154）：provider 来源（NgxProvider）。与成功时的 "provider resolved=" 分开命名：
     //   这一行说"配置要什么"，那一行说"实际用了谁" —— 两行一起才能区分"配置没生效"与"来源没找到"。
