@@ -560,7 +560,9 @@ Microsoft::WRL::ComPtr<ID3D11ComputeShader> g_merged_cs_no_reactive;
 Microsoft::WRL::ComPtr<ID3D11ComputeShader> g_motion_cs_no_reactive;
 // ★ 实际生效的选型（编译成功 ∧ 配置关）；init 期定，每帧只读。
 bool g_merged_2uav = false;
-bool g_motion_2uav = false;
+// 2026-12-06：命名按**实际绑定的 UAV 张数**取 —— true ⇒ 只绑 motion 一张（无 reactive 变体），
+//   false ⇒ 绑 motion + reactive 两张。此前名字按「两张」取，与真实语义相反，已改正。
+bool g_motion_1uav = false;
 bool g_shaders_ready = false;
 bool g_shader_compile_failed = false;     // 编译输入不变；进程生命周期锁存，不因设备重建清除
 bool g_shader_object_failed = false;      // CreateComputeShader 设备对象失败；shutdown_all 后允许新设备重试
@@ -5049,11 +5051,13 @@ static bool ensure_shaders()
 
     // ★ 选型：打的是**实际生效**值（编译失败则 false ⇒ 走写 reactive 的版本）。
     g_merged_2uav = (!g_use_reactive) && (g_merged_cs_no_reactive.Get() != nullptr);
-    g_motion_2uav = (!g_use_reactive) && (g_motion_cs_no_reactive.Get() != nullptr);
+    g_motion_1uav = (!g_use_reactive) && (g_motion_cs_no_reactive.Get() != nullptr);
     // ★ 必须 log_ngx_error：NgxLogLevel 默认 1=error，info 级在默认配置不可见，
     //   而本行是实机唯一的选型取证入口（与兄弟 ngx_core 快照行同级）。
+    // ★ 日志字段名 motion_2uav= 是既有对外口径，保留不改（改它会破坏历史日志比对与验收判据）；
+    //   它现在承载的是 g_motion_1uav 的值，含义见该变量声明处的注释。
     log_ngx_error(L"ngx_core reactive_variant merged_2uav=%d motion_2uav=%d use_reactive=%d",
-                  g_merged_2uav ? 1 : 0, g_motion_2uav ? 1 : 0, g_use_reactive ? 1 : 0);
+                  g_merged_2uav ? 1 : 0, g_motion_1uav ? 1 : 0, g_use_reactive ? 1 : 0);
 
     g_shaders_ready = true;
     return true;
@@ -5293,7 +5297,7 @@ static void dispatch_motion_cs(ID3D11DeviceContext *ctx, NgxInstance &inst)
 {
     // 2026-12-06：可选变体选型 —— 关 reactive 时用无 reactive 写回的 CS（下面只绑 1 张 UAV）。
     // ★ 选型是 init 期定的会话常量；else 分支逐字保留改动前的调用顺序，供 REQ-02 逐行自证。
-    if (g_motion_2uav)
+    if (g_motion_1uav)
     {
         ctx->CSSetShader(g_motion_cs_no_reactive.Get(), nullptr, 0);
     }
@@ -5306,7 +5310,7 @@ static void dispatch_motion_cs(ID3D11DeviceContext *ctx, NgxInstance &inst)
     ID3D11Buffer *mcbs[1] = { inst.motion_cb.Get() };
     ctx->CSSetConstantBuffers(0, 1, mcbs);
     // ★ 槽序不可换：u0 = 解码 motion（R16G16），u1 = reactive（R8，motion B 通道）
-    if (g_motion_2uav)
+    if (g_motion_1uav)
     {
         ID3D11UnorderedAccessView *muavs1[1] = { inst.motion_uav.Get() };
         ctx->CSSetUnorderedAccessViews(0, 1, muavs1, nullptr);
@@ -5319,7 +5323,7 @@ static void dispatch_motion_cs(ID3D11DeviceContext *ctx, NgxInstance &inst)
 
     ctx->Dispatch((inst.rw + 7u) / 8u, (inst.rh + 7u) / 8u, 1u);
 
-    if (g_motion_2uav)
+    if (g_motion_1uav)
     {
         ID3D11UnorderedAccessView *null_uavs1[1] = { nullptr };
         ctx->CSSetUnorderedAccessViews(0, 1, null_uavs1, nullptr);
@@ -5608,7 +5612,7 @@ void shutdown_all()
     g_merged_cs_no_reactive.Reset();
     g_motion_cs_no_reactive.Reset();
     g_merged_2uav = false;
-    g_motion_2uav = false;
+    g_motion_1uav = false;
     g_shaders_ready = false;
     g_shader_object_failed = false;
 
@@ -6787,7 +6791,8 @@ static StepResult dispatch_step_eval(DispatchContext &c)
         }
 
         // 连续 3 次才放手（§4.2 第 11 行）：过滤偶发单帧抖动。
-        if (inst.eval_fail_streak == 3)
+        // ★ 用 >= 而非 ==：streak 目前步长恒 1，两者等价；但 >= 不依赖「一次只加一」这个隐含前提。
+        if (inst.eval_fail_streak >= 3)
         {
             const bool already_released = g_release_all.exchange(true, std::memory_order_relaxed);
             if (!already_released)
