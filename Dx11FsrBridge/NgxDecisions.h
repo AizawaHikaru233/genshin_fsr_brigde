@@ -55,9 +55,11 @@
 //   ★ 本批破例（D-9）：修改 A-4 的 is_retry_eligible_rc 函数体 —— 把硬编码的 0xBAD00010u 换成常量
 //     kRetryEligibleRc（与厂商枚举的对应由 NgxBackend.cpp 的 static_assert 钉死）。破例范围仅限该
 //     函数体，其余批次仍只追加。
+//   ★ 本批破例（M-1）：修改 A-5 的 ReuseFacts / ReuseAction / instance_reuse —— 6 事实扩为 7 事实、
+//     四值枚举扩为五值枚举（新增 CrossReuseKeepFailLatch），防止同尺寸跨 key 切换击穿 feature_create_failed 退避。
 //   当前已有 A-1（HDR 两态判定，2 个函数）、A-3（CreateFlags 输入位图，1 个函数 + 三个位常量）、
-//   A-4（CreateFeature 重试判据，2 个函数 + 一个阈值常量）、A-5（跨 key 复用判据，1 个函数 +
-//   一个 facts 聚合体 + 一个四值枚举）与 A-6（零拷贝判定树，2 个函数 + 一个 facts 聚合体 +
+//   A-4（CreateFeature 重试判据，2 个函数 + 两个常量）、A-5（跨 key 复用判据，1 个函数 +
+//   一个 facts 聚合体 + 一个五值枚举）与 A-6（零拷贝判定树，2 个函数 + 一个 facts 聚合体 +
 //   两个枚举）。
 //   每个函数落地时头注必须写清三件事：① 它替的是
 //   NgxBackend.cpp 的哪一段（符号锚点 + 基线行号，行号会腐烂故必须同时给符号）；② 入参里哪些字段是
@@ -254,7 +256,7 @@ inline bool should_retry_create(bool key_valid, bool key_equal, std::uint64_t no
 // 出处：NgxBackend.cpp 的 ensure_instance（基线 f880665:4713-4717 同 key、:4733-4736 跨 key 条件、:4748-4751 资源完整性判定；符号锚点优先于行号）。
 // 为什么搬：四条判据原本焊在动作之间（同 key ⇒ 写 tick + return；跨 key ⇒ 打两条日志、写 4 个字段、销毁重建），宿主测试跑不到；搬出后可逐格断言，证据上限仍是 E1。
 //
-// ReuseFacts：判据**真正要读**的六个事实，全部由调用点在调用前算好（本层不碰 g_inst / 不读时钟）：
+// ReuseFacts：判据**真正要读**的七个事实，全部由调用点在调用前算好（本层不碰 g_inst / 不读时钟）：
 //   · geom_equal —— 尺寸/格式六项（rw / rh / dw / dh / color_fmt / output_fmt）**全等**，由壳用一个
 //     && 链算成一个 bool 传进来（基线 :4735-4736）。本层**不重算**六项：那是另一件事，混进来会让
 //     「比六项」与「拿比较结果做决策」焊死（且六项比较读实例字段，本层看不见实例）。
@@ -270,38 +272,41 @@ inline bool should_retry_create(bool key_valid, bool key_equal, std::uint64_t no
 //     ★ key == 0 是合法值（原码 :4712）：不能用 key != 0 表达「已建」⇒ key_valid / key_equal 必须分开。
 struct ReuseFacts
 {
-    bool cross_key_enabled = false;   // NgxCrossKeyReuse 解析后的值（门控；基线 :4733 第一个子表达式）
-    bool key_valid        = false;    // 实例已建成过一次（基线 :4713 / :4734）
-    bool key_equal        = false;    // 传入 key == 实例 key（基线 :4713；key == 0 是合法值）
-    bool geom_equal       = false;    // 六项尺寸/格式全等（基线 :4735-4736；由壳先算，见上）
-    bool feature_ok       = false;    // inst.feature != nullptr（基线 :4748）
-    bool pool_ok          = false;    // color/depth/motion/reactive/output 五张全非空（基线 :4749-4750）
+    bool cross_key_enabled     = false;   // NgxCrossKeyReuse 解析后的值（门控；基线 :4733 第一个子表达式）
+    bool key_valid             = false;   // 实例已建成过一次（基线 :4713 / :4734）
+    bool key_equal             = false;   // 传入 key == 实例 key（基线 :4713；key == 0 是合法值）
+    bool geom_equal            = false;   // 六项尺寸/格式全等（基线 :4735-4736；由壳先算，见上）
+    bool feature_ok            = false;   // inst.feature != nullptr（基线 :4748）
+    bool pool_ok               = false;   // color/depth/motion/reactive/output 五张全非空（基线 :4749-4750）
+    bool feature_create_failed = false;   // inst.feature_create_failed（CreateFeature 失败锁存态，M-1）
 };
 
-// 判据的四个出口 —— 每个值**什么时候**返回（这就是全部语义）：
+// 判据的五个出口 —— 每个值**什么时候**返回（这就是全部语义）：
 //   SameKey  —— key_valid && key_equal。key 没变且实例已建：复用，**不看** cross_key_enabled
 //               （门控只管「跨 key」，同 key 复用是引入该键之前就有的路径）。壳侧动作：直接
 //               return true，不重建、不打日志。
 //   CrossReuse —— 门控开 + key_valid + geom_equal，且 feature 与池都完整：真正复用。壳侧动作：
 //               打 ngx_inst reuse 行、写 key / first / g_prev_key。
-//   CrossReuseSkipResources —— 跨 key 条件全过（含 geom_equal），但 feature 或池不完整 ⇒ **放弃复用**。
-//               壳侧动作：打一条 InstReuseSkip 日志（feature=%d pool=%d 说明是哪一项），然后与 Rebuild
-//               走完全相同的销毁 + 重建。它与 Rebuild 的**动作相同**，差别只在语义与那条日志。
+//   CrossReuseKeepFailLatch —— 门控开 + key_valid + geom_equal + pool_ok，但 feature_ok 为假且正处于
+//               feature_create_failed 锁存态（M-1）：保留现有资源池与退避锁存，只承接新 key、置 first
+//               并写 g_prev_key，交由同帧下游 dispatch_step_feature 执行 should_retry_create 门控。
+//   CrossReuseSkipResources —— 跨 key 条件全过（含 geom_equal），但池不完整，或 feature 缺失且不处于
+//               feature_create_failed 锁存态 ⇒ **放弃复用**。壳侧动作：打 InstReuseSkip 日志，
+//               然后与 Rebuild 走完全相同的销毁 + 重建。
 //   Rebuild  —— 一律重建。承接：① 门控关；② key_valid 为假（还没建过）；③ 尺寸/格式不等。
-//               ★ 它**同时**承接 CrossReuseSkipResources 落下来的那条路（壳侧同一个 destroy + create），
-//               不可读成「只有本来就不该复用才返回它」：返回值里没有「想复用但资源不完整」这一位。
+//               ★ 它**同时**承接 CrossReuseSkipResources 落下来的那条路（壳侧同一个 destroy + create）。
 enum class ReuseAction
 {
     SameKey,
     CrossReuse,
+    CrossReuseKeepFailLatch,
     CrossReuseSkipResources,
     Rebuild,
 };
 
 // ① 替的是 ensure_instance 基线的四条判据（出处见上）；**先后与短路次序逐字保持**：同 key 判据在
 //    最前且不经过任何门控（基线 :4713），跨 key 条件里门控是第一项（基线 :4733），geom 在 key_valid
-//    之后，资源完整性最后（基线 :4751）。顺序本身就是语义：把门控提到同 key 之前，门控关的机器上
-//    「key 没变」也会落到重建（每帧 destroy + create），那不是「只改日志」。
+//    之后，资源完整性最后（先判 pool_ok，再在 !feature_ok 时区分 feature_create_failed 与真正异常缺失）。
 // ② 入参无日志契约：本函数不产出日志文本。CrossReuseSkipResources 对应的 InstReuseSkip 行由壳打印，
 //    模板实参（独立限频槽）与格式串一律留在调用点。
 // ③ 不做的事：不读写 g_inst / 不调 cross_key_reuse / 不打日志 / 不销毁不重建 / 不读时钟。
@@ -313,8 +318,12 @@ inline ReuseAction instance_reuse(const ReuseFacts &f)
         return ReuseAction::Rebuild;
     if (!f.geom_equal)
         return ReuseAction::Rebuild;
-    if (!f.feature_ok || !f.pool_ok)
+    if (!f.pool_ok)
         return ReuseAction::CrossReuseSkipResources;
+    if (!f.feature_ok)
+        return f.feature_create_failed
+                   ? ReuseAction::CrossReuseKeepFailLatch
+                   : ReuseAction::CrossReuseSkipResources;
     return ReuseAction::CrossReuse;
 }
 

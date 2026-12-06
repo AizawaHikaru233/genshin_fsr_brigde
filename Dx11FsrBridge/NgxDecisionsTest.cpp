@@ -61,11 +61,11 @@
 //     is_retry_eligible_rc 自身 / should_retry_create 自身 / 二者 AND 的复合值 —— 只比复合会放过
 //     「两个函数各错一半、复合恰好相同」；oracle 的阈值写**字面量 2000**（引常量会让「两边一起改」全绿），
 //     A-4-pin 再钉常量 == 2000 与 T+1999 / T+2000 / 64 位回绕（0, UINT64_MAX）三个边界。
-//   A-5 复用矩阵：22 行 strength-2 覆盖表（覆盖**壳侧事实域** 320 格的 116 个 pair）+ 6 例定向，
-//     共 28 例。★ 必须知道的两件事：① 22 行走不到 CrossReuse / CrossReuseSkipResources 两个出口
-//     （穷举 320 格证明 CrossReuse 全域只有 1 格），定向 6 例就是这两个出口的唯一证人；② geom 4 档 /
-//     pool 5 档在进纯层前压成 2 个 bool ⇒ 28 例落到纯层只有 24 个不同的 6-bool 元组，不许说成
-//     「28 个不同决策」（计划 §C-3.7 的两种形态）。
+//   A-5 复用矩阵：22 行 strength-2 覆盖表（覆盖**壳侧 6 维事实域** 320 格的 116 个 pair）+ 8 例定向，
+//     共 30 例。★ 必须知道的两件事：① 22 行走不到 CrossReuse / CrossReuseKeepFailLatch / CrossReuseSkipResources
+//     三个出口（7 维 640 格穷举证明 CrossReuse=2 / KeepFailLatch=1 / SkipResources=17），定向 8 例就是这三个
+//     出口的唯一证人；② geom 4 档 / pool 5 档在进纯层前压成 2 个 bool ⇒ 30 例落到纯层只有 26 个不同的 7-bool 元组，
+//     不许说成「30 个不同决策」（计划 §C-3.7 的两种形态）。
 //   A-6 零拷贝矩阵：40 格 = 闸门 16（2^4；每格断言返回的 ZcEarly **恰好等于第一个不满足的闸门** ⇒
 //     短路次序守恒）+ 空/同纹理 8（2^3；`||` 的三种「至少一个为空」组合 + same_tex 单独一格，两者同时
 //     为 true 的格保留以断言 ⑤ 先于 ⑥）+ 方向 16（= 8 格 3-bool 纯层覆盖 × 2 个调用点）。每格比
@@ -76,7 +76,7 @@
 //     让账本对上壳侧两个 inst.zc_reason_* 写入点。输出方向的 in_om_set=true 那一格按纯层语义期望
 //     om_bound，登记为**防御性输入**、不得当活证据；「壳对输出恒传 false」是 E0 / 代码审核（账本第
 //     ⑩ 条钉那一行实参），夹具不断言。
-//   --selfcheck 变异自证：A-1 两条 + A-3 四条 + A-4 五条 + A-5 六条 + A-6 十条（共 27 条）内存变异副本
+//   --selfcheck 变异自证：A-1 两条 + A-3 四条 + A-4 五条 + A-5 九条 + A-6 十条（共 30 条）内存变异副本
 //     必须被各自的矩阵抓红（A-3-M3/M4、A-4-M3/M4/M5 直接改 NgxBackend.cpp 的剥注释文本、
 //     走账本判据），且红行带
 //     field / expected / actual / input 四要素（不放宽成「只要红了就算」）。
@@ -741,7 +741,7 @@ const std::vector<FuncEntry> kFuncList = {
     // A-5：例数 = 22（计划 §C-3.5 的 strength-2 覆盖表，钉死不重贪心）+ 6（定向）。
     //   ★ 22 行到不了 CrossReuse / CrossReuseSkipResources 两个出口（见 check_reuse_domain_pin 的
     //   320 格穷举），定向 6 例不是凑数而是那两个出口的唯一证人。
-    {"instance_reuse", "ensure_instance @ f880665:4713-4751（四条复用判据；动作全部留在壳）", 28,
+    {"instance_reuse", "ensure_instance @ f880665:4713-4751（四条复用判据；动作全部留在壳）", 30,
      "F1 / E-1"},
     // A-6：40 例 = 闸门 16 + 空/同纹理 8（都归 zc_gate_early）+ 方向 8 × 2 个调用点（归 zc_decide_dir）。
     //   ★ 方向段的第二组 8 例是同一 3-bool 域的重放（调用点接线），**不增加纯层决策覆盖** ——
@@ -1376,6 +1376,8 @@ const char *reuse_action_text(ngx_decide::ReuseAction a)
         return "SameKey";
     case ngx_decide::ReuseAction::CrossReuse:
         return "CrossReuse";
+    case ngx_decide::ReuseAction::CrossReuseKeepFailLatch:
+        return "CrossReuseKeepFailLatch";
     case ngx_decide::ReuseAction::CrossReuseSkipResources:
         return "CrossReuseSkipResources";
     case ngx_decide::ReuseAction::Rebuild:
@@ -1384,10 +1386,11 @@ const char *reuse_action_text(ngx_decide::ReuseAction a)
     return "??";
 }
 
-// oracle：**逐行转录**自改动前的壳侧控制流（不是把纯层函数抄一遍）。逐条对上原位：
+// oracle：**逐行转录**自壳侧控制流（M-1 起加入 feature_create_failed 锁存保持；不引用 ngx_decide 的枚举）：
 //   :4713  if (g_inst.key_valid && g_inst.key == key) ⇒ SameKey（同 key，不经过任何门控）
-//   :4733  if (cross_key_reuse() && g_inst.key_valid && 六项全等) —— 任一项不成立 ⇒ 落到 :4780 的 destroy+create
-//   :4751  if (!feature_ok || !pool_ok) ⇒ 放弃复用（但仍走同一个 destroy+create）
+//   :4733  if (!(cross_key_reuse() && g_inst.key_valid && 六项全等)) ⇒ Rebuild
+//          if (!pool_ok) ⇒ CrossReuseSkipResources
+//          if (!feature_ok) ⇒ feature_create_failed ? CrossReuseKeepFailLatch : CrossReuseSkipResources
 //   :4766  否则真正复用
 // 阈值/字段一律写字面量语义（不引用 ngx_decide 的枚举），避免「两边界一起改还是绿」。
 const char *oracle_reuse_action(const ngx_decide::ReuseFacts &f)
@@ -1396,8 +1399,10 @@ const char *oracle_reuse_action(const ngx_decide::ReuseFacts &f)
         return "SameKey";
     if (!(f.cross_key_enabled && f.key_valid && f.geom_equal))
         return "Rebuild";
-    if (!f.feature_ok || !f.pool_ok)
+    if (!f.pool_ok)
         return "CrossReuseSkipResources";
+    if (!f.feature_ok)
+        return f.feature_create_failed ? "CrossReuseKeepFailLatch" : "CrossReuseSkipResources";
     return "CrossReuse";
 }
 
@@ -1405,9 +1410,6 @@ const char *oracle_reuse_action(const ngx_decide::ReuseFacts &f)
 //   geom_class：0 = 六项全等 / 1 = 只 rw 不等 / 2 = 只 output_fmt 不等 / 3 = 四项全不等
 //   pool      ：0 = 5 张全有 / 1 = 缺 color / 2 = 缺 output / 3 = 缺 2 张 / 4 = 全缺
 // ★ 这两个整数**只存在于壳侧**：纯层只看到「六项全等」与「池可用」两个 bool。
-//   ⇒ 下表的 4×5 粒度在进纯层前就坍缩成 2 个 bool（见 geom_equal_of / pool_ok_of），
-//     22 行落到纯层只有 18 个不同的 bool 元组。覆盖表的 pair 覆盖是在**壳侧事实域**（320 格）上算的，
-//     这一点必须如实说，不能写成「28 个不同的纯层决策」（计划 §C-3.7 的第 2、3 条形态）。
 struct ReuseRow
 {
     bool cross_key_enabled;
@@ -1416,6 +1418,7 @@ struct ReuseRow
     int geom_class;
     bool feature_ok;
     int pool;
+    bool feature_create_failed;
     const char *note;
 };
 
@@ -1429,58 +1432,56 @@ bool pool_ok_of(int pool)
     return pool == 0;
 }
 
-// 计划 §C-3.5 :627-650 的 22 行覆盖表，逐行照抄（顺序不变；行号即表里的行号）。
+// 计划 §C-3.5 :627-650 的 22 行覆盖表（全为 feature_create_failed=false），顺序不变。
 const ReuseRow kReuseRows[] = {
-    {true, true, true, 2, true, 2, "1"},
-    {false, false, false, 3, true, 0, "2"},
-    {true, false, true, 1, false, 4, "3"},
-    {false, true, false, 0, false, 3, "4"},
-    {false, true, false, 1, true, 1, "5"},
-    {true, false, false, 2, false, 1, "6"},
-    {true, false, true, 0, true, 3, "7"},
-    {true, true, true, 3, false, 0, "8"},
-    {false, true, false, 2, true, 4, "9"},
-    {false, false, false, 0, false, 2, "10"},
-    {false, true, true, 0, false, 1, "11"},
-    {true, false, false, 1, true, 0, "12"},
-    {false, true, false, 3, false, 3, "13"},
-    {false, true, false, 1, true, 3, "14"},
-    {false, true, true, 3, false, 1, "15"},
-    {true, true, true, 2, false, 3, "16"},
-    {true, false, true, 1, false, 2, "17"},
-    {true, true, false, 3, true, 4, "18"},
-    {false, false, true, 0, false, 0, "19"},
-    {true, false, true, 2, true, 0, "20"},
-    {false, false, true, 0, false, 4, "21"},
-    {true, true, true, 3, false, 2, "22"},
+    {true, true, true, 2, true, 2, false, "1"},
+    {false, false, false, 3, true, 0, false, "2"},
+    {true, false, true, 1, false, 4, false, "3"},
+    {false, true, false, 0, false, 3, false, "4"},
+    {false, true, false, 1, true, 1, false, "5"},
+    {true, false, false, 2, false, 1, false, "6"},
+    {true, false, true, 0, true, 3, false, "7"},
+    {true, true, true, 3, false, 0, false, "8"},
+    {false, true, false, 2, true, 4, false, "9"},
+    {false, false, false, 0, false, 2, false, "10"},
+    {false, true, true, 0, false, 1, false, "11"},
+    {true, false, false, 1, true, 0, false, "12"},
+    {false, true, false, 3, false, 3, false, "13"},
+    {false, true, false, 1, true, 3, false, "14"},
+    {false, true, true, 3, false, 1, false, "15"},
+    {true, true, true, 2, false, 3, false, "16"},
+    {true, false, true, 1, false, 2, false, "17"},
+    {true, true, false, 3, true, 4, false, "18"},
+    {false, false, true, 0, false, 0, false, "19"},
+    {true, false, true, 2, true, 0, false, "20"},
+    {false, false, true, 0, false, 4, false, "21"},
+    {true, true, true, 3, false, 2, false, "22"},
 };
 constexpr size_t kReuseRowCount = sizeof(kReuseRows) / sizeof(kReuseRows[0]);
 
-// 定向 6 例：从 CrossReuse 的**唯一**可行元组出发，逐位翻转一个 bool。
-//   为什么必须有（不是凑数）：22 行覆盖表只走到 SameKey（6 行）与 Rebuild（16 行）——
-//   CrossReuse 需要 ck=1 ∧ kv=1 ∧ ke=0 ∧ 六项全等 ∧ feature 非空 ∧ 池全有，
-//   而 22 行里没有任何一行同时满足；CrossReuseSkipResources 同理（唯一 ck=1/kv=1/ke=0 的第 18 行
-//   六项全不等 ⇒ 落在 Rebuild）。这两个出口由 check_reuse_domain_pin 机械证明可达且必要。
-//   第 6 位（key_equal=true）翻转后 ⇒ SameKey —— 那个出口在 22 行里已有 6 行覆盖，重复无信息量，故不列入。
+// 定向 8 例：覆盖 CrossReuse / CrossReuseKeepFailLatch / CrossReuseSkipResources 及关键翻转边界。
 const ReuseRow kReuseDirected[] = {
-    {true, true, false, 0, true, 0, "D1 happy path ⇒ CrossReuse（全 320 格里唯一的 CrossReuse 元组）"},
-    {true, true, false, 0, false, 0, "D2 翻 feature：feature 缺失 ⇒ SkipResources"},
-    {true, true, false, 0, true, 1, "D3 翻 pool：池缺一张 ⇒ SkipResources"},
-    {true, true, false, 3, true, 0, "D4 翻 geom：六项不全等 ⇒ Rebuild"},
-    {false, true, false, 0, true, 0, "D5 翻门控：NgxCrossKeyReuse=0 ⇒ Rebuild"},
-    {true, false, false, 0, true, 0, "D6 翻 key_valid：实例没建过 ⇒ Rebuild"},
+    {true, true, false, 0, true, 0, false, "D1 happy path ⇒ CrossReuse"},
+    {true, true, false, 0, false, 0, false, "D2 翻 feature：feature 缺失且未锁存 ⇒ SkipResources"},
+    {true, true, false, 0, true, 1, false, "D3 翻 pool：池缺一张 ⇒ SkipResources"},
+    {true, true, false, 3, true, 0, false, "D4 翻 geom：六项不全等 ⇒ Rebuild"},
+    {false, true, false, 0, true, 0, false, "D5 翻门控：NgxCrossKeyReuse=0 ⇒ Rebuild"},
+    {true, false, false, 0, true, 0, false, "D6 翻 key_valid：实例没建过 ⇒ Rebuild"},
+    {true, true, false, 0, false, 0, true, "D7 池完整 + feature 失败锁存 ⇒ CrossReuseKeepFailLatch（全 640 格唯一元组）"},
+    {true, true, false, 0, false, 1, true, "D8 池缺一张 + feature 失败锁存 ⇒ CrossReuseSkipResources（缺池仍须重建）"},
 };
 constexpr size_t kReuseDirectedCount = sizeof(kReuseDirected) / sizeof(kReuseDirected[0]);
 
 ngx_decide::ReuseFacts reuse_facts_of(const ReuseRow &r)
 {
     return ngx_decide::ReuseFacts {
-        .cross_key_enabled = r.cross_key_enabled,
-        .key_valid         = r.key_valid,
-        .key_equal         = r.key_equal,
-        .geom_equal        = geom_equal_of(r.geom_class),
-        .feature_ok        = r.feature_ok,
-        .pool_ok           = pool_ok_of(r.pool),
+        .cross_key_enabled     = r.cross_key_enabled,
+        .key_valid             = r.key_valid,
+        .key_equal             = r.key_equal,
+        .geom_equal            = geom_equal_of(r.geom_class),
+        .feature_ok            = r.feature_ok,
+        .pool_ok               = pool_ok_of(r.pool),
+        .feature_create_failed = r.feature_create_failed,
     };
 }
 
@@ -1500,14 +1501,13 @@ int compare_reuse_matrix(ReuseFn fn, bool dump, std::vector<std::string> &fails)
             const char *expect = oracle_reuse_action(facts);
             const ngx_decide::ReuseAction got = fn(facts);
             const char *got_text = reuse_action_text(got);
-            // 必做：--dump-matrix 必须打印**六个原始字段**（不是压成 bool 之后的值），
-            //   否则「22 行覆盖表」的 4 档尺寸/5 档 pool 在输出里根本看不出来。
             if (dump)
                 std::printf("    [A-5 %s %-2s] cross_key_enabled=%s key_valid=%s key_equal=%s geom_class=%d "
-                            "feature=%s pool=%d => %s（期望 %s）\n",
+                            "feature=%s pool=%d feature_create_failed=%s => %s（期望 %s）\n",
                             group_names[g], row.note, bool_text(row.cross_key_enabled),
                             bool_text(row.key_valid), bool_text(row.key_equal), row.geom_class,
-                            bool_text(row.feature_ok), row.pool, got_text, expect);
+                            bool_text(row.feature_ok), row.pool, bool_text(row.feature_create_failed),
+                            got_text, expect);
             if (std::strcmp(got_text, expect) != 0)
                 fails.push_back(std::string("cand=A-5 field=action expected=") + expect + " actual=" +
                                 got_text + " input={cross_key_enabled=" +
@@ -1515,6 +1515,7 @@ int compare_reuse_matrix(ReuseFn fn, bool dump, std::vector<std::string> &fails)
                                 bool_text(row.key_valid) + ", key_equal=" + bool_text(row.key_equal) +
                                 ", geom_class=" + std::to_string(row.geom_class) + ", feature=" +
                                 bool_text(row.feature_ok) + ", pool=" + std::to_string(row.pool) +
+                                ", feature_create_failed=" + bool_text(row.feature_create_failed) +
                                 ", geom_equal=" + bool_text(facts.geom_equal) + ", pool_ok=" +
                                 bool_text(facts.pool_ok) + ", row=" + row.note + "}");
         }
@@ -1522,12 +1523,11 @@ int compare_reuse_matrix(ReuseFn fn, bool dump, std::vector<std::string> &fails)
     return cases;
 }
 
-// 覆盖自检 + 域唯一性 pin（都机械枚举，不写死 0）：
-//   ① 15 个字段对 × 各自值域 = 116 个 pair，22 行必须全覆盖（未覆盖 ⇒ 红，并打印差哪几个）；
-//   ② 320 格壳侧事实域穷举：CrossReuse 必须**恰好 1 格**、22 行自身必须**一格都到不了** CrossReuse /
-//      CrossReuseSkipResources（这正是定向 6 例存在的理由，把「定向例不是摆设」变成判据）；
-//   ③ 28 例在纯层坍缩成多少个不同的 6-bool 元组 —— 打印出来，防止把「28 例」说成「28 个不同决策」。
-// ②③ 不计入 cases：计划 §C-3.5 :669-674 把 A-5 的 cases 钉死为 28（22 + 6），穷举只作覆盖自检。
+// 覆盖自检 + 域唯一性 pin：
+//   ① 保持原 6 维（320 格、C(6,2)=15 个字段对 = 116 个 pair），22 行必须全覆盖；
+//   ② 7 维 640 格穷举（纳入 feature_create_failed）：校验五出口分布精确值（SameKey=160, CrossReuse=2,
+//      CrossReuseKeepFailLatch=1, CrossReuseSkipResources=17, Rebuild=460）且 22 行自身到不了中间三出口；
+//   ③ 30 例在纯层坍缩成多少个不同的 7-bool 元组（< 30）。
 bool check_reuse_domain_pin(Ctx &c)
 {
     const int geom_dom = 4;
@@ -1537,8 +1537,8 @@ bool check_reuse_domain_pin(Ctx &c)
     for (const int d : dom)
         cells *= d;
     if (cells != 320)
-        c.bad("A-5-pin", "壳侧事实域按 2×2×2×4×2×5 应为 320 格，实测 " + std::to_string(cells));
-    // ① pair 覆盖
+        c.bad("A-5-pin", "壳侧 6 维事实域按 2×2×2×4×2×5 应为 320 格，实测 " + std::to_string(cells));
+    // ① pair 覆盖（6 维）
     int pairs = 0;
     int uncovered = 0;
     std::string detail;
@@ -1585,85 +1585,96 @@ bool check_reuse_domain_pin(Ctx &c)
                              std::to_string(pairs));
     if (uncovered != 0)
         c.bad("A-5-pin", "22 行没覆盖全部 pair，未覆盖 " + std::to_string(uncovered) + " 个:" + detail);
-    // ② 320 格穷举：出口可达性与唯一性
-    int outcome_count[4] = {0, 0, 0, 0};
-    int row_outcome_count[4] = {0, 0, 0, 0};
+    // ② 640 格穷举（纳入第 7 维 fcf）：出口可达性与唯一性
+    int outcome_count[5] = {0, 0, 0, 0, 0};
+    int row_outcome_count[5] = {0, 0, 0, 0, 0};
     for (int ck = 0; ck < 2; ++ck)
         for (int kv = 0; kv < 2; ++kv)
             for (int ke = 0; ke < 2; ++ke)
                 for (int gc = 0; gc < geom_dom; ++gc)
                     for (int fe = 0; fe < 2; ++fe)
                         for (int po = 0; po < pool_dom; ++po)
-                        {
-                            const ngx_decide::ReuseFacts f = ngx_decide::ReuseFacts {
-                                .cross_key_enabled = ck != 0,
-                                .key_valid         = kv != 0,
-                                .key_equal         = ke != 0,
-                                .geom_equal        = geom_equal_of(gc),
-                                .feature_ok        = fe != 0,
-                                .pool_ok           = pool_ok_of(po),
-                            };
-                            const int idx = static_cast<int>(ngx_decide::instance_reuse(f));
-                            if (idx < 0 || idx >= 4)
+                            for (int fcf = 0; fcf < 2; ++fcf)
                             {
-                                c.bad("A-5-pin", "instance_reuse 返回了枚举域外的值 " + std::to_string(idx));
-                                return false;
-                            }
-                            ++outcome_count[idx];
-                            for (size_t i = 0; i < kReuseRowCount; ++i)
-                            {
-                                const int vals[6] = {kReuseRows[i].cross_key_enabled ? 1 : 0,
-                                                     kReuseRows[i].key_valid ? 1 : 0,
-                                                     kReuseRows[i].key_equal ? 1 : 0,
-                                                     kReuseRows[i].geom_class,
-                                                     kReuseRows[i].feature_ok ? 1 : 0,
-                                                     kReuseRows[i].pool};
-                                if (vals[0] == ck && vals[1] == kv && vals[2] == ke && vals[3] == gc &&
-                                    vals[4] == fe && vals[5] == po)
+                                const ngx_decide::ReuseFacts f = ngx_decide::ReuseFacts {
+                                    .cross_key_enabled     = ck != 0,
+                                    .key_valid             = kv != 0,
+                                    .key_equal             = ke != 0,
+                                    .geom_equal            = geom_equal_of(gc),
+                                    .feature_ok            = fe != 0,
+                                    .pool_ok               = pool_ok_of(po),
+                                    .feature_create_failed = fcf != 0,
+                                };
+                                const int idx = static_cast<int>(ngx_decide::instance_reuse(f));
+                                if (idx < 0 || idx >= 5)
                                 {
-                                    ++row_outcome_count[idx];
-                                    break;
+                                    c.bad("A-5-pin", "instance_reuse 返回了枚举域外的值 " + std::to_string(idx));
+                                    return false;
+                                }
+                                ++outcome_count[idx];
+                                for (size_t i = 0; i < kReuseRowCount; ++i)
+                                {
+                                    const int vals[7] = {kReuseRows[i].cross_key_enabled ? 1 : 0,
+                                                         kReuseRows[i].key_valid ? 1 : 0,
+                                                         kReuseRows[i].key_equal ? 1 : 0,
+                                                         kReuseRows[i].geom_class,
+                                                         kReuseRows[i].feature_ok ? 1 : 0,
+                                                         kReuseRows[i].pool,
+                                                         kReuseRows[i].feature_create_failed ? 1 : 0};
+                                    if (vals[0] == ck && vals[1] == kv && vals[2] == ke && vals[3] == gc &&
+                                        vals[4] == fe && vals[5] == po && vals[6] == fcf)
+                                    {
+                                        ++row_outcome_count[idx];
+                                        break;
+                                    }
                                 }
                             }
-                        }
     const int same_key = static_cast<int>(ngx_decide::ReuseAction::SameKey);
     const int cross = static_cast<int>(ngx_decide::ReuseAction::CrossReuse);
+    const int keep_latch = static_cast<int>(ngx_decide::ReuseAction::CrossReuseKeepFailLatch);
     const int skip = static_cast<int>(ngx_decide::ReuseAction::CrossReuseSkipResources);
     const int rebuild = static_cast<int>(ngx_decide::ReuseAction::Rebuild);
-    std::printf("  A-5-pin ② 320 格穷举出口分布：SameKey=%d CrossReuse=%d CrossReuseSkipResources=%d "
-                "Rebuild=%d（合计 %d）\n",
-                outcome_count[same_key], outcome_count[cross], outcome_count[skip], outcome_count[rebuild],
-                outcome_count[0] + outcome_count[1] + outcome_count[2] + outcome_count[3]);
-    std::printf("  A-5-pin ② 22 行覆盖表自身到达：SameKey=%d CrossReuse=%d CrossReuseSkipResources=%d "
-                "Rebuild=%d\n",
-                row_outcome_count[same_key], row_outcome_count[cross], row_outcome_count[skip],
-                row_outcome_count[rebuild]);
-    if (outcome_count[cross] != 1)
-        c.bad("A-5-pin", "全域 CrossReuse 应恰好 1 格（六项全等 + 门控开 + 已建 + key 变 + "
-                         "feature 与池都完整），实测 " + std::to_string(outcome_count[cross]) + " 格");
-    if (row_outcome_count[cross] != 0 || row_outcome_count[skip] != 0)
-        c.bad("A-5-pin", "22 行覆盖表本不该到达 CrossReuse / CrossReuseSkipResources（定向 6 例的存在理由），"
+    std::printf("  A-5-pin ② 640 格穷举出口分布：SameKey=%d CrossReuse=%d CrossReuseKeepFailLatch=%d "
+                "CrossReuseSkipResources=%d Rebuild=%d（合计 %d）\n",
+                outcome_count[same_key], outcome_count[cross], outcome_count[keep_latch],
+                outcome_count[skip], outcome_count[rebuild],
+                outcome_count[0] + outcome_count[1] + outcome_count[2] + outcome_count[3] +
+                    outcome_count[4]);
+    std::printf("  A-5-pin ② 22 行覆盖表自身到达：SameKey=%d CrossReuse=%d CrossReuseKeepFailLatch=%d "
+                "CrossReuseSkipResources=%d Rebuild=%d\n",
+                row_outcome_count[same_key], row_outcome_count[cross], row_outcome_count[keep_latch],
+                row_outcome_count[skip], row_outcome_count[rebuild]);
+    if (outcome_count[same_key] != 160 || outcome_count[cross] != 2 || outcome_count[keep_latch] != 1 ||
+        outcome_count[skip] != 17 || outcome_count[rebuild] != 460)
+        c.bad("A-5-pin", "640 格五出口分布不符期望（期望 160/2/1/17/460），实测 " +
+                             std::to_string(outcome_count[same_key]) + "/" +
+                             std::to_string(outcome_count[cross]) + "/" +
+                             std::to_string(outcome_count[keep_latch]) + "/" +
+                             std::to_string(outcome_count[skip]) + "/" +
+                             std::to_string(outcome_count[rebuild]));
+    if (row_outcome_count[cross] != 0 || row_outcome_count[keep_latch] != 0 || row_outcome_count[skip] != 0)
+        c.bad("A-5-pin", "22 行覆盖表本不该到达 CrossReuse / CrossReuseKeepFailLatch / CrossReuseSkipResources，"
                          "实测 CrossReuse=" + std::to_string(row_outcome_count[cross]) +
-                             " SkipResources=" + std::to_string(row_outcome_count[skip]) +
-                             "：覆盖表被改过，或被压成了重复行");
-    // ③ 28 例在纯层坍缩成多少个不同的 6-bool 元组
-    int distinct[64] = {0};
+                             " KeepFailLatch=" + std::to_string(row_outcome_count[keep_latch]) +
+                             " SkipResources=" + std::to_string(row_outcome_count[skip]));
+    // ③ 30 例在纯层坍缩成多少个不同的 7-bool 元组
+    int distinct[128] = {0};
     int distinct_count = 0;
     for (size_t i = 0; i < kReuseRowCount + kReuseDirectedCount; ++i)
     {
         const ReuseRow &r = (i < kReuseRowCount) ? kReuseRows[i] : kReuseDirected[i - kReuseRowCount];
         const int bits = (r.cross_key_enabled ? 1 : 0) | (r.key_valid ? 2 : 0) | (r.key_equal ? 4 : 0) |
                          (geom_equal_of(r.geom_class) ? 8 : 0) | (r.feature_ok ? 16 : 0) |
-                         (pool_ok_of(r.pool) ? 32 : 0);
+                         (pool_ok_of(r.pool) ? 32 : 0) | (r.feature_create_failed ? 64 : 0);
         if (distinct[bits] == 0)
             ++distinct_count;
         ++distinct[bits];
     }
-    std::printf("  A-5-pin ③ 28 例落到纯层只有 %d 个不同的 6-bool 元组（壳侧粒度 %zu 格；"
-                "差额是 geom 4 档 / pool 5 档在进纯层前坍缩所致，不得说成 28 个不同决策）\n",
+    std::printf("  A-5-pin ③ 30 例落到纯层只有 %d 个不同的 7-bool 元组（壳侧粒度 %zu 格；"
+                "差额是 geom 4 档 / pool 5 档在进纯层前坍缩所致，不得说成 30 个不同决策）\n",
                 distinct_count, kReuseRowCount + kReuseDirectedCount);
     if (distinct_count >= static_cast<int>(kReuseRowCount + kReuseDirectedCount))
-        c.bad("A-5-pin", "28 例在纯层坍缩后应少于 28 个元组（壳侧粒度必然坍缩），实测 " +
+        c.bad("A-5-pin", "30 例在纯层坍缩后应少于 30 个元组（壳侧粒度必然坍缩），实测 " +
                              std::to_string(distinct_count) + " 个：覆盖表被换成了纯层粒度构造");
     return true;
 }
@@ -2172,8 +2183,12 @@ ngx_decide::ReuseAction instance_reuse_mut_gate_first(const ngx_decide::ReuseFac
         return ngx_decide::ReuseAction::SameKey;
     if (!f.geom_equal)
         return ngx_decide::ReuseAction::Rebuild;
-    if (!f.feature_ok || !f.pool_ok)
+    if (!f.pool_ok)
         return ngx_decide::ReuseAction::CrossReuseSkipResources;
+    if (!f.feature_ok)
+        return f.feature_create_failed
+                   ? ngx_decide::ReuseAction::CrossReuseKeepFailLatch
+                   : ngx_decide::ReuseAction::CrossReuseSkipResources;
     return ngx_decide::ReuseAction::CrossReuse;
 }
 
@@ -2188,6 +2203,36 @@ ngx_decide::ReuseAction instance_reuse_mut_and_resources(const ngx_decide::Reuse
     if (!f.geom_equal)
         return ngx_decide::ReuseAction::Rebuild;
     if (!f.feature_ok && !f.pool_ok)
+        return ngx_decide::ReuseAction::CrossReuseSkipResources;
+    return ngx_decide::ReuseAction::CrossReuse;
+}
+
+// A-5-M7：删掉 feature_create_failed 锁存保持分支（退回旧行为：!feature_ok 一律 SkipResources）。
+ngx_decide::ReuseAction instance_reuse_mut_no_fail_latch(const ngx_decide::ReuseFacts &f)
+{
+    if (f.key_valid && f.key_equal)
+        return ngx_decide::ReuseAction::SameKey;
+    if (!f.cross_key_enabled || !f.key_valid)
+        return ngx_decide::ReuseAction::Rebuild;
+    if (!f.geom_equal)
+        return ngx_decide::ReuseAction::Rebuild;
+    if (!f.pool_ok || !f.feature_ok)
+        return ngx_decide::ReuseAction::CrossReuseSkipResources;
+    return ngx_decide::ReuseAction::CrossReuse;
+}
+
+// A-5-M8：把 !feature_ok && feature_create_failed 判在 !pool_ok 之前（缺池却保留锁存不重建）。
+ngx_decide::ReuseAction instance_reuse_mut_latch_before_pool(const ngx_decide::ReuseFacts &f)
+{
+    if (f.key_valid && f.key_equal)
+        return ngx_decide::ReuseAction::SameKey;
+    if (!f.cross_key_enabled || !f.key_valid)
+        return ngx_decide::ReuseAction::Rebuild;
+    if (!f.geom_equal)
+        return ngx_decide::ReuseAction::Rebuild;
+    if (!f.feature_ok && f.feature_create_failed)
+        return ngx_decide::ReuseAction::CrossReuseKeepFailLatch;
+    if (!f.pool_ok || !f.feature_ok)
         return ngx_decide::ReuseAction::CrossReuseSkipResources;
     return ngx_decide::ReuseAction::CrossReuse;
 }
@@ -2603,6 +2648,62 @@ bool run_decision_selftest(const std::string &dir)
         {
             ++failures;
             std::printf("  FAIL [A-5-M6] 只红这一条：实测 %zu 条\n", fails.size());
+        }
+    }
+
+    // A-5-M7：删掉 feature_create_failed 锁存保持分支（退回旧行为）。第一条红行是定向 D7。
+    {
+        std::vector<std::string> fails;
+        const int cases = compare_reuse_matrix(instance_reuse_mut_no_fail_latch, false, fails);
+        std::printf("  [A-5-M7] cases=%d 失败=%zu\n", cases, fails.size());
+        expect_red(fails, "field=action", "expected=CrossReuseKeepFailLatch actual=CrossReuseSkipResources",
+                   "feature_create_failed=true",
+                   "A-5-M7 删掉 feature_create_failed 锁存保持分支");
+    }
+
+    // A-5-M8：把 !feature_ok && feature_create_failed 判在 !pool_ok 之前。第一条红行是定向 D8。
+    {
+        std::vector<std::string> fails;
+        const int cases = compare_reuse_matrix(instance_reuse_mut_latch_before_pool, false, fails);
+        std::printf("  [A-5-M8] cases=%d 失败=%zu\n", cases, fails.size());
+        expect_red(fails, "field=action", "expected=CrossReuseSkipResources actual=CrossReuseKeepFailLatch",
+                   "pool=1, feature_create_failed=true",
+                   "A-5-M8 把 feature_create_failed 判在 !pool_ok 之前");
+    }
+
+    // A-5-M9（账本变异）：把 CrossReuseKeepFailLatch 的 return true; 改成 break;（锁存分支意外落入重建）。
+    {
+        std::vector<std::string> fails;
+        std::string err;
+        const bool only_one = run_ledger_mutation(
+            dir,
+            "    case ngx_decide::ReuseAction::CrossReuseKeepFailLatch:\n"
+            "        \n"
+            "        \n"
+            "        \n"
+            "        g_inst.key   = key;\n"
+            "        g_inst.first = true;\n"
+            "        g_prev_key   = key;\n"
+            "        return true;",
+            "    case ngx_decide::ReuseAction::CrossReuseKeepFailLatch:\n"
+            "        \n"
+            "        \n"
+            "        \n"
+            "        g_inst.key   = key;\n"
+            "        g_inst.first = true;\n"
+            "        g_prev_key   = key;\n"
+            "        break;",
+            fails, err);
+        if (!err.empty())
+            std::printf("  [A-5-M9] 变异载入失败：%s\n", err.c_str());
+        std::printf("  [A-5-M9] 账本失败=%zu（期望恰好 1 条）\n", fails.size());
+        expect_red(fails, "cand=A-5", "expected=1 actual=0",
+                   "case ngx_decide::ReuseAction::SameKey:",
+                   "A-5-M9 CrossReuseKeepFailLatch 的 return true 改成 break");
+        if (!only_one && !fails.empty())
+        {
+            ++failures;
+            std::printf("  FAIL [A-5-M9] 只红这一条：实测 %zu 条\n", fails.size());
         }
     }
 
@@ -3127,7 +3228,7 @@ const std::vector<SideEffectEntry> kSideEffects = {
      "const bool feature_ok = (g_inst.feature != nullptr);\n    const bool pool_ok    = (g_inst.color && "
      "g_inst.depth && g_inst.motion &&\n                             g_inst.reactive && g_inst.output);",
      1, "E-2"},
-    {"A-5", "ensure_instance @ 8835316:4785-4793（六个 fact 采集：字段来源 + cross_key_reuse 求值 + 与 switch 相邻；整块钉住）",
+    {"A-5", "ensure_instance @ 8835316:4785-4793（七个 fact 采集：字段来源 + cross_key_reuse 求值 + 与 switch 相邻；整块钉住）",
      "    const ngx_decide::ReuseFacts reuse_facts = {\n"
      "        .cross_key_enabled = cross_key_reuse(),\n"
      "        .key_valid         = g_inst.key_valid,\n"
@@ -3135,6 +3236,7 @@ const std::vector<SideEffectEntry> kSideEffects = {
      "        .geom_equal        = geom_equal,\n"
      "        .feature_ok        = feature_ok,\n"
      "        .pool_ok           = pool_ok,\n"
+     "        .feature_create_failed = g_inst.feature_create_failed,\n"
      "    };\n"
      "    switch (ngx_decide::instance_reuse(reuse_facts))",
      1, "E-3"},
@@ -3171,6 +3273,15 @@ const std::vector<SideEffectEntry> kSideEffects = {
      "        \n"
      "        g_inst.first          = true;\n"
      "        g_prev_key            = key;\n"
+     "        return true;\n"
+     "\n"
+     "    case ngx_decide::ReuseAction::CrossReuseKeepFailLatch:\n"
+     "        \n"
+     "        \n"
+     "        \n"
+     "        g_inst.key   = key;\n"
+     "        g_inst.first = true;\n"
+     "        g_prev_key   = key;\n"
      "        return true;\n"
      "\n"
      "    case ngx_decide::ReuseAction::Rebuild:\n"
@@ -4147,17 +4258,17 @@ void print_usage(const char *argv0)
     const char *self = (argv0 != nullptr && argv0[0] != '\0') ? argv0 : "NgxDecisionsTest";
     std::printf("用法：\n");
     std::printf("  %s <源码目录>                L2 洁净扫描 + L2-6 清单 + A-1 7 格 + A-3 8 格 + "
-                "A-4 120 格 + A-5 28 格 + A-6 40 格矩阵\n",
+                "A-4 120 格 + A-5 30 格 + A-6 40 格矩阵\n",
                 self);
     std::printf("  %s <源码目录> --all          同上 + L1 副作用账本\n", self);
     std::printf("  %s <源码目录> --ledger       L2 + L1 账本（扫 NgxBackend.cpp；A-1 2 条 + A-3 3 条 + "
                 "A-4 12 条 + A-5 11 条 + A-6 21 条 = 49 条）\n",
                 self);
     std::printf("  %s <源码目录> --ledger-selftest  账本自证：9 条内存/落盘变异\n", self);
-    std::printf("  %s <源码目录> --dump-matrix  打印 A-1 7 格 + A-3 8 格 + A-4 120 格 + A-5 28 格 + "
+    std::printf("  %s <源码目录> --dump-matrix  打印 A-1 7 格 + A-3 8 格 + A-4 120 格 + A-5 30 格 + "
                 "A-6 40 格实测值\n",
                 self);
-    std::printf("  %s --selfcheck <源码目录>    变异自证：27 条（A-1 2 + A-3 4 + A-4 5 + A-5 6 + A-6 10）"
+    std::printf("  %s --selfcheck <源码目录>    变异自证：30 条（A-1 2 + A-3 4 + A-4 5 + A-5 9 + A-6 10）"
                 "必须被各自矩阵/账本抓红\n",
                 self);
     std::printf("  %s --help                   打印本说明\n", self);

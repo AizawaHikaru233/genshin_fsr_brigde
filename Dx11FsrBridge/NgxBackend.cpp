@@ -4817,6 +4817,7 @@ static bool ensure_instance(std::uint64_t key, ID3D11Device *dev,
         .geom_equal        = geom_equal,
         .feature_ok        = feature_ok,
         .pool_ok           = pool_ok,
+        .feature_create_failed = g_inst.feature_create_failed,
     };
     switch (ngx_decide::instance_reuse(reuse_facts))
     {
@@ -4849,6 +4850,15 @@ static bool ensure_instance(std::uint64_t key, ID3D11Device *dev,
         //   成本可忽略：只多一次 Reset 标志，不重建 feature。
         g_inst.first          = true;
         g_prev_key            = key;
+        return true;
+
+    case ngx_decide::ReuseAction::CrossReuseKeepFailLatch:
+        // 2026-12-06（M-1）：同尺寸跨 key 切换时若仅处于 CreateFeature 失败锁存态且池完整，
+        // 保留现有资源池与 feature_create_failed / feature_fail_* 退避锁存，只承接新 key 并重置 first，
+        // 交由同帧下游 dispatch_step_feature 正常执行 should_retry_create 门控；不销毁重建、不绕过 2s 退避。
+        g_inst.key   = key;
+        g_inst.first = true;
+        g_prev_key   = key;
         return true;
 
     case ngx_decide::ReuseAction::Rebuild:
