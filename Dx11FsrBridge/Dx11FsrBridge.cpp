@@ -50,6 +50,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>   // std::tolower（device 调用方判定）
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -3899,6 +3900,57 @@ std::string module_path_from_address(void *address)
     char path[MAX_PATH] {};
     const DWORD length = GetModuleFileNameA(module, path, static_cast<DWORD>(std::size(path)));
     return length != 0 ? std::string(path, length) : "unknown";
+}
+
+// 2026-12-06：device 创建钩子的作用域 —— 只处理「游戏自己创建」的 device。
+//
+// 背景：本组件的 vtable 包装依赖全局宿主状态（host / FSR2 实例 / CB0 追踪 / PS 影子表）。
+//   对**不是游戏创建**的 device 也整表克隆，等于把这套状态机挂到别人的调用链上 ——
+//   而那条链的生命周期与调用约定都不归我们管。实测多出来的调用方是 NVIDIA 的
+//   NvCamera64.dll / NvPresent64.dll（后者是驱动级帧生成的呈现模块）。
+//
+// 判据：黑名单而非白名单 —— 某些启动路径下游戏 device 由中间 DLL 代转创建，白名单会漏接，
+//   代价是整桥失效；黑名单漏判的代价只是回到修复前行为（照旧接管）。
+// ★ 前置主模块守卫：调用方就是本进程主模块时无条件放行，避免黑名单误伤游戏自己的 device。
+static bool caller_is_driver_or_overlay_module(void *caller_address)
+{
+    if (caller_address == nullptr)
+        return false;
+
+    // ① 主模块正向守卫：宁可多接管，不可误跳过。
+    HMODULE caller_module = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           static_cast<LPCWSTR>(caller_address), &caller_module) &&
+        caller_module != nullptr && caller_module == GetModuleHandleW(nullptr))
+    {
+        return false;
+    }
+
+    // ② 其余按完整路径判定。module_path_from_address 取不到时返回 "unknown"，
+    //   它既不含 \DriverStore\ 也不等于任何基名 ⇒ 自然走「不跳过」分支。
+    std::string path = module_path_from_address(caller_address);
+    if (path == "unknown")
+        return false;
+    std::transform(path.begin(), path.end(), path.begin(),
+                   [](char ch) { return static_cast<char>(std::tolower(static_cast<unsigned char>(ch))); });
+
+    // ③ 驱动存储目录下的一律视为外部（NvCamera64 / NvPresent64 / nvspcap64 …）。
+    if (path.find("\\driverstore\\") != std::string::npos)
+        return true;
+
+    // ④ 已知覆盖层/采集模块的基名。
+    const std::size_t slash = path.find_last_of("\\/");
+    const std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
+    static const char *const kOverlayModules[] = {
+        "nvpresent64.dll", "nvcamera64.dll", "nvspcap64.dll", "nvcontainer.exe",
+    };
+    for (const char *name : kOverlayModules)
+    {
+        if (base == name)
+            return true;
+    }
+    return false;
 }
 
 #if defined(DX11FSRBRIDGE_FG_DXGI_DIAGNOSTICS)
@@ -17505,6 +17557,14 @@ HRESULT WINAPI hooked_create_device_and_swapchain(
 
     if (SUCCEEDED(hr))
     {
+        // 2026-12-06：只跳过驱动/覆盖层自建的 device（本行是排查插帧冲突的主要证据，不门控）。
+        // ★ _ReturnAddress() 必须在钩子函数体内取：放进 helper 会拿到 helper 自己的返回地址。
+        void *const caller_address = _ReturnAddress();
+        const bool foreign_device = caller_is_driver_or_overlay_module(caller_address);
+        LOG_INFO(blog::cat::hook, std::string("device_create api=CreateDeviceAndSwapChain caller=") +
+            module_path_from_address(caller_address) + " action=" + (foreign_device ? "skip" : "hook"));
+        if (foreign_device)
+            return hr;
         install_device_hooks(device != nullptr ? *device : nullptr);
         install_factory_hooks_from_device(device != nullptr ? *device : nullptr);
         install_context_hooks(context != nullptr ? *context : nullptr);
@@ -17549,6 +17609,13 @@ HRESULT WINAPI hooked_create_device(
 
     if (SUCCEEDED(hr))
     {
+        // 2026-12-06：只跳过驱动/覆盖层自建的 device（同上，不门控）。
+        void *const caller_address = _ReturnAddress();
+        const bool foreign_device = caller_is_driver_or_overlay_module(caller_address);
+        LOG_INFO(blog::cat::hook, std::string("device_create api=CreateDevice caller=") +
+            module_path_from_address(caller_address) + " action=" + (foreign_device ? "skip" : "hook"));
+        if (foreign_device)
+            return hr;
         install_device_hooks(device != nullptr ? *device : nullptr);
         install_factory_hooks_from_device(device != nullptr ? *device : nullptr);
         install_context_hooks(context != nullptr ? *context : nullptr);
