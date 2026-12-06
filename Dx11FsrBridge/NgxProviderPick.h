@@ -48,7 +48,7 @@
 namespace ngx_provider_pick
 {
 
-// 用户态开关 `NgxProvider` 的三个取值（与 NgxBackend.cpp 的 kProvider* 同值）。
+// 用户态开关 `NgxProvider` 的三个取值（后端直接复用本枚举，单一来源）。
 enum class Mode : std::int32_t
 {
     Auto     = 0,   // 默认：先真 NGX（注册表），失败再找外部实现
@@ -56,7 +56,7 @@ enum class Mode : std::int32_t
     External = 2,   // 只走外部实现（OptiScaler 之类）
 };
 
-// `try_nvidia_registry()` 的四个结局（与 ProviderStage 同值）。
+// `try_nvidia_registry()` 的四个结局（后端直接复用本枚举，单一来源）。
 enum class RegistryStage : std::int32_t
 {
     Ok           = 0,

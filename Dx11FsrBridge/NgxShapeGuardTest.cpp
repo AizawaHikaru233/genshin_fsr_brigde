@@ -158,7 +158,7 @@ void collect_group1(const std::string &line, const std::regex &re, std::set<std:
         out.insert((*it)[1].str());
 }
 
-// 行号区间（含两端）：T-6 / T-9 需要限定作用域。
+// 行号区间（含两端）：T-6 需要限定作用域。
 struct Span
 {
     size_t begin = 0;
@@ -1993,142 +1993,102 @@ bool check_t8(const Sources &src, const MarkerCounts &declared, Ctx &c)
 }
 
 // ===========================================================================
-// 十三、T-9：kProvider* 与 ngx_provider_pick::Mode 的取值必须逐名相等
+// 十三、T-9：provider 枚举单一来源守卫（防 NgxBackend.cpp 回退本地枚举副本）
 //
-// 背景：两侧是**两个独立的枚举**（后端一个匿名枚举、provider 选择层一个 enum class Mode），
-//   中间只有一次 static_cast。任一侧改名 / 改值 / 插入新值都会静默错档：编译器不说话，
-//   现象是「NgxProvider 键设了却走了另一个来源」。
-// 判据：
-//   a. NgxBackend.cpp 剥注释后 ^\s*kProvider(Auto|Nvidia|External)\s*=\s*(\d+),? 恰好 3 行（基线 3）；
-//   b. NgxProviderPick.h 的 enum class Mode 体内 ^\s*(Auto|Nvidia|External)\s*=\s*(\d+),? 恰好 3 行
-//      （基线 3；限定在 Mode 体内，避免把 RegistryStage 的 Ok/NoRegistry 也算进来）；
-//   c. 两个方向都逐名相等：后端有而 Mode 没有的名字 / 值不同 ⇒ 红；反之亦然。
-// 自证负例：--selfcheck 的 N9（把 kProviderExternal 的值 2 改成 3）必须只让 T-9 变红。
+// 背景：NgxBackend.cpp 直接复用 NgxProviderPick.h 的 ngx_provider_pick::Mode 与
+//   ngx_provider_pick::RegistryStage，消除两侧同名枚举副本与静态强转。
+// 判据（三腿 fail-closed）：
+//   a. NgxBackend.cpp 剥注释后禁止再出现本地副本符号：
+//      \bkProvider(Auto|Nvidia|External)\b / \bNgxProviderMode\b / \bProviderStage\b /
+//      \bprovider_mode_name\b 全部必须 0 命中；
+//   b. NgxBackend.cpp 剥注释后正对照：必须直接引用 `ngx_provider_pick::Mode::` 与
+//      `ngx_provider_pick::RegistryStage::`（各 >= 1 次，防 using namespace 去前缀逃逸）；
+//   c. NgxProviderPick.h 剥注释后权威定义 `^enum class Mode\b` 与
+//      `^enum class RegistryStage\b` 各恰好命中 1 行。
+// 自证负例：N9（在 NgxBackend.cpp 注入唯一声明 `enum NgxProviderMode : int { kDummy = 0 };`）
+//   精确只打红 T-9；另有 run_selfcheck 第 9 节分腿测试 9a..9e 逐条验证。
 // ===========================================================================
-void parse_named_values(const std::vector<std::string> &lines, size_t begin, size_t end,
-                        const std::regex &re, std::vector<std::pair<std::string, long>> &out)
-{
-    for (size_t i = begin; i <= end && i < lines.size(); ++i)
-    {
-        std::smatch m;
-        if (std::regex_search(lines[i], m, re))
-            out.emplace_back(m[1].str(), std::strtol(m[2].str().c_str(), nullptr, 10));
-    }
-}
-
 bool check_t9(const Sources &src, Ctx &c)
 {
     const std::vector<std::string> &backend = src.stripped[F_BACKEND];
     const std::vector<std::string> &pick_h = src.stripped[F_PROVIDERPICK_H];
 
-    const std::regex re_backend("^\\s*kProvider(Auto|Nvidia|External)\\s*=\\s*(\\d+),?");
-    const std::regex re_mode("^\\s*(Auto|Nvidia|External)\\s*=\\s*(\\d+),?");
-    const std::regex re_enum_mode("^enum class Mode");
+    struct BannedPattern
+    {
+        const char *label;
+        std::regex re;
+        size_t hits = 0;
+    };
+    std::vector<BannedPattern> banned;
+    banned.push_back({"kProvider(Auto|Nvidia|External)", std::regex("\\bkProvider(Auto|Nvidia|External)\\b")});
+    banned.push_back({"NgxProviderMode", std::regex("\\bNgxProviderMode\\b")});
+    banned.push_back({"ProviderStage", std::regex("\\bProviderStage\\b")});
+    banned.push_back({"provider_mode_name", std::regex("\\bprovider_mode_name\\b")});
+
+    size_t direct_mode_refs = 0;
+    size_t direct_stage_refs = 0;
+    for (const std::string &line : backend)
+    {
+        for (BannedPattern &bp : banned)
+            for (std::sregex_iterator it(line.begin(), line.end(), bp.re), end; it != end; ++it)
+                ++bp.hits;
+        direct_mode_refs += occurrences(line, "ngx_provider_pick::Mode::");
+        direct_stage_refs += occurrences(line, "ngx_provider_pick::RegistryStage::");
+    }
+
+    const std::regex re_mode_def("^enum class Mode\\b");
+    const std::regex re_stage_def("^enum class RegistryStage\\b");
+    size_t mode_defs = 0;
+    size_t stage_defs = 0;
+    for (const std::string &line : pick_h)
+    {
+        const std::string t = trim_copy(line);
+        if (line_matches(t, re_mode_def))
+            ++mode_defs;
+        if (line_matches(t, re_stage_def))
+            ++stage_defs;
+    }
 
     bool ok = true;
-    std::vector<std::pair<std::string, long>> lhs;
-    parse_named_values(backend, 0, backend.empty() ? 0 : backend.size() - 1, re_backend, lhs);
-
-    size_t mode_begin = 0;
-    bool mode_found = false;
-    for (size_t i = 0; i < pick_h.size(); ++i)
+    size_t total_banned = 0;
+    for (const BannedPattern &bp : banned)
     {
-        if (line_matches(trim_copy(pick_h[i]), re_enum_mode))
+        total_banned += bp.hits;
+        if (bp.hits != 0)
         {
-            mode_begin = i;
-            mode_found = true;
-            break;
-        }
-    }
-    std::vector<std::pair<std::string, long>> rhs;
-    if (!mode_found)
-    {
-        c.bad("T-9", "NgxProviderPick.h 里找不到 enum class Mode 的定义行");
-        ok = false;
-    }
-    else
-    {
-        size_t end = 0;
-        bool closed = false;
-        for (size_t j = mode_begin + 1; j < pick_h.size(); ++j)
-        {
-            if (trim_copy(pick_h[j]) == "};")
-            {
-                end = j;
-                closed = true;
-                break;
-            }
-        }
-        if (!closed)
-        {
-            c.bad("T-9", "enum class Mode 没有找到结束的 };");
+            c.bad("T-9", std::string("后端出现禁用副本符号 ") + bp.label + "（实测 " +
+                             std::to_string(bp.hits) + " 处，期望 0）");
             ok = false;
         }
-        else
-        {
-            parse_named_values(pick_h, mode_begin + 1, end, re_mode, rhs);
-        }
+    }
+    if (direct_mode_refs < 1)
+    {
+        c.bad("T-9", "后端缺少 ngx_provider_pick::Mode:: 直接引用（期望 >= 1）");
+        ok = false;
+    }
+    if (direct_stage_refs < 1)
+    {
+        c.bad("T-9", "后端缺少 ngx_provider_pick::RegistryStage:: 直接引用（期望 >= 1）");
+        ok = false;
+    }
+    if (mode_defs != 1)
+    {
+        c.bad("T-9", "NgxProviderPick.h 中 enum class Mode 定义命中 " + std::to_string(mode_defs) + " 行（期望 1）");
+        ok = false;
+    }
+    if (stage_defs != 1)
+    {
+        c.bad("T-9", "NgxProviderPick.h 中 enum class RegistryStage 定义命中 " + std::to_string(stage_defs) +
+                         " 行（期望 1）");
+        ok = false;
     }
 
     {
-        std::string s = "[T-9] 后端:";
-        for (const auto &kv : lhs)
-            s += " " + kv.first + "=" + std::to_string(kv.second);
-        s += " | Mode:";
-        for (const auto &kv : rhs)
-            s += " " + kv.first + "=" + std::to_string(kv.second);
-        c.note(s);
-    }
-    if (lhs.size() != 3)
-    {
-        char buf[192];
-        std::snprintf(buf, sizeof(buf), "后端 kProvider* 命中 %zu 行（基线 3）", lhs.size());
-        c.bad("T-9", buf);
-        ok = false;
-    }
-    if (rhs.size() != 3)
-    {
-        char buf[192];
-        std::snprintf(buf, sizeof(buf), "Mode 枚举命中 %zu 行（基线 3）", rhs.size());
-        c.bad("T-9", buf);
-        ok = false;
-    }
-    for (const auto &kv : lhs)
-    {
-        bool matched = false;
-        for (const auto &other : rhs)
-        {
-            if (other.first != kv.first)
-                continue;
-            matched = true;
-            if (other.second != kv.second)
-            {
-                char buf[256];
-                std::snprintf(buf, sizeof(buf), "%s: 后端=%ld 但 Mode=%ld（两侧取值不同）", kv.first.c_str(),
-                              kv.second, other.second);
-                c.bad("T-9", buf);
-                ok = false;
-            }
-        }
-        if (!matched)
-        {
-            c.bad("T-9", "后端有 " + kv.first + "，Mode 里没有同名项");
-            ok = false;
-        }
-    }
-    for (const auto &kv : rhs)
-    {
-        bool matched = false;
-        for (const auto &other : lhs)
-        {
-            if (other.first == kv.first)
-                matched = true;
-        }
-        if (!matched)
-        {
-            c.bad("T-9", "Mode 有 " + kv.first + "，后端 kProvider* 里没有同名项");
-            ok = false;
-        }
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "[T-9] 禁用副本=%zu(期望0) | 直接引用 Mode=%zu Stage=%zu | 权威定义 Mode=%zu Stage=%zu",
+                      total_banned, direct_mode_refs, direct_stage_refs, mode_defs, stage_defs);
+        c.note(buf);
     }
     return ok;
 }
@@ -4555,7 +4515,7 @@ std::string mask_to_names(int mask)
 //   N6 再定义一份同名函数        -> T-5
 //   N7 结构体加一个字段          -> T-6 T-16  （T-6：六处字段集不等；T-16：新字段无来源 + 计数 11≠10）
 //   N8 调用点实参对调            -> T-7
-//   N9 枚举取值 +1               -> T-9
+//   N9 注入本地 NgxProviderMode 副本 -> T-9
 //   N10 main 里注释掉一个用例    -> T-10
 //   N11 失败返回改成 return 0    -> T-11
 //   N12 定义侧形参对调           -> T-7       （其余扫描类判据保持绿）
@@ -4744,8 +4704,16 @@ bool apply_mutation(int n, Sources &src, std::string &err)
                                "pq != resolve_create_quality(inst.rw, inst.rh, inst.dw, inst.dh, false)", nullptr,
                                "inst.rw, inst.rh, inst.dw, inst.dh", "inst.rw, inst.rh, inst.dh, inst.dw", err);
     case 9:
-        return replace_in_line(src.raw[F_BACKEND], "kProviderExternal = 2", nullptr, "kProviderExternal = 2",
-                               "kProviderExternal = 3", err);
+    {
+        size_t idx = 0;
+        if (!find_unique_line(src.raw[F_BACKEND],
+                              "ngx_provider_pick::Mode g_provider_mode = ngx_provider_pick::Mode::Auto;",
+                              nullptr, idx, err))
+            return false;
+        src.raw[F_BACKEND].insert(src.raw[F_BACKEND].begin() + static_cast<long>(idx),
+                                  "enum NgxProviderMode : int { kDummy = 0 };");
+        return true;
+    }
     case 10:
         return replace_in_line(src.raw[F_PARAMMAP_TEST], "test_reset();", nullptr, "test_reset();",
                                "//test_reset();", err);
@@ -5682,7 +5650,7 @@ const char *mutation_desc(int n)
     case 8:
         return "一处调用点的 dw / dh 实参对调";
     case 9:
-        return "kProviderExternal 的取值 2 改成 3";
+        return "后端注入本地 enum NgxProviderMode 副本";
     case 10:
         return "main 里注释掉一个用例调用";
     case 11:
@@ -6293,6 +6261,69 @@ bool run_selfcheck(const std::filesystem::path &dir)
                 }
             }
         }
+    }
+
+    // 第 9 节：T-9 分腿与 fail-closed 自证（9a..9e 逐一验证，避免单变异双禁令同生掩盖失效正则）。
+    std::printf("--- 9) T-9 分腿与 fail-closed 自证（kProvider* / ProviderStage / helper / 权威定义缺失）---\n");
+    {
+        auto run_t9_inject = [&](const char *tag, const char *line_to_insert) {
+            Sources syn = real;
+            size_t idx = 0;
+            std::string serr;
+            if (!find_unique_line(syn.raw[F_BACKEND],
+                                  "ngx_provider_pick::Mode g_provider_mode = ngx_provider_pick::Mode::Auto;",
+                                  nullptr, idx, serr))
+            {
+                std::printf("  FAIL %s 找 g_provider_mode 声明失败: %s\n", tag, serr.c_str());
+                ++failures;
+                return;
+            }
+            syn.raw[F_BACKEND].insert(syn.raw[F_BACKEND].begin() + static_cast<long>(idx), line_to_insert);
+            if (!restrip(syn, serr))
+            {
+                std::printf("  FAIL %s 剥注释失败: %s\n", tag, serr.c_str());
+                ++failures;
+                return;
+            }
+            Ctx q;
+            q.quiet = true;
+            const int got = mask_of(run_checks(syn, q));
+            if (got == (1 << 9))
+                std::printf("  PASS %s ⇒ 只红 T-9\n", tag);
+            else
+            {
+                std::printf("  FAIL %s 期望只红 T-9，实际 [%s]\n", tag, mask_to_names(got).c_str());
+                ++failures;
+            }
+        };
+        run_t9_inject("9a 注入 kProviderExternal", "constexpr int kProviderExternal = 2;");
+        run_t9_inject("9b 注入 ProviderStage", "enum class ProviderStage { ok };");
+        run_t9_inject("9c 注入 provider_mode_name", "const char *provider_mode_name(int);");
+
+        auto run_t9_remove_auth = [&](const char *tag, const char *from, const char *to) {
+            Sources syn = real;
+            std::string serr;
+            if (!replace_in_line(syn.raw[F_PROVIDERPICK_H], from, nullptr, from, to, serr) || !restrip(syn, serr))
+            {
+                std::printf("  FAIL %s 施加变异失败: %s\n", tag, serr.c_str());
+                ++failures;
+                return;
+            }
+            Ctx q;
+            q.quiet = true;
+            if (!check_t9(syn, q))
+                std::printf("  PASS %s ⇒ T-9 变红\n", tag);
+            else
+            {
+                std::printf("  FAIL %s ⇒ T-9 仍绿（fail-closed 失效）\n", tag);
+                ++failures;
+            }
+        };
+        run_t9_remove_auth("9d 删 NgxProviderPick.h enum class Mode", "enum class Mode : std::int32_t",
+                           "enum class ModeRemoved : std::int32_t");
+        run_t9_remove_auth("9e 删 NgxProviderPick.h enum class RegistryStage",
+                           "enum class RegistryStage : std::int32_t",
+                           "enum class RegistryStageRemoved : std::int32_t");
     }
 
     std::printf("=== selfcheck: %d failures ===\n", failures);

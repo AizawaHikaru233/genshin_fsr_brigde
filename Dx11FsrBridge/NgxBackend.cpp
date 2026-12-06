@@ -525,25 +525,8 @@ std::uint64_t       g_init_retry_after_us = 0;   // ★ 失败退避窗口（§3
 // ---- provider 来源（2026-11-10 增，B154：NgxProvider 键）----
 // 为什么单独一个状态位而不是直接看 ini：ensure_init 里要按它决定"试几条路"，
 // 而 ini 解析在 Dx11FsrBridge.cpp（另一个 TU）⇒ 只能由 set_provider_mode() 送进来。
-// ★ 三态值写死在这里（不靠 ini 字符串比较）：常量即契约，setter 与 ensure_init 共用。
-enum NgxProviderMode : int {
-    kProviderAuto     = 0,   // 默认：先 nvidia，失败再 external
-    kProviderNvidia   = 1,   // 只走真 NGX（注册表），失败即确定性失败（= v1 行为）
-    kProviderExternal = 2,   // 只走外部实现（OptiScaler 之类）
-};
-
-// 2026-12-04：三态值与纯决策层的 Mode 之间没有任何语言层绑定 —— 原本只靠两侧注释写「同值」。
-//   任一侧改值（或插入/重排一项）时编译期无提示，而 clamp_mode() 的 default 分支会把未识别的整数
-//   折回 Auto ⇒「只走外部实现」静默变成「先注册表后外部」，日志里 mode= 打出来的正是 Auto。
-//   写法照同族既有先例（本文件下方把 ngx_gate 常量与 SDK 枚举绑死的那几条编译期断言）。
-static_assert(kProviderAuto == static_cast<int>(ngx_provider_pick::Mode::Auto),
-              "provider mode drift: kProviderAuto");
-static_assert(kProviderNvidia == static_cast<int>(ngx_provider_pick::Mode::Nvidia),
-              "provider mode drift: kProviderNvidia");
-static_assert(kProviderExternal == static_cast<int>(ngx_provider_pick::Mode::External),
-              "provider mode drift: kProviderExternal");
-
-int g_provider_mode = kProviderAuto;
+// 2026-12-06（M-2b）：直接复用 ngx_provider_pick::Mode 作为唯一事实源，消除本地枚举副本。
+ngx_provider_pick::Mode g_provider_mode = ngx_provider_pick::Mode::Auto;
 
 // ---- 入口（10 个函数指针，§3.4.3 / §3.4.6）----
 PFN_NGX_Init_Ext                 g_init_ext   = nullptr;
@@ -1175,18 +1158,6 @@ std::string warn_to_string(unsigned int bits)
     return bits_to_string(bits, kNames, sizeof(kNames) / sizeof(kNames[0]), "");
 }
 
-// 2026-11-10（B154）：provider 模式的**窄串**名字（给 %hs 用）。
-// ★ 与上面的位名表分开：这里枚举的是"配置要什么"，不是告警。
-const char *provider_mode_name(int mode)
-{
-    switch (mode)
-    {
-    case kProviderNvidia:   return "nvidia";
-    case kProviderExternal: return "external";
-    default:                return "auto";
-    }
-}
-
 // ============================================================================
 // §3.10.1 的三个日志闸门（T-5）
 // ★ 三者的阈值**各不相同**，不要合并成一个函数 —— 合并会让"某条线的闸门调了、
@@ -1594,7 +1565,7 @@ static void log_config_snapshot()
 
     // 2026-11-10（B154）：provider 来源（NgxProvider）。与成功时的 "provider resolved=" 分开命名：
     //   这一行说"配置要什么"，那一行说"实际用了谁" —— 两行一起才能区分"配置没生效"与"来源没找到"。
-    log_ngx_error(L"ngx_core provider_mode=%hs", provider_mode_name(g_provider_mode));
+    log_ngx_error(L"ngx_core provider_mode=%hs", ngx_provider_pick::mode_name(g_provider_mode));
 
     // §3.13 末：非法值位图（只在非零时打；warn_to_string 返回窄串 ⇒ %hs）。
     if (g_config_warn != 0)
@@ -1699,24 +1670,22 @@ struct ProviderHit
     std::wstring path;                  // 诊断用（可为空）
 };
 
-// 注册表这条路的三个失败档位（v1 的三条 reason 原样对应）
-enum class ProviderStage { ok, no_registry, load_failed, missing_entry };
-
-const wchar_t *provider_stage_reason(ProviderStage stage)
+// 注册表这条路的三个失败档位宽串（直接复用 ngx_provider_pick::RegistryStage，单一来源）
+const wchar_t *provider_stage_reason(ngx_provider_pick::RegistryStage stage)
 {
     switch (stage)
     {
-    case ProviderStage::no_registry:   return L"no_registry";
-    case ProviderStage::load_failed:   return L"load_failed";
-    case ProviderStage::missing_entry: return L"missing_entry";
-    default:                           return L"unknown";
+    case ngx_provider_pick::RegistryStage::NoRegistry:   return L"no_registry";
+    case ngx_provider_pick::RegistryStage::LoadFailed:   return L"load_failed";
+    case ngx_provider_pick::RegistryStage::MissingEntry: return L"missing_entry";
+    default:                                             return L"unknown";
     }
 }
 
 // ---- 来源①：真 NGX（v1 的第 1-3 步原样搬进来）----
 // ⚠️ 无系统目录兜底：v0 的 %WINDIR%\System32\_nvngx.dll 是错的，真运行时在 DriverStore。
 // ★ 句柄不存：v1 不调 Shutdown1、也从不 FreeLibrary（模块与进程同寿，§6-13）。
-static ProviderStage try_nvidia_registry(ProviderHit *hit, unsigned *rc)
+static ngx_provider_pick::RegistryStage try_nvidia_registry(ProviderHit *hit, unsigned *rc)
 {
     *rc = 0;
 
@@ -1729,7 +1698,7 @@ static ProviderStage try_nvidia_registry(ProviderHit *hit, unsigned *rc)
     if (reg != ERROR_SUCCESS || full_path[0] == L'\0')
     {
         *rc = static_cast<unsigned>(reg);
-        return ProviderStage::no_registry;
+        return ngx_provider_pick::RegistryStage::NoRegistry;
     }
 
     const std::wstring nvngx_path = std::wstring(full_path) + L"\\_nvngx.dll";
@@ -1737,15 +1706,15 @@ static ProviderStage try_nvidia_registry(ProviderHit *hit, unsigned *rc)
     if (module == nullptr)
     {
         *rc = static_cast<unsigned>(GetLastError());
-        return ProviderStage::load_failed;
+        return ngx_provider_pick::RegistryStage::LoadFailed;
     }
 
     if (!bind_entries_from(module, nullptr))
-        return ProviderStage::missing_entry;
+        return ngx_provider_pick::RegistryStage::MissingEntry;
 
     hit->kind   = L"nvidia_registry";
     hit->path   = nvngx_path;
-    return ProviderStage::ok;
+    return ngx_provider_pick::RegistryStage::Ok;
 }
 
 // ---- 来源②-a：枚举已加载模块，找导出 NVSDK_NGX_D3D11_Init_Ext 的那个 ----
@@ -2434,7 +2403,7 @@ static PreludeResult ensure_init_prelude(unsigned long long &init_t0)
 static bool ensure_init_prepare(InitContext &ctx)
 {
     log_ngx_core(blog::Level::Info, L"ngx_core stage=enter fn=ensure_init_prepare mode=%hs",
-                 provider_mode_name(g_provider_mode));
+                 ngx_provider_pick::mode_name(g_provider_mode));
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     const std::uint64_t t0 = qpc_us();
 #endif
@@ -2470,20 +2439,12 @@ static bool ensure_init_prepare(InitContext &ctx)
     unsigned nvidia_rc = 0;
     std::wstring ext_detail;
 
-    if (g_provider_mode != kProviderExternal)
+    if (g_provider_mode != ngx_provider_pick::Mode::External)
     {
-        const ProviderStage stage = try_nvidia_registry(&ctx.hit, &nvidia_rc);
-        switch (stage)
-        {
-        case ProviderStage::ok:            probes.registry = ngx_provider_pick::RegistryStage::Ok; break;
-        case ProviderStage::no_registry:   probes.registry = ngx_provider_pick::RegistryStage::NoRegistry; break;
-        case ProviderStage::load_failed:   probes.registry = ngx_provider_pick::RegistryStage::LoadFailed; break;
-        case ProviderStage::missing_entry: probes.registry = ngx_provider_pick::RegistryStage::MissingEntry; break;
-        }
+        probes.registry = try_nvidia_registry(&ctx.hit, &nvidia_rc);
     }
 
-    const ngx_provider_pick::Mode pick_mode =
-        ngx_provider_pick::clamp_mode(static_cast<std::int32_t>(g_provider_mode));
+    const ngx_provider_pick::Mode pick_mode = g_provider_mode;
 
     // 第一轮：外部探测**还没跑**，所以它只可能回答「注册表命中 / 硬失败 / 继续找外部」。
     const ngx_provider_pick::PickOutcome first = ngx_provider_pick::pick(pick_mode, probes);
@@ -2493,10 +2454,7 @@ static bool ensure_init_prepare(InitContext &ctx)
     if (is_failure(first.decision) && !is_soft_failure(first.decision))
     {
         // 显式 nvidia：与 v1 逐条相同（三条 reason + rc 原样），不重试、不换来源。
-        return fail_init(provider_stage_reason(probes.registry == ngx_provider_pick::RegistryStage::Ok
-                                                   ? ProviderStage::ok
-                                                   : static_cast<ProviderStage>(static_cast<int>(probes.registry))),
-                         nvidia_rc);
+        return fail_init(provider_stage_reason(probes.registry), nvidia_rc);
     }
 
     if (first.record_registry_detail)
@@ -2504,7 +2462,7 @@ static bool ensure_init_prepare(InitContext &ctx)
         // 与重构前同一条格式：reason(0xRC)
         wchar_t buf[64] {};
         swprintf_s(buf, L"%s(0x%X)",
-                   provider_stage_reason(static_cast<ProviderStage>(static_cast<int>(probes.registry))), nvidia_rc);
+                   provider_stage_reason(probes.registry), nvidia_rc);
         fallback_detail = buf;
     }
 
@@ -2525,7 +2483,7 @@ static bool ensure_init_prepare(InitContext &ctx)
     // ★ registry= 必须区分「探过但没命中」与「压根没探」：Mode::External 不探注册表，
     //   此时 ProbeResults::registry 仍是默认值，照直打会读出"探过、结果是 no_registry"这个假事实
     //   （§五.6 日志口径自洽）。所以没探就写 "-"。
-    const char *const reg_field = (g_provider_mode != kProviderExternal)
+    const char *const reg_field = (g_provider_mode != ngx_provider_pick::Mode::External)
                                       ? ngx_provider_pick::stage_reason(probes.registry)
                                       : "-";
     log_ngx_core(blog::Level::Error, L"ngx_core provider pick mode=%hs registry=%hs external=%d decision=%hs",
@@ -5832,13 +5790,10 @@ void set_refuse_unsupported(bool on)
 // 差别只在回退目标：provider 回 auto，NgxHdr 回 0（强制 SDR）。
 void set_provider_mode(int mode)
 {
-    if (mode == kProviderNvidia || mode == kProviderExternal)
-    {
-        g_provider_mode = mode;
-        return;
-    }
-    g_provider_mode = kProviderAuto;
-    if (mode != kProviderAuto)
+    const auto raw = static_cast<std::int32_t>(mode);
+    const ngx_provider_pick::Mode clamped = ngx_provider_pick::clamp_mode(raw);
+    g_provider_mode = clamped;
+    if (raw != static_cast<std::int32_t>(clamped))
         g_config_warn |= kWarnProviderInvalid;
 }
 
