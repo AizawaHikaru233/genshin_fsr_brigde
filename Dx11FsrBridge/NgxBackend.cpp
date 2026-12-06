@@ -875,7 +875,9 @@ static void vlog_ngx(blog::Level lv, const wchar_t *fmt, va_list args)
 {
     wchar_t buf[1024] {};
     _vsnwprintf_s(buf, _countof(buf), _TRUNCATE, fmt, args);   // 截断而非溢出
-    char narrow[2048] {};
+    // 2026-12-06：buf 最多 1023 个宽字符，UTF-8 最坏 3 字节/码元 ⇒ 需 3070 字节；2048 会让
+    //   WideCharToMultiByte 返回 0，整条日志被下面的 n<=0 静默丢弃（长中文路径/消息可触发）。
+    char narrow[4096] {};
     const int n = WideCharToMultiByte(CP_UTF8, 0, buf, -1, narrow,
                                       static_cast<int>(sizeof(narrow)), nullptr, nullptr);
     if (n <= 0)
