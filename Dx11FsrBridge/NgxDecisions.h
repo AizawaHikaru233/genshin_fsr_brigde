@@ -52,6 +52,9 @@
 // 形态（按候选分批追加，**每批只追加、不改前一批的函数**，批与批之间可单独 revert，AGENTS.md §一.3）：
 //   ★ 本批破例：阶段 4 批次 1 是**契约变更**（NgxHdr 三态 → 两态），A-1 的两个函数签名与实现
 //     必须同批改 —— 否则壳侧会留下只被单测调用的死代码。破例范围仅限 A-1，其余候选仍只追加。
+//   ★ 本批破例（D-9）：修改 A-4 的 is_retry_eligible_rc 函数体 —— 把硬编码的 0xBAD00010u 换成常量
+//     kRetryEligibleRc（与厂商枚举的对应由 NgxBackend.cpp 的 static_assert 钉死）。破例范围仅限该
+//     函数体，其余批次仍只追加。
 //   当前已有 A-1（HDR 两态判定，2 个函数）、A-3（CreateFlags 输入位图，1 个函数 + 三个位常量）、
 //   A-4（CreateFeature 重试判据，2 个函数 + 一个阈值常量）、A-5（跨 key 复用判据，1 个函数 +
 //   一个 facts 聚合体 + 一个四值枚举）与 A-6（零拷贝判定树，2 个函数 + 一个 facts 聚合体 +
@@ -209,9 +212,16 @@ inline unsigned flags_input_bits(bool is_hdr, bool depth_inverted, bool mv_jitte
 //
 // 日志契约：两函数都不产出日志文本。key_fail 行的 retry_eligible=%d 由壳按 is_retry_eligible_rc
 //   的结果打印（与原 `rr == 常量` 同值）；key_retry 行的字段集合与顺序完全不变。
+// ★ 破例说明（D-9）：本文件上方形态节写「每批只追加、不改前一批的函数」。本次改的是 A-4 的
+//   is_retry_eligible_rc 函数体（硬编码数值 → 常量 kRetryEligibleRc），签名与语义不变。
+
+// 2026-12-06：把「可重试 rc」的数值提成常量，与厂商枚举的对应关系由壳侧 static_assert 钉死 ——
+//   此前 0xBAD00010 直接写在函数体里，与 NVSDK_NGX_Result_FAIL_UnsupportedParameter 的对应只存在于注释。
+inline constexpr std::uint32_t kRetryEligibleRc = 0xBAD00010u;
+
 inline bool is_retry_eligible_rc(unsigned rc)
 {
-    return rc == 0xBAD00010u;
+    return rc == kRetryEligibleRc;
 }
 
 // 最小重试间隔（毫秒）。原在 NgxBackend.cpp:249 的 static constexpr，A-4 搬入本层后**全仓库

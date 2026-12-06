@@ -141,6 +141,12 @@ static_assert(ngx_param_map::kFlagMvJittered == NVSDK_NGX_DLSS_Feature_Flags_MVJ
 static_assert(ngx_param_map::kFlagDepthInverted == NVSDK_NGX_DLSS_Feature_Flags_DepthInverted,
               "NgxParamMap::kFlagDepthInverted 与 NGX 头不一致");
 
+// 2026-12-06：纯层的可重试 rc 常量必须与厂商枚举一致 —— 此前这个对应关系只写在注释里，
+//   SDK 改值时编译不报错、行为静默改变。断言放壳侧而不是纯层：纯层禁止 include nvsdk_ngx*.h。
+static_assert(ngx_decide::kRetryEligibleRc ==
+                  static_cast<std::uint32_t>(NVSDK_NGX_Result_FAIL_UnsupportedParameter),
+              "kRetryEligibleRc 与 NVSDK_NGX_Result_FAIL_UnsupportedParameter 不一致");
+
 // ===========================================================================
 // 2026-12-02：NVSDK_NGX_Parameter::Set 的 8 个重载 —— 编译期绑定
 //

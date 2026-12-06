@@ -756,6 +756,8 @@ const std::vector<FuncEntry> kFuncList = {
 //   多个 TU 只有一份定义，⑦ 条同源）；而 L2-6 原来的判据假设「inline 只属于函数」⇒ 不登记就
 //   会把「加了一个常量」读成「漏登记一个函数」。登记表两头都钉：每条的声明文本必须恰好命中 1 次
 //   （inline / 类型 / 初值任何一处漂移都红），且 inline 总数仍须 == 函数清单 + 常量清单（不是 >=）。
+//   2026-12-06（D-9）：A-4 新增第二个 inline 常量 kRetryEligibleRc，同批登记 —— 不登记就会被读成
+//   「漏登记一个函数」（inline 总数对不上），六道门自己先红。
 struct InlineConstEntry
 {
     const char *name;
@@ -763,6 +765,7 @@ struct InlineConstEntry
 };
 const std::vector<InlineConstEntry> kInlineConsts = {
     {"kFeatureCreateRetryMinMs", "inline constexpr std::uint64_t kFeatureCreateRetryMinMs = 2000;"},
+    {"kRetryEligibleRc", "inline constexpr std::uint32_t kRetryEligibleRc = 0xBAD00010u;"},
 };
 
 bool load_header(const std::string &dir, std::vector<std::string> &lines, std::string &joined,
