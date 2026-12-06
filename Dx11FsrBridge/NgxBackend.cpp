@@ -36,21 +36,17 @@
 //   set_tex（§3.9.6）/ build_create_flags（§3.8.2）/
 //   apply_render_preset（§3.8.3）/ create_feature（§3.8.1，含授权的偏离 1 / 2 / 3）。
 //   quality_from_ratio 已搬到 ngx_param_map 的 h) 段（2026-12-01）。
-//   本阶段仍不出图：dispatch() 里的 TODO(T-5) 一字未动。
 
 // ---- ① 标准库 ----
-#include <atomic>         // std::atomic（g_release_all / g_logged_config / g_ngx_log_count）
+#include <atomic>         // std::atomic
 #include <cstdarg>        // va_list / va_start / va_end（log_ngx_* 的 varargs）
 #include <cstdint>        // std::uint8_t（DLSS 版本资源的读缓冲）
 #include <cstdio>         // _vsnwprintf_s / std::snprintf
-#include <cstdlib>        // std::wcstoull 兜底
 #include <cstring>        // memcpy / strlen
 #include <limits>         // std::numeric_limits<float>::quiet_NaN()（cb_uploaded_* 初值）
 #include <mutex>          // std::once_flag / std::call_once（ngx_vt_guard armed 行只打一次，T3a）
 #include <string>         // std::wstring / std::string（flags_to_string / warn_to_string）
 #include <type_traits>
-#include <unordered_map>  // 仅日志/诊断辅助；实例本身是全局单例（v8）
-#include <utility>        // std::move
 #include <vector>         // g_feature_dirs / g_feature_dir_ptrs
 
 // ---- ② Windows / D3D11（必须先于 NGX 头）----
@@ -103,7 +99,8 @@
 //     置位后本实例再也回不来），远超本条要修的范围。⇒ 直接调是最小改动。
 #include "Fsr2FamilyTakeover.h"
 
-// ---- ④ NGX（必须最后；且只这两个）----
+// ---- ④ NGX（本段显式引入的两个 NGX 头）----
+//   ★ 不保证「首次引入」：NgxParamGuard.h 更早被 include，且它已无条件引入 nvsdk_ngx_params.h。
 #include "third_party/ngx/nvsdk_ngx_defs.h"
 #include "third_party/ngx/nvsdk_ngx_params.h"
 
@@ -477,10 +474,8 @@ struct NgxInstance
 
 // ============================================================================
 // §3.3.4.2 全局状态块
-// ★ 形态纪律（T-2）：**只有 g_release_all / g_logged_config / g_ngx_log_count 是 std::atomic**，
-//   其余状态位与全部配置项都是普通 bool/int（SDS 指定）。g_release_all 是唯一被跨 TU 无锁读取的
-//   变量（Dx11FsrBridge.cpp 的 draw 钩子直接读，§3.3.3），所以它必须是 atomic；其余只在
-//   ffx12::dispatch() 持 g_mutex 的调用栈内访问。
+// ★ 形态纪律（T-2）：**跨线程共享的标量一律 std::atomic**；只在渲染线程访问的普通变量必须就地注明
+//   「不是 atomic 的理由」。不在此枚举具体名单 —— 名单会随变量增删漂移，写死就会变成假话。
 // ============================================================================
 
 // ---- 进程级状态位 ----
@@ -2779,7 +2774,8 @@ static void ensure_init_observe_feature_req(InitContext &ctx)
 // F4 ensure_init_admission：第 5c 步（原文 2639–2687）。
 //   用 F3 已算出的三个观测值（proxy / ok / raw）问「这一局要不要在 Init_Ext 之前收场」。
 //   判定本身不在本文件：全部在 NgxFeatureGate.h 的 ngx_gate::decide()（纯函数，判据常量单一来源）。
-//   ★ 拒绝路径要复刻 fail_init 的收尾语义（一条日志 + 置不可逆 g_release_all + 5 s 退避 + return false），
+//   ★ 拒绝路径要复刻 fail_init 的收尾语义（一条日志 + 置不可逆 g_release_all + return false；
+//     退避不在此列 —— fail_init 自 2026-12-04 起不再设退避窗口，设窗口的是 soft_fail_init），
 //     但格式串带 reason= 而不带 rc=（拒绝没有厂商 rc 可打，写 rc=0x0 等于伪造成功码形态的事实）。
 //   ★ 放行出口返回 true；只有拒绝那一条 return false —— wrapper 据此决定是否继续。
 // ============================================================================
@@ -4149,9 +4145,6 @@ static constexpr unsigned int kCreateFeatureRcNgxNotCalled = 0xFFFFFFFFu;
 static bool create_feature(NgxInstance &inst, const ffx12::FrameInput &in,
                            ID3D11DeviceContext *ctx, unsigned int *out_rc = nullptr)
 {
-    // 签名由 SDS 3.8.1 写死，但本函数不读 in（资源全在 inst 里）=> 显式标注避免 C4100。
-    static_cast<void>(in);
-
     // 出参初值 = "NGX 没有被调用"。下面**只有**在 g_create 真正返回之后才覆盖它
     //   ⇒ no_params / null_resource 两条早退路径自动保持哨兵值，不需要各自再写一遍
     //   （少一个写入点就少一处会漏的地方）。

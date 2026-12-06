@@ -334,7 +334,7 @@ inline ReuseAction instance_reuse(const ReuseFacts &f)
 // 日志契约：两函数都不产出日志文本；返回值只决定壳写哪个 reason 串，不决定字段集合。
 
 // ★ 2026-11-30：指定初始化器（`.field = …`）是本层与壳之间的绑定方式。MSVC 对「指示符出现在声明顺序之外」只给 warning C5337（实测 /permissive- 也不升级）；升级为 error 是必要的：否则相邻 bool 成员换序会让壳按声明顺序重新绑定、静默调包语义。
-//   本 pragma 无 push/pop：从 #pragma 行起到本 TU 末尾生效（含之后 include 的第三方头）；因此本 header 之前不要 include 会越序使用指定初始化器的第三方头。
+//   本 pragma 无 push/pop：从 #pragma 行起到本 TU 末尾生效（含之后 include 的第三方头）；因此本 header 之后不要 include 会越序使用指定初始化器的第三方头。
 #if defined(_MSC_VER)
 #pragma warning(error : 5337)
 #endif
