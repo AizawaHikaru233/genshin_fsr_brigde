@@ -5408,6 +5408,35 @@ static void dispatch_merged_cs(ID3D11DeviceContext *ctx, NgxInstance &inst)
 //   这条纪律（§6）也一并包住。
 // ============================================================================
 
+// 2026-12-06：按格式求单像素字节数 —— 写死 4 字节会让 RGBA16F（8 B/像素）只查前 4 字节，
+//   纯蓝或仅 B/A 非零的像素被误判成全黑（首帧 all_black 会置不可逆的 g_release_all）；
+//   而对 R8 这类 1 B 格式，多读的 3 字节是行内 padding，内容未定义。
+//   未知格式回落 4：保持改动前行为，不引入新语义。
+static std::size_t pixel_bytes_for(DXGI_FORMAT f)
+{
+    switch (f)
+    {
+    case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_R8_SNORM:
+    case DXGI_FORMAT_R8_UINT:  case DXGI_FORMAT_R8_SINT:
+        return 1;
+    case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_R8G8_SNORM:
+    case DXGI_FORMAT_R8G8_UINT:  case DXGI_FORMAT_R8G8_SINT:
+    case DXGI_FORMAT_R16_FLOAT:  case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_R16_UINT:   case DXGI_FORMAT_R16_SNORM:
+        return 2;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_UINT:  case DXGI_FORMAT_R16G16B16A16_SNORM:
+    case DXGI_FORMAT_R32G32_FLOAT: case DXGI_FORMAT_R32G32_UINT:
+    case DXGI_FORMAT_R32G32_SINT:
+        return 8;
+    case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_UINT:
+    case DXGI_FORMAT_R32G32B32A32_SINT:
+        return 16;
+    default:
+        return 4;   // R10G10B10A2 / R8G8B8A8 / B8G8R8A8 / R11G11B10 / R16G16 / R32 等
+    }
+}
+
 // 采样一个像素，判定它是否"四字节全零"。
 // 路径：1×1 CopySubresourceRegion → Map。★ **不做整张 staging 拷贝**：
 //   SDS §4.2 第 18/20 行的原文就是"Map … 1×1 … 三点"，整张力度的拷贝在 4K 输出上
@@ -5461,8 +5490,10 @@ static bool sample_1x1_zero(ID3D11DeviceContext *ctx, ID3D11Texture2D *src,
         return false;
     }
     const std::uint8_t *px = static_cast<const std::uint8_t *>(ms.pData);
-    // ★ 上界用 RowPitch（不是 4）：R8 之类单通道格式只有 1 B/像素，写死 4 会越界读。
-    const std::size_t n = (ms.RowPitch < 4u) ? static_cast<std::size_t>(ms.RowPitch) : 4u;
+    // ★ 上界必须同时受「单像素字节数」与 RowPitch 约束：写死 4 会让 RGBA16F 漏检 B/A，
+    //   而对 R8 这类 1 B 格式多读的字节是行内 padding（内容未定义）。
+    const std::size_t want = pixel_bytes_for(sd.Format);
+    const std::size_t n = (ms.RowPitch < want) ? static_cast<std::size_t>(ms.RowPitch) : want;
     bool zero = true;
     for (std::size_t i = 0; i < n; ++i)
     {
