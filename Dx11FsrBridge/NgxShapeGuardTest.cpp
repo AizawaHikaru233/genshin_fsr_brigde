@@ -4747,15 +4747,15 @@ bool find_create_key_struct_body(const std::vector<std::string> &lines, size_t &
     return false;
 }
 
-// 定位 shader_failure 那处 release_all 发射点（`if (!ensure_shaders())` 之后 kEmitWindow 行内的
+// 定位 shader_failure 那处 release_all 发射点（`if (!ngxshaders::ensure_shaders(` 之后 kEmitWindow 行内的
 //   exchange 守卫行）。N14 与 --selfcheck 第 7 节共用。
 // ★ **不能**拿 `g_release_all.exchange(true` 本身当锚点：两处 exchange 行除缩进外**逐字节相同**，
 //   锚点必然不唯一 ⇒ 变异根本施加不上，而 find_unique_line 会报「命中 2 行」而不是静默通过
-//   （fail-closed），但这个变异就白写了。所以锚点取**唯一的判据行** `if (!ensure_shaders())`。
+//   （fail-closed），但这个变异就白写了。所以锚点取**唯一的判据行** `if (!ngxshaders::ensure_shaders(`。
 bool find_shader_emit_line(const std::vector<std::string> &lines, size_t &idx, std::string &err)
 {
     size_t anchor = 0;
-    if (!find_unique_line(lines, "if (!ensure_shaders())", nullptr, anchor, err))
+    if (!find_unique_line(lines, "if (!ngxshaders::ensure_shaders(", nullptr, anchor, err))
         return false;
     for (size_t j = anchor + 1; j < lines.size() && j <= anchor + kEmitWindow; ++j)
     {
@@ -4765,7 +4765,7 @@ bool find_shader_emit_line(const std::vector<std::string> &lines, size_t &idx, s
             return true;
         }
     }
-    err = "if (!ensure_shaders()) 之后 " + std::to_string(kEmitWindow) +
+    err = "if (!ngxshaders::ensure_shaders( 之后 " + std::to_string(kEmitWindow) +
           " 行内没有 g_release_all.exchange(（发射点形态已变）";
     return false;
 }

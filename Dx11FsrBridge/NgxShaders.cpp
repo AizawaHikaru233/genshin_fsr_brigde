@@ -1,0 +1,404 @@
+#include "NgxShaders.h"
+
+#include <cstddef>
+#include <d3dcompiler.h>
+#include <wrl/client.h>
+
+#include "Ffx12ShaderSource.h"
+
+using Microsoft::WRL::ComPtr;
+
+namespace
+{
+
+// ---- 自写 CS（全局，形状与尺寸无关；只编一次）----
+ComPtr<ID3D11ComputeShader> g_depth_cs;
+ComPtr<ID3D11ComputeShader> g_motion_cs;
+// 合并变体（2026-11-27）：深度提取 + motion 默认解码一次派发。
+// 为空（编译/建对象失败）时每帧自动退回上面两条独立 CS —— 它是可选优化，不是必需资源。
+ComPtr<ID3D11ComputeShader> g_merged_cs;
+// 2026-12-06：无 reactive 写回的可选变体（NgxUseReactiveMask=0 时选用）。
+// 为空（编译/建对象失败）时退回上面写 reactive 的版本 —— 同样是可选优化，不是必需资源。
+ComPtr<ID3D11ComputeShader> g_merged_cs_no_reactive;
+ComPtr<ID3D11ComputeShader> g_motion_cs_no_reactive;
+// ★ 实际生效的选型（编译成功 ∧ 配置关）；init 期定，每帧只读。
+bool g_merged_2uav = false;
+// 2026-12-06：命名按**实际绑定的 UAV 张数**取 —— true ⇒ 只绑 motion 一张（无 reactive 变体），
+//   false ⇒ 绑 motion + reactive 两张。此前名字按「两张」取，与真实语义相反，已改正。
+bool g_motion_1uav = false;
+bool g_shaders_ready = false;
+bool g_shader_compile_failed = false;   // 编译输入不变；进程生命周期锁存，不因设备重建清除
+bool g_shader_object_failed = false;    // CreateComputeShader 设备对象失败；on_device_lost 后允许新设备重试
+
+enum class CsBuildResult
+{
+    Ok,
+    CompileFailed,
+    CreateFailed,
+};
+
+// 2026-12-06：5 条 ComputeShader 编译 + CreateComputeShader 收拢到单一辅助函数：
+//   - 用 ComPtr<ID3DBlob> 托管 code / err，消除手动 Release 遗漏风险；
+//   - 统一保留各阶段的日志格式与不对称后缀口径；
+//   - 入口先 out_cs.Reset()，任何失败路径都保证输出参数为空。
+CsBuildResult compile_cs(ID3D11Device *dev, ngxshaders::LogErrorFn log_err,
+                         const char *hlsl, std::size_t hlsl_len,
+                         const char *source_name, const D3D_SHADER_MACRO *macros,
+                         const wchar_t *stage_name,
+                         const wchar_t *compile_fail_suffix,
+                         const wchar_t *create_fail_suffix,
+                         ComPtr<ID3D11ComputeShader> &out_cs)
+{
+    out_cs.Reset();
+    ComPtr<ID3DBlob> code;
+    ComPtr<ID3DBlob> err;
+    const HRESULT hr = D3DCompile(hlsl, hlsl_len, source_name, macros, nullptr,
+                                  "main", "cs_5_0", 0, 0,
+                                  code.ReleaseAndGetAddressOf(),
+                                  err.ReleaseAndGetAddressOf());
+    // ★ 判 hr 且判 code 非空：失败时 code == nullptr，
+    //   紧接着的 code->GetBufferPointer() 是【空指针解引用 ⇒ 崩溃】。
+    if (FAILED(hr) || !code)
+    {
+        if (log_err != nullptr)
+        {
+            log_err(L"ngx_core compile fail stage=%s hr=0x%08X%s",
+                    stage_name, static_cast<unsigned>(hr),
+                    compile_fail_suffix ? compile_fail_suffix : L"");
+        }
+        if (err && err->GetBufferPointer() && err->GetBufferSize() > 0)
+            OutputDebugStringA(static_cast<const char *>(err->GetBufferPointer()));
+        return CsBuildResult::CompileFailed;
+    }
+
+    const HRESULT hr2 = dev != nullptr
+        ? dev->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(),
+                                   nullptr, out_cs.ReleaseAndGetAddressOf())
+        : E_POINTER;
+    if (FAILED(hr2) || !out_cs)
+    {
+        out_cs.Reset();
+        if (log_err != nullptr)
+        {
+            log_err(L"ngx_core create_cs fail stage=%s hr=0x%08X%s",
+                    stage_name, static_cast<unsigned>(hr2),
+                    create_fail_suffix ? create_fail_suffix : L"");
+        }
+        return CsBuildResult::CreateFailed;
+    }
+    return CsBuildResult::Ok;
+}
+
+} // namespace
+
+namespace ngxshaders
+{
+
+bool ensure_shaders(ID3D11Device *dev, bool use_reactive, LogErrorFn log_err)
+{
+    if (g_shaders_ready)
+        return true;
+    if (g_shader_compile_failed || g_shader_object_failed)
+        return false;
+
+    // 1) 深度提取（必选）：ffx12::g_depth_extract_hlsl（从 Ffx12ShaderSource.h 来）
+    const CsBuildResult depth_rc = compile_cs(
+        dev, log_err,
+        ffx12::g_depth_extract_hlsl, sizeof(ffx12::g_depth_extract_hlsl) - 1,
+        "ngx_depth_extract", nullptr, L"depth", L"", L"", g_depth_cs);
+    if (depth_rc != CsBuildResult::Ok)
+    {
+        if (depth_rc == CsBuildResult::CompileFailed)
+            g_shader_compile_failed = true;
+        else
+            g_shader_object_failed = true;
+        return false;
+    }
+
+    // 2) motion 解码（必选）：**只编默认变体**（FFX12_MOTION_RAW / FFX12_MOTION_DEADZONE 都不定义）
+    const D3D_SHADER_MACRO motion_macros[] = { { nullptr, nullptr } };   // 空宏表
+    const CsBuildResult motion_rc = compile_cs(
+        dev, log_err,
+        ffx12::g_motion_decode_d11_hlsl, sizeof(ffx12::g_motion_decode_d11_hlsl) - 1,
+        "ngx_motion_decode", motion_macros, L"motion", L"", L"", g_motion_cs);
+    if (motion_rc != CsBuildResult::Ok)
+    {
+        // 2026-12-06：第 2 阶段失败会触发 g_release_all，此后不再进入 shutdown_all()；
+        //   必须原子回滚第 1 阶段已创建的 g_depth_cs，避免在全局放手期间泄漏设备级 shader 对象。
+        g_depth_cs.Reset();
+        if (motion_rc == CsBuildResult::CompileFailed)
+            g_shader_compile_failed = true;
+        else
+            g_shader_object_failed = true;
+        return false;
+    }
+
+    // 3) 合并变体（2026-11-27，可选）：深度提取 + motion 默认解码，一次派发写完三张 UAV。
+    // ★ 失败**不锁存、不返回 false**：上面两条独立 CS 都还在，缺它只是每帧退回两次派发。
+    //   若把它算进 g_shader_compile_failed / g_shader_object_failed，等于用一个可选优化
+    //   把整个 NGX 后端判死 —— 动作强度超过证据强度。
+    (void)compile_cs(
+        dev, log_err,
+        ffx12::g_depth_motion_merged_hlsl, sizeof(ffx12::g_depth_motion_merged_hlsl) - 1,
+        "ngx_depth_motion_merged", nullptr, L"merged",
+        L" (退回两次派发)", L" (退回两次派发)", g_merged_cs);
+
+    // 4/5) 可选变体（2026-12-06）：无 reactive 写回。
+    // ★ 失败不锁存、不返回 false：与上面合并 CS 同属可选优化。
+    // ★ use_reactive 在 load_config() 之后全程只读不变；启用 reactive 时
+    //   g_merged_2uav / g_motion_1uav 恒为 false，跳过编译这两条不会被派发的死 shader。
+    if (!use_reactive)
+    {
+        const D3D_SHADER_MACRO merged_2uav_macros[] = { { "FFX12_MERGED_NO_REACTIVE", "1" }, { nullptr, nullptr } };
+        (void)compile_cs(
+            dev, log_err,
+            ffx12::g_depth_motion_merged_hlsl, sizeof(ffx12::g_depth_motion_merged_hlsl) - 1,
+            "ngx_depth_motion_merged_2uav", merged_2uav_macros, L"merged_2uav",
+            L" (保留写 reactive 版本)", L"", g_merged_cs_no_reactive);
+
+        const D3D_SHADER_MACRO motion_1uav_macros[] = { { "FFX12_MOTION_NO_REACTIVE", "1" }, { nullptr, nullptr } };
+        (void)compile_cs(
+            dev, log_err,
+            ffx12::g_motion_decode_d11_hlsl, sizeof(ffx12::g_motion_decode_d11_hlsl) - 1,
+            "ngx_motion_decode_1uav", motion_1uav_macros, L"motion_1uav",
+            L" (保留写 reactive 版本)", L"", g_motion_cs_no_reactive);
+    }
+
+    // ★ 选型：打的是**实际生效**值（编译失败则 false ⇒ 走写 reactive 的版本）。
+    g_merged_2uav = (!use_reactive) && (g_merged_cs_no_reactive.Get() != nullptr);
+    g_motion_1uav = (!use_reactive) && (g_motion_cs_no_reactive.Get() != nullptr);
+    // ★ 必须 log_ngx_error：NgxLogLevel 默认 1=error，info 级在默认配置不可见，
+    //   而本行是实机唯一的选型取证入口（与兄弟 ngx_core 快照行同级）。
+    // ★ 日志字段名 motion_2uav= 是既有对外口径，保留不改（改它会破坏历史日志比对与验收判据）；
+    //   它现在承载的是 g_motion_1uav 的值，含义见该变量声明处的注释。
+    if (log_err != nullptr)
+    {
+        log_err(L"ngx_core reactive_variant merged_2uav=%d motion_2uav=%d use_reactive=%d",
+                g_merged_2uav ? 1 : 0, g_motion_1uav ? 1 : 0, use_reactive ? 1 : 0);
+    }
+
+    g_shaders_ready = true;
+    return true;
+}
+
+bool merged_available() noexcept
+{
+    return g_merged_cs != nullptr;
+}
+
+void on_device_lost() noexcept
+{
+    // ★★ g_shader_compile_failed **必须保留**：D3DCompile 的输入（HLSL 字符串 + 编译器 +
+    //    宏表）是进程级常量，同一份输入重编必然同样失败。清了它 = 每帧重跑毫秒级 D3DCompile。
+    //    而 g_shader_object_failed 是**设备级**的（CreateComputeShader 失败），新设备上允许重试 ⇒ 清。
+    g_depth_cs.Reset();
+    g_motion_cs.Reset();
+    g_merged_cs.Reset();
+    g_merged_cs_no_reactive.Reset();
+    g_motion_cs_no_reactive.Reset();
+    g_merged_2uav = false;
+    g_motion_1uav = false;
+    g_shaders_ready = false;
+    g_shader_object_failed = false;
+}
+
+void detach_on_process_exit() noexcept
+{
+    (void)g_depth_cs.Detach();
+    (void)g_motion_cs.Detach();
+    (void)g_merged_cs.Detach();
+    (void)g_merged_cs_no_reactive.Detach();
+    (void)g_motion_cs_no_reactive.Detach();
+    g_merged_2uav = false;
+    g_motion_1uav = false;
+    g_shaders_ready = false;
+}
+
+// 每帧派发之前调用一次；值与上次相同则跳过上传。
+// 2026-11-28：本函数填的这份 cb 只服务 **depth CS 与合并 CS** ——
+//   两者的 b0 布局都是「x = depth_scale、y = flip」（DepthParams 读 x，MergedParams 读 x/y）。
+//   独立 motion CS 只声明了 g_flip ⇒ 读 b0.x，改用 upload_motion_cb() 写自己的 motion_cb。
+//   ★ 不要为了「省一份缓冲」把 flip 挪到 b0.x：depth CS 的 DepthParams 读的就是 b0.x。
+// ★ 缓存初值是 quiet_NaN()（不是 0.0f）⇒ 保证首帧必上传一次。
+void upload_cb(ID3D11DeviceContext *ctx, ID3D11Buffer *cb,
+               float &cached_depth, float &cached_flip,
+               float depth_scale, float flip)
+{
+    if (ctx == nullptr || cb == nullptr)
+        return;
+    if (cached_depth == depth_scale && cached_flip == flip)
+        return;
+    const float vals[4] = { depth_scale, flip, 0.0f, 0.0f };   // 16 B，正好 b0
+    ctx->UpdateSubresource(cb, 0, nullptr, vals, 0, 0);
+    cached_depth = depth_scale;
+    cached_flip  = flip;
+}
+
+// 独立 motion CS 的 b0：MotionParams 只有 g_flip 一个实参 ⇒ 读 b0.x。
+void upload_motion_cb(ID3D11DeviceContext *ctx, ID3D11Buffer *motion_cb,
+                      float &cached_flip, float flip)
+{
+    if (ctx == nullptr || motion_cb == nullptr)
+        return;
+    if (cached_flip == flip)
+        return;
+    const float vals[4] = { flip, 0.0f, 0.0f, 0.0f };   // 16 B，正好 b0（b0.x = g_flip）
+    ctx->UpdateSubresource(motion_cb, 0, nullptr, vals, 0, 0);
+    cached_flip = flip;
+}
+
+// ============================================================================
+// 为什么两个 CS **用完置空**而不是「还原原值」：
+//   ① 还原必须每帧成对调用 8 次 Get* + 8 次 Release（其中 CSGetUnorderedAccessViews
+//      在 D3D11 上是回读型调用，且没有 pUAVInitialCounts 出参，append/consume UAV
+//      的初始计数会被静默丢弃）；
+//   ② Release 构建里不装 hooked_cs_set_*，没有可用的影子状态；
+//   ③ 置空对游戏安全：游戏在自己的 CS 派发前会重新绑定全部槽位。
+// ============================================================================
+
+// 深度提取 CS（1 SRV / 1 CB / 1 UAV）
+void dispatch_depth_cs(ID3D11DeviceContext *ctx,
+                       ID3D11ShaderResourceView *depth_src_srv,
+                       ID3D11Buffer *cb,
+                       ID3D11UnorderedAccessView *depth_uav,
+                       std::uint32_t rw, std::uint32_t rh)
+{
+    if (ctx == nullptr)
+        return;
+    // ---- 绑定 ----
+    ctx->CSSetShader(g_depth_cs.Get(), nullptr, 0);
+    ID3D11ShaderResourceView *srvs[1] = { depth_src_srv };
+    ctx->CSSetShaderResources(0, 1, srvs);
+    ID3D11Buffer *cbs[1] = { cb };
+    ctx->CSSetConstantBuffers(0, 1, cbs);
+    ID3D11UnorderedAccessView *uavs[1] = { depth_uav };
+    ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+
+    // ---- 派发 ----
+    ctx->Dispatch((rw + 7u) / 8u, (rh + 7u) / 8u, 1u);
+
+    // ---- 解绑（成对）----
+    ID3D11UnorderedAccessView *null_uavs[1] = { nullptr };
+    ctx->CSSetUnorderedAccessViews(0, 1, null_uavs, nullptr);
+    ID3D11ShaderResourceView *null_srvs[1] = { nullptr };
+    ctx->CSSetShaderResources(0, 1, null_srvs);
+    ID3D11Buffer *null_cbs[1] = { nullptr };
+    ctx->CSSetConstantBuffers(0, 1, null_cbs);
+    ctx->CSSetShader(nullptr, nullptr, 0);
+}
+
+// motion 解码 CS（1 SRV / 1 CB / 2 UAV）
+// b0 绑的是 motion_cb（b0.x = flip），不是共享的 inst.cb。
+void dispatch_motion_cs(ID3D11DeviceContext *ctx,
+                        ID3D11ShaderResourceView *motion_src_srv,
+                        ID3D11Buffer *motion_cb,
+                        ID3D11UnorderedAccessView *motion_uav,
+                        ID3D11UnorderedAccessView *reactive_uav,
+                        std::uint32_t rw, std::uint32_t rh)
+{
+    if (ctx == nullptr)
+        return;
+    // 2026-12-06：可选变体选型 —— 关 reactive 时用无 reactive 写回的 CS（下面只绑 1 张 UAV）。
+    if (g_motion_1uav)
+    {
+        ctx->CSSetShader(g_motion_cs_no_reactive.Get(), nullptr, 0);
+    }
+    else
+    {
+        ctx->CSSetShader(g_motion_cs.Get(), nullptr, 0);
+    }
+    ID3D11ShaderResourceView *msrvs[1] = { motion_src_srv };
+    ctx->CSSetShaderResources(0, 1, msrvs);
+    ID3D11Buffer *mcbs[1] = { motion_cb };
+    ctx->CSSetConstantBuffers(0, 1, mcbs);
+    // ★ 槽序不可换：u0 = 解码 motion（R16G16），u1 = reactive（R8，motion B 通道）
+    if (g_motion_1uav)
+    {
+        ID3D11UnorderedAccessView *muavs1[1] = { motion_uav };
+        ctx->CSSetUnorderedAccessViews(0, 1, muavs1, nullptr);
+    }
+    else
+    {
+        ID3D11UnorderedAccessView *muavs2[2] = { motion_uav, reactive_uav };
+        ctx->CSSetUnorderedAccessViews(0, 2, muavs2, nullptr);
+    }
+
+    ctx->Dispatch((rw + 7u) / 8u, (rh + 7u) / 8u, 1u);
+
+    if (g_motion_1uav)
+    {
+        ID3D11UnorderedAccessView *null_uavs1[1] = { nullptr };
+        ctx->CSSetUnorderedAccessViews(0, 1, null_uavs1, nullptr);
+    }
+    else
+    {
+        ID3D11UnorderedAccessView *null_uavs2[2] = { nullptr, nullptr };
+        ctx->CSSetUnorderedAccessViews(0, 2, null_uavs2, nullptr);
+    }
+    ID3D11ShaderResourceView *mn_srvs[1] = { nullptr };
+    ctx->CSSetShaderResources(0, 1, mn_srvs);
+    ID3D11Buffer *mn_cbs[1] = { nullptr };
+    ctx->CSSetConstantBuffers(0, 1, mn_cbs);
+    ctx->CSSetShader(nullptr, nullptr, 0);
+}
+
+// 合并 CS（2026-11-27）：深度提取 + motion 默认解码一次派发（1 CS / 2 SRV / 1 CB / 3 UAV）。
+void dispatch_merged_cs(ID3D11DeviceContext *ctx,
+                        ID3D11ShaderResourceView *depth_src_srv,
+                        ID3D11ShaderResourceView *motion_src_srv,
+                        ID3D11Buffer *cb,
+                        ID3D11UnorderedAccessView *depth_uav,
+                        ID3D11UnorderedAccessView *motion_uav,
+                        ID3D11UnorderedAccessView *reactive_uav,
+                        std::uint32_t rw, std::uint32_t rh)
+{
+    if (ctx == nullptr)
+        return;
+    // 2026-12-06：可选变体选型 —— 关 reactive 时用无 reactive 写回的 CS（下面只绑 2 张 UAV）。
+    if (g_merged_2uav)
+    {
+        ctx->CSSetShader(g_merged_cs_no_reactive.Get(), nullptr, 0);
+    }
+    else
+    {
+        ctx->CSSetShader(g_merged_cs.Get(), nullptr, 0);
+    }
+    // ★ 槽序不可换：t0 = 游戏深度（格式三分支），t1 = 游戏 motion（固定 R10G10B10A2_UNORM）
+    ID3D11ShaderResourceView *srvs[2] = { depth_src_srv, motion_src_srv };
+    ctx->CSSetShaderResources(0, 2, srvs);
+    // ★ b0 = {depth_scale, flip}：upload_cb 一次写两个值，合并变体按 x/y 各取所需
+    ID3D11Buffer *cbs[1] = { cb };
+    ctx->CSSetConstantBuffers(0, 1, cbs);
+    // ★ 槽序不可换：u0 = 提取深度（R32），u1 = 解码 motion（R16G16），u2 = reactive（R8）
+    if (g_merged_2uav)
+    {
+        ID3D11UnorderedAccessView *uavs2[2] = { depth_uav, motion_uav };
+        ctx->CSSetUnorderedAccessViews(0, 2, uavs2, nullptr);
+    }
+    else
+    {
+        ID3D11UnorderedAccessView *uavs3[3] = { depth_uav, motion_uav, reactive_uav };
+        ctx->CSSetUnorderedAccessViews(0, 3, uavs3, nullptr);
+    }
+
+    ctx->Dispatch((rw + 7u) / 8u, (rh + 7u) / 8u, 1u);
+
+    // ---- 解绑（成对；CB 与上面两条独立 CS 同口径，同样解绑 b0）----
+    if (g_merged_2uav)
+    {
+        ID3D11UnorderedAccessView *null_uavs2[2] = { nullptr, nullptr };
+        ctx->CSSetUnorderedAccessViews(0, 2, null_uavs2, nullptr);
+    }
+    else
+    {
+        ID3D11UnorderedAccessView *null_uavs3[3] = { nullptr, nullptr, nullptr };
+        ctx->CSSetUnorderedAccessViews(0, 3, null_uavs3, nullptr);
+    }
+    ID3D11ShaderResourceView *null_srvs[2] = { nullptr, nullptr };
+    ctx->CSSetShaderResources(0, 2, null_srvs);
+    ID3D11Buffer *null_cbs[1] = { nullptr };
+    ctx->CSSetConstantBuffers(0, 1, null_cbs);
+    ctx->CSSetShader(nullptr, nullptr, 0);
+}
+
+} // namespace ngxshaders

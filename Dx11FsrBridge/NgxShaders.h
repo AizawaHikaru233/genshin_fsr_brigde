@@ -1,0 +1,46 @@
+#pragma once
+// 2026-12-07：NGX 后端自写 ComputeShader 模块（深度提取 / motion 解码 / 合并变体）。
+// 为什么从 NgxBackend.cpp 拆出：5 条 CS 编译、可选变体选型、常量缓冲上传与派发/解绑
+// 只依赖 D3D11 + D3DCompile + Ffx12ShaderSource.h，与 NgxInstance 解耦；外移后保留
+// ensure_depth_src_srv / ensure_motion_src_srv 在 NgxBackend.cpp 以维持既有日志守卫口径。
+
+#include <cstdint>
+#include <d3d11.h>
+
+namespace ngxshaders
+{
+
+using LogErrorFn = void (*)(const wchar_t *, ...);
+
+bool ensure_shaders(ID3D11Device *dev, bool use_reactive, LogErrorFn log_err);
+bool merged_available() noexcept;
+void on_device_lost() noexcept;
+void detach_on_process_exit() noexcept;
+
+void upload_cb(ID3D11DeviceContext *ctx, ID3D11Buffer *cb,
+               float &cached_depth, float &cached_flip,
+               float depth_scale, float flip);
+void upload_motion_cb(ID3D11DeviceContext *ctx, ID3D11Buffer *motion_cb,
+                      float &cached_flip, float flip);
+
+void dispatch_depth_cs(ID3D11DeviceContext *ctx,
+                       ID3D11ShaderResourceView *depth_src_srv,
+                       ID3D11Buffer *cb,
+                       ID3D11UnorderedAccessView *depth_uav,
+                       std::uint32_t rw, std::uint32_t rh);
+void dispatch_motion_cs(ID3D11DeviceContext *ctx,
+                        ID3D11ShaderResourceView *motion_src_srv,
+                        ID3D11Buffer *motion_cb,
+                        ID3D11UnorderedAccessView *motion_uav,
+                        ID3D11UnorderedAccessView *reactive_uav,
+                        std::uint32_t rw, std::uint32_t rh);
+void dispatch_merged_cs(ID3D11DeviceContext *ctx,
+                        ID3D11ShaderResourceView *depth_src_srv,
+                        ID3D11ShaderResourceView *motion_src_srv,
+                        ID3D11Buffer *cb,
+                        ID3D11UnorderedAccessView *depth_uav,
+                        ID3D11UnorderedAccessView *motion_uav,
+                        ID3D11UnorderedAccessView *reactive_uav,
+                        std::uint32_t rw, std::uint32_t rh);
+
+} // namespace ngxshaders
