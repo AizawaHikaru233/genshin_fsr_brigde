@@ -178,7 +178,7 @@ struct Span
 //      本状态机不处理原始字符串，一旦出现就不再保证正确 ⇒ 静默跳过 = 假绿。
 //      ★ 必须按「R" + 定界符 + (」判定，**不能**只查「R 后跟双引号」：白名单文件里裸 R 加双引号
 //      有 3 处全是 HDR 加双引号的子串（两处在字符串里、一处在注释里），只查两个字符会在那 3 处假红。
-//   5. 不实现反斜杠续行拼接：白名单 10 个文件里「以反斜杠结尾且含注释符」的行实测 0 行，
+//   5. 不实现反斜杠续行拼接：白名单 11 个文件里「以反斜杠结尾且含注释符」的行实测 0 行，
 //      而续行拼接会引入「逻辑行 ↔ 物理行」两套坐标（报错行号会偏）。已知后果写清：若有人写出
 //      「行注释 + 反斜杠换行 + 代码」，下一行不会被当注释 ⇒ 漏剥（多命中、更容易红），不会造成假绿。
 //   6. 判定顺序：先判「当前是否在字符串 / 字符字面量内」，再判原始字符串。已经在字符串里时，
@@ -431,14 +431,14 @@ static bool find_dispatch_context_span(const std::vector<std::string> &st, Span 
 // ===========================================================================
 // 四、输入白名单 + 头尾内容锚点身份校验（fail-closed 的闸门）
 //
-// 口径：位置 = 相对「源码目录」的文件名 —— 这 10 个文件同处一个目录（与 CMakeLists 同级），
+// 口径：位置 = 相对「源码目录」的文件名 —— 这 11 个文件同处一个目录（与 CMakeLists 同级），
 //       故源码目录就是这个目录本身，不是仓库根（add_test 传 ${CMAKE_CURRENT_SOURCE_DIR}）。
 // 身份校验（替代早期易漂移的精确物理行数基线）：
 //   ① 文件存在且非空；
 //   ② head_anchor 与 tail_anchor 在未剥注释原文（src.raw[i]）上整行 trim 后各恰好命中 1 次；
 //   ③ head_idx < tail_idx（顺序正确）；
 //   ④ 尾锚距文件末尾不超过 kTailMaxDistanceFromEof（10）行（防末尾截断或追加大段未知内容）。
-//   边界说明：6 个生产文件尾锚均位于末行（距离 0），截断 1 行即红；4 个 *Test.cpp 尾锚为
+//   边界说明：7 个生产文件尾锚均位于末行（距离 0），截断 1 行即红；4 个 *Test.cpp 尾锚为
 //   std::printf(...)（距离 2–4 行），单删末尾 `}` 会由编译/T-11 兜底。
 // ===========================================================================
 struct FileSpec
@@ -465,8 +465,9 @@ const FileSpec kFiles[] = {
      "std::printf(\"NgxFeatureGateTest: %d checks, %d failures\\n\", g_checks, g_failures);"},              // 8
     {"NgxDepthSrvFmtTest.cpp", "#include \"NgxDepthSrvFmt.h\"",
      "std::printf(\"NgxDepthSrvFmtTest: %d checks, %d failures\\n\", g_checks, g_failures);"},              // 9
+    {"NgxParamSpec.h", "namespace ngxguard", "} // namespace ngxguard"},                                    // 10
 };
-constexpr int kFileCount = 10;
+constexpr int kFileCount = 11;
 
 // T-19 的 12 个步骤函数名（顺序 = kDispatchSteps 表内顺序 = 执行顺序，SDS_STAGE5B §2.2）。
 // 判据与变异都从这份名册派生：改名 / 少一项 / 换顺序都会在 T-19 上变红。
@@ -487,11 +488,12 @@ enum FileIndex
     F_PROVIDERPICK_TEST,
     F_FEATUREGATE_TEST,
     F_DEPTHSRVFMT_TEST,
+    F_PARAMSPEC_H,
 };
 
 static_assert(static_cast<int>(sizeof(kFiles) / sizeof(kFiles[0])) == kFileCount,
               "kFiles[] 条数与 kFileCount 必须一致：漏改 kFileCount ⇒ src.raw[i] 越界");
-static_assert(F_DEPTHSRVFMT_TEST < kFileCount, "FileIndex 越界：kFileCount 没跟着改");
+static_assert(F_PARAMSPEC_H + 1 == kFileCount, "FileIndex 越界：kFileCount 没跟着改");
 
 struct Sources
 {
@@ -2816,7 +2818,7 @@ bool check_t14(const Sources &src, Ctx &c)
 // ===========================================================================
 // 十五之四、T-15：typed 表项与 NgxBackend.cpp 的 Set/Get 调用点必须对应得上，且四种 kind 齐全
 //
-// 背景（2026-12-02 的 typed setter 改动）：NgxParamGuard.h 里每个参数一个 constexpr 表项
+// 背景（2026-12-02 的 typed setter 改动；2026-12-07 表已拆至 NgxParamSpec.h）：每个参数一个 constexpr 表项
 //   （inline constexpr ParamSpec kParamXxx{NVSDK_NGX_Parameter_Xxx, ParamKind::yyy};），
 //   调用点把表项本身写成实参（set_typed<ngxguard::kParamXxx>）。名字与 kind 都只来自表项，
 //   编译器用 Spec.kind 选 Setter 分支、用 Spec.name 写参数名，值类型再与 kind_value_t 比对。
@@ -2880,7 +2882,7 @@ constexpr size_t kExpectedTexSetTypedCalls = 9;
 bool check_t15(const Sources &src, Ctx &c)
 {
     bool ok = true;
-    const std::vector<std::string> &guard = src.stripped[F_GUARD_H];
+    const std::vector<std::string> &guard = src.stripped[F_PARAMSPEC_H];
     const std::vector<std::string> &back = src.stripped[F_BACKEND];
     std::string guard_text;
     std::string back_text;
@@ -2934,7 +2936,7 @@ bool check_t15(const Sources &src, Ctx &c)
     }
     if (tvar.empty())
     {
-        c.bad("T-15", "NgxParamGuard.h 剥注释后解析到 0 个 ParamSpec 表项（fail-closed）");
+        c.bad("T-15", "NgxParamSpec.h 剥注释后解析到 0 个 ParamSpec 表项（fail-closed）");
         return false;
     }
     size_t decl_hits = 0;
