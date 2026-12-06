@@ -247,18 +247,25 @@ using PFN_NGX_GetFeatureRequirements =
 
 // ============================================================================
 // §3.4.1 的 qpc_us()：**必须在 NgxBackend.cpp 里自己定义一份**
-// Ffx12Backend.cpp:136 的同名函数在匿名命名空间内（内部链接），本 TU 根本调不到
-// （照抄即 C3861）。8 行与 Ffx12Backend.cpp:136-145 逐字同形（含零频守卫），
-// 同一口径是为了让 §7.1-6 的 p95/p99 两侧可比。
+// Ffx12Backend.cpp 的同名函数在匿名命名空间内（内部链接），本 TU 根本调不到
+// （照抄即 C3861）。2026-12-06：Windows 保证 QPC 频率在系统启动后全局恒定，
+// 改为进程内首次调用缓存一次频率；保留 c.QuadPart * 1000000.0 / k_freq 与零频
+// 守卫，浮点口径与改动前及 Ffx12Backend 两侧逐位一致。
 // ============================================================================
 static std::uint64_t qpc_us()
 {
-    LARGE_INTEGER f {}, c {};
-    QueryPerformanceFrequency(&f);
+    static const double k_freq = []() -> double
+    {
+        LARGE_INTEGER f {};
+        return (QueryPerformanceFrequency(&f) && f.QuadPart > 0)
+            ? static_cast<double>(f.QuadPart)
+            : 0.0;
+    }();
+    if (k_freq == 0.0)
+        return 0;   // 零频守卫，与改动前及 Ffx12Backend 口径一致
+    LARGE_INTEGER c {};
     QueryPerformanceCounter(&c);
-    return f.QuadPart
-        ? static_cast<std::uint64_t>(c.QuadPart * 1000000.0 / static_cast<double>(f.QuadPart))
-        : 0;   // 零频守卫，与 Ffx12Backend.cpp:142 的三元式一致
+    return static_cast<std::uint64_t>(c.QuadPart * 1000000.0 / k_freq);
 }
 
 // ============================================================================
@@ -5932,6 +5939,7 @@ struct DispatchContext
     D3D11_TEXTURE2D_DESC odesc {};
     NgxInstance *inst = nullptr;
     std::int64_t in_copy_us = -1;   // 第 7 步写（仅诊断构型），第 10 步读
+    bool gate_win8_jitter = false;   // 第 7 步求值，第 7 步（诊断）与第 10 步共用
 };
 
 using DispatchStepFn = StepResult (*)(DispatchContext &c);
@@ -6409,6 +6417,7 @@ static StepResult dispatch_step_inputs(DispatchContext &c)
     ID3D11DeviceContext *ctx = c.ctx;
     const ffx12::FrameInput &in = c.in;
     NgxInstance &inst = *c.inst;
+    c.gate_win8_jitter = log_gate_win8_jitter(c.frame_count);
     // ---- 第 7 步：color 用游戏原格式 TYPELESS 原样拷（§4.2 第 17 行）----
     // ★ CopyResource 返回 void，**无法检测失败**；正确性靠建池时的同 desc 构造性约束。
     // ★ 必须在第 8/9 步之前，但**不是**因为 CS 要读 inst.color —— 这条旧注释是错的，已按
@@ -6442,20 +6451,20 @@ static StepResult dispatch_step_inputs(DispatchContext &c)
     // 2026-11-28（NgxZeroCopy）：跳过条件读的是第 5b 步的**唯一决策**（判据单源 R-7），
     //   此处不做任何再判。zc 生效时这条 13.3 µs（实测中位）的整纹理拷贝整条消失。
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    // ★ CPU 侧计时：跳过时置 -1（**-1 = 本帧未拷贝**，与输出侧同口径）—— 绝不让"未拷贝"
-    //   以 0.0 的形式混进 copy_us 的样本分布里（那会被读成"耗时为 0"）。
-    std::int64_t in_copy_us = -1;
+    // ★ CPU 侧计时：跳过时与非采样帧均保持默认 -1（非采样帧不打印，所有输出行上
+    //   **-1 仍严格代表本帧未拷贝**，与输出侧同口径）—— 绝不让"未拷贝"以 0.0 混入样本。
     if (!inst.zc_in_ok)
     {
-        const std::uint64_t in_copy_t0 = qpc_us();
+        const bool measure_in_copy = c.gate_win8_jitter && ngx_log_enabled(blog::Level::Info);
+        const std::uint64_t in_copy_t0 = measure_in_copy ? qpc_us() : 0;
         ngxdiag::copy_gpu_begin_input(ctx);   // GPU 侧：起始时间戳（异步结果，不阻塞）
         ctx->CopyResource(inst.color.Get(), in.color);
         ngxdiag::copy_gpu_end_input(ctx);     // GPU 侧：结束时间戳 + 结束 disjoint 区间
         // 2026-11-28（审查 P2-1）：取样点必须与输出侧**同口径** —— 输出侧 copy_us 在
         //   copy_gpu_end 之后取，故这里也放到 copy_gpu_end 之后：两个方向的 CPU 计时都包含
         //   「结束时间戳入队」这一步，否则输入侧会少算一次 End 提交，两个数不可直接对照。
-        in_copy_us = static_cast<std::int64_t>(qpc_us() - in_copy_t0);
-        c.in_copy_us = in_copy_us;
+        if (measure_in_copy)
+            c.in_copy_us = static_cast<std::int64_t>(qpc_us() - in_copy_t0);
     }
     else
     {
@@ -6501,7 +6510,6 @@ static StepResult dispatch_step_inputs(DispatchContext &c)
 static StepResult dispatch_step_params(DispatchContext &c)
 {
     const ffx12::FrameInput &in = c.in;
-    const std::uint64_t frame_count = c.frame_count;
     NgxInstance &inst = *c.inst;
     const D3D11_TEXTURE2D_DESC &cdesc = c.cdesc;
     // ---- 第 10 步：写 §3.9.1 的十四行逐帧参数（协议 A：**不重写创建期七项**，§3.9.1a）----
@@ -6531,7 +6539,7 @@ static StepResult dispatch_step_params(DispatchContext &c)
     //   与其顺序逐字未动，`grep 'ngx_in jitter'` 的前缀与形状仍可解析。
     // ★ 2026-12-06：ngx_in 属 Info 档，前置 ngx_log_enabled(blog::Level::Info) 可在默认
     //   NgxLogLevel=1 或日志关闭时跳过块内 2 次只读 GetDesc()。
-    if (log_gate_win8_jitter(frame_count) && ngx_log_enabled(blog::Level::Info))
+    if (c.gate_win8_jitter && ngx_log_enabled(blog::Level::Info))
     {
         D3D11_TEXTURE2D_DESC ddesc {}, mdesc {};
         in.depth->GetDesc(&ddesc);
@@ -6661,12 +6669,22 @@ static StepResult dispatch_step_eval(DispatchContext &c)
     if (inst.zc_out_ok)
         om_guard.save_and_unbind(ctx);
 
-    const std::uint64_t eval_t0 = qpc_us();
+    // 2026-12-06：按日志门控 eval_us 采样。为保证首次失败行（前 8 次）的 eval_us 真实有效，
+    //   正常零失败稳态且 NgxLogLevel>=1 时起始 eval_t0 仍每帧取样，仅门控非采样成功帧的结束
+    //   qpc_us()；失败门控用 g_log_level>=1 && blog::active()（无锁，避免在 [Log.Categories]
+    //   开启时每帧经 blog::enabled() 触发互斥锁与查表），真正失败时由 log_ngx_core 走完整过滤。
+    const bool gate_eval_ok = log_gate_every1024(frame_count);
+    const bool gate_eval_fail = log_gate_fail8_every256(inst.eval_fail_total + 1u);
+    const bool want_eval_ok_log = gate_eval_ok && ngx_log_enabled(blog::Level::Info);
+    const bool want_eval_fail_time = gate_eval_fail && g_log_level >= 1 && blog::active();
+    const std::uint64_t eval_t0 = (want_eval_ok_log || want_eval_fail_time) ? qpc_us() : 0;
     // 2026-11-17：改走 SEH 守卫（§3.4.0）。g_eval 是厂商 DLL 实现，AV 会带走整进程；
     // 接住后返回 Fail，走下方既有的失败计数/设备丢失判定路径，不改正常语义。
     unsigned long eval_crash = 0;
     const NVSDK_NGX_Result rr = guarded_eval(ctx, inst.feature, g_params, nullptr, &eval_crash);
-    const std::uint64_t eval_us = qpc_us() - eval_t0;
+    const bool measure_eval_end =
+        (rr != NVSDK_NGX_Result_Success) ? want_eval_fail_time : want_eval_ok_log;
+    const std::uint64_t eval_us = measure_eval_end ? (qpc_us() - eval_t0) : 0;
 
     // eval 一返回就恢复 OM：成功/失败/异常三条路径都经过这里，恢复不依赖任何分支判断。
     //   （RAII 的析构仍是兜底：万一将来有人在下面加一条更早的 return，也不会把游戏的 OM
@@ -6732,7 +6750,7 @@ static StepResult dispatch_step_eval(DispatchContext &c)
                 static_cast<unsigned long long>(inst.eval_fail_total),
                 static_cast<unsigned long long>(instance_key));
 
-        if (log_gate_fail8_every256(inst.eval_fail_total))
+        if (want_eval_fail_time)
         {
             log_ngx_core(blog::Level::Error,
                          L"ngx_core eval ok=%d rc=0x%X eval_fail_total=%llu "
@@ -6795,10 +6813,15 @@ static StepResult dispatch_step_eval(DispatchContext &c)
     //   51.4 µs（实测中位，4K）的整纹理回写必须整条跳过。跳过不只是省时间，它还是**正确性**：
     //   池纹理这一帧根本没被写过内容，照旧拷回去等于用上一帧的旧图覆盖 NGX 刚写好的结果。
     //   ★ 成对跳过（begin/end 也不调用）；跳过的帧记一次 copy_gpu_skip，供 ngx_copy_gpu 行取证。
-    std::int64_t copy_us = -1;   // -1 = 本帧未拷贝（与 in_copy_us 同口径，不混进 0.0 的样本）
+    // 2026-12-06：此处保持独立求值而不复用 c.gate_win8_jitter，既令本步骤自包含，也保持
+    //   NgxShapeGuardTest T-19 g 腿对 dispatch 组内 log_gate_（4 处）的形态契约。
+    const bool gate_out_log = log_gate_win8_jitter(frame_count);
+    // -1 = 本帧未拷贝；非采样帧或低日志档位下亦保持默认 -1（不打印，输出行上 -1 仍严格代表未拷贝）。
+    std::int64_t copy_us = -1;
     if (!inst.zc_out_ok)
     {
-        const std::uint64_t copy_t0 = qpc_us();
+        const bool measure_out_copy = gate_out_log && ngx_log_enabled(blog::Level::Debug);
+        const std::uint64_t copy_t0 = measure_out_copy ? qpc_us() : 0;
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
         ngxdiag::copy_gpu_begin_output(ctx);   // GPU 侧：起始时间戳（异步结果，不阻塞）
 #endif
@@ -6806,7 +6829,8 @@ static StepResult dispatch_step_eval(DispatchContext &c)
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
         ngxdiag::copy_gpu_end_output(ctx);     // GPU 侧：结束时间戳 + 结束 disjoint 区间
 #endif
-        copy_us = static_cast<std::int64_t>(qpc_us() - copy_t0);
+        if (measure_out_copy)
+            copy_us = static_cast<std::int64_t>(qpc_us() - copy_t0);
     }
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     else
@@ -6817,7 +6841,7 @@ static StepResult dispatch_step_eval(DispatchContext &c)
 
     // ngx_out 行（§3.10.1 输出侧；逐帧 = **debug**；失败才用 error）
     // 采样周期同 ngx_in（kNgxJitterSamplePeriod），不复用 1024 闸门。
-    if (log_gate_win8_jitter(frame_count))
+    if (gate_out_log)
     {
         log_ngx_core(blog::Level::Debug, L"ngx_out copy out=%dx%d fmt=%d copy_us=%.1f",
                      static_cast<int>(inst.dw), static_cast<int>(inst.dh),
@@ -6831,7 +6855,7 @@ static StepResult dispatch_step_eval(DispatchContext &c)
     }
 
     // ngx_core eval 成功行（**info**；每 1024 帧一次，与抖动相位无关，故不跟随 kNgxJitterSamplePeriod）
-    if (log_gate_every1024(frame_count))
+    if (want_eval_ok_log)
     {
         log_ngx_core(blog::Level::Info,
                      L"ngx_core eval ok=%d rc=0x%X eval_fail_total=%llu "
