@@ -6,7 +6,7 @@
 > 条目关闭后直接删除；要留结论就移入文末「已解决」，并注明解决它的提交。
 > **章节号一经分配不再复用** —— 条目删除后编号留空（例如 13 之后直接是 16），因为代码注释按编号引用，重编号会让旧注释指向错误条目。
 
-最后更新：2026-12-05
+最后更新：2026-12-07
 
 ---
 
@@ -54,7 +54,7 @@
 **推进需要什么（2026-11-28 更新后）**：
 
 - **已完成**：上面「采用的方案」已落进代码，E1 证据见上。
-- **仍待 ①（实机 E2）**：该路径只在「合并派发不可用」时走，而 `g_merged_cs` 只由「合并 CS 编译/建对象
+- **仍待 ①（实机 E2）**：该路径只在「合并派发不可用」时走，而 `g_merged_cs`（现位于 `Dx11FsrBridge/NgxShaders.cpp`）只由「合并 CS 编译/建对象
   是否成功」决定，**没有任何运行时开关**能强制关掉合并派发 ⇒ 实机上无法主动进入这条路径做端到端验证。
   要补 E2，需要先加一个诊断入口（例如按 ini 键或环境变量跳过合并派发），而那本身是另一处改动。
 - **仍待 ②**：`NgxDepthScale` 取 1.0 / 2.0 的画面复测 —— 依赖 ① 的可达性。
@@ -63,8 +63,9 @@
   当前不可达，见 §16。
 
 **相关代码位置**：`Dx11FsrBridge/NgxBackend.cpp` 的 `NgxInstance::motion_cb` / `motion_cb_uploaded_flip`、
-`create_pool()`（两份 16 B 缓冲的创建）、`upload_cb()` / `upload_motion_cb()`、`dispatch_motion_cs()`、
-`dispatch_merged_cs()`、`release_pool_resources()`（两份缓冲一起复位）；
+`create_pool()`（两份 16 B 缓冲的创建）、`release_pool_resources()`（两份缓冲一起复位）；
+`Dx11FsrBridge/NgxShaders.h` 与 `Dx11FsrBridge/NgxShaders.cpp`（提交 `0f877e0` 拆出）的
+`upload_cb()` / `upload_motion_cb()`、`dispatch_motion_cs()`、`dispatch_merged_cs()`；
 `Dx11FsrBridge/Ffx12Backend.cpp` 的 `dispatch_gpu_shared()`（两次派发段，本次未动）；
 `Dx11FsrBridge/Ffx12ShaderSource.h` 的 `g_motion_decode_d11_hlsl` 与 `g_depth_motion_merged_hlsl`。
 
@@ -457,7 +458,7 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 
 **现状**
 
-- `Dx11FsrBridge/NgxParamGuard.h` 里有 `enum class ParamKind : unsigned char { unknown, u32, i32, f32, tex }`、`struct ParamSpec { const char *name; ParamKind kind; }`、**28 条** `inline constexpr ParamSpec kParamXxx{...}` 表项（名字 → kind 的编译期唯一表），以及 `template <ParamSpec Spec, typename T> set_typed(NVSDK_NGX_Parameter *, T, NgxGuardResult *)`：后者用 `static_assert` 钉住「表项 kind 不是 `unknown`」与「值类型等于 `kind_value_t<Spec.kind>`」，再经 `Setter<Spec.kind>::fn` 转发到裸 setter。
+- `Dx11FsrBridge/NgxParamSpec.h`（提交 `7cd0f50` 从 `NgxParamGuard.h` 拆出，并由 `NgxParamGuard.h` 包含）里定义了 `enum class ParamKind : unsigned char { unknown, u32, i32, f32, tex }`、`struct ParamSpec { const char *name; ParamKind kind; }`、**28 条** `inline constexpr ParamSpec kParamXxx{...}` 表项（名字 → kind 的编译期唯一表）与 `kind_value_t`；`Dx11FsrBridge/NgxParamGuard.h` 保留 `template <ParamSpec Spec, typename T> set_typed(NVSDK_NGX_Parameter *, T, NgxGuardResult *)` 与 `get_typed` / `Setter<K>` / `Getter<K>`：前者用 `static_assert` 钉住「表项 kind 不是 `unknown`」与「值类型等于 `kind_value_t<Spec.kind>`」，再经 `Setter<Spec.kind>::fn` 转发到裸 setter。
 - `Dx11FsrBridge/NgxBackend.cpp` 的 `apply_render_preset` 里 **6 处** Set 改成了 `set_typed<ngxguard::kParamPreset...>(...)`（`kParamPresetDLAA` / `kParamPresetQuality` / `kParamPresetBalanced` / `kParamPresetPerformance` / `kParamPresetUltraPerformance` / `kParamPresetUltraQuality`）；同文件的 `create_feature` 与 `dispatch` 的**非 tex 20 处已全部迁移**到 `set_typed`（2026-12-03，见本节后续条目）；**tex 9 处**（`create_feature` 4 处 + `dispatch` 5 处，后者含 reactive mask）已于 2026-12-05 迁到同文件的模板外壳 `set_tex<表项>` —— 形参仍是 `ID3D11Texture2D *`（比 `set_typed<tex>` 的 `ID3D11Resource *` 更严格，迁过去不放宽），参数名与 kind 只来自表项，外壳以 `static_assert(Spec.kind == ParamKind::tex, ...)` 钉住 tex 侧 kind。
 - 28 条表项的名字**全部**由表项取名：**23 个名字**（含 6 个 preset）的写入点走 `set_typed<表项>`，**5 个 tex 名字**（合计 9 个写入点）走同文件的 `set_tex<表项>`；调用点上已无 `NVSDK_NGX_Parameter_*` 宏**字面**写点（`query_dlss_optimal_range` 的 4 处与 tex 9 处均已于 2026-12-05 迁完）。「表项集合与调用点集合双向相等」由形状守卫的 **T-15**（`Dx11FsrBridge/NgxShapeGuardTest.cpp` 的 `check_t15`）维护：它把两侧各解析成一个 `名字|kind` 集合（`table_pairs` / `code_pairs`），两个方向各判一次「表里有、代码里没有」与「代码里有、表里没有」，并以 `code_matches` 为 0 做 fail-closed。这是**文本判据，不是编译期保证**。
 - 编译期守「任意 `set_typed<Spec>` 调用点：模板实参的 kind 与值类型一致」与「表项 kind ≠ `unknown`」；同 kind 互换（例如两个 i32 预设名写反）编译期与 T-15 的集合相等都看不出来 —— T-15 另有一条语义通道（typed 调用行下一条非空行若是 `NGX_VT_GUARD_LOG(<宏>, ...)`，该宏必须等于表项宏），它只在该日志行原地不动时把互换变红；调用行与日志行整体互换仍绿。tex 侧同形：`set_tex<表项>` 也纳入这条语义通道，并有 `tex_logs==9` 的覆盖闸门（9 条日志整批消失会红）。
@@ -515,7 +516,7 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 
 **相关代码位置**
 
-- `Dx11FsrBridge/NgxParamGuard.h` 的 `enum class ParamKind`、`struct ParamSpec`、28 条 `kParamXxx` 表项、`set_typed`、`Setter<K>::fn`、`kind_value_t`。
+- `Dx11FsrBridge/NgxParamSpec.h` 的 `enum class ParamKind`、`struct ParamSpec`、28 条 `kParamXxx` 表项、`kind_value_t`；`Dx11FsrBridge/NgxParamGuard.h` 的 `set_typed`、`get_typed`、`Setter<K>::fn`、`Getter<K>::fn`。
 - `Dx11FsrBridge/NgxBackend.cpp` 的 `apply_render_preset`（6 处已迁移）、`dispatch`（5 处 `set_tex<表项>`）、`create_feature`（4 处 `set_tex<表项>`）、`diag_check_create_params`（5 个 `get_typed` 回读）、`query_dlss_optimal_range`（4 处 `set_typed` + 2 处 `get_typed`）、`make_feature_input_key_from`。
 - `Dx11FsrBridge/NgxShapeGuardTest.cpp` 的 `check_t15`（表与调用点同集判据，靠 `table_pairs` / `code_pairs` 双向相等与 `code_matches` 的 fail-closed，另有 `NGX_VT_GUARD_LOG` 语义通道）；`check_t16`（`create_feature` 写入点 ↔ `CreateFeatureInputKey` 字段的双向交叉判据，含三张登记表）；`Dx11FsrBridge/NgxParamMap.h` 的 `CreateFeatureInputKey` 与 `same_feature_input_key`。
 
@@ -523,7 +524,7 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 
 ## 38. 收尾清理时判定「不划算」而留下的清理项（2026-12-04）
 
-**现状**：本轮重构的收尾清理已删掉 460 行死代码与重复代码（`NgxBackend.cpp` 7276 → 6816；此后「四条静默失败路径补限频日志」再 +55 行；2026-12-06 再把十入口绑定与校验两份清单合并为一份、随后按需选用无 reactive 写回的 CS 变体并缓存深度视图 desc，当前 **7012**），下面三组（原第一组已于 2026-12-05 完成，见文末「已解决」）经实测判定「收益与风险不匹配」而**主动留下**，不是遗漏。
+**现状**：本轮重构的收尾清理已删掉 460 行死代码与重复代码（`NgxBackend.cpp` 7276 → 6816；此后「四条静默失败路径补限频日志」再 +55 行；2026-12-06 再把十入口绑定与校验两份清单合并为一份、随后按需选用无 reactive 写回的 CS 变体并缓存深度视图 desc，至 7012 行；2026-12-07 提交 `0f877e0` 拆出 ComputeShader 编译与派发至 `Dx11FsrBridge/NgxShaders.h/.cpp`、提交 `a8508ed` 拆出 Provider 探测与十入口绑定至 `Dx11FsrBridge/NgxProviderProbe.h/.cpp`，当前 `NgxBackend.cpp` 为 **6385** 行），下面三组（原第一组已于 2026-12-05 完成，见文末「已解决」）经实测判定「收益与风险不匹配」而**主动留下**，不是遗漏。
 
 **二、`feature_fail_key_valid` 的三次读取（约 −2 行）**
 - 现状：同一条件在 3 行里各读一次；可压成一个局部量。
@@ -535,14 +536,14 @@ ngx_inst reuse skip reason=resources_invalid feature=%d pool=%d from=0x%llX to=0
 - 另一个小块（`dispatch_step_zerocopy` 里的探针调用）**不能**去掉 `#if`：它外层是 `zero_copy_requested()` + 原子读，release 下若保留调用会变成每帧两次原子读 —— 违反热路径红线。
 - 推进需要：按段独立评估；`sample_1x1_zero` + `diag_check_create_params` 那一段与 `dispatch_step_eval` 内的四段这两块必须先改判据（T-15 的文件范围、T-19 的腿 h 期望值），属于「改判据比改代码多」的典型。
 
-**四、剩余去重项（SEH 样板 7 处 / 三段 `D3DCompile` / 三条 CS 派发 / 深度格式映射 / `shutdown_all` 与 `destroy_instance` / 十入口三张清单 / 两个 provider 枚举 / 两处小重复）**
-- 现状：每条都逐行比对到「只差一个标识符」的粒度，但每条都要改**release 热路径**代码（SEH 包装、CS 派发、设备关停），且每条都会动到 1–3 条账本或形状判据。
-- **实测教训**：唯一做掉的一条（两张位名表合并）估算 −25 行，实际 **−8 行** —— 因为公共实现自身 37 行。其余条目的「可减行数」同样是上限而非净收益，按同比例折算，这些剩余去重项合计 433 行的估算可能只有一半。
+**四、剩余去重项（SEH 样板 7 处 / 深度格式映射 / `shutdown_all` 与 `destroy_instance` / 两个 provider 枚举 / 两处小重复；原 `D3DCompile` 3 段已并入 `NgxShaders.cpp` 共用编译辅助函数，三条 CS 派发已独立至 `NgxShaders.cpp`，十入口绑定与 Provider 探测已独立至 `NgxProviderProbe.h/.cpp`）**
+- 现状：留在 `NgxBackend.cpp` 的条目逐行比对到「只差一个标识符」的粒度，但每条都要改**release 热路径**代码（SEH 包装、设备关停等），且每条都会动到 1–3 条账本或形状判据。
+- **实测教训**：唯一做掉的一条（两张位名表合并）估算 −25 行，实际 **−8 行** —— 因为公共实现自身 37 行。其余条目的「可减行数」同样是上限而非净收益，按同比例折算，剩余去重项的可省行数远低于最初估算。
 - 推进需要：逐条单独走 L1（计划 + 审核 + 实测），不建议打包做。
 
 **影响（三组合计）**：不改不影响正确性；它们只是「还能再瘦一点」的空间。
 
-**相关代码**：`Dx11FsrBridge/NgxBackend.cpp`、`Dx11FsrBridge/NgxParamGuard.h`、`Dx11FsrBridge/NgxDecisionsTest.cpp`、`Dx11FsrBridge/NgxShapeGuardTest.cpp`。
+**相关代码**：`Dx11FsrBridge/NgxBackend.cpp`、`Dx11FsrBridge/NgxShaders.h`、`Dx11FsrBridge/NgxShaders.cpp`、`Dx11FsrBridge/NgxProviderProbe.h`、`Dx11FsrBridge/NgxProviderProbe.cpp`、`Dx11FsrBridge/NgxParamGuard.h`、`Dx11FsrBridge/NgxParamSpec.h`、`Dx11FsrBridge/NgxDecisionsTest.cpp`、`Dx11FsrBridge/NgxShapeGuardTest.cpp`。
 
 ---
 
