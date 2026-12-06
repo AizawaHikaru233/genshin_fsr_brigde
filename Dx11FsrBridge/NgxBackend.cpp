@@ -4878,204 +4878,119 @@ static bool ensure_instance(std::uint64_t key, ID3D11Device *dev,
     return true;
 }
 
+enum class CsBuildResult
+{
+    Ok,
+    CompileFailed,
+    CreateFailed,
+};
+
+// 2026-12-06（M-4a）：5 条 ComputeShader 编译 + CreateComputeShader 收拢到单一辅助函数：
+//   - 用 ComPtr<ID3DBlob> 托管 code / err，消除手动 Release 遗漏风险；
+//   - 统一保留各阶段的日志格式与不对称后缀口径；
+//   - 入口先 out_cs.Reset()，任何失败路径都保证输出参数为空。
+static CsBuildResult compile_cs(const char *hlsl, std::size_t hlsl_len,
+                                const char *source_name, const D3D_SHADER_MACRO *macros,
+                                const wchar_t *stage_name,
+                                const wchar_t *compile_fail_suffix,
+                                const wchar_t *create_fail_suffix,
+                                ComPtr<ID3D11ComputeShader> &out_cs)
+{
+    out_cs.Reset();
+    ComPtr<ID3DBlob> code;
+    ComPtr<ID3DBlob> err;
+    const HRESULT hr = D3DCompile(hlsl, hlsl_len, source_name, macros, nullptr,
+                                  "main", "cs_5_0", 0, 0,
+                                  code.ReleaseAndGetAddressOf(),
+                                  err.ReleaseAndGetAddressOf());
+    // ★ 判 hr 且判 code 非空：失败时 code == nullptr，
+    //   紧接着的 code->GetBufferPointer() 是【空指针解引用 ⇒ 崩溃】。
+    if (FAILED(hr) || !code)
+    {
+        log_ngx_error(L"ngx_core compile fail stage=%s hr=0x%08X%s",
+                      stage_name, static_cast<unsigned>(hr),
+                      compile_fail_suffix ? compile_fail_suffix : L"");
+        if (err && err->GetBufferPointer() && err->GetBufferSize() > 0)
+            OutputDebugStringA(static_cast<const char *>(err->GetBufferPointer()));
+        return CsBuildResult::CompileFailed;
+    }
+
+    const HRESULT hr2 = g_device
+        ? g_device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(),
+                                        nullptr, out_cs.ReleaseAndGetAddressOf())
+        : E_POINTER;
+    if (FAILED(hr2) || !out_cs)
+    {
+        out_cs.Reset();
+        log_ngx_error(L"ngx_core create_cs fail stage=%s hr=0x%08X%s",
+                      stage_name, static_cast<unsigned>(hr2),
+                      create_fail_suffix ? create_fail_suffix : L"");
+        return CsBuildResult::CreateFailed;
+    }
+    return CsBuildResult::Ok;
+}
+
 static bool ensure_shaders()
 {
     if (g_shaders_ready) return true;
     if (g_shader_compile_failed || g_shader_object_failed) return false;
 
-    // 深度提取：ffx12::g_depth_extract_hlsl（从 Ffx12ShaderSource.h 来）
+    // 1) 深度提取（必选）：ffx12::g_depth_extract_hlsl（从 Ffx12ShaderSource.h 来）
+    const CsBuildResult depth_rc = compile_cs(
+        ffx12::g_depth_extract_hlsl, sizeof(ffx12::g_depth_extract_hlsl) - 1,
+        "ngx_depth_extract", nullptr, L"depth", L"", L"", g_depth_cs);
+    if (depth_rc != CsBuildResult::Ok)
     {
-        ID3DBlob *code = nullptr, *err = nullptr;
-        const HRESULT hr = D3DCompile(ffx12::g_depth_extract_hlsl,
-                                      sizeof(ffx12::g_depth_extract_hlsl) - 1,
-                                      "ngx_depth_extract", nullptr, nullptr,
-                                      "main", "cs_5_0", 0, 0, &code, &err);
-        // ★ 判 hr 且判 code 非空：失败时 code == nullptr，
-        //   紧接着的 code->GetBufferPointer() 是【空指针解引用 ⇒ 崩溃】。
-        if (FAILED(hr) || !code)
-        {
-            log_ngx_error(L"ngx_core compile fail stage=depth hr=0x%08X", static_cast<unsigned>(hr));
-            if (err)
-            {
-                OutputDebugStringA(static_cast<const char *>(err->GetBufferPointer()));
-                err->Release();
-            }
-            if (code) code->Release();
+        if (depth_rc == CsBuildResult::CompileFailed)
             g_shader_compile_failed = true;
-            return false;
-        }
-        if (err)
-        {
-            err->Release();
-            err = nullptr;
-        }
-
-        const HRESULT hr2 = g_device->CreateComputeShader(
-            code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g_depth_cs);
-        code->Release();
-        code = nullptr;
-        if (FAILED(hr2))
-        {
-            log_ngx_error(L"ngx_core create_cs fail stage=depth hr=0x%08X", static_cast<unsigned>(hr2));
+        else
             g_shader_object_failed = true;
-            return false;
-        }
+        return false;
     }
 
-    // motion 解码：**只编默认变体**（FFX12_MOTION_RAW / FFX12_MOTION_DEADZONE 都不定义）
+    // 2) motion 解码（必选）：**只编默认变体**（FFX12_MOTION_RAW / FFX12_MOTION_DEADZONE 都不定义）
+    const D3D_SHADER_MACRO motion_macros[] = { { nullptr, nullptr } };   // 空宏表
+    const CsBuildResult motion_rc = compile_cs(
+        ffx12::g_motion_decode_d11_hlsl, sizeof(ffx12::g_motion_decode_d11_hlsl) - 1,
+        "ngx_motion_decode", motion_macros, L"motion", L"", L"", g_motion_cs);
+    if (motion_rc != CsBuildResult::Ok)
     {
-        ID3DBlob *code = nullptr, *err = nullptr;
-        const D3D_SHADER_MACRO macros[] = { { nullptr, nullptr } };   // 空宏表
-        const HRESULT hr = D3DCompile(ffx12::g_motion_decode_d11_hlsl,
-                                      sizeof(ffx12::g_motion_decode_d11_hlsl) - 1,
-                                      "ngx_motion_decode", macros, nullptr,
-                                      "main", "cs_5_0", 0, 0, &code, &err);
-        if (FAILED(hr) || !code)
-        {
-            log_ngx_error(L"ngx_core compile fail stage=motion hr=0x%08X", static_cast<unsigned>(hr));
-            if (err)
-            {
-                OutputDebugStringA(static_cast<const char *>(err->GetBufferPointer()));
-                err->Release();
-            }
-            if (code) code->Release();
+        // 2026-12-06（M-4a）：第 2 阶段失败会触发 g_release_all，此后不再进入 shutdown_all()；
+        //   必须原子回滚第 1 阶段已创建的 g_depth_cs，避免在全局放手期间泄漏设备级 shader 对象。
+        g_depth_cs.Reset();
+        if (motion_rc == CsBuildResult::CompileFailed)
             g_shader_compile_failed = true;
-            return false;
-        }
-        if (err)
-        {
-            err->Release();
-            err = nullptr;
-        }
-
-        const HRESULT hr2 = g_device->CreateComputeShader(
-            code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g_motion_cs);
-        code->Release();
-        code = nullptr;
-        if (FAILED(hr2))
-        {
-            log_ngx_error(L"ngx_core create_cs fail stage=motion hr=0x%08X", static_cast<unsigned>(hr2));
+        else
             g_shader_object_failed = true;
-            return false;
-        }
+        return false;
     }
 
-    // 合并变体（2026-11-27）：深度提取 + motion 默认解码，一次派发写完三张 UAV。
+    // 3) 合并变体（2026-11-27，可选）：深度提取 + motion 默认解码，一次派发写完三张 UAV。
     // ★ 失败**不锁存、不返回 false**：上面两条独立 CS 都还在，缺它只是每帧退回两次派发。
     //   若把它算进 g_shader_compile_failed / g_shader_object_failed，等于用一个可选优化
     //   把整个 NGX 后端判死 —— 动作强度超过证据强度（§五.1）。
-    {
-        ID3DBlob *code = nullptr, *err = nullptr;
-        const HRESULT hr = D3DCompile(ffx12::g_depth_motion_merged_hlsl,
-                                      sizeof(ffx12::g_depth_motion_merged_hlsl) - 1,
-                                      "ngx_depth_motion_merged", nullptr, nullptr,
-                                      "main", "cs_5_0", 0, 0, &code, &err);
-        if (FAILED(hr) || !code)
-        {
-            log_ngx_error(L"ngx_core compile fail stage=merged hr=0x%08X (退回两次派发)",
-                          static_cast<unsigned>(hr));
-            if (err)
-            {
-                OutputDebugStringA(static_cast<const char *>(err->GetBufferPointer()));
-                err->Release();
-            }
-            if (code) code->Release();
-        }
-        else
-        {
-            if (err)
-            {
-                err->Release();
-                err = nullptr;
-            }
-            const HRESULT hr2 = g_device->CreateComputeShader(
-                code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g_merged_cs);
-            code->Release();
-            code = nullptr;
-            if (FAILED(hr2))
-            {
-                g_merged_cs.Reset();
-                log_ngx_error(L"ngx_core create_cs fail stage=merged hr=0x%08X (退回两次派发)",
-                              static_cast<unsigned>(hr2));
-            }
-        }
-    }
+    (void)compile_cs(
+        ffx12::g_depth_motion_merged_hlsl, sizeof(ffx12::g_depth_motion_merged_hlsl) - 1,
+        "ngx_depth_motion_merged", nullptr, L"merged",
+        L" (退回两次派发)", L" (退回两次派发)", g_merged_cs);
 
-    // ---- 可选变体（2026-12-06）：无 reactive 写回 ----
+    // 4/5) 可选变体（2026-12-06）：无 reactive 写回。
     // ★ 失败不锁存、不返回 false：与上面合并 CS 同属可选优化（§五.1 动作强度不超证据强度）。
+    // ★ 2026-12-06（M-4a）：g_use_reactive 在 load_config() 之后全程只读不变；启用 reactive 时
+    //   g_merged_2uav / g_motion_1uav 恒为 false，跳过编译这两条不会被派发的死 shader。
+    if (!g_use_reactive)
     {
-        ID3DBlob *code = nullptr, *err = nullptr;
-        const D3D_SHADER_MACRO macros[] = { { "FFX12_MERGED_NO_REACTIVE", "1" }, { nullptr, nullptr } };
-        const HRESULT hr = D3DCompile(ffx12::g_depth_motion_merged_hlsl,
-                                      sizeof(ffx12::g_depth_motion_merged_hlsl) - 1,
-                                      "ngx_depth_motion_merged_2uav", macros, nullptr,
-                                      "main", "cs_5_0", 0, 0, &code, &err);
-        if (FAILED(hr) || !code)
-        {
-            log_ngx_error(L"ngx_core compile fail stage=merged_2uav hr=0x%08X (保留写 reactive 版本)",
-                          static_cast<unsigned>(hr));
-            if (err)
-            {
-                OutputDebugStringA(static_cast<const char *>(err->GetBufferPointer()));
-                err->Release();
-            }
-            if (code) code->Release();
-        }
-        else
-        {
-            if (err)
-            {
-                err->Release();
-                err = nullptr;
-            }
-            const HRESULT hr2 = g_device->CreateComputeShader(
-                code->GetBufferPointer(), code->GetBufferSize(), nullptr,
-                &g_merged_cs_no_reactive);
-            code->Release();
-            code = nullptr;
-            if (FAILED(hr2))
-            {
-                g_merged_cs_no_reactive.Reset();
-                log_ngx_error(L"ngx_core create_cs fail stage=merged_2uav hr=0x%08X", static_cast<unsigned>(hr2));
-            }
-        }
-    }
-    {
-        ID3DBlob *code = nullptr, *err = nullptr;
-        const D3D_SHADER_MACRO macros[] = { { "FFX12_MOTION_NO_REACTIVE", "1" }, { nullptr, nullptr } };
-        const HRESULT hr = D3DCompile(ffx12::g_motion_decode_d11_hlsl,
-                                      sizeof(ffx12::g_motion_decode_d11_hlsl) - 1,
-                                      "ngx_motion_decode_1uav", macros, nullptr,
-                                      "main", "cs_5_0", 0, 0, &code, &err);
-        if (FAILED(hr) || !code)
-        {
-            log_ngx_error(L"ngx_core compile fail stage=motion_1uav hr=0x%08X (保留写 reactive 版本)",
-                          static_cast<unsigned>(hr));
-            if (err)
-            {
-                OutputDebugStringA(static_cast<const char *>(err->GetBufferPointer()));
-                err->Release();
-            }
-            if (code) code->Release();
-        }
-        else
-        {
-            if (err)
-            {
-                err->Release();
-                err = nullptr;
-            }
-            const HRESULT hr2 = g_device->CreateComputeShader(
-                code->GetBufferPointer(), code->GetBufferSize(), nullptr,
-                &g_motion_cs_no_reactive);
-            code->Release();
-            code = nullptr;
-            if (FAILED(hr2))
-            {
-                g_motion_cs_no_reactive.Reset();
-                log_ngx_error(L"ngx_core create_cs fail stage=motion_1uav hr=0x%08X", static_cast<unsigned>(hr2));
-            }
-        }
+        const D3D_SHADER_MACRO merged_2uav_macros[] = { { "FFX12_MERGED_NO_REACTIVE", "1" }, { nullptr, nullptr } };
+        (void)compile_cs(
+            ffx12::g_depth_motion_merged_hlsl, sizeof(ffx12::g_depth_motion_merged_hlsl) - 1,
+            "ngx_depth_motion_merged_2uav", merged_2uav_macros, L"merged_2uav",
+            L" (保留写 reactive 版本)", L"", g_merged_cs_no_reactive);
+
+        const D3D_SHADER_MACRO motion_1uav_macros[] = { { "FFX12_MOTION_NO_REACTIVE", "1" }, { nullptr, nullptr } };
+        (void)compile_cs(
+            ffx12::g_motion_decode_d11_hlsl, sizeof(ffx12::g_motion_decode_d11_hlsl) - 1,
+            "ngx_motion_decode_1uav", motion_1uav_macros, L"motion_1uav",
+            L" (保留写 reactive 版本)", L"", g_motion_cs_no_reactive);
     }
 
     // ★ 选型：打的是**实际生效**值（编译失败则 false ⇒ 走写 reactive 的版本）。
