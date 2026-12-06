@@ -46,6 +46,7 @@
 #include <limits>         // std::numeric_limits<float>::quiet_NaN()（cb_uploaded_* 初值）
 #include <mutex>          // std::once_flag / std::call_once（ngx_vt_guard armed 行只打一次，T3a）
 #include <string>         // std::wstring / std::string（flags_to_string / warn_to_string）
+#include <string_view>    // std::string_view（vlog_ngx 直传 blog::write，避免临时 std::string 分配）
 #include <type_traits>
 #include <vector>         // g_feature_dirs / g_feature_dir_ptrs
 
@@ -871,6 +872,18 @@ static int ngx_level_of(blog::Level lv)
     }
 }
 
+// 2026-12-06：合并两级日志闸门（NgxLogLevel 档位 + blog::enabled），
+//   供日志入口与热路径调用点在格式化 / UTF-8 转换 / 额外 D3D 查询前早退。
+static bool ngx_log_enabled(blog::Level lv)
+{
+    if (g_log_level <= 0)
+        return false;
+    const int req = ngx_level_of(lv);
+    if (req <= 0 || req > g_log_level)
+        return false;
+    return blog::enabled(lv, blog::cat::upscale);
+}
+
 // 宽 → 窄（UTF-8）后交给 blog::write。**不手写逐字符截断**：路径里可能有中文
 // （部署现场就是 ...\原神解帧FSR插件包\payload\Bridge），截断会打出乱码路径。
 // 只在主线程调用（§3.9A.1 要点 5）；回调线程走 ngx_log_cb 的 const char* 直通。
@@ -885,15 +898,13 @@ static void vlog_ngx(blog::Level lv, const wchar_t *fmt, va_list args)
                                       static_cast<int>(sizeof(narrow)), nullptr, nullptr);
     if (n <= 0)
         return;   // 转换失败（缓冲不足等）：宁可不打，也不打半条
-    blog::write(lv, blog::cat::upscale, std::string(narrow, static_cast<std::size_t>(n - 1)));
+    blog::write(lv, blog::cat::upscale, std::string_view(narrow, static_cast<std::size_t>(n - 1)));
 }
 
 void log_ngx_core(blog::Level lv, const wchar_t *fmt, ...)
 {
-    if (g_log_level <= 0)
-        return;                                    // NgxLogLevel=0 全关（§3.10.3 / 要点 1）
-    if (ngx_level_of(lv) > g_log_level)
-        return;                                    // 只有 lv 的档位 <= g_log_level 才输出
+    if (!ngx_log_enabled(lv))
+        return;                                    // NgxLogLevel 档位 + blog::enabled 两级前置早退
     va_list args;
     va_start(args, fmt);
     vlog_ngx(lv, fmt, args);
@@ -902,7 +913,7 @@ void log_ngx_core(blog::Level lv, const wchar_t *fmt, ...)
 
 void log_ngx_error(const wchar_t *fmt, ...)
 {
-    if (g_log_level <= 0)
+    if (!ngx_log_enabled(blog::Level::Error))
         return;
     // ★★ 2026-11-09（计数闸门复核）：**本函数不做任何计数闸门**。
     //   缺陷原状（已删除）：这里曾有一个 static std::atomic_uint64_t，**所有**调用点共用，
@@ -982,15 +993,18 @@ void log_ngx_error_throttled(const wchar_t *fmt, ...)
     //     ① 本槽的计数从 0 起（count 是该特化的静态局部变量，n 由 1 开始）；
     //     ② 该槽只被一个调用点使用 —— 撞槽（见上方"残余"）会让共享槽的第二个调用点
     //        首现时 n 已 >8 且通常不是 1024 的倍数 ⇒ 被吞；
-    //     ③ 日志链路的其它闸门放行：vlog_ngx 本身只做 g_log_level 档位闸门，
-    //        但 blog::write 还有一层 enabled()，可用 [Log] 分类覆盖把 upscale 关掉
-    //        （BridgeLogger.cpp:394-403）。那种配置下"首现必打"也不成立。
+    //     ③ 日志链路的其它闸门放行：本函数在进入 vlog_ngx 前即先判 g_log_level 与
+    //        blog::enabled()，blog::write 内部亦有 enabled() 兜底；若 [Log] 分类覆盖把
+    //        upscale 关掉，那种配置下"首现必打"也不成立。
     // ★ 上界是「本槽重复错误打多少条」的预算，不是「哪些错误能打」的白名单 —— 这正是
     //   旧实现弄错的地方：它把预算做成了全局的，于是新种类错误被当成"第 33 条重复"吞掉。
     // ★ 计数器是**槽级**的（每个枚举子一份），所以 n 的语义严格说是「本槽第几次」，不是
     //   「本调用点第几次」；两者只在"一个槽只被一个调用点使用"时重合，而那是本文件的常态。
     //   由此"首现必打"成立。
     if (n > 8 && (n % 1024) != 0)
+        return;
+
+    if (!blog::enabled(blog::Level::Error, blog::cat::upscale))
         return;
 
     va_list args;
@@ -6515,7 +6529,9 @@ static StepResult dispatch_step_params(DispatchContext &c)
     // ★ 2026-11-28：尾部字段 copy_us = 第 7 步输入颜色整纹理拷贝的耗时（µs，同一 qpc_us()），
     //   与 ngx_out 行同口径；**只在诊断构建存在**（发布构建连这段字面量都不编译）⇒ 既有字段
     //   与其顺序逐字未动，`grep 'ngx_in jitter'` 的前缀与形状仍可解析。
-    if (log_gate_win8_jitter(frame_count))
+    // ★ 2026-12-06：ngx_in 属 Info 档，前置 ngx_log_enabled(blog::Level::Info) 可在默认
+    //   NgxLogLevel=1 或日志关闭时跳过块内 2 次只读 GetDesc()。
+    if (log_gate_win8_jitter(frame_count) && ngx_log_enabled(blog::Level::Info))
     {
         D3D11_TEXTURE2D_DESC ddesc {}, mdesc {};
         in.depth->GetDesc(&ddesc);
