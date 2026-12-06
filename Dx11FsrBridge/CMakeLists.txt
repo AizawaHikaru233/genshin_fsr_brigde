@@ -459,6 +459,16 @@ fsrbridge_configure_test(NgxDepthSrvFmtTest)
 target_include_directories(NgxDepthSrvFmtTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME NgxDepthSrvFmtTest COMMAND NgxDepthSrvFmtTest)
 
+# ---- NgxConfigParseTest：INI 十进制浮点解析的纯函数 + Win32 集成测试 ----
+# `NgxConfigParse.h` 零 D3D / 零 NGX / 零全局状态，测试仅额外验证 GetPrivateProfileStringW
+# 的真实返回口径（截断/引号/UTF-16LE BOM/缺键默认值），默认构建即编译。
+add_executable(NgxConfigParseTest
+    NgxConfigParseTest.cpp
+)
+fsrbridge_configure_test(NgxConfigParseTest)
+target_include_directories(NgxConfigParseTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME NgxConfigParseTest COMMAND NgxConfigParseTest)
+
 # ---- NgxShapeGuardTest：NGX 决策层的结构形状回归守卫（阶段 2a）----
 # 与上述四个 target 同性质：只读 10 个源文件的**文本**（外加 NgxFeatureGate.h 的纯函数），
 # 零 D3D / 零 NGX / 零全局 / 零 I/O，因此不需要任何开关，默认构建即编译。

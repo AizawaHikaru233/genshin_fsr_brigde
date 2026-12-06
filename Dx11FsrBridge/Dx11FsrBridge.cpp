@@ -23,6 +23,8 @@
 // 本 TU 只把"已算好的归一化 jitter / 配置值"喂进去，公式在 NgxParamMap.cpp。
 // ★ 无条件 include：本头只依赖 <cstdint>，OFF 构型同样安全（同上面 NgxBackend.h 的口径）。
 #include "NgxParamMap.h"
+// 2026-12-06：INI 十进制浮点解析，仅依赖标准库，NGX OFF 构型同样安全。
+#include "NgxConfigParse.h"
 #include "Fsr2InputDump.h"
 #include "BridgeLogger.h"
 #include "PerfProbe.h"
@@ -4755,14 +4757,18 @@ void load_config()
     // ⚠️ 要不要非 1.0 必须实机 A/B 决定（关/开各跑一次，看 dlss_depth_extract_skipped
     //    与画面拖影），本键只负责把旋钮接出来，不预设答案。
     {
-        wchar_t ds_buf[32] {};
-        GetPrivateProfileStringW(L"Dx11FsrBridge", L"NgxDepthScale", L"1.0", ds_buf,
-                                 static_cast<DWORD>(std::size(ds_buf)), config_path.c_str());
+        wchar_t ds_buf[64] {};
+        const DWORD ds_len = GetPrivateProfileStringW(L"Dx11FsrBridge", L"NgxDepthScale", L"1.0", ds_buf,
+                                                      static_cast<DWORD>(std::size(ds_buf)), config_path.c_str());
         // 上下界与 ngx::set_depth_scale 内部校验一致（>0 且 <=64），这里不重复 clamp 上限，
         // 由 setter 统一裁决；非法值时它记 depth_scale_invalid 位，告警随 ensure_init 的
         // "ngx_core config_warn bits=…" 一行输出 —— **不是**在这里或 setter 里打，
         // 因为本函数跑在 blog::init() 之前，此刻任何日志都会被丢弃。
-        ngx::set_depth_scale(std::wcstof(ds_buf, nullptr));
+        // 2026-12-06：接住 ds_len 并走纯 ASCII + std::from_chars 解析，以拦截尾随垃圾、缓冲区截断、
+        // 十六进制及非 C locale 误拒；解析失败时传 0.0f 触发 setter 的 depth_scale_invalid 告警。
+        const ngx_config::FloatParseResult ds_parsed =
+            ngx_config::parse_ini_decimal_float(ds_buf, static_cast<std::size_t>(ds_len), std::size(ds_buf));
+        ngx::set_depth_scale(ds_parsed.ok ? ds_parsed.value : 0.0f);
     }
 
     // ---- 键 8：NgxLogLevel（默认 1；0=全关 1=error 2=info 3=debug）----

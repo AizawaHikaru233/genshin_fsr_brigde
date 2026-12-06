@@ -245,7 +245,7 @@ jobs:
           # 且 add_executable 未用 EXCLUDE_FROM_ALL ⇒ `cmake --build build-on` 已把它们编出来，
           # 因此本 step 不需要任何额外 CMake 开关。
           $expected = @('NgxParamMapTest', 'NgxProviderPickTest', 'NgxFeatureGateTest',
-                        'NgxDepthSrvFmtTest', 'NgxShapeGuardTest',
+                        'NgxDepthSrvFmtTest', 'NgxConfigParseTest', 'NgxShapeGuardTest',
                         'NgxShapeGuardTestSelfCheck', 'NgxDecisionsTest',
                         'NgxDecisionsLedgerSelftest')
           # 闸门 1：这些测试**确实被注册**。--no-tests=error 只能拦「一个都没有」，
@@ -267,7 +267,7 @@ jobs:
                   throw "test '$n' did not report Passed"
               }
           }
-          Write-Host '8/8 NGX unit tests passed'
+          Write-Host '9/9 NGX unit tests passed'
 
       - name: Verify NGX symbols present
         shell: pwsh
