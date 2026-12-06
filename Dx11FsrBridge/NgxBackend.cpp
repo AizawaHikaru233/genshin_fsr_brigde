@@ -1247,6 +1247,30 @@ static void NVSDK_CONV ngx_log_cb(const char *message,
 // 路径工具（§3.4.4 / §3.4.5）
 // ============================================================================
 
+// 2026-12-06：GetModuleFileNameW 的返回值 == 缓冲长度表示「被截断」，不是「路径就这么长」。
+//   原先三处都用 MAX_PATH(260) 的栈缓冲并把 n >= MAX_PATH 当失败 ⇒ 长路径下取不到本可取到的路径
+//   （自身目录失败会让特征目录整段跳过；entry 路径失败则日志只能打 unknown）。
+//   ★ 成功条件必须是 n != 0 && n < size：只写 n < size 会把 n == 0 的真失败误判成成功。
+//   ★ 缓冲在堆上增长（最高约 64 KB），只在截断时倍增，n == 0 立即放弃。
+static std::wstring module_path(HMODULE mod)
+{
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;)
+    {
+        const DWORD n = GetModuleFileNameW(mod, buf.data(), static_cast<DWORD>(buf.size()));
+        if (n == 0)
+            return std::wstring {};
+        if (n < buf.size())
+        {
+            buf.resize(n);
+            return buf;
+        }
+        if (buf.size() >= 32768u)
+            return std::wstring {};
+        buf.resize(buf.size() * 2);
+    }
+}
+
 // 本 DLL 所在目录（**不含**尾部分隔符）。
 // ★ 必须 GetModuleHandleExW(FROM_ADDRESS)：GetModuleFileNameW(nullptr, …) 取到的是**宿主 exe**
 //   （Ffx12Backend.cpp 里「GetModuleFileNameW(nullptr) 取到宿主 exe」那条注释是同一教训；
@@ -1260,11 +1284,9 @@ static std::wstring self_module_dir()
         self == nullptr)
         return std::wstring {};
 
-    wchar_t path[MAX_PATH] {};
-    const DWORD n = GetModuleFileNameW(self, path, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH)
+    const std::wstring full = module_path(self);
+    if (full.empty())
         return std::wstring {};
-    const std::wstring full(path, path + n);
     const std::size_t slash = full.find_last_of(L"\\/");
     return slash == std::wstring::npos ? std::wstring {} : full.substr(0, slash);
 }
@@ -1403,12 +1425,11 @@ static std::wstring resolve_dlss_dll_path(const wchar_t **source)
     const HMODULE loaded = GetModuleHandleW(L"nvngx_dlss.dll");
     if (loaded != nullptr)
     {
-        wchar_t path[MAX_PATH] {};
-        const DWORD n = GetModuleFileNameW(loaded, path, MAX_PATH);
-        if (n != 0 && n < MAX_PATH)
+        const std::wstring path = module_path(loaded);
+        if (!path.empty())
         {
             if (source != nullptr) *source = L"loaded";
-            return std::wstring(path, path + n);
+            return path;
         }
     }
 
@@ -1660,12 +1681,11 @@ static bool bind_entries_from(HMODULE module, std::string *missing)
     //     （注册表 → 裸名装载 → 枚举已装载模块），只有走到这里才代表 10 个导出**齐全**；
     //     放在这里天然满足"后写覆盖前写"⇒ 全局里永远是**最后成功绑定**的那个模块，
     //     也就是 hit 最终采纳的 provider。在调用点记则会把中途失败的候选也写进去。
-    wchar_t entry_path[MAX_PATH] {};
-    const DWORD entry_n = GetModuleFileNameW(module, entry_path, MAX_PATH);
+    const std::wstring entry_path = module_path(module);
     // 取不到（0 或截断）时清空，让 init 行打 entry=(unknown)，不留下上一次的旧值。
     g_entry_module_path.clear();
-    if (entry_n != 0 && entry_n < MAX_PATH)
-        g_entry_module_path.assign(entry_path, entry_path + entry_n);
+    if (!entry_path.empty())
+        g_entry_module_path.assign(entry_path);
     return true;
 }
 
