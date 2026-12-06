@@ -54,7 +54,6 @@
 #include <d3d11.h>        // ID3D11Device / ID3D11DeviceContext / ID3D11Texture2D
 #include <dxgi.h>         // IDXGIAdapter / IDXGIDevice（GetFeatureRequirements 反查）
 #include <shlobj.h>       // ★ T-2 增（§3.4.4）：SHGetKnownFolderPath / FOLDERID_LocalAppData
-#include <tlhelp32.h>     // ★ B154 增：CreateToolhelp32Snapshot / Module32FirstW（枚举已加载的 provider）
 #include <wrl/client.h>   // Microsoft::WRL::ComPtr
 
 // ---- ③ 本项目 ----
@@ -81,6 +80,7 @@
 // 由 NgxParamMapTest.cpp 做离线位级回归（NGX=OFF 也能构建）。
 #include "NgxParamMap.h"
 #include "NgxProviderPick.h"   // 实现来源选择（纯函数，零平台依赖；PR A / A2）
+#include "NgxProviderProbe.h"  // Provider 探测、模块路径读取与 10 个导出入口绑定（内部 TU）
 #include "NgxShaders.h"        // 自写 CS 编译/上传/派发/生命周期（内部 TU）
 #include "NgxDecisions.h"   // 纯决策层：HDR 两态判定 + CreateFlags 输入位图（A-1 / A-3）
 // ★ 2026-11-13（独立审查第 1 条）：白名单 rc 失败时必须回报"累积 pass 未被替换"，
@@ -105,13 +105,8 @@
 #include "third_party/ngx/nvsdk_ngx_params.h"
 
 // ---- ⑤ 系统库（T-2 增）----
-// 2026-11-09（PR #12 审查）：原注释写「不改 CMakeLists.txt，它已冻结」，但本 PR
-//   确实改了 CMakeLists.txt（加 NGX 开关、加 user32）。保留 #pragma comment 而非
-//   改链接行的理由**不是**「CMakeLists 不能动」，而是：这三行只在
-//   DX11FSRBRIDGE_ENABLE_NGX 打开时生效，不需要污染 CMake 的全局链接列表。
-// 三行等价于在链接行加同名 .lib，实测可用，且不改变任何既有 target 配置：
-//   advapi32 → RegGetValueW（§4.2 第 1 行）；ole32 + shell32 → SHGetKnownFolderPath（§3.4.4）
-#pragma comment(lib, "advapi32.lib")
+// 2026-11-09（PR #12 审查）：这几行只在 DX11FSRBRIDGE_ENABLE_NGX 打开时生效，不污染全局链接列表。
+//   ole32 + shell32 → SHGetKnownFolderPath（§3.4.4）；advapi32 已随 RegGetValueW 迁入 NgxProviderProbe.cpp。
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shell32.lib")
 
@@ -200,49 +195,6 @@ static_assert(static_cast<NgxSetVoidPtr>(&NVSDK_NGX_Parameter::Set) != nullptr,
 namespace ngx {
 
 namespace {
-
-// ============================================================================
-// §3.4.6 十个函数指针 typedef（**逐字照抄，不得改**）
-// ★ 粘贴顺序：typedef 必须先于 §3.3.4.2 的十个全局函数指针变量，否则 C2065。
-// ============================================================================
-#define NGX_CALL __cdecl   // x64 下无影响；显式写与头文件语义一致
-
-using PFN_NGX_Init_Ext =
-    NVSDK_NGX_Result (NGX_CALL *)(unsigned long long, const wchar_t *,
-                                  ID3D11Device *, NVSDK_NGX_Version,
-                                  const NVSDK_NGX_FeatureCommonInfo *);   // ★ 第 5 参是 fc，不是 Parameter
-
-using PFN_NGX_GetCapabilityParameters =
-    NVSDK_NGX_Result (NGX_CALL *)(NVSDK_NGX_Parameter **);
-
-using PFN_NGX_AllocateParameters =
-    NVSDK_NGX_Result (NGX_CALL *)(NVSDK_NGX_Parameter **);
-
-using PFN_NGX_DestroyParameters =
-    NVSDK_NGX_Result (NGX_CALL *)(NVSDK_NGX_Parameter *);
-
-using PFN_NGX_GetScratchBufferSize =
-    NVSDK_NGX_Result (NGX_CALL *)(NVSDK_NGX_Feature, const NVSDK_NGX_Parameter *, size_t *);
-
-using PFN_NGX_CreateFeature =
-    NVSDK_NGX_Result (NGX_CALL *)(ID3D11DeviceContext *, NVSDK_NGX_Feature,
-                                  NVSDK_NGX_Parameter *, NVSDK_NGX_Handle **);   // ★ 非 const 形态
-
-using PFN_NGX_ReleaseFeature =
-    NVSDK_NGX_Result (NGX_CALL *)(NVSDK_NGX_Handle *);
-
-using PFN_NGX_EvaluateFeature =
-    NVSDK_NGX_Result (NGX_CALL *)(ID3D11DeviceContext *, const NVSDK_NGX_Handle *,
-                                  const NVSDK_NGX_Parameter *,
-                                  PFN_NVSDK_NGX_ProgressCallback);   // 第 4 参恒传 nullptr
-
-using PFN_NGX_Shutdown1 =
-    NVSDK_NGX_Result (NGX_CALL *)(ID3D11Device *);
-
-using PFN_NGX_GetFeatureRequirements =
-    NVSDK_NGX_Result (NGX_CALL *)(IDXGIAdapter *,
-                                  const NVSDK_NGX_FeatureDiscoveryInfo *,
-                                  NVSDK_NGX_FeatureRequirement *);
 
 // ============================================================================
 // §3.4.1 的 qpc_us()：**必须在 NgxBackend.cpp 里自己定义一份**
@@ -512,8 +464,7 @@ const wchar_t *g_provider_kind = L"unknown";   // 指向字符串字面量（静
 //   GetProcAddress 绑上 10 个 NVSDK_NGX_D3D11_* 入口的那个已装载模块**。装了 OptiScaler
 //   之后它劫持 LoadLibraryW 返回自己的 HMODULE ⇒ 两者指向不同文件，只看 provider 行会把
 //   "这局谁在超分"判断反。它**有读取点**（init 行的 entry= 字段），不是死状态。
-// ★ 写方/读方同上（都只在 ensure_init 的调用栈内）；值只在初始化时算一次，非热路径。
-std::wstring g_entry_module_path;
+// 2026-12-07：g_entry_module_path 与 10 个导出入口函数指针已迁入 NgxProviderProbe.cpp。
 // DLSS 运行时版本（"310.9.16" = FileVersion 前三段）；"?" = 未取到。
 // 只在首次初始化成功时读一次（g_dlss_version_read 锁存）—— 读文件版本要打开文件，
 // 绝不能落在每帧/每 draw 路径上（§二.5 热路径红线）。
@@ -535,18 +486,6 @@ std::uint64_t       g_init_retry_after_us = 0;   // ★ 失败退避窗口（§3
 // 而 ini 解析在 Dx11FsrBridge.cpp（另一个 TU）⇒ 只能由 set_provider_mode() 送进来。
 // 2026-12-06（M-2b）：直接复用 ngx_provider_pick::Mode 作为唯一事实源，消除本地枚举副本。
 ngx_provider_pick::Mode g_provider_mode = ngx_provider_pick::Mode::Auto;
-
-// ---- 入口（10 个函数指针，§3.4.3 / §3.4.6）----
-PFN_NGX_Init_Ext                 g_init_ext   = nullptr;
-PFN_NGX_GetCapabilityParameters  g_get_caps   = nullptr;
-PFN_NGX_AllocateParameters       g_alloc      = nullptr;
-PFN_NGX_DestroyParameters        g_destroy    = nullptr;
-PFN_NGX_GetScratchBufferSize     g_scratch    = nullptr;
-PFN_NGX_CreateFeature            g_create     = nullptr;
-PFN_NGX_ReleaseFeature           g_release    = nullptr;
-PFN_NGX_EvaluateFeature          g_eval       = nullptr;
-PFN_NGX_Shutdown1                g_shutdown   = nullptr;
-PFN_NGX_GetFeatureRequirements   g_req        = nullptr;
 
 // ---- SEH 守卫的异常码出口（§3.4.0）----
 // 守卫 wrapper 是 POD-only（MSVC 不允许它持 C++ 对象），因此异常码靠**传址出参**交回调用方，
@@ -1245,30 +1184,7 @@ static void NVSDK_CONV ngx_log_cb(const char *message,
 // ============================================================================
 // 路径工具（§3.4.4 / §3.4.5）
 // ============================================================================
-
-// 2026-12-06：GetModuleFileNameW 的返回值 == 缓冲长度表示「被截断」，不是「路径就这么长」。
-//   原先三处都用 MAX_PATH(260) 的栈缓冲并把 n >= MAX_PATH 当失败 ⇒ 长路径下取不到本可取到的路径
-//   （自身目录失败会让特征目录整段跳过；entry 路径失败则日志只能打 unknown）。
-//   ★ 成功条件必须是 n != 0 && n < size：只写 n < size 会把 n == 0 的真失败误判成成功。
-//   ★ 缓冲在堆上增长（最高约 64 KB），只在截断时倍增，n == 0 立即放弃。
-static std::wstring module_path(HMODULE mod)
-{
-    std::wstring buf(MAX_PATH, L'\0');
-    for (;;)
-    {
-        const DWORD n = GetModuleFileNameW(mod, buf.data(), static_cast<DWORD>(buf.size()));
-        if (n == 0)
-            return std::wstring {};
-        if (n < buf.size())
-        {
-            buf.resize(n);
-            return buf;
-        }
-        if (buf.size() >= 32768u)
-            return std::wstring {};
-        buf.resize(buf.size() * 2);
-    }
-}
+// module_path() 已迁入 NgxProviderProbe.cpp（ngxprobe::module_path）。
 
 // 本 DLL 所在目录（**不含**尾部分隔符）。
 // ★ 必须 GetModuleHandleExW(FROM_ADDRESS)：GetModuleFileNameW(nullptr, …) 取到的是**宿主 exe**
@@ -1283,7 +1199,7 @@ static std::wstring self_module_dir()
         self == nullptr)
         return std::wstring {};
 
-    const std::wstring full = module_path(self);
+    const std::wstring full = ngxprobe::module_path(self);
     if (full.empty())
         return std::wstring {};
     const std::size_t slash = full.find_last_of(L"\\/");
@@ -1424,7 +1340,7 @@ static std::wstring resolve_dlss_dll_path(const wchar_t **source)
     const HMODULE loaded = GetModuleHandleW(L"nvngx_dlss.dll");
     if (loaded != nullptr)
     {
-        const std::wstring path = module_path(loaded);
+        const std::wstring path = ngxprobe::module_path(loaded);
         if (!path.empty())
         {
             if (source != nullptr) *source = L"loaded";
@@ -1603,113 +1519,9 @@ static void log_config_snapshot()
 }
 
 // ============================================================================
-// §3.4.3A provider 解析（2026-11-10 增，B154）
-// 为什么要有这一层：v1 把"谁是 NGX 实现"写死成"注册表 FullPath 指向的那个 _nvngx.dll"。
-//   可注册表只是 NVIDIA 驱动的一条**发现路径**，不是 NGX 的唯一来源 —— OptiScaler 就导出
-//   同一套 NVSDK_NGX_D3D11_* 入口（v0.9.5-final 共 53 个 NVSDK_NGX_* 导出，本层要的 10 个 D3D11 入口齐全）。
-//   于是非 N 卡机器上"注册表不存在"被当成确定性失败（fail_init 置不可逆的 g_release_all），
-//   ngx 后端整个会话报废 —— 这是把**观测源**和**动作**绑死（AGENTS.md §五.1）。
-// 本层只做一件事：给定"来源"，把 10 个入口绑定好；绑定之后的流程一字未变。
+// §3.4.3A provider 解析（2026-12-07 迁入 NgxProviderProbe.cpp）
+// 保留 provider_stage_reason 于本 TU（复用 ngx_provider_pick::RegistryStage 单一来源）。
 // ============================================================================
-
-// 统一的入口绑定：把「取地址 + 判空 + 记缺失名」收进一次调用。
-// 2026-12-06：此前这里是两份各 10 行的清单（十个 GetProcAddress、十个 note），
-//   新增入口点时只补前者会让空指针**静默**通过校验（note 没跑），直到 create_feature
-//   才以「指针空判」暴露 —— 合并后这类漏改在结构上不可能出现。
-// ★ 不在首个缺失处提前返回：§4.2 第 3 行要求「打印所有 null 的名字」，
-//   少一个入口与少五个入口是两条不同的诊断结论。
-template <typename T>
-static bool bind_one_entry(HMODULE module, const char *name, T &slot, std::string &miss)
-{
-    slot = reinterpret_cast<T>(GetProcAddress(module, name));
-    if (slot != nullptr)
-        return true;
-    if (!miss.empty())
-        miss += ",";
-    miss += name;
-    return false;
-}
-
-// ---- 10 个入口的统一绑定（原第 3 步，抽出来给两条来源复用）----
-// 返回 true = 10 个都在。失败时把**十个指针全部清回 nullptr**：
-//   同一进程里可能先后试过多个候选模块，留下"半套指针"会让后续出现"部分可用"
-//   这种不存在的状态（create_feature 会直接用 g_create / g_eval ⇒ 半套必然是指针空判）。
-static bool bind_entries_from(HMODULE module, std::string *missing)
-{
-    // ★ 名字一律用 §3.4.3 表里核实过的导出名；**不从 nvsdk_ngx.h 抄**（头文件与真实 DLL 有 4 处差异）。
-    std::string miss;
-    bool ok = true;
-    // ★ 一律用 &= 而非 &&：每个缺失名都要记进 miss（见辅助函数头注释）。
-    ok &= bind_one_entry(module, "NVSDK_NGX_D3D11_Init_Ext",              g_init_ext, miss);
-    ok &= bind_one_entry(module, "NVSDK_NGX_D3D11_GetCapabilityParameters", g_get_caps, miss);
-    ok &= bind_one_entry(module, "NVSDK_NGX_D3D11_CreateFeature",          g_create,   miss);
-    ok &= bind_one_entry(module, "NVSDK_NGX_D3D11_ReleaseFeature",         g_release,  miss);
-    ok &= bind_one_entry(module, "NVSDK_NGX_D3D11_EvaluateFeature",        g_eval,     miss);
-    ok &= bind_one_entry(module, "NVSDK_NGX_D3D11_Shutdown1",              g_shutdown, miss);
-    ok &= bind_one_entry(module, "NVSDK_NGX_D3D11_AllocateParameters",     g_alloc,    miss);
-    ok &= bind_one_entry(module, "NVSDK_NGX_D3D11_DestroyParameters",      g_destroy,  miss);
-    ok &= bind_one_entry(module, "NVSDK_NGX_D3D11_GetScratchBufferSize",   g_scratch,  miss);
-    ok &= bind_one_entry(module, "NVSDK_NGX_D3D11_GetFeatureRequirements", g_req,      miss);
-    if (!ok)
-    {
-        // 清回全套 nullptr（见函数头注释）；顺序与上面一致，方便对照
-        // ★ 唯一保留的手工同步点：十个指针类型互不相同，与绑定清单合并成一张表
-        //   必须走 reinterpret_cast<void **> 之类的类型双关（未定义行为），故不合并。
-        //   新增入口点时本段必须与上面的 bind_one_entry 调用同步。
-        g_init_ext = nullptr;
-        g_get_caps = nullptr;
-        g_create   = nullptr;
-        g_release  = nullptr;
-        g_eval     = nullptr;
-        g_shutdown = nullptr;
-        g_alloc    = nullptr;
-        g_destroy  = nullptr;
-        g_scratch  = nullptr;
-        g_req      = nullptr;
-        log_ngx_error(L"ngx_core missing_entry names=%hs", miss.c_str());
-        if (missing != nullptr)
-            *missing = miss;
-        return false;
-    }
-    if (missing != nullptr)
-        missing->clear();
-    // 2026-11-15：把**入口模块**的完整路径记到全局（供 init 行的 entry= 字段）。
-    //   ★ 必须传 module 句柄，不能用 nullptr —— GetModuleFileNameW(nullptr, …) 取到的是
-    //     **宿主 exe**（self_module_dir() 上方已记录同一教训），那会把"谁在超分"答成游戏本体。
-    //   ★ 为什么放在这个成功出口、而不是三个调用点各记一次：三个调用点是同一条回退链
-    //     （注册表 → 裸名装载 → 枚举已装载模块），只有走到这里才代表 10 个导出**齐全**；
-    //     放在这里天然满足"后写覆盖前写"⇒ 全局里永远是**最后成功绑定**的那个模块，
-    //     也就是 hit 最终采纳的 provider。在调用点记则会把中途失败的候选也写进去。
-    const std::wstring entry_path = module_path(module);
-    // 取不到（0 或截断）时清空，让 init 行打 entry=(unknown)，不留下上一次的旧值。
-    g_entry_module_path.clear();
-    if (!entry_path.empty())
-        g_entry_module_path.assign(entry_path);
-    return true;
-}
-
-// ---- 命中的 provider（只用于日志：kind 与 path）----
-// ★ 2026-12-01：删掉原来的 `bool nvidia` 字段。它只表示"走的是注册表发现路径"，**不表示
-//   谁在回答**（见 ③ 归因段）；第 9 步的 500 ms 判据已改由 `proxy` 决定
-//   （`ngx_provider_pick::settle_wait_ms`）。留着它等于留一份会被误读成"真 NGX"的假状态：
-//   本文件已有一整段注释专门解释"为什么归因不能用它"。
-struct ProviderHit
-{
-    const wchar_t *kind = L"unknown";   // nvidia_registry / nvngx_load / loaded_module
-    std::wstring path;                  // 诊断用（可为空）
-};
-
-// 2026-12-06（M-5a）：provider 一旦成功绑定 10 个导出入口即进程期缓存（与十个函数指针同寿，
-//   shutdown_all() 故意不清）。全部读写均在持 ffx12::g_mutex 的 dispatch 调用栈内发生（非 atomic）。
-//   设备重建再进 ensure_init_prepare() 时直接复用已绑定入口与 hit 元数据，避免重复调用
-//   LoadLibraryW（防引用计数泄漏）、读注册表、模块快照与 GetProcAddress。
-//   ★ 刻意不在 try_nvidia_registry / try_external 内前置 GetModuleHandleW 也不调 FreeLibrary：
-//     OptiScaler 仅劫持 kernel32!LoadLibraryW 且返回自身非新增引用句柄，前置 GetModuleHandleW 会绕过
-//     其劫持钩子，FreeLibrary 会打乱其引用计数。
-bool        g_provider_bound = false;
-ProviderHit g_provider_hit_cached;
-
-// 注册表这条路的三个失败档位宽串（直接复用 ngx_provider_pick::RegistryStage，单一来源）
 const wchar_t *provider_stage_reason(ngx_provider_pick::RegistryStage stage)
 {
     switch (stage)
@@ -1719,112 +1531,6 @@ const wchar_t *provider_stage_reason(ngx_provider_pick::RegistryStage stage)
     case ngx_provider_pick::RegistryStage::MissingEntry: return L"missing_entry";
     default:                                             return L"unknown";
     }
-}
-
-// ---- 来源①：真 NGX（v1 的第 1-3 步原样搬进来）----
-// ⚠️ 无系统目录兜底：v0 的 %WINDIR%\System32\_nvngx.dll 是错的，真运行时在 DriverStore。
-// ★ 句柄不存：v1 不调 Shutdown1、也从不 FreeLibrary（模块与进程同寿，§6-13）。
-static ngx_provider_pick::RegistryStage try_nvidia_registry(ProviderHit *hit, unsigned *rc)
-{
-    *rc = 0;
-
-    wchar_t full_path[1024] {};
-    DWORD cb = sizeof(full_path);
-    const LSTATUS reg = RegGetValueW(HKEY_LOCAL_MACHINE,
-                                     L"SOFTWARE\\NVIDIA Corporation\\Global\\NGXCore",
-                                     L"FullPath", RRF_RT_REG_SZ, nullptr,
-                                     full_path, &cb);
-    if (reg != ERROR_SUCCESS || full_path[0] == L'\0')
-    {
-        *rc = static_cast<unsigned>(reg);
-        return ngx_provider_pick::RegistryStage::NoRegistry;
-    }
-
-    const std::wstring nvngx_path = std::wstring(full_path) + L"\\_nvngx.dll";
-    const HMODULE module = LoadLibraryW(nvngx_path.c_str());
-    if (module == nullptr)
-    {
-        *rc = static_cast<unsigned>(GetLastError());
-        return ngx_provider_pick::RegistryStage::LoadFailed;
-    }
-
-    if (!bind_entries_from(module, nullptr))
-        return ngx_provider_pick::RegistryStage::MissingEntry;
-
-    hit->kind   = L"nvidia_registry";
-    hit->path   = nvngx_path;
-    return ngx_provider_pick::RegistryStage::Ok;
-}
-
-// ---- 来源②-a：枚举已加载模块，找导出 NVSDK_NGX_D3D11_Init_Ext 的那个 ----
-// ★ 为什么不用"按文件名找 _nvngx.dll"：OptiScaler 劫持 LoadLibraryW 后返回的是**它自己**
-//   的 HMODULE，进程里并不存在名为 _nvngx.dll 的模块；文件名判据在"谁冒充 NGX"这件事上
-//   完全不可靠。导出面才是事实（AGENTS.md §五.1：观测源要落在源头）。
-// ★ CreateToolhelp32Snapshot 只在 ensure_init 首次（或退避后重试）调用，不在每帧路径上
-//   ⇒ 不触犯 §二.5 热路径红线。
-static bool scan_loaded_modules(ProviderHit *hit, unsigned *scanned)
-{
-    if (scanned != nullptr)
-        *scanned = 0;
-
-    const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32,
-                                                  GetCurrentProcessId());
-    if (snap == INVALID_HANDLE_VALUE)
-        return false;
-
-    bool found = false;
-    unsigned count = 0;
-    MODULEENTRY32W me {};
-    me.dwSize = sizeof(me);
-    for (BOOL ok = Module32FirstW(snap, &me); ok != FALSE; ok = Module32NextW(snap, &me))
-    {
-        ++count;
-        if (me.hModule == nullptr)
-            continue;
-        // 先做一次最便宜的存在性检查，避免对上百个模块各做 10 次 GetProcAddress
-        if (GetProcAddress(me.hModule, "NVSDK_NGX_D3D11_Init_Ext") == nullptr)
-            continue;
-        if (!bind_entries_from(me.hModule, nullptr))
-            continue;   // 只导出了部分入口 ⇒ 不是完整 provider，继续找
-        hit->kind   = L"loaded_module";
-        hit->path   = me.szExePath;
-        found = true;
-        break;
-    }
-    CloseHandle(snap);
-    if (scanned != nullptr)
-        *scanned = count;
-    return found;
-}
-
-// ---- 来源②-b：external 的全部两条路（先裸名装载，再枚举）----
-// ★ OptiScaler 的 kernel32 LoadLibraryW 钩子（LibraryLoad_Hooks.cpp:66-75）命中
-//   nvngxNamesW（nvngx.dll / nvngx / _nvngx.dll / _nvngx）时返回它自己 ⇒ 这里拿到的
-//   就是 OptiScaler 的 HMODULE。没有 OptiScaler 时它按常规装载失败（126），无害。
-// ★ 成功也**不** FreeLibrary：劫持路径返回的句柄不是正常 LoadLibrary 语义下的新增引用，
-//   对它 FreeLibrary 会打乱对方的引用计数（§6-13 的"不卸载"惯例同理）。
-static bool try_external(ProviderHit *hit, std::wstring *detail)
-{
-    const HMODULE module = LoadLibraryW(L"_nvngx.dll");
-    const unsigned load_err = (module == nullptr) ? static_cast<unsigned>(GetLastError()) : 0u;
-    if (module != nullptr && bind_entries_from(module, nullptr))
-    {
-        hit->kind   = L"nvngx_load";
-        hit->path   = L"_nvngx.dll";
-        return true;
-    }
-
-    unsigned count = 0;
-    if (scan_loaded_modules(hit, &count))
-        return true;
-
-    if (detail != nullptr)
-    {
-        wchar_t buf[96] {};
-        swprintf_s(buf, L"nvngx_load=0x%X modules=%u", load_err, count);
-        *detail = buf;
-    }
-    return false;
 }
 
 // ============================================================================
@@ -1947,9 +1653,15 @@ __declspec(noinline) static NVSDK_NGX_Result guarded_init_ext(unsigned long long
                                                              const NVSDK_NGX_FeatureCommonInfo *common_info,
                                                              unsigned long *crash_code)
 {
+    const auto fn = ngxprobe::entries().init_ext;
+    if (fn == nullptr)
+    {
+        *crash_code = 0;
+        return NVSDK_NGX_Result_Fail;
+    }
     __try
     {
-        return g_init_ext(app_id, appdata, dev, sdk_version, common_info);
+        return fn(app_id, appdata, dev, sdk_version, common_info);
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -1960,7 +1672,8 @@ __declspec(noinline) static NVSDK_NGX_Result guarded_init_ext(unsigned long long
 
 // Release 的返回值本来就被调用方丢弃（handle 已失效时 NGX 返回失败，不影响后续），
 // 这里只关心「有没有把进程炸掉」。
-__declspec(noinline) static bool guarded_release(PFN_NGX_ReleaseFeature release, NVSDK_NGX_Handle *feature,
+__declspec(noinline) static bool guarded_release(ngxprobe::PFN_NGX_ReleaseFeature release,
+                                                 NVSDK_NGX_Handle *feature,
                                                  unsigned long *crash_code)
 {
     __try
@@ -1982,10 +1695,11 @@ static void release_feature_guarded(NVSDK_NGX_Handle *&feature, const wchar_t *w
 {
     if (feature == nullptr)
         return;
-    if (g_release != nullptr)
+    const auto release_fn = ngxprobe::entries().release;
+    if (release_fn != nullptr)
     {
         unsigned long release_crash = 0;
-        (void)guarded_release(g_release, feature, &release_crash);
+        (void)guarded_release(release_fn, feature, &release_crash);
         if (release_crash != 0)
             log_ngx_error(L"ngx_core release_crash where=%s ex=0x%08X",
                           where ? where : L"unknown", static_cast<unsigned>(release_crash));
@@ -1997,9 +1711,15 @@ __declspec(noinline) static NVSDK_NGX_Result guarded_create(ID3D11DeviceContext 
                                                             NVSDK_NGX_Parameter *params,
                                                             NVSDK_NGX_Handle **out_handle, unsigned long *crash_code)
 {
+    const auto fn = ngxprobe::entries().create;
+    if (fn == nullptr)
+    {
+        *crash_code = 0;
+        return NVSDK_NGX_Result_Fail;
+    }
     __try
     {
-        return g_create(ctx, feature_id, params, out_handle);
+        return fn(ctx, feature_id, params, out_handle);
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -2013,9 +1733,15 @@ __declspec(noinline) static NVSDK_NGX_Result guarded_eval(ID3D11DeviceContext *c
                                                           PFN_NVSDK_NGX_ProgressCallback progress,
                                                           unsigned long *crash_code)
 {
+    const auto fn = ngxprobe::entries().eval;
+    if (fn == nullptr)
+    {
+        *crash_code = 0;
+        return NVSDK_NGX_Result_Fail;
+    }
     __try
     {
-        return g_eval(ctx, feature, params, progress);
+        return fn(ctx, feature, params, progress);
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -2053,11 +1779,12 @@ __declspec(noinline) static NVSDK_NGX_Result guarded_get_caps(NVSDK_NGX_Paramete
                                                              unsigned long *crash_code)
 {
     *crash_code = 0;
-    if (g_get_caps == nullptr)
+    const auto fn = ngxprobe::entries().get_caps;
+    if (fn == nullptr)
         return NVSDK_NGX_Result_Fail;
     __try
     {
-        return g_get_caps(out_params);
+        return fn(out_params);
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -2087,11 +1814,12 @@ __declspec(noinline) static NVSDK_NGX_Result guarded_get_req(IDXGIAdapter *adapt
                                                              unsigned long *crash_code)
 {
     *crash_code = 0;
-    if (g_req == nullptr)
+    const auto fn = ngxprobe::entries().req;
+    if (fn == nullptr)
         return NVSDK_NGX_Result_Fail;
     __try
     {
-        return g_req(adapter, info, req);
+        return fn(adapter, info, req);
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -2108,11 +1836,12 @@ __declspec(noinline) static NVSDK_NGX_Result guarded_get_req(IDXGIAdapter *adapt
 __declspec(noinline) static bool guarded_destroy(NVSDK_NGX_Parameter *params, unsigned long *crash_code)
 {
     *crash_code = 0;
-    if (g_destroy == nullptr || params == nullptr)
+    const auto fn = ngxprobe::entries().destroy;
+    if (fn == nullptr || params == nullptr)
         return true;
     __try
     {
-        (void)g_destroy(params);
+        (void)fn(params);
         return true;
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
@@ -2162,7 +1891,7 @@ struct FeatureReqObservation
 struct InitContext
 {
     ID3D11Device *dev = nullptr;             // wrapper 写入（原文的入参 dev）
-    ProviderHit hit;                         // F2 填充（原文是局部量，靠 ProviderHit 自己的 NSDMI）
+    ngxprobe::ProviderHit hit;               // F2 填充（原文是局部量，靠 ProviderHit 自己的 NSDMI）
     NVSDK_NGX_FeatureCommonInfo fc {};       // F2 填充（第 4 步；F3 取 &ctx.fc，F5 传 &ctx.fc）
     // ★ 只能是**指针**（2026-12-04 代码审核指出：值成员会把路径复制进 ctx，而 ctx 是栈局部量）：
     //   绑的是它函数内的 **static**（1483，进程级生命周期；1479–1480 的注释就是这条不变式）。
@@ -2341,7 +2070,7 @@ static void observe_min_os(FeatureReqObservation &obs, const char *min_os_src)
 // ⑤ proxy 归因的叶子（原文 2561–2581，9 代码行）。
 // ★ 控制流仍由 F3 **顶层无条件调用**决定：原文这两段在 if/else 之外（缩进 4），
 //   这里只把 if 判断体搬进来；helper 自身**不得**依据 obs.ok/obs.why 提前返回。
-static void observe_proxy(FeatureReqObservation &obs, const ProviderHit &hit)
+static void observe_proxy(FeatureReqObservation &obs, const ngxprobe::ProviderHit &hit)
 {
     // ---- ③ 归因：proxy 由**完整**入口路径派生（§5-g / M2-3）----
     //   ★ 必须用完整的 g_entry_module_path，**不能**用下面日志里 %.260s 截断后的显示串：
@@ -2355,13 +2084,14 @@ static void observe_proxy(FeatureReqObservation &obs, const ProviderHit &hit)
     //     与"取不到入口路径"合并成同一个含义：**信息不足，不下结论**。
     //   ★ 1 = 由非 _nvngx.dll 的名字在回答（OptiScaler 一类代理）；0 = 真 NGX；
     //     -1 = 取不到入口路径 / kind 为 nvngx_load 或 unknown ⇒ **不知道**，不是"真 NGX"。
-    if (!g_entry_module_path.empty() && _wcsicmp(hit.kind, L"nvngx_load") != 0
+    const std::wstring &entry_path = ngxprobe::entry_module_path();
+    if (!entry_path.empty() && _wcsicmp(hit.kind, L"nvngx_load") != 0
         && _wcsicmp(hit.kind, L"unknown") != 0)
     {
-        const std::size_t slash = g_entry_module_path.find_last_of(L"\\/");
+        const std::size_t slash = entry_path.find_last_of(L"\\/");
         const wchar_t *base_name = (slash == std::wstring::npos)
-                                       ? g_entry_module_path.c_str()
-                                       : g_entry_module_path.c_str() + slash + 1;
+                                       ? entry_path.c_str()
+                                       : entry_path.c_str() + slash + 1;
         obs.proxy = (_wcsicmp(base_name, L"_nvngx.dll") == 0) ? 0 : 1;
     }
 }
@@ -2490,12 +2220,12 @@ static bool ensure_init_prepare(InitContext &ctx)
     //                           （改动前由调用方置位，同一结局）；未捕中 ⇒ SoftFailNoProvider
     //                           （改动前 soft_fail_init，同一结局）
     //   ⇒ 生产行为不变，变的是"外部半边现在真的会参与决策"。
-    if (g_provider_bound && g_init_ext != nullptr)
+    if (ngxprobe::is_bound())
     {
         // 2026-12-06（M-5a）：设备重建（shutdown_all 后再调 ensure_init）时十个函数指针与入口模块
         //   仍有效且未卸载（§6-13），直接复用首次绑定的 provider，跳过重复探测与 LoadLibraryW；
         //   因此本路径有意不重打 `ngx_core provider pick`，下方 `provider resolved=` 照常输出。
-        ctx.hit = g_provider_hit_cached;
+        ctx.hit = ngxprobe::cached_hit();
     }
     else
     {
@@ -2506,7 +2236,7 @@ static bool ensure_init_prepare(InitContext &ctx)
 
         if (g_provider_mode != ngx_provider_pick::Mode::External)
         {
-            probes.registry = try_nvidia_registry(&ctx.hit, &nvidia_rc);
+            probes.registry = ngxprobe::try_nvidia_registry(&ctx.hit, &nvidia_rc, &log_ngx_error);
         }
 
         const ngx_provider_pick::Mode pick_mode = g_provider_mode;
@@ -2535,7 +2265,7 @@ static bool ensure_init_prepare(InitContext &ctx)
         // 回填的是 try_external() 的真实结局，它同时是"load 与 scan 的先后顺序"的唯一出处
         // （见该函数内部）；决策层只关心"命中 / 未命中"，不复制它的优先级。
         if (first.decision != ngx_provider_pick::Decision::UseRegistry)
-            probes.external_found = try_external(&ctx.hit, &ext_detail);
+            probes.external_found = ngxprobe::try_external(&ctx.hit, &ext_detail, &log_ngx_error);
 
         // 第二轮：带外部结果重新裁决 —— **这一轮才是最终结局**。
         const ngx_provider_pick::PickOutcome outcome = ngx_provider_pick::pick(pick_mode, probes);
@@ -2573,8 +2303,7 @@ static bool ensure_init_prepare(InitContext &ctx)
             return soft_fail_init(fallback_detail);
         }
 
-        g_provider_hit_cached = ctx.hit;
-        g_provider_bound = true;
+        ngxprobe::mark_bound(ctx.hit);
     }
     // 走到这里 ⇒ 第二轮裁决为 UseRegistry 或 UseExternal，两条都意味着"来源已经绑定好"：
     //   UseRegistry 时 hit 由 try_nvidia_registry() 填好；UseExternal 时由 try_external() 填好。
@@ -2680,7 +2409,7 @@ static void ensure_init_observe_feature_req(InitContext &ctx)
     //   why=no_entry。
     //   ★ 判空放在调用方而不是只在 wrapper 内：wrapper 里的判空只保证"不拿空指针进 __try"，
     //     它返回的 rc 仍是通用 Fail；区分"入口没了"与"实现返回 Fail"需要调用方这一处判断。
-    if (g_req == nullptr)
+    if (ngxprobe::entries().req == nullptr)
     {
         obs.why = "no_entry";
     }
@@ -2800,12 +2529,13 @@ static void ensure_init_observe_feature_req(InitContext &ctx)
     //   `ok=0` = **这次查询没成功**（厂商实现没答，或答了但我们不敢读）⇒ supported=-1 不可判定；
     //   `raw` 的 0x10 = **厂商实现明确答了"这个 feature 没实现"** ⇒ supported=0（确定不支持）。
     //   把前者读成"不支持"会让"明明支持、只是这次没问到"被误判成硬件不行（§五.1）。
+    const std::wstring &entry_path = ngxprobe::entry_module_path();
     log_ngx_error(L"ngx_core feature_req at=preinit ok=%d rc=0x%X ex=0x%X why=%hs supported=%d "
                   L"raw=%hs flags=%hs min_arch=%u min_os=%hs min_os_len=%u pci=%hs kind=%s "
                   L"entry=%.260s proxy=%d",
                   obs.ok, obs.rc, obs.ex, obs.why, obs.supported, obs.raw_str, obs.flags_str.c_str(), obs.min_arch,
                   obs.min_os_str.c_str(), obs.min_os_len, obs.pci_str.c_str(), ctx.hit.kind,
-                  g_entry_module_path.empty() ? L"(unknown)" : g_entry_module_path.c_str(), obs.proxy);
+                  entry_path.empty() ? L"(unknown)" : entry_path.c_str(), obs.proxy);
 
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     log_ngx_core(blog::Level::Info, L"ngx_core stage=exit fn=ensure_init_observe_feature_req dur_us=%.1f",
@@ -3034,12 +2764,13 @@ static void ensure_init_publish(InitContext &ctx)
     //   已经发生过的真实误判（OptiScaler 场景下 provider 行指向 DriverStore 那份）。
     //   做成开关只会让需要它的那一次恰好是关着的 —— 诊断默认常开、且不影响任何行为分支。
     //   ★ 与 provider= 的差别：provider= 说"从哪条路找来的"，entry= 说"最终绑的是哪个文件"。
+    const std::wstring &entry_path = ngxprobe::entry_module_path();
     log_ngx_error(L"ngx_core init ok=1 available=1 rc=0x%X dlss=%s source=%s provider=%s entry=%s",
                   static_cast<unsigned>(NVSDK_NGX_Result_Success),
                   g_dlss_version.empty() ? L"?" : g_dlss_version.c_str(),
                   g_dlss_source.empty() ? L"none" : g_dlss_source.c_str(),
                   g_provider_kind,
-                  g_entry_module_path.empty() ? L"(unknown)" : g_entry_module_path.c_str());
+                  entry_path.empty() ? L"(unknown)" : entry_path.c_str());
     // 2026-11-24（T3a）：`armed` 一次性正向行的发射点**已从本段移到 ensure_init 入口**。
     // ★ 为什么移走（2026-11-24 代码审核，**功能缺陷**不是风格问题）：
     //   放在这里时，本函数内**在 armed 之后**还有 **7 条**早退（reason ≈ provider 阶段判定 / no_appdata /
@@ -3468,7 +3199,7 @@ static bool ensure_query_params(const char **why)
         if (why) *why = g_query_params_fail;
         return false;
     }
-    if (g_get_caps == nullptr)
+    if (ngxprobe::entries().get_caps == nullptr)
     {
         g_query_params_fail = "no_entry";
         if (why) *why = g_query_params_fail;
@@ -4204,7 +3935,7 @@ static bool create_feature(NgxInstance &inst, const ffx12::FrameInput &in,
 
     // 偏离 1（防御，不改变正常路径）：g_params / g_create 为 null 只可能是 ensure_init
     //   从未成功（T-5 的接线前提不成立）=> 直接失败，不空指针崩溃。
-    if (g_params == nullptr || g_create == nullptr)
+    if (g_params == nullptr || ngxprobe::entries().create == nullptr)
     {
         log_ngx_error(L"ngx_core create_feature ok=0 preset=%d reason=no_params", g_render_preset);
         inst.feature_create_failed = true;
@@ -5269,8 +5000,7 @@ void shutdown_all()
     //   g_logged_config        —— 配置快照只打一次（§3.10.2）
     //   g_init_retry_after_us  —— 失败退避窗口（§3.4.1）；shutdown_all 不是"初始化失败"，
     //                             清它会让 init 失败后的 5 秒退避在换设备时被绕过。
-    //   十个函数指针 + g_provider_bound / g_provider_hit_cached / g_entry_module_path
-    //                          —— 指向已加载 DLL 的导出与绑定元数据，DLL 从不卸载（§6-13）
+    //   NgxProviderProbe 内的十个函数指针与绑定元数据 —— 指向已加载 DLL，从不卸载（§6-13）
 }
 
 } // namespace
@@ -6283,7 +6013,7 @@ static StepResult dispatch_step_eval(DispatchContext &c)
     // ---- 第 11 步：EvaluateFeature（含 eval_us 计时，§3.10.1）----
     // ★★ 陷阱 2：g_eval 是**函数指针**，nullptr 时直接调用 = 空指针崩溃
     //    （注入型 DLL 里是整个游戏进程崩，不是 fail-open）。
-    if (g_eval == nullptr)
+    if (ngxprobe::entries().eval == nullptr)
         return StepResult::Stop;
 
     // ---- 第 10b 步：OM 绑定保护（P0-2；机制与理由见 OmBindGuard 的头注）----

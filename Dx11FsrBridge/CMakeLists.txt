@@ -205,7 +205,7 @@ endif()
 # ⇒ `NgxBackend.cpp` 永不进编译单元 ⇒ ngx 的 13 个符号未定义 ⇒ **LNK2019**（本 target 无 GLOB）。
 if(DX11FSRBRIDGE_ENABLE_NGX)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ngx/nvsdk_ngx_defs.h")
-        target_sources(Dx11FsrBridge PRIVATE NgxBackend.cpp NgxShaders.cpp)
+        target_sources(Dx11FsrBridge PRIVATE NgxBackend.cpp NgxShaders.cpp NgxProviderProbe.cpp)
         target_include_directories(Dx11FsrBridge PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ngx")
         target_compile_definitions(Dx11FsrBridge PRIVATE DX11FSRBRIDGE_ENABLE_NGX=1)
