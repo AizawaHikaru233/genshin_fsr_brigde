@@ -4008,7 +4008,8 @@ bool check_t17(const Sources &src, Ctx &c)
 //   f. `struct DispatchContext` 内 `ComPtr<ID3D11Device> dev;` 恰 1 行；
 //      范围内 `ctx->GetDevice(c.dev.ReleaseAndGetAddressOf());` 恰 1 行且落在 `dispatch_step_prologue` 内；
 //      范围内 `GetDevice(` 恰 1 次（防未登记裸取）、`->Release(` 0 次（防双重释放）、`.Detach(` 0 次（防所有权泄漏）；
-//   g. 范围内 6 个日志/探针子串计数（剥注释后）与拆前逐项相同：5 / 15 / 4 / 6 / 17 / 5；
+//   g. 范围内 7 个日志/探针/释放子串计数（剥注释后）：5 / 14 / 4 / 6 / 17 / 5 / 1
+//      （2026-12-06 M-4b 将 dispatch_step_pool 的内联 release_crash 日志收拢进 release_feature_guarded）；
 //   h. `#if` / `#endif` 各 10 处，且每对落在同一个步骤函数内；表与驱动内 0；
 //   i. `c.dev.Reset();` 恰 1 处（`c.dev.Reset(` 1 次、`c.dev = nullptr;` 0 处），在 `dispatch_step_instance` 内
 //      顶层 4 空格缩进、位于 `ensure_instance(` 之后、前一行以 `;` 结尾（防无花括号条件吞掉）、紧接 `c.inst = &g_inst;`。
@@ -4349,7 +4350,7 @@ bool check_t19(const Sources &src, Ctx &c)
             }
         }
 
-        // ---- g 腿：6 个日志/探针子串计数（与拆前逐项相同） ----
+        // ---- g 腿：7 个日志/探针/释放子串计数（M-4b 后含 release_feature_guarded 1 处） ----
         {
             struct TokenCount
             {
@@ -4357,8 +4358,9 @@ bool check_t19(const Sources &src, Ctx &c)
                 int expect;
             };
             static const TokenCount kTokens[] = {
-                {"log_ngx_core(", 5},  {"log_ngx_error(", 15}, {"log_gate_", 4},
+                {"log_ngx_core(", 5},  {"log_ngx_error(", 14}, {"log_gate_", 4},
                 {"qpc_us(", 6},        {"NGX_VT_GUARD_LOG", 17}, {"set_tex<", 5},
+                {"release_feature_guarded(", 1},
             };
             for (const TokenCount &tc : kTokens)
             {

@@ -1962,6 +1962,23 @@ __declspec(noinline) static bool guarded_release(PFN_NGX_ReleaseFeature release,
     }
 }
 
+// 2026-12-06（M-4b）：收拢四处完全同构的 feature SEH 释放 + 异常日志 + 置空逻辑。
+//   不入 eval_fail_streak：释放异常不能与 eval 连续失败混用口径（§五.6）。
+static void release_feature_guarded(NVSDK_NGX_Handle *&feature, const wchar_t *where)
+{
+    if (feature == nullptr)
+        return;
+    if (g_release != nullptr)
+    {
+        unsigned long release_crash = 0;
+        (void)guarded_release(g_release, feature, &release_crash);
+        if (release_crash != 0)
+            log_ngx_error(L"ngx_core release_crash where=%s ex=0x%08X",
+                          where ? where : L"unknown", static_cast<unsigned>(release_crash));
+    }
+    feature = nullptr;
+}
+
 __declspec(noinline) static NVSDK_NGX_Result guarded_create(ID3D11DeviceContext *ctx, NVSDK_NGX_Feature feature_id,
                                                             NVSDK_NGX_Parameter *params,
                                                             NVSDK_NGX_Handle **out_handle, unsigned long *crash_code)
@@ -4157,15 +4174,7 @@ static bool create_feature(NgxInstance &inst, const ffx12::FrameInput &in,
     // 2026-11-17（异常码此前只写到 thread_local 全局、无人读取）：改成局部量并在**接住异常时**
     //   打一条。不进失败计数 —— eval_fail_streak 的语义是"eval 连续失败"，混入释放失败会让
     //   "连续 3 次放手"的判据提前触发（§五.6：口径不能混）。释放不在每帧路径上，不闸门。
-    if (g_release && inst.feature)
-    {
-        unsigned long release_crash = 0;
-        (void)guarded_release(g_release, inst.feature, &release_crash);
-        if (release_crash != 0)
-            log_ngx_error(L"ngx_core release_crash where=create_feature ex=0x%08X",
-                          static_cast<unsigned>(release_crash));
-    }
-    inst.feature = nullptr;
+    release_feature_guarded(inst.feature, L"create_feature");
 
     // 偏离 1（防御，不改变正常路径）：g_params / g_create 为 null 只可能是 ensure_init
     //   从未成功（T-5 的接线前提不成立）=> 直接失败，不空指针崩溃。
@@ -4701,23 +4710,13 @@ static bool create_pool(ID3D11Device *dev, NgxInstance &inst,
 // ★ T-4 第 2 轮修复（MAJOR-1）：资源清理段抽到 release_pool_resources()，与 create_pool 共用。
 //   **对外行为完全不变**：仍 g_release(feature)、仍 feature_create_failed = false、
 //   仍 key_valid = false。create_pool 不能承担这三件事（见 release_pool_resources 上方注释）。
-static void destroy_instance()
+// 2026-12-06（M-4b）：destroy_instance() 与 shutdown_all() 共用唯一实例全量清理实现，
+//   避免后续在 NgxInstance 新增随对象消亡的状态字段时只清一边、漏清另一边。
+//   destroy_instance() 保留无参壳子，shutdown_all() 传入 L"shutdown_all" 以保持原有 where= 日志口径。
+static void destroy_instance_with_reason(const wchar_t *where)
 {
-    // ★ feature 是裸 handle，ComPtr 管不到，必须手工释放
-    if (g_inst.feature)
-    {
-        // 2026-11-17：异常码改局部量并消费（见 §3.4.0 的「异常码去哪了」）。
-        // 不进失败计数：eval_fail_streak 的语义是"eval 连续失败"。
-        if (g_release)
-        {
-            unsigned long release_crash = 0;
-            guarded_release(g_release, g_inst.feature, &release_crash);
-            if (release_crash != 0)
-                log_ngx_error(L"ngx_core release_crash where=destroy_instance ex=0x%08X",
-                              static_cast<unsigned>(release_crash));
-        }
-        g_inst.feature = nullptr;
-    }
+    // ★ feature 是裸 handle，ComPtr 管不到，必须经 SEH 包装手工释放
+    release_feature_guarded(g_inst.feature, where);
     g_inst.feature_create_failed = false;   // 对象销毁 ⇒ 锁存随对象消失（不是「清锁重试」）
     // 2026-11-13（§5）：失败 key 与锁存同寿。**必须一起清** —— 否则换了设备/尺寸后
     //   新实例会拿旧实例的 key 作比较，key_changed 可能恒假 ⇒ 白丢一次重试机会；
@@ -4735,6 +4734,11 @@ static void destroy_instance()
     // （★ 含 cb_uploaded_* 复位与 depth_src_last / motion_src_last 归零）
     release_pool_resources(g_inst);
     g_inst.key_valid = false;
+}
+
+static void destroy_instance()
+{
+    destroy_instance_with_reason(L"destroy_instance");
 }
 
 // create_instance：写 key/尺寸/格式 → 建池。失败时自己回滚。
@@ -5547,35 +5551,8 @@ static bool g_diag_first_eval_done = false;
 // ============================================================================
 void shutdown_all()
 {
-    // ---- 1. 释放 feature（裸 handle，ComPtr 管不到，必须手工 Release）----
-    // ★ 先判 g_release 非空：ensure_init 未跑过时它还是 nullptr。
-    // 2026-11-17：异常码改局部量并消费（见 §3.4.0 的「异常码去哪了」）。不进失败计数。
-    if (g_release && g_inst.feature)
-    {
-        unsigned long release_crash = 0;
-        guarded_release(g_release, g_inst.feature, &release_crash);
-        if (release_crash != 0)
-            log_ngx_error(L"ngx_core release_crash where=shutdown_all ex=0x%08X",
-                          static_cast<unsigned>(release_crash));
-    }
-    g_inst.feature = nullptr;
-
-    // ---- 2. 清全部实例资源 + 两个随对象消失的锁存 ----
-    // ★ 资源清理只有一个实现点（release_pool_resources），不要在这里再手写一遍 Reset。
-    release_pool_resources(g_inst);
-    g_inst.key_valid = false;
-    // 对象销毁 ⇒ 锁存随对象消失（这不是"清锁重试"，§3.9.7 / S-81 只禁止尺寸变化时清它）
-    g_inst.feature_create_failed = false;
-    // 2026-11-13（§5）：与 destroy_instance() 同步清失败 key（两处都是"对象没了"的语义）。
-    g_inst.feature_fail_key       = CreateFeatureInputKey {};
-    g_inst.feature_fail_key_valid = false;
-    g_inst.feature_fail_rc        = 0;
-    g_inst.feature_fail_tick      = 0;
-    // T-8 M4-a：同上 —— 第 1 步已经把 feature 释放掉了，那份 CreateFlags 输入快照不再描述任何
-    // 活对象。★ 必须与 destroy_instance() 同步清（两处都是"对象没了"的语义）；
-    // 漏了它，换设备后第一次 dispatch 会拿旧快照比对，可能白重建一次刚建好的池。
-    g_inst.feature_flags_bits  = 0;
-    g_inst.feature_flags_valid = false;
+    // ---- 1-2. 释放 feature + 全部实例资源与随对象消失的锁存（与 destroy_instance 共用唯一实现）----
+    destroy_instance_with_reason(L"shutdown_all");
 
     // ---- 3. 清 shader 对象（设备级）----
     // ★★ g_shader_compile_failed **必须保留**：D3DCompile 的输入（HLSL 字符串 + 编译器 +
@@ -6110,15 +6087,7 @@ static StepResult dispatch_step_pool(DispatchContext &c)
         flags_changed)
     {
         // 2026-11-17：异常码改局部量并消费（见 §3.4.0 的「异常码去哪了」）。不进失败计数。
-        if (g_release && inst.feature)
-        {
-            unsigned long release_crash = 0;
-            guarded_release(g_release, inst.feature, &release_crash);
-            if (release_crash != 0)
-                log_ngx_error(L"ngx_core release_crash where=key_changed ex=0x%08X",
-                              static_cast<unsigned>(release_crash));
-        }
-        inst.feature = nullptr;
+        release_feature_guarded(inst.feature, L"key_changed");
 
         // ★ 建池之前必须先把新尺寸与新格式写回 inst：create_pool 直接读 inst.color_fmt /
         //   inst.output_fmt，漏写会拿 DXGI_FORMAT_UNKNOWN 去 CreateTexture2D ⇒
