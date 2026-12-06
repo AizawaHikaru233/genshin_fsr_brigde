@@ -3983,7 +3983,8 @@ static bool zc_color_in_om_set(ID3D11DeviceContext *ctx, ID3D11Texture2D *color)
 }
 
 // 判据求值：每帧一次，结果**写进实例**（决策缓存），四个使用点只读。
-// 2026-11-30（阶段 2b A-6）：判定树已搬进 ngx_decide::zc_gate_early / zc_decide_dir，本函数只剩
+// 2026-11-30（阶段 2b A-6）+ 2026-12-06（M-6 拆分）：判定树已搬进 ngx_decide::zc_gate_config /
+//   zc_gate_pointers / zc_decide_dir，本函数只剩
 //   ① 采集事实（纯 bool）② 调纯函数 ③ 按返回值写实例字段（8 个宽串字面量逐字节不变）。
 //   ★ 采集成序是硬约束，不是风格：zc_same_device 解引用纹理指针，只能在非空闸门之后调用；
 //   zc_texture_ok / zc_color_in_om_set 是逐帧 D3D 调用，调用次数必须与搬家前逐路径相同 ⇒ 纯层只收
@@ -4006,26 +4007,23 @@ static void zc_evaluate(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
     const bool backend_is_ngx = (ffx12::backend() == ffx12::BackendKind::Ngx);
     const bool passthrough    = g_passthrough;
 
-    // 步 3：第一级闸门（①–④）。off 同时承接「键=0」与「粘滞关闭」（旧代码两者都只 return、都不写
+    // 步 3：第一级配置闸门（①–④）。off 同时承接「键=0」与「粘滞关闭」（旧代码两者都只 return、都不写
     //   reason ⇒ 复位四行写的 off 就是它们的最终值；合并是有意的，见头注）。
-    ngx_decide::ZcEarlyFacts facts {
+    const ngx_decide::ZcConfigFacts cfg_facts {
         .zc_requested       = zc_req,
         .zc_sticky_disabled = zc_sticky,
         .backend_is_ngx     = backend_is_ngx,
         .passthrough        = passthrough,
-        .color_null         = false,   // 后三个 false 是占位：真正的值在零拷贝第一级闸门 pass 之后才填（见步 4）
-        .output_null        = false,
-        .same_tex           = false,
-    };  // ★ 2026-11-30（B-8a）：指定初始化器；位置聚合换序会静默调包语义（6c 实测），成员换序 ⇒ error C5337（NgxDecisions.h 里已升级，见该处 #pragma）。
-    const ngx_decide::ZcEarly early = ngx_decide::zc_gate_early(facts);
-    if (early != ngx_decide::ZcEarly::pass)
+    };  // ★ 指定初始化器；成员换序 ⇒ error C5337（NgxDecisions.h 里已升级，见该处 #pragma）。
+    const ngx_decide::ZcConfigGate cfg_gate = ngx_decide::zc_gate_config(cfg_facts);
+    if (cfg_gate != ngx_decide::ZcConfigGate::pass)
     {
-        if (early == ngx_decide::ZcEarly::not_ngx)
+        if (cfg_gate == ngx_decide::ZcConfigGate::not_ngx)
         {
             inst.zc_reason_in  = L"not_ngx";
             inst.zc_reason_out = L"not_ngx";
         }
-        else if (early == ngx_decide::ZcEarly::passthrough)
+        else if (cfg_gate == ngx_decide::ZcConfigGate::passthrough)
         {
             inst.zc_reason_in  = L"passthrough";
             inst.zc_reason_out = L"passthrough";
@@ -4033,20 +4031,21 @@ static void zc_evaluate(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
         return;
     }
 
-    // 步 4：三个纯指针 fact（判空 / 比较，无 D3D、无解引用）—— 只在第一级 pass 之后才填，与旧代码
-    //   「非空 → 同纹理」次序一致；第二次调用只为把后三个 fact 送进同一棵闸门树（计划 §A-6「最终形态」
-    //   写死的两调用形态，不改变任何路径的 D3D 调用次数）。
-    facts.color_null  = (in.color == nullptr);
-    facts.output_null = (in.output_target == nullptr);
-    facts.same_tex    = (static_cast<const void *>(in.color) == static_cast<const void *>(in.output_target));
-    const ngx_decide::ZcEarly late = ngx_decide::zc_gate_early(facts);
-    if (late == ngx_decide::ZcEarly::null_tex)
+    // 步 4：第二级纯指针闸门（⑤–⑥，判空 / 比较，无 D3D、无解引用）—— 只在配置闸门 pass 之后采集
+    //   （2026-12-06 M-6：拆出独立纯函数，消除占位 false 与对配置闸门的重复求值）。
+    const ngx_decide::ZcPointerFacts ptr_facts {
+        .color_null  = (in.color == nullptr),
+        .output_null = (in.output_target == nullptr),
+        .same_tex    = (static_cast<const void *>(in.color) == static_cast<const void *>(in.output_target)),
+    };
+    const ngx_decide::ZcPointerGate ptr_gate = ngx_decide::zc_gate_pointers(ptr_facts);
+    if (ptr_gate == ngx_decide::ZcPointerGate::null_tex)
     {
         inst.zc_reason_in  = L"null";
         inst.zc_reason_out = L"null";
         return;
     }
-    if (late == ngx_decide::ZcEarly::same_tex)
+    if (ptr_gate == ngx_decide::ZcPointerGate::same_tex)
     {
         inst.zc_reason_in  = L"same_tex";
         inst.zc_reason_out = L"same_tex";

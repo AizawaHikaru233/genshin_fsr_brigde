@@ -66,7 +66,7 @@
 //     三个出口（7 维 640 格穷举证明 CrossReuse=2 / KeepFailLatch=1 / SkipResources=17），定向 8 例就是这三个
 //     出口的唯一证人；② geom 4 档 / pool 5 档在进纯层前压成 2 个 bool ⇒ 30 例落到纯层只有 26 个不同的 7-bool 元组，
 //     不许说成「30 个不同决策」（计划 §C-3.7 的两种形态）。
-//   A-6 零拷贝矩阵：40 格 = 闸门 16（2^4；每格断言返回的 ZcEarly **恰好等于第一个不满足的闸门** ⇒
+//   A-6 零拷贝矩阵：40 格 = 配置闸门 16（2^4；每格断言返回的 ZcConfigGate **恰好等于第一个不满足的闸门** ⇒
 //     短路次序守恒）+ 空/同纹理 8（2^3；`||` 的三种「至少一个为空」组合 + same_tex 单独一格，两者同时
 //     为 true 的格保留以断言 ⑤ 先于 ⑥）+ 方向 16（= 8 格 3-bool 纯层覆盖 × 2 个调用点）。每格比
 //     **两个**期望：oracle（旧 zc_evaluate 逐行转录）与字面量表（两条独立见证；只比 oracle 时
@@ -743,11 +743,12 @@ const std::vector<FuncEntry> kFuncList = {
     //   320 格穷举），定向 6 例不是凑数而是那两个出口的唯一证人。
     {"instance_reuse", "ensure_instance @ f880665:4713-4751（四条复用判据；动作全部留在壳）", 30,
      "F1 / E-1"},
-    // A-6：40 例 = 闸门 16 + 空/同纹理 8（都归 zc_gate_early）+ 方向 8 × 2 个调用点（归 zc_decide_dir）。
+    // A-6：40 例 = 配置闸门 16（zc_gate_config）+ 指针闸门 8（zc_gate_pointers）+ 方向 8 × 2 个调用点（zc_decide_dir）。
     //   ★ 方向段的第二组 8 例是同一 3-bool 域的重放（调用点接线），**不增加纯层决策覆盖** ——
     //   计划 §C-3.6 的 R-T 段：不得说成「40 个不同的纯层决策组合」，正确口径是
     //   「纯层 24 格 + 调用点接线 16 格」。
-    {"zc_gate_early", "zc_evaluate 闸门 @ 1f3c563:3879-3915（①–⑥；壳侧采集成序不动）", 24, "F1 / E-1"},
+    {"zc_gate_config", "zc_evaluate 配置闸门 @ 1f3c563:3879-3898（①–④；无占位 false）", 16, "F1 / E-1"},
+    {"zc_gate_pointers", "zc_evaluate 指针闸门 @ 1f3c563:3901-3915（⑤–⑥；无解引用、无 D3D）", 8, "F1 / E-1"},
     {"zc_decide_dir", "zc_evaluate 两方向判定 @ 1f3c563:3916-3950（⑦–⑬；D3D 求值留壳）", 16, "F1 / E-1"},
 };
 
@@ -1702,8 +1703,7 @@ int run_reuse_matrix(bool dump, Ctx &c)
 // oracle 出处：1f3c563:Dx11FsrBridge/NgxBackend.cpp:3879-3950（zc_evaluate）。
 //   ★ 逐 if 对应、不改写不合并：闸门六条的顺序（① 键=0 → ② 粘滞关闭 → ③ 后端非 ngx → ④ passthrough
 //   → ⑤ 任一为空 → ⑥ 同一资源）与两段 else if（先 device 再 desc，最后 OM）都是判据本体。
-const char *oracle_zc_early(bool zc_requested, bool sticky_disabled, bool backend_is_ngx, bool passthrough,
-                            bool color_null, bool output_null, bool same_tex)
+const char *oracle_zc_config(bool zc_requested, bool sticky_disabled, bool backend_is_ngx, bool passthrough)
 {
     if (!zc_requested)
         return "off";
@@ -1713,6 +1713,11 @@ const char *oracle_zc_early(bool zc_requested, bool sticky_disabled, bool backen
         return "not_ngx";
     if (passthrough)
         return "passthrough";
+    return "pass";
+}
+
+const char *oracle_zc_pointers(bool color_null, bool output_null, bool same_tex)
+{
     if (color_null || output_null)
         return "null_tex";
     if (same_tex)
@@ -1731,21 +1736,31 @@ const char *oracle_zc_dir(bool device_ok, bool desc_ok, bool in_om_set)
     return "ok";
 }
 
-const char *zc_early_text(ngx_decide::ZcEarly v)
+const char *zc_config_text(ngx_decide::ZcConfigGate v)
 {
     switch (v)
     {
-    case ngx_decide::ZcEarly::off:
+    case ngx_decide::ZcConfigGate::off:
         return "off";
-    case ngx_decide::ZcEarly::not_ngx:
+    case ngx_decide::ZcConfigGate::not_ngx:
         return "not_ngx";
-    case ngx_decide::ZcEarly::passthrough:
+    case ngx_decide::ZcConfigGate::passthrough:
         return "passthrough";
-    case ngx_decide::ZcEarly::null_tex:
+    case ngx_decide::ZcConfigGate::pass:
+        return "pass";
+    }
+    return "??";
+}
+
+const char *zc_pointer_text(ngx_decide::ZcPointerGate v)
+{
+    switch (v)
+    {
+    case ngx_decide::ZcPointerGate::null_tex:
         return "null_tex";
-    case ngx_decide::ZcEarly::same_tex:
+    case ngx_decide::ZcPointerGate::same_tex:
         return "same_tex";
-    case ngx_decide::ZcEarly::pass:
+    case ngx_decide::ZcPointerGate::pass:
         return "pass";
     }
     return "??";
@@ -1767,27 +1782,32 @@ const char *zc_dir_text(ngx_decide::ZcDir v)
     return "??";
 }
 
-std::string zc_early_facts_text(const ngx_decide::ZcEarlyFacts &f)
+std::string zc_config_facts_text(const ngx_decide::ZcConfigFacts &f)
 {
     return "input={zc_requested=" + std::string(bool_text(f.zc_requested)) +
            ", zc_sticky_disabled=" + bool_text(f.zc_sticky_disabled) +
            ", backend_is_ngx=" + bool_text(f.backend_is_ngx) +
-           ", passthrough=" + bool_text(f.passthrough) + ", color_null=" + bool_text(f.color_null) +
-           ", output_null=" + bool_text(f.output_null) + ", same_tex=" + bool_text(f.same_tex) + "}";
+           ", passthrough=" + bool_text(f.passthrough) + "}";
+}
+
+std::string zc_pointer_facts_text(const ngx_decide::ZcPointerFacts &f)
+{
+    return "input={color_null=" + std::string(bool_text(f.color_null)) +
+           ", output_null=" + bool_text(f.output_null) +
+           ", same_tex=" + bool_text(f.same_tex) + "}";
 }
 
 // 三张**字面量**期望表（不调 oracle、不调纯层）—— 与 oracle 互为第二证人：只比 oracle 时，
 //   「oracle 与实现一起被改宽」仍全绿（AGENTS.md §三 #21 的形态）。位序写死在下面，矩阵的循环
 //   顺序必须与之一致；改任一处都要同步改表头注释。
-//   闸门 16：i = zc_requested*8 + zc_sticky_disabled*4 + backend_is_ngx*2 + passthrough；
-//     后三个事实固定为「都能通过」（false/false/false）—— 这一段测的是闸门短路次序。
+//   配置闸门 16：i = zc_requested*8 + zc_sticky_disabled*4 + backend_is_ngx*2 + passthrough。
 const char *const kZcGateExpect[16] = {
     "off", "off", "off", "off", "off", "off", "off", "off", // ① 键=0：后三闸门被短路
     "not_ngx", "not_ngx",                                  // ③ 后端非 ngx；④ 因 ③ 先中而不可达
     "pass", "passthrough",                                 // ④ false ⇒ 全过 / true ⇒ passthrough
     "off", "off", "off", "off",                        // ② 粘滞关闭：压过 ③④（M2 钉的就是这条）
 };
-//   空/同纹理 8：i = color_null*4 + output_null*2 + same_tex；前四门固定全过。
+//   指针闸门（空/同纹理）8：i = color_null*4 + output_null*2 + same_tex。
 //   同时为 true 的格保留：⑤ 的 || 一定先于 ⑥，纯层按顺序返回 null_tex，这条短路顺序本身要断言。
 const char *const kZcNullExpect[8] = {
     "pass", "same_tex", "null_tex", "null_tex", "null_tex", "null_tex", "null_tex", "null_tex",
@@ -1799,7 +1819,8 @@ const char *const kZcDirExpect[8] = {
     "ok", "om_bound",                          // ③ 全过；in_om_set=true ⇒ om_bound（输出组是防御性输入）
 };
 
-using ZcEarlyFn = ngx_decide::ZcEarly (*)(const ngx_decide::ZcEarlyFacts &);
+using ZcConfigFn = ngx_decide::ZcConfigGate (*)(const ngx_decide::ZcConfigFacts &);
+using ZcPointerFn = ngx_decide::ZcPointerGate (*)(const ngx_decide::ZcPointerFacts &);
 using ZcDirFn = ngx_decide::ZcDir (*)(bool, bool, bool);
 
 void push_zc_fail(std::vector<std::string> &fails, const char *field, const char *expected,
@@ -1809,16 +1830,17 @@ void push_zc_fail(std::vector<std::string> &fails, const char *field, const char
                     actual + " " + input + " cell=" + cell);
 }
 
-// 40 例 = 闸门 16 + 空/同纹理 8 + 方向 8 × 2 个调用点。每格比**两个**期望（oracle + 字面量表）。
+// 40 例 = 配置闸门 16 + 指针闸门 8 + 方向 8 × 2 个调用点。每格比**两个**期望（oracle + 字面量表）。
 // ★ 口径（计划 §C-3.6 的 R-T 段，不得说成「40 个不同的纯层决策组合」）：
-//   前 24 格 = 纯层真覆盖（闸门 16 + 空/同纹理 8）；后 16 格 = 同一 3-bool 域 × 2 个调用点，
+//   前 24 格 = 纯层真覆盖（配置闸门 16 + 指针闸门 8）；后 16 格 = 同一 3-bool 域 × 2 个调用点，
 //   第二组 8 格是**重放**（调用点接线），只对应壳侧第二个 inst.zc_reason_* 写入点，不增加纯层覆盖。
 // ★ 输出方向 in_om_set=true 那一格按纯层语义期望 om_bound（与颜色方向同值），登记为**防御性输入**：
 //   壳侧恒传 false 这件事夹具看不到（夹具只拿得到源码文本、拿不到实参）⇒ 由账本条目钉那一行实参。
-int compare_zc_matrix(ZcEarlyFn early_fn, ZcDirFn dir_fn, bool dump, std::vector<std::string> &fails)
+int compare_zc_matrix(ZcConfigFn cfg_fn, ZcPointerFn ptr_fn, ZcDirFn dir_fn, bool dump,
+                      std::vector<std::string> &fails)
 {
     int cases = 0;
-    // 第 1 段：闸门 16 格（后三个事实固定「都能通过」）
+    // 第 1 段：配置闸门 16 格
     for (int req = 0; req <= 1; ++req)
     {
         for (int sticky = 0; sticky <= 1; ++sticky)
@@ -1829,22 +1851,21 @@ int compare_zc_matrix(ZcEarlyFn early_fn, ZcDirFn dir_fn, bool dump, std::vector
                 {
                     ++cases;
                     const int idx = req * 8 + sticky * 4 + backend * 2 + pass;
-                    ngx_decide::ZcEarlyFacts f;
+                    ngx_decide::ZcConfigFacts f;
                     f.zc_requested = req != 0;
                     f.zc_sticky_disabled = sticky != 0;
                     f.backend_is_ngx = backend != 0;
                     f.passthrough = pass != 0;
-                    const char *exp_o = oracle_zc_early(f.zc_requested, f.zc_sticky_disabled,
-                                                        f.backend_is_ngx, f.passthrough, f.color_null,
-                                                        f.output_null, f.same_tex);
+                    const char *exp_o = oracle_zc_config(f.zc_requested, f.zc_sticky_disabled,
+                                                         f.backend_is_ngx, f.passthrough);
                     const char *exp_l = kZcGateExpect[idx];
-                    const char *got = zc_early_text(early_fn(f));
-                    const std::string input = zc_early_facts_text(f);
+                    const char *got = zc_config_text(cfg_fn(f));
+                    const std::string input = zc_config_facts_text(f);
                     const std::string cell = "gate" + std::to_string(idx);
                     if (std::strcmp(got, exp_o) != 0)
-                        push_zc_fail(fails, "early", exp_o, got, input, cell);
+                        push_zc_fail(fails, "config", exp_o, got, input, cell);
                     if (std::strcmp(got, exp_l) != 0)
-                        push_zc_fail(fails, "early_literal", exp_l, got, input, cell);
+                        push_zc_fail(fails, "config_literal", exp_l, got, input, cell);
                     else if (dump)
                         std::printf("    [A-6 gate %2d] zc_requested=%s sticky=%s backend_is_ngx=%s "
                                     "passthrough=%s => %s（期望 %s）\n",
@@ -1854,7 +1875,7 @@ int compare_zc_matrix(ZcEarlyFn early_fn, ZcDirFn dir_fn, bool dump, std::vector
             }
         }
     }
-    // 第 2 段：空/同纹理 8 格（前四门固定全过）
+    // 第 2 段：指针闸门（空/同纹理）8 格
     for (int color_null = 0; color_null <= 1; ++color_null)
     {
         for (int output_null = 0; output_null <= 1; ++output_null)
@@ -1863,23 +1884,19 @@ int compare_zc_matrix(ZcEarlyFn early_fn, ZcDirFn dir_fn, bool dump, std::vector
             {
                 ++cases;
                 const int idx = color_null * 4 + output_null * 2 + same_tex;
-                ngx_decide::ZcEarlyFacts f;
-                f.zc_requested = true;
-                f.backend_is_ngx = true;
+                ngx_decide::ZcPointerFacts f;
                 f.color_null = color_null != 0;
                 f.output_null = output_null != 0;
                 f.same_tex = same_tex != 0;
-                const char *exp_o = oracle_zc_early(f.zc_requested, f.zc_sticky_disabled,
-                                                    f.backend_is_ngx, f.passthrough, f.color_null,
-                                                    f.output_null, f.same_tex);
+                const char *exp_o = oracle_zc_pointers(f.color_null, f.output_null, f.same_tex);
                 const char *exp_l = kZcNullExpect[idx];
-                const char *got = zc_early_text(early_fn(f));
-                const std::string input = zc_early_facts_text(f);
+                const char *got = zc_pointer_text(ptr_fn(f));
+                const std::string input = zc_pointer_facts_text(f);
                 const std::string cell = "null" + std::to_string(idx);
                 if (std::strcmp(got, exp_o) != 0)
-                    push_zc_fail(fails, "early", exp_o, got, input, cell);
+                    push_zc_fail(fails, "pointers", exp_o, got, input, cell);
                 if (std::strcmp(got, exp_l) != 0)
-                    push_zc_fail(fails, "early_literal", exp_l, got, input, cell);
+                    push_zc_fail(fails, "pointers_literal", exp_l, got, input, cell);
                 else if (dump)
                     std::printf("    [A-6 null %d] color_null=%s output_null=%s same_tex=%s => %s（期望 %s）\n",
                                 idx, bool_text(f.color_null), bool_text(f.output_null),
@@ -2014,7 +2031,8 @@ int run_zc_matrix(bool dump, Ctx &c)
                     "第二组 8 例是同一 3-bool 域的重放，只对应壳侧第二个 inst.zc_reason_* 写入点。\n");
     std::vector<std::string> fails;
     const int executed =
-        compare_zc_matrix(ngx_decide::zc_gate_early, ngx_decide::zc_decide_dir, dump, fails);
+        compare_zc_matrix(ngx_decide::zc_gate_config, ngx_decide::zc_gate_pointers,
+                          ngx_decide::zc_decide_dir, dump, fails);
     for (const std::string &one : fails)
         c.bad_line(one);
     std::printf("  A-6 矩阵执行 %d 例，失败 %zu 例（16 + 8 + 8×2；纯层 24 格 + 调用点接线 16 格）\n",
@@ -2254,21 +2272,17 @@ ngx_decide::ZcDir zc_decide_dir_mut_no_om(bool device_ok, bool desc_ok, bool in_
 //   实测红 4 条 = i=12,13（req=1 ∧ sticky=1 ∧ backend=0：原顺序先中 ② ⇒ off；换序后先中 ③ ⇒ not_ngx）。
 //   ★ 「键=0」那 8 格与「粘滞关闭但 backend=ngx」的 i=14,15 都不红，说明这条变异抓的是**次序**而不是
 //   某个出口写错 —— 与计划 §A-6 的「不许把 ② 判在 ① 前面」同一条不变式。
-ngx_decide::ZcEarly zc_gate_early_mut_sticky_after_backend(const ngx_decide::ZcEarlyFacts &f)
+ngx_decide::ZcConfigGate zc_gate_config_mut_sticky_after_backend(const ngx_decide::ZcConfigFacts &f)
 {
     if (!f.zc_requested)
-        return ngx_decide::ZcEarly::off;
+        return ngx_decide::ZcConfigGate::off;
     if (!f.backend_is_ngx)
-        return ngx_decide::ZcEarly::not_ngx;
+        return ngx_decide::ZcConfigGate::not_ngx;
     if (f.zc_sticky_disabled)
-        return ngx_decide::ZcEarly::off;
+        return ngx_decide::ZcConfigGate::off;
     if (f.passthrough)
-        return ngx_decide::ZcEarly::passthrough;
-    if (f.color_null || f.output_null)
-        return ngx_decide::ZcEarly::null_tex;
-    if (f.same_tex)
-        return ngx_decide::ZcEarly::same_tex;
-    return ngx_decide::ZcEarly::pass;
+        return ngx_decide::ZcConfigGate::passthrough;
+    return ngx_decide::ZcConfigGate::pass;
 }
 
 // A-1-M3 / A-1-M4 的账本变异入口（定义在下方 L1 段，与 --ledger 共用 evaluate_side_effects）。
@@ -2512,8 +2526,8 @@ bool run_decision_selftest(const std::string &dir)
     // A-6-M1：删掉 OM 绑定分支。第一条红行是颜色组 i=7 格；第二条来自输出组（同一 3-bool 域的重放）。
     {
         std::vector<std::string> fails;
-        const int cases =
-            compare_zc_matrix(ngx_decide::zc_gate_early, zc_decide_dir_mut_no_om, false, fails);
+        const int cases = compare_zc_matrix(ngx_decide::zc_gate_config, ngx_decide::zc_gate_pointers,
+                                            zc_decide_dir_mut_no_om, false, fails);
         std::printf("  [A-6-M1] cases=%d 失败=%zu\n", cases, fails.size());
         expect_red(fails, "field=dir", "expected=om_bound actual=ok",
                    "input={site=color, device_ok=true, desc_ok=true, in_om_set=true}",
@@ -2522,10 +2536,11 @@ bool run_decision_selftest(const std::string &dir)
     // A-6-M2：③ 判在 ② 前面。第一条红行是闸门 i=12（req=1 ∧ sticky=1 ∧ backend=0）。
     {
         std::vector<std::string> fails;
-        const int cases = compare_zc_matrix(zc_gate_early_mut_sticky_after_backend,
-                                            ngx_decide::zc_decide_dir, false, fails);
+        const int cases =
+            compare_zc_matrix(zc_gate_config_mut_sticky_after_backend, ngx_decide::zc_gate_pointers,
+                              ngx_decide::zc_decide_dir, false, fails);
         std::printf("  [A-6-M2] cases=%d 失败=%zu\n", cases, fails.size());
-        expect_red(fails, "field=early", "expected=off actual=not_ngx",
+        expect_red(fails, "field=config", "expected=off actual=not_ngx",
                    "input={zc_requested=true, zc_sticky_disabled=true, backend_is_ngx=false, "
                    "passthrough=false",
                    "A-6-M2 ③ 判在 ② 前面");
@@ -2707,19 +2722,21 @@ bool run_decision_selftest(const std::string &dir)
         }
     }
 
-    // A-6-M3（2026-11-30 审核）：指定初始化器的占位 false —— 把 .color_null 改成 true。
-    //   纯层矩阵不读壳侧的指定初始化器，改值后矩阵全绿；指定初始化器条目整块因此消失 ⇒ 红。
+    // A-6-M3（2026-11-30 审核，2026-12-06 M-6 升级）：指定初始化器字段错配 —— 互换 zc_req 与 zc_sticky。
+    //   纯层矩阵按字段名构造 facts，壳侧接反后矩阵永远看不见；指定初始化器条目整块因此消失 ⇒ 红。
     {
         std::vector<std::string> fails;
         std::string err;
         const bool only_one = run_ledger_mutation(dir,
-            "        .color_null         = false,",
-            "        .color_null         = true,", fails, err);
+            "        .zc_requested       = zc_req,\n"
+            "        .zc_sticky_disabled = zc_sticky,",
+            "        .zc_requested       = zc_sticky,\n"
+            "        .zc_sticky_disabled = zc_req,", fails, err);
         if (!err.empty())
             std::printf("  [A-6-M3] 变异载入失败：%s\n", err.c_str());
         std::printf("  [A-6-M3] 账本失败=%zu（期望恰好 1 条）\n", fails.size());
         expect_red(fails, "cand=A-6", "expected=1 actual=0",
-                   "        .color_null         = false,", "A-6-M3 占位 false → true");
+                   "        .zc_requested       = zc_req,", "A-6-M3 指定初始化器字段取值互换");
         if (!only_one && !fails.empty())
         {
             ++failures;
@@ -2748,7 +2765,7 @@ bool run_decision_selftest(const std::string &dir)
         }
     }
 
-    // A-6-M5（2026-11-30 审核）：两行 zc_same_device 上移到第一次闸门之前。
+    // A-6-M5（2026-11-30 审核）：两行 zc_same_device 上移到第一级配置闸门之前。
     //   真做「移动」而不是删除：删除也能让位置块红，但那不是审核实测的那条变异。
     {
         std::vector<std::string> fails;
@@ -2757,12 +2774,13 @@ bool run_decision_selftest(const std::string &dir)
             dir,
             "    const bool color_dev = zc_same_device(in.color);\n"
             "    const bool out_dev   = zc_same_device(in.output_target);",
-            "    const ngx_decide::ZcEarly early = ngx_decide::zc_gate_early(facts);", fails, err);
+            "    const ngx_decide::ZcConfigGate cfg_gate = ngx_decide::zc_gate_config(cfg_facts);",
+            fails, err);
         if (!err.empty())
             std::printf("  [A-6-M5] 变异载入失败：%s\n", err.c_str());
         std::printf("  [A-6-M5] 账本失败=%zu（期望恰好 1 条）\n", fails.size());
         expect_red(fails, "cand=A-6", "expected=1 actual=0",
-                   "facts.color_null  = (in.color == nullptr);", "A-6-M5 设备两行上移到第一次闸门之前");
+                   "const ngx_decide::ZcPointerFacts ptr_facts {", "A-6-M5 设备两行上移到配置闸门之前");
         if (!only_one && !fails.empty())
         {
             ++failures;
@@ -2770,23 +2788,25 @@ bool run_decision_selftest(const std::string &dir)
         }
     }
 
-    // A-6-M6（2026-11-30 审核）：三个纯指针 fact 下移到第二次闸门之后。
+    // A-6-M6（2026-11-30 审核）：三个纯指针 fact 下移到指针闸门求值之后（null_tex 分支前）。
     //   同样做「移动」：事实采集块的相对位置是硬约束（zc_same_device 解引用纹理指针）。
     {
         std::vector<std::string> fails;
         std::string err;
         const bool only_one = run_ledger_move_mutation(
             dir,
-            "    facts.color_null  = (in.color == nullptr);\n"
-            "    facts.output_null = (in.output_target == nullptr);\n"
-            "    facts.same_tex    = (static_cast<const void *>(in.color) == "
-            "static_cast<const void *>(in.output_target));",
-            "    if (late == ngx_decide::ZcEarly::null_tex)", fails, err);
+            "    const ngx_decide::ZcPointerFacts ptr_facts {\n"
+            "        .color_null  = (in.color == nullptr),\n"
+            "        .output_null = (in.output_target == nullptr),\n"
+            "        .same_tex    = (static_cast<const void *>(in.color) == "
+            "static_cast<const void *>(in.output_target)),\n"
+            "    };",
+            "    if (ptr_gate == ngx_decide::ZcPointerGate::null_tex)", fails, err);
         if (!err.empty())
             std::printf("  [A-6-M6] 变异载入失败：%s\n", err.c_str());
         std::printf("  [A-6-M6] 账本失败=%zu（期望恰好 1 条）\n", fails.size());
         expect_red(fails, "cand=A-6", "expected=1 actual=0",
-                   "facts.color_null  = (in.color == nullptr);", "A-6-M6 三个 fact 下移到第二次闸门之后");
+                   "const ngx_decide::ZcPointerFacts ptr_facts {", "A-6-M6 指针 fact 下移到指针闸门求值之后");
         if (!only_one && !fails.empty())
         {
             ++failures;
@@ -3067,38 +3087,35 @@ const std::vector<SideEffectEntry> kSideEffects = {
      "    const bool backend_is_ngx = (ffx12::backend() == ffx12::BackendKind::Ngx);\n"
      "    const bool passthrough    = g_passthrough;",
      1, "E-2"},
-    // ★ 2026-11-30（B-8c）：指定初始化器是「字段名 ↔ 取值来源」的唯一绑定文本。纯层矩阵按字段名
-    //   构造 facts，壳侧把值接反 / 把占位 false 改成 true 时矩阵永远看不见（A-6 审计实测 1a/6a/6b 全绿）。
-    //   前四个字段一条；三个占位 false 的第一行单独一条 —— 它带行尾注释，整块会把注释前的空格一起钉住，
-    //   故用不带行尾的单行子串。
-    {"A-6", "zc_evaluate 指定初始化器 @ 135f9c2:3894-3898（四个事实字段名 ↔ 取值来源；值错配/换序即消失）",
+    // ★ 2026-11-30（B-8c）+ 2026-12-06（M-6 拆分）：指定初始化器是「字段名 ↔ 取值来源」的唯一绑定文本。
+    //   纯层矩阵按字段名构造 facts，壳侧把值接反时矩阵永远看不见。
+    {"A-6", "zc_evaluate 指定初始化器 @ 135f9c2:3894-3898（四个配置字段名 ↔ 取值来源；值错配/换序即消失）",
      "        .zc_requested       = zc_req,\n"
      "        .zc_sticky_disabled = zc_sticky,\n"
      "        .backend_is_ngx     = backend_is_ngx,\n"
      "        .passthrough        = passthrough,",
      1, "E-2"},
-    {"A-6", "zc_evaluate 指定初始化器 @ 135f9c2:3899（三个占位 false 的第一行；1a 改成 true 即消失）",
-     "        .color_null         = false,", 1, "E-2"},
-    {"A-6", "zc_evaluate @ 1f3c563:3879-3915（两级纯函数：闸门调两次，第二次只补后三个纯指针 fact）",
-     "ngx_decide::zc_gate_early(", 2, "E-2"},
-    // ★ 2026-11-30（B-8c）：原条目只钉三个 fact；把两行 zc_same_device 上移到第一次闸门之前、
-    //   或把三个 fact 下移到第二次闸门之后时，三行文本仍在、计数不变 ⇒ 全套全绿（A-6 审计 1c/2b）。
-    //   扩展为「三个 fact + 第二次闸门 + null/same_tex 分支 + 设备两行」整块：解引用两行必须出现在
-    //   两次闸门之后，三个 fact 必须出现在第二次闸门之前，任何一侧移动都会让整块子串消失。
-    {"A-6", "zc_evaluate 三个 fact + 第二次闸门 + 设备两行 @ 135f9c2:3922-3942"
-             "（指针 fact 在第二次闸门之前；zc_same_device 两行在两次闸门之后）",
-     "    facts.color_null  = (in.color == nullptr);\n"
-     "    facts.output_null = (in.output_target == nullptr);\n"
-     "    facts.same_tex    = (static_cast<const void *>(in.color) == "
-     "static_cast<const void *>(in.output_target));\n"
-     "    const ngx_decide::ZcEarly late = ngx_decide::zc_gate_early(facts);\n"
-     "    if (late == ngx_decide::ZcEarly::null_tex)\n"
+    {"A-6", "zc_evaluate @ 1f3c563:3879-3898（配置闸门纯函数唯一调用点）",
+     "ngx_decide::zc_gate_config(", 1, "E-2"},
+    // ★ 2026-11-30（B-8c）+ 2026-12-06（M-6）：指针 fact 块 + 指针闸门 + null/same_tex 分支 + 设备两行整块。
+    //   解引用两行必须出现在两次闸门之后，指针 fact 必须出现在指针闸门之前，任何一侧移动都会让整块子串消失。
+    //   注意本条目必须排在下方 zc_gate_pointers( 之前（first[combined] < first[zc_gate_pointers]）。
+    {"A-6", "zc_evaluate 指针 fact + 指针闸门 + 设备两行 @ 135f9c2:3922-3942"
+             "（指针 fact 在指针闸门之前；zc_same_device 两行在两次闸门之后）",
+     "    const ngx_decide::ZcPointerFacts ptr_facts {\n"
+     "        .color_null  = (in.color == nullptr),\n"
+     "        .output_null = (in.output_target == nullptr),\n"
+     "        .same_tex    = (static_cast<const void *>(in.color) == "
+     "static_cast<const void *>(in.output_target)),\n"
+     "    };\n"
+     "    const ngx_decide::ZcPointerGate ptr_gate = ngx_decide::zc_gate_pointers(ptr_facts);\n"
+     "    if (ptr_gate == ngx_decide::ZcPointerGate::null_tex)\n"
      "    {\n"
      "        inst.zc_reason_in  = L\"null\";\n"
      "        inst.zc_reason_out = L\"null\";\n"
      "        return;\n"
      "    }\n"
-     "    if (late == ngx_decide::ZcEarly::same_tex)\n"
+     "    if (ptr_gate == ngx_decide::ZcPointerGate::same_tex)\n"
      "    {\n"
      "        inst.zc_reason_in  = L\"same_tex\";\n"
      "        inst.zc_reason_out = L\"same_tex\";\n"
@@ -3110,6 +3127,8 @@ const std::vector<SideEffectEntry> kSideEffects = {
      "    const bool color_dev = zc_same_device(in.color);\n"
      "    const bool out_dev   = zc_same_device(in.output_target);",
      1, "E-2"},
+    {"A-6", "zc_evaluate @ 1f3c563:3901-3915（指针闸门纯函数唯一调用点）",
+     "ngx_decide::zc_gate_pointers(", 1, "E-2"},
     {"A-6", "zc_evaluate 颜色方向 @ 1f3c563:3919-3922（&& 短路 + zc_texture_ok 的指针实参）",
      "    const bool desc_ok_in = color_dev &&\n        zc_texture_ok(cdesc, inst.rw, inst.rh, "
      "inst.color_fmt, D3D11_BIND_SHADER_RESOURCE,\n                      &inst.zc_reason_in);",

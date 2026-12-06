@@ -57,10 +57,12 @@
 //     函数体，其余批次仍只追加。
 //   ★ 本批破例（M-1）：修改 A-5 的 ReuseFacts / ReuseAction / instance_reuse —— 6 事实扩为 7 事实、
 //     四值枚举扩为五值枚举（新增 CrossReuseKeepFailLatch），防止同尺寸跨 key 切换击穿 feature_create_failed 退避。
+//   ★ 本批破例（M-6）：拆分 A-6 的 zc_gate_early —— 拆成 zc_gate_config（4 个配置事实）与
+//     zc_gate_pointers（3 个纯指针事实），消除调用点三个占位 false 与双次调用；A-6 总覆盖（16 + 8 + 16）不变。
 //   当前已有 A-1（HDR 两态判定，2 个函数）、A-3（CreateFlags 输入位图，1 个函数 + 三个位常量）、
 //   A-4（CreateFeature 重试判据，2 个函数 + 两个常量）、A-5（跨 key 复用判据，1 个函数 +
-//   一个 facts 聚合体 + 一个五值枚举）与 A-6（零拷贝判定树，2 个函数 + 一个 facts 聚合体 +
-//   两个枚举）。
+//   一个 facts 聚合体 + 一个五值枚举）与 A-6（零拷贝判定树，3 个函数 + 两个 facts 聚合体 +
+//   三个枚举）。
 //   每个函数落地时头注必须写清三件事：① 它替的是
 //   NgxBackend.cpp 的哪一段（符号锚点 + 基线行号，行号会腐烂故必须同时给符号）；② 入参里哪些字段是
 //   **日志契约**（改了就改日志）；③ 它**不**做什么。
@@ -88,6 +90,8 @@
 //   替 NgxBackend.cpp 的 zc_evaluate 判定树（拆两级：闸门 + 单方向）。
 //   ★ 只搬判定：壳侧的 8 个 reason 宽串、17 行 inst.zc_reason_* 赋值、zc_same_device /
 //   zc_texture_ok / zc_color_in_om_set 三个 D3D 函数的调用与采集成序全部逐字留在原地。
+// 2026-12-06（M-6）：将 zc_gate_early 拆为 zc_gate_config（ZcConfigFacts / ZcConfigGate）与
+//   zc_gate_pointers（ZcPointerFacts / ZcPointerGate），消除壳侧占位 false 与双次调用；语义逐格等价。
 
 #pragma once
 
@@ -328,61 +332,74 @@ inline ReuseAction instance_reuse(const ReuseFacts &f)
 }
 
 // ===========================================================================
-// A-6：零拷贝判定树的两级纯函数（阶段 2b）
+// A-6：零拷贝判定树的三级纯函数（阶段 2b + 2026-12-06 M-6 拆分）
 // ===========================================================================
 // 出处：NgxBackend.cpp 的 zc_evaluate（基线 1f3c563:3868-3951；符号锚点优先于行号）。
-// 为什么拆两级（R-I 硬要求，不是风格）：旧代码是「4 个廉价读 → 3 个纯指针 fact → D3D」的阶梯。
-//   先填满 7 个 fact 再判会让 zc_same_device 的 tex->GetDevice 在 in.color == nullptr 时崩（旧代码
+// 为什么拆三级（配置闸门 / 指针闸门 / 单方向判定，R-I 硬要求）：旧代码是「4 个廉价读 → 3 个纯指针 fact → D3D」的阶梯。
+//   先填满全部 fact 再判会让 zc_same_device 的 tex->GetDevice 在 in.color == nullptr 时崩（旧代码
 //   只在非空闸门之后才调它），也会让零拷贝默认关的机器每帧多出 GetDevice/Release 与
 //   OMGetRenderTargets 一族（零拷贝路径明文要求「每帧零 D3D 调用」）⇒ 三个 D3D 函数的求值体一个都
-//   不进本层，纯层只吃 bool。
+//   不进本层，纯层只吃 bool；同时把配置闸门与指针闸门拆成两个独立函数，避免占位 false 与双次调用。
 // 宽串禁入（R-I-2）：本层**不含任何宽串字面量**。8 个 reason 串（off/not_ngx/passthrough/null/
-//   same_tex/device/om_bound/ok）逐字节留在壳里，壳只按枚举返回值选串。ZcEarly::off 是**两个事实
+//   same_tex/device/om_bound/ok）逐字节留在壳里，壳只按枚举返回值选串。ZcConfigGate::off 是**两个事实
 //   的合并出口**（zc_requested=false 与 zc_sticky_disabled=true 都返回它：旧代码两者都只 return、
 //   reason 都停在复位写的 L"off"）—— 合并是**有意的**，不是漏了区分。
-// 日志契约：两函数都不产出日志文本；返回值只决定壳写哪个 reason 串，不决定字段集合。
+// 日志契约：三函数都不产出日志文本；返回值只决定壳写哪个 reason 串，不决定字段集合。
 
 // ★ 2026-11-30：指定初始化器（`.field = …`）是本层与壳之间的绑定方式。MSVC 对「指示符出现在声明顺序之外」只给 warning C5337（实测 /permissive- 也不升级）；升级为 error 是必要的：否则相邻 bool 成员换序会让壳按声明顺序重新绑定、静默调包语义。
 //   本 pragma 无 push/pop：从 #pragma 行起到本 TU 末尾生效（含之后 include 的第三方头）；因此本 header 之后不要 include 会越序使用指定初始化器的第三方头。
 #if defined(_MSC_VER)
 #pragma warning(error : 5337)
 #endif
-// 闸门要读的 7 个事实，全 bool，由调用点算好。为什么全 bool：本层不引 <d3d11.h>、不许持有纹理
-//   指针（持有就会在本层解引用，「先非空、后 D3D」的采集成序没人保证）。7 个 fact 的求值都无
-//   D3D、无解引用（判空 / 指针比较），这是「先只喂前 4 个、通过后再补后 3 个」的前提。
-struct ZcEarlyFacts
+// 第 1 级配置闸门要读的 4 个事实，全 bool，由调用点算好。本层不引 <d3d11.h>、不读 g_*。
+struct ZcConfigFacts
 {
     bool zc_requested       = false;   // zero_copy_requested()（:3879）
     bool zc_sticky_disabled = false;   // g_zero_copy_disabled.load(relaxed)（:3884）
     bool backend_is_ngx     = false;   // ffx12::backend() == Ngx（:3887）
     bool passthrough        = false;   // g_passthrough（:3894）
-    bool color_null         = false;   // in.color == nullptr（:3901）
-    bool output_null        = false;   // in.output_target == nullptr（:3901）
-    bool same_tex           = false;   // 两指针相等（:3908；纯比较，无解引用）
 };
 
-// 六个出口（顺序即短路次序，不许重排）：off（① 键=0 或 ② 粘滞关闭，两事实合并；壳都写 L"off"）
-//   / not_ngx（③ 后端不是 ngx）/ passthrough（④ NGX 本帧不接管）/ null_tex（⑤ 任一为空，||）/
-//   same_tex（⑥ 同一资源当 SRV+UAV 是 UB）/ pass（继续走方向判定）。
-enum class ZcEarly { off, not_ngx, passthrough, null_tex, same_tex, pass };
+// 第 1 级四个出口（顺序即短路次序，不许重排）：off（① 键=0 或 ② 粘滞关闭，两事实合并；壳都写 L"off"）
+//   / not_ngx（③ 后端不是 ngx）/ passthrough（④ NGX 本帧不接管）/ pass（继续采集指针 fact）。
+enum class ZcConfigGate { off, not_ngx, passthrough, pass };
 
-// ① 替的是 zc_evaluate 基线 ①–⑥ 六条闸门（含 :3901 的 || 与 :3908 的早退）；短路次序逐条保持。
+// ① 替的是 zc_evaluate 基线 ①–④ 四条配置闸门；短路次序逐条保持。
 // ② 入参无日志契约。③ 不读 g_* / 不解引用指针 / 不调 D3D。
-inline ZcEarly zc_gate_early(const ZcEarlyFacts &f)
+inline ZcConfigGate zc_gate_config(const ZcConfigFacts &f)
 {
     if (!f.zc_requested)
-        return ZcEarly::off;
+        return ZcConfigGate::off;
     if (f.zc_sticky_disabled)
-        return ZcEarly::off;
+        return ZcConfigGate::off;
     if (!f.backend_is_ngx)
-        return ZcEarly::not_ngx;
+        return ZcConfigGate::not_ngx;
     if (f.passthrough)
-        return ZcEarly::passthrough;
+        return ZcConfigGate::passthrough;
+    return ZcConfigGate::pass;
+}
+
+// 第 2 级指针闸门要读的 3 个纯指针事实（无 D3D、无解引用：判空 / 指针相等比较）。
+struct ZcPointerFacts
+{
+    bool color_null  = false;   // in.color == nullptr（:3901）
+    bool output_null = false;   // in.output_target == nullptr（:3901）
+    bool same_tex    = false;   // 两指针相等（:3908；纯比较，无解引用）
+};
+
+// 第 2 级三个出口（顺序即短路次序，不许重排）：null_tex（⑤ 任一为空，||）/
+//   same_tex（⑥ 同一资源当 SRV+UAV 是 UB）/ pass（继续走方向判定）。
+enum class ZcPointerGate { null_tex, same_tex, pass };
+
+// ① 替的是 zc_evaluate 基线 ⑤–⑥ 两条指针闸门（含 :3901 的 || 与 :3908 的早退）；短路次序保持。
+// ② 入参无日志契约。③ 不读 g_* / 不解引用指针 / 不调 D3D。
+inline ZcPointerGate zc_gate_pointers(const ZcPointerFacts &f)
+{
     if (f.color_null || f.output_null)
-        return ZcEarly::null_tex;
+        return ZcPointerGate::null_tex;
     if (f.same_tex)
-        return ZcEarly::same_tex;
-    return ZcEarly::pass;
+        return ZcPointerGate::same_tex;
+    return ZcPointerGate::pass;
 }
 
 // 单方向判定结果（每方向调用一次：颜色 :3919-3939 / 输出 :3943-3950）：device（!device_ok）/
