@@ -5381,7 +5381,7 @@ static void dispatch_merged_cs(ID3D11DeviceContext *ctx, NgxInstance &inst)
 
     ctx->Dispatch((inst.rw + 7u) / 8u, (inst.rh + 7u) / 8u, 1u);
 
-    // ---- 解绑（成对；CB 与上面两条独立 CS 同口径，不解绑）----
+    // ---- 解绑（成对；CB 与上面两条独立 CS 同口径，同样解绑 b0）----
     if (g_merged_2uav)
     {
         ID3D11UnorderedAccessView *null_uavs2[2] = { nullptr, nullptr };
@@ -5394,6 +5394,8 @@ static void dispatch_merged_cs(ID3D11DeviceContext *ctx, NgxInstance &inst)
     }
     ID3D11ShaderResourceView *null_srvs[2] = { nullptr, nullptr };
     ctx->CSSetShaderResources(0, 2, null_srvs);
+    ID3D11Buffer *null_cbs[1] = { nullptr };
+    ctx->CSSetConstantBuffers(0, 1, null_cbs);
     ctx->CSSetShader(nullptr, nullptr, 0);
 }
 
