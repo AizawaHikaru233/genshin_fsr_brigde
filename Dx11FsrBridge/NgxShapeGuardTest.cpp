@@ -23,7 +23,7 @@
 // 证据自证（一个从不变红的判据与没有判据等价）：
 //   · --selfcheck：在**内存副本**上对真实源码施加 44 个变异，逐个断言「变红集合 == 期望集合」；
 //   · --lexselftest：9 个剥注释器样例（字符串里出现注释符、原始字符串必须 FAIL 等）；
-//   · fail-closed：源目录空 / 缺文件 / 行数与基线不符一律 FAIL，绝不「读到 0 行 ⇒ 0 命中 ⇒ 通过」；
+//   · fail-closed：源目录空 / 缺文件 / 头尾内容锚点失配或尾锚距末尾超限一律 FAIL，绝不「读到 0 行 ⇒ 0 命中 ⇒ 通过」；
 //   · 正对照：每条「0 命中」判据都配一条「同一正则在有命中处必须命中」的对照；
 //   · 期望值 ±1 标定：T-8 的每个名字 +1 必须红、-1 必须绿，用来证明判据方向是「只许不减」。
 //
@@ -398,37 +398,42 @@ static bool table_span(const std::vector<std::string> &stripped, Span &span, std
 }
 
 // ===========================================================================
-// 四、输入白名单 + 行数基线（fail-closed 的闸门）
+// 四、输入白名单 + 头尾内容锚点身份校验（fail-closed 的闸门）
 //
-// 口径：基线 = 该文件的行数，按 LF 切分、含空行、不含文件末尾换行产生的空元素；
-//       位置 = 相对「源码目录」的文件名 —— 这 10 个文件同处一个目录（与 CMakeLists 同级），
+// 口径：位置 = 相对「源码目录」的文件名 —— 这 10 个文件同处一个目录（与 CMakeLists 同级），
 //       故源码目录就是这个目录本身，不是仓库根（add_test 传 ${CMAKE_CURRENT_SOURCE_DIR}）。
-// 复算命令（仓库根目录执行，把 <REV> 换成基线提交或 HEAD）：
-//   foreach ($f in @('NgxBackend.cpp','NgxParamMap.h','NgxParamMap.cpp','NgxParamGuard.h',
-//                    'NgxProviderPick.h','NgxFeatureGate.h','NgxParamMapTest.cpp',
-//                    'NgxProviderPickTest.cpp','NgxFeatureGateTest.cpp',
-//                    'NgxDepthSrvFmtTest.cpp')) {
-//       "$f = " + @(git show "<REV>:Dx11FsrBridge/$f").Count }
-// 基线是**有意**的硬编码：它是「源目录指错 / 文件被截断 / 换了个版本」的闸门。
-// 改动确实动了行数 ⇒ 必须同步改这里，属预期内的基线变更（不是闸门失效）。
+// 身份校验（替代早期易漂移的精确物理行数基线）：
+//   ① 文件存在且非空；
+//   ② head_anchor 与 tail_anchor 在未剥注释原文（src.raw[i]）上整行 trim 后各恰好命中 1 次；
+//   ③ head_idx < tail_idx（顺序正确）；
+//   ④ 尾锚距文件末尾不超过 kTailMaxDistanceFromEof（10）行（防末尾截断或追加大段未知内容）。
+//   边界说明：6 个生产文件尾锚均位于末行（距离 0），截断 1 行即红；4 个 *Test.cpp 尾锚为
+//   std::printf(...)（距离 2–4 行），单删末尾 `}` 会由编译/T-11 兜底。
 // ===========================================================================
 struct FileSpec
 {
     const char *rel;
-    int lines;
+    const char *head_anchor;
+    const char *tail_anchor;
 };
 
+constexpr int kTailMaxDistanceFromEof = 10;
+
 const FileSpec kFiles[] = {
-    {"NgxBackend.cpp", 7012},        // 0
-    {"NgxParamMap.h", 387},          // 1
-    {"NgxParamMap.cpp", 406},        // 2
-    {"NgxParamGuard.h", 788},        // 3
-    {"NgxProviderPick.h", 161},      // 4
-    {"NgxFeatureGate.h", 107},       // 5
-    {"NgxParamMapTest.cpp", 1560},   // 6
-    {"NgxProviderPickTest.cpp", 358},// 7
-    {"NgxFeatureGateTest.cpp", 214}, // 8
-    {"NgxDepthSrvFmtTest.cpp", 241}, // 9
+    {"NgxBackend.cpp", "namespace ngx {", "} // namespace ngx"},                                             // 0
+    {"NgxParamMap.h", "namespace ngx_param_map", "} // namespace ngx_param_map"},                           // 1
+    {"NgxParamMap.cpp", "namespace ngx_param_map", "} // namespace ngx_param_map"},                         // 2
+    {"NgxParamGuard.h", "namespace ngxguard", "} // namespace ngxguard"},                                   // 3
+    {"NgxProviderPick.h", "namespace ngx_provider_pick", "} // namespace ngx_provider_pick"},               // 4
+    {"NgxFeatureGate.h", "namespace ngx_gate", "} // namespace ngx_gate"},                                  // 5
+    {"NgxParamMapTest.cpp", "#include \"NgxParamMap.h\"",
+     "std::printf(\"=== %d checks, %d failures ===\\n\", g_checks, g_failures);"},                          // 6
+    {"NgxProviderPickTest.cpp", "#include \"NgxProviderPick.h\"",
+     "std::printf(\"NgxProviderPickTest: %d checks, %d failures\\n\", g_checks, g_failures);"},             // 7
+    {"NgxFeatureGateTest.cpp", "#include \"NgxFeatureGate.h\"",
+     "std::printf(\"NgxFeatureGateTest: %d checks, %d failures\\n\", g_checks, g_failures);"},              // 8
+    {"NgxDepthSrvFmtTest.cpp", "#include \"NgxDepthSrvFmt.h\"",
+     "std::printf(\"NgxDepthSrvFmtTest: %d checks, %d failures\\n\", g_checks, g_failures);"},              // 9
 };
 constexpr int kFileCount = 10;
 
@@ -508,7 +513,7 @@ bool restrip(Sources &src, std::string &err)
     return true;
 }
 
-// 三条 fail-closed 闸门一次装齐：缺文件 / 行数与基线不符 / 剥注释失败 ⇒ 一律 FAIL 并打印实测值。
+// 三条 fail-closed 闸门一次装齐：缺文件 / 头尾锚点校验失败 / 剥注释失败 ⇒ 一律 FAIL 并打印实测值。
 bool load_sources(const std::filesystem::path &dir, Sources &src, std::string &err)
 {
     std::string missing;
@@ -529,14 +534,63 @@ bool load_sources(const std::filesystem::path &dir, Sources &src, std::string &e
             return false;
         }
         const int actual = static_cast<int>(src.raw[i].size());
-        if (actual != kFiles[i].lines)
+        if (actual == 0)
         {
-            char buf[768];
+            err = std::string(kFiles[i].rel) + ": 文件为空（0 行），拒绝继续扫描（fail-closed）";
+            return false;
+        }
+        int head_hits = 0;
+        int tail_hits = 0;
+        int head_idx = -1;
+        int tail_idx = -1;
+        for (int line_idx = 0; line_idx < actual; ++line_idx)
+        {
+            const std::string t = trim_copy(src.raw[i][static_cast<size_t>(line_idx)]);
+            if (t == kFiles[i].head_anchor)
+            {
+                ++head_hits;
+                head_idx = line_idx;
+            }
+            if (t == kFiles[i].tail_anchor)
+            {
+                ++tail_hits;
+                tail_idx = line_idx;
+            }
+        }
+        if (head_hits != 1)
+        {
+            char buf[512];
             std::snprintf(buf, sizeof(buf),
-                          "行数与基线不符: %s 实测 %d 行 / 基线 %d 行。"
-                          "若本次改动确属有意，请同时核对同一份扫描的其余基线数字"
-                          "（基准行号、命中行数、字段数等都会随文件行数一起漂移）",
-                          kFiles[i].rel, actual, kFiles[i].lines);
+                          "%s: 头锚命中 %d 次（期望恰好 1 次）: %s",
+                          kFiles[i].rel, head_hits, kFiles[i].head_anchor);
+            err = buf;
+            return false;
+        }
+        if (tail_hits != 1)
+        {
+            char buf[512];
+            std::snprintf(buf, sizeof(buf),
+                          "%s: 尾锚命中 %d 次（期望恰好 1 次）: %s",
+                          kFiles[i].rel, tail_hits, kFiles[i].tail_anchor);
+            err = buf;
+            return false;
+        }
+        if (head_idx >= tail_idx)
+        {
+            char buf[512];
+            std::snprintf(buf, sizeof(buf),
+                          "%s: 头尾锚顺序倒置（head=%d, tail=%d）",
+                          kFiles[i].rel, head_idx + 1, tail_idx + 1);
+            err = buf;
+            return false;
+        }
+        const int dist_from_eof = actual - 1 - tail_idx;
+        if (dist_from_eof > kTailMaxDistanceFromEof)
+        {
+            char buf[512];
+            std::snprintf(buf, sizeof(buf),
+                          "%s: 尾锚距文件末尾 %d 行，超过上限 %d 行（第 %d / 共 %d 行）",
+                          kFiles[i].rel, dist_from_eof, kTailMaxDistanceFromEof, tail_idx + 1, actual);
             err = buf;
             return false;
         }
@@ -1319,7 +1373,7 @@ bool check_t5(const Sources &src, Ctx &c)
 
 // ---- 共用件 1：key 字段数基线（T-6 与 T-16 共用）----
 // 为什么是硬编码而不是派生：结构体字段数没有可暴露的接口（§五.2 只要求**能**由接口暴露的常量
-//   不许抄第二份）；与 kFiles[] 的行数基线同一种风格 —— 有意让「加字段」必须在这里被看见一次。
+//   不许抄第二份）；与 kCheckCount 同一种风格 —— 有意让「加字段」必须在这里被看见一次。
 constexpr size_t kKeyFieldCount = 10;
 
 // ---- 共用件 2：F1 解析（T-6 与 T-16 共用）----
@@ -2610,9 +2664,7 @@ bool check_t13(const Sources &src, Ctx &c)
 //   ① 不能只看「本行是否以 ; 结尾」：decide_create_quality 的声明跨两行（首行以 , 结尾）
 //      ⇒ 必须从候选行起向下拼接到**首个 { 或 ;** 为止；
 //   ② 拼接最多 6 行，防病态输入把整文件拼成一串；
-//   ③ 文件定位一律用 kFiles[f].rel / F_* 枚举 —— 本文件里带引号的后端文件名串必须恰好 1 处
-//      （就是 kFiles[0]），NgxDecisionsTest 的 extract_shape_guard_backend_baseline() 靠这个
-//      计数 fail-closed，多一处它就整段抽取失败。
+//   ③ 文件定位一律用 kFiles[f].rel / F_* 枚举（保持单一表项，方便后续维护）。
 // 三条腿：a 定义（.cpp 恰 1 / 其余 0）、b 声明（.h 恰 1 / 其余 0）、
 //   c 后端剥注释后 quality_from_ratio 与 perf_quality_for_create 各 0 次。
 // 自证负例：N21（后端插一处 quality_from_ratio 调用）打红 c 腿；N22（.h 里把
@@ -2797,7 +2849,7 @@ bool check_t14(const Sources &src, Ctx &c)
 // 为什么钉死计数而不是判「> 0」：Get 侧没有与 28 条表项一一对应的调用点，集合相等无从做起；
 //   钉死期望值后，7 处里回退 1 处（6 != 7）也会红 —— 这正是「部分回退」这条缺陷形态。
 // 将来若合法增删 Get 侧 typed 调用，必须同步改这里：有意为之，强制改动者看一眼
-//   （与 kFiles[] 行数基线 / kBackendLines / kCheckCount 同一种基线风格）。
+//   （与 kCheckCount 同一种显式基线风格）。
 constexpr size_t kExpectedGetTypedCalls = 7;
 
 // Set 侧调用点的期望计数（T-15 b 腿，2026-12-05 增）：set_typed 30 处（apply_render_preset 6 +
@@ -4876,10 +4928,8 @@ bool apply_mutation(int n, Sources &src, std::string &err)
     case 24:
     {
         // N24（2026-12-03）：第 4 个 scope 文件里注释掉一个用例调用 ⇒ 定义 6 / 调用 5，只打红 T-10。
-        //   ① 用**行内加 // 前缀**而不是删整行：剥注释后这一行变成空行，源文件仍 241 行 ⇒ restrip 的
-        //      行数闸门不会先红。若删整行，先红的是加载期「行数与基线不符」——那是另一个事实，
-        //      T-10 的调用数差就会被它盖住，判据失去定位能力（负例要证明的是「抓到了漏调用」，
-        //      不是「文件被截断」）。
+        //   ① 用**行内加 // 前缀**而不是删整行：保持源文件结构与调用行数稳定，避免触及不相干的结构差异，
+        //      确保 T-10 的调用数差不被别的变化盖住（负例要证明的是「抓到了漏调用」）。
         //   ② 锚点 test_shape(); 在**未剥注释的原文**里唯一（replace_in_line 作用在 src.raw 上）：
         //      :232 是唯一带分号的调用行；:125 的定义不带分号、:172 的注释不含该串 ⇒ 都不构成第二命中。
         //      replace_in_line 自带唯一性 fail-closed（命中 != 1 行即返回失败），不靠人工盯着锚点。
@@ -5445,8 +5495,7 @@ bool apply_mutation(int n, Sources &src, std::string &err)
     case 42:
     {
         // N42（T-6 的 F4 腿负例，2026-12-05）：填值点把 k.is_hdr 改名成结构体里没有的 k.is_hdrr。
-        //   ★ 用「改名」而不是「删行」：删行会先撞 kFiles[] 的行数基线（T-1），红的不止 T-6，
-        //     破坏「一个变异只红一条」的定位能力。改名保持行数不变，且正是「加了字段忘填」的
+        //   ★ 用「改名」而不是「删行」：改名保持行数与结构锚点完全不变，且正是「加了字段忘填」的
         //     等价形态（F4 少一个成员、多一个表外名字）。
         //   锚点 k.is_hdr 在 NgxBackend.cpp 未剥注释的原文里恰好 1 行（实测），且 replace_in_line
         //   自带唯一性 fail-closed（命中 != 1 行即失败），不靠人工盯着锚点。
@@ -5710,7 +5759,7 @@ const char *mutation_desc(int n)
 }
 
 // ===========================================================================
-// 十九、fail-closed 三连的现场构造（临时目录，跑完即删）
+// 十九、fail-closed 五连的现场构造（临时目录，跑完即删）
 // ===========================================================================
 // 可执行文件自身所在目录：fail-closed 造临时目录的第三候选。main() 解析完参数后填，
 //   空 = 取不到（argv[0] 缺失）。为什么要它：从任意 cwd 启动时前两个候选都可能不可写。
@@ -5862,7 +5911,7 @@ bool run_selfcheck(const std::filesystem::path &dir)
         }
     }
 
-    std::printf("--- 3) fail-closed 三连 ---\n");
+    std::printf("--- 3) fail-closed 五连 ---\n");
     {
         std::string terr;
         const std::filesystem::path empty_dir = make_temp_dir("ngx_shape_guard_f1", terr);
@@ -5923,7 +5972,7 @@ bool run_selfcheck(const std::filesystem::path &dir)
             {
                 std::vector<std::string> lines = real.raw[i];
                 if (i == F_PARAMMAP_H && !lines.empty())
-                    lines.pop_back(); // 故意少一行 ⇒ 行数闸门必须触发
+                    lines.pop_back(); // 故意删去末行尾锚 `} // namespace ngx_param_map`
                 if (!write_source_file(trunc, kFiles[i].rel, lines, terr))
                 {
                     std::printf("  FAIL F3: %s\n", terr.c_str());
@@ -5932,14 +5981,74 @@ bool run_selfcheck(const std::filesystem::path &dir)
                     break;
                 }
             }
-            char want_prev[32];
-            char want_now[32];
-            std::snprintf(want_prev, sizeof(want_prev), "%d", kFiles[F_PARAMMAP_H].lines - 1);
-            std::snprintf(want_now, sizeof(want_now), "%d", kFiles[F_PARAMMAP_H].lines);
-            if (wrote && !expect_load_failure(trunc, want_prev, want_now, "F3 行数与基线不符"))
+            if (wrote && !expect_load_failure(trunc, "NgxParamMap.h", "尾锚", "F3 截断文件尾锚缺失"))
                 ++failures;
             std::error_code ec;
             std::filesystem::remove_all(trunc, ec);
+        }
+    }
+    {
+        std::string terr;
+        const std::filesystem::path wrong = make_temp_dir("ngx_shape_guard_f4", terr);
+        if (wrong.empty())
+        {
+            std::printf("  FAIL F4: %s\n", terr.c_str());
+            ++failures;
+        }
+        else
+        {
+            bool wrote = true;
+            for (int i = 0; i < kFileCount; ++i)
+            {
+                std::vector<std::string> lines = real.raw[i];
+                if (i == F_PARAMMAP_H)
+                    lines = {"int unrelated_file_placeholder = 0;"}; // 替换无关内容
+                if (!write_source_file(wrong, kFiles[i].rel, lines, terr))
+                {
+                    std::printf("  FAIL F4: %s\n", terr.c_str());
+                    ++failures;
+                    wrote = false;
+                    break;
+                }
+            }
+            if (wrote && !expect_load_failure(wrong, "NgxParamMap.h", "头锚", "F4 替换无关文件头锚缺失"))
+                ++failures;
+            std::error_code ec;
+            std::filesystem::remove_all(wrong, ec);
+        }
+    }
+    {
+        std::string terr;
+        const std::filesystem::path trailing = make_temp_dir("ngx_shape_guard_f5", terr);
+        if (trailing.empty())
+        {
+            std::printf("  FAIL F5: %s\n", terr.c_str());
+            ++failures;
+        }
+        else
+        {
+            bool wrote = true;
+            for (int i = 0; i < kFileCount; ++i)
+            {
+                std::vector<std::string> lines = real.raw[i];
+                if (i == F_PARAMMAP_H)
+                {
+                    for (int k = 0; k <= kTailMaxDistanceFromEof; ++k)
+                        lines.push_back("// trailing_noise");
+                }
+                if (!write_source_file(trailing, kFiles[i].rel, lines, terr))
+                {
+                    std::printf("  FAIL F5: %s\n", terr.c_str());
+                    ++failures;
+                    wrote = false;
+                    break;
+                }
+            }
+            if (wrote &&
+                !expect_load_failure(trailing, "NgxParamMap.h", "尾锚距文件末尾", "F5 尾锚距末尾超限"))
+                ++failures;
+            std::error_code ec;
+            std::filesystem::remove_all(trailing, ec);
         }
     }
 

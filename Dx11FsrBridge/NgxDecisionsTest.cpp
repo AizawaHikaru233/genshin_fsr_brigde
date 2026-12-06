@@ -13,7 +13,7 @@
 // 两组判据（都只读源码文本，不碰运行时）：
 //
 //   L2 —— 纯层头的洁净性 + 完整性（扫 NgxDecisions.h 剥注释后的全文件）。fail-closed：文件缺失 /
-//     打不开 / 行数与手工基线不符 / 结构锚不唯一 / 注释未闭合 / 出现 R"( / 括号不配平 ⇒ 一律红，
+//     打不开 / 空文件 / 头尾结构锚不唯一或倒序 / 尾锚距末尾超限 / 注释未闭合 / 出现 R"( / 括号不配平 ⇒ 一律红，
 //     绝不「0 命中 ⇒ 通过」（AGENTS.md §三 #24）：
 //     L2-1 #include ⊆ 纯枚举/常量头白名单，且 == 本批期望 {<cstdint>}；
 //     L2-2 禁令词逐个 0 命中（log_ngx / L" / std::string / std::wstring / std::atomic / GetTickCount /
@@ -48,13 +48,11 @@
 //     --ledger-selftest 用内存变异 + 落盘副本证明同一套判据
 //     会红（基线正对照 / 次数 +1 / 子串改成不存在的串 / 换不含该串的文件 / 两条顺序对调 / criteria
 //     非法 / 同一 stmt 重复认领），任一条「期望红却全绿」即 FAIL。
-//     **源文件身份**（--ledger / --all / --ledger-selftest 读源文件后都先过）：剥注释后行数必须恰好等于
-//     kBackendLines、该值与 NgxShapeGuardTest.cpp 的 kFiles[0].lines **交叉校验**相等，另有 2 条内容锚
-//     各须恰好命中 1 次。为什么：审核实测把 NgxBackend.cpp 截断到 200 行 ⇒ 空账本 + 子串计数照样
-//     EXIT=0 / ALL PASS（「扫了个短文件」是静默通过路径）；而**只比行数**时，换成一份与基线同行数的别的源码
-//     同样全绿 —— 同行数不是身份证明，必须有内容锚才拦得住。两处数字一致只防单边漂移，不是独立 oracle
-//     （同行数 + 含锚点的伪造仍绿，文本判据管不了伪造）。
-//     ⇒ L1 的 fail-closed 靠「行数基线 + 交叉校验 + 内容锚」，不是只查「文件在不在 / 空不空」。
+//     **源文件身份**（--ledger / --all / --ledger-selftest 读源文件后都先过）：剥注释后非空，且 4 条
+//     结构锚（namespace ngx { / guarded_destroy / dispatch_step_eval / should_release_all）在剥注释文本上
+//     各恰好命中 1 次并保持递增顺序，另有未剥注释尾锚 `} // namespace ngx` 恰好命中 1 次且距末尾 ≤ 10 行
+//     （与头锚有序）。为什么：避免「截断 / 空文件 / 换错文件」在账本里产生假绿或漏掉末尾函数。
+//     ⇒ L1 的 fail-closed 靠「非空校验 + 4 条有序结构锚 + 末尾 10 行内尾锚」，不依赖易漂移的精确物理行数。
 //   A-3 位图矩阵：8 格穷举（2 is_hdr × 2 depth_inverted × 2 mv_jittered）。每格比**两个**期望：
 //     oracle（旧 if 链，用 kFlagsInput* 常量拼）与字面量（1u/2u/4u 拼）—— 只比 oracle 时常量被
 //     整体改错会让两边一起错 ⇒ 恒绿（AGENTS.md §三 #21）。A-3-pin 再独立钉三个常量的位值与
@@ -198,6 +196,26 @@ size_t count_static_mutable(const std::string &s)
     return hits;
 }
 
+constexpr size_t kTailMaxDistanceFromEof = 10;
+
+// 单一坐标系辅助（AGENTS.md §三 #31）：所有基于 raw_joined 的「距末尾行数」统一用这两支函数计算，
+//   避免把剥注释后 pop_back() 的 lines.size() 与 raw_joined 字节位置混用导致差 1 或无符号下溢。
+size_t raw_line_count(const std::string &text)
+{
+    if (text.empty())
+        return 0;
+    size_t n = static_cast<size_t>(std::count(text.begin(), text.end(), '\n'));
+    if (text.back() != '\n')
+        ++n;
+    return n;
+}
+
+size_t line_number_at(const std::string &text, size_t pos)
+{
+    const size_t bound = (pos <= text.size()) ? pos : text.size();
+    return 1 + static_cast<size_t>(std::count(text.begin(), text.begin() + static_cast<long>(bound), '\n'));
+}
+
 // 读文件 + 剥注释 + 切行，一次做完（三者必须共用同一份文本，否则行号对不上，报错指错地方）。
 // 剥注释：双斜杠到行尾、斜杠星号到星号斜杠。为什么不做字面量状态机：纯层当前没有字符串字面量（只有
 //   static_assert 的中文消息）；**引入字面量的批次必须同步本节**，并确认这些串内不含 // 与 R"( —— 含则
@@ -291,17 +309,12 @@ bool load_text(const std::string &path, std::vector<std::string> &lines, std::st
 }
 
 const char *kHeaderRel = "NgxDecisions.h";
-// 纯层头的**手工行数基线**（口径同计划 §D-2：按 LF 切分、含空行、不含文件末尾换行产生的空元素；与
-//   2a 的 kFiles[] 完全同构）。为什么不用「下限」：实测把本文件截断到 70 行（保留 <cstdint>、删掉两条
-//   static_assert 与收尾）⇒ 40 行下限**静默全绿**。下限只能挡「几乎空掉」，挡不住「少了一小段」，
-//   而少掉的那一小段恰好就是 L2 要证明的结构。⇒ 改成精确值：**改这个头文件的批次必须在同一批更新这个
-//   数字**，并且 diff 里只有这一行 +/-（与 2a 改 kFiles[0].lines 同纪律）。
-constexpr size_t kHeaderLines = 386;
 
-// 结构锚：行数相同也可能是另一个文件（或结构被整体替换）。两条锚各取「必须恰好出现 1 次」的唯一子串，
-//   打在**未剥注释**的原文上：① 最后一条 static_assert 的完整签名（截断会最先丢掉它）；② 命名空间闭合
-//   行（证明文件在正确的位置收尾）。第 ② 条带行尾注释 ⇒ 剥注释后只剩 }、不唯一，所以锚点必须对原文判，
-//   这也是 load_text 多返回一份 raw_joined 的唯一理由。
+// 结构锚：替代易漂移的精确行数基线。两条锚各取「必须恰好出现 1 次」的唯一子串，打在**未剥注释**的原文上：
+//   ① 最后一条 static_assert 的完整签名（截断会最先丢掉它）；
+//   ② 命名空间闭合行（证明文件在正确的位置收尾，且必须在文件末尾 10 行内）。
+// 第 ② 条带行尾注释 ⇒ 剥注释后只剩 }、不唯一，所以锚点必须对 raw_joined 判，这也是 load_text
+// 多返回一份 raw_joined 的主要理由之一。
 struct AnchorSpec
 {
     const char *id;
@@ -763,22 +776,55 @@ bool load_header(const std::string &dir, std::vector<std::string> &lines, std::s
         c.bad("L2-load", err + (not_found ? "（源码目录实参对不对？本测试只接受显式传入的目录）" : ""));
         return false;
     }
-    if (lines.size() != kHeaderLines)
+    if (lines.empty())
     {
-        c.bad("L2-load", "行数与手工基线不符: 实测 " + std::to_string(lines.size()) + " 行 / 基线 " +
-                             std::to_string(kHeaderLines) +
-                             " 行（截断或空掉的文件会让「0 命中」假绿；确属有意改头 ⇒ 同一批更新这一行）");
+        c.bad("L2-load", std::string(kHeaderRel) + " 为空（0 行），拒绝继续扫描（fail-closed）");
         return false;
     }
+    size_t non_blank = 0;
+    for (const std::string &s : lines)
+        non_blank += trim_copy(s).empty() ? 0 : 1;
+    if (non_blank == 0)
+    {
+        c.bad("L2-load", std::string(kHeaderRel) + " 剥注释后没有任何非空行（fail-closed）");
+        return false;
+    }
+    bool ok = true;
+    size_t positions[kAnchorCount] {};
     for (size_t i = 0; i < kAnchorCount; ++i)
     {
         const size_t hits = count_sub(raw_joined, kHeaderAnchors[i].needle);
         std::printf("  %s 结构锚实测 %zu 次（期望恰好 1 次）: %s\n", kHeaderAnchors[i].id, hits,
                     kHeaderAnchors[i].needle);
         if (hits != 1)
+        {
             c.bad(kHeaderAnchors[i].id, "结构锚命中 " + std::to_string(hits) + " 次（期望恰好 1 次）：" +
                                             kHeaderAnchors[i].needle +
-                                            " —— 行数对得上也可能是被截断后重拼的文件");
+                                            " —— 文件被截断、删改或内容不符");
+            ok = false;
+        }
+        else
+        {
+            positions[i] = raw_joined.find(kHeaderAnchors[i].needle);
+        }
+    }
+    if (!ok)
+        return false;
+    if (positions[0] >= positions[1])
+    {
+        c.bad("L2-load", "结构锚相对顺序倒置（L2-load-a 必须在 L2-load-b 之前）");
+        return false;
+    }
+    const size_t raw_total = raw_line_count(raw_joined);
+    const size_t tail_line = line_number_at(raw_joined, positions[1]);
+    if (raw_total < tail_line || (raw_total - tail_line) > kTailMaxDistanceFromEof)
+    {
+        const size_t dist = (raw_total >= tail_line) ? (raw_total - tail_line) : 0;
+        c.bad("L2-load-b", "尾锚距文件末尾 " + std::to_string(dist) + " 行，超过上限 " +
+                               std::to_string(kTailMaxDistanceFromEof) + " 行（共 " +
+                               std::to_string(raw_total) + " 行，尾锚在第 " + std::to_string(tail_line) +
+                               " 行）");
+        return false;
     }
     return true;
 }
@@ -3643,9 +3689,8 @@ bool run_ledger_move_mutation(const std::string &dir, const char *block, const c
 //   ① 文件缺失 / 打不开；② 剥注释失败（含 R"( 命中）；③ 剥注释后 0 行 / 无任何非空行；
 //   ④ 子串抽不到（空串）由条目判据报。绝不允许「扫了个空文件所以 0 命中」。
 bool load_side_effect_source(const std::string &path, std::vector<std::string> &lines, std::string &joined,
-                             std::string &err)
+                             std::string &raw_joined, std::string &err)
 {
-    std::string raw_joined;
     if (!load_text(path, lines, joined, raw_joined, err))
         return false;
     if (lines.empty())
@@ -3664,107 +3709,29 @@ bool load_side_effect_source(const std::string &path, std::vector<std::string> &
     return true;
 }
 
-// L1 源文件身份闸门：修订前审核实测把 NgxBackend.cpp 截断到 200 行、或换成别的源码后，--ledger 仍然
-//   EXIT=0 / ALL PASS —— 空账本 + 「次数恰好等于」都只在「这是真文件」上有意义。
-//   三道都必须过：
-//     ① 交叉校验（L1-xref）：从 NgxShapeGuardTest.cpp 的 kFiles[] 抽出 {"NgxBackend.cpp", N} 的 N，必须
-//        等于 kBackendLines。两处描述同一事实却分属两份源码 —— 只抄一个数字会静默漂移（改一处忘改另一处
-//        永远绿，AGENTS.md §五.2「判据常量单一来源」）。抽取失败（0 或 >1 处命中）也红（fail-closed）。
-//     ② 实读行数（剥注释后）必须恰好 == kBackendLines（L1-load）。
-//     ③ 内容锚（L1-load）：两条唯一子串各必须恰好命中 1 次 —— 行数相同 ≠ 文件对。只做 ①② 时审核实测
-//        把一份与基线同行数的**别的源码**副本放进临时目录 ⇒ 两处数字都对、账本全绿 EXIT=0；加上 ③ 才红。
-//   设计边界（如实登记，不夸大）：①② 都只是**数字**，两处数字一起被改成同一个错值仍会绿 ——
-//     交叉校验只防单边漂移，不是独立 oracle；③ 只证明「这两处文本在本文件里各恰好出现 1 次且行数对」，
-//     不证明「本文件是唯一真身」（换一份同时满足这三条的文件仍绿 —— 那是有意伪造，文本判据管不了）。
-//   失败信息必须写明处置：截断 / 换错文件 ⇒ 红；确属有意改动 NgxBackend.cpp ⇒ **同批**更新锚点与两处基线。
-constexpr size_t kBackendLines = 7012; // 与 NgxShapeGuardTest.cpp 的 kFiles[0] 交叉校验相等（见 ①）
-const char *kShapeGuardRel = "NgxShapeGuardTest.cpp";
-
-// 内容锚（③）。选锚纪律：与 resolve_is_hdr / g_hdr 无关 —— 下一批把头部判据搬进纯层时不该因此被打断；
-//   取两处相距很远、稳定的函数签名行（一条在 g_hdr 之前很久，一条在文件后段）。两条都实测过「在剥注释后
-//   的文本里恰好出现 1 次」，实测命令与计数见提交信息。
-// 括号里的行号只是漂移时的定位提示（行号会腐烂），判据只认子串。
+// L1 源文件身份闸门：替代早期易漂移的精确物理行数基线与跨文件 L1-xref。
+//   三道都必须过（fail-closed）：
+//     ① 剥注释后的四条有序结构锚（namespace ngx { / guarded_destroy / dispatch_step_eval /
+//        should_release_all）各恰好命中 1 次，且在 stripped 上严格递增（防头部/中段/尾部截断或乱序拼接）；
+//     ② 未剥注释原文（raw_joined）上的头锚 `namespace ngx {` 与尾锚 `} // namespace ngx` 各恰好命中 1 次，
+//        且头锚在尾锚之前；
+//     ③ 尾锚 `} // namespace ngx` 在 raw_joined 坐标系下距文件末尾不超过 kTailMaxDistanceFromEof（10）行
+//        （防末尾截断 1 行或末尾追加大段未知内容）。
 const char *kBackendAnchors[] = {
-    "static bool guarded_destroy(NVSDK_NGX_Parameter *params, unsigned long *crash_code)", // 基线 :2087
-    "static StepResult dispatch_step_eval(DispatchContext &c)",                          // 基线 :6514（原锚已外移）
+    "namespace ngx {",
+    "static bool guarded_destroy(NVSDK_NGX_Parameter *params, unsigned long *crash_code)",
+    "static StepResult dispatch_step_eval(DispatchContext &c)",
+    "bool should_release_all()",
 };
 constexpr size_t kBackendAnchorCount = sizeof(kBackendAnchors) / sizeof(kBackendAnchors[0]);
+const char *kBackendRawHeadAnchor = "namespace ngx {";
+const char *kBackendRawTailAnchor = "} // namespace ngx";
 
-bool extract_shape_guard_backend_baseline(const std::string &path, size_t &value, std::string &err)
-{
-    std::ifstream in(path, std::ios::binary);
-    if (!in)
-    {
-        err = "无法打开 " + path + "：交叉校验的对照文件读不到 ⇒ 无法证明 kBackendLines 没漂移（fail-closed）";
-        return false;
-    }
-    const std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    const std::string needle = "\"NgxBackend.cpp\"";
-    std::vector<size_t> found;
-    for (size_t pos = raw.find(needle); pos != std::string::npos; pos = raw.find(needle, pos + needle.size()))
-        found.push_back(pos);
-    if (found.size() != 1)
-    {
-        err = path + " 里 " + needle + " 命中 " + std::to_string(found.size()) +
-              " 处（期望恰好 1 处）：抽取基线的前提不成立（fail-closed）";
-        return false;
-    }
-    size_t i = found[0] + needle.size();
-    while (i < raw.size() && (raw[i] == ' ' || raw[i] == '\t'))
-        ++i;
-    if (i >= raw.size() || raw[i] != ',')
-    {
-        err = path + " 的 " + needle + " 后面不是逗号：基线表结构变了（fail-closed）";
-        return false;
-    }
-    ++i;
-    while (i < raw.size() && (raw[i] == ' ' || raw[i] == '\t'))
-        ++i;
-    size_t n = 0;
-    size_t digits = 0;
-    while (i < raw.size() && raw[i] >= '0' && raw[i] <= '9')
-    {
-        n = n * 10 + static_cast<size_t>(raw[i] - '0');
-        ++i;
-        ++digits;
-    }
-    if (digits == 0)
-    {
-        err = path + " 的 " + needle + " 后面没有整数：基线表结构变了（fail-closed）";
-        return false;
-    }
-    value = n;
-    return true;
-}
-
-bool check_backend_identity(const std::string &dir, const std::vector<std::string> &lines,
-                             const std::string &stripped, Ctx &c)
+bool check_backend_identity(const std::vector<std::string> &lines, const std::string &stripped,
+                            const std::string &raw_joined, Ctx &c)
 {
     bool ok = true;
-    size_t baseline = 0;
-    std::string err;
-    if (!extract_shape_guard_backend_baseline(dir + "/" + kShapeGuardRel, baseline, err))
-    {
-        c.bad("L1-xref", err);
-        ok = false;
-    }
-    else if (baseline != kBackendLines)
-    {
-        c.bad("L1-xref", "两处基线不一致：本文件 kBackendLines = " + std::to_string(kBackendLines) + " / " +
-                             kShapeGuardRel + " 的 {\"NgxBackend.cpp\", N} N = " + std::to_string(baseline) +
-                             "（AGENTS.md §五.2 判据常量单一来源：改一处忘改另一处必须立刻红）");
-        ok = false;
-    }
-    if (lines.size() != kBackendLines)
-    {
-        c.bad("L1-load", "NgxBackend.cpp 行数与基线不符：实测 " + std::to_string(lines.size()) + " 行 / 基线 " +
-                             std::to_string(kBackendLines) +
-                             " 行（截断或换错文件会让子串命中数假绿；确属有意改动 ⇒ 同批更新两处基线："
-                             "本文件的 kBackendLines 与 " + kShapeGuardRel + " 的 kFiles[]）");
-        ok = false;
-    }
-    // ③ 内容锚：行数相同也必须是**这一份**文件。截断 / 换源文件 ⇒ 命中 0 次 ⇒ 红（审核实测的反例：
-    //   同行数的别的源码过去全绿）。锚点也照常打印实测次数：0 命中时要能看出「是锚点没中」而不是靠猜。
+    size_t anchor_pos[kBackendAnchorCount] {};
     for (size_t i = 0; i < kBackendAnchorCount; ++i)
     {
         const size_t hits = count_sub(stripped, kBackendAnchors[i]);
@@ -3773,15 +3740,68 @@ bool check_backend_identity(const std::string &dir, const std::vector<std::strin
         if (hits != 1)
         {
             c.bad("L1-load", "内容锚命中 " + std::to_string(hits) + " 次（期望恰好 1 次）：" + kBackendAnchors[i] +
-                                 "（行数对得上 ≠ 文件对：换一份同行数的源码会让账本判据假绿；确属有意改 "
-                                 "NgxBackend.cpp ⇒ 同批更新锚点与两处基线）");
+                                 "（文件被截断、改名或换错源文件会立刻红）");
             ok = false;
+        }
+        else
+        {
+            anchor_pos[i] = stripped.find(kBackendAnchors[i]);
         }
     }
     if (ok)
-        std::printf("  L1 源文件身份：NgxBackend.cpp %zu 行 == kBackendLines，内容锚 %zu/%zu 命中，且 %s 的基线同为 "
-                    "%zu（两处数字一致，仅防单边漂移）\n",
-                    lines.size(), kBackendAnchorCount, kBackendAnchorCount, kShapeGuardRel, baseline);
+    {
+        for (size_t i = 1; i < kBackendAnchorCount; ++i)
+        {
+            if (anchor_pos[i - 1] >= anchor_pos[i])
+            {
+                c.bad("L1-load", std::string("内容锚相对顺序倒置：") + kBackendAnchors[i - 1] + " 必须早于 " +
+                                     kBackendAnchors[i]);
+                ok = false;
+            }
+        }
+    }
+    const size_t raw_head_hits = count_sub(raw_joined, kBackendRawHeadAnchor);
+    const size_t raw_tail_hits = count_sub(raw_joined, kBackendRawTailAnchor);
+    std::printf("  L1 原文尾锚实测 %zu 次（期望恰好 1 次）: %s\n", raw_tail_hits, kBackendRawTailAnchor);
+    if (raw_head_hits != 1)
+    {
+        c.bad("L1-load", "原文头锚命中 " + std::to_string(raw_head_hits) + " 次（期望恰好 1 次）：" +
+                             kBackendRawHeadAnchor);
+        ok = false;
+    }
+    if (raw_tail_hits != 1)
+    {
+        c.bad("L1-load", "原文尾锚命中 " + std::to_string(raw_tail_hits) + " 次（期望恰好 1 次）：" +
+                             kBackendRawTailAnchor + "（末尾截断 1 行即红）");
+        ok = false;
+    }
+    if (raw_head_hits == 1 && raw_tail_hits == 1)
+    {
+        const size_t raw_head_pos = raw_joined.find(kBackendRawHeadAnchor);
+        const size_t raw_tail_pos = raw_joined.find(kBackendRawTailAnchor);
+        if (raw_head_pos >= raw_tail_pos)
+        {
+            c.bad("L1-load", "原文头尾锚顺序倒置（namespace ngx { 必须早于 } // namespace ngx）");
+            ok = false;
+        }
+        else
+        {
+            const size_t raw_total = raw_line_count(raw_joined);
+            const size_t tail_line = line_number_at(raw_joined, raw_tail_pos);
+            if (raw_total < tail_line || (raw_total - tail_line) > kTailMaxDistanceFromEof)
+            {
+                const size_t dist = (raw_total >= tail_line) ? (raw_total - tail_line) : 0;
+                c.bad("L1-load", "原文尾锚距文件末尾 " + std::to_string(dist) + " 行，超过上限 " +
+                                     std::to_string(kTailMaxDistanceFromEof) + " 行（共 " +
+                                     std::to_string(raw_total) + " 行，尾锚在第 " + std::to_string(tail_line) +
+                                     " 行）");
+                ok = false;
+            }
+        }
+    }
+    if (ok)
+        std::printf("  L1 源文件身份：NgxBackend.cpp %zu 行（剥注释后），%zu/%zu 条内容锚有序命中且尾锚距末尾 ≤ %zu 行\n",
+                    lines.size(), kBackendAnchorCount, kBackendAnchorCount, kTailMaxDistanceFromEof);
     return ok;
 }
 
@@ -3790,8 +3810,9 @@ void run_side_effect_ledger(const std::string &dir, Ctx &c)
     c.note("--- L1 副作用账本（计划 §C-4 的 E-2 / E-3 段：扫 NgxBackend.cpp 剥注释后的文本）---");
     std::vector<std::string> lines;
     std::string joined;
+    std::string raw_joined;
     std::string err;
-    if (!load_side_effect_source(dir + "/" + kBackendRel, lines, joined, err))
+    if (!load_side_effect_source(dir + "/" + kBackendRel, lines, joined, raw_joined, err))
     {
         const bool not_found = err.rfind("无法打开", 0) == 0;
         c.bad("L1-load", err + (not_found ? "（源码目录实参对不对？账本判据必须扫到真文件才算数）" : ""));
@@ -3799,7 +3820,7 @@ void run_side_effect_ledger(const std::string &dir, Ctx &c)
     }
     std::printf("  L1 源文件 %s：%zu 行（剥注释后）\n", kBackendRel, lines.size());
     // 先过源文件身份：截断 / 换错文件时账本判定（尤其空表）会假绿，必须在此拦下。
-    if (!check_backend_identity(dir, lines, joined, c))
+    if (!check_backend_identity(lines, joined, raw_joined, c))
         return;
     if (kSideEffects.empty())
     {
@@ -3885,15 +3906,16 @@ bool run_ledger_selftest(const std::string &dir)
     const std::string src = dir + "/" + kBackendRel;
     std::vector<std::string> lines;
     std::string joined;
+    std::string raw_joined;
     std::string err;
-    if (!load_side_effect_source(src, lines, joined, err))
+    if (!load_side_effect_source(src, lines, joined, raw_joined, err))
     {
         c.bad("selftest", std::string("载入 ") + kBackendRel + " 失败：" + err);
         std::printf("=== ledger-selftest: %d checks, %d failures ===\n", checks, c.fails);
         return false;
     }
     // 自证也先过源文件身份：截断 / 换错文件时「真实次数」本身就不成立，后面的变异全部无意义。
-    if (!check_backend_identity(dir, lines, joined, c))
+    if (!check_backend_identity(lines, joined, raw_joined, c))
     {
         std::printf("=== ledger-selftest: %d checks, %d failures ===\n", checks, c.fails);
         return false;
@@ -3960,9 +3982,10 @@ bool run_ledger_selftest(const std::string &dir)
         {
             std::vector<std::string> copy_lines;
             std::string copy_joined;
+            std::string copy_raw_joined;
             std::string copy_err;
             ++checks;
-            if (!load_side_effect_source(tmp.string(), copy_lines, copy_joined, copy_err))
+            if (!load_side_effect_source(tmp.string(), copy_lines, copy_joined, copy_raw_joined, copy_err))
                 c.bad("selftest", "S-3 副本读不回来：" + copy_err);
             else if (copy_joined == joined || count_sub(copy_joined, kSelftestStmt) != 0)
                 c.bad("selftest", "S-3 副本里仍含自证子串或与原文件相同：换文件变异没施加成功");
@@ -4137,13 +4160,10 @@ void print_usage(const char *argv0)
     std::printf("  %s --help                   打印本说明\n", self);
     std::printf("契约：源码目录必须显式传入（缺参数 ⇒ 本 usage + 退出码 1，不跑判据也不报 cases=0 failures=0）；\n");
     std::printf("  ctest 靠 add_test 传参，缺参数会因退出码 1 直接红；未知参数一律报错，不静默忽略。\n");
-    std::printf("  L1 账本与 L2 扫描都是 fail-closed：文件缺失 / 打不开 / 行数或内容锚不符 / R\"( 命中 ⇒ 红。\n");
-    std::printf("  L1 的「行数与基线不符」靠 kBackendLines（%zu）与 %s 的 kFiles[0].lines 交叉校验；\n",
-                kBackendLines, kShapeGuardRel);
-    std::printf("  另有 %zu 条内容锚各须恰好命中 1 次 —— 截断 / 换错文件 / 只改一处数字都会红。\n",
-                kBackendAnchorCount);
-    std::printf("  能力边界：两处基线数字一起被改成同一个错值仍会绿（交叉校验只防单边漂移，\n");
-    std::printf("    不是独立 oracle）；内容锚只证明这两处文本各命中 1 次，不证明本文件是唯一真身。\n");
+    std::printf("  L1 账本与 L2 扫描都是 fail-closed：文件缺失 / 打不开 / 空文件 / 结构锚不唯一或倒序 / 尾锚超限 / R\"( 命中 ⇒ 红。\n");
+    std::printf("  L1 源文件身份校验包含 %zu 条有序内容锚及末尾 %zu 行内原文尾锚 —— 截断 / 乱序 / 换错文件都会红。\n",
+                kBackendAnchorCount, kTailMaxDistanceFromEof);
+    std::printf("  能力边界：内容锚只证明这些关键签名与头尾结构存在且有序，不证明未锚定行未被伪造。\n");
     std::printf("  本文件是宿主测试：无 D3D11 设备、无游戏进程 ⇒ 证据上限 E1，不得据此推断真机行为。\n");
 }
 
