@@ -6700,13 +6700,16 @@ static StepResult dispatch_step_eval(DispatchContext &c)
         if (!device_removed && !zc_frame)
             ++inst.eval_fail_streak;   // §4.2 第 12 行 / §3.9.7：设备丢失**不累加** streak
 
-        // ★★ D2：zc 帧的 eval 失败一律**进程内粘滞关 zc**，且不计 streak（避免 3 次后锁到原生
-        //   上采样）。为什么是「一律」而不是按 rc 分类：失败码无法区分「NGX 拒绝这张游戏纹理」
-        //   与其它原因，而重试的代价是每帧失败 + 每帧一条 Error；反过来「关掉 zc、回落拷贝」
-        //   只丢掉 65 µs 的收益，功能仍然在。归因信息由 rc + 当帧两个 reason 一起进日志。
+        // ★★ D2：zc 帧的 eval 失败**除设备丢失外**一律进程内粘滞关 zc，且不计 streak（避免 3 次
+        //   后锁到原生上采样）。为什么「除设备丢失外一律」而不是按 rc 分类：失败码无法区分「NGX 拒绝这张
+        //   游戏纹理」与其它原因，而重试的代价是每帧失败 + 每帧一条 Error；反过来「关掉 zc、
+        //   回落拷贝」只丢掉 65 µs 的收益，功能仍然在。归因信息由 rc + 当帧两个 reason 一起进日志。
+        //   ★ 设备丢失必须排除：TDR 是设备/驱动层事件，与「这张纹理能不能直接喂 NGX」无关；
+        //     而 g_zero_copy_disabled 是进程级粘滞位、建池与设备重建都不复位 ⇒ 让 TDR 置位等于
+        //     把一次可自愈的故障升级成整进程永久关闭零拷贝。上面的 streak 判据同样已排除设备丢失。
         //   ★ 本帧**不重试**（下面直接 return false）：同帧用池纹理重放 eval 会把「失败码」
         //     与「哪套参数失败」两个变量绑在一起，下一帧回落拷贝才是单变量（§一.4）。
-        if (zc_frame)
+        if (zc_frame && !device_removed)
         {
             g_zero_copy_disabled.store(true, std::memory_order_relaxed);
             if (!g_zc_logged_fail.exchange(true, std::memory_order_relaxed))
