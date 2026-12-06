@@ -18635,7 +18635,12 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         //
         // 而渲染线程可能正持该锁卡在 GPU fence 等待上（dispatch 全程持锁）。
         if (reserved != nullptr)
+        {
             ffx12::set_process_exiting();
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+            ngx::detach_on_process_exit();
+#endif
+        }
         il2cpp_callsite::shutdown();
         // 【正式功能】透明队列抖动修复的还原。不取任何锁（只做原子交换 +
         // VirtualProtect + 校验后 memcpy），故同样满足本分支的 loader-lock 纪律。

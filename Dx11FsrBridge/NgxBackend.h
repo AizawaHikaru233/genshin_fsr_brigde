@@ -128,4 +128,11 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
 //   否则就是"注释撒谎"。扩展**不**碰 g_release_all 本身（那会永久静默 release_all reason=… 归因行）。
 bool should_release_all();
 
+// 2026-12-06（M-5b）：由 DllMain(DLL_PROCESS_DETACH, reserved != nullptr) 调用。
+//   进程终止期间 OS 持有 Loader Lock 且其它线程已被强停，MSVC CRT 随后运行的静态析构若对
+//   文件级 ComPtr 调 IUnknown::Release() 可能与驱动/运行时死锁或访问已卸载模块。
+//   本函数无锁、零 COM 调用，仅 .Detach() 全部文件级 ComPtr 交由 OS 回收；
+//   动态 FreeLibrary（reserved == nullptr）不调用本函数，静态析构照常释放。
+void detach_on_process_exit() noexcept;
+
 } // namespace ngx

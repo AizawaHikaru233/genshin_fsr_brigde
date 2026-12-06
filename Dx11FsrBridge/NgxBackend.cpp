@@ -6945,4 +6945,52 @@ bool should_release_all()
     return g_release_all.load(std::memory_order_relaxed) || ngxguard::ngx_guard_tripped();
 }
 
+// ============================================================================
+// 进程退出期静态 ComPtr 保护（2026-12-06 M-5b）
+// ============================================================================
+// 由 DllMain(DLL_PROCESS_DETACH, reserved != nullptr) 调用，执行时机严格早于 MSVC CRT
+// 运行文件级静态对象析构函数（~NgxInstance / ~ComPtr）。无锁、零 I/O、零 COM 调用：
+// 仅将 18 个文件级 ComPtr 置空剥离（由 OS 随进程退出统一回收），避免在 Loader Lock 下
+// 调用已卸载/被强停线程持锁的 D3D11/驱动 Release() 引发退出挂死或崩溃。
+// 不碰 g_release_all；reserved == nullptr（动态 FreeLibrary）不调用本函数，静态析构照常释放。
+void detach_on_process_exit() noexcept
+{
+    // 1) g_inst 内 12 个 ComPtr（5 纹理 + 3 UAV + 2 SRV + 2 CB）
+    (void)g_inst.color.Detach();
+    (void)g_inst.depth.Detach();
+    (void)g_inst.motion.Detach();
+    (void)g_inst.reactive.Detach();
+    (void)g_inst.output.Detach();
+    (void)g_inst.depth_uav.Detach();
+    (void)g_inst.motion_uav.Detach();
+    (void)g_inst.reactive_uav.Detach();
+    (void)g_inst.depth_src_srv.Detach();
+    (void)g_inst.motion_src_srv.Detach();
+    (void)g_inst.cb.Detach();
+    (void)g_inst.motion_cb.Detach();
+    g_inst.feature   = nullptr;
+    g_inst.key_valid = false;
+
+    // 2) 5 个全局 ComputeShader ComPtr
+    (void)g_depth_cs.Detach();
+    (void)g_motion_cs.Detach();
+    (void)g_merged_cs.Detach();
+    (void)g_merged_cs_no_reactive.Detach();
+    (void)g_motion_cs_no_reactive.Detach();
+    g_shaders_ready = false;
+
+    // 3) 诊断构型 GPU 计时 TU 的 13 个静态 ComPtr
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    ngxdiag::copy_gpu_detach_on_process_exit();
+#endif
+
+    // 4) 设备 ComPtr 与裸参数指针（不做任何 NGX/COM 释放调用）
+    (void)g_device.Detach();
+    g_params             = nullptr;
+    g_query_params       = nullptr;
+    g_query_params_owned = false;
+    g_inited             = false;
+    g_available          = false;
+}
+
 } // namespace ngx

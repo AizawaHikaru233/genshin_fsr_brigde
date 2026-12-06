@@ -151,6 +151,28 @@ void copy_gpu_on_device_lost_impl()
     s_device.Reset();
 }
 
+// 2026-12-06（M-5b）：进程终止期（DLL_PROCESS_DETACH 且 reserved != nullptr）在 Loader Lock 下
+//   无锁剥离 13 个文件级 ComPtr，避免后续静态析构触发 D3D11 IUnknown::Release()。
+void copy_gpu_detach_on_process_exit_impl() noexcept
+{
+    CopyGpuTimer *timers[2] = { &g_copy_gpu_in, &g_copy_gpu_out };
+    for (CopyGpuTimer *t : timers)
+    {
+        for (int i = 0; i < kCopyGpuSets; ++i)
+        {
+            (void)t->sets[i].disjoint.Detach();
+            (void)t->sets[i].begin.Detach();
+            (void)t->sets[i].end.Detach();
+            t->sets[i].pending = false;
+        }
+        t->cur = -1;
+    }
+    (void)s_device.Detach();
+    g_copy_gpu_ready = false;
+    s_log_core = nullptr;
+    s_log_err  = nullptr;
+}
+
 // 懒创建：首次进入计时路径时建 12 个 query。为什么不放进 ensure_init：query 只是诊断设施，
 // 创建失败必须**只影响诊断**，绝不能牵进初始化成功判据（那会把诊断故障变成功能性故障）。
 void copy_gpu_create(ID3D11Device *dev)
@@ -495,6 +517,11 @@ void diag_zc_probe_output_uav(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex,
                               std::uint64_t instance_key)
 {
     diag_zc_probe_output_uav_impl(ctx, tex, instance_key);
+}
+
+void copy_gpu_detach_on_process_exit() noexcept
+{
+    copy_gpu_detach_on_process_exit_impl();
 }
 } // namespace ngxdiag
 

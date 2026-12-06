@@ -17,6 +17,8 @@ using LogErrorFn = void (*)(const wchar_t *, ...);
 // 设备创建成功后绑一次（设备丢失后由 copy_gpu_on_device_lost 清空，下次创建再绑）。
 void copy_gpu_bind(ID3D11Device *dev, LogCoreFn core, LogErrorFn err);
 void copy_gpu_on_device_lost();
+// 2026-12-06（M-5b）：进程终止期无锁 Detach 全部诊断静态 ComPtr（由 ngx::detach_on_process_exit 调用）。
+void copy_gpu_detach_on_process_exit() noexcept;
 
 // 输入侧 / 输出侧各一套（原实现用 g_copy_gpu_in / g_copy_gpu_out 两个全局，现由本 TU 私有持有）。
 void copy_gpu_begin_input(ID3D11DeviceContext *ctx);
