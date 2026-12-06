@@ -11,15 +11,27 @@
 // 2026-12-04：这三项在旧位置由主 TU 的其它头「顺带」提供，外移后必须显式列出：
 //   <atomic>（diag_zc_probe_output_uav 的 s_hits）、<wrl/client.h>（ComPtr）、
 //   BridgeLogger.h（blog::Level —— 本 TU 的 sink 函数指针形参类型）。
+// 2026-12-06：配对头放首位，以验证它自包含（此前它排在 BridgeLogger.h 之后，
+//   即使头里漏 include 也会被 .cpp 的前置 include 掩盖）。
+#include "NgxDiagCopyGpu.h"
 #include <atomic>
 #include <wrl/client.h>
 #include "BridgeLogger.h"
-#include "NgxDiagCopyGpu.h"
 
 namespace ngxdiag
 {
 namespace
 {
+// 2026-12-06：以下变量原先分别是 copy_gpu_log_impl / diag_zc_probe_output_uav_impl 的函数内 static
+//   （s_window_base_stale 为本次新增），提到命名空间作用域是为了让设备级关停能把它们复位
+//   （见 copy_gpu_on_device_lost_impl）。线程模型不变：这些变量只在渲染线程的 dispatch 内访问
+//   （s_hits 本就是 atomic）。
+std::uint64_t s_last_window_frame = 0;
+bool s_window_base_stale = false;   // 设备丢失后置位：下一个窗口没有可比帧跨度，诚实报 0
+const void *s_cache[4] = {nullptr, nullptr, nullptr, nullptr};
+std::uint32_t s_next = 0;
+std::atomic<unsigned> s_hits { 0 };
+
 // ============================================================================
 // 2026-11-28（task-22 二轮）：两条整纹理 CopyResource 的 **GPU 侧**耗时（timestamp query）
 //
@@ -125,6 +137,16 @@ void copy_gpu_on_device_lost_impl()
         t->win_max_us   = 0.0;
     }
     // g_copy_gpu_fail_logged 故意不清：进程级，避免每次设备重建再刷一条同样的原因行。
+    // 2026-12-06：探测缓存存的是**旧设备**的纹理裸指针 —— 新设备很可能分配到同一地址，
+    //   不清就会假命中并直接跳过探测，等于换设备后这条取证静默失效。
+    for (const void *&slot : s_cache)
+        slot = nullptr;
+    s_next = 0;
+    // 2026-12-06：win_* 是本函数清的（设备级），而 s_last_window_frame 是进程级 ⇒ 两者生命周期
+    //   不一致，下一个窗口会把「样本已被清掉的那段帧」也算进分母。置标志让首窗口诚实报 0。
+    //   ★ 这里**不**把 s_last_window_frame 清零，理由见 copy_gpu_log_impl 里的注释。
+    s_window_base_stale = true;
+    // s_hits 故意不清：进程级日志闸门（只打前 2 条命中），复位会让换设备后再刷一轮同类行。
     // 2026-12-04（阶段 6-3a）：设备引用也归设备级关停 —— 下次 ensure_init 成功后由 copy_gpu_bind 重绑。
     s_device.Reset();
 }
@@ -281,9 +303,24 @@ void copy_gpu_log_impl(std::uint64_t frame_count)
     const bool any_skip = g_copy_gpu_in.win_skip != 0 || g_copy_gpu_out.win_skip != 0;
     if (!g_copy_gpu_ready && !any_skip)
         return;
-    static std::uint64_t s_last_window_frame = 0;
-    const std::uint64_t window =
-        (s_last_window_frame == 0) ? frame_count : (frame_count - s_last_window_frame);
+    // 2026-12-06：设备丢失后 win_* 被清零，而 frame_count 是进程级（只增不减），
+    //   ⇒ 本窗口没有可比帧跨度，诚实报 0 并把基线对齐到当前帧。
+    //   ★ 不要改成「设备丢失时把 s_last_window_frame 清零」：那样首个窗口会等于
+    //     自进程启动的总帧数，分母极大、分子极小，样本率被严重低估。
+    std::uint64_t window = 0;
+    if (s_window_base_stale)
+    {
+        // 设备丢失后：win_* 已被清零，本窗口没有可比帧跨度 ⇒ 诚实报 0（见下方 ★）。
+        // 若本次因早退闸门没打出，标志保持置位，顺延到下一条真正打出的行。
+        // ★ 重建后到本条日志之间若已积累异步收割样本，会出现一次性「window=0 但 in_samples>0」，
+        //   属预期：说明本窗口有样本但无可比帧跨度。
+        window = 0;
+    }
+    else if (s_last_window_frame == 0)
+        window = frame_count;   // 进程首次：与改动前逐字节一致（无基线时用总帧数当窗口）
+    else
+        window = frame_count - s_last_window_frame;
+    s_window_base_stale = false;
     s_last_window_frame = frame_count;
 
     double in_avg_us = 0.0;
@@ -342,9 +379,6 @@ void copy_gpu_log_impl(std::uint64_t frame_count)
 void diag_zc_probe_output_uav_impl(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex,
                                    std::uint64_t instance_key)
 {
-    static const void *s_cache[4] = {nullptr, nullptr, nullptr, nullptr};
-    static std::uint32_t s_next = 0;
-    static std::atomic<unsigned> s_hits { 0 };
     const void *probed = static_cast<const void *>(tex);
     if (ctx == nullptr || tex == nullptr)
         return;
