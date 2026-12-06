@@ -3945,7 +3945,7 @@ bool check_t17(const Sources &src, Ctx &c)
 //      且 `DispatchContext c` / `for (` / `if (fn(c)` / `return false;` / `return true;` 各恰 1 行；
 //   c. 表内 12 项出现顺序与 kStepNames 全等；
 //   d. 12 个步骤函数内 `return StepResult::Stop;`（**行前缀**，不能整行相等 —— 3 行带行尾注释）
-//      合计 18，分布 1/4/1/1/1/1/0/2/1/2/1/3；驱动 0；
+//      合计 19，分布 1/4/1/1/1/1/0/2/1/2/2/3；驱动 0；
 //   e. 表内每个名字恰 1 次、且集合 == 12 个签名名；
 //   f. 范围内 `dev->Release();` 恰 3 处，且必须**逐 span 归属**：release_gate / init / instance 各 1 处；
 //      每处之后 2 行内必须是 `return StepResult::Stop;` 或 `c.dev = nullptr;`；
@@ -4164,10 +4164,10 @@ bool check_t19(const Sources &src, Ctx &c)
         }
     }
 
-    // ---- d 腿：18 处 Stop 的分布（必须用行前缀，整行相等只能数到 15）----
+    // ---- d 腿：19 处 Stop 的分布（必须用行前缀，整行相等只能数到 16）----
     {
         const std::regex re_stop("^\\s*return StepResult::Stop;");
-        const int kExpectPer[12] = {1, 4, 1, 1, 1, 1, 0, 2, 1, 2, 1, 3};
+        const int kExpectPer[12] = {1, 4, 1, 1, 1, 1, 0, 2, 1, 2, 2, 3};
         size_t total = 0;
         for (int i = 0; i < 12; ++i)
         {
@@ -4188,10 +4188,10 @@ bool check_t19(const Sources &src, Ctx &c)
                 ok = false;
             }
         }
-        if (total != 18)
+        if (total != 19)
         {
             c.bad("T-19", "12 个步骤函数内 return StepResult::Stop; 合计 " + std::to_string(total) +
-                              " 处 / 期望 18");
+                              " 处 / 期望 19");
             ok = false;
         }
         if (drv_ok)

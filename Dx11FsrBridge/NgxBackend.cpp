@@ -6687,6 +6687,11 @@ static StepResult dispatch_step_params(DispatchContext &c)
         set_tex<ngxguard::kParamBiasCurrentColorMask>(g_params, inst.reactive.Get(), &gr);
         NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, gr);
     }
+
+    // 2026-12-06：守卫置位后参数袋的所有 Get/Set 都会被短路成失败，残缺参数不该再进 eval。
+    //   与 create_feature 的同帧闭合同口径；Stop 由驱动循环直接返回 false，不丢任何清理。
+    if (ngxguard::ngx_guard_tripped())
+        return StepResult::Stop;
     return StepResult::Proceed;
 }
 
