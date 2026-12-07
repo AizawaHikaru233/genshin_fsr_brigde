@@ -361,6 +361,7 @@ struct ReplacementEntry {
     uint64_t mem_bytes = 0;                       // 估算显存占用（纹理大小）
     uint64_t ready_fence = 0;                      // GDDS 完成 fence 值（0=非 GDDS/已等待）
     DXGI_FORMAT original_format = DXGI_FORMAT_UNKNOWN; // 游戏原纹理格式（CreateTexture2D 时记录）
+    DXGI_FORMAT concrete_format = DXGI_FORMAT_UNKNOWN; // 替换纹理原始具体格式（供 TYPELESS 纹理回退视图用）
     UINT original_mips = 0;                       // 游戏原纹理 mip 数（0=未知）
 };
 std::unordered_map<uint32_t, ReplacementEntry> g_replacements;
@@ -645,6 +646,7 @@ ID3D11ShaderResourceView *CreateReplacementSRV(uint32_t hash,
     ID3D11DeviceContext *ctx = targetCtx ? targetCtx : g_context;
     ID3D11Texture2D *tex = nullptr;
     ID3D11Device *xdev_owner = nullptr;
+    DXGI_FORMAT concreteFmt = DXGI_FORMAT_UNKNOWN;
     uint64_t gdds_fence = 0; // GDDS 完成 fence（渲染线程等待——立即上下文非线程安全）
     {
         std::lock_guard<std::mutex> lk(g_lock);
@@ -658,6 +660,7 @@ ID3D11ShaderResourceView *CreateReplacementSRV(uint32_t hash,
             xdev_owner = it->second.owner_device;
             tex = nullptr;
         } else {
+            concreteFmt = it->second.concrete_format;
             it->second.last_used = GetTickCount64(); // 更新 LRU 时间戳
             if (it->second.srv) {
                 it->second.srv->AddRef();
@@ -703,10 +706,12 @@ ID3D11ShaderResourceView *CreateReplacementSRV(uint32_t hash,
         D3D11_SHADER_RESOURCE_VIEW_DESC desc = *origDesc;
         D3D11_TEXTURE2D_DESC tdesc;
         tex->GetDesc(&tdesc);
-        // 原格式是 TYPELESS / UNKNOWN 或与替换纹理不兼容时，用替换纹理的实际格式
+        const DXGI_FORMAT fallbackConcrete =
+            (concreteFmt != DXGI_FORMAT_UNKNOWN) ? concreteFmt : tdesc.Format;
+        // 原格式是 TYPELESS / UNKNOWN 或与替换纹理不兼容时，用替换纹理的实际具体格式
         DXGI_FORMAT viewFmt = desc.Format;
         if (viewFmt == DXGI_FORMAT_UNKNOWN)
-            viewFmt = tdesc.Format;
+            viewFmt = fallbackConcrete;
         else if (viewFmt == DXGI_FORMAT_R8G8B8A8_TYPELESS) viewFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
         else if (viewFmt == DXGI_FORMAT_B8G8R8A8_TYPELESS) viewFmt = DXGI_FORMAT_B8G8R8A8_UNORM;
         else if (viewFmt == DXGI_FORMAT_BC1_TYPELESS) viewFmt = DXGI_FORMAT_BC1_UNORM;
@@ -718,11 +723,11 @@ ID3D11ShaderResourceView *CreateReplacementSRV(uint32_t hash,
         else if (viewFmt == DXGI_FORMAT_R16G16B16A16_TYPELESS) viewFmt = DXGI_FORMAT_R16G16B16A16_UNORM;
         else if (viewFmt == DXGI_FORMAT_R10G10B10A2_TYPELESS) viewFmt = DXGI_FORMAT_R10G10B10A2_UNORM;
         // 格式家族预检：原 SRV 格式与替换纹理实际数据格式家族不同（如 BC7(99)
-        // 原纹理 vs BC3(78) GDDS 数据）时，视图必须用纹理实际格式——否则 GPU
+        // 原纹理 vs BC3(78) GDDS 数据）时，视图必须用纹理实际具体格式——否则 GPU
         // 按错误块压缩格式解码（CreateShaderResourceView 对 BC 家族不校验，hr
         // 成功但颜色/模糊错误）。
         if (BlockFamily(viewFmt) != BlockFamily(tdesc.Format))
-            viewFmt = tdesc.Format;
+            viewFmt = fallbackConcrete;
         // 修正 mip/数组切片越界（替换纹理可能 mip 更少）
         switch (desc.ViewDimension) {
             case D3D11_SRV_DIMENSION_TEXTURE2D:
@@ -744,8 +749,14 @@ ID3D11ShaderResourceView *CreateReplacementSRV(uint32_t hash,
         }
         desc.Format = viewFmt;
         hr = dev->CreateShaderResourceView(tex, &desc, &srv);
+        if (FAILED(hr) && fallbackConcrete != viewFmt) {
+            // 格式视图仍不兼容时先退回替换纹理自身的具体格式（TYPELESS 纹理传 nullptr 会报 E_INVALIDARG）
+            desc.Format = fallbackConcrete;
+            viewFmt = fallbackConcrete;
+            hr = dev->CreateShaderResourceView(tex, &desc, &srv);
+        }
         if (FAILED(hr)) {
-            // 格式视图仍不兼容时退回默认全视图
+            // 最终兜底默认全视图（非 TYPELESS 纹理有效）
             hr = dev->CreateShaderResourceView(tex, nullptr, &srv);
         }
         // 诊断：记录原视图格式 vs 替换纹理格式 vs 最终视图格式（定位颜色/格式不匹配）
@@ -759,7 +770,23 @@ ID3D11ShaderResourceView *CreateReplacementSRV(uint32_t hash,
         // 走不到；当时还据此推断「[srv] 比 [HIT] 少几行是因为走了这支」，结论是错的
         // （真实原因是 [HIT] 在加载完成时打、[srv] 在绑定时打，见 ARCHITECTURE.md §6）。
         // 要动这里，先确认还有第二个调用点。
-        hr = dev->CreateShaderResourceView(tex, nullptr, &srv);
+        if (concreteFmt != DXGI_FORMAT_UNKNOWN) {
+            D3D11_TEXTURE2D_DESC tdesc;
+            tex->GetDesc(&tdesc);
+            D3D11_SHADER_RESOURCE_VIEW_DESC desc = {};
+            desc.Format = concreteFmt;
+            if (tdesc.ArraySize > 1) {
+                desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+                desc.Texture2DArray.MipLevels = tdesc.MipLevels;
+                desc.Texture2DArray.ArraySize = tdesc.ArraySize;
+            } else {
+                desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                desc.Texture2D.MipLevels = tdesc.MipLevels;
+            }
+            hr = dev->CreateShaderResourceView(tex, &desc, &srv);
+        }
+        if (FAILED(hr))
+            hr = dev->CreateShaderResourceView(tex, nullptr, &srv);
     }
 
     if (FAILED(hr)) {
@@ -942,6 +969,7 @@ static HRESULT STDMETHODCALLTYPE HookCreateTexture2D(
                         QueueRelease(entry.texture);
                         entry.texture = nullptr;
                         entry.owner_device = nullptr;
+                        entry.concrete_format = DXGI_FORMAT_UNKNOWN;
                         entry.mem_bytes = 0;
                         entry.ready_fence = 0;
                     }
@@ -1042,6 +1070,7 @@ static void ExecuteLoadTask(const AsyncLoadTask &task)
             }
             it->second.texture = res.texture;
             it->second.owner_device = dev;
+            it->second.concrete_format = res.format;
             it->second.ready_fence = res.ready_fence; // GDDS 完成 fence（渲染线程等待）
             // 真实显存占用估算（BC 按块/其余按像素，含 mip 链与数组）——淘汰按大小优先
             it->second.mem_bytes = EstimateTextureMemory(res.format, res.width, res.height,
@@ -1842,6 +1871,7 @@ DWORD WINAPI VramMonitorThread(LPVOID)
                 it->second.texture = nullptr;
                 it->second.srv = nullptr;
                 it->second.owner_device = nullptr;
+                it->second.concrete_format = DXGI_FORMAT_UNKNOWN;
                 it->second.ready_fence = 0;
                 RepSrvRemove(srv);
                 const uint64_t this_mem = it->second.mem_bytes; // 本条占用
