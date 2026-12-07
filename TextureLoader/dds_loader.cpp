@@ -262,6 +262,28 @@ const TextureLoaderEntry *SelectTextureLoader(const wchar_t *path,
     return fallback; // 无匹配 → 默认加载器（可能为 nullptr）
 }
 
+// 将具备 UNORM / UNORM_SRGB 双视图的格式转为对应 TYPELESS，
+// 以便后续 CreateShaderResourceView 严格按游戏原视图的线性/sRGB 格式创建，
+// 避免原游戏线性 LightMap(BC7_UNORM) 在替换 BC7_UNORM_SRGB DDS 时静默回落成 sRGB。
+static DXGI_FORMAT MakeTypelessFormat(DXGI_FORMAT fmt)
+{
+    switch (fmt) {
+        case DXGI_FORMAT_BC1_UNORM:
+        case DXGI_FORMAT_BC1_UNORM_SRGB:      return DXGI_FORMAT_BC1_TYPELESS;
+        case DXGI_FORMAT_BC2_UNORM:
+        case DXGI_FORMAT_BC2_UNORM_SRGB:      return DXGI_FORMAT_BC2_TYPELESS;
+        case DXGI_FORMAT_BC3_UNORM:
+        case DXGI_FORMAT_BC3_UNORM_SRGB:      return DXGI_FORMAT_BC3_TYPELESS;
+        case DXGI_FORMAT_BC7_UNORM:
+        case DXGI_FORMAT_BC7_UNORM_SRGB:      return DXGI_FORMAT_BC7_TYPELESS;
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_TYPELESS;
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8A8_TYPELESS;
+        default:                              return fmt;
+    }
+}
+
 HRESULT LoadDdsTexture(ID3D11Device *device, const wchar_t *path, TextureLoadResult *out)
 {
     if (!device || !path || !out)
@@ -430,7 +452,7 @@ HRESULT LoadDdsTexture(ID3D11Device *device, const wchar_t *path, TextureLoadRes
     td.Height = height;
     td.MipLevels = mips;
     td.ArraySize = arraySize;
-    td.Format = format;
+    td.Format = MakeTypelessFormat(format);
     td.SampleDesc.Count = 1;
     td.SampleDesc.Quality = 0;
     // IMMUTABLE：静态替换纹理创建后从不 Map/UpdateSubresource，创建时一次性

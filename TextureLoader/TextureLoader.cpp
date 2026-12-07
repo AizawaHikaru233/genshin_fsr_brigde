@@ -253,6 +253,7 @@ struct AsyncLoadTask {
     uint32_t hash;
     std::wstring path;
     const TextureLoaderEntry *loader = nullptr; // 入队时选定（替代消费时扩展名判断）
+    ID3D11Device *device = nullptr;             // 目标 D3D11 设备（入队 AddRef，消费/退出 Release）
 };
 std::mutex g_loadMutex;
 std::condition_variable g_loadCv[2];
@@ -295,8 +296,12 @@ static bool IsGddsLoader(const TextureLoaderEntry *entry)
 }
 
 // 入队：选定加载器并按类型投递到对应队列
-static void EnqueueLoad(uint32_t hash, std::wstring path)
+static void EnqueueLoad(uint32_t hash, std::wstring path, ID3D11Device *device)
 {
+    if (!device)
+        device = g_device;
+    if (!device)
+        return;
     AsyncLoadTask lt;
     lt.hash = hash;
     lt.path = std::move(path);
@@ -315,7 +320,10 @@ static void EnqueueLoad(uint32_t hash, std::wstring path)
     // 同步模式（async_load=0）：渲染线程直接执行加载——与 3DMigoto/旧版一致，
     // D3D11 纹理创建在渲染线程（规避 NVIDIA 驱动对后台线程建纹理的缺陷）。
     if (!::tloader::g_async_load) {
+        lt.device = device;
+        lt.device->AddRef();
         ExecuteLoadTask(lt);
+        lt.device->Release();
         return;
     }
     int q = is_gdds ? 0 : 1; // 0=GDDS 1=DDS
@@ -330,6 +338,8 @@ static void EnqueueLoad(uint32_t hash, std::wstring path)
             if (t.hash == hash)
                 return;
         }
+        lt.device = device;
+        lt.device->AddRef();
         g_loadQueue[q].push_back(std::move(lt));
     }
     g_loadCv[q].notify_one();
@@ -345,6 +355,8 @@ static void EnqueueLoad(uint32_t hash, std::wstring path)
 struct ReplacementEntry {
     ID3D11Texture2D *texture = nullptr;          // 替换纹理（缓存持有）
     ID3D11ShaderResourceView *srv = nullptr;     // 替换 SRV（缓存持有）
+    ID3D11Device *owner_device = nullptr;        // 创建 texture/srv 所属设备（指针身份比对，防止跨设备绑定）
+    DXGI_FORMAT concrete_format = DXGI_FORMAT_UNKNOWN; // 替换纹理的具体格式（用于 TYPELESS 回退）
     uint32_t refcount = 0;                        // 活跃原纹理数
     uint64_t last_used = 0;                       // 最近绑定命中时间（GetTickCount64）
     uint64_t mem_bytes = 0;                       // 估算显存占用（纹理大小）
@@ -623,11 +635,17 @@ static uint64_t EstimateTextureMemory(DXGI_FORMAT fmt, UINT w, UINT h,
 }
 
 // 用替换纹理创建 SRV：保留原 SRV 的视图描述（格式/mip/数组切片），
-// 只在原格式为 TYPELESS/UNKNOWN 或与替换纹理不兼容时改用替换纹理格式。
+// 只在原格式为 TYPELESS/UNKNOWN 或与替换纹理不兼容时改用替换纹理具体格式。
+// 严格在 targetDev 上创建，且拒绝跨设备绑定（owner_device != targetDev）。
 ID3D11ShaderResourceView *CreateReplacementSRV(uint32_t hash,
-    const D3D11_SHADER_RESOURCE_VIEW_DESC *origDesc)
+    const D3D11_SHADER_RESOURCE_VIEW_DESC *origDesc,
+    ID3D11Device *targetDev,
+    ID3D11DeviceContext *targetCtx)
 {
+    ID3D11Device *dev = targetDev ? targetDev : g_device;
+    ID3D11DeviceContext *ctx = targetCtx ? targetCtx : g_context;
     ID3D11Texture2D *tex = nullptr;
+    DXGI_FORMAT concreteFmt = DXGI_FORMAT_UNKNOWN;
     uint64_t gdds_fence = 0; // GDDS 完成 fence（渲染线程等待——立即上下文非线程安全）
     {
         std::lock_guard<std::mutex> lk(g_lock);
@@ -637,6 +655,16 @@ ID3D11ShaderResourceView *CreateReplacementSRV(uint32_t hash,
         tex = it->second.texture;
         if (!tex)
             return nullptr;
+        if (it->second.owner_device && dev && it->second.owner_device != dev) {
+            static std::atomic<long> s_xdevSkip{0};
+            const long n = ++s_xdevSkip;
+            if (n == 1 || (n % 256) == 0) {
+                TL_LOG(L"[dev ] skip cross-device SRV bind hash=0x%08X owner=%p ctxDev=%p (count=%ld)",
+                       hash, it->second.owner_device, dev, n);
+            }
+            return nullptr;
+        }
+        concreteFmt = it->second.concrete_format;
         it->second.last_used = GetTickCount64(); // 更新 LRU 时间戳
         if (it->second.srv) {
             it->second.srv->AddRef();
@@ -650,18 +678,14 @@ ID3D11ShaderResourceView *CreateReplacementSRV(uint32_t hash,
         it->second.ready_fence = 0; // 只等待一次
         tex->AddRef(); // 锁外使用安全：防止后台加载线程/销毁同时释放
     }
-    if (!g_device) {
-        // ⚠️ 必须释放上面（锁内）为"锁外使用安全"而取的 AddRef：
-        // 旧实现此处直接 return，是唯一一条漏掉 Release 的返回路径 →
-        // 每次走到这里都泄漏一个替换纹理引用，导致替换缓存**永远无法被淘汰**
-        // （淘汰要求 refcount 归零，见 VramMonitorThread 的"绝不淘汰使用中"约束）。
+    if (!dev) {
         tex->Release();
         return nullptr;
     }
 
     // 渲染线程：等待 GDDS GPU 解压完成（fence 通常已 Signal——立即返回）
-    if (gdds_fence != 0 && g_context != nullptr)
-        ::tloader_gdds::WaitOnRenderThread(g_context, gdds_fence);
+    if (gdds_fence != 0 && ctx != nullptr)
+        ::tloader_gdds::WaitOnRenderThread(ctx, gdds_fence);
 
     ID3D11ShaderResourceView *srv = nullptr;
     HRESULT hr = E_FAIL;
@@ -671,10 +695,12 @@ ID3D11ShaderResourceView *CreateReplacementSRV(uint32_t hash,
         D3D11_SHADER_RESOURCE_VIEW_DESC desc = *origDesc;
         D3D11_TEXTURE2D_DESC tdesc;
         tex->GetDesc(&tdesc);
-        // 原格式是 TYPELESS / UNKNOWN 或与替换纹理不兼容时，用替换纹理的实际格式
+        const DXGI_FORMAT fallbackConcrete =
+            (concreteFmt != DXGI_FORMAT_UNKNOWN) ? concreteFmt : tdesc.Format;
+        // 原格式是 TYPELESS / UNKNOWN 或与替换纹理不兼容时，用替换纹理的实际具体格式
         DXGI_FORMAT viewFmt = desc.Format;
         if (viewFmt == DXGI_FORMAT_UNKNOWN)
-            viewFmt = tdesc.Format;
+            viewFmt = fallbackConcrete;
         else if (viewFmt == DXGI_FORMAT_R8G8B8A8_TYPELESS) viewFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
         else if (viewFmt == DXGI_FORMAT_B8G8R8A8_TYPELESS) viewFmt = DXGI_FORMAT_B8G8R8A8_UNORM;
         else if (viewFmt == DXGI_FORMAT_BC1_TYPELESS) viewFmt = DXGI_FORMAT_BC1_UNORM;
@@ -685,12 +711,9 @@ ID3D11ShaderResourceView *CreateReplacementSRV(uint32_t hash,
         else if (viewFmt == DXGI_FORMAT_BC7_TYPELESS) viewFmt = DXGI_FORMAT_BC7_UNORM;
         else if (viewFmt == DXGI_FORMAT_R16G16B16A16_TYPELESS) viewFmt = DXGI_FORMAT_R16G16B16A16_UNORM;
         else if (viewFmt == DXGI_FORMAT_R10G10B10A2_TYPELESS) viewFmt = DXGI_FORMAT_R10G10B10A2_UNORM;
-        // 格式家族预检：原 SRV 格式与替换纹理实际数据格式家族不同（如 BC7(99)
-        // 原纹理 vs BC3(78) GDDS 数据）时，视图必须用纹理实际格式——否则 GPU
-        // 按错误块压缩格式解码（CreateShaderResourceView 对 BC 家族不校验，hr
-        // 成功但颜色/模糊错误）。
+        // 格式家族预检：原 SRV 格式与替换纹理实际数据格式家族不同时，视图必须用纹理实际具体格式
         if (BlockFamily(viewFmt) != BlockFamily(tdesc.Format))
-            viewFmt = tdesc.Format;
+            viewFmt = fallbackConcrete;
         // 修正 mip/数组切片越界（替换纹理可能 mip 更少）
         switch (desc.ViewDimension) {
             case D3D11_SRV_DIMENSION_TEXTURE2D:
@@ -711,23 +734,23 @@ ID3D11ShaderResourceView *CreateReplacementSRV(uint32_t hash,
                 break;
         }
         desc.Format = viewFmt;
-        hr = g_device->CreateShaderResourceView(tex, &desc, &srv);
-        if (FAILED(hr)) {
-            // 格式视图仍不兼容时退回默认全视图
-            hr = g_device->CreateShaderResourceView(tex, nullptr, &srv);
+        hr = dev->CreateShaderResourceView(tex, &desc, &srv);
+        if (FAILED(hr) && fallbackConcrete != viewFmt) {
+            // 格式视图仍不兼容时退回替换纹理自身具体格式
+            desc.Format = fallbackConcrete;
+            viewFmt = fallbackConcrete;
+            hr = dev->CreateShaderResourceView(tex, &desc, &srv);
         }
-        // 诊断：记录原视图格式 vs 替换纹理格式 vs 最终视图格式（定位颜色/格式不匹配）
-        TL_LOG_IF(1, L"[srv ] hash=0x%08X origFmt=%d texFmt=%d viewFmt=%d hr=0x%08X mips=%u/%u",
+        if (FAILED(hr)) {
+            // 最终兜底默认全视图（非 TYPELESS 纹理有效）
+            hr = dev->CreateShaderResourceView(tex, nullptr, &srv);
+        }
+        // 诊断：记录原视图格式 vs 替换纹理格式 vs 最终视图格式 + 目标设备
+        TL_LOG_IF(1, L"[srv ] hash=0x%08X origFmt=%d texFmt=%d viewFmt=%d hr=0x%08X mips=%u/%u dev=%p",
                hash, (int)origDesc->Format, (int)tdesc.Format, (int)viewFmt, (unsigned)hr,
-               origDesc->Texture2D.MipLevels, tdesc.MipLevels);
+               origDesc->Texture2D.MipLevels, tdesc.MipLevels, dev);
     } else {
-        // **不可达分支**，保留仅为防御：唯一调用点（SetShaderResources 绑定路径）始终传
-        // `&origDesc`（栈上局部变量的地址），故 `if (origDesc)` 恒为真。
-        // ⚠️ 2026-11-23 曾在这里加过一行 [srv] 诊断日志，一次都没打印出来 —— 因为本支根本
-        // 走不到；当时还据此推断「[srv] 比 [HIT] 少几行是因为走了这支」，结论是错的
-        // （真实原因是 [HIT] 在加载完成时打、[srv] 在绑定时打，见 ARCHITECTURE.md §6）。
-        // 要动这里，先确认还有第二个调用点。
-        hr = g_device->CreateShaderResourceView(tex, nullptr, &srv);
+        hr = dev->CreateShaderResourceView(tex, nullptr, &srv);
     }
 
     if (FAILED(hr)) {
@@ -735,11 +758,12 @@ ID3D11ShaderResourceView *CreateReplacementSRV(uint32_t hash,
         return nullptr;
     }
 
-    // 双重检查：可能另一线程已创建；缓存由替换条目持有，随原纹理销毁释放
+    // 双重检查：可能另一线程已创建或设备已切换；缓存由替换条目持有，随原纹理销毁释放
     {
         std::lock_guard<std::mutex> lk(g_lock);
         auto it = g_replacements.find(hash);
-        if (it == g_replacements.end() || !it->second.texture) {
+        if (it == g_replacements.end() || !it->second.texture ||
+            (it->second.owner_device && dev && it->second.owner_device != dev)) {
             srv->Release();
             tex->Release();
             return nullptr;
@@ -889,11 +913,30 @@ static HRESULT STDMETHODCALLTYPE HookCreateTexture2D(
                        hash, ov->ini_section.c_str(), pDesc->Width, pDesc->Height,
                        ov->dds_path.c_str());
             } else {
+                static std::atomic<bool> s_devMismatchLogged{false};
+                if (This && g_device && This != g_device &&
+                    !s_devMismatchLogged.exchange(true, std::memory_order_relaxed)) {
+                    TL_LOG(L"[dev ] CreateTexture2D on actual device=%p != attached g_device=%p (using actual device)",
+                           This, g_device);
+                }
                 bool need_load = false;
                 {
                     std::lock_guard<std::mutex> lk(g_lock);
                     auto &entry = g_replacements[hash];
                     entry.refcount++;
+                    if (entry.texture && entry.owner_device && entry.owner_device != This) {
+                        if (entry.srv) {
+                            RepSrvRemove(entry.srv);
+                            QueueRelease(entry.srv);
+                            entry.srv = nullptr;
+                        }
+                        g_cacheBytesTotal.fetch_sub(entry.mem_bytes, std::memory_order_relaxed);
+                        QueueRelease(entry.texture);
+                        entry.texture = nullptr;
+                        entry.owner_device = nullptr;
+                        entry.mem_bytes = 0;
+                        entry.ready_fence = 0;
+                    }
                     need_load = (entry.texture == nullptr);
                     // 记录游戏原纹理格式/mip——用于与替换纹理对比（SRV 视图格式诊断）
                     if (entry.original_format == DXGI_FORMAT_UNKNOWN) {
@@ -910,36 +953,17 @@ static HRESULT STDMETHODCALLTYPE HookCreateTexture2D(
                         it->second.refcount--;
                     delete tr;
                 }
-                // 2026-11-23（私有数据失败可见性）：挂载失败的后果必须留痕，否则表现为
-                // 「有时生效有时不生效」、不查计数根本发现不了：没有 tracker ⇒ 该纹理不进活跃集
-                // ⇒ 单独绑定时 anyHit=false 直接透传 ⇒ **mod 静默不生效**；只有与另一个活跃替换
-                // 资源在**同一次** SetShaderResources 调用里被绑定时，才经慢路径按 hash 被替换。
-                // 限流告警（同 ActiveAdd：首次 + 每 1024 次）。以下只增加计数与日志，回退动作与替换决策不变。
                 if (FAILED(thr)) {
                     const long failCnt = ++g_trackerAttachFail;
                     if (failCnt == 1 || (failCnt % 1024) == 0)
                         TL_LOG(L"[warn] SetPrivateDataInterface(TL_TRACKER_GUID) failed hr=0x%08lX — texture not registered in active set; replacement only when co-bound with an active resource; failures=%ld (cumulative)",
                                (unsigned long)thr, failCnt);
                 }
-                // ---------------------------------------------------------------------------
-                // 为什么**不**在这里补一次 ActiveAdd（本次只补可见性，不改策略）
-                // ---------------------------------------------------------------------------
-                // 1) 槽位泄漏 ⇒ 最终全局失效：没有 tracker 就没有 ActiveRemove，该资源在 g_activeArr
-                //    里的槽位**永不释放**。数组上限 kMaxActiveResources=4096，占满后 ActiveAdd 对
-                //    **所有**后续纹理都丢弃（g_activeOverflow 自增后 return）⇒ 全部替换静默失效 ——
-                //    这比「少数纹理不生效」严重得多。
-                // 2) 热路径退化：g_activeCount 恒 >0 且长期偏大，绑定路径的 anyHit 预扫与
-                //    ActiveContains 线性扫描成本上升（该路径 93 万次/秒级别调用，见
-                //    ARCHITECTURE.md §4「紧凑活跃数组替代 unordered_set」）。
-                // 另外澄清一个容易想反的点：遗留的陈旧指针**不会**造成错误替换 —— 慢路径按该资源
-                // 自己私有数据里的 hash 判定（HookSetShaderResourcesCommon 慢路径的 GetResourceHash + g_replacements.find），
-                // 不查活跃数组；hash=0 直接跳过，最多多走一次慢路径。
-                // ⇒ 现有「不进活跃集」是正确的安全取舍，缺的只是可见性（g_trackerAttachFail + [stat]）。
                 if (SUCCEEDED(thr)) {
                     ActiveAdd(*ppTexture2D);
                 }
                 if (need_load) {
-                    EnqueueLoad(hash, ov->dds_path);
+                    EnqueueLoad(hash, ov->dds_path, This);
                 }
             }
         }
@@ -956,41 +980,49 @@ static HRESULT STDMETHODCALLTYPE HookCreateTexture2D(
 // ---------------------------------------------------------------------------
 static void ExecuteLoadTask(const AsyncLoadTask &task)
 {
-    ID3D11Device *dev = g_device;
+    ID3D11Device *dev = task.device ? task.device : g_device;
     if (!dev || !task.loader)
         return;
-    // 检查是否仍需要加载（可能已被其他实例抢先加载）
+    // 检查是否仍需要加载（可能已被同设备的其他实例抢先加载）
     {
         std::lock_guard<std::mutex> lk(g_lock);
         auto it = g_replacements.find(task.hash);
-        if (it == g_replacements.end() || it->second.texture)
-            return; // 已加载或条目已移除
+        if (it == g_replacements.end() ||
+            (it->second.texture && it->second.owner_device == dev))
+            return; // 已在同设备加载或条目已移除
     }
     TextureLoadResult res;
     HRESULT lhr;
     {
-        // 2026-09-22：原为手工置位/复位，load() 抛异常会让该线程
-        // 永久处于重入态 → 之后所有纹理创建都绕过替换（静默失效）。改 RAII。
         CreateTextureReentryGuard reentry_guard; // 防止加载内部重入（建纹理）
         lhr = task.loader->load(dev, task.path.c_str(), &res);
     }
     if (SUCCEEDED(lhr) && res.texture) {
         std::lock_guard<std::mutex> lk(g_lock);
         auto it = g_replacements.find(task.hash);
-        if (it != g_replacements.end() && !it->second.texture) {
+        if (it != g_replacements.end() &&
+            (!it->second.texture || it->second.owner_device != dev)) {
+            if (it->second.srv) {
+                RepSrvRemove(it->second.srv);
+                QueueRelease(it->second.srv);
+                it->second.srv = nullptr;
+            }
+            if (it->second.texture) {
+                g_cacheBytesTotal.fetch_sub(it->second.mem_bytes, std::memory_order_relaxed);
+                QueueRelease(it->second.texture);
+            }
             it->second.texture = res.texture;
+            it->second.owner_device = dev;
+            it->second.concrete_format = res.format;
             it->second.ready_fence = res.ready_fence; // GDDS 完成 fence（渲染线程等待）
-            // 真实显存占用估算（BC 按块/其余按像素，含 mip 链与数组）——淘汰按大小优先
             it->second.mem_bytes = EstimateTextureMemory(res.format, res.width, res.height,
                                                          res.mip_levels, res.array_size);
-            // 加载即视为活动：last_used 初始化当前时间——刚加载未绑定的缓存
-            // 不会立即被常态回收（防加载-回收抖动）；长期未绑定的自然老化排最前
             it->second.last_used = GetTickCount64();
             g_cacheBytesTotal.fetch_add(it->second.mem_bytes, std::memory_order_relaxed);
             IdleIndexUpdate(task.hash, it->second.last_used); // 可淘汰候选入索引
-            TL_LOG_IF(1, L"[HIT ] tex hash=0x%08X %lsreplaced dds=%ls",
+            TL_LOG_IF(1, L"[HIT ] tex hash=0x%08X %lsreplaced dev=%p dds=%ls",
                    task.hash, ::tloader::g_async_load ? L"(async) " : L"",
-                   task.path.c_str());
+                   dev, task.path.c_str());
         } else {
             // 锁内不直接 Release（D3D 回调可能反向等 g_lock）——延迟到渲染线程
             QueueRelease(res.texture);
@@ -999,8 +1031,8 @@ static void ExecuteLoadTask(const AsyncLoadTask &task)
         // max_texture_side 配置跳过（非错误）——仅 level>=1 记录
         TL_LOG_IF(1, L"[skip] tex hash=0x%08X dds over max_texture_side", task.hash);
     } else {
-        TL_LOG(L"[fail] tex hash=0x%08X load failed hr=0x%08X (%ls)",
-               task.hash, lhr, task.path.c_str());
+        TL_LOG(L"[fail] tex hash=0x%08X load failed hr=0x%08X dev=%p (%ls)",
+               task.hash, lhr, dev, task.path.c_str());
     }
 }
 
@@ -1074,18 +1106,13 @@ static void STDMETHODCALLTYPE HookSetShaderResourcesCommon(
         return;
     }
 
-    // 慢路径：拷贝数组，逐项替换
+    // 慢路径：拷贝数组，逐项替换；获取当前 Context 实际所属 ID3D11Device 杜绝跨设备绑定
+    ID3D11Device *ctxDev = nullptr;
+    if (This)
+        This->GetDevice(&ctxDev);
     ID3D11ShaderResourceView **views =
         (ID3D11ShaderResourceView **)_malloca(sizeof(void *) * NumViews);
     memcpy(views, ppShaderResourceViews, sizeof(void *) * NumViews);
-    // 2026-11-23：这里原本有一版「窗口内跳过替换」的判定（读每 slot 的私有数据 +
-    // 时钟比较）。它属于一个从未进入本仓库历史的本地实验，已整体移除，无残留。
-    // 移除依据：那版实验在实机上从未走到有效分支，只承担了每 slot 一次 GetPrivateData
-    // 的代价；而它的前提由机制推翻 —— 该 API 更新的纹理都是运行期创建、无初始数据、
-    // 从未被哈希，因此不可能出现在替换集里（见 HookUpdateSubresource 上方）。
-    // 现在的语义回到最简单的一条：hash 命中就替换，不看这张纹理是否被更新过。
-    // 为什么这不会退回到「永久失效」：判断依据不再是任何资源级标记，而是「有没有命中
-    // 替换表」—— 替换表由 mod 驱动，与游戏怎么写纹理无关。
     for (UINT i = 0; i < NumViews; i++) {
         ID3D11ShaderResourceView *srv = views[i];
         if (!srv)
@@ -1098,20 +1125,16 @@ static void STDMETHODCALLTYPE HookSetShaderResourcesCommon(
         if (!GetResourceHash(res, &hash))
             hash = 0;
         if (hash) {
-            // 一次锁内判定：条目存在且纹理已加载 → 建 SRV；
-            // 条目存在但纹理为空（显存淘汰）→ 重新异步加载；
-            // 条目不存在（原纹理全销毁）→ 跳过（保留原纹理）。
-            // （移除独立 g_hasReplacement 集：g_replacements.find 即判定，
-            //   省一次 shared_lock + unordered_set 查询。）
             bool need_reload = false;
             {
                 std::lock_guard<std::mutex> lk(g_lock);
                 auto it = g_replacements.find(hash);
-                if (it != g_replacements.end() && !it->second.texture)
+                if (it != g_replacements.end() &&
+                    (!it->second.texture ||
+                     (it->second.owner_device && ctxDev && it->second.owner_device != ctxDev)))
                     need_reload = true;
             }
             if (need_reload) {
-                // 重新异步加载被淘汰的替换纹理
                 std::wstring dds_path;
                 {
                     auto oit = g_overrides.find(hash);
@@ -1119,26 +1142,15 @@ static void STDMETHODCALLTYPE HookSetShaderResourcesCommon(
                         dds_path = oit->second.dds_path;
                 }
                 if (!dds_path.empty())
-                    EnqueueLoad(hash, std::move(dds_path));
+                    EnqueueLoad(hash, std::move(dds_path), ctxDev);
             } else {
-                // 读取原 SRV 的视图描述，创建格式/mip 一致的替换 SRV
+                // 读取原 SRV 的视图描述，在 ctxDev 上创建格式/mip 一致的替换 SRV
                 D3D11_SHADER_RESOURCE_VIEW_DESC origDesc;
                 srv->GetDesc(&origDesc);
-                ID3D11ShaderResourceView *rep = CreateReplacementSRV(hash, &origDesc);
+                ID3D11ShaderResourceView *rep = CreateReplacementSRV(hash, &origDesc, ctxDev, This);
                 if (rep) {
                     views[i] = rep;
                     InterlockedIncrement(&g_stats_bound);
-                    // 2026-09-22：`stageIdx` 形参与 `g_stage_name[]`
-                    // 此前都是**死代码**（形参从未使用、名字表从未被引用）。
-                    // 这里把它们用于**等级 2** 的绑定诊断。
-                    //
-                    // ⚠️ 2026-09-24：原实现在**每次绑定**都记一行，注释断言
-                    // "只有排查时才打开，因此不影响热路径成本" —— **该判断不成立**：
-                    // 实机日志 140 秒产出 899,670 行 / 75 MB（≈6,400 行/秒），
-                    // 而 log.cpp 是**每行 fflush** ⇒ 渲染线程每秒上万次写盘系统调用。
-                    // 现改为**每个 hash 只记首次绑定**（替换条目有限 ⇒ 行数有限），
-                    // 已足够回答"替换是在哪个着色器阶段生效的"；被抑制的行数计入
-                    // [stat] 的 bind_log_suppressed，**不会静默丢失**。
                     bool first_bind = false;
                     {
                         std::lock_guard<std::mutex> lk(g_bind_log_mutex);
@@ -1160,11 +1172,13 @@ static void STDMETHODCALLTYPE HookSetShaderResourcesCommon(
 
     real(This, StartSlot, NumViews, views);
 
-    // 释放我们 AddRef 过的替换 SRV 引用，避免引用计数无限增长
+    // 释放我们 AddRef 过的替换 SRV 引用与 ctxDev，避免引用计数无限增长
     for (UINT i = 0; i < NumViews; i++) {
         if (views[i] && views[i] != ppShaderResourceViews[i])
             views[i]->Release();
     }
+    if (ctxDev)
+        ctxDev->Release();
     _freea(views);
 }
 
@@ -1485,6 +1499,8 @@ DWORD WINAPI AsyncLoadThread(LPVOID param)
             g_inflight.insert(task.hash); // 在途标记：同 hash 新任务不再入队
         }
         ExecuteLoadTask(task);
+        if (task.device)
+            task.device->Release();
         {
             std::lock_guard<std::mutex> lk(g_loadMutex);
             g_inflight.erase(task.hash); // 完成（成功/失败/跳过统一解除）
@@ -1769,6 +1785,7 @@ DWORD WINAPI VramMonitorThread(LPVOID)
                 srv = it->second.srv;
                 it->second.texture = nullptr;
                 it->second.srv = nullptr;
+                it->second.owner_device = nullptr;
                 RepSrvRemove(srv);
                 const uint64_t this_mem = it->second.mem_bytes; // 本条占用
                 freed_bytes += this_mem;
@@ -2040,8 +2057,11 @@ static void LogGpuInfo(ID3D11Device *device)
 
 static void AttachToDevice(ID3D11Device *device, ID3D11DeviceContext *context)
 {
-    if (g_hook_ready.load(std::memory_order_acquire))
+    if (g_hook_ready.load(std::memory_order_acquire)) {
+        TL_LOG(L"[dev ] additional D3D11 device created: device=%p context=%p (g_device=%p)",
+               device, context, g_device);
         return;
+    }
     std::lock_guard<std::mutex> lk(g_lock);
     if (g_hook_ready.load(std::memory_order_acquire))
         return;
@@ -2465,6 +2485,19 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
             WaitForSingleObject(g_bootstrapThread, 1000);
             CloseHandle(g_bootstrapThread);
             g_bootstrapThread = nullptr;
+        }
+        // 清理未消费队列中的 device 引用
+        {
+            std::lock_guard<std::mutex> lk(g_loadMutex);
+            for (int q = 0; q < 2; ++q) {
+                for (auto &t : g_loadQueue[q]) {
+                    if (t.device) {
+                        t.device->Release();
+                        t.device = nullptr;
+                    }
+                }
+                g_loadQueue[q].clear();
+            }
         }
         // 线程已停 → 现在释放钩子与缓存才是安全的。
         // 旧实现从不 DetourDetach：DLL 卸载后游戏仍会跳进已释放的 trampoline。
