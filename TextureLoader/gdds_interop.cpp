@@ -643,6 +643,24 @@ HRESULT LoadGddsTextureEntry(ID3D11Device *device, const wchar_t *path,
     if (!Active() && !Initialize(device))
         return E_FAIL;
 
+    // 多设备防护：GDDS 互操作当前绑定在首次初始化的 g_game_device 与共享 fence 上，
+    // 若调用方传入不同设备，拒绝返回旧设备创建的纹理，避免绕过上层跨设备校验。
+    ID3D11Device *init_dev = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_initialized.load(std::memory_order_acquire))
+            init_dev = g_game_device;
+    }
+    if (init_dev && init_dev != device)
+    {
+        char msg[192];
+        std::snprintf(msg, sizeof(msg),
+                      "reject GDDS load on mismatched device=%p (initialized g_game_device=%p)",
+                      static_cast<const void *>(device), static_cast<const void *>(init_dev));
+        debug_log(msg);
+        return E_FAIL;
+    }
+
     uint64_t ready_fence = 0;
     bool skipped = false;
     ID3D11Texture2D *tex = LoadGddsTexture(path, &ready_fence, &skipped);

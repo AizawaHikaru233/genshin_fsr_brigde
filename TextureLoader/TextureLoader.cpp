@@ -253,6 +253,7 @@ struct AsyncLoadTask {
     uint32_t hash;
     std::wstring path;
     const TextureLoaderEntry *loader = nullptr; // 入队时选定（替代消费时扩展名判断）
+    ID3D11Device *device = nullptr;             // 目标 D3D11 设备（入队 AddRef，消费/退出 Release）
 };
 std::mutex g_loadMutex;
 std::condition_variable g_loadCv[2];
@@ -295,8 +296,12 @@ static bool IsGddsLoader(const TextureLoaderEntry *entry)
 }
 
 // 入队：选定加载器并按类型投递到对应队列
-static void EnqueueLoad(uint32_t hash, std::wstring path)
+static void EnqueueLoad(uint32_t hash, std::wstring path, ID3D11Device *device)
 {
+    if (!device)
+        device = g_device;
+    if (!device)
+        return;
     AsyncLoadTask lt;
     lt.hash = hash;
     lt.path = std::move(path);
@@ -315,7 +320,10 @@ static void EnqueueLoad(uint32_t hash, std::wstring path)
     // 同步模式（async_load=0）：渲染线程直接执行加载——与 3DMigoto/旧版一致，
     // D3D11 纹理创建在渲染线程（规避 NVIDIA 驱动对后台线程建纹理的缺陷）。
     if (!::tloader::g_async_load) {
+        lt.device = device;
+        lt.device->AddRef();
         ExecuteLoadTask(lt);
+        lt.device->Release();
         return;
     }
     int q = is_gdds ? 0 : 1; // 0=GDDS 1=DDS
@@ -330,6 +338,8 @@ static void EnqueueLoad(uint32_t hash, std::wstring path)
             if (t.hash == hash)
                 return;
         }
+        lt.device = device;
+        lt.device->AddRef();
         g_loadQueue[q].push_back(std::move(lt));
     }
     g_loadCv[q].notify_one();
@@ -345,6 +355,7 @@ static void EnqueueLoad(uint32_t hash, std::wstring path)
 struct ReplacementEntry {
     ID3D11Texture2D *texture = nullptr;          // 替换纹理（缓存持有）
     ID3D11ShaderResourceView *srv = nullptr;     // 替换 SRV（缓存持有）
+    ID3D11Device *owner_device = nullptr;        // 创建 texture/srv 所属设备（指针身份比对，防跨设备绑定）
     uint32_t refcount = 0;                        // 活跃原纹理数
     uint64_t last_used = 0;                       // 最近绑定命中时间（GetTickCount64）
     uint64_t mem_bytes = 0;                       // 估算显存占用（纹理大小）
@@ -624,10 +635,16 @@ static uint64_t EstimateTextureMemory(DXGI_FORMAT fmt, UINT w, UINT h,
 
 // 用替换纹理创建 SRV：保留原 SRV 的视图描述（格式/mip/数组切片），
 // 只在原格式为 TYPELESS/UNKNOWN 或与替换纹理不兼容时改用替换纹理格式。
+// 严格在 targetDev 上创建，且拒绝跨设备绑定（owner_device != targetDev）。
 ID3D11ShaderResourceView *CreateReplacementSRV(uint32_t hash,
-    const D3D11_SHADER_RESOURCE_VIEW_DESC *origDesc)
+    const D3D11_SHADER_RESOURCE_VIEW_DESC *origDesc,
+    ID3D11Device *targetDev,
+    ID3D11DeviceContext *targetCtx)
 {
+    ID3D11Device *dev = targetDev ? targetDev : g_device;
+    ID3D11DeviceContext *ctx = targetCtx ? targetCtx : g_context;
     ID3D11Texture2D *tex = nullptr;
+    ID3D11Device *xdev_owner = nullptr;
     uint64_t gdds_fence = 0; // GDDS 完成 fence（渲染线程等待——立即上下文非线程安全）
     {
         std::lock_guard<std::mutex> lk(g_lock);
@@ -637,20 +654,35 @@ ID3D11ShaderResourceView *CreateReplacementSRV(uint32_t hash,
         tex = it->second.texture;
         if (!tex)
             return nullptr;
-        it->second.last_used = GetTickCount64(); // 更新 LRU 时间戳
-        if (it->second.srv) {
-            it->second.srv->AddRef();
-            return it->second.srv;
+        if (it->second.owner_device && dev && it->second.owner_device != dev) {
+            xdev_owner = it->second.owner_device;
+            tex = nullptr;
+        } else {
+            it->second.last_used = GetTickCount64(); // 更新 LRU 时间戳
+            if (it->second.srv) {
+                it->second.srv->AddRef();
+                return it->second.srv;
+            }
+            // GDDS 纹理：DS 完成后 Signal 共享 fence，须在渲染线程（本函数由
+            // SetShaderResources hook 调用，即游戏渲染线程）等待一次建立可见性。
+            // 严禁在后台加载线程调用立即上下文 Wait——与游戏提交竞态会损坏
+            // GPU 命令流导致 TDR/全暗。
+            gdds_fence = it->second.ready_fence;
+            it->second.ready_fence = 0; // 只等待一次
+            tex->AddRef(); // 锁外使用安全：防止后台加载线程/销毁同时释放
         }
-        // GDDS 纹理：DS 完成后 Signal 共享 fence，须在渲染线程（本函数由
-        // SetShaderResources hook 调用，即游戏渲染线程）等待一次建立可见性。
-        // 严禁在后台加载线程调用立即上下文 Wait——与游戏提交竞态会损坏
-        // GPU 命令流导致 TDR/全暗。
-        gdds_fence = it->second.ready_fence;
-        it->second.ready_fence = 0; // 只等待一次
-        tex->AddRef(); // 锁外使用安全：防止后台加载线程/销毁同时释放
     }
-    if (!g_device) {
+    if (xdev_owner) {
+        // 锁外记日志（log_write 会 fflush，避免持 g_lock 写盘）
+        static std::atomic<long> s_xdevSkip{0};
+        const long n = ++s_xdevSkip;
+        if (n == 1 || (n % 256) == 0) {
+            TL_LOG(L"[dev ] skip cross-device SRV bind hash=0x%08X owner=%p ctxDev=%p (count=%ld)",
+                   hash, xdev_owner, dev, n);
+        }
+        return nullptr;
+    }
+    if (!dev) {
         // ⚠️ 必须释放上面（锁内）为"锁外使用安全"而取的 AddRef：
         // 旧实现此处直接 return，是唯一一条漏掉 Release 的返回路径 →
         // 每次走到这里都泄漏一个替换纹理引用，导致替换缓存**永远无法被淘汰**
@@ -660,8 +692,8 @@ ID3D11ShaderResourceView *CreateReplacementSRV(uint32_t hash,
     }
 
     // 渲染线程：等待 GDDS GPU 解压完成（fence 通常已 Signal——立即返回）
-    if (gdds_fence != 0 && g_context != nullptr)
-        ::tloader_gdds::WaitOnRenderThread(g_context, gdds_fence);
+    if (gdds_fence != 0 && ctx != nullptr)
+        ::tloader_gdds::WaitOnRenderThread(ctx, gdds_fence);
 
     ID3D11ShaderResourceView *srv = nullptr;
     HRESULT hr = E_FAIL;
@@ -711,15 +743,15 @@ ID3D11ShaderResourceView *CreateReplacementSRV(uint32_t hash,
                 break;
         }
         desc.Format = viewFmt;
-        hr = g_device->CreateShaderResourceView(tex, &desc, &srv);
+        hr = dev->CreateShaderResourceView(tex, &desc, &srv);
         if (FAILED(hr)) {
             // 格式视图仍不兼容时退回默认全视图
-            hr = g_device->CreateShaderResourceView(tex, nullptr, &srv);
+            hr = dev->CreateShaderResourceView(tex, nullptr, &srv);
         }
         // 诊断：记录原视图格式 vs 替换纹理格式 vs 最终视图格式（定位颜色/格式不匹配）
-        TL_LOG_IF(1, L"[srv ] hash=0x%08X origFmt=%d texFmt=%d viewFmt=%d hr=0x%08X mips=%u/%u",
+        TL_LOG_IF(1, L"[srv ] hash=0x%08X origFmt=%d texFmt=%d viewFmt=%d hr=0x%08X mips=%u/%u dev=%p",
                hash, (int)origDesc->Format, (int)tdesc.Format, (int)viewFmt, (unsigned)hr,
-               origDesc->Texture2D.MipLevels, tdesc.MipLevels);
+               origDesc->Texture2D.MipLevels, tdesc.MipLevels, dev);
     } else {
         // **不可达分支**，保留仅为防御：唯一调用点（SetShaderResources 绑定路径）始终传
         // `&origDesc`（栈上局部变量的地址），故 `if (origDesc)` 恒为真。
@@ -727,7 +759,7 @@ ID3D11ShaderResourceView *CreateReplacementSRV(uint32_t hash,
         // 走不到；当时还据此推断「[srv] 比 [HIT] 少几行是因为走了这支」，结论是错的
         // （真实原因是 [HIT] 在加载完成时打、[srv] 在绑定时打，见 ARCHITECTURE.md §6）。
         // 要动这里，先确认还有第二个调用点。
-        hr = g_device->CreateShaderResourceView(tex, nullptr, &srv);
+        hr = dev->CreateShaderResourceView(tex, nullptr, &srv);
     }
 
     if (FAILED(hr)) {
@@ -735,11 +767,11 @@ ID3D11ShaderResourceView *CreateReplacementSRV(uint32_t hash,
         return nullptr;
     }
 
-    // 双重检查：可能另一线程已创建；缓存由替换条目持有，随原纹理销毁释放
+    // 双重检查：可能另一线程已创建，或原纹理已在期间被淘汰/设备切换重建；缓存由替换条目持有，随原纹理销毁释放
     {
         std::lock_guard<std::mutex> lk(g_lock);
         auto it = g_replacements.find(hash);
-        if (it == g_replacements.end() || !it->second.texture) {
+        if (it == g_replacements.end() || it->second.texture != tex) {
             srv->Release();
             tex->Release();
             return nullptr;
@@ -889,11 +921,30 @@ static HRESULT STDMETHODCALLTYPE HookCreateTexture2D(
                        hash, ov->ini_section.c_str(), pDesc->Width, pDesc->Height,
                        ov->dds_path.c_str());
             } else {
+                static std::atomic<bool> s_devMismatchLogged{false};
+                if (This && g_device && This != g_device &&
+                    !s_devMismatchLogged.exchange(true, std::memory_order_relaxed)) {
+                    TL_LOG(L"[dev ] CreateTexture2D on actual device=%p != attached g_device=%p (using actual device)",
+                           This, g_device);
+                }
                 bool need_load = false;
                 {
                     std::lock_guard<std::mutex> lk(g_lock);
                     auto &entry = g_replacements[hash];
                     entry.refcount++;
+                    if (entry.texture && entry.owner_device && entry.owner_device != This) {
+                        if (entry.srv) {
+                            RepSrvRemove(entry.srv);
+                            QueueRelease(entry.srv);
+                            entry.srv = nullptr;
+                        }
+                        g_cacheBytesTotal.fetch_sub(entry.mem_bytes, std::memory_order_relaxed);
+                        QueueRelease(entry.texture);
+                        entry.texture = nullptr;
+                        entry.owner_device = nullptr;
+                        entry.mem_bytes = 0;
+                        entry.ready_fence = 0;
+                    }
                     need_load = (entry.texture == nullptr);
                     // 记录游戏原纹理格式/mip——用于与替换纹理对比（SRV 视图格式诊断）
                     if (entry.original_format == DXGI_FORMAT_UNKNOWN) {
@@ -939,7 +990,7 @@ static HRESULT STDMETHODCALLTYPE HookCreateTexture2D(
                     ActiveAdd(*ppTexture2D);
                 }
                 if (need_load) {
-                    EnqueueLoad(hash, ov->dds_path);
+                    EnqueueLoad(hash, ov->dds_path, This);
                 }
             }
         }
@@ -956,15 +1007,16 @@ static HRESULT STDMETHODCALLTYPE HookCreateTexture2D(
 // ---------------------------------------------------------------------------
 static void ExecuteLoadTask(const AsyncLoadTask &task)
 {
-    ID3D11Device *dev = g_device;
+    ID3D11Device *dev = task.device ? task.device : g_device;
     if (!dev || !task.loader)
         return;
-    // 检查是否仍需要加载（可能已被其他实例抢先加载）
+    // 检查是否仍需要加载（可能已被同设备的其他实例抢先加载）
     {
         std::lock_guard<std::mutex> lk(g_lock);
         auto it = g_replacements.find(task.hash);
-        if (it == g_replacements.end() || it->second.texture)
-            return; // 已加载或条目已移除
+        if (it == g_replacements.end() ||
+            (it->second.texture && it->second.owner_device == dev))
+            return; // 已在同设备加载或条目已移除
     }
     TextureLoadResult res;
     HRESULT lhr;
@@ -977,8 +1029,19 @@ static void ExecuteLoadTask(const AsyncLoadTask &task)
     if (SUCCEEDED(lhr) && res.texture) {
         std::lock_guard<std::mutex> lk(g_lock);
         auto it = g_replacements.find(task.hash);
-        if (it != g_replacements.end() && !it->second.texture) {
+        if (it != g_replacements.end() &&
+            (!it->second.texture || it->second.owner_device != dev)) {
+            if (it->second.srv) {
+                RepSrvRemove(it->second.srv);
+                QueueRelease(it->second.srv);
+                it->second.srv = nullptr;
+            }
+            if (it->second.texture) {
+                g_cacheBytesTotal.fetch_sub(it->second.mem_bytes, std::memory_order_relaxed);
+                QueueRelease(it->second.texture);
+            }
             it->second.texture = res.texture;
+            it->second.owner_device = dev;
             it->second.ready_fence = res.ready_fence; // GDDS 完成 fence（渲染线程等待）
             // 真实显存占用估算（BC 按块/其余按像素，含 mip 链与数组）——淘汰按大小优先
             it->second.mem_bytes = EstimateTextureMemory(res.format, res.width, res.height,
@@ -988,9 +1051,9 @@ static void ExecuteLoadTask(const AsyncLoadTask &task)
             it->second.last_used = GetTickCount64();
             g_cacheBytesTotal.fetch_add(it->second.mem_bytes, std::memory_order_relaxed);
             IdleIndexUpdate(task.hash, it->second.last_used); // 可淘汰候选入索引
-            TL_LOG_IF(1, L"[HIT ] tex hash=0x%08X %lsreplaced dds=%ls",
+            TL_LOG_IF(1, L"[HIT ] tex hash=0x%08X %lsreplaced dev=%p dds=%ls",
                    task.hash, ::tloader::g_async_load ? L"(async) " : L"",
-                   task.path.c_str());
+                   dev, task.path.c_str());
         } else {
             // 锁内不直接 Release（D3D 回调可能反向等 g_lock）——延迟到渲染线程
             QueueRelease(res.texture);
@@ -999,8 +1062,8 @@ static void ExecuteLoadTask(const AsyncLoadTask &task)
         // max_texture_side 配置跳过（非错误）——仅 level>=1 记录
         TL_LOG_IF(1, L"[skip] tex hash=0x%08X dds over max_texture_side", task.hash);
     } else {
-        TL_LOG(L"[fail] tex hash=0x%08X load failed hr=0x%08X (%ls)",
-               task.hash, lhr, task.path.c_str());
+        TL_LOG(L"[fail] tex hash=0x%08X load failed hr=0x%08X dev=%p (%ls)",
+               task.hash, lhr, dev, task.path.c_str());
     }
 }
 
@@ -1074,7 +1137,10 @@ static void STDMETHODCALLTYPE HookSetShaderResourcesCommon(
         return;
     }
 
-    // 慢路径：拷贝数组，逐项替换
+    // 慢路径：拷贝数组，逐项替换；获取当前 Context 实际所属 ID3D11Device 杜绝跨设备绑定
+    ID3D11Device *ctxDev = nullptr;
+    if (This)
+        This->GetDevice(&ctxDev);
     ID3D11ShaderResourceView **views =
         (ID3D11ShaderResourceView **)_malloca(sizeof(void *) * NumViews);
     memcpy(views, ppShaderResourceViews, sizeof(void *) * NumViews);
@@ -1107,7 +1173,9 @@ static void STDMETHODCALLTYPE HookSetShaderResourcesCommon(
             {
                 std::lock_guard<std::mutex> lk(g_lock);
                 auto it = g_replacements.find(hash);
-                if (it != g_replacements.end() && !it->second.texture)
+                if (it != g_replacements.end() &&
+                    (!it->second.texture ||
+                     (it->second.owner_device && ctxDev && it->second.owner_device != ctxDev)))
                     need_reload = true;
             }
             if (need_reload) {
@@ -1119,12 +1187,12 @@ static void STDMETHODCALLTYPE HookSetShaderResourcesCommon(
                         dds_path = oit->second.dds_path;
                 }
                 if (!dds_path.empty())
-                    EnqueueLoad(hash, std::move(dds_path));
+                    EnqueueLoad(hash, std::move(dds_path), ctxDev);
             } else {
                 // 读取原 SRV 的视图描述，创建格式/mip 一致的替换 SRV
                 D3D11_SHADER_RESOURCE_VIEW_DESC origDesc;
                 srv->GetDesc(&origDesc);
-                ID3D11ShaderResourceView *rep = CreateReplacementSRV(hash, &origDesc);
+                ID3D11ShaderResourceView *rep = CreateReplacementSRV(hash, &origDesc, ctxDev, This);
                 if (rep) {
                     views[i] = rep;
                     InterlockedIncrement(&g_stats_bound);
@@ -1160,11 +1228,13 @@ static void STDMETHODCALLTYPE HookSetShaderResourcesCommon(
 
     real(This, StartSlot, NumViews, views);
 
-    // 释放我们 AddRef 过的替换 SRV 引用，避免引用计数无限增长
+    // 释放我们 AddRef 过的替换 SRV 引用与 ctxDev，避免引用计数无限增长
     for (UINT i = 0; i < NumViews; i++) {
         if (views[i] && views[i] != ppShaderResourceViews[i])
             views[i]->Release();
     }
+    if (ctxDev)
+        ctxDev->Release();
     _freea(views);
 }
 
@@ -1485,6 +1555,8 @@ DWORD WINAPI AsyncLoadThread(LPVOID param)
             g_inflight.insert(task.hash); // 在途标记：同 hash 新任务不再入队
         }
         ExecuteLoadTask(task);
+        if (task.device)
+            task.device->Release();
         {
             std::lock_guard<std::mutex> lk(g_loadMutex);
             g_inflight.erase(task.hash); // 完成（成功/失败/跳过统一解除）
@@ -1769,6 +1841,8 @@ DWORD WINAPI VramMonitorThread(LPVOID)
                 srv = it->second.srv;
                 it->second.texture = nullptr;
                 it->second.srv = nullptr;
+                it->second.owner_device = nullptr;
+                it->second.ready_fence = 0;
                 RepSrvRemove(srv);
                 const uint64_t this_mem = it->second.mem_bytes; // 本条占用
                 freed_bytes += this_mem;
@@ -2040,8 +2114,11 @@ static void LogGpuInfo(ID3D11Device *device)
 
 static void AttachToDevice(ID3D11Device *device, ID3D11DeviceContext *context)
 {
-    if (g_hook_ready.load(std::memory_order_acquire))
+    if (g_hook_ready.load(std::memory_order_acquire)) {
+        TL_LOG(L"[dev ] additional D3D11 device created: device=%p context=%p (g_device=%p)",
+               device, context, g_device);
         return;
+    }
     std::lock_guard<std::mutex> lk(g_lock);
     if (g_hook_ready.load(std::memory_order_acquire))
         return;
@@ -2465,6 +2542,23 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
             WaitForSingleObject(g_bootstrapThread, 1000);
             CloseHandle(g_bootstrapThread);
             g_bootstrapThread = nullptr;
+        }
+        // 清理未消费队列中的 device 引用：先锁内 swap 到局部容器，解锁后再 Release
+        {
+            std::deque<AsyncLoadTask> drained[2];
+            {
+                std::lock_guard<std::mutex> lk(g_loadMutex);
+                for (int q = 0; q < 2; ++q)
+                    drained[q].swap(g_loadQueue[q]);
+            }
+            for (int q = 0; q < 2; ++q) {
+                for (auto &t : drained[q]) {
+                    if (t.device) {
+                        t.device->Release();
+                        t.device = nullptr;
+                    }
+                }
+            }
         }
         // 线程已停 → 现在释放钩子与缓存才是安全的。
         // 旧实现从不 DetourDetach：DLL 卸载后游戏仍会跳进已释放的 trampoline。
