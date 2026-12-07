@@ -1080,6 +1080,53 @@ create_compute_shader_fn g_original_create_compute_shader = nullptr;
 present_fn g_original_present = nullptr;
 std::mutex g_swapchain_present_mutex;
 std::unordered_map<void *, present_fn> g_original_present_by_instance;
+std::unordered_map<void **, present_fn> g_original_present_by_vtable;
+// 2026-12-07（M-11）：无锁游戏交换链白名单（由 install_swapchain_hooks 登记，8 个回调入口只读核验）。
+// 改用 Detours 全局代码补丁后，NvPresent64.dll 等外源交换链也会进入 hooked_* 回调，必须零锁识别并直接透传。
+constexpr std::size_t k_max_hooked_swapchains = 32;
+std::array<std::atomic<void *>, k_max_hooked_swapchains> g_hooked_swapchains {};
+
+bool register_hooked_swapchain(void *swapchain)
+{
+    if (swapchain == nullptr)
+        return false;
+    for (const auto &slot : g_hooked_swapchains)
+    {
+        if (slot.load(std::memory_order_acquire) == swapchain)
+            return true;
+    }
+    for (auto &slot : g_hooked_swapchains)
+    {
+        void *expected = nullptr;
+        if (slot.compare_exchange_strong(expected, swapchain, std::memory_order_release, std::memory_order_acquire))
+            return true;
+        if (expected == swapchain)
+            return true;
+    }
+    return false;
+}
+
+bool is_hooked_game_swapchain(const void *swapchain)
+{
+    if (swapchain == nullptr)
+        return false;
+    for (const auto &slot : g_hooked_swapchains)
+    {
+        if (slot.load(std::memory_order_acquire) == swapchain)
+            return true;
+    }
+    return false;
+}
+
+struct SwapchainDetourEntry
+{
+    void *raw_target = nullptr;
+    void *trampoline = nullptr;
+    void *detour = nullptr;
+};
+std::mutex g_swapchain_detours_mutex;
+std::unordered_map<void *, void *> g_swapchain_detour_trampolines;
+std::vector<SwapchainDetourEntry> g_swapchain_detour_entries;
 set_fullscreen_state_fn g_original_set_fullscreen_state = nullptr;
 get_fullscreen_state_fn g_original_get_fullscreen_state = nullptr;
 resize_buffers_fn g_original_resize_buffers = nullptr;
@@ -1348,6 +1395,7 @@ void record_hdr_composite_target_bind(const ResourceInfo &target);
 // 2026-11-21（跨类尾调缺陷，Refs #19）：回调侧要用它由 this 反查「原 vtable」作查表键。
 // 定义在文件后段（紧邻 install_factory_hooks_from_device），故此处只放声明。
 void **original_vtable_of_instance(void *instance);
+void uninstall_swapchain_detour_hooks();
 
 std::wstring current_process_name()
 {
@@ -8195,8 +8243,49 @@ void tone_map_hdr_backbuffer_to_sdr(IDXGISwapChain *swapchain, std::uint64_t fra
     device->Release();
 }
 
+static void **current_original_vtable_key(void *instance)
+{
+    if (instance == nullptr)
+        return nullptr;
+    // 2026-12-07（M-11）：交换链不再调用 clone_and_patch_vtable，实例首字段即原 vtable；
+    // 不查 g_original_vtables，避免其他已销毁对象地址复用时命中陈旧记录。
+    return *reinterpret_cast<void ***>(instance);
+}
+
+static present_fn original_present_for_passthrough(void *instance)
+{
+    void **const key = current_original_vtable_key(instance);
+    for (int attempt = 0; attempt < 2; ++attempt)
+    {
+        if (attempt > 0)
+        {
+            // 2026-12-07（M-11）：慢路径屏障，消除 DetourTransactionCommit 已生效但跳板尚未入表的可见性窗口。
+            std::lock_guard detour_lock(g_swapchain_detours_mutex);
+        }
+        std::lock_guard lock(g_swapchain_present_mutex);
+        if (key != nullptr)
+        {
+            const auto vtable_it = g_original_present_by_vtable.find(key);
+            if (vtable_it != g_original_present_by_vtable.end())
+                return vtable_it->second;
+        }
+        const auto inst_it = g_original_present_by_instance.find(instance);
+        if (inst_it != g_original_present_by_instance.end())
+            return inst_it->second;
+        if (g_original_present != nullptr)
+            return g_original_present;
+    }
+    return nullptr;
+}
+
 HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_interval, UINT flags)
 {
+    // 2026-12-07（M-11）：外源交换链（如 NvPresent64.dll 内部交换链）在 PerfProbe 之前直接透传，零状态污染。
+    if (!is_hooked_game_swapchain(swapchain))
+    {
+        const present_fn original = original_present_for_passthrough(swapchain);
+        return original != nullptr ? original(swapchain, sync_interval, flags) : E_FAIL;
+    }
     // 【诊断】PerfProbe：Present 钩子整体 + 帧边界。
     // ⚠️ 本机 ffx12 直连模式下 `swapchain_present_hook_needed()` 默认**为假**
     // （见该函数：只有 hook_present / final_scene_* / hdr_composite_probe /
@@ -8324,12 +8413,22 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_in
     //   为什么不动：这是**每帧**路径，改查找顺序属热路径改动，必须先有帧数采样数据
     //   （本项目有过热路径计时探针吃掉 7~8% 帧数的先例），不能凭「看起来更快」下手。
     //   修它要做的：用无诊断探针的构建采「两级查找 vs 仅按类查找」的帧数，数据支持后再换序。
-    present_fn original_present = g_original_present;
+    // 2026-12-07（M-11，MAJOR-1）：保持「按实例 → 全局」查找顺序不变，但将 g_original_present 兜底读
+    // 移入 g_swapchain_present_mutex 锁内消除数据竞争；仅当锁内查表为 nullptr 时才走慢路径屏障。
+    present_fn original_present = nullptr;
     {
         std::lock_guard lock(g_swapchain_present_mutex);
         const auto it = g_original_present_by_instance.find(swapchain);
-        if (it != g_original_present_by_instance.end())
-            original_present = it->second;
+        original_present = it != g_original_present_by_instance.end() ? it->second : g_original_present;
+    }
+    if (original_present == nullptr)
+    {
+        {
+            std::lock_guard detour_lock(g_swapchain_detours_mutex);
+        }
+        std::lock_guard lock(g_swapchain_present_mutex);
+        const auto it = g_original_present_by_instance.find(swapchain);
+        original_present = it != g_original_present_by_instance.end() ? it->second : g_original_present;
     }
     return original_present != nullptr ? original_present(swapchain, sync_interval, flags) : E_FAIL;
 }
@@ -8397,95 +8496,106 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_in
 // 只有一种情形返回 nullptr —— 该实例已被克隆、却查不到它的原表记录（不应出现，见
 //   original_vtable_of_instance 的 ③）。此时**不能**退而解引用当前 vptr 顶上：那通常是克隆体，
 //   槽上是钩子自己（把它当键 ⇒ 永远查不到；把它当值 ⇒ 自递归）。
-static void **current_original_vtable_key(void *instance)
+// 2026-12-07（M-11）：current_original_vtable_key 已移至 hooked_present 之前共用；
+// 本组查表均在各自互斥锁保护下读取全局兜底，首次为 nullptr 时执行锁外 g_swapchain_detours_mutex 慢路径屏障。
+// 锁序严格固定为 g_swapchain_detours_mutex -> {g_swapchain_present_mutex | g_swapchain_resize_mutex | g_swapchain_vtable_originals_mutex}。
+template <typename Fn>
+static Fn lookup_swapchain_vtable_original(
+    void *instance,
+    const std::unordered_map<void **, Fn> &table,
+    const Fn &fallback)
 {
-    if (instance == nullptr)
-        return nullptr;
-    // 取键在锁外完成：original_vtable_of_instance 内部自己加 g_vtable_mutex 并在返回前释放，
-    //   本组自己的锁只在随后的哈希查询里取（锁不嵌套，见上方死锁分析）。
-    return original_vtable_of_instance(instance);
+    void **const key = current_original_vtable_key(instance);
+    for (int attempt = 0; attempt < 2; ++attempt)
+    {
+        if (attempt > 0)
+        {
+            std::lock_guard detour_lock(g_swapchain_detours_mutex);
+        }
+        std::lock_guard lock(g_swapchain_vtable_originals_mutex);
+        if (key != nullptr)
+        {
+            const auto it = table.find(key);
+            if (it != table.end())
+                return it->second;
+        }
+        if (fallback != nullptr)
+            return fallback;
+    }
+    return nullptr;
+}
+
+static resize_buffers_fn original_resize_buffers_for(void *instance)
+{
+    void **const key = current_original_vtable_key(instance);
+    for (int attempt = 0; attempt < 2; ++attempt)
+    {
+        if (attempt > 0)
+        {
+            std::lock_guard detour_lock(g_swapchain_detours_mutex);
+        }
+        if (key != nullptr)
+        {
+            std::lock_guard lock(g_swapchain_vtable_originals_mutex);
+            const auto it = g_original_resize_buffers_by_vtable.find(key);
+            if (it != g_original_resize_buffers_by_vtable.end())
+                return it->second;
+        }
+        {
+            std::lock_guard lock(g_swapchain_resize_mutex);
+            const auto it = g_original_resize_buffers_by_instance.find(instance);
+            if (it != g_original_resize_buffers_by_instance.end())
+                return it->second;
+            if (g_original_resize_buffers != nullptr)
+                return g_original_resize_buffers;
+        }
+    }
+    return nullptr;
 }
 
 static set_fullscreen_state_fn original_set_fullscreen_state_for(void *instance)
 {
-    void **const key = current_original_vtable_key(instance);
-    if (key != nullptr)
-    {
-        std::lock_guard lock(g_swapchain_vtable_originals_mutex);
-        const auto it = g_original_set_fullscreen_state_by_vtable.find(key);
-        if (it != g_original_set_fullscreen_state_by_vtable.end())
-            return it->second;
-    }
-    return g_original_set_fullscreen_state;
+    return lookup_swapchain_vtable_original(
+        instance, g_original_set_fullscreen_state_by_vtable, g_original_set_fullscreen_state);
 }
 
 static get_fullscreen_state_fn original_get_fullscreen_state_for(void *instance)
 {
-    void **const key = current_original_vtable_key(instance);
-    if (key != nullptr)
-    {
-        std::lock_guard lock(g_swapchain_vtable_originals_mutex);
-        const auto it = g_original_get_fullscreen_state_by_vtable.find(key);
-        if (it != g_original_get_fullscreen_state_by_vtable.end())
-            return it->second;
-    }
-    return g_original_get_fullscreen_state;
+    return lookup_swapchain_vtable_original(
+        instance, g_original_get_fullscreen_state_by_vtable, g_original_get_fullscreen_state);
 }
 
 static resize_target_fn original_resize_target_for(void *instance)
 {
-    void **const key = current_original_vtable_key(instance);
-    if (key != nullptr)
-    {
-        std::lock_guard lock(g_swapchain_vtable_originals_mutex);
-        const auto it = g_original_resize_target_by_vtable.find(key);
-        if (it != g_original_resize_target_by_vtable.end())
-            return it->second;
-    }
-    return g_original_resize_target;
+    return lookup_swapchain_vtable_original(
+        instance, g_original_resize_target_by_vtable, g_original_resize_target);
 }
 
 static check_color_space_support_fn original_check_color_space_support_for(void *instance)
 {
-    void **const key = current_original_vtable_key(instance);
-    if (key != nullptr)
-    {
-        std::lock_guard lock(g_swapchain_vtable_originals_mutex);
-        const auto it = g_original_check_color_space_support_by_vtable.find(key);
-        if (it != g_original_check_color_space_support_by_vtable.end())
-            return it->second;
-    }
-    return g_original_check_color_space_support;
+    return lookup_swapchain_vtable_original(
+        instance, g_original_check_color_space_support_by_vtable, g_original_check_color_space_support);
 }
 
 static set_color_space1_fn original_set_color_space1_for(void *instance)
 {
-    void **const key = current_original_vtable_key(instance);
-    if (key != nullptr)
-    {
-        std::lock_guard lock(g_swapchain_vtable_originals_mutex);
-        const auto it = g_original_set_color_space1_by_vtable.find(key);
-        if (it != g_original_set_color_space1_by_vtable.end())
-            return it->second;
-    }
-    return g_original_set_color_space1;
+    return lookup_swapchain_vtable_original(
+        instance, g_original_set_color_space1_by_vtable, g_original_set_color_space1);
 }
 
 static set_hdr_metadata_fn original_set_hdr_metadata_for(void *instance)
 {
-    void **const key = current_original_vtable_key(instance);
-    if (key != nullptr)
-    {
-        std::lock_guard lock(g_swapchain_vtable_originals_mutex);
-        const auto it = g_original_set_hdr_metadata_by_vtable.find(key);
-        if (it != g_original_set_hdr_metadata_by_vtable.end())
-            return it->second;
-    }
-    return g_original_set_hdr_metadata;
+    return lookup_swapchain_vtable_original(
+        instance, g_original_set_hdr_metadata_by_vtable, g_original_set_hdr_metadata);
 }
 
 HRESULT STDMETHODCALLTYPE hooked_set_fullscreen_state(IDXGISwapChain *swapchain, BOOL fullscreen, IDXGIOutput *target)
 {
+    if (!is_hooked_game_swapchain(swapchain))
+    {
+        const set_fullscreen_state_fn original = original_set_fullscreen_state_for(swapchain);
+        return original != nullptr ? original(swapchain, fullscreen, target) : DXGI_ERROR_INVALID_CALL;
+    }
     if (!fullscreen && dlssg_dxgi_workaround_active())
     {
         static std::atomic_uint64_t skip_count = 0;
@@ -8508,6 +8618,11 @@ HRESULT STDMETHODCALLTYPE hooked_set_fullscreen_state(IDXGISwapChain *swapchain,
 
 HRESULT STDMETHODCALLTYPE hooked_get_fullscreen_state(IDXGISwapChain *swapchain, BOOL *fullscreen, IDXGIOutput **target)
 {
+    if (!is_hooked_game_swapchain(swapchain))
+    {
+        const get_fullscreen_state_fn original = original_get_fullscreen_state_for(swapchain);
+        return original != nullptr ? original(swapchain, fullscreen, target) : DXGI_ERROR_INVALID_CALL;
+    }
     // 兜底链同 hooked_set_fullscreen_state：按 vtable → 全局 → DXGI_ERROR_INVALID_CALL。
     const get_fullscreen_state_fn original = original_get_fullscreen_state_for(swapchain);
     return original != nullptr
@@ -8523,6 +8638,13 @@ HRESULT STDMETHODCALLTYPE hooked_resize_buffers(
     DXGI_FORMAT format,
     UINT flags)
 {
+    if (!is_hooked_game_swapchain(swapchain))
+    {
+        const resize_buffers_fn original = original_resize_buffers_for(swapchain);
+        return original != nullptr
+            ? original(swapchain, buffer_count, width, height, format, flags)
+            : DXGI_ERROR_INVALID_CALL;
+    }
     DXGI_FORMAT effective_format = format;
     if (g_config.native_ldr_swapchain_unorm && format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
     {
@@ -8573,26 +8695,7 @@ HRESULT STDMETHODCALLTYPE hooked_resize_buffers(
     //   稳定性退化为堆分配寿命）。本处只调整查找顺序，未处理这两个缺口。
     // 为什么 ② 仍然保留（不删）：它是 key 拿不到时唯一的按实例兜底 —— 见
     //   current_original_vtable_key 的返回 nullptr 分支（已克隆却查不到原表，不应出现）。
-    resize_buffers_fn original_resize = nullptr;
-    {
-        void **const key = current_original_vtable_key(swapchain);
-        if (key != nullptr)
-        {
-            std::lock_guard lock(g_swapchain_vtable_originals_mutex);
-            const auto it = g_original_resize_buffers_by_vtable.find(key);
-            if (it != g_original_resize_buffers_by_vtable.end())
-                original_resize = it->second;
-        }
-    }
-    if (original_resize == nullptr)
-    {
-        std::lock_guard lock(g_swapchain_resize_mutex);
-        const auto it = g_original_resize_buffers_by_instance.find(swapchain);
-        if (it != g_original_resize_buffers_by_instance.end())
-            original_resize = it->second;
-    }
-    if (original_resize == nullptr)
-        original_resize = g_original_resize_buffers;
+    const resize_buffers_fn original_resize = original_resize_buffers_for(swapchain);
 
     const HRESULT result = original_resize != nullptr
         ? original_resize(swapchain, buffer_count, width, height, effective_format, flags)
@@ -8648,6 +8751,11 @@ HRESULT STDMETHODCALLTYPE hooked_resize_buffers(
 
 HRESULT STDMETHODCALLTYPE hooked_resize_target(IDXGISwapChain *swapchain, const DXGI_MODE_DESC *target_parameters)
 {
+    if (!is_hooked_game_swapchain(swapchain))
+    {
+        const resize_target_fn original = original_resize_target_for(swapchain);
+        return original != nullptr ? original(swapchain, target_parameters) : DXGI_ERROR_INVALID_CALL;
+    }
     if (dlssg_dxgi_workaround_active())
     {
         static std::atomic_uint64_t skip_count = 0;
@@ -8786,6 +8894,11 @@ HRESULT STDMETHODCALLTYPE hooked_check_color_space_support(
     DXGI_COLOR_SPACE_TYPE color_space,
     UINT *support)
 {
+    if (!is_hooked_game_swapchain(swapchain))
+    {
+        const check_color_space_support_fn original = original_check_color_space_support_for(swapchain);
+        return original != nullptr ? original(swapchain, color_space, support) : DXGI_ERROR_INVALID_CALL;
+    }
     void *const caller = _ReturnAddress();
     // 兜底链（2026-11-21，Refs #19）：按 vtable → 全局 → DXGI_ERROR_INVALID_CALL。
     // ★ 本槽**不能**像 hooked_set_hdr_metadata 那样在 spoof 为真时短路跳过原函数：
@@ -8821,6 +8934,11 @@ HRESULT STDMETHODCALLTYPE hooked_set_color_space1(
     IDXGISwapChain3 *swapchain,
     DXGI_COLOR_SPACE_TYPE color_space)
 {
+    if (!is_hooked_game_swapchain(swapchain))
+    {
+        const set_color_space1_fn original = original_set_color_space1_for(swapchain);
+        return original != nullptr ? original(swapchain, color_space) : DXGI_ERROR_INVALID_CALL;
+    }
     void *const caller = _ReturnAddress();
     // 原实现在本调用点对 is_hdr10_color_space(color_space) **求值两次**
     //   （① spoof 判据、② ngx::set_swapchain_hdr 的实参）。该函数内部读
@@ -8865,6 +8983,11 @@ HRESULT STDMETHODCALLTYPE hooked_set_hdr_metadata(
     UINT size,
     void *metadata)
 {
+    if (!is_hooked_game_swapchain(swapchain))
+    {
+        const set_hdr_metadata_fn original = original_set_hdr_metadata_for(swapchain);
+        return original != nullptr ? original(swapchain, type, size, metadata) : DXGI_ERROR_INVALID_CALL;
+    }
     void *const caller = _ReturnAddress();
     const bool spoof = hdr_swapchain_spoof_active() && type == DXGI_HDR_METADATA_TYPE_HDR10;
     // 兜底链（2026-11-21，Refs #19）：按 vtable → 全局 → DXGI_ERROR_INVALID_CALL。
@@ -16940,6 +17063,13 @@ void install_swapchain_hooks(IDXGISwapChain *swapchain)
     if (swapchain == nullptr)
         return;
 
+    // 2026-12-07（M-11）：登记游戏交换链至无锁白名单，使 Detours 回调可区分游戏交换链与外源交换链。
+    if (!register_hooked_swapchain(swapchain))
+    {
+        LOG_WARN(blog::cat::hook, "swapchain_whitelist_full slot=swapchain swapchain=" +
+            hex64(reinterpret_cast<std::uintptr_t>(swapchain)));
+    }
+
     update_swapchain_backbuffer_resources(swapchain);
 
     const bool should_hook_present = swapchain_present_hook_needed();
@@ -16966,7 +17096,6 @@ void install_swapchain_hooks(IDXGISwapChain *swapchain)
         " swapchain=" + hex64(reinterpret_cast<std::uintptr_t>(swapchain)));
 
     void *hook_instance = swapchain;
-    std::size_t hook_method_count = k_swapchain_vtable_size;
     IDXGISwapChain4 *swapchain4 = nullptr;
     IDXGISwapChain3 *swapchain3 = nullptr;
     bool supports_hdr_metadata = false;
@@ -16974,21 +17103,6 @@ void install_swapchain_hooks(IDXGISwapChain *swapchain)
     {
         if (SUCCEEDED(swapchain->QueryInterface(__uuidof(IDXGISwapChain4), reinterpret_cast<void **>(&swapchain4))) && swapchain4 != nullptr)
         {
-            // 2026-11-19（D2，方案 A）：QI 不保证返回同一个对象 —— 包装型实现（wrapped/代理交换链）
-            // 会返回另一个对象。为什么必须在这里拦下：hooked_present 等回调拿到的是**调用方传入的**
-            // this（见 clone_and_patch_vtable 只改 hook_instance 的 vtable，而 present 钩子里的
-            // swapchain 形参是调用方那个对象），函数指针却取自另一个对象的 vtable ⇒
-            // 用 A 的 this 去跑 B 的函数体，B 若按自己的内部布局取字段，读到的是 A 的无关内存。
-            // 更常见、也更确定的后果：补丁落在「游戏根本不会经由它调 Present 的那个对象」上 ⇒
-            // 钩子静默不装，无日志、无报错，外部只看到功能没生效；
-            // 上面那种「用 A 的 this 跑 B 的函数体」反而要更特殊的折叠/共享形态才会发生。
-            // 既有的 try_emplace(hook_instance, ...) / try_emplace(swapchain, ...) 双登记只解决
-            // "查得到原始函数"，解决不了"装错对象"。
-            // 取舍：**有意降级** —— 宁可少钩一层（该交换链不装 color space / HDR 钩子），
-            // 也不装到一个我们无法证明布局一致的对象上。present / controls 钩子不受影响，照常安装
-            // （本分支之后的 clone_and_patch_vtable 用的是 hook_instance，它仍是 swapchain）。
-            // 只在安装期走一次，不在逐帧路径，故不加计数闸门。
-            // ⚠ 未验证：生产里的交换链 QI 目前恒返回同一对象（同一 IID 查询到自身），本分支无实机复现条件。
             if (static_cast<IDXGISwapChain *>(swapchain4) != swapchain)
             {
                 LOG_WARN(blog::cat::hook, "swapchain_hook_identity_mismatch"
@@ -16998,28 +17112,6 @@ void install_swapchain_hooks(IDXGISwapChain *swapchain)
                 swapchain4->Release();
                 swapchain4 = nullptr;
                 supports_hdr_metadata = false;
-                // hook_instance / hook_method_count 保持 swapchain 与 k_swapchain_vtable_size
-                // （本分支上方只赋过 hook_instance，从未改过 hook_method_count）。
-                // 41 只是**下限**，不是最终克隆长度：clone_and_patch_vtable 会以它为起点探测
-                // 原 vtable 的实际长度（见 cloned_vtable_capacity）。
-                // ⚠ 2026-11-20：此前这里写「即使判断失误，代价也只是多读少量邻接指针」是**错的** ——
-                // 真实代价是克隆体在槽 41+ 全是 0，DXGI 释放交换链时读 vptr[44] 直接 call 0（issue #19）。
-                //
-                // ⚠ 2026-11-20（未验证的推断，原论证已作废）：此前这里写「能走到本分支说明该对象
-                // 自己声明支持 IDXGISwapChain4 ⇒ 按 DXGI 契约它至少有 41 项，下限成立」。这个论证是错的 ——
-                // 本分支要处理的恰恰是 **QI 被转发/聚合** 的情形：外层对象可以把 QI 转给内层对象而
-                // 返回 S_OK，自己完全不必实现 IDXGISwapChain4。也就是说，触发本分支的条件正好
-                // 否证了拿来支撑 41 的前提。**若 QI 确实被转发，41 这个下限没有任何依据**。
-                // 现在只剩两道兜底：① cloned_vtable_capacity 逐槽校验下限并把越界部分的读取收窄；
-                // ② clone_and_patch_vtable 在补丁槽位超出探测长度时放弃安装（打 vtable_patch_out_of_range）。
-                // ⚠ 仍未验证：生产里的交换链 QI 目前恒返回同一对象，本分支没有实机复现条件，
-                // 「转发型交换链会真的走到这里、且其 vtable 短于 41 项」这条路径从未被执行过。
-                // 另一项此前未写明的后果（同为本分支的既有行为）：本分支不只是丢掉 color space 钩子 ——
-                // ngx::set_swapchain_format(desc.BufferDesc.Format) 也在下方 if (should_hook_color &&
-                // has_color_interface) 块内，本分支把 has_color_interface 变为假 ⇒ 该项同样不再被写入。
-                // ★ 2026-12-01（NgxHdr 两态化）：HDR 判定已改成两态，本项丢失只影响
-                //   is_hdr10_color_space() 的「G10 + FP16」判据（③ 仍由 set_swapchain_format 写入、
-                //   供它使用），不再影响 IsHDR 决策。是否可接受未实机评估：本分支无复现条件。
             }
             else
             {
@@ -17029,10 +17121,6 @@ void install_swapchain_hooks(IDXGISwapChain *swapchain)
         }
         else if (SUCCEEDED(swapchain->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void **>(&swapchain3))) && swapchain3 != nullptr)
         {
-            // 2026-11-19（D2，方案 A）：与 IDXGISwapChain4 分支同源的异身份判据，理由同上方注释 ——
-            // QI 可能返回另一个对象，而 clone_and_patch_vtable 只改 hook_instance 的 vtable，
-            // 回调里的 this 却仍是调用方的 swapchain ⇒ 用 A 的 this 跑 B 的函数体。
-            // 取舍同样是**有意降级**：该交换链不装 color space 钩子，present / controls 钩子照装。
             if (static_cast<IDXGISwapChain *>(swapchain3) != swapchain)
             {
                 LOG_WARN(blog::cat::hook, "swapchain_hook_identity_mismatch"
@@ -17041,43 +17129,10 @@ void install_swapchain_hooks(IDXGISwapChain *swapchain)
                     " iid=IDXGISwapChain3 action=fallback");
                 swapchain3->Release();
                 swapchain3 = nullptr;
-                // 弃用后 hook_instance 保持调用方传入的 swapchain。它的**静态类型**是 IDXGISwapChain
-                // （IDXGISwapChainVtbl 只有 18 项），但克隆长度不能按 18 取 —— 克隆的是该对象的
-                // **实际** vtable，静态类型不决定它的项数。
-                // 40 同样只是**下限**：clone_and_patch_vtable 会以此为起点探测原 vtable 的实际
-                // 长度。取 40 的依据是 QI 在 swapchain 自身上发起，能走到本分支就意味着
-                // IDXGISwapChain4 的 QI 已失败、IDXGISwapChain3 的 QI 成功 ⇒ 按 DXGI 契约该对象
-                // 至少实现到 IDXGISwapChain3（IDXGISwapChain3Vtbl = 40 项）。
-                // ⚠ 2026-11-20（未验证的推断）：上面这条依据与 IDXGISwapChain4 分支同源、也同样不成立 ——
-                // 若 QI 被转发/聚合，成功的 QI 返回的是**另一个对象**，外层对象不必自己实现
-                // IDXGISwapChain3 ⇒ 40 这个下限没有依据。现在同样靠 cloned_vtable_capacity 的
-                // 下限校验与 clone_and_patch_vtable 的补丁边界守卫兜底。生产里的交换链 QI 目前恒
-                // 返回同一对象，本分支无实机复现条件，故该路径未被执行验证。
-                // 本路径可达的 patches 最大槽位是 14（k_idx_resize_target，见 :116-121）——
-                // color / HDR 的 37/38/40 在本路径均不可达 —— 40 项足够覆盖，
-                // 故这次降级不影响 present / controls 钩子的安装，只放弃 color space / HDR 钩子。
-                // （2026-11-20 补充前提：上句成立的前提是探测出的长度 ≥ 15。clone_and_patch_vtable
-                //   现在会在补丁槽位超出探测长度时放弃整个克隆，那种情形下 present / controls 也一并
-                //   不装 —— 比越界写坏内存安全，但要能从 vtable_patch_out_of_range 这条 WARN 区分出来。）
-                // ⚠ 2026-11-20（补记此前未写明的后果）：丢掉的不止 color space 钩子 ——
-                // ngx::set_swapchain_format(desc.BufferDesc.Format) 也在下方 if (should_hook_color &&
-                // has_color_interface) 块内，本分支把 has_color_interface 变为假 ⇒ 该项同样不再写入。
-                // ★ 2026-12-01（NgxHdr 两态化）：HDR 判定已改成两态，本项丢失只影响
-                //   is_hdr10_color_space() 的「G10 + FP16」判据（③ 仍由 set_swapchain_format 写入、
-                //   供它使用），不再影响 IsHDR 决策。
-                hook_method_count = k_swapchain3_vtable_size;
             }
             else
             {
                 hook_instance = swapchain3;
-                // 退化到 IDXGISwapChain3：**公开接口**到 IDXGISwapChain3（40 项），实际 vtable 更长。
-                // ★ 2026-11-21（措辞修正）：此处原写「vtable 只有 40 项」—— 已过期。自 vtable 克隆
-                //   改按原表实测长度之后（实测交换链 242 槽），40 只是**公开接口项数**与克隆**下限**，
-                //   不是实际长度。下面这句传的 k_swapchain3_vtable_size 现在就是那个下限。
-                // 结论不变：槽 40 属于 IDXGISwapChain4 的 SetHDRMetaData，公开接口只到
-                // IDXGISwapChain3 的对象没有这一项 ⇒ supports_hdr_metadata 保持 false、
-                // HDR 钩子不装，这是预期行为，不是缺口。该判断本来就是**公开接口维度**的。
-                hook_method_count = k_swapchain3_vtable_size;
             }
         }
         else
@@ -17089,29 +17144,19 @@ void install_swapchain_hooks(IDXGISwapChain *swapchain)
         }
     }
 
-    // ★ 2026-11-21（present 的安装期缓存值也改取原表，故原表取值点提前到这里）：
-    //   原表指针原先在下方「按 vtable 登记」的长注释之后才取（原 :15522），而 present 登记块
-    //   在它**之前**。present 的键与值同样必须取自原表 —— 理由与其它七个槽完全相同（见下方
-    //   那段长注释的 ①②）—— 故把取值点提前到 present 块之前。
-    //   为什么这次移动**不改变任何其它逻辑**：original_vtable_of_instance 只做一次在
-    //   g_vtable_mutex 保护下的两表查询，返回前已释放该锁，不持有任何锁、不写任何状态；
-    //   下方各处对它的使用彼此无顺序依赖（都是「拿到指针后读某个槽位」），故提前只让
-    //   present 这一块也能看到它。
-    //   ⚠ 未验证：本顺序调整没有单独的实机验证用例；它只改变 present 的取值来源。
-    void **const original_vtable = original_vtable_of_instance(hook_instance);
+    if (hook_instance != swapchain && !register_hooked_swapchain(hook_instance))
+    {
+        LOG_WARN(blog::cat::hook, "swapchain_whitelist_full slot=hook_instance instance=" +
+            hex64(reinterpret_cast<std::uintptr_t>(hook_instance)));
+    }
+
+    // 2026-12-07（M-11，MAJOR-2）：统一改用 current_original_vtable_key(hook_instance) 直接读取 *object vtable，
+    // 与回调侧口径完全一致，绝不调用 original_vtable_of_instance（避免命中其他已销毁对象的陈旧记录）。
+    void **const original_vtable = current_original_vtable_key(hook_instance);
     if (original_vtable == nullptr)
     {
-        // 只可能是「已克隆却查不到原表」这一不应出现的状态（见 original_vtable_of_instance 的 ③）。
-        // 此时**键与原函数都无从确定**：仍照旧装补丁的话，回调的 ① 拿不到键、② 未登记
-        //   ⇒ 一路落到 ③ 全局 g_original_*，而那些全局**很可能已被前一个类写过** ⇒ 正好是
-        //   本提交要消除的「用 B 的 this 跑 A 的函数体」。即：照旧装补丁**不是**安全侧。
-        // 故本路径**不装任何钩子**（该交换链退回系统原函数），也不登记任何原函数 ——
-        //   宁可少钩一条链，也不登记一个可能是钩子自身的地址（错误码可见，自递归必崩）。
-        // 与下方 patches 为空时的早退同构：两条都要先释放 QI 到的引用再返回。
-        // 注：上方 swapchain_hook_decision install=1 是**决策**，本行才是**结果**；那条决策日志
-        //   的既有含义（「判据放行」而非「钩子装上了」）不变。
         LOG_WARN(blog::cat::hook, "swapchain_original_vtable_unavailable instance=" +
-            hex64(reinterpret_cast<std::uintptr_t>(hook_instance)) + " action=skip_clone_no_original_key");
+            hex64(reinterpret_cast<std::uintptr_t>(hook_instance)) + " action=skip_detour_no_original_key");
         if (swapchain4 != nullptr)
             swapchain4->Release();
         if (swapchain3 != nullptr)
@@ -17119,200 +17164,20 @@ void install_swapchain_hooks(IDXGISwapChain *swapchain)
         return;
     }
 
-    // present 登记：**键**仍是对象地址（按实例），**值**取自原表。
-    //   取当前 vptr 会把克隆体上的 &hooked_present 本身当成「原函数」缓存 ⇒ 之后一调用即
-    //   无限递归。本块此前读的正是裸 vptr，且不受原表判据保护（它在判据之前执行）。
-    if (should_hook_present)
-    {
-        const auto original_present = reinterpret_cast<present_fn>(original_vtable[k_idx_present]);
-        if (g_original_present == nullptr)
-            g_original_present = original_present;
-        std::lock_guard lock(g_swapchain_present_mutex);
-        g_original_present_by_instance.try_emplace(hook_instance, original_present);
-        g_original_present_by_instance.try_emplace(swapchain, original_present);
-    }
     const bool has_color_interface = swapchain4 != nullptr || swapchain3 != nullptr;
-
-    // 2026-11-21（跨类尾调缺陷，Refs #19）：原函数按**原 vtable 指针**登记到各槽自己的表里。
-    //
-    // 为什么必须新增这一层：下面那七个 `g_original_*` 全局变量以 `== nullptr` 作写入判据
-    //   ⇒ **只有第一个交换链会写入，之后永不更新**。实测一次真实会话里先后装到原生 dxgi
-    //   交换链与包装交换链（日志 dxgi_color_hooks_active 打出的两个对象地址不同）⇒ 第二个
-    //   对象一条都写不进 ⇒ 回调拿包装类的 this 去跑原生 dxgi 的函数体：原生实现开头
-    //   mov rcx,[rcx+8] 把 this+8 当第二个 vptr 用，包装对象该处为 0 ⇒ 随后 mov rax,[rcx]
-    //   读零页（issue #19 的崩溃指令序列）。按 vtable 登记后，每个**类**各有一条记录，互不覆盖。
-    //
-    // 键**与值**都必须取自 original_vtable_of_instance(hook_instance)，不能用**此刻**的 vptr
-    //   （即解引用实例得到的那张表）：若该实例此前已被克隆过，clone_and_patch_vtable 会直接
-    //   return true 且**不再改指针** ⇒ 此刻的 vptr 已是**克隆体**，槽位上躺的是 hooked_* 自己。
-    //   两个后果，都必须避免：
-    //     ① 拿克隆体当键 ⇒ 回调侧（见 current_original_vtable_key 及其上的 original_*_for
-    //        一组函数）用 original_vtable_of_instance 反查出来的是**原表**，键永远对不上；
-    //     ② 从克隆体读槽位当「原函数」⇒ 存进去的其实是**钩子本身**，一旦调用就无限递归
-    //        （这类自递归本仓库已踩过一次，见 original_vtable_of_instance 的注释）。
-    //   ⇒ 本段的键与值、以及本段之后各处，**一律取自 original_vtable**；该指针在上方
-    //     （present 登记块之前）取一次，为 nullptr 时**整条链不装钩子**直接返回 —— 键不确定时
-    //     宁可少钩一条链，也不能登记一个可能是钩子的地址（错误码可见，自递归必崩）。
-    //   ★ 2026-11-21（取值口径统一）：全局那七行此前仍读 vtable，与紧邻的「值不能取 vtable」
-    //     规则两套口径。首次安装时两者恰好相等，所以看不出来；但同一实例若已被克隆过再走一次，
-    //     那七行会把 hooked_* 缓存成「原函数」⇒ 自递归。现改为与按表登记同一取值来源，
-    //     且条件逐条对齐 patches 段：set/get_fullscreen_state 与 resize_target 用
-    //     general_controls、resize_buffers 用 controls||native_ldr_resize、color 三项用
-    //     color && has_color_interface（HDR 再叠加 supports_hdr_metadata）。
-    //   ⚠ 未验证：生产里尚未观察到同一实例被 install_swapchain_hooks 走两次的情形，
-    //   「克隆体」这条分支没有实机触发记录；但取值口径按上面两条来写，走不到也不会出错。
-    //   ★ 2026-11-21（日志口径修正）：本文件此前的写法是「original_vtable == nullptr 时
-    //     只跳过原函数登记、补丁照装」，并打一条 action=skip_all_original_registration。
-    //     那句 action 与事实不符 —— present 的登记不受原表判据约束，执行到那一行时
-    //     g_original_present 与 g_original_present_by_instance 早已写完，跳过的从来不是「全部」。
-    //     该分支现在不存在了：原表为 nullptr 在更上方就整条链不装钩子直接返回（present 也已
-    //     改走原表），故这里**没有**任何跳过分支，全局兜底写入是本路径必然执行的一步；
-    //     唯一会「跳过」的判据只剩各槽自己的 == nullptr（只记第一份，保持既有行为），
-    //     与上方按表登记是否新增条目无关，两者不再共用一个可能被误读的 action 字段。
+    const bool any_slot_requested =
+        should_hook_present || should_hook_swapchain_controls || (should_hook_color && has_color_interface);
+    if (!any_slot_requested)
     {
-        // 全局兜底：判据仍是 == nullptr（只记第一份，保持既有行为），但**取值改自原表**。
-        // 条件逐条与下方 patches 段对齐 —— 差一条就会留下「补丁装了、全局兜底却没值」的构型
-        //   （对齐 patches 段）。改动前 color 三项只看 has_color_interface、不看 should_hook_color；
-        //   而 resize_buffers 只看 should_hook_general_swapchain_controls —— 后者在
-        //   native_ldr_resize=1 && controls=0 时补丁装了、全局却没值，回调只能落到错误码。
-        // 注意 resize_buffers 这一行是**唯一的例外**：patches 段把它放在
-        //   controls || native_ldr_resize 里，故这里用 should_hook_swapchain_controls。
-        if (should_hook_general_swapchain_controls && g_original_set_fullscreen_state == nullptr)
-            g_original_set_fullscreen_state = reinterpret_cast<set_fullscreen_state_fn>(original_vtable[k_idx_set_fullscreen_state]);
-        if (should_hook_general_swapchain_controls && g_original_get_fullscreen_state == nullptr)
-            g_original_get_fullscreen_state = reinterpret_cast<get_fullscreen_state_fn>(original_vtable[k_idx_get_fullscreen_state]);
-        if (should_hook_swapchain_controls && g_original_resize_buffers == nullptr)
-            g_original_resize_buffers = reinterpret_cast<resize_buffers_fn>(original_vtable[k_idx_resize_buffers]);
-        if (should_hook_general_swapchain_controls && g_original_resize_target == nullptr)
-            g_original_resize_target = reinterpret_cast<resize_target_fn>(original_vtable[k_idx_resize_target]);
-        if (should_hook_color && has_color_interface && g_original_check_color_space_support == nullptr)
-            g_original_check_color_space_support = reinterpret_cast<check_color_space_support_fn>(original_vtable[k_idx_check_color_space_support]);
-        if (should_hook_color && has_color_interface && g_original_set_color_space1 == nullptr)
-            g_original_set_color_space1 = reinterpret_cast<set_color_space1_fn>(original_vtable[k_idx_set_color_space1]);
-        if (should_hook_color && has_color_interface && supports_hdr_metadata && g_original_set_hdr_metadata == nullptr)
-            g_original_set_hdr_metadata = reinterpret_cast<set_hdr_metadata_fn>(original_vtable[k_idx_set_hdr_metadata]);
+        if (swapchain4 != nullptr)
+            swapchain4->Release();
+        if (swapchain3 != nullptr)
+            swapchain3->Release();
+        return;
     }
 
-    // 按**对象**为键的表：登记条件与 patches 段的 resize_buffers 同构（should_hook_swapchain_controls）。
-    //   ★ 2026-11-21（Refs #19 的优先级反转）—— 这张表已**降到第二级**（按 vtable 查不到时才查它），
-    //     故不再具备「第一级 + 永不过期 + 默认必然登记」三条同时成立的危险。
-    //     交换链销毁后对象地址确实会被复用，但只有在该类的 vtable 表查不到、且新对象**恰好**
-    //     落到同一地址时才会被读到；两条同时成立的概率远低于「每条链都登记、每次都优先命中」。
-    //     登记条件保留放宽（与补丁同构）是有意的：两级都登记才能保证「vtable 表缺失」这种退化
-    //     情形下仍有按实例的兜底；而它已不是第一级，地址复用时无害。
-    //   ★ 值必须是**原函数**，故同样取自 original_vtable（取 vtable 会把克隆体上的钩子登记进来）。
-    //   original_vtable 在此已必非空（空值在上方整条链直接返回），故不再重复判空。
-    if (should_hook_swapchain_controls)
-    {
-        std::lock_guard lock(g_swapchain_resize_mutex);
-        g_original_resize_buffers_by_instance.try_emplace(hook_instance,
-            reinterpret_cast<resize_buffers_fn>(original_vtable[k_idx_resize_buffers]));
-    }
-
-    // 按 vtable 登记（七个槽各一张表）。try_emplace 而不是 operator[]/insert_or_assign：
-    //   同一类的第二个实例会命中已存在的键，值本来就是同一个函数体，无需覆盖；
-    //   不覆盖也让「第一次登记」的唯一性可保持（不会因后装对象把值换成别的）。
-    //   ★ 值一律取自 original_vtable（原表），**不能**取 vtable：理由见上方 ①②（克隆体上躺的是钩子）。
-    //   ★ 键就是 original_vtable 本身，故原表为 nullptr 时无从登记 —— 该情形已在更上方
-    //     整条链返回（不装钩子、也不登记），本块必定拿到非空的键。
-    {
-        // registered 只统计**本槽位真的新增了条目**的次数，用来让下面那条日志说实话：
-        //   三个闸门全为 0 时（present=1、controls=0、color=0，早退守卫不触发）本块会走到、
-        //   却一条都没登记；改动前照样打「controls=0 color=0 hdr=0」，读者会读成「登记成功」
-        //   （日志必须反映实际登记，不能只反映闸门）。
-        int registered = 0;
-        // 锁范围只覆盖这几次 try_emplace：LOG_DEBUG 会去取 g_queue_mutex / g_cat_mutex，
-        //   在持本锁期间写日志就把锁序变成「本锁 → 日志锁」（§二.4 不要在持锁期间做 I/O）。
-        //   故日志放在内层 {} 之外、它的**外层 {} 之内**；数量在内层块里已经定下，移出锁不影响准确性。
-        //   （日志已移到锁外，见下）。
-        {
-            std::lock_guard lock(g_swapchain_vtable_originals_mutex);
-            if (should_hook_general_swapchain_controls)
-            {
-                registered += g_original_set_fullscreen_state_by_vtable.try_emplace(original_vtable,
-                    reinterpret_cast<set_fullscreen_state_fn>(original_vtable[k_idx_set_fullscreen_state])).second ? 1 : 0;
-                registered += g_original_get_fullscreen_state_by_vtable.try_emplace(original_vtable,
-                    reinterpret_cast<get_fullscreen_state_fn>(original_vtable[k_idx_get_fullscreen_state])).second ? 1 : 0;
-                registered += g_original_resize_target_by_vtable.try_emplace(original_vtable,
-                    reinterpret_cast<resize_target_fn>(original_vtable[k_idx_resize_target])).second ? 1 : 0;
-            }
-            if (should_hook_swapchain_controls)
-            {
-                registered += g_original_resize_buffers_by_vtable.try_emplace(original_vtable,
-                    reinterpret_cast<resize_buffers_fn>(original_vtable[k_idx_resize_buffers])).second ? 1 : 0;
-            }
-            if (should_hook_color && has_color_interface)
-            {
-                registered += g_original_check_color_space_support_by_vtable.try_emplace(original_vtable,
-                    reinterpret_cast<check_color_space_support_fn>(original_vtable[k_idx_check_color_space_support])).second ? 1 : 0;
-                registered += g_original_set_color_space1_by_vtable.try_emplace(original_vtable,
-                    reinterpret_cast<set_color_space1_fn>(original_vtable[k_idx_set_color_space1])).second ? 1 : 0;
-                if (supports_hdr_metadata)
-                {
-                    registered += g_original_set_hdr_metadata_by_vtable.try_emplace(original_vtable,
-                        reinterpret_cast<set_hdr_metadata_fn>(original_vtable[k_idx_set_hdr_metadata])).second ? 1 : 0;
-                }
-            }
-        }
-
-        // 2026-11-21（跨类尾调缺陷，Refs #19）：登记结果必须可见，否则本机制**完全无法验证**。
-        // 口径：key = 原 vtable（按类归并，同类实例打同一行）；instance = 本次安装的对象；
-        //   registered = 本次**新增**的条目数（try_emplace 不覆盖，故同类的第二个实例为 0）。
-        // 判据：同一会话里出现**多个不同的 key** ⇒ 确实装到了不同类的对象上，按类登记生效了；
-        //   只有一直一个 key ⇒ 本次会话没遇到跨类情形，本机制未被走到（不代表它不生效）。
-        // 只在安装期打一次，不在逐帧路径；用 DEBUG 等级，发布默认不输出。
-        //
-        // ★ 这条日志的位置与前提（2026-11-21 措辞修正，纯注释、未验证）：它在 early-return 之后、
-        //   patches 之前的外层 {} 之内 —— 原表为 nullptr 的情形已在更上方 :15542 直接 return，故走到
-        //   这里 original_vtable **必然非空**，key 不可能印成 key=0x0（那条 WARN 与这条日志互斥）。
-        //   本处 registered > 0 才打，== 0 走下面 *_skip 分支，读者不会把「一条都没新增」读成
-        //   「登记了一条空键的记录」。
-        if (registered > 0)
-        {
-            LOG_DEBUG(blog::cat::hook, "swapchain_original_by_vtable key=" +
-                hex64(reinterpret_cast<std::uintptr_t>(original_vtable)) +
-                " instance=" + hex64(reinterpret_cast<std::uintptr_t>(hook_instance)) +
-                " registered=" + std::to_string(registered) +
-                " controls=" + std::to_string(should_hook_swapchain_controls ? 1 : 0) +
-                " color=" + std::to_string((should_hook_color && has_color_interface) ? 1 : 0) +
-                " hdr=" + std::to_string((should_hook_color && has_color_interface && supports_hdr_metadata) ? 1 : 0));
-        }
-        else
-        {
-            // registered == 0 有两种可能，**都不是失败**，故不用 WARN：
-            //   ① 该类此前已登记过（同类的第二个实例）⇒ 值已在表中，try_emplace 不覆盖；
-            //   ② 三个闸门全为 0 ⇒ 本次没有任何槽需要登记（早退守卫只拦「三者全 0 且 present 也为 0」，
-            //      故 present=1 时本块会走到这里）。
-            // 单列一条「本行未新增条目」，既不让 registered=0 被读成失败，也不让旧日志那种
-            //   「打出 controls=0 color=0 hdr=0 却像在报告成功」的歧义留在实现里。
-            LOG_DEBUG(blog::cat::hook, "swapchain_original_by_vtable_skip key=" +
-                hex64(reinterpret_cast<std::uintptr_t>(original_vtable)) +
-                " instance=" + hex64(reinterpret_cast<std::uintptr_t>(hook_instance)) +
-                std::string(" reason=") + ((should_hook_swapchain_controls || (should_hook_color && has_color_interface))
-                    ? "already_registered" : "no_slot_gated_on"));
-        }
-    }
-    std::vector<std::pair<std::size_t, void *>> patches;
-    if (should_hook_present)
-        patches.emplace_back(k_idx_present, reinterpret_cast<void *>(&hooked_present));
-    if (should_hook_general_swapchain_controls)
-    {
-        patches.emplace_back(k_idx_set_fullscreen_state, reinterpret_cast<void *>(&hooked_set_fullscreen_state));
-        patches.emplace_back(k_idx_get_fullscreen_state, reinterpret_cast<void *>(&hooked_get_fullscreen_state));
-        patches.emplace_back(k_idx_resize_buffers, reinterpret_cast<void *>(&hooked_resize_buffers));
-        patches.emplace_back(k_idx_resize_target, reinterpret_cast<void *>(&hooked_resize_target));
-    }
-    else if (should_hook_native_ldr_resize)
-    {
-        patches.emplace_back(k_idx_resize_buffers, reinterpret_cast<void *>(&hooked_resize_buffers));
-    }
     if (should_hook_color && has_color_interface)
     {
-        patches.emplace_back(k_idx_check_color_space_support, reinterpret_cast<void *>(&hooked_check_color_space_support));
-        patches.emplace_back(k_idx_set_color_space1, reinterpret_cast<void *>(&hooked_set_color_space1));
-        if (supports_hdr_metadata)
-            patches.emplace_back(k_idx_set_hdr_metadata, reinterpret_cast<void *>(&hooked_set_hdr_metadata));
-
         DXGI_SWAP_CHAIN_DESC desc {};
         if (SUCCEEDED(swapchain->GetDesc(&desc)))
         {
@@ -17322,45 +17187,254 @@ void install_swapchain_hooks(IDXGISwapChain *swapchain)
                 " size=" + std::to_string(desc.BufferDesc.Width) + "x" + std::to_string(desc.BufferDesc.Height) +
                 " swapchain4=" + std::to_string(supports_hdr_metadata ? 1 : 0));
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
-            // T-8 M4-b（路径 A）：把后缓冲格式主动交给 NGX 侧，供 is_hdr10_color_space() 使用。
-            // 为什么需要"主动"：DXGI **没有** GetColorSpace（IDXGISwapChain3 只有
-            //   CheckColorSpaceSupport / SetColorSpace1，已 grep Windows SDK
-            //   10.0.26100.0/shared/dxgi1_4.h:121/127 确认），读不回"当前" color space。
-            // ★ 它只是"能力级"信号（后缓冲是 16F 还是 8-bit），不是"状态级"。
-            //   2026-12-01（NgxHdr 两态化）：HDR 判定已删四级链，本项只服务 is_hdr10_color_space()
-            //   的「G10 + FP16」判据；③ 仍由本函数写入、供它使用。
-            // ★ 必须在 ENABLE_NGX 守卫内：OFF 构型没有 NgxBackend.cpp，否则 LNK2019。
             ngx::set_swapchain_format(desc.BufferDesc.Format);
 #endif
         }
     }
-    if (patches.empty())
+
+    struct SwapchainSlotSpec
     {
-        // 2026-11-19（D2 审核 MINOR-3）：patches 为空 = present / controls / color 三者都没有要装的钩子。
-        // 何时到达：should_hook_color 为真，但两种 QI 结局都使 has_color_interface 为假 ——
-        //   ① SW4 的 QI 成功、身份不符而被弃用（else if 结构决定此时 SW3 的 QI 根本没发起）；
-        //   ② SW4 的 QI 失败，SW3 的 QI 成功、身份不符而被弃用。
-        //   两种情形都只弃用了**一条**接口，不存在"两条都被弃用"。
-        //   再叠加 present 与 controls 也都不需要 —— 这是本次身份比对**新增**出来的组合。
-        //   改动前「两条 QI 都没拿到接口」那条路径已在 :15003-15004 提前 return，所以走不到这里。
-        // 已逐路径核对：present 或 controls 任一为真时 patches 必非空（present 加 1 项；
-        //   general_controls 加 4 项；native_ldr_resize 加 1 项），本守卫不会提前拦下任何既有路径。
-        // 为什么必须拦：克隆一份内容完全相同的 vtable 没有任何好处 —— 反而多出一块
-        //   常驻分配（长度由 cloned_vtable_capacity 探测得出，实测交换链为 242 项 ≈ 1936 B），
-        //   并把目标对象的 vptr 换成指向同样内容的克隆，
-        //   后续任何「克隆过 ⇒ 可以安全还原」的假设都会踩到空补丁。
-        // 释放写法与末尾的统一释放一致，保证任何一条提前返回的路径都不漏 Release。
+        bool enabled;
+        std::size_t vtable_index;
+        void *detour;
+    };
+    const std::array<SwapchainSlotSpec, 8> slot_specs
+    {{
+        { should_hook_present, k_idx_present, reinterpret_cast<void *>(&hooked_present) },
+        { should_hook_general_swapchain_controls, k_idx_set_fullscreen_state, reinterpret_cast<void *>(&hooked_set_fullscreen_state) },
+        { should_hook_general_swapchain_controls, k_idx_get_fullscreen_state, reinterpret_cast<void *>(&hooked_get_fullscreen_state) },
+        { should_hook_swapchain_controls, k_idx_resize_buffers, reinterpret_cast<void *>(&hooked_resize_buffers) },
+        { should_hook_general_swapchain_controls, k_idx_resize_target, reinterpret_cast<void *>(&hooked_resize_target) },
+        { should_hook_color && has_color_interface, k_idx_check_color_space_support, reinterpret_cast<void *>(&hooked_check_color_space_support) },
+        { should_hook_color && has_color_interface, k_idx_set_color_space1, reinterpret_cast<void *>(&hooked_set_color_space1) },
+        { should_hook_color && has_color_interface && supports_hdr_metadata, k_idx_set_hdr_metadata, reinterpret_cast<void *>(&hooked_set_hdr_metadata) },
+    }};
+
+    bool attach_failed = false;
+    LONG attach_error = NO_ERROR;
+    std::size_t pending_count = 0;
+    std::size_t total_entries = 0;
+    std::size_t conflict_count = 0;
+    int registered_vtables = 0;
+
+    {
+        std::lock_guard detour_lock(g_swapchain_detours_mutex);
+        // 2026-12-07（M-11）：使用栈上定长数组防止扩容导致 DetourAttach 悬垂指针；
+        // 收集时先查全局已挂表，再线性扫描 pending[0..pending_count-1] 做同批去重与异 detour 冲突检查（MINOR-1）。
+        SwapchainDetourEntry pending[8] {};
+        void *existing_trampolines[8] {};
+        int pending_indices[8] { -1, -1, -1, -1, -1, -1, -1, -1 };
+
+        for (std::size_t s = 0; s < slot_specs.size(); ++s)
+        {
+            if (!slot_specs[s].enabled)
+                continue;
+            void *const raw_target = original_vtable[slot_specs[s].vtable_index];
+            if (raw_target == nullptr)
+                continue;
+
+            const auto existing_it = g_swapchain_detour_trampolines.find(raw_target);
+            if (existing_it != g_swapchain_detour_trampolines.end())
+            {
+                existing_trampolines[s] = existing_it->second;
+                continue;
+            }
+
+            bool matched_pending = false;
+            for (std::size_t p = 0; p < pending_count; ++p)
+            {
+                if (pending[p].raw_target == raw_target)
+                {
+                    if (pending[p].detour == slot_specs[s].detour)
+                        pending_indices[s] = static_cast<int>(p);
+                    else
+                        ++conflict_count;
+                    matched_pending = true;
+                    break;
+                }
+            }
+            if (!matched_pending && pending_count < 8)
+            {
+                pending[pending_count] = SwapchainDetourEntry { raw_target, raw_target, slot_specs[s].detour };
+                pending_indices[s] = static_cast<int>(pending_count);
+                ++pending_count;
+            }
+        }
+
+        if (pending_count > 0)
+        {
+            LONG status = DetourTransactionBegin();
+            if (status == NO_ERROR)
+                status = DetourUpdateThread(GetCurrentThread());
+            for (std::size_t p = 0; status == NO_ERROR && p < pending_count; ++p)
+            {
+                status = DetourAttach(&pending[p].trampoline, pending[p].detour);
+            }
+            if (status == NO_ERROR)
+                status = DetourTransactionCommit();
+            else
+                DetourTransactionAbort();
+
+            if (status != NO_ERROR)
+            {
+                attach_failed = true;
+                attach_error = status;
+            }
+            else
+            {
+                for (std::size_t p = 0; p < pending_count; ++p)
+                {
+                    g_swapchain_detour_trampolines.try_emplace(pending[p].raw_target, pending[p].trampoline);
+                    g_swapchain_detour_entries.push_back(pending[p]);
+                }
+            }
+        }
+
+        if (!attach_failed)
+        {
+            auto resolve_trampoline = [&](std::size_t s) -> void *
+            {
+                if (existing_trampolines[s] != nullptr)
+                    return existing_trampolines[s];
+                if (pending_indices[s] >= 0)
+                    return pending[pending_indices[s]].trampoline;
+                return nullptr;
+            };
+
+            if (void *const present_trampoline = resolve_trampoline(0))
+            {
+                const auto fn = reinterpret_cast<present_fn>(present_trampoline);
+                std::lock_guard lock(g_swapchain_present_mutex);
+                if (g_original_present == nullptr)
+                    g_original_present = fn;
+                g_original_present_by_instance.try_emplace(hook_instance, fn);
+                g_original_present_by_instance.try_emplace(swapchain, fn);
+                g_original_present_by_vtable.try_emplace(original_vtable, fn);
+            }
+            if (void *const resize_trampoline = resolve_trampoline(3))
+            {
+                const auto fn = reinterpret_cast<resize_buffers_fn>(resize_trampoline);
+                std::lock_guard lock(g_swapchain_resize_mutex);
+                if (g_original_resize_buffers == nullptr)
+                    g_original_resize_buffers = fn;
+                g_original_resize_buffers_by_instance.try_emplace(hook_instance, fn);
+            }
+            {
+                std::lock_guard lock(g_swapchain_vtable_originals_mutex);
+                if (void *const fn_ptr = resolve_trampoline(1))
+                {
+                    const auto fn = reinterpret_cast<set_fullscreen_state_fn>(fn_ptr);
+                    if (g_original_set_fullscreen_state == nullptr)
+                        g_original_set_fullscreen_state = fn;
+                    registered_vtables += g_original_set_fullscreen_state_by_vtable.try_emplace(original_vtable, fn).second ? 1 : 0;
+                }
+                if (void *const fn_ptr = resolve_trampoline(2))
+                {
+                    const auto fn = reinterpret_cast<get_fullscreen_state_fn>(fn_ptr);
+                    if (g_original_get_fullscreen_state == nullptr)
+                        g_original_get_fullscreen_state = fn;
+                    registered_vtables += g_original_get_fullscreen_state_by_vtable.try_emplace(original_vtable, fn).second ? 1 : 0;
+                }
+                if (void *const fn_ptr = resolve_trampoline(3))
+                {
+                    const auto fn = reinterpret_cast<resize_buffers_fn>(fn_ptr);
+                    registered_vtables += g_original_resize_buffers_by_vtable.try_emplace(original_vtable, fn).second ? 1 : 0;
+                }
+                if (void *const fn_ptr = resolve_trampoline(4))
+                {
+                    const auto fn = reinterpret_cast<resize_target_fn>(fn_ptr);
+                    if (g_original_resize_target == nullptr)
+                        g_original_resize_target = fn;
+                    registered_vtables += g_original_resize_target_by_vtable.try_emplace(original_vtable, fn).second ? 1 : 0;
+                }
+                if (void *const fn_ptr = resolve_trampoline(5))
+                {
+                    const auto fn = reinterpret_cast<check_color_space_support_fn>(fn_ptr);
+                    if (g_original_check_color_space_support == nullptr)
+                        g_original_check_color_space_support = fn;
+                    registered_vtables += g_original_check_color_space_support_by_vtable.try_emplace(original_vtable, fn).second ? 1 : 0;
+                }
+                if (void *const fn_ptr = resolve_trampoline(6))
+                {
+                    const auto fn = reinterpret_cast<set_color_space1_fn>(fn_ptr);
+                    if (g_original_set_color_space1 == nullptr)
+                        g_original_set_color_space1 = fn;
+                    registered_vtables += g_original_set_color_space1_by_vtable.try_emplace(original_vtable, fn).second ? 1 : 0;
+                }
+                if (void *const fn_ptr = resolve_trampoline(7))
+                {
+                    const auto fn = reinterpret_cast<set_hdr_metadata_fn>(fn_ptr);
+                    if (g_original_set_hdr_metadata == nullptr)
+                        g_original_set_hdr_metadata = fn;
+                    registered_vtables += g_original_set_hdr_metadata_by_vtable.try_emplace(original_vtable, fn).second ? 1 : 0;
+                }
+            }
+            total_entries = g_swapchain_detour_entries.size();
+        }
+    }
+
+    if (attach_failed)
+    {
+        LOG_WARN(blog::cat::hook, "swapchain_hook_result method=detours swapchain=" +
+            hex64(reinterpret_cast<std::uintptr_t>(hook_instance)) +
+            " error=" + std::to_string(attach_error) +
+            " pending=" + std::to_string(pending_count) +
+            " action=attach_failed");
         if (swapchain4 != nullptr)
             swapchain4->Release();
         if (swapchain3 != nullptr)
             swapchain3->Release();
         return;
     }
-    clone_and_patch_vtable(hook_instance, hook_method_count, patches, "swapchain");
+
+    if (conflict_count > 0)
+    {
+        LOG_WARN(blog::cat::hook, "swapchain_detour_target_conflict swapchain=" +
+            hex64(reinterpret_cast<std::uintptr_t>(hook_instance)) +
+            " conflicts=" + std::to_string(conflict_count));
+    }
+
+    LOG_INFO(blog::cat::hook, "swapchain_hook_result method=detours swapchain=" +
+        hex64(reinterpret_cast<std::uintptr_t>(hook_instance)) +
+        " key=" + hex64(reinterpret_cast<std::uintptr_t>(original_vtable)) +
+        " attached=" + std::to_string(pending_count) +
+        " total=" + std::to_string(total_entries) +
+        " registered_vtables=" + std::to_string(registered_vtables) +
+        " action=installed");
+
     if (swapchain4 != nullptr)
         swapchain4->Release();
     if (swapchain3 != nullptr)
         swapchain3->Release();
+}
+
+void uninstall_swapchain_detour_hooks()
+{
+    // 2026-12-07（M-11）：DLL_PROCESS_DETACH（reserved == nullptr）期间执行，遵循 loader-lock 安全规范只用 try_to_lock。
+    std::unique_lock lock(g_swapchain_detours_mutex, std::try_to_lock);
+    if (!lock.owns_lock() || g_swapchain_detour_entries.empty())
+        return;
+
+    LONG status = DetourTransactionBegin();
+    if (status == NO_ERROR)
+        status = DetourUpdateThread(GetCurrentThread());
+    for (auto &entry : g_swapchain_detour_entries)
+    {
+        if (status != NO_ERROR)
+            break;
+        if (entry.trampoline != nullptr && entry.detour != nullptr)
+            status = DetourDetach(&entry.trampoline, entry.detour);
+    }
+    if (status == NO_ERROR)
+        status = DetourTransactionCommit();
+    else
+        DetourTransactionAbort();
+
+    if (status == NO_ERROR)
+    {
+        g_swapchain_detour_entries.clear();
+        g_swapchain_detour_trampolines.clear();
+    }
 }
 
 void set_output_size(UINT width, UINT height, const char *source)
@@ -18711,6 +18785,10 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
             ngx::detach_on_process_exit();
 #endif
+        }
+        else
+        {
+            uninstall_swapchain_detour_hooks();
         }
         il2cpp_callsite::shutdown();
         // 【正式功能】透明队列抖动修复的还原。不取任何锁（只做原子交换 +
