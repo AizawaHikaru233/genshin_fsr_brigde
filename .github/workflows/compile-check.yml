@@ -281,3 +281,10 @@ jobs:
             if (-not $uni.Contains($needle)) { throw "NGX config string '$needle' missing from $dll" }
           }
           Write-Host 'NGX config strings present in binary'
+
+      - name: Upload Dx11FsrBridge.dll artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Dx11FsrBridge-NGX-ON
+          path: build-on/Dx11FsrBridge.dll
+          if-no-files-found: error

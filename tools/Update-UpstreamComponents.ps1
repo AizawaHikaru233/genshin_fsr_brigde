@@ -44,9 +44,17 @@ $shaderSpec = @{
     SweetFx  = @{ Commit = '16d1a42247cb5baaf660120ee35c9a33bb94649c'; Url = 'https://github.com/CeeJayDK/SweetFX/archive/16d1a42247cb5baaf660120ee35c9a33bb94649c.zip'; Sha256 = '7901037254B06B85E564F5B8774F2F59BF2503143CE1562F9AC704A3F3D74EC6' }
 }
 
+function Get-GitHubHeaders {
+    $headers = @{ 'User-Agent' = $userAgent }
+    if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_TOKEN)) {
+        $headers['Authorization'] = "Bearer $($env:GITHUB_TOKEN)"
+    }
+    return $headers
+}
+
 function Get-GitHubReleaseAsset {
     param([string]$Repository, [scriptblock]$AssetFilter, [string]$Tag)
-    $headers = @{ 'User-Agent' = $userAgent }
+    $headers = Get-GitHubHeaders
     $releaseApi = if ([string]::IsNullOrWhiteSpace($Tag)) {
         "https://api.github.com/repos/$Repository/releases/latest"
     }
@@ -313,7 +321,7 @@ function Update-ReShade {
 function Update-FfxSdk {
     # FFX 运行时只认 AMD 官方渠道：FidelityFX-SDK 的 release tag（signedbin 是 AMD 签名版）。
     Write-Host '--- FFX SDK (AMD 官方 release) ---' -ForegroundColor Cyan
-    $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases/latest' -Headers @{ 'User-Agent' = $userAgent } -TimeoutSec 60
+    $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases/latest' -Headers (Get-GitHubHeaders) -TimeoutSec 60
     $tag = [string]$release.tag_name
     if ([string]::IsNullOrWhiteSpace($tag)) { throw '无法解析 FidelityFX-SDK 最新 tag。' }
     $rawRoot = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/$tag"
@@ -398,12 +406,21 @@ $versionsJson = ($versions | ConvertTo-Json -Depth 6) + [Environment]::NewLine
 
 # 自检：清单里写的哈希必须与**刚落盘的文件**一致。
 # GUI 的下载校验、打包脚本的"清单 ↔ 包内实物"断言都以这份清单为准 ⇒ 这里不一致就立刻失败。
-$selfChecks = @(
-    @{ Path = (Join-Path $dlssRuntime 'nvngx_dlss.dll'); Expected = [string]$versions.dlss.DllSha256; Label = 'nvngx_dlss.dll' },
-    @{ Path = (Join-Path $reshadeRuntime 'ReShade64.dll'); Expected = [string]$versions.reshade.DllSha256; Label = 'ReShade64.dll' },
-    @{ Path = (Join-Path $fpsRuntime 'unlockfps_nc.exe'); Expected = [string]$versions.fpsunlock.Sha256; Label = 'unlockfps_nc.exe' },
-    @{ Path = (Join-Path $ffxRuntime 'amd_fidelityfx_upscaler_dx12.dll'); Expected = [string]$versions.ffx.DllSha256; Label = 'amd_fidelityfx_upscaler_dx12.dll (FFX)' }
-)
+# 仅自检本次请求的组件：GitHub 发布包不需要 DLSS/ReShade 本地副本，
+# 只跑 OptiScaler / FpsUnlocker / FfxSdk 时不应因为缺少被忽略的 dlss/ReShade 文件而失败。
+$selfChecks = @()
+if ($Component -in @('All', 'Dlss')) {
+    $selfChecks += @{ Path = (Join-Path $dlssRuntime 'nvngx_dlss.dll'); Expected = [string]$versions.dlss.DllSha256; Label = 'nvngx_dlss.dll' }
+}
+if ($Component -in @('All', 'ReShade')) {
+    $selfChecks += @{ Path = (Join-Path $reshadeRuntime 'ReShade64.dll'); Expected = [string]$versions.reshade.DllSha256; Label = 'ReShade64.dll' }
+}
+if ($Component -in @('All', 'FpsUnlocker')) {
+    $selfChecks += @{ Path = (Join-Path $fpsRuntime 'unlockfps_nc.exe'); Expected = [string]$versions.fpsunlock.Sha256; Label = 'unlockfps_nc.exe' }
+}
+if ($Component -in @('All', 'FfxSdk')) {
+    $selfChecks += @{ Path = (Join-Path $ffxRuntime 'amd_fidelityfx_upscaler_dx12.dll'); Expected = [string]$versions.ffx.DllSha256; Label = 'amd_fidelityfx_upscaler_dx12.dll (FFX)' }
+}
 foreach ($item in $selfChecks) {
     if ([string]::IsNullOrWhiteSpace($item.Expected)) { throw "清单自检失败：$($item.Label) 没有 SHA-256" }
     if (-not (Test-Path -LiteralPath $item.Path -PathType Leaf)) { throw "清单自检失败：找不到 $($item.Path)" }

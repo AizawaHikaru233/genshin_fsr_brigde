@@ -78,6 +78,63 @@ jobs:
 
       # 不再使用 ilammy/msvc-dev-cmd：Build-OnlineInstaller.ps1 自身会通过 vswhere
       # 定位 VS 并导入 vcvars64.bat（脚本第 58-76 行），双重初始化是冗余。
+      - name: Build GUI installer (Tauri)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Build-OnlineInstaller.ps1 默认启用 GUI 安装器模式（需要 Installer\app\GenshinFSRBridgeInstaller.exe），
+          # 该 exe 被 .gitignore 忽略，不在仓库内，全新 checkout 必须先构建。
+          ./Installer/app/build-app.ps1
+          $exe = 'Installer\app\GenshinFSRBridgeInstaller.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "GUI installer exe missing: $exe" }
+          Write-Host "GUI installer ready: $exe"
+
+      - name: Fetch DirectStorage runtime (dstorage.dll / dstoragecore.dll)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # DirectStorage 运行时 DLL 不入库（TextureLoader/third_party/dstorage/bin/x64 被 **/x64/ 忽略），
+          # 打包时需要；从 NuGet 官方包取与入库头文件同版本线（1.3.0 / SDK_VERSION 300）。
+          $pkg = Join-Path $env:RUNNER_TEMP 'Microsoft.Direct3D.DirectStorage.1.3.0.nupkg'
+          $extract = Join-Path $env:RUNNER_TEMP 'dstorage-nupkg'
+          Remove-Item -LiteralPath $extract -Recurse -Force -ErrorAction SilentlyContinue
+          Invoke-WebRequest -Uri 'https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.directstorage/1.3.0/microsoft.direct3d.directstorage.1.3.0.nupkg' -OutFile $pkg -UseBasicParsing
+          Expand-Archive -LiteralPath $pkg -DestinationPath $extract -Force
+          $dst = 'TextureLoader\third_party\dstorage\bin\x64'
+          New-Item -ItemType Directory -Path $dst -Force | Out-Null
+          foreach ($name in @('dstorage.dll', 'dstoragecore.dll')) {
+            $src = Join-Path $extract "native\bin\x64\$name"
+            if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { throw "DirectStorage runtime missing in NuGet package: $name" }
+            Copy-Item -LiteralPath $src -Destination (Join-Path $dst $name) -Force
+          }
+          foreach ($name in @('dstorage.dll', 'dstoragecore.dll')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $dst $name) -PathType Leaf)) { throw "DirectStorage runtime missing under $dst: $name" }
+          }
+          Write-Host "DirectStorage runtime ready under $dst"
+
+      - name: Fetch upstream runtime components (GitHub package subset)
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # GitHub 发布包不内置 DLSS 与 ReShade64.dll，只需 OptiScaler / FpsUnlocker / FFX 运行时。
+          ./tools/Update-UpstreamComponents.ps1 -Component OptiScaler
+          ./tools/Update-UpstreamComponents.ps1 -Component FpsUnlocker
+          ./tools/Update-UpstreamComponents.ps1 -Component FfxSdk
+
+          # assets/FpsUnlockPackage/Feedback.txt 因 **/Feedback.txt 被忽略未入库，打包脚本需要它。
+          $feedback = 'assets\FpsUnlockPackage\Feedback.txt'
+          if (-not (Test-Path -LiteralPath $feedback -PathType Leaf)) {
+            New-Item -ItemType Directory -Path 'assets\FpsUnlockPackage' -Force | Out-Null
+            @(
+              '项目仓库：https://github.com/AizawaHikaru233/genshin_fsr_brigde',
+              '',
+              '遇到问题时请先复现并保留 payload/Bridge/Dx11FsrBridge.log、payload/OptiScaler/OptiScaler.log 与 payload/OptiScaler/OptiScaler.ini，再到 GitHub Issues 提交反馈。'
+            ) | Set-Content -LiteralPath $feedback -Encoding UTF8
+          }
+          if (-not (Test-Path -LiteralPath $feedback -PathType Leaf)) { throw "missing $feedback" }
+
       - name: Build GitHub release package
         shell: pwsh
         run: ./Build-OnlineInstaller.ps1 -Configuration Release -GithubOnly
