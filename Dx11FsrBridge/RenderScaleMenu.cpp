@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "detours.h"
+#include "Il2CppCallSiteHook.h"
 #include "RenderScaleMenu.h"
 #include "PerfProbe.h"
 
@@ -44,30 +45,6 @@ constexpr std::array<float, 9> k_native_scales {
     0.6f, 0.8f, 0.9f, 1.0f, 1.1f, 1.2f, 1.3f, 1.4f, 1.5f
 };
 
-// These signatures are unique among the executable sections of the current 7.0 game binary.
-constexpr std::array<std::uint8_t, 24> k_build_cmd_buffers_signature {
-    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57,
-    0x55, 0x53, 0x48, 0x81, 0xEC, 0xD8, 0x01, 0x00, 0x00, 0x48,
-    0x89, 0xCE, 0x0F, 0x57
-};
-
-// PostProcessLayer::UpdateInnerTarget. This is the point that consumes both
-// m_InnerResolutionScale (+0x88) and its DRS ratio to create the inner RT.
-// It runs before BuildCmdBuffers, including the train-door camera path.
-constexpr std::array<std::uint8_t, 48> k_update_inner_target_signature {
-    0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xC8, 0x00, 0x00, 0x00, 0x44,
-    0x0F, 0x29, 0x84, 0x24, 0xB0, 0x00, 0x00, 0x00, 0x0F, 0x29, 0xBC, 0x24,
-    0xA0, 0x00, 0x00, 0x00, 0x0F, 0x29, 0xB4, 0x24, 0x90, 0x00, 0x00, 0x00,
-    0x48, 0x89, 0xCE, 0x80, 0xB9, 0x68, 0x01, 0x00, 0x00, 0x00, 0x74, 0x17
-};
-
-constexpr std::array<std::uint8_t, 32> k_get_text_signature {
-    0x48, 0x8B, 0x81, 0xE0, 0x00, 0x00, 0x00, 0xC3,
-    0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89,
-    0xCE, 0x48, 0x85, 0xD2, 0x0F, 0x84, 0xC2, 0x00
-};
-
 struct Il2CppStringSnapshot
 {
     std::int32_t length = 0;
@@ -76,6 +53,8 @@ struct Il2CppStringSnapshot
 
 HMODULE g_bridge_module = nullptr;
 render_scale_menu_log_fn g_log_callback = nullptr;
+std::atomic<render_scale_menu_rva_provider_fn> g_fsr2_render_rva_provider { nullptr };
+std::atomic_bool g_shutdown_requested { false };
 build_cmd_buffers_fn g_original_build_cmd_buffers = nullptr;
 update_inner_target_fn g_original_update_inner_target = nullptr;
 get_text_fn g_original_get_text = nullptr;
@@ -84,7 +63,8 @@ std::mutex g_replacement_mutex;
 std::unordered_map<std::uintptr_t, std::size_t> g_last_label_by_object;
 std::mutex g_selection_mutex;
 std::atomic_int32_t g_selected_index { -1 };
-constexpr std::size_t k_render_scale_member_offset = 0x88;
+// 2026-12-16（跨版本语义适配）：由语义扫描或 version 2 缓存动态填充，提交事务前 release 写入。
+std::atomic<std::size_t> g_render_scale_member_offset { 0 };
 std::atomic_int32_t g_last_written_index { -1 };
 std::atomic_bool g_started { false };
 std::atomic_uint64_t g_build_call_count { 0 };
@@ -128,8 +108,61 @@ struct WritableCacheKeyHash
 };
 std::unordered_map<WritableCacheKey, bool, WritableCacheKeyHash> g_writable_cache;
 
-bool is_executable_address(const void *address);
+bool is_executable_address(const void *address, std::size_t length = 1);
 bool read_float_value(const void *address, float &value);
+
+// 无 C++ 栈展开对象的 SEH 读取/解码 helper
+bool safe_copy_bytes(const void *src, void *dst, std::size_t len)
+{
+    if (src == nullptr || dst == nullptr || len == 0)
+        return false;
+    __try
+    {
+        std::memcpy(dst, src, len);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+std::size_t safe_decode_prologue_len(const std::uint8_t *code, std::size_t avail,
+                                     std::size_t min_len, std::size_t max_len)
+{
+    if (code == nullptr)
+        return 0;
+    __try
+    {
+        return il2cpp_callsite::decode_safe_prologue_len(code, avail, min_len, max_len);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return 0;
+    }
+}
+
+bool safe_scan_rvas_chunk(const std::uint64_t *ptrs, std::size_t count,
+                          std::uint64_t il2_lo_va, std::uint64_t il2_hi_va,
+                          std::uint64_t base,
+                          std::uint32_t *out_rvas, std::size_t out_cap, std::size_t &out_count)
+{
+    out_count = 0;
+    __try
+    {
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            const std::uint64_t v = ptrs[i];
+            if (v >= il2_lo_va && v < il2_hi_va && out_count < out_cap)
+                out_rvas[out_count++] = static_cast<std::uint32_t>(v - base);
+        }
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
 
 struct ScaleFieldInstruction
 {
@@ -171,58 +204,93 @@ bool get_module_fingerprint(HMODULE module, ModuleFingerprint &fingerprint)
 }
 
 bool read_feature_cache(HMODULE module, const ModuleFingerprint &fingerprint,
-    const std::array<std::uint8_t, 24> &build_signature,
-    const std::array<std::uint8_t, 32> &get_text_signature,
-    void *&build_target, void *&get_text_target)
+                        SemanticMenuTargets &out)
 {
+    out = SemanticMenuTargets {};
     std::ifstream input(module_directory(g_bridge_module) / L"Dx11FsrBridge.features.cache");
     if (!input)
         return false;
 
     std::string key;
+    std::uint64_t version = 0;
     std::uint64_t timestamp = 0;
     std::uint64_t image_size = 0;
     std::uint64_t checksum = 0;
     std::uint64_t build_rva = 0;
+    std::uint64_t update_rva = 0;
     std::uint64_t get_text_rva = 0;
+    std::uint64_t scale_offset = 0;
     while (input >> key)
     {
-        if (key == "timestamp") input >> timestamp;
+        if (key == "version") input >> version;
+        else if (key == "timestamp") input >> timestamp;
         else if (key == "image_size") input >> image_size;
         else if (key == "checksum") input >> checksum;
         else if (key == "build_rva") input >> build_rva;
+        else if (key == "update_rva") input >> update_rva;
         else if (key == "get_text_rva") input >> get_text_rva;
+        else if (key == "scale_offset") input >> scale_offset;
         else { std::string ignored; input >> ignored; }
     }
-    if (timestamp != fingerprint.timestamp || image_size != fingerprint.image_size ||
-        checksum != fingerprint.checksum || build_rva == 0 || get_text_rva == 0)
+    if (version != 2 ||
+        timestamp != fingerprint.timestamp || image_size != fingerprint.image_size ||
+        checksum != fingerprint.checksum ||
+        build_rva == 0 || build_rva >= fingerprint.image_size ||
+        get_text_rva == 0 || get_text_rva >= fingerprint.image_size ||
+        (update_rva != 0 && update_rva >= fingerprint.image_size) ||
+        scale_offset < 0x20 || scale_offset > 0x400 || (scale_offset % 4) != 0)
         return false;
 
     const auto base = reinterpret_cast<std::uintptr_t>(module);
-    auto *cached_build = reinterpret_cast<std::uint8_t *>(base + build_rva);
-    auto *cached_get_text = reinterpret_cast<std::uint8_t *>(base + get_text_rva);
-    if (!is_executable_address(cached_build) || !is_executable_address(cached_get_text) ||
-        std::memcmp(cached_build, build_signature.data(), build_signature.size()) != 0 ||
-        std::memcmp(cached_get_text, get_text_signature.data(), get_text_signature.size()) != 0)
+    const auto *cached_build = reinterpret_cast<const std::uint8_t *>(base + build_rva);
+    const auto *cached_update = reinterpret_cast<const std::uint8_t *>(base + update_rva);
+    const auto *cached_get_text = reinterpret_cast<const std::uint8_t *>(base + get_text_rva);
+
+    if (!is_executable_address(cached_build, 24) ||
+        safe_decode_prologue_len(cached_build, 64, 12, 24) < 12)
         return false;
-    build_target = cached_build;
-    get_text_target = cached_get_text;
+    if (update_rva != 0 &&
+        (!is_executable_address(cached_update, 24) ||
+         safe_decode_prologue_len(cached_update, 64, 12, 24) < 12))
+        return false;
+    if (!is_executable_address(cached_get_text, 16))
+        return false;
+
+    // 轻量局部语义复检：Text::get_text 首指令必须为 `mov rax, [rcx+off32]; ret` (48 8B 81 <off32> C3)
+    std::uint8_t gt_head[8] {};
+    if (!safe_copy_bytes(cached_get_text, gt_head, sizeof(gt_head)))
+        return false;
+    if (gt_head[0] != 0x48 || gt_head[1] != 0x8B || gt_head[2] != 0x81 || gt_head[7] != 0xC3)
+        return false;
+    std::uint32_t text_off = 0;
+    std::memcpy(&text_off, gt_head + 3, 4);
+    if (text_off < 0x20 || text_off > 0x400 || (text_off % 4) != 0)
+        return false;
+
+    out.build_rva = static_cast<std::uint32_t>(build_rva);
+    out.update_rva = static_cast<std::uint32_t>(update_rva);
+    out.get_text_rva = static_cast<std::uint32_t>(get_text_rva);
+    out.scale_offset = static_cast<std::size_t>(scale_offset);
     return true;
 }
 
-void write_feature_cache(HMODULE module, const ModuleFingerprint &fingerprint,
-    const void *build_target, const void *get_text_target)
+void write_feature_cache(const ModuleFingerprint &fingerprint, const SemanticMenuTargets &targets)
 {
-    const auto base = reinterpret_cast<std::uintptr_t>(module);
+    // 2026-12-16（缓存完整性）：仅在全部目标与偏移均成功定位时写盘，避免写入残缺缓存。
+    if (targets.build_rva == 0 || targets.update_rva == 0 ||
+        targets.get_text_rva == 0 || targets.scale_offset == 0)
+        return;
     std::ofstream output(module_directory(g_bridge_module) / L"Dx11FsrBridge.features.cache", std::ios::trunc);
     if (!output)
         return;
-    output << "version 1\n"
+    output << "version 2\n"
         << "timestamp " << fingerprint.timestamp << "\n"
         << "image_size " << fingerprint.image_size << "\n"
         << "checksum " << fingerprint.checksum << "\n"
-        << "build_rva " << (reinterpret_cast<std::uintptr_t>(build_target) - base) << "\n"
-        << "get_text_rva " << (reinterpret_cast<std::uintptr_t>(get_text_target) - base) << "\n";
+        << "build_rva " << targets.build_rva << "\n"
+        << "update_rva " << targets.update_rva << "\n"
+        << "get_text_rva " << targets.get_text_rva << "\n"
+        << "scale_offset " << targets.scale_offset << "\n";
 }
 
 void log_line(const std::string &message)
@@ -280,70 +348,32 @@ void load_selection_cache()
         " scale=" + std::to_string(k_render_scales[static_cast<std::size_t>(index)]));
 }
 
-bool is_executable_address(const void *address)
+bool is_executable_address(const void *address, std::size_t length)
 {
-    MEMORY_BASIC_INFORMATION memory {};
-    return VirtualQuery(address, &memory, sizeof(memory)) == sizeof(memory) &&
-        memory.State == MEM_COMMIT &&
-        (memory.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
-}
-
-template <std::size_t Length>
-void *find_unique_executable_signature(HMODULE module, const std::array<std::uint8_t, Length> &signature,
-    std::uint32_t *match_count = nullptr)
-{
-    if (match_count != nullptr)
-        *match_count = 0;
-    if (module == nullptr)
-        return nullptr;
-
-    const auto *base = reinterpret_cast<const std::uint8_t *>(module);
-    const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
-        return nullptr;
-    const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
-        return nullptr;
-
-    // Some game code is brought online after the bridge has been loaded. Scan
-    // committed executable pages instead of assuming every PE section is fully
-    // readable at that instant.
-    const auto module_begin = reinterpret_cast<std::uintptr_t>(base);
-    const auto module_end = module_begin + nt->OptionalHeader.SizeOfImage;
-    void *result = nullptr;
-    auto address = module_begin;
-    while (address < module_end)
+    if (address == nullptr || length == 0)
+        return false;
+    std::uintptr_t cur = reinterpret_cast<std::uintptr_t>(address);
+    const std::uintptr_t end = cur + length;
+    if (end < cur)
+        return false;
+    while (cur < end)
     {
         MEMORY_BASIC_INFORMATION memory {};
-        if (VirtualQuery(reinterpret_cast<const void *>(address), &memory, sizeof(memory)) != sizeof(memory) ||
+        if (VirtualQuery(reinterpret_cast<const void *>(cur), &memory, sizeof(memory)) != sizeof(memory) ||
             memory.RegionSize == 0)
-            break;
-
-        const auto region_begin = std::max(address, reinterpret_cast<std::uintptr_t>(memory.BaseAddress));
-        const auto region_end = std::min(module_end,
-            reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
-        address = region_end;
-
-        const auto executable = (memory.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
-            PAGE_EXECUTE_WRITECOPY)) != 0;
-        if (memory.State != MEM_COMMIT || !executable || memory.Protect == PAGE_NOACCESS ||
-            region_end <= region_begin || region_end - region_begin < Length)
-            continue;
-
-        const auto *begin = reinterpret_cast<const std::uint8_t *>(region_begin);
-        const auto size = static_cast<std::size_t>(region_end - region_begin);
-        for (std::size_t offset = 0; offset <= size - Length; ++offset)
-        {
-            if (std::memcmp(begin + offset, signature.data(), Length) != 0)
-                continue;
-            if (match_count != nullptr)
-                ++*match_count;
-            if (result != nullptr)
-                return nullptr;
-            result = const_cast<std::uint8_t *>(begin + offset);
-        }
+            return false;
+        if (memory.State != MEM_COMMIT || (memory.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0)
+            return false;
+        if ((memory.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ |
+             PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0)
+            return false;
+        const std::uintptr_t region_end =
+            reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
+        if (region_end <= cur)
+            return false;
+        cur = region_end;
     }
-    return result;
+    return true;
 }
 
 bool snapshot_il2cpp_string(void *object, Il2CppStringSnapshot &snapshot)
@@ -444,10 +474,11 @@ void record_selection(void *instance, std::int32_t index)
 
 bool seed_selection_from_native_scale(void *instance)
 {
-    if (instance == nullptr)
+    const std::size_t scale_offset = g_render_scale_member_offset.load(std::memory_order_acquire);
+    if (instance == nullptr || scale_offset == 0)
         return false;
 
-    const auto field = reinterpret_cast<std::uintptr_t>(instance) + k_render_scale_member_offset;
+    const auto field = reinterpret_cast<std::uintptr_t>(instance) + scale_offset;
     float native_scale = 0.0f;
     if (!read_float_value(reinterpret_cast<const void *>(field), native_scale))
         return false;
@@ -557,7 +588,8 @@ std::string snapshot_scale_members(std::uintptr_t object)
         float value = 0.0f;
         if (!read_float_value(reinterpret_cast<const void *>(object + offset), value) || !is_scale_candidate(value))
             continue;
-        const bool watched_offset = offset == 0x88 || offset == 0x8C ||
+        const std::size_t scale_offset = g_render_scale_member_offset.load(std::memory_order_relaxed);
+        const bool watched_offset = (scale_offset != 0 && (offset == scale_offset || offset == scale_offset + 4)) ||
             offset == 0x168 || offset == 0x16C || offset == 0x170;
         if (!watched_offset && std::fabs(value - 1.0f) <= 0.0001f)
             continue;
@@ -724,14 +756,18 @@ void * __fastcall hooked_get_text(void *instance)
 
 bool apply_selected_render_scale(void *instance, const char *source)
 {
+    const std::size_t scale_offset = g_render_scale_member_offset.load(std::memory_order_acquire);
+    if (instance == nullptr || scale_offset == 0)
+        return false;
+
     auto index = g_selected_index.load(std::memory_order_acquire);
     if (index < 0 && !seed_selection_from_native_scale(instance))
         return false;
     index = g_selected_index.load(std::memory_order_acquire);
-    if (instance == nullptr || index < 0 || index >= static_cast<std::int32_t>(k_render_scales.size()))
+    if (index < 0 || index >= static_cast<std::int32_t>(k_render_scales.size()))
         return false;
 
-    const auto field = reinterpret_cast<std::uintptr_t>(instance) + k_render_scale_member_offset;
+    const auto field = reinterpret_cast<std::uintptr_t>(instance) + scale_offset;
     if (!is_writable_address(reinterpret_cast<const void *>(field), sizeof(float)))
         return false;
 
@@ -774,62 +810,77 @@ DWORD WINAPI initialize_menu(void *)
 {
     load_selection_cache();
     const auto game_module = GetModuleHandleW(nullptr);
-    void *build_target = nullptr;
-    void *update_target = nullptr;
-    void *get_text_target = nullptr;
-    std::uint32_t build_matches = 0;
-    std::uint32_t update_matches = 0;
-    std::uint32_t get_text_matches = 0;
+    SemanticMenuTargets targets {};
     ModuleFingerprint fingerprint {};
     const bool fingerprint_ready = get_module_fingerprint(game_module, fingerprint);
-    if (fingerprint_ready && read_feature_cache(game_module, fingerprint,
-        k_build_cmd_buffers_signature, k_get_text_signature, build_target, get_text_target))
+    if (fingerprint_ready && read_feature_cache(game_module, fingerprint, targets))
     {
-        log_line("feature_cache_hit");
+        log_line("feature_cache_hit build_rva=0x" + hex_address(targets.build_rva) +
+            " update_rva=0x" + hex_address(targets.update_rva) +
+            " get_text_rva=0x" + hex_address(targets.get_text_rva) +
+            " scale_offset=0x" + hex_address(targets.scale_offset));
     }
     else
     {
         for (int attempt = 0; attempt != 60; ++attempt)
         {
-            build_target = find_unique_executable_signature(game_module, k_build_cmd_buffers_signature, &build_matches);
-            get_text_target = find_unique_executable_signature(game_module, k_get_text_signature, &get_text_matches);
-            if (build_target != nullptr && get_text_target != nullptr &&
-                is_executable_address(build_target) && is_executable_address(get_text_target))
+            if (g_shutdown_requested.load(std::memory_order_acquire))
+                return 0;
+
+            const auto provider = g_fsr2_render_rva_provider.load(std::memory_order_acquire);
+            const std::uint32_t fsr2_render_rva = provider != nullptr ? provider() : 0;
+            if (fsr2_render_rva != 0 &&
+                detect_render_scale_menu_targets(game_module, fsr2_render_rva, targets))
                 break;
 
+            targets = SemanticMenuTargets {};
             if (attempt == 0 || (attempt + 1) % 10 == 0)
             {
                 log_line("feature_query_retry attempt=" + std::to_string(attempt + 1) +
-                    " build_matches=" + std::to_string(build_matches) +
-                    " get_text_matches=" + std::to_string(get_text_matches));
+                    " fsr2_render_rva=0x" + hex_address(fsr2_render_rva));
             }
+            if (g_shutdown_requested.load(std::memory_order_acquire))
+                return 0;
             Sleep(500);
+            if (g_shutdown_requested.load(std::memory_order_acquire))
+                return 0;
         }
 
-        if (build_target != nullptr && get_text_target != nullptr && fingerprint_ready)
-            write_feature_cache(game_module, fingerprint, build_target, get_text_target);
+        if (targets.build_rva != 0 && targets.update_rva != 0 &&
+            targets.get_text_rva != 0 && targets.scale_offset != 0 && fingerprint_ready)
+            write_feature_cache(fingerprint, targets);
     }
 
-    if (build_target == nullptr || get_text_target == nullptr ||
-        !is_executable_address(build_target) || !is_executable_address(get_text_target))
+    if (targets.build_rva == 0 || targets.get_text_rva == 0 || targets.scale_offset == 0)
     {
-        log_line("feature_query_failed build_matches=" + std::to_string(build_matches) +
-            " get_text_matches=" + std::to_string(get_text_matches));
+        log_line("feature_query_failed build_rva=0x" + hex_address(targets.build_rva) +
+            " update_rva=0x" + hex_address(targets.update_rva) +
+            " get_text_rva=0x" + hex_address(targets.get_text_rva) +
+            " scale_offset=0x" + hex_address(targets.scale_offset));
         return 0;
     }
 
-    update_target = find_unique_executable_signature(game_module, k_update_inner_target_signature, &update_matches);
-    if (update_target == nullptr || !is_executable_address(update_target))
+    const auto base = reinterpret_cast<std::uintptr_t>(game_module);
+    void *const build_target = reinterpret_cast<void *>(base + targets.build_rva);
+    void *const update_target = targets.update_rva != 0
+        ? reinterpret_cast<void *>(base + targets.update_rva)
+        : nullptr;
+    void *const get_text_target = reinterpret_cast<void *>(base + targets.get_text_rva);
+    if (!is_executable_address(build_target, 24) || !is_executable_address(get_text_target, 16) ||
+        (update_target != nullptr && !is_executable_address(update_target, 24)))
     {
-        log_line("update_inner_target_feature_query_failed matches=" + std::to_string(update_matches) +
-            "; continuing with late build fallback");
-        update_target = nullptr;
+        log_line("feature_query_failed reason=non_executable_target");
+        return 0;
     }
-    else
+
+    if (update_target != nullptr)
     {
-        log_line("update_inner_target_hook_target rva=0x" + hex_address(
-            reinterpret_cast<std::uintptr_t>(update_target) - reinterpret_cast<std::uintptr_t>(game_module)));
+        log_line("update_inner_target_hook_target rva=0x" + hex_address(targets.update_rva) +
+            " scale_offset=0x" + hex_address(targets.scale_offset));
     }
+
+    if (g_shutdown_requested.load(std::memory_order_acquire))
+        return 0;
 
     if (DetourTransactionBegin() != NO_ERROR || DetourUpdateThread(GetCurrentThread()) != NO_ERROR)
     {
@@ -838,31 +889,397 @@ DWORD WINAPI initialize_menu(void *)
         return 0;
     }
 
+    // 2026-12-16：必须在 DetourTransactionCommit() 之前以 release 写入动态偏移，
+    // 保证任意线程首次进入 hooked_update_inner_target / hooked_build_cmd_buffers 时可见。
+    g_render_scale_member_offset.store(targets.scale_offset, std::memory_order_release);
+
     g_original_build_cmd_buffers = reinterpret_cast<build_cmd_buffers_fn>(build_target);
     g_original_update_inner_target = reinterpret_cast<update_inner_target_fn>(update_target);
     g_original_get_text = reinterpret_cast<get_text_fn>(get_text_target);
     if (DetourAttach(reinterpret_cast<PVOID *>(&g_original_build_cmd_buffers), &hooked_build_cmd_buffers) != NO_ERROR ||
         (g_original_update_inner_target != nullptr && DetourAttach(
             reinterpret_cast<PVOID *>(&g_original_update_inner_target), &hooked_update_inner_target) != NO_ERROR) ||
-        DetourAttach(reinterpret_cast<PVOID *>(&g_original_get_text), &hooked_get_text) != NO_ERROR ||
-        DetourTransactionCommit() != NO_ERROR)
+        DetourAttach(reinterpret_cast<PVOID *>(&g_original_get_text), &hooked_get_text) != NO_ERROR)
     {
         DetourTransactionAbort();
         log_line("hook_install_failed");
         return 0;
     }
 
-    log_line("hook_ready mode=feature_query update_inner_target=" + std::to_string(
+    if (g_shutdown_requested.load(std::memory_order_acquire))
+    {
+        DetourTransactionAbort();
+        return 0;
+    }
+
+    if (DetourTransactionCommit() != NO_ERROR)
+    {
+        DetourTransactionAbort();
+        log_line("hook_install_failed");
+        return 0;
+    }
+
+    log_line("hook_ready mode=semantic_query update_inner_target=" + std::to_string(
         g_original_update_inner_target != nullptr ? 1 : 0) +
+        " build_rva=0x" + hex_address(targets.build_rva) +
+        " get_text_rva=0x" + hex_address(targets.get_text_rva) +
+        " scale_offset=0x" + hex_address(targets.scale_offset) +
         " scales=0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,0.999");
     return 0;
 }
 }
 
-void initialize_render_scale_menu(HMODULE bridge_module, render_scale_menu_log_fn log_callback, bool enabled)
+bool detect_render_scale_menu_targets(HMODULE game_module, std::uint32_t fsr2_render_rva,
+                                      SemanticMenuTargets &out)
+{
+    out = SemanticMenuTargets {};
+    if (game_module == nullptr || fsr2_render_rva == 0)
+        return false;
+
+    const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(game_module);
+    IMAGE_DOS_HEADER dos {};
+    if (!safe_copy_bytes(reinterpret_cast<const void *>(base), &dos, sizeof(dos)) ||
+        dos.e_magic != IMAGE_DOS_SIGNATURE)
+        return false;
+    IMAGE_NT_HEADERS64 nt {};
+    if (!safe_copy_bytes(reinterpret_cast<const void *>(base + dos.e_lfanew), &nt, sizeof(nt)) ||
+        nt.Signature != IMAGE_NT_SIGNATURE || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+        return false;
+
+    const std::uint16_t num_sec = nt.FileHeader.NumberOfSections;
+    if (num_sec == 0 || num_sec > 96)
+        return false;
+    const std::uintptr_t sec_off =
+        base + dos.e_lfanew + FIELD_OFFSET(IMAGE_NT_HEADERS64, OptionalHeader) +
+        nt.FileHeader.SizeOfOptionalHeader;
+    std::vector<IMAGE_SECTION_HEADER> secs(num_sec);
+    if (!safe_copy_bytes(reinterpret_cast<const void *>(sec_off),
+                         secs.data(), num_sec * sizeof(IMAGE_SECTION_HEADER)))
+        return false;
+
+    std::uint64_t il2_va = 0, il2_end = 0;
+    struct DataSec { std::uint64_t va, size; };
+    std::vector<DataSec> data_secs;
+    for (const IMAGE_SECTION_HEADER &s : secs)
+    {
+        char name[9] {};
+        std::memcpy(name, s.Name, 8);
+        if (std::strcmp(name, "il2cpp") == 0)
+        {
+            il2_va = s.VirtualAddress;
+            il2_end = il2_va + s.Misc.VirtualSize;
+        }
+        else if ((s.Characteristics & IMAGE_SCN_MEM_READ) != 0 &&
+                 !(s.Characteristics & IMAGE_SCN_MEM_EXECUTE) &&
+                 (std::strcmp(name, ".rdata") == 0 || std::strcmp(name, ".data") == 0))
+        {
+            data_secs.push_back({s.VirtualAddress, s.Misc.VirtualSize});
+        }
+    }
+    if (il2_va == 0 || il2_end <= il2_va || data_secs.empty())
+        return false;
+
+    // 1) 在本线程局部构建 il2cpp 函数边界表 rvas（不跨线程共享）
+    std::vector<std::uint32_t> rvas;
+    const std::uint64_t il2_lo_va = base + il2_va;
+    const std::uint64_t il2_hi_va = base + il2_end;
+    constexpr std::size_t k_chunk_u64 = 4096;
+    std::uint32_t chunk_rvas[k_chunk_u64] {};
+    for (const DataSec &ds : data_secs)
+    {
+        std::uintptr_t cur = base + static_cast<std::size_t>(ds.va);
+        const std::uintptr_t end = cur + static_cast<std::size_t>(ds.size);
+        while (cur < end)
+        {
+            MEMORY_BASIC_INFORMATION mbi {};
+            if (VirtualQuery(reinterpret_cast<const void *>(cur), &mbi, sizeof(mbi)) != sizeof(mbi) ||
+                mbi.RegionSize == 0)
+                break;
+            const std::uintptr_t reg_lo = (std::max)(cur, reinterpret_cast<std::uintptr_t>(mbi.BaseAddress));
+            const std::uintptr_t reg_hi = (std::min)(
+                end, reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize);
+            cur = reg_hi;
+            const bool readable = (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+            if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 ||
+                !readable || reg_hi <= reg_lo)
+                continue;
+
+            const std::size_t total_u64 = static_cast<std::size_t>(reg_hi - reg_lo) / 8u;
+            const auto *ptrs = reinterpret_cast<const std::uint64_t *>(reg_lo);
+            for (std::size_t off = 0; off < total_u64; off += k_chunk_u64)
+            {
+                const std::size_t n = (std::min)(k_chunk_u64, total_u64 - off);
+                std::size_t found = 0;
+                if (safe_scan_rvas_chunk(ptrs + off, n, il2_lo_va, il2_hi_va, base,
+                                         chunk_rvas, k_chunk_u64, found) && found > 0)
+                {
+                    rvas.insert(rvas.end(), chunk_rvas, chunk_rvas + found);
+                }
+            }
+        }
+    }
+    if (rvas.size() < 64)
+        return false;
+    std::sort(rvas.begin(), rvas.end());
+    rvas.erase(std::unique(rvas.begin(), rvas.end()), rvas.end());
+
+    // 2) 单遍扫描 il2cpp：同时收集调用 fsr2_render_rva 的函数（PostProcessLayer::Render）
+    //    以及 Text::set_text 语义体（8B 42 10 48 8B 8E <off32> + 前 48B 同偏移 48 8B 81 <off32> C3）
+    std::vector<std::size_t> ppl_render_hits;
+    std::vector<std::uint32_t> get_text_hits;
+    constexpr std::size_t k_code_chunk = 64 * 1024;
+    constexpr std::size_t k_overlap = 64;
+    std::vector<std::uint8_t> buf(k_code_chunk + k_overlap);
+
+    auto scan_il2cpp_calls_to = [&](std::uint32_t target_rva, std::vector<std::size_t> &caller_indices,
+                                    bool also_scan_get_text)
+    {
+        caller_indices.clear();
+        std::uintptr_t cur = static_cast<std::uintptr_t>(il2_lo_va);
+        const std::uintptr_t end = static_cast<std::uintptr_t>(il2_hi_va);
+        while (cur < end)
+        {
+            MEMORY_BASIC_INFORMATION mbi {};
+            if (VirtualQuery(reinterpret_cast<const void *>(cur), &mbi, sizeof(mbi)) != sizeof(mbi) ||
+                mbi.RegionSize == 0)
+                break;
+            const std::uintptr_t reg_lo = (std::max)(cur, reinterpret_cast<std::uintptr_t>(mbi.BaseAddress));
+            const std::uintptr_t reg_hi = (std::min)(
+                end, reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize);
+            cur = reg_hi;
+            const bool exec = (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ |
+                PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+            if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 ||
+                !exec || reg_hi <= reg_lo || reg_hi - reg_lo < 10u)
+                continue;
+
+            const std::size_t reg_len = static_cast<std::size_t>(reg_hi - reg_lo);
+            for (std::size_t off = 0; off < reg_len; off += k_code_chunk)
+            {
+                const std::size_t to_copy = (std::min)(k_code_chunk + k_overlap, reg_len - off);
+                if (to_copy < 5u)
+                    break;
+                if (!safe_copy_bytes(reinterpret_cast<const void *>(reg_lo + off), buf.data(), to_copy))
+                    continue;
+                const std::size_t scan_end = (off + k_code_chunk < reg_len) ? k_code_chunk : to_copy;
+                for (std::size_t j = 0; j < scan_end; ++j)
+                {
+                    if (buf[j] == 0xE8 && j + 5 <= to_copy)
+                    {
+                        std::int32_t rel = 0;
+                        std::memcpy(&rel, buf.data() + j + 1, 4);
+                        const std::int64_t call_rva =
+                            static_cast<std::int64_t>(reg_lo + off + j - base);
+                        if (call_rva + 5 + rel == static_cast<std::int64_t>(target_rva))
+                        {
+                            const auto it = std::upper_bound(rvas.begin(), rvas.end(),
+                                                             static_cast<std::uint32_t>(call_rva));
+                            if (it != rvas.begin())
+                            {
+                                const std::size_t fn_idx = static_cast<std::size_t>((it - rvas.begin()) - 1);
+                                if (std::find(caller_indices.begin(), caller_indices.end(), fn_idx) ==
+                                    caller_indices.end())
+                                    caller_indices.push_back(fn_idx);
+                            }
+                        }
+                    }
+
+                    if (also_scan_get_text && j + 10 <= to_copy &&
+                        buf[j] == 0x8B && buf[j + 1] == 0x42 && buf[j + 2] == 0x10 &&
+                        buf[j + 3] == 0x48 && buf[j + 4] == 0x8B && buf[j + 5] == 0x8E)
+                    {
+                        std::uint32_t off32 = 0;
+                        std::memcpy(&off32, buf.data() + j + 6, 4);
+                        if (off32 >= 0x20u && off32 <= 0x400u && (off32 % 4u) == 0u)
+                        {
+                            const std::uintptr_t set_va = reg_lo + off + j;
+                            const std::size_t back_max = (set_va - il2_lo_va >= 48u) ? 48u : static_cast<std::size_t>(set_va - il2_lo_va);
+                            if (back_max >= 8u)
+                            {
+                                std::uint8_t prev[48] {};
+                                if (safe_copy_bytes(reinterpret_cast<const void *>(set_va - back_max), prev, back_max))
+                                {
+                                    for (std::size_t k = 0; k + 8 <= back_max; ++k)
+                                    {
+                                        if (prev[k] == 0x48 && prev[k + 1] == 0x8B && prev[k + 2] == 0x81 &&
+                                            prev[k + 7] == 0xC3 &&
+                                            std::memcmp(prev + k + 3, &off32, 4) == 0)
+                                        {
+                                            const std::uint32_t gt_rva =
+                                                static_cast<std::uint32_t>((set_va - back_max + k) - base);
+                                            if (std::binary_search(rvas.begin(), rvas.end(), gt_rva) &&
+                                                std::find(get_text_hits.begin(), get_text_hits.end(), gt_rva) ==
+                                                get_text_hits.end())
+                                                get_text_hits.push_back(gt_rva);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    scan_il2cpp_calls_to(fsr2_render_rva, ppl_render_hits, true);
+    if (get_text_hits.size() != 1 || ppl_render_hits.size() != 1)
+        return false;
+
+    const std::uint32_t ppl_render_rva = rvas[ppl_render_hits[0]];
+    std::vector<std::size_t> bcb_hits;
+    scan_il2cpp_calls_to(ppl_render_rva, bcb_hits, false);
+    if (bcb_hits.size() != 1)
+        return false;
+    const std::size_t bcb_idx = bcb_hits[0];
+
+    // 3) 在 BuildCmdBuffers 邻域 [bcb_idx-32 .. bcb_idx+16] 匹配 UpdateInnerTarget 与 scale_offset
+    const std::size_t win_lo = (bcb_idx >= 32u) ? (bcb_idx - 32u) : 0u;
+    const std::size_t win_hi = (std::min)(bcb_idx + 17u, rvas.size());
+    struct UpdateMatch { std::uint32_t rva = 0; std::size_t scale_offset = 0; };
+    std::vector<UpdateMatch> update_hits;
+
+    auto decode_movss_mem = [](const std::uint8_t *code, std::size_t n, std::size_t pos,
+                               std::uint8_t &out_base_reg, std::uint32_t &out_disp,
+                               std::size_t &out_next) -> bool
+    {
+        if (pos + 4 >= n || code[pos] != 0xF3)
+            return false;
+        std::uint8_t rex = 0;
+        std::size_t k = pos + 1;
+        if ((code[k] & 0xF0u) == 0x40u)
+        {
+            rex = code[k];
+            ++k;
+        }
+        if (k + 2 >= n || code[k] != 0x0F || code[k + 1] != 0x10)
+            return false;
+        const std::uint8_t modrm = code[k + 2];
+        const std::uint8_t mod = (modrm >> 6) & 3u;
+        const std::uint8_t rm = modrm & 7u;
+        if ((mod != 1u && mod != 2u) || rm == 4u)
+            return false;
+        const std::uint8_t rex_b = (rex & 0x01u);
+        if (rex_b == 0u && rm == 5u)
+            return false;
+        std::int32_t disp = 0;
+        if (mod == 1u)
+        {
+            if (k + 3 >= n)
+                return false;
+            disp = static_cast<std::int8_t>(code[k + 3]);
+            out_next = k + 4;
+        }
+        else
+        {
+            if (k + 6 >= n)
+                return false;
+            std::memcpy(&disp, code + k + 3, 4);
+            out_next = k + 7;
+        }
+        if (disp < 0x20 || disp > 0x400 || (disp % 4) != 0)
+            return false;
+        out_base_reg = static_cast<std::uint8_t>(rm | (rex_b << 3));
+        out_disp = static_cast<std::uint32_t>(disp);
+        return true;
+    };
+
+    auto match_cvtsi2ss = [](const std::uint8_t *code, std::size_t n, std::size_t pos, std::size_t &out_next) -> bool
+    {
+        if (pos + 3 >= n || code[pos] != 0xF3)
+            return false;
+        std::size_t k = pos + 1;
+        if ((code[k] & 0xF0u) == 0x40u)
+            ++k;
+        if (k + 2 >= n || code[k] != 0x0F || code[k + 1] != 0x2A)
+            return false;
+        if (((code[k + 2] >> 6) & 3u) != 3u)
+            return false;
+        out_next = k + 3;
+        return true;
+    };
+
+    for (std::size_t idx = win_lo; idx < win_hi; ++idx)
+    {
+        const std::uint32_t fn_rva = rvas[idx];
+        const std::uint32_t next_rva = (idx + 1 < rvas.size())
+            ? rvas[idx + 1]
+            : static_cast<std::uint32_t>(il2_end);
+        if (next_rva <= fn_rva || next_rva - fn_rva < 32u || next_rva - fn_rva > 0x10000u)
+            continue;
+        const std::size_t fn_size = next_rva - fn_rva;
+        if (!is_executable_address(reinterpret_cast<const void *>(base + fn_rva), fn_size))
+            continue;
+        std::vector<std::uint8_t> code(fn_size);
+        if (!safe_copy_bytes(reinterpret_cast<const void *>(base + fn_rva), code.data(), fn_size))
+            continue;
+
+        std::size_t matched_offset = 0;
+        bool matched_fn = false;
+        for (std::size_t i = 0; i + 16 < fn_size && !matched_fn; ++i)
+        {
+            std::size_t p1 = 0;
+            if (!match_cvtsi2ss(code.data(), fn_size, i, p1))
+                continue;
+            const std::size_t limit = (std::min)(fn_size, i + 48u);
+            for (std::size_t j = p1; j + 4 < limit && !matched_fn; ++j)
+            {
+                std::uint8_t reg1 = 0;
+                std::uint32_t disp1 = 0;
+                std::size_t p2 = 0;
+                if (!decode_movss_mem(code.data(), fn_size, j, reg1, disp1, p2))
+                    continue;
+                for (std::size_t k = p2; k + 3 < limit && !matched_fn; ++k)
+                {
+                    std::size_t p3 = 0;
+                    if (!match_cvtsi2ss(code.data(), fn_size, k, p3))
+                        continue;
+                    for (std::size_t m = p3; m + 4 < limit && !matched_fn; ++m)
+                    {
+                        std::uint8_t reg2 = 0;
+                        std::uint32_t disp2 = 0;
+                        std::size_t p4 = 0;
+                        if (!decode_movss_mem(code.data(), fn_size, m, reg2, disp2, p4))
+                            continue;
+                        if (reg2 != reg1 || disp2 != disp1 + 4u)
+                            continue;
+                        for (std::size_t q = p4; q + 2 < limit; ++q)
+                        {
+                            const bool is_mulps = (code[q] == 0x0F && code[q + 1] == 0x59);
+                            const bool is_mulss = (q + 3 < limit && code[q] == 0xF3 &&
+                                                   code[q + 1] == 0x0F && code[q + 2] == 0x59);
+                            if (is_mulps || is_mulss)
+                            {
+                                matched_offset = disp1;
+                                matched_fn = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (matched_fn)
+            update_hits.push_back({fn_rva, matched_offset});
+    }
+    if (update_hits.size() != 1)
+        return false;
+
+    out.build_rva = rvas[bcb_idx];
+    out.update_rva = update_hits[0].rva;
+    out.get_text_rva = get_text_hits[0];
+    out.scale_offset = update_hits[0].scale_offset;
+    return true;
+}
+
+void initialize_render_scale_menu(HMODULE bridge_module, render_scale_menu_log_fn log_callback,
+                                  bool enabled,
+                                  render_scale_menu_rva_provider_fn fsr2_render_rva_provider)
 {
     g_bridge_module = bridge_module;
     g_log_callback = log_callback;
+    g_fsr2_render_rva_provider.store(fsr2_render_rva_provider, std::memory_order_release);
 
     // 总开关（ini [Dx11FsrBridge] RenderScaleMenu，默认 1）。关闭时不启动工作线程，
     // 即不 hook 菜单文本 / 渲染命令构建 / 精度应用，也不扩展候选精度档位——
@@ -875,8 +1292,14 @@ void initialize_render_scale_menu(HMODULE bridge_module, render_scale_menu_log_f
 
     if (g_started.exchange(true, std::memory_order_acq_rel))
         return;
+    g_shutdown_requested.store(false, std::memory_order_release);
     if (const HANDLE thread = CreateThread(nullptr, 0, initialize_menu, nullptr, 0, nullptr))
         CloseHandle(thread);
     else
         log_line("create_worker_thread_failed");
+}
+
+void request_render_scale_menu_shutdown()
+{
+    g_shutdown_requested.store(true, std::memory_order_release);
 }

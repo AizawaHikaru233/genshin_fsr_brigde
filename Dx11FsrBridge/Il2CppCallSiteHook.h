@@ -14,15 +14,61 @@
 
 namespace il2cpp_callsite
 {
+// 2026-12-16（跨版本语义适配）：FFX_FSR2 实例字段偏移（由语义扫描动态解析）。
+struct FieldOffsets
+{
+    std::uint32_t jitter = 0;
+    std::uint32_t frame_index = 0;
+    std::uint32_t render_size = 0;
+    std::uint32_t display_size = 0;
+    bool valid = false;
+};
+
+// 校验 4 个字段偏移：valid 为真、互异、4 字节对齐且落在 [0x10, 0x200]。
+inline bool field_offsets_valid(const FieldOffsets &offsets)
+{
+    if (!offsets.valid)
+        return false;
+    const std::uint32_t vals[4] = {
+        offsets.jitter,
+        offsets.frame_index,
+        offsets.render_size,
+        offsets.display_size,
+    };
+    for (int i = 0; i < 4; ++i)
+    {
+        if (vals[i] < 0x10u || vals[i] > 0x200u || (vals[i] % 4u) != 0u)
+            return false;
+        for (int j = i + 1; j < 4; ++j)
+        {
+            if (vals[i] == vals[j])
+                return false;
+        }
+    }
+    return true;
+}
+
+// 2026-12-16（跨版本语义适配）：语义特征定位输出。
+struct SemanticCallsite
+{
+    std::uint32_t render_rva = 0;
+    std::uint32_t ucb_rva = 0;
+    std::uint32_t camera_rva = 0;
+    std::uint32_t projection_setter_rva = 0;
+    std::uint32_t bool_setter_rva = 0;
+    FieldOffsets offsets {};
+};
+
 struct Config
 {
     bool skip_render = false;
-    std::uint32_t render_rva = 0x06B59670;            // FFX_FSR2::Render (7.0)
-    std::uint32_t update_cmd_buffer_rva = 0x06B59600; // UpdateCommandBuffer (布局校验用)
-    bool capture_camera = false;                      // 2026-08-26：抓取游戏真实相机参数
-    std::uint32_t camera_rva = 0x06B558D0;            // ConfigureJitteredProjectionMatrix (7.0，每帧被 OnPreCull 调用)
-    bool capture_projection = false;                  // 只读抓取已构造的 jittered projection matrix
-    std::uint32_t projection_setter_rva = 0x013DC510; // Camera setter: rcx=Camera*, rdx=Matrix4x4*
+    std::uint32_t render_rva = 0;            // 2026-12-16：默认归零，仅作显式 ini 手工覆盖口
+    std::uint32_t update_cmd_buffer_rva = 0; // 2026-12-16：0 时跳过 UCB 校验
+    bool capture_camera = false;             // 2026-08-26：抓取游戏真实相机参数
+    std::uint32_t camera_rva = 0;            // 2026-12-16：默认归零
+    bool capture_projection = false;         // 只读抓取已构造的 jittered projection matrix
+    std::uint32_t projection_setter_rva = 0; // 2026-12-16：默认归零
+    FieldOffsets offsets {};                 // 2026-12-16：语义解析出的字段偏移
 };
 
 // stub 从 FFX_FSR2 实例捕获的每帧参数（字段偏移来自 6.6/6.7 dump，getter 字节已实证）
@@ -109,9 +155,141 @@ std::size_t projection_matrix(float *out, std::size_t capacity, std::uint64_t *c
 std::vector<std::uint32_t> scan_render_candidates(std::uint64_t exe_base,
                                                   std::uint32_t render_rva, std::uint32_t ucb_rva);
 
-// 特征识别（优先于硬编码 RVA）：g_MethodPointers 全量指针 + FFX_FSR2 30 方法
-// 尺寸序列 gap 匹配（唯一命中——国服/国际服/版本更新通用）。成功输出
-// render/ucb/camera RVA（VA-exe_base）；失败返回 false（调用方用配置兜底）。
+// 2026-12-16（跨版本语义适配）：RIP 无关 x64 序言指令边界解码。
+// 仅接受 push reg / sub rsp, imm / mov [rsp+disp], reg / mov r64, r64 (mod==3) /
+// lea rbp, [rsp+disp] / movaps [rsp+disp], xmm6..15；遇未知指令、RIP 相对寻址或
+// 跳转/调用指令立即停止。返回满足 [min_len, max_len] 的最小指令边界，失败返回 0。
+inline std::size_t decode_safe_prologue_len(const std::uint8_t *code, std::size_t avail,
+                                            std::size_t min_len, std::size_t max_len)
+{
+    if (code == nullptr || avail < min_len || min_len == 0 || max_len < min_len)
+        return 0;
+
+    std::size_t pos = 0;
+    while (pos < avail && pos < max_len)
+    {
+        const std::size_t rem = avail - pos;
+        const std::uint8_t b0 = code[pos];
+        std::size_t insn_len = 0;
+
+        if (b0 >= 0x50 && b0 <= 0x57)
+        {
+            // push r64 (rax..rdi)
+            insn_len = 1;
+        }
+        else if (b0 == 0x41 && rem >= 2 && code[pos + 1] >= 0x50 && code[pos + 1] <= 0x57)
+        {
+            // push r8..r15
+            insn_len = 2;
+        }
+        else if (b0 == 0x48 && rem >= 4 && code[pos + 1] == 0x83 && code[pos + 2] == 0xEC)
+        {
+            // sub rsp, imm8
+            insn_len = 4;
+        }
+        else if (b0 == 0x48 && rem >= 7 && code[pos + 1] == 0x81 && code[pos + 2] == 0xEC)
+        {
+            // sub rsp, imm32
+            insn_len = 7;
+        }
+        else if ((b0 == 0x48 || b0 == 0x49 || b0 == 0x4C || b0 == 0x4D) &&
+                 rem >= 3 && code[pos + 1] == 0x89)
+        {
+            const std::uint8_t modrm = code[pos + 2];
+            const std::uint8_t mod = (modrm >> 6) & 3u;
+            const std::uint8_t rm = modrm & 7u;
+            if (mod == 3u)
+            {
+                // mov r64, r64
+                insn_len = 3;
+            }
+            else if ((b0 == 0x48 || b0 == 0x4C) && rm == 4u && rem >= 4 && code[pos + 3] == 0x24)
+            {
+                // mov [rsp+disp], reg（仅接受 SIB == 0x24）
+                if (mod == 0u)
+                {
+                    insn_len = 4;
+                }
+                else if (mod == 1u && rem >= 5)
+                {
+                    const auto disp8 = static_cast<std::int8_t>(code[pos + 4]);
+                    (void)disp8;
+                    insn_len = 5;
+                }
+                else if (mod == 2u && rem >= 8)
+                {
+                    insn_len = 8;
+                }
+            }
+        }
+        else if (b0 == 0x48 && rem >= 4 && code[pos + 1] == 0x8D)
+        {
+            const std::uint8_t modrm = code[pos + 2];
+            const std::uint8_t mod = (modrm >> 6) & 3u;
+            const std::uint8_t rm = modrm & 7u;
+            if (mod != 3u && rm == 4u && code[pos + 3] == 0x24)
+            {
+                // lea rbp/reg, [rsp+disp]
+                if (mod == 0u)
+                {
+                    insn_len = 4;
+                }
+                else if (mod == 1u && rem >= 5)
+                {
+                    const auto disp8 = static_cast<std::int8_t>(code[pos + 4]);
+                    (void)disp8;
+                    insn_len = 5;
+                }
+                else if (mod == 2u && rem >= 8)
+                {
+                    insn_len = 8;
+                }
+            }
+        }
+        else if ((b0 == 0x0F && rem >= 4 && code[pos + 1] == 0x29) ||
+                 (b0 == 0x44 && rem >= 5 && code[pos + 1] == 0x0F && code[pos + 2] == 0x29))
+        {
+            // movaps [rsp+disp], xmm6..15
+            const std::size_t prefix = (b0 == 0x44) ? 1u : 0u;
+            const std::uint8_t modrm = code[pos + prefix + 2];
+            const std::uint8_t mod = (modrm >> 6) & 3u;
+            const std::uint8_t rm = modrm & 7u;
+            if (mod != 3u && rm == 4u && code[pos + prefix + 3] == 0x24)
+            {
+                if (mod == 0u)
+                {
+                    insn_len = prefix + 4;
+                }
+                else if (mod == 1u && rem >= prefix + 5)
+                {
+                    const auto disp8 = static_cast<std::int8_t>(code[pos + prefix + 4]);
+                    (void)disp8;
+                    insn_len = prefix + 5;
+                }
+                else if (mod == 2u && rem >= prefix + 8)
+                {
+                    insn_len = prefix + 8;
+                }
+            }
+        }
+
+        if (insn_len == 0 || pos + insn_len > max_len)
+            break;
+        pos += insn_len;
+        if (pos >= min_len)
+            return pos;
+    }
+
+    return (pos >= min_len && pos <= max_len) ? pos : 0;
+}
+
+// 2026-12-16：查询当前生效的字段偏移（供日志输出）。
+bool active_offsets(FieldOffsets &out);
+
+// 2026-12-16（跨版本语义适配）：基于语义签名定位 FFX_FSR2 方法与字段偏移。
+bool detect_ffx12_callsite(std::uint64_t exe_base, SemanticCallsite &out);
+
+// 特征识别（优先于硬编码 RVA）：兼容旧调用方的包装接口。
 bool detect_ffx12_method_rvas(std::uint64_t exe_base,
                               std::uint32_t &render_rva,
                               std::uint32_t &ucb_rva,

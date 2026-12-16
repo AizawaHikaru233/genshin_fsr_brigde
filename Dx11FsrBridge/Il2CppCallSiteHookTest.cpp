@@ -73,6 +73,7 @@ void run_test(bool skip_mode)
     cfg.skip_render = skip_mode;
     cfg.render_rva = 0x2000;
     cfg.update_cmd_buffer_rva = 0x2000 - 0x70;
+    cfg.offsets = {0x24, 0x50, 0x58, 0x68, true};
     const std::uint64_t exe_base = reinterpret_cast<std::uint64_t>(g_base);
     const bool installed = il2cpp_callsite::install(exe_base, cfg);
     CHECK(installed, "install returns true");
@@ -123,6 +124,7 @@ void run_verify_failure()
     il2cpp_callsite::Config cfg;
     cfg.render_rva = 0x2000 + 0x80; // points mid-function, head mismatch
     cfg.update_cmd_buffer_rva = 0x2000 - 0x70;
+    cfg.offsets = {0x24, 0x50, 0x58, 0x68, true};
     const bool installed = il2cpp_callsite::install(exe_base, cfg);
     CHECK(!installed, "install fails on prologue mismatch");
     CHECK(!il2cpp_callsite::active(), "not active after failed install");
@@ -183,6 +185,7 @@ void run_per_instance_test()
     cfg.skip_render = true;
     cfg.render_rva = 0x2000;
     cfg.update_cmd_buffer_rva = 0x2000 - 0x70;
+    cfg.offsets = {0x24, 0x50, 0x58, 0x68, true};
     const std::uint64_t exe_base = reinterpret_cast<std::uint64_t>(g_base);
     const bool installed = il2cpp_callsite::install(exe_base, cfg);
     CHECK(installed, "per-instance: install returns true");
@@ -239,6 +242,7 @@ void run_install_reason_test()
     const std::uint64_t exe_base = reinterpret_cast<std::uint64_t>(g_base);
     il2cpp_callsite::Config cfg;
     cfg.update_cmd_buffer_rva = 0x2000 - 0x70;
+    cfg.offsets = {0x24, 0x50, 0x58, 0x68, true};
 
     // 1) RVA 为 0
     cfg.render_rva = 0;
@@ -272,6 +276,7 @@ void run_shutdown_skip_when_overwritten_test()
     il2cpp_callsite::Config cfg;
     cfg.render_rva = 0x2000;
     cfg.update_cmd_buffer_rva = 0x2000 - 0x70;
+    cfg.offsets = {0x24, 0x50, 0x58, 0x68, true};
     CHECK(il2cpp_callsite::install(exe_base, cfg), "overwritten: install returns true");
 
     // 模拟"另一个插件在我们的跳转之上又写了补丁"：
@@ -296,17 +301,251 @@ void run_shutdown_skip_when_overwritten_test()
     std::memcpy(g_render, k_render_head, sizeof(k_render_head));
 }
 
+void run_prologue_decoder_tests()
+{
+    using il2cpp_callsite::decode_safe_prologue_len;
+    // 1) 12B pushes
+    CHECK(decode_safe_prologue_len(k_render_head, sizeof(k_render_head), 12, 24) == 12,
+          "prologue: 12B push sequence accepted");
+    // 2) 14B pushes + sub rsp, 0x140
+    CHECK(decode_safe_prologue_len(k_camera_head, sizeof(k_camera_head), 12, 24) == 14,
+          "prologue: 14B camera sequence accepted");
+    // 3) 17B mov [rsp+8],rbx; mov [rsp+10],rbp; sub rsp,0x120
+    const std::uint8_t p17[17] = {
+        0x48, 0x89, 0x5C, 0x24, 0x08,
+        0x48, 0x89, 0x6C, 0x24, 0x10,
+        0x48, 0x81, 0xEC, 0x20, 0x01, 0x00, 0x00,
+    };
+    CHECK(decode_safe_prologue_len(p17, sizeof(p17), 12, 24) == 17,
+          "prologue: 17B sequence accepted");
+    // 4) mov r64,r64 (mod==3, 3B) + lea rbp,[rsp+disp] + movaps [rsp+disp],xmm8
+    const std::uint8_t p_reg_lea_xmm[] = {
+        0x48, 0x89, 0xD9,                   // mov rcx, rbx (3)
+        0x48, 0x8D, 0x6C, 0x24, 0x20,       // lea rbp, [rsp+0x20] (5)
+        0x44, 0x0F, 0x29, 0x44, 0x24, 0x30, // movaps [rsp+0x30], xmm8 (6) -> total 14
+    };
+    CHECK(decode_safe_prologue_len(p_reg_lea_xmm, sizeof(p_reg_lea_xmm), 12, 24) == 14,
+          "prologue: mov r64,r64 + lea + movaps xmm8 accepted");
+    // 5) 负例：SIB != 0x24
+    const std::uint8_t bad_sib[16] = {
+        0x48, 0x89, 0x4C, 0x25, 0x20, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x90, 0x90, 0x90,
+    };
+    CHECK(decode_safe_prologue_len(bad_sib, sizeof(bad_sib), 12, 24) == 0,
+          "prologue: SIB != 0x24 rejected");
+    // 6) 负例：RIP-relative (mod==0, rm==5)
+    const std::uint8_t bad_rip[16] = {
+        0x48, 0x89, 0x05, 0x11, 0x22, 0x33, 0x44, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x90,
+    };
+    CHECK(decode_safe_prologue_len(bad_rip, sizeof(bad_rip), 12, 24) == 0,
+          "prologue: RIP-relative rejected");
+    // 7) 负例：截断
+    CHECK(decode_safe_prologue_len(k_render_head, 10, 12, 24) == 0,
+          "prologue: truncated avail < min_len rejected");
+    const std::uint8_t trunc_insn[12] = {0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x81, 0xEC, 0x00};
+    CHECK(decode_safe_prologue_len(trunc_insn, 12, 12, 24) == 0,
+          "prologue: truncated multi-byte insn rejected");
+    // 8) 负例：0xCC / 0xE8 call
+    const std::uint8_t bad_call[16] = {0x56, 0x57, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x90, 0x90, 0x90};
+    CHECK(decode_safe_prologue_len(bad_call, sizeof(bad_call), 12, 24) == 0,
+          "prologue: call instruction stops decode before min_len");
+}
+
+void run_dynamic_offsets_and_bad_offsets_test()
+{
+    const std::uint64_t exe_base = reinterpret_cast<std::uint64_t>(g_base);
+    // 1) bad_field_offsets
+    {
+        il2cpp_callsite::Config cfg;
+        cfg.render_rva = 0x2000;
+        cfg.update_cmd_buffer_rva = 0;
+        cfg.offsets = il2cpp_callsite::FieldOffsets {}; // invalid
+        const char *reason = nullptr;
+        CHECK(!il2cpp_callsite::install(exe_base, cfg, &reason), "bad_field_offsets: install fails");
+        CHECK(reason != nullptr && std::strcmp(reason, "bad_field_offsets") == 0,
+              "bad_field_offsets: reason matches");
+    }
+
+    // 2) field_offsets_valid 校验规则
+    CHECK(!il2cpp_callsite::field_offsets_valid({0x24, 0x24, 0x58, 0x68, true}),
+          "field_offsets_valid: duplicate rejected");
+    CHECK(!il2cpp_callsite::field_offsets_valid({0x25, 0x50, 0x58, 0x68, true}),
+          "field_offsets_valid: unaligned rejected");
+    CHECK(!il2cpp_callsite::field_offsets_valid({0x08, 0x50, 0x58, 0x68, true}),
+          "field_offsets_valid: < 0x10 rejected");
+    CHECK(!il2cpp_callsite::field_offsets_valid({0x24, 0x50, 0x58, 0x204, true}),
+          "field_offsets_valid: > 0x200 rejected");
+
+    // 3) 自定义动态偏移 + update_cmd_buffer_rva == 0
+    {
+        il2cpp_callsite::Config cfg;
+        cfg.skip_render = true;
+        cfg.render_rva = 0x2000;
+        cfg.update_cmd_buffer_rva = 0;
+        cfg.offsets = {0x30, 0x60, 0x70, 0x80, true};
+        const char *reason = nullptr;
+        CHECK(il2cpp_callsite::install(exe_base, cfg, &reason),
+              "dynamic_offsets: install with ucb=0 succeeds");
+
+        std::uint8_t inst[0x100] {};
+        *reinterpret_cast<float *>(inst + 0x30) = 0.375f;
+        *reinterpret_cast<float *>(inst + 0x34) = -0.25f;
+        *reinterpret_cast<std::uint32_t *>(inst + 0x60) = 99;
+        *reinterpret_cast<std::uint32_t *>(inst + 0x70) = 1600;
+        *reinterpret_cast<std::uint32_t *>(inst + 0x74) = 900;
+        *reinterpret_cast<std::uint32_t *>(inst + 0x80) = 3200;
+        *reinterpret_cast<std::uint32_t *>(inst + 0x84) = 1800;
+
+        const render_fn fn = reinterpret_cast<render_fn>(g_render);
+        fn(inst, nullptr);
+        il2cpp_callsite::CapturedParams cp {};
+        CHECK(il2cpp_callsite::last_params(cp) &&
+                  cp.frame_index == 99 && cp.render_w == 1600 && cp.display_w == 3200 &&
+                  cp.jitter_x == 0.375f && cp.jitter_y == -0.25f,
+              "dynamic_offsets: on_render_enter reads custom offsets");
+        il2cpp_callsite::shutdown();
+    }
+}
+
+void run_synthetic_pe_detect_test()
+{
+    // 2026-12-16（跨段检测覆盖）：构造最小 64 位 PE 镜像（.text 放 Setter，.rdata 放指针表，il2cpp 放合成方法）
+    constexpr std::size_t k_img_size = 0x10000;
+    auto *img = static_cast<std::uint8_t *>(
+        VirtualAlloc(nullptr, k_img_size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    std::memset(img, 0xCC, k_img_size);
+
+    auto *dos = reinterpret_cast<IMAGE_DOS_HEADER *>(img);
+    dos->e_magic = IMAGE_DOS_SIGNATURE;
+    dos->e_lfanew = 0x80;
+    auto *nt = reinterpret_cast<IMAGE_NT_HEADERS64 *>(img + dos->e_lfanew);
+    nt->Signature = IMAGE_NT_SIGNATURE;
+    nt->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+    nt->FileHeader.NumberOfSections = 3;
+    nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
+    nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    nt->OptionalHeader.SizeOfImage = k_img_size;
+
+    auto *secs = IMAGE_FIRST_SECTION(nt);
+    std::memcpy(secs[0].Name, ".text\0\0\0", 8);
+    secs[0].VirtualAddress = 0x1000;
+    secs[0].Misc.VirtualSize = 0x1000;
+    secs[0].Characteristics = IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE;
+
+    std::memcpy(secs[1].Name, ".rdata\0\0", 8);
+    secs[1].VirtualAddress = 0x2000;
+    secs[1].Misc.VirtualSize = 0x1000;
+    secs[1].Characteristics = IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_INITIALIZED_DATA;
+
+    std::memcpy(secs[2].Name, "il2cpp\0\0", 8);
+    secs[2].VirtualAddress = 0x3000;
+    secs[2].Misc.VirtualSize = 0xD000;
+    secs[2].Characteristics = IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE;
+
+    constexpr std::uint32_t k_mat_rva = 0x1100;
+    constexpr std::uint32_t k_bool_rva = 0x1200;
+    constexpr std::uint32_t k_cam_rva = 0x4000;
+    constexpr std::uint32_t k_render_rva = 0x4400;
+    constexpr std::uint32_t k_dup_render_rva = 0x4800;
+
+    // 70 个方法指针（满足 >= 64）
+    auto *ptrs = reinterpret_cast<std::uint64_t *>(img + 0x2000);
+    std::size_t ptr_count = 0;
+    for (std::uint32_t i = 0; i < 64; ++i)
+        ptrs[ptr_count++] = reinterpret_cast<std::uint64_t>(img) + 0x3000 + i * 0x20;
+    ptrs[ptr_count++] = reinterpret_cast<std::uint64_t>(img) + k_cam_rva;
+    ptrs[ptr_count++] = reinterpret_cast<std::uint64_t>(img) + k_render_rva;
+    ptrs[ptr_count++] = reinterpret_cast<std::uint64_t>(img) + 0x4C00;
+
+    // MatrixSetter (16B) & BoolSetter (19B)
+    const std::uint8_t mat_head[16] = {
+        0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
+        0xEC, 0x20, 0x48, 0x8B, 0xFA, 0x48, 0x8B, 0xD9,
+    };
+    const std::uint8_t bool_head[19] = {
+        0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20,
+        0x0F, 0xB6, 0xFA, 0x48, 0x8B, 0xD9, 0x48, 0x85, 0xC9,
+    };
+    std::memcpy(img + k_mat_rva, mat_head, sizeof(mat_head));
+    std::memcpy(img + k_bool_rva, bool_head, sizeof(bool_head));
+
+    // ConfigureJitteredProjectionMatrix @ k_cam_rva:
+    //   m_FrameIndex @ 0x58 (load 8B + store 89)
+    //   m_RenderSize @ 0x60 (movsd F2 0F 10 -> cvtdq2ps 0F 5B -> divps 0F 5E -> mov [rcx+0x28], rax)
+    //   Halton 81 FA FE FF FF 7F
+    //   call MatrixSetter ; xor edx, edx ; call BoolSetter
+    std::uint8_t *cam = img + k_cam_rva;
+    std::size_t cp = 0;
+    cam[cp++] = 0x8B; cam[cp++] = 0x41; cam[cp++] = 0x58;                   // mov eax, [rcx+0x58]
+    cam[cp++] = 0x89; cam[cp++] = 0x41; cam[cp++] = 0x58;                   // mov [rcx+0x58], eax
+    cam[cp++] = 0x81; cam[cp++] = 0xFA; cam[cp++] = 0xFE; cam[cp++] = 0xFF; cam[cp++] = 0xFF; cam[cp++] = 0x7F;
+    cam[cp++] = 0xF2; cam[cp++] = 0x0F; cam[cp++] = 0x10; cam[cp++] = 0x41; cam[cp++] = 0x60; // movsd xmm0, [rcx+0x60]
+    cam[cp++] = 0x0F; cam[cp++] = 0x5B; cam[cp++] = 0xC0;                   // cvtdq2ps xmm0, xmm0
+    cam[cp++] = 0x0F; cam[cp++] = 0x5E; cam[cp++] = 0xC1;                   // divps xmm0, xmm1
+    cam[cp++] = 0x48; cam[cp++] = 0x89; cam[cp++] = 0x41; cam[cp++] = 0x28; // mov [rcx+0x28], rax
+    auto emit_call = [&](std::uint32_t fn_rva, std::uint32_t target_rva) {
+        cam[cp++] = 0xE8;
+        const std::int32_t rel = static_cast<std::int32_t>(target_rva) -
+            static_cast<std::int32_t>(fn_rva + cp + 4);
+        std::memcpy(cam + cp, &rel, 4);
+        cp += 4;
+    };
+    emit_call(k_cam_rva, k_mat_rva);
+    cam[cp++] = 0x31; cam[cp++] = 0xD2; // xor edx, edx
+    emit_call(k_cam_rva, k_bool_rva);
+
+    // FFX_FSR2::Render @ k_render_rva:
+    //   mov ecx, 0x19 ; cmove eax, ecx ; mov eax, [rbx+0x70] ; mov ecx, [rbx+0x74]
+    const std::uint8_t render_body[] = {
+        0xB9, 0x19, 0x00, 0x00, 0x00,       // mov ecx, 0x19
+        0x0F, 0x44, 0xC1,                   // cmove eax, ecx
+        0x8B, 0x43, 0x70,                   // mov eax, [rbx+0x70]
+        0x8B, 0x4B, 0x74,                   // mov ecx, [rbx+0x74]
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+    };
+    std::memcpy(img + k_render_rva, render_body, sizeof(render_body));
+
+    il2cpp_callsite::SemanticCallsite out {};
+    const bool ok = il2cpp_callsite::detect_ffx12_callsite(reinterpret_cast<std::uint64_t>(img), out);
+    CHECK(ok, "synthetic PE: detect_ffx12_callsite succeeds");
+    CHECK(out.camera_rva == k_cam_rva, "synthetic PE: camera_rva exact");
+    CHECK(out.render_rva == k_render_rva, "synthetic PE: render_rva exact");
+    CHECK(out.projection_setter_rva == k_mat_rva, "synthetic PE: projection_setter_rva exact");
+    CHECK(out.bool_setter_rva == k_bool_rva, "synthetic PE: bool_setter_rva exact");
+    CHECK(out.offsets.valid && out.offsets.jitter == 0x28 && out.offsets.frame_index == 0x58 &&
+              out.offsets.render_size == 0x60 && out.offsets.display_size == 0x70,
+          "synthetic PE: all 4 dynamic offsets exact");
+
+    // 负例：BoolSetter 序言不匹配 -> 失败
+    img[k_bool_rva + 10] = 0x48;
+    CHECK(!il2cpp_callsite::detect_ffx12_callsite(reinterpret_cast<std::uint64_t>(img), out),
+          "synthetic PE: mismatched BoolSetter rejected");
+    img[k_bool_rva + 10] = 0x0F;
+
+    // 负例：Render 歧义（窗口内出现第二个匹配函数）-> 失败
+    std::memcpy(img + k_dup_render_rva, render_body, sizeof(render_body));
+    ptrs[ptr_count++] = reinterpret_cast<std::uint64_t>(img) + k_dup_render_rva;
+    CHECK(!il2cpp_callsite::detect_ffx12_callsite(reinterpret_cast<std::uint64_t>(img), out),
+          "synthetic PE: ambiguous Render rejected");
+
+    VirtualFree(img, 0, MEM_RELEASE);
+}
+
 int main()
 {
     std::printf("Il2CppCallSiteHookTest\n");
     setup_pages();
+    run_prologue_decoder_tests();
     run_verify_failure();
     run_install_reason_test();
+    run_dynamic_offsets_and_bad_offsets_test();
     run_test(false); // observe
     run_test(true);  // skip
     run_shutdown_skip_when_overwritten_test();
     run_per_instance_test();
     run_camera_hook_test();
+    run_synthetic_pe_detect_test();
     VirtualFree(g_base, 0, MEM_RELEASE);
     std::printf(failures == 0 ? "ALL PASS\n" : "FAILURES: %d\n", failures);
     return failures == 0 ? 0 : 1;

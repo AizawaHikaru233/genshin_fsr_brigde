@@ -1,4 +1,5 @@
 #include "TransparentJitterHook.h"
+#include "Il2CppCallSiteHook.h"
 #include "PerfProbe.h"
 
 #include <Windows.h>
@@ -17,15 +18,6 @@ namespace
 // "校验后还原"必须共用同一构造，否则 shutdown 永远判定不匹配 → 静默不还原。
 constexpr std::size_t k_patch_len = 16;
 constexpr std::size_t k_stub_len = 96;
-
-// ---- 锚点：FFX_FSR2.ConfigureJitteredProjectionMatrix 的序言（14 字节）----
-// push r15; push r14; push rsi; push rdi; push rbx; sub rsp,0x140
-// 与 Il2CppCallSiteHook.cpp 的 k_camera_head 相同（那边用它装相机钩子）。
-constexpr std::size_t k_camera_head_len = 14;
-constexpr std::uint8_t k_camera_head[k_camera_head_len] = {
-    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53,
-    0x48, 0x81, 0xEC, 0x40, 0x01, 0x00, 0x00,
-};
 
 // ---- 调用点分类签名 ----
 // 两者共享前 10 字节（mov [rsp+8],rbx; push rdi; sub rsp,0x20），第 10 字节起分叉：
@@ -109,6 +101,21 @@ bool safe_head_match(const std::uint8_t *p, const std::uint8_t *expected, std::s
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
         return false;
+    }
+}
+
+// 2026-12-16（跨版本语义适配）：SEH 保护的锚点序言解码，避免未提交页 AV 且不依赖固定 14B 字节。
+std::size_t safe_decode_camera_prologue(const std::uint8_t *code, std::size_t avail)
+{
+    if (code == nullptr || avail < 8u)
+        return 0;
+    __try
+    {
+        return il2cpp_callsite::decode_safe_prologue_len(code, avail, 8u, 24u);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return 0;
     }
 }
 
@@ -403,10 +410,11 @@ bool install(std::uint64_t exe_base, const Config &cfg, const char **out_reason)
         return fail("bad_image_size");
 
     const auto *base = reinterpret_cast<const std::uint8_t *>(exe_base);
-    // 锚点序言校验（RVA 或版本不匹配时安全放弃 —— 绝不盲 patch）。
-    // 用 SEH 版本读：camera_rva 可能落在 SizeOfImage 内但**未提交**的页上
-    //（配置兜底 RVA 对不上版本时就是这种情形），裸 memcmp 会直接把游戏打崩在启动路径。
-    if (!safe_head_match(base + cfg.camera_rva, k_camera_head, k_camera_head_len))
+    // 2026-12-16（跨版本语义适配）：用 RIP 无关序言解码校验锚点至少含 8 字节合法序言
+    // （不再写死 14B k_camera_head），拒绝 0xCC/0x00/RIP 相对等非序言，且受 SEH 保护。
+    const std::uint64_t avail_u64 = cfg.image_size - cfg.camera_rva;
+    const std::size_t avail = static_cast<std::size_t>(avail_u64 < 64u ? avail_u64 : 64u);
+    if (safe_decode_camera_prologue(base + cfg.camera_rva, avail) < 8u)
         return fail("camera_prologue_mismatch");
 
     std::uint32_t setter_rva = 0;

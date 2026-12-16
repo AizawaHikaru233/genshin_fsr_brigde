@@ -420,6 +420,72 @@ void run_force_tests()
           "force: 还原后即使 force 曾开着也不再改写真参");
 }
 
+void run_prologue_variant_tests()
+{
+    using namespace transparent_jitter;
+    std::uint8_t saved_head[24] {};
+    std::memcpy(saved_head, g_image + k_anchor_rva, sizeof(saved_head));
+
+    Config cfg;
+    cfg.hook = true;
+    cfg.force = false;
+    cfg.camera_rva = k_anchor_rva;
+    cfg.image_size = k_image_size;
+    cfg.anchor_source = "feature";
+    const char *reason = nullptr;
+
+    // 1) 正例：12B 序言（不写死 14B k_camera_head）
+    const std::uint8_t p12[12] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53};
+    std::memset(g_image + k_anchor_rva, 0x90, 24);
+    std::memcpy(g_image + k_anchor_rva, p12, sizeof(p12));
+    CHECK(install(reinterpret_cast<std::uint64_t>(g_image), cfg, &reason),
+          "prologue_variant: 12B 锚点序言可安装");
+    shutdown();
+
+    // 2) 正例：17B 序言
+    const std::uint8_t p17[17] = {
+        0x48, 0x89, 0x5C, 0x24, 0x08,
+        0x48, 0x89, 0x6C, 0x24, 0x10,
+        0x48, 0x81, 0xEC, 0x20, 0x01, 0x00, 0x00,
+    };
+    std::memset(g_image + k_anchor_rva, 0x90, 24);
+    std::memcpy(g_image + k_anchor_rva, p17, sizeof(p17));
+    CHECK(install(reinterpret_cast<std::uint64_t>(g_image), cfg, &reason),
+          "prologue_variant: 17B 锚点序言可安装");
+    shutdown();
+
+    // 3) 负例：0xCC / 0x00 / RIP 相对非序言均被拒且不改目标字节
+    const std::uint8_t bad_cc[16] = {0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC};
+    std::memcpy(g_image + k_anchor_rva, bad_cc, sizeof(bad_cc));
+    reason = nullptr;
+    CHECK(!install(reinterpret_cast<std::uint64_t>(g_image), cfg, &reason),
+          "prologue_variant: 0xCC 非序言被拒");
+    CHECK(reason != nullptr && std::strcmp(reason, "camera_prologue_mismatch") == 0,
+          "prologue_variant: 0xCC 报告 camera_prologue_mismatch");
+
+    const std::uint8_t bad_zero[16] {};
+    std::memcpy(g_image + k_anchor_rva, bad_zero, sizeof(bad_zero));
+    reason = nullptr;
+    CHECK(!install(reinterpret_cast<std::uint64_t>(g_image), cfg, &reason),
+          "prologue_variant: 0x00 非序言被拒");
+    CHECK(reason != nullptr && std::strcmp(reason, "camera_prologue_mismatch") == 0,
+          "prologue_variant: 0x00 报告 camera_prologue_mismatch");
+
+    const std::uint8_t bad_rip[16] = {
+        0x48, 0x89, 0x05, 0x11, 0x22, 0x33, 0x44, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x90,
+    };
+    std::memcpy(g_image + k_anchor_rva, bad_rip, sizeof(bad_rip));
+    reason = nullptr;
+    CHECK(!install(reinterpret_cast<std::uint64_t>(g_image), cfg, &reason),
+          "prologue_variant: RIP 相对非序言被拒");
+    CHECK(reason != nullptr && std::strcmp(reason, "camera_prologue_mismatch") == 0,
+          "prologue_variant: RIP 相对报告 camera_prologue_mismatch");
+    CHECK(std::memcmp(g_image + k_flag_rva, k_flag_head, sizeof(k_flag_head)) == 0,
+          "prologue_variant: 拒绝安装时零字节修改目标");
+
+    std::memcpy(g_image + k_anchor_rva, saved_head, sizeof(saved_head));
+}
+
 } // namespace
 
 int main()
@@ -429,6 +495,7 @@ int main()
     run_locate_tests();
     run_install_tests();
     run_force_tests();
+    run_prologue_variant_tests();
     if (failures == 0)
         std::printf("ALL PASS (%d checks)\n", checks);
     else

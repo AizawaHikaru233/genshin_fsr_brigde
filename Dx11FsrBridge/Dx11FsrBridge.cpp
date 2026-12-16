@@ -276,15 +276,15 @@ struct Config
     // jitter/触发链，勿与 Fsr2TranslationMode=2 同开）。
     bool fsr2_il2cpp_hook = false;
     bool fsr2_il2cpp_skip_render = false;
-    std::uint32_t fsr2_il2cpp_render_rva = 0x06B59670;
-    std::uint32_t fsr2_il2cpp_ucb_rva = 0x06B59600;
+    std::uint32_t fsr2_il2cpp_render_rva = 0;
+    std::uint32_t fsr2_il2cpp_ucb_rva = 0;
     // 2026-08-26（AA 修复）：抓取游戏真实相机参数（near/far/FOV，RE 未确定）——
     // ConfigureJitteredProjectionMatrix(camera) 每帧被 OnPreCull 调用。
     bool ffx12_probe_camera = true;
     bool ffx12_camera_hook = false;    // 只在已验证完整序言后显式启用
-    std::uint32_t ffx12_camera_rva = 0x06B558D0;
+    std::uint32_t ffx12_camera_rva = 0;
     bool ffx12_projection_hook = false; // 观察已构造的 Camera projection matrix
-    std::uint32_t ffx12_projection_setter_rva = 0x013DC510;
+    std::uint32_t ffx12_projection_setter_rva = 0;
     // 【正式功能】透明队列抖动修复（TransparentJitter，默认**开**）。
     // 强制 Camera.set_useJitteredProjectionMatrixForTransparentRendering 的实参为 true，
     // 让透明队列物件参与超分的时间重建（修复翅膀水晶羽片 / 月环边缘硬阶梯）。
@@ -4595,13 +4595,12 @@ void load_config()
             return fallback;
         }
     };
-    g_config.fsr2_il2cpp_render_rva = read_hex_rva(L"Fsr2Il2CppRenderRva", 0x06B59670);
-    g_config.fsr2_il2cpp_ucb_rva = read_hex_rva(L"Fsr2Il2CppUcbRva", 0x06B59600);
-    g_config.ffx12_camera_rva = read_hex_rva(L"Ffx12CameraRva", 0x06B558D0);
+    // 2026-12-16（跨版本语义适配）：默认兜底 RVA 归零，仅保留作显式 ini 手工覆盖口。
+    g_config.fsr2_il2cpp_render_rva = read_hex_rva(L"Fsr2Il2CppRenderRva", 0);
+    g_config.fsr2_il2cpp_ucb_rva = read_hex_rva(L"Fsr2Il2CppUcbRva", 0);
+    g_config.ffx12_camera_rva = read_hex_rva(L"Ffx12CameraRva", 0);
     g_config.ffx12_projection_setter_rva =
-        read_hex_rva(L"Ffx12ProjectionSetterRva", 0x013DC510);
-    // 国际服（GenshinImpact.exe——打包偏移不同）RVA 覆盖：g_MethodPointers
-    // 30 方法 gap 匹配唯一命中（Render 0x06B580D0 / UCB 0x06B58060 / Camera 0x06B54420）
+        read_hex_rva(L"Ffx12ProjectionSetterRva", 0);
     {
         wchar_t exe_path[MAX_PATH] {};
         if (GetModuleFileNameW(nullptr, exe_path, MAX_PATH) > 0)
@@ -4612,9 +4611,9 @@ void load_config()
             if (exe_name.find(L"genshinimpact") != std::wstring::npos ||
                 exe_name.find(L"global") != std::wstring::npos)
             {
-                g_config.fsr2_il2cpp_render_rva = read_hex_rva(L"Fsr2Il2CppRenderRvaGlobal", 0x06B580D0);
-                g_config.fsr2_il2cpp_ucb_rva = read_hex_rva(L"Fsr2Il2CppUcbRvaGlobal", 0x06B58060);
-                g_config.ffx12_camera_rva = read_hex_rva(L"Ffx12CameraRvaGlobal", 0x06B54420);
+                g_config.fsr2_il2cpp_render_rva = read_hex_rva(L"Fsr2Il2CppRenderRvaGlobal", 0);
+                g_config.fsr2_il2cpp_ucb_rva = read_hex_rva(L"Fsr2Il2CppUcbRvaGlobal", 0);
+                g_config.ffx12_camera_rva = read_hex_rva(L"Ffx12CameraRvaGlobal", 0);
             }
         }
     }
@@ -18229,23 +18228,35 @@ static void route_from_d3d11_device(ID3D11Device *d3d11_device)
 struct Il2CppRvaCache
 {
     bool detected = false;
-    std::uint32_t render = 0;
-    std::uint32_t ucb = 0;
-    std::uint32_t camera = 0;
+    il2cpp_callsite::SemanticCallsite callsite {};
 };
 
-const Il2CppRvaCache &il2cpp_rva_cache()
+// 2026-12-16（跨版本语义适配）：互斥保护的可重试缓存。
+// 若初始化早期代码页尚未提交导致扫描失败，后续 RenderScaleMenu 重试时可再次触发扫描；
+// 一旦成功即永久缓存。
+Il2CppRvaCache il2cpp_rva_cache()
 {
-    // 线程安全的神奇静态：只在第一次调用时做特征识别，之后直接返回缓存。
-    static const Il2CppRvaCache cache = []()
-        {
-            Il2CppRvaCache result;
-            const std::uint64_t base = reinterpret_cast<std::uint64_t>(GetModuleHandleW(nullptr));
-            result.detected =
-                il2cpp_callsite::detect_ffx12_method_rvas(base, result.render, result.ucb, result.camera);
-            return result;
-        }();
-    return cache;
+    static std::mutex s_cache_mutex;
+    static Il2CppRvaCache s_cache {};
+    std::lock_guard lock(s_cache_mutex);
+    if (s_cache.detected)
+        return s_cache;
+    const std::uint64_t base = reinterpret_cast<std::uint64_t>(GetModuleHandleW(nullptr));
+    il2cpp_callsite::SemanticCallsite detected {};
+    if (il2cpp_callsite::detect_ffx12_callsite(base, detected))
+    {
+        s_cache.detected = true;
+        s_cache.callsite = detected;
+    }
+    return s_cache;
+}
+
+std::uint32_t provide_fsr2_render_rva()
+{
+    const Il2CppRvaCache cache = il2cpp_rva_cache();
+    if (cache.detected && cache.callsite.render_rva != 0)
+        return cache.callsite.render_rva;
+    return g_config.fsr2_il2cpp_render_rva;
 }
 
 // 主模块的 SizeOfImage（候选目标越界检查用）。失败返回 0（调用方据此拒绝安装）。
@@ -18508,18 +18519,25 @@ void initialize()
         hook_cfg.capture_projection = g_config.ffx12_projection_hook;
         hook_cfg.projection_setter_rva = g_config.ffx12_projection_setter_rva;
         const std::uint64_t exe_base = reinterpret_cast<std::uint64_t>(GetModuleHandleW(nullptr));
-        // 特征识别优先（不依赖硬编码 RVA——国服/国际服/版本更新通用）：
-        // g_MethodPointers + FFX_FSR2 30 方法尺寸序列 gap 匹配；失败用配置（硬编码兜底）。
-        // 结果走缓存：TransparentJitter 修复用同一个锚点（见 il2cpp_rva_cache 的注释）。
-        const Il2CppRvaCache &detected = il2cpp_rva_cache();
+        // 特征识别优先（不依赖硬编码 RVA——国服/国际服/版本更新通用）。
+        // 结果走可重试缓存：TransparentJitter 与 RenderScaleMenu 共用同一锚点。
+        const Il2CppRvaCache detected = il2cpp_rva_cache();
         if (detected.detected)
         {
-            hook_cfg.render_rva = detected.render;
-            hook_cfg.update_cmd_buffer_rva = detected.ucb;
-            hook_cfg.camera_rva = detected.camera;
-            LOG_INFO(blog::cat::hook, "fsr2_il2cpp_rva_feature_match render=" + hex64(detected.render) +
-                " ucb=" + hex64(detected.ucb) +
-                " camera=" + hex64(detected.camera));
+            hook_cfg.render_rva = detected.callsite.render_rva;
+            hook_cfg.update_cmd_buffer_rva = detected.callsite.ucb_rva;
+            hook_cfg.camera_rva = detected.callsite.camera_rva;
+            if (detected.callsite.projection_setter_rva != 0)
+                hook_cfg.projection_setter_rva = detected.callsite.projection_setter_rva;
+            hook_cfg.offsets = detected.callsite.offsets;
+            LOG_INFO(blog::cat::hook, "fsr2_il2cpp_rva_feature_match render=" + hex64(detected.callsite.render_rva) +
+                " camera=" + hex64(detected.callsite.camera_rva) +
+                " bool_setter=" + hex64(detected.callsite.bool_setter_rva) +
+                " proj_setter=" + hex64(detected.callsite.projection_setter_rva) +
+                " jitter=" + hex64(detected.callsite.offsets.jitter) +
+                " frame_index=" + hex64(detected.callsite.offsets.frame_index) +
+                " render_size=" + hex64(detected.callsite.offsets.render_size) +
+                " display_size=" + hex64(detected.callsite.offsets.display_size));
         }
         LOG_DEBUG(blog::cat::upscale, "ffx12_camera_config probe=" +
             std::to_string(g_config.ffx12_probe_camera ? 1 : 0) +
@@ -18536,9 +18554,17 @@ void initialize()
         }
         const char *install_reason = nullptr;
         if (il2cpp_callsite::install(exe_base, hook_cfg, &install_reason))
+        {
+            il2cpp_callsite::FieldOffsets active_off {};
+            il2cpp_callsite::active_offsets(active_off);
             LOG_INFO(blog::cat::hook, "fsr2_il2cpp_hook_installed mode=" +
                 (g_config.fsr2_il2cpp_skip_render ? std::string("skip") : std::string("observe")) +
-                " render_va=" + hex64(exe_base + hook_cfg.render_rva));
+                " render_va=" + hex64(exe_base + hook_cfg.render_rva) +
+                " layout=semantic jitter=" + hex64(active_off.jitter) +
+                " frame_index=" + hex64(active_off.frame_index) +
+                " render_size=" + hex64(active_off.render_size) +
+                " display_size=" + hex64(active_off.display_size));
+        }
         else
         {
             // ⚠️ 2026-09-23：如实带上**失败原因**。此前只有"失败了"，
@@ -18597,15 +18623,15 @@ void initialize()
     if (g_config.transparent_jitter)
     {
         const std::uint64_t jitter_base = reinterpret_cast<std::uint64_t>(GetModuleHandleW(nullptr));
-        const Il2CppRvaCache &jitter_detected = il2cpp_rva_cache();
+        const Il2CppRvaCache jitter_detected = il2cpp_rva_cache();
         transparent_jitter::Config jitter_cfg;
         // 生产路径恒为 (hook=1, force=1)：装上钩子 + 改写那一个 bool 实参。
         // `TransparentJitter=0` 已经在上面短路，所以这里没有"装钩但不改"的第三种状态。
         jitter_cfg.hook = true;
         jitter_cfg.force = true;
-        // 锚点：特征识别优先，配置 RVA 兜底（load_config 已按 exe 名套用国际服的默认值）。
-        // 无论走哪条，install 都会先用 14 字节序言校验 —— 地址错只会"拒绝安装"，不会误 patch。
-        jitter_cfg.camera_rva = jitter_detected.detected ? jitter_detected.camera : g_config.ffx12_camera_rva;
+        jitter_cfg.camera_rva = jitter_detected.detected
+            ? jitter_detected.callsite.camera_rva
+            : g_config.ffx12_camera_rva;
         jitter_cfg.image_size = main_module_image_size();
         jitter_cfg.anchor_source = jitter_detected.detected ? "feature" : "config";
         // 2026-11-23（诊断探针）：注册前后各一条 —— 把"注册动作执行过"与"注册之后 sink 确实非空"
@@ -18755,13 +18781,15 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         DisableThreadLibraryCalls(module);
         initialize_once();
         if (g_active)
-            initialize_render_scale_menu(module, &log_line, g_config.render_scale_menu);
+            initialize_render_scale_menu(module, &log_line, g_config.render_scale_menu,
+                                         &provide_fsr2_render_rva);
         // 注册到 CRT 退出流程：进程正常退出时在这里做真正的资源释放。
         // 注册失败不致命（退化为"交给 OS 回收"，与旧行为一致）。
         std::atexit(&final_shutdown);
     }
     else if (reason == DLL_PROCESS_DETACH)
     {
+        request_render_scale_menu_shutdown();
         // 2026-11-23（诊断探针）：DETACH 体第一行。本行有输出 = DETACH 确实被调用过；
         // 与 atexit_final_* 的时间戳合起来，可核对"DETACH 体在前、atexit 在后"这一顺序。
         tjtrace::write("detach_enter", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);

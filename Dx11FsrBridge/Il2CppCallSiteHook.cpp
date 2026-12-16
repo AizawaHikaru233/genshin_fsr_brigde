@@ -15,17 +15,9 @@ namespace il2cpp_callsite
 namespace
 {
 
-constexpr std::size_t k_patch_len = 12;
-constexpr std::size_t k_stub_len = 64;
-// ConfigureJitteredProjectionMatrix starts with seven pushes followed by
-// `sub rsp, 0x140` (7 bytes).  A 12-byte patch cuts that instruction, so the
-// camera hook needs an independent 14-byte trampoline boundary.
-constexpr std::size_t k_camera_patch_len = 14;
+constexpr std::size_t k_max_patch_len = 24;
+constexpr std::size_t k_stub_len = 96;
 constexpr std::size_t k_camera_stub_len = 96;
-constexpr std::uint8_t k_camera_head[k_camera_patch_len] = {
-    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53,
-    0x48, 0x81, 0xEC, 0x40, 0x01, 0x00, 0x00,
-};
 constexpr std::size_t k_projection_patch_len = 16;
 constexpr std::size_t k_projection_stub_len = 96;
 constexpr std::uint8_t k_projection_head[k_projection_patch_len] = {
@@ -33,15 +25,14 @@ constexpr std::uint8_t k_projection_head[k_projection_patch_len] = {
     0xEC, 0x20, 0x48, 0x8B, 0xFA, 0x48, 0x8B, 0xD9,
 };
 
-// 7.0 序言期望字节（实测，见 fsr2-callsite-70.md）
-// Render: push r15 r14 r13 r12 rsi rdi rbp rbx
+// 7.0 序言期望字节（供 scan_render_candidates 与显式 UCB 校验兼容路径使用）
 constexpr std::uint8_t k_render_head[12] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53};
-// UpdateCommandBuffer: push rsi rdi rbp rbx; sub rsp,0x28
 constexpr std::uint8_t k_ucb_head[8] = {0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28};
 
 // ---- 2026-08-26（AA 修复）：相机参数捕获全局（声明须在 shutdown() 之前）----
 std::uint8_t *g_camera_render = nullptr;
-std::uint8_t g_camera_saved[k_camera_patch_len] {};
+std::uint8_t g_camera_saved[k_max_patch_len] {};
+std::size_t g_camera_patch_len = 0;
 std::uint8_t *g_camera_stub = nullptr;
 std::atomic_bool g_camera_active { false };
 float g_camera_buf[64] {};
@@ -59,9 +50,11 @@ std::atomic_uint64_t g_projection_generation { 0 };
 std::mutex g_projection_mutex;
 
 std::uint8_t *g_render = nullptr;
-std::uint8_t g_saved[k_patch_len] {};
+std::uint8_t g_saved[k_max_patch_len] {};
+std::size_t g_render_patch_len = 0;
 std::uint8_t *g_stub = nullptr;
 std::atomic_bool g_active { false };
+FieldOffsets g_offsets {};
 std::atomic_uint64_t g_render_calls { 0 };
 std::atomic_uint64_t g_params_generation { 0 };
 CapturedParams g_params {};
@@ -91,19 +84,19 @@ __declspec(noinline) void on_render_enter(void *this_ptr, void *context_ptr)
     perf_probe::Scope perf_scope(perf_probe::Segment::il2cpp_observer);
 #endif
     g_render_calls.fetch_add(1, std::memory_order_relaxed);
-    if (this_ptr != nullptr)
+    if (this_ptr != nullptr && g_offsets.valid)
     {
         const auto *p = static_cast<const std::uint8_t *>(this_ptr);
         CapturedParams cp {};
         cp.instance = reinterpret_cast<std::uint64_t>(this_ptr);
         cp.context = reinterpret_cast<std::uint64_t>(context_ptr);
-        std::memcpy(&cp.render_w, p + 0x58, 4);
-        std::memcpy(&cp.render_h, p + 0x5C, 4);
-        std::memcpy(&cp.display_w, p + 0x68, 4);
-        std::memcpy(&cp.display_h, p + 0x6C, 4);
-        std::memcpy(&cp.frame_index, p + 0x50, 4);
-        std::memcpy(&cp.jitter_x, p + 0x24, 4);
-        std::memcpy(&cp.jitter_y, p + 0x28, 4);
+        std::memcpy(&cp.render_w, p + g_offsets.render_size, 4);
+        std::memcpy(&cp.render_h, p + g_offsets.render_size + 4, 4);
+        std::memcpy(&cp.display_w, p + g_offsets.display_size, 4);
+        std::memcpy(&cp.display_h, p + g_offsets.display_size + 4, 4);
+        std::memcpy(&cp.frame_index, p + g_offsets.frame_index, 4);
+        std::memcpy(&cp.jitter_x, p + g_offsets.jitter, 4);
+        std::memcpy(&cp.jitter_y, p + g_offsets.jitter + 4, 4);
         // 按实例记录（保持全局兼容 + 每实例代次）
         //
         // ⚠️ 数据竞争修复（2026-09-19）：
@@ -178,13 +171,13 @@ void write_u64(std::uint8_t *dst, std::uint64_t value)
 //
 // 因此改为 void + **编译期断言**（比运行时 bool 更强，且零运行时成本）：
 // 让"stub 放不下"在**编译期**就失败，而不是留一个永远为 true 的返回值。
-void build_stub(bool skip_render, std::uint8_t *render, std::uint8_t *stub)
+void build_stub(bool skip_render, std::uint8_t *render, std::uint8_t *stub, std::size_t patch_len)
 {
     // 逐项长度（与下方指令序列一一对应，改动时编译器会强制同步）
     constexpr std::size_t k_prologue = 4 + 5 + 5 + 10 + 2;   // sub rsp / 两次 save / mov rax+call rax
-    constexpr std::size_t k_observe_extra = 5 + 5 + 4 + k_patch_len + 10 + 2;
+    constexpr std::size_t k_observe_extra_max = 5 + 5 + 4 + k_max_patch_len + 10 + 2;
     constexpr std::size_t k_skip_extra = 4 + 1;
-    static_assert(k_prologue + k_observe_extra <= k_stub_len,
+    static_assert(k_prologue + k_observe_extra_max <= k_stub_len,
                   "observe stub 超出 k_stub_len —— 同步调整 k_stub_len");
     static_assert(k_prologue + k_skip_extra <= k_stub_len,
                   "skip stub 超出 k_stub_len —— 同步调整 k_stub_len");
@@ -209,12 +202,12 @@ void build_stub(bool skip_render, std::uint8_t *render, std::uint8_t *stub)
         stub[p++] = 0x48; stub[p++] = 0x8B; stub[p++] = 0x54; stub[p++] = 0x24; stub[p++] = 0x28;
         // add rsp, 0x38
         stub[p++] = 0x48; stub[p++] = 0x83; stub[p++] = 0xC4; stub[p++] = 0x38;
-        // 原 12 字节序言
-        std::memcpy(stub + p, g_saved, k_patch_len);
-        p += k_patch_len;
-        // mov rax, render+12; jmp rax
+        // 原序言
+        std::memcpy(stub + p, g_saved, patch_len);
+        p += patch_len;
+        // mov rax, render+patch_len; jmp rax
         stub[p++] = 0x48; stub[p++] = 0xB8;
-        write_u64(stub + p, reinterpret_cast<std::uint64_t>(render) + k_patch_len);
+        write_u64(stub + p, reinterpret_cast<std::uint64_t>(render) + patch_len);
         p += 8;
         stub[p++] = 0xFF; stub[p++] = 0xE0;
     }
@@ -282,6 +275,574 @@ bool fail_install(const char *reason, const char **out_reason)
     return false;
 }
 
+// 无 C++ 栈展开对象的 SEH 读取与解码 helper（避免 MSVC C2712）
+bool safe_copy_bytes(const void *src, void *dst, std::size_t len)
+{
+    if (src == nullptr || dst == nullptr || len == 0)
+        return false;
+    __try
+    {
+        std::memcpy(dst, src, len);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+bool safe_head_match(const std::uint8_t *p, const std::uint8_t *expected, std::size_t n)
+{
+    if (p == nullptr || expected == nullptr || n == 0)
+        return false;
+    __try
+    {
+        return std::memcmp(p, expected, n) == 0;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+std::size_t safe_decode_prologue_len(const std::uint8_t *code, std::size_t avail,
+                                     std::size_t min_len, std::size_t max_len)
+{
+    if (code == nullptr)
+        return 0;
+    __try
+    {
+        return decode_safe_prologue_len(code, avail, min_len, max_len);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return 0;
+    }
+}
+
+bool safe_scan_rvas_chunk(const std::uint64_t *ptrs, std::size_t count,
+                          std::uint64_t il2_lo_va, std::uint64_t il2_hi_va,
+                          std::uint64_t exe_base,
+                          std::uint32_t *out_rvas, std::size_t out_cap, std::size_t &out_count)
+{
+    out_count = 0;
+    __try
+    {
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            const std::uint64_t v = ptrs[i];
+            if (v >= il2_lo_va && v < il2_hi_va && out_count < out_cap)
+                out_rvas[out_count++] = static_cast<std::uint32_t>(v - exe_base);
+        }
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+bool is_readable_range(std::uintptr_t addr, std::size_t len, bool require_exec)
+{
+    if (addr == 0 || len == 0)
+        return false;
+    std::uintptr_t cur = addr;
+    const std::uintptr_t end = addr + len;
+    if (end < addr)
+        return false;
+    while (cur < end)
+    {
+        MEMORY_BASIC_INFORMATION mbi {};
+        if (VirtualQuery(reinterpret_cast<const void *>(cur), &mbi, sizeof(mbi)) != sizeof(mbi) ||
+            mbi.RegionSize == 0)
+            return false;
+        if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0)
+            return false;
+        const DWORD mask = require_exec
+            ? (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
+            : (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+               PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY);
+        if ((mbi.Protect & mask) == 0)
+            return false;
+        const std::uintptr_t region_end =
+            reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (region_end <= cur)
+            return false;
+        cur = region_end;
+    }
+    return true;
+}
+
+bool read_committed_range(std::uint64_t exe_base, std::uint32_t rva, std::size_t size,
+                          bool require_exec, std::vector<std::uint8_t> &out)
+{
+    out.clear();
+    if (exe_base == 0 || size == 0)
+        return false;
+    const std::uintptr_t addr = static_cast<std::uintptr_t>(exe_base + rva);
+    if (!is_readable_range(addr, size, require_exec))
+        return false;
+    out.resize(size);
+    if (!safe_copy_bytes(reinterpret_cast<const void *>(addr), out.data(), size))
+    {
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
+// 解析 ModR/M 内存操作数 [reg+disp8/disp32]（排除 rsp/rbp 与 RIP 相对）
+bool decode_disp_mem_operand(const std::uint8_t *code, std::size_t len, std::size_t modrm_pos,
+                             std::uint8_t rex, std::uint8_t &out_base_reg,
+                             std::uint32_t &out_disp, std::size_t &out_after_pos)
+{
+    if (modrm_pos >= len)
+        return false;
+    const std::uint8_t modrm = code[modrm_pos];
+    const std::uint8_t mod = (modrm >> 6) & 3u;
+    const std::uint8_t rm = modrm & 7u;
+    if (mod != 1u && mod != 2u)
+        return false;
+    // rm == 4 是 SIB（rsp/r12），排除；非 REX.B 时的 rm == 5 是 rbp，排除
+    if (rm == 4u)
+        return false;
+    const std::uint8_t rex_b = (rex & 0x01u);
+    if (rex_b == 0u && rm == 5u)
+        return false;
+
+    std::int32_t disp = 0;
+    if (mod == 1u)
+    {
+        if (modrm_pos + 1 >= len)
+            return false;
+        disp = static_cast<std::int8_t>(code[modrm_pos + 1]);
+        out_after_pos = modrm_pos + 2;
+    }
+    else
+    {
+        if (modrm_pos + 4 >= len)
+            return false;
+        std::memcpy(&disp, code + modrm_pos + 1, 4);
+        out_after_pos = modrm_pos + 5;
+    }
+    if (disp < 0x10 || disp > 0x200 || (disp % 4) != 0)
+        return false;
+    out_base_reg = static_cast<std::uint8_t>(rm | (rex_b << 3));
+    out_disp = static_cast<std::uint32_t>(disp);
+    return true;
+}
+
+int parse_callsite_imm(const std::uint8_t *code, std::size_t call_offset)
+{
+    if (call_offset >= 2 && (code[call_offset - 2] == 0x31 || code[call_offset - 2] == 0x33) &&
+        code[call_offset - 1] == 0xD2)
+        return 0;
+    if (call_offset >= 2 && code[call_offset - 2] == 0xB2)
+        return static_cast<int>(code[call_offset - 1]);
+    if (call_offset >= 5 && code[call_offset - 5] == 0xBA)
+    {
+        std::int32_t imm = 0;
+        std::memcpy(&imm, code + call_offset - 4, 4);
+        return static_cast<int>(imm);
+    }
+    return -1;
+}
+
+// 从 ConfigureJitteredProjectionMatrix 函数体动态提取 m_FrameIndex / m_RenderSize / jitter
+bool extract_camera_offsets(const std::vector<std::uint8_t> &code,
+                            std::uint32_t &out_frame_index,
+                            std::uint32_t &out_render_size,
+                            std::uint32_t &out_jitter)
+{
+    out_frame_index = 0;
+    out_render_size = 0;
+    out_jitter = 0;
+    const std::size_t n = code.size();
+    if (n < 16)
+        return false;
+
+    // 1) m_FrameIndex：同一偏移在函数内同时出现 32 位 load (8B) 与 32 位 store (89，非 REX.W)
+    std::vector<std::uint32_t> loads;
+    std::vector<std::uint32_t> stores;
+    for (std::size_t i = 0; i + 2 < n; ++i)
+    {
+        std::uint8_t rex = 0;
+        std::size_t op_pos = i;
+        if ((code[i] & 0xF0u) == 0x40u)
+        {
+            rex = code[i];
+            op_pos = i + 1;
+        }
+        if (op_pos + 1 >= n)
+            continue;
+        const std::uint8_t op = code[op_pos];
+        if (op != 0x8B && op != 0x89)
+            continue;
+        if (op == 0x89 && (rex & 0x08u) != 0u)
+            continue; // 64 位写（如 jitter 整体写入），不是 int32 store
+        std::uint8_t base_reg = 0;
+        std::uint32_t disp = 0;
+        std::size_t after = 0;
+        if (!decode_disp_mem_operand(code.data(), n, op_pos + 1, rex, base_reg, disp, after))
+            continue;
+        if (op == 0x8B)
+            loads.push_back(disp);
+        else
+            stores.push_back(disp);
+    }
+    std::vector<std::uint32_t> frame_hits;
+    for (const std::uint32_t d : loads)
+    {
+        if (std::find(stores.begin(), stores.end(), d) != stores.end() &&
+            std::find(frame_hits.begin(), frame_hits.end(), d) == frame_hits.end())
+            frame_hits.push_back(d);
+    }
+    if (frame_hits.size() != 1)
+        return false;
+    out_frame_index = frame_hits[0];
+
+    // 2) m_RenderSize 与 jitter：定位 cvtdq2ps (0F 5B) + divps (0F 5E)
+    std::vector<std::uint32_t> render_size_hits;
+    std::vector<std::uint32_t> jitter_hits;
+    for (std::size_t i = 0; i + 2 < n; ++i)
+    {
+        if (code[i] != 0x0F || code[i + 1] != 0x5B)
+            continue;
+        // 往后 64B 内找 divps (0F 5E)
+        std::size_t divps_pos = 0;
+        for (std::size_t j = i + 2; j + 2 < n && j <= i + 64; ++j)
+        {
+            if (code[j] == 0x0F && code[j + 1] == 0x5E)
+            {
+                divps_pos = j;
+                break;
+            }
+        }
+        if (divps_pos == 0)
+            continue;
+
+        // 往前 48B 内找 movsd (F2 [REX] 0F 10) 或 movq (F3 [REX] 0F 7E)
+        const std::size_t rs_lo = (i >= 48) ? (i - 48) : 0;
+        for (std::size_t j = rs_lo; j + 4 < i; ++j)
+        {
+            const std::uint8_t pfx = code[j];
+            if (pfx != 0xF2 && pfx != 0xF3)
+                continue;
+            std::uint8_t rex = 0;
+            std::size_t k = j + 1;
+            if ((code[k] & 0xF0u) == 0x40u)
+            {
+                rex = code[k];
+                ++k;
+            }
+            if (k + 2 >= i)
+                continue;
+            const bool is_movsd = (pfx == 0xF2 && code[k] == 0x0F && code[k + 1] == 0x10);
+            const bool is_movq = (pfx == 0xF3 && code[k] == 0x0F && code[k + 1] == 0x7E);
+            if (!is_movsd && !is_movq)
+                continue;
+            std::uint8_t base_reg = 0;
+            std::uint32_t disp = 0;
+            std::size_t after = 0;
+            if (decode_disp_mem_operand(code.data(), n, k + 2, rex, base_reg, disp, after))
+            {
+                if (std::find(render_size_hits.begin(), render_size_hits.end(), disp) == render_size_hits.end())
+                    render_size_hits.push_back(disp);
+            }
+        }
+
+        // divps 后 48B 内找 mov [this+disp], r64 (48/49/4C/4D 89 /r) 或 movsd/movq [this+disp], xmm
+        const std::size_t jit_hi = (divps_pos + 48 < n) ? (divps_pos + 48) : n;
+        for (std::size_t j = divps_pos + 2; j + 3 < jit_hi; ++j)
+        {
+            if ((code[j] == 0x48 || code[j] == 0x49 || code[j] == 0x4C || code[j] == 0x4D) &&
+                code[j + 1] == 0x89)
+            {
+                std::uint8_t base_reg = 0;
+                std::uint32_t disp = 0;
+                std::size_t after = 0;
+                if (decode_disp_mem_operand(code.data(), n, j + 2, code[j], base_reg, disp, after))
+                {
+                    if (std::find(jitter_hits.begin(), jitter_hits.end(), disp) == jitter_hits.end())
+                        jitter_hits.push_back(disp);
+                }
+            }
+            else if (code[j] == 0xF2 || code[j] == 0x66)
+            {
+                std::uint8_t rex = 0;
+                std::size_t k = j + 1;
+                if (k < jit_hi && (code[k] & 0xF0u) == 0x40u)
+                {
+                    rex = code[k];
+                    ++k;
+                }
+                if (k + 2 >= jit_hi)
+                    continue;
+                const bool is_movsd_st = (code[j] == 0xF2 && code[k] == 0x0F && code[k + 1] == 0x11);
+                const bool is_movq_st = (code[j] == 0x66 && code[k] == 0x0F && code[k + 1] == 0xD6);
+                if (!is_movsd_st && !is_movq_st)
+                    continue;
+                std::uint8_t base_reg = 0;
+                std::uint32_t disp = 0;
+                std::size_t after = 0;
+                if (decode_disp_mem_operand(code.data(), n, k + 2, rex, base_reg, disp, after))
+                {
+                    if (std::find(jitter_hits.begin(), jitter_hits.end(), disp) == jitter_hits.end())
+                        jitter_hits.push_back(disp);
+                }
+            }
+        }
+    }
+    if (render_size_hits.size() != 1 || jitter_hits.size() != 1)
+        return false;
+    out_render_size = render_size_hits[0];
+    out_jitter = jitter_hits[0];
+    return true;
+}
+
+// 从 FFX_FSR2::Render 函数体匹配 mov r32, 0x19 + cmove 并动态提取 m_DisplaySize
+bool match_render_and_display_size(const std::vector<std::uint8_t> &code,
+                                   std::uint32_t frame_index_off,
+                                   std::uint32_t render_size_off,
+                                   std::uint32_t jitter_off,
+                                   std::uint32_t &out_display_size)
+{
+    out_display_size = 0;
+    const std::size_t n = code.size();
+    if (n < 16)
+        return false;
+
+    bool has_mov19_cmove = false;
+    for (std::size_t i = 0; i + 6 < n; ++i)
+    {
+        std::size_t mov_end = 0;
+        if (code[i] >= 0xB8 && code[i] <= 0xBF &&
+            code[i + 1] == 0x19 && code[i + 2] == 0x00 && code[i + 3] == 0x00 && code[i + 4] == 0x00)
+        {
+            mov_end = i + 5;
+        }
+        else if (i + 7 < n && code[i] == 0x41 && code[i + 1] >= 0xB8 && code[i + 1] <= 0xBF &&
+                 code[i + 2] == 0x19 && code[i + 3] == 0x00 && code[i + 4] == 0x00 && code[i + 5] == 0x00)
+        {
+            mov_end = i + 6;
+        }
+        if (mov_end == 0)
+            continue;
+        for (std::size_t j = mov_end; j + 2 < n && j <= mov_end + 32; ++j)
+        {
+            if (code[j] == 0x0F && code[j + 1] == 0x44)
+            {
+                has_mov19_cmove = true;
+                break;
+            }
+        }
+        if (has_mov19_cmove)
+            break;
+    }
+    if (!has_mov19_cmove)
+        return false;
+
+    // 匹配成对连续 32 位加载 [reg+disp] / [reg+disp+4]（同基址寄存器，排除 rsp/rbp 与已知偏移）
+    struct LoadSite
+    {
+        std::size_t pos;
+        std::uint8_t base_reg;
+        std::uint32_t disp;
+    };
+    std::vector<LoadSite> load_sites;
+    for (std::size_t i = 0; i + 2 < n; ++i)
+    {
+        std::uint8_t rex = 0;
+        std::size_t op_pos = i;
+        if ((code[i] & 0xF0u) == 0x40u)
+        {
+            rex = code[i];
+            op_pos = i + 1;
+        }
+        if (op_pos + 1 >= n || code[op_pos] != 0x8B || (rex & 0x08u) != 0u)
+            continue;
+        std::uint8_t base_reg = 0;
+        std::uint32_t disp = 0;
+        std::size_t after = 0;
+        if (!decode_disp_mem_operand(code.data(), n, op_pos + 1, rex, base_reg, disp, after))
+            continue;
+        load_sites.push_back({i, base_reg, disp});
+    }
+
+    std::vector<std::uint32_t> display_hits;
+    for (std::size_t a = 0; a < load_sites.size(); ++a)
+    {
+        const LoadSite &s1 = load_sites[a];
+        if (s1.disp == frame_index_off || s1.disp == render_size_off || s1.disp == jitter_off)
+            continue;
+        for (std::size_t b = a + 1; b < load_sites.size(); ++b)
+        {
+            const LoadSite &s2 = load_sites[b];
+            if (s2.pos - s1.pos > 64)
+                break;
+            if (s2.base_reg == s1.base_reg && s2.disp == s1.disp + 4u)
+            {
+                if (std::find(display_hits.begin(), display_hits.end(), s1.disp) == display_hits.end())
+                    display_hits.push_back(s1.disp);
+            }
+        }
+    }
+    if (display_hits.size() != 1)
+        return false;
+    out_display_size = display_hits[0];
+    return true;
+}
+
+bool collect_il2cpp_rvas(std::uint64_t exe_base, std::uint64_t &out_il2_va,
+                         std::uint64_t &out_il2_end, std::vector<std::uint32_t> &out_rvas,
+                         std::uint64_t *out_image_size = nullptr)
+{
+    out_il2_va = 0;
+    out_il2_end = 0;
+    if (out_image_size != nullptr)
+        *out_image_size = 0;
+    out_rvas.clear();
+    if (exe_base == 0)
+        return false;
+
+    IMAGE_DOS_HEADER dos {};
+    if (!safe_copy_bytes(reinterpret_cast<const void *>(exe_base), &dos, sizeof(dos)) ||
+        dos.e_magic != IMAGE_DOS_SIGNATURE)
+        return false;
+    IMAGE_NT_HEADERS64 nt {};
+    if (!safe_copy_bytes(reinterpret_cast<const void *>(exe_base + dos.e_lfanew), &nt, sizeof(nt)) ||
+        nt.Signature != IMAGE_NT_SIGNATURE || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+        nt.OptionalHeader.SizeOfImage == 0)
+        return false;
+    if (out_image_size != nullptr)
+        *out_image_size = nt.OptionalHeader.SizeOfImage;
+
+    const std::uint16_t num_sec = nt.FileHeader.NumberOfSections;
+    if (num_sec == 0 || num_sec > 96)
+        return false;
+    const std::uint64_t sec_off =
+        static_cast<std::uint64_t>(dos.e_lfanew) + FIELD_OFFSET(IMAGE_NT_HEADERS64, OptionalHeader) +
+        nt.FileHeader.SizeOfOptionalHeader;
+    std::vector<IMAGE_SECTION_HEADER> secs(num_sec);
+    if (!safe_copy_bytes(reinterpret_cast<const void *>(exe_base + sec_off),
+                         secs.data(), num_sec * sizeof(IMAGE_SECTION_HEADER)))
+        return false;
+
+    struct DataSec { std::uint64_t va, size; };
+    std::vector<DataSec> data_secs;
+    for (const IMAGE_SECTION_HEADER &s : secs)
+    {
+        char name[9] {};
+        std::memcpy(name, s.Name, 8);
+        if (std::strcmp(name, "il2cpp") == 0)
+        {
+            out_il2_va = s.VirtualAddress;
+            out_il2_end = out_il2_va + s.Misc.VirtualSize;
+        }
+        else if ((s.Characteristics & IMAGE_SCN_MEM_READ) != 0 &&
+                 !(s.Characteristics & IMAGE_SCN_MEM_EXECUTE) &&
+                 (std::strcmp(name, ".rdata") == 0 || std::strcmp(name, ".data") == 0))
+        {
+            data_secs.push_back({s.VirtualAddress, s.Misc.VirtualSize});
+        }
+    }
+    if (out_il2_va == 0 || out_il2_end <= out_il2_va || data_secs.empty())
+        return false;
+
+    const std::uint64_t il2_lo_va = exe_base + out_il2_va;
+    const std::uint64_t il2_hi_va = exe_base + out_il2_end;
+    constexpr std::size_t k_chunk_u64 = 4096;
+    std::uint32_t chunk_rvas[k_chunk_u64] {};
+
+    for (const DataSec &ds : data_secs)
+    {
+        std::uintptr_t cur = static_cast<std::uintptr_t>(exe_base + ds.va);
+        const std::uintptr_t end = cur + static_cast<std::size_t>(ds.size);
+        while (cur < end)
+        {
+            MEMORY_BASIC_INFORMATION mbi {};
+            if (VirtualQuery(reinterpret_cast<const void *>(cur), &mbi, sizeof(mbi)) != sizeof(mbi) ||
+                mbi.RegionSize == 0)
+                break;
+            const std::uintptr_t reg_lo = (std::max)(cur, reinterpret_cast<std::uintptr_t>(mbi.BaseAddress));
+            const std::uintptr_t reg_hi = (std::min)(
+                end, reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize);
+            cur = reg_hi;
+            const bool readable = (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+            if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 ||
+                !readable || reg_hi <= reg_lo)
+                continue;
+
+            const std::size_t total_u64 = static_cast<std::size_t>(reg_hi - reg_lo) / 8u;
+            const auto *ptrs = reinterpret_cast<const std::uint64_t *>(reg_lo);
+            for (std::size_t off = 0; off < total_u64; off += k_chunk_u64)
+            {
+                const std::size_t n = (std::min)(k_chunk_u64, total_u64 - off);
+                std::size_t found = 0;
+                if (safe_scan_rvas_chunk(ptrs + off, n, il2_lo_va, il2_hi_va, exe_base,
+                                         chunk_rvas, k_chunk_u64, found) && found > 0)
+                {
+                    out_rvas.insert(out_rvas.end(), chunk_rvas, chunk_rvas + found);
+                }
+            }
+        }
+    }
+
+    if (out_rvas.size() < 64)
+        return false;
+    std::sort(out_rvas.begin(), out_rvas.end());
+    out_rvas.erase(std::unique(out_rvas.begin(), out_rvas.end()), out_rvas.end());
+    return out_rvas.size() >= 64;
+}
+
+// 当 cfg.offsets 未填写时，尝试从已知 camera_rva / render_rva 在安全边界内动态解析偏移
+bool try_resolve_offsets_from_rvas(std::uint64_t exe_base, std::uint32_t camera_rva,
+                                   std::uint32_t render_rva, FieldOffsets &out)
+{
+    if (exe_base == 0 || camera_rva == 0 || render_rva == 0)
+        return false;
+
+    std::uint32_t cam_size = 0x1000;
+    std::uint32_t ren_size = 0x2000;
+    std::uint64_t il2_va = 0, il2_end = 0;
+    std::vector<std::uint32_t> rvas;
+    if (collect_il2cpp_rvas(exe_base, il2_va, il2_end, rvas))
+    {
+        auto find_size = [&](std::uint32_t rva, std::uint32_t fallback) -> std::uint32_t
+        {
+            const auto it = std::lower_bound(rvas.begin(), rvas.end(), rva);
+            if (it == rvas.end() || *it != rva)
+                return fallback;
+            const std::uint32_t next_rva = (it + 1 != rvas.end())
+                ? *(it + 1)
+                : static_cast<std::uint32_t>(il2_end);
+            const std::uint32_t sz = next_rva > rva ? (next_rva - rva) : fallback;
+            return sz <= 0x10000u ? sz : fallback;
+        };
+        cam_size = find_size(camera_rva, cam_size);
+        ren_size = find_size(render_rva, ren_size);
+    }
+
+    std::vector<std::uint8_t> cam_code;
+    std::vector<std::uint8_t> ren_code;
+    if (!read_committed_range(exe_base, camera_rva, cam_size, true, cam_code) ||
+        !read_committed_range(exe_base, render_rva, ren_size, true, ren_code))
+        return false;
+
+    FieldOffsets parsed {};
+    if (!extract_camera_offsets(cam_code, parsed.frame_index, parsed.render_size, parsed.jitter))
+        return false;
+    if (!match_render_and_display_size(ren_code, parsed.frame_index, parsed.render_size,
+                                       parsed.jitter, parsed.display_size))
+        return false;
+    parsed.valid = true;
+    if (!field_offsets_valid(parsed))
+        return false;
+    out = parsed;
+    return true;
+}
+
 // 构造写入目标的绝对跳转：`48 B8 <stub u64> FF E0`，余下用 `0x90` 填充。
 //
 // ⚠️ 三处 install（render / camera / projection）与 shutdown 的校验**必须共用本函数**。
@@ -307,40 +868,54 @@ bool install(std::uint64_t exe_base, const Config &cfg, const char **out_reason)
     if (exe_base == 0 || cfg.render_rva == 0)
         return fail_install("bad_rva", out_reason);
 
-    std::uint8_t *render = reinterpret_cast<std::uint8_t *>(exe_base + cfg.render_rva);
-    std::uint8_t *ucb = reinterpret_cast<std::uint8_t *>(exe_base + cfg.update_cmd_buffer_rva);
+    // 2026-12-16：校验字段偏移。若调用方未显式传入有效 offsets，则尝试在安全边界内动态解析。
+    FieldOffsets resolved_offsets = cfg.offsets;
+    if (!field_offsets_valid(resolved_offsets))
+    {
+        if (!try_resolve_offsets_from_rvas(exe_base, cfg.camera_rva, cfg.render_rva, resolved_offsets))
+            return fail_install("bad_field_offsets", out_reason);
+    }
 
-    // 序言验证（RVA 或版本不匹配时安全放弃）
-    if (std::memcmp(render, k_render_head, sizeof(k_render_head)) != 0)
+    std::uint8_t *render = reinterpret_cast<std::uint8_t *>(exe_base + cfg.render_rva);
+    const std::size_t patch_len = safe_decode_prologue_len(render, 64, 12, k_max_patch_len);
+    if (patch_len == 0)
         return fail_install("render_prologue_mismatch", out_reason);
-    if (ucb >= render || render - ucb != static_cast<std::ptrdiff_t>(cfg.render_rva - cfg.update_cmd_buffer_rva))
-        return fail_install("ucb_relation_mismatch", out_reason);
-    if (std::memcmp(ucb, k_ucb_head, sizeof(k_ucb_head)) != 0)
-        return fail_install("ucb_prologue_mismatch", out_reason);
+
+    // 2026-12-16：语义模式下 update_cmd_buffer_rva == 0 时跳过 UCB 校验；非零时保留兼容校验。
+    if (cfg.update_cmd_buffer_rva != 0)
+    {
+        std::uint8_t *ucb = reinterpret_cast<std::uint8_t *>(exe_base + cfg.update_cmd_buffer_rva);
+        if (ucb >= render || render - ucb != static_cast<std::ptrdiff_t>(cfg.render_rva - cfg.update_cmd_buffer_rva))
+            return fail_install("ucb_relation_mismatch", out_reason);
+        if (!safe_head_match(ucb, k_ucb_head, sizeof(k_ucb_head)))
+            return fail_install("ucb_prologue_mismatch", out_reason);
+    }
 
     // 保存原字节
     DWORD old_protect = 0;
-    if (!perf_probe::virtual_protect_counted(render, k_patch_len, PAGE_EXECUTE_READWRITE, &old_protect))
+    if (!perf_probe::virtual_protect_counted(render, patch_len, PAGE_EXECUTE_READWRITE, &old_protect))
         return fail_install("protect_failed", out_reason);
-    std::memcpy(g_saved, render, k_patch_len);
+    std::memcpy(g_saved, render, patch_len);
 
     // 分配可执行 stub
     g_stub = static_cast<std::uint8_t *>(
         VirtualAlloc(nullptr, k_stub_len, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
     if (g_stub == nullptr)
     {
-        perf_probe::virtual_protect_counted(render, k_patch_len, old_protect, &old_protect);
+        perf_probe::virtual_protect_counted(render, patch_len, old_protect, &old_protect);
         return fail_install("alloc_failed", out_reason);
     }
-    build_stub(cfg.skip_render, render, g_stub);
+    build_stub(cfg.skip_render, render, g_stub, patch_len);
 
-    // 写 12 字节绝对跳转: 48 B8 <stub> FF E0
-    std::uint8_t patch[k_patch_len] {};
-    build_jmp_patch(patch, k_patch_len, g_stub);
-    std::memcpy(render, patch, k_patch_len);
-    perf_probe::virtual_protect_counted(render, k_patch_len, old_protect, &old_protect);
-    perf_probe::flush_instruction_cache_counted(GetCurrentProcess(), render, k_patch_len);
+    // 写绝对跳转: 48 B8 <stub> FF E0 + 0x90 填充至 patch_len
+    std::uint8_t patch[k_max_patch_len] {};
+    build_jmp_patch(patch, patch_len, g_stub);
+    std::memcpy(render, patch, patch_len);
+    perf_probe::virtual_protect_counted(render, patch_len, old_protect, &old_protect);
+    perf_probe::flush_instruction_cache_counted(GetCurrentProcess(), render, patch_len);
 
+    g_render_patch_len = patch_len;
+    g_offsets = resolved_offsets;
     g_render = render;
     g_active.store(true, std::memory_order_release);
     return true;
@@ -356,21 +931,15 @@ void shutdown()
 
     // ---------------------------------------------------------------------
     // ⚠️ 2026-09-23：**校验后还原**，不再盲目 `memcpy(g_saved)`。
-    //
-    // 为什么：若期间有别的插件在我们的跳转**之上**又写了补丁（典型：OptiScaler
-    // 也 hook 同一个函数），盲目还原会**把对方的补丁抹掉** —— 对方的钩子静默失效，
-    // 且表现为"用了本桥之后另一个插件就不工作了"，极难归因。
-    // 现在：只有当前字节**仍是我们写入的那条 jmp** 时才还原；否则跳过。
-    //
-    // 注：跳过还原意味着原字节留在被 patch 状态 —— 但那正是**对方的**补丁，
-    // 保持现状才是正确行为（谁最后写谁负责）。
     // ---------------------------------------------------------------------
     const auto restore_if_ours = [](std::uint8_t *target, std::size_t len,
                                     const std::uint8_t *stub, const std::uint8_t *saved) -> bool
     {
-        if (target == nullptr)
+        if (target == nullptr || len == 0 || len > k_max_patch_len)
             return false;
-        std::uint8_t expected[k_camera_patch_len] {}; // 三者中最大
+        static_assert(k_projection_patch_len <= k_max_patch_len,
+                      "expected buffer must cover k_projection_patch_len");
+        std::uint8_t expected[k_max_patch_len] {};
         build_jmp_patch(expected, len, stub);
         if (std::memcmp(target, expected, len) != 0)
             return false; // 已被他人改写 → 不动
@@ -385,13 +954,16 @@ void shutdown()
 
     if (render_active && g_render != nullptr)
     {
-        restore_if_ours(g_render, k_patch_len, g_stub, g_saved);
+        restore_if_ours(g_render, g_render_patch_len, g_stub, g_saved);
         g_render = nullptr;
+        g_render_patch_len = 0;
+        g_offsets = FieldOffsets {};
     }
     if (camera_active && g_camera_render != nullptr)
     {
-        restore_if_ours(g_camera_render, k_camera_patch_len, g_camera_stub, g_camera_saved);
+        restore_if_ours(g_camera_render, g_camera_patch_len, g_camera_stub, g_camera_saved);
         g_camera_render = nullptr;
+        g_camera_patch_len = 0;
     }
     if (projection_active && g_projection_setter != nullptr)
     {
@@ -642,8 +1214,11 @@ __declspec(noinline) void on_camera_enter(void *this_ptr, void *camera_ptr)
 }
 
 // 构建相机捕获 stub：保存 rcx/rdx → 调 on_camera_enter → 恢复 → 透传原函数。
-bool build_camera_stub(std::uint8_t *target, std::uint8_t *stub)
+bool build_camera_stub(std::uint8_t *target, std::uint8_t *stub, std::size_t patch_len)
 {
+    constexpr std::size_t k_needed_max = 4 + 5 + 5 + 10 + 2 + 5 + 5 + 4 + k_max_patch_len + 10 + 2;
+    static_assert(k_needed_max <= k_camera_stub_len,
+                  "camera stub 超出 k_camera_stub_len —— 同步调整 k_camera_stub_len");
     const std::uint64_t observer = reinterpret_cast<std::uint64_t>(&on_camera_enter);
     std::size_t p = 0;
     // Shadow space plus two private save slots.  Saving at +0x18/+0x20 put
@@ -662,12 +1237,12 @@ bool build_camera_stub(std::uint8_t *target, std::uint8_t *stub)
     stub[p++] = 0x48; stub[p++] = 0x8B; stub[p++] = 0x54; stub[p++] = 0x24; stub[p++] = 0x28;
     // add rsp, 0x38
     stub[p++] = 0x48; stub[p++] = 0x83; stub[p++] = 0xC4; stub[p++] = 0x38;
-    // 原完整 14 字节序言
-    std::memcpy(stub + p, g_camera_saved, k_camera_patch_len);
-    p += k_camera_patch_len;
-    // mov rax, target+14; jmp rax
+    // 原序言
+    std::memcpy(stub + p, g_camera_saved, patch_len);
+    p += patch_len;
+    // mov rax, target+patch_len; jmp rax
     stub[p++] = 0x48; stub[p++] = 0xB8;
-    write_u64(stub + p, reinterpret_cast<std::uint64_t>(target) + k_camera_patch_len);
+    write_u64(stub + p, reinterpret_cast<std::uint64_t>(target) + patch_len);
     p += 8;
     stub[p++] = 0xFF; stub[p++] = 0xE0;
     while (p < k_camera_stub_len)
@@ -683,35 +1258,32 @@ bool install_camera(std::uint64_t exe_base, const Config &cfg)
         return false;
 
     std::uint8_t *target = reinterpret_cast<std::uint8_t *>(exe_base + cfg.camera_rva);
-    // 只接受经当前游戏运行时探针确认的完整序言，避免错误 RVA 或跨指令覆盖。
-    if (std::memcmp(target, k_camera_head, k_camera_patch_len) != 0)
+    const std::size_t patch_len = safe_decode_prologue_len(target, 64, 12, k_max_patch_len);
+    if (patch_len == 0)
         return false;
 
     DWORD old_protect = 0;
-    if (!perf_probe::virtual_protect_counted(target, k_camera_patch_len, PAGE_EXECUTE_READWRITE, &old_protect))
+    if (!perf_probe::virtual_protect_counted(target, patch_len, PAGE_EXECUTE_READWRITE, &old_protect))
         return false;
-    std::memcpy(g_camera_saved, target, k_camera_patch_len);
+    std::memcpy(g_camera_saved, target, patch_len);
 
     g_camera_stub = static_cast<std::uint8_t *>(
         VirtualAlloc(nullptr, k_camera_stub_len, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
     if (g_camera_stub == nullptr)
     {
-        // 2026-09-19：此处**不再**回写 g_camera_saved。
-        // 目标字节要到下面 `std::memcpy(target, patch, ...)` 才被修改，走到这里时
-        // target 仍是原始内容 → 旧实现的 memcpy 是**无效操作**（把读到的原字节
-        // 又写回去）。真正需要恢复的只有内存保护属性。
         DWORD ignored = 0;
-        perf_probe::virtual_protect_counted(target, k_camera_patch_len, old_protect, &ignored);
+        perf_probe::virtual_protect_counted(target, patch_len, old_protect, &ignored);
         return false;
     }
-    build_camera_stub(target, g_camera_stub);
+    build_camera_stub(target, g_camera_stub, patch_len);
 
-    std::uint8_t patch[k_camera_patch_len] {};
-    build_jmp_patch(patch, k_camera_patch_len, g_camera_stub);
-    std::memcpy(target, patch, k_camera_patch_len);
-    perf_probe::virtual_protect_counted(target, k_camera_patch_len, old_protect, &old_protect);
-    perf_probe::flush_instruction_cache_counted(GetCurrentProcess(), target, k_camera_patch_len);
+    std::uint8_t patch[k_max_patch_len] {};
+    build_jmp_patch(patch, patch_len, g_camera_stub);
+    std::memcpy(target, patch, patch_len);
+    perf_probe::virtual_protect_counted(target, patch_len, old_protect, &old_protect);
+    perf_probe::flush_instruction_cache_counted(GetCurrentProcess(), target, patch_len);
 
+    g_camera_patch_len = patch_len;
     g_camera_render = target;
     g_camera_active.store(true, std::memory_order_release);
     return true;
@@ -813,109 +1385,220 @@ std::size_t projection_matrix(float *out, std::size_t capacity, std::uint64_t *c
     return 16;
 }
 
-// 特征识别（优先于硬编码 RVA）：g_MethodPointers 全量指针 + FFX_FSR2 30 方法尺寸
-// 序列 gap 匹配（唯一命中——国服/国际服/版本更新通用）。内存版（游戏 exe 已加载——
-// 扫描 .rdata/.data 中指向 il2cpp 段的 u64 指针）。
+bool active_offsets(FieldOffsets &out)
+{
+    if (!g_offsets.valid)
+        return false;
+    out = g_offsets;
+    return true;
+}
+
+// 2026-12-16（跨版本语义适配）：基于跨版本语义签名定位 FFX_FSR2 方法与字段偏移。
+bool detect_ffx12_callsite(std::uint64_t exe_base, SemanticCallsite &out)
+{
+    out = SemanticCallsite {};
+    std::uint64_t il2_va = 0, il2_end = 0, image_size = 0;
+    std::vector<std::uint32_t> rvas;
+    if (!collect_il2cpp_rvas(exe_base, il2_va, il2_end, rvas, &image_size) || image_size == 0)
+        return false;
+
+    static constexpr std::uint8_t k_halton_cmp[6] = {0x81, 0xFA, 0xFE, 0xFF, 0xFF, 0x7F};
+    static constexpr std::uint8_t k_matrix_head[16] = {
+        0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
+        0xEC, 0x20, 0x48, 0x8B, 0xFA, 0x48, 0x8B, 0xD9,
+    };
+    static constexpr std::uint8_t k_bool_head[19] = {
+        0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20,
+        0x0F, 0xB6, 0xFA, 0x48, 0x8B, 0xD9, 0x48, 0x85, 0xC9,
+    };
+
+    // 1) 在 il2cpp 段通过 VirtualQuery + SEH 分块扫描 Halton 常量 81 FA FE FF FF 7F
+    std::vector<std::size_t> cam_candidates;
+    constexpr std::size_t k_chunk = 64 * 1024;
+    std::vector<std::uint8_t> buf(k_chunk + 5);
+    std::uintptr_t cur = static_cast<std::uintptr_t>(exe_base + il2_va);
+    const std::uintptr_t il2_end_ptr = static_cast<std::uintptr_t>(exe_base + il2_end);
+    while (cur < il2_end_ptr)
+    {
+        MEMORY_BASIC_INFORMATION mbi {};
+        if (VirtualQuery(reinterpret_cast<const void *>(cur), &mbi, sizeof(mbi)) != sizeof(mbi) ||
+            mbi.RegionSize == 0)
+            break;
+        const std::uintptr_t reg_lo = (std::max)(cur, reinterpret_cast<std::uintptr_t>(mbi.BaseAddress));
+        const std::uintptr_t reg_hi = (std::min)(
+            il2_end_ptr, reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize);
+        cur = reg_hi;
+        const bool exec = (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ |
+            PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+        if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 ||
+            !exec || reg_hi <= reg_lo || reg_hi - reg_lo < sizeof(k_halton_cmp))
+            continue;
+
+        const std::size_t reg_len = static_cast<std::size_t>(reg_hi - reg_lo);
+        for (std::size_t off = 0; off + sizeof(k_halton_cmp) <= reg_len; off += k_chunk)
+        {
+            const std::size_t to_copy = (std::min)(k_chunk + 5, reg_len - off);
+            if (to_copy < sizeof(k_halton_cmp))
+                break;
+            if (!safe_copy_bytes(reinterpret_cast<const void *>(reg_lo + off), buf.data(), to_copy))
+                continue;
+            const std::size_t scan_end = (off + k_chunk < reg_len) ? k_chunk : (to_copy - sizeof(k_halton_cmp) + 1);
+            for (std::size_t j = 0; j < scan_end && j + sizeof(k_halton_cmp) <= to_copy; ++j)
+            {
+                if (std::memcmp(buf.data() + j, k_halton_cmp, sizeof(k_halton_cmp)) != 0)
+                    continue;
+                const std::uint32_t hit_rva =
+                    static_cast<std::uint32_t>(reg_lo + off + j - static_cast<std::uintptr_t>(exe_base));
+                const auto it = std::upper_bound(rvas.begin(), rvas.end(), hit_rva);
+                if (it == rvas.begin())
+                    continue;
+                const std::size_t fn_idx = static_cast<std::size_t>((it - rvas.begin()) - 1);
+                if (std::find(cam_candidates.begin(), cam_candidates.end(), fn_idx) == cam_candidates.end())
+                    cam_candidates.push_back(fn_idx);
+            }
+        }
+    }
+
+    // 2) 在 Halton 候选中匹配 MatrixSetter(16B) + <=24B + imm==0 + BoolSetter(19B)
+    struct CameraMatch
+    {
+        std::size_t cam_idx = 0;
+        std::uint32_t cam_rva = 0;
+        std::uint32_t proj_rva = 0;
+        std::uint32_t bool_rva = 0;
+        std::vector<std::uint8_t> code;
+    };
+    std::vector<CameraMatch> cam_matches;
+    std::vector<std::uint8_t> target_head;
+    target_head.reserve(sizeof(k_bool_head));
+    for (const std::size_t fn_idx : cam_candidates)
+    {
+        const std::uint32_t fn_rva = rvas[fn_idx];
+        const std::uint32_t next_rva = (fn_idx + 1 < rvas.size())
+            ? rvas[fn_idx + 1]
+            : static_cast<std::uint32_t>(il2_end);
+        if (next_rva <= fn_rva || next_rva - fn_rva < 32u || next_rva - fn_rva > 0x10000u)
+            continue;
+        std::vector<std::uint8_t> code;
+        if (!read_committed_range(exe_base, fn_rva, next_rva - fn_rva, true, code))
+            continue;
+
+        struct Site { std::size_t off; std::uint32_t target; bool is_matrix; bool is_bool; int imm; };
+        std::vector<Site> sites;
+        for (std::size_t i = 0; i + 5 <= code.size(); ++i)
+        {
+            if (code[i] != 0xE8)
+                continue;
+            std::int32_t rel = 0;
+            std::memcpy(&rel, code.data() + i + 1, 4);
+            const std::int64_t target =
+                static_cast<std::int64_t>(fn_rva) + static_cast<std::int64_t>(i) + 5 + rel;
+            // 2026-12-16（跨段目标范围修正）：MatrixSetter/BoolSetter 位于 .text 节（VA 小于 il2cpp 节），
+            // 仅限定在 PE 镜像 SizeOfImage 内并通过 read_committed_range 校验可执行非保护页后读取 19 字节序言。
+            if (target <= 0 ||
+                static_cast<std::uint64_t>(target) + sizeof(k_bool_head) > image_size)
+                continue;
+            if (!read_committed_range(exe_base, static_cast<std::uint32_t>(target),
+                                      sizeof(k_bool_head), true, target_head) ||
+                target_head.size() < sizeof(k_bool_head))
+                continue;
+            const bool is_bool = (std::memcmp(target_head.data(), k_bool_head, sizeof(k_bool_head)) == 0);
+            const bool is_matrix = !is_bool &&
+                (std::memcmp(target_head.data(), k_matrix_head, sizeof(k_matrix_head)) == 0);
+            if (!is_bool && !is_matrix)
+                continue;
+            sites.push_back({i, static_cast<std::uint32_t>(target), is_matrix, is_bool,
+                             parse_callsite_imm(code.data(), i)});
+        }
+
+        std::uint32_t matched_proj = 0;
+        std::uint32_t matched_bool = 0;
+        std::size_t pair_hits = 0;
+        for (std::size_t a = 0; a < sites.size(); ++a)
+        {
+            if (!sites[a].is_matrix)
+                continue;
+            for (std::size_t b = a + 1; b < sites.size(); ++b)
+            {
+                if (sites[b].off - sites[a].off > 24u)
+                    break;
+                if (sites[b].is_bool && sites[b].imm == 0)
+                {
+                    matched_proj = sites[a].target;
+                    matched_bool = sites[b].target;
+                    ++pair_hits;
+                }
+            }
+        }
+        if (pair_hits == 1)
+            cam_matches.push_back({fn_idx, fn_rva, matched_proj, matched_bool, std::move(code)});
+    }
+    if (cam_matches.size() != 1)
+        return false;
+
+    const CameraMatch &cam = cam_matches[0];
+    FieldOffsets offsets {};
+    if (!extract_camera_offsets(cam.code, offsets.frame_index, offsets.render_size, offsets.jitter))
+        return false;
+
+    // 3) 在 [cam_idx + 1 .. cam_idx + 40] 搜索唯一 FFX_FSR2::Render 与 m_DisplaySize
+    const std::size_t win_end = (std::min)(cam.cam_idx + 41u, rvas.size());
+    struct RenderMatch
+    {
+        std::uint32_t render_rva = 0;
+        std::uint32_t display_size = 0;
+    };
+    std::vector<RenderMatch> render_matches;
+    for (std::size_t idx = cam.cam_idx + 1; idx < win_end; ++idx)
+    {
+        const std::uint32_t fn_rva = rvas[idx];
+        const std::uint32_t next_rva = (idx + 1 < rvas.size())
+            ? rvas[idx + 1]
+            : static_cast<std::uint32_t>(il2_end);
+        if (next_rva <= fn_rva || next_rva - fn_rva < 32u || next_rva - fn_rva > 0x10000u)
+            continue;
+        std::vector<std::uint8_t> code;
+        if (!read_committed_range(exe_base, fn_rva, next_rva - fn_rva, true, code))
+            continue;
+        std::uint32_t disp_sz = 0;
+        if (match_render_and_display_size(code, offsets.frame_index, offsets.render_size,
+                                          offsets.jitter, disp_sz))
+        {
+            render_matches.push_back({fn_rva, disp_sz});
+        }
+    }
+    if (render_matches.size() != 1)
+        return false;
+
+    offsets.display_size = render_matches[0].display_size;
+    offsets.valid = true;
+    if (!field_offsets_valid(offsets))
+        return false;
+
+    out.render_rva = render_matches[0].render_rva;
+    out.ucb_rva = 0;
+    out.camera_rva = cam.cam_rva;
+    out.projection_setter_rva = cam.proj_rva;
+    out.bool_setter_rva = cam.bool_rva;
+    out.offsets = offsets;
+    return true;
+}
+
+// 兼容旧调用方的包装接口
 bool detect_ffx12_method_rvas(std::uint64_t exe_base,
                               std::uint32_t &render_rva,
                               std::uint32_t &ucb_rva,
                               std::uint32_t &camera_rva)
 {
-    render_rva = ucb_rva = camera_rva = 0;
-    if (exe_base == 0)
+    render_rva = 0;
+    ucb_rva = 0;
+    camera_rva = 0;
+    SemanticCallsite cs {};
+    if (!detect_ffx12_callsite(exe_base, cs))
         return false;
-    const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(exe_base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
-        return false;
-    const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(exe_base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE)
-        return false;
-
-    const std::uint8_t *base = reinterpret_cast<const std::uint8_t *>(exe_base);
-    // 1) 段表：找 il2cpp 段（方法代码）与数据段（.rdata/.data——g_MethodPointers 所在）
-    const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
-    std::uint64_t il2_va = 0, il2_end = 0;
-    struct DataSec { std::uint64_t va, size; };
-    std::vector<DataSec> data_secs;
-    for (std::uint16_t i = 0; i < nt->FileHeader.NumberOfSections; ++i)
-    {
-        const IMAGE_SECTION_HEADER &s = sec[i];
-        char name[9] {};
-        std::memcpy(name, s.Name, 8);
-        const std::uint64_t va = s.VirtualAddress;
-        if (std::strcmp(name, "il2cpp") == 0)
-        {
-            il2_va = va;
-            il2_end = va + s.Misc.VirtualSize;
-        }
-        else if (s.Characteristics & IMAGE_SCN_MEM_READ &&
-                 !(s.Characteristics & IMAGE_SCN_MEM_EXECUTE) &&
-                 (std::strcmp(name, ".rdata") == 0 || std::strcmp(name, ".data") == 0))
-        {
-            data_secs.push_back({va, s.Misc.VirtualSize});
-        }
-    }
-    if (il2_va == 0 || data_secs.empty())
-        return false;
-    const std::uint64_t il2_lo = il2_va, il2_hi = il2_end;
-
-    // 2) 收集数据段中指向 il2cpp 段的 u64（g_MethodPointers 候选）
-    std::vector<std::uint32_t> rvas;
-    for (const DataSec &ds : data_secs)
-    {
-        const std::size_t cnt = static_cast<std::size_t>(ds.size / 8);
-        for (std::size_t i = 0; i < cnt; ++i)
-        {
-            const std::uint64_t v = *reinterpret_cast<const std::uint64_t *>(base + ds.va + i * 8);
-            if (v >= exe_base + il2_lo && v < exe_base + il2_hi)
-                rvas.push_back(static_cast<std::uint32_t>(v - exe_base));
-        }
-    }
-    if (rvas.size() < 64)
-        return false;
-    std::sort(rvas.begin(), rvas.end());
-    rvas.erase(std::unique(rvas.begin(), rvas.end()), rvas.end());
-
-    // 3) 30 方法尺寸序列 gap 匹配（方法顺序/尺寸 = FFX_FSR2 结构特征——非 RVA 硬编码）
-    static constexpr std::uint32_t k_seq[30] = {
-        0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0xD0,0x10,0x170,0x30,0x20,0x10,0x130,0x20,0xB0,
-        0x70,0x3E0,0x1D0,0x1CE0,0x18C0,0x120,0x70,0xFA0,0x280,0x260,0x110,0xA0};
-    const auto tol_for = [](std::uint32_t s) -> std::int32_t {
-        if (s == 0xFA0) return 0x400;
-        if (s <= 0x20) return 0x10;
-        if (s <= 0x100) return 0x40;
-        return 0x100;
-    };
-    int best_idx = -1, best_exact = -1;
-    std::int64_t best_drift = 0;
-    for (std::size_t i = 0; i + 30 < rvas.size(); ++i)
-    {
-        int exact = 0;
-        std::int64_t drift = 0;
-        bool ok = true;
-        for (int k = 0; k < 29; ++k)
-        {
-            const std::int64_t gap = static_cast<std::int64_t>(rvas[i + k + 1]) - rvas[i + k];
-            const std::int64_t dev = gap - k_seq[k];
-            if (dev > tol_for(k_seq[k]) || dev < -tol_for(k_seq[k])) { ok = false; break; }
-            if (dev == 0) ++exact;
-            drift += dev;
-        }
-        if (ok && drift >= -0x1000 && drift <= 0x1000 && exact > best_exact)
-        {
-            best_idx = static_cast<int>(i);
-            best_exact = exact;
-            best_drift = drift;
-        }
-    }
-    if (best_idx < 0 || best_exact < 20)
-        return false;
-
-    // 4) 输出：get_downscaleRatio=idx0；ConfigureJitteredProjectionMatrix=idx19；
-    //    UpdateCommandBuffer=idx24；Render=idx25
-    render_rva = rvas[best_idx + 25];
-    ucb_rva = rvas[best_idx + 24];
-    camera_rva = rvas[best_idx + 19];
+    render_rva = cs.render_rva;
+    ucb_rva = cs.ucb_rva;
+    camera_rva = cs.camera_rva;
     return true;
 }
 
