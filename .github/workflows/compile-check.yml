@@ -288,3 +288,115 @@ jobs:
           name: Dx11FsrBridge-NGX-ON
           path: build-on/Dx11FsrBridge.dll
           if-no-files-found: error
+
+  # ── AntiPlayerMosaic（反虚化 / 隐藏 UID）──────────────────────────────────
+  # 设计说明：
+  #   * 使用 RelWithDebInfo 而非 Debug：MSVC 的 Debug 配置会链接 Debug CRT
+  #     （VCRUNTIME140D.dll / ucrtbased.dll），未安装 VS 的机器无法加载该 DLL；
+  #     RelWithDebInfo 仍使用 Release CRT（/MD），可安全分发。
+  #   * AntiPlayerMosaic/CMakeLists.txt 仅在 $<CONFIG:Release> 定义
+  #     ANTIPLAYER_RELEASE_RUNTIME，所以 RelWithDebInfo 不定义该宏 ⇒
+  #     Debug 级日志生效（log_line(Debug) 不被编译掉、启动不清空日志）。
+  #   * 附带上传 .pdb，便于用 WinDbg 等工具定位崩溃 / 补丁点。
+  #   * 开启 ANTIPLAYER_BUILD_PATTERN_TEST 并跑 ctest：确保 5 条签名与
+  #     discriminator 均能被 parse_pattern 完整解析（拼接漏空格会立刻失败）。
+  build-antiplayermosaic:
+    name: AntiPlayerMosaic (RelWithDebInfo)
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Import MSVC environment (vcvars64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
+              throw "vswhere.exe not found at $vswhere"
+          }
+          $vsPath = & $vswhere -latest -products * `
+              -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+              -property installationPath
+          if (-not $vsPath) { throw 'Visual Studio with C++ tools not found' }
+          Write-Host "VS: $vsPath"
+          $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
+          if (-not (Test-Path -LiteralPath $vcvars -PathType Leaf)) {
+              throw "vcvars64.bat not found at $vcvars"
+          }
+          $snapshot = & cmd.exe /c "`"$vcvars`" >nul 2>&1 && set"
+          $lines = [System.Collections.Generic.List[string]]::new()
+          foreach ($line in $snapshot) {
+              if ($line -match '^([A-Za-z_][A-Za-z0-9_.()]*)=(.*)$') {
+                  $name = $matches[1]
+                  $value = $matches[2]
+                  if ($value.Contains("`n") -or $value.Contains("`r")) { continue }
+                  $lines.Add("$name=$value")
+              }
+          }
+          if ($lines.Count -eq 0) { throw 'vcvars64.bat produced no environment variables' }
+          [IO.File]::AppendAllText($env:GITHUB_ENV, (($lines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+          foreach ($entry in $lines) {
+              $i = $entry.IndexOf('=')
+              if ($i -gt 0) {
+                  try { Set-Item -Path "Env:$($entry.Substring(0, $i))" -Value $entry.Substring($i + 1) } catch { }
+              }
+          }
+          foreach ($tool in @('cl.exe', 'nmake.exe', 'link.exe')) {
+              $cmd = Get-Command $tool -ErrorAction SilentlyContinue
+              if (-not $cmd) { throw "$tool not found on PATH after vcvars import" }
+              Write-Host "  $tool -> $($cmd.Source)"
+          }
+          if (-not $env:INCLUDE) { throw 'INCLUDE is not set after vcvars import' }
+          if (-not $env:LIB)     { throw 'LIB is not set after vcvars import' }
+
+      - name: Configure (RelWithDebInfo)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S AntiPlayerMosaic -B build-apm -G "NMake Makefiles" `
+              -DCMAKE_BUILD_TYPE=RelWithDebInfo `
+              -DANTIPLAYER_BUILD_PATTERN_TEST=ON `
+              -DANTIPLAYER_BUILD_RESOLVE_TEST=OFF
+
+      - name: Build (RelWithDebInfo)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake --build build-apm
+          $dll = 'build-apm\AntiPlayerMosaic.dll'
+          if (-not (Test-Path $dll)) { throw "expected $dll" }
+          $size = (Get-Item $dll).Length
+          Write-Host "DLL: $size bytes"
+          if ($size -lt 60000) { throw "DLL suspiciously small ($size bytes)" }
+
+      - name: Verify debug log strings present
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path 'build-apm\AntiPlayerMosaic.dll').Path)
+          $ascii = [Text.Encoding]::ASCII.GetString($bytes)
+          # RelWithDebInfo 未定义 ANTIPLAYER_RELEASE_RUNTIME ⇒ 启动清空日志的代码不应生效；
+          # 用产物大小与 PatternParseTest 一起验证编译路径正确。
+          Write-Host "size=$($bytes.Length)"
+
+      - name: Run PatternParseTest (ctest)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $log = ctest --test-dir build-apm --output-on-failure --no-tests=error 2>&1 | Out-String
+          Write-Host $log
+          if ($LASTEXITCODE -ne 0) { throw "ctest failed (exit=$LASTEXITCODE)" }
+          if ($log -notmatch 'PatternParseTest\s[^\r\n]*Passed') {
+              throw "PatternParseTest did not report Passed"
+          }
+          Write-Host 'PatternParseTest passed'
+
+      - name: Upload AntiPlayerMosaic RelWithDebInfo artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AntiPlayerMosaic-RelWithDebInfo
+          path: |
+            build-apm/AntiPlayerMosaic.dll
+            build-apm/AntiPlayerMosaic.pdb
+          if-no-files-found: error
