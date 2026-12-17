@@ -234,6 +234,65 @@ void run_per_instance_test()
     CHECK(!il2cpp_callsite::active(), "per-instance: inactive after shutdown");
 }
 
+void run_pending_token_sentinel_test()
+{
+    std::uint8_t inst_p[0x80] {};
+    *reinterpret_cast<float *>(inst_p + 0x24) = 0.25f;
+    *reinterpret_cast<float *>(inst_p + 0x28) = -0.25f;
+    *reinterpret_cast<std::uint32_t *>(inst_p + 0x50) = 101;
+    *reinterpret_cast<std::uint32_t *>(inst_p + 0x58) = 960;
+    *reinterpret_cast<std::uint32_t *>(inst_p + 0x5C) = 540;
+    *reinterpret_cast<std::uint32_t *>(inst_p + 0x68) = 1920;
+    *reinterpret_cast<std::uint32_t *>(inst_p + 0x6C) = 1080;
+
+    il2cpp_callsite::Config cfg;
+    cfg.skip_render = true;
+    cfg.render_rva = 0x2000;
+    cfg.update_cmd_buffer_rva = 0x2000 - 0x70;
+    cfg.offsets = {0x24, 0x50, 0x58, 0x68, true};
+    const std::uint64_t exe_base = reinterpret_cast<std::uint64_t>(g_base);
+    CHECK(il2cpp_callsite::install(exe_base, cfg), "pending-sentinel: install returns true");
+
+    const std::uint64_t inst_p_ptr = reinterpret_cast<std::uint64_t>(inst_p);
+    il2cpp_callsite::RenderToken tok {};
+
+    // 1) 未知实例（尚未 Render 前）应返回 false
+    CHECK(!il2cpp_callsite::latest_pending_render_token_for(inst_p_ptr, 960, 540, tok),
+          "pending-sentinel: unknown instance returns false");
+
+    // 2) 连续 Render 两次（frame_index = 101, 102）
+    const render_fn fn = reinterpret_cast<render_fn>(g_render);
+    fn(inst_p, nullptr);
+    *reinterpret_cast<std::uint32_t *>(inst_p + 0x50) = 102;
+    fn(inst_p, nullptr);
+
+    // 3) 分辨率不匹配应返回 false
+    CHECK(!il2cpp_callsite::latest_pending_render_token_for(inst_p_ptr, 1280, 720, tok),
+          "pending-sentinel: resolution mismatch returns false");
+
+    // 4) 查询 960x540 返回最早 token（frame_index == 101）
+    CHECK(il2cpp_callsite::latest_pending_render_token_for(inst_p_ptr, 960, 540, tok) &&
+              tok.params.frame_index == 101,
+          "pending-sentinel: first token is frame 101");
+
+    // 5) 消费第一枚后，再查询应返回第二枚（frame_index == 102）
+    CHECK(il2cpp_callsite::consume_render_token_for(inst_p_ptr, tok.generation),
+          "pending-sentinel: consume first token succeeds");
+    CHECK(il2cpp_callsite::latest_pending_render_token_for(inst_p_ptr, 960, 540, tok) &&
+              tok.params.frame_index == 102,
+          "pending-sentinel: second token is frame 102");
+
+    // 6) 消费第二枚后，已知实例空 pending 应返回 false
+    CHECK(il2cpp_callsite::consume_render_token_for(inst_p_ptr, tok.generation),
+          "pending-sentinel: consume second token succeeds");
+    CHECK(!il2cpp_callsite::latest_pending_render_token_for(inst_p_ptr, 960, 540, tok),
+          "pending-sentinel: empty pending returns false");
+
+    // 7) 收尾
+    il2cpp_callsite::shutdown();
+    CHECK(!il2cpp_callsite::active(), "pending-sentinel: inactive after shutdown");
+}
+
 // 2026-09-23 新增：验证两条新行为。
 // 此前 install 失败只返回 false（调用点无法区分原因），shutdown 盲目还原
 // （会把别人的补丁抹掉）—— 两者都需要测试守住。
@@ -544,6 +603,7 @@ int main()
     run_test(true);  // skip
     run_shutdown_skip_when_overwritten_test();
     run_per_instance_test();
+    run_pending_token_sentinel_test();
     run_camera_hook_test();
     run_synthetic_pe_detect_test();
     VirtualFree(g_base, 0, MEM_RELEASE);

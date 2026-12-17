@@ -1102,7 +1102,8 @@ bool latest_pending_render_token_for(std::uint64_t instance,
                 out = token;
             }
         }
-        return best_generation != 0;
+        // 2026-12-17（哨兵判错修复）：best_generation 初值为 UINT64_MAX；此前判 != 0 导致空 pending/过期/尺寸不匹配均误返 true。
+        return best_generation != UINT64_MAX;
     }
     return false;
 }
