@@ -165,6 +165,8 @@ add_library(Dx11FsrBridge SHARED
     Ffx12Backend.cpp
     NgxParamMap.cpp
     NgxProviderPick.cpp
+    # 2026-12-18（NPC 名牌拖影根治）：超分前分流到透明 OverlayRT + 超分后合成（正式模块，含发布构型）。
+    NameplateOverlay.cpp
 )
 
 # ⚠️ `Fsr2InputDump.cpp`（抓帧诊断）**只在诊断构建里**进源列表：
@@ -176,6 +178,8 @@ if(DX11FSRBRIDGE_DIAGNOSTICS_ON)
     # 2026-12-04（阶段 6-3a）：GPU 拷贝计时段（原 NgxBackend.cpp 的 S8 段，372 行）外移成独立 TU。
     #   与上一行同一开关：release 构型这个 .cpp 一行都不编译 ⇒ 产物里连 copy_gpu 字符串都没有。
     target_sources(Dx11FsrBridge PRIVATE NgxDiagCopyGpu.cpp)
+    # 2026-12-18（NPC 名牌拖影取证）：单帧 ColorRT 写入抓录 + 可选 PS 跳过验证探针（仅诊断构型）。
+    target_sources(Dx11FsrBridge PRIVATE NameplateProbe.cpp)
 endif()
 
 # 侧车 trace 探针：**只在显式打开时**进源列表并定义宏（默认 OFF ⇒ 一行都不编译）。

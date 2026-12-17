@@ -38,6 +38,9 @@ struct FrameInput
     bool use_reactive_mask = false;
     bool use_transparency_mask = false;
     float sharpness = 0.0f;
+    // 2026-12-18（NPC 名牌分流）：本帧超分后需叠回的 OverlayRT 槽位 token（0=无）。
+    // 由桥在 dispatch 前填入，后端在输出真正写回 output_target 后调合成回调消费该 token。
+    std::uint32_t overlay_token = 0;
 };
 
 // 初始化：解析游戏 D3D11 设备的适配器 → 建 D3D12 设备 → 加载 ffx-api runtime。
@@ -170,8 +173,17 @@ void get_chain_samples(ChainSampleData &out);
 // 每帧派发：拷贝输入 → D3D12 ffxDispatch(FSR2 2.3.4) → 拷贝输出。
 // 内部懒创建共享纹理池与 FSR2 上下文（尺寸变化时重建）。
 // instance_key：区分游戏多个 FFX_FSR2 实例（主渲染/UI 次渲染），每实例独立 context 防历史串流。
-// 线程安全（内部互斥）。返回 false 表示本帧失败（调用方回退）。
+// 线程安全（内部互斥）。返回 true 表示后端消费了本帧（并已处理 overlay_token）；
+// 返回 false 表示 fail-open 回退原生（调用方负责回放/处理未消费的 overlay_token）。
 bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::uint64_t instance_key = 0);
+
+// 2026-12-18（NPC 名牌分流）：超分完成后的 OverlayRT 合成/丢弃回调（桥在 load_config 注册）。
+//   composite_fn(ctx, output_tex, token) —— 在 output_target 已写完最终超分结果后，把 OverlayRT
+//     以 Premultiplied Alpha 叠回 output_target 并归还槽位。
+//   discard_fn(token) —— 异常路径（丢弃 pending）归还槽位。
+using OverlayCompositeFn = void (*)(ID3D11DeviceContext *ctx, ID3D11Texture2D *output_tex, std::uint32_t token);
+using OverlayDiscardFn = void (*)(std::uint32_t token);
+void set_overlay_callbacks(OverlayCompositeFn composite_fn, OverlayDiscardFn discard_fn);
 
 // 异步交叠（async upscale）：dispatch 只提交 FFX（不等待），游戏继续渲染；
 // Present 前调用 finish_pending 等待 FFX 完成并拷贝输出——FFX 与游戏后续

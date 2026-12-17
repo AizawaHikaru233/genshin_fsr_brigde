@@ -26,6 +26,10 @@
 // 2026-12-06：INI 十进制浮点解析，仅依赖标准库，NGX OFF 构型同样安全。
 #include "NgxConfigParse.h"
 #include "Fsr2InputDump.h"
+#include "NameplateOverlay.h"
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+#include "NameplateProbe.h"
+#endif
 #include "BridgeLogger.h"
 #include "PerfProbe.h"
 // 2026-11-23（诊断探针）：侧车 trace 写入单元（只用 kernel32、**常态不取锁**、不碰 CRT 流）。
@@ -111,6 +115,10 @@ constexpr std::size_t k_idx_map = k_context_base_methods + 7;
 constexpr std::size_t k_idx_unmap = k_context_base_methods + 8;
 constexpr std::size_t k_idx_draw_indexed = k_context_base_methods + 5;
 constexpr std::size_t k_idx_draw = k_context_base_methods + 6;
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+constexpr std::size_t k_idx_draw_indexed_instanced = k_context_base_methods + 13;
+constexpr std::size_t k_idx_draw_instanced = k_context_base_methods + 14;
+#endif
 constexpr std::size_t k_idx_om_set_render_targets = k_context_base_methods + 26;
 constexpr std::size_t k_idx_om_set_render_targets_and_uavs = k_context_base_methods + 27;
 constexpr std::size_t k_idx_dispatch = k_context_base_methods + 34;
@@ -319,6 +327,12 @@ struct Config
     bool ffx12 = false;
     std::wstring ffx12_dll_path;
     bool ffx12_fail_closed = false; // 禁止回退原生（测试/故障显式暴露）
+    // 2026-12-18（NPC 名牌拖影根治）：超分前分流到透明 OverlayRT + 超分后合成（默认 1=开）。
+    // 置 0 恢复原行为（所有半透明都直接画进 FSR 输入 color_tex），用于 A/B 与故障隔离。
+    bool nameplate_overlay_split = true;
+    // 2026-12-18（4K 原生清晰渲染）：分流后的名牌按 display 分辨率原生重绘 + 1080p 硬件遮挡掩膜，
+    // 消除 1080p 双线性放大导致的字体模糊；置 0 退回 1080p OverlayRT 双线性（F10 可切换）。
+    bool nameplate_overlay_hires = true;
     // 【正式功能】P1 单实例接管（默认**关** = 全量接管）：置 1 时多个 FSR2 上下文并存
     // 只接管**一个**实例，其余实例**放行游戏原生上采样**（返回 false，让游戏的累积 draw
     // 照常执行；返回 true 会吞掉那一路的累积 pass ⇒ 画面冻住）。
@@ -1044,6 +1058,10 @@ using om_set_render_targets_and_uavs_fn = void(STDMETHODCALLTYPE *)(ID3D11Device
 using dispatch_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT, UINT);
 using draw_indexed_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT, INT);
 using draw_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT);
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+using draw_indexed_instanced_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT, UINT, INT, UINT);
+using draw_instanced_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT, UINT);
+#endif
 using map_fn = HRESULT(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11Resource *, UINT, D3D11_MAP, UINT, D3D11_MAPPED_SUBRESOURCE *);
 using unmap_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11Resource *, UINT);
 using rs_set_viewports_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, const D3D11_VIEWPORT *);
@@ -1218,6 +1236,10 @@ om_set_render_targets_and_uavs_fn g_original_om_set_render_targets_and_uavs = nu
 dispatch_fn g_original_dispatch = nullptr;
 draw_indexed_fn g_original_draw_indexed = nullptr;
 draw_fn g_original_draw = nullptr;
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+draw_indexed_instanced_fn g_original_draw_indexed_instanced = nullptr;
+draw_instanced_fn g_original_draw_instanced = nullptr;
+#endif
 map_fn g_original_map = nullptr;
 unmap_fn g_original_unmap = nullptr;
 rs_set_viewports_fn g_original_rs_set_viewports = nullptr;
@@ -4505,6 +4527,24 @@ void load_config()
     // FSR2 输入纹理转储（诊断，默认关）。放在无条件区，避免被下面的 #if 吞掉。
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     fsr2dump::configure(config_path.c_str());
+    // 2026-12-18（NPC 名牌拖影取证）：注册诊断探针的回调（自己封装 lookup 表与日志）。
+    nameplate_probe::configure(
+        config_path.c_str(),
+        g_module_dir.c_str(),
+        [](ID3D11PixelShader *ps) -> nameplate_probe::ShaderLookupInfo
+        {
+            const ShaderInfo info = lookup_pixel_shader_info(ps);
+            return nameplate_probe::ShaderLookupInfo { info.hash, info.bytecode_size };
+        },
+        [](ID3D11VertexShader *vs) -> nameplate_probe::ShaderLookupInfo
+        {
+            const ShaderInfo info = lookup_vertex_shader_info(vs);
+            return nameplate_probe::ShaderLookupInfo { info.hash, info.bytecode_size };
+        },
+        [](const std::string &line)
+        {
+            LOG_INFO(blog::cat::probe, line);
+        });
 #endif
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
     // ⚠️ 2026-09-27：ini 键 `EnableFsr2GetProcAddressShim` 的读取点与
@@ -4974,6 +5014,11 @@ void load_config()
     // （见 single_instance_takeover_effective()）。
     g_config.ffx12_single_instance =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12SingleInstance", 0, config_path.c_str()) != 0;
+    // 2026-12-18（NPC 名牌拖影根治）：默认 1（开）；置 0 恢复原行为（用于 A/B 对比与故障隔离）。
+    g_config.nameplate_overlay_split =
+        GetPrivateProfileIntW(L"Dx11FsrBridge", L"NameplateOverlaySplit", 1, config_path.c_str()) != 0;
+    g_config.nameplate_overlay_hires =
+        GetPrivateProfileIntW(L"Dx11FsrBridge", L"NameplateOverlayHiRes", 1, config_path.c_str()) != 0;
     g_config.ffx12_single_instance_pick = std::clamp<std::uint32_t>(
         static_cast<std::uint32_t>(GetPrivateProfileIntW(
             L"Dx11FsrBridge", L"Ffx12SingleInstancePick", 0, config_path.c_str())),
@@ -9317,6 +9362,9 @@ void ensure_context_device_texture_hook(ID3D11DeviceContext *context)
 void STDMETHODCALLTYPE hooked_om_set_render_targets(ID3D11DeviceContext *context, UINT count, ID3D11RenderTargetView *const *rtvs, ID3D11DepthStencilView *dsv)
 {
     ensure_context_device_texture_hook(context);
+    // 2026-12-18（NPC 名牌分流）：必须在 release_on_demand 早退之前同步当前 RTV[0] 归属。
+    if (g_config.nameplate_overlay_split)
+        nameplate_overlay::on_om_set_render_targets(count, rtvs, dsv);
 #if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
     if (g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state)
     {
@@ -9360,6 +9408,8 @@ void STDMETHODCALLTYPE hooked_om_set_render_targets_and_uavs(
     const UINT *uav_initial_counts)
 {
     ensure_context_device_texture_hook(context);
+    if (g_config.nameplate_overlay_split)
+        nameplate_overlay::on_om_set_render_targets(render_target_count, render_targets, depth_stencil);
     if (g_config.dx11_on12_swapchain)
     {
         ResourceInfo first_target {};
@@ -14280,6 +14330,12 @@ bool try_fsr2_translation_draw(
                     }
                     fsr2dump::on_dispatch(context, dump_desc, !dump_dx11on12);
                 }
+                // 2026-12-18（NPC 名牌拖影取证）：单帧 ColorRT 写入抓录 + 热键轮询。
+                // 与 fsr2dump 同源：在 dispatch 前调用，收尾落盘使用同一对 color/depth/motion/output。
+                nameplate_probe::on_fsr_dispatch(color_tex, depth_tex, motion_tex, output_tex,
+                                                 sdk_in.render_w, sdk_in.render_h,
+                                                 sdk_in.display_w, sdk_in.display_h,
+                                                 call_params.frame_index);
 #endif
 
                 // ---- P2 诊断 D5b：输入纹理归属别名检测（Ffx12SingleInstanceDiag=1）----
@@ -14422,6 +14478,16 @@ bool try_fsr2_translation_draw(
                 // 窗口统计：window= 是**窗口长度**、distinct= 是本窗口内不同输出指针数、total_dispatch= 累计（§五.6）。
                 zc_out_note_window(output_tex);
 #endif // DX11FSRBRIDGE_ENABLE_DIAGNOSTICS（zc_out_desc / zc_out_ptr_set —— 只喂日志）
+                // 2026-12-18（NPC 名牌分流）：登记本帧 FSR 输入 color_tex，并取走本帧已分流写入的 OverlayRT token。
+                if (g_config.nameplate_overlay_split)
+                {
+                    nameplate_overlay::note_fsr_color_texture(color_tex, sdk_in.render_w, sdk_in.render_h,
+                                                             sdk_in.display_w, sdk_in.display_h);
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                    nameplate_overlay::poll_diag_toggle_hotkey();
+#endif
+                    sdk_in.overlay_token = nameplate_overlay::take_pending_token(color_tex);
+                }
                 if (ffx12::dispatch(sdk_in, context, call_params.instance))
                 {
                     // ---- 【功能 · B124】① 记下本路**自己的** color 采样来源 ----
@@ -14914,18 +14980,29 @@ bool try_fsr2_translation_draw(
                             " sdk_msgs=" + (msgs.empty() ? std::string("none") : narrow(msgs)));
                     }
                     invalidate_direct_attempt("DISPATCH_FAILED");
+                    // 2026-12-18（NPC 名牌分流）：按 dispatch 所有权约定统一处理未消费的 overlay_token：
+                    //   - FailClosed=1（吞掉 draw）⇒ 本帧不会走画屏 ⇒ 归还即浪费，直接丢弃；
+                    //   - 默认 fail-open（返回 false 走原生回退）⇒ 把 token 放回以便原生回退合成路径叠回。
+                    if (sdk_in.overlay_token != 0)
+                    {
+                        if (g_config.ffx12_fail_closed)
+                            nameplate_overlay::discard_token(sdk_in.overlay_token);
+                        else
+                            nameplate_overlay::put_back_token(color_tex, sdk_in.overlay_token);
+                        sdk_in.overlay_token = 0;
+                    }
                     // 【本批新增 · 问题 A】⑤ 其它：派发失败 —— 默认 **fail-open 交回原生**
                     // （下面 return false）；`Ffx12FailClosed=1` 时改为 fail-closed 吞掉 ⇒ 计入
                     // fail_closed 桶。两者互斥，保证"每 draw 只落一个桶"（对账行不会重复计数）。
                     // ⚠️ 门控的只是两侧的**计数**；`Ffx12FailClosed` 的分支与 return 值（功能）
                     //   逐字不变。
-                    if (g_config.ffx12_fail_closed)
-                    {
+                if (g_config.ffx12_fail_closed)
+                {
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-                        ++st->acc_fail_closed;
+                    ++st->acc_fail_closed;
 #endif
-                        return true;
-                    }
+                    return true;
+                }
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                     ++st->acc_dispatch_failed;
 #endif
@@ -15478,9 +15555,73 @@ void note_family_notify(bool handled, const TargetUpscalerDrawInfo *target_draw_
 // 必须用**极低采样率**（如每 4096 次 draw 只测 1 次），且先验证探针本身无扰动。
 // ---------------------------------------------------------------------------
 
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+void STDMETHODCALLTYPE hooked_draw_indexed_instanced(
+    ID3D11DeviceContext *context, UINT index_count_per_instance, UINT instance_count,
+    UINT start_index_location, INT base_vertex_location, UINT start_instance_location)
+{
+    if (nameplate_probe::is_capturing())
+        nameplate_probe::record_draw(context, nameplate_probe::DrawApi::DrawIndexedInstanced,
+                                     index_count_per_instance, instance_count,
+                                     start_index_location, base_vertex_location);
+    if (nameplate_probe::is_skip_active() && nameplate_probe::should_skip_draw(context))
+        return;
+    g_original_draw_indexed_instanced(context, index_count_per_instance, instance_count,
+                                      start_index_location, base_vertex_location, start_instance_location);
+}
+
+void STDMETHODCALLTYPE hooked_draw_instanced(
+    ID3D11DeviceContext *context, UINT vertex_count_per_instance, UINT instance_count,
+    UINT start_vertex_location)
+{
+    if (nameplate_probe::is_capturing())
+        nameplate_probe::record_draw(context, nameplate_probe::DrawApi::DrawInstanced,
+                                     vertex_count_per_instance, instance_count,
+                                     start_vertex_location, 0);
+    if (nameplate_probe::is_skip_active() && nameplate_probe::should_skip_draw(context))
+        return;
+    g_original_draw_instanced(context, vertex_count_per_instance, instance_count,
+                              start_vertex_location);
+}
+#endif
+
 void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT index_count, UINT start_index_location, INT base_vertex_location)
 {
     static std::atomic_bool hook_logged { false };
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    if (nameplate_probe::is_capturing())
+        nameplate_probe::record_draw(context, nameplate_probe::DrawApi::DrawIndexed,
+                                     index_count, 1, start_index_location, base_vertex_location);
+    if (nameplate_probe::is_skip_active() && nameplate_probe::should_skip_draw(context))
+        return;
+#endif
+    // 2026-12-18（NPC 名牌分流）：在 count!=3 快出口之前判断是否满足名牌特征，
+    // 满足则把绘制改写到透明 OverlayRT（保留原 DSV 以维持硬件 ZTest 遮挡）。
+    if (index_count != 3)
+    {
+        const std::uint64_t bound_color = nameplate_overlay::bound_fsr_color();
+        if (bound_color != 0)
+        {
+            struct RedirectArgs
+            {
+                ID3D11DeviceContext *context;
+                UINT index_count;
+                UINT start_index_location;
+                INT base_vertex_location;
+            } args { context, index_count, start_index_location, base_vertex_location };
+            if (nameplate_overlay::try_redirect_draw(
+                    context, bound_color,
+                    [](void *user)
+                    {
+                        const auto *a = static_cast<const RedirectArgs *>(user);
+                        g_original_draw_indexed(a->context, a->index_count, a->start_index_location, a->base_vertex_location);
+                    },
+                    &args))
+            {
+                return;
+            }
+        }
+    }
 #if defined(DX11FSRBRIDGE_RELEASE_RUNTIME) && !defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS) && \
     !defined(DX11FSRBRIDGE_FINAL_SCENE_PROBE) && defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
     // 2026-12-04（CPU 热路径快出口）：无诊断 Release 模式下，全游戏 ~92% 非 3 顶点绘制在
@@ -15585,6 +15726,47 @@ void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT in
     // 旧翻译层 probe 停用（旧方案隔离）
 #endif
 #endif
+    // 2026-12-18（NPC 名牌分流）：原生回退兜底合成。
+    // 若本帧的 color_tex 上有待合成的 OverlayRT（超分失败/未接管走原生），在原生 draw 执行前
+    // 先把 OverlayRT 叠到当前绑定输出 RTV[0]（游戏此时已把输出纹理绑为 RTV[0]），再走原生回退。
+    auto composite_fallback_if_pending = [&](const TargetUpscalerDrawInfo *draw_info)
+    {
+        if (!g_config.nameplate_overlay_split || draw_info == nullptr)
+            return;
+        ID3D11Texture2D *pending_color = reinterpret_cast<ID3D11Texture2D *>(draw_info->color_resource_key);
+        const std::uint32_t tok = nameplate_overlay::take_pending_token(pending_color);
+        if (tok == 0)
+            return;
+        ID3D11RenderTargetView *rtvs[2] = { nullptr, nullptr };
+        ID3D11DepthStencilView *dsv = nullptr;
+        context->OMGetRenderTargets(2, rtvs, &dsv);
+        ID3D11Texture2D *out_tex = nullptr;
+        if (rtvs[0] != nullptr)
+        {
+            ID3D11Resource *res = nullptr;
+            rtvs[0]->GetResource(&res);
+            if (res != nullptr)
+            {
+                if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D),
+                                                  reinterpret_cast<void **>(&out_tex))) && out_tex != nullptr)
+                {
+                    nameplate_overlay::composite_and_release(context, out_tex, tok);
+                    out_tex->Release();
+                }
+                res->Release();
+            }
+        }
+        if (out_tex == nullptr)
+            nameplate_overlay::discard_token(tok);
+        for (std::size_t i = 0; i < 2; ++i)
+        {
+            if (rtvs[i] != nullptr)
+                rtvs[i]->Release();
+        }
+        if (dsv != nullptr)
+            dsv->Release();
+    };
+
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
     const bool fsr2_translation_handled = try_fsr2_translation_draw(context, index_count, target_draw_info);
     note_family_notify(fsr2_translation_handled, target_draw_info ? &*target_draw_info : nullptr);
@@ -15619,6 +15801,10 @@ void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT in
         matches_final_scene_boundary(index_count, true, final_scene_snapshot_frame);
 #endif
     g_original_draw_indexed(context, index_count, start_index_location, base_vertex_location);
+    // 2026-12-18（NPC 名牌分流）：必须在原生 draw 之后合成，避免被原生 FSR2 输出覆写擦掉。
+#if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
+    composite_fallback_if_pending(target_draw_info ? &*target_draw_info : nullptr);
+#endif
 #if defined(DX11FSRBRIDGE_FINAL_SCENE_PROBE)
     if (final_scene_snapshot_boundary)
         queue_final_scene_snapshot(context, final_scene_snapshot_frame);
@@ -15629,6 +15815,38 @@ void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT in
 void STDMETHODCALLTYPE hooked_draw(ID3D11DeviceContext *context, UINT vertex_count, UINT start_vertex_location)
 {
     static std::atomic_bool hook_logged { false };
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    if (nameplate_probe::is_capturing())
+        nameplate_probe::record_draw(context, nameplate_probe::DrawApi::Draw,
+                                     vertex_count, 1, start_vertex_location, 0);
+    if (nameplate_probe::is_skip_active() && nameplate_probe::should_skip_draw(context))
+        return;
+#endif
+    // 2026-12-18（NPC 名牌分流）：与 hooked_draw_indexed 同构的非索引绘制分流判断。
+    if (vertex_count != 3)
+    {
+        const std::uint64_t bound_color = nameplate_overlay::bound_fsr_color();
+        if (bound_color != 0)
+        {
+            struct RedirectArgs
+            {
+                ID3D11DeviceContext *context;
+                UINT vertex_count;
+                UINT start_vertex_location;
+            } args { context, vertex_count, start_vertex_location };
+            if (nameplate_overlay::try_redirect_draw(
+                    context, bound_color,
+                    [](void *user)
+                    {
+                        const auto *a = static_cast<const RedirectArgs *>(user);
+                        g_original_draw(a->context, a->vertex_count, a->start_vertex_location);
+                    },
+                    &args))
+            {
+                return;
+            }
+        }
+    }
 #if defined(DX11FSRBRIDGE_RELEASE_RUNTIME) && !defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS) && \
     !defined(DX11FSRBRIDGE_FINAL_SCENE_PROBE) && defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
     // 2026-12-04（CPU 热路径快出口）：与 hooked_draw_indexed 同构，非 3 顶点被入口过滤器拒绝时
@@ -15750,6 +15968,45 @@ void STDMETHODCALLTYPE hooked_draw(ID3D11DeviceContext *context, UINT vertex_cou
         matches_final_scene_boundary(vertex_count, false, final_scene_snapshot_frame);
 #endif
     g_original_draw(context, vertex_count, start_vertex_location);
+    // 2026-12-18（NPC 名牌分流）：必须在原生 draw 之后合成，避免被原生 FSR2 输出覆写擦掉。
+#if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
+    if (g_config.nameplate_overlay_split && target_draw_info)
+    {
+        ID3D11Texture2D *pending_color = reinterpret_cast<ID3D11Texture2D *>(target_draw_info->color_resource_key);
+        const std::uint32_t tok = nameplate_overlay::take_pending_token(pending_color);
+        if (tok != 0)
+        {
+            ID3D11RenderTargetView *rtvs[2] = { nullptr, nullptr };
+            ID3D11DepthStencilView *dsv = nullptr;
+            context->OMGetRenderTargets(2, rtvs, &dsv);
+            ID3D11Texture2D *out_tex = nullptr;
+            if (rtvs[0] != nullptr)
+            {
+                ID3D11Resource *res = nullptr;
+                rtvs[0]->GetResource(&res);
+                if (res != nullptr)
+                {
+                    if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D),
+                                                      reinterpret_cast<void **>(&out_tex))) && out_tex != nullptr)
+                    {
+                        nameplate_overlay::composite_and_release(context, out_tex, tok);
+                        out_tex->Release();
+                    }
+                    res->Release();
+                }
+            }
+            if (out_tex == nullptr)
+                nameplate_overlay::discard_token(tok);
+            for (std::size_t i = 0; i < 2; ++i)
+            {
+                if (rtvs[i] != nullptr)
+                    rtvs[i]->Release();
+            }
+            if (dsv != nullptr)
+                dsv->Release();
+        }
+    }
+#endif
 #if defined(DX11FSRBRIDGE_FINAL_SCENE_PROBE)
     if (final_scene_snapshot_boundary)
         queue_final_scene_snapshot(context, final_scene_snapshot_frame);
@@ -16038,6 +16295,14 @@ void install_context_hooks(ID3D11DeviceContext *context)
         g_original_draw_indexed = reinterpret_cast<draw_indexed_fn>(vtable[k_idx_draw_indexed]);
     if (g_original_draw == nullptr)
         g_original_draw = reinterpret_cast<draw_fn>(vtable[k_idx_draw]);
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    if (g_original_draw_indexed_instanced == nullptr)
+        g_original_draw_indexed_instanced =
+            reinterpret_cast<draw_indexed_instanced_fn>(vtable[k_idx_draw_indexed_instanced]);
+    if (g_original_draw_instanced == nullptr)
+        g_original_draw_instanced =
+            reinterpret_cast<draw_instanced_fn>(vtable[k_idx_draw_instanced]);
+#endif
     if (g_original_map == nullptr)
         g_original_map = reinterpret_cast<map_fn>(vtable[k_idx_map]);
     if (g_original_unmap == nullptr)
@@ -16066,6 +16331,10 @@ void install_context_hooks(ID3D11DeviceContext *context)
         { k_idx_ps_set_shader, reinterpret_cast<void *>(&hooked_ps_set_shader) },
         { k_idx_draw_indexed, reinterpret_cast<void *>(&hooked_draw_indexed) },
         { k_idx_draw, reinterpret_cast<void *>(&hooked_draw) },
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+        { k_idx_draw_indexed_instanced, reinterpret_cast<void *>(&hooked_draw_indexed_instanced) },
+        { k_idx_draw_instanced, reinterpret_cast<void *>(&hooked_draw_instanced) },
+#endif
     };
     if (need_cb0_tracking_hooks())
     {
@@ -16088,11 +16357,18 @@ void install_context_hooks(ID3D11DeviceContext *context)
         patches.insert(patches.end(), {
             { k_idx_ps_set_shader_resources, reinterpret_cast<void *>(&hooked_ps_set_shader_resources) },
             { k_idx_ps_set_constant_buffers, reinterpret_cast<void *>(&hooked_ps_set_constant_buffers) },
-            { k_idx_om_set_render_targets, reinterpret_cast<void *>(&hooked_om_set_render_targets) },
             { k_idx_rs_set_viewports, reinterpret_cast<void *>(&hooked_rs_set_viewports) },
         });
     }
-    if (!release_on_demand_minimal || g_config.dx11_on12_swapchain)
+    // 2026-12-18（NPC 名牌分流）：只额外挂 OMSetRenderTargets* 两个槽位同步 RTV[0] 归属；
+    // 不因本功能挂回 PSSetShaderResources / PSSetConstantBuffers / RSSetViewports 三个高频钩子。
+    if (!release_on_demand_minimal || g_config.nameplate_overlay_split)
+    {
+        patches.emplace_back(k_idx_om_set_render_targets,
+                             reinterpret_cast<void *>(&hooked_om_set_render_targets));
+    }
+    if (!release_on_demand_minimal || g_config.dx11_on12_swapchain ||
+        g_config.nameplate_overlay_split)
     {
         patches.emplace_back(k_idx_om_set_render_targets_and_uavs,
                              reinterpret_cast<void *>(&hooked_om_set_render_targets_and_uavs));
@@ -16123,6 +16399,18 @@ void install_context_hooks(ID3D11DeviceContext *context)
     });
 #endif
     clone_and_patch_vtable(context, context_vtable_size(context), patches, "context");
+    // 2026-12-18（NPC 名牌分流）：登记分流/合成回调与原始未挂钩函数指针（零递归重入）。
+    nameplate_overlay::configure(
+        g_config.nameplate_overlay_split,
+        g_original_om_set_render_targets,
+        g_original_draw,
+        [](const std::string &line)
+        {
+            LOG_INFO(blog::cat::core, line);
+        });
+    ffx12::set_overlay_callbacks(&nameplate_overlay::composite_and_release,
+                                 &nameplate_overlay::discard_token);
+    nameplate_overlay::set_hires_enabled(g_config.nameplate_overlay_hires);
 }
 
 HRESULT STDMETHODCALLTYPE hooked_create_buffer(ID3D11Device *device, const D3D11_BUFFER_DESC *desc, const D3D11_SUBRESOURCE_DATA *initial_data, ID3D11Buffer **buffer)
@@ -16918,10 +17206,12 @@ void install_device_hooks(ID3D11Device *device)
     {
         patches.emplace_back(k_idx_device_create_texture_2d, reinterpret_cast<void *>(&hooked_create_texture_2d));
     }
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
+#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME) || defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     patches.insert(patches.end(), {
         { k_idx_device_create_vertex_shader, reinterpret_cast<void *>(&hooked_create_vertex_shader) },
+#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
         { k_idx_device_create_compute_shader, reinterpret_cast<void *>(&hooked_create_compute_shader) },
+#endif
     });
 #endif
     clone_and_patch_vtable(device, k_device_vtable_size, patches, "device");

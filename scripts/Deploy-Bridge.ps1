@@ -119,6 +119,9 @@ $configValues = [ordered]@{
     'Fsr2Il2CppHook'            = '1'   # 代码内建缺省是 0 ⇒ 删行会让桥接失效
     'Ffx12ReuseSameGeneration'  = '0'   # 开启会产生残像
     'Ffx12FeatureFallback'      = '1'
+    # 2026-12-18（NPC 名牌拖影根治）：世界空间名牌超分前分流 + display 原生清晰渲染（均默认 1=开）
+    'NameplateOverlaySplit'     = '1'
+    'NameplateOverlayHiRes'     = '1'
     # ---- 7. NGX(DLSS) 后端 / NGX backend（后端由 Ffx12Backend=auto 按显卡型号选）----
     # 默认值逐键与 Dx11FsrBridge.package.ini 的 [Dx11FsrBridge] 段、以及代码内建缺省一致
     # （load_config 的 NGX 键解析段）。改这里必须四处同步改（load_config + 本脚本 + package.ini + 提交信息）。

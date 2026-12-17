@@ -89,6 +89,9 @@ bool g_uses_on12_queue = false;   // 恒 false：On12 引导路径已移除（�
 // 画面交替）——安装器/芙芙启动器按显卡写入 ini Ffx12AsyncUpscale=0（RDNA2）或
 // =1（其他显卡）；此处缺省值为非 RDNA2 的默认。
 bool g_async_upscale = true;
+// 2026-12-18（NPC 名牌分流）：超分输出写完后的 OverlayRT 合成/归还回调（桥注册）。
+OverlayCompositeFn g_overlay_composite_fn = nullptr;
+OverlayDiscardFn g_overlay_discard_fn = nullptr;
 // 2026-12-04（Ffx12ComputeQueue，opt-in，默认 false）：请求使用 D3D12_COMMAND_LIST_TYPE_COMPUTE。
 // 仅在 init_locked 创建队列时读取（启动期常量）；实际落位类型写入 g_queue_type_name（失败自动回退 "direct"）。
 std::atomic_bool g_compute_queue { false };
@@ -305,6 +308,8 @@ struct InstanceRes
     // 观测窗口内出现过 4 个不同指针；2 槽会在每次切换后重开句柄（CreateSharedHandle 是昂贵 CPU 路径）。
     std::array<ZcOutput, 4> zc_outputs;
     std::uint64_t zc_out_tick = 0;
+    // 2026-12-18（NPC 名牌分流）：异步交叠模式下随输出一起挂起的 overlay 槽位 token。
+    std::uint32_t pending_overlay_token = 0;
 };
 
 // 每实例独立 FSR context（全部实例接管，防历史串流污染）
@@ -2698,6 +2703,15 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
         // 说明（诚实记录）：帧数收益尚未经无诊断构建 + PresentMon 实测。
         if (input.output_target && zc_out == nullptr)
             game_context->CopyResource(input.output_target, r.tex_output.d11.Get());
+        // 2026-12-18（NPC 名牌分流）：同步模式下超分输出已落盘，立即叠回本帧 OverlayRT（若有）。
+        if (rc == FFX_API_RETURN_OK && input.output_target != nullptr &&
+            input.overlay_token != 0)
+        {
+            if (g_overlay_composite_fn != nullptr)
+                g_overlay_composite_fn(game_context, input.output_target, input.overlay_token);
+        }
+        // 所有权约定：返回 false（rc != OK）时**不**丢弃 input.overlay_token，
+        // 由调用方（桥）决定 put_back_token / discard_token。
     }
     else
     {
@@ -2708,6 +2722,11 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
         r.pending_v2 = v2;
         r.pending_output_target = input.output_target; // AddRef（ComPtr 赋值）
         r.pending_context = game_context;              // AddRef（Present 前使用）
+        // 2026-12-18（NPC 名牌分流）：异步模式下把 overlay token 随本实例挂起，
+        // 等 finish_instance 把输出拷回 game_context 后再合成。
+        // rc != OK 时不在此丢弃 token（由调用方决定 put_back_token / discard_token）。
+        if (rc == FFX_API_RETURN_OK && input.output_target != nullptr && input.overlay_token != 0)
+            r.pending_overlay_token = input.overlay_token;
     }
 
     if (rc == FFX_API_RETURN_OK)
@@ -2727,6 +2746,10 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
 // 设备移除恢复、停机、以及 finish 失败后的清尾。
 void drop_instance_pending(InstanceRes &r)
 {
+    // 2026-12-18（NPC 名牌分流）：挂起帧被丢弃时同步归还 overlay 槽位，防止泄漏。
+    if (r.pending_overlay_token != 0 && g_overlay_discard_fn != nullptr)
+        g_overlay_discard_fn(r.pending_overlay_token);
+    r.pending_overlay_token = 0;
     r.pending = false;
     r.pending_v2 = 0;
     r.pending_output_target.Reset();
@@ -2770,6 +2793,15 @@ bool finish_instance(SdkContext &sc)
 #endif
     if (output && r.tex_output.d11)
         game_context->CopyResource(output, r.tex_output.d11.Get());
+    // 2026-12-18（NPC 名牌分流）：超分结果已写入 output 输出纹理，叠回本帧 OverlayRT（若有）。
+    // 必须在 drop_instance_pending 之前消费 token，否则 drop 会把它当作未完成而丢弃。
+    if (r.pending_overlay_token != 0)
+    {
+        const std::uint32_t tok = r.pending_overlay_token;
+        r.pending_overlay_token = 0;
+        if (output != nullptr && g_overlay_composite_fn != nullptr)
+            g_overlay_composite_fn(game_context, output, tok);
+    }
     // 不显式 Flush：拷贝命令留在 D3D11 队列，由游戏随后的 Present（或下一批
     // 提交）自然带走——省一次显式提交的驱动往返（copy 196us 大头之一）。
     // 正确性：DXGI Present 会确保 backbuffer 内容就绪（隐含提交排队命令）；
@@ -3581,6 +3613,14 @@ bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::u
         // ★ 这里只有这一行。初始化在 ngx::dispatch 内部完成（懒初始化）。
         //   不得在此调 ngx::init —— 公开 init() 已在计划第十稿取消。
         const bool ok = ngx::dispatch(input, game_context, instance_key);
+        // 2026-12-18（NPC 名牌分流）：NGX（DLSS）写完 output_target 后叠回本帧 OverlayRT。
+        // 只改本文件不碰 NgxBackend.cpp（NgxShapeGuardTest 对 NgxBackend.cpp 行数有基线约束）。
+        // 所有权约定：ok=true 时后端接管 token；ok=false 时**不**丢弃 token，由调用方回退处理。
+        if (ok && input.output_target != nullptr && input.overlay_token != 0 &&
+            g_overlay_composite_fn != nullptr)
+        {
+            g_overlay_composite_fn(game_context, input.output_target, input.overlay_token);
+        }
 
         // 统计口径：不是与 native 完全同口径，而是「计数一致、rc 只记最终值」。
         // native 路径在下方两行写这两个全局；ngx 模式下那两行不可达，故本分支自己写一次。
@@ -3774,6 +3814,13 @@ void set_async_upscale(bool enable)
         }
     }
     g_async_upscale = enable;
+}
+
+void set_overlay_callbacks(OverlayCompositeFn composite_fn, OverlayDiscardFn discard_fn)
+{
+    // 启动期配置（load_config 调用一次）；运行期只读，无需加锁。
+    g_overlay_composite_fn = composite_fn;
+    g_overlay_discard_fn = discard_fn;
 }
 
 void set_instance_diag(bool enable)
