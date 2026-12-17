@@ -12240,12 +12240,14 @@ void probe_native_params_once(
 }
 #endif // !DX11FSRBRIDGE_RELEASE_RUNTIME
 
-template <typename DrawCall>
+// 2026-12-17（多机位斜切分屏串台）：禁止做成模板函数——此前未使用的 DrawCall 模板参数
+// 让 hooked_draw_indexed 与 hooked_draw 各自实例化了一份 try_fsr2_translation_draw，
+// 导致内部 sdk234_insts[8] 等 29 个 static 状态分裂成两套互不可见的副本，跨 Draw/DrawIndexed
+// 的多机位场景下不同机位画面被送进同一个 ffxContext。
 bool try_fsr2_translation_draw(
     ID3D11DeviceContext *context,
     UINT element_count,
-    const std::optional<TargetUpscalerDrawInfo> &inspected_draw_info,
-    DrawCall &&draw_call)
+    const std::optional<TargetUpscalerDrawInfo> &inspected_draw_info)
 {
     const std::uint32_t translation_mode = g_config.fsr2_translation_mode;
     if (translation_mode == 0 || context == nullptr)
@@ -15584,10 +15586,7 @@ void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT in
 #endif
 #endif
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
-    const bool fsr2_translation_handled = try_fsr2_translation_draw(context, index_count, target_draw_info, [&]
-        {
-            g_original_draw_indexed(context, index_count, start_index_location, base_vertex_location);
-        });
+    const bool fsr2_translation_handled = try_fsr2_translation_draw(context, index_count, target_draw_info);
     note_family_notify(fsr2_translation_handled, target_draw_info ? &*target_draw_info : nullptr);
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
     finish_fsr2_transient_capture_fallback();
@@ -15718,10 +15717,7 @@ void STDMETHODCALLTYPE hooked_draw(ID3D11DeviceContext *context, UINT vertex_cou
 #endif
 #endif
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
-    const bool fsr2_translation_handled = try_fsr2_translation_draw(context, vertex_count, target_draw_info, [&]
-        {
-            g_original_draw(context, vertex_count, start_vertex_location);
-        });
+    const bool fsr2_translation_handled = try_fsr2_translation_draw(context, vertex_count, target_draw_info);
     note_family_notify(fsr2_translation_handled, target_draw_info ? &*target_draw_info : nullptr);
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
     finish_fsr2_transient_capture_fallback();
