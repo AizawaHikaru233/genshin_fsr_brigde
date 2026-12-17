@@ -161,6 +161,7 @@ void test_lifecycle_logs()
     using namespace cloud_probe;
     g_logs.clear();
     configure(nullptr, &test_sink);
+    log_startup();
     // configure(nullptr) 在非 Win32 或空路径下默认启用
     CHECK(enabled());
     CHECK(any_log_contains("cloud_probe_init enabled=1"));
@@ -181,6 +182,8 @@ void test_lifecycle_logs()
     on_dispatch(nullptr, 16, 8, 1);
     shutdown();
     CHECK(any_log_contains("cloud_probe_summary"));
+    CHECK(any_log_contains("cs_created=2"));
+    CHECK(any_log_contains("dispatches=1"));
     CHECK(any_log_contains("TraceCloud"));
     CHECK(!enabled());
 }

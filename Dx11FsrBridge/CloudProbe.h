@@ -79,6 +79,7 @@ void format_mask_names(std::uint32_t mask, char *out, std::size_t out_cap);
 
 #if !defined(DX11FSRBRIDGE_CLOUD_PROBE)
 inline void configure(const wchar_t *, LogSink) {}
+inline void log_startup() {}
 inline bool enabled() { return false; }
 inline void shutdown() {}
 inline void on_cs_created(const void *, std::uint64_t, const void *, std::size_t) {}
@@ -91,6 +92,9 @@ inline void on_present() {}
 #else
 
 void configure(const wchar_t *ini_path, LogSink sink);
+// 在 blog::init() 之后调用：把启动配置行真正写入 Dx11FsrBridge.log
+// （configure 发生在 load_config 阶段，那时日志器尚未启动，直接 emit 会被丢弃）。
+void log_startup();
 bool enabled();
 void shutdown();
 

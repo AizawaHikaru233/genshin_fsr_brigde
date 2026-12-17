@@ -64,8 +64,16 @@ std::atomic<std::uint32_t> g_last_mask { 0 };
 std::atomic<std::uint32_t> g_win_hits[16] {};
 std::atomic<std::uint32_t> g_total_hits[16] {};
 std::atomic<std::uint64_t> g_window_start_tick { 0 };
+std::atomic<std::uint64_t> g_last_heartbeat_tick { 0 };
+std::atomic<bool> g_first_present_seen { false };
 std::atomic<int> g_snapshot_remaining { 0 };
 std::atomic<bool> g_hotkey_was_down { false };
+
+// 活性计数：用来区分「探针没装上/钩子没触发」与「探针正常但未命中任何已知哈希」。
+std::atomic<std::uint64_t> g_cs_created_total { 0 };
+std::atomic<std::uint64_t> g_ps_created_total { 0 };
+std::atomic<std::uint64_t> g_cs_set_total { 0 };
+std::atomic<std::uint64_t> g_dispatch_total { 0 };
 
 void emit_line(const char *line)
 {
@@ -600,6 +608,12 @@ void configure(const wchar_t *ini_path, LogSink sink)
     g_hotkey.store(hotkey, std::memory_order_relaxed);
     g_window_ms.store(window_ms, std::memory_order_relaxed);
     g_window_start_tick.store(0, std::memory_order_relaxed);
+    g_last_heartbeat_tick.store(0, std::memory_order_relaxed);
+    g_first_present_seen.store(false, std::memory_order_relaxed);
+    g_cs_created_total.store(0, std::memory_order_relaxed);
+    g_ps_created_total.store(0, std::memory_order_relaxed);
+    g_cs_set_total.store(0, std::memory_order_relaxed);
+    g_dispatch_total.store(0, std::memory_order_relaxed);
     g_window_mask.store(0, std::memory_order_relaxed);
     g_last_mask.store(0, std::memory_order_relaxed);
     g_bound_cs_idx.store(-1, std::memory_order_relaxed);
@@ -612,11 +626,17 @@ void configure(const wchar_t *ini_path, LogSink sink)
         g_total_hits[i].store(0, std::memory_order_relaxed);
     }
     g_enabled.store(enable, std::memory_order_release);
+}
 
+void log_startup()
+{
+    if (!g_enabled.load(std::memory_order_relaxed))
+        return;
     char line[256] {};
     std::snprintf(line, sizeof(line),
-        "cloud_probe_init enabled=%d hotkey=0x%X window_ms=%u",
-        enable ? 1 : 0, hotkey, window_ms);
+        "cloud_probe_init enabled=1 hotkey=0x%X window_ms=%u",
+        g_hotkey.load(std::memory_order_relaxed),
+        g_window_ms.load(std::memory_order_relaxed));
     emit_line(line);
 }
 
@@ -628,12 +648,18 @@ bool enabled()
 void on_cs_created(const void *shader_ptr, std::uint64_t fnv64,
                    const void *bytecode, std::size_t size)
 {
+    if (!g_enabled.load(std::memory_order_relaxed))
+        return;
+    g_cs_created_total.fetch_add(1, std::memory_order_relaxed);
     register_shader(shader_ptr, ShaderStage::Compute, fnv64, bytecode, size);
 }
 
 void on_ps_created(const void *shader_ptr, std::uint64_t fnv64,
                    const void *bytecode, std::size_t size)
 {
+    if (!g_enabled.load(std::memory_order_relaxed))
+        return;
+    g_ps_created_total.fetch_add(1, std::memory_order_relaxed);
     register_shader(shader_ptr, ShaderStage::Pixel, fnv64, bytecode, size);
 }
 
@@ -641,6 +667,7 @@ void on_cs_set_shader(const void *shader_ptr)
 {
     if (!g_enabled.load(std::memory_order_relaxed))
         return;
+    g_cs_set_total.fetch_add(1, std::memory_order_relaxed);
     g_bound_cs_idx.store(find_tracked_index(shader_ptr, ShaderStage::Compute),
                          std::memory_order_relaxed);
 }
@@ -658,6 +685,7 @@ void on_dispatch(ID3D11DeviceContext *context, std::uint32_t group_x,
 {
     if (!g_enabled.load(std::memory_order_relaxed))
         return;
+    g_dispatch_total.fetch_add(1, std::memory_order_relaxed);
     const int idx = g_bound_cs_idx.load(std::memory_order_relaxed);
     if (idx < 0)
         return;
@@ -718,15 +746,51 @@ void on_present()
         if (down && !was_down)
         {
             g_snapshot_remaining.store(k_snapshot_burst, std::memory_order_relaxed);
-            char line[256] {};
+            char names[192] {};
+            format_mask_names(g_window_mask.load(std::memory_order_relaxed), names, sizeof(names));
+            char line[512] {};
             std::snprintf(line, sizeof(line),
-                "cloud_probe_hotkey_snapshot hotkey=0x%X burst=%d",
-                hotkey, k_snapshot_burst);
+                "cloud_probe_hotkey_snapshot hotkey=0x%X burst=%d cs_created=%llu ps_created=%llu cs_set=%llu dispatches=%llu mask=0x%08X (%s)",
+                hotkey, k_snapshot_burst,
+                static_cast<unsigned long long>(g_cs_created_total.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_ps_created_total.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_cs_set_total.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_dispatch_total.load(std::memory_order_relaxed)),
+                g_window_mask.load(std::memory_order_relaxed), names);
             emit_line(line);
         }
     }
 #endif
+
     maybe_emit_transition(now_tick);
+
+    // 周期性心跳（首帧后 3s 触发一次，之后每 15s）：哪怕整场没有命中任何已知哈希，
+    // 也能证明 CreateComputeShader / Dispatch / Present 钩子都活着并给出原始计数器。
+    if (!g_first_present_seen.exchange(true, std::memory_order_relaxed))
+    {
+        g_last_heartbeat_tick.store(now_tick, std::memory_order_relaxed);
+    }
+    else
+    {
+        const std::uint64_t last = g_last_heartbeat_tick.load(std::memory_order_relaxed);
+        const std::uint64_t due = (last == 0) ? 3000 : 15000;
+        if (now_tick >= last && now_tick - last >= due)
+        {
+            g_last_heartbeat_tick.store(now_tick, std::memory_order_relaxed);
+            char names[192] {};
+            format_mask_names(g_window_mask.load(std::memory_order_relaxed), names, sizeof(names));
+            char line[512] {};
+            std::snprintf(line, sizeof(line),
+                "cloud_probe_heartbeat cs_created=%llu ps_created=%llu cs_set=%llu dispatches=%llu tracked=%u mask=0x%08X (%s)",
+                static_cast<unsigned long long>(g_cs_created_total.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_ps_created_total.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_cs_set_total.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_dispatch_total.load(std::memory_order_relaxed)),
+                g_tracked_count.load(std::memory_order_acquire),
+                g_window_mask.load(std::memory_order_relaxed), names);
+            emit_line(line);
+        }
+    }
 }
 
 void shutdown()
@@ -758,7 +822,11 @@ void shutdown()
 
     char line[1024] {};
     std::snprintf(line, sizeof(line),
-        "cloud_probe_summary created=%u mask=0x%08X (%s) hits=[%s]",
+        "cloud_probe_summary cs_created=%llu ps_created=%llu cs_set=%llu dispatches=%llu tracked=%u mask=0x%08X (%s) hits=[%s]",
+        static_cast<unsigned long long>(g_cs_created_total.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_ps_created_total.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_cs_set_total.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_dispatch_total.load(std::memory_order_relaxed)),
         count, mask, names, pos > 0 ? hits_buf : "none");
     emit_line(line);
 }

@@ -16950,6 +16950,14 @@ void install_device_hooks(ID3D11Device *device)
         { k_idx_device_create_vertex_shader, reinterpret_cast<void *>(&hooked_create_vertex_shader) },
         { k_idx_device_create_compute_shader, reinterpret_cast<void *>(&hooked_create_compute_shader) },
     });
+#else
+    // 2026-12-17（CloudProbe）：Release 构建默认不挂 CreateComputeShader，体积云探针启用时
+    // 必须补上该槽位，否则所有 VolumetricCloud Kernel 创建事件都不会经过 on_cs_created。
+    if (cloud_probe::enabled())
+    {
+        patches.emplace_back(k_idx_device_create_compute_shader,
+                             reinterpret_cast<void *>(&hooked_create_compute_shader));
+    }
 #endif
     clone_and_patch_vtable(device, k_device_vtable_size, patches, "device");
 
@@ -18471,6 +18479,7 @@ void initialize()
         blog::init(log_cfg);
         for (const auto &entry : g_config.logging.categories)
             blog::set_category_level(entry.first, entry.second);
+        cloud_probe::log_startup();
         // 回放配置解析期的告警（那时日志器还没起来，直接 LOG_* 会被丢弃）。
         for (const std::string &warning : g_config.logging.pending_warnings)
             LOG_WARN(blog::cat::config, warning);
