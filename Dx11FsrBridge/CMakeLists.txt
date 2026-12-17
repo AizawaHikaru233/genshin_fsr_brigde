@@ -144,6 +144,20 @@ endif()
 option(DX11FSRBRIDGE_TJ_TRACE_PROBE
     "Compile the transparent-jitter sidecar trace probe (_tj-trace.txt/_tj-trace.err) - keep OFF for release" OFF)
 
+# ---- 体积云只读诊断探针（CloudProbe）----
+# 目的：按 FNV-1a 64 字节码哈希标定原神 7.3.0 的 14 个 VolumetricCloud ComputeShader
+# Kernel 与 4 个 Dynamic Sky/Cloud UpSample PixelShader 变体（游戏发布版 DXBC 已剔除
+# RDEF 符号块，无法靠名字反射），并在真实会话里记录：
+#   · 哪些体积云 Kernel 被创建（cloud_probe_create）
+#   · 每帧命中集合如何随地区/高度/画质档位迁移（cloud_probe_transition）
+#   · 每次命中的线程组维度与绑定的 SRV/UAV/RTV/常量缓冲分辨率（cloud_probe_pass）
+#   · 会话累计命中次数（cloud_probe_summary，进程退出时一行）
+# 纪律：只读（只查绑定，不改任何绑定与状态）、热路径零锁（无命中时每 dispatch/draw
+# 仅 1 次 relaxed 原子读）、默认 OFF ⇒ 发布构建里 CloudProbe.cpp 完全不进编译，
+# 调用点全部为头文件内联空实现（与 TjTraceProbe 同一口径）。
+option(DX11FSRBRIDGE_CLOUD_PROBE
+    "Compile the read-only volumetric cloud D3D11 probe (keep OFF for release)" OFF)
+
 add_library(Dx11FsrBridge SHARED
     Dx11FsrBridge.cpp
     BridgeLogger.cpp
@@ -187,6 +201,17 @@ if(DX11FSRBRIDGE_TJ_TRACE_PROBE)
     message(STATUS "Dx11FsrBridge: 侧车 trace 探针 **参与编译**（DX11FSRBRIDGE_TJ_TRACE_PROBE=1）")
 else()
     message(STATUS "Dx11FsrBridge: 侧车 trace 探针 **排除出编译**（发布构建；调用点为空实现）")
+endif()
+
+# 体积云只读探针：**只在显式打开时**进源列表并定义宏（默认 OFF ⇒ 一行都不编译）。
+# 与 DX11FSRBRIDGE_DIAGNOSTICS 刻意解耦：后者带的是 PerfProbe/Fsr2InputDump 那一批，
+# 本探针要能单独开关（它记录的是体积云管线的命中集合与绑定分辨率，与帧耗时诊断无关）。
+if(DX11FSRBRIDGE_CLOUD_PROBE)
+    target_sources(Dx11FsrBridge PRIVATE CloudProbe.cpp)
+    target_compile_definitions(Dx11FsrBridge PRIVATE DX11FSRBRIDGE_CLOUD_PROBE=1)
+    message(STATUS "Dx11FsrBridge: 体积云探针 **参与编译**（DX11FSRBRIDGE_CLOUD_PROBE=1）")
+else()
+    message(STATUS "Dx11FsrBridge: 体积云探针 **排除出编译**（发布构建；调用点为空实现）")
 endif()
 
 # 诊断开关宏：只有打开时才定义（发布构建**不定义** ⇒ 所有
@@ -504,6 +529,28 @@ add_test(NAME NgxDecisionsTest COMMAND NgxDecisionsTest "${CMAKE_CURRENT_SOURCE_
 #   那之后的绿灯证明不了判据仍在工作。
 add_test(NAME NgxDecisionsLedgerSelftest
     COMMAND NgxDecisionsTest "${CMAKE_CURRENT_SOURCE_DIR}" --ledger-selftest)
+
+# ---- CloudProbeTest：体积云探针的纯函数与状态机单测 ----
+# 仅当 DX11FSRBRIDGE_CLOUD_PROBE=ON 时编译：与 PerfProbeTest/Fsr2InputDumpTest
+# 同口径，诊断专用 test target 必须随探针开关一起构建，避免在探针未启用的发布
+# 构建里硬编出 -DDX11FSRBRIDGE_CLOUD_PROBE=1 反而与 DLL 构型不一致；同时 CloudProbeTest
+# 还会链接 CloudProbe.cpp，发布构建里该 .cpp 不在编译范围内（未定义实现符号）。
+if(DX11FSRBRIDGE_CLOUD_PROBE)
+    add_executable(CloudProbeTest
+        CloudProbeTest.cpp
+        CloudProbe.cpp
+    )
+    fsrbridge_configure_test(CloudProbeTest)
+    target_compile_definitions(CloudProbeTest PRIVATE
+        DX11FSRBRIDGE_CLOUD_PROBE=1
+        CLOUD_PROBE_NO_D3D11=1
+    )
+    target_include_directories(CloudProbeTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    enable_testing()
+    add_test(NAME CloudProbeTest COMMAND CloudProbeTest)
+else()
+    message(STATUS "Dx11FsrBridge: 跳过 CloudProbeTest —— DX11FSRBRIDGE_CLOUD_PROBE=OFF")
+endif()
 
 if(DX11FSRBRIDGE_BUILD_TESTS)
     # il2cpp callsite hook：观察/跳过/还原模式 + per-instance 隔离 + 相机 hook。

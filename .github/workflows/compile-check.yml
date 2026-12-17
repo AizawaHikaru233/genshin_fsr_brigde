@@ -289,6 +289,131 @@ jobs:
           path: build-on/Dx11FsrBridge.dll
           if-no-files-found: error
 
+  # ── 构型 3：CloudProbe（体积云只读诊断探针，DX11FSRBRIDGE_CLOUD_PROBE=ON）──
+  build-cloud-probe:
+    name: CloudProbe (NGX ON + CloudProbe ON)
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Fetch OptiScaler source tree (FidelityFX SDK headers)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dest = Join-Path $env:GITHUB_WORKSPACE 'OptiScaler-src'
+          git clone --depth 1 https://github.com/optiscaler/OptiScaler.git $dest
+          git -C $dest submodule update --init --depth 1 -- external/FidelityFX-SDK-v2
+          $kit = Join-Path $dest 'external\FidelityFX-SDK-v2\Kits\FidelityFX'
+          if (-not (Test-Path (Join-Path $kit 'api\include\ffx_api.h'))) {
+            throw "FidelityFX SDK headers missing under $kit"
+          }
+          Write-Host "FidelityFX SDK headers ready: $kit"
+
+      - name: Verify vendored NGX headers (pinned commit + SHA-256)
+        shell: pwsh
+        run: ./tools/Fetch-NgxHeaders.ps1 -Verify
+
+      - name: Import MSVC environment (vcvars64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
+              throw "vswhere.exe not found at $vswhere"
+          }
+          $vsPath = & $vswhere -latest -products * `
+              -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+              -property installationPath
+          if (-not $vsPath) { throw 'Visual Studio with C++ tools not found' }
+          Write-Host "VS: $vsPath"
+          $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
+          if (-not (Test-Path -LiteralPath $vcvars -PathType Leaf)) {
+              throw "vcvars64.bat not found at $vcvars"
+          }
+          $snapshot = & cmd.exe /c "`"$vcvars`" >nul 2>&1 && set"
+          $lines = [System.Collections.Generic.List[string]]::new()
+          foreach ($line in $snapshot) {
+              if ($line -match '^([A-Za-z_][A-Za-z0-9_.()]*)=(.*)$') {
+                  $name = $matches[1]
+                  $value = $matches[2]
+                  if ($value.Contains("`n") -or $value.Contains("`r")) { continue }
+                  $lines.Add("$name=$value")
+              }
+          }
+          if ($lines.Count -eq 0) { throw 'vcvars64.bat produced no environment variables' }
+          [IO.File]::AppendAllText($env:GITHUB_ENV, (($lines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+          foreach ($entry in $lines) {
+              $i = $entry.IndexOf('=')
+              if ($i -gt 0) {
+                  try { Set-Item -Path "Env:$($entry.Substring(0, $i))" -Value $entry.Substring($i + 1) } catch { }
+              }
+          }
+          foreach ($tool in @('cl.exe', 'nmake.exe', 'link.exe')) {
+              $cmd = Get-Command $tool -ErrorAction SilentlyContinue
+              if (-not $cmd) { throw "$tool not found on PATH after vcvars import" }
+              Write-Host "  $tool -> $($cmd.Source)"
+          }
+          if (-not $env:INCLUDE) { throw 'INCLUDE is not set after vcvars import' }
+          if (-not $env:LIB)     { throw 'LIB is not set after vcvars import' }
+
+      - name: Configure (CloudProbe ON)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $kit = Join-Path $env:GITHUB_WORKSPACE 'OptiScaler-src\external\FidelityFX-SDK-v2\Kits\FidelityFX'
+          cmake -S Dx11FsrBridge -B build-cloud-probe -G "NMake Makefiles" `
+              -DCMAKE_BUILD_TYPE=Release `
+              -DDX11FSRBRIDGE_ENABLE_NGX=ON `
+              -DDX11FSRBRIDGE_CLOUD_PROBE=ON `
+              -DFFX_SDK_KIT_ROOT="$kit"
+
+      - name: Build (CloudProbe ON)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake --build build-cloud-probe
+          $dll = 'build-cloud-probe\Dx11FsrBridge.dll'
+          if (-not (Test-Path $dll)) { throw "expected $dll" }
+          $size = (Get-Item $dll).Length
+          Write-Host "DLL: $size bytes"
+          if ($size -lt 550000) { throw "DLL suspiciously small ($size bytes)" }
+
+      - name: Run CloudProbeTest (ctest)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $log = ctest --test-dir build-cloud-probe -R '^CloudProbeTest$' --output-on-failure --no-tests=error 2>&1 | Out-String
+          Write-Host $log
+          if ($LASTEXITCODE -ne 0) { throw "ctest failed (exit=$LASTEXITCODE)" }
+          if ($log -notmatch 'CloudProbeTest\s[^\r\n]*Passed') {
+              throw 'CloudProbeTest did not report Passed'
+          }
+          Write-Host 'CloudProbeTest passed'
+
+      - name: Verify CloudProbe strings present
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dll = 'build-cloud-probe\Dx11FsrBridge.dll'
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path $dll).Path)
+          $uni = [Text.Encoding]::Unicode.GetString($bytes)
+          foreach ($needle in @('CloudProbe', 'CloudProbeHotkey', 'CloudProbeWindowMs')) {
+            if (-not $uni.Contains($needle)) { throw "CloudProbe config string '$needle' missing from $dll" }
+          }
+          $ascii = [Text.Encoding]::ASCII.GetString($bytes)
+          foreach ($needle in @('cloud_probe_transition', 'cloud_probe_pass', 'cloud_probe_summary')) {
+            if (-not $ascii.Contains($needle)) { throw "CloudProbe log string '$needle' missing from $dll" }
+          }
+          Write-Host 'CloudProbe strings present in binary'
+
+      - name: Upload Dx11FsrBridge-CloudProbe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Dx11FsrBridge-CloudProbe
+          path: build-cloud-probe/Dx11FsrBridge.dll
+          if-no-files-found: error
+
   # ── AntiPlayerMosaic（反虚化 / 隐藏 UID）──────────────────────────────────
   # 设计说明：
   #   * 使用 RelWithDebInfo 而非 Debug：MSVC 的 Debug 配置会链接 Debug CRT

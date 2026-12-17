@@ -34,6 +34,7 @@
 // 独立 TU 的理由见 TjTraceProbe.h 顶部：本文件 / BridgeLogger.cpp / TransparentJitterHook.cpp
 // 三方都要写 trace，而其中 BridgeLogger.cpp 刻意不 include 桥的头。
 #include "TjTraceProbe.h"
+#include "CloudProbe.h"
 // 旧方案（On12 引导 / FSR2 翻译层）已移除，不再编译。
 //
 // 【本文件中的 `B1xx` 编号】= 本项目历次变更批次的编号（`B103`…`B109`）；
@@ -1375,6 +1376,9 @@ HRESULT STDMETHODCALLTYPE hooked_create_pixel_shader(ID3D11Device *device, const
 HRESULT STDMETHODCALLTYPE hooked_create_compute_shader(ID3D11Device *device, const void *shader_bytecode, SIZE_T bytecode_length, ID3D11ClassLinkage *class_linkage, ID3D11ComputeShader **compute_shader);
 void install_device_hooks(ID3D11Device *device);
 void log_line(const std::string &line);
+#if defined(DX11FSRBRIDGE_CLOUD_PROBE)
+void cloud_probe_log_sink(const char *line);
+#endif
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
 void set_osd_text(const std::wstring &text);
 void start_osd();
@@ -4505,6 +4509,9 @@ void load_config()
     // FSR2 输入纹理转储（诊断，默认关）。放在无条件区，避免被下面的 #if 吞掉。
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     fsr2dump::configure(config_path.c_str());
+#endif
+#if defined(DX11FSRBRIDGE_CLOUD_PROBE)
+    cloud_probe::configure(config_path.c_str(), &cloud_probe_log_sink);
 #endif
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
     // ⚠️ 2026-09-27：ini 键 `EnableFsr2GetProcAddressShim` 的读取点与
@@ -8285,6 +8292,7 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_in
         const present_fn original = original_present_for_passthrough(swapchain);
         return original != nullptr ? original(swapchain, sync_interval, flags) : E_FAIL;
     }
+    cloud_probe::on_present();
     // 【诊断】PerfProbe：Present 钩子整体 + 帧边界。
     // ⚠️ 本机 ffx12 直连模式下 `swapchain_present_hook_needed()` 默认**为假**
     // （见该函数：只有 hook_present / final_scene_* / hdr_composite_probe /
@@ -9125,6 +9133,7 @@ void STDMETHODCALLTYPE hooked_vs_set_constant_buffers(ID3D11DeviceContext *conte
 
 void STDMETHODCALLTYPE hooked_ps_set_shader(ID3D11DeviceContext *context, ID3D11PixelShader *shader, ID3D11ClassInstance *const *class_instances, UINT class_instances_count)
 {
+    cloud_probe::on_ps_set_shader(shader);
     // 2026-12-04（CPU 热路径去锁）：无条件记录当前绑定的 PS 指针（1 次 relaxed store），
     // 供 on-demand PS 门控与 fsr2_family_should_skip_draw 无锁快查共用（所有构建构型一致）。
     // ⚠️ 已知局限（未验证）：这是全局影子，若多 immediate context 交替驱动，抓取可能读到
@@ -9219,6 +9228,7 @@ void STDMETHODCALLTYPE hooked_cs_set_uavs(ID3D11DeviceContext *context, UINT sta
 
 void STDMETHODCALLTYPE hooked_cs_set_shader(ID3D11DeviceContext *context, ID3D11ComputeShader *shader, ID3D11ClassInstance *const *class_instances, UINT class_instances_count)
 {
+    cloud_probe::on_cs_set_shader(shader);
 #if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
     if (g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state)
     {
@@ -9393,6 +9403,8 @@ void STDMETHODCALLTYPE hooked_dispatch(ID3D11DeviceContext *context, UINT group_
         g_original_dispatch(context, group_x, group_y, group_z);
         return;
     }
+
+    cloud_probe::on_dispatch(context, group_x, group_y, group_z);
 
     // 【诊断】PerfProbe：compute dispatch 钩子整体（**抽样**计时）。
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
@@ -15478,6 +15490,7 @@ void note_family_notify(bool handled, const TargetUpscalerDrawInfo *target_draw_
 
 void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT index_count, UINT start_index_location, INT base_vertex_location)
 {
+    cloud_probe::on_draw(context, index_count, true);
     static std::atomic_bool hook_logged { false };
 #if defined(DX11FSRBRIDGE_RELEASE_RUNTIME) && !defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS) && \
     !defined(DX11FSRBRIDGE_FINAL_SCENE_PROBE) && defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
@@ -15629,6 +15642,7 @@ void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT in
 // ---------------------------------------------------------------------------
 void STDMETHODCALLTYPE hooked_draw(ID3D11DeviceContext *context, UINT vertex_count, UINT start_vertex_location)
 {
+    cloud_probe::on_draw(context, vertex_count, false);
     static std::atomic_bool hook_logged { false };
 #if defined(DX11FSRBRIDGE_RELEASE_RUNTIME) && !defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS) && \
     !defined(DX11FSRBRIDGE_FINAL_SCENE_PROBE) && defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
@@ -16087,7 +16101,7 @@ void install_context_hooks(ID3D11DeviceContext *context)
     // 说明（诚实记录）：帧数收益尚未经无诊断构建 + PresentMon 实测。
     const bool release_on_demand_minimal =
         g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state;
-    if (!release_on_demand_minimal)
+    if (!release_on_demand_minimal || cloud_probe::enabled())
     {
         patches.insert(patches.end(), {
             { k_idx_ps_set_shader_resources, reinterpret_cast<void *>(&hooked_ps_set_shader_resources) },
@@ -16095,6 +16109,11 @@ void install_context_hooks(ID3D11DeviceContext *context)
             { k_idx_om_set_render_targets, reinterpret_cast<void *>(&hooked_om_set_render_targets) },
             { k_idx_rs_set_viewports, reinterpret_cast<void *>(&hooked_rs_set_viewports) },
         });
+    }
+    if (cloud_probe::enabled())
+    {
+        patches.emplace_back(k_idx_cs_set_shader, reinterpret_cast<void *>(&hooked_cs_set_shader));
+        patches.emplace_back(k_idx_dispatch, reinterpret_cast<void *>(&hooked_dispatch));
     }
     if (!release_on_demand_minimal || g_config.dx11_on12_swapchain)
     {
@@ -16828,6 +16847,8 @@ HRESULT STDMETHODCALLTYPE hooked_create_pixel_shader(ID3D11Device *device, const
     if (SUCCEEDED(hr) && pixel_shader != nullptr && *pixel_shader != nullptr)
     {
         const auto key = reinterpret_cast<std::uint64_t>(*pixel_shader);
+        cloud_probe::on_ps_created(*pixel_shader, bytecode_hash, shader_bytecode,
+                                   static_cast<std::size_t>(bytecode_length));
 #if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
         const std::uint64_t fast_target_hash = g_mode2_fast_target_ps_hash.load(std::memory_order_relaxed);
         if (g_config.fsr2_fast_state_tracking && fast_target_hash != 0 && bytecode_hash == fast_target_hash)
@@ -16879,6 +16900,8 @@ HRESULT STDMETHODCALLTYPE hooked_create_compute_shader(ID3D11Device *device, con
     {
         const auto key = reinterpret_cast<std::uint64_t>(*compute_shader);
         ShaderInfo info = reflect_compute_shader(bytecode_hash, shader_bytecode, static_cast<std::size_t>(bytecode_length));
+        cloud_probe::on_cs_created(*compute_shader, bytecode_hash, shader_bytecode,
+                                   static_cast<std::size_t>(bytecode_length));
         {
             std::lock_guard lock(g_shader_info_mutex);
             g_compute_shader_info[key] = info;
@@ -17010,7 +17033,7 @@ bool swapchain_present_hook_needed()
     return g_config.hook_present || g_config.final_scene_probe || g_config.final_scene_snapshot ||
         g_config.hdr_composite_probe ||
         // 呈现诊断需要 Present 钩子才能观测 sync_interval/flags/帧间隔
-        g_config.ffx12_present_probe;
+        g_config.ffx12_present_probe || cloud_probe::enabled();
 }
 
 bool swapchain_control_hook_needed()
@@ -18391,6 +18414,15 @@ void perf_probe_log(const char *line)
     LOG_INFO(blog::cat::probe, std::string(line));
 }
 
+#if defined(DX11FSRBRIDGE_CLOUD_PROBE)
+void cloud_probe_log_sink(const char *line)
+{
+    if (line == nullptr)
+        return;
+    LOG_INFO(blog::cat::probe, std::string(line));
+}
+#endif
+
 void initialize()
 {
     wchar_t module_path[MAX_PATH] {};
@@ -18823,6 +18855,7 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         // VirtualProtect + 校验后 memcpy），故同样满足本分支的 loader-lock 纪律。
         // 它会输出一行 `transparent_jitter_stats ...`（本会话调用/改写次数）。
         transparent_jitter::shutdown();
+        cloud_probe::shutdown();
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
         {
             std::lock_guard lock(g_ps_trace_mutex);
