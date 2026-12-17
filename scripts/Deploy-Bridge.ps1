@@ -132,6 +132,13 @@ $configValues = [ordered]@{
     'NgxDepthScale'             = '1.0' # 深度提取归一化倍数（b0.x）。1.0 = 不改行为（默认）；>0 且 <=64。是否要非 1.0 需实机 A/B
     'NgxLogLevel'               = '1'   # 0=全关 1=error（默认，取证行已可见）2=info 3=debug
     'NgxPassthrough'            = '0'
+    # ---- 体积云只读诊断探针（仅 CloudProbe 构建生效；默认值逐键与 package.ini 一致）----
+    # ⚠️ 诊断键（仅 CloudProbe 构建读取，发布版 DLL 静默忽略）；放在这里是为了满足
+    #    「新增键四处同步」的规范，部署脚本与模板/代码保持逐键一致。
+    'CloudProbe'                = '1'
+    'CloudProbeHotkey'          = '0x78'
+    'CloudProbeWindowMs'        = '1000'
+    'CloudProbeForceDispatch'   = '0'
     'NgxProvider'               = 'auto' # NGX 实现来源：auto（默认）/ nvidia / external（非 N 卡经 OptiScaler）
     'NgxCrossKeyReuse'          = '1'   # 1 = key 变化但尺寸/格式全等时复用实例（消除角色界面切换 ~500ms 卡顿）；0 = 每次切换都销毁重建
     # ---- 日志（[Log] 段）/ Logging ----

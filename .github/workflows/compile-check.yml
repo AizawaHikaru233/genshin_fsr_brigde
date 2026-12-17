@@ -398,11 +398,11 @@ jobs:
           $dll = 'build-cloud-probe\Dx11FsrBridge.dll'
           $bytes = [IO.File]::ReadAllBytes((Resolve-Path $dll).Path)
           $uni = [Text.Encoding]::Unicode.GetString($bytes)
-          foreach ($needle in @('CloudProbe', 'CloudProbeHotkey', 'CloudProbeWindowMs')) {
+          foreach ($needle in @('CloudProbe', 'CloudProbeHotkey', 'CloudProbeWindowMs', 'CloudProbeForceDispatch')) {
             if (-not $uni.Contains($needle)) { throw "CloudProbe config string '$needle' missing from $dll" }
           }
           $ascii = [Text.Encoding]::ASCII.GetString($bytes)
-          foreach ($needle in @('cloud_probe_transition', 'cloud_probe_pass', 'cloud_probe_summary')) {
+          foreach ($needle in @('cloud_probe_transition', 'cloud_probe_pass', 'cloud_probe_summary', 'cloud_probe_force_begin', 'cloud_probe_force_kernel', 'cloud_probe_force_end')) {
             if (-not $ascii.Contains($needle)) { throw "CloudProbe log string '$needle' missing from $dll" }
           }
           Write-Host 'CloudProbe strings present in binary'

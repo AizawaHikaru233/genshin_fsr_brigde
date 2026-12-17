@@ -68,6 +68,10 @@ std::atomic<std::uint64_t> g_last_heartbeat_tick { 0 };
 std::atomic<bool> g_first_present_seen { false };
 std::atomic<int> g_snapshot_remaining { 0 };
 std::atomic<bool> g_hotkey_was_down { false };
+// 主动试派发：F9 边沿 + 配置键同时为真时置位，由 Present 钩子在同一渲染线程取走。
+// 默认关闭（CloudProbeForceDispatch=0）：只读探针不主动调用任何 GPU 指令。
+std::atomic<bool> g_force_dispatch_armed { false };
+std::atomic<bool> g_force_dispatch_enabled { false };
 
 // 活性计数：用来区分「探针没装上/钩子没触发」与「探针正常但未命中任何已知哈希」。
 std::atomic<std::uint64_t> g_cs_created_total { 0 };
@@ -209,6 +213,15 @@ void register_shader(const void *shader_ptr, ShaderStage stage, std::uint64_t fn
     g_tracked[count].stage = stage;
     g_tracked[count].name = name;
     g_tracked_count.store(count + 1, std::memory_order_release);
+
+    // 主动试派发会再次绑定这些着色器：对 CS 保留一份 AddRef，避免游戏释放后
+    // 指针悬空（单测用假指针且无 D3D11，不执行此段）。
+#if !defined(CLOUD_PROBE_NO_D3D11)
+    if (stage == ShaderStage::Compute)
+    {
+        reinterpret_cast<IUnknown *>(const_cast<void *>(shader_ptr))->AddRef();
+    }
+#endif
 
     emit_line(line);
 }
@@ -587,6 +600,7 @@ void configure(const wchar_t *ini_path, LogSink sink)
     bool enable = true;
     std::uint32_t hotkey = 0x78;
     std::uint32_t window_ms = 1000;
+    bool force_dispatch = false;
 
 #if defined(_WIN32)
     // 单测无 ini 且不想依赖 Win32 文件默认值时仍按默认启用；真实游戏路径走 ini。
@@ -597,6 +611,8 @@ void configure(const wchar_t *ini_path, LogSink sink)
             GetPrivateProfileIntW(L"Dx11FsrBridge", L"CloudProbeHotkey", 0x78, ini_path));
         window_ms = static_cast<std::uint32_t>(
             GetPrivateProfileIntW(L"Dx11FsrBridge", L"CloudProbeWindowMs", 1000, ini_path));
+        force_dispatch = GetPrivateProfileIntW(
+            L"Dx11FsrBridge", L"CloudProbeForceDispatch", 0, ini_path) != 0;
     }
 #endif
 
@@ -607,6 +623,8 @@ void configure(const wchar_t *ini_path, LogSink sink)
 
     g_hotkey.store(hotkey, std::memory_order_relaxed);
     g_window_ms.store(window_ms, std::memory_order_relaxed);
+    g_force_dispatch_enabled.store(force_dispatch, std::memory_order_relaxed);
+    g_force_dispatch_armed.store(false, std::memory_order_relaxed);
     g_window_start_tick.store(0, std::memory_order_relaxed);
     g_last_heartbeat_tick.store(0, std::memory_order_relaxed);
     g_first_present_seen.store(false, std::memory_order_relaxed);
@@ -634,9 +652,10 @@ void log_startup()
         return;
     char line[256] {};
     std::snprintf(line, sizeof(line),
-        "cloud_probe_init enabled=1 hotkey=0x%X window_ms=%u",
+        "cloud_probe_init enabled=1 hotkey=0x%X window_ms=%u force_dispatch=%d",
         g_hotkey.load(std::memory_order_relaxed),
-        g_window_ms.load(std::memory_order_relaxed));
+        g_window_ms.load(std::memory_order_relaxed),
+        g_force_dispatch_enabled.load(std::memory_order_relaxed) ? 1 : 0);
     emit_line(line);
 }
 
@@ -758,6 +777,18 @@ void on_present()
                 static_cast<unsigned long long>(g_dispatch_total.load(std::memory_order_relaxed)),
                 g_window_mask.load(std::memory_order_relaxed), names);
             emit_line(line);
+            // 主动试派发：仅当 ini 显式打开 CloudProbeForceDispatch 且 F9 按下时才置位；
+            // 置位后由 Present 钩子在渲染线程上取走并逐一试调用已登记的体积云 CS。
+            if (g_force_dispatch_enabled.load(std::memory_order_relaxed))
+            {
+                g_force_dispatch_armed.store(true, std::memory_order_release);
+                char force_line[192] {};
+                std::snprintf(force_line, sizeof(force_line),
+                    "cloud_probe_force_armed hotkey=0x%X kernels=%u mode=null_bind_1x1x1",
+                    hotkey,
+                    g_tracked_count.load(std::memory_order_acquire));
+                emit_line(force_line);
+            }
         }
     }
 #endif
@@ -793,10 +824,84 @@ void on_present()
     }
 }
 
+bool take_force_dispatch()
+{
+    if (!g_enabled.load(std::memory_order_relaxed))
+        return false;
+    return g_force_dispatch_armed.exchange(false, std::memory_order_acq_rel);
+}
+
+std::size_t cs_dispatch_kernel_count()
+{
+    if (!g_enabled.load(std::memory_order_relaxed))
+        return 0;
+    const std::uint32_t count = g_tracked_count.load(std::memory_order_acquire);
+    if (count > k_max_tracked)
+        return 0;
+    std::size_t out = 0;
+    for (std::uint32_t i = 0; i < count; ++i)
+    {
+        if (g_tracked[i].stage == ShaderStage::Compute &&
+            g_tracked[i].shader_ptr.load(std::memory_order_acquire) != 0)
+        {
+            ++out;
+        }
+    }
+    return out;
+}
+
+bool cs_dispatch_kernel_at(std::size_t ordinal, void **out_shader, const char **out_name,
+                           std::uint64_t *out_hash)
+{
+    if (out_shader == nullptr || !g_enabled.load(std::memory_order_relaxed))
+        return false;
+    const std::uint32_t count = g_tracked_count.load(std::memory_order_acquire);
+    if (count > k_max_tracked)
+        return false;
+    std::size_t seen = 0;
+    for (std::uint32_t i = 0; i < count; ++i)
+    {
+        if (g_tracked[i].stage != ShaderStage::Compute)
+            continue;
+        const std::uintptr_t ptr = g_tracked[i].shader_ptr.load(std::memory_order_acquire);
+        if (ptr == 0)
+            continue;
+        if (seen != ordinal)
+        {
+            ++seen;
+            continue;
+        }
+        *out_shader = reinterpret_cast<void *>(ptr);
+        if (out_name != nullptr)
+            *out_name = g_tracked[i].name;
+        if (out_hash != nullptr)
+            *out_hash = g_tracked[i].fnv64;
+        return true;
+    }
+    return false;
+}
+
+void final_shutdown()
+{
+#if !defined(CLOUD_PROBE_NO_D3D11)
+    const std::uint32_t count = g_tracked_count.load(std::memory_order_acquire);
+    const std::uint32_t bounded = count > k_max_tracked ? static_cast<std::uint32_t>(k_max_tracked) : count;
+    for (std::uint32_t i = 0; i < bounded; ++i)
+    {
+        if (g_tracked[i].stage != ShaderStage::Compute)
+            continue;
+        const std::uintptr_t ptr = g_tracked[i].shader_ptr.exchange(0, std::memory_order_acq_rel);
+        if (ptr != 0)
+            reinterpret_cast<IUnknown *>(ptr)->Release();
+    }
+#endif
+}
+
 void shutdown()
 {
     if (!g_enabled.exchange(false, std::memory_order_acq_rel))
         return;
+    g_force_dispatch_armed.store(false, std::memory_order_release);
 
     const std::uint32_t count = g_tracked_count.load(std::memory_order_acquire);
     const std::uint32_t mask = g_window_mask.load(std::memory_order_relaxed);

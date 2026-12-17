@@ -1378,6 +1378,7 @@ void install_device_hooks(ID3D11Device *device);
 void log_line(const std::string &line);
 #if defined(DX11FSRBRIDGE_CLOUD_PROBE)
 void cloud_probe_log_sink(const char *line);
+void cloud_probe_force_dispatch_from_swapchain(IDXGISwapChain *swapchain);
 #endif
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
 void set_osd_text(const std::wstring &text);
@@ -8293,6 +8294,12 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_in
         return original != nullptr ? original(swapchain, sync_interval, flags) : E_FAIL;
     }
     cloud_probe::on_present();
+#if defined(DX11FSRBRIDGE_CLOUD_PROBE)
+    // 主动试派发：仅 CloudProbeForceDispatch=1 且 F9 边沿后才有动作；
+    // 默认分支只做 1 次 acquire 原子读，不碰任何 GPU/COM 状态。
+    if (cloud_probe::take_force_dispatch())
+        cloud_probe_force_dispatch_from_swapchain(swapchain);
+#endif
     // 【诊断】PerfProbe：Present 钩子整体 + 帧边界。
     // ⚠️ 本机 ffx12 直连模式下 `swapchain_present_hook_needed()` 默认**为假**
     // （见该函数：只有 hook_present / final_scene_* / hdr_composite_probe /
@@ -18423,6 +18430,160 @@ void perf_probe_log(const char *line)
 }
 
 #if defined(DX11FSRBRIDGE_CLOUD_PROBE)
+// 2026-12-17（CloudProbe 主动试派发）：
+// 在 Present 钩子里用已登记的体积云 ComputeShader 做一次最小 dispatch（null 绑定 + 1x1x1）。
+// 目的：验证 14 个已创建、但游戏从不派发的 Kernel 在真实设备上能否成功 Dispatch，
+// 以及设备是否报 DEVICE_REMOVED（空绑定/越界访问通常表现为 device removed）。
+//
+// 安全边界：
+//   - 仅在 ini 显式 CloudProbeForceDispatch=1 + F9 边沿时进入，默认关闭；
+//   - 不绑定任何游戏资源（CS SRV 16 槽、UAV 8 槽、CB 14 槽全部置空），
+//     避免 kernel 写入游戏纹理；空 CB 让 kernel 的尺寸/边界判断读到 0 → 提前返回；
+//   - 进入前保存 CS shader / CS SRV / CS UAV / CS CB 四类绑定，结束后逐项恢复；
+//   - 全程走原始 vtable 函数（ScopedContextVtableBypass + g_original_*），
+//     不让桥自己的钩子把试派发计入云探针命中（否则 cloud_probe_pass 会误导判定）。
+void cloud_probe_force_dispatch_from_swapchain(IDXGISwapChain *swapchain)
+{
+    if (swapchain == nullptr || g_original_cs_set_shader == nullptr ||
+        g_original_cs_set_shader_resources == nullptr || g_original_cs_set_uavs == nullptr ||
+        g_original_cs_set_constant_buffers == nullptr || g_original_dispatch == nullptr)
+    {
+        LOG_WARN(blog::cat::probe, "cloud_probe_force_skip reason=missing_original_context_fns");
+        return;
+    }
+
+    ID3D11Device *device = nullptr;
+    if (FAILED(swapchain->GetDevice(IID_PPV_ARGS(&device))) || device == nullptr)
+    {
+        LOG_WARN(blog::cat::probe, "cloud_probe_force_skip reason=no_device");
+        return;
+    }
+    ID3D11DeviceContext *context = nullptr;
+    device->GetImmediateContext(&context);
+    if (context == nullptr)
+    {
+        device->Release();
+        LOG_WARN(blog::cat::probe, "cloud_probe_force_skip reason=no_context");
+        return;
+    }
+
+    const std::size_t kernel_count = cloud_probe::cs_dispatch_kernel_count();
+    {
+        char line[192] {};
+        std::snprintf(line, sizeof(line),
+            "cloud_probe_force_begin kernels=%zu groups=1x1x1 mode=null_bind",
+            kernel_count);
+        LOG_INFO(blog::cat::probe, line);
+    }
+
+    // 保存 CS 状态：SRV 只需覆盖 14 个 Kernel 声明的 t0..t9（取 16 槽余量），
+    // UAV 上限 8 槽（D3D11_PS_CS_UAV_REGISTER_COUNT）、CB 上限 14 槽
+    // （D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT）。超过上限的 count
+    // 会被 D3D11 调试层判为非法参数，不能统一用 16。
+    constexpr UINT k_srv_slots = 16;
+    constexpr UINT k_uav_slots = 8;
+    constexpr UINT k_cb_slots = 14;
+    ID3D11ComputeShader *saved_cs = nullptr;
+    ID3D11ClassInstance *saved_instances[256] {};
+    UINT saved_instance_count = static_cast<UINT>(std::size(saved_instances));
+    ID3D11ShaderResourceView *saved_srvs[k_srv_slots] {};
+    ID3D11UnorderedAccessView *saved_uavs[k_uav_slots] {};
+    ID3D11Buffer *saved_cbs[k_cb_slots] {};
+    context->CSGetShader(&saved_cs, saved_instances, &saved_instance_count);
+    context->CSGetShaderResources(0, k_srv_slots, saved_srvs);
+    context->CSGetUnorderedAccessViews(0, k_uav_slots, saved_uavs);
+    context->CSGetConstantBuffers(0, k_cb_slots, saved_cbs);
+
+    std::size_t dispatched = 0;
+    {
+        ScopedInternalBridgeDispatch internal_dispatch_scope;
+        ScopedContextVtableBypass context_vtable_bypass(context);
+
+        // 先清空全部 CS 绑定：没有任何游戏资源会落入 kernel 的写路径。
+        ID3D11ShaderResourceView *no_srvs[k_srv_slots] {};
+        ID3D11UnorderedAccessView *no_uavs[k_uav_slots] {};
+        ID3D11Buffer *no_cbs[k_cb_slots] {};
+        g_original_cs_set_shader_resources(context, 0, k_srv_slots, no_srvs);
+        g_original_cs_set_uavs(context, 0, k_uav_slots, no_uavs, nullptr);
+        g_original_cs_set_constant_buffers(context, 0, k_cb_slots, no_cbs);
+
+        for (std::size_t i = 0; i < kernel_count; ++i)
+        {
+            void *shader_ptr = nullptr;
+            const char *name = "unknown";
+            std::uint64_t hash = 0;
+            if (!cloud_probe::cs_dispatch_kernel_at(i, &shader_ptr, &name, &hash))
+                continue;
+
+            g_original_cs_set_shader(context, reinterpret_cast<ID3D11ComputeShader *>(shader_ptr),
+                                     nullptr, 0);
+            g_original_dispatch(context, 1, 1, 1);
+
+            // 读取设备移除状态（D3D11On12 下 Dispatch 失败不会返回 HRESULT，只能事后查设备）。
+            std::int32_t removed_hr = 0;
+            const HRESULT removed = device->GetDeviceRemovedReason();
+            if (FAILED(removed))
+                removed_hr = static_cast<std::int32_t>(removed);
+
+            char line[256] {};
+            std::snprintf(line, sizeof(line),
+                "cloud_probe_force_kernel ordinal=%zu name=%s hash=0x%016llX groups=1x1x1 hr=0x%08X",
+                i, name, static_cast<unsigned long long>(hash),
+                static_cast<unsigned>(removed_hr));
+            LOG_INFO(blog::cat::probe, line);
+            ++dispatched;
+            if (FAILED(removed))
+                break;
+        }
+
+        g_original_cs_set_shader(context, nullptr, nullptr, 0);
+    }
+
+    // 恢复原 CS 绑定（顺序：shader → SRV → UAV → CB）。
+    // 已知局限：D3D11 没有查询 UAV 初始计数的接口，恢复时 initial_counts 只能传 nullptr；
+    // 若后续 pass 依赖原 UAV 追加计数，需在恢复后由该 pass 自行重置。
+    g_original_cs_set_shader(context, saved_cs, saved_instances, saved_instance_count);
+    g_original_cs_set_shader_resources(context, 0, k_srv_slots, saved_srvs);
+    g_original_cs_set_uavs(context, 0, k_uav_slots, saved_uavs, nullptr);
+    g_original_cs_set_constant_buffers(context, 0, k_cb_slots, saved_cbs);
+
+    const HRESULT final_removed = device->GetDeviceRemovedReason();
+    {
+        char line[256] {};
+        std::snprintf(line, sizeof(line),
+            "cloud_probe_force_end dispatched=%zu kernels=%zu device_removed=0x%08X",
+            dispatched, kernel_count, static_cast<unsigned>(final_removed));
+        LOG_INFO(blog::cat::probe, line);
+    }
+
+    if (saved_cs != nullptr)
+        saved_cs->Release();
+    for (UINT i = 0; i < k_srv_slots; ++i)
+    {
+        if (saved_srvs[i] != nullptr)
+            saved_srvs[i]->Release();
+    }
+    for (UINT i = 0; i < k_uav_slots; ++i)
+    {
+        if (saved_uavs[i] != nullptr)
+            saved_uavs[i]->Release();
+    }
+    for (UINT i = 0; i < k_cb_slots; ++i)
+    {
+        if (saved_cbs[i] != nullptr)
+            saved_cbs[i]->Release();
+    }
+    for (UINT i = 0; i < saved_instance_count && i < std::size(saved_instances); ++i)
+    {
+        if (saved_instances[i] != nullptr)
+            saved_instances[i]->Release();
+    }
+    context->Release();
+    device->Release();
+}
+#endif
+
+#if defined(DX11FSRBRIDGE_CLOUD_PROBE)
 void cloud_probe_log_sink(const char *line)
 {
     if (line == nullptr)
@@ -18795,6 +18956,11 @@ void final_shutdown()
             // —— 若它先跑，blog::shutdown() 会把 g_active 置 false，DETACH 里的
             // transparent_jitter::shutdown() 打 stats 时就会被 enabled() 首行挡掉。
             tjtrace::write("atexit_final_enter", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+#if defined(DX11FSRBRIDGE_CLOUD_PROBE)
+            // CloudProbe 在 on_cs_created 里对已知体积云 CS 做了 AddRef，这里统一释放
+            // （在 atexit 而不是 DllMain(DETACH) 释放 COM，避开 loader lock 阶段调驱动）。
+            cloud_probe::final_shutdown();
+#endif
             blog::shutdown();
             tjtrace::write("atexit_final_exit", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
         });

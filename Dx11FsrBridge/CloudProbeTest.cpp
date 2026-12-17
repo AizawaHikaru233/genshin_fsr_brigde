@@ -165,6 +165,7 @@ void test_lifecycle_logs()
     // configure(nullptr) 在非 Win32 或空路径下默认启用
     CHECK(enabled());
     CHECK(any_log_contains("cloud_probe_init enabled=1"));
+    CHECK(any_log_contains("force_dispatch=0"));
 
     // 伪造一个 TraceCloud 指针 + 哈希（不触发 D3D11 访问路径）
     const KnownShader &trace = k_known_shaders[1];
@@ -180,6 +181,17 @@ void test_lifecycle_logs()
 
     on_cs_set_shader(&fake_shader);
     on_dispatch(nullptr, 16, 8, 1);
+    // 主动试派发：未按热键时 take 必须返回 false；已登记 CS 能被按序号取回。
+    CHECK(!take_force_dispatch());
+    CHECK(cs_dispatch_kernel_count() == 1u);
+    void *shader_out = nullptr;
+    const char *name_out = nullptr;
+    std::uint64_t hash_out = 0;
+    CHECK(cs_dispatch_kernel_at(0, &shader_out, &name_out, &hash_out));
+    CHECK(shader_out == &fake_shader);
+    CHECK(name_out != nullptr && std::strcmp(name_out, "TraceCloud") == 0);
+    CHECK(hash_out == trace.fnv64);
+    CHECK(!cs_dispatch_kernel_at(1, &shader_out, &name_out, &hash_out));
     shutdown();
     CHECK(any_log_contains("cloud_probe_summary"));
     CHECK(any_log_contains("cs_created=2"));

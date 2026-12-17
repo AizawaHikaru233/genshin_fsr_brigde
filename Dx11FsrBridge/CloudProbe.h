@@ -12,6 +12,8 @@
 // 【纪律】
 //   - 只读：只查询已绑定资源（Get* / GetDesc），永远不修改绑定、不写任何游戏状态；
 //     取回的每个 COM 接口都在所有返回路径上 Release()。
+//   - 例外（主动试派发，CloudProbeForceDispatch=1 时）：按下热键后临时清空 CS 绑定、
+//     逐个以 1x1x1 派发已登记的体积云 CS，随后恢复原绑定；默认关闭，不改变常态行为。
 //   - 热路径零锁：所有非体积云 draw / dispatch 只做 1 次 relaxed 原子读即返回。
 //   - 关闭时（未定义 DX11FSRBRIDGE_CLOUD_PROBE）全部为内联空实现，出版本不产生调用与字符串。
 //   - 不依赖 <d3d11.h>（只前置声明），保证 CloudProbeTest 在无 GPU / 无 D3D11 环境可编译运行。
@@ -82,6 +84,7 @@ inline void configure(const wchar_t *, LogSink) {}
 inline void log_startup() {}
 inline bool enabled() { return false; }
 inline void shutdown() {}
+inline void final_shutdown() {}
 inline void on_cs_created(const void *, std::uint64_t, const void *, std::size_t) {}
 inline void on_ps_created(const void *, std::uint64_t, const void *, std::size_t) {}
 inline void on_cs_set_shader(const void *) {}
@@ -89,6 +92,10 @@ inline void on_ps_set_shader(const void *) {}
 inline void on_dispatch(ID3D11DeviceContext *, std::uint32_t, std::uint32_t, std::uint32_t) {}
 inline void on_draw(ID3D11DeviceContext *, std::uint32_t, bool) {}
 inline void on_present() {}
+inline bool take_force_dispatch() { return false; }
+inline std::size_t cs_dispatch_kernel_count() { return 0; }
+inline bool cs_dispatch_kernel_at(std::size_t, void **, const char **,
+                                  std::uint64_t *) { return false; }
 #else
 
 void configure(const wchar_t *ini_path, LogSink sink);
@@ -97,6 +104,9 @@ void configure(const wchar_t *ini_path, LogSink sink);
 void log_startup();
 bool enabled();
 void shutdown();
+// 由 atexit 的 final_shutdown() 调用：释放试派发所需的着色器 AddRef。
+// 不能在 DllMain(DETACH) 里释放 COM（loader lock 下调用驱动/析构有风险）。
+void final_shutdown();
 
 void on_cs_created(const void *shader_ptr, std::uint64_t fnv64,
                    const void *bytecode, std::size_t size);
@@ -108,6 +118,16 @@ void on_dispatch(ID3D11DeviceContext *context, std::uint32_t group_x,
                  std::uint32_t group_y, std::uint32_t group_z);
 void on_draw(ID3D11DeviceContext *context, std::uint32_t count, bool indexed);
 void on_present();
+
+// ---- 主动试派发（CloudProbeForceDispatch）----
+// 热键边沿在 on_present 内置位；Present 钩子在渲染线程上取走并 dispatch。
+// 只对已登记的体积云 CS 做 1x1x1 线程组试调用：绑定全部置空，避免写坏游戏资源，
+// 同时空常量缓冲让 kernel 的尺寸判断读到 0、直接走到提前返回。
+// 日志由调用方（Dx11FsrBridge.cpp 的 cloud_probe_force_dispatch_from_swapchain）上报。
+bool take_force_dispatch();
+std::size_t cs_dispatch_kernel_count();
+bool cs_dispatch_kernel_at(std::size_t ordinal, void **out_shader, const char **out_name,
+                           std::uint64_t *out_hash);
 
 #endif // DX11FSRBRIDGE_CLOUD_PROBE
 
