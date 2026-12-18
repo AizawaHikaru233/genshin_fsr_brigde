@@ -169,7 +169,7 @@ add_library(Dx11FsrBridge SHARED
     NameplateOverlay.cpp
     # 2026-12-18（实验性角色描边倍率调节）：一次性 DXBC VS 修补器（正式模块，含发布构型）。
     OutlineWidthPatcher.cpp
-    # 2026-12-18（PS5 体积云解锁）：可选放行 Cloud_Switcher.m_PS5Only 体积云海（正式模块，默认关）。
+    # 2026-12-18（PS5 体积云解锁）：可选放行 Cloud_Switcher.m_PS5Only 体积云海（正式模块，默认开）。
     VolumetricCloudUnlock.cpp
 )
 

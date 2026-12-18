@@ -5038,6 +5038,64 @@ void load_config()
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"NameplateOverlaySplit", 1, config_path.c_str()) != 0;
     g_config.nameplate_overlay_hires =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"NameplateOverlayHiRes", 1, config_path.c_str()) != 0;
+    {
+        wchar_t ows_buf[64] {};
+        const DWORD ows_len = GetPrivateProfileStringW(
+            L"Dx11FsrBridge", L"OutlineWidthScale", L"1.0", ows_buf,
+            static_cast<DWORD>(std::size(ows_buf)), config_path.c_str());
+        if (std::wstring_view(ows_buf, static_cast<std::size_t>(ows_len)) == L"auto")
+        {
+            g_config.outline_width_auto = true;
+            g_config.outline_width_scale = 1.0f;
+        }
+        else
+        {
+            const ngx_config::FloatParseResult ows_parsed =
+                ngx_config::parse_ini_decimal_float(ows_buf, static_cast<std::size_t>(ows_len), std::size(ows_buf));
+            if (!ows_parsed.ok || !outline_patcher::is_valid_scale(ows_parsed.value))
+            {
+                g_config.outline_width_auto = false;
+                g_config.outline_width_scale = 1.0f;
+                // load_config() 跑在 blog::init() 之前，直接写日志会被丢弃，故写入 pending_warnings 延迟回放。
+                g_config.logging.pending_warnings.emplace_back(
+                    "outline_width_scale config_warn invalid_value fallback=1.0");
+            }
+            else
+            {
+                g_config.outline_width_auto = false;
+                g_config.outline_width_scale = ows_parsed.value;
+            }
+        }
+    }
+    {
+        wchar_t ozs_buf[64] {};
+        const DWORD ozs_len = GetPrivateProfileStringW(
+            L"Dx11FsrBridge", L"OutlineZOffsetScale", L"auto", ozs_buf,
+            static_cast<DWORD>(std::size(ozs_buf)), config_path.c_str());
+        if (std::wstring_view(ozs_buf, static_cast<std::size_t>(ozs_len)) == L"auto")
+        {
+            g_config.outline_z_offset_auto = true;
+            g_config.outline_z_offset_scale = 1.0f;
+        }
+        else
+        {
+            const ngx_config::FloatParseResult ozs_parsed =
+                ngx_config::parse_ini_decimal_float(ozs_buf, static_cast<std::size_t>(ozs_len), std::size(ozs_buf));
+            if (!ozs_parsed.ok || !outline_patcher::is_valid_z_offset_scale(ozs_parsed.value))
+            {
+                g_config.outline_z_offset_auto = true;
+                g_config.outline_z_offset_scale = 1.0f;
+                // load_config() 跑在 blog::init() 之前，直接写日志会被丢弃，故写入 pending_warnings 延迟回放。
+                g_config.logging.pending_warnings.emplace_back(
+                    "outline_z_offset_scale config_warn invalid_value fallback=auto");
+            }
+            else
+            {
+                g_config.outline_z_offset_auto = false;
+                g_config.outline_z_offset_scale = ozs_parsed.value;
+            }
+        }
+    }
     // 2026-12-18（PS5 体积云解锁）：默认 1（开）；置 0 关闭（见 VolumetricCloudUnlock.h）。
     g_config.volumetric_cloud_unlock =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"VolumetricCloudUnlock", 1, config_path.c_str()) != 0;
