@@ -122,6 +122,10 @@ $configValues = [ordered]@{
     # 2026-12-18（NPC 名牌拖影根治）：世界空间名牌超分前分流 + display 原生清晰渲染（均默认 1=开）
     'NameplateOverlaySplit'     = '1'
     'NameplateOverlayHiRes'     = '1'
+    # 2026-12-18（实验性角色描边倍率调节）：1.0 = 原样透传（默认）；"auto" = 按显示高度/1080自适应；手动范围 0.25..4.0（启动时生效）
+    'OutlineWidthScale'         = '1.0'
+    # 2026-12-18（配套角色描边 Z 偏移倍率）："auto" = 跟随宽度倍率自动补偿（默认）；手动范围 0.25..8.0（启动时生效）
+    'OutlineZOffsetScale'       = 'auto'
     # ---- 7. NGX(DLSS) 后端 / NGX backend（后端由 Ffx12Backend=auto 按显卡型号选）----
     # 默认值逐键与 Dx11FsrBridge.package.ini 的 [Dx11FsrBridge] 段、以及代码内建缺省一致
     # （load_config 的 NGX 键解析段）。改这里必须四处同步改（load_config + 本脚本 + package.ini + 提交信息）。

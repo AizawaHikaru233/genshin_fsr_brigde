@@ -27,6 +27,8 @@
 #include "NgxConfigParse.h"
 #include "Fsr2InputDump.h"
 #include "NameplateOverlay.h"
+// 2026-12-18（实验性角色描边倍率调节）：一次性 DXBC 修补器，仅依赖标准库。
+#include "OutlineWidthPatcher.h"
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
 #include "NameplateProbe.h"
 #endif
@@ -333,6 +335,14 @@ struct Config
     // 2026-12-18（4K 原生清晰渲染）：分流后的名牌按 display 分辨率原生重绘 + 1080p 硬件遮挡掩膜，
     // 消除 1080p 双线性放大导致的字体模糊；置 0 退回 1080p OverlayRT 双线性（F10 可切换）。
     bool nameplate_overlay_hires = true;
+    // 2026-12-18（实验性角色描边倍率调节）：1.0 = 原样透传（纯 Release 下不挂 CreateVertexShader 钩子）；
+    // "auto" 按 display_height/1080 自适应；有效手动范围 [0.25, 4.0]。
+    bool outline_width_auto = false;
+    float outline_width_scale = 1.0f;
+    // 2026-12-18（配套描边 Z 偏移倍率）：默认 "auto"（跟随 width_scale：1 + 2*(w-1)）；
+    // 有效手动范围 [0.25, 8.0]，缩放 MUL 中的 0.01f 常量。
+    bool outline_z_offset_auto = true;
+    float outline_z_offset_scale = 1.0f;
     // 【正式功能】P1 单实例接管（默认**关** = 全量接管）：置 1 时多个 FSR2 上下文并存
     // 只接管**一个**实例，其余实例**放行游戏原生上采样**（返回 false，让游戏的累积 draw
     // 照常执行；返回 true 会吞掉那一路的累积 pass ⇒ 画面冻住）。
@@ -5019,6 +5029,64 @@ void load_config()
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"NameplateOverlaySplit", 1, config_path.c_str()) != 0;
     g_config.nameplate_overlay_hires =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"NameplateOverlayHiRes", 1, config_path.c_str()) != 0;
+    {
+        wchar_t ows_buf[64] {};
+        const DWORD ows_len = GetPrivateProfileStringW(
+            L"Dx11FsrBridge", L"OutlineWidthScale", L"1.0", ows_buf,
+            static_cast<DWORD>(std::size(ows_buf)), config_path.c_str());
+        if (std::wstring_view(ows_buf, static_cast<std::size_t>(ows_len)) == L"auto")
+        {
+            g_config.outline_width_auto = true;
+            g_config.outline_width_scale = 1.0f;
+        }
+        else
+        {
+            const ngx_config::FloatParseResult ows_parsed =
+                ngx_config::parse_ini_decimal_float(ows_buf, static_cast<std::size_t>(ows_len), std::size(ows_buf));
+            if (!ows_parsed.ok || !outline_patcher::is_valid_scale(ows_parsed.value))
+            {
+                g_config.outline_width_auto = false;
+                g_config.outline_width_scale = 1.0f;
+                // load_config() 跑在 blog::init() 之前，直接写日志会被丢弃，故写入 pending_warnings 延迟回放。
+                g_config.logging.pending_warnings.emplace_back(
+                    "outline_width_scale config_warn invalid_value fallback=1.0");
+            }
+            else
+            {
+                g_config.outline_width_auto = false;
+                g_config.outline_width_scale = ows_parsed.value;
+            }
+        }
+    }
+    {
+        wchar_t ozs_buf[64] {};
+        const DWORD ozs_len = GetPrivateProfileStringW(
+            L"Dx11FsrBridge", L"OutlineZOffsetScale", L"auto", ozs_buf,
+            static_cast<DWORD>(std::size(ozs_buf)), config_path.c_str());
+        if (std::wstring_view(ozs_buf, static_cast<std::size_t>(ozs_len)) == L"auto")
+        {
+            g_config.outline_z_offset_auto = true;
+            g_config.outline_z_offset_scale = 1.0f;
+        }
+        else
+        {
+            const ngx_config::FloatParseResult ozs_parsed =
+                ngx_config::parse_ini_decimal_float(ozs_buf, static_cast<std::size_t>(ozs_len), std::size(ozs_buf));
+            if (!ozs_parsed.ok || !outline_patcher::is_valid_z_offset_scale(ozs_parsed.value))
+            {
+                g_config.outline_z_offset_auto = true;
+                g_config.outline_z_offset_scale = 1.0f;
+                // load_config() 跑在 blog::init() 之前，直接写日志会被丢弃，故写入 pending_warnings 延迟回放。
+                g_config.logging.pending_warnings.emplace_back(
+                    "outline_z_offset_scale config_warn invalid_value fallback=auto");
+            }
+            else
+            {
+                g_config.outline_z_offset_auto = false;
+                g_config.outline_z_offset_scale = ozs_parsed.value;
+            }
+        }
+    }
     g_config.ffx12_single_instance_pick = std::clamp<std::uint32_t>(
         static_cast<std::uint32_t>(GetPrivateProfileIntW(
             L"Dx11FsrBridge", L"Ffx12SingleInstancePick", 0, config_path.c_str())),
@@ -9321,6 +9389,21 @@ bool need_cb0_tracking_hooks()
     return !(g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state);
 #else
     return true;
+#endif
+}
+
+// 2026-12-18（角色描边倍率调节）：仅在非纯发布构建（需 dump / shader info）或显式启用
+// 描边缩放（含 OutlineWidthScale=auto）时才挂 CreateVertexShader 钩子；默认 1.0 + z=auto 下纯 Release 保持零挂钩。
+bool need_create_vertex_shader_hook()
+{
+#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME) || defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    return true;
+#else
+    return outline_patcher::should_install_vs_hook(
+        g_config.outline_width_auto,
+        g_config.outline_width_scale,
+        g_config.outline_z_offset_auto,
+        g_config.outline_z_offset_scale);
 #endif
 }
 
@@ -17137,7 +17220,74 @@ HRESULT STDMETHODCALLTYPE hooked_create_vertex_shader(ID3D11Device *device, cons
         ? fnv1a64(shader_bytecode, static_cast<std::size_t>(bytecode_length))
         : 0;
 
-    const HRESULT hr = g_original_create_vertex_shader(device, shader_bytecode, bytecode_length, class_linkage, vertex_shader);
+    std::uint32_t display_height = 0u;
+    if (g_config.outline_width_auto)
+    {
+        std::lock_guard lock(g_state_mutex);
+        display_height = g_state.backbuffer_height;
+    }
+    const outline_patcher::ResolvedScales effective = outline_patcher::resolve_effective_scales(
+        g_config.outline_width_auto,
+        g_config.outline_width_scale,
+        g_config.outline_z_offset_auto,
+        g_config.outline_z_offset_scale,
+        display_height);
+
+    std::vector<std::uint8_t> patched_bytecode;
+    outline_patcher::PatchResult patch_res {};
+    if (outline_patcher::is_any_scale_active(effective.width_scale, effective.z_offset_scale)
+        && shader_bytecode != nullptr && bytecode_length != 0)
+    {
+        patch_res = outline_patcher::try_patch_vertex_shader(
+            shader_bytecode,
+            static_cast<std::size_t>(bytecode_length),
+            effective.width_scale,
+            patched_bytecode,
+            effective.z_offset_scale);
+    }
+
+    HRESULT hr = E_FAIL;
+    if (patch_res.patched)
+    {
+        hr = g_original_create_vertex_shader(
+            device, patched_bytecode.data(), patched_bytecode.size(), class_linkage, vertex_shader);
+        if (FAILED(hr))
+        {
+            // 修补后的字节码若被驱动拒绝，立即 fail-open 回退原始字节码，避免角色渲染缺失。
+            char msg[128] {};
+            std::snprintf(msg, sizeof(msg),
+                "outline_vs_patch_failed hash=0x%016llx hr=0x%08lx fallback=original",
+                static_cast<unsigned long long>(bytecode_hash),
+                static_cast<unsigned long>(hr));
+            LOG_WARN(blog::cat::hook, msg);
+            hr = g_original_create_vertex_shader(
+                device, shader_bytecode, bytecode_length, class_linkage, vertex_shader);
+        }
+        else
+        {
+            static std::atomic<std::uint32_t> s_patched_count { 0 };
+            const std::uint32_t count = s_patched_count.fetch_add(1u, std::memory_order_relaxed) + 1u;
+            if (count <= 8u || (count % 16u) == 0u)
+            {
+                char msg[192] {};
+                std::snprintf(msg, sizeof(msg),
+                    "outline_vs_patched count=%u hash=0x%016llx sites=%zu scale=%.3f z_sites=%zu z_scale=%.3f display_h=%u",
+                    count,
+                    static_cast<unsigned long long>(bytecode_hash),
+                    patch_res.patched_constants,
+                    static_cast<double>(effective.width_scale),
+                    patch_res.patched_z_constants,
+                    static_cast<double>(effective.z_offset_scale),
+                    display_height);
+                LOG_INFO(blog::cat::hook, msg);
+            }
+        }
+    }
+    else
+    {
+        hr = g_original_create_vertex_shader(device, shader_bytecode, bytecode_length, class_linkage, vertex_shader);
+    }
+
     if (SUCCEEDED(hr) && vertex_shader != nullptr && *vertex_shader != nullptr)
     {
         const auto key = reinterpret_cast<std::uint64_t>(*vertex_shader);
@@ -17206,13 +17356,12 @@ void install_device_hooks(ID3D11Device *device)
     {
         patches.emplace_back(k_idx_device_create_texture_2d, reinterpret_cast<void *>(&hooked_create_texture_2d));
     }
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME) || defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    patches.insert(patches.end(), {
-        { k_idx_device_create_vertex_shader, reinterpret_cast<void *>(&hooked_create_vertex_shader) },
+    if (need_create_vertex_shader_hook())
+    {
+        patches.emplace_back(k_idx_device_create_vertex_shader, reinterpret_cast<void *>(&hooked_create_vertex_shader));
+    }
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-        { k_idx_device_create_compute_shader, reinterpret_cast<void *>(&hooked_create_compute_shader) },
-#endif
-    });
+    patches.emplace_back(k_idx_device_create_compute_shader, reinterpret_cast<void *>(&hooked_create_compute_shader));
 #endif
     clone_and_patch_vtable(device, k_device_vtable_size, patches, "device");
 

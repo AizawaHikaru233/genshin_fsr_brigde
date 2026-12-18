@@ -167,6 +167,8 @@ add_library(Dx11FsrBridge SHARED
     NgxProviderPick.cpp
     # 2026-12-18（NPC 名牌拖影根治）：超分前分流到透明 OverlayRT + 超分后合成（正式模块，含发布构型）。
     NameplateOverlay.cpp
+    # 2026-12-18（实验性角色描边倍率调节）：一次性 DXBC VS 修补器（正式模块，含发布构型）。
+    OutlineWidthPatcher.cpp
 )
 
 # ⚠️ `Fsr2InputDump.cpp`（抓帧诊断）**只在诊断构建里**进源列表：
@@ -472,6 +474,15 @@ add_executable(NgxConfigParseTest
 fsrbridge_configure_test(NgxConfigParseTest)
 target_include_directories(NgxConfigParseTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME NgxConfigParseTest COMMAND NgxConfigParseTest)
+
+# ---- OutlineWidthPatcherTest：角色描边 VS 字节码修补器单测（支持 --corpus 真实语料 + WARP 验证）----
+add_executable(OutlineWidthPatcherTest
+    OutlineWidthPatcherTest.cpp
+    OutlineWidthPatcher.cpp
+)
+fsrbridge_configure_test(OutlineWidthPatcherTest)
+target_include_directories(OutlineWidthPatcherTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME OutlineWidthPatcherTest COMMAND OutlineWidthPatcherTest)
 
 # ---- NgxShapeGuardTest：NGX 决策层的结构形状回归守卫（阶段 2a）----
 # 与上述四个 target 同性质：只读 10 个源文件的**文本**（外加 NgxFeatureGate.h 的纯函数），
