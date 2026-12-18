@@ -1,5 +1,5 @@
 #pragma once
-// VolumetricCloudUnlock.h —— PC 端 PS5 体积云解锁（正式可选模块，默认关闭）。
+// VolumetricCloudUnlock.h —— PC 端 PS5 体积云解锁（正式可选模块，默认开启）。
 //
 // 【它是什么】
 //   原神 7.3.0 的体积云渲染管理器 CloudManager（原生引擎）在 PC 端始终存在且每帧运行，
@@ -11,7 +11,7 @@
 //   这两处，且两个目标函数序言均不含 RIP 相对寻址。
 //
 // 【纪律】
-//   - 默认关闭（ini 键 VolumetricCloudUnlock 默认 0）：关闭时零 PE 扫描、零 Detour、零日志。
+//   - 默认开启（ini 键 VolumetricCloudUnlock 默认 1）：置 0 时零 PE 扫描、零 Detour、零日志。
 //   - 仅在显式开启时按语义定位并 Detour 两个 UseVolumetricCloud；钩子内仅做纯内存+SEH 读取，
 //     绝不调用任何 Unity 虚函数或引擎 API。
 //   - 仅在 m_CloudRenderer 与云采样材质均有效、且 m_PS5Only != 0 时将 use 提升为 1；

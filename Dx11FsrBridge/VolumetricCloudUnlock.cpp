@@ -4,7 +4,7 @@
 //   - 单测定义 VOLUMETRIC_CLOUD_UNLOCK_NO_DETOURS=1，此时不编入 Windows/Detours 代码，
 //     纯函数扫描器与状态机仍可完整测试。
 //   - Release 构型编译（/EHsc 关闭）⇒ 不使用任何 C++ 异常语法，SEH 内仅用纯 POD 局部变量。
-//   - 默认关闭（VolumetricCloudUnlock=0）：install() 立即返回 false，不扫描不挂钩不打日志。
+//   - 默认开启（VolumetricCloudUnlock=1）：置 0 时 install() 立即返回 false，不扫描不挂钩不打日志。
 
 #include "VolumetricCloudUnlock.h"
 

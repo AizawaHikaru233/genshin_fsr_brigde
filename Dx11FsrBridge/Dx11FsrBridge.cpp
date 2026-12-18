@@ -344,8 +344,8 @@ struct Config
     // 有效手动范围 [0.25, 8.0]，缩放 MUL 中的 0.01f 常量。
     bool outline_z_offset_auto = true;
     float outline_z_offset_scale = 1.0f;
-    // 2026-12-18（PS5 体积云解锁）：默认 0（关）= 零扫描/零 Detour；置 1 在支持区域放行 m_PS5Only 体积云海（如庆云顶）。
-    bool volumetric_cloud_unlock = false;
+    // 2026-12-18（PS5 体积云解锁）：默认 1（开）；置 0 关闭（零扫描/零 Detour）。在支持区域放行 m_PS5Only 体积云海（如庆云顶）。
+    bool volumetric_cloud_unlock = true;
     // 【正式功能】P1 单实例接管（默认**关** = 全量接管）：置 1 时多个 FSR2 上下文并存
     // 只接管**一个**实例，其余实例**放行游戏原生上采样**（返回 false，让游戏的累积 draw
     // 照常执行；返回 true 会吞掉那一路的累积 pass ⇒ 画面冻住）。
@@ -5038,67 +5038,9 @@ void load_config()
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"NameplateOverlaySplit", 1, config_path.c_str()) != 0;
     g_config.nameplate_overlay_hires =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"NameplateOverlayHiRes", 1, config_path.c_str()) != 0;
-    {
-        wchar_t ows_buf[64] {};
-        const DWORD ows_len = GetPrivateProfileStringW(
-            L"Dx11FsrBridge", L"OutlineWidthScale", L"1.0", ows_buf,
-            static_cast<DWORD>(std::size(ows_buf)), config_path.c_str());
-        if (std::wstring_view(ows_buf, static_cast<std::size_t>(ows_len)) == L"auto")
-        {
-            g_config.outline_width_auto = true;
-            g_config.outline_width_scale = 1.0f;
-        }
-        else
-        {
-            const ngx_config::FloatParseResult ows_parsed =
-                ngx_config::parse_ini_decimal_float(ows_buf, static_cast<std::size_t>(ows_len), std::size(ows_buf));
-            if (!ows_parsed.ok || !outline_patcher::is_valid_scale(ows_parsed.value))
-            {
-                g_config.outline_width_auto = false;
-                g_config.outline_width_scale = 1.0f;
-                // load_config() 跑在 blog::init() 之前，直接写日志会被丢弃，故写入 pending_warnings 延迟回放。
-                g_config.logging.pending_warnings.emplace_back(
-                    "outline_width_scale config_warn invalid_value fallback=1.0");
-            }
-            else
-            {
-                g_config.outline_width_auto = false;
-                g_config.outline_width_scale = ows_parsed.value;
-            }
-        }
-    }
-    {
-        wchar_t ozs_buf[64] {};
-        const DWORD ozs_len = GetPrivateProfileStringW(
-            L"Dx11FsrBridge", L"OutlineZOffsetScale", L"auto", ozs_buf,
-            static_cast<DWORD>(std::size(ozs_buf)), config_path.c_str());
-        if (std::wstring_view(ozs_buf, static_cast<std::size_t>(ozs_len)) == L"auto")
-        {
-            g_config.outline_z_offset_auto = true;
-            g_config.outline_z_offset_scale = 1.0f;
-        }
-        else
-        {
-            const ngx_config::FloatParseResult ozs_parsed =
-                ngx_config::parse_ini_decimal_float(ozs_buf, static_cast<std::size_t>(ozs_len), std::size(ozs_buf));
-            if (!ozs_parsed.ok || !outline_patcher::is_valid_z_offset_scale(ozs_parsed.value))
-            {
-                g_config.outline_z_offset_auto = true;
-                g_config.outline_z_offset_scale = 1.0f;
-                // load_config() 跑在 blog::init() 之前，直接写日志会被丢弃，故写入 pending_warnings 延迟回放。
-                g_config.logging.pending_warnings.emplace_back(
-                    "outline_z_offset_scale config_warn invalid_value fallback=auto");
-            }
-            else
-            {
-                g_config.outline_z_offset_auto = false;
-                g_config.outline_z_offset_scale = ozs_parsed.value;
-            }
-        }
-    }
-    // 2026-12-18（PS5 体积云解锁）：默认 0（关）；置 1 触发 Cloud_Switcher 体积云放行（详见 VolumetricCloudUnlock.h）。
+    // 2026-12-18（PS5 体积云解锁）：默认 1（开）；置 0 关闭（见 VolumetricCloudUnlock.h）。
     g_config.volumetric_cloud_unlock =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"VolumetricCloudUnlock", 0, config_path.c_str()) != 0;
+        GetPrivateProfileIntW(L"Dx11FsrBridge", L"VolumetricCloudUnlock", 1, config_path.c_str()) != 0;
     g_config.ffx12_single_instance_pick = std::clamp<std::uint32_t>(
         static_cast<std::uint32_t>(GetPrivateProfileIntW(
             L"Dx11FsrBridge", L"Ffx12SingleInstancePick", 0, config_path.c_str())),
