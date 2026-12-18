@@ -29,6 +29,7 @@
 #include "NameplateOverlay.h"
 // 2026-12-18（实验性角色描边倍率调节）：一次性 DXBC 修补器，仅依赖标准库。
 #include "OutlineWidthPatcher.h"
+#include "VolumetricCloudUnlock.h"
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
 #include "NameplateProbe.h"
 #endif
@@ -343,6 +344,8 @@ struct Config
     // 有效手动范围 [0.25, 8.0]，缩放 MUL 中的 0.01f 常量。
     bool outline_z_offset_auto = true;
     float outline_z_offset_scale = 1.0f;
+    // 2026-12-18（PS5 体积云解锁）：默认 0（关）= 零扫描/零 Detour；置 1 在支持区域放行 m_PS5Only 体积云海（如庆云顶）。
+    bool volumetric_cloud_unlock = false;
     // 【正式功能】P1 单实例接管（默认**关** = 全量接管）：置 1 时多个 FSR2 上下文并存
     // 只接管**一个**实例，其余实例**放行游戏原生上采样**（返回 false，让游戏的累积 draw
     // 照常执行；返回 true 会吞掉那一路的累积 pass ⇒ 画面冻住）。
@@ -1428,6 +1431,12 @@ void record_hdr_composite_target_bind(const ResourceInfo &target);
 // 定义在文件后段（紧邻 install_factory_hooks_from_device），故此处只放声明。
 void **original_vtable_of_instance(void *instance);
 void uninstall_swapchain_detour_hooks();
+
+void volumetric_cloud_unlock_log_sink(const char *line)
+{
+    if (line != nullptr)
+        LOG_INFO(blog::cat::hook, std::string(line));
+}
 
 std::wstring current_process_name()
 {
@@ -5087,6 +5096,9 @@ void load_config()
             }
         }
     }
+    // 2026-12-18（PS5 体积云解锁）：默认 0（关）；置 1 触发 Cloud_Switcher 体积云放行（详见 VolumetricCloudUnlock.h）。
+    g_config.volumetric_cloud_unlock =
+        GetPrivateProfileIntW(L"Dx11FsrBridge", L"VolumetricCloudUnlock", 0, config_path.c_str()) != 0;
     g_config.ffx12_single_instance_pick = std::clamp<std::uint32_t>(
         static_cast<std::uint32_t>(GetPrivateProfileIntW(
             L"Dx11FsrBridge", L"Ffx12SingleInstancePick", 0, config_path.c_str())),
@@ -18915,6 +18927,13 @@ void initialize()
     g_active = true;
     LOG_INFO(blog::cat::core, "Dx11FsrBridge active pid=" + std::to_string(GetCurrentProcessId()));
     blog::log_effective_config();
+    if (g_config.volumetric_cloud_unlock)
+    {
+        volumetric_cloud_unlock::install(
+            reinterpret_cast<std::uint64_t>(GetModuleHandleW(nullptr)),
+            g_config.volumetric_cloud_unlock,
+            &volumetric_cloud_unlock_log_sink);
+    }
 #if defined(DX11FSRBRIDGE_SERVER_DEBUG_RUNTIME)
     wchar_t process_path[MAX_PATH] {};
     const DWORD process_path_length = GetModuleFileNameW(nullptr, process_path, static_cast<DWORD>(std::size(process_path)));
@@ -19252,12 +19271,14 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         else
         {
             uninstall_swapchain_detour_hooks();
+            volumetric_cloud_unlock::uninstall();
         }
         il2cpp_callsite::shutdown();
         // 【正式功能】透明队列抖动修复的还原。不取任何锁（只做原子交换 +
         // VirtualProtect + 校验后 memcpy），故同样满足本分支的 loader-lock 纪律。
         // 它会输出一行 `transparent_jitter_stats ...`（本会话调用/改写次数）。
         transparent_jitter::shutdown();
+        volumetric_cloud_unlock::shutdown();
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
         {
             std::lock_guard lock(g_ps_trace_mutex);

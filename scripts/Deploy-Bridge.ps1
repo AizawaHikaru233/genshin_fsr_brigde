@@ -126,6 +126,8 @@ $configValues = [ordered]@{
     'OutlineWidthScale'         = '1.0'
     # 2026-12-18（配套角色描边 Z 偏移倍率）："auto" = 跟随宽度倍率自动补偿（默认）；手动范围 0.25..8.0（启动时生效）
     'OutlineZOffsetScale'       = 'auto'
+    # 2026-12-18（PS5 体积云解锁）：放行 PC 被 m_PS5Only 锁住的体积云海（默认 0=关）
+    'VolumetricCloudUnlock'     = '0'
     # ---- 7. NGX(DLSS) 后端 / NGX backend（后端由 Ffx12Backend=auto 按显卡型号选）----
     # 默认值逐键与 Dx11FsrBridge.package.ini 的 [Dx11FsrBridge] 段、以及代码内建缺省一致
     # （load_config 的 NGX 键解析段）。改这里必须四处同步改（load_config + 本脚本 + package.ini + 提交信息）。
