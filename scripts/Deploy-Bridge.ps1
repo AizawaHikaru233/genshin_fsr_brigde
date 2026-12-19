@@ -100,7 +100,7 @@ $configValues = [ordered]@{
     # 且闪烁仍在 ⇒ 变糊来源是这一项（"预录滞后一帧"的判断在本游戏不成立）。
     'Ffx12JitterDelay'          = '0'
     'Ffx12NonLinear'            = '0'   # 色彩空间：保持 0（线性）；代码内建缺省是 1
-    'Ffx12PqChain'              = '0'   # 1 会白屏，勿改
+    'Ffx12PqChain'              = '1'   # HDR10 交换链自动启用 GPU PQ↔FP16 线性链（SDR 自动旁路）
     'Ffx12Hdr'                  = '0'   # 代码内建缺省是 1
     'Ffx12AutoExposure'         = '1'
     'Ffx12MotionScale'          = '1.0'

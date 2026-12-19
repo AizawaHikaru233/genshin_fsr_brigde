@@ -87,17 +87,25 @@ std::uint32_t create_flags();
 // 桥 TU 不应为此引入该头。
 const char *create_flags_text();
 const char *create_flags_hex();
-// 实际 PQ 链开关（true = 旧的 PqToLinear→FSR2→LinearToPq 链）。
+// 实际 PQ 链开关（true = 启用 ST.2084 PQ↔FP16 线性 HDR 链）。
 // 与 create_flags 同理：日志曾把链路硬编码成 "pq_decode->ffx_dispatch->pq_encode"，
-// 与运行时无关。现在按真值输出。
+// 与运行时无关。现在按真值输出；该开关仅在真实 HDR10 交换链下生效，SDR 自动旁路。
 bool pq_chain();
+// 当前运行态是否实际走 PQ 链（由最近一次 ensure_pool 的 pq_linear_active 镜像，
+// SDR 旁路时为 false），供日志如实区分 pq_decode->ffx_dispatch->pq_encode 与 direct->ffx_dispatch。
+bool pq_chain_active();
 // 该开关是否**真正接线**（存在对应的 CS 变体），供日志如实标注。
 // 背景：Ffx12MotionDecode 曾经是空开关（g_decode_motion 除赋值外无任何读取点），
 // 日志却只打 0/1，看起来像在生效。
 bool decode_motion_wired();
-// PQ 链开关：=true 时走 PqToLinear→FSR2→LinearToPq（旧链，线性输入会致自动曝光爆炸→白屏）；
-// =false（默认，复刻游戏原生 0x129 标志组合）时直喂 PQ 值 + HDR|NON_LINEAR|AUTO_EXPOSURE。
+// PQ 链开关：默认 true 且仅在真实 HDR10 交换链下启用 GPU ST.2084 PQ↔FP16 线性链；
+// SDR 自动旁路并保持直喂（HDR|NON_LINEAR|AUTO_EXPOSURE 由 Ffx12NonLinear 等独立控制）。
 void set_use_pq_chain(bool use_chain);
+// 交换链 HDR10 状态（2026-12-19）：原神 SDR 与 HDR10 的 pre-FSR2 颜色缓冲同为
+// R10G10B10A2_TYPELESS，不能单凭输入格式触发 PQ↔FP16 链；改由 SetColorSpace1(G2084)
+// 与 8-bit SDR 后缓冲重建事件通知。SDR 下 pq_linear_active 必须为 false，避免强制
+// HIGH_DYNAMIC_RANGE 导致 OptiScaler/XeSS 在 SDR 下记录 IsHdr: true 并产生全角色拖影。
+void set_swapchain_hdr(bool hdr10);
 // fVelocityFactor（0.0-1.0）：FSR2 高亮像素时间稳定性因子（0 改善高亮边缘闪烁）。
 void set_velocity_factor(float factor);
 // 选择 ffxApi 版本（"2.3.4"/"3.1.5"/"4.1.1"，默认 "2.3.4"）。桥 load_config 时调用。

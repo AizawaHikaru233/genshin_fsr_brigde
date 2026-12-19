@@ -4703,7 +4703,7 @@ void load_config()
     g_config.ffx12_non_linear =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12NonLinear", 1, config_path.c_str()) != 0;
     ffx12::set_use_pq_chain(
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12PqChain", 0, config_path.c_str()) != 0);
+        GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12PqChain", 1, config_path.c_str()) != 0);
     g_config.ffx12_velocity_factor = std::clamp<float>(
         static_cast<float>(GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12VelocityFactor", 50, config_path.c_str())) / 100.0f,
         0.0f, 1.0f);
@@ -8258,6 +8258,10 @@ bool ensure_hdr_sdr_tone_map_resources_locked(
         resources.pixel_shader != nullptr && resources.sampler != nullptr && resources.constants != nullptr;
 }
 
+// 2026-12-19：交换链重建为 8-bit SDR 后缓冲时清除 PQ 链门控。
+// 不凭 R10G10B10A2 判 HDR：原神 SDR 的 pre-FSR2 颜色缓冲同样是 fmt 23。
+bool is_sdr_8bit_swapchain_format(DXGI_FORMAT format);
+
 void tone_map_hdr_backbuffer_to_sdr(IDXGISwapChain *swapchain, std::uint64_t frame_index)
 {
     if (!g_config.hdr_sdr_tone_map || !g_config.hdr_swapchain_spoof || swapchain == nullptr || g_internal_bridge_dispatch)
@@ -8828,47 +8832,26 @@ HRESULT STDMETHODCALLTYPE hooked_resize_buffers(
     {
         update_swapchain_backbuffer_resources(swapchain);
         apply_hdr_swapchain_force(swapchain);
-#if defined(DX11FSRBRIDGE_ENABLE_NGX)
-        // ResizeBuffers 成功后重读后缓冲格式，交给 ngx 侧。
-        //   动机：ResizeBuffers 可能改变后缓冲格式（SDR↔HDR、分辨率切换等场景下游戏会
-        //   重建 8-bit/10-bit 交换链）。不重读 ⇒ is_hdr10_color_space 读到的仍是安装钩子
-        //   那一刻的旧格式，G10 判据会一直用错值（且是静默的：无日志、无报错）。
-        //   ★ 可达性（上面的重读正是为修这一点）：本块只有 hooked_resize_buffers 被 attach
-        //     才会执行。attach 判据是 swapchain_control_hook_needed()（见 install_swapchain_hooks
-        //     的 patches 段），该谓词现已包含 Ngx 后端。改动前它只有 dlssg 与
-        //     HdrSwapchainForce 两项，后者在发布构型恒假 ⇒ 默认发布构型下本块不执行。
-        //     ⇒ 判断本块是否生效请看 swapchain_control_hook_needed()，不要只看这段注释。
-        //   ★ 为何 GetDesc 在这里安全：ResizeBuffers 成功后交换链已处于可用状态，
-        //     GetDesc 只读描述结构、不涉及 GPU 同步；本函数由应用调用 ResizeBuffers
-        //     触发，不在 Present 每帧路径上。注意：部分应用会以未变化的参数重复调用
-        //     ResizeBuffers，那种情形只在 dlssg_dxgi_workaround_active() 为真时被上方
-        //     分支短路；ngx 且未启用 dlssg 时不会短路，本块会随每次调用执行
-        //     （一次 GetDesc + 一次 atomic 存储 + 一条 LOG_DEBUG，量级可忽略）。
-        //     先例取发布构型也成立的那个：hooked_present 里 GetDesc 是无守卫调用
-        //     （搜「const bool desc_available = SUCCEEDED(swapchain->GetDesc(&desc));」），
-        //     发布/诊断构型都执行 ⇒「Present 之后立刻 GetDesc」本就是既有做法。
-        //     （不要拿 apply_hdr_swapchain_force 的 QueryInterface 当先例：它与
-        //      update_swapchain_backbuffer_resources 都受诊断开关门控 ——
-        //      hdr_swapchain_force_active 在发布构型恒返回 false ⇒ 根本不执行。）
-        //   ★ 失败处理：GetDesc 失败 ⇒ 保持旧值不动。切勿写 UNKNOWN(0) ——
-        //     0 的语义是「未知」，is_hdr10_color_space() 读到它会直接判否；
-        //     清掉原本有效的 24/29 只会让「G10 + FP16」判据静默失真（比「没更新」更糟）。
-        //     ★ 2026-12-01（两态化）：本函数写入的格式已不参与 HDR 决策，只服务
-        //     is_hdr10_color_space() 的 G10 判据 —— 写 0 的后果同上，仍不得写。
-        //   ★ 必须留在 ENABLE_NGX 守卫内：OFF 构型没有 NgxBackend.cpp（否则 LNK2019）。
+        // 2026-12-19：ResizeBuffers 成功后重读后缓冲格式：
+        //   ① 8-bit SDR 后缓冲 → 清零 ffx12 PQ 链的 HDR10 门控（NGX=OFF 构型也必须生效）；
+        //   ② 交给 ngx 侧刷新格式（G10 判据依赖后缓冲格式；必须留在 ENABLE_NGX 守卫内，
+        //      OFF 构型没有 NgxBackend.cpp，否则 LNK2019）。
         if (swapchain != nullptr)
         {
             DXGI_SWAP_CHAIN_DESC resized {};
             if (SUCCEEDED(swapchain->GetDesc(&resized)))
             {
+                if (is_sdr_8bit_swapchain_format(resized.BufferDesc.Format))
+                    ffx12::set_swapchain_hdr(false);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
                 ngx::set_swapchain_format(resized.BufferDesc.Format);
                 LOG_DEBUG(blog::cat::hdr, "ngx_swapchain_format_refresh source=ResizeBuffers format=" +
                     describe_dxgi_format(resized.BufferDesc.Format) +
                     " size=" + std::to_string(resized.BufferDesc.Width) + "x" +
                     std::to_string(resized.BufferDesc.Height));
+#endif
             }
         }
-#endif
     }
     return result;
 }
@@ -8924,6 +8907,18 @@ bool hdr_swapchain_force_active()
     // 发布构建：HDR 线性色彩空间强制整块不参与编译 ⇒ 判据恒为假（键也不再读取）
     return false;
 #endif
+}
+
+bool is_sdr_8bit_swapchain_format(DXGI_FORMAT format)
+{
+    // 2026-12-19：交换链重建为 8-bit SDR 后缓冲时清除 PQ 链门控。
+    // 不凭 R10G10B10A2 判 HDR：原神 SDR 的 pre-FSR2 颜色缓冲同样是 fmt 23。
+    return format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+           format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+           format == DXGI_FORMAT_R8G8B8A8_TYPELESS ||
+           format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+           format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+           format == DXGI_FORMAT_B8G8R8A8_TYPELESS;
 }
 
 bool is_hdr10_color_space(DXGI_COLOR_SPACE_TYPE color_space)
@@ -9071,6 +9066,7 @@ HRESULT STDMETHODCALLTYPE hooked_set_color_space1(
     //   改为**一次求值、两处复用**：spoof 与 NGX 侧看到同一结果。
     const bool hdr10 = is_hdr10_color_space(color_space);
     const bool spoof = hdr_swapchain_spoof_active() && hdr10;
+    ffx12::set_swapchain_hdr(hdr10);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
     // T-8：把 swapchain 的 HDR 状态告诉 NGX（本游戏 HDR 由注册表在启动时决定，不运行时切换）
     ngx::set_swapchain_hdr(hdr10);
@@ -14770,7 +14766,7 @@ bool try_fsr2_translation_draw(
                         HMODULE amdxc = GetModuleHandleW(L"amdxc64.dll");
                         LOG_DEBUG(blog::cat::upscale, "ffx12_path count=" + std::to_string(dcount) +
                             " version=" + ffx12::selected_version_name() +
-                            " chain=" + (ffx12::pq_chain() ? std::string("pq_decode->ffx_dispatch->pq_encode") : std::string("direct->ffx_dispatch")) +
+                            " chain=" + (ffx12::pq_chain_active() ? std::string("pq_decode->ffx_dispatch->pq_encode") : std::string("direct->ffx_dispatch")) +
                             " out=" + hex64(reinterpret_cast<std::uint64_t>(output_tex)) +
                             " render=" + std::to_string(sdk_in.render_w) + "x" +
                             std::to_string(sdk_in.render_h) +
@@ -17481,7 +17477,7 @@ bool swapchain_control_hook_needed()
     //   三个槽（见 install_swapchain_hooks）。三者在 Ngx 构型且 dlssg 未启用时均为
     //   纯透传；只有 dlssg_dxgi_workaround_active() 为真时才短路，而那种情形
     //   本谓词本来就返回真、钩子本来就装 —— 即三个槽的行为与本次改动前一致。
-    return dlssg_dxgi_workaround_active() || hdr_swapchain_force_active() ||
+    return dlssg_dxgi_workaround_active() || hdr_swapchain_force_active() || ffx12::pq_chain() ||
         ffx12::backend() == ffx12::BackendKind::Ngx;
 }
 
@@ -17493,7 +17489,7 @@ bool swapchain_color_hook_needed()
     // 仅按输入纹理格式推导（不可靠：本机存在 10-bit SDR 会话）。
     // 注：ffx12::backend() 与 BackendKind 在 Ffx12Backend.h 中无条件声明，
     //     Ffx12Backend.cpp 无条件进 target_sources ⇒ OFF 构型也安全，不需要 #if 守卫。
-    if (ffx12::backend() == ffx12::BackendKind::Ngx)
+    if (ffx12::backend() == ffx12::BackendKind::Ngx || ffx12::pq_chain())
         return true;
     return k_color_diagnostics_enabled || hdr_swapchain_spoof_active() || hdr_swapchain_force_active();
 }
@@ -17627,6 +17623,8 @@ void install_swapchain_hooks(IDXGISwapChain *swapchain)
         DXGI_SWAP_CHAIN_DESC desc {};
         if (SUCCEEDED(swapchain->GetDesc(&desc)))
         {
+            if (is_sdr_8bit_swapchain_format(desc.BufferDesc.Format))
+                ffx12::set_swapchain_hdr(false);
             LOG_DEBUG(blog::cat::hook, "dxgi_color_hooks_active swapchain=" +
                 hex64(reinterpret_cast<std::uintptr_t>(hook_instance)) +
                 " format=" + describe_dxgi_format(desc.BufferDesc.Format) +

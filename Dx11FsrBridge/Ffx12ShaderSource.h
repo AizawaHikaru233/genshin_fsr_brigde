@@ -67,7 +67,12 @@ void main(uint3 id : SV_DispatchThreadID)
 //   b0 只有一份 cbuffer（原 DepthParams / MotionParams 合并）：x=depth_scale，y=flip。
 //   2026-12-04：新增 FFX12_MERGED_NO_REACTIVE 宏变体（默认 Fsr2UseReactiveMask=0 时由
 //   Ffx12Backend 选用），省略 u2 声明与整图写回，避免默认配置每帧白写一张 render 尺寸 UAV。
-//   不定义该宏时产物与改动前逐字一致（NgxBackend 与开启 reactive 的 Ffx12 共用）。
+//   2026-12-19（XeSS 拖影与角色边缘抖动兼顾）：新增 FFX12_MERGED_STENCIL_REACTIVE 宏变体，
+//   额外绑定 t2 stencil（.g = stencil 字节）并改用双阈值速度门控：
+//     · 无深度半透明羽翼/披风（(st & 4)==0）：smoothstep(0.0008, 0.0025, length(mv))；
+//     · 不透明角色（(st & 4)!=0）：smoothstep(0.0045, 0.0120, length(mv))；
+//   两者作为 out_reactive = c.b * mv_gate 输出，静止/待机保留完整时间抗锯齿，高速转动抑制拖影。
+//   不定义该宏时产物与改动前逐字一致（NgxBackend 与开启 reactive 的 Ffx12 非过滤变体共用）。
 // 为什么只合并"默认解码"这一种：Ffx12MotionDecode=0（RAW）与 Ffx12MotionDeadzone=1
 //   是诊断开关，命中时仍走上面两份字符串的两次派发 —— 合并变体只服务于生产默认路径，
 //   这样诊断开关的行为与合并前逐位相同，不会被"顺手"改掉。
@@ -83,6 +88,9 @@ cbuffer MergedParams : register(b0)
 };
 Texture2D<float4> in_depth : register(t0);
 Texture2D<float4> in_mv : register(t1);
+#if defined(FFX12_MERGED_STENCIL_REACTIVE)
+Texture2D<uint2> in_stencil : register(t2);
+#endif
 RWTexture2D<float> out_depth : register(u0);
 RWTexture2D<float2> out_mv : register(u1);
 #if !defined(FFX12_MERGED_NO_REACTIVE)
@@ -97,8 +105,58 @@ void main(uint3 id : SV_DispatchThreadID)
     float2 mv = -sign(d) * (4.0 * d * d) * g_flip;
     out_mv[id.xy] = mv;
 #if !defined(FFX12_MERGED_NO_REACTIVE)
+#if defined(FFX12_MERGED_STENCIL_REACTIVE)
+    // 2026-12-19（XeSS 双阈值速度门控 reactive）：
+    //   · 无深度半透明羽翼/披风（(st & 4)==0）：18 帧实测静止 p99<=0.00066、转动 p10>=0.0032
+    //     ⇒ smoothstep(0.0008, 0.0025, mv_mag)，静止零抖动、运动去残影；
+    //   · 不透明角色（(st & 4)!=0）：18 帧实测静止待机 p99<=0.00404、高速转动 p50>=0.0158
+    //     ⇒ smoothstep(0.0045, 0.0120, mv_mag)，静止/慢走保边缘抗锯齿、高速旋转消腿部拖影。
+    uint st = in_stencil.Load(int3(id.xy, 0)).g;
+    float mv_mag = length(mv);
+    float mv_gate = ((st & 4u) == 0u)
+        ? smoothstep(0.0008, 0.0025, mv_mag)
+        : smoothstep(0.0045, 0.0120, mv_mag);
+    out_reactive[id.xy] = c.b * mv_gate;
+#else
     out_reactive[id.xy] = c.b; // motion B 通道（bits 20..29）= reactive 源（历史第 62 轮实证）
 #endif
+#endif
+}
+)";
+
+// ST.2084 PQ 解码（HDR10 PQ 码值 → scRGB 线性 HDR FP16，80 nit = 1.0）：
+// 输入 t0 = 游戏 R10G10B10A2（值解释为 PQ 码值 0..1），输出 u0 = R16G16B16A16_FLOAT。
+// 为什么要走 PQ→FP16 线性链：FSR4 在 Linear 模式下保留了拖影、XeSS/DLSS 无 NonLinear 专有开关，
+// 而把 PQ 码精确解码成线性 HDR FP16 再喂给超分器可统一三端（真卡离线验证 ghost 0.033→0.021，零色偏）。
+inline constexpr char g_pq_decode_d11_hlsl[] = R"(
+Texture2D<float4> in_pq : register(t0);
+RWTexture2D<float4> out_lin : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    float4 c = in_pq.Load(int3(id.xy, 0));
+    float3 p = pow(max(c.rgb, 0.0), 1.0 / (2523.0 / 32.0));
+    float3 num = max(p - (3424.0 / 4096.0), 0.0);
+    float3 den = max((2413.0 / 128.0) - (2392.0 / 128.0) * p, 1e-6);
+    float3 lin = (10000.0 / 80.0) * pow(num / den, 1.0 / (2610.0 / 16384.0));
+    out_lin[id.xy] = float4(min(lin, 65504.0), c.a);
+}
+)";
+
+// ST.2084 PQ 编码（scRGB 线性 HDR FP16，80 nit = 1.0 → HDR10 PQ 码值）：
+// 输入 t0 = R16G16B16A16_FLOAT（超分器纯线性输出），输出 u0 = R10G10B10A2（游戏输出纹理）。
+inline constexpr char g_pq_encode_d11_hlsl[] = R"(
+Texture2D<float4> in_lin : register(t0);
+RWTexture2D<float4> out_pq : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    float4 c = in_lin.Load(int3(id.xy, 0));
+    float3 y = clamp(max(c.rgb, 0.0) * (80.0 / 10000.0), 0.0, 1.0);
+    float3 ym = pow(y, 2610.0 / 16384.0);
+    float3 v = ((3424.0 / 4096.0) + (2413.0 / 128.0) * ym) / (1.0 + (2392.0 / 128.0) * ym);
+    float3 pq = saturate(pow(max(v, 0.0), 2523.0 / 32.0));
+    out_pq[id.xy] = float4(pq, c.a);
 }
 )";
 

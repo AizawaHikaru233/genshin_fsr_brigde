@@ -244,7 +244,16 @@ struct InstanceRes
     ComPtr<ID3D11UnorderedAccessView> motion_cvt_share_uav;
     ComPtr<ID3D11UnorderedAccessView> reactive_share_uav;
     ComPtr<ID3D11ShaderResourceView> depth_src_srv;  // 游戏深度 SRV（按纹理缓存）
+    ComPtr<ID3D11ShaderResourceView> stencil_src_srv; // 同深度纹理的 stencil SRV（可选，供过滤 reactive）
     ID3D11Texture2D *depth_src_last = nullptr;
+    // ---- PQ ↔ FP16 线性 HDR 链（Ffx12PqChain=1 且 R10G10B10A2 生效时）----
+    bool pq_linear_active = false;
+    ComPtr<ID3D11ShaderResourceView> color_src_srv;
+    ID3D11Texture2D *color_src_last = nullptr;
+    ComPtr<ID3D11UnorderedAccessView> color_share_uav;
+    ComPtr<ID3D11ShaderResourceView> output_linear_srv;
+    ComPtr<ID3D11Texture2D> tex_output_pq_d11;
+    ComPtr<ID3D11UnorderedAccessView> output_pq_uav;
     // 两条输入纹理的尺寸（建视图时记下；0 = 未知）。
     // 合并派发要求两者同尺寸：合并不是"两个 Load 各自越界读 0"，而是共用同一个 id.xy，
     // 尺寸一致时结果与两次派发逐像素相同，不一致时小的一侧会被大的一侧拖着读别处。
@@ -319,6 +328,7 @@ struct SdkContext
     bool created = false;
     std::uint64_t key = 0;
     std::uint32_t rw = 0, rh = 0, dw = 0, dh = 0; // **context 创建尺寸**（决定 maxRenderSize）
+    bool pq_linear_ctx = false; // 创建 context 时是否启用了 PQ↔FP16 链（切换时须重建 context）
     bool first = true;
     std::uint64_t last_use = 0;
     InstanceRes res; // P2：该实例独占的 GPU 互操作资源（尺寸池判等键在 res.rw/rh/dw/dh）
@@ -440,6 +450,11 @@ ComPtr<ID3D11ComputeShader> g_motion_raw_cs;       // 不解码变体（Ffx12Mot
 // 两者均为空时每帧自动退回上面两条独立派发 —— 它们都是可选优化，不是必需资源。
 ComPtr<ID3D11ComputeShader> g_depth_motion_cs;
 ComPtr<ID3D11ComputeShader> g_depth_motion_no_reactive_cs;
+// 2026-12-19：stencil 过滤 reactive 变体（仅保留 (st & 4)==0 的无深度半透明层 reactive）。
+ComPtr<ID3D11ComputeShader> g_depth_motion_stencil_reactive_cs;
+// ST.2084 PQ ↔ 线性 HDR FP16 编解码 CS（Ffx12PqChain=1 且输入/输出为 R10G10B10A2 时使用）。
+ComPtr<ID3D11ComputeShader> g_pq_decode_cs;
+ComPtr<ID3D11ComputeShader> g_pq_encode_cs;
 bool g_motion_deadzone = false;                  // =true 用死区变体（微小 motion 归零）
 // P2 诊断（**默认关**，由桥的 Ffx12SingleInstanceDiag 打开）：池重建 / context 重建留痕。
 // 上限 32 条：g_sdk_messages 是 8192 字符的累积缓冲，不设上限会把其它消息挤掉。
@@ -462,8 +477,12 @@ bool g_motion_vectors_jittered = false; // 游戏配置：motion 是否已包含
 bool g_hdr_input = true;        // 游戏 10-bit HDR 管线（useRealType）
 bool g_auto_exposure = true;    // 自动曝光（OptiScaler 日志 initFlags 实证：AutoExposure=true）
 bool g_non_linear = true;       // 非线性色彩空间（OptiScaler 日志：FsrNonLinearColorSpace=true）
-bool g_use_pq_chain = false;    // PQ 链开关（2026-08-24 定案：游戏原生直喂 PQ 值 + HDR|NON_LINEAR|AUTO_EXPOSURE
-                                // 标志（initFlags 0x129），不做 PqToLinear/LinearToPq；本开关保留旧链作对照）
+bool g_use_pq_chain = true;     // PQ 链开关（2026-12-19 默认开启：仅在真实 HDR10 交换链下
+                                 // 启用 GPU ST.2084 PQ↔FP16 线性链，SDR 自动旁路）
+// 2026-12-19：交换链是否处于真实 HDR10 色空间；与 g_pq_chain_active 配对：
+// g_pq_chain_active 镜像最近一次 ensure_pool 的 pq_linear_active（运行态是否真走 PQ 链），供日志如实输出。
+std::atomic<bool> g_swapchain_hdr { false };
+std::atomic<bool> g_pq_chain_active { false };
 // 后端选择（SDS §3.9A.3(b)）：由桥的 ini 读取点（Ffx12Backend 键）经 set_backend() 设置。
 BackendKind g_backend = BackendKind::Native;   // 初值 Native = 改造前行为（REQ-04）
 
@@ -941,6 +960,46 @@ ComPtr<ID3D11Texture2D> make_shared_texture_nt(UINT w, UINT h, DXGI_FORMAT fmt, 
     if (FAILED(g_d11dev->CreateTexture2D(&d, nullptr, &t)))
         return nullptr;
     return t;
+}
+
+bool is_r10_color_format(DXGI_FORMAT fmt)
+{
+    return fmt == DXGI_FORMAT_R10G10B10A2_TYPELESS || fmt == DXGI_FORMAT_R10G10B10A2_UNORM;
+}
+
+// 输出 PQ 编码 + 拷贝回游戏输出纹理（Ffx12PqChain=1 的 pq_linear_active 实例专用）。
+// 先保存当前 CS / SRV[0] / UAV[0]，派发 8x8 CS 将线性 FP16 转回 R10G10B10A2 PQ，
+// 再还原上下文并 CopyResource 到游戏 output_target。
+void encode_pq_output_d11(ID3D11DeviceContext *ctx, InstanceRes &r, ID3D11Texture2D *output_target)
+{
+    if (ctx == nullptr || output_target == nullptr || !r.output_linear_srv || !r.output_pq_uav ||
+        !g_pq_encode_cs || !r.tex_output_pq_d11)
+        return;
+    ComPtr<ID3D11ComputeShader> prev_cs;
+    ctx->CSGetShader(&prev_cs, nullptr, nullptr);
+    ComPtr<ID3D11ShaderResourceView> prev_srv;
+    ctx->CSGetShaderResources(0, 1, &prev_srv);
+    ComPtr<ID3D11UnorderedAccessView> prev_uav;
+    ctx->CSGetUnorderedAccessViews(0, 1, &prev_uav);
+
+    ID3D11ShaderResourceView *srvs[1] = { r.output_linear_srv.Get() };
+    ID3D11UnorderedAccessView *uavs[1] = { r.output_pq_uav.Get() };
+    ctx->CSSetShader(g_pq_encode_cs.Get(), nullptr, 0);
+    ctx->CSSetShaderResources(0, 1, srvs);
+    ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+    ctx->Dispatch((r.dw + 7u) / 8u, (r.dh + 7u) / 8u, 1u);
+
+    ID3D11ShaderResourceView *null_srvs[1] = { nullptr };
+    ID3D11UnorderedAccessView *null_uavs[1] = { nullptr };
+    ctx->CSSetShaderResources(0, 1, null_srvs);
+    ctx->CSSetUnorderedAccessViews(0, 1, null_uavs, nullptr);
+    ID3D11ShaderResourceView *restore_srvs[1] = { prev_srv.Get() };
+    ID3D11UnorderedAccessView *restore_uavs[1] = { prev_uav.Get() };
+    ctx->CSSetShaderResources(0, 1, prev_srv ? restore_srvs : null_srvs);
+    ctx->CSSetUnorderedAccessViews(0, 1, prev_uav ? restore_uavs : null_uavs, nullptr);
+    ctx->CSSetShader(prev_cs.Get(), nullptr, 0);
+
+    ctx->CopyResource(output_target, r.tex_output_pq_d11.Get());
 }
 
 // 用 IDXGIResource1::CreateSharedHandle 打开为 D3D12（NT 共享，正确机制）。
@@ -1709,12 +1768,21 @@ bool ensure_motion_decode_resources()
 bool ensure_pool(const FrameInput &input, SdkContext &sc)
 {
     InstanceRes &r = sc.res;
+    const bool want_pq_hdr = g_use_pq_chain &&
+        g_swapchain_hdr.load(std::memory_order_acquire) &&
+        g_pq_decode_cs != nullptr && g_pq_encode_cs != nullptr;
+    const bool want_pq_active_pool = want_pq_hdr &&
+        is_r10_color_format(r.in_color_fmt) && is_r10_color_format(r.in_output_fmt);
     const bool pool_ok =
         r.tex_color.d11 != nullptr &&
         (!g_gpu_interop_ready ||
          (r.tex_depth_share.d11 != nullptr && r.tex_motion_cvt_share.d11 != nullptr && r.tex_output.d11 != nullptr)) &&
         r.rw == input.render_w && r.rh == input.render_h &&
-        r.dw == input.display_w && r.dh == input.display_h;
+        r.dw == input.display_w && r.dh == input.display_h &&
+        r.pq_linear_active == want_pq_active_pool &&
+        (!r.pq_linear_active ||
+         (r.color_share_uav != nullptr && r.output_linear_srv != nullptr &&
+          r.tex_output_pq_d11 != nullptr && r.output_pq_uav != nullptr));
     if (pool_ok)
         return true;
     // 诊断（默认关）：重建频率/原因。size change ⇒ 下一帧 FSR context 也会被重建
@@ -1779,10 +1847,29 @@ bool ensure_pool(const FrameInput &input, SdkContext &sc)
         g_render_h = input.render_h;
         g_display_w = input.display_w;
         g_display_h = input.display_h;
+        // 是否启用 GPU PQ↔FP16 线性 HDR 链（Ffx12PqChain=1）：仅当真实 HDR10 交换链、
+        // 输入/输出均为 R10G10B10A2 且编解码 CS 已就绪时启用。原神 SDR 会话的 pre-FSR2
+        // 颜色缓冲同样为 R10G10B10A2_TYPELESS（2026-12-19 实机 fmt=23），若仅按格式触发
+        // 会把 SDR 内容误做 ST.2084 PQ 解码并强制 HDR 标志，导致 XeSS 在 SDR 下全角色拖影。
+        const bool want_pq_linear = want_pq_hdr &&
+            is_r10_color_format(color_fmt) && is_r10_color_format(output_fmt);
+        r.pq_linear_active = want_pq_linear;
+        if (g_use_pq_chain)
+        {
+            sdk_note(L"pq_chain_gate active=%d swapchain_hdr=%d color_fmt=%u out_fmt=%u",
+                     want_pq_linear ? 1 : 0,
+                     g_swapchain_hdr.load(std::memory_order_acquire) ? 1 : 0,
+                     static_cast<unsigned>(color_fmt),
+                     static_cast<unsigned>(output_fmt));
+        }
+        const DXGI_FORMAT eff_color_fmt = want_pq_linear ? DXGI_FORMAT_R16G16B16A16_FLOAT : color_fmt;
+        const DXGI_FORMAT eff_output_fmt = want_pq_linear ? DXGI_FORMAT_R16G16B16A16_FLOAT : output_fmt;
         // 共享输入（游戏同格式；颜色 R10G10B10A2_TYPELESS，probe 验证可共享；
         // 2026-12-04：不再分配只建不用的 raw tex_motion，省每实例 ~8-14 MB VRAM 与 1 次共享句柄）
-        r.tex_color.d11 = make_shared_texture_nt(input.render_w, input.render_h, color_fmt,
-                                                 D3D11_BIND_SHADER_RESOURCE);
+        r.tex_color.d11 = make_shared_texture_nt(input.render_w, input.render_h, eff_color_fmt,
+                                                 want_pq_linear
+                                                     ? (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE)
+                                                     : D3D11_BIND_SHADER_RESOURCE);
         // 共享深度：R32_FLOAT（游戏 R32G8X24 不可共享 → 每帧 D3D11 CS 提取到这里）
         r.tex_depth_share.d11 = make_shared_texture_nt(input.render_w, input.render_h,
                                                        DXGI_FORMAT_R32_FLOAT,
@@ -1796,7 +1883,7 @@ bool ensure_pool(const FrameInput &input, SdkContext &sc)
                                                           DXGI_FORMAT_R8_UNORM,
                                                           D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE);
         // 共享输出（FFX UAV 输出目标；随后 D3D11 GPU CopyResource 回游戏输出）
-        r.tex_output.d11 = make_shared_texture_nt(input.display_w, input.display_h, output_fmt,
+        r.tex_output.d11 = make_shared_texture_nt(input.display_w, input.display_h, eff_output_fmt,
                                                   D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE);
         r.tex_color.w = r.tex_depth_share.w = r.tex_motion_cvt_share.w = r.tex_reactive_share.w = input.render_w;
         r.tex_color.h = r.tex_depth_share.h = r.tex_motion_cvt_share.h = r.tex_reactive_share.h = input.render_h;
@@ -1809,6 +1896,66 @@ bool ensure_pool(const FrameInput &input, SdkContext &sc)
             !open_shared_nt(r.tex_depth_share) || !open_shared_nt(r.tex_motion_cvt_share) ||
             !open_shared_nt(r.tex_reactive_share) || !open_shared_nt(r.tex_output))
             return false;
+        if (want_pq_linear)
+        {
+            // 线性 FP16 共享颜色的 UAV（PQ 解码 CS 写）与线性 FP16 输出的 SRV（PQ 编码 CS 读），
+            // 以及本地 R10G10B10A2 输出纹理（PQ 编码 CS 写 → CopyResource 回游戏输出）。
+            // 任一视图/纹理创建失败都必须清理已半初始化资源，避免残留池状态被下一帧 pool_ok 复用。
+            {
+                D3D11_UNORDERED_ACCESS_VIEW_DESC uav {};
+                uav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                uav.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+                if (FAILED(g_d11dev->CreateUnorderedAccessView(r.tex_color.d11.Get(), &uav,
+                                                               &r.color_share_uav)) ||
+                    !r.color_share_uav)
+                {
+                    release_instance_res(sc);
+                    return false;
+                }
+            }
+            {
+                D3D11_SHADER_RESOURCE_VIEW_DESC srv {};
+                srv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                srv.Texture2D.MipLevels = 1;
+                if (FAILED(g_d11dev->CreateShaderResourceView(r.tex_output.d11.Get(), &srv,
+                                                             &r.output_linear_srv)) ||
+                    !r.output_linear_srv)
+                {
+                    release_instance_res(sc);
+                    return false;
+                }
+            }
+            {
+                D3D11_TEXTURE2D_DESC td {};
+                td.Width = input.display_w;
+                td.Height = input.display_h;
+                td.MipLevels = 1;
+                td.ArraySize = 1;
+                td.Format = output_fmt;
+                td.SampleDesc.Count = 1;
+                td.Usage = D3D11_USAGE_DEFAULT;
+                td.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+                if (FAILED(g_d11dev->CreateTexture2D(&td, nullptr, &r.tex_output_pq_d11)) ||
+                    !r.tex_output_pq_d11)
+                {
+                    release_instance_res(sc);
+                    return false;
+                }
+                D3D11_UNORDERED_ACCESS_VIEW_DESC uav {};
+                uav.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+                uav.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+                if (FAILED(g_d11dev->CreateUnorderedAccessView(r.tex_output_pq_d11.Get(), &uav,
+                                                               &r.output_pq_uav)) ||
+                    !r.output_pq_uav)
+                {
+                    release_instance_res(sc);
+                    return false;
+                }
+            }
+            sdk_note(L"pq_linear_chain active: R10G10B10A2(PQ) <-> FP16(scRGB 80nit=1.0) %ux%u->%ux%u",
+                     input.render_w, input.render_h, input.display_w, input.display_h);
+        }
         // 共享深度 UAV（CS 输出目标；纹理固定，视图建一次）
         if (!r.depth_share_uav)
         {
@@ -1895,15 +2042,11 @@ bool ensure_pool(const FrameInput &input, SdkContext &sc)
         // D3D11 CopyResource(游戏输出 ← 共享输出) 格式一致。
         // 2026-11-28（Stage 2）：映射抽成 output_enc_format_for()，输出零拷贝路径算同一个格式
         // （两处各写一份迟早分叉，而分叉的表现只是画面对不上、全程无报错）。
-        const DXGI_FORMAT enc_fmt = output_enc_format_for(output_fmt);
+        const DXGI_FORMAT enc_fmt = want_pq_linear ? DXGI_FORMAT_R16G16B16A16_FLOAT : output_enc_format_for(output_fmt);
         r.output_enc_format = enc_fmt;
         g_output_enc_format = enc_fmt; // 全局镜像（dead path / 诊断）
         g_motion_src_state = D3D12_RESOURCE_STATE_COMMON;
-        if (g_use_pq_chain)
-        {
-            sdk_note(L"gpu interop path rejects legacy PQ conversion stage=pool");
-            return false;
-        }
+        g_pq_chain_active.store(r.pq_linear_active, std::memory_order_relaxed);
         return true;
     }
 
@@ -1932,6 +2075,7 @@ void destroy_context(SdkContext &sc)
         g_runtime.destroy(&sc.ctx, nullptr);
     sc.ctx = nullptr;
     sc.created = false;
+    sc.pq_linear_ctx = false;
 }
 
 // 按 instance_key 查找/创建 SdkContext（上限 4 个，LRU 驱逐）
@@ -2041,9 +2185,9 @@ bool create_context(SdkContext &sc)
     // disocclusion/depth-clip 全反 → 历史每帧被拒 → 输出退化为单帧放大（无 AA + 抖动）。
     // 色彩/曝光：参照 OptiScaler 实测 initFlags 0x129（HDR|DEPTH_INVERTED|AUTO_EXPOSURE|NON_LINEAR_COLORSPACE）。
     desc.flags = (g_depth_inverted ? FFX_UPSCALE_ENABLE_DEPTH_INVERTED : 0u) |
-                 (g_hdr_input ? FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE : 0u) |
+                 ((g_hdr_input || sc.res.pq_linear_active) ? FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE : 0u) |
                  (g_auto_exposure ? FFX_UPSCALE_ENABLE_AUTO_EXPOSURE : 0u) |
-                 (g_non_linear ? FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE : 0u) |
+                 ((!sc.res.pq_linear_active && g_non_linear) ? FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE : 0u) |
                  // 仅当输入 motion 已包含投影 jitter 时启用抵消；否则该标志会对
                  // 未带 jitter 的矢量重复施加补偿，表现为静止画面细微抖动。
                  (g_motion_vectors_jittered ? FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION : 0u);
@@ -2087,6 +2231,7 @@ bool create_context(SdkContext &sc)
         return false;
     }
     sc.created = true;
+    sc.pq_linear_ctx = sc.res.pq_linear_active;
     if (g_runtime.configure != nullptr)
     {
         float velocity = g_velocity_factor;
@@ -2230,10 +2375,12 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
         if (!r.depth_src_srv || r.depth_src_last != input.depth)
         {
             r.depth_src_srv.Reset();
+            r.stencil_src_srv.Reset();
             r.depth_src_w = r.depth_src_h = 0;   // 0 = 未知 ⇒ 拒绝合并
             // 按深度纹理实际格式选视图（绑定深度曾全 0；
             // DSV 深度可能为 D24 族或 D32 族——Load().x 统一得到 0..1）
             DXGI_FORMAT srv_fmt = DXGI_FORMAT_R32_FLOAT;
+            DXGI_FORMAT stencil_srv_fmt = DXGI_FORMAT_UNKNOWN;
             ID3D11Texture2D *dtex = nullptr;
             if (SUCCEEDED(input.depth->QueryInterface(__uuidof(ID3D11Texture2D),
                                                       reinterpret_cast<void **>(&dtex))))
@@ -2245,14 +2392,18 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
                     case DXGI_FORMAT_R24G8_TYPELESS:
                     case DXGI_FORMAT_D24_UNORM_S8_UINT:
                     case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+                    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
                         srv_fmt = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+                        stencil_srv_fmt = DXGI_FORMAT_X24_TYPELESS_G8_UINT;
                         break;
                     case DXGI_FORMAT_R32G8X24_TYPELESS:
                     case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
                     case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+                    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
                         // 官方约定：D32S8/R32G8X24 深度需用 R32_FLOAT_X8X24 视图读深度分量
                         // （普通 R32_FLOAT 视图读不到——实测深度全 0）
                         srv_fmt = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+                        stencil_srv_fmt = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
                         break;
                     default:
                         srv_fmt = DXGI_FORMAT_R32_FLOAT;
@@ -2268,6 +2419,16 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
             srv.Texture2D.MipLevels = 1;
             if (FAILED(g_d11dev->CreateShaderResourceView(input.depth, &srv, &r.depth_src_srv)))
                 r.depth_src_srv.Reset();
+            // 2026-12-19：stencil 过滤 reactive 用的 G8 视图（失败 fail-open，退回原 reactive）。
+            if (r.depth_src_srv && stencil_srv_fmt != DXGI_FORMAT_UNKNOWN)
+            {
+                D3D11_SHADER_RESOURCE_VIEW_DESC st_srv {};
+                st_srv.Format = stencil_srv_fmt;
+                st_srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                st_srv.Texture2D.MipLevels = 1;
+                if (FAILED(g_d11dev->CreateShaderResourceView(input.depth, &st_srv, &r.stencil_src_srv)))
+                    r.stencil_src_srv.Reset();
+            }
             r.depth_src_last = r.depth_src_srv ? input.depth : nullptr;
         }
         depth_ready = r.depth_src_srv != nullptr;
@@ -2305,9 +2466,13 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
     // 省去每帧整图 reactive UAV 写带宽；未编出 2-UAV 变体或开启 reactive 时走原 3-UAV 变体。
     bool merged_done = false;
     const bool merged_2uav = !input.use_reactive_mask && g_depth_motion_no_reactive_cs != nullptr;
-    const bool merged_3uav = !merged_2uav && g_depth_motion_cs != nullptr && r.reactive_share_uav != nullptr;
+    const bool merged_stencil_3uav = !merged_2uav && g_depth_motion_stencil_reactive_cs != nullptr &&
+                                     r.reactive_share_uav != nullptr && r.stencil_src_srv != nullptr;
+    const bool merged_3uav = !merged_2uav && !merged_stencil_3uav &&
+                             g_depth_motion_cs != nullptr && r.reactive_share_uav != nullptr;
     if (depth_ready && motion_ready && motion_is_default && r.merged_cb &&
-        (merged_2uav || merged_3uav) && r.depth_src_w != 0 && r.depth_src_w == r.motion_src_w &&
+        (merged_2uav || merged_stencil_3uav || merged_3uav) &&
+        r.depth_src_w != 0 && r.depth_src_w == r.motion_src_w &&
         r.depth_src_h == r.motion_src_h)
     {
         // 两个参数一起上传：合并 b0 的 x=depth_scale、y=flip
@@ -2319,9 +2484,14 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
             r.merged_cb_uploaded_flip  = g_motion_flip;
         }
         game_context->CSSetShader(
-            merged_2uav ? g_depth_motion_no_reactive_cs.Get() : g_depth_motion_cs.Get(), nullptr, 0);
-        ID3D11ShaderResourceView *msrvs[2] = { r.depth_src_srv.Get(), r.motion_src_srv.Get() };
-        game_context->CSSetShaderResources(0, 2, msrvs);
+            merged_2uav ? g_depth_motion_no_reactive_cs.Get()
+                        : (merged_stencil_3uav ? g_depth_motion_stencil_reactive_cs.Get()
+                                               : g_depth_motion_cs.Get()),
+            nullptr, 0);
+        const UINT srv_count = merged_stencil_3uav ? 3u : 2u;
+        ID3D11ShaderResourceView *msrvs[3] = { r.depth_src_srv.Get(), r.motion_src_srv.Get(),
+                                               merged_stencil_3uav ? r.stencil_src_srv.Get() : nullptr };
+        game_context->CSSetShaderResources(0, srv_count, msrvs);
         ID3D11Buffer *mcbs[1] = { r.merged_cb.Get() };
         game_context->CSSetConstantBuffers(0, 1, mcbs);
         // ★ 槽序不可换：u0 = 提取后的深度（R32），u1 = 解码 motion（R16G16），u2 = reactive（R8，仅 3-UAV）
@@ -2332,8 +2502,8 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
         game_context->Dispatch((r.rw + 7u) / 8u, (r.rh + 7u) / 8u, 1u);
         ID3D11UnorderedAccessView *null_uavs[3] = { nullptr, nullptr, nullptr };
         game_context->CSSetUnorderedAccessViews(0, uav_count, null_uavs, nullptr);
-        ID3D11ShaderResourceView *null_srvs[2] = { nullptr, nullptr };
-        game_context->CSSetShaderResources(0, 2, null_srvs);
+        ID3D11ShaderResourceView *null_srvs[3] = { nullptr, nullptr, nullptr };
+        game_context->CSSetShaderResources(0, srv_count, null_srvs);
         // CB 不解绑：与下面两条独立路径保持同一约定（历史口径，本次不改其语义）
         game_context->CSSetShader(nullptr, nullptr, 0);
         merged_done = true;
@@ -2400,7 +2570,7 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
     // Wait(v1) 已保证颜色写入完成；同步模式下返回前的 D3D11 Wait(v2) 又挡住游戏
     // 下一帧覆写同一张纹理（异步交叠不满足这一点，故 zero_copy_enabled() 要求同步）。
     // 任何一步不成立都回落拷贝路径（fail-open）——绝不因零拷贝失败让本帧 dispatch 失败。
-    const bool zc_active = zero_copy_enabled();
+    const bool zc_active = zero_copy_enabled() && !r.pq_linear_active;
     ID3D12Resource *zc_color = nullptr;
     bool zc_cache_hit = false;
     const char *zc_reason = "off";
@@ -2493,7 +2663,45 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
         g_mirror_color_tex = input.color;
     }
     if (input.color != nullptr && zc_color == nullptr)
-        game_context->CopyResource(r.tex_color.d11.Get(), input.color);
+    {
+        if (r.pq_linear_active)
+        {
+            // ST.2084 PQ → scRGB 线性 FP16（80 nit = 1.0）：D3D11 CS 解码写共享 R16G16B16A16_FLOAT。
+            if (!r.color_src_srv || r.color_src_last != input.color)
+            {
+                r.color_src_srv.Reset();
+                D3D11_SHADER_RESOURCE_VIEW_DESC srv {};
+                srv.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+                srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                srv.Texture2D.MipLevels = 1;
+                if (FAILED(g_d11dev->CreateShaderResourceView(input.color, &srv, &r.color_src_srv)))
+                    r.color_src_srv.Reset();
+                r.color_src_last = r.color_src_srv ? input.color : nullptr;
+            }
+            if (r.color_src_srv && r.color_share_uav && g_pq_decode_cs)
+            {
+                ID3D11ShaderResourceView *srvs[1] = { r.color_src_srv.Get() };
+                ID3D11UnorderedAccessView *uavs[1] = { r.color_share_uav.Get() };
+                game_context->CSSetShader(g_pq_decode_cs.Get(), nullptr, 0);
+                game_context->CSSetShaderResources(0, 1, srvs);
+                game_context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+                game_context->Dispatch((r.rw + 7u) / 8u, (r.rh + 7u) / 8u, 1u);
+                ID3D11UnorderedAccessView *null_uavs[1] = { nullptr };
+                ID3D11ShaderResourceView *null_srvs[1] = { nullptr };
+                game_context->CSSetUnorderedAccessViews(0, 1, null_uavs, nullptr);
+                game_context->CSSetShaderResources(0, 1, null_srvs);
+                game_context->CSSetShader(nullptr, nullptr, 0);
+            }
+            else
+            {
+                game_context->CopyResource(r.tex_color.d11.Get(), input.color);
+            }
+        }
+        else
+        {
+            game_context->CopyResource(r.tex_color.d11.Get(), input.color);
+        }
+    }
 
     // ---- 输出零拷贝（2026-11-28，Stage 2，opt-in Ffx12ZeroCopyOutput）----
     // 命中时 FFX 的 UAV 直接写游戏自己创建的输出 RT，**跳过**下面同步分支里的
@@ -2505,7 +2713,9 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
     const char *zc_out_reason = "off";
     DXGI_FORMAT zc_out_enc = DXGI_FORMAT_UNKNOWN;
     bool zc_out_req = false;
-    ID3D12Resource *const zc_out = zc_output_resolve(r, input, zc_out_req, zc_out_reason, zc_out_enc);
+    ID3D12Resource *const zc_out = r.pq_linear_active
+        ? nullptr
+        : zc_output_resolve(r, input, zc_out_req, zc_out_reason, zc_out_enc);
     if (zc_out_req)
     {
         g_zc_last_out.store(zc_out != nullptr, std::memory_order_relaxed);
@@ -2621,7 +2831,9 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
     dispatch.commandList = cmd;
     dispatch.color = ffxApiGetResourceDX12(
         zc_color != nullptr ? zc_color : r.tex_color.d12.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
-    dispatch.color.description.format = FFX_API_SURFACE_FORMAT_R10G10B10A2_TYPELESS;
+    dispatch.color.description.format = r.pq_linear_active
+        ? FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT
+        : FFX_API_SURFACE_FORMAT_R10G10B10A2_TYPELESS;
     dispatch.depth = ffxApiGetResourceDX12(r.tex_depth_share.d12.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
     dispatch.depth.description.format = FFX_API_SURFACE_FORMAT_R32_FLOAT;
     dispatch.motionVectors =
@@ -2702,7 +2914,12 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
         // CopyResource 都在游戏同一 immediate context 队列里，随后的游戏后处理 / Present 自然保序并提交。
         // 说明（诚实记录）：帧数收益尚未经无诊断构建 + PresentMon 实测。
         if (input.output_target && zc_out == nullptr)
-            game_context->CopyResource(input.output_target, r.tex_output.d11.Get());
+        {
+            if (r.pq_linear_active)
+                encode_pq_output_d11(game_context, r, input.output_target);
+            else
+                game_context->CopyResource(input.output_target, r.tex_output.d11.Get());
+        }
         // 2026-12-18（NPC 名牌分流）：同步模式下超分输出已落盘，立即叠回本帧 OverlayRT（若有）。
         if (rc == FFX_API_RETURN_OK && input.output_target != nullptr &&
             input.overlay_token != 0)
@@ -2792,7 +3009,12 @@ bool finish_instance(SdkContext &sc)
     const std::uint64_t t_copy_start = qpc_us();
 #endif
     if (output && r.tex_output.d11)
-        game_context->CopyResource(output, r.tex_output.d11.Get());
+    {
+        if (r.pq_linear_active)
+            encode_pq_output_d11(game_context, r, output);
+        else
+            game_context->CopyResource(output, r.tex_output.d11.Get());
+    }
     // 2026-12-18（NPC 名牌分流）：超分结果已写入 output 输出纹理，叠回本帧 OverlayRT（若有）。
     // 必须在 drop_instance_pending 之前消费 token，否则 drop 会把它当作未完成而丢弃。
     if (r.pending_overlay_token != 0)
@@ -2886,7 +3108,15 @@ void release_instance_res(SdkContext &sc)
     r.motion_cvt_share_uav.Reset();
     r.reactive_share_uav.Reset();
     r.depth_src_srv.Reset();
+    r.stencil_src_srv.Reset();
     r.depth_src_last = nullptr;
+    r.color_src_srv.Reset();
+    r.color_src_last = nullptr;
+    r.color_share_uav.Reset();
+    r.output_linear_srv.Reset();
+    r.tex_output_pq_d11.Reset();
+    r.output_pq_uav.Reset();
+    r.pq_linear_active = false;
     r.motion_src_srv.Reset();
     r.motion_src_last = nullptr;
     r.depth_cb.Reset();
@@ -3196,6 +3426,67 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
             {
                 sdk_note(L"merged 2uav cs ready: depth+mv 无 reactive 写入");
             }
+            // 2026-12-19：stencil 过滤 reactive 变体（仅保留 (st & 4)==0 的无深度半透明层）。
+            // 失败不置 setup_ok=false，dispatch_gpu_shared 自动退回 3-UAV 未过滤变体。
+            ComPtr<ID3DBlob> blob_st, err_st;
+            const D3D_SHADER_MACRO defs_st[] = {{"FFX12_MERGED_STENCIL_REACTIVE", "1"}, {nullptr, nullptr}};
+            const HRESULT chr_st = D3DCompile(g_depth_motion_merged_hlsl,
+                                              std::strlen(g_depth_motion_merged_hlsl),
+                                              "ffx12_depth_motion_merged_stencil_reactive", defs_st, nullptr,
+                                              "main", "cs_5_0", 0, 0, &blob_st, &err_st);
+            if (FAILED(chr_st) || !blob_st)
+            {
+                sdk_note(L"merged stencil reactive cs compile failed hr=0x%08X", static_cast<unsigned>(chr_st));
+            }
+            else if (FAILED(g_d11dev->CreateComputeShader(
+                             blob_st->GetBufferPointer(), blob_st->GetBufferSize(), nullptr,
+                             &g_depth_motion_stencil_reactive_cs)) ||
+                     !g_depth_motion_stencil_reactive_cs)
+            {
+                g_depth_motion_stencil_reactive_cs.Reset();
+                sdk_note(L"merged stencil reactive cs create failed stage=init");
+            }
+            else
+            {
+                sdk_note(L"merged stencil reactive cs ready: depth+mv+stencil-filtered reactive");
+            }
+            // ST.2084 PQ ↔ 线性 HDR FP16 编解码 CS（Ffx12PqChain=1 时使用；失败不阻断建池，
+            // ensure_pool 会因 CS 为空而自动回落原有直拷路径）。
+            {
+                ComPtr<ID3DBlob> blob_pqd, err_pqd;
+                if (SUCCEEDED(D3DCompile(g_pq_decode_d11_hlsl, std::strlen(g_pq_decode_d11_hlsl),
+                                         "ffx12_pq_decode", nullptr, nullptr, "main", "cs_5_0", 0, 0,
+                                         &blob_pqd, &err_pqd)) &&
+                    blob_pqd &&
+                    SUCCEEDED(g_d11dev->CreateComputeShader(blob_pqd->GetBufferPointer(),
+                                                            blob_pqd->GetBufferSize(), nullptr,
+                                                            &g_pq_decode_cs)) &&
+                    g_pq_decode_cs)
+                    sdk_note(L"pq decode cs ready: ST.2084 PQ -> FP16 scRGB");
+                else
+                {
+                    g_pq_decode_cs.Reset();
+                    sdk_note(L"pq decode cs compile/create failed");
+                }
+            }
+            {
+                ComPtr<ID3DBlob> blob_pqe, err_pqe;
+                if (SUCCEEDED(D3DCompile(g_pq_encode_d11_hlsl, std::strlen(g_pq_encode_d11_hlsl),
+                                         "ffx12_pq_encode", nullptr, nullptr, "main", "cs_5_0", 0, 0,
+                                         &blob_pqe, &err_pqe)) &&
+                    blob_pqe &&
+                    SUCCEEDED(g_d11dev->CreateComputeShader(blob_pqe->GetBufferPointer(),
+                                                            blob_pqe->GetBufferSize(), nullptr,
+                                                            &g_pq_encode_cs)) &&
+                    g_pq_encode_cs)
+                    sdk_note(L"pq encode cs ready: FP16 scRGB -> ST.2084 PQ");
+                else
+                {
+                    g_pq_encode_cs.Reset();
+                    g_pq_decode_cs.Reset();
+                    sdk_note(L"pq encode cs compile/create failed");
+                }
+            }
         }
         if (setup_ok)
         {
@@ -3418,6 +3709,7 @@ void shutdown()
     {
         return;
     }
+    g_pq_chain_active.store(false, std::memory_order_relaxed);
     for (SdkContext &sc : g_sdk_ctxs)
     {
         // P2：整套 GPU 互操作资源挂在实例上 —— 不释放就是"每实例约 68MB 显存"的泄漏。
@@ -3437,6 +3729,9 @@ void shutdown()
     g_motion_raw_cs.Reset();
     g_depth_motion_cs.Reset();
     g_depth_motion_no_reactive_cs.Reset();
+    g_depth_motion_stencil_reactive_cs.Reset();
+    g_pq_decode_cs.Reset();
+    g_pq_encode_cs.Reset();
     g_shared_fence.Reset();
     g_shared_fence11.Reset();
     g_d11_5.Reset();
@@ -3507,6 +3802,7 @@ void recover_device_removed_locked()
     if (!g_active.load(std::memory_order_relaxed))
         return;
     g_active.store(false, std::memory_order_release);
+    g_pq_chain_active.store(false, std::memory_order_relaxed);
     sdk234_step("recover device removed");
     for (SdkContext &sc : g_sdk_ctxs)
     {
@@ -3545,6 +3841,9 @@ void recover_device_removed_locked()
     g_motion_raw_cs.Reset();
     g_depth_motion_cs.Reset();
     g_depth_motion_no_reactive_cs.Reset();
+    g_depth_motion_stencil_reactive_cs.Reset();
+    g_pq_decode_cs.Reset();
+    g_pq_encode_cs.Reset();
     g_gpu_interop_ready = false;
     g_shared_fence_value = 0;
     g_d12dev.Reset();
@@ -3702,9 +4001,12 @@ bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::u
         return false;
     }
     sdk234_step("pool ok");
-    // FSR context 的 maxRenderSize 只在创建时定 ⇒ 尺寸变了必须重建 context
+    // FSR context 的 maxRenderSize 只在创建时定 ⇒ 尺寸变了必须重建 context；
+    // 2026-12-19：PQ 线性链开关变化会改创建的 HDR/NON_LINEAR 标志，同样必须重建 context。
+    bool ctx_recreated = false;
     if (sc->created && (sc->rw != input.render_w || sc->rh != input.render_h ||
-                    sc->dw != input.display_w || sc->dh != input.display_h))
+                    sc->dw != input.display_w || sc->dh != input.display_h ||
+                    sc->pq_linear_ctx != sc->res.pq_linear_active))
     {
         // 诊断（默认关）：context 重建 ⇒ FSR 历史清零 + 下一帧 reset。
         if (instance_diag_note_allowed())
@@ -3717,6 +4019,7 @@ bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::u
         }
         destroy_context(*sc);
         ++g_ctx_recreates;
+        ctx_recreated = true;
     }
     if (!create_context(*sc))
     {
@@ -3725,13 +4028,14 @@ bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::u
         return false;
     }
     sdk234_step("ctx ok");
-    if (sc->rw != sc->res.rw || sc->rh != sc->res.rh ||
+    if (ctx_recreated || sc->rw != sc->res.rw || sc->rh != sc->res.rh ||
         sc->dw != sc->res.dw || sc->dh != sc->res.dh)
     {
         sc->rw = sc->res.rw;
         sc->rh = sc->res.rh;
         sc->dw = sc->res.dw;
         sc->dh = sc->res.dh;
+        sc->pq_linear_ctx = sc->res.pq_linear_active;
         sc->first = true;
     }
     const bool reset = input.reset || sc->first;
@@ -3978,6 +4282,11 @@ bool pq_chain()
     return g_use_pq_chain;
 }
 
+bool pq_chain_active()
+{
+    return g_pq_chain_active.load(std::memory_order_relaxed);
+}
+
 bool decode_motion_wired()
 {
     return g_motion_raw_cs != nullptr;
@@ -4059,6 +4368,11 @@ void set_non_linear(bool non_linear)
 void set_use_pq_chain(bool use_chain)
 {
     g_use_pq_chain = use_chain;
+}
+
+void set_swapchain_hdr(bool hdr10)
+{
+    g_swapchain_hdr.store(hdr10, std::memory_order_release);
 }
 
 void set_velocity_factor(float factor)
