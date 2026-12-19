@@ -21,7 +21,7 @@
 //
 // 为什么 __declspec 写在返回类型之前：
 //   写成 f(...) __declspec(noinline); （即写在声明符之后）会报 C2144 语法错误 —— 已用
-//   MSVC 实编确认。本文件的 9 个包装 + 3 个访问器全部采用「前缀」形式，改这一行前请先读 SDS §2.2a。
+//   MSVC 实编确认。本文件的 10 个包装 + 3 个访问器全部采用「前缀」形式，改这一行前请先读 SDS §2.2a。
 //
 // 为什么包装器里不打日志、不拼串：
 //   log_ngx_core / log_ngx_error 在 NgxBackend.cpp 的匿名 namespace 内（整段都在其中，无固定行号可引），独立 header
@@ -32,6 +32,7 @@
 // 与原型 probe/ngx_param_guard_proto.h 的差异：按 SDS §11.1 的 7 条全部应用（命名空间化、
 // 去掉 extern "C"、补判空、复位函数改名并包进宏、NGX 头路径、新增第 9 个回调包装、
 // 新增第三个计数器 g_vt_guard_skips）。原型只有 8 个包装，缺 guarded_optimal_cb。
+// 2026-12-20：新增第 10 个包装 set_frame_params_batch（逐帧参数批量写入；第 9 个回调保持不变）。
 
 #pragma once
 
@@ -79,8 +80,8 @@ inline std::atomic<unsigned long long> g_vt_guard_trips{0};  // 累计 __except 
 inline std::atomic<unsigned long long> g_vt_guard_skips{0};  // 累计短路次数
 
 // 包装器总数：单一事实源（AGENTS.md §五.2）。SDS §7 的 ngx_vt_guard armed 行必须引用它，
-// 不许在日志里写字面量 9 —— 否则将来加/减包装时，日志会静默对不上代码。
-inline constexpr unsigned kGuardWrapperCount = 9; // 8 个虚表方法类型 + 1 个厂商回调
+// 不许在日志里写字面量 —— 否则将来加/减包装时，日志会静默对不上代码。
+inline constexpr unsigned kGuardWrapperCount = 10; // 8 个虚表方法类型 + 1 个厂商回调 + 1 个逐帧批量写入
 
 // 只读访问器（SDS §2.3）。全部 inline：多个 TU 包含同一 header 时不会 LNK2005。
 // relaxed：这些值只用于日志与早退判断，不参与任何「用计数同步两件事」的协议。
@@ -102,7 +103,7 @@ inline unsigned long long ngx_guard_skip_count()
 #if defined(DX11FSRBRIDGE_GUARD_PROBE)
 // 仅供探针，生产构建里根本不编译（SDS §2.3）：生产二进制里不能存在一个「能把粘滞位清掉」
 // 的入口 —— 粘滞位一旦置位必须永久粘住（SDS §4：单向、不可逆）。
-// 探针需要它，是因为「9 个包装各自的崩溃路径」必须逐个从干净状态开始；不 reset 的话第二个
+// 探针需要它，是因为「10 个包装各自的崩溃路径」必须逐个从干净状态开始；不 reset 的话第二个
 // 起全是 skipped，V2 会假通过（SDS §11.2 步骤 5）。
 inline void ngx_guard_reset_for_probe()
 {
@@ -113,8 +114,8 @@ inline void ngx_guard_reset_for_probe()
 #endif
 
 // ---------------------------------------------------------------------------------------
-// 9 个包装。前 8 个对应 params.h:55-71 的 8 类虚表方法（Set/Get 各 4 个具名重载），
-// 第 9 个是厂商回调，见本节末尾。
+// 10 个包装。前 8 个对应 params.h:55-71 的 8 类虚表方法（Set/Get 各 4 个具名重载），
+// 第 9 个是厂商回调，第 10 个是逐帧参数批量写入。
 //
 // 禁止按 vtable 槽号实现或断言（SDS S10 / R8）：E1 实测 MSVC x64 上槽序与声明顺序相反
 //   （Set(void*)→0 … Set(unsigned long long)→7）。本文件一律用具名成员函数，由编译器自己选槽。
@@ -633,6 +634,134 @@ inline __declspec(noinline) NVSDK_NGX_Result guarded_optimal_cb(PFN_NVSDK_NGX_DL
             gr->first_trip = !was_tripped;
         }
         return NVSDK_NGX_Result_Fail;
+    }
+}
+
+// ---- 第 10 个：逐帧参数批量写入（2026-12-20）----
+
+// 2026-12-20：逐帧参数批量写入的 POD 载荷，供 set_frame_params_batch 在单个 __try 帧内一次写完
+// （15 必选 + 2 可选；纯标量与裸指针，无构造/析构，满足 MSVC C2712 SEH 约束）。
+struct FrameParamBatch
+{
+    ID3D11Resource *color;
+    ID3D11Resource *depth;
+    ID3D11Resource *motion_vectors;
+    ID3D11Resource *output;
+    float jitter_offset_x;
+    float jitter_offset_y;
+    float mv_scale_x;
+    float mv_scale_y;
+    int reset;
+    unsigned int width;
+    unsigned int height;
+    unsigned int subrect_width;
+    unsigned int subrect_height;
+    float exposure_scale;
+    float pre_exposure;
+    bool has_frame_time_delta;
+    float frame_time_delta_in_msec;
+    bool has_bias_current_color_mask;
+    ID3D11Resource *bias_current_color_mask;
+};
+static_assert(std::is_trivially_copyable_v<FrameParamBatch> &&
+                  std::is_trivially_destructible_v<FrameParamBatch>,
+              "FrameParamBatch 必须是平凡 POD，才能安全穿过 SEH 边界");
+
+// 2026-12-20：仅限 set_frame_params_batch 的 __try 块内调用；保留与 set_typed 相同的编译期表项类型校验，
+// 直接走具名 param->Set 重载，不在每字段重复建 __try 帧或读原子粘滞位。
+template <ParamSpec Spec, typename T>
+inline void set_raw_checked(NVSDK_NGX_Parameter *param, T value)
+{
+    static_assert(Spec.kind != ParamKind::unknown, "set_raw_checked: 表项的 ParamKind 是 unknown");
+    if constexpr (Spec.kind != ParamKind::unknown)
+    {
+        static_assert(std::is_same_v<T, kind_value_t<Spec.kind>>,
+                      "set_raw_checked: 值类型与表项的 ParamKind 不匹配");
+        param->Set(Spec.name, value);
+    }
+}
+
+inline __declspec(noinline) void set_frame_params_batch(NVSDK_NGX_Parameter *param,
+                                                        const FrameParamBatch *batch,
+                                                        NgxGuardResult *gr,
+                                                        const char **failed_key_out)
+{
+    if (failed_key_out != nullptr)
+        *failed_key_out = nullptr;
+    if (gr != nullptr)
+    {
+        gr->ex_code = 0u;
+        gr->tripped = false;
+        gr->skipped = false;
+        gr->first_trip = false;
+    }
+    if (g_vt_guard_tripped.load(std::memory_order_relaxed))
+    {
+        g_vt_guard_skips.fetch_add(1, std::memory_order_relaxed);
+        if (gr != nullptr)
+            gr->skipped = true;
+        return;
+    }
+    if (param == nullptr || batch == nullptr)
+        return;
+    // volatile 防止 /O2 下异常前最后写入的键名被优化或仅留在寄存器，保证 __except 可读到崩溃参数名。
+    const char *volatile cur_key = nullptr;
+    __try
+    {
+        cur_key = kParamColor.name;
+        set_raw_checked<kParamColor>(param, batch->color);
+        cur_key = kParamDepth.name;
+        set_raw_checked<kParamDepth>(param, batch->depth);
+        cur_key = kParamMotionVectors.name;
+        set_raw_checked<kParamMotionVectors>(param, batch->motion_vectors);
+        cur_key = kParamOutput.name;
+        set_raw_checked<kParamOutput>(param, batch->output);
+        cur_key = kParamJitterOffsetX.name;
+        set_raw_checked<kParamJitterOffsetX>(param, batch->jitter_offset_x);
+        cur_key = kParamJitterOffsetY.name;
+        set_raw_checked<kParamJitterOffsetY>(param, batch->jitter_offset_y);
+        cur_key = kParamMvScaleX.name;
+        set_raw_checked<kParamMvScaleX>(param, batch->mv_scale_x);
+        cur_key = kParamMvScaleY.name;
+        set_raw_checked<kParamMvScaleY>(param, batch->mv_scale_y);
+        cur_key = kParamReset.name;
+        set_raw_checked<kParamReset>(param, batch->reset);
+        cur_key = kParamWidth.name;
+        set_raw_checked<kParamWidth>(param, batch->width);
+        cur_key = kParamHeight.name;
+        set_raw_checked<kParamHeight>(param, batch->height);
+        cur_key = kParamSubrectWidth.name;
+        set_raw_checked<kParamSubrectWidth>(param, batch->subrect_width);
+        cur_key = kParamSubrectHeight.name;
+        set_raw_checked<kParamSubrectHeight>(param, batch->subrect_height);
+        cur_key = kParamExposureScale.name;
+        set_raw_checked<kParamExposureScale>(param, batch->exposure_scale);
+        cur_key = kParamPreExposure.name;
+        set_raw_checked<kParamPreExposure>(param, batch->pre_exposure);
+        if (batch->has_frame_time_delta)
+        {
+            cur_key = kParamFrameTimeDeltaInMsec.name;
+            set_raw_checked<kParamFrameTimeDeltaInMsec>(param, batch->frame_time_delta_in_msec);
+        }
+        if (batch->has_bias_current_color_mask)
+        {
+            cur_key = kParamBiasCurrentColorMask.name;
+            set_raw_checked<kParamBiasCurrentColorMask>(param, batch->bias_current_color_mask);
+        }
+        return;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        g_vt_guard_trips.fetch_add(1, std::memory_order_relaxed);
+        const bool was_tripped = g_vt_guard_tripped.exchange(true, std::memory_order_relaxed);
+        if (failed_key_out != nullptr)
+            *failed_key_out = cur_key;
+        if (gr != nullptr)
+        {
+            gr->ex_code = static_cast<unsigned int>(GetExceptionCode());
+            gr->tripped = true;
+            gr->first_trip = !was_tripped;
+        }
     }
 }
 

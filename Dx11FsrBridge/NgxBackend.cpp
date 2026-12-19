@@ -72,7 +72,7 @@
 #include "NgxDepthSrvFmt.h"
 #include "NgxDiagCopyGpu.h"   // 2026-12-04（6-3a）：GPU 拷贝计时段已外移到 NgxDiagCopyGpu.cpp（release 不声明符号）
 // ★ 2026-11-24（T3b）：NGX 参数袋 SEH 守卫的粘滞位（ngxguard::ngx_guard_tripped()）。
-//   should_release_all() 的第二个输入来自这里；守卫本身（9 个包装 + 3 个计数）全在该 header 内，
+//   should_release_all() 的第二个输入来自这里；守卫本身（10 个包装 + 3 个计数）全在该 header 内，
 //   本 TU 只用它的三个只读访问器。为什么日志不放进那个 header：它必须是 POD-only（C2712），
 //   而拼串要 std::string ⇒ 日志一律留在本文件（SDS §7 / S5）。
 #include "NgxParamGuard.h"
@@ -788,10 +788,11 @@ namespace log_throttle_slot
 //   它发生在**每帧**的 eval 路径上（设备被打断后可连续多帧），故必须走本闸门；
 //   但它同时是"NGX 运行时已经不可用"的唯一证据，同槽的"前 8 条必打"保证首现不丢。
 // 2026-11-24（T3a）：VtGuardTrip 是 NGX **参数袋**（NVSDK_NGX_Parameter 虚表）
-//   被 SEH 守卫接住异常时的命中行。它也落在每 dispatch 十几条调用的路径上（守卫一旦
-//   命中，后续调用全部短路），故同样必须走闸门 —— 否则粘滞置位后一次 dispatch 就能刷
-//   十几条。★ 短路（gr.skipped）**不走本槽、也不打任何行**：粘滞后每 dispatch 十几条
-//   短路，打出来就是日志风暴（AGENTS.md §五.6 防风暴纪律）。
+//   被 SEH 守卫接住异常时的命中行。批量写入前它落在每 dispatch 十余条守卫调用路径上
+//   （守卫一旦命中，后续调用全部短路），故必须走闸门；2026-12-20 起 dispatch_step_params
+//   每帧合并为 1 次 set_frame_params_batch 调用，粘滞后每帧只短路 1 次（另有非逐帧的建
+//   feature / 诊断回读调用）。★ 短路（gr.skipped）**不走本槽、也不打任何行**：粘滞期间
+//   批量写入每次仍只产生 1 次 skip，同样不得刷日志（AGENTS.md §五.6 防风暴纪律）。
 // 2026-12-04（37a：静默失败补日志）：下面四个槽都是**每帧可能进入**的失败路径 ——
 //   feature 重试闸门（锁存期内每帧走到）/ motion 输入缺失 / motion 建 SRV 失败 / 深度输入缺失。
 //   按 AGENTS.md §五.6「诊断日志必须有计数闸门」全部走本闸门；motion 的两条是两个独立调用点
@@ -1044,8 +1045,8 @@ void log_ngx_error_throttled(const wchar_t *fmt, ...)
 //   ③ ngx_vt_guard state tripped=1 trips=<累计> skips=<累计>          —— 降级状态行（不限流）
 //
 // 【为什么短路（gr.skipped）**一条都不打**】
-//   粘滞位一旦置位，后续每次 dispatch 都有十几条受守卫调用被短路；给短路打行就是
-//   每帧十几条的日志风暴（AGENTS.md §五.6 防风暴纪律）。短路只累加到
+//   粘滞位一旦置位，后续每次 dispatch 的逐帧参数批量写入只剩 1 次受守卫调用被短路；给短路打行就是
+//   每帧一条的日志风暴（AGENTS.md §五.6 防风暴纪律）。短路只累加到
 //   g_vt_guard_skips，并通过命中行/状态行的 skips= 字段带出（SDS §7）。
 //
 // 【计数口径（AGENTS.md §五.6：行里每个数字都要写清窗口/累计/当前状态）】
@@ -1065,7 +1066,7 @@ void log_ngx_error_throttled(const wchar_t *fmt, ...)
 //   · 0xC0000005 = 厂商实现**踩空**（vtable 被打坏、句柄失效后仍被调用）。
 //   两者都是「参数袋实现已不可信」，故都置粘滞，但归因完全不同，不要混为一谈。
 
-// ② 命中行。key 由调用点以字面量传入（那正是归因所需的键名），不限流以外的一切都照 SDS §7。
+// ② 命中行。key 由调用点传入（逐项调用传键名字面量；批量写入传回 failed_key，兜底 "dispatch_frame_batch"），不限流以外的一切都照 SDS §7。
 //   走 log_ngx_error_throttled<Slot::VtGuardTrip>：前 8 条必打、之后每 1024 条一条。
 void ngx_vt_guard_report_trip(const char *key, const NgxGuardResult &gr)
 {
@@ -1094,8 +1095,8 @@ void ngx_vt_guard_report_state(const NgxGuardResult &gr)
 //   裸打就会重复，而重复的行会让「armed 出现几次」变成不可判读的读数。
 //   once_flag 保证**全进程只打一次**（跨线程亦然）。
 //
-// 【wrappers= 为什么取 kGuardWrapperCount 而不是字面量 9】
-//   AGENTS.md §五.2 常量单一来源：将来加减包装时，日志会跟着常量走；写死 9 就会静默对不上代码。
+// 【wrappers= 为什么取常量而不是硬编码字面量】
+//   AGENTS.md §五.2 常量单一来源：将来加减包装时，日志会跟着常量走；硬编码字面量就会静默对不上代码。
 //
 // 【为什么走 log_ngx_error（Error 级）而不是 Info】
 //   与相邻的 init ok=1 行同级别、默认 NgxLogLevel=1 下也可见 —— 它的全部价值就是被看到。
@@ -1108,8 +1109,8 @@ void ngx_vt_guard_report_armed()
 }
 
 // 调用点宏：**只做两件事** —— 命中打 ②、首次置位打 ③。短路（skipped）什么都不打。
-//   ★ 为什么是宏而不是函数：key 必须是**调用点的键名字面量**（归因用），函数参数会把它
-//     变成一个运行期字符串、且编译器无法把「不该打日志的调用点」折掉。
+//   ★ 为什么是宏而不是函数：逐项调用的 key 是调用点的键名字面量（归因用），函数参数会把它
+//     变成一个运行期字符串；批量写入则用 failed_key 回传崩溃参数名（兜底 "dispatch_frame_batch"）。
 //   ★ 为什么两个 if 而不是一个：state 行的条件是 first_trip，与 tripped 不是同一件事
 //     （同一次命中既可能 tripped 也可能不 first_trip；短路时两者都是 false）。
 #define NGX_VT_GUARD_LOG(key_literal, gr)                     \
@@ -2909,7 +2910,7 @@ static void ensure_init_publish(InitContext &ctx)
     //   本帧第 4/5 步仍会建出真实 pool 与 feature ⇒ 下一帧销毁的是真实资源，不是空实例。
     //   若改在 load_config 里置位：首帧 2b 就早退，ensure_init/建池/建 feature 从未执行，
     //   destroy_instance() 只是空 no-op，取不到任何证据。
-    //   必须用 g_release_all（0→1 不可逆）：改用参数袋粘滞位会让 9 个参数袋包装全部短路，
+    //   必须用 g_release_all（0→1 不可逆）：改用参数袋粘滞位会让 10 个参数袋包装全部短路，
     //   且 create_feature 走 feature_create_failed 路径，污染本开关要取的那份证据。
     g_release_all.store(true, std::memory_order_relaxed);
 #endif
@@ -2975,12 +2976,12 @@ static bool ensure_init(ID3D11Device *dev)
 //   ★ 为什么必须加：守卫命中时调用方若拿不到失败信息，就无法归因、也无从知道 sticky
 //     置位的那一次是哪一处引起的 —— 等于静默丢失失败信息（SDS §2.4）。
 //   ★ 为什么外壳保持 inline 且**不写 __try**：外壳只做类型转换 + 转发，体内没有需要栈展开
-//     的对象；真正的虚表调用已下沉到 noinline 的 ngxguard::set_tex（NgxParamGuard.h）。
+//     的对象；真正的虚表调用已下沉到 noinline 的 ngxguard::set_tex（NgxParamGuard.h；dispatch 侧已并入 set_frame_params_batch）。
 //     inline 体内混 __try 有 C2712 风险，故按 SDS §2.4 定死的做法只做转发。
 //   ★ 为什么第 4 参**没有**默认值（2026-11-24 主会话裁决）：曾经给它 `= nullptr` 让 T2a 单独
 //     可编译（当时 dispatch 内 5 处按旧批次划分归 T2c），但那会制造一条**静默未接线**的路径 ——
 //     漏传实参时编译不报错、日志一行没有、计数也没有痕迹，正是本项目反复吃亏的形态。
-//     现改为 9 处调用点全部显式传 &gr（create_feature 4 + dispatch 5），签名与 SDS §2.4 冻结
+//     现改为 create_feature 4 处调用显式传 &gr（dispatch 侧已并入 set_frame_params_batch），签名与 SDS §2.4 冻结
 //     形态一致：4 参、无默认值。⇒ 新增调用点若无 gr 可用会**编译失败**而非静默降级；参数名与 kind 只来自表项：写错宏不可能，同 kind 换表项只能由 T-15 语义通道兜住。
 template <ngxguard::ParamSpec Spec>
 inline void set_tex(NVSDK_NGX_Parameter *p, ID3D11Texture2D *t, NgxGuardResult *gr)
@@ -6742,11 +6743,11 @@ static StepResult dispatch_step_params(DispatchContext &c)
     const ffx12::FrameInput &in = c.in;
     NgxInstance &inst = *c.inst;
     const D3D11_TEXTURE2D_DESC &cdesc = c.cdesc;
-    // ---- 第 10 步：写 §3.9.1 的十四行逐帧参数（协议 A：**不重写创建期七项**，§3.9.1a）----
+    // ---- 第 10 步：写 §3.9.1 的 15–17 项逐帧参数（协议 A：**不重写创建期七项**，§3.9.1a）----
     // ★★ 顺序硬约束（§3.7.1 约束 2）：本步绑的是 inst.* 的**资源**，第 7-9 步写入的是这些
     //    资源的**内容**。颠倒不报错，但 NGX 读到上一帧/未初始化内容 ⇒「静止正常、一动就糊」。
-    // ★★ 第 1-4 项一律走 set_tex（§3.9.6）：Set() 没有 SRV/UAV 重载，传视图会隐式转
-    //    void* ⇒ 编译通过、无警告、运行时静默错误。
+    // ★★ 第 1-4 项一律经 set_frame_params_batch 内的 set_raw_checked<表项> 以 ID3D11Resource * 写入
+    //    （§3.9.6）：Set() 没有 SRV/UAV 重载，传视图会隐式转 void* ⇒ 编译通过、无警告、运行时静默错误。
     // ★ 第 14 项 ExposureTexture **明确不设**（桥从不提供曝光纹理，F-21）。
     if (g_params == nullptr)
         return StepResult::Stop;   // 防御：ensure_init 成功即非空，但不拿空指针去解引用（同陷阱 2 的纪律）
@@ -6792,85 +6793,39 @@ static StepResult dispatch_step_params(DispatchContext &c)
                      );
     }
 
-    // 2026-11-24（T2a 收口）：本函数所有参数袋写入共用一个出参（SDS §2.4：复用同一个
-    //   局部量，不要每个调用点各声明一个）。
-    //   ★ 为什么 T2a 就要加它、而不是等 T2c：`set_tex` 的第 4 参**没有默认值**了 —— 默认值会
-    //     制造一条静默未接线的路径（漏传时编译不报错、日志没有行、计数没有痕迹）。故本批把
-    //     dispatch 内 5 处 set_tex 实参一次补齐；T2c 的 12 处虚调会继续复用这一个 gr。
+    // 2026-12-20：将本帧 15–17 项参数写入合并为单次 noinline 批量 SEH 包装调用，
+    // 消除每帧十余次独立包装调用、gr 清零、粘滞位原子读与宏判断；编译期表项类型校验与
+    // 异常键名归因（failed_key）保留在 NgxParamGuard.h::set_frame_params_batch 内。
+    // 值口径与原条款一致：jitter 为像素单位直接透传；reset 由 map_reset 求得；几何尺寸取当前实例
+    // inst.rw/rh；Exposure_Scale 恒 1.0f，Pre_Exposure 透传 in.pre_exposure；FrameTimeDelta 仅
+    // g_dt_enabled 时写入；BiasCurrentColorMask 仅 g_use_reactive 且过 reactive_size_ok 时写入。
     NgxGuardResult gr {};
-
-    // 1-4：四个纹理（资源本体，**不是视图**）
-    // ★ 2026-11-28（NgxZeroCopy / D1）：Color 与 Output 改为 zc_color_tex / zc_output_tex ——
-    //   与 create_feature 是**同一对函数、同一份判据结论**。两处必须永远一起读：一处读
-    //   游戏纹理、另一处读池纹理是"NGX 不报错、画面错"的典型形态（D1 的裁决理由）。
-    set_tex<ngxguard::kParamColor>(g_params, zc_color_tex(inst, in), &gr);
-    NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Color, gr);
-    set_tex<ngxguard::kParamDepth>(g_params, inst.depth.Get(), &gr);
-    NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Depth, gr);
-    set_tex<ngxguard::kParamMotionVectors>(g_params, inst.motion.Get(), &gr);
-    NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_MotionVectors, gr);
-    set_tex<ngxguard::kParamOutput>(g_params, zc_output_tex(inst, in), &gr);
-    NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Output, gr);
-    // 5：jitter —— **像素单位，直接透传**（不乘 render_w、不加 0.5，D4）
-    // 2026-11-24（T2c）：dispatch 最后 12 处虚表写入改走 SEH 守卫，全部复用 T2a 在
-    //   本函数**参数段**声明的同一个 `NgxGuardResult gr {}`（SDS §2.4：不要每个调用点各声明一个）。
-    // ★ 重载逐个查证（SDS §2.2b 为权威）：`in` 是 `const ffx12::FrameInput &`（`dispatch` 的形参），
-    //   jitter_x/jitter_y/motion_scale_x/motion_scale_y/pre_exposure/frame_time_delta_ms 都是
-    //   float（Ffx12Backend.h:28/29/33/34）；`reset_val` 是 `const int`（本函数内、由 `map_reset`
-    //   求得）；inst.rw/rh 是 std::uint32_t（struct NgxInstance）；1.0f 是 float 字面量 ——
-    //   每个值类型都必须等于对应表项的 kind_value_t，由 set_typed 的 static_assert 在编译期钉住。
-    //   （迁前手写重载时选错重载编译不报错、只会静默换槽，见 SDS §2.2b 的裁决。）
-    ngxguard::set_typed<ngxguard::kParamJitterOffsetX>(g_params, in.jitter_x, &gr);
-    NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Jitter_Offset_X, gr);
-    ngxguard::set_typed<ngxguard::kParamJitterOffsetY>(g_params, in.jitter_y, &gr);
-    NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Jitter_Offset_Y, gr);
-    // 6：motion 缩放 —— 原样透传（符号已由 E3 确证，D5）
-    ngxguard::set_typed<ngxguard::kParamMvScaleX>(g_params, in.motion_scale_x, &gr);
-    NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_MV_Scale_X, gr);
-    ngxguard::set_typed<ngxguard::kParamMvScaleY>(g_params, in.motion_scale_y, &gr);
-    NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_MV_Scale_Y, gr);
-    // 7：Reset —— in.reset 或本实例首帧（F-32）。reset_val 是 const int，表项 kind 是 i32。
-    ngxguard::set_typed<ngxguard::kParamReset>(g_params, reset_val, &gr);
-    NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Reset, gr);
-    // 8：Width / Height —— **每帧也要设**（不只 CreateFeature），取当前实例的重建尺寸
-    ngxguard::set_typed<ngxguard::kParamWidth>(g_params, inst.rw, &gr);
-    NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Width, gr);
-    ngxguard::set_typed<ngxguard::kParamHeight>(g_params, inst.rh, &gr);
-    NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Height, gr);
-    // 9：Render.Subrect 维度 —— 无动态分辨率时等于全屏子矩形
-    ngxguard::set_typed<ngxguard::kParamSubrectWidth>(g_params, inst.rw, &gr);
-    NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, gr);
-    ngxguard::set_typed<ngxguard::kParamSubrectHeight>(g_params, inst.rh, &gr);
-    NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, gr);
-    // 10：Exposure_Scale **恒 1.0f**；与第 11 项是两个不同参数，都要设
-    ngxguard::set_typed<ngxguard::kParamExposureScale>(g_params, 1.0f, &gr);
-    NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Exposure_Scale, gr);
-    // 11：Pre_Exposure = in.pre_exposure（当前恒 1.0）。常规路径不设 Flags_AutoExposure（D8）；
-    //     PQ 线性链（pq_linear == true）在 build_create_flags 中开启 AutoExposure。
-    ngxguard::set_typed<ngxguard::kParamPreExposure>(g_params, in.pre_exposure, &gr);
-    NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, gr);
-    // 12：FrameTimeDeltaInMsec —— **仅当 NgxSetFrameTimeDelta=1**。桥侧已 clamp [1,100]，
-    //     此处**不重复 clamp**（B-4：过滤会掩盖上游 bug）。
-    //   ★ 本处外面是**无花括号**的单语句 if：日志必须与 Set 同属这一个条件，故加块壳 ——
-    //     否则日志会变成每帧无条件执行（AGENTS.md §五.6 防风暴纪律）。判据一字未动。
-    if (g_dt_enabled)
-    {
-        ngxguard::set_typed<ngxguard::kParamFrameTimeDeltaInMsec>(g_params, in.frame_time_delta_ms, &gr);
-        NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_FrameTimeDeltaInMsec, gr);
-    }
-    // 13：reactive mask —— **仅当 NgxUseReactiveMask=1**，且必须先过尺寸守卫（§3.9.2）。
-    //     守卫恒真（inst.reactive 就是按 inst.rw x inst.rh 建的），保留它是为了与 FFX 侧口径一致。
-    // A 阶段（2026-11-10）：尺寸比较搬进纯函数；g_use_reactive 这一位留在原地
-    // （它是配置开关，不是尺寸计算）。
-    // ★ 重构前原文：if (g_use_reactive && inst.rw >= in.render_w && inst.rh >= in.render_h)
-    //   短路顺序保持：先看配置开关，再算尺寸比较。
-    if (g_use_reactive && ngx_param_map::reactive_size_ok(inst.rw, inst.rh, in.render_w, in.render_h))
-    {
-        // 判据与上文注释都不动；只加一个块壳，让「调用 + 日志」两条语句同属这一个条件
-        //   —— 若不用块壳，后面的日志会变成**每帧无条件**执行（AGENTS.md §五.6 防风暴纪律）。
-        set_tex<ngxguard::kParamBiasCurrentColorMask>(g_params, inst.reactive.Get(), &gr);
-        NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, gr);
-    }
+    const char *failed_key = nullptr;
+    const bool use_reactive_param =
+        g_use_reactive && ngx_param_map::reactive_size_ok(inst.rw, inst.rh, in.render_w, in.render_h);
+    const ngxguard::FrameParamBatch batch {
+        static_cast<ID3D11Resource *>(zc_color_tex(inst, in)),
+        static_cast<ID3D11Resource *>(inst.depth.Get()),
+        static_cast<ID3D11Resource *>(inst.motion.Get()),
+        static_cast<ID3D11Resource *>(zc_output_tex(inst, in)),
+        in.jitter_x,
+        in.jitter_y,
+        in.motion_scale_x,
+        in.motion_scale_y,
+        reset_val,
+        inst.rw,
+        inst.rh,
+        inst.rw,
+        inst.rh,
+        1.0f,
+        in.pre_exposure,
+        g_dt_enabled,
+        in.frame_time_delta_ms,
+        use_reactive_param,
+        use_reactive_param ? static_cast<ID3D11Resource *>(inst.reactive.Get()) : nullptr,
+    };
+    ngxguard::set_frame_params_batch(g_params, &batch, &gr, &failed_key);
+    NGX_VT_GUARD_LOG(failed_key != nullptr ? failed_key : "dispatch_frame_batch", gr);
 
     // 2026-12-06：守卫置位后参数袋的所有 Get/Set 都会被短路成失败，残缺参数不该再进 eval。
     //   与 create_feature 的同帧闭合同口径；Stop 由驱动循环直接返回 false，不丢任何清理。
