@@ -506,8 +506,8 @@ ngx_provider_pick::Mode g_provider_mode = ngx_provider_pick::Mode::Auto;
 //   等于没有归因能力，反而让"异常码会进日志"的说法看着像真的。现已改成各调用点自己的局部量。
 
 // ---- 自写 CS（全局，形状与尺寸无关；只编一次，§3.5）----
-// 2026-12-07：5 条 CS ComPtr 与编译/选型/派发状态已迁入内部 TU NgxShaders.cpp，
-//   由 ngxshaders::ensure_shaders / on_device_lost / detach_on_process_exit 统一管理。
+// 2026-12-07：7 条 CS ComPtr 与编译/选型/派发状态已迁入内部 TU NgxShaders.cpp，
+//   由 ngxshaders::ensure_shaders / ensure_pq_shaders / on_device_lost / detach_on_process_exit 统一管理。
 
 // ---- 实例表 ----
 NgxInstance g_inst;   // v8（S-90）：全局唯一实例，不再是 unordered_map + LRU
@@ -746,7 +746,10 @@ namespace log_throttle_slot
     X(FeatureRetryGate,  8) \
     X(MotionSrvNull,     9) \
     X(MotionSrvCreate,   10) \
-    X(DepthNull,         11)
+    X(DepthNull,         11) \
+    X(ColorSrvCreate,    12) \
+    X(PqDecodeFail,      13) \
+    X(PqEncodeFail,      16)
 
 // ① 调用点可以传的**全部**槽位（模板参数的类型就是它）。
 #define LOG_SLOT_ENUM_ITEM(name, value) name = value,
@@ -2955,15 +2958,16 @@ static bool is_r10_color_format(DXGI_FORMAT fmt) noexcept
     return fmt == DXGI_FORMAT_R10G10B10A2_TYPELESS || fmt == DXGI_FORMAT_R10G10B10A2_UNORM;
 }
 
-// 2026-12-19：PQ 线性链激活判据 —— 必须同时满足开关打开、交换链为真实 HDR10（G2084）、
-// PQ 编解码 CS 均就绪、且输入/输出均为 R10G10B10A2，避免把 SDR 的 fmt 23 误按 PQ 解码。
-static bool want_pq_linear_chain(DXGI_FORMAT color_fmt, DXGI_FORMAT output_fmt) noexcept
+// 2026-12-19：PQ 线性链激活判据 —— 先做全部 4 项廉价判断（开关、HDR10/G2084、输入/输出均为
+// R10G10B10A2），全真后才懒编译 PQ 编解码 CS，确保建池前即可决定是否走 PQ 链（避免先建 0xA
+// 再重建 0x4B），且 SDR / NgxPqChain=0 路径零编译开销。
+static bool want_pq_linear_chain(ID3D11Device *dev, DXGI_FORMAT color_fmt, DXGI_FORMAT output_fmt)
 {
     return g_pq_chain.load(std::memory_order_relaxed) &&
            g_swapchain_hdr_state.load(std::memory_order_acquire) == 2u &&
-           ngxshaders::pq_available() &&
            is_r10_color_format(color_fmt) &&
-           is_r10_color_format(output_fmt);
+           is_r10_color_format(output_fmt) &&
+           ngxshaders::ensure_pq_shaders(dev, &log_ngx_error);
 }
 
 static unsigned flags_input_bits(bool pq_linear = false)
@@ -2992,8 +2996,9 @@ struct CreateFlagsEval
     const char  *hdr_src = "?";      // resolve_is_hdr 给出的决策来源
 };
 
-// 3.8.2：九 bit 只设四个。绝不设 DoSharpening（SR_DEPRECATED_SHARPENING 在 MSVC 下
-// 展开为 [[deprecated]]，引用即 C4996）；AutoExposure 也不设（桥从不提供曝光纹理）。
+// 3.8.2：九 bit 常规路径只设四个；绝不设 DoSharpening（SR_DEPRECATED_SHARPENING 在 MSVC 下
+// 展开为 [[deprecated]]，引用即 C4996）。2026-12-19：PQ 线性链（pq_linear == true）无曝光纹理，
+// 额外置 AutoExposure（1<<6）。
 // ★ 这是 **CreateFlags 的唯一构造点**：flags 与 bits 在同一个函数体内、对同一组输入求值一次。
 //   （flags_input_bits() 是它的「只算位图」精简版，只给每帧的重建判据用；
 //     两者必须对同一组输入给出同一个 bits —— 见 flags_input_bits 的注释。）
@@ -3054,7 +3059,8 @@ static CreateFlagsEval build_create_flags(DXGI_FORMAT color_fmt, bool log_decisi
     const bool depth_inv = ffx12::depth_inverted();
     const bool mv_jit = ffx12::motion_vectors_jittered();
     ev.bits = ngx_decide::flags_input_bits(ev.is_hdr, depth_inv, mv_jit);
-    // 1<<4 Reserved_0 / 1<<5 DoSharpening / 1<<6 AutoExposure / 1<<7 AlphaUpscaling / 1<<8 Reserved_8 一律不设
+    // 1<<4 Reserved_0 / 1<<5 DoSharpening / 1<<7 AlphaUpscaling / 1<<8 Reserved_8 一律不设；
+    // 1<<6 AutoExposure 仅在 PQ 线性链（pq_linear == true）时置位。
     // T-8：把决策来源打进日志（便于实机排查）。
     // ★★ M1 修复：**必须是 blog::Level::Error**。NgxLogLevel 默认 1 = error，而
     //   ngx_level_of(Info) = 2 ⇒ Info 档位在默认配置下**永不打印**，本行等于不存在，
@@ -4430,7 +4436,7 @@ static bool create_pool(ID3D11Device *dev, NgxInstance &inst,
     // 2026-12-19：PQ 线性链激活时，color/output 改为线性 FP16（SRV|UAV），额外建 output_pq 转码回写。
     const DXGI_FORMAT color_fmt  = inst.color_fmt;    // = in.color 的 desc.Format
     const DXGI_FORMAT output_fmt = inst.output_fmt;   // = in.output_target 的 desc.Format
-    const bool use_pq = want_pq_linear_chain(color_fmt, output_fmt);
+    const bool use_pq = want_pq_linear_chain(dev, color_fmt, output_fmt);
 
     const PoolDesc texs[5] = {
         { use_pq ? DXGI_FORMAT_R16G16B16A16_FLOAT : color_fmt,
@@ -4880,6 +4886,13 @@ static bool ensure_color_src_srv(ID3D11Texture2D *color, NgxInstance &inst)
         const HRESULT srv_hr = g_device->CreateShaderResourceView(color, &srv, inst.color_src_srv.GetAddressOf());
         if (FAILED(srv_hr))
         {
+            // 失败冷路径读取 desc，便于日志区分格式/BindFlags 不支持与设备/资源异常。
+            D3D11_TEXTURE2D_DESC cd {};
+            color->GetDesc(&cd);
+            log_ngx_error_throttled<log_throttle_slot::Slot::ColorSrvCreate>(
+                L"ngx_core color_srv_fail reason=srv hr=0x%08X fmt=%d bind=0x%X",
+                static_cast<unsigned>(srv_hr), static_cast<int>(cd.Format),
+                static_cast<unsigned>(cd.BindFlags));
             inst.color_src_srv.Reset();
             inst.color_src_last = nullptr;
             return false;
@@ -4889,21 +4902,65 @@ static bool ensure_color_src_srv(ID3D11Texture2D *color, NgxInstance &inst)
     return inst.color_src_srv != nullptr;
 }
 
-static void decode_pq_color_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *color, NgxInstance &inst)
+static bool decode_pq_color_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *color,
+                                const D3D11_TEXTURE2D_DESC &cdesc, NgxInstance &inst)
 {
     if (ctx == nullptr || color == nullptr || !inst.color_uav)
-        return;
+    {
+        log_ngx_error_throttled<log_throttle_slot::Slot::PqDecodeFail>(
+            L"ngx_core pq_decode_fail reason=ptr ctx=%d color=%d uav=%d",
+            ctx != nullptr ? 1 : 0, color != nullptr ? 1 : 0, inst.color_uav ? 1 : 0);
+        return false;
+    }
+    if (cdesc.Width < inst.rw || cdesc.Height < inst.rh)
+    {
+        log_ngx_error_throttled<log_throttle_slot::Slot::PqDecodeFail>(
+            L"ngx_core pq_decode_fail reason=size src=%ux%u need=%ux%u",
+            cdesc.Width, cdesc.Height, inst.rw, inst.rh);
+        return false;
+    }
     if (!ensure_color_src_srv(color, inst))
-        return;
-    ngxshaders::dispatch_pq_decode_cs(ctx, inst.color_src_srv.Get(), inst.color_uav.Get(), inst.rw, inst.rh);
+    {
+        log_ngx_error_throttled<log_throttle_slot::Slot::PqDecodeFail>(
+            L"ngx_core pq_decode_fail reason=srv");
+        return false;
+    }
+    if (!ngxshaders::dispatch_pq_decode_cs(ctx, inst.color_src_srv.Get(), inst.color_uav.Get(), inst.rw, inst.rh))
+    {
+        log_ngx_error_throttled<log_throttle_slot::Slot::PqDecodeFail>(
+            L"ngx_core pq_decode_fail reason=dispatch size=%ux%u", inst.rw, inst.rh);
+        return false;
+    }
+    return true;
 }
 
-static void encode_pq_output_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *output_target, NgxInstance &inst)
+static bool encode_pq_output_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *output_target,
+                                 const D3D11_TEXTURE2D_DESC &odesc, NgxInstance &inst)
 {
     if (ctx == nullptr || output_target == nullptr || !inst.output_srv || !inst.output_pq_uav || !inst.output_pq)
-        return;
-    ngxshaders::dispatch_pq_encode_cs(ctx, inst.output_srv.Get(), inst.output_pq_uav.Get(), inst.dw, inst.dh);
+    {
+        log_ngx_error_throttled<log_throttle_slot::Slot::PqEncodeFail>(
+            L"ngx_core pq_encode_fail reason=ptr ctx=%d out=%d srv=%d uav=%d tex=%d",
+            ctx != nullptr ? 1 : 0, output_target != nullptr ? 1 : 0,
+            inst.output_srv ? 1 : 0, inst.output_pq_uav ? 1 : 0, inst.output_pq ? 1 : 0);
+        return false;
+    }
+    if (odesc.Width != inst.dw || odesc.Height != inst.dh)
+    {
+        log_ngx_error_throttled<log_throttle_slot::Slot::PqEncodeFail>(
+            L"ngx_core pq_encode_fail reason=size dst=%ux%u expected=%ux%u",
+            odesc.Width, odesc.Height, inst.dw, inst.dh);
+        return false;
+    }
+    // CS 派发失败时严禁继续 CopyResource（否则会把陈旧或未初始化的 output_pq 覆盖到游戏输出）。
+    if (!ngxshaders::dispatch_pq_encode_cs(ctx, inst.output_srv.Get(), inst.output_pq_uav.Get(), inst.dw, inst.dh))
+    {
+        log_ngx_error_throttled<log_throttle_slot::Slot::PqEncodeFail>(
+            L"ngx_core pq_encode_fail reason=dispatch size=%ux%u", inst.dw, inst.dh);
+        return false;
+    }
     ctx->CopyResource(output_target, inst.output_pq.Get());
+    return true;
 }
 
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
@@ -5195,7 +5252,7 @@ void set_hdr_mode(int mode, const wchar_t *raw, bool invalid)
 
 void set_swapchain_hdr(bool hdr)
 {
-    // m4：跨线程写（hooked_set_color_space1 在游戏线程）⇒ 统一 relaxed store。
+    // m4：跨线程写（hooked_set_color_space1 在游戏线程）⇒ 使用 release store 与读侧 acquire 配对。
     // ★★ MINOR-1（T-8 收尾）：**一次 store 写入完整三态**（1 = 已知且 SDR，2 = 已知且 HDR）。
     //   旧写法是「先 store 值、再 store known=true」并声称先值后 known 就安全 ——
     //   **该论断是错的**：两个独立的 relaxed store 之间**不构成任何顺序约束**，
@@ -5635,8 +5692,9 @@ static StepResult dispatch_step_pool(DispatchContext &c)
     //   ③ 位图不等 —— 值没变 ⇒ 一次整数比较就短路，零开销、不重建。
     //   ★ 用 flags_input_bits()（纯计算、不打日志）而不是 build_create_flags()：
     //     后者会打一条 Error 级日志，放在这里就是每帧一条（日志洪水 + 每帧格式化开销）。
-    const bool want_pq = want_pq_linear_chain(cdesc.Format, odesc.Format);
-    const bool pq_changed = (want_pq != inst.pq_linear_active);
+    const bool want_pq = want_pq_linear_chain(g_device.Get(), cdesc.Format, odesc.Format);
+    // S-81 门控：feature 创建已失败锁存时不再因 PQ 切换反复重建资源池。
+    const bool pq_changed = !inst.feature_create_failed && (want_pq != inst.pq_linear_active);
     const bool flags_changed = !inst.feature_create_failed &&
                                inst.feature_flags_valid &&
                                (flags_input_bits(want_pq) != inst.feature_flags_bits);
@@ -5972,6 +6030,7 @@ static StepResult dispatch_step_inputs(DispatchContext &c)
     //   发布构建里下面两段与 ngx_in 的 copy_us 字段整段不参与编译，热路径零新增操作。
     // 2026-11-28（NgxZeroCopy）：跳过条件读的是第 5b 步的**唯一决策**（判据单源 R-7），
     //   此处不做任何再判。zc 生效时这条 13.3 µs（实测中位）的整纹理拷贝整条消失。
+    bool pq_decode_ok = true;
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     // ★ CPU 侧计时：跳过时与非采样帧均保持默认 -1（非采样帧不打印，所有输出行上
     //   **-1 仍严格代表本帧未拷贝**，与输出侧同口径）—— 绝不让"未拷贝"以 0.0 混入样本。
@@ -5981,7 +6040,7 @@ static StepResult dispatch_step_inputs(DispatchContext &c)
         const std::uint64_t in_copy_t0 = measure_in_copy ? qpc_us() : 0;
         ngxdiag::copy_gpu_begin_input(ctx);   // GPU 侧：起始时间戳（异步结果，不阻塞）
         if (inst.pq_linear_active)
-            decode_pq_color_d11(ctx, in.color, inst);
+            pq_decode_ok = decode_pq_color_d11(ctx, in.color, c.cdesc, inst);
         else
             ctx->CopyResource(inst.color.Get(), in.color);
         ngxdiag::copy_gpu_end_input(ctx);     // GPU 侧：结束时间戳 + 结束 disjoint 区间
@@ -5999,11 +6058,13 @@ static StepResult dispatch_step_inputs(DispatchContext &c)
     if (!inst.zc_in_ok)
     {
         if (inst.pq_linear_active)
-            decode_pq_color_d11(ctx, in.color, inst);
+            pq_decode_ok = decode_pq_color_d11(ctx, in.color, c.cdesc, inst);
         else
             ctx->CopyResource(inst.color.Get(), in.color);
     }
 #endif
+    if (!pq_decode_ok)
+        return StepResult::Stop;
 
     // ---- 第 8 步：深度提取 + motion 解码（§3.6.1 / §3.6.2 / §3.6.3）----
     if (!ensure_depth_src_srv(in, inst))
@@ -6151,7 +6212,8 @@ static StepResult dispatch_step_params(DispatchContext &c)
     // 10：Exposure_Scale **恒 1.0f**；与第 11 项是两个不同参数，都要设
     ngxguard::set_typed<ngxguard::kParamExposureScale>(g_params, 1.0f, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Exposure_Scale, gr);
-    // 11：Pre_Exposure = in.pre_exposure（当前恒 1.0）。**不设 Flags_AutoExposure**（D8）
+    // 11：Pre_Exposure = in.pre_exposure（当前恒 1.0）。常规路径不设 Flags_AutoExposure（D8）；
+    //     PQ 线性链（pq_linear == true）在 build_create_flags 中开启 AutoExposure。
     ngxguard::set_typed<ngxguard::kParamPreExposure>(g_params, in.pre_exposure, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, gr);
     // 12：FrameTimeDeltaInMsec —— **仅当 NgxSetFrameTimeDelta=1**。桥侧已 clamp [1,100]，
@@ -6354,6 +6416,7 @@ static StepResult dispatch_step_eval(DispatchContext &c)
     const bool gate_out_log = log_gate_win8_jitter(frame_count);
     // -1 = 本帧未拷贝；非采样帧或低日志档位下亦保持默认 -1（不打印，输出行上 -1 仍严格代表未拷贝）。
     std::int64_t copy_us = -1;
+    bool pq_encode_ok = true;
     if (!inst.zc_out_ok)
     {
         const bool measure_out_copy = gate_out_log && ngx_log_enabled(blog::Level::Debug);
@@ -6362,7 +6425,7 @@ static StepResult dispatch_step_eval(DispatchContext &c)
         ngxdiag::copy_gpu_begin_output(ctx);   // GPU 侧：起始时间戳（异步结果，不阻塞）
 #endif
         if (inst.pq_linear_active)
-            encode_pq_output_d11(ctx, in.output_target, inst);
+            pq_encode_ok = encode_pq_output_d11(ctx, in.output_target, odesc, inst);
         else
             ctx->CopyResource(in.output_target, inst.output.Get());
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
@@ -6377,6 +6440,8 @@ static StepResult dispatch_step_eval(DispatchContext &c)
         ngxdiag::copy_gpu_skip_output();
     }
 #endif
+    if (!pq_encode_ok)
+        return StepResult::Stop;
 
     // ngx_out 行（§3.10.1 输出侧；逐帧 = **debug**；失败才用 error）
     // 采样周期同 ngx_in（kNgxJitterSamplePeriod），不复用 1024 闸门。
@@ -6528,29 +6593,36 @@ bool should_release_all()
 // ============================================================================
 // 由 DllMain(DLL_PROCESS_DETACH, reserved != nullptr) 调用，执行时机严格早于 MSVC CRT
 // 运行文件级静态对象析构函数（~NgxInstance / ~ComPtr）。无锁、零 I/O、零 COM 调用：
-// 仅将本 TU 13 个文件级 ComPtr、NgxShaders TU 5 个 CS ComPtr（合 18 个）置空剥离
+// 仅将本 TU 18 个文件级 ComPtr、NgxShaders TU 7 个 CS ComPtr（合 25 个）置空剥离
 // （另含诊断 TU 13 个），由 OS 随进程退出统一回收，避免在 Loader Lock 下调用已卸载或被强停
 // 线程持锁的 D3D11/驱动 Release() 引发退出挂死或崩溃。
 // 不碰 g_release_all；reserved == nullptr（动态 FreeLibrary）不调用本函数，静态析构照常释放。
 void detach_on_process_exit() noexcept
 {
-    // 1) g_inst 内 12 个 ComPtr（5 纹理 + 3 UAV + 2 SRV + 2 CB）
+    // 1) g_inst 内 17 个 ComPtr（6 纹理 + 5 UAV + 4 SRV + 2 CB）
     (void)g_inst.color.Detach();
     (void)g_inst.depth.Detach();
     (void)g_inst.motion.Detach();
     (void)g_inst.reactive.Detach();
     (void)g_inst.output.Detach();
+    (void)g_inst.color_uav.Detach();
     (void)g_inst.depth_uav.Detach();
     (void)g_inst.motion_uav.Detach();
     (void)g_inst.reactive_uav.Detach();
+    (void)g_inst.output_srv.Detach();
+    (void)g_inst.output_pq.Detach();
+    (void)g_inst.output_pq_uav.Detach();
     (void)g_inst.depth_src_srv.Detach();
     (void)g_inst.motion_src_srv.Detach();
+    (void)g_inst.color_src_srv.Detach();
     (void)g_inst.cb.Detach();
     (void)g_inst.motion_cb.Detach();
-    g_inst.feature   = nullptr;
-    g_inst.key_valid = false;
+    g_inst.color_src_last   = nullptr;
+    g_inst.pq_linear_active = false;
+    g_inst.feature          = nullptr;
+    g_inst.key_valid        = false;
 
-    // 2) NgxShaders TU 的 5 个全局 ComputeShader ComPtr
+    // 2) NgxShaders TU 的 7 个全局 ComputeShader ComPtr
     ngxshaders::detach_on_process_exit();
 
     // 3) 诊断构型 GPU 计时 TU 的 13 个静态 ComPtr

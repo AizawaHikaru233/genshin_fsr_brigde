@@ -13,6 +13,7 @@ namespace ngxshaders
 using LogErrorFn = void (*)(const wchar_t *, ...);
 
 bool ensure_shaders(ID3D11Device *dev, bool use_reactive, LogErrorFn log_err);
+bool ensure_pq_shaders(ID3D11Device *dev, LogErrorFn log_err);
 bool merged_available() noexcept;
 bool pq_available() noexcept;
 void on_device_lost() noexcept;
@@ -45,11 +46,12 @@ void dispatch_merged_cs(ID3D11DeviceContext *ctx,
                         std::uint32_t rw, std::uint32_t rh);
 
 // 2026-12-19：ST.2084 PQ ↔ 线性 HDR FP16（scRGB 80 nit = 1.0）编解码 CS（NgxPqChain=1 时使用）。
-void dispatch_pq_decode_cs(ID3D11DeviceContext *ctx,
+// 失败（空指针/无 CS/零尺寸）返回 false，供调用方限频记日志并中止本帧回落原生。
+bool dispatch_pq_decode_cs(ID3D11DeviceContext *ctx,
                            ID3D11ShaderResourceView *color_src_srv,
                            ID3D11UnorderedAccessView *color_uav,
                            std::uint32_t rw, std::uint32_t rh);
-void dispatch_pq_encode_cs(ID3D11DeviceContext *ctx,
+bool dispatch_pq_encode_cs(ID3D11DeviceContext *ctx,
                            ID3D11ShaderResourceView *output_srv,
                            ID3D11UnorderedAccessView *output_pq_uav,
                            std::uint32_t dw, std::uint32_t dh);

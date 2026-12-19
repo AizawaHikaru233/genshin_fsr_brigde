@@ -93,15 +93,16 @@ using namespace ngx_param_map;
 // oracle —— 从**重构前源码**逐字另抄的一份实现
 // ===========================================================================
 
-// 来源：NgxBackend.cpp:1415-1421（build_create_flags 的决策部分）。
+// 来源：NgxBackend.cpp:1415-1421（build_create_flags 的决策部分）；2026-12-19 新增 auto_exposure（bit6）。
 // 注意 :1417 那行 MVLowRes 前面**没有 if**（缩进只是排版）⇒ 无条件执行。
-std::uint32_t oracle_create_flags(bool is_hdr, bool depth_inverted, bool mv_jittered)
+std::uint32_t oracle_create_flags(bool is_hdr, bool depth_inverted, bool mv_jittered, bool auto_exposure)
 {
     std::uint32_t flags = 0;
     if (is_hdr)             flags |= (1u << 0);   // IsHDR
                             flags |= (1u << 1);   // MVLowRes，恒设
     if (mv_jittered)        flags |= (1u << 2);   // MVJittered
     if (depth_inverted)     flags |= (1u << 3);   // DepthInverted
+    if (auto_exposure)      flags |= (1u << 6);   // AutoExposure（PQ 线性链启用）
     return flags;
 }
 
@@ -191,32 +192,37 @@ float halton(int i, int b)
 }
 
 // ===========================================================================
-// [1] map_create_flags —— 全部 8 种组合 + 4 个位逐个钉
+// [1] map_create_flags —— 全部 16 种组合（2^4）+ 5 个位逐个钉
 // ===========================================================================
 void test_create_flags()
 {
-    std::printf("[1] map_create_flags: 2^3 combinations vs oracle + MVLowRes constant\n");
+    std::printf("[1] map_create_flags: 2^4 combinations vs oracle + MVLowRes constant\n");
 
-    for (int mask = 0; mask < 8; ++mask)
+    for (int mask = 0; mask < 16; ++mask)
     {
         CreateFlagsInput in {};
         in.is_hdr         = (mask & 1) != 0;
         in.depth_inverted = (mask & 2) != 0;
         in.mv_jittered    = (mask & 4) != 0;
+        in.auto_exposure  = (mask & 8) != 0;
 
         const CreateFlagsOutput out = map_create_flags(in);
-        const std::uint32_t want = oracle_create_flags(in.is_hdr, in.depth_inverted, in.mv_jittered);
+        const std::uint32_t want = oracle_create_flags(in.is_hdr, in.depth_inverted,
+                                                       in.mv_jittered, in.auto_exposure);
         CHECK(out.flags == want);
 
-        // 4 个位逐位对账（不是只看整体值 —— 整体错位时逐位能指出是哪一位）。
+        // 5 个位逐位对账（不是只看整体值 —— 整体错位时逐位能指出是哪一位）。
         CHECK(((out.flags & kFlagIsHdr) != 0) == in.is_hdr);
         CHECK(((out.flags & kFlagDepthInverted) != 0) == in.depth_inverted);
         CHECK(((out.flags & kFlagMvJittered) != 0) == in.mv_jittered);
-        // ★ 恒设位：与其余三个输入**无关**，8 种组合都必须为 1。
+        CHECK(((out.flags & kFlagAutoExposure) != 0) == in.auto_exposure);
+        // ★ 恒设位：与其余四个输入**无关**，16 种组合都必须为 1。
         CHECK((out.flags & kFlagMvLowRes) != 0);
 
-        // 不得出现任何未声明的位（1<<4 / 1<<5 DoSharpening / 1<<6 / 1<<7 / 1<<8 一律不设）。
-        CHECK((out.flags & ~(kFlagIsHdr | kFlagMvLowRes | kFlagMvJittered | kFlagDepthInverted)) == 0);
+        // 不得出现任何未声明的位（1<<4 / 1<<5 DoSharpening / 1<<7 / 1<<8 一律不设；
+        // 1<<6 AutoExposure 已由 in.auto_exposure 控制）。
+        CHECK((out.flags & ~(kFlagIsHdr | kFlagMvLowRes | kFlagMvJittered |
+                             kFlagDepthInverted | kFlagAutoExposure)) == 0);
     }
 
     // 常量本身的值（NGX 头 nvsdk_ngx_defs.h:291-294 的口径）。

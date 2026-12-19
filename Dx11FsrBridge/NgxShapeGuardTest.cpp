@@ -4227,10 +4227,10 @@ bool check_t19(const Sources &src, Ctx &c)
         }
     }
 
-    // ---- d 腿：19 处 Stop 的分布（必须用行前缀，整行相等只能数到 16）----
+    // ---- d 腿：21 处 Stop 的分布（必须用行前缀，整行相等只能数到 18；2026-12-19 PQ 编解码失败新增 2 处）----
     {
         const std::regex re_stop("^\\s*return StepResult::Stop;");
-        const int kExpectPer[12] = {1, 4, 1, 1, 1, 1, 0, 2, 1, 2, 2, 3};
+        const int kExpectPer[12] = {1, 4, 1, 1, 1, 1, 0, 2, 1, 3, 2, 4};
         size_t total = 0;
         for (int i = 0; i < 12; ++i)
         {
@@ -4251,10 +4251,10 @@ bool check_t19(const Sources &src, Ctx &c)
                 ok = false;
             }
         }
-        if (total != 19)
+        if (total != 21)
         {
             c.bad("T-19", "12 个步骤函数内 return StepResult::Stop; 合计 " + std::to_string(total) +
-                              " 处 / 期望 19");
+                              " 处 / 期望 21");
             ok = false;
         }
         if (drv_ok)

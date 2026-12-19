@@ -2823,10 +2823,10 @@ bool run_decision_selftest(const std::string &dir)
         const bool only_one = run_ledger_mutation(
             dir,
             "    if (!inst.zc_in_ok)\n    {\n        if (inst.pq_linear_active)\n"
-            "            decode_pq_color_d11(ctx, in.color, inst);\n        else\n"
+            "            pq_decode_ok = decode_pq_color_d11(ctx, in.color, c.cdesc, inst);\n        else\n"
             "            ctx->CopyResource(inst.color.Get(), in.color);\n    }",
             "    if (inst.zc_in_ok)\n    {\n        if (inst.pq_linear_active)\n"
-            "            decode_pq_color_d11(ctx, in.color, inst);\n        else\n"
+            "            pq_decode_ok = decode_pq_color_d11(ctx, in.color, c.cdesc, inst);\n        else\n"
             "            ctx->CopyResource(inst.color.Get(), in.color);\n    }", fails, err);
         if (!err.empty())
             std::printf("  [A-6-M7] 变异载入失败：%s\n", err.c_str());
@@ -2905,7 +2905,7 @@ bool run_decision_selftest(const std::string &dir)
     }
 
     // A-6-M11（2026-12-05）：把输出方向回写的 CopyResource **整行挪出守卫块** —— 行数不变，
-    //   只把行首缩进从 8 空格改成 4 空格（即落到 `if` 的同级）。守卫不再守着它，
+    //   只把行首缩进从 12 空格改成 4 空格（即落到 `if` 的同级）。守卫不再守着它，
     //   于是零拷贝生效时这条 51.4 µs 的回写照旧执行、用上一帧的旧图覆盖 NGX 刚写好的结果。
     //   账本那条语句的子串以空白开头 ⇒ 强制行首锚定 ⇒ 缩进一变即视同该文本不存在 ⇒ 红。
     {
@@ -2972,6 +2972,77 @@ bool run_decision_selftest(const std::string &dir)
         {
             ++failures;
             std::printf("  FAIL [A-6-M13] 只红这一条：实测 %zu 条\n", fails.size());
+        }
+    }
+
+    // A-6-M14（2026-12-19）：PQ 编码失败门控被恒假化（跳过 Stop，失败帧被当作正常返回 true）。
+    {
+        std::vector<std::string> fails;
+        std::string err;
+        const bool only_one = run_ledger_mutation(
+            dir,
+            "    if (!pq_encode_ok)\n        return StepResult::Stop;",
+            "    if (false)\n        return StepResult::Stop;", fails, err);
+        if (!err.empty())
+            std::printf("  [A-6-M14] 变异载入失败：%s\n", err.c_str());
+        std::printf("  [A-6-M14] 账本失败=%zu（期望恰好 1 条）\n", fails.size());
+        expect_red(fails, "cand=A-6", "expected=1 actual=0",
+                   "pq_encode_ok",
+                   "A-6-M14 PQ 编码失败 Stop 守卫恒假化");
+        if (!only_one && !fails.empty())
+        {
+            ++failures;
+            std::printf("  FAIL [A-6-M14] 只红这一条：实测 %zu 条\n", fails.size());
+        }
+    }
+
+    // A-6-M15（2026-12-19）：pq_changed 去掉 S-81 锁存门控（!inst.feature_create_failed）。
+    {
+        std::vector<std::string> fails;
+        std::string err;
+        const bool only_one = run_ledger_mutation(
+            dir,
+            "    const bool pq_changed = !inst.feature_create_failed && (want_pq != inst.pq_linear_active);",
+            "    const bool pq_changed = (want_pq != inst.pq_linear_active);", fails, err);
+        if (!err.empty())
+            std::printf("  [A-6-M15] 变异载入失败：%s\n", err.c_str());
+        std::printf("  [A-6-M15] 账本失败=%zu（期望恰好 1 条）\n", fails.size());
+        expect_red(fails, "cand=A-6", "expected=1 actual=0",
+                   "pq_changed",
+                   "A-6-M15 pq_changed 绕过 S-81 feature_create_failed 门控");
+        if (!only_one && !fails.empty())
+        {
+            ++failures;
+            std::printf("  FAIL [A-6-M15] 只红这一条：实测 %zu 条\n", fails.size());
+        }
+    }
+
+    // A-6-M16（2026-12-19）：PQ 链生效时输出方向零拷贝旁路被改成 true（会直喂 R10G10B10A2）。
+    {
+        std::vector<std::string> fails;
+        std::string err;
+        const bool only_one = run_ledger_mutation(
+            dir,
+            "    if (inst.pq_linear_active)\n    {\n"
+            "        inst.zc_in_ok      = false;\n"
+            "        inst.zc_out_ok     = false;\n"
+            "        inst.zc_reason_in  = L\"pq_chain\";\n"
+            "        inst.zc_reason_out = L\"pq_chain\";\n    }",
+            "    if (inst.pq_linear_active)\n    {\n"
+            "        inst.zc_in_ok      = false;\n"
+            "        inst.zc_out_ok     = true;\n"
+            "        inst.zc_reason_in  = L\"pq_chain\";\n"
+            "        inst.zc_reason_out = L\"pq_chain\";\n    }", fails, err);
+        if (!err.empty())
+            std::printf("  [A-6-M16] 变异载入失败：%s\n", err.c_str());
+        std::printf("  [A-6-M16] 账本失败=%zu（期望恰好 1 条）\n", fails.size());
+        expect_red(fails, "cand=A-6", "expected=1 actual=0",
+                   "pq_chain",
+                   "A-6-M16 PQ 链输出零拷贝旁路失效");
+        if (!only_one && !fails.empty())
+        {
+            ++failures;
+            std::printf("  FAIL [A-6-M16] 只红这一条：实测 %zu 条\n", fails.size());
         }
     }
 
@@ -3332,6 +3403,16 @@ const std::vector<SideEffectEntry> kSideEffects = {
      "    return g_cross_key_reuse.load(std::memory_order_relaxed);\n"
      "}",
      1, "E-2"},
+    {"A-6", "dispatch_step_pool（pq_changed 含 S-81 feature_create_failed 门控 + 懒编译 dev 参数）",
+     "    const bool want_pq = want_pq_linear_chain(g_device.Get(), cdesc.Format, odesc.Format);\n"
+     "    \n"
+     "    const bool pq_changed = !inst.feature_create_failed && (want_pq != inst.pq_linear_active);", 1, "E-2"},
+    {"A-6", "dispatch_step_zerocopy/pool（PQ 线性链旁路零拷贝双方向）",
+     "    if (inst.pq_linear_active)\n    {\n"
+     "        inst.zc_in_ok      = false;\n"
+     "        inst.zc_out_ok     = false;\n"
+     "        inst.zc_reason_in  = L\"pq_chain\";\n"
+     "        inst.zc_reason_out = L\"pq_chain\";\n    }", 1, "E-2"},
     // ★ 2026-12-05（§26）：重试闸门守卫原先不在任何条目里 —— 改成 `if (true)` 全套仍绿（实测）。
     //   块首语句 `CreateFeatureInputKey now_key;` 在 8 行注释之后（剥注释后是 8 个空格的空白行），与守卫**不连续**，
     //   故本条只能钉到 `{`；该语句本身已由本数组的 dispatch 条目单独钉住（实字符开头、不钉行首缩进）。
@@ -3366,10 +3447,12 @@ const std::vector<SideEffectEntry> kSideEffects = {
     //   本条钉「守卫行 + 被守卫语句」两行整块（守卫无花括号，被守卫语句紧跟其下一行）：
     //   改守卫、删守卫、把语句移出守卫，任一改动都让整块消失 ⇒ 红。
     //   已知代价：count=1 是「恰好等于」，将来别处出现同样两行会误红 —— 与账本既有风格一致。
-    {"A-6", "dispatch_step_inputs @ ca9f103:6386-6387（颜色方向零拷贝守卫 + PQ 解码或 CopyResource 分支；整块钉住）",
+    {"A-6", "dispatch_step_inputs（颜色方向零拷贝守卫 + PQ 解码或 CopyResource 分支；整块钉住）",
      "    if (!inst.zc_in_ok)\n    {\n        if (inst.pq_linear_active)\n"
-     "            decode_pq_color_d11(ctx, in.color, inst);\n        else\n"
+     "            pq_decode_ok = decode_pq_color_d11(ctx, in.color, c.cdesc, inst);\n        else\n"
      "            ctx->CopyResource(inst.color.Get(), in.color);\n    }", 1, "E-2"},
+    {"A-6", "dispatch_step_inputs（PQ 解码失败返回 StepResult::Stop）",
+     "    if (!pq_decode_ok)\n        return StepResult::Stop;", 1, "E-2"},
     // 同上（原 §40 第二处）：输出方向的 OM 解绑。`save_and_unbind` 全文件唯一调用点。
     {"A-6", "dispatch_step_eval @ ca9f103:6575-6576（输出方向零拷贝守卫 + 被守卫的 save_and_unbind；整块两行）",
      "    if (inst.zc_out_ok)\n        om_guard.save_and_unbind(ctx);", 1, "E-2"},
@@ -3400,12 +3483,17 @@ const std::vector<SideEffectEntry> kSideEffects = {
     //   守卫的取反 / 恒真化、语句的实参互换、语句移出守卫块，现分别由 A-6-M9 / M10 / M11 抓住。
     {"A-6", "dispatch_step_eval @ ca9f103:6709-6710（输出方向回写守卫 + {；取反 / 恒真化即消失）",
      "    if (!inst.zc_out_ok)\n    {", 1, "E-2"},
-    // ★ 这条**故意**以空白开头（8 空格），与上面 ① 类条目的风格相反 —— 它要证明的是「语句归属这个
+    {"A-6", "dispatch_step_eval（输出方向 PQ 编码调用；接收 bool 返回值）",
+     "        if (inst.pq_linear_active)\n"
+     "            pq_encode_ok = encode_pq_output_d11(ctx, in.output_target, odesc, inst);", 1, "E-2"},
+    // ★ 这条**故意**以空白开头（12 空格），与上面 ① 类条目的风格相反 —— 它要证明的是「语句归属这个
     //   守卫块」，而账本只做字面匹配、拿不到结构信息 ⇒ 行首缩进是唯一能表达归属的文本特征。
     //   以空白开头的子串会被**强制行首锚定**（见 stmt_blank_kind / count_stmt），缩进一变就视同这段
     //   文本不存在 ⇒ 把语句挪到守卫块外（按自然缩进 4 空格）会红。
     {"A-6", "dispatch_step_eval @ ca9f103:6715（输出方向回写 CopyResource；全文件唯一；钉 12 空格缩进）",
      "            ctx->CopyResource(in.output_target, inst.output.Get());", 1, "E-2"},
+    {"A-6", "dispatch_step_eval（PQ 编码失败返回 StepResult::Stop，位于 copy_gpu_skip_output 的 #endif 之后）",
+     "    if (!pq_encode_ok)\n        return StepResult::Stop;", 1, "E-2"},
 };
 
 // criteria 白名单。合法值 = 计划 §C-4「等价判据三段式」里**本账本能证明的段**，共 2 个：

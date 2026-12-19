@@ -26,7 +26,8 @@ void set_feature_dirs(const std::vector<std::wstring> &d);  // NgxFeatureDirs；
 //   删除理由（实测证据）：auto 依赖的三级探测（swapchain color space / Windows 显示配置 API /
 //   swapchain buffer 格式）在 OptiScaler 存在的机器上读数不可靠，NgxHdr=auto 会出现
 //   「同一场景有时 IsHDR=1 有时 =0」的抖动；两态化把选择权完全交回用户，默认 0 与发布 ini 一致。
-//   set_swapchain_hdr / set_swapchain_format 的写入点保留（只写不读，属契约 §1.2/§1.3，不得删）。
+//   2026-12-19：set_swapchain_hdr 写入的 g_swapchain_hdr_state 现由 want_pq_linear_chain 读取
+//   以门控 HDR10（G2084）PQ 线性链；set_swapchain_format 写入点保留（契约 §1.2/§1.3，不得删）。
 void set_hdr_mode(int mode, const wchar_t *raw = nullptr, bool invalid = false);  // NgxHdr = 1 / 0；auto 等非法值回退 0
 void set_swapchain_hdr(bool hdr);            // 由 Dx11FsrBridge 的 SetColorSpace1 hook 调用
 // T-8 M4-b：swapchain 后缓冲格式（DXGI_SWAP_CHAIN_DESC::BufferDesc.Format）。
