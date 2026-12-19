@@ -15,6 +15,7 @@
 #include "Il2CppCallSiteHook.h"
 #include "TransparentJitterHook.h"
 #include "Ffx12Backend.h"
+#include "D3D12SwapChainProxy.h"
 #include "GpuBackendPick.h" // Ffx12Backend=auto 的型号判据（纯 header，零依赖）
 #include "NgxBackend.h"   // ngx::set_*（D13 十键 + NgxCrossKeyReuse + NgxZeroCopy + NgxRefuseUnsupported
                           // = 十三个键）。都有消费者；本头不含 NGX SDK 头，故 OFF 构型包含它也安全（REQ-08），
@@ -239,6 +240,9 @@ struct Config
     // Experimental process-start renderer replacement.  It is deliberately
     // opt-in: enables a D3D11On12 device plus a DX12 flip-model swapchain.
     bool dx11_on12_swapchain = false;
+    // 2026-12-20（Phase 1 DX11 帧生成前置）：用共享 BackBuffer 的 D3D12 Flip SwapChain 代理输出，
+    // 默认 0；成功时游戏 D3D11 渲染零转译，失败自动 fail-open 回退原生交换链。
+    bool ffx12_d3d12_swapchain = false;
     // Experimental native-LDR test: rewrite only full-resolution RTV|SRV targets.
     bool native_ldr_final_target_unorm = false;
     // Compresses the spoofed HDR backbuffer to the SDR display range immediately
@@ -4876,6 +4880,10 @@ void load_config()
     // ★ 无条件读取（发布版生效），默认值 1 与 Dx11FsrBridge.package.ini 一致。
     ffx12::set_compute_queue(
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12ComputeQueue", 1, config_path.c_str()) != 0);
+    // 2026-12-20（Phase 1 DX11 帧生成前置）：1 = 用共享 BackBuffer 的 D3D12 Flip SwapChain 代理输出，
+    // 0（默认）= 原生 D3D11 SwapChain。按 §二.7 与 package.ini / Deploy-Bridge.ps1 同步。
+    g_config.ffx12_d3d12_swapchain =
+        GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12D3D12SwapChain", 0, config_path.c_str()) != 0;
     // 输入颜色零拷贝（2026-11-28，L2 #24② Stage 1）：1 = 游戏颜色纹理直接跨 API 共享、
     // 跳过输入 CopyResource；0（默认）= 完全走既有拷贝路径（与改动前逐字节一致）。
     // 默认值必须与发布 ini（Dx11FsrBridge.package.ini 的 Ffx12ZeroCopy=0）一致。
@@ -18531,6 +18539,53 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
 
     // 2026-11-21（自递归修复）：判空写法同 hooked_present / hooked_factory_create_swap_chain。
     factory2_create_swap_chain_for_hwnd_fn const original_create_swap_chain_for_hwnd = g_original_factory2_create_swap_chain_for_hwnd;
+
+    // 2026-12-20（Phase 1：共享 BackBuffer D3D12 Flip SwapChain 代理，默认关）：
+    // 仅对 D3D11 游戏设备生效；若代理创建失败，fail-open 回退原生 CreateSwapChainForHwnd。
+    if (g_config.ffx12_d3d12_swapchain && original_create_swap_chain_for_hwnd != nullptr &&
+        device != nullptr && hwnd != nullptr && effective_desc != nullptr && swapchain != nullptr)
+    {
+        ID3D11Device *d11_dev = nullptr;
+        if (SUCCEEDED(device->QueryInterface(__uuidof(ID3D11Device),
+                                              reinterpret_cast<void **>(&d11_dev))) &&
+            d11_dev != nullptr)
+        {
+            d3d12_proxy::CreateCallbacks cb {};
+            cb.log = [](const std::string &line) { LOG_INFO(blog::cat::core, line); };
+            cb.on_hdr = [](bool hdr10) {
+                ffx12::set_swapchain_hdr(hdr10);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+                ngx::set_swapchain_hdr(hdr10);
+#endif
+            };
+            cb.on_size = [](std::uint32_t w, std::uint32_t h) {
+                set_output_size(w, h, "D3D12ProxySwapChain");
+            };
+            d3d12_proxy::CreateResult res {};
+            const HRESULT proxy_hr = d3d12_proxy::create_swap_chain_for_hwnd(
+                factory, original_create_swap_chain_for_hwnd, d11_dev, hwnd,
+                effective_desc, fullscreen_desc, restrict_to_output, cb, res);
+            d11_dev->Release();
+            if (SUCCEEDED(proxy_hr) && res.proxy_swapchain != nullptr)
+            {
+                if (res.d12_device != nullptr)
+                {
+                    ffx12::set_external_d3d12_device(res.d12_device);
+                    res.d12_device->Release();
+                }
+                *swapchain = res.proxy_swapchain;
+                set_output_size(effective_desc->Width, effective_desc->Height,
+                                "CreateSwapChainForHwnd(D3D12Proxy)");
+                LOG_INFO(blog::cat::core, "hooked CreateSwapChainForHwnd d3d12_proxy=1 size=" +
+                    std::to_string(effective_desc->Width) + "x" +
+                    std::to_string(effective_desc->Height));
+                return S_OK;
+            }
+            LOG_WARN(blog::cat::core, "d3d12_swapchain_proxy failed hr=" +
+                hex64(static_cast<std::uint32_t>(proxy_hr)) + " fallback=native_d3d11");
+        }
+    }
+
     HRESULT hr = original_create_swap_chain_for_hwnd != nullptr
         ? original_create_swap_chain_for_hwnd(factory, device, hwnd, effective_desc, fullscreen_desc, restrict_to_output, swapchain)
         : E_FAIL;

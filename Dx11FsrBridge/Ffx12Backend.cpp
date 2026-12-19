@@ -70,6 +70,8 @@ std::atomic<bool> g_shutting_down { false };
 
 ComPtr<ID3D11Device> g_d11dev;
 ComPtr<ID3D12Device> g_d12dev;
+// 2026-12-20（Phase 1）：由 D3D12 交换链代理共享的同适配器 D3D12 设备（可空）。
+ComPtr<ID3D12Device> g_external_d12dev;
 ComPtr<ID3D12CommandQueue> g_queue;
 HANDLE g_fence_event = nullptr;
 bool g_dx11on12_available = false;
@@ -2901,6 +2903,7 @@ void cleanup_partial_init_locked()
     g_queue.Reset();
     g_queue_type_name.store("direct", std::memory_order_relaxed);
     g_d12dev.Reset();
+    g_external_d12dev.Reset();
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
     g_info_queue.Reset();
 #endif
@@ -2966,6 +2969,11 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
     ComPtr<IDXGIAdapter> adapter;
     if (FAILED(g_d11dev.As(&dxgi_dev)) || FAILED(dxgi_dev->GetAdapter(&adapter)))
         return false;
+    {
+        DXGI_ADAPTER_DESC ad {};
+        adapter->GetDesc(&ad);
+        g_d11_luid = (static_cast<std::uint64_t>(ad.AdapterLuid.HighPart) << 32) | ad.AdapterLuid.LowPart;
+    }
 #if defined(FFX12_DEBUG_STEPS)
     std::printf("[sdk234] init: adapter obtained\n");
     std::fflush(stdout);
@@ -2987,9 +2995,28 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
     }
 #endif
     {
-        const HRESULT hr = D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&g_d12dev));
-        if (FAILED(hr) || !g_d12dev)
-            return false;
+        // 2026-12-20（Phase 1）：若交换链代理已创建同适配器 D3D12 设备，直接复用。
+        bool adopted = false;
+        if (g_external_d12dev)
+        {
+            const LUID d12_luid = g_external_d12dev->GetAdapterLuid();
+            const std::uint64_t external_luid =
+                (static_cast<std::uint64_t>(d12_luid.HighPart) << 32) | d12_luid.LowPart;
+            if (external_luid == g_d11_luid &&
+                SUCCEEDED(g_external_d12dev->GetDeviceRemovedReason()))
+            {
+                g_d12dev = g_external_d12dev;
+                adopted = true;
+                sdk_note(L"adopted shared d3d12 device luid=0x%llX",
+                         static_cast<unsigned long long>(external_luid));
+            }
+        }
+        if (!adopted)
+        {
+            const HRESULT hr = D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&g_d12dev));
+            if (FAILED(hr) || !g_d12dev)
+                return false;
+        }
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
         if (g_debug_layer)
         {
@@ -3002,9 +3029,6 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
     }
     // 适配器 LUID（验证 D3D11/D3D12 同适配器）
     {
-        DXGI_ADAPTER_DESC ad {};
-        adapter->GetDesc(&ad);
-        g_d11_luid = (static_cast<std::uint64_t>(ad.AdapterLuid.HighPart) << 32) | ad.AdapterLuid.LowPart;
         const LUID d12 = g_d12dev->GetAdapterLuid();
         g_d12_luid = (static_cast<std::uint64_t>(d12.HighPart) << 32) | d12.LowPart;
     }
@@ -3637,6 +3661,7 @@ void shutdown()
     g_queue.Reset();
     g_queue_type_name.store("direct", std::memory_order_relaxed);
     g_d12dev.Reset();
+    g_external_d12dev.Reset();
     // active provider 与 preload 缓存分开释放：仅 owned fallback 句柄随 active 释放，
     // g_preloaded 条目只在 !process_exiting 时整表去重释放，避免 stale/double FreeLibrary。
     const bool allow_free = !g_process_exiting.load(std::memory_order_acquire);
@@ -4122,6 +4147,22 @@ void set_compute_queue(bool enable)
 const char *queue_type_name()
 {
     return g_queue_type_name.load(std::memory_order_relaxed);
+}
+
+// 2026-12-20（Phase 1：共享 D3D12 设备）：记录外部交换链代理创建的 D3D12 设备。
+// 若当前尚未 init，仅缓存引用；init_locked 时校验 LUID 后复用。若已 init 则忽略（启动期一次性语义）。
+void set_external_d3d12_device(ID3D12Device *device)
+{
+    if (g_active.load(std::memory_order_relaxed))
+        return;
+    ComPtr<ID3D12Device> ref;
+    if (device != nullptr)
+        ref = device;
+    // 打印一次共享设备摘要，便于实机核对是否走了复用路径。
+    if (ref)
+        sdk_note(L"external d3d12 device registered ptr=%p", static_cast<void *>(device));
+    // 不取 g_mutex：交换链创建发生在首个 dispatch 的 lazy init 之前，单线程 D3D 初始化路径。
+    g_external_d12dev = ref;
 }
 
 bool zero_copy_last_in()

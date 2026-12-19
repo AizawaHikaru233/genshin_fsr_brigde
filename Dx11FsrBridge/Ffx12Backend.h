@@ -13,6 +13,7 @@
 struct ID3D11Device;
 struct ID3D11DeviceContext;
 struct ID3D11Texture2D;
+struct ID3D12Device;
 
 namespace ffx12
 {
@@ -210,6 +211,10 @@ bool async_upscale_enabled();
 void set_compute_queue(bool enable);
 // 实际已建队列类型名（"compute" / "direct"），无锁只读（供启动横幅与日志上报）。
 const char *queue_type_name();
+// 2026-12-20（Phase 1：Ffx12D3D12SwapChain 交换链代理）：外部 D3D12 交换链代理在同适配器
+// 创建的 ID3D12Device，供 Ffx12Backend 直接复用（必须与游戏 D3D11 设备同一 LUID）；
+// 传入 nullptr 取消外部设备。仅保存 AddRef 引用；实际采用在 init_locked 里按 LUID 校验。
+void set_external_d3d12_device(ID3D12Device *device);
 
 // ---- 输入颜色零拷贝（Ffx12ZeroCopy，opt-in，默认 0）----
 // 2026-11-28（Stage 1）：桥在 `ID3D11Device::CreateTexture2D` 钩子里给游戏自己创建的颜色

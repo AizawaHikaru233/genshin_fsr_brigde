@@ -1,0 +1,59 @@
+/*
+Copyright (c) FufuLauncher Dev Team. All rights reserved.
+Licensed under the AGPL-3.0 License.
+*/
+#pragma once
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
+#include <d3d11.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
+
+#include <cstdint>
+#include <string>
+
+namespace d3d12_proxy
+{
+    using LogFn = void (*)(const std::string &line);
+    using HdrStateFn = void (*)(bool hdr10);
+    using OutputSizeFn = void (*)(std::uint32_t width, std::uint32_t height);
+
+    using OrigCreateSwapChainForHwndFn = HRESULT (STDMETHODCALLTYPE *)(
+        IDXGIFactory2 *,
+        IUnknown *,
+        HWND,
+        const DXGI_SWAP_CHAIN_DESC1 *,
+        const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *,
+        IDXGIOutput *,
+        IDXGISwapChain1 **);
+
+    struct CreateCallbacks
+    {
+        LogFn log = nullptr;
+        HdrStateFn on_hdr = nullptr;
+        OutputSizeFn on_size = nullptr;
+    };
+
+    struct CreateResult
+    {
+        IDXGISwapChain1 *proxy_swapchain = nullptr;
+        ID3D12Device *d12_device = nullptr;
+    };
+
+    // 2026-12-20（Phase 1：DX11 帧生成呈现层前置原型）：
+    // 在原神 D3D11 设备同适配器上创建 D3D12 Flip SwapChain 与共享 NT BackBuffer，
+    // 返回实现 IDXGISwapChain4 的代理对象；任何失败都完整回滚并返回失败 HR,
+    // 由调用方 fail-open 回退原生 D3D11 交换链。
+    HRESULT create_swap_chain_for_hwnd(
+        IDXGIFactory2 *factory,
+        OrigCreateSwapChainForHwndFn orig_create_fn,
+        ID3D11Device *d11_device,
+        HWND hwnd,
+        const DXGI_SWAP_CHAIN_DESC1 *req_desc,
+        const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen_desc,
+        IDXGIOutput *restrict_to_output,
+        const CreateCallbacks &callbacks,
+        CreateResult &out);
+}

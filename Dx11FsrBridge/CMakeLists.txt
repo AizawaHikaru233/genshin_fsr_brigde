@@ -173,6 +173,8 @@ add_library(Dx11FsrBridge SHARED
     VolumetricCloudUnlock.cpp
     # 2026-12-19（自适应负 MipLODBias 与强制各向异性过滤）：默认双关（off / 0），正式模块。
     SamplerMipBias.cpp
+    # 2026-12-20（Phase 1 DX11 帧生成前置）：共享 BackBuffer D3D12 Flip 交换链代理（默认 0）。
+    D3D12SwapChainProxy.cpp
 )
 
 # ⚠️ `Fsr2InputDump.cpp`（抓帧诊断）**只在诊断构建里**进源列表：
