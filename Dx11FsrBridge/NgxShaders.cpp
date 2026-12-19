@@ -71,8 +71,9 @@ CsBuildResult compile_cs(ID3D11Device *dev, ngxshaders::LogErrorFn log_err,
     out_cs.Reset();
     ComPtr<ID3DBlob> code;
     ComPtr<ID3DBlob> err;
+    // 2026-12-20（照上游 a619fe2）：启用 D3DCOMPILE_OPTIMIZATION_LEVEL3 降低 CS 指令开销。
     const HRESULT hr = D3DCompile(hlsl, hlsl_len, source_name, macros, nullptr,
-                                  "main", "cs_5_0", 0, 0,
+                                  "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
                                   code.ReleaseAndGetAddressOf(),
                                   err.ReleaseAndGetAddressOf());
     // ★ 判 hr 且判 code 非空：失败时 code == nullptr，
@@ -109,7 +110,12 @@ CsBuildResult compile_cs(ID3D11Device *dev, ngxshaders::LogErrorFn log_err,
 }
 
 // 2026-12-19：统一 4 个单 SRV / 单 UAV CS 派发（PQ 解码/编码、SDR 下采样、HDR 下采样+PQ 编码）。
-// 保存并恢复 prev_cs / prev_srv[0] / prev_uav[0]；全部使用 .GetAddressOf() 避免对 ComPtr 取址误置空。
+// 2026-12-20（照上游 a619fe2）：派发后改为单次清槽（UAV → SRV → CS），不再保存/恢复
+//   prev_cs / prev_srv[0] / prev_uav[0]：① 还原需成对 CSGet* / Release，且 CSGetUnorderedAccessViews
+//   是回读型调用；② Release 构建无影子状态；③ 游戏在自己的 CS 派发前会重新绑定全部槽位。
+//   调用点：dispatch_pq_decode_cs 前必经 dispatch_depth_motion_and_opt_pq 已清槽（旧 prev_* 恒空）；
+//   finalize_output_d11 位于 EvaluateFeature 之后，与 dispatch_depth_cs / dispatch_motion_cs /
+//   dispatch_merged_cs 的清槽契约一致。
 bool dispatch_1srv_1uav_cs(ID3D11DeviceContext *ctx,
                            ID3D11ComputeShader *cs,
                            ID3D11ShaderResourceView *srv,
@@ -118,13 +124,6 @@ bool dispatch_1srv_1uav_cs(ID3D11DeviceContext *ctx,
 {
     if (ctx == nullptr || cs == nullptr || srv == nullptr || uav == nullptr || w == 0 || h == 0)
         return false;
-
-    ComPtr<ID3D11ComputeShader> prev_cs;
-    ctx->CSGetShader(prev_cs.GetAddressOf(), nullptr, nullptr);
-    ComPtr<ID3D11ShaderResourceView> prev_srv;
-    ctx->CSGetShaderResources(0, 1, prev_srv.GetAddressOf());
-    ComPtr<ID3D11UnorderedAccessView> prev_uav;
-    ctx->CSGetUnorderedAccessViews(0, 1, prev_uav.GetAddressOf());
 
     ctx->CSSetShader(cs, nullptr, 0);
     ID3D11ShaderResourceView *srvs[1] = { srv };
@@ -137,17 +136,7 @@ bool dispatch_1srv_1uav_cs(ID3D11DeviceContext *ctx,
     ctx->CSSetUnorderedAccessViews(0, 1, null_uavs, nullptr);
     ID3D11ShaderResourceView *null_srvs[1] = { nullptr };
     ctx->CSSetShaderResources(0, 1, null_srvs);
-    if (prev_srv)
-    {
-        ID3D11ShaderResourceView *restore_srvs[1] = { prev_srv.Get() };
-        ctx->CSSetShaderResources(0, 1, restore_srvs);
-    }
-    if (prev_uav)
-    {
-        ID3D11UnorderedAccessView *restore_uavs[1] = { prev_uav.Get() };
-        ctx->CSSetUnorderedAccessViews(0, 1, restore_uavs, nullptr);
-    }
-    ctx->CSSetShader(prev_cs.Get(), nullptr, 0);
+    ctx->CSSetShader(nullptr, nullptr, 0);
     return true;
 }
 

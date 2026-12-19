@@ -297,10 +297,25 @@ using CreateFeatureInputKey = ngx_param_map::CreateFeatureInputKey;
 // ============================================================================
 // 2026-12-20（优化 A，照上游 962a11f）：游戏输出纹理直写 typed UAV 的 4 槽 LRU 缓存项。
 // 命中时 finalize_output_d11 直接写入 output_target，省去末尾全屏 CopyResource 与每实例 ~33 MB 中间纹理。
+// 2026-12-20（照上游 a619fe2）：新增 valid 支持负缓存 —— 标记该槽已缓存过一次判定结果；
+// src 非空且 valid=true 而 uav 为空即负缓存命中（不支持直写或建视图失败），避免每帧重复尝试。
 struct DirectOutUav
 {
     ComPtr<ID3D11Texture2D> src;
     ComPtr<ID3D11UnorderedAccessView> uav;
+    std::uint64_t tick = 0;
+    bool valid = false;
+};
+
+// 2026-12-20（照上游 a619fe2）：输入 SRV 4 槽 LRU 缓存，避免双缓冲交替时每帧重建 SRV。
+// 游戏输入纹理双缓冲交替时避免每帧 Reset + GetDesc + CreateShaderResourceView；
+// src 持强引用作缓存键并防止纹理释放后指针地址复用（ABA）。
+struct SrcSrvSlot
+{
+    ComPtr<ID3D11Texture2D> src;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    UINT w = 0;
+    UINT h = 0;
     std::uint64_t tick = 0;
 };
 
@@ -332,14 +347,19 @@ struct NgxInstance
 
     // ---- 2026-12-19：PQ ↔ FP16 线性 HDR 链（NgxPqChain=1 且真实 HDR10 + R10G10B10A2 时生效）----
     bool pq_linear_active = false;
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> color_src_srv;   // 游戏输入 R10G10B10A2_UNORM SRV
-    ID3D11Texture2D *color_src_last = nullptr;                        // 裸指针，仅作身份比对，不 Release
+    // 2026-12-20（照上游 a619fe2）：输入 SRV 改为非拥有借用裸指针，所有权归各自 *_src_srvs 4 槽数组；
+    // 调用方只读不得 Release，入口处先置空以防早退残留上一帧指针。
+    ID3D11ShaderResourceView *color_src_srv = nullptr;                // 借用：游戏输入 R10G10B10A2_UNORM SRV
+    std::array<SrcSrvSlot, 4> color_src_srvs;                         // 4 槽 LRU 缓存（持有 src/srv 强引用）
+    std::uint64_t color_src_tick = 0;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> color_uav;      // inst.color (FP16) UAV
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> output_srv;      // inst.output (FP16) SRV
     Microsoft::WRL::ComPtr<ID3D11Texture2D> output_pq;                // display 尺寸 R10G10B10A2 编码输出
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> output_pq_uav;  // output_pq R10G10B10A2_UNORM UAV
+    // 2026-12-20（本批新增）：回退纹理/UAV 持续失败锁存（上游 a619fe2 无此锁存），避免每帧反复分配/销毁 33 MB output_pq；随池重置。
+    bool output_pq_fallback_failed = false;
 
-    // 2026-12-20（优化 A/B）：直写 UAV 4 槽 LRU 缓存、输入 color SRV 尺寸缓存与一次性日志位。
+    // 2026-12-20（优化 A/B）：直写 UAV 4 槽 LRU 缓存、输入 SRV 4 槽 LRU 缓存与一次性日志位。
     std::array<DirectOutUav, 4> direct_out_uavs;
     std::uint64_t direct_out_tick = 0;
     bool direct_out_logged = false;      // active=0 失败行只打一次
@@ -348,10 +368,13 @@ struct NgxInstance
     UINT color_src_w = 0, color_src_h = 0;
 
     // ---- 输入侧 SRV（§3.6.4）----
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> depth_src_srv;   // 深度 CS 的 t0，格式三分支
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motion_src_srv;  // motion CS 的 t0，固定 R10G10B10A2_UNORM
-    ID3D11Texture2D *depth_src_last  = nullptr;   // ★ 裸指针，**不是 ComPtr**（只做身份比对，**不做 Release**）
-    ID3D11Texture2D *motion_src_last = nullptr;   // ★ 同上。只做身份比对，**不做 Release**（纹理归游戏）
+    // 2026-12-20（照上游 a619fe2）：借用裸指针，所有权归各自 *_src_srvs 4 槽数组，调用方不得 Release。
+    ID3D11ShaderResourceView *depth_src_srv = nullptr;    // 借用：深度 CS 的 t0，格式三分支
+    std::array<SrcSrvSlot, 4> depth_src_srvs;             // 4 槽 LRU 缓存（持有 src/srv 强引用）
+    std::uint64_t depth_src_tick = 0;
+    ID3D11ShaderResourceView *motion_src_srv = nullptr;   // 借用：motion CS 的 t0，固定 R10G10B10A2_UNORM
+    std::array<SrcSrvSlot, 4> motion_src_srvs;            // 4 槽 LRU 缓存（持有 src/srv 强引用）
+    std::uint64_t motion_src_tick = 0;
     // 两条输入纹理的尺寸（建视图时记下；0 = 未知）。
     // 合并派发要求两者同尺寸：合并后两条路径共用同一个 id.xy，尺寸不同时小的一侧会被
     // 大的一侧拖着去读别处；分成两次派发时各自按自己的纹理边界，语义才等价。
@@ -4400,15 +4423,34 @@ static void release_pool_resources(NgxInstance &inst)
     inst.reactive_uav.Reset(); inst.cb.Reset();
     inst.motion_cb.Reset();   // 2026-11-28（§10）：独立 motion CS 的专用 b0，与 cb 同生共死
 
-    // ---- 输入侧 SRV 与身份缓存（depth_src_last / motion_src_last 是裸指针，只置空不 Release）----
-    inst.depth_src_srv.Reset(); inst.motion_src_srv.Reset();
-    inst.depth_src_last = nullptr;  inst.motion_src_last = nullptr;
-    // 尺寸缓存与身份缓存同生命周期：0 = 未知 ⇒ 合并派发在视图重建前一律拒绝合并
+    // ---- 2026-12-20（照上游 a619fe2）：输入侧 SRV 4 槽 LRU 缓存与借用指针 ----
+    // 槽数组持有 src/srv 强引用；借用指针仅指向槽内 srv、不拥有引用，直接置空即可（不 Release）。
+    for (SrcSrvSlot &slot : inst.depth_src_srvs)
+    {
+        slot.srv.Reset();
+        slot.src.Reset();
+        slot.w = 0;
+        slot.h = 0;
+        slot.tick = 0;
+    }
+    for (SrcSrvSlot &slot : inst.motion_src_srvs)
+    {
+        slot.srv.Reset();
+        slot.src.Reset();
+        slot.w = 0;
+        slot.h = 0;
+        slot.tick = 0;
+    }
+    inst.depth_src_tick = 0;
+    inst.motion_src_tick = 0;
+    inst.depth_src_srv = nullptr;
+    inst.motion_src_srv = nullptr;
+    // 尺寸缓存与 4 槽 LRU 缓存同生命周期：0 = 未知 ⇒ 合并派发在视图重建前一律拒绝合并
     inst.depth_src_w = inst.depth_src_h = 0;
     inst.motion_src_w = inst.motion_src_h = 0;
 
     // ★★ 必须同步复位 cb 的缓存判据（SDS §3.12.3 规则 2 明文要求「cb + 3 UAV + 2 SRV」——
-    //   SDS 早期把 SRV 数误记为 4，实际只有 depth_src_srv + motion_src_srv 这 2 个，
+    //   输入 SRV 现由 depth/motion/color 三组 4 槽 LRU 缓存持有（每组每槽 src+srv 两个 ComPtr），
     //   而 cb 的缓存判据是 cb 状态的一部分）。否则陷阱 1 / 1b 会在两条路径上复活：
     //     ① 实例重建路径（make/destroy 之间）；
     //     ② 已建池实例上的 create_pool 重入路径（T-5 §3.7 第 5 步）。
@@ -4427,12 +4469,22 @@ static void release_pool_resources(NgxInstance &inst)
     inst.uw = inst.uh = 0;
     inst.downsample_needed = false;
     inst.pq_linear_active = false;
-    inst.color_src_srv.Reset();
-    inst.color_src_last = nullptr;
+    // 2026-12-20（照上游 a619fe2）：color 输入 SRV 4 槽 LRU 缓存与借用指针（所有权归槽数组）。
+    for (SrcSrvSlot &slot : inst.color_src_srvs)
+    {
+        slot.srv.Reset();
+        slot.src.Reset();
+        slot.w = 0;
+        slot.h = 0;
+        slot.tick = 0;
+    }
+    inst.color_src_tick = 0;
+    inst.color_src_srv = nullptr;
     inst.color_uav.Reset();
     inst.output_srv.Reset();
     inst.output_pq.Reset();
     inst.output_pq_uav.Reset();
+    inst.output_pq_fallback_failed = false;
     inst.color_src_w = inst.color_src_h = 0;
     // 2026-12-20（优化 A/B）：直写 UAV 缓存与一次性日志位随池同生共死。
     for (DirectOutUav &entry : inst.direct_out_uavs)
@@ -4440,6 +4492,7 @@ static void release_pool_resources(NgxInstance &inst)
         entry.src.Reset();
         entry.uav.Reset();
         entry.tick = 0;
+        entry.valid = false;
     }
     inst.direct_out_tick = 0;
     inst.direct_out_logged = false;
@@ -4667,8 +4720,8 @@ static void destroy_instance_with_reason(const wchar_t *where)
     //   若此时位图恰好不同，第 5 步会判定 flags_changed 再白重建一次刚建好的资源池。
     g_inst.feature_flags_bits  = 0;
     g_inst.feature_flags_valid = false;
-    // 5 纹理 + cb + 3 UAV + 2 SRV 全是 ComPtr，置空即自动 Release
-    // （★ 含 cb_uploaded_* 复位与 depth_src_last / motion_src_last 归零）
+    // 6 纹理 + 2 cb + 5 UAV + 1 SRV + 4 槽直写×2 + 3×4 槽输入 SRV×2 全是 ComPtr，置空即自动 Release
+    // （★ 含 cb_uploaded_* 复位、输入 SRV 4 槽 LRU 清空/借用指针置空、直写与回退锁存复位）
     release_pool_resources(g_inst);
     g_inst.key_valid = false;
 }
@@ -4819,11 +4872,48 @@ static bool ensure_instance(std::uint64_t key, ID3D11Device *dev,
     return true;
 }
 
-// 深度 CS 的 t0：格式三分支 + 身份缓存。
+// 2026-12-20（照上游 a619fe2）：输入 SRV 4 槽 LRU 查找/分配；命中刷新 tick。
+static SrcSrvSlot *find_or_alloc_src_srv_slot(std::array<SrcSrvSlot, 4> &slots,
+                                              ID3D11Texture2D *tex, std::uint64_t &tick)
+{
+    if (tex == nullptr)
+        return nullptr;
+    for (SrcSrvSlot &slot : slots)
+    {
+        if (slot.src.Get() == tex)
+        {
+            slot.tick = ++tick;
+            return &slot;
+        }
+    }
+    SrcSrvSlot *evict = &slots[0];
+    for (SrcSrvSlot &slot : slots)
+    {
+        if (!slot.src)
+        {
+            evict = &slot;
+            break;
+        }
+        if (slot.tick < evict->tick)
+            evict = &slot;
+    }
+    evict->srv.Reset();
+    evict->src = tex;
+    evict->w = 0;
+    evict->h = 0;
+    evict->tick = ++tick;
+    return evict;
+}
+
+// 深度 CS 的 t0：格式三分支 + 4 槽 LRU 缓存。
 // ★ 必须走 GetDesc(&td) 出参形式 —— ID3D11Texture2D 没有无参 GetDesc() 重载，
 //   写 GetDesc().Format 会 C2660。
 static bool ensure_depth_src_srv(const ffx12::FrameInput &in, NgxInstance &inst)
 {
+    // 2026-12-20（照上游 a619fe2）：入口先清空借用指针与尺寸，确保任何早退/失败不残留上一帧值。
+    inst.depth_src_srv = nullptr;
+    inst.depth_src_w = inst.depth_src_h = 0;
+
     // ★★ T-4 第 2 轮修复（MAJOR-2）：入口判空。旧代码直接 in.depth->GetDesc(&dtd)，
     //   **E0 推断**（空指针解引用；未做崩溃复现归档故不标 E1，见 SDS §0 的 S-109）：注入型 DLL 里是游戏进程崩溃而非 fail-open。
     //   契约与函数尾部一致：false ⇒ 本帧放弃（fail-open，调用方走原生放行）。
@@ -4836,6 +4926,8 @@ static bool ensure_depth_src_srv(const ffx12::FrameInput &in, NgxInstance &inst)
             L"ngx_core depth_srv_skip reason=depth_null");
         return false;
     }
+    if (!g_device)
+        return false;
 
     // 2026-12-03（深度输入 SRV 格式映射）：格式选择搬到 NgxDepthSrvFmt.h 的纯函数里（零依赖、
     //   由 NgxDepthSrvFmtTest 逐格式钉住）。这里只做接线：
@@ -4844,47 +4936,57 @@ static bool ensure_depth_src_srv(const ffx12::FrameInput &in, NgxInstance &inst)
     //     两种情况都要留痕，否则「超分没生效」永远没有日志可查。
     // 2026-12-06：GetDesc 已移入重建分支（原「每帧内省」的等价类改动，见文末「已解决」的
     //   ensure_depth_src_srv 条目）。同一 ID3D11Texture2D 对象 ⇒ 同一份 desc（D3D11 资源创建后
-    //   尺寸与格式不可变，无 resize 接口），故身份缓存命中时无需再内省。
+    //   尺寸与格式不可变，无 resize 接口）；2026-12-20（照上游 a619fe2）起升级 4 槽 LRU 缓存，
+    //   命中时零 GetDesc / 零 CreateShaderResourceView。
 
-    if (!inst.depth_src_srv || inst.depth_src_last != in.depth)
+    SrcSrvSlot *slot = find_or_alloc_src_srv_slot(inst.depth_src_srvs, in.depth, inst.depth_src_tick);
+    if (slot->srv != nullptr)
     {
-        inst.depth_src_srv.Reset();
-        // 0 = 未知（照 Ffx12Backend 的既有写法）：重建中途读到的宽高一律视为未知。
-        inst.depth_src_w = inst.depth_src_h = 0;
-
-        D3D11_TEXTURE2D_DESC dtd {};
-        in.depth->GetDesc(&dtd);
-        // 尺寸在重建时随 desc 一并缓存，供合并判据用。
-        inst.depth_src_w = dtd.Width;
-        inst.depth_src_h = dtd.Height;
-
-        bool fmt_mapped = false;
-        const DXGI_FORMAT srv_fmt = ngx_depth_srv::depth_srv_format(dtd.Format, &fmt_mapped);
-        // ★ 本行的节奏因此由「每帧（限流后）」变为「每次重建一次」：格式是纹理属性而非每帧事实，
-        //   重建时记一次足够定位（见文末「已解决」的 ensure_depth_src_srv 条目）。
-        if (!fmt_mapped)
-        {
-            log_ngx_error_throttled<log_throttle_slot::Slot::DepthSrvFmtUnmapped>(
-                L"ngx_core depth_srv_fmt_unmapped fmt=0x%03X w=%u h=%u",
-                static_cast<unsigned>(dtd.Format), dtd.Width, dtd.Height);
-        }
-
-        D3D11_SHADER_RESOURCE_VIEW_DESC srv {};
-        srv.Format = srv_fmt;
-        srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        srv.Texture2D.MipLevels = 1;
-        // ★ 失败必须留痕：本函数的 false 只让调用方 fail-open 到原生，玩家侧没有任何提示。
-        const HRESULT srv_hr = g_device->CreateShaderResourceView(in.depth, &srv, inst.depth_src_srv.GetAddressOf());
-        if (FAILED(srv_hr))
-        {
-            log_ngx_error_throttled<log_throttle_slot::Slot::DepthSrvFail>(
-                L"ngx_core depth_srv_fail fmt=0x%03X hr=0x%08X w=%u h=%u",
-                static_cast<unsigned>(dtd.Format), static_cast<unsigned>(srv_hr), dtd.Width, dtd.Height);
-            inst.depth_src_srv.Reset();
-        }
-        inst.depth_src_last = inst.depth_src_srv ? in.depth : nullptr;
+        inst.depth_src_srv = slot->srv.Get();
+        inst.depth_src_w = slot->w;
+        inst.depth_src_h = slot->h;
+        return true;
     }
-    return inst.depth_src_srv != nullptr;
+
+    D3D11_TEXTURE2D_DESC dtd {};
+    in.depth->GetDesc(&dtd);
+    bool fmt_mapped = false;
+    const DXGI_FORMAT srv_fmt = ngx_depth_srv::depth_srv_format(dtd.Format, &fmt_mapped);
+    // ★ 本行的节奏因此由「每帧（限流后）」变为「每次重建一次」：格式是纹理属性而非每帧事实，
+    //   重建时记一次足够定位（见文末「已解决」的 ensure_depth_src_srv 条目）。
+    if (!fmt_mapped)
+    {
+        log_ngx_error_throttled<log_throttle_slot::Slot::DepthSrvFmtUnmapped>(
+            L"ngx_core depth_srv_fmt_unmapped fmt=0x%03X w=%u h=%u",
+            static_cast<unsigned>(dtd.Format), dtd.Width, dtd.Height);
+    }
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srv {};
+    srv.Format = srv_fmt;
+    srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srv.Texture2D.MipLevels = 1;
+    // ★ 失败必须留痕：本函数的 false 只让调用方 fail-open 到原生，玩家侧没有任何提示。
+    const HRESULT srv_hr = g_device->CreateShaderResourceView(in.depth, &srv, slot->srv.GetAddressOf());
+    if (FAILED(srv_hr) || !slot->srv)
+    {
+        log_ngx_error_throttled<log_throttle_slot::Slot::DepthSrvFail>(
+            L"ngx_core depth_srv_fail fmt=0x%03X hr=0x%08X w=%u h=%u",
+            static_cast<unsigned>(dtd.Format), static_cast<unsigned>(srv_hr), dtd.Width, dtd.Height);
+        // 2026-12-20（照上游 a619fe2）：失败清槽，不占槽、不钉住失败纹理。
+        slot->srv.Reset();
+        slot->src.Reset();
+        slot->w = 0;
+        slot->h = 0;
+        slot->tick = 0;
+        return false;
+    }
+    // 尺寸在重建时随 desc 一并缓存，供合并判据用。
+    slot->w = dtd.Width;
+    slot->h = dtd.Height;
+    inst.depth_src_srv = slot->srv.Get();
+    inst.depth_src_w = slot->w;
+    inst.depth_src_h = slot->h;
+    return true;
 }
 
 // motion CS 的 t0：格式固定 R10G10B10A2_UNORM（没有三分支）。
@@ -4892,6 +4994,10 @@ static bool ensure_depth_src_srv(const ffx12::FrameInput &in, NgxInstance &inst)
 //   TYPELESS 不能直接建 SRV（E_INVALIDARG），且解码公式假定 rg 是 UNORM [0,1]。
 static bool ensure_motion_src_srv(const ffx12::FrameInput &in, NgxInstance &inst)
 {
+    // 2026-12-20（照上游 a619fe2）：入口先清空借用指针与尺寸，确保任何早退/失败不残留上一帧值。
+    inst.motion_src_srv = nullptr;
+    inst.motion_src_w = inst.motion_src_h = 0;
+
     // ★★ T-4 第 2 轮修复（MAJOR-2）：与 ensure_depth_src_srv 对齐的显式判空。
     //   本函数当前不会崩（不调 GetDesc），但不判空时 CreateShaderResourceView(nullptr)
     //   只是碰巧失败并被下面的 FAILED 分支吃掉 —— 依赖"碰巧"是缺陷，显式判空。
@@ -4904,66 +5010,94 @@ static bool ensure_motion_src_srv(const ffx12::FrameInput &in, NgxInstance &inst
             L"ngx_core motion_srv_fail reason=null");
         return false;
     }
+    if (!g_device)
+        return false;
 
-    if (!inst.motion_src_srv || inst.motion_src_last != in.motion)
+    SrcSrvSlot *slot = find_or_alloc_src_srv_slot(inst.motion_src_srvs, in.motion, inst.motion_src_tick);
+    if (slot->srv != nullptr)
     {
-        inst.motion_src_srv.Reset();
-        // 尺寸供合并判据用（只在纹理换了时才取一次 desc）
-        D3D11_TEXTURE2D_DESC mdd {};
-        in.motion->GetDesc(&mdd);
-        inst.motion_src_w = mdd.Width;
-        inst.motion_src_h = mdd.Height;
-        D3D11_SHADER_RESOURCE_VIEW_DESC srv {};
-        srv.Format        = DXGI_FORMAT_R10G10B10A2_UNORM;   // 固定
-        srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        srv.Texture2D.MipLevels = 1;
-        // 2026-12-04（37a）：hr 是区分「格式/族不支持」与「设备/资源状态异常」的唯一线索，此前
-        //   只有静默 Reset；写法照 ensure_depth_src_srv（先存 HRESULT 再判 FAILED）。
-        const HRESULT srv_hr = g_device->CreateShaderResourceView(in.motion, &srv, inst.motion_src_srv.GetAddressOf());
-        if (FAILED(srv_hr))
-        {
-            log_ngx_error_throttled<log_throttle_slot::Slot::MotionSrvCreate>(
-                L"ngx_core motion_srv_fail reason=srv hr=0x%08X",
-                static_cast<unsigned>(srv_hr));
-            inst.motion_src_srv.Reset();
-        }
-        inst.motion_src_last = inst.motion_src_srv ? in.motion : nullptr;
+        inst.motion_src_srv = slot->srv.Get();
+        inst.motion_src_w = slot->w;
+        inst.motion_src_h = slot->h;
+        return true;
     }
-    return inst.motion_src_srv != nullptr;
+
+    // 尺寸供合并判据用（只在纹理未命中重建时取一次 desc）
+    D3D11_TEXTURE2D_DESC mdd {};
+    in.motion->GetDesc(&mdd);
+    D3D11_SHADER_RESOURCE_VIEW_DESC srv {};
+    srv.Format        = DXGI_FORMAT_R10G10B10A2_UNORM;   // 固定
+    srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srv.Texture2D.MipLevels = 1;
+    // 2026-12-04（37a）：hr 是区分「格式/族不支持」与「设备/资源状态异常」的唯一线索，此前
+    //   只有静默 Reset；写法照 ensure_depth_src_srv（先存 HRESULT 再判 FAILED）。
+    const HRESULT srv_hr = g_device->CreateShaderResourceView(in.motion, &srv, slot->srv.GetAddressOf());
+    if (FAILED(srv_hr) || !slot->srv)
+    {
+        log_ngx_error_throttled<log_throttle_slot::Slot::MotionSrvCreate>(
+            L"ngx_core motion_srv_fail reason=srv hr=0x%08X",
+            static_cast<unsigned>(srv_hr));
+        // 2026-12-20（照上游 a619fe2）：失败清槽，不占槽、不钉住失败纹理。
+        slot->srv.Reset();
+        slot->src.Reset();
+        slot->w = 0;
+        slot->h = 0;
+        slot->tick = 0;
+        return false;
+    }
+    slot->w = mdd.Width;
+    slot->h = mdd.Height;
+    inst.motion_src_srv = slot->srv.Get();
+    inst.motion_src_w = slot->w;
+    inst.motion_src_h = slot->h;
+    return true;
 }
 
-// 2026-12-19：PQ 解码 CS 的 t0（固定 R10G10B10A2_UNORM，与 ensure_motion_src_srv 同口径缓存）。
+// 2026-12-19：PQ 解码 CS 的 t0（固定 R10G10B10A2_UNORM，与 ensure_motion_src_srv 同口径 4 槽 LRU 缓存）。
 static bool ensure_color_src_srv(ID3D11Texture2D *color, const D3D11_TEXTURE2D_DESC &cdesc, NgxInstance &inst)
 {
+    // 2026-12-20（照上游 a619fe2）：入口先清空借用指针与尺寸，确保任何早退/失败不残留上一帧值。
+    inst.color_src_srv = nullptr;
+    inst.color_src_w = inst.color_src_h = 0;
+    // 保持原有无日志行为：color 为空或设备缺失直接返回 false。
     if (color == nullptr || !g_device)
         return false;
-    if (!inst.color_src_srv || inst.color_src_last != color)
+
+    SrcSrvSlot *slot = find_or_alloc_src_srv_slot(inst.color_src_srvs, color, inst.color_src_tick);
+    if (slot->srv != nullptr)
     {
-        inst.color_src_srv.Reset();
-        inst.color_src_w = inst.color_src_h = 0;
-        D3D11_SHADER_RESOURCE_VIEW_DESC srv {};
-        srv.Format              = DXGI_FORMAT_R10G10B10A2_UNORM;
-        srv.ViewDimension       = D3D11_SRV_DIMENSION_TEXTURE2D;
-        srv.Texture2D.MipLevels = 1;
-        const HRESULT srv_hr = g_device->CreateShaderResourceView(color, &srv, inst.color_src_srv.GetAddressOf());
-        if (FAILED(srv_hr))
-        {
-            // 失败冷路径读取 desc，便于日志区分格式/BindFlags 不支持与设备/资源异常。
-            D3D11_TEXTURE2D_DESC cd {};
-            color->GetDesc(&cd);
-            log_ngx_error_throttled<log_throttle_slot::Slot::ColorSrvCreate>(
-                L"ngx_core color_srv_fail reason=srv hr=0x%08X fmt=%d bind=0x%X",
-                static_cast<unsigned>(srv_hr), static_cast<int>(cd.Format),
-                static_cast<unsigned>(cd.BindFlags));
-            inst.color_src_srv.Reset();
-            inst.color_src_last = nullptr;
-            return false;
-        }
-        inst.color_src_last = color;
+        inst.color_src_srv = slot->srv.Get();
+        inst.color_src_w = slot->w;
+        inst.color_src_h = slot->h;
+        return true;
     }
-    inst.color_src_w = cdesc.Width;
-    inst.color_src_h = cdesc.Height;
-    return inst.color_src_srv != nullptr;
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srv {};
+    srv.Format              = DXGI_FORMAT_R10G10B10A2_UNORM;
+    srv.ViewDimension       = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srv.Texture2D.MipLevels = 1;
+    const HRESULT srv_hr = g_device->CreateShaderResourceView(color, &srv, slot->srv.GetAddressOf());
+    if (FAILED(srv_hr) || !slot->srv)
+    {
+        // 失败冷路径复用参数 cdesc（省去重复 GetDesc），便于日志区分格式/BindFlags 不支持与设备/资源异常。
+        log_ngx_error_throttled<log_throttle_slot::Slot::ColorSrvCreate>(
+            L"ngx_core color_srv_fail reason=srv hr=0x%08X fmt=%d bind=0x%X",
+            static_cast<unsigned>(srv_hr), static_cast<int>(cdesc.Format),
+            static_cast<unsigned>(cdesc.BindFlags));
+        // 2026-12-20（照上游 a619fe2）：失败清槽，不占槽、不钉住失败纹理。
+        slot->srv.Reset();
+        slot->src.Reset();
+        slot->w = 0;
+        slot->h = 0;
+        slot->tick = 0;
+        return false;
+    }
+    slot->w = cdesc.Width;
+    slot->h = cdesc.Height;
+    inst.color_src_srv = slot->srv.Get();
+    inst.color_src_w = slot->w;
+    inst.color_src_h = slot->h;
+    return true;
 }
 
 static bool decode_pq_color_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *color,
@@ -4989,7 +5123,7 @@ static bool decode_pq_color_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *color
             L"ngx_core pq_decode_fail reason=srv");
         return false;
     }
-    if (!ngxshaders::dispatch_pq_decode_cs(ctx, inst.color_src_srv.Get(), inst.color_uav.Get(), inst.rw, inst.rh))
+    if (!ngxshaders::dispatch_pq_decode_cs(ctx, inst.color_src_srv, inst.color_uav.Get(), inst.rw, inst.rh))
     {
         log_ngx_error_throttled<log_throttle_slot::Slot::PqDecodeFail>(
             L"ngx_core pq_decode_fail reason=dispatch size=%ux%u", inst.rw, inst.rh);
@@ -5075,6 +5209,8 @@ private:
 // 2026-12-20（优化 A，照上游 962a11f）：为游戏输出纹理懒建/复用 typed UAV（4 槽 LRU 缓存）。
 // 命中返回借用指针（归 inst 所有，调用方不得 Release）；无 UAV 标志或建视图失败返回 nullptr，
 // 由调用方回退懒建 output_pq + CopyResource。odesc 为 finalize 已取到的 output_target desc。
+// 2026-12-20（照上游 a619fe2）：增加负缓存（valid=true 且 uav 为空）—— 同一纹理不支持直写或
+// 建视图失败时也记入槽，再次查询直接返回 nullptr，避免每帧重复判定 / 重复建视图。
 static ID3D11UnorderedAccessView *resolve_direct_output_uav(NgxInstance &inst,
                                                             ID3D11Texture2D *output_target,
                                                             const D3D11_TEXTURE2D_DESC &odesc)
@@ -5083,12 +5219,35 @@ static ID3D11UnorderedAccessView *resolve_direct_output_uav(NgxInstance &inst,
         return nullptr;
     for (DirectOutUav &entry : inst.direct_out_uavs)
     {
-        if (entry.src.Get() == output_target && entry.uav != nullptr)
+        if (entry.src.Get() == output_target)
         {
-            entry.tick = ++inst.direct_out_tick;
-            return entry.uav.Get();
+            if (entry.uav != nullptr)
+            {
+                entry.tick = ++inst.direct_out_tick;
+                return entry.uav.Get();
+            }
+            if (entry.valid)
+            {
+                entry.tick = ++inst.direct_out_tick;
+                return nullptr;
+            }
         }
     }
+    auto pick_slot = [&inst]() -> DirectOutUav *
+    {
+        DirectOutUav *slot = &inst.direct_out_uavs[0];
+        for (DirectOutUav &candidate : inst.direct_out_uavs)
+        {
+            if (!candidate.src)
+            {
+                slot = &candidate;
+                break;
+            }
+            if (candidate.tick < slot->tick)
+                slot = &candidate;
+        }
+        return slot;
+    };
     const bool can_direct = (odesc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) != 0 &&
                             odesc.Width == inst.dw && odesc.Height == inst.dh &&
                             odesc.MipLevels == 1 && odesc.ArraySize == 1 &&
@@ -5101,21 +5260,18 @@ static ID3D11UnorderedAccessView *resolve_direct_output_uav(NgxInstance &inst,
             log_ngx_error(L"ngx_core pq_direct_uav_output active=0 fmt=%u bind=0x%X",
                           static_cast<unsigned>(odesc.Format), static_cast<unsigned>(odesc.BindFlags));
         }
+        // 2026-12-20（照上游 a619fe2）：负缓存写入放在一次性日志块外，确保所有不支持直写的纹理都记录。
+        DirectOutUav *neg_slot = pick_slot();
+        neg_slot->uav.Reset();
+        neg_slot->src = output_target;
+        neg_slot->valid = true;
+        neg_slot->tick = ++inst.direct_out_tick;
         return nullptr;
     }
-    DirectOutUav *slot = &inst.direct_out_uavs[0];
-    for (DirectOutUav &candidate : inst.direct_out_uavs)
-    {
-        if (!candidate.src)
-        {
-            slot = &candidate;
-            break;
-        }
-        if (candidate.tick < slot->tick)
-            slot = &candidate;
-    }
+    DirectOutUav *slot = pick_slot();
     slot->src.Reset();
     slot->uav.Reset();
+    slot->valid = false;
     slot->tick = 0;
     D3D11_UNORDERED_ACCESS_VIEW_DESC uav {};
     uav.Format = output_enc_format_for(odesc.Format);
@@ -5129,10 +5285,16 @@ static ID3D11UnorderedAccessView *resolve_direct_output_uav(NgxInstance &inst,
             log_ngx_error(L"ngx_core pq_direct_uav_output active=0 fmt=%u bind=0x%X create_failed=1",
                           static_cast<unsigned>(odesc.Format), static_cast<unsigned>(odesc.BindFlags));
         }
+        // 2026-12-20（照上游 a619fe2）：负缓存写入放在一次性日志块外，记录建视图失败避免每帧重试。
+        slot->uav.Reset();
+        slot->src = output_target;
+        slot->valid = true;
+        slot->tick = ++inst.direct_out_tick;
         return nullptr;
     }
     slot->src = output_target;
     slot->uav = view;
+    slot->valid = true;
     slot->tick = ++inst.direct_out_tick;
     if (!inst.direct_out_ok_logged)
     {
@@ -5145,10 +5307,14 @@ static ID3D11UnorderedAccessView *resolve_direct_output_uav(NgxInstance &inst,
 
 // 2026-12-20（优化 A）：无直写 UAV 时的 fail-open 回退 —— 按需懒建 output_pq 中间纹理 + typed UAV
 // （纹理规格与改前 create_pool 急切创建块逐字段一致）；任一步失败成对回滚，绝不留下半初始化资源。
+// 2026-12-20（本批新增）：纹理/UAV 创建失败后置 output_pq_fallback_failed 锁存（上游 a619fe2 无此锁存），后续帧直接返回 false，
+// 避免每帧反复分配/销毁 ~33 MB 纹理；仅随池重置（release_pool_resources）或进程退出复位。
 static bool ensure_output_pq_fallback(NgxInstance &inst)
 {
     if (inst.output_pq && inst.output_pq_uav)
         return true;
+    if (inst.output_pq_fallback_failed)
+        return false;
     if (!g_device)
     {
         log_ngx_error_throttled<log_throttle_slot::Slot::PqEncodeFail>(
@@ -5172,6 +5338,7 @@ static bool ensure_output_pq_fallback(NgxInstance &inst)
         if (FAILED(hr) || !inst.output_pq)
         {
             inst.output_pq.Reset();
+            inst.output_pq_fallback_failed = true;
             log_ngx_error_throttled<log_throttle_slot::Slot::PqEncodeFail>(
                 L"ngx_core pq_encode_fail reason=fallback_tex hr=0x%08X size=%ux%u",
                 static_cast<unsigned>(hr), inst.dw, inst.dh);
@@ -5188,8 +5355,10 @@ static bool ensure_output_pq_fallback(NgxInstance &inst)
         if (FAILED(hr) || !inst.output_pq_uav)
         {
             // 2026-12-20（优化 A）：UAV 失败成对回滚，绝不留下半初始化的 output_pq。
+            // 2026-12-20（本批新增）：同时锁存失败，避免每帧重建 33 MB 纹理。
             inst.output_pq_uav.Reset();
             inst.output_pq.Reset();
+            inst.output_pq_fallback_failed = true;
             log_ngx_error_throttled<log_throttle_slot::Slot::PqEncodeFail>(
                 L"ngx_core pq_encode_fail reason=fallback_uav hr=0x%08X",
                 static_cast<unsigned>(hr));
@@ -5288,8 +5457,8 @@ static bool dispatch_depth_motion_and_opt_pq(ID3D11DeviceContext *ctx, const ffx
                                 inst.color_src_w == inst.depth_src_w &&
                                 inst.color_src_h == inst.depth_src_h;
         if (same_color &&
-            ngxshaders::dispatch_merged_pq_cs(ctx, inst.depth_src_srv.Get(), inst.motion_src_srv.Get(),
-                                              inst.color_src_srv.Get(), inst.cb.Get(),
+            ngxshaders::dispatch_merged_pq_cs(ctx, inst.depth_src_srv, inst.motion_src_srv,
+                                              inst.color_src_srv, inst.cb.Get(),
                                               inst.depth_uav.Get(), inst.motion_uav.Get(),
                                               inst.reactive_uav.Get(), inst.color_uav.Get(),
                                               inst.rw, inst.rh))
@@ -5310,15 +5479,15 @@ static bool dispatch_depth_motion_and_opt_pq(ID3D11DeviceContext *ctx, const ffx
     // 未命中或派发失败：回退原 dispatch_merged_cs / 独立 depth + motion 派发。
     if (ngxshaders::merged_available() && inst.cb && same_dm)
     {
-        ngxshaders::dispatch_merged_cs(ctx, inst.depth_src_srv.Get(), inst.motion_src_srv.Get(),
+        ngxshaders::dispatch_merged_cs(ctx, inst.depth_src_srv, inst.motion_src_srv,
                                        inst.cb.Get(), inst.depth_uav.Get(), inst.motion_uav.Get(),
                                        inst.reactive_uav.Get(), inst.rw, inst.rh);
     }
     else
     {
-        ngxshaders::dispatch_depth_cs(ctx, inst.depth_src_srv.Get(), inst.cb.Get(),
+        ngxshaders::dispatch_depth_cs(ctx, inst.depth_src_srv, inst.cb.Get(),
                                       inst.depth_uav.Get(), inst.rw, inst.rh);
-        ngxshaders::dispatch_motion_cs(ctx, inst.motion_src_srv.Get(), inst.motion_cb.Get(),
+        ngxshaders::dispatch_motion_cs(ctx, inst.motion_src_srv, inst.motion_cb.Get(),
                                        inst.motion_uav.Get(), inst.reactive_uav.Get(),
                                        inst.rw, inst.rh);
     }
@@ -6882,13 +7051,14 @@ bool should_release_all()
 // ============================================================================
 // 由 DllMain(DLL_PROCESS_DETACH, reserved != nullptr) 调用，执行时机严格早于 MSVC CRT
 // 运行文件级静态对象析构函数（~NgxInstance / ~ComPtr）。无锁、零 I/O、零 COM 调用：
-// 仅将本 TU 26 个文件级 ComPtr、NgxShaders TU 11 个 CS ComPtr（合 37 个）置空剥离
+// 仅将本 TU 47 个文件级 ComPtr（含 g_device）、NgxShaders TU 11 个 CS ComPtr（合 58 个）置空剥离
 // （另含诊断 TU 13 个），由 OS 随进程退出统一回收，避免在 Loader Lock 下调用已卸载或被强停
 // 线程持锁的 D3D11/驱动 Release() 引发退出挂死或崩溃。
 // 不碰 g_release_all；reserved == nullptr（动态 FreeLibrary）不调用本函数，静态析构照常释放。
 void detach_on_process_exit() noexcept
 {
-    // 1) g_inst 内 25 个 ComPtr（6 纹理 + 5 UAV + 4 SRV + 2 CB + 4 槽直写缓存 ×2）
+    // 1) g_inst 内 46 个 ComPtr
+    //    （6 纹理 + 5 UAV + 1 SRV + 2 CB + 4 槽直写×2 + 3×4 槽输入 SRV×2）
     (void)g_inst.color.Detach();
     (void)g_inst.depth.Detach();
     (void)g_inst.motion.Detach();
@@ -6901,9 +7071,6 @@ void detach_on_process_exit() noexcept
     (void)g_inst.output_srv.Detach();
     (void)g_inst.output_pq.Detach();
     (void)g_inst.output_pq_uav.Detach();
-    (void)g_inst.depth_src_srv.Detach();
-    (void)g_inst.motion_src_srv.Detach();
-    (void)g_inst.color_src_srv.Detach();
     (void)g_inst.cb.Detach();
     (void)g_inst.motion_cb.Detach();
     // 2026-12-20（优化 A）：直写 UAV 4 槽缓存（Loader Lock 下零 COM Release，仅 Detach 剥离）
@@ -6912,14 +7079,50 @@ void detach_on_process_exit() noexcept
         (void)entry.src.Detach();
         (void)entry.uav.Detach();
         entry.tick = 0;
+        entry.valid = false;
     }
+    // 2026-12-20（照上游 a619fe2）：输入 SRV 3 组 4 槽 LRU 缓存（Loader Lock 下零 COM Release，仅 Detach 剥离）
+    for (SrcSrvSlot &slot : g_inst.depth_src_srvs)
+    {
+        (void)slot.src.Detach();
+        (void)slot.srv.Detach();
+        slot.w = 0;
+        slot.h = 0;
+        slot.tick = 0;
+    }
+    for (SrcSrvSlot &slot : g_inst.motion_src_srvs)
+    {
+        (void)slot.src.Detach();
+        (void)slot.srv.Detach();
+        slot.w = 0;
+        slot.h = 0;
+        slot.tick = 0;
+    }
+    for (SrcSrvSlot &slot : g_inst.color_src_srvs)
+    {
+        (void)slot.src.Detach();
+        (void)slot.srv.Detach();
+        slot.w = 0;
+        slot.h = 0;
+        slot.tick = 0;
+    }
+    g_inst.depth_src_srv = nullptr;
+    g_inst.motion_src_srv = nullptr;
+    g_inst.color_src_srv = nullptr;
+    g_inst.depth_src_tick = 0;
+    g_inst.motion_src_tick = 0;
+    g_inst.color_src_tick = 0;
+    g_inst.depth_src_w = 0;
+    g_inst.depth_src_h = 0;
+    g_inst.motion_src_w = 0;
+    g_inst.motion_src_h = 0;
+    g_inst.color_src_w = 0;
+    g_inst.color_src_h = 0;
+    g_inst.output_pq_fallback_failed = false;
     g_inst.direct_out_tick = 0;
     g_inst.direct_out_logged = false;
     g_inst.direct_out_ok_logged = false;
     g_inst.merged_pq_logged = false;
-    g_inst.color_src_w = 0;
-    g_inst.color_src_h = 0;
-    g_inst.color_src_last    = nullptr;
     g_inst.uw                = 0;
     g_inst.uh                = 0;
     g_inst.downsample_needed = false;
