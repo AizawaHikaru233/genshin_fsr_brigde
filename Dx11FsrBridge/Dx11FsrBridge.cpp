@@ -1010,7 +1010,7 @@ std::unordered_map<std::uint64_t, std::vector<std::uint8_t>> g_buffer_snapshots;
 std::mutex g_osd_mutex;
 std::wstring g_osd_text = L"Dx11FsrBridge\n正在初始化";
 std::atomic_bool g_osd_running { false };
-HWND g_osd_window = nullptr;
+std::atomic<HWND> g_osd_window { nullptr };
 HANDLE g_osd_thread = nullptr;
 #endif
 std::mutex g_mode_mutex;
@@ -4249,7 +4249,7 @@ void set_osd_text(const std::wstring &text)
         g_osd_text = text;
     }
 
-    HWND window = g_osd_window;
+    HWND window = g_osd_window.load(std::memory_order_acquire);
     if (window != nullptr)
         InvalidateRect(window, nullptr, TRUE);
 }
@@ -4383,9 +4383,12 @@ DWORD WINAPI osd_thread_proc(LPVOID)
         nullptr);
 
     if (hwnd == nullptr)
+    {
+        UnregisterClassW(class_name, g_module);
         return 0;
+    }
 
-    g_osd_window = hwnd;
+    g_osd_window.store(hwnd, std::memory_order_release);
     SetLayeredWindowAttributes(hwnd, 0, 220, LWA_ALPHA);
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     SetTimer(hwnd, 1, 250, nullptr);
@@ -4397,9 +4400,10 @@ DWORD WINAPI osd_thread_proc(LPVOID)
         DispatchMessageW(&msg);
     }
 
-    g_osd_window = nullptr;
+    g_osd_window.store(nullptr, std::memory_order_release);
     if (IsWindow(hwnd))
         DestroyWindow(hwnd);
+    UnregisterClassW(class_name, g_module);
     return 0;
 }
 
@@ -4410,6 +4414,8 @@ void start_osd()
 
     g_osd_running = true;
     g_osd_thread = CreateThread(nullptr, 0, osd_thread_proc, nullptr, 0, nullptr);
+    if (g_osd_thread == nullptr)
+        g_osd_running = false;
 }
 
 void update_osd_from_dispatch(std::uint32_t phase, UINT group_x, UINT group_y, UINT group_z)
@@ -19286,6 +19292,19 @@ void initialize()
 #endif
     load_config();
 
+    // 进程匹配确认必须在 preload 之前：不匹配宿主进程不应加载 provider DLL，
+    // 也应避免在 DllMain attach 链内对无关进程产生副作用。
+    if (!process_matches())
+        return;
+
+    // 进程驻留契约：命中目标进程后显式 pin 本模块，阻止外部 FreeLibrary 在没有
+    // quiescence 保证的情况下解除映射，避免 IAT/vtable/RenderScaleMenu/stub 回调落入已卸载内存。
+    {
+        HMODULE pinned_self = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           reinterpret_cast<LPCWSTR>(&initialize), &pinned_self);
+    }
+
     // 不再做显卡型号识别/402c 双路径——所有显卡统一 preload 默认 provider
     // （Ffx12DllPath，默认 payload\AMD\amd_fidelityfx_upscaler_dx12.dll），
     // provider 的 ffxQueryDescGetVersions 按 GPU 能力返回最高支持版本，降级链 4→3→2 兜底。
@@ -19295,9 +19314,6 @@ void initialize()
     {
         ffx12::preload(g_config.ffx12_dll_path.c_str()); // 唯一标准名 = 默认 provider
     }
-
-    if (!process_matches())
-        return;
 
     // 日志器初始化（替代旧的 reset_log 直接截断文件）：由日志器统一管理
     // 多 sink / 等级+分类过滤 / 异步写盘 / 轮转。
@@ -19691,10 +19707,11 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         // 与 atexit_final_* 的时间戳合起来，可核对"DETACH 体在前、atexit 在后"这一顺序。
         tjtrace::write("detach_enter", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
         // 这里**只做 loader-lock 安全的事**：
-        //   - il2cpp_callsite::shutdown()：VirtualProtect/VirtualFree + 清实例表
-        //     （后者用 `try_lock`，拿不到就放弃 —— 见其内部注释）；
-        //   - blog::shutdown()：只 join 自己的写线程 + 关文件，不碰 loader，安全。
-        // 真正的 D3D12/COM 释放交给 atexit 的 final_shutdown()。
+        //   - il2cpp_callsite::shutdown()：校验后还原 patch，但刻意保留三个 stub 不 VirtualFree
+        //     （避免已有线程在 stub 内执行时跳入已释放内存）；实例表用 `try_lock`。
+        //   - blog::shutdown()：writer 使用 detach，仅做有界轮询（最多两段 500ms）与 try_lock，
+        //     不 join 线程，避免 DllMain 死锁。
+        // 进程终止时 FFX/NGX 释放刻意跳过；atexit 的 final_shutdown() 只收尾日志器。
         //
         // ⚠️ 2026-09-20（实机回归：窗口已关但进程残留）：本分支内的任何调用
         // **都不得阻塞式取锁**。`il2cpp_callsite::shutdown()` 内部曾用 `lock_guard`
@@ -19727,8 +19744,10 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         volumetric_cloud_unlock::shutdown();
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
         {
-            std::lock_guard lock(g_ps_trace_mutex);
-            if (g_ps_trace_stream.is_open())
+            // DllMain(DETACH) 不得阻塞等 g_ps_trace_mutex：渲染线程可能正在持锁写文件，
+            // 拿不到锁直接放弃收尾以保持 loader-lock 纪律。
+            std::unique_lock lock(g_ps_trace_mutex, std::try_to_lock);
+            if (lock.owns_lock() && g_ps_trace_stream.is_open())
             {
                 g_ps_trace_stream.flush();
                 g_ps_trace_stream.close();
@@ -19737,8 +19756,13 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
 #endif
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
         g_osd_running = false;
-        if (g_osd_window != nullptr)
-            PostMessageW(g_osd_window, WM_CLOSE, 0, 0);
+        if (HWND osd = g_osd_window.load(std::memory_order_acquire))
+            PostMessageW(osd, WM_CLOSE, 0, 0);
+        if (g_osd_thread != nullptr)
+        {
+            CloseHandle(g_osd_thread);
+            g_osd_thread = nullptr;
+        }
 #endif
         // 排空并关闭日志文件。即使 atexit 因宿主直接 TerminateProcess 而没跑到，
         // 尾部日志也已经落盘。

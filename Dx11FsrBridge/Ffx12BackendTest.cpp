@@ -263,13 +263,13 @@ int run_test_body(int argc, char **argv)
 
     g_color = make_tex(k_render_w, k_render_h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE);
     g_depth = make_tex(k_render_w, k_render_h, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_SHADER_RESOURCE);
-    g_motion = make_tex(k_render_w, k_render_h, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE);
+    g_motion = make_tex(k_render_w, k_render_h, DXGI_FORMAT_R10G10B10A2_UNORM, D3D11_BIND_SHADER_RESOURCE);
     g_output = make_tex(k_display_w, k_display_h, DXGI_FORMAT_R8G8B8A8_UNORM,
                         D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
     CHECK(g_color && g_depth && g_motion && g_output, "game textures");
     fill_gradient(g_color, DXGI_FORMAT_R8G8B8A8_UNORM);
     fill_gradient(g_depth, DXGI_FORMAT_R32_FLOAT);
-    fill_gradient(g_motion, DXGI_FORMAT_R16G16_FLOAT);
+    fill_gradient(g_motion, DXGI_FORMAT_R10G10B10A2_UNORM);
     g_ctx->Flush();
 
     ffx12::set_sdk_dll_path(sdk_dll.c_str());

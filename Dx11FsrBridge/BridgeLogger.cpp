@@ -51,7 +51,7 @@ std::vector<std::string> g_queue;
 std::size_t g_queue_capacity = 8192;   // init() 设置；init 之前不写队列
 std::size_t g_head = 0;   // 读
 std::size_t g_tail = 0;   // 写
-std::size_t g_size = 0;
+std::atomic<std::size_t> g_size { 0 }; // 原子化：shutdown() 免锁读取队列是否为空，避免持锁线程已死时卡在 g_queue_mutex
 std::atomic<std::uint64_t> g_dropped { 0 };
 
 std::mutex g_queue_mutex;
@@ -224,8 +224,8 @@ void writer_loop()
         {
             std::unique_lock<std::mutex> lock(g_queue_mutex);
             g_queue_cv.wait_for(lock, std::chrono::milliseconds(200),
-                                [] { return g_size != 0 || !g_alive.load(std::memory_order_relaxed); });
-            if (g_size == 0)
+                                [] { return g_size.load(std::memory_order_acquire) != 0 || !g_alive.load(std::memory_order_relaxed); });
+            if (g_size.load(std::memory_order_relaxed) == 0)
             {
                 if (!g_alive.load(std::memory_order_relaxed))
                     break;   // 队列已排空且收到停止信号：走统一收尾
@@ -234,7 +234,7 @@ void writer_loop()
             line = std::move(g_queue[g_head]);
             g_queue[g_head].clear();
             g_head = (g_head + 1) % g_queue_capacity;
-            --g_size;
+            g_size.fetch_sub(1, std::memory_order_release);
         }
         {
             std::lock_guard<std::timed_mutex> lock(g_file_mutex);
@@ -359,17 +359,17 @@ void push(std::string &&line)
 {
     {
         std::lock_guard<std::mutex> lock(g_queue_mutex);
-        if (g_size == g_queue_capacity)
+        if (g_size.load(std::memory_order_relaxed) == g_queue_capacity)
         {
             // 队列满：丢最旧一条（保证调用线程永不阻塞；丢的是最老的诊断，不是最新的）
             g_queue[g_head].clear();
             g_head = (g_head + 1) % g_queue_capacity;
-            --g_size;
+            g_size.fetch_sub(1, std::memory_order_release);
             g_dropped.fetch_add(1, std::memory_order_relaxed);
         }
         g_queue[g_tail] = std::move(line);
         g_tail = (g_tail + 1) % g_queue_capacity;
-        ++g_size;
+        g_size.fetch_add(1, std::memory_order_release);
     }
     g_queue_cv.notify_one();
 }
@@ -506,7 +506,7 @@ void init(const Config &config)
         g_queue.assign(g_queue_capacity, std::string {});
         g_head = 0;
         g_tail = 0;
-        g_size = 0;
+        g_size.store(0, std::memory_order_release);
     }
 
     // 定期 flush 的状态：**写线程启动之前、持锁状态下**初始化（判据"距上次 flush 是否
@@ -583,11 +583,10 @@ void shutdown()
     const std::uint64_t drain_deadline = GetTickCount64() + 500;
     for (;;)
     {
-        {
-            std::lock_guard<std::mutex> lock(g_queue_mutex);
-            if (g_size == 0)
-                break;
-        }
+        // 免锁读取 g_size：若持锁线程已异常终止而 g_queue_mutex 未释放，
+        // 仍能保证本停机路径严格有界不卡死 loader lock。
+        if (g_size.load(std::memory_order_acquire) == 0)
+            break;
         if (GetTickCount64() >= drain_deadline)
             break;
         Sleep(2);

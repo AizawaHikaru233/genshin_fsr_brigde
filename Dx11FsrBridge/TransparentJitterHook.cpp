@@ -479,6 +479,20 @@ bool install(std::uint64_t exe_base, const Config &cfg, const char **out_reason)
     return true;
 }
 
+// MSVC SEH 隔离：目标页可能在运行期被卸载或改写，
+// restore 前的裸 memcmp 需放在无析构对象的 C 风格 helper 里。
+static bool safe_memcmp_equal_tj(const void *a, const void *b, std::size_t len) noexcept
+{
+    __try
+    {
+        return std::memcmp(a, b, len) == 0;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
 void shutdown()
 {
     // 2026-11-23（诊断探针）：入口埋点。active **必须在下面的 exchange 之前读** ——
@@ -511,7 +525,8 @@ void shutdown()
         p("tj_restore_begin", 0, 0, 0ull, 0ull);
     std::uint8_t expected[k_patch_len] {};
     build_jmp_patch(expected, k_patch_len, g_stub);
-    if (std::memcmp(g_target, expected, k_patch_len) == 0)
+    bool restored = false;
+    if (safe_memcmp_equal_tj(g_target, expected, k_patch_len))
     {
         DWORD old_protect = 0;
         if (perf_probe::virtual_protect_counted(g_target, k_patch_len, PAGE_EXECUTE_READWRITE, &old_protect))
@@ -519,6 +534,7 @@ void shutdown()
             std::memcpy(g_target, g_saved, k_patch_len);
             perf_probe::virtual_protect_counted(g_target, k_patch_len, old_protect, &old_protect);
             perf_probe::flush_instruction_cache_counted(GetCurrentProcess(), g_target, k_patch_len);
+            restored = true;
         }
     }
 
@@ -529,7 +545,7 @@ void shutdown()
     // 刷指令缓存）**之后**、两指针清空**之前**。与 tj_restore_begin 成对：只有 begin 没有 done
     // ⇒ 卡在还原段里（SEH 或 VirtualProtect 挂住），而不是"没走到这里"。
     if (auto p = g_probe_sink.load(std::memory_order_acquire))
-        p("tj_restore_done", 0, 0, 0ull, 0ull);
+        p("tj_restore_done", restored ? 1 : 0, 0, 0ull, 0ull);
     g_target = nullptr;
     g_stub = nullptr;
 

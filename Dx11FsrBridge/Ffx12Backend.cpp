@@ -69,17 +69,13 @@ std::atomic<bool> g_process_exiting { false };
 std::atomic<bool> g_shutting_down { false };
 
 ComPtr<ID3D11Device> g_d11dev;
-ComPtr<ID3D11On12Device2> g_on12dev;
 ComPtr<ID3D12Device> g_d12dev;
 ComPtr<ID3D12CommandQueue> g_queue;
-ComPtr<ID3D12CommandAllocator> g_allocator;
-ComPtr<ID3D12GraphicsCommandList> g_cmdlist;
 ComPtr<ID3D12Fence> g_fence;
 HANDLE g_fence_event = nullptr;
 UINT64 g_fence_value = 0;
 bool g_dx11on12_available = false;
 bool g_gpu_only_transport_available = false;
-bool g_uses_on12_queue = false;   // 恒 false：On12 引导路径已移除（保留供 interop 上报）
 
 // 异步交叠（async upscale）：
 //   true（默认）= dispatch 只提交 FFX（不等待），Present 前 finish_pending
@@ -132,6 +128,7 @@ struct On12CommandSlot
 {
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> list;
+    HANDLE fence_event = nullptr;
     UINT64 fence_value = 0;
 };
 std::array<On12CommandSlot, 3> g_on12_command_slots {};
@@ -172,6 +169,7 @@ static std::uint64_t qpc_us()
 // ffx-api runtime entry points.  Keeping the module loaded for the lifetime of
 // every context is required because the provider owns the temporal history.
 HMODULE g_sdk_module = nullptr;
+bool g_sdk_module_owned = false; // true = 该引用由 init_locked 兜底 LoadLibrary 单独拥有；false = g_preloaded 借用
 struct RuntimeFns
 {
     PfnFfxCreateContext create = nullptr;
@@ -417,7 +415,6 @@ void sdk_message_cb(std::uint32_t type, const wchar_t *message)
 }
 
 // 遗留共享纹理 + P2 诊断镜像（见上）
-SharedTex g_tex_depth; // 遗留：legacy SHARED 深度（live 路径无写入点，保留以免动旧释放路径）
 // P2：原先的 g_tex_color/g_tex_motion/g_tex_output 全局单份已搬进 SdkContext::res。
 // 下面两个是**诊断镜像**（debug_output_texture / debug_color_texture 用），指向"最近一次
 // 派发"那个实例的纹理；持引用，避免实例被 LRU 驱逐后留下悬空指针。
@@ -537,121 +534,17 @@ BackendKind g_backend = BackendKind::Native;   // 初值 Native = 改造前行�
 
 
 // 读取 D3D12 info queue 消息（诊断；正式版不编译）
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-static void drain_info_queue();
 
-// 读取 D3D12 info queue 消息并追加到 SDK 消息缓冲（诊断）
-static void drain_info_queue()
-{
-    if (!g_info_queue)
-        return;
-    try
-    {
-        const UINT64 n = g_info_queue->GetNumStoredMessages();
-        if (n == 0)
-            return;
-        for (UINT64 i = 0; i < n && i < 64; ++i) // P0-3 可观测性：原 8 条截断，扩到 64
-        {
-            SIZE_T len = 0;
-            g_info_queue->GetMessage(static_cast<UINT>(i), nullptr, &len);
-            if (len == 0)
-                continue;
-            std::vector<std::uint8_t> buf(len);
-            D3D12_MESSAGE *msg = reinterpret_cast<D3D12_MESSAGE *>(buf.data());
-            if (SUCCEEDED(g_info_queue->GetMessage(static_cast<UINT>(i), msg, &len)) && msg->pDescription)
-            {
-                std::wstring wmsg;
-                const int wlen = MultiByteToWideChar(CP_UTF8, 0, msg->pDescription, -1, nullptr, 0);
-                if (wlen > 1)
-                {
-                    wmsg.resize(static_cast<std::size_t>(wlen) - 1);
-                    MultiByteToWideChar(CP_UTF8, 0, msg->pDescription, -1, wmsg.data(), wlen);
-                }
-                else
-                {
-                    wmsg = L"<d3d12 msg>";
-                }
-                std::lock_guard lock(g_sdk_msg_mutex);
-                if (g_sdk_messages.size() < 8192)
-                {
-                    if (!g_sdk_messages.empty())
-                        g_sdk_messages += L" | ";
-                    g_sdk_messages += L"[D3D12] ";
-                    g_sdk_messages += wmsg;
-                }
-            }
-        }
-        g_info_queue->ClearStoredMessages();
-    }
-    catch (...)
-    {
-    }
-}
-#endif
 
-// ---- motion 解码 compute pass（R10G10B10A2 平方编码 → R16G16_FLOAT）----
-// 游戏 FSR2 accumulate shader（0x78057A29AF6C2D99）的 motion 解码（反汇编实证）：
-//   d = raw - 0.498039;  mv = -sign(d) * 4 * d^2     （平方编码：小运动压缩、大运动放大）
-// 之前用线性解码 c.rg*2-1 在中速运动时补偿约 5 倍过大 → 历史采样超前 → 边缘闪烁。
-// mvscale 保持负号（游戏重投影 = UV - mv；FSR2 = UV + mv*scale，两者经 scale 归一化后等价）。
-static const char *g_mv_decode_hlsl = R"(
-RWTexture2D<float2> out_mv : register(u0);
-Texture2D<float4> in_mv  : register(t0);
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID)
-{
-    #if defined(FFX12_MOTION_DECODE_TEST)
-    out_mv[id.xy] = float2(0.5, 0.5); // 金丝雀：常数输出，忽略输入——判 pass 是否执行
-    #else
-    float4 c = in_mv.Load(int3(id.xy, 0));
-    float2 d = c.rg - 0.498039;
-    out_mv[id.xy] = -sign(d) * (4.0 * d * d);
-    #endif
-}
-)";
-
-ComPtr<ID3D12Resource> g_tex_motion_cvt;        // R16G16_FLOAT render 尺寸（UAV）
-ComPtr<ID3D12Resource> g_up_motion_cvt;         // CPU 解码后的 R16G16_FLOAT upload buffer
-void *g_up_motion_cvt_ptr = nullptr;
-UINT g_up_motion_cvt_pitch = 0;
-ComPtr<ID3D12DescriptorHeap> g_mv_heap;         // [SRV(motion源), UAV(cvt)]，shader-visible
-UINT g_mv_heap_inc = 0;
-// 2026-09-19：删除 g_mv_rs —— 声明后从未创建或使用，
-// 仅在两行注释里被当作"布局参考"提及。该 heap 的实际布局在创建处（下方）明确指定。
+// ---- D3D11 侧 motion 解码内置 HLSL 位于下方，此处的 D3D12 motion/PQ/canary/CPU-staging 遗留路径已移除 ----
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
 bool g_motion_decode_test = false;
 #endif
-D3D12_RESOURCE_STATES g_motion_src_state = D3D12_RESOURCE_STATE_COMMON;  // 共享源（D3D11 互操作）
 
-// ---- PQ 颜色空间（游戏 color 为 HDR10 PQ 编码，FSR2 需线性 HDR）----
-// 输入：PqToLinear 解码 → FSR2（HDR flag）；输出：LinearToPq 编码 → r1。
-ComPtr<ID3D12Resource> g_tex_color_linear;     // R16G16B16A16_FLOAT render 尺寸（PQ 解码结果）
-ComPtr<ID3D12Resource> g_tex_output_linear;    // R16G16B16A16_FLOAT display 尺寸（FSR2 线性输出）
-ComPtr<ID3D12DescriptorHeap> g_pq_in_heap;     // [SRV(color源), UAV(color_linear)]
-ComPtr<ID3D12DescriptorHeap> g_pq_out_heap;    // [SRV(output_linear), UAV(输出共享)]
-// 2026-09-19：删除 g_pq_rs（声明后从未创建/使用）与 g_pq_encode_pso
-// （仅声明 + 在 shutdown 里 Reset，从未创建）。PQ 编解码已改为不使用独立根签名/PSO。
+// 诊断采样（保留公开 get_output_samples / get_chain_samples 接口）
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
 bool g_output_mark = false;                    // 输出标记开关（诊断）
 bool g_decode_test = false;                    // 解码常数注入测试（诊断：判断 pass 执行 vs SRV 读）
-#endif
-D3D12_RESOURCE_STATES g_color_linear_state = D3D12_RESOURCE_STATE_COMMON;
-D3D12_RESOURCE_STATES g_output_linear_state = D3D12_RESOURCE_STATE_COMMON;
-UINT g_pq_heap_inc = 0;
-
-// ---- 输出落地修复（P0-1 根因，2026-08-24 逆向实证）----
-// 游戏侧累计读回全 0 的根因：g_tex_output 是 D3D11 legacy SHARED（非 NT handle）纹理，
-// 在 D3D12 侧仅支持 COMMON 状态访问；原先 PQ 编码 pass 将其 barrier 到 UNORDERED_ACCESS
-// 做 UAV 写 → 写不落地（连 OutputMark 无条件红标记区都读 0，执行链审计通过 → 写目标异常）。
-// 修复：PQ 编码改写到 D3D12 自有 UAV 纹理 g_tex_output_enc（合法）→ readback buffer →
-// CPU → D3D11 UpdateSubresource 写入共享纹理 g_tex_output.d11（跨 API 无状态风险）。
-ComPtr<ID3D12Resource> g_tex_output_enc;        // D3D12 自有，格式=共享输出格式（UAV 合法）
-ComPtr<ID3D12Resource> g_output_readback;       // READBACK heap（rowPitch×height）
-UINT g_output_readback_row_pitch = 0;
-D3D12_RESOURCE_STATES g_output_enc_state = D3D12_RESOURCE_STATE_COMMON;
-DXGI_FORMAT g_output_enc_format = DXGI_FORMAT_R8G8B8A8_UNORM;
-// E1 诊断 + 链中点二分采样（正式版不编译：OutputSamples/ChainSamples/readback 全部移除）
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
 struct OutputSamples
 {
     std::uint32_t raw[5] = {};
@@ -680,84 +573,7 @@ struct ChainSamples
     bool valid = false;
 };
 ChainSamples g_chain_samples;
-ComPtr<ID3D12Resource> g_rb_motion_cvt;    // readback（render 尺寸 R16G16_FLOAT）
-ComPtr<ID3D12Resource> g_rb_color_linear;  // readback（render 尺寸 R16G16B16A16_FLOAT）
-ComPtr<ID3D12Resource> g_rb_output_linear; // readback（display 尺寸 R16G16B16A16_FLOAT）
-ComPtr<ID3D12Resource> g_rb_color_own;     // readback（render 尺寸 R10G10B10A2）
-ComPtr<ID3D12Resource> g_rb_depth_own;     // readback（render 尺寸 R32_FLOAT）
-ComPtr<ID3D12Resource> g_rb_motion_own;    // readback（render 尺寸 R10G10B10A2）
-UINT g_rb_motion_cvt_pitch = 0;
-UINT g_rb_color_linear_pitch = 0;
-UINT g_rb_output_linear_pitch = 0;
-UINT g_rb_color_own_pitch = 0;
-UINT g_rb_depth_own_pitch = 0;
-UINT g_rb_motion_own_pitch = 0;
 #endif
-
-// 标记目标纹理的 D3D12 侧（enc）状态跟踪。原版本标记 PSO/HLSL 已移除
-// （它们从未被创建，marker_pso_for_version 也无调用点），但**堆仍在用**：
-// ensure_marker_heap_for 会为 enc 建 shader-visible 描述符堆。
-// 2026-09-19：删除 g_marker_enc_state —— 只有赋值、**从未被读取**，
-// 是随 PSO/HLSL 一并移除后的残留状态跟踪。
-ComPtr<ID3D12DescriptorHeap> g_marker_heap;
-
-// 版本标记堆创建（起 CPU/On12/GPU-interop 共用；定义在
-// ensure_output_landing_resources 之后）。enc 为标记目标纹理的 D3D12 侧。
-bool ensure_marker_heap_for(ID3D12Resource *enc);
-
-// ---- 金丝雀（2026-08-24 ）：常数 compute 写 64×64 自有纹理（正式版不编译）----
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-// 不依赖任何输入；读回 0xFFC08040（R=64,G=128,B=192,A=255 小端）= cmdlist 执行 + 自有 UAV + readback 全通。
-static const char *g_canary_hlsl = R"(
-RWTexture2D<float4> out_c : register(u0);
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID)
-{
-    out_c[id.xy] = float4(0.25, 0.5, 0.75, 1.0);
-}
-)";
-ComPtr<ID3D12Resource> g_canary_tex;       // 64×64 R8G8B8A8_UNORM（UAV）
-ComPtr<ID3D12Resource> g_canary_rb;        // readback
-ComPtr<ID3D12DescriptorHeap> g_canary_heap; // [UAV(canary)]
-ComPtr<ID3D12PipelineState> g_canary_pso;
-D3D12_RESOURCE_STATES g_canary_state = D3D12_RESOURCE_STATE_COMMON;
-UINT g_canary_pitch = 0;
-#endif
-
-// enc 清除金丝雀：编码前 ClearUnorderedAccessViewFloat(enc, 灰) ——读回灰色=clear 执行但编码未写；
-// 红色（mark）=编码写了；0=clear 都没执行（cmdlist 空转/未执行）。
-D3D12_GPU_DESCRIPTOR_HANDLE g_pq_out_uav_gpu {};
-D3D12_CPU_DESCRIPTOR_HANDLE g_pq_out_uav_cpu {};
-ComPtr<ID3D12DescriptorHeap> g_pq_out_cpu_heap; // 非 shader-visible（CPU 可读）：clear 的 CPU 句柄必须来自此类堆
-
-// ---- 输入 CPU 中转（2026-08-24 legacy 共享 SRV 读返回 0 实证）----
-// 金丝雀证明自有纹理 UAV/SRV/readback 全通；解码输出全 0 的唯一解释 = 共享纹理在 D3D12 读为 0。
-// 修复：输入不再经 D3D12 读共享纹理——D3D11 staging 读游戏输入（samples 已证明可行）
-// → CPU → D3D12 upload buffer → CopyTextureRegion 到自有输入纹理 → 链全部消费自有纹理。
-// 深度特别处理（2026-08-24 ）：R32G8X24_TYPELESS 的 D3D12 拷贝 footprint 为 4BPP
-// （深度平面；G8X24 是独立 stencil 平面）——若按 8BPP 行距 memcpy 会越界写（已实证 AV）。
-// 深度走提取路径：staging 保持 R32G8X24（匹配游戏），memcpy 每像素取前 4B 深度 → R32_FLOAT
-// 自有纹理/上传（4BPP，与 D3D12 footprint 一致）。
-ComPtr<ID3D12Resource> g_tex_color_own;      // 自有输入（R10G10B10A2，游戏格式）
-ComPtr<ID3D12Resource> g_tex_depth_own;      // 自有输入（R32_FLOAT，深度提取后 4BPP）
-ComPtr<ID3D12Resource> g_tex_motion_own;     // 自有输入（R10G10B10A2，游戏格式）
-// reactive 只由 CPU 从 motion.z 提取并作为 SRV 上传；不要再接入 motion decode 的 UAV/root-signature 路径。
-ComPtr<ID3D12Resource> g_tex_reactive_own;   // R8_UNORM，render-size
-ComPtr<ID3D12Resource> g_tex_transparency_own; // R8_UNORM，render-size
-ComPtr<ID3D12Resource> g_up_color, g_up_depth, g_up_motion, g_up_reactive, g_up_transparency; // upload buffers
-void *g_up_color_ptr = nullptr, *g_up_depth_ptr = nullptr, *g_up_motion_ptr = nullptr,
-     *g_up_reactive_ptr = nullptr, *g_up_transparency_ptr = nullptr;
-UINT g_up_color_pitch = 0, g_up_depth_pitch = 0, g_up_motion_pitch = 0, g_up_reactive_pitch = 0,
-     g_up_transparency_pitch = 0;
-ComPtr<ID3D11Texture2D> g_stage_color, g_stage_depth, g_stage_motion, g_stage_transparency; // D3D11 staging（CPU 读）
-UINT g_stage_color_pitch = 0, g_stage_depth_pitch = 0, g_stage_motion_pitch = 0, g_stage_transparency_pitch = 0;
-D3D12_RESOURCE_STATES g_color_own_state = D3D12_RESOURCE_STATE_COMMON;
-D3D12_RESOURCE_STATES g_depth_own_state = D3D12_RESOURCE_STATE_COMMON;
-D3D12_RESOURCE_STATES g_motion_own_state = D3D12_RESOURCE_STATE_COMMON;
-D3D12_RESOURCE_STATES g_reactive_own_state = D3D12_RESOURCE_STATE_COMMON;
-D3D12_RESOURCE_STATES g_transparency_own_state = D3D12_RESOURCE_STATE_COMMON;
-// cmdlist 开关状态（N1 良性噪音修复：1004 行防御性 Close 每帧对已关闭列表调 Close → E_FAIL + 调试消息）
-bool g_cmdlist_open = false;
 
 // SDK 诊断注记（追加到 g_sdk_messages，随 sdk_msgs 上日志）
 static void sdk_note(const wchar_t *fmt, ...)
@@ -858,35 +674,13 @@ static void sdk234_step(const char *step)
 #endif
 }
 
-// 步进日志附参（memcpy 边界等）
-static void sdk234_info(const char *fmt, ...)
-{
+// 步进日志附参与异常过滤器以下保留
 #if defined(FFX12_DEBUG_STEPS)
-    const std::wstring &dir = sdk234_log_dir();
-    if (dir.empty())
-        return;
-    const std::wstring full = dir + L"sdk234_steps.log";
-    FILE *f = nullptr;
-    if (_wfopen_s(&f, full.c_str(), L"a") == 0 && f)
-    {
-        SYSTEMTIME st {};
-        GetLocalTime(&st);
-        fprintf(f, "%02u:%02u:%02u.%03u ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-        va_list ap;
-        va_start(ap, fmt);
-        vfprintf(f, fmt, ap);
-        va_end(ap);
-        fprintf(f, "\n");
-        fclose(f);
-    }
-#else
-    (void)fmt;
-#endif
-}
+LPTOP_LEVEL_EXCEPTION_FILTER g_prev_exception_filter = nullptr;
+bool g_exception_filter_installed = false;
 
 static LONG WINAPI sdk234_exception_filter(EXCEPTION_POINTERS *ep)
 {
-    // 与 sdk234_step/sdk234_info 统一用模块目录绝对路径。
     // 注意：异常处理器内不做可能抛异常/分配的操作 —— sdk234_log_dir() 返回的是
     // 已初始化的静态 wstring（首次调用在正常路径完成），此处仅做拼接与 fopen。
     // 该处理器只在 FFX12_DEBUG_STEPS 下被安装（见 SetUnhandledExceptionFilter 调用点）。
@@ -917,106 +711,23 @@ static LONG WINAPI sdk234_exception_filter(EXCEPTION_POINTERS *ep)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-static const char *g_pq_decode_hlsl = R"(
-RWTexture2D<float4> out_linear : register(u0);
-Texture2D<float4> in_pq     : register(t0);
-float3 PqToLinear(float3 value)
+void install_debug_exception_filter()
 {
-    const float m1 = 2610.0 / 16384.0;
-    const float m2 = 2523.0 / 32.0;
-    const float c1 = 3424.0 / 4096.0;
-    const float c2 = 2413.0 / 128.0;
-    const float c3 = 2392.0 / 128.0;
-    const float3 powered = pow(max(value, 0.0), 1.0 / m2);
-    return pow(max(powered - c1, 0.0) / max(c2 - c3 * powered, 1e-6), 1.0 / m1);
-}
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID)
-{
-    #if defined(FFX12_DECODE_TEST)
-    // 常数注入测试：输出固定 0.5 —— 若 cl 读回 0.5 则 decode pass 执行正常（问题在 SRV 读取）
-    out_linear[id.xy] = float4(0.5, 0.5, 0.5, 1.0);
-    #else
-    float4 c = in_pq.Load(int3(id.xy, 0));
-    out_linear[id.xy] = float4(PqToLinear(c.rgb), c.a);
-    #endif
-}
-)";
-
-static const char *g_pq_encode_hlsl = R"(
-RWTexture2D<float4> out_pq : register(u0);
-Texture2D<float4> in_linear : register(t0);
-float3 LinearToPq(float3 value)
-{
-    const float m1 = 2610.0 / 16384.0;
-    const float m2 = 2523.0 / 32.0;
-    const float c1 = 3424.0 / 4096.0;
-    const float c2 = 2413.0 / 128.0;
-    const float c3 = 2392.0 / 128.0;
-    const float3 powered = pow(max(value, 0.0), m1);
-    return pow((c1 + c2 * powered) / (1.0 + c3 * powered), m2);
-}
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID)
-{
-    float4 c = in_linear.Load(int3(id.xy, 0));
-    float3 pq = LinearToPq(c.rgb);
-    bool mark = false;
-    #if defined(FFX12_OUTPUT_MARK)
-    {
-        uint2 dims;
-        out_pq.GetDimensions(dims.x, dims.y);
-        const uint2 center = dims / 2u;
-        mark = (id.x < dims.x / 8u && id.y < dims.y / 8u) ||
-               (abs(int(id.x) - int(center.x)) < int(dims.x / 16u) &&
-                abs(int(id.y) - int(center.y)) < int(dims.y / 16u));
-    }
-    #endif
-    if (mark)
-        out_pq[id.xy] = float4(1.0, 0.0, 0.0, 1.0);
-    else
-        out_pq[id.xy] = float4(LinearToPq(c.rgb * 0.5), c.a); // 整体亮度减半（无法忽视的标记）
-}
-)";
-
-ComPtr<ID3D11Texture2D> make_shared_texture(UINT w, UINT h, DXGI_FORMAT fmt, UINT bind_flags)
-{
-    D3D11_TEXTURE2D_DESC d {};
-    d.Width = w;
-    d.Height = h;
-    d.MipLevels = 1;
-    d.ArraySize = 1;
-    d.Format = fmt;
-    d.SampleDesc.Count = 1;
-    d.Usage = D3D11_USAGE_DEFAULT;
-    d.BindFlags = bind_flags;
-    // An On12 game device already shares ownership with g_d12dev through its
-    // queue.  Legacy shared handles are not valid/needed there; the texture is
-    // only the D3D11 landing target for the transitional CPU path.
-    d.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
-    ComPtr<ID3D11Texture2D> t;
-    if (FAILED(g_d11dev->CreateTexture2D(&d, nullptr, &t)))
-        return nullptr;
-    return t;
+    if (g_exception_filter_installed)
+        return;
+    g_prev_exception_filter = SetUnhandledExceptionFilter(sdk234_exception_filter);
+    g_exception_filter_installed = true;
 }
 
-bool open_on_d3d12(SharedTex &st)
+void restore_debug_exception_filter()
 {
-    if (st.d12)
-        return true;
-    if (!st.d11)
-        return false;
-    ComPtr<IDXGIResource> dxgi;
-    if (FAILED(st.d11.As(&dxgi)))
-        return false;
-    HANDLE h = nullptr;
-    if (FAILED(dxgi->GetSharedHandle(&h)))
-        return false;
-    st.handle = h;
-    if (FAILED(g_d12dev->OpenSharedHandle(h, IID_PPV_ARGS(&st.d12))))
-        return false;
-    return true;
+    if (!g_exception_filter_installed)
+        return;
+    SetUnhandledExceptionFilter(g_prev_exception_filter);
+    g_prev_exception_filter = nullptr;
+    g_exception_filter_installed = false;
 }
+#endif
 
 // NT 共享纹理（SHARED|SHARED_NTHANDLE）——D3D12 可正确打开的跨 API
 // 共享机制（legacy GetSharedHandle 在 D3D12 读零，见 GpuInteropProbe 实证）。
@@ -1412,594 +1123,7 @@ ID3D12Resource *zc_output_resolve(InstanceRes &r, const FrameInput &input, bool 
     return entry->tex.d12.Get();
 }
 
-void release_motion_decode()
-{
-    if (g_up_motion_cvt && g_up_motion_cvt_ptr)
-        g_up_motion_cvt->Unmap(0, nullptr);
-    g_up_motion_cvt_ptr = nullptr;
-    g_up_motion_cvt.Reset();
-    g_tex_motion_cvt.Reset();
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    g_rb_motion_cvt.Reset();
-    g_rb_motion_cvt_pitch = 0;
-#endif
-    g_mv_heap.Reset();
-    g_motion_src_state = D3D12_RESOURCE_STATE_COMMON;
-}
-
-void release_input_staging(); // 定义在尾部（ensure_input_staging 旁）
-
-void release_pq_resources()
-{
-    g_tex_color_linear.Reset();
-    g_tex_output_linear.Reset();
-    g_tex_output_enc.Reset();
-    g_output_readback.Reset();
-    g_output_readback_row_pitch = 0;
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    g_rb_color_linear.Reset();
-    g_rb_output_linear.Reset();
-    g_rb_color_linear_pitch = 0;
-    g_rb_output_linear_pitch = 0;
-#endif
-    g_output_enc_state = D3D12_RESOURCE_STATE_COMMON;
-    g_pq_in_heap.Reset();
-    g_pq_out_heap.Reset();
-    g_pq_out_cpu_heap.Reset();
-    g_pq_out_uav_gpu.ptr = 0;
-    g_pq_out_uav_cpu.ptr = 0;
-    g_color_linear_state = D3D12_RESOURCE_STATE_COMMON;
-    g_output_linear_state = D3D12_RESOURCE_STATE_COMMON;
-    release_input_staging();
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    // 金丝雀 + 链采样（诊断）
-    g_canary_tex.Reset();
-    g_canary_rb.Reset();
-    g_canary_heap.Reset();
-    g_marker_heap.Reset();
-    g_canary_pitch = 0;
-    g_canary_state = D3D12_RESOURCE_STATE_COMMON;
-    {
-        std::lock_guard lock(g_out_samples_mutex);
-        g_out_samples = OutputSamples {};
-        g_chain_samples = ChainSamples {};
-    }
-#endif
-}
-
-// 为 D3D12 自有纹理建 readback buffer（GetCopyableFootprints 对齐 rowPitch）
-bool create_readback_for_texture(ID3D12Resource *tex, ComPtr<ID3D12Resource> &rb, UINT &row_pitch)
-{
-    if (!tex || !g_d12dev)
-        return false;
-    D3D12_RESOURCE_DESC desc = tex->GetDesc();
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint {};
-    g_d12dev->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, nullptr, nullptr, nullptr);
-    const UINT64 size = footprint.Footprint.RowPitch * static_cast<UINT64>(desc.Height);
-    row_pitch = footprint.Footprint.RowPitch;
-    D3D12_RESOURCE_DESC rd_buf {};
-    rd_buf.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    rd_buf.Width = size;
-    rd_buf.Height = 1;
-    rd_buf.DepthOrArraySize = 1;
-    rd_buf.MipLevels = 1;
-    rd_buf.SampleDesc.Count = 1;
-    rd_buf.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    D3D12_HEAP_PROPERTIES hp {};
-    hp.Type = D3D12_HEAP_TYPE_READBACK;
-    return SUCCEEDED(g_d12dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd_buf,
-                                                       D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                       IID_PPV_ARGS(&rb)));
-}
-
-// 输入 CPU 中转资源：D3D12 自有输入纹理 + upload buffer + D3D11 staging。
-// 格式沿用游戏输入（color/motion R10G10B10A2、depth R32G8X24）；upload 持久 Map。
-bool ensure_input_staging()
-{
-    if (g_tex_color_own && g_tex_depth_own && g_tex_motion_own && g_tex_reactive_own &&
-        g_tex_transparency_own && g_up_color && g_up_depth && g_up_motion && g_up_reactive &&
-        g_up_transparency && g_stage_color && g_stage_depth && g_stage_motion && g_stage_transparency)
-        return true;
-    if (g_render_w == 0 || g_render_h == 0 || !g_d12dev || !g_d11dev)
-        return false;
-    sdk234_step("input_staging begin");
-    const DXGI_FORMAT color_fmt = g_input_color_fmt;
-    const DXGI_FORMAT depth_fmt = g_input_depth_fmt;
-    const DXGI_FORMAT motion_fmt = g_input_motion_fmt;
-    const DXGI_FORMAT transparency_fmt = g_input_transparency_fmt;
-
-    const auto make_own = [&](DXGI_FORMAT fmt, ComPtr<ID3D12Resource> &own) -> bool
-    {
-        D3D12_HEAP_PROPERTIES hp {};
-        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-        D3D12_RESOURCE_DESC rd {};
-        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        rd.Width = g_render_w;
-        rd.Height = g_render_h;
-        rd.DepthOrArraySize = 1;
-        rd.MipLevels = 1;
-        rd.Format = fmt;
-        rd.SampleDesc.Count = 1;
-        rd.Flags = D3D12_RESOURCE_FLAG_NONE; // 仅 SRV 读
-        return SUCCEEDED(g_d12dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
-                                                           D3D12_RESOURCE_STATE_COMMON, nullptr,
-                                                           IID_PPV_ARGS(&own)));
-    };
-    const auto make_upload = [&](ID3D12Resource *own, ComPtr<ID3D12Resource> &up,
-                                 void *&ptr, UINT &pitch) -> bool
-    {
-        D3D12_RESOURCE_DESC desc = own->GetDesc();
-        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp {};
-        g_d12dev->GetCopyableFootprints(&desc, 0, 1, 0, &fp, nullptr, nullptr, nullptr);
-        const UINT64 size = fp.Footprint.RowPitch * static_cast<UINT64>(desc.Height);
-        pitch = fp.Footprint.RowPitch;
-        D3D12_RESOURCE_DESC rd_buf {};
-        rd_buf.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        rd_buf.Width = size;
-        rd_buf.Height = 1;
-        rd_buf.DepthOrArraySize = 1;
-        rd_buf.MipLevels = 1;
-        rd_buf.SampleDesc.Count = 1;
-        rd_buf.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        D3D12_HEAP_PROPERTIES hp {};
-        hp.Type = D3D12_HEAP_TYPE_UPLOAD;
-        if (FAILED(g_d12dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd_buf,
-                                                     D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                     IID_PPV_ARGS(&up))))
-            return false;
-        D3D12_RANGE range {0, 0}; // 只写不读
-        return SUCCEEDED(up->Map(0, &range, &ptr));
-    };
-    // staging 只建纹理，不在创建期 Map（启动期对游戏 context 做探测 Map 是闪退嫌疑；
-    // RowPitch 在首次真实拷贝的 Map 里用 m.RowPitch 直接取，无需缓存）
-    const auto make_stage = [&](DXGI_FORMAT fmt, ComPtr<ID3D11Texture2D> &stg) -> bool
-    {
-        D3D11_TEXTURE2D_DESC d {};
-        d.Width = g_render_w;
-        d.Height = g_render_h;
-        d.MipLevels = 1;
-        d.ArraySize = 1;
-        d.Format = fmt;
-        d.SampleDesc.Count = 1;
-        d.Usage = D3D11_USAGE_STAGING;
-        d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        if (FAILED(g_d11dev->CreateTexture2D(&d, nullptr, &stg)))
-        {
-            sdk_note(L"create staging failed fmt=%d stage=input", static_cast<int>(fmt));
-            return false;
-        }
-        return true;
-    };
-
-    // 深度自有纹理用 R32_FLOAT（4BPP）：staging 仍为 R32G8X24（匹配游戏），拷贝时提取深度分量
-    if (!make_own(color_fmt, g_tex_color_own) ||
-        !make_own(DXGI_FORMAT_R32_FLOAT, g_tex_depth_own) ||
-        !make_own(motion_fmt, g_tex_motion_own) ||
-        !make_own(DXGI_FORMAT_R8_UNORM, g_tex_reactive_own) ||
-        !make_own(DXGI_FORMAT_R8_UNORM, g_tex_transparency_own))
-    {
-        sdk_note(L"create own input texture failed stage=input");
-        return false;
-    }
-    if (!make_upload(g_tex_color_own.Get(), g_up_color, g_up_color_ptr, g_up_color_pitch) ||
-        !make_upload(g_tex_depth_own.Get(), g_up_depth, g_up_depth_ptr, g_up_depth_pitch) ||
-        !make_upload(g_tex_motion_own.Get(), g_up_motion, g_up_motion_ptr, g_up_motion_pitch) ||
-        !make_upload(g_tex_reactive_own.Get(), g_up_reactive, g_up_reactive_ptr, g_up_reactive_pitch) ||
-        !make_upload(g_tex_transparency_own.Get(), g_up_transparency, g_up_transparency_ptr,
-                     g_up_transparency_pitch))
-    {
-        sdk_note(L"create upload buffer failed stage=input");
-        return false;
-    }
-    if (!make_stage(color_fmt, g_stage_color) || !make_stage(depth_fmt, g_stage_depth) ||
-        !make_stage(motion_fmt, g_stage_motion) || !make_stage(transparency_fmt, g_stage_transparency))
-    {
-        sdk_note(L"create staging failed stage=input");
-        return false;
-    }
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    // 自有输入 readback（链输入送达验证，诊断）
-    if (!create_readback_for_texture(g_tex_color_own.Get(), g_rb_color_own, g_rb_color_own_pitch) ||
-        !create_readback_for_texture(g_tex_depth_own.Get(), g_rb_depth_own, g_rb_depth_own_pitch) ||
-        !create_readback_for_texture(g_tex_motion_own.Get(), g_rb_motion_own, g_rb_motion_own_pitch))
-    {
-        sdk_note(L"create own-input readback failed stage=input");
-        return false;
-    }
-#endif
-    g_color_own_state = g_depth_own_state = g_motion_own_state =
-        g_reactive_own_state = g_transparency_own_state = D3D12_RESOURCE_STATE_COMMON;
-    sdk234_step("input_staging ok");
-    return true;
-}
-
-void release_input_staging()
-{
-    if (g_up_color && g_up_color_ptr)
-        g_up_color->Unmap(0, nullptr);
-    if (g_up_depth && g_up_depth_ptr)
-        g_up_depth->Unmap(0, nullptr);
-    if (g_up_motion && g_up_motion_ptr)
-        g_up_motion->Unmap(0, nullptr);
-    if (g_up_reactive && g_up_reactive_ptr)
-        g_up_reactive->Unmap(0, nullptr);
-    if (g_up_transparency && g_up_transparency_ptr)
-        g_up_transparency->Unmap(0, nullptr);
-    g_up_color_ptr = g_up_depth_ptr = g_up_motion_ptr = g_up_reactive_ptr = g_up_transparency_ptr = nullptr;
-    g_tex_color_own.Reset();
-    g_tex_depth_own.Reset();
-    g_tex_motion_own.Reset();
-    g_tex_reactive_own.Reset();
-    g_tex_transparency_own.Reset();
-    g_up_color.Reset();
-    g_up_depth.Reset();
-    g_up_motion.Reset();
-    g_up_reactive.Reset();
-    g_up_transparency.Reset();
-    g_stage_color.Reset();
-    g_stage_depth.Reset();
-    g_stage_motion.Reset();
-    g_stage_transparency.Reset();
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    g_rb_color_own.Reset();
-    g_rb_depth_own.Reset();
-    g_rb_motion_own.Reset();
-    g_rb_color_own_pitch = g_rb_depth_own_pitch = g_rb_motion_own_pitch = 0;
-#endif
-    g_up_color_pitch = g_up_depth_pitch = g_up_motion_pitch = g_up_reactive_pitch =
-        g_up_transparency_pitch = 0;
-    g_stage_color_pitch = g_stage_depth_pitch = g_stage_motion_pitch = g_stage_transparency_pitch = 0;
-    g_color_own_state = g_depth_own_state = g_motion_own_state =
-        g_reactive_own_state = g_transparency_own_state = D3D12_RESOURCE_STATE_COMMON;
-}
-
-// 输出落地资源（P0-1 修复）：D3D12 自有 UAV 纹理 + readback buffer。
-// legacy SHARED 纹理在 D3D12 侧仅 COMMON 状态 → 不能直接 UAV 写；
-// 改由自有纹理承接编码/ffxDispatch 写，再 readback → D3D11 UpdateSubresource 落地共享纹理。
-// 无条件创建（非 PQ 路径的 ffxDispatch 输出也走它）。
-bool ensure_output_landing_resources()
-{
-    if (g_tex_output_enc && g_output_readback)
-        return true;
-    if (g_display_w == 0 || g_display_h == 0 || !g_d12dev)
-        return false;
-    if (g_tex_output_enc)
-        g_tex_output_enc.Reset();
-    if (g_output_readback)
-    {
-        g_output_readback.Reset();
-        g_output_readback_row_pitch = 0;
-    }
-    {
-        switch (g_input_output_fmt)
-        {
-            case DXGI_FORMAT_R10G10B10A2_TYPELESS: g_output_enc_format = DXGI_FORMAT_R10G10B10A2_UNORM; break;
-            case DXGI_FORMAT_R8G8B8A8_TYPELESS: g_output_enc_format = DXGI_FORMAT_R8G8B8A8_UNORM; break;
-            case DXGI_FORMAT_B8G8R8A8_TYPELESS: g_output_enc_format = DXGI_FORMAT_B8G8R8A8_UNORM; break;
-            default: g_output_enc_format = g_input_output_fmt; break;
-        }
-        D3D12_HEAP_PROPERTIES hp {};
-        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-        D3D12_RESOURCE_DESC rd {};
-        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        rd.Width = g_display_w;
-        rd.Height = g_display_h;
-        rd.DepthOrArraySize = 1;
-        rd.MipLevels = 1;
-        rd.Format = g_output_enc_format;
-        rd.SampleDesc.Count = 1;
-        rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        if (FAILED(g_d12dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
-                                                     D3D12_RESOURCE_STATE_COMMON, nullptr,
-                                                     IID_PPV_ARGS(&g_tex_output_enc))))
-            return false;
-        // readback buffer（GetCopyableFootprints 对齐 rowPitch）
-        D3D12_RESOURCE_DESC enc_desc = g_tex_output_enc->GetDesc();
-        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint {};
-        g_d12dev->GetCopyableFootprints(&enc_desc, 0, 1, 0, &footprint, nullptr, nullptr, nullptr);
-        const UINT64 buf_size = footprint.Footprint.RowPitch * static_cast<UINT64>(enc_desc.Height);
-        g_output_readback_row_pitch = footprint.Footprint.RowPitch;
-        D3D12_RESOURCE_DESC rd_buf {};
-        rd_buf.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        rd_buf.Width = buf_size;
-        rd_buf.Height = 1;
-        rd_buf.DepthOrArraySize = 1;
-        rd_buf.MipLevels = 1;
-        rd_buf.SampleDesc.Count = 1;
-        rd_buf.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        D3D12_HEAP_PROPERTIES hp_ro {};
-        hp_ro.Type = D3D12_HEAP_TYPE_READBACK;
-        if (FAILED(g_d12dev->CreateCommittedResource(&hp_ro, D3D12_HEAP_FLAG_NONE, &rd_buf,
-                                                     D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                     IID_PPV_ARGS(&g_output_readback))))
-            return false;
-        g_output_enc_state = D3D12_RESOURCE_STATE_COMMON;
-    }
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    // 金丝雀：64×64 R8G8B8A8_UNORM 自有纹理 + readback + UAV 堆（执行链证明，诊断）
-    if (!g_canary_tex)
-    {
-        D3D12_HEAP_PROPERTIES hp {};
-        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-        D3D12_RESOURCE_DESC rd {};
-        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        rd.Width = 64;
-        rd.Height = 64;
-        rd.DepthOrArraySize = 1;
-        rd.MipLevels = 1;
-        rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        rd.SampleDesc.Count = 1;
-        rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        if (FAILED(g_d12dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
-                                                     D3D12_RESOURCE_STATE_COMMON, nullptr,
-                                                     IID_PPV_ARGS(&g_canary_tex))))
-            return false;
-        if (!create_readback_for_texture(g_canary_tex.Get(), g_canary_rb, g_canary_pitch))
-            return false;
-        D3D12_DESCRIPTOR_HEAP_DESC hd {};
-        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        hd.NumDescriptors = 2; // 根签名声明 SRV(t0)+UAV(u0) 两 range：t0 放 canary 自身 SRV（shader 不用），u0 放 UAV
-        hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-        if (FAILED(g_d12dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_canary_heap))))
-            return false;
-        const UINT inc = g_d12dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        D3D12_CPU_DESCRIPTOR_HANDLE cpu0 = g_canary_heap->GetCPUDescriptorHandleForHeapStart();
-        D3D12_CPU_DESCRIPTOR_HANDLE cpu1 = cpu0;
-        cpu1.ptr += inc;
-        // UAV 在前（本驱动描述符表 UAV range → offset 0）；SRV(canary)@1（两者同资源，兼容两种映射）
-        D3D12_UNORDERED_ACCESS_VIEW_DESC uav {};
-        uav.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-        g_d12dev->CreateUnorderedAccessView(g_canary_tex.Get(), nullptr, &uav, cpu0);
-        D3D12_SHADER_RESOURCE_VIEW_DESC srv {};
-        srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srv.Texture2D.MipLevels = 1;
-        g_d12dev->CreateShaderResourceView(g_canary_tex.Get(), &srv, cpu1);
-        g_canary_state = D3D12_RESOURCE_STATE_COMMON;
-    }
-#endif
-    // 版本标记堆：[UAV(enc)@0, SRV(enc)@1]（UAV 在前，本驱动映射；SRV 供表布局占位，shader 不用）
-    if (!ensure_marker_heap_for(g_tex_output_enc.Get()))
-        return false;
-    return true;
-}
-
-// 版本标记堆创建（起供 CPU / On12 / GPU-interop 三路径共用）。
-// heap 内布局：[SRV(enc)@0, UAV(enc)@1]（t0=desc0/u0=desc1）。
-// 旧实现把 UAV 放 0、SRV 放 1（与上述布局相反），u0 会绑定到 SRV 描述符
-// → 驱动层崩溃（进场闪退根因；该标记路径此前从未被真实启用过）。
-// 调用方在画标记时把 UAV 覆盖为当前输出纹理。
-bool ensure_marker_heap_for(ID3D12Resource *enc)
-{
-    if (g_marker_heap)
-        return true;
-    if (!enc || !g_d12dev)
-        return false;
-    D3D12_DESCRIPTOR_HEAP_DESC hd {};
-    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = 2;
-    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    if (FAILED(g_d12dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_marker_heap))))
-        return false;
-    const UINT inc = g_d12dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    D3D12_CPU_DESCRIPTOR_HANDLE cpu0 = g_marker_heap->GetCPUDescriptorHandleForHeapStart();
-    D3D12_CPU_DESCRIPTOR_HANDLE cpu1 = cpu0;
-    cpu1.ptr += inc;
-    // desc0 = t0（SRV 占位，marker shader 不用；root table 引用必须有效）
-    D3D12_SHADER_RESOURCE_VIEW_DESC srv {};
-    srv.Format = g_output_enc_format;
-    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srv.Texture2D.MipLevels = 1;
-    g_d12dev->CreateShaderResourceView(enc, &srv, cpu0);
-    // desc1 = u0（UAV，marker shader 的 RWTexture2D img）
-    D3D12_UNORDERED_ACCESS_VIEW_DESC uav {};
-    uav.Format = g_output_enc_format;
-    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    g_d12dev->CreateUnorderedAccessView(enc, nullptr, &uav, cpu1);
-    return true;
-}
-
-bool ensure_pq_resources()
-{
-    if (g_tex_color_linear && g_tex_output_linear && g_pq_in_heap && g_pq_out_heap)
-        return true;
-    if (g_render_w == 0 || g_render_h == 0 || g_display_w == 0 || g_display_h == 0 || !g_d12dev)
-        return false;
-    if (!g_tex_output_enc || !g_output_readback)
-        return false; // 落地资源必须先于 PQ 堆创建（UAV 指向 enc）
-    // color_linear：R16G16B16A16_FLOAT render 尺寸（UAV）
-    {
-        D3D12_HEAP_PROPERTIES hp {};
-        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-        D3D12_RESOURCE_DESC rd {};
-        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        rd.Width = g_render_w;
-        rd.Height = g_render_h;
-        rd.DepthOrArraySize = 1;
-        rd.MipLevels = 1;
-        rd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        rd.SampleDesc.Count = 1;
-        rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        if (FAILED(g_d12dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
-                                                     D3D12_RESOURCE_STATE_COMMON, nullptr,
-                                                     IID_PPV_ARGS(&g_tex_color_linear))))
-            return false;
-    }
-    // output_linear：R16G16B16A16_FLOAT display 尺寸（UAV）
-    {
-        D3D12_HEAP_PROPERTIES hp {};
-        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-        D3D12_RESOURCE_DESC rd {};
-        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        rd.Width = g_display_w;
-        rd.Height = g_display_h;
-        rd.DepthOrArraySize = 1;
-        rd.MipLevels = 1;
-        rd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        rd.SampleDesc.Count = 1;
-        rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        if (FAILED(g_d12dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
-                                                     D3D12_RESOURCE_STATE_COMMON, nullptr,
-                                                     IID_PPV_ARGS(&g_tex_output_linear))))
-            return false;
-    }
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    // 链中点采样 readback（color_linear / output_linear，诊断）
-    if (!create_readback_for_texture(g_tex_color_linear.Get(), g_rb_color_linear, g_rb_color_linear_pitch))
-        return false;
-    if (!create_readback_for_texture(g_tex_output_linear.Get(), g_rb_output_linear, g_rb_output_linear_pitch))
-        return false;
-#endif
-    g_pq_heap_inc = g_d12dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    // PQ 解码堆：[UAV(color_linear)@0, SRV(color_own)@1]
-    // 2026-08-24 离线复现定案：本驱动（AMD RDNA4）描述符表把 UAV range 排到 offset 0
-    // （与声明顺序无关）——堆内描述符必须 UAV 在前，否则 pass 写到 SRV 槽位资源（co=0.5 灰实证）。
-    {
-        D3D12_DESCRIPTOR_HEAP_DESC hd {};
-        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        hd.NumDescriptors = 2;
-        hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-        if (FAILED(g_d12dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_pq_in_heap))))
-            return false;
-        D3D12_CPU_DESCRIPTOR_HANDLE cpu0 = g_pq_in_heap->GetCPUDescriptorHandleForHeapStart();
-        D3D12_CPU_DESCRIPTOR_HANDLE cpu1 = cpu0;
-        cpu1.ptr += g_pq_heap_inc;
-        D3D12_UNORDERED_ACCESS_VIEW_DESC uav {};
-        uav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-        g_d12dev->CreateUnorderedAccessView(g_tex_color_linear.Get(), nullptr, &uav, cpu0);
-        D3D12_SHADER_RESOURCE_VIEW_DESC srv {};
-        srv.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
-        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srv.Texture2D.MipLevels = 1;
-        g_d12dev->CreateShaderResourceView(g_tex_color_own.Get(), &srv, cpu1);
-    }
-    // PQ 编码堆：[UAV(输出落地纹理 g_tex_output_enc)@0, SRV(output_linear)@1]
-    {
-        D3D12_DESCRIPTOR_HEAP_DESC hd {};
-        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        hd.NumDescriptors = 2;
-        hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-        if (FAILED(g_d12dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_pq_out_heap))))
-            return false;
-        D3D12_CPU_DESCRIPTOR_HANDLE cpu0 = g_pq_out_heap->GetCPUDescriptorHandleForHeapStart();
-        D3D12_CPU_DESCRIPTOR_HANDLE cpu1 = cpu0;
-        cpu1.ptr += g_pq_heap_inc;
-        D3D12_UNORDERED_ACCESS_VIEW_DESC uav {};
-        uav.Format = g_output_enc_format;
-        uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-        g_d12dev->CreateUnorderedAccessView(g_tex_output_enc.Get(), nullptr, &uav, cpu0);
-        D3D12_SHADER_RESOURCE_VIEW_DESC srv {};
-        srv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srv.Texture2D.MipLevels = 1;
-        g_d12dev->CreateShaderResourceView(g_tex_output_linear.Get(), &srv, cpu1);
-        // enc 清除金丝雀句柄（UAV 在 offset 0；CPU 句柄必须来自非 shader-visible 堆）
-        g_pq_out_uav_cpu = cpu0;
-        g_pq_out_uav_gpu = g_pq_out_heap->GetGPUDescriptorHandleForHeapStart(); // offset 0 = UAV
-        // CPU 句柄必须来自非 shader-visible（CPU 可读）堆：另建 1 描述符堆放同一 UAV
-        if (!g_pq_out_cpu_heap)
-        {
-            D3D12_DESCRIPTOR_HEAP_DESC hd_cpu {};
-            hd_cpu.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-            hd_cpu.NumDescriptors = 1;
-            hd_cpu.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
-            if (FAILED(g_d12dev->CreateDescriptorHeap(&hd_cpu, IID_PPV_ARGS(&g_pq_out_cpu_heap))))
-                return false;
-            D3D12_UNORDERED_ACCESS_VIEW_DESC uav_cpu {};
-            uav_cpu.Format = g_output_enc_format;
-            uav_cpu.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-            g_d12dev->CreateUnorderedAccessView(g_tex_output_enc.Get(), nullptr, &uav_cpu,
-                                                g_pq_out_cpu_heap->GetCPUDescriptorHandleForHeapStart());
-        }
-    }
-    return true;
-}
-
-bool ensure_motion_decode_resources()
-{
-    if (g_tex_motion_cvt && g_mv_heap && g_up_motion_cvt && g_up_motion_cvt_ptr)
-        return true;
-    if (g_render_w == 0 || g_render_h == 0 || !g_d12dev)
-        return false;
-    // cvt：R16G16_FLOAT，render 尺寸，UAV
-    D3D12_HEAP_PROPERTIES heap_props {};
-    heap_props.Type = D3D12_HEAP_TYPE_DEFAULT;
-    D3D12_RESOURCE_DESC res_desc {};
-    res_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    res_desc.Width = g_render_w;
-    res_desc.Height = g_render_h;
-    res_desc.DepthOrArraySize = 1;
-    res_desc.MipLevels = 1;
-    res_desc.Format = DXGI_FORMAT_R16G16_FLOAT;
-    res_desc.SampleDesc.Count = 1;
-    res_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    if (FAILED(g_d12dev->CreateCommittedResource(&heap_props, D3D12_HEAP_FLAG_NONE, &res_desc,
-                                                 D3D12_RESOURCE_STATE_COMMON, nullptr,
-                                                 IID_PPV_ARGS(&g_tex_motion_cvt))))
-        return false;
-    // 旧 interop 需要这份 CPU 解码的 upload buffer（On12 分支已移除，恒走此路径）。
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp {};
-    g_d12dev->GetCopyableFootprints(&res_desc, 0, 1, 0, &fp, nullptr, nullptr, nullptr);
-    g_up_motion_cvt_pitch = fp.Footprint.RowPitch;
-    D3D12_RESOURCE_DESC ub {};
-    ub.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    ub.Width = fp.Footprint.RowPitch * static_cast<UINT64>(g_render_h);
-    ub.Height = 1;
-    ub.DepthOrArraySize = 1;
-    ub.MipLevels = 1;
-    ub.SampleDesc.Count = 1;
-    ub.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    D3D12_HEAP_PROPERTIES uhp {};
-    uhp.Type = D3D12_HEAP_TYPE_UPLOAD;
-    if (FAILED(g_d12dev->CreateCommittedResource(&uhp, D3D12_HEAP_FLAG_NONE, &ub,
-                                                  D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                  IID_PPV_ARGS(&g_up_motion_cvt))))
-        return false;
-    D3D12_RANGE ur {0, 0};
-    if (FAILED(g_up_motion_cvt->Map(0, &ur, &g_up_motion_cvt_ptr)) || !g_up_motion_cvt_ptr)
-        return false;
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    // 链中点采样 readback（金丝雀：motion 输入非 0 → cvt 非 0 即证明 cmdlist 执行 + 自有 UAV 写正常，诊断）
-    if (!create_readback_for_texture(g_tex_motion_cvt.Get(), g_rb_motion_cvt, g_rb_motion_cvt_pitch))
-        return false;
-#endif
-    // 描述符堆：[SRV(motion源), UAV(cvt)]，shader-visible
-    D3D12_DESCRIPTOR_HEAP_DESC hd {};
-    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = 2;
-    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    if (FAILED(g_d12dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_mv_heap))))
-        return false;
-    g_mv_heap_inc = g_d12dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    D3D12_CPU_DESCRIPTOR_HANDLE cpu0 = g_mv_heap->GetCPUDescriptorHandleForHeapStart();
-    D3D12_CPU_DESCRIPTOR_HANDLE cpu1 = cpu0;
-    cpu1.ptr += g_mv_heap_inc;
-    // 描述符顺序必须与 root signature ranges 一致：ranges[0]=SRV(t0) → offset 0，ranges[1]=UAV(u0) → offset 1。
-    // （2026-08-25 修复：此前 UAV@0/SRV@1 是反的 → u0 写到 motion 源、t0 读到从未写入的 cvt
-    //   纹理 → FSR2 motion 输入全垃圾 → 重投影失败 → 累积死 → 无 AA；mv_cvt 读回 -65504 实证。）
-    D3D12_UNORDERED_ACCESS_VIEW_DESC uav {};
-    uav.Format = DXGI_FORMAT_R16G16_FLOAT;
-    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    D3D12_SHADER_RESOURCE_VIEW_DESC srv {};
-    srv.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
-    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srv.Texture2D.MipLevels = 1;
-    // On12 descriptors are filled with the per-frame unwrapped resource.
-    // A null descriptor here is intentional until the first direct dispatch.
-    g_d12dev->CreateShaderResourceView(g_tex_motion_own.Get(), &srv, cpu0);   // SRV(motion 源)@0
-    g_d12dev->CreateUnorderedAccessView(g_tex_motion_cvt.Get(), nullptr, &uav, cpu1); // UAV(cvt)@1
-    return true;
-}
-
-// P2：尺寸池**按实例**判等与重建 —— 甲实例的尺寸变化不再重建乙实例的纹理。
-// （顺带消掉原先"两实例尺寸不同 ⇒ 每次 dispatch 都重建整套共享纹理"的反复分配。）
+// 以下旧 D3D12 motion/PQ/staging 释放与创建 helper 已随死路径移除
 bool ensure_pool(const FrameInput &input, SdkContext &sc)
 {
     InstanceRes &r = sc.res;
@@ -2015,10 +1139,14 @@ bool ensure_pool(const FrameInput &input, SdkContext &sc)
     const bool want_pq_active_pool = want_pq_hdr &&
         is_r10_color_format(r.in_color_fmt) && is_r10_color_format(r.in_output_fmt);
     const bool want_output_post = want_pq_active_pool || want_downsample;
+    const bool gpu_ready = !g_gpu_interop_ready ||
+        (r.tex_color.d12 != nullptr && r.tex_depth_share.d12 != nullptr &&
+         r.tex_motion_cvt_share.d12 != nullptr && r.tex_output.d12 != nullptr &&
+         r.depth_share_uav != nullptr && r.motion_cvt_share_uav != nullptr &&
+         r.depth_cb != nullptr && r.motion_cb != nullptr);
     const bool pool_ok =
         r.tex_color.d11 != nullptr &&
-        (!g_gpu_interop_ready ||
-         (r.tex_depth_share.d11 != nullptr && r.tex_motion_cvt_share.d11 != nullptr && r.tex_output.d11 != nullptr)) &&
+        gpu_ready &&
         r.rw == input.render_w && r.rh == input.render_h &&
         r.dw == input.display_w && r.dh == input.display_h &&
         r.uw == uw && r.uh == uh && r.downsample_needed == want_downsample &&
@@ -2212,7 +1340,10 @@ bool ensure_pool(const FrameInput &input, SdkContext &sc)
             if (FAILED(g_d11dev->CreateUnorderedAccessView(r.tex_depth_share.d11.Get(), &uav,
                                                            &r.depth_share_uav)) ||
                 !r.depth_share_uav)
+            {
+                release_instance_res(sc);
                 return false;
+            }
         }
         // 共享解码 motion UAV（D3D11 CS 输出目标）
         if (!r.motion_cvt_share_uav)
@@ -2223,7 +1354,10 @@ bool ensure_pool(const FrameInput &input, SdkContext &sc)
             if (FAILED(g_d11dev->CreateUnorderedAccessView(r.tex_motion_cvt_share.d11.Get(), &uav,
                                                            &r.motion_cvt_share_uav)) ||
                 !r.motion_cvt_share_uav)
+            {
+                release_instance_res(sc);
                 return false;
+            }
         }
         // 共享 reactive UAV（同 CS 的 u1 输出目标）
         if (!r.reactive_share_uav)
@@ -2234,7 +1368,10 @@ bool ensure_pool(const FrameInput &input, SdkContext &sc)
             if (FAILED(g_d11dev->CreateUnorderedAccessView(r.tex_reactive_share.d11.Get(), &uav,
                                                            &r.reactive_share_uav)) ||
                 !r.reactive_share_uav)
+            {
+                release_instance_res(sc);
                 return false;
+            }
         }
         // b0 常数缓冲（2026-12-04，OPEN-ISSUES §16）：depth 提取与独立 motion 各独占一份 16 B 缓冲，
         // 避免 g_depth_scale != g_motion_flip 时两份上传缓存互相覆盖同一 b0.x。
@@ -2247,7 +1384,10 @@ bool ensure_pool(const FrameInput &input, SdkContext &sc)
             const float dcb_init[4] = {1.0f, 0.0f, 0.0f, 0.0f};
             D3D11_SUBRESOURCE_DATA dcb_data { dcb_init, 0, 0 };
             if (FAILED(g_d11dev->CreateBuffer(&dcb, &dcb_data, &r.depth_cb)) || !r.depth_cb)
+            {
+                release_instance_res(sc);
                 return false;
+            }
             r.cb_uploaded_depth = std::numeric_limits<float>::quiet_NaN();
         }
         if (!r.motion_cb)
@@ -2259,7 +1399,10 @@ bool ensure_pool(const FrameInput &input, SdkContext &sc)
             const float mcb_init[4] = {1.0f, 0.0f, 0.0f, 0.0f};
             D3D11_SUBRESOURCE_DATA mcb_data { mcb_init, 0, 0 };
             if (FAILED(g_d11dev->CreateBuffer(&mcb, &mcb_data, &r.motion_cb)) || !r.motion_cb)
+            {
+                release_instance_res(sc);
                 return false;
+            }
             r.cb_uploaded_flip = std::numeric_limits<float>::quiet_NaN();
         }
         // 合并变体的 b0（2026-11-27）：与 motion_cb 同规格，只服务合并派发。
@@ -2284,15 +1427,12 @@ bool ensure_pool(const FrameInput &input, SdkContext &sc)
                 r.merged_cb_uploaded_flip = std::numeric_limits<float>::quiet_NaN();
             }
         }
-        // FFX 输出格式映射（UAV 不能用 TYPELESS 格式，须用 typed 变体；与
-        // ensure_output_landing_resources 同规则）。资源本体保持游戏 Typeless 以便
-        // D3D11 CopyResource(游戏输出 ← 共享输出) 格式一致。
+        // FFX 输出格式映射（UAV 不能用 TYPELESS 格式，须用 typed 变体）。
+        // 资源本体保持游戏 Typeless 以便 D3D11 CopyResource(游戏输出 ← 共享输出) 格式一致。
         // 2026-11-28（Stage 2）：映射抽成 output_enc_format_for()，输出零拷贝路径算同一个格式
         // （两处各写一份迟早分叉，而分叉的表现只是画面对不上、全程无报错）。
         const DXGI_FORMAT enc_fmt = want_pq_linear ? DXGI_FORMAT_R16G16B16A16_FLOAT : output_enc_format_for(output_fmt);
         r.output_enc_format = enc_fmt;
-        g_output_enc_format = enc_fmt; // 全局镜像（dead path / 诊断）
-        g_motion_src_state = D3D12_RESOURCE_STATE_COMMON;
         g_pq_chain_active.store(r.pq_linear_active, std::memory_order_relaxed);
         return true;
     }
@@ -2301,19 +1441,6 @@ bool ensure_pool(const FrameInput &input, SdkContext &sc)
     // 由 dispatch 返回 false 让游戏走原有原生 FSR 路径（fail-open 不损画质）。
     sdk_note(L"gpu interop not ready stage=pool");
     return false;
-}
-
-void wait_gpu()
-{
-    ++g_fence_value;
-    g_queue->Signal(g_fence.Get(), g_fence_value);
-    if (g_fence->GetCompletedValue() < g_fence_value)
-    {
-        g_fence->SetEventOnCompletion(g_fence_value, g_fence_event);
-        // 【诊断】PerfProbe：无限等待只出现在初始化/停机路径；计数出来即可确认
-        // 它**不在**每帧路径上（若 waitobj 每秒有值 ⇒ 才需要继续查）。
-        perf_probe::wait_single_object_counted(g_fence_event, INFINITE);
-    }
 }
 
 void destroy_context(SdkContext &sc)
@@ -2709,6 +1836,15 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
             }
         }
         motion_ready = r.motion_src_srv != nullptr;
+    }
+
+    // 必要输入视图创建失败时只跳过 CS 会让 FFX 吃到上一帧或未初始化的深度/运动向量；
+    // 必须在本帧 fail-open，不向 SDK 派发。
+    if (!depth_ready || !motion_ready)
+    {
+        sdk_note(L"preprocess input view unavailable depth=%d motion=%d",
+                 depth_ready ? 1 : 0, motion_ready ? 1 : 0);
+        return false;
     }
 
     // ---- 2026-12-19（优化 A）：PQ 线性链输入颜色 SRV 提前到合并派发前准备 ----
@@ -3114,11 +2250,27 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
     if (slot.fence_value != 0 && g_fence->GetCompletedValue() < slot.fence_value)
     {
         // 超时保护：GPU 卡死时不再无限挂起（1s 后失败返回，上层 fail-open）。
-        // 【诊断】PerfProbe：这是**唯一一处会真正阻塞 CPU** 的 fence 等待
-        // （ring 槽位被上一轮占用）。计数器 `waitobj` 与 `wso_max_us` 就是它的实测。
-        if (FAILED(g_fence->SetEventOnCompletion(slot.fence_value, g_fence_event)) ||
-            perf_probe::wait_single_object_counted(g_fence_event, 1000) != WAIT_OBJECT_0)
+        // 每槽独立 auto-reset event，且在每次 WAIT_OBJECT_0 后重新核对 GetCompletedValue：
+        // 若另一槽早先注册的 SetEventOnCompletion 迟到，其信号可能唤醒本槽但本槽 fence 未完成，
+        // 绝不能在未完成时 Reset 仍在 GPU 执行的 allocator。
+        HANDLE wait_event = slot.fence_event != nullptr ? slot.fence_event : g_fence_event;
+        if (wait_event == nullptr)
             return false;
+        const ULONGLONG deadline = GetTickCount64() + 1000;
+        while (g_fence->GetCompletedValue() < slot.fence_value)
+        {
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline)
+                return false;
+            const DWORD remaining = static_cast<DWORD>(deadline - now);
+            if (FAILED(g_fence->SetEventOnCompletion(slot.fence_value, wait_event)))
+                return false;
+            const DWORD wait_rc = perf_probe::wait_single_object_counted(wait_event, remaining);
+            if (wait_rc == WAIT_TIMEOUT)
+                return false;
+            if (wait_rc != WAIT_OBJECT_0)
+                return false;
+        }
     }
     if (FAILED(slot.allocator->Reset()) || FAILED(slot.list->Reset(slot.allocator.Get(), nullptr)))
         return false;
@@ -3207,7 +2359,13 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
         &sc.ctx, reinterpret_cast<const ffxDispatchDescHeader *>(&dispatch));
     g_last_ffx_dispatch_rc.store(static_cast<int>(rc), std::memory_order_relaxed);
     if (rc != FFX_API_RETURN_OK)
+    {
         sdk_note(L"gpu ffxDispatch rc=%d stage=direct", static_cast<int>(rc));
+        // 失败命令列表不得提交：不得 ExecuteCommandLists、不得登记 pending / CopyResource。
+        // 同步关闭 cmd 使槽位可复用于下次 dispatch（不提交就不会在 GPU 上执行）。
+        (void)cmd->Close();
+        return false;
+    }
 
     // 全部归还 COMMON（跨 API 交接契约），再交给 D3D11 侧
     D3D12_RESOURCE_BARRIER post_barriers[5] {};
@@ -3225,11 +2383,30 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
     g_queue->ExecuteCommandLists(1, lists);
     const UINT64 ring_signal = ++g_fence_value;
     const std::uint64_t v2 = g_shared_fence_value + 1;
-    // 双 signal：ring 槽位完成（自有 fence）+ 跨 API 交接完成（共享 fence）
-    if (FAILED(g_queue->Signal(g_fence.Get(), ring_signal)) ||
-        FAILED(g_queue->Signal(g_shared_fence.Get(), v2)))
+    // 双 signal：ring 槽位完成（自有 fence）+ 跨 API 交接完成（共享 fence）。
+    // 分别检查两条 Signal：
+    //   · ring Signal 失败：命令已提交但无法跟踪完成 ⇒ 槽位置死（Reset allocator/list），
+    //     绝不在 GPU 仍执行时 Reset；仅当共享 Signal 成功时推进共享 fence 值。
+    //   · ring Signal 成功：记录 slot.fence_value，即使共享 Signal 失败此前命令也已完成可复用。
+    const HRESULT hr_signal_ring = g_queue->Signal(g_fence.Get(), ring_signal);
+    const HRESULT hr_signal_shared = g_queue->Signal(g_shared_fence.Get(), v2);
+    if (FAILED(hr_signal_ring))
+    {
+        slot.allocator.Reset();
+        slot.list.Reset();
+        slot.fence_value = 0;
+        if (SUCCEEDED(hr_signal_shared))
+            g_shared_fence_value = v2;
+        sdk_note(L"d3d12 ring signal failed hr=0x%08X slot disabled",
+                 static_cast<unsigned>(hr_signal_ring));
         return false;
+    }
     slot.fence_value = ring_signal;
+    if (FAILED(hr_signal_shared))
+    {
+        sdk_note(L"d3d12 shared signal failed hr=0x%08X", static_cast<unsigned>(hr_signal_shared));
+        return false;
+    }
     g_shared_fence_value = v2;
     if (rc == FFX_API_RETURN_OK)
     {
@@ -3506,6 +2683,80 @@ bool finish_all_instances()
     return ok;
 }
 
+// 仅释放 active 槽对 SDK provider 的引用，不碰 g_preloaded 缓存表：
+// 缓存条目的 LoadLibrary 引用由 shutdown()/preload 唯一管理。
+// 兜底 LoadLibrary 得到的 g_sdk_module（g_sdk_module_owned=true）由这里单独释放。
+void release_active_sdk_module(bool allow_free_library)
+{
+    if (allow_free_library && g_sdk_module != nullptr && g_sdk_module_owned)
+        FreeLibrary(g_sdk_module);
+    g_sdk_module = nullptr;
+    g_sdk_module_owned = false;
+    g_sdk_loaded_path.clear();
+    g_runtime = {};
+    g_sdk_version_id = 0;
+}
+
+// init_locked 失败回滚：释放该次初始化已创建的 D3D12/interop/handle 资源并恢复调试过滤器，
+// 避免下一轮 init 覆盖或泄漏。调用方已持 g_mutex。
+void cleanup_partial_init_locked()
+{
+    g_pq_chain_active.store(false, std::memory_order_relaxed);
+    g_shared_fence.Reset();
+    g_shared_fence11.Reset();
+    if (g_shared_fence_handle)
+    {
+        CloseHandle(g_shared_fence_handle);
+        g_shared_fence_handle = nullptr;
+    }
+    g_d11_5.Reset();
+    g_depth_extract_cs.Reset();
+    g_motion_decode_cs.Reset();
+    g_motion_decode_dz_cs.Reset();
+    g_motion_raw_cs.Reset();
+    g_depth_motion_cs.Reset();
+    g_depth_motion_no_reactive_cs.Reset();
+    g_depth_motion_stencil_reactive_cs.Reset();
+    g_depth_motion_no_reactive_pq_cs.Reset();
+    g_depth_motion_stencil_reactive_pq_cs.Reset();
+    g_pq_decode_cs.Reset();
+    g_pq_encode_cs.Reset();
+    g_downsample_cs.Reset();
+    g_downsample_pq_encode_cs.Reset();
+    g_gpu_interop_ready = false;
+    g_shared_fence_value = 0;
+    if (g_fence_event)
+    {
+        CloseHandle(g_fence_event);
+        g_fence_event = nullptr;
+    }
+    g_fence.Reset();
+    for (On12CommandSlot &slot : g_on12_command_slots)
+    {
+        slot.list.Reset();
+        slot.allocator.Reset();
+        if (slot.fence_event)
+        {
+            CloseHandle(slot.fence_event);
+            slot.fence_event = nullptr;
+        }
+        slot.fence_value = 0;
+    }
+    g_on12_command_slot_cursor = 0;
+    reset_optiscaler_time_state();
+    g_queue.Reset();
+    g_queue_type_name.store("direct", std::memory_order_relaxed);
+    g_d12dev.Reset();
+#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
+    g_info_queue.Reset();
+#endif
+    g_d11dev.Reset();
+    release_active_sdk_module(true);
+#if defined(FFX12_DEBUG_STEPS)
+    restore_debug_exception_filter();
+#endif
+}
+
 } // namespace
 
 // ★ 粘在匿名命名空间收口之后——此处【仍在 namespace ffx12 内】。★不要★再写 namespace ffx12 包裹：
@@ -3532,12 +2783,24 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
         return true;
     if (game_device == nullptr)
         return false;
+    // 失败即统一回滚：任何中途 return false 都不会残留半初始化资源。
+    struct InitGuard
+    {
+        bool committed = false;
+        ~InitGuard()
+        {
+            if (!committed)
+                cleanup_partial_init_locked();
+        }
+    } init_guard;
     // 允许 shutdown 之后重新 init（测试/设备重建路径）：清掉停机标志。
     g_shutting_down.store(false, std::memory_order_release);
     g_d11dev = game_device;
     // 清理：On12 引导已移除（不发生产品路线）。自建 D3D12 设备 + 共享句柄互操作。
     g_gpu_only_transport_available = false; // enabled only after direct gpu-interop dispatch lands.
-    SetUnhandledExceptionFilter(sdk234_exception_filter); // 崩溃定位：异常写 sdk234_steps.log
+#if defined(FFX12_DEBUG_STEPS)
+    install_debug_exception_filter(); // 仅 debug-step 构建安装，shutdown/回滚会恢复原过滤器
+#endif
     sdk234_step("init begin");
 #if defined(FFX12_DEBUG_STEPS)
     std::printf("[sdk234] init: device=%p dll=%ls\n", game_device, sdk_dll_path);
@@ -3598,21 +2861,22 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
     D3D12_COMMAND_LIST_TYPE active_queue_type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     const auto try_create_queue_and_cmd = [&](D3D12_COMMAND_LIST_TYPE qtype) -> bool
     {
-        g_cmdlist.Reset();
-        g_allocator.Reset();
         g_queue.Reset();
         D3D12_COMMAND_QUEUE_DESC qd {};
         qd.Type = qtype;
         qd.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
         if (FAILED(g_d12dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&g_queue))))
             return false;
-        if (FAILED(g_d12dev->CreateCommandAllocator(qtype, IID_PPV_ARGS(&g_allocator))))
+        // 队列能力探针：验证该队列类型可创建运行期槽位；临时 allocator/cmdlist 随作用域释放。
+        ComPtr<ID3D12CommandAllocator> probe_allocator;
+        ComPtr<ID3D12GraphicsCommandList> probe_cmdlist;
+        if (FAILED(g_d12dev->CreateCommandAllocator(qtype, IID_PPV_ARGS(&probe_allocator))))
             return false;
-        if (FAILED(g_d12dev->CreateCommandList(0, qtype, g_allocator.Get(), nullptr,
-                                               IID_PPV_ARGS(&g_cmdlist))))
+        if (FAILED(g_d12dev->CreateCommandList(0, qtype, probe_allocator.Get(), nullptr,
+                                               IID_PPV_ARGS(&probe_cmdlist))))
             return false;
         // CreateCommandList 创建的 cmdlist 处于 open 状态；Reset 要求 closed → 创建后立即 Close
-        if (FAILED(g_cmdlist->Close()))
+        if (FAILED(probe_cmdlist->Close()))
             return false;
         return true;
     };
@@ -3638,7 +2902,6 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
         active_queue_type == D3D12_COMMAND_LIST_TYPE_COMPUTE ? "compute" : "direct",
         std::memory_order_relaxed);
     sdk_note(L"d3d12 queue ready type=%S", g_queue_type_name.load(std::memory_order_relaxed));
-    g_cmdlist_open = false;
     if (FAILED(g_d12dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_fence))))
         return false;
     g_fence_event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
@@ -3958,6 +3221,12 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
     {
         for (On12CommandSlot &slot : g_on12_command_slots)
         {
+            slot.fence_event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+            if (slot.fence_event == nullptr)
+            {
+                sdk_note(L"command ring event creation failed stage=init");
+                return false;
+            }
             if (FAILED(g_d12dev->CreateCommandAllocator(active_queue_type,
                                                          IID_PPV_ARGS(&slot.allocator))) ||
                 FAILED(g_d12dev->CreateCommandList(0, active_queue_type,
@@ -3991,6 +3260,7 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
     else
     {
         HMODULE target = nullptr;
+        bool from_preloaded = false;
         // 起：候选缓存优先（preload 的干净句柄，防 OptiScaler hook 劫持 err=18），
         // 缓存未命中才 LoadLibrary 兜底（Auto402c=0 手动路径场景：与 OptiScaler 模块对齐）。
         // 曾尝试统一 LoadLibrary——破坏手动接管，回滚恢复本逻辑。
@@ -3999,6 +3269,7 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
             if (e.path == sdk_dll_path)
             {
                 target = e.module;
+                from_preloaded = true;
                 break;
             }
         }
@@ -4010,9 +3281,10 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
                      static_cast<unsigned long>(GetLastError()));
             return false;
         }
-        if (g_sdk_module != nullptr)
-            FreeLibrary(g_sdk_module); // 释放旧主句柄（切换）
+        // 先清旧 active 引用（只释放 fallback owned 句柄，不碰 g_preloaded 缓存）。
+        release_active_sdk_module(true);
         g_sdk_module = target;
+        g_sdk_module_owned = !from_preloaded;
         g_sdk_loaded_path = sdk_dll_path;
     }
     g_runtime.create = reinterpret_cast<PfnFfxCreateContext>(GetProcAddress(g_sdk_module, "ffxCreateContext"));
@@ -4023,9 +3295,7 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
     if (!g_runtime.create || !g_runtime.destroy || !g_runtime.dispatch || !g_runtime.query || !g_runtime.configure)
     {
         sdk_note(L"ffx-api export resolve failed stage=runtime");
-        FreeLibrary(g_sdk_module);
-        g_sdk_module = nullptr;
-        g_runtime = {};
+        release_active_sdk_module(true);
         return false;
     }
     std::uint64_t version_count = 0;
@@ -4038,9 +3308,7 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
         version_count == 0 || version_count > 64)
     {
         sdk_note(L"ffx-api version query failed count=%llu stage=runtime", version_count);
-        FreeLibrary(g_sdk_module);
-        g_sdk_module = nullptr;
-        g_runtime = {};
+        release_active_sdk_module(true);
         return false;
     }
     std::vector<std::uint64_t> version_ids(static_cast<std::size_t>(version_count));
@@ -4052,9 +3320,7 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
     if (g_runtime.query(nullptr, reinterpret_cast<ffxQueryDescHeader *>(&query)) != FFX_API_RETURN_OK)
     {
         sdk_note(L"ffx-api version enumerate failed stage=runtime");
-        FreeLibrary(g_sdk_module);
-        g_sdk_module = nullptr;
-        g_runtime = {};
+        release_active_sdk_module(true);
         return false;
     }
     g_sdk_version_id = 0;
@@ -4097,9 +3363,7 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
     if (g_sdk_version_id == 0)
     {
         sdk_note(L"requested ffx-api version unavailable stage=runtime");
-        FreeLibrary(g_sdk_module);
-        g_sdk_module = nullptr;
-        g_runtime = {};
+        release_active_sdk_module(true);
         return false;
     }
     // 显示名按实际匹配版本（含降级）更新，OSD 如实反映
@@ -4117,6 +3381,7 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
 
 
     g_active.store(true, std::memory_order_release);
+    init_guard.committed = true;
     return true;
 }
 
@@ -4168,7 +3433,6 @@ void shutdown()
     g_sdk_ctxs.clear();
     g_mirror_color_tex.Reset();
     g_mirror_output_tex.Reset();
-    release_shared(g_tex_depth);
     g_depth_extract_cs.Reset();
     g_motion_decode_cs.Reset();
     g_motion_decode_dz_cs.Reset();
@@ -4194,29 +3458,28 @@ void shutdown()
         g_fence_event = nullptr;
     }
     g_fence.Reset();
-    g_cmdlist.Reset();
-    g_cmdlist_open = false;
-    g_allocator.Reset();
     for (On12CommandSlot &slot : g_on12_command_slots)
     {
         slot.list.Reset();
         slot.allocator.Reset();
+        if (slot.fence_event)
+        {
+            CloseHandle(slot.fence_event);
+            slot.fence_event = nullptr;
+        }
         slot.fence_value = 0;
     }
     g_on12_command_slot_cursor = 0;
     reset_optiscaler_time_state();
-    g_on12dev.Reset();
-    g_uses_on12_queue = false;
     g_gpu_only_transport_available = false;
     g_queue.Reset();
     g_queue_type_name.store("direct", std::memory_order_relaxed);
     g_d12dev.Reset();
-    // preload 缓存：**每个**候选句柄都要释放。旧实现只 FreeLibrary(g_sdk_module)，
-    // 而 g_sdk_module 只是 g_preloaded 里第一个命中项，其余候选（默认 4.1.1 + 402c
-    // 两个）的句柄永久泄漏。g_sdk_module 就是其中一个元素，故整表释放即可，
-    // 之后必须置空以免重复释放。
-    // 进程终止（DllMain detach 且 lpReserved != nullptr）时不能释放：已持有 loader lock。
-    if (!g_process_exiting.load(std::memory_order_acquire))
+    // active provider 与 preload 缓存分开释放：仅 owned fallback 句柄随 active 释放，
+    // g_preloaded 条目只在 !process_exiting 时整表去重释放，避免 stale/double FreeLibrary。
+    const bool allow_free = !g_process_exiting.load(std::memory_order_acquire);
+    release_active_sdk_module(allow_free);
+    if (allow_free)
     {
         // 去重：同一 DLL 以不同路径被 LoadLibrary 两次会返回同一 HMODULE
         // （引用计数 +1），按条目逐个 FreeLibrary 会重复释放。
@@ -4233,9 +3496,9 @@ void shutdown()
         }
     }
     g_preloaded.clear();
-    g_sdk_module = nullptr;
-    g_runtime = {};
-    g_sdk_version_id = 0;
+#if defined(FFX12_DEBUG_STEPS)
+    restore_debug_exception_filter();
+#endif
     // b0 缓存（含其失效）已随实例资源一起释放/失效，见 release_instance_res。
 }
 
@@ -4246,7 +3509,7 @@ bool active()
 
 // 设备移除恢复（recover_device_removed_locked）：放弃当前 D3D12/互操作后端并复位活动标志，
 // 下一次 dispatch 惰性重建（新设备/队列/共享纹理/FFX context）。
-// 坏设备上不调用 runtime.destroy（可能 AV）；旧 context 随进程回收（一次事故级泄漏可接受）。
+// 在 try/catch 中尝试销毁旧 FFX context，并释放全部实例/共享/D3D12/fence 资源。
 // 调用方必须已持有 g_mutex（dispatch 路径）。
 void recover_device_removed_locked()
 {
@@ -4277,7 +3540,6 @@ void recover_device_removed_locked()
     g_sdk_ctxs.clear();
     g_mirror_color_tex.Reset();
     g_mirror_output_tex.Reset();
-    release_shared(g_tex_depth);
     g_shared_fence.Reset();
     g_shared_fence11.Reset();
     if (g_shared_fence_handle)
@@ -4304,8 +3566,6 @@ void recover_device_removed_locked()
     g_d12dev.Reset();
     g_queue.Reset();
     g_queue_type_name.store("direct", std::memory_order_relaxed);
-    g_allocator.Reset();
-    g_cmdlist.Reset();
     g_fence.Reset();
     if (g_fence_event)
     {
@@ -4313,7 +3573,16 @@ void recover_device_removed_locked()
         g_fence_event = nullptr;
     }
     for (On12CommandSlot &slot : g_on12_command_slots)
-        slot = On12CommandSlot {};
+    {
+        slot.list.Reset();
+        slot.allocator.Reset();
+        if (slot.fence_event)
+        {
+            CloseHandle(slot.fence_event);
+            slot.fence_event = nullptr;
+        }
+        slot.fence_value = 0;
+    }
     g_on12_command_slot_cursor = 0;
     reset_optiscaler_time_state();
     g_on12_direct_dispatch_count.store(0, std::memory_order_relaxed);
@@ -4404,11 +3673,11 @@ bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::u
     // 懒初始化：用游戏 context 的设备 + 配置的 DLL 路径（调用方已持锁）
     if (!g_active.load(std::memory_order_relaxed))
     {
-        ID3D11Device *device = nullptr;
-        game_context->GetDevice(&device);
-        if (device == nullptr || g_sdk_path.empty())
+        ComPtr<ID3D11Device> device;
+        game_context->GetDevice(device.GetAddressOf());
+        if (!device || g_sdk_path.empty())
             return false;
-        if (!init_locked(device, g_sdk_path.c_str()))
+        if (!init_locked(device.Get(), g_sdk_path.c_str()))
             return false;
     }
 #if defined(FFX12_DEBUG_STEPS)
@@ -4904,12 +4173,19 @@ void preload(const wchar_t *path)
         return;
     std::lock_guard<std::timed_mutex> lock(g_mutex);
     for (const PreloadEntry &e : g_preloaded)
+    {
         if (e.path == path)
+        {
+            // 重复 preload 返回前释放本次新增的 LoadLibrary 引用，避免引用计数泄漏。
+            FreeLibrary(h);
             return;
+        }
+    }
     g_preloaded.push_back({path, h});
     if (g_sdk_module == nullptr)
     {
         g_sdk_module = h;
+        g_sdk_module_owned = false; // 该引用归 g_preloaded 缓存拥有
         g_sdk_path = path;
         g_sdk_loaded_path = path;
     }

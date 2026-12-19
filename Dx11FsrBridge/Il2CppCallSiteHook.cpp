@@ -938,6 +938,20 @@ bool install(std::uint64_t exe_base, const Config &cfg, const char **out_reason)
     return true;
 }
 
+// MSVC SEH 隔离：目标页可能在运行期被卸载/改写；restore_if_ours 内不能用析构对象，
+// 拆成独立 C 风格 helper 在 __try 中做字节比对。
+static bool safe_memcmp_equal(const void *a, const void *b, std::size_t len) noexcept
+{
+    __try
+    {
+        return std::memcmp(a, b, len) == 0;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
 void shutdown()
 {
     g_size_change_cb.store(nullptr, std::memory_order_release);
@@ -959,8 +973,8 @@ void shutdown()
                       "expected buffer must cover k_projection_patch_len");
         std::uint8_t expected[k_max_patch_len] {};
         build_jmp_patch(expected, len, stub);
-        if (std::memcmp(target, expected, len) != 0)
-            return false; // 已被他人改写 → 不动
+        if (!safe_memcmp_equal(target, expected, len))
+            return false; // 已被他人改写或不可读 → 不动
         DWORD old_protect = 0;
         if (!perf_probe::virtual_protect_counted(target, len, PAGE_EXECUTE_READWRITE, &old_protect))
             return false;
