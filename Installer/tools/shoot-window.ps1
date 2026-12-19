@@ -1,4 +1,4 @@
-# 抓取安装器窗口截图（原生窗口，不是网页）
+﻿# 抓取安装器窗口截图（原生窗口，不是网页）
 param(
   [string]$Exe = (Join-Path $PSScriptRoot '..\app\GenshinFSRBridgeInstaller.exe'),
   [string]$Out = (Join-Path $PSScriptRoot 'shots'),

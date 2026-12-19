@@ -264,7 +264,7 @@ function Add-LogSection {
 #   HHMM 两位、不带秒），原格式带秒。改前已 grep 全仓库确认**没有任何代码解析这个 stamp**：
 #   它只用于拼备份文件名，而 -Rollback 与 Toggle-BridgeDll.ps1 都用 'Dx11FsrBridge.dll.bak-*'
 #   通配枚举、不解析时间串 ⇒ 改短不影响任何调用方，历史带秒的备份仍能被通配匹配到。
-$stamp = Get-Date -Format 'yyyyMMdd-HHmm'
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $summary = New-Object System.Collections.ArrayList
 # 2026-11-10（核心改进）：统计**真正成功**的路线数。原脚本在一条都铺不到时只打印一串
 #   「跳过」然后正常 exit 0 —— 使用者看到一堆「跳过」很容易误以为已部署。现在 0 条即
@@ -311,7 +311,10 @@ foreach ($route in $routes) {
     }
 
     $before = if (Test-Path $dll) { (Get-Item $dll).Length } else { 0 }
-    Copy-Item -LiteralPath $dll -Destination (Join-Path $dir "Dx11FsrBridge.dll.bak-$stamp") -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $dll) {
+        # 备份失败必须中止：不能静默继续覆盖导致无回滚点。
+        Copy-Item -LiteralPath $dll -Destination (Join-Path $dir "Dx11FsrBridge.dll.bak-$stamp") -Force
+    }
     Copy-Item -LiteralPath $BuildDll -Destination $dll -Force
     $after = (Get-Item $dll).Length
     # 2026-11-10：摘要取 SHA256 前 16 位（原为 8 位）。8 位只有 32 bit，多份构建撞车概率不可忽略，

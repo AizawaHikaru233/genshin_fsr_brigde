@@ -102,9 +102,21 @@ jobs:
           Expand-Archive -LiteralPath $pkg -DestinationPath $extract -Force
           $dst = 'TextureLoader\third_party\dstorage\bin\x64'
           New-Item -ItemType Directory -Path $dst -Force | Out-Null
+          $expected = @{
+            'dstorage.dll' = @{ Sha256 = 'CAE65787F61514BEC6F012F44546E68B19E39D8854A9AB52AF813370D44B272A'; VersionPrefix = '1.3.2506.2501' }
+            'dstoragecore.dll' = @{ Sha256 = 'CF85B19A92A8276F8BACA0DB9BBCD60735BAD50768DEB303D310E84D5F4FDD11'; VersionPrefix = '1.3.2506.2501' }
+          }
           foreach ($name in @('dstorage.dll', 'dstoragecore.dll')) {
             $src = Join-Path $extract "native\bin\x64\$name"
             if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { throw "DirectStorage runtime missing in NuGet package: $name" }
+            $actualSha = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash
+            if (-not [string]::Equals($actualSha, $expected[$name].Sha256, [StringComparison]::OrdinalIgnoreCase)) {
+              throw "DirectStorage $name SHA-256 mismatch: expected $($expected[$name].Sha256), actual $actualSha"
+            }
+            $actualVersion = [string](Get-Item -LiteralPath $src).VersionInfo.FileVersion
+            if ($actualVersion -notlike "$($expected[$name].VersionPrefix)*") {
+              throw "DirectStorage $name version mismatch: expected $($expected[$name].VersionPrefix)*, actual $actualVersion"
+            }
             Copy-Item -LiteralPath $src -Destination (Join-Path $dst $name) -Force
           }
           foreach ($name in @('dstorage.dll', 'dstoragecore.dll')) {
@@ -139,6 +151,10 @@ jobs:
         shell: pwsh
         run: ./Build-OnlineInstaller.ps1 -Configuration Release -GithubOnly
 
+      - name: Run Bridge CTest suite
+        shell: pwsh
+        run: ctest --test-dir build-package-bridge --output-on-failure
+
       # 正向断言：发布包必须真的带 NGX 后端。
       # 判据取**已生成的发布包**（dist\github-release\*.7z）里的 Bridge DLL —— 构建目录里有 NGX
       # 字符串不代表它被拷进了包；打包用的中间 stage 目录在 Build-FpsPackage 结束时已删除。
@@ -158,8 +174,8 @@ jobs:
           if (-not $sevenZip) { $sevenZip = (Get-Command '7z.exe' -ErrorAction Stop).Source }
           $out = Join-Path $env:RUNNER_TEMP 'ngx-verify'
           Remove-Item -LiteralPath $out -Recurse -Force -ErrorAction SilentlyContinue
-          # 只取出这一个成员（给出包内相对路径即可，7z 会保留目录结构）
-          & $sevenZip x $archive.FullName 'payload\Bridge\Dx11FsrBridge.dll' "-o$out" -y | Out-Null
+          # 只取出全部成员（给出包内相对路径即可，7z 会保留目录结构）
+          & $sevenZip x $archive.FullName "payload\Bridge\Dx11FsrBridge.dll" "-o$out" -y | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "7z extraction failed ($LASTEXITCODE): $($archive.Name)" }
           $dll = Join-Path $out 'payload\Bridge\Dx11FsrBridge.dll'
           if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) {
@@ -174,6 +190,30 @@ jobs:
               }
           }
           Write-Host "NGX backend present in $($archive.Name) (bridge $($bytes.Length) bytes)"
+
+          # 版本一致性门禁：包名版本 == Package-Version.txt == Bridge DLL FileVersion 前缀 == release_tag（如发布）
+          & $sevenZip x $archive.FullName 'Package-Version.txt' "-o$out" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "7z extraction failed for Package-Version.txt in $($archive.Name)" }
+          $pkgVersionPath = Join-Path $out 'Package-Version.txt'
+          if (-not (Test-Path -LiteralPath $pkgVersionPath -PathType Leaf)) {
+              throw "missing Package-Version.txt inside $($archive.Name)"
+          }
+          $pkgVersion = (Get-Content -LiteralPath $pkgVersionPath -Raw -Encoding UTF8).Trim()
+          if ([string]::IsNullOrWhiteSpace($pkgVersion)) { throw "Package-Version.txt is empty in $($archive.Name)" }
+          if ($archive.BaseName -ne "GenshinFSRBridge_v$pkgVersion") {
+              throw "package filename/version mismatch: archive=$($archive.BaseName), Package-Version.txt=$pkgVersion"
+          }
+          $dllVersion = [string](Get-Item -LiteralPath $dll).VersionInfo.FileVersion
+          if ($dllVersion -notlike "$pkgVersion.*") {
+              throw "Bridge DLL FileVersion mismatch: Package-Version.txt=$pkgVersion, DLL=$dllVersion"
+          }
+          if ('${{ inputs.publish_release }}' -eq 'true') {
+              $tagVer = '${{ inputs.release_tag }}'.TrimStart('v')
+              if ($tagVer -ne $pkgVersion) {
+                  throw "release_tag/package version mismatch: tag=$tagVer, package=$pkgVersion"
+              }
+          }
+          Write-Host "Version gates OK: package=$pkgVersion dll=$dllVersion tag='${{ inputs.release_tag }}'"
 
       - name: Upload package artifact
         uses: actions/upload-artifact@v4
