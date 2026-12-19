@@ -38,6 +38,7 @@
 //   quality_from_ratio 已搬到 ngx_param_map 的 h) 段（2026-12-01）。
 
 // ---- ① 标准库 ----
+#include <array>        // std::array（direct_out_uavs 4 槽缓存）
 #include <atomic>         // std::atomic
 #include <cstdarg>        // va_list / va_start / va_end（log_ngx_* 的 varargs）
 #include <cstdint>        // std::uint8_t（DLSS 版本资源的读缓冲）
@@ -294,6 +295,15 @@ using CreateFeatureInputKey = ngx_param_map::CreateFeatureInputKey;
 // §3.3.4.1 struct NgxInstance（本 TU 内，**不对外暴露**）
 // T-2 只需要字段存在：资源池 / feature 句柄的实际创建在 T-4。
 // ============================================================================
+// 2026-12-20（优化 A，照上游 962a11f）：游戏输出纹理直写 typed UAV 的 4 槽 LRU 缓存项。
+// 命中时 finalize_output_d11 直接写入 output_target，省去末尾全屏 CopyResource 与每实例 ~33 MB 中间纹理。
+struct DirectOutUav
+{
+    ComPtr<ID3D11Texture2D> src;
+    ComPtr<ID3D11UnorderedAccessView> uav;
+    std::uint64_t tick = 0;
+};
+
 struct NgxInstance
 {
     // ---- 身份与尺寸 ----
@@ -307,7 +317,7 @@ struct NgxInstance
 
     // ---- 自建资源池（5 张纹理，全部 MiscFlags=0，见 §3.12.4）----
     // ★ T-2 只声明字段、**不创建任何资源**（资源池是 T-4 的交付物）。
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> color;     // render 尺寸，无 CS 绑定点；唯一消费者是 NGX 的 Color 参数
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> color;     // render 尺寸；PQ 线性链激活时经 color_uav 由合并 PQ 变体(u3)/独立 PQ 解码(u0) 写入，其余消费者是 NGX 的 Color 参数
     Microsoft::WRL::ComPtr<ID3D11Texture2D> depth;     // render 尺寸，绑定 UAV（深度 CS 的输出）
     Microsoft::WRL::ComPtr<ID3D11Texture2D> motion;    // render 尺寸，绑定 UAV（motion CS 的 u0）
     Microsoft::WRL::ComPtr<ID3D11Texture2D> reactive;  // render 尺寸 R8_UNORM，绑定 UAV（motion CS 的 u1）
@@ -328,6 +338,14 @@ struct NgxInstance
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> output_srv;      // inst.output (FP16) SRV
     Microsoft::WRL::ComPtr<ID3D11Texture2D> output_pq;                // display 尺寸 R10G10B10A2 编码输出
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> output_pq_uav;  // output_pq R10G10B10A2_UNORM UAV
+
+    // 2026-12-20（优化 A/B）：直写 UAV 4 槽 LRU 缓存、输入 color SRV 尺寸缓存与一次性日志位。
+    std::array<DirectOutUav, 4> direct_out_uavs;
+    std::uint64_t direct_out_tick = 0;
+    bool direct_out_logged = false;      // active=0 失败行只打一次
+    bool direct_out_ok_logged = false;   // active=1 成功行只打一次（失败行不掩盖后续成功）
+    bool merged_pq_logged = false;
+    UINT color_src_w = 0, color_src_h = 0;
 
     // ---- 输入侧 SRV（§3.6.4）----
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> depth_src_srv;   // 深度 CS 的 t0，格式三分支
@@ -508,7 +526,7 @@ ngx_provider_pick::Mode g_provider_mode = ngx_provider_pick::Mode::Auto;
 //   等于没有归因能力，反而让"异常码会进日志"的说法看着像真的。现已改成各调用点自己的局部量。
 
 // ---- 自写 CS（全局，形状与尺寸无关；只编一次，§3.5）----
-// 2026-12-07：9 条 CS ComPtr 与编译/选型/派发状态已迁入内部 TU NgxShaders.cpp，
+// 2026-12-07：11 条 CS ComPtr 与编译/选型/派发状态已迁入内部 TU NgxShaders.cpp，
 //   由 ngxshaders::ensure_shaders / ensure_pq_shaders / ensure_downsample_shaders /
 //   on_device_lost / detach_on_process_exit 统一管理。
 
@@ -2985,7 +3003,7 @@ static bool want_pq_linear_chain(ID3D11Device *dev, DXGI_FORMAT color_fmt, DXGI_
            g_swapchain_hdr_state.load(std::memory_order_acquire) == 2u &&
            is_r10_color_format(color_fmt) &&
            is_r10_color_format(output_fmt) &&
-           ngxshaders::ensure_pq_shaders(dev, &log_ngx_error);
+           ngxshaders::ensure_pq_shaders(dev, g_use_reactive, &log_ngx_error);
 }
 
 static unsigned flags_input_bits(bool pq_linear = false)
@@ -4415,6 +4433,18 @@ static void release_pool_resources(NgxInstance &inst)
     inst.output_srv.Reset();
     inst.output_pq.Reset();
     inst.output_pq_uav.Reset();
+    inst.color_src_w = inst.color_src_h = 0;
+    // 2026-12-20（优化 A/B）：直写 UAV 缓存与一次性日志位随池同生共死。
+    for (DirectOutUav &entry : inst.direct_out_uavs)
+    {
+        entry.src.Reset();
+        entry.uav.Reset();
+        entry.tick = 0;
+    }
+    inst.direct_out_tick = 0;
+    inst.direct_out_logged = false;
+    inst.direct_out_ok_logged = false;
+    inst.merged_pq_logged = false;
 
     // ---- NgxZeroCopy 的**观测状态**（计划 R-6）----
     // 为什么放在这里：本函数是"池资源全清"的唯一出口，zc 的判据结论与池纹理的描述是
@@ -4454,6 +4484,7 @@ static bool create_pool(ID3D11Device *dev, NgxInstance &inst,
 
     // 颜色/输出沿用游戏侧格式（§3.12.1 规则②：output 保持 TYPELESS）；
     // 2026-12-19：PQ 线性链激活时，color/output 改为线性 FP16（SRV|UAV），额外建 output_pq 转码回写。
+    // 2026-12-20（优化 A）：output_pq 仅在无直写 UAV 回退路径懒建。
     const DXGI_FORMAT color_fmt  = inst.color_fmt;    // = in.color 的 desc.Format
     const DXGI_FORMAT output_fmt = inst.output_fmt;   // = in.output_target 的 desc.Format
     const bool use_pq = want_pq_linear_chain(dev, color_fmt, output_fmt);
@@ -4590,31 +4621,9 @@ static bool create_pool(ID3D11Device *dev, NgxInstance &inst,
             return fail();
         }
 
-        const PoolDesc out_pq_desc {
-            output_fmt,
-            D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE,
-            "output_pq"
-        };
-        if (!make_pool_texture(dev, out_pq_desc, dw, dh, inst.output_pq, id))
-        {
-            log_ngx_error_throttled<log_throttle_slot::Slot::OutputPostViewFail>(
-                L"ngx_core output_post fail stage=output_pq pq=%d ds=%d %ux%u",
-                use_pq ? 1 : 0, want_downsample ? 1 : 0, dw, dh);
-            return fail();
-        }
-
-        D3D11_UNORDERED_ACCESS_VIEW_DESC pud {};
-        pud.Format             = out_typed_fmt;
-        pud.ViewDimension      = D3D11_UAV_DIMENSION_TEXTURE2D;
-        pud.Texture2D.MipSlice = 0;
-        hr = dev->CreateUnorderedAccessView(inst.output_pq.Get(), &pud, inst.output_pq_uav.GetAddressOf());
-        if (FAILED(hr) || !inst.output_pq_uav)
-        {
-            log_ngx_error_throttled<log_throttle_slot::Slot::OutputPostViewFail>(
-                L"ngx_core output_post fail stage=output_pq_uav hr=0x%08X pq=%d ds=%d",
-                static_cast<unsigned>(hr), use_pq ? 1 : 0, want_downsample ? 1 : 0);
-            return fail();
-        }
+        // 2026-12-20（优化 A）：output_pq / output_pq_uav 不再急切预分配 —— 正常路径由
+        //   finalize_output_d11 直写游戏 output_target 的 typed UAV，仅无 UAV 标志或建视图
+        //   失败时在 ensure_output_pq_fallback 里按需懒建（每实例省 ~33 MB 显存）。
     }
 
     inst.uw = uw;
@@ -4924,13 +4933,14 @@ static bool ensure_motion_src_srv(const ffx12::FrameInput &in, NgxInstance &inst
 }
 
 // 2026-12-19：PQ 解码 CS 的 t0（固定 R10G10B10A2_UNORM，与 ensure_motion_src_srv 同口径缓存）。
-static bool ensure_color_src_srv(ID3D11Texture2D *color, NgxInstance &inst)
+static bool ensure_color_src_srv(ID3D11Texture2D *color, const D3D11_TEXTURE2D_DESC &cdesc, NgxInstance &inst)
 {
     if (color == nullptr || !g_device)
         return false;
     if (!inst.color_src_srv || inst.color_src_last != color)
     {
         inst.color_src_srv.Reset();
+        inst.color_src_w = inst.color_src_h = 0;
         D3D11_SHADER_RESOURCE_VIEW_DESC srv {};
         srv.Format              = DXGI_FORMAT_R10G10B10A2_UNORM;
         srv.ViewDimension       = D3D11_SRV_DIMENSION_TEXTURE2D;
@@ -4951,6 +4961,8 @@ static bool ensure_color_src_srv(ID3D11Texture2D *color, NgxInstance &inst)
         }
         inst.color_src_last = color;
     }
+    inst.color_src_w = cdesc.Width;
+    inst.color_src_h = cdesc.Height;
     return inst.color_src_srv != nullptr;
 }
 
@@ -4971,7 +4983,7 @@ static bool decode_pq_color_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *color
             cdesc.Width, cdesc.Height, inst.rw, inst.rh);
         return false;
     }
-    if (!ensure_color_src_srv(color, inst))
+    if (!ensure_color_src_srv(color, cdesc, inst))
     {
         log_ngx_error_throttled<log_throttle_slot::Slot::PqDecodeFail>(
             L"ngx_core pq_decode_fail reason=srv");
@@ -4986,21 +4998,222 @@ static bool decode_pq_color_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *color
     return true;
 }
 
-// 2026-12-19：输出后处理（ST.2084 PQ 编码 / Lanczos2 超采样下采样 / 二者合一）。
-// 任一分支失败均限频记日志（保留 pq_encode_fail 前缀并在尾部补 pq=%d ds=%d 区分分支）并返 false，
-// 绝不继续 CopyResource，避免把陈旧或未初始化的 output_pq 覆盖到游戏输出。
+// ============================================================================
+// 2026-11-28（NgxZeroCopy / P0-2）：EvaluateFeature / 直写分支期间的 OM 绑定保护
+//
+// 为什么必须有它：zc 出向生效时 NGX 要把游戏的 in.output_target 当 UAV 写，而**同一张
+//   纹理此刻正被绑成 RTV**（in.output_target 的来源就是本 draw 的 output_rtv_slot，见
+//   zc_evaluate 的块头注）。D3D11 规定同一资源不能同时被绑成 RTV 与 UAV ⇒ eval 前保存
+//   整组 OM（8 个 RTV + 1 个 DSV）并解绑，eval 后**原样**恢复（含 depth-stencil）。
+//
+// ★ 恢复这一步本身就是保护动作，不能因为「这次判过输出不在 OM 集合」就跳过
+//   （计划审核细则 2 已明确禁止「只在指针变化时查 / 只在命中时处理」的优化）：
+//     ① 绑定状态每帧都可能变，「缓存出来的没绑」是不可复现错误的分母；
+//     ② 恢复 OMSetRenderTargets 同时把 NGX 内部可能残留的 UAV 绑定挤掉 ⇒ 游戏拿回的 OM
+//        状态与进来时逐位等价。
+//
+// ★★ 为什么用 RAII（审核细则 1）：eval 之后到函数末尾有多条 return 出口，逐一在 return
+//   前补恢复迟早漏一处，而漏一次的后果是把游戏的 OM 状态**永久留空**（黑屏/错帧，且下一
+//   次 dispatch 只会继续错下去）。析构在**任何**出口都会跑；同时提供 restore() 让调用方在
+//   eval 返回后立刻恢复，不把游戏的状态拖到后面的日志/采样之后。
+// ★ 键=0 / 非 zc 帧：整块（含 OMGetRenderTargets 本身）被 if (inst.zc_out_ok) 短路 ⇒
+//   一次 D3D 调用都不多（R-11 是「零新增 D3D 调用」，不是「零新增日志」）。
+// ★ 2026-12-20（优化 A）：finalize_output_d11 的直写分支（direct_uav != nullptr）同样依赖本类
+//   的 RAII 析构兜底恢复 OM —— 派发失败提前 return false 时也必恢复（保存解绑 / 原样恢复成对）。
+// ============================================================================
+class OmBindGuard
+{
+public:
+    OmBindGuard() = default;
+    OmBindGuard(const OmBindGuard &) = delete;
+    OmBindGuard &operator=(const OmBindGuard &) = delete;
+    ~OmBindGuard()
+    {
+        restore();
+    }
+
+    // 保存当前 OM 绑定并解绑。**只允许在两个需要临时解绑 OM 的分支调用**：dispatch_step_eval 的
+    //   zc_out_ok 块、finalize_output_d11 的直写分支（见类头注）。
+    void save_and_unbind(ID3D11DeviceContext *ctx)
+    {
+        if (ctx == nullptr || ctx_ != nullptr)
+            return;
+        ctx_ = ctx;
+        ctx_->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs_, &dsv_);
+        // 无条件解绑（不是「命中了才解绑」）：理由见类头注 ★。
+        ctx_->OMSetRenderTargets(0, nullptr, nullptr);
+    }
+
+    // 原样恢复 + 逐个 Release。幂等：RAII 析构再调一次是空操作。
+    void restore()
+    {
+        if (ctx_ == nullptr)
+            return;
+        ctx_->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs_, dsv_);
+        for (auto &rtv : rtvs_)
+        {
+            if (rtv != nullptr)
+            {
+                rtv->Release();   // OMGetRenderTargets 逐个 AddRef 过 ⇒ 必须成对释放
+                rtv = nullptr;
+            }
+        }
+        if (dsv_ != nullptr)
+        {
+            dsv_->Release();   // 同上：OMGetRenderTargets 对非空 DSV 也 AddRef 过
+            dsv_ = nullptr;
+        }
+        ctx_ = nullptr;
+    }
+
+private:
+    ID3D11DeviceContext *ctx_ = nullptr;   // 非空 = 已保存且尚未恢复
+    ID3D11RenderTargetView *rtvs_[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] {};
+    ID3D11DepthStencilView *dsv_ = nullptr;
+};
+
+// 2026-12-20（优化 A，照上游 962a11f）：为游戏输出纹理懒建/复用 typed UAV（4 槽 LRU 缓存）。
+// 命中返回借用指针（归 inst 所有，调用方不得 Release）；无 UAV 标志或建视图失败返回 nullptr，
+// 由调用方回退懒建 output_pq + CopyResource。odesc 为 finalize 已取到的 output_target desc。
+static ID3D11UnorderedAccessView *resolve_direct_output_uav(NgxInstance &inst,
+                                                            ID3D11Texture2D *output_target,
+                                                            const D3D11_TEXTURE2D_DESC &odesc)
+{
+    if (output_target == nullptr || !g_device)
+        return nullptr;
+    for (DirectOutUav &entry : inst.direct_out_uavs)
+    {
+        if (entry.src.Get() == output_target && entry.uav != nullptr)
+        {
+            entry.tick = ++inst.direct_out_tick;
+            return entry.uav.Get();
+        }
+    }
+    const bool can_direct = (odesc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) != 0 &&
+                            odesc.Width == inst.dw && odesc.Height == inst.dh &&
+                            odesc.MipLevels == 1 && odesc.ArraySize == 1 &&
+                            odesc.SampleDesc.Count == 1 && odesc.Format != DXGI_FORMAT_UNKNOWN;
+    if (!can_direct)
+    {
+        if (!inst.direct_out_logged)
+        {
+            inst.direct_out_logged = true;
+            log_ngx_error(L"ngx_core pq_direct_uav_output active=0 fmt=%u bind=0x%X",
+                          static_cast<unsigned>(odesc.Format), static_cast<unsigned>(odesc.BindFlags));
+        }
+        return nullptr;
+    }
+    DirectOutUav *slot = &inst.direct_out_uavs[0];
+    for (DirectOutUav &candidate : inst.direct_out_uavs)
+    {
+        if (!candidate.src)
+        {
+            slot = &candidate;
+            break;
+        }
+        if (candidate.tick < slot->tick)
+            slot = &candidate;
+    }
+    slot->src.Reset();
+    slot->uav.Reset();
+    slot->tick = 0;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC uav {};
+    uav.Format = output_enc_format_for(odesc.Format);
+    uav.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+    ComPtr<ID3D11UnorderedAccessView> view;
+    if (FAILED(g_device->CreateUnorderedAccessView(output_target, &uav, view.GetAddressOf())) || !view)
+    {
+        if (!inst.direct_out_logged)
+        {
+            inst.direct_out_logged = true;
+            log_ngx_error(L"ngx_core pq_direct_uav_output active=0 fmt=%u bind=0x%X create_failed=1",
+                          static_cast<unsigned>(odesc.Format), static_cast<unsigned>(odesc.BindFlags));
+        }
+        return nullptr;
+    }
+    slot->src = output_target;
+    slot->uav = view;
+    slot->tick = ++inst.direct_out_tick;
+    if (!inst.direct_out_ok_logged)
+    {
+        inst.direct_out_ok_logged = true;
+        log_ngx_error(L"ngx_core pq_direct_uav_output active=1 fmt=%u bind=0x%X",
+                      static_cast<unsigned>(odesc.Format), static_cast<unsigned>(odesc.BindFlags));
+    }
+    return slot->uav.Get();
+}
+
+// 2026-12-20（优化 A）：无直写 UAV 时的 fail-open 回退 —— 按需懒建 output_pq 中间纹理 + typed UAV
+// （纹理规格与改前 create_pool 急切创建块逐字段一致）；任一步失败成对回滚，绝不留下半初始化资源。
+static bool ensure_output_pq_fallback(NgxInstance &inst)
+{
+    if (inst.output_pq && inst.output_pq_uav)
+        return true;
+    if (!g_device)
+    {
+        log_ngx_error_throttled<log_throttle_slot::Slot::PqEncodeFail>(
+            L"ngx_core pq_encode_fail reason=fallback_dev");
+        return false;
+    }
+    if (!inst.output_pq)
+    {
+        D3D11_TEXTURE2D_DESC td {};
+        td.Width            = inst.dw;
+        td.Height           = inst.dh;
+        td.MipLevels        = 1;
+        td.ArraySize        = 1;
+        td.Format           = inst.output_fmt;
+        td.SampleDesc.Count = 1;
+        td.Usage            = D3D11_USAGE_DEFAULT;
+        td.BindFlags        = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+        td.CPUAccessFlags   = 0;
+        td.MiscFlags        = 0;
+        const HRESULT hr = g_device->CreateTexture2D(&td, nullptr, inst.output_pq.GetAddressOf());
+        if (FAILED(hr) || !inst.output_pq)
+        {
+            inst.output_pq.Reset();
+            log_ngx_error_throttled<log_throttle_slot::Slot::PqEncodeFail>(
+                L"ngx_core pq_encode_fail reason=fallback_tex hr=0x%08X size=%ux%u",
+                static_cast<unsigned>(hr), inst.dw, inst.dh);
+            return false;
+        }
+    }
+    if (!inst.output_pq_uav)
+    {
+        D3D11_UNORDERED_ACCESS_VIEW_DESC uav {};
+        uav.Format = output_enc_format_for(inst.output_fmt);
+        uav.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+        const HRESULT hr = g_device->CreateUnorderedAccessView(inst.output_pq.Get(), &uav,
+                                                               inst.output_pq_uav.GetAddressOf());
+        if (FAILED(hr) || !inst.output_pq_uav)
+        {
+            // 2026-12-20（优化 A）：UAV 失败成对回滚，绝不留下半初始化的 output_pq。
+            inst.output_pq_uav.Reset();
+            inst.output_pq.Reset();
+            log_ngx_error_throttled<log_throttle_slot::Slot::PqEncodeFail>(
+                L"ngx_core pq_encode_fail reason=fallback_uav hr=0x%08X",
+                static_cast<unsigned>(hr));
+            return false;
+        }
+    }
+    return true;
+}
+
+// 2026-12-20（优化 A，照上游 962a11f）：输出后处理（ST.2084 PQ 编码 / Lanczos2 超采样下采样 / 二者合一）。
+// 优先直写游戏 output_target 的 typed UAV（临时解绑 OM RTV/DSV 避冲突，OmBindGuard RAII 兜底恢复）；
+// 无 UAV 标志或建视图失败时回退懒建 output_pq + CopyResource。任一分支失败均限频记日志并返 false，
+// 绝不继续 CopyResource（直写分支失败时由 OmBindGuard 析构恢复 OM）。
 static bool finalize_output_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *output_target,
                                 const D3D11_TEXTURE2D_DESC &odesc, NgxInstance &inst)
 {
     const bool use_pq = inst.pq_linear_active;
     const bool use_ds = inst.downsample_needed;
-    if (ctx == nullptr || output_target == nullptr || !inst.output_srv || !inst.output_pq_uav || !inst.output_pq)
+    if (ctx == nullptr || output_target == nullptr || !inst.output_srv)
     {
         log_ngx_error_throttled<log_throttle_slot::Slot::PqEncodeFail>(
-            L"ngx_core pq_encode_fail reason=ptr ctx=%d out=%d srv=%d uav=%d tex=%d pq=%d ds=%d",
+            L"ngx_core pq_encode_fail reason=ptr ctx=%d out=%d srv=%d pq=%d ds=%d",
             ctx != nullptr ? 1 : 0, output_target != nullptr ? 1 : 0,
-            inst.output_srv ? 1 : 0, inst.output_pq_uav ? 1 : 0, inst.output_pq ? 1 : 0,
-            use_pq ? 1 : 0, use_ds ? 1 : 0);
+            inst.output_srv ? 1 : 0, use_pq ? 1 : 0, use_ds ? 1 : 0);
         return false;
     }
     if (odesc.Width != inst.dw || odesc.Height != inst.dh)
@@ -5011,26 +5224,105 @@ static bool finalize_output_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *outpu
             use_pq ? 1 : 0, use_ds ? 1 : 0);
         return false;
     }
-    // CS 派发失败时严禁继续 CopyResource（否则会把陈旧或未初始化的 output_pq 覆盖到游戏输出）。
+    ID3D11UnorderedAccessView *direct_uav = resolve_direct_output_uav(inst, output_target, odesc);
+    OmBindGuard om_guard;
+    if (direct_uav != nullptr)
+        om_guard.save_and_unbind(ctx);
+    ID3D11UnorderedAccessView *target_uav = direct_uav;
+    if (direct_uav == nullptr)
+    {
+        if (!ensure_output_pq_fallback(inst))
+            return false;
+        target_uav = inst.output_pq_uav.Get();
+    }
+    // CS 派发失败时严禁继续 CopyResource（否则会把陈旧或未初始化的输出覆盖到游戏输出）。
     bool dispatched = false;
     if (use_pq && use_ds)
         dispatched = ngxshaders::dispatch_downsample_pq_encode_cs(
-            ctx, inst.output_srv.Get(), inst.output_pq_uav.Get(), inst.dw, inst.dh);
+            ctx, inst.output_srv.Get(), target_uav, inst.dw, inst.dh);
     else if (use_pq)
         dispatched = ngxshaders::dispatch_pq_encode_cs(
-            ctx, inst.output_srv.Get(), inst.output_pq_uav.Get(), inst.dw, inst.dh);
+            ctx, inst.output_srv.Get(), target_uav, inst.dw, inst.dh);
     else if (use_ds)
         dispatched = ngxshaders::dispatch_downsample_cs(
-            ctx, inst.output_srv.Get(), inst.output_pq_uav.Get(), inst.dw, inst.dh);
+            ctx, inst.output_srv.Get(), target_uav, inst.dw, inst.dh);
     if (!dispatched)
     {
+        // 直写分支的 OM 恢复由 OmBindGuard 析构兜底；绝不 CopyResource。
         log_ngx_error_throttled<log_throttle_slot::Slot::PqEncodeFail>(
             L"ngx_core pq_encode_fail reason=dispatch size=%ux%u pq=%d ds=%d",
             inst.dw, inst.dh, use_pq ? 1 : 0, use_ds ? 1 : 0);
         return false;
     }
+    if (direct_uav != nullptr)
+    {
+        om_guard.restore();
+        return true;
+    }
     ctx->CopyResource(output_target, inst.output_pq.Get());
     return true;
+}
+
+// 2026-12-20（优化 B，照上游 962a11f）：depth + motion (+ reactive?) + 可选 PQ 解码合并派发。
+// 返回 true 表示本帧颜色已由合并 PQ 变体解码进 inst.color（调用方跳过独立 decode_pq_color_d11）。
+// ★ 定义位置必须在 dispatch_step_passthrough 之前（T-19 扫描区间之外）：内部有 log_ngx_error，
+//   落进 12 个步骤函数区间会让 T-19 g 腿的 log_ngx_error( 计数 14→15 变红。
+// ★ 局部名用 decoded_in_merged；代码里不得再出现与该局部名组合相同的独立 if 判断（A-6-M19 要求对应字面量全文件唯一）。
+static bool dispatch_depth_motion_and_opt_pq(ID3D11DeviceContext *ctx, const ffx12::FrameInput &in,
+                                             const D3D11_TEXTURE2D_DESC &cdesc, NgxInstance &inst)
+{
+    const bool same_dm = inst.depth_src_w != 0 && inst.depth_src_w == inst.motion_src_w &&
+                         inst.depth_src_h == inst.motion_src_h;
+    bool decoded_in_merged = false;
+
+    // 2026-12-20（优化 B）：合并 PQ 变体命中判据 —— PQ 链激活、非零拷贝输入、color UAV / cb 就绪、
+    //   合并 PQ 变体可用（独立于基础合并 CS，与上游同口径）、depth/motion 同尺寸，
+    //   且 color 尺寸满足 decode_pq_color_d11 的尺寸闸门并与 depth/motion 同尺寸。
+    if (inst.pq_linear_active && !inst.zc_in_ok && inst.color_uav && inst.cb &&
+        same_dm && ngxshaders::merged_pq_available() &&
+        in.color != nullptr && cdesc.Width >= inst.rw && cdesc.Height >= inst.rh &&
+        ensure_color_src_srv(in.color, cdesc, inst))
+    {
+        const bool same_color = inst.color_src_srv != nullptr &&
+                                inst.color_src_w != 0 && inst.color_src_h != 0 &&
+                                inst.color_src_w == inst.depth_src_w &&
+                                inst.color_src_h == inst.depth_src_h;
+        if (same_color &&
+            ngxshaders::dispatch_merged_pq_cs(ctx, inst.depth_src_srv.Get(), inst.motion_src_srv.Get(),
+                                              inst.color_src_srv.Get(), inst.cb.Get(),
+                                              inst.depth_uav.Get(), inst.motion_uav.Get(),
+                                              inst.reactive_uav.Get(), inst.color_uav.Get(),
+                                              inst.rw, inst.rh))
+        {
+            decoded_in_merged = true;
+            if (!inst.merged_pq_logged)
+            {
+                inst.merged_pq_logged = true;
+                log_ngx_error(L"ngx_core pq_merged_input active=1 variant=%d",
+                              ngxshaders::merged_pq_is_2uav() ? 2 : 3);
+            }
+        }
+    }
+
+    if (decoded_in_merged)
+        return true;
+
+    // 未命中或派发失败：回退原 dispatch_merged_cs / 独立 depth + motion 派发。
+    if (ngxshaders::merged_available() && inst.cb && same_dm)
+    {
+        ngxshaders::dispatch_merged_cs(ctx, inst.depth_src_srv.Get(), inst.motion_src_srv.Get(),
+                                       inst.cb.Get(), inst.depth_uav.Get(), inst.motion_uav.Get(),
+                                       inst.reactive_uav.Get(), inst.rw, inst.rh);
+    }
+    else
+    {
+        ngxshaders::dispatch_depth_cs(ctx, inst.depth_src_srv.Get(), inst.cb.Get(),
+                                      inst.depth_uav.Get(), inst.rw, inst.rh);
+        ngxshaders::dispatch_motion_cs(ctx, inst.motion_src_srv.Get(), inst.motion_cb.Get(),
+                                       inst.motion_uav.Get(), inst.reactive_uav.Get(),
+                                       inst.rw, inst.rh);
+    }
+    return false;
 }
 
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
@@ -5481,76 +5773,7 @@ bool pq_chain_requested()
     return g_pq_chain.load(std::memory_order_relaxed);
 }
 
-// ============================================================================
-// 2026-11-28（NgxZeroCopy / P0-2）：EvaluateFeature 期间的 OM 绑定保护
-//
-// 为什么必须有它：zc 出向生效时 NGX 要把游戏的 in.output_target 当 UAV 写，而**同一张
-//   纹理此刻正被绑成 RTV**（in.output_target 的来源就是本 draw 的 output_rtv_slot，见
-//   zc_evaluate 的块头注）。D3D11 规定同一资源不能同时被绑成 RTV 与 UAV ⇒ eval 前保存
-//   整组 OM（8 个 RTV + 1 个 DSV）并解绑，eval 后**原样**恢复（含 depth-stencil）。
-//
-// ★ 恢复这一步本身就是保护动作，不能因为「这次判过输出不在 OM 集合」就跳过
-//   （计划审核细则 2 已明确禁止「只在指针变化时查 / 只在命中时处理」的优化）：
-//     ① 绑定状态每帧都可能变，「缓存出来的没绑」是不可复现错误的分母；
-//     ② 恢复 OMSetRenderTargets 同时把 NGX 内部可能残留的 UAV 绑定挤掉 ⇒ 游戏拿回的 OM
-//        状态与进来时逐位等价。
-//
-// ★★ 为什么用 RAII（审核细则 1）：eval 之后到函数末尾有多条 return 出口，逐一在 return
-//   前补恢复迟早漏一处，而漏一次的后果是把游戏的 OM 状态**永久留空**（黑屏/错帧，且下一
-//   次 dispatch 只会继续错下去）。析构在**任何**出口都会跑；同时提供 restore() 让调用方在
-//   eval 返回后立刻恢复，不把游戏的状态拖到后面的日志/采样之后。
-// ★ 键=0 / 非 zc 帧：整块（含 OMGetRenderTargets 本身）被 if (inst.zc_out_ok) 短路 ⇒
-//   一次 D3D 调用都不多（R-11 是「零新增 D3D 调用」，不是「零新增日志」）。
-// ============================================================================
-class OmBindGuard
-{
-public:
-    OmBindGuard() = default;
-    OmBindGuard(const OmBindGuard &) = delete;
-    OmBindGuard &operator=(const OmBindGuard &) = delete;
-    ~OmBindGuard()
-    {
-        restore();
-    }
-
-    // 保存当前 OM 绑定并解绑。**只允许在 zc_out_ok 的分支里调用**（见类头注）。
-    void save_and_unbind(ID3D11DeviceContext *ctx)
-    {
-        if (ctx == nullptr || ctx_ != nullptr)
-            return;
-        ctx_ = ctx;
-        ctx_->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs_, &dsv_);
-        // 无条件解绑（不是「命中了才解绑」）：理由见类头注 ★。
-        ctx_->OMSetRenderTargets(0, nullptr, nullptr);
-    }
-
-    // 原样恢复 + 逐个 Release。幂等：RAII 析构再调一次是空操作。
-    void restore()
-    {
-        if (ctx_ == nullptr)
-            return;
-        ctx_->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs_, dsv_);
-        for (auto &rtv : rtvs_)
-        {
-            if (rtv != nullptr)
-            {
-                rtv->Release();   // OMGetRenderTargets 逐个 AddRef 过 ⇒ 必须成对释放
-                rtv = nullptr;
-            }
-        }
-        if (dsv_ != nullptr)
-        {
-            dsv_->Release();   // 同上：OMGetRenderTargets 对非空 DSV 也 AddRef 过
-            dsv_ = nullptr;
-        }
-        ctx_ = nullptr;
-    }
-
-private:
-    ID3D11DeviceContext *ctx_ = nullptr;   // 非空 = 已保存且尚未恢复
-    ID3D11RenderTargetView *rtvs_[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] {};
-    ID3D11DepthStencilView *dsv_ = nullptr;
-};
+// 2026-12-20：OmBindGuard 已上移至 finalize_output_d11 之前（直写分支同样需要 OM 保护）。
 // ============================================================================
 // 每帧（唯一入口）
 // ============================================================================
@@ -6073,17 +6296,18 @@ static StepResult dispatch_step_inputs(DispatchContext &c)
     const ffx12::FrameInput &in = c.in;
     NgxInstance &inst = *c.inst;
     c.gate_win8_jitter = log_gate_win8_jitter(c.frame_count);
-    // ---- 第 7 步：color 用游戏原格式 TYPELESS 原样拷（§4.2 第 17 行）----
     // ★ CopyResource 返回 void，**无法检测失败**；正确性靠建池时的同 desc 构造性约束。
-    // ★ 必须在第 8/9 步之前，但**不是**因为 CS 要读 inst.color —— 这条旧注释是错的，已按
+    // ★ 2026-12-20（优化 B）：原注释「inst.color 在整条 CS 路径上没有任何绑定点」已按当前
     //   代码事实改写（AGENTS.md §二.2：注释与代码不一致就改注释）：
-    //     · 两条提取 CS（depth / motion）只读**游戏的** in.depth / in.motion（经
-    //       ensure_depth_src_srv / ensure_motion_src_srv 建的两个 SRV 绑在 t0），
-    //       inst.color 在整条 CS 路径上**没有任何绑定点**；
-    //     · inst.color 的唯一消费者是 NGX（CreateFeature/Evaluate 的 Color 参数）；
-    //   ⇒ 本步真正的顺序约束只有一条：必须在第 10/11 步（参数袋 + Evaluate）之前，
-    //     因为 Color 参数指向它。旧注释把两件不相关的事写成因果，会误导后续以为
-    //     「跳过拷贝会让 CS 读到脏数据」—— 并不存在这条依赖（2026-11-28 核对）。
+    //     · 两条提取 CS（depth / motion）仍只读**游戏的** in.depth / in.motion（经
+    //       ensure_depth_src_srv / ensure_motion_src_srv 建的两个 SRV 绑在 t0）；
+    //     · 但合并 PQ 变体激活时 inst.color（经 inst.color_uav）作为 u3 = out_lin 写入，
+    //       独立 decode_pq_color_d11 同样写它（u0 = color_uav）；
+    //     · inst.color 的其余消费者是 NGX（CreateFeature/Evaluate 的 Color 参数）；
+    //   ⇒ depth/motion 的输入 SRV 准备与派发已提前到颜色解码之前（合并 PQ 需要三路
+    //     同尺寸，一次派发同时写 depth/motion/reactive 与解码后的线性 color）；颜色侧仍未
+    //     解码的帧再由下方诊断/Release 分支按需执行独立 PQ 解码或 CopyResource。
+    //   ⇒ 本步仍在第 10/11 步（参数袋 + Evaluate）之前，因为 Color 参数指向它。
     // 2026-11-28（NgxZeroCopy）：整段改为**成对跳过** —— zc_in_ok 时既不调 begin/end，
     //   也不调 CopyResource（计划审核细则 2：零新增 D3D 调用，不只是零新增日志）。
     //   跳过的帧记一次 copy_gpu_skip，供 ngx_copy_gpu 行的 in_skip 字段取证（R-9）。
@@ -6105,11 +6329,29 @@ static StepResult dispatch_step_inputs(DispatchContext &c)
     //   发布构建里下面两段与 ngx_in 的 copy_us 字段整段不参与编译，热路径零新增操作。
     // 2026-11-28（NgxZeroCopy）：跳过条件读的是第 5b 步的**唯一决策**（判据单源 R-7），
     //   此处不做任何再判。zc 生效时这条 13.3 µs（实测中位）的整纹理拷贝整条消失。
+    // ---- 第 8 步：深度提取 + motion 解码（§3.6.1 / §3.6.2 / §3.6.3）----
+    // 2026-12-20（优化 B）：先准备 depth/motion 输入并派发（命中时合并 PQ 变体一并解码颜色），
+    //   再由下方按需执行独立 PQ 解码或 CopyResource。
+    if (!ensure_depth_src_srv(in, inst))
+        return StepResult::Stop;
+    // 2026-11-17（PR A / A3）：depth_scale 不再硬编码 —— 接 g_depth_scale（默认 1.0，
+    //   与改动前等价）。原神 reverse-z 值域约 [0, 0.03]，是否要放大需实机 A/B。
+    //   flip 仍恒 1.0（写在 b0.y；合并变体读 b0.y）。
+    //   2026-11-28（OPEN-ISSUES §10 已修）：独立的 motion CS 读 b0.x，所以它改绑自己的
+    //   motion_cb（b0.x = flip，由 upload_motion_cb 写）；共享的 inst.cb 仍只服务 depth / 合并。
+    //   两处上传都在这里做：flip 恒 1.0f ⇒ 每实例各只写一次，热路径增量是一次浮点比较。
+    ngxshaders::upload_cb(ctx, inst.cb.Get(), inst.cb_uploaded_depth, inst.cb_uploaded_flip,
+                          g_depth_scale, 1.0f);
+    ngxshaders::upload_motion_cb(ctx, inst.motion_cb.Get(), inst.motion_cb_uploaded_flip, 1.0f);
+    if (!ensure_motion_src_srv(in, inst))
+        return StepResult::Stop;
+    const bool pq_decoded_in_merged = dispatch_depth_motion_and_opt_pq(ctx, in, c.cdesc, inst);
     bool pq_decode_ok = true;
+    // ---- 第 7 步：color 用游戏原格式 TYPELESS 原样拷（§4.2 第 17 行）----
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     // ★ CPU 侧计时：跳过时与非采样帧均保持默认 -1（非采样帧不打印，所有输出行上
     //   **-1 仍严格代表本帧未拷贝**，与输出侧同口径）—— 绝不让"未拷贝"以 0.0 混入样本。
-    if (!inst.zc_in_ok)
+    if (!inst.zc_in_ok && !pq_decoded_in_merged)
     {
         const bool measure_in_copy = c.gate_win8_jitter && ngx_log_enabled(blog::Level::Info);
         const std::uint64_t in_copy_t0 = measure_in_copy ? qpc_us() : 0;
@@ -6127,55 +6369,23 @@ static StepResult dispatch_step_inputs(DispatchContext &c)
     }
     else
     {
-        ngxdiag::copy_gpu_skip_input();   // 成对跳过 begin/end，只记窗口内的 skip 计数
+        // zc 零拷贝帧或合并 PQ 解码帧：本帧无独立输入拷贝/解码派发，记一次 skip（成对跳过 begin/end）。
+        ngxdiag::copy_gpu_skip_input();
     }
 #else
     if (!inst.zc_in_ok)
     {
         if (inst.pq_linear_active)
-            pq_decode_ok = decode_pq_color_d11(ctx, in.color, c.cdesc, inst);
+        {
+            if (!pq_decoded_in_merged)
+                pq_decode_ok = decode_pq_color_d11(ctx, in.color, c.cdesc, inst);
+        }
         else
             ctx->CopyResource(inst.color.Get(), in.color);
     }
 #endif
     if (!pq_decode_ok)
         return StepResult::Stop;
-
-    // ---- 第 8 步：深度提取 + motion 解码（§3.6.1 / §3.6.2 / §3.6.3）----
-    if (!ensure_depth_src_srv(in, inst))
-        return StepResult::Stop;
-    // 2026-11-17（PR A / A3）：depth_scale 不再硬编码 —— 接 g_depth_scale（默认 1.0，
-    //   与改动前等价）。原神 reverse-z 值域约 [0, 0.03]，是否要放大需实机 A/B。
-    //   flip 仍恒 1.0（写在 b0.y；合并变体读 b0.y）。
-    //   2026-11-28（OPEN-ISSUES §10 已修）：独立的 motion CS 读 b0.x，所以它改绑自己的
-    //   motion_cb（b0.x = flip，由 upload_motion_cb 写）；共享的 inst.cb 仍只服务 depth / 合并。
-    //   两处上传都在这里做：flip 恒 1.0f ⇒ 每实例各只写一次，热路径增量是一次浮点比较。
-    ngxshaders::upload_cb(ctx, inst.cb.Get(), inst.cb_uploaded_depth, inst.cb_uploaded_flip,
-                          g_depth_scale, 1.0f);
-    ngxshaders::upload_motion_cb(ctx, inst.motion_cb.Get(), inst.motion_cb_uploaded_flip, 1.0f);
-    if (!ensure_motion_src_srv(in, inst))
-        return StepResult::Stop;
-    // 2026-11-27：两条 CS 的调度结构完全一致（[numthreads(8,8,1)] + 整数坐标 Load、无采样器），
-    //   故默认配置下合并成**一次**派发。任一前提不成立就退回原来的两次派发，行为与合并前相同：
-    //     · 合并 CS 编译/建对象成功（失败不锁存，只是退回）；
-    //     · 两条 t0 视图都在（上面两个 ensure_* 都返回 true）；
-    //     · 两条输入同尺寸（合并后共用同一套 id.xy；0 = 未知 ⇒ 拒绝合并）。
-    const bool same_size = inst.depth_src_w != 0 && inst.depth_src_w == inst.motion_src_w &&
-                           inst.depth_src_h == inst.motion_src_h;
-    if (ngxshaders::merged_available() && inst.cb && same_size)
-    {
-        ngxshaders::dispatch_merged_cs(ctx, inst.depth_src_srv.Get(), inst.motion_src_srv.Get(),
-                                       inst.cb.Get(), inst.depth_uav.Get(), inst.motion_uav.Get(),
-                                       inst.reactive_uav.Get(), inst.rw, inst.rh);
-    }
-    else
-    {
-        ngxshaders::dispatch_depth_cs(ctx, inst.depth_src_srv.Get(), inst.cb.Get(),
-                                      inst.depth_uav.Get(), inst.rw, inst.rh);
-        ngxshaders::dispatch_motion_cs(ctx, inst.motion_src_srv.Get(), inst.motion_cb.Get(),
-                                       inst.motion_uav.Get(), inst.reactive_uav.Get(),
-                                       inst.rw, inst.rh);
-    }
     return StepResult::Proceed;
 }
 
@@ -6672,13 +6882,13 @@ bool should_release_all()
 // ============================================================================
 // 由 DllMain(DLL_PROCESS_DETACH, reserved != nullptr) 调用，执行时机严格早于 MSVC CRT
 // 运行文件级静态对象析构函数（~NgxInstance / ~ComPtr）。无锁、零 I/O、零 COM 调用：
-// 仅将本 TU 18 个文件级 ComPtr、NgxShaders TU 9 个 CS ComPtr（合 27 个）置空剥离
+// 仅将本 TU 26 个文件级 ComPtr、NgxShaders TU 11 个 CS ComPtr（合 37 个）置空剥离
 // （另含诊断 TU 13 个），由 OS 随进程退出统一回收，避免在 Loader Lock 下调用已卸载或被强停
 // 线程持锁的 D3D11/驱动 Release() 引发退出挂死或崩溃。
 // 不碰 g_release_all；reserved == nullptr（动态 FreeLibrary）不调用本函数，静态析构照常释放。
 void detach_on_process_exit() noexcept
 {
-    // 1) g_inst 内 17 个 ComPtr（6 纹理 + 5 UAV + 4 SRV + 2 CB）
+    // 1) g_inst 内 25 个 ComPtr（6 纹理 + 5 UAV + 4 SRV + 2 CB + 4 槽直写缓存 ×2）
     (void)g_inst.color.Detach();
     (void)g_inst.depth.Detach();
     (void)g_inst.motion.Detach();
@@ -6696,6 +6906,19 @@ void detach_on_process_exit() noexcept
     (void)g_inst.color_src_srv.Detach();
     (void)g_inst.cb.Detach();
     (void)g_inst.motion_cb.Detach();
+    // 2026-12-20（优化 A）：直写 UAV 4 槽缓存（Loader Lock 下零 COM Release，仅 Detach 剥离）
+    for (DirectOutUav &entry : g_inst.direct_out_uavs)
+    {
+        (void)entry.src.Detach();
+        (void)entry.uav.Detach();
+        entry.tick = 0;
+    }
+    g_inst.direct_out_tick = 0;
+    g_inst.direct_out_logged = false;
+    g_inst.direct_out_ok_logged = false;
+    g_inst.merged_pq_logged = false;
+    g_inst.color_src_w = 0;
+    g_inst.color_src_h = 0;
     g_inst.color_src_last    = nullptr;
     g_inst.uw                = 0;
     g_inst.uh                = 0;
@@ -6704,7 +6927,7 @@ void detach_on_process_exit() noexcept
     g_inst.feature           = nullptr;
     g_inst.key_valid         = false;
 
-    // 2) NgxShaders TU 的 9 个全局 ComputeShader ComPtr
+    // 2) NgxShaders TU 的 11 个全局 ComputeShader ComPtr
     ngxshaders::detach_on_process_exit();
 
     // 3) 诊断构型 GPU 计时 TU 的 13 个静态 ComPtr

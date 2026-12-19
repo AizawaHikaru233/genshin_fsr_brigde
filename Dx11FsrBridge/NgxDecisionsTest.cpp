@@ -76,7 +76,7 @@
 //     让账本对上壳侧两个 inst.zc_reason_* 写入点。输出方向的 in_om_set=true 那一格按纯层语义期望
 //     om_bound，登记为**防御性输入**、不得当活证据；「壳对输出恒传 false」是 E0 / 代码审核（账本第
 //     ⑩ 条钉那一行实参），夹具不断言。
-//   --selfcheck 变异自证：A-1 两条 + A-3 四条 + A-4 五条 + A-5 九条 + A-6 十条（共 30 条）内存变异副本
+//   --selfcheck 变异自证：A-1 两条 + A-3 四条 + A-4 五条 + A-5 九条 + A-6 十九条（共 39 条）内存变异副本
 //     必须被各自的矩阵抓红（A-3-M3/M4、A-4-M3/M4/M5 直接改 NgxBackend.cpp 的剥注释文本、
 //     走账本判据），且红行带
 //     field / expected / actual / input 四要素（不放宽成「只要红了就算」）。
@@ -2814,20 +2814,24 @@ bool run_decision_selftest(const std::string &dir)
         }
     }
 
-    // A-6-M7（2026-12-05，OPEN-ISSUES 原 §40）：颜色方向零拷贝守卫取反（`!inst.zc_in_ok` → `inst.zc_in_ok`）。
-    //   行数不变、行为反过来（zc 帧才拷、非 zc 帧不拷）；§40 记的正是「这条判据补之前全绿」。
-    //   锚点用两行整块：单看 `if (!inst.zc_in_ok)` 会命中两次（诊断分支 + release 分支）而不唯一。
+    // A-6-M7（2026-12-05，OPEN-ISSUES 原 §40；2026-12-20 优化 A/B 更新）：颜色方向零拷贝守卫取反
+    //   （`!inst.zc_in_ok` → `inst.zc_in_ok`）。行数不变、行为反过来（zc 帧才拷、非 zc 帧不拷）；
+    //   §40 记的正是「这条判据补之前全绿」。
+    //   诊断分支现为组合条件 `if (!inst.zc_in_ok && !pq_decoded_in_merged)`，整块锚点仍按 Release
+    //   分支整段钉住（防止改块内任一行仍全绿）。
     {
         std::vector<std::string> fails;
         std::string err;
         const bool only_one = run_ledger_mutation(
             dir,
-            "    if (!inst.zc_in_ok)\n    {\n        if (inst.pq_linear_active)\n"
-            "            pq_decode_ok = decode_pq_color_d11(ctx, in.color, c.cdesc, inst);\n        else\n"
-            "            ctx->CopyResource(inst.color.Get(), in.color);\n    }",
-            "    if (inst.zc_in_ok)\n    {\n        if (inst.pq_linear_active)\n"
-            "            pq_decode_ok = decode_pq_color_d11(ctx, in.color, c.cdesc, inst);\n        else\n"
-            "            ctx->CopyResource(inst.color.Get(), in.color);\n    }", fails, err);
+            "    if (!inst.zc_in_ok)\n    {\n        if (inst.pq_linear_active)\n        {\n"
+            "            if (!pq_decoded_in_merged)\n"
+            "                pq_decode_ok = decode_pq_color_d11(ctx, in.color, c.cdesc, inst);\n        }\n"
+            "        else\n            ctx->CopyResource(inst.color.Get(), in.color);\n    }",
+            "    if (inst.zc_in_ok)\n    {\n        if (inst.pq_linear_active)\n        {\n"
+            "            if (!pq_decoded_in_merged)\n"
+            "                pq_decode_ok = decode_pq_color_d11(ctx, in.color, c.cdesc, inst);\n        }\n"
+            "        else\n            ctx->CopyResource(inst.color.Get(), in.color);\n    }", fails, err);
         if (!err.empty())
             std::printf("  [A-6-M7] 变异载入失败：%s\n", err.c_str());
         std::printf("  [A-6-M7] 账本失败=%zu（期望恰好 1 条）\n", fails.size());
@@ -3091,6 +3095,27 @@ bool run_decision_selftest(const std::string &dir)
         {
             ++failures;
             std::printf("  FAIL [A-6-M18] 只红这一条：实测 %zu 条\n", fails.size());
+        }
+    }
+
+    // A-6-M19（2026-12-20）：合并 PQ 解码生效后仍执行独立 decode_pq_color_d11（`if (!pq_decoded_in_merged)` → `if (false)`）。
+    //   锚点带 12 空格缩进且全文件唯一（诊断分支为组合条件、辅助函数内用 decoded_in_merged 局部名）。
+    {
+        std::vector<std::string> fails;
+        std::string err;
+        const bool only_one = run_ledger_mutation(
+            dir,
+            "            if (!pq_decoded_in_merged)",
+            "            if (false)", fails, err);
+        if (!err.empty())
+            std::printf("  [A-6-M19] 变异载入失败：%s\n", err.c_str());
+        std::printf("  [A-6-M19] 账本失败=%zu（期望恰好 1 条）\n", fails.size());
+        expect_red(fails, "cand=A-6", "expected=1 actual=0",
+                   "if (!pq_decoded_in_merged)", "A-6-M19 合并 PQ 解码后仍重复独立解码");
+        if (!only_one && !fails.empty())
+        {
+            ++failures;
+            std::printf("  FAIL [A-6-M19] 只红这一条：实测 %zu 条\n", fails.size());
         }
     }
 
@@ -3500,17 +3525,21 @@ const std::vector<SideEffectEntry> kSideEffects = {
     //   改守卫、删守卫、把语句移出守卫，任一改动都让整块消失 ⇒ 红。
     //   已知代价：count=1 是「恰好等于」，将来别处出现同样两行会误红 —— 与账本既有风格一致。
     {"A-6", "dispatch_step_inputs（颜色方向零拷贝守卫 + PQ 解码或 CopyResource 分支；整块钉住）",
-     "    if (!inst.zc_in_ok)\n    {\n        if (inst.pq_linear_active)\n"
-     "            pq_decode_ok = decode_pq_color_d11(ctx, in.color, c.cdesc, inst);\n        else\n"
-     "            ctx->CopyResource(inst.color.Get(), in.color);\n    }", 1, "E-2"},
+     "    if (!inst.zc_in_ok)\n    {\n        if (inst.pq_linear_active)\n        {\n"
+     "            if (!pq_decoded_in_merged)\n"
+     "                pq_decode_ok = decode_pq_color_d11(ctx, in.color, c.cdesc, inst);\n        }\n"
+     "        else\n            ctx->CopyResource(inst.color.Get(), in.color);\n    }", 1, "E-2"},
     {"A-6", "dispatch_step_inputs（PQ 解码失败返回 StepResult::Stop）",
      "    if (!pq_decode_ok)\n        return StepResult::Stop;", 1, "E-2"},
-    // 同上（原 §40 第二处）：输出方向的 OM 解绑。`save_and_unbind` 全文件唯一调用点。
+    // 同上（原 §40 第二处）：输出方向的 OM 解绑。2026-12-20（优化 A）：finalize_output_d11 直写分支也调用
+    //   OmBindGuard，`save_and_unbind` 不再全文件唯一 —— 本条文本靠「实例守卫条件 + 被守卫行」两行整块仍只命中 1 次。
     {"A-6", "dispatch_step_eval @ ca9f103:6575-6576（输出方向零拷贝守卫 + 被守卫的 save_and_unbind；整块两行）",
      "    if (inst.zc_out_ok)\n        om_guard.save_and_unbind(ctx);", 1, "E-2"},
     // ★ 2026-12-05（§26）：`if (rr != NVSDK_NGX_Result_Success)` 在源码出现 2 次（4354 / 6588）。
     //   上面第一条已把 4354 那处连块首语句整块钉住（count=1），6588 那处必须另给**唯一**锚：
-    //   它的上一句是 `om_guard.restore();`（全文件唯一，本身也是副作用），再加一个空行。
+    //   它的上一句是 `om_guard.restore();`，再加一个空行。
+    //   2026-12-20（优化 A）：finalize_output_d11 直写分支也调 om_guard.restore()，`restore` 单独不再
+    //   全文件唯一 —— 本条靠「restore + 空行 + 失败守卫 + {」相邻行形状仍唯一命中 1 次。
     //   ⚠️ 这段必须保持「一行 restore + 一行空行 + 一行守卫 + 一行 `{`」；把空行换成注释会假红。
     {"A-6", "dispatch eval 失败分支守卫 @ 35e558c:6586-6589（以 om_guard.restore() 为唯一锚）",
      "    om_guard.restore();\n\n    if (rr != NVSDK_NGX_Result_Success)\n    {", 1, "E-2"},
@@ -4427,13 +4456,13 @@ void print_usage(const char *argv0)
                 self);
     std::printf("  %s <源码目录> --all          同上 + L1 副作用账本\n", self);
     std::printf("  %s <源码目录> --ledger       L2 + L1 账本（扫 NgxBackend.cpp；A-1 2 条 + A-3 3 条 + "
-                "A-4 12 条 + A-5 11 条 + A-6 21 条 = 49 条）\n",
+                "A-4 12 条 + A-5 11 条 + A-6 27 条 = 55 条）\n",
                 self);
     std::printf("  %s <源码目录> --ledger-selftest  账本自证：9 条内存/落盘变异\n", self);
     std::printf("  %s <源码目录> --dump-matrix  打印 A-1 7 格 + A-3 8 格 + A-4 120 格 + A-5 30 格 + "
                 "A-6 40 格实测值\n",
                 self);
-    std::printf("  %s --selfcheck <源码目录>    变异自证：30 条（A-1 2 + A-3 4 + A-4 5 + A-5 9 + A-6 10）"
+    std::printf("  %s --selfcheck <源码目录>    变异自证：39 条（A-1 2 + A-3 4 + A-4 5 + A-5 9 + A-6 19）"
                 "必须被各自矩阵/账本抓红\n",
                 self);
     std::printf("  %s --help                   打印本说明\n", self);

@@ -1,6 +1,6 @@
 #pragma once
 // 2026-12-07：NGX 后端自写 ComputeShader 模块（深度提取 / motion 解码 / 合并变体）。
-// 为什么从 NgxBackend.cpp 拆出：5 条 CS 编译、可选变体选型、常量缓冲上传与派发/解绑
+// 为什么从 NgxBackend.cpp 拆出：11 条 CS 编译、可选变体选型、常量缓冲上传与派发/解绑
 // 只依赖 D3D11 + D3DCompile + Ffx12ShaderSource.h，与 NgxInstance 解耦；外移后保留
 // ensure_depth_src_srv / ensure_motion_src_srv 在 NgxBackend.cpp 以维持既有日志守卫口径。
 
@@ -13,9 +13,11 @@ namespace ngxshaders
 using LogErrorFn = void (*)(const wchar_t *, ...);
 
 bool ensure_shaders(ID3D11Device *dev, bool use_reactive, LogErrorFn log_err);
-bool ensure_pq_shaders(ID3D11Device *dev, LogErrorFn log_err);
+bool ensure_pq_shaders(ID3D11Device *dev, bool use_reactive, LogErrorFn log_err);
 bool ensure_downsample_shaders(ID3D11Device *dev, bool pq_linear, LogErrorFn log_err);
 bool merged_available() noexcept;
+bool merged_pq_available() noexcept;
+bool merged_pq_is_2uav() noexcept;
 bool pq_available() noexcept;
 bool downsample_available() noexcept;
 bool downsample_pq_available() noexcept;
@@ -47,6 +49,18 @@ void dispatch_merged_cs(ID3D11DeviceContext *ctx,
                         ID3D11UnorderedAccessView *motion_uav,
                         ID3D11UnorderedAccessView *reactive_uav,
                         std::uint32_t rw, std::uint32_t rh);
+// 2026-12-20（优化 B）：depth + motion (+ reactive?) + PQ 解码合并派发（t3=in_pq / u3=out_lin）。
+// 返回 false（参数缺失 / 选中变体为空 / 3-UAV 缺 reactive UAV）时调用方必须回退原派发与独立解码。
+bool dispatch_merged_pq_cs(ID3D11DeviceContext *ctx,
+                           ID3D11ShaderResourceView *depth_src_srv,
+                           ID3D11ShaderResourceView *motion_src_srv,
+                           ID3D11ShaderResourceView *color_src_srv,
+                           ID3D11Buffer *cb,
+                           ID3D11UnorderedAccessView *depth_uav,
+                           ID3D11UnorderedAccessView *motion_uav,
+                           ID3D11UnorderedAccessView *reactive_uav,
+                           ID3D11UnorderedAccessView *color_uav,
+                           std::uint32_t rw, std::uint32_t rh);
 
 // 2026-12-19：ST.2084 PQ ↔ 线性 HDR FP16（scRGB 80 nit = 1.0）编解码 CS（NgxPqChain=1 时使用）。
 // 失败（空指针/无 CS/零尺寸）返回 false，供调用方限频记日志并中止本帧回落原生。

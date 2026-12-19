@@ -27,8 +27,13 @@ ComPtr<ID3D11ComputeShader> g_pq_encode_cs;
 // 2026-12-19：超采样 AA（>=1.0）Lanczos2 下采样 CS（SDR 通用与 HDR 线性+ST.2084 独立锁存）。
 ComPtr<ID3D11ComputeShader> g_downsample_cs;
 ComPtr<ID3D11ComputeShader> g_downsample_pq_encode_cs;
+// 2026-12-20（优化 B）：合并输入 PQ 解码变体（t3=in_pq / u3=out_lin，同尺寸时与 depth+motion(+reactive) 一次派发）。
+// 可选优化：为空时退回 dispatch_merged_cs / 独立派发 + 独立 decode_pq_color_d11。
+ComPtr<ID3D11ComputeShader> g_merged_pq_cs;
+ComPtr<ID3D11ComputeShader> g_merged_pq_cs_no_reactive;
 // ★ 实际生效的选型（编译成功 ∧ 配置关）；init 期定，每帧只读。
 bool g_merged_2uav = false;
+bool g_merged_pq_2uav = false;
 // 2026-12-06：命名按**实际绑定的 UAV 张数**取 —— true ⇒ 只绑 motion 一张（无 reactive 变体），
 //   false ⇒ 绑 motion + reactive 两张。此前名字按「两张」取，与真实语义相反，已改正。
 bool g_motion_1uav = false;
@@ -51,7 +56,7 @@ enum class CsBuildResult
     CreateFailed,
 };
 
-// 2026-12-06：5 条 ComputeShader 编译 + CreateComputeShader 收拢到单一辅助函数：
+// 2026-12-06：11 条 ComputeShader 编译 + CreateComputeShader 收拢到单一辅助函数：
 //   - 用 ComPtr<ID3DBlob> 托管 code / err，消除手动 Release 遗漏风险；
 //   - 统一保留各阶段的日志格式与不对称后缀口径；
 //   - 入口先 out_cs.Reset()，任何失败路径都保证输出参数为空。
@@ -238,7 +243,7 @@ bool ensure_shaders(ID3D11Device *dev, bool use_reactive, LogErrorFn log_err)
     return true;
 }
 
-bool ensure_pq_shaders(ID3D11Device *dev, LogErrorFn log_err)
+bool ensure_pq_shaders(ID3D11Device *dev, bool use_reactive, LogErrorFn log_err)
 {
     if (pq_available())
         return true;
@@ -278,6 +283,35 @@ bool ensure_pq_shaders(ID3D11Device *dev, LogErrorFn log_err)
             g_pq_compile_failed = true;
         return false;
     }
+
+    // 2026-12-20（优化 B）：可选合并 PQ 解码变体（照上游 962a11f）。
+    // ★ 失败不锁存、不返回 false、不置 g_pq_compile_failed：独立 pq_decode/pq_encode 仍在，
+    //   缺它只是退回独立派发 + 独立 pq_decode。
+    // ★ 与 ensure_shaders 同一假设：use_reactive 在 load_config() 后全程只读；
+    //   首次成功编译后 pq_available() 早退不再重试，设备重建（on_device_lost 清 g_pq_attempted）才重编。
+    if (!use_reactive)
+    {
+        const D3D_SHADER_MACRO merged_pq_2uav_macros[] = {
+            { "FFX12_MERGED_NO_REACTIVE", "1" }, { "FFX12_MERGED_PQ_DECODE", "1" }, { nullptr, nullptr }
+        };
+        (void)compile_cs(
+            dev, log_err,
+            ffx12::g_depth_motion_merged_hlsl, sizeof(ffx12::g_depth_motion_merged_hlsl) - 1,
+            "ngx_depth_motion_merged_2uav_pq", merged_pq_2uav_macros, L"merged_2uav_pq",
+            L" (退回独立 pq_decode)", L"", g_merged_pq_cs_no_reactive);
+    }
+    else
+    {
+        const D3D_SHADER_MACRO merged_pq_3uav_macros[] = {
+            { "FFX12_MERGED_PQ_DECODE", "1" }, { nullptr, nullptr }
+        };
+        (void)compile_cs(
+            dev, log_err,
+            ffx12::g_depth_motion_merged_hlsl, sizeof(ffx12::g_depth_motion_merged_hlsl) - 1,
+            "ngx_depth_motion_merged_3uav_pq", merged_pq_3uav_macros, L"merged_3uav_pq",
+            L" (退回独立 pq_decode)", L"", g_merged_pq_cs);
+    }
+    g_merged_pq_2uav = (!use_reactive) && (g_merged_pq_cs_no_reactive.Get() != nullptr);
     return true;
 }
 
@@ -321,6 +355,17 @@ bool merged_available() noexcept
     return g_merged_cs != nullptr;
 }
 
+bool merged_pq_available() noexcept
+{
+    return g_merged_pq_2uav ? (g_merged_pq_cs_no_reactive != nullptr)
+                            : (g_merged_pq_cs != nullptr);
+}
+
+bool merged_pq_is_2uav() noexcept
+{
+    return g_merged_pq_2uav;
+}
+
 bool pq_available() noexcept
 {
     return g_pq_decode_cs != nullptr && g_pq_encode_cs != nullptr;
@@ -345,12 +390,15 @@ void on_device_lost() noexcept
     g_motion_cs.Reset();
     g_merged_cs.Reset();
     g_merged_cs_no_reactive.Reset();
+    g_merged_pq_cs.Reset();
+    g_merged_pq_cs_no_reactive.Reset();
     g_motion_cs_no_reactive.Reset();
     g_pq_decode_cs.Reset();
     g_pq_encode_cs.Reset();
     g_downsample_cs.Reset();
     g_downsample_pq_encode_cs.Reset();
     g_merged_2uav = false;
+    g_merged_pq_2uav = false;
     g_motion_1uav = false;
     g_shaders_ready = false;
     g_shader_object_failed = false;
@@ -365,12 +413,15 @@ void detach_on_process_exit() noexcept
     (void)g_motion_cs.Detach();
     (void)g_merged_cs.Detach();
     (void)g_merged_cs_no_reactive.Detach();
+    (void)g_merged_pq_cs.Detach();
+    (void)g_merged_pq_cs_no_reactive.Detach();
     (void)g_motion_cs_no_reactive.Detach();
     (void)g_pq_decode_cs.Detach();
     (void)g_pq_encode_cs.Detach();
     (void)g_downsample_cs.Detach();
     (void)g_downsample_pq_encode_cs.Detach();
     g_merged_2uav = false;
+    g_merged_pq_2uav = false;
     g_motion_1uav = false;
     g_shaders_ready = false;
     g_pq_attempted = false;
@@ -563,6 +614,55 @@ void dispatch_merged_cs(ID3D11DeviceContext *ctx,
     ID3D11Buffer *null_cbs[1] = { nullptr };
     ctx->CSSetConstantBuffers(0, 1, null_cbs);
     ctx->CSSetShader(nullptr, nullptr, 0);
+}
+
+// 2026-12-20（优化 B）：合并 PQ 解码 CS（depth + motion (+ reactive?) + PQ 解码一次派发）。
+// 槽位与 Ffx12ShaderSource.h 的 FFX12_MERGED_PQ_DECODE 变体一致：
+//   t0=depth, t1=motion, t2=nullptr（Ngx 不用 stencil）, t3=in_pq；b0=cb（{depth_scale, flip}）；
+//   u0=depth, u1=motion, u2=reactive（仅 3-UAV 变体；2-UAV 变体填 nullptr）, u3=out_lin。
+bool dispatch_merged_pq_cs(ID3D11DeviceContext *ctx,
+                           ID3D11ShaderResourceView *depth_src_srv,
+                           ID3D11ShaderResourceView *motion_src_srv,
+                           ID3D11ShaderResourceView *color_src_srv,
+                           ID3D11Buffer *cb,
+                           ID3D11UnorderedAccessView *depth_uav,
+                           ID3D11UnorderedAccessView *motion_uav,
+                           ID3D11UnorderedAccessView *reactive_uav,
+                           ID3D11UnorderedAccessView *color_uav,
+                           std::uint32_t rw, std::uint32_t rh)
+{
+    if (ctx == nullptr || depth_src_srv == nullptr || motion_src_srv == nullptr ||
+        color_src_srv == nullptr || cb == nullptr || depth_uav == nullptr ||
+        motion_uav == nullptr || color_uav == nullptr || rw == 0 || rh == 0)
+        return false;
+    ID3D11ComputeShader *cs = g_merged_pq_2uav ? g_merged_pq_cs_no_reactive.Get()
+                                                : g_merged_pq_cs.Get();
+    if (cs == nullptr)
+        return false;
+    // 3-UAV 变体的 u2 = out_reactive 必绑；缺 reactive UAV 时拒绝派发，由调用方回退。
+    if (!g_merged_pq_2uav && reactive_uav == nullptr)
+        return false;
+
+    ctx->CSSetShader(cs, nullptr, 0);
+    ID3D11ShaderResourceView *srvs[4] = { depth_src_srv, motion_src_srv, nullptr, color_src_srv };
+    ctx->CSSetShaderResources(0, 4, srvs);
+    ID3D11Buffer *cbs[1] = { cb };
+    ctx->CSSetConstantBuffers(0, 1, cbs);
+    ID3D11UnorderedAccessView *uavs[4] = { depth_uav, motion_uav,
+                                           g_merged_pq_2uav ? nullptr : reactive_uav, color_uav };
+    ctx->CSSetUnorderedAccessViews(0, 4, uavs, nullptr);
+
+    ctx->Dispatch((rw + 7u) / 8u, (rh + 7u) / 8u, 1u);
+
+    // 解绑顺序：UAV → SRV → CB → CS（与 NgxShaders.cpp 既有约定一致）。
+    ID3D11UnorderedAccessView *null_uavs[4] = { nullptr, nullptr, nullptr, nullptr };
+    ctx->CSSetUnorderedAccessViews(0, 4, null_uavs, nullptr);
+    ID3D11ShaderResourceView *null_srvs[4] = { nullptr, nullptr, nullptr, nullptr };
+    ctx->CSSetShaderResources(0, 4, null_srvs);
+    ID3D11Buffer *null_cbs[1] = { nullptr };
+    ctx->CSSetConstantBuffers(0, 1, null_cbs);
+    ctx->CSSetShader(nullptr, nullptr, 0);
+    return true;
 }
 
 // 2026-12-19：ST.2084 PQ 解码 CS（1 SRV / 1 UAV）。
