@@ -66,6 +66,13 @@ namespace d3d12_proxy
             UINT64 fence_value = 0;
         };
 
+        struct SharedFrameSlot
+        {
+            ComPtr<ID3D11Texture2D> d11;
+            ComPtr<ID3D12Resource> d12;
+            UINT64 last_v2 = 0;
+        };
+
         class SwapChainProxy final : public IDXGISwapChain4
         {
         public:
@@ -183,8 +190,10 @@ namespace d3d12_proxy
                 d12_desc.SampleDesc.Count = 1;
                 d12_desc.SampleDesc.Quality = 0;
                 d12_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-                const UINT req_bc = req_desc->BufferCount == 0 ? 2u : req_desc->BufferCount;
-                d12_desc.BufferCount = std::clamp(req_bc, 2u, 16u);
+                const UINT req_bc = req_desc->BufferCount == 0 ? 3u : req_desc->BufferCount;
+                // 2026-12-20：Flip-Discard 双缓冲在无 VSync 下会频繁等待 DWM 释放后缓冲，
+                // 这里强制至少 3 缓冲以消除 Present 排队停顿。
+                d12_desc.BufferCount = std::clamp(std::max<UINT>(req_bc, 3u), 3u, 16u);
                 if (allow_tearing)
                     d12_desc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
                 else
@@ -219,6 +228,12 @@ namespace d3d12_proxy
                 if (FAILED(hr) || !m_real_sc)
                     return FAILED(hr) ? hr : E_FAIL;
 
+                // 2026-12-20：初始化全屏状态，供窗口化 tearing 判据使用。
+                m_fullscreen = (fullscreen_desc != nullptr && fullscreen_desc->Windowed == FALSE);
+                BOOL real_fs = FALSE;
+                if (SUCCEEDED(m_real_sc->GetFullscreenState(&real_fs, nullptr)))
+                    m_fullscreen = (real_fs != FALSE);
+
                 // 7) 拉取真实 BackBuffer 并创建共享位图。
                 if (FAILED(create_shared_backbuffer_locked(req_desc->Format,
                                                            d12_desc.Width,
@@ -234,7 +249,9 @@ namespace d3d12_proxy
                              " real_format=" +
                              std::to_string(static_cast<unsigned>(d12_desc.Format)) +
                              " buffers=" + std::to_string(d12_desc.BufferCount) +
-                             " tearing=" + std::to_string(allow_tearing ? 1 : 0));
+                             " ring=" + std::to_string(m_ring.size()) +
+                             " tearing=" + std::to_string(allow_tearing ? 1 : 0) +
+                             " fs=" + std::to_string(m_fullscreen ? 1 : 0));
                 }
                 return S_OK;
             }
@@ -381,9 +398,8 @@ namespace d3d12_proxy
                     ? m_game_desc1.Format
                     : new_format;
                 const DXGI_FORMAT real_fmt = sanitize_swapchain_format(game_fmt);
-                UINT real_count = (buffer_count == 0)
-                    ? std::max<UINT>(m_game_desc1.BufferCount, 2u)
-                    : std::max<UINT>(buffer_count, 2u);
+                const UINT req_bc = (buffer_count == 0) ? m_game_desc1.BufferCount : buffer_count;
+                const UINT real_count = std::clamp(std::max<UINT>(req_bc, 3u), 3u, 16u);
                 UINT real_flags = swap_chain_flags;
                 if (m_allow_tearing)
                     real_flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
@@ -531,12 +547,20 @@ namespace d3d12_proxy
                 if (!m_real_sc)
                     return E_FAIL;
                 const HRESULT hr = m_real_sc->SetColorSpace1(color_space);
-                if (SUCCEEDED(hr) && m_cb.on_hdr)
+                if (SUCCEEDED(hr))
                 {
                     const bool hdr10 =
                         (color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
                          color_space == DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020);
-                    m_cb.on_hdr(hdr10);
+                    if (m_cb.log && m_last_logged_color_space != static_cast<int>(color_space))
+                    {
+                        m_last_logged_color_space = static_cast<int>(color_space);
+                        m_cb.log("d3d12_proxy_colorspace cs=" +
+                                 std::to_string(static_cast<int>(color_space)) +
+                                 " hdr10=" + std::to_string(hdr10 ? 1 : 0));
+                    }
+                    if (m_cb.on_hdr)
+                        m_cb.on_hdr(hdr10);
                 }
                 return hr;
             }
@@ -567,6 +591,8 @@ namespace d3d12_proxy
         private:
             bool wait_idle_locked()
             {
+                if (m_d11_ctx)
+                    m_d11_ctx->Flush();
                 if (!m_present_queue || !m_fence12)
                     return true;
                 const UINT64 target = m_fence_val;
@@ -585,8 +611,14 @@ namespace d3d12_proxy
             void release_backbuffers_locked()
             {
                 m_real_bbs.clear();
-                m_bb_d12.Reset();
                 m_bb_d11.Reset();
+                for (SharedFrameSlot &slot : m_ring)
+                {
+                    slot.d12.Reset();
+                    slot.d11.Reset();
+                    slot.last_v2 = 0;
+                }
+                m_ring_cursor = 0;
             }
 
             bool create_shared_backbuffer_locked(DXGI_FORMAT game_fmt, UINT width, UINT height)
@@ -611,7 +643,8 @@ namespace d3d12_proxy
                     m_real_bbs.push_back(bb);
                 }
 
-                // 共享 BackBuffer：格式保持游戏请求的格式（_SRGB 也支持 COPY_SOURCE 拷贝）。
+                // 2026-12-20：m_bb_d11 保留为非共享原生 D3D11 RT，避免游戏最终合成/UI 阶段
+                // 因跨 API 共享纹理丢失原生 DCC 压缩或引入 D3D12 同步等待。
                 D3D11_TEXTURE2D_DESC td {};
                 td.Width = width;
                 td.Height = height;
@@ -621,33 +654,47 @@ namespace d3d12_proxy
                 td.SampleDesc.Count = 1;
                 td.Usage = D3D11_USAGE_DEFAULT;
                 td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-                td.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+                td.MiscFlags = 0;
                 if (FAILED(m_d11_dev->CreateTexture2D(&td, nullptr, &m_bb_d11)) || !m_bb_d11)
                 {
                     release_backbuffers_locked();
                     return false;
                 }
-                ComPtr<IDXGIResource1> dxgi_res;
-                if (FAILED(m_bb_d11.As(&dxgi_res)) || !dxgi_res)
+
+                // 2026-12-20：3 槽共享 NT 传输环承接每帧 CopyResource，使 D3D11 下一帧仅需等待
+                // 3 帧前的同槽位 D3D12 拷贝完成（几乎总是已完成），消除每帧跨 API 管线气泡。
+                D3D11_TEXTURE2D_DESC shared_td = td;
+                shared_td.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+                for (SharedFrameSlot &slot : m_ring)
                 {
-                    release_backbuffers_locked();
-                    return false;
-                }
-                HANDLE bb_handle = nullptr;
-                if (FAILED(dxgi_res->CreateSharedHandle(
-                        nullptr, GENERIC_ALL, nullptr, &bb_handle)) ||
-                    bb_handle == nullptr)
-                {
-                    release_backbuffers_locked();
-                    return false;
-                }
-                const HRESULT open_hr = m_d12_dev->OpenSharedHandle(
-                    bb_handle, IID_PPV_ARGS(&m_bb_d12));
-                CloseHandle(bb_handle);
-                if (FAILED(open_hr) || !m_bb_d12)
-                {
-                    release_backbuffers_locked();
-                    return false;
+                    if (FAILED(m_d11_dev->CreateTexture2D(&shared_td, nullptr, &slot.d11)) || !slot.d11)
+                    {
+                        release_backbuffers_locked();
+                        return false;
+                    }
+                    ComPtr<IDXGIResource1> dxgi_res;
+                    if (FAILED(slot.d11.As(&dxgi_res)) || !dxgi_res)
+                    {
+                        release_backbuffers_locked();
+                        return false;
+                    }
+                    HANDLE bb_handle = nullptr;
+                    if (FAILED(dxgi_res->CreateSharedHandle(
+                            nullptr, GENERIC_ALL, nullptr, &bb_handle)) ||
+                        bb_handle == nullptr)
+                    {
+                        release_backbuffers_locked();
+                        return false;
+                    }
+                    const HRESULT open_hr = m_d12_dev->OpenSharedHandle(
+                        bb_handle, IID_PPV_ARGS(&slot.d12));
+                    CloseHandle(bb_handle);
+                    if (FAILED(open_hr) || !slot.d12)
+                    {
+                        release_backbuffers_locked();
+                        return false;
+                    }
+                    slot.last_v2 = 0;
                 }
                 return true;
             }
@@ -666,10 +713,23 @@ namespace d3d12_proxy
                 }
                 std::lock_guard<std::mutex> lock(m_mutex);
                 if (!m_real_sc || !m_present_queue || !m_fence12 || !m_fence11 ||
-                    !m_d11_ctx4 || !m_bb_d11 || !m_bb_d12 || m_real_bbs.empty())
+                    !m_d11_ctx || !m_d11_ctx4 || !m_bb_d11 || m_real_bbs.empty())
                     return E_FAIL;
 
-                // 1) D3D11 Signal(v1) → D3D12 Wait(v1)
+                SharedFrameSlot &frame = m_ring[m_ring_cursor++ % m_ring.size()];
+                if (!frame.d11 || !frame.d12)
+                    return E_FAIL;
+
+                // 2026-12-20（消除跨 API 管线气泡）：仅等待 3 帧前同槽位拷贝完成；
+                // 若 GPU 早已完成则直接跳过 WDDM Wait 包，避免每帧在 D3D11 队列插入跨引擎等待。
+                if (frame.last_v2 != 0 && m_fence12->GetCompletedValue() < frame.last_v2)
+                {
+                    if (FAILED(m_d11_ctx4->Wait(m_fence11.Get(), frame.last_v2)))
+                        return E_FAIL;
+                }
+
+                // 1) D3D11 把原生后缓冲拷入共享环槽，再 Signal(v1) → D3D12 Wait(v1)
+                m_d11_ctx->CopyResource(frame.d11.Get(), m_bb_d11.Get());
                 const UINT64 v1 = ++m_fence_val;
                 if (FAILED(m_d11_ctx4->Signal(m_fence11.Get(), v1)))
                     return E_FAIL;
@@ -703,28 +763,26 @@ namespace d3d12_proxy
                 ID3D12Resource *dst = m_real_bbs[idx].Get();
 
                 D3D12_RESOURCE_BARRIER barriers[2] {};
-                UINT barrier_count = 0;
-                barriers[barrier_count].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                barriers[barrier_count].Transition.pResource = m_bb_d12.Get();
-                barriers[barrier_count].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                barriers[barrier_count].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
-                barriers[barrier_count].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-                ++barrier_count;
-                barriers[barrier_count].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                barriers[barrier_count].Transition.pResource = dst;
-                barriers[barrier_count].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                barriers[barrier_count].Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
-                barriers[barrier_count].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-                ++barrier_count;
-                cmd->ResourceBarrier(barrier_count, barriers);
+                barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                barriers[0].Transition.pResource = frame.d12.Get();
+                barriers[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                barriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                barriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                barriers[1].Transition.pResource = dst;
+                barriers[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                barriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+                barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+                cmd->ResourceBarrier(2, barriers);
 
-                cmd->CopyResource(dst, m_bb_d12.Get());
+                cmd->CopyResource(dst, frame.d12.Get());
 
-                barriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-                barriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-                barriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-                barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
-                cmd->ResourceBarrier(barrier_count, barriers);
+                // 2026-12-20：post-barrier 必须与原屏障索引/资源一一对应（原实现写反了索引）。
+                barriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                barriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                barriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+                cmd->ResourceBarrier(2, barriers);
 
                 if (FAILED(slot.list->Close()))
                     return E_FAIL;
@@ -736,21 +794,53 @@ namespace d3d12_proxy
                 if (FAILED(m_present_queue->Signal(m_fence12.Get(), v2)))
                     return E_FAIL;
                 slot.fence_value = v2;
+                frame.last_v2 = v2;
 
-                // 4) 真实 Present
+                // 4) 真实 Present：窗口化无 VSync 时若游戏未带 tearing 标志则补上，
+                //    避免 D3D12 Flip-Model 走 DWM 限速路径；若驱动/状态拒绝则自动去掉重试。
                 UINT eff_flags = flags;
-                if ((eff_flags & DXGI_PRESENT_ALLOW_TEARING) != 0 &&
-                    (!m_allow_tearing || sync_interval != 0 || m_fullscreen))
+                bool auto_added_tearing = false;
+                if (m_allow_tearing && sync_interval == 0 && !m_fullscreen &&
+                    (eff_flags & (DXGI_PRESENT_TEST | DXGI_PRESENT_RESTART)) == 0)
+                {
+                    if ((eff_flags & DXGI_PRESENT_ALLOW_TEARING) == 0)
+                    {
+                        eff_flags |= DXGI_PRESENT_ALLOW_TEARING;
+                        auto_added_tearing = true;
+                    }
+                }
+                else if ((eff_flags & DXGI_PRESENT_ALLOW_TEARING) != 0)
                 {
                     eff_flags &= ~DXGI_PRESENT_ALLOW_TEARING;
                 }
-                const HRESULT hr = use_present1
+
+                HRESULT hr = use_present1
                     ? m_real_sc->Present1(sync_interval, eff_flags, params)
                     : m_real_sc->Present(sync_interval, eff_flags);
+                if (hr == DXGI_ERROR_INVALID_CALL && auto_added_tearing)
+                {
+                    BOOL real_fs = FALSE;
+                    if (SUCCEEDED(m_real_sc->GetFullscreenState(&real_fs, nullptr)))
+                        m_fullscreen = (real_fs != FALSE);
+                    eff_flags &= ~DXGI_PRESENT_ALLOW_TEARING;
+                    hr = use_present1
+                        ? m_real_sc->Present1(sync_interval, eff_flags, params)
+                        : m_real_sc->Present(sync_interval, eff_flags);
+                }
 
-                // 5) D3D11 Wait(v2)：防下一帧提前覆写 m_bb_d11（由 GPU 队列侧等待，零 CPU 阻塞）。
-                if (FAILED(m_d11_ctx4->Wait(m_fence11.Get(), v2)))
-                    return FAILED(hr) ? hr : E_FAIL;
+                if (m_cb.log && m_present_log_count < 3)
+                {
+                    ++m_present_log_count;
+                    m_cb.log("d3d12_proxy_present n=" + std::to_string(m_present_log_count) +
+                             " sync=" + std::to_string(sync_interval) +
+                             " in_flags=" + std::to_string(flags) +
+                             " eff_flags=" + std::to_string(eff_flags) +
+                             " fs=" + std::to_string(m_fullscreen ? 1 : 0) +
+                             " hr=" + std::to_string(static_cast<long>(hr)));
+                }
+
+                // 2026-12-20：不在末尾插入 D3D11 Wait(v2)，避免 D3D11 下一帧等到本帧 D3D12
+                // 拷贝/呈现完成；环形槽位由 3 帧后的 frame.last_v2 保护。
                 return hr;
             }
 
@@ -800,7 +890,10 @@ namespace d3d12_proxy
             ComPtr<IDXGISwapChain4> m_real_sc;
             std::vector<ComPtr<ID3D12Resource>> m_real_bbs;
             ComPtr<ID3D11Texture2D> m_bb_d11;
-            ComPtr<ID3D12Resource> m_bb_d12;
+            std::array<SharedFrameSlot, 3> m_ring {};
+            std::uint32_t m_ring_cursor = 0;
+            std::uint32_t m_present_log_count = 0;
+            int m_last_logged_color_space = -1;
             ComPtr<ID3D12Fence> m_fence12;
             ComPtr<ID3D11Fence> m_fence11;
             UINT64 m_fence_val = 0;
