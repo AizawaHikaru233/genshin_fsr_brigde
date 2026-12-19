@@ -309,6 +309,7 @@ struct State
     bool enabled = false;
     bool refused_unsafe = false;
     bool logged_ready = false;
+    bool hotkey_was_down = false;
     std::uint32_t frames_wanted = 3;
     std::uint32_t frames_done = 0;
     std::uint32_t max_dim = 0;
@@ -880,6 +881,8 @@ void configure(const wchar_t *ini_path)
     s.trigger.require_trigger = (s.trigger.autostart_sec > 0) || (s.trigger.hotkey > 0);
     s.trigger_rt = TriggerRuntime {};
     s.trigger_rt.start_tick = GetTickCount64();
+    s.logged_ready = false;
+    s.hotkey_was_down = false;
 
     // 只在"开关打开"时才让每帧快路径放行
     g_maybe_active.store(s.enabled, std::memory_order_relaxed);
@@ -923,10 +926,32 @@ void on_dispatch(ID3D11DeviceContext *ctx, const FrameDesc &desc, bool allow_rea
         return;
     }
 
-    // 轮询热键（与 TextureTrace 同法：GetAsyncKeyState 的 bit0 = 自上次调用后按下过）
+    // 首次进入 dispatch 才打印 armed：configure() 在 load_config() 内早于 blog::init()，
+    // 此时日志器尚未打开，输出会被静默丢弃；改到首次 on_dispatch 时再打即可见。
+    if (!s.logged_ready)
+    {
+        s.logged_ready = true;
+        FSR2DUMP_LOG(INFO,
+                 "fsr2_input_dump armed runtime frames=" + std::to_string(s.frames_wanted) +
+                     " interval_ms=" + std::to_string(s.trigger.interval_ms) +
+                     " autostart_sec=" + std::to_string(s.trigger.autostart_sec) +
+                     " hotkey=" + std::to_string(s.trigger.hotkey) +
+                     " trigger=" + std::string(s.trigger.require_trigger
+                                                   ? (s.trigger.hotkey ? "hotkey" : "timer")
+                                                   : "immediate") +
+                     " dir=" + s.dir.string());
+    }
+
+    // 轮询热键（对齐 NameplateOverlay / NameplateProbe 的 0x8000 上升沿）：
+    // GetAsyncKeyState 的 bit0 (& 1) 会被同进程其它轮询调用方（Unity/ReShade/OptiScaler）清空，
+    // 导致 F6 按下无响应；改用高位 0x8000 自行维护上一帧按下状态检测上升沿。
     bool hotkey_edge = false;
     if (s.trigger.hotkey != 0)
-        hotkey_edge = (GetAsyncKeyState(static_cast<int>(s.trigger.hotkey)) & 1) != 0;
+    {
+        const bool down = (GetAsyncKeyState(static_cast<int>(s.trigger.hotkey)) & 0x8000) != 0;
+        hotkey_edge = down && !s.hotkey_was_down;
+        s.hotkey_was_down = down;
+    }
 
     const TriggerOut out = trigger_update(s.trigger, s.trigger_rt, GetTickCount64(), hotkey_edge);
     if (out.started)
