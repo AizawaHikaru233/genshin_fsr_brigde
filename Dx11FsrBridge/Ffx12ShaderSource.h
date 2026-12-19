@@ -91,10 +91,16 @@ Texture2D<float4> in_mv : register(t1);
 #if defined(FFX12_MERGED_STENCIL_REACTIVE)
 Texture2D<uint2> in_stencil : register(t2);
 #endif
+#if defined(FFX12_MERGED_PQ_DECODE)
+Texture2D<float4> in_pq : register(t3);
+#endif
 RWTexture2D<float> out_depth : register(u0);
 RWTexture2D<float2> out_mv : register(u1);
 #if !defined(FFX12_MERGED_NO_REACTIVE)
 RWTexture2D<float> out_reactive : register(u2);
+#endif
+#if defined(FFX12_MERGED_PQ_DECODE)
+RWTexture2D<float4> out_lin : register(u3);
 #endif
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -120,6 +126,16 @@ void main(uint3 id : SV_DispatchThreadID)
 #else
     out_reactive[id.xy] = c.b; // motion B 通道（bits 20..29）= reactive 源（历史第 62 轮实证）
 #endif
+#endif
+#if defined(FFX12_MERGED_PQ_DECODE)
+    // 2026-12-19（优化 A）：与 g_pq_decode_d11_hlsl 逐字同公式的 ST.2084 PQ → scRGB 线性 FP16 解码，
+    // 供同尺寸（render==color）合并输入路径一次派发写完 u3 = out_lin。
+    float4 pq_c = in_pq.Load(int3(id.xy, 0));
+    float3 pq_p = pow(max(pq_c.rgb, 0.0), 1.0 / (2523.0 / 32.0));
+    float3 pq_num = max(pq_p - (3424.0 / 4096.0), 0.0);
+    float3 pq_den = max((2413.0 / 128.0) - (2392.0 / 128.0) * pq_p, 1e-6);
+    float3 pq_lin = (10000.0 / 80.0) * pow(pq_num / pq_den, 1.0 / (2610.0 / 16384.0));
+    out_lin[id.xy] = float4(min(pq_lin, 65504.0), pq_c.a);
 #endif
 }
 )";
