@@ -58,7 +58,7 @@ std::atomic_bool g_shutdown_requested { false };
 build_cmd_buffers_fn g_original_build_cmd_buffers = nullptr;
 update_inner_target_fn g_original_update_inner_target = nullptr;
 get_text_fn g_original_get_text = nullptr;
-std::array<void *, 9> g_label_replacements {};
+std::array<std::atomic<void *>, 9> g_label_replacements {};
 std::mutex g_replacement_mutex;
 std::unordered_map<std::uintptr_t, std::size_t> g_last_label_by_object;
 std::mutex g_selection_mutex;
@@ -77,6 +77,8 @@ std::uintptr_t g_recent_object_snapshot_instance = 0;
 std::uint64_t g_recent_object_snapshot_tick = 0;
 std::mutex g_recent_object_snapshot_mutex;
 std::mutex g_writable_cache_mutex;
+// 2026-12-20：单槽无锁缓存（针对热路径每帧 sizeof(float) 查询，避免每帧取 g_writable_cache_mutex 查哈希表）。
+std::atomic<std::uintptr_t> g_last_writable_float_addr { 0 };
 // 实例字段可写性缓存（跨帧稳定；上限防实例重建残留）。
 //
 // ⚠️ 缓存键必须**同时含地址与长度**（2026-09-19）：
@@ -401,6 +403,10 @@ bool snapshot_il2cpp_string(void *object, Il2CppStringSnapshot &snapshot)
 
 std::int32_t label_index(const Il2CppStringSnapshot &snapshot)
 {
+    // 2026-12-20：k_native_labels 全为 "0.6".."1.5"（长度 3 且第 2 字符为 '.'），
+    // 绝大多数 UI 文本在 1 次整数/字符比较后直接排除。
+    if (snapshot.length != 3 || snapshot.text[1] != L'.')
+        return -1;
     for (std::size_t index = 0; index < k_native_labels.size(); ++index)
     {
         const auto length = static_cast<std::int32_t>(wcslen(k_native_labels[index]));
@@ -508,6 +514,10 @@ bool seed_selection_from_native_scale(void *instance)
 
 bool is_writable_address(const void *address, std::size_t length)
 {
+    // 2026-12-20：sizeof(float) 查询先走单槽无锁快路径（steady-state 同一地址每帧命中）。
+    if (length == sizeof(float) &&
+        g_last_writable_float_addr.load(std::memory_order_relaxed) == reinterpret_cast<std::uintptr_t>(address))
+        return true;
     const WritableCacheKey key { reinterpret_cast<std::uintptr_t>(address), length };
     {
         std::lock_guard lock(g_writable_cache_mutex);
@@ -526,8 +536,13 @@ bool is_writable_address(const void *address, std::size_t length)
             reinterpret_cast<std::uintptr_t>(address);
     std::lock_guard lock(g_writable_cache_mutex);
     if (g_writable_cache.size() >= 128)
+    {
         g_writable_cache.clear(); // 实例重建后重新评估
+        g_last_writable_float_addr.store(0, std::memory_order_relaxed);
+    }
     g_writable_cache.emplace(key, result);
+    if (length == sizeof(float) && result)
+        g_last_writable_float_addr.store(reinterpret_cast<std::uintptr_t>(address), std::memory_order_relaxed);
     return result;
 }
 
@@ -747,10 +762,18 @@ void * __fastcall hooked_get_text(void *instance)
         return text;
 
     record_selection(instance, index);
-    std::lock_guard lock(g_replacement_mutex);
-    auto &replacement = g_label_replacements[static_cast<std::size_t>(index)];
+    // 2026-12-20：替换字符串缓存改原子读，命中后免 g_replacement_mutex。
+    void *replacement = g_label_replacements[static_cast<std::size_t>(index)].load(std::memory_order_acquire);
     if (replacement == nullptr)
-        replacement = make_il2cpp_string(text, g_bridge_labels[static_cast<std::size_t>(index)].c_str());
+    {
+        std::lock_guard lock(g_replacement_mutex);
+        replacement = g_label_replacements[static_cast<std::size_t>(index)].load(std::memory_order_relaxed);
+        if (replacement == nullptr)
+        {
+            replacement = make_il2cpp_string(text, g_bridge_labels[static_cast<std::size_t>(index)].c_str());
+            g_label_replacements[static_cast<std::size_t>(index)].store(replacement, std::memory_order_release);
+        }
+    }
     return replacement != nullptr ? replacement : text;
 }
 

@@ -1948,8 +1948,15 @@ inline DrawEntryAdmit draw_entry_filter_admit(std::uint32_t element_count)
     }
     if (stride > 1)
     {
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
         const std::uint64_t sequence =
             detail::g_entry_filter_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+#else
+        // 2026-12-20：非诊断 Release 改用线程局部计数（draw 在渲染线程提交），
+        // 避免约 92% 的非 3 顶点 draw 每次都执行原子 lock xadd。
+        thread_local std::uint64_t tl_sequence = 0;
+        const std::uint64_t sequence = ++tl_sequence;
+#endif
         if (!stride_divides(sequence, stride))
         {
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)

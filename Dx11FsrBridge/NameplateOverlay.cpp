@@ -733,10 +733,11 @@ void note_fsr_color_texture(ID3D11Texture2D *color_tex,
 void on_om_set_render_targets(UINT count, ID3D11RenderTargetView *const *rtvs,
                               ID3D11DepthStencilView *dsv)
 {
-    (void)dsv;
     if (!is_enabled_fast())
         return;
-    if (count == 0 || rtvs == nullptr || rtvs[0] == nullptr)
+    // 2026-12-20：先无锁快速排除 MRT / 空 DSV（无深度后处理/阴影图等），
+    // 避免每次非 FSR 绑定也取 g_ov_mutex 并污染 g_bound_fsr_color。
+    if (count != 1 || dsv == nullptr || rtvs == nullptr || rtvs[0] == nullptr)
     {
         g_bound_fsr_color.store(0, std::memory_order_relaxed);
         return;
@@ -768,22 +769,46 @@ bool try_redirect_draw(ID3D11DeviceContext *context,
         return false;
     }
 
-    ID3D11RenderTargetView *cur_rtvs[4] = { nullptr, nullptr, nullptr, nullptr };
-    ID3D11DepthStencilView *cur_dsv = nullptr;
-    context->OMGetRenderTargets(4, cur_rtvs, &cur_dsv);
-
     ID3D11BlendState *orig_blend = nullptr;
     FLOAT orig_blend_factor[4] {};
     UINT orig_sample_mask = 0;
+    ID3D11DepthStencilState *orig_dss = nullptr;
+    UINT orig_stencil_ref = 0;
+    ID3D11RenderTargetView *cur_rtvs[4] = { nullptr, nullptr, nullptr, nullptr };
+    ID3D11DepthStencilView *cur_dsv = nullptr;
 
     bool redirect_ok = false;
     bool need_clear = false;
     ID3D11RenderTargetView *overlay_rtv = nullptr;
     ID3D11RenderTargetView *hires_rtv = nullptr;
     bool hires_need_clear = false;
+    std::uint32_t cached_rw = 0, cached_rh = 0, cached_dw = 0, cached_dh = 0;
 
     do
     {
+        // 2026-12-20：先查 Blend / DSS（2 次 GetDesc，无 AddRef 泄漏风险外的复杂查询），
+        // 不满足即早退，不执行 OMGetRenderTargets(4) + GetResource + QueryInterface。
+        context->OMGetBlendState(&orig_blend, orig_blend_factor, &orig_sample_mask);
+        if (orig_blend == nullptr)
+            break;
+        D3D11_BLEND_DESC bd {};
+        orig_blend->GetDesc(&bd);
+        const D3D11_RENDER_TARGET_BLEND_DESC &rtb = bd.RenderTarget[0];
+        if (!rtb.BlendEnable ||
+            rtb.SrcBlend != D3D11_BLEND_SRC_ALPHA ||
+            rtb.DestBlend != D3D11_BLEND_INV_SRC_ALPHA ||
+            rtb.BlendOp != D3D11_BLEND_OP_ADD)
+            break;
+
+        context->OMGetDepthStencilState(&orig_dss, &orig_stencil_ref);
+        if (orig_dss == nullptr)
+            break;
+        D3D11_DEPTH_STENCIL_DESC dsd {};
+        orig_dss->GetDesc(&dsd);
+        if (dsd.DepthWriteMask != D3D11_DEPTH_WRITE_MASK_ZERO)
+            break;
+
+        context->OMGetRenderTargets(4, cur_rtvs, &cur_dsv);
         if (cur_rtvs[0] == nullptr || cur_dsv == nullptr)
             break;
         if (cur_rtvs[1] != nullptr || cur_rtvs[2] != nullptr || cur_rtvs[3] != nullptr)
@@ -814,29 +839,6 @@ bool try_redirect_draw(ID3D11DeviceContext *context,
             }
         }
 
-        context->OMGetBlendState(&orig_blend, orig_blend_factor, &orig_sample_mask);
-        if (orig_blend == nullptr)
-            break;
-        D3D11_BLEND_DESC bd {};
-        orig_blend->GetDesc(&bd);
-        const D3D11_RENDER_TARGET_BLEND_DESC &rtb = bd.RenderTarget[0];
-        if (!rtb.BlendEnable ||
-            rtb.SrcBlend != D3D11_BLEND_SRC_ALPHA ||
-            rtb.DestBlend != D3D11_BLEND_INV_SRC_ALPHA ||
-            rtb.BlendOp != D3D11_BLEND_OP_ADD)
-            break;
-
-        ID3D11DepthStencilState *orig_dss = nullptr;
-        UINT orig_stencil_ref = 0;
-        context->OMGetDepthStencilState(&orig_dss, &orig_stencil_ref);
-        if (orig_dss == nullptr)
-            break;
-        D3D11_DEPTH_STENCIL_DESC dsd {};
-        orig_dss->GetDesc(&dsd);
-        orig_dss->Release();
-        if (dsd.DepthWriteMask != D3D11_DEPTH_WRITE_MASK_ZERO)
-            break;
-
         ID3D11Device *device = nullptr;
         context->GetDevice(&device);
         if (device == nullptr)
@@ -853,13 +855,14 @@ bool try_redirect_draw(ID3D11DeviceContext *context,
                 device->Release();
                 break;
             }
-            std::uint32_t rw = 0, rh = 0, dw = 0, dh = 0;
-            if (!lookup_fsr_color_ex(bound_color_key, rw, rh, dw, dh) || !g_accum_blend)
+            if (!lookup_fsr_color_ex(bound_color_key, cached_rw, cached_rh, cached_dw, cached_dh) ||
+                !g_accum_blend)
             {
                 device->Release();
                 break;
             }
-            SlotAcquire acquired = acquire_slot_locked(device, bound_color_key, rw, rh, dw, dh);
+            SlotAcquire acquired = acquire_slot_locked(device, bound_color_key, cached_rw, cached_rh,
+                                                       cached_dw, cached_dh);
             if (acquired.rtv != nullptr && acquired.index < k_overlay_slots)
                 g_slots[acquired.index].hires_used = (acquired.hires_rtv != nullptr);
             device->Release();
@@ -882,6 +885,8 @@ bool try_redirect_draw(ID3D11DeviceContext *context,
     {
         if (orig_blend != nullptr)
             orig_blend->Release();
+        if (orig_dss != nullptr)
+            orig_dss->Release();
         for (std::size_t i = 0; i < 4; ++i)
         {
             if (cur_rtvs[i] != nullptr)
@@ -915,9 +920,8 @@ bool try_redirect_draw(ID3D11DeviceContext *context,
     // 随后再按原状态还原，确保合成输出既 display 原生清晰又不破硬件遮挡。
     if (hires_rtv != nullptr)
     {
-        ID3D11DepthStencilState *hires_saved_dss = nullptr;
-        UINT hires_saved_stencil_ref = 0;
-        context->OMGetDepthStencilState(&hires_saved_dss, &hires_saved_stencil_ref);
+        // 2026-12-20：复用上方 orig_dss/orig_stencil_ref 与 cached_rw/rh/dw/dh，不再重复查询
+        // OMGetDepthStencilState 与 lookup_fsr_color_ex。
         ID3D11RasterizerState *hires_saved_rs = nullptr;
         context->RSGetState(&hires_saved_rs);
         UINT hires_vp_count = 1;
@@ -925,14 +929,12 @@ bool try_redirect_draw(ID3D11DeviceContext *context,
         context->RSGetViewports(&hires_vp_count, &hires_saved_vp);
 
         // 查找对应 display 尺寸（沿用已登记值，与 mask 的 render 尺寸成等比）
-        std::uint32_t rw = 0, rh = 0, dw = 0, dh = 0;
-        lookup_fsr_color_ex(bound_color_key, rw, rh, dw, dh);
-        const float scale_x = (rw > 0) ? (static_cast<float>(dw) / static_cast<float>(rw)) : 1.0f;
-        const float scale_y = (rh > 0) ? (static_cast<float>(dh) / static_cast<float>(rh)) : 1.0f;
+        const float scale_x = (cached_rw > 0) ? (static_cast<float>(cached_dw) / static_cast<float>(cached_rw)) : 1.0f;
+        const float scale_y = (cached_rh > 0) ? (static_cast<float>(cached_dh) / static_cast<float>(cached_rh)) : 1.0f;
         D3D11_VIEWPORT hires_vp = hires_saved_vp;
         if (hires_vp_count == 0)
         {
-            hires_vp = D3D11_VIEWPORT { 0.0f, 0.0f, static_cast<FLOAT>(dw), static_cast<FLOAT>(dh), 0.0f, 1.0f };
+            hires_vp = D3D11_VIEWPORT { 0.0f, 0.0f, static_cast<FLOAT>(cached_dw), static_cast<FLOAT>(cached_dh), 0.0f, 1.0f };
         }
         else
         {
@@ -955,17 +957,17 @@ bool try_redirect_draw(ID3D11DeviceContext *context,
         else
             context->RSSetViewports(0, nullptr);
         context->RSSetState(hires_saved_rs);
-        context->OMSetDepthStencilState(hires_saved_dss, hires_saved_stencil_ref);
+        context->OMSetDepthStencilState(orig_dss, orig_stencil_ref);
         if (hires_saved_rs != nullptr)
             hires_saved_rs->Release();
-        if (hires_saved_dss != nullptr)
-            hires_saved_dss->Release();
     }
 
     // 还原原 RTV[0] + 原 BlendState
     g_orig_om_set_rt(context, 1, cur_rtvs, cur_dsv);
     context->OMSetBlendState(orig_blend, orig_blend_factor, orig_sample_mask);
 
+    if (orig_dss != nullptr)
+        orig_dss->Release();
     if (orig_blend != nullptr)
         orig_blend->Release();
     if (hires_rtv != nullptr)

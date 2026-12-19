@@ -734,19 +734,48 @@ static std::atomic_uint64_t g_opti_output_check_tick { 0 };
 
 static bool contains_ci(const std::wstring &hay, const wchar_t *needle); // 定义在后（classify 区）
 
+// 2026-12-20：缓存 OptiScaler.ini 路径与文件修改时间，避免每 500ms 在渲染线程构造 filesystem::path
+// 查盘并在文件未变化时反复 GetPrivateProfileStringW；文件不存在时降频为 5000ms 复查。
+static std::atomic<std::uint64_t> g_opti_ini_mtime_raw { 0 };
+static std::atomic_bool g_opti_ini_exists { false };
+
+static const std::wstring &optiscaler_ini_path()
+{
+    static const std::wstring path = []() -> std::wstring
+    {
+        std::wstring full = g_module_dir.parent_path().wstring();
+        if (!full.empty())
+            full += L"\\";
+        full += L"OptiScaler\\OptiScaler.ini";
+        return full;
+    }();
+    return path;
+}
+
 static OptiOutput read_optiscaler_output_state()
 {
     OptiOutput out = OptiOutput::Fsr; // 默认 FSR（不干预）
-    const std::filesystem::path opti_ini =
-        g_module_dir.parent_path() / L"OptiScaler" / L"OptiScaler.ini";
-    if (!std::filesystem::exists(opti_ini))
+    const std::wstring &ini_path = optiscaler_ini_path();
+    WIN32_FILE_ATTRIBUTE_DATA fad {};
+    if (ini_path.empty() || GetFileAttributesExW(ini_path.c_str(), GetFileExInfoStandard, &fad) == 0)
+    {
+        g_opti_ini_exists.store(false, std::memory_order_relaxed);
+        g_opti_ini_mtime_raw.store(0, std::memory_order_relaxed);
         return out;
+    }
+    g_opti_ini_exists.store(true, std::memory_order_relaxed);
+    const std::uint64_t mtime_raw =
+        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(fad.ftLastWriteTime.dwHighDateTime)) << 32) |
+        static_cast<std::uint32_t>(fad.ftLastWriteTime.dwLowDateTime);
+    const std::uint64_t cached_mtime = g_opti_ini_mtime_raw.load(std::memory_order_relaxed);
+    if (cached_mtime == mtime_raw)
+        return g_opti_output.load(std::memory_order_relaxed);
+    g_opti_ini_mtime_raw.store(mtime_raw, std::memory_order_relaxed);
     wchar_t buf[64] {};
-    const auto ini_path = opti_ini.c_str();
     // 当前 Bridge 的 dx11on12 输出由 Dx12Upscaler 决定（用户菜单切换写回该键）；
     // Dx11Upscaler 不参与判定。
     GetPrivateProfileStringW(L"Upscalers", L"Dx12Upscaler", L"", buf,
-                             static_cast<DWORD>(std::size(buf)), ini_path);
+                             static_cast<DWORD>(std::size(buf)), ini_path.c_str());
     const std::wstring sel = buf;
     if (contains_ci(sel, L"xess"))
         out = OptiOutput::XeSS;
@@ -755,12 +784,14 @@ static OptiOutput read_optiscaler_output_state()
     return out;
 }
 
-// 限频刷新（每 500ms——切换输出后快速跟随，避免 FSR/XeSS 参数互相污染）
+// 限频刷新（存在时每 500ms 检查文件修改时间；不存在时每 5000ms 复查一次；
+// 2026-12-20：仅 mtime 变化才重新读取 INI，无 OptiScaler 时每 5s 仅一次 GetFileAttributesEx）
 static OptiOutput opti_output_current()
 {
     const std::uint64_t now = GetTickCount64();
     const std::uint64_t last = g_opti_output_check_tick.load(std::memory_order_relaxed);
-    if (last == 0 || now - last >= 500)
+    const std::uint64_t interval = g_opti_ini_exists.load(std::memory_order_relaxed) ? 500 : 5000;
+    if (last == 0 || now - last >= interval)
     {
         g_opti_output_check_tick.store(now, std::memory_order_relaxed);
         const OptiOutput fresh = read_optiscaler_output_state();
@@ -6637,14 +6668,30 @@ bool is_d3d11_module(HMODULE module)
 {
     if (module == nullptr)
         return false;
+    // 2026-12-20：缓存 d3d11.dll 模块句柄，热路径 (GetProcAddress) 单指针比较，
+    // 冷路径直接扫描全路径尾段文件名，不再构造 wstring / filesystem::path。
+    static std::atomic<HMODULE> g_cached_d3d11_module { nullptr };
+    const HMODULE cached = g_cached_d3d11_module.load(std::memory_order_acquire);
+    if (cached != nullptr)
+        return module == cached;
 
     wchar_t path[MAX_PATH] {};
     const DWORD length = GetModuleFileNameW(module, path, MAX_PATH);
     if (length == 0)
         return false;
 
-    const std::wstring file_name = std::filesystem::path(std::wstring(path, path + length)).filename().wstring();
-    return _wcsicmp(file_name.c_str(), L"d3d11.dll") == 0;
+    const wchar_t *file_part = path;
+    for (const wchar_t *p = path; *p != L'\0'; ++p)
+    {
+        if (*p == L'\\' || *p == L'/')
+            file_part = p + 1;
+    }
+    if (_wcsicmp(file_part, L"d3d11.dll") == 0)
+    {
+        g_cached_d3d11_module.store(module, std::memory_order_release);
+        return true;
+    }
+    return false;
 }
 
 bool is_user32_module(HMODULE module)
@@ -10213,6 +10260,8 @@ std::optional<TargetUpscalerDrawInfo> inspect_target_upscaler_draw_on_demand(
     //   收窄 `draw_inspect` 口径要回答的问题（见 PerfProbe.h 的槽口径说明）。
     static std::atomic_uint64_t on_demand_fail_tick { 0 };
     const auto fail_log_open = []() -> bool {
+        if (!BLOG_ENABLED(blog::Level::Debug, blog::cat::upscale))
+            return false;
         const ULONGLONG now = GetTickCount64();
         ULONGLONG last = on_demand_fail_tick.load(std::memory_order_relaxed);
         if (now - last < 5000)
@@ -10319,6 +10368,10 @@ std::optional<TargetUpscalerDrawInfo> inspect_target_upscaler_draw_on_demand(
     // 只是不再拼字符串。
     static std::atomic_uint32_t on_demand_stage_count { 0 };
     const auto stage_log = [](const char *msg) {
+        if (!BLOG_ENABLED(blog::Level::Debug, blog::cat::upscale))
+            return;
+        if (on_demand_stage_count.load(std::memory_order_relaxed) >= 16)
+            return;
         if (on_demand_stage_count.fetch_add(1, std::memory_order_relaxed) >= 16)
             return;
         LOG_DEBUG(blog::cat::upscale, "fsr2_stage " + std::string(msg));
@@ -12868,7 +12921,10 @@ bool try_fsr2_translation_draw(
         };
         // 诊断：是否存在"画过但早已沉默"的幽灵实例（不参与任何裁决，只用于验收探针）。
         // 这里顺手把纯函数跑一遍（生产路径也覆盖它，避免实现漂移只在单测里被发现）。
+        // 2026-12-20：该计算唯一消费者是 ffx12_single_instance_diag 门控日志，仅开启该诊断键时执行，
+        // 消除 Release 下每帧额外的 known_instances 加锁与 GetTickCount64。
         bool p1_ghost_instance_present = false;
+        if (g_config.ffx12_single_instance_diag)
         {
             std::uint64_t all_insts[8] {};
             std::size_t all_n = 0;
@@ -14473,14 +14529,17 @@ bool try_fsr2_translation_draw(
                 // 现按游戏帧号变化用 QPC 高精度计时；同帧重复 dispatch 沿用上次 dt
                 // （同一时间步），并只在帧号变化时推进计时基准。
                 {
-                    LARGE_INTEGER qpc_freq {};
+                    static const std::int64_t k_qpc_freq = []() -> std::int64_t {
+                        LARGE_INTEGER f {};
+                        QueryPerformanceFrequency(&f);
+                        return f.QuadPart;
+                    }();
                     LARGE_INTEGER qpc_now {};
-                    QueryPerformanceFrequency(&qpc_freq);
                     QueryPerformanceCounter(&qpc_now);
                     const std::uint64_t now_us =
-                        qpc_freq.QuadPart != 0 ? static_cast<std::uint64_t>(qpc_now.QuadPart) *
-                                                     1000000ull / static_cast<std::uint64_t>(qpc_freq.QuadPart)
-                                               : 0ull;
+                        k_qpc_freq > 0 ? static_cast<std::uint64_t>(qpc_now.QuadPart) *
+                                             1000000ull / static_cast<std::uint64_t>(k_qpc_freq)
+                                       : 0ull;
                     const std::uint64_t now_frame = call_params.frame_index;
                     if (st->last_dispatch_us == 0)
                     {
@@ -14889,7 +14948,8 @@ bool try_fsr2_translation_draw(
                                           sdk_in.display_w, sdk_in.display_h);
 #endif
                     }
-                    if (dcount == 1 || dcount % 1024 == 0)
+                    if ((dcount == 1 || dcount % 1024 == 0) &&
+                        BLOG_ENABLED(blog::Level::Debug, blog::cat::upscale))
                     {
                         std::wstring sdk_msgs;
                         ffx12::get_sdk_messages(sdk_msgs);
@@ -14997,7 +15057,8 @@ bool try_fsr2_translation_draw(
                             LOG_INFO(blog::cat::upscale, ctx_line);
                         }
                     }
-                    if (dcount <= 8 || dcount % 1024 == 0)
+                    if ((dcount <= 8 || dcount % 1024 == 0) &&
+                        BLOG_ENABLED(blog::Level::Debug, blog::cat::upscale))
                     {
                         std::uint32_t f_color = 0, f_depth = 0, f_motion = 0, f_output = 0;
                         ffx12::input_formats(f_color, f_depth, f_motion, f_output);
@@ -18384,6 +18445,11 @@ void on_module_activity(const char *source, HMODULE module)
     if (module != nullptr && is_d3d11_module(module))
         LOG_INFO(blog::cat::core, std::string(source) + " loaded d3d11.dll");
 
+    // 2026-12-20：D3D11 核心上下文钩子（Draw/PS 绑定等）就绪后不再每次 LoadLibrary
+    // 全进程重扫 IAT（原先每次 LoadLibrary 枚举 100+ 模块并解析 PE 导入表）。
+    if (g_original_draw_indexed != nullptr && g_original_ps_set_shader != nullptr)
+        return;
+
     install_create_hooks_for_loaded_modules();
     install_loader_hooks_for_loaded_modules();
     install_hdr_environment_probe_for_loaded_modules();
@@ -18526,7 +18592,11 @@ LONG WINAPI hooked_display_config_set_device_info(DISPLAYCONFIG_DEVICE_INFO_HEAD
 FARPROC WINAPI hooked_get_proc_address(HMODULE module, LPCSTR proc_name)
 {
     FARPROC address = g_original_get_proc_address(module, proc_name);
-    if (address == nullptr || proc_name == nullptr)
+    if (address == nullptr || reinterpret_cast<std::uintptr_t>(proc_name) <= 0xFFFFu)
+        return address;
+    // 2026-12-20：本钩子只拦截 4 个以 'D' 开头的导出名，其余绝大多数查询单个字符快拒，
+    // 避免每次 GetProcAddress 都调 is_d3d11_module()/is_user32_module()。
+    if (proc_name[0] != 'D')
         return address;
 
     if (is_d3d11_module(module))
