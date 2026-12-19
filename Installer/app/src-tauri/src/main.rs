@@ -1233,10 +1233,19 @@ fn on_apply_update(app: &AppHandle) {
             .unwrap_or_else(|e| e.into_inner().clone());
         match update::apply(&mut settings_now, &report) {
             Ok(info) => {
+                if !settings::save(&settings_now) {
+                    let message = "更新已完成，但写入 settings.json 失败；请检查配置目录权限或磁盘空间".to_string();
+                    log::write(&format!("[update] {message}"));
+                    send(
+                        &handle,
+                        json!({ "type": "update", "phase": "error", "message": message }),
+                    );
+                    st.busy.store(false, Ordering::SeqCst);
+                    return;
+                }
                 if let Ok(mut guard) = st.settings.lock() {
                     *guard = settings_now.clone();
                 }
-                settings::save(&settings_now);
                 post_state(&handle);
                 send(&handle, json!({ "type": "update", "phase": "done", "info": info }));
             }

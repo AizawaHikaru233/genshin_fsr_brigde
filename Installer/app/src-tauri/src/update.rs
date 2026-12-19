@@ -117,31 +117,52 @@ pub fn apply(s: &mut Settings, report: Report) -> Result<Value, String> {
     let mut saved: Vec<&'static str> = Vec::new();
     for kind in KINDS {
         if let Some(src) = live_path(kind, s) {
-            if src.is_file() && fs::copy(&src, backup.join(backup_name(kind))).is_ok() {
+            if src.is_file() {
+                let dst = backup.join(backup_name(kind));
+                fs::copy(&src, &dst)
+                    .map_err(|e| format!("备份 {} 失败：{e}", src.display()))?;
                 saved.push(kind);
             }
         }
     }
     report(&format!("已备份 {} 个在用的 ini", saved.len()));
 
+    let prev_bridge_dir = s.bridge_dir.clone();
+    let prev_opti_dir = s.opti_dir.clone();
+    let mut rollback = RollbackJournal::new(tmp.join("rollback"));
+
     report("正在覆盖组件文件…");
-    let files = copy_tree(&new_payload, &paths::payload_dir())?;
     let exe_dir = paths::exe_dir();
-    for name in [
-        "Package-Version.txt",
-        "upstream-versions.json",
-        "README.md",
-        "Feedback.txt",
-    ] {
-        let src = new_root.join(name);
-        if src.is_file() {
-            let _ = fs::copy(&src, exe_dir.join(name));
+    let overlay_result: Result<usize, String> = (|| {
+        let mut count = rollback.copy_tree_tracked(&new_payload, &paths::payload_dir())?;
+        for name in [
+            "Package-Version.txt",
+            "upstream-versions.json",
+            "README.md",
+            "Feedback.txt",
+        ] {
+            let src = new_root.join(name);
+            if src.is_file() {
+                rollback.copy_file_tracked(&src, &exe_dir.join(name))?;
+                count += 1;
+            }
         }
-    }
-    let license = new_root.join("license");
-    if license.is_dir() {
-        let _ = copy_tree(&license, &exe_dir.join("license"));
-    }
+        let license = new_root.join("license");
+        if license.is_dir() {
+            count += rollback.copy_tree_tracked(&license, &exe_dir.join("license"))?;
+        }
+        Ok(count)
+    })();
+    let files = match overlay_result {
+        Ok(n) => n,
+        Err(err) => {
+            let issues = rollback.rollback();
+            for issue in issues {
+                crate::log::write(&format!("[update] 回滚问题: {issue}"));
+            }
+            return Err(format!("覆盖组件文件失败，已回滚：{err}"));
+        }
+    };
 
     // 版本化组件：切到最新的版本目录，否则更新完跑的还是旧 DLL
     let mut switched = Vec::new();
@@ -160,25 +181,39 @@ pub fn apply(s: &mut Settings, report: Report) -> Result<Value, String> {
 
     report("正在回填 ini 配置…");
     let mut restored: Vec<String> = Vec::new();
-    for kind in &saved {
-        let src = backup.join(backup_name(kind));
-        if let Some(dst) = live_path(kind, s) {
-            if let Some(parent) = dst.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if fs::copy(&src, &dst).is_ok() {
+    let finish_result: Result<(), String> = (|| {
+        for kind in &saved {
+            let src = backup.join(backup_name(kind));
+            if let Some(dst) = live_path(kind, s) {
+                rollback.copy_file_tracked(&src, &dst)?;
                 restored.push(dst.display().to_string());
             }
         }
-    }
 
-    // 重新写一遍托管键与注入链（新版本目录的路径要落进 fps_config.json）
-    if !s.game_dir.is_empty() {
-        if let Some(exe) = gamepath::find_game_exe(std::path::Path::new(&s.game_dir)) {
-            let cancel = AtomicBool::new(false);
-            let selected = pkg::with_mandatory(&s.selected);
-            install::apply(&exe, s.fps, &selected, s, &cancel, |_| {});
+        // 重新写一遍托管键与注入链（新版本目录的路径要落进 fps_config.json）
+        if !s.game_dir.is_empty() {
+            if let Some(exe) = gamepath::find_game_exe(std::path::Path::new(&s.game_dir)) {
+                let cancel = AtomicBool::new(false);
+                let selected = pkg::with_mandatory(&s.selected);
+                let outcome = install::apply(&exe, s.fps, &selected, s, &cancel, |_| {});
+                if !outcome.ok {
+                    return Err(format!(
+                        "重建注入链失败（{}）：{}",
+                        outcome.failed_component, outcome.error
+                    ));
+                }
+            }
         }
+        Ok(())
+    })();
+    if let Err(err) = finish_result {
+        let issues = rollback.rollback();
+        for issue in issues {
+            crate::log::write(&format!("[update] 回滚问题: {issue}"));
+        }
+        s.bridge_dir = prev_bridge_dir;
+        s.opti_dir = prev_opti_dir;
+        return Err(format!("更新收尾失败，已回滚：{err}"));
     }
 
     let version = paths::package_version();
@@ -235,22 +270,142 @@ fn newest_dir(id: &str) -> Option<String> {
         .map(|v| v.dir)
 }
 
-/// 递归覆盖复制，返回复制的文件数。
-fn copy_tree(src: &Path, dst: &Path) -> Result<usize, String> {
-    if src.is_file() {
+/// 文件级回滚账本：记录覆盖前备份与新建文件；失败时按逆序恢复，
+/// 同时保留 payload 中未被本次包覆盖的用户文件（DLSS/ReShade/Mods 等）。
+struct RollbackJournal {
+    backup_root: PathBuf,
+    overwritten: Vec<(PathBuf, PathBuf)>,
+    created: Vec<PathBuf>,
+    next_id: usize,
+}
+
+impl RollbackJournal {
+    fn new(backup_root: PathBuf) -> Self {
+        Self {
+            backup_root,
+            overwritten: Vec::new(),
+            created: Vec::new(),
+            next_id: 0,
+        }
+    }
+
+    fn copy_file_tracked(&mut self, src: &Path, dst: &Path) -> Result<(), String> {
         if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("无法创建目录：{e}"))?;
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("创建目录 {} 失败：{e}", parent.display()))?;
+        }
+        if dst.exists() && !dst.is_dir() {
+            fs::create_dir_all(&self.backup_root)
+                .map_err(|e| format!("创建回滚备份目录失败：{e}"))?;
+            let bak = self.backup_root.join(format!("f_{}", self.next_id));
+            self.next_id += 1;
+            fs::copy(dst, &bak).map_err(|e| format!("备份 {} 失败：{e}", dst.display()))?;
+            self.overwritten.push((dst.to_path_buf(), bak));
+        } else if !dst.exists() {
+            self.created.push(dst.to_path_buf());
         }
         fs::copy(src, dst).map_err(|e| format!("覆盖 {} 失败：{e}", dst.display()))?;
-        return Ok(1);
+        Ok(())
     }
-    fs::create_dir_all(dst).map_err(|e| format!("无法创建目录：{e}"))?;
-    let mut count = 0;
-    let entries = fs::read_dir(src).map_err(|e| format!("读取 {} 失败：{e}", src.display()))?;
-    for entry in entries.flatten() {
-        count += copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
+
+    fn copy_tree_tracked(&mut self, src: &Path, dst: &Path) -> Result<usize, String> {
+        if src.is_file() {
+            self.copy_file_tracked(src, dst)?;
+            return Ok(1);
+        }
+        fs::create_dir_all(dst).map_err(|e| format!("无法创建目录：{e}"))?;
+        let mut count = 0;
+        let entries = fs::read_dir(src).map_err(|e| format!("读取 {} 失败：{e}", src.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("读取目录项 {} 失败：{e}", src.display()))?;
+            count += self.copy_tree_tracked(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        Ok(count)
     }
-    Ok(count)
+
+    fn rollback(&self) -> Vec<String> {
+        let mut issues = Vec::new();
+        for path in self.created.iter().rev() {
+            if let Err(e) = fs::remove_file(path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    issues.push(format!("删除新建文件 {} 失败：{e}", path.display()));
+                }
+            }
+        }
+        for (live, backup) in self.overwritten.iter().rev() {
+            if let Err(e) = fs::copy(backup, live) {
+                issues.push(format!("恢复 {} 失败：{e}", live.display()));
+            }
+        }
+        issues
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RollbackJournal;
+
+    fn temp_tree(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir()
+            .join(format!("fsr_update_test_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn overlay_preserves_untouched_and_overwrites_existing() {
+        let root = temp_tree("overlay_ok");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::create_dir_all(dst.join("sub")).unwrap();
+        std::fs::write(src.join("sub/a.txt"), b"new-a").unwrap();
+        std::fs::write(src.join("sub/b.txt"), b"new-b").unwrap();
+        std::fs::write(dst.join("sub/a.txt"), b"old-a").unwrap();
+        std::fs::write(dst.join("user.dds"), b"user-data").unwrap();
+
+        let mut journal = RollbackJournal::new(root.join("bak"));
+        let n = journal.copy_tree_tracked(&src, &dst).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(std::fs::read(dst.join("sub/a.txt")).unwrap(), b"new-a");
+        assert_eq!(std::fs::read(dst.join("sub/b.txt")).unwrap(), b"new-b");
+        assert_eq!(std::fs::read(dst.join("user.dds")).unwrap(), b"user-data");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overlay_failure_and_rollback_restores_original_state() {
+        let root = temp_tree("overlay_rollback");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::create_dir_all(dst.join("sub")).unwrap();
+        std::fs::write(src.join("sub/a.txt"), b"new-a").unwrap();
+        std::fs::write(src.join("sub/b.txt"), b"new-b").unwrap();
+        std::fs::write(src.join("sub/blocked.txt"), b"new-blocked").unwrap();
+        std::fs::write(dst.join("sub/a.txt"), b"old-a").unwrap();
+        // 在目标路径制造目录，迫使 fs::copy 在覆盖该文件时失败
+        std::fs::create_dir_all(dst.join("sub/blocked.txt")).unwrap();
+
+        let mut journal = RollbackJournal::new(root.join("bak"));
+        journal
+            .copy_file_tracked(&src.join("sub/a.txt"), &dst.join("sub/a.txt"))
+            .unwrap();
+        journal
+            .copy_file_tracked(&src.join("sub/b.txt"), &dst.join("sub/b.txt"))
+            .unwrap();
+        let failed = journal.copy_file_tracked(
+            &src.join("sub/blocked.txt"),
+            &dst.join("sub/blocked.txt"),
+        );
+        assert!(failed.is_err());
+        let issues = journal.rollback();
+        assert!(issues.is_empty(), "unexpected rollback issues: {issues:?}");
+        assert_eq!(std::fs::read(dst.join("sub/a.txt")).unwrap(), b"old-a");
+        assert!(!dst.join("sub/b.txt").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 struct TempDir(PathBuf);

@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::path::Path;
 
 use crate::log;
 use crate::paths;
@@ -138,11 +139,75 @@ pub fn save(settings: &Settings) -> bool {
     }
     let text = match serde_json::to_string_pretty(settings) {
         Ok(t) => t,
-        Err(_) => return false,
+        Err(_) => {
+            log::write("无法序列化 settings.json");
+            return false;
+        }
     };
-    if fs::write(paths::settings_file(), text).is_err() {
-        log::write("无法写入 settings.json");
+    if let Err(e) = write_atomic(&paths::settings_file(), text.as_bytes()) {
+        log::write(&format!("无法写入 settings.json：{e}"));
         return false;
     }
     true
+}
+
+/// 原子写：临时文件 + flush/sync + rename；Windows 下 rename 不能覆盖已存在文件，
+/// 目标已存在时先转 .bak 再替换，替换失败则恢复 .bak。
+fn write_atomic(target: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = target.with_extension("json.tmp");
+    let bak = target.with_extension("json.bak");
+    {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+    }
+    match fs::rename(&tmp, target) {
+        Ok(()) => {
+            let _ = fs::remove_file(&bak);
+            return Ok(());
+        }
+        Err(_) if target.exists() => {}
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    let _ = fs::remove_file(&bak);
+    fs::rename(target, &bak)?;
+    if let Err(e) = fs::rename(&tmp, target) {
+        let _ = fs::rename(&bak, target);
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let _ = fs::remove_file(&bak);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_atomic;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("fsr_settings_test_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn atomic_create_and_overwrite_cleans_temp_files() {
+        let dir = temp_dir("atomic");
+        let target = dir.join("settings.json");
+        write_atomic(&target, b"{\"v\":1}").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"v\":1}");
+        write_atomic(&target, b"{\"v\":2}").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"v\":2}");
+        assert!(!dir.join("settings.json.tmp").exists());
+        assert!(!dir.join("settings.json.bak").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
