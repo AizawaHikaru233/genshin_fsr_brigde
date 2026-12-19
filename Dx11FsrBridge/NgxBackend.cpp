@@ -319,6 +319,15 @@ struct SrcSrvSlot
     std::uint64_t tick = 0;
 };
 
+// 2026-12-20：输入/输出纹理描述 4 槽 LRU 缓存。
+// D3D11 纹理创建后 desc 不可变；tex 持强引用防地址复用（ABA），命中时跳过每帧 GetDesc()。
+struct TexDescSlot
+{
+    ComPtr<ID3D11Texture2D> tex;
+    D3D11_TEXTURE2D_DESC desc {};
+    std::uint64_t tick = 0;
+};
+
 struct NgxInstance
 {
     // ---- 身份与尺寸 ----
@@ -366,6 +375,12 @@ struct NgxInstance
     bool direct_out_ok_logged = false;   // active=1 成功行只打一次（失败行不掩盖后续成功）
     bool merged_pq_logged = false;
     UINT color_src_w = 0, color_src_h = 0;
+
+    // 2026-12-20：输入 color / 输出纹理描述 4 槽 LRU 缓存（dispatch_step_instance 复用）。
+    std::array<TexDescSlot, 4> color_desc_cache;
+    std::uint64_t color_desc_tick = 0;
+    std::array<TexDescSlot, 4> output_desc_cache;
+    std::uint64_t output_desc_tick = 0;
 
     // ---- 输入侧 SRV（§3.6.4）----
     // 2026-12-20（照上游 a619fe2）：借用裸指针，所有权归各自 *_src_srvs 4 槽数组，调用方不得 Release。
@@ -4499,6 +4514,22 @@ static void release_pool_resources(NgxInstance &inst)
     inst.direct_out_ok_logged = false;
     inst.merged_pq_logged = false;
 
+    // 2026-12-20：输入/输出纹理描述 4 槽 LRU 缓存随池同生共死。
+    for (TexDescSlot &slot : inst.color_desc_cache)
+    {
+        slot.tex.Reset();
+        slot.desc = {};
+        slot.tick = 0;
+    }
+    for (TexDescSlot &slot : inst.output_desc_cache)
+    {
+        slot.tex.Reset();
+        slot.desc = {};
+        slot.tick = 0;
+    }
+    inst.color_desc_tick = 0;
+    inst.output_desc_tick = 0;
+
     // ---- NgxZeroCopy 的**观测状态**（计划 R-6）----
     // 为什么放在这里：本函数是"池资源全清"的唯一出口，zc 的判据结论与池纹理的描述是
     //   一一对应的（判据的一半就是"与池纹理逐字段等价"）⇒ 池没了，结论必须跟着作废，
@@ -4720,8 +4751,8 @@ static void destroy_instance_with_reason(const wchar_t *where)
     //   若此时位图恰好不同，第 5 步会判定 flags_changed 再白重建一次刚建好的资源池。
     g_inst.feature_flags_bits  = 0;
     g_inst.feature_flags_valid = false;
-    // 6 纹理 + 2 cb + 5 UAV + 1 SRV + 4 槽直写×2 + 3×4 槽输入 SRV×2 全是 ComPtr，置空即自动 Release
-    // （★ 含 cb_uploaded_* 复位、输入 SRV 4 槽 LRU 清空/借用指针置空、直写与回退锁存复位）
+    // 6 纹理 + 2 cb + 5 UAV + 1 SRV + 4 槽直写×2 + 3×4 槽输入 SRV×2 + 2×4 槽纹理 desc 缓存×1 全是 ComPtr，置空即自动 Release
+    // （★ 含 cb_uploaded_* 复位、输入 SRV 4 槽 LRU 清空/借用指针置空、直写与回退锁存复位、color/output desc 缓存清空）
     release_pool_resources(g_inst);
     g_inst.key_valid = false;
 }
@@ -4903,6 +4934,41 @@ static SrcSrvSlot *find_or_alloc_src_srv_slot(std::array<SrcSrvSlot, 4> &slots,
     evict->h = 0;
     evict->tick = ++tick;
     return evict;
+}
+
+// 2026-12-20：4 槽 LRU 纹理 desc 查询，命中直接复制缓存 desc 并刷新 tick，未命中才调 GetDesc()。
+static void lookup_tex_desc(std::array<TexDescSlot, 4> &slots, std::uint64_t &tick,
+                            ID3D11Texture2D *tex, D3D11_TEXTURE2D_DESC &out_desc)
+{
+    out_desc = {};
+    if (tex == nullptr)
+        return;
+    for (TexDescSlot &slot : slots)
+    {
+        if (slot.tex.Get() == tex)
+        {
+            slot.tick = ++tick;
+            out_desc = slot.desc;
+            return;
+        }
+    }
+    TexDescSlot *evict = &slots[0];
+    for (TexDescSlot &slot : slots)
+    {
+        if (!slot.tex)
+        {
+            evict = &slot;
+            break;
+        }
+        if (slot.tick < evict->tick)
+            evict = &slot;
+    }
+    D3D11_TEXTURE2D_DESC d {};
+    tex->GetDesc(&d);
+    evict->tex = tex;
+    evict->desc = d;
+    evict->tick = ++tick;
+    out_desc = d;
 }
 
 // 深度 CS 的 t0：格式三分支 + 4 槽 LRU 缓存。
@@ -5487,6 +5553,7 @@ static bool dispatch_depth_motion_and_opt_pq(ID3D11DeviceContext *ctx, const ffx
     {
         ngxshaders::dispatch_depth_cs(ctx, inst.depth_src_srv, inst.cb.Get(),
                                       inst.depth_uav.Get(), inst.rw, inst.rh);
+        ngxshaders::upload_motion_cb(ctx, inst.motion_cb.Get(), inst.motion_cb_uploaded_flip, 1.0f);
         ngxshaders::dispatch_motion_cs(ctx, inst.motion_src_srv, inst.motion_cb.Get(),
                                        inst.motion_uav.Get(), inst.reactive_uav.Get(),
                                        inst.rw, inst.rh);
@@ -6092,8 +6159,8 @@ static StepResult dispatch_step_instance(DispatchContext &c)
     // ---- 第 4 步：单实例取/建（形参显式传入，§3.12.2 骨架）----
     // 先读出实际格式：create_pool 要用，且必须先于 ensure_instance（它是形参）。
     D3D11_TEXTURE2D_DESC cdesc {}, odesc {};
-    in.color->GetDesc(&cdesc);
-    in.output_target->GetDesc(&odesc);
+    lookup_tex_desc(g_inst.color_desc_cache, g_inst.color_desc_tick, in.color, cdesc);
+    lookup_tex_desc(g_inst.output_desc_cache, g_inst.output_desc_tick, in.output_target, odesc);
     c.cdesc = cdesc;
     c.odesc = odesc;
     const bool inst_ok = ensure_instance(instance_key, c.dev.Get(), in.render_w, in.render_h,
@@ -6519,11 +6586,11 @@ static StepResult dispatch_step_inputs(DispatchContext &c)
     //   与改动前等价）。原神 reverse-z 值域约 [0, 0.03]，是否要放大需实机 A/B。
     //   flip 仍恒 1.0（写在 b0.y；合并变体读 b0.y）。
     //   2026-11-28（OPEN-ISSUES §10 已修）：独立的 motion CS 读 b0.x，所以它改绑自己的
-    //   motion_cb（b0.x = flip，由 upload_motion_cb 写）；共享的 inst.cb 仍只服务 depth / 合并。
-    //   两处上传都在这里做：flip 恒 1.0f ⇒ 每实例各只写一次，热路径增量是一次浮点比较。
+    //   motion_cb（b0.x = flip）；共享的 inst.cb 仍只服务 depth / 合并。
+    //   2026-12-20：upload_motion_cb 已下沉到 dispatch_depth_motion_and_opt_pq 的未合并回退分支；
+    //   合并 CS 不读 motion_cb。两处上传的 flip 均恒 1.0f ⇒ 每实例首次上传后缓存早退。
     ngxshaders::upload_cb(ctx, inst.cb.Get(), inst.cb_uploaded_depth, inst.cb_uploaded_flip,
                           g_depth_scale, 1.0f);
-    ngxshaders::upload_motion_cb(ctx, inst.motion_cb.Get(), inst.motion_cb_uploaded_flip, 1.0f);
     if (!ensure_motion_src_srv(in, inst))
         return StepResult::Stop;
     const bool pq_decoded_in_merged = dispatch_depth_motion_and_opt_pq(ctx, in, c.cdesc, inst);
@@ -6733,22 +6800,17 @@ static StepResult dispatch_step_eval(DispatchContext &c)
     if (inst.zc_out_ok)
         om_guard.save_and_unbind(ctx);
 
-    // 2026-12-06：按日志门控 eval_us 采样。为保证首次失败行（前 8 次）的 eval_us 真实有效，
-    //   正常零失败稳态且 NgxLogLevel>=1 时起始 eval_t0 仍每帧取样，仅门控非采样成功帧的结束
-    //   qpc_us()；失败门控用 g_log_level>=1 && blog::active()（无锁，避免在 [Log.Categories]
-    //   开启时每帧经 blog::enabled() 触发互斥锁与查表），真正失败时由 log_ngx_core 走完整过滤。
+    // 2026-12-20：仅在 Info 采样帧（want_eval_ok_log）取 qpc_us()，移除默认 NgxLogLevel=1 稳态零失败下
+    //   每帧无条件的 QueryPerformanceCounter；失败帧恰逢该采样帧时同样输出真实耗时，其余记 eval_us=-1.0
+    //   （同 copy_us 的未采样口径；此前 eval_us 每次打印均为实测值）。
     const bool gate_eval_ok = log_gate_every1024(frame_count);
-    const bool gate_eval_fail = log_gate_fail8_every256(inst.eval_fail_total + 1u);
     const bool want_eval_ok_log = gate_eval_ok && ngx_log_enabled(blog::Level::Info);
-    const bool want_eval_fail_time = gate_eval_fail && g_log_level >= 1 && blog::active();
-    const std::uint64_t eval_t0 = (want_eval_ok_log || want_eval_fail_time) ? qpc_us() : 0;
+    const std::uint64_t eval_t0 = want_eval_ok_log ? qpc_us() : 0;
     // 2026-11-17：改走 SEH 守卫（§3.4.0）。g_eval 是厂商 DLL 实现，AV 会带走整进程；
     // 接住后返回 Fail，走下方既有的失败计数/设备丢失判定路径，不改正常语义。
     unsigned long eval_crash = 0;
     const NVSDK_NGX_Result rr = guarded_eval(ctx, inst.feature, g_params, nullptr, &eval_crash);
-    const bool measure_eval_end =
-        (rr != NVSDK_NGX_Result_Success) ? want_eval_fail_time : want_eval_ok_log;
-    const std::uint64_t eval_us = measure_eval_end ? (qpc_us() - eval_t0) : 0;
+    const std::uint64_t eval_us = want_eval_ok_log ? (qpc_us() - eval_t0) : 0;
 
     // eval 一返回就恢复 OM：成功/失败/异常三条路径都经过这里，恢复不依赖任何分支判断。
     //   （RAII 的析构仍是兜底：万一将来有人在下面加一条更早的 return，也不会把游戏的 OM
@@ -6814,7 +6876,9 @@ static StepResult dispatch_step_eval(DispatchContext &c)
                 static_cast<unsigned long long>(inst.eval_fail_total),
                 static_cast<unsigned long long>(instance_key));
 
-        if (want_eval_fail_time)
+        // 2026-12-20：失败门控下沉到冷路径（无锁前置保留）；非采样帧 eval_us 输出 -1.0（未采样，同 copy_us 口径）。
+        const bool gate_eval_fail = log_gate_fail8_every256(inst.eval_fail_total);
+        if (gate_eval_fail && g_log_level >= 1 && blog::active())
         {
             log_ngx_core(blog::Level::Error,
                          L"ngx_core eval ok=%d rc=0x%X eval_fail_total=%llu "
@@ -6822,7 +6886,7 @@ static StepResult dispatch_step_eval(DispatchContext &c)
                          0, static_cast<unsigned>(rr),
                          static_cast<unsigned long long>(inst.eval_fail_total),
                          static_cast<unsigned>(inst.eval_fail_streak),
-                         static_cast<double>(eval_us));
+                         want_eval_ok_log ? static_cast<double>(eval_us) : -1.0);
         }
 
         if (device_removed)
@@ -7063,14 +7127,14 @@ bool should_release_all()
 // ============================================================================
 // 由 DllMain(DLL_PROCESS_DETACH, reserved != nullptr) 调用，执行时机严格早于 MSVC CRT
 // 运行文件级静态对象析构函数（~NgxInstance / ~ComPtr）。无锁、零 I/O、零 COM 调用：
-// 仅将本 TU 47 个文件级 ComPtr（含 g_device）、NgxShaders TU 11 个 CS ComPtr（合 58 个）置空剥离
+// 仅将本 TU 55 个文件级 ComPtr（含 g_device）、NgxShaders TU 11 个 CS ComPtr（合 66 个）置空剥离
 // （另含诊断 TU 13 个），由 OS 随进程退出统一回收，避免在 Loader Lock 下调用已卸载或被强停
 // 线程持锁的 D3D11/驱动 Release() 引发退出挂死或崩溃。
 // 不碰 g_release_all；reserved == nullptr（动态 FreeLibrary）不调用本函数，静态析构照常释放。
 void detach_on_process_exit() noexcept
 {
-    // 1) g_inst 内 46 个 ComPtr
-    //    （6 纹理 + 5 UAV + 1 SRV + 2 CB + 4 槽直写×2 + 3×4 槽输入 SRV×2）
+    // 1) g_inst 内 54 个 ComPtr
+    //    （6 纹理 + 5 UAV + 1 SRV + 2 CB + 4 槽直写×2 + 3×4 槽输入 SRV×2 + 2×4 槽纹理 desc 缓存×1）
     (void)g_inst.color.Detach();
     (void)g_inst.depth.Detach();
     (void)g_inst.motion.Detach();
@@ -7118,6 +7182,21 @@ void detach_on_process_exit() noexcept
         slot.h = 0;
         slot.tick = 0;
     }
+    // 2026-12-20：输入/输出纹理描述 4 槽 LRU 缓存（Loader Lock 下零 COM Release，仅 Detach 剥离）
+    for (TexDescSlot &slot : g_inst.color_desc_cache)
+    {
+        (void)slot.tex.Detach();
+        slot.desc = {};
+        slot.tick = 0;
+    }
+    for (TexDescSlot &slot : g_inst.output_desc_cache)
+    {
+        (void)slot.tex.Detach();
+        slot.desc = {};
+        slot.tick = 0;
+    }
+    g_inst.color_desc_tick = 0;
+    g_inst.output_desc_tick = 0;
     g_inst.depth_src_srv = nullptr;
     g_inst.motion_src_srv = nullptr;
     g_inst.color_src_srv = nullptr;
