@@ -131,6 +131,9 @@ $configValues = [ordered]@{
     'OutlineZOffsetScale'       = 'auto'
     # 2026-12-18（PS5 体积云解锁）：放行 PC 被 m_PS5Only 锁住的体积云海（默认 1=开）
     'VolumetricCloudUnlock'     = '1'
+    # 2026-12-19（自适应负 MipLODBias 与强制各向异性过滤）：默认双关（off / 0）
+    'MipLodBias'                = 'off'
+    'ForceAnisotropy'           = '0'
     # ---- 7. NGX(DLSS) 后端 / NGX backend（后端由 Ffx12Backend=auto 按显卡型号选）----
     # 默认值逐键与 Dx11FsrBridge.package.ini 的 [Dx11FsrBridge] 段、以及代码内建缺省一致
     # （load_config 的 NGX 键解析段）。改这里必须四处同步改（load_config + 本脚本 + package.ini + 提交信息）。

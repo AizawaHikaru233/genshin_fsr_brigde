@@ -171,6 +171,8 @@ add_library(Dx11FsrBridge SHARED
     OutlineWidthPatcher.cpp
     # 2026-12-18（PS5 体积云解锁）：可选放行 Cloud_Switcher.m_PS5Only 体积云海（正式模块，默认开）。
     VolumetricCloudUnlock.cpp
+    # 2026-12-19（自适应负 MipLODBias 与强制各向异性过滤）：默认双关（off / 0），正式模块。
+    SamplerMipBias.cpp
 )
 
 # ⚠️ `Fsr2InputDump.cpp`（抓帧诊断）**只在诊断构建里**进源列表：
@@ -542,6 +544,17 @@ add_executable(OptiScalerTimeBridgeTest
 fsrbridge_configure_test(OptiScalerTimeBridgeTest)
 target_include_directories(OptiScalerTimeBridgeTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME OptiScalerTimeBridgeTest COMMAND OptiScalerTimeBridgeTest)
+
+# ---- SamplerMipBiasTest：采样器 MipLodBias / ForceAnisotropy 纯函数与运行期 mock COM 回归单测 ----
+# 零 GPU / 零 d3d11.lib / 零 Detours 依赖：用内存 mock ID3D11Device / ID3D11SamplerState 验证完整运行期路径，
+# 在任意构型（含 Release 发布构建）默认编译运行。
+add_executable(SamplerMipBiasTest
+    SamplerMipBiasTest.cpp
+    SamplerMipBias.cpp
+)
+fsrbridge_configure_test(SamplerMipBiasTest)
+target_include_directories(SamplerMipBiasTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME SamplerMipBiasTest COMMAND SamplerMipBiasTest)
 
 if(DX11FSRBRIDGE_BUILD_TESTS)
     # il2cpp callsite hook：观察/跳过/还原模式 + per-instance 隔离 + 相机 hook。

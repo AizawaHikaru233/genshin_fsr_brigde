@@ -383,7 +383,7 @@ bool ensure_pipeline_locked(ID3D11Device *device)
     sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
     sd.MinLOD = 0.0f;
-    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    sd.MaxLOD = 0.0f;
     if (FAILED(device->CreateSamplerState(&sd, &g_linear_clamp_sampler)))
     {
         log_line("nameplate_overlay_pipeline_failed stage=sampler");

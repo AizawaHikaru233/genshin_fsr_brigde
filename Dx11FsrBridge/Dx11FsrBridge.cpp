@@ -30,6 +30,8 @@
 // 2026-12-18（实验性角色描边倍率调节）：一次性 DXBC 修补器，仅依赖标准库。
 #include "OutlineWidthPatcher.h"
 #include "VolumetricCloudUnlock.h"
+// 2026-12-19（自适应负 MipLODBias 与强制各向异性过滤）：默认双关（off / 0），正式模块。
+#include "SamplerMipBias.h"
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
 #include "NameplateProbe.h"
 #endif
@@ -108,10 +110,12 @@ constexpr std::size_t k_idx_device_create_texture_2d = 5;
 constexpr std::size_t k_idx_device_create_vertex_shader = 12;
 constexpr std::size_t k_idx_device_create_pixel_shader = 15;
 constexpr std::size_t k_idx_device_create_compute_shader = 18;
+constexpr std::size_t k_idx_device_create_sampler_state = 23;
 constexpr std::uint32_t k_context_base_methods = 7;
 constexpr std::size_t k_idx_vs_set_constant_buffers = k_context_base_methods + 0;
 constexpr std::size_t k_idx_ps_set_shader_resources = k_context_base_methods + 1;
 constexpr std::size_t k_idx_ps_set_shader = k_context_base_methods + 2;
+constexpr std::size_t k_idx_ps_set_samplers = k_context_base_methods + 3;
 constexpr std::size_t k_idx_vs_set_shader = k_context_base_methods + 4;
 constexpr std::size_t k_idx_ps_set_constant_buffers = k_context_base_methods + 9;
 constexpr std::size_t k_idx_map = k_context_base_methods + 7;
@@ -436,6 +440,8 @@ struct Config
     // 输出零拷贝（2026-11-28，Stage 2）：同样放在守卫之外 —— 创建钩子的门禁块要读到它。
     // 语义上依赖 ffx12_zero_copy=1：注入只在输入键的块里求值（见 hooked_create_texture_2d）。
     bool ffx12_zero_copy_output = false;
+    // 2026-12-19（自适应负 MipLODBias 与强制各向异性过滤）：放在所有守卫之外，确保任意构型可读。
+    sampler_mip_bias::Config sampler_mip_bias_cfg {};
     bool show_osd = false;
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
     bool enable_similarity_probe = false;
@@ -1089,12 +1095,14 @@ using create_texture_2d_fn = HRESULT(STDMETHODCALLTYPE *)(ID3D11Device *, const 
 using create_vertex_shader_fn = HRESULT(STDMETHODCALLTYPE *)(ID3D11Device *, const void *, SIZE_T, ID3D11ClassLinkage *, ID3D11VertexShader **);
 using create_pixel_shader_fn = HRESULT(STDMETHODCALLTYPE *)(ID3D11Device *, const void *, SIZE_T, ID3D11ClassLinkage *, ID3D11PixelShader **);
 using create_compute_shader_fn = HRESULT(STDMETHODCALLTYPE *)(ID3D11Device *, const void *, SIZE_T, ID3D11ClassLinkage *, ID3D11ComputeShader **);
+using create_sampler_state_fn = HRESULT(STDMETHODCALLTYPE *)(ID3D11Device *, const D3D11_SAMPLER_DESC *, ID3D11SamplerState **);
 
 using present_fn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT);
 using vs_set_constant_buffers_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT, ID3D11Buffer *const *);
 using vs_set_shader_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11VertexShader *, ID3D11ClassInstance *const *, UINT);
 using ps_set_shader_resources_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT, ID3D11ShaderResourceView *const *);
 using ps_set_shader_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11PixelShader *, ID3D11ClassInstance *const *, UINT);
+using ps_set_samplers_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT, ID3D11SamplerState *const *);
 using ps_set_constant_buffers_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT, ID3D11Buffer *const *);
 using cs_set_shader_resources_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT, ID3D11ShaderResourceView *const *);
 using cs_set_uavs_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT, ID3D11UnorderedAccessView *const *, const UINT *);
@@ -1144,6 +1152,7 @@ create_texture_2d_fn g_original_create_texture_2d = nullptr;
 create_vertex_shader_fn g_original_create_vertex_shader = nullptr;
 create_pixel_shader_fn g_original_create_pixel_shader = nullptr;
 create_compute_shader_fn g_original_create_compute_shader = nullptr;
+create_sampler_state_fn g_original_create_sampler_state = nullptr;
 present_fn g_original_present = nullptr;
 std::mutex g_swapchain_present_mutex;
 std::unordered_map<void *, present_fn> g_original_present_by_instance;
@@ -1275,6 +1284,7 @@ vs_set_constant_buffers_fn g_original_vs_set_constant_buffers = nullptr;
 vs_set_shader_fn g_original_vs_set_shader = nullptr;
 ps_set_shader_resources_fn g_original_ps_set_shader_resources = nullptr;
 ps_set_shader_fn g_original_ps_set_shader = nullptr;
+ps_set_samplers_fn g_original_ps_set_samplers = nullptr;
 ps_set_constant_buffers_fn g_original_ps_set_constant_buffers = nullptr;
 cs_set_shader_resources_fn g_original_cs_set_shader_resources = nullptr;
 cs_set_uavs_fn g_original_cs_set_uavs = nullptr;
@@ -1472,6 +1482,12 @@ void volumetric_cloud_unlock_log_sink(const char *line)
 {
     if (line != nullptr)
         LOG_INFO(blog::cat::hook, std::string(line));
+}
+
+void sampler_mip_bias_log_sink(const char *line)
+{
+    if (line != nullptr)
+        LOG_INFO(blog::cat::core, std::string(line));
 }
 
 std::wstring current_process_name()
@@ -4607,6 +4623,47 @@ void load_config()
             LOG_INFO(blog::cat::probe, line);
         });
 #endif
+    // 2026-12-19（自适应负 MipLODBias 与强制各向异性过滤）：刻意置于 EXPERIMENTAL 宏之外，
+    // 确保无论构建开关如何，发布/开发构型均严格读取 MipLodBias 与 ForceAnisotropy。
+    {
+        wchar_t mlb_buf[64] {};
+        const DWORD mlb_len = GetPrivateProfileStringW(
+            L"Dx11FsrBridge", L"MipLodBias", L"off", mlb_buf,
+            static_cast<DWORD>(std::size(mlb_buf)), config_path.c_str());
+        const auto mlb_parsed = sampler_mip_bias::parse_mip_lod_bias(
+            mlb_buf, static_cast<std::size_t>(mlb_len), std::size(mlb_buf));
+        if (!mlb_parsed.ok)
+        {
+            g_config.sampler_mip_bias_cfg.bias_mode = sampler_mip_bias::BiasMode::Off;
+            g_config.sampler_mip_bias_cfg.manual_bias = 0.0f;
+            // load_config() 跑在 blog::init() 之前，直接写日志会被丢弃，故写入 pending_warnings 延迟回放。
+            g_config.logging.pending_warnings.emplace_back(
+                "mip_lod_bias config_warn invalid_value fallback=off");
+        }
+        else
+        {
+            g_config.sampler_mip_bias_cfg.bias_mode = mlb_parsed.mode;
+            g_config.sampler_mip_bias_cfg.manual_bias = mlb_parsed.manual_bias;
+        }
+    }
+    {
+        wchar_t fa_buf[64] {};
+        const DWORD fa_len = GetPrivateProfileStringW(
+            L"Dx11FsrBridge", L"ForceAnisotropy", L"0", fa_buf,
+            static_cast<DWORD>(std::size(fa_buf)), config_path.c_str());
+        const auto fa_parsed = sampler_mip_bias::parse_force_anisotropy(
+            fa_buf, static_cast<std::size_t>(fa_len), std::size(fa_buf));
+        if (!fa_parsed.ok)
+        {
+            g_config.sampler_mip_bias_cfg.force_anisotropy = 0;
+            g_config.logging.pending_warnings.emplace_back(
+                "force_anisotropy config_warn invalid_value fallback=0");
+        }
+        else
+        {
+            g_config.sampler_mip_bias_cfg.force_anisotropy = fa_parsed.value;
+        }
+    }
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
     // ⚠️ 2026-09-27：ini 键 `EnableFsr2GetProcAddressShim` 的读取点与
     //   `Config::enable_fsr2_get_proc_address_shim` 字段**已删除** —— 它是**幻影键**：
@@ -7952,7 +8009,10 @@ struct ToneMapContextState
             g_original_ps_set_shader_resources(context, 0, 1, views);
         else
             context->PSSetShaderResources(0, 1, views);
-        context->PSSetSamplers(0, 1, &sampler0);
+        if (g_original_ps_set_samplers != nullptr)
+            g_original_ps_set_samplers(context, 0, 1, &sampler0);
+        else
+            context->PSSetSamplers(0, 1, &sampler0);
         context->PSSetConstantBuffers(0, 1, &cb0);
         context->OMSetBlendState(blend, blend_factor, sample_mask);
         context->OMSetDepthStencilState(depth, stencil_ref);
@@ -8005,7 +8065,10 @@ void tone_map_bind_and_draw(ID3D11DeviceContext *context, const HdrSdrToneMapRes
         g_original_ps_set_shader_resources(context, 0, 1, &resources.source_view);
     else
         context->PSSetShaderResources(0, 1, &resources.source_view);
-    context->PSSetSamplers(0, 1, &resources.sampler);
+    if (g_original_ps_set_samplers != nullptr)
+        g_original_ps_set_samplers(context, 0, 1, &resources.sampler);
+    else
+        context->PSSetSamplers(0, 1, &resources.sampler);
     context->UpdateSubresource(resources.constants, 0, nullptr, &constants, 0, 0);
     context->PSSetConstantBuffers(0, 1, &resources.constants);
     context->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
@@ -9517,9 +9580,24 @@ bool need_create_vertex_shader_hook()
 #endif
 }
 
+bool need_create_sampler_hook()
+{
+    return sampler_mip_bias::need_create_sampler_hook();
+}
+
+bool need_ps_set_samplers_hook()
+{
+    return sampler_mip_bias::need_ps_set_samplers_hook();
+}
+
+bool need_device_extra_hooks()
+{
+    return need_create_texture_hook() || need_create_sampler_hook();
+}
+
 void ensure_context_device_texture_hook(ID3D11DeviceContext *context)
 {
-    if (!need_create_texture_hook() || context == nullptr)
+    if (!need_device_extra_hooks() || context == nullptr)
         return;
 
     // 2026-12-04（CPU 热路径去锁）：同一 context 已装过设备纹理钩子时直接返回，
@@ -11981,7 +12059,10 @@ bool replay_fsr2_color_processing(
         g_original_ps_set_constant_buffers(context, 0, 1, &replay_state.constant_buffer);
     else
         context->PSSetConstantBuffers(0, 1, &replay_state.constant_buffer);
-    context->PSSetSamplers(0, static_cast<UINT>(replay_state.samplers.size()), replay_state.samplers.data());
+    if (g_original_ps_set_samplers != nullptr)
+        g_original_ps_set_samplers(context, 0, static_cast<UINT>(replay_state.samplers.size()), replay_state.samplers.data());
+    else
+        context->PSSetSamplers(0, static_cast<UINT>(replay_state.samplers.size()), replay_state.samplers.data());
     if (g_original_ps_set_shader_resources != nullptr)
     {
         g_original_ps_set_shader_resources(
@@ -12029,7 +12110,10 @@ bool replay_fsr2_color_processing(
         g_original_ps_set_constant_buffers(context, 0, 1, &restore_constant_buffer);
     else
         context->PSSetConstantBuffers(0, 1, &restore_constant_buffer);
-    context->PSSetSamplers(0, static_cast<UINT>(restore_samplers.size()), restore_samplers.data());
+    if (g_original_ps_set_samplers != nullptr)
+        g_original_ps_set_samplers(context, 0, static_cast<UINT>(restore_samplers.size()), restore_samplers.data());
+    else
+        context->PSSetSamplers(0, static_cast<UINT>(restore_samplers.size()), restore_samplers.data());
     if (g_original_ps_set_shader_resources != nullptr)
     {
         g_original_ps_set_shader_resources(
@@ -14776,6 +14860,8 @@ bool try_fsr2_translation_draw(
                     //   ⇒ 发布构建必须保留。口径：只在**派发成功**时更新（"上次派发用的那张"
                     //   才有归属含义）。
                     st->acc_in_color = reinterpret_cast<std::uint64_t>(color_tex);
+                    sampler_mip_bias::on_resolution(
+                        sdk_in.render_w, sdk_in.render_h, sdk_in.display_w, sdk_in.display_h);
                     // ---- 零拷贝可观测性（2026-11-28）：首次**真的**走零拷贝时留一行 ----
                     // 为什么放在采样块之外：采样行是限频的（`count <= 8 || count % 1024`），首次
                     //   命中完全可能落在没有采样的帧上。这行每进程只打一次，不构成热路径噪声。
@@ -16534,6 +16620,14 @@ void STDMETHODCALLTYPE hooked_clear_dsv(ID3D11DeviceContext *context, ID3D11Dept
     g_original_clear_dsv(context, dsv, flags, depth, stencil);
 }
 
+void STDMETHODCALLTYPE hooked_ps_set_samplers(
+    ID3D11DeviceContext *context, UINT start_slot, UINT count, ID3D11SamplerState *const *samplers)
+{
+    sampler_mip_bias::on_ps_set_samplers(
+        context, start_slot, count, samplers,
+        g_original_ps_set_samplers);
+}
+
 void install_context_hooks(ID3D11DeviceContext *context)
 {
     if (context == nullptr)
@@ -16556,6 +16650,8 @@ void install_context_hooks(ID3D11DeviceContext *context)
         g_original_ps_set_shader_resources = reinterpret_cast<ps_set_shader_resources_fn>(vtable[k_idx_ps_set_shader_resources]);
     if (g_original_ps_set_shader == nullptr)
         g_original_ps_set_shader = reinterpret_cast<ps_set_shader_fn>(vtable[k_idx_ps_set_shader]);
+    if (g_original_ps_set_samplers == nullptr)
+        g_original_ps_set_samplers = reinterpret_cast<ps_set_samplers_fn>(vtable[k_idx_ps_set_samplers]);
     if (g_original_ps_set_constant_buffers == nullptr)
         g_original_ps_set_constant_buffers = reinterpret_cast<ps_set_constant_buffers_fn>(vtable[k_idx_ps_set_constant_buffers]);
     if (g_original_cs_set_shader_resources == nullptr)
@@ -16680,6 +16776,10 @@ void install_context_hooks(ID3D11DeviceContext *context)
         { k_idx_clear_dsv, reinterpret_cast<void *>(&hooked_clear_dsv) },
     });
 #endif
+    if (need_ps_set_samplers_hook())
+    {
+        patches.emplace_back(k_idx_ps_set_samplers, reinterpret_cast<void *>(&hooked_ps_set_samplers));
+    }
     clone_and_patch_vtable(context, context_vtable_size(context), patches, "context");
     // 2026-12-18（NPC 名牌分流）：登记分流/合成回调与原始未挂钩函数指针（零递归重入）。
     nameplate_overlay::configure(
@@ -17522,6 +17622,13 @@ HRESULT STDMETHODCALLTYPE hooked_create_compute_shader(ID3D11Device *device, con
     return hr;
 }
 
+HRESULT STDMETHODCALLTYPE hooked_create_sampler_state(
+    ID3D11Device *device, const D3D11_SAMPLER_DESC *desc, ID3D11SamplerState **sampler_state)
+{
+    return sampler_mip_bias::on_create_sampler_state(
+        device, desc, sampler_state, g_original_create_sampler_state);
+}
+
 void install_device_hooks(ID3D11Device *device)
 {
     if (device == nullptr)
@@ -17543,6 +17650,8 @@ void install_device_hooks(ID3D11Device *device)
         g_original_create_pixel_shader = reinterpret_cast<create_pixel_shader_fn>(vtable[k_idx_device_create_pixel_shader]);
     if (g_original_create_compute_shader == nullptr)
         g_original_create_compute_shader = reinterpret_cast<create_compute_shader_fn>(vtable[k_idx_device_create_compute_shader]);
+    if (g_original_create_sampler_state == nullptr)
+        g_original_create_sampler_state = reinterpret_cast<create_sampler_state_fn>(vtable[k_idx_device_create_sampler_state]);
 
     std::vector<std::pair<std::size_t, void *>> patches {
         { k_idx_device_create_pixel_shader, reinterpret_cast<void *>(&hooked_create_pixel_shader) },
@@ -17559,16 +17668,22 @@ void install_device_hooks(ID3D11Device *device)
     {
         patches.emplace_back(k_idx_device_create_vertex_shader, reinterpret_cast<void *>(&hooked_create_vertex_shader));
     }
+    if (need_create_sampler_hook())
+    {
+        patches.emplace_back(k_idx_device_create_sampler_state, reinterpret_cast<void *>(&hooked_create_sampler_state));
+    }
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
     patches.emplace_back(k_idx_device_create_compute_shader, reinterpret_cast<void *>(&hooked_create_compute_shader));
 #endif
     clone_and_patch_vtable(device, k_device_vtable_size, patches, "device");
 
-    if (need_create_texture_hook())
+    if (need_device_extra_hooks())
     {
-        const std::vector<std::pair<std::size_t, void *>> texture_patches {
-            { k_idx_device_create_texture_2d, reinterpret_cast<void *>(&hooked_create_texture_2d) },
-        };
+        std::vector<std::pair<std::size_t, void *>> extended_patches;
+        if (need_create_texture_hook())
+            extended_patches.emplace_back(k_idx_device_create_texture_2d, reinterpret_cast<void *>(&hooked_create_texture_2d));
+        if (need_create_sampler_hook())
+            extended_patches.emplace_back(k_idx_device_create_sampler_state, reinterpret_cast<void *>(&hooked_create_sampler_state));
         auto patch_extended_interface = [&](REFIID interface_id, const char *interface_name)
         {
             IUnknown *extended = nullptr;
@@ -17579,7 +17694,7 @@ void install_device_hooks(ID3D11Device *device)
             // 的**扩展 QI 路径**，与上面主 device 路径是两条独立安装路径（同一实例的 vtable
             // 若已被主路径克隆过，本函数会因 g_cloned_vtables 命中而直接返回，但两者归因必须分开：
             // 克隆下限收窄 / 补丁越界这些 WARN 只打 what=，名字一样就分不出是哪条路径触发的）。
-            clone_and_patch_vtable(extended, k_device_vtable_size, texture_patches, "device_extended");
+            clone_and_patch_vtable(extended, k_device_vtable_size, extended_patches, "device_extended");
             LOG_DEBUG(blog::cat::hook, std::string("texture_device_interface_hook interface=") + interface_name +
                 " instance=" + hex64(interface_key));
             extended->Release();
@@ -19448,6 +19563,7 @@ void initialize()
     g_active = true;
     LOG_INFO(blog::cat::core, "Dx11FsrBridge active pid=" + std::to_string(GetCurrentProcessId()));
     blog::log_effective_config();
+    sampler_mip_bias::configure(g_config.sampler_mip_bias_cfg, &sampler_mip_bias_log_sink);
     if (g_config.volumetric_cloud_unlock)
     {
         volumetric_cloud_unlock::install(
@@ -19797,6 +19913,7 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
             ngx::detach_on_process_exit();
 #endif
+            sampler_mip_bias::detach_on_process_exit();
         }
         else
         {
