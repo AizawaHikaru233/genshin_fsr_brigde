@@ -14860,6 +14860,9 @@ bool try_fsr2_translation_draw(
                 }
                 if (ffx12::dispatch(sdk_in, context, call_params.instance))
                 {
+                    // 2026-12-20（Phase 1 1-Copy 延迟等待）：3D 超分已派发，在最终合成/UI 写入后缓冲前
+                    // 确认上一帧 D3D12 拷贝已结束（Ffx12D3D12SwapChain=0 时仅一次空指针原子读，零开销）。
+                    d3d12_proxy::notify_midframe_before_backbuffer_write();
                     // ---- 【功能 · B124】① 记下本路**自己的** color 采样来源 ----
                     // ⚠️ 这一行**不是诊断**：它是 B124 归属修法的"输入归属证据"
                     //   （路径 2 的候选选择与多义拒绝的豁免判据 `claim_input_owned` 都读它）

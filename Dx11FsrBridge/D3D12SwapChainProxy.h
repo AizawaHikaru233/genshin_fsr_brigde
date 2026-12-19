@@ -56,4 +56,9 @@ namespace d3d12_proxy
         IDXGIOutput *restrict_to_output,
         const CreateCallbacks &callbacks,
         CreateResult &out);
+
+    // 2026-12-20（1-Copy 延迟等待）：每帧 3D 超分派发后、最终合成/UI 写入后缓冲前调用，
+    // 若上一帧的 D3D12 CopyResource 尚未完成则在此插入 D3D11 Wait(v2)（通常早已完成，零停顿）。
+    // 未启用代理时仅一次空指针原子读，零开销。
+    void notify_midframe_before_backbuffer_write();
 }

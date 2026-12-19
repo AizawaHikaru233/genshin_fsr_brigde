@@ -68,17 +68,10 @@ namespace d3d12_proxy
             UINT64 fence_value = 0;
         };
 
-        struct SharedFrameSlot
-        {
-            ComPtr<ID3D11Texture2D> d11;
-            ComPtr<ID3D12Resource> d12;
-            std::atomic<UINT64> last_v2 { 0 };
-        };
-
         struct PresentJob
         {
-            UINT ring_index = 0;
             UINT64 v1 = 0;
+            UINT64 v2 = 0;
             UINT sync_interval = 0;
             UINT flags = 0;
             bool use_present1 = false;
@@ -93,11 +86,33 @@ namespace d3d12_proxy
 #endif
         };
 
+        class SwapChainProxy;
+        std::atomic<SwapChainProxy *> g_active_proxy { nullptr };
+
         class SwapChainProxy final : public IDXGISwapChain4
         {
         public:
             SwapChainProxy() = default;
             ~SwapChainProxy() { destroy_locked(); }
+
+            // 2026-12-20（1-Copy 延迟等待）：在帧中 3D 超分派发后、最终合成/UI 写入后缓冲前调用。
+            // 若上一帧 D3D12 拷贝尚未完成则在此插入 D3D11 Wait(v2)（通常早已完成，零停顿）。
+            void on_midframe_before_backbuffer_write()
+            {
+                m_midframe_seen_this_frame = true;
+                const UINT64 need_v2 = m_pending_bb_wait_v2;
+                if (need_v2 == 0)
+                    return;
+                m_pending_bb_wait_v2 = 0;
+                if (m_fence12_d12 && m_fence11_d12 && m_d11_ctx4 &&
+                    m_fence12_d12->GetCompletedValue() < need_v2)
+                {
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                    ++m_prof_wait_v2_hits;
+#endif
+                    (void)m_d11_ctx4->Wait(m_fence11_d12.Get(), need_v2);
+                }
+            }
 
             HRESULT init(
                 IDXGIFactory2 *factory,
@@ -299,7 +314,7 @@ namespace d3d12_proxy
                              " real_format=" +
                              std::to_string(static_cast<unsigned>(d12_desc.Format)) +
                              " buffers=" + std::to_string(d12_desc.BufferCount) +
-                             " ring=" + std::to_string(m_ring.size()) +
+                             " mode=1copy" +
                              " tearing=" + std::to_string(allow_tearing ? 1 : 0) +
                              " fs=" + std::to_string(m_fullscreen.load(std::memory_order_acquire) ? 1 : 0) +
                              " req_se=" + std::to_string(static_cast<unsigned>(req_desc->SwapEffect)) +
@@ -315,6 +330,7 @@ namespace d3d12_proxy
                 // 2026-12-20：呈现线程绝大部分时间在睡眠等 GPU/CV，仅执行 ~45 us CPU 提交；
                 // 提高优先级避免游戏 CPU 繁忙时被调度延迟 0.2-0.5 ms 导致帧时间小锯齿。
                 (void)SetThreadPriority(m_worker_thread, THREAD_PRIORITY_HIGHEST);
+                g_active_proxy.store(this, std::memory_order_release);
                 return S_OK;
             }
 
@@ -745,10 +761,7 @@ namespace d3d12_proxy
                 if (m_worker_stop.load(std::memory_order_acquire))
                     return;
                 if (!m_real_sc || !m_present_queue || !m_fence12_d11 || !m_fence12_d12 ||
-                    job.ring_index >= m_ring.size())
-                    return;
-                SharedFrameSlot &frame = m_ring[job.ring_index];
-                if (!frame.d12)
+                    !m_bb_d12)
                     return;
 
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
@@ -814,6 +827,7 @@ namespace d3d12_proxy
 #endif
 
                 // 1) D3D11 帧已就绪（CPU 侧）；若极少数情况未能 CPU 确认则回落到队列 Wait(v1)。
+                bool signaled_v2 = false;
                 const bool queue_ready = v1_ready_on_cpu ||
                     SUCCEEDED(m_present_queue->Wait(m_fence12_d11.Get(), job.v1));
                 if (queue_ready)
@@ -858,7 +872,7 @@ namespace d3d12_proxy
 
                             D3D12_RESOURCE_BARRIER barriers[2] {};
                             barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                            barriers[0].Transition.pResource = frame.d12.Get();
+                            barriers[0].Transition.pResource = m_bb_d12.Get();
                             barriers[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
                             barriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
                             barriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -874,7 +888,7 @@ namespace d3d12_proxy
                             if (prof_d12_ts)
                                 cmd->EndQuery(m_d12_ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
 #endif
-                            cmd->CopyResource(dst, frame.d12.Get());
+                            cmd->CopyResource(dst, m_bb_d12.Get());
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                             if (prof_d12_ts)
                             {
@@ -894,16 +908,15 @@ namespace d3d12_proxy
                             {
                                 ID3D12CommandList *lists[] = {cmd};
                                 m_present_queue->ExecuteCommandLists(1, lists);
-                                const UINT64 v2 = ++m_d12_fence_val;
-                                if (SUCCEEDED(m_present_queue->Signal(m_fence12_d12.Get(), v2)))
+                                if (SUCCEEDED(m_present_queue->Signal(m_fence12_d12.Get(), job.v2)))
                                 {
-                                    slot.fence_value = v2;
-                                    frame.last_v2.store(v2, std::memory_order_release);
+                                    slot.fence_value = job.v2;
+                                    signaled_v2 = true;
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                                     if (prof_d12_ts)
                                     {
                                         m_d12_ts_inflight = true;
-                                        m_prof_last_d12_ts_v2 = v2;
+                                        m_prof_last_d12_ts_v2 = job.v2;
                                     }
 #endif
                                 }
@@ -911,6 +924,8 @@ namespace d3d12_proxy
                         }
                     }
                 }
+                if (!signaled_v2 && m_fence12_d12)
+                    (void)m_fence12_d12->Signal(job.v2);
 
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                 if (job.prof_sample && prof_t_start != 0)
@@ -1063,14 +1078,10 @@ namespace d3d12_proxy
             void release_backbuffers_locked()
             {
                 m_real_bbs.clear();
+                m_bb_d12.Reset();
                 m_bb_d11.Reset();
-                for (SharedFrameSlot &slot : m_ring)
-                {
-                    slot.d12.Reset();
-                    slot.d11.Reset();
-                    slot.last_v2.store(0, std::memory_order_release);
-                }
-                m_ring_cursor = 0;
+                m_pending_bb_wait_v2 = 0;
+                m_midframe_seen_this_frame = false;
             }
 
             bool create_shared_backbuffer_locked(DXGI_FORMAT game_fmt, UINT width, UINT height)
@@ -1095,8 +1106,8 @@ namespace d3d12_proxy
                     m_real_bbs.push_back(bb);
                 }
 
-                // 2026-12-20：m_bb_d11 保留为非共享原生 D3D11 RT，避免游戏最终合成/UI 阶段
-                // 因跨 API 共享纹理丢失原生 DCC 压缩或引入 D3D12 同步等待。
+                // 2026-12-20（1-Copy 直共享后缓冲）：游戏直接向 SHARED_NTHANDLE 纹理绘制，
+                // 省去 D3D11 侧 4K CopyResource（66 MB/帧），由 D3D12 直接拷贝至真实后缓冲。
                 D3D11_TEXTURE2D_DESC td {};
                 td.Width = width;
                 td.Height = height;
@@ -1106,50 +1117,33 @@ namespace d3d12_proxy
                 td.SampleDesc.Count = 1;
                 td.Usage = D3D11_USAGE_DEFAULT;
                 td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-                td.MiscFlags = 0;
+                td.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
                 if (FAILED(m_d11_dev->CreateTexture2D(&td, nullptr, &m_bb_d11)) || !m_bb_d11)
                 {
                     release_backbuffers_locked();
                     return false;
                 }
-
-                // 2026-12-20：4 槽共享 NT 传输环承接每帧 CopyResource；异步呈现线程最多有 2 帧在途，
-                // 槽位复用时仅等待 4 帧前同槽位 D3D12 信号完成（几乎总是已完成）。
-                // 2026-12-20：共享环纹理仅作 D3D11 CopyResource 目标与 D3D12 COPY_SOURCE/SRV，
-                // 不作 RTV 绑定；去掉 D3D11_BIND_RENDER_TARGET 以免驱动维护多余 RT 元数据（CMASK/DCC）。
-                D3D11_TEXTURE2D_DESC shared_td = td;
-                shared_td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-                shared_td.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
-                for (SharedFrameSlot &slot : m_ring)
+                ComPtr<IDXGIResource1> dxgi_res;
+                if (FAILED(m_bb_d11.As(&dxgi_res)) || !dxgi_res)
                 {
-                    if (FAILED(m_d11_dev->CreateTexture2D(&shared_td, nullptr, &slot.d11)) || !slot.d11)
-                    {
-                        release_backbuffers_locked();
-                        return false;
-                    }
-                    ComPtr<IDXGIResource1> dxgi_res;
-                    if (FAILED(slot.d11.As(&dxgi_res)) || !dxgi_res)
-                    {
-                        release_backbuffers_locked();
-                        return false;
-                    }
-                    HANDLE bb_handle = nullptr;
-                    if (FAILED(dxgi_res->CreateSharedHandle(
-                            nullptr, GENERIC_ALL, nullptr, &bb_handle)) ||
-                        bb_handle == nullptr)
-                    {
-                        release_backbuffers_locked();
-                        return false;
-                    }
-                    const HRESULT open_hr = m_d12_dev->OpenSharedHandle(
-                        bb_handle, IID_PPV_ARGS(&slot.d12));
-                    CloseHandle(bb_handle);
-                    if (FAILED(open_hr) || !slot.d12)
-                    {
-                        release_backbuffers_locked();
-                        return false;
-                    }
-                    slot.last_v2.store(0, std::memory_order_release);
+                    release_backbuffers_locked();
+                    return false;
+                }
+                HANDLE bb_handle = nullptr;
+                if (FAILED(dxgi_res->CreateSharedHandle(
+                        nullptr, GENERIC_ALL, nullptr, &bb_handle)) ||
+                    bb_handle == nullptr)
+                {
+                    release_backbuffers_locked();
+                    return false;
+                }
+                const HRESULT open_hr = m_d12_dev->OpenSharedHandle(
+                    bb_handle, IID_PPV_ARGS(&m_bb_d12));
+                CloseHandle(bb_handle);
+                if (FAILED(open_hr) || !m_bb_d12)
+                {
+                    release_backbuffers_locked();
+                    return false;
                 }
                 return true;
             }
@@ -1169,16 +1163,31 @@ namespace d3d12_proxy
                         : m_real_sc->Present(0, DXGI_PRESENT_TEST);
                 }
                 if (!m_real_sc || !m_present_queue || !m_fence12_d11 || !m_fence11_d11 ||
-                    !m_fence12_d12 || !m_fence11_d12 || !m_d11_ctx || !m_d11_ctx4 ||
-                    !m_bb_d11 || m_real_bbs.empty())
+                    !m_fence12_d12 || !m_fence11_d12 || !m_d11_ctx4 ||
+                    !m_bb_d11 || !m_bb_d12 || m_real_bbs.empty())
                     return E_FAIL;
 
                 const HRESULT prev_hr = m_last_present_hr.exchange(S_OK, std::memory_order_acq_rel);
                 if (FAILED(prev_hr))
                     return prev_hr;
 
-                // 2026-12-20：缩小 m_queue_mutex 临界区——仅在等待空位与最终入队瞬间持有，
-                // D3D11 CopyResource + Signal(v1) 期间释放队列锁并锁外 notify，降低与呈现线程的锁竞争。
+                // 2026-12-20（1-Copy）：若上一帧的延迟等待未在帧中被消费（非 3D 帧），
+                // 先将其清空并确保上一帧已由后续 D3D11 帧对齐（此处保守同步避免悬空）。
+                if (m_pending_bb_wait_v2 != 0)
+                {
+                    const UINT64 stale_v2 = m_pending_bb_wait_v2;
+                    m_pending_bb_wait_v2 = 0;
+                    if (m_fence12_d12 && m_d11_ctx4 && m_fence12_d12->GetCompletedValue() < stale_v2)
+                    {
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                        ++m_prof_wait_v2_hits;
+#endif
+                        if (FAILED(m_d11_ctx4->Wait(m_fence11_d12.Get(), stale_v2)))
+                            return E_FAIL;
+                    }
+                }
+
+                // 2026-12-20：缩小 m_queue_mutex 临界区——仅在等待空位与最终入队瞬间持有。
                 std::size_t inflight_now = 0;
                 {
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
@@ -1200,20 +1209,13 @@ namespace d3d12_proxy
                             return E_FAIL;
                     }
 
-                    const UINT ring_idx = m_ring_cursor++ % static_cast<UINT>(m_ring.size());
-                    SharedFrameSlot &frame = m_ring[ring_idx];
-                    if (!frame.d11 || !frame.d12)
-                        return E_FAIL;
-
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                     // 2026-12-20（Diag 1/256 采样剖析）：非采样帧不做任何计时或查询，保持零扰动。
                     const UINT64 prof_n = ++m_prof_present_count;
                     const bool prof_sample = ((prof_n & 255u) == 0);
                     long long prof_wait_q_us = -1;
                     UINT64 prof_qpc_start = 0;
-                    UINT64 prof_qpc_copy11_end = 0;
                     UINT64 prof_qpc_sig11_end = 0;
-                    long long prof_copy11_gpu_us = -1;
                     auto qpc_now = []() -> UINT64
                     {
                         LARGE_INTEGER c {};
@@ -1228,55 +1230,13 @@ namespace d3d12_proxy
                             prof_wait_q_us = static_cast<long long>(
                                 ((prof_qpc_queue_done - prof_qpc_q_enter) * 1000000ULL) / m_prof_qpc_freq);
                         }
-                        if (m_d11_ts_inflight && m_d11_ts_disjoint && m_d11_ts_begin && m_d11_ts_end)
-                        {
-                            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj {};
-                            UINT64 tb = 0;
-                            UINT64 te = 0;
-                            if (m_d11_ctx->GetData(m_d11_ts_disjoint.Get(), &dj, sizeof(dj), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
-                                m_d11_ctx->GetData(m_d11_ts_begin.Get(), &tb, sizeof(tb), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
-                                m_d11_ctx->GetData(m_d11_ts_end.Get(), &te, sizeof(te), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
-                                !dj.Disjoint && dj.Frequency != 0 && te >= tb)
-                            {
-                                prof_copy11_gpu_us = static_cast<long long>(((te - tb) * 1000000ULL) / dj.Frequency);
-                            }
-                            m_d11_ts_inflight = false;
-                        }
                         prof_qpc_start = qpc_now();
                     }
 #endif
 
-                    // 2026-12-20：槽位复用仅等待 4 帧前同槽位 D3D12 信号完成（由 m_fence12_d12 独立追踪）。
-                    const UINT64 last_v2 = frame.last_v2.load(std::memory_order_acquire);
-                    if (last_v2 != 0 && m_fence12_d12->GetCompletedValue() < last_v2)
-                    {
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-                        ++m_prof_wait_v2_hits;
-#endif
-                        if (FAILED(m_d11_ctx4->Wait(m_fence11_d12.Get(), last_v2)))
-                            return E_FAIL;
-                    }
-
-                    // 1) D3D11 主线程只负责把原生后缓冲拷入共享环槽并 Signal(v1)，剩余 D3D12 工作全部入队。
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-                    if (prof_sample && m_d11_ts_disjoint && m_d11_ts_begin && m_d11_ts_end)
-                    {
-                        m_d11_ctx->Begin(m_d11_ts_disjoint.Get());
-                        m_d11_ctx->End(m_d11_ts_begin.Get());
-                    }
-#endif
-                    m_d11_ctx->CopyResource(frame.d11.Get(), m_bb_d11.Get());
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-                    if (prof_sample && m_d11_ts_disjoint && m_d11_ts_begin && m_d11_ts_end)
-                    {
-                        m_d11_ctx->End(m_d11_ts_end.Get());
-                        m_d11_ctx->End(m_d11_ts_disjoint.Get());
-                        m_d11_ts_inflight = true;
-                    }
-                    if (prof_sample)
-                        prof_qpc_copy11_end = qpc_now();
-#endif
+                    // 1) 1-Copy 模式：D3D11 主线程不再做 4K CopyResource，只 Signal(v1) 并预分配单调 v2。
                     const UINT64 v1 = ++m_d11_fence_val;
+                    const UINT64 v2 = ++m_d12_fence_val;
                     if (FAILED(m_d11_ctx4->Signal(m_fence11_d11.Get(), v1)))
                         return E_FAIL;
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
@@ -1285,8 +1245,8 @@ namespace d3d12_proxy
 #endif
 
                     PresentJob job {};
-                    job.ring_index = ring_idx;
                     job.v1 = v1;
+                    job.v2 = v2;
                     job.sync_interval = sync_interval;
                     job.flags = flags;
                     job.use_present1 = use_present1;
@@ -1321,6 +1281,27 @@ namespace d3d12_proxy
                     }
                     m_worker_cv.notify_one();
 
+                    // 2026-12-20（1-Copy 延迟等待）：若本帧走过 3D 超分路径，将 Wait(v2) 推迟到
+                    // 下一帧 Ffx12Backend::dispatch 后（此时 40 us 拷贝早已完成，零 GPU 停顿）；
+                    // 菜单/加载等非 3D 帧无帧中回调，保守在 Present 末尾等待 v2。
+                    if (m_midframe_seen_this_frame)
+                    {
+                        m_midframe_seen_this_frame = false;
+                        m_pending_bb_wait_v2 = v2;
+                    }
+                    else
+                    {
+                        m_pending_bb_wait_v2 = 0;
+                        if (m_fence12_d12->GetCompletedValue() < v2)
+                        {
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                            ++m_prof_wait_v2_hits;
+#endif
+                            if (FAILED(m_d11_ctx4->Wait(m_fence11_d12.Get(), v2)))
+                                return E_FAIL;
+                        }
+                    }
+
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                     if (prof_sample)
                     {
@@ -1344,10 +1325,8 @@ namespace d3d12_proxy
                                      " avg_dt_us=" + std::to_string(avg_dt_us) +
                                      " wait_q_us=" + std::to_string(prof_wait_q_us) +
                                      " wait_v1_us=" + std::to_string(m_prof_last_wait_v1_us.load(std::memory_order_relaxed)) +
-                                     " copy11_cpu_us=" + std::to_string(us_between(m_prof_qpc_freq, prof_qpc_start, prof_qpc_copy11_end)) +
-                                     " sig11_cpu_us=" + std::to_string(us_between(m_prof_qpc_freq, prof_qpc_copy11_end, prof_qpc_sig11_end)) +
+                                     " sig11_cpu_us=" + std::to_string(us_between(m_prof_qpc_freq, prof_qpc_start, prof_qpc_sig11_end)) +
                                      " enqueue_cpu_us=" + std::to_string(us_between(m_prof_qpc_freq, prof_qpc_sig11_end, prof_qpc_enqueue_end)) +
-                                     " copy11_gpu_us=" + std::to_string(prof_copy11_gpu_us) +
                                      " exec12_cpu_us=" + std::to_string(m_prof_last_exec12_us.load(std::memory_order_relaxed)) +
                                      " present_cpu_us=" + std::to_string(m_prof_last_present_us.load(std::memory_order_relaxed)) +
                                      " copy12_gpu_us=" + std::to_string(m_prof_last_copy12_gpu_us.load(std::memory_order_relaxed)) +
@@ -1365,6 +1344,8 @@ namespace d3d12_proxy
 
             void destroy_locked()
             {
+                SwapChainProxy *expected = this;
+                g_active_proxy.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
                 stop_present_thread_locked();
                 (void)wait_idle_locked();
                 release_backbuffers_locked();
@@ -1433,8 +1414,9 @@ namespace d3d12_proxy
             ComPtr<IDXGISwapChain4> m_real_sc;
             std::vector<ComPtr<ID3D12Resource>> m_real_bbs;
             ComPtr<ID3D11Texture2D> m_bb_d11;
-            std::array<SharedFrameSlot, 4> m_ring {};
-            std::uint32_t m_ring_cursor = 0;
+            ComPtr<ID3D12Resource> m_bb_d12;
+            UINT64 m_pending_bb_wait_v2 = 0;
+            bool m_midframe_seen_this_frame = false;
             std::uint32_t m_present_log_count = 0;
             int m_last_logged_color_space = -1;
             ComPtr<ID3D12Fence> m_fence12_d11;
@@ -1484,6 +1466,13 @@ namespace d3d12_proxy
             std::atomic<long long> m_prof_last_wait_v1_us { -1 };
 #endif
         };
+    }
+
+    void notify_midframe_before_backbuffer_write()
+    {
+        SwapChainProxy *proxy = g_active_proxy.load(std::memory_order_acquire);
+        if (proxy != nullptr)
+            proxy->on_midframe_before_backbuffer_write();
     }
 
     HRESULT create_swap_chain_for_hwnd(
