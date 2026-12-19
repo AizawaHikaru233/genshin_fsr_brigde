@@ -84,6 +84,11 @@ void set_cross_key_reuse(bool on);
 void set_zero_copy(bool on);
 bool zero_copy_requested();   // 返回判据读到的**同一个值**（口径单一，同 cross_key_reuse）
 
+// 2026-12-19：NgxPqChain（默认 true / ini 里 1）—— 真实 HDR10 交换链下启用 GPU ST.2084 PQ↔FP16
+// scRGB（80 nit = 1.0）线性链，并为 DLSS 开启 IsHDR | AutoExposure；SDR 会话自动旁路。
+void set_pq_chain(bool on);
+bool pq_chain_requested();
+
 // 2026-11-10（B154）：NGX 实现来源（NgxProvider 键），默认 auto。
 //   auto     = 先真 NGX（注册表 FullPath → _nvngx.dll），失败再找外部实现（默认）；
 //   nvidia   = 只走真 NGX（与 v1 逐条相同：失败即确定性失败，不重试、不换来源）；

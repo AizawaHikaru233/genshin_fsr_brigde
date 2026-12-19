@@ -4989,6 +4989,11 @@ void load_config()
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxZeroCopy", 1, config_path.c_str());
     ngx::set_zero_copy(ngx_zc != 0);
 
+    // 2026-12-19：NGX 后端的 HDR10 门控 GPU PQ↔FP16 线性链（默认 1，与 Ffx12PqChain 同口径；SDR 自动旁路）。
+    const int ngx_pq_chain =
+        GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxPqChain", 1, config_path.c_str());
+    ngx::set_pq_chain(ngx_pq_chain != 0);
+
     // ---- 键 13：NgxRefuseUnsupported（2026-11-29 增；默认 0）----
     // 1 = NGX 初始化**之前**按 GetFeatureRequirements 的答案拒绝「架构不支持 / OS 版本过低」的能力：
     //     这一局不创建超分实例，按既有 fail-open 交回原生上采样（判定在 NgxFeatureGate.h）；
@@ -8844,6 +8849,8 @@ HRESULT STDMETHODCALLTYPE hooked_resize_buffers(
                 if (is_sdr_8bit_swapchain_format(resized.BufferDesc.Format))
                     ffx12::set_swapchain_hdr(false);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
+                if (is_sdr_8bit_swapchain_format(resized.BufferDesc.Format))
+                    ngx::set_swapchain_hdr(false);
                 ngx::set_swapchain_format(resized.BufferDesc.Format);
                 LOG_DEBUG(blog::cat::hdr, "ngx_swapchain_format_refresh source=ResizeBuffers format=" +
                     describe_dxgi_format(resized.BufferDesc.Format) +
@@ -17631,6 +17638,8 @@ void install_swapchain_hooks(IDXGISwapChain *swapchain)
                 " size=" + std::to_string(desc.BufferDesc.Width) + "x" + std::to_string(desc.BufferDesc.Height) +
                 " swapchain4=" + std::to_string(supports_hdr_metadata ? 1 : 0));
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
+            if (is_sdr_8bit_swapchain_format(desc.BufferDesc.Format))
+                ngx::set_swapchain_hdr(false);
             ngx::set_swapchain_format(desc.BufferDesc.Format);
 #endif
         }

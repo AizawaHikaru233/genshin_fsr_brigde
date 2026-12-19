@@ -34,6 +34,7 @@ CreateFlagsOutput map_create_flags(const CreateFlagsInput &in)
                               out.flags |= kFlagMvLowRes;   // 1<<1，恒设（与重构前那行逐字对应）
     if (in.mv_jittered)       out.flags |= kFlagMvJittered;
     if (in.depth_inverted)    out.flags |= kFlagDepthInverted;
+    if (in.auto_exposure)     out.flags |= kFlagAutoExposure;
     return out;
 }
 

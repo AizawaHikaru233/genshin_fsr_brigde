@@ -53,6 +53,7 @@ constexpr std::uint32_t kFlagIsHdr         = 1u << 0;   // NVSDK_NGX_DLSS_Featur
 constexpr std::uint32_t kFlagMvLowRes      = 1u << 1;   // NVSDK_NGX_DLSS_Feature_Flags_MVLowRes
 constexpr std::uint32_t kFlagMvJittered    = 1u << 2;   // NVSDK_NGX_DLSS_Feature_Flags_MVJittered
 constexpr std::uint32_t kFlagDepthInverted = 1u << 3;   // NVSDK_NGX_DLSS_Feature_Flags_DepthInverted
+constexpr std::uint32_t kFlagAutoExposure  = 1u << 6;   // NVSDK_NGX_DLSS_Feature_Flags_AutoExposure
 
 // 与重构前 `NgxBackend.cpp` 的 `build_create_flags()`（§3.8.2）**逐字等价**的决策部分
 // （不含日志、不含 M4-a 位图、不含 resolve_is_hdr 的全局探测）。
@@ -71,6 +72,8 @@ struct CreateFlagsInput
     bool is_hdr;
     bool depth_inverted;
     bool mv_jittered;
+    // 2026-12-19：PQ 线性链启用时置 AutoExposure（默认 false 保持原有 2^3 调用点与单测兼容）。
+    bool auto_exposure = false;
 };
 
 struct CreateFlagsOutput

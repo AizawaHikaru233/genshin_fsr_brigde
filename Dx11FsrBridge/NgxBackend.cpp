@@ -132,6 +132,8 @@ static_assert(ngx_param_map::kFlagMvJittered == NVSDK_NGX_DLSS_Feature_Flags_MVJ
               "NgxParamMap::kFlagMvJittered 与 NGX 头不一致");
 static_assert(ngx_param_map::kFlagDepthInverted == NVSDK_NGX_DLSS_Feature_Flags_DepthInverted,
               "NgxParamMap::kFlagDepthInverted 与 NGX 头不一致");
+static_assert(ngx_param_map::kFlagAutoExposure == NVSDK_NGX_DLSS_Feature_Flags_AutoExposure,
+              "NgxParamMap::kFlagAutoExposure 与 NGX 头不一致");
 
 // 2026-12-06：纯层的可重试 rc 常量必须与厂商枚举一致 —— 此前这个对应关系只写在注释里，
 //   SDK 改值时编译不报错、行为静默改变。断言放壳侧而不是纯层：纯层禁止 include nvsdk_ngx*.h。
@@ -315,6 +317,15 @@ struct NgxInstance
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> motion_uav;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> reactive_uav;
     // **没有 output_uav / depth_srv / motion_srv / reactive_srv**：v1 不用，不要加。
+
+    // ---- 2026-12-19：PQ ↔ FP16 线性 HDR 链（NgxPqChain=1 且真实 HDR10 + R10G10B10A2 时生效）----
+    bool pq_linear_active = false;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> color_src_srv;   // 游戏输入 R10G10B10A2_UNORM SRV
+    ID3D11Texture2D *color_src_last = nullptr;                        // 裸指针，仅作身份比对，不 Release
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> color_uav;      // inst.color (FP16) UAV
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> output_srv;      // inst.output (FP16) SRV
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> output_pq;                // display 尺寸 R10G10B10A2 编码输出
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> output_pq_uav;  // output_pq R10G10B10A2_UNORM UAV
 
     // ---- 输入侧 SRV（§3.6.4）----
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> depth_src_srv;   // 深度 CS 的 t0，格式三分支
@@ -579,6 +590,11 @@ std::atomic<bool>         g_cross_key_reuse { true };
 // ★ 为什么是 std::atomic<bool>：写方是 load_config()（初始化线程），读方是 dispatch() 的判据
 //   （渲染线程），与 g_cross_key_reuse 逐条同理（见该段的形态说明），不重复论证。
 std::atomic<bool>         g_zero_copy { false };
+
+// 2026-12-19：NgxPqChain（默认 true / ini 里 1）—— 真实 HDR10 交换链下启用 GPU ST.2084 PQ↔FP16
+// scRGB（80 nit = 1.0）线性链，消除 HDR 下 DLSS 运动拖影；SDR 会话自动旁路。
+// 跨线程写（load_config）→ 读（dispatch_step_pool），按 g_zero_copy 同口径使用 std::atomic<bool>。
+std::atomic<bool>         g_pq_chain { true };
 
 // ★ zc 归因失败后的**进程内粘滞关闭**（计划 D2）。刻意与 g_release_all 分成两个位：
 //   - g_release_all = "NGX 整体不可用"（0→1 不可逆，会让全部 fail-open 早退）；
@@ -2934,14 +2950,30 @@ static bool resolve_is_hdr(const char **src)
 // ★ 为什么不能直接调用 build_create_flags() 来比较：那个函数会打 ngx_hdr_decision（Error 级），
 //   在 dispatch 第 5 步这种每帧路径上调它等于每帧一条日志 ⇒ 日志洪水 + 每帧格式化开销。
 //   本函数是纯计算（resolve_is_hdr 以 src=nullptr 调用时零副作用），可以安全每帧调用。
-static unsigned flags_input_bits()
+static bool is_r10_color_format(DXGI_FORMAT fmt) noexcept
+{
+    return fmt == DXGI_FORMAT_R10G10B10A2_TYPELESS || fmt == DXGI_FORMAT_R10G10B10A2_UNORM;
+}
+
+// 2026-12-19：PQ 线性链激活判据 —— 必须同时满足开关打开、交换链为真实 HDR10（G2084）、
+// PQ 编解码 CS 均就绪、且输入/输出均为 R10G10B10A2，避免把 SDR 的 fmt 23 误按 PQ 解码。
+static bool want_pq_linear_chain(DXGI_FORMAT color_fmt, DXGI_FORMAT output_fmt) noexcept
+{
+    return g_pq_chain.load(std::memory_order_relaxed) &&
+           g_swapchain_hdr_state.load(std::memory_order_acquire) == 2u &&
+           ngxshaders::pq_available() &&
+           is_r10_color_format(color_fmt) &&
+           is_r10_color_format(output_fmt);
+}
+
+static unsigned flags_input_bits(bool pq_linear = false)
 {
     // ★ 不取探测状态快照：本函数只算位图、不打日志。两个 ini 缓存 accessor **仍各读一次**（次数与重构前
     //   一致），各进一个临时量后再传参 —— 与重构前的三句依次执行同形。
     // ★★ 2026-12-01（NgxHdr 两态化）：这是**每帧**路径（dispatch 第 5 步）。resolve_is_hdr 现在只读
     //   g_hdr_mode（普通 int，配置期写入、运行期只读）与 g_config_warn 的一个位 —— **零 atomic load**；
     //   src == nullptr ⇒ 不做来源取证。auto 四级探测链已整段删除，本路径不再有缓存/探测读。
-    const bool is_hdr = resolve_is_hdr(nullptr);
+    const bool is_hdr = pq_linear || resolve_is_hdr(nullptr);
     const bool depth_inv = ffx12::depth_inverted();
     const bool mv_jit = ffx12::motion_vectors_jittered();
     return ngx_decide::flags_input_bits(is_hdr, depth_inv, mv_jit);
@@ -2988,10 +3020,18 @@ struct CreateFlagsEval
 //     留在这里、用一个开关控制"要不要说"，是单点真相。
 //   ★ 默认值 true ⇒ 既有调用点（create_feature 的 Set 路径）**逐字不动**，
 //     它们的日志行为与改动前完全相同。
-static CreateFlagsEval build_create_flags(DXGI_FORMAT color_fmt, bool log_decision = true)
+static CreateFlagsEval build_create_flags(DXGI_FORMAT color_fmt, bool log_decision = true,
+                                          bool pq_linear = false)
 {
     CreateFlagsEval ev;
     ev.is_hdr = resolve_is_hdr(&ev.hdr_src);
+    // 2026-12-19：PQ 线性链激活时输入已是线性 FP16 scRGB（值域 > 1.0），
+    // 必须强制置 IsHDR 并开启 AutoExposure（本路径无 ExposureTexture）。
+    if (pq_linear)
+    {
+        ev.is_hdr  = true;
+        ev.hdr_src = "pq-linear";
+    }
     // ---- A 阶段（2026-11-10）：flags 的决策部分搬进纯函数 NgxParamMap.cpp ----
     // ★ 逐位等价：同一组输入（is_hdr / depth_inverted / mv_jittered），输出与
     //   重构前的四行 `|=` **完全相同**，包括那行**恒设**的 MVLowRes。
@@ -3000,6 +3040,7 @@ static CreateFlagsEval build_create_flags(DXGI_FORMAT color_fmt, bool log_decisi
     //   全局探测），另两位仍来自 ffx12::（ini 配置）—— 纯函数不读全局。
     ngx_param_map::CreateFlagsInput cf {};
     cf.is_hdr         = ev.is_hdr;
+    cf.auto_exposure  = pq_linear;
     cf.depth_inverted = ffx12::depth_inverted();
     cf.mv_jittered    = ffx12::motion_vectors_jittered();
     ev.flags = ngx_param_map::map_create_flags(cf).flags;
@@ -3558,7 +3599,7 @@ static CreateFeatureInputKey make_feature_input_key(const NgxInstance &inst,
     // ★ 取值来源与 create_feature 的 Set 路径**同源**：两边都走 build_create_flags，
     //   只是这一路静默。两处若哪天改成"一处走 flags_input_bits、一处走 build_create_flags"，
     //   就会重新引入 M2 那类"判据与决策不同源"的缺陷 —— 不要那样改。
-    return make_feature_input_key_from(inst, build_create_flags(color_fmt, false));
+    return make_feature_input_key_from(inst, build_create_flags(color_fmt, false, inst.pq_linear_active));
 }
 
 // ============================================================================
@@ -4030,7 +4071,7 @@ static bool create_feature(NgxInstance &inst, const ffx12::FrameInput &in,
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_PerfQualityValue, gr);
     // 5. Create.Flags（3.8.2）
     // ★ T-8：同一份求值结果既用于 Set()、也用于日志与快照（见 CreateFlagsEval 的注释）。
-    const CreateFlagsEval flag_eval = build_create_flags(inst.color_fmt);
+    const CreateFlagsEval flag_eval = build_create_flags(inst.color_fmt, true, inst.pq_linear_active);
     const unsigned int flags = flag_eval.flags;
     // flags 是 const unsigned int，表项 kParamCreateFlags 的 kind 是 u32。
     ngxguard::set_typed<ngxguard::kParamCreateFlags>(g_params, flags, &gr);
@@ -4214,9 +4255,11 @@ static bool create_feature(NgxInstance &inst, const ffx12::FrameInput &in,
     //     别的输入置 IsHDR 位而不同步 is_hdr，二者就会分叉。改动上述任一处时须一并复核本行。
     // ★ 字段名一个都不删：§7.1-8 的 grep 判据依赖 hdr_flag= / src_ngx_hdr= / ffx12_hdr=。
     log_ngx_core(blog::Level::Error,
-        L"ngx_core create_flags=0x%X bits=%hs autoexposure=0 "
-        L"src=ngx_no_exposure_texture hdr_flag=%d src_ngx_hdr=%d ffx12_hdr=%d src_kind=%hs",
+        L"ngx_core create_flags=0x%X bits=%hs autoexposure=%d "
+        L"src=%hs hdr_flag=%d src_ngx_hdr=%d ffx12_hdr=%d src_kind=%hs",
         flags, flags_to_string(flags).c_str(),
+        (flags & NVSDK_NGX_DLSS_Feature_Flags_AutoExposure) ? 1 : 0,
+        (flags & NVSDK_NGX_DLSS_Feature_Flags_AutoExposure) ? "pq_linear_autoexp" : "ngx_no_exposure_texture",
         (flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR) ? 1 : 0,
         flag_eval.is_hdr ? 1 : 0, ffx12::hdr_input() ? 1 : 0, flag_eval.hdr_src);
     return true;
@@ -4338,6 +4381,15 @@ static void release_pool_resources(NgxInstance &inst)
     //   新 motion_cb 保持全 0 ⇒ g_flip = 0 ⇒ 运动矢量全 0（比旧错位更彻底的失效）。
     inst.motion_cb_uploaded_flip = std::numeric_limits<float>::quiet_NaN();
 
+    // ---- 2026-12-19：PQ 线性链资源与状态（随池同生共死）----
+    inst.pq_linear_active = false;
+    inst.color_src_srv.Reset();
+    inst.color_src_last = nullptr;
+    inst.color_uav.Reset();
+    inst.output_srv.Reset();
+    inst.output_pq.Reset();
+    inst.output_pq_uav.Reset();
+
     // ---- NgxZeroCopy 的**观测状态**（计划 R-6）----
     // 为什么放在这里：本函数是"池资源全清"的唯一出口，zc 的判据结论与池纹理的描述是
     //   一一对应的（判据的一半就是"与池纹理逐字段等价"）⇒ 池没了，结论必须跟着作废，
@@ -4374,16 +4426,23 @@ static bool create_pool(ID3D11Device *dev, NgxInstance &inst,
     // 这里只调 release_pool_resources：**不碰 feature / feature_create_failed / key_valid**。
     const auto fail = [&inst]() { release_pool_resources(inst); return false; };
 
-    // 颜色/输出沿用游戏侧格式（§3.12.1 规则②：output 保持 TYPELESS）
+    // 颜色/输出沿用游戏侧格式（§3.12.1 规则②：output 保持 TYPELESS）；
+    // 2026-12-19：PQ 线性链激活时，color/output 改为线性 FP16（SRV|UAV），额外建 output_pq 转码回写。
     const DXGI_FORMAT color_fmt  = inst.color_fmt;    // = in.color 的 desc.Format
     const DXGI_FORMAT output_fmt = inst.output_fmt;   // = in.output_target 的 desc.Format
+    const bool use_pq = want_pq_linear_chain(color_fmt, output_fmt);
 
     const PoolDesc texs[5] = {
-        { color_fmt,                 D3D11_BIND_SHADER_RESOURCE,                               "color"    },
+        { use_pq ? DXGI_FORMAT_R16G16B16A16_FLOAT : color_fmt,
+          use_pq ? static_cast<UINT>(D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE)
+                 : static_cast<UINT>(D3D11_BIND_SHADER_RESOURCE),
+          "color"    },
         { DXGI_FORMAT_R32_FLOAT,     D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, "depth"    },
         { DXGI_FORMAT_R16G16_FLOAT,  D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, "motion"   },
         { DXGI_FORMAT_R8_UNORM,      D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, "reactive" },
-        { output_fmt,                D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, "output"   },
+        { use_pq ? DXGI_FORMAT_R16G16B16A16_FLOAT : output_fmt,
+          D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE,
+          "output"   },
     };
     // ★★ 必须用 std::addressof，**不能用 &inst.X** ——
     //   ComPtr 重载了 operator&（返回 ComPtrRef，其 operator T*() 的副作用是把 ptr_ 置空），
@@ -4458,6 +4517,60 @@ static bool create_pool(ID3D11Device *dev, NgxInstance &inst,
         log_ngx_error_throttled<log_throttle_slot::Slot::CbFail>(
             L"ngx_inst motion_cb fail hr=0x%08X", static_cast<unsigned>(hr));
         return fail();
+    }
+
+    if (use_pq)
+    {
+        D3D11_UNORDERED_ACCESS_VIEW_DESC cud {};
+        cud.Format             = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        cud.ViewDimension      = D3D11_UAV_DIMENSION_TEXTURE2D;
+        cud.Texture2D.MipSlice = 0;
+        hr = dev->CreateUnorderedAccessView(inst.color.Get(), &cud, inst.color_uav.GetAddressOf());
+        if (FAILED(hr) || !inst.color_uav)
+        {
+            log_ngx_error(L"ngx_core pq_linear_chain fail stage=color_uav hr=0x%08X",
+                          static_cast<unsigned>(hr));
+            return fail();
+        }
+
+        D3D11_SHADER_RESOURCE_VIEW_DESC osd {};
+        osd.Format              = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        osd.ViewDimension       = D3D11_SRV_DIMENSION_TEXTURE2D;
+        osd.Texture2D.MipLevels = 1;
+        hr = dev->CreateShaderResourceView(inst.output.Get(), &osd, inst.output_srv.GetAddressOf());
+        if (FAILED(hr) || !inst.output_srv)
+        {
+            log_ngx_error(L"ngx_core pq_linear_chain fail stage=output_srv hr=0x%08X",
+                          static_cast<unsigned>(hr));
+            return fail();
+        }
+
+        const PoolDesc out_pq_desc {
+            output_fmt,
+            D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE,
+            "output_pq"
+        };
+        if (!make_pool_texture(dev, out_pq_desc, dw, dh, inst.output_pq, id))
+            return fail();
+
+        D3D11_UNORDERED_ACCESS_VIEW_DESC pud {};
+        pud.Format             = DXGI_FORMAT_R10G10B10A2_UNORM;
+        pud.ViewDimension      = D3D11_UAV_DIMENSION_TEXTURE2D;
+        pud.Texture2D.MipSlice = 0;
+        hr = dev->CreateUnorderedAccessView(inst.output_pq.Get(), &pud, inst.output_pq_uav.GetAddressOf());
+        if (FAILED(hr) || !inst.output_pq_uav)
+        {
+            log_ngx_error(L"ngx_core pq_linear_chain fail stage=output_pq_uav hr=0x%08X",
+                          static_cast<unsigned>(hr));
+            return fail();
+        }
+
+        inst.pq_linear_active = true;
+        log_ngx_error(L"ngx_core pq_linear_chain active=1 %ux%u->%ux%u", rw, rh, dw, dh);
+    }
+    else
+    {
+        inst.pq_linear_active = false;
     }
 
     return true;
@@ -4750,6 +4863,47 @@ static bool ensure_motion_src_srv(const ffx12::FrameInput &in, NgxInstance &inst
         inst.motion_src_last = inst.motion_src_srv ? in.motion : nullptr;
     }
     return inst.motion_src_srv != nullptr;
+}
+
+// 2026-12-19：PQ 解码 CS 的 t0（固定 R10G10B10A2_UNORM，与 ensure_motion_src_srv 同口径缓存）。
+static bool ensure_color_src_srv(ID3D11Texture2D *color, NgxInstance &inst)
+{
+    if (color == nullptr || !g_device)
+        return false;
+    if (!inst.color_src_srv || inst.color_src_last != color)
+    {
+        inst.color_src_srv.Reset();
+        D3D11_SHADER_RESOURCE_VIEW_DESC srv {};
+        srv.Format              = DXGI_FORMAT_R10G10B10A2_UNORM;
+        srv.ViewDimension       = D3D11_SRV_DIMENSION_TEXTURE2D;
+        srv.Texture2D.MipLevels = 1;
+        const HRESULT srv_hr = g_device->CreateShaderResourceView(color, &srv, inst.color_src_srv.GetAddressOf());
+        if (FAILED(srv_hr))
+        {
+            inst.color_src_srv.Reset();
+            inst.color_src_last = nullptr;
+            return false;
+        }
+        inst.color_src_last = color;
+    }
+    return inst.color_src_srv != nullptr;
+}
+
+static void decode_pq_color_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *color, NgxInstance &inst)
+{
+    if (ctx == nullptr || color == nullptr || !inst.color_uav)
+        return;
+    if (!ensure_color_src_srv(color, inst))
+        return;
+    ngxshaders::dispatch_pq_decode_cs(ctx, inst.color_src_srv.Get(), inst.color_uav.Get(), inst.rw, inst.rh);
+}
+
+static void encode_pq_output_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *output_target, NgxInstance &inst)
+{
+    if (ctx == nullptr || output_target == nullptr || !inst.output_srv || !inst.output_pq_uav || !inst.output_pq)
+        return;
+    ngxshaders::dispatch_pq_encode_cs(ctx, inst.output_srv.Get(), inst.output_pq_uav.Get(), inst.dw, inst.dh);
+    ctx->CopyResource(output_target, inst.output_pq.Get());
 }
 
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
@@ -5048,7 +5202,7 @@ void set_swapchain_hdr(bool hdr)
     //   编译器/CPU 完全可以让 known 先对读方可见，读方于是看到「已知 + 旧值」
     //   ⇒ HDR 会话被短暂判成 SDR。打包成一个 atomic 后，读方一次 load 只能看到
     //   某一个完整的旧三态或新三态，**不存在中间态**。
-    g_swapchain_hdr_state.store(hdr ? 2u : 1u, std::memory_order_relaxed);
+    g_swapchain_hdr_state.store(hdr ? 2u : 1u, std::memory_order_release);
 }
 
 // T-8 M4-b（路径 A）：swapchain 后缓冲格式。由 install_swapchain_hooks() 在第一次
@@ -5188,6 +5342,16 @@ bool cross_key_reuse()
 bool zero_copy_requested()
 {
     return g_zero_copy.load(std::memory_order_relaxed);
+}
+
+void set_pq_chain(bool on)
+{
+    g_pq_chain.store(on, std::memory_order_relaxed);
+}
+
+bool pq_chain_requested()
+{
+    return g_pq_chain.load(std::memory_order_relaxed);
 }
 
 // ============================================================================
@@ -5471,13 +5635,15 @@ static StepResult dispatch_step_pool(DispatchContext &c)
     //   ③ 位图不等 —— 值没变 ⇒ 一次整数比较就短路，零开销、不重建。
     //   ★ 用 flags_input_bits()（纯计算、不打日志）而不是 build_create_flags()：
     //     后者会打一条 Error 级日志，放在这里就是每帧一条（日志洪水 + 每帧格式化开销）。
+    const bool want_pq = want_pq_linear_chain(cdesc.Format, odesc.Format);
+    const bool pq_changed = (want_pq != inst.pq_linear_active);
     const bool flags_changed = !inst.feature_create_failed &&
                                inst.feature_flags_valid &&
-                               (flags_input_bits() != inst.feature_flags_bits);
+                               (flags_input_bits(want_pq) != inst.feature_flags_bits);
     if (in.render_w != inst.rw || in.render_h != inst.rh ||
         in.display_w != inst.dw || in.display_h != inst.dh ||
         cdesc.Format != inst.color_fmt || odesc.Format != inst.output_fmt ||
-        flags_changed)
+        flags_changed || pq_changed)
     {
         // 2026-11-17：异常码改局部量并消费（见 §3.4.0 的「异常码去哪了」）。不进失败计数。
         release_feature_guarded(inst.feature, L"key_changed");
@@ -5519,6 +5685,14 @@ static StepResult dispatch_step_zerocopy(DispatchContext &c)
     //   这个区间即可。
     // ★ create_pool 的重入会经 release_pool_resources 清掉 zc 观测状态（R-6）⇒ 判据必须在其后。
     zc_evaluate(in, ctx, cdesc, odesc, inst);
+    // 2026-12-19：PQ 线性链生效时必须经由 FP16 编解码纹理，禁止直喂游戏 R10G10B10A2。
+    if (inst.pq_linear_active)
+    {
+        inst.zc_in_ok      = false;
+        inst.zc_out_ok     = false;
+        inst.zc_reason_in  = L"pq_chain";
+        inst.zc_reason_out = L"pq_chain";
+    }
 
     // ---- NgxZeroCopy 的三条**一次性**取证行 ----
     // 为什么是三条而不是一条：首帧判据常常落在加载画面里（纹理还没到最终形状）⇒ 只打首帧
@@ -5806,7 +5980,10 @@ static StepResult dispatch_step_inputs(DispatchContext &c)
         const bool measure_in_copy = c.gate_win8_jitter && ngx_log_enabled(blog::Level::Info);
         const std::uint64_t in_copy_t0 = measure_in_copy ? qpc_us() : 0;
         ngxdiag::copy_gpu_begin_input(ctx);   // GPU 侧：起始时间戳（异步结果，不阻塞）
-        ctx->CopyResource(inst.color.Get(), in.color);
+        if (inst.pq_linear_active)
+            decode_pq_color_d11(ctx, in.color, inst);
+        else
+            ctx->CopyResource(inst.color.Get(), in.color);
         ngxdiag::copy_gpu_end_input(ctx);     // GPU 侧：结束时间戳 + 结束 disjoint 区间
         // 2026-11-28（审查 P2-1）：取样点必须与输出侧**同口径** —— 输出侧 copy_us 在
         //   copy_gpu_end 之后取，故这里也放到 copy_gpu_end 之后：两个方向的 CPU 计时都包含
@@ -5820,7 +5997,12 @@ static StepResult dispatch_step_inputs(DispatchContext &c)
     }
 #else
     if (!inst.zc_in_ok)
-        ctx->CopyResource(inst.color.Get(), in.color);
+    {
+        if (inst.pq_linear_active)
+            decode_pq_color_d11(ctx, in.color, inst);
+        else
+            ctx->CopyResource(inst.color.Get(), in.color);
+    }
 #endif
 
     // ---- 第 8 步：深度提取 + motion 解码（§3.6.1 / §3.6.2 / §3.6.3）----
@@ -6179,7 +6361,10 @@ static StepResult dispatch_step_eval(DispatchContext &c)
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
         ngxdiag::copy_gpu_begin_output(ctx);   // GPU 侧：起始时间戳（异步结果，不阻塞）
 #endif
-        ctx->CopyResource(in.output_target, inst.output.Get());
+        if (inst.pq_linear_active)
+            encode_pq_output_d11(ctx, in.output_target, inst);
+        else
+            ctx->CopyResource(in.output_target, inst.output.Get());
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
         ngxdiag::copy_gpu_end_output(ctx);     // GPU 侧：结束时间戳 + 结束 disjoint 区间
 #endif

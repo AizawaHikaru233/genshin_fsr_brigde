@@ -224,6 +224,7 @@ void test_create_flags()
     CHECK(kFlagMvLowRes == 1u << 1);
     CHECK(kFlagMvJittered == 1u << 2);
     CHECK(kFlagDepthInverted == 1u << 3);
+    CHECK(kFlagAutoExposure == 1u << 6);
 
     // 全开 / 全关的两个具体值（便于人眼核对）。
     {
@@ -233,6 +234,13 @@ void test_create_flags()
         CreateFlagsInput off {};
         off.is_hdr = false; off.depth_inverted = false; off.mv_jittered = false;
         CHECK(map_create_flags(off).flags == 0x2u);           // 只剩 MVLowRes
+        // 2026-12-19：PQ 线性链启用 auto_exposure 时，仅新增 bit6（0x40），不扰动其余位。
+        CreateFlagsInput ae_on = on;
+        ae_on.auto_exposure = true;
+        CHECK(map_create_flags(ae_on).flags == 0x4Fu);        // 1|2|4|8|64
+        CreateFlagsInput ae_off = off;
+        ae_off.auto_exposure = true;
+        CHECK(map_create_flags(ae_off).flags == 0x42u);       // 2|64
     }
 }
 

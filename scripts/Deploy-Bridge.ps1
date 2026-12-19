@@ -143,6 +143,7 @@ $configValues = [ordered]@{
     'NgxPassthrough'            = '0'
     'NgxProvider'               = 'auto' # NGX 实现来源：auto（默认）/ nvidia / external（非 N 卡经 OptiScaler）
     'NgxCrossKeyReuse'          = '1'   # 1 = key 变化但尺寸/格式全等时复用实例（消除角色界面切换 ~500ms 卡顿）；0 = 每次切换都销毁重建
+    'NgxPqChain'                = '1'   # 1 = 真实 HDR10 交换链下启用 GPU PQ↔FP16 线性链（SDR 自动旁路；启用时为 DLSS 置 IsHDR|AutoExposure）
     # ---- 日志（[Log] 段）/ Logging ----
     # 必须在这里写：Add-LogSection 只在**没有** [Log] 段时才补整段，
     # 而已部署的 ini 都已有 [Log] 段 → 段内的新键永远不会被补上（实测 queue_capacity 缺失）。
