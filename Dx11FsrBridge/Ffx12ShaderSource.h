@@ -211,31 +211,53 @@ void main(uint3 id : SV_DispatchThreadID)
     int ry = min(4, (int)ceil(2.0 * scale_y));
     int ix0 = (int)floor(cx);
     int iy0 = (int)floor(cy);
+    float wx[10];
+    int ix_arr[10];
+    int nx = 0;
+    [loop]
+    for (int dx = -rx; dx <= rx + 1; ++dx)
+    {
+        ix_arr[nx] = clamp(ix0 + dx, 0, (int)src_w - 1);
+        wx[nx] = lanczos2(((float)(ix0 + dx) - cx) / scale_x);
+        ++nx;
+    }
     float3 sum = float3(0.0, 0.0, 0.0);
     float alpha_sum = 0.0;
     float wsum = 0.0;
     [loop]
     for (int dy = -ry; dy <= ry + 1; ++dy)
     {
-        int iy = clamp(iy0 + dy, 0, (int)src_h - 1);
         float wy = lanczos2(((float)(iy0 + dy) - cy) / scale_y);
+        if (wy == 0.0)
+            continue;
+        int iy = clamp(iy0 + dy, 0, (int)src_h - 1);
         [loop]
-        for (int dx = -rx; dx <= rx + 1; ++dx)
+        for (int xi = 0; xi < nx; ++xi)
         {
-            int ix = clamp(ix0 + dx, 0, (int)src_w - 1);
-            float wx = lanczos2(((float)(ix0 + dx) - cx) / scale_x);
-            float w = wx * wy;
-            float4 s = in_lin.Load(int3(ix, iy, 0));
+            float w = wx[xi] * wy;
+            if (w == 0.0)
+                continue;
+            float4 s = in_lin.Load(int3(ix_arr[xi], iy, 0));
             sum += max(s.rgb, 0.0) * w;
             alpha_sum += s.a * w;
             wsum += w;
         }
     }
-    int fx = clamp((int)round(cx), 0, (int)src_w - 1);
-    int fy = clamp((int)round(cy), 0, (int)src_h - 1);
-    float4 fb = in_lin.Load(int3(fx, fy, 0));
-    float3 rgb = (wsum > 1e-6) ? (sum / wsum) : fb.rgb;
-    float alpha = (wsum > 1e-6) ? (alpha_sum / wsum) : fb.a;
+    float3 rgb;
+    float alpha;
+    if (wsum > 1e-6)
+    {
+        rgb = sum / wsum;
+        alpha = alpha_sum / wsum;
+    }
+    else
+    {
+        int fx = clamp((int)round(cx), 0, (int)src_w - 1);
+        int fy = clamp((int)round(cy), 0, (int)src_h - 1);
+        float4 fb = in_lin.Load(int3(fx, fy, 0));
+        rgb = fb.rgb;
+        alpha = fb.a;
+    }
     float3 y = clamp(max(rgb, 0.0) * (80.0 / 10000.0), 0.0, 1.0);
     float3 ym = pow(y, 2610.0 / 16384.0);
     float3 v = ((3424.0 / 4096.0) + (2413.0 / 128.0) * ym) / (1.0 + (2392.0 / 128.0) * ym);
@@ -278,31 +300,53 @@ void main(uint3 id : SV_DispatchThreadID)
     int ry = min(4, (int)ceil(2.0 * scale_y));
     int ix0 = (int)floor(cx);
     int iy0 = (int)floor(cy);
+    float wx[10];
+    int ix_arr[10];
+    int nx = 0;
+    [loop]
+    for (int dx = -rx; dx <= rx + 1; ++dx)
+    {
+        ix_arr[nx] = clamp(ix0 + dx, 0, (int)src_w - 1);
+        wx[nx] = lanczos2(((float)(ix0 + dx) - cx) / scale_x);
+        ++nx;
+    }
     float3 sum = float3(0.0, 0.0, 0.0);
     float alpha_sum = 0.0;
     float wsum = 0.0;
     [loop]
     for (int dy = -ry; dy <= ry + 1; ++dy)
     {
-        int iy = clamp(iy0 + dy, 0, (int)src_h - 1);
         float wy = lanczos2(((float)(iy0 + dy) - cy) / scale_y);
+        if (wy == 0.0)
+            continue;
+        int iy = clamp(iy0 + dy, 0, (int)src_h - 1);
         [loop]
-        for (int dx = -rx; dx <= rx + 1; ++dx)
+        for (int xi = 0; xi < nx; ++xi)
         {
-            int ix = clamp(ix0 + dx, 0, (int)src_w - 1);
-            float wx = lanczos2(((float)(ix0 + dx) - cx) / scale_x);
-            float w = wx * wy;
-            float4 s = in_tex.Load(int3(ix, iy, 0));
+            float w = wx[xi] * wy;
+            if (w == 0.0)
+                continue;
+            float4 s = in_tex.Load(int3(ix_arr[xi], iy, 0));
             sum += max(s.rgb, 0.0) * w;
             alpha_sum += s.a * w;
             wsum += w;
         }
     }
-    int fx = clamp((int)round(cx), 0, (int)src_w - 1);
-    int fy = clamp((int)round(cy), 0, (int)src_h - 1);
-    float4 fb = in_tex.Load(int3(fx, fy, 0));
-    float3 rgb = (wsum > 1e-6) ? (sum / wsum) : fb.rgb;
-    float alpha = (wsum > 1e-6) ? (alpha_sum / wsum) : fb.a;
+    float3 rgb;
+    float alpha;
+    if (wsum > 1e-6)
+    {
+        rgb = sum / wsum;
+        alpha = alpha_sum / wsum;
+    }
+    else
+    {
+        int fx = clamp((int)round(cx), 0, (int)src_w - 1);
+        int fy = clamp((int)round(cy), 0, (int)src_h - 1);
+        float4 fb = in_tex.Load(int3(fx, fy, 0));
+        rgb = fb.rgb;
+        alpha = fb.a;
+    }
     out_tex[id.xy] = float4(max(rgb, 0.0), saturate(alpha));
 }
 )";
