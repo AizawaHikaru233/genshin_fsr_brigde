@@ -76,7 +76,7 @@
 //     让账本对上壳侧两个 inst.zc_reason_* 写入点。输出方向的 in_om_set=true 那一格按纯层语义期望
 //     om_bound，登记为**防御性输入**、不得当活证据；「壳对输出恒传 false」是 E0 / 代码审核（账本第
 //     ⑩ 条钉那一行实参），夹具不断言。
-//   --selfcheck 变异自证：A-1 两条 + A-3 四条 + A-4 五条 + A-5 九条 + A-6 十九条（共 39 条）内存变异副本
+//   --selfcheck 变异自证：A-1 两条 + A-3 四条 + A-4 五条 + A-5 九条 + A-6 二十一条（共 41 条）内存变异副本
 //     必须被各自的矩阵抓红（A-3-M3/M4、A-4-M3/M4/M5 直接改 NgxBackend.cpp 的剥注释文本、
 //     走账本判据），且红行带
 //     field / expected / actual / input 四要素（不放宽成「只要红了就算」）。
@@ -2773,7 +2773,7 @@ bool run_decision_selftest(const std::string &dir)
         const bool only_one = run_ledger_move_mutation(
             dir,
             "    const bool color_dev = zc_same_device(in.color);\n"
-            "    const bool out_dev   = zc_same_device(in.output_target);",
+            "    const bool out_dev   = !inst.downsample_needed && zc_same_device(in.output_target);",
             "    const ngx_decide::ZcConfigGate cfg_gate = ngx_decide::zc_gate_config(cfg_facts);",
             fails, err);
         if (!err.empty())
@@ -3056,12 +3056,12 @@ bool run_decision_selftest(const std::string &dir)
         std::string err;
         const bool only_one = run_ledger_mutation(
             dir,
-            "    else if (inst.downsample_needed)\n    {\n"
-            "        inst.zc_out_ok     = false;\n"
-            "        inst.zc_reason_out = L\"downsample\";\n    }",
-            "    else if (inst.downsample_needed)\n    {\n"
-            "        inst.zc_out_ok     = true;\n"
-            "        inst.zc_reason_out = L\"downsample\";\n    }", fails, err);
+            "        if (inst.downsample_needed)\n        {\n"
+            "            inst.zc_out_ok     = false;\n"
+            "            inst.zc_reason_out = L\"downsample\";\n        }",
+            "        if (inst.downsample_needed)\n        {\n"
+            "            inst.zc_out_ok     = true;\n"
+            "            inst.zc_reason_out = L\"downsample\";\n        }", fails, err);
         if (!err.empty())
             std::printf("  [A-6-M17] 变异载入失败：%s\n", err.c_str());
         std::printf("  [A-6-M17] 账本失败=%zu（期望恰好 1 条）\n", fails.size());
@@ -3116,6 +3116,49 @@ bool run_decision_selftest(const std::string &dir)
         {
             ++failures;
             std::printf("  FAIL [A-6-M19] 只红这一条：实测 %zu 条\n", fails.size());
+        }
+    }
+
+    // A-6-M20（2026-12-20）：未请求零拷贝外层短路恒假化（`else if (!zero_copy_requested())` → `else if (false)`）。
+    //   账本整块钉住 PQ → 未请求短路 → else 调 zc_evaluate 的位置与文本；短路条件一旦改写，该条目失配必红。
+    {
+        std::vector<std::string> fails;
+        std::string err;
+        const bool only_one = run_ledger_mutation(
+            dir,
+            "    else if (!zero_copy_requested())",
+            "    else if (false)", fails, err);
+        if (!err.empty())
+            std::printf("  [A-6-M20] 变异载入失败：%s\n", err.c_str());
+        std::printf("  [A-6-M20] 账本失败=%zu（期望恰好 1 条）\n", fails.size());
+        expect_red(fails, "cand=A-6", "expected=1 actual=0",
+                   "!zero_copy_requested()", "A-6-M20 未请求零拷贝外层短路失效");
+        if (!only_one && !fails.empty())
+        {
+            ++failures;
+            std::printf("  FAIL [A-6-M20] 只红这一条：实测 %zu 条\n", fails.size());
+        }
+    }
+
+    // A-6-M21（2026-12-20）：zc_evaluate 输出侧 downsample_needed 短路被删（去掉 `!inst.downsample_needed &&`）。
+    //   输出侧 zc_same_device 重新无条件求值；账本「指针 fact + 指针闸门 + 设备两行」整块含新 out_dev 行，失配必红。
+    {
+        std::vector<std::string> fails;
+        std::string err;
+        const bool only_one = run_ledger_mutation(
+            dir,
+            "    const bool out_dev   = !inst.downsample_needed && zc_same_device(in.output_target);",
+            "    const bool out_dev   = zc_same_device(in.output_target);", fails, err);
+        if (!err.empty())
+            std::printf("  [A-6-M21] 变异载入失败：%s\n", err.c_str());
+        std::printf("  [A-6-M21] 账本失败=%zu（期望恰好 1 条）\n", fails.size());
+        expect_red(fails, "cand=A-6", "expected=1 actual=0",
+                   "const ngx_decide::ZcPointerFacts ptr_facts {",
+                   "A-6-M21 输出侧 downsample_needed 短路失效");
+        if (!only_one && !fails.empty())
+        {
+            ++failures;
+            std::printf("  FAIL [A-6-M21] 只红这一条：实测 %zu 条\n", fails.size());
         }
     }
 
@@ -3200,8 +3243,8 @@ const std::vector<SideEffectEntry> kSideEffects = {
      1, "E-2"},
     // ★★ A-6 的十五条：本批搬的是**判定树**，8 个宽串、17 行 inst.zc_reason_* 赋值与三个 D3D 函数的
     //   调用/采集成序全部留壳。十四条各钉一件事：
-    //   ①②③ 三个 D3D 判定函数的**定义 + 调用点计数**（3/3/2）：纯层只收 bool，调用次数必须逐路径守恒
-    //      —— 把求值体搬进纯层、或漏调/多调一次，计数立刻变（R-6 的机械判据）。
+    //   ①②③ 三个 D3D 判定函数的**定义 + 调用点计数**（3/3/2）：纯层只收 bool，不提前把返回值算好当实参
+    //      （仅输出侧 downsample_needed 时短路跳过 zc_same_device 与 zc_texture_ok）—— 计数立刻变（R-6 的机械判据）。
     //   ④ 复位四行整块 × 2 站点（zc_evaluate 与池重建观察缓存；两处文本逐字节相同，故 count=2 同时
     //      钉住）。B3/B4 没有同款条目 —— 本批把「复位必须先于纯层调用」变成显式账本项。
     //   ⑤ 四个廉价读各恰好一次：纯层不读任何 g_*（L2 已证明），这里钉**壳侧仍读且各只读一次**。
@@ -3273,7 +3316,7 @@ const std::vector<SideEffectEntry> kSideEffects = {
      "    \n"
      "    \n"
      "    const bool color_dev = zc_same_device(in.color);\n"
-     "    const bool out_dev   = zc_same_device(in.output_target);",
+     "    const bool out_dev   = !inst.downsample_needed && zc_same_device(in.output_target);",
      1, "E-2"},
     {"A-6", "zc_evaluate @ 1f3c563:3901-3915（指针闸门纯函数唯一调用点）",
      "ngx_decide::zc_gate_pointers(", 1, "E-2"},
@@ -3480,16 +3523,23 @@ const std::vector<SideEffectEntry> kSideEffects = {
      "    const bool want_pq = want_pq_linear_chain(g_device.Get(), cdesc.Format, odesc.Format);\n"
      "    \n"
      "    const bool pq_changed = !inst.feature_create_failed && (want_pq != inst.pq_linear_active);", 1, "E-2"},
-    {"A-6", "dispatch_step_zerocopy/pool（PQ 线性链旁路零拷贝双方向）",
+    {"A-6", "dispatch_step_zerocopy（PQ 线性链与未请求零拷贝先于 zc_evaluate 短路）",
      "    if (inst.pq_linear_active)\n    {\n"
      "        inst.zc_in_ok      = false;\n"
      "        inst.zc_out_ok     = false;\n"
      "        inst.zc_reason_in  = L\"pq_chain\";\n"
-     "        inst.zc_reason_out = L\"pq_chain\";\n    }", 1, "E-2"},
-    {"A-6", "dispatch_step_zerocopy（超采样下采样旁路输出零拷贝）",
-     "    else if (inst.downsample_needed)\n    {\n"
+     "        inst.zc_reason_out = L\"pq_chain\";\n    }\n"
+     "    else if (!zero_copy_requested())\n    {\n"
+     "        inst.zc_in_ok      = false;\n"
      "        inst.zc_out_ok     = false;\n"
-     "        inst.zc_reason_out = L\"downsample\";\n    }", 1, "E-2"},
+     "        inst.zc_reason_in  = L\"off\";\n"
+     "        inst.zc_reason_out = inst.downsample_needed ? L\"downsample\" : L\"off\";\n    }\n"
+     "    else\n    {\n"
+     "        zc_evaluate(in, ctx, cdesc, odesc, inst);", 1, "E-2"},
+    {"A-6", "dispatch_step_zerocopy（超采样下采样旁路输出零拷贝）",
+     "        if (inst.downsample_needed)\n        {\n"
+     "            inst.zc_out_ok     = false;\n"
+     "            inst.zc_reason_out = L\"downsample\";\n        }", 1, "E-2"},
     // ★ 2026-12-05（§26）：重试闸门守卫原先不在任何条目里 —— 改成 `if (true)` 全套仍绿（实测）。
     //   块首语句 `CreateFeatureInputKey now_key;` 在 8 行注释之后（剥注释后是 8 个空格的空白行），与守卫**不连续**，
     //   故本条只能钉到 `{`；该语句本身已由本数组的 dispatch 条目单独钉住（实字符开头、不钉行首缩进）。
@@ -4462,7 +4512,7 @@ void print_usage(const char *argv0)
     std::printf("  %s <源码目录> --dump-matrix  打印 A-1 7 格 + A-3 8 格 + A-4 120 格 + A-5 30 格 + "
                 "A-6 40 格实测值\n",
                 self);
-    std::printf("  %s --selfcheck <源码目录>    变异自证：39 条（A-1 2 + A-3 4 + A-4 5 + A-5 9 + A-6 19）"
+    std::printf("  %s --selfcheck <源码目录>    变异自证：41 条（A-1 2 + A-3 4 + A-4 5 + A-5 9 + A-6 21）"
                 "必须被各自矩阵/账本抓红\n",
                 self);
     std::printf("  %s --help                   打印本说明\n", self);

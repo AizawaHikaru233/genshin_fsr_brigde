@@ -3828,8 +3828,8 @@ static bool zc_color_in_om_set(ID3D11DeviceContext *ctx, ID3D11Texture2D *color)
 //   zc_gate_pointers / zc_decide_dir，本函数只剩
 //   ① 采集事实（纯 bool）② 调纯函数 ③ 按返回值写实例字段（8 个宽串字面量逐字节不变）。
 //   ★ 采集成序是硬约束，不是风格：zc_same_device 解引用纹理指针，只能在非空闸门之后调用；
-//   zc_texture_ok / zc_color_in_om_set 是逐帧 D3D 调用，调用次数必须与搬家前逐路径相同 ⇒ 纯层只收
-//   bool，这三个函数的返回值**不许**提前算好当实参（会把短路省掉的调用变成必做）。
+//   zc_texture_ok / zc_color_in_om_set 是逐帧 D3D 调用：配置/指针闸门语义不变，不提前把返回值算好
+//   当实参（仅输出侧在 downsample_needed 时短路跳过 zc_same_device 与 zc_texture_ok）。
 static void zc_evaluate(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
                         const D3D11_TEXTURE2D_DESC &cdesc, const D3D11_TEXTURE2D_DESC &odesc,
                         NgxInstance &inst)
@@ -3893,10 +3893,10 @@ static void zc_evaluate(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
         return;
     }
 
-    // 步 5：设备一致（逐方向：只有失败的那一侧写 device）。两行**无条件各调一次**，与旧代码
-    //   与重构前「两个方向各查一次设备」的调用次数逐路径一致；zc_same_device 会解引用纹理指针 ⇒ 必须排在非空闸门之后。
+    // 步 5：设备一致（逐方向：失败侧写 device；downsample_needed 时输出侧瞬态 device 随后被调用点覆写为 downsample）。
+    // 2026-12-20：zc_same_device 会解引用纹理指针 ⇒ 必须排在非空闸门之后；downsample_needed 时短路跳过输出侧查询。
     const bool color_dev = zc_same_device(in.color);
-    const bool out_dev   = zc_same_device(in.output_target);
+    const bool out_dev   = !inst.downsample_needed && zc_same_device(in.output_target);
 
     // 步 6 颜色方向（⑦–⑬）：两行 && 短路保留原调用条件 —— zc_texture_ok 只在 color_dev 为真时才调；
     //   zc_color_in_om_set 只在 color_dev && desc_ok_in 时才调（OM 查询逐帧 D3D，多调一次就是多一组
@@ -6204,8 +6204,9 @@ static StepResult dispatch_step_zerocopy(DispatchContext &c)
     //   GetDesc），而实例尺寸/格式在第 5 步还可能变；判据只要落在"取 desc 之后、用 desc 之前"
     //   这个区间即可。
     // ★ create_pool 的重入会经 release_pool_resources 清掉 zc 观测状态（R-6）⇒ 判据必须在其后。
-    zc_evaluate(in, ctx, cdesc, odesc, inst);
     // 2026-12-19：PQ 线性链生效时必须经由 FP16 编解码纹理，禁止直喂游戏 R10G10B10A2。
+    // 2026-12-20：调用 zc_evaluate 前先短路：PQ 线性链避免每帧白做 GetDevice / OMGetRenderTargets(8) / GetResource
+    //   探测后再整块覆写；未请求零拷贝则省去 zc_evaluate 内部的配置读取（旧路径本就不做 D3D 探测）。
     if (inst.pq_linear_active)
     {
         inst.zc_in_ok      = false;
@@ -6213,10 +6214,21 @@ static StepResult dispatch_step_zerocopy(DispatchContext &c)
         inst.zc_reason_in  = L"pq_chain";
         inst.zc_reason_out = L"pq_chain";
     }
-    else if (inst.downsample_needed)
+    else if (!zero_copy_requested())
     {
+        inst.zc_in_ok      = false;
         inst.zc_out_ok     = false;
-        inst.zc_reason_out = L"downsample";
+        inst.zc_reason_in  = L"off";
+        inst.zc_reason_out = inst.downsample_needed ? L"downsample" : L"off";
+    }
+    else
+    {
+        zc_evaluate(in, ctx, cdesc, odesc, inst);
+        if (inst.downsample_needed)
+        {
+            inst.zc_out_ok     = false;
+            inst.zc_reason_out = L"downsample";
+        }
     }
 
     // ---- NgxZeroCopy 的三条**一次性**取证行 ----
