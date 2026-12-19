@@ -355,6 +355,16 @@ bool merged_pq_is_2uav() noexcept
     return g_merged_pq_2uav;
 }
 
+bool merged_is_2uav() noexcept
+{
+    return g_merged_2uav;
+}
+
+bool motion_is_1uav() noexcept
+{
+    return g_motion_1uav;
+}
+
 bool pq_available() noexcept
 {
     return g_pq_decode_cs != nullptr && g_pq_encode_cs != nullptr;

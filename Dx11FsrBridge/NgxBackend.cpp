@@ -339,8 +339,10 @@ struct NgxInstance
     DXGI_FORMAT   color_fmt  = DXGI_FORMAT_UNKNOWN;   // = in.color 的实际格式（TYPELESS）
     DXGI_FORMAT   output_fmt = DXGI_FORMAT_UNKNOWN;   // = in.output_target 的实际格式（TYPELESS）
 
-    // ---- 自建资源池（5 张纹理，全部 MiscFlags=0，见 §3.12.4）----
+    // ---- 自建资源池（最多 5 张纹理，全部 MiscFlags=0，见 §3.12.4）----
     // ★ T-2 只声明字段、**不创建任何资源**（资源池是 T-4 的交付物）。
+    // 2026-12-20：默认 NgxUseReactiveMask=0 时跳过 reactive 纹理/UAV 预分配，仅在回退到写 reactive 的 CS 变体时
+    //   由 ensure_reactive_resource 按需懒建（省 rw×rh R8_UNORM 纹理与 UAV）。
     Microsoft::WRL::ComPtr<ID3D11Texture2D> color;     // render 尺寸；PQ 线性链激活时经 color_uav 由合并 PQ 变体(u3)/独立 PQ 解码(u0) 写入，其余消费者是 NGX 的 Color 参数
     Microsoft::WRL::ComPtr<ID3D11Texture2D> depth;     // render 尺寸，绑定 UAV（深度 CS 的输出）
     Microsoft::WRL::ComPtr<ID3D11Texture2D> motion;    // render 尺寸，绑定 UAV（motion CS 的 u0）
@@ -367,6 +369,8 @@ struct NgxInstance
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> output_pq_uav;  // output_pq R10G10B10A2_UNORM UAV
     // 2026-12-20（本批新增）：回退纹理/UAV 持续失败锁存（上游 a619fe2 无此锁存），避免每帧反复分配/销毁 33 MB output_pq；随池重置。
     bool output_pq_fallback_failed = false;
+    // 2026-12-20：reactive 回退纹理/UAV 持续失败锁存（默认关 reactive 时未预分配，回退写 reactive 变体懒建失败后不每帧重试）；随池重置。
+    bool reactive_fallback_failed = false;
 
     // 2026-12-20（优化 A/B）：直写 UAV 4 槽 LRU 缓存、输入 SRV 4 槽 LRU 缓存与一次性日志位。
     std::array<DirectOutUav, 4> direct_out_uavs;
@@ -546,6 +550,8 @@ bool           g_dlss_version_read = false;
 
 // ---- 设备与参数 ----
 Microsoft::WRL::ComPtr<ID3D11Device> g_device;   // 只 AddRef 一次；与游戏设备比对用
+// 2026-12-20：缓存已确认归属 g_device 的 ctx（强引用防 ABA）；随 shutdown_all 复位、退出时 Detach
+Microsoft::WRL::ComPtr<ID3D11DeviceContext> g_cached_ctx;
 NVSDK_NGX_Parameter *g_params = nullptr;          // 全局一份，**不调 Reset()**（§3.9.5）
 std::atomic<bool>   g_logged_config { false };    // 配置快照只打一次（§3.10.2 第 0 步）
 std::uint64_t       g_init_retry_after_us = 0;   // ★ 失败退避窗口（§3.4.1 / MAJ-13）；0 = 未失败过
@@ -4500,6 +4506,7 @@ static void release_pool_resources(NgxInstance &inst)
     inst.output_pq.Reset();
     inst.output_pq_uav.Reset();
     inst.output_pq_fallback_failed = false;
+    inst.reactive_fallback_failed = false;
     inst.color_src_w = inst.color_src_h = 0;
     // 2026-12-20（优化 A/B）：直写 UAV 缓存与一次性日志位随池同生共死。
     for (DirectOutUav &entry : inst.direct_out_uavs)
@@ -4569,6 +4576,7 @@ static bool create_pool(ID3D11Device *dev, NgxInstance &inst,
     // 颜色/输出沿用游戏侧格式（§3.12.1 规则②：output 保持 TYPELESS）；
     // 2026-12-19：PQ 线性链激活时，color/output 改为线性 FP16（SRV|UAV），额外建 output_pq 转码回写。
     // 2026-12-20（优化 A）：output_pq 仅在无直写 UAV 回退路径懒建。
+    // 2026-12-20：默认 NgxUseReactiveMask=0 时不预分配 reactive 纹理/UAV，回退写 reactive 变体时按需懒建。
     const DXGI_FORMAT color_fmt  = inst.color_fmt;    // = in.color 的 desc.Format
     const DXGI_FORMAT output_fmt = inst.output_fmt;   // = in.output_target 的 desc.Format
     const bool use_pq = want_pq_linear_chain(dev, color_fmt, output_fmt);
@@ -4586,6 +4594,7 @@ static bool create_pool(ID3D11Device *dev, NgxInstance &inst,
         return fail();
     }
 
+    // 2026-12-20：texs[3]（reactive）默认 NgxUseReactiveMask=0 时跳过分配，回退写 reactive 变体时由 ensure_reactive_resource 懒建。
     const PoolDesc texs[5] = {
         { use_pq ? DXGI_FORMAT_R16G16B16A16_FLOAT : color_fmt,
           use_pq ? static_cast<UINT>(D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE)
@@ -4613,6 +4622,10 @@ static bool create_pool(ID3D11Device *dev, NgxInstance &inst,
     int id = static_cast<int>(key & 0xFFFF);   // 仅用于失败日志定位是哪次建池
     for (int k = 0; k < 5; ++k)
     {
+        // 2026-12-20：默认 NgxUseReactiveMask=0 且无 reactive 变体可用时不预分配 reactive 纹理/UAV，
+        // 仅当回退到写 reactive 的 CS 变体时由 ensure_reactive_resource 按需懒建。
+        if (k == 3 && !g_use_reactive)
+            continue;
         const bool render_size = (k == 0 || k == 1 || k == 2 || k == 3);
         const UINT w = render_size ? rw : uw;
         const UINT h = render_size ? rh : uh;
@@ -4621,7 +4634,8 @@ static bool create_pool(ID3D11Device *dev, NgxInstance &inst,
 
     HRESULT hr = S_OK;   // 2026-12-04：本声明供下方 UAV / cb / motion_cb 三次 Create 共用（原 color SRV 段已删）
 
-    // 三个 UAV：TYPELESS 资源必须显式给 typed 格式（D3D11 规定）；output 不建 UAV（NGX 按 typed 孪生自建）
+    // 三个 UAV（默认 NgxUseReactiveMask=0 时不建 reactive UAV k=2，留待 ensure_reactive_resource 懒建）：
+    // TYPELESS 资源必须显式给 typed 格式（D3D11 规定）；output 不建 UAV（NGX 按 typed 孪生自建）
     // ★★ 同上：std::addressof，不要 &inst.X（否则三个 UAV 源纹理被置空 ⇒ E_INVALIDARG）
     ComPtr<ID3D11Texture2D> *uav_tex[3] = {
         std::addressof(inst.depth), std::addressof(inst.motion), std::addressof(inst.reactive)
@@ -4632,6 +4646,8 @@ static bool create_pool(ID3D11Device *dev, NgxInstance &inst,
     const DXGI_FORMAT uav_fmt[3] = { DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R8_UNORM };
     for (int k = 0; k < 3; ++k)
     {
+        if (k == 2 && !g_use_reactive)
+            continue;
         D3D11_UNORDERED_ACCESS_VIEW_DESC ud {};
         ud.Format        = uav_fmt[k];
         ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
@@ -4727,6 +4743,49 @@ static bool create_pool(ID3D11Device *dev, NgxInstance &inst,
     return true;
 }
 
+// 2026-12-20：默认关 reactive 时跳过预分配；仅当回退到写 reactive 的 CS 变体（3-UAV/2-UAV）
+// 且池内未预分配 inst.reactive / inst.reactive_uav 时按需懒建一次。
+// 失败锁存 reactive_fallback_failed（随 release_pool_resources 复位），避免每帧重复 CreateTexture2D/CreateUAV。
+static bool ensure_reactive_resource(ID3D11Device *dev, NgxInstance &inst)
+{
+    if (inst.reactive && inst.reactive_uav)
+        return true;
+    if (dev == nullptr || inst.reactive_fallback_failed || inst.rw == 0 || inst.rh == 0)
+        return false;
+    // 防御半成品态：若遗留单边纹理/视图，先成对释放再重建，避免 GetAddressOf() 覆写既有指针泄漏。
+    if (inst.reactive || inst.reactive_uav)
+    {
+        inst.reactive_uav.Reset();
+        inst.reactive.Reset();
+    }
+    const PoolDesc desc = { DXGI_FORMAT_R8_UNORM,
+                            D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE,
+                            "reactive" };
+    const int id = static_cast<int>(inst.key & 0xFFFF);
+    if (!make_pool_texture(dev, desc, inst.rw, inst.rh, inst.reactive, id))
+    {
+        inst.reactive.Reset();
+        inst.reactive_fallback_failed = true;
+        return false;
+    }
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud {};
+    ud.Format             = DXGI_FORMAT_R8_UNORM;
+    ud.ViewDimension      = D3D11_UAV_DIMENSION_TEXTURE2D;
+    ud.Texture2D.MipSlice = 0;
+    const HRESULT hr = dev->CreateUnorderedAccessView(inst.reactive.Get(), &ud,
+                                                      inst.reactive_uav.GetAddressOf());
+    if (FAILED(hr) || !inst.reactive_uav)
+    {
+        log_ngx_error_throttled<log_throttle_slot::Slot::UavFail>(
+            L"ngx_inst uav fail k=2 hr=0x%08X", static_cast<unsigned>(hr));
+        inst.reactive_uav.Reset();
+        inst.reactive.Reset();
+        inst.reactive_fallback_failed = true;
+        return false;
+    }
+    return true;
+}
+
 // destroy_instance：幂等，未创建时调用安全。
 // ★ T-4 第 2 轮修复（MAJOR-1）：资源清理段抽到 release_pool_resources()，与 create_pool 共用。
 //   **对外行为完全不变**：仍 g_release(feature)、仍 feature_create_failed = false、
@@ -4806,9 +4865,10 @@ static bool ensure_instance(std::uint64_t key, ID3D11Device *dev,
     //    纯层不重算（那是另一件事）。⇒ 纯层矩阵**永远看不见**六项里漏一项 / 两边接反 / == 写成 !=；
     //    这三类由 NgxDecisionsTest 的 L1 账本整块子串条目 + 六条对抗实验钉住。
     //
-    // 事实采集代价（E0，未测）：每 dispatch 一次 6 个标量读 + 5 次 ComPtr 判空 + 1 次 relaxed atomic
-    //    load。★ 与改动前唯一的读数差异：原码在同 key 快速路径命中时既不算六项也不读门控，现在无条件
-    //    求值一次；它不是探针 / I/O / 字符串拼接（AGENTS.md §二.5 三条禁令都不触发），真实代价未测。
+    // 事实采集代价（2026-12-20 更正）：同 key 顶层快路径已在入口提前返回（稳态每帧只做 key_valid 与
+    //   64 位 key 比较）；仅当 key 变化 / 重建时才计算 geom_equal、pool_ok、reuse_facts 与
+    //   cross_key_reuse()（一次 6 个标量读 + ComPtr 判空 + 1 次 relaxed atomic load）。
+    //   它不是探针 / I/O / 字符串拼接（AGENTS.md §二.5 三条禁令都不触发），真实代价未测。
     //
     // ★★ 跨 key 复用（配置键 NgxCrossKeyReuse，默认开）：key 变了，但建池/建 feature 真正
     //    依赖的「尺寸 + 格式」全等 ⇒ 现有池与 feature 描述的仍是同一个东西，销毁再建纯属浪费。
@@ -4820,18 +4880,24 @@ static bool ensure_instance(std::uint64_t key, ID3D11Device *dev,
     //    ★ 配置门控放在条件最前面：门控关时整条跨 key 分支不可达，控制流直接落到
     //      destroy_instance() + create_instance()，与引入本键之前的路径逐字节一致
     //      （唯一的差别是求值了一次 atomic relaxed load）。
+    // 2026-12-20：同 key 热路径快速返回 —— 与 ngx_decide::instance_reuse 的首条 SameKey 判据
+    // （key_valid && key == g_inst.key）逐字等价，不经 cross_key_reuse() 门控；命中时跳过 6 项几何比较、
+    // 池纹理判空与 relaxed atomic 读。下方 reuse_facts / switch 保留 SameKey 兜底分支与纯层语义一致。
+    if (g_inst.key_valid && g_inst.key == key)
+        return true;
     const bool geom_equal = g_inst.rw == rw && g_inst.rh == rh && g_inst.dw == dw && g_inst.dh == dh &&
                             g_inst.color_fmt == color_fmt && g_inst.output_fmt == output_fmt;
     // ★★ 安全校验（宁可慢也不出错）：尺寸/格式全等**只说明 key 背后的语义等价**，
     //    并不证明现有资源仍然可用。以下两类东西可能在别处被释放/半成品化：
     //      · feature 句柄（裸 handle，不归 ComPtr 管）；
     //      · 池内 5 张纹理（ComPtr，理论上 key_valid 为真时非空，但 key_valid 只是一个
-    //        bool，任何一处漏置位都会让它与真实状态脱钩）。
+    //        bool，任何一处漏置位都会让它与真实状态脱钩；默认关 reactive 时允许 g_inst.reactive 为空，
+    //        由 ensure_reactive_resource 在回退写 reactive 变体时按需懒建，pool_ok 条件化判非空）。
     //    复用一份半成品资源去 EvaluateFeature，后果是**画面错误或驱动崩溃**，
     //    且远比起一次重建难排查 ⇒ 任一不满足就**放弃复用**，落到 destroy + create。
     const bool feature_ok = (g_inst.feature != nullptr);
     const bool pool_ok    = (g_inst.color && g_inst.depth && g_inst.motion &&
-                             g_inst.reactive && g_inst.output);
+                             (!g_use_reactive || g_inst.reactive) && g_inst.output);
     // 六个事实按**声明顺序**逐字段点名（不用位置初始化：六个字段全是 bool，位置写反不会报错，只会把
     //   语义悄悄调包 —— 正是本批要防的那类错误）。
     // ★ 同 key 且已建好 ⇒ 直接复用；key == 0 是合法值（§4.4 B-7），**不能**用 key != 0 判断「已建」。
@@ -5522,19 +5588,25 @@ static bool dispatch_depth_motion_and_opt_pq(ID3D11DeviceContext *ctx, const ffx
                                 inst.color_src_w != 0 && inst.color_src_h != 0 &&
                                 inst.color_src_w == inst.depth_src_w &&
                                 inst.color_src_h == inst.depth_src_h;
-        if (same_color &&
-            ngxshaders::dispatch_merged_pq_cs(ctx, inst.depth_src_srv, inst.motion_src_srv,
-                                              inst.color_src_srv, inst.cb.Get(),
-                                              inst.depth_uav.Get(), inst.motion_uav.Get(),
-                                              inst.reactive_uav.Get(), inst.color_uav.Get(),
-                                              inst.rw, inst.rh))
+        if (same_color)
         {
-            decoded_in_merged = true;
-            if (!inst.merged_pq_logged)
+            // 2026-12-20：2-UAV 合并 PQ 变体不写 reactive，无需确保 reactive 资源；仅 3-UAV 变体按需懒建。
+            const bool reactive_ok_pq =
+                ngxshaders::merged_pq_is_2uav() || ensure_reactive_resource(g_device.Get(), inst);
+            if (reactive_ok_pq &&
+                ngxshaders::dispatch_merged_pq_cs(ctx, inst.depth_src_srv, inst.motion_src_srv,
+                                                  inst.color_src_srv, inst.cb.Get(),
+                                                  inst.depth_uav.Get(), inst.motion_uav.Get(),
+                                                  inst.reactive_uav.Get(), inst.color_uav.Get(),
+                                                  inst.rw, inst.rh))
             {
-                inst.merged_pq_logged = true;
-                log_ngx_error(L"ngx_core pq_merged_input active=1 variant=%d",
-                              ngxshaders::merged_pq_is_2uav() ? 2 : 3);
+                decoded_in_merged = true;
+                if (!inst.merged_pq_logged)
+                {
+                    inst.merged_pq_logged = true;
+                    log_ngx_error(L"ngx_core pq_merged_input active=1 variant=%d",
+                                  ngxshaders::merged_pq_is_2uav() ? 2 : 3);
+                }
             }
         }
     }
@@ -5545,6 +5617,12 @@ static bool dispatch_depth_motion_and_opt_pq(ID3D11DeviceContext *ctx, const ffx
     // 未命中或派发失败：回退原 dispatch_merged_cs / 独立 depth + motion 派发。
     if (ngxshaders::merged_available() && inst.cb && same_dm)
     {
+        // 2026-12-20：仅当选中写 reactive 的合并变体时确保 reactive 资源就绪；2-UAV 变体不读不写 inst.reactive。
+        // 若此处懒建失败（仅 !g_use_reactive 且无可选 2-UAV 变体时可达），reactive_uav 为空：
+        // D3D11 对未绑定 UAV 的写入直接丢弃，depth/motion 仍正常输出，且默认关 reactive 不消费该资源
+        // （冷路径，未实机验证）。
+        if (!ngxshaders::merged_is_2uav())
+            (void)ensure_reactive_resource(g_device.Get(), inst);
         ngxshaders::dispatch_merged_cs(ctx, inst.depth_src_srv, inst.motion_src_srv,
                                        inst.cb.Get(), inst.depth_uav.Get(), inst.motion_uav.Get(),
                                        inst.reactive_uav.Get(), inst.rw, inst.rh);
@@ -5554,6 +5632,10 @@ static bool dispatch_depth_motion_and_opt_pq(ID3D11DeviceContext *ctx, const ffx
         ngxshaders::dispatch_depth_cs(ctx, inst.depth_src_srv, inst.cb.Get(),
                                       inst.depth_uav.Get(), inst.rw, inst.rh);
         ngxshaders::upload_motion_cb(ctx, inst.motion_cb.Get(), inst.motion_cb_uploaded_flip, 1.0f);
+        // 2026-12-20：1-UAV motion 变体不读写 inst.reactive；回退到 2-UAV 时按需懒建。
+        // 懒建失败时 reactive_uav 为空，D3D11 丢弃未绑定 UAV 写入，motion 仍正常输出（冷路径，未实机验证）。
+        if (!ngxshaders::motion_is_1uav())
+            (void)ensure_reactive_resource(g_device.Get(), inst);
         ngxshaders::dispatch_motion_cs(ctx, inst.motion_src_srv, inst.motion_cb.Get(),
                                        inst.motion_uav.Get(), inst.reactive_uav.Get(),
                                        inst.rw, inst.rh);
@@ -5753,7 +5835,7 @@ static bool g_diag_first_eval_done = false;
 //
 // 「该清什么 / 该留什么」是本函数唯一的规格来源，逐条对齐 §3.7 第 2 步与 §3.9.7：
 //   清：feature / 全部实例资源 / key_valid / feature_create_failed / 两个 shader 对象 /
-//       g_shaders_ready / g_shader_object_failed / g_device / g_params / g_inited / g_available
+//       g_shaders_ready / g_shader_object_failed / g_device / g_cached_ctx / g_params / g_inited / g_available
 //   留：g_shader_compile_failed（进程级锁存，§3.5.4）
 //       g_release_all（0→1 不可逆的全局放手信号，§4.3）
 //       g_logged_config（配置快照只打一次，§3.10.2）
@@ -5797,6 +5879,8 @@ void shutdown_all()
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     ngxdiag::copy_gpu_on_device_lost();
 #endif
+    // 2026-12-20：设备关停/切换时同步清空 ctx 缓存，避免下次 dispatch 持有旧设备归属。
+    g_cached_ctx.Reset();
     g_device.Reset();
     g_params = nullptr;
     // ★★ 陷阱 3（T-5 任务书）：**漏清 g_inited ⇒ 下次 dispatch 以为已初始化、直接拿空表 ⇒ 崩溃**。
@@ -6016,22 +6100,26 @@ bool pq_chain_requested()
 // §3.7 的十二步（第 0 步 + 11 步）全部在此落地。**顺序写死，不得调整**（§3.7.1 三条硬约束）。
 //
 // ★★ 三条最容易写错、且都**不报编译错**的地方（每条都是本项目真实烧过时间的坑）：
-//   ① 第 3 步成功路径**不能**提前 Reset c.dev —— 第 4 步 ensure_instance 还要用 c.dev.Get()（§7.3「先放后用」）。
-//      显式早释点只有一个：第 4 步末尾、ensure_instance 之后调用 c.dev.Reset()。
+//   ① 第 3 步成功路径**不能**提前 Reset c.dev —— 第 4 步 ensure_instance 使用 c.dev_ptr（命中 g_cached_ctx
+//      时指向 g_device，未命中时指向 c.dev.Get()）；未命中路径的显式早释点在 dispatch_step_instance 末尾
+//      c.dev.Reset()。
 //   ② 第 7-9 步（写资源**内容**）必须早于第 10 步（把资源**绑定**进参数袋）——
 //      顺序颠倒的形态是「静止正常、一动就糊」，零错误码（§3.7.1 约束 2 / 陷阱 1）。
-//   ③ DispatchContext::dev 为 ComPtr<ID3D11Device>（RAII 托管；第 1 步通过 ReleaseAndGetAddressOf
-//      直接接管 GetDevice 的唯一引用计数，不触发二次 AddRef；所有早退 Stop 路径由析构自动释放）。
+//   ③ DispatchContext::dev 为 ComPtr<ID3D11Device>（RAII 托管；未命中 g_cached_ctx 时第 1 步通过
+//      ReleaseAndGetAddressOf 直接接管 GetDevice 的唯一引用计数，不触发二次 AddRef；命中时跳过 GetDevice；
+//      所有早退 Stop 路径由析构自动释放）。
 enum class StepResult { Proceed, Stop };
 
 // dispatch 的跨步状态。★ in 是引用成员（结构体因此不可赋值，只就地构造一次）；
-//   dev 由 ComPtr RAII 托管并在第 4 步末尾显式 c.dev.Reset() 早释，inst 指向进程级唯一实例。
+//   dev 由 ComPtr RAII 托管并在第 4 步末尾显式 c.dev.Reset() 早释（命中缓存时为空、Reset 为空操作）；
+//   dev_ptr 为非拥有设备指针（命中 g_cached_ctx 时指向 g_device，未命中时指向 c.dev），inst 指向进程级唯一实例。
 struct DispatchContext
 {
     const ffx12::FrameInput &in;
     ID3D11DeviceContext *ctx;
     std::uint64_t instance_key;
     ComPtr<ID3D11Device> dev;
+    ID3D11Device *dev_ptr = nullptr;   // 非拥有设备指针：命中 g_cached_ctx 时指向 g_device，未命中时指向 c.dev
     std::uint64_t frame_count = 0;
     D3D11_TEXTURE2D_DESC cdesc {};
     D3D11_TEXTURE2D_DESC odesc {};
@@ -6091,20 +6179,28 @@ static StepResult dispatch_step_prologue(DispatchContext &c)
     if (in.render_w == 0 || in.render_h == 0 || in.display_w == 0 || in.display_h == 0)
         return StepResult::Stop;
 
-    // 2026-12-06（M-3）：ReleaseAndGetAddressOf 直接接管 GetDevice 返回的唯一引用计数（不触发二次 AddRef）。
-    ctx->GetDevice(c.dev.ReleaseAndGetAddressOf());
-    if (!c.dev)
-        return StepResult::Stop;
+    if (g_cached_ctx.Get() == ctx && g_device)
+    {
+        // 2026-12-20：同一 ctx 永久绑定同一 device；命中强引用缓存时跳过每帧 GetDevice/AddRef/Release。
+        c.dev_ptr = g_device.Get();
+    }
+    else
+    {
+        // 2026-12-06（M-3）：ReleaseAndGetAddressOf 直接接管 GetDevice 返回的唯一引用计数（不触发二次 AddRef）。
+        ctx->GetDevice(c.dev.ReleaseAndGetAddressOf());
+        if (!c.dev)
+            return StepResult::Stop;
+        c.dev_ptr = c.dev.Get();
+        // ---- 第 2 步：设备变化 ⇒ 整体关停（多设备 / 设备重建，§3.9.7 / D14.0-b2）----
+        // ★ 必须在 ensure_init **之前**：设备换了，旧 NGX 绑定的是旧设备，不清就是 UB。
+        //   g_device / g_cached_ctx / g_params / 实例表 / g_inited 必须一起清（shutdown_all 的契约）。
+        if (c.dev.Get() != g_device.Get())
+            shutdown_all();
+    }
 
     // 帧计数（§3.10.1 三条逐帧日志的闸门输入）。放在第 1 步之后：passthrough / 判空失败的
     // 调用不构成"一帧"，不能挤占前 8 帧的全量日志额度。
     c.frame_count = ++g_ngx_frame_count;
-
-    // ---- 第 2 步：设备变化 ⇒ 整体关停（多设备 / 设备重建，§3.9.7 / D14.0-b2）----
-    // ★ 必须在 ensure_init **之前**：设备换了，旧 NGX 绑定的是旧设备，不清就是 UB。
-    //   g_device / g_params / 实例表 / g_inited 必须一起清（shutdown_all 的契约）。
-    if (c.dev.Get() != g_device.Get())
-        shutdown_all();
     return StepResult::Proceed;
 }
 
@@ -6117,7 +6213,7 @@ static StepResult dispatch_step_release_gate(DispatchContext &c)
     //   含义相同：不要再让 NGX 接管，放行原生上采样。
     //   ★ 注意这不是「唯一的早退判据」—— 第 3 步的 ensure_init 失败、第 4 步的建实例失败
     //   同样 return false；本条只是**全局性**的那一个（不看本帧输入，看进程级状态）。
-    // ★★ 2026-12-06（M-3）：c.dev 由 ComPtr RAII 托管，返回 StepResult::Stop 退出 dispatch() 时自动 Release。
+    // ★★ 2026-12-06（M-3）：c.dev 由 ComPtr RAII 托管，未命中路径返回 StepResult::Stop 退出 dispatch() 时自动 Release（命中路径 c.dev 为空）。
     // ★ 位置：第 2 步之后（设备更换仍需先清理）、ensure_init 与建实例之前（成本为 0）。
     if (should_release_all())
     {
@@ -6147,8 +6243,12 @@ static StepResult dispatch_step_init(DispatchContext &c)
     // ---- 第 3 步：ensure_init（幂等；首次成功才 AddRef）----
     // ★ 2026-12-06（M-3）：失败路径返回 Stop 时由 DispatchContext 析构（ComPtr RAII）自动 Release；
     //   成功路径的显式早释在第 4 步末尾 c.dev.Reset()（见 ①）。
-    if (!ensure_init(c.dev.Get()))
+    // 2026-12-20：使用 c.dev_ptr（命中 g_cached_ctx 时指向 g_device，未命中时指向 c.dev.Get()）；
+    //   仅当 ensure_init 成功且尚未命中缓存时写入 g_cached_ctx（首次 / 设备重建触发一次 AddRef）。
+    if (!ensure_init(c.dev_ptr))
         return StepResult::Stop;
+    if (g_cached_ctx.Get() != c.ctx && g_device.Get() == c.dev_ptr)
+        g_cached_ctx = c.ctx;
     return StepResult::Proceed;
 }
 
@@ -6163,11 +6263,11 @@ static StepResult dispatch_step_instance(DispatchContext &c)
     lookup_tex_desc(g_inst.output_desc_cache, g_inst.output_desc_tick, in.output_target, odesc);
     c.cdesc = cdesc;
     c.odesc = odesc;
-    const bool inst_ok = ensure_instance(instance_key, c.dev.Get(), in.render_w, in.render_h,
+    const bool inst_ok = ensure_instance(instance_key, c.dev_ptr, in.render_w, in.render_h,
                                          in.display_w, in.display_h,
                                          cdesc.Format, odesc.Format);
-    // ★★ 2026-12-06（M-3）：dev 已用完，在此主动 Reset 提前归还引用（不把 device 引用拖过
-    //    第 5~11 步的 CopyResource / EvaluateFeature）；早退路径由 ComPtr RAII 析构兜底。
+    // ★★ 2026-12-06（M-3）：未命中路径下 dev 已用完，在此主动 Reset 提前归还引用；
+    //    命中缓存的路径 c.dev 为空，Reset 为空操作；早退路径由 ComPtr RAII 析构兜底。
     c.dev.Reset();
     c.inst = &g_inst;
     if (!inst_ok)
@@ -6204,7 +6304,7 @@ static StepResult dispatch_step_pool(DispatchContext &c)
     //   ⇒ HDR/DepthInverted 变化会且只会触发**一次**资源池 + feature 重建，不会形成重试风暴。
     //
     // ★ 一条已知的边界（记录，不在本轮修）：本 if 块同时承担"重建资源池"。
-    //   若 HDR 在**同一尺寸**下反复翻转，会连带重建 5 张纹理（约几十 MB 的分配）。
+    //   若 HDR 在**同一尺寸**下反复翻转，会连带重建最多 5 张纹理（默认关 reactive 时 4 张，约几十 MB 的分配）。
     //   实际上 HDR 由注册表在启动时决定、运行期极少切换（见 hooked_set_color_space1 的注释），
     //   因此按"简单优先"处理；若将来出现运行期频繁切换，应把池重建与 feature 重建拆成两个判据。
     // ★★ 三条硬纪律（照 SDS §3.7 第 5 步 v17 修订版）：
@@ -7127,7 +7227,7 @@ bool should_release_all()
 // ============================================================================
 // 由 DllMain(DLL_PROCESS_DETACH, reserved != nullptr) 调用，执行时机严格早于 MSVC CRT
 // 运行文件级静态对象析构函数（~NgxInstance / ~ComPtr）。无锁、零 I/O、零 COM 调用：
-// 仅将本 TU 55 个文件级 ComPtr（含 g_device）、NgxShaders TU 11 个 CS ComPtr（合 66 个）置空剥离
+// 仅将本 TU 56 个文件级 ComPtr（含 g_device 与 g_cached_ctx），NgxShaders TU 11 个 CS ComPtr（合 67 个）置空剥离
 // （另含诊断 TU 13 个），由 OS 随进程退出统一回收，避免在 Loader Lock 下调用已卸载或被强停
 // 线程持锁的 D3D11/驱动 Release() 引发退出挂死或崩溃。
 // 不碰 g_release_all；reserved == nullptr（动态 FreeLibrary）不调用本函数，静态析构照常释放。
@@ -7210,6 +7310,7 @@ void detach_on_process_exit() noexcept
     g_inst.color_src_w = 0;
     g_inst.color_src_h = 0;
     g_inst.output_pq_fallback_failed = false;
+    g_inst.reactive_fallback_failed = false;
     g_inst.direct_out_tick = 0;
     g_inst.direct_out_logged = false;
     g_inst.direct_out_ok_logged = false;
@@ -7230,6 +7331,8 @@ void detach_on_process_exit() noexcept
 #endif
 
     // 4) 设备 ComPtr 与裸参数指针（不做任何 NGX/COM 释放调用）
+    // 2026-12-20：ctx 缓存随退出仅 Detach（Loader Lock 下零 COM Release）
+    (void)g_cached_ctx.Detach();
     (void)g_device.Detach();
     g_params             = nullptr;
     g_query_params       = nullptr;

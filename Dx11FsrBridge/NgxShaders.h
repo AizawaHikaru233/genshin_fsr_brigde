@@ -18,6 +18,8 @@ bool ensure_downsample_shaders(ID3D11Device *dev, bool pq_linear, LogErrorFn log
 bool merged_available() noexcept;
 bool merged_pq_available() noexcept;
 bool merged_pq_is_2uav() noexcept;
+bool merged_is_2uav() noexcept;
+bool motion_is_1uav() noexcept;
 bool pq_available() noexcept;
 bool downsample_available() noexcept;
 bool downsample_pq_available() noexcept;

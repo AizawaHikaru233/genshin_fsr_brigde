@@ -38,7 +38,7 @@
 //     两个纯函数的唯一调用点（后者连 if 使用点一起钉）+ 壳侧 key_equal 派生 / now_ms / 调用实参三处接线 +
 //     now_key 的读数条件整块」（否则「纯函数写成死代码」「壳还在用旧判据」「guard 被删/取反仍多读一次」都全绿）；
 //     A-5 追加 **7** 条钉「六项尺寸/格式比较整块（纯层矩阵永远看不见它）/
-//     feature+5 张池纹理判空整块 / 纯函数唯一调用点 / 同 key 动作块 / InstReuseSkip 连模板实参 / 跨 key
+//     feature+池纹理判空整块（reactive 按 g_use_reactive 条件化）/ 纯函数唯一调用点 / 同 key 动作块 / InstReuseSkip 连模板实参 / 跨 key
 //     复用路前两行 / 复用必补 Reset 的后三行（first+tick+prev_key 三行整块）」——否则「纯层全绿、壳侧
 //     比错字段」「日志槽被换掉」「复用不补 Reset（画面层，日志看不出）」都全绿；A-6 追加 **14** 条钉
 //     「三个 D3D 判定函数的定义+调用点计数（3/3/2）/ 复位四行 ×2 站点 / 四个廉价读各一次 / 纯函数调用点
@@ -76,7 +76,7 @@
 //     让账本对上壳侧两个 inst.zc_reason_* 写入点。输出方向的 in_om_set=true 那一格按纯层语义期望
 //     om_bound，登记为**防御性输入**、不得当活证据；「壳对输出恒传 false」是 E0 / 代码审核（账本第
 //     ⑩ 条钉那一行实参），夹具不断言。
-//   --selfcheck 变异自证：A-1 两条 + A-3 四条 + A-4 五条 + A-5 九条 + A-6 二十一条（共 41 条）内存变异副本
+//   --selfcheck 变异自证：A-1 两条 + A-3 四条 + A-4 五条 + A-5 十一条 + A-6 二十一条（共 43 条）内存变异副本
 //     必须被各自的矩阵抓红（A-3-M3/M4、A-4-M3/M4/M5 直接改 NgxBackend.cpp 的剥注释文本、
 //     走账本判据），且红行带
 //     field / expected / actual / input 四要素（不放宽成「只要红了就算」）。
@@ -2722,6 +2722,50 @@ bool run_decision_selftest(const std::string &dir)
         }
     }
 
+    // A-5-M10（2026-12-20 账本变异）：同 key 顶层快路径漏掉 key_valid（未初始化实例上的合法 key == 0 会被误判命中）。
+    {
+        std::vector<std::string> fails;
+        std::string err;
+        const bool only_one = run_ledger_mutation(
+            dir,
+            "    if (g_inst.key_valid && g_inst.key == key)\n"
+            "        return true;",
+            "    if (g_inst.key == key)\n"
+            "        return true;", fails, err);
+        if (!err.empty())
+            std::printf("  [A-5-M10] 变异载入失败：%s\n", err.c_str());
+        std::printf("  [A-5-M10] 账本失败=%zu（期望恰好 1 条）\n", fails.size());
+        expect_red(fails, "cand=A-5", "expected=1 actual=0",
+                   "if (g_inst.key_valid && g_inst.key == key)",
+                   "A-5-M10 同 key 快路径漏掉 key_valid");
+        if (!only_one && !fails.empty())
+        {
+            ++failures;
+            std::printf("  FAIL [A-5-M10] 只红这一条：实测 %zu 条\n", fails.size());
+        }
+    }
+
+    // A-5-M11（2026-12-20 账本变异）：pool_ok 的 reactive 条件 || 改成 &&（开启 reactive 时不再约束 g_inst.reactive 非空）。
+    {
+        std::vector<std::string> fails;
+        std::string err;
+        const bool only_one = run_ledger_mutation(
+            dir,
+            "(!g_use_reactive || g_inst.reactive)",
+            "(!g_use_reactive && g_inst.reactive)", fails, err);
+        if (!err.empty())
+            std::printf("  [A-5-M11] 变异载入失败：%s\n", err.c_str());
+        std::printf("  [A-5-M11] 账本失败=%zu（期望恰好 1 条）\n", fails.size());
+        expect_red(fails, "cand=A-5", "expected=1 actual=0",
+                   "(!g_use_reactive || g_inst.reactive)",
+                   "A-5-M11 pool_ok reactive 条件 || 改成 &&");
+        if (!only_one && !fails.empty())
+        {
+            ++failures;
+            std::printf("  FAIL [A-5-M11] 只红这一条：实测 %zu 条\n", fails.size());
+        }
+    }
+
     // A-6-M3（2026-11-30 审核，2026-12-06 M-6 升级）：指定初始化器字段错配 —— 互换 zc_req 与 zc_sticky。
     //   纯层矩阵按字段名构造 facts，壳侧接反后矩阵永远看不见；指定初始化器条目整块因此消失 ⇒ 红。
     {
@@ -3403,14 +3447,14 @@ const std::vector<SideEffectEntry> kSideEffects = {
      "record_feature_create_failure(\n                inst, make_feature_input_key_from(inst, flag_eval), "
      "static_cast<unsigned int>(rr),",
      1, "E-2"},
-    // ★★ A-5 的**十一**条（插在 A-4 的 create_feature 条目与 dispatch 条目**之间** —— 账本的相对顺序按
+    // ★★ A-5 的**十二**条（插在 A-4 的 create_feature 条目与 dispatch 条目**之间** —— 账本的相对顺序按
     //   剥注释文本的首次命中行号判，而 ensure_instance 在文件里正落在 create_feature 之后、dispatch 之前）。
-    //   本批搬的是**判据**，动作一条都不搬（计划 §A-5 的两条硬约束）。十一条各钉一件事：
+    //   本批搬的是**判据**，动作一条都不搬（计划 §A-5 的两条硬约束）。十二条各钉一件事：
     //   ① 六项尺寸/格式比较**整块**：本批唯一一条「纯层矩阵永远看不见」的判据（geom_equal 由壳算后传入）。
     //      漏一项 / 两边接反 / == 写成 != 三种变异都让整块子串消失 ⇒ 红（实测记录见提交信息）。
     //      没有这一条时，纯层全绿而壳侧可能比对的是两个错字段 —— §C-5「fact 采集未验证」的同型风险。
-    //   ② feature 句柄 + 5 张池纹理判空**整块**：同上，纯层只看到 feature_ok / pool_ok 两个 bool，
-    //      壳侧把 5 张写成 4 张、或某个字段抄错，纯层矩阵一样全绿。
+    //   ② feature 句柄 + 池纹理判空（默认关 reactive 时允许 reactive 为空）**整块**：同上，纯层只看到 feature_ok / pool_ok 两个 bool，
+    //      壳侧某项条件写错/漏判，纯层矩阵一样全绿。
     //   ③ 纯函数的唯一调用点：没有它时「纯层函数写好、壳还在用旧 if 链」或「纯函数成了死代码」全绿。
     //   ④ 同 key 快速路径的动作块（只补一次 tick 后 return true）：R-3 要求同 key 判据不经过门控，
     //      这一块是它「命中后不动别的东西」的证据。
@@ -3430,13 +3474,17 @@ const std::vector<SideEffectEntry> kSideEffects = {
     //   ⑩ instance_reuse 分派**整块**（switch 起到收尾 }）：case 标签↔动作对应、fallthrough/return
     //      语义原先无判据 —— 标签互换 / 删标签 / Rebuild 与 Skip 的 break 改 return true / CrossReuse
     //      结尾 return 改 break，六类变异全绿（动作行本身由 ④⑥⑦ 钉，分派结构没有）。
+    {"A-5", "ensure_instance（同 key 顶层快速路径：早于 geom_equal / pool_ok / cross_key_reuse，必须带 key_valid）",
+     "    if (g_inst.key_valid && g_inst.key == key)\n        return true;",
+     1, "E-3"},
     {"A-5", "ensure_instance @ f880665:4738-4739（六项尺寸/格式比较整块；纯层矩阵看不见它）",
      "const bool geom_equal = g_inst.rw == rw && g_inst.rh == rh && g_inst.dw == dw && g_inst.dh == dh &&\n"
      "                            g_inst.color_fmt == color_fmt && g_inst.output_fmt == output_fmt;",
      1, "E-2"},
-    {"A-5", "ensure_instance @ f880665:4747-4749（feature / 5 张池纹理判空整块；纯层只看到两个 bool）",
+    {"A-5", "ensure_instance @ f880665:4747-4749（feature / 池纹理判空整块；默认关 reactive 时允许 reactive 按需懒建；纯层只看到两个 bool）",
      "const bool feature_ok = (g_inst.feature != nullptr);\n    const bool pool_ok    = (g_inst.color && "
-     "g_inst.depth && g_inst.motion &&\n                             g_inst.reactive && g_inst.output);",
+     "g_inst.depth && g_inst.motion &&\n                             (!g_use_reactive || g_inst.reactive) && "
+     "g_inst.output);",
      1, "E-2"},
     {"A-5", "ensure_instance @ 8835316:4785-4793（七个 fact 采集：字段来源 + cross_key_reuse 求值 + 与 switch 相邻；整块钉住）",
      "    const ngx_decide::ReuseFacts reuse_facts = {\n"
@@ -4506,13 +4554,13 @@ void print_usage(const char *argv0)
                 self);
     std::printf("  %s <源码目录> --all          同上 + L1 副作用账本\n", self);
     std::printf("  %s <源码目录> --ledger       L2 + L1 账本（扫 NgxBackend.cpp；A-1 2 条 + A-3 3 条 + "
-                "A-4 12 条 + A-5 11 条 + A-6 27 条 = 55 条）\n",
+                "A-4 12 条 + A-5 12 条 + A-6 27 条 = 56 条）\n",
                 self);
     std::printf("  %s <源码目录> --ledger-selftest  账本自证：9 条内存/落盘变异\n", self);
     std::printf("  %s <源码目录> --dump-matrix  打印 A-1 7 格 + A-3 8 格 + A-4 120 格 + A-5 30 格 + "
                 "A-6 40 格实测值\n",
                 self);
-    std::printf("  %s --selfcheck <源码目录>    变异自证：41 条（A-1 2 + A-3 4 + A-4 5 + A-5 9 + A-6 21）"
+    std::printf("  %s --selfcheck <源码目录>    变异自证：43 条（A-1 2 + A-3 4 + A-4 5 + A-5 11 + A-6 21）"
                 "必须被各自矩阵/账本抓红\n",
                 self);
     std::printf("  %s --help                   打印本说明\n", self);
