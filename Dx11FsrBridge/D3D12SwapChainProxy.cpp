@@ -308,6 +308,9 @@ namespace d3d12_proxy
                 m_worker_thread = CreateThread(nullptr, 0, &SwapChainProxy::worker_thread_proc, this, 0, nullptr);
                 if (m_worker_thread == nullptr)
                     return E_FAIL;
+                // 2026-12-20：呈现线程绝大部分时间在睡眠等 GPU/CV，仅执行 ~45 us CPU 提交；
+                // 提高优先级避免游戏 CPU 繁忙时被调度延迟 0.2-0.5 ms 导致帧时间小锯齿。
+                (void)SetThreadPriority(m_worker_thread, THREAD_PRIORITY_HIGHEST);
                 return S_OK;
             }
 
@@ -690,9 +693,9 @@ namespace d3d12_proxy
                     {
                         std::unique_lock<std::mutex> qlock(m_queue_mutex);
                         m_worker_cv.wait(qlock, [this]() {
-                            return m_worker_stop || !m_present_jobs.empty();
+                            return m_worker_stop.load(std::memory_order_acquire) || !m_present_jobs.empty();
                         });
-                        if (m_worker_stop)
+                        if (m_worker_stop.load(std::memory_order_acquire))
                             return;
                         job = std::move(m_present_jobs.front());
                         m_present_jobs.pop_front();
@@ -701,17 +704,41 @@ namespace d3d12_proxy
 
                     execute_present_job(job);
 
+                    // 2026-12-20：锁外 notify；若队列已有下一帧则直接接续执行，避免多余睡眠唤醒往返。
+                    for (;;)
                     {
-                        std::lock_guard<std::mutex> qlock(m_queue_mutex);
-                        m_worker_busy = false;
+                        bool popped_next = false;
+                        {
+                            std::lock_guard<std::mutex> qlock(m_queue_mutex);
+                            if (m_worker_stop.load(std::memory_order_acquire))
+                            {
+                                m_worker_busy = false;
+                                break;
+                            }
+                            if (!m_present_jobs.empty())
+                            {
+                                job = std::move(m_present_jobs.front());
+                                m_present_jobs.pop_front();
+                                popped_next = true;
+                            }
+                            else
+                            {
+                                m_worker_busy = false;
+                            }
+                        }
+                        m_space_cv.notify_all();
+                        if (!popped_next)
+                            break;
+                        execute_present_job(job);
                     }
-                    m_space_cv.notify_all();
+                    if (m_worker_stop.load(std::memory_order_acquire))
+                        return;
                 }
             }
 
             void execute_present_job(const PresentJob &job)
             {
-                if (m_worker_stop)
+                if (m_worker_stop.load(std::memory_order_acquire))
                     return;
                 if (!m_real_sc || !m_present_queue || !m_fence12_d11 || !m_fence12_d12 ||
                     job.ring_index >= m_ring.size())
@@ -953,7 +980,8 @@ namespace d3d12_proxy
             {
                 std::unique_lock<std::mutex> qlock(m_queue_mutex);
                 m_space_cv.wait(qlock, [this]() {
-                    return (m_present_jobs.empty() && !m_worker_busy) || m_worker_stop;
+                    return (m_present_jobs.empty() && !m_worker_busy) ||
+                           m_worker_stop.load(std::memory_order_acquire);
                 });
             }
 
@@ -1113,7 +1141,9 @@ namespace d3d12_proxy
                 if (FAILED(prev_hr))
                     return prev_hr;
 
-                // 等待在途队列有空位（最多 2 个待处理 Present，避免无限堆积；控制操作已先 drain）。
+                // 2026-12-20：缩小 m_queue_mutex 临界区——仅在等待空位与最终入队瞬间持有，
+                // D3D11 CopyResource + Signal(v1) 期间释放队列锁并锁外 notify，降低与呈现线程的锁竞争。
+                std::size_t inflight_now = 0;
                 {
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                     UINT64 prof_qpc_q_enter = 0;
@@ -1124,13 +1154,15 @@ namespace d3d12_proxy
                         prof_qpc_q_enter = static_cast<UINT64>(c.QuadPart);
                     }
 #endif
-                    std::unique_lock<std::mutex> qlock(m_queue_mutex);
-                    m_space_cv.wait(qlock, [this]() {
-                        const std::size_t pending = m_present_jobs.size() + (m_worker_busy ? 1u : 0u);
-                        return m_worker_stop || pending < k_max_pending_presents;
-                    });
-                    if (m_worker_stop)
-                        return E_FAIL;
+                    {
+                        std::unique_lock<std::mutex> qlock(m_queue_mutex);
+                        m_space_cv.wait(qlock, [this]() {
+                            const std::size_t pending = m_present_jobs.size() + (m_worker_busy ? 1u : 0u);
+                            return m_worker_stop.load(std::memory_order_acquire) || pending < k_max_pending_presents;
+                        });
+                        if (m_worker_stop.load(std::memory_order_acquire))
+                            return E_FAIL;
+                    }
 
                     const UINT ring_idx = m_ring_cursor++ % static_cast<UINT>(m_ring.size());
                     SharedFrameSlot &frame = m_ring[ring_idx];
@@ -1244,7 +1276,13 @@ namespace d3d12_proxy
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                     job.prof_sample = prof_sample;
 #endif
-                    m_present_jobs.push_back(std::move(job));
+                    {
+                        std::lock_guard<std::mutex> qlock(m_queue_mutex);
+                        if (m_worker_stop.load(std::memory_order_acquire))
+                            return E_FAIL;
+                        m_present_jobs.push_back(std::move(job));
+                        inflight_now = m_present_jobs.size() + (m_worker_busy ? 1u : 0u);
+                    }
                     m_worker_cv.notify_one();
 
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
@@ -1278,7 +1316,7 @@ namespace d3d12_proxy
                                      " copy12_gpu_us=" + std::to_string(m_prof_last_copy12_gpu_us.load(std::memory_order_relaxed)) +
                                      " wait_v2_hits=" + std::to_string(m_prof_wait_v2_hits) +
                                      " wait_slot_hits=" + std::to_string(m_prof_wait_slot_hits.load(std::memory_order_relaxed)) +
-                                     " inflight=" + std::to_string(m_present_jobs.size() + (m_worker_busy ? 1u : 0u)));
+                                     " inflight=" + std::to_string(inflight_now));
                         }
                         m_prof_wait_v2_hits = 0;
                         m_prof_wait_slot_hits.store(0, std::memory_order_relaxed);
