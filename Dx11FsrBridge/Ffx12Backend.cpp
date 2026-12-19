@@ -1,6 +1,7 @@
 #include "Ffx12Backend.h"
 #include "Ffx12ShaderSource.h"   // 两份 HLSL 正文（T-1 迁出；native 与 ngx 共用）
 #include "NgxBackend.h"          // ngx::dispatch / ngx::should_release_all（T-6 分流点）
+#include "OptiScalerTimeBridge.h"
 #include "PerfProbe.h"
 
 #include <Windows.h>
@@ -414,6 +415,27 @@ bool g_last_reset = false;
 std::uint64_t g_ctx_recreates = 0;
 constexpr int kFfxDispatchNotReached = -2147483647;
 std::atomic_int g_last_ffx_dispatch_rc { kFfxDispatchNotReached };
+
+// 2026-12-19（接入 OptiScaler Upscaler Time）：原神交换链为 DX11，OptiScaler 的
+// LocalPresent 只读 UpscalerTimeDx11 而不会读 UpscalerTimeDx12，导致 Ffx12Backend
+// 在 D3D12 队列上录下的 GPU 时间戳从未落入 State::upscaleTimes。
+// 以下状态均在 g_mutex 内读写，无额外锁；探测失败/无 OptiScaler 时为 nullptr 空转。
+bool g_optiscaler_time_probed = false;
+optiscaler_time::ReadUpscalingTimeFn g_optiscaler_read_time = nullptr;
+bool g_optiscaler_time_seh_tripped = false;
+UINT64 g_optiscaler_time_submitted_fence = 0;
+UINT64 g_optiscaler_time_read_fence = 0;
+
+void reset_optiscaler_time_state()
+{
+    g_optiscaler_time_probed = false;
+    g_optiscaler_read_time = nullptr;
+    g_optiscaler_time_seh_tripped = false;
+    g_optiscaler_time_submitted_fence = 0;
+    g_optiscaler_time_read_fence = 0;
+}
+
+void ensure_optiscaler_time_probed();
 DXGI_FORMAT g_input_color_fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
 DXGI_FORMAT g_input_depth_fmt = DXGI_FORMAT_R32_FLOAT;
 DXGI_FORMAT g_input_motion_fmt = DXGI_FORMAT_R16G16_FLOAT;
@@ -733,6 +755,33 @@ static void sdk_note(const wchar_t *fmt, ...)
             g_sdk_messages += L" | ";
         g_sdk_messages += L"[sdk234] ";
         g_sdk_messages += buf;
+    }
+}
+
+// 2026-12-19（接入 OptiScaler Upscaler Time）：首次成功派发后探测一次 OptiScaler
+// 模块并定位 UpscalerTimeDx12::ReadUpscalingTime；必须在 OptiScaler 完成
+// UpscalerTimeDx12::Init 之后（即首个 ffxDispatch 之后）调用。
+void ensure_optiscaler_time_probed()
+{
+    if (g_optiscaler_time_probed)
+        return;
+    g_optiscaler_time_probed = true;
+    HMODULE mod = optiscaler_time::find_optiscaler_module(
+        reinterpret_cast<const void *>(g_runtime.dispatch), g_sdk_module);
+    if (mod == nullptr)
+        return;
+    const optiscaler_time::ResolveResult res = optiscaler_time::resolve_in_module_seh(mod);
+    if (res.func != nullptr)
+    {
+        g_optiscaler_read_time =
+            reinterpret_cast<optiscaler_time::ReadUpscalingTimeFn>(res.func);
+        sdk_note(L"optiscaler_upscaler_time bound rva=0x%X..0x%X",
+                 static_cast<unsigned>(res.begin_rva),
+                 static_cast<unsigned>(res.end_rva));
+    }
+    else
+    {
+        sdk_note(L"optiscaler_upscaler_time unavailable reason=%S", res.reason);
     }
 }
 
@@ -2829,6 +2878,30 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
 #endif
 
     // ---- ② D3D12 侧：motion 解码 + FFX（共享纹理直读） ----
+    // 2026-12-19（接入 OptiScaler Upscaler Time）：在新帧覆盖 ResolveQueryData 之前，
+    // 若上一帧提交的 GPU 时间戳已完成（g_fence->GetCompletedValue() 严格推进），
+    // 调用 OptiScaler 的 UpscalerTimeDx12::ReadUpscalingTime(g_queue) 把耗时读入其面板队列。
+    // 非阻塞门控 + POD-only SEH，触发异常即粘滞停用。
+    if (g_optiscaler_read_time != nullptr && !g_optiscaler_time_seh_tripped &&
+        g_fence != nullptr && g_queue != nullptr)
+    {
+        const UINT64 completed = g_fence->GetCompletedValue();
+        if (optiscaler_time::should_read_upscaling_time(
+                completed, g_optiscaler_time_submitted_fence, g_optiscaler_time_read_fence))
+        {
+            if (optiscaler_time::invoke_read_upscaling_time_seh(
+                    g_optiscaler_read_time, g_queue.Get()))
+            {
+                g_optiscaler_time_read_fence = completed;
+            }
+            else
+            {
+                g_optiscaler_time_seh_tripped = true;
+                g_optiscaler_read_time = nullptr;
+                sdk_note(L"optiscaler_upscaler_time disabled reason=seh");
+            }
+        }
+    }
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     const std::uint64_t t_submit_start = qpc_us();
 #endif
@@ -2956,6 +3029,11 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
         return false;
     slot.fence_value = ring_signal;
     g_shared_fence_value = v2;
+    if (rc == FFX_API_RETURN_OK)
+    {
+        ensure_optiscaler_time_probed();
+        g_optiscaler_time_submitted_fence = ring_signal;
+    }
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     const std::uint64_t t_submit_dt = qpc_us() - t_submit_start;
     g_timing.submit_us.fetch_add(t_submit_dt, std::memory_order_relaxed);
@@ -3858,6 +3936,7 @@ void shutdown()
         slot.fence_value = 0;
     }
     g_on12_command_slot_cursor = 0;
+    reset_optiscaler_time_state();
     g_on12dev.Reset();
     g_uses_on12_queue = false;
     g_gpu_only_transport_available = false;
@@ -3966,6 +4045,7 @@ void recover_device_removed_locked()
     for (On12CommandSlot &slot : g_on12_command_slots)
         slot = On12CommandSlot {};
     g_on12_command_slot_cursor = 0;
+    reset_optiscaler_time_state();
     g_on12_direct_dispatch_count.store(0, std::memory_order_relaxed);
 
     // pending 帧状态已在上面随实例资源一起丢弃（P2）：它持有旧设备的 output_target 与

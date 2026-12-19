@@ -534,6 +534,15 @@ target_compile_definitions(VolumetricCloudUnlockTest PRIVATE VOLUMETRIC_CLOUD_UN
 target_include_directories(VolumetricCloudUnlockTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME VolumetricCloudUnlockTest COMMAND VolumetricCloudUnlockTest)
 
+# ---- OptiScalerTimeBridgeTest：OptiScalerTimeBridge.h 的纯 PE 解析 / 门控单测 ----
+# 零 GPU / 零 Detours / 零 OptiScaler 依赖，默认构建即编译。
+add_executable(OptiScalerTimeBridgeTest
+    OptiScalerTimeBridgeTest.cpp
+)
+fsrbridge_configure_test(OptiScalerTimeBridgeTest)
+target_include_directories(OptiScalerTimeBridgeTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME OptiScalerTimeBridgeTest COMMAND OptiScalerTimeBridgeTest)
+
 if(DX11FSRBRIDGE_BUILD_TESTS)
     # il2cpp callsite hook：观察/跳过/还原模式 + per-instance 隔离 + 相机 hook。
     # 需链 Il2CppCallSiteHook.cpp。**此测试已实测通过**。
