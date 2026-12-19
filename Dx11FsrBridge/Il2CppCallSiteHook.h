@@ -123,7 +123,8 @@ bool last_params_for(std::uint64_t instance, CapturedParams &out, std::uint64_t 
 // and every older pending token for the same instance.
 bool latest_pending_render_token_for(std::uint64_t instance,
                                      std::uint32_t render_w, std::uint32_t render_h,
-                                     RenderToken &out);
+                                     RenderToken &out,
+                                     std::uint32_t display_w = 0, std::uint32_t display_h = 0);
 bool consume_render_token_for(std::uint64_t instance, std::uint64_t generation);
 // 2026-09-19：pending 环形槽每实例只有 4 个，写满时**覆盖最旧** token。
 // 旧实现是静默的——桥侧只会看到"某个 Render 代次永远等不到 token"，
@@ -134,6 +135,13 @@ std::uint64_t pending_overflow_count();
 void known_instances(std::uint64_t *out, std::size_t capacity, std::size_t &count);
 // 上一帧 jitter 需按实例隔离：桥用 instance 区分 jdelay 状态，故提供按实例的帧代次辅助。
 std::uint64_t params_generation_for(std::uint64_t instance);
+// 2026-12-19（1.0/超采样最小验证）：某实例首次出现或 (render_size, display_size) 变化时
+// 在锁外触发回调；通过函数指针而非直接依赖 BridgeLogger，保持 Il2CppCallSiteHookTest 独立链接。
+using SizeChangeCallback = void(*)(std::uint64_t instance,
+                                   std::uint32_t render_w, std::uint32_t render_h,
+                                   std::uint32_t display_w, std::uint32_t display_h,
+                                   std::uint64_t render_calls);
+void set_size_change_callback(SizeChangeCallback cb);
 
 // 2026-08-26（AA 修复）：相机参数捕获——ConfigureJitteredProjectionMatrix(camera)
 // 每帧把本帧 jitter 写进相机投影矩阵（OnPreCull 调用，rdx=camera 结构体指针）。

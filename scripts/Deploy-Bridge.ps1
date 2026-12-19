@@ -70,12 +70,15 @@ $routes = @()
 #      用户的手改；缺键时走代码内建缺省（同为 0，load_config 的 lpDefault=0），故不写也安全。
 #    · NgxRefuseUnsupported —— 实验 opt-in 键：写死 0 会在每次部署时把用户手改的 1 重置，
 #      掐断该功能的现场样本通道；键缺失时代码内建缺省 0，故不写也安全。
+#    · RenderScaleScales —— 9 档自定义渲染精度（可经 ini 或安装器修改）；绝不能每次部署写死默认值盖子用户自定义，
+#      仅当目标 ini 缺失该键时由 Set-IniValueIfMissing 补写默认 0.5,0.6,0.7,0.8,0.9,1.0,1.2,1.5,2.0。
 $configValues = [ordered]@{
     # ---- 1. 核心功能 / Core features ----
     'Enabled'                   = '1'
     'Ffx12'                     = '1'   # 代码内建缺省是 0 ⇒ 必须显式写 1（删掉 = 静默关闭）
     'Ffx12Version'              = 'ffx12-fsr4.x'
     'RenderScaleMenu'           = '1'   # 渲染精度 hook 总开关；显式写入避免"键不存在→依赖缺省"
+    'RenderScaleCapUnlock'      = '1'   # 解除 >2560x1440 显示器强制锁 1.0 渲染精度的上限（默认 1=开）
     # ---- 2. 透明队列抖动修复（正式功能，默认开）/ TransparentJitter ----
     # 旧键 JitterFlag* 系列（Probe / Force / ProbeFrames / Hotkey）**已从源码移除**：
     # 正式版 DLL 里连键名都不存在，写进 ini **没有任何效果**，也不会再打印迁移告警。
@@ -215,6 +218,15 @@ function Set-IniValue {
     [IO.File]::WriteAllLines($Path, $out.ToArray(), [Text.UTF8Encoding]::new($false))
 }
 
+function Set-IniValueIfMissing {
+    param([string]$Path, [string]$Key, [string]$Value)
+    $lines = [IO.File]::ReadAllLines($Path, [Text.Encoding]::UTF8)
+    foreach ($line in $lines) {
+        if ($line -match "^\s*$([regex]::Escape($Key))\s*=") { return }
+    }
+    Set-IniValue -Path $Path -Key $Key -Value $Value
+}
+
 function Add-LogSection {
     param([string]$Path)
     $lines = [IO.File]::ReadAllLines($Path, [Text.Encoding]::UTF8)
@@ -310,11 +322,13 @@ foreach ($route in $routes) {
     if (-not $SkipConfig -and (Test-Path -LiteralPath $ini)) {
         Copy-Item -LiteralPath $ini -Destination (Join-Path $dir "Dx11FsrBridge.ini.bak-$stamp") -Force
         foreach ($k in $configValues.Keys) { Set-IniValue -Path $ini -Key $k -Value $configValues[$k] }
+        Set-IniValueIfMissing -Path $ini -Key 'RenderScaleScales' -Value '0.5,0.6,0.7,0.8,0.9,1.0,1.2,1.5,2.0'
         $added = Add-LogSection -Path $ini
         # 重置模板同步（否则 FufuLauncher 的 reset_file 会把配置打回没有探针的版本）
         if (Test-Path -LiteralPath $defIni) {
             Copy-Item -LiteralPath $defIni -Destination "$defIni.bak-$stamp" -Force
             foreach ($k in $configValues.Keys) { Set-IniValue -Path $defIni -Key $k -Value $configValues[$k] }
+            Set-IniValueIfMissing -Path $defIni -Key 'RenderScaleScales' -Value '0.5,0.6,0.7,0.8,0.9,1.0,1.2,1.5,2.0'
             [void](Add-LogSection -Path $defIni)
             $cfgNote = if ($added) { 'config 已改（含新增 [Log] 段）+ default_config 同步' } else { 'config 已改 + default_config 同步' }
         } else {

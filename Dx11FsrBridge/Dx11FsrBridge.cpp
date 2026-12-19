@@ -162,6 +162,11 @@ struct Config
     // 关闭后：不启动渲染精度菜单模块（不 hook 菜单文本/渲染命令构建/精度应用，
     // 也不扩展候选精度档位），游戏回到原生精度档位。用于 A/B 与故障隔离。
     bool render_scale_menu = true;
+    // 2026-12-19（4K 1.0 上限解锁）：解除游戏在 >2560x1440 显示器上强制锁 1.0 的限制；
+    // 独立开关 RenderScaleCapUnlock，默认 1=开，0=关（见 install_render_scale_cap_unlock）。
+    bool render_scale_cap_unlock = true;
+    // 2026-12-19（方案 B）：RenderScaleMenu=1 时的 9 槽自定义渲染精度档位；默认 k_default_render_scales。
+    std::array<float, 9> render_scale_scales = k_default_render_scales;
     // 日志等级（LogLevel）：0=仅错误 1=核心状态（默认） 2=节流细节 3=全量（trace）
     // 已废弃（保留仅为兼容旧 ini / 旧代码读取）；实际过滤由 logging 决定。
     int log_level = 1;
@@ -5104,6 +5109,43 @@ void load_config()
     // 2026-12-18（PS5 体积云解锁）：默认 1（开）；置 0 关闭（见 VolumetricCloudUnlock.h）。
     g_config.volumetric_cloud_unlock =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"VolumetricCloudUnlock", 1, config_path.c_str()) != 0;
+    // 2026-12-19（4K 1.0 上限解锁独立开关）：默认 1（开）；置 0 关闭（不安装 ApplyRenderScale 钳制解锁补丁）。
+    g_config.render_scale_cap_unlock =
+        GetPrivateProfileIntW(L"Dx11FsrBridge", L"RenderScaleCapUnlock", 1, config_path.c_str()) != 0;
+    // 2026-12-19（方案 B）：自定义 9 档；留空或非法时回退默认并写 pending_warnings（不阻断启动）。
+    {
+        wchar_t scales_buf[256] {};
+        GetPrivateProfileStringW(L"Dx11FsrBridge", L"RenderScaleScales", L"", scales_buf,
+                                 static_cast<DWORD>(std::size(scales_buf)), config_path.c_str());
+        std::wstring scales_raw(scales_buf);
+        const auto is_blank = [](const std::wstring &s)
+        {
+            for (const wchar_t ch : s)
+            {
+                if (ch != L' ' && ch != L'\t' && ch != L'\r' && ch != L'\n' && ch != 0x3000)
+                    return false;
+            }
+            return true;
+        };
+        if (is_blank(scales_raw))
+        {
+            g_config.render_scale_scales = k_default_render_scales;
+        }
+        else
+        {
+            std::array<float, 9> parsed_scales {};
+            if (parse_render_scale_scales(scales_raw, parsed_scales))
+            {
+                g_config.render_scale_scales = parsed_scales;
+            }
+            else
+            {
+                g_config.render_scale_scales = k_default_render_scales;
+                g_config.logging.pending_warnings.push_back(
+                    "render_scale_scales_invalid fallback=default raw=" + narrow(scales_raw));
+            }
+        }
+    }
     g_config.ffx12_single_instance_pick = std::clamp<std::uint32_t>(
         static_cast<std::uint32_t>(GetPrivateProfileIntW(
             L"Dx11FsrBridge", L"Ffx12SingleInstancePick", 0, config_path.c_str())),
@@ -9888,13 +9930,11 @@ std::optional<TargetUpscalerDrawInfo> identify_target_upscaler_resources(
     const ResourceInfo &output = rtvs[output_slot];
 
     int weight_count = 0;
-    int history_count = 0;
     for (const ResourceInfo &srv : srvs)
     {
         weight_count += srv.resource_key != 0 && srv.width == 16 && srv.height == 16 ? 1 : 0;
-        history_count += srv.resource_key != 0 && srv.width == output.width && srv.height == output.height ? 1 : 0;
     }
-    if (weight_count == 0 || history_count < 2)
+    if (weight_count == 0)
         return std::nullopt;
 
     int depth_slot = -1;
@@ -9951,7 +9991,32 @@ std::optional<TargetUpscalerDrawInfo> identify_target_upscaler_resources(
     if (color_slot < 0 || motion_slot < 0 || color_slot == motion_slot)
         return std::nullopt;
     const ResourceInfo &color = srvs[color_slot];
-    if (color.width > output.width || color.height > output.height)
+    // 2026-12-19（1.0 黑屏根因修复）：动态兜底签名仅服务严格超分（render < output）。
+    // 实机 1.0 日志 fsr2_id_sig 证明无关全分辨率 pass（by=dynamic slots=4/0/1/0
+    // fmts=c23/d19/m48/o0_26/o1_39）会抢走每帧唯一 Render token，导致真实累积 pass
+    // （by=fixed slots=0/2/3/1）拿到 NO_TOKEN 被 fail-closed 吞掉而黑屏；
+    // 1:1 Native AA 实际由 fixed_slot_identify 精确命中，故此处只放行严格超分。
+    if ((color.width >= output.width && color.height >= output.height) ||
+        color.width > output.width || color.height > output.height)
+        return std::nullopt;
+
+    // 2026-12-19（1.0 黑屏 / 0.9 崩溃根因修复）：render == output 时，color/depth/motion/transparency
+    // 自身也等于 output 尺寸；旧实现在选槽前统计 history_count，导致无历史纹理的 render-size 非累积
+    // pass（实机 out_fmt=26）被误判为 FSR2 累积 pass 并抢走 Render token。现在只计独立历史槽位。
+    int history_count = 0;
+    for (std::size_t i = 0; i < SrvCount; ++i)
+    {
+        const int idx = static_cast<int>(i);
+        if (idx == depth_slot || idx == color_slot || idx == motion_slot || idx == transparency_slot)
+            continue;
+        const ResourceInfo &srv = srvs[i];
+        if (srv.resource_key != 0 && !(srv.width == 16 && srv.height == 16) &&
+            srv.width == output.width && srv.height == output.height)
+        {
+            ++history_count;
+        }
+    }
+    if (history_count < 2)
         return std::nullopt;
 
     return TargetUpscalerDrawInfo {
@@ -10434,9 +10499,14 @@ std::optional<TargetUpscalerDrawInfo> inspect_target_upscaler_draw_on_demand(
             static_cast<std::uint32_t>(viewport.Height) == output_color.height;
         if (!resources_present || !input_dimensions_match || !output_dimensions_match ||
             weights.width != 16 || weights.height != 16 ||
-            color.width > output_color.width || color.height > output_color.height ||
+            color.width == 0 || color.height == 0 ||
+            output_color.width == 0 || output_color.height == 0 ||
             constant_buffer_description.ByteWidth < 464)
         {
+            // 2026-12-19（超采样 1:1 AA）：移除 color > output 原先的拒绝。
+            // 2K 1.5 实机日志 fsr2_il2cpp_size render=3840x2160 display=2560x1440 证实游戏仍走同一
+            // 固定槽位 FSR2 累积 pass；超分器契约 render <= display 由 FFX12 后端先按 render -> render (1.00x)
+            // 派发再做 D3D11 Lanczos2 下采样回 output 解决（动态兜底 identify_target_upscaler_resources 保持严格超分不变）。
             // 只记录 4K TAAU 输出（output=3840x2160——1.1.5 识别的国际服 TAAU 特征）
             if (output_color.width == 3840 || output_color.height == 2160)
             {
@@ -10478,6 +10548,7 @@ std::optional<TargetUpscalerDrawInfo> inspect_target_upscaler_draw_on_demand(
     };
 
     std::optional<TargetUpscalerDrawInfo> identified = fixed_slot_identify();
+    const bool matched_fixed = identified.has_value();
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     if (identified)
         perf_funnel.mark(perf_probe::FunnelStage::fixed_ok);
@@ -10514,6 +10585,41 @@ std::optional<TargetUpscalerDrawInfo> inspect_target_upscaler_draw_on_demand(
         }
         stage_log("identify_end fail");
         return std::nullopt;
+    }
+    {
+        std::uint64_t sig = 14695981039346656037ull;
+        const auto mix = [&sig](std::uint64_t v) { sig ^= v; sig *= 1099511628211ull; };
+        mix(identified->render_width);
+        mix(identified->render_height);
+        mix(identified->output_width);
+        mix(identified->output_height);
+        mix(static_cast<std::uint32_t>(outputs[0].format));
+        mix(static_cast<std::uint32_t>(outputs[1].format));
+        mix(static_cast<std::uint32_t>(inputs[identified->color_srv_slot].format));
+        mix(matched_fixed ? 1u : 0u);
+        mix(identified->color_srv_slot);
+        mix(identified->depth_srv_slot);
+        mix(identified->motion_srv_slot);
+        mix(identified->output_rtv_slot);
+        static std::atomic_uint64_t last_id_sig { 0 };
+        const bool sig_changed =
+            last_id_sig.load(std::memory_order_relaxed) != sig &&
+            last_id_sig.exchange(sig, std::memory_order_relaxed) != sig;
+        if (sig_changed)
+        {
+            LOG_INFO(blog::cat::upscale, "fsr2_id_sig by=" + std::string(matched_fixed ? "fixed" : "dynamic") +
+                " render=" + std::to_string(identified->render_width) + "x" + std::to_string(identified->render_height) +
+                " out=" + std::to_string(identified->output_width) + "x" + std::to_string(identified->output_height) +
+                " slots=" + std::to_string(identified->color_srv_slot) + "/" +
+                std::to_string(identified->depth_srv_slot) + "/" +
+                std::to_string(identified->motion_srv_slot) + "/" +
+                std::to_string(identified->output_rtv_slot) +
+                " fmts=c" + std::to_string(static_cast<std::uint32_t>(inputs[identified->color_srv_slot].format)) +
+                "/d" + std::to_string(static_cast<std::uint32_t>(inputs[identified->depth_srv_slot].format)) +
+                "/m" + std::to_string(static_cast<std::uint32_t>(inputs[identified->motion_srv_slot].format)) +
+                "/o0_" + std::to_string(static_cast<std::uint32_t>(outputs[0].format)) +
+                "/o1_" + std::to_string(static_cast<std::uint32_t>(outputs[1].format)));
+        }
     }
     stage_log("identify_end ok");
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
@@ -12418,15 +12524,24 @@ bool try_fsr2_translation_draw(
     const std::optional<TargetUpscalerDrawInfo> &draw_info = inspected_draw_info;
     if (!draw_info)
         return false;
-    if (draw_info->render_width >= draw_info->output_width &&
-        draw_info->render_height >= draw_info->output_height)
-    {
+    // 2026-12-19（超采样 1:1 AA）：移除 render > output 拒绝，改由 FFX12 后端按 render -> render (1.00x)
+    // Native AA 派发后 D3D11 下采样回 output；仅保留零尺寸保护（NGX 超采样暂在 ffx12::dispatch 拒绝并 fail-open）。
+    if (draw_info->render_width == 0 || draw_info->render_height == 0 ||
+        draw_info->output_width == 0 || draw_info->output_height == 0)
         return false;
-    }
 
     const std::uint64_t candidate_index =
         g_fsr2_translation_candidate_count.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (candidate_index == 1)
+    const std::uint64_t packed_dims =
+        (static_cast<std::uint64_t>(draw_info->render_width & 0xFFFFu) << 48) |
+        (static_cast<std::uint64_t>(draw_info->render_height & 0xFFFFu) << 32) |
+        (static_cast<std::uint64_t>(draw_info->output_width & 0xFFFFu) << 16) |
+        static_cast<std::uint64_t>(draw_info->output_height & 0xFFFFu);
+    static std::atomic_uint64_t last_candidate_dims { 0 };
+    const bool dims_changed =
+        last_candidate_dims.load(std::memory_order_relaxed) != packed_dims &&
+        last_candidate_dims.exchange(packed_dims, std::memory_order_relaxed) != packed_dims;
+    if (candidate_index == 1 || dims_changed)
     {
         LOG_INFO(blog::cat::upscale, "fsr2_translation_candidate render=" +
             std::to_string(draw_info->render_width) + "x" + std::to_string(draw_info->render_height) +
@@ -12811,7 +12926,8 @@ bool try_fsr2_translation_draw(
                     }
                     il2cpp_callsite::RenderToken token {};
                     if (!il2cpp_callsite::latest_pending_render_token_for(
-                            insts[i], draw_info->render_width, draw_info->render_height, token))
+                            insts[i], draw_info->render_width, draw_info->render_height, token,
+                            draw_info->output_width, draw_info->output_height))
                         continue;
                     if (token.generation > best_gen)
                     {
@@ -12849,7 +12965,8 @@ bool try_fsr2_translation_draw(
                 {
                     il2cpp_callsite::RenderToken token {};
                     if (!il2cpp_callsite::latest_pending_render_token_for(
-                            insts[i], draw_info->render_width, draw_info->render_height, token))
+                            insts[i], draw_info->render_width, draw_info->render_height, token,
+                            draw_info->output_width, draw_info->output_height))
                         continue;
                     // 诊断/拒绝判据共用的"竞争性候选"计数：**必须**排除"有未消费 token、但早已
                     // 不再画这个累积 draw"的实例（下称幽灵实例）。
@@ -18845,6 +18962,317 @@ void perf_probe_log(const char *line)
     LOG_INFO(blog::cat::probe, std::string(line));
 }
 
+// 2026-12-19（1.0/超采样最小验证）：仅在 FFX_FSR2::Render 的尺寸四元组变化时记录一行，
+// 用于确认原生 1.0 与 1.1–1.5 下游戏是否仍调用 FFX_FSR2::Render 及传入的 render/display 尺寸。
+void on_il2cpp_fsr2_size_change(std::uint64_t instance,
+                                std::uint32_t render_w, std::uint32_t render_h,
+                                std::uint32_t display_w, std::uint32_t display_h,
+                                std::uint64_t render_calls)
+{
+    LOG_INFO(blog::cat::upscale, "fsr2_il2cpp_size inst=" + hex64(instance) +
+        " render=" + std::to_string(render_w) + "x" + std::to_string(render_h) +
+        " display=" + std::to_string(display_w) + "x" + std::to_string(display_h) +
+        " calls=" + std::to_string(render_calls));
+}
+
+// 2026-12-19（4K 1.0 上限解锁）：游戏 ApplyRenderScale（7.3.0 RVA 0xEC54130）调用
+// Screen::get_currentResolution（显示器桌面分辨率而非窗口分辨率），当显示器像素数
+// >= 0x00384001（2560*1440+1）时 cmp r32, 0x00384001 后 jge 跳去 Mathf.Min(scale, 1.0f)，
+// 把 2K 窗口和 4K 窗口下的 1.1/1.2/1.5 全部钳回 1.0。全 il2cpp 段（240 MB）仅命中 1 处。
+// 修复：把该 jge 以 NOP 覆盖，并在扫描时用唯一命中 + 语义二次校验（正常路径清 +0x94，
+// 钳制分支含 F3 0F 10 加载 1.0f、E8 调 Mathf.Min、E9 跳回写 renderScale）做 fail-closed。
+namespace
+{
+struct RenderScaleCapMatch
+{
+    std::uint32_t jge_rva = 0;
+    std::uint32_t jge_len = 0;
+    std::uint32_t hits = 0;
+};
+
+std::atomic_bool g_render_scale_cap_patched { false };
+std::uint8_t *g_render_scale_cap_addr = nullptr;
+std::uint32_t g_render_scale_cap_len = 0;
+std::uint8_t g_render_scale_cap_saved[6] {};
+
+// SEH 函数内不得出现任何带析构的 C++ 对象（MSVC C2712），故只使用 POD 局部量。
+RenderScaleCapMatch safe_scan_render_scale_cap(const std::uint8_t *base,
+                                                std::uint32_t il2_rva,
+                                                std::uint32_t il2_size)
+{
+    RenderScaleCapMatch match {};
+    if (base == nullptr || il2_size < 12)
+        return match;
+    __try
+    {
+        const std::uint8_t *p = base + il2_rva;
+        const std::size_t limit = (std::min)(static_cast<std::size_t>(il2_size), static_cast<std::size_t>(0x7FFFFFFFu));
+        for (std::size_t i = 0; i + 12 <= limit; ++i)
+        {
+            // cmp r/m32, 0x00384001（81 /7 imm32：ModRM >= 0xF8 且 reg=7；或 3D imm32 无 ModRM）
+            bool cmp_match = false;
+            if (p[i] == 0x81 && p[i + 1] >= 0xF8)
+                cmp_match = true;
+            else if (p[i] == 0x3D)
+                cmp_match = true;
+            if (!cmp_match || p[i + (p[i] == 0x3D ? 1 : 2)] != 0x01 ||
+                p[i + (p[i] == 0x3D ? 2 : 3)] != 0x40 ||
+                p[i + (p[i] == 0x3D ? 3 : 4)] != 0x38 ||
+                p[i + (p[i] == 0x3D ? 4 : 5)] != 0x00)
+            {
+                continue;
+            }
+            const std::size_t cmp_len = (p[i] == 0x3D) ? 5u : 6u;
+            const std::size_t jge_off = i + cmp_len;
+            if (jge_off + 2 > limit)
+                continue;
+            std::uint32_t jge_len = 0;
+            std::int64_t target_off = -1;
+            if (p[jge_off] == 0x0F && p[jge_off + 1] == 0x8D)
+            {
+                if (jge_off + 6 > limit)
+                    continue;
+                std::int32_t rel = 0;
+                std::memcpy(&rel, p + jge_off + 2, 4);
+                jge_len = 6;
+                target_off = static_cast<std::int64_t>(jge_off) + 6 + rel;
+            }
+            else if (p[jge_off] == 0x7D)
+            {
+                const std::int8_t rel = static_cast<std::int8_t>(p[jge_off + 1]);
+                jge_len = 2;
+                target_off = static_cast<std::int64_t>(jge_off) + 2 + rel;
+            }
+            else
+            {
+                continue;
+            }
+            if (target_off < 0 || static_cast<std::uint64_t>(target_off) + 32 > limit)
+                continue;
+            const std::size_t jge_end = jge_off + jge_len;
+            // 正常路径：xorps xmm0,xmm0; movups [reg+disp], xmm0（清空 +0x94..+0xA3）
+            bool has_clear = false;
+            if (jge_end + 4 <= limit)
+            {
+                for (std::size_t k = jge_end; k + 4 <= (std::min)(limit, jge_end + 48u); ++k)
+                {
+                    if (p[k] == 0x0F && p[k + 1] == 0x57 && p[k + 2] == 0xC0 &&
+                        p[k + 3] == 0x0F && k + 4 < limit && p[k + 4] == 0x11)
+                    {
+                        has_clear = true;
+                        break;
+                    }
+                }
+            }
+            if (!has_clear)
+                continue;
+            // 钳制分支：依次见 F3 0F 10（加载 1.0f）→ E8（调用 Mathf.Min）→ E9（跳回写 renderScale）
+            bool has_min = false;
+            bool has_call = false;
+            bool has_tail = false;
+            const std::size_t t0 = static_cast<std::size_t>(target_off);
+            for (std::size_t k = t0; k + 3 <= t0 + 32 && k + 3 <= limit; ++k)
+            {
+                if (!has_min && p[k] == 0xF3 && p[k + 1] == 0x0F && p[k + 2] == 0x10)
+                    has_min = true;
+                else if (has_min && !has_call && p[k] == 0xE8)
+                    has_call = true;
+                else if (has_call && !has_tail && p[k] == 0xE9)
+                    has_tail = true;
+            }
+            if (!(has_min && has_call && has_tail))
+                continue;
+            ++match.hits;
+            if (match.hits == 1)
+            {
+                match.jge_rva = il2_rva + static_cast<std::uint32_t>(jge_off);
+                match.jge_len = jge_len;
+            }
+            else
+            {
+                // 重复命中 ⇒ 无法唯一确认，fail-closed 归零。
+                match.jge_rva = 0;
+                match.jge_len = 0;
+            }
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        match.jge_rva = 0;
+        match.jge_len = 0;
+        match.hits = 0;
+    }
+    return match;
+}
+
+bool safe_write_executable_bytes(std::uint8_t *dst, const std::uint8_t *src, std::size_t len)
+{
+    if (dst == nullptr || src == nullptr || len == 0)
+        return false;
+    DWORD old_protect = 0;
+    if (!VirtualProtect(dst, len, PAGE_EXECUTE_READWRITE, &old_protect))
+        return false;
+    bool ok = false;
+    __try
+    {
+        std::memcpy(dst, src, len);
+        ok = true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        ok = false;
+    }
+    DWORD ignored = 0;
+    VirtualProtect(dst, len, old_protect, &ignored);
+    if (ok)
+        FlushInstructionCache(GetCurrentProcess(), dst, len);
+    return ok;
+}
+
+// 纯 POD 辅助：SEH 与 C++ 对象展开不得共处同一函数（MSVC C2712），
+// 所以把带 __try 的指针/内存操作单独抽出来，调用方不持有 __try。
+bool safe_find_il2cpp_section(const std::uint8_t *base, std::uint32_t &out_rva, std::uint32_t &out_size)
+{
+    out_rva = 0;
+    out_size = 0;
+    if (base == nullptr)
+        return false;
+    bool ok = false;
+    __try
+    {
+        const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE)
+        {
+            const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(base + dos->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE &&
+                nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC &&
+                nt->FileHeader.NumberOfSections != 0 && nt->FileHeader.NumberOfSections <= 96)
+            {
+                const auto *sec = reinterpret_cast<const IMAGE_SECTION_HEADER *>(
+                    base + dos->e_lfanew + FIELD_OFFSET(IMAGE_NT_HEADERS64, OptionalHeader) +
+                    nt->FileHeader.SizeOfOptionalHeader);
+                for (std::uint16_t s = 0; s < nt->FileHeader.NumberOfSections; ++s)
+                {
+                    if (std::memcmp(sec[s].Name, "il2cpp", 6) == 0 &&
+                        (sec[s].Name[6] == 0 || sec[s].Name[6] == '\0'))
+                    {
+                        out_rva = sec[s].VirtualAddress;
+                        out_size = (std::min)(sec[s].Misc.VirtualSize, sec[s].SizeOfRawData);
+                        ok = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        ok = false;
+    }
+    return ok;
+}
+
+bool safe_copy_bytes(const void *src, void *dst, std::size_t len)
+{
+    if (src == nullptr || dst == nullptr || len == 0)
+        return false;
+    bool ok = false;
+    __try
+    {
+        std::memcpy(dst, src, len);
+        ok = true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        ok = false;
+    }
+    return ok;
+}
+
+bool safe_is_all_nop(const std::uint8_t *addr, std::uint32_t len)
+{
+    if (addr == nullptr || len == 0)
+        return false;
+    bool ok = false;
+    __try
+    {
+        ok = true;
+        for (std::uint32_t i = 0; i < len; ++i)
+        {
+            if (addr[i] != 0x90)
+            {
+                ok = false;
+                break;
+            }
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        ok = false;
+    }
+    return ok;
+}
+
+void install_render_scale_cap_unlock(std::uint64_t exe_base)
+{
+    if (exe_base == 0)
+        return;
+    const auto *base = reinterpret_cast<const std::uint8_t *>(exe_base);
+    std::uint32_t il2_rva = 0;
+    std::uint32_t il2_size = 0;
+    if (!safe_find_il2cpp_section(base, il2_rva, il2_size) ||
+        il2_rva == 0 || il2_size < 0x1000u)
+    {
+        LOG_INFO(blog::cat::hook, "render_scale_cap_unlock skipped reason=il2cpp_section");
+        return;
+    }
+    const RenderScaleCapMatch match = safe_scan_render_scale_cap(base, il2_rva, il2_size);
+    if (match.hits != 1 || match.jge_rva == 0 || (match.jge_len != 2 && match.jge_len != 6))
+    {
+        LOG_INFO(blog::cat::hook, "render_scale_cap_unlock skipped hits=" + std::to_string(match.hits));
+        return;
+    }
+    std::uint8_t *addr = const_cast<std::uint8_t *>(base + match.jge_rva);
+    std::uint8_t saved[6] {};
+    if (!safe_copy_bytes(addr, saved, match.jge_len))
+    {
+        LOG_INFO(blog::cat::hook, "render_scale_cap_unlock skipped reason=read_failed");
+        return;
+    }
+    std::uint8_t patch[6] {};
+    for (std::uint32_t i = 0; i < match.jge_len; ++i)
+        patch[i] = 0x90;
+    if (!safe_write_executable_bytes(addr, patch, match.jge_len))
+    {
+        LOG_INFO(blog::cat::hook, "render_scale_cap_unlock skipped reason=patch_failed");
+        return;
+    }
+    std::memcpy(g_render_scale_cap_saved, saved, sizeof(saved));
+    g_render_scale_cap_addr = addr;
+    g_render_scale_cap_len = match.jge_len;
+    g_render_scale_cap_patched.store(true, std::memory_order_release);
+    LOG_INFO(blog::cat::hook, "render_scale_cap_unlock installed rva=" + hex64(match.jge_rva) +
+        " len=" + std::to_string(match.jge_len) + " hits=1");
+}
+
+void uninstall_render_scale_cap_unlock()
+{
+    if (!g_render_scale_cap_patched.exchange(false, std::memory_order_acq_rel))
+        return;
+    std::uint8_t *addr = g_render_scale_cap_addr;
+    const std::uint32_t len = g_render_scale_cap_len;
+    g_render_scale_cap_addr = nullptr;
+    g_render_scale_cap_len = 0;
+    if (addr == nullptr || len == 0 || len > sizeof(g_render_scale_cap_saved))
+        return;
+    if (!safe_is_all_nop(addr, len))
+        return;
+    std::uint8_t saved[6] {};
+    std::memcpy(saved, g_render_scale_cap_saved, len);
+    safe_write_executable_bytes(addr, saved, len);
+}
+} // namespace
+
 void initialize()
 {
     wchar_t module_path[MAX_PATH] {};
@@ -18941,6 +19369,13 @@ void initialize()
             g_config.volumetric_cloud_unlock,
             &volumetric_cloud_unlock_log_sink);
     }
+    // 2026-12-19（4K 1.0 上限解锁）：在渲染线程开始调用 ApplyRenderScale 前尽早安装，
+    // 与 RenderScaleMenu 总开关无关（原生 1.1/1.2/1.5 仅在解除钳制后才可能传给 Render）。
+    // 独立开关 RenderScaleCapUnlock 默认 1=开；置 0 时跳过安装并留日志。
+    if (g_config.render_scale_cap_unlock)
+        install_render_scale_cap_unlock(reinterpret_cast<std::uint64_t>(GetModuleHandleW(nullptr)));
+    else
+        LOG_INFO(blog::cat::hook, "render_scale_cap_unlock disabled_by_ini");
 #if defined(DX11FSRBRIDGE_SERVER_DEBUG_RUNTIME)
     wchar_t process_path[MAX_PATH] {};
     const DWORD process_path_length = GetModuleFileNameW(nullptr, process_path, static_cast<DWORD>(std::size(process_path)));
@@ -19014,6 +19449,7 @@ void initialize()
             LOG_INFO(blog::cat::probe, camera_target);
         }
         const char *install_reason = nullptr;
+        il2cpp_callsite::set_size_change_callback(&on_il2cpp_fsr2_size_change);
         if (il2cpp_callsite::install(exe_base, hook_cfg, &install_reason))
         {
             il2cpp_callsite::FieldOffsets active_off {};
@@ -19243,7 +19679,7 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         initialize_once();
         if (g_active)
             initialize_render_scale_menu(module, &log_line, g_config.render_scale_menu,
-                                         &provide_fsr2_render_rva);
+                                         &provide_fsr2_render_rva, &g_config.render_scale_scales);
         // 注册到 CRT 退出流程：进程正常退出时在这里做真正的资源释放。
         // 注册失败不致命（退化为"交给 OS 回收"，与旧行为一致）。
         std::atexit(&final_shutdown);
@@ -19279,7 +19715,10 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         {
             uninstall_swapchain_detour_hooks();
             volumetric_cloud_unlock::uninstall();
+            // 无锁原子交换 + 校验后 memcpy 还原，满足 loader-lock 纪律。
+            uninstall_render_scale_cap_unlock();
         }
+        il2cpp_callsite::set_size_change_callback(nullptr);
         il2cpp_callsite::shutdown();
         // 【正式功能】透明队列抖动修复的还原。不取任何锁（只做原子交换 +
         // VirtualProtect + 校验后 memcpy），故同样满足本分支的 loader-lock 纪律。

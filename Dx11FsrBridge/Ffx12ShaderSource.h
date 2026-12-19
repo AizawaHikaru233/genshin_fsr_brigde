@@ -160,4 +160,135 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 )";
 
+// 超采样（render > display）下采样 + PQ 编码：
+// 输入 t0 = R16G16B16A16_FLOAT（超分器 1:1 线性输出，尺寸 render），输出 u0 = R10G10B10A2（display）。
+// 采用 Lanczos2 可分离核（在像素中心映射下做 2D 权重合成后按 wsum 归一化），
+// 直接在 FP16 线性空间下采样后再做与 g_pq_encode_d11_hlsl 完全一致的 ST.2084 编码。
+inline constexpr char g_downsample_pq_encode_d11_hlsl[] = R"(
+Texture2D<float4> in_lin : register(t0);
+RWTexture2D<float4> out_pq : register(u0);
+float lanczos2(float x)
+{
+    float ax = abs(x);
+    if (ax < 1e-5)
+        return 1.0;
+    if (ax >= 2.0)
+        return 0.0;
+    float px = 3.14159265359 * ax;
+    return (sin(px) / px) * (sin(0.5 * px) / (0.5 * px));
+}
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint src_w = 0, src_h = 0, dst_w = 0, dst_h = 0;
+    in_lin.GetDimensions(src_w, src_h);
+    out_pq.GetDimensions(dst_w, dst_h);
+    if (id.x >= dst_w || id.y >= dst_h || src_w == 0 || src_h == 0)
+        return;
+    float sx = (float)src_w / (float)dst_w;
+    float sy = (float)src_h / (float)dst_h;
+    float scale_x = max(sx, 1.0);
+    float scale_y = max(sy, 1.0);
+    float cx = ((float)id.x + 0.5) * sx - 0.5;
+    float cy = ((float)id.y + 0.5) * sy - 0.5;
+    int rx = min(4, (int)ceil(2.0 * scale_x));
+    int ry = min(4, (int)ceil(2.0 * scale_y));
+    int ix0 = (int)floor(cx);
+    int iy0 = (int)floor(cy);
+    float3 sum = float3(0.0, 0.0, 0.0);
+    float alpha_sum = 0.0;
+    float wsum = 0.0;
+    [loop]
+    for (int dy = -ry; dy <= ry + 1; ++dy)
+    {
+        int iy = clamp(iy0 + dy, 0, (int)src_h - 1);
+        float wy = lanczos2(((float)(iy0 + dy) - cy) / scale_y);
+        [loop]
+        for (int dx = -rx; dx <= rx + 1; ++dx)
+        {
+            int ix = clamp(ix0 + dx, 0, (int)src_w - 1);
+            float wx = lanczos2(((float)(ix0 + dx) - cx) / scale_x);
+            float w = wx * wy;
+            float4 s = in_lin.Load(int3(ix, iy, 0));
+            sum += max(s.rgb, 0.0) * w;
+            alpha_sum += s.a * w;
+            wsum += w;
+        }
+    }
+    int fx = clamp((int)round(cx), 0, (int)src_w - 1);
+    int fy = clamp((int)round(cy), 0, (int)src_h - 1);
+    float4 fb = in_lin.Load(int3(fx, fy, 0));
+    float3 rgb = (wsum > 1e-6) ? (sum / wsum) : fb.rgb;
+    float alpha = (wsum > 1e-6) ? (alpha_sum / wsum) : fb.a;
+    float3 y = clamp(max(rgb, 0.0) * (80.0 / 10000.0), 0.0, 1.0);
+    float3 ym = pow(y, 2610.0 / 16384.0);
+    float3 v = ((3424.0 / 4096.0) + (2413.0 / 128.0) * ym) / (1.0 + (2392.0 / 128.0) * ym);
+    float3 pq = saturate(pow(max(v, 0.0), 2523.0 / 32.0));
+    out_pq[id.xy] = float4(pq, saturate(alpha));
+}
+)";
+
+// 超采样（render > display）下采样（SDR / 非 PQ）：
+// 输入 t0 = 超分器 1:1 输出（尺寸 render，typed 格式），输出 u0 = display 尺寸输出纹理。
+// 核与 g_downsample_pq_encode_d11_hlsl 完全一致，仅跳过 PQ 编码。
+inline constexpr char g_downsample_d11_hlsl[] = R"(
+Texture2D<float4> in_tex : register(t0);
+RWTexture2D<float4> out_tex : register(u0);
+float lanczos2(float x)
+{
+    float ax = abs(x);
+    if (ax < 1e-5)
+        return 1.0;
+    if (ax >= 2.0)
+        return 0.0;
+    float px = 3.14159265359 * ax;
+    return (sin(px) / px) * (sin(0.5 * px) / (0.5 * px));
+}
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint src_w = 0, src_h = 0, dst_w = 0, dst_h = 0;
+    in_tex.GetDimensions(src_w, src_h);
+    out_tex.GetDimensions(dst_w, dst_h);
+    if (id.x >= dst_w || id.y >= dst_h || src_w == 0 || src_h == 0)
+        return;
+    float sx = (float)src_w / (float)dst_w;
+    float sy = (float)src_h / (float)dst_h;
+    float scale_x = max(sx, 1.0);
+    float scale_y = max(sy, 1.0);
+    float cx = ((float)id.x + 0.5) * sx - 0.5;
+    float cy = ((float)id.y + 0.5) * sy - 0.5;
+    int rx = min(4, (int)ceil(2.0 * scale_x));
+    int ry = min(4, (int)ceil(2.0 * scale_y));
+    int ix0 = (int)floor(cx);
+    int iy0 = (int)floor(cy);
+    float3 sum = float3(0.0, 0.0, 0.0);
+    float alpha_sum = 0.0;
+    float wsum = 0.0;
+    [loop]
+    for (int dy = -ry; dy <= ry + 1; ++dy)
+    {
+        int iy = clamp(iy0 + dy, 0, (int)src_h - 1);
+        float wy = lanczos2(((float)(iy0 + dy) - cy) / scale_y);
+        [loop]
+        for (int dx = -rx; dx <= rx + 1; ++dx)
+        {
+            int ix = clamp(ix0 + dx, 0, (int)src_w - 1);
+            float wx = lanczos2(((float)(ix0 + dx) - cx) / scale_x);
+            float w = wx * wy;
+            float4 s = in_tex.Load(int3(ix, iy, 0));
+            sum += max(s.rgb, 0.0) * w;
+            alpha_sum += s.a * w;
+            wsum += w;
+        }
+    }
+    int fx = clamp((int)round(cx), 0, (int)src_w - 1);
+    int fy = clamp((int)round(cy), 0, (int)src_h - 1);
+    float4 fb = in_tex.Load(int3(fx, fy, 0));
+    float3 rgb = (wsum > 1e-6) ? (sum / wsum) : fb.rgb;
+    float alpha = (wsum > 1e-6) ? (alpha_sum / wsum) : fb.a;
+    out_tex[id.xy] = float4(max(rgb, 0.0), saturate(alpha));
+}
+)";
+
 } // namespace ffx12

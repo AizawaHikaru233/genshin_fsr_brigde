@@ -29,16 +29,16 @@ using build_cmd_buffers_fn = void(__fastcall *)(void *);
 using update_inner_target_fn = void(__fastcall *)(void *);
 using get_text_fn = void *(__fastcall *)(void *);
 
-constexpr std::array<float, 9> k_render_scales {
-    0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f, 0.9f, 0.999f
-};
-
+// 2026-12-19（方案 B）：运行期 9 档与标签。原先是硬编码 0.2..0.999，现改由
+// RenderScaleScales ini 键自定义；在该数组初始化（CreateThread 前）后全程只读，
+// 零热路径锁。
+std::array<float, 9> g_render_scales = k_default_render_scales;
 constexpr std::array<const wchar_t *, 9> k_native_labels {
     L"0.6", L"0.8", L"0.9", L"1.0", L"1.1", L"1.2", L"1.3", L"1.4", L"1.5"
 };
 
-constexpr std::array<const wchar_t *, 9> k_bridge_labels {
-    L"0.2", L"0.3", L"0.4", L"0.5", L"0.6", L"0.7", L"0.8", L"0.9", L"0.999"
+std::array<std::wstring, 9> g_bridge_labels {
+    L"0.5", L"0.6", L"0.7", L"0.8", L"0.9", L"1.0", L"1.2", L"1.5", L"2.0"
 };
 
 constexpr std::array<float, 9> k_native_scales {
@@ -313,7 +313,7 @@ std::filesystem::path selection_cache_path()
 
 void save_selection_cache(std::int32_t index)
 {
-    if (index < 0 || index >= static_cast<std::int32_t>(k_render_scales.size()))
+    if (index < 0 || index >= static_cast<std::int32_t>(g_render_scales.size()))
         return;
 
     std::ofstream output(selection_cache_path(), std::ios::trunc);
@@ -340,12 +340,12 @@ void load_selection_cache()
             input >> ignored;
         }
     }
-    if (index < 0 || index >= static_cast<std::int32_t>(k_render_scales.size()))
+    if (index < 0 || index >= static_cast<std::int32_t>(g_render_scales.size()))
         return;
 
     g_selected_index.store(index, std::memory_order_release);
     log_line("startup_selection_cache_hit index=" + std::to_string(index) +
-        " scale=" + std::to_string(k_render_scales[static_cast<std::size_t>(index)]));
+        " scale=" + std::to_string(g_render_scales[static_cast<std::size_t>(index)]));
 }
 
 bool is_executable_address(const void *address, std::size_t length)
@@ -469,7 +469,7 @@ void record_selection(void *instance, std::int32_t index)
     g_selected_index.store(index, std::memory_order_release);
     save_selection_cache(index);
     log_line("selection_changed index=" + std::to_string(index) +
-        " scale=" + std::to_string(k_render_scales[static_cast<std::size_t>(index)]));
+        " scale=" + std::to_string(g_render_scales[static_cast<std::size_t>(index)]));
 }
 
 bool seed_selection_from_native_scale(void *instance)
@@ -502,7 +502,7 @@ bool seed_selection_from_native_scale(void *instance)
     save_selection_cache(index);
     log_line("startup_selection_seed native=" + std::to_string(native_scale) +
         " index=" + std::to_string(index) +
-        " scale=" + std::to_string(k_render_scales[static_cast<std::size_t>(index)]));
+        " scale=" + std::to_string(g_render_scales[static_cast<std::size_t>(index)]));
     return true;
 }
 
@@ -565,7 +565,7 @@ bool is_scale_candidate(float value)
 {
     if (!std::isfinite(value))
         return false;
-    for (const float scale : k_render_scales)
+    for (const float scale : g_render_scales)
     {
         if (std::fabs(value - scale) <= 0.0001f)
             return true;
@@ -750,7 +750,7 @@ void * __fastcall hooked_get_text(void *instance)
     std::lock_guard lock(g_replacement_mutex);
     auto &replacement = g_label_replacements[static_cast<std::size_t>(index)];
     if (replacement == nullptr)
-        replacement = make_il2cpp_string(text, k_bridge_labels[static_cast<std::size_t>(index)]);
+        replacement = make_il2cpp_string(text, g_bridge_labels[static_cast<std::size_t>(index)].c_str());
     return replacement != nullptr ? replacement : text;
 }
 
@@ -764,20 +764,20 @@ bool apply_selected_render_scale(void *instance, const char *source)
     if (index < 0 && !seed_selection_from_native_scale(instance))
         return false;
     index = g_selected_index.load(std::memory_order_acquire);
-    if (index < 0 || index >= static_cast<std::int32_t>(k_render_scales.size()))
+    if (index < 0 || index >= static_cast<std::int32_t>(g_render_scales.size()))
         return false;
 
     const auto field = reinterpret_cast<std::uintptr_t>(instance) + scale_offset;
     if (!is_writable_address(reinterpret_cast<const void *>(field), sizeof(float)))
         return false;
 
-    *reinterpret_cast<float *>(field) = k_render_scales[static_cast<std::size_t>(index)];
+    *reinterpret_cast<float *>(field) = g_render_scales[static_cast<std::size_t>(index)];
     const auto previous = g_last_written_index.exchange(index, std::memory_order_acq_rel);
     if (previous != index)
     {
         log_line(std::string("render_scale_written source=") + source +
             " index=" + std::to_string(index) +
-            " scale=" + std::to_string(k_render_scales[static_cast<std::size_t>(index)]));
+            " scale=" + std::to_string(g_render_scales[static_cast<std::size_t>(index)]));
     }
     return true;
 }
@@ -919,14 +919,104 @@ DWORD WINAPI initialize_menu(void *)
         return 0;
     }
 
+    std::string scales_text;
+    for (std::size_t i = 0; i < g_render_scales.size(); ++i)
+    {
+        if (i != 0)
+            scales_text += ',';
+        scales_text += std::to_string(g_render_scales[i]);
+    }
     log_line("hook_ready mode=semantic_query update_inner_target=" + std::to_string(
         g_original_update_inner_target != nullptr ? 1 : 0) +
         " build_rva=0x" + hex_address(targets.build_rva) +
         " get_text_rva=0x" + hex_address(targets.get_text_rva) +
         " scale_offset=0x" + hex_address(targets.scale_offset) +
-        " scales=0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,0.999");
+        " scales=" + scales_text);
     return 0;
 }
+}
+
+// 2026-12-19（方案 B）：RenderScaleScales 解析/格式化，与默认档位共用规则：
+// 四舍五入到 3 位小数、去尾零但至少保留 1 位小数（"1.0" / "1.25" / "0.333"）。
+std::wstring format_render_scale_label(float scale)
+{
+    if (!std::isfinite(scale))
+        return L"0.0";
+    const long milli = std::lround(static_cast<double>(scale) * 1000.0);
+    const long whole = milli / 1000;
+    long frac = milli % 1000;
+    if (frac < 0)
+        frac = -frac;
+    std::wostringstream out;
+    out << whole << L'.';
+    if (frac == 0)
+    {
+        out << L'0';
+    }
+    else
+    {
+        wchar_t digits[4] {};
+        digits[0] = static_cast<wchar_t>(L'0' + frac / 100);
+        digits[1] = static_cast<wchar_t>(L'0' + (frac / 10) % 10);
+        digits[2] = static_cast<wchar_t>(L'0' + frac % 10);
+        digits[3] = L'\0';
+        int len = 3;
+        while (len > 1 && digits[len - 1] == L'0')
+            --len;
+        digits[len] = L'\0';
+        out << digits;
+    }
+    return out.str();
+}
+
+bool parse_render_scale_scales(const std::wstring &raw, std::array<float, 9> &out)
+{
+    std::array<float, 9> parsed {};
+    std::size_t count = 0;
+    std::size_t start = 0;
+    while (count < parsed.size())
+    {
+        const std::size_t comma = raw.find(L',', start);
+        const std::size_t end = comma == std::wstring::npos ? raw.size() : comma;
+        std::wstring token = raw.substr(start, end - start);
+        const auto is_space = [](wchar_t ch)
+        {
+            return ch == L' ' || ch == L'\t' || ch == L'\r' || ch == L'\n' || ch == 0x3000;
+        };
+        while (!token.empty() && is_space(token.front()))
+            token.erase(token.begin());
+        while (!token.empty() && is_space(token.back()))
+            token.pop_back();
+        if (token.empty())
+            return false;
+        wchar_t *parsed_end = nullptr;
+        const float value = std::wcstof(token.c_str(), &parsed_end);
+        if (parsed_end == nullptr || parsed_end == token.c_str())
+            return false;
+        while (*parsed_end != L'\0' && is_space(*parsed_end))
+            ++parsed_end;
+        if (*parsed_end != L'\0')
+            return false;
+        if (!std::isfinite(value) || value < 0.2f || value > 2.0f)
+            return false;
+        parsed[count++] = value;
+        if (comma == std::wstring::npos)
+            break;
+        start = comma + 1;
+    }
+    // 要求恰好 9 项（8 个逗号）：尾部逗号或第 10 项一律拒绝。
+    if (count != parsed.size())
+        return false;
+    std::size_t commas = 0;
+    for (const wchar_t ch : raw)
+    {
+        if (ch == L',')
+            ++commas;
+    }
+    if (commas != 8)
+        return false;
+    out = parsed;
+    return true;
 }
 
 bool detect_render_scale_menu_targets(HMODULE game_module, std::uint32_t fsr2_render_rva,
@@ -1275,7 +1365,8 @@ bool detect_render_scale_menu_targets(HMODULE game_module, std::uint32_t fsr2_re
 
 void initialize_render_scale_menu(HMODULE bridge_module, render_scale_menu_log_fn log_callback,
                                   bool enabled,
-                                  render_scale_menu_rva_provider_fn fsr2_render_rva_provider)
+                                  render_scale_menu_rva_provider_fn fsr2_render_rva_provider,
+                                  const std::array<float, 9> *custom_scales)
 {
     g_bridge_module = bridge_module;
     g_log_callback = log_callback;
@@ -1292,6 +1383,28 @@ void initialize_render_scale_menu(HMODULE bridge_module, render_scale_menu_log_f
 
     if (g_started.exchange(true, std::memory_order_acq_rel))
         return;
+    // 2026-12-19（方案 B）：在启动工作线程前一次性应用自定义 9 档并刷新标签；
+    // 之后 g_render_scales / g_bridge_labels 全程只读，热路径零锁。
+    std::array<float, 9> chosen = k_default_render_scales;
+    if (custom_scales != nullptr)
+    {
+        bool ok = true;
+        for (const float value : *custom_scales)
+        {
+            if (!std::isfinite(value) || value < 0.2f || value > 2.0f)
+            {
+                ok = false;
+                break;
+            }
+        }
+        if (ok)
+            chosen = *custom_scales;
+        else
+            log_line("custom_scales_invalid fallback=default");
+    }
+    g_render_scales = chosen;
+    for (std::size_t i = 0; i < g_bridge_labels.size(); ++i)
+        g_bridge_labels[i] = format_render_scale_label(g_render_scales[i]);
     g_shutdown_requested.store(false, std::memory_order_release);
     if (const HANDLE thread = CreateThread(nullptr, 0, initialize_menu, nullptr, 0, nullptr))
         CloseHandle(thread);

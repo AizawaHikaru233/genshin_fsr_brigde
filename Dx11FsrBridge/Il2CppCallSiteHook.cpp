@@ -73,6 +73,8 @@ std::mutex g_inst_mutex;
 // pending 环形槽溢出计数（4 槽满时覆盖最旧 token 是静默的）。
 // 每次"该槽位已有未消费 token 却被覆盖"时 +1；桥侧可据此判断环形是否不足。
 std::atomic_uint64_t g_pending_overflow { 0 };
+// 2026-12-19（1.0/超采样最小验证）：尺寸变化观测回调（默认空，仅桥安装时注册）。
+std::atomic<SizeChangeCallback> g_size_change_cb { nullptr };
 
 // 由 stub 调用的计数 + 参数捕获入口（rcx=this, rdx=context）。
 // 字段偏移（7.0，getter 字节实证）：jitter Vector2@0x24, m_FrameIndex int@0x50,
@@ -83,7 +85,8 @@ __declspec(noinline) void on_render_enter(void *this_ptr, void *context_ptr)
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     perf_probe::Scope perf_scope(perf_probe::Segment::il2cpp_observer);
 #endif
-    g_render_calls.fetch_add(1, std::memory_order_relaxed);
+    const std::uint64_t calls =
+        g_render_calls.fetch_add(1, std::memory_order_relaxed) + 1;
     if (this_ptr != nullptr && g_offsets.valid)
     {
         const auto *p = static_cast<const std::uint8_t *>(this_ptr);
@@ -109,6 +112,7 @@ __declspec(noinline) void on_render_enter(void *this_ptr, void *context_ptr)
         // g_inst_mutex，读方 last_params_for() 也在 g_inst_mutex 内读全局快照。
         // 若为全局快照另开一把锁，就会出现"读方持 A 求 B、写方持 B 求 A"的
         // **锁序反转**。共用一把锁可保证锁序唯一。
+        bool notify_size_change = false;
         {
             std::lock_guard lock(g_inst_mutex);
             const std::uint64_t generation =
@@ -137,9 +141,15 @@ __declspec(noinline) void on_render_enter(void *this_ptr, void *context_ptr)
             {
                 ++g_inst_count;
             }
-            if (g_inst_params[slot].instance != inst)
+            const bool is_new_inst = (g_inst_params[slot].instance != inst);
+            if (is_new_inst)
                 g_inst_params[slot] = PerInstanceParams {};
             PerInstanceParams &entry = g_inst_params[slot];
+            notify_size_change = is_new_inst ||
+                entry.params.render_w != cp.render_w ||
+                entry.params.render_h != cp.render_h ||
+                entry.params.display_w != cp.display_w ||
+                entry.params.display_h != cp.display_h;
             entry.instance = inst;
             entry.generation = generation;
             entry.params = cp;
@@ -153,6 +163,13 @@ __declspec(noinline) void on_render_enter(void *this_ptr, void *context_ptr)
             token.generation = generation;
             token.capture_tick = GetTickCount64();
             entry.next_pending = (entry.next_pending + 1u) % 4u;
+        }
+        // 锁外触发回调：绝不在持锁期间做日志 I/O。
+        if (notify_size_change)
+        {
+            const SizeChangeCallback cb = g_size_change_cb.load(std::memory_order_acquire);
+            if (cb != nullptr)
+                cb(cp.instance, cp.render_w, cp.render_h, cp.display_w, cp.display_h, calls);
         }
     }
 }
@@ -923,6 +940,7 @@ bool install(std::uint64_t exe_base, const Config &cfg, const char **out_reason)
 
 void shutdown()
 {
+    g_size_change_cb.store(nullptr, std::memory_order_release);
     const bool render_active = g_active.exchange(false, std::memory_order_acq_rel);
     const bool camera_active = g_camera_active.exchange(false, std::memory_order_acq_rel);
     const bool projection_active = g_projection_active.exchange(false, std::memory_order_acq_rel);
@@ -1077,7 +1095,8 @@ bool last_params_for(std::uint64_t instance, CapturedParams &out, std::uint64_t 
 
 bool latest_pending_render_token_for(std::uint64_t instance,
                                      std::uint32_t render_w, std::uint32_t render_h,
-                                     RenderToken &out)
+                                     RenderToken &out,
+                                     std::uint32_t display_w, std::uint32_t display_h)
 {
     std::lock_guard lock(g_inst_mutex);
     if (instance == 0 || render_w == 0 || render_h == 0)
@@ -1096,7 +1115,10 @@ bool latest_pending_render_token_for(std::uint64_t instance,
         {
             if (token.generation != 0 && token.generation < best_generation &&
                 token.capture_tick <= now && now - token.capture_tick <= 250 &&
-                token.params.render_w == render_w && token.params.render_h == render_h)
+                token.params.render_w == render_w && token.params.render_h == render_h &&
+                (display_w == 0 || display_h == 0 ||
+                 token.params.display_w == 0 || token.params.display_h == 0 ||
+                 (token.params.display_w == display_w && token.params.display_h == display_h)))
             {
                 best_generation = token.generation;
                 out = token;
@@ -1151,6 +1173,11 @@ std::uint64_t params_generation_for(std::uint64_t instance)
             return g_inst_params[i].generation;
     }
     return 0;
+}
+
+void set_size_change_callback(SizeChangeCallback cb)
+{
+    g_size_change_cb.store(cb, std::memory_order_release);
 }
 
 // ---- 2026-08-26（AA 修复）：相机参数捕获 ----

@@ -248,6 +248,11 @@ struct InstanceRes
     ID3D11Texture2D *depth_src_last = nullptr;
     // ---- PQ ↔ FP16 线性 HDR 链（Ffx12PqChain=1 且 R10G10B10A2 生效时）----
     bool pq_linear_active = false;
+    // 2026-12-19（超采样 1:1 AA）：FFX 上采样输出尺寸 = max(render, display)。
+    // render > display（如 2K 1.5 的 3840x2160 -> 2560x1440）时超分器按 render -> render
+    // (1.00x) 派发，输出后再由 D3D11 CS 下采样到 display 尺寸；等尺寸时 uw=dw、uh=dh。
+    std::uint32_t uw = 0, uh = 0;
+    bool downsample_needed = false;
     ComPtr<ID3D11ShaderResourceView> color_src_srv;
     ID3D11Texture2D *color_src_last = nullptr;
     ComPtr<ID3D11UnorderedAccessView> color_share_uav;
@@ -455,6 +460,9 @@ ComPtr<ID3D11ComputeShader> g_depth_motion_stencil_reactive_cs;
 // ST.2084 PQ ↔ 线性 HDR FP16 编解码 CS（Ffx12PqChain=1 且输入/输出为 R10G10B10A2 时使用）。
 ComPtr<ID3D11ComputeShader> g_pq_decode_cs;
 ComPtr<ID3D11ComputeShader> g_pq_encode_cs;
+// 2026-12-19（超采样 1:1 AA）：Lanczos2 下采样 CS（SDR 通用与 HDR 线性+PQ 编码两变体）。
+ComPtr<ID3D11ComputeShader> g_downsample_cs;
+ComPtr<ID3D11ComputeShader> g_downsample_pq_encode_cs;
 bool g_motion_deadzone = false;                  // =true 用死区变体（微小 motion 归零）
 // P2 诊断（**默认关**，由桥的 Ffx12SingleInstanceDiag 打开）：池重建 / context 重建留痕。
 // 上限 32 条：g_sdk_messages 是 8192 字符的累积缓冲，不设上限会把其它消息挤掉。
@@ -967,13 +975,26 @@ bool is_r10_color_format(DXGI_FORMAT fmt)
     return fmt == DXGI_FORMAT_R10G10B10A2_TYPELESS || fmt == DXGI_FORMAT_R10G10B10A2_UNORM;
 }
 
-// 输出 PQ 编码 + 拷贝回游戏输出纹理（Ffx12PqChain=1 的 pq_linear_active 实例专用）。
-// 先保存当前 CS / SRV[0] / UAV[0]，派发 8x8 CS 将线性 FP16 转回 R10G10B10A2 PQ，
-// 再还原上下文并 CopyResource 到游戏 output_target。
-void encode_pq_output_d11(ID3D11DeviceContext *ctx, InstanceRes &r, ID3D11Texture2D *output_target)
+// 输出后处理（PQ 编码 / 超采样下采样）+ 拷贝回游戏输出纹理。
+// 实例处于 pq_linear_active 或 downsample_needed 时走本函数：
+//   pq_linear_active && downsample_needed -> g_downsample_pq_encode_cs（线性空间 Lanczos2 下采样 + ST.2084 编码）
+//   pq_linear_active                     -> g_pq_encode_cs（1:1 display 的 ST.2084 编码）
+//   downsample_needed                    -> g_downsample_cs（SDR Lanczos2 下采样）
+// 先保存当前 CS / SRV[0] / UAV[0]，派发 8x8 CS，恢复上下文后 CopyResource 到游戏 output_target。
+void finalize_output_d11(ID3D11DeviceContext *ctx, InstanceRes &r, ID3D11Texture2D *output_target)
 {
-    if (ctx == nullptr || output_target == nullptr || !r.output_linear_srv || !r.output_pq_uav ||
-        !g_pq_encode_cs || !r.tex_output_pq_d11)
+    if (ctx == nullptr || output_target == nullptr)
+        return;
+    ID3D11ComputeShader *cs = nullptr;
+    if (r.pq_linear_active && r.downsample_needed)
+        cs = g_downsample_pq_encode_cs.Get();
+    else if (r.pq_linear_active)
+        cs = g_pq_encode_cs.Get();
+    else if (r.downsample_needed)
+        cs = g_downsample_cs.Get();
+    else
+        return;
+    if (cs == nullptr || !r.output_linear_srv || !r.output_pq_uav || !r.tex_output_pq_d11)
         return;
     ComPtr<ID3D11ComputeShader> prev_cs;
     ctx->CSGetShader(&prev_cs, nullptr, nullptr);
@@ -984,7 +1005,7 @@ void encode_pq_output_d11(ID3D11DeviceContext *ctx, InstanceRes &r, ID3D11Textur
 
     ID3D11ShaderResourceView *srvs[1] = { r.output_linear_srv.Get() };
     ID3D11UnorderedAccessView *uavs[1] = { r.output_pq_uav.Get() };
-    ctx->CSSetShader(g_pq_encode_cs.Get(), nullptr, 0);
+    ctx->CSSetShader(cs, nullptr, 0);
     ctx->CSSetShaderResources(0, 1, srvs);
     ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
     ctx->Dispatch((r.dw + 7u) / 8u, (r.dh + 7u) / 8u, 1u);
@@ -1771,18 +1792,27 @@ bool ensure_pool(const FrameInput &input, SdkContext &sc)
     const bool want_pq_hdr = g_use_pq_chain &&
         g_swapchain_hdr.load(std::memory_order_acquire) &&
         g_pq_decode_cs != nullptr && g_pq_encode_cs != nullptr;
+    // 2026-12-19（超采样 1:1 AA）：上采样输出尺寸 = max(render, display)。
+    // render > display（如 2K 1.5 的 3840x2160 -> 2560x1440）时超分器按 render -> render (1.00x)
+    // 输出到 render 尺寸共享纹理，再由 D3D11 CS（Lanczos2）下采样到 display 尺寸后写回游戏输出。
+    const std::uint32_t uw = (input.render_w > input.display_w) ? input.render_w : input.display_w;
+    const std::uint32_t uh = (input.render_h > input.display_h) ? input.render_h : input.display_h;
+    const bool want_downsample = (uw != input.display_w || uh != input.display_h);
     const bool want_pq_active_pool = want_pq_hdr &&
         is_r10_color_format(r.in_color_fmt) && is_r10_color_format(r.in_output_fmt);
+    const bool want_output_post = want_pq_active_pool || want_downsample;
     const bool pool_ok =
         r.tex_color.d11 != nullptr &&
         (!g_gpu_interop_ready ||
          (r.tex_depth_share.d11 != nullptr && r.tex_motion_cvt_share.d11 != nullptr && r.tex_output.d11 != nullptr)) &&
         r.rw == input.render_w && r.rh == input.render_h &&
         r.dw == input.display_w && r.dh == input.display_h &&
+        r.uw == uw && r.uh == uh && r.downsample_needed == want_downsample &&
         r.pq_linear_active == want_pq_active_pool &&
-        (!r.pq_linear_active ||
-         (r.color_share_uav != nullptr && r.output_linear_srv != nullptr &&
-          r.tex_output_pq_d11 != nullptr && r.output_pq_uav != nullptr));
+        (!r.pq_linear_active || r.color_share_uav != nullptr) &&
+        (!want_output_post ||
+         (r.output_linear_srv != nullptr && r.tex_output_pq_d11 != nullptr &&
+          r.output_pq_uav != nullptr));
     if (pool_ok)
         return true;
     // 诊断（默认关）：重建频率/原因。size change ⇒ 下一帧 FSR context 也会被重建
@@ -1837,6 +1867,9 @@ bool ensure_pool(const FrameInput &input, SdkContext &sc)
         r.rh = input.render_h;
         r.dw = input.display_w;
         r.dh = input.display_h;
+        r.uw = uw;
+        r.uh = uh;
+        r.downsample_needed = want_downsample;
         // 全局镜像（诊断/dead path 用；live 路径一律读 r.*）
         g_input_color_fmt = color_fmt;
         g_input_depth_fmt = depth_fmt;
@@ -1883,24 +1916,42 @@ bool ensure_pool(const FrameInput &input, SdkContext &sc)
                                                           DXGI_FORMAT_R8_UNORM,
                                                           D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE);
         // 共享输出（FFX UAV 输出目标；随后 D3D11 GPU CopyResource 回游戏输出）
-        r.tex_output.d11 = make_shared_texture_nt(input.display_w, input.display_h, eff_output_fmt,
+        // 2026-12-19：尺寸取 uw/uh=max(render, display)；超采样时先写到 render 尺寸，再由 finalize_output_d11 下采样。
+        r.tex_output.d11 = make_shared_texture_nt(uw, uh, eff_output_fmt,
                                                   D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE);
         r.tex_color.w = r.tex_depth_share.w = r.tex_motion_cvt_share.w = r.tex_reactive_share.w = input.render_w;
         r.tex_color.h = r.tex_depth_share.h = r.tex_motion_cvt_share.h = r.tex_reactive_share.h = input.render_h;
-        r.tex_output.w = input.display_w;
-        r.tex_output.h = input.display_h;
+        r.tex_output.w = uw;
+        r.tex_output.h = uh;
         if (!r.tex_color.d11 || !r.tex_depth_share.d11 ||
             !r.tex_motion_cvt_share.d11 || !r.tex_reactive_share.d11 || !r.tex_output.d11)
+        {
+            release_instance_res(sc);
             return false;
+        }
         if (!open_shared_nt(r.tex_color) ||
             !open_shared_nt(r.tex_depth_share) || !open_shared_nt(r.tex_motion_cvt_share) ||
             !open_shared_nt(r.tex_reactive_share) || !open_shared_nt(r.tex_output))
-            return false;
-        if (want_pq_linear)
         {
-            // 线性 FP16 共享颜色的 UAV（PQ 解码 CS 写）与线性 FP16 输出的 SRV（PQ 编码 CS 读），
-            // 以及本地 R10G10B10A2 输出纹理（PQ 编码 CS 写 → CopyResource 回游戏输出）。
-            // 任一视图/纹理创建失败都必须清理已半初始化资源，避免残留池状态被下一帧 pool_ok 复用。
+            release_instance_res(sc);
+            return false;
+        }
+        // 超采样下采样 CS 缺失时必须 fail-open：pool_ok=false 下一帧会不断重建且
+        // 超分器已按合法尺寸派发，但无法写回 display 目标，宁可拒绝本帧也不输出脏画面。
+        if (want_downsample &&
+            (want_pq_linear ? g_downsample_pq_encode_cs.Get() == nullptr : g_downsample_cs.Get() == nullptr))
+        {
+            sdk_note(L"supersample downsample cs unavailable pq=%d", want_pq_linear ? 1 : 0);
+            release_instance_res(sc);
+            return false;
+        }
+        if (want_pq_linear || want_downsample)
+        {
+            // 2026-12-19（超采样 1:1 AA）：解耦视图创建依赖。
+            //   pq_linear_active  → color_share_uav（PQ 解码 CS 写）
+            //   pq_linear || downsample → output_linear_srv（输出 FFX 写后给 CS 读）、
+            //     tex_output_pq_d11 + output_pq_uav（CS 写 display 尺寸纹理后 CopyResource 回游戏输出）。
+            if (want_pq_linear)
             {
                 D3D11_UNORDERED_ACCESS_VIEW_DESC uav {};
                 uav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -1915,7 +1966,7 @@ bool ensure_pool(const FrameInput &input, SdkContext &sc)
             }
             {
                 D3D11_SHADER_RESOURCE_VIEW_DESC srv {};
-                srv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                srv.Format = want_pq_linear ? DXGI_FORMAT_R16G16B16A16_FLOAT : output_enc_format_for(output_fmt);
                 srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
                 srv.Texture2D.MipLevels = 1;
                 if (FAILED(g_d11dev->CreateShaderResourceView(r.tex_output.d11.Get(), &srv,
@@ -1943,7 +1994,7 @@ bool ensure_pool(const FrameInput &input, SdkContext &sc)
                     return false;
                 }
                 D3D11_UNORDERED_ACCESS_VIEW_DESC uav {};
-                uav.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+                uav.Format = output_enc_format_for(output_fmt);
                 uav.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
                 if (FAILED(g_d11dev->CreateUnorderedAccessView(r.tex_output_pq_d11.Get(), &uav,
                                                                &r.output_pq_uav)) ||
@@ -1953,8 +2004,17 @@ bool ensure_pool(const FrameInput &input, SdkContext &sc)
                     return false;
                 }
             }
-            sdk_note(L"pq_linear_chain active: R10G10B10A2(PQ) <-> FP16(scRGB 80nit=1.0) %ux%u->%ux%u",
-                     input.render_w, input.render_h, input.display_w, input.display_h);
+            if (want_downsample)
+            {
+                sdk_note(L"supersample_aa_chain active: render=%ux%u upscale=%ux%u->display=%ux%u pq=%d",
+                         input.render_w, input.render_h, uw, uh, input.display_w, input.display_h,
+                         want_pq_linear ? 1 : 0);
+            }
+            if (want_pq_linear)
+            {
+                sdk_note(L"pq_linear_chain active: R10G10B10A2(PQ) <-> FP16(scRGB 80nit=1.0) %ux%u->%ux%u upsample=%ux%u",
+                         input.render_w, input.render_h, input.display_w, input.display_h, uw, uh);
+            }
         }
         // 共享深度 UAV（CS 输出目标；纹理固定，视图建一次）
         if (!r.depth_share_uav)
@@ -2160,7 +2220,8 @@ bool create_context(SdkContext &sc)
         return true;
     // P2：maxRenderSize/maxUpscaleSize 取自**本实例**的池（原先取全局镜像，多实例下会
     // 拿到"上一个派发实例"的尺寸 ⇒ 建出尺寸不符的 context）。
-    if (sc.res.rw == 0 || sc.res.rh == 0 || sc.res.dw == 0 || sc.res.dh == 0)
+    if (sc.res.rw == 0 || sc.res.rh == 0 || sc.res.dw == 0 || sc.res.dh == 0 ||
+        sc.res.uw == 0 || sc.res.uh == 0)
         return false;
 
     if (!g_runtime.create || g_sdk_version_id == 0)
@@ -2179,7 +2240,9 @@ bool create_context(SdkContext &sc)
     desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
     desc.header.pNext = &backend.header;
     desc.maxRenderSize = {sc.res.rw, sc.res.rh};
-    desc.maxUpscaleSize = {sc.res.dw, sc.res.dh};
+    // 2026-12-19（超采样 1:1 AA）：maxUpscaleSize 必须是上采样输出尺寸 max(render, display)。
+    // render > display 时 FSR4 按 render -> render (1.00x) 派发，否则 SDK 会拒绝 maxUpscaleSize < renderSize。
+    desc.maxUpscaleSize = {sc.res.uw, sc.res.uh};
     desc.fpMessage = sdk_message_cb;
     // 游戏深度为逆深度（0=far，透视编码）：必须翻转 FSR2 的深度假设，否则
     // disocclusion/depth-clip 全反 → 历史每帧被拒 → 输出退化为单帧放大（无 AA + 抖动）。
@@ -2713,7 +2776,7 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
     const char *zc_out_reason = "off";
     DXGI_FORMAT zc_out_enc = DXGI_FORMAT_UNKNOWN;
     bool zc_out_req = false;
-    ID3D12Resource *const zc_out = r.pq_linear_active
+    ID3D12Resource *const zc_out = (r.pq_linear_active || r.downsample_needed)
         ? nullptr
         : zc_output_resolve(r, input, zc_out_req, zc_out_reason, zc_out_enc);
     if (zc_out_req)
@@ -2915,8 +2978,8 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
         // 说明（诚实记录）：帧数收益尚未经无诊断构建 + PresentMon 实测。
         if (input.output_target && zc_out == nullptr)
         {
-            if (r.pq_linear_active)
-                encode_pq_output_d11(game_context, r, input.output_target);
+            if (r.pq_linear_active || r.downsample_needed)
+                finalize_output_d11(game_context, r, input.output_target);
             else
                 game_context->CopyResource(input.output_target, r.tex_output.d11.Get());
         }
@@ -3010,8 +3073,8 @@ bool finish_instance(SdkContext &sc)
 #endif
     if (output && r.tex_output.d11)
     {
-        if (r.pq_linear_active)
-            encode_pq_output_d11(game_context, r, output);
+        if (r.pq_linear_active || r.downsample_needed)
+            finalize_output_d11(game_context, r, output);
         else
             game_context->CopyResource(output, r.tex_output.d11.Get());
     }
@@ -3117,6 +3180,8 @@ void release_instance_res(SdkContext &sc)
     r.tex_output_pq_d11.Reset();
     r.output_pq_uav.Reset();
     r.pq_linear_active = false;
+    r.uw = r.uh = 0;
+    r.downsample_needed = false;
     r.motion_src_srv.Reset();
     r.motion_src_last = nullptr;
     r.depth_cb.Reset();
@@ -3487,6 +3552,43 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
                     sdk_note(L"pq encode cs compile/create failed");
                 }
             }
+            // 2026-12-19（超采样 1:1 AA）：Lanczos2 下采样 CS（SDR 通用与 HDR 线性+PQ 编码两变体）。
+            // 失败不阻断 setup_ok：超采样路径在 ensure_pool 会因 CS 缺失而 fail-open。
+            {
+                ComPtr<ID3DBlob> blob_ds, err_ds;
+                if (SUCCEEDED(D3DCompile(g_downsample_d11_hlsl, std::strlen(g_downsample_d11_hlsl),
+                                         "ffx12_downsample", nullptr, nullptr, "main", "cs_5_0", 0, 0,
+                                         &blob_ds, &err_ds)) &&
+                    blob_ds &&
+                    SUCCEEDED(g_d11dev->CreateComputeShader(blob_ds->GetBufferPointer(),
+                                                            blob_ds->GetBufferSize(), nullptr,
+                                                            &g_downsample_cs)) &&
+                    g_downsample_cs)
+                    sdk_note(L"downsample cs ready: Lanczos2 SDR");
+                else
+                {
+                    g_downsample_cs.Reset();
+                    sdk_note(L"downsample cs compile/create failed");
+                }
+            }
+            {
+                ComPtr<ID3DBlob> blob_dsp, err_dsp;
+                if (SUCCEEDED(D3DCompile(g_downsample_pq_encode_d11_hlsl,
+                                         std::strlen(g_downsample_pq_encode_d11_hlsl),
+                                         "ffx12_downsample_pq_encode", nullptr, nullptr, "main",
+                                         "cs_5_0", 0, 0, &blob_dsp, &err_dsp)) &&
+                    blob_dsp &&
+                    SUCCEEDED(g_d11dev->CreateComputeShader(blob_dsp->GetBufferPointer(),
+                                                            blob_dsp->GetBufferSize(), nullptr,
+                                                            &g_downsample_pq_encode_cs)) &&
+                    g_downsample_pq_encode_cs)
+                    sdk_note(L"downsample pq encode cs ready: Lanczos2 + ST.2084");
+                else
+                {
+                    g_downsample_pq_encode_cs.Reset();
+                    sdk_note(L"downsample pq encode cs compile/create failed");
+                }
+            }
         }
         if (setup_ok)
         {
@@ -3732,6 +3834,8 @@ void shutdown()
     g_depth_motion_stencil_reactive_cs.Reset();
     g_pq_decode_cs.Reset();
     g_pq_encode_cs.Reset();
+    g_downsample_cs.Reset();
+    g_downsample_pq_encode_cs.Reset();
     g_shared_fence.Reset();
     g_shared_fence11.Reset();
     g_d11_5.Reset();
@@ -3844,6 +3948,8 @@ void recover_device_removed_locked()
     g_depth_motion_stencil_reactive_cs.Reset();
     g_pq_decode_cs.Reset();
     g_pq_encode_cs.Reset();
+    g_downsample_cs.Reset();
+    g_downsample_pq_encode_cs.Reset();
     g_gpu_interop_ready = false;
     g_shared_fence_value = 0;
     g_d12dev.Reset();
@@ -3907,6 +4013,10 @@ bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::u
             return false;
         if (input.render_w == 0 || input.render_h == 0 ||
             input.display_w == 0 || input.display_h == 0)
+            return false;
+        // 2026-12-19（超采样 1:1 AA）：NGX（DLSS/XeSS）暂不支持 render > display 的超采样 1:1 AA 下采样链路，
+        // 此处 fail-open 避免把非法尺寸（>maxUpscaleSize）传给 DLSS/XeSS；后续步骤再接入 NGX 侧。
+        if (input.render_w > input.display_w || input.render_h > input.display_h)
             return false;
 
         // ★ 这里只有这一行。初始化在 ngx::dispatch 内部完成（懒初始化）。
