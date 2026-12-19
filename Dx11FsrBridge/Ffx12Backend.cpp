@@ -4014,10 +4014,6 @@ bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::u
         if (input.render_w == 0 || input.render_h == 0 ||
             input.display_w == 0 || input.display_h == 0)
             return false;
-        // 2026-12-19（超采样 1:1 AA）：NGX（DLSS/XeSS）暂不支持 render > display 的超采样 1:1 AA 下采样链路，
-        // 此处 fail-open 避免把非法尺寸（>maxUpscaleSize）传给 DLSS/XeSS；后续步骤再接入 NGX 侧。
-        if (input.render_w > input.display_w || input.render_h > input.display_h)
-            return false;
 
         // ★ 这里只有这一行。初始化在 ngx::dispatch 内部完成（懒初始化）。
         //   不得在此调 ngx::init —— 公开 init() 已在计划第十稿取消。

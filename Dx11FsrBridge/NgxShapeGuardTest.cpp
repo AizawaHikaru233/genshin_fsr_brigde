@@ -1754,10 +1754,10 @@ bool check_t6(const Sources &src, Ctx &c)
 //                                        std::uint32_t display_w, std::uint32_t display_h,
 //                                        bool log_decision)
 //   c. 调用形态（= 剥后的行 - 定义行）恰好 3 处（基线 3），且每处实参文本必须是
-//      "inst.rw, inst.rh, inst.dw, inst.dh, true" 或 "inst.rw, inst.rh, inst.dw, inst.dh, false"
+//      "inst.rw, inst.rh, inst.uw, inst.uh, true" 或 "inst.rw, inst.rh, inst.uw, inst.uh, false"
 //      （即 5 个实参的名字与顺序固定，只允许末位真假不同）；
 //   d. 上述 3 处里 true 恰 1 处、false 恰 2 处（基线 1 / 2）。
-// 自证负例：--selfcheck 的 N8（把某调用点的 dw/dh 对调）让 c 红；N12（定义侧形参对调）让 b2 红。
+// 自证负例：--selfcheck 的 N8（把某调用点的 uw/uh 对调）让 c 红；N12（定义侧形参对调）让 b2 红。
 // ===========================================================================
 bool extract_call_args(const std::string &line, std::string &args)
 {
@@ -1776,8 +1776,8 @@ bool extract_call_args(const std::string &line, std::string &args)
 bool check_t7(const Sources &src, Ctx &c)
 {
     const char *kCall = "resolve_create_quality(";
-    const char *kArgsTrue = "inst.rw, inst.rh, inst.dw, inst.dh, true";
-    const char *kArgsFalse = "inst.rw, inst.rh, inst.dw, inst.dh, false";
+    const char *kArgsTrue = "inst.rw, inst.rh, inst.uw, inst.uh, true";
+    const char *kArgsFalse = "inst.rw, inst.rh, inst.uw, inst.uh, false";
     const char *kDefNorm =
         "static int resolve_create_quality(std::uint32_t render_w, std::uint32_t render_h, "
         "std::uint32_t display_w, std::uint32_t display_h, bool log_decision)";
@@ -1898,7 +1898,7 @@ bool check_t7(const Sources &src, Ctx &c)
         else
         {
             char buf[448];
-            std::snprintf(buf, sizeof(buf), "第 %zu 行实参文本不符（基线为 inst.rw, inst.rh, inst.dw, inst.dh, true/false）: %s",
+            std::snprintf(buf, sizeof(buf), "第 %zu 行实参文本不符（基线为 inst.rw, inst.rh, inst.uw, inst.uh, true/false）: %s",
                           i + 1, args.c_str());
             c.bad("T-7", buf);
             ok = false;
@@ -4820,8 +4820,8 @@ bool apply_mutation(int n, Sources &src, std::string &err)
     }
     case 8:
         return replace_in_line(src.raw[F_BACKEND],
-                               "pq != resolve_create_quality(inst.rw, inst.rh, inst.dw, inst.dh, false)", nullptr,
-                               "inst.rw, inst.rh, inst.dw, inst.dh", "inst.rw, inst.rh, inst.dh, inst.dw", err);
+                               "pq != resolve_create_quality(inst.rw, inst.rh, inst.uw, inst.uh, false)", nullptr,
+                               "inst.rw, inst.rh, inst.uw, inst.uh", "inst.rw, inst.rh, inst.uh, inst.uw", err);
     case 9:
     {
         size_t idx = 0;

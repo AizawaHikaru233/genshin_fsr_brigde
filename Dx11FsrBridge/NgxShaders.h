@@ -14,8 +14,11 @@ using LogErrorFn = void (*)(const wchar_t *, ...);
 
 bool ensure_shaders(ID3D11Device *dev, bool use_reactive, LogErrorFn log_err);
 bool ensure_pq_shaders(ID3D11Device *dev, LogErrorFn log_err);
+bool ensure_downsample_shaders(ID3D11Device *dev, bool pq_linear, LogErrorFn log_err);
 bool merged_available() noexcept;
 bool pq_available() noexcept;
+bool downsample_available() noexcept;
+bool downsample_pq_available() noexcept;
 void on_device_lost() noexcept;
 void detach_on_process_exit() noexcept;
 
@@ -55,5 +58,15 @@ bool dispatch_pq_encode_cs(ID3D11DeviceContext *ctx,
                            ID3D11ShaderResourceView *output_srv,
                            ID3D11UnorderedAccessView *output_pq_uav,
                            std::uint32_t dw, std::uint32_t dh);
+// 2026-12-19：超采样 AA（>=1.0）Lanczos2 下采样 CS（SDR 通用与 HDR 线性+ST.2084 编解码合一）。
+// 派发尺寸为目标 display 尺寸 dw×dh；失败（空指针/无 CS/零尺寸）返回 false。
+bool dispatch_downsample_cs(ID3D11DeviceContext *ctx,
+                            ID3D11ShaderResourceView *output_srv,
+                            ID3D11UnorderedAccessView *output_dst_uav,
+                            std::uint32_t dw, std::uint32_t dh);
+bool dispatch_downsample_pq_encode_cs(ID3D11DeviceContext *ctx,
+                                      ID3D11ShaderResourceView *output_srv,
+                                      ID3D11UnorderedAccessView *output_pq_uav,
+                                      std::uint32_t dw, std::uint32_t dh);
 
 } // namespace ngxshaders

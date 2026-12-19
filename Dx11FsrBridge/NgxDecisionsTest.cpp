@@ -3046,6 +3046,54 @@ bool run_decision_selftest(const std::string &dir)
         }
     }
 
+    // A-6-M17（2026-12-19）：超采样下采样生效时输出方向零拷贝旁路被改成 true（会绕过 Lanczos2 下采样）。
+    {
+        std::vector<std::string> fails;
+        std::string err;
+        const bool only_one = run_ledger_mutation(
+            dir,
+            "    else if (inst.downsample_needed)\n    {\n"
+            "        inst.zc_out_ok     = false;\n"
+            "        inst.zc_reason_out = L\"downsample\";\n    }",
+            "    else if (inst.downsample_needed)\n    {\n"
+            "        inst.zc_out_ok     = true;\n"
+            "        inst.zc_reason_out = L\"downsample\";\n    }", fails, err);
+        if (!err.empty())
+            std::printf("  [A-6-M17] 变异载入失败：%s\n", err.c_str());
+        std::printf("  [A-6-M17] 账本失败=%zu（期望恰好 1 条）\n", fails.size());
+        expect_red(fails, "cand=A-6", "expected=1 actual=0",
+                   "downsample",
+                   "A-6-M17 超采样下采样输出零拷贝旁路失效");
+        if (!only_one && !fails.empty())
+        {
+            ++failures;
+            std::printf("  FAIL [A-6-M17] 只红这一条：实测 %zu 条\n", fails.size());
+        }
+    }
+
+    // A-6-M18（2026-12-19）：dispatch_step_eval 输出后处理守卫漏掉 inst.downsample_needed（SDR 超采样会跳过下采样）。
+    {
+        std::vector<std::string> fails;
+        std::string err;
+        const bool only_one = run_ledger_mutation(
+            dir,
+            "        if (inst.pq_linear_active || inst.downsample_needed)\n"
+            "            pq_encode_ok = finalize_output_d11(ctx, in.output_target, odesc, inst);",
+            "        if (inst.pq_linear_active)\n"
+            "            pq_encode_ok = finalize_output_d11(ctx, in.output_target, odesc, inst);", fails, err);
+        if (!err.empty())
+            std::printf("  [A-6-M18] 变异载入失败：%s\n", err.c_str());
+        std::printf("  [A-6-M18] 账本失败=%zu（期望恰好 1 条）\n", fails.size());
+        expect_red(fails, "cand=A-6", "expected=1 actual=0",
+                   "finalize_output_d11",
+                   "A-6-M18 输出后处理守卫漏掉 downsample_needed");
+        if (!only_one && !fails.empty())
+        {
+            ++failures;
+            std::printf("  FAIL [A-6-M18] 只红这一条：实测 %zu 条\n", fails.size());
+        }
+    }
+
     std::printf("=== selfcheck: %d checks, %d failures ===\n", checks, failures);
     if (failures == 0)
         std::printf("ALL PASS\n");
@@ -3413,6 +3461,10 @@ const std::vector<SideEffectEntry> kSideEffects = {
      "        inst.zc_out_ok     = false;\n"
      "        inst.zc_reason_in  = L\"pq_chain\";\n"
      "        inst.zc_reason_out = L\"pq_chain\";\n    }", 1, "E-2"},
+    {"A-6", "dispatch_step_zerocopy（超采样下采样旁路输出零拷贝）",
+     "    else if (inst.downsample_needed)\n    {\n"
+     "        inst.zc_out_ok     = false;\n"
+     "        inst.zc_reason_out = L\"downsample\";\n    }", 1, "E-2"},
     // ★ 2026-12-05（§26）：重试闸门守卫原先不在任何条目里 —— 改成 `if (true)` 全套仍绿（实测）。
     //   块首语句 `CreateFeatureInputKey now_key;` 在 8 行注释之后（剥注释后是 8 个空格的空白行），与守卫**不连续**，
     //   故本条只能钉到 `{`；该语句本身已由本数组的 dispatch 条目单独钉住（实字符开头、不钉行首缩进）。
@@ -3483,9 +3535,9 @@ const std::vector<SideEffectEntry> kSideEffects = {
     //   守卫的取反 / 恒真化、语句的实参互换、语句移出守卫块，现分别由 A-6-M9 / M10 / M11 抓住。
     {"A-6", "dispatch_step_eval @ ca9f103:6709-6710（输出方向回写守卫 + {；取反 / 恒真化即消失）",
      "    if (!inst.zc_out_ok)\n    {", 1, "E-2"},
-    {"A-6", "dispatch_step_eval（输出方向 PQ 编码调用；接收 bool 返回值）",
-     "        if (inst.pq_linear_active)\n"
-     "            pq_encode_ok = encode_pq_output_d11(ctx, in.output_target, odesc, inst);", 1, "E-2"},
+    {"A-6", "dispatch_step_eval（输出方向 PQ 编码/超采样下采样后处理调用；接收 bool 返回值）",
+     "        if (inst.pq_linear_active || inst.downsample_needed)\n"
+     "            pq_encode_ok = finalize_output_d11(ctx, in.output_target, odesc, inst);", 1, "E-2"},
     // ★ 这条**故意**以空白开头（12 空格），与上面 ① 类条目的风格相反 —— 它要证明的是「语句归属这个
     //   守卫块」，而账本只做字面匹配、拿不到结构信息 ⇒ 行首缩进是唯一能表达归属的文本特征。
     //   以空白开头的子串会被**强制行首锚定**（见 stmt_blank_kind / count_stmt），缩进一变就视同这段

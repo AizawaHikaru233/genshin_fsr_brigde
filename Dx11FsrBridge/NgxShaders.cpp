@@ -24,6 +24,9 @@ ComPtr<ID3D11ComputeShader> g_motion_cs_no_reactive;
 // 2026-12-19：ST.2084 PQ ↔ scRGB 线性 FP16（80 nit = 1.0）编解码 CS（可选，失败不锁存后端）。
 ComPtr<ID3D11ComputeShader> g_pq_decode_cs;
 ComPtr<ID3D11ComputeShader> g_pq_encode_cs;
+// 2026-12-19：超采样 AA（>=1.0）Lanczos2 下采样 CS（SDR 通用与 HDR 线性+ST.2084 独立锁存）。
+ComPtr<ID3D11ComputeShader> g_downsample_cs;
+ComPtr<ID3D11ComputeShader> g_downsample_pq_encode_cs;
 // ★ 实际生效的选型（编译成功 ∧ 配置关）；init 期定，每帧只读。
 bool g_merged_2uav = false;
 // 2026-12-06：命名按**实际绑定的 UAV 张数**取 —— true ⇒ 只绑 motion 一张（无 reactive 变体），
@@ -35,6 +38,11 @@ bool g_shader_object_failed = false;    // CreateComputeShader 设备对象失�
 // 2026-12-19：PQ 编解码 CS 按需懒编译状态（与必选 CS 解耦，失败绝不锁存后端）。
 bool g_pq_compile_failed = false;       // 编译输入不变；进程生命周期锁存，不因设备重建清除
 bool g_pq_attempted = false;            // 设备级已尝试标志；on_device_lost / detach 清 false
+// 2026-12-19：SDR 与 HDR 下采样 CS 各自独立锁存，互不连坐且不置 g_shader_*_failed。
+bool g_downsample_compile_failed = false;
+bool g_downsample_attempted = false;
+bool g_downsample_pq_compile_failed = false;
+bool g_downsample_pq_attempted = false;
 
 enum class CsBuildResult
 {
@@ -93,6 +101,49 @@ CsBuildResult compile_cs(ID3D11Device *dev, ngxshaders::LogErrorFn log_err,
         return CsBuildResult::CreateFailed;
     }
     return CsBuildResult::Ok;
+}
+
+// 2026-12-19：统一 4 个单 SRV / 单 UAV CS 派发（PQ 解码/编码、SDR 下采样、HDR 下采样+PQ 编码）。
+// 保存并恢复 prev_cs / prev_srv[0] / prev_uav[0]；全部使用 .GetAddressOf() 避免对 ComPtr 取址误置空。
+bool dispatch_1srv_1uav_cs(ID3D11DeviceContext *ctx,
+                           ID3D11ComputeShader *cs,
+                           ID3D11ShaderResourceView *srv,
+                           ID3D11UnorderedAccessView *uav,
+                           std::uint32_t w, std::uint32_t h)
+{
+    if (ctx == nullptr || cs == nullptr || srv == nullptr || uav == nullptr || w == 0 || h == 0)
+        return false;
+
+    ComPtr<ID3D11ComputeShader> prev_cs;
+    ctx->CSGetShader(prev_cs.GetAddressOf(), nullptr, nullptr);
+    ComPtr<ID3D11ShaderResourceView> prev_srv;
+    ctx->CSGetShaderResources(0, 1, prev_srv.GetAddressOf());
+    ComPtr<ID3D11UnorderedAccessView> prev_uav;
+    ctx->CSGetUnorderedAccessViews(0, 1, prev_uav.GetAddressOf());
+
+    ctx->CSSetShader(cs, nullptr, 0);
+    ID3D11ShaderResourceView *srvs[1] = { srv };
+    ctx->CSSetShaderResources(0, 1, srvs);
+    ID3D11UnorderedAccessView *uavs[1] = { uav };
+    ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+    ctx->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+
+    ID3D11UnorderedAccessView *null_uavs[1] = { nullptr };
+    ctx->CSSetUnorderedAccessViews(0, 1, null_uavs, nullptr);
+    ID3D11ShaderResourceView *null_srvs[1] = { nullptr };
+    ctx->CSSetShaderResources(0, 1, null_srvs);
+    if (prev_srv)
+    {
+        ID3D11ShaderResourceView *restore_srvs[1] = { prev_srv.Get() };
+        ctx->CSSetShaderResources(0, 1, restore_srvs);
+    }
+    if (prev_uav)
+    {
+        ID3D11UnorderedAccessView *restore_uavs[1] = { prev_uav.Get() };
+        ctx->CSSetUnorderedAccessViews(0, 1, restore_uavs, nullptr);
+    }
+    ctx->CSSetShader(prev_cs.Get(), nullptr, 0);
+    return true;
 }
 
 } // namespace
@@ -230,6 +281,41 @@ bool ensure_pq_shaders(ID3D11Device *dev, LogErrorFn log_err)
     return true;
 }
 
+bool ensure_downsample_shaders(ID3D11Device *dev, bool pq_linear, LogErrorFn log_err)
+{
+    ComPtr<ID3D11ComputeShader> &target_cs = pq_linear ? g_downsample_pq_encode_cs : g_downsample_cs;
+    bool &compile_failed = pq_linear ? g_downsample_pq_compile_failed : g_downsample_compile_failed;
+    bool &attempted = pq_linear ? g_downsample_pq_attempted : g_downsample_attempted;
+
+    if (target_cs != nullptr)
+        return true;
+    if (compile_failed || attempted)
+        return false;
+    if (dev == nullptr)
+        return false;
+    attempted = true;
+
+    // 8/9) 可选 Lanczos2 下采样 CS（2026-12-19）：SDR 与 HDR+PQ 各自独立懒编译/锁存，
+    //   绝不置 g_shader_*_failed，确保下采样失败只回落本档位原生而不拖死整个 NGX 后端。
+    const char *hlsl = pq_linear ? ffx12::g_downsample_pq_encode_d11_hlsl : ffx12::g_downsample_d11_hlsl;
+    const std::size_t hlsl_len = pq_linear
+        ? (sizeof(ffx12::g_downsample_pq_encode_d11_hlsl) - 1)
+        : (sizeof(ffx12::g_downsample_d11_hlsl) - 1);
+    const char *src_name = pq_linear ? "ngx_downsample_pq_encode" : "ngx_downsample";
+    const wchar_t *stage_name = pq_linear ? L"downsample_pq_encode" : L"downsample";
+    const CsBuildResult rc = compile_cs(
+        dev, log_err, hlsl, hlsl_len, src_name, nullptr, stage_name,
+        L" (回落原生路径)", L" (回落原生路径)", target_cs);
+    if (rc != CsBuildResult::Ok)
+    {
+        target_cs.Reset();
+        if (rc == CsBuildResult::CompileFailed)
+            compile_failed = true;
+        return false;
+    }
+    return true;
+}
+
 bool merged_available() noexcept
 {
     return g_merged_cs != nullptr;
@@ -238,6 +324,16 @@ bool merged_available() noexcept
 bool pq_available() noexcept
 {
     return g_pq_decode_cs != nullptr && g_pq_encode_cs != nullptr;
+}
+
+bool downsample_available() noexcept
+{
+    return g_downsample_cs != nullptr;
+}
+
+bool downsample_pq_available() noexcept
+{
+    return g_downsample_pq_encode_cs != nullptr;
 }
 
 void on_device_lost() noexcept
@@ -252,11 +348,15 @@ void on_device_lost() noexcept
     g_motion_cs_no_reactive.Reset();
     g_pq_decode_cs.Reset();
     g_pq_encode_cs.Reset();
+    g_downsample_cs.Reset();
+    g_downsample_pq_encode_cs.Reset();
     g_merged_2uav = false;
     g_motion_1uav = false;
     g_shaders_ready = false;
     g_shader_object_failed = false;
-    g_pq_attempted = false;   // 保留 g_pq_compile_failed（编译输入进程级不变）
+    g_pq_attempted = false;               // 保留 g_pq_compile_failed（编译输入进程级不变）
+    g_downsample_attempted = false;       // 保留 g_downsample_compile_failed
+    g_downsample_pq_attempted = false;    // 保留 g_downsample_pq_compile_failed
 }
 
 void detach_on_process_exit() noexcept
@@ -268,10 +368,14 @@ void detach_on_process_exit() noexcept
     (void)g_motion_cs_no_reactive.Detach();
     (void)g_pq_decode_cs.Detach();
     (void)g_pq_encode_cs.Detach();
+    (void)g_downsample_cs.Detach();
+    (void)g_downsample_pq_encode_cs.Detach();
     g_merged_2uav = false;
     g_motion_1uav = false;
     g_shaders_ready = false;
     g_pq_attempted = false;
+    g_downsample_attempted = false;
+    g_downsample_pq_attempted = false;
 }
 
 // 每帧派发之前调用一次；值与上次相同则跳过上传。
@@ -462,91 +566,39 @@ void dispatch_merged_cs(ID3D11DeviceContext *ctx,
 }
 
 // 2026-12-19：ST.2084 PQ 解码 CS（1 SRV / 1 UAV）。
-// 刻意与 Ffx12Backend::encode_pq_output_d11 对齐保存/恢复 cs/srv[0]/uav[0]；
-// 全部使用 .GetAddressOf() 避免对 ComPtr 取址误置空语义。
 bool dispatch_pq_decode_cs(ID3D11DeviceContext *ctx,
                            ID3D11ShaderResourceView *color_src_srv,
                            ID3D11UnorderedAccessView *color_uav,
                            std::uint32_t rw, std::uint32_t rh)
 {
-    if (ctx == nullptr || !g_pq_decode_cs || color_src_srv == nullptr || color_uav == nullptr ||
-        rw == 0 || rh == 0)
-        return false;
-
-    ComPtr<ID3D11ComputeShader> prev_cs;
-    ctx->CSGetShader(prev_cs.GetAddressOf(), nullptr, nullptr);
-    ComPtr<ID3D11ShaderResourceView> prev_srv;
-    ctx->CSGetShaderResources(0, 1, prev_srv.GetAddressOf());
-    ComPtr<ID3D11UnorderedAccessView> prev_uav;
-    ctx->CSGetUnorderedAccessViews(0, 1, prev_uav.GetAddressOf());
-
-    ctx->CSSetShader(g_pq_decode_cs.Get(), nullptr, 0);
-    ID3D11ShaderResourceView *srvs[1] = { color_src_srv };
-    ctx->CSSetShaderResources(0, 1, srvs);
-    ID3D11UnorderedAccessView *uavs[1] = { color_uav };
-    ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
-    ctx->Dispatch((rw + 7u) / 8u, (rh + 7u) / 8u, 1u);
-
-    ID3D11UnorderedAccessView *null_uavs[1] = { nullptr };
-    ctx->CSSetUnorderedAccessViews(0, 1, null_uavs, nullptr);
-    ID3D11ShaderResourceView *null_srvs[1] = { nullptr };
-    ctx->CSSetShaderResources(0, 1, null_srvs);
-    if (prev_srv)
-    {
-        ID3D11ShaderResourceView *restore_srvs[1] = { prev_srv.Get() };
-        ctx->CSSetShaderResources(0, 1, restore_srvs);
-    }
-    if (prev_uav)
-    {
-        ID3D11UnorderedAccessView *restore_uavs[1] = { prev_uav.Get() };
-        ctx->CSSetUnorderedAccessViews(0, 1, restore_uavs, nullptr);
-    }
-    ctx->CSSetShader(prev_cs.Get(), nullptr, 0);
-    return true;
+    return dispatch_1srv_1uav_cs(ctx, g_pq_decode_cs.Get(), color_src_srv, color_uav, rw, rh);
 }
 
 // 2026-12-19：ST.2084 PQ 编码 CS（1 SRV / 1 UAV）。
-// 刻意与 Ffx12Backend::encode_pq_output_d11 对齐保存/恢复 cs/srv[0]/uav[0]；
-// 全部使用 .GetAddressOf() 避免对 ComPtr 取址误置空语义。
 bool dispatch_pq_encode_cs(ID3D11DeviceContext *ctx,
                            ID3D11ShaderResourceView *output_srv,
                            ID3D11UnorderedAccessView *output_pq_uav,
                            std::uint32_t dw, std::uint32_t dh)
 {
-    if (ctx == nullptr || !g_pq_encode_cs || output_srv == nullptr || output_pq_uav == nullptr ||
-        dw == 0 || dh == 0)
-        return false;
+    return dispatch_1srv_1uav_cs(ctx, g_pq_encode_cs.Get(), output_srv, output_pq_uav, dw, dh);
+}
 
-    ComPtr<ID3D11ComputeShader> prev_cs;
-    ctx->CSGetShader(prev_cs.GetAddressOf(), nullptr, nullptr);
-    ComPtr<ID3D11ShaderResourceView> prev_srv;
-    ctx->CSGetShaderResources(0, 1, prev_srv.GetAddressOf());
-    ComPtr<ID3D11UnorderedAccessView> prev_uav;
-    ctx->CSGetUnorderedAccessViews(0, 1, prev_uav.GetAddressOf());
+// 2026-12-19：SDR Lanczos2 超采样下采样 CS（1 SRV / 1 UAV；按目标 display 尺寸 dw×dh 派发）。
+bool dispatch_downsample_cs(ID3D11DeviceContext *ctx,
+                            ID3D11ShaderResourceView *output_srv,
+                            ID3D11UnorderedAccessView *output_dst_uav,
+                            std::uint32_t dw, std::uint32_t dh)
+{
+    return dispatch_1srv_1uav_cs(ctx, g_downsample_cs.Get(), output_srv, output_dst_uav, dw, dh);
+}
 
-    ctx->CSSetShader(g_pq_encode_cs.Get(), nullptr, 0);
-    ID3D11ShaderResourceView *srvs[1] = { output_srv };
-    ctx->CSSetShaderResources(0, 1, srvs);
-    ID3D11UnorderedAccessView *uavs[1] = { output_pq_uav };
-    ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
-    ctx->Dispatch((dw + 7u) / 8u, (dh + 7u) / 8u, 1u);
-
-    ID3D11UnorderedAccessView *null_uavs[1] = { nullptr };
-    ctx->CSSetUnorderedAccessViews(0, 1, null_uavs, nullptr);
-    ID3D11ShaderResourceView *null_srvs[1] = { nullptr };
-    ctx->CSSetShaderResources(0, 1, null_srvs);
-    if (prev_srv)
-    {
-        ID3D11ShaderResourceView *restore_srvs[1] = { prev_srv.Get() };
-        ctx->CSSetShaderResources(0, 1, restore_srvs);
-    }
-    if (prev_uav)
-    {
-        ID3D11UnorderedAccessView *restore_uavs[1] = { prev_uav.Get() };
-        ctx->CSSetUnorderedAccessViews(0, 1, restore_uavs, nullptr);
-    }
-    ctx->CSSetShader(prev_cs.Get(), nullptr, 0);
-    return true;
+// 2026-12-19：HDR 线性 FP16 Lanczos2 下采样 + ST.2084 PQ 编码 CS（1 SRV / 1 UAV）。
+bool dispatch_downsample_pq_encode_cs(ID3D11DeviceContext *ctx,
+                                      ID3D11ShaderResourceView *output_srv,
+                                      ID3D11UnorderedAccessView *output_pq_uav,
+                                      std::uint32_t dw, std::uint32_t dh)
+{
+    return dispatch_1srv_1uav_cs(ctx, g_downsample_pq_encode_cs.Get(), output_srv, output_pq_uav, dw, dh);
 }
 
 } // namespace ngxshaders

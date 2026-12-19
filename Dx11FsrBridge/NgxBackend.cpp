@@ -300,6 +300,8 @@ struct NgxInstance
     std::uint64_t key            = 0;      // instance_key；与传入值不同即触发切换重建。**0 是合法值**（B-7）
     std::uint32_t rw = 0, rh = 0;          // 建池时的 render 尺寸
     std::uint32_t dw = 0, dh = 0;          // 建池时的 display 尺寸
+    std::uint32_t uw = 0, uh = 0;          // 超分器输出尺寸 = max(render, display)；>1.0 时用于 DLAA 1:1
+    bool downsample_needed = false;        // uw != dw || uh != dh（超采样 AA 后需 Lanczos2 下采样回 dw×dh）
     DXGI_FORMAT   color_fmt  = DXGI_FORMAT_UNKNOWN;   // = in.color 的实际格式（TYPELESS）
     DXGI_FORMAT   output_fmt = DXGI_FORMAT_UNKNOWN;   // = in.output_target 的实际格式（TYPELESS）
 
@@ -506,8 +508,9 @@ ngx_provider_pick::Mode g_provider_mode = ngx_provider_pick::Mode::Auto;
 //   等于没有归因能力，反而让"异常码会进日志"的说法看着像真的。现已改成各调用点自己的局部量。
 
 // ---- 自写 CS（全局，形状与尺寸无关；只编一次，§3.5）----
-// 2026-12-07：7 条 CS ComPtr 与编译/选型/派发状态已迁入内部 TU NgxShaders.cpp，
-//   由 ngxshaders::ensure_shaders / ensure_pq_shaders / on_device_lost / detach_on_process_exit 统一管理。
+// 2026-12-07：9 条 CS ComPtr 与编译/选型/派发状态已迁入内部 TU NgxShaders.cpp，
+//   由 ngxshaders::ensure_shaders / ensure_pq_shaders / ensure_downsample_shaders /
+//   on_device_lost / detach_on_process_exit 统一管理。
 
 // ---- 实例表 ----
 NgxInstance g_inst;   // v8（S-90）：全局唯一实例，不再是 unordered_map + LRU
@@ -749,7 +752,9 @@ namespace log_throttle_slot
     X(DepthNull,         11) \
     X(ColorSrvCreate,    12) \
     X(PqDecodeFail,      13) \
-    X(PqEncodeFail,      16)
+    X(PqEncodeFail,      16) \
+    X(DownsampleShaderFail, 19) \
+    X(OutputPostViewFail,   23)
 
 // ① 调用点可以传的**全部**槽位（模板参数的类型就是它）。
 #define LOG_SLOT_ENUM_ITEM(name, value) name = value,
@@ -2958,6 +2963,19 @@ static bool is_r10_color_format(DXGI_FORMAT fmt) noexcept
     return fmt == DXGI_FORMAT_R10G10B10A2_TYPELESS || fmt == DXGI_FORMAT_R10G10B10A2_UNORM;
 }
 
+// 2026-12-19：与 Ffx12Backend.cpp 同口径 —— UAV/SRV 视图对 TYPELESS 纹理必须给出 typed 格式；
+// 资源本体保持游戏的 TYPELESS，确保最终 CopyResource 与游戏目标格式完全一致。
+static DXGI_FORMAT output_enc_format_for(DXGI_FORMAT fmt) noexcept
+{
+    if (fmt == DXGI_FORMAT_R10G10B10A2_TYPELESS)
+        return DXGI_FORMAT_R10G10B10A2_UNORM;
+    if (fmt == DXGI_FORMAT_R8G8B8A8_TYPELESS)
+        return DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (fmt == DXGI_FORMAT_B8G8R8A8_TYPELESS)
+        return DXGI_FORMAT_B8G8R8A8_UNORM;
+    return fmt;
+}
+
 // 2026-12-19：PQ 线性链激活判据 —— 先做全部 4 项廉价判断（开关、HDR10/G2084、输入/输出均为
 // R10G10B10A2），全真后才懒编译 PQ 编解码 CS，确保建池前即可决定是否走 PQ 链（避免先建 0xA
 // 再重建 0x4B），且 SDR / NgxPqChain=0 路径零编译开销。
@@ -3572,7 +3590,7 @@ static CreateFeatureInputKey make_feature_input_key_from(const NgxInstance &inst
     //   （key 相同 ⇒ 不重试）。⇒ 与 create_feature 走同一个函数。
     // ★ log_decision=false：失败路径不重复打 pq_select（决策已在 create_feature 里打过），
     //   且区间查询有缓存 ⇒ 这里通常不触发任何 NGX 调用。
-    k.perf_quality  = resolve_create_quality(inst.rw, inst.rh, inst.dw, inst.dh, false);
+    k.perf_quality  = resolve_create_quality(inst.rw, inst.rh, inst.uw, inst.uh, false);
     k.render_preset = g_render_preset;
     k.create_flags  = ev.flags;
     // 2026-11-13（独立审查第 5 条）：**格式也是 CreateFeature 的输入**，必须进 key。
@@ -4049,10 +4067,10 @@ static bool create_feature(NgxInstance &inst, const ffx12::FrameInput &in,
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Width, gr);
     ngxguard::set_typed<ngxguard::kParamHeight>(g_params, inst.rh, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Height, gr);
-    // 2. OutWidth / OutHeight
-    ngxguard::set_typed<ngxguard::kParamOutWidth>(g_params, inst.dw, &gr);
+    // 2. OutWidth / OutHeight（>=1.0 超采样时为 uw/uh = max(render, display)，由后续 Lanczos2 缩回 dw×dh）
+    ngxguard::set_typed<ngxguard::kParamOutWidth>(g_params, inst.uw, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_OutWidth, gr);
-    ngxguard::set_typed<ngxguard::kParamOutHeight>(g_params, inst.dh, &gr);
+    ngxguard::set_typed<ngxguard::kParamOutHeight>(g_params, inst.uh, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_OutHeight, gr);
     // 3. Render.Subrect.Dimensions（= 无动态分辨率时的全屏子矩形）
     ngxguard::set_typed<ngxguard::kParamSubrectWidth>(g_params, inst.rw, &gr);
@@ -4070,7 +4088,7 @@ static bool create_feature(NgxInstance &inst, const ffx12::FrameInput &in,
     //   `quality_from_ratio`（现住 `ngx_param_map`）的形参序是 `(render_w, display_w)` —— 调用它时不要弄反。
     // ★★ 本函数**只决定"选哪个档"**：create flags、资源、实例生命周期一律不动。
     // ★★★ 必须与 diag_check_create_params 的回读校验同源，否则 set_mismatch 误报。
-    const int perf_quality = resolve_create_quality(inst.rw, inst.rh, inst.dw, inst.dh, true);
+    const int perf_quality = resolve_create_quality(inst.rw, inst.rh, inst.uw, inst.uh, true);
     // perf_quality 是局部 const int，表项 kParamPerfQualityValue 的 kind 是 i32。★ 必须与
     //   diag_check_create_params 的回读（get_typed<同一表项>）同源，否则回读会比出假 mismatch。
     ngxguard::set_typed<ngxguard::kParamPerfQualityValue>(g_params, perf_quality, &gr);
@@ -4387,7 +4405,9 @@ static void release_pool_resources(NgxInstance &inst)
     //   新 motion_cb 保持全 0 ⇒ g_flip = 0 ⇒ 运动矢量全 0（比旧错位更彻底的失效）。
     inst.motion_cb_uploaded_flip = std::numeric_limits<float>::quiet_NaN();
 
-    // ---- 2026-12-19：PQ 线性链资源与状态（随池同生共死）----
+    // ---- 2026-12-19：PQ 线性链与超采样下采样资源与状态（随池同生共死）----
+    inst.uw = inst.uh = 0;
+    inst.downsample_needed = false;
     inst.pq_linear_active = false;
     inst.color_src_srv.Reset();
     inst.color_src_last = nullptr;
@@ -4437,6 +4457,19 @@ static bool create_pool(ID3D11Device *dev, NgxInstance &inst,
     const DXGI_FORMAT color_fmt  = inst.color_fmt;    // = in.color 的 desc.Format
     const DXGI_FORMAT output_fmt = inst.output_fmt;   // = in.output_target 的 desc.Format
     const bool use_pq = want_pq_linear_chain(dev, color_fmt, output_fmt);
+    const std::uint32_t uw = (rw > dw) ? rw : dw;
+    const std::uint32_t uh = (rh > dh) ? rh : dh;
+    const bool want_downsample = (uw != dw || uh != dh);
+
+    // 2026-12-19：超采样 AA（>1.0）在分配 texs[5] 前先懒编译对应变体的下采样 CS；
+    // 失败时限频记日志并直接回滚，避免白建纹理池与每帧日志风暴。
+    if (want_downsample && !ngxshaders::ensure_downsample_shaders(dev, use_pq, &log_ngx_error))
+    {
+        log_ngx_error_throttled<log_throttle_slot::Slot::DownsampleShaderFail>(
+            L"ngx_core supersample_aa_chain fail stage=shader pq=%d %ux%u->%ux%u",
+            use_pq ? 1 : 0, rw, rh, dw, dh);
+        return fail();
+    }
 
     const PoolDesc texs[5] = {
         { use_pq ? DXGI_FORMAT_R16G16B16A16_FLOAT : color_fmt,
@@ -4466,8 +4499,8 @@ static bool create_pool(ID3D11Device *dev, NgxInstance &inst,
     for (int k = 0; k < 5; ++k)
     {
         const bool render_size = (k == 0 || k == 1 || k == 2 || k == 3);
-        const UINT w = render_size ? rw : dw;
-        const UINT h = render_size ? rh : dh;
+        const UINT w = render_size ? rw : uw;
+        const UINT h = render_size ? rh : uh;
         if (!make_pool_texture(dev, texs[k], w, h, *dst[k], id)) return fail();
     }
 
@@ -4525,6 +4558,7 @@ static bool create_pool(ID3D11Device *dev, NgxInstance &inst,
         return fail();
     }
 
+    const DXGI_FORMAT out_typed_fmt = output_enc_format_for(output_fmt);
     if (use_pq)
     {
         D3D11_UNORDERED_ACCESS_VIEW_DESC cud {};
@@ -4534,20 +4568,25 @@ static bool create_pool(ID3D11Device *dev, NgxInstance &inst,
         hr = dev->CreateUnorderedAccessView(inst.color.Get(), &cud, inst.color_uav.GetAddressOf());
         if (FAILED(hr) || !inst.color_uav)
         {
-            log_ngx_error(L"ngx_core pq_linear_chain fail stage=color_uav hr=0x%08X",
-                          static_cast<unsigned>(hr));
+            log_ngx_error_throttled<log_throttle_slot::Slot::OutputPostViewFail>(
+                L"ngx_core output_post fail stage=color_uav hr=0x%08X pq=%d ds=%d",
+                static_cast<unsigned>(hr), use_pq ? 1 : 0, want_downsample ? 1 : 0);
             return fail();
         }
+    }
 
+    if (use_pq || want_downsample)
+    {
         D3D11_SHADER_RESOURCE_VIEW_DESC osd {};
-        osd.Format              = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        osd.Format              = use_pq ? DXGI_FORMAT_R16G16B16A16_FLOAT : out_typed_fmt;
         osd.ViewDimension       = D3D11_SRV_DIMENSION_TEXTURE2D;
         osd.Texture2D.MipLevels = 1;
         hr = dev->CreateShaderResourceView(inst.output.Get(), &osd, inst.output_srv.GetAddressOf());
         if (FAILED(hr) || !inst.output_srv)
         {
-            log_ngx_error(L"ngx_core pq_linear_chain fail stage=output_srv hr=0x%08X",
-                          static_cast<unsigned>(hr));
+            log_ngx_error_throttled<log_throttle_slot::Slot::OutputPostViewFail>(
+                L"ngx_core output_post fail stage=output_srv hr=0x%08X pq=%d ds=%d",
+                static_cast<unsigned>(hr), use_pq ? 1 : 0, want_downsample ? 1 : 0);
             return fail();
         }
 
@@ -4557,26 +4596,39 @@ static bool create_pool(ID3D11Device *dev, NgxInstance &inst,
             "output_pq"
         };
         if (!make_pool_texture(dev, out_pq_desc, dw, dh, inst.output_pq, id))
+        {
+            log_ngx_error_throttled<log_throttle_slot::Slot::OutputPostViewFail>(
+                L"ngx_core output_post fail stage=output_pq pq=%d ds=%d %ux%u",
+                use_pq ? 1 : 0, want_downsample ? 1 : 0, dw, dh);
             return fail();
+        }
 
         D3D11_UNORDERED_ACCESS_VIEW_DESC pud {};
-        pud.Format             = DXGI_FORMAT_R10G10B10A2_UNORM;
+        pud.Format             = out_typed_fmt;
         pud.ViewDimension      = D3D11_UAV_DIMENSION_TEXTURE2D;
         pud.Texture2D.MipSlice = 0;
         hr = dev->CreateUnorderedAccessView(inst.output_pq.Get(), &pud, inst.output_pq_uav.GetAddressOf());
         if (FAILED(hr) || !inst.output_pq_uav)
         {
-            log_ngx_error(L"ngx_core pq_linear_chain fail stage=output_pq_uav hr=0x%08X",
-                          static_cast<unsigned>(hr));
+            log_ngx_error_throttled<log_throttle_slot::Slot::OutputPostViewFail>(
+                L"ngx_core output_post fail stage=output_pq_uav hr=0x%08X pq=%d ds=%d",
+                static_cast<unsigned>(hr), use_pq ? 1 : 0, want_downsample ? 1 : 0);
             return fail();
         }
-
-        inst.pq_linear_active = true;
-        log_ngx_error(L"ngx_core pq_linear_chain active=1 %ux%u->%ux%u", rw, rh, dw, dh);
     }
-    else
+
+    inst.uw = uw;
+    inst.uh = uh;
+    inst.pq_linear_active = use_pq;
+    inst.downsample_needed = want_downsample;
+    if (want_downsample)
     {
-        inst.pq_linear_active = false;
+        log_ngx_error(L"ngx_core supersample_aa_chain active=1 %ux%u->%ux%u->%ux%u pq=%d",
+                      rw, rh, uw, uh, dw, dh, use_pq ? 1 : 0);
+    }
+    if (use_pq)
+    {
+        log_ngx_error(L"ngx_core pq_linear_chain active=1 %ux%u->%ux%u", rw, rh, dw, dh);
     }
 
     return true;
@@ -4934,29 +4986,47 @@ static bool decode_pq_color_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *color
     return true;
 }
 
-static bool encode_pq_output_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *output_target,
-                                 const D3D11_TEXTURE2D_DESC &odesc, NgxInstance &inst)
+// 2026-12-19：输出后处理（ST.2084 PQ 编码 / Lanczos2 超采样下采样 / 二者合一）。
+// 任一分支失败均限频记日志（保留 pq_encode_fail 前缀并在尾部补 pq=%d ds=%d 区分分支）并返 false，
+// 绝不继续 CopyResource，避免把陈旧或未初始化的 output_pq 覆盖到游戏输出。
+static bool finalize_output_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *output_target,
+                                const D3D11_TEXTURE2D_DESC &odesc, NgxInstance &inst)
 {
+    const bool use_pq = inst.pq_linear_active;
+    const bool use_ds = inst.downsample_needed;
     if (ctx == nullptr || output_target == nullptr || !inst.output_srv || !inst.output_pq_uav || !inst.output_pq)
     {
         log_ngx_error_throttled<log_throttle_slot::Slot::PqEncodeFail>(
-            L"ngx_core pq_encode_fail reason=ptr ctx=%d out=%d srv=%d uav=%d tex=%d",
+            L"ngx_core pq_encode_fail reason=ptr ctx=%d out=%d srv=%d uav=%d tex=%d pq=%d ds=%d",
             ctx != nullptr ? 1 : 0, output_target != nullptr ? 1 : 0,
-            inst.output_srv ? 1 : 0, inst.output_pq_uav ? 1 : 0, inst.output_pq ? 1 : 0);
+            inst.output_srv ? 1 : 0, inst.output_pq_uav ? 1 : 0, inst.output_pq ? 1 : 0,
+            use_pq ? 1 : 0, use_ds ? 1 : 0);
         return false;
     }
     if (odesc.Width != inst.dw || odesc.Height != inst.dh)
     {
         log_ngx_error_throttled<log_throttle_slot::Slot::PqEncodeFail>(
-            L"ngx_core pq_encode_fail reason=size dst=%ux%u expected=%ux%u",
-            odesc.Width, odesc.Height, inst.dw, inst.dh);
+            L"ngx_core pq_encode_fail reason=size dst=%ux%u expected=%ux%u pq=%d ds=%d",
+            odesc.Width, odesc.Height, inst.dw, inst.dh,
+            use_pq ? 1 : 0, use_ds ? 1 : 0);
         return false;
     }
     // CS 派发失败时严禁继续 CopyResource（否则会把陈旧或未初始化的 output_pq 覆盖到游戏输出）。
-    if (!ngxshaders::dispatch_pq_encode_cs(ctx, inst.output_srv.Get(), inst.output_pq_uav.Get(), inst.dw, inst.dh))
+    bool dispatched = false;
+    if (use_pq && use_ds)
+        dispatched = ngxshaders::dispatch_downsample_pq_encode_cs(
+            ctx, inst.output_srv.Get(), inst.output_pq_uav.Get(), inst.dw, inst.dh);
+    else if (use_pq)
+        dispatched = ngxshaders::dispatch_pq_encode_cs(
+            ctx, inst.output_srv.Get(), inst.output_pq_uav.Get(), inst.dw, inst.dh);
+    else if (use_ds)
+        dispatched = ngxshaders::dispatch_downsample_cs(
+            ctx, inst.output_srv.Get(), inst.output_pq_uav.Get(), inst.dw, inst.dh);
+    if (!dispatched)
     {
         log_ngx_error_throttled<log_throttle_slot::Slot::PqEncodeFail>(
-            L"ngx_core pq_encode_fail reason=dispatch size=%ux%u", inst.dw, inst.dh);
+            L"ngx_core pq_encode_fail reason=dispatch size=%ux%u pq=%d ds=%d",
+            inst.dw, inst.dh, use_pq ? 1 : 0, use_ds ? 1 : 0);
         return false;
     }
     ctx->CopyResource(output_target, inst.output_pq.Get());
@@ -5115,11 +5185,11 @@ static void diag_check_create_params(const NgxInstance &inst)
     const NVSDK_NGX_Result ow_rc = ngxguard::get_typed<ngxguard::kParamOutWidth>(g_params, &ow, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_OutWidth, gr);
     if (ow_rc != NVSDK_NGX_Result_Success ||
-        ow != inst.dw)           { mismatch("OutWidth");  return; }
+        ow != inst.uw)           { mismatch("OutWidth");  return; }
     const NVSDK_NGX_Result oh_rc = ngxguard::get_typed<ngxguard::kParamOutHeight>(g_params, &oh, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_OutHeight, gr);
     if (oh_rc != NVSDK_NGX_Result_Success ||
-        oh != inst.dh)           { mismatch("OutHeight"); return; }
+        oh != inst.uh)           { mismatch("OutHeight"); return; }
     // PerfQualityValue 是 CreateFeature 时写进去的，值来自 resolve_create_quality
     // （NGX 区间查询 → 回退 quality_from_ratio → 再经 perf_quality_for_create 兜底）。
     // ★★ 期望值必须**同样走这条链**，否则误报 set_mismatch。
@@ -5135,7 +5205,7 @@ static void diag_check_create_params(const NgxInstance &inst)
     const NVSDK_NGX_Result pq_rc = ngxguard::get_typed<ngxguard::kParamPerfQualityValue>(g_params, &pq, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_PerfQualityValue, gr);
     if (pq_rc != NVSDK_NGX_Result_Success ||
-        pq != resolve_create_quality(inst.rw, inst.rh, inst.dw, inst.dh, false))
+        pq != resolve_create_quality(inst.rw, inst.rh, inst.uw, inst.uh, false))
     {
         mismatch("PerfQualityValue");
         return;
@@ -5750,6 +5820,11 @@ static StepResult dispatch_step_zerocopy(DispatchContext &c)
         inst.zc_out_ok     = false;
         inst.zc_reason_in  = L"pq_chain";
         inst.zc_reason_out = L"pq_chain";
+    }
+    else if (inst.downsample_needed)
+    {
+        inst.zc_out_ok     = false;
+        inst.zc_reason_out = L"downsample";
     }
 
     // ---- NgxZeroCopy 的三条**一次性**取证行 ----
@@ -6424,8 +6499,8 @@ static StepResult dispatch_step_eval(DispatchContext &c)
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
         ngxdiag::copy_gpu_begin_output(ctx);   // GPU 侧：起始时间戳（异步结果，不阻塞）
 #endif
-        if (inst.pq_linear_active)
-            pq_encode_ok = encode_pq_output_d11(ctx, in.output_target, odesc, inst);
+        if (inst.pq_linear_active || inst.downsample_needed)
+            pq_encode_ok = finalize_output_d11(ctx, in.output_target, odesc, inst);
         else
             ctx->CopyResource(in.output_target, inst.output.Get());
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
@@ -6480,9 +6555,11 @@ static StepResult dispatch_step_eval(DispatchContext &c)
         //   in.output_target，否则是池纹理 inst.output。不这样改，zc 帧会去采一张本帧压根
         //   没被写过的池纹理，得到"全零"再把结论扣在 NGX 头上（错误证据）。
         ID3D11Texture2D *out_tex = zc_output_tex(inst, in);
+        const UINT sample_w = inst.zc_out_ok ? inst.dw : inst.uw;
+        const UINT sample_h = inst.zc_out_ok ? inst.dh : inst.uh;
         bool tl_zero = false, br_zero = false;
         const bool tl_ok = sample_1x1_zero(ctx, out_tex, 0, 0, tl_zero);
-        const bool br_ok = sample_1x1_zero(ctx, out_tex, inst.dw - 1u, inst.dh - 1u, br_zero);
+        const bool br_ok = sample_1x1_zero(ctx, out_tex, sample_w - 1u, sample_h - 1u, br_zero);
         if (tl_ok && br_ok && tl_zero && br_zero)
         {
             // ★ 已知偏离：本行同样**不置 g_release_all**、且**可重复**
@@ -6497,14 +6574,14 @@ static StepResult dispatch_step_eval(DispatchContext &c)
                 //   标明本帧没有拷贝这一步，避免读者按旧口径解读。
                 log_ngx_error(L"ngx_out zc_zero suspect inst=0x%llX out=%ux%u fmt=%d frame=%llu copy=none",
                               static_cast<unsigned long long>(instance_key),
-                              inst.dw, inst.dh, static_cast<int>(odesc.Format),
+                              sample_w, sample_h, static_cast<int>(odesc.Format),
                               static_cast<unsigned long long>(frame_count));
             }
             else
             {
                 log_ngx_error(L"ngx_out copy fail suspect inst=0x%llX out=%ux%u fmt=%d frame=%llu",
                               static_cast<unsigned long long>(instance_key),
-                              inst.dw, inst.dh, static_cast<int>(odesc.Format),
+                              sample_w, sample_h, static_cast<int>(odesc.Format),
                               static_cast<unsigned long long>(frame_count));
             }
         }
@@ -6516,14 +6593,16 @@ static StepResult dispatch_step_eval(DispatchContext &c)
     if (!g_diag_first_eval_done)
     {
         g_diag_first_eval_done = true;   // 无论采样成败都只做一次，避免采样失败后每帧重试
-        const UINT cx = inst.dw / 2u, cy = inst.dh / 2u;
+        const UINT sample_w = inst.zc_out_ok ? inst.dw : inst.uw;
+        const UINT sample_h = inst.zc_out_ok ? inst.dh : inst.uh;
+        const UINT cx = sample_w / 2u, cy = sample_h / 2u;
         // 2026-11-28（NgxZeroCopy）：采样对象同上 —— 必须是本帧真正被写的那张输出纹理。
         ID3D11Texture2D *out_tex = zc_output_tex(inst, in);
         bool o1 = false, o2 = false, o3 = false;
         bool i1 = false, i2 = false, i3 = false;
         const bool out_ok = sample_1x1_zero(ctx, out_tex, 0, 0, o1)
                          && sample_1x1_zero(ctx, out_tex, cx, cy, o2)
-                         && sample_1x1_zero(ctx, out_tex, inst.dw - 1u, inst.dh - 1u, o3);
+                         && sample_1x1_zero(ctx, out_tex, sample_w - 1u, sample_h - 1u, o3);
         const bool in_ok  = sample_1x1_zero(ctx, in.color, 0, 0, i1)
                          && sample_1x1_zero(ctx, in.color, in.render_w / 2u, in.render_h / 2u, i2)
                          && sample_1x1_zero(ctx, in.color, in.render_w - 1u, in.render_h - 1u, i3);
@@ -6534,7 +6613,7 @@ static StepResult dispatch_step_eval(DispatchContext &c)
             //   「NGX 写进池纹理后被我方拷丢」与「NGX 直接写进游戏纹理就是黑的」。
             log_ngx_error(L"ngx_out all_black inst=0x%llX out=%ux%u in=%ux%u zc_out=%d",
                           static_cast<unsigned long long>(instance_key),
-                          inst.dw, inst.dh, in.render_w, in.render_h,
+                          sample_w, sample_h, in.render_w, in.render_h,
                           inst.zc_out_ok ? 1 : 0);
             g_release_all.store(true, std::memory_order_relaxed);
         }
@@ -6593,7 +6672,7 @@ bool should_release_all()
 // ============================================================================
 // 由 DllMain(DLL_PROCESS_DETACH, reserved != nullptr) 调用，执行时机严格早于 MSVC CRT
 // 运行文件级静态对象析构函数（~NgxInstance / ~ComPtr）。无锁、零 I/O、零 COM 调用：
-// 仅将本 TU 18 个文件级 ComPtr、NgxShaders TU 7 个 CS ComPtr（合 25 个）置空剥离
+// 仅将本 TU 18 个文件级 ComPtr、NgxShaders TU 9 个 CS ComPtr（合 27 个）置空剥离
 // （另含诊断 TU 13 个），由 OS 随进程退出统一回收，避免在 Loader Lock 下调用已卸载或被强停
 // 线程持锁的 D3D11/驱动 Release() 引发退出挂死或崩溃。
 // 不碰 g_release_all；reserved == nullptr（动态 FreeLibrary）不调用本函数，静态析构照常释放。
@@ -6617,12 +6696,15 @@ void detach_on_process_exit() noexcept
     (void)g_inst.color_src_srv.Detach();
     (void)g_inst.cb.Detach();
     (void)g_inst.motion_cb.Detach();
-    g_inst.color_src_last   = nullptr;
-    g_inst.pq_linear_active = false;
-    g_inst.feature          = nullptr;
-    g_inst.key_valid        = false;
+    g_inst.color_src_last    = nullptr;
+    g_inst.uw                = 0;
+    g_inst.uh                = 0;
+    g_inst.downsample_needed = false;
+    g_inst.pq_linear_active  = false;
+    g_inst.feature           = nullptr;
+    g_inst.key_valid         = false;
 
-    // 2) NgxShaders TU 的 7 个全局 ComputeShader ComPtr
+    // 2) NgxShaders TU 的 9 个全局 ComputeShader ComPtr
     ngxshaders::detach_on_process_exit();
 
     // 3) 诊断构型 GPU 计时 TU 的 13 个静态 ComPtr
