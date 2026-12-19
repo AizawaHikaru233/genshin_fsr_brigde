@@ -118,13 +118,13 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 **刻意不做的事**：目前**不**提供 ini 键或环境变量来关闭厂商门禁。理由：该路径的失败形态是黑屏，把开关暴露给用户等于把未验证组合的风险直接下放；实验者要验证，请改上面这一处谓词并自行构建（产物不随包分发）。
 ---
 
-## 18. `Ffx12ComputeQueue`（D3D12 异步计算队列，实验键，默认 `0`）：仅在 RX 9070 XT 实测，跨厂商与正式帧率 A/B 待补
+## 18. `Ffx12ComputeQueue`（D3D12 异步计算队列，默认 `1`，RDNA2 与同步模式为 `0`）：RX 9070 XT 实测有效，跨厂商逐代实测仍待补充
 
-**现状**：`Dx11FsrBridge.ini` 的 `[Dx11FsrBridge]` 段新增实验键 `Ffx12ComputeQueue`（默认 `0`）。
+**现状**：`Dx11FsrBridge.ini` 的 `[Dx11FsrBridge]` 段提供 `Ffx12ComputeQueue`（2026-12-19 起默认 `1`；RDNA2 及同步模式（`Ffx12AsyncUpscale=0`）为 `0`）。
 
-- 键=`0`（默认）：继续使用 `D3D12_COMMAND_LIST_TYPE_DIRECT`，行为与改动前一致；启动横幅打印 `queue=direct`。
-- 键=`1`：在 `Ffx12Backend.cpp` 的 `init_locked()` 中尝试以 `D3D12_COMMAND_LIST_TYPE_COMPUTE` 创建队列与 3 槽命令环（创建失败时自动回退 `DIRECT`）；启动横幅打印 `queue=compute`（回退时为 `queue=direct`）。`dispatch_gpu_shared` 内的资源屏障全部为 `COMMON <-> NON_PIXEL_SHADER_RESOURCE / UNORDERED_ACCESS`，与 `COMPUTE` 队列契约兼容。
-- **部署脚本例外**：`scripts/Deploy-Bridge.ps1` 的 `$configValues` **有意不包含**本键（与 `Ffx12ZeroCopy` / `NgxRefuseUnsupported` 同理，避免部署覆盖用户手改的 opt-in）。
+- 键=`1`（默认）：在 `Ffx12Backend.cpp` 的 `init_locked()` 中以 `D3D12_COMMAND_LIST_TYPE_COMPUTE` 创建队列与 3 槽命令环（创建失败时自动回退 `DIRECT`）；仅当 `g_async_upscale` 为真时启用（同步模式下自动走 `DIRECT`）。启动横幅打印 `queue=compute`（回退时为 `queue=direct`）。`dispatch_gpu_shared` 内的资源屏障全部为 `COMMON <-> NON_PIXEL_SHADER_RESOURCE / UNORDERED_ACCESS`，与 `COMPUTE` 队列契约兼容。
+- 键=`0`（RDNA2 / 同步模式 / 手动关闭）：使用 `D3D12_COMMAND_LIST_TYPE_DIRECT`；启动横幅打印 `queue=direct`。
+- **部署与磁盘策略**：`scripts/Deploy-Bridge.ps1` 的 `$configValues` **有意不包含**本键（与 `Ffx12AsyncUpscale` 同理，由安装器 / 芙芙启动器按显卡写入：RDNA2→`0`、其余→`1`，避免部署覆盖用户手改）；缺键时代码内部缺省为 `1` 且同步模式自动退回 `DIRECT`。
 
 **已实测（2026-12-04，AMD Radeon RX 9070 XT，`0x1002` / `0x7550`）**：
 
@@ -132,12 +132,12 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
   - D3D12 Debug Layer 校验：`4.1.2` / `3.1.6` / `2.3.4` 三版本在 `COMPUTE` 队列上均 `init=1 rc=0`、`errors=0 warnings=0`；FSR 4.1.2 4K 输出与 `DIRECT` 逐像素完全一致（`diff_pixels=0`、`max_ch_diff=0`）。
   - 交叠基准（`/O2`，无 Debug Layer，A/B/B/A）：同步无交叠时 `COMPUTE` 略慢约 70–80 µs（GPU `1264.2 µs` vs `1186.1 µs`）⇒ **仅建议配合 `Ffx12AsyncUpscale=1` 使用**；异步模式下与 `0.733 ms` D3D11 4K alpha-blend ROP/UI 负载并行时，`DIRECT` 几乎串行（`2.010–2.026 ms`），`COMPUTE` 经硬件 ACE 并行降至 `1.874–1.884 ms`（`−0.136 ms/帧`，`−6.8%`）；与 100% 占满 CU/TMU 的重度像素着色器并行时两者持平（差 0.4–0.7%）。
 - **E2 实机**（发布构建 + `Ffx12AsyncUpscale=1` + `Ffx12ComputeQueue=1` + `level=INFO`）：启动横幅命中 `FFX : FSR4.1.2  [OK]  queue=compute`，连续运行 `17,408` 帧（2 个实例、登录→大世界切换）、`ffx_rc=0`、0 `[ERROR]`，用户确认画面全程正常、无异常。
+- **E2 实机 A/B（2026-12-19，RX 9070 XT + OptiScaler v0.9.5 + `OptiScalerTimeBridge`，4K 0.5 HDR10 同点位，无诊断构建）**：`Ffx12ComputeQueue=0` 为 `220 FPS / Upscaler Time 1.28 ms`；`=1`（保持 `Ffx12AsyncUpscale=1`）为 `226 FPS / 1.57 ms`（整帧 `-0.13 ms/帧`，约 +6 FPS；单项变长系 ACE 与 D3D11 渲染争抢资源所致，与离线 E1 `-0.136 ms/帧` 吻合）。
 
 **未验证 / 待办**：
 
-1. **跨厂商与多代 GPU 兼容性**：NVIDIA、Intel Arc 及 AMD RDNA2/RDNA3 尚未实测 `COMPUTE` 队列上的 FFX 派发稳定性与驱动开销（故默认保持 `0`）。
-2. **与 OptiScaler / OptiFG 共存**：尚未在加载 OptiScaler / OptiFG 的组合下实测 `Ffx12ComputeQueue=1`。
-3. **正式性能 A/B**：尚缺同场景无诊断构建 + PresentMon 的 `Ffx12ComputeQueue=0` vs `1` 三段 A/B 数据；在补齐跨厂商兼容性与 PresentMon A/B 之前不将默认值改为 `1`。
+1. **跨厂商与多代 GPU 兼容性**：NVIDIA、Intel Arc 及 AMD RDNA2/RDNA3 尚未逐代实测 `COMPUTE` 队列上的 FFX 派发稳定性与驱动开销（RDNA2 已由安装器/启动器写入 `0` 并在同步模式下自动走 `DIRECT`）。
+2. **与 OptiFG 共存**：尚未在加载 OptiFG 帧生成的组合下实测 `Ffx12ComputeQueue=1`。
 
 **相关代码位置**：`Dx11FsrBridge/Ffx12Backend.h`（`set_compute_queue` / `queue_type_name`）、`Dx11FsrBridge/Ffx12Backend.cpp`（`g_compute_queue`、`g_queue_type_name`、`init_locked` 队列与命令环创建、`shutdown` / `recover_device_removed_locked` 复位）、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`load_config` 读取点与 `log_focus_block` 横幅）、`Dx11FsrBridge/Dx11FsrBridge.package.ini`。
 

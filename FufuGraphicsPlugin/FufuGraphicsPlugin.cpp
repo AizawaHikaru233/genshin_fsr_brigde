@@ -1075,12 +1075,14 @@ bool ensure_missing_component_configurations(const BootstrapConfig &config)
             }
             else
             {
-                // 托管设置：按 GPU 架构写 Ffx12AsyncUpscale 默认值。RDNA2（RX 6000 系）
+                // 托管设置：按 GPU 架构写 Ffx12AsyncUpscale / Ffx12ComputeQueue 默认值。RDNA2（RX 6000 系）
                 // 在游戏 HDR 渲染下输出目标逐帧双缓冲交替，与异步交叠的单槽 pending
-                // 错位（黑屏与正常画面交替）→ 默认同步；其余显卡默认异步（性能优先）。
+                // 错位（黑屏与正常画面交替）→ 默认同步且不开 COMPUTE 队列；其余显卡默认异步 + COMPUTE 队列。
                 const DetectedFsr4Policy gpu = detect_fsr4_gpu_policy();
                 const char *async_value = gpu.rdna2 ? "0" : "1";
-                if (!set_ini_value_utf8(bridge_ini, "Dx11FsrBridge", "Ffx12AsyncUpscale", async_value))
+                const bool async_ok =
+                    set_ini_value_utf8(bridge_ini, "Dx11FsrBridge", "Ffx12AsyncUpscale", async_value);
+                if (!async_ok)
                 {
                     write_log("config_initialize_failed component=bridge reason=async_upscale_write");
                     success = false;
@@ -1089,6 +1091,11 @@ bool ensure_missing_component_configurations(const BootstrapConfig &config)
                 {
                     write_log(std::string("bridge_async_upscale_managed gpu=") + wide_to_utf8(gpu.gpu_name) +
                         " rdna2=" + (gpu.rdna2 ? "1" : "0") + " value=" + async_value);
+                }
+                if (!set_ini_value_utf8(bridge_ini, "Dx11FsrBridge", "Ffx12ComputeQueue", async_value))
+                {
+                    write_log("config_initialize_failed component=bridge reason=compute_queue_write");
+                    success = false;
                 }
             }
         }
@@ -1197,6 +1204,12 @@ bool reset_all_configurations(const BootstrapConfig &config)
             !set_ini_value_utf8(bridge_ini, "Dx11FsrBridge", "Ffx12AsyncUpscale", async_value))
         {
             write_log("config_reset_failed component=bridge reason=async_upscale_write");
+            success = false;
+        }
+        else if (file_exists(bridge_ini) &&
+                 !set_ini_value_utf8(bridge_ini, "Dx11FsrBridge", "Ffx12ComputeQueue", async_value))
+        {
+            write_log("config_reset_failed component=bridge reason=compute_queue_write");
             success = false;
         }
     }

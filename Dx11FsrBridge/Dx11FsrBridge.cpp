@@ -4777,11 +4777,11 @@ void load_config()
     // 设 0 回退旧同步行为（dispatch 内等待+拷贝）。
     ffx12::set_async_upscale(
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12AsyncUpscale", 1, config_path.c_str()) != 0);
-    // 2026-12-04（选项 B，Ffx12ComputeQueue，opt-in 默认 0）：1 = D3D12_COMMAND_LIST_TYPE_COMPUTE
-    // 异步计算队列（创建失败自动回退 DIRECT）；0 = DIRECT。仅建议配合 Ffx12AsyncUpscale=1 测试。
-    // ★ 无条件读取（发布版生效），默认值 0 与 Dx11FsrBridge.package.ini 一致。
+    // 2026-12-04（选项 B，Ffx12ComputeQueue，2026-12-19 默认 1）：1 = D3D12_COMMAND_LIST_TYPE_COMPUTE
+    // 异步计算队列（创建失败或同步模式下自动回退 DIRECT）；0 = DIRECT。仅异步模式启用。
+    // ★ 无条件读取（发布版生效），默认值 1 与 Dx11FsrBridge.package.ini 一致。
     ffx12::set_compute_queue(
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12ComputeQueue", 0, config_path.c_str()) != 0);
+        GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12ComputeQueue", 1, config_path.c_str()) != 0);
     // 输入颜色零拷贝（2026-11-28，L2 #24② Stage 1）：1 = 游戏颜色纹理直接跨 API 共享、
     // 跳过输入 CopyResource；0（默认）= 完全走既有拷贝路径（与改动前逐字节一致）。
     // 默认值必须与发布 ini（Dx11FsrBridge.package.ini 的 Ffx12ZeroCopy=0）一致。

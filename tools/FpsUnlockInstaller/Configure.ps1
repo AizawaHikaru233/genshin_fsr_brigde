@@ -1428,6 +1428,7 @@ if ($bridgeEnabled) {
     if (Test-Path -LiteralPath $bridgeIni -PathType Leaf) {
         $rdna2Gpu = Test-AmdRdna2Gpu
         Set-IniValue -Path $bridgeIni -Section 'Dx11FsrBridge' -Key 'Ffx12AsyncUpscale' -Value $(if ($rdna2Gpu) { '0' } else { '1' })
+        Set-IniValue -Path $bridgeIni -Section 'Dx11FsrBridge' -Key 'Ffx12ComputeQueue' -Value $(if ($rdna2Gpu) { '0' } else { '1' })
         Write-Host ("Bridge 异步交叠: {0}" -f $(if ($rdna2Gpu) { '同步（检测到 AMD RDNA2 / RX 6000 系）' } else { '异步（默认）' })) -ForegroundColor DarkGray
     }
 }

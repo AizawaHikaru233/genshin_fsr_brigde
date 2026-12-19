@@ -93,9 +93,10 @@ bool g_async_upscale = true;
 // 2026-12-18（NPC 名牌分流）：超分输出写完后的 OverlayRT 合成/归还回调（桥注册）。
 OverlayCompositeFn g_overlay_composite_fn = nullptr;
 OverlayDiscardFn g_overlay_discard_fn = nullptr;
-// 2026-12-04（Ffx12ComputeQueue，opt-in，默认 false）：请求使用 D3D12_COMMAND_LIST_TYPE_COMPUTE。
-// 仅在 init_locked 创建队列时读取（启动期常量）；实际落位类型写入 g_queue_type_name（失败自动回退 "direct"）。
-std::atomic_bool g_compute_queue { false };
+// 2026-12-04（Ffx12ComputeQueue，2026-12-19 默认开启）：请求使用 D3D12_COMMAND_LIST_TYPE_COMPUTE。
+// 仅在异步交叠（g_async_upscale）下启用（同步模式无交叠且 COMPUTE 单次略慢 ~70 us ⇒ 自动退回 DIRECT）；
+// 安装器/启动器按显卡写入 ini（RDNA2=0、其余=1）；实际落位类型写入 g_queue_type_name（失败自动回退 "direct"）。
+std::atomic_bool g_compute_queue { true };
 std::atomic<const char *> g_queue_type_name { "direct" };
 
 // ---- 输入颜色零拷贝（Ffx12ZeroCopy，opt-in，默认 0）----
@@ -3615,7 +3616,7 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
             return false;
         return true;
     };
-    if (g_compute_queue.load(std::memory_order_relaxed))
+    if (g_compute_queue.load(std::memory_order_relaxed) && g_async_upscale)
     {
         if (try_create_queue_and_cmd(D3D12_COMMAND_LIST_TYPE_COMPUTE))
         {

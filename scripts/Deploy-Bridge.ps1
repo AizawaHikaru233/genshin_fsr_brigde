@@ -56,8 +56,8 @@ $routes = @()
 #    Diagnostic keys are excluded from the release build - do not add them back here.
 #
 # ⚠️ 五个**故意不写**的例外：
-#    · Ffx12AsyncUpscale —— 由安装器 / 芙芙启动器按显卡自动写入（RDNA2→0、其他→1），
-#      本脚本写死 1 会与它的按显卡判定打架；
+#    · Ffx12AsyncUpscale / Ffx12ComputeQueue —— 由安装器 / 芙芙启动器按显卡自动写入（RDNA2→0、其他→1），
+#      本脚本写死 1 会与它的按显卡判定打架；缺键时代码缺省分别为 1 / 1，且同步模式下 Ffx12ComputeQueue 自动走 DIRECT；
 #    · Ffx12DllPath     —— 路径键：留空即"随包 payload\AMD 的 SDK"，本脚本不覆盖
 #      用户自定义路径；
 #    · Ffx12Backend     —— **部署脚本不得静默改写用户已选的后端**（auto / native / ngx 三种都算）。
