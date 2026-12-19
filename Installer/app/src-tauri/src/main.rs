@@ -14,6 +14,7 @@ mod logs;
 mod manifest;
 mod paths;
 mod pkg;
+mod renderscale;
 mod settings;
 mod shortcut;
 mod srinput;
@@ -113,6 +114,7 @@ fn post_state(app: &AppHandle) {
                 "value": srinput::effective(&s),
                 "available": srinput::ini_path(&s).is_some(),
             },
+            "renderScale": renderscale::read(&s),
             "modsDir": s.mods_dir,
             "modsDefault": paths::to_display(&paths::payload_dir().join("TextureLoader\\Mods")),
             "textureIni": paths::to_display(&paths::payload_dir().join("TextureLoader\\TextureLoader.ini")),
@@ -791,6 +793,91 @@ fn on_sr_input(app: &AppHandle, msg: &Value) {
     }
 }
 
+/// 「插件配置 → 渲染精度档位」：改**已安装那份** `Dx11FsrBridge.ini` 的
+/// `RenderScaleMenu` / `RenderScaleCapUnlock` / `RenderScaleScales`。
+fn on_render_scale(app: &AppHandle, msg: &Value) {
+    let s = snapshot(app);
+    let mut messages: Vec<String> = Vec::new();
+    let mut result: Result<(), String> = Ok(());
+
+    if msg["reset"].as_bool() == Some(true) {
+        result = renderscale::write_scales(&s, &renderscale::DEFAULT_SCALES);
+        messages.push("恢复默认渲染精度档位".to_string());
+    } else {
+        if let Some(v) = msg.get("menuEnabled").and_then(|v| v.as_bool()) {
+            result = renderscale::write_menu_enabled(&s, v);
+            messages.push(format!("RenderScaleMenu={}", if v { 1 } else { 0 }));
+        }
+        if result.is_ok() {
+            if let Some(v) = msg.get("capUnlock").and_then(|v| v.as_bool()) {
+                result = renderscale::write_cap_unlock(&s, v);
+                messages.push(format!("RenderScaleCapUnlock={}", if v { 1 } else { 0 }));
+            }
+        }
+        if result.is_ok() {
+            if let Some(arr) = msg.get("scales").and_then(|v| v.as_array()) {
+                if arr.len() != 9 {
+                    result = Err(format!("需要恰好 9 档，实际 {} 档", arr.len()));
+                } else {
+                    let mut scales = [0.0f32; 9];
+                    for (idx, item) in arr.iter().enumerate() {
+                        let parsed = item
+                            .as_f64()
+                            .or_else(|| item.as_str().and_then(|t| t.trim().parse::<f64>().ok()))
+                            .ok_or_else(|| format!("第 {} 档不是数字", idx + 1));
+                        match parsed {
+                            Ok(value) => {
+                                let value = value as f32;
+                                if !value.is_finite()
+                                    || value < renderscale::MIN_SCALE
+                                    || value > renderscale::MAX_SCALE
+                                {
+                                    result = Err(format!(
+                                        "第 {} 档 {} 超出范围 {}–{}",
+                                        idx + 1,
+                                        value,
+                                        renderscale::MIN_SCALE,
+                                        renderscale::MAX_SCALE
+                                    ));
+                                    break;
+                                }
+                                scales[idx] = value;
+                            }
+                            Err(err) => {
+                                result = Err(err);
+                                break;
+                            }
+                        }
+                    }
+                    if result.is_ok() {
+                        result = renderscale::write_scales(&s, &scales);
+                        messages.push(format!("RenderScaleScales={}", renderscale::format_scales(&scales)));
+                    }
+                }
+            }
+        }
+    }
+
+    match &result {
+        Ok(()) => {
+            let summary = messages.join(" / ");
+            log::write(&format!("[bridge] 渲染精度配置 -> {summary}"));
+            post_state(app);
+            send(
+                app,
+                json!({ "type": "renderScaleSaved", "ok": true }),
+            );
+        }
+        Err(err) => {
+            log::write(&format!("[bridge] 写渲染精度配置失败: {err}"));
+            send(
+                app,
+                json!({ "type": "renderScaleSaved", "ok": false, "error": err }),
+            );
+        }
+    }
+}
+
 /// 解帧工具选项（fps_config.json 里除 GamePath/FPSTarget/DllList/UseHDR 之外的键）。
 fn on_unlocker_config(app: &AppHandle, msg: &Value) {
     let patch = msg.get("patch").cloned().unwrap_or_else(|| json!({}));
@@ -1239,6 +1326,7 @@ fn bridge(window: WebviewWindow, app: AppHandle, msg: Value) {
         "switchVersion" => on_switch_version(&app, &msg),
         "unlockerConfig" => on_unlocker_config(&app, &msg),
         "srInput" => on_sr_input(&app, &msg),
+        "renderScale" => on_render_scale(&app, &msg),
         "modsDir" => on_mods_dir(&app, msg["dir"].as_str().map(str::to_string)),
         "pickMods" => {
             if let Some(dir) = gamepath::pick_folder() {

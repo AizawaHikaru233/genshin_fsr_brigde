@@ -359,6 +359,17 @@
   .upprogress span{display:block;height:100%;width:100%;background:var(--blue);border-radius:2px;transform-origin:left;transform:scaleX(0);transition:transform .3s var(--ease)}
   .upprogress.anon span{width:34%;animation:slide 1.15s var(--ease) infinite}
   @keyframes slide{from{transform:translateX(-110%)}to{transform:translateX(330%)}}
+  /* ── 渲染精度档位卡（插件配置页）：开关行 + 3×3 槽位输入 ── */
+  .rsgrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;padding:12px 18px 4px}
+  .rsslot{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;border-radius:10px;background:rgba(0,0,0,.025);box-shadow:inset 0 0 0 1px rgba(0,0,0,.06)}
+  .rsslot .rsorig{font-size:12px;color:var(--ink2);white-space:nowrap}
+  .rsinp{width:76px;height:30px;border:0;border-radius:8px;background:#fff;box-shadow:inset 0 0 0 1px rgba(0,0,0,.12);font-size:13px;font-weight:600;text-align:center;font-variant-numeric:tabular-nums;color:var(--ink)}
+  .rsinp:focus{outline:2px solid var(--blue);outline-offset:1px}
+  .rsinp:disabled{background:#F5F5F7;color:#A1A1A6}
+  .scard-note.ok{color:var(--green-ink)}
+  :root[data-theme="dark"] .rsslot{background:rgba(255,255,255,.04);box-shadow:inset 0 0 0 1px rgba(255,255,255,.08)}
+  :root[data-theme="dark"] .rsinp{background:rgba(255,255,255,.08);box-shadow:inset 0 0 0 1px rgba(255,255,255,.14);color:var(--ink)}
+  :root[data-theme="dark"] .rsinp:disabled{background:rgba(255,255,255,.04);color:#71717A}
   .upmsg{font-size:12px;color:var(--ink2);margin-top:9px;min-height:17px;line-height:1.5}
   .upmanual{padding:14px 18px 16px;border-top:1px solid var(--line2);margin-top:14px;background:rgba(0,0,0,.014)}
   .uplabel{font-size:12px;color:var(--ink2);margin-bottom:9px}
@@ -606,6 +617,45 @@
             <div class="rvalue mono" id="ver-bridge-cur">—</div>
           </div>
           <div class="verlist" id="ver-bridge-list"></div>
+        </section>
+
+        <!-- 渲染精度档位：读写已安装 Dx11FsrBridge.ini 的 RenderScaleMenu / RenderScaleCapUnlock / RenderScaleScales -->
+        <section class="card">
+          <div class="row">
+            <div class="ico">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="17" r="2"/>
+              </svg>
+            </div>
+            <div style="min-width:0">
+              <div class="rlabel">渲染精度档位</div>
+              <div class="rvalue">写进 Dx11FsrBridge.ini，重启游戏生效（9 档依次对应游戏菜单，范围 0.2 – 2.0）</div>
+            </div>
+            <div class="btnrow">
+              <button class="ghost" id="btn-rs-reset">恢复默认</button>
+              <button class="ghost cta" id="btn-rs-save">保存档位</button>
+            </div>
+          </div>
+          <div class="srow">
+            <span class="sname">渲染精度菜单</span>
+            <div class="sgroup">
+              <label class="switem" id="rs-menu-label">
+                <button type="button" class="sw" id="rs-menu-sw" aria-checked="true" aria-label="自定义渲染精度菜单"></button>
+                <span>自定义渲染精度菜单</span>
+              </label>
+            </div>
+          </div>
+          <div class="srow">
+            <span class="sname">1.0 上限解锁</span>
+            <div class="sgroup">
+              <label class="switem" id="rs-cap-label">
+                <button type="button" class="sw" id="rs-cap-sw" aria-checked="true" aria-label="解除高分辨率 1.0 上限"></button>
+                <span>解除高分辨率 1.0 上限</span>
+              </label>
+            </div>
+          </div>
+          <div class="rsgrid" id="rsgrid"></div>
+          <div class="scard-note" id="rsnote">9 档依次覆写游戏原生菜单（0.6 / 0.8 / 0.9 / 1.0 / 1.1 / 1.2 / 1.3 / 1.4 / 1.5）。</div>
         </section>
 
         <section class="card">
@@ -1026,6 +1076,15 @@
     shortcutOn: true,    // 安装时创建桌面快捷方式
     srInput: 'auto',     // 超分输入类型：auto | native | ngx（= Dx11FsrBridge.ini 的 Ffx12Backend）
     srAvailable: false,  // 桥装好了、那份 ini 在，才允许改
+    renderScale: {
+      available: false,
+      menuEnabled: true,
+      capUnlock: true,
+      scales: ['0.5','0.6','0.7','0.8','0.9','1.0','1.2','1.5','2.0'],
+      defaults: ['0.5','0.6','0.7','0.8','0.9','1.0','1.2','1.5','2.0'],
+      isDefault: true,
+      nativeLabels: ['原 0.6','原 0.8','原 0.9','原 1.0','原 1.1','原 1.2','原 1.3','原 1.4','原 1.5']
+    },
     unlockerDir: '',     // 解帧工具目录（payload\FpsUnlocker）
     shortcutName: '',    // 快捷方式文件名（跟随界面语言）
     modsDefault: ''     // 默认 Mods 目录（payload\TextureLoader\Mods）
@@ -1551,7 +1610,7 @@
 
   // 页内元素从上到下依次浮现：换了选项卡就重放一次
   function staggerRows(page){
-    var items = page.querySelectorAll('.card > .row, .card > .verlist, .card > .scard-note, #unlockerbox > .srow, #logsbox > .logrow, #comps > .comp');
+    var items = page.querySelectorAll('.card > .row, .card > .verlist, .card > .scard-note, .card > .srow, .card > .rsgrid, #unlockerbox > .srow, #logsbox > .logrow, #comps > .comp');
     var i = 0;
     [].forEach.call(items, function(el){
       el.classList.remove('intro');
@@ -1757,6 +1816,131 @@
         syncSrInput();
         host.send({type:'srInput', value: b.dataset.v});
       });
+    });
+  }
+
+  // ── 渲染精度档位（插件配置页）──
+  // 三个键：RenderScaleMenu / RenderScaleCapUnlock / RenderScaleScales。
+  // 规则与桥一致（逗号分隔 9 项、每项 0.2–2.0）；这里只做基本校验，越界拒绝写回并提示。
+  var rsGrid = $('#rsgrid');
+  var rsNote = $('#rsnote');
+  var rsMenuSw = $('#rs-menu-sw');
+  var rsCapSw = $('#rs-cap-sw');
+  var rsMenuLabel = $('#rs-menu-label');
+  var rsCapLabel = $('#rs-cap-label');
+  var btnRsReset = $('#btn-rs-reset');
+  var btnRsSave = $('#btn-rs-save');
+  var rsInputs = [];
+
+  function rsFlash(text, ok){
+    if (!rsNote) return;
+    rsNote.textContent = text;
+    rsNote.className = 'scard-note' + (ok ? ' ok' : ' bad');
+  }
+
+  function buildRsGrid(){
+    if (!rsGrid || rsInputs.length) return;
+    var labels = state.renderScale.nativeLabels || ['原 0.6','原 0.8','原 0.9','原 1.0','原 1.1','原 1.2','原 1.3','原 1.4','原 1.5'];
+    for (var i = 0; i < 9; i++){
+      var slot = document.createElement('div');
+      slot.className = 'rsslot';
+      var orig = document.createElement('span');
+      orig.className = 'rsorig';
+      orig.textContent = labels[i] || ('档位 ' + (i + 1));
+      var inp = document.createElement('input');
+      inp.className = 'rsinp';
+      inp.type = 'number';
+      inp.min = '0.2';
+      inp.max = '2.0';
+      inp.step = '0.05';
+      inp.setAttribute('aria-label', labels[i] || ('档位 ' + (i + 1)));
+      inp.addEventListener('keydown', function(e){ if (e.key === 'Enter') inp.blur(); });
+      slot.appendChild(orig);
+      slot.appendChild(inp);
+      rsGrid.appendChild(slot);
+      rsInputs.push(inp);
+    }
+  }
+
+  function syncRenderScale(){
+    var rs = state.renderScale || {};
+    var available = !!rs.available;
+    var menuEnabled = rs.menuEnabled !== false;
+    var capUnlock = rs.capUnlock !== false;
+    var scales = rs.scales || rs.defaults || [];
+    buildRsGrid();
+    if (rsMenuSw) rsMenuSw.setAttribute('aria-checked', menuEnabled ? 'true' : 'false');
+    if (rsCapSw) rsCapSw.setAttribute('aria-checked', capUnlock ? 'true' : 'false');
+    if (rsMenuSw) rsMenuSw.disabled = !available;
+    if (rsCapSw) rsCapSw.disabled = !available;
+    if (rsMenuLabel) rsMenuLabel.classList.toggle('dim', !available);
+    if (rsCapLabel) rsCapLabel.classList.toggle('dim', !available);
+    for (var i = 0; i < rsInputs.length; i++){
+      var inp = rsInputs[i];
+      inp.disabled = !available;
+      if (document.activeElement !== inp)
+        inp.value = scales[i] !== undefined ? String(scales[i]) : '';
+    }
+    if (btnRsReset) btnRsReset.disabled = !available || !!rs.isDefault;
+    if (btnRsSave) btnRsSave.disabled = !available;
+    if (rsNote && !rsNote.dataset.touched){
+      rsNote.className = 'scard-note';
+      rsNote.textContent = available
+        ? '9 档依次覆写游戏原生菜单（0.6 / 0.8 / 0.9 / 1.0 / 1.1 / 1.2 / 1.3 / 1.4 / 1.5），改完点「保存档位」写进 Dx11FsrBridge.ini。'
+        : '还没装 Dx11FsrBridge：找不到 Dx11FsrBridge.ini，装好重启安装器后再改。';
+    }
+  }
+
+  function readRsScales(){
+    var out = [];
+    for (var i = 0; i < rsInputs.length; i++){
+      var raw = (rsInputs[i].value || '').trim();
+      if (!raw) return { err: '第 ' + (i + 1) + ' 档为空' };
+      var v = parseFloat(raw);
+      if (!isFinite(v)) return { err: '第 ' + (i + 1) + ' 档不是数字' };
+      if (v < 0.2 || v > 2.0) return { err: '第 ' + (i + 1) + ' 档 ' + raw + ' 超出范围 0.2 – 2.0' };
+      // 统一保留到 3 位小数，避免浮点尾巴（0.6000000000000001）
+      out.push(Math.round(v * 1000) / 1000);
+    }
+    return { scales: out };
+  }
+
+  function sendRsScales(){
+    var parsed = readRsScales();
+    if (parsed.err){
+      if (rsNote){ rsNote.dataset.touched = '1'; rsFlash(parsed.err, false); }
+      return;
+    }
+    if (rsNote){ rsNote.dataset.touched = '1'; rsFlash('正在写入档位…', true); }
+    host.send({type:'renderScale', scales: parsed.scales});
+  }
+
+  if (rsMenuSw){
+    rsMenuSw.addEventListener('click', function(){
+      if (rsMenuSw.disabled) return;
+      var next = rsMenuSw.getAttribute('aria-checked') !== 'true';
+      rsMenuSw.setAttribute('aria-checked', next ? 'true' : 'false');
+      if (rsNote){ rsNote.dataset.touched = '1'; rsFlash(next ? '已开启渲染精度菜单' : '已关闭渲染精度菜单（恢复游戏原生 9 档）', true); }
+      host.send({type:'renderScale', menuEnabled: next});
+    });
+  }
+  if (rsCapSw){
+    rsCapSw.addEventListener('click', function(){
+      if (rsCapSw.disabled) return;
+      var next = rsCapSw.getAttribute('aria-checked') !== 'true';
+      rsCapSw.setAttribute('aria-checked', next ? 'true' : 'false');
+      if (rsNote){ rsNote.dataset.touched = '1'; rsFlash(next ? '已开启 1.0 上限解锁' : '已关闭 1.0 上限解锁（高分辨率显示器锁 1.0）', true); }
+      host.send({type:'renderScale', capUnlock: next});
+    });
+  }
+  if (btnRsSave){
+    btnRsSave.addEventListener('click', sendRsScales);
+  }
+  if (btnRsReset){
+    btnRsReset.addEventListener('click', function(){
+      if (btnRsReset.disabled) return;
+      if (rsNote){ rsNote.dataset.touched = '1'; rsFlash('正在恢复默认 9 档…', true); }
+      host.send({type:'renderScale', reset: true});
     });
   }
 
@@ -2684,8 +2868,11 @@ $('#warnscrim').addEventListener('click', function(){ closeWarn(false, false); }
       applyAppearance();
       state.srInput = (msg.srInput && msg.srInput.value) || 'auto';
       state.srAvailable = !!(msg.srInput && msg.srInput.available);
+      if (msg.renderScale) state.renderScale = msg.renderScale;
+      if (rsNote) rsNote.dataset.touched = '';
       syncFpsUI();
       syncSrInput();
+      syncRenderScale();
       buildRows();
       updateSummary();
       updateMain();
@@ -2772,6 +2959,16 @@ $('#warnscrim').addEventListener('click', function(){ closeWarn(false, false); }
         // 失败时回读一次真实状态，别让界面停在乐观更新的值上
         host.send({type:'init'});
       }
+    }
+    else if (msg.type === 'renderScaleSaved'){
+      var ok = !!msg.ok;
+      if (rsNote){
+        rsNote.className = 'scard-note' + (ok ? ' ok' : ' bad');
+        rsNote.textContent = ok
+          ? '已保存，重启游戏生效'
+          : (msg.error || '保存失败');
+      }
+      if (!ok) host.send({type:'init'});
     }
     else if (msg.type === 'update'){
       onUpdate(msg);
@@ -2882,6 +3079,20 @@ $('#warnscrim').addEventListener('click', function(){ closeWarn(false, false); }
     '帧率上限':'Frame rate cap', '安装内容':'Injection list', '保存':'Save',
     '超分输入类型':'Super resolution input',
     '这是超分输入接口，不是超分选择，Auto 为 N 卡使用 NVNGX，A 卡使用 FFX 更稳定':'This picks the super resolution input interface, not the upscaler. Auto uses NVNGX on NVIDIA and FFX on AMD, which is more stable.',
+    '渲染精度档位':'Render scale tiers',
+    '写进 Dx11FsrBridge.ini，重启游戏生效（9 档依次对应游戏菜单，范围 0.2 – 2.0）':'Written to Dx11FsrBridge.ini; restart the game to apply (9 tiers map to the in-game menu, 0.2–2.0).',
+    '恢复默认':'Restore defaults', '保存档位':'Save tiers',
+    '渲染精度菜单':'Render scale menu', '自定义渲染精度菜单':'Custom render scale menu',
+    '1.0 上限解锁':'Unlock 1.0 cap', '解除高分辨率 1.0 上限':'Unlock the 1.0 cap on high-res displays',
+    '已保存，重启游戏生效':'Saved — restart the game to apply',
+    '正在写入档位…':'Saving tiers…', '正在恢复默认 9 档…':'Restoring default tiers…',
+    '已开启渲染精度菜单':'Render scale menu enabled',
+    '已关闭渲染精度菜单（恢复游戏原生 9 档）':'Render scale menu disabled (native tiers)',
+    '已开启 1.0 上限解锁':'1.0 cap unlock enabled',
+    '已关闭 1.0 上限解锁（高分辨率显示器锁 1.0）':'1.0 cap unlock disabled (high-res displays cap at 1.0)',
+    '9 档依次覆写游戏原生菜单（0.6 / 0.8 / 0.9 / 1.0 / 1.1 / 1.2 / 1.3 / 1.4 / 1.5），改完点「保存档位」写进 Dx11FsrBridge.ini。':'The 9 tiers overwrite the in-game menu (0.6 / 0.8 / 0.9 / 1.0 / 1.1 / 1.2 / 1.3 / 1.4 / 1.5); hit Save tiers to write Dx11FsrBridge.ini.',
+    '还没装 Dx11FsrBridge：找不到 Dx11FsrBridge.ini，装好重启安装器后再改。':'Dx11FsrBridge is not installed: Dx11FsrBridge.ini not found. Reopen the installer after installing.',
+    '原 0.6':'was 0.6', '原 0.8':'was 0.8', '原 0.9':'was 0.9', '原 1.0':'was 1.0', '原 1.1':'was 1.1', '原 1.2':'was 1.2', '原 1.3':'was 1.3', '原 1.4':'was 1.4', '原 1.5':'was 1.5',
     '启动游戏':'Launch game', '游戏运行中':'Game running',
     '先选一个游戏目录，再来这里启动。':'Pick the game folder first, then launch from here.',
     '解帧工具正在运行，关掉游戏后它会自己退出。':'The unlocker is running; it exits when the game closes.',
