@@ -154,7 +154,10 @@ namespace d3d12_proxy
                     return E_FAIL;
 
                 m_idle_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-                if (m_idle_event == nullptr)
+                // 2026-12-20：v1 自动重置事件与线程停止手动重置事件，供呈现线程 CPU 等待 D3D11 帧完成。
+                m_v1_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                m_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                if (m_idle_event == nullptr || m_v1_event == nullptr || m_stop_event == nullptr)
                     return E_FAIL;
 
                 // 4) 4 槽命令环。
@@ -305,6 +308,7 @@ namespace d3d12_proxy
                 // 2026-12-20（异步呈现线程）：启动后 D3D12 拷贝与 Present 不再阻塞游戏 D3D11 渲染线程。
                 m_worker_stop.store(false, std::memory_order_release);
                 m_worker_busy = false;
+                ResetEvent(m_stop_event);
                 m_worker_thread = CreateThread(nullptr, 0, &SwapChainProxy::worker_thread_proc, this, 0, nullptr);
                 if (m_worker_thread == nullptr)
                     return E_FAIL;
@@ -760,6 +764,7 @@ namespace d3d12_proxy
                         return -1;
                     return static_cast<long long>(((b - a) * 1000000ULL) / freq);
                 };
+                UINT64 prof_t_v1_start = 0;
                 UINT64 prof_t_start = 0;
                 long long prof_copy12_gpu_us = -1;
                 bool prof_d12_ts = false;
@@ -780,12 +785,38 @@ namespace d3d12_proxy
                         }
                         m_d12_ts_inflight = false;
                     }
-                    prof_t_start = qpc_now();
+                    prof_t_v1_start = qpc_now();
                 }
 #endif
 
-                // 1) D3D12 队列等待 D3D11 拷贝完成（按 job.v1 单调递增）。
-                if (SUCCEEDED(m_present_queue->Wait(m_fence12_d11.Get(), job.v1)))
+                // 2026-12-20（消除 Dxgkrnl Present 7-10ms 阻塞抖动）：在工作线程先等 D3D11 v1 完成，
+                // 再向 D3D12 队列提交 CopyResource + Present，避免 m_present_queue 带未就绪跨设备围栏进 Present。
+                bool v1_ready_on_cpu = (m_fence12_d11->GetCompletedValue() >= job.v1);
+                if (!v1_ready_on_cpu && m_v1_event != nullptr && m_stop_event != nullptr)
+                {
+                    if (SUCCEEDED(m_fence12_d11->SetEventOnCompletion(job.v1, m_v1_event)))
+                    {
+                        HANDLE waits[2] = { m_v1_event, m_stop_event };
+                        const DWORD wr = WaitForMultipleObjects(2, waits, FALSE, 1000);
+                        if (wr == WAIT_OBJECT_0 + 1 || m_worker_stop.load(std::memory_order_acquire))
+                            return;
+                        v1_ready_on_cpu = (m_fence12_d11->GetCompletedValue() >= job.v1);
+                    }
+                }
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                if (job.prof_sample && prof_t_v1_start != 0)
+                {
+                    const UINT64 t_v1_end = qpc_now();
+                    m_prof_last_wait_v1_us.store(us_between(m_prof_qpc_freq, prof_t_v1_start, t_v1_end),
+                                                 std::memory_order_relaxed);
+                    prof_t_start = t_v1_end;
+                }
+#endif
+
+                // 1) D3D11 帧已就绪（CPU 侧）；若极少数情况未能 CPU 确认则回落到队列 Wait(v1)。
+                const bool queue_ready = v1_ready_on_cpu ||
+                    SUCCEEDED(m_present_queue->Wait(m_fence12_d11.Get(), job.v1));
+                if (queue_ready)
                 {
                     // 2) 拿空闲命令环槽
                     CmdSlot &slot = m_slots[m_cursor++ % m_slots.size()];
@@ -996,6 +1027,8 @@ namespace d3d12_proxy
                 }
                 m_worker_cv.notify_all();
                 m_space_cv.notify_all();
+                if (m_stop_event != nullptr)
+                    SetEvent(m_stop_event);
                 if (h != nullptr)
                 {
                     WaitForSingleObject(h, 2000);
@@ -1082,7 +1115,10 @@ namespace d3d12_proxy
 
                 // 2026-12-20：4 槽共享 NT 传输环承接每帧 CopyResource；异步呈现线程最多有 2 帧在途，
                 // 槽位复用时仅等待 4 帧前同槽位 D3D12 信号完成（几乎总是已完成）。
+                // 2026-12-20：共享环纹理仅作 D3D11 CopyResource 目标与 D3D12 COPY_SOURCE/SRV，
+                // 不作 RTV 绑定；去掉 D3D11_BIND_RENDER_TARGET 以免驱动维护多余 RT 元数据（CMASK/DCC）。
                 D3D11_TEXTURE2D_DESC shared_td = td;
+                shared_td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
                 shared_td.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
                 for (SharedFrameSlot &slot : m_ring)
                 {
@@ -1307,6 +1343,7 @@ namespace d3d12_proxy
                             m_cb.log("d3d12_proxy_prof n=" + std::to_string(prof_n) +
                                      " avg_dt_us=" + std::to_string(avg_dt_us) +
                                      " wait_q_us=" + std::to_string(prof_wait_q_us) +
+                                     " wait_v1_us=" + std::to_string(m_prof_last_wait_v1_us.load(std::memory_order_relaxed)) +
                                      " copy11_cpu_us=" + std::to_string(us_between(m_prof_qpc_freq, prof_qpc_start, prof_qpc_copy11_end)) +
                                      " sig11_cpu_us=" + std::to_string(us_between(m_prof_qpc_freq, prof_qpc_copy11_end, prof_qpc_sig11_end)) +
                                      " enqueue_cpu_us=" + std::to_string(us_between(m_prof_qpc_freq, prof_qpc_sig11_end, prof_qpc_enqueue_end)) +
@@ -1373,6 +1410,16 @@ namespace d3d12_proxy
                     CloseHandle(m_idle_event);
                     m_idle_event = nullptr;
                 }
+                if (m_v1_event != nullptr)
+                {
+                    CloseHandle(m_v1_event);
+                    m_v1_event = nullptr;
+                }
+                if (m_stop_event != nullptr)
+                {
+                    CloseHandle(m_stop_event);
+                    m_stop_event = nullptr;
+                }
             }
 
             std::atomic<ULONG> m_ref { 1 };
@@ -1412,6 +1459,8 @@ namespace d3d12_proxy
             bool m_worker_busy = false;
             std::atomic<bool> m_worker_stop { false };
             HANDLE m_worker_thread = nullptr;
+            HANDLE m_v1_event = nullptr;
+            HANDLE m_stop_event = nullptr;
             std::atomic<HRESULT> m_last_present_hr { S_OK };
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
             // 2026-12-20：Diag 1/256 帧采样剖析（Release 构型不展开，零开销）。
@@ -1432,6 +1481,7 @@ namespace d3d12_proxy
             std::atomic<long long> m_prof_last_exec12_us { -1 };
             std::atomic<long long> m_prof_last_present_us { -1 };
             std::atomic<long long> m_prof_last_copy12_gpu_us { -1 };
+            std::atomic<long long> m_prof_last_wait_v1_us { -1 };
 #endif
         };
     }
