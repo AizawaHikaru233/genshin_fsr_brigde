@@ -12,7 +12,7 @@
 #    目录（例如 Starward 启动器的插件包目录、芙芙启动器的插件目录）。
 #    这些目录升级一律走**手动增量替换**（覆盖同名文件、保留用户配置与用户新增文件），
 #    不做整目录清空 —— 清掉会毁掉一个正在用的安装。
-#    安装器侧对应说明见 README.md「构建」与 tools/FpsUnlockInstaller/README.md。
+#    安装器侧对应说明见 README.md「构建」与 Installer/README.md。
 # ③ 只清 dist 下**本流程自有**的模式，**不删整个 dist**：dist 里可能还有人工放入的调试包、
 #    发布笔记或验证目录，它们不属于本流程。整个删除会牵连这些无关内容。
 #    唯一例外是 $script:distOwnedDirectories：完全由本脚本生成、每轮都会重建的目录。
@@ -27,11 +27,10 @@ param(
     [switch]$GithubOnly,
     [switch]$FetchUpstream,
     [string]$SevenZipPath,
-    # 默认用 Tauri GUI 安装器（Installer\app）：包根放 GenshinFSRBridgeInstaller.exe，
+    # 使用 Tauri GUI 安装器（Installer\app）：包根放 GenshinFSRBridgeInstaller.exe，
     # 解帧工具收进 payload\FpsUnlocker（安装器原地启动它），其余（payload 组件、license、
-    # Package-Version.txt 等）与旧包一致。要回到旧的 PS1 安装脚本，加 -ScriptInstaller。
-    [switch]$ScriptInstaller,
-    # 旧行为（PS1 安装脚本）已不再是默认，保留 -GuiInstaller 只为兼容旧命令行，可省略。
+    # Package-Version.txt 等）由本脚本组装。旧 PS1 脚本安装器已移除。
+    # 保留 -GuiInstaller 只为兼容旧命令行，可省略。
     [switch]$GuiInstaller,
     # GUI 安装器 exe 路径；留空则用 Installer\app\GenshinFSRBridgeInstaller.exe。
     [string]$GuiInstallerExe,
@@ -63,16 +62,13 @@ if (-not $script:signingEnabled -and $RequireSigning) {
         'scripts\New-SigningCertificate.ps1 生成，或在 `%LOCALAPPDATA%\FSR\signing\pfx-path.txt` 写一行 PFX 路径。')
 }
 $script:signWarned = $false
-$installerSource = Join-Path $root 'tools\FpsUnlockInstaller'
 $guiInstallerSource = Join-Path $root 'Installer\app'
-if (-not $ScriptInstaller) {
-    $guiInstallerExe = if ([string]::IsNullOrWhiteSpace($GuiInstallerExe)) {
-        Join-Path $guiInstallerSource 'GenshinFSRBridgeInstaller.exe'
-    }
-    else { [IO.Path]::GetFullPath($GuiInstallerExe) }
-    if (-not (Test-Path -LiteralPath $guiInstallerExe -PathType Leaf)) {
-        throw "找不到 GUI 安装器 exe：$guiInstallerExe（先跑 Installer\app\build-app.ps1）"
-    }
+$guiInstallerExe = if ([string]::IsNullOrWhiteSpace($GuiInstallerExe)) {
+    Join-Path $guiInstallerSource 'GenshinFSRBridgeInstaller.exe'
+}
+else { [IO.Path]::GetFullPath($GuiInstallerExe) }
+if (-not (Test-Path -LiteralPath $guiInstallerExe -PathType Leaf)) {
+    throw "找不到 GUI 安装器 exe：$guiInstallerExe（先跑 Installer\app\build-app.ps1）"
 }
 $packageAssets = Join-Path $root 'assets\FpsUnlockPackage'
 $fufuSource = Join-Path $root 'FufuGraphicsPlugin'
@@ -129,10 +125,10 @@ $script:distArtifactPatterns = @(
     # 该模式同时匹配文件（.zip）与目录（解压出来的同名目录）。
     'GenshinFSRBridge_v*',
     'FSR-Bridge-Plugin.v*',
-    # 任意中间 stage：`.fps-full-stage` 以 -stage 结尾，`*.stage` 匹配不到它，
-    # 故两个模式都要有（覆盖 `*.stage` 与 `*-stage` 两种命名习惯）。
-    '*.stage',
-    '*-stage'
+    # 仅列出本脚本真实创建并重建的 stage 目录，避免通配模式误删用户手工放入 dist 的文件。
+    '.fps-full-stage',
+    '.fps-github-stage',
+    '.fufu-marketplace-stage'
 )
 # 完全由本脚本生成、每轮都会重建的目录：连目录本身一起删（含 github-release\GenshinFSRBridge_v*）。
 $script:distOwnedDirectories = @('github-release')
@@ -391,7 +387,11 @@ function Build-PackageComponents {
     Invoke-Cmake @('-S', (Join-Path $root 'Dx11FsrBridge'), '-B', $bridgeBuild, '-G', 'Ninja',
         "-DCMAKE_BUILD_TYPE=$Configuration",
         '-DDX11FSRBRIDGE_RELEASE_RUNTIME=ON',
-        '-DDX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL=ON'
+        '-DDX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL=ON',
+        '-DDX11FSRBRIDGE_DIAGNOSTICS=OFF',
+        '-DDX11FSRBRIDGE_FORCE_NGX_RELEASE=OFF',
+        '-DDX11FSRBRIDGE_TJ_TRACE_PROBE=OFF',
+        '-DDX11FSRBRIDGE_ENABLE_NGX=ON'
     ) -CertifyBuildDir $bridgeBuild
     Invoke-Cmake @('--build', $bridgeBuild)
     Invoke-Cmake @('-S', (Join-Path $root 'AntiPlayerMosaic'), '-B', $antiBuild, '-G', 'Ninja',
@@ -549,8 +549,7 @@ function Assert-ManifestMatchesStagedFiles {
         @{ Rel = 'payload\ReShade\ReShade64.dll'; Expected = [string]$manifest.reshade.DllSha256; Label = 'ReShade64.dll' },
         @{ Rel = 'payload\AMD\amd_fidelityfx_upscaler_dx12.dll'; Expected = [string]$manifest.ffx.DllSha256; Label = 'FFX 运行时' },
         @{ Rel = 'payload\OptiScaler\amd_fidelityfx_upscaler_dx12.dll'; Expected = [string]$manifest.ffx.DllSha256; Label = 'FFX 运行时（OptiScaler）' },
-        @{ Rel = 'payload\FpsUnlocker\unlockfps_nc.exe'; Expected = [string]$manifest.fpsunlock.Sha256; Label = 'FPS Unlocker' },
-        @{ Rel = 'unlockfps_nc.exe'; Expected = [string]$manifest.fpsunlock.Sha256; Label = 'FPS Unlocker（包根）' }
+        @{ Rel = 'payload\FpsUnlocker\unlockfps_nc.exe'; Expected = [string]$manifest.fpsunlock.Sha256; Label = 'FPS Unlocker' }
     )
     foreach ($check in $checks) {
         $target = Join-Path $Stage $check.Rel
@@ -574,6 +573,24 @@ function Assert-ManifestMatchesStagedFiles {
             }
             Write-Host "  清单一致: OptiScaler $actualVersion" -ForegroundColor DarkGray
         }
+    }
+
+    # 自有二进制一致性：包内 Bridge/APM/TextureLoader 必须与本次构建产物同字节。
+    $ownedChecks = @(
+        @{ Rel = 'payload\Bridge\Dx11FsrBridge.dll'; Source = $script:bridgeDll; Label = 'Dx11FsrBridge.dll' },
+        @{ Rel = 'payload\AntiPlayerMosaic\AntiPlayerMosaic.dll'; Source = $script:antiDll; Label = 'AntiPlayerMosaic.dll' },
+        @{ Rel = 'payload\TextureLoader\TextureLoader.dll'; Source = $script:tloaderDll; Label = 'TextureLoader.dll' }
+    )
+    foreach ($check in $ownedChecks) {
+        if ([string]::IsNullOrWhiteSpace([string]$check.Source)) { continue }
+        $target = Join-Path $Stage $check.Rel
+        if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { continue }
+        $expected = (Get-FileHash -LiteralPath $check.Source -Algorithm SHA256).Hash
+        $actual = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash
+        if (-not [string]::Equals($actual, $expected, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "$($check.Label) 与本次构建产物不一致：构建 $expected，包内 $actual"
+        }
+        Write-Host "  自有产物一致: $($check.Label)" -ForegroundColor DarkGray
     }
 }
 
@@ -641,25 +658,9 @@ function Assert-PackageSizeLimit {
 function Prepare-FpsStage {
     param([string]$Stage, [switch]$LocalFull, [Parameter(Mandatory)][string]$Version)
     Reset-Stage -Path $Stage
-    if (-not $ScriptInstaller) {
-        # GUI 安装器代替 Installer.ps1 + 一键配置.bat + scripts\*.ps1；
-        # 包根 README 换成 GUI 安装器自己的说明（旧包 README 描述的是 PS1 流程）。
-        Copy-Item -LiteralPath $guiInstallerExe -Destination (Join-Path $Stage 'GenshinFSRBridgeInstaller.exe') -Force
-        # 包根 README 用仓库主 README（单一事实来源），不打包安装器自己的 README
-        Copy-Item -LiteralPath (Join-Path $root 'README.md') -Destination (Join-Path $Stage 'README.md') -Force
-    }
-    else {
-        Copy-Item -LiteralPath (Join-Path $installerSource 'Installer.ps1') -Destination $Stage -Force
-        # 打包产物根目录 README 与仓库根 README 保持同步（单一事实来源）
-        Copy-Item -LiteralPath (Join-Path $root 'README.md') -Destination (Join-Path $Stage 'README.md') -Force
-        Copy-Item -LiteralPath (Join-Path $installerSource 'Configure-Launcher.bat') -Destination (Join-Path $Stage '一键配置.bat') -Force
-        Copy-Item -LiteralPath (Join-Path $installerSource 'Configure-Launcher.en.bat') -Destination (Join-Path $Stage 'GenshinFSRBridgeTools.bat') -Force
-        $stageScripts = Join-Path $Stage 'scripts'
-        New-Item -ItemType Directory -Path $stageScripts -Force | Out-Null
-        foreach ($scriptName in @('Configure.ps1', 'Localization.ps1', 'InstallerCommon.ps1', 'ReShadeResources.ps1', 'Apply-PackageUpdate.ps1')) {
-            Copy-Item -LiteralPath (Join-Path $installerSource $scriptName) -Destination (Join-Path $stageScripts $scriptName) -Force
-        }
-    }
+    # GUI 安装器 + 包根 README（单一事实来源）
+    Copy-Item -LiteralPath $guiInstallerExe -Destination (Join-Path $Stage 'GenshinFSRBridgeInstaller.exe') -Force
+    Copy-Item -LiteralPath (Join-Path $root 'README.md') -Destination (Join-Path $Stage 'README.md') -Force
     # 主 README 里引用了 assets/readme 的演示图，一起带上，包内看图不会 404
     $readmeAssets = Join-Path $root 'assets\readme'
     if (Test-Path -LiteralPath $readmeAssets -PathType Container) {
@@ -667,16 +668,13 @@ function Prepare-FpsStage {
     }
     Copy-Item -LiteralPath (Join-Path $packageAssets 'Feedback.txt') -Destination $Stage -Force
     [IO.File]::WriteAllText((Join-Path $Stage 'Package-Version.txt'), "$Version`r`n", [Text.UTF8Encoding]::new($false))
-    # 上游版本基线（Configure.ps1 / ReShadeResources.ps1 按此下载缺失组件，保持构建基线一致）。
+    # 上游版本基线（GUI 安装器按此下载缺失组件，保持构建基线一致）。
     $upstreamVersions = Join-Path $root 'SharedResources\upstream-versions.json'
     if (Test-Path -LiteralPath $upstreamVersions -PathType Leaf) {
         Copy-Item -LiteralPath $upstreamVersions -Destination (Join-Path $Stage 'upstream-versions.json') -Force
     }
     # FPS Unlocker（MIT 许可，随包分发合规）。UnlockerStub.dll 由 unlockfps 运行时自动生成，不随包。
-    # GUI 安装器不把解帧工具放包根：它按 payload\FpsUnlocker\ 原地启动（见下）。
-    if ($ScriptInstaller) {
-        Copy-Item -LiteralPath (Join-Path $unlockerRuntime 'unlockfps_nc.exe') -Destination $Stage -Force
-    }
+    # 安装器按 payload\FpsUnlocker\ 原地启动。
 
     $payload = Join-Path $Stage 'payload'
     $stagePayloadBridge = Join-Path $payload 'Bridge'
@@ -687,11 +685,9 @@ function Prepare-FpsStage {
     $stageAmd = Join-Path $payload 'AMD'
     $stageDefaults = Join-Path $payload 'default_config'
     New-Item -ItemType Directory -Path $payload, $stagePayloadBridge, $stagePayloadAnti, $stagePayloadReShade, $stagePayloadTextureLoader, $stageOpti, $stageAmd, $stageDefaults -Force | Out-Null
-    if (-not $ScriptInstaller) {
-        $stageFpsUnlocker = Join-Path $payload 'FpsUnlocker'
-        New-Item -ItemType Directory -Path $stageFpsUnlocker -Force | Out-Null
-        Copy-Item -LiteralPath (Join-Path $unlockerRuntime 'unlockfps_nc.exe') -Destination $stageFpsUnlocker -Force
-    }
+    $stageFpsUnlocker = Join-Path $payload 'FpsUnlocker'
+    New-Item -ItemType Directory -Path $stageFpsUnlocker -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $unlockerRuntime 'unlockfps_nc.exe') -Destination $stageFpsUnlocker -Force
     Copy-Item -LiteralPath $bridgeDll -Destination (Join-Path $stagePayloadBridge 'Dx11FsrBridge.dll') -Force
     Copy-Item -LiteralPath $bridgePackageConfig -Destination (Join-Path $stagePayloadBridge 'Dx11FsrBridge.ini') -Force
     # Bridge 的编译期依赖里有一份专有许可：NVIDIA NGX SDK 头（third_party\ngx\）。
@@ -732,7 +728,7 @@ function Prepare-FpsStage {
     }
     New-Item -ItemType Directory -Path (Join-Path $stagePayloadTextureLoader 'Mods') -Force | Out-Null
     # ReShade：本地发布包内置 ReShade64.dll；GitHub 发布包不内置（ReShade 官方指引
-    # "Do NOT share the binaries"，由 Configure.ps1 在用户机器上从 reshade.me 官方下载）。
+    # "Do NOT share the binaries"，由安装器在用户机器上从 reshade.me 官方下载）。
     # 两种包都携带 renodx Add-on（作者书面授权）与 ReShade BSD-3 许可文本。
     if ($LocalFull) {
         Copy-DirectoryContents -Source $reshadeRuntime -Destination $stagePayloadReShade
@@ -762,7 +758,7 @@ function Prepare-FpsStage {
     }
     Remove-NonBundledReShadeEffects -ReShadeDirectory $stagePayloadReShade
     Remove-Item -LiteralPath (Join-Path $stagePayloadReShade 'ReShade.ini'), (Join-Path $stagePayloadReShade 'ReShadePreset.ini') -Force -ErrorAction SilentlyContinue
-    # 完整组件包：OptiScaler 运行时全家桶（FFX SDK / XeSS / XeLL / D3D12Core / Licenses）始终内置。
+    # 发布包：OptiScaler 运行时全家桶（FFX SDK / XeSS / XeLL / D3D12Core / Licenses）始终内置。
     Copy-DirectoryContents -Source $optiRuntime -Destination $stageOpti
     # OptiScaler 自带的 FFX 运行时不再覆盖：自 0.9.5 起上游随包的副本与 payload\AMD 的 AMD 官方基线
     # 逐字节相同（4.1.2.4555），保留上游原件即可；两者一旦不同源，Assert-ManifestMatchesStagedFiles
@@ -798,7 +794,7 @@ function Prepare-FpsStage {
         }
     }
 
-    # NVIDIA DLSS Runtime：仅本地发布包内置；GitHub 发布包不内置（Configure.ps1 首次配置时从
+    # NVIDIA DLSS Runtime：仅本地发布包内置；GitHub 发布包不内置（安装器首次配置时从
     # NVIDIA 官方 Streamline 发行版下载，分发主体为 NVIDIA 自身，避免第三方分发灰色）。
     if ($LocalFull) {
         $stageNvidia = Join-Path $payload 'NVIDIA\DLSS'
@@ -818,18 +814,8 @@ function Build-FpsPackage {
     $stage = Join-Path $dist $stageName
     Prepare-FpsStage -Stage $stage -LocalFull:$LocalFull -Version $Version
     try {
-        # 安装入口按模式不同：GUI 安装器 = 包根 exe + payload\FpsUnlocker\unlockfps_nc.exe；
-        # 旧 PS1 = 一键配置.bat / GenshinFSRBridgeTools.bat / scripts\*.ps1 + 包根 unlockfps_nc.exe。
-        $installerFiles = if (-not $ScriptInstaller) {
-            @('GenshinFSRBridgeInstaller.exe', 'payload\FpsUnlocker\unlockfps_nc.exe')
-        }
-        else {
-            @(
-                '一键配置.bat', 'GenshinFSRBridgeTools.bat', 'scripts\Configure.ps1', 'scripts\ReShadeResources.ps1',
-                'scripts\Apply-PackageUpdate.ps1', 'scripts\Localization.ps1', 'scripts\InstallerCommon.ps1',
-                'unlockfps_nc.exe'
-            )
-        }
+        # 安装入口：GUI 安装器 = 包根 exe + payload\FpsUnlocker\unlockfps_nc.exe。
+        $installerFiles = @('GenshinFSRBridgeInstaller.exe', 'payload\FpsUnlocker\unlockfps_nc.exe')
         $required = @(
             'Feedback.txt', 'Package-Version.txt', 'upstream-versions.json'
         ) + $installerFiles + @(
@@ -1106,7 +1092,7 @@ Remove-DistArtifacts -DistPath $dist
 Build-PackageComponents
 
 # GUI 安装器是外部产物（Installer\app\build-app.ps1 生成），打包前就地处签：之后进 stage 的副本即带签名。
-if (-not $ScriptInstaller) { Invoke-ReleaseSigning -Paths @($guiInstallerExe) }
+Invoke-ReleaseSigning -Paths @($guiInstallerExe)
 
 # TextureLoader.ini 的**唯一权威源**在组件源码目录 `TextureLoader\TextureLoader.ini`
 # （见上方 $tloaderConfig 与 4 处 Copy-Item）—— 与 Bridge 的做法一致：
@@ -1134,8 +1120,8 @@ if (-not $GithubOnly) {
 }
 
 # GitHub 发布包：组件齐全但不内置 NVIDIA DLSS 与 ReShade64.dll（两者分发均为灰色地带：
-# DLSS 由 Configure.ps1 从 NVIDIA 官方 Streamline 下载；ReShade 官方指引 "Do NOT share the
-# binaries"，由 Configure.ps1 从 reshade.me 官方下载）。
+# DLSS 由安装器从 NVIDIA 官方 Streamline 下载；ReShade 官方指引 "Do NOT share the
+# binaries"，由安装器从 reshade.me 官方下载）。
 $githubReleaseDist = Join-Path $dist 'github-release'
 # 该目录完全由本脚本生成（$script:distOwnedDirectories），其旧内容已由编译前的
 # Remove-DistArtifacts 整目录清除（含 github-release\GenshinFSRBridge_v*）。这里只保证存在。

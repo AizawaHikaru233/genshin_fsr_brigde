@@ -82,7 +82,7 @@
 
 ## 发布包
 
-包由构建脚本直接组装，安装器默认就是 `Installer/` 里的图形安装器（详见 `Installer/README.md`）；旧的 PowerShell 安装脚本（`tools/FpsUnlockInstaller/`）已不参与发布包，源码暂时保留，需要时可加 `-ScriptInstaller` 打一个旧流程的包。反馈与组件清单位于 `assets/FpsUnlockPackage/`，运行资源和默认配置位于 `SharedResources/`。包根 `README.md` 就是本文件，`assets/readme/` 里的演示图会一起带上。
+包由构建脚本直接组装，安装器为 `Installer/` 里的图形安装器（详见 `Installer/README.md`），旧的 PowerShell 脚本安装器已移除。反馈与组件清单位于 `assets/FpsUnlockPackage/`，运行资源和默认配置位于 `SharedResources/`。包根 `README.md` 就是本文件，`assets/readme/` 里的演示图会一起带上。
 
 GitHub 发布包不会内置 ReShade 二进制与 NVIDIA DLSS 运行时：勾了 ReShade 才从 reshade.me 取；RTX 显卡上勾了 Dx11FsrBridge（超分输入类型为 Auto 或 NVNGX）或者勾了 OptiScaler 时，从 NVIDIA 官方 Streamline 取 `nvngx_dlss.dll` —— 前者放进 `payload\NVIDIA\DLSS\`（Bridge 的 NGX 后端从这里读），后者另外再放一份到 OptiScaler 的组件目录（GTX 16 只吃 FSR4 INT8，不部署 DLSS）。本地分发包里哪些组件需要自行补齐，按包内实际内容处理。
 
@@ -286,8 +286,7 @@ GitHub 发布包内置 FPS Unlocker 与 OptiScaler；缺组件时安装器会在
 当场从官方上游补齐（ReShade 来自 reshade.me，其余来自本仓库 Releases），不需要重下整包。
 本地分发包需要自行补齐相应组件。
 
-旧的 PowerShell 安装脚本（`一键配置.bat` / `GenshinFSRBridgeTools.bat`）不再随包分发；
-需要旧流程时可用 `Build-OnlineInstaller.ps1 -ScriptInstaller` 自行打包。
+旧的 PowerShell 脚本安装器已移除，仅提供图形安装器。
 
 ### Linux 安装 / Windows 手动安装
 

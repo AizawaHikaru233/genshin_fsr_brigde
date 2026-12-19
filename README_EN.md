@@ -86,7 +86,7 @@ For the Chinese documentation, see [README.md](README.md).
 
 ## Release Packages
 
-Packages are assembled directly by the build script, and the default installer is the graphical installer in `Installer/` (details in `Installer/README.md`). The old PowerShell installer scripts (`tools/FpsUnlockInstaller/`) are no longer part of the release package; the source is kept for now, and `-ScriptInstaller` still produces a legacy-flow package. Package feedback and component metadata live in `assets/FpsUnlockPackage/`, and runtime resources and default configuration live in `SharedResources/`. The package-root `README.md` is this file, and the demo images in `assets/readme/` are shipped with it. GitHub release packages do not bundle the NVIDIA DLSS runtime or ReShade binaries: ReShade is fetched from reshade.me only when it is ticked; on an RTX card the installer fetches `nvngx_dlss.dll` from NVIDIA Streamline when **Dx11FsrBridge** is ticked (super-resolution input Auto or NVNGX) **or** OptiScaler is ticked — the former lands in `payload\NVIDIA\DLSS\` (where the bridge's NGX backend reads it), and with OptiScaler ticked the same file is also copied into the OptiScaler component directory (GTX 16 only gets FSR4 INT8, DLSS is not deployed). Local distributions must complete those components on their own.
+Packages are assembled directly by the build script, and the installer is the graphical installer in `Installer/` (details in `Installer/README.md`); the old PowerShell script installer has been removed. Package feedback and component metadata live in `assets/FpsUnlockPackage/`, and runtime resources and default configuration live in `SharedResources/`. The package-root `README.md` is this file, and the demo images in `assets/readme/` are shipped with it. GitHub release packages do not bundle the NVIDIA DLSS runtime or ReShade binaries: ReShade is fetched from reshade.me only when it is ticked; on an RTX card the installer fetches `nvngx_dlss.dll` from NVIDIA Streamline when **Dx11FsrBridge** is ticked (super-resolution input Auto or NVNGX) **or** OptiScaler is ticked — the former lands in `payload\NVIDIA\DLSS\` (where the bridge's NGX backend reads it), and with OptiScaler ticked the same file is also copied into the OptiScaler component directory (GTX 16 only gets FSR4 INT8, DLSS is not deployed). Local distributions must complete those components on their own.
 
 To generate the GitHub release package, run the following command on Windows:
 
@@ -287,8 +287,7 @@ GitHub release packages include FPS Unlocker and OptiScaler; when a component is
 repository Releases), instead of re-downloading the whole package. Local distributions must complete the required
 components on their own.
 
-The old PowerShell installer scripts (`一键配置.bat` / `GenshinFSRBridgeTools.bat`) are no longer shipped; to build the
-legacy flow yourself, pass `-ScriptInstaller` to `Build-OnlineInstaller.ps1`.
+The old PowerShell script installer has been removed; only the graphical installer is provided.
 
 ### Linux install / Windows manual install
 
