@@ -249,6 +249,9 @@ void main(uint3 tid : SV_DispatchThreadID)
     g_scene_dst[tid.xy] = g_scene_src.Load(src);
     float4 ui = g_ui_src.Load(src);
     float3 rgb = saturate(ui.rgb);
+    // 2026-12-20（实机截图取证，ui_fmt=28）：原神 PS SRV[0].a 存储的是透射率 (1 - alpha)，
+    // 空白 3D 区 ui.a=1.0、不透明 UI 区 ui.a=0.0；反转后交由 RegisterUiResourceDX12 直通 Alpha 合成。
+    float alpha = saturate(1.0 - ui.a);
     if (g_hdr10 > 0.5)
     {
         float3 lin709 = (g_ui_is_srgb_view < 0.5) ? srgb_to_linear(rgb) : rgb;
@@ -257,12 +260,12 @@ void main(uint3 tid : SV_DispatchThreadID)
             0.0690970 * lin709.r + 0.9195400 * lin709.g + 0.0113612 * lin709.b,
             0.0163916 * lin709.r + 0.0880132 * lin709.g + 0.8955950 * lin709.b);
         float3 pq = linear_to_pq(max(lin2020, 0.0) * g_paper_white_scale);
-        g_ui_dst[tid.xy] = float4(saturate(pq), ui.a);
+        g_ui_dst[tid.xy] = float4(saturate(pq), alpha);
     }
     else
     {
         float3 srgb = (g_ui_is_srgb_view > 0.5) ? linear_to_srgb(rgb) : rgb;
-        g_ui_dst[tid.xy] = float4(saturate(srgb), ui.a);
+        g_ui_dst[tid.xy] = float4(saturate(srgb), alpha);
     }
 }
 )";
