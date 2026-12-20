@@ -154,12 +154,14 @@ namespace d3d12_proxy
 
         class SwapChainProxy;
         std::atomic<SwapChainProxy *> g_active_proxy { nullptr };
+        // 2026-12-20（Stage B）：进程退出期标志（DllMain DETACH 置位后析构/线程只 Detach 不 Release）。
+        std::atomic<bool> g_exiting { false };
 
         class SwapChainProxy final : public IDXGISwapChain4
         {
         public:
             SwapChainProxy() = default;
-            ~SwapChainProxy() { destroy_locked(); }
+            ~SwapChainProxy() { destroy(); }
 
             // 2026-12-20（1-Copy 延迟等待）：在帧中 3D 超分派发后、最终合成/UI 写入后缓冲前调用。
             // 若上一帧 D3D12 拷贝尚未完成则在此插入 D3D11 Wait(v2)（通常早已完成，零停顿）。
@@ -227,11 +229,12 @@ namespace d3d12_proxy
                 {
                     return E_INVALIDARG;
                 }
-                std::lock_guard<std::mutex> lock(m_mutex);
                 m_hwnd = hwnd;
                 m_cb = callbacks;
+                m_streamline_mode = (callbacks.streamline.create_swapchain != nullptr);
 
-                // 1) 查询 D3D11 设备派生接口与同适配器。
+                // 2026-12-20（Stage B，SDS §3.2）：Phase 1 锁外完成 D3D11/D3D12 设备准备与
+                // Streamline 升级建链（回调可能重入 DXGI 工厂钩子或做文件/模块初始化，不能持 m_mutex）。
                 ComPtr<IDXGIDevice> dxgi_dev;
                 if (FAILED(d11_device->QueryInterface(IID_PPV_ARGS(&dxgi_dev))) || !dxgi_dev)
                     return E_FAIL;
@@ -246,21 +249,180 @@ namespace d3d12_proxy
                 if (!m_d11_ctx || FAILED(m_d11_ctx.As(&m_d11_ctx4)) || !m_d11_ctx4)
                     return E_FAIL;
 
-                // 2) 建 D3D12 设备 + PRESENT 队列。
                 if (FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0,
                                              IID_PPV_ARGS(&m_d12_dev))) ||
                     !m_d12_dev)
                     return E_FAIL;
 
-                D3D12_COMMAND_QUEUE_DESC qd {};
-                qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-                qd.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
-                if (FAILED(m_d12_dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&m_present_queue))) ||
-                    !m_present_queue)
-                    return E_FAIL;
+                // 查询 tearing 支持（在 Phase 1 完成，供 d12_desc 与后续建链共用）。
+                bool allow_tearing = false;
+                ComPtr<IDXGIFactory5> f5;
+                if (SUCCEEDED(factory->QueryInterface(IID_PPV_ARGS(&f5))) && f5)
+                {
+                    BOOL support = FALSE;
+                    if (SUCCEEDED(f5->CheckFeatureSupport(
+                            DXGI_FEATURE_PRESENT_ALLOW_TEARING, &support, sizeof(support))))
+                        allow_tearing = (support != FALSE);
+                }
 
-                // 3) 双独立共享围栏（D3D11.4 ↔ D3D12）：
-                // 2026-12-20：D3D11 线程与 D3D12 异步呈现线程各自信号专用围栏，避免单围栏单调递增竞态。
+                // 按游戏请求参数构建真实 D3D12 Flip SwapChain 描述（保留 _SRGB 映射）。
+                m_game_desc1 = *req_desc;
+                DXGI_SWAP_CHAIN_DESC1 d12_desc = *req_desc;
+                d12_desc.Format = sanitize_swapchain_format(req_desc->Format);
+                d12_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+                d12_desc.SampleDesc.Count = 1;
+                d12_desc.SampleDesc.Quality = 0;
+                d12_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+                const UINT req_bc = req_desc->BufferCount == 0 ? 3u : req_desc->BufferCount;
+                // 2026-12-20：Flip-Discard 双缓冲在无 VSync 下会频繁等待 DWM 释放后缓冲，
+                // 这里强制至少 3 缓冲以消除 Present 排队停顿。
+                d12_desc.BufferCount = std::clamp(std::max<UINT>(req_bc, 3u), 3u, 16u);
+                if (allow_tearing)
+                    d12_desc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+                else
+                    d12_desc.Flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+
+                if (m_streamline_mode)
+                {
+                    // Streamline 模式：由升级回调产出 proxy 设备/队列/工厂与真实交换链；
+                    // 禁止 fresh_factory 兜底（Streamline 只认升级后的工厂与代理队列）。
+                    ID3D12Device *proxy_d12 = nullptr;
+                    ID3D12CommandQueue *proxy_queue = nullptr;
+                    IDXGIFactory2 *proxy_factory = nullptr;
+                    IDXGISwapChain1 *sc1 = nullptr;
+                    HRESULT out_hr = E_FAIL;
+                    const bool ok = callbacks.streamline.create_swapchain(
+                        callbacks.streamline.user, factory, m_d12_dev.Get(), &d12_desc, hwnd,
+                        fullscreen_desc, restrict_to_output, &proxy_d12, &proxy_queue,
+                        &proxy_factory, &sc1, &out_hr);
+                    ComPtr<ID3D12Device> local_proxy_d12;
+                    ComPtr<ID3D12CommandQueue> local_proxy_queue;
+                    ComPtr<IDXGIFactory2> local_proxy_factory;
+                    ComPtr<IDXGISwapChain1> local_sc1;
+                    local_proxy_d12.Attach(proxy_d12);
+                    local_proxy_queue.Attach(proxy_queue);
+                    local_proxy_factory.Attach(proxy_factory);
+                    local_sc1.Attach(sc1);
+                    if (!ok || FAILED(out_hr) || !local_proxy_d12 || !local_proxy_queue ||
+                        !local_proxy_factory || !local_sc1)
+                    {
+                        return FAILED(out_hr) ? out_hr : E_FAIL;
+                    }
+                    ComPtr<IDXGISwapChain4> local_sc4;
+                    const HRESULT qi_hr = local_sc1.As(&local_sc4);
+                    if (FAILED(qi_hr) || !local_sc4)
+                        return FAILED(qi_hr) ? qi_hr : E_FAIL;
+                    m_d12_dev_proxy.Attach(local_proxy_d12.Detach());
+                    m_present_queue.Attach(local_proxy_queue.Detach());
+                    m_proxy_factory.Attach(local_proxy_factory.Detach());
+                    m_real_sc.Attach(local_sc4.Detach());
+                    // local_sc1 在作用域结束释放其 IDXGISwapChain1 引用；m_real_sc 持有独立引用。
+                }
+                else
+                {
+                    // 非 Streamline 模式：保持原逻辑（m_d12_dev 建 PRESENT 队列 + 原工厂 + fresh_factory 兜底）。
+                    D3D12_COMMAND_QUEUE_DESC qd {};
+                    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+                    qd.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
+                    if (FAILED(m_d12_dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&m_present_queue))) ||
+                        !m_present_queue)
+                        return E_FAIL;
+
+                    HRESULT hr = E_FAIL;
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                    // 2026-12-20（Phase 2A）：若启用 Ffx12FrameGen 且运行时就绪，优先创建官方 FFX FG SwapChain；
+                    // 任何失败均 fail-open 回落到 Phase 1 普通 D3D12 Flip SwapChain。
+                    // 与 Streamline 互斥：Streamline 模式走上方 m_streamline_mode 分支，不进入本块。
+                    if (!m_streamline_mode && m_cb.enable_frame_gen && load_fg_runtime_locked())
+                    {
+                        IDXGISwapChain4 *raw_fg_sc = nullptr;
+                        ffxCreateContextDescFrameGenerationSwapChainVersionDX12 sc_ver {};
+                        sc_ver.header.type =
+                            FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_DX12;
+                        sc_ver.version = FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION;
+                        ffxCreateContextDescFrameGenerationSwapChainForHwndDX12 sc_desc {};
+                        sc_desc.header.type =
+                            FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_FOR_HWND_DX12;
+                        sc_desc.header.pNext = &sc_ver.header;
+                        sc_desc.swapchain = &raw_fg_sc;
+                        sc_desc.hwnd = hwnd;
+                        sc_desc.desc = &d12_desc;
+                        sc_desc.fullscreenDesc =
+                            const_cast<DXGI_SWAP_CHAIN_FULLSCREEN_DESC *>(fullscreen_desc);
+                        sc_desc.dxgiFactory = factory;
+                        sc_desc.gameQueue = m_present_queue.Get();
+
+                        bool seh_fault = false;
+                        const ffxReturnCode_t rc = seh_ffx_create_context(
+                            m_fg_api.create, &m_fg_sc_ctx, &sc_desc.header, &seh_fault);
+                        if (rc == FFX_API_RETURN_OK && raw_fg_sc != nullptr)
+                        {
+                            m_real_sc.Attach(raw_fg_sc);
+                            m_fg_sc_active = true;
+                            m_fg_ctx_failed = false;
+                            // 2026-12-20（Phase 2A 延迟建上下文）：先置位 m_fg_active，确保外层
+                            // is_frame_gen_active() 立即为 true 并注册 Ffx12Backend 导出回调。
+                            m_fg_active.store(true, std::memory_order_release);
+                            hr = S_OK;
+                            if (m_cb.log)
+                                m_cb.log("d3d12_proxy_fg swapchain_ready=1");
+                        }
+                        else
+                        {
+                            m_fg_sc_ctx = nullptr;
+                            if (m_cb.log)
+                            {
+                                m_cb.log("d3d12_proxy_fg swapchain_create_failed rc=" +
+                                         std::to_string(static_cast<int>(rc)) +
+                                         " seh=" + std::to_string(seh_fault ? 1 : 0) +
+                                         " fallback=phase1_passthrough");
+                            }
+                        }
+                    }
+#endif
+                    if (!m_real_sc && orig_create_fn != nullptr && factory != nullptr)
+                    {
+                        ComPtr<IDXGISwapChain1> sc1;
+                        hr = orig_create_fn(factory, m_present_queue.Get(), hwnd,
+                                            &d12_desc, fullscreen_desc, restrict_to_output, &sc1);
+                        if (SUCCEEDED(hr) && sc1)
+                            hr = sc1.As(&m_real_sc);
+                    }
+                    if (FAILED(hr) || !m_real_sc)
+                    {
+                        // 兜底：全新出厂 DXGI 工厂，避免旧工厂上 CreateSwapChainForHwnd
+                        // 命中已安装的克隆/Detours 钩子或外部 provider 冲突。
+                        ComPtr<IDXGIFactory4> fresh_factory;
+                        if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&fresh_factory))) &&
+                            fresh_factory)
+                        {
+                            ComPtr<IDXGISwapChain1> sc1;
+                            hr = fresh_factory->CreateSwapChainForHwnd(
+                                m_present_queue.Get(), hwnd, &d12_desc,
+                                fullscreen_desc, restrict_to_output, &sc1);
+                            if (SUCCEEDED(hr) && sc1)
+                                hr = sc1.As(&m_real_sc);
+                        }
+                    }
+                    if (FAILED(hr) || !m_real_sc)
+                        return FAILED(hr) ? hr : E_FAIL;
+                }
+
+                // 2026-12-20（Stage B，SDS §3.2）：Phase 2 持 m_mutex 建共享围栏/事件/命令环
+                // （均在原生 m_d12_dev 上）与共享 BackBuffer（GetBuffer/GetCurrentBackBufferIndex 均在 m_real_sc 上）。
+                std::lock_guard<std::mutex> lock(m_mutex);
+
+                // 2026-12-20：初始化全屏状态，供窗口化 tearing 判据使用。
+                m_fullscreen.store(fullscreen_desc != nullptr && fullscreen_desc->Windowed == FALSE,
+                                   std::memory_order_release);
+                {
+                    BOOL real_fs = FALSE;
+                    if (SUCCEEDED(m_real_sc->GetFullscreenState(&real_fs, nullptr)))
+                        m_fullscreen.store(real_fs != FALSE, std::memory_order_release);
+                }
+
+                // 双独立共享围栏（D3D11.4 ↔ D3D12）：
+                // 2026-12-20：D3D11 线程与 D3D12 呈现路径各自信号专用围栏，避免单围栏单调递增竞态。
                 if (!create_shared_fence_pair_locked(m_fence12_d11, m_fence11_d11) ||
                     !create_shared_fence_pair_locked(m_fence12_d12, m_fence11_d12))
                     return E_FAIL;
@@ -272,7 +434,7 @@ namespace d3d12_proxy
                 if (m_idle_event == nullptr || m_v1_event == nullptr || m_stop_event == nullptr)
                     return E_FAIL;
 
-                // 4) 4 槽命令环。
+                // 4 槽命令环。
                 for (CmdSlot &slot : m_slots)
                 {
                     slot.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -294,121 +456,9 @@ namespace d3d12_proxy
                     slot.fence_value = 0;
                 }
                 m_cursor = 0;
-
-                // 5) 查询 tearing 支持。
-                bool allow_tearing = false;
-                ComPtr<IDXGIFactory5> f5;
-                if (SUCCEEDED(factory->QueryInterface(IID_PPV_ARGS(&f5))) && f5)
-                {
-                    BOOL support = FALSE;
-                    if (SUCCEEDED(f5->CheckFeatureSupport(
-                            DXGI_FEATURE_PRESENT_ALLOW_TEARING, &support, sizeof(support))))
-                        allow_tearing = (support != FALSE);
-                }
                 m_allow_tearing = allow_tearing;
 
-                // 6) 按游戏请求参数建真实 D3D12 Flip SwapChain（保留 _SRGB 映射）。
-                m_game_desc1 = *req_desc;
-                DXGI_SWAP_CHAIN_DESC1 d12_desc = *req_desc;
-                d12_desc.Format = sanitize_swapchain_format(req_desc->Format);
-                d12_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-                d12_desc.SampleDesc.Count = 1;
-                d12_desc.SampleDesc.Quality = 0;
-                d12_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-                const UINT req_bc = req_desc->BufferCount == 0 ? 3u : req_desc->BufferCount;
-                // 2026-12-20：Flip-Discard 双缓冲在无 VSync 下会频繁等待 DWM 释放后缓冲，
-                // 这里强制至少 3 缓冲以消除 Present 排队停顿。
-                d12_desc.BufferCount = std::clamp(std::max<UINT>(req_bc, 3u), 3u, 16u);
-                if (allow_tearing)
-                    d12_desc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
-                else
-                    d12_desc.Flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
-
-                HRESULT hr = E_FAIL;
-#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
-                // 2026-12-20（Phase 2A）：若启用 Ffx12FrameGen 且运行时就绪，优先创建官方 FFX FG SwapChain；
-                // 任何失败均 fail-open 回落到 Phase 1 普通 D3D12 Flip SwapChain。
-                if (m_cb.enable_frame_gen && load_fg_runtime_locked())
-                {
-                    IDXGISwapChain4 *raw_fg_sc = nullptr;
-                    ffxCreateContextDescFrameGenerationSwapChainVersionDX12 sc_ver {};
-                    sc_ver.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_DX12;
-                    sc_ver.version = FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION;
-                    ffxCreateContextDescFrameGenerationSwapChainForHwndDX12 sc_desc {};
-                    sc_desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_FOR_HWND_DX12;
-                    sc_desc.header.pNext = &sc_ver.header;
-                    sc_desc.swapchain = &raw_fg_sc;
-                    sc_desc.hwnd = hwnd;
-                    sc_desc.desc = &d12_desc;
-                    sc_desc.fullscreenDesc = const_cast<DXGI_SWAP_CHAIN_FULLSCREEN_DESC *>(fullscreen_desc);
-                    sc_desc.dxgiFactory = factory;
-                    sc_desc.gameQueue = m_present_queue.Get();
-
-                    bool seh_fault = false;
-                    const ffxReturnCode_t rc = seh_ffx_create_context(
-                        m_fg_api.create, &m_fg_sc_ctx, &sc_desc.header, &seh_fault);
-                    if (rc == FFX_API_RETURN_OK && raw_fg_sc != nullptr)
-                    {
-                        m_real_sc.Attach(raw_fg_sc);
-                        m_fg_sc_active = true;
-                        m_fg_ctx_failed = false;
-                        // 2026-12-20（Phase 2A 延迟建上下文）：先置位 m_fg_active，确保外层
-                        // is_frame_gen_active() 立即为 true 并注册 Ffx12Backend 导出回调。
-                        m_fg_active.store(true, std::memory_order_release);
-                        hr = S_OK;
-                        if (m_cb.log)
-                            m_cb.log("d3d12_proxy_fg swapchain_ready=1");
-                    }
-                    else
-                    {
-                        m_fg_sc_ctx = nullptr;
-                        if (m_cb.log)
-                        {
-                            m_cb.log("d3d12_proxy_fg swapchain_create_failed rc=" +
-                                     std::to_string(static_cast<int>(rc)) +
-                                     " seh=" + std::to_string(seh_fault ? 1 : 0) +
-                                     " fallback=phase1_passthrough");
-                        }
-                    }
-                }
-#endif
-                if (!m_real_sc && orig_create_fn != nullptr && factory != nullptr)
-                {
-                    ComPtr<IDXGISwapChain1> sc1;
-                    hr = orig_create_fn(factory, m_present_queue.Get(), hwnd,
-                                        &d12_desc, fullscreen_desc, restrict_to_output, &sc1);
-                    if (SUCCEEDED(hr) && sc1)
-                        hr = sc1.As(&m_real_sc);
-                }
-                if (FAILED(hr) || !m_real_sc)
-                {
-                    // 兜底：全新出厂 DXGI 工厂，避免旧工厂上 CreateSwapChainForHwnd
-                    // 命中已安装的克隆/Detours 钩子或外部 provider 冲突。
-                    ComPtr<IDXGIFactory4> fresh_factory;
-                    if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&fresh_factory))) &&
-                        fresh_factory)
-                    {
-                        ComPtr<IDXGISwapChain1> sc1;
-                        hr = fresh_factory->CreateSwapChainForHwnd(
-                            m_present_queue.Get(), hwnd, &d12_desc,
-                            fullscreen_desc, restrict_to_output, &sc1);
-                        if (SUCCEEDED(hr) && sc1)
-                            hr = sc1.As(&m_real_sc);
-                    }
-                }
-                if (FAILED(hr) || !m_real_sc)
-                    return FAILED(hr) ? hr : E_FAIL;
-
-                // 2026-12-20：初始化全屏状态，供窗口化 tearing 判据使用。
-                m_fullscreen.store(fullscreen_desc != nullptr && fullscreen_desc->Windowed == FALSE,
-                                   std::memory_order_release);
-                {
-                    BOOL real_fs = FALSE;
-                    if (SUCCEEDED(m_real_sc->GetFullscreenState(&real_fs, nullptr)))
-                        m_fullscreen.store(real_fs != FALSE, std::memory_order_release);
-                }
-
-                // 7) 拉取真实 BackBuffer 并创建共享位图。
+                // 拉取真实 BackBuffer 并创建共享位图。
                 if (FAILED(create_shared_backbuffer_locked(req_desc->Format,
                                                            d12_desc.Width,
                                                            d12_desc.Height)))
@@ -458,22 +508,33 @@ namespace d3d12_proxy
                              " real_format=" +
                              std::to_string(static_cast<unsigned>(d12_desc.Format)) +
                              " buffers=" + std::to_string(d12_desc.BufferCount) +
-                             " mode=1copy" +
+                             " mode=" + (m_streamline_mode ? "streamline" : "1copy") +
                              " tearing=" + std::to_string(allow_tearing ? 1 : 0) +
                              " fs=" + std::to_string(m_fullscreen.load(std::memory_order_acquire) ? 1 : 0) +
                              " req_se=" + std::to_string(static_cast<unsigned>(req_desc->SwapEffect)) +
                              " req_flags=" + std::to_string(req_desc->Flags));
                 }
-                // 2026-12-20（异步呈现线程）：启动后 D3D12 拷贝与 Present 不再阻塞游戏 D3D11 渲染线程。
-                m_worker_stop.store(false, std::memory_order_release);
-                m_worker_busy = false;
-                ResetEvent(m_stop_event);
-                m_worker_thread = CreateThread(nullptr, 0, &SwapChainProxy::worker_thread_proc, this, 0, nullptr);
-                if (m_worker_thread == nullptr)
-                    return E_FAIL;
-                // 2026-12-20：呈现线程绝大部分时间在睡眠等 GPU/CV，仅执行 ~45 us CPU 提交；
-                // 提高优先级避免游戏 CPU 繁忙时被调度延迟 0.2-0.5 ms 导致帧时间小锯齿。
-                (void)SetThreadPriority(m_worker_thread, THREAD_PRIORITY_HIGHEST);
+                if (!m_streamline_mode)
+                {
+                    // 2026-12-20（异步呈现线程）：启动后 D3D12 拷贝与 Present 不再阻塞游戏 D3D11 渲染线程。
+                    // Streamline 模式必须同步 Present（pre → copy → Present → post），不启动后台线程。
+                    m_worker_stop.store(false, std::memory_order_release);
+                    m_worker_busy = false;
+                    ResetEvent(m_stop_event);
+                    m_worker_thread = CreateThread(nullptr, 0, &SwapChainProxy::worker_thread_proc, this, 0, nullptr);
+                    if (m_worker_thread == nullptr)
+                        return E_FAIL;
+                    // 2026-12-20：呈现线程绝大部分时间在睡眠等 GPU/CV，仅执行 ~45 us CPU 提交；
+                    // 提高优先级避免游戏 CPU 繁忙时被调度延迟 0.2-0.5 ms 导致帧时间小锯齿。
+                    (void)SetThreadPriority(m_worker_thread, THREAD_PRIORITY_HIGHEST);
+                }
+                else
+                {
+                    m_worker_stop.store(false, std::memory_order_release);
+                    m_worker_busy = false;
+                    m_worker_thread = nullptr;
+                }
+                m_streamline_ready = m_streamline_mode;
                 g_active_proxy.store(this, std::memory_order_release);
                 return S_OK;
             }
@@ -557,13 +618,22 @@ namespace d3d12_proxy
 
             HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL fullscreen, IDXGIOutput *target) override
             {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                if (!m_real_sc)
-                    return E_FAIL;
-                drain_present_thread_locked();
-                const HRESULT hr = m_real_sc->SetFullscreenState(fullscreen, target);
-                if (SUCCEEDED(hr))
-                    m_fullscreen.store(fullscreen != FALSE, std::memory_order_release);
+                const bool sl = m_streamline_mode;
+                if (sl && m_cb.streamline.on_suspend_pre != nullptr)
+                    m_cb.streamline.on_suspend_pre(m_cb.streamline.user, this, "set_fullscreen_state");
+                HRESULT hr = E_FAIL;
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    if (m_real_sc)
+                    {
+                        drain_present_thread_locked();
+                        hr = m_real_sc->SetFullscreenState(fullscreen, target);
+                        if (SUCCEEDED(hr))
+                            m_fullscreen.store(fullscreen != FALSE, std::memory_order_release);
+                    }
+                }
+                if (sl && m_cb.streamline.on_state_post != nullptr)
+                    m_cb.streamline.on_state_post(m_cb.streamline.user, this, SUCCEEDED(hr), 0, 0, 0);
                 return hr;
             }
 
@@ -613,60 +683,104 @@ namespace d3d12_proxy
                 UINT buffer_count, UINT width, UINT height,
                 DXGI_FORMAT new_format, UINT swap_chain_flags) override
             {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                if (!m_real_sc)
-                    return E_FAIL;
-                if (!wait_idle_locked())
-                    return E_FAIL;
-                const DXGI_FORMAT game_fmt = (new_format == DXGI_FORMAT_UNKNOWN)
-                    ? m_game_desc1.Format
-                    : new_format;
-                const DXGI_FORMAT real_fmt = sanitize_swapchain_format(game_fmt);
-                const UINT req_bc = (buffer_count == 0) ? m_game_desc1.BufferCount : buffer_count;
-                const UINT real_count = std::clamp(std::max<UINT>(req_bc, 3u), 3u, 16u);
-                UINT real_flags = swap_chain_flags;
-                if (m_allow_tearing)
-                    real_flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
-                release_backbuffers_locked();
+                const bool sl = m_streamline_mode;
+                if (sl && m_cb.streamline.on_suspend_pre != nullptr)
+                    m_cb.streamline.on_suspend_pre(m_cb.streamline.user, this, "resize_buffers");
+                HRESULT hr = E_FAIL;
+                std::uint32_t post_w = 0;
+                std::uint32_t post_h = 0;
+                std::uint32_t post_fmt = 0;
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    if (!m_real_sc)
+                    {
+                        hr = E_FAIL;
+                    }
+                    else if (!wait_idle_locked())
+                    {
+                        hr = E_FAIL;
+                    }
+                    else
+                    {
+                        const DXGI_FORMAT game_fmt = (new_format == DXGI_FORMAT_UNKNOWN)
+                            ? m_game_desc1.Format
+                            : new_format;
+                        const DXGI_FORMAT real_fmt = sanitize_swapchain_format(game_fmt);
+                        const UINT req_bc = (buffer_count == 0) ? m_game_desc1.BufferCount : buffer_count;
+                        const UINT real_count = std::clamp(std::max<UINT>(req_bc, 3u), 3u, 16u);
+                        UINT real_flags = swap_chain_flags;
+                        if (m_allow_tearing)
+                            real_flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+                        release_backbuffers_locked();
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
-                destroy_fg_context_locked();
+                        destroy_fg_context_locked();
 #endif
-                HRESULT hr = m_real_sc->ResizeBuffers(
-                    real_count, width, height, real_fmt, real_flags);
-                if (FAILED(hr))
-                    return hr;
-                DXGI_SWAP_CHAIN_DESC1 real1 {};
-                if (FAILED(m_real_sc->GetDesc1(&real1)))
-                    return E_FAIL;
-                m_game_desc1.Width = real1.Width;
-                m_game_desc1.Height = real1.Height;
-                m_game_desc1.Format = game_format_from_real(real1.Format, game_fmt);
-                m_game_desc1.BufferCount = real1.BufferCount;
-                m_game_desc1.Flags = swap_chain_flags;
-                m_display_w = real1.Width;
-                m_display_h = real1.Height;
-                m_real_format = real1.Format;
-                if (FAILED(create_shared_backbuffer_locked(
-                        m_game_desc1.Format, real1.Width, real1.Height)))
-                    return E_FAIL;
+                        hr = m_real_sc->ResizeBuffers(
+                            real_count, width, height, real_fmt, real_flags);
+                        if (SUCCEEDED(hr))
+                        {
+                            DXGI_SWAP_CHAIN_DESC1 real1 {};
+                            if (FAILED(m_real_sc->GetDesc1(&real1)))
+                            {
+                                hr = E_FAIL;
+                            }
+                            else
+                            {
+                                m_game_desc1.Width = real1.Width;
+                                m_game_desc1.Height = real1.Height;
+                                m_game_desc1.Format = game_format_from_real(real1.Format, game_fmt);
+                                m_game_desc1.BufferCount = real1.BufferCount;
+                                m_game_desc1.Flags = swap_chain_flags;
+                                m_display_w = real1.Width;
+                                m_display_h = real1.Height;
+                                m_real_format = real1.Format;
+                                if (FAILED(create_shared_backbuffer_locked(
+                                        m_game_desc1.Format, real1.Width, real1.Height)))
+                                {
+                                    hr = E_FAIL;
+                                }
+                                else
+                                {
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
-                // 2026-12-20（Phase 2A 延迟建上下文）：Resize 后不立即重建，交由下次真实 Present 触发一次创建；
-                // 保持 m_fg_active 与交换链存活状态一致，避免丢弃重建前首帧已导出的 m_staged_fg。
-                m_fg_ctx_failed = false;
-                m_fg_active.store(m_fg_sc_active, std::memory_order_release);
+                                    // 2026-12-20（Phase 2A 延迟建上下文）：Resize 后不立即重建，交由下次真实 Present 触发一次创建；
+                                    // 保持 m_fg_active 与交换链存活状态一致，避免丢弃重建前首帧已导出的 m_staged_fg。
+                                    m_fg_ctx_failed = false;
+                                    m_fg_active.store(m_fg_sc_active, std::memory_order_release);
 #endif
-                if (m_cb.on_size)
-                    m_cb.on_size(real1.Width, real1.Height);
-                return S_OK;
+                                    if (m_cb.on_size)
+                                        m_cb.on_size(real1.Width, real1.Height);
+                                    post_w = real1.Width;
+                                    post_h = real1.Height;
+                                    post_fmt = static_cast<std::uint32_t>(real1.Format);
+                                    hr = S_OK;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (sl && m_cb.streamline.on_state_post != nullptr)
+                    m_cb.streamline.on_state_post(m_cb.streamline.user, this, SUCCEEDED(hr),
+                                                  post_w, post_h, post_fmt);
+                return hr;
             }
 
             HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC *new_target) override
             {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                if (!m_real_sc)
-                    return E_FAIL;
-                drain_present_thread_locked();
-                return m_real_sc->ResizeTarget(new_target);
+                const bool sl = m_streamline_mode;
+                if (sl && m_cb.streamline.on_suspend_pre != nullptr)
+                    m_cb.streamline.on_suspend_pre(m_cb.streamline.user, this, "resize_target");
+                HRESULT hr = E_FAIL;
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    if (m_real_sc)
+                    {
+                        drain_present_thread_locked();
+                        hr = m_real_sc->ResizeTarget(new_target);
+                    }
+                }
+                if (sl && m_cb.streamline.on_state_post != nullptr)
+                    m_cb.streamline.on_state_post(m_cb.streamline.user, this, SUCCEEDED(hr), 0, 0, 0);
+                return hr;
             }
             HRESULT STDMETHODCALLTYPE GetContainingOutput(IDXGIOutput **output) override
             {
@@ -784,38 +898,47 @@ namespace d3d12_proxy
             }
             HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE color_space) override
             {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                if (!m_real_sc)
-                    return E_FAIL;
-                drain_present_thread_locked();
-                const HRESULT hr = m_real_sc->SetColorSpace1(color_space);
-                if (SUCCEEDED(hr))
+                const bool sl = m_streamline_mode;
+                if (sl && m_cb.streamline.on_suspend_pre != nullptr)
+                    m_cb.streamline.on_suspend_pre(m_cb.streamline.user, this, "set_color_space1");
+                HRESULT hr = E_FAIL;
                 {
-                    const bool hdr10 =
-                        (color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
-                         color_space == DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020);
-                    m_hdr10.store(hdr10, std::memory_order_release);
-                    if (m_cb.log && m_last_logged_color_space != static_cast<int>(color_space))
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    if (m_real_sc)
                     {
-                        m_last_logged_color_space = static_cast<int>(color_space);
-                        m_cb.log("d3d12_proxy_colorspace cs=" +
-                                 std::to_string(static_cast<int>(color_space)) +
-                                 " hdr10=" + std::to_string(hdr10 ? 1 : 0));
-                    }
-                    if (m_cb.on_hdr)
-                        m_cb.on_hdr(hdr10);
+                        drain_present_thread_locked();
+                        hr = m_real_sc->SetColorSpace1(color_space);
+                        if (SUCCEEDED(hr))
+                        {
+                            const bool hdr10 =
+                                (color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
+                                 color_space == DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020);
+                            m_hdr10.store(hdr10, std::memory_order_release);
+                            if (m_cb.log && m_last_logged_color_space != static_cast<int>(color_space))
+                            {
+                                m_last_logged_color_space = static_cast<int>(color_space);
+                                m_cb.log("d3d12_proxy_colorspace cs=" +
+                                         std::to_string(static_cast<int>(color_space)) +
+                                         " hdr10=" + std::to_string(hdr10 ? 1 : 0));
+                            }
+                            if (m_cb.on_hdr)
+                                m_cb.on_hdr(hdr10);
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
-                    // 2026-12-20（Phase 2A 延迟建上下文）：HDR10/SDR 切换时仅销毁旧上下文并清除失败标记，
-                    // 由下次真实 Present 按新 HDR 状态重建一次，避免启动期重复建/毁。
-                    if (m_fg_sc_active)
-                    {
-                        if (m_fg_ctx != nullptr && m_fg_ctx_hdr10 != hdr10)
-                            destroy_fg_context_locked();
-                        m_fg_ctx_failed = false;
-                        m_fg_active.store(true, std::memory_order_release);
-                    }
+                            // 2026-12-20（Phase 2A 延迟建上下文）：HDR10/SDR 切换时仅销毁旧上下文并清除失败标记，
+                            // 由下次真实 Present 按新 HDR 状态重建一次，避免启动期重复建/毁。
+                            if (m_fg_sc_active)
+                            {
+                                if (m_fg_ctx != nullptr && m_fg_ctx_hdr10 != hdr10)
+                                    destroy_fg_context_locked();
+                                m_fg_ctx_failed = false;
+                                m_fg_active.store(true, std::memory_order_release);
+                            }
 #endif
+                        }
+                    }
                 }
+                if (sl && m_cb.streamline.on_state_post != nullptr)
+                    m_cb.streamline.on_state_post(m_cb.streamline.user, this, SUCCEEDED(hr), 0, 0, 0);
                 return hr;
             }
             HRESULT STDMETHODCALLTYPE ResizeBuffers1(
@@ -834,16 +957,39 @@ namespace d3d12_proxy
             HRESULT STDMETHODCALLTYPE SetHDRMetaData(
                 DXGI_HDR_METADATA_TYPE type, UINT size, void *metadata) override
             {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                if (!m_real_sc)
-                    return E_FAIL;
-                drain_present_thread_locked();
-                return m_real_sc->SetHDRMetaData(type, size, metadata);
+                const bool sl = m_streamline_mode;
+                if (sl && m_cb.streamline.on_suspend_pre != nullptr)
+                    m_cb.streamline.on_suspend_pre(m_cb.streamline.user, this, "set_hdr_metadata");
+                HRESULT hr = E_FAIL;
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    if (m_real_sc)
+                    {
+                        drain_present_thread_locked();
+                        hr = m_real_sc->SetHDRMetaData(type, size, metadata);
+                    }
+                }
+                if (sl && m_cb.streamline.on_state_post != nullptr)
+                    m_cb.streamline.on_state_post(m_cb.streamline.user, this, SUCCEEDED(hr), 0, 0, 0);
+                return hr;
             }
 
             ID3D12Device *d12_device_borrowed() const
             {
                 return m_d12_dev.Get();
+            }
+
+            bool get_d12_completed_value(std::uint64_t &out) noexcept
+            {
+                if (!m_streamline_mode || !m_fence12_d12)
+                    return false;
+                out = m_fence12_d12->GetCompletedValue();
+                return true;
+            }
+
+            void detach_for_process_exit() noexcept
+            {
+                detach_com_on_process_exit();
             }
 
         private:
@@ -1093,6 +1239,8 @@ namespace d3d12_proxy
             {
                 for (;;)
                 {
+                    if (g_exiting.load(std::memory_order_acquire))
+                        return;
                     PresentJob job {};
                     {
                         std::unique_lock<std::mutex> qlock(m_queue_mutex);
@@ -1142,6 +1290,8 @@ namespace d3d12_proxy
 
             void execute_present_job(const PresentJob &job)
             {
+                if (g_exiting.load(std::memory_order_acquire))
+                    return;
                 if (m_worker_stop.load(std::memory_order_acquire))
                     return;
                 if (!m_real_sc || !m_present_queue || !m_fence12_d11 || !m_fence12_d12 ||
@@ -1653,10 +1803,236 @@ namespace d3d12_proxy
                 return true;
             }
 
+            // 2026-12-20（Stage B，SDS §3.2）：Streamline 同步 Present 路径。
+            // 必须同步（pre → D3D11→D3D12 拷贝 → Present → post），且 on_present_pre/post 均在
+            // m_mutex 外调用；DXGI_PRESENT_TEST 前置绕过全部 Streamline 回调。
+            HRESULT present_streamline(
+                UINT sync_interval, UINT flags,
+                const DXGI_PRESENT_PARAMETERS *params, bool use_present1)
+            {
+                if ((flags & DXGI_PRESENT_TEST) != 0)
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    if (!m_real_sc)
+                        return E_FAIL;
+                    return use_present1
+                        ? m_real_sc->Present1(0, DXGI_PRESENT_TEST, params)
+                        : m_real_sc->Present(0, DXGI_PRESENT_TEST);
+                }
+
+                if (m_cb.streamline.on_present_pre != nullptr)
+                    m_cb.streamline.on_present_pre(m_cb.streamline.user, this);
+
+                HRESULT hr = S_OK;
+                std::uint64_t v_post = 0;
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    if (!m_real_sc || !m_present_queue || !m_fence12_d11 || !m_fence11_d11 ||
+                        !m_fence12_d12 || !m_fence11_d12 || !m_d11_ctx || !m_d11_ctx4 ||
+                        !m_bb_d11 || !m_bb_d12 || m_real_bbs.empty())
+                    {
+                        hr = E_FAIL;
+                    }
+                    else
+                    {
+                        // 2026-12-20（复审 MAJOR-1）：同步 Streamline Present 直接返回真实 hr，
+                        // 不读写异步 1copy 专用暂存 m_last_present_hr，避免失败跨帧重复上报。
+                        const UINT64 v1 = ++m_d11_fence_val;
+                        if (FAILED(m_d11_ctx4->Signal(m_fence11_d11.Get(), v1)))
+                        {
+                            hr = E_FAIL;
+                        }
+                        else
+                        {
+                            m_d11_ctx->Flush();
+                            if (FAILED(m_present_queue->Wait(m_fence12_d11.Get(), v1)))
+                            {
+                                hr = E_FAIL;
+                            }
+                            else
+                            {
+                                const UINT64 v2 = ++m_d12_fence_val;
+                                CmdSlot &slot = m_slots[m_cursor++ % m_slots.size()];
+                                bool copy_ok = false;
+                                if (slot.allocator && slot.list)
+                                {
+                                    bool slot_ok = true;
+                                    if (slot.fence_value != 0 &&
+                                        m_fence12_d12->GetCompletedValue() < slot.fence_value)
+                                    {
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                                        m_prof_wait_slot_hits.fetch_add(1, std::memory_order_relaxed);
+#endif
+                                        const ULONGLONG deadline = GetTickCount64() + 1000;
+                                        while (m_fence12_d12->GetCompletedValue() < slot.fence_value)
+                                        {
+                                            if (GetTickCount64() >= deadline)
+                                            {
+                                                slot_ok = false;
+                                                break;
+                                            }
+                                            if (slot.event == nullptr ||
+                                                FAILED(m_fence12_d12->SetEventOnCompletion(
+                                                    slot.fence_value, slot.event)))
+                                            {
+                                                slot_ok = false;
+                                                break;
+                                            }
+                                            if (WaitForSingleObject(slot.event, 1000) != WAIT_OBJECT_0)
+                                            {
+                                                slot_ok = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (slot_ok && SUCCEEDED(slot.allocator->Reset()) &&
+                                        SUCCEEDED(slot.list->Reset(slot.allocator.Get(), nullptr)))
+                                    {
+                                        ID3D12GraphicsCommandList *cmd = slot.list.Get();
+                                        const UINT idx =
+                                            m_real_sc->GetCurrentBackBufferIndex() % m_real_bbs.size();
+                                        ID3D12Resource *real_bb = m_real_bbs[idx].Get();
+                                        D3D12_RESOURCE_BARRIER barriers[2] {};
+                                        barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                        barriers[0].Transition.pResource = m_bb_d12.Get();
+                                        barriers[0].Transition.Subresource =
+                                            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                        barriers[0].Transition.StateBefore =
+                                            D3D12_RESOURCE_STATE_COMMON;
+                                        barriers[0].Transition.StateAfter =
+                                            D3D12_RESOURCE_STATE_COPY_SOURCE;
+                                        barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                        barriers[1].Transition.pResource = real_bb;
+                                        barriers[1].Transition.Subresource =
+                                            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                        barriers[1].Transition.StateBefore =
+                                            D3D12_RESOURCE_STATE_PRESENT;
+                                        barriers[1].Transition.StateAfter =
+                                            D3D12_RESOURCE_STATE_COPY_DEST;
+                                        cmd->ResourceBarrier(2, barriers);
+                                        cmd->CopyResource(real_bb, m_bb_d12.Get());
+                                        barriers[0].Transition.StateBefore =
+                                            D3D12_RESOURCE_STATE_COPY_SOURCE;
+                                        barriers[0].Transition.StateAfter =
+                                            D3D12_RESOURCE_STATE_COMMON;
+                                        barriers[1].Transition.StateBefore =
+                                            D3D12_RESOURCE_STATE_COPY_DEST;
+                                        barriers[1].Transition.StateAfter =
+                                            D3D12_RESOURCE_STATE_PRESENT;
+                                        cmd->ResourceBarrier(2, barriers);
+                                        if (SUCCEEDED(slot.list->Close()))
+                                        {
+                                            ID3D12CommandList *lists[] = {cmd};
+                                            m_present_queue->ExecuteCommandLists(1, lists);
+                                            if (SUCCEEDED(m_present_queue->Signal(
+                                                    m_fence12_d12.Get(), v2)))
+                                            {
+                                                slot.fence_value = v2;
+                                                copy_ok = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                if (!copy_ok)
+                                    (void)m_fence12_d12->Signal(v2);
+
+                                // 沿用现行 tearing 标志与重试逻辑（:936-995）。
+                                UINT eff_flags = flags;
+                                bool auto_added_tearing = false;
+                                const bool fullscreen =
+                                    m_fullscreen.load(std::memory_order_acquire);
+                                if (m_allow_tearing && sync_interval == 0 && !fullscreen &&
+                                    (eff_flags & (DXGI_PRESENT_TEST | DXGI_PRESENT_RESTART)) == 0)
+                                {
+                                    if ((eff_flags & DXGI_PRESENT_ALLOW_TEARING) == 0)
+                                    {
+                                        eff_flags |= DXGI_PRESENT_ALLOW_TEARING;
+                                        auto_added_tearing = true;
+                                    }
+                                }
+                                else if ((eff_flags & DXGI_PRESENT_ALLOW_TEARING) != 0)
+                                {
+                                    eff_flags &= ~DXGI_PRESENT_ALLOW_TEARING;
+                                }
+
+                                hr = use_present1
+                                    ? m_real_sc->Present1(sync_interval, eff_flags, params)
+                                    : m_real_sc->Present(sync_interval, eff_flags);
+                                if (hr == DXGI_ERROR_INVALID_CALL && auto_added_tearing)
+                                {
+                                    BOOL real_fs = FALSE;
+                                    if (SUCCEEDED(m_real_sc->GetFullscreenState(&real_fs, nullptr)))
+                                    {
+                                        m_fullscreen.store(real_fs != FALSE,
+                                                           std::memory_order_release);
+                                    }
+                                    eff_flags &= ~DXGI_PRESENT_ALLOW_TEARING;
+                                    hr = use_present1
+                                        ? m_real_sc->Present1(sync_interval, eff_flags, params)
+                                        : m_real_sc->Present(sync_interval, eff_flags);
+                                }
+
+                                // Present 返回后（仍持锁，均为非阻塞提交）：v_post 信号并让 D3D11 Wait，
+                                // 保证 CopyResource 完成前 D3D11 不会覆写共享 m_bb_d11；不设 m_pending_bb_wait_v2。
+                                const UINT64 next_v_post = ++m_d12_fence_val;
+                                if (SUCCEEDED(m_present_queue->Signal(m_fence12_d12.Get(), next_v_post)))
+                                {
+                                    slot.fence_value = next_v_post;
+                                    if (SUCCEEDED(m_d11_ctx4->Wait(m_fence11_d12.Get(), next_v_post)))
+                                    {
+                                        v_post = next_v_post;
+                                    }
+                                    else
+                                    {
+                                        static std::atomic<std::uint32_t> s_wait_vpost_fail { 0 };
+                                        const std::uint32_t n =
+                                            s_wait_vpost_fail.fetch_add(1, std::memory_order_relaxed) + 1;
+                                        if (m_cb.log && (n <= 4u || (n % 256u) == 0u))
+                                            m_cb.log("d3d12_proxy wait_vpost_failed n=" +
+                                                     std::to_string(n));
+                                    }
+                                }
+                                else
+                                {
+                                    static std::atomic<std::uint32_t> s_sig_vpost_fail { 0 };
+                                    const std::uint32_t n =
+                                        s_sig_vpost_fail.fetch_add(1, std::memory_order_relaxed) + 1;
+                                    if (m_cb.log && (n <= 4u || (n % 256u) == 0u))
+                                        m_cb.log("d3d12_proxy signal_vpost_failed n=" +
+                                                 std::to_string(n));
+                                }
+
+                                if (m_cb.log && m_present_log_count < 3)
+                                {
+                                    ++m_present_log_count;
+                                    m_cb.log("d3d12_proxy_present n=" +
+                                             std::to_string(m_present_log_count) +
+                                             " sync=" + std::to_string(sync_interval) +
+                                             " in_flags=" + std::to_string(flags) +
+                                             " eff_flags=" + std::to_string(eff_flags) +
+                                             " fs=" + std::to_string(
+                                                 m_fullscreen.load(std::memory_order_acquire) ? 1 : 0) +
+                                             " mode=streamline" +
+                                             " hr=" + std::to_string(static_cast<long>(hr)));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 锁外调用 on_present_post（即使提前失败也闭合帧，避免 NgxDlssG present_pre_done 卡死）。
+                if (m_cb.streamline.on_present_post != nullptr)
+                    m_cb.streamline.on_present_post(m_cb.streamline.user, this,
+                                                    static_cast<std::int32_t>(hr), v_post);
+                return hr;
+            }
+
             HRESULT present_locked(
                 UINT sync_interval, UINT flags,
                 const DXGI_PRESENT_PARAMETERS *params, bool use_present1)
             {
+                if (m_streamline_mode)
+                    return present_streamline(sync_interval, flags, params, use_present1);
                 std::lock_guard<std::mutex> lock(m_mutex);
                 if (flags & DXGI_PRESENT_TEST)
                 {
@@ -1863,19 +2239,50 @@ namespace d3d12_proxy
                 return S_OK;
             }
 
-            void destroy_locked()
+            void destroy()
             {
+                if (g_exiting.load(std::memory_order_acquire))
+                {
+                    SwapChainProxy *expected = this;
+                    g_active_proxy.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+                    detach_com_on_process_exit();
+                    return;
+                }
+                // 2026-12-20（Stage B，SDS §3.2）：正常析构顺序：
+                // 锁外 on_suspend_pre("destroy") → 持锁停线程+等 GPU 空闲 → 锁外 on_destroy →
+                // CAS g_active_proxy=nullptr → 释放全部资源。
+                if (m_streamline_mode && m_streamline_ready &&
+                    m_cb.streamline.on_suspend_pre != nullptr)
+                {
+                    m_cb.streamline.on_suspend_pre(m_cb.streamline.user, this, "destroy");
+                }
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    stop_present_thread_locked();
+                    (void)wait_idle_locked();
+                }
+                if (m_streamline_mode && m_streamline_ready &&
+                    m_cb.streamline.on_destroy != nullptr)
+                {
+                    m_cb.streamline.on_destroy(m_cb.streamline.user, this);
+                }
                 SwapChainProxy *expected = this;
                 g_active_proxy.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
-                stop_present_thread_locked();
-                (void)wait_idle_locked();
-                m_staged_fg = {};
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    m_staged_fg = {};
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
-                // 2026-12-20（AMD SDK 关停顺序）：先永久清零 m_fg_active → 再禁并销毁 FG 上下文 → 再销毁 FG 交换链上下文 → 最后释放交换链 COM 引用。
-                m_fg_active.store(false, std::memory_order_release);
-                destroy_fg_context_locked();
-                destroy_fg_swapchain_context_locked();
+                    // 2026-12-20（AMD SDK 关停顺序）：先永久清零 m_fg_active → 再禁并销毁 FG 上下文 → 再销毁 FG 交换链上下文 → 最后释放交换链 COM 引用。
+                    m_fg_active.store(false, std::memory_order_release);
+                    destroy_fg_context_locked();
+                    destroy_fg_swapchain_context_locked();
 #endif
+                    destroy_release_all();
+                }
+            }
+
+            void destroy_release_all()
+            {
                 release_backbuffers_locked();
                 if (m_real_sc)
                 {
@@ -1883,6 +2290,8 @@ namespace d3d12_proxy
                     m_real_sc.Reset();
                 }
                 m_present_queue.Reset();
+                m_proxy_factory.Reset();
+                m_d12_dev_proxy.Reset();
                 m_d12_dev.Reset();
                 for (CmdSlot &slot : m_slots)
                 {
@@ -1932,6 +2341,46 @@ namespace d3d12_proxy
 #endif
             }
 
+            // 2026-12-20（Stage B，loader-lock 纪律）：仅 Detach() 全部 ComPtr，零 COM Release /
+            // 零 join / 零 CloseHandle / 零 Streamline 回调；进程退出时由 OS 回收资源。
+            void detach_com_on_process_exit()
+            {
+                (void)m_d11_dev.Detach();
+                (void)m_d11_dev5.Detach();
+                (void)m_d11_ctx.Detach();
+                (void)m_d11_ctx4.Detach();
+                (void)m_d12_dev.Detach();
+                (void)m_d12_dev_proxy.Detach();
+                (void)m_present_queue.Detach();
+                (void)m_proxy_factory.Detach();
+                (void)m_real_sc.Detach();
+                for (ComPtr<ID3D12Resource> &bb : m_real_bbs)
+                    (void)bb.Detach();
+                m_real_bbs.clear();
+                (void)m_bb_d11.Detach();
+                (void)m_bb_d12.Detach();
+                (void)m_fence12_d11.Detach();
+                (void)m_fence11_d11.Detach();
+                (void)m_fence12_d12.Detach();
+                (void)m_fence11_d12.Detach();
+                for (CmdSlot &slot : m_slots)
+                {
+                    (void)slot.allocator.Detach();
+                    (void)slot.list.Detach();
+                    slot.event = nullptr;
+                    slot.fence_value = 0;
+                }
+                m_idle_event = nullptr;
+                m_v1_event = nullptr;
+                m_stop_event = nullptr;
+                m_worker_thread = nullptr;
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                (void)m_d12_ts_readback.Detach();
+                (void)m_d12_ts_heap.Detach();
+                m_d12_ts_inflight = false;
+#endif
+            }
+
             std::atomic<ULONG> m_ref { 1 };
             std::mutex m_mutex;
             ComPtr<ID3D11Device> m_d11_dev;
@@ -1939,13 +2388,17 @@ namespace d3d12_proxy
             ComPtr<ID3D11DeviceContext> m_d11_ctx;
             ComPtr<ID3D11DeviceContext4> m_d11_ctx4;
             ComPtr<ID3D12Device> m_d12_dev;
+            ComPtr<ID3D12Device> m_d12_dev_proxy;
             ComPtr<ID3D12CommandQueue> m_present_queue;
+            ComPtr<IDXGIFactory2> m_proxy_factory;
             ComPtr<IDXGISwapChain4> m_real_sc;
             std::vector<ComPtr<ID3D12Resource>> m_real_bbs;
             ComPtr<ID3D11Texture2D> m_bb_d11;
             ComPtr<ID3D12Resource> m_bb_d12;
             UINT64 m_pending_bb_wait_v2 = 0;
             bool m_midframe_seen_this_frame = false;
+            bool m_streamline_mode = false;
+            bool m_streamline_ready = false;
             std::uint32_t m_present_log_count = 0;
             int m_last_logged_color_space = -1;
             ComPtr<ID3D12Fence> m_fence12_d11;
@@ -2031,6 +2484,23 @@ namespace d3d12_proxy
         SwapChainProxy *proxy = g_active_proxy.load(std::memory_order_acquire);
         if (proxy != nullptr)
             proxy->on_midframe_fg_data(data);
+    }
+
+    bool get_d12_completed_value(std::uint64_t &out) noexcept
+    {
+        SwapChainProxy *proxy = g_active_proxy.load(std::memory_order_acquire);
+        if (proxy == nullptr)
+            return false;
+        return proxy->get_d12_completed_value(out);
+    }
+
+    void detach_on_process_exit() noexcept
+    {
+        // 2026-12-20（Stage B，loader-lock 安全）：无锁原子置位 + exchange 活动代理 + Detach 全部 ComPtr。
+        g_exiting.store(true, std::memory_order_release);
+        SwapChainProxy *proxy = g_active_proxy.exchange(nullptr, std::memory_order_acq_rel);
+        if (proxy != nullptr)
+            proxy->detach_for_process_exit();
     }
 
     HRESULT create_swap_chain_for_hwnd(

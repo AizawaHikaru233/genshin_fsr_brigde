@@ -502,6 +502,11 @@ struct NgxInstance
     // 不可用原因（指向字符串字面量，静态存储期，无需释放；取值见 zc_evaluate 的块头注）
     const wchar_t *zc_reason_in  = L"off";
     const wchar_t *zc_reason_out = L"off";
+
+    // 2026-12-20（Stage B，NGX DLSS-G Phase 1）：池代次（每次建池/清空各递增一次，单调递增即契约）
+    // 与 depth/motion 共享 0x802 失败标志（仅 NgxDlssg 开启时置位，随池清理复位）。
+    std::uint64_t pool_epoch = 0;
+    bool dlssg_pool_share_failed = false;
 };
 
 // ============================================================================
@@ -579,6 +584,17 @@ NgxInstance g_inst;   // v8（S-90）：全局唯一实例，不再是 unordered
 
 // ★ v8 补（MAJOR-1）：上一次的 instance_key，**仅用于 ngx_inst switch from=… 日志**。
 std::uint64_t g_prev_key = 0;
+
+// 2026-12-20（Stage B，NGX DLSS-G Phase 1）：
+// g_dlssg_shared_input 由 load_config 写入（初始化线程）、create_pool 读取（渲染线程）⇒ atomic。
+// g_dlssg_pre_overlay_cb 由 load_config 注册、Ffx12Backend::dispatch 锁外读取。
+// g_dlssg_snap 是叶子锁 g_dlssg_snap_mutex 保护的池快照（持 depth/motion 强引用）；
+// 持锁期间不调外部回调、不取其他锁。
+// ★ 不得插在 g_release_all 与 g_let_go_released 之间（NgxShapeGuardTest T-13 d 腿 60 行上限）。
+std::atomic<bool> g_dlssg_shared_input { false };
+std::atomic<PreOverlayNotifyFn> g_dlssg_pre_overlay_cb { nullptr };
+std::mutex g_dlssg_snap_mutex;
+DlssgPoolSnapshot g_dlssg_snap;
 
 // ---- 配置（9 个 NGX ini 键 + NgxCrossKeyReuse 的落地变量，与 §3.13 的 8 个 setter
 //      + ngx::set_cross_key_reuse + ffx12::set_backend 一一对应）----
@@ -4390,8 +4406,11 @@ static void log_ngx_inst_reuse(std::uint64_t from, std::uint64_t to)
 struct PoolDesc { DXGI_FORMAT fmt; UINT bind; const char *name; };
 
 static bool make_pool_texture(ID3D11Device *dev, const PoolDesc &d,
-                              UINT w, UINT h, ComPtr<ID3D11Texture2D> &out, int inst_id)
+                              UINT w, UINT h, ComPtr<ID3D11Texture2D> &out, int inst_id,
+                              bool allow_share = false, bool *out_share_failed = nullptr)
 {
+    if (out_share_failed != nullptr)
+        *out_share_failed = false;
     D3D11_TEXTURE2D_DESC td {};
     td.Width            = w;
     td.Height           = h;
@@ -4402,7 +4421,25 @@ static bool make_pool_texture(ID3D11Device *dev, const PoolDesc &d,
     td.Usage            = D3D11_USAGE_DEFAULT;
     td.BindFlags        = d.bind;
     td.CPUAccessFlags   = 0;
-    td.MiscFlags        = 0;          // ★ §3.12.4：不要 SHARED / NT 共享
+    td.MiscFlags        = 0;          // ★ §3.12.4：默认不要 SHARED / NT 共享
+    if (allow_share)
+    {
+        // 2026-12-20（Stage B，SDS §3.3）：NgxDlssg=on 时 depth/motion 先尝试 0x802
+        // （SHARED | SHARED_NTHANDLE）供 D3D12 OpenSharedHandle 喂给 Streamline DLSS-G；
+        // 失败则置 shared_fallback 并以 MiscFlags=0 重建（保证 NGX 超分主链不中断）。
+        td.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+        const HRESULT share_hr = dev->CreateTexture2D(&td, nullptr, out.GetAddressOf());
+        if (SUCCEEDED(share_hr) && out)
+            return true;
+        out.Reset();
+        if (out_share_failed != nullptr)
+            *out_share_failed = true;
+        // 复用既有 PoolTexFail 限频槽（不新增 Slot 枚举、不撞 kLogMarkers 20 前缀）。
+        log_ngx_error_throttled<log_throttle_slot::Slot::PoolTexFail>(
+            L"ngx_inst pool tex shared_fallback name=%hs w=%u h=%u hr=0x%08X",
+            d.name, w, h, static_cast<unsigned>(share_hr));
+        td.MiscFlags = 0;
+    }
     const HRESULT hr = dev->CreateTexture2D(&td, nullptr, out.GetAddressOf());
     if (FAILED(hr))
     {
@@ -4549,6 +4586,56 @@ static void release_pool_resources(NgxInstance &inst)
     inst.zc_out_ok     = false;
     inst.zc_reason_in  = L"off";
     inst.zc_reason_out = L"off";
+
+    // 2026-12-20（Stage B，SDS §3.3）：配合 create_pool 末尾再 ++inst.pool_epoch，
+    // 每次建池/清空各递增一次，单调递增即契约；共享失败标志随池清理复位。
+    ++inst.pool_epoch;
+    inst.dlssg_pool_share_failed = false;
+}
+
+// 2026-12-20（Stage B）：建池成功后发布 DLSS-G 池快照（叶子锁只做指针/标量拷贝，
+// 旧强引用 Detach 后在锁外析构，避免持锁做 COM Release）。
+static void publish_dlssg_pool_snapshot(const NgxInstance &inst)
+{
+    ComPtr<ID3D11Texture2D> old_depth;
+    ComPtr<ID3D11Texture2D> old_motion;
+    {
+        std::lock_guard<std::mutex> lock(g_dlssg_snap_mutex);
+        old_depth.Attach(g_dlssg_snap.depth.Detach());
+        old_motion.Attach(g_dlssg_snap.motion.Detach());
+        g_dlssg_snap.depth = inst.depth;
+        g_dlssg_snap.motion = inst.motion;
+        g_dlssg_snap.render_w = inst.rw;
+        g_dlssg_snap.render_h = inst.rh;
+        g_dlssg_snap.display_w = inst.dw;
+        g_dlssg_snap.display_h = inst.dh;
+        g_dlssg_snap.output_format = static_cast<std::uint32_t>(inst.output_fmt);
+        g_dlssg_snap.pool_epoch = inst.pool_epoch;
+        g_dlssg_snap.pool_valid = true;
+        g_dlssg_snap.pool_share_failed = inst.dlssg_pool_share_failed;
+    }
+    // old_depth / old_motion 在锁外析构释放。
+}
+
+// 2026-12-20（Stage B）：实例销毁后清空快照并释放旧纹理强引用（防销毁后仍持旧引用 / ABA）。
+static void clear_dlssg_pool_snapshot(std::uint64_t epoch)
+{
+    ComPtr<ID3D11Texture2D> old_depth;
+    ComPtr<ID3D11Texture2D> old_motion;
+    {
+        std::lock_guard<std::mutex> lock(g_dlssg_snap_mutex);
+        old_depth.Attach(g_dlssg_snap.depth.Detach());
+        old_motion.Attach(g_dlssg_snap.motion.Detach());
+        g_dlssg_snap.render_w = 0;
+        g_dlssg_snap.render_h = 0;
+        g_dlssg_snap.display_w = 0;
+        g_dlssg_snap.display_h = 0;
+        g_dlssg_snap.output_format = 0;
+        g_dlssg_snap.pool_epoch = epoch;
+        g_dlssg_snap.pool_valid = false;
+        g_dlssg_snap.pool_share_failed = false;
+    }
+    // old_depth / old_motion 在锁外析构释放。
 }
 
 // ★★ T-4 第 2 轮修复（MAJOR-1）：「create_pool 可从任意状态调用」是本函数的契约。
@@ -4630,7 +4717,12 @@ static bool create_pool(ID3D11Device *dev, NgxInstance &inst,
         const bool render_size = (k == 0 || k == 1 || k == 2 || k == 3);
         const UINT w = render_size ? rw : uw;
         const UINT h = render_size ? rh : uh;
-        if (!make_pool_texture(dev, texs[k], w, h, *dst[k], id)) return fail();
+        bool share_failed = false;
+        const bool allow_share = (k == 1 || k == 2) && dlssg_shared_input_enabled();
+        if (!make_pool_texture(dev, texs[k], w, h, *dst[k], id, allow_share, &share_failed))
+            return fail();
+        if (share_failed)
+            inst.dlssg_pool_share_failed = true;
     }
 
     HRESULT hr = S_OK;   // 2026-12-04：本声明供下方 UAV / cb / motion_cb 三次 Create 共用（原 color SRV 段已删）
@@ -4741,6 +4833,10 @@ static bool create_pool(ID3D11Device *dev, NgxInstance &inst,
         log_ngx_error(L"ngx_core pq_linear_chain active=1 %ux%u->%ux%u", rw, rh, dw, dh);
     }
 
+    // 2026-12-20（Stage B，SDS §3.3）：成功建池后递增 pool_epoch 并发布 DLSS-G 池快照。
+    ++inst.pool_epoch;
+    publish_dlssg_pool_snapshot(inst);
+
     return true;
 }
 
@@ -4815,6 +4911,8 @@ static void destroy_instance_with_reason(const wchar_t *where)
     // （★ 含 cb_uploaded_* 复位、输入 SRV 4 槽 LRU 清空/借用指针置空、直写与回退锁存复位、color/output desc 缓存清空）
     release_pool_resources(g_inst);
     g_inst.key_valid = false;
+    // 2026-12-20（Stage B，SDS §3.3）：销毁结束后清空 DLSS-G 池快照（释放旧纹理强引用）。
+    clear_dlssg_pool_snapshot(g_inst.pool_epoch);
 }
 
 static void destroy_instance()
@@ -7178,6 +7276,51 @@ bool should_release_all()
 }
 
 // ============================================================================
+// NGX DLSS-G 共享输入 / 池快照 / pre-overlay 通知（2026-12-20 Stage B）
+// ============================================================================
+void set_dlssg_shared_input(bool on)
+{
+    g_dlssg_shared_input.store(on, std::memory_order_release);
+}
+
+bool dlssg_shared_input_enabled()
+{
+    return g_dlssg_shared_input.load(std::memory_order_acquire);
+}
+
+void set_dlssg_pre_overlay_notify(PreOverlayNotifyFn fn)
+{
+    g_dlssg_pre_overlay_cb.store(fn, std::memory_order_release);
+}
+
+bool export_pool_snapshot(DlssgPoolSnapshot &out)
+{
+    ComPtr<ID3D11Texture2D> old_depth;
+    ComPtr<ID3D11Texture2D> old_motion;
+    old_depth.Attach(out.depth.Detach());
+    old_motion.Attach(out.motion.Detach());
+    bool valid = false;
+    {
+        std::lock_guard<std::mutex> lock(g_dlssg_snap_mutex);
+        out = g_dlssg_snap;
+        valid = out.pool_valid;
+    }
+    return valid;
+}
+
+void notify_post_dispatch_pre_overlay(ID3D11DeviceContext *context,
+                                      ID3D11Texture2D *output_target)
+{
+    // 零开销路径：未开启 DLSS-G 共享输入时仅一次原子读早退（不取锁、不调回调）。
+    if (!g_dlssg_shared_input.load(std::memory_order_acquire))
+        return;
+    const PreOverlayNotifyFn cb = g_dlssg_pre_overlay_cb.load(std::memory_order_acquire);
+    if (cb == nullptr)
+        return;
+    cb(context, output_target);
+}
+
+// ============================================================================
 // 进程退出期静态 ComPtr 保护（2026-12-06 M-5b）
 // ============================================================================
 // 由 DllMain(DLL_PROCESS_DETACH, reserved != nullptr) 调用，执行时机严格早于 MSVC CRT
@@ -7294,6 +7437,12 @@ void detach_on_process_exit() noexcept
     g_query_params_owned = false;
     g_inited             = false;
     g_available          = false;
+
+    // 2026-12-20（Stage B）：DLSS-G 池快照持有的强引用（Loader Lock 下零 COM Release，仅 Detach 剥离）。
+    (void)g_dlssg_snap.depth.Detach();
+    (void)g_dlssg_snap.motion.Detach();
+    g_dlssg_snap.pool_valid = false;
+    g_dlssg_snap.pool_share_failed = false;
 }
 
 } // namespace ngx

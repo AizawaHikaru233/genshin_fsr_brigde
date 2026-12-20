@@ -1,36 +1,93 @@
 {
-  "generatedAt": "2026-12-04T11:07:25.0013695Z",
-  "optiscaler": {
-    "Tag": "v0.9.5",
-    "Asset": "Optiscaler_0.9.5-final.20261116.7z",
-    "ArchiveSha256": "77E3ED76BED04E1FB32BACB5A72799FF172F3DA22ED5231C0CF3E84FE6761662",
-    "FileVersion": "0.9.5.5"
-  },
-  "dlss": {
-    "Tag": "v2.14.16",
-    "Asset": "streamline-sdk-v2.14.16.zip",
-    "ArchiveSha256": "32041E51DB0CAB709A271B72A352281B690C2ABBD669A827809401A5DD23956B",
-    "DllSha256": "D00B5B0AB29C3CA101B70C3A5ECB3A01B7EF33766A3383A28A18623083E6123E"
-  },
-  "fpsunlock": {
-    "Tag": "v3.6.2",
-    "Asset": "unlockfps_nc.exe",
-    "Sha256": "4E4E744597B90976447B5E6F313D75BDD6697AFD1943E8AF22395500EA55C177"
-  },
-  "reshade": {
-    "Version": "6.8.0",
-    "SetupUrl": "https://reshade.me/downloads/ReShade_Setup_6.8.0_Addon.exe",
-    "SetupSha256": "AFE4C8F13048306307983B8B3D41D5BF00A86820440B0E57DEA10950E1176445",
-    "DllSha256": "0CEE63F9C9F13F3AC909C5B4903F4DBB4B719A7AB3B4F13B0DEAF83C814B94F7",
-    "DllVersion": "6.8.0.2155"
-  },
-  "ffx": {
-    "Tag": "v2.4.0",
-    "DllVersion": "4.1.2.4555",
-    "DllSha256": "AAD4FCCCCB29084A655F9A4F9F613BD22C8C03FB4A0F8840148CC6543B4CCACE"
-  },
-  "renodx": {
-    "Version": "0.2026.1012.0135",
-    "Source": "authorized-redistribution"
-  }
+    "generatedAt":  "2026-12-20T08:54:00.4926302Z",
+    "optiscaler":  {
+                       "Tag":  "v0.9.5",
+                       "Asset":  "Optiscaler_0.9.5-final.20261116.7z",
+                       "ArchiveSha256":  "77E3ED76BED04E1FB32BACB5A72799FF172F3DA22ED5231C0CF3E84FE6761662",
+                       "FileVersion":  "0.9.5.5"
+                   },
+    "dlss":  {
+                 "Tag":  "v2.14.16",
+                 "Asset":  "streamline-sdk-v2.14.16.zip",
+                 "ArchiveSha256":  "32041E51DB0CAB709A271B72A352281B690C2ABBD669A827809401A5DD23956B",
+                 "DllSha256":  "D00B5B0AB29C3CA101B70C3A5ECB3A01B7EF33766A3383A28A18623083E6123E",
+                 "Streamline":  {
+                                    "Tag":  "v2.14.16",
+                                    "Asset":  "streamline-sdk-v2.14.16.zip",
+                                    "ArchiveSha256":  "32041E51DB0CAB709A271B72A352281B690C2ABBD669A827809401A5DD23956B",
+                                    "Files":  [
+                                                  {
+                                                      "Name":  "sl.interposer.dll",
+                                                      "Sha256":  "B1D7395AEBD7B9722841D64DCF7433680020B6A8E421F851C16D5BA0C2182EDF",
+                                                      "FileVersion":  "2,14,16,0"
+                                                  },
+                                                  {
+                                                      "Name":  "sl.common.dll",
+                                                      "Sha256":  "38EEA3B4209AFC455636EA372B5933D65FCC13BECEC6C84D101DCFC4D8648F75",
+                                                      "FileVersion":  "2,14,16,0"
+                                                  },
+                                                  {
+                                                      "Name":  "sl.dlss_g.dll",
+                                                      "Sha256":  "3ED9538DF724993BEA8A050195A6A78B9C8C8A566D5B05ADE477AAB3C390E90F",
+                                                      "FileVersion":  "2,14,16,0"
+                                                  },
+                                                  {
+                                                      "Name":  "sl.reflex.dll",
+                                                      "Sha256":  "443577E869352436FF7EC8F4D9C90418D3E95368436CE219261E0F4F07A38122",
+                                                      "FileVersion":  "2,14,16,0"
+                                                  },
+                                                  {
+                                                      "Name":  "sl.pcl.dll",
+                                                      "Sha256":  "5698C38E722318681F215C9FE68E45B9BEDD51378ACC699D8EEE26E961E57770",
+                                                      "FileVersion":  "2,14,16,0"
+                                                  },
+                                                  {
+                                                      "Name":  "nvngx_dlssg.dll",
+                                                      "Sha256":  "8D59D49B36410DD6B62FEF2503A5871D347415BD85D943FA0848563A95DD50C7",
+                                                      "FileVersion":  "310,9,16,0"
+                                                  },
+                                                  {
+                                                      "Name":  "Streamline-LICENSE.txt",
+                                                      "Sha256":  "7B6F23E7D6F3AD6292F9308D2B42CDC3D82AE4E9B2ABB55F230279D83BEDD43D",
+                                                      "FileVersion":  ""
+                                                  },
+                                                  {
+                                                      "Name":  "Streamline-3rd-party-licenses.md",
+                                                      "Sha256":  "CB251639994465F31D2178C16ACEDF1FF4F9CEF1C370A09782ED36D4C86C1DCA",
+                                                      "FileVersion":  ""
+                                                  },
+                                                  {
+                                                      "Name":  "nvngx_dlss.license.txt",
+                                                      "Sha256":  "3027F23CA5A46DD9CB8183FBD522983A86F64D7DAAC5982912BF9F214671F294",
+                                                      "FileVersion":  ""
+                                                  },
+                                                  {
+                                                      "Name":  "reflex.license.txt",
+                                                      "Sha256":  "EBF83C07FB3B2939908C3795D887AFDE3161C89A28BA391724EFC784CE1BDABE",
+                                                      "FileVersion":  ""
+                                                  }
+                                              ]
+                                }
+             },
+    "fpsunlock":  {
+                      "Tag":  "v3.6.2",
+                      "Asset":  "unlockfps_nc.exe",
+                      "Sha256":  "4E4E744597B90976447B5E6F313D75BDD6697AFD1943E8AF22395500EA55C177"
+                  },
+    "reshade":  {
+                    "Version":  "6.8.0",
+                    "SetupUrl":  "https://reshade.me/downloads/ReShade_Setup_6.8.0_Addon.exe",
+                    "SetupSha256":  "AFE4C8F13048306307983B8B3D41D5BF00A86820440B0E57DEA10950E1176445",
+                    "DllSha256":  "0CEE63F9C9F13F3AC909C5B4903F4DBB4B719A7AB3B4F13B0DEAF83C814B94F7",
+                    "DllVersion":  "6.8.0.2155"
+                },
+    "ffx":  {
+                "Tag":  "v2.4.0",
+                "DllVersion":  "4.1.2.4555",
+                "DllSha256":  "AAD4FCCCCB29084A655F9A4F9F613BD22C8C03FB4A0F8840148CC6543B4CCACE"
+            },
+    "renodx":  {
+                   "Version":  "0.2026.1012.0135",
+                   "Source":  "authorized-redistribution"
+               }
 }

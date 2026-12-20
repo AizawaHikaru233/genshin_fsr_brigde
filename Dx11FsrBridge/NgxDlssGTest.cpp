@@ -1,0 +1,949 @@
+// NgxDlssGTest.cpp —— NgxDlssG.h 纯逻辑层的零 D3D / 零 Win32 / 零 Streamline 单测。
+//
+// 2026-12-20（Stage B）：覆盖 parse_mode、decide_precheck 全优先级与 token、
+// hudless_typed_format 8 对 + 边界、build_constants（矩阵/NaN/零尺寸/fov_v 透传与回退）、
+// FrameStateMachine（3D/非 3D/去重/回滚/闭合后切回 3D/present_hr<0/sleep 锁存/
+// suspend 粘滞/fatal/pool_share_failed）。断言风格与 NgxReflexTest.cpp 一致（自计数 +
+// 失败行），不引第三方框架。
+
+#include "NgxDlssG.h"
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <cwchar>
+#include <limits>
+
+namespace
+{
+int g_checks = 0;
+int g_failures = 0;
+
+void check(bool cond, const char *what, int line)
+{
+    ++g_checks;
+    if (!cond)
+    {
+        ++g_failures;
+        std::printf("FAIL [line %d] %s\n", line, what);
+    }
+}
+
+#define CHECK(expr) check((expr), #expr, __LINE__)
+#define CHECK_EQ(a, b) check((a) == (b), #a " == " #b, __LINE__)
+
+bool near_eq(float a, float b)
+{
+    return std::fabs(a - b) <= 1e-5f;
+}
+
+ngx_dlssg::ModeParseResult parse_mode_str(const wchar_t *text)
+{
+    wchar_t buf[64] {};
+    std::size_t len = 0;
+    if (text != nullptr)
+    {
+        while (text[len] != L'\0' && len + 1 < sizeof(buf) / sizeof(buf[0]))
+        {
+            buf[len] = text[len];
+            ++len;
+        }
+    }
+    return ngx_dlssg::parse_mode(buf, len, sizeof(buf) / sizeof(buf[0]));
+}
+
+void test_parse_mode()
+{
+    using ngx_dlssg::Mode;
+    using ngx_dlssg::ModeParseResult;
+
+    // null / 空缓冲区 / 最小容量 / 截断。
+    {
+        const ModeParseResult null_result = ngx_dlssg::parse_mode(nullptr, 0, 64);
+        CHECK(null_result.invalid);
+        CHECK(null_result.mode == Mode::Off);
+
+        wchar_t buf[64] {};
+        const ModeParseResult empty_result = ngx_dlssg::parse_mode(buf, 0, 64);
+        CHECK(empty_result.invalid);
+        CHECK(empty_result.mode == Mode::Off);
+
+        const ModeParseResult small_cap = ngx_dlssg::parse_mode(buf, 1, 2);
+        CHECK(small_cap.invalid);
+        CHECK(small_cap.mode == Mode::Off);
+
+        // buf_cap=2 时单个字符已贴合 buf_cap-1 ⇒ 无法与截断区分，保守判非法。
+        wchar_t tiny[2] = {L'0', L'\0'};
+        const ModeParseResult tiny_result =
+            ngx_dlssg::parse_mode(tiny, 1, sizeof(tiny) / sizeof(tiny[0]));
+        CHECK(tiny_result.invalid);
+        CHECK(tiny_result.mode == Mode::Off);
+
+        // buf_cap=3 时 "0\0" 有余量 ⇒ 合法。
+        wchar_t exact[3] = {L'0', L'\0', L'\0'};
+        const ModeParseResult exact_result =
+            ngx_dlssg::parse_mode(exact, 1, sizeof(exact) / sizeof(exact[0]));
+        CHECK(!exact_result.invalid);
+        CHECK(exact_result.mode == Mode::Off);
+
+        // 真实截断边界：count == buf_cap - 1 判非法；count == buf_cap - 2 且 NUL 结尾合法。
+        wchar_t trunc4[4] = {L'o', L'n', L'x', L'\0'};
+        const ModeParseResult trunc_result =
+            ngx_dlssg::parse_mode(trunc4, 3, sizeof(trunc4) / sizeof(trunc4[0]));
+        CHECK(trunc_result.invalid);
+        CHECK(trunc_result.mode == Mode::Off);
+        wchar_t exact4[4] = {L'o', L'n', L'\0', L'\0'};
+        const ModeParseResult exact4_result =
+            ngx_dlssg::parse_mode(exact4, 2, sizeof(exact4) / sizeof(exact4[0]));
+        CHECK(!exact4_result.invalid);
+        CHECK(exact4_result.mode == Mode::On);
+    }
+
+    // 显式空串 / 纯空白 / 未以 NUL 结尾 / 内嵌 NUL。
+    {
+        CHECK(parse_mode_str(L"").invalid);
+        CHECK(parse_mode_str(L"").mode == Mode::Off);
+        CHECK(parse_mode_str(L"   ").invalid);
+        CHECK(parse_mode_str(L"\t\r\n\v\f ").invalid);
+
+        wchar_t non_nul[8] = {L'o', L'n', L'x', L'x', L'x', L'x', L'x', L'x'};
+        const ModeParseResult non_nul_result =
+            ngx_dlssg::parse_mode(non_nul, 2, sizeof(non_nul) / sizeof(non_nul[0]));
+        CHECK(non_nul_result.invalid);
+        CHECK(non_nul_result.mode == Mode::Off);
+
+        wchar_t embedded[8] = {L'o', L'n', L'\0', L'x', L'\0', L'\0', L'\0', L'\0'};
+        const ModeParseResult embedded_result =
+            ngx_dlssg::parse_mode(embedded, 4, sizeof(embedded) / sizeof(embedded[0]));
+        CHECK(embedded_result.invalid);
+        CHECK(embedded_result.mode == Mode::Off);
+    }
+
+    // 合法值：trim + 大小写无关 + 数字别名。
+    {
+        struct ValidCase
+        {
+            const wchar_t *text;
+            Mode want;
+        };
+        const ValidCase cases[] = {
+            {L"off", Mode::Off},
+            {L"OFF", Mode::Off},
+            {L"Off", Mode::Off},
+            {L"  off\t", Mode::Off},
+            {L"\toff\n", Mode::Off},
+            {L"0", Mode::Off},
+            {L" 0 ", Mode::Off},
+            {L"on", Mode::On},
+            {L"ON", Mode::On},
+            {L"On", Mode::On},
+            {L" on\r\n", Mode::On},
+            {L"1", Mode::On},
+            {L"\t1", Mode::On},
+        };
+        for (const ValidCase &c : cases)
+        {
+            const ModeParseResult result = parse_mode_str(c.text);
+            CHECK(!result.invalid);
+            CHECK(result.mode == c.want);
+        }
+    }
+
+    // 非法值：越界数字 / 符号 / 拼错 / 非 ASCII 空白 / 布尔词。
+    {
+        const wchar_t *const invalid_cases[] = {
+            L"2",
+            L"boost",
+            L"-1",
+            L"+1",
+            L"01",
+            L"true",
+            L"false",
+            L"auto",
+            L"onn",
+            L"o n",
+            L"\u3000on",
+            L"on\u3000",
+            L"启用",
+        };
+        for (const wchar_t *text : invalid_cases)
+        {
+            const ModeParseResult result = parse_mode_str(text);
+            CHECK(result.invalid);
+            CHECK(result.mode == Mode::Off);
+        }
+    }
+}
+
+void check_dec(const ngx_dlssg::PrecheckDecision &d, bool allow,
+               ngx_dlssg::PrecheckReason reason, const char *token, int line)
+{
+    ++g_checks;
+    const char *got_token = ngx_dlssg::precheck_reason_token(d.reason);
+    if (d.allow != allow || d.reason != reason || std::strcmp(got_token, token) != 0)
+    {
+        ++g_failures;
+        std::printf("FAIL [line %d] precheck allow=%d/%d reason=%u/%u token=%s/%s\n", line,
+                    d.allow ? 1 : 0, allow ? 1 : 0,
+                    static_cast<unsigned>(d.reason), static_cast<unsigned>(reason), got_token,
+                    token);
+    }
+}
+
+#define CHECK_DEC(d, allow, reason, token) check_dec((d), (allow), (reason), (token), __LINE__)
+
+void test_precheck()
+{
+    using namespace ngx_dlssg;
+
+    // 全零输入：ModeOff 优先。
+    {
+        PrecheckInput p {};
+        CHECK_DEC(decide_precheck(p), false, PrecheckReason::ModeOff, "off");
+    }
+
+    PrecheckInput good {};
+    good.enabled = true;
+    good.backend_is_ngx = true;
+    good.vendor_nvidia = true;
+    good.external_streamline = false;
+    good.optiscaler_fg_enabled = false;
+    good.optiscaler_fg_output_active = false;
+    good.optiscaler_framerate_limit = false;
+    good.runtime_files_present = true;
+    good.runtime_version_match = true;
+
+    // 全好 → Allow。
+    CHECK_DEC(decide_precheck(good), true, PrecheckReason::Allow, "allow");
+
+    // 从后向前逐级注入冲突并保留后续更差条件，验证严格优先级。
+    {
+        PrecheckInput p = good;
+        p.runtime_version_match = false;
+        CHECK_DEC(decide_precheck(p), false, PrecheckReason::RuntimeVersionMismatch,
+                  "runtime_version_mismatch");
+    }
+    {
+        PrecheckInput p = good;
+        p.runtime_files_present = false;
+        p.runtime_version_match = false;
+        CHECK_DEC(decide_precheck(p), false, PrecheckReason::RuntimeMissing, "runtime_missing");
+    }
+    {
+        PrecheckInput p = good;
+        p.optiscaler_framerate_limit = true;
+        p.runtime_files_present = false;
+        p.runtime_version_match = false;
+        CHECK_DEC(decide_precheck(p), false, PrecheckReason::OptiscalerFramerateLimit,
+                  "optiscaler_framerate_limit");
+    }
+    {
+        PrecheckInput p = good;
+        p.optiscaler_fg_output_active = true;
+        p.optiscaler_framerate_limit = true;
+        p.runtime_files_present = false;
+        p.runtime_version_match = false;
+        CHECK_DEC(decide_precheck(p), false, PrecheckReason::OptiscalerFgOutput,
+                  "optiscaler_fg_output");
+    }
+    {
+        PrecheckInput p = good;
+        p.optiscaler_fg_enabled = true;
+        p.optiscaler_fg_output_active = true;
+        p.optiscaler_framerate_limit = true;
+        p.runtime_files_present = false;
+        p.runtime_version_match = false;
+        CHECK_DEC(decide_precheck(p), false, PrecheckReason::OptiscalerFg, "optiscaler_fg");
+    }
+    {
+        PrecheckInput p = good;
+        p.external_streamline = true;
+        p.optiscaler_fg_enabled = true;
+        p.optiscaler_fg_output_active = true;
+        p.optiscaler_framerate_limit = true;
+        p.runtime_files_present = false;
+        p.runtime_version_match = false;
+        CHECK_DEC(decide_precheck(p), false, PrecheckReason::ExternalStreamline,
+                  "external_streamline");
+    }
+    {
+        PrecheckInput p = good;
+        p.vendor_nvidia = false;
+        p.external_streamline = true;
+        p.optiscaler_fg_enabled = true;
+        p.optiscaler_fg_output_active = true;
+        p.optiscaler_framerate_limit = true;
+        p.runtime_files_present = false;
+        p.runtime_version_match = false;
+        CHECK_DEC(decide_precheck(p), false, PrecheckReason::NonNvidiaVendor, "non_nvidia");
+    }
+    {
+        PrecheckInput p = good;
+        p.backend_is_ngx = false;
+        p.vendor_nvidia = false;
+        p.external_streamline = true;
+        p.optiscaler_fg_enabled = true;
+        p.optiscaler_fg_output_active = true;
+        p.optiscaler_framerate_limit = true;
+        p.runtime_files_present = false;
+        p.runtime_version_match = false;
+        CHECK_DEC(decide_precheck(p), false, PrecheckReason::NotNgxBackend, "not_ngx");
+    }
+    {
+        PrecheckInput p = good;
+        p.enabled = false;
+        p.backend_is_ngx = false;
+        p.vendor_nvidia = false;
+        p.external_streamline = true;
+        p.optiscaler_fg_enabled = true;
+        p.optiscaler_fg_output_active = true;
+        p.optiscaler_framerate_limit = true;
+        p.runtime_files_present = false;
+        p.runtime_version_match = false;
+        CHECK_DEC(decide_precheck(p), false, PrecheckReason::ModeOff, "off");
+    }
+
+    // 单独触发每个原因（前序条件均正常）。
+    {
+        PrecheckInput p = good;
+        p.external_streamline = true;
+        CHECK_DEC(decide_precheck(p), false, PrecheckReason::ExternalStreamline,
+                  "external_streamline");
+        p = good;
+        p.optiscaler_fg_enabled = true;
+        CHECK_DEC(decide_precheck(p), false, PrecheckReason::OptiscalerFg, "optiscaler_fg");
+        p = good;
+        p.optiscaler_fg_output_active = true;
+        CHECK_DEC(decide_precheck(p), false, PrecheckReason::OptiscalerFgOutput,
+                  "optiscaler_fg_output");
+        p = good;
+        p.optiscaler_framerate_limit = true;
+        CHECK_DEC(decide_precheck(p), false, PrecheckReason::OptiscalerFramerateLimit,
+                  "optiscaler_framerate_limit");
+        p = good;
+        p.runtime_files_present = false;
+        CHECK_DEC(decide_precheck(p), false, PrecheckReason::RuntimeMissing, "runtime_missing");
+        p = good;
+        p.runtime_version_match = false;
+        CHECK_DEC(decide_precheck(p), false, PrecheckReason::RuntimeVersionMismatch,
+                  "runtime_version_mismatch");
+    }
+
+    // 2026-12-20：FGInput=dlssg 放行 OptiScaler FG/FGOutput/FramerateLimit，但不绕过更前置/更基础拒绝。
+    {
+        PrecheckInput p = good;
+        p.optiscaler_fg_input_dlssg = true;
+        p.optiscaler_fg_enabled = true;
+        p.optiscaler_fg_output_active = true;
+        p.optiscaler_framerate_limit = true;
+        CHECK_DEC(decide_precheck(p), true, PrecheckReason::Allow, "allow");
+
+        p.enabled = false;
+        CHECK_DEC(decide_precheck(p), false, PrecheckReason::ModeOff, "off");
+
+        p = good;
+        p.optiscaler_fg_input_dlssg = true;
+        p.backend_is_ngx = false;
+        CHECK_DEC(decide_precheck(p), false, PrecheckReason::NotNgxBackend, "not_ngx");
+
+        p = good;
+        p.optiscaler_fg_input_dlssg = true;
+        p.vendor_nvidia = false;
+        CHECK_DEC(decide_precheck(p), false, PrecheckReason::NonNvidiaVendor, "non_nvidia");
+
+        p = good;
+        p.optiscaler_fg_input_dlssg = true;
+        p.external_streamline = true;
+        CHECK_DEC(decide_precheck(p), false, PrecheckReason::ExternalStreamline,
+                  "external_streamline");
+
+        p = good;
+        p.optiscaler_fg_input_dlssg = true;
+        p.runtime_files_present = false;
+        CHECK_DEC(decide_precheck(p), false, PrecheckReason::RuntimeMissing, "runtime_missing");
+
+        p = good;
+        p.optiscaler_fg_input_dlssg = true;
+        p.runtime_version_match = false;
+        CHECK_DEC(decide_precheck(p), false, PrecheckReason::RuntimeVersionMismatch,
+                  "runtime_version_mismatch");
+    }
+}
+
+bool parse_fg_input_dlssg_str(const wchar_t *text)
+{
+    wchar_t buf[64] {};
+    std::size_t len = 0;
+    if (text != nullptr)
+    {
+        while (text[len] != L'\0' && len + 1 < sizeof(buf) / sizeof(buf[0]))
+        {
+            buf[len] = text[len];
+            ++len;
+        }
+    }
+    return ngx_dlssg::parse_optiscaler_fg_input_dlssg(buf, len, sizeof(buf) / sizeof(buf[0]));
+}
+
+void test_parse_optiscaler_fg_input_dlssg()
+{
+    using ngx_dlssg::parse_optiscaler_fg_input_dlssg;
+
+    CHECK(!parse_optiscaler_fg_input_dlssg(nullptr, 0, 64));
+    CHECK(!parse_fg_input_dlssg_str(L""));
+    CHECK(!parse_fg_input_dlssg_str(L"   "));
+    CHECK(!parse_fg_input_dlssg_str(L"\t\r\n\v\f "));
+
+    // 截断边界：5 字符 "dlssg" 需要 buf_cap >= 7（至少留 1 个额外槽位）。
+    wchar_t tiny[6] = {L'd', L'l', L's', L's', L'g', L'\0'};
+    CHECK(!parse_optiscaler_fg_input_dlssg(tiny, 5, sizeof(tiny) / sizeof(tiny[0])));
+    wchar_t exact[7] = {L'd', L'l', L's', L's', L'g', L'\0', L'\0'};
+    CHECK(parse_optiscaler_fg_input_dlssg(exact, 5, sizeof(exact) / sizeof(exact[0])));
+
+    // 缺 NUL 与内嵌 NUL。
+    wchar_t non_nul[8] = {L'd', L'l', L's', L's', L'g', L'x', L'x', L'x'};
+    CHECK(!parse_optiscaler_fg_input_dlssg(non_nul, 5, sizeof(non_nul) / sizeof(non_nul[0])));
+    wchar_t embedded[8] = {L'd', L'l', L's', L's', L'g', L'\0', L'x', L'\0'};
+    CHECK(!parse_optiscaler_fg_input_dlssg(embedded, 6, sizeof(embedded) / sizeof(embedded[0])));
+
+    // 合法值：trim + ASCII 大小写无关。
+    CHECK(parse_fg_input_dlssg_str(L"dlssg"));
+    CHECK(parse_fg_input_dlssg_str(L"DLSSG"));
+    CHECK(parse_fg_input_dlssg_str(L"  DlSsG\t"));
+    CHECK(parse_fg_input_dlssg_str(L"\r\ndlssg\n"));
+
+    // 非 dlssg 或非 ASCII 空白。
+    CHECK(!parse_fg_input_dlssg_str(L"auto"));
+    CHECK(!parse_fg_input_dlssg_str(L"nofg"));
+    CHECK(!parse_fg_input_dlssg_str(L"nvngxfg"));
+    CHECK(!parse_fg_input_dlssg_str(L"dlssg2"));
+    CHECK(!parse_fg_input_dlssg_str(L"dlss"));
+    CHECK(!parse_fg_input_dlssg_str(L"\u3000dlssg"));
+    CHECK(!parse_fg_input_dlssg_str(L"dlssg\u3000"));
+}
+
+void test_hudless_typed_format()
+{
+    using namespace ngx_dlssg;
+
+    struct Pair
+    {
+        std::uint32_t in;
+        std::uint32_t out;
+    };
+    const Pair pairs[] = {
+        {23u, 24u}, {24u, 24u}, {27u, 28u}, {28u, 28u},
+        {29u, 28u}, {90u, 87u}, {87u, 87u}, {91u, 87u},
+    };
+    for (const Pair &p : pairs)
+        CHECK_EQ(hudless_typed_format(p.in), p.out);
+
+    const std::uint32_t unsupported[] = {
+        0u, 10u, 22u, 25u, 26u, 30u, 42u, 86u, 88u, 89u, 92u, 999u, 0xFFFFFFFFu,
+    };
+    for (std::uint32_t fmt : unsupported)
+        CHECK_EQ(hudless_typed_format(fmt), 0u);
+}
+
+void test_build_constants()
+{
+    using namespace ngx_dlssg;
+
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+
+    // 默认输入：行主序单位阵、cameraMotionIncluded/depthInverted 恒 true、valid。
+    {
+        ConstantsInput in {};
+        const ConstantsData cd = build_constants(in);
+        CHECK(cd.valid);
+        for (int i = 0; i < 16; ++i)
+        {
+            const float want = (i == 0 || i == 5 || i == 10 || i == 15) ? 1.0f : 0.0f;
+            CHECK_EQ(cd.m[i], want);
+        }
+        CHECK(near_eq(cd.jitter[0], 0.0f));
+        CHECK(near_eq(cd.jitter[1], 0.0f));
+        CHECK(near_eq(cd.mvec_scale[0], 1.0f));
+        CHECK(near_eq(cd.mvec_scale[1], 1.0f));
+        CHECK(near_eq(cd.aspect, 1.0f));
+        CHECK(near_eq(cd.near_z, 0.1f));
+        CHECK(near_eq(cd.far_z, 1000.0f));
+        CHECK(near_eq(cd.fov_v, 1.0472f));
+        CHECK(!cd.reset);
+        CHECK(!cd.motion_vectors_jittered);
+        CHECK(cd.camera_motion_included);
+        CHECK(cd.depth_inverted);
+    }
+
+    // 正常值透传：fov_v 等仅在非有限/非正时回退，正常输入必须原样保留。
+    {
+        ConstantsInput in {};
+        in.jitter_x = 0.25f;
+        in.jitter_y = -0.5f;
+        in.motion_scale_x = 1280.0f;
+        in.motion_scale_y = -720.0f;
+        in.render_w = 1280.0f;
+        in.render_h = 720.0f;
+        in.display_w = 1920.0f;
+        in.display_h = 1080.0f;
+        in.near_z = 0.25f;
+        in.far_z = 500.0f;
+        in.fov_v = 0.7853981634f * 1.25f;
+        in.reset = true;
+        in.motion_vectors_jittered = true;
+        const ConstantsData cd = build_constants(in);
+        CHECK(cd.valid);
+        CHECK(near_eq(cd.jitter[0], 0.25f));
+        CHECK(near_eq(cd.jitter[1], -0.5f));
+        CHECK(near_eq(cd.mvec_scale[0], 1.0f));
+        CHECK(near_eq(cd.mvec_scale[1], -1.0f));
+        CHECK(near_eq(cd.aspect, 1920.0f / 1080.0f));
+        CHECK(near_eq(cd.near_z, 0.25f));
+        CHECK(near_eq(cd.far_z, 500.0f));
+        CHECK(near_eq(cd.fov_v, 0.7853981634f * 1.25f));
+        CHECK(cd.reset);
+        CHECK(cd.motion_vectors_jittered);
+        CHECK(cd.camera_motion_included);
+        CHECK(cd.depth_inverted);
+    }
+
+    // 非 ±1 运动缩放归一化。
+    {
+        ConstantsInput in {};
+        in.motion_scale_x = 640.0f;
+        in.motion_scale_y = 0.0f;
+        in.render_w = 1280.0f;
+        in.render_h = 720.0f;
+        const ConstantsData cd = build_constants(in);
+        CHECK(cd.valid);
+        CHECK(near_eq(cd.mvec_scale[0], 0.5f));
+        CHECK(near_eq(cd.mvec_scale[1], 0.0f));
+    }
+
+    // NaN / Inf 净化：jitter、motion scale、near/far/fov 回退默认，aspect 用 render 比例兜底。
+    {
+        ConstantsInput in {};
+        in.jitter_x = qnan;
+        in.jitter_y = inf;
+        in.motion_scale_x = qnan;
+        in.motion_scale_y = -inf;
+        in.render_w = 1280.0f;
+        in.render_h = 720.0f;
+        in.display_w = qnan;
+        in.display_h = inf;
+        in.near_z = qnan;
+        in.far_z = inf;
+        in.fov_v = -inf;
+        const ConstantsData cd = build_constants(in);
+        CHECK(cd.valid);
+        CHECK_EQ(cd.jitter[0], 0.0f);
+        CHECK_EQ(cd.jitter[1], 0.0f);
+        CHECK_EQ(cd.mvec_scale[0], 0.0f);
+        CHECK_EQ(cd.mvec_scale[1], 0.0f);
+        CHECK(near_eq(cd.aspect, 1280.0f / 720.0f));
+        CHECK(near_eq(cd.near_z, 0.1f));
+        CHECK(near_eq(cd.far_z, 1000.0f));
+        CHECK(near_eq(cd.fov_v, 1.0472f));
+    }
+
+    // 零/负/非有限尺寸保护。
+    {
+        ConstantsInput in {};
+        in.render_w = 0.0f;
+        in.render_h = 720.0f;
+        const ConstantsData cd = build_constants(in);
+        CHECK(!cd.valid);
+        CHECK_EQ(cd.mvec_scale[0], 0.0f);
+        CHECK_EQ(cd.mvec_scale[1], 0.0f);
+    }
+    {
+        ConstantsInput in {};
+        in.render_w = qnan;
+        in.render_h = 720.0f;
+        const ConstantsData cd = build_constants(in);
+        CHECK(!cd.valid);
+        CHECK_EQ(cd.mvec_scale[0], 0.0f);
+        CHECK_EQ(cd.mvec_scale[1], 0.0f);
+    }
+    {
+        ConstantsInput in {};
+        in.render_w = 1280.0f;
+        in.render_h = -720.0f;
+        const ConstantsData cd = build_constants(in);
+        CHECK(!cd.valid);
+        CHECK_EQ(cd.mvec_scale[0], 0.0f);
+        CHECK_EQ(cd.mvec_scale[1], 0.0f);
+    }
+
+    // aspect 回退链：display 合法 → display 比；display_h 零 → render 比；再零 → 1.0。
+    {
+        ConstantsInput in {};
+        in.display_w = 1920.0f;
+        in.display_h = 0.0f;
+        in.render_w = 1280.0f;
+        in.render_h = 720.0f;
+        const ConstantsData cd = build_constants(in);
+        CHECK(cd.valid);
+        CHECK(near_eq(cd.aspect, 1280.0f / 720.0f));
+    }
+    {
+        ConstantsInput in {};
+        in.display_w = 0.0f;
+        in.display_h = 1080.0f;
+        in.render_w = 1280.0f;
+        in.render_h = 720.0f;
+        const ConstantsData cd = build_constants(in);
+        CHECK(cd.valid);
+        CHECK(near_eq(cd.aspect, 1280.0f / 720.0f));
+    }
+    {
+        ConstantsInput in {};
+        in.display_w = 1920.0f;
+        in.display_h = 0.0f;
+        in.render_w = 1280.0f;
+        in.render_h = 0.0f;
+        const ConstantsData cd = build_constants(in);
+        CHECK(!cd.valid);
+        CHECK(near_eq(cd.aspect, 1.0f));
+    }
+    {
+        ConstantsInput in {};
+        in.display_w = 1920.0f;
+        in.display_h = qnan;
+        in.render_w = 0.0f;
+        in.render_h = 0.0f;
+        const ConstantsData cd = build_constants(in);
+        CHECK(!cd.valid);
+        CHECK(near_eq(cd.aspect, 1.0f));
+    }
+
+    // near/far/fov：仅非有限或 <=0 回退默认；极小正值也照常透传。
+    {
+        ConstantsInput in {};
+        in.near_z = 0.0f;
+        in.far_z = -10.0f;
+        in.fov_v = 0.0f;
+        const ConstantsData cd = build_constants(in);
+        CHECK(near_eq(cd.near_z, 0.1f));
+        CHECK(near_eq(cd.far_z, 1000.0f));
+        CHECK(near_eq(cd.fov_v, 1.0472f));
+    }
+    {
+        ConstantsInput in {};
+        in.near_z = 0.01f;
+        in.far_z = 0.5f;
+        in.fov_v = 0.3f;
+        const ConstantsData cd = build_constants(in);
+        CHECK(near_eq(cd.near_z, 0.01f));
+        CHECK(near_eq(cd.far_z, 0.5f));
+        CHECK(near_eq(cd.fov_v, 0.3f));
+    }
+}
+
+bool pcl_eq(const std::uint8_t *got, std::size_t got_n, const std::uint8_t *want,
+            std::size_t want_n)
+{
+    if (got_n != want_n)
+        return false;
+    return want_n == 0 || std::memcmp(got, want, want_n) == 0;
+}
+
+void test_state_machine_3d()
+{
+    using namespace ngx_dlssg;
+
+    CHECK_EQ(kSleepFailureThreshold, 3u);
+    CHECK_EQ(static_cast<std::uint8_t>(Mode::Off), 0u);
+    CHECK_EQ(static_cast<std::uint8_t>(Mode::On), 1u);
+
+    const std::uint8_t p012[] = {0, 1, 2};
+    const std::uint8_t p34[] = {3, 4};
+
+    FrameStateMachine sm {};
+    CHECK(!sm.in_frame && !sm.token_acquired && !sm.present_pre_done && !sm.tags_set &&
+          !sm.is_3d_frame && !sm.suspended && !sm.disabled && sm.sleep_fail_streak == 0u);
+
+    // 3D 帧 submit。
+    SubmitActions s = sm.on_upscale_submit(true, false);
+    CHECK(s.accepted);
+    CHECK(!s.duplicate);
+    CHECK(!s.fatal);
+    CHECK(s.acquire_token);
+    CHECK(s.send_constants);
+    CHECK(s.set_tags);
+    CHECK(s.options_mode == Mode::On);
+    CHECK_EQ(s.num_frames_to_generate, 1u);
+    CHECK(pcl_eq(s.pcl_markers, s.pcl_count, p012, 3));
+    CHECK(sm.in_frame && sm.token_acquired && !sm.present_pre_done && sm.tags_set &&
+          sm.is_3d_frame);
+
+    // 同帧双次 submit 去重。
+    SubmitActions dup = sm.on_upscale_submit(true, false);
+    CHECK(!dup.accepted);
+    CHECK(dup.duplicate);
+    CHECK(!dup.fatal);
+    CHECK(!dup.acquire_token && !dup.send_constants && !dup.set_tags);
+    CHECK_EQ(dup.pcl_count, 0u);
+
+    // present_pre：仅补 3,4。
+    PresentPreActions pre = sm.on_present_pre();
+    CHECK(!pre.acquire_token && !pre.send_constants && !pre.reset && !pre.clear_tags);
+    CHECK(pre.options_mode == Mode::Off);
+    CHECK_EQ(pre.num_frames_to_generate, 0u);
+    CHECK(pcl_eq(pre.pcl_markers, pre.pcl_count, p34, 2));
+    CHECK(sm.present_pre_done);
+
+    // present_pre 去重。
+    PresentPreActions dup_pre = sm.on_present_pre();
+    CHECK(!dup_pre.acquire_token && !dup_pre.send_constants && !dup_pre.reset);
+    CHECK_EQ(dup_pre.pcl_count, 0u);
+
+    // present_pre 之后再来的 submit 也不得重开帧。
+    SubmitActions late = sm.on_upscale_submit(true, false);
+    CHECK(!late.accepted && late.duplicate && !late.fatal);
+    CHECK_EQ(late.pcl_count, 0u);
+
+    // present_post：闭合全部帧标志。
+    PresentPostActions post = sm.on_present_post(0);
+    CHECK(post.emit_present_end && post.should_sleep && post.query_state);
+    CHECK(!sm.in_frame && !sm.token_acquired && !sm.present_pre_done && !sm.tags_set &&
+          !sm.is_3d_frame);
+
+    // 已闭合帧重复 present_post 无动作。
+    PresentPostActions dup_post = sm.on_present_post(0);
+    CHECK(!dup_post.emit_present_end && !dup_post.should_sleep && !dup_post.query_state);
+}
+
+void test_state_machine_rollback_and_non3d()
+{
+    using namespace ngx_dlssg;
+
+    const std::uint8_t p34[] = {3, 4};
+    const std::uint8_t p01234[] = {0, 1, 2, 3, 4};
+
+    // 3D token 获取失败：5 个帧标志全清；下一次 present_pre 按非 3D 路径完整发 0..4。
+    {
+        FrameStateMachine sm {};
+        SubmitActions s = sm.on_upscale_submit(true, false);
+        CHECK(s.accepted);
+        sm.on_token_acquire_failed();
+        CHECK(!sm.in_frame && !sm.token_acquired && !sm.present_pre_done && !sm.tags_set &&
+              !sm.is_3d_frame);
+        PresentPreActions pre = sm.on_present_pre();
+        CHECK(pre.acquire_token && pre.send_constants && pre.reset && !pre.clear_tags);
+        CHECK(pre.options_mode == Mode::Off);
+        CHECK_EQ(pre.num_frames_to_generate, 1u);
+        CHECK(pcl_eq(pre.pcl_markers, pre.pcl_count, p01234, 5));
+        CHECK(sm.in_frame && sm.token_acquired && sm.present_pre_done && !sm.is_3d_frame &&
+              !sm.tags_set);
+    }
+
+    // 非 3D 帧：present_pre 取 token / 发 constants / reset / 切 Off；去重；token 失败回滚后
+    // present_post 不闭合未成立帧。
+    {
+        FrameStateMachine sm {};
+        PresentPreActions pre = sm.on_present_pre();
+        CHECK(pre.acquire_token && pre.send_constants && pre.reset && !pre.clear_tags);
+        CHECK(pre.options_mode == Mode::Off);
+        CHECK_EQ(pre.num_frames_to_generate, 1u);
+        CHECK(pcl_eq(pre.pcl_markers, pre.pcl_count, p01234, 5));
+        CHECK(sm.in_frame && sm.token_acquired && sm.present_pre_done && !sm.is_3d_frame &&
+              !sm.tags_set);
+
+        PresentPreActions dup = sm.on_present_pre();
+        CHECK(!dup.acquire_token && dup.pcl_count == 0u);
+
+        sm.on_token_acquire_failed();
+        CHECK(!sm.in_frame && !sm.token_acquired && !sm.present_pre_done && !sm.tags_set &&
+              !sm.is_3d_frame);
+        PresentPostActions post = sm.on_present_post(0);
+        CHECK(!post.emit_present_end && !post.should_sleep && !post.query_state);
+    }
+
+    // 非 3D 帧 present_pre→present_post 闭合后，下一帧 3D 恢复正常（防死锁回归）。
+    {
+        FrameStateMachine sm {};
+        PresentPreActions pre = sm.on_present_pre();
+        CHECK(pcl_eq(pre.pcl_markers, pre.pcl_count, p01234, 5));
+        PresentPostActions post = sm.on_present_post(0);
+        CHECK(post.emit_present_end && post.should_sleep && post.query_state);
+        CHECK(!sm.in_frame && !sm.token_acquired && !sm.present_pre_done && !sm.tags_set &&
+              !sm.is_3d_frame);
+
+        SubmitActions s = sm.on_upscale_submit(true, false);
+        CHECK(s.accepted && !s.duplicate && !s.fatal);
+        PresentPreActions pre2 = sm.on_present_pre();
+        CHECK(!pre2.acquire_token && !pre2.send_constants && !pre2.reset);
+        CHECK(pcl_eq(pre2.pcl_markers, pre2.pcl_count, p34, 2));
+        PresentPostActions post2 = sm.on_present_post(0);
+        CHECK(post2.emit_present_end && post2.should_sleep && post2.query_state);
+        CHECK(!sm.in_frame && !sm.present_pre_done);
+    }
+
+    // present_hr < 0：仍发 PresentEnd，但不 sleep（3D 与非 3D 各测一次）。
+    {
+        FrameStateMachine sm {};
+        SubmitActions s = sm.on_upscale_submit(true, false);
+        CHECK(s.accepted);
+        PresentPreActions pre = sm.on_present_pre();
+        CHECK_EQ(pre.pcl_count, 2u);
+        PresentPostActions post = sm.on_present_post(-1);
+        CHECK(post.emit_present_end);
+        CHECK(!post.should_sleep);
+        CHECK(post.query_state);
+        CHECK(!sm.in_frame && !sm.present_pre_done);
+    }
+    {
+        FrameStateMachine sm {};
+        PresentPreActions pre = sm.on_present_pre();
+        CHECK_EQ(pre.pcl_count, 5u);
+        PresentPostActions post =
+            sm.on_present_post(static_cast<std::int32_t>(0x80004005u));
+        CHECK(post.emit_present_end);
+        CHECK(!post.should_sleep);
+        CHECK(post.query_state);
+        CHECK(!sm.in_frame);
+    }
+}
+
+void test_state_machine_latch_suspend_fatal()
+{
+    using namespace ngx_dlssg;
+
+    // sleep 失败：成功清零 streak；连续 3 次失败置 disabled 并返回 true；此后拒绝一切帧动作。
+    {
+        FrameStateMachine sm {};
+        CHECK(!sm.on_sleep_result(true));
+        CHECK_EQ(sm.sleep_fail_streak, 0u);
+
+        CHECK(!sm.on_sleep_result(false));
+        CHECK_EQ(sm.sleep_fail_streak, 1u);
+        CHECK(!sm.disabled);
+        CHECK(!sm.on_sleep_result(false));
+        CHECK_EQ(sm.sleep_fail_streak, 2u);
+        CHECK(!sm.disabled);
+
+        CHECK(!sm.on_sleep_result(true));
+        CHECK_EQ(sm.sleep_fail_streak, 0u);
+        CHECK(!sm.disabled);
+
+        CHECK(!sm.on_sleep_result(false));
+        CHECK(!sm.on_sleep_result(false));
+        CHECK(sm.on_sleep_result(false));
+        CHECK_EQ(sm.sleep_fail_streak, 3u);
+        CHECK(sm.disabled);
+
+        CHECK(!sm.on_upscale_submit(true, false).accepted);
+        CHECK_EQ(sm.on_present_pre().pcl_count, 0u);
+        CHECK(!sm.on_present_post(0).emit_present_end);
+    }
+
+    // suspend_pre：清本帧标志并向调用方请求 options Off + clear_tags（依 tags_set）。
+    {
+        FrameStateMachine sm {};
+        SubmitActions s = sm.on_upscale_submit(true, false);
+        CHECK(s.accepted);
+        SuspendActions sa = sm.on_suspend_pre();
+        CHECK(sa.send_options_off);
+        CHECK_EQ(sa.num_frames_to_generate, 1u);
+        CHECK(sa.clear_tags);
+        CHECK(sm.suspended);
+        CHECK(!sm.in_frame && !sm.token_acquired && !sm.present_pre_done && !sm.tags_set &&
+              !sm.is_3d_frame);
+        CHECK(!sm.on_upscale_submit(true, false).accepted);
+        CHECK_EQ(sm.on_present_pre().pcl_count, 0u);
+        CHECK(!sm.on_present_post(0).emit_present_end);
+
+        // on_state_post(false) 粘滞保持 suspended。
+        sm.on_state_post(false);
+        CHECK(sm.suspended);
+        sm.on_state_post(false);
+        CHECK(sm.suspended);
+        CHECK(!sm.on_upscale_submit(true, false).accepted);
+        CHECK_EQ(sm.on_present_pre().pcl_count, 0u);
+
+        // on_state_post(true) 清除 suspended，随后可恢复 3D 帧。
+        sm.on_state_post(true);
+        CHECK(!sm.suspended);
+        SubmitActions s2 = sm.on_upscale_submit(true, false);
+        CHECK(s2.accepted);
+        PresentPreActions pre2 = sm.on_present_pre();
+        CHECK_EQ(pre2.pcl_count, 2u);
+    }
+
+    // 非 3D 路径（tags_set=false）挂起时 clear_tags=false。
+    {
+        FrameStateMachine sm {};
+        PresentPreActions pre = sm.on_present_pre();
+        CHECK_EQ(pre.pcl_count, 5u);
+        CHECK(!sm.tags_set);
+        SuspendActions sa = sm.on_suspend_pre();
+        CHECK(sa.send_options_off);
+        CHECK_EQ(sa.num_frames_to_generate, 1u);
+        CHECK(!sa.clear_tags);
+    }
+
+    // on_fatal_error：置 disabled、清帧标志、返回 true。
+    {
+        FrameStateMachine sm {};
+        SubmitActions s = sm.on_upscale_submit(true, false);
+        CHECK(s.accepted);
+        CHECK(sm.on_fatal_error());
+        CHECK(sm.disabled);
+        CHECK(!sm.in_frame && !sm.token_acquired && !sm.present_pre_done && !sm.tags_set &&
+              !sm.is_3d_frame);
+        CHECK(!sm.on_upscale_submit(true, false).accepted);
+        CHECK_EQ(sm.on_present_pre().pcl_count, 0u);
+        CHECK(!sm.on_present_post(0).emit_present_end);
+    }
+
+    // pool_share_failed：立即 disabled + fatal=true，不取 token / 不重打标记。
+    {
+        FrameStateMachine sm {};
+        SubmitActions s = sm.on_upscale_submit(true, true);
+        CHECK(!s.accepted && !s.duplicate && s.fatal);
+        CHECK(!s.acquire_token && !s.send_constants && !s.set_tags);
+        CHECK_EQ(s.pcl_count, 0u);
+        CHECK(sm.disabled);
+        CHECK(!sm.in_frame && !sm.token_acquired && !sm.present_pre_done && !sm.tags_set &&
+              !sm.is_3d_frame);
+        CHECK(!sm.on_upscale_submit(true, false).accepted);
+    }
+    {
+        FrameStateMachine sm {};
+        SubmitActions s = sm.on_upscale_submit(false, true);
+        CHECK(!s.accepted && s.fatal);
+        CHECK(sm.disabled);
+    }
+
+    // pool_ready=false 且无 share_failed：accepted=false，不 duplicate/fatal，不锁存。
+    {
+        FrameStateMachine sm {};
+        SubmitActions s = sm.on_upscale_submit(false, false);
+        CHECK(!s.accepted && !s.duplicate && !s.fatal);
+        CHECK(!s.acquire_token && !s.send_constants && !s.set_tags);
+        CHECK_EQ(s.pcl_count, 0u);
+        CHECK(!sm.disabled);
+        CHECK(!sm.in_frame);
+    }
+}
+
+} // namespace
+
+int main()
+{
+    test_parse_mode();
+    test_parse_optiscaler_fg_input_dlssg();
+    test_precheck();
+    test_hudless_typed_format();
+    test_build_constants();
+    test_state_machine_3d();
+    test_state_machine_rollback_and_non3d();
+    test_state_machine_latch_suspend_fatal();
+
+    std::printf("NgxDlssGTest: %d checks, %d failures\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+}

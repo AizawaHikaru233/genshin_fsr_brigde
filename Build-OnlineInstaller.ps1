@@ -86,6 +86,7 @@ else {
     Join-Path $optiRuntime 'amd_fidelityfx_upscaler_dx12.dll'
 }
 $dlssRuntime = Join-Path $root 'SharedResources\NVIDIA\DLSS'
+$dlssStreamlineRuntime = Join-Path $root 'SharedResources\NVIDIA\Streamline'
 $unlockerRuntime = Join-Path $root 'SharedResources\FpsUnlocker\runtime'
 $reshadeRuntime = Join-Path $root 'SharedResources\ReShade\runtime'
 $bridgePackageConfig = Join-Path $root 'Dx11FsrBridge\Dx11FsrBridge.package.ini'
@@ -514,8 +515,20 @@ function Assert-CleanPackage {
         'dlssg_to_fsr3_amd_is_better.dll', 'fakenvapi.dll', 'fakenvapi.ini', 'libxess_fg.dll',
         'nvngx_dlssg.dll', 'nvngx_dlssd.dll'
     )
+    $rootFull = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
     foreach ($file in Get-ChildItem -LiteralPath $Path -Recurse -File -Force) {
-        if ($file.Name -in $forbiddenNames) { throw "商城包包含禁止文件: $($file.FullName)" }
+        if ($file.Name -in $forbiddenNames) {
+            $fileFull = [IO.Path]::GetFullPath($file.FullName)
+            $rel = if ($fileFull.StartsWith($rootFull + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                $fileFull.Substring($rootFull.Length + 1).Replace('\', '/')
+            } else { $file.Name }
+            if ($file.Name -ieq 'nvngx_dlssg.dll' -and $rel -ieq 'payload/NVIDIA/Streamline/nvngx_dlssg.dll') {
+                # 白名单：本地发布包 / 商城包内置官方 NVIDIA DLSS-G 运行时，仅允许该精确路径
+            }
+            else {
+                throw "商城包包含禁止文件: $($file.FullName)"
+            }
+        }
         if ($file.Extension -in @('.log', '.dmp', '.bak')) { throw "商城包包含运行残留: $($file.FullName)" }
     }
 }
@@ -524,7 +537,8 @@ function Assert-CleanPackage {
 function Assert-ManifestMatchesStagedFiles {
     param(
         [Parameter(Mandatory)][string]$Stage,
-        [Parameter(Mandatory)][string]$ManifestPath
+        [Parameter(Mandatory)][string]$ManifestPath,
+        [switch]$RequireStreamline
     )
     if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) {
         throw "缺少上游版本清单: $ManifestPath（先跑 tools\Update-UpstreamComponents.ps1）"
@@ -542,6 +556,55 @@ function Assert-ManifestMatchesStagedFiles {
     if ($null -eq $manifest.reshade -or [string]::IsNullOrWhiteSpace([string]$manifest.reshade.SetupUrl) -or
         [string]::IsNullOrWhiteSpace([string]$manifest.reshade.SetupSha256)) {
         throw '清单 reshade.SetupUrl / SetupSha256 不全：GUI 无法锁定并校验 ReShade 下载'
+    }
+
+    # Streamline 运行时（10 文件：6 DLL + 4 许可/声明）：仅当清单含 Streamline 或要求 Streamline 时校验；
+    # 旧清单 + -GithubOnly（无 Streamline 段）允许跳过整个段落。
+    $streamlineProp = $manifest.dlss.PSObject.Properties['Streamline']
+    $hasStreamline = ($null -ne $streamlineProp -and $null -ne $streamlineProp.Value)
+    if ($RequireStreamline -and -not $hasStreamline) {
+        throw '清单缺少 dlss.Streamline：本地发布包/商城包必须记录并校验 Streamline 运行时（先跑 tools\Update-UpstreamComponents.ps1 -Component Dlss）'
+    }
+    if ($RequireStreamline -or $hasStreamline) {
+        $streamline = $streamlineProp.Value
+        if ([string]::IsNullOrWhiteSpace([string]$streamline.Tag) -or
+            [string]::IsNullOrWhiteSpace([string]$streamline.Asset) -or
+            [string]::IsNullOrWhiteSpace([string]$streamline.ArchiveSha256)) {
+            throw '清单 dlss.Streamline.Tag / Asset / ArchiveSha256 不全'
+        }
+        $expectedStreamlineNames = @(
+            'sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlssg.dll',
+            'Streamline-LICENSE.txt', 'Streamline-3rd-party-licenses.md', 'nvngx_dlss.license.txt', 'reflex.license.txt'
+        )
+        $streamlineFiles = @($streamline.Files)
+        if ($streamlineFiles.Count -ne $expectedStreamlineNames.Count) {
+            throw "清单 dlss.Streamline.Files 必须恰好 10 项，实际 $($streamlineFiles.Count) 项"
+        }
+        $seenStreamlineNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($entry in $streamlineFiles) {
+            $name = [string]$entry.Name
+            $sha = [string]$entry.Sha256
+            if ([string]::IsNullOrWhiteSpace($name)) { throw '清单 dlss.Streamline.Files 存在空 Name' }
+            if (-not $seenStreamlineNames.Add($name)) { throw "清单 dlss.Streamline.Files 存在重复文件名: $name" }
+            if ([string]::IsNullOrWhiteSpace($sha)) { throw "清单 dlss.Streamline.Files 中 $name 缺少 Sha256" }
+            if ($name -notin $expectedStreamlineNames) { throw "清单 dlss.Streamline.Files 含未知文件名: $name" }
+            $rel = 'payload\NVIDIA\Streamline\' + $name
+            $target = Join-Path $Stage $rel
+            if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
+                if ($RequireStreamline) { throw "包内缺少 Streamline 运行时文件: $rel" }
+                continue
+            }
+            $actual = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash
+            if (-not [string]::Equals($actual, $sha, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Streamline 文件 $name 与清单不一致：清单 $sha，实际 $actual"
+            }
+            Write-Host "  清单一致: Streamline/$name" -ForegroundColor DarkGray
+        }
+        foreach ($expectedName in $expectedStreamlineNames) {
+            if (-not $seenStreamlineNames.Contains($expectedName)) {
+                throw "清单 dlss.Streamline.Files 缺少必需文件名: $expectedName"
+            }
+        }
     }
 
     $checks = @(
@@ -650,8 +713,8 @@ function Assert-PackageSizeLimit {
     param([Parameter(Mandatory)][string]$ArchivePath)
     $limit = [long]100000000
     $size = (Get-Item -LiteralPath $ArchivePath).Length
-    if ($size -gt $limit) {
-        throw "本地 7z 包仍为 $size bytes，超过 100 MB 体积限制。请进一步精简组件后再发布。"
+    if ($size -ge $limit) {
+        throw "发布包为 $size bytes，达到或超过 100 MB 体积限制。请进一步精简组件后再发布。"
     }
 }
 
@@ -802,6 +865,27 @@ function Prepare-FpsStage {
         Copy-Item -LiteralPath (Join-Path $dlssRuntime 'nvngx_dlss.dll') -Destination $stageNvidia -Force
         Copy-Item -LiteralPath (Join-Path $dlssRuntime 'nvngx_dlss.license.txt') -Destination $stageNvidia -Force
     }
+    # NVIDIA Streamline Runtime（DLSS-G / Reflex）：仅本地发布包内置（10 文件：6 DLL + 4 许可/声明）。
+    if ($LocalFull) {
+        $stageNvidiaStreamline = Join-Path $payload 'NVIDIA\Streamline'
+        New-Item -ItemType Directory -Path $stageNvidiaStreamline -Force | Out-Null
+        foreach ($name in @(
+            'sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlssg.dll',
+            'Streamline-LICENSE.txt', 'Streamline-3rd-party-licenses.md', 'nvngx_dlss.license.txt', 'reflex.license.txt'
+        )) {
+            $source = Join-Path $dlssStreamlineRuntime $name
+            if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+                throw "缺少 Streamline 运行时文件: $source（先跑 tools\Update-UpstreamComponents.ps1 -Component Dlss）"
+            }
+            Copy-Item -LiteralPath $source -Destination (Join-Path $stageNvidiaStreamline $name) -Force
+        }
+    }
+    else {
+        $stageNvidiaStreamline = Join-Path $payload 'NVIDIA\Streamline'
+        if (Test-Path -LiteralPath $stageNvidiaStreamline) {
+            Remove-Item -LiteralPath $stageNvidiaStreamline -Recurse -Force
+        }
+    }
 }
 
 function Build-FpsPackage {
@@ -844,11 +928,21 @@ function Build-FpsPackage {
         if ($LocalFull) {
             $required += @(
                 'payload\ReShade\ReShade64.dll',
-                'payload\NVIDIA\DLSS\nvngx_dlss.dll', 'payload\NVIDIA\DLSS\nvngx_dlss.license.txt'
+                'payload\NVIDIA\DLSS\nvngx_dlss.dll', 'payload\NVIDIA\DLSS\nvngx_dlss.license.txt',
+                'payload\NVIDIA\Streamline\sl.interposer.dll', 'payload\NVIDIA\Streamline\sl.common.dll',
+                'payload\NVIDIA\Streamline\sl.dlss_g.dll', 'payload\NVIDIA\Streamline\sl.reflex.dll',
+                'payload\NVIDIA\Streamline\sl.pcl.dll', 'payload\NVIDIA\Streamline\nvngx_dlssg.dll',
+                'payload\NVIDIA\Streamline\Streamline-LICENSE.txt', 'payload\NVIDIA\Streamline\Streamline-3rd-party-licenses.md',
+                'payload\NVIDIA\Streamline\nvngx_dlss.license.txt', 'payload\NVIDIA\Streamline\reflex.license.txt'
             )
         }
+        else {
+            if (Test-Path -LiteralPath (Join-Path $stage 'payload\NVIDIA\Streamline')) {
+                throw 'GitHub 发布包不得包含 payload\NVIDIA\Streamline'
+            }
+        }
         Assert-RequiredFiles -Path $stage -RelativePaths $required
-        Assert-ManifestMatchesStagedFiles -Stage $stage -ManifestPath (Join-Path $root 'SharedResources\upstream-versions.json')
+        Assert-ManifestMatchesStagedFiles -Stage $stage -ManifestPath (Join-Path $root 'SharedResources\upstream-versions.json') -RequireStreamline:$LocalFull
         Assert-CleanPackage -Path $stage
         $extension = if ($ArchiveFormat -eq 'SevenZip') { '7z' } else { 'zip' }
         $name = if ($LocalFull) { "原神解帧FSR插件包_v$Version.$extension" } else { "GenshinFSRBridge_v$Version.$extension" }
@@ -859,6 +953,7 @@ function Build-FpsPackage {
         }
         else {
             New-ZipArchive -SourceDirectory $stage -ArchivePath $archive
+            Assert-PackageSizeLimit -ArchivePath $archive
         }
         return $archive
     }
@@ -965,11 +1060,12 @@ try {
     $opti = Join-Path $payload 'OptiScaler'
     $amd = Join-Path $payload 'AMD'
     $nvidia = Join-Path $payload 'NVIDIA\DLSS'
+    $nvidiaStreamline = Join-Path $payload 'NVIDIA\Streamline'
     $reshade = Join-Path $payload 'ReShade'
     $textureLoader = Join-Path $payload 'TextureLoader'
     $defaults = Join-Path $payload 'default_config'
 
-    New-Item -ItemType Directory -Path $bridge, $opti, $amd, $nvidia, $reshade, $textureLoader, $defaults -Force | Out-Null
+    New-Item -ItemType Directory -Path $bridge, $opti, $amd, $nvidia, $nvidiaStreamline, $reshade, $textureLoader, $defaults -Force | Out-Null
     Copy-Item -LiteralPath $bridgeDll -Destination (Join-Path $bridge 'Dx11FsrBridge.dll') -Force
     Copy-Item -LiteralPath $bridgePackageConfig -Destination (Join-Path $bridge 'Dx11FsrBridge.ini') -Force
     # NVIDIA RTX SDKs License §2.c：分发对象须随附许可文本（NGX SDK 头是桥的编译期依赖）。
@@ -987,6 +1083,16 @@ try {
     Copy-Item -LiteralPath (Join-Path $optiRuntime 'Licenses\FidelityFX_v2_LICENSE.md') -Destination (Join-Path $amd 'FidelityFX_v2_LICENSE.md') -Force
     Copy-Item -LiteralPath (Join-Path $dlssRuntime 'nvngx_dlss.dll') -Destination $nvidia -Force
     Copy-Item -LiteralPath (Join-Path $dlssRuntime 'nvngx_dlss.license.txt') -Destination $nvidia -Force
+    foreach ($name in @(
+        'sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlssg.dll',
+        'Streamline-LICENSE.txt', 'Streamline-3rd-party-licenses.md', 'nvngx_dlss.license.txt', 'reflex.license.txt'
+    )) {
+        $source = Join-Path $dlssStreamlineRuntime $name
+        if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+            throw "缺少 Streamline 运行时文件: $source（先跑 tools\Update-UpstreamComponents.ps1 -Component Dlss）"
+        }
+        Copy-Item -LiteralPath $source -Destination (Join-Path $nvidiaStreamline $name) -Force
+    }
     Copy-DirectoryContents -Source $reshadeRuntime -Destination $reshade
     Remove-NonBundledReShadeEffects -ReShadeDirectory $reshade
     # TextureLoader（纹理/Mod 加载器）；许可收进模块内 licenses/ 子文件夹
@@ -1044,6 +1150,11 @@ try {
         'payload\OptiScaler\D3D12_Optiscaler\D3D12Core.dll',
         'payload\AMD\amd_fidelityfx_upscaler_dx12.dll', 'payload\AMD\FidelityFX_v2_LICENSE.md',
         'payload\NVIDIA\DLSS\nvngx_dlss.dll', 'payload\NVIDIA\DLSS\nvngx_dlss.license.txt',
+        'payload\NVIDIA\Streamline\sl.interposer.dll', 'payload\NVIDIA\Streamline\sl.common.dll',
+        'payload\NVIDIA\Streamline\sl.dlss_g.dll', 'payload\NVIDIA\Streamline\sl.reflex.dll',
+        'payload\NVIDIA\Streamline\sl.pcl.dll', 'payload\NVIDIA\Streamline\nvngx_dlssg.dll',
+        'payload\NVIDIA\Streamline\Streamline-LICENSE.txt', 'payload\NVIDIA\Streamline\Streamline-3rd-party-licenses.md',
+        'payload\NVIDIA\Streamline\nvngx_dlss.license.txt', 'payload\NVIDIA\Streamline\reflex.license.txt',
         'payload\TextureLoader\TextureLoader.dll', 'payload\TextureLoader\TextureLoader.ini',
         'payload\TextureLoader\dstorage.dll', 'payload\TextureLoader\dstoragecore.dll',
         'payload\TextureLoader\licenses\LICENSE.GPL.txt', 'payload\TextureLoader\licenses\NOTICE.md',
@@ -1057,11 +1168,12 @@ try {
         'payload\default_config\OptiScaler-UpscalingFiles.json', 'payload\default_config\ReShade.ini',
         'payload\default_config\ReShadePreset.ini', 'payload\default_config\TextureLoader.ini'
     )
-    Assert-ManifestMatchesStagedFiles -Stage $stage -ManifestPath (Join-Path $root 'SharedResources\upstream-versions.json')
+    Assert-ManifestMatchesStagedFiles -Stage $stage -ManifestPath (Join-Path $root 'SharedResources\upstream-versions.json') -RequireStreamline
     Assert-CleanPackage -Path $stage
 
     $archive = Join-Path $dist "FSR-Bridge-Plugin.v$version.zip"
     New-ZipArchive -SourceDirectory $stage -ArchivePath $archive
+    Assert-PackageSizeLimit -ArchivePath $archive
     $item = Get-Item -LiteralPath $archive
     Write-Host ''
     Write-Host 'FufuLauncher 官方商城包构建完成。' -ForegroundColor Green

@@ -9,3 +9,8 @@
 # CI 会以「头文件被改过」失败（而文件其实没人动）。故禁止任何行尾/编码转换。
 Dx11FsrBridge/third_party/ngx/*.h -text
 Dx11FsrBridge/third_party/ngx/NVIDIA-SDK-LICENSE.txt -text
+
+# NVIDIA Streamline SDK 头文件与许可原文逐字节保留（MIT，禁止行尾/编码转换）
+Dx11FsrBridge/third_party/streamline/*.h -text
+Dx11FsrBridge/third_party/streamline/LICENSE.txt -text
+Dx11FsrBridge/third_party/streamline/NOTICE.md -text

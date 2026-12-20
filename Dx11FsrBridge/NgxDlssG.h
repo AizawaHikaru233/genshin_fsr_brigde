@@ -1,0 +1,590 @@
+#pragma once
+
+// NgxDlssG.h —— NVIDIA NGX DLSS-G（帧生成）Phase 1 的纯逻辑层与运行期接口。
+//
+// 2026-12-20（Stage B）：
+//   1) 纯逻辑层全部 inline，仅依赖标准 C++ 头（零 D3D / Win32 / Streamline 依赖），供
+//      生产运行期（NgxDlssG.cpp）与单测（NgxDlssGTest.cpp）共用，避免两份逻辑漂移；
+//   2) NGX OFF / DLSSG OFF 等 4 构型均可 include 本头；
+//   3) 运行期 API 仅在 DX11FSRBRIDGE_ENABLE_NGX && DX11FSRBRIDGE_ENABLE_DLSSG 下声明，
+//      与其他模块通过回调解耦，不引用其他模块的符号。
+//
+// 证据口径（2026-12-20 实测）：
+//   - Streamline v2.14.16 所有 slDLSSGSetOptions 调用（含 eOff）均须 numFramesToGenerate=1
+//     （numFramesToGenerate=0 被拒为 eErrorInvalidParameter(25)，dlss_gEntry.cpp:1272）；
+//   - 8 对真实 DXGI 同族格式经探针 Debug Layer 0 error / diff_bytes=0 验证。
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cwchar>
+
+namespace ngx_dlssg
+{
+
+// ---- 配置模式（NgxDlssg=off/on，兼容数字 0/1）----
+enum class Mode : std::uint8_t
+{
+    Off = 0,
+    On = 1,
+};
+
+struct ModeParseResult
+{
+    Mode mode = Mode::Off;
+    bool invalid = false;
+};
+
+// 仅匹配 6 个纯 ASCII 空白字符，避免 std::iswspace 受 C locale 影响或放行全角空白。
+inline constexpr bool is_ascii_space(wchar_t ch) noexcept
+{
+    return ch == L' ' || ch == L'\t' || ch == L'\r' || ch == L'\n' || ch == L'\v' || ch == L'\f';
+}
+
+// ASCII 大小写无关比较（[first, last) 与以 NUL 结尾的纯 ASCII 字面量）。
+inline bool span_equals_ascii_ci(const wchar_t *buf, std::size_t first, std::size_t last,
+                                 const wchar_t *literal) noexcept
+{
+    std::size_t i = first;
+    std::size_t j = 0;
+    while (i < last && literal[j] != L'\0')
+    {
+        wchar_t c = buf[i];
+        if (c >= L'A' && c <= L'Z')
+            c = static_cast<wchar_t>(c - L'A' + L'a');
+        if (c != literal[j])
+            return false;
+        ++i;
+        ++j;
+    }
+    return i == last && literal[j] == L'\0';
+}
+
+// 去掉两侧 ASCII 空白后的区间；空指针/空区间返回 false。
+// 截断态（count >= buf_cap）只读 [0, buf_cap-1)，避免越界（对齐 NgxReflex::trimmed_span）。
+inline bool trimmed_span(const wchar_t *buf, std::size_t count, std::size_t buf_cap,
+                         std::size_t &first, std::size_t &last) noexcept
+{
+    if (buf == nullptr || buf_cap == 0)
+        return false;
+    std::size_t len = count;
+    if (len >= buf_cap)
+        len = buf_cap - 1;
+    first = 0;
+    last = len;
+    while (first < last && is_ascii_space(buf[first]))
+        ++first;
+    while (last > first && is_ascii_space(buf[last - 1]))
+        --last;
+    return first < last;
+}
+
+// 解析 NgxDlssg：
+//   - 缺键由调用方用默认值 L"off" 传入 → 合法 Off；
+//   - 显式空串 / 全空白 / 非法 token / 超长截断（count >= buf_cap - 1）/ 缺 NUL → invalid=true + Off；
+//   - 接受（trim + ASCII 大小写无关）：off/0、on/1。
+inline ModeParseResult parse_mode(const wchar_t *buf, std::size_t count, std::size_t buf_cap) noexcept
+{
+    ModeParseResult result {};
+    if (buf == nullptr || buf_cap < 3 || count == 0 || count >= buf_cap - 1)
+    {
+        result.invalid = true;
+        return result;
+    }
+    if (buf[count] != L'\0')
+    {
+        result.invalid = true;
+        return result;
+    }
+    std::size_t first = 0;
+    std::size_t last = 0;
+    if (!trimmed_span(buf, count, buf_cap, first, last))
+    {
+        result.invalid = true;
+        return result;
+    }
+    if (span_equals_ascii_ci(buf, first, last, L"off") ||
+        span_equals_ascii_ci(buf, first, last, L"0"))
+    {
+        result.mode = Mode::Off;
+        return result;
+    }
+    if (span_equals_ascii_ci(buf, first, last, L"on") ||
+        span_equals_ascii_ci(buf, first, last, L"1"))
+    {
+        result.mode = Mode::On;
+        return result;
+    }
+    result.mode = Mode::Off;
+    result.invalid = true;
+    return result;
+}
+
+// 解析 OptiScaler.ini [FrameGen] FGInput：仅当显式设为 dlssg（trim + ASCII 大小写无关）时返回 true。
+// 2026-12-20（E2 实测）：FGInput=dlssg 表示 OptiScaler 以桥的 Streamline DLSS-G 作为输入，
+// 此时应放行 OptiScaler 输出/限帧配置，不再按冲突退让。
+inline bool parse_optiscaler_fg_input_dlssg(const wchar_t *buf, std::size_t count,
+                                            std::size_t buf_cap) noexcept
+{
+    if (buf == nullptr || buf_cap < 2 || count == 0 || count >= buf_cap - 1)
+        return false;
+    if (buf[count] != L'\0')
+        return false;
+    std::size_t first = 0;
+    std::size_t last = 0;
+    if (!trimmed_span(buf, count, buf_cap, first, last))
+        return false;
+    return span_equals_ascii_ci(buf, first, last, L"dlssg");
+}
+
+// ---- 预检决策（纯函数，按下述固定优先级）----
+struct PrecheckInput
+{
+    bool enabled = false;
+    bool backend_is_ngx = false;
+    bool vendor_nvidia = false;
+    bool external_streamline = false;
+    bool optiscaler_fg_enabled = false;
+    bool optiscaler_fg_output_active = false;
+    bool optiscaler_framerate_limit = false;
+    bool optiscaler_fg_input_dlssg = false;
+    bool runtime_files_present = false;
+    bool runtime_version_match = false;
+};
+
+enum class PrecheckReason : std::uint8_t
+{
+    Allow = 0,
+    ModeOff = 1,
+    NotNgxBackend = 2,
+    NonNvidiaVendor = 3,
+    ExternalStreamline = 4,
+    OptiscalerFg = 5,
+    OptiscalerFgOutput = 6,
+    OptiscalerFramerateLimit = 7,
+    RuntimeMissing = 8,
+    RuntimeVersionMismatch = 9,
+};
+
+struct PrecheckDecision
+{
+    bool allow = false;
+    PrecheckReason reason = PrecheckReason::ModeOff;
+};
+
+// 优先级：
+// ModeOff > NotNgxBackend > NonNvidiaVendor > ExternalStreamline >
+// (optiscaler_fg_input_dlssg == false 时) OptiscalerFg >
+// OptiscalerFgOutput > OptiscalerFramerateLimit >
+// RuntimeMissing > RuntimeVersionMismatch > Allow
+// 2026-12-20（E2 实测）：OptiScaler 配置 FGInput=dlssg 时，OptiScaler 主动以桥发出的
+// Streamline DLSS-G 作为输入，放行其输出/限帧配置，避免误退让。
+inline PrecheckDecision decide_precheck(const PrecheckInput &in) noexcept
+{
+    if (!in.enabled)
+        return {false, PrecheckReason::ModeOff};
+    if (!in.backend_is_ngx)
+        return {false, PrecheckReason::NotNgxBackend};
+    if (!in.vendor_nvidia)
+        return {false, PrecheckReason::NonNvidiaVendor};
+    if (in.external_streamline)
+        return {false, PrecheckReason::ExternalStreamline};
+    if (!in.optiscaler_fg_input_dlssg)
+    {
+        if (in.optiscaler_fg_enabled)
+            return {false, PrecheckReason::OptiscalerFg};
+        if (in.optiscaler_fg_output_active)
+            return {false, PrecheckReason::OptiscalerFgOutput};
+        if (in.optiscaler_framerate_limit)
+            return {false, PrecheckReason::OptiscalerFramerateLimit};
+    }
+    if (!in.runtime_files_present)
+        return {false, PrecheckReason::RuntimeMissing};
+    if (!in.runtime_version_match)
+        return {false, PrecheckReason::RuntimeVersionMismatch};
+    return {true, PrecheckReason::Allow};
+}
+
+inline const char *precheck_reason_token(PrecheckReason reason) noexcept
+{
+    switch (reason)
+    {
+        case PrecheckReason::Allow:
+            return "allow";
+        case PrecheckReason::ModeOff:
+            return "off";
+        case PrecheckReason::NotNgxBackend:
+            return "not_ngx";
+        case PrecheckReason::NonNvidiaVendor:
+            return "non_nvidia";
+        case PrecheckReason::ExternalStreamline:
+            return "external_streamline";
+        case PrecheckReason::OptiscalerFg:
+            return "optiscaler_fg";
+        case PrecheckReason::OptiscalerFgOutput:
+            return "optiscaler_fg_output";
+        case PrecheckReason::OptiscalerFramerateLimit:
+            return "optiscaler_framerate_limit";
+        case PrecheckReason::RuntimeMissing:
+            return "runtime_missing";
+        case PrecheckReason::RuntimeVersionMismatch:
+            return "runtime_version_mismatch";
+        default:
+            return "off";
+    }
+}
+
+// ---- HUDLess 同族格式映射（Stage A 探针 ⑤：8 对真实 DXGI 格式，Debug Layer 0 error）----
+// 23(R10G10B10A2_TYPELESS)->24(R10G10B10A2_UNORM), 24->24,
+// 27(R8G8B8A8_TYPELESS)->28(R8G8B8A8_UNORM), 28->28, 29(R8G8B8A8_UNORM_SRGB)->28,
+// 90(B8G8R8A8_TYPELESS)->87(B8G8R8A8_UNORM), 87->87, 91(B8G8R8A8_UNORM_SRGB)->87；
+// 其余返回 0（跳过 HUDLess tag）。注意家族写法以 DXGI_FORMAT 枚举值为准（不引用不存在的 sRGB 名字）。
+inline std::uint32_t hudless_typed_format(std::uint32_t fmt) noexcept
+{
+    switch (fmt)
+    {
+        case 23u:
+            return 24u;
+        case 24u:
+            return 24u;
+        case 27u:
+            return 28u;
+        case 28u:
+            return 28u;
+        case 29u:
+            return 28u;
+        case 90u:
+            return 87u;
+        case 87u:
+            return 87u;
+        case 91u:
+            return 87u;
+        default:
+            return 0u;
+    }
+}
+
+// ---- Constants 纯逻辑构造 ----
+struct ConstantsInput
+{
+    float jitter_x = 0.0f;
+    float jitter_y = 0.0f;
+    float motion_scale_x = 1.0f;
+    float motion_scale_y = 1.0f;
+    float render_w = 1.0f;
+    float render_h = 1.0f;
+    float display_w = 1.0f;
+    float display_h = 1.0f;
+    float near_z = 0.1f;
+    float far_z = 1000.0f;
+    float fov_v = 1.0472f;
+    bool reset = false;
+    bool motion_vectors_jittered = false;
+};
+
+struct ConstantsData
+{
+    float m[16] {}; // 行主序单位阵
+    float jitter[2] {};
+    float mvec_scale[2] {};
+    float aspect = 1.0f;
+    float near_z = 0.1f;
+    float far_z = 1000.0f;
+    float fov_v = 1.0472f;
+    bool reset = false;
+    bool motion_vectors_jittered = false;
+    bool camera_motion_included = true;
+    bool depth_inverted = true; // 原神 reverse-z
+    bool valid = false;
+};
+
+inline constexpr float kDefaultNearZ = 0.1f;
+inline constexpr float kDefaultFarZ = 1000.0f;
+inline constexpr float kDefaultFovV = 1.0472f;
+
+inline float sanitize_finite(float v, float fallback = 0.0f) noexcept
+{
+    return std::isfinite(v) ? v : fallback;
+}
+
+inline ConstantsData build_constants(const ConstantsInput &in) noexcept
+{
+    ConstantsData out {};
+    for (int i = 0; i < 16; ++i)
+        out.m[i] = 0.0f;
+    out.m[0] = 1.0f;
+    out.m[5] = 1.0f;
+    out.m[10] = 1.0f;
+    out.m[15] = 1.0f;
+
+    out.jitter[0] = sanitize_finite(in.jitter_x, 0.0f);
+    out.jitter[1] = sanitize_finite(in.jitter_y, 0.0f);
+
+    const float render_w = sanitize_finite(in.render_w, 0.0f);
+    const float render_h = sanitize_finite(in.render_h, 0.0f);
+    const bool render_ok = render_w > 0.0f && render_h > 0.0f;
+
+    const float motion_scale_x = sanitize_finite(in.motion_scale_x, 0.0f);
+    const float motion_scale_y = sanitize_finite(in.motion_scale_y, 0.0f);
+    if (render_ok)
+    {
+        out.mvec_scale[0] = sanitize_finite(motion_scale_x / render_w, 0.0f);
+        out.mvec_scale[1] = sanitize_finite(motion_scale_y / render_h, 0.0f);
+    }
+    else
+    {
+        out.mvec_scale[0] = 0.0f;
+        out.mvec_scale[1] = 0.0f;
+    }
+
+    const float display_w = sanitize_finite(in.display_w, 0.0f);
+    const float display_h = sanitize_finite(in.display_h, 0.0f);
+    float aspect = 0.0f;
+    if (display_w > 0.0f && display_h > 0.0f)
+        aspect = sanitize_finite(display_w / display_h, 0.0f);
+    if (!(aspect > 0.0f) && render_w > 0.0f && render_h > 0.0f)
+        aspect = sanitize_finite(render_w / render_h, 0.0f);
+    if (!(aspect > 0.0f))
+        aspect = 1.0f;
+    out.aspect = aspect;
+
+    // 仅当输入非有限或 <=0 时回退默认；正常透传调用方值（如 fov_v = 0.7853981634f * FovScale）。
+    out.near_z = (std::isfinite(in.near_z) && in.near_z > 0.0f) ? in.near_z : kDefaultNearZ;
+    out.far_z = (std::isfinite(in.far_z) && in.far_z > 0.0f) ? in.far_z : kDefaultFarZ;
+    out.fov_v = (std::isfinite(in.fov_v) && in.fov_v > 0.0f) ? in.fov_v : kDefaultFovV;
+
+    out.reset = in.reset;
+    out.motion_vectors_jittered = in.motion_vectors_jittered;
+    out.camera_motion_included = true;
+    out.depth_inverted = true;
+    out.valid = render_ok;
+    return out;
+}
+
+// ---- 单一帧/锁存状态机（NgxDlssG.cpp 与 NgxDlssGTest.cpp 共用）----
+inline constexpr std::uint32_t kSleepFailureThreshold = 3;
+
+struct SubmitActions
+{
+    bool accepted = false;
+    bool duplicate = false;
+    bool fatal = false;
+    bool acquire_token = false;
+    bool send_constants = false;
+    bool set_tags = false;
+    Mode options_mode = Mode::Off;
+    std::uint32_t num_frames_to_generate = 0;
+    std::uint8_t pcl_markers[3] {};
+    std::size_t pcl_count = 0;
+};
+
+struct PresentPreActions
+{
+    bool acquire_token = false;
+    bool send_constants = false;
+    bool reset = false;
+    bool clear_tags = false;
+    Mode options_mode = Mode::Off;
+    std::uint32_t num_frames_to_generate = 0;
+    std::uint8_t pcl_markers[5] {};
+    std::size_t pcl_count = 0;
+};
+
+struct PresentPostActions
+{
+    bool emit_present_end = false;
+    bool should_sleep = false;
+    bool query_state = false;
+};
+
+struct SuspendActions
+{
+    bool send_options_off = false;
+    std::uint32_t num_frames_to_generate = 0;
+    bool clear_tags = false;
+};
+
+struct FrameStateMachine
+{
+    bool in_frame = false;
+    bool token_acquired = false;
+    bool present_pre_done = false;
+    bool tags_set = false;
+    bool is_3d_frame = false;
+    bool suspended = false;
+    bool disabled = false;
+    std::uint32_t sleep_fail_streak = 0;
+
+    inline void clear_frame_flags() noexcept
+    {
+        in_frame = false;
+        token_acquired = false;
+        present_pre_done = false;
+        tags_set = false;
+        is_3d_frame = false;
+    }
+
+    inline SubmitActions on_upscale_submit(bool pool_ready, bool pool_share_failed) noexcept
+    {
+        SubmitActions out {};
+        if (pool_share_failed)
+        {
+            disabled = true;
+            clear_frame_flags();
+            out.fatal = true;
+            return out;
+        }
+        if (disabled || suspended || !pool_ready)
+            return out;
+        if (in_frame || present_pre_done)
+        {
+            out.duplicate = true;
+            return out;
+        }
+        in_frame = true;
+        token_acquired = true;
+        is_3d_frame = true;
+        tags_set = true;
+        out.accepted = true;
+        out.acquire_token = true;
+        out.send_constants = true;
+        out.set_tags = true;
+        out.options_mode = Mode::On;
+        out.num_frames_to_generate = 1;
+        out.pcl_markers[0] = 0;
+        out.pcl_markers[1] = 1;
+        out.pcl_markers[2] = 2;
+        out.pcl_count = 3;
+        return out;
+    }
+
+    inline void on_token_acquire_failed() noexcept
+    {
+        clear_frame_flags();
+    }
+
+    inline PresentPreActions on_present_pre() noexcept
+    {
+        PresentPreActions out {};
+        if (disabled || suspended || present_pre_done)
+            return out;
+        if (in_frame && token_acquired && is_3d_frame)
+        {
+            present_pre_done = true;
+            out.pcl_markers[0] = 3;
+            out.pcl_markers[1] = 4;
+            out.pcl_count = 2;
+            return out;
+        }
+        const bool clear = tags_set;
+        in_frame = true;
+        token_acquired = true;
+        present_pre_done = true;
+        is_3d_frame = false;
+        tags_set = false;
+        out.acquire_token = true;
+        out.send_constants = true;
+        out.reset = true;
+        out.clear_tags = clear;
+        out.options_mode = Mode::Off;
+        out.num_frames_to_generate = 1;
+        out.pcl_markers[0] = 0;
+        out.pcl_markers[1] = 1;
+        out.pcl_markers[2] = 2;
+        out.pcl_markers[3] = 3;
+        out.pcl_markers[4] = 4;
+        out.pcl_count = 5;
+        return out;
+    }
+
+    inline PresentPostActions on_present_post(std::int32_t present_hr) noexcept
+    {
+        PresentPostActions out {};
+        if (disabled || suspended || !in_frame || !present_pre_done)
+            return out;
+        out.emit_present_end = true;
+        out.should_sleep = present_hr >= 0;
+        out.query_state = true;
+        clear_frame_flags();
+        return out;
+    }
+
+    inline SuspendActions on_suspend_pre() noexcept
+    {
+        SuspendActions out {};
+        suspended = true;
+        const bool clear = tags_set;
+        clear_frame_flags();
+        out.send_options_off = true;
+        out.num_frames_to_generate = 1;
+        out.clear_tags = clear;
+        return out;
+    }
+
+    inline void on_state_post(bool ok) noexcept
+    {
+        if (ok)
+            suspended = false;
+        else
+            suspended = true; // 失败粘滞保持 suspend，防止在状态不完整时继续提交
+    }
+
+    inline bool on_sleep_result(bool ok) noexcept
+    {
+        if (ok)
+        {
+            sleep_fail_streak = 0;
+            return false;
+        }
+        ++sleep_fail_streak;
+        if (sleep_fail_streak >= kSleepFailureThreshold)
+        {
+            disabled = true;
+            return true;
+        }
+        return false;
+    }
+
+    inline bool on_fatal_error() noexcept
+    {
+        disabled = true;
+        clear_frame_flags();
+        return true;
+    }
+};
+
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+
+// ---- 运行期回调解耦（不依赖其他模块符号）----
+using PoolExportFn = bool (*)(void *user, void *snapshot_out);
+using GetCompletedFenceFn = bool (*)(void *user, std::uint64_t &out);
+
+void set_pool_exporter(PoolExportFn fn, void *user) noexcept;
+void set_completed_fence_getter(GetCompletedFenceFn fn, void *user) noexcept;
+void set_on_activated_callback(void (*fn)()) noexcept;
+void set_conflict_probe(PrecheckInput (*fn)()) noexcept;
+void set_log_callback(void (*fn)(int level, const char *msg)) noexcept;
+
+bool evaluate_precheck() noexcept;
+bool precheck_allow() noexcept;
+
+bool init_streamline_swapchain(void *native_factory, void *native_d12, const void *d12_desc,
+                               void *hwnd, const void *fs_desc, void *restrict_out,
+                               void **out_proxy_d12, void **out_proxy_queue,
+                               void **out_proxy_factory, void **out_real_sc,
+                               std::int32_t *out_hr) noexcept;
+
+void on_swapchain_created(void *d3d11_device, void *d3d12_native_dev, void *proxy_swapchain) noexcept;
+void on_upscale_submit(const void *input, void *context) noexcept;
+void on_post_dispatch_pre_overlay(void *context, void *output_target) noexcept;
+void on_present_pre(void *proxy_swapchain) noexcept;
+void on_present_post(void *proxy_swapchain, std::int32_t present_hr, std::uint64_t v_post) noexcept;
+void on_suspend_pre(const char *reason) noexcept;
+void on_state_post(bool ok, std::uint32_t w, std::uint32_t h, std::uint32_t fmt) noexcept;
+void on_destroy() noexcept;
+void shutdown() noexcept;
+void detach_on_process_exit() noexcept;
+
+#endif // DX11FSRBRIDGE_ENABLE_NGX && DX11FSRBRIDGE_ENABLE_DLSSG
+
+} // namespace ngx_dlssg

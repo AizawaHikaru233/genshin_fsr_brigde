@@ -3876,6 +3876,12 @@ bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::u
         // ★ 这里只有这一行。初始化在 ngx::dispatch 内部完成（懒初始化）。
         //   不得在此调 ngx::init —— 公开 init() 已在计划第十稿取消。
         const bool ok = ngx::dispatch(input, game_context, instance_key);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+        // 2026-12-20（Stage B，NGX DLSS-G Phase 1）：NGX 写完 output_target 后、overlay 合成前
+        // 通知 DLSS-G 拷贝 HUDLess 共享纹理（未开启时仅一次原子读早退，锁外调用）。
+        if (ok)
+            ngx::notify_post_dispatch_pre_overlay(game_context, input.output_target);
+#endif
         // 2026-12-18（NPC 名牌分流）：NGX（DLSS）写完 output_target 后叠回本帧 OverlayRT。
         // 只改本文件不碰 NgxBackend.cpp（NgxShapeGuardTest 对 NgxBackend.cpp 行数有基线约束）。
         // 所有权约定：ok=true 时后端接管 token；ok=false 时**不**丢弃 token，由调用方回退处理。

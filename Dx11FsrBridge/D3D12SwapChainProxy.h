@@ -51,6 +51,38 @@ namespace d3d12_proxy
         bool valid = false;
     };
 
+    // 2026-12-20（Stage B，NGX DLSS-G Phase 1）：可选 Streamline 升级建链回调。
+    // 仅 Streamline 模式调用（create_swapchain != nullptr）；返回代理设备/队列/工厂、
+    // 真实交换链（IDXGISwapChain1 单份拥有引用）与 HRESULT。失败由回调自行回滚并置 out_hr。
+    using StreamlineCreateSwapchainFn = bool (*)(
+        void *user,
+        IDXGIFactory2 *native_factory,
+        ID3D12Device *native_d12,
+        const DXGI_SWAP_CHAIN_DESC1 *d12_desc,
+        HWND hwnd,
+        const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fs_desc,
+        IDXGIOutput *restrict_out,
+        ID3D12Device **out_proxy_d12,
+        ID3D12CommandQueue **out_proxy_queue,
+        IDXGIFactory2 **out_proxy_factory,
+        IDXGISwapChain1 **out_real_sc,
+        HRESULT *out_hr);
+
+    // 2026-12-20（Stage B）：默认全空 ⇒ 既有 Ffx12D3D12SwapChain=1 路径零变化。
+    struct StreamlineHooks
+    {
+        void *user = nullptr;
+        StreamlineCreateSwapchainFn create_swapchain = nullptr;
+        void (*on_present_pre)(void *user, void *proxy) = nullptr;
+        void (*on_present_post)(void *user, void *proxy, std::int32_t present_hr,
+                                std::uint64_t v_post) = nullptr;
+        void (*on_suspend_pre)(void *user, void *proxy, const char *reason) = nullptr;
+        void (*on_state_post)(void *user, void *proxy, bool ok, std::uint32_t w,
+                              std::uint32_t h, std::uint32_t fmt) = nullptr;
+        void (*on_destroy)(void *user, void *proxy) = nullptr;
+        bool (*get_d12_completed_value)(void *user, std::uint64_t &out) = nullptr;
+    };
+
     struct CreateCallbacks
     {
         LogFn log = nullptr;
@@ -58,6 +90,7 @@ namespace d3d12_proxy
         OutputSizeFn on_size = nullptr;
         bool enable_frame_gen = false;
         std::wstring fg_dll_dir;
+        StreamlineHooks streamline {};
     };
 
     struct CreateResult
@@ -91,4 +124,12 @@ namespace d3d12_proxy
 
     // 2026-12-20（Phase 2A）：由 Ffx12Backend 在超分派发成功后导出共享 Depth/MV 与相机参数供本帧 FG 使用。
     void submit_midframe_fg_data(const FgFrameData &data);
+
+    // 2026-12-20（Stage B）：Streamline 同步呈现模式下读取 D3D12 完成围栏值。
+    // 非 Streamline 模式或围栏不可用时返回 false（不得伪造 UINT64_MAX）。
+    bool get_d12_completed_value(std::uint64_t &out) noexcept;
+
+    // 2026-12-20（Stage B）：进程退出期无锁剥离全部 ComPtr（loader-lock 安全，
+    // 零 COM Release / 零 join / 零 Streamline 回调）。
+    void detach_on_process_exit() noexcept;
 }

@@ -80,6 +80,10 @@ option(DX11FSRBRIDGE_FORCE_NGX_RELEASE "Force NGX global release after first suc
 # 就能编出 NGX 构型，与发布包一致。仍保留「头缺失 ⇒ 自动降级为 OFF，只打一行 STATUS、
 # 不 FATAL」这条兜底：显式删掉头文件或裁剪仓库时，其余部分必须仍能构建。
 option(DX11FSRBRIDGE_ENABLE_NGX "Build the D3D11 NGX (DLSS) backend" ON)
+# 2026-12-20（NGX DLSS-G Phase 1）：NGX DLSS-G（帧生成）运行期开关。
+# 默认 ON；仅当 NGX 与 Streamline 头（third_party/streamline/sl.h）同时就绪时实际编译
+# NgxDlssG.cpp（缺失头时只打 STATUS 降级，严禁 FATAL）。纯逻辑层 NgxDlssGTest 无条件构建。
+option(DX11FSRBRIDGE_ENABLE_DLSSG "Build NGX DLSS-G (Frame Generation) runtime" ON)
 
 set(DX11FSRBRIDGE_DIAGNOSTICS_ON ${DX11FSRBRIDGE_DIAGNOSTICS})
 if(NOT DX11FSRBRIDGE_DIAGNOSTICS_ON AND CMAKE_BUILD_TYPE STREQUAL "Debug")
@@ -232,6 +236,23 @@ if(DX11FSRBRIDGE_ENABLE_NGX)
                        "building without the NGX backend. Restore them with "
                        "tools/Fetch-NgxHeaders.ps1 if this checkout is incomplete.")
         set(DX11FSRBRIDGE_ENABLE_NGX OFF)
+    endif()
+endif()
+
+# NGX DLSS-G 运行期（2026-12-20）：仅 NGX 与 DLSSG 同时打开且 Streamline 头存在时
+# 编译 NgxDlssG.cpp（动态 LoadLibrary 绑定，不链接任何 Streamline .lib）；头缺失只 STATUS 降级。
+if(DX11FSRBRIDGE_ENABLE_NGX AND DX11FSRBRIDGE_ENABLE_DLSSG)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/streamline/sl.h")
+        target_sources(Dx11FsrBridge PRIVATE NgxDlssG.cpp)
+        target_include_directories(Dx11FsrBridge PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/streamline")
+        target_compile_definitions(Dx11FsrBridge PRIVATE DX11FSRBRIDGE_ENABLE_DLSSG=1)
+        message(STATUS "Dx11FsrBridge: NGX DLSS-G 运行期参与编译（DX11FSRBRIDGE_ENABLE_DLSSG=1）")
+    else()
+        message(STATUS "Streamline headers not found (Dx11FsrBridge/third_party/streamline/sl.h); "
+                       "building without NGX DLSS-G runtime. Restore them with "
+                       "tools/Update-UpstreamComponents.ps1 if this checkout is incomplete.")
+        set(DX11FSRBRIDGE_ENABLE_DLSSG OFF)
     endif()
 endif()
 
@@ -455,6 +476,16 @@ add_executable(NgxReflexTest
 fsrbridge_configure_test(NgxReflexTest)
 target_include_directories(NgxReflexTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME NgxReflexTest COMMAND NgxReflexTest)
+
+# ---- NgxDlssGTest：NGX DLSS-G Phase 1 纯逻辑层单测（2026-12-20）----
+# 与 NgxReflexTest 同性质：NgxDlssG.h 纯逻辑层只依赖标准 C++ 头（零 D3D / Win32 / Streamline /
+# 全局），不需要任何开关（NGX OFF / DLSSG OFF 构型同样构建并通过）、不需要 GPU / 游戏 / DLL。
+add_executable(NgxDlssGTest
+    NgxDlssGTest.cpp
+)
+fsrbridge_configure_test(NgxDlssGTest)
+target_include_directories(NgxDlssGTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME NgxDlssGTest COMMAND NgxDlssGTest)
 
 # ---- NgxProviderPickTest：NGX「实现来源」选择顺序（PR A / A2）----
 # 与 NgxParamMapTest 同性质：`NgxProviderPick.h/.cpp` 零 D3D / 零 NGX / 零全局，

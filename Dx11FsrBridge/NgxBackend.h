@@ -141,4 +141,27 @@ bool should_release_all();
 //   动态 FreeLibrary（reserved == nullptr）不调用本函数，静态析构照常释放。
 void detach_on_process_exit() noexcept;
 
+// ---- 2026-12-20（Stage B，NGX DLSS-G Phase 1）----
+// 无条件声明：NGX OFF 构型下 NgxBackend.cpp 不编译，调用点由 DX11FSRBRIDGE_ENABLE_NGX 宏门控。
+void set_dlssg_shared_input(bool on);
+bool dlssg_shared_input_enabled();
+using PreOverlayNotifyFn = void (*)(void *context, void *output_target);
+void set_dlssg_pre_overlay_notify(PreOverlayNotifyFn fn);
+void notify_post_dispatch_pre_overlay(ID3D11DeviceContext *context, ID3D11Texture2D *output_target);
+// 字段顺序/类型与 NgxDlssG.cpp::PoolSnapshotLocal 逐字段一致（由 static_assert 钉住镜像布局）。
+struct DlssgPoolSnapshot
+{
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> depth;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> motion;
+    std::uint32_t render_w = 0;
+    std::uint32_t render_h = 0;
+    std::uint32_t display_w = 0;
+    std::uint32_t display_h = 0;
+    std::uint32_t output_format = 0;
+    std::uint64_t pool_epoch = 0;
+    bool pool_valid = false;
+    bool pool_share_failed = false;
+};
+bool export_pool_snapshot(DlssgPoolSnapshot &out);
+
 } // namespace ngx

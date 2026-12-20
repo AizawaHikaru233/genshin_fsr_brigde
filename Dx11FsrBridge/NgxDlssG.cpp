@@ -1,0 +1,2427 @@
+#include "NgxDlssG.h"
+
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include <Windows.h>
+#include <winver.h>
+#include <d3d11.h>
+#include <d3d11_4.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
+#include <dxgi1_5.h>
+#include <wrl/client.h>
+
+// 2026-12-20（Stage B）：Streamline 头仅由本 TU（且仅 NGX+DLSSG=ON 构型）引入；
+// 不链接任何 Streamline .lib，全部 API 在运行期动态绑定。
+#include "sl.h"
+#include "sl_consts.h"
+#include "sl_core_types.h"
+#include "sl_dlss_g.h"
+#include "sl_pcl.h"
+#include "sl_reflex.h"
+#include "sl_result.h"
+
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+#include "BridgeLogger.h"
+// 2026-12-20（Stage B）：on_upscale_submit(const void *input, ...) 由桥主文件传入
+// &sdk_in（类型为 ffx12::FrameInput）。Ffx12Backend.h 是既有头，仅用于读取 POD 字段
+// （jitter / 尺寸 / motion scale / 相机参数 / reset）。
+#include "Ffx12Backend.h"
+
+namespace ngx_dlssg
+{
+namespace
+{
+
+using Microsoft::WRL::ComPtr;
+
+// ============================================================================
+// 常量与本地镜像类型
+// ============================================================================
+
+constexpr std::uint32_t kDefaultNgxAppId = 231313132u;
+constexpr std::uint32_t kDxgiFormatR16G16Float = 34u; // DXGI_FORMAT_R16G16_FLOAT
+constexpr std::uint32_t kDxgiFormatR32Float = 41u;    // DXGI_FORMAT_R32_FLOAT
+
+// 2026-12-20（Stage B，回调解耦）：与 ngx::DlssgPoolSnapshot 字段顺序/类型逐项一致。
+// 为什么不 include NgxBackend.h：本模块运行期 API 不依赖其他模块新增符号，而 PoolExportFn
+// 仅以 void* 传出快照；布局一致使 export_pool_snapshot 可直接把本对象当 DlssgPoolSnapshot
+// 赋值（ComPtr 的引用计数在本地析构时正确释放）。
+struct PoolSnapshotLocal
+{
+    ComPtr<ID3D11Texture2D> depth;
+    ComPtr<ID3D11Texture2D> motion;
+    std::uint32_t render_w = 0;
+    std::uint32_t render_h = 0;
+    std::uint32_t display_w = 0;
+    std::uint32_t display_h = 0;
+    std::uint32_t output_format = 0;
+    std::uint64_t pool_epoch = 0;
+    bool pool_valid = false;
+    bool pool_share_failed = false;
+};
+
+// 2026-12-20（复审 INFO-1）：用编译期断言钉住镜像布局，防止与 NgxBackend.h::DlssgPoolSnapshot
+// （字段顺序：depth, motion, render_w, render_h, display_w, display_h, output_format,
+// pool_epoch, pool_valid, pool_share_failed）发生 ABI 漂移。
+static_assert(std::is_standard_layout_v<PoolSnapshotLocal>,
+              "PoolSnapshotLocal must be standard layout");
+static_assert(sizeof(ComPtr<ID3D11Texture2D>) == sizeof(void *) &&
+                  alignof(ComPtr<ID3D11Texture2D>) == alignof(void *),
+              "ComPtr<ID3D11Texture2D> must be pointer-sized");
+static_assert(offsetof(PoolSnapshotLocal, depth) == 0, "depth offset mismatch");
+static_assert(offsetof(PoolSnapshotLocal, motion) == sizeof(void *),
+              "motion offset mismatch");
+static_assert(offsetof(PoolSnapshotLocal, render_w) == 2 * sizeof(void *),
+              "render_w offset mismatch");
+static_assert(offsetof(PoolSnapshotLocal, output_format) ==
+                  2 * sizeof(void *) + 4 * sizeof(std::uint32_t),
+              "output_format offset mismatch");
+static_assert(offsetof(PoolSnapshotLocal, pool_epoch) ==
+                  ((offsetof(PoolSnapshotLocal, output_format) + sizeof(std::uint32_t) +
+                    alignof(std::uint64_t) - 1) /
+                   alignof(std::uint64_t)) *
+                      alignof(std::uint64_t),
+              "pool_epoch offset mismatch");
+static_assert(offsetof(PoolSnapshotLocal, pool_valid) ==
+                  offsetof(PoolSnapshotLocal, pool_epoch) + sizeof(std::uint64_t),
+              "pool_valid offset mismatch");
+static_assert(offsetof(PoolSnapshotLocal, pool_share_failed) ==
+                  offsetof(PoolSnapshotLocal, pool_valid) + 1,
+              "pool_share_failed offset mismatch");
+static_assert(sizeof(PoolSnapshotLocal) ==
+                  ((offsetof(PoolSnapshotLocal, pool_share_failed) + 2 + alignof(PoolSnapshotLocal) - 1) /
+                   alignof(PoolSnapshotLocal)) *
+                      alignof(PoolSnapshotLocal),
+              "PoolSnapshotLocal size mismatch");
+
+struct SwapchainDescSnapshot
+{
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t format = 0;
+    std::uint32_t buffers = 0;
+};
+
+// 2026-12-20（复审 MAJOR-1）：init_streamline_swapchain 刚从真实交换链（slUpgradeInterface +
+// proxy_factory->CreateSwapChainForHwnd 创建的 IDXGISwapChain4）读出的描述。D3D12SwapChainProxy
+// 的 GetDesc1 为游戏伪装返回 m_game_desc1（pre-sanitize 格式/BufferCount），不能用于 DLSS-G
+// 选项；此暂存由 on_swapchain_created 消费（受 g_control_mutex 保护）。
+struct PendingRealSwapchainDesc
+{
+    bool valid = false;
+    SwapchainDescSnapshot desc;
+};
+
+// 最近一次成功提交的 DLSS-G 帧尺寸/格式（仅用于 on_present_post 的 slDLSSGGetState 查询）。
+struct FrameDimsCache
+{
+    std::uint32_t render_w = 0;
+    std::uint32_t render_h = 0;
+    std::uint32_t display_w = 0;
+    std::uint32_t display_h = 0;
+    std::uint32_t hudless_fmt = 0;
+};
+
+struct SharedD12CacheEntry
+{
+    ComPtr<ID3D12Resource> resource;
+    void *d11_texture = nullptr;
+    std::uint64_t epoch = 0;
+    std::uint32_t w = 0;
+    std::uint32_t h = 0;
+    std::uint32_t fmt = 0;
+};
+
+struct RetiredResource
+{
+    ComPtr<ID3D12Resource> resource;
+    std::uint64_t retire_fence_val = 0;
+};
+
+// ============================================================================
+// 函数指针表（运行期动态绑定）
+// ============================================================================
+
+struct SlCoreFns
+{
+    using PfnInit = sl::Result (*)(const sl::Preferences &, std::uint64_t);
+    using PfnShutdown = sl::Result (*)();
+    using PfnIsFeatureSupported = sl::Result (*)(sl::Feature, const sl::AdapterInfo &);
+    using PfnGetFeatureFunction = sl::Result (*)(sl::Feature, const char *, void *&);
+    using PfnSetD3DDevice = sl::Result (*)(void *);
+    using PfnUpgradeInterface = sl::Result (*)(void **);
+    using PfnGetNativeInterface = sl::Result (*)(void *, void **);
+    using PfnGetNewFrameToken = sl::Result (*)(sl::FrameToken *&, const std::uint32_t *);
+    using PfnSetTagForFrame = sl::Result (*)(const sl::FrameToken &, const sl::ViewportHandle &,
+                                             const sl::ResourceTag *, std::uint32_t,
+                                             sl::CommandBuffer *);
+    using PfnSetConstants = sl::Result (*)(const sl::Constants &, const sl::FrameToken &,
+                                           const sl::ViewportHandle &);
+    using PfnFreeResources = sl::Result (*)(sl::Feature, const sl::ViewportHandle &);
+
+    HMODULE module = nullptr;
+    PfnInit init = nullptr;
+    PfnShutdown shutdown = nullptr;
+    PfnIsFeatureSupported is_feature_supported = nullptr;
+    PfnGetFeatureFunction get_feature_function = nullptr;
+    PfnSetD3DDevice set_d3d_device = nullptr;
+    PfnUpgradeInterface upgrade_interface = nullptr;
+    PfnGetNativeInterface get_native_interface = nullptr;
+    PfnGetNewFrameToken get_new_frame_token = nullptr;
+    PfnSetTagForFrame set_tag_for_frame = nullptr;
+    PfnSetConstants set_constants = nullptr;
+    PfnFreeResources free_resources = nullptr;
+};
+
+struct SlFeatureFns
+{
+    using PfnDLSSGSetOptions = sl::Result (*)(const sl::ViewportHandle &,
+                                              const sl::DLSSGOptions &);
+    using PfnDLSSGGetState = sl::Result (*)(const sl::ViewportHandle &, sl::DLSSGState &,
+                                            const sl::DLSSGOptions *);
+    using PfnReflexSetOptions = sl::Result (*)(const sl::ReflexOptions &);
+    using PfnReflexSleep = sl::Result (*)(const sl::FrameToken &);
+    using PfnPCLSetMarker = sl::Result (*)(sl::PCLMarker, const sl::FrameToken &);
+
+    PfnDLSSGSetOptions dlssg_set_options = nullptr;
+    PfnDLSSGGetState dlssg_get_state = nullptr;
+    PfnReflexSetOptions reflex_set_options = nullptr;
+    PfnReflexSleep reflex_sleep = nullptr;
+    PfnPCLSetMarker pcl_set_marker = nullptr;
+};
+
+// ============================================================================
+// 全局状态
+// ============================================================================
+
+std::atomic<bool> g_active { false };
+std::atomic<bool> g_disabled { false };
+std::atomic<bool> g_exiting { false };
+std::atomic<bool> g_pool_share_failed { false };
+
+// 2026-12-20（Stage B，双锁无嵌套纪律）：
+//   - g_pre_overlay_mutex 是叶子锁：只保护纯内存 HUDLess 缓存，持有期间不调 PoolExportFn、
+//     不取 g_control_mutex、不调 D3D/Streamline API；
+//   - g_control_mutex 保护状态机 / g_cur_token / 句柄缓存 / g_retired；不持锁调 slReflexSleep，
+//     不持锁释放 to_destroy。
+std::mutex g_pre_overlay_mutex;
+std::mutex g_control_mutex;
+
+std::atomic<PoolExportFn> g_pool_exporter { nullptr };
+std::atomic<void *> g_pool_exporter_user { nullptr };
+std::atomic<GetCompletedFenceFn> g_completed_fence_getter { nullptr };
+std::atomic<void *> g_completed_fence_user { nullptr };
+std::atomic<void (*)()> g_on_activated_callback { nullptr };
+std::atomic<PrecheckInput (*)()> g_conflict_probe { nullptr };
+std::atomic<void (*)(int, const char *)> g_log_callback { nullptr };
+
+std::atomic<bool> g_precheck_done { false };
+std::atomic<bool> g_precheck_allow { false };
+
+// HUDLess 缓存（仅由 g_pre_overlay_mutex 保护）
+ComPtr<ID3D11Texture2D> g_hudless_d11;
+std::uint64_t g_hudless_epoch = 0;
+std::uint64_t g_hudless_generation = 0;
+bool g_hudless_valid = false;
+std::uint32_t g_hudless_w = 0;
+std::uint32_t g_hudless_h = 0;
+std::uint32_t g_hudless_fmt = 0;
+
+// 控制状态（仅由 g_control_mutex 保护）
+FrameStateMachine g_frame_sm;
+sl::FrameToken *g_cur_token = nullptr;
+ComPtr<ID3D11Device> g_d3d11_device;
+ComPtr<ID3D12Device> g_native_d12;
+void *g_proxy_swapchain = nullptr;
+SwapchainDescSnapshot g_swapchain_desc;
+PendingRealSwapchainDesc g_pending_real_sc_desc;
+FrameDimsCache g_last_dims;
+std::uint64_t g_last_v_post = 0;
+SharedD12CacheEntry g_d12_depth;
+SharedD12CacheEntry g_d12_motion;
+SharedD12CacheEntry g_d12_hudless;
+std::vector<RetiredResource> g_retired;
+
+// Streamline 加载/初始化状态（仅 init 路径，受 std::call_once 同步）
+std::once_flag g_sl_init_once;
+SlCoreFns g_core;
+SlFeatureFns g_feature_fns;
+std::atomic<bool> g_sl_loaded { false };
+std::atomic<bool> g_sl_features_ready { false };
+std::atomic<void *> g_sl_d3d_device { nullptr };
+std::wstring g_streamline_dir;
+
+// ============================================================================
+// 日志（热路径零字符串拼接：调用点先做条件门控；低频事件才构造消息）
+// ============================================================================
+
+// level: 1=error, 2=warn, 3=info, 4=debug（与 blog::Level 语义对齐）。
+void log_msg(int level, const std::string &msg) noexcept
+{
+    const auto cb = g_log_callback.load(std::memory_order_acquire);
+    if (cb != nullptr)
+    {
+        cb(level, msg.c_str());
+        return;
+    }
+    if (level <= 1)
+        LOG_ERROR(blog::cat::fg, msg);
+    else if (level == 2)
+        LOG_WARN(blog::cat::fg, msg);
+    else
+        LOG_INFO(blog::cat::fg, msg);
+}
+
+#define NGX_DLSSG_LOG_ONCE(lvl, tag, expr) \
+    do \
+    { \
+        static std::atomic<bool> s_once_##tag { false }; \
+        if (!s_once_##tag.exchange(true, std::memory_order_relaxed)) \
+            log_msg((lvl), (expr)); \
+    } while (0)
+
+void sl_api_error_callback(const sl::APIError &e)
+{
+    static std::atomic<std::uint32_t> s_api_err_count { 0 };
+    const std::uint32_t n = s_api_err_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n > 4u && (n % 512u) != 0u)
+        return;
+    char buf[96] {};
+    std::snprintf(buf, sizeof(buf), "ngx_dlssg api_error hr=0x%08lX",
+                  static_cast<unsigned long>(e.hres));
+    log_msg(2, std::string(buf));
+}
+
+void sl_log_message_callback(sl::LogType type, const char *msg)
+{
+    if (msg == nullptr)
+        return;
+    if (type != sl::LogType::eWarn && type != sl::LogType::eError)
+        return;
+    static std::atomic<std::uint32_t> s_sl_log_count { 0 };
+    const std::uint32_t n = s_sl_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n > 16u && (n % 256u) != 0u)
+        return;
+    const std::string prefix = (type == sl::LogType::eError) ? "ngx_dlssg sl_err " : "ngx_dlssg sl_warn ";
+    log_msg(type == sl::LogType::eError ? 1 : 2, prefix + msg);
+}
+
+// ============================================================================
+// SEH 包装（2026-12-20 Stage B）
+// 为什么每个 Streamline DLL 调用都必须单独包一层 noinline + POD：
+//   Release 构建不加 /EHsc（见 Dx11FsrBridge/CMakeLists.txt），且 MSVC 不允许把 __try 与
+//   需要 C++ 析构展开的局部对象放在同一函数（C2712）。因此包装体内不得出现 ComPtr /
+//   std::string / LOG_*，只接收/返回 POD 状态码，日志与锁状态全由调用方在包装外处理
+//   （口径与 NgxReflex.cpp 的 SEH 包装一致）。
+// ============================================================================
+
+__declspec(noinline) static sl::Result se_sl_init(
+    SlCoreFns::PfnInit fn, const sl::Preferences *prefs, std::uint64_t version) noexcept
+{
+    if (fn == nullptr || prefs == nullptr)
+        return sl::Result::eErrorMissingInputParameter;
+    __try
+    {
+        return fn(*prefs, version);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return sl::Result::eErrorExceptionHandler;
+    }
+}
+
+__declspec(noinline) static sl::Result se_sl_shutdown(
+    SlCoreFns::PfnShutdown fn) noexcept
+{
+    if (fn == nullptr)
+        return sl::Result::eErrorMissingInputParameter;
+    __try
+    {
+        return fn();
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return sl::Result::eErrorExceptionHandler;
+    }
+}
+
+__declspec(noinline) static sl::Result se_sl_is_feature_supported(
+    SlCoreFns::PfnIsFeatureSupported fn, sl::Feature feature,
+    const sl::AdapterInfo *adapter) noexcept
+{
+    if (fn == nullptr || adapter == nullptr)
+        return sl::Result::eErrorMissingInputParameter;
+    __try
+    {
+        return fn(feature, *adapter);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return sl::Result::eErrorExceptionHandler;
+    }
+}
+
+__declspec(noinline) static sl::Result se_sl_get_feature_function(
+    SlCoreFns::PfnGetFeatureFunction fn, sl::Feature feature, const char *name,
+    void **out_fn) noexcept
+{
+    if (out_fn != nullptr)
+        *out_fn = nullptr;
+    if (fn == nullptr || name == nullptr || out_fn == nullptr)
+        return sl::Result::eErrorMissingInputParameter;
+    __try
+    {
+        return fn(feature, name, *out_fn);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        *out_fn = nullptr;
+        return sl::Result::eErrorExceptionHandler;
+    }
+}
+
+__declspec(noinline) static sl::Result se_sl_set_d3d_device(
+    SlCoreFns::PfnSetD3DDevice fn, void *device) noexcept
+{
+    if (fn == nullptr || device == nullptr)
+        return sl::Result::eErrorMissingInputParameter;
+    __try
+    {
+        return fn(device);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return sl::Result::eErrorExceptionHandler;
+    }
+}
+
+__declspec(noinline) static sl::Result se_sl_upgrade_interface(
+    SlCoreFns::PfnUpgradeInterface fn, void **iface) noexcept
+{
+    if (fn == nullptr || iface == nullptr)
+        return sl::Result::eErrorMissingInputParameter;
+    __try
+    {
+        return fn(iface);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return sl::Result::eErrorExceptionHandler;
+    }
+}
+
+__declspec(noinline) static sl::Result se_sl_get_native_interface(
+    SlCoreFns::PfnGetNativeInterface fn, void *proxy, void **native) noexcept
+{
+    if (native != nullptr)
+        *native = nullptr;
+    if (fn == nullptr || proxy == nullptr || native == nullptr)
+        return sl::Result::eErrorMissingInputParameter;
+    __try
+    {
+        return fn(proxy, native);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        *native = nullptr;
+        return sl::Result::eErrorExceptionHandler;
+    }
+}
+
+__declspec(noinline) static sl::Result se_sl_get_new_frame_token(
+    SlCoreFns::PfnGetNewFrameToken fn, sl::FrameToken **out_token,
+    const std::uint32_t *frame_index) noexcept
+{
+    if (out_token != nullptr)
+        *out_token = nullptr;
+    if (fn == nullptr || out_token == nullptr)
+        return sl::Result::eErrorMissingInputParameter;
+    __try
+    {
+        return fn(*out_token, frame_index);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        *out_token = nullptr;
+        return sl::Result::eErrorExceptionHandler;
+    }
+}
+
+__declspec(noinline) static sl::Result se_sl_set_constants(
+    SlCoreFns::PfnSetConstants fn, const sl::Constants *values, const sl::FrameToken *frame,
+    const sl::ViewportHandle *vp) noexcept
+{
+    if (fn == nullptr || values == nullptr || frame == nullptr || vp == nullptr)
+        return sl::Result::eErrorMissingInputParameter;
+    __try
+    {
+        return fn(*values, *frame, *vp);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return sl::Result::eErrorExceptionHandler;
+    }
+}
+
+__declspec(noinline) static sl::Result se_sl_set_tag_for_frame(
+    SlCoreFns::PfnSetTagForFrame fn, const sl::FrameToken *frame,
+    const sl::ViewportHandle *vp, const sl::ResourceTag *tags,
+    std::uint32_t num_tags) noexcept
+{
+    if (fn == nullptr || frame == nullptr || vp == nullptr ||
+        (tags == nullptr && num_tags != 0))
+        return sl::Result::eErrorMissingInputParameter;
+    __try
+    {
+        return fn(*frame, *vp, tags, num_tags, nullptr);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return sl::Result::eErrorExceptionHandler;
+    }
+}
+
+__declspec(noinline) static sl::Result se_sl_free_resources(
+    SlCoreFns::PfnFreeResources fn, sl::Feature feature,
+    const sl::ViewportHandle *vp) noexcept
+{
+    if (fn == nullptr || vp == nullptr)
+        return sl::Result::eErrorMissingInputParameter;
+    __try
+    {
+        return fn(feature, *vp);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return sl::Result::eErrorExceptionHandler;
+    }
+}
+
+__declspec(noinline) static sl::Result se_sl_dlssg_set_options(
+    SlFeatureFns::PfnDLSSGSetOptions fn, const sl::ViewportHandle *vp,
+    const sl::DLSSGOptions *opts) noexcept
+{
+    if (fn == nullptr || vp == nullptr || opts == nullptr)
+        return sl::Result::eErrorMissingInputParameter;
+    __try
+    {
+        return fn(*vp, *opts);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return sl::Result::eErrorExceptionHandler;
+    }
+}
+
+__declspec(noinline) static sl::Result se_sl_dlssg_get_state(
+    SlFeatureFns::PfnDLSSGGetState fn, const sl::ViewportHandle *vp,
+    sl::DLSSGState *state, const sl::DLSSGOptions *opts) noexcept
+{
+    if (fn == nullptr || vp == nullptr || state == nullptr)
+        return sl::Result::eErrorMissingInputParameter;
+    __try
+    {
+        return fn(*vp, *state, opts);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return sl::Result::eErrorExceptionHandler;
+    }
+}
+
+__declspec(noinline) static sl::Result se_sl_reflex_set_options(
+    SlFeatureFns::PfnReflexSetOptions fn, const sl::ReflexOptions *opts) noexcept
+{
+    if (fn == nullptr || opts == nullptr)
+        return sl::Result::eErrorMissingInputParameter;
+    __try
+    {
+        return fn(*opts);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return sl::Result::eErrorExceptionHandler;
+    }
+}
+
+__declspec(noinline) static sl::Result se_sl_reflex_sleep(
+    SlFeatureFns::PfnReflexSleep fn, const sl::FrameToken *frame) noexcept
+{
+    if (fn == nullptr || frame == nullptr)
+        return sl::Result::eErrorMissingInputParameter;
+    __try
+    {
+        return fn(*frame);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return sl::Result::eErrorExceptionHandler;
+    }
+}
+
+__declspec(noinline) static sl::Result se_sl_pcl_set_marker(
+    SlFeatureFns::PfnPCLSetMarker fn, sl::PCLMarker marker,
+    const sl::FrameToken *frame) noexcept
+{
+    if (fn == nullptr || frame == nullptr)
+        return sl::Result::eErrorMissingInputParameter;
+    __try
+    {
+        return fn(marker, *frame);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return sl::Result::eErrorExceptionHandler;
+    }
+}
+
+// 升级后的 D3D12 代理设备/工厂属于 Streamline 外部代码，COM 调用同样做 SEH 保护。
+__declspec(noinline) static HRESULT se_d12_create_command_queue(
+    ID3D12Device *dev, const D3D12_COMMAND_QUEUE_DESC *desc,
+    ID3D12CommandQueue **out_queue) noexcept
+{
+    if (out_queue != nullptr)
+        *out_queue = nullptr;
+    if (dev == nullptr || desc == nullptr || out_queue == nullptr)
+        return E_INVALIDARG;
+    __try
+    {
+        return dev->CreateCommandQueue(desc, __uuidof(ID3D12CommandQueue),
+                                       reinterpret_cast<void **>(out_queue));
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        *out_queue = nullptr;
+        return E_FAIL;
+    }
+}
+
+__declspec(noinline) static HRESULT se_factory_create_swapchain_for_hwnd(
+    IDXGIFactory2 *factory, IUnknown *queue, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1 *desc,
+    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fs_desc, IDXGIOutput *restrict_out,
+    IDXGISwapChain1 **out_sc) noexcept
+{
+    if (out_sc != nullptr)
+        *out_sc = nullptr;
+    if (factory == nullptr || queue == nullptr || desc == nullptr || out_sc == nullptr)
+        return E_INVALIDARG;
+    __try
+    {
+        return factory->CreateSwapChainForHwnd(queue, hwnd, desc, fs_desc, restrict_out,
+                                               out_sc);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        *out_sc = nullptr;
+        return E_FAIL;
+    }
+}
+
+// 2026-12-20（复审 MAJOR-1）：从真实交换链（Streamline 代理/原交换链）读取描述，SEH 保护。
+__declspec(noinline) static HRESULT se_swapchain4_get_desc1(
+    IDXGISwapChain4 *sc, DXGI_SWAP_CHAIN_DESC1 *out_desc) noexcept
+{
+    if (sc == nullptr || out_desc == nullptr)
+        return E_INVALIDARG;
+    __try
+    {
+        return sc->GetDesc1(out_desc);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return E_FAIL;
+    }
+}
+
+// ============================================================================
+// 运行期路径与 DLL 校验
+// ============================================================================
+
+bool get_module_dir(std::wstring &out_dir)
+{
+    HMODULE mod = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(&get_module_dir), &mod) == FALSE ||
+        mod == nullptr)
+        return false;
+    wchar_t path[MAX_PATH * 4] {};
+    const DWORD len = GetModuleFileNameW(mod, path, static_cast<DWORD>(sizeof(path) / sizeof(path[0])));
+    if (len == 0 || len >= static_cast<DWORD>(sizeof(path) / sizeof(path[0])))
+        return false;
+    const std::wstring full(path, len);
+    const std::size_t slash = full.find_last_of(L"\\/");
+    if (slash == std::wstring::npos)
+        return false;
+    out_dir = full.substr(0, slash);
+    return true;
+}
+
+// 定位 <BridgeDir>\..\NVIDIA\Streamline\（尾部带反斜杠，便于直接拼文件名）。
+bool resolve_streamline_dir(std::wstring &out_dir)
+{
+    std::wstring bridge_dir;
+    if (!get_module_dir(bridge_dir))
+        return false;
+    out_dir = bridge_dir;
+    out_dir += L"\\..\\NVIDIA\\Streamline\\";
+    return true;
+}
+
+bool file_exists(const std::wstring &path)
+{
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+bool check_runtime_files(std::wstring &out_dir)
+{
+    if (!resolve_streamline_dir(out_dir))
+        return false;
+    static const wchar_t *const kDlls[] = {
+        L"sl.interposer.dll",
+        L"sl.common.dll",
+        L"sl.dlss_g.dll",
+        L"sl.reflex.dll",
+        L"sl.pcl.dll",
+        L"nvngx_dlssg.dll",
+    };
+    for (const wchar_t *name : kDlls)
+    {
+        if (!file_exists(out_dir + name))
+            return false;
+    }
+    return true;
+}
+
+// 校验 sl.interposer.dll FileVersion 前缀 2.14.16.（Stage A E1：Streamline v2.14.16）。
+bool check_interposer_version(const std::wstring &dir)
+{
+    const std::wstring path = dir + L"sl.interposer.dll";
+    DWORD handle = 0;
+    const DWORD size = GetFileVersionInfoSizeW(path.c_str(), &handle);
+    if (size == 0)
+        return false;
+    std::vector<std::uint8_t> buffer(size);
+    if (GetFileVersionInfoW(path.c_str(), handle, size, buffer.data()) == FALSE)
+        return false;
+    VS_FIXEDFILEINFO *info = nullptr;
+    UINT info_len = 0;
+    if (VerQueryValueW(buffer.data(), L"\\", reinterpret_cast<void **>(&info), &info_len) == FALSE ||
+        info == nullptr || info_len < sizeof(VS_FIXEDFILEINFO) || info->dwSignature != 0xFEEF04BDu)
+        return false;
+    const unsigned major = info->dwFileVersionMS >> 16;
+    const unsigned minor = info->dwFileVersionMS & 0xFFFFu;
+    const unsigned build = info->dwFileVersionLS >> 16;
+    return major == 2u && minor == 14u && build == 16u;
+}
+
+// ============================================================================
+// Streamline 动态加载与 slInit（仅一次）
+// ============================================================================
+
+template <typename T>
+T get_proc(HMODULE mod, const char *name)
+{
+    return reinterpret_cast<T>(GetProcAddress(mod, name));
+}
+
+void init_streamline_once()
+{
+    std::wstring dir;
+    if (!check_runtime_files(dir))
+    {
+        log_msg(1, "ngx_dlssg init_failed step=runtime_files");
+        return;
+    }
+
+    const std::wstring interposer = dir + L"sl.interposer.dll";
+    HMODULE mod = LoadLibraryExW(interposer.c_str(), nullptr,
+                                 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+                                     LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (mod == nullptr)
+        mod = LoadLibraryW(interposer.c_str());
+    if (mod == nullptr)
+    {
+        log_msg(1, "ngx_dlssg init_failed step=load_interposer gle=" +
+                       std::to_string(GetLastError()));
+        return;
+    }
+
+    g_core.module = mod;
+    g_core.init = get_proc<SlCoreFns::PfnInit>(mod, "slInit");
+    g_core.shutdown = get_proc<SlCoreFns::PfnShutdown>(mod, "slShutdown");
+    g_core.is_feature_supported =
+        get_proc<SlCoreFns::PfnIsFeatureSupported>(mod, "slIsFeatureSupported");
+    g_core.get_feature_function =
+        get_proc<SlCoreFns::PfnGetFeatureFunction>(mod, "slGetFeatureFunction");
+    g_core.set_d3d_device = get_proc<SlCoreFns::PfnSetD3DDevice>(mod, "slSetD3DDevice");
+    g_core.upgrade_interface =
+        get_proc<SlCoreFns::PfnUpgradeInterface>(mod, "slUpgradeInterface");
+    g_core.get_native_interface =
+        get_proc<SlCoreFns::PfnGetNativeInterface>(mod, "slGetNativeInterface");
+    g_core.get_new_frame_token =
+        get_proc<SlCoreFns::PfnGetNewFrameToken>(mod, "slGetNewFrameToken");
+    g_core.set_tag_for_frame =
+        get_proc<SlCoreFns::PfnSetTagForFrame>(mod, "slSetTagForFrame");
+    g_core.set_constants = get_proc<SlCoreFns::PfnSetConstants>(mod, "slSetConstants");
+    g_core.free_resources =
+        get_proc<SlCoreFns::PfnFreeResources>(mod, "slFreeResources");
+
+    if (g_core.init == nullptr || g_core.shutdown == nullptr ||
+        g_core.is_feature_supported == nullptr || g_core.get_feature_function == nullptr ||
+        g_core.set_d3d_device == nullptr || g_core.upgrade_interface == nullptr ||
+        g_core.get_native_interface == nullptr || g_core.get_new_frame_token == nullptr ||
+        g_core.set_tag_for_frame == nullptr || g_core.set_constants == nullptr ||
+        g_core.free_resources == nullptr)
+    {
+        log_msg(1, "ngx_dlssg init_failed step=core_symbols");
+        FreeLibrary(mod);
+        g_core = SlCoreFns {};
+        return;
+    }
+
+    // 插件目录路径需在 slInit 期间有效；slInit 会保存副本，这里保留持久存储以防万一。
+    // 去掉尾部分隔符，避免插件加载器自行拼 "\\" 时出现双分隔符（与插件路径列表口径一致）。
+    g_streamline_dir = dir;
+    if (!g_streamline_dir.empty() &&
+        (g_streamline_dir.back() == L'\\' || g_streamline_dir.back() == L'/'))
+    {
+        g_streamline_dir.pop_back();
+    }
+    static const wchar_t *s_plugin_paths[1] = { nullptr };
+    s_plugin_paths[0] = g_streamline_dir.c_str();
+
+    // 2026-12-20（Stage B）：featuresToLoad 是 sl::Feature 数组指针 + numFeaturesToLoad，
+    // 不是按位 OR 掩码。
+    static constexpr sl::Feature kFeats[3] = {
+        sl::kFeatureDLSS_G,
+        sl::kFeatureReflex,
+        sl::kFeaturePCL,
+    };
+
+    sl::Preferences prefs {};
+    prefs.showConsole = false;
+    prefs.logLevel = sl::LogLevel::eDefault;
+    prefs.pathsToPlugins = s_plugin_paths;
+    prefs.numPathsToPlugins = 1;
+    prefs.pathToLogsAndData = nullptr; // 不写游戏 cwd / 不落盘
+    prefs.logMessageCallback = &sl_log_message_callback;
+    // 不设 eAllowOTA / eLoadDownloadedPlugins：只加载随包内置的 v2.14.16 运行时。
+    prefs.flags = sl::PreferenceFlags::eUseManualHooking |
+                  sl::PreferenceFlags::eDisableCLStateTracking |
+                  sl::PreferenceFlags::eUseFrameBasedResourceTagging;
+    prefs.featuresToLoad = kFeats;
+    prefs.numFeaturesToLoad = 3;
+    prefs.applicationId = kDefaultNgxAppId;
+    prefs.renderAPI = sl::RenderAPI::eD3D12;
+
+    const sl::Result res = se_sl_init(g_core.init, &prefs, sl::kSDKVersion);
+    if (res != sl::Result::eOk)
+    {
+        log_msg(1, "ngx_dlssg init_failed step=slInit res=" +
+                       std::to_string(static_cast<int>(res)));
+        FreeLibrary(mod);
+        g_core = SlCoreFns {};
+        g_streamline_dir.clear();
+        return;
+    }
+
+    g_sl_loaded.store(true, std::memory_order_release);
+    std::string msg = "ngx_dlssg sl_init ok app_id=" + std::to_string(kDefaultNgxAppId);
+    log_msg(3, msg);
+}
+
+bool ensure_streamline_loaded()
+{
+    std::call_once(g_sl_init_once, []() { init_streamline_once(); });
+    return g_sl_loaded.load(std::memory_order_acquire);
+}
+
+// 必须在 slSetD3DDevice 之后调用（slGetFeatureFunction 的接口契约，sl_core_api.h:300）。
+bool resolve_feature_functions()
+{
+    if (g_core.get_feature_function == nullptr)
+        return false;
+    auto lookup = [](sl::Feature feature, const char *name, void **out) -> bool
+    {
+        const sl::Result r =
+            se_sl_get_feature_function(g_core.get_feature_function, feature, name, out);
+        if (r != sl::Result::eOk || *out == nullptr)
+        {
+            log_msg(1, std::string("ngx_dlssg feature_fn_missing name=") + name +
+                           " res=" + std::to_string(static_cast<int>(r)));
+            return false;
+        }
+        return true;
+    };
+
+    void *fn = nullptr;
+    if (!lookup(sl::kFeatureDLSS_G, "slDLSSGSetOptions", &fn))
+        return false;
+    g_feature_fns.dlssg_set_options = reinterpret_cast<SlFeatureFns::PfnDLSSGSetOptions>(fn);
+    fn = nullptr;
+    if (!lookup(sl::kFeatureDLSS_G, "slDLSSGGetState", &fn))
+        return false;
+    g_feature_fns.dlssg_get_state = reinterpret_cast<SlFeatureFns::PfnDLSSGGetState>(fn);
+    fn = nullptr;
+    if (!lookup(sl::kFeatureReflex, "slReflexSetOptions", &fn))
+        return false;
+    g_feature_fns.reflex_set_options =
+        reinterpret_cast<SlFeatureFns::PfnReflexSetOptions>(fn);
+    fn = nullptr;
+    if (!lookup(sl::kFeatureReflex, "slReflexSleep", &fn))
+        return false;
+    g_feature_fns.reflex_sleep = reinterpret_cast<SlFeatureFns::PfnReflexSleep>(fn);
+    fn = nullptr;
+    if (!lookup(sl::kFeaturePCL, "slPCLSetMarker", &fn))
+        return false;
+    g_feature_fns.pcl_set_marker = reinterpret_cast<SlFeatureFns::PfnPCLSetMarker>(fn);
+    return true;
+}
+
+// ============================================================================
+// 预检 / 回调注册
+// ============================================================================
+
+void invalidate_hudless_cache()
+{
+    ComPtr<ID3D11Texture2D> old_hudless;
+    {
+        std::lock_guard<std::mutex> lock(g_pre_overlay_mutex);
+        g_hudless_valid = false;
+        ++g_hudless_generation;
+        old_hudless.Attach(g_hudless_d11.Detach());
+        g_hudless_epoch = 0;
+        g_hudless_w = 0;
+        g_hudless_h = 0;
+        g_hudless_fmt = 0;
+    }
+    // old_hudless 在锁外析构释放
+}
+
+// ============================================================================
+// D3D12 共享句柄缓存与围栏淘汰（调用方必须持有 g_control_mutex）
+// ============================================================================
+
+// 回调为空时直接返回（不伪造 UINT64_MAX）；仅当回调给出有效完成值且
+// completed >= retire_fence_val 才把资源移入 to_destroy，由调用方锁外释放。
+void sweep_retired_locked(std::vector<ComPtr<ID3D12Resource>> &to_destroy)
+{
+    const GetCompletedFenceFn fn = g_completed_fence_getter.load(std::memory_order_acquire);
+    void *user = g_completed_fence_user.load(std::memory_order_acquire);
+    if (fn == nullptr)
+        return;
+    std::uint64_t completed = 0;
+    if (!fn(user, completed))
+        return;
+    for (auto it = g_retired.begin(); it != g_retired.end();)
+    {
+        if (completed >= it->retire_fence_val)
+        {
+            to_destroy.push_back(std::move(it->resource));
+            it = g_retired.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+}
+
+bool open_shared_d3d12_locked(SharedD12CacheEntry &entry, ID3D11Texture2D *src_d11,
+                              std::uint64_t epoch, std::uint32_t w, std::uint32_t h,
+                              std::uint32_t fmt, ComPtr<ID3D12Resource> &out_resource)
+{
+    if (g_native_d12 == nullptr || src_d11 == nullptr)
+        return false;
+    if (entry.resource && entry.d11_texture == src_d11 && entry.epoch == epoch &&
+        entry.w == w && entry.h == h && entry.fmt == fmt)
+    {
+        out_resource = entry.resource;
+        return true;
+    }
+
+    D3D11_TEXTURE2D_DESC td {};
+    src_d11->GetDesc(&td);
+    // 0x802 = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE
+    const UINT need = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+    if ((td.MiscFlags & need) != need)
+        return false;
+
+    ComPtr<IDXGIResource1> dxgi_res;
+    if (FAILED(src_d11->QueryInterface(IID_PPV_ARGS(&dxgi_res))) || !dxgi_res)
+        return false;
+    HANDLE handle = nullptr;
+    if (FAILED(dxgi_res->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &handle)) ||
+        handle == nullptr)
+        return false;
+    ComPtr<ID3D12Resource> opened;
+    const HRESULT hr = g_native_d12->OpenSharedHandle(handle, IID_PPV_ARGS(&opened));
+    CloseHandle(handle);
+    if (FAILED(hr) || !opened)
+        return false;
+
+    // 旧资源绝不直接释放：带当前 v_post 进 g_retired，等 D3D12 围栏完成后统一释放。
+    if (entry.resource)
+    {
+        RetiredResource rr;
+        rr.resource.Attach(entry.resource.Detach());
+        rr.retire_fence_val = g_last_v_post;
+        g_retired.push_back(std::move(rr));
+    }
+    entry.resource = std::move(opened);
+    entry.d11_texture = src_d11;
+    entry.epoch = epoch;
+    entry.w = w;
+    entry.h = h;
+    entry.fmt = fmt;
+    out_resource = entry.resource;
+    return true;
+}
+
+// ============================================================================
+// sl::Constants / sl::DLSSGOptions 构造
+// ============================================================================
+
+void fill_sl_constants(const ConstantsData &cd, sl::Constants &sc) noexcept
+{
+    auto set_matrix = [](sl::float4x4 &mat, const float *m)
+    {
+        mat.row[0].x = m[0];
+        mat.row[0].y = m[1];
+        mat.row[0].z = m[2];
+        mat.row[0].w = m[3];
+        mat.row[1].x = m[4];
+        mat.row[1].y = m[5];
+        mat.row[1].z = m[6];
+        mat.row[1].w = m[7];
+        mat.row[2].x = m[8];
+        mat.row[2].y = m[9];
+        mat.row[2].z = m[10];
+        mat.row[2].w = m[11];
+        mat.row[3].x = m[12];
+        mat.row[3].y = m[13];
+        mat.row[3].z = m[14];
+        mat.row[3].w = m[15];
+    };
+    set_matrix(sc.cameraViewToClip, cd.m);
+    set_matrix(sc.clipToCameraView, cd.m);
+    set_matrix(sc.clipToLensClip, cd.m);
+    set_matrix(sc.clipToPrevClip, cd.m);
+    set_matrix(sc.prevClipToClip, cd.m);
+    sc.jitterOffset = sl::float2(cd.jitter[0], cd.jitter[1]);
+    sc.mvecScale = sl::float2(cd.mvec_scale[0], cd.mvec_scale[1]);
+    sc.cameraPinholeOffset = sl::float2(0.0f, 0.0f);
+    sc.cameraPos = sl::float3(0.0f, 0.0f, 0.0f);
+    sc.cameraUp = sl::float3(0.0f, 1.0f, 0.0f);
+    sc.cameraRight = sl::float3(1.0f, 0.0f, 0.0f);
+    sc.cameraFwd = sl::float3(0.0f, 0.0f, 1.0f);
+    sc.cameraNear = cd.near_z;
+    sc.cameraFar = cd.far_z;
+    sc.cameraFOV = cd.fov_v;
+    sc.cameraAspectRatio = cd.aspect;
+    sc.motionVectorsInvalidValue = 0.0f;
+    sc.depthInverted = cd.depth_inverted ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+    sc.cameraMotionIncluded =
+        cd.camera_motion_included ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+    sc.motionVectors3D = sl::Boolean::eFalse;
+    sc.reset = cd.reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+    sc.orthographicProjection = sl::Boolean::eFalse;
+    sc.motionVectorsDilated = sl::Boolean::eFalse;
+    sc.motionVectorsJittered =
+        cd.motion_vectors_jittered ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+    sc.minRelativeLinearDepthObjectSeparation = 40.0f;
+}
+
+sl::DLSSGOptions build_dlssg_options(sl::DLSSGMode mode, const SwapchainDescSnapshot &sc,
+                                     std::uint32_t render_w, std::uint32_t render_h,
+                                     std::uint32_t display_w, std::uint32_t display_h,
+                                     std::uint32_t hudless_fmt) noexcept
+{
+    sl::DLSSGOptions opts {};
+    opts.mode = mode;
+    // 2026-12-20：v2.14.16 拒绝 numFramesToGenerate=0（eErrorInvalidParameter 25），
+    // 所有调用（含 eOff）恒为 1（dlss_gEntry.cpp:1272）。
+    opts.numFramesToGenerate = 1;
+    opts.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
+    opts.numBackBuffers = sc.buffers;
+    opts.mvecDepthWidth = render_w;
+    opts.mvecDepthHeight = render_h;
+    opts.colorWidth = sc.width != 0 ? sc.width : display_w;
+    opts.colorHeight = sc.height != 0 ? sc.height : display_h;
+    opts.colorBufferFormat = sc.format; // 实际 swapchain desc（post-sanitize，例如 28）
+    opts.mvecBufferFormat = kDxgiFormatR16G16Float;
+    opts.depthBufferFormat = kDxgiFormatR32Float;
+    // 2026-12-20（Stage B）：不支持/关闭时显式置 0（DXGI_FORMAT_UNKNOWN），不残留上帧格式。
+    opts.hudLessBufferFormat = hudless_fmt;
+    opts.onErrorCallback = &sl_api_error_callback;
+    return opts;
+}
+
+SwapchainDescSnapshot copy_swapchain_desc()
+{
+    std::lock_guard<std::mutex> lock(g_control_mutex);
+    return g_swapchain_desc;
+}
+
+void best_effort_options_off() noexcept
+{
+    if (g_exiting.load(std::memory_order_acquire) ||
+        !g_sl_features_ready.load(std::memory_order_acquire) ||
+        g_feature_fns.dlssg_set_options == nullptr)
+        return;
+    const SwapchainDescSnapshot sc = copy_swapchain_desc();
+    sl::DLSSGOptions dopt = build_dlssg_options(sl::DLSSGMode::eOff, sc, 0, 0, 0, 0, 0);
+    const sl::ViewportHandle vp(0);
+    (void)se_sl_dlssg_set_options(g_feature_fns.dlssg_set_options, &vp, &dopt);
+}
+
+void latch_disabled(const char *reason, int res) noexcept
+{
+    bool newly = false;
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        if (!g_exiting.load(std::memory_order_relaxed))
+        {
+            g_frame_sm.on_fatal_error();
+            g_cur_token = nullptr;
+            newly = !g_disabled.exchange(true, std::memory_order_acq_rel);
+        }
+    }
+    if (newly)
+    {
+        const std::string msg = std::string("ngx_dlssg disabled reason=") +
+                                (reason != nullptr ? reason : "unknown") +
+                                " res=" + std::to_string(res);
+        log_msg(1, msg);
+    }
+    best_effort_options_off();
+}
+
+} // namespace
+
+// ============================================================================
+// 运行期公开接口
+// ============================================================================
+
+void set_pool_exporter(PoolExportFn fn, void *user) noexcept
+{
+    g_pool_exporter_user.store(user, std::memory_order_release);
+    g_pool_exporter.store(fn, std::memory_order_release);
+}
+
+void set_completed_fence_getter(GetCompletedFenceFn fn, void *user) noexcept
+{
+    g_completed_fence_user.store(user, std::memory_order_release);
+    g_completed_fence_getter.store(fn, std::memory_order_release);
+}
+
+void set_on_activated_callback(void (*fn)()) noexcept
+{
+    g_on_activated_callback.store(fn, std::memory_order_release);
+}
+
+void set_conflict_probe(PrecheckInput (*fn)()) noexcept
+{
+    g_conflict_probe.store(fn, std::memory_order_release);
+}
+
+void set_log_callback(void (*fn)(int level, const char *msg)) noexcept
+{
+    g_log_callback.store(fn, std::memory_order_release);
+}
+
+bool evaluate_precheck() noexcept
+{
+    if (g_precheck_done.load(std::memory_order_acquire))
+        return g_precheck_allow.load(std::memory_order_acquire);
+
+    // 锁外完成探针与本地 DLL 校验（均含文件 I/O，不持控制锁）。
+    PrecheckInput in {};
+    PrecheckInput (*probe)() = g_conflict_probe.load(std::memory_order_acquire);
+    if (probe != nullptr)
+        in = probe();
+
+    std::wstring dir;
+    const bool files_present = check_runtime_files(dir);
+    const bool version_match = files_present ? check_interposer_version(dir) : false;
+    in.runtime_files_present = files_present;
+    in.runtime_version_match = version_match;
+
+    const PrecheckDecision decision = decide_precheck(in);
+    bool newly_evaluated = false;
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        if (!g_precheck_done.load(std::memory_order_relaxed))
+        {
+            g_precheck_allow.store(decision.allow, std::memory_order_release);
+            g_precheck_done.store(true, std::memory_order_release);
+            newly_evaluated = true;
+        }
+    }
+    if (newly_evaluated && !decision.allow &&
+        !g_exiting.load(std::memory_order_acquire))
+    {
+        log_msg(3, std::string("ngx_dlssg yield reason=") +
+                       precheck_reason_token(decision.reason));
+    }
+    return g_precheck_allow.load(std::memory_order_acquire);
+}
+
+bool precheck_allow() noexcept
+{
+    if (!g_precheck_done.load(std::memory_order_acquire))
+        return evaluate_precheck();
+    return g_precheck_allow.load(std::memory_order_acquire);
+}
+
+bool init_streamline_swapchain(void *native_factory, void *native_d12, const void *d12_desc,
+                               void *hwnd, const void *fs_desc, void *restrict_out,
+                               void **out_proxy_d12, void **out_proxy_queue,
+                               void **out_proxy_factory, void **out_real_sc,
+                               std::int32_t *out_hr) noexcept
+{
+    if (out_hr != nullptr)
+        *out_hr = static_cast<std::int32_t>(E_FAIL);
+    if (out_proxy_d12 != nullptr)
+        *out_proxy_d12 = nullptr;
+    if (out_proxy_queue != nullptr)
+        *out_proxy_queue = nullptr;
+    if (out_proxy_factory != nullptr)
+        *out_proxy_factory = nullptr;
+    if (out_real_sc != nullptr)
+        *out_real_sc = nullptr;
+
+    if (native_factory == nullptr || native_d12 == nullptr || d12_desc == nullptr ||
+        hwnd == nullptr || out_proxy_d12 == nullptr || out_proxy_queue == nullptr ||
+        out_proxy_factory == nullptr || out_real_sc == nullptr || out_hr == nullptr)
+    {
+        if (out_hr != nullptr)
+            *out_hr = static_cast<std::int32_t>(E_INVALIDARG);
+        return false;
+    }
+    if (g_exiting.load(std::memory_order_acquire))
+        return false;
+
+    // 清除上一次未消费的暂存描述，确保失败时不留下陈旧真实描述。
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        g_pending_real_sc_desc = PendingRealSwapchainDesc {};
+    }
+
+    if (!ensure_streamline_loaded())
+    {
+        NGX_DLSSG_LOG_ONCE(1, dlssg_init_load_failed,
+                           std::string("ngx_dlssg init_failed step=ensure_streamline_loaded"));
+        *out_hr = static_cast<std::int32_t>(E_FAIL);
+        return false;
+    }
+
+    // slSetD3DDevice（同设备幂等；换设备重设）与 feature 函数绑定（需在 setD3DDevice 之后）。
+    // swapchain 创建位于渲染线程且早于任何帧回调；此处不持任何锁调用 Streamline。
+    if (g_sl_d3d_device.load(std::memory_order_acquire) != native_d12 ||
+        !g_sl_features_ready.load(std::memory_order_acquire))
+    {
+        sl::Result r = se_sl_set_d3d_device(g_core.set_d3d_device, native_d12);
+        if (r != sl::Result::eOk)
+        {
+            log_msg(1, "ngx_dlssg init_failed step=slSetD3DDevice res=" +
+                           std::to_string(static_cast<int>(r)));
+            *out_hr = static_cast<std::int32_t>(E_FAIL);
+            return false;
+        }
+        g_sl_d3d_device.store(native_d12, std::memory_order_release);
+        g_sl_features_ready.store(false, std::memory_order_release);
+
+        if (!resolve_feature_functions())
+        {
+            *out_hr = static_cast<std::int32_t>(E_FAIL);
+            return false;
+        }
+
+        // 2026-12-20（Stage B）：Reflex 选项固定 eLowLatency（DLSS-G Phase 1 无 boost 模式）、
+        // frameLimitUs=0、useMarkersToOptimize=false。失败仅告警不阻断（状态查询会如实上报）。
+        sl::ReflexOptions ropt {};
+        const bool boost = false;
+        ropt.mode = boost ? sl::ReflexMode::eLowLatencyWithBoost : sl::ReflexMode::eLowLatency;
+        ropt.frameLimitUs = 0;
+        ropt.useMarkersToOptimize = false;
+        const sl::Result rr = se_sl_reflex_set_options(g_feature_fns.reflex_set_options, &ropt);
+        if (rr != sl::Result::eOk)
+        {
+            NGX_DLSSG_LOG_ONCE(2, dlssg_reflex_opts_failed,
+                               std::string("ngx_dlssg reflex_opts_failed res=") +
+                                   std::to_string(static_cast<int>(rr)));
+        }
+        g_sl_features_ready.store(true, std::memory_order_release);
+    }
+
+    // 1) 升级 D3D12 设备 → 代理设备；同指针时 slUpgradeInterface 不新增引用，需 AddRef 取得所有权。
+    void *upg_d12 = native_d12;
+    sl::Result r = se_sl_upgrade_interface(g_core.upgrade_interface, &upg_d12);
+    if (r != sl::Result::eOk || upg_d12 == nullptr)
+    {
+        log_msg(1, "ngx_dlssg init_failed step=upgrade_d12 res=" +
+                       std::to_string(static_cast<int>(r)));
+        *out_hr = static_cast<std::int32_t>(E_FAIL);
+        return false;
+    }
+    ID3D12Device *raw_proxy_d12 = reinterpret_cast<ID3D12Device *>(upg_d12);
+    if (upg_d12 == native_d12)
+        raw_proxy_d12->AddRef();
+    ComPtr<ID3D12Device> local_proxy_d12;
+    local_proxy_d12.Attach(raw_proxy_d12);
+
+    // 2) 必须由 proxy 设备建队列（触发 Streamline eID3D12Device_CreateCommandQueue Hook），
+    //    不得复用原生队列（手动升级要求由 proxy 设备创建呈现队列）。
+    D3D12_COMMAND_QUEUE_DESC qd {};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+    qd.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
+    qd.NodeMask = 0;
+    ID3D12CommandQueue *raw_queue = nullptr;
+    const HRESULT q_hr = se_d12_create_command_queue(local_proxy_d12.Get(), &qd, &raw_queue);
+    if (FAILED(q_hr) || raw_queue == nullptr)
+    {
+        log_msg(1, "ngx_dlssg init_failed step=create_queue hr=" +
+                       std::to_string(static_cast<std::int32_t>(q_hr)));
+        *out_hr = static_cast<std::int32_t>(FAILED(q_hr) ? q_hr : E_FAIL);
+        return false;
+    }
+    ComPtr<ID3D12CommandQueue> local_queue;
+    local_queue.Attach(raw_queue);
+
+    // 3) 升级 DXGI 工厂。
+    void *upg_factory = native_factory;
+    r = se_sl_upgrade_interface(g_core.upgrade_interface, &upg_factory);
+    if (r != sl::Result::eOk || upg_factory == nullptr)
+    {
+        log_msg(1, "ngx_dlssg init_failed step=upgrade_factory res=" +
+                       std::to_string(static_cast<int>(r)));
+        *out_hr = static_cast<std::int32_t>(E_FAIL);
+        return false;
+    }
+    IDXGIFactory2 *raw_proxy_factory = reinterpret_cast<IDXGIFactory2 *>(upg_factory);
+    if (upg_factory == native_factory)
+        raw_proxy_factory->AddRef();
+    ComPtr<IDXGIFactory2> local_proxy_factory;
+    local_proxy_factory.Attach(raw_proxy_factory);
+
+    // 4) 用代理工厂 + 代理队列建真实交换链（禁止 fresh_factory 兜底）。
+    IDXGISwapChain1 *raw_sc = nullptr;
+    const HRESULT sc_hr = se_factory_create_swapchain_for_hwnd(
+        local_proxy_factory.Get(), local_queue.Get(), static_cast<HWND>(hwnd),
+        static_cast<const DXGI_SWAP_CHAIN_DESC1 *>(d12_desc),
+        static_cast<const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *>(fs_desc),
+        static_cast<IDXGIOutput *>(restrict_out), &raw_sc);
+    if (FAILED(sc_hr) || raw_sc == nullptr)
+    {
+        log_msg(1, "ngx_dlssg init_failed step=create_swapchain hr=" +
+                       std::to_string(static_cast<std::int32_t>(sc_hr)));
+        *out_hr = static_cast<std::int32_t>(FAILED(sc_hr) ? sc_hr : E_FAIL);
+        return false;
+    }
+    ComPtr<IDXGISwapChain1> local_sc1;
+    local_sc1.Attach(raw_sc);
+
+    // 确认 Streamline 实际交换链支持 IDXGISwapChain4（GetCurrentBackBufferIndex / Present1）。
+    ComPtr<IDXGISwapChain4> local_sc4;
+    if (FAILED(local_sc1.As(&local_sc4)) || !local_sc4)
+    {
+        log_msg(1, "ngx_dlssg init_failed step=qi_swapchain4");
+        *out_hr = static_cast<std::int32_t>(E_FAIL);
+        return false;
+    }
+
+    // 2026-12-20（复审 MAJOR-1）：在此处从真实交换链（local_sc4，即调用方保存的 m_real_sc
+    // 同一对象）读取 post-sanitize 描述并暂存给 on_swapchain_created；不能用
+    // proxy_swapchain->GetDesc1，后者返回游戏伪装 m_game_desc1（pre-sanitize _SRGB 格式与 1/2 buffer）。
+    const DXGI_SWAP_CHAIN_DESC1 *fallback_desc =
+        static_cast<const DXGI_SWAP_CHAIN_DESC1 *>(d12_desc);
+    DXGI_SWAP_CHAIN_DESC1 real_desc {};
+    const HRESULT desc_hr = se_swapchain4_get_desc1(local_sc4.Get(), &real_desc);
+    const DXGI_SWAP_CHAIN_DESC1 &src_desc = SUCCEEDED(desc_hr) ? real_desc : *fallback_desc;
+    SwapchainDescSnapshot pending_snap {};
+    pending_snap.width = src_desc.Width != 0u ? src_desc.Width : fallback_desc->Width;
+    pending_snap.height = src_desc.Height != 0u ? src_desc.Height : fallback_desc->Height;
+    pending_snap.format = static_cast<std::uint32_t>(
+        src_desc.Format != DXGI_FORMAT_UNKNOWN ? src_desc.Format : fallback_desc->Format);
+    pending_snap.buffers =
+        src_desc.BufferCount != 0u ? src_desc.BufferCount : fallback_desc->BufferCount;
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        if (!g_exiting.load(std::memory_order_relaxed) &&
+            (pending_snap.width != 0u || pending_snap.height != 0u ||
+             pending_snap.format != 0u || pending_snap.buffers != 0u))
+        {
+            g_pending_real_sc_desc.desc = pending_snap;
+            g_pending_real_sc_desc.valid = true;
+        }
+    }
+
+    // 全部成功后才转移所有权；此前任一步失败由局部 ComPtr 完整回滚。
+    *out_proxy_d12 = local_proxy_d12.Detach();
+    *out_proxy_queue = local_queue.Detach();
+    *out_proxy_factory = local_proxy_factory.Detach();
+    *out_real_sc = local_sc1.Detach();
+    *out_hr = static_cast<std::int32_t>(S_OK);
+    return true;
+}
+
+void on_swapchain_created(void *d3d11_device, void *d3d12_native_dev,
+                          void *proxy_swapchain) noexcept
+{
+    if (g_exiting.load(std::memory_order_acquire))
+        return;
+
+    std::uint32_t log_w = 0;
+    std::uint32_t log_h = 0;
+    std::uint32_t log_fmt = 0;
+    std::uint32_t log_bufs = 0;
+    {
+        ComPtr<ID3D11Device> old_d11;
+        ComPtr<ID3D12Device> old_d12;
+        {
+            std::lock_guard<std::mutex> lock(g_control_mutex);
+            if (g_exiting.load(std::memory_order_relaxed))
+                return;
+
+            // 若此前仍有缓存资源，先带旧 v_post 进 retired（不直接释放）。
+            auto retire_entry = [](SharedD12CacheEntry &entry)
+            {
+                if (entry.resource)
+                {
+                    RetiredResource rr;
+                    rr.resource.Attach(entry.resource.Detach());
+                    rr.retire_fence_val = g_last_v_post;
+                    g_retired.push_back(std::move(rr));
+                }
+                entry = SharedD12CacheEntry {};
+            };
+            retire_entry(g_d12_depth);
+            retire_entry(g_d12_motion);
+            retire_entry(g_d12_hudless);
+
+            old_d11.Attach(g_d3d11_device.Detach());
+            old_d12.Attach(g_native_d12.Detach());
+            g_d3d11_device = static_cast<ID3D11Device *>(d3d11_device);
+            g_native_d12 = static_cast<ID3D12Device *>(d3d12_native_dev);
+            g_proxy_swapchain = proxy_swapchain;
+            g_swapchain_desc = SwapchainDescSnapshot {};
+            // 2026-12-20（复审 MAJOR-1）：优先消费 init_streamline_swapchain 从真实交换链
+            // 读出的 post-sanitize 描述；仅当未暂存/无效时才回退 proxy_swapchain->GetDesc1。
+            if (g_pending_real_sc_desc.valid)
+            {
+                g_swapchain_desc = g_pending_real_sc_desc.desc;
+                g_pending_real_sc_desc = PendingRealSwapchainDesc {};
+            }
+            else if (proxy_swapchain != nullptr)
+            {
+                DXGI_SWAP_CHAIN_DESC1 desc {};
+                if (SUCCEEDED(static_cast<IDXGISwapChain1 *>(proxy_swapchain)->GetDesc1(&desc)))
+                {
+                    g_swapchain_desc.width = desc.Width;
+                    g_swapchain_desc.height = desc.Height;
+                    g_swapchain_desc.format = static_cast<std::uint32_t>(desc.Format);
+                    g_swapchain_desc.buffers = desc.BufferCount;
+                }
+            }
+
+            // 新建/重建交换链：重置帧状态，但保留已锁存的 disabled 位。
+            const bool keep_disabled = g_disabled.load(std::memory_order_relaxed);
+            g_frame_sm = FrameStateMachine {};
+            g_frame_sm.disabled = keep_disabled;
+            g_pool_share_failed.store(false, std::memory_order_release);
+            g_last_v_post = 0;
+            g_cur_token = nullptr;
+            g_last_dims = FrameDimsCache {};
+            log_w = g_swapchain_desc.width;
+            log_h = g_swapchain_desc.height;
+            log_fmt = g_swapchain_desc.format;
+            log_bufs = g_swapchain_desc.buffers;
+        }
+        // 旧设备引用在锁外析构（不持锁做 COM Release）。
+    }
+
+    g_active.store(true, std::memory_order_release);
+    // 在 g_control_mutex 之外清理 HUDLess 缓存（叶子锁，无嵌套）。
+    invalidate_hudless_cache();
+
+    log_msg(3, "ngx_dlssg activated size=" + std::to_string(log_w) + "x" +
+                   std::to_string(log_h) + " fmt=" + std::to_string(log_fmt) +
+                   " buffers=" + std::to_string(log_bufs));
+
+    // 触发一次激活回调（由调用方注册，例如让 ngx_reflex 让位；回调本身幂等）。
+    void (*activated)() = g_on_activated_callback.load(std::memory_order_acquire);
+    if (activated != nullptr)
+        activated();
+}
+
+void on_upscale_submit(const void *input, void *context) noexcept
+{
+    (void)context;
+    if (!g_active.load(std::memory_order_acquire) ||
+        g_disabled.load(std::memory_order_acquire) ||
+        g_exiting.load(std::memory_order_acquire))
+        return;
+
+    // 1) 锁外导出池快照（PoolExportFn 内部有锁/COM 操作，绝不持任何本模块锁调用）。
+    PoolSnapshotLocal snap;
+    bool pool_valid = false;
+    const PoolExportFn exporter = g_pool_exporter.load(std::memory_order_acquire);
+    void *exporter_user = g_pool_exporter_user.load(std::memory_order_acquire);
+    if (exporter != nullptr && exporter(exporter_user, &snap))
+    {
+        pool_valid = snap.pool_valid;
+        if (snap.pool_share_failed)
+            g_pool_share_failed.store(true, std::memory_order_release);
+    }
+    const bool pool_share_failed = g_pool_share_failed.load(std::memory_order_acquire);
+
+    // 2) 锁外读取 HUDLess 缓存（g_pre_overlay_mutex 叶子锁，仅拷贝纯内存字段/强引用）。
+    ComPtr<ID3D11Texture2D> hudless_d11;
+    std::uint64_t hudless_epoch = 0;
+    std::uint32_t hudless_w = 0;
+    std::uint32_t hudless_h = 0;
+    std::uint32_t hudless_fmt = 0;
+    bool hudless_valid = false;
+    {
+        std::lock_guard<std::mutex> lock(g_pre_overlay_mutex);
+        if (g_hudless_valid && g_hudless_d11)
+        {
+            hudless_d11 = g_hudless_d11;
+            hudless_valid = true;
+            hudless_epoch = g_hudless_epoch;
+            hudless_w = g_hudless_w;
+            hudless_h = g_hudless_h;
+            hudless_fmt = g_hudless_fmt;
+        }
+    }
+
+    // 3) 锁外构造 sl::Constants（纯函数 build_constants + 字段填充）。
+    const ffx12::FrameInput *fi = static_cast<const ffx12::FrameInput *>(input);
+    ConstantsInput ci {};
+    if (fi != nullptr)
+    {
+        ci.jitter_x = fi->jitter_x;
+        ci.jitter_y = fi->jitter_y;
+        ci.motion_scale_x = fi->motion_scale_x;
+        ci.motion_scale_y = fi->motion_scale_y;
+        ci.render_w = static_cast<float>(fi->render_w);
+        ci.render_h = static_cast<float>(fi->render_h);
+        ci.display_w = static_cast<float>(fi->display_w);
+        ci.display_h = static_cast<float>(fi->display_h);
+        ci.near_z = fi->camera_near;
+        ci.far_z = fi->camera_far;
+        ci.fov_v = fi->camera_fov_vertical;
+        ci.reset = fi->reset;
+        ci.motion_vectors_jittered = ffx12::motion_vectors_jittered();
+    }
+    if (!(ci.render_w > 0.0f))
+        ci.render_w = static_cast<float>(snap.render_w);
+    if (!(ci.render_h > 0.0f))
+        ci.render_h = static_cast<float>(snap.render_h);
+    if (!(ci.display_w > 0.0f))
+        ci.display_w = static_cast<float>(snap.display_w);
+    if (!(ci.display_h > 0.0f))
+        ci.display_h = static_cast<float>(snap.display_h);
+    const ConstantsData cd = build_constants(ci);
+    sl::Constants sc {};
+    fill_sl_constants(cd, sc);
+    if (!cd.valid)
+    {
+        pool_valid = false;
+        NGX_DLSSG_LOG_ONCE(2, dlssg_constants_invalid,
+                           std::string("ngx_dlssg constants_invalid render=") +
+                               std::to_string(ci.render_w) + "x" + std::to_string(ci.render_h));
+    }
+
+    // 4) 持 g_control_mutex 驱动状态机并打开共享句柄（不取 pre_overlay、不调 Streamline）。
+    // 2026-12-20（复审 MINOR-1）：typed_fmt 先于打开 HUDLess 计算；且仅当 HUDLess 缓存与
+    // 本帧池快照的 epoch/display_w/display_h/typed_fmt 全部一致时才打 HUDLess tag；
+    // 不一致则置 hudless_valid=false（hudLessBufferFormat 随之为 0，不残留旧格式）。
+    const std::uint32_t snap_typed_fmt = hudless_typed_format(snap.output_format);
+    if (snap_typed_fmt == 0u)
+        hudless_valid = false;
+    bool accepted = false;
+    bool fatal = false;
+    ComPtr<ID3D12Resource> local_depth;
+    ComPtr<ID3D12Resource> local_motion;
+    ComPtr<ID3D12Resource> local_hudless;
+    SwapchainDescSnapshot sc_desc;
+    std::uint32_t snap_rw = 0;
+    std::uint32_t snap_rh = 0;
+    std::uint32_t snap_dw = 0;
+    std::uint32_t snap_dh = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        if (g_disabled.load(std::memory_order_relaxed) ||
+            g_exiting.load(std::memory_order_relaxed))
+            return;
+
+        const SubmitActions act = g_frame_sm.on_upscale_submit(pool_valid, pool_share_failed);
+        if (act.fatal)
+        {
+            g_disabled.store(true, std::memory_order_release);
+            g_cur_token = nullptr;
+            fatal = true;
+        }
+        else if (act.accepted)
+        {
+            bool opened_ok = false;
+            if (g_native_d12 != nullptr && snap.depth && snap.motion)
+            {
+                const bool depth_ok = open_shared_d3d12_locked(
+                    g_d12_depth, snap.depth.Get(), snap.pool_epoch, snap.render_w,
+                    snap.render_h, kDxgiFormatR32Float, local_depth);
+                const bool motion_ok = depth_ok && open_shared_d3d12_locked(
+                    g_d12_motion, snap.motion.Get(), snap.pool_epoch, snap.render_w,
+                    snap.render_h, kDxgiFormatR16G16Float, local_motion);
+                opened_ok = depth_ok && motion_ok;
+            }
+            if (hudless_valid && hudless_d11)
+            {
+                const bool hudless_matches =
+                    snap_typed_fmt != 0u && hudless_epoch == snap.pool_epoch &&
+                    hudless_w == snap.display_w && hudless_h == snap.display_h &&
+                    hudless_fmt == snap_typed_fmt;
+                if (!hudless_matches ||
+                    !open_shared_d3d12_locked(g_d12_hudless, hudless_d11.Get(), hudless_epoch,
+                                              hudless_w, hudless_h, hudless_fmt,
+                                              local_hudless))
+                {
+                    // 缓存与快照不一致或共享打不开：降级为不带 HUDLess（不阻断 DLSS-G 主链）。
+                    hudless_valid = false;
+                    local_hudless.Reset();
+                }
+            }
+            else
+            {
+                hudless_valid = false;
+                local_hudless.Reset();
+            }
+            if (!opened_ok)
+            {
+                g_frame_sm.on_token_acquire_failed();
+                g_cur_token = nullptr;
+                accepted = false;
+            }
+            else
+            {
+                accepted = true;
+                sc_desc = g_swapchain_desc;
+                snap_rw = snap.render_w != 0u ? snap.render_w
+                                              : static_cast<std::uint32_t>(ci.render_w);
+                snap_rh = snap.render_h != 0u ? snap.render_h
+                                              : static_cast<std::uint32_t>(ci.render_h);
+                snap_dw = snap.display_w != 0u ? snap.display_w
+                                               : static_cast<std::uint32_t>(ci.display_w);
+                snap_dh = snap.display_h != 0u ? snap.display_h
+                                               : static_cast<std::uint32_t>(ci.display_h);
+                g_last_dims.render_w = snap_rw;
+                g_last_dims.render_h = snap_rh;
+                g_last_dims.display_w = snap_dw;
+                g_last_dims.display_h = snap_dh;
+                g_last_dims.hudless_fmt =
+                    (hudless_valid && local_hudless && snap_typed_fmt != 0u) ? snap_typed_fmt : 0u;
+            }
+        }
+    }
+
+    if (fatal)
+    {
+        NGX_DLSSG_LOG_ONCE(1, dlssg_pool_share_failed,
+                           std::string("ngx_dlssg disabled reason=pool_share_failed"));
+        best_effort_options_off();
+        return;
+    }
+    if (!accepted)
+        return;
+
+    // 5) 锁外获取帧 token。
+    sl::FrameToken *ft = nullptr;
+    sl::Result r = se_sl_get_new_frame_token(g_core.get_new_frame_token, &ft, nullptr);
+    if (r != sl::Result::eOk || ft == nullptr)
+    {
+        {
+            std::lock_guard<std::mutex> lock(g_control_mutex);
+            g_frame_sm.on_token_acquire_failed();
+            g_cur_token = nullptr;
+        }
+        NGX_DLSSG_LOG_ONCE(2, dlssg_get_token_failed,
+                           std::string("ngx_dlssg get_token_failed res=") +
+                               std::to_string(static_cast<int>(r)));
+        return;
+    }
+
+    // 2026-12-20（Stage B）：锁外取 token 后重新加锁复查，防止与并发 suspend/destroy 竞态。
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        if (g_disabled.load(std::memory_order_relaxed) ||
+            g_exiting.load(std::memory_order_relaxed) || !g_frame_sm.in_frame ||
+            !g_frame_sm.token_acquired || !g_frame_sm.is_3d_frame)
+        {
+            g_frame_sm.on_token_acquire_failed();
+            g_cur_token = nullptr;
+            return;
+        }
+        g_cur_token = ft;
+    }
+
+    const sl::ViewportHandle vp(0);
+
+    // slSetConstants（ViewportHandle(0)）。
+    r = se_sl_set_constants(g_core.set_constants, &sc, ft, &vp);
+    if (r != sl::Result::eOk)
+    {
+        latch_disabled("set_constants_failed", static_cast<int>(r));
+        return;
+    }
+
+    // slSetTagForFrame（depth/motion/hudless，仅当 HUDLess 有效；ResourceTag 数组）。
+    // 资源状态取 D3D12_RESOURCE_STATE_COMMON：OpenSharedHandle 后资源实际状态即 COMMON，
+    // 实测以 COMMON 喂真实 DLSS-G 20 帧 SetTag=eOk / presented=2。
+    sl::Resource r_depth(sl::ResourceType::eTex2d, local_depth.Get(),
+                         D3D12_RESOURCE_STATE_COMMON);
+    sl::Resource r_motion(sl::ResourceType::eTex2d, local_motion.Get(),
+                          D3D12_RESOURCE_STATE_COMMON);
+    sl::Resource r_hudless(sl::ResourceType::eTex2d, local_hudless.Get(),
+                           D3D12_RESOURCE_STATE_COMMON);
+    sl::Extent ext_render { 0, 0, snap_rw, snap_rh };
+    sl::Extent ext_display { 0, 0, snap_dw, snap_dh };
+    sl::ResourceTag tags[3] = {
+        sl::ResourceTag(&r_depth, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent,
+                        &ext_render),
+        sl::ResourceTag(&r_motion, sl::kBufferTypeMotionVectors,
+                        sl::ResourceLifecycle::eValidUntilPresent, &ext_render),
+        sl::ResourceTag(&r_hudless, sl::kBufferTypeHUDLessColor,
+                        sl::ResourceLifecycle::eValidUntilPresent, &ext_display),
+    };
+    const std::uint32_t num_tags = (hudless_valid && local_hudless) ? 3u : 2u;
+    r = se_sl_set_tag_for_frame(g_core.set_tag_for_frame, ft, &vp, tags, num_tags);
+    if (r != sl::Result::eOk)
+    {
+        latch_disabled("set_tags_failed", static_cast<int>(r));
+        return;
+    }
+
+    // slDLSSGSetOptions(eOn, numFramesToGenerate=1, flags=eRetainResourcesWhenOff)。
+    const std::uint32_t hudless_fmt_opt =
+        (hudless_valid && local_hudless && snap_typed_fmt != 0u) ? snap_typed_fmt : 0u;
+    sl::DLSSGOptions dopt = build_dlssg_options(sl::DLSSGMode::eOn, sc_desc, snap_rw, snap_rh,
+                                                snap_dw, snap_dh, hudless_fmt_opt);
+    r = se_sl_dlssg_set_options(g_feature_fns.dlssg_set_options, &vp, &dopt);
+    if (r != sl::Result::eOk)
+    {
+        latch_disabled("set_options_on_failed", static_cast<int>(r));
+        return;
+    }
+
+    // slPCLSetMarker(0,1,2)：PCL 标记为诊断性质，非 eOk 仅限频记录，不锁存关闭。
+    if (g_feature_fns.pcl_set_marker != nullptr)
+    {
+        const sl::Result m0 =
+            se_sl_pcl_set_marker(g_feature_fns.pcl_set_marker, sl::PCLMarker::eSimulationStart, ft);
+        const sl::Result m1 =
+            se_sl_pcl_set_marker(g_feature_fns.pcl_set_marker, sl::PCLMarker::eSimulationEnd, ft);
+        const sl::Result m2 =
+            se_sl_pcl_set_marker(g_feature_fns.pcl_set_marker, sl::PCLMarker::eRenderSubmitStart, ft);
+        if (m0 != sl::Result::eOk || m1 != sl::Result::eOk || m2 != sl::Result::eOk)
+        {
+            const sl::Result first_bad =
+                m0 != sl::Result::eOk ? m0 : (m1 != sl::Result::eOk ? m1 : m2);
+            NGX_DLSSG_LOG_ONCE(2, dlssg_pcl_submit_failed,
+                               std::string("ngx_dlssg pcl_submit_failed res=") +
+                                   std::to_string(static_cast<int>(first_bad)));
+        }
+    }
+}
+
+void on_post_dispatch_pre_overlay(void *context, void *output_target) noexcept
+{
+    if (g_disabled.load(std::memory_order_acquire) ||
+        g_exiting.load(std::memory_order_acquire) || !g_active.load(std::memory_order_acquire) ||
+        context == nullptr || output_target == nullptr)
+        return;
+
+    // 1) 锁外刷新池快照。
+    PoolSnapshotLocal snap;
+    const PoolExportFn exporter = g_pool_exporter.load(std::memory_order_acquire);
+    void *exporter_user = g_pool_exporter_user.load(std::memory_order_acquire);
+    if (exporter == nullptr || !exporter(exporter_user, &snap))
+    {
+        invalidate_hudless_cache();
+        return;
+    }
+    if (snap.pool_share_failed)
+    {
+        g_pool_share_failed.store(true, std::memory_order_release);
+        invalidate_hudless_cache();
+        return;
+    }
+    if (!snap.pool_valid)
+    {
+        invalidate_hudless_cache();
+        return;
+    }
+
+    // 2) 先判格式：不支持的格式不建不拷，且必须清 g_hudless_valid（防止残留上一帧格式）。
+    const std::uint32_t typed_fmt = hudless_typed_format(snap.output_format);
+    if (typed_fmt == 0u)
+    {
+        invalidate_hudless_cache();
+        return;
+    }
+    if (snap.display_w == 0u || snap.display_h == 0u)
+    {
+        invalidate_hudless_cache();
+        return;
+    }
+
+    // 3) 取 D3D11 设备（缓存优先；不得在持 g_pre_overlay_mutex 时取 g_control_mutex）。
+    ComPtr<ID3D11Device> d3d11_device;
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        d3d11_device = g_d3d11_device;
+    }
+    if (!d3d11_device)
+    {
+        ID3D11Device *dev = nullptr;
+        static_cast<ID3D11DeviceContext *>(context)->GetDevice(&dev);
+        if (dev != nullptr)
+            d3d11_device.Attach(dev);
+    }
+    if (!d3d11_device)
+    {
+        invalidate_hudless_cache();
+        return;
+    }
+
+    // 4) 查缓存（叶子锁只做纯内存读），命中取局部强引用；未命中在锁外建 0x802 纹理。
+    // 2026-12-20（复审 MINOR-2）：命中分支在同一把锁内合并检查 g_hudless_valid 与
+    // g_hudless_d11/epoch/w/h/fmt 并直接置 g_hudless_valid=true（不再二次加锁回写）；
+    // miss 创建前记录 g_hudless_generation，提交锁内比对以防创建期间并发 invalidate 被复活。
+    ComPtr<ID3D11Texture2D> local_hudless;
+    bool cache_hit = false;
+    std::uint64_t gen_start = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_pre_overlay_mutex);
+        gen_start = g_hudless_generation;
+        cache_hit = g_hudless_valid && g_hudless_d11 && g_hudless_epoch == snap.pool_epoch &&
+                    g_hudless_w == snap.display_w && g_hudless_h == snap.display_h &&
+                    g_hudless_fmt == typed_fmt;
+        if (cache_hit)
+        {
+            g_hudless_valid = true;
+            local_hudless = g_hudless_d11;
+        }
+    }
+
+    if (!cache_hit)
+    {
+        D3D11_TEXTURE2D_DESC td {};
+        td.Width = snap.display_w;
+        td.Height = snap.display_h;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = static_cast<DXGI_FORMAT>(typed_fmt);
+        td.SampleDesc.Count = 1;
+        td.SampleDesc.Quality = 0;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        td.CPUAccessFlags = 0;
+        // 0x802 = SHARED | SHARED_NTHANDLE（Stage A 探针 ③ / ⑤ 实测跨 API 可打开）。
+        td.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+
+        ComPtr<ID3D11Texture2D> created;
+        const HRESULT hr = d3d11_device->CreateTexture2D(&td, nullptr, created.GetAddressOf());
+        if (FAILED(hr) || !created)
+        {
+            static std::atomic<std::uint32_t> s_create_fail_count { 0 };
+            const std::uint32_t n =
+                s_create_fail_count.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 4u || (n % 256u) == 0u)
+            {
+                log_msg(2, "ngx_dlssg hudless_create_failed hr=" +
+                               std::to_string(static_cast<std::uint32_t>(hr)) + " size=" +
+                               std::to_string(snap.display_w) + "x" +
+                               std::to_string(snap.display_h) + " fmt=" +
+                               std::to_string(typed_fmt));
+            }
+            invalidate_hudless_cache();
+            return;
+        }
+
+        // 锁外先持有局部强引用（AddRef）；锁内只做指针转移与状态发布，避免在叶子锁内
+        // 做 Release 或重新 AddRef。
+        local_hudless = created;
+        ComPtr<ID3D11Texture2D> old_hudless;
+        bool committed = false;
+        {
+            std::lock_guard<std::mutex> lock(g_pre_overlay_mutex);
+            if (g_hudless_generation == gen_start)
+            {
+                old_hudless.Attach(g_hudless_d11.Detach());
+                g_hudless_d11.Attach(created.Detach());
+                g_hudless_epoch = snap.pool_epoch;
+                g_hudless_w = snap.display_w;
+                g_hudless_h = snap.display_h;
+                g_hudless_fmt = typed_fmt;
+                g_hudless_valid = true;
+                ++g_hudless_generation;
+                committed = true;
+            }
+        }
+        if (!committed)
+        {
+            // 创建期间发生并发 invalidate/替换：丢弃新建纹理，不复活已失效的缓存。
+            return;
+        }
+        // old_hudless 在锁外析构（不持锁做 COM Release）
+    }
+
+    if (!local_hudless)
+    {
+        invalidate_hudless_cache();
+        return;
+    }
+
+    // 5) 锁外无条件拷贝（复用与新建路径均执行）：output_target（overlay 合成前的 SR 输出）
+    //    → HUDLess 共享纹理。
+    static_cast<ID3D11DeviceContext *>(context)->CopyResource(
+        local_hudless.Get(), static_cast<ID3D11Texture2D *>(output_target));
+}
+
+void on_present_pre(void *proxy_swapchain) noexcept
+{
+    (void)proxy_swapchain;
+    if (!g_active.load(std::memory_order_acquire) ||
+        g_disabled.load(std::memory_order_acquire) ||
+        g_exiting.load(std::memory_order_acquire))
+        return;
+
+    PresentPreActions act {};
+    sl::FrameToken *ft = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        if (g_disabled.load(std::memory_order_relaxed) ||
+            g_exiting.load(std::memory_order_relaxed))
+            return;
+        act = g_frame_sm.on_present_pre();
+        ft = g_cur_token;
+    }
+    if (!act.acquire_token && act.pcl_count == 0u)
+        return;
+
+    const sl::ViewportHandle vp(0);
+
+    if (act.acquire_token)
+    {
+        // 非 3D 帧：锁外取 token。
+        sl::FrameToken *new_ft = nullptr;
+        sl::Result r = se_sl_get_new_frame_token(g_core.get_new_frame_token, &new_ft, nullptr);
+        if (r != sl::Result::eOk || new_ft == nullptr)
+        {
+            {
+                std::lock_guard<std::mutex> lock(g_control_mutex);
+                g_frame_sm.on_token_acquire_failed();
+                g_cur_token = nullptr;
+            }
+            NGX_DLSSG_LOG_ONCE(2, dlssg_present_pre_token_failed,
+                               std::string("ngx_dlssg present_pre_token_failed res=") +
+                                   std::to_string(static_cast<int>(r)));
+            return;
+        }
+
+        // 2026-12-20（Stage B）：重新加锁复查后写入 g_cur_token；非 3D 分支额外检查
+        // !is_3d_frame && present_pre_done，防止与并发 suspend/destroy 竞态。
+        bool valid_frame = false;
+        {
+            std::lock_guard<std::mutex> lock(g_control_mutex);
+            if (!g_disabled.load(std::memory_order_relaxed) &&
+                !g_exiting.load(std::memory_order_relaxed) && g_frame_sm.in_frame &&
+                !g_frame_sm.is_3d_frame && g_frame_sm.present_pre_done)
+            {
+                g_cur_token = new_ft;
+                valid_frame = true;
+            }
+            else
+            {
+                g_frame_sm.on_token_acquire_failed();
+                g_cur_token = nullptr;
+            }
+        }
+        if (!valid_frame)
+            return;
+        ft = new_ft;
+
+        // 非 3D 帧：slSetConstants(reset=true) → clear_tags（清 3 个 tag，每项 .resource=nullptr）
+        //           → slDLSSGSetOptions(eOff, numFramesToGenerate=1, flags=eRetainResourcesWhenOff)
+        //           → slPCLSetMarker(0..4)。
+        const SwapchainDescSnapshot sc_desc = copy_swapchain_desc();
+        ConstantsInput ci {};
+        ci.reset = true;
+        const float w = sc_desc.width != 0 ? static_cast<float>(sc_desc.width) : 1.0f;
+        const float h = sc_desc.height != 0 ? static_cast<float>(sc_desc.height) : 1.0f;
+        ci.render_w = w;
+        ci.render_h = h;
+        ci.display_w = w;
+        ci.display_h = h;
+        ci.motion_scale_x = w;
+        ci.motion_scale_y = h;
+        const ConstantsData cd = build_constants(ci);
+        sl::Constants sc {};
+        fill_sl_constants(cd, sc);
+        (void)se_sl_set_constants(g_core.set_constants, &sc, ft, &vp);
+
+        if (act.clear_tags)
+        {
+            // 2026-12-20（Stage B）：v2.14.16 无 slClearTagList；移除 tag 需
+            // 传 3 个 ResourceTag 且每项 .resource=nullptr，绝不能传 tags=nullptr, numResources=3。
+            sl::ResourceTag tags[3] = {
+                sl::ResourceTag(nullptr, sl::kBufferTypeDepth,
+                                sl::ResourceLifecycle::eValidUntilPresent, nullptr),
+                sl::ResourceTag(nullptr, sl::kBufferTypeMotionVectors,
+                                sl::ResourceLifecycle::eValidUntilPresent, nullptr),
+                sl::ResourceTag(nullptr, sl::kBufferTypeHUDLessColor,
+                                sl::ResourceLifecycle::eValidUntilPresent, nullptr),
+            };
+            (void)se_sl_set_tag_for_frame(g_core.set_tag_for_frame, ft, &vp, tags, 3u);
+        }
+
+        sl::DLSSGOptions dopt =
+            build_dlssg_options(sl::DLSSGMode::eOff, sc_desc, 0, 0, 0, 0, 0);
+        if (g_feature_fns.dlssg_set_options != nullptr)
+        {
+            const sl::Result rr =
+                se_sl_dlssg_set_options(g_feature_fns.dlssg_set_options, &vp, &dopt);
+            if (rr != sl::Result::eOk)
+            {
+                NGX_DLSSG_LOG_ONCE(2, dlssg_options_off_failed,
+                                   std::string("ngx_dlssg options_off_failed res=") +
+                                       std::to_string(static_cast<int>(rr)));
+            }
+        }
+
+        if (g_feature_fns.pcl_set_marker != nullptr)
+        {
+            for (std::size_t i = 0; i < act.pcl_count; ++i)
+            {
+                (void)se_sl_pcl_set_marker(g_feature_fns.pcl_set_marker,
+                                           static_cast<sl::PCLMarker>(act.pcl_markers[i]), ft);
+            }
+        }
+    }
+    else
+    {
+        // 3D 帧：token 已在 on_upscale_submit 取得；仅补 PCL 3,4。
+        if (ft != nullptr && g_feature_fns.pcl_set_marker != nullptr)
+        {
+            for (std::size_t i = 0; i < act.pcl_count; ++i)
+            {
+                (void)se_sl_pcl_set_marker(g_feature_fns.pcl_set_marker,
+                                           static_cast<sl::PCLMarker>(act.pcl_markers[i]), ft);
+            }
+        }
+    }
+}
+
+void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
+                     std::uint64_t v_post) noexcept
+{
+    (void)proxy_swapchain;
+    if (!g_active.load(std::memory_order_acquire) ||
+        g_exiting.load(std::memory_order_acquire))
+        return;
+
+    PresentPostActions act {};
+    sl::FrameToken *ft = nullptr;
+    bool was_3d = false;
+    SwapchainDescSnapshot sc_desc {};
+    FrameDimsCache dims {};
+    std::vector<ComPtr<ID3D12Resource>> to_destroy;
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        if (g_exiting.load(std::memory_order_relaxed))
+            return;
+        if (v_post != 0)
+            g_last_v_post = v_post;
+        was_3d = g_frame_sm.is_3d_frame;
+        act = g_frame_sm.on_present_post(present_hr);
+        ft = g_cur_token;
+        sc_desc = g_swapchain_desc;
+        dims = g_last_dims;
+        sweep_retired_locked(to_destroy);
+    }
+    // 先清理一轮退休资源（锁外释放，不持 g_control_mutex）。
+    to_destroy.clear();
+
+    // 1) PresentEnd(5)：只要本帧 present_pre 已执行，先无条件发（即使 present_hr < 0）。
+    if (act.emit_present_end && ft != nullptr && g_feature_fns.pcl_set_marker != nullptr)
+    {
+        const sl::Result end_res =
+            se_sl_pcl_set_marker(g_feature_fns.pcl_set_marker, sl::PCLMarker::ePresentEnd, ft);
+        if (end_res != sl::Result::eOk)
+        {
+            static std::atomic<std::uint32_t> s_present_end_fail_count { 0 };
+            const std::uint32_t n =
+                s_present_end_fail_count.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 4u || (n % 256u) == 0u)
+            {
+                log_msg(2, "ngx_dlssg present_end_failed res=" +
+                               std::to_string(static_cast<int>(end_res)));
+            }
+        }
+    }
+
+    // 2) 仅 present_hr >= 0 才锁外调用 SEH 包装的 slReflexSleep(*ft)；失败达阈锁存关闭。
+    bool latch_sleep_failed = false;
+    if (act.should_sleep && ft != nullptr)
+    {
+        const sl::Result sleep_res = (g_feature_fns.reflex_sleep != nullptr)
+                                         ? se_sl_reflex_sleep(g_feature_fns.reflex_sleep, ft)
+                                         : sl::Result::eErrorMissingProxy;
+        if (sleep_res == sl::Result::eOk)
+        {
+            std::lock_guard<std::mutex> lock(g_control_mutex);
+            if (!g_exiting.load(std::memory_order_relaxed))
+                (void)g_frame_sm.on_sleep_result(true);
+        }
+        else
+        {
+            bool reached = false;
+            {
+                std::lock_guard<std::mutex> lock(g_control_mutex);
+                if (!g_exiting.load(std::memory_order_relaxed))
+                {
+                    if (g_frame_sm.on_sleep_result(false))
+                    {
+                        g_disabled.store(true, std::memory_order_release);
+                        reached = true;
+                    }
+                }
+            }
+            if (reached)
+            {
+                latch_sleep_failed = true;
+                NGX_DLSSG_LOG_ONCE(1, dlssg_sleep_failed_threshold,
+                                   std::string("ngx_dlssg disabled reason=sleep_failed_threshold res=") +
+                                       std::to_string(static_cast<int>(sleep_res)));
+            }
+            else
+            {
+                static std::atomic<std::uint32_t> s_sleep_fail_count { 0 };
+                const std::uint32_t n =
+                    s_sleep_fail_count.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 4u || (n % 256u) == 0u)
+                {
+                    log_msg(2, "ngx_dlssg sleep_failed res=" +
+                                   std::to_string(static_cast<int>(sleep_res)));
+                }
+            }
+        }
+    }
+    if (latch_sleep_failed)
+        best_effort_options_off();
+
+    // 3) 状态查询：在返回 eOk 时限频记录 status/presented/mode（非 eOk 也记录）。
+    if (act.query_state)
+    {
+        sl::DLSSGOptions opts = build_dlssg_options(
+            was_3d ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff, sc_desc,
+            was_3d ? dims.render_w : 0u, was_3d ? dims.render_h : 0u,
+            was_3d ? dims.display_w : 0u, was_3d ? dims.display_h : 0u,
+            was_3d ? dims.hudless_fmt : 0u);
+        sl::DLSSGState st {};
+        const sl::ViewportHandle vp(0);
+        const sl::Result st_res = (g_feature_fns.dlssg_get_state != nullptr)
+                                      ? se_sl_dlssg_get_state(g_feature_fns.dlssg_get_state,
+                                                              &vp, &st, &opts)
+                                      : sl::Result::eErrorMissingProxy;
+        // 不以 QPC/now_ms 作每帧探针：线程本地计数，首 4 帧 + 每 180 帧（约 3s@60fps）一次。
+        static thread_local std::uint32_t s_state_log_tick = 0;
+        static thread_local bool s_state_err_logged = false;
+        const std::uint32_t tick = ++s_state_log_tick;
+        const bool periodic = (tick <= 4u || (tick % 180u) == 0u);
+        if (st_res != sl::Result::eOk)
+        {
+            if (periodic || !s_state_err_logged)
+            {
+                s_state_err_logged = true;
+                log_msg(2, std::string("ngx_dlssg state_err res=") +
+                               std::to_string(static_cast<int>(st_res)) +
+                               " mode=" + (was_3d ? "eOn" : "eOff"));
+            }
+        }
+        else
+        {
+            s_state_err_logged = false;
+            if (periodic)
+            {
+                const std::string msg =
+                    std::string("ngx_dlssg state status=") +
+                    std::to_string(static_cast<std::uint32_t>(st.status)) +
+                    " presented=" + std::to_string(st.numFramesActuallyPresented) +
+                    " mode=" + (was_3d ? "eOn" : "eOff");
+                log_msg(static_cast<std::uint32_t>(st.status) == 0u ? 3 : 2, msg);
+            }
+        }
+    }
+
+    // 4) 清 g_cur_token 并再扫一轮退休资源，锁外释放。
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        if (act.emit_present_end && g_cur_token == ft)
+            g_cur_token = nullptr;
+        sweep_retired_locked(to_destroy);
+    }
+    to_destroy.clear();
+}
+
+void on_suspend_pre(const char *reason) noexcept
+{
+    if (!g_active.load(std::memory_order_acquire) ||
+        g_exiting.load(std::memory_order_acquire))
+        return;
+
+    SuspendActions act {};
+    sl::FrameToken *ft = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        if (g_exiting.load(std::memory_order_relaxed))
+            return;
+        act = g_frame_sm.on_suspend_pre();
+        ft = g_cur_token;
+        g_cur_token = nullptr;
+    }
+
+    // 使本帧 HUDLess 缓存失效（叶子锁，不持 control 锁）。
+    invalidate_hudless_cache();
+
+    const sl::ViewportHandle vp(0);
+    if (ft != nullptr)
+    {
+        if (act.clear_tags)
+        {
+            sl::ResourceTag tags[3] = {
+                sl::ResourceTag(nullptr, sl::kBufferTypeDepth,
+                                sl::ResourceLifecycle::eValidUntilPresent, nullptr),
+                sl::ResourceTag(nullptr, sl::kBufferTypeMotionVectors,
+                                sl::ResourceLifecycle::eValidUntilPresent, nullptr),
+                sl::ResourceTag(nullptr, sl::kBufferTypeHUDLessColor,
+                                sl::ResourceLifecycle::eValidUntilPresent, nullptr),
+            };
+            (void)se_sl_set_tag_for_frame(g_core.set_tag_for_frame, ft, &vp, tags, 3u);
+        }
+        ConstantsInput ci {};
+        ci.reset = true;
+        const SwapchainDescSnapshot sc_desc = copy_swapchain_desc();
+        const float w = sc_desc.width != 0 ? static_cast<float>(sc_desc.width) : 1.0f;
+        const float h = sc_desc.height != 0 ? static_cast<float>(sc_desc.height) : 1.0f;
+        ci.render_w = w;
+        ci.render_h = h;
+        ci.display_w = w;
+        ci.display_h = h;
+        ci.motion_scale_x = w;
+        ci.motion_scale_y = h;
+        const ConstantsData cd = build_constants(ci);
+        sl::Constants sc {};
+        fill_sl_constants(cd, sc);
+        (void)se_sl_set_constants(g_core.set_constants, &sc, ft, &vp);
+    }
+    if (act.send_options_off)
+        best_effort_options_off();
+
+    // suspend 频率通常很低，但 SetColorSpace1 等可能被游戏高频调用：首 8 次 + 每 120 次一条。
+    static thread_local std::uint32_t s_suspend_tick = 0;
+    const std::uint32_t tick = ++s_suspend_tick;
+    if (tick <= 8u || (tick % 120u) == 0u)
+    {
+        log_msg(3, std::string("ngx_dlssg suspend reason=") +
+                       (reason != nullptr ? reason : "unknown"));
+    }
+}
+
+void on_state_post(bool ok, std::uint32_t w, std::uint32_t h,
+                   std::uint32_t fmt) noexcept
+{
+    if (g_exiting.load(std::memory_order_acquire) ||
+        !g_active.load(std::memory_order_acquire))
+        return;
+
+    bool invalidate_hudless = false;
+    bool size_changed = false;
+    std::uint32_t log_w = 0;
+    std::uint32_t log_h = 0;
+    std::uint32_t log_fmt = 0;
+    std::uint32_t log_bufs = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        g_frame_sm.on_state_post(ok);
+        if (ok)
+        {
+            const std::uint32_t old_w = g_swapchain_desc.width;
+            const std::uint32_t old_h = g_swapchain_desc.height;
+            const std::uint32_t old_f = g_swapchain_desc.format;
+            const std::uint32_t old_b = g_swapchain_desc.buffers;
+            // 2026-12-20（复审 MAJOR-1）：调用方传入非零 w/h/fmt（桥主文件会传 m_real_sc
+            // 的 GetDesc1 真实值）时不得用 g_proxy_swapchain->GetDesc1（游戏伪装
+            // m_game_desc1）覆盖；仅对缺失字段（0）回退查询 proxy desc。
+            if (w != 0u)
+                g_swapchain_desc.width = w;
+            if (h != 0u)
+                g_swapchain_desc.height = h;
+            if (fmt != 0u)
+                g_swapchain_desc.format = fmt;
+            const bool need_fallback =
+                (g_swapchain_desc.width == 0u || g_swapchain_desc.height == 0u ||
+                 g_swapchain_desc.format == 0u || g_swapchain_desc.buffers == 0u);
+            if (need_fallback && g_proxy_swapchain != nullptr)
+            {
+                DXGI_SWAP_CHAIN_DESC1 desc {};
+                if (SUCCEEDED(static_cast<IDXGISwapChain1 *>(g_proxy_swapchain)->GetDesc1(&desc)))
+                {
+                    if (g_swapchain_desc.width == 0u && desc.Width != 0u)
+                        g_swapchain_desc.width = desc.Width;
+                    if (g_swapchain_desc.height == 0u && desc.Height != 0u)
+                        g_swapchain_desc.height = desc.Height;
+                    if (g_swapchain_desc.format == 0u && desc.Format != DXGI_FORMAT_UNKNOWN)
+                        g_swapchain_desc.format = static_cast<std::uint32_t>(desc.Format);
+                    if (g_swapchain_desc.buffers == 0u && desc.BufferCount != 0u)
+                        g_swapchain_desc.buffers = desc.BufferCount;
+                }
+            }
+            size_changed = (g_swapchain_desc.width != old_w ||
+                            g_swapchain_desc.height != old_h ||
+                            g_swapchain_desc.format != old_f ||
+                            g_swapchain_desc.buffers != old_b);
+            // 状态切换（ResizeBuffers/全屏/色彩空间/HDR 元数据）后一律失效 HUDLess 缓存。
+            invalidate_hudless = true;
+            log_w = g_swapchain_desc.width;
+            log_h = g_swapchain_desc.height;
+            log_fmt = g_swapchain_desc.format;
+            log_bufs = g_swapchain_desc.buffers;
+        }
+    }
+
+    if (invalidate_hudless)
+        invalidate_hudless_cache();
+
+    if (ok)
+    {
+        if (size_changed)
+        {
+            log_msg(3, "ngx_dlssg state_post ok=1 size=" + std::to_string(log_w) +
+                           "x" + std::to_string(log_h) + " fmt=" +
+                           std::to_string(log_fmt) + " buffers=" +
+                           std::to_string(log_bufs));
+        }
+    }
+    else
+    {
+        // 失败粘滞保持 suspended（state machine 已置位）；限频记录。
+        static std::atomic<std::uint32_t> s_state_post_fail_count { 0 };
+        const std::uint32_t n = s_state_post_fail_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 4u || (n % 120u) == 0u)
+            log_msg(2, std::string("ngx_dlssg state_post ok=0 (suspended sticky)"));
+    }
+}
+
+void on_destroy() noexcept
+{
+    g_active.store(false, std::memory_order_release);
+
+    std::vector<ComPtr<ID3D12Resource>> to_destroy;
+    ComPtr<ID3D11Device> old_d11;
+    ComPtr<ID3D12Device> old_d12;
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        g_cur_token = nullptr;
+        g_proxy_swapchain = nullptr;
+        g_frame_sm = FrameStateMachine {};
+        if (g_disabled.load(std::memory_order_relaxed))
+            g_frame_sm.disabled = true;
+        if (g_d12_depth.resource)
+            to_destroy.push_back(std::move(g_d12_depth.resource));
+        if (g_d12_motion.resource)
+            to_destroy.push_back(std::move(g_d12_motion.resource));
+        if (g_d12_hudless.resource)
+            to_destroy.push_back(std::move(g_d12_hudless.resource));
+        g_d12_depth = SharedD12CacheEntry {};
+        g_d12_motion = SharedD12CacheEntry {};
+        g_d12_hudless = SharedD12CacheEntry {};
+        for (auto &rr : g_retired)
+            to_destroy.push_back(std::move(rr.resource));
+        g_retired.clear();
+        g_swapchain_desc = SwapchainDescSnapshot {};
+        g_pending_real_sc_desc = PendingRealSwapchainDesc {};
+        g_last_dims = FrameDimsCache {};
+        g_last_v_post = 0;
+        old_d11.Attach(g_d3d11_device.Detach());
+        old_d12.Attach(g_native_d12.Detach());
+    }
+    // 锁外释放全部资源与 HUDLess 缓存（g_pre_overlay_mutex 单独获取，无嵌套）。
+    invalidate_hudless_cache();
+}
+
+void detach_on_process_exit() noexcept
+{
+    g_exiting.store(true, std::memory_order_release);
+    g_active.store(false, std::memory_order_release);
+
+    // 2026-12-20（loader-lock 纪律）：只 try_lock + Detach() 全部 ComPtr，不调 slShutdown /
+    // FreeLibrary / 不阻塞等待任何锁。进程即将结束，未取得锁的资源交由 OS/驱动回收。
+    {
+        std::unique_lock<std::mutex> lock(g_control_mutex, std::try_to_lock);
+        if (lock.owns_lock())
+        {
+            g_cur_token = nullptr;
+            g_proxy_swapchain = nullptr;
+            (void)g_d3d11_device.Detach();
+            (void)g_native_d12.Detach();
+            (void)g_d12_depth.resource.Detach();
+            (void)g_d12_motion.resource.Detach();
+            (void)g_d12_hudless.resource.Detach();
+            for (auto &rr : g_retired)
+                (void)rr.resource.Detach();
+            g_retired.clear();
+        }
+    }
+    {
+        std::unique_lock<std::mutex> lock(g_pre_overlay_mutex, std::try_to_lock);
+        if (lock.owns_lock())
+        {
+            (void)g_hudless_d11.Detach();
+            g_hudless_valid = false;
+            ++g_hudless_generation;
+        }
+    }
+}
+
+void shutdown() noexcept
+{
+    detach_on_process_exit();
+}
+
+} // namespace ngx_dlssg
+
+#endif // DX11FSRBRIDGE_ENABLE_NGX && DX11FSRBRIDGE_ENABLE_DLSSG

@@ -17,6 +17,7 @@ $ProgressPreference = 'SilentlyContinue'
 $sharedRoot = Join-Path $WorkspaceRoot 'SharedResources'
 $optiRuntime = Join-Path $sharedRoot 'OptiScaler\runtime'
 $dlssRuntime = Join-Path $sharedRoot 'NVIDIA\DLSS'
+$dlssStreamlineRuntime = Join-Path $sharedRoot 'NVIDIA\Streamline'
 $fpsRuntime = Join-Path $sharedRoot 'FpsUnlocker\runtime'
 $reshadeRuntime = Join-Path $sharedRoot 'ReShade\runtime'
 $ffxRuntime = Join-Path $sharedRoot 'AMD'
@@ -26,7 +27,7 @@ $userAgent = 'GenshinFsrBridge-UpstreamUpdater'
 # ---------------------------------------------------------------------------
 # 版本基线策略（与安装脚本 Configure.ps1 / ReShadeResources.ps1 共享）：
 #   - OptiScaler   : 固定 v0.9.5 正式版（构建基线，含 FFX 运行时 FSR 4.1.2 / XeSS 2.0.2 / XeLL 1.3.2 / D3D12Core）
-#   - DLSS         : NVIDIA Streamline 最新正式版（提取 nvngx_dlss.dll + license）
+#   - DLSS         : NVIDIA Streamline 固定 v2.14.16（直链下载 + zip SHA-256 校验；提取 nvngx_dlss.dll + license 与 6 个运行时 DLL + 4 份许可/声明）
 #   - ReShade      : reshade.me 官方最新正式版（Setup exe 提取 ReShade64.dll）
 #   - FPS Unlocker : 本项目维护的 fork（AizawaHikaru233/genshin-fps-unlock），默认取最新正式版
 #                    （打包基线以 upstream-versions.json 记录的 tag/SHA 为准；要钉版本用 -FpsUnlockerTag）
@@ -75,7 +76,15 @@ function Get-GitHubReleaseAsset {
 function Invoke-Download {
     param([string]$Url, [string]$Destination)
     Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
-    Invoke-WebRequest -UseBasicParsing -Headers @{ 'User-Agent' = $userAgent } -Uri $Url -OutFile $Destination -TimeoutSec 300
+    # 优先 curl.exe：GitHub Release 大资产（~276MB）在 PS 5.1 Invoke-WebRequest 下偶发传输流 EOF；
+    # curl 自带 --retry-all-errors 重试，失败再回退 Invoke-WebRequest（仍为同一固定直链）。
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if ($null -ne $curl) {
+        & $curl.Source -L --fail --silent --show-error --retry 6 --retry-all-errors --retry-delay 3 `
+            --connect-timeout 30 -A $userAgent -o $Destination $Url
+        if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $Destination -PathType Leaf)) { return }
+    }
+    Invoke-WebRequest -UseBasicParsing -Headers @{ 'User-Agent' = $userAgent } -Uri $Url -OutFile $Destination -TimeoutSec 600
     if (-not (Test-Path -LiteralPath $Destination -PathType Leaf)) { throw "下载失败: $Url" }
 }
 
@@ -175,37 +184,124 @@ function Update-OptiScaler {
 }
 
 function Update-Dlss {
-    # NVIDIA Streamline 最新正式版，提取生产版 nvngx_dlss.dll + license（NVIDIA 数字签名验证）。
-    Write-Host '--- NVIDIA DLSS (Streamline 最新正式版) ---' -ForegroundColor Cyan
-    $asset = Get-GitHubReleaseAsset -Repository 'NVIDIA-RTX/Streamline' -AssetFilter { $_.name -match '^streamline-sdk-v[0-9.]+\.zip$' }
+    # NVIDIA Streamline 固定 v2.14.16：直链下载官方资产（不走 GitHub API，避免未认证限流），
+    # 校验 zip SHA-256 后提取：
+    #   1) SharedResources\NVIDIA\DLSS\nvngx_dlss.dll + nvngx_dlss.license.txt（兼容既有路径）
+    #   2) SharedResources\NVIDIA\Streamline\ 固定 10 文件（6 DLL 逐个 NVIDIA 数字签名验证 + 4 份官方实存许可/声明）
+    # 源路径严格限定 bin/x64/<name>，排除 development/ 与 _artifacts/.../Develop_x64/；
+    # 官方 v2.14.16 zip 中不存在 DLSS-G 单独许可文件（不得依赖该文件名）。
+    $streamlineTag = 'v2.14.16'
+    $streamlineAsset = 'streamline-sdk-v2.14.16.zip'
+    $streamlineUrl = "https://github.com/NVIDIA-RTX/Streamline/releases/download/$streamlineTag/$streamlineAsset"
+    $expectedArchiveSha256 = '32041E51DB0CAB709A271B72A352281B690C2ABBD669A827809401A5DD23956B'
+
+    Write-Host "--- NVIDIA DLSS / Streamline (固定 $streamlineTag) ---" -ForegroundColor Cyan
     $work = Join-Path $env:TEMP ("GenshinUpstream-Dlss-" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Force -Path $work | Out-Null
     try {
-        $package = Join-Path $work $asset.Name
-        Write-Host "下载 Streamline $($asset.Tag) ($($asset.Name), 约 230MB)..."
-        Invoke-Download -Url $asset.Url -Destination $package
+        $package = Join-Path $work $streamlineAsset
+        Write-Host "下载 Streamline $streamlineTag ($streamlineAsset, 约 230MB)..."
+        Invoke-Download -Url $streamlineUrl -Destination $package
         $archiveHash = Get-FileSha256 -Path $package
-        if ($asset.Digest -match '^sha256:(.+)$' -and
-            -not [string]::Equals($archiveHash, $matches[1], [StringComparison]::OrdinalIgnoreCase)) {
-            throw 'Streamline 官方包 SHA-256 校验失败。'
+        if (-not [string]::Equals($archiveHash, $expectedArchiveSha256, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Streamline 官方包 SHA-256 校验失败：期望 $expectedArchiveSha256，实际 $archiveHash"
         }
         $expanded = Join-Path $work 'expanded'
         Expand-ComponentPackage -PackagePath $package -Destination $expanded
-        $sourceDll = Get-ChildItem -LiteralPath $expanded -Recurse -File -Filter 'nvngx_dlss.dll' |
-            Where-Object { $_.FullName -notmatch '(?i)[\\/]development[\\/]' } |
-            Sort-Object @{ Expression = { if ($_.FullName -match '(?i)[\\/]bin[\\/]x64[\\/]nvngx_dlss\.dll$') { 0 } else { 1 } } }, FullName |
-            Select-Object -First 1
-        if ($null -eq $sourceDll) { throw 'Streamline 官方包中没有找到生产版 nvngx_dlss.dll。' }
+
+        $rootFull = [IO.Path]::GetFullPath($expanded).TrimEnd('\', '/')
+        $archiveFiles = @(Get-ChildItem -LiteralPath $expanded -Recurse -File | ForEach-Object {
+            $full = [IO.Path]::GetFullPath($_.FullName)
+            $rel = if ($full.StartsWith($rootFull + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                $full.Substring($rootFull.Length + 1).Replace('\', '/')
+            } else { $_.Name }
+            [pscustomobject]@{ RelativePath = $rel; File = $_ }
+        })
+
+        # DLSS 运行时（既有路径）：精确 bin/x64/nvngx_dlss.dll + bin/x64/nvngx_dlss.license.txt。
+        $dlssDllMatch = @($archiveFiles | Where-Object {
+            $_.RelativePath -match ('(?i)^(?:.*[\\/])?bin[\\/]x64[\\/]' + [regex]::Escape('nvngx_dlss.dll') + '$') -and
+            $_.RelativePath -notmatch '(?i)(^|/)development(/|$)|_artifacts/|Develop_x64'
+        })
+        if ($dlssDllMatch.Count -ne 1) { throw "Streamline 官方包中未唯一匹配生产版 bin/x64/nvngx_dlss.dll（命中 $($dlssDllMatch.Count) 项）。" }
+        $sourceDll = $dlssDllMatch[0].File
         Assert-NvidiaSignedFile -Path $sourceDll.FullName
+
+        $dlssLicenseMatch = @($archiveFiles | Where-Object {
+            $_.RelativePath -match ('(?i)^(?:.*[\\/])?bin[\\/]x64[\\/]' + [regex]::Escape('nvngx_dlss.license.txt') + '$') -and
+            $_.RelativePath -notmatch '(?i)(^|/)development(/|$)|_artifacts/|Develop_x64'
+        })
+        if ($dlssLicenseMatch.Count -ne 1) { throw "Streamline 官方包中未唯一匹配生产版 bin/x64/nvngx_dlss.license.txt（命中 $($dlssLicenseMatch.Count) 项）。" }
+        $sourceDlssLicense = $dlssLicenseMatch[0].File
+
         New-Item -ItemType Directory -Force -Path $dlssRuntime | Out-Null
         Copy-Item -LiteralPath $sourceDll.FullName -Destination (Join-Path $dlssRuntime 'nvngx_dlss.dll') -Force
-        $sourceLicense = Get-ChildItem -LiteralPath $expanded -Recurse -File -Filter 'nvngx_dlss.license.txt' | Select-Object -First 1
-        if ($null -ne $sourceLicense) {
-            Copy-Item -LiteralPath $sourceLicense.FullName -Destination (Join-Path $dlssRuntime 'nvngx_dlss.license.txt') -Force
-        }
+        Copy-Item -LiteralPath $sourceDlssLicense.FullName -Destination (Join-Path $dlssRuntime 'nvngx_dlss.license.txt') -Force
         $dllHash = Get-FileSha256 -Path (Join-Path $dlssRuntime 'nvngx_dlss.dll')
-        Write-Host "nvngx_dlss.dll 已更新 ($($sourceDll.Name), SHA256=$dllHash)" -ForegroundColor Green
-        return [pscustomobject]@{ Tag = $asset.Tag; Asset = $asset.Name; ArchiveSha256 = $archiveHash; DllSha256 = $dllHash }
+        Write-Host "nvngx_dlss.dll 已更新 ($($dlssDllMatch[0].RelativePath), $($sourceDll.Length) B, SHA256=$dllHash)" -ForegroundColor Green
+        Write-Host "nvngx_dlss.license.txt 已更新 ($($dlssLicenseMatch[0].RelativePath), $($sourceDlssLicense.Length) B)" -ForegroundColor Green
+
+        # Streamline 运行时（固定 10 文件：6 DLL + 4 许可/声明，全部 fail-closed）。
+        New-Item -ItemType Directory -Force -Path $dlssStreamlineRuntime | Out-Null
+        $streamlineDllNames = @(
+            'sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll',
+            'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlssg.dll'
+        )
+        $streamlineLicenseSpecs = @(
+            @{ SourcePattern = '(?i)^license\.txt$'; TargetName = 'Streamline-LICENSE.txt' },
+            @{ SourcePattern = '(?i)^3rd-party-licenses\.md$'; TargetName = 'Streamline-3rd-party-licenses.md' },
+            @{ SourcePattern = ('(?i)^(?:.*[\\/])?bin[\\/]x64[\\/]' + [regex]::Escape('nvngx_dlss.license.txt') + '$'); TargetName = 'nvngx_dlss.license.txt' },
+            @{ SourcePattern = ('(?i)^(?:.*[\\/])?bin[\\/]x64[\\/]' + [regex]::Escape('reflex.license.txt') + '$'); TargetName = 'reflex.license.txt' }
+        )
+        $streamlineFiles = [Collections.Generic.List[object]]::new()
+        foreach ($name in $streamlineDllNames) {
+            $pattern = '(?i)^(?:.*[\\/])?bin[\\/]x64[\\/]' + [regex]::Escape($name) + '$'
+            $hits = @($archiveFiles | Where-Object {
+                $_.RelativePath -match $pattern -and
+                $_.RelativePath -notmatch '(?i)(^|/)development(/|$)|_artifacts/|Develop_x64'
+            })
+            if ($hits.Count -ne 1) {
+                throw "Streamline 官方包中未唯一匹配生产版 bin/x64/$name（命中 $($hits.Count) 项）。"
+            }
+            $source = $hits[0].File
+            Assert-NvidiaSignedFile -Path $source.FullName
+            $target = Join-Path $dlssStreamlineRuntime $name
+            Copy-Item -LiteralPath $source.FullName -Destination $target -Force
+            $sha = Get-FileSha256 -Path $target
+            $fileVersion = [string](Get-Item -LiteralPath $target).VersionInfo.FileVersion
+            $streamlineFiles.Add([pscustomobject]@{ Name = $name; Sha256 = $sha; FileVersion = $fileVersion })
+            Write-Host "  $name <- $($hits[0].RelativePath) ($($source.Length) B, FileVersion=$fileVersion, SHA256=$sha)" -ForegroundColor Green
+        }
+        foreach ($spec in $streamlineLicenseSpecs) {
+            $hits = @($archiveFiles | Where-Object {
+                $_.RelativePath -match $spec.SourcePattern -and
+                $_.RelativePath -notmatch '(?i)(^|/)development(/|$)|_artifacts/|Develop_x64'
+            })
+            if ($hits.Count -ne 1) {
+                throw "Streamline 官方包中未唯一匹配许可/声明 $($spec.TargetName)（命中 $($hits.Count) 项）。"
+            }
+            $source = $hits[0].File
+            $target = Join-Path $dlssStreamlineRuntime $spec.TargetName
+            Copy-Item -LiteralPath $source.FullName -Destination $target -Force
+            $sha = Get-FileSha256 -Path $target
+            $streamlineFiles.Add([pscustomobject]@{ Name = $spec.TargetName; Sha256 = $sha; FileVersion = '' })
+            Write-Host "  $($spec.TargetName) <- $($hits[0].RelativePath) ($($source.Length) B, SHA256=$sha)" -ForegroundColor Green
+        }
+        if ($streamlineFiles.Count -ne 10) {
+            throw "Streamline 运行时输出文件数异常：期望 10，实际 $($streamlineFiles.Count)。"
+        }
+        return [pscustomobject]@{
+            Tag           = $streamlineTag
+            Asset         = $streamlineAsset
+            ArchiveSha256 = $archiveHash
+            DllSha256     = $dllHash
+            Streamline    = [pscustomobject]@{
+                Tag           = $streamlineTag
+                Asset         = $streamlineAsset
+                ArchiveSha256 = $archiveHash
+                Files         = @($streamlineFiles)
+            }
+        }
     }
     finally {
         if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
@@ -411,6 +507,26 @@ $versionsJson = ($versions | ConvertTo-Json -Depth 6) + [Environment]::NewLine
 $selfChecks = @()
 if ($Component -in @('All', 'Dlss')) {
     $selfChecks += @{ Path = (Join-Path $dlssRuntime 'nvngx_dlss.dll'); Expected = [string]$versions.dlss.DllSha256; Label = 'nvngx_dlss.dll' }
+    $streamlineNode = $versions.dlss.Streamline
+    if ($null -eq $streamlineNode -or
+        [string]::IsNullOrWhiteSpace([string]$streamlineNode.Tag) -or
+        [string]::IsNullOrWhiteSpace([string]$streamlineNode.Asset) -or
+        [string]::IsNullOrWhiteSpace([string]$streamlineNode.ArchiveSha256)) {
+        throw '清单自检失败：dlss.Streamline 的 Tag / Asset / ArchiveSha256 不全'
+    }
+    $streamlineEntries = @($streamlineNode.Files)
+    if ($streamlineEntries.Count -ne 10) {
+        throw "清单自检失败：dlss.Streamline.Files 应恰好 10 项，实际 $($streamlineEntries.Count) 项"
+    }
+    $seenStreamlineNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in $streamlineEntries) {
+        $name = [string]$entry.Name
+        $expected = [string]$entry.Sha256
+        if ([string]::IsNullOrWhiteSpace($name)) { throw '清单自检失败：dlss.Streamline.Files 存在空 Name' }
+        if (-not $seenStreamlineNames.Add($name)) { throw "清单自检失败：dlss.Streamline.Files 存在重复项 $name" }
+        if ([string]::IsNullOrWhiteSpace($expected)) { throw "清单自检失败：dlss.Streamline.Files 中 $name 缺少 Sha256" }
+        $selfChecks += @{ Path = (Join-Path $dlssStreamlineRuntime $name); Expected = $expected; Label = "Streamline/$name" }
+    }
 }
 if ($Component -in @('All', 'ReShade')) {
     $selfChecks += @{ Path = (Join-Path $reshadeRuntime 'ReShade64.dll'); Expected = [string]$versions.reshade.DllSha256; Label = 'ReShade64.dll' }

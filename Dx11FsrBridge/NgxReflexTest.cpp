@@ -354,6 +354,13 @@ void test_optiscaler_probes_and_conflict()
         CHECK(d4.reason == ConflictReason::OptiscalerFramerateLimit);
         CHECK(std::strcmp(conflict_reason_token(d4.reason), "optiscaler_framerate_limit") == 0);
 
+        // 2026-12-20（Stage B）：ConflictReason::NgxDlssg = 5，token 为 "ngx_dlssg"。
+        // decide_conflict 的输入不含 dlssg 字段（由 set_yielded 主动触发）；确认枚举值、
+        // token 映射与默认分支稳定。
+        CHECK(static_cast<std::uint8_t>(ConflictReason::NgxDlssg) == 5u);
+        CHECK(std::strcmp(conflict_reason_token(ConflictReason::NgxDlssg), "ngx_dlssg") == 0);
+        CHECK(std::strcmp(conflict_reason_token(static_cast<ConflictReason>(99)), "none") == 0);
+
         ConflictProbe all {};
         all.streamline_present = true;
         all.optiscaler_fg_enabled = true;

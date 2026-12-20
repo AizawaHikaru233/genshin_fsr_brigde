@@ -29,6 +29,9 @@
 // 2026-12-20（NGX Reflex Phase 1）：纯标准库头（零 D3D/Win32/NGX），OFF 构型包含同样安全；
 // 所有 ngx_reflex:: 调用点与 optiscaler_reflex_conflict_probe 均在 DX11FSRBRIDGE_ENABLE_NGX 内。
 #include "NgxReflex.h"
+// 2026-12-20（Stage B，NGX DLSS-G Phase 1）：纯标准库头（零 D3D/Win32/NGX），4 构型均可包含；
+// 运行期 ngx_dlssg::* 调用点均在 DX11FSRBRIDGE_ENABLE_NGX && DX11FSRBRIDGE_ENABLE_DLSSG 内。
+#include "NgxDlssG.h"
 #include "Fsr2InputDump.h"
 #include "NameplateOverlay.h"
 // 2026-12-18（实验性角色描边倍率调节）：一次性 DXBC 修补器，仅依赖标准库。
@@ -249,6 +252,9 @@ struct Config
     // 2026-12-20（Phase 2A DX11 原生帧生成）：启用官方 amd_fidelityfx_framegeneration_dx12.dll
     // （隐含启用 D3D12 交换链代理），默认 0；缺少运行时 DLL 或创建失败时自动回退 Phase 1 直出。
     bool ffx12_frame_gen = false;
+    // 2026-12-20（Stage B，NGX DLSS-G Phase 1）：opt-in 开关（默认 false/off）；仅 NGX 后端 +
+    // NVIDIA RTX 且预检通过时启用 Streamline DLSS-G 与 D3D12 代理，失败 fail-open 回退原生。
+    bool ngx_dlssg_on = false;
     // Experimental native-LDR test: rewrite only full-resolution RTV|SRV targets.
     bool native_ldr_final_target_unorm = false;
     // Compresses the spoofed HDR backbuffer to the SDR display range immediately
@@ -1491,6 +1497,35 @@ void uninstall_swapchain_detour_hooks();
 // 2026-12-20（NGX Reflex Phase 1）：首次 Present 激活时由 NgxReflex 运行时回调一次，
 // 定义在 optiscaler_ini_candidates 附近；OFF 构型无消费者，故整块 #if 守卫。
 ngx_reflex::ConflictProbe optiscaler_reflex_conflict_probe();
+#endif
+
+// 2026-12-20（Stage B，NGX DLSS-G Phase 1）：代理建链重入守卫。
+// Streamline 升级工厂/交换链期间若重入 hooked_factory2_create_swap_chain_for_hwnd，
+// 必须直接透传原函数，不得再进代理逻辑或对 Streamline 真实交换链装钩子。
+thread_local bool g_in_d3d12_proxy_create_swapchain = false;
+
+struct ScopedD3D12ProxyCreateGuard
+{
+    bool previous = false;
+    ScopedD3D12ProxyCreateGuard()
+        : previous(g_in_d3d12_proxy_create_swapchain)
+    {
+        g_in_d3d12_proxy_create_swapchain = true;
+    }
+    ~ScopedD3D12ProxyCreateGuard()
+    {
+        g_in_d3d12_proxy_create_swapchain = previous;
+    }
+    ScopedD3D12ProxyCreateGuard(const ScopedD3D12ProxyCreateGuard &) = delete;
+    ScopedD3D12ProxyCreateGuard &operator=(const ScopedD3D12ProxyCreateGuard &) = delete;
+};
+
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+bool dlssg_pool_export_adapter(void *user, void *snapshot_out);
+bool dlssg_completed_fence_adapter(void *user, std::uint64_t &out);
+void dlssg_on_activated_adapter();
+void dlssg_log_adapter(int level, const char *msg);
+ngx_dlssg::PrecheckInput ngx_dlssg_conflict_probe();
 #endif
 
 void volumetric_cloud_unlock_log_sink(const char *line)
@@ -5148,6 +5183,47 @@ void load_config()
         }
     }
     ngx_reflex::set_conflict_probe(&optiscaler_reflex_conflict_probe);
+
+    // ---- NgxDlssg（2026-12-20 增；默认 off）：NVIDIA DLSS-G 帧生成（仅 NGX 后端 + NVIDIA RTX）----
+    // 缺键走默认 L"off"（不告警）；显式空值/非法值/超长截断回退 off 并写入 pending_warnings。
+    // parse_mode 为纯内联函数（4 构型均可编译）；运行期回调仅在 NGX && DLSSG 双宏下注册。
+    {
+        wchar_t dlssg_buf[64] {};
+        const DWORD dlssg_len = GetPrivateProfileStringW(
+            L"Dx11FsrBridge", L"NgxDlssg", L"off", dlssg_buf,
+            static_cast<DWORD>(std::size(dlssg_buf)), config_path.c_str());
+        const bool dlssg_truncated =
+            static_cast<std::size_t>(dlssg_len) >= std::size(dlssg_buf) - 1;
+        const ngx_dlssg::ModeParseResult dlssg_parsed = ngx_dlssg::parse_mode(
+            dlssg_buf, static_cast<std::size_t>(dlssg_len), std::size(dlssg_buf));
+        const bool dlssg_requested = (dlssg_parsed.mode == ngx_dlssg::Mode::On);
+        if (dlssg_parsed.invalid || dlssg_truncated)
+        {
+            // load_config() 跑在 blog::init() 之前，直接写日志会被丢弃，故写入 pending_warnings 延迟回放。
+            g_config.logging.pending_warnings.emplace_back(
+                "ngx_dlssg config_warn reason=mode_invalid raw=" + narrow(dlssg_buf));
+        }
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+        g_config.ngx_dlssg_on = dlssg_requested;
+        ngx::set_dlssg_shared_input(g_config.ngx_dlssg_on);
+        ngx_dlssg::set_pool_exporter(&dlssg_pool_export_adapter, nullptr);
+        ngx_dlssg::set_completed_fence_getter(&dlssg_completed_fence_adapter, nullptr);
+        ngx_dlssg::set_on_activated_callback(&dlssg_on_activated_adapter);
+        ngx_dlssg::set_conflict_probe(&ngx_dlssg_conflict_probe);
+        ngx_dlssg::set_log_callback(&dlssg_log_adapter);
+        ngx::set_dlssg_pre_overlay_notify(&ngx_dlssg::on_post_dispatch_pre_overlay);
+#else
+        // 2026-12-20（Stage B，SDS §3.4）：NGX ON 但 DLSS-G 未编入：on 仅告警并保持关闭，
+        // 不引用任何 ngx_dlssg:: 运行期符号（避免 LNK2019 与空转共享纹理）。
+        g_config.ngx_dlssg_on = false;
+        ngx::set_dlssg_shared_input(false);
+        if (dlssg_requested)
+        {
+            g_config.logging.pending_warnings.emplace_back(
+                "ngx_dlssg config_warn reason=dlssg_not_compiled");
+        }
+#endif
+    }
 #else
     // ---- REQ-08：NGX 未编译进本产物 ----
     // 十三个键里只有 Ffx12Backend 有消费者（后端选择器归 ffx12），其余 12 个 NGX 键在 OFF
@@ -11085,6 +11161,148 @@ ngx_reflex::ConflictProbe optiscaler_reflex_conflict_probe()
 }
 #endif
 
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+// 2026-12-20（Stage B，NGX DLSS-G Phase 1）：回调解耦适配器（由 load_config 注册到 NgxDlssG）。
+bool dlssg_pool_export_adapter(void *user, void *snapshot_out)
+{
+    (void)user;
+    if (snapshot_out == nullptr)
+        return false;
+    return ngx::export_pool_snapshot(*static_cast<ngx::DlssgPoolSnapshot *>(snapshot_out));
+}
+
+bool dlssg_completed_fence_adapter(void *user, std::uint64_t &out)
+{
+    (void)user;
+    return d3d12_proxy::get_d12_completed_value(out);
+}
+
+void dlssg_on_activated_adapter()
+{
+    ngx_reflex::set_yielded();
+}
+
+void dlssg_log_adapter(int level, const char *msg)
+{
+    if (msg == nullptr)
+        return;
+    const std::string line(msg);
+    if (level <= 1)
+        LOG_ERROR(blog::cat::fg, line);
+    else if (level == 2)
+        LOG_WARN(blog::cat::fg, line);
+    else
+        LOG_INFO(blog::cat::fg, line);
+}
+
+// 2026-12-20（Stage B）：NgxDlssg 预检输入探测（仅首次预检调用一次，不在热路径）。
+// in.enabled 必须由本探针填写（NgxDlssG::evaluate_precheck 不覆盖它）。
+ngx_dlssg::PrecheckInput ngx_dlssg_conflict_probe()
+{
+    ngx_dlssg::PrecheckInput in {};
+    in.enabled = g_config.ngx_dlssg_on;
+    in.backend_is_ngx = (ffx12::backend() == ffx12::BackendKind::Ngx);
+    in.vendor_nvidia =
+        (g_adapter_vendor.load(std::memory_order_relaxed) == k_zc_vendor_nvidia);
+
+    // 探测外部 Streamline：排除自身 <BridgeDir>\..\NVIDIA\Streamline\ 目录下的模块。
+    std::wstring own_dir;
+    if (!g_module_dir.empty())
+    {
+        std::wstring tmp =
+            (g_module_dir.parent_path() / L"NVIDIA" / L"Streamline").wstring();
+        for (wchar_t &ch : tmp)
+        {
+            if (ch == L'/')
+                ch = L'\\';
+        }
+        while (!tmp.empty() && tmp.back() == L'\\')
+            tmp.pop_back();
+        tmp += L'\\';
+        own_dir = std::move(tmp);
+    }
+    const wchar_t *const streamline_dlls[] = {
+        L"sl.interposer.dll",
+        L"sl.dlss_g.dll",
+        L"sl.reflex.dll",
+    };
+    for (const wchar_t *dll_name : streamline_dlls)
+    {
+        HMODULE mod = GetModuleHandleW(dll_name);
+        if (mod == nullptr)
+            continue;
+        wchar_t path[MAX_PATH * 4] {};
+        const DWORD len = GetModuleFileNameW(mod, path, static_cast<DWORD>(std::size(path)));
+        if (len == 0 || len >= static_cast<DWORD>(std::size(path)))
+        {
+            in.external_streamline = true;
+            break;
+        }
+        std::wstring full(path, len);
+        for (wchar_t &ch : full)
+        {
+            if (ch == L'/')
+                ch = L'\\';
+        }
+        const bool is_own = !own_dir.empty() && full.size() >= own_dir.size() &&
+                            _wcsnicmp(full.c_str(), own_dir.c_str(), own_dir.size()) == 0;
+        if (!is_own)
+        {
+            in.external_streamline = true;
+            break;
+        }
+    }
+
+    // OptiScaler 冲突探测：仅在 OptiScaler.dll 已实际加载到进程时检查 ini（磁盘残留的
+    // OptiScaler.ini 不应在未加载 OptiScaler 时误触发退让）。
+    // 2026-12-20（E2 实测）：FGInput=dlssg 表示 OptiScaler 主动以桥的 Streamline DLSS-G 为输入，
+    // 此时由 decide_precheck 放行，不再因输出/限帧配置退让。
+    if (GetModuleHandleW(L"OptiScaler.dll") != nullptr)
+    {
+        wchar_t buf[64] {};
+        for (const std::filesystem::path &ini_path : optiscaler_ini_candidates())
+        {
+            std::error_code error;
+            if (!std::filesystem::exists(ini_path, error))
+                continue;
+
+            DWORD len = GetPrivateProfileStringW(
+                L"FrameGen", L"Enabled", L"", buf, static_cast<DWORD>(std::size(buf)),
+                ini_path.c_str());
+            if (ngx_reflex::parse_optiscaler_fg_enabled(
+                    buf, static_cast<std::size_t>(len), std::size(buf)))
+                in.optiscaler_fg_enabled = true;
+
+            len = GetPrivateProfileStringW(
+                L"FrameGen", L"FGInput", L"", buf, static_cast<DWORD>(std::size(buf)),
+                ini_path.c_str());
+            if (ngx_dlssg::parse_optiscaler_fg_input_dlssg(
+                    buf, static_cast<std::size_t>(len), std::size(buf)))
+                in.optiscaler_fg_input_dlssg = true;
+
+            len = GetPrivateProfileStringW(
+                L"FrameGen", L"FGOutput", L"", buf, static_cast<DWORD>(std::size(buf)),
+                ini_path.c_str());
+            if (ngx_reflex::parse_optiscaler_fg_output_active(
+                    buf, static_cast<std::size_t>(len), std::size(buf)))
+                in.optiscaler_fg_output_active = true;
+
+            len = GetPrivateProfileStringW(
+                L"Framerate", L"FramerateLimit", L"0", buf,
+                static_cast<DWORD>(std::size(buf)), ini_path.c_str());
+            if (ngx_reflex::parse_optiscaler_framerate_limit(
+                    buf, static_cast<std::size_t>(len), std::size(buf)))
+                in.optiscaler_framerate_limit = true;
+        }
+    }
+    if (in.optiscaler_fg_input_dlssg)
+    {
+        LOG_INFO(blog::cat::fg, "ngx_dlssg optiscaler_input_passthrough fg_input=dlssg");
+    }
+    return in;
+}
+#endif
+
 bool optiscaler_framegen_value_is_dlssg(const std::wstring &value)
 {
     const std::wstring lower = lower_wstring(value);
@@ -14969,6 +15187,11 @@ bool try_fsr2_translation_draw(
                 d3d12_proxy::notify_midframe_before_backbuffer_write();
                 if (ffx12::dispatch(sdk_in, context, call_params.instance))
                 {
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+                    // 2026-12-20（Stage B，NGX DLSS-G Phase 1）：超分提交成功后锁外通知 NgxDlssG
+                    // （Task 2 内部同帧去重；未激活时仅一次原子读早退）。
+                    ngx_dlssg::on_upscale_submit(&sdk_in, context);
+#endif
                     // ---- 【功能 · B124】① 记下本路**自己的** color 采样来源 ----
                     // ⚠️ 这一行**不是诊断**：它是 B124 归属修法的"输入归属证据"
                     //   （路径 2 的候选选择与多义拒绝的豁免判据 `claim_input_owned` 都读它）
@@ -18664,11 +18887,28 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
     // 2026-11-21（自递归修复）：判空写法同 hooked_present / hooked_factory_create_swap_chain。
     factory2_create_swap_chain_for_hwnd_fn const original_create_swap_chain_for_hwnd = g_original_factory2_create_swap_chain_for_hwnd;
 
-    // 2026-12-20（Phase 1/2A：共享 BackBuffer D3D12 Flip SwapChain 代理与原生 FFX FG，默认关）：
-    // 仅对 D3D11 游戏设备生效；若代理创建失败，fail-open 回退原生 CreateSwapChainForHwnd。
-    if ((g_config.ffx12_d3d12_swapchain || g_config.ffx12_frame_gen) &&
+    // 2026-12-20（Stage B，NGX DLSS-G Phase 1）：代理建链重入直接透传原函数，
+    // 不得再走代理逻辑或对 Streamline 真实交换链安装钩子（不调 set_output_size/install_swapchain_hooks）。
+    if (g_in_d3d12_proxy_create_swapchain)
+    {
+        return original_create_swap_chain_for_hwnd != nullptr
+            ? original_create_swap_chain_for_hwnd(factory, device, hwnd, desc, fullscreen_desc,
+                                                  restrict_to_output, swapchain)
+            : E_FAIL;
+    }
+
+    // 2026-12-20（Phase 1 / 2A / Stage B：共享 BackBuffer D3D12 Flip SwapChain 代理）：
+    // 触发条件：Ffx12D3D12SwapChain=1、Ffx12FrameGen=1 或 NgxDlssg=on（即使 Ffx12D3D12SwapChain=0）。
+    // 仅对 D3D11 游戏设备生效；失败按策略回退普通代理或原生 CreateSwapChainForHwnd（fail-open）。
+    const bool want_proxy =
+        (g_config.ffx12_d3d12_swapchain || g_config.ffx12_frame_gen ||
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+         g_config.ngx_dlssg_on ||
+#endif
+         false) &&
         original_create_swap_chain_for_hwnd != nullptr &&
-        device != nullptr && hwnd != nullptr && effective_desc != nullptr && swapchain != nullptr)
+        device != nullptr && hwnd != nullptr && effective_desc != nullptr && swapchain != nullptr;
+    if (want_proxy)
     {
         ID3D11Device *d11_dev = nullptr;
         if (SUCCEEDED(device->QueryInterface(__uuidof(ID3D11Device),
@@ -18686,60 +18926,203 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             cb.on_size = [](std::uint32_t w, std::uint32_t h) {
                 set_output_size(w, h, "D3D12ProxySwapChain");
             };
-            cb.enable_frame_gen = g_config.ffx12_frame_gen;
-            cb.fg_dll_dir = g_module_dir.wstring();
-            d3d12_proxy::CreateResult res {};
-            const HRESULT proxy_hr = d3d12_proxy::create_swap_chain_for_hwnd(
-                factory, original_create_swap_chain_for_hwnd, d11_dev, hwnd,
-                effective_desc, fullscreen_desc, restrict_to_output, cb, res);
-            d11_dev->Release();
-            if (SUCCEEDED(proxy_hr) && res.proxy_swapchain != nullptr)
+            bool dlssg_streamline_allowed = false;
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+            if (g_config.ngx_dlssg_on)
             {
-                if (res.d12_device != nullptr)
+                // 幂等路由，确保 backend() 与 g_adapter_vendor 已落位后再做唯一一次预检。
+                route_from_d3d11_device(d11_dev);
+                dlssg_streamline_allowed = ngx_dlssg::precheck_allow();
+                if (!dlssg_streamline_allowed)
+                    ngx::set_dlssg_shared_input(false);
+            }
+#endif
+            // 与 Streamline 互斥：NgxDlssg 生效时不启用 FFX FrameGen 交换链。
+            const bool want_fg = g_config.ffx12_frame_gen && !dlssg_streamline_allowed;
+            cb.enable_frame_gen = want_fg;
+            cb.fg_dll_dir = g_module_dir.wstring();
+            bool handled_proxy = false;
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+            if (dlssg_streamline_allowed)
+            {
+                cb.streamline.user = nullptr;
+                cb.streamline.create_swapchain = [](void * /*user*/,
+                                                    IDXGIFactory2 *native_factory,
+                                                    ID3D12Device *native_d12,
+                                                    const DXGI_SWAP_CHAIN_DESC1 *d12_desc,
+                                                    HWND hwnd_in,
+                                                    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fs_desc,
+                                                    IDXGIOutput *restrict_out,
+                                                    ID3D12Device **out_proxy_d12,
+                                                    ID3D12CommandQueue **out_proxy_queue,
+                                                    IDXGIFactory2 **out_proxy_factory,
+                                                    IDXGISwapChain1 **out_real_sc,
+                                                    HRESULT *out_hr) -> bool {
+                    void *p_d12 = nullptr;
+                    void *p_queue = nullptr;
+                    void *p_factory = nullptr;
+                    void *p_sc = nullptr;
+                    std::int32_t hr32 = static_cast<std::int32_t>(E_FAIL);
+                    const bool ok = ngx_dlssg::init_streamline_swapchain(
+                        native_factory, native_d12, d12_desc, hwnd_in, fs_desc, restrict_out,
+                        &p_d12, &p_queue, &p_factory, &p_sc, &hr32);
+                    if (out_proxy_d12 != nullptr)
+                        *out_proxy_d12 = static_cast<ID3D12Device *>(p_d12);
+                    if (out_proxy_queue != nullptr)
+                        *out_proxy_queue = static_cast<ID3D12CommandQueue *>(p_queue);
+                    if (out_proxy_factory != nullptr)
+                        *out_proxy_factory = static_cast<IDXGIFactory2 *>(p_factory);
+                    if (out_real_sc != nullptr)
+                        *out_real_sc = static_cast<IDXGISwapChain1 *>(p_sc);
+                    if (out_hr != nullptr)
+                        *out_hr = static_cast<HRESULT>(hr32);
+                    return ok;
+                };
+                cb.streamline.on_present_pre = [](void * /*user*/, void *proxy) {
+                    ngx_dlssg::on_present_pre(proxy);
+                };
+                cb.streamline.on_present_post = [](void * /*user*/, void *proxy,
+                                                   std::int32_t present_hr,
+                                                   std::uint64_t v_post) {
+                    ngx_dlssg::on_present_post(proxy, present_hr, v_post);
+                };
+                cb.streamline.on_suspend_pre = [](void * /*user*/, void * /*proxy*/,
+                                                  const char *reason) {
+                    ngx_dlssg::on_suspend_pre(reason);
+                };
+                cb.streamline.on_state_post = [](void * /*user*/, void * /*proxy*/, bool ok,
+                                                 std::uint32_t w, std::uint32_t h,
+                                                 std::uint32_t fmt) {
+                    ngx_dlssg::on_state_post(ok, w, h, fmt);
+                };
+                cb.streamline.on_destroy = [](void * /*user*/, void * /*proxy*/) {
+                    ngx_dlssg::on_destroy();
+                };
+                cb.streamline.get_d12_completed_value = [](void * /*user*/,
+                                                           std::uint64_t &out) -> bool {
+                    return d3d12_proxy::get_d12_completed_value(out);
+                };
+
+                d3d12_proxy::CreateResult res {};
+                HRESULT proxy_hr = E_FAIL;
                 {
-                    ffx12::set_external_d3d12_device(res.d12_device);
-                    res.d12_device->Release();
+                    ScopedD3D12ProxyCreateGuard guard;
+                    proxy_hr = d3d12_proxy::create_swap_chain_for_hwnd(
+                        factory, original_create_swap_chain_for_hwnd, d11_dev, hwnd,
+                        effective_desc, fullscreen_desc, restrict_to_output, cb, res);
                 }
-                if (d3d12_proxy::is_frame_gen_active())
+                if (SUCCEEDED(proxy_hr) && res.proxy_swapchain != nullptr)
                 {
-                    ffx12::set_fg_frame_export_callback([](const ffx12::FgSharedFrameExport &ex) {
-                        d3d12_proxy::FgFrameData fd {};
-                        fd.depth = ex.depth;
-                        fd.motion_vectors = ex.motion_vectors;
-                        fd.depth_format = static_cast<DXGI_FORMAT>(ex.depth_format);
-                        fd.mv_format = static_cast<DXGI_FORMAT>(ex.mv_format);
-                        fd.upscale_fence = ex.fence;
-                        fd.upscale_fence_value = ex.fence_value;
-                        fd.render_width = ex.render_w;
-                        fd.render_height = ex.render_h;
-                        fd.jitter_x = ex.jitter_x;
-                        fd.jitter_y = ex.jitter_y;
-                        fd.mv_scale_x = ex.motion_scale_x;
-                        fd.mv_scale_y = ex.motion_scale_y;
-                        fd.frame_time_delta_ms = ex.frame_time_delta_ms;
-                        fd.camera_near = ex.camera_near;
-                        fd.camera_far = ex.camera_far;
-                        fd.camera_fov_vertical = ex.camera_fov_vertical;
-                        fd.reset = ex.reset;
-                        fd.valid = true;
-                        d3d12_proxy::submit_midframe_fg_data(fd);
-                    });
+                    // 在释放 d11_dev / res.d12_device 前通知 NgxDlssG（内部 AddRef）。
+                    ngx_dlssg::on_swapchain_created(
+                        d11_dev, res.d12_device,
+                        static_cast<IDXGISwapChain1 *>(res.proxy_swapchain));
+                    if (res.d12_device != nullptr)
+                    {
+                        ffx12::set_external_d3d12_device(res.d12_device);
+                        res.d12_device->Release();
+                        res.d12_device = nullptr;
+                    }
+                    *swapchain = res.proxy_swapchain;
+                    set_output_size(effective_desc->Width, effective_desc->Height,
+                                    "CreateSwapChainForHwnd(D3D12Proxy)");
+                    LOG_INFO(blog::cat::core,
+                             "hooked CreateSwapChainForHwnd d3d12_proxy=1 streamline=1 size=" +
+                                 std::to_string(effective_desc->Width) + "x" +
+                                 std::to_string(effective_desc->Height));
+                    handled_proxy = true;
                 }
                 else
                 {
-                    ffx12::set_fg_frame_export_callback(nullptr);
+                    if (res.d12_device != nullptr)
+                    {
+                        res.d12_device->Release();
+                        res.d12_device = nullptr;
+                    }
+                    LOG_WARN(blog::cat::core,
+                             "d3d12_swapchain_proxy failed hr=" +
+                                 hex64(static_cast<std::uint32_t>(proxy_hr)) +
+                                 " streamline=1 fallback=" +
+                                 (g_config.ffx12_d3d12_swapchain ? "plain_proxy" : "native_d3d11"));
+                    // Streamline 建链失败 fail-open：绝不调 on_swapchain_created/set_yielded；
+                    // 清空 Streamline 钩子；若 Ffx12D3D12SwapChain=1 则走下方普通代理重试，
+                    // 否则回落原生 D3D11 并关闭共享输入请求。
+                    cb.streamline = d3d12_proxy::StreamlineHooks {};
+                    ngx::set_dlssg_shared_input(false);
                 }
-                *swapchain = res.proxy_swapchain;
-                set_output_size(effective_desc->Width, effective_desc->Height,
-                                "CreateSwapChainForHwnd(D3D12Proxy)");
-                LOG_INFO(blog::cat::core, "hooked CreateSwapChainForHwnd d3d12_proxy=1 fg=" +
-                    std::to_string(d3d12_proxy::is_frame_gen_active() ? 1 : 0) +
-                    " size=" + std::to_string(effective_desc->Width) + "x" +
-                    std::to_string(effective_desc->Height));
-                return S_OK;
             }
-            LOG_WARN(blog::cat::core, "d3d12_swapchain_proxy failed hr=" +
-                hex64(static_cast<std::uint32_t>(proxy_hr)) + " fallback=native_d3d11");
+#endif
+            if (!handled_proxy && (g_config.ffx12_d3d12_swapchain || want_fg))
+            {
+                // 普通非 Streamline 代理（既有路径，或 Streamline 失败/预检拒绝后的重试）。
+                d3d12_proxy::CreateResult res {};
+                HRESULT proxy_hr = E_FAIL;
+                {
+                    ScopedD3D12ProxyCreateGuard guard;
+                    proxy_hr = d3d12_proxy::create_swap_chain_for_hwnd(
+                        factory, original_create_swap_chain_for_hwnd, d11_dev, hwnd,
+                        effective_desc, fullscreen_desc, restrict_to_output, cb, res);
+                }
+                if (SUCCEEDED(proxy_hr) && res.proxy_swapchain != nullptr)
+                {
+                    if (res.d12_device != nullptr)
+                    {
+                        ffx12::set_external_d3d12_device(res.d12_device);
+                        res.d12_device->Release();
+                        res.d12_device = nullptr;
+                    }
+                    if (want_fg && d3d12_proxy::is_frame_gen_active())
+                    {
+                        ffx12::set_fg_frame_export_callback([](const ffx12::FgSharedFrameExport &ex) {
+                            d3d12_proxy::FgFrameData fd {};
+                            fd.depth = ex.depth;
+                            fd.motion_vectors = ex.motion_vectors;
+                            fd.depth_format = static_cast<DXGI_FORMAT>(ex.depth_format);
+                            fd.mv_format = static_cast<DXGI_FORMAT>(ex.mv_format);
+                            fd.upscale_fence = ex.fence;
+                            fd.upscale_fence_value = ex.fence_value;
+                            fd.render_width = ex.render_w;
+                            fd.render_height = ex.render_h;
+                            fd.jitter_x = ex.jitter_x;
+                            fd.jitter_y = ex.jitter_y;
+                            fd.mv_scale_x = ex.motion_scale_x;
+                            fd.mv_scale_y = ex.motion_scale_y;
+                            fd.frame_time_delta_ms = ex.frame_time_delta_ms;
+                            fd.camera_near = ex.camera_near;
+                            fd.camera_far = ex.camera_far;
+                            fd.camera_fov_vertical = ex.camera_fov_vertical;
+                            fd.reset = ex.reset;
+                            fd.valid = true;
+                            d3d12_proxy::submit_midframe_fg_data(fd);
+                        });
+                    }
+                    else
+                    {
+                        ffx12::set_fg_frame_export_callback(nullptr);
+                    }
+                    *swapchain = res.proxy_swapchain;
+                    set_output_size(effective_desc->Width, effective_desc->Height,
+                                    "CreateSwapChainForHwnd(D3D12Proxy)");
+                    LOG_INFO(blog::cat::core, "hooked CreateSwapChainForHwnd d3d12_proxy=1 fg=" +
+                        std::to_string(d3d12_proxy::is_frame_gen_active() ? 1 : 0) +
+                        " size=" + std::to_string(effective_desc->Width) + "x" +
+                        std::to_string(effective_desc->Height));
+                    handled_proxy = true;
+                }
+                else
+                {
+                    if (res.d12_device != nullptr)
+                    {
+                        res.d12_device->Release();
+                        res.d12_device = nullptr;
+                    }
+                    LOG_WARN(blog::cat::core, "d3d12_swapchain_proxy failed hr=" +
+                        hex64(static_cast<std::uint32_t>(proxy_hr)) + " fallback=native_d3d11");
+                }
+            }
+            d11_dev->Release();
+            if (handled_proxy)
+                return S_OK;
         }
     }
 
@@ -20120,17 +20503,25 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         if (reserved != nullptr)
         {
             ffx12::set_process_exiting();
+            d3d12_proxy::detach_on_process_exit();
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
             ngx::detach_on_process_exit();
             ngx_reflex::detach_on_process_exit();
+#endif
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+            ngx_dlssg::detach_on_process_exit();
 #endif
             sampler_mip_bias::detach_on_process_exit();
         }
         else
         {
             uninstall_swapchain_detour_hooks();
+            d3d12_proxy::detach_on_process_exit();
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
             ngx_reflex::shutdown();
+#endif
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+            ngx_dlssg::shutdown();
 #endif
             volumetric_cloud_unlock::uninstall();
             // 无锁原子交换 + 校验后 memcpy 还原，满足 loader-lock 纪律。

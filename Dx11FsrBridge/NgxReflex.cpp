@@ -304,7 +304,8 @@ bool resolve_symbols(PFN_QueryInterface query, ResolvedApi &api, unsigned long &
 
 bool try_arm(void *swapchain)
 {
-    if (swapchain == nullptr || g_exiting.load(std::memory_order_acquire))
+    if (swapchain == nullptr || g_exiting.load(std::memory_order_acquire) ||
+        g_yielded.load(std::memory_order_acquire))
         return false;
     if (g_activation_claimed.exchange(true, std::memory_order_acq_rel))
         return false;
@@ -437,12 +438,17 @@ bool try_arm(void *swapchain)
     const unsigned int cpl_vsync = status_ok ? static_cast<unsigned int>(status.bCplVsyncOn) : 0u;
 
     // 7) 提交运行态（短状态锁内只赋值；旧设备未提前释放，且在锁外析构）。
+    // 2026-12-20（Stage B，SDS §3.3）：锁内复查 g_exiting / g_yielded；
+    // g_exiting 时不得调用 SetSleepMode/NvAPI_Unload/FreeLibrary（loader-lock 纪律）；
+    // !g_exiting && g_yielded 时锁外撤销刚设置的驱动 sleep mode 并释放已初始化 API。
     bool exiting = false;
+    bool yielded = false;
     ComPtr<ID3D11Device> old_device;
     {
         std::lock_guard lock(g_mutex);
         exiting = g_exiting.load(std::memory_order_acquire);
-        if (!exiting)
+        yielded = g_yielded.load(std::memory_order_acquire);
+        if (!exiting && !yielded)
         {
             g_api = api;
             old_device.Attach(g_device.Detach());
@@ -459,6 +465,12 @@ bool try_arm(void *swapchain)
     {
         // 2026-12-20（loader-lock 纪律）：激活与退出竞态时不调 SetSleepMode/NvAPI_Unload/FreeLibrary
         // （DllMain 已持有加载器锁），进程正在结束，资源交由 OS/驱动回收。
+        return false;
+    }
+    if (yielded)
+    {
+        sleep_mode_disable_call(next.Get(), api.set_sleep_mode);
+        release_initialized_api();
         return false;
     }
 
@@ -591,8 +603,45 @@ void set_conflict_probe(ConflictProbeFn probe) noexcept
     g_conflict_probe.store(probe, std::memory_order_release);
 }
 
+// 2026-12-20（Stage B，SDS §3.3）：DLSS-G 激活接管后让 NgxReflex 自动退让。
+// 幂等：仅首次打 yield 日志；若竞态中已 armed 且未退出，按 FailurePlan 模式锁外关闭驱动 sleep mode。
+void set_yielded() noexcept
+{
+    if (!g_yielded.exchange(true, std::memory_order_acq_rel))
+    {
+        const bool armed_now = g_armed.load(std::memory_order_acquire);
+        LOG_INFO(blog::cat::upscale,
+                 std::string("ngx_reflex yield reason=ngx_dlssg armed=") +
+                     (armed_now ? "1" : "0"));
+    }
+
+    FailurePlan plan {};
+    {
+        std::lock_guard lock(g_mutex);
+        if (g_armed.load(std::memory_order_relaxed) &&
+            !g_exiting.load(std::memory_order_relaxed))
+        {
+            g_armed.store(false, std::memory_order_release);
+            g_disabled.store(true, std::memory_order_release);
+            plan.active = true;
+            plan.reason = "ngx_dlssg";
+            if (g_sleep_mode_enabled)
+            {
+                g_sleep_mode_enabled = false;
+                plan.do_disable_sleep_mode = true;
+                plan.device = g_device;
+                plan.set_sleep_mode = g_api.set_sleep_mode;
+            }
+        }
+    }
+    if (plan.active)
+        execute_failure_plan(plan);
+}
+
 void on_upscale_submit() noexcept
 {
+    if (g_yielded.load(std::memory_order_acquire))
+        return;
     if (!g_armed.load(std::memory_order_acquire))
         return;
     FailurePlan plan {};
@@ -634,6 +683,8 @@ void on_resize(void *swapchain) noexcept
 
 void on_present_pre(void *swapchain) noexcept
 {
+    if (g_yielded.load(std::memory_order_acquire))
+        return;
     if (!requested())
         return;
     if (swapchain == nullptr)
@@ -680,6 +731,8 @@ void on_present_pre(void *swapchain) noexcept
 void on_present_post(void *swapchain, std::int32_t present_hr) noexcept
 {
     (void)swapchain;
+    if (g_yielded.load(std::memory_order_acquire))
+        return;
     if (!g_armed.load(std::memory_order_acquire))
         return;
     FailurePlan failure {};

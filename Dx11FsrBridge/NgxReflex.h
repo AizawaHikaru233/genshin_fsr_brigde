@@ -214,6 +214,7 @@ enum class ConflictReason : std::uint8_t
     OptiscalerFg = 2,
     OptiscalerFgOutput = 3,
     OptiscalerFramerateLimit = 4,
+    NgxDlssg = 5, // 2026-12-20（Stage B）：DLSS-G 激活后主动退让（由 set_yielded 触发）
 };
 
 struct ConflictDecision
@@ -248,6 +249,8 @@ inline const char *conflict_reason_token(ConflictReason reason) noexcept
             return "optiscaler_fg_output";
         case ConflictReason::OptiscalerFramerateLimit:
             return "optiscaler_framerate_limit";
+        case ConflictReason::NgxDlssg:
+            return "ngx_dlssg";
         default:
             return "none";
     }
@@ -489,6 +492,8 @@ using ConflictProbeFn = ConflictProbe (*)();
 void set_mode(Mode mode) noexcept;
 bool requested() noexcept;
 void set_conflict_probe(ConflictProbeFn probe) noexcept;
+// 2026-12-20（Stage B）：DLSS-G（Streamline）激活接管后让 NgxReflex 退让（幂等、可在锁外调用）。
+void set_yielded() noexcept;
 
 void on_present_pre(void *swapchain) noexcept;
 void on_present_post(void *swapchain, std::int32_t present_hr) noexcept;
