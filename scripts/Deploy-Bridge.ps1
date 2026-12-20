@@ -55,7 +55,7 @@ $routes = @()
 #    已从发布版整块剔除：本清单与发布模板都不再包含它们；需要诊断请用开发构建。
 #    Diagnostic keys are excluded from the release build - do not add them back here.
 #
-# ⚠️ 五个**故意不写**的例外：
+# ⚠️ 以下**故意不写进 `$configValues`** 的例外：
 #    · Ffx12AsyncUpscale / Ffx12ComputeQueue —— 由安装器 / 芙芙启动器按显卡自动写入（RDNA2→0、其他→1），
 #      本脚本写死 1 会与它的按显卡判定打架；缺键时代码缺省分别为 1 / 1，且同步模式下 Ffx12ComputeQueue 自动走 DIRECT；
 #    · Ffx12DllPath     —— 路径键：留空即"随包 payload\AMD 的 SDK"，本脚本不覆盖
@@ -72,6 +72,9 @@ $routes = @()
 #      掐断该功能的现场样本通道；键缺失时代码内建缺省 0，故不写也安全。
 #    · RenderScaleScales —— 9 档自定义渲染精度（可经 ini 或安装器修改）；绝不能每次部署写死默认值盖子用户自定义，
 #      仅当目标 ini 缺失该键时由 Set-IniValueIfMissing 补写默认 0.5,0.6,0.7,0.8,0.9,1.0,1.2,1.5,2.0。
+#    · NgxReflex —— NVIDIA Reflex 低延迟 opt-in 键（默认 off）：写死会抹掉用户手改的 on/boost；与
+#      RenderScaleScales 相同改用 Set-IniValueIfMissing（沿用既有全文件扫键实现：目标 ini 已有该键即不动，
+#      缺键才补写 off 到 [Dx11FsrBridge] 段）；本次新增的 opt-in 键仅 NgxReflex 这一项。
 $configValues = [ordered]@{
     # ---- 1. 核心功能 / Core features ----
     'Enabled'                   = '1'
@@ -330,12 +333,14 @@ foreach ($route in $routes) {
         Copy-Item -LiteralPath $ini -Destination (Join-Path $dir "Dx11FsrBridge.ini.bak-$stamp") -Force
         foreach ($k in $configValues.Keys) { Set-IniValue -Path $ini -Key $k -Value $configValues[$k] }
         Set-IniValueIfMissing -Path $ini -Key 'RenderScaleScales' -Value '0.5,0.6,0.7,0.8,0.9,1.0,1.2,1.5,2.0'
+        Set-IniValueIfMissing -Path $ini -Key 'NgxReflex' -Value 'off'
         $added = Add-LogSection -Path $ini
         # 重置模板同步（否则 FufuLauncher 的 reset_file 会把配置打回没有探针的版本）
         if (Test-Path -LiteralPath $defIni) {
             Copy-Item -LiteralPath $defIni -Destination "$defIni.bak-$stamp" -Force
             foreach ($k in $configValues.Keys) { Set-IniValue -Path $defIni -Key $k -Value $configValues[$k] }
             Set-IniValueIfMissing -Path $defIni -Key 'RenderScaleScales' -Value '0.5,0.6,0.7,0.8,0.9,1.0,1.2,1.5,2.0'
+            Set-IniValueIfMissing -Path $defIni -Key 'NgxReflex' -Value 'off'
             [void](Add-LogSection -Path $defIni)
             $cfgNote = if ($added) { 'config 已改（含新增 [Log] 段）+ default_config 同步' } else { 'config 已改 + default_config 同步' }
         } else {

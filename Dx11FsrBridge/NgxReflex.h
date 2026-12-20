@@ -1,0 +1,502 @@
+#pragma once
+
+// NgxReflex.h —— NVIDIA Reflex 低延迟 Phase 1 的纯逻辑层（零 D3D / Win32 / NVAPI 依赖）。
+//
+// 2026-12-20（Phase 1）：把配置解析、OptiScaler/Streamline 冲突判据、NVAPI ABI 结构、
+// 帧标记状态机与失败锁存状态机全部放在这个只依赖标准 C++ 头的头文件里，供：
+//   1) 生产运行期（NgxReflex.cpp）直接委托调用，避免「测试一份、生产另一份」漂移；
+//   2) NgxReflexTest.cpp 在无 GPU / 无 Windows / 无 NVAPI 下穷举验证。
+//
+// 证据口径（2026-12-20 实机 nvapi64.dll 32.0.16.2147 探测）：
+//   - NV_SET_SLEEP_MODE_PARAMS_V1 44 B（version=0x1002C）
+//   - NV_GET_SLEEP_STATUS_PARAMS_V1 136 B（version=0x10088；132 B 实测返回 -9）
+//   - NV_LATENCY_MARKER_PARAMS_V1 88 B（version=0x10058；80 B 实测返回 -9）
+//   - LatencyMarker 只发 0..5（6=INPUT_SAMPLE 已被 Streamline 标为废弃）。
+//
+// 为什么不 include <Windows.h>/<d3d11.h>：本头被 Dx11FsrBridge.cpp 无条件包含（含 NGX OFF
+// 构型），且测试 target 不链接 D3D/Win32；运行期接口用不透明 `void *swapchain` 与
+// `std::int32_t present_hr`（负值等价 FAILED()，不引入 Windows 头）。
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cwchar>
+#include <type_traits>
+
+namespace ngx_reflex
+{
+
+// ---- 配置模式（NgxReflex=off/on/boost，兼容数字 0/1/2）----
+enum class Mode : std::uint8_t
+{
+    Off = 0,
+    On = 1,
+    Boost = 2,
+};
+
+struct ModeParseResult
+{
+    Mode mode = Mode::Off;
+    bool invalid = false;
+};
+
+// 仅匹配 6 个纯 ASCII 空白字符，避免 std::iswspace 受 C locale 影响或放行全角空白。
+inline constexpr bool is_ascii_space(wchar_t ch) noexcept
+{
+    return ch == L' ' || ch == L'\t' || ch == L'\r' || ch == L'\n' || ch == L'\v' || ch == L'\f';
+}
+
+// ASCII 大小写无关比较（[first, last) 与以 NUL 结尾的纯 ASCII 字面量）。
+inline bool span_equals_ascii_ci(const wchar_t *buf, std::size_t first, std::size_t last,
+                                 const wchar_t *literal) noexcept
+{
+    std::size_t i = first;
+    std::size_t j = 0;
+    while (i < last && literal[j] != L'\0')
+    {
+        wchar_t c = buf[i];
+        if (c >= L'A' && c <= L'Z')
+            c = static_cast<wchar_t>(c - L'A' + L'a');
+        if (c != literal[j])
+            return false;
+        ++i;
+        ++j;
+    }
+    return i == last && literal[j] == L'\0';
+}
+
+// 去掉两侧 ASCII 空白后的区间；空指针/空区间返回 false。
+// 截断态（count >= buf_cap）只读 [0, buf_cap-1)，避免越界。
+inline bool trimmed_span(const wchar_t *buf, std::size_t count, std::size_t buf_cap,
+                         std::size_t &first, std::size_t &last) noexcept
+{
+    if (buf == nullptr || buf_cap == 0)
+        return false;
+    std::size_t len = count;
+    if (len >= buf_cap)
+        len = buf_cap - 1;
+    first = 0;
+    last = len;
+    while (first < last && is_ascii_space(buf[first]))
+        ++first;
+    while (last > first && is_ascii_space(buf[last - 1]))
+        --last;
+    return first < last;
+}
+
+// 解析 NgxReflex：
+//   - 缺键由调用方用默认值 L"off" 传入 → 合法 Off；
+//   - 显式空串 / 全空白 / 非法 token / 超长截断（count >= buf_cap - 1）→ invalid=true + Off；
+//   - 接受（trim + ASCII 大小写无关）：off/0、on/1、boost/2。
+inline ModeParseResult parse_mode(const wchar_t *buf, std::size_t count, std::size_t buf_cap) noexcept
+{
+    ModeParseResult result {};
+    if (buf == nullptr || buf_cap < 3 || count == 0 || count >= buf_cap - 1)
+    {
+        result.invalid = true;
+        return result;
+    }
+    if (buf[count] != L'\0')
+    {
+        result.invalid = true;
+        return result;
+    }
+    std::size_t first = 0;
+    std::size_t last = 0;
+    if (!trimmed_span(buf, count, buf_cap, first, last))
+    {
+        result.invalid = true;
+        return result;
+    }
+    if (span_equals_ascii_ci(buf, first, last, L"off") ||
+        span_equals_ascii_ci(buf, first, last, L"0"))
+    {
+        result.mode = Mode::Off;
+        return result;
+    }
+    if (span_equals_ascii_ci(buf, first, last, L"on") ||
+        span_equals_ascii_ci(buf, first, last, L"1"))
+    {
+        result.mode = Mode::On;
+        return result;
+    }
+    if (span_equals_ascii_ci(buf, first, last, L"boost") ||
+        span_equals_ascii_ci(buf, first, last, L"2"))
+    {
+        result.mode = Mode::Boost;
+        return result;
+    }
+    result.mode = Mode::Off;
+    result.invalid = true;
+    return result;
+}
+
+// ---- OptiScaler / Streamline 冲突探测（纯解析）----
+// [FrameGen] Enabled：1/true/on/yes（trim + ASCII 大小写无关）才视为启用；
+// 其余（含空/0/false/auto）一律 false，避免误判冲突而白白退让。
+inline bool parse_optiscaler_fg_enabled(const wchar_t *buf, std::size_t count, std::size_t buf_cap) noexcept
+{
+    std::size_t first = 0;
+    std::size_t last = 0;
+    if (!trimmed_span(buf, count, buf_cap, first, last))
+        return false;
+    return span_equals_ascii_ci(buf, first, last, L"1") ||
+           span_equals_ascii_ci(buf, first, last, L"true") ||
+           span_equals_ascii_ci(buf, first, last, L"on") ||
+           span_equals_ascii_ci(buf, first, last, L"yes");
+}
+
+// [FrameGen] FGOutput：缺键/空串/空白/auto/nofg（大小写无关）视为无 FrameGen 冲突；
+// 其余任何非空值（dlssg/dlssgWithNvngx/fsrfg/xefg/...）视为启用并退让。
+inline bool parse_optiscaler_fg_output_active(
+    const wchar_t *buf, std::size_t count, std::size_t buf_cap) noexcept
+{
+    std::size_t first = 0;
+    std::size_t last = 0;
+    if (!trimmed_span(buf, count, buf_cap, first, last))
+        return false;
+    if (span_equals_ascii_ci(buf, first, last, L"auto") ||
+        span_equals_ascii_ci(buf, first, last, L"nofg"))
+        return false;
+    return true;
+}
+
+// [Framerate] FramerateLimit：仅接受无符号十进制正数（可带小数），值 > 0 才冲突；
+// 0/0.0/负数/off/auto/非数字一律 false。
+inline bool parse_optiscaler_framerate_limit(
+    const wchar_t *buf, std::size_t count, std::size_t buf_cap) noexcept
+{
+    std::size_t first = 0;
+    std::size_t last = 0;
+    if (!trimmed_span(buf, count, buf_cap, first, last))
+        return false;
+    std::size_t i = first;
+    if (buf[i] == L'-')
+        return false;
+    if (buf[i] == L'+')
+        ++i;
+    bool has_digit = false;
+    bool has_dot = false;
+    bool positive = false;
+    for (; i < last; ++i)
+    {
+        const wchar_t c = buf[i];
+        if (c >= L'0' && c <= L'9')
+        {
+            has_digit = true;
+            if (c != L'0')
+                positive = true;
+        }
+        else if (c == L'.' && !has_dot)
+        {
+            has_dot = true;
+        }
+        else
+        {
+            return false;
+        }
+    }
+    return has_digit && positive;
+}
+
+struct ConflictProbe
+{
+    bool streamline_present = false;
+    bool optiscaler_fg_enabled = false;
+    bool optiscaler_fg_output_active = false;
+    bool optiscaler_framerate_limit = false;
+};
+
+enum class ConflictReason : std::uint8_t
+{
+    None = 0,
+    Streamline = 1,
+    OptiscalerFg = 2,
+    OptiscalerFgOutput = 3,
+    OptiscalerFramerateLimit = 4,
+};
+
+struct ConflictDecision
+{
+    bool yield = false;
+    ConflictReason reason = ConflictReason::None;
+};
+
+// 优先级：Streamline DLL > OptiScaler FG Enabled > FGOutput 非空且非 auto/nofg > FramerateLimit 正值。
+inline ConflictDecision decide_conflict(const ConflictProbe &probe) noexcept
+{
+    if (probe.streamline_present)
+        return {true, ConflictReason::Streamline};
+    if (probe.optiscaler_fg_enabled)
+        return {true, ConflictReason::OptiscalerFg};
+    if (probe.optiscaler_fg_output_active)
+        return {true, ConflictReason::OptiscalerFgOutput};
+    if (probe.optiscaler_framerate_limit)
+        return {true, ConflictReason::OptiscalerFramerateLimit};
+    return {false, ConflictReason::None};
+}
+
+inline const char *conflict_reason_token(ConflictReason reason) noexcept
+{
+    switch (reason)
+    {
+        case ConflictReason::Streamline:
+            return "streamline";
+        case ConflictReason::OptiscalerFg:
+            return "optiscaler_fg";
+        case ConflictReason::OptiscalerFgOutput:
+            return "optiscaler_fg_output";
+        case ConflictReason::OptiscalerFramerateLimit:
+            return "optiscaler_framerate_limit";
+        default:
+            return "none";
+    }
+}
+
+// ---- NVIDIA Reflex 延迟标记（Phase 1 只发 0..5；6=INPUT_SAMPLE 已废弃）----
+enum class LatencyMarker : std::uint32_t
+{
+    SimulationStart = 0,
+    SimulationEnd = 1,
+    RenderSubmitStart = 2,
+    RenderSubmitEnd = 3,
+    PresentStart = 4,
+    PresentEnd = 5,
+};
+
+// ---- NVAPI ABI POD 结构（2026-12-20 实测尺寸与版本常量）----
+// NV_SET_SLEEP_MODE_PARAMS_V1（44 B，0x1002C）
+struct SleepModeParams
+{
+    std::uint32_t version;
+    std::uint8_t bLowLatencyMode;
+    std::uint8_t bLowLatencyBoost;
+    std::uint32_t minimumIntervalUs;
+    std::uint8_t bUseMarkersToOptimize;
+    std::uint8_t rsvd[31];
+};
+
+// NV_GET_SLEEP_STATUS_PARAMS_V1（136 B，0x10088；实测 132 B 返回 -9）
+struct SleepStatusParams
+{
+    std::uint32_t version;
+    std::uint8_t bLowLatencyMode;
+    std::uint8_t bFsVrr;
+    std::uint8_t bCplVsyncOn;
+    std::uint8_t rsvd[129];
+};
+
+// NV_LATENCY_MARKER_PARAMS_V1（88 B，0x10058；实测 80 B 返回 -9）
+// 注意：version 后与 rsvd 后有 4 B 隐式填充（x64 下 uint64_t 8 字节对齐），
+// static_assert 钉住 sizeof/offsetof，防止换编译器/字段顺序变化静默坏 ABI。
+struct LatencyMarkerParams
+{
+    std::uint32_t version;
+    std::uint64_t frameID;
+    std::uint32_t markerType;
+    std::uint8_t rsvd[64];
+};
+
+inline constexpr std::uint32_t kSleepModeParamsVersion = sizeof(SleepModeParams) | (1u << 16);
+inline constexpr std::uint32_t kSleepStatusParamsVersion = sizeof(SleepStatusParams) | (1u << 16);
+inline constexpr std::uint32_t kLatencyMarkerParamsVersion = sizeof(LatencyMarkerParams) | (1u << 16);
+
+static_assert(std::is_standard_layout_v<SleepModeParams>, "SleepModeParams must be standard layout");
+static_assert(std::is_trivially_copyable_v<SleepModeParams>, "SleepModeParams must be trivially copyable");
+static_assert(sizeof(SleepModeParams) == 44, "NV_SET_SLEEP_MODE_PARAMS_V1 must be 44 bytes");
+static_assert(offsetof(SleepModeParams, minimumIntervalUs) == 8,
+              "minimumIntervalUs must be at offset 8");
+static_assert(offsetof(SleepModeParams, bUseMarkersToOptimize) == 12,
+              "bUseMarkersToOptimize must be at offset 12");
+static_assert(kSleepModeParamsVersion == 0x0001002Cu, "SleepModeParams version must be 0x1002C");
+
+static_assert(std::is_standard_layout_v<SleepStatusParams>, "SleepStatusParams must be standard layout");
+static_assert(std::is_trivially_copyable_v<SleepStatusParams>, "SleepStatusParams must be trivially copyable");
+static_assert(sizeof(SleepStatusParams) == 136, "NV_GET_SLEEP_STATUS_PARAMS_V1 must be 136 bytes");
+static_assert(offsetof(SleepStatusParams, bLowLatencyMode) == 4,
+              "bLowLatencyMode must be at offset 4");
+static_assert(offsetof(SleepStatusParams, bFsVrr) == 5, "bFsVrr must be at offset 5");
+static_assert(offsetof(SleepStatusParams, bCplVsyncOn) == 6, "bCplVsyncOn must be at offset 6");
+static_assert(kSleepStatusParamsVersion == 0x00010088u, "SleepStatusParams version must be 0x10088");
+
+static_assert(std::is_standard_layout_v<LatencyMarkerParams>, "LatencyMarkerParams must be standard layout");
+static_assert(std::is_trivially_copyable_v<LatencyMarkerParams>, "LatencyMarkerParams must be trivially copyable");
+static_assert(sizeof(LatencyMarkerParams) == 88, "NV_LATENCY_MARKER_PARAMS_V1 must be 88 bytes");
+static_assert(offsetof(LatencyMarkerParams, frameID) == 8, "frameID must be at offset 8");
+static_assert(offsetof(LatencyMarkerParams, markerType) == 16, "markerType must be at offset 16");
+static_assert(kLatencyMarkerParamsVersion == 0x00010058u, "LatencyMarkerParams version must be 0x10058");
+
+// ---- 帧标记状态机（运行时与单测共用同一份实现）----
+// 2026-12-20（Phase 1）：无游戏 simulation 钩子，upscale 提交点近似发 0/1/2；
+// 每帧 frame_id 从 1 递增，同帧所有标记共用同一个 frame_id。
+struct FrameState
+{
+    std::uint64_t frame_id = 0;
+    bool in_frame = false;
+    bool present_pre_done = false;
+    bool upscale_submitted = false;
+};
+
+struct FrameActions
+{
+    std::uint64_t frame_id = 0;
+    LatencyMarker markers[5] {};
+    std::size_t marker_count = 0;
+    bool should_sleep = false;
+    bool reset_binding = false;
+};
+
+// 超分提交：本帧首次调用开启新帧并返回 0,1,2；同帧多次调用/在 present_pre 之后调用不再重复发。
+inline FrameActions frame_upscale_submit(FrameState &state) noexcept
+{
+    FrameActions out {};
+    if (!state.in_frame)
+    {
+        ++state.frame_id;
+        state.in_frame = true;
+        state.present_pre_done = false;
+        state.upscale_submitted = false;
+    }
+    out.frame_id = state.frame_id;
+    if (state.present_pre_done || state.upscale_submitted)
+        return out;
+    state.upscale_submitted = true;
+    out.markers[0] = LatencyMarker::SimulationStart;
+    out.markers[1] = LatencyMarker::SimulationEnd;
+    out.markers[2] = LatencyMarker::RenderSubmitStart;
+    out.marker_count = 3;
+    return out;
+}
+
+// Present 前：已有 upscale 提交则只补 3,4；否则补发 0,1,2,3,4。
+inline FrameActions frame_present_pre(FrameState &state) noexcept
+{
+    FrameActions out {};
+    if (!state.in_frame)
+    {
+        ++state.frame_id;
+        state.in_frame = true;
+        state.present_pre_done = false;
+        state.upscale_submitted = false;
+    }
+    out.frame_id = state.frame_id;
+    if (state.present_pre_done)
+        return out;
+    state.present_pre_done = true;
+    if (state.upscale_submitted)
+    {
+        out.markers[0] = LatencyMarker::RenderSubmitEnd;
+        out.markers[1] = LatencyMarker::PresentStart;
+        out.marker_count = 2;
+    }
+    else
+    {
+        out.markers[0] = LatencyMarker::SimulationStart;
+        out.markers[1] = LatencyMarker::SimulationEnd;
+        out.markers[2] = LatencyMarker::RenderSubmitStart;
+        out.markers[3] = LatencyMarker::RenderSubmitEnd;
+        out.markers[4] = LatencyMarker::PresentStart;
+        out.marker_count = 5;
+    }
+    return out;
+}
+
+// Present 后：仅当本帧已经过 present_pre 时发 5 并关闭帧；present_ok（present_hr >= 0）才应 Sleep。
+inline FrameActions frame_present_post(FrameState &state, std::int32_t present_hr) noexcept
+{
+    FrameActions out {};
+    out.frame_id = state.frame_id;
+    if (!state.in_frame || !state.present_pre_done)
+        return out;
+    out.markers[0] = LatencyMarker::PresentEnd;
+    out.marker_count = 1;
+    out.should_sleep = present_hr >= 0;
+    state.in_frame = false;
+    state.present_pre_done = false;
+    state.upscale_submitted = false;
+    return out;
+}
+
+// 交换链重建/重绑时丢弃未闭合帧，但保留递增 frame_id（避免驱动侧帧号倒退）。
+inline FrameActions frame_reset_binding(FrameState &state) noexcept
+{
+    FrameActions out {};
+    out.frame_id = state.frame_id;
+    out.reset_binding = true;
+    state.in_frame = false;
+    state.present_pre_done = false;
+    state.upscale_submitted = false;
+    return out;
+}
+
+// ---- 失败锁存状态机 ----
+inline constexpr std::uint32_t kSleepFailureThreshold = 3;
+
+struct LatchState
+{
+    std::uint32_t consecutive_sleep_failures = 0;
+    bool disabled = false;
+};
+
+struct LatchDecision
+{
+    bool newly_disabled = false;
+    bool should_disable_sleep_mode = false;
+    std::uint32_t failure_count = 0;
+};
+
+inline LatchDecision latch_on_sleep_failure(LatchState &state) noexcept
+{
+    LatchDecision out {};
+    if (state.disabled)
+        return out;
+    if (state.consecutive_sleep_failures < kSleepFailureThreshold)
+        ++state.consecutive_sleep_failures;
+    out.failure_count = state.consecutive_sleep_failures;
+    if (state.consecutive_sleep_failures >= kSleepFailureThreshold)
+    {
+        state.disabled = true;
+        out.newly_disabled = true;
+        out.should_disable_sleep_mode = true;
+    }
+    return out;
+}
+
+inline LatchDecision latch_on_sleep_success(LatchState &state) noexcept
+{
+    LatchDecision out {};
+    if (state.disabled)
+        return out;
+    state.consecutive_sleep_failures = 0;
+    return out;
+}
+
+inline LatchDecision latch_disable(LatchState &state) noexcept
+{
+    LatchDecision out {};
+    if (state.disabled)
+        return out;
+    state.disabled = true;
+    out.newly_disabled = true;
+    out.should_disable_sleep_mode = true;
+    out.failure_count = state.consecutive_sleep_failures;
+    return out;
+}
+
+// ---- 运行期接口（NgxReflex.cpp，仅 NGX 构型编译；调用点均在 DX11FSRBRIDGE_ENABLE_NGX 内）----
+using ConflictProbeFn = ConflictProbe (*)();
+
+void set_mode(Mode mode) noexcept;
+bool requested() noexcept;
+void set_conflict_probe(ConflictProbeFn probe) noexcept;
+
+void on_present_pre(void *swapchain) noexcept;
+void on_present_post(void *swapchain, std::int32_t present_hr) noexcept;
+void on_upscale_submit() noexcept;
+void on_resize(void *swapchain) noexcept;
+
+// 进程正常退出 / 动态卸载：仅置原子停用标志并 ComPtr::Detach()，满足 loader-lock 纪律。
+void detach_on_process_exit() noexcept;
+void shutdown() noexcept;
+
+} // namespace ngx_reflex

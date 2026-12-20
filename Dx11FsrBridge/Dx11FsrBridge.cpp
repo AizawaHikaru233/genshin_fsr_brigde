@@ -26,6 +26,9 @@
 #include "NgxParamMap.h"
 // 2026-12-06：INI 十进制浮点解析，仅依赖标准库，NGX OFF 构型同样安全。
 #include "NgxConfigParse.h"
+// 2026-12-20（NGX Reflex Phase 1）：纯标准库头（零 D3D/Win32/NGX），OFF 构型包含同样安全；
+// 所有 ngx_reflex:: 调用点与 optiscaler_reflex_conflict_probe 均在 DX11FSRBRIDGE_ENABLE_NGX 内。
+#include "NgxReflex.h"
 #include "Fsr2InputDump.h"
 #include "NameplateOverlay.h"
 // 2026-12-18（实验性角色描边倍率调节）：一次性 DXBC 修补器，仅依赖标准库。
@@ -1481,6 +1484,11 @@ void record_hdr_composite_target_bind(const ResourceInfo &target);
 // 定义在文件后段（紧邻 install_factory_hooks_from_device），故此处只放声明。
 void **original_vtable_of_instance(void *instance);
 void uninstall_swapchain_detour_hooks();
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+// 2026-12-20（NGX Reflex Phase 1）：首次 Present 激活时由 NgxReflex 运行时回调一次，
+// 定义在 optiscaler_ini_candidates 附近；OFF 构型无消费者，故整块 #if 守卫。
+ngx_reflex::ConflictProbe optiscaler_reflex_conflict_probe();
+#endif
 
 void volumetric_cloud_unlock_log_sink(const char *line)
 {
@@ -5112,6 +5120,27 @@ void load_config()
     const int ngx_refuse =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxRefuseUnsupported", 0, config_path.c_str());
     ngx::set_refuse_unsupported(ngx_refuse != 0);
+
+    // ---- NgxReflex（2026-12-20 增；默认 off）：NVIDIA Reflex 低延迟（仅 NGX 后端）----
+    // 缺键走默认 L"off"（不告警）；显式空值/非法值/超长截断回退 off 并写入 pending_warnings。
+    {
+        wchar_t reflex_buf[64] {};
+        const DWORD reflex_len = GetPrivateProfileStringW(
+            L"Dx11FsrBridge", L"NgxReflex", L"off", reflex_buf,
+            static_cast<DWORD>(std::size(reflex_buf)), config_path.c_str());
+        const bool reflex_truncated =
+            static_cast<std::size_t>(reflex_len) >= std::size(reflex_buf) - 1;
+        const ngx_reflex::ModeParseResult reflex_parsed = ngx_reflex::parse_mode(
+            reflex_buf, static_cast<std::size_t>(reflex_len), std::size(reflex_buf));
+        ngx_reflex::set_mode(reflex_parsed.mode);
+        if (reflex_parsed.invalid || reflex_truncated)
+        {
+            // load_config() 跑在 blog::init() 之前，直接写日志会被丢弃，故写入 pending_warnings 延迟回放。
+            g_config.logging.pending_warnings.emplace_back(
+                "ngx_reflex config_warn reason=mode_invalid raw=" + narrow(reflex_buf));
+        }
+    }
+    ngx_reflex::set_conflict_probe(&optiscaler_reflex_conflict_probe);
 #else
     // ---- REQ-08：NGX 未编译进本产物 ----
     // 十三个键里只有 Ffx12Backend 有消费者（后端选择器归 ffx12），其余 12 个 NGX 键在 OFF
@@ -8586,7 +8615,8 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_in
     // 【诊断】PerfProbe：Present 钩子整体 + 帧边界。
     // ⚠️ 本机 ffx12 直连模式下 `swapchain_present_hook_needed()` 默认**为假**
     // （见该函数：只有 hook_present / final_scene_* / hdr_composite_probe /
-    // ffx12_present_probe 才需要 Present 钩子）⇒ 这一段在日志里会是 `present=0`，
+    // ffx12_present_probe，或 2026-12-20 NGX Reflex Phase 1 的 NgxReflex=on/boost &&
+    // backend==Ngx 才需要 Present 钩子）⇒ 默认会话日志里会是 `present=0`，
     // 那本身就是一条结论："Present 路径上的每帧工作不可能是元凶"。
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     perf_probe::Scope perf_scope(perf_probe::Segment::present);
@@ -8727,7 +8757,22 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_in
         const auto it = g_original_present_by_instance.find(swapchain);
         original_present = it != g_original_present_by_instance.end() ? it->second : g_original_present;
     }
-    return original_present != nullptr ? original_present(swapchain, sync_interval, flags) : E_FAIL;
+    if (original_present == nullptr)
+        return E_FAIL;
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    // 2026-12-20（NGX Reflex Phase 1）：必须在 original_present 判空之后、调用原 Present 之前；
+    // 避免无原函数时留下未闭合帧。外源交换链早退已在本函数开头处理。
+    // 仅在 NGX 后端调用：诊断 Present 探针也可能让非 NGX 构型装上本钩子，不能触发 Reflex 激活。
+    const bool reflex_backend = ffx12::backend() == ffx12::BackendKind::Ngx;
+    if (reflex_backend)
+        ngx_reflex::on_present_pre(swapchain);
+#endif
+    const HRESULT present_hr = original_present(swapchain, sync_interval, flags);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    if (reflex_backend)
+        ngx_reflex::on_present_post(swapchain, static_cast<std::int32_t>(present_hr));
+#endif
+    return present_hr;
 }
 
 // ---------------------------------------------------------------------------
@@ -9007,6 +9052,11 @@ HRESULT STDMETHODCALLTYPE hooked_resize_buffers(
         //      OFF 构型没有 NgxBackend.cpp，否则 LNK2019）。
         if (swapchain != nullptr)
         {
+            // 2026-12-20（NGX Reflex Phase 1）：成功 resize 后通知 Reflex 重绑设备并丢弃未闭合帧；
+            // 放在 GetDesc 成功块之外，避免 GetDesc 失败时漏掉 Reflex 重绑。
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+            ngx_reflex::on_resize(swapchain);
+#endif
             DXGI_SWAP_CHAIN_DESC resized {};
             if (SUCCEEDED(swapchain->GetDesc(&resized)))
             {
@@ -10985,6 +11035,48 @@ std::vector<std::filesystem::path> optiscaler_ini_candidates()
 
     return paths;
 }
+
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+// 2026-12-20（NGX Reflex Phase 1）：仅首次激活时由 NgxReflex 运行时调用一次，不在每帧热路径
+// 做文件 I/O。任一候选 OptiScaler.ini 命中 FG 启用 / 非安全 FGOutput / 正值限帧即退让。
+ngx_reflex::ConflictProbe optiscaler_reflex_conflict_probe()
+{
+    ngx_reflex::ConflictProbe probe;
+    probe.streamline_present =
+        GetModuleHandleW(L"sl.dlss_g.dll") != nullptr ||
+        GetModuleHandleW(L"sl.reflex.dll") != nullptr;
+
+    wchar_t buf[64] {};
+    for (const std::filesystem::path &ini_path : optiscaler_ini_candidates())
+    {
+        std::error_code error;
+        if (!std::filesystem::exists(ini_path, error))
+            continue;
+
+        DWORD len = GetPrivateProfileStringW(
+            L"FrameGen", L"Enabled", L"", buf, static_cast<DWORD>(std::size(buf)),
+            ini_path.c_str());
+        if (ngx_reflex::parse_optiscaler_fg_enabled(
+                buf, static_cast<std::size_t>(len), std::size(buf)))
+            probe.optiscaler_fg_enabled = true;
+
+        len = GetPrivateProfileStringW(
+            L"FrameGen", L"FGOutput", L"", buf, static_cast<DWORD>(std::size(buf)),
+            ini_path.c_str());
+        if (ngx_reflex::parse_optiscaler_fg_output_active(
+                buf, static_cast<std::size_t>(len), std::size(buf)))
+            probe.optiscaler_fg_output_active = true;
+
+        len = GetPrivateProfileStringW(
+            L"Framerate", L"FramerateLimit", L"0", buf, static_cast<DWORD>(std::size(buf)),
+            ini_path.c_str());
+        if (ngx_reflex::parse_optiscaler_framerate_limit(
+                buf, static_cast<std::size_t>(len), std::size(buf)))
+            probe.optiscaler_framerate_limit = true;
+    }
+    return probe;
+}
+#endif
 
 bool optiscaler_framegen_value_is_dlssg(const std::wstring &value)
 {
@@ -14858,6 +14950,13 @@ bool try_fsr2_translation_draw(
 #endif
                     sdk_in.overlay_token = nameplate_overlay::take_pending_token(color_tex);
                 }
+                // 2026-12-20（NGX Reflex Phase 1）：在 NGX 超分提交前发 PCL 标记 0/1/2。
+                // Phase 1 尚无游戏 simulation 钩子，此处以 upscale 提交点近似 SIMULATION_START/END 与
+                // RENDERSUBMIT_START；未激活时 on_upscale_submit 仅一次原子读早退。
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+                if (ffx12::backend() == ffx12::BackendKind::Ngx)
+                    ngx_reflex::on_upscale_submit();
+#endif
                 if (ffx12::dispatch(sdk_in, context, call_params.instance))
                 {
                     // 2026-12-20（Phase 1 1-Copy 延迟等待）：3D 超分已派发，在最终合成/UI 写入后缓冲前
@@ -17761,14 +17860,23 @@ void update_swapchain_backbuffer_resources(IDXGISwapChain *swapchain)
 // “只开 HdrCompositeProbe 时外层放行、内层 return，Present 钩子从未安装”。
 // 任何新增开关都必须只改这里。
 // 2026-12-04（OPEN-ISSUES §9 裁决）：发布构建按设计不默认安装 Present 钩子（零 Present 热路径
-// 开销，异步交叠已在下帧 dispatch 内完成）；Present 钩子路径功能（present_probe /
-// fsr2_runtime_status / tone_map_hdr_backbuffer_to_sdr / final_scene_probe）仅诊断构建按需启用。
+// 开销，异步交叠已在下帧 dispatch 内完成）；上述诊断功能（present_probe / fsr2_runtime_status /
+// tone_map_hdr_backbuffer_to_sdr / final_scene_probe）仅在诊断构建按需启用；发布构建仅由下方
+// NgxReflex opt-in 按需启用。
+// 2026-12-20（NgxReflex Phase 1）：NgxReflex=on/boost 且 ffx12::backend()==Ngx 时也启用 Present
+// 钩子（发 Reflex PCL 标记与 NvAPI_D3D_Sleep）；off 或非 Ngx 后端仍为 false。
 bool swapchain_present_hook_needed()
 {
-    return g_config.hook_present || g_config.final_scene_probe || g_config.final_scene_snapshot ||
+    if (g_config.hook_present || g_config.final_scene_probe || g_config.final_scene_snapshot ||
         g_config.hdr_composite_probe ||
         // 呈现诊断需要 Present 钩子才能观测 sync_interval/flags/帧间隔
-        g_config.ffx12_present_probe;
+        g_config.ffx12_present_probe)
+        return true;
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    if (ffx12::backend() == ffx12::BackendKind::Ngx && ngx_reflex::requested())
+        return true;
+#endif
+    return false;
 }
 
 bool swapchain_control_hook_needed()
@@ -17819,6 +17927,12 @@ void install_swapchain_hooks(IDXGISwapChain *swapchain)
 {
     if (swapchain == nullptr)
         return;
+
+    // 2026-12-20（NGX Reflex Phase 1）：交换链重建/地址复用（ABA）时通知 Reflex 重绑设备并丢弃未闭合帧；
+    // NgxReflex=off 时 on_resize 仅一次原子读早退，不写任何原子标志。
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    ngx_reflex::on_resize(swapchain);
+#endif
 
     // 2026-12-07（M-11）：登记游戏交换链至无锁白名单，使 Detours 回调可区分游戏交换链与外源交换链。
     if (!register_hooked_swapchain(swapchain))
@@ -19968,12 +20082,16 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
             ffx12::set_process_exiting();
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
             ngx::detach_on_process_exit();
+            ngx_reflex::detach_on_process_exit();
 #endif
             sampler_mip_bias::detach_on_process_exit();
         }
         else
         {
             uninstall_swapchain_detour_hooks();
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+            ngx_reflex::shutdown();
+#endif
             volumetric_cloud_unlock::uninstall();
             // 无锁原子交换 + 校验后 memcpy 还原，满足 loader-lock 纪律。
             uninstall_render_scale_cap_unlock();

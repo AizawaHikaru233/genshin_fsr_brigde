@@ -247,7 +247,7 @@ jobs:
           $expected = @('NgxParamMapTest', 'NgxProviderPickTest', 'NgxFeatureGateTest',
                         'NgxDepthSrvFmtTest', 'NgxConfigParseTest', 'NgxShapeGuardTest',
                         'NgxShapeGuardTestSelfCheck', 'NgxDecisionsTest',
-                        'NgxDecisionsLedgerSelftest')
+                        'NgxDecisionsLedgerSelftest', 'NgxReflexTest')
           # 闸门 1：这些测试**确实被注册**。--no-tests=error 只能拦「一个都没有」，
           # 拦不住「少了一个」（实测：少一个时 ctest 仍退出 0）⇒ 必须逐名查注册表。
           $listed = ctest --test-dir build-on -N 2>&1 | Out-String
@@ -267,7 +267,7 @@ jobs:
                   throw "test '$n' did not report Passed"
               }
           }
-          Write-Host '9/9 NGX unit tests passed'
+          Write-Host '10/10 NGX unit tests passed'
 
       - name: Verify NGX symbols present
         shell: pwsh
@@ -277,7 +277,7 @@ jobs:
           # 宽字符串必须按 UTF-16 查（AGENTS.md §四.A）
           $bytes = [IO.File]::ReadAllBytes((Resolve-Path $dll).Path)
           $uni = [Text.Encoding]::Unicode.GetString($bytes)
-          foreach ($needle in @('NgxRenderPreset', 'NgxHdr', 'ngx_hdr_decision')) {
+          foreach ($needle in @('NgxRenderPreset', 'NgxHdr', 'ngx_hdr_decision', 'NgxReflex')) {
             if (-not $uni.Contains($needle)) { throw "NGX config string '$needle' missing from $dll" }
           }
           Write-Host 'NGX config strings present in binary'

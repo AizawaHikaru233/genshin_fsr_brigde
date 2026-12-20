@@ -6,7 +6,7 @@
 > 条目关闭后直接删除；要留结论就移入文末「已解决」，并注明解决它的提交。
 > **章节号一经分配不再复用** —— 条目删除后编号留空（例如 13 之后直接是 16），因为代码注释按编号引用，重编号会让旧注释指向错误条目。
 
-最后更新：2026-12-07
+最后更新：2026-12-20
 
 > 本文用 E0–E3 标注证据强度：E0 静态阅读 / E1 离线可复现实验 / E2 实机运行日志 / E3 玩家侧反馈。
 
@@ -140,6 +140,29 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 2. **与 OptiFG 共存**：尚未在加载 OptiFG 帧生成的组合下实测 `Ffx12ComputeQueue=1`。
 
 **相关代码位置**：`Dx11FsrBridge/Ffx12Backend.h`（`set_compute_queue` / `queue_type_name`）、`Dx11FsrBridge/Ffx12Backend.cpp`（`g_compute_queue`、`g_queue_type_name`、`init_locked` 队列与命令环创建、`shutdown` / `recover_device_removed_locked` 复位）、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`load_config` 读取点与 `log_focus_block` 横幅）、`Dx11FsrBridge/Dx11FsrBridge.package.ini`。
+
+---
+
+## 19. `NgxReflex` Phase 1（NVIDIA Reflex 低延迟，opt-in 默认 `off`）：`on` 已通过实机验收；其余分支与延迟/帧率 A/B 未验证
+
+**现状**：`Dx11FsrBridge.ini` 的 `[Dx11FsrBridge]` 段新增 `NgxReflex`（默认 `off`；接受 `off`/`on`/`boost` 与数字 `0`/`1`/`2`，大小写无关）。仅在 `Ffx12Backend=ngx` 且 NVIDIA 显卡（动态加载 `nvapi64.dll`）时生效：首次 Present 激活后每帧发 `NVIDIA Reflex` PCL 延迟标记 `0..5` 并在 `PRESENT_END` 后调用 `NvAPI_D3D_Sleep`。首次激活时探测到 Streamline（`sl.dlss_g.dll` / `sl.reflex.dll`）或 OptiScaler `[FrameGen] Enabled` / 非 `auto|nofg` 的 `FGOutput` / 正值 `[Framerate] FramerateLimit` 会输出一次 `ngx_reflex yield reason=...` 并退让（不调用 NVAPI）。任一设备/NVAPI 失败锁存 disabled 并尝试 `SetSleepMode(disable)`，游戏按原路径继续（fail-open）。`NgxReflex=off` 时不安装 Present 钩子、不加载 NVAPI。
+
+**实机验收（2026-12-20，RTX 4070 SUPER，HDR10，发布构建，`NgxReflex=on`）**：用户目视确认「画面没问题」并正常退出。日志：`ngx_core backend=ngx`、`ngx_reflex armed mode=on set_sleep_rc=0 status_rc=0 low_lat=0 vrr=0 cpl_vsync=0`（仅 1 次，位于首个 Present 之前，故 `low_lat=0` 属预期时序）、`present frame=1→17408`、`DISPATCH_OK`×24（`gen=1→16384`）、`ngx_vt_guard armed wrappers=10`；0 `ngx_reflex yield` / 0 `ngx_reflex disabled` / 0 `DISPATCH_FAILED` / 0 `ngx_vt_guard trip|state` / 0 崩溃，`Call QuitApplication` → `OnApplicationQuit` 正常退出。
+
+**未验证 / 待办（NOT VERIFIED）**：
+
+1. **其余 E2 分支待做**：`NgxReflex=off` 默认回归（0 新增日志 / 安装 Present 钩子回归）、`NgxReflex=boost`、OptiScaler/Streamline 冲突 `yield`、非法值分支（`pending_warnings` 回放 `ngx_reflex config_warn reason=mode_invalid raw=...` 并回落 `off`）。改完 ini 需重启游戏（配置只在启动时读一次）。
+2. **`GetSleepStatus` 的 `low_lat` 翻转未验证**：激活时在首个 `Present`/`Sleep` 之前查询一次，实测 `rc=0 low_lat=0`；首次 `Sleep` 后 `low_lat` 是否变为 1 尚无日志证据。
+3. **无外部 A/B 数据**：尚未用 PresentMon 等外部工具做 `off`/`on`/`boost` 同场景对照；Phase 1 不声明延迟或帧率改善百分比（禁用进程内热路径计时探针）。
+4. **冲突检测仅首次激活一次**：首次 Present 之后才延迟加载 Streamline、或中途在 OptiScaler 菜单开启 FG/限帧时不会二次检测；遇到此类情况需重启或手动 `NgxReflex=off`。
+5. **合成标记时点近似**：Phase 1 无游戏 simulation 钩子，`SIMULATION_START(0)` / `SIMULATION_END(1)` / `RENDERSUBMIT_START(2)` 在 `try_fsr2_translation_draw` 调用 `ffx12::dispatch` 前统一发出，并非真实 simulation 帧边界；精确时点需后续接入 simulation 钩子。
+6. **opt-in 键不进部署脚本 `$configValues`**：`scripts/Deploy-Bridge.ps1` 每次部署都会覆盖 `$configValues`，若把 `NgxReflex` 写死为 `off` 会抹掉用户手改的 `on`/`boost`；故仅在 `$ini` 与 `$defIni` 用 `Set-IniValueIfMissing` 补缺（沿用既有全文件扫键行为），用户可安全 opt-in。
+7. **可选符号不参与 Phase 1**：`NvAPI_Unload` 与 `NvAPI_D3D_GetLatency` 仅做可选解析，不调用；正常退出不调用 `SetSleepMode(disable)`（由 OS/驱动随进程回收）。
+8. **`Ffx12D3D12SwapChain=1` 时 Phase 1 Reflex 不生效**：上游 `D3D12SwapChainProxy` 路径在 `hooked_factory2_create_swap_chain_for_hwnd` 提前返回 `res.proxy_swapchain`，不安装 `hooked_present`；`NgxReflex` 目前仅覆盖默认 `Ffx12D3D12SwapChain=0` 的原生 D3D11 交换链路径，代理侧 Present 回调需在后续 DLSS-G 阶段整合。
+
+**推进需要什么**：按上述剩余分支各跑一局并核对日志；若需量化收益，需提权后用外部工具做无诊断构建 A/B。后续 D3D12 DLSS-G 上屏桥与真实 simulation 标记另立变更单。
+
+**相关代码位置**：`Dx11FsrBridge/NgxReflex.h`、`Dx11FsrBridge/NgxReflex.cpp`、`Dx11FsrBridge/NgxReflexTest.cpp`、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`load_config`、`optiscaler_reflex_conflict_probe`、`swapchain_present_hook_needed`、`hooked_present`、`try_fsr2_translation_draw`、`hooked_resize_buffers`、`install_swapchain_hooks`、`DllMain`）、`Dx11FsrBridge/Dx11FsrBridge.package.ini`、`scripts/Deploy-Bridge.ps1`。
 
 ---
 
