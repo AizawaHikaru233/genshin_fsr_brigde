@@ -14,6 +14,7 @@
 #include <d3d11.h>
 #include <d3d11_4.h>
 #include <d3d12.h>
+#include <d3dcompiler.h>
 #include <dxgi1_4.h>
 #include <dxgi1_5.h>
 #include <wrl/client.h>
@@ -34,6 +35,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <type_traits>
@@ -156,6 +158,19 @@ struct RetiredResource
     std::uint64_t retire_fence_val = 0;
 };
 
+// 2026-12-20（DLSS-G Y 轴翻转）：output_target 源 SRV 小 LRU（仅 g_pre_overlay_mutex 保护）。
+// 保存强引用使旧纹理地址不会被新纹理复用，从而保证指针比对安全。
+struct OutSrvCacheEntry
+{
+    void *ptr = nullptr;
+    std::uint32_t fmt = 0;
+    std::uint32_t w = 0;
+    std::uint32_t h = 0;
+    std::uint64_t stamp = 0;
+    ComPtr<ID3D11ShaderResourceView> srv;
+};
+constexpr std::size_t kOutSrvCacheSlots = 4;
+
 // ============================================================================
 // 函数指针表（运行期动态绑定）
 // ============================================================================
@@ -224,6 +239,9 @@ std::atomic<bool> g_pool_share_failed { false };
 //     不持锁释放 to_destroy。
 std::mutex g_pre_overlay_mutex;
 std::mutex g_control_mutex;
+// 2026-12-20（DLSS-G Y 轴翻转）：g_flip_mutex 也是叶子锁（仅保护翻转 CS / 翻转后共享纹理 UAV / 源 SRV），
+// 持有期间绝不调 D3DCompile、COM Create* 或 COM Release，且不与 g_control_mutex / g_pre_overlay_mutex 嵌套。
+std::mutex g_flip_mutex;
 
 std::atomic<PoolExportFn> g_pool_exporter { nullptr };
 std::atomic<void *> g_pool_exporter_user { nullptr };
@@ -238,12 +256,38 @@ std::atomic<bool> g_precheck_allow { false };
 
 // HUDLess 缓存（仅由 g_pre_overlay_mutex 保护）
 ComPtr<ID3D11Texture2D> g_hudless_d11;
+ComPtr<ID3D11UnorderedAccessView> g_hudless_uav;
+ID3D11Device *g_hudless_device = nullptr;
 std::uint64_t g_hudless_epoch = 0;
 std::uint64_t g_hudless_generation = 0;
 bool g_hudless_valid = false;
 std::uint32_t g_hudless_w = 0;
 std::uint32_t g_hudless_h = 0;
 std::uint32_t g_hudless_fmt = 0;
+OutSrvCacheEntry g_out_srv_cache[kOutSrvCacheSlots];
+std::uint64_t g_out_srv_clock = 0;
+std::uint64_t g_out_srv_generation = 0;
+
+// DLSS-G 输入 Y 轴翻转缓存（仅由 g_flip_mutex 保护）
+ID3D11Device *g_flip_device = nullptr;
+ComPtr<ID3D11ComputeShader> g_flip_depth_mv_cs;
+ComPtr<ID3D11ComputeShader> g_flip_hudless_cs;
+bool g_flip_hlsl_compile_failed = false;
+bool g_flip_cs_dev_failed = false;
+ComPtr<ID3D11Texture2D> g_flipped_depth_d11;
+ComPtr<ID3D11Texture2D> g_flipped_motion_d11;
+ComPtr<ID3D11UnorderedAccessView> g_flipped_depth_uav;
+ComPtr<ID3D11UnorderedAccessView> g_flipped_motion_uav;
+std::uint64_t g_flipped_epoch = 0;
+std::uint32_t g_flipped_w = 0;
+std::uint32_t g_flipped_h = 0;
+ComPtr<ID3D11ShaderResourceView> g_src_depth_srv;
+ComPtr<ID3D11ShaderResourceView> g_src_motion_srv;
+void *g_src_depth_ptr = nullptr;
+void *g_src_motion_ptr = nullptr;
+std::uint64_t g_src_srv_epoch = 0;
+std::uint32_t g_src_srv_w = 0;
+std::uint32_t g_src_srv_h = 0;
 
 // 控制状态（仅由 g_control_mutex 保护）
 FrameStateMachine g_frame_sm;
@@ -948,23 +992,492 @@ bool resolve_feature_functions()
 }
 
 // ============================================================================
-// 预检 / 回调注册
+// DLSS-G 输入 Y 轴翻转（2026-12-20）
+// 实机 DLSS-G Visualizer 证实：原神离屏 RT（output_target / depth / motion）
+// 相对正立的 SwapChain BackBuffer 均为纯垂直翻转（X 轴未镜像）。
+// 喂给 Streamline 前在 D3D11 上做 GPU 垂直翻转，并对 mv.y 与 jitter_y 同步取反。
 // ============================================================================
+
+constexpr char kFlipDepthMvHlsl[] = R"(
+Texture2D<float> in_depth : register(t0);
+Texture2D<float2> in_mv : register(t1);
+RWTexture2D<float> out_depth : register(u0);
+RWTexture2D<float2> out_mv : register(u1);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint w = 0;
+    uint h = 0;
+    out_depth.GetDimensions(w, h);
+    if (id.x >= w || id.y >= h)
+        return;
+    int3 src = int3(id.x, h - 1u - id.y, 0);
+    out_depth[id.xy] = in_depth.Load(src);
+    float2 mv = in_mv.Load(src);
+    out_mv[id.xy] = float2(mv.x, -mv.y);
+}
+)";
+
+constexpr char kFlipHudlessHlsl[] = R"(
+Texture2D<float4> in_color : register(t0);
+RWTexture2D<float4> out_color : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint w = 0;
+    uint h = 0;
+    out_color.GetDimensions(w, h);
+    if (id.x >= w || id.y >= h)
+        return;
+    int3 src = int3(id.x, h - 1u - id.y, 0);
+    out_color[id.xy] = in_color.Load(src);
+}
+)";
+
+enum class CsCompileResult
+{
+    Ok,
+    CompileFailed,
+    CreateFailed,
+};
+
+CsCompileResult compile_cs_hlsl(ID3D11Device *dev, const char *hlsl, std::size_t hlsl_len,
+                                const char *source_name, ComPtr<ID3D11ComputeShader> &out)
+{
+    out.Reset();
+    if (dev == nullptr || hlsl == nullptr || hlsl_len == 0)
+        return CsCompileResult::CompileFailed;
+    ComPtr<ID3DBlob> code;
+    ComPtr<ID3DBlob> err;
+    const HRESULT hr = D3DCompile(hlsl, hlsl_len, source_name, nullptr, nullptr,
+                                  "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+                                  code.ReleaseAndGetAddressOf(),
+                                  err.ReleaseAndGetAddressOf());
+    if (FAILED(hr) || !code)
+        return CsCompileResult::CompileFailed;
+    const HRESULT hr2 = dev->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(),
+                                                 nullptr, out.ReleaseAndGetAddressOf());
+    if (FAILED(hr2) || !out)
+    {
+        out.Reset();
+        return CsCompileResult::CreateFailed;
+    }
+    return CsCompileResult::Ok;
+}
+
+// 2026-12-20（DLSS-G Y 轴翻转）：派发 CS 前临时解绑 OM，避免 output_target 同绑 RTV/SRV 导致 D3D11 静默读黑。
+class OmBindGuard
+{
+public:
+    OmBindGuard() = default;
+    OmBindGuard(const OmBindGuard &) = delete;
+    OmBindGuard &operator=(const OmBindGuard &) = delete;
+    ~OmBindGuard()
+    {
+        restore();
+    }
+
+    void save_and_unbind(ID3D11DeviceContext *ctx)
+    {
+        if (ctx == nullptr || ctx_ != nullptr)
+            return;
+        ctx_ = ctx;
+        ctx_->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs_, &dsv_);
+        ctx_->OMSetRenderTargets(0, nullptr, nullptr);
+    }
+
+    void restore()
+    {
+        if (ctx_ == nullptr)
+            return;
+        ctx_->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs_, dsv_);
+        for (auto &rtv : rtvs_)
+        {
+            if (rtv != nullptr)
+            {
+                rtv->Release();
+                rtv = nullptr;
+            }
+        }
+        if (dsv_ != nullptr)
+        {
+            dsv_->Release();
+            dsv_ = nullptr;
+        }
+        ctx_ = nullptr;
+    }
+
+private:
+    ID3D11DeviceContext *ctx_ = nullptr;
+    ID3D11RenderTargetView *rtvs_[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] {};
+    ID3D11DepthStencilView *dsv_ = nullptr;
+};
+
+bool ensure_flip_shaders(ID3D11Device *dev, ComPtr<ID3D11ComputeShader> *out_dm,
+                         ComPtr<ID3D11ComputeShader> *out_h)
+{
+    if (out_dm != nullptr)
+        out_dm->Reset();
+    if (out_h != nullptr)
+        out_h->Reset();
+    if (dev == nullptr)
+        return false;
+    ComPtr<ID3D11ComputeShader> old_dm;
+    ComPtr<ID3D11ComputeShader> old_h;
+    ComPtr<ID3D11Texture2D> old_fd;
+    ComPtr<ID3D11Texture2D> old_fm;
+    ComPtr<ID3D11UnorderedAccessView> old_fdu;
+    ComPtr<ID3D11UnorderedAccessView> old_fmu;
+    ComPtr<ID3D11ShaderResourceView> old_sd;
+    ComPtr<ID3D11ShaderResourceView> old_sm;
+    {
+        std::lock_guard<std::mutex> lock(g_flip_mutex);
+        if (g_flip_hlsl_compile_failed)
+            return false;
+        if (g_flip_device != dev)
+        {
+            old_dm.Attach(g_flip_depth_mv_cs.Detach());
+            old_h.Attach(g_flip_hudless_cs.Detach());
+            old_fd.Attach(g_flipped_depth_d11.Detach());
+            old_fm.Attach(g_flipped_motion_d11.Detach());
+            old_fdu.Attach(g_flipped_depth_uav.Detach());
+            old_fmu.Attach(g_flipped_motion_uav.Detach());
+            old_sd.Attach(g_src_depth_srv.Detach());
+            old_sm.Attach(g_src_motion_srv.Detach());
+            g_flip_device = dev;
+            g_flip_cs_dev_failed = false;
+            g_src_depth_ptr = nullptr;
+            g_src_motion_ptr = nullptr;
+            g_src_srv_epoch = 0;
+            g_src_srv_w = 0;
+            g_src_srv_h = 0;
+            g_flipped_epoch = 0;
+            g_flipped_w = 0;
+            g_flipped_h = 0;
+        }
+        if (g_flip_cs_dev_failed)
+            return false;
+        if (g_flip_depth_mv_cs && g_flip_hudless_cs)
+        {
+            if (out_dm != nullptr)
+                *out_dm = g_flip_depth_mv_cs;
+            if (out_h != nullptr)
+                *out_h = g_flip_hudless_cs;
+            return true;
+        }
+    }
+
+    ComPtr<ID3D11ComputeShader> cs_dm;
+    ComPtr<ID3D11ComputeShader> cs_h;
+    const CsCompileResult rc_dm = compile_cs_hlsl(dev, kFlipDepthMvHlsl,
+                                                  sizeof(kFlipDepthMvHlsl) - 1,
+                                                  "ngx_dlssg_flip_depth_mv", cs_dm);
+    const CsCompileResult rc_h =
+        (rc_dm == CsCompileResult::Ok)
+            ? compile_cs_hlsl(dev, kFlipHudlessHlsl, sizeof(kFlipHudlessHlsl) - 1,
+                              "ngx_dlssg_flip_hudless", cs_h)
+            : rc_dm;
+    if (rc_dm != CsCompileResult::Ok || rc_h != CsCompileResult::Ok)
+    {
+        {
+            std::lock_guard<std::mutex> lock(g_flip_mutex);
+            if (g_flip_device == dev)
+            {
+                if (rc_dm == CsCompileResult::CompileFailed ||
+                    rc_h == CsCompileResult::CompileFailed)
+                    g_flip_hlsl_compile_failed = true;
+                else
+                    g_flip_cs_dev_failed = true;
+            }
+        }
+        log_msg(1, std::string("ngx_dlssg flip_shader_create_failed dm=") +
+                       std::to_string(static_cast<int>(rc_dm)) + " hudless=" +
+                       std::to_string(static_cast<int>(rc_h)));
+        return false;
+    }
+
+    bool committed = false;
+    {
+        std::lock_guard<std::mutex> lock(g_flip_mutex);
+        if (!g_flip_hlsl_compile_failed && !g_flip_cs_dev_failed && g_flip_device == dev)
+        {
+            if (!g_flip_depth_mv_cs)
+                g_flip_depth_mv_cs.Attach(cs_dm.Detach());
+            if (!g_flip_hudless_cs)
+                g_flip_hudless_cs.Attach(cs_h.Detach());
+            if (g_flip_depth_mv_cs && g_flip_hudless_cs)
+            {
+                if (out_dm != nullptr)
+                    *out_dm = g_flip_depth_mv_cs;
+                if (out_h != nullptr)
+                    *out_h = g_flip_hudless_cs;
+                committed = true;
+            }
+        }
+    }
+    return committed;
+}
+
+void invalidate_flip_cache()
+{
+    ComPtr<ID3D11ComputeShader> old_dm;
+    ComPtr<ID3D11ComputeShader> old_h;
+    ComPtr<ID3D11Texture2D> old_fd;
+    ComPtr<ID3D11Texture2D> old_fm;
+    ComPtr<ID3D11UnorderedAccessView> old_fdu;
+    ComPtr<ID3D11UnorderedAccessView> old_fmu;
+    ComPtr<ID3D11ShaderResourceView> old_sd;
+    ComPtr<ID3D11ShaderResourceView> old_sm;
+    {
+        std::lock_guard<std::mutex> lock(g_flip_mutex);
+        old_dm.Attach(g_flip_depth_mv_cs.Detach());
+        old_h.Attach(g_flip_hudless_cs.Detach());
+        old_fd.Attach(g_flipped_depth_d11.Detach());
+        old_fm.Attach(g_flipped_motion_d11.Detach());
+        old_fdu.Attach(g_flipped_depth_uav.Detach());
+        old_fmu.Attach(g_flipped_motion_uav.Detach());
+        old_sd.Attach(g_src_depth_srv.Detach());
+        old_sm.Attach(g_src_motion_srv.Detach());
+        g_flip_device = nullptr;
+        g_flip_cs_dev_failed = false;
+        g_src_depth_ptr = nullptr;
+        g_src_motion_ptr = nullptr;
+        g_src_srv_epoch = 0;
+        g_src_srv_w = 0;
+        g_src_srv_h = 0;
+        g_flipped_epoch = 0;
+        g_flipped_w = 0;
+        g_flipped_h = 0;
+    }
+    // 全部旧 COM 对象在锁外析构释放
+}
+
+bool ensure_and_dispatch_flip_depth_mv(ID3D11DeviceContext *ctx, ID3D11Device *dev,
+                                       const PoolSnapshotLocal &snap,
+                                       ComPtr<ID3D11Texture2D> &out_depth_d11,
+                                       ComPtr<ID3D11Texture2D> &out_motion_d11)
+{
+    if (ctx == nullptr || dev == nullptr || !snap.depth || !snap.motion ||
+        snap.render_w == 0u || snap.render_h == 0u)
+        return false;
+
+    ComPtr<ID3D11ComputeShader> cs_dm;
+    if (!ensure_flip_shaders(dev, std::addressof(cs_dm), nullptr) || !cs_dm)
+        return false;
+
+    ComPtr<ID3D11ShaderResourceView> src_depth_srv;
+    ComPtr<ID3D11ShaderResourceView> src_motion_srv;
+    ComPtr<ID3D11ShaderResourceView> old_sd;
+    ComPtr<ID3D11ShaderResourceView> old_sm;
+    bool srv_hit = false;
+    {
+        std::lock_guard<std::mutex> lock(g_flip_mutex);
+        if (g_flip_device == dev && g_src_depth_srv && g_src_motion_srv &&
+            g_src_depth_ptr == snap.depth.Get() && g_src_motion_ptr == snap.motion.Get() &&
+            g_src_srv_epoch == snap.pool_epoch && g_src_srv_w == snap.render_w &&
+            g_src_srv_h == snap.render_h)
+        {
+            src_depth_srv = g_src_depth_srv;
+            src_motion_srv = g_src_motion_srv;
+            srv_hit = true;
+        }
+    }
+    if (!srv_hit)
+    {
+        D3D11_TEXTURE2D_DESC dd {};
+        D3D11_TEXTURE2D_DESC md {};
+        snap.depth->GetDesc(&dd);
+        snap.motion->GetDesc(&md);
+        if (dd.Width != snap.render_w || dd.Height != snap.render_h ||
+            md.Width != snap.render_w || md.Height != snap.render_h ||
+            dd.MipLevels != 1 || dd.ArraySize != 1 || dd.SampleDesc.Count != 1 ||
+            md.MipLevels != 1 || md.ArraySize != 1 || md.SampleDesc.Count != 1 ||
+            (dd.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0 ||
+            (md.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0)
+        {
+            return false;
+        }
+
+        D3D11_SHADER_RESOURCE_VIEW_DESC dsd {};
+        dsd.Format = DXGI_FORMAT_R32_FLOAT;
+        dsd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        dsd.Texture2D.MostDetailedMip = 0;
+        dsd.Texture2D.MipLevels = 1;
+        ComPtr<ID3D11ShaderResourceView> new_sd;
+        if (FAILED(dev->CreateShaderResourceView(snap.depth.Get(), &dsd, new_sd.GetAddressOf())) ||
+            !new_sd)
+            return false;
+
+        D3D11_SHADER_RESOURCE_VIEW_DESC msd {};
+        msd.Format = DXGI_FORMAT_R16G16_FLOAT;
+        msd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        msd.Texture2D.MostDetailedMip = 0;
+        msd.Texture2D.MipLevels = 1;
+        ComPtr<ID3D11ShaderResourceView> new_sm;
+        if (FAILED(dev->CreateShaderResourceView(snap.motion.Get(), &msd, new_sm.GetAddressOf())) ||
+            !new_sm)
+            return false;
+
+        src_depth_srv = new_sd;
+        src_motion_srv = new_sm;
+        bool committed = false;
+        {
+            std::lock_guard<std::mutex> lock(g_flip_mutex);
+            if (g_flip_device == dev && !g_flip_hlsl_compile_failed && !g_flip_cs_dev_failed)
+            {
+                old_sd.Attach(g_src_depth_srv.Detach());
+                old_sm.Attach(g_src_motion_srv.Detach());
+                g_src_depth_srv.Attach(new_sd.Detach());
+                g_src_motion_srv.Attach(new_sm.Detach());
+                g_src_depth_ptr = snap.depth.Get();
+                g_src_motion_ptr = snap.motion.Get();
+                g_src_srv_epoch = snap.pool_epoch;
+                g_src_srv_w = snap.render_w;
+                g_src_srv_h = snap.render_h;
+                committed = true;
+            }
+        }
+        if (!committed)
+            return false;
+    }
+
+    ComPtr<ID3D11Texture2D> dst_depth;
+    ComPtr<ID3D11Texture2D> dst_motion;
+    ComPtr<ID3D11UnorderedAccessView> dst_depth_uav;
+    ComPtr<ID3D11UnorderedAccessView> dst_motion_uav;
+    ComPtr<ID3D11Texture2D> old_fd;
+    ComPtr<ID3D11Texture2D> old_fm;
+    ComPtr<ID3D11UnorderedAccessView> old_fdu;
+    ComPtr<ID3D11UnorderedAccessView> old_fmu;
+    bool tex_hit = false;
+    {
+        std::lock_guard<std::mutex> lock(g_flip_mutex);
+        if (g_flip_device == dev && g_flipped_depth_d11 && g_flipped_motion_d11 &&
+            g_flipped_depth_uav && g_flipped_motion_uav &&
+            g_flipped_epoch == snap.pool_epoch && g_flipped_w == snap.render_w &&
+            g_flipped_h == snap.render_h)
+        {
+            dst_depth = g_flipped_depth_d11;
+            dst_motion = g_flipped_motion_d11;
+            dst_depth_uav = g_flipped_depth_uav;
+            dst_motion_uav = g_flipped_motion_uav;
+            tex_hit = true;
+        }
+    }
+    if (!tex_hit)
+    {
+        auto create_flip_tex = [dev, &snap](DXGI_FORMAT fmt, ComPtr<ID3D11Texture2D> &tex,
+                                            ComPtr<ID3D11UnorderedAccessView> &uav) -> bool
+        {
+            D3D11_TEXTURE2D_DESC td {};
+            td.Width = snap.render_w;
+            td.Height = snap.render_h;
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = fmt;
+            td.SampleDesc.Count = 1;
+            td.SampleDesc.Quality = 0;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+            td.CPUAccessFlags = 0;
+            td.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+            if (FAILED(dev->CreateTexture2D(&td, nullptr, tex.GetAddressOf())) || !tex)
+                return false;
+            D3D11_UNORDERED_ACCESS_VIEW_DESC ud {};
+            ud.Format = fmt;
+            ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+            if (FAILED(dev->CreateUnorderedAccessView(tex.Get(), &ud, uav.GetAddressOf())) || !uav)
+            {
+                tex.Reset();
+                return false;
+            }
+            return true;
+        };
+
+        ComPtr<ID3D11Texture2D> new_fd;
+        ComPtr<ID3D11Texture2D> new_fm;
+        ComPtr<ID3D11UnorderedAccessView> new_fdu;
+        ComPtr<ID3D11UnorderedAccessView> new_fmu;
+        if (!create_flip_tex(DXGI_FORMAT_R32_FLOAT, new_fd, new_fdu) ||
+            !create_flip_tex(DXGI_FORMAT_R16G16_FLOAT, new_fm, new_fmu))
+        {
+            static std::atomic<std::uint32_t> s_flip_tex_fail { 0 };
+            const std::uint32_t n = s_flip_tex_fail.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 4u || (n % 256u) == 0u)
+                log_msg(2, "ngx_dlssg flip_depth_mv_tex_failed");
+            return false;
+        }
+        dst_depth = new_fd;
+        dst_motion = new_fm;
+        dst_depth_uav = new_fdu;
+        dst_motion_uav = new_fmu;
+        bool committed = false;
+        {
+            std::lock_guard<std::mutex> lock(g_flip_mutex);
+            if (g_flip_device == dev && !g_flip_hlsl_compile_failed && !g_flip_cs_dev_failed)
+            {
+                old_fd.Attach(g_flipped_depth_d11.Detach());
+                old_fm.Attach(g_flipped_motion_d11.Detach());
+                old_fdu.Attach(g_flipped_depth_uav.Detach());
+                old_fmu.Attach(g_flipped_motion_uav.Detach());
+                g_flipped_depth_d11.Attach(new_fd.Detach());
+                g_flipped_motion_d11.Attach(new_fm.Detach());
+                g_flipped_depth_uav.Attach(new_fdu.Detach());
+                g_flipped_motion_uav.Attach(new_fmu.Detach());
+                g_flipped_epoch = snap.pool_epoch;
+                g_flipped_w = snap.render_w;
+                g_flipped_h = snap.render_h;
+                committed = true;
+            }
+        }
+        if (!committed)
+            return false;
+    }
+
+    ctx->CSSetShader(cs_dm.Get(), nullptr, 0);
+    ID3D11ShaderResourceView *srvs[2] = { src_depth_srv.Get(), src_motion_srv.Get() };
+    ctx->CSSetShaderResources(0, 2, srvs);
+    ID3D11UnorderedAccessView *uavs[2] = { dst_depth_uav.Get(), dst_motion_uav.Get() };
+    ctx->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+    const UINT gx = (snap.render_w + 7u) / 8u;
+    const UINT gy = (snap.render_h + 7u) / 8u;
+    ctx->Dispatch(gx, gy, 1u);
+    ID3D11UnorderedAccessView *null_uavs[2] = { nullptr, nullptr };
+    ctx->CSSetUnorderedAccessViews(0, 2, null_uavs, nullptr);
+    ID3D11ShaderResourceView *null_srvs[2] = { nullptr, nullptr };
+    ctx->CSSetShaderResources(0, 2, null_srvs);
+    ctx->CSSetShader(nullptr, nullptr, 0);
+
+    out_depth_d11 = dst_depth;
+    out_motion_d11 = dst_motion;
+    return true;
+}
 
 void invalidate_hudless_cache()
 {
     ComPtr<ID3D11Texture2D> old_hudless;
+    ComPtr<ID3D11UnorderedAccessView> old_hudless_uav;
+    ComPtr<ID3D11ShaderResourceView> old_out_srv[kOutSrvCacheSlots];
     {
         std::lock_guard<std::mutex> lock(g_pre_overlay_mutex);
         g_hudless_valid = false;
         ++g_hudless_generation;
+        ++g_out_srv_generation;
         old_hudless.Attach(g_hudless_d11.Detach());
+        old_hudless_uav.Attach(g_hudless_uav.Detach());
+        g_hudless_device = nullptr;
         g_hudless_epoch = 0;
         g_hudless_w = 0;
         g_hudless_h = 0;
         g_hudless_fmt = 0;
+        for (std::size_t i = 0; i < kOutSrvCacheSlots; ++i)
+        {
+            old_out_srv[i].Attach(g_out_srv_cache[i].srv.Detach());
+            g_out_srv_cache[i] = OutSrvCacheEntry {};
+        }
+        g_out_srv_clock = 0;
     }
-    // old_hudless 在锁外析构释放
+    // old_hudless / old_hudless_uav / old_out_srv 在锁外析构释放
 }
 
 // ============================================================================
@@ -1549,7 +2062,6 @@ void on_swapchain_created(void *d3d11_device, void *d3d12_native_dev,
 
 void on_upscale_submit(const void *input, void *context) noexcept
 {
-    (void)context;
     if (!g_active.load(std::memory_order_acquire) ||
         g_disabled.load(std::memory_order_acquire) ||
         g_exiting.load(std::memory_order_acquire))
@@ -1594,7 +2106,9 @@ void on_upscale_submit(const void *input, void *context) noexcept
     if (fi != nullptr)
     {
         ci.jitter_x = fi->jitter_x;
-        ci.jitter_y = fi->jitter_y;
+        // 2026-12-20（DLSS-G Y 轴翻转）：喂给 DLSS-G 的 Color/Depth/MV 均经 CS 垂直翻转，
+        // 相机抖动偏移的 Y 分量同步取反以保持与翻转后的坐标系一致（超分侧仍用原值）。
+        ci.jitter_y = -fi->jitter_y;
         ci.motion_scale_x = fi->motion_scale_x;
         ci.motion_scale_y = fi->motion_scale_y;
         ci.render_w = static_cast<float>(fi->render_w);
@@ -1624,6 +2138,37 @@ void on_upscale_submit(const void *input, void *context) noexcept
         NGX_DLSSG_LOG_ONCE(2, dlssg_constants_invalid,
                            std::string("ngx_dlssg constants_invalid render=") +
                                std::to_string(ci.render_w) + "x" + std::to_string(ci.render_h));
+    }
+
+    // 3b) 锁外将 Depth / Motion 垂直翻转（mv.y 取反）后再交给 Streamline。
+    ComPtr<ID3D11Texture2D> local_flipped_depth_d11;
+    ComPtr<ID3D11Texture2D> local_flipped_motion_d11;
+    bool flip_ok = false;
+    if (pool_valid && snap.depth && snap.motion && context != nullptr)
+    {
+        ID3D11DeviceContext *ctx = static_cast<ID3D11DeviceContext *>(context);
+        ComPtr<ID3D11Device> d3d11_device;
+        {
+            std::lock_guard<std::mutex> lock(g_control_mutex);
+            d3d11_device = g_d3d11_device;
+        }
+        if (!d3d11_device)
+        {
+            ID3D11Device *dev = nullptr;
+            ctx->GetDevice(&dev);
+            if (dev != nullptr)
+                d3d11_device.Attach(dev);
+        }
+        flip_ok = d3d11_device && ensure_and_dispatch_flip_depth_mv(
+            ctx, d3d11_device.Get(), snap, local_flipped_depth_d11,
+            local_flipped_motion_d11);
+        if (!flip_ok)
+        {
+            static std::atomic<std::uint32_t> s_flip_fail_count { 0 };
+            const std::uint32_t n = s_flip_fail_count.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 4u || (n % 256u) == 0u)
+                log_msg(2, "ngx_dlssg depth_mv_flip_failed");
+        }
     }
 
     // 4) 持 g_control_mutex 驱动状态机并打开共享句柄（不取 pre_overlay、不调 Streamline）。
@@ -1659,17 +2204,18 @@ void on_upscale_submit(const void *input, void *context) noexcept
         else if (act.accepted)
         {
             bool opened_ok = false;
-            if (g_native_d12 != nullptr && snap.depth && snap.motion)
+            if (g_native_d12 != nullptr && flip_ok && local_flipped_depth_d11 &&
+                local_flipped_motion_d11)
             {
                 const bool depth_ok = open_shared_d3d12_locked(
-                    g_d12_depth, snap.depth.Get(), snap.pool_epoch, snap.render_w,
+                    g_d12_depth, local_flipped_depth_d11.Get(), snap.pool_epoch, snap.render_w,
                     snap.render_h, kDxgiFormatR32Float, local_depth);
                 const bool motion_ok = depth_ok && open_shared_d3d12_locked(
-                    g_d12_motion, snap.motion.Get(), snap.pool_epoch, snap.render_w,
+                    g_d12_motion, local_flipped_motion_d11.Get(), snap.pool_epoch, snap.render_w,
                     snap.render_h, kDxgiFormatR16G16Float, local_motion);
                 opened_ok = depth_ok && motion_ok;
             }
-            if (hudless_valid && hudless_d11)
+            if (opened_ok && hudless_valid && hudless_d11)
             {
                 const bool hudless_matches =
                     snap_typed_fmt != 0u && hudless_epoch == snap.pool_epoch &&
@@ -1892,18 +2438,22 @@ void on_post_dispatch_pre_overlay(void *context, void *output_target) noexcept
     // g_hudless_d11/epoch/w/h/fmt 并直接置 g_hudless_valid=true（不再二次加锁回写）；
     // miss 创建前记录 g_hudless_generation，提交锁内比对以防创建期间并发 invalidate 被复活。
     ComPtr<ID3D11Texture2D> local_hudless;
+    ComPtr<ID3D11UnorderedAccessView> local_hudless_uav;
     bool cache_hit = false;
     std::uint64_t gen_start = 0;
     {
         std::lock_guard<std::mutex> lock(g_pre_overlay_mutex);
         gen_start = g_hudless_generation;
-        cache_hit = g_hudless_valid && g_hudless_d11 && g_hudless_epoch == snap.pool_epoch &&
+        cache_hit = g_hudless_valid && g_hudless_d11 && g_hudless_uav &&
+                    g_hudless_device == d3d11_device.Get() &&
+                    g_hudless_epoch == snap.pool_epoch &&
                     g_hudless_w == snap.display_w && g_hudless_h == snap.display_h &&
                     g_hudless_fmt == typed_fmt;
         if (cache_hit)
         {
             g_hudless_valid = true;
             local_hudless = g_hudless_d11;
+            local_hudless_uav = g_hudless_uav;
         }
     }
 
@@ -1918,7 +2468,7 @@ void on_post_dispatch_pre_overlay(void *context, void *output_target) noexcept
         td.SampleDesc.Count = 1;
         td.SampleDesc.Quality = 0;
         td.Usage = D3D11_USAGE_DEFAULT;
-        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        td.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
         td.CPUAccessFlags = 0;
         // 0x802 = SHARED | SHARED_NTHANDLE（Stage A 探针 ③ / ⑤ 实测跨 API 可打开）。
         td.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
@@ -1942,17 +2492,54 @@ void on_post_dispatch_pre_overlay(void *context, void *output_target) noexcept
             return;
         }
 
+        D3D11_UNORDERED_ACCESS_VIEW_DESC ud {};
+        ud.Format = static_cast<DXGI_FORMAT>(typed_fmt);
+        ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+        ComPtr<ID3D11UnorderedAccessView> created_uav;
+        const HRESULT uhr =
+            d3d11_device->CreateUnorderedAccessView(created.Get(), &ud, created_uav.GetAddressOf());
+        if (FAILED(uhr) || !created_uav)
+        {
+            static std::atomic<std::uint32_t> s_uav_fail_count { 0 };
+            const std::uint32_t n = s_uav_fail_count.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 4u || (n % 256u) == 0u)
+            {
+                log_msg(2, "ngx_dlssg hudless_uav_failed hr=" +
+                               std::to_string(static_cast<std::uint32_t>(uhr)) + " fmt=" +
+                               std::to_string(typed_fmt));
+            }
+            invalidate_hudless_cache();
+            return;
+        }
+
         // 锁外先持有局部强引用（AddRef）；锁内只做指针转移与状态发布，避免在叶子锁内
         // 做 Release 或重新 AddRef。
         local_hudless = created;
+        local_hudless_uav = created_uav;
         ComPtr<ID3D11Texture2D> old_hudless;
+        ComPtr<ID3D11UnorderedAccessView> old_hudless_uav;
+        ComPtr<ID3D11ShaderResourceView> old_out_srv[kOutSrvCacheSlots];
         bool committed = false;
         {
             std::lock_guard<std::mutex> lock(g_pre_overlay_mutex);
             if (g_hudless_generation == gen_start)
             {
+                if (g_hudless_device != d3d11_device.Get() ||
+                    g_hudless_epoch != snap.pool_epoch)
+                {
+                    for (std::size_t i = 0; i < kOutSrvCacheSlots; ++i)
+                    {
+                        old_out_srv[i].Attach(g_out_srv_cache[i].srv.Detach());
+                        g_out_srv_cache[i] = OutSrvCacheEntry {};
+                    }
+                    g_out_srv_clock = 0;
+                    ++g_out_srv_generation;
+                }
                 old_hudless.Attach(g_hudless_d11.Detach());
+                old_hudless_uav.Attach(g_hudless_uav.Detach());
                 g_hudless_d11.Attach(created.Detach());
+                g_hudless_uav.Attach(created_uav.Detach());
+                g_hudless_device = d3d11_device.Get();
                 g_hudless_epoch = snap.pool_epoch;
                 g_hudless_w = snap.display_w;
                 g_hudless_h = snap.display_h;
@@ -1967,19 +2554,146 @@ void on_post_dispatch_pre_overlay(void *context, void *output_target) noexcept
             // 创建期间发生并发 invalidate/替换：丢弃新建纹理，不复活已失效的缓存。
             return;
         }
-        // old_hudless 在锁外析构（不持锁做 COM Release）
+        // old_hudless / old_hudless_uav 在锁外析构（不持锁做 COM Release）
     }
 
-    if (!local_hudless)
+    if (!local_hudless || !local_hudless_uav)
     {
         invalidate_hudless_cache();
         return;
     }
 
-    // 5) 锁外无条件拷贝（复用与新建路径均执行）：output_target（overlay 合成前的 SR 输出）
-    //    → HUDLess 共享纹理。
-    static_cast<ID3D11DeviceContext *>(context)->CopyResource(
-        local_hudless.Get(), static_cast<ID3D11Texture2D *>(output_target));
+    ComPtr<ID3D11ComputeShader> local_cs_hudless;
+    if (!ensure_flip_shaders(d3d11_device.Get(), nullptr, std::addressof(local_cs_hudless)) ||
+        !local_cs_hudless)
+    {
+        invalidate_hudless_cache();
+        return;
+    }
+
+    // 5a) 获取 output_target 的 typed SRV（4 槽 LRU 缓存）。
+    ComPtr<ID3D11ShaderResourceView> local_src_srv;
+    ComPtr<ID3D11ShaderResourceView> old_src_srv;
+    bool srv_hit = false;
+    std::uint64_t srv_gen_start = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_pre_overlay_mutex);
+        srv_gen_start = g_out_srv_generation;
+        for (std::size_t i = 0; i < kOutSrvCacheSlots; ++i)
+        {
+            OutSrvCacheEntry &e = g_out_srv_cache[i];
+            if (e.srv && e.ptr == output_target && e.fmt == typed_fmt &&
+                e.w == snap.display_w && e.h == snap.display_h)
+            {
+                e.stamp = ++g_out_srv_clock;
+                local_src_srv = e.srv;
+                srv_hit = true;
+                break;
+            }
+        }
+    }
+    if (!srv_hit)
+    {
+        ID3D11Texture2D *out_tex = static_cast<ID3D11Texture2D *>(output_target);
+        D3D11_TEXTURE2D_DESC odesc {};
+        out_tex->GetDesc(&odesc);
+        if (odesc.Width != snap.display_w || odesc.Height != snap.display_h ||
+            odesc.MipLevels != 1 || odesc.ArraySize != 1 || odesc.SampleDesc.Count != 1 ||
+            (odesc.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0)
+        {
+            static std::atomic<std::uint32_t> s_out_srv_desc_fail { 0 };
+            const std::uint32_t n =
+                s_out_srv_desc_fail.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 4u || (n % 256u) == 0u)
+            {
+                log_msg(2, "ngx_dlssg hudless_src_desc_invalid w=" +
+                               std::to_string(odesc.Width) + " h=" +
+                               std::to_string(odesc.Height) + " bind=" +
+                               std::to_string(static_cast<std::uint32_t>(odesc.BindFlags)));
+            }
+            invalidate_hudless_cache();
+            return;
+        }
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd {};
+        sd.Format = static_cast<DXGI_FORMAT>(typed_fmt);
+        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sd.Texture2D.MostDetailedMip = 0;
+        sd.Texture2D.MipLevels = 1;
+        ComPtr<ID3D11ShaderResourceView> created_srv;
+        const HRESULT shr = d3d11_device->CreateShaderResourceView(
+            out_tex, &sd, created_srv.GetAddressOf());
+        if (FAILED(shr) || !created_srv)
+        {
+            static std::atomic<std::uint32_t> s_out_srv_create_fail { 0 };
+            const std::uint32_t n =
+                s_out_srv_create_fail.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 4u || (n % 256u) == 0u)
+            {
+                log_msg(2, "ngx_dlssg hudless_src_srv_failed hr=" +
+                               std::to_string(static_cast<std::uint32_t>(shr)) + " fmt=" +
+                               std::to_string(typed_fmt));
+            }
+            invalidate_hudless_cache();
+            return;
+        }
+        local_src_srv = created_srv;
+        bool committed = false;
+        {
+            std::lock_guard<std::mutex> lock(g_pre_overlay_mutex);
+            if (g_out_srv_generation == srv_gen_start)
+            {
+                std::size_t victim = 0;
+                std::uint64_t oldest = UINT64_MAX;
+                for (std::size_t i = 0; i < kOutSrvCacheSlots; ++i)
+                {
+                    OutSrvCacheEntry &e = g_out_srv_cache[i];
+                    if (!e.srv)
+                    {
+                        victim = i;
+                        break;
+                    }
+                    if (e.stamp < oldest)
+                    {
+                        oldest = e.stamp;
+                        victim = i;
+                    }
+                }
+                OutSrvCacheEntry &dst = g_out_srv_cache[victim];
+                old_src_srv.Attach(dst.srv.Detach());
+                dst.ptr = output_target;
+                dst.fmt = typed_fmt;
+                dst.w = snap.display_w;
+                dst.h = snap.display_h;
+                dst.stamp = ++g_out_srv_clock;
+                dst.srv.Attach(created_srv.Detach());
+                committed = true;
+            }
+        }
+        if (!committed)
+            return;
+    }
+    if (!local_src_srv)
+    {
+        invalidate_hudless_cache();
+        return;
+    }
+
+    // 5b) 锁外派发 HUDLess 垂直翻转 CS（先解绑 OM，防止 output_target 同绑 RTV/SRV）。
+    ID3D11DeviceContext *ctx = static_cast<ID3D11DeviceContext *>(context);
+    OmBindGuard om_guard;
+    om_guard.save_and_unbind(ctx);
+    ctx->CSSetShader(local_cs_hudless.Get(), nullptr, 0);
+    ID3D11ShaderResourceView *srvs[1] = { local_src_srv.Get() };
+    ctx->CSSetShaderResources(0, 1, srvs);
+    ID3D11UnorderedAccessView *uavs[1] = { local_hudless_uav.Get() };
+    ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+    ctx->Dispatch((snap.display_w + 7u) / 8u, (snap.display_h + 7u) / 8u, 1u);
+    ID3D11UnorderedAccessView *null_uavs[1] = { nullptr };
+    ctx->CSSetUnorderedAccessViews(0, 1, null_uavs, nullptr);
+    ID3D11ShaderResourceView *null_srvs[1] = { nullptr };
+    ctx->CSSetShaderResources(0, 1, null_srvs);
+    ctx->CSSetShader(nullptr, nullptr, 0);
+    om_guard.restore();
 }
 
 void on_present_pre(void *proxy_swapchain) noexcept
@@ -2452,6 +3166,7 @@ void on_destroy() noexcept
     }
     // 锁外释放全部资源与 HUDLess 缓存（g_pre_overlay_mutex 单独获取，无嵌套）。
     invalidate_hudless_cache();
+    invalidate_flip_cache();
 }
 
 void detach_on_process_exit() noexcept
@@ -2482,8 +3197,27 @@ void detach_on_process_exit() noexcept
         if (lock.owns_lock())
         {
             (void)g_hudless_d11.Detach();
+            (void)g_hudless_uav.Detach();
+            g_hudless_device = nullptr;
+            for (std::size_t i = 0; i < kOutSrvCacheSlots; ++i)
+                (void)g_out_srv_cache[i].srv.Detach();
             g_hudless_valid = false;
             ++g_hudless_generation;
+        }
+    }
+    {
+        std::unique_lock<std::mutex> lock(g_flip_mutex, std::try_to_lock);
+        if (lock.owns_lock())
+        {
+            (void)g_flip_depth_mv_cs.Detach();
+            (void)g_flip_hudless_cs.Detach();
+            (void)g_flipped_depth_d11.Detach();
+            (void)g_flipped_motion_d11.Detach();
+            (void)g_flipped_depth_uav.Detach();
+            (void)g_flipped_motion_uav.Detach();
+            (void)g_src_depth_srv.Detach();
+            (void)g_src_motion_srv.Detach();
+            g_flip_device = nullptr;
         }
     }
 }
