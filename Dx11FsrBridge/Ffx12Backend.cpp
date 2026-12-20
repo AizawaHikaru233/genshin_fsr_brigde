@@ -276,6 +276,16 @@ struct InstanceRes
     ComPtr<ID3D11UnorderedAccessView> depth_share_uav;
     ComPtr<ID3D11UnorderedAccessView> motion_cvt_share_uav;
     ComPtr<ID3D11UnorderedAccessView> reactive_share_uav;
+    // 2026-12-20（Phase 2B FG Y-flip）：原神 3D Depth/MV 为 bottom-up 坐标系，
+    // 仅在启用原生 FG 时按需懒建 3 槽正立共享环供 FG 导出，FSR4 超分路径完全不动。
+    static constexpr std::size_t k_fg_flip_ring = 3;
+    std::array<SharedTex, k_fg_flip_ring> fg_depth_flip {};
+    std::array<SharedTex, k_fg_flip_ring> fg_mv_flip {};
+    std::array<ComPtr<ID3D11UnorderedAccessView>, k_fg_flip_ring> fg_depth_flip_uav {};
+    std::array<ComPtr<ID3D11UnorderedAccessView>, k_fg_flip_ring> fg_mv_flip_uav {};
+    ComPtr<ID3D11ShaderResourceView> depth_share_srv;
+    ComPtr<ID3D11ShaderResourceView> motion_cvt_share_srv;
+    std::uint32_t fg_flip_cursor = 0;
     std::array<SrcSrvSlot, 4> depth_src_srvs;
     std::uint64_t depth_src_tick = 0;
     // ---- PQ ↔ FP16 线性 HDR 链（Ffx12PqChain=1 且 R10G10B10A2 生效时）----
@@ -536,6 +546,25 @@ ComPtr<ID3D11ComputeShader> g_pq_encode_cs;
 // 2026-12-19（超采样 1:1 AA）：Lanczos2 下采样 CS（SDR 通用与 HDR 线性+PQ 编码两变体）。
 ComPtr<ID3D11ComputeShader> g_downsample_cs;
 ComPtr<ID3D11ComputeShader> g_downsample_pq_encode_cs;
+// 2026-12-20（Phase 2B FG Y-flip）：仅在启用原生 FG 时懒编译，把 bottom-up Depth/MV 翻转为 top-down。
+ComPtr<ID3D11ComputeShader> g_fg_yflip_depth_mv_cs;
+static const char *const g_fg_yflip_depth_mv_hlsl = R"(
+Texture2D<float> g_depth_in : register(t0);
+Texture2D<float2> g_mv_in : register(t1);
+RWTexture2D<float> g_depth_out : register(u0);
+RWTexture2D<float2> g_mv_out : register(u1);
+[numthreads(8, 8, 1)]
+void main(uint3 tid : SV_DispatchThreadID)
+{
+    uint w, h;
+    g_depth_out.GetDimensions(w, h);
+    if (tid.x >= w || tid.y >= h)
+        return;
+    int3 src = int3(tid.x, (h - 1) - tid.y, 0);
+    g_depth_out[tid.xy] = g_depth_in.Load(src);
+    g_mv_out[tid.xy] = g_mv_in.Load(src);
+}
+)";
 bool g_motion_deadzone = false;                  // =true 用死区变体（微小 motion 归零）
 // P2 诊断（**默认关**，由桥的 Ffx12SingleInstanceDiag 打开）：池重建 / context 重建留痕。
 // 上限 32 条：g_sdk_messages 是 8192 字符的累积缓冲，不设上限会把其它消息挤掉。
@@ -2151,6 +2180,113 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
         game_context->CSSetShaderResources(0, 1, null_srvs);
         game_context->CSSetShader(nullptr, nullptr, 0);
     }
+    // 2026-12-20（Phase 2B FG Y-flip）：仅在原生 FG 回调注册时，把刚提取好的 bottom-up
+    // Depth/MV 空间垂直翻转到 3 槽正立共享环，供正立 BackBuffer 的 FFX FG 使用。
+    // FSR 4.1.2 超分仍读原 r.tex_depth_share / r.tex_motion_cvt_share，完全不受影响。
+    bool fg_flipped_ok = false;
+    std::size_t fg_flip_slot = 0;
+    FgFrameExportFn const fg_export_cb = g_fg_frame_export_cb.load(std::memory_order_acquire);
+    if (fg_export_cb != nullptr && r.tex_depth_share.d11 && r.tex_motion_cvt_share.d11)
+    {
+        if (!g_fg_yflip_depth_mv_cs && g_d11dev)
+        {
+            ComPtr<ID3DBlob> blob, err;
+            if (SUCCEEDED(D3DCompile(g_fg_yflip_depth_mv_hlsl, std::strlen(g_fg_yflip_depth_mv_hlsl),
+                                     "ffx12_fg_yflip_depth_mv", nullptr, nullptr, "main", "cs_5_0",
+                                     D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err)) && blob)
+            {
+                (void)g_d11dev->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(),
+                                                    nullptr, &g_fg_yflip_depth_mv_cs);
+            }
+        }
+        bool fg_ring_ready = (r.depth_share_srv && r.motion_cvt_share_srv &&
+                              r.fg_depth_flip[0].d12 && r.fg_mv_flip[0].d12 &&
+                              r.fg_depth_flip_uav[0] && r.fg_mv_flip_uav[0]);
+        if (!fg_ring_ready && g_fg_yflip_depth_mv_cs && g_d11dev && g_d12dev)
+        {
+            auto reset_fg_ring = [&]()
+            {
+                r.depth_share_srv.Reset();
+                r.motion_cvt_share_srv.Reset();
+                for (std::size_t i = 0; i < InstanceRes::k_fg_flip_ring; ++i)
+                {
+                    r.fg_depth_flip_uav[i].Reset();
+                    r.fg_mv_flip_uav[i].Reset();
+                    release_shared_nt(r.fg_depth_flip[i]);
+                    release_shared_nt(r.fg_mv_flip[i]);
+                }
+                r.fg_flip_cursor = 0;
+            };
+            reset_fg_ring();
+            bool ok = true;
+            D3D11_SHADER_RESOURCE_VIEW_DESC dsrv {};
+            dsrv.Format = DXGI_FORMAT_R32_FLOAT;
+            dsrv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            dsrv.Texture2D.MipLevels = 1;
+            D3D11_SHADER_RESOURCE_VIEW_DESC msrv = dsrv;
+            msrv.Format = DXGI_FORMAT_R16G16_FLOAT;
+            if (FAILED(g_d11dev->CreateShaderResourceView(r.tex_depth_share.d11.Get(), &dsrv, &r.depth_share_srv)) ||
+                FAILED(g_d11dev->CreateShaderResourceView(r.tex_motion_cvt_share.d11.Get(), &msrv, &r.motion_cvt_share_srv)))
+            {
+                ok = false;
+            }
+            for (std::size_t i = 0; ok && i < InstanceRes::k_fg_flip_ring; ++i)
+            {
+                r.fg_depth_flip[i].d11 = make_shared_texture_nt(
+                    r.rw, r.rh, DXGI_FORMAT_R32_FLOAT,
+                    D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE);
+                r.fg_depth_flip[i].w = r.rw;
+                r.fg_depth_flip[i].h = r.rh;
+                r.fg_mv_flip[i].d11 = make_shared_texture_nt(
+                    r.rw, r.rh, DXGI_FORMAT_R16G16_FLOAT,
+                    D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE);
+                r.fg_mv_flip[i].w = r.rw;
+                r.fg_mv_flip[i].h = r.rh;
+                if (!r.fg_depth_flip[i].d11 || !r.fg_mv_flip[i].d11 ||
+                    !open_shared_nt(r.fg_depth_flip[i]) || !open_shared_nt(r.fg_mv_flip[i]))
+                {
+                    ok = false;
+                    break;
+                }
+                D3D11_UNORDERED_ACCESS_VIEW_DESC duav {};
+                duav.Format = DXGI_FORMAT_R32_FLOAT;
+                duav.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+                D3D11_UNORDERED_ACCESS_VIEW_DESC muav = duav;
+                muav.Format = DXGI_FORMAT_R16G16_FLOAT;
+                if (FAILED(g_d11dev->CreateUnorderedAccessView(
+                        r.fg_depth_flip[i].d11.Get(), &duav, &r.fg_depth_flip_uav[i])) ||
+                    FAILED(g_d11dev->CreateUnorderedAccessView(
+                        r.fg_mv_flip[i].d11.Get(), &muav, &r.fg_mv_flip_uav[i])))
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok)
+                fg_ring_ready = true;
+            else
+                reset_fg_ring();
+        }
+        if (fg_ring_ready && g_fg_yflip_depth_mv_cs)
+        {
+            fg_flip_slot = static_cast<std::size_t>(r.fg_flip_cursor++ % InstanceRes::k_fg_flip_ring);
+            game_context->CSSetShader(g_fg_yflip_depth_mv_cs.Get(), nullptr, 0);
+            ID3D11ShaderResourceView *f_srvs[2] = { r.depth_share_srv.Get(), r.motion_cvt_share_srv.Get() };
+            game_context->CSSetShaderResources(0, 2, f_srvs);
+            ID3D11UnorderedAccessView *f_uavs[2] = {
+                r.fg_depth_flip_uav[fg_flip_slot].Get(),
+                r.fg_mv_flip_uav[fg_flip_slot].Get()
+            };
+            game_context->CSSetUnorderedAccessViews(0, 2, f_uavs, nullptr);
+            game_context->Dispatch((r.rw + 7u) / 8u, (r.rh + 7u) / 8u, 1u);
+            ID3D11UnorderedAccessView *null_f_uavs[2] = { nullptr, nullptr };
+            game_context->CSSetUnorderedAccessViews(0, 2, null_f_uavs, nullptr);
+            ID3D11ShaderResourceView *null_f_srvs[2] = { nullptr, nullptr };
+            game_context->CSSetShaderResources(0, 2, null_f_srvs);
+            game_context->CSSetShader(nullptr, nullptr, 0);
+            fg_flipped_ok = true;
+        }
+    }
     // ---- 输入颜色零拷贝（2026-11-28，Stage 1，opt-in Ffx12ZeroCopy）----
     // 命中时**跳过**下面这行 CopyResource：D3D12 直接读游戏自己创建的颜色纹理。
     // 同步性依据（不改 fence 协议）：游戏写这张纹理的命令与本段 D3D11 命令在同一条
@@ -2552,28 +2688,44 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
     {
         ensure_optiscaler_time_probed();
         g_optiscaler_time_submitted_fence = v2;
-        if (FgFrameExportFn const fg_cb = g_fg_frame_export_cb.load(std::memory_order_acquire);
-            fg_cb != nullptr && r.tex_depth_share.d12 && r.tex_motion_cvt_share.d12 && g_shared_fence)
+        if (fg_export_cb != nullptr &&
+            (fg_flipped_ok || (r.tex_depth_share.d12 && r.tex_motion_cvt_share.d12 && g_shared_fence)))
         {
             FgSharedFrameExport ex {};
-            ex.depth = r.tex_depth_share.d12.Get();
-            ex.motion_vectors = r.tex_motion_cvt_share.d12.Get();
+            if (fg_flipped_ok)
+            {
+                // 2026-12-20（Phase 2B FG Y-flip）：正立共享环由 D3D11 侧写完并经代理 v1 围栏保序，
+                // 无需再等 D3D12 超分 fence；垂直翻转后 jitter_y 与 motion_scale_y 同步取反。
+                ex.depth = r.fg_depth_flip[fg_flip_slot].d12.Get();
+                ex.motion_vectors = r.fg_mv_flip[fg_flip_slot].d12.Get();
+                ex.fence = nullptr;
+                ex.fence_value = 0;
+                ex.jitter_x = input.jitter_x;
+                ex.jitter_y = -input.jitter_y;
+                ex.motion_scale_x = input.motion_scale_x;
+                ex.motion_scale_y = -input.motion_scale_y;
+            }
+            else
+            {
+                ex.depth = r.tex_depth_share.d12.Get();
+                ex.motion_vectors = r.tex_motion_cvt_share.d12.Get();
+                ex.fence = g_shared_fence.Get();
+                ex.fence_value = v2;
+                ex.jitter_x = input.jitter_x;
+                ex.jitter_y = input.jitter_y;
+                ex.motion_scale_x = input.motion_scale_x;
+                ex.motion_scale_y = input.motion_scale_y;
+            }
             ex.depth_format = static_cast<std::uint32_t>(DXGI_FORMAT_R32_FLOAT);
             ex.mv_format = static_cast<std::uint32_t>(DXGI_FORMAT_R16G16_FLOAT);
-            ex.fence = g_shared_fence.Get();
-            ex.fence_value = v2;
             ex.render_w = input.render_w;
             ex.render_h = input.render_h;
-            ex.jitter_x = input.jitter_x;
-            ex.jitter_y = input.jitter_y;
-            ex.motion_scale_x = input.motion_scale_x;
-            ex.motion_scale_y = input.motion_scale_y;
             ex.frame_time_delta_ms = input.frame_time_delta_ms;
             ex.camera_near = input.camera_near;
             ex.camera_far = input.camera_far;
             ex.camera_fov_vertical = input.camera_fov_vertical;
             ex.reset = reset;
-            fg_cb(ex);
+            fg_export_cb(ex);
         }
     }
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
@@ -2796,6 +2948,16 @@ void release_instance_res(SdkContext &sc)
     r.depth_share_uav.Reset();
     r.motion_cvt_share_uav.Reset();
     r.reactive_share_uav.Reset();
+    r.depth_share_srv.Reset();
+    r.motion_cvt_share_srv.Reset();
+    for (std::size_t i = 0; i < InstanceRes::k_fg_flip_ring; ++i)
+    {
+        r.fg_depth_flip_uav[i].Reset();
+        r.fg_mv_flip_uav[i].Reset();
+        release_shared_nt(r.fg_depth_flip[i]);
+        release_shared_nt(r.fg_mv_flip[i]);
+    }
+    r.fg_flip_cursor = 0;
     for (SrcSrvSlot &slot : r.depth_src_srvs)
     {
         slot = SrcSrvSlot {};
@@ -2907,6 +3069,7 @@ void cleanup_partial_init_locked()
     g_pq_encode_cs.Reset();
     g_downsample_cs.Reset();
     g_downsample_pq_encode_cs.Reset();
+    g_fg_yflip_depth_mv_cs.Reset();
     g_gpu_interop_ready = false;
     g_shared_fence_value = 0;
     g_pending_count.store(0, std::memory_order_release);
@@ -3407,6 +3570,7 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
                 else
                 {
                     g_downsample_pq_encode_cs.Reset();
+    g_fg_yflip_depth_mv_cs.Reset();
                     sdk_note(L"downsample pq encode cs compile/create failed");
                 }
             }
@@ -3429,6 +3593,7 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
             g_shared_fence11.Reset();
             g_d11_5.Reset();
             g_depth_extract_cs.Reset();
+            g_fg_yflip_depth_mv_cs.Reset();
         }
     }
     if (g_gpu_interop_ready)
@@ -3660,6 +3825,7 @@ void shutdown()
     g_pq_encode_cs.Reset();
     g_downsample_cs.Reset();
     g_downsample_pq_encode_cs.Reset();
+    g_fg_yflip_depth_mv_cs.Reset();
     g_shared_fence.Reset();
     g_shared_fence11.Reset();
     g_d11_5.Reset();
@@ -3774,6 +3940,7 @@ void recover_device_removed_locked()
     g_pq_encode_cs.Reset();
     g_downsample_cs.Reset();
     g_downsample_pq_encode_cs.Reset();
+    g_fg_yflip_depth_mv_cs.Reset();
     g_gpu_interop_ready = false;
     g_shared_fence_value = 0;
     g_d12dev.Reset();

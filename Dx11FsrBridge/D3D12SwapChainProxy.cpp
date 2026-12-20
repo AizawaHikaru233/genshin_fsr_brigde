@@ -9,6 +9,7 @@ Licensed under the AGPL-3.0 License.
 #include <d3d11.h>
 #include <d3d11_4.h>
 #include <d3d12.h>
+#include <d3dcompiler.h>
 #include <dxgi1_4.h>
 #include <dxgi1_5.h>
 #include <wrl/client.h>
@@ -178,6 +179,22 @@ namespace d3d12_proxy
         std::atomic<ID3D11Texture2D *> g_active_bb_d11 { nullptr };
         // 2026-12-20（Stage B）：进程退出期标志（DllMain DETACH 置位后析构/线程只 Detach 不 Release）。
         std::atomic<bool> g_exiting { false };
+
+        // 2026-12-20（Phase 2B SRV[1] 垂直翻转）：原神 HDR10 管线的 3D 场景 PS SRV[1]
+        // （R10G10B10A2，100% 零 UI）为 bottom-up 坐标系，需翻转为 top-down 供正立 FG 使用。
+        const char *const k_hudless_yflip_hlsl = R"(
+Texture2D<float4> g_src : register(t0);
+RWTexture2D<float4> g_dst : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 tid : SV_DispatchThreadID)
+{
+    uint w, h;
+    g_dst.GetDimensions(w, h);
+    if (tid.x >= w || tid.y >= h)
+        return;
+    g_dst[tid.xy] = g_src.Load(int3(tid.x, (h - 1) - tid.y, 0));
+}
+)";
 
         class SwapChainProxy final : public IDXGISwapChain4
         {
@@ -352,6 +369,8 @@ namespace d3d12_proxy
             }
 
             // 2026-12-20（Phase 2B）：在后缓冲合成 draw 刚完成、UI draw 开始前抓取真 4K HUD-less 帧。
+            // HDR10 独立 UI 合成路径下 PS SRV[1] 是倒置无 UI 3D 场景（R10G10B10A2），用 CS 垂直翻转直抓；
+            // 若无匹配尺寸的 SRV[1]（如 SDR），回退拷贝 m_bb_d11。
             void capture_hudless_after_draw(ID3D11DeviceContext *context, bool indexed)
             {
                 if (context == nullptr || !m_bb_d11 || !m_hudless_armed.load(std::memory_order_acquire))
@@ -359,7 +378,66 @@ namespace d3d12_proxy
                 const std::size_t slot = static_cast<std::size_t>(m_hudless_cursor++ % k_hudless_ring);
                 if (!m_hudless_d11[slot] || !m_hudless_d12[slot])
                     return;
-                context->CopyResource(m_hudless_d11[slot].Get(), m_bb_d11.Get());
+
+                bool used_srv1_yflip = false;
+                if (m_hudless_yflip_cs && m_hudless_uav[slot])
+                {
+                    ID3D11ShaderResourceView *srv1 = nullptr;
+                    context->PSGetShaderResources(1, 1, &srv1);
+                    if (srv1 != nullptr)
+                    {
+                        ID3D11Resource *sr = nullptr;
+                        srv1->GetResource(&sr);
+                        bool match_full = false;
+                        if (sr != nullptr)
+                        {
+                            ID3D11Texture2D *t2 = nullptr;
+                            if (SUCCEEDED(sr->QueryInterface(IID_PPV_ARGS(&t2))) && t2 != nullptr)
+                            {
+                                D3D11_TEXTURE2D_DESC td {};
+                                t2->GetDesc(&td);
+                                match_full = (td.Width == m_display_w && td.Height == m_display_h);
+                                t2->Release();
+                            }
+                            sr->Release();
+                        }
+                        if (match_full)
+                        {
+                            ID3D11ComputeShader *old_cs = nullptr;
+                            ID3D11ShaderResourceView *old_srv0 = nullptr;
+                            ID3D11UnorderedAccessView *old_uav0 = nullptr;
+                            context->CSGetShader(&old_cs, nullptr, nullptr);
+                            context->CSGetShaderResources(0, 1, &old_srv0);
+                            context->CSGetUnorderedAccessViews(0, 1, &old_uav0);
+
+                            ID3D11ShaderResourceView *in_srvs[1] = { srv1 };
+                            ID3D11UnorderedAccessView *out_uavs[1] = { m_hudless_uav[slot].Get() };
+                            context->CSSetShader(m_hudless_yflip_cs.Get(), nullptr, 0);
+                            context->CSSetShaderResources(0, 1, in_srvs);
+                            context->CSSetUnorderedAccessViews(0, 1, out_uavs, nullptr);
+                            context->Dispatch((m_display_w + 7u) / 8u, (m_display_h + 7u) / 8u, 1u);
+
+                            ID3D11UnorderedAccessView *null_uav[1] = { nullptr };
+                            ID3D11ShaderResourceView *null_srv[1] = { nullptr };
+                            context->CSSetUnorderedAccessViews(0, 1, null_uav, nullptr);
+                            context->CSSetShaderResources(0, 1, null_srv);
+                            context->CSSetShader(old_cs, nullptr, 0);
+                            context->CSSetShaderResources(0, 1, &old_srv0);
+                            context->CSSetUnorderedAccessViews(0, 1, &old_uav0, nullptr);
+                            if (old_uav0 != nullptr)
+                                old_uav0->Release();
+                            if (old_srv0 != nullptr)
+                                old_srv0->Release();
+                            if (old_cs != nullptr)
+                                old_cs->Release();
+                            used_srv1_yflip = true;
+                        }
+                        srv1->Release();
+                    }
+                }
+                if (!used_srv1_yflip)
+                    context->CopyResource(m_hudless_d11[slot].Get(), m_bb_d11.Get());
+
                 m_staged_fg.hudless = m_hudless_d12[slot];
                 m_hudless_armed.store(false, std::memory_order_release);
                 m_hudless_miss_frames = 0;
@@ -368,6 +446,7 @@ namespace d3d12_proxy
                     ++m_hudless_cap_logs;
                     m_cb.log("d3d12_proxy_hudless captured n=" + std::to_string(m_hudless_cap_logs) +
                              " api=" + (indexed ? "ix" : "dr") +
+                             " mode=" + (used_srv1_yflip ? "srv1_yflip" : "bb_copy") +
                              " slot=" + std::to_string(slot) +
                              " size=" + std::to_string(m_display_w) + "x" + std::to_string(m_display_h) +
                              " fmt=" + std::to_string(static_cast<unsigned>(m_real_format)));
@@ -1974,6 +2053,7 @@ namespace d3d12_proxy
                 m_hudless_cursor = 0;
                 for (std::size_t i = 0; i < k_hudless_ring; ++i)
                 {
+                    m_hudless_uav[i].Reset();
                     m_hudless_d12[i].Reset();
                     m_hudless_d11[i].Reset();
                 }
@@ -2068,9 +2148,19 @@ namespace d3d12_proxy
                         hd.Format = real_fmt;
                         hd.SampleDesc.Count = 1;
                         hd.Usage = D3D11_USAGE_DEFAULT;
-                        hd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                        hd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
                         hd.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
                         if (FAILED(m_d11_dev->CreateTexture2D(&hd, nullptr, &m_hudless_d11[i])) || !m_hudless_d11[i])
+                        {
+                            hudless_ok = false;
+                            break;
+                        }
+                        D3D11_UNORDERED_ACCESS_VIEW_DESC uav_desc {};
+                        uav_desc.Format = real_fmt;
+                        uav_desc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+                        if (FAILED(m_d11_dev->CreateUnorderedAccessView(
+                                m_hudless_d11[i].Get(), &uav_desc, &m_hudless_uav[i])) ||
+                            !m_hudless_uav[i])
                         {
                             hudless_ok = false;
                             break;
@@ -2099,6 +2189,18 @@ namespace d3d12_proxy
                     }
                     if (hudless_ok)
                     {
+                        if (!m_hudless_yflip_cs)
+                        {
+                            ComPtr<ID3DBlob> blob, err;
+                            if (SUCCEEDED(D3DCompile(k_hudless_yflip_hlsl, std::strlen(k_hudless_yflip_hlsl),
+                                                     "hudless_yflip", nullptr, nullptr, "main", "cs_5_0",
+                                                     D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err)) && blob)
+                            {
+                                (void)m_d11_dev->CreateComputeShader(
+                                    blob->GetBufferPointer(), blob->GetBufferSize(),
+                                    nullptr, &m_hudless_yflip_cs);
+                            }
+                        }
                         m_hudless_cursor = 0;
                         m_hudless_miss_frames = 0;
                         m_hudless_miss_logged = false;
@@ -2764,6 +2866,9 @@ namespace d3d12_proxy
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
                     m_staged_fg = {};
+                    m_hudless_enabled.store(false, std::memory_order_release);
+                    m_hudless_armed.store(false, std::memory_order_release);
+                    m_hudless_yflip_cs.Reset();
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
                     // 2026-12-20（AMD SDK 关停顺序）：先永久清零 m_fg_active → 再禁并销毁 FG 上下文 → 再销毁 FG 交换链上下文 → 最后释放交换链 COM 引用。
                     m_fg_active.store(false, std::memory_order_release);
@@ -2862,9 +2967,11 @@ namespace d3d12_proxy
                 (void)m_bb_d12.Detach();
                 for (std::size_t i = 0; i < k_hudless_ring; ++i)
                 {
+                    (void)m_hudless_uav[i].Detach();
                     (void)m_hudless_d12[i].Detach();
                     (void)m_hudless_d11[i].Detach();
                 }
+                (void)m_hudless_yflip_cs.Detach();
                 (void)m_staged_fg.hudless.Detach();
                 (void)m_staged_fg.depth.Detach();
                 (void)m_staged_fg.motion_vectors.Detach();
@@ -2915,7 +3022,9 @@ namespace d3d12_proxy
             bool m_on_destroy_called = false;
             static constexpr std::size_t k_hudless_ring = 4;
             std::array<ComPtr<ID3D11Texture2D>, k_hudless_ring> m_hudless_d11 {};
+            std::array<ComPtr<ID3D11UnorderedAccessView>, k_hudless_ring> m_hudless_uav {};
             std::array<ComPtr<ID3D12Resource>, k_hudless_ring> m_hudless_d12 {};
+            ComPtr<ID3D11ComputeShader> m_hudless_yflip_cs;
             std::uint32_t m_hudless_cursor = 0;
             std::atomic<bool> m_hudless_enabled { false };
             std::atomic<bool> m_hudless_armed { false };
