@@ -351,6 +351,10 @@ namespace d3d12_proxy
                     {
                         m_real_sc.Attach(raw_fg_sc);
                         m_fg_sc_active = true;
+                        m_fg_ctx_failed = false;
+                        // 2026-12-20（Phase 2A 延迟建上下文）：先置位 m_fg_active，确保外层
+                        // is_frame_gen_active() 立即为 true 并注册 Ffx12Backend 导出回调。
+                        m_fg_active.store(true, std::memory_order_release);
                         hr = S_OK;
                         if (m_cb.log)
                             m_cb.log("d3d12_proxy_fg swapchain_ready=1");
@@ -413,8 +417,8 @@ namespace d3d12_proxy
                 m_display_h = d12_desc.Height;
                 m_real_format = d12_desc.Format;
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
-                if (m_fg_sc_active)
-                    (void)create_fg_context_locked(m_display_w, m_display_h, m_real_format, m_hdr10.load(std::memory_order_acquire));
+                // 2026-12-20（Phase 2A 延迟建上下文）：启动期会连续经过 SetColorSpace1 与首次 ResizeBuffers，
+                // 延迟到首次真实 Present 时按最终分辨率与 HDR10 状态创建一次，避免重复三次建/毁（每次 ~130 ms）。
 #endif
 
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
@@ -646,8 +650,10 @@ namespace d3d12_proxy
                         m_game_desc1.Format, real1.Width, real1.Height)))
                     return E_FAIL;
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
-                if (m_fg_sc_active)
-                    (void)create_fg_context_locked(m_display_w, m_display_h, m_real_format, m_hdr10.load(std::memory_order_acquire));
+                // 2026-12-20（Phase 2A 延迟建上下文）：Resize 后不立即重建，交由下次真实 Present 触发一次创建；
+                // 保持 m_fg_active 与交换链存活状态一致，避免丢弃重建前首帧已导出的 m_staged_fg。
+                m_fg_ctx_failed = false;
+                m_fg_active.store(m_fg_sc_active, std::memory_order_release);
 #endif
                 if (m_cb.on_size)
                     m_cb.on_size(real1.Width, real1.Height);
@@ -799,11 +805,14 @@ namespace d3d12_proxy
                     if (m_cb.on_hdr)
                         m_cb.on_hdr(hdr10);
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
-                    // 2026-12-20（Phase 2A）：HDR10/SDR 切换时按需重建 FG 上下文以同步 HDR 标志。
-                    if (m_fg_sc_active && m_fg_ctx != nullptr && m_fg_ctx_hdr10 != hdr10)
+                    // 2026-12-20（Phase 2A 延迟建上下文）：HDR10/SDR 切换时仅销毁旧上下文并清除失败标记，
+                    // 由下次真实 Present 按新 HDR 状态重建一次，避免启动期重复建/毁。
+                    if (m_fg_sc_active)
                     {
-                        destroy_fg_context_locked();
-                        (void)create_fg_context_locked(m_display_w, m_display_h, m_real_format, hdr10);
+                        if (m_fg_ctx != nullptr && m_fg_ctx_hdr10 != hdr10)
+                            destroy_fg_context_locked();
+                        m_fg_ctx_failed = false;
+                        m_fg_active.store(true, std::memory_order_release);
                     }
 #endif
                 }
@@ -971,6 +980,8 @@ namespace d3d12_proxy
                 }
                 m_fg_ctx_hdr10 = hdr10;
                 m_fg_frame_id = 0;
+                m_fg_configured_enabled = false;
+                m_fg_last_dispatched_frame_id.store(0, std::memory_order_release);
                 m_fg_active.store(true, std::memory_order_release);
                 if (m_cb.log)
                 {
@@ -984,11 +995,15 @@ namespace d3d12_proxy
 
             void destroy_fg_context_locked()
             {
-                m_fg_active.store(false, std::memory_order_release);
                 if (m_fg_ctx == nullptr)
+                {
+                    m_fg_configured_enabled = false;
+                    m_fg_last_dispatched_frame_id.store(0, std::memory_order_release);
                     return;
-                // 2026-12-20：按 AMD SDK 关停规范，销毁 FG 上下文前先 Configure(enabled=false) 等待在途任务。
-                if (m_fg_api.configure != nullptr && m_real_sc)
+                }
+                // 2026-12-20：按 AMD SDK 关停规范，销毁 FG 上下文前仅在当前已启用时 Configure(enabled=false)
+                // 等待在途任务，避免禁用态重复递增 frameID。
+                if (m_fg_configured_enabled && m_fg_api.configure != nullptr && m_real_sc)
                 {
                     ffxConfigureDescFrameGeneration cfg {};
                     cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
@@ -997,6 +1012,8 @@ namespace d3d12_proxy
                     cfg.frameID = ++m_fg_frame_id;
                     (void)m_fg_api.configure(&m_fg_ctx, &cfg.header);
                 }
+                m_fg_configured_enabled = false;
+                m_fg_last_dispatched_frame_id.store(0, std::memory_order_release);
                 if (m_fg_api.destroy != nullptr)
                     (void)m_fg_api.destroy(&m_fg_ctx, nullptr);
                 m_fg_ctx = nullptr;
@@ -1019,6 +1036,12 @@ namespace d3d12_proxy
                 SwapChainProxy *self = static_cast<SwapChainProxy *>(user_ctx);
                 if (self->m_fg_ctx == nullptr || self->m_fg_api.dispatch == nullptr)
                     return FFX_API_RETURN_ERROR;
+                // 2026-12-20（Phase 2A）：防止重试/退游路径以相同 frameID 重复触发 FG Dispatch。
+                if (params->frameID != 0 &&
+                    self->m_fg_last_dispatched_frame_id.exchange(params->frameID, std::memory_order_acq_rel) == params->frameID)
+                {
+                    return FFX_API_RETURN_OK;
+                }
                 const bool hdr10 = self->m_hdr10.load(std::memory_order_acquire);
                 params->backbufferTransferFunction = hdr10
                     ? FFX_API_BACKBUFFER_TRANSFER_FUNCTION_PQ
@@ -1194,8 +1217,11 @@ namespace d3d12_proxy
                                      job.fg.depth && job.fg.motion_vectors &&
                                      job.fg.render_width > 0 && job.fg.render_height > 0);
                 UINT64 fg_frame_id = 0;
-                if (m_fg_ctx != nullptr && m_fg_api.configure != nullptr)
+                if (m_fg_ctx != nullptr && m_fg_api.configure != nullptr &&
+                    (run_fg || m_fg_configured_enabled))
                 {
+                    // 2026-12-20（Phase 2A）：非 3D 禁用帧仅在已启用 -> 禁用切换时调用一次 Configure(false)，
+                    // 避免空转递增 m_fg_frame_id 引起 Frame count jumped too much 告警。
                     fg_frame_id = ++m_fg_frame_id;
                     m_last_fg_reset.store(job.fg.reset, std::memory_order_release);
                     ffxConfigureDescFrameGeneration fg_cfg {};
@@ -1216,6 +1242,7 @@ namespace d3d12_proxy
                     };
                     fg_cfg.frameID = fg_frame_id;
                     (void)m_fg_api.configure(&m_fg_ctx, &fg_cfg.header);
+                    m_fg_configured_enabled = run_fg;
                 }
                 if (run_fg && job.fg.upscale_fence &&
                     job.fg.upscale_fence->GetCompletedValue() < job.fg.upscale_fence_value)
@@ -1456,6 +1483,21 @@ namespace d3d12_proxy
                     if (SUCCEEDED(m_real_sc->GetFullscreenState(&real_fs, nullptr)))
                         m_fullscreen.store(real_fs != FALSE, std::memory_order_release);
                     eff_flags &= ~DXGI_PRESENT_ALLOW_TEARING;
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                    // 2026-12-20（Phase 2A）：tearing 重试 Present 前先禁用 FG，避免同 frameID 二次回调。
+                    if (m_fg_ctx != nullptr && m_fg_api.configure != nullptr && m_fg_configured_enabled)
+                    {
+                        ffxConfigureDescFrameGeneration fg_cfg {};
+                        fg_cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
+                        fg_cfg.swapChain = m_real_sc.Get();
+                        fg_cfg.frameGenerationCallback = nullptr;
+                        fg_cfg.frameGenerationCallbackUserContext = nullptr;
+                        fg_cfg.frameGenerationEnabled = false;
+                        fg_cfg.frameID = ++m_fg_frame_id;
+                        (void)m_fg_api.configure(&m_fg_ctx, &fg_cfg.header);
+                        m_fg_configured_enabled = false;
+                    }
+#endif
                     hr = (job.use_present1 && job.has_params)
                         ? m_real_sc->Present1(job.sync_interval, eff_flags, use_params)
                         : (job.use_present1
@@ -1633,6 +1675,20 @@ namespace d3d12_proxy
                 const HRESULT prev_hr = m_last_present_hr.exchange(S_OK, std::memory_order_acq_rel);
                 if (FAILED(prev_hr))
                     return prev_hr;
+
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                // 2026-12-20（Phase 2A 延迟建上下文）：启动期连续经历 CreateSwapChain -> SetColorSpace1 -> ResizeBuffers，
+                // 延迟到首次真实 Present 时按最终尺寸与 HDR10 状态创建一次，避免重复三次建/毁（每次 ~130 ms）。
+                if (m_fg_sc_active && m_fg_ctx == nullptr && !m_fg_ctx_failed)
+                {
+                    drain_present_thread_locked();
+                    if (!create_fg_context_locked(m_display_w, m_display_h, m_real_format,
+                                                  m_hdr10.load(std::memory_order_acquire)))
+                    {
+                        m_fg_ctx_failed = true;
+                    }
+                }
+#endif
 
                 // 2026-12-20（1-Copy）：若上一帧的延迟等待未在帧中被消费（非 3D 帧），
                 // 先将其清空并确保上一帧已由后续 D3D11 帧对齐（此处保守同步避免悬空）。
@@ -1815,7 +1871,8 @@ namespace d3d12_proxy
                 (void)wait_idle_locked();
                 m_staged_fg = {};
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
-                // 2026-12-20（AMD SDK 关停顺序）：先禁并销毁 FG 上下文 → 再销毁 FG 交换链上下文 → 最后释放交换链 COM 引用。
+                // 2026-12-20（AMD SDK 关停顺序）：先永久清零 m_fg_active → 再禁并销毁 FG 上下文 → 再销毁 FG 交换链上下文 → 最后释放交换链 COM 引用。
+                m_fg_active.store(false, std::memory_order_release);
                 destroy_fg_context_locked();
                 destroy_fg_swapchain_context_locked();
 #endif
@@ -1847,7 +1904,6 @@ namespace d3d12_proxy
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                 m_d12_ts_readback.Reset();
                 m_d12_ts_heap.Reset();
-                m_d12_ts_inflight = false;
                 m_d12_ts_inflight = false;
 #endif
                 m_d11_ctx4.Reset();
@@ -1917,7 +1973,10 @@ namespace d3d12_proxy
             ffxContext m_fg_ctx = nullptr;
             bool m_fg_sc_active = false;
             bool m_fg_ctx_hdr10 = false;
+            bool m_fg_ctx_failed = false;
+            bool m_fg_configured_enabled = false;
             UINT64 m_fg_frame_id = 0;
+            std::atomic<UINT64> m_fg_last_dispatched_frame_id { 0 };
             std::atomic<bool> m_last_fg_reset { false };
             std::atomic<std::uint32_t> m_fg_cb_log_count { 0 };
             std::uint32_t m_fg_prep_err_logs = 0;
