@@ -14,6 +14,8 @@ struct ID3D11Device;
 struct ID3D11DeviceContext;
 struct ID3D11Texture2D;
 struct ID3D12Device;
+struct ID3D12Fence;
+struct ID3D12Resource;
 
 namespace ffx12
 {
@@ -282,4 +284,29 @@ void set_instance_diag(bool enable);
 const char *selected_version_name();
 // 实际匹配到的 provider 版本名（"4.1.1"/"4.0.2c"/"3.1.5" 等，含降级结果）。
 const char *matched_version_name();
+
+// 2026-12-20（Phase 2A）：向外部交换链代理导出本帧已共享的 Depth/MV 与相机/抖动参数，
+// 避免 Ffx12Backend 对 D3D12SwapChainProxy 产生编译期强耦合。
+struct FgSharedFrameExport
+{
+    ID3D12Resource *depth = nullptr;
+    ID3D12Resource *motion_vectors = nullptr;
+    std::uint32_t depth_format = 0; // DXGI_FORMAT
+    std::uint32_t mv_format = 0;    // DXGI_FORMAT
+    ID3D12Fence *fence = nullptr;
+    std::uint64_t fence_value = 0;
+    std::uint32_t render_w = 0;
+    std::uint32_t render_h = 0;
+    float jitter_x = 0.0f;
+    float jitter_y = 0.0f;
+    float motion_scale_x = 1.0f;
+    float motion_scale_y = 1.0f;
+    float frame_time_delta_ms = 16.67f;
+    float camera_near = 0.25f;
+    float camera_far = 6000.0f;
+    float camera_fov_vertical = 0.785398f;
+    bool reset = false;
+};
+using FgFrameExportFn = void (*)(const FgSharedFrameExport &frame);
+void set_fg_frame_export_callback(FgFrameExportFn cb);
 } // namespace ffx12

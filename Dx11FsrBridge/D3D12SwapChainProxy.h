@@ -29,11 +29,35 @@ namespace d3d12_proxy
         IDXGIOutput *,
         IDXGISwapChain1 **);
 
+    struct FgFrameData
+    {
+        ID3D12Resource *depth = nullptr;
+        ID3D12Resource *motion_vectors = nullptr;
+        DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;
+        DXGI_FORMAT mv_format = DXGI_FORMAT_UNKNOWN;
+        ID3D12Fence *upscale_fence = nullptr;
+        std::uint64_t upscale_fence_value = 0;
+        std::uint32_t render_width = 0;
+        std::uint32_t render_height = 0;
+        float jitter_x = 0.0f;
+        float jitter_y = 0.0f;
+        float mv_scale_x = 1.0f;
+        float mv_scale_y = 1.0f;
+        float frame_time_delta_ms = 16.67f;
+        float camera_near = 0.25f;
+        float camera_far = 6000.0f;
+        float camera_fov_vertical = 0.785398f;
+        bool reset = false;
+        bool valid = false;
+    };
+
     struct CreateCallbacks
     {
         LogFn log = nullptr;
         HdrStateFn on_hdr = nullptr;
         OutputSizeFn on_size = nullptr;
+        bool enable_frame_gen = false;
+        std::wstring fg_dll_dir;
     };
 
     struct CreateResult
@@ -61,4 +85,10 @@ namespace d3d12_proxy
     // 若上一帧的 D3D12 CopyResource 尚未完成则在此插入 D3D11 Wait(v2)（通常早已完成，零停顿）。
     // 未启用代理时仅一次空指针原子读，零开销。
     void notify_midframe_before_backbuffer_write();
+
+    // 2026-12-20（Phase 2A）：查询原生 FFX FG 交换链/上下文是否成功启用。
+    bool is_frame_gen_active();
+
+    // 2026-12-20（Phase 2A）：由 Ffx12Backend 在超分派发成功后导出共享 Depth/MV 与相机参数供本帧 FG 使用。
+    void submit_midframe_fg_data(const FgFrameData &data);
 }

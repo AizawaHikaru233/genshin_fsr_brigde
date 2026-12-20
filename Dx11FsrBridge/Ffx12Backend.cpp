@@ -72,6 +72,8 @@ ComPtr<ID3D11Device> g_d11dev;
 ComPtr<ID3D12Device> g_d12dev;
 // 2026-12-20（Phase 1）：由 D3D12 交换链代理共享的同适配器 D3D12 设备（可空）。
 ComPtr<ID3D12Device> g_external_d12dev;
+// 2026-12-20（Phase 2A）：可选的 FG 共享帧导出回调（无回调时零额外开销）。
+std::atomic<FgFrameExportFn> g_fg_frame_export_cb { nullptr };
 ComPtr<ID3D12CommandQueue> g_queue;
 HANDLE g_fence_event = nullptr;
 bool g_dx11on12_available = false;
@@ -2546,6 +2548,29 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
     {
         ensure_optiscaler_time_probed();
         g_optiscaler_time_submitted_fence = v2;
+        if (FgFrameExportFn const fg_cb = g_fg_frame_export_cb.load(std::memory_order_acquire);
+            fg_cb != nullptr && r.tex_depth_share.d12 && r.tex_motion_cvt_share.d12 && g_shared_fence)
+        {
+            FgSharedFrameExport ex {};
+            ex.depth = r.tex_depth_share.d12.Get();
+            ex.motion_vectors = r.tex_motion_cvt_share.d12.Get();
+            ex.depth_format = static_cast<std::uint32_t>(DXGI_FORMAT_R32_FLOAT);
+            ex.mv_format = static_cast<std::uint32_t>(DXGI_FORMAT_R16G16_FLOAT);
+            ex.fence = g_shared_fence.Get();
+            ex.fence_value = v2;
+            ex.render_w = input.render_w;
+            ex.render_h = input.render_h;
+            ex.jitter_x = input.jitter_x;
+            ex.jitter_y = input.jitter_y;
+            ex.motion_scale_x = input.motion_scale_x;
+            ex.motion_scale_y = input.motion_scale_y;
+            ex.frame_time_delta_ms = input.frame_time_delta_ms;
+            ex.camera_near = input.camera_near;
+            ex.camera_far = input.camera_far;
+            ex.camera_fov_vertical = input.camera_fov_vertical;
+            ex.reset = reset;
+            fg_cb(ex);
+        }
     }
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     const std::uint64_t t_submit_dt = qpc_us() - t_submit_start;
@@ -4163,6 +4188,12 @@ void set_external_d3d12_device(ID3D12Device *device)
         sdk_note(L"external d3d12 device registered ptr=%p", static_cast<void *>(device));
     // 不取 g_mutex：交换链创建发生在首个 dispatch 的 lazy init 之前，单线程 D3D 初始化路径。
     g_external_d12dev = ref;
+}
+
+// 2026-12-20（Phase 2A）：注册 FG 共享帧导出回调（无锁原子写，启动期或关闭期设置）。
+void set_fg_frame_export_callback(FgFrameExportFn cb)
+{
+    g_fg_frame_export_cb.store(cb, std::memory_order_release);
 }
 
 bool zero_copy_last_in()

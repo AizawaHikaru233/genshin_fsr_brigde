@@ -21,8 +21,14 @@ Licensed under the AGPL-3.0 License.
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <mutex>
 #include <vector>
+
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+#include "ffx_framegeneration.h"
+#include "dx12/ffx_api_framegeneration_dx12.h"
+#endif
 
 namespace d3d12_proxy
 {
@@ -68,6 +74,65 @@ namespace d3d12_proxy
             UINT64 fence_value = 0;
         };
 
+        struct RetainedFgFrame
+        {
+            ComPtr<ID3D12Resource> depth;
+            ComPtr<ID3D12Resource> motion_vectors;
+            ComPtr<ID3D12Fence> upscale_fence;
+            DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;
+            DXGI_FORMAT mv_format = DXGI_FORMAT_UNKNOWN;
+            std::uint64_t upscale_fence_value = 0;
+            std::uint32_t render_width = 0;
+            std::uint32_t render_height = 0;
+            float jitter_x = 0.0f;
+            float jitter_y = 0.0f;
+            float mv_scale_x = 1.0f;
+            float mv_scale_y = 1.0f;
+            float frame_time_delta_ms = 16.67f;
+            float camera_near = 0.25f;
+            float camera_far = 6000.0f;
+            float camera_fov_vertical = 0.785398f;
+            bool reset = false;
+            bool valid = false;
+        };
+
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+        struct FgRuntimeApi
+        {
+            HMODULE module = nullptr;
+            bool owned = false;
+            PfnFfxCreateContext create = nullptr;
+            PfnFfxDestroyContext destroy = nullptr;
+            PfnFfxDispatch dispatch = nullptr;
+            PfnFfxQuery query = nullptr;
+            PfnFfxConfigure configure = nullptr;
+        };
+
+        // 2026-12-20（Phase 2A）：对第三方 FFX FG CreateContext 套 SEH 保护（无 C++ 展开对象），
+        // 避免外部 DLL 异常/崩溃直接击穿游戏进程。
+        ffxReturnCode_t seh_ffx_create_context(
+            PfnFfxCreateContext fn,
+            ffxContext *ctx,
+            ffxCreateContextDescHeader *desc,
+            bool *out_seh_fault)
+        {
+            if (out_seh_fault != nullptr)
+                *out_seh_fault = false;
+            if (fn == nullptr || ctx == nullptr || desc == nullptr)
+                return FFX_API_RETURN_ERROR;
+            __try
+            {
+                return fn(ctx, desc, nullptr);
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+                if (out_seh_fault != nullptr)
+                    *out_seh_fault = true;
+                return FFX_API_RETURN_ERROR;
+            }
+        }
+#endif
+
         struct PresentJob
         {
             UINT64 v1 = 0;
@@ -81,6 +146,7 @@ namespace d3d12_proxy
             RECT scroll_rect {};
             POINT scroll_offset {};
             std::vector<RECT> dirty_rects;
+            RetainedFgFrame fg {};
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
             bool prof_sample = false;
 #endif
@@ -112,6 +178,37 @@ namespace d3d12_proxy
 #endif
                     (void)m_d11_ctx4->Wait(m_fence11_d12.Get(), need_v2);
                 }
+            }
+
+            // 2026-12-20（Phase 2A）：记录本帧 Ffx12Backend 导出的共享 Depth/MV 与相机参数。
+            void on_midframe_fg_data(const FgFrameData &data)
+            {
+                if (!m_fg_active.load(std::memory_order_acquire) || !data.valid ||
+                    data.depth == nullptr || data.motion_vectors == nullptr)
+                    return;
+                m_staged_fg.depth = data.depth;
+                m_staged_fg.motion_vectors = data.motion_vectors;
+                m_staged_fg.upscale_fence = data.upscale_fence;
+                m_staged_fg.depth_format = data.depth_format;
+                m_staged_fg.mv_format = data.mv_format;
+                m_staged_fg.upscale_fence_value = data.upscale_fence_value;
+                m_staged_fg.render_width = data.render_width;
+                m_staged_fg.render_height = data.render_height;
+                m_staged_fg.jitter_x = data.jitter_x;
+                m_staged_fg.jitter_y = data.jitter_y;
+                m_staged_fg.mv_scale_x = data.mv_scale_x;
+                m_staged_fg.mv_scale_y = data.mv_scale_y;
+                m_staged_fg.frame_time_delta_ms = data.frame_time_delta_ms;
+                m_staged_fg.camera_near = data.camera_near;
+                m_staged_fg.camera_far = data.camera_far;
+                m_staged_fg.camera_fov_vertical = data.camera_fov_vertical;
+                m_staged_fg.reset = data.reset;
+                m_staged_fg.valid = true;
+            }
+
+            bool is_fg_active() const
+            {
+                return m_fg_active.load(std::memory_order_acquire);
             }
 
             HRESULT init(
@@ -228,8 +325,50 @@ namespace d3d12_proxy
                     d12_desc.Flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
 
                 HRESULT hr = E_FAIL;
-                if (orig_create_fn != nullptr &&
-                    factory != nullptr)
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                // 2026-12-20（Phase 2A）：若启用 Ffx12FrameGen 且运行时就绪，优先创建官方 FFX FG SwapChain；
+                // 任何失败均 fail-open 回落到 Phase 1 普通 D3D12 Flip SwapChain。
+                if (m_cb.enable_frame_gen && load_fg_runtime_locked())
+                {
+                    IDXGISwapChain4 *raw_fg_sc = nullptr;
+                    ffxCreateContextDescFrameGenerationSwapChainVersionDX12 sc_ver {};
+                    sc_ver.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_DX12;
+                    sc_ver.version = FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION;
+                    ffxCreateContextDescFrameGenerationSwapChainForHwndDX12 sc_desc {};
+                    sc_desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_FOR_HWND_DX12;
+                    sc_desc.header.pNext = &sc_ver.header;
+                    sc_desc.swapchain = &raw_fg_sc;
+                    sc_desc.hwnd = hwnd;
+                    sc_desc.desc = &d12_desc;
+                    sc_desc.fullscreenDesc = const_cast<DXGI_SWAP_CHAIN_FULLSCREEN_DESC *>(fullscreen_desc);
+                    sc_desc.dxgiFactory = factory;
+                    sc_desc.gameQueue = m_present_queue.Get();
+
+                    bool seh_fault = false;
+                    const ffxReturnCode_t rc = seh_ffx_create_context(
+                        m_fg_api.create, &m_fg_sc_ctx, &sc_desc.header, &seh_fault);
+                    if (rc == FFX_API_RETURN_OK && raw_fg_sc != nullptr)
+                    {
+                        m_real_sc.Attach(raw_fg_sc);
+                        m_fg_sc_active = true;
+                        hr = S_OK;
+                        if (m_cb.log)
+                            m_cb.log("d3d12_proxy_fg swapchain_ready=1");
+                    }
+                    else
+                    {
+                        m_fg_sc_ctx = nullptr;
+                        if (m_cb.log)
+                        {
+                            m_cb.log("d3d12_proxy_fg swapchain_create_failed rc=" +
+                                     std::to_string(static_cast<int>(rc)) +
+                                     " seh=" + std::to_string(seh_fault ? 1 : 0) +
+                                     " fallback=phase1_passthrough");
+                        }
+                    }
+                }
+#endif
+                if (!m_real_sc && orig_create_fn != nullptr && factory != nullptr)
                 {
                     ComPtr<IDXGISwapChain1> sc1;
                     hr = orig_create_fn(factory, m_present_queue.Get(), hwnd,
@@ -270,6 +409,13 @@ namespace d3d12_proxy
                                                            d12_desc.Width,
                                                            d12_desc.Height)))
                     return E_FAIL;
+                m_display_w = d12_desc.Width;
+                m_display_h = d12_desc.Height;
+                m_real_format = d12_desc.Format;
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                if (m_fg_sc_active)
+                    (void)create_fg_context_locked(m_display_w, m_display_h, m_real_format, m_hdr10.load(std::memory_order_acquire));
+#endif
 
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                 // 2026-12-20（Diag 1/256 采样剖析）：初始化 D3D11/D3D12 GPU Timestamp 查询（尽力而为，不阻断创建）。
@@ -478,6 +624,9 @@ namespace d3d12_proxy
                 if (m_allow_tearing)
                     real_flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
                 release_backbuffers_locked();
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                destroy_fg_context_locked();
+#endif
                 HRESULT hr = m_real_sc->ResizeBuffers(
                     real_count, width, height, real_fmt, real_flags);
                 if (FAILED(hr))
@@ -490,9 +639,16 @@ namespace d3d12_proxy
                 m_game_desc1.Format = game_format_from_real(real1.Format, game_fmt);
                 m_game_desc1.BufferCount = real1.BufferCount;
                 m_game_desc1.Flags = swap_chain_flags;
+                m_display_w = real1.Width;
+                m_display_h = real1.Height;
+                m_real_format = real1.Format;
                 if (FAILED(create_shared_backbuffer_locked(
                         m_game_desc1.Format, real1.Width, real1.Height)))
                     return E_FAIL;
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                if (m_fg_sc_active)
+                    (void)create_fg_context_locked(m_display_w, m_display_h, m_real_format, m_hdr10.load(std::memory_order_acquire));
+#endif
                 if (m_cb.on_size)
                     m_cb.on_size(real1.Width, real1.Height);
                 return S_OK;
@@ -632,6 +788,7 @@ namespace d3d12_proxy
                     const bool hdr10 =
                         (color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
                          color_space == DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020);
+                    m_hdr10.store(hdr10, std::memory_order_release);
                     if (m_cb.log && m_last_logged_color_space != static_cast<int>(color_space))
                     {
                         m_last_logged_color_space = static_cast<int>(color_space);
@@ -641,6 +798,14 @@ namespace d3d12_proxy
                     }
                     if (m_cb.on_hdr)
                         m_cb.on_hdr(hdr10);
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                    // 2026-12-20（Phase 2A）：HDR10/SDR 切换时按需重建 FG 上下文以同步 HDR 标志。
+                    if (m_fg_sc_active && m_fg_ctx != nullptr && m_fg_ctx_hdr10 != hdr10)
+                    {
+                        destroy_fg_context_locked();
+                        (void)create_fg_context_locked(m_display_w, m_display_h, m_real_format, hdr10);
+                    }
+#endif
                 }
                 return hr;
             }
@@ -673,6 +838,208 @@ namespace d3d12_proxy
             }
 
         private:
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+            // 2026-12-20（Phase 2A）：优先借用进程内已加载的 FG DLL（兼容 OptiScaler Hook），
+            // 否则按桥目录/AMD/OptiScaler/系统路径 LoadLibraryW。
+            bool load_fg_runtime_locked()
+            {
+                if (m_fg_api.module != nullptr && m_fg_api.create != nullptr)
+                    return true;
+                auto try_bind = [this](HMODULE mod, bool owned, const char *how) -> bool
+                {
+                    if (mod == nullptr)
+                        return false;
+                    auto p_create = reinterpret_cast<PfnFfxCreateContext>(GetProcAddress(mod, "ffxCreateContext"));
+                    auto p_destroy = reinterpret_cast<PfnFfxDestroyContext>(GetProcAddress(mod, "ffxDestroyContext"));
+                    auto p_dispatch = reinterpret_cast<PfnFfxDispatch>(GetProcAddress(mod, "ffxDispatch"));
+                    auto p_query = reinterpret_cast<PfnFfxQuery>(GetProcAddress(mod, "ffxQuery"));
+                    auto p_configure = reinterpret_cast<PfnFfxConfigure>(GetProcAddress(mod, "ffxConfigure"));
+                    if (!p_create || !p_destroy || !p_dispatch || !p_query || !p_configure)
+                    {
+                        if (owned)
+                            FreeLibrary(mod);
+                        return false;
+                    }
+                    m_fg_api.module = mod;
+                    m_fg_api.owned = owned;
+                    m_fg_api.create = p_create;
+                    m_fg_api.destroy = p_destroy;
+                    m_fg_api.dispatch = p_dispatch;
+                    m_fg_api.query = p_query;
+                    m_fg_api.configure = p_configure;
+                    if (m_cb.log)
+                        m_cb.log(std::string("d3d12_proxy_fg runtime=") + how);
+                    return true;
+                };
+
+                if (try_bind(GetModuleHandleW(L"amd_fidelityfx_framegeneration_dx12.dll"), false, "borrowed_fg"))
+                    return true;
+
+                std::vector<std::filesystem::path> candidates;
+                if (!m_cb.fg_dll_dir.empty())
+                {
+                    const std::filesystem::path base(m_cb.fg_dll_dir);
+                    candidates.push_back(base / L"amd_fidelityfx_framegeneration_dx12.dll");
+                    candidates.push_back(base.parent_path() / L"AMD" / L"amd_fidelityfx_framegeneration_dx12.dll");
+                    candidates.push_back(base.parent_path() / L"OptiScaler" / L"amd_fidelityfx_framegeneration_dx12.dll");
+                }
+                candidates.push_back(L"amd_fidelityfx_framegeneration_dx12.dll");
+                for (const std::filesystem::path &path : candidates)
+                {
+                    HMODULE mod = LoadLibraryW(path.c_str());
+                    if (try_bind(mod, true, "loaded_fg"))
+                        return true;
+                }
+                if (try_bind(GetModuleHandleW(L"amd_fidelityfx_loader_dx12.dll"), false, "borrowed_loader"))
+                    return true;
+                if (m_cb.log)
+                    m_cb.log("d3d12_proxy_fg runtime=missing fallback=phase1_passthrough");
+                return false;
+            }
+
+            bool create_fg_context_locked(UINT width, UINT height, DXGI_FORMAT real_fmt, bool hdr10)
+            {
+                if (!m_fg_sc_active || !m_d12_dev || !m_fg_api.create || !m_fg_api.configure ||
+                    width == 0 || height == 0)
+                    return false;
+                destroy_fg_context_locked();
+
+                // 枚举并记录可用的 FG 版本（如 4.0.2 / 3.1.6）。
+                if (m_fg_api.query != nullptr)
+                {
+                    std::uint64_t count = 0;
+                    ffxQueryDescGetVersions q {};
+                    q.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
+                    q.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
+                    q.device = m_d12_dev.Get();
+                    q.outputCount = &count;
+                    if (m_fg_api.query(nullptr, &q.header) == FFX_API_RETURN_OK && count > 0 && count <= 32)
+                    {
+                        std::vector<std::uint64_t> ids(static_cast<std::size_t>(count));
+                        std::vector<const char *> names(static_cast<std::size_t>(count));
+                        q.versionIds = ids.data();
+                        q.versionNames = names.data();
+                        if (m_fg_api.query(nullptr, &q.header) == FFX_API_RETURN_OK && m_cb.log)
+                        {
+                            std::string list;
+                            for (std::uint64_t i = 0; i < count; ++i)
+                            {
+                                if (i > 0)
+                                    list += ",";
+                                list += (names[static_cast<std::size_t>(i)] != nullptr)
+                                    ? names[static_cast<std::size_t>(i)]
+                                    : "?";
+                            }
+                            m_cb.log("d3d12_proxy_fg versions=" + list);
+                        }
+                    }
+                }
+
+                ffxCreateBackendDX12Desc backend_desc {};
+                backend_desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
+                backend_desc.device = m_d12_dev.Get();
+
+                ffxCreateContextDescFrameGenerationVersion fg_ver {};
+                fg_ver.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION;
+                fg_ver.header.pNext = &backend_desc.header;
+                fg_ver.version = FFX_FRAMEGENERATION_VERSION;
+
+                ffxCreateContextDescFrameGeneration fg_desc {};
+                fg_desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
+                fg_desc.header.pNext = &fg_ver.header;
+                fg_desc.displaySize = { width, height };
+                fg_desc.maxRenderSize = { width, height };
+                fg_desc.backBufferFormat = ffxApiGetSurfaceFormatDX12(real_fmt);
+                fg_desc.flags = FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT |
+                                FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED |
+                                (hdr10 ? FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE : 0u);
+
+                bool seh_fault = false;
+                const ffxReturnCode_t rc = seh_ffx_create_context(
+                    m_fg_api.create, &m_fg_ctx, &fg_desc.header, &seh_fault);
+                if (rc != FFX_API_RETURN_OK || m_fg_ctx == nullptr)
+                {
+                    m_fg_ctx = nullptr;
+                    m_fg_active.store(false, std::memory_order_release);
+                    if (m_cb.log)
+                    {
+                        m_cb.log("d3d12_proxy_fg context_create_failed rc=" +
+                                 std::to_string(static_cast<int>(rc)) +
+                                 " seh=" + std::to_string(seh_fault ? 1 : 0));
+                    }
+                    return false;
+                }
+                m_fg_ctx_hdr10 = hdr10;
+                m_fg_frame_id = 0;
+                m_fg_active.store(true, std::memory_order_release);
+                if (m_cb.log)
+                {
+                    m_cb.log("d3d12_proxy_fg context_ready=1 size=" +
+                             std::to_string(width) + "x" + std::to_string(height) +
+                             " fmt=" + std::to_string(static_cast<unsigned>(real_fmt)) +
+                             " hdr10=" + std::to_string(hdr10 ? 1 : 0));
+                }
+                return true;
+            }
+
+            void destroy_fg_context_locked()
+            {
+                m_fg_active.store(false, std::memory_order_release);
+                if (m_fg_ctx == nullptr)
+                    return;
+                // 2026-12-20：按 AMD SDK 关停规范，销毁 FG 上下文前先 Configure(enabled=false) 等待在途任务。
+                if (m_fg_api.configure != nullptr && m_real_sc)
+                {
+                    ffxConfigureDescFrameGeneration cfg {};
+                    cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
+                    cfg.swapChain = m_real_sc.Get();
+                    cfg.frameGenerationEnabled = false;
+                    cfg.frameID = ++m_fg_frame_id;
+                    (void)m_fg_api.configure(&m_fg_ctx, &cfg.header);
+                }
+                if (m_fg_api.destroy != nullptr)
+                    (void)m_fg_api.destroy(&m_fg_ctx, nullptr);
+                m_fg_ctx = nullptr;
+            }
+
+            void destroy_fg_swapchain_context_locked()
+            {
+                if (m_fg_sc_ctx != nullptr && m_fg_api.destroy != nullptr)
+                    (void)m_fg_api.destroy(&m_fg_sc_ctx, nullptr);
+                m_fg_sc_ctx = nullptr;
+                m_fg_sc_active = false;
+            }
+
+            static ffxReturnCode_t fg_dispatch_callback(
+                ffxDispatchDescFrameGeneration *params,
+                void *user_ctx)
+            {
+                if (params == nullptr || user_ctx == nullptr)
+                    return FFX_API_RETURN_ERROR;
+                SwapChainProxy *self = static_cast<SwapChainProxy *>(user_ctx);
+                if (self->m_fg_ctx == nullptr || self->m_fg_api.dispatch == nullptr)
+                    return FFX_API_RETURN_ERROR;
+                const bool hdr10 = self->m_hdr10.load(std::memory_order_acquire);
+                params->backbufferTransferFunction = hdr10
+                    ? FFX_API_BACKBUFFER_TRANSFER_FUNCTION_PQ
+                    : FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
+                params->minMaxLuminance[0] = 0.0f;
+                params->minMaxLuminance[1] = hdr10 ? 1000.0f : 1.0f;
+                params->reset = self->m_last_fg_reset.load(std::memory_order_acquire);
+                const ffxReturnCode_t rc = self->m_fg_api.dispatch(&self->m_fg_ctx, &params->header);
+                const std::uint32_t n = self->m_fg_cb_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (self->m_cb.log && (n <= 3 || rc != FFX_API_RETURN_OK && n <= 8))
+                {
+                    self->m_cb.log("d3d12_proxy_fg_cb n=" + std::to_string(n) +
+                                   " num=" + std::to_string(params->numGeneratedFrames) +
+                                   " frame_id=" + std::to_string(params->frameID) +
+                                   " tf=" + std::to_string(params->backbufferTransferFunction) +
+                                   " rc=" + std::to_string(static_cast<int>(rc)));
+                }
+                return rc;
+            }
+#endif
+
             // 2026-12-20：创建一对跨 D3D11.4 ↔ D3D12 共享围栏（D3D12 侧为原对象、D3D11 侧为打开句柄）。
             bool create_shared_fence_pair_locked(ComPtr<ID3D12Fence> &f12, ComPtr<ID3D11Fence> &f11)
             {
@@ -821,6 +1188,41 @@ namespace d3d12_proxy
 #endif
 
                 // 1) D3D11 帧已就绪（CPU 侧）；若极少数情况未能 CPU 确认则回落到队列 Wait(v1)。
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                const bool run_fg = (m_fg_ctx != nullptr && m_fg_api.configure != nullptr &&
+                                     m_fg_api.dispatch != nullptr && job.fg.valid &&
+                                     job.fg.depth && job.fg.motion_vectors &&
+                                     job.fg.render_width > 0 && job.fg.render_height > 0);
+                UINT64 fg_frame_id = 0;
+                if (m_fg_ctx != nullptr && m_fg_api.configure != nullptr)
+                {
+                    fg_frame_id = ++m_fg_frame_id;
+                    m_last_fg_reset.store(job.fg.reset, std::memory_order_release);
+                    ffxConfigureDescFrameGeneration fg_cfg {};
+                    fg_cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
+                    fg_cfg.swapChain = m_real_sc.Get();
+                    fg_cfg.presentCallback = nullptr;
+                    fg_cfg.frameGenerationCallback = run_fg ? &SwapChainProxy::fg_dispatch_callback : nullptr;
+                    fg_cfg.frameGenerationCallbackUserContext = run_fg ? this : nullptr;
+                    fg_cfg.frameGenerationEnabled = run_fg;
+                    fg_cfg.allowAsyncWorkloads = true;
+                    fg_cfg.HUDLessColor = FfxApiResource {};
+                    fg_cfg.flags = 0;
+                    fg_cfg.onlyPresentGenerated = false;
+                    fg_cfg.generationRect = {
+                        0, 0,
+                        static_cast<std::int32_t>(m_display_w),
+                        static_cast<std::int32_t>(m_display_h)
+                    };
+                    fg_cfg.frameID = fg_frame_id;
+                    (void)m_fg_api.configure(&m_fg_ctx, &fg_cfg.header);
+                }
+                if (run_fg && job.fg.upscale_fence &&
+                    job.fg.upscale_fence->GetCompletedValue() < job.fg.upscale_fence_value)
+                {
+                    (void)m_present_queue->Wait(job.fg.upscale_fence.Get(), job.fg.upscale_fence_value);
+                }
+#endif
                 bool signaled_v2 = false;
                 const bool queue_ready = v1_ready_on_cpu ||
                     SUCCEEDED(m_present_queue->Wait(m_fence12_d11.Get(), job.v1));
@@ -864,7 +1266,8 @@ namespace d3d12_proxy
                             const UINT idx = m_real_sc->GetCurrentBackBufferIndex() % m_real_bbs.size();
                             ID3D12Resource *dst = m_real_bbs[idx].Get();
 
-                            D3D12_RESOURCE_BARRIER barriers[2] {};
+                            D3D12_RESOURCE_BARRIER barriers[4] {};
+                            UINT pre_count = 2;
                             barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                             barriers[0].Transition.pResource = m_bb_d12.Get();
                             barriers[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
@@ -875,7 +1278,23 @@ namespace d3d12_proxy
                             barriers[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
                             barriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
                             barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-                            cmd->ResourceBarrier(2, barriers);
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                            if (run_fg)
+                            {
+                                barriers[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                barriers[2].Transition.pResource = job.fg.depth.Get();
+                                barriers[2].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                barriers[2].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                                barriers[2].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                                barriers[3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                barriers[3].Transition.pResource = job.fg.motion_vectors.Get();
+                                barriers[3].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                barriers[3].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                                barriers[3].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                                pre_count = 4;
+                            }
+#endif
+                            cmd->ResourceBarrier(pre_count, barriers);
 
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                             prof_d12_ts = (job.prof_sample && m_d12_ts_heap && m_d12_ts_readback && m_d12_ts_freq != 0);
@@ -891,12 +1310,62 @@ namespace d3d12_proxy
                                                       m_d12_ts_readback.Get(), 0);
                             }
 #endif
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                            if (run_fg)
+                            {
+                                ffxDispatchDescFrameGenerationPrepareV2 prep {};
+                                prep.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
+                                prep.frameID = fg_frame_id;
+                                prep.flags = 0;
+                                prep.commandList = cmd;
+                                prep.renderSize = { job.fg.render_width, job.fg.render_height };
+                                prep.jitterOffset = { job.fg.jitter_x, job.fg.jitter_y };
+                                prep.motionVectorScale = { job.fg.mv_scale_x, job.fg.mv_scale_y };
+                                prep.frameTimeDelta = std::clamp(job.fg.frame_time_delta_ms, 0.1f, 250.0f);
+                                prep.reset = job.fg.reset;
+                                prep.cameraNear = job.fg.camera_near;
+                                prep.cameraFar = job.fg.camera_far;
+                                prep.cameraFovAngleVertical = job.fg.camera_fov_vertical;
+                                prep.viewSpaceToMetersFactor = 1.0f;
+                                prep.depth = ffxApiGetResourceDX12(job.fg.depth.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                                prep.depth.description.format = ffxApiGetSurfaceFormatDX12(job.fg.depth_format);
+                                prep.motionVectors = ffxApiGetResourceDX12(job.fg.motion_vectors.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                                prep.motionVectors.description.format = ffxApiGetSurfaceFormatDX12(job.fg.mv_format);
+                                prep.cameraPosition[0] = 0.0f;
+                                prep.cameraPosition[1] = 0.0f;
+                                prep.cameraPosition[2] = 0.0f;
+                                prep.cameraUp[0] = 0.0f;
+                                prep.cameraUp[1] = 1.0f;
+                                prep.cameraUp[2] = 0.0f;
+                                prep.cameraRight[0] = 1.0f;
+                                prep.cameraRight[1] = 0.0f;
+                                prep.cameraRight[2] = 0.0f;
+                                prep.cameraForward[0] = 0.0f;
+                                prep.cameraForward[1] = 0.0f;
+                                prep.cameraForward[2] = 1.0f;
+                                const ffxReturnCode_t prep_rc = m_fg_api.dispatch(&m_fg_ctx, &prep.header);
+                                if (prep_rc != FFX_API_RETURN_OK && m_cb.log && m_fg_prep_err_logs < 3)
+                                {
+                                    ++m_fg_prep_err_logs;
+                                    m_cb.log("d3d12_proxy_fg prepare_failed rc=" + std::to_string(static_cast<int>(prep_rc)));
+                                }
+                            }
+#endif
                             // 2026-12-20：post-barrier 必须与原屏障索引/资源一一对应。
                             barriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
                             barriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
                             barriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
                             barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-                            cmd->ResourceBarrier(2, barriers);
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                            if (run_fg)
+                            {
+                                barriers[2].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                                barriers[2].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                                barriers[3].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                                barriers[3].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                            }
+#endif
+                            cmd->ResourceBarrier(pre_count, barriers);
 
                             if (SUCCEEDED(slot.list->Close()))
                             {
@@ -1266,6 +1735,8 @@ namespace d3d12_proxy
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                     job.prof_sample = prof_sample;
 #endif
+                    job.fg = std::move(m_staged_fg);
+                    m_staged_fg = {};
                     {
                         std::lock_guard<std::mutex> qlock(m_queue_mutex);
                         if (m_worker_stop.load(std::memory_order_acquire))
@@ -1342,6 +1813,12 @@ namespace d3d12_proxy
                 g_active_proxy.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
                 stop_present_thread_locked();
                 (void)wait_idle_locked();
+                m_staged_fg = {};
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                // 2026-12-20（AMD SDK 关停顺序）：先禁并销毁 FG 上下文 → 再销毁 FG 交换链上下文 → 最后释放交换链 COM 引用。
+                destroy_fg_context_locked();
+                destroy_fg_swapchain_context_locked();
+#endif
                 release_backbuffers_locked();
                 if (m_real_sc)
                 {
@@ -1392,6 +1869,11 @@ namespace d3d12_proxy
                     CloseHandle(m_stop_event);
                     m_stop_event = nullptr;
                 }
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                if (m_fg_api.owned && m_fg_api.module != nullptr)
+                    FreeLibrary(m_fg_api.module);
+                m_fg_api = {};
+#endif
             }
 
             std::atomic<ULONG> m_ref { 1 };
@@ -1423,6 +1905,23 @@ namespace d3d12_proxy
             HWND m_hwnd = nullptr;
             bool m_allow_tearing = false;
             std::atomic<bool> m_fullscreen { false };
+            std::atomic<bool> m_hdr10 { false };
+            std::atomic<bool> m_fg_active { false };
+            UINT m_display_w = 0;
+            UINT m_display_h = 0;
+            DXGI_FORMAT m_real_format = DXGI_FORMAT_UNKNOWN;
+            RetainedFgFrame m_staged_fg {};
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+            FgRuntimeApi m_fg_api {};
+            ffxContext m_fg_sc_ctx = nullptr;
+            ffxContext m_fg_ctx = nullptr;
+            bool m_fg_sc_active = false;
+            bool m_fg_ctx_hdr10 = false;
+            UINT64 m_fg_frame_id = 0;
+            std::atomic<bool> m_last_fg_reset { false };
+            std::atomic<std::uint32_t> m_fg_cb_log_count { 0 };
+            std::uint32_t m_fg_prep_err_logs = 0;
+#endif
             CreateCallbacks m_cb {};
             static constexpr std::size_t k_max_pending_presents = 2;
             std::mutex m_queue_mutex;
@@ -1460,6 +1959,19 @@ namespace d3d12_proxy
         SwapChainProxy *proxy = g_active_proxy.load(std::memory_order_acquire);
         if (proxy != nullptr)
             proxy->on_midframe_before_backbuffer_write();
+    }
+
+    bool is_frame_gen_active()
+    {
+        SwapChainProxy *proxy = g_active_proxy.load(std::memory_order_acquire);
+        return proxy != nullptr && proxy->is_fg_active();
+    }
+
+    void submit_midframe_fg_data(const FgFrameData &data)
+    {
+        SwapChainProxy *proxy = g_active_proxy.load(std::memory_order_acquire);
+        if (proxy != nullptr)
+            proxy->on_midframe_fg_data(data);
     }
 
     HRESULT create_swap_chain_for_hwnd(

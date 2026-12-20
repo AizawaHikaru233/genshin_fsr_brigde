@@ -115,8 +115,13 @@ if(EXISTS "${FFX_SDK_KIT_ROOT}/api/include/ffx_api.h" AND
     file(COPY "${FFX_SDK_KIT_ROOT}/api/include/" DESTINATION "${FFX_API_STAGE_ROOT}/api/include")
     file(COPY "${FFX_SDK_KIT_ROOT}/upscalers/include/" DESTINATION "${FFX_API_STAGE_ROOT}/upscalers/include")
 endif()
+if(EXISTS "${FFX_SDK_KIT_ROOT}/framegeneration/include/ffx_framegeneration.h" AND
+   EXISTS "${FFX_SDK_KIT_ROOT}/framegeneration/include/dx12/ffx_api_framegeneration_dx12.h")
+    file(COPY "${FFX_SDK_KIT_ROOT}/framegeneration/include/" DESTINATION "${FFX_API_STAGE_ROOT}/framegeneration/include")
+endif()
 set(FFX_API_INCLUDE_ROOT "${FFX_API_STAGE_ROOT}/api/include")
 set(FFX_UPSCALER_INCLUDE_ROOT "${FFX_API_STAGE_ROOT}/upscalers/include")
+set(FFX_FG_INCLUDE_ROOT "${FFX_API_STAGE_ROOT}/framegeneration/include")
 if(NOT EXISTS "${FFX_API_INCLUDE_ROOT}/ffx_api.h" OR
    NOT EXISTS "${FFX_UPSCALER_INCLUDE_ROOT}/ffx_upscale.h")
     message(FATAL_ERROR "FidelityFX ffx-api headers were not found under ${FFX_API_STAGE_ROOT} "
@@ -293,6 +298,15 @@ target_include_directories(Dx11FsrBridge PRIVATE
     # .rc 里 `#include "Version.h"` 需要能找到生成的头（RC 编译器也吃 include 目录）
     "${CMAKE_CURRENT_BINARY_DIR}"
 )
+# 2026-12-20（Phase 2A）：仅当 framegeneration 头文件存在时启用原生 FFX FG 编译路径。
+if(EXISTS "${FFX_FG_INCLUDE_ROOT}/ffx_framegeneration.h" AND
+   EXISTS "${FFX_FG_INCLUDE_ROOT}/dx12/ffx_api_framegeneration_dx12.h")
+    target_include_directories(Dx11FsrBridge PRIVATE "${FFX_FG_INCLUDE_ROOT}")
+    target_compile_definitions(Dx11FsrBridge PRIVATE DX11FSRBRIDGE_HAS_FFX_FRAMEGEN=1)
+    message(STATUS "Dx11FsrBridge: FidelityFX Frame Generation headers found (DX11FSRBRIDGE_HAS_FFX_FRAMEGEN=1)")
+else()
+    message(STATUS "Dx11FsrBridge: FidelityFX Frame Generation headers absent; Ffx12FrameGen will fall back to Phase 1 pass-through")
+endif()
 # 生成头变化时重编 .rc，否则改版本号不会反映到产物。
 set_source_files_properties(Dx11FsrBridge.rc PROPERTIES
     OBJECT_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/Version.h")
