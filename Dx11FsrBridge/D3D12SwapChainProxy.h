@@ -50,6 +50,11 @@ namespace d3d12_proxy
         float camera_near = 0.25f;
         float camera_far = 6000.0f;
         float camera_fov_vertical = 0.785398f;
+        float camera_position[3] { 0.0f, 0.0f, 0.0f };
+        float camera_up[3] { 0.0f, 1.0f, 0.0f };
+        float camera_right[3] { 1.0f, 0.0f, 0.0f };
+        float camera_forward[3] { 0.0f, 0.0f, 1.0f };
+        bool camera_pose_valid = false;
         bool reset = false;
         bool valid = false;
     };

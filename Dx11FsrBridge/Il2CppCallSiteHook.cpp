@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -40,12 +41,16 @@ std::size_t g_camera_count = 0;
 std::atomic_uint64_t g_camera_generation { 0 };
 std::mutex g_camera_mutex;
 
+using GetWorldToCameraFn = void(*)(float *out_mat16, void *native_cam);
+
 std::uint8_t *g_projection_setter = nullptr;
 std::uint8_t g_projection_saved[k_projection_patch_len] {};
 std::uint8_t *g_projection_stub = nullptr;
 std::atomic_bool g_projection_active { false };
+std::atomic<GetWorldToCameraFn> g_get_w2c_fn { nullptr };
 float g_projection_matrix[16] {};
 std::uint64_t g_projection_camera = 0;
+CameraPose g_camera_pose {};
 std::atomic_uint64_t g_projection_generation { 0 };
 std::mutex g_projection_mutex;
 
@@ -1016,6 +1021,14 @@ void shutdown()
     g_stub = nullptr;
     g_camera_stub = nullptr;
     g_projection_stub = nullptr;
+    g_get_w2c_fn.store(nullptr, std::memory_order_release);
+    {
+        std::lock_guard lock(g_projection_mutex);
+        g_camera_pose = CameraPose {};
+        g_projection_camera = 0;
+        std::memset(g_projection_matrix, 0, sizeof(g_projection_matrix));
+        g_projection_generation.store(0, std::memory_order_release);
+    }
 
     // 清空 per-instance 表（2026-09-19：接入测试后实测发现的缺陷）。
     //
@@ -1228,6 +1241,83 @@ static bool try_copy_projection(const void *matrix_ptr, float out[16])
     }
 }
 
+// 2026-12-20（FSR 4.0.2 MLFI 相机位姿）：从 proj_setter 尾跳进 native SetProjectionMatrix，
+// 再定位首个 lea rcx, [rsp+disp]; call rel32 即 Unity::Camera::GetWorldToCameraMatrix。
+// 全程 SEH 保护，合成测试缓冲或布局变更时安全返回 nullptr（fail-open）。
+static GetWorldToCameraFn try_resolve_w2c_from_proj_setter(const std::uint8_t *target)
+{
+    if (target == nullptr)
+        return nullptr;
+    __try
+    {
+        const std::uint8_t *native_set_proj = nullptr;
+        for (std::size_t i = 0x18; i <= 0x38; ++i)
+        {
+            if (target[i] == 0xE9)
+            {
+                std::int32_t rel = 0;
+                std::memcpy(&rel, target + i + 1, sizeof(rel));
+                native_set_proj = target + i + 5 + rel;
+                break;
+            }
+        }
+        if (native_set_proj == nullptr)
+            return nullptr;
+
+        for (std::size_t j = 0x10; j <= 0x58; ++j)
+        {
+            if (native_set_proj[j] != 0xE8)
+                continue;
+            bool has_lea_rcx_rsp = false;
+            const std::size_t back_start = (j >= 12) ? (j - 12) : 0;
+            for (std::size_t k = back_start; k + 4 <= j; ++k)
+            {
+                if (native_set_proj[k] == 0x48 &&
+                    native_set_proj[k + 1] == 0x8D &&
+                    native_set_proj[k + 2] == 0x4C &&
+                    native_set_proj[k + 3] == 0x24)
+                {
+                    has_lea_rcx_rsp = true;
+                    break;
+                }
+            }
+            if (!has_lea_rcx_rsp)
+                continue;
+            std::int32_t rel = 0;
+            std::memcpy(&rel, native_set_proj + j + 1, sizeof(rel));
+            const std::uint8_t *w2c = native_set_proj + j + 5 + rel;
+            const std::uint8_t b0 = w2c[0];
+            if (b0 == 0x48 || b0 == 0x40 || b0 == 0x55 || b0 == 0x57)
+                return reinterpret_cast<GetWorldToCameraFn>(const_cast<std::uint8_t *>(w2c));
+            return nullptr;
+        }
+        return nullptr;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return nullptr;
+    }
+}
+
+static bool try_call_w2c(void *managed_camera, GetWorldToCameraFn fn, float out_w2c[16])
+{
+    if (managed_camera == nullptr || fn == nullptr || out_w2c == nullptr)
+        return false;
+    __try
+    {
+        void *native_cam = *reinterpret_cast<void *const *>(
+            reinterpret_cast<const std::uint8_t *>(managed_camera) + 0x10);
+        if (native_cam == nullptr)
+            return false;
+        fn(out_w2c, native_cam);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
 __declspec(noinline) void on_projection_setter_enter(void *camera_ptr, const void *matrix_ptr)
 {
     if (matrix_ptr == nullptr)
@@ -1235,9 +1325,77 @@ __declspec(noinline) void on_projection_setter_enter(void *camera_ptr, const voi
     float matrix[16] {};
     if (!try_copy_projection(matrix_ptr, matrix))
         return;
+
+    // 2026-12-20：仅透视 3D 主相机更新 g_camera_pose，避免 UI/正交/阴影相机覆盖。
+    CameraPose new_pose {};
+    bool pose_ok = false;
+    const bool is_persp = (std::fabs(matrix[15]) < 1e-4f &&
+                           std::fabs(matrix[11] + 1.0f) < 0.05f &&
+                           std::fabs(matrix[5]) > 0.3f &&
+                           std::fabs(matrix[5]) < 10.0f);
+    if (is_persp && camera_ptr != nullptr)
+    {
+        GetWorldToCameraFn const w2c_fn = g_get_w2c_fn.load(std::memory_order_acquire);
+        float w2c[16] {};
+        if (w2c_fn != nullptr && try_call_w2c(camera_ptr, w2c_fn, w2c))
+        {
+            const float rx = w2c[0], ry = w2c[4], rz = w2c[8];
+            const float ux = w2c[1], uy = w2c[5], uz = w2c[9];
+            // Unity 视图空间 -Z 为前向。
+            const float fx = -w2c[2], fy = -w2c[6], fz = -w2c[10];
+            const float tx = w2c[12], ty = w2c[13], tz = w2c[14];
+            const float px = -(w2c[0] * tx + w2c[1] * ty + w2c[2] * tz);
+            const float py = -(w2c[4] * tx + w2c[5] * ty + w2c[6] * tz);
+            const float pz = -(w2c[8] * tx + w2c[9] * ty + w2c[10] * tz);
+
+            const float all[12] = { rx, ry, rz, ux, uy, uz, fx, fy, fz, px, py, pz };
+            bool finite = true;
+            for (float v : all)
+            {
+                if (!std::isfinite(v))
+                {
+                    finite = false;
+                    break;
+                }
+            }
+            if (finite)
+            {
+                const float r_len = std::sqrt(rx * rx + ry * ry + rz * rz);
+                const float u_len = std::sqrt(ux * ux + uy * uy + uz * uz);
+                const float f_len = std::sqrt(fx * fx + fy * fy + fz * fz);
+                const float ru = std::fabs(rx * ux + ry * uy + rz * uz);
+                const float rf = std::fabs(rx * fx + ry * fy + rz * fz);
+                const float uf = std::fabs(ux * fx + uy * fy + uz * fz);
+                if (r_len >= 0.95f && r_len <= 1.05f &&
+                    u_len >= 0.95f && u_len <= 1.05f &&
+                    f_len >= 0.95f && f_len <= 1.05f &&
+                    ru < 0.05f && rf < 0.05f && uf < 0.05f)
+                {
+                    new_pose.right[0] = rx / r_len;
+                    new_pose.right[1] = ry / r_len;
+                    new_pose.right[2] = rz / r_len;
+                    new_pose.up[0] = ux / u_len;
+                    new_pose.up[1] = uy / u_len;
+                    new_pose.up[2] = uz / u_len;
+                    new_pose.forward[0] = fx / f_len;
+                    new_pose.forward[1] = fy / f_len;
+                    new_pose.forward[2] = fz / f_len;
+                    new_pose.position[0] = px;
+                    new_pose.position[1] = py;
+                    new_pose.position[2] = pz;
+                    new_pose.fov_y = std::clamp(2.0f * std::atan(1.0f / std::fabs(matrix[5])), 0.15f, 2.5f);
+                    new_pose.valid = true;
+                    pose_ok = true;
+                }
+            }
+        }
+    }
+
     std::lock_guard lock(g_projection_mutex);
     std::memcpy(g_projection_matrix, matrix, sizeof(matrix));
     g_projection_camera = reinterpret_cast<std::uint64_t>(camera_ptr);
+    if (pose_ok)
+        g_camera_pose = new_pose;
     g_projection_generation.fetch_add(1, std::memory_order_release);
 }
 
@@ -1401,6 +1559,7 @@ bool install_projection_setter(std::uint64_t exe_base, const Config &cfg)
     perf_probe::virtual_protect_counted(target, k_projection_patch_len, old_protect, &old_protect);
     perf_probe::flush_instruction_cache_counted(GetCurrentProcess(), target, k_projection_patch_len);
     g_projection_setter = target;
+    g_get_w2c_fn.store(try_resolve_w2c_from_proj_setter(target), std::memory_order_release);
     g_projection_active.store(true, std::memory_order_release);
     return true;
 }
@@ -1409,6 +1568,11 @@ bool projection_ready()
 {
     return g_projection_active.load(std::memory_order_relaxed) &&
         g_projection_generation.load(std::memory_order_acquire) != 0;
+}
+
+bool projection_w2c_resolved()
+{
+    return g_get_w2c_fn.load(std::memory_order_acquire) != nullptr;
 }
 
 std::uint64_t projection_generation()
@@ -1425,6 +1589,15 @@ std::size_t projection_matrix(float *out, std::size_t capacity, std::uint64_t *c
     if (camera_ptr != nullptr)
         *camera_ptr = g_projection_camera;
     return 16;
+}
+
+bool latest_camera_pose(CameraPose &out)
+{
+    std::lock_guard lock(g_projection_mutex);
+    if (!g_camera_pose.valid)
+        return false;
+    out = g_camera_pose;
+    return true;
 }
 
 bool active_offsets(FieldOffsets &out)

@@ -293,6 +293,11 @@ struct InstanceRes
         float camera_near = 0.25f;
         float camera_far = 6000.0f;
         float camera_fov_vertical = 0.785398f;
+        float camera_position[3] { 0.0f, 0.0f, 0.0f };
+        float camera_up[3] { 0.0f, 1.0f, 0.0f };
+        float camera_right[3] { 1.0f, 0.0f, 0.0f };
+        float camera_forward[3] { 0.0f, 0.0f, 1.0f };
+        bool camera_pose_valid = false;
         bool reset = false;
         bool valid = false;
     };
@@ -2736,6 +2741,11 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
                 cur_fg.camera_near = input.camera_near;
                 cur_fg.camera_far = input.camera_far;
                 cur_fg.camera_fov_vertical = input.camera_fov_vertical;
+                std::memcpy(cur_fg.camera_position, input.camera_position, sizeof(cur_fg.camera_position));
+                std::memcpy(cur_fg.camera_up, input.camera_up, sizeof(cur_fg.camera_up));
+                std::memcpy(cur_fg.camera_right, input.camera_right, sizeof(cur_fg.camera_right));
+                std::memcpy(cur_fg.camera_forward, input.camera_forward, sizeof(cur_fg.camera_forward));
+                cur_fg.camera_pose_valid = input.camera_pose_valid;
                 cur_fg.reset = reset;
                 cur_fg.valid = true;
 
@@ -2786,6 +2796,11 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
                     ex.camera_near = export_src->camera_near;
                     ex.camera_far = export_src->camera_far;
                     ex.camera_fov_vertical = export_src->camera_fov_vertical;
+                    std::memcpy(ex.camera_position, export_src->camera_position, sizeof(ex.camera_position));
+                    std::memcpy(ex.camera_up, export_src->camera_up, sizeof(ex.camera_up));
+                    std::memcpy(ex.camera_right, export_src->camera_right, sizeof(ex.camera_right));
+                    std::memcpy(ex.camera_forward, export_src->camera_forward, sizeof(ex.camera_forward));
+                    ex.camera_pose_valid = export_src->camera_pose_valid;
                     ex.reset = export_src->reset;
                     fg_export_cb(ex);
                 }
@@ -2809,6 +2824,11 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
                 ex.camera_near = input.camera_near;
                 ex.camera_far = input.camera_far;
                 ex.camera_fov_vertical = input.camera_fov_vertical;
+                std::memcpy(ex.camera_position, input.camera_position, sizeof(ex.camera_position));
+                std::memcpy(ex.camera_up, input.camera_up, sizeof(ex.camera_up));
+                std::memcpy(ex.camera_right, input.camera_right, sizeof(ex.camera_right));
+                std::memcpy(ex.camera_forward, input.camera_forward, sizeof(ex.camera_forward));
+                ex.camera_pose_valid = input.camera_pose_valid;
                 ex.reset = reset;
                 fg_export_cb(ex);
             }

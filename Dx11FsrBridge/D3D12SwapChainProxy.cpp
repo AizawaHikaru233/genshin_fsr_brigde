@@ -95,6 +95,11 @@ namespace d3d12_proxy
             float camera_near = 0.25f;
             float camera_far = 6000.0f;
             float camera_fov_vertical = 0.785398f;
+            float camera_position[3] { 0.0f, 0.0f, 0.0f };
+            float camera_up[3] { 0.0f, 1.0f, 0.0f };
+            float camera_right[3] { 1.0f, 0.0f, 0.0f };
+            float camera_forward[3] { 0.0f, 0.0f, 1.0f };
+            bool camera_pose_valid = false;
             bool reset = false;
             bool valid = false;
         };
@@ -323,6 +328,11 @@ void main(uint3 tid : SV_DispatchThreadID)
                 m_staged_fg.camera_near = data.camera_near;
                 m_staged_fg.camera_far = data.camera_far;
                 m_staged_fg.camera_fov_vertical = data.camera_fov_vertical;
+                std::memcpy(m_staged_fg.camera_position, data.camera_position, sizeof(m_staged_fg.camera_position));
+                std::memcpy(m_staged_fg.camera_up, data.camera_up, sizeof(m_staged_fg.camera_up));
+                std::memcpy(m_staged_fg.camera_right, data.camera_right, sizeof(m_staged_fg.camera_right));
+                std::memcpy(m_staged_fg.camera_forward, data.camera_forward, sizeof(m_staged_fg.camera_forward));
+                m_staged_fg.camera_pose_valid = data.camera_pose_valid;
                 m_staged_fg.reset = data.reset;
                 m_staged_fg.valid = true;
                 // 2026-12-20（Phase 2B）：超分派发成功后武装本帧 HUD-less 抓帧，等首个全屏不透明后缓冲合成 draw。
@@ -1865,10 +1875,12 @@ void main(uint3 tid : SV_DispatchThreadID)
 
                 // 1) D3D11 帧已就绪（CPU 侧）；若极少数情况未能 CPU 确认则回落到队列 Wait(v1)。
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                // 2026-12-20：增加 renderSize <= displaySize 安全守卫，防止 1.5x 超采样（如 5760x3240）越过 FG maxRenderSize。
                 const bool run_fg = (m_fg_ctx != nullptr && m_fg_api.configure != nullptr &&
                                      m_fg_api.dispatch != nullptr && job.fg.valid &&
                                      job.fg.depth && job.fg.motion_vectors &&
-                                     job.fg.render_width > 0 && job.fg.render_height > 0);
+                                     job.fg.render_width > 0 && job.fg.render_height > 0 &&
+                                     job.fg.render_width <= m_display_w && job.fg.render_height <= m_display_h);
                 // 2026-12-20（Phase 2C）：纯 3D（job.fg.hudless）与纯 UI（job.fg.ui）同时就绪时，
                 // 直接将纯 3D 送入交换链并注册独立 UI 资源，跳过 AMD 启发式 HUDLessColor 差分。
                 const bool use_separate_ui = (run_fg && job.fg.hudless && job.fg.ui &&
@@ -2050,18 +2062,35 @@ void main(uint3 tid : SV_DispatchThreadID)
                                 prep.depth.description.format = ffxApiGetSurfaceFormatDX12(job.fg.depth_format);
                                 prep.motionVectors = ffxApiGetResourceDX12(job.fg.motion_vectors.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
                                 prep.motionVectors.description.format = ffxApiGetSurfaceFormatDX12(job.fg.mv_format);
-                                prep.cameraPosition[0] = 0.0f;
-                                prep.cameraPosition[1] = 0.0f;
-                                prep.cameraPosition[2] = 0.0f;
-                                prep.cameraUp[0] = 0.0f;
-                                prep.cameraUp[1] = 1.0f;
-                                prep.cameraUp[2] = 0.0f;
-                                prep.cameraRight[0] = 1.0f;
-                                prep.cameraRight[1] = 0.0f;
-                                prep.cameraRight[2] = 0.0f;
-                                prep.cameraForward[0] = 0.0f;
-                                prep.cameraForward[1] = 0.0f;
-                                prep.cameraForward[2] = 1.0f;
+                                prep.cameraPosition[0] = job.fg.camera_pose_valid ? job.fg.camera_position[0] : 0.0f;
+                                prep.cameraPosition[1] = job.fg.camera_pose_valid ? job.fg.camera_position[1] : 0.0f;
+                                prep.cameraPosition[2] = job.fg.camera_pose_valid ? job.fg.camera_position[2] : 0.0f;
+                                prep.cameraUp[0] = job.fg.camera_pose_valid ? job.fg.camera_up[0] : 0.0f;
+                                prep.cameraUp[1] = job.fg.camera_pose_valid ? job.fg.camera_up[1] : 1.0f;
+                                prep.cameraUp[2] = job.fg.camera_pose_valid ? job.fg.camera_up[2] : 0.0f;
+                                prep.cameraRight[0] = job.fg.camera_pose_valid ? job.fg.camera_right[0] : 1.0f;
+                                prep.cameraRight[1] = job.fg.camera_pose_valid ? job.fg.camera_right[1] : 0.0f;
+                                prep.cameraRight[2] = job.fg.camera_pose_valid ? job.fg.camera_right[2] : 0.0f;
+                                prep.cameraForward[0] = job.fg.camera_pose_valid ? job.fg.camera_forward[0] : 0.0f;
+                                prep.cameraForward[1] = job.fg.camera_pose_valid ? job.fg.camera_forward[1] : 0.0f;
+                                prep.cameraForward[2] = job.fg.camera_pose_valid ? job.fg.camera_forward[2] : 1.0f;
+                                if (m_cb.log && m_fg_pose_logs < 3 &&
+                                    (fg_frame_id == 1 || fg_frame_id == 60 || fg_frame_id == 120))
+                                {
+                                    ++m_fg_pose_logs;
+                                    m_cb.log("d3d12_proxy_fg_pose fid=" + std::to_string(fg_frame_id) +
+                                             " valid=" + std::to_string(job.fg.camera_pose_valid ? 1 : 0) +
+                                             " pos=" + std::to_string(prep.cameraPosition[0]) + "," +
+                                             std::to_string(prep.cameraPosition[1]) + "," +
+                                             std::to_string(prep.cameraPosition[2]) +
+                                             " fwd=" + std::to_string(prep.cameraForward[0]) + "," +
+                                             std::to_string(prep.cameraForward[1]) + "," +
+                                             std::to_string(prep.cameraForward[2]) +
+                                             " up=" + std::to_string(prep.cameraUp[0]) + "," +
+                                             std::to_string(prep.cameraUp[1]) + "," +
+                                             std::to_string(prep.cameraUp[2]) +
+                                             " fov=" + std::to_string(prep.cameraFovAngleVertical));
+                                }
                                 const ffxReturnCode_t prep_rc = m_fg_api.dispatch(&m_fg_ctx, &prep.header);
                                 if (prep_rc != FFX_API_RETURN_OK && m_cb.log && m_fg_prep_err_logs < 3)
                                 {
@@ -3430,6 +3459,7 @@ void main(uint3 tid : SV_DispatchThreadID)
             std::atomic<bool> m_last_fg_reset { false };
             std::atomic<std::uint32_t> m_fg_cb_log_count { 0 };
             std::uint32_t m_fg_prep_err_logs = 0;
+            std::uint32_t m_fg_pose_logs = 0;
 #endif
             CreateCallbacks m_cb {};
             static constexpr std::size_t k_max_pending_presents = 2;

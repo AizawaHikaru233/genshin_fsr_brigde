@@ -153,10 +153,22 @@ std::size_t camera_floats(float *out, std::size_t capacity); // 拷贝捕获到�
 
 // 在 ConfigureJitteredProjectionMatrix 的已确认 setter 入口观察最终 4x4 矩阵。
 // 只复制 setter 的 rdx 入参，绝不修改 Camera 或矩阵内容。
+// 2026-12-20（FSR 4.0.2 MLFI 相机位姿）：动态解析 native GetWorldToCameraMatrix 并提取透视主相机位姿与垂直 FOV。
+struct CameraPose
+{
+    float position[3] { 0.0f, 0.0f, 0.0f };
+    float up[3] { 0.0f, 1.0f, 0.0f };
+    float right[3] { 1.0f, 0.0f, 0.0f };
+    float forward[3] { 0.0f, 0.0f, 1.0f };
+    float fov_y = 0.0f;
+    bool valid = false;
+};
 bool install_projection_setter(std::uint64_t exe_base, const Config &cfg);
 bool projection_ready();
+bool projection_w2c_resolved();
 std::uint64_t projection_generation();
 std::size_t projection_matrix(float *out, std::size_t capacity, std::uint64_t *camera_ptr);
+bool latest_camera_pose(CameraPose &out);
 
 // RVA 自动识别：扫描 exe 代码段找 render 序言 + ucb 序言（固定偏移配对）的候选。
 // 国际服/版本更新时 RVA 偏移不同——用序言特征对齐（输出候选 RVA 供配置/验证）。

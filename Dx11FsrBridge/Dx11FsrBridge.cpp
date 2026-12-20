@@ -15053,6 +15053,19 @@ bool try_fsr2_translation_draw(
                 sdk_in.camera_far = g_config.ffx12_camera_far;
                 sdk_in.camera_fov_vertical =
                     0.7853981634f * g_config.ffx12_fov_scale;
+                // 2026-12-20（FSR 4.0.2 MLFI 相机位姿）：透视主相机位姿就绪时同步填入世界空间基底与真实垂直 FOV。
+                {
+                    il2cpp_callsite::CameraPose pose {};
+                    if (il2cpp_callsite::latest_camera_pose(pose))
+                    {
+                        std::memcpy(sdk_in.camera_position, pose.position, sizeof(sdk_in.camera_position));
+                        std::memcpy(sdk_in.camera_up, pose.up, sizeof(sdk_in.camera_up));
+                        std::memcpy(sdk_in.camera_right, pose.right, sizeof(sdk_in.camera_right));
+                        std::memcpy(sdk_in.camera_forward, pose.forward, sizeof(sdk_in.camera_forward));
+                        sdk_in.camera_pose_valid = true;
+                        sdk_in.camera_fov_vertical = pose.fov_y * g_config.ffx12_fov_scale;
+                    }
+                }
                 // 帧时间：FSR 语义 = 游戏帧时长（运动矢量按帧归一化的时间步）。
                 // 旧实现按"两次 dispatch"的 GetTickCount64 墙钟间隔：同帧多 dispatch
                 // 得 ~0ms（clamp 1），跨帧又受 15.6ms 分辨率量化（1/15/47/100 跳变），
@@ -19255,6 +19268,11 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                             fd.camera_near = ex.camera_near;
                             fd.camera_far = ex.camera_far;
                             fd.camera_fov_vertical = ex.camera_fov_vertical;
+                            std::memcpy(fd.camera_position, ex.camera_position, sizeof(fd.camera_position));
+                            std::memcpy(fd.camera_up, ex.camera_up, sizeof(fd.camera_up));
+                            std::memcpy(fd.camera_right, ex.camera_right, sizeof(fd.camera_right));
+                            std::memcpy(fd.camera_forward, ex.camera_forward, sizeof(fd.camera_forward));
+                            fd.camera_pose_valid = ex.camera_pose_valid;
                             fd.reset = ex.reset;
                             fd.valid = true;
                             d3d12_proxy::submit_midframe_fg_data(fd);
@@ -20451,14 +20469,36 @@ void initialize()
                 LOG_DEBUG(blog::cat::upscale, "ffx12_camera_hook_rejected rva=" +
                     hex64(hook_cfg.camera_rva));
         }
-        if (g_config.ffx12_projection_hook)
+        // 2026-12-20（FSR 4.0.2 MLFI 相机位姿）：原生 FG 开启时一并安装 proj_setter 钩子以获取真实相机位姿。
+        const bool want_proj_for_fg = (g_config.ffx12_d3d12_swapchain && g_config.ffx12_frame_gen);
+        if (g_config.ffx12_projection_hook || want_proj_for_fg)
         {
             if (il2cpp_callsite::install_projection_setter(exe_base, hook_cfg))
-                LOG_DEBUG(blog::cat::upscale, "ffx12_projection_hook_installed va=" +
-                    hex64(exe_base + hook_cfg.projection_setter_rva));
+            {
+                const int w2c_ok = il2cpp_callsite::projection_w2c_resolved() ? 1 : 0;
+                if (want_proj_for_fg)
+                {
+                    LOG_INFO(blog::cat::upscale, "ffx12_projection_hook_installed va=" +
+                        hex64(exe_base + hook_cfg.projection_setter_rva) +
+                        " w2c=" + std::to_string(w2c_ok));
+                }
+                else
+                {
+                    LOG_DEBUG(blog::cat::upscale, "ffx12_projection_hook_installed va=" +
+                        hex64(exe_base + hook_cfg.projection_setter_rva) +
+                        " w2c=" + std::to_string(w2c_ok));
+                }
+            }
+            else if (want_proj_for_fg)
+            {
+                LOG_WARN(blog::cat::upscale, "ffx12_projection_hook_rejected rva=" +
+                    hex64(hook_cfg.projection_setter_rva));
+            }
             else
+            {
                 LOG_DEBUG(blog::cat::upscale, "ffx12_projection_hook_rejected rva=" +
                     hex64(hook_cfg.projection_setter_rva));
+            }
         }
     }
 #endif

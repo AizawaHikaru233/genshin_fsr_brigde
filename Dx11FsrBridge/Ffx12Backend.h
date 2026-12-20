@@ -33,6 +33,11 @@ struct FrameInput
     float camera_near = 0.1f;
     float camera_far = 1000.0f;
     float camera_fov_vertical = 1.0472f;
+    float camera_position[3] { 0.0f, 0.0f, 0.0f };
+    float camera_up[3] { 0.0f, 1.0f, 0.0f };
+    float camera_right[3] { 1.0f, 0.0f, 0.0f };
+    float camera_forward[3] { 0.0f, 0.0f, 1.0f };
+    bool camera_pose_valid = false;
     float frame_time_delta_ms = 16.7f;
     float pre_exposure = 1.0f;
     bool reset = false;
@@ -305,6 +310,11 @@ struct FgSharedFrameExport
     float camera_near = 0.25f;
     float camera_far = 6000.0f;
     float camera_fov_vertical = 0.785398f;
+    float camera_position[3] { 0.0f, 0.0f, 0.0f };
+    float camera_up[3] { 0.0f, 1.0f, 0.0f };
+    float camera_right[3] { 1.0f, 0.0f, 0.0f };
+    float camera_forward[3] { 0.0f, 0.0f, 1.0f };
+    bool camera_pose_valid = false;
     bool reset = false;
 };
 using FgFrameExportFn = void (*)(const FgSharedFrameExport &frame);
