@@ -339,6 +339,7 @@ std::once_flag g_sl_init_once;
 SlCoreFns g_core;
 SlFeatureFns g_feature_fns;
 std::atomic<bool> g_sl_loaded { false };
+std::atomic<bool> g_sl_shutdown_done { false };
 std::atomic<bool> g_sl_features_ready { false };
 std::atomic<void *> g_sl_d3d_device { nullptr };
 std::wstring g_streamline_dir;
@@ -3846,6 +3847,33 @@ void detach_on_process_exit() noexcept
 void shutdown() noexcept
 {
     detach_on_process_exit();
+}
+
+bool is_streamline_loaded() noexcept
+{
+    return g_sl_loaded.load(std::memory_order_acquire);
+}
+
+void shutdown_streamline_before_exit() noexcept
+{
+    // 2026-12-21（退出崩溃修复）：在宿主 ExitProcess 进入 LdrShutdownProcess 前调用 slShutdown()。
+    // 否则 nvngx_dlssg.dll 的 atexit 析构会先于 sl.dlss_g.dll 执行，随后后者静态析构调用
+    // NVSDK_NGX_D3D12_ReleaseFeature 访问已销毁的 NGXDLSSGContext 单例（AV=0x48）并卡死退出。
+    g_exiting.store(true, std::memory_order_release);
+    g_active.store(false, std::memory_order_release);
+    g_ui_capture_armed.store(false, std::memory_order_release);
+    g_sl_features_ready.store(false, std::memory_order_release);
+    g_sl_d3d_device.store(nullptr, std::memory_order_release);
+    if (g_sl_shutdown_done.exchange(true, std::memory_order_acq_rel))
+        return;
+    if (!g_sl_loaded.exchange(false, std::memory_order_acq_rel))
+        return;
+    if (g_core.shutdown == nullptr)
+        return;
+    const sl::Result r = se_sl_shutdown(g_core.shutdown);
+    log_msg(r == sl::Result::eOk ? 3 : 2,
+            "ngx_dlssg sl_shutdown_before_exit res=" +
+                std::to_string(static_cast<int>(r)));
 }
 
 } // namespace ngx_dlssg

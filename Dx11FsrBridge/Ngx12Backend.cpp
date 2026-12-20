@@ -13,7 +13,8 @@
 //        EvaluateFeature 成功，D3D12 Debug Layer 0 error / 0 warning；
 //      - D3D11 0x802 共享池在 HDR FP16(10) 与 SDR R10G10B10A2(24) 下往返像素一致；
 //      - Streamline slSetD3DDevice 先于 Init_Ext 调用、PathListInfo 包含 NVIDIA\DLSS 与
-//        NVIDIA\Streamline 双目录、退出时先释放 D3D12 对象再 slShutdown、不调 Shutdown1。
+//        NVIDIA\Streamline 双目录；退出时先释放 NGX/DLSS-G 特征对象，在 D3D12 设备/交换链
+//        仍存活时调用 slShutdown()，最后再释放 D3D12 设备/交换链，且不调 Shutdown1。
 
 #include "Ngx12Backend.h"
 

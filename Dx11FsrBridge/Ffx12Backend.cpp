@@ -4191,7 +4191,9 @@ const char *queue_type_name()
 // 若当前尚未 init，仅缓存引用；init_locked 时校验 LUID 后复用。若已 init 则忽略（启动期一次性语义）。
 void set_external_d3d12_device(ID3D12Device *device)
 {
-    if (g_active.load(std::memory_order_relaxed))
+    // 2026-12-21（退出期清理）：允许在 FFX 激活时清空外部设备引用（device == nullptr），
+    // 避免代理销毁后仍持有一份已释放 D3D12 设备的 AddRef；仅在激活期拒绝替换为新设备。
+    if (g_active.load(std::memory_order_relaxed) && device != nullptr)
         return;
     ComPtr<ID3D12Device> ref;
     if (device != nullptr)

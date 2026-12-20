@@ -140,4 +140,11 @@ namespace d3d12_proxy
     // 2026-12-20（Stage B）：进程退出期无锁剥离全部 ComPtr（loader-lock 安全，
     // 零 COM Release / 零 join / 零 Streamline 回调）。
     void detach_on_process_exit() noexcept;
+
+    // 2026-12-21（退出期前置清理）：在宿主 ExitProcess 进入 LdrShutdownProcess 之前调用。
+    // 顺序：on_suspend_pre("process_exit") → 停线程+等 GPU 空闲 → 上层 on_destroy（释放
+    // ngx_dlssg / ngx12 / ffx12 侧资源）→ 可选 before_d3d12_release 回调（调 slShutdown()，
+    // 遵循 Streamline 契约在 D3D12 设备/交换链仍存活时关停插件）→ 释放代理 D3D12/DXGI 资源
+    //（不 delete 代理对象）。
+    void shutdown_before_process_exit(void (*before_d3d12_release)() = nullptr) noexcept;
 }

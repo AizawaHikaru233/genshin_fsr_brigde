@@ -154,6 +154,9 @@ namespace d3d12_proxy
 
         class SwapChainProxy;
         std::atomic<SwapChainProxy *> g_active_proxy { nullptr };
+        // 2026-12-21（退出期生命周期互斥）：仅在冷路径（init / 正常 destroy / ExitProcess 前置清理）
+        // 保护 g_active_proxy 切换与引用计数递增，绝不在热路径或 loader lock 内获取。
+        std::mutex g_active_proxy_lifecycle_mutex;
         // 2026-12-20（DLSS-G Preset B UIAlpha）：当前代理共享后缓冲的 D3D11 原始指针（仅作合成 Draw(3) 识别标识）。
         std::atomic<ID3D11Texture2D *> g_active_bb_d11 { nullptr };
         // 2026-12-20（Stage B）：进程退出期标志（DllMain DETACH 置位后析构/线程只 Detach 不 Release）。
@@ -538,8 +541,67 @@ namespace d3d12_proxy
                 }
                 m_streamline_ready = m_streamline_mode;
                 m_init_ok = true;
-                g_active_proxy.store(this, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lc(g_active_proxy_lifecycle_mutex);
+                    g_active_proxy.store(this, std::memory_order_release);
+                }
                 return S_OK;
+            }
+
+            // 2026-12-21（退出期前置清理）：无锁 CAS 递增引用计数，避免已归零对象被复活。
+            bool try_add_ref() noexcept
+            {
+                ULONG cur = m_ref.load(std::memory_order_acquire);
+                while (cur != 0)
+                {
+                    if (m_ref.compare_exchange_weak(
+                            cur, cur + 1, std::memory_order_acq_rel, std::memory_order_acquire))
+                        return true;
+                }
+                return false;
+            }
+
+            // 2026-12-21（退出期前置清理）：在宿主 ExitProcess 进入 LdrShutdownProcess 之前执行，
+            // 无 loader lock 约束下按与正常 destroy 相同的顺序释放全部 COM/Streamline/NGX 资源，
+            // 但不 delete 代理对象本身（引用计数由调用方 try_add_ref/Release 配对维护）。
+            // before_d3d12_release 在释放 m_real_sc/m_d12_dev 之前调用，供 Streamline 在设备仍存活时
+            // 执行 slShutdown()（遵循官方契约，避免释放设备后 slShutdown 访问悬空设备导致堆损坏）。
+            void shutdown_before_process_exit_member(void (*before_d3d12_release)())
+            {
+                if (m_torn_down.exchange(true, std::memory_order_acq_rel))
+                    return;
+                if (m_streamline_mode && m_streamline_ready &&
+                    m_cb.streamline.on_suspend_pre != nullptr)
+                {
+                    m_cb.streamline.on_suspend_pre(m_cb.streamline.user, this, "process_exit");
+                }
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    stop_present_thread_locked();
+                    (void)wait_idle_locked();
+                }
+                if (m_streamline_mode && m_streamline_ready &&
+                    m_cb.streamline.on_destroy != nullptr)
+                {
+                    m_cb.streamline.on_destroy(m_cb.streamline.user, this);
+                }
+                if (m_init_ok && !m_on_destroy_called && m_cb.on_destroy != nullptr)
+                {
+                    m_on_destroy_called = true;
+                    m_cb.on_destroy();
+                }
+                if (before_d3d12_release != nullptr)
+                    before_d3d12_release();
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    m_staged_fg = {};
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                    m_fg_active.store(false, std::memory_order_release);
+                    destroy_fg_context_locked();
+                    destroy_fg_swapchain_context_locked();
+#endif
+                    destroy_release_all();
+                }
             }
 
             // ---- IUnknown ----
@@ -1818,6 +1880,11 @@ namespace d3d12_proxy
                 UINT sync_interval, UINT flags,
                 const DXGI_PRESENT_PARAMETERS *params, bool use_present1)
             {
+                // 2026-12-21（退出期前置清理）：代理已清理或进程已进入退出流程时直接返回，
+                // 避免对已释放的 m_real_sc / Streamline 资源发 Present 或回调。
+                if (m_torn_down.load(std::memory_order_acquire) ||
+                    g_exiting.load(std::memory_order_acquire))
+                    return S_OK;
                 if ((flags & DXGI_PRESENT_TEST) != 0)
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
@@ -2249,6 +2316,8 @@ namespace d3d12_proxy
 
             void destroy()
             {
+                if (m_torn_down.exchange(true, std::memory_order_acq_rel))
+                    return;
                 if (g_exiting.load(std::memory_order_acquire))
                 {
                     SwapChainProxy *expected = this;
@@ -2260,9 +2329,13 @@ namespace d3d12_proxy
                 }
                 // 2026-12-20（销毁归属判定）：先 CAS 确认当前销毁的代理是否为活跃代理；
                 // 销毁旧代理 A 时若活跃代理已切换为 B，不得触发 on_destroy 误清空 B 的外部设备绑定。
-                SwapChainProxy *expected = this;
-                const bool was_active =
-                    g_active_proxy.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+                bool was_active = false;
+                {
+                    std::lock_guard<std::mutex> lc(g_active_proxy_lifecycle_mutex);
+                    SwapChainProxy *expected = this;
+                    was_active =
+                        g_active_proxy.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+                }
                 // 2026-12-20：正常析构顺序：
                 // CAS g_active_proxy=nullptr → 锁外 on_suspend_pre("destroy") → 持锁停线程+等 GPU 空闲 →
                 // 锁外 on_destroy → 释放全部资源。
@@ -2304,16 +2377,10 @@ namespace d3d12_proxy
 
             void destroy_release_all()
             {
+                // 2026-12-21（子资源先于设备释放）：先释放依赖 m_d12_dev 的子对象（命令槽、
+                // 围栏、诊断查询缓冲），再释放 m_real_sc / m_present_queue / m_proxy_factory /
+                // m_d12_dev_proxy / m_d12_dev，避免 D3D12 设备先归零导致子对象析构访问失效设备。
                 release_backbuffers_locked();
-                if (m_real_sc)
-                {
-                    m_real_sc->SetFullscreenState(FALSE, nullptr);
-                    m_real_sc.Reset();
-                }
-                m_present_queue.Reset();
-                m_proxy_factory.Reset();
-                m_d12_dev_proxy.Reset();
-                m_d12_dev.Reset();
                 for (CmdSlot &slot : m_slots)
                 {
                     slot.list.Reset();
@@ -2336,6 +2403,18 @@ namespace d3d12_proxy
                 m_d12_ts_heap.Reset();
                 m_d12_ts_inflight = false;
 #endif
+                if (m_real_sc)
+                {
+                    // 2026-12-21（退出期窗口安全）：仅在全屏状态下调用 SetFullscreenState(FALSE)，
+                    // 避免窗口关闭或已销毁时对失效 HWND 发起模式切换。
+                    if (m_fullscreen.load(std::memory_order_acquire))
+                        m_real_sc->SetFullscreenState(FALSE, nullptr);
+                    m_real_sc.Reset();
+                }
+                m_present_queue.Reset();
+                m_proxy_factory.Reset();
+                m_d12_dev_proxy.Reset();
+                m_d12_dev.Reset();
                 m_d11_ctx4.Reset();
                 m_d11_ctx.Reset();
                 m_d11_dev5.Reset();
@@ -2405,6 +2484,7 @@ namespace d3d12_proxy
             }
 
             std::atomic<ULONG> m_ref { 1 };
+            std::atomic<bool> m_torn_down { false };
             std::mutex m_mutex;
             ComPtr<ID3D11Device> m_d11_dev;
             ComPtr<ID3D11Device5> m_d11_dev5;
@@ -2532,6 +2612,26 @@ namespace d3d12_proxy
         SwapChainProxy *proxy = g_active_proxy.exchange(nullptr, std::memory_order_acq_rel);
         if (proxy != nullptr)
             proxy->detach_for_process_exit();
+    }
+
+    void shutdown_before_process_exit(void (*before_d3d12_release)()) noexcept
+    {
+        // 2026-12-21（退出期前置清理）：在宿主 ExitProcess 进入 loader lock 前置位 g_exiting，
+        // 使其他残留代理析构/Present 走无 Streamline 回调的快速路径，再摘除并排空活跃代理。
+        g_exiting.store(true, std::memory_order_release);
+        g_active_bb_d11.store(nullptr, std::memory_order_release);
+        SwapChainProxy *proxy = nullptr;
+        {
+            std::lock_guard<std::mutex> lc(g_active_proxy_lifecycle_mutex);
+            SwapChainProxy *cand = g_active_proxy.exchange(nullptr, std::memory_order_acq_rel);
+            if (cand != nullptr && cand->try_add_ref())
+                proxy = cand;
+        }
+        if (proxy != nullptr)
+        {
+            proxy->shutdown_before_process_exit_member(before_d3d12_release);
+            proxy->Release();
+        }
     }
 
     HRESULT create_swap_chain_for_hwnd(

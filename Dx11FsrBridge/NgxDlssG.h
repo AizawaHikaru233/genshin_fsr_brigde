@@ -617,6 +617,8 @@ void on_state_post(bool ok, std::uint32_t w, std::uint32_t h, std::uint32_t fmt)
 void on_destroy() noexcept;
 void shutdown() noexcept;
 void detach_on_process_exit() noexcept;
+bool is_streamline_loaded() noexcept;
+void shutdown_streamline_before_exit() noexcept;
 
 #endif // DX11FSRBRIDGE_ENABLE_NGX && DX11FSRBRIDGE_ENABLE_DLSSG
 

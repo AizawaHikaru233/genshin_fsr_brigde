@@ -7183,6 +7183,93 @@ void install_loader_hooks_for_loaded_modules()
         LOG_INFO(blog::cat::core, summary);
 }
 
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+// 2026-12-21（退出崩溃修复）：宿主 ExitProcess 在进入 LdrShutdownProcess 之前钩出，
+// 在 loader lock 尚未持有时按序释放 D3D12/Streamline/NGX 资源并调用 slShutdown()，
+// 避免 nvngx_dlssg.dll 先于 sl.dlss_g.dll 执行静态析构导致 NVSDK_NGX_D3D12_ReleaseFeature
+// 访问已销毁单例（AV=0x48）并死锁崩溃处理器。
+using ExitProcessFn = VOID(WINAPI *)(UINT);
+std::atomic<ExitProcessFn> g_original_exit_process { nullptr };
+std::mutex g_exit_process_cleanup_mutex;
+std::atomic<bool> g_exit_process_hook_installed { false };
+std::atomic<bool> g_exit_process_cleanup_done { false };
+
+VOID WINAPI hooked_exit_process(UINT exit_code)
+{
+    {
+        // 2026-12-21（并发退出串行化）：此时尚未进入 LdrShutdownProcess，loader lock 未持有；
+        // 多线程同时调 ExitProcess 时，非首个线程必须等清理完成后再进入系统停机，
+        // 防止与 DllMain(DETACH) 的 detach_on_process_exit 并发竞态。
+        std::lock_guard<std::mutex> lock(g_exit_process_cleanup_mutex);
+        if (!g_exit_process_cleanup_done.load(std::memory_order_acquire) &&
+            ngx_dlssg::is_streamline_loaded())
+        {
+            LOG_INFO(blog::cat::fg, "ngx_dlssg pre_exit_shutdown begin code=" + std::to_string(exit_code));
+            // 2026-12-21（Streamline 关停顺序）：先完成 on_suspend_pre / wait_idle / on_destroy /
+            // cb.on_destroy（清空外部 D3D12 设备引用并释放 ngx12 feature），再在 D3D12 设备与
+            // 交换链仍存活时调用 ngx12::detach_on_process_exit() 与 slShutdown()，最后释放代理
+            // D3D12/DXGI 资源。若在释放设备后再调 slShutdown，会触发 0xc0000374 堆损坏。
+            d3d12_proxy::shutdown_before_process_exit([]() {
+                ngx12::detach_on_process_exit();
+                ngx_dlssg::shutdown_streamline_before_exit();
+            });
+            // 以下为兜底：若活跃代理已被宿主提前释放（g_active_proxy == nullptr），
+            // 仍保证清理 ffx12 / ngx12 / ngx_dlssg 侧资源并调用 slShutdown()；均已幂等。
+            ffx12::set_external_d3d12_device(nullptr);
+            ngx12::set_external_d3d12_device(nullptr);
+            ngx12::detach_on_process_exit();
+            ngx_dlssg::on_destroy();
+            ngx_dlssg::shutdown_streamline_before_exit();
+            g_exit_process_cleanup_done.store(true, std::memory_order_release);
+            LOG_INFO(blog::cat::fg, "ngx_dlssg pre_exit_shutdown done");
+        }
+    }
+    ExitProcessFn orig = g_original_exit_process.load(std::memory_order_acquire);
+    if (orig != nullptr)
+        orig(exit_code);
+    else
+        ::ExitProcess(exit_code);
+}
+
+void install_exit_process_hook()
+{
+    if (g_exit_process_hook_installed.load(std::memory_order_acquire))
+        return;
+    if (!g_config.ngx_dlssg_on)
+        return;
+    HMODULE main_mod = GetModuleHandleW(nullptr);
+    if (main_mod == nullptr)
+        return;
+    ExitProcessFn orig = nullptr;
+    if (hook_iat(main_mod, "KERNEL32.dll", "ExitProcess",
+                 reinterpret_cast<void *>(&hooked_exit_process),
+                 reinterpret_cast<void **>(&orig)))
+    {
+        g_original_exit_process.store(orig, std::memory_order_release);
+        g_exit_process_hook_installed.store(true, std::memory_order_release);
+        LOG_INFO(blog::cat::hook, "exit_process_iat_hook installed=1");
+    }
+    else
+    {
+        LOG_WARN(blog::cat::hook, "exit_process_iat_hook installed=0");
+    }
+}
+
+void uninstall_exit_process_hook()
+{
+    if (!g_exit_process_hook_installed.exchange(false, std::memory_order_acq_rel))
+        return;
+    ExitProcessFn orig = g_original_exit_process.load(std::memory_order_acquire);
+    if (orig == nullptr)
+        return;
+    HMODULE main_mod = GetModuleHandleW(nullptr);
+    if (main_mod == nullptr)
+        return;
+    (void)hook_iat(main_mod, "KERNEL32.dll", "ExitProcess",
+                   reinterpret_cast<void *>(orig), nullptr);
+}
+#endif
+
 // 原 vtable 的**实际**可达长度（连续「指向可执行内存」的项数），下限为 public_method_count。
 //
 // 为什么必须这么做（2026-11-20，issue #19 实机崩溃的根因）：
@@ -18964,11 +19051,14 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             cb.on_size = [](std::uint32_t w, std::uint32_t h) {
                 set_output_size(w, h, "D3D12ProxySwapChain");
             };
+            // 2026-12-21：代理销毁回调统一由 cb.on_destroy 负责（Streamline 与普通代理均触发），
+            // 避免共享外部 D3D12 设备在代理销毁后仍指向已释放设备（含 FFX 与 NGX 两处引用）。
+            cb.on_destroy = []() {
+                ffx12::set_external_d3d12_device(nullptr);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
-            // 2026-12-20：代理销毁回调统一由 cb.on_destroy 负责（Streamline 与普通代理均触发），
-            // 避免共享外部 D3D12 设备在代理销毁后仍指向已释放设备。
-            cb.on_destroy = []() { ngx12::set_external_d3d12_device(nullptr); };
+                ngx12::set_external_d3d12_device(nullptr);
 #endif
+            };
             bool dlssg_streamline_allowed = false;
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
             if (g_config.ngx_dlssg_on)
@@ -20450,6 +20540,9 @@ void initialize()
     LOG_DEBUG(blog::cat::hook, std::string("d3d11_loaded=") + (GetModuleHandleW(L"d3d11.dll") != nullptr ? "1" : "0"));
     install_create_hooks_for_loaded_modules();
     install_loader_hooks_for_loaded_modules();
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    install_exit_process_hook();
+#endif
     install_hdr_environment_probe_for_loaded_modules();
 }
 
@@ -20563,6 +20656,9 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         }
         else
         {
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+            uninstall_exit_process_hook();
+#endif
             uninstall_swapchain_detour_hooks();
             d3d12_proxy::detach_on_process_exit();
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
