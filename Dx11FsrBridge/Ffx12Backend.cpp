@@ -276,9 +276,31 @@ struct InstanceRes
     ComPtr<ID3D11UnorderedAccessView> depth_share_uav;
     ComPtr<ID3D11UnorderedAccessView> motion_cvt_share_uav;
     ComPtr<ID3D11UnorderedAccessView> reactive_share_uav;
-    // 2026-12-20（Phase 2B FG Y-flip）：原神 3D Depth/MV 为 bottom-up 坐标系，
-    // 仅在启用原生 FG 时按需懒建 3 槽正立共享环供 FG 导出，FSR4 超分路径完全不动。
-    static constexpr std::size_t k_fg_flip_ring = 3;
+    // 2026-12-20（Phase 2B FG Y-flip + 异步相位对齐）：原神 3D Depth/MV 为 bottom-up 坐标系，
+    // 仅在启用原生 FG 时按需懒建 6 槽正立共享环供 FG 导出（容纳 pending + map + 代理在途 + async FG），
+    // 并按 output_target 绑定对应已落盘帧的 Depth/MV，消除 ping-pong 双缓冲 2 帧相位错位。
+    static constexpr std::size_t k_fg_flip_ring = 6;
+    struct FgSavedExport
+    {
+        std::size_t flip_slot = 0;
+        std::uint32_t render_w = 0;
+        std::uint32_t render_h = 0;
+        float jitter_x = 0.0f;
+        float jitter_y = 0.0f;
+        float motion_scale_x = 1.0f;
+        float motion_scale_y = 1.0f;
+        float frame_time_delta_ms = 16.67f;
+        float camera_near = 0.25f;
+        float camera_far = 6000.0f;
+        float camera_fov_vertical = 0.785398f;
+        bool reset = false;
+        bool valid = false;
+    };
+    struct FgTargetEntry
+    {
+        ID3D11Texture2D *target = nullptr;
+        FgSavedExport fg {};
+    };
     std::array<SharedTex, k_fg_flip_ring> fg_depth_flip {};
     std::array<SharedTex, k_fg_flip_ring> fg_mv_flip {};
     std::array<ComPtr<ID3D11UnorderedAccessView>, k_fg_flip_ring> fg_depth_flip_uav {};
@@ -286,6 +308,9 @@ struct InstanceRes
     ComPtr<ID3D11ShaderResourceView> depth_share_srv;
     ComPtr<ID3D11ShaderResourceView> motion_cvt_share_srv;
     std::uint32_t fg_flip_cursor = 0;
+    FgSavedExport pending_fg_export {};
+    std::array<FgTargetEntry, 4> target_fg_map {};
+    std::uint32_t target_fg_cursor = 0;
     std::array<SrcSrvSlot, 4> depth_src_srvs;
     std::uint64_t depth_src_tick = 0;
     // ---- PQ ↔ FP16 线性 HDR 链（Ffx12PqChain=1 且 R10G10B10A2 生效时）----
@@ -2216,6 +2241,9 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
                     release_shared_nt(r.fg_mv_flip[i]);
                 }
                 r.fg_flip_cursor = 0;
+    r.pending_fg_export = {};
+    r.target_fg_map = {};
+    r.target_fg_cursor = 0;
             };
             reset_fg_ring();
             bool ok = true;
@@ -2691,22 +2719,80 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
         if (fg_export_cb != nullptr &&
             (fg_flipped_ok || (r.tex_depth_share.d12 && r.tex_motion_cvt_share.d12 && g_shared_fence)))
         {
-            FgSharedFrameExport ex {};
             if (fg_flipped_ok)
             {
-                // 2026-12-20（Phase 2B FG Y-flip）：正立共享环由 D3D11 侧写完并经代理 v1 围栏保序，
-                // 无需再等 D3D12 超分 fence；垂直翻转后 jitter_y 与 motion_scale_y 同步取反。
-                ex.depth = r.fg_depth_flip[fg_flip_slot].d12.Get();
-                ex.motion_vectors = r.fg_mv_flip[fg_flip_slot].d12.Get();
-                ex.fence = nullptr;
-                ex.fence_value = 0;
-                ex.jitter_x = input.jitter_x;
-                ex.jitter_y = -input.jitter_y;
-                ex.motion_scale_x = input.motion_scale_x;
-                ex.motion_scale_y = -input.motion_scale_y;
+                // 2026-12-20（Phase 2B FG Y-flip + 异步相位对齐）：
+                // 正立共享环由 D3D11 侧写完并经代理 v1 围栏保序（fence=nullptr）；
+                // 垂直翻转后 jitter_y 与 motion_scale_y 同步取反。
+                InstanceRes::FgSavedExport cur_fg {};
+                cur_fg.flip_slot = fg_flip_slot;
+                cur_fg.render_w = input.render_w;
+                cur_fg.render_h = input.render_h;
+                cur_fg.jitter_x = input.jitter_x;
+                cur_fg.jitter_y = -input.jitter_y;
+                cur_fg.motion_scale_x = input.motion_scale_x;
+                cur_fg.motion_scale_y = -input.motion_scale_y;
+                cur_fg.frame_time_delta_ms = input.frame_time_delta_ms;
+                cur_fg.camera_near = input.camera_near;
+                cur_fg.camera_far = input.camera_far;
+                cur_fg.camera_fov_vertical = input.camera_fov_vertical;
+                cur_fg.reset = reset;
+                cur_fg.valid = true;
+
+                const InstanceRes::FgSavedExport *export_src = nullptr;
+                InstanceRes::FgSavedExport matched_fg {};
+                if (!g_async_upscale)
+                {
+                    export_src = &cur_fg;
+                }
+                else
+                {
+                    // 异步模式下，游戏本帧将合成进 HUDLess/BackBuffer 的是 input.output_target 里
+                    // 已经落盘的上一轮超分结果；cur_fg 需等下次 finish_instance 写回时再绑定。
+                    r.pending_fg_export = cur_fg;
+                    if (input.output_target != nullptr)
+                    {
+                        for (const InstanceRes::FgTargetEntry &entry : r.target_fg_map)
+                        {
+                            if (entry.target == input.output_target && entry.fg.valid)
+                            {
+                                matched_fg = entry.fg;
+                                export_src = &matched_fg;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (export_src != nullptr &&
+                    export_src->flip_slot < InstanceRes::k_fg_flip_ring &&
+                    r.fg_depth_flip[export_src->flip_slot].d12 &&
+                    r.fg_mv_flip[export_src->flip_slot].d12)
+                {
+                    FgSharedFrameExport ex {};
+                    ex.depth = r.fg_depth_flip[export_src->flip_slot].d12.Get();
+                    ex.motion_vectors = r.fg_mv_flip[export_src->flip_slot].d12.Get();
+                    ex.depth_format = static_cast<std::uint32_t>(DXGI_FORMAT_R32_FLOAT);
+                    ex.mv_format = static_cast<std::uint32_t>(DXGI_FORMAT_R16G16_FLOAT);
+                    ex.fence = nullptr;
+                    ex.fence_value = 0;
+                    ex.render_w = export_src->render_w;
+                    ex.render_h = export_src->render_h;
+                    ex.jitter_x = export_src->jitter_x;
+                    ex.jitter_y = export_src->jitter_y;
+                    ex.motion_scale_x = export_src->motion_scale_x;
+                    ex.motion_scale_y = export_src->motion_scale_y;
+                    ex.frame_time_delta_ms = export_src->frame_time_delta_ms;
+                    ex.camera_near = export_src->camera_near;
+                    ex.camera_far = export_src->camera_far;
+                    ex.camera_fov_vertical = export_src->camera_fov_vertical;
+                    ex.reset = export_src->reset;
+                    fg_export_cb(ex);
+                }
             }
             else
             {
+                FgSharedFrameExport ex {};
                 ex.depth = r.tex_depth_share.d12.Get();
                 ex.motion_vectors = r.tex_motion_cvt_share.d12.Get();
                 ex.fence = g_shared_fence.Get();
@@ -2715,17 +2801,17 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
                 ex.jitter_y = input.jitter_y;
                 ex.motion_scale_x = input.motion_scale_x;
                 ex.motion_scale_y = input.motion_scale_y;
+                ex.depth_format = static_cast<std::uint32_t>(DXGI_FORMAT_R32_FLOAT);
+                ex.mv_format = static_cast<std::uint32_t>(DXGI_FORMAT_R16G16_FLOAT);
+                ex.render_w = input.render_w;
+                ex.render_h = input.render_h;
+                ex.frame_time_delta_ms = input.frame_time_delta_ms;
+                ex.camera_near = input.camera_near;
+                ex.camera_far = input.camera_far;
+                ex.camera_fov_vertical = input.camera_fov_vertical;
+                ex.reset = reset;
+                fg_export_cb(ex);
             }
-            ex.depth_format = static_cast<std::uint32_t>(DXGI_FORMAT_R32_FLOAT);
-            ex.mv_format = static_cast<std::uint32_t>(DXGI_FORMAT_R16G16_FLOAT);
-            ex.render_w = input.render_w;
-            ex.render_h = input.render_h;
-            ex.frame_time_delta_ms = input.frame_time_delta_ms;
-            ex.camera_near = input.camera_near;
-            ex.camera_far = input.camera_far;
-            ex.camera_fov_vertical = input.camera_fov_vertical;
-            ex.reset = reset;
-            fg_export_cb(ex);
         }
     }
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
@@ -2810,6 +2896,7 @@ void drop_instance_pending(InstanceRes &r)
         g_pending_count.fetch_sub(1, std::memory_order_release);
     }
     r.pending_v2 = 0;
+    r.pending_fg_export = {};
     r.pending_output_target.Reset();
     r.pending_context.Reset();
 }
@@ -2855,6 +2942,27 @@ bool finish_instance(SdkContext &sc, bool preserve_cs_state)
             finalize_output_d11(game_context, r, output, preserve_cs_state);
         else
             game_context->CopyResource(output, r.tex_output.d11.Get());
+    }
+    // 2026-12-20（Phase 2B 异步相位对齐）：超分结果刚落盘到 output，记录该输出纹理对应的 FG 元数据。
+    if (r.pending_fg_export.valid && output != nullptr)
+    {
+        bool updated = false;
+        for (InstanceRes::FgTargetEntry &entry : r.target_fg_map)
+        {
+            if (entry.target == output)
+            {
+                entry.fg = r.pending_fg_export;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated)
+        {
+            InstanceRes::FgTargetEntry &entry = r.target_fg_map[r.target_fg_cursor++ % r.target_fg_map.size()];
+            entry.target = output;
+            entry.fg = r.pending_fg_export;
+        }
+        r.pending_fg_export.valid = false;
     }
     // 2026-12-18（NPC 名牌分流）：超分结果已写入 output 输出纹理，叠回本帧 OverlayRT（若有）。
     // 必须在 drop_instance_pending 之前消费 token，否则 drop 会把它当作未完成而丢弃。
@@ -2958,6 +3066,9 @@ void release_instance_res(SdkContext &sc)
         release_shared_nt(r.fg_mv_flip[i]);
     }
     r.fg_flip_cursor = 0;
+    r.pending_fg_export = {};
+    r.target_fg_map = {};
+    r.target_fg_cursor = 0;
     for (SrcSrvSlot &slot : r.depth_src_srvs)
     {
         slot = SrcSrvSlot {};
