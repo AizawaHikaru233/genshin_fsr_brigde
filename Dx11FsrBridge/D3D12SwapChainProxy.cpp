@@ -80,6 +80,7 @@ namespace d3d12_proxy
             ComPtr<ID3D12Resource> depth;
             ComPtr<ID3D12Resource> motion_vectors;
             ComPtr<ID3D12Resource> hudless;
+            ComPtr<ID3D12Resource> ui;
             ComPtr<ID3D12Fence> upscale_fence;
             DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;
             DXGI_FORMAT mv_format = DXGI_FORMAT_UNKNOWN;
@@ -180,7 +181,7 @@ namespace d3d12_proxy
         // 2026-12-20（Stage B）：进程退出期标志（DllMain DETACH 置位后析构/线程只 Detach 不 Release）。
         std::atomic<bool> g_exiting { false };
 
-        // 2026-12-20（Phase 2B SRV[1] 垂直翻转）：原神 HDR10 管线的 3D 场景 PS SRV[1]
+                // 2026-12-20（Phase 2B SRV[1] 垂直翻转）：原神 HDR10 管线的 3D 场景 PS SRV[1]
         // （R10G10B10A2，100% 零 UI）为 bottom-up 坐标系，需翻转为 top-down 供正立 FG 使用。
         const char *const k_hudless_yflip_hlsl = R"(
 Texture2D<float4> g_src : register(t0);
@@ -193,6 +194,76 @@ void main(uint3 tid : SV_DispatchThreadID)
     if (tid.x >= w || tid.y >= h)
         return;
     g_dst[tid.xy] = g_src.Load(int3(tid.x, (h - 1) - tid.y, 0));
+}
+)";
+
+        // 2026-12-20（Phase 2C 独立 UI 通道）：同时垂直翻转 PS SRV[1]（纯 3D）与 PS SRV[0]（纯 2D UI），
+        // 并按交换链色彩空间把 UI RGB 转码到与 BackBuffer 一致的空间（HDR10: 203 nit BT.2020 ST.2084 PQ）。
+        // 第 600 帧实测：实心白 UI 在 HDR10 映射为 148/255 ≈ 0.5804 PQ，与 ITU-R BT.2408 203 nit 一致。
+        const char *const k_hudless_ui_yflip_hlsl = R"(
+Texture2D<float4> g_scene_src : register(t0);
+Texture2D<float4> g_ui_src    : register(t1);
+RWTexture2D<float4> g_scene_dst : register(u0);
+RWTexture2D<float4> g_ui_dst    : register(u1);
+cbuffer UiParams : register(b0)
+{
+    float g_hdr10;
+    float g_ui_is_srgb_view;
+    float g_paper_white_scale;
+    float g_pad;
+};
+float3 srgb_to_linear(float3 c)
+{
+    float3 lo = c / 12.92;
+    float3 hi = pow(max((c + 0.055) / 1.055, 0.0), 2.4);
+    return lerp(hi, lo, step(c, 0.04045));
+}
+float3 linear_to_srgb(float3 c)
+{
+    float3 lo = c * 12.92;
+    float3 hi = 1.055 * pow(max(c, 1e-12), 1.0 / 2.4) - 0.055;
+    return lerp(hi, lo, step(c, 0.0031308));
+}
+float3 linear_to_pq(float3 nits_norm)
+{
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+    float3 y = max(nits_norm, 0.0);
+    float3 ym1 = (y > 0.0) ? pow(max(y, 1e-12), m1) : 0.0;
+    float3 num = c1 + c2 * ym1;
+    float3 den = 1.0 + c3 * ym1;
+    float3 ratio = max(num / den, 0.0);
+    return (ratio > 0.0) ? pow(max(ratio, 1e-12), m2) : 0.0;
+}
+[numthreads(8, 8, 1)]
+void main(uint3 tid : SV_DispatchThreadID)
+{
+    uint w, h;
+    g_scene_dst.GetDimensions(w, h);
+    if (tid.x >= w || tid.y >= h)
+        return;
+    int3 src = int3(tid.x, (h - 1) - tid.y, 0);
+    g_scene_dst[tid.xy] = g_scene_src.Load(src);
+    float4 ui = g_ui_src.Load(src);
+    float3 rgb = saturate(ui.rgb);
+    if (g_hdr10 > 0.5)
+    {
+        float3 lin709 = (g_ui_is_srgb_view < 0.5) ? srgb_to_linear(rgb) : rgb;
+        float3 lin2020 = float3(
+            0.6274040 * lin709.r + 0.3292820 * lin709.g + 0.0433136 * lin709.b,
+            0.0690970 * lin709.r + 0.9195400 * lin709.g + 0.0113612 * lin709.b,
+            0.0163916 * lin709.r + 0.0880132 * lin709.g + 0.8955950 * lin709.b);
+        float3 pq = linear_to_pq(max(lin2020, 0.0) * g_paper_white_scale);
+        g_ui_dst[tid.xy] = float4(saturate(pq), ui.a);
+    }
+    else
+    {
+        float3 srgb = (g_ui_is_srgb_view > 0.5) ? linear_to_srgb(rgb) : rgb;
+        g_ui_dst[tid.xy] = float4(saturate(srgb), ui.a);
+    }
 }
 )";
 
@@ -234,6 +305,7 @@ void main(uint3 tid : SV_DispatchThreadID)
                 m_staged_fg.depth = data.depth;
                 m_staged_fg.motion_vectors = data.motion_vectors;
                 m_staged_fg.hudless.Reset();
+                m_staged_fg.ui.Reset();
                 m_staged_fg.upscale_fence = data.upscale_fence;
                 m_staged_fg.depth_format = data.depth_format;
                 m_staged_fg.mv_format = data.mv_format;
@@ -368,9 +440,10 @@ void main(uint3 tid : SV_DispatchThreadID)
                 return true;
             }
 
-            // 2026-12-20（Phase 2B）：在后缓冲合成 draw 刚完成、UI draw 开始前抓取真 4K HUD-less 帧。
-            // HDR10 独立 UI 合成路径下 PS SRV[1] 是倒置无 UI 3D 场景（R10G10B10A2），用 CS 垂直翻转直抓；
-            // 若无匹配尺寸的 SRV[1]（如 SDR），回退拷贝 m_bb_d11。
+            // 2026-12-20（Phase 2B/2C）：在后缓冲合成 draw 刚完成、UI draw 开始前抓取真 4K HUD-less 帧。
+            // HDR10 独立 UI 合成路径下同时存在 PS SRV[1]（倒置纯 3D）与 PS SRV[0]（倒置纯 2D UI）：
+            // 用单次 2-SRV/2-UAV CS 同步翻转并转码写入 m_hudless_d11 与 m_ui_d11（mode=srv1_ui_sep）；
+            // 仅存在匹配尺寸的 SRV[1] 时回退单纹理翻转（mode=srv1_yflip）；否则回退拷贝 m_bb_d11（mode=bb_copy）。
             void capture_hudless_after_draw(ID3D11DeviceContext *context, bool indexed)
             {
                 if (context == nullptr || !m_bb_d11 || !m_hudless_armed.load(std::memory_order_acquire))
@@ -380,28 +453,130 @@ void main(uint3 tid : SV_DispatchThreadID)
                     return;
 
                 bool used_srv1_yflip = false;
+                bool used_srv0_ui = false;
+                DXGI_FORMAT logged_ui_fmt = DXGI_FORMAT_UNKNOWN;
+                m_staged_fg.ui.Reset();
                 if (m_hudless_yflip_cs && m_hudless_uav[slot])
                 {
-                    ID3D11ShaderResourceView *srv1 = nullptr;
-                    context->PSGetShaderResources(1, 1, &srv1);
+                    ID3D11ShaderResourceView *ps_srvs[2] = { nullptr, nullptr };
+                    context->PSGetShaderResources(0, 2, ps_srvs);
+                    ID3D11ShaderResourceView *srv0 = ps_srvs[0];
+                    ID3D11ShaderResourceView *srv1 = ps_srvs[1];
                     if (srv1 != nullptr)
                     {
-                        ID3D11Resource *sr = nullptr;
-                        srv1->GetResource(&sr);
-                        bool match_full = false;
-                        if (sr != nullptr)
+                        bool match_srv1 = false;
+                        ID3D11Resource *sr1 = nullptr;
+                        srv1->GetResource(&sr1);
+                        if (sr1 != nullptr)
                         {
                             ID3D11Texture2D *t2 = nullptr;
-                            if (SUCCEEDED(sr->QueryInterface(IID_PPV_ARGS(&t2))) && t2 != nullptr)
+                            if (SUCCEEDED(sr1->QueryInterface(IID_PPV_ARGS(&t2))) && t2 != nullptr)
                             {
                                 D3D11_TEXTURE2D_DESC td {};
                                 t2->GetDesc(&td);
-                                match_full = (td.Width == m_display_w && td.Height == m_display_h);
+                                match_srv1 = (td.Width == m_display_w && td.Height == m_display_h);
                                 t2->Release();
                             }
-                            sr->Release();
+                            sr1->Release();
                         }
-                        if (match_full)
+
+                        bool match_srv0 = false;
+                        bool srv0_is_srgb = false;
+                        if (match_srv1 && srv0 != nullptr &&
+                            m_ui_ring_ready && m_hudless_ui_yflip_cs && m_ui_uav[slot] && m_ui_d12[slot] && m_ui_cb)
+                        {
+                            ID3D11Resource *sr0 = nullptr;
+                            srv0->GetResource(&sr0);
+                            if (sr0 != nullptr)
+                            {
+                                ID3D11Texture2D *t0 = nullptr;
+                                if (SUCCEEDED(sr0->QueryInterface(IID_PPV_ARGS(&t0))) && t0 != nullptr)
+                                {
+                                    D3D11_TEXTURE2D_DESC td0 {};
+                                    t0->GetDesc(&td0);
+                                    const bool fmt_ok =
+                                        (td0.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS ||
+                                         td0.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+                                         td0.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+                                         td0.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS ||
+                                         td0.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                                         td0.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+                                    match_srv0 = (td0.Width == m_display_w && td0.Height == m_display_h && fmt_ok);
+                                    t0->Release();
+                                }
+                                sr0->Release();
+                            }
+                            if (match_srv0)
+                            {
+                                D3D11_SHADER_RESOURCE_VIEW_DESC sd0 {};
+                                srv0->GetDesc(&sd0);
+                                logged_ui_fmt = sd0.Format;
+                                srv0_is_srgb = (sd0.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+                                                sd0.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+                            }
+                        }
+
+                        if (match_srv1 && match_srv0)
+                        {
+                            const int hdr10_i = m_hdr10.load(std::memory_order_acquire) ? 1 : 0;
+                            const int srgb_i = srv0_is_srgb ? 1 : 0;
+                            if (hdr10_i != m_ui_cb_hdr10 || srgb_i != m_ui_cb_srgb)
+                            {
+                                const float cb_data[4] = {
+                                    hdr10_i ? 1.0f : 0.0f,
+                                    srgb_i ? 1.0f : 0.0f,
+                                    203.0f / 10000.0f,
+                                    0.0f
+                                };
+                                context->UpdateSubresource(m_ui_cb.Get(), 0, nullptr, cb_data, 0, 0);
+                                m_ui_cb_hdr10 = hdr10_i;
+                                m_ui_cb_srgb = srgb_i;
+                            }
+
+                            ID3D11ComputeShader *old_cs = nullptr;
+                            ID3D11ShaderResourceView *old_srvs[2] = { nullptr, nullptr };
+                            ID3D11UnorderedAccessView *old_uavs[2] = { nullptr, nullptr };
+                            ID3D11Buffer *old_cb0 = nullptr;
+                            context->CSGetShader(&old_cs, nullptr, nullptr);
+                            context->CSGetShaderResources(0, 2, old_srvs);
+                            context->CSGetUnorderedAccessViews(0, 2, old_uavs);
+                            context->CSGetConstantBuffers(0, 1, &old_cb0);
+
+                            ID3D11ShaderResourceView *in_srvs[2] = { srv1, srv0 };
+                            ID3D11UnorderedAccessView *out_uavs[2] = { m_hudless_uav[slot].Get(), m_ui_uav[slot].Get() };
+                            ID3D11Buffer *cb0 = m_ui_cb.Get();
+                            context->CSSetShader(m_hudless_ui_yflip_cs.Get(), nullptr, 0);
+                            context->CSSetConstantBuffers(0, 1, &cb0);
+                            context->CSSetShaderResources(0, 2, in_srvs);
+                            context->CSSetUnorderedAccessViews(0, 2, out_uavs, nullptr);
+                            context->Dispatch((m_display_w + 7u) / 8u, (m_display_h + 7u) / 8u, 1u);
+
+                            ID3D11UnorderedAccessView *null_uavs[2] = { nullptr, nullptr };
+                            ID3D11ShaderResourceView *null_srvs[2] = { nullptr, nullptr };
+                            context->CSSetUnorderedAccessViews(0, 2, null_uavs, nullptr);
+                            context->CSSetShaderResources(0, 2, null_srvs);
+                            context->CSSetConstantBuffers(0, 1, &old_cb0);
+                            context->CSSetShader(old_cs, nullptr, 0);
+                            context->CSSetShaderResources(0, 2, old_srvs);
+                            context->CSSetUnorderedAccessViews(0, 2, old_uavs, nullptr);
+                            if (old_cb0 != nullptr)
+                                old_cb0->Release();
+                            if (old_uavs[0] != nullptr)
+                                old_uavs[0]->Release();
+                            if (old_uavs[1] != nullptr)
+                                old_uavs[1]->Release();
+                            if (old_srvs[0] != nullptr)
+                                old_srvs[0]->Release();
+                            if (old_srvs[1] != nullptr)
+                                old_srvs[1]->Release();
+                            if (old_cs != nullptr)
+                                old_cs->Release();
+
+                            m_staged_fg.ui = m_ui_d12[slot];
+                            used_srv1_yflip = true;
+                            used_srv0_ui = true;
+                        }
+                        else if (match_srv1)
                         {
                             ID3D11ComputeShader *old_cs = nullptr;
                             ID3D11ShaderResourceView *old_srv0 = nullptr;
@@ -432,8 +607,11 @@ void main(uint3 tid : SV_DispatchThreadID)
                                 old_cs->Release();
                             used_srv1_yflip = true;
                         }
-                        srv1->Release();
                     }
+                    if (srv0 != nullptr)
+                        srv0->Release();
+                    if (srv1 != nullptr)
+                        srv1->Release();
                 }
                 if (!used_srv1_yflip)
                     context->CopyResource(m_hudless_d11[slot].Get(), m_bb_d11.Get());
@@ -444,12 +622,17 @@ void main(uint3 tid : SV_DispatchThreadID)
                 if (m_cb.log && m_hudless_cap_logs < 3)
                 {
                     ++m_hudless_cap_logs;
-                    m_cb.log("d3d12_proxy_hudless captured n=" + std::to_string(m_hudless_cap_logs) +
-                             " api=" + (indexed ? "ix" : "dr") +
-                             " mode=" + (used_srv1_yflip ? "srv1_yflip" : "bb_copy") +
-                             " slot=" + std::to_string(slot) +
-                             " size=" + std::to_string(m_display_w) + "x" + std::to_string(m_display_h) +
-                             " fmt=" + std::to_string(static_cast<unsigned>(m_real_format)));
+                    const char *mode_str = used_srv0_ui ? "srv1_ui_sep"
+                                         : (used_srv1_yflip ? "srv1_yflip" : "bb_copy");
+                    std::string msg = "d3d12_proxy_hudless captured n=" + std::to_string(m_hudless_cap_logs) +
+                                      " api=" + (indexed ? "ix" : "dr") +
+                                      " mode=" + mode_str +
+                                      " slot=" + std::to_string(slot) +
+                                      " size=" + std::to_string(m_display_w) + "x" + std::to_string(m_display_h) +
+                                      " fmt=" + std::to_string(static_cast<unsigned>(m_real_format));
+                    if (used_srv0_ui)
+                        msg += " ui_fmt=" + std::to_string(static_cast<unsigned>(logged_ui_fmt));
+                    m_cb.log(msg);
                 }
             }
 
@@ -1439,8 +1622,25 @@ void main(uint3 tid : SV_DispatchThreadID)
                 return true;
             }
 
+            // 2026-12-20（Phase 2C）：注销已注册的独立 UI 资源，避免交换链在 Resize/Destroy/回退帧持悬空指针。
+            void unregister_fg_ui_locked()
+            {
+                if (!m_fg_ui_registered)
+                    return;
+                if (m_fg_sc_ctx != nullptr && m_fg_api.configure != nullptr)
+                {
+                    ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12 ui_reg {};
+                    ui_reg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_REGISTERUIRESOURCE_DX12;
+                    ui_reg.uiResource = FfxApiResource {};
+                    ui_reg.flags = 0;
+                    (void)m_fg_api.configure(&m_fg_sc_ctx, &ui_reg.header);
+                }
+                m_fg_ui_registered = false;
+            }
+
             void destroy_fg_context_locked()
             {
+                unregister_fg_ui_locked();
                 if (m_fg_ctx == nullptr)
                 {
                     m_fg_configured_enabled = false;
@@ -1666,6 +1866,10 @@ void main(uint3 tid : SV_DispatchThreadID)
                                      m_fg_api.dispatch != nullptr && job.fg.valid &&
                                      job.fg.depth && job.fg.motion_vectors &&
                                      job.fg.render_width > 0 && job.fg.render_height > 0);
+                // 2026-12-20（Phase 2C）：纯 3D（job.fg.hudless）与纯 UI（job.fg.ui）同时就绪时，
+                // 直接将纯 3D 送入交换链并注册独立 UI 资源，跳过 AMD 启发式 HUDLessColor 差分。
+                const bool use_separate_ui = (run_fg && job.fg.hudless && job.fg.ui &&
+                                              m_fg_sc_ctx != nullptr && m_fg_api.configure != nullptr);
                 UINT64 fg_frame_id = 0;
                 if (m_fg_ctx != nullptr && m_fg_api.configure != nullptr &&
                     (run_fg || m_fg_configured_enabled))
@@ -1682,7 +1886,12 @@ void main(uint3 tid : SV_DispatchThreadID)
                     fg_cfg.frameGenerationCallbackUserContext = run_fg ? this : nullptr;
                     fg_cfg.frameGenerationEnabled = run_fg;
                     fg_cfg.allowAsyncWorkloads = true;
-                    if (run_fg && job.fg.hudless)
+                    if (use_separate_ui)
+                    {
+                        // 2026-12-20（Phase 2C）：纯 3D 已直拷交换链 dst，清空 HUDLessColor 关闭启发式差分。
+                        fg_cfg.HUDLessColor = FfxApiResource {};
+                    }
+                    else if (run_fg && job.fg.hudless)
                     {
                         // 2026-12-20（Phase 2B）：共享 NT 纹理经 v1 围栏保证 D3D11 CopyResource 已完成，
                         // 在 D3D12 侧初始为 COMMON 态交给 FFX FG 提取 UI。
@@ -1704,6 +1913,20 @@ void main(uint3 tid : SV_DispatchThreadID)
                     fg_cfg.frameID = fg_frame_id;
                     (void)m_fg_api.configure(&m_fg_ctx, &fg_cfg.header);
                     m_fg_configured_enabled = run_fg;
+                }
+                if (use_separate_ui)
+                {
+                    ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12 ui_reg {};
+                    ui_reg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_REGISTERUIRESOURCE_DX12;
+                    ui_reg.uiResource = ffxApiGetResourceDX12(job.fg.ui.Get(), FFX_API_RESOURCE_STATE_COMMON);
+                    ui_reg.uiResource.description.format = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+                    ui_reg.flags = 0;
+                    (void)m_fg_api.configure(&m_fg_sc_ctx, &ui_reg.header);
+                    m_fg_ui_registered = true;
+                }
+                else
+                {
+                    unregister_fg_ui_locked();
                 }
                 if (run_fg && job.fg.upscale_fence &&
                     job.fg.upscale_fence->GetCompletedValue() < job.fg.upscale_fence_value)
@@ -1753,11 +1976,16 @@ void main(uint3 tid : SV_DispatchThreadID)
                             ID3D12GraphicsCommandList *cmd = slot.list.Get();
                             const UINT idx = m_real_sc->GetCurrentBackBufferIndex() % m_real_bbs.size();
                             ID3D12Resource *dst = m_real_bbs[idx].Get();
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                            ID3D12Resource *const copy_src = use_separate_ui ? job.fg.hudless.Get() : m_bb_d12.Get();
+#else
+                            ID3D12Resource *const copy_src = m_bb_d12.Get();
+#endif
 
                             D3D12_RESOURCE_BARRIER barriers[4] {};
                             UINT pre_count = 2;
                             barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                            barriers[0].Transition.pResource = m_bb_d12.Get();
+                            barriers[0].Transition.pResource = copy_src;
                             barriers[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
                             barriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
                             barriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -1789,7 +2017,7 @@ void main(uint3 tid : SV_DispatchThreadID)
                             if (prof_d12_ts)
                                 cmd->EndQuery(m_d12_ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
 #endif
-                            cmd->CopyResource(dst, m_bb_d12.Get());
+                            cmd->CopyResource(dst, copy_src);
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                             if (prof_d12_ts)
                             {
@@ -1945,7 +2173,8 @@ void main(uint3 tid : SV_DispatchThreadID)
                         m_fullscreen.store(real_fs != FALSE, std::memory_order_release);
                     eff_flags &= ~DXGI_PRESENT_ALLOW_TEARING;
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
-                    // 2026-12-20（Phase 2A）：tearing 重试 Present 前先禁用 FG，避免同 frameID 二次回调。
+                    // 2026-12-20（Phase 2A/2C）：tearing 重试 Present 前先禁用 FG 并注销 UI，避免同 frameID 二次回调。
+                    unregister_fg_ui_locked();
                     if (m_fg_ctx != nullptr && m_fg_api.configure != nullptr && m_fg_configured_enabled)
                     {
                         ffxConfigureDescFrameGeneration fg_cfg {};
@@ -2051,11 +2280,15 @@ void main(uint3 tid : SV_DispatchThreadID)
                 m_non_bb_rtv_cursor = 0;
                 m_non_bb_cache_clear_req.store(false, std::memory_order_release);
                 m_hudless_cursor = 0;
+                m_ui_ring_ready = false;
                 for (std::size_t i = 0; i < k_hudless_ring; ++i)
                 {
                     m_hudless_uav[i].Reset();
                     m_hudless_d12[i].Reset();
                     m_hudless_d11[i].Reset();
+                    m_ui_uav[i].Reset();
+                    m_ui_d12[i].Reset();
+                    m_ui_d11[i].Reset();
                 }
                 m_real_bbs.clear();
                 m_bb_d12.Reset();
@@ -2205,9 +2438,103 @@ void main(uint3 tid : SV_DispatchThreadID)
                         m_hudless_miss_frames = 0;
                         m_hudless_miss_logged = false;
                         m_hudless_enabled.store(true, std::memory_order_release);
+
+                        // 2026-12-20（Phase 2C）：创建 4 槽共享独立 UI 环（R8G8B8A8_UNORM），任一失败仅 fail-open 退回 Phase 2B。
+                        bool ui_ok = true;
+                        for (std::size_t i = 0; i < k_hudless_ring; ++i)
+                        {
+                            D3D11_TEXTURE2D_DESC ud {};
+                            ud.Width = width;
+                            ud.Height = height;
+                            ud.MipLevels = 1;
+                            ud.ArraySize = 1;
+                            ud.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                            ud.SampleDesc.Count = 1;
+                            ud.Usage = D3D11_USAGE_DEFAULT;
+                            ud.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+                            ud.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+                            if (FAILED(m_d11_dev->CreateTexture2D(&ud, nullptr, &m_ui_d11[i])) || !m_ui_d11[i])
+                            {
+                                ui_ok = false;
+                                break;
+                            }
+                            D3D11_UNORDERED_ACCESS_VIEW_DESC u_uav_desc {};
+                            u_uav_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                            u_uav_desc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+                            if (FAILED(m_d11_dev->CreateUnorderedAccessView(
+                                    m_ui_d11[i].Get(), &u_uav_desc, &m_ui_uav[i])) ||
+                                !m_ui_uav[i])
+                            {
+                                ui_ok = false;
+                                break;
+                            }
+                            ComPtr<IDXGIResource1> u_res;
+                            if (FAILED(m_ui_d11[i].As(&u_res)) || !u_res)
+                            {
+                                ui_ok = false;
+                                break;
+                            }
+                            HANDLE u_handle = nullptr;
+                            if (FAILED(u_res->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &u_handle)) ||
+                                u_handle == nullptr)
+                            {
+                                ui_ok = false;
+                                break;
+                            }
+                            const HRESULT u_open_hr = m_d12_dev->OpenSharedHandle(
+                                u_handle, IID_PPV_ARGS(&m_ui_d12[i]));
+                            CloseHandle(u_handle);
+                            if (FAILED(u_open_hr) || !m_ui_d12[i])
+                            {
+                                ui_ok = false;
+                                break;
+                            }
+                        }
+                        if (ui_ok && !m_hudless_ui_yflip_cs)
+                        {
+                            ComPtr<ID3DBlob> blob, err;
+                            if (SUCCEEDED(D3DCompile(k_hudless_ui_yflip_hlsl, std::strlen(k_hudless_ui_yflip_hlsl),
+                                                     "hudless_ui_yflip", nullptr, nullptr, "main", "cs_5_0",
+                                                     D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err)) && blob)
+                            {
+                                (void)m_d11_dev->CreateComputeShader(
+                                    blob->GetBufferPointer(), blob->GetBufferSize(),
+                                    nullptr, &m_hudless_ui_yflip_cs);
+                            }
+                            if (!m_hudless_ui_yflip_cs)
+                                ui_ok = false;
+                        }
+                        if (ui_ok && !m_ui_cb)
+                        {
+                            D3D11_BUFFER_DESC cbd {};
+                            cbd.ByteWidth = 16;
+                            cbd.Usage = D3D11_USAGE_DEFAULT;
+                            cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+                            const float cb_init[4] = { 0.0f, 0.0f, 203.0f / 10000.0f, 0.0f };
+                            D3D11_SUBRESOURCE_DATA init_data { cb_init, 0, 0 };
+                            if (FAILED(m_d11_dev->CreateBuffer(&cbd, &init_data, &m_ui_cb)) || !m_ui_cb)
+                                ui_ok = false;
+                            m_ui_cb_hdr10 = -1;
+                            m_ui_cb_srgb = -1;
+                        }
+                        if (ui_ok)
+                        {
+                            m_ui_ring_ready = true;
+                        }
+                        else
+                        {
+                            for (std::size_t i = 0; i < k_hudless_ring; ++i)
+                            {
+                                m_ui_uav[i].Reset();
+                                m_ui_d12[i].Reset();
+                                m_ui_d11[i].Reset();
+                            }
+                            m_ui_ring_ready = false;
+                        }
                         if (m_cb.log)
                         {
                             m_cb.log("d3d12_proxy_hudless ready=1 slots=" + std::to_string(k_hudless_ring) +
+                                     " ui_sep=" + std::to_string(m_ui_ring_ready ? 1 : 0) +
                                      " size=" + std::to_string(width) + "x" + std::to_string(height) +
                                      " fmt=" + std::to_string(static_cast<unsigned>(real_fmt)));
                         }
@@ -2216,9 +2543,14 @@ void main(uint3 tid : SV_DispatchThreadID)
                     {
                         for (std::size_t i = 0; i < k_hudless_ring; ++i)
                         {
+                            m_hudless_uav[i].Reset();
                             m_hudless_d12[i].Reset();
                             m_hudless_d11[i].Reset();
+                            m_ui_uav[i].Reset();
+                            m_ui_d12[i].Reset();
+                            m_ui_d11[i].Reset();
                         }
+                        m_ui_ring_ready = false;
                         m_hudless_enabled.store(false, std::memory_order_release);
                         if (m_cb.log)
                             m_cb.log("d3d12_proxy_hudless init_failed fallback=no_hudless");
@@ -2868,6 +3200,10 @@ void main(uint3 tid : SV_DispatchThreadID)
                     m_staged_fg = {};
                     m_hudless_enabled.store(false, std::memory_order_release);
                     m_hudless_armed.store(false, std::memory_order_release);
+                    m_hudless_ui_yflip_cs.Reset();
+                    m_ui_cb.Reset();
+                    m_ui_cb_hdr10 = -1;
+                    m_ui_cb_srgb = -1;
                     m_hudless_yflip_cs.Reset();
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
                     // 2026-12-20（AMD SDK 关停顺序）：先永久清零 m_fg_active → 再禁并销毁 FG 上下文 → 再销毁 FG 交换链上下文 → 最后释放交换链 COM 引用。
@@ -2967,11 +3303,20 @@ void main(uint3 tid : SV_DispatchThreadID)
                 (void)m_bb_d12.Detach();
                 for (std::size_t i = 0; i < k_hudless_ring; ++i)
                 {
+                    (void)m_ui_uav[i].Detach();
+                    (void)m_ui_d12[i].Detach();
+                    (void)m_ui_d11[i].Detach();
+                }
+                (void)m_hudless_ui_yflip_cs.Detach();
+                (void)m_ui_cb.Detach();
+                for (std::size_t i = 0; i < k_hudless_ring; ++i)
+                {
                     (void)m_hudless_uav[i].Detach();
                     (void)m_hudless_d12[i].Detach();
                     (void)m_hudless_d11[i].Detach();
                 }
                 (void)m_hudless_yflip_cs.Detach();
+                (void)m_staged_fg.ui.Detach();
                 (void)m_staged_fg.hudless.Detach();
                 (void)m_staged_fg.depth.Detach();
                 (void)m_staged_fg.motion_vectors.Detach();
@@ -3025,6 +3370,14 @@ void main(uint3 tid : SV_DispatchThreadID)
             std::array<ComPtr<ID3D11UnorderedAccessView>, k_hudless_ring> m_hudless_uav {};
             std::array<ComPtr<ID3D12Resource>, k_hudless_ring> m_hudless_d12 {};
             ComPtr<ID3D11ComputeShader> m_hudless_yflip_cs;
+            std::array<ComPtr<ID3D11Texture2D>, k_hudless_ring> m_ui_d11 {};
+            std::array<ComPtr<ID3D11UnorderedAccessView>, k_hudless_ring> m_ui_uav {};
+            std::array<ComPtr<ID3D12Resource>, k_hudless_ring> m_ui_d12 {};
+            ComPtr<ID3D11ComputeShader> m_hudless_ui_yflip_cs;
+            ComPtr<ID3D11Buffer> m_ui_cb;
+            bool m_ui_ring_ready = false;
+            int m_ui_cb_hdr10 = -1;
+            int m_ui_cb_srgb = -1;
             std::uint32_t m_hudless_cursor = 0;
             std::atomic<bool> m_hudless_enabled { false };
             std::atomic<bool> m_hudless_armed { false };
@@ -3068,6 +3421,7 @@ void main(uint3 tid : SV_DispatchThreadID)
             bool m_fg_ctx_hdr10 = false;
             bool m_fg_ctx_failed = false;
             bool m_fg_configured_enabled = false;
+            bool m_fg_ui_registered = false;
             UINT64 m_fg_frame_id = 0;
             std::atomic<UINT64> m_fg_last_dispatched_frame_id { 0 };
             std::atomic<bool> m_last_fg_reset { false };
