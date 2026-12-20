@@ -447,6 +447,30 @@ void test_hudless_typed_format()
         CHECK_EQ(hudless_typed_format(fmt), 0u);
 }
 
+void test_ui_src_srv_format()
+{
+    using namespace ngx_dlssg;
+
+    struct Pair
+    {
+        std::uint32_t in;
+        std::uint32_t out;
+    };
+    const Pair pairs[] = {
+        {27u, 28u}, {28u, 28u}, {29u, 28u},
+        {90u, 87u}, {87u, 87u}, {91u, 87u},
+        {9u, 10u}, {10u, 10u},
+    };
+    for (const Pair &p : pairs)
+        CHECK_EQ(ui_src_srv_format(p.in), p.out);
+
+    const std::uint32_t unsupported[] = {
+        0u, 23u, 24u, 61u, 2u, 28u + 100u, 999u, 0xFFFFFFFFu,
+    };
+    for (std::uint32_t fmt : unsupported)
+        CHECK_EQ(ui_src_srv_format(fmt), 0u);
+}
+
 void test_build_constants()
 {
     using namespace ngx_dlssg;
@@ -939,6 +963,7 @@ int main()
     test_parse_optiscaler_fg_input_dlssg();
     test_precheck();
     test_hudless_typed_format();
+    test_ui_src_srv_format();
     test_build_constants();
     test_state_machine_3d();
     test_state_machine_rollback_and_non3d();

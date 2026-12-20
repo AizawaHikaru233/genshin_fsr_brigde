@@ -264,6 +264,35 @@ inline std::uint32_t hudless_typed_format(std::uint32_t fmt) noexcept
     }
 }
 
+// ---- UI 源纹理 SRV 同族格式映射（2026-12-20：DLSS-G Preset B UIAlpha）----
+// 原神 2D UI 离屏 RT 为 3840x2160 R8G8B8A8_TYPELESS(27)，合成前以同族 typed SRV 读取。
+// 27/28/29 -> 28(R8G8B8A8_UNORM), 90/87/91 -> 87(B8G8R8A8_UNORM), 9/10 -> 10(R16G16B16A16_FLOAT)；
+// 其余（含 R10G10B10A2 23/24 与 R8_UNORM 61）返回 0，拒绝为 UIAlpha 源。
+inline std::uint32_t ui_src_srv_format(std::uint32_t fmt) noexcept
+{
+    switch (fmt)
+    {
+        case 27u:
+            return 28u;
+        case 28u:
+            return 28u;
+        case 29u:
+            return 28u;
+        case 90u:
+            return 87u;
+        case 87u:
+            return 87u;
+        case 91u:
+            return 87u;
+        case 9u:
+            return 10u;
+        case 10u:
+            return 10u;
+        default:
+            return 0u;
+    }
+}
+
 // ---- Constants 纯逻辑构造 ----
 struct ConstantsInput
 {
@@ -579,6 +608,8 @@ bool init_streamline_swapchain(void *native_factory, void *native_d12, const voi
 void on_swapchain_created(void *d3d11_device, void *d3d12_native_dev, void *proxy_swapchain) noexcept;
 void on_upscale_submit(const void *input, void *context) noexcept;
 void on_post_dispatch_pre_overlay(void *context, void *output_target) noexcept;
+bool is_ui_capture_armed() noexcept;
+void on_draw3_candidate(void *context, void *backbuffer_tex) noexcept;
 void on_present_pre(void *proxy_swapchain) noexcept;
 void on_present_post(void *proxy_swapchain, std::int32_t present_hr, std::uint64_t v_post) noexcept;
 void on_suspend_pre(const char *reason) noexcept;

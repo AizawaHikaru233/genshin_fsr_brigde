@@ -123,6 +123,10 @@ namespace d3d12_proxy
     // 未启用代理时仅一次空指针原子读，零开销。
     void notify_midframe_before_backbuffer_write();
 
+    // 2026-12-20（DLSS-G Preset B UIAlpha）：返回当前代理共享后缓冲的 D3D11 纹理原始指针
+    // （仅作合成 Draw(3) 识别标识，调用方不得释放；未启用代理或尚未创建时返回 nullptr）。
+    ID3D11Texture2D *get_backbuffer_d11_raw() noexcept;
+
     // 2026-12-20（Phase 2A）：查询原生 FFX FG 交换链/上下文是否成功启用。
     bool is_frame_gen_active();
 

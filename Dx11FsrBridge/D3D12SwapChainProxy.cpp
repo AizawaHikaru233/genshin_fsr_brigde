@@ -154,6 +154,8 @@ namespace d3d12_proxy
 
         class SwapChainProxy;
         std::atomic<SwapChainProxy *> g_active_proxy { nullptr };
+        // 2026-12-20（DLSS-G Preset B UIAlpha）：当前代理共享后缓冲的 D3D11 原始指针（仅作合成 Draw(3) 识别标识）。
+        std::atomic<ID3D11Texture2D *> g_active_bb_d11 { nullptr };
         // 2026-12-20（Stage B）：进程退出期标志（DllMain DETACH 置位后析构/线程只 Detach 不 Release）。
         std::atomic<bool> g_exiting { false };
 
@@ -1735,6 +1737,10 @@ namespace d3d12_proxy
             {
                 m_real_bbs.clear();
                 m_bb_d12.Reset();
+                ID3D11Texture2D *bb_raw = m_bb_d11.Get();
+                if (bb_raw != nullptr &&
+                    g_active_bb_d11.load(std::memory_order_relaxed) == bb_raw)
+                    g_active_bb_d11.store(nullptr, std::memory_order_release);
                 m_bb_d11.Reset();
                 m_pending_bb_wait_v2 = 0;
                 m_midframe_seen_this_frame = false;
@@ -1801,6 +1807,7 @@ namespace d3d12_proxy
                     release_backbuffers_locked();
                     return false;
                 }
+                g_active_bb_d11.store(m_bb_d11.Get(), std::memory_order_release);
                 return true;
             }
 
@@ -2371,6 +2378,8 @@ namespace d3d12_proxy
                 for (ComPtr<ID3D12Resource> &bb : m_real_bbs)
                     (void)bb.Detach();
                 m_real_bbs.clear();
+                if (g_active_bb_d11.load(std::memory_order_relaxed) == m_bb_d11.Get())
+                    g_active_bb_d11.store(nullptr, std::memory_order_release);
                 (void)m_bb_d11.Detach();
                 (void)m_bb_d12.Detach();
                 (void)m_fence12_d11.Detach();
@@ -2489,6 +2498,11 @@ namespace d3d12_proxy
             proxy->on_midframe_before_backbuffer_write();
     }
 
+    ID3D11Texture2D *get_backbuffer_d11_raw() noexcept
+    {
+        return g_active_bb_d11.load(std::memory_order_acquire);
+    }
+
     bool is_frame_gen_active()
     {
         SwapChainProxy *proxy = g_active_proxy.load(std::memory_order_acquire);
@@ -2514,6 +2528,7 @@ namespace d3d12_proxy
     {
         // 2026-12-20（Stage B，loader-lock 安全）：无锁原子置位 + exchange 活动代理 + Detach 全部 ComPtr。
         g_exiting.store(true, std::memory_order_release);
+        g_active_bb_d11.store(nullptr, std::memory_order_release);
         SwapChainProxy *proxy = g_active_proxy.exchange(nullptr, std::memory_order_acq_rel);
         if (proxy != nullptr)
             proxy->detach_for_process_exit();

@@ -16558,6 +16558,10 @@ void STDMETHODCALLTYPE hooked_draw(ID3D11DeviceContext *context, UINT vertex_cou
     if (nameplate_probe::is_skip_active() && nameplate_probe::should_skip_draw(context))
         return;
 #endif
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    if (vertex_count == 3 && ngx_dlssg::is_ui_capture_armed())
+        ngx_dlssg::on_draw3_candidate(context, d3d12_proxy::get_backbuffer_d11_raw());
+#endif
     // 2026-12-18（NPC 名牌分流）：与 hooked_draw_indexed 同构的非索引绘制分流判断。
     if (vertex_count != 3)
     {

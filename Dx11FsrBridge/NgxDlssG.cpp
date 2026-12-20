@@ -61,6 +61,7 @@ using Microsoft::WRL::ComPtr;
 constexpr std::uint32_t kDefaultNgxAppId = 231313132u;
 constexpr std::uint32_t kDxgiFormatR16G16Float = 34u; // DXGI_FORMAT_R16G16_FLOAT
 constexpr std::uint32_t kDxgiFormatR32Float = 41u;    // DXGI_FORMAT_R32_FLOAT
+constexpr std::uint32_t kDxgiFormatR8Unorm = 61u;     // DXGI_FORMAT_R8_UNORM
 
 // 2026-12-20（Stage B，回调解耦）：与 ngx::DlssgPoolSnapshot 字段顺序/类型逐项一致。
 // 为什么不 include NgxBackend.h：本模块运行期 API 不依赖其他模块新增符号，而 PoolExportFn
@@ -140,6 +141,8 @@ struct FrameDimsCache
     std::uint32_t display_w = 0;
     std::uint32_t display_h = 0;
     std::uint32_t hudless_fmt = 0;
+    std::uint32_t uialpha_fmt = 0;
+    std::uint64_t pool_epoch = 0;
 };
 
 struct SharedD12CacheEntry
@@ -150,6 +153,7 @@ struct SharedD12CacheEntry
     std::uint32_t w = 0;
     std::uint32_t h = 0;
     std::uint32_t fmt = 0;
+    std::uint64_t gen = 0;
 };
 
 struct RetiredResource
@@ -242,6 +246,12 @@ std::mutex g_control_mutex;
 // 2026-12-20（DLSS-G Y 轴翻转）：g_flip_mutex 也是叶子锁（仅保护翻转 CS / 翻转后共享纹理 UAV / 源 SRV），
 // 持有期间绝不调 D3DCompile、COM Create* 或 COM Release，且不与 g_control_mutex / g_pre_overlay_mutex 嵌套。
 std::mutex g_flip_mutex;
+// 2026-12-20（DLSS-G Preset B UIAlpha）：g_uialpha_mutex 同样严格作为叶子锁，
+// 持有期间绝不取 g_control_mutex / g_pre_overlay_mutex / g_flip_mutex，也不做 COM Release。
+std::mutex g_uialpha_mutex;
+std::atomic<bool> g_ui_capture_armed { false };
+std::atomic<std::uint32_t> g_uialpha_opt_fail_streak { 0 };
+std::atomic<bool> g_uialpha_sticky_disabled { false };
 
 std::atomic<PoolExportFn> g_pool_exporter { nullptr };
 std::atomic<void *> g_pool_exporter_user { nullptr };
@@ -264,9 +274,27 @@ bool g_hudless_valid = false;
 std::uint32_t g_hudless_w = 0;
 std::uint32_t g_hudless_h = 0;
 std::uint32_t g_hudless_fmt = 0;
+const void *g_hudless_src_output_ptr = nullptr;
 OutSrvCacheEntry g_out_srv_cache[kOutSrvCacheSlots];
 std::uint64_t g_out_srv_clock = 0;
 std::uint64_t g_out_srv_generation = 0;
+
+// DLSS-G Preset B UIAlpha 缓存与逐帧状态（仅由 g_uialpha_mutex 保护）
+ID3D11Device *g_uialpha_device = nullptr;
+ComPtr<ID3D11ComputeShader> g_uialpha_cs;
+bool g_uialpha_hlsl_compile_failed = false;
+bool g_uialpha_cs_dev_failed = false;
+ComPtr<ID3D11Texture2D> g_uialpha_d11;
+ComPtr<ID3D11UnorderedAccessView> g_uialpha_uav;
+std::uint64_t g_uialpha_epoch = 0;
+std::uint32_t g_uialpha_w = 0;
+std::uint32_t g_uialpha_h = 0;
+std::uint64_t g_uialpha_generation = 0;
+const void *g_uialpha_expected_output = nullptr;
+std::uint64_t g_uialpha_expected_epoch = 0;
+std::uint32_t g_uialpha_expected_w = 0;
+std::uint32_t g_uialpha_expected_h = 0;
+bool g_uialpha_frame_ready = false;
 
 // DLSS-G 输入 Y 轴翻转缓存（仅由 g_flip_mutex 保护）
 ID3D11Device *g_flip_device = nullptr;
@@ -302,6 +330,8 @@ std::uint64_t g_last_v_post = 0;
 SharedD12CacheEntry g_d12_depth;
 SharedD12CacheEntry g_d12_motion;
 SharedD12CacheEntry g_d12_hudless;
+SharedD12CacheEntry g_d12_uialpha;
+bool g_uialpha_tagged_prev = false;
 std::vector<RetiredResource> g_retired;
 
 // Streamline 加载/初始化状态（仅 init 路径，受 std::call_once 同步）
@@ -1034,6 +1064,26 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 )";
 
+// 2026-12-20（DLSS-G Preset B UIAlpha）：
+// 实测原神 2D UI 离屏 RT 的 alpha 通道采用 SrcAlpha=ZERO / DestAlpha=INV_SRC_ALPHA 混合，
+// 存储的是透射率（transmittance = 1 - UI_alpha），且 RT 与 BackBuffer 垂直翻转。
+// 本 CS 翻转 Y 轴并取 alpha = saturate(1.0 - a) 写入 R8_UNORM 共享纹理供 DLSS-G UIR 使用。
+constexpr char kFlipUiAlphaHlsl[] = R"(
+Texture2D<float4> in_ui : register(t0);
+RWTexture2D<unorm float> out_alpha : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint w = 0;
+    uint h = 0;
+    out_alpha.GetDimensions(w, h);
+    if (id.x >= w || id.y >= h)
+        return;
+    int3 src = int3(id.x, h - 1u - id.y, 0);
+    out_alpha[id.xy] = saturate(1.0f - in_ui.Load(src).a);
+}
+)";
+
 enum class CsCompileResult
 {
     Ok,
@@ -1461,6 +1511,7 @@ void invalidate_hudless_cache()
     {
         std::lock_guard<std::mutex> lock(g_pre_overlay_mutex);
         g_hudless_valid = false;
+        g_hudless_src_output_ptr = nullptr;
         ++g_hudless_generation;
         ++g_out_srv_generation;
         old_hudless.Attach(g_hudless_d11.Detach());
@@ -1478,6 +1529,107 @@ void invalidate_hudless_cache()
         g_out_srv_clock = 0;
     }
     // old_hudless / old_hudless_uav / old_out_srv 在锁外析构释放
+}
+
+bool ensure_uialpha_shader(ID3D11Device *dev, ComPtr<ID3D11ComputeShader> &out_cs)
+{
+    out_cs.Reset();
+    if (dev == nullptr || g_exiting.load(std::memory_order_acquire))
+        return false;
+    ComPtr<ID3D11ComputeShader> old_cs;
+    ComPtr<ID3D11Texture2D> old_tex;
+    ComPtr<ID3D11UnorderedAccessView> old_uav;
+    {
+        std::lock_guard<std::mutex> lock(g_uialpha_mutex);
+        if (g_uialpha_hlsl_compile_failed || g_exiting.load(std::memory_order_relaxed))
+            return false;
+        if (g_uialpha_device != dev)
+        {
+            old_cs.Attach(g_uialpha_cs.Detach());
+            old_tex.Attach(g_uialpha_d11.Detach());
+            old_uav.Attach(g_uialpha_uav.Detach());
+            g_uialpha_device = dev;
+            g_uialpha_cs_dev_failed = false;
+            g_uialpha_epoch = 0;
+            g_uialpha_w = 0;
+            g_uialpha_h = 0;
+            g_uialpha_frame_ready = false;
+            ++g_uialpha_generation;
+        }
+        if (g_uialpha_cs_dev_failed)
+            return false;
+        if (g_uialpha_cs)
+        {
+            out_cs = g_uialpha_cs;
+            return true;
+        }
+    }
+    // old_cs / old_tex / old_uav 在锁外析构释放
+    ComPtr<ID3D11ComputeShader> created_cs;
+    const CsCompileResult rc =
+        compile_cs_hlsl(dev, kFlipUiAlphaHlsl, sizeof(kFlipUiAlphaHlsl) - 1,
+                        "ngx_dlssg_flip_ui_alpha", created_cs);
+    if (rc != CsCompileResult::Ok || !created_cs)
+    {
+        {
+            std::lock_guard<std::mutex> lock(g_uialpha_mutex);
+            if (g_uialpha_device == dev && !g_exiting.load(std::memory_order_relaxed))
+            {
+                if (rc == CsCompileResult::CompileFailed)
+                    g_uialpha_hlsl_compile_failed = true;
+                else
+                    g_uialpha_cs_dev_failed = true;
+            }
+        }
+        log_msg(1, std::string("ngx_dlssg uialpha_shader_create_failed rc=") +
+                       std::to_string(static_cast<int>(rc)));
+        return false;
+    }
+    bool committed = false;
+    {
+        std::lock_guard<std::mutex> lock(g_uialpha_mutex);
+        if (!g_exiting.load(std::memory_order_relaxed) && !g_uialpha_hlsl_compile_failed &&
+            !g_uialpha_cs_dev_failed && g_uialpha_device == dev)
+        {
+            if (!g_uialpha_cs)
+                g_uialpha_cs.Attach(created_cs.Detach());
+            if (g_uialpha_cs)
+            {
+                out_cs = g_uialpha_cs;
+                committed = true;
+            }
+        }
+    }
+    return committed;
+}
+
+void invalidate_uialpha_cache(bool reset_shader = false)
+{
+    g_ui_capture_armed.store(false, std::memory_order_release);
+    ComPtr<ID3D11Texture2D> old_tex;
+    ComPtr<ID3D11UnorderedAccessView> old_uav;
+    ComPtr<ID3D11ComputeShader> old_cs;
+    {
+        std::lock_guard<std::mutex> lock(g_uialpha_mutex);
+        old_tex.Attach(g_uialpha_d11.Detach());
+        old_uav.Attach(g_uialpha_uav.Detach());
+        g_uialpha_epoch = 0;
+        g_uialpha_w = 0;
+        g_uialpha_h = 0;
+        ++g_uialpha_generation;
+        g_uialpha_expected_output = nullptr;
+        g_uialpha_expected_epoch = 0;
+        g_uialpha_expected_w = 0;
+        g_uialpha_expected_h = 0;
+        g_uialpha_frame_ready = false;
+        if (reset_shader)
+        {
+            old_cs.Attach(g_uialpha_cs.Detach());
+            g_uialpha_device = nullptr;
+            g_uialpha_cs_dev_failed = false;
+        }
+    }
+    // 旧 COM 对象在锁外析构释放；默认保留已编译的 CS 缓存，避免 suspend/状态切换触发 hooked_draw 内 D3DCompile
 }
 
 // ============================================================================
@@ -1511,12 +1663,13 @@ void sweep_retired_locked(std::vector<ComPtr<ID3D12Resource>> &to_destroy)
 
 bool open_shared_d3d12_locked(SharedD12CacheEntry &entry, ID3D11Texture2D *src_d11,
                               std::uint64_t epoch, std::uint32_t w, std::uint32_t h,
-                              std::uint32_t fmt, ComPtr<ID3D12Resource> &out_resource)
+                              std::uint32_t fmt, ComPtr<ID3D12Resource> &out_resource,
+                              std::uint64_t gen = 0)
 {
     if (g_native_d12 == nullptr || src_d11 == nullptr)
         return false;
     if (entry.resource && entry.d11_texture == src_d11 && entry.epoch == epoch &&
-        entry.w == w && entry.h == h && entry.fmt == fmt)
+        entry.w == w && entry.h == h && entry.fmt == fmt && entry.gen == gen)
     {
         out_resource = entry.resource;
         return true;
@@ -1556,6 +1709,7 @@ bool open_shared_d3d12_locked(SharedD12CacheEntry &entry, ID3D11Texture2D *src_d
     entry.w = w;
     entry.h = h;
     entry.fmt = fmt;
+    entry.gen = gen;
     out_resource = entry.resource;
     return true;
 }
@@ -1617,7 +1771,8 @@ void fill_sl_constants(const ConstantsData &cd, sl::Constants &sc) noexcept
 sl::DLSSGOptions build_dlssg_options(sl::DLSSGMode mode, const SwapchainDescSnapshot &sc,
                                      std::uint32_t render_w, std::uint32_t render_h,
                                      std::uint32_t display_w, std::uint32_t display_h,
-                                     std::uint32_t hudless_fmt) noexcept
+                                     std::uint32_t hudless_fmt,
+                                     std::uint32_t uialpha_fmt = 0u) noexcept
 {
     sl::DLSSGOptions opts {};
     opts.mode = mode;
@@ -1635,6 +1790,12 @@ sl::DLSSGOptions build_dlssg_options(sl::DLSSGMode mode, const SwapchainDescSnap
     opts.depthBufferFormat = kDxgiFormatR32Float;
     // 2026-12-20（Stage B）：不支持/关闭时显式置 0（DXGI_FORMAT_UNKNOWN），不残留上帧格式。
     opts.hudLessBufferFormat = hudless_fmt;
+    opts.uiBufferFormat = uialpha_fmt;
+    // 2026-12-20（DLSS-G Preset B）：HUDless 与 UIAlpha 均就绪且 eOn 时开启 UIR。
+    opts.enableUserInterfaceRecomposition =
+        (mode == sl::DLSSGMode::eOn && hudless_fmt != 0u && uialpha_fmt != 0u)
+            ? sl::Boolean::eTrue
+            : sl::Boolean::eFalse;
     opts.onErrorCallback = &sl_api_error_callback;
     return opts;
 }
@@ -1659,6 +1820,7 @@ void best_effort_options_off() noexcept
 
 void latch_disabled(const char *reason, int res) noexcept
 {
+    g_ui_capture_armed.store(false, std::memory_order_release);
     bool newly = false;
     {
         std::lock_guard<std::mutex> lock(g_control_mutex);
@@ -2004,6 +2166,10 @@ void on_swapchain_created(void *d3d11_device, void *d3d12_native_dev,
             retire_entry(g_d12_depth);
             retire_entry(g_d12_motion);
             retire_entry(g_d12_hudless);
+            retire_entry(g_d12_uialpha);
+            g_uialpha_tagged_prev = false;
+            g_uialpha_opt_fail_streak.store(0, std::memory_order_relaxed);
+            g_uialpha_sticky_disabled.store(false, std::memory_order_release);
 
             old_d11.Attach(g_d3d11_device.Detach());
             old_d12.Attach(g_native_d12.Detach());
@@ -2047,8 +2213,9 @@ void on_swapchain_created(void *d3d11_device, void *d3d12_native_dev,
     }
 
     g_active.store(true, std::memory_order_release);
-    // 在 g_control_mutex 之外清理 HUDLess 缓存（叶子锁，无嵌套）。
+    // 在 g_control_mutex 之外清理 HUDLess / UIAlpha 缓存（叶子锁，无嵌套）。
     invalidate_hudless_cache();
+    invalidate_uialpha_cache();
 
     log_msg(3, "ngx_dlssg activated size=" + std::to_string(log_w) + "x" +
                    std::to_string(log_h) + " fmt=" + std::to_string(log_fmt) +
@@ -2083,9 +2250,11 @@ void on_upscale_submit(const void *input, void *context) noexcept
     // 2) 锁外读取 HUDLess 缓存（g_pre_overlay_mutex 叶子锁，仅拷贝纯内存字段/强引用）。
     ComPtr<ID3D11Texture2D> hudless_d11;
     std::uint64_t hudless_epoch = 0;
+    std::uint64_t hudless_gen = 0;
     std::uint32_t hudless_w = 0;
     std::uint32_t hudless_h = 0;
     std::uint32_t hudless_fmt = 0;
+    const void *hudless_src_output_ptr = nullptr;
     bool hudless_valid = false;
     {
         std::lock_guard<std::mutex> lock(g_pre_overlay_mutex);
@@ -2094,9 +2263,11 @@ void on_upscale_submit(const void *input, void *context) noexcept
             hudless_d11 = g_hudless_d11;
             hudless_valid = true;
             hudless_epoch = g_hudless_epoch;
+            hudless_gen = g_hudless_generation;
             hudless_w = g_hudless_w;
             hudless_h = g_hudless_h;
             hudless_fmt = g_hudless_fmt;
+            hudless_src_output_ptr = g_hudless_src_output_ptr;
         }
     }
 
@@ -2183,7 +2354,6 @@ void on_upscale_submit(const void *input, void *context) noexcept
     ComPtr<ID3D12Resource> local_depth;
     ComPtr<ID3D12Resource> local_motion;
     ComPtr<ID3D12Resource> local_hudless;
-    SwapchainDescSnapshot sc_desc;
     std::uint32_t snap_rw = 0;
     std::uint32_t snap_rh = 0;
     std::uint32_t snap_dw = 0;
@@ -2224,7 +2394,7 @@ void on_upscale_submit(const void *input, void *context) noexcept
                 if (!hudless_matches ||
                     !open_shared_d3d12_locked(g_d12_hudless, hudless_d11.Get(), hudless_epoch,
                                               hudless_w, hudless_h, hudless_fmt,
-                                              local_hudless))
+                                              local_hudless, hudless_gen))
                 {
                     // 缓存与快照不一致或共享打不开：降级为不带 HUDLess（不阻断 DLSS-G 主链）。
                     hudless_valid = false;
@@ -2245,7 +2415,6 @@ void on_upscale_submit(const void *input, void *context) noexcept
             else
             {
                 accepted = true;
-                sc_desc = g_swapchain_desc;
                 snap_rw = snap.render_w != 0u ? snap.render_w
                                               : static_cast<std::uint32_t>(ci.render_w);
                 snap_rh = snap.render_h != 0u ? snap.render_h
@@ -2260,6 +2429,8 @@ void on_upscale_submit(const void *input, void *context) noexcept
                 g_last_dims.display_h = snap_dh;
                 g_last_dims.hudless_fmt =
                     (hudless_valid && local_hudless && snap_typed_fmt != 0u) ? snap_typed_fmt : 0u;
+                g_last_dims.pool_epoch = snap.pool_epoch;
+                g_last_dims.uialpha_fmt = 0u;
             }
         }
     }
@@ -2341,17 +2512,33 @@ void on_upscale_submit(const void *input, void *context) noexcept
         return;
     }
 
-    // slDLSSGSetOptions(eOn, numFramesToGenerate=1, flags=eRetainResourcesWhenOff)。
-    const std::uint32_t hudless_fmt_opt =
-        (hudless_valid && local_hudless && snap_typed_fmt != 0u) ? snap_typed_fmt : 0u;
-    sl::DLSSGOptions dopt = build_dlssg_options(sl::DLSSGMode::eOn, sc_desc, snap_rw, snap_rh,
-                                                snap_dw, snap_dh, hudless_fmt_opt);
-    r = se_sl_dlssg_set_options(g_feature_fns.dlssg_set_options, &vp, &dopt);
-    if (r != sl::Result::eOk)
+    // slDLSSGSetOptions 移至 on_present_pre 的 3D 分支调用：需要等本帧最终合成 Draw(3)
+    // 捕获 UIAlpha 之后才能确定 uiBufferFormat / enableUserInterfaceRecomposition。
+    // 此处设置 UIAlpha 捕获预期并武装 hooked_draw 的 Draw(3) 探针。
+    const bool can_arm_ui_capture = !g_uialpha_sticky_disabled.load(std::memory_order_acquire) &&
+                                    !g_exiting.load(std::memory_order_acquire) &&
+                                    hudless_valid && local_hudless && snap_typed_fmt != 0u &&
+                                    hudless_src_output_ptr != nullptr &&
+                                    snap.display_w != 0u && snap.display_h != 0u;
     {
-        latch_disabled("set_options_on_failed", static_cast<int>(r));
-        return;
+        std::lock_guard<std::mutex> lock(g_uialpha_mutex);
+        g_uialpha_frame_ready = false;
+        if (can_arm_ui_capture)
+        {
+            g_uialpha_expected_output = hudless_src_output_ptr;
+            g_uialpha_expected_epoch = snap.pool_epoch;
+            g_uialpha_expected_w = snap.display_w;
+            g_uialpha_expected_h = snap.display_h;
+        }
+        else
+        {
+            g_uialpha_expected_output = nullptr;
+            g_uialpha_expected_epoch = 0;
+            g_uialpha_expected_w = 0;
+            g_uialpha_expected_h = 0;
+        }
     }
+    g_ui_capture_armed.store(can_arm_ui_capture, std::memory_order_release);
 
     // slPCLSetMarker(0,1,2)：PCL 标记为诊断性质，非 eOk 仅限频记录，不锁存关闭。
     if (g_feature_fns.pcl_set_marker != nullptr)
@@ -2452,6 +2639,7 @@ void on_post_dispatch_pre_overlay(void *context, void *output_target) noexcept
         if (cache_hit)
         {
             g_hudless_valid = true;
+            g_hudless_src_output_ptr = output_target;
             local_hudless = g_hudless_d11;
             local_hudless_uav = g_hudless_uav;
         }
@@ -2545,6 +2733,7 @@ void on_post_dispatch_pre_overlay(void *context, void *output_target) noexcept
                 g_hudless_h = snap.display_h;
                 g_hudless_fmt = typed_fmt;
                 g_hudless_valid = true;
+                g_hudless_src_output_ptr = output_target;
                 ++g_hudless_generation;
                 committed = true;
             }
@@ -2696,9 +2885,249 @@ void on_post_dispatch_pre_overlay(void *context, void *output_target) noexcept
     om_guard.restore();
 }
 
+bool is_ui_capture_armed() noexcept
+{
+    return g_ui_capture_armed.load(std::memory_order_relaxed);
+}
+
+void on_draw3_candidate(void *context, void *backbuffer_tex) noexcept
+{
+    if (!g_ui_capture_armed.load(std::memory_order_acquire) ||
+        !g_active.load(std::memory_order_acquire) ||
+        g_disabled.load(std::memory_order_acquire) ||
+        g_exiting.load(std::memory_order_acquire) ||
+        context == nullptr || backbuffer_tex == nullptr)
+        return;
+
+    const void *expected_output = nullptr;
+    std::uint64_t expected_epoch = 0;
+    std::uint32_t expected_w = 0;
+    std::uint32_t expected_h = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_uialpha_mutex);
+        expected_output = g_uialpha_expected_output;
+        expected_epoch = g_uialpha_expected_epoch;
+        expected_w = g_uialpha_expected_w;
+        expected_h = g_uialpha_expected_h;
+    }
+    if (expected_output == nullptr || expected_w == 0u || expected_h == 0u)
+    {
+        g_ui_capture_armed.store(false, std::memory_order_release);
+        return;
+    }
+
+    ID3D11DeviceContext *ctx = static_cast<ID3D11DeviceContext *>(context);
+
+    // 确认 RTV[0] == 代理共享后缓冲。
+    ID3D11RenderTargetView *raw_rtv0 = nullptr;
+    ctx->OMGetRenderTargets(1, &raw_rtv0, nullptr);
+    ComPtr<ID3D11RenderTargetView> rtv0;
+    rtv0.Attach(raw_rtv0);
+    if (!rtv0)
+        return;
+    {
+        ComPtr<ID3D11Resource> rt_res;
+        rtv0->GetResource(rt_res.GetAddressOf());
+        if (!rt_res || rt_res.Get() != backbuffer_tex)
+            return;
+    }
+
+    // 确认 PS SRV[0] == 2D UI 离屏 RT，且 PS SRV[1] == 本帧 output_target。
+    ID3D11ShaderResourceView *raw_srvs[2] = { nullptr, nullptr };
+    ctx->PSGetShaderResources(0, 2, raw_srvs);
+    ComPtr<ID3D11ShaderResourceView> srv0;
+    ComPtr<ID3D11ShaderResourceView> srv1;
+    srv0.Attach(raw_srvs[0]);
+    srv1.Attach(raw_srvs[1]);
+    if (!srv0 || !srv1)
+        return;
+    {
+        ComPtr<ID3D11Resource> s1_res;
+        srv1->GetResource(s1_res.GetAddressOf());
+        if (!s1_res || s1_res.Get() != expected_output)
+            return;
+    }
+    ComPtr<ID3D11Resource> s0_res;
+    srv0->GetResource(s0_res.GetAddressOf());
+    if (!s0_res || s0_res.Get() == expected_output || s0_res.Get() == backbuffer_tex)
+        return;
+
+    // 校验 UI 源 SRV 与纹理描述。
+    D3D11_SHADER_RESOURCE_VIEW_DESC sdesc {};
+    srv0->GetDesc(&sdesc);
+    if (sdesc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D ||
+        sdesc.Texture2D.MostDetailedMip != 0u ||
+        ui_src_srv_format(static_cast<std::uint32_t>(sdesc.Format)) == 0u)
+        return;
+    ComPtr<ID3D11Texture2D> ui_tex;
+    if (FAILED(s0_res.As(&ui_tex)) || !ui_tex)
+        return;
+    D3D11_TEXTURE2D_DESC tdesc {};
+    ui_tex->GetDesc(&tdesc);
+    if (tdesc.Width != expected_w || tdesc.Height != expected_h ||
+        tdesc.MipLevels != 1u || tdesc.ArraySize != 1u ||
+        tdesc.SampleDesc.Count != 1u ||
+        (tdesc.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0u ||
+        ui_src_srv_format(static_cast<std::uint32_t>(tdesc.Format)) == 0u)
+        return;
+
+    // 已锁定本帧唯一合成 Draw(3)，立即解除武装防止同帧重复捕获。
+    g_ui_capture_armed.store(false, std::memory_order_release);
+
+    // 取 D3D11 设备（不持任何模块锁调用）。
+    ComPtr<ID3D11Device> d3d11_device;
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        d3d11_device = g_d3d11_device;
+    }
+    if (!d3d11_device)
+    {
+        ID3D11Device *dev = nullptr;
+        ctx->GetDevice(&dev);
+        if (dev != nullptr)
+            d3d11_device.Attach(dev);
+    }
+    if (!d3d11_device)
+        return;
+
+    // 准备 UIAlpha CS 与 R8_UNORM 共享纹理/UAV（0x802）。
+    ComPtr<ID3D11ComputeShader> local_cs;
+    if (!ensure_uialpha_shader(d3d11_device.Get(), local_cs) || !local_cs)
+        return;
+    if (g_exiting.load(std::memory_order_acquire))
+        return;
+
+    ComPtr<ID3D11Texture2D> local_uialpha_d11;
+    ComPtr<ID3D11UnorderedAccessView> local_uialpha_uav;
+    bool tex_hit = false;
+    std::uint64_t gen_start = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_uialpha_mutex);
+        gen_start = g_uialpha_generation;
+        if (g_uialpha_d11 && g_uialpha_uav && g_uialpha_device == d3d11_device.Get() &&
+            g_uialpha_epoch == expected_epoch && g_uialpha_w == expected_w &&
+            g_uialpha_h == expected_h)
+        {
+            local_uialpha_d11 = g_uialpha_d11;
+            local_uialpha_uav = g_uialpha_uav;
+            tex_hit = true;
+        }
+    }
+    if (!tex_hit)
+    {
+        D3D11_TEXTURE2D_DESC td {};
+        td.Width = expected_w;
+        td.Height = expected_h;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.SampleDesc.Quality = 0;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+        td.CPUAccessFlags = 0;
+        td.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+
+        ComPtr<ID3D11Texture2D> created_tex;
+        const HRESULT hr =
+            d3d11_device->CreateTexture2D(&td, nullptr, created_tex.GetAddressOf());
+        if (FAILED(hr) || !created_tex)
+        {
+            static std::atomic<std::uint32_t> s_ua_create_fail { 0 };
+            const std::uint32_t n = s_ua_create_fail.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 4u || (n % 256u) == 0u)
+            {
+                log_msg(2, "ngx_dlssg uialpha_create_failed hr=" +
+                               std::to_string(static_cast<std::uint32_t>(hr)) + " size=" +
+                               std::to_string(expected_w) + "x" + std::to_string(expected_h));
+            }
+            return;
+        }
+
+        D3D11_UNORDERED_ACCESS_VIEW_DESC ud {};
+        ud.Format = DXGI_FORMAT_R8_UNORM;
+        ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+        ComPtr<ID3D11UnorderedAccessView> created_uav;
+        const HRESULT uhr = d3d11_device->CreateUnorderedAccessView(
+            created_tex.Get(), &ud, created_uav.GetAddressOf());
+        if (FAILED(uhr) || !created_uav)
+        {
+            static std::atomic<std::uint32_t> s_ua_uav_fail { 0 };
+            const std::uint32_t n = s_ua_uav_fail.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 4u || (n % 256u) == 0u)
+            {
+                log_msg(2, "ngx_dlssg uialpha_uav_failed hr=" +
+                               std::to_string(static_cast<std::uint32_t>(uhr)));
+            }
+            return;
+        }
+
+        local_uialpha_d11 = created_tex;
+        local_uialpha_uav = created_uav;
+        ComPtr<ID3D11Texture2D> old_tex;
+        ComPtr<ID3D11UnorderedAccessView> old_uav;
+        bool committed = false;
+        {
+            std::lock_guard<std::mutex> lock(g_uialpha_mutex);
+            if (g_uialpha_generation == gen_start && !g_exiting.load(std::memory_order_relaxed))
+            {
+                old_tex.Attach(g_uialpha_d11.Detach());
+                old_uav.Attach(g_uialpha_uav.Detach());
+                g_uialpha_d11.Attach(created_tex.Detach());
+                g_uialpha_uav.Attach(created_uav.Detach());
+                g_uialpha_device = d3d11_device.Get();
+                g_uialpha_epoch = expected_epoch;
+                g_uialpha_w = expected_w;
+                g_uialpha_h = expected_h;
+                ++g_uialpha_generation;
+                committed = true;
+            }
+        }
+        if (!committed)
+            return;
+    }
+    if (!local_uialpha_d11 || !local_uialpha_uav)
+        return;
+    if (g_exiting.load(std::memory_order_acquire))
+        return;
+
+    // 派发 UIAlpha CS（不触碰 OM/PS/VS/IA/RS/DSS/Blend，不影响紧随其后的 Draw(3)）。
+    ctx->CSSetShader(local_cs.Get(), nullptr, 0);
+    ID3D11ShaderResourceView *cs_srvs[1] = { srv0.Get() };
+    ctx->CSSetShaderResources(0, 1, cs_srvs);
+    ID3D11UnorderedAccessView *cs_uavs[1] = { local_uialpha_uav.Get() };
+    ctx->CSSetUnorderedAccessViews(0, 1, cs_uavs, nullptr);
+    ctx->Dispatch((expected_w + 7u) / 8u, (expected_h + 7u) / 8u, 1u);
+    ID3D11UnorderedAccessView *null_uavs[1] = { nullptr };
+    ctx->CSSetUnorderedAccessViews(0, 1, null_uavs, nullptr);
+    ID3D11ShaderResourceView *null_srvs[1] = { nullptr };
+    ctx->CSSetShaderResources(0, 1, null_srvs);
+    ctx->CSSetShader(nullptr, nullptr, 0);
+
+    bool ready = false;
+    {
+        std::lock_guard<std::mutex> lock(g_uialpha_mutex);
+        if (!g_exiting.load(std::memory_order_relaxed) &&
+            g_uialpha_d11 == local_uialpha_d11 && g_uialpha_w == expected_w &&
+            g_uialpha_h == expected_h && g_uialpha_epoch == expected_epoch)
+        {
+            g_uialpha_frame_ready = true;
+            ready = true;
+        }
+    }
+    if (ready)
+    {
+        NGX_DLSSG_LOG_ONCE(3, dlssg_uialpha_captured,
+                           std::string("ngx_dlssg uialpha_captured w=") +
+                               std::to_string(expected_w) + " h=" +
+                               std::to_string(expected_h));
+    }
+}
+
 void on_present_pre(void *proxy_swapchain) noexcept
 {
     (void)proxy_swapchain;
+    g_ui_capture_armed.store(false, std::memory_order_release);
     if (!g_active.load(std::memory_order_acquire) ||
         g_disabled.load(std::memory_order_acquire) ||
         g_exiting.load(std::memory_order_acquire))
@@ -2759,7 +3188,17 @@ void on_present_pre(void *proxy_swapchain) noexcept
             return;
         ft = new_ft;
 
-        // 非 3D 帧：slSetConstants(reset=true) → clear_tags（清 3 个 tag，每项 .resource=nullptr）
+        {
+            std::lock_guard<std::mutex> lock(g_uialpha_mutex);
+            g_uialpha_frame_ready = false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_control_mutex);
+            g_uialpha_tagged_prev = false;
+            g_last_dims.uialpha_fmt = 0u;
+        }
+
+        // 非 3D 帧：slSetConstants(reset=true) → clear_tags（清 4 个 tag，每项 .resource=nullptr）
         //           → slDLSSGSetOptions(eOff, numFramesToGenerate=1, flags=eRetainResourcesWhenOff)
         //           → slPCLSetMarker(0..4)。
         const SwapchainDescSnapshot sc_desc = copy_swapchain_desc();
@@ -2781,16 +3220,18 @@ void on_present_pre(void *proxy_swapchain) noexcept
         if (act.clear_tags)
         {
             // 2026-12-20（Stage B）：v2.14.16 无 slClearTagList；移除 tag 需
-            // 传 3 个 ResourceTag 且每项 .resource=nullptr，绝不能传 tags=nullptr, numResources=3。
-            sl::ResourceTag tags[3] = {
+            // 传 4 个 ResourceTag 且每项 .resource=nullptr，绝不能传 tags=nullptr, numResources=4。
+            sl::ResourceTag tags[4] = {
                 sl::ResourceTag(nullptr, sl::kBufferTypeDepth,
                                 sl::ResourceLifecycle::eValidUntilPresent, nullptr),
                 sl::ResourceTag(nullptr, sl::kBufferTypeMotionVectors,
                                 sl::ResourceLifecycle::eValidUntilPresent, nullptr),
                 sl::ResourceTag(nullptr, sl::kBufferTypeHUDLessColor,
                                 sl::ResourceLifecycle::eValidUntilPresent, nullptr),
+                sl::ResourceTag(nullptr, sl::kBufferTypeUIAlpha,
+                                sl::ResourceLifecycle::eValidUntilPresent, nullptr),
             };
-            (void)se_sl_set_tag_for_frame(g_core.set_tag_for_frame, ft, &vp, tags, 3u);
+            (void)se_sl_set_tag_for_frame(g_core.set_tag_for_frame, ft, &vp, tags, 4u);
         }
 
         sl::DLSSGOptions dopt =
@@ -2818,7 +3259,149 @@ void on_present_pre(void *proxy_swapchain) noexcept
     }
     else
     {
-        // 3D 帧：token 已在 on_upscale_submit 取得；仅补 PCL 3,4。
+        // 3D 帧：token 已在 on_upscale_submit 取得；消费本帧 UIAlpha 捕获结果，
+        // 按需打 kBufferTypeUIAlpha tag 并调用 slDLSSGSetOptions(eOn)，再补 PCL 3,4。
+        ComPtr<ID3D11Texture2D> local_uialpha_d11;
+        std::uint64_t ua_epoch = 0;
+        std::uint64_t ua_gen = 0;
+        std::uint32_t ua_w = 0;
+        std::uint32_t ua_h = 0;
+        bool ua_ready = false;
+        {
+            std::lock_guard<std::mutex> lock(g_uialpha_mutex);
+            if (g_uialpha_frame_ready && g_uialpha_d11)
+            {
+                local_uialpha_d11 = g_uialpha_d11;
+                ua_epoch = g_uialpha_epoch;
+                ua_gen = g_uialpha_generation;
+                ua_w = g_uialpha_w;
+                ua_h = g_uialpha_h;
+                ua_ready = true;
+            }
+            g_uialpha_frame_ready = false;
+        }
+        if (ft == nullptr)
+            return;
+
+        SwapchainDescSnapshot sc_desc {};
+        FrameDimsCache dims {};
+        ComPtr<ID3D12Resource> local_uialpha_d12;
+        bool need_clear_uialpha = false;
+        bool uialpha_open_failed = false;
+        {
+            std::lock_guard<std::mutex> lock(g_control_mutex);
+            if (g_disabled.load(std::memory_order_relaxed) ||
+                g_exiting.load(std::memory_order_relaxed))
+                return;
+            sc_desc = g_swapchain_desc;
+            dims = g_last_dims;
+            if (ua_ready && local_uialpha_d11 && dims.hudless_fmt != 0u &&
+                ua_epoch == dims.pool_epoch && ua_w == dims.display_w &&
+                ua_h == dims.display_h && dims.display_w != 0u && dims.display_h != 0u)
+            {
+                if (!open_shared_d3d12_locked(g_d12_uialpha, local_uialpha_d11.Get(),
+                                              ua_epoch, ua_w, ua_h, kDxgiFormatR8Unorm,
+                                              local_uialpha_d12, ua_gen))
+                {
+                    local_uialpha_d12.Reset();
+                    uialpha_open_failed = true;
+                }
+            }
+            need_clear_uialpha = (!local_uialpha_d12 && g_uialpha_tagged_prev);
+            g_uialpha_tagged_prev = (local_uialpha_d12 != nullptr);
+            g_last_dims.uialpha_fmt = local_uialpha_d12 ? kDxgiFormatR8Unorm : 0u;
+        }
+        if (uialpha_open_failed)
+        {
+            static std::atomic<std::uint32_t> s_ua_open_fail { 0 };
+            const std::uint32_t n = s_ua_open_fail.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 4u || (n % 256u) == 0u)
+                log_msg(2, "ngx_dlssg uialpha_open_shared_failed");
+        }
+
+        sl::Extent ext_display { 0, 0, dims.display_w, dims.display_h };
+        sl::Resource r_uialpha(sl::ResourceType::eTex2d, local_uialpha_d12.Get(),
+                               D3D12_RESOURCE_STATE_COMMON);
+        bool uialpha_ok = (local_uialpha_d12 != nullptr);
+        if (local_uialpha_d12)
+        {
+            sl::ResourceTag ua_tag(&r_uialpha, sl::kBufferTypeUIAlpha,
+                                   sl::ResourceLifecycle::eValidUntilPresent, &ext_display);
+            const sl::Result ua_res =
+                se_sl_set_tag_for_frame(g_core.set_tag_for_frame, ft, &vp, &ua_tag, 1u);
+            if (ua_res != sl::Result::eOk)
+            {
+                static std::atomic<std::uint32_t> s_ua_tag_fail { 0 };
+                const std::uint32_t n = s_ua_tag_fail.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 4u || (n % 256u) == 0u)
+                {
+                    log_msg(2, std::string("ngx_dlssg uialpha_tag_failed res=") +
+                                   std::to_string(static_cast<int>(ua_res)));
+                }
+                uialpha_ok = false;
+                {
+                    std::lock_guard<std::mutex> lock(g_control_mutex);
+                    g_uialpha_tagged_prev = false;
+                    g_last_dims.uialpha_fmt = 0u;
+                }
+            }
+        }
+        else if (need_clear_uialpha)
+        {
+            sl::ResourceTag clear_ua(nullptr, sl::kBufferTypeUIAlpha,
+                                     sl::ResourceLifecycle::eValidUntilPresent, nullptr);
+            (void)se_sl_set_tag_for_frame(g_core.set_tag_for_frame, ft, &vp, &clear_ua, 1u);
+        }
+
+        if (g_feature_fns.dlssg_set_options != nullptr)
+        {
+            const std::uint32_t ua_fmt_opt = uialpha_ok ? kDxgiFormatR8Unorm : 0u;
+            sl::DLSSGOptions dopt = build_dlssg_options(
+                sl::DLSSGMode::eOn, sc_desc, dims.render_w, dims.render_h,
+                dims.display_w, dims.display_h, dims.hudless_fmt, ua_fmt_opt);
+            sl::Result rr =
+                se_sl_dlssg_set_options(g_feature_fns.dlssg_set_options, &vp, &dopt);
+            if (rr == sl::Result::eOk)
+            {
+                if (uialpha_ok)
+                    g_uialpha_opt_fail_streak.store(0, std::memory_order_relaxed);
+            }
+            else if (uialpha_ok)
+            {
+                static std::atomic<std::uint32_t> s_ua_opt_fail { 0 };
+                const std::uint32_t n = s_ua_opt_fail.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 4u || (n % 256u) == 0u)
+                {
+                    log_msg(2, std::string("ngx_dlssg uialpha_set_options_failed res=") +
+                                   std::to_string(static_cast<int>(rr)));
+                }
+                const std::uint32_t streak =
+                    g_uialpha_opt_fail_streak.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (streak >= 3u && !g_uialpha_sticky_disabled.exchange(true, std::memory_order_acq_rel))
+                {
+                    log_msg(2, "ngx_dlssg uialpha_sticky_disabled streak=3");
+                }
+                sl::ResourceTag clear_ua(nullptr, sl::kBufferTypeUIAlpha,
+                                         sl::ResourceLifecycle::eValidUntilPresent, nullptr);
+                (void)se_sl_set_tag_for_frame(g_core.set_tag_for_frame, ft, &vp, &clear_ua, 1u);
+                {
+                    std::lock_guard<std::mutex> lock(g_control_mutex);
+                    g_uialpha_tagged_prev = false;
+                    g_last_dims.uialpha_fmt = 0u;
+                }
+                // 回退一次 Preset A（无 UIAlpha / 无 UIR），不直接锁存关闭。
+                sl::DLSSGOptions fallback_opt = build_dlssg_options(
+                    sl::DLSSGMode::eOn, sc_desc, dims.render_w, dims.render_h,
+                    dims.display_w, dims.display_h, dims.hudless_fmt, 0u);
+                rr = se_sl_dlssg_set_options(g_feature_fns.dlssg_set_options, &vp, &fallback_opt);
+            }
+            if (rr != sl::Result::eOk)
+            {
+                latch_disabled("set_options_on_failed", static_cast<int>(rr));
+                return;
+            }
+        }
+
         if (ft != nullptr && g_feature_fns.pcl_set_marker != nullptr)
         {
             for (std::size_t i = 0; i < act.pcl_count; ++i)
@@ -2935,7 +3518,8 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
             was_3d ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff, sc_desc,
             was_3d ? dims.render_w : 0u, was_3d ? dims.render_h : 0u,
             was_3d ? dims.display_w : 0u, was_3d ? dims.display_h : 0u,
-            was_3d ? dims.hudless_fmt : 0u);
+            was_3d ? dims.hudless_fmt : 0u,
+            was_3d ? dims.uialpha_fmt : 0u);
         sl::DLSSGState st {};
         const sl::ViewportHandle vp(0);
         const sl::Result st_res = (g_feature_fns.dlssg_get_state != nullptr)
@@ -2997,25 +3581,30 @@ void on_suspend_pre(const char *reason) noexcept
         act = g_frame_sm.on_suspend_pre();
         ft = g_cur_token;
         g_cur_token = nullptr;
+        g_uialpha_tagged_prev = false;
+        g_last_dims.uialpha_fmt = 0u;
     }
 
-    // 使本帧 HUDLess 缓存失效（叶子锁，不持 control 锁）。
+    // 使本帧 HUDLess / UIAlpha 缓存失效（叶子锁，不持 control 锁）。
     invalidate_hudless_cache();
+    invalidate_uialpha_cache();
 
     const sl::ViewportHandle vp(0);
     if (ft != nullptr)
     {
         if (act.clear_tags)
         {
-            sl::ResourceTag tags[3] = {
+            sl::ResourceTag tags[4] = {
                 sl::ResourceTag(nullptr, sl::kBufferTypeDepth,
                                 sl::ResourceLifecycle::eValidUntilPresent, nullptr),
                 sl::ResourceTag(nullptr, sl::kBufferTypeMotionVectors,
                                 sl::ResourceLifecycle::eValidUntilPresent, nullptr),
                 sl::ResourceTag(nullptr, sl::kBufferTypeHUDLessColor,
                                 sl::ResourceLifecycle::eValidUntilPresent, nullptr),
+                sl::ResourceTag(nullptr, sl::kBufferTypeUIAlpha,
+                                sl::ResourceLifecycle::eValidUntilPresent, nullptr),
             };
-            (void)se_sl_set_tag_for_frame(g_core.set_tag_for_frame, ft, &vp, tags, 3u);
+            (void)se_sl_set_tag_for_frame(g_core.set_tag_for_frame, ft, &vp, tags, 4u);
         }
         ConstantsInput ci {};
         ci.reset = true;
@@ -3109,7 +3698,10 @@ void on_state_post(bool ok, std::uint32_t w, std::uint32_t h,
     }
 
     if (invalidate_hudless)
+    {
         invalidate_hudless_cache();
+        invalidate_uialpha_cache();
+    }
 
     if (ok)
     {
@@ -3151,9 +3743,15 @@ void on_destroy() noexcept
             to_destroy.push_back(std::move(g_d12_motion.resource));
         if (g_d12_hudless.resource)
             to_destroy.push_back(std::move(g_d12_hudless.resource));
+        if (g_d12_uialpha.resource)
+            to_destroy.push_back(std::move(g_d12_uialpha.resource));
         g_d12_depth = SharedD12CacheEntry {};
         g_d12_motion = SharedD12CacheEntry {};
         g_d12_hudless = SharedD12CacheEntry {};
+        g_d12_uialpha = SharedD12CacheEntry {};
+        g_uialpha_tagged_prev = false;
+        g_uialpha_opt_fail_streak.store(0, std::memory_order_relaxed);
+        g_uialpha_sticky_disabled.store(false, std::memory_order_release);
         for (auto &rr : g_retired)
             to_destroy.push_back(std::move(rr.resource));
         g_retired.clear();
@@ -3164,9 +3762,10 @@ void on_destroy() noexcept
         old_d11.Attach(g_d3d11_device.Detach());
         old_d12.Attach(g_native_d12.Detach());
     }
-    // 锁外释放全部资源与 HUDLess 缓存（g_pre_overlay_mutex 单独获取，无嵌套）。
+    // 锁外释放全部资源与 HUDLess / UIAlpha 缓存（叶子锁单独获取，无嵌套）。
     invalidate_hudless_cache();
     invalidate_flip_cache();
+    invalidate_uialpha_cache(true);
 }
 
 void detach_on_process_exit() noexcept
@@ -3187,6 +3786,8 @@ void detach_on_process_exit() noexcept
             (void)g_d12_depth.resource.Detach();
             (void)g_d12_motion.resource.Detach();
             (void)g_d12_hudless.resource.Detach();
+            (void)g_d12_uialpha.resource.Detach();
+            g_uialpha_tagged_prev = false;
             for (auto &rr : g_retired)
                 (void)rr.resource.Detach();
             g_retired.clear();
@@ -3218,6 +3819,26 @@ void detach_on_process_exit() noexcept
             (void)g_src_depth_srv.Detach();
             (void)g_src_motion_srv.Detach();
             g_flip_device = nullptr;
+        }
+    }
+    g_ui_capture_armed.store(false, std::memory_order_release);
+    {
+        std::unique_lock<std::mutex> lock(g_uialpha_mutex, std::try_to_lock);
+        if (lock.owns_lock())
+        {
+            (void)g_uialpha_cs.Detach();
+            (void)g_uialpha_d11.Detach();
+            (void)g_uialpha_uav.Detach();
+            g_uialpha_device = nullptr;
+            g_uialpha_epoch = 0;
+            g_uialpha_w = 0;
+            g_uialpha_h = 0;
+            ++g_uialpha_generation;
+            g_uialpha_expected_output = nullptr;
+            g_uialpha_expected_epoch = 0;
+            g_uialpha_expected_w = 0;
+            g_uialpha_expected_h = 0;
+            g_uialpha_frame_ready = false;
         }
     }
 }
