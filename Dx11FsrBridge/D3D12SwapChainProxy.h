@@ -93,6 +93,7 @@ namespace d3d12_proxy
         OutputSizeFn on_size = nullptr;
         ProxyDestroyFn on_destroy = nullptr;
         bool enable_frame_gen = false;
+        bool enable_hudless = false;
         std::wstring fg_dll_dir;
         StreamlineHooks streamline {};
     };
@@ -147,4 +148,19 @@ namespace d3d12_proxy
     // 遵循 Streamline 契约在 D3D12 设备/交换链仍存活时关停插件）→ 释放代理 D3D12/DXGI 资源
     //（不 delete 代理对象）。
     void shutdown_before_process_exit(void (*before_d3d12_release)() = nullptr) noexcept;
+
+    // 2026-12-20（Phase 2B）：查询 4K HUD-less 共享抓帧是否已就绪；未启用时仅一次 relaxed 原子读。
+    bool is_hudless_enabled();
+
+    // 2026-12-20（Phase 2B）：追踪当前 RTV[0] 是否绑定代理后缓冲 m_bb_d11（16 槽指针缓存，命中零 COM）。
+    void on_om_set_render_targets(UINT count, ID3D11RenderTargetView *const *rtvs);
+
+    // 2026-12-20（Phase 2B）：热路径快判——仅在“超分已派发待抓帧 && 后缓冲已绑定”时返回 true。
+    bool should_capture_hudless_now();
+
+    // 2026-12-20（Phase 2B）：复核当前 3 顶点 draw 是否以不透明全屏视口写入 m_bb_d11。
+    bool verify_hudless_draw_target(ID3D11DeviceContext *context);
+
+    // 2026-12-20（Phase 2B）：在后缓冲合成 draw 刚完成、UI draw 开始前拷贝 m_bb_d11 到 4 槽共享环。
+    void capture_hudless_after_draw(ID3D11DeviceContext *context, bool indexed);
 }

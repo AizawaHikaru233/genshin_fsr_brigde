@@ -257,6 +257,8 @@ struct Config
     // 2026-12-20（Stage B，NGX DLSS-G Phase 1）：opt-in 开关（默认 false/off）；仅 NGX 后端 +
     // NVIDIA RTX 且预检通过时启用 Streamline DLSS-G 与 D3D12 代理，失败 fail-open 回退原生。
     bool ngx_dlssg_on = false;
+    // 2026-12-20（Phase 2B 真 4K HUD-less 抓帧）：仅在 Ffx12FrameGen=1 时生效，默认 1。
+    bool ffx12_frame_gen_hudless = true;
     // Experimental native-LDR test: rewrite only full-resolution RTV|SRV targets.
     bool native_ldr_final_target_unorm = false;
     // Compresses the spoofed HDR backbuffer to the SDR display range immediately
@@ -4936,6 +4938,10 @@ void load_config()
     // D3D12 交换链代理），0（默认）= 关。按 §二.7 与 package.ini / Deploy-Bridge.ps1 同步。
     g_config.ffx12_frame_gen =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12FrameGen", 0, config_path.c_str()) != 0;
+    // 2026-12-20（Phase 2B 真 4K HUD-less 抓帧）：仅在 Ffx12FrameGen=1 时生效；1（默认）= 开启，
+    // 0 = 关闭（便于单变量 A/B 对比 UI 边缘清晰度与帧率）。
+    g_config.ffx12_frame_gen_hudless =
+        GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12FrameGenHudless", 1, config_path.c_str()) != 0;
     // 输入颜色零拷贝（2026-11-28，L2 #24② Stage 1）：1 = 游戏颜色纹理直接跨 API 共享、
     // 跳过输入 CopyResource；0（默认）= 完全走既有拷贝路径（与改动前逐字节一致）。
     // 默认值必须与发布 ini（Dx11FsrBridge.package.ini 的 Ffx12ZeroCopy=0）一致。
@@ -9885,6 +9891,9 @@ void STDMETHODCALLTYPE hooked_om_set_render_targets(ID3D11DeviceContext *context
     // 2026-12-18（NPC 名牌分流）：必须在 release_on_demand 早退之前同步当前 RTV[0] 归属。
     if (g_config.nameplate_overlay_split)
         nameplate_overlay::on_om_set_render_targets(count, rtvs, dsv);
+    // 2026-12-20（Phase 2B 真 4K HUD-less 抓帧）：同步追踪代理后缓冲绑定（未启用时仅一次原子读）。
+    if (d3d12_proxy::is_hudless_enabled())
+        d3d12_proxy::on_om_set_render_targets(count, rtvs);
 #if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
     if (g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state)
     {
@@ -9930,6 +9939,8 @@ void STDMETHODCALLTYPE hooked_om_set_render_targets_and_uavs(
     ensure_context_device_texture_hook(context);
     if (g_config.nameplate_overlay_split)
         nameplate_overlay::on_om_set_render_targets(render_target_count, render_targets, depth_stencil);
+    if (d3d12_proxy::is_hudless_enabled())
+        d3d12_proxy::on_om_set_render_targets(render_target_count, render_targets);
     if (g_config.dx11_on12_swapchain)
     {
         ResourceInfo first_target {};
@@ -16623,7 +16634,13 @@ void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT in
     final_scene_snapshot_boundary =
         matches_final_scene_boundary(index_count, true, final_scene_snapshot_frame);
 #endif
+    const bool hudless_capture_this_draw =
+        (index_count == 3 && !g_internal_bridge_dispatch &&
+         d3d12_proxy::should_capture_hudless_now() &&
+         d3d12_proxy::verify_hudless_draw_target(context));
     g_original_draw_indexed(context, index_count, start_index_location, base_vertex_location);
+    if (hudless_capture_this_draw)
+        d3d12_proxy::capture_hudless_after_draw(context, true);
     // 2026-12-18（NPC 名牌分流）：必须在原生 draw 之后合成，避免被原生 FSR2 输出覆写擦掉。
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
     composite_fallback_if_pending(target_draw_info ? &*target_draw_info : nullptr);
@@ -16794,7 +16811,13 @@ void STDMETHODCALLTYPE hooked_draw(ID3D11DeviceContext *context, UINT vertex_cou
     final_scene_snapshot_boundary =
         matches_final_scene_boundary(vertex_count, false, final_scene_snapshot_frame);
 #endif
+    const bool hudless_capture_this_draw =
+        (vertex_count == 3 && !g_internal_bridge_dispatch &&
+         d3d12_proxy::should_capture_hudless_now() &&
+         d3d12_proxy::verify_hudless_draw_target(context));
     g_original_draw(context, vertex_count, start_vertex_location);
+    if (hudless_capture_this_draw)
+        d3d12_proxy::capture_hudless_after_draw(context, false);
     // 2026-12-18（NPC 名牌分流）：必须在原生 draw 之后合成，避免被原生 FSR2 输出覆写擦掉。
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
     if (g_config.nameplate_overlay_split && target_draw_info)
@@ -17198,14 +17221,17 @@ void install_context_hooks(ID3D11DeviceContext *context)
         });
     }
     // 2026-12-18（NPC 名牌分流）：只额外挂 OMSetRenderTargets* 两个槽位同步 RTV[0] 归属；
+    // 2026-12-20（Phase 2B）：Ffx12FrameGen && Ffx12FrameGenHudless 同样需要追踪后缓冲绑定。
     // 不因本功能挂回 PSSetShaderResources / PSSetConstantBuffers / RSSetViewports 三个高频钩子。
-    if (!release_on_demand_minimal || g_config.nameplate_overlay_split)
+    const bool need_hudless_rtv_hook =
+        g_config.ffx12_frame_gen && g_config.ffx12_frame_gen_hudless;
+    if (!release_on_demand_minimal || g_config.nameplate_overlay_split || need_hudless_rtv_hook)
     {
         patches.emplace_back(k_idx_om_set_render_targets,
                              reinterpret_cast<void *>(&hooked_om_set_render_targets));
     }
     if (!release_on_demand_minimal || g_config.dx11_on12_swapchain ||
-        g_config.nameplate_overlay_split)
+        g_config.nameplate_overlay_split || need_hudless_rtv_hook)
     {
         patches.emplace_back(k_idx_om_set_render_targets_and_uavs,
                              reinterpret_cast<void *>(&hooked_om_set_render_targets_and_uavs));
@@ -19073,6 +19099,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             // 与 Streamline 互斥：NgxDlssg 生效时不启用 FFX FrameGen 交换链。
             const bool want_fg = g_config.ffx12_frame_gen && !dlssg_streamline_allowed;
             cb.enable_frame_gen = want_fg;
+            cb.enable_hudless = want_fg && g_config.ffx12_frame_gen_hudless;
             cb.fg_dll_dir = g_module_dir.wstring();
             bool handled_proxy = false;
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)

@@ -95,6 +95,7 @@ $configValues = [ordered]@{
     'Ffx12GpuInterop'           = '1'
     'Ffx12D3D12SwapChain'       = '0'   # 2026-12-20：共享 BackBuffer D3D12 Flip SwapChain 代理（Phase 1 帧生成前置，默认 0）
     'Ffx12FrameGen'             = '0'   # 2026-12-20：原生 FidelityFX 帧生成（Phase 2A，默认 0；隐含启用 D3D12 交换链代理）
+    'Ffx12FrameGenHudless'      = '1'   # 2026-12-20：原生帧生成真 4K HUD-less 抓帧（Phase 2B，默认 1；仅 Ffx12FrameGen=1 时生效）
     'Fsr2FastStateTracking'     = '1'   # 学到目标 PS hash 后旁路状态镜像钩子（必须为 1）
     # ---- 5. 画面参数（已按本游戏调优，勿改）/ Frame parameters ----
     # 运动解码：**必须为 1**。2026-09-18 实测 Ffx12MotionDecode=0（raw 变体）会**大幅加剧闪烁**
