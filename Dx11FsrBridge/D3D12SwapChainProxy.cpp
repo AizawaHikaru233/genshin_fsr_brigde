@@ -277,12 +277,6 @@ namespace d3d12_proxy
                     LARGE_INTEGER freq {};
                     if (SUCCEEDED(QueryPerformanceFrequency(&freq)) && freq.QuadPart > 0)
                         m_prof_qpc_freq = static_cast<UINT64>(freq.QuadPart);
-                    D3D11_QUERY_DESC qd11 {};
-                    qd11.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
-                    (void)m_d11_dev->CreateQuery(&qd11, &m_d11_ts_disjoint);
-                    qd11.Query = D3D11_QUERY_TIMESTAMP;
-                    (void)m_d11_dev->CreateQuery(&qd11, &m_d11_ts_begin);
-                    (void)m_d11_dev->CreateQuery(&qd11, &m_d11_ts_end);
                     D3D12_QUERY_HEAP_DESC qhd {};
                     qhd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
                     qhd.Count = 2;
@@ -1376,10 +1370,7 @@ namespace d3d12_proxy
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                 m_d12_ts_readback.Reset();
                 m_d12_ts_heap.Reset();
-                m_d11_ts_end.Reset();
-                m_d11_ts_begin.Reset();
-                m_d11_ts_disjoint.Reset();
-                m_d11_ts_inflight = false;
+                m_d12_ts_inflight = false;
                 m_d12_ts_inflight = false;
 #endif
                 m_d11_ctx4.Reset();
@@ -1446,10 +1437,6 @@ namespace d3d12_proxy
             std::atomic<HRESULT> m_last_present_hr { S_OK };
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
             // 2026-12-20：Diag 1/256 帧采样剖析（Release 构型不展开，零开销）。
-            ComPtr<ID3D11Query> m_d11_ts_disjoint;
-            ComPtr<ID3D11Query> m_d11_ts_begin;
-            ComPtr<ID3D11Query> m_d11_ts_end;
-            bool m_d11_ts_inflight = false;
             ComPtr<ID3D12QueryHeap> m_d12_ts_heap;
             ComPtr<ID3D12Resource> m_d12_ts_readback;
             UINT64 m_d12_ts_freq = 0;
