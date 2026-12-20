@@ -166,6 +166,7 @@ struct CameraPose
 bool install_projection_setter(std::uint64_t exe_base, const Config &cfg);
 bool projection_ready();
 bool projection_w2c_resolved();
+std::uint32_t projection_w2c_offset();
 std::uint64_t projection_generation();
 std::size_t projection_matrix(float *out, std::size_t capacity, std::uint64_t *camera_ptr);
 bool latest_camera_pose(CameraPose &out);

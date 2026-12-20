@@ -2074,8 +2074,9 @@ void main(uint3 tid : SV_DispatchThreadID)
                                 prep.cameraForward[0] = job.fg.camera_pose_valid ? job.fg.camera_forward[0] : 0.0f;
                                 prep.cameraForward[1] = job.fg.camera_pose_valid ? job.fg.camera_forward[1] : 0.0f;
                                 prep.cameraForward[2] = job.fg.camera_pose_valid ? job.fg.camera_forward[2] : 1.0f;
-                                if (m_cb.log && m_fg_pose_logs < 3 &&
-                                    (fg_frame_id == 1 || fg_frame_id == 60 || fg_frame_id == 120))
+                                if (m_cb.log && m_fg_pose_logs < 4 &&
+                                    (fg_frame_id == 1 || fg_frame_id == 600 ||
+                                     fg_frame_id == 1200 || fg_frame_id == 1800))
                                 {
                                     ++m_fg_pose_logs;
                                     m_cb.log("d3d12_proxy_fg_pose fid=" + std::to_string(fg_frame_id) +

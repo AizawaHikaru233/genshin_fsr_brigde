@@ -20476,17 +20476,20 @@ void initialize()
             if (il2cpp_callsite::install_projection_setter(exe_base, hook_cfg))
             {
                 const int w2c_ok = il2cpp_callsite::projection_w2c_resolved() ? 1 : 0;
+                const std::uint32_t w2c_off = il2cpp_callsite::projection_w2c_offset();
                 if (want_proj_for_fg)
                 {
                     LOG_INFO(blog::cat::upscale, "ffx12_projection_hook_installed va=" +
                         hex64(exe_base + hook_cfg.projection_setter_rva) +
-                        " w2c=" + std::to_string(w2c_ok));
+                        " w2c=" + std::to_string(w2c_ok) +
+                        " w2c_off=" + hex64(w2c_off));
                 }
                 else
                 {
                     LOG_DEBUG(blog::cat::upscale, "ffx12_projection_hook_installed va=" +
                         hex64(exe_base + hook_cfg.projection_setter_rva) +
-                        " w2c=" + std::to_string(w2c_ok));
+                        " w2c=" + std::to_string(w2c_ok) +
+                        " w2c_off=" + hex64(w2c_off));
                 }
             }
             else if (want_proj_for_fg)
