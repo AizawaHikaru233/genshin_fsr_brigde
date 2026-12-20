@@ -4,7 +4,7 @@
 // NGX 参数规格表与编译期类型映射 —— header-only（2026-12-07 从 NgxParamGuard.h 拆出）。
 // 本头只依赖 <cstddef> 与 third_party/ngx/nvsdk_ngx_params.h（零 <windows.h>/<d3d11.h> 依赖），
 // NgxParamGuard.h 显式 #include 本头以保持下游调用方零改动。
-// 本头已登记为 NgxShapeGuardTest.cpp 的 kFiles[10]（F_PARAMSPEC_H），供 T-15 校验 28 条规格表。
+// 本头已登记为 NgxShapeGuardTest.cpp 的 kFiles[10]（F_PARAMSPEC_H），供 T-15 校验 29 条规格表。
 
 #include <cstddef>
 
@@ -58,7 +58,7 @@ consteval bool same_name(const char *a, const char *b)
     return a[i] == '\0' && b[i] == '\0';
 }
 
-// 28 个参数各一个表项。名字必须用宏，不得改写成字符串字面量：宏与 NgxBackend.cpp 的调用点共享
+// 29 个参数各一个表项。名字必须用宏，不得改写成字符串字面量：宏与 NgxBackend.cpp 的调用点共享
 //   同一份定义，字面量会造出第二份名字副本。
 inline constexpr ParamSpec kParamWidth{NVSDK_NGX_Parameter_Width, ParamKind::u32};
 static_assert(same_name(kParamWidth.name, NVSDK_NGX_Parameter_Width), "表项名与宏必须一致");
@@ -130,6 +130,10 @@ static_assert(same_name(kParamBiasCurrentColorMask.name, NVSDK_NGX_Parameter_DLS
               "表项名与宏必须一致");
 inline constexpr ParamSpec kParamRtxValue{NVSDK_NGX_Parameter_RTXValue, ParamKind::i32};
 static_assert(same_name(kParamRtxValue.name, NVSDK_NGX_Parameter_RTXValue), "表项名与宏必须一致");
+inline constexpr ParamSpec kParamIndicatorInvertYAxis{
+    NVSDK_NGX_Parameter_DLSS_Indicator_Invert_Y_Axis, ParamKind::i32};
+static_assert(same_name(kParamIndicatorInvertYAxis.name, NVSDK_NGX_Parameter_DLSS_Indicator_Invert_Y_Axis),
+              "表项名与宏必须一致");
 
 template <ParamKind K>
 struct KindValue;

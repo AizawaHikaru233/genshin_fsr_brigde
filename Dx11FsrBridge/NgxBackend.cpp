@@ -6841,7 +6841,7 @@ static StepResult dispatch_step_params(DispatchContext &c)
     const ffx12::FrameInput &in = c.in;
     NgxInstance &inst = *c.inst;
     const D3D11_TEXTURE2D_DESC &cdesc = c.cdesc;
-    // ---- 第 10 步：写 §3.9.1 的 15–17 项逐帧参数（协议 A：**不重写创建期七项**，§3.9.1a）----
+    // ---- 第 10 步：写 §3.9.1 的 16–18 项逐帧参数（协议 A：**不重写创建期七项**，§3.9.1a）----
     // ★★ 顺序硬约束（§3.7.1 约束 2）：本步绑的是 inst.* 的**资源**，第 7-9 步写入的是这些
     //    资源的**内容**。颠倒不报错，但 NGX 读到上一帧/未初始化内容 ⇒「静止正常、一动就糊」。
     // ★★ 第 1-4 项一律经 set_frame_params_batch 内的 set_raw_checked<表项> 以 ID3D11Resource * 写入
@@ -6891,7 +6891,7 @@ static StepResult dispatch_step_params(DispatchContext &c)
                      );
     }
 
-    // 2026-12-20：将本帧 15–17 项参数写入合并为单次 noinline 批量 SEH 包装调用，
+    // 2026-12-20：将本帧 16–18 项参数写入合并为单次 noinline 批量 SEH 包装调用，
     // 消除每帧十余次独立包装调用、gr 清零、粘滞位原子读与宏判断；编译期表项类型校验与
     // 异常键名归因（failed_key）保留在 NgxParamGuard.h::set_frame_params_batch 内。
     // 值口径与原条款一致：jitter 为像素单位直接透传；reset 由 map_reset 求得；几何尺寸取当前实例
@@ -6917,6 +6917,8 @@ static StepResult dispatch_step_params(DispatchContext &c)
         inst.rh,
         1.0f,
         in.pre_exposure,
+        // 2026-12-20（DLSS 超分指示器垂直翻转）：原神离屏 RT 相对 SwapChain BackBuffer 上下镜像。
+        1,
         g_dt_enabled,
         in.frame_time_delta_ms,
         use_reactive_param,

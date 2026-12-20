@@ -2854,8 +2854,8 @@ bool check_t14(const Sources &src, Ctx &c)
 //     DLSS_Get_Dynamic_Max/Min_Render_Width/Height）不在 28 条表里，纳入会造假红
 //     （Sharpness 的 Get 已于 2026-12-04 删除，不再有调用点）；
 //     OutWidth / OutHeight 两处（在 query_dlss_optimal_range）已改走 get_typed，纳入 g2/g3。
-// 实测（2026-12-20）：39 处 set_* 调用（18 处 set_typed + 4 处 set_tex 本地外壳 +
-//   17 处 set_frame_params_batch 内的 set_raw_checked）、28 个表项、28 个 pair；已无裸 set_u32/set_i32/set_f32 写点。
+// 实测（2026-12-20）：40 处 set_* 调用（18 处 set_typed + 4 处 set_tex 本地外壳 +
+//   18 处 set_frame_params_batch 内的 set_raw_checked）、29 个表项、29 个 pair；已无裸 set_u32/set_i32/set_f32 写点。
 // 2026-12-03（§29 第 2 件）：另固定 7 处 get_typed（diag_check_create_params 5 + query_dlss_optimal_range 2，
 //   2026-12-05 由 5 增至 7），由 kExpectedGetTypedCalls 钉住。
 // P2 注意：若改成别的写法（先取函数指针再调用等），必须同步改相应正则（共 10 个 std::regex 对象：
@@ -2876,12 +2876,12 @@ constexpr size_t kExpectedGetTypedCalls = 7;
 // Set 侧调用点的期望计数（T-15 b 腿，2026-12-05 增；2026-12-20 随批量写入更新）：
 //   set_typed 18 处（apply_render_preset 6 + create_feature 8 + query_dlss_optimal_range 4）；
 //   set_tex 4 处（create_feature 4；dispatch 侧已并入 set_frame_params_batch）；
-//   set_frame_params_batch 内 set_raw_checked 17 处（dispatch 12 非 tex + 5 tex）。
+//   set_frame_params_batch 内 set_raw_checked 18 处（dispatch 13 非 tex + 5 tex）。
 //   为什么三个数分开钉：code_matches 是四侧之和，一侧漏一处会被别处掩盖；
 //   各自一个计数，才等价于 Get 侧 g2 的那颗牙。
 constexpr size_t kExpectedSetTypedCalls = 18;
 constexpr size_t kExpectedTexSetTypedCalls = 4;
-constexpr size_t kExpectedBatchSetCalls = 17;
+constexpr size_t kExpectedBatchSetCalls = 18;
 
 bool check_t15(const Sources &src, Ctx &c)
 {

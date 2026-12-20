@@ -44,7 +44,7 @@
 // 走真实厂商头，不本地复刻（SDS §11.1 第 5 条：路径相对 Dx11FsrBridge/）。
 // PFN_NVSDK_NGX_DLSS_GetOptimalSettingsCallback 由 nvsdk_ngx_defs.h:550 定义，params.h 已 include 它。
 #include "third_party/ngx/nvsdk_ngx_params.h"
-#include "NgxParamSpec.h" // ParamKind / ParamSpec / 28 条 kParam* 表项 / KindValue
+#include "NgxParamSpec.h" // ParamKind / ParamSpec / 29 条 kParam* 表项 / KindValue
 
 // 出参：严格 POD（4 个标量，无构造/析构），可以安全穿过 SEH 边界，也不触发 C2712。
 struct NgxGuardResult
@@ -640,7 +640,7 @@ inline __declspec(noinline) NVSDK_NGX_Result guarded_optimal_cb(PFN_NVSDK_NGX_DL
 // ---- 第 10 个：逐帧参数批量写入（2026-12-20）----
 
 // 2026-12-20：逐帧参数批量写入的 POD 载荷，供 set_frame_params_batch 在单个 __try 帧内一次写完
-// （15 必选 + 2 可选；纯标量与裸指针，无构造/析构，满足 MSVC C2712 SEH 约束）。
+// （16 必选 + 2 可选；纯标量与裸指针，无构造/析构，满足 MSVC C2712 SEH 约束）。
 struct FrameParamBatch
 {
     ID3D11Resource *color;
@@ -658,6 +658,7 @@ struct FrameParamBatch
     unsigned int subrect_height;
     float exposure_scale;
     float pre_exposure;
+    int indicator_invert_y_axis;
     bool has_frame_time_delta;
     float frame_time_delta_in_msec;
     bool has_bias_current_color_mask;
@@ -738,6 +739,8 @@ inline __declspec(noinline) void set_frame_params_batch(NVSDK_NGX_Parameter *par
         set_raw_checked<kParamExposureScale>(param, batch->exposure_scale);
         cur_key = kParamPreExposure.name;
         set_raw_checked<kParamPreExposure>(param, batch->pre_exposure);
+        cur_key = kParamIndicatorInvertYAxis.name;
+        set_raw_checked<kParamIndicatorInvertYAxis>(param, batch->indicator_invert_y_axis);
         if (batch->has_frame_time_delta)
         {
             cur_key = kParamFrameTimeDeltaInMsec.name;

@@ -2157,6 +2157,9 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
         set_u32(g_params, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, key.rw);
     params_ok &=
         set_u32(g_params, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, key.rh);
+    // 2026-12-20（DLSS 超分指示器垂直翻转）：原神离屏 RT 相对 SwapChain BackBuffer 上下镜像，
+    // 不设此键时 DLSS 超分调试指示器倒立在屏幕左上角（实机截图证据）。
+    params_ok &= set_i32(g_params, NVSDK_NGX_Parameter_DLSS_Indicator_Invert_Y_Axis, 1);
     if (g_render_preset > 0)
     {
         params_ok &= set_i32(g_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, g_render_preset);
@@ -3099,6 +3102,8 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64
         set_f32(g_params, NVSDK_NGX_Parameter_FrameTimeDeltaInMsec, in.frame_time_delta_ms);
     set_f32(g_params, NVSDK_NGX_Parameter_DLSS_Exposure_Scale, 1.0f);
     set_f32(g_params, NVSDK_NGX_Parameter_DLSS_Pre_Exposure, in.pre_exposure);
+    // 2026-12-20（DLSS 超分指示器垂直翻转）：确保 EvaluateFeature 每帧读到 Y 翻转标志。
+    set_i32(g_params, NVSDK_NGX_Parameter_DLSS_Indicator_Invert_Y_Axis, 1);
 
     if (g_param_guard_tripped.load(std::memory_order_acquire))
         return false;
