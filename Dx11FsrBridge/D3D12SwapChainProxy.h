@@ -19,6 +19,9 @@ namespace d3d12_proxy
     using LogFn = void (*)(const std::string &line);
     using HdrStateFn = void (*)(bool hdr10);
     using OutputSizeFn = void (*)(std::uint32_t width, std::uint32_t height);
+    // 2026-12-20：代理交换链销毁通知（不区分是否 Streamline 模式）。
+    // 用于在代理销毁时清空上层注入的共享外部 D3D12 设备绑定，避免悬空设备指针。
+    using ProxyDestroyFn = void (*)();
 
     using OrigCreateSwapChainForHwndFn = HRESULT (STDMETHODCALLTYPE *)(
         IDXGIFactory2 *,
@@ -88,6 +91,7 @@ namespace d3d12_proxy
         LogFn log = nullptr;
         HdrStateFn on_hdr = nullptr;
         OutputSizeFn on_size = nullptr;
+        ProxyDestroyFn on_destroy = nullptr;
         bool enable_frame_gen = false;
         std::wstring fg_dll_dir;
         StreamlineHooks streamline {};

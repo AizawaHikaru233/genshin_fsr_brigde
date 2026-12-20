@@ -1,0 +1,253 @@
+// Ngx12Backend.h —— D3D12 NGX（DLSS Super Resolution）后端，共享 D3D12SwapChainProxy 的 ID3D12Device。
+//
+// 2026-12-20：
+//   1) 既有 D3D11 NGX 后端在同时启用 D3D12 代理交换链（Streamline DLSS-G）与 OptiScaler
+//      EnableDlssInputs=auto + FGInput=dlssg 时，OptiScaler 会把 DX12 命令队列传入 D3D11
+//      GpuTime_Dx11 路径导致 0xC0000005 崩溃。本模块在共享的 ID3D12Device 上直接运行
+//      NVSDK_NGX_D3D12_* 超分，使 OptiScaler 同时看到 DLSSFeatureDx12 + DX12 SwapChain。
+//   2) 纯逻辑层全部 inline 且仅依赖标准 C++ 头（零 D3D / Win32 / NGX 依赖），供生产运行期
+//      （Ngx12Backend.cpp）与单测（Ngx12BackendTest.cpp）共用。
+//   3) 不修改 NgxBackend.cpp / NgxParamGuard.h / NgxParamSpec.h，保持既有守卫与账本零扰动。
+//   4) 运行期 ABI 与资源约束（2026-12-20 实测，RTX 4070 SUPER）：
+//      - 10 个 NVSDK_NGX_D3D12_* 导出绑定成功；Init_Ext / GetCapabilityParameters 成功；
+//      - D3D11 0x802 共享池（HDR FP16 fmt=10 flags=0x4B 与 SDR R10G10B10A2 fmt=24 flags=0xA）
+//        经 D3D12 NGX EvaluateFeature 往返像素一致、Debug Layer 0 error / 0 warning；
+//      - 共享 ID3D12Device 下 Streamline slSetD3DDevice 先于 Init_Ext 调用，配合双路径
+//        PathListInfo（DLSS + Streamline）可正常 CreateFeature，退出时不可先于 slShutdown
+//        调 Shutdown1（会 0xC0000005）。
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace ngx12
+{
+
+// ---- 纯逻辑层（零 D3D / Win32 / NGX 依赖，供单测穷举）----
+
+// DXGI 颜色格式 -> 同族 typed D3D12 格式（0 = 不支持，跳过该帧 fail-open）。
+// 2026-12-20：NGX D3D12 要求 typed 共享纹理；ID3D12Device::OpenSharedHandle 不接收格式参数，
+// 会直接继承 D3D11 共享纹理的格式，因此 D3D11 侧直接按映射后的 typed 格式建共享纹理
+// （23/24→24、27/28/29→28、90/87/91→87、9/10→10、26→26）。
+inline constexpr std::uint32_t typed_d12_color_format(std::uint32_t dxgi_fmt) noexcept
+{
+    switch (dxgi_fmt)
+    {
+    case 23u: // DXGI_FORMAT_R10G10B10A2_TYPELESS
+    case 24u: // DXGI_FORMAT_R10G10B10A2_UNORM
+        return 24u;
+    case 27u: // DXGI_FORMAT_R8G8B8A8_TYPELESS
+    case 28u: // DXGI_FORMAT_R8G8B8A8_UNORM
+    case 29u: // DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        return 28u;
+    case 90u: // DXGI_FORMAT_B8G8R8A8_TYPELESS
+    case 87u: // DXGI_FORMAT_B8G8R8A8_UNORM
+    case 91u: // DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        return 87u;
+    case 9u:  // DXGI_FORMAT_R16G16B16A16_TYPELESS
+    case 10u: // DXGI_FORMAT_R16G16B16A16_FLOAT
+        return 10u;
+    case 26u: // DXGI_FORMAT_R11G11B10_FLOAT
+        return 26u;
+    default:
+        return 0u;
+    }
+}
+
+struct PoolFormatResult
+{
+    bool ok = false;
+    std::uint32_t color_d12_fmt = 0;
+    std::uint32_t output_d12_fmt = 0;
+};
+
+// 决定 D3D12 共享颜色池的 typed 格式：
+//   - PQ 线性链激活时，color 与 output 统一为 R16G16B16A16_FLOAT(10)；
+//   - 否则按输入/输出各自同族映射；任一为 0 则整帧不支持（fail-open）。
+inline constexpr PoolFormatResult resolve_pool_formats(std::uint32_t in_color_fmt,
+                                                       std::uint32_t in_output_fmt,
+                                                       bool pq_linear_active) noexcept
+{
+    PoolFormatResult r {};
+    if (pq_linear_active)
+    {
+        r.ok = true;
+        r.color_d12_fmt = 10u;
+        r.output_d12_fmt = 10u;
+        return r;
+    }
+    const std::uint32_t cf = typed_d12_color_format(in_color_fmt);
+    const std::uint32_t of = typed_d12_color_format(in_output_fmt);
+    if (cf == 0u || of == 0u)
+        return r;
+    r.ok = true;
+    r.color_d12_fmt = cf;
+    r.output_d12_fmt = of;
+    return r;
+}
+
+struct UpscaleDims
+{
+    std::uint32_t uw = 0;
+    std::uint32_t uh = 0;
+    bool downsample_needed = false;
+};
+
+// 超分输出尺寸：upscale (rw<dw) / native (rw==dw) 用 display 尺寸；
+// 超采样 AA (rw>dw) 先按 render 尺寸输出再 Lanczos2 下采样到 display。
+inline constexpr UpscaleDims compute_upscale_dims(std::uint32_t rw, std::uint32_t rh,
+                                                  std::uint32_t dw, std::uint32_t dh) noexcept
+{
+    UpscaleDims out {};
+    if (rw == 0u || rh == 0u || dw == 0u || dh == 0u)
+        return out;
+    out.uw = (rw > dw) ? rw : dw;
+    out.uh = (rh > dh) ? rh : dh;
+    out.downsample_needed = (out.uw != dw || out.uh != dh);
+    return out;
+}
+
+struct PoolKey
+{
+    std::uint32_t rw = 0;
+    std::uint32_t rh = 0;
+    std::uint32_t uw = 0;
+    std::uint32_t uh = 0;
+    std::uint32_t dw = 0;
+    std::uint32_t dh = 0;
+    std::uint32_t color_fmt = 0;
+    std::uint32_t output_fmt = 0;
+    bool pq_linear = false;
+    bool use_reactive = false;
+    bool downsample_needed = false;
+};
+
+inline constexpr bool same_pool_key(const PoolKey &a, const PoolKey &b) noexcept
+{
+    return a.rw == b.rw && a.rh == b.rh && a.uw == b.uw && a.uh == b.uh && a.dw == b.dw &&
+           a.dh == b.dh && a.color_fmt == b.color_fmt && a.output_fmt == b.output_fmt &&
+           a.pq_linear == b.pq_linear && a.use_reactive == b.use_reactive &&
+           a.downsample_needed == b.downsample_needed;
+}
+
+// 原神 HDR10 交换链颜色族判定（R10G10B10A2_TYPELESS(23) / R10G10B10A2_UNORM(24)）。
+inline constexpr bool is_r10g10b10a2_family(std::uint32_t fmt) noexcept
+{
+    return fmt == 23u || fmt == 24u;
+}
+
+// CreateFeature 失败后允许重试的窄白名单（与 NgxBackend 同口径：仅 UnsupportedParameter）。
+inline constexpr bool is_retry_eligible_rc(std::uint32_t rc) noexcept
+{
+    return rc == 0xBAD00010u;
+}
+
+// 渲染预设合法值：0（关闭/默认）或 DLSS 预设字母编号 5..15（5=A 最新，15=旧档）；其余回退 0。
+inline constexpr int clamp_render_preset(int v) noexcept
+{
+    return (v == 0 || (v >= 5 && v <= 15)) ? v : 0;
+}
+
+// CreateFeature 失败后的重试判据（创建失败锁存）：
+//   - 从未失败：允许创建；
+//   - 非可重试失败（池/格式/共享句柄失败或非白名单 rc）：仅当池 key 或 flags 变化时才放行，
+//     避免相同输入每帧重复建池 + 阻塞 + 刷屏；
+//   - 可重试失败（UnsupportedParameter 0xBAD00010）：除 key/flags 变化外，还须距上次失败
+//     至少 min_interval_ms（默认 2000ms），防止瞬态参数失败导致每帧阻塞重试；
+//   - now_ms < fail_tick_ms 视为时钟回绕/异常，返回 false。
+inline constexpr bool should_retry_create(bool prev_failed, bool prev_retryable,
+                                         const PoolKey &prev_key, std::uint32_t prev_flags,
+                                         const PoolKey &cur_key, std::uint32_t cur_flags,
+                                         std::uint64_t fail_tick_ms, std::uint64_t now_ms,
+                                         std::uint64_t min_interval_ms = 2000u) noexcept
+{
+    if (!prev_failed)
+        return true;
+    const bool changed = !same_pool_key(prev_key, cur_key) || prev_flags != cur_flags;
+    if (!changed)
+        return false;
+    if (!prev_retryable)
+        return true;
+    if (now_ms < fail_tick_ms)
+        return false;
+    return (now_ms - fail_tick_ms) >= min_interval_ms;
+}
+
+// Provider 软失败重试预算：默认 12 次 × 5s = 60s，耗尽后置 g_release_all 避免无限退避等待。
+inline constexpr bool provider_retry_exhausted(std::uint32_t attempts,
+                                               std::uint32_t max_attempts = 12u) noexcept
+{
+    return attempts >= max_attempts;
+}
+
+// 全局放手位路由：外部 D3D12 设备存在时只看 Ngx12 的放手位，否则看 D3D11 Ngx 的放手位。
+inline constexpr bool route_select_release_all(bool external_d12_present,
+                                               bool ngx12_release_all,
+                                               bool ngx11_release_all) noexcept
+{
+    return external_d12_present ? ngx12_release_all : ngx11_release_all;
+}
+
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+
+} // namespace ngx12
+
+#include <string>
+#include <vector>
+
+struct ID3D11DeviceContext;
+struct ID3D12Device;
+
+namespace ffx12
+{
+struct FrameInput;
+}
+
+namespace ngx
+{
+struct DlssgPoolSnapshot;
+}
+
+namespace ngx12
+{
+
+// ---- 配置 setter（由 Dx11FsrBridge.cpp 的 load_config 镜像调用）----
+void set_application_id(unsigned long long id);
+void set_feature_dirs(const std::vector<std::wstring> &d);
+void set_hdr_mode(int mode, const wchar_t *raw = nullptr, bool invalid = false);
+void set_swapchain_hdr(bool hdr);
+void set_render_preset(int v);
+void set_frame_time_delta(bool on);
+void set_use_reactive_mask(bool on);
+void set_depth_scale(float scale);
+void set_log_level(int lv);
+void set_passthrough(bool on);
+void set_refuse_unsupported(bool on);
+void set_cross_key_reuse(bool on);
+void set_pq_chain(bool on);
+void set_provider_mode(int mode);
+
+// ---- 共享 D3D12 设备与生命周期 ----
+// 由 Dx11FsrBridge.cpp 在 D3D12 代理交换链创建成功后注入共享 native_d12；
+// 销毁/回退时经代理销毁回调传 nullptr 复位。未注入或已复位时 is_routed() 为 false，
+// 回落 NgxBackend D3D11。
+void set_external_d3d12_device(ID3D12Device *device);
+// 仅反映外部 D3D12 设备是否挂载：即使 should_release_all() 已锁存，只要外部设备仍在，
+// 路由保持 Ngx12（由 ngx12::dispatch 返回 false 让上层 fail-open 到原生 FSR2，绝不回落 D3D11）。
+bool is_routed() noexcept;
+bool should_release_all() noexcept;
+
+// 每帧入口（由 Ffx12Backend.cpp 在 BackendKind::Ngx 且 is_routed() 时调用）。
+bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t instance_key);
+
+// 向 NgxDlssG 导出当前共享池 depth/motion 快照（字段布局与 NgxBackend::DlssgPoolSnapshot 一致）。
+bool export_dlssg_pool_snapshot(ngx::DlssgPoolSnapshot &out);
+
+// DllMain(DLL_PROCESS_DETACH) 两个分支均调用：仅 try_lock 并 Detach 全部文件级 ComPtr，
+// 不阻塞等待锁（满足 loader-lock 纪律）。
+void detach_on_process_exit() noexcept;
+
+#endif // DX11FSRBRIDGE_ENABLE_NGX
+
+} // namespace ngx12

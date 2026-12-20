@@ -20,6 +20,8 @@
 #include "NgxBackend.h"   // ngx::set_*（D13 十键 + NgxCrossKeyReuse + NgxZeroCopy + NgxRefuseUnsupported
                           // = 十三个键）。都有消费者；本头不含 NGX SDK 头，故 OFF 构型包含它也安全（REQ-08），
                           // 但下面所有 ngx:: 调用点都被 DX11FSRBRIDGE_ENABLE_NGX 守卫。
+// 2026-12-20：D3D12 NGX 超分后端配置镜像与共享 D3D12 设备注入。
+#include "Ngx12Backend.h"
 // A 阶段（2026-11-10）：NGX 参数映射的**纯计算层**（零 D3D / 零 NGX / 零全局）。
 // 本 TU 只把"已算好的归一化 jitter / 配置值"喂进去，公式在 NgxParamMap.cpp。
 // ★ 无条件 include：本头只依赖 <cstdint>，OFF 构型同样安全（同上面 NgxBackend.h 的口径）。
@@ -4994,6 +4996,7 @@ void load_config()
     const unsigned long long appid =
         static_cast<unsigned long long>(_wcstoui64(appid_buf, nullptr, 10));
     ngx::set_application_id(appid);
+    ngx12::set_application_id(appid);
 
     // ---- 键 3：NgxFeatureDirs（分号分隔；空 = 自动探测）----
     wchar_t dirs_buf[2048] {};
@@ -5015,6 +5018,11 @@ void load_config()
         }
     }
     ngx::set_feature_dirs(ngx_dirs);
+    ngx12::set_feature_dirs(ngx_dirs);
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    for (const std::wstring &d : ngx_dirs)
+        ngx_dlssg::add_extra_plugin_dir(d.c_str());
+#endif
 
     // ---- 键 4：NgxHdr（非 PQ 链路径下的手动两态：1 = 强制 HDR / 0 = 强制 SDR；默认 0）----
     // 2026-12-20（同步 5253d08 后的语义）：NgxPqChain=1（默认）在真实 HDR10 交换链（G2084 +
@@ -5043,6 +5051,7 @@ void load_config()
         else
             hdr_invalid = true;
         ngx::set_hdr_mode(hdr_mode, hdr_s.c_str(), hdr_invalid);
+        ngx12::set_hdr_mode(hdr_mode, hdr_s.c_str(), hdr_invalid);
     }
 
     // ---- 键 5：NgxRenderPreset（P-11：默认 0 = 不设 preset，跟随 NGX 自身规则）----
@@ -5051,16 +5060,19 @@ void load_config()
     const int ngx_preset =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxRenderPreset", 0, config_path.c_str());
     ngx::set_render_preset(ngx_preset);
+    ngx12::set_render_preset(ngx_preset);
 
     // ---- 键 6：NgxSetFrameTimeDelta（默认 1）----
     const int ngx_dt =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxSetFrameTimeDelta", 1, config_path.c_str());
     ngx::set_frame_time_delta(ngx_dt != 0);
+    ngx12::set_frame_time_delta(ngx_dt != 0);
 
     // ---- 键 7：NgxUseReactiveMask（默认 0）----
     const int ngx_react =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxUseReactiveMask", 0, config_path.c_str());
     ngx::set_use_reactive_mask(ngx_react != 0);
+    ngx12::set_use_reactive_mask(ngx_react != 0);
 
     // ---- 键 7b：NgxDepthScale（2026-11-17 增，PR A / A3；默认 1.0）----
     // 深度提取 CS 的值域归一化倍数（b0.x）。默认 1.0 = 与改动前**逐字节等价**。
@@ -5082,17 +5094,20 @@ void load_config()
         const ngx_config::FloatParseResult ds_parsed =
             ngx_config::parse_ini_decimal_float(ds_buf, static_cast<std::size_t>(ds_len), std::size(ds_buf));
         ngx::set_depth_scale(ds_parsed.ok ? ds_parsed.value : 0.0f);
+        ngx12::set_depth_scale(ds_parsed.ok ? ds_parsed.value : 0.0f);
     }
 
     // ---- 键 8：NgxLogLevel（默认 1；0=全关 1=error 2=info 3=debug）----
     const int ngx_lv =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxLogLevel", 1, config_path.c_str());
     ngx::set_log_level(ngx_lv);
+    ngx12::set_log_level(ngx_lv);
 
     // ---- 键 9：NgxPassthrough（默认 0）----
     const int ngx_pt =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxPassthrough", 0, config_path.c_str());
     ngx::set_passthrough(ngx_pt != 0);
+    ngx12::set_passthrough(ngx_pt != 0);
 
     // ---- 键 10：NgxProvider（2026-11-10 增，B154；默认 auto）----
     // 只接受**精确小写**的 auto / nvidia / external：与 Ffx12Backend 同风格（不 tolower、不 trim）。
@@ -5112,6 +5127,7 @@ void load_config()
         else if (provider_value == L"external")
             provider_mode = 2;
         ngx::set_provider_mode(provider_mode);
+        ngx12::set_provider_mode(provider_mode);
     }
     // ---- 键 11：NgxCrossKeyReuse（默认 1）----
     // 1 = instance_key 变化但尺寸/格式全等时复用现有资源池与 feature（消除进出角色界面
@@ -5121,6 +5137,7 @@ void load_config()
     const int ngx_ckr =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxCrossKeyReuse", 1, config_path.c_str());
     ngx::set_cross_key_reuse(ngx_ckr != 0);
+    ngx12::set_cross_key_reuse(ngx_ckr != 0);
 
     // ---- 键 12：NgxZeroCopy（2026-11-28 增；**2026-12-07 起默认 1**）----
     // 1 = NGX 的 Color 直接指向游戏的 in.color、Output 直接指向游戏的 in.output_target，
@@ -5148,6 +5165,7 @@ void load_config()
     const int ngx_pq_chain =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxPqChain", 1, config_path.c_str());
     ngx::set_pq_chain(ngx_pq_chain != 0);
+    ngx12::set_pq_chain(ngx_pq_chain != 0);
 
     // ---- 键 13：NgxRefuseUnsupported（2026-11-29 增；默认 0）----
     // 1 = NGX 初始化**之前**按 GetFeatureRequirements 的答案拒绝「架构不支持 / OS 版本过低」的能力：
@@ -5162,6 +5180,7 @@ void load_config()
     const int ngx_refuse =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxRefuseUnsupported", 0, config_path.c_str());
     ngx::set_refuse_unsupported(ngx_refuse != 0);
+    ngx12::set_refuse_unsupported(ngx_refuse != 0);
 
     // ---- NgxReflex（2026-12-20 增；默认 off）：NVIDIA Reflex 低延迟（仅 NGX 后端）----
     // 缺键走默认 L"off"（不告警）；显式空值/非法值/超长截断回退 off 并写入 pending_warnings。
@@ -9147,7 +9166,10 @@ HRESULT STDMETHODCALLTYPE hooked_resize_buffers(
                     ffx12::set_swapchain_hdr(false);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
                 if (is_sdr_8bit_swapchain_format(resized.BufferDesc.Format))
+                {
                     ngx::set_swapchain_hdr(false);
+                    ngx12::set_swapchain_hdr(false);
+                }
                 ngx::set_swapchain_format(resized.BufferDesc.Format);
                 LOG_DEBUG(blog::cat::hdr, "ngx_swapchain_format_refresh source=ResizeBuffers format=" +
                     describe_dxgi_format(resized.BufferDesc.Format) +
@@ -9374,6 +9396,7 @@ HRESULT STDMETHODCALLTYPE hooked_set_color_space1(
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
     // T-8：把 swapchain 的 HDR 状态告诉 NGX（本游戏 HDR 由注册表在启动时决定，不运行时切换）
     ngx::set_swapchain_hdr(hdr10);
+    ngx12::set_swapchain_hdr(hdr10);
 #endif
     const DXGI_COLOR_SPACE_TYPE physical_color_space = spoof
         ? DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
@@ -11168,6 +11191,9 @@ bool dlssg_pool_export_adapter(void *user, void *snapshot_out)
     (void)user;
     if (snapshot_out == nullptr)
         return false;
+    // 2026-12-20：共享 D3D12 设备路由激活时，depth/motion 池快照来自 Ngx12Backend。
+    if (ngx12::is_routed())
+        return ngx12::export_dlssg_pool_snapshot(*static_cast<ngx::DlssgPoolSnapshot *>(snapshot_out));
     return ngx::export_pool_snapshot(*static_cast<ngx::DlssgPoolSnapshot *>(snapshot_out));
 }
 
@@ -15780,10 +15806,13 @@ bool try_fsr2_translation_draw(
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
         // ★ T-6 第一道 fail-open gate（SDS §3.3.3 / D9）：NGX 全局放手时放行累积 draw，
         //   否则原生 FSR2 的输入缺失 ⇒ 画面冻在最后一帧（2026-09-28 实机冻屏回归的机理）。
-        //   should_release_all() 只读**两个** std::atomic<bool>（g_release_all + NGX 守卫粘滞位），
-        //   不碰容器、不取锁。2026-11-24（T3b）：语义扩为"全局放手 **或** 参数袋不可用"，
-        //   本行注释原写"只读一个 std::atomic<bool>"，同步改（AGENTS.md §二.2）。
-        if (release_untagged_accumulate || ngx::should_release_all())
+        //   2026-12-20：经 ngx12::route_select_release_all 选路——外部 D3D12 设备已挂载时
+        //   只采用 ngx12::should_release_all()，否则采用 ngx::should_release_all()（全局放手
+        //   或参数袋不可用）。不碰容器、不取锁；因三个实参在选路前求值，每次最多 5 次原子读
+        //   （is_routed() 1 次 + 两侧 should_release_all() 各至多 2 次）。
+        if (release_untagged_accumulate ||
+            ngx12::route_select_release_all(ngx12::is_routed(), ngx12::should_release_all(),
+                                            ngx::should_release_all()))
             return false;
 #else
         if (release_untagged_accumulate)
@@ -16074,15 +16103,16 @@ bool fsr2_family_should_skip_draw(ID3D11DeviceContext *context)
     // ★ T-6 第二道 fail-open gate（SDS §3.3.3 / D9，**主要放手点**）：
     //   NGX 全局放手时关闭「跳过原生 FSR2 3-draw 预处理 pass」的许可。
     //   本门在 draw 钩子里**每 draw** 调用一次，且物理上取不到 ffx12::g_mutex
-    //   （它在 Ffx12Backend.cpp 的匿名命名空间内、Ffx12Backend.h 里查不到），
-    //   故只能读 ngx::should_release_all() —— 它只读**两个** std::atomic<bool>（g_release_all
-    //   + NGX 守卫粘滞位），不碰容器、不取任何锁。
-    //   2026-11-24（T3b / 决策：粘滞位独立、不置 g_release_all）：本行原写"只读一个 std::atomic<bool>"；谓词已扩为
-    //   "全局放手 **或** 参数袋不可用"，注释同步（AGENTS.md §二.2）。
+    //   （它在 Ffx12Backend.cpp 的匿名命名空间内、Ffx12Backend.h 里查不到）。
+    //   2026-12-20：经 ngx12::route_select_release_all 选路——外部 D3D12 设备已挂载时
+    //   只采用 ngx12::should_release_all()，否则采用 ngx::should_release_all()（全局放手
+    //   或参数袋不可用）。不碰容器、不取锁；因三个实参在选路前求值，每次最多 5 次原子读
+    //   （is_routed() 1 次 + 两侧 should_release_all() 各至多 2 次）。
     //   语义必须是「全局」：任一实例失败都要关掉全局 family skip，
     //   否则正常实例继续被 skip 而失败实例不出图 ⇒ 冻屏。
     //   ⚠️ 必须早于下方 cached_ps 热点块（那块每次 draw 都要 PSGetShader）。
-    if (ngx::should_release_all())
+    if (ngx12::route_select_release_all(ngx12::is_routed(), ngx12::should_release_all(),
+                                        ngx::should_release_all()))
         return false;
 #endif
     // P1 单实例接管：**当前**确有多个活跃实例时**禁止**跳过预处理 pass。
@@ -18291,7 +18321,10 @@ void install_swapchain_hooks(IDXGISwapChain *swapchain)
                 " swapchain4=" + std::to_string(supports_hdr_metadata ? 1 : 0));
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
             if (is_sdr_8bit_swapchain_format(desc.BufferDesc.Format))
+            {
                 ngx::set_swapchain_hdr(false);
+                ngx12::set_swapchain_hdr(false);
+            }
             ngx::set_swapchain_format(desc.BufferDesc.Format);
 #endif
         }
@@ -18921,11 +18954,17 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                 ffx12::set_swapchain_hdr(hdr10);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
                 ngx::set_swapchain_hdr(hdr10);
+                ngx12::set_swapchain_hdr(hdr10);
 #endif
             };
             cb.on_size = [](std::uint32_t w, std::uint32_t h) {
                 set_output_size(w, h, "D3D12ProxySwapChain");
             };
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+            // 2026-12-20：代理销毁回调统一由 cb.on_destroy 负责（Streamline 与普通代理均触发），
+            // 避免共享外部 D3D12 设备在代理销毁后仍指向已释放设备。
+            cb.on_destroy = []() { ngx12::set_external_d3d12_device(nullptr); };
+#endif
             bool dlssg_streamline_allowed = false;
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
             if (g_config.ngx_dlssg_on)
@@ -19020,6 +19059,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                     if (res.d12_device != nullptr)
                     {
                         ffx12::set_external_d3d12_device(res.d12_device);
+                        ngx12::set_external_d3d12_device(res.d12_device);
                         res.d12_device->Release();
                         res.d12_device = nullptr;
                     }
@@ -19068,6 +19108,9 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                     if (res.d12_device != nullptr)
                     {
                         ffx12::set_external_d3d12_device(res.d12_device);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+                        ngx12::set_external_d3d12_device(res.d12_device);
+#endif
                         res.d12_device->Release();
                         res.d12_device = nullptr;
                     }
@@ -20506,6 +20549,7 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
             d3d12_proxy::detach_on_process_exit();
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
             ngx::detach_on_process_exit();
+            ngx12::detach_on_process_exit();
             ngx_reflex::detach_on_process_exit();
 #endif
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
@@ -20519,6 +20563,7 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
             d3d12_proxy::detach_on_process_exit();
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
             ngx_reflex::shutdown();
+            ngx12::detach_on_process_exit();
 #endif
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
             ngx_dlssg::shutdown();

@@ -535,6 +535,7 @@ namespace d3d12_proxy
                     m_worker_thread = nullptr;
                 }
                 m_streamline_ready = m_streamline_mode;
+                m_init_ok = true;
                 g_active_proxy.store(this, std::memory_order_release);
                 return S_OK;
             }
@@ -2246,11 +2247,18 @@ namespace d3d12_proxy
                     SwapChainProxy *expected = this;
                     g_active_proxy.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
                     detach_com_on_process_exit();
+                    // 进程退出期不调用 on_destroy 回调：避免在 loader lock 下阻塞取上层锁；
+                    // 上层模块的 detach_on_process_exit 会自行清空外部设备绑定。
                     return;
                 }
-                // 2026-12-20（Stage B，SDS §3.2）：正常析构顺序：
-                // 锁外 on_suspend_pre("destroy") → 持锁停线程+等 GPU 空闲 → 锁外 on_destroy →
-                // CAS g_active_proxy=nullptr → 释放全部资源。
+                // 2026-12-20（销毁归属判定）：先 CAS 确认当前销毁的代理是否为活跃代理；
+                // 销毁旧代理 A 时若活跃代理已切换为 B，不得触发 on_destroy 误清空 B 的外部设备绑定。
+                SwapChainProxy *expected = this;
+                const bool was_active =
+                    g_active_proxy.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+                // 2026-12-20：正常析构顺序：
+                // CAS g_active_proxy=nullptr → 锁外 on_suspend_pre("destroy") → 持锁停线程+等 GPU 空闲 →
+                // 锁外 on_destroy → 释放全部资源。
                 if (m_streamline_mode && m_streamline_ready &&
                     m_cb.streamline.on_suspend_pre != nullptr)
                 {
@@ -2266,8 +2274,14 @@ namespace d3d12_proxy
                 {
                     m_cb.streamline.on_destroy(m_cb.streamline.user, this);
                 }
-                SwapChainProxy *expected = this;
-                g_active_proxy.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+                // 2026-12-20：统一代理销毁回调在锁外调用，对 Streamline 与普通代理均生效；
+                // 仅在 init 成功且本代理确为当前活跃代理（was_active）时触发一次，
+                // 避免建链失败回退重试或旧代理延迟析构时误清空新活动代理的设备绑定。
+                if (was_active && m_init_ok && !m_on_destroy_called && m_cb.on_destroy != nullptr)
+                {
+                    m_on_destroy_called = true;
+                    m_cb.on_destroy();
+                }
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
                     m_staged_fg = {};
@@ -2399,6 +2413,8 @@ namespace d3d12_proxy
             bool m_midframe_seen_this_frame = false;
             bool m_streamline_mode = false;
             bool m_streamline_ready = false;
+            bool m_init_ok = false;
+            bool m_on_destroy_called = false;
             std::uint32_t m_present_log_count = 0;
             int m_last_logged_color_space = -1;
             ComPtr<ID3D12Fence> m_fence12_d11;

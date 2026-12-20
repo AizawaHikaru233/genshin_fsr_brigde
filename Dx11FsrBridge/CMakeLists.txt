@@ -226,7 +226,7 @@ endif()
 # ⇒ `NgxBackend.cpp` 永不进编译单元 ⇒ ngx 的 13 个符号未定义 ⇒ **LNK2019**（本 target 无 GLOB）。
 if(DX11FSRBRIDGE_ENABLE_NGX)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ngx/nvsdk_ngx_defs.h")
-        target_sources(Dx11FsrBridge PRIVATE NgxBackend.cpp NgxShaders.cpp NgxProviderProbe.cpp NgxReflex.cpp)
+        target_sources(Dx11FsrBridge PRIVATE NgxBackend.cpp Ngx12Backend.cpp NgxShaders.cpp NgxProviderProbe.cpp NgxReflex.cpp)
         target_include_directories(Dx11FsrBridge PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ngx")
         target_compile_definitions(Dx11FsrBridge PRIVATE DX11FSRBRIDGE_ENABLE_NGX=1)
@@ -486,6 +486,16 @@ add_executable(NgxDlssGTest
 fsrbridge_configure_test(NgxDlssGTest)
 target_include_directories(NgxDlssGTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME NgxDlssGTest COMMAND NgxDlssGTest)
+
+# ---- Ngx12BackendTest：D3D12 NGX 超分后端纯逻辑层单测（2026-12-20）----
+# 与 NgxDlssGTest 同性质：Ngx12Backend.h 纯逻辑段只依赖标准 C++ 头（零 D3D / Win32 / NGX /
+# 全局），不需要任何开关（NGX OFF 构型同样构建并通过）、不需要 GPU / 游戏 / DLL。
+add_executable(Ngx12BackendTest
+    Ngx12BackendTest.cpp
+)
+fsrbridge_configure_test(Ngx12BackendTest)
+target_include_directories(Ngx12BackendTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME Ngx12BackendTest COMMAND Ngx12BackendTest)
 
 # ---- NgxProviderPickTest：NGX「实现来源」选择顺序（PR A / A2）----
 # 与 NgxParamMapTest 同性质：`NgxProviderPick.h/.cpp` 零 D3D / 零 NGX / 零全局，

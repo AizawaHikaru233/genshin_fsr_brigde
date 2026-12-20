@@ -268,6 +268,11 @@ std::atomic<bool> g_sl_loaded { false };
 std::atomic<bool> g_sl_features_ready { false };
 std::atomic<void *> g_sl_d3d_device { nullptr };
 std::wstring g_streamline_dir;
+// 2026-12-20：额外 Streamline 插件搜索目录（load_config 注入）。
+// g_plugin_dir_storage / g_plugin_dir_ptrs 在 init_streamline_once 内构造并持久保留（slInit 期间有效）。
+std::vector<std::wstring> g_extra_plugin_dirs;
+std::vector<std::wstring> g_plugin_dir_storage;
+std::vector<const wchar_t *> g_plugin_dir_ptrs;
 
 // ============================================================================
 // 日志（热路径零字符串拼接：调用点先做条件门控；低频事件才构造消息）
@@ -799,16 +804,57 @@ void init_streamline_once()
         return;
     }
 
-    // 插件目录路径需在 slInit 期间有效；slInit 会保存副本，这里保留持久存储以防万一。
-    // 去掉尾部分隔符，避免插件加载器自行拼 "\\" 时出现双分隔符（与插件路径列表口径一致）。
+    // 2026-12-20：Streamline 插件路径需同时包含 Streamline 与 DLSS 目录，
+    // 否则 slInit 找不到 nvngx_dlss.dll（会回落驱动旧版 310.2.1）或 nvngx_dlssg.dll；
+    // 同时追加用户配置的 NgxFeatureDirs。
     g_streamline_dir = dir;
     if (!g_streamline_dir.empty() &&
         (g_streamline_dir.back() == L'\\' || g_streamline_dir.back() == L'/'))
     {
         g_streamline_dir.pop_back();
     }
-    static const wchar_t *s_plugin_paths[1] = { nullptr };
-    s_plugin_paths[0] = g_streamline_dir.c_str();
+    g_plugin_dir_storage.clear();
+    g_plugin_dir_ptrs.clear();
+    auto append_dir = [](const std::wstring &raw, bool require_exists)
+    {
+        if (raw.empty())
+            return;
+        wchar_t full[MAX_PATH * 2] {};
+        const DWORD n = GetFullPathNameW(
+            raw.c_str(), static_cast<DWORD>(sizeof(full) / sizeof(full[0])), full, nullptr);
+        std::wstring norm = (n > 0 && n < sizeof(full) / sizeof(full[0])) ? std::wstring(full, n) : raw;
+        while (norm.size() > 3u && (norm.back() == L'\\' || norm.back() == L'/'))
+            norm.pop_back();
+        if (norm.empty())
+            return;
+        if (require_exists)
+        {
+            const DWORD attr = GetFileAttributesW(norm.c_str());
+            if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) == 0)
+                return;
+        }
+        for (const std::wstring &e : g_plugin_dir_storage)
+        {
+            if (_wcsicmp(e.c_str(), norm.c_str()) == 0)
+                return;
+        }
+        g_plugin_dir_storage.push_back(std::move(norm));
+    };
+    append_dir(g_streamline_dir, false);
+    {
+        std::vector<std::wstring> extra;
+        {
+            std::lock_guard<std::mutex> lock(g_control_mutex);
+            extra = g_extra_plugin_dirs;
+        }
+        for (const std::wstring &d : extra)
+            append_dir(d, true);
+    }
+    append_dir(g_streamline_dir + L"\\..\\DLSS", true);
+    append_dir(g_streamline_dir + L"\\..\\..\\OptiScaler\\Optiscaler", true);
+    g_plugin_dir_ptrs.reserve(g_plugin_dir_storage.size());
+    for (const std::wstring &d : g_plugin_dir_storage)
+        g_plugin_dir_ptrs.push_back(d.c_str());
 
     // 2026-12-20（Stage B）：featuresToLoad 是 sl::Feature 数组指针 + numFeaturesToLoad，
     // 不是按位 OR 掩码。
@@ -821,8 +867,8 @@ void init_streamline_once()
     sl::Preferences prefs {};
     prefs.showConsole = false;
     prefs.logLevel = sl::LogLevel::eDefault;
-    prefs.pathsToPlugins = s_plugin_paths;
-    prefs.numPathsToPlugins = 1;
+    prefs.pathsToPlugins = g_plugin_dir_ptrs.empty() ? nullptr : g_plugin_dir_ptrs.data();
+    prefs.numPathsToPlugins = static_cast<std::uint32_t>(g_plugin_dir_ptrs.size());
     prefs.pathToLogsAndData = nullptr; // 不写游戏 cwd / 不落盘
     prefs.logMessageCallback = &sl_log_message_callback;
     // 不设 eAllowOTA / eLoadDownloadedPlugins：只加载随包内置的 v2.14.16 运行时。
@@ -842,11 +888,14 @@ void init_streamline_once()
         FreeLibrary(mod);
         g_core = SlCoreFns {};
         g_streamline_dir.clear();
+        g_plugin_dir_storage.clear();
+        g_plugin_dir_ptrs.clear();
         return;
     }
 
     g_sl_loaded.store(true, std::memory_order_release);
-    std::string msg = "ngx_dlssg sl_init ok app_id=" + std::to_string(kDefaultNgxAppId);
+    std::string msg = "ngx_dlssg sl_init ok app_id=" + std::to_string(kDefaultNgxAppId) +
+                      " plugin_dirs=" + std::to_string(g_plugin_dir_ptrs.size());
     log_msg(3, msg);
 }
 
@@ -1148,6 +1197,28 @@ void set_conflict_probe(PrecheckInput (*fn)()) noexcept
 void set_log_callback(void (*fn)(int level, const char *msg)) noexcept
 {
     g_log_callback.store(fn, std::memory_order_release);
+}
+
+void add_extra_plugin_dir(const wchar_t *dir)
+{
+    if (dir == nullptr || dir[0] == L'\0')
+        return;
+    wchar_t full[MAX_PATH * 2] {};
+    const DWORD n = GetFullPathNameW(dir, static_cast<DWORD>(sizeof(full) / sizeof(full[0])), full, nullptr);
+    if (n == 0 || n >= sizeof(full) / sizeof(full[0]))
+        return;
+    std::wstring norm(full, n);
+    while (norm.size() > 3u && (norm.back() == L'\\' || norm.back() == L'/'))
+        norm.pop_back();
+    if (norm.empty())
+        return;
+    std::lock_guard<std::mutex> lock(g_control_mutex);
+    for (const std::wstring &e : g_extra_plugin_dirs)
+    {
+        if (_wcsicmp(e.c_str(), norm.c_str()) == 0)
+            return;
+    }
+    g_extra_plugin_dirs.push_back(std::move(norm));
 }
 
 bool evaluate_precheck() noexcept

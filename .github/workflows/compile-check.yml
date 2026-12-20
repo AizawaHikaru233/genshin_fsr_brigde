@@ -247,7 +247,8 @@ jobs:
           $expected = @('NgxParamMapTest', 'NgxProviderPickTest', 'NgxFeatureGateTest',
                         'NgxDepthSrvFmtTest', 'NgxConfigParseTest', 'NgxShapeGuardTest',
                         'NgxShapeGuardTestSelfCheck', 'NgxDecisionsTest',
-                        'NgxDecisionsLedgerSelftest', 'NgxReflexTest', 'NgxDlssGTest')
+                        'NgxDecisionsLedgerSelftest', 'NgxReflexTest', 'NgxDlssGTest',
+                        'Ngx12BackendTest')
           # 闸门 1：这些测试**确实被注册**。--no-tests=error 只能拦「一个都没有」，
           # 拦不住「少了一个」（实测：少一个时 ctest 仍退出 0）⇒ 必须逐名查注册表。
           $listed = ctest --test-dir build-on -N 2>&1 | Out-String

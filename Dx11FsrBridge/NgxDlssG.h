@@ -564,6 +564,8 @@ void set_completed_fence_getter(GetCompletedFenceFn fn, void *user) noexcept;
 void set_on_activated_callback(void (*fn)()) noexcept;
 void set_conflict_probe(PrecheckInput (*fn)()) noexcept;
 void set_log_callback(void (*fn)(int level, const char *msg)) noexcept;
+// 2026-12-20：追加 Streamline 插件搜索目录（由 load_config 注入 NgxFeatureDirs）。
+void add_extra_plugin_dir(const wchar_t *dir);
 
 bool evaluate_precheck() noexcept;
 bool precheck_allow() noexcept;

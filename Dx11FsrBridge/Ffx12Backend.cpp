@@ -1,6 +1,7 @@
 #include "Ffx12Backend.h"
 #include "Ffx12ShaderSource.h"   // 两份 HLSL 正文（T-1 迁出；native 与 ngx 共用）
 #include "NgxBackend.h"          // ngx::dispatch / ngx::should_release_all（T-6 分流点）
+#include "Ngx12Backend.h"         // ngx12::dispatch（D3D12 NGX 共享 ID3D12Device）
 #include "OptiScalerTimeBridge.h"
 #include "PerfProbe.h"
 
@@ -3875,7 +3876,13 @@ bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::u
 
         // ★ 这里只有这一行。初始化在 ngx::dispatch 内部完成（懒初始化）。
         //   不得在此调 ngx::init —— 公开 init() 已在计划第十稿取消。
-        const bool ok = ngx::dispatch(input, game_context, instance_key);
+        // 2026-12-20：共享外部 D3D12 设备已注入（D3D12 代理交换链就绪）时走 D3D12 NGX
+        // 后端 ngx12::dispatch；即使 ngx12 已全局放手，is_routed() 仍为 true，由
+        // ngx12::dispatch 返回 false 让上层 fail-open 到原生 FSR2，绝不回落 D3D11
+        // ngx::dispatch（避免重新进入跨 API 崩溃路径）。未注入时回落既有 D3D11 NGX 后端。
+        const bool ok = ngx12::is_routed()
+                            ? ngx12::dispatch(input, game_context, instance_key)
+                            : ngx::dispatch(input, game_context, instance_key);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
         // 2026-12-20（Stage B，NGX DLSS-G Phase 1）：NGX 写完 output_target 后、overlay 合成前
         // 通知 DLSS-G 拷贝 HUDLess 共享纹理（未开启时仅一次原子读早退，锁外调用）。
