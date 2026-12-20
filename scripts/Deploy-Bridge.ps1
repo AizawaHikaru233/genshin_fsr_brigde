@@ -140,7 +140,7 @@ $configValues = [ordered]@{
     # ⚠️ Ffx12Backend **故意不在本表里**：见文件顶部"故意不写"的例外清单（那里不再写数字，避免与条目数漂移）。
     'NgxApplicationId'          = '1337'
     'NgxFeatureDirs'            = ''    # 空 = 自动探测含 nvngx_dlss.dll 的目录
-    'NgxHdr'                    = '0'    # 0 = 强制 SDR（默认，NGX 收到 IsHDR 会拖影）/ 1 = 强制 HDR
+    'NgxHdr'                    = '0'    # 非 PQ 链路径手动两态：0 = 强制 SDR（默认）/ 1 = 强制 HDR；NgxPqChain=1 的 HDR10 会自动覆盖为 IsHDR|AutoExposure
     'NgxRenderPreset'           = '0'   # 0 = 六个 preset 参数都不设（默认，跟随 NGX）；5..15 可指定，5/6 废弃(E/F)、7~9/14/15 回退默认；越界回退 0 并告警
     'NgxSetFrameTimeDelta'      = '1'
     'NgxUseReactiveMask'        = '0'

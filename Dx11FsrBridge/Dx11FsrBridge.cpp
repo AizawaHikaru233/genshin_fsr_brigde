@@ -4958,13 +4958,11 @@ void load_config()
     }
     ngx::set_feature_dirs(ngx_dirs);
 
-    // ---- 键 4：NgxHdr（两态：1 = 强制 HDR / 0 = 强制 SDR；默认 0）----
-    // 为什么默认 0（实机 E2 证据，同机同场景对比）：
-    //   NgxHdr=1 ⇒ create_flags=0xB（含 IsHDR）⇒ 角色走动/转视角时拖影明显；
-    //   NgxHdr=0 ⇒ create_flags=0xA（无 IsHDR）⇒ 拖影大幅改善。
-    // 机制：桥交给 NGX 的是 **PQ 码值**，不是线性光。置 IsHDR 会让 DLSS 按 HDR 管线解释这些
-    //   码值，色调映射与运动补偿的判断偏离画面实际内容 ⇒ 走动/转视角时大面积拖影。
-    // ⚠️ 该结论只在**绕过 OptiScaler** 时才能测出 —— OptiScaler 会把 IsHDR 强制改回 1。
+    // ---- 键 4：NgxHdr（非 PQ 链路径下的手动两态：1 = 强制 HDR / 0 = 强制 SDR；默认 0）----
+    // 2026-12-20（同步 5253d08 后的语义）：NgxPqChain=1（默认）在真实 HDR10 交换链（G2084 +
+    //   R10G10B10A2）下已自动把 PQ 解码为线性 FP16 并强制开启 IsHDR | AutoExposure（覆盖本键），
+    //   SDR 自动旁路。本键现仅在 pq_linear 未激活时生效（手动两态，不跟随游戏状态）；保持默认 0
+    //   可避免 SDR 误置 IsHDR（以及 NgxPqChain=0 直喂 PQ 码值时置 IsHDR 引发拖影）。
     // 2026-12-01（两态化）：auto 四级探测链已整段删除；旧配置里的 auto / 空 / 无法识别
     //   一律映射为 0（强制 SDR）并记 config_warn 位 hdr_mode_invalid，原始串随快照打印。
     {
