@@ -296,11 +296,8 @@ struct FgSharedFrameExport
 {
     ID3D12Resource *depth = nullptr;
     ID3D12Resource *motion_vectors = nullptr;
-    // 2026-12-21（Phase 2B pre-overlay HUDLess）：超分输出直出、先于 NameplateOverlay 与游戏后处理的正立纯 3D 帧。
-    ID3D12Resource *hudless = nullptr;
     std::uint32_t depth_format = 0; // DXGI_FORMAT
     std::uint32_t mv_format = 0;    // DXGI_FORMAT
-    std::uint32_t hudless_format = 0; // DXGI_FORMAT
     ID3D12Fence *fence = nullptr;
     std::uint64_t fence_value = 0;
     std::uint32_t render_w = 0;

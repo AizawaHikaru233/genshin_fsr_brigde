@@ -19362,10 +19362,8 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                             d3d12_proxy::FgFrameData fd {};
                             fd.depth = ex.depth;
                             fd.motion_vectors = ex.motion_vectors;
-                            fd.hudless = ex.hudless;
                             fd.depth_format = static_cast<DXGI_FORMAT>(ex.depth_format);
                             fd.mv_format = static_cast<DXGI_FORMAT>(ex.mv_format);
-                            fd.hudless_format = static_cast<DXGI_FORMAT>(ex.hudless_format);
                             fd.upscale_fence = ex.fence;
                             fd.upscale_fence_value = ex.fence_value;
                             fd.render_width = ex.render_w;

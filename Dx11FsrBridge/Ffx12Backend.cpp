@@ -300,8 +300,6 @@ struct InstanceRes
         bool camera_pose_valid = false;
         bool reset = false;
         bool valid = false;
-        // 2026-12-21（Phase 2B pre-overlay HUDLess）：记录本槽超分输出直出的正立 3D HUDLess 是否已写入。
-        bool has_hudless = false;
     };
     struct FgTargetEntry
     {
@@ -310,11 +308,8 @@ struct InstanceRes
     };
     std::array<SharedTex, k_fg_flip_ring> fg_depth_flip {};
     std::array<SharedTex, k_fg_flip_ring> fg_mv_flip {};
-    std::array<SharedTex, k_fg_flip_ring> fg_hudless_flip {};
     std::array<ComPtr<ID3D11UnorderedAccessView>, k_fg_flip_ring> fg_depth_flip_uav {};
     std::array<ComPtr<ID3D11UnorderedAccessView>, k_fg_flip_ring> fg_mv_flip_uav {};
-    std::array<ComPtr<ID3D11UnorderedAccessView>, k_fg_flip_ring> fg_hudless_flip_uav {};
-    DXGI_FORMAT fg_hudless_fmt = DXGI_FORMAT_UNKNOWN;
     ComPtr<ID3D11ShaderResourceView> depth_share_srv;
     ComPtr<ID3D11ShaderResourceView> motion_cvt_share_srv;
     std::uint32_t fg_flip_cursor = 0;
@@ -591,11 +586,6 @@ ComPtr<ID3D11ComputeShader> g_depth_motion_no_reactive_fg_flip_cs;
 ComPtr<ID3D11ComputeShader> g_depth_motion_stencil_reactive_fg_flip_cs;
 ComPtr<ID3D11ComputeShader> g_depth_motion_no_reactive_pq_fg_flip_cs;
 ComPtr<ID3D11ComputeShader> g_depth_motion_stencil_reactive_pq_fg_flip_cs;
-// 2026-12-21（Phase 2B pre-overlay HUDLess）：输出终稿 CS 双 UAV 融合变体（u1 = 正立 HUDLess），
-// 复用 Ffx12ShaderSource.h 的 WITH_DLSSG_HUDLESS_FLIP，先于 NameplateOverlay 与游戏后处理导出纯 3D。
-ComPtr<ID3D11ComputeShader> g_pq_encode_hudless_flip_cs;
-ComPtr<ID3D11ComputeShader> g_downsample_pq_encode_hudless_flip_cs;
-ComPtr<ID3D11ComputeShader> g_downsample_hudless_flip_cs;
 bool g_fg_fused_shaders_attempted = false;
 
 static void reset_fg_flip_shaders()
@@ -606,9 +596,6 @@ static void reset_fg_flip_shaders()
     g_depth_motion_stencil_reactive_fg_flip_cs.Reset();
     g_depth_motion_no_reactive_pq_fg_flip_cs.Reset();
     g_depth_motion_stencil_reactive_pq_fg_flip_cs.Reset();
-    g_pq_encode_hudless_flip_cs.Reset();
-    g_downsample_pq_encode_hudless_flip_cs.Reset();
-    g_downsample_hudless_flip_cs.Reset();
     g_fg_fused_shaders_attempted = false;
 }
 
@@ -629,24 +616,6 @@ static void try_compile_fg_flip_variant(ComPtr<ID3D11ComputeShader> &dst,
     ComPtr<ID3DBlob> blob, err;
     if (SUCCEEDED(D3DCompile(g_depth_motion_merged_hlsl, std::strlen(g_depth_motion_merged_hlsl),
                              name, defs, nullptr, "main", "cs_5_0",
-                             D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err)) && blob)
-    {
-        (void)g_d11dev->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(),
-                                            nullptr, &dst);
-    }
-}
-
-static void try_compile_hudless_flip_variant(ComPtr<ID3D11ComputeShader> &dst,
-                                             const char *hlsl,
-                                             const char *name)
-{
-    if (!g_d11dev || hlsl == nullptr)
-        return;
-    const D3D_SHADER_MACRO defs[] = {
-        {"WITH_DLSSG_HUDLESS_FLIP", "1"}, {nullptr, nullptr}};
-    ComPtr<ID3DBlob> blob, err;
-    if (SUCCEEDED(D3DCompile(hlsl, std::strlen(hlsl), name, defs, nullptr,
-                             "main", "cs_5_0",
                              D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err)) && blob)
     {
         (void)g_d11dev->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(),
@@ -680,15 +649,6 @@ static void ensure_fg_fused_merged_shaders()
                                 "ffx12_depth_motion_merged_2uav_pq_fg_flip", defs_pq2, 2);
     try_compile_fg_flip_variant(g_depth_motion_stencil_reactive_pq_fg_flip_cs,
                                 "ffx12_depth_motion_merged_stencil_pq_fg_flip", defs_pq3, 2);
-    try_compile_hudless_flip_variant(g_pq_encode_hudless_flip_cs,
-                                     g_pq_encode_d11_hlsl,
-                                     "ffx12_pq_encode_hudless_flip");
-    try_compile_hudless_flip_variant(g_downsample_pq_encode_hudless_flip_cs,
-                                     g_downsample_pq_encode_d11_hlsl,
-                                     "ffx12_downsample_pq_encode_hudless_flip");
-    try_compile_hudless_flip_variant(g_downsample_hudless_flip_cs,
-                                     g_downsample_d11_hlsl,
-                                     "ffx12_downsample_hudless_flip");
 }
 static const char *const g_fg_yflip_depth_mv_hlsl = R"(
 Texture2D<float> g_depth_in : register(t0);
@@ -1113,36 +1073,19 @@ bool ensure_output_pq_fallback(InstanceRes &r)
 // 2026-12-20：preserve_cs_state=false 时（紧接着 dispatch_gpu_shared 会覆盖并清 CS 槽位）跳过
 // CSGet* 保存恢复，只清一次槽位；消除重复 null 绑定与无条件 OMSetRenderTargets。
 void finalize_output_d11(ID3D11DeviceContext *ctx, InstanceRes &r, ID3D11Texture2D *output_target,
-                         bool preserve_cs_state = true,
-                         ID3D11UnorderedAccessView *hudless_flip_uav = nullptr,
-                         bool *out_hudless_written = nullptr)
+                         bool preserve_cs_state = true)
 {
-    if (out_hudless_written != nullptr)
-        *out_hudless_written = false;
     if (ctx == nullptr || output_target == nullptr)
         return;
     ID3D11ComputeShader *cs = nullptr;
-    ID3D11ComputeShader *hudless_cs = nullptr;
     if (r.pq_linear_active && r.downsample_needed)
-    {
         cs = g_downsample_pq_encode_cs.Get();
-        hudless_cs = g_downsample_pq_encode_hudless_flip_cs.Get();
-    }
     else if (r.pq_linear_active)
-    {
         cs = g_pq_encode_cs.Get();
-        hudless_cs = g_pq_encode_hudless_flip_cs.Get();
-    }
     else if (r.downsample_needed)
-    {
         cs = g_downsample_cs.Get();
-        hudless_cs = g_downsample_hudless_flip_cs.Get();
-    }
     else
         return;
-    bool use_hudless_flip = (hudless_flip_uav != nullptr && hudless_cs != nullptr);
-    if (use_hudless_flip)
-        cs = hudless_cs;
     if (cs == nullptr || !r.output_linear_srv)
         return;
 
@@ -1171,73 +1114,38 @@ void finalize_output_d11(ID3D11DeviceContext *ctx, InstanceRes &r, ID3D11Texture
 
     ComPtr<ID3D11ComputeShader> prev_cs;
     ComPtr<ID3D11ShaderResourceView> prev_srv;
-    ID3D11UnorderedAccessView *prev_uavs[2] = { nullptr, nullptr };
+    ComPtr<ID3D11UnorderedAccessView> prev_uav;
     if (preserve_cs_state)
     {
         ctx->CSGetShader(&prev_cs, nullptr, nullptr);
         ctx->CSGetShaderResources(0, 1, &prev_srv);
-        if (use_hudless_flip)
-            ctx->CSGetUnorderedAccessViews(0, 2, prev_uavs);
-        else
-            ctx->CSGetUnorderedAccessViews(0, 1, prev_uavs);
+        ctx->CSGetUnorderedAccessViews(0, 1, &prev_uav);
     }
 
     ID3D11ShaderResourceView *srvs[1] = { r.output_linear_srv.Get() };
+    ID3D11UnorderedAccessView *uavs[1] = { target_uav };
     ctx->CSSetShader(cs, nullptr, 0);
     ctx->CSSetShaderResources(0, 1, srvs);
-    if (use_hudless_flip)
-    {
-        ID3D11UnorderedAccessView *uavs[2] = { target_uav, hudless_flip_uav };
-        ctx->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
-        if (out_hudless_written != nullptr)
-            *out_hudless_written = true;
-    }
-    else
-    {
-        ID3D11UnorderedAccessView *uavs[1] = { target_uav };
-        ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
-    }
+    ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
     ctx->Dispatch((r.dw + 7u) / 8u, (r.dh + 7u) / 8u, 1u);
 
     ID3D11ShaderResourceView *null_srvs[1] = { nullptr };
+    ID3D11UnorderedAccessView *null_uavs[1] = { nullptr };
     ID3D11ShaderResourceView *restore_srvs[1] = { prev_srv.Get() };
-    if (use_hudless_flip)
+    ID3D11UnorderedAccessView *restore_uavs[1] = { prev_uav.Get() };
+    if (preserve_cs_state)
     {
-        if (preserve_cs_state)
-        {
-            ctx->CSSetShaderResources(0, 1, prev_srv ? restore_srvs : null_srvs);
-            ctx->CSSetUnorderedAccessViews(0, 2, prev_uavs, nullptr);
-            ctx->CSSetShader(prev_cs.Get(), nullptr, 0);
-        }
-        else
-        {
-            ID3D11UnorderedAccessView *null_uavs[2] = { nullptr, nullptr };
-            ctx->CSSetShaderResources(0, 1, null_srvs);
-            ctx->CSSetUnorderedAccessViews(0, 2, null_uavs, nullptr);
-            ctx->CSSetShader(nullptr, nullptr, 0);
-        }
+        // 单次绑回：不再先绑 nullptr 再绑 prev_*
+        ctx->CSSetShaderResources(0, 1, prev_srv ? restore_srvs : null_srvs);
+        ctx->CSSetUnorderedAccessViews(0, 1, prev_uav ? restore_uavs : null_uavs, nullptr);
+        ctx->CSSetShader(prev_cs.Get(), nullptr, 0);
     }
     else
     {
-        ID3D11UnorderedAccessView *null_uavs[1] = { nullptr };
-        if (preserve_cs_state)
-        {
-            // 单次绑回：不再先绑 nullptr 再绑 prev_*
-            ctx->CSSetShaderResources(0, 1, prev_srv ? restore_srvs : null_srvs);
-            ctx->CSSetUnorderedAccessViews(0, 1, prev_uavs[0] ? prev_uavs : null_uavs, nullptr);
-            ctx->CSSetShader(prev_cs.Get(), nullptr, 0);
-        }
-        else
-        {
-            ctx->CSSetShaderResources(0, 1, null_srvs);
-            ctx->CSSetUnorderedAccessViews(0, 1, null_uavs, nullptr);
-            ctx->CSSetShader(nullptr, nullptr, 0);
-        }
+        ctx->CSSetShaderResources(0, 1, null_srvs);
+        ctx->CSSetUnorderedAccessViews(0, 1, null_uavs, nullptr);
+        ctx->CSSetShader(nullptr, nullptr, 0);
     }
-    if (prev_uavs[0] != nullptr)
-        prev_uavs[0]->Release();
-    if (prev_uavs[1] != nullptr)
-        prev_uavs[1]->Release();
 
     if (direct_uav != nullptr)
     {
@@ -2258,12 +2166,9 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
                 {
                     r.fg_depth_flip_uav[i].Reset();
                     r.fg_mv_flip_uav[i].Reset();
-                    r.fg_hudless_flip_uav[i].Reset();
                     release_shared_nt(r.fg_depth_flip[i]);
                     release_shared_nt(r.fg_mv_flip[i]);
-                    release_shared_nt(r.fg_hudless_flip[i]);
                 }
-                r.fg_hudless_fmt = DXGI_FORMAT_UNKNOWN;
                 r.fg_flip_cursor = 0;
                 r.pending_fg_export = {};
                 r.target_fg_map = {};
@@ -2318,54 +2223,6 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
                 fg_ring_ready = true;
             else
                 reset_fg_ring();
-
-            // 2026-12-21（Phase 2B pre-overlay HUDLess）：6 槽正立纯 3D HUDLess 环（best-effort，失败不影响 depth/mv 路径）。
-            if (fg_ring_ready)
-            {
-                DXGI_FORMAT want_hudless_fmt = r.pq_linear_active
-                    ? DXGI_FORMAT_R10G10B10A2_UNORM
-                    : r.output_enc_format;
-                if (want_hudless_fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
-                    want_hudless_fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
-                else if (want_hudless_fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
-                    want_hudless_fmt = DXGI_FORMAT_B8G8R8A8_UNORM;
-                bool hudless_ok = true;
-                for (std::size_t i = 0; hudless_ok && i < InstanceRes::k_fg_flip_ring; ++i)
-                {
-                    r.fg_hudless_flip[i].d11 = make_shared_texture_nt(
-                        r.dw, r.dh, want_hudless_fmt,
-                        D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE);
-                    r.fg_hudless_flip[i].w = r.dw;
-                    r.fg_hudless_flip[i].h = r.dh;
-                    if (!r.fg_hudless_flip[i].d11 || !open_shared_nt(r.fg_hudless_flip[i]))
-                    {
-                        hudless_ok = false;
-                        break;
-                    }
-                    D3D11_UNORDERED_ACCESS_VIEW_DESC huav {};
-                    huav.Format = want_hudless_fmt;
-                    huav.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
-                    if (FAILED(g_d11dev->CreateUnorderedAccessView(
-                            r.fg_hudless_flip[i].d11.Get(), &huav, &r.fg_hudless_flip_uav[i])))
-                    {
-                        hudless_ok = false;
-                        break;
-                    }
-                }
-                if (hudless_ok)
-                {
-                    r.fg_hudless_fmt = want_hudless_fmt;
-                }
-                else
-                {
-                    for (std::size_t i = 0; i < InstanceRes::k_fg_flip_ring; ++i)
-                    {
-                        r.fg_hudless_flip_uav[i].Reset();
-                        release_shared_nt(r.fg_hudless_flip[i]);
-                    }
-                    r.fg_hudless_fmt = DXGI_FORMAT_UNKNOWN;
-                }
-            }
         }
     }
     bool merged_done = false;
@@ -3035,23 +2892,6 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
                     ex.motion_vectors = r.fg_mv_flip[export_src->flip_slot].d12.Get();
                     ex.depth_format = static_cast<std::uint32_t>(DXGI_FORMAT_R32_FLOAT);
                     ex.mv_format = static_cast<std::uint32_t>(DXGI_FORMAT_R16G16_FLOAT);
-                    // 2026-12-21（Phase 2B pre-overlay HUDLess）：正立纯 3D 帧由 finalize_output_d11 写出
-                    // （同步在步骤③、异步在 finish_instance，均先于 NameplateOverlay 与游戏后处理）。
-                    const bool hudless_planned =
-                        (g_async_upscale ? export_src->has_hudless : (input.output_target != nullptr && zc_out == nullptr));
-                    const bool hudless_shader_ok =
-                        (r.pq_linear_active && r.downsample_needed)
-                            ? (g_downsample_pq_encode_hudless_flip_cs != nullptr)
-                            : ((r.pq_linear_active
-                                    ? g_pq_encode_hudless_flip_cs != nullptr
-                                    : (r.downsample_needed && g_downsample_hudless_flip_cs != nullptr)));
-                    if (hudless_planned && hudless_shader_ok &&
-                        r.fg_hudless_flip[export_src->flip_slot].d12 &&
-                        r.fg_hudless_fmt != DXGI_FORMAT_UNKNOWN)
-                    {
-                        ex.hudless = r.fg_hudless_flip[export_src->flip_slot].d12.Get();
-                        ex.hudless_format = static_cast<std::uint32_t>(r.fg_hudless_fmt);
-                    }
                     ex.fence = nullptr;
                     ex.fence_value = 0;
                     ex.render_w = export_src->render_w;
@@ -3125,21 +2965,9 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
         if (input.output_target && zc_out == nullptr)
         {
             if (r.pq_linear_active || r.downsample_needed)
-            {
-                ID3D11UnorderedAccessView *sync_hudless_uav =
-                    (rc == FFX_API_RETURN_OK && fg_flipped_ok &&
-                     fg_flip_slot < InstanceRes::k_fg_flip_ring &&
-                     r.fg_hudless_flip_uav[fg_flip_slot] &&
-                     r.fg_hudless_fmt != DXGI_FORMAT_UNKNOWN)
-                        ? r.fg_hudless_flip_uav[fg_flip_slot].Get()
-                        : nullptr;
-                finalize_output_d11(game_context, r, input.output_target, false,
-                                    sync_hudless_uav, nullptr);
-            }
+                finalize_output_d11(game_context, r, input.output_target, false);
             else
-            {
                 game_context->CopyResource(input.output_target, r.tex_output.d11.Get());
-            }
         }
         // 2026-12-18（NPC 名牌分流）：同步模式下超分输出已落盘，立即叠回本帧 OverlayRT（若有）。
         if (rc == FFX_API_RETURN_OK && input.output_target != nullptr &&
@@ -3236,30 +3064,16 @@ bool finish_instance(SdkContext &sc, bool preserve_cs_state)
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     const std::uint64_t t_copy_start = qpc_us();
 #endif
-    bool async_hudless_written = false;
     if (output && r.tex_output.d11)
     {
         if (r.pq_linear_active || r.downsample_needed)
-        {
-            ID3D11UnorderedAccessView *async_hudless_uav =
-                (r.pending_fg_export.valid &&
-                 r.pending_fg_export.flip_slot < InstanceRes::k_fg_flip_ring &&
-                 r.fg_hudless_flip_uav[r.pending_fg_export.flip_slot] &&
-                 r.fg_hudless_fmt != DXGI_FORMAT_UNKNOWN)
-                    ? r.fg_hudless_flip_uav[r.pending_fg_export.flip_slot].Get()
-                    : nullptr;
-            finalize_output_d11(game_context, r, output, preserve_cs_state,
-                                async_hudless_uav, &async_hudless_written);
-        }
+            finalize_output_d11(game_context, r, output, preserve_cs_state);
         else
-        {
             game_context->CopyResource(output, r.tex_output.d11.Get());
-        }
     }
     // 2026-12-20（Phase 2B 异步相位对齐）：超分结果刚落盘到 output，记录该输出纹理对应的 FG 元数据。
     if (r.pending_fg_export.valid && output != nullptr)
     {
-        r.pending_fg_export.has_hudless = async_hudless_written;
         bool updated = false;
         for (InstanceRes::FgTargetEntry &entry : r.target_fg_map)
         {
@@ -3376,12 +3190,9 @@ void release_instance_res(SdkContext &sc)
     {
         r.fg_depth_flip_uav[i].Reset();
         r.fg_mv_flip_uav[i].Reset();
-        r.fg_hudless_flip_uav[i].Reset();
         release_shared_nt(r.fg_depth_flip[i]);
         release_shared_nt(r.fg_mv_flip[i]);
-        release_shared_nt(r.fg_hudless_flip[i]);
     }
-    r.fg_hudless_fmt = DXGI_FORMAT_UNKNOWN;
     r.fg_flip_cursor = 0;
     r.pending_fg_export = {};
     r.target_fg_map = {};
