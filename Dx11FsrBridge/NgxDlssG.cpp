@@ -1230,7 +1230,73 @@ bool get_module_dir(std::wstring &out_dir)
     return true;
 }
 
-// 定位 <BridgeDir>\..\NVIDIA\Streamline\（尾部带反斜杠，便于直接拼文件名）。
+// 定位 Streamline 候选目录（尾部带反斜杠，便于直接拼文件名，去重）：
+// 1) <BridgeDir>\..\NVIDIA\Streamline\（既有主路径，优先级最高）；
+// 2) <BridgeDir>\..\OptiScaler\Streamline\（随包 payload\OptiScaler\Streamline）；
+// 3) 已加载 OptiScaler.dll 所在目录的 \Streamline\ 与自身目录；
+// 4) <BridgeDir>\Streamline\。
+// 2026-12-21：OptiScaler 随包把 Streamline 2.14.16 放在 payload\OptiScaler\Streamline，
+// 且 nvngx_dlssg.dll 在同父目录 payload\OptiScaler；不再假设只有 <BridgeDir>\..\NVIDIA\Streamline。
+bool get_loaded_optiscaler_dir(std::wstring &out_dir)
+{
+    HMODULE mod = GetModuleHandleW(L"OptiScaler.dll");
+    if (mod == nullptr)
+        return false;
+    wchar_t path[MAX_PATH * 4] {};
+    const DWORD len = GetModuleFileNameW(mod, path, static_cast<DWORD>(sizeof(path) / sizeof(path[0])));
+    if (len == 0 || len >= static_cast<DWORD>(sizeof(path) / sizeof(path[0])))
+        return false;
+    const std::wstring full(path, len);
+    const std::size_t slash = full.find_last_of(L"\\/");
+    if (slash == std::wstring::npos)
+        return false;
+    out_dir = full.substr(0, slash);
+    return true;
+}
+
+std::vector<std::wstring> collect_streamline_candidates()
+{
+    std::vector<std::wstring> out;
+    auto add_dir = [&out](const std::wstring &raw)
+    {
+        if (raw.empty())
+            return;
+        std::wstring norm = raw;
+        for (wchar_t &ch : norm)
+        {
+            if (ch == L'/')
+                ch = L'\\';
+        }
+        while (norm.size() > 3u && norm.back() == L'\\')
+            norm.pop_back();
+        if (norm.empty())
+            return;
+        const std::wstring with_sep = norm + L"\\";
+        for (const std::wstring &e : out)
+        {
+            if (_wcsicmp(e.c_str(), with_sep.c_str()) == 0)
+                return;
+        }
+        out.push_back(with_sep);
+    };
+
+    std::wstring bridge_dir;
+    if (get_module_dir(bridge_dir))
+    {
+        add_dir(bridge_dir + L"\\..\\NVIDIA\\Streamline");
+        add_dir(bridge_dir + L"\\..\\OptiScaler\\Streamline");
+    }
+    std::wstring optiscaler_dir;
+    if (get_loaded_optiscaler_dir(optiscaler_dir))
+    {
+        add_dir(optiscaler_dir + L"\\Streamline");
+        add_dir(optiscaler_dir);
+    }
+    if (!bridge_dir.empty())
+        add_dir(bridge_dir + L"\\Streamline");
+    return out;
+}
+
 bool resolve_streamline_dir(std::wstring &out_dir)
 {
     std::wstring bridge_dir;
@@ -1247,24 +1313,70 @@ bool file_exists(const std::wstring &path)
     return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
+bool has_dlssg_runtime(const std::wstring &cand_dir, const std::wstring &optiscaler_dir)
+{
+    if (file_exists(cand_dir + L"nvngx_dlssg.dll"))
+        return true;
+    if (file_exists(cand_dir + L"..\\nvngx_dlssg.dll"))
+        return true;
+    if (!optiscaler_dir.empty() && file_exists(optiscaler_dir + L"\\nvngx_dlssg.dll"))
+        return true;
+    std::wstring bridge_dir;
+    if (get_module_dir(bridge_dir) &&
+        file_exists(bridge_dir + L"\\..\\NVIDIA\\DLSS\\nvngx_dlssg.dll"))
+        return true;
+    std::vector<std::wstring> extra;
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        extra = g_extra_plugin_dirs;
+    }
+    for (const std::wstring &d : extra)
+    {
+        std::wstring norm = d;
+        for (wchar_t &ch : norm)
+        {
+            if (ch == L'/')
+                ch = L'\\';
+        }
+        while (norm.size() > 3u && norm.back() == L'\\')
+            norm.pop_back();
+        if (!norm.empty() && file_exists(norm + L"\\nvngx_dlssg.dll"))
+            return true;
+    }
+    return false;
+}
+
 bool check_runtime_files(std::wstring &out_dir)
 {
-    if (!resolve_streamline_dir(out_dir))
-        return false;
-    static const wchar_t *const kDlls[] = {
+    static const wchar_t *const kStreamlineDlls[] = {
         L"sl.interposer.dll",
         L"sl.common.dll",
         L"sl.dlss_g.dll",
         L"sl.reflex.dll",
         L"sl.pcl.dll",
-        L"nvngx_dlssg.dll",
     };
-    for (const wchar_t *name : kDlls)
+    std::wstring optiscaler_dir;
+    (void)get_loaded_optiscaler_dir(optiscaler_dir);
+    const std::vector<std::wstring> candidates = collect_streamline_candidates();
+    for (const std::wstring &cand : candidates)
     {
-        if (!file_exists(out_dir + name))
-            return false;
+        bool all_streamline = true;
+        for (const wchar_t *name : kStreamlineDlls)
+        {
+            if (!file_exists(cand + name))
+            {
+                all_streamline = false;
+                break;
+            }
+        }
+        if (!all_streamline)
+            continue;
+        if (!has_dlssg_runtime(cand, optiscaler_dir))
+            continue;
+        out_dir = cand;
+        return true;
     }
-    return true;
+    return false;
 }
 
 // 校验 sl.interposer.dll FileVersion 前缀 2.14.16.（Stage A E1：Streamline v2.14.16）。
@@ -1307,6 +1419,16 @@ void init_streamline_once()
         log_msg(1, "ngx_dlssg init_failed step=runtime_files");
         return;
     }
+    // 2026-12-21：流式日志用 ASCII 目录名，避免 wide->char 截断丢中文路径。
+    const std::string dir_ascii = [](const std::wstring &ws) -> std::string
+    {
+        std::string out;
+        out.reserve(ws.size());
+        for (const wchar_t ch : ws)
+            out.push_back(ch < 0x80 ? static_cast<char>(ch) : '?');
+        return out;
+    }(dir);
+    log_msg(3, "ngx_dlssg streamline_dir=" + dir_ascii);
 
     const std::wstring interposer = dir + L"sl.interposer.dll";
     HMODULE mod = LoadLibraryExW(interposer.c_str(), nullptr,
@@ -1400,6 +1522,12 @@ void init_streamline_once()
         for (const std::wstring &d : extra)
             append_dir(d, true);
     }
+    append_dir(g_streamline_dir + L"\\..", true);
+    {
+        std::wstring optiscaler_dir;
+        if (get_loaded_optiscaler_dir(optiscaler_dir))
+            append_dir(optiscaler_dir, true);
+    }
     append_dir(g_streamline_dir + L"\\..\\DLSS", true);
     append_dir(g_streamline_dir + L"\\..\\..\\OptiScaler\\Optiscaler", true);
     g_plugin_dir_ptrs.reserve(g_plugin_dir_storage.size());
@@ -1444,9 +1572,8 @@ void init_streamline_once()
     }
 
     g_sl_loaded.store(true, std::memory_order_release);
-    std::string msg = "ngx_dlssg sl_init ok app_id=" + std::to_string(kDefaultNgxAppId) +
-                      " plugin_dirs=" + std::to_string(g_plugin_dir_ptrs.size());
-    log_msg(3, msg);
+    log_msg(2, "ngx_dlssg sl_init ok app_id=" + std::to_string(kDefaultNgxAppId) +
+                 " plugin_dirs=" + std::to_string(g_plugin_dir_ptrs.size()));
 }
 
 bool ensure_streamline_loaded()

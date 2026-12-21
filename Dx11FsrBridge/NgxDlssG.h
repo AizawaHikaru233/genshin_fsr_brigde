@@ -125,9 +125,9 @@ inline ModeParseResult parse_mode(const wchar_t *buf, std::size_t count, std::si
     return result;
 }
 
-// 解析 OptiScaler.ini [FrameGen] FGInput：仅当显式设为 dlssg（trim + ASCII 大小写无关）时返回 true。
-// 2026-12-20（E2 实测）：FGInput=dlssg 表示 OptiScaler 以桥的 Streamline DLSS-G 作为输入，
-// 此时应放行 OptiScaler 输出/限帧配置，不再按冲突退让。
+// 解析 OptiScaler.ini [FrameGen] FGInput：显式设为 dlssg 或 nukems（trim + ASCII 大小写无关）时返回 true。
+// 2026-12-20（E2 实测）+ 2026-12-21：FGInput=dlssg|nukems 表示 OptiScaler 以桥的 Streamline v2
+// DLSS-G 作为输入（StreamlineSpoofing 接管转换），此时应放行非 N 卡与输出/限帧配置，不再按冲突退让。
 inline bool parse_optiscaler_fg_input_dlssg(const wchar_t *buf, std::size_t count,
                                             std::size_t buf_cap) noexcept
 {
@@ -139,7 +139,8 @@ inline bool parse_optiscaler_fg_input_dlssg(const wchar_t *buf, std::size_t coun
     std::size_t last = 0;
     if (!trimmed_span(buf, count, buf_cap, first, last))
         return false;
-    return span_equals_ascii_ci(buf, first, last, L"dlssg");
+    return span_equals_ascii_ci(buf, first, last, L"dlssg") ||
+           span_equals_ascii_ci(buf, first, last, L"nukems");
 }
 
 // ---- 预检决策（纯函数，按下述固定优先级）----
@@ -178,19 +179,20 @@ struct PrecheckDecision
 };
 
 // 优先级：
-// ModeOff > NotNgxBackend > NonNvidiaVendor > ExternalStreamline >
-// (optiscaler_fg_input_dlssg == false 时) OptiscalerFg >
+// ModeOff > NotNgxBackend > (optiscaler_fg_input_dlssg == false 时) NonNvidiaVendor >
+// ExternalStreamline > (optiscaler_fg_input_dlssg == false 时) OptiscalerFg >
 // OptiscalerFgOutput > OptiscalerFramerateLimit >
 // RuntimeMissing > RuntimeVersionMismatch > Allow
-// 2026-12-20（E2 实测）：OptiScaler 配置 FGInput=dlssg 时，OptiScaler 主动以桥发出的
-// Streamline DLSS-G 作为输入，放行其输出/限帧配置，避免误退让。
+// 2026-12-20（E2 实测）+ 2026-12-21：OptiScaler 加载且 FGInput=dlssg|nukems 时，
+// OptiScaler 主动以桥发出的 Streamline DLSS-G 作为输入（StreamlineSpoofing 接管），
+// 故放行非 NVIDIA 显卡及输出/限帧配置，避免误退让；仍受 ExternalStreamline 与运行时 DLL 校验约束。
 inline PrecheckDecision decide_precheck(const PrecheckInput &in) noexcept
 {
     if (!in.enabled)
         return {false, PrecheckReason::ModeOff};
     if (!in.backend_is_ngx)
         return {false, PrecheckReason::NotNgxBackend};
-    if (!in.vendor_nvidia)
+    if (!in.vendor_nvidia && !in.optiscaler_fg_input_dlssg)
         return {false, PrecheckReason::NonNvidiaVendor};
     if (in.external_streamline)
         return {false, PrecheckReason::ExternalStreamline};

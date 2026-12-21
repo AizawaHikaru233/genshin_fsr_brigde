@@ -11342,12 +11342,14 @@ ngx_dlssg::PrecheckInput ngx_dlssg_conflict_probe()
     in.vendor_nvidia =
         (g_adapter_vendor.load(std::memory_order_relaxed) == k_zc_vendor_nvidia);
 
-    // 探测外部 Streamline：排除自身 <BridgeDir>\..\NVIDIA\Streamline\ 目录下的模块。
-    std::wstring own_dir;
-    if (!g_module_dir.empty())
+    // 探测外部 Streamline：排除自身随包候选目录下的模块（与 NgxDlssG.cpp 候选目录同源），
+    // 避免把随包 payload\OptiScaler\Streamline 误判为外部 Streamline。
+    std::vector<std::wstring> own_dirs;
+    auto add_own_dir = [&own_dirs](const std::wstring &raw)
     {
-        std::wstring tmp =
-            (g_module_dir.parent_path() / L"NVIDIA" / L"Streamline").wstring();
+        if (raw.empty())
+            return;
+        std::wstring tmp = raw;
         for (wchar_t &ch : tmp)
         {
             if (ch == L'/')
@@ -11356,7 +11358,28 @@ ngx_dlssg::PrecheckInput ngx_dlssg_conflict_probe()
         while (!tmp.empty() && tmp.back() == L'\\')
             tmp.pop_back();
         tmp += L'\\';
-        own_dir = std::move(tmp);
+        own_dirs.push_back(std::move(tmp));
+    };
+    if (!g_module_dir.empty())
+    {
+        const std::wstring bridge = g_module_dir.wstring();
+        add_own_dir((g_module_dir.parent_path() / L"NVIDIA" / L"Streamline").wstring());
+        add_own_dir((g_module_dir.parent_path() / L"OptiScaler" / L"Streamline").wstring());
+        add_own_dir((g_module_dir / L"Streamline").wstring());
+        const HMODULE opti_mod = GetModuleHandleW(L"OptiScaler.dll");
+        if (opti_mod != nullptr)
+        {
+            wchar_t opti_path[MAX_PATH * 4] {};
+            const DWORD n = GetModuleFileNameW(
+                opti_mod, opti_path, static_cast<DWORD>(std::size(opti_path)));
+            if (n > 0 && n < static_cast<DWORD>(std::size(opti_path)))
+            {
+                std::filesystem::path opti_dir = std::filesystem::path(opti_path).parent_path();
+                add_own_dir((opti_dir / L"Streamline").wstring());
+                add_own_dir(opti_dir.wstring());
+            }
+        }
+        (void)bridge;
     }
     const wchar_t *const streamline_dlls[] = {
         L"sl.interposer.dll",
@@ -11381,8 +11404,16 @@ ngx_dlssg::PrecheckInput ngx_dlssg_conflict_probe()
             if (ch == L'/')
                 ch = L'\\';
         }
-        const bool is_own = !own_dir.empty() && full.size() >= own_dir.size() &&
-                            _wcsnicmp(full.c_str(), own_dir.c_str(), own_dir.size()) == 0;
+        bool is_own = false;
+        for (const std::wstring &own_dir : own_dirs)
+        {
+            if (!own_dir.empty() && full.size() >= own_dir.size() &&
+                _wcsnicmp(full.c_str(), own_dir.c_str(), own_dir.size()) == 0)
+            {
+                is_own = true;
+                break;
+            }
+        }
         if (!is_own)
         {
             in.external_streamline = true;
@@ -11434,7 +11465,7 @@ ngx_dlssg::PrecheckInput ngx_dlssg_conflict_probe()
     }
     if (in.optiscaler_fg_input_dlssg)
     {
-        LOG_INFO(blog::cat::fg, "ngx_dlssg optiscaler_input_passthrough fg_input=dlssg");
+        LOG_INFO(blog::cat::fg, "ngx_dlssg optiscaler_input_passthrough fg_input=dlssg_or_nukems");
     }
     return in;
 }

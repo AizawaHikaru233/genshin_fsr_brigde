@@ -351,7 +351,8 @@ void test_precheck()
         p = good;
         p.optiscaler_fg_input_dlssg = true;
         p.vendor_nvidia = false;
-        CHECK_DEC(decide_precheck(p), false, PrecheckReason::NonNvidiaVendor, "non_nvidia");
+        p.optiscaler_fg_output_active = true;
+        CHECK_DEC(decide_precheck(p), true, PrecheckReason::Allow, "allow");
 
         p = good;
         p.optiscaler_fg_input_dlssg = true;
@@ -413,13 +414,18 @@ void test_parse_optiscaler_fg_input_dlssg()
     CHECK(parse_fg_input_dlssg_str(L"DLSSG"));
     CHECK(parse_fg_input_dlssg_str(L"  DlSsG\t"));
     CHECK(parse_fg_input_dlssg_str(L"\r\ndlssg\n"));
+    CHECK(parse_fg_input_dlssg_str(L"nukems"));
+    CHECK(parse_fg_input_dlssg_str(L"Nukems"));
+    CHECK(parse_fg_input_dlssg_str(L"  NUKEMS\t"));
 
-    // 非 dlssg 或非 ASCII 空白。
+    // 非 dlssg/nukems 或非 ASCII 空白。
     CHECK(!parse_fg_input_dlssg_str(L"auto"));
     CHECK(!parse_fg_input_dlssg_str(L"nofg"));
     CHECK(!parse_fg_input_dlssg_str(L"nvngxfg"));
     CHECK(!parse_fg_input_dlssg_str(L"dlssg2"));
     CHECK(!parse_fg_input_dlssg_str(L"dlss"));
+    CHECK(!parse_fg_input_dlssg_str(L"nukems2"));
+    CHECK(!parse_fg_input_dlssg_str(L"nukem"));
     CHECK(!parse_fg_input_dlssg_str(L"\u3000dlssg"));
     CHECK(!parse_fg_input_dlssg_str(L"dlssg\u3000"));
 }
