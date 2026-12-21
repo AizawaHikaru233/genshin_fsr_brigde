@@ -6,7 +6,7 @@
 > 条目关闭后直接删除；要留结论就移入文末「已解决」，并注明解决它的提交。
 > **章节号一经分配不再复用** —— 条目删除后编号留空（例如 13 之后直接是 16），因为代码注释按编号引用，重编号会让旧注释指向错误条目。
 
-最后更新：2026-12-20
+最后更新：2026-12-21
 
 > 本文用 E0–E3 标注证据强度：E0 静态阅读 / E1 离线可复现实验 / E2 实机运行日志 / E3 玩家侧反馈。
 
@@ -187,6 +187,18 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 **推进需要什么**：1) 新开批次设计并实现路线 2（D3D12 NGX 超分）及 `OptiScaler` 双识别验收；2) 随后按上述 3 项开展帧生成画质优化与实机对比；3) 如需面向普通用户默认启用，补齐 Streamline 运行时获取分发与外部工具性能 A/B 评估。
 
 **相关代码位置**：`Dx11FsrBridge/NgxDlssG.h`、`Dx11FsrBridge/NgxDlssG.cpp`、`Dx11FsrBridge/D3D12SwapChainProxy.h`、`Dx11FsrBridge/D3D12SwapChainProxy.cpp`、`Dx11FsrBridge/NgxBackend.h`、`Dx11FsrBridge/NgxBackend.cpp`、`Dx11FsrBridge/Ffx12Backend.cpp`、`Dx11FsrBridge/NgxReflex.h`、`Dx11FsrBridge/NgxReflex.cpp`、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`load_config`、`ngx_dlssg_conflict_probe`、`hooked_factory2_create_swap_chain_for_hwnd`、`try_fsr2_translation_draw`、`DllMain`）、`Dx11FsrBridge/Dx11FsrBridge.package.ini`、`scripts/Deploy-Bridge.ps1`、`.github/workflows/compile-check.yml`、`.github/workflows/build-release.yml`。
+
+---
+
+## 21. DLSS-G 帧生成路径性能改动的实机与性能验证未完成
+
+**现状**：2026-12-21 有一批内置 DLSS-G 帧生成路径性能改动（`present_streamline` 1/256 采样剖析与翻转 CS GPU 时间戳、`slDLSSGGetState` 采样门控、`slDLSSGSetOptions` 值语义脏检查与 Preset A 锁存、同帧池快照复用、`on_draw3_candidate` CS 状态 RAII、`present_streamline` 延迟 `Wait(next_v_post)`、Depth/MV 预处理翻转融合、HUDLess 翻转融合与 SDR `output_srv` 直读）。离线四构型编译与六道门禁已通过；清单要求的实机与性能验证尚未执行。
+
+**影响**：各项改动的实际 GPU 收益与实机稳定性没有 E2/E3 证据；`flip_ui_us` 门槛下的 `numthreads` 线程组 A/B 未触发、未调参。
+
+**推进需要什么**：在 4K + `NgxDlssg=on` 实机上用 `DX11FSRBRIDGE_DIAGNOSTICS=ON` 构建运行 2 分钟，采集 `d3d12_proxy_prof` / `ngx_dlssg_prof` 基线；再按无诊断构建做 PresentMon 三段 A/B、逐字节位等价探针与 D3D11 Debug Layer 检查；改善 <1% 按 `AGENTS.md` §一.5 回滚。
+
+**相关代码位置**：`Dx11FsrBridge/D3D12SwapChainProxy.cpp`、`Dx11FsrBridge/NgxDlssG.cpp`、`Dx11FsrBridge/NgxDlssG.h`、`Dx11FsrBridge/Ngx12Backend.cpp`、`Dx11FsrBridge/NgxShaders.cpp`、`Dx11FsrBridge/Ffx12ShaderSource.h`、`Dx11FsrBridge/Ffx12Backend.cpp`。
 
 ---
 

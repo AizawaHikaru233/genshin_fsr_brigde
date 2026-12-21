@@ -102,14 +102,30 @@ RWTexture2D<float> out_reactive : register(u2);
 #if defined(FFX12_MERGED_PQ_DECODE)
 RWTexture2D<float4> out_lin : register(u3);
 #endif
+#if defined(WITH_DLSSG_FLIP)
+// 2026-12-21（P3）：Depth/MV 预处理与 Y 轴翻转融合（与 kFlipDepthMvHlsl 等价）。
+RWTexture2D<float>  out_depth_flip : register(u4);
+RWTexture2D<float2> out_mv_flip    : register(u5);
+#endif
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
-    out_depth[id.xy] = in_depth.Load(int3(id.xy, 0)).x * g_depth_scale;
+    float depth_val = in_depth.Load(int3(id.xy, 0)).x * g_depth_scale;
+    out_depth[id.xy] = depth_val;
     float4 c = in_mv.Load(int3(id.xy, 0));
     float2 d = c.rg - 0.498039;
     float2 mv = -sign(d) * (4.0 * d * d) * g_flip;
     out_mv[id.xy] = mv;
+#if defined(WITH_DLSSG_FLIP)
+    uint fw = 0, fh = 0;
+    out_depth_flip.GetDimensions(fw, fh);
+    if (id.x < fw && id.y < fh)
+    {
+        uint2 flip_xy = uint2(id.x, fh - 1u - id.y);
+        out_depth_flip[flip_xy] = depth_val;
+        out_mv_flip[flip_xy]    = float2(mv.x, -mv.y);
+    }
+#endif
 #if !defined(FFX12_MERGED_NO_REACTIVE)
 #if defined(FFX12_MERGED_STENCIL_REACTIVE)
     // 2026-12-19（XeSS 双阈值速度门控 reactive）：
@@ -164,6 +180,10 @@ void main(uint3 id : SV_DispatchThreadID)
 inline constexpr char g_pq_encode_d11_hlsl[] = R"(
 Texture2D<float4> in_lin : register(t0);
 RWTexture2D<float4> out_pq : register(u0);
+#if defined(WITH_DLSSG_HUDLESS_FLIP)
+// 2026-12-21（P2-2B）：HDR/PQ 编码 CS 双 UAV 变体（u1 = 翻转后的 HUDLess）。
+RWTexture2D<float4> out_hudless_flip : register(u1);
+#endif
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -172,7 +192,14 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 ym = pow(y, 2610.0 / 16384.0);
     float3 v = ((3424.0 / 4096.0) + (2413.0 / 128.0) * ym) / (1.0 + (2392.0 / 128.0) * ym);
     float3 pq = saturate(pow(max(v, 0.0), 2523.0 / 32.0));
-    out_pq[id.xy] = float4(pq, c.a);
+    float4 out_val = float4(pq, c.a);
+    out_pq[id.xy] = out_val;
+#if defined(WITH_DLSSG_HUDLESS_FLIP)
+    uint hw = 0, hh = 0;
+    out_hudless_flip.GetDimensions(hw, hh);
+    if (id.x < hw && id.y < hh)
+        out_hudless_flip[uint2(id.x, hh - 1u - id.y)] = out_val;
+#endif
 }
 )";
 
@@ -183,6 +210,10 @@ void main(uint3 id : SV_DispatchThreadID)
 inline constexpr char g_downsample_pq_encode_d11_hlsl[] = R"(
 Texture2D<float4> in_lin : register(t0);
 RWTexture2D<float4> out_pq : register(u0);
+#if defined(WITH_DLSSG_HUDLESS_FLIP)
+// 2026-12-21（P2-2B）：下采样 + PQ 编码 CS 双 UAV 变体（u1 = 翻转后的 HUDLess）。
+RWTexture2D<float4> out_hudless_flip : register(u1);
+#endif
 float lanczos2(float x)
 {
     float ax = abs(x);
@@ -262,7 +293,14 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 ym = pow(y, 2610.0 / 16384.0);
     float3 v = ((3424.0 / 4096.0) + (2413.0 / 128.0) * ym) / (1.0 + (2392.0 / 128.0) * ym);
     float3 pq = saturate(pow(max(v, 0.0), 2523.0 / 32.0));
-    out_pq[id.xy] = float4(pq, saturate(alpha));
+    float4 out_val = float4(pq, saturate(alpha));
+    out_pq[id.xy] = out_val;
+#if defined(WITH_DLSSG_HUDLESS_FLIP)
+    uint hw = 0, hh = 0;
+    out_hudless_flip.GetDimensions(hw, hh);
+    if (id.x < hw && id.y < hh)
+        out_hudless_flip[uint2(id.x, hh - 1u - id.y)] = out_val;
+#endif
 }
 )";
 
@@ -272,6 +310,10 @@ void main(uint3 id : SV_DispatchThreadID)
 inline constexpr char g_downsample_d11_hlsl[] = R"(
 Texture2D<float4> in_tex : register(t0);
 RWTexture2D<float4> out_tex : register(u0);
+#if defined(WITH_DLSSG_HUDLESS_FLIP)
+// 2026-12-21（P2-2B）：SDR 下采样 CS 双 UAV 变体（u1 = 翻转后的 HUDLess）。
+RWTexture2D<float4> out_hudless_flip : register(u1);
+#endif
 float lanczos2(float x)
 {
     float ax = abs(x);
@@ -347,7 +389,14 @@ void main(uint3 id : SV_DispatchThreadID)
         rgb = fb.rgb;
         alpha = fb.a;
     }
-    out_tex[id.xy] = float4(max(rgb, 0.0), saturate(alpha));
+    float4 out_val = float4(max(rgb, 0.0), saturate(alpha));
+    out_tex[id.xy] = out_val;
+#if defined(WITH_DLSSG_HUDLESS_FLIP)
+    uint hw = 0, hh = 0;
+    out_hudless_flip.GetDimensions(hw, hh);
+    if (id.x < hw && id.y < hh)
+        out_hudless_flip[uint2(id.x, hh - 1u - id.y)] = out_val;
+#endif
 }
 )";
 

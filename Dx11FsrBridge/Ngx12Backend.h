@@ -196,8 +196,20 @@ inline constexpr bool route_select_release_all(bool external_d12_present,
 #include <string>
 #include <vector>
 
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+#include <d3d11.h>
+#include <wrl/client.h>
+#include "NgxDlssG.h"
+#endif
+
 struct ID3D11DeviceContext;
 struct ID3D12Device;
+
+namespace ngx_dlssg
+{
+struct DlssgFlipTargets;
+struct DlssgHudlessTarget;
+}
 
 namespace ffx12
 {
@@ -239,10 +251,25 @@ bool is_routed() noexcept;
 bool should_release_all() noexcept;
 
 // 每帧入口（由 Ffx12Backend.cpp 在 BackendKind::Ngx 且 is_routed() 时调用）。
-bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t instance_key);
+// 2026-12-21（P3/P2）：flip_targets / hudless_target 由 Ffx12Backend 在 g_mutex 之前预取传入；
+// out_* 入口立即置 false，成功由 ngx12 写 true（失配则保持 false → 调用方走原翻转 CS 兜底）。
+bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t instance_key,
+              const ngx_dlssg::DlssgFlipTargets *flip_targets = nullptr,
+              bool *out_did_flip = nullptr,
+              const ngx_dlssg::DlssgHudlessTarget *hudless_target = nullptr,
+              bool *out_hudless_written = nullptr);
 
 // 向 NgxDlssG 导出当前共享池 depth/motion 快照（字段布局与 NgxBackend::DlssgPoolSnapshot 一致）。
 bool export_dlssg_pool_snapshot(ngx::DlssgPoolSnapshot &out);
+
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+// 2026-12-21（P3）：NgxDlssG::prepare_flip_depth_mv_uavs 的池元信息只读快照（g_snap_mutex）。
+bool copy_dlssg_pool_meta(std::uint64_t &epoch, std::uint32_t &rw, std::uint32_t &rh) noexcept;
+// 2026-12-21（P2-2A）：SDR 直拷路径的独立只读导出（g_mutex 内拷贝 ComPtr 后立即释放锁）。
+bool copy_direct_output_srv(Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> &out_srv,
+                            std::uint32_t &out_w, std::uint32_t &out_h,
+                            DXGI_FORMAT &out_fmt) noexcept;
+#endif
 
 // DllMain(DLL_PROCESS_DETACH) 两个分支均调用：仅 try_lock 并 Detach 全部文件级 ComPtr，
 // 不阻塞等待锁（满足 loader-lock 纪律）。

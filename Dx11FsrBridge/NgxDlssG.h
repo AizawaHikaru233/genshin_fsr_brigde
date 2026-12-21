@@ -19,6 +19,11 @@
 #include <cstdint>
 #include <cwchar>
 
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+#include <d3d11.h>
+#include <wrl/client.h>
+#endif
+
 namespace ngx_dlssg
 {
 
@@ -582,7 +587,147 @@ struct FrameStateMachine
     }
 };
 
+// ---- P5（2026-12-21）：slDLSSGSetOptions 脏检查的值语义键 ----
+// 覆盖 build_dlssg_options 的全部可变字段 + valid + viewport_id；
+// enableUserInterfaceRecomposition 由 mode / hudless_fmt / uialpha_fmt 唯一派生，不单列。
+struct DlssgOptionsKey
+{
+    bool valid = false;
+    std::uint32_t viewport_id = 0;
+    std::uint32_t mode = 0;
+    std::uint32_t num_back_buffers = 0;
+    std::uint32_t render_w = 0;
+    std::uint32_t render_h = 0;
+    std::uint32_t color_w = 0;
+    std::uint32_t color_h = 0;
+    std::uint32_t color_format = 0;
+    std::uint32_t hudless_fmt = 0;
+    std::uint32_t uialpha_fmt = 0;
+
+    bool operator==(const DlssgOptionsKey &o) const noexcept
+    {
+        return valid == o.valid && viewport_id == o.viewport_id && mode == o.mode &&
+               num_back_buffers == o.num_back_buffers && render_w == o.render_w &&
+               render_h == o.render_h && color_w == o.color_w && color_h == o.color_h &&
+               color_format == o.color_format && hudless_fmt == o.hudless_fmt &&
+               uialpha_fmt == o.uialpha_fmt;
+    }
+    bool operator!=(const DlssgOptionsKey &o) const noexcept
+    {
+        return !(*this == o);
+    }
+};
+
+// ---- P4（2026-12-21）：on_present_post slDLSSGGetState 采样门控（纯逻辑，单测覆盖）----
+struct StateSampleKey
+{
+    bool was_3d = false;
+    std::uint32_t render_w = 0;
+    std::uint32_t render_h = 0;
+    std::uint32_t display_w = 0;
+    std::uint32_t display_h = 0;
+    std::uint32_t hudless_fmt = 0;
+    std::uint32_t effective_uialpha_fmt = 0;
+
+    bool operator==(const StateSampleKey &o) const noexcept
+    {
+        return was_3d == o.was_3d && render_w == o.render_w && render_h == o.render_h &&
+               display_w == o.display_w && display_h == o.display_h &&
+               hudless_fmt == o.hudless_fmt &&
+               effective_uialpha_fmt == o.effective_uialpha_fmt;
+    }
+    bool operator!=(const StateSampleKey &o) const noexcept
+    {
+        return !(*this == o);
+    }
+};
+
+struct StateSampleGate
+{
+    std::uint64_t tick = 0;
+    StateSampleKey prev_key {};
+    bool last_failed = false;
+    bool err_logged = false;
+    bool has_prev_key = false;
+
+    void reset() noexcept
+    {
+        tick = 0;
+        prev_key = StateSampleKey {};
+        last_failed = false;
+        err_logged = false;
+        has_prev_key = false;
+    }
+
+    // 每个 query_state 帧推进一次 tick；返回 true 表示本帧应真正调用 slDLSSGGetState。
+    bool begin(const StateSampleKey &cur_key) noexcept
+    {
+        ++tick;
+        const bool need_query =
+            (!has_prev_key || tick <= 4u || (tick % 180u) == 0u ||
+             (cur_key != prev_key) || (last_failed && (tick % 30u) == 0u));
+        if (need_query)
+        {
+            prev_key = cur_key;
+            has_prev_key = true;
+        }
+        return need_query;
+    }
+
+    bool is_periodic() const noexcept
+    {
+        return tick <= 4u || (tick % 180u) == 0u;
+    }
+
+    // 返回 true 表示「上一次失败、这一次成功」，调用方应立即补记一条状态日志。
+    bool on_result(bool ok) noexcept
+    {
+        if (ok)
+        {
+            const bool recovered = last_failed;
+            last_failed = false;
+            err_logged = false;
+            return recovered;
+        }
+        last_failed = true;
+        return false;
+    }
+};
+
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+
+using Microsoft::WRL::ComPtr;
+
+// 2026-12-21（P3）：Depth/MV 预处理 CS 融合 Y 轴翻转的预取目标（调用方在 Ngx12 g_mutex 之前填充）。
+// 析构遇 g_exiting 只 Detach()（loader-lock 纪律）；非退出期正常 Release。
+struct DlssgFlipTargets
+{
+    bool valid = false;
+    ID3D11Device *dev = nullptr;
+    std::uint64_t epoch = 0;
+    std::uint32_t w = 0;
+    std::uint32_t h = 0;
+    ComPtr<ID3D11UnorderedAccessView> depth_uav;
+    ComPtr<ID3D11UnorderedAccessView> mv_uav;
+    ~DlssgFlipTargets() noexcept;
+};
+
+// 2026-12-21（P2-2B）：HDR/PQ 与下采样 CS 双 UAV 融合的 HUDLess 预取目标。
+struct DlssgHudlessTarget
+{
+    bool valid = false;
+    ID3D11Device *dev = nullptr;
+    std::uint64_t epoch = 0;
+    std::uint32_t w = 0;
+    std::uint32_t h = 0;
+    ComPtr<ID3D11UnorderedAccessView> hudless_uav;
+    ~DlssgHudlessTarget() noexcept;
+};
+
+bool prepare_flip_depth_mv_uavs(DlssgFlipTargets &out) noexcept;
+bool prepare_hudless_uav(DlssgHudlessTarget &out) noexcept;
+void note_dispatch_fusion(bool did_flip, bool hudless_written) noexcept;
+bool is_active() noexcept;
 
 // ---- 运行期回调解耦（不依赖其他模块符号）----
 using PoolExportFn = bool (*)(void *user, void *snapshot_out);

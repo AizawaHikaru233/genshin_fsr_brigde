@@ -955,6 +955,93 @@ void test_state_machine_latch_suspend_fatal()
     }
 }
 
+// 2026-12-21（P5）：DlssgOptionsKey 值语义键逐成员比较（任一字段变化都不相等）。
+void test_dlssg_options_key()
+{
+    using namespace ngx_dlssg;
+    DlssgOptionsKey a {};
+    a.valid = true;
+    a.viewport_id = 0;
+    a.mode = 1;
+    a.num_back_buffers = 3;
+    a.render_w = 1920;
+    a.render_h = 1080;
+    a.color_w = 3840;
+    a.color_h = 2160;
+    a.color_format = 24;
+    a.hudless_fmt = 24;
+    a.uialpha_fmt = 61;
+    DlssgOptionsKey b = a;
+    CHECK(a == b);
+    CHECK(!(a != b));
+    { auto c = a; c.valid = false; CHECK(a != c); }
+    { auto c = a; c.viewport_id = 1; CHECK(a != c); }
+    { auto c = a; c.mode = 0; CHECK(a != c); }
+    { auto c = a; c.num_back_buffers = 2; CHECK(a != c); }
+    { auto c = a; c.render_w = 1280; CHECK(a != c); }
+    { auto c = a; c.render_h = 720; CHECK(a != c); }
+    { auto c = a; c.color_w = 1920; CHECK(a != c); }
+    { auto c = a; c.color_h = 1080; CHECK(a != c); }
+    { auto c = a; c.color_format = 28; CHECK(a != c); }
+    { auto c = a; c.hudless_fmt = 0; CHECK(a != c); }
+    { auto c = a; c.uialpha_fmt = 0; CHECK(a != c); }
+    DlssgOptionsKey d1 {};
+    DlssgOptionsKey d2 {};
+    CHECK(d1 == d2);
+}
+
+// 2026-12-21（P4）：StateSampleGate 采样门控（健康 180 帧 1 次 / 失败 30 帧重试 / 恢复立即）。
+void test_state_sample_gate()
+{
+    using namespace ngx_dlssg;
+    StateSampleKey k {};
+    k.was_3d = true;
+    k.render_w = 1920;
+    k.render_h = 1080;
+    k.display_w = 3840;
+    k.display_h = 2160;
+    k.hudless_fmt = 24;
+    k.effective_uialpha_fmt = 61;
+
+    StateSampleGate gate {};
+    CHECK(!gate.has_prev_key);
+    int q = 0;
+    for (int i = 0; i < 180; ++i)
+        if (gate.begin(k))
+            ++q;
+    CHECK_EQ(q, 5); // tick 1..4 + tick 180
+    CHECK(gate.has_prev_key);
+    int q2 = 0;
+    for (int i = 0; i < 180; ++i)
+        if (gate.begin(k))
+            ++q2;
+    CHECK_EQ(q2, 1); // 180 帧窗口 1 次（tick 360）
+
+    // 失败：last_failed=true → 每 30 帧重试；恢复 eOk 当帧返回 true。
+    CHECK(!gate.on_result(false));
+    int q3 = 0;
+    for (int i = 0; i < 90; ++i)
+        if (gate.begin(k))
+            ++q3;
+    CHECK_EQ(q3, 3); // 390/420/450
+    CHECK(gate.on_result(true)); // recovered -> 当帧应立即记录
+    CHECK(!gate.last_failed);
+    CHECK(!gate.err_logged);
+
+    // key 变化立即触发查询。
+    StateSampleKey k2 = k;
+    k2.effective_uialpha_fmt = 0;
+    CHECK(gate.begin(k2));
+
+    // 生命周期重置：tick/has_prev_key/last_failed/err_logged 清零，下一帧立即采样。
+    gate.reset();
+    CHECK_EQ(gate.tick, 0u);
+    CHECK(!gate.has_prev_key);
+    CHECK(!gate.last_failed);
+    CHECK(!gate.err_logged);
+    CHECK(gate.begin(k));
+}
+
 } // namespace
 
 int main()
@@ -968,6 +1055,8 @@ int main()
     test_state_machine_3d();
     test_state_machine_rollback_and_non3d();
     test_state_machine_latch_suspend_fatal();
+    test_dlssg_options_key();
+    test_state_sample_gate();
 
     std::printf("NgxDlssGTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

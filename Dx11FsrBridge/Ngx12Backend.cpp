@@ -56,6 +56,9 @@
 #include "NgxParamMap.h"
 #include "NgxProviderPick.h"
 #include "NgxShaders.h"
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+#include "NgxDlssG.h"
+#endif
 #include "third_party/ngx/nvsdk_ngx_params.h"
 
 namespace ngx12
@@ -758,6 +761,8 @@ Ngx12Instance g_inst;
 std::mutex g_snap_mutex;
 ComPtr<ID3D11Texture2D> g_snap_depth;
 ComPtr<ID3D11Texture2D> g_snap_motion;
+ComPtr<ID3D11UnorderedAccessView> g_snap_depth_uav;
+ComPtr<ID3D11UnorderedAccessView> g_snap_motion_uav;
 std::uint32_t g_snap_rw = 0;
 std::uint32_t g_snap_rh = 0;
 std::uint32_t g_snap_dw = 0;
@@ -1185,6 +1190,8 @@ void update_dlssg_snapshot(bool valid, bool share_failed)
     {
         g_snap_depth.Reset();
         g_snap_motion.Reset();
+        g_snap_depth_uav.Reset();
+        g_snap_motion_uav.Reset();
         g_snap_rw = g_snap_rh = g_snap_dw = g_snap_dh = 0;
         g_snap_output_fmt = 0;
         g_snap_valid = false;
@@ -1193,6 +1200,9 @@ void update_dlssg_snapshot(bool valid, bool share_failed)
     }
     g_snap_depth = g_inst.depth_d11;
     g_snap_motion = g_inst.motion_d11;
+    // 2026-12-21（P3）：翻转融合预取的 UAV 快照（与池同步）；只在 g_snap_valid 时有效。
+    g_snap_depth_uav = g_inst.depth_uav;
+    g_snap_motion_uav = g_inst.motion_uav;
     g_snap_rw = g_inst.key.rw;
     g_snap_rh = g_inst.key.rh;
     g_snap_dw = g_inst.key.dw;
@@ -2111,6 +2121,20 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
                                                      g_inst.output_srv.GetAddressOf())) &&
              g_inst.output_srv;
     }
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    // 2026-12-21（P2-2A）：SDR 直拷路径（!pq_linear && !downsample）也建 output_srv，
+    // 供 on_post_dispatch_pre_overlay 直接读 g_inst.output_srv 跳过 OmBindGuard。
+    if (ok && !g_inst.output_srv && ngx::dlssg_shared_input_enabled() && ngx_dlssg::is_active())
+    {
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd {};
+        sd.Format = output_dx;
+        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sd.Texture2D.MipLevels = 1;
+        ok = SUCCEEDED(dev->CreateShaderResourceView(g_inst.output_d11.Get(), &sd,
+                                                     g_inst.output_srv.GetAddressOf())) &&
+             g_inst.output_srv;
+    }
+#endif
     if (!ok)
     {
         log_pool_error([]() { return std::string("ngx12_core pool_view_fail"); });
@@ -2476,12 +2500,34 @@ ID3D11UnorderedAccessView *resolve_direct_output_uav(ID3D11Texture2D *output_tar
     return slot->uav.Get();
 }
 
-bool finalize_output_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *output_target)
+bool finalize_output_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *output_target,
+                         const ngx_dlssg::DlssgHudlessTarget *hudless_target,
+                         bool *out_hudless_written)
 {
     const bool use_pq = g_inst.pq_linear_active;
     const bool use_ds = g_inst.key.downsample_needed;
     if (!use_pq && !use_ds)
     {
+        // 2026-12-21（P2-2A）：SDR 直拷路径的 output_srv 懒创建兜底（中途开启 DLSS-G 同样生效）。
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+        if (!g_inst.output_srv && g_inst.output_d11 && g_d11_device &&
+            ngx::dlssg_shared_input_enabled() && ngx_dlssg::is_active())
+        {
+            const DXGI_FORMAT out_dx =
+                static_cast<DXGI_FORMAT>(typed_d12_color_format(g_inst.key.output_fmt));
+            if (out_dx != DXGI_FORMAT_UNKNOWN)
+            {
+                D3D11_SHADER_RESOURCE_VIEW_DESC sd {};
+                sd.Format = out_dx;
+                sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                sd.Texture2D.MipLevels = 1;
+                const HRESULT srv_hr = g_d11_device->CreateShaderResourceView(
+                    g_inst.output_d11.Get(), &sd, g_inst.output_srv.GetAddressOf());
+                if (FAILED(srv_hr))
+                    g_inst.output_srv.Reset();
+            }
+        }
+#endif
         // 按目标实际尺寸走 CopyResource 或 CopySubresourceRegion，
         // 避免超分输出尺寸与游戏输出纹理尺寸不一致时 CopyResource 静默失败。
         D3D11_TEXTURE2D_DESC odesc {};
@@ -2541,6 +2587,18 @@ bool finalize_output_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *output_targe
     OmBindGuard om_guard;
     if (direct_uav != nullptr)
         om_guard.save_and_unbind(ctx);
+
+    // 2026-12-21（P2-2B）：HUDLess 双 UAV 融合。仅直接输出 UAV 路径 + 目标全匹配才启用；
+    // 失配/无目标立即保持 nullptr → 原单 UAV 路径 + on_post_dispatch_pre_overlay 的翻转 CS 兜底。
+    ID3D11UnorderedAccessView *hudless_flip_uav = nullptr;
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    if (direct_uav != nullptr && hudless_target != nullptr && hudless_target->valid &&
+        hudless_target->dev == g_d11_device.Get() && hudless_target->epoch == g_inst.pool_epoch &&
+        hudless_target->w == g_inst.key.dw && hudless_target->h == g_inst.key.dh &&
+        hudless_target->hudless_uav)
+        hudless_flip_uav = hudless_target->hudless_uav.Get();
+#endif
+
     ID3D11UnorderedAccessView *target_uav = direct_uav;
     if (target_uav == nullptr)
     {
@@ -2556,20 +2614,42 @@ bool finalize_output_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *output_targe
     }
 
     bool dispatched = false;
-    if (use_pq && use_ds)
-        dispatched = ngxshaders::dispatch_downsample_pq_encode_cs(
-            ctx, g_inst.output_srv.Get(), target_uav, g_inst.key.dw, g_inst.key.dh);
-    else if (use_pq)
-        dispatched = ngxshaders::dispatch_pq_encode_cs(
-            ctx, g_inst.output_srv.Get(), target_uav, g_inst.key.dw, g_inst.key.dh);
-    else if (use_ds)
-        dispatched = ngxshaders::dispatch_downsample_cs(
-            ctx, g_inst.output_srv.Get(), target_uav, g_inst.key.dw, g_inst.key.dh);
+    bool hudless_fused = false;
+    if (hudless_flip_uav != nullptr)
+    {
+        if (use_pq && use_ds)
+            dispatched = ngxshaders::dispatch_downsample_pq_encode_cs(
+                ctx, g_inst.output_srv.Get(), target_uav, g_inst.key.dw, g_inst.key.dh,
+                hudless_flip_uav);
+        else if (use_pq)
+            dispatched = ngxshaders::dispatch_pq_encode_cs(
+                ctx, g_inst.output_srv.Get(), target_uav, g_inst.key.dw, g_inst.key.dh,
+                hudless_flip_uav);
+        else if (use_ds)
+            dispatched = ngxshaders::dispatch_downsample_cs(
+                ctx, g_inst.output_srv.Get(), target_uav, g_inst.key.dw, g_inst.key.dh,
+                hudless_flip_uav);
+        hudless_fused = dispatched;
+    }
+    if (!dispatched)
+    {
+        if (use_pq && use_ds)
+            dispatched = ngxshaders::dispatch_downsample_pq_encode_cs(
+                ctx, g_inst.output_srv.Get(), target_uav, g_inst.key.dw, g_inst.key.dh);
+        else if (use_pq)
+            dispatched = ngxshaders::dispatch_pq_encode_cs(
+                ctx, g_inst.output_srv.Get(), target_uav, g_inst.key.dw, g_inst.key.dh);
+        else if (use_ds)
+            dispatched = ngxshaders::dispatch_downsample_cs(
+                ctx, g_inst.output_srv.Get(), target_uav, g_inst.key.dw, g_inst.key.dh);
+    }
     if (!dispatched)
     {
         om_guard.restore();
         return false;
     }
+    if (hudless_fused && out_hudless_written != nullptr)
+        *out_hudless_written = true;
     om_guard.restore();
     if (direct_uav != nullptr)
         return true;
@@ -2709,6 +2789,38 @@ bool export_dlssg_pool_snapshot(ngx::DlssgPoolSnapshot &out)
     return true;
 }
 
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+// 2026-12-21（P3）：NgxDlssG::prepare_flip_depth_mv_uavs 的池元信息只读快照（叶子锁 g_snap_mutex）。
+bool copy_dlssg_pool_meta(std::uint64_t &epoch, std::uint32_t &rw, std::uint32_t &rh) noexcept
+{
+    std::lock_guard<std::mutex> lock(g_snap_mutex);
+    if (!g_snap_valid)
+        return false;
+    epoch = g_snap_epoch;
+    rw = g_snap_rw;
+    rh = g_snap_rh;
+    return true;
+}
+
+// 2026-12-21（P2-2A）：SDR 直拷路径的独立只读导出（g_mutex 内拷贝 ComPtr 后立即释放锁）。
+// 仅 !pq && !downsample 时返回 true；不改 PoolSnapshotLocal / DlssgPoolSnapshot 布局。
+bool copy_direct_output_srv(ComPtr<ID3D11ShaderResourceView> &out_srv,
+                            std::uint32_t &out_w, std::uint32_t &out_h,
+                            DXGI_FORMAT &out_fmt) noexcept
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_exiting.load(std::memory_order_acquire) || !g_inst.pool_valid || !g_inst.output_srv)
+        return false;
+    if (g_inst.pq_linear_active || g_inst.key.downsample_needed)
+        return false;
+    out_srv = g_inst.output_srv;
+    out_w = g_inst.key.dw;
+    out_h = g_inst.key.dh;
+    out_fmt = static_cast<DXGI_FORMAT>(typed_d12_color_format(g_inst.key.output_fmt));
+    return true;
+}
+#endif
+
 void detach_on_process_exit() noexcept
 {
     g_exiting.store(true, std::memory_order_release);
@@ -2781,6 +2893,8 @@ void detach_on_process_exit() noexcept
         {
             g_snap_depth.Detach();
             g_snap_motion.Detach();
+            g_snap_depth_uav.Detach();
+            g_snap_motion_uav.Detach();
             g_snap_valid = false;
             g_snap_share_failed = false;
         }
@@ -2791,8 +2905,17 @@ void detach_on_process_exit() noexcept
 // ============================================================================
 // 每帧入口：D3D11 预处理 -> D3D12 NGX EvaluateFeature（共享围栏异步）-> D3D11 输出后处理
 // ============================================================================
-bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t instance_key)
+bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t instance_key,
+              const ngx_dlssg::DlssgFlipTargets *flip_targets,
+              bool *out_did_flip,
+              const ngx_dlssg::DlssgHudlessTarget *hudless_target,
+              bool *out_hudless_written)
 {
+    // 2026-12-21（P3/P2）：入口立即清零两个本帧融合结果；失败/失配保持 false → 调用方兜底。
+    if (out_did_flip != nullptr)
+        *out_did_flip = false;
+    if (out_hudless_written != nullptr)
+        *out_hudless_written = false;
     if (!is_routed() || g_passthrough)
         return false;
     if (ctx == nullptr || in.color == nullptr || in.depth == nullptr || in.motion == nullptr ||
@@ -2968,6 +3091,15 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64
     const bool same_dm = depth_slot->w != 0 && depth_slot->w == motion_slot->w &&
                          depth_slot->h == motion_slot->h;
     bool decoded_in_merged = false;
+    // 2026-12-21（P3）：翻转融合目标严格校验（dev/epoch/w/h/UAV 与非 same_dm 失配 → 跳过）。
+    bool flip_fusion = false;
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    flip_fusion = flip_targets != nullptr && flip_targets->valid &&
+                  flip_targets->dev == g_d11_device.Get() &&
+                  flip_targets->epoch == g_inst.pool_epoch &&
+                  flip_targets->w == key.rw && flip_targets->h == key.rh &&
+                  flip_targets->depth_uav && flip_targets->mv_uav && same_dm;
+#endif
 
     if (pq_linear && g_inst.color_uav && g_inst.cb && same_dm &&
         ngxshaders::merged_pq_available())
@@ -2979,13 +3111,29 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64
         {
             const bool reactive_ok =
                 ngxshaders::merged_pq_is_2uav() || ensure_reactive_resource(g_d11_device.Get());
-            if (reactive_ok &&
-                ngxshaders::dispatch_merged_pq_cs(
-                    ctx, depth_slot->srv.Get(), motion_slot->srv.Get(), color_slot->srv.Get(),
-                    g_inst.cb.Get(), g_inst.depth_uav.Get(), g_inst.motion_uav.Get(),
-                    g_inst.reactive_uav.Get(), g_inst.color_uav.Get(), key.rw, key.rh))
+            if (reactive_ok)
             {
-                decoded_in_merged = true;
+                bool flip_dispatched = false;
+                if (flip_fusion)
+                {
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+                    flip_dispatched = ngxshaders::dispatch_merged_pq_cs(
+                        ctx, depth_slot->srv.Get(), motion_slot->srv.Get(), color_slot->srv.Get(),
+                        g_inst.cb.Get(), g_inst.depth_uav.Get(), g_inst.motion_uav.Get(),
+                        g_inst.reactive_uav.Get(), g_inst.color_uav.Get(), key.rw, key.rh,
+                        flip_targets->depth_uav.Get(), flip_targets->mv_uav.Get());
+#endif
+                }
+                bool merged_dispatched = flip_dispatched;
+                if (!flip_dispatched)
+                    merged_dispatched = ngxshaders::dispatch_merged_pq_cs(
+                        ctx, depth_slot->srv.Get(), motion_slot->srv.Get(), color_slot->srv.Get(),
+                        g_inst.cb.Get(), g_inst.depth_uav.Get(), g_inst.motion_uav.Get(),
+                        g_inst.reactive_uav.Get(), g_inst.color_uav.Get(), key.rw, key.rh);
+                if (merged_dispatched)
+                    decoded_in_merged = true;
+                if (flip_dispatched && out_did_flip != nullptr)
+                    *out_did_flip = true;
             }
         }
     }
@@ -2996,10 +3144,23 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64
         {
             if (!ngxshaders::merged_is_2uav())
                 (void)ensure_reactive_resource(g_d11_device.Get());
-            ngxshaders::dispatch_merged_cs(
-                ctx, depth_slot->srv.Get(), motion_slot->srv.Get(), g_inst.cb.Get(),
-                g_inst.depth_uav.Get(), g_inst.motion_uav.Get(), g_inst.reactive_uav.Get(),
-                key.rw, key.rh);
+            bool flip_dispatched = false;
+            if (flip_fusion)
+            {
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+                flip_dispatched = ngxshaders::dispatch_merged_cs(
+                    ctx, depth_slot->srv.Get(), motion_slot->srv.Get(), g_inst.cb.Get(),
+                    g_inst.depth_uav.Get(), g_inst.motion_uav.Get(), g_inst.reactive_uav.Get(),
+                    key.rw, key.rh, flip_targets->depth_uav.Get(), flip_targets->mv_uav.Get());
+#endif
+            }
+            if (flip_dispatched && out_did_flip != nullptr)
+                *out_did_flip = true;
+            if (!flip_dispatched)
+                (void)ngxshaders::dispatch_merged_cs(
+                    ctx, depth_slot->srv.Get(), motion_slot->srv.Get(), g_inst.cb.Get(),
+                    g_inst.depth_uav.Get(), g_inst.motion_uav.Get(), g_inst.reactive_uav.Get(),
+                    key.rw, key.rh);
         }
         else
         {
@@ -3307,7 +3468,7 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64
     g_inst.eval_fail_streak = 0;
 
     // 8) D3D11 已等待 D3D12 超分完成，执行输出后处理/回写。
-    if (!finalize_output_d11(ctx, in.output_target))
+    if (!finalize_output_d11(ctx, in.output_target, hudless_target, out_hudless_written))
     {
         static std::atomic<std::uint32_t> s_out_finalize_fail_log { 0 };
         if (allow_throttled_log(s_out_finalize_fail_log))

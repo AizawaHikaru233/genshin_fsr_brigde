@@ -43,14 +43,16 @@ void dispatch_motion_cs(ID3D11DeviceContext *ctx,
                         ID3D11UnorderedAccessView *motion_uav,
                         ID3D11UnorderedAccessView *reactive_uav,
                         std::uint32_t rw, std::uint32_t rh);
-void dispatch_merged_cs(ID3D11DeviceContext *ctx,
+bool dispatch_merged_cs(ID3D11DeviceContext *ctx,
                         ID3D11ShaderResourceView *depth_src_srv,
                         ID3D11ShaderResourceView *motion_src_srv,
                         ID3D11Buffer *cb,
                         ID3D11UnorderedAccessView *depth_uav,
                         ID3D11UnorderedAccessView *motion_uav,
                         ID3D11UnorderedAccessView *reactive_uav,
-                        std::uint32_t rw, std::uint32_t rh);
+                        std::uint32_t rw, std::uint32_t rh,
+                        ID3D11UnorderedAccessView *out_depth_flip = nullptr,
+                        ID3D11UnorderedAccessView *out_mv_flip = nullptr);
 // 2026-12-20（优化 B）：depth + motion (+ reactive?) + PQ 解码合并派发（t3=in_pq / u3=out_lin）。
 // 返回 false（参数缺失 / 选中变体为空 / 3-UAV 缺 reactive UAV）时调用方必须回退原派发与独立解码。
 bool dispatch_merged_pq_cs(ID3D11DeviceContext *ctx,
@@ -62,7 +64,9 @@ bool dispatch_merged_pq_cs(ID3D11DeviceContext *ctx,
                            ID3D11UnorderedAccessView *motion_uav,
                            ID3D11UnorderedAccessView *reactive_uav,
                            ID3D11UnorderedAccessView *color_uav,
-                           std::uint32_t rw, std::uint32_t rh);
+                           std::uint32_t rw, std::uint32_t rh,
+                           ID3D11UnorderedAccessView *out_depth_flip = nullptr,
+                           ID3D11UnorderedAccessView *out_mv_flip = nullptr);
 
 // 2026-12-19：ST.2084 PQ ↔ 线性 HDR FP16（scRGB 80 nit = 1.0）编解码 CS（NgxPqChain=1 时使用）。
 // 失败（空指针/无 CS/零尺寸）返回 false，供调用方限频记日志并中止本帧回落原生。
@@ -73,16 +77,19 @@ bool dispatch_pq_decode_cs(ID3D11DeviceContext *ctx,
 bool dispatch_pq_encode_cs(ID3D11DeviceContext *ctx,
                            ID3D11ShaderResourceView *output_srv,
                            ID3D11UnorderedAccessView *output_pq_uav,
-                           std::uint32_t dw, std::uint32_t dh);
+                           std::uint32_t dw, std::uint32_t dh,
+                           ID3D11UnorderedAccessView *hudless_flip_uav = nullptr);
 // 2026-12-19：超采样 AA（>=1.0）Lanczos2 下采样 CS（SDR 通用与 HDR 线性+ST.2084 编解码合一）。
 // 派发尺寸为目标 display 尺寸 dw×dh；失败（空指针/无 CS/零尺寸）返回 false。
 bool dispatch_downsample_cs(ID3D11DeviceContext *ctx,
                             ID3D11ShaderResourceView *output_srv,
                             ID3D11UnorderedAccessView *output_dst_uav,
-                            std::uint32_t dw, std::uint32_t dh);
+                            std::uint32_t dw, std::uint32_t dh,
+                            ID3D11UnorderedAccessView *hudless_flip_uav = nullptr);
 bool dispatch_downsample_pq_encode_cs(ID3D11DeviceContext *ctx,
                                       ID3D11ShaderResourceView *output_srv,
                                       ID3D11UnorderedAccessView *output_pq_uav,
-                                      std::uint32_t dw, std::uint32_t dh);
+                                      std::uint32_t dw, std::uint32_t dh,
+                                      ID3D11UnorderedAccessView *hudless_flip_uav = nullptr);
 
 } // namespace ngxshaders

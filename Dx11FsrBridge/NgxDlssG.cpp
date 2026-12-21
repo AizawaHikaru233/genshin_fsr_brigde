@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "BridgeLogger.h"
+#include "Ngx12Backend.h"
 // 2026-12-20（Stage B）：on_upscale_submit(const void *input, ...) 由桥主文件传入
 // &sdk_in（类型为 ffx12::FrameInput）。Ffx12Backend.h 是既有头，仅用于读取 POD 字段
 // （jitter / 尺寸 / motion scale / 相机参数 / reset）。
@@ -79,6 +80,13 @@ struct PoolSnapshotLocal
     std::uint64_t pool_epoch = 0;
     bool pool_valid = false;
     bool pool_share_failed = false;
+
+    // 2026-12-21（P6）：退出期只剥离引用（不新增数据成员，保持 static_assert 布局不变）。
+    void detach_all() noexcept
+    {
+        (void)depth.Detach();
+        (void)motion.Detach();
+    }
 };
 
 // 2026-12-20（复审 INFO-1）：用编译期断言钉住镜像布局，防止与 NgxBackend.h::DlssgPoolSnapshot
@@ -279,6 +287,75 @@ OutSrvCacheEntry g_out_srv_cache[kOutSrvCacheSlots];
 std::uint64_t g_out_srv_clock = 0;
 std::uint64_t g_out_srv_generation = 0;
 
+// 2026-12-21（P6）：同帧池快照暂存（仅 g_pre_overlay_mutex 保护）。
+struct StagedPoolSnap
+{
+    PoolSnapshotLocal snap;
+    bool valid = false;
+    std::uint64_t epoch = 0;
+    void *exporter_user = nullptr;
+};
+StagedPoolSnap g_staged_snap;
+
+void release_or_detach_snap(PoolSnapshotLocal &s, bool leak_only) noexcept
+{
+    if (leak_only || g_exiting.load(std::memory_order_acquire))
+        s.detach_all();
+    // 非退出期由局部对象析构在锁外正常 Release()
+}
+
+void clear_staged_snap(bool leak_only) noexcept
+{
+    PoolSnapshotLocal stale;
+    {
+        std::lock_guard<std::mutex> lock(g_pre_overlay_mutex);
+        stale = std::move(g_staged_snap.snap);
+        g_staged_snap.snap = PoolSnapshotLocal {};
+        g_staged_snap.valid = false;
+        g_staged_snap.epoch = 0;
+        g_staged_snap.exporter_user = nullptr;
+    }
+    release_or_detach_snap(stale, leak_only);
+}
+
+// 2026-12-21（P2-2A）：copy_direct_output_srv 的调用方局部 out_srv：退出期只 Detach()。
+struct DirectOutSrvHolder
+{
+    ComPtr<ID3D11ShaderResourceView> srv;
+    ~DirectOutSrvHolder()
+    {
+        if (g_exiting.load(std::memory_order_acquire))
+            (void)srv.Detach();
+    }
+};
+
+// 2026-12-21（P6）：on_post_dispatch_pre_overlay 的最后一步：把用尽的 snap 暂存入槽。
+void stage_pool_snapshot(PoolSnapshotLocal &snap, void *exporter_user) noexcept
+{
+    PoolSnapshotLocal to_stage = std::move(snap);
+    PoolSnapshotLocal evicted;
+    bool rejected = false;
+    {
+        std::lock_guard<std::mutex> lock(g_pre_overlay_mutex);
+        if (g_exiting.load(std::memory_order_acquire))
+        {
+            rejected = true;
+        }
+        else
+        {
+            evicted = std::move(g_staged_snap.snap);
+            g_staged_snap.snap = std::move(to_stage);
+            g_staged_snap.epoch = g_staged_snap.snap.pool_epoch;
+            g_staged_snap.exporter_user = exporter_user;
+            g_staged_snap.valid = true;
+        }
+    }
+    if (rejected)
+        release_or_detach_snap(to_stage, true);
+    else
+        release_or_detach_snap(evicted, false);
+}
+
 // DLSS-G Preset B UIAlpha 缓存与逐帧状态（仅由 g_uialpha_mutex 保护）
 ID3D11Device *g_uialpha_device = nullptr;
 ComPtr<ID3D11ComputeShader> g_uialpha_cs;
@@ -317,6 +394,289 @@ std::uint64_t g_src_srv_epoch = 0;
 std::uint32_t g_src_srv_w = 0;
 std::uint32_t g_src_srv_h = 0;
 
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+void log_msg(int level, const std::string &msg) noexcept; // 定义见本文件日志区
+// 2026-12-21（P0）：三个翻转 CS 的 GPU 时间戳（各 4 槽 × 3 query = 36 个 ID3D11Query）。
+struct FlipTsSlot
+{
+    ComPtr<ID3D11Query> disjoint;
+    ComPtr<ID3D11Query> t0;
+    ComPtr<ID3D11Query> t1;
+    bool in_flight = false;
+};
+
+struct FlipTsRing
+{
+    FlipTsSlot slots[4];
+    std::uint32_t next = 0;
+    ID3D11Device *device = nullptr;
+    bool device_failed = false;
+    double last_us = -1.0;
+    double window_sum_us = 0.0;
+    std::uint32_t window_count = 0;
+    std::uint64_t total_count = 0;
+};
+
+std::mutex g_flip_ts_mutex;
+FlipTsRing g_flip_ts_dm;
+FlipTsRing g_flip_ts_hudless;
+FlipTsRing g_flip_ts_ui;
+
+std::uint64_t g_dlssg_prof_frame_count = 0;
+double g_dlssg_prof_set_options_us = 0.0;
+std::uint32_t g_dlssg_prof_set_options_n = 0;
+double g_dlssg_prof_get_state_us = 0.0;
+std::uint32_t g_dlssg_prof_get_state_n = 0;
+
+std::uint64_t diag_qpc_now() noexcept
+{
+    LARGE_INTEGER c {};
+    QueryPerformanceCounter(&c);
+    return static_cast<std::uint64_t>(c.QuadPart);
+}
+
+double diag_qpc_delta_us(std::uint64_t a, std::uint64_t b) noexcept
+{
+    static const std::uint64_t freq = []() -> std::uint64_t
+    {
+        LARGE_INTEGER f {};
+        QueryPerformanceFrequency(&f);
+        return static_cast<std::uint64_t>(f.QuadPart);
+    }();
+    if (freq == 0 || b < a)
+        return 0.0;
+    return static_cast<double>(b - a) * 1000000.0 / static_cast<double>(freq);
+}
+
+// 退出期只 Detach（loader-lock 纪律）；非退出期由局部数组析构在锁外正常 Release。
+void release_flip_ts_array(ComPtr<ID3D11Query> (&arr)[12]) noexcept
+{
+    if (g_exiting.load(std::memory_order_acquire))
+    {
+        for (ComPtr<ID3D11Query> &q : arr)
+            (void)q.Detach();
+    }
+}
+
+void reset_flip_ts_ring(FlipTsRing &ring) noexcept
+{
+    ComPtr<ID3D11Query> old[12];
+    {
+        std::lock_guard<std::mutex> lock(g_flip_ts_mutex);
+        for (int i = 0; i < 4; ++i)
+        {
+            old[i * 3 + 0].Attach(ring.slots[i].disjoint.Detach());
+            old[i * 3 + 1].Attach(ring.slots[i].t0.Detach());
+            old[i * 3 + 2].Attach(ring.slots[i].t1.Detach());
+            ring.slots[i].in_flight = false;
+        }
+        ring.next = 0;
+        ring.device = nullptr;
+        ring.device_failed = false;
+        ring.last_us = -1.0;
+        ring.window_sum_us = 0.0;
+        ring.window_count = 0;
+        ring.total_count = 0;
+    }
+    release_flip_ts_array(old);
+}
+
+// 2026-12-21（P0）：Begin(disjoint) → End(t0) → Dispatch → End(t1) → End(disjoint)。
+// 仅当目标槽 !in_flight 时才开始；CreateQuery 失败置当前设备熔断，设备变更/重置复位。
+struct FlipTsScope
+{
+    std::unique_lock<std::mutex> lock;
+    FlipTsRing *ring = nullptr;
+    ID3D11DeviceContext *ctx = nullptr;
+    FlipTsSlot *slot = nullptr;
+    bool active = false;
+
+    FlipTsScope(FlipTsRing &r, ID3D11Device *dev, ID3D11DeviceContext *c)
+        : lock(g_flip_ts_mutex), ring(&r), ctx(c)
+    {
+        if (dev == nullptr || c == nullptr ||
+            g_exiting.load(std::memory_order_acquire))
+            return;
+        if (ring->device != dev)
+        {
+            // 设备变更：旧 query 全部移出叶子锁，锁外释放（退出期只 Detach）。
+            ComPtr<ID3D11Query> old[12];
+            for (int i = 0; i < 4; ++i)
+            {
+                old[i * 3 + 0].Attach(ring->slots[i].disjoint.Detach());
+                old[i * 3 + 1].Attach(ring->slots[i].t0.Detach());
+                old[i * 3 + 2].Attach(ring->slots[i].t1.Detach());
+                ring->slots[i].in_flight = false;
+            }
+            ring->next = 0;
+            ring->device = dev;
+            ring->device_failed = false;
+            ring->last_us = -1.0;
+            ring->window_sum_us = 0.0;
+            ring->window_count = 0;
+            lock.unlock();
+            if (g_exiting.load(std::memory_order_acquire))
+                release_flip_ts_array(old);
+            else
+                for (ComPtr<ID3D11Query> &q : old)
+                    q.Reset(); // 锁外 Release，避免在叶子锁内做 COM Release
+            lock.lock();
+        }
+        if (ring->device_failed)
+            return;
+
+        FlipTsSlot &s = ring->slots[ring->next];
+        ring->next = (ring->next + 1u) % 4u;
+        slot = &s;
+
+        if (s.in_flight)
+        {
+            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj {};
+            UINT64 t0 = 0;
+            UINT64 t1 = 0;
+            const HRESULT hd = ctx->GetData(s.disjoint.Get(), &dj, sizeof(dj),
+                                            D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            const HRESULT h0 = ctx->GetData(s.t0.Get(), &t0, sizeof(t0),
+                                            D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            const HRESULT h1 = ctx->GetData(s.t1.Get(), &t1, sizeof(t1),
+                                            D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            if (FAILED(hd) || FAILED(h0) || FAILED(h1))
+            {
+                // 设备移除 / E_FAIL：立即清 in_flight，防止槽位永久卡死。
+                s.in_flight = false;
+            }
+            else if (hd == S_OK && h0 == S_OK && h1 == S_OK)
+            {
+                s.in_flight = false;
+                if (!dj.Disjoint && dj.Frequency > 0 && t1 >= t0)
+                {
+                    const double us = static_cast<double>(t1 - t0) * 1000000.0 /
+                                      static_cast<double>(dj.Frequency);
+                    ring->last_us = us;
+                    ring->window_sum_us += us;
+                    ++ring->window_count;
+                    ++ring->total_count;
+                }
+            }
+            // 任一 S_FALSE：保持 in_flight，下一次轮到这个槽再查。
+        }
+        if (s.in_flight)
+            return;
+
+        if (!s.disjoint || !s.t0 || !s.t1)
+        {
+            ComPtr<ID3D11Query> qd;
+            ComPtr<ID3D11Query> q0;
+            ComPtr<ID3D11Query> q1;
+            D3D11_QUERY_DESC qdesc {};
+            qdesc.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
+            HRESULT hr = dev->CreateQuery(&qdesc, qd.GetAddressOf());
+            if (SUCCEEDED(hr) && qd)
+            {
+                qdesc.Query = D3D11_QUERY_TIMESTAMP;
+                hr = dev->CreateQuery(&qdesc, q0.GetAddressOf());
+            }
+            if (SUCCEEDED(hr) && q0)
+                hr = dev->CreateQuery(&qdesc, q1.GetAddressOf());
+            if (FAILED(hr) || !qd || !q0 || !q1)
+            {
+                ring->device_failed = true;
+                lock.unlock();
+                if (g_exiting.load(std::memory_order_acquire))
+                {
+                    (void)qd.Detach();
+                    (void)q0.Detach();
+                    (void)q1.Detach();
+                }
+                return; // 锁已释放：局部半初始化 ComPtr 在锁外析构
+            }
+            s.disjoint = qd;
+            s.t0 = q0;
+            s.t1 = q1;
+        }
+
+        ctx->Begin(s.disjoint.Get());
+        ctx->End(s.t0.Get());
+        active = true;
+    }
+
+    void end() noexcept
+    {
+        if (!active || slot == nullptr)
+            return;
+        ctx->End(slot->t1.Get());
+        ctx->End(slot->disjoint.Get());
+        slot->in_flight = true;
+        active = false;
+    }
+
+    ~FlipTsScope()
+    {
+        end();
+    }
+};
+
+struct FlipTsWindow
+{
+    double avg_us = -1.0;
+    std::uint32_t n = 0;
+};
+
+FlipTsWindow take_flip_ts_window(FlipTsRing &ring) noexcept
+{
+    std::lock_guard<std::mutex> lock(g_flip_ts_mutex);
+    FlipTsWindow w;
+    if (ring.window_count > 0)
+    {
+        w.avg_us = ring.window_sum_us / static_cast<double>(ring.window_count);
+        w.n = ring.window_count;
+    }
+    ring.window_sum_us = 0.0;
+    ring.window_count = 0;
+    return w;
+}
+
+std::string fmt_prof_us(double v)
+{
+    if (v < 0.0)
+        return "-1";
+    char buf[64] {};
+    std::snprintf(buf, sizeof(buf), "%.1f", v);
+    return std::string(buf);
+}
+
+void log_dlssg_prof_window() noexcept
+{
+    const FlipTsWindow dm = take_flip_ts_window(g_flip_ts_dm);
+    const FlipTsWindow hud = take_flip_ts_window(g_flip_ts_hudless);
+    const FlipTsWindow ui = take_flip_ts_window(g_flip_ts_ui);
+    double set_avg = -1.0;
+    if (g_dlssg_prof_set_options_n > 0)
+        set_avg = g_dlssg_prof_set_options_us /
+                  static_cast<double>(g_dlssg_prof_set_options_n);
+    double get_avg = -1.0;
+    if (g_dlssg_prof_get_state_n > 0)
+        get_avg = g_dlssg_prof_get_state_us /
+                  static_cast<double>(g_dlssg_prof_get_state_n);
+    log_msg(3, "ngx_dlssg_prof n=" + std::to_string(g_dlssg_prof_frame_count) +
+                   " flip_dm_us=" + fmt_prof_us(dm.avg_us) +
+                   " flip_dm_n=" + std::to_string(dm.n) +
+                   " flip_hudless_us=" + fmt_prof_us(hud.avg_us) +
+                   " flip_hudless_n=" + std::to_string(hud.n) +
+                   " flip_ui_us=" + fmt_prof_us(ui.avg_us) +
+                   " flip_ui_n=" + std::to_string(ui.n) +
+                   " set_options_us=" + fmt_prof_us(set_avg) +
+                   " set_options_n=" + std::to_string(g_dlssg_prof_set_options_n) +
+                   " get_state_us=" + fmt_prof_us(get_avg) +
+                   " get_state_n=" + std::to_string(g_dlssg_prof_get_state_n));
+    g_dlssg_prof_set_options_us = 0.0;
+    g_dlssg_prof_set_options_n = 0;
+    g_dlssg_prof_get_state_us = 0.0;
+    g_dlssg_prof_get_state_n = 0;
+}
+#endif
+
+
 // 控制状态（仅由 g_control_mutex 保护）
 FrameStateMachine g_frame_sm;
 sl::FrameToken *g_cur_token = nullptr;
@@ -333,6 +693,41 @@ SharedD12CacheEntry g_d12_hudless;
 SharedD12CacheEntry g_d12_uialpha;
 bool g_uialpha_tagged_prev = false;
 std::vector<RetiredResource> g_retired;
+
+// 2026-12-21（P5）：slDLSSGSetOptions 脏检查缓存、单调 epoch 与 UIAlpha Preset A 回退锁存。
+DlssgOptionsKey g_last_submitted_opts {};
+std::uint64_t g_opts_epoch = 0;
+struct UiAlphaFallbackLatch
+{
+    bool active = false;
+    std::uint32_t render_w = 0;
+    std::uint32_t render_h = 0;
+    std::uint32_t color_w = 0;
+    std::uint32_t color_h = 0;
+    std::uint32_t sc_format = 0;
+    std::uint32_t hudless_fmt = 0;
+    std::uint32_t uialpha_fmt = 0;
+};
+UiAlphaFallbackLatch g_uialpha_preset_a_latch {};
+// 2026-12-21（P4）：slDLSSGGetState 采样门控（仅 g_control_mutex 保护）。
+StateSampleGate g_state_sample_gate;
+// 2026-12-21（P2/P3）：本帧 ngx12 融合结果（由 Ffx12Backend 在 dispatch 后 note_dispatch_fusion 写入）。
+std::atomic<bool> g_did_flip_this_frame { false };
+std::atomic<bool> g_hudless_written_this_frame { false };
+
+void reset_state_sample_gate_locked() noexcept
+{
+    g_state_sample_gate.reset();
+}
+
+// 调用前提：仅持 g_control_mutex；严禁在持有任何叶子锁时调用。
+void invalidate_dlssg_opts_locked() noexcept
+{
+    g_last_submitted_opts.valid = false;
+    ++g_opts_epoch;
+    g_uialpha_preset_a_latch.active = false;
+    reset_state_sample_gate_locked();
+}
 
 // Streamline 加载/初始化状态（仅 init 路径，受 std::call_once 同步）
 std::once_flag g_sl_init_once;
@@ -1164,6 +1559,76 @@ private:
     ID3D11DepthStencilView *dsv_ = nullptr;
 };
 
+
+// 2026-12-21（P7）：on_draw3_candidate 的 UIAlpha CS 派发前后 CS 管线状态 RAII 保存/恢复。
+// 为什么必须恢复：游戏后续 CS 可能依赖原 UAV 的 Append/Consume 计数器（普通重置会归零）；
+// 这里用 pUAVInitialCounts = -1 保留原计数，并按「先解绑本 Pass 临时 UAV → 绑回原 UAV →
+// 原 SRV → 原 CS」顺序恢复，避免 SRV/UAV 冲突静默解绑。
+class CsStateGuard
+{
+public:
+    CsStateGuard() = default;
+    CsStateGuard(const CsStateGuard &) = delete;
+    CsStateGuard &operator=(const CsStateGuard &) = delete;
+    ~CsStateGuard() { restore(); }
+
+    void save(ID3D11DeviceContext *ctx) noexcept
+    {
+        if (ctx == nullptr || ctx_ != nullptr)
+            return;
+        ctx_ = ctx;
+        ctx_->CSGetShader(orig_cs_.GetAddressOf(), orig_ci_, &orig_ci_count_);
+        ctx_->CSGetShaderResources(0, 1, orig_srv_.GetAddressOf());
+        ctx_->CSGetUnorderedAccessViews(0, 1, orig_uav_.GetAddressOf());
+    }
+
+    void restore() noexcept
+    {
+        if (ctx_ == nullptr)
+            return;
+        if (g_exiting.load(std::memory_order_acquire))
+        {
+            (void)orig_cs_.Detach();
+            (void)orig_srv_.Detach();
+            (void)orig_uav_.Detach();
+            for (UINT i = 0; i < orig_ci_count_ && i < D3D11_SHADER_MAX_INTERFACES; ++i)
+                orig_ci_[i] = nullptr; // 退出期不 Release，由 OS 回收
+            orig_ci_count_ = 0;
+            ctx_ = nullptr;
+            return;
+        }
+        UINT keep_count = static_cast<UINT>(-1);
+        ID3D11UnorderedAccessView *null_uav = nullptr;
+        ctx_->CSSetUnorderedAccessViews(0, 1, &null_uav, &keep_count);
+        ID3D11UnorderedAccessView *uav0 = orig_uav_.Get();
+        ctx_->CSSetUnorderedAccessViews(0, 1, &uav0, &keep_count);
+        ID3D11ShaderResourceView *srv0 = orig_srv_.Get();
+        ctx_->CSSetShaderResources(0, 1, &srv0);
+        ctx_->CSSetShader(orig_cs_.Get(), orig_ci_, orig_ci_count_);
+        for (UINT i = 0; i < orig_ci_count_ && i < D3D11_SHADER_MAX_INTERFACES; ++i)
+        {
+            if (orig_ci_[i] != nullptr)
+            {
+                orig_ci_[i]->Release();
+                orig_ci_[i] = nullptr;
+            }
+        }
+        orig_ci_count_ = 0;
+        orig_cs_.Reset();
+        orig_srv_.Reset();
+        orig_uav_.Reset();
+        ctx_ = nullptr;
+    }
+
+private:
+    ID3D11DeviceContext *ctx_ = nullptr;
+    ComPtr<ID3D11ComputeShader> orig_cs_;
+    ID3D11ClassInstance *orig_ci_[D3D11_SHADER_MAX_INTERFACES] {};
+    UINT orig_ci_count_ = 0;
+    ComPtr<ID3D11ShaderResourceView> orig_srv_;
+    ComPtr<ID3D11UnorderedAccessView> orig_uav_;
+};
+
 bool ensure_flip_shaders(ID3D11Device *dev, ComPtr<ID3D11ComputeShader> *out_dm,
                          ComPtr<ID3D11ComputeShader> *out_h)
 {
@@ -1301,6 +1766,119 @@ void invalidate_flip_cache()
         g_flipped_h = 0;
     }
     // 全部旧 COM 对象在锁外析构释放
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    // 2026-12-21（P0）：翻转缓存失效即设备/尺寸重置，时间戳槽位与熔断一并复位。
+    reset_flip_ts_ring(g_flip_ts_dm);
+    reset_flip_ts_ring(g_flip_ts_hudless);
+#endif
+}
+
+// 2026-12-21（P3）：确保翻转目标纹理/UAV 存在（按 dev/epoch/w/h 缓存）。
+bool ensure_flipped_depth_mv_textures(ID3D11Device *dev, const PoolSnapshotLocal &snap,
+                                      ComPtr<ID3D11Texture2D> &out_depth,
+                                      ComPtr<ID3D11Texture2D> &out_motion,
+                                      ComPtr<ID3D11UnorderedAccessView> &out_depth_uav,
+                                      ComPtr<ID3D11UnorderedAccessView> &out_motion_uav)
+{
+    if (dev == nullptr || snap.render_w == 0u || snap.render_h == 0u)
+        return false;
+    ComPtr<ID3D11Texture2D> dst_depth;
+    ComPtr<ID3D11Texture2D> dst_motion;
+    ComPtr<ID3D11UnorderedAccessView> dst_depth_uav;
+    ComPtr<ID3D11UnorderedAccessView> dst_motion_uav;
+    ComPtr<ID3D11Texture2D> old_fd;
+    ComPtr<ID3D11Texture2D> old_fm;
+    ComPtr<ID3D11UnorderedAccessView> old_fdu;
+    ComPtr<ID3D11UnorderedAccessView> old_fmu;
+    bool tex_hit = false;
+    {
+        std::lock_guard<std::mutex> lock(g_flip_mutex);
+        if (g_flip_device == dev && g_flipped_depth_d11 && g_flipped_motion_d11 &&
+            g_flipped_depth_uav && g_flipped_motion_uav &&
+            g_flipped_epoch == snap.pool_epoch && g_flipped_w == snap.render_w &&
+            g_flipped_h == snap.render_h)
+        {
+            dst_depth = g_flipped_depth_d11;
+            dst_motion = g_flipped_motion_d11;
+            dst_depth_uav = g_flipped_depth_uav;
+            dst_motion_uav = g_flipped_motion_uav;
+            tex_hit = true;
+        }
+    }
+    if (!tex_hit)
+    {
+        auto create_flip_tex = [dev, &snap](DXGI_FORMAT fmt, ComPtr<ID3D11Texture2D> &tex,
+                                            ComPtr<ID3D11UnorderedAccessView> &uav) -> bool
+        {
+            D3D11_TEXTURE2D_DESC td {};
+            td.Width = snap.render_w;
+            td.Height = snap.render_h;
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = fmt;
+            td.SampleDesc.Count = 1;
+            td.SampleDesc.Quality = 0;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+            td.CPUAccessFlags = 0;
+            td.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+            if (FAILED(dev->CreateTexture2D(&td, nullptr, tex.GetAddressOf())) || !tex)
+                return false;
+            D3D11_UNORDERED_ACCESS_VIEW_DESC ud {};
+            ud.Format = fmt;
+            ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+            if (FAILED(dev->CreateUnorderedAccessView(tex.Get(), &ud, uav.GetAddressOf())) || !uav)
+            {
+                tex.Reset();
+                return false;
+            }
+            return true;
+        };
+
+        ComPtr<ID3D11Texture2D> new_fd;
+        ComPtr<ID3D11Texture2D> new_fm;
+        ComPtr<ID3D11UnorderedAccessView> new_fdu;
+        ComPtr<ID3D11UnorderedAccessView> new_fmu;
+        if (!create_flip_tex(DXGI_FORMAT_R32_FLOAT, new_fd, new_fdu) ||
+            !create_flip_tex(DXGI_FORMAT_R16G16_FLOAT, new_fm, new_fmu))
+        {
+            static std::atomic<std::uint32_t> s_flip_tex_fail { 0 };
+            const std::uint32_t n = s_flip_tex_fail.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 4u || (n % 256u) == 0u)
+                log_msg(2, "ngx_dlssg flip_depth_mv_tex_failed");
+            return false;
+        }
+        dst_depth = new_fd;
+        dst_motion = new_fm;
+        dst_depth_uav = new_fdu;
+        dst_motion_uav = new_fmu;
+        bool committed = false;
+        {
+            std::lock_guard<std::mutex> lock(g_flip_mutex);
+            if (g_flip_device == dev && !g_flip_hlsl_compile_failed && !g_flip_cs_dev_failed)
+            {
+                old_fd.Attach(g_flipped_depth_d11.Detach());
+                old_fm.Attach(g_flipped_motion_d11.Detach());
+                old_fdu.Attach(g_flipped_depth_uav.Detach());
+                old_fmu.Attach(g_flipped_motion_uav.Detach());
+                g_flipped_depth_d11.Attach(new_fd.Detach());
+                g_flipped_motion_d11.Attach(new_fm.Detach());
+                g_flipped_depth_uav.Attach(new_fdu.Detach());
+                g_flipped_motion_uav.Attach(new_fmu.Detach());
+                g_flipped_epoch = snap.pool_epoch;
+                g_flipped_w = snap.render_w;
+                g_flipped_h = snap.render_h;
+                committed = true;
+            }
+        }
+        if (!committed)
+            return false;
+    }
+    out_depth = dst_depth;
+    out_motion = dst_motion;
+    out_depth_uav = dst_depth_uav;
+    out_motion_uav = dst_motion_uav;
+    return true;
 }
 
 bool ensure_and_dispatch_flip_depth_mv(ID3D11DeviceContext *ctx, ID3D11Device *dev,
@@ -1396,95 +1974,13 @@ bool ensure_and_dispatch_flip_depth_mv(ID3D11DeviceContext *ctx, ID3D11Device *d
     ComPtr<ID3D11Texture2D> dst_motion;
     ComPtr<ID3D11UnorderedAccessView> dst_depth_uav;
     ComPtr<ID3D11UnorderedAccessView> dst_motion_uav;
-    ComPtr<ID3D11Texture2D> old_fd;
-    ComPtr<ID3D11Texture2D> old_fm;
-    ComPtr<ID3D11UnorderedAccessView> old_fdu;
-    ComPtr<ID3D11UnorderedAccessView> old_fmu;
-    bool tex_hit = false;
-    {
-        std::lock_guard<std::mutex> lock(g_flip_mutex);
-        if (g_flip_device == dev && g_flipped_depth_d11 && g_flipped_motion_d11 &&
-            g_flipped_depth_uav && g_flipped_motion_uav &&
-            g_flipped_epoch == snap.pool_epoch && g_flipped_w == snap.render_w &&
-            g_flipped_h == snap.render_h)
-        {
-            dst_depth = g_flipped_depth_d11;
-            dst_motion = g_flipped_motion_d11;
-            dst_depth_uav = g_flipped_depth_uav;
-            dst_motion_uav = g_flipped_motion_uav;
-            tex_hit = true;
-        }
-    }
-    if (!tex_hit)
-    {
-        auto create_flip_tex = [dev, &snap](DXGI_FORMAT fmt, ComPtr<ID3D11Texture2D> &tex,
-                                            ComPtr<ID3D11UnorderedAccessView> &uav) -> bool
-        {
-            D3D11_TEXTURE2D_DESC td {};
-            td.Width = snap.render_w;
-            td.Height = snap.render_h;
-            td.MipLevels = 1;
-            td.ArraySize = 1;
-            td.Format = fmt;
-            td.SampleDesc.Count = 1;
-            td.SampleDesc.Quality = 0;
-            td.Usage = D3D11_USAGE_DEFAULT;
-            td.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
-            td.CPUAccessFlags = 0;
-            td.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
-            if (FAILED(dev->CreateTexture2D(&td, nullptr, tex.GetAddressOf())) || !tex)
-                return false;
-            D3D11_UNORDERED_ACCESS_VIEW_DESC ud {};
-            ud.Format = fmt;
-            ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
-            if (FAILED(dev->CreateUnorderedAccessView(tex.Get(), &ud, uav.GetAddressOf())) || !uav)
-            {
-                tex.Reset();
-                return false;
-            }
-            return true;
-        };
+    if (!ensure_flipped_depth_mv_textures(dev, snap, dst_depth, dst_motion,
+                                         dst_depth_uav, dst_motion_uav))
+        return false;
 
-        ComPtr<ID3D11Texture2D> new_fd;
-        ComPtr<ID3D11Texture2D> new_fm;
-        ComPtr<ID3D11UnorderedAccessView> new_fdu;
-        ComPtr<ID3D11UnorderedAccessView> new_fmu;
-        if (!create_flip_tex(DXGI_FORMAT_R32_FLOAT, new_fd, new_fdu) ||
-            !create_flip_tex(DXGI_FORMAT_R16G16_FLOAT, new_fm, new_fmu))
-        {
-            static std::atomic<std::uint32_t> s_flip_tex_fail { 0 };
-            const std::uint32_t n = s_flip_tex_fail.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (n <= 4u || (n % 256u) == 0u)
-                log_msg(2, "ngx_dlssg flip_depth_mv_tex_failed");
-            return false;
-        }
-        dst_depth = new_fd;
-        dst_motion = new_fm;
-        dst_depth_uav = new_fdu;
-        dst_motion_uav = new_fmu;
-        bool committed = false;
-        {
-            std::lock_guard<std::mutex> lock(g_flip_mutex);
-            if (g_flip_device == dev && !g_flip_hlsl_compile_failed && !g_flip_cs_dev_failed)
-            {
-                old_fd.Attach(g_flipped_depth_d11.Detach());
-                old_fm.Attach(g_flipped_motion_d11.Detach());
-                old_fdu.Attach(g_flipped_depth_uav.Detach());
-                old_fmu.Attach(g_flipped_motion_uav.Detach());
-                g_flipped_depth_d11.Attach(new_fd.Detach());
-                g_flipped_motion_d11.Attach(new_fm.Detach());
-                g_flipped_depth_uav.Attach(new_fdu.Detach());
-                g_flipped_motion_uav.Attach(new_fmu.Detach());
-                g_flipped_epoch = snap.pool_epoch;
-                g_flipped_w = snap.render_w;
-                g_flipped_h = snap.render_h;
-                committed = true;
-            }
-        }
-        if (!committed)
-            return false;
-    }
-
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    FlipTsScope ts_scope(g_flip_ts_dm, dev, ctx);
+#endif
     ctx->CSSetShader(cs_dm.Get(), nullptr, 0);
     ID3D11ShaderResourceView *srvs[2] = { src_depth_srv.Get(), src_motion_srv.Get() };
     ctx->CSSetShaderResources(0, 2, srvs);
@@ -1493,6 +1989,9 @@ bool ensure_and_dispatch_flip_depth_mv(ID3D11DeviceContext *ctx, ID3D11Device *d
     const UINT gx = (snap.render_w + 7u) / 8u;
     const UINT gy = (snap.render_h + 7u) / 8u;
     ctx->Dispatch(gx, gy, 1u);
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    ts_scope.end();
+#endif
     ID3D11UnorderedAccessView *null_uavs[2] = { nullptr, nullptr };
     ctx->CSSetUnorderedAccessViews(0, 2, null_uavs, nullptr);
     ID3D11ShaderResourceView *null_srvs[2] = { nullptr, nullptr };
@@ -1631,6 +2130,10 @@ void invalidate_uialpha_cache(bool reset_shader = false)
         }
     }
     // 旧 COM 对象在锁外析构释放；默认保留已编译的 CS 缓存，避免 suspend/状态切换触发 hooked_draw 内 D3DCompile
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    if (reset_shader)
+        reset_flip_ts_ring(g_flip_ts_ui);
+#endif
 }
 
 // ============================================================================
@@ -1801,6 +2304,69 @@ sl::DLSSGOptions build_dlssg_options(sl::DLSSGMode mode, const SwapchainDescSnap
     return opts;
 }
 
+// 2026-12-21（P5）：从 build_dlssg_options 的入参构造值语义键（字段与 build 一一对应）。
+DlssgOptionsKey make_dlssg_options_key(sl::DLSSGMode mode, const SwapchainDescSnapshot &sc,
+                                       std::uint32_t render_w, std::uint32_t render_h,
+                                       std::uint32_t display_w, std::uint32_t display_h,
+                                       std::uint32_t hudless_fmt,
+                                       std::uint32_t uialpha_fmt) noexcept
+{
+    DlssgOptionsKey k;
+    k.valid = true;
+    k.viewport_id = 0;
+    k.mode = static_cast<std::uint32_t>(mode);
+    k.num_back_buffers = sc.buffers;
+    k.render_w = render_w;
+    k.render_h = render_h;
+    k.color_w = sc.width != 0 ? sc.width : display_w;
+    k.color_h = sc.height != 0 ? sc.height : display_h;
+    k.color_format = sc.format;
+    k.hudless_fmt = hudless_fmt;
+    k.uialpha_fmt = uialpha_fmt;
+    return k;
+}
+
+bool uialpha_latch_matches(const UiAlphaFallbackLatch &latch, const DlssgOptionsKey &key) noexcept
+{
+    return latch.active && latch.render_w == key.render_w && latch.render_h == key.render_h &&
+           latch.color_w == key.color_w && latch.color_h == key.color_h &&
+           latch.sc_format == key.color_format && latch.hudless_fmt == key.hudless_fmt &&
+           latch.uialpha_fmt == key.uialpha_fmt;
+}
+
+// 2026-12-21（P5）：统一缓存 helper。命中返回 eOk 不调用；未命中锁外调用 set_options，
+// 仅在 res == eOk 且期间 epoch 未变时提交 g_last_submitted_opts（并发失效不覆盖）。
+sl::Result submit_dlssg_options_cached(const DlssgOptionsKey &key,
+                                       const sl::DLSSGOptions &opt) noexcept
+{
+    const auto set_options_fn = g_feature_fns.dlssg_set_options;
+    if (!key.valid || set_options_fn == nullptr)
+        return sl::Result::eErrorMissingProxy;
+    std::uint64_t captured_epoch = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        if (g_last_submitted_opts.valid && g_last_submitted_opts == key)
+            return sl::Result::eOk;
+        captured_epoch = g_opts_epoch;
+    }
+    const sl::ViewportHandle vp(key.viewport_id);
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    const std::uint64_t prof_set_t0 = diag_qpc_now();
+#endif
+    const sl::Result res = se_sl_dlssg_set_options(set_options_fn, &vp, &opt);
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    g_dlssg_prof_set_options_us += diag_qpc_delta_us(prof_set_t0, diag_qpc_now());
+    ++g_dlssg_prof_set_options_n;
+#endif
+    if (res == sl::Result::eOk)
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        if (g_opts_epoch == captured_epoch)
+            g_last_submitted_opts = key;
+    }
+    return res;
+}
+
 SwapchainDescSnapshot copy_swapchain_desc()
 {
     std::lock_guard<std::mutex> lock(g_control_mutex);
@@ -1809,14 +2375,38 @@ SwapchainDescSnapshot copy_swapchain_desc()
 
 void best_effort_options_off() noexcept
 {
+    const auto set_options_fn = g_feature_fns.dlssg_set_options;
     if (g_exiting.load(std::memory_order_acquire) ||
         !g_sl_features_ready.load(std::memory_order_acquire) ||
-        g_feature_fns.dlssg_set_options == nullptr)
+        set_options_fn == nullptr)
         return;
     const SwapchainDescSnapshot sc = copy_swapchain_desc();
+    // 2026-12-21（P5）：eOff 是生命周期失效动作 —— 先短加锁失效缓存并捕获 epoch，
+    // 锁外下发；返回 eOk 且 epoch 未变时提交 eOff 键，减少后续非 3D 首帧重复下发。
+    std::uint64_t captured_epoch = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        invalidate_dlssg_opts_locked();
+        captured_epoch = g_opts_epoch;
+    }
     sl::DLSSGOptions dopt = build_dlssg_options(sl::DLSSGMode::eOff, sc, 0, 0, 0, 0, 0);
     const sl::ViewportHandle vp(0);
-    (void)se_sl_dlssg_set_options(g_feature_fns.dlssg_set_options, &vp, &dopt);
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    const std::uint64_t prof_set_t0 = diag_qpc_now();
+#endif
+    const sl::Result rr = se_sl_dlssg_set_options(set_options_fn, &vp, &dopt);
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    g_dlssg_prof_set_options_us += diag_qpc_delta_us(prof_set_t0, diag_qpc_now());
+    ++g_dlssg_prof_set_options_n;
+#endif
+    if (rr == sl::Result::eOk)
+    {
+        const DlssgOptionsKey key =
+            make_dlssg_options_key(sl::DLSSGMode::eOff, sc, 0, 0, 0, 0, 0, 0);
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        if (g_opts_epoch == captured_epoch)
+            g_last_submitted_opts = key;
+    }
 }
 
 void latch_disabled(const char *reason, int res) noexcept
@@ -1831,6 +2421,7 @@ void latch_disabled(const char *reason, int res) noexcept
             g_cur_token = nullptr;
             newly = !g_disabled.exchange(true, std::memory_order_acq_rel);
         }
+        invalidate_dlssg_opts_locked();
     }
     if (newly)
     {
@@ -1847,6 +2438,93 @@ void latch_disabled(const char *reason, int res) noexcept
 // ============================================================================
 // 运行期公开接口
 // ============================================================================
+
+// 2026-12-21（P2/P3）：预取结构与析构 —— 退出期只 Detach()，非退出期正常 Release。
+DlssgFlipTargets::~DlssgFlipTargets() noexcept
+{
+    if (g_exiting.load(std::memory_order_acquire))
+    {
+        (void)depth_uav.Detach();
+        (void)mv_uav.Detach();
+    }
+}
+
+DlssgHudlessTarget::~DlssgHudlessTarget() noexcept
+{
+    if (g_exiting.load(std::memory_order_acquire))
+        (void)hudless_uav.Detach();
+}
+
+void note_dispatch_fusion(bool did_flip, bool hudless_written) noexcept
+{
+    g_did_flip_this_frame.store(did_flip, std::memory_order_release);
+    g_hudless_written_this_frame.store(hudless_written, std::memory_order_release);
+}
+
+bool is_active() noexcept
+{
+    return g_active.load(std::memory_order_acquire);
+}
+
+// 2026-12-21（P3）：调用方在获取 Ngx12Backend::g_mutex 之前调用；只读池元信息 + 叶子锁内取缓存。
+bool prepare_flip_depth_mv_uavs(DlssgFlipTargets &out) noexcept
+{
+    std::uint64_t epoch = 0;
+    std::uint32_t rw = 0;
+    std::uint32_t rh = 0;
+    if (g_exiting.load(std::memory_order_acquire) ||
+        !ngx12::copy_dlssg_pool_meta(epoch, rw, rh) || rw == 0u || rh == 0u)
+        return false;
+    ComPtr<ID3D11Device> dev;
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        dev = g_d3d11_device;
+    }
+    if (!dev)
+        return false;
+    if (!ensure_flip_shaders(dev.Get(), nullptr, nullptr))
+        return false;
+    PoolSnapshotLocal snap {};
+    snap.pool_epoch = epoch;
+    snap.render_w = rw;
+    snap.render_h = rh;
+    ComPtr<ID3D11Texture2D> td;
+    ComPtr<ID3D11Texture2D> tm;
+    ComPtr<ID3D11UnorderedAccessView> du;
+    ComPtr<ID3D11UnorderedAccessView> mu;
+    if (!ensure_flipped_depth_mv_textures(dev.Get(), snap, td, tm, du, mu))
+        return false;
+    if (!du || !mu)
+        return false;
+    out.valid = true;
+    out.dev = dev.Get();
+    out.epoch = epoch;
+    out.w = rw;
+    out.h = rh;
+    out.depth_uav = du;
+    out.mv_uav = mu;
+    return true;
+}
+
+// 2026-12-21（P2-2B）：HUDLess 目标来自上一帧 on_post_dispatch_pre_overlay 的缓存；
+// 调用方在 Ngx12Backend::g_mutex 之外调用，仅叶子锁读缓存。
+bool prepare_hudless_uav(DlssgHudlessTarget &out) noexcept
+{
+    if (g_exiting.load(std::memory_order_acquire))
+        return false;
+    std::lock_guard<std::mutex> lock(g_pre_overlay_mutex);
+    if (!g_hudless_valid || !g_hudless_uav || g_hudless_device == nullptr ||
+        g_hudless_w == 0u || g_hudless_h == 0u)
+        return false;
+    out.valid = true;
+    out.dev = g_hudless_device;
+    out.epoch = g_hudless_epoch;
+    out.w = g_hudless_w;
+    out.h = g_hudless_h;
+    out.hudless_uav = g_hudless_uav;
+    return true;
+}
+
 
 void set_pool_exporter(PoolExportFn fn, void *user) noexcept
 {
@@ -1998,6 +2676,11 @@ bool init_streamline_swapchain(void *native_factory, void *native_d12, const voi
         }
         g_sl_d3d_device.store(native_d12, std::memory_order_release);
         g_sl_features_ready.store(false, std::memory_order_release);
+        // 2026-12-21（P5）：D3D 设备重绑 → 选项缓存与采样门控全量失效（不持叶子锁）。
+        {
+            std::lock_guard<std::mutex> lock(g_control_mutex);
+            invalidate_dlssg_opts_locked();
+        }
 
         if (!resolve_feature_functions())
         {
@@ -2205,6 +2888,8 @@ void on_swapchain_created(void *d3d11_device, void *d3d12_native_dev,
             g_last_v_post = 0;
             g_cur_token = nullptr;
             g_last_dims = FrameDimsCache {};
+            // 2026-12-21（P5）：交换链重建 → 选项缓存与采样门控全量失效。
+            invalidate_dlssg_opts_locked();
             log_w = g_swapchain_desc.width;
             log_h = g_swapchain_desc.height;
             log_fmt = g_swapchain_desc.format;
@@ -2217,6 +2902,12 @@ void on_swapchain_created(void *d3d11_device, void *d3d12_native_dev,
     // 在 g_control_mutex 之外清理 HUDLess / UIAlpha 缓存（叶子锁，无嵌套）。
     invalidate_hudless_cache();
     invalidate_uialpha_cache();
+    clear_staged_snap(false);
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    reset_flip_ts_ring(g_flip_ts_dm);
+    reset_flip_ts_ring(g_flip_ts_hudless);
+    reset_flip_ts_ring(g_flip_ts_ui);
+#endif
 
     log_msg(3, "ngx_dlssg activated size=" + std::to_string(log_w) + "x" +
                    std::to_string(log_h) + " fmt=" + std::to_string(log_fmt) +
@@ -2235,12 +2926,43 @@ void on_upscale_submit(const void *input, void *context) noexcept
         g_exiting.load(std::memory_order_acquire))
         return;
 
-    // 1) 锁外导出池快照（PoolExportFn 内部有锁/COM 操作，绝不持任何本模块锁调用）。
-    PoolSnapshotLocal snap;
+    // 1) 2026-12-21（P6）：优先消费同帧 on_post_dispatch_pre_overlay 暂存的池快照；
+    //    只有未命中或 epoch/exporter_user 错配时才回退调用 exporter。
+    //    入口两个局部对象必须全新为空：锁内 move 赋值才不会有旧 ComPtr 的 Release。
+    PoolSnapshotLocal snap {};
+    PoolSnapshotLocal stale {};
     bool pool_valid = false;
     const PoolExportFn exporter = g_pool_exporter.load(std::memory_order_acquire);
     void *exporter_user = g_pool_exporter_user.load(std::memory_order_acquire);
-    if (exporter != nullptr && exporter(exporter_user, &snap))
+    std::uint64_t cur_epoch = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        cur_epoch = g_last_dims.pool_epoch;
+    }
+    bool staged_hit = false;
+    {
+        std::lock_guard<std::mutex> lock(g_pre_overlay_mutex);
+        if (g_staged_snap.valid && g_staged_snap.epoch == cur_epoch &&
+            g_staged_snap.exporter_user == exporter_user)
+        {
+            snap = std::move(g_staged_snap.snap);
+            g_staged_snap.valid = false;
+            staged_hit = true;
+        }
+        else if (g_staged_snap.valid)
+        {
+            stale = std::move(g_staged_snap.snap);
+            g_staged_snap.valid = false;
+        }
+    }
+    release_or_detach_snap(stale, false);
+    if (staged_hit)
+    {
+        pool_valid = snap.pool_valid;
+        if (snap.pool_share_failed)
+            g_pool_share_failed.store(true, std::memory_order_release);
+    }
+    else if (exporter != nullptr && exporter(exporter_user, &snap))
     {
         pool_valid = snap.pool_valid;
         if (snap.pool_share_failed)
@@ -2316,6 +3038,10 @@ void on_upscale_submit(const void *input, void *context) noexcept
     ComPtr<ID3D11Texture2D> local_flipped_depth_d11;
     ComPtr<ID3D11Texture2D> local_flipped_motion_d11;
     bool flip_ok = false;
+    // 2026-12-21（P3）：ngx12 的 merged CS 本帧已融合翻转时跳过 kFlipDepthMvHlsl，
+    // 仅从 g_flipped_* 缓存取回纹理；失配则自动回退原翻转 CS。
+    const bool did_flip_this_frame =
+        g_did_flip_this_frame.exchange(false, std::memory_order_acq_rel);
     if (pool_valid && snap.depth && snap.motion && context != nullptr)
     {
         ID3D11DeviceContext *ctx = static_cast<ID3D11DeviceContext *>(context);
@@ -2331,9 +3057,24 @@ void on_upscale_submit(const void *input, void *context) noexcept
             if (dev != nullptr)
                 d3d11_device.Attach(dev);
         }
-        flip_ok = d3d11_device && ensure_and_dispatch_flip_depth_mv(
-            ctx, d3d11_device.Get(), snap, local_flipped_depth_d11,
-            local_flipped_motion_d11);
+        if (did_flip_this_frame && d3d11_device)
+        {
+            std::lock_guard<std::mutex> lock(g_flip_mutex);
+            if (g_flip_device == d3d11_device.Get() && g_flipped_depth_d11 &&
+                g_flipped_motion_d11 && g_flipped_epoch == snap.pool_epoch &&
+                g_flipped_w == snap.render_w && g_flipped_h == snap.render_h)
+            {
+                local_flipped_depth_d11 = g_flipped_depth_d11;
+                local_flipped_motion_d11 = g_flipped_motion_d11;
+                flip_ok = true;
+            }
+        }
+        if (!flip_ok)
+        {
+            flip_ok = d3d11_device && ensure_and_dispatch_flip_depth_mv(
+                ctx, d3d11_device.Get(), snap, local_flipped_depth_d11,
+                local_flipped_motion_d11);
+        }
         if (!flip_ok)
         {
             static std::atomic<std::uint32_t> s_flip_fail_count { 0 };
@@ -2568,6 +3309,10 @@ void on_post_dispatch_pre_overlay(void *context, void *output_target) noexcept
         context == nullptr || output_target == nullptr)
         return;
 
+    // 2026-12-21（P2-2B）：消费本帧 ngx12 finalize 的 HUDLess 融合结果（每帧只消费一次）。
+    const bool hudless_written_this_frame =
+        g_hudless_written_this_frame.exchange(false, std::memory_order_acq_rel);
+
     // 1) 锁外刷新池快照。
     PoolSnapshotLocal snap;
     const PoolExportFn exporter = g_pool_exporter.load(std::memory_order_acquire);
@@ -2619,6 +3364,28 @@ void on_post_dispatch_pre_overlay(void *context, void *output_target) noexcept
     {
         invalidate_hudless_cache();
         return;
+    }
+
+    // 2026-12-21（P2-2B）：ngx12 的 finalize CS 本帧已把翻转后的 HUDLess 写入 g_hudless_uav；
+    // 校验缓存状态仍与本帧快照一致 → 只更新 src 指针并暂存快照后直接返回，跳过翻转 CS 与 OmBindGuard。
+    if (hudless_written_this_frame)
+    {
+        bool fused_ok = false;
+        {
+            std::lock_guard<std::mutex> lock(g_pre_overlay_mutex);
+            if (g_hudless_valid && g_hudless_uav && g_hudless_device == d3d11_device.Get() &&
+                g_hudless_epoch == snap.pool_epoch && g_hudless_w == snap.display_w &&
+                g_hudless_h == snap.display_h && g_hudless_fmt == typed_fmt)
+            {
+                g_hudless_src_output_ptr = output_target;
+                fused_ok = true;
+            }
+        }
+        if (fused_ok)
+        {
+            stage_pool_snapshot(snap, exporter_user);
+            return;
+        }
     }
 
     // 4) 查缓存（叶子锁只做纯内存读），命中取局部强引用；未命中在锁外建 0x802 纹理。
@@ -2761,129 +3528,160 @@ void on_post_dispatch_pre_overlay(void *context, void *output_target) noexcept
         return;
     }
 
-    // 5a) 获取 output_target 的 typed SRV（4 槽 LRU 缓存）。
+    // 2026-12-21（P2-2A）：SDR 直拷路径优先读 g_inst.output_srv（不绑 OM、无需 OmBindGuard）。
+    // 严格门控：仅当 copy_direct_output_srv 返回 SDR 路径且尺寸/格式与 HUDLess 完全一致才用；
+    // 否则无缝回退原 output_target SRV 路径。
     ComPtr<ID3D11ShaderResourceView> local_src_srv;
-    ComPtr<ID3D11ShaderResourceView> old_src_srv;
-    bool srv_hit = false;
-    std::uint64_t srv_gen_start = 0;
+    bool direct_src = false;
     {
-        std::lock_guard<std::mutex> lock(g_pre_overlay_mutex);
-        srv_gen_start = g_out_srv_generation;
-        for (std::size_t i = 0; i < kOutSrvCacheSlots; ++i)
+        DirectOutSrvHolder direct_holder;
+        std::uint32_t direct_w = 0;
+        std::uint32_t direct_h = 0;
+        DXGI_FORMAT direct_fmt = DXGI_FORMAT_UNKNOWN;
+        if (ngx12::is_routed() &&
+            ngx12::copy_direct_output_srv(direct_holder.srv, direct_w, direct_h, direct_fmt) &&
+            direct_holder.srv && direct_w == snap.display_w && direct_h == snap.display_h &&
+            static_cast<std::uint32_t>(direct_fmt) == typed_fmt)
         {
-            OutSrvCacheEntry &e = g_out_srv_cache[i];
-            if (e.srv && e.ptr == output_target && e.fmt == typed_fmt &&
-                e.w == snap.display_w && e.h == snap.display_h)
-            {
-                e.stamp = ++g_out_srv_clock;
-                local_src_srv = e.srv;
-                srv_hit = true;
-                break;
-            }
+            local_src_srv = direct_holder.srv;
+            direct_src = true;
         }
     }
-    if (!srv_hit)
+    if (!direct_src)
     {
-        ID3D11Texture2D *out_tex = static_cast<ID3D11Texture2D *>(output_target);
-        D3D11_TEXTURE2D_DESC odesc {};
-        out_tex->GetDesc(&odesc);
-        if (odesc.Width != snap.display_w || odesc.Height != snap.display_h ||
-            odesc.MipLevels != 1 || odesc.ArraySize != 1 || odesc.SampleDesc.Count != 1 ||
-            (odesc.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0)
-        {
-            static std::atomic<std::uint32_t> s_out_srv_desc_fail { 0 };
-            const std::uint32_t n =
-                s_out_srv_desc_fail.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (n <= 4u || (n % 256u) == 0u)
-            {
-                log_msg(2, "ngx_dlssg hudless_src_desc_invalid w=" +
-                               std::to_string(odesc.Width) + " h=" +
-                               std::to_string(odesc.Height) + " bind=" +
-                               std::to_string(static_cast<std::uint32_t>(odesc.BindFlags)));
-            }
-            invalidate_hudless_cache();
-            return;
-        }
-        D3D11_SHADER_RESOURCE_VIEW_DESC sd {};
-        sd.Format = static_cast<DXGI_FORMAT>(typed_fmt);
-        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        sd.Texture2D.MostDetailedMip = 0;
-        sd.Texture2D.MipLevels = 1;
-        ComPtr<ID3D11ShaderResourceView> created_srv;
-        const HRESULT shr = d3d11_device->CreateShaderResourceView(
-            out_tex, &sd, created_srv.GetAddressOf());
-        if (FAILED(shr) || !created_srv)
-        {
-            static std::atomic<std::uint32_t> s_out_srv_create_fail { 0 };
-            const std::uint32_t n =
-                s_out_srv_create_fail.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (n <= 4u || (n % 256u) == 0u)
-            {
-                log_msg(2, "ngx_dlssg hudless_src_srv_failed hr=" +
-                               std::to_string(static_cast<std::uint32_t>(shr)) + " fmt=" +
-                               std::to_string(typed_fmt));
-            }
-            invalidate_hudless_cache();
-            return;
-        }
-        local_src_srv = created_srv;
-        bool committed = false;
+        // 5a) 获取 output_target 的 typed SRV（4 槽 LRU 缓存）。
+        ComPtr<ID3D11ShaderResourceView> old_src_srv;
+        bool srv_hit = false;
+        std::uint64_t srv_gen_start = 0;
         {
             std::lock_guard<std::mutex> lock(g_pre_overlay_mutex);
-            if (g_out_srv_generation == srv_gen_start)
+            srv_gen_start = g_out_srv_generation;
+            for (std::size_t i = 0; i < kOutSrvCacheSlots; ++i)
             {
-                std::size_t victim = 0;
-                std::uint64_t oldest = UINT64_MAX;
-                for (std::size_t i = 0; i < kOutSrvCacheSlots; ++i)
+                OutSrvCacheEntry &e = g_out_srv_cache[i];
+                if (e.srv && e.ptr == output_target && e.fmt == typed_fmt &&
+                    e.w == snap.display_w && e.h == snap.display_h)
                 {
-                    OutSrvCacheEntry &e = g_out_srv_cache[i];
-                    if (!e.srv)
-                    {
-                        victim = i;
-                        break;
-                    }
-                    if (e.stamp < oldest)
-                    {
-                        oldest = e.stamp;
-                        victim = i;
-                    }
+                    e.stamp = ++g_out_srv_clock;
+                    local_src_srv = e.srv;
+                    srv_hit = true;
+                    break;
                 }
-                OutSrvCacheEntry &dst = g_out_srv_cache[victim];
-                old_src_srv.Attach(dst.srv.Detach());
-                dst.ptr = output_target;
-                dst.fmt = typed_fmt;
-                dst.w = snap.display_w;
-                dst.h = snap.display_h;
-                dst.stamp = ++g_out_srv_clock;
-                dst.srv.Attach(created_srv.Detach());
-                committed = true;
             }
         }
-        if (!committed)
+        if (!srv_hit)
+        {
+            ID3D11Texture2D *out_tex = static_cast<ID3D11Texture2D *>(output_target);
+            D3D11_TEXTURE2D_DESC odesc {};
+            out_tex->GetDesc(&odesc);
+            if (odesc.Width != snap.display_w || odesc.Height != snap.display_h ||
+                odesc.MipLevels != 1 || odesc.ArraySize != 1 || odesc.SampleDesc.Count != 1 ||
+                (odesc.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0)
+            {
+                static std::atomic<std::uint32_t> s_out_srv_desc_fail { 0 };
+                const std::uint32_t n =
+                    s_out_srv_desc_fail.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 4u || (n % 256u) == 0u)
+                {
+                    log_msg(2, "ngx_dlssg hudless_src_desc_invalid w=" +
+                                   std::to_string(odesc.Width) + " h=" +
+                                   std::to_string(odesc.Height) + " bind=" +
+                                   std::to_string(static_cast<std::uint32_t>(odesc.BindFlags)));
+                }
+                invalidate_hudless_cache();
+                return;
+            }
+            D3D11_SHADER_RESOURCE_VIEW_DESC sd {};
+            sd.Format = static_cast<DXGI_FORMAT>(typed_fmt);
+            sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            sd.Texture2D.MostDetailedMip = 0;
+            sd.Texture2D.MipLevels = 1;
+            ComPtr<ID3D11ShaderResourceView> created_srv;
+            const HRESULT shr = d3d11_device->CreateShaderResourceView(
+                out_tex, &sd, created_srv.GetAddressOf());
+            if (FAILED(shr) || !created_srv)
+            {
+                static std::atomic<std::uint32_t> s_out_srv_create_fail { 0 };
+                const std::uint32_t n =
+                    s_out_srv_create_fail.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 4u || (n % 256u) == 0u)
+                {
+                    log_msg(2, "ngx_dlssg hudless_src_srv_failed hr=" +
+                                   std::to_string(static_cast<std::uint32_t>(shr)) + " fmt=" +
+                                   std::to_string(typed_fmt));
+                }
+                invalidate_hudless_cache();
+                return;
+            }
+            local_src_srv = created_srv;
+            bool committed = false;
+            {
+                std::lock_guard<std::mutex> lock(g_pre_overlay_mutex);
+                if (g_out_srv_generation == srv_gen_start)
+                {
+                    std::size_t victim = 0;
+                    std::uint64_t oldest = UINT64_MAX;
+                    for (std::size_t i = 0; i < kOutSrvCacheSlots; ++i)
+                    {
+                        OutSrvCacheEntry &e = g_out_srv_cache[i];
+                        if (!e.srv)
+                        {
+                            victim = i;
+                            break;
+                        }
+                        if (e.stamp < oldest)
+                        {
+                            oldest = e.stamp;
+                            victim = i;
+                        }
+                    }
+                    OutSrvCacheEntry &dst = g_out_srv_cache[victim];
+                    old_src_srv.Attach(dst.srv.Detach());
+                    dst.ptr = output_target;
+                    dst.fmt = typed_fmt;
+                    dst.w = snap.display_w;
+                    dst.h = snap.display_h;
+                    dst.stamp = ++g_out_srv_clock;
+                    dst.srv.Attach(created_srv.Detach());
+                    committed = true;
+                }
+            }
+            if (!committed)
+                return;
+        }
+        if (!local_src_srv)
+        {
+            invalidate_hudless_cache();
             return;
-    }
-    if (!local_src_srv)
-    {
-        invalidate_hudless_cache();
-        return;
+        }
     }
 
     // 5b) 锁外派发 HUDLess 垂直翻转 CS（先解绑 OM，防止 output_target 同绑 RTV/SRV）。
     ID3D11DeviceContext *ctx = static_cast<ID3D11DeviceContext *>(context);
     OmBindGuard om_guard;
-    om_guard.save_and_unbind(ctx);
+    if (!direct_src)
+        om_guard.save_and_unbind(ctx);
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    FlipTsScope ts_scope(g_flip_ts_hudless, d3d11_device.Get(), ctx);
+#endif
     ctx->CSSetShader(local_cs_hudless.Get(), nullptr, 0);
     ID3D11ShaderResourceView *srvs[1] = { local_src_srv.Get() };
     ctx->CSSetShaderResources(0, 1, srvs);
     ID3D11UnorderedAccessView *uavs[1] = { local_hudless_uav.Get() };
     ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
     ctx->Dispatch((snap.display_w + 7u) / 8u, (snap.display_h + 7u) / 8u, 1u);
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    ts_scope.end();
+#endif
     ID3D11UnorderedAccessView *null_uavs[1] = { nullptr };
     ctx->CSSetUnorderedAccessViews(0, 1, null_uavs, nullptr);
     ID3D11ShaderResourceView *null_srvs[1] = { nullptr };
     ctx->CSSetShaderResources(0, 1, null_srvs);
     ctx->CSSetShader(nullptr, nullptr, 0);
     om_guard.restore();
+
+    // 2026-12-21（P6）：本函数已用尽 snap —— 最后一步把它暂存给同帧随后的 on_upscale_submit。
+    stage_pool_snapshot(snap, exporter_user);
 }
 
 bool is_ui_capture_armed() noexcept
@@ -3093,17 +3891,22 @@ void on_draw3_candidate(void *context, void *backbuffer_tex) noexcept
         return;
 
     // 派发 UIAlpha CS（不触碰 OM/PS/VS/IA/RS/DSS/Blend，不影响紧随其后的 Draw(3)）。
+    // 2026-12-21（P7）：CS 管线状态 RAII 保存/恢复（含 ClassInstances 与 pUAVInitialCounts=-1）。
+    CsStateGuard cs_guard;
+    cs_guard.save(ctx);
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    FlipTsScope ts_scope(g_flip_ts_ui, d3d11_device.Get(), ctx);
+#endif
     ctx->CSSetShader(local_cs.Get(), nullptr, 0);
     ID3D11ShaderResourceView *cs_srvs[1] = { srv0.Get() };
     ctx->CSSetShaderResources(0, 1, cs_srvs);
     ID3D11UnorderedAccessView *cs_uavs[1] = { local_uialpha_uav.Get() };
     ctx->CSSetUnorderedAccessViews(0, 1, cs_uavs, nullptr);
     ctx->Dispatch((expected_w + 7u) / 8u, (expected_h + 7u) / 8u, 1u);
-    ID3D11UnorderedAccessView *null_uavs[1] = { nullptr };
-    ctx->CSSetUnorderedAccessViews(0, 1, null_uavs, nullptr);
-    ID3D11ShaderResourceView *null_srvs[1] = { nullptr };
-    ctx->CSSetShaderResources(0, 1, null_srvs);
-    ctx->CSSetShader(nullptr, nullptr, 0);
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    ts_scope.end();
+#endif
+    cs_guard.restore();
 
     bool ready = false;
     {
@@ -3129,6 +3932,7 @@ void on_present_pre(void *proxy_swapchain) noexcept
 {
     (void)proxy_swapchain;
     g_ui_capture_armed.store(false, std::memory_order_release);
+    clear_staged_snap(false);
     if (!g_active.load(std::memory_order_acquire) ||
         g_disabled.load(std::memory_order_acquire) ||
         g_exiting.load(std::memory_order_acquire))
@@ -3235,12 +4039,14 @@ void on_present_pre(void *proxy_swapchain) noexcept
             (void)se_sl_set_tag_for_frame(g_core.set_tag_for_frame, ft, &vp, tags, 4u);
         }
 
-        sl::DLSSGOptions dopt =
-            build_dlssg_options(sl::DLSSGMode::eOff, sc_desc, 0, 0, 0, 0, 0);
         if (g_feature_fns.dlssg_set_options != nullptr)
         {
-            const sl::Result rr =
-                se_sl_dlssg_set_options(g_feature_fns.dlssg_set_options, &vp, &dopt);
+            // 2026-12-21（P5）：非 3D 分支也走同一缓存 helper（eOff 键）。
+            const DlssgOptionsKey off_key = make_dlssg_options_key(
+                sl::DLSSGMode::eOff, sc_desc, 0, 0, 0, 0, 0, 0);
+            sl::DLSSGOptions dopt =
+                build_dlssg_options(sl::DLSSGMode::eOff, sc_desc, 0, 0, 0, 0, 0);
+            const sl::Result rr = submit_dlssg_options_cached(off_key, dopt);
             if (rr != sl::Result::eOk)
             {
                 NGX_DLSSG_LOG_ONCE(2, dlssg_options_off_failed,
@@ -3357,17 +4163,36 @@ void on_present_pre(void *proxy_swapchain) noexcept
         if (g_feature_fns.dlssg_set_options != nullptr)
         {
             const std::uint32_t ua_fmt_opt = uialpha_ok ? kDxgiFormatR8Unorm : 0u;
+            // 2026-12-21（P5）：Preset A 锁存命中（分辨率/格式指纹一致）→ 直接按无 UIAlpha
+            // 下发，避免每帧重复尝试注定失败的 Preset B；指纹不一致则清除锁存重新探测。
+            std::uint32_t effective_ua_fmt = ua_fmt_opt;
+            if (ua_fmt_opt != 0u)
+            {
+                std::lock_guard<std::mutex> lock(g_control_mutex);
+                if (g_uialpha_preset_a_latch.active)
+                {
+                    const DlssgOptionsKey probe = make_dlssg_options_key(
+                        sl::DLSSGMode::eOn, sc_desc, dims.render_w, dims.render_h,
+                        dims.display_w, dims.display_h, dims.hudless_fmt, ua_fmt_opt);
+                    if (uialpha_latch_matches(g_uialpha_preset_a_latch, probe))
+                        effective_ua_fmt = 0u;
+                    else
+                        g_uialpha_preset_a_latch.active = false;
+                }
+            }
+            const DlssgOptionsKey key = make_dlssg_options_key(
+                sl::DLSSGMode::eOn, sc_desc, dims.render_w, dims.render_h,
+                dims.display_w, dims.display_h, dims.hudless_fmt, effective_ua_fmt);
             sl::DLSSGOptions dopt = build_dlssg_options(
                 sl::DLSSGMode::eOn, sc_desc, dims.render_w, dims.render_h,
-                dims.display_w, dims.display_h, dims.hudless_fmt, ua_fmt_opt);
-            sl::Result rr =
-                se_sl_dlssg_set_options(g_feature_fns.dlssg_set_options, &vp, &dopt);
+                dims.display_w, dims.display_h, dims.hudless_fmt, effective_ua_fmt);
+            sl::Result rr = submit_dlssg_options_cached(key, dopt);
             if (rr == sl::Result::eOk)
             {
                 if (uialpha_ok)
                     g_uialpha_opt_fail_streak.store(0, std::memory_order_relaxed);
             }
-            else if (uialpha_ok)
+            else if (uialpha_ok && effective_ua_fmt != 0u)
             {
                 static std::atomic<std::uint32_t> s_ua_opt_fail { 0 };
                 const std::uint32_t n = s_ua_opt_fail.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -3390,11 +4215,45 @@ void on_present_pre(void *proxy_swapchain) noexcept
                     g_uialpha_tagged_prev = false;
                     g_last_dims.uialpha_fmt = 0u;
                 }
+                // 2026-12-21（P5）：失败态不缓存 → 失效并重新捕获 fallback_epoch，锁外回退。
+                std::uint64_t fallback_epoch = 0;
+                {
+                    std::lock_guard<std::mutex> lock(g_control_mutex);
+                    invalidate_dlssg_opts_locked();
+                    fallback_epoch = g_opts_epoch;
+                }
                 // 回退一次 Preset A（无 UIAlpha / 无 UIR），不直接锁存关闭。
+                const DlssgOptionsKey fallback_key = make_dlssg_options_key(
+                    sl::DLSSGMode::eOn, sc_desc, dims.render_w, dims.render_h,
+                    dims.display_w, dims.display_h, dims.hudless_fmt, 0u);
                 sl::DLSSGOptions fallback_opt = build_dlssg_options(
                     sl::DLSSGMode::eOn, sc_desc, dims.render_w, dims.render_h,
                     dims.display_w, dims.display_h, dims.hudless_fmt, 0u);
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                const std::uint64_t prof_set_t0 = diag_qpc_now();
+#endif
                 rr = se_sl_dlssg_set_options(g_feature_fns.dlssg_set_options, &vp, &fallback_opt);
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                g_dlssg_prof_set_options_us +=
+                    diag_qpc_delta_us(prof_set_t0, diag_qpc_now());
+                ++g_dlssg_prof_set_options_n;
+#endif
+                if (rr == sl::Result::eOk)
+                {
+                    std::lock_guard<std::mutex> lock(g_control_mutex);
+                    if (g_opts_epoch == fallback_epoch)
+                    {
+                        g_last_submitted_opts = fallback_key;
+                        g_uialpha_preset_a_latch.active = true;
+                        g_uialpha_preset_a_latch.render_w = fallback_key.render_w;
+                        g_uialpha_preset_a_latch.render_h = fallback_key.render_h;
+                        g_uialpha_preset_a_latch.color_w = fallback_key.color_w;
+                        g_uialpha_preset_a_latch.color_h = fallback_key.color_h;
+                        g_uialpha_preset_a_latch.sc_format = fallback_key.color_format;
+                        g_uialpha_preset_a_latch.hudless_fmt = fallback_key.hudless_fmt;
+                        g_uialpha_preset_a_latch.uialpha_fmt = ua_fmt_opt;
+                    }
+                }
             }
             if (rr != sl::Result::eOk)
             {
@@ -3512,40 +4371,80 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
     if (latch_sleep_failed)
         best_effort_options_off();
 
-    // 3) 状态查询：在返回 eOk 时限频记录 status/presented/mode（非 eOk 也记录）。
+    // 3) 状态查询：P4 StateSampleGate 采样门控（健康态 180 帧 1 次；失败每 30 帧重试；
+    //    key 变化 / 恢复 eOk / 生命周期重置后首帧立即采样）。查询参数按 P5 当前生效的
+    //    Preset A 锁存态（已锁存则 effective_uialpha_fmt = 0）构造，确保与实际下发一致。
     if (act.query_state)
     {
-        sl::DLSSGOptions opts = build_dlssg_options(
-            was_3d ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff, sc_desc,
-            was_3d ? dims.render_w : 0u, was_3d ? dims.render_h : 0u,
-            was_3d ? dims.display_w : 0u, was_3d ? dims.display_h : 0u,
-            was_3d ? dims.hudless_fmt : 0u,
-            was_3d ? dims.uialpha_fmt : 0u);
-        sl::DLSSGState st {};
-        const sl::ViewportHandle vp(0);
-        const sl::Result st_res = (g_feature_fns.dlssg_get_state != nullptr)
-                                      ? se_sl_dlssg_get_state(g_feature_fns.dlssg_get_state,
-                                                              &vp, &st, &opts)
-                                      : sl::Result::eErrorMissingProxy;
-        // 不以 QPC/now_ms 作每帧探针：线程本地计数，首 4 帧 + 每 180 帧（约 3s@60fps）一次。
-        static thread_local std::uint32_t s_state_log_tick = 0;
-        static thread_local bool s_state_err_logged = false;
-        const std::uint32_t tick = ++s_state_log_tick;
-        const bool periodic = (tick <= 4u || (tick % 180u) == 0u);
-        if (st_res != sl::Result::eOk)
+        const auto get_state_fn = g_feature_fns.dlssg_get_state;
+        StateSampleKey cur_key {};
+        cur_key.was_3d = was_3d;
+        cur_key.render_w = was_3d ? dims.render_w : 0u;
+        cur_key.render_h = was_3d ? dims.render_h : 0u;
+        cur_key.display_w = was_3d ? dims.display_w : 0u;
+        cur_key.display_h = was_3d ? dims.display_h : 0u;
+        cur_key.hudless_fmt = was_3d ? dims.hudless_fmt : 0u;
+        std::uint32_t ua_fmt_for_query = was_3d ? dims.uialpha_fmt : 0u;
+        bool need_query = false;
         {
-            if (periodic || !s_state_err_logged)
+            std::lock_guard<std::mutex> lock(g_control_mutex);
+            if (was_3d && g_uialpha_preset_a_latch.active)
             {
-                s_state_err_logged = true;
-                log_msg(2, std::string("ngx_dlssg state_err res=") +
-                               std::to_string(static_cast<int>(st_res)) +
-                               " mode=" + (was_3d ? "eOn" : "eOff"));
+                const DlssgOptionsKey probe = make_dlssg_options_key(
+                    sl::DLSSGMode::eOn, sc_desc, dims.render_w, dims.render_h,
+                    dims.display_w, dims.display_h, dims.hudless_fmt, dims.uialpha_fmt);
+                if (uialpha_latch_matches(g_uialpha_preset_a_latch, probe))
+                    ua_fmt_for_query = 0u;
             }
+            cur_key.effective_uialpha_fmt = ua_fmt_for_query;
+            need_query = g_state_sample_gate.begin(cur_key);
         }
-        else
+        if (need_query)
         {
-            s_state_err_logged = false;
-            if (periodic)
+            sl::DLSSGState st {};
+            const sl::ViewportHandle vp(0);
+            sl::Result st_res = sl::Result::eErrorMissingProxy;
+            if (get_state_fn != nullptr)
+            {
+                sl::DLSSGOptions opts = build_dlssg_options(
+                    was_3d ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff, sc_desc,
+                    cur_key.render_w, cur_key.render_h,
+                    cur_key.display_w, cur_key.display_h,
+                    cur_key.hudless_fmt, cur_key.effective_uialpha_fmt);
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                const std::uint64_t prof_get_t0 = diag_qpc_now();
+#endif
+                st_res = se_sl_dlssg_get_state(get_state_fn, &vp, &st, &opts);
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                g_dlssg_prof_get_state_us += diag_qpc_delta_us(prof_get_t0, diag_qpc_now());
+                ++g_dlssg_prof_get_state_n;
+#endif
+            }
+            bool recovered = false;
+            bool periodic = false;
+            bool log_err = false;
+            {
+                std::lock_guard<std::mutex> lock(g_control_mutex);
+                periodic = g_state_sample_gate.is_periodic();
+                const bool err_logged = g_state_sample_gate.err_logged;
+                recovered = g_state_sample_gate.on_result(st_res == sl::Result::eOk);
+                if (st_res != sl::Result::eOk)
+                {
+                    log_err = periodic || !err_logged;
+                    if (log_err)
+                        g_state_sample_gate.err_logged = true;
+                }
+            }
+            if (st_res != sl::Result::eOk)
+            {
+                if (log_err)
+                {
+                    log_msg(2, std::string("ngx_dlssg state_err res=") +
+                                   std::to_string(static_cast<int>(st_res)) +
+                                   " mode=" + (was_3d ? "eOn" : "eOff"));
+                }
+            }
+            else if (periodic || recovered)
             {
                 const std::string msg =
                     std::string("ngx_dlssg state status=") +
@@ -3565,6 +4464,13 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
         sweep_retired_locked(to_destroy);
     }
     to_destroy.clear();
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    // 2026-12-21（P0）：1/256 帧输出一条 ngx_dlssg_prof 窗口汇总（翻转 CS GPU µs +
+    // slDLSSGSetOptions / slDLSSGGetState CPU µs），窗口计数取完即清零。
+    ++g_dlssg_prof_frame_count;
+    if ((g_dlssg_prof_frame_count & 255u) == 0u)
+        log_dlssg_prof_window();
+#endif
 }
 
 void on_suspend_pre(const char *reason) noexcept
@@ -3584,11 +4490,13 @@ void on_suspend_pre(const char *reason) noexcept
         g_cur_token = nullptr;
         g_uialpha_tagged_prev = false;
         g_last_dims.uialpha_fmt = 0u;
+        invalidate_dlssg_opts_locked();
     }
 
     // 使本帧 HUDLess / UIAlpha 缓存失效（叶子锁，不持 control 锁）。
     invalidate_hudless_cache();
     invalidate_uialpha_cache();
+    clear_staged_snap(false);
 
     const sl::ViewportHandle vp(0);
     if (ft != nullptr)
@@ -3760,6 +4668,7 @@ void on_destroy() noexcept
         g_pending_real_sc_desc = PendingRealSwapchainDesc {};
         g_last_dims = FrameDimsCache {};
         g_last_v_post = 0;
+        invalidate_dlssg_opts_locked();
         old_d11.Attach(g_d3d11_device.Detach());
         old_d12.Attach(g_native_d12.Detach());
     }
@@ -3767,6 +4676,7 @@ void on_destroy() noexcept
     invalidate_hudless_cache();
     invalidate_flip_cache();
     invalidate_uialpha_cache(true);
+    clear_staged_snap(false);
 }
 
 void detach_on_process_exit() noexcept
@@ -3805,6 +4715,8 @@ void detach_on_process_exit() noexcept
                 (void)g_out_srv_cache[i].srv.Detach();
             g_hudless_valid = false;
             ++g_hudless_generation;
+            g_staged_snap.snap.detach_all();
+            g_staged_snap.valid = false;
         }
     }
     {
@@ -3822,6 +4734,27 @@ void detach_on_process_exit() noexcept
             g_flip_device = nullptr;
         }
     }
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    {
+        std::unique_lock<std::mutex> lock(g_flip_ts_mutex, std::try_to_lock);
+        if (lock.owns_lock())
+        {
+            FlipTsRing *rings[3] = { &g_flip_ts_dm, &g_flip_ts_hudless, &g_flip_ts_ui };
+            for (FlipTsRing *ring : rings)
+            {
+                for (FlipTsSlot &slot : ring->slots)
+                {
+                    (void)slot.disjoint.Detach();
+                    (void)slot.t0.Detach();
+                    (void)slot.t1.Detach();
+                    slot.in_flight = false;
+                }
+                ring->device = nullptr;
+                ring->device_failed = false;
+            }
+        }
+    }
+#endif
     g_ui_capture_armed.store(false, std::memory_order_release);
     {
         std::unique_lock<std::mutex> lock(g_uialpha_mutex, std::try_to_lock);
@@ -3864,6 +4797,12 @@ void shutdown_streamline_before_exit() noexcept
     g_ui_capture_armed.store(false, std::memory_order_release);
     g_sl_features_ready.store(false, std::memory_order_release);
     g_sl_d3d_device.store(nullptr, std::memory_order_release);
+    // 2026-12-21（P5）：Streamline 关停等价于 slFreeResources / slSetFeatureLoaded(false)，
+    // 缓存与采样门控一并失效（此刻已无叶子锁持有）。
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        invalidate_dlssg_opts_locked();
+    }
     if (g_sl_shutdown_done.exchange(true, std::memory_order_acq_rel))
         return;
     if (!g_sl_loaded.exchange(false, std::memory_order_acq_rel))

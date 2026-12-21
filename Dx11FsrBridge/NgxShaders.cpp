@@ -31,6 +31,15 @@ ComPtr<ID3D11ComputeShader> g_downsample_pq_encode_cs;
 // 可选优化：为空时退回 dispatch_merged_cs / 独立派发 + 独立 decode_pq_color_d11。
 ComPtr<ID3D11ComputeShader> g_merged_pq_cs;
 ComPtr<ID3D11ComputeShader> g_merged_pq_cs_no_reactive;
+// 2026-12-21（P3）：WITH_DLSSG_FLIP 融合变体（仅 DLSSG 构型编译）。
+ComPtr<ID3D11ComputeShader> g_merged_cs_flip;
+ComPtr<ID3D11ComputeShader> g_merged_cs_no_reactive_flip;
+ComPtr<ID3D11ComputeShader> g_merged_pq_cs_flip;
+ComPtr<ID3D11ComputeShader> g_merged_pq_cs_no_reactive_flip;
+// 2026-12-21（P2-2B）：WITH_DLSSG_HUDLESS_FLIP 双 UAV 变体。
+ComPtr<ID3D11ComputeShader> g_pq_encode_cs_flip;
+ComPtr<ID3D11ComputeShader> g_downsample_cs_flip;
+ComPtr<ID3D11ComputeShader> g_downsample_pq_encode_cs_flip;
 // ★ 实际生效的选型（编译成功 ∧ 配置关）；init 期定，每帧只读。
 bool g_merged_2uav = false;
 bool g_merged_pq_2uav = false;
@@ -140,6 +149,33 @@ bool dispatch_1srv_1uav_cs(ID3D11DeviceContext *ctx,
     return true;
 }
 
+// 2026-12-21（P2-2B）：双 UAV 变体统一派发（u0 = 原输出目标，u1 = 翻转后的 HUDLess）。
+// 解绑顺序：UAV(u0,u1) → SRV → CB → CS（u0 维持既有 OM 冲突保护）。
+bool dispatch_1srv_2uav_cs(ID3D11DeviceContext *ctx, ID3D11ComputeShader *cs,
+                           ID3D11ShaderResourceView *srv,
+                           ID3D11UnorderedAccessView *uav0,
+                           ID3D11UnorderedAccessView *uav1,
+                           std::uint32_t w, std::uint32_t h)
+{
+    if (ctx == nullptr || cs == nullptr || srv == nullptr || uav0 == nullptr ||
+        uav1 == nullptr || w == 0 || h == 0)
+        return false;
+    ctx->CSSetShader(cs, nullptr, 0);
+    ID3D11ShaderResourceView *srvs[1] = { srv };
+    ctx->CSSetShaderResources(0, 1, srvs);
+    ID3D11UnorderedAccessView *uavs[2] = { uav0, uav1 };
+    ctx->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+    ctx->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+    ID3D11UnorderedAccessView *null_uavs[2] = { nullptr, nullptr };
+    ctx->CSSetUnorderedAccessViews(0, 2, null_uavs, nullptr);
+    ID3D11ShaderResourceView *null_srvs[1] = { nullptr };
+    ctx->CSSetShaderResources(0, 1, null_srvs);
+    ID3D11Buffer *null_cbs[1] = { nullptr };
+    ctx->CSSetConstantBuffers(0, 1, null_cbs);
+    ctx->CSSetShader(nullptr, nullptr, 0);
+    return true;
+}
+
 } // namespace
 
 namespace ngxshaders
@@ -214,6 +250,28 @@ bool ensure_shaders(ID3D11Device *dev, bool use_reactive, LogErrorFn log_err)
             "ngx_motion_decode_1uav", motion_1uav_macros, L"motion_1uav",
             L" (保留写 reactive 版本)", L"", g_motion_cs_no_reactive);
     }
+
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    // 2026-12-21（P3）：WITH_DLSSG_FLIP 融合变体（depth/motion + 翻转，u4/u5）。可选，失败不锁存。
+    {
+        const D3D_SHADER_MACRO merged_flip_macros[] = { { "WITH_DLSSG_FLIP", "1" }, { nullptr, nullptr } };
+        (void)compile_cs(dev, log_err, ffx12::g_depth_motion_merged_hlsl,
+                         sizeof(ffx12::g_depth_motion_merged_hlsl) - 1,
+                         "ngx_depth_motion_merged_flip", merged_flip_macros, L"merged_flip",
+                         L" (保留原变体)", L"", g_merged_cs_flip);
+        if (!use_reactive)
+        {
+            const D3D_SHADER_MACRO merged_2uav_flip_macros[] = {
+                { "FFX12_MERGED_NO_REACTIVE", "1" }, { "WITH_DLSSG_FLIP", "1" }, { nullptr, nullptr }
+            };
+            (void)compile_cs(dev, log_err, ffx12::g_depth_motion_merged_hlsl,
+                             sizeof(ffx12::g_depth_motion_merged_hlsl) - 1,
+                             "ngx_depth_motion_merged_2uav_flip", merged_2uav_flip_macros,
+                             L"merged_2uav_flip", L" (保留原变体)", L"",
+                             g_merged_cs_no_reactive_flip);
+        }
+    }
+#endif
 
     // ★ 选型：打的是**实际生效**值（编译失败则 false ⇒ 走写 reactive 的版本）。
     g_merged_2uav = (!use_reactive) && (g_merged_cs_no_reactive.Get() != nullptr);
@@ -300,6 +358,41 @@ bool ensure_pq_shaders(ID3D11Device *dev, bool use_reactive, LogErrorFn log_err)
             "ngx_depth_motion_merged_3uav_pq", merged_pq_3uav_macros, L"merged_3uav_pq",
             L" (退回独立 pq_decode)", L"", g_merged_pq_cs);
     }
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    // 2026-12-21（P3）：WITH_DLSSG_FLIP 的 merged_pq 融合变体（可选，失败不锁存）。
+    if (!use_reactive)
+    {
+        const D3D_SHADER_MACRO merged_pq_2uav_flip_macros[] = {
+            { "FFX12_MERGED_NO_REACTIVE", "1" }, { "FFX12_MERGED_PQ_DECODE", "1" },
+            { "WITH_DLSSG_FLIP", "1" }, { nullptr, nullptr }
+        };
+        (void)compile_cs(dev, log_err, ffx12::g_depth_motion_merged_hlsl,
+                         sizeof(ffx12::g_depth_motion_merged_hlsl) - 1,
+                         "ngx_depth_motion_merged_2uav_pq_flip", merged_pq_2uav_flip_macros,
+                         L"merged_2uav_pq_flip", L" (保留原变体)", L"",
+                         g_merged_pq_cs_no_reactive_flip);
+    }
+    else
+    {
+        const D3D_SHADER_MACRO merged_pq_3uav_flip_macros[] = {
+            { "FFX12_MERGED_PQ_DECODE", "1" }, { "WITH_DLSSG_FLIP", "1" }, { nullptr, nullptr }
+        };
+        (void)compile_cs(dev, log_err, ffx12::g_depth_motion_merged_hlsl,
+                         sizeof(ffx12::g_depth_motion_merged_hlsl) - 1,
+                         "ngx_depth_motion_merged_3uav_pq_flip", merged_pq_3uav_flip_macros,
+                         L"merged_3uav_pq_flip", L" (保留原变体)", L"", g_merged_pq_cs_flip);
+    }
+    // 2026-12-21（P2-2B）：PQ 编码 CS 的 HUDLess 双 UAV 变体。
+    {
+        const D3D_SHADER_MACRO pq_enc_flip_macros[] = {
+            { "WITH_DLSSG_HUDLESS_FLIP", "1" }, { nullptr, nullptr }
+        };
+        (void)compile_cs(dev, log_err, ffx12::g_pq_encode_d11_hlsl,
+                         sizeof(ffx12::g_pq_encode_d11_hlsl) - 1,
+                         "ngx_pq_encode_flip", pq_enc_flip_macros, L"pq_encode_flip",
+                         L" (保留原变体)", L"", g_pq_encode_cs_flip);
+    }
+#endif
     g_merged_pq_2uav = (!use_reactive) && (g_merged_pq_cs_no_reactive.Get() != nullptr);
     return true;
 }
@@ -336,6 +429,21 @@ bool ensure_downsample_shaders(ID3D11Device *dev, bool pq_linear, LogErrorFn log
             compile_failed = true;
         return false;
     }
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    // 2026-12-21（P2-2B）：下采样 CS 的 HUDLess 双 UAV 变体（可选，失败不锁存）。
+    {
+        const D3D_SHADER_MACRO flip_macros[] = {
+            { "WITH_DLSSG_HUDLESS_FLIP", "1" }, { nullptr, nullptr }
+        };
+        ComPtr<ID3D11ComputeShader> &flip_cs =
+            pq_linear ? g_downsample_pq_encode_cs_flip : g_downsample_cs_flip;
+        (void)compile_cs(dev, log_err, hlsl, hlsl_len,
+                         pq_linear ? "ngx_downsample_pq_encode_flip" : "ngx_downsample_flip",
+                         flip_macros,
+                         pq_linear ? L"downsample_pq_encode_flip" : L"downsample_flip",
+                         L" (保留原变体)", L"", flip_cs);
+    }
+#endif
     return true;
 }
 
@@ -391,6 +499,13 @@ void on_device_lost() noexcept
     g_merged_cs_no_reactive.Reset();
     g_merged_pq_cs.Reset();
     g_merged_pq_cs_no_reactive.Reset();
+    g_merged_cs_flip.Reset();
+    g_merged_cs_no_reactive_flip.Reset();
+    g_merged_pq_cs_flip.Reset();
+    g_merged_pq_cs_no_reactive_flip.Reset();
+    g_pq_encode_cs_flip.Reset();
+    g_downsample_cs_flip.Reset();
+    g_downsample_pq_encode_cs_flip.Reset();
     g_motion_cs_no_reactive.Reset();
     g_pq_decode_cs.Reset();
     g_pq_encode_cs.Reset();
@@ -414,6 +529,13 @@ void detach_on_process_exit() noexcept
     (void)g_merged_cs_no_reactive.Detach();
     (void)g_merged_pq_cs.Detach();
     (void)g_merged_pq_cs_no_reactive.Detach();
+    (void)g_merged_cs_flip.Detach();
+    (void)g_merged_cs_no_reactive_flip.Detach();
+    (void)g_merged_pq_cs_flip.Detach();
+    (void)g_merged_pq_cs_no_reactive_flip.Detach();
+    (void)g_pq_encode_cs_flip.Detach();
+    (void)g_downsample_cs_flip.Detach();
+    (void)g_downsample_pq_encode_cs_flip.Detach();
     (void)g_motion_cs_no_reactive.Detach();
     (void)g_pq_decode_cs.Detach();
     (void)g_pq_encode_cs.Detach();
@@ -557,26 +679,33 @@ void dispatch_motion_cs(ID3D11DeviceContext *ctx,
 }
 
 // 合并 CS（2026-11-27）：深度提取 + motion 默认解码一次派发（1 CS / 2 SRV / 1 CB / 3 UAV）。
-void dispatch_merged_cs(ID3D11DeviceContext *ctx,
+// 2026-12-21（P3）：可选 WITH_DLSSG_FLIP 变体：u4=out_depth_flip、u5=out_mv_flip。
+bool dispatch_merged_cs(ID3D11DeviceContext *ctx,
                         ID3D11ShaderResourceView *depth_src_srv,
                         ID3D11ShaderResourceView *motion_src_srv,
                         ID3D11Buffer *cb,
                         ID3D11UnorderedAccessView *depth_uav,
                         ID3D11UnorderedAccessView *motion_uav,
                         ID3D11UnorderedAccessView *reactive_uav,
-                        std::uint32_t rw, std::uint32_t rh)
+                        std::uint32_t rw, std::uint32_t rh,
+                        ID3D11UnorderedAccessView *out_depth_flip,
+                        ID3D11UnorderedAccessView *out_mv_flip)
 {
     if (ctx == nullptr)
-        return;
-    // 2026-12-06：可选变体选型 —— 关 reactive 时用无 reactive 写回的 CS（下面只绑 2 张 UAV）。
-    if (g_merged_2uav)
+        return false;
+    const bool with_flip = out_depth_flip != nullptr && out_mv_flip != nullptr;
+    ID3D11ComputeShader *cs = nullptr;
+    if (with_flip)
     {
-        ctx->CSSetShader(g_merged_cs_no_reactive.Get(), nullptr, 0);
+        cs = g_merged_2uav ? g_merged_cs_no_reactive_flip.Get() : g_merged_cs_flip.Get();
+        if (cs == nullptr)
+            return false;
     }
     else
     {
-        ctx->CSSetShader(g_merged_cs.Get(), nullptr, 0);
+        cs = g_merged_2uav ? g_merged_cs_no_reactive.Get() : g_merged_cs.Get();
     }
+    ctx->CSSetShader(cs, nullptr, 0);
     // ★ 槽序不可换：t0 = 游戏深度（格式三分支），t1 = 游戏 motion（固定 R10G10B10A2_UNORM）
     ID3D11ShaderResourceView *srvs[2] = { depth_src_srv, motion_src_srv };
     ctx->CSSetShaderResources(0, 2, srvs);
@@ -584,7 +713,15 @@ void dispatch_merged_cs(ID3D11DeviceContext *ctx,
     ID3D11Buffer *cbs[1] = { cb };
     ctx->CSSetConstantBuffers(0, 1, cbs);
     // ★ 槽序不可换：u0 = 提取深度（R32），u1 = 解码 motion（R16G16），u2 = reactive（R8）
-    if (g_merged_2uav)
+    if (with_flip)
+    {
+        ID3D11UnorderedAccessView *uavs6[6] = {
+            depth_uav, motion_uav, g_merged_2uav ? nullptr : reactive_uav,
+            nullptr, out_depth_flip, out_mv_flip
+        };
+        ctx->CSSetUnorderedAccessViews(0, 6, uavs6, nullptr);
+    }
+    else if (g_merged_2uav)
     {
         ID3D11UnorderedAccessView *uavs2[2] = { depth_uav, motion_uav };
         ctx->CSSetUnorderedAccessViews(0, 2, uavs2, nullptr);
@@ -598,7 +735,14 @@ void dispatch_merged_cs(ID3D11DeviceContext *ctx,
     ctx->Dispatch((rw + 7u) / 8u, (rh + 7u) / 8u, 1u);
 
     // ---- 解绑（成对；CB 与上面两条独立 CS 同口径，同样解绑 b0）----
-    if (g_merged_2uav)
+    if (with_flip)
+    {
+        ID3D11UnorderedAccessView *null_uavs6[6] = {
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr
+        };
+        ctx->CSSetUnorderedAccessViews(0, 6, null_uavs6, nullptr);
+    }
+    else if (g_merged_2uav)
     {
         ID3D11UnorderedAccessView *null_uavs2[2] = { nullptr, nullptr };
         ctx->CSSetUnorderedAccessViews(0, 2, null_uavs2, nullptr);
@@ -613,6 +757,7 @@ void dispatch_merged_cs(ID3D11DeviceContext *ctx,
     ID3D11Buffer *null_cbs[1] = { nullptr };
     ctx->CSSetConstantBuffers(0, 1, null_cbs);
     ctx->CSSetShader(nullptr, nullptr, 0);
+    return true;
 }
 
 // 2026-12-20（优化 B）：合并 PQ 解码 CS（depth + motion (+ reactive?) + PQ 解码一次派发）。
@@ -628,14 +773,28 @@ bool dispatch_merged_pq_cs(ID3D11DeviceContext *ctx,
                            ID3D11UnorderedAccessView *motion_uav,
                            ID3D11UnorderedAccessView *reactive_uav,
                            ID3D11UnorderedAccessView *color_uav,
-                           std::uint32_t rw, std::uint32_t rh)
+                           std::uint32_t rw, std::uint32_t rh,
+                           ID3D11UnorderedAccessView *out_depth_flip,
+                           ID3D11UnorderedAccessView *out_mv_flip)
 {
     if (ctx == nullptr || depth_src_srv == nullptr || motion_src_srv == nullptr ||
         color_src_srv == nullptr || cb == nullptr || depth_uav == nullptr ||
         motion_uav == nullptr || color_uav == nullptr || rw == 0 || rh == 0)
         return false;
-    ID3D11ComputeShader *cs = g_merged_pq_2uav ? g_merged_pq_cs_no_reactive.Get()
-                                                : g_merged_pq_cs.Get();
+    const bool with_flip = out_depth_flip != nullptr && out_mv_flip != nullptr;
+    ID3D11ComputeShader *cs = nullptr;
+    if (with_flip)
+    {
+        cs = g_merged_pq_2uav ? g_merged_pq_cs_no_reactive_flip.Get()
+                              : g_merged_pq_cs_flip.Get();
+        if (cs == nullptr)
+            return false;
+    }
+    else
+    {
+        cs = g_merged_pq_2uav ? g_merged_pq_cs_no_reactive.Get()
+                              : g_merged_pq_cs.Get();
+    }
     if (cs == nullptr)
         return false;
     // 3-UAV 变体的 u2 = out_reactive 必绑；缺 reactive UAV 时拒绝派发，由调用方回退。
@@ -647,15 +806,36 @@ bool dispatch_merged_pq_cs(ID3D11DeviceContext *ctx,
     ctx->CSSetShaderResources(0, 4, srvs);
     ID3D11Buffer *cbs[1] = { cb };
     ctx->CSSetConstantBuffers(0, 1, cbs);
-    ID3D11UnorderedAccessView *uavs[4] = { depth_uav, motion_uav,
-                                           g_merged_pq_2uav ? nullptr : reactive_uav, color_uav };
-    ctx->CSSetUnorderedAccessViews(0, 4, uavs, nullptr);
+    if (with_flip)
+    {
+        ID3D11UnorderedAccessView *uavs6[6] = {
+            depth_uav, motion_uav, g_merged_pq_2uav ? nullptr : reactive_uav,
+            color_uav, out_depth_flip, out_mv_flip
+        };
+        ctx->CSSetUnorderedAccessViews(0, 6, uavs6, nullptr);
+    }
+    else
+    {
+        ID3D11UnorderedAccessView *uavs[4] = { depth_uav, motion_uav,
+                                               g_merged_pq_2uav ? nullptr : reactive_uav, color_uav };
+        ctx->CSSetUnorderedAccessViews(0, 4, uavs, nullptr);
+    }
 
     ctx->Dispatch((rw + 7u) / 8u, (rh + 7u) / 8u, 1u);
 
     // 解绑顺序：UAV → SRV → CB → CS（与 NgxShaders.cpp 既有约定一致）。
-    ID3D11UnorderedAccessView *null_uavs[4] = { nullptr, nullptr, nullptr, nullptr };
-    ctx->CSSetUnorderedAccessViews(0, 4, null_uavs, nullptr);
+    if (with_flip)
+    {
+        ID3D11UnorderedAccessView *null_uavs6[6] = {
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr
+        };
+        ctx->CSSetUnorderedAccessViews(0, 6, null_uavs6, nullptr);
+    }
+    else
+    {
+        ID3D11UnorderedAccessView *null_uavs[4] = { nullptr, nullptr, nullptr, nullptr };
+        ctx->CSSetUnorderedAccessViews(0, 4, null_uavs, nullptr);
+    }
     ID3D11ShaderResourceView *null_srvs[4] = { nullptr, nullptr, nullptr, nullptr };
     ctx->CSSetShaderResources(0, 4, null_srvs);
     ID3D11Buffer *null_cbs[1] = { nullptr };
@@ -673,31 +853,44 @@ bool dispatch_pq_decode_cs(ID3D11DeviceContext *ctx,
     return dispatch_1srv_1uav_cs(ctx, g_pq_decode_cs.Get(), color_src_srv, color_uav, rw, rh);
 }
 
-// 2026-12-19：ST.2084 PQ 编码 CS（1 SRV / 1 UAV）。
+// 2026-12-19：ST.2084 PQ 编码 CS（1 SRV / 1 UAV）；2026-12-21（P2-2B）可选双 UAV 融合变体。
 bool dispatch_pq_encode_cs(ID3D11DeviceContext *ctx,
                            ID3D11ShaderResourceView *output_srv,
                            ID3D11UnorderedAccessView *output_pq_uav,
-                           std::uint32_t dw, std::uint32_t dh)
+                           std::uint32_t dw, std::uint32_t dh,
+                           ID3D11UnorderedAccessView *hudless_flip_uav)
 {
-    return dispatch_1srv_1uav_cs(ctx, g_pq_encode_cs.Get(), output_srv, output_pq_uav, dw, dh);
+    if (hudless_flip_uav == nullptr)
+        return dispatch_1srv_1uav_cs(ctx, g_pq_encode_cs.Get(), output_srv, output_pq_uav, dw, dh);
+    return dispatch_1srv_2uav_cs(ctx, g_pq_encode_cs_flip.Get(), output_srv, output_pq_uav,
+                                 hudless_flip_uav, dw, dh);
 }
 
 // 2026-12-19：SDR Lanczos2 超采样下采样 CS（1 SRV / 1 UAV；按目标 display 尺寸 dw×dh 派发）。
 bool dispatch_downsample_cs(ID3D11DeviceContext *ctx,
                             ID3D11ShaderResourceView *output_srv,
                             ID3D11UnorderedAccessView *output_dst_uav,
-                            std::uint32_t dw, std::uint32_t dh)
+                            std::uint32_t dw, std::uint32_t dh,
+                            ID3D11UnorderedAccessView *hudless_flip_uav)
 {
-    return dispatch_1srv_1uav_cs(ctx, g_downsample_cs.Get(), output_srv, output_dst_uav, dw, dh);
+    if (hudless_flip_uav == nullptr)
+        return dispatch_1srv_1uav_cs(ctx, g_downsample_cs.Get(), output_srv, output_dst_uav, dw, dh);
+    return dispatch_1srv_2uav_cs(ctx, g_downsample_cs_flip.Get(), output_srv, output_dst_uav,
+                                 hudless_flip_uav, dw, dh);
 }
 
 // 2026-12-19：HDR 线性 FP16 Lanczos2 下采样 + ST.2084 PQ 编码 CS（1 SRV / 1 UAV）。
 bool dispatch_downsample_pq_encode_cs(ID3D11DeviceContext *ctx,
                                       ID3D11ShaderResourceView *output_srv,
                                       ID3D11UnorderedAccessView *output_pq_uav,
-                                      std::uint32_t dw, std::uint32_t dh)
+                                      std::uint32_t dw, std::uint32_t dh,
+                                      ID3D11UnorderedAccessView *hudless_flip_uav)
 {
-    return dispatch_1srv_1uav_cs(ctx, g_downsample_pq_encode_cs.Get(), output_srv, output_pq_uav, dw, dh);
+    if (hudless_flip_uav == nullptr)
+        return dispatch_1srv_1uav_cs(ctx, g_downsample_pq_encode_cs.Get(), output_srv,
+                                     output_pq_uav, dw, dh);
+    return dispatch_1srv_2uav_cs(ctx, g_downsample_pq_encode_cs_flip.Get(), output_srv,
+                                 output_pq_uav, hudless_flip_uav, dw, dh);
 }
 
 } // namespace ngxshaders

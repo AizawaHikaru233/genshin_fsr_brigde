@@ -2,6 +2,9 @@
 #include "Ffx12ShaderSource.h"   // 两份 HLSL 正文（T-1 迁出；native 与 ngx 共用）
 #include "NgxBackend.h"          // ngx::dispatch / ngx::should_release_all（T-6 分流点）
 #include "Ngx12Backend.h"         // ngx12::dispatch（D3D12 NGX 共享 ID3D12Device）
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+#include "NgxDlssG.h"
+#endif
 #include "OptiScalerTimeBridge.h"
 #include "PerfProbe.h"
 
@@ -3880,9 +3883,31 @@ bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::u
         // 后端 ngx12::dispatch；即使 ngx12 已全局放手，is_routed() 仍为 true，由
         // ngx12::dispatch 返回 false 让上层 fail-open 到原生 FSR2，绝不回落 D3D11
         // ngx::dispatch（避免重新进入跨 API 崩溃路径）。未注入时回落既有 D3D11 NGX 后端。
-        const bool ok = ngx12::is_routed()
-                            ? ngx12::dispatch(input, game_context, instance_key)
-                            : ngx::dispatch(input, game_context, instance_key);
+        bool ok = false;
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+        // 2026-12-21（P3/P2）：在 Ngx12Backend::g_mutex 之前预取翻转融合目标，
+        // dispatch 返回的 did_flip / hudless_written 写回 NgxDlssG 供同帧后续回调消费。
+        if (ngx12::is_routed())
+        {
+            ngx_dlssg::DlssgFlipTargets flip_targets;
+            ngx_dlssg::DlssgHudlessTarget hudless_target;
+            ngx_dlssg::prepare_flip_depth_mv_uavs(flip_targets);
+            ngx_dlssg::prepare_hudless_uav(hudless_target);
+            bool did_flip = false;
+            bool hudless_written = false;
+            ok = ngx12::dispatch(input, game_context, instance_key, &flip_targets, &did_flip,
+                                 &hudless_target, &hudless_written);
+            ngx_dlssg::note_dispatch_fusion(ok && did_flip, ok && hudless_written);
+        }
+        else
+        {
+            ok = ngx::dispatch(input, game_context, instance_key);
+            ngx_dlssg::note_dispatch_fusion(false, false);
+        }
+#else
+        ok = ngx12::is_routed() ? ngx12::dispatch(input, game_context, instance_key)
+                                : ngx::dispatch(input, game_context, instance_key);
+#endif
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
         // 2026-12-20（Stage B，NGX DLSS-G Phase 1）：NGX 写完 output_target 后、overlay 合成前
         // 通知 DLSS-G 拷贝 HUDLess 共享纹理（未开启时仅一次原子读早退，锁外调用）。

@@ -152,6 +152,22 @@ namespace d3d12_proxy
 #endif
         };
 
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+        // 2026-12-21（P0）：present_streamline 1/256 采样快照（m_mutex 内只填标量，锁外再格式化）。
+        struct PresentStreamlineProf
+        {
+            UINT64 n = 0;
+            long long sig11_us = -1;
+            long long exec12_us = -1;
+            long long present_us = -1;
+            long long avg_dt_us = -1;
+            std::uint32_t wait_v2_hits = 0;
+            std::uint32_t wait_slot_hits = 0;
+            std::uint32_t entry_fb_hits = 0;
+            std::uint32_t wait_fail_hits = 0;
+        };
+#endif
+
         class SwapChainProxy;
         std::atomic<SwapChainProxy *> g_active_proxy { nullptr };
         // 2026-12-21（退出期生命周期互斥）：仅在冷路径（init / 正常 destroy / ExitProcess 前置清理）
@@ -172,18 +188,22 @@ namespace d3d12_proxy
             // 若上一帧 D3D12 拷贝尚未完成则在此插入 D3D11 Wait(v2)（通常早已完成，零停顿）。
             void on_midframe_before_backbuffer_write()
             {
-                m_midframe_seen_this_frame = true;
-                const UINT64 need_v2 = m_pending_bb_wait_v2;
+                m_midframe_seen_this_frame.store(true, std::memory_order_release);
+                const UINT64 need_v2 = m_pending_bb_wait_v2.exchange(0, std::memory_order_acq_rel);
                 if (need_v2 == 0)
                     return;
-                m_pending_bb_wait_v2 = 0;
                 if (m_fence12_d12 && m_fence11_d12 && m_d11_ctx4 &&
                     m_fence12_d12->GetCompletedValue() < need_v2)
                 {
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                     ++m_prof_wait_v2_hits;
 #endif
-                    (void)m_d11_ctx4->Wait(m_fence11_d12.Get(), need_v2);
+                    if (FAILED(m_d11_ctx4->Wait(m_fence11_d12.Get(), need_v2)))
+                    {
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                        ++m_prof_wait_fail_hits;
+#endif
+                    }
                 }
             }
 
@@ -1804,8 +1824,8 @@ namespace d3d12_proxy
                     g_active_bb_d11.load(std::memory_order_relaxed) == bb_raw)
                     g_active_bb_d11.store(nullptr, std::memory_order_release);
                 m_bb_d11.Reset();
-                m_pending_bb_wait_v2 = 0;
-                m_midframe_seen_this_frame = false;
+                m_pending_bb_wait_v2.store(0, std::memory_order_release);
+                m_midframe_seen_this_frame.store(false, std::memory_order_release);
             }
 
             bool create_shared_backbuffer_locked(DXGI_FORMAT game_fmt, UINT width, UINT height)
@@ -1873,6 +1893,22 @@ namespace d3d12_proxy
                 return true;
             }
 
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+            // 2026-12-21（P0）：1copy 与 streamline 是两条独立 Present 路径，切换时窗口计数与
+            // prev_qpc 都属于旧路径，必须清零避免把两条路径的增量混在同一个 256 帧窗口里。
+            void note_present_prof_mode(std::uint32_t mode) noexcept
+            {
+                if (m_prof_mode == mode)
+                    return;
+                m_prof_mode = mode;
+                m_prof_prev_qpc = 0;
+                m_prof_wait_v2_hits = 0;
+                m_prof_wait_slot_hits.store(0, std::memory_order_relaxed);
+                m_prof_entry_fallback_wait_hits = 0;
+                m_prof_wait_fail_hits = 0;
+            }
+#endif
+
             // 2026-12-20（Stage B，SDS §3.2）：Streamline 同步 Present 路径。
             // 必须同步（pre → D3D11→D3D12 拷贝 → Present → post），且 on_present_pre/post 均在
             // m_mutex 外调用；DXGI_PRESENT_TEST 前置绕过全部 Streamline 回调。
@@ -1895,6 +1931,36 @@ namespace d3d12_proxy
                         : m_real_sc->Present(0, DXGI_PRESENT_TEST);
                 }
 
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                // 2026-12-21（P0）：present_streamline 1/256 采样剖析；非采样帧零 QPC 调用。
+                note_present_prof_mode(2);
+                const UINT64 prof_n = ++m_prof_present_count;
+                const bool prof_sample = ((prof_n & 255u) == 0u);
+                auto prof_qpc = []() -> UINT64
+                {
+                    LARGE_INTEGER c {};
+                    QueryPerformanceCounter(&c);
+                    return static_cast<UINT64>(c.QuadPart);
+                };
+                auto prof_us = [this](UINT64 a, UINT64 b) -> long long
+                {
+                    if (m_prof_qpc_freq == 0 || a == 0 || b < a)
+                        return -1;
+                    return static_cast<long long>(((b - a) * 1000000ULL) / m_prof_qpc_freq);
+                };
+                UINT64 prof_t_sig11_start = 0;
+                UINT64 prof_t_sig11_end = 0;
+                UINT64 prof_t_exec12_end = 0;
+                UINT64 prof_t_present_start = 0;
+                UINT64 prof_t_present_end = 0;
+                UINT64 prof_t_sample_end = 0;
+                bool prof_has_sig11 = false;
+                bool prof_has_exec12 = false;
+                bool prof_has_present = false;
+                PresentStreamlineProf prof_snap {};
+                LogFn prof_log_fn = nullptr;
+#endif
+
                 if (m_cb.streamline.on_present_pre != nullptr)
                     m_cb.streamline.on_present_pre(m_cb.streamline.user, this);
 
@@ -1910,8 +1976,32 @@ namespace d3d12_proxy
                     }
                     else
                     {
+                        // 2026-12-21（P1 入口兜底）：上一帧若把 D3D11 Wait(next_v_post) 推迟到
+                        // midframe 回调而本帧没走到（如切场），必须在 Signal(v1) 前补等，
+                        // 否则 D3D11 可能覆写仍在被 D3D12 CopyResource 读取的共享 m_bb_d11。
+                        const UINT64 stale_v2 =
+                            m_pending_bb_wait_v2.exchange(0, std::memory_order_acq_rel);
+                        if (stale_v2 != 0 && m_fence12_d12->GetCompletedValue() < stale_v2)
+                        {
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                            ++m_prof_entry_fallback_wait_hits;
+#endif
+                            if (FAILED(m_d11_ctx4->Wait(m_fence11_d12.Get(), stale_v2)))
+                            {
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                                ++m_prof_wait_fail_hits;
+#endif
+                            }
+                        }
                         // 2026-12-20（复审 MAJOR-1）：同步 Streamline Present 直接返回真实 hr，
                         // 不读写异步 1copy 专用暂存 m_last_present_hr，避免失败跨帧重复上报。
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                        if (prof_sample)
+                        {
+                            prof_t_sig11_start = prof_qpc();
+                            prof_has_sig11 = true;
+                        }
+#endif
                         const UINT64 v1 = ++m_d11_fence_val;
                         if (FAILED(m_d11_ctx4->Signal(m_fence11_d11.Get(), v1)))
                         {
@@ -1920,6 +2010,10 @@ namespace d3d12_proxy
                         else
                         {
                             m_d11_ctx->Flush();
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                            if (prof_sample)
+                                prof_t_sig11_end = prof_qpc();
+#endif
                             if (FAILED(m_present_queue->Wait(m_fence12_d11.Get(), v1)))
                             {
                                 hr = E_FAIL;
@@ -2011,6 +2105,14 @@ namespace d3d12_proxy
                                 if (!copy_ok)
                                     (void)m_fence12_d12->Signal(v2);
 
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                                if (prof_sample)
+                                {
+                                    prof_t_exec12_end = prof_qpc();
+                                    prof_has_exec12 = true;
+                                }
+#endif
+
                                 // 沿用现行 tearing 标志与重试逻辑（:936-995）。
                                 UINT eff_flags = flags;
                                 bool auto_added_tearing = false;
@@ -2030,6 +2132,10 @@ namespace d3d12_proxy
                                     eff_flags &= ~DXGI_PRESENT_ALLOW_TEARING;
                                 }
 
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                                if (prof_sample)
+                                    prof_t_present_start = prof_qpc();
+#endif
                                 hr = use_present1
                                     ? m_real_sc->Present1(sync_interval, eff_flags, params)
                                     : m_real_sc->Present(sync_interval, eff_flags);
@@ -2046,25 +2152,48 @@ namespace d3d12_proxy
                                         ? m_real_sc->Present1(sync_interval, eff_flags, params)
                                         : m_real_sc->Present(sync_interval, eff_flags);
                                 }
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                                if (prof_sample)
+                                {
+                                    prof_t_present_end = prof_qpc();
+                                    prof_has_present = true;
+                                }
+#endif
 
-                                // Present 返回后（仍持锁，均为非阻塞提交）：v_post 信号并让 D3D11 Wait，
-                                // 保证 CopyResource 完成前 D3D11 不会覆写共享 m_bb_d11；不设 m_pending_bb_wait_v2。
+                                // 2026-12-21（P1）：3D 帧把 D3D11 Wait(next_v_post) 推迟到下一帧
+                                // on_midframe_before_backbuffer_write；非 3D 帧（无 midframe 回调）
+                                // 仍在 Present 末尾立即等待，保证 D3D11 不覆写仍在读的共享 m_bb_d11。
                                 const UINT64 next_v_post = ++m_d12_fence_val;
                                 if (SUCCEEDED(m_present_queue->Signal(m_fence12_d12.Get(), next_v_post)))
                                 {
                                     slot.fence_value = next_v_post;
-                                    if (SUCCEEDED(m_d11_ctx4->Wait(m_fence11_d12.Get(), next_v_post)))
+                                    v_post = next_v_post;
+                                    if (m_midframe_seen_this_frame.exchange(
+                                            false, std::memory_order_acq_rel))
                                     {
-                                        v_post = next_v_post;
+                                        m_pending_bb_wait_v2.store(next_v_post,
+                                                                   std::memory_order_release);
                                     }
                                     else
                                     {
-                                        static std::atomic<std::uint32_t> s_wait_vpost_fail { 0 };
-                                        const std::uint32_t n =
-                                            s_wait_vpost_fail.fetch_add(1, std::memory_order_relaxed) + 1;
-                                        if (m_cb.log && (n <= 4u || (n % 256u) == 0u))
-                                            m_cb.log("d3d12_proxy wait_vpost_failed n=" +
-                                                     std::to_string(n));
+                                        m_pending_bb_wait_v2.store(0, std::memory_order_release);
+                                        if (m_fence12_d12->GetCompletedValue() < next_v_post)
+                                        {
+                                            if (FAILED(m_d11_ctx4->Wait(m_fence11_d12.Get(),
+                                                                        next_v_post)))
+                                            {
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                                                ++m_prof_wait_fail_hits;
+#endif
+                                                static std::atomic<std::uint32_t>
+                                                    s_wait_vpost_fail { 0 };
+                                                const std::uint32_t n =
+                                                    s_wait_vpost_fail.fetch_add(1, std::memory_order_relaxed) + 1;
+                                                if (m_cb.log && (n <= 4u || (n % 256u) == 0u))
+                                                    m_cb.log("d3d12_proxy wait_vpost_failed n=" +
+                                                             std::to_string(n));
+                                            }
+                                        }
                                     }
                                 }
                                 else
@@ -2093,7 +2222,54 @@ namespace d3d12_proxy
                             }
                         }
                     }
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                    if (prof_sample)
+                    {
+                        prof_t_sample_end = prof_qpc();
+                        prof_snap.n = prof_n;
+                        prof_snap.sig11_us =
+                            prof_has_sig11 ? prof_us(prof_t_sig11_start, prof_t_sig11_end) : -1;
+                        prof_snap.exec12_us =
+                            prof_has_exec12 ? prof_us(prof_t_sig11_end, prof_t_exec12_end) : -1;
+                        prof_snap.present_us =
+                            prof_has_present ? prof_us(prof_t_present_start, prof_t_present_end) : -1;
+                        if (m_prof_prev_qpc != 0 && m_prof_qpc_freq != 0 &&
+                            prof_t_sample_end >= m_prof_prev_qpc)
+                        {
+                            prof_snap.avg_dt_us = static_cast<long long>(
+                                (((prof_t_sample_end - m_prof_prev_qpc) * 1000000ULL) /
+                                 m_prof_qpc_freq) / 256ULL);
+                        }
+                        m_prof_prev_qpc = prof_t_sample_end;
+                        prof_snap.wait_v2_hits = m_prof_wait_v2_hits;
+                        prof_snap.wait_slot_hits =
+                            m_prof_wait_slot_hits.load(std::memory_order_relaxed);
+                        prof_snap.entry_fb_hits = m_prof_entry_fallback_wait_hits;
+                        prof_snap.wait_fail_hits = m_prof_wait_fail_hits;
+                        m_prof_wait_v2_hits = 0;
+                        m_prof_wait_slot_hits.store(0, std::memory_order_relaxed);
+                        m_prof_entry_fallback_wait_hits = 0;
+                        m_prof_wait_fail_hits = 0;
+                        prof_log_fn = m_cb.log;
+                    }
+#endif
                 }
+
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                if (prof_sample && prof_log_fn != nullptr)
+                {
+                    prof_log_fn("d3d12_proxy_prof mode=streamline sig11_us=" +
+                                std::to_string(prof_snap.sig11_us) +
+                                " exec12_us=" + std::to_string(prof_snap.exec12_us) +
+                                " present_us=" + std::to_string(prof_snap.present_us) +
+                                " wait_v2_hits=" + std::to_string(prof_snap.wait_v2_hits) +
+                                " wait_slot_hits=" + std::to_string(prof_snap.wait_slot_hits) +
+                                " entry_fb_hits=" + std::to_string(prof_snap.entry_fb_hits) +
+                                " wait_fail_hits=" + std::to_string(prof_snap.wait_fail_hits) +
+                                " n=" + std::to_string(prof_snap.n) +
+                                " avg_dt_us=" + std::to_string(prof_snap.avg_dt_us));
+                }
+#endif
 
                 // 锁外调用 on_present_post（即使提前失败也闭合帧，避免 NgxDlssG present_pre_done 卡死）。
                 if (m_cb.streamline.on_present_post != nullptr)
@@ -2108,6 +2284,9 @@ namespace d3d12_proxy
             {
                 if (m_streamline_mode)
                     return present_streamline(sync_interval, flags, params, use_present1);
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                note_present_prof_mode(1);
+#endif
                 std::lock_guard<std::mutex> lock(m_mutex);
                 if (flags & DXGI_PRESENT_TEST)
                 {
@@ -2143,10 +2322,9 @@ namespace d3d12_proxy
 
                 // 2026-12-20（1-Copy）：若上一帧的延迟等待未在帧中被消费（非 3D 帧），
                 // 先将其清空并确保上一帧已由后续 D3D11 帧对齐（此处保守同步避免悬空）。
-                if (m_pending_bb_wait_v2 != 0)
+                const UINT64 stale_v2 = m_pending_bb_wait_v2.exchange(0, std::memory_order_acq_rel);
+                if (stale_v2 != 0)
                 {
-                    const UINT64 stale_v2 = m_pending_bb_wait_v2;
-                    m_pending_bb_wait_v2 = 0;
                     if (m_fence12_d12 && m_d11_ctx4 && m_fence12_d12->GetCompletedValue() < stale_v2)
                     {
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
@@ -2256,14 +2434,13 @@ namespace d3d12_proxy
                     // 2026-12-20（1-Copy 延迟等待）：若本帧走过 3D 超分路径，将 Wait(v2) 推迟到
                     // 下一帧 Ffx12Backend::dispatch 后（此时 40 us 拷贝早已完成，零 GPU 停顿）；
                     // 菜单/加载等非 3D 帧无帧中回调，保守在 Present 末尾等待 v2。
-                    if (m_midframe_seen_this_frame)
+                    if (m_midframe_seen_this_frame.exchange(false, std::memory_order_acq_rel))
                     {
-                        m_midframe_seen_this_frame = false;
-                        m_pending_bb_wait_v2 = v2;
+                        m_pending_bb_wait_v2.store(v2, std::memory_order_release);
                     }
                     else
                     {
-                        m_pending_bb_wait_v2 = 0;
+                        m_pending_bb_wait_v2.store(0, std::memory_order_release);
                         if (m_fence12_d12->GetCompletedValue() < v2)
                         {
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
@@ -2498,8 +2675,9 @@ namespace d3d12_proxy
             std::vector<ComPtr<ID3D12Resource>> m_real_bbs;
             ComPtr<ID3D11Texture2D> m_bb_d11;
             ComPtr<ID3D12Resource> m_bb_d12;
-            UINT64 m_pending_bb_wait_v2 = 0;
-            bool m_midframe_seen_this_frame = false;
+            // 2026-12-21（P1）：帧中回调与 Present 可能分属不同线程，两个跨帧状态必须原子。
+            std::atomic<UINT64> m_pending_bb_wait_v2 { 0 };
+            std::atomic<bool> m_midframe_seen_this_frame { false };
             bool m_streamline_mode = false;
             bool m_streamline_ready = false;
             bool m_init_ok = false;
@@ -2562,6 +2740,10 @@ namespace d3d12_proxy
             UINT64 m_prof_prev_qpc = 0;
             std::uint32_t m_prof_wait_v2_hits = 0;
             std::atomic<std::uint32_t> m_prof_wait_slot_hits { 0 };
+            // 2026-12-21（P0/P1）：1/256 窗口增量计数（采样帧在 m_mutex 内快照并清零）。
+            std::uint32_t m_prof_entry_fallback_wait_hits = 0;
+            std::uint32_t m_prof_wait_fail_hits = 0;
+            std::uint32_t m_prof_mode = 0; // 0=未采样 1=1copy 2=streamline
             UINT64 m_prof_last_d12_ts_v2 = 0;
             std::atomic<long long> m_prof_last_exec12_us { -1 };
             std::atomic<long long> m_prof_last_present_us { -1 };
