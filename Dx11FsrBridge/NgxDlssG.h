@@ -320,13 +320,7 @@ struct ConstantsInput
 
 struct ConstantsData
 {
-    float m[16] {}; // 行主序单位阵（clipToLensClip / clipToPrevClip / prevClipToClip）
-    // 2026-12-21：真实相机透视投影与逆投影（reverse-Z 左手系、行向量约定）。
-    // 为什么不再给 cameraViewToClip 传单位阵：Nukem（dlssg_to_fsr3_amd_is_better）
-    // 读取 DLSSG.CameraViewToClip 重建线性深度后的遮挡判断；单位阵与 near/far/fov
-    // 矛盾会导致 FSR3 FG 在移动前景与背景交界处留下完整旧帧拖影。
-    float proj[16] {};
-    float inv_proj[16] {};
+    float m[16] {}; // 行主序单位阵
     float jitter[2] {};
     float mvec_scale[2] {};
     float aspect = 1.0f;
@@ -337,7 +331,6 @@ struct ConstantsData
     bool motion_vectors_jittered = false;
     bool camera_motion_included = true;
     bool depth_inverted = true; // 原神 reverse-z
-    bool proj_valid = false;
     bool valid = false;
 };
 
@@ -395,41 +388,6 @@ inline ConstantsData build_constants(const ConstantsInput &in) noexcept
     out.near_z = (std::isfinite(in.near_z) && in.near_z > 0.0f) ? in.near_z : kDefaultNearZ;
     out.far_z = (std::isfinite(in.far_z) && in.far_z > 0.0f) ? in.far_z : kDefaultFarZ;
     out.fov_v = (std::isfinite(in.fov_v) && in.fov_v > 0.0f) ? in.fov_v : kDefaultFovV;
-
-    // 2026-12-21：构造 reverse-Z 左手系透视投影（行向量：clip = view × proj）与逆投影。
-    // 与原神实际投影矩阵一致：邻面深度=1、远面深度=0，clip.w = view.z。
-    // 参数非法（far<=near、fov 过大、非有限或 B==0）时 proj/inv_proj 退回单位阵（fail-safe）。
-    for (int i = 0; i < 16; ++i)
-    {
-        out.proj[i] = (i == 0 || i == 5 || i == 10 || i == 15) ? 1.0f : 0.0f;
-        out.inv_proj[i] = out.proj[i];
-    }
-    out.proj_valid = false;
-    if (out.far_z > out.near_z && out.fov_v > 0.0f && out.fov_v < 3.14159265f)
-    {
-        const float tan_half = std::tan(out.fov_v * 0.5f);
-        const float f = (std::isfinite(tan_half) && tan_half > 0.0f) ? (1.0f / tan_half) : 0.0f;
-        const float n = out.near_z;
-        const float fz = out.far_z;
-        const float a = n / (n - fz);
-        const float b = (n * fz) / (fz - n);
-        if (f > 0.0f && std::isfinite(a) && std::isfinite(b) && b != 0.0f)
-        {
-            out.proj[0] = f / out.aspect;
-            out.proj[5] = f;
-            out.proj[10] = a;
-            out.proj[11] = 1.0f;
-            out.proj[14] = b;
-            out.proj[15] = 0.0f;
-            out.inv_proj[0] = out.aspect / f;
-            out.inv_proj[5] = 1.0f / f;
-            out.inv_proj[10] = 0.0f;
-            out.inv_proj[11] = 1.0f / b;
-            out.inv_proj[14] = 1.0f;
-            out.inv_proj[15] = -a / b;
-            out.proj_valid = true;
-        }
-    }
 
     out.reset = in.reset;
     out.motion_vectors_jittered = in.motion_vectors_jittered;

@@ -2507,8 +2507,8 @@ void fill_sl_constants(const ConstantsData &cd, sl::Constants &sc) noexcept
         mat.row[3].z = m[14];
         mat.row[3].w = m[15];
     };
-    set_matrix(sc.cameraViewToClip, cd.proj);
-    set_matrix(sc.clipToCameraView, cd.inv_proj);
+    set_matrix(sc.cameraViewToClip, cd.m);
+    set_matrix(sc.clipToCameraView, cd.m);
     set_matrix(sc.clipToLensClip, cd.m);
     set_matrix(sc.clipToPrevClip, cd.m);
     set_matrix(sc.prevClipToClip, cd.m);
@@ -3280,12 +3280,6 @@ void on_upscale_submit(const void *input, void *context) noexcept
     const ConstantsData cd = build_constants(ci);
     sl::Constants sc {};
     fill_sl_constants(cd, sc);
-    NGX_DLSSG_LOG_ONCE(3, dlssg_camera_constants,
-                       "ngx_dlssg camera near=" + std::to_string(cd.near_z) +
-                           " far=" + std::to_string(cd.far_z) +
-                           " fov=" + std::to_string(cd.fov_v) +
-                           " aspect=" + std::to_string(cd.aspect) +
-                           " proj_ok=" + std::to_string(cd.proj_valid ? 1 : 0));
     if (!cd.valid)
     {
         pool_valid = false;
