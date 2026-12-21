@@ -109,6 +109,9 @@ namespace d3d12_proxy
         ProxyDestroyFn on_destroy = nullptr;
         bool enable_frame_gen = false;
         bool enable_hudless = false;
+        // 2026-12-21：OptiScaler FGInput=FSRFG 接管 FFX FG 时不消费 RegisterUiResourceDX12，
+        // 需关闭 Phase 2C 独立 UI 通道并回退 Phase 2B（完整后缓冲 + 纯 3D HUDLessColor）。
+        bool enable_separate_ui = true;
         std::wstring fg_dll_dir;
         StreamlineHooks streamline {};
         ReflexHooks reflex {};

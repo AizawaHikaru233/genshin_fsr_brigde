@@ -11240,6 +11240,36 @@ std::vector<std::filesystem::path> optiscaler_ini_candidates()
     return paths;
 }
 
+// 2026-12-21（OptiScaler FSRFG 输入兼容）：OptiScaler 启用 FGInput=FSRFG 接管 FFX FG 时
+// 不消费 RegisterUiResourceDX12；若仍走 Phase 2C（向交换链写纯 3D），会导致画面丢失全部 2D UI。
+// 仅在进程已加载 OptiScaler.dll 且任一候选 OptiScaler.ini 配置 FGInput=FSRFG/fsr 时返回 true。
+bool optiscaler_fg_input_is_fsrfg()
+{
+    if (GetModuleHandleW(L"OptiScaler.dll") == nullptr)
+        return false;
+    wchar_t buf[64] {};
+    for (const std::filesystem::path &ini_path : optiscaler_ini_candidates())
+    {
+        std::error_code error;
+        if (!std::filesystem::exists(ini_path, error))
+            continue;
+        const DWORD len = GetPrivateProfileStringW(
+            L"FrameGen", L"FGInput", L"", buf,
+            static_cast<DWORD>(std::size(buf)), ini_path.c_str());
+        if (len == 0 || len >= std::size(buf))
+            continue;
+        std::wstring val(buf, buf + len);
+        const std::size_t first = val.find_first_not_of(L" \t\r\n");
+        if (first == std::wstring::npos)
+            continue;
+        const std::size_t last = val.find_last_not_of(L" \t\r\n");
+        val = lower_wstring(val.substr(first, last - first + 1));
+        if (val == L"fsrfg" || val == L"fsr")
+            return true;
+    }
+    return false;
+}
+
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
 // 2026-12-20（NGX Reflex Phase 1）：仅首次激活时由 NgxReflex 运行时调用一次，不在每帧热路径
 // 做文件 I/O。任一候选 OptiScaler.ini 命中 FG 启用 / 非安全 FGOutput / 正值限帧即退让。
@@ -19171,8 +19201,12 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                 g_config.ffx12_frame_gen && backend_is_native && !dlssg_streamline_allowed;
             if (g_config.ffx12_frame_gen && !backend_is_native && !dlssg_streamline_allowed)
                 LOG_INFO(blog::cat::core, "ffx12_frame_gen skipped reason=ngx_backend");
+            const bool opti_fsrfg_input = want_fg && optiscaler_fg_input_is_fsrfg();
             cb.enable_frame_gen = want_fg;
             cb.enable_hudless = want_fg && g_config.ffx12_frame_gen_hudless;
+            cb.enable_separate_ui = !opti_fsrfg_input;
+            if (opti_fsrfg_input)
+                LOG_INFO(blog::cat::core, "d3d12_proxy_fg optiscaler_fsrfg_input=1 ui_sep=0 mode=hudless_color");
             cb.fg_dll_dir = g_module_dir.wstring();
             bool handled_proxy = false;
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)

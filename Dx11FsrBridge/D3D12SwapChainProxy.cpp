@@ -1980,7 +1980,7 @@ void main(uint3 tid : SV_DispatchThreadID)
                                      job.fg.render_width <= m_display_w && job.fg.render_height <= m_display_h);
                 // 2026-12-20（Phase 2C）：纯 3D（job.fg.hudless）与纯 UI（job.fg.ui）同时就绪时，
                 // 直接将纯 3D 送入交换链并注册独立 UI 资源，跳过 AMD 启发式 HUDLessColor 差分。
-                const bool use_separate_ui = (run_fg && job.fg.hudless && job.fg.ui &&
+                const bool use_separate_ui = (m_cb.enable_separate_ui && run_fg && job.fg.hudless && job.fg.ui &&
                                               m_fg_sc_ctx != nullptr && m_fg_api.configure != nullptr);
                 UINT64 fg_frame_id = 0;
                 if (m_fg_ctx != nullptr && m_fg_api.configure != nullptr &&
@@ -2683,8 +2683,9 @@ void main(uint3 tid : SV_DispatchThreadID)
                         m_hudless_enabled.store(true, std::memory_order_release);
 
                         // 2026-12-20（Phase 2C）：创建 4 槽共享独立 UI 环（R8G8B8A8_UNORM），任一失败仅 fail-open 退回 Phase 2B。
-                        bool ui_ok = true;
-                        for (std::size_t i = 0; i < k_hudless_ring; ++i)
+                        // 2026-12-21：OptiScaler FGInput=FSRFG 时不分配独立 UI 环（省 132 MB），直接走 Phase 2B。
+                        bool ui_ok = m_cb.enable_separate_ui;
+                        for (std::size_t i = 0; ui_ok && i < k_hudless_ring; ++i)
                         {
                             D3D11_TEXTURE2D_DESC ud {};
                             ud.Width = width;
