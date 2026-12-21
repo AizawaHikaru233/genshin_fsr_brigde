@@ -182,6 +182,11 @@ struct Config
     bool render_scale_cap_unlock = true;
     // 2026-12-19（方案 B）：RenderScaleMenu=1 时的 9 槽自定义渲染精度档位；默认 k_default_render_scales。
     std::array<float, 9> render_scale_scales = k_default_render_scales;
+    // 2026-12-21（派蒙图像菜单扩展门控）：全部默认 0（关）；与现有 RenderScaleMenu 独立。
+    bool paimon_image_menu = false;
+    bool paimon_fps_menu = false;
+    bool paimon_aa_menu = false;
+    bool paimon_reshade_menu = false;
     // 日志等级（LogLevel）：0=仅错误 1=核心状态（默认） 2=节流细节 3=全量（trace）
     // 已废弃（保留仅为兼容旧 ini / 旧代码读取）；实际过滤由 logging 决定。
     int log_level = 1;
@@ -4601,6 +4606,15 @@ void load_config()
 {
     const std::filesystem::path config_path = g_module_dir / L"Dx11FsrBridge.ini";
     g_config.enabled = GetPrivateProfileIntW(L"Dx11FsrBridge", L"Enabled", 1, config_path.c_str()) != 0;
+    // 2026-12-21（派蒙图像菜单扩展门控）：公共读取区，确保 RELEASE 与非 RELEASE 构型均一致读取，全部默认 0。
+    g_config.paimon_image_menu =
+        GetPrivateProfileIntW(L"Dx11FsrBridge", L"PaimonImageMenu", 0, config_path.c_str()) != 0;
+    g_config.paimon_fps_menu =
+        GetPrivateProfileIntW(L"Dx11FsrBridge", L"PaimonFpsMenu", 0, config_path.c_str()) != 0;
+    g_config.paimon_aa_menu =
+        GetPrivateProfileIntW(L"Dx11FsrBridge", L"PaimonAaMenu", 0, config_path.c_str()) != 0;
+    g_config.paimon_reshade_menu =
+        GetPrivateProfileIntW(L"Dx11FsrBridge", L"PaimonReshadeMenu", 0, config_path.c_str()) != 0;
     // ⚠️ 2026-09-23（用户要求）：**不再读旧键 `EnableLogging`**。
     // 日志开关改由 `[Log] level` 派生（`level=off` 即关闭），见下方 [Log] 段。
     // 这里只给**保守初值**：在 [Log] 段解析完成前保持开启，避免早期日志被丢。

@@ -72,9 +72,8 @@ $routes = @()
 #      掐断该功能的现场样本通道；键缺失时代码内建缺省 0，故不写也安全。
 #    · RenderScaleScales —— 9 档自定义渲染精度（可经 ini 或安装器修改）；绝不能每次部署写死默认值盖子用户自定义，
 #      仅当目标 ini 缺失该键时由 Set-IniValueIfMissing 补写默认 0.5,0.6,0.7,0.8,0.9,1.0,1.2,1.5,2.0。
-#    · NgxReflex / NgxDlssg —— NGX 侧 opt-in 键（默认 off）：写死会抹掉用户手改的 on/boost；与
-#      RenderScaleScales 相同改用 Set-IniValueIfMissing（沿用既有全文件扫键实现：目标 ini 已有该键即不动，
-#      缺键才补写 off 到 [Dx11FsrBridge] 段）；当前 opt-in 例外为 NgxReflex 与 NgxDlssg 两项。
+#    · NgxReflex / NgxDlssg / Paimon* —— opt-in 键（默认 off / 0）：写死会抹掉用户手改；
+#      统一走段感知的 Set-IniValueIfMissing（只在所属段缺键时补写，不跨段误判）。
 $configValues = [ordered]@{
     # ---- 1. 核心功能 / Core features ----
     'Enabled'                   = '1'
@@ -184,12 +183,31 @@ $logSection = @(
 )
 
 function Set-IniValue {
-    param([string]$Path, [string]$Key, [string]$Value)
+    param(
+        [string]$Path,
+        [string]$Key,
+        [string]$Value,
+        [switch]$IfMissing
+    )
     $lines = [IO.File]::ReadAllLines($Path, [Text.Encoding]::UTF8)
+    $logKeys = @('level','to_file','to_debugger','truncate_on_start','max_file_kb','rotate_keep',
+                 'queue_capacity','flush_interval_ms','compat_prefix','debugger_max_per_sec')
+    $sectionName = if ($Key -in $logKeys) { 'Log' } else { 'Dx11FsrBridge' }
+    $section = "[$sectionName]"
     $found = $false
+    $inSection = $false
     $out = New-Object System.Collections.ArrayList
+    $keyPattern = "^\s*$([regex]::Escape($Key))\s*="
     foreach ($line in $lines) {
-        if ($line -match "^\s*$([regex]::Escape($Key))\s*=") {
+        if ($line -match '^\s*\[') {
+            if ($line -match '^\s*\[([^\]]+)\]\s*(?:[;#].*)?$') {
+                $inSection = $Matches[1].Trim() -ieq $sectionName
+            } else {
+                $inSection = $false
+            }
+        }
+        if ($inSection -and $line -match $keyPattern) {
+            if ($IfMissing) { return }
             [void]$out.Add("$Key=$Value")
             $found = $true
         } else {
@@ -197,27 +215,21 @@ function Set-IniValue {
         }
     }
     if (-not $found) {
-        # ⚠️ 新键必须写进它所属的段，不能无脑追加到文件末尾。
-        # 旧实现直接 Add 到末尾：而 Add-LogSection 会把 [Log] / [Log.Categories] 追加到
-        # 文件最后 → 之后所有新键都落进 [Log.Categories] 段，被当成"分类名=等级"。
-        # 实测后果：queue_capacity / Ffx12PresentProbe 落进 [Log.Categories]，
-        # 日志里出现 `categories=...,Ffx12PresentProbe=ERROR`，而桥**从未读到这两个键**。
-        $logKeys = @('level','to_file','to_debugger','truncate_on_start','max_file_kb','rotate_keep',
-                     'queue_capacity','flush_interval_ms','compat_prefix','debugger_max_per_sec')
-        $section = if ($Key -in $logKeys) { '[Log]' } else { '[Dx11FsrBridge]' }
+        # 新键必须写进所属段，避免落入末尾 [Log.Categories] 被当成分类等级。
         $sectionStart = -1
         $sectionEnd = $out.Count
         for ($i = 0; $i -lt $out.Count; ++$i) {
             if ($out[$i] -match '^\s*\[') {
                 if ($sectionStart -ge 0) { $sectionEnd = $i; break }
-                if ($out[$i] -match ('^\s*' + [regex]::Escape($section) + '\s*$')) { $sectionStart = $i }
+                if ($out[$i] -match '^\s*\[([^\]]+)\]\s*(?:[;#].*)?$' -and $Matches[1].Trim() -ieq $sectionName) {
+                    $sectionStart = $i
+                }
             }
         }
         if ($sectionStart -lt 0) {
             [void]$out.Add("$section")
             [void]$out.Add("$Key=$Value")
         } else {
-            # 插到该段末尾（下一个段头之前），并跳过段尾空行
             $insertAt = $sectionEnd
             while ($insertAt -gt $sectionStart + 1 -and $out[$insertAt - 1].Trim() -eq '') { $insertAt-- }
             $out.Insert($insertAt, "$Key=$Value")
@@ -228,18 +240,17 @@ function Set-IniValue {
 
 function Set-IniValueIfMissing {
     param([string]$Path, [string]$Key, [string]$Value)
-    $lines = [IO.File]::ReadAllLines($Path, [Text.Encoding]::UTF8)
-    foreach ($line in $lines) {
-        if ($line -match "^\s*$([regex]::Escape($Key))\s*=") { return }
-    }
-    Set-IniValue -Path $Path -Key $Key -Value $Value
+    Set-IniValue -Path $Path -Key $Key -Value $Value -IfMissing
 }
 
 function Add-LogSection {
     param([string]$Path)
     $lines = [IO.File]::ReadAllLines($Path, [Text.Encoding]::UTF8)
-    $text = $lines -join "`n"
-    if ($text -match '(?m)^\s*\[Log\]\s*$') { return $false }  # 已有，不重复加
+    foreach ($line in $lines) {
+        if ($line -match '^\s*\[([^\]]+)\]\s*(?:[;#].*)?$' -and $Matches[1].Trim() -ieq 'Log') {
+            return $false  # 已有 [Log]（兼容行尾注释），不重复加
+        }
+    }
     # ⚠️ 必须插到 [Log.*] 子段（如 [Log.Categories]）**之前**，不能追加到文件末尾：
     # 追加到末尾会让 [Log] 位于 [Log.Categories] 之后，语义颠倒；
     # 且后续 Set-IniValue 的新键会落进 [Log.Categories]（见 Set-IniValue 注释）。
@@ -336,6 +347,10 @@ foreach ($route in $routes) {
         Set-IniValueIfMissing -Path $ini -Key 'RenderScaleScales' -Value '0.5,0.6,0.7,0.8,0.9,1.0,1.2,1.5,2.0'
         Set-IniValueIfMissing -Path $ini -Key 'NgxReflex' -Value 'off'
         Set-IniValueIfMissing -Path $ini -Key 'NgxDlssg' -Value 'off'
+        Set-IniValueIfMissing -Path $ini -Key 'PaimonImageMenu' -Value '0'
+        Set-IniValueIfMissing -Path $ini -Key 'PaimonFpsMenu' -Value '0'
+        Set-IniValueIfMissing -Path $ini -Key 'PaimonAaMenu' -Value '0'
+        Set-IniValueIfMissing -Path $ini -Key 'PaimonReshadeMenu' -Value '0'
         $added = Add-LogSection -Path $ini
         # 重置模板同步（否则 FufuLauncher 的 reset_file 会把配置打回没有探针的版本）
         if (Test-Path -LiteralPath $defIni) {
@@ -344,6 +359,10 @@ foreach ($route in $routes) {
             Set-IniValueIfMissing -Path $defIni -Key 'RenderScaleScales' -Value '0.5,0.6,0.7,0.8,0.9,1.0,1.2,1.5,2.0'
             Set-IniValueIfMissing -Path $defIni -Key 'NgxReflex' -Value 'off'
             Set-IniValueIfMissing -Path $defIni -Key 'NgxDlssg' -Value 'off'
+            Set-IniValueIfMissing -Path $defIni -Key 'PaimonImageMenu' -Value '0'
+            Set-IniValueIfMissing -Path $defIni -Key 'PaimonFpsMenu' -Value '0'
+            Set-IniValueIfMissing -Path $defIni -Key 'PaimonAaMenu' -Value '0'
+            Set-IniValueIfMissing -Path $defIni -Key 'PaimonReshadeMenu' -Value '0'
             [void](Add-LogSection -Path $defIni)
             $cfgNote = if ($added) { 'config 已改（含新增 [Log] 段）+ default_config 同步' } else { 'config 已改 + default_config 同步' }
         } else {

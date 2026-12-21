@@ -96,6 +96,30 @@ else()
     message(STATUS "Dx11FsrBridge: 诊断/探针代码 **排除出编译**（发布构建）")
 endif()
 
+# 2026-12-21（派蒙图像菜单离线层）：无 FFX SDK 依赖的独立配置/状态/事务单测入口，
+# 放在 FFX SDK 头检查之前，确保未检出 OptiScaler-src 子模块时也能编译运行。
+option(DX11FSRBRIDGE_STANDALONE_PAIMON_TESTS
+    "Build only the standalone Paimon image menu unit tests (no FFX SDK required)" OFF)
+if(DX11FSRBRIDGE_STANDALONE_PAIMON_TESTS)
+    enable_testing()
+    add_executable(PaimonImageMenuTest
+        PaimonImageMenu.cpp
+        PaimonImageMenuTest.cpp
+    )
+    target_compile_features(PaimonImageMenuTest PRIVATE cxx_std_20)
+    target_compile_definitions(PaimonImageMenuTest PRIVATE
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+        UNICODE
+        _UNICODE
+    )
+    if(MSVC)
+        target_compile_options(PaimonImageMenuTest PRIVATE /utf-8 /W4 /EHsc)
+    endif()
+    add_test(NAME PaimonImageMenuTest COMMAND PaimonImageMenuTest)
+    return()
+endif()
+
 # The bridge deliberately uses the deployed ffx-api runtime provider.  The
 # static open-SDK host was tested in-game and produced a black output, while
 # this provider has a known-good render path and exposes 2.3.4/3.1.5/4.1.1.
