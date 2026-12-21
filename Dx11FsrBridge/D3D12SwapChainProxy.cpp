@@ -1978,23 +1978,6 @@ namespace d3d12_proxy
                     }
                     else
                     {
-                        // 2026-12-21（P1 入口兜底）：上一帧若把 D3D11 Wait(next_v_post) 推迟到
-                        // midframe 回调而本帧没走到（如切场），必须在 Signal(v1) 前补等，
-                        // 否则 D3D11 可能覆写仍在被 D3D12 CopyResource 读取的共享 m_bb_d11。
-                        const UINT64 stale_v2 =
-                            m_pending_bb_wait_v2.exchange(0, std::memory_order_acq_rel);
-                        if (stale_v2 != 0 && m_fence12_d12->GetCompletedValue() < stale_v2)
-                        {
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-                            m_prof_entry_fallback_wait_hits.fetch_add(1, std::memory_order_relaxed);
-#endif
-                            if (FAILED(m_d11_ctx4->Wait(m_fence11_d12.Get(), stale_v2)))
-                            {
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-                                m_prof_wait_fail_hits.fetch_add(1, std::memory_order_relaxed);
-#endif
-                            }
-                        }
                         // 2026-12-20（复审 MAJOR-1）：同步 Streamline Present 直接返回真实 hr，
                         // 不读写异步 1copy 专用暂存 m_last_present_hr，避免失败跨帧重复上报。
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
@@ -2162,40 +2145,24 @@ namespace d3d12_proxy
                                 }
 #endif
 
-                                // 2026-12-21（P1）：3D 帧把 D3D11 Wait(next_v_post) 推迟到下一帧
-                                // on_midframe_before_backbuffer_write；非 3D 帧（无 midframe 回调）
-                                // 仍在 Present 末尾立即等待，保证 D3D11 不覆写仍在读的共享 m_bb_d11。
+                                // Present 返回后（仍持锁，均为非阻塞提交）：v_post 信号并让 D3D11 Wait，
+                                // 保证 CopyResource 完成前 D3D11 不会覆写共享 m_bb_d11；不设 m_pending_bb_wait_v2。
                                 const UINT64 next_v_post = ++m_d12_fence_val;
                                 if (SUCCEEDED(m_present_queue->Signal(m_fence12_d12.Get(), next_v_post)))
                                 {
                                     slot.fence_value = next_v_post;
-                                    v_post = next_v_post;
-                                    if (m_midframe_seen_this_frame.exchange(
-                                            false, std::memory_order_acq_rel))
+                                    if (SUCCEEDED(m_d11_ctx4->Wait(m_fence11_d12.Get(), next_v_post)))
                                     {
-                                        m_pending_bb_wait_v2.store(next_v_post,
-                                                                   std::memory_order_release);
+                                        v_post = next_v_post;
                                     }
                                     else
                                     {
-                                        m_pending_bb_wait_v2.store(0, std::memory_order_release);
-                                        if (m_fence12_d12->GetCompletedValue() < next_v_post)
-                                        {
-                                            if (FAILED(m_d11_ctx4->Wait(m_fence11_d12.Get(),
-                                                                        next_v_post)))
-                                            {
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-                                                m_prof_wait_fail_hits.fetch_add(1, std::memory_order_relaxed);
-#endif
-                                                static std::atomic<std::uint32_t>
-                                                    s_wait_vpost_fail { 0 };
-                                                const std::uint32_t n =
-                                                    s_wait_vpost_fail.fetch_add(1, std::memory_order_relaxed) + 1;
-                                                if (m_cb.log && (n <= 4u || (n % 256u) == 0u))
-                                                    m_cb.log("d3d12_proxy wait_vpost_failed n=" +
-                                                             std::to_string(n));
-                                            }
-                                        }
+                                        static std::atomic<std::uint32_t> s_wait_vpost_fail { 0 };
+                                        const std::uint32_t n =
+                                            s_wait_vpost_fail.fetch_add(1, std::memory_order_relaxed) + 1;
+                                        if (m_cb.log && (n <= 4u || (n % 256u) == 0u))
+                                            m_cb.log("d3d12_proxy wait_vpost_failed n=" +
+                                                     std::to_string(n));
                                     }
                                 }
                                 else
