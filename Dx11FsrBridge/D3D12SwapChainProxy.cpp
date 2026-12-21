@@ -73,6 +73,16 @@ namespace d3d12_proxy
             ComPtr<ID3D12GraphicsCommandList> list;
             HANDLE event = nullptr;
             UINT64 fence_value = 0;
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+            // 2026-12-21（FFX FG 本地拷贝）：每个命令槽缓存默认堆本地 D3D12 纹理，
+            // 避免 AMD Windows 驱动在跨 API NT 共享 Depth/MV 直供 PrepareV2 时采样损坏。
+            ComPtr<ID3D12Resource> fg_local_depth;
+            ComPtr<ID3D12Resource> fg_local_mv;
+            UINT fg_local_w = 0;
+            UINT fg_local_h = 0;
+            DXGI_FORMAT fg_local_depth_fmt = DXGI_FORMAT_UNKNOWN;
+            DXGI_FORMAT fg_local_mv_fmt = DXGI_FORMAT_UNKNOWN;
+#endif
         };
 
         struct RetainedFgFrame
@@ -1816,6 +1826,78 @@ void main(uint3 tid : SV_DispatchThreadID)
                 }
             }
 
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+            // 2026-12-21（FFX FG 本地拷贝）：为命令槽准备默认堆本地 D3D12 纹理，按 render 尺寸与格式复用。
+            // 仅由呈现线程在 slot fence 完成后调用，保证旧资源 GPU 空闲。
+            bool ensure_fg_local_copy_slot(CmdSlot &slot, ID3D12Resource *src_depth, ID3D12Resource *src_mv)
+            {
+                if (m_d12_dev == nullptr || src_depth == nullptr || src_mv == nullptr)
+                    return false;
+                const D3D12_RESOURCE_DESC dd = src_depth->GetDesc();
+                const D3D12_RESOURCE_DESC md = src_mv->GetDesc();
+                if (dd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+                    md.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+                    dd.Width == 0 || dd.Height == 0 ||
+                    dd.Width != md.Width || dd.Height != md.Height ||
+                    dd.MipLevels != 1 || md.MipLevels != 1 ||
+                    dd.DepthOrArraySize != 1 || md.DepthOrArraySize != 1 ||
+                    dd.SampleDesc.Count != 1 || md.SampleDesc.Count != 1)
+                {
+                    return false;
+                }
+                const UINT width = static_cast<UINT>(dd.Width);
+                const UINT height = static_cast<UINT>(dd.Height);
+                if (slot.fg_local_depth && slot.fg_local_mv &&
+                    slot.fg_local_w == width && slot.fg_local_h == height &&
+                    slot.fg_local_depth_fmt == dd.Format &&
+                    slot.fg_local_mv_fmt == md.Format)
+                {
+                    return true;
+                }
+                slot.fg_local_depth.Reset();
+                slot.fg_local_mv.Reset();
+                slot.fg_local_w = 0;
+                slot.fg_local_h = 0;
+                slot.fg_local_depth_fmt = DXGI_FORMAT_UNKNOWN;
+                slot.fg_local_mv_fmt = DXGI_FORMAT_UNKNOWN;
+
+                D3D12_HEAP_PROPERTIES hp {};
+                hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+                D3D12_RESOURCE_DESC td {};
+                td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                td.Width = width;
+                td.Height = height;
+                td.DepthOrArraySize = 1;
+                td.MipLevels = 1;
+                td.Format = dd.Format;
+                td.SampleDesc.Count = 1;
+                td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+                td.Flags = D3D12_RESOURCE_FLAG_NONE;
+                if (FAILED(m_d12_dev->CreateCommittedResource(
+                        &hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                        IID_PPV_ARGS(&slot.fg_local_depth))) || !slot.fg_local_depth)
+                {
+                    slot.fg_local_depth.Reset();
+                    slot.fg_local_mv.Reset();
+                    return false;
+                }
+                td.Format = md.Format;
+                if (FAILED(m_d12_dev->CreateCommittedResource(
+                        &hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                        IID_PPV_ARGS(&slot.fg_local_mv))) || !slot.fg_local_mv)
+                {
+                    slot.fg_local_depth.Reset();
+                    slot.fg_local_mv.Reset();
+                    return false;
+                }
+                slot.fg_local_w = width;
+                slot.fg_local_h = height;
+                slot.fg_local_depth_fmt = dd.Format;
+                slot.fg_local_mv_fmt = md.Format;
+                return true;
+            }
+#endif
+
             void execute_present_job(const PresentJob &job)
             {
                 if (g_exiting.load(std::memory_order_acquire))
@@ -2012,7 +2094,7 @@ void main(uint3 tid : SV_DispatchThreadID)
                             ID3D12Resource *const copy_src = m_bb_d12.Get();
 #endif
 
-                            D3D12_RESOURCE_BARRIER barriers[4] {};
+                            D3D12_RESOURCE_BARRIER barriers[6] {};
                             UINT pre_count = 2;
                             barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                             barriers[0].Transition.pResource = copy_src;
@@ -2025,19 +2107,68 @@ void main(uint3 tid : SV_DispatchThreadID)
                             barriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
                             barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                            bool use_local_fg_copy = false;
+                            ID3D12Resource *fg_depth_res = job.fg.depth.Get();
+                            ID3D12Resource *fg_mv_res = job.fg.motion_vectors.Get();
                             if (run_fg)
                             {
-                                barriers[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                                barriers[2].Transition.pResource = job.fg.depth.Get();
-                                barriers[2].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                                barriers[2].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
-                                barriers[2].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-                                barriers[3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                                barriers[3].Transition.pResource = job.fg.motion_vectors.Get();
-                                barriers[3].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                                barriers[3].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
-                                barriers[3].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-                                pre_count = 4;
+                                // 2026-12-21（FFX FG 本地拷贝）：先把跨 API NT 共享 Depth/MV 拷到本命令槽的本地 D3D12 纹理，
+                                // 再交给 PrepareV2；避免 AMD Windows 驱动对共享纹理采样损坏导致插帧画面破碎。
+                                use_local_fg_copy = ensure_fg_local_copy_slot(
+                                    slot, job.fg.depth.Get(), job.fg.motion_vectors.Get());
+                                if (use_local_fg_copy)
+                                {
+                                    fg_depth_res = slot.fg_local_depth.Get();
+                                    fg_mv_res = slot.fg_local_mv.Get();
+                                }
+                                if (m_cb.log && !m_fg_local_copy_logged)
+                                {
+                                    m_fg_local_copy_logged = true;
+                                    m_cb.log("d3d12_proxy_fg_local_copy active=" +
+                                             std::to_string(use_local_fg_copy ? 1 : 0) +
+                                             " size=" + std::to_string(job.fg.render_width) + "x" +
+                                             std::to_string(job.fg.render_height) +
+                                             " dfmt=" + std::to_string(static_cast<unsigned>(job.fg.depth_format)) +
+                                             " mfmt=" + std::to_string(static_cast<unsigned>(job.fg.mv_format)));
+                                }
+                                if (use_local_fg_copy)
+                                {
+                                    barriers[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                    barriers[2].Transition.pResource = job.fg.depth.Get();
+                                    barriers[2].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                    barriers[2].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                                    barriers[2].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                                    barriers[3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                    barriers[3].Transition.pResource = job.fg.motion_vectors.Get();
+                                    barriers[3].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                    barriers[3].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                                    barriers[3].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                                    barriers[4].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                    barriers[4].Transition.pResource = fg_depth_res;
+                                    barriers[4].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                    barriers[4].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                                    barriers[4].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+                                    barriers[5].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                    barriers[5].Transition.pResource = fg_mv_res;
+                                    barriers[5].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                    barriers[5].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                                    barriers[5].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+                                    pre_count = 6;
+                                }
+                                else
+                                {
+                                    barriers[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                    barriers[2].Transition.pResource = job.fg.depth.Get();
+                                    barriers[2].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                    barriers[2].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                                    barriers[2].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                                    barriers[3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                    barriers[3].Transition.pResource = job.fg.motion_vectors.Get();
+                                    barriers[3].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                    barriers[3].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                                    barriers[3].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                                    pre_count = 4;
+                                }
                             }
 #endif
                             cmd->ResourceBarrier(pre_count, barriers);
@@ -2059,6 +2190,33 @@ void main(uint3 tid : SV_DispatchThreadID)
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
                             if (run_fg)
                             {
+                                if (use_local_fg_copy)
+                                {
+                                    cmd->CopyResource(fg_depth_res, job.fg.depth.Get());
+                                    cmd->CopyResource(fg_mv_res, job.fg.motion_vectors.Get());
+                                    D3D12_RESOURCE_BARRIER mid_barriers[4] {};
+                                    mid_barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                    mid_barriers[0].Transition.pResource = fg_depth_res;
+                                    mid_barriers[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                    mid_barriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                                    mid_barriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                                    mid_barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                    mid_barriers[1].Transition.pResource = fg_mv_res;
+                                    mid_barriers[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                    mid_barriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                                    mid_barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                                    mid_barriers[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                    mid_barriers[2].Transition.pResource = job.fg.depth.Get();
+                                    mid_barriers[2].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                    mid_barriers[2].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                                    mid_barriers[2].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                                    mid_barriers[3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                    mid_barriers[3].Transition.pResource = job.fg.motion_vectors.Get();
+                                    mid_barriers[3].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                    mid_barriers[3].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                                    mid_barriers[3].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                                    cmd->ResourceBarrier(4, mid_barriers);
+                                }
                                 ffxDispatchDescFrameGenerationPrepareV2 prep {};
                                 prep.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
                                 prep.frameID = fg_frame_id;
@@ -2073,9 +2231,9 @@ void main(uint3 tid : SV_DispatchThreadID)
                                 prep.cameraFar = job.fg.camera_far;
                                 prep.cameraFovAngleVertical = job.fg.camera_fov_vertical;
                                 prep.viewSpaceToMetersFactor = 1.0f;
-                                prep.depth = ffxApiGetResourceDX12(job.fg.depth.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                                prep.depth = ffxApiGetResourceDX12(fg_depth_res, FFX_API_RESOURCE_STATE_COMPUTE_READ);
                                 prep.depth.description.format = ffxApiGetSurfaceFormatDX12(job.fg.depth_format);
-                                prep.motionVectors = ffxApiGetResourceDX12(job.fg.motion_vectors.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                                prep.motionVectors = ffxApiGetResourceDX12(fg_mv_res, FFX_API_RESOURCE_STATE_COMPUTE_READ);
                                 prep.motionVectors.description.format = ffxApiGetSurfaceFormatDX12(job.fg.mv_format);
                                 prep.cameraPosition[0] = job.fg.camera_pose_valid ? job.fg.camera_position[0] : 0.0f;
                                 prep.cameraPosition[1] = job.fg.camera_pose_valid ? job.fg.camera_position[1] : 0.0f;
@@ -2089,11 +2247,16 @@ void main(uint3 tid : SV_DispatchThreadID)
                                 prep.cameraForward[0] = job.fg.camera_pose_valid ? job.fg.camera_forward[0] : 0.0f;
                                 prep.cameraForward[1] = job.fg.camera_pose_valid ? job.fg.camera_forward[1] : 0.0f;
                                 prep.cameraForward[2] = job.fg.camera_pose_valid ? job.fg.camera_forward[2] : 1.0f;
-                                if (m_cb.log && m_fg_pose_logs < 4 &&
-                                    (fg_frame_id == 1 || fg_frame_id == 600 ||
-                                     fg_frame_id == 1200 || fg_frame_id == 1800))
+                                if (m_cb.log &&
+                                    ((m_fg_pose_logs < 4 &&
+                                      (fg_frame_id == 1 || fg_frame_id == 600 ||
+                                       fg_frame_id == 1200 || fg_frame_id == 1800)) ||
+                                     (!m_fg_world_pose_logged && prep.cameraFar > 1000.0f)))
                                 {
-                                    ++m_fg_pose_logs;
+                                    if (!m_fg_world_pose_logged && prep.cameraFar > 1000.0f)
+                                        m_fg_world_pose_logged = true;
+                                    else
+                                        ++m_fg_pose_logs;
                                     m_cb.log("d3d12_proxy_fg_pose fid=" + std::to_string(fg_frame_id) +
                                              " valid=" + std::to_string(job.fg.camera_pose_valid ? 1 : 0) +
                                              " pos=" + std::to_string(prep.cameraPosition[0]) + "," +
@@ -2117,21 +2280,36 @@ void main(uint3 tid : SV_DispatchThreadID)
                                 }
                             }
 #endif
-                            // 2026-12-20：post-barrier 必须与原屏障索引/资源一一对应。
-                            barriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-                            barriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
-                            barriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-                            barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+                            // 2026-12-20：post-barrier 与原屏障索引/资源一一对应。
+                            D3D12_RESOURCE_BARRIER post_barriers[4] {};
+                            UINT post_count = 2;
+                            post_barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                            post_barriers[0].Transition.pResource = copy_src;
+                            post_barriers[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                            post_barriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                            post_barriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                            post_barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                            post_barriers[1].Transition.pResource = dst;
+                            post_barriers[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                            post_barriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                            post_barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
                             if (run_fg)
                             {
-                                barriers[2].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-                                barriers[2].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
-                                barriers[3].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-                                barriers[3].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                                post_barriers[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                post_barriers[2].Transition.pResource = fg_depth_res;
+                                post_barriers[2].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                post_barriers[2].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                                post_barriers[2].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                                post_barriers[3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                post_barriers[3].Transition.pResource = fg_mv_res;
+                                post_barriers[3].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                post_barriers[3].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                                post_barriers[3].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                                post_count = 4;
                             }
 #endif
-                            cmd->ResourceBarrier(pre_count, barriers);
+                            cmd->ResourceBarrier(post_count, post_barriers);
 
                             if (SUCCEEDED(slot.list->Close()))
                             {
@@ -2340,6 +2518,21 @@ void main(uint3 tid : SV_DispatchThreadID)
                     m_ui_d12[i].Reset();
                     m_ui_d11[i].Reset();
                 }
+                for (CmdSlot &slot : m_slots)
+                {
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                    slot.fg_local_depth.Reset();
+                    slot.fg_local_mv.Reset();
+                    slot.fg_local_w = 0;
+                    slot.fg_local_h = 0;
+                    slot.fg_local_depth_fmt = DXGI_FORMAT_UNKNOWN;
+                    slot.fg_local_mv_fmt = DXGI_FORMAT_UNKNOWN;
+#endif
+                }
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                m_fg_local_copy_logged = false;
+                m_fg_world_pose_logged = false;
+#endif
                 m_real_bbs.clear();
                 m_bb_d12.Reset();
                 ID3D11Texture2D *bb_raw = m_bb_d11.Get();
@@ -3289,6 +3482,14 @@ void main(uint3 tid : SV_DispatchThreadID)
                 {
                     slot.list.Reset();
                     slot.allocator.Reset();
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                    slot.fg_local_depth.Reset();
+                    slot.fg_local_mv.Reset();
+                    slot.fg_local_w = 0;
+                    slot.fg_local_h = 0;
+                    slot.fg_local_depth_fmt = DXGI_FORMAT_UNKNOWN;
+                    slot.fg_local_mv_fmt = DXGI_FORMAT_UNKNOWN;
+#endif
                     if (slot.event != nullptr)
                     {
                         CloseHandle(slot.event);
@@ -3393,6 +3594,14 @@ void main(uint3 tid : SV_DispatchThreadID)
                 {
                     (void)slot.allocator.Detach();
                     (void)slot.list.Detach();
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                    (void)slot.fg_local_depth.Detach();
+                    (void)slot.fg_local_mv.Detach();
+                    slot.fg_local_w = 0;
+                    slot.fg_local_h = 0;
+                    slot.fg_local_depth_fmt = DXGI_FORMAT_UNKNOWN;
+                    slot.fg_local_mv_fmt = DXGI_FORMAT_UNKNOWN;
+#endif
                     slot.event = nullptr;
                     slot.fence_value = 0;
                 }
@@ -3493,6 +3702,8 @@ void main(uint3 tid : SV_DispatchThreadID)
             std::atomic<std::uint32_t> m_fg_cb_log_count { 0 };
             std::uint32_t m_fg_prep_err_logs = 0;
             std::uint32_t m_fg_pose_logs = 0;
+            bool m_fg_local_copy_logged = false;
+            bool m_fg_world_pose_logged = false;
 #endif
             CreateCallbacks m_cb {};
             static constexpr std::size_t k_max_pending_presents = 2;
