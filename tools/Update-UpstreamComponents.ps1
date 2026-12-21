@@ -552,3 +552,9 @@ if ($null -ne $opti) { Write-Host "  OptiScaler : $($opti.Tag) (FileVersion $($o
 if ($null -ne $dlss) { Write-Host "  DLSS       : Streamline $($dlss.Tag)" }
 if ($null -ne $reshade) { Write-Host "  ReShade    : $($reshade.Version) (FileVersion $($reshade.DllVersion))" }
 if ($null -ne $fps) { Write-Host "  FPS Unlock : $($fps.Tag)" }
+
+# GitHub Actions 的 pwsh 包装器在 step 末尾会把 $LASTEXITCODE 当作 step 退出码：
+# 某些组件（例如 FFX SDK 的 LICENSE 回退下载）会先用 curl 试多个 URL，失败后已由
+# PowerShell 逻辑回退成功，但最后一次 curl 的 22 会让整个打包步骤在成功后仍被标红。
+# 脚本正常执行到这里即代表所有自检通过，显式复位，避免把探测性的 curl 失败带出去。
+$global:LASTEXITCODE = 0

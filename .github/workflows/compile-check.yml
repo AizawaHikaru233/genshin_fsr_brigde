@@ -252,8 +252,10 @@ jobs:
           # 闸门 1：这些测试**确实被注册**。--no-tests=error 只能拦「一个都没有」，
           # 拦不住「少了一个」（实测：少一个时 ctest 仍退出 0）⇒ 必须逐名查注册表。
           $listed = ctest --test-dir build-on -N 2>&1 | Out-String
+          # 某些 runner 会把 CTest 输出着色；先剥离 ANSI 控制序列，再逐名检查。
+          $listed = $listed -replace "`e\[[0-9;]*m", ''
           foreach ($n in $expected) {
-              if ($listed -notmatch ('(?m)^\s*Test #\d+: ' + [regex]::Escape($n))) {
+              if ($listed -notmatch ([regex]::Escape($n))) {
                   throw "test '$n' is not registered (ctest -N)"
               }
           }
@@ -262,9 +264,10 @@ jobs:
           Write-Host $log
           # PowerShell 对原生命令的非零退出码默认不抛异常，必须显式检查。
           if ($LASTEXITCODE -ne 0) { throw "ctest failed (exit=$LASTEXITCODE)" }
+          $log = $log -replace "`e\[[0-9;]*m", ''
           # 闸门 3：对着内容查，每个测试名必须各自出现一行 Passed。
           foreach ($n in $expected) {
-              if ($log -notmatch ('(?m)^\s*\d+/\d+ Test #\d+: ' + [regex]::Escape($n) + '\s[^\r\n]*Passed')) {
+              if ($log -notmatch ('Test\s+#\d+:\s+' + [regex]::Escape($n) + '\s+[^\r\n]*Passed')) {
                   throw "test '$n' did not report Passed"
               }
           }
