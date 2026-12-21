@@ -1544,19 +1544,31 @@ void main(uint3 id : SV_DispatchThreadID)
 // 实测原神 2D UI 离屏 RT 的 alpha 通道采用 SrcAlpha=ZERO / DestAlpha=INV_SRC_ALPHA 混合，
 // 存储的是透射率（transmittance = 1 - UI_alpha），且 RT 与 BackBuffer 垂直翻转。
 // 本 CS 翻转 Y 轴并取 alpha = saturate(1.0 - a) 写入 R8_UNORM 共享纹理供 DLSS-G UIR 使用。
+// 2026-12-21（UIAlpha 线程组/合并访存降本）：4K 诊断构建 GPU timestamp 对照的
+// 探索性数据：8×8 68.4 µs → 32×8 每线程 4 个隔 32 列像素 26.95 µs。
+// 32×8 线程组每线程沿 x 隔 32 列处理 4 个像素，故 x 方向每组覆盖
+// 128 = 32×4 列，Dispatch 组数相应按 ceil(w/128) 计。
+// 最终数字以合入前重测为准。
 constexpr char kFlipUiAlphaHlsl[] = R"(
 Texture2D<float4> in_ui : register(t0);
 RWTexture2D<unorm float> out_alpha : register(u0);
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID)
+[numthreads(32, 8, 1)]
+void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
 {
     uint w = 0;
     uint h = 0;
     out_alpha.GetDimensions(w, h);
-    if (id.x >= w || id.y >= h)
+    uint y = gid.y * 8u + gtid.y;
+    if (y >= h)
         return;
-    int3 src = int3(id.x, h - 1u - id.y, 0);
-    out_alpha[id.xy] = saturate(1.0f - in_ui.Load(src).a);
+    uint x = gid.x * 128u + gtid.x;
+    for (uint k = 0; k < 4; ++k)
+    {
+        uint px = x + k * 32u;
+        if (px >= w)
+            break;
+        out_alpha[uint2(px, y)] = saturate(1.0f - in_ui.Load(int3(px, h - 1u - y, 0)).a);
+    }
 }
 )";
 
@@ -4029,7 +4041,10 @@ void on_draw3_candidate(void *context, void *backbuffer_tex) noexcept
     ctx->CSSetShaderResources(0, 1, cs_srvs);
     ID3D11UnorderedAccessView *cs_uavs[1] = { local_uialpha_uav.Get() };
     ctx->CSSetUnorderedAccessViews(0, 1, cs_uavs, nullptr);
-    ctx->Dispatch((expected_w + 7u) / 8u, (expected_h + 7u) / 8u, 1u);
+    // 2026-12-21（UIAlpha 线程组/合并访存降本）：32×8 线程组、每线程沿 x 隔 32 列
+    // 处理 4 个像素，x 方向每组覆盖 128 = 32×4 列；4K 诊断 GPU timestamp 探索性
+    // 对照 8×8 68.4 µs → 32×8 26.95 µs，最终数字以合入前重测为准。
+    ctx->Dispatch((expected_w + 127u) / 128u, (expected_h + 7u) / 8u, 1u);
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     ts_scope.end();
 #endif
