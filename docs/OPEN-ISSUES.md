@@ -192,9 +192,9 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 ## 21. DLSS-G 帧生成路径性能改动的实机与性能验证未完成
 
-**现状**：2026-12-21 有一批内置 DLSS-G 帧生成路径性能改动（`present_streamline` 1/256 采样剖析与翻转 CS GPU 时间戳、`slDLSSGGetState` 采样门控、`slDLSSGSetOptions` 值语义脏检查与 Preset A 锁存、同帧池快照复用、`on_draw3_candidate` CS 状态 RAII、Depth/MV 预处理翻转融合、HUDLess 翻转融合与 SDR `output_srv` 直读）。**E2 首轮已发现并回退**：同场景 4K DLSS-G 172→164 帧的回退由 `present_streamline` 延迟 `Wait(next_v_post)` 引起（单独关闭该改动恢复 173~174 帧），已在提交 `5ec3e1c` 回退该项。回退后同场景复验 173~174 帧，与基线 172~173 持平（差<1%，未测出可测收益）。其余改动的实机与性能验证尚未完成；诊断构建的 `ngx_dlssg_prof` 无输出（0 条，待查）。
+**现状**：2026-12-21 有一批内置 DLSS-G 帧生成路径性能改动（`present_streamline` 1/256 采样剖析与翻转 CS GPU 时间戳、`slDLSSGGetState` 采样门控、`slDLSSGSetOptions` 值语义脏检查与 Preset A 锁存、同帧池快照复用、`on_draw3_candidate` CS 状态 RAII、Depth/MV 预处理翻转融合、HUDLess 翻转融合与 SDR `output_srv` 直读）。**E2 首轮已发现并回退**：同场景 4K DLSS-G 172→164 帧的回退由 `present_streamline` 延迟 `Wait(next_v_post)` 引起（单独关闭该改动恢复 173~174 帧），已在提交 `5ec3e1c` 回退该项。回退后同场景复验 173~174 帧，与基线 172~173 持平（差<1%，未测出可测收益）。后续阶段一：已定位 `ngx_dlssg_prof` 无输出的根因并修复（MSVC 19.52 /O2 将 `(prof_frame_n & 255u) == 0u` 误优化为整 64 位 ==0；改 uint32 窄化掩码，提交见 `git log --grep=ngx_dlssg_prof`）；4K 诊断构建 117 窗实测 `flip_ui_us` 均 68.22 µs、`flip_dm_us`/`flip_hudless_us` 为 -1（融合路径生效，原翻转 CS 未调用），`get_state` 173 次均 0.53 µs、`set_options` 7 次均 8.57 µs；延迟等待回退后 `d3d12_proxy_prof` 的 wait_* 全 0。Windows GPU Engine 计数器 93.59%（5×1s）指向 B 类。**第一次提权 PresentMon 抓帧无效（已作废）**：Start-Process powershell -Verb RunAs 弹窗使游戏失焦（146/192 fps）。改为 PresentMon -Verb RunAs -WindowStyle Hidden + 采前采后 GetForegroundWindow 确认焦点仍在 YuanShen 后，3×2s 重采：B(UIR on) 173.47 fps、FrameTime 5.765 ms、GPUBusy 5.739 ms（差 0.026 ms=0.45%）、GPUWait 0.033 ms → B 类确认；A(UIR off) 174.73 fps（+1.27 fps/+0.73%，<1% 门槛）；BufferCount4 173.49 fps（无差）。Nsight Systems 未安装，时间线未看。
 
-**影响**：其余各项改动的实际 GPU 收益与实机稳定性没有 E2/E3 证据；`flip_ui_us` 门槛下的 `numthreads` 线程组 A/B 未触发、未调参。
+**影响**：其余各项改动的实际 GPU 收益与实机稳定性没有 E2/E3 证据；`flip_ui_us` 门槛下的 `numthreads` 线程组 A/B 未触发、未调参。阶段一测得 `flip_ui_us` 均 68.22 µs（约 0.59% of 11.6 ms 帧），低于 100 µs 门槛；`flip_dm_us` / `flip_hudless_us` 原翻转 CS 已被融合路径绕过，无原始耗时可采。
 
 **推进需要什么**：在 4K + `NgxDlssg=on` 实机上用 `DX11FSRBRIDGE_DIAGNOSTICS=ON` 构建运行 2 分钟，采集 `d3d12_proxy_prof` / `ngx_dlssg_prof` 基线；再按无诊断构建做 PresentMon 三段 A/B、逐字节位等价探针与 D3D11 Debug Layer 检查；改善 <1% 按 `AGENTS.md` §一.5 回滚。
 

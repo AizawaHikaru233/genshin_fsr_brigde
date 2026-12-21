@@ -4592,7 +4592,12 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
     // slDLSSGSetOptions / slDLSSGGetState CPU µs），窗口计数取完即清零。
     const std::uint64_t prof_frame_n =
         g_dlssg_prof_frame_count.fetch_add(1, std::memory_order_relaxed) + 1;
-    if ((prof_frame_n & 255u) == 0u)
+    // 2026-12-21（阶段一定性）：直接写 (prof_frame_n & 255u) == 0u 时 MSVC 19.52 /O2 把
+    // 条件错优化成整 64 位 ==0（obj: lock inc; jne 跳过，无 test/and）→ 256 帧窗口永不到达，
+    // ngx_dlssg_prof 0 条。改用 uint32 窄化再掩码，生成 test al,al。
+    const std::uint32_t prof_frame_low =
+        static_cast<std::uint32_t>(prof_frame_n) & 255u;
+    if (prof_frame_low == 0u)
         log_dlssg_prof_window();
 #endif
 }
