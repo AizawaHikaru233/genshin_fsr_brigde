@@ -1933,7 +1933,7 @@ namespace d3d12_proxy
 
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                 // 2026-12-21（P0）：present_streamline 1/256 采样剖析；非采样帧零 QPC 调用。
-                const UINT64 prof_n = ++m_prof_present_count;
+                const UINT64 prof_n = m_prof_present_count.fetch_add(1, std::memory_order_relaxed) + 1;
                 const bool prof_sample = ((prof_n & 255u) == 0u);
                 auto prof_qpc = []() -> UINT64
                 {
@@ -2341,7 +2341,7 @@ namespace d3d12_proxy
                 {
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                     UINT64 prof_qpc_q_enter = 0;
-                    if ((m_prof_present_count & 255u) == 255u)
+                    if ((m_prof_present_count.load(std::memory_order_relaxed) & 255u) == 255u)
                     {
                         LARGE_INTEGER c {};
                         QueryPerformanceCounter(&c);
@@ -2360,7 +2360,7 @@ namespace d3d12_proxy
 
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                     // 2026-12-20（Diag 1/256 采样剖析）：非采样帧不做任何计时或查询，保持零扰动。
-                    const UINT64 prof_n = ++m_prof_present_count;
+                    const UINT64 prof_n = m_prof_present_count.fetch_add(1, std::memory_order_relaxed) + 1;
                     const bool prof_sample = ((prof_n & 255u) == 0);
                     long long prof_wait_q_us = -1;
                     UINT64 prof_qpc_start = 0;
@@ -2734,7 +2734,7 @@ namespace d3d12_proxy
             ComPtr<ID3D12Resource> m_d12_ts_readback;
             UINT64 m_d12_ts_freq = 0;
             bool m_d12_ts_inflight = false;
-            UINT64 m_prof_present_count = 0;
+            std::atomic<UINT64> m_prof_present_count { 0 };
             UINT64 m_prof_qpc_freq = 0;
             UINT64 m_prof_prev_qpc = 0;
             // 2026-12-21（复审）：midframe 回调与 Present 可能分属不同线程，计数一律原子。

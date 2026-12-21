@@ -625,17 +625,40 @@ struct FlipTsScope
                 }
                 return;
             }
+            // 2026-12-21（逐行复核）：旧 s.* 与局部 qd/q0/q1 的引用先 Detach() 移出叶子锁，
+            // 锁外按 g_exiting 释放或 Detach()；锁内不得再触发任何旧 COM 对象 Release()。
+            ComPtr<ID3D11Query> oldq[12];
+            bool committed = false;
             {
                 std::lock_guard<std::mutex> lock(g_flip_ts_mutex);
-                if (g_exiting.load(std::memory_order_acquire) || ring->device != d)
-                    return;
-                FlipTsSlot &s = ring->slots[index];
-                s.disjoint = newd;
-                s.t0 = new0;
-                s.t1 = new1;
-                qd = s.disjoint;
-                q0 = s.t0;
-                q1 = s.t1;
+                if (!g_exiting.load(std::memory_order_acquire) && ring->device == d)
+                {
+                    FlipTsSlot &s = ring->slots[index];
+                    oldq[0].Attach(s.disjoint.Detach());
+                    oldq[1].Attach(s.t0.Detach());
+                    oldq[2].Attach(s.t1.Detach());
+                    oldq[3].Attach(qd.Detach());
+                    oldq[4].Attach(q0.Detach());
+                    oldq[5].Attach(q1.Detach());
+                    s.disjoint.Attach(newd.Detach());
+                    s.t0.Attach(new0.Detach());
+                    s.t1.Attach(new1.Detach());
+                    qd = s.disjoint;
+                    q0 = s.t0;
+                    q1 = s.t1;
+                    committed = true;
+                }
+            }
+            release_flip_ts_array(oldq);
+            if (!committed)
+            {
+                if (g_exiting.load(std::memory_order_acquire))
+                {
+                    (void)newd.Detach();
+                    (void)new0.Detach();
+                    (void)new1.Detach();
+                }
+                return;
             }
         }
         {
@@ -657,7 +680,8 @@ struct FlipTsScope
         ctx->End(qd.Get());
         {
             std::lock_guard<std::mutex> lock(g_flip_ts_mutex);
-            if (ring->device == dev)
+            if (!g_exiting.load(std::memory_order_acquire) && ring->device == dev &&
+                qd.Get() != nullptr && ring->slots[index].disjoint.Get() == qd.Get())
                 ring->slots[index].in_flight = true;
         }
         active = false;
@@ -1694,7 +1718,7 @@ private:
 // on_upscale_submit 的兜底路径按需（ensure_flip_shaders）编译，避免首帧白编译两条 CS。
 bool ensure_flip_device_bound(ID3D11Device *dev) noexcept
 {
-    if (dev == nullptr)
+    if (dev == nullptr || g_exiting.load(std::memory_order_acquire))
         return false;
     ComPtr<ID3D11ComputeShader> old_dm;
     ComPtr<ID3D11ComputeShader> old_h;
@@ -1727,6 +1751,17 @@ bool ensure_flip_device_bound(ID3D11Device *dev) noexcept
             g_flipped_w = 0;
             g_flipped_h = 0;
         }
+    }
+    if (g_exiting.load(std::memory_order_acquire))
+    {
+        (void)old_dm.Detach();
+        (void)old_h.Detach();
+        (void)old_fd.Detach();
+        (void)old_fm.Detach();
+        (void)old_fdu.Detach();
+        (void)old_fmu.Detach();
+        (void)old_sd.Detach();
+        (void)old_sm.Detach();
     }
     return true;
 }
