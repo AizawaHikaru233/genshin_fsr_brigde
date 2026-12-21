@@ -668,6 +668,10 @@ void main(uint3 tid : SV_DispatchThreadID)
                 m_hwnd = hwnd;
                 m_cb = callbacks;
                 m_streamline_mode = (callbacks.streamline.create_swapchain != nullptr);
+                m_reflex_mode = !m_streamline_mode &&
+                                (callbacks.reflex.on_present_pre != nullptr ||
+                                 callbacks.reflex.on_present_post != nullptr ||
+                                 callbacks.reflex.on_resize != nullptr);
 
                 // 2026-12-20（Stage B，SDS §3.2）：Phase 1 锁外完成 D3D11/D3D12 设备准备与
                 // Streamline 升级建链（回调可能重入 DXGI 工厂钩子或做文件/模块初始化，不能持 m_mutex）。
@@ -944,16 +948,19 @@ void main(uint3 tid : SV_DispatchThreadID)
                              " real_format=" +
                              std::to_string(static_cast<unsigned>(d12_desc.Format)) +
                              " buffers=" + std::to_string(d12_desc.BufferCount) +
-                             " mode=" + (m_streamline_mode ? "streamline" : "1copy") +
+                             " mode=" + (m_streamline_mode ? "streamline" :
+                                         (m_reflex_mode ? "1copy_reflex" : "1copy")) +
                              " tearing=" + std::to_string(allow_tearing ? 1 : 0) +
                              " fs=" + std::to_string(m_fullscreen.load(std::memory_order_acquire) ? 1 : 0) +
                              " req_se=" + std::to_string(static_cast<unsigned>(req_desc->SwapEffect)) +
                              " req_flags=" + std::to_string(req_desc->Flags));
                 }
-                if (!m_streamline_mode)
+                if (!m_streamline_mode && !m_reflex_mode)
                 {
                     // 2026-12-20（异步呈现线程）：启动后 D3D12 拷贝与 Present 不再阻塞游戏 D3D11 渲染线程。
                     // Streamline 模式必须同步 Present（pre → copy → Present → post），不启动后台线程。
+                    // 2026-12-21（NGX Reflex 代理补齐）：Reflex 激活时也需同步 Present，
+                    // 保证 PresentStart/PresentEnd 严格包裹真实 m_real_sc->Present 且 NvAPI_D3D_Sleep 落在游戏渲染线程。
                     m_worker_stop.store(false, std::memory_order_release);
                     m_worker_busy = false;
                     ResetEvent(m_stop_event);
@@ -976,6 +983,8 @@ void main(uint3 tid : SV_DispatchThreadID)
                     std::lock_guard<std::mutex> lc(g_active_proxy_lifecycle_mutex);
                     g_active_proxy.store(this, std::memory_order_release);
                 }
+                if (m_reflex_mode && m_cb.reflex.on_resize != nullptr && m_real_sc)
+                    m_cb.reflex.on_resize(m_real_sc.Get());
                 return S_OK;
             }
 
@@ -1186,6 +1195,7 @@ void main(uint3 tid : SV_DispatchThreadID)
                 std::uint32_t post_w = 0;
                 std::uint32_t post_h = 0;
                 std::uint32_t post_fmt = 0;
+                ComPtr<IDXGISwapChain4> reflex_sc;
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
                     if (!m_real_sc)
@@ -1249,6 +1259,8 @@ void main(uint3 tid : SV_DispatchThreadID)
                                     post_h = real1.Height;
                                     post_fmt = static_cast<std::uint32_t>(real1.Format);
                                     hr = S_OK;
+                                    if (m_reflex_mode)
+                                        reflex_sc = m_real_sc;
                                 }
                             }
                         }
@@ -1257,6 +1269,9 @@ void main(uint3 tid : SV_DispatchThreadID)
                 if (sl && m_cb.streamline.on_state_post != nullptr)
                     m_cb.streamline.on_state_post(m_cb.streamline.user, this, SUCCEEDED(hr),
                                                   post_w, post_h, post_fmt);
+                if (m_reflex_mode && SUCCEEDED(hr) && reflex_sc &&
+                    m_cb.reflex.on_resize != nullptr)
+                    m_cb.reflex.on_resize(reflex_sc.Get());
                 return hr;
             }
 
@@ -2612,9 +2627,9 @@ void main(uint3 tid : SV_DispatchThreadID)
 #endif
 
             // 2026-12-20（Stage B，SDS §3.2）：Streamline 同步 Present 路径。
-            // 必须同步（pre → D3D11→D3D12 拷贝 → Present → post），且 on_present_pre/post 均在
-            // m_mutex 外调用；DXGI_PRESENT_TEST 前置绕过全部 Streamline 回调。
-            HRESULT present_streamline(
+            // 2026-12-21（NGX Reflex 代理补齐）：同步 Present 路径同时承载 Streamline 与 Reflex
+            // 开启后的 1copy 代理，保证 PresentStart/PresentEnd 包裹真实 Present 且 Sleep 落在渲染线程。
+            HRESULT present_sync(
                 UINT sync_interval, UINT flags,
                 const DXGI_PRESENT_PARAMETERS *params, bool use_present1)
             {
@@ -2662,15 +2677,25 @@ void main(uint3 tid : SV_DispatchThreadID)
                 LogFn prof_log_fn = nullptr;
 #endif
 
-                if (m_cb.streamline.on_present_pre != nullptr)
+                if (m_streamline_mode && m_cb.streamline.on_present_pre != nullptr)
                     m_cb.streamline.on_present_pre(m_cb.streamline.user, this);
+                ComPtr<IDXGISwapChain4> reflex_sc;
+                if (m_reflex_mode && m_cb.reflex.on_present_pre != nullptr)
+                {
+                    {
+                        std::lock_guard<std::mutex> lock(m_mutex);
+                        reflex_sc = m_real_sc;
+                    }
+                    if (reflex_sc)
+                        m_cb.reflex.on_present_pre(reflex_sc.Get());
+                }
 
                 HRESULT hr = S_OK;
                 std::uint64_t v_post = 0;
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-                    note_present_prof_mode(2);
+                    note_present_prof_mode(m_streamline_mode ? 2 : 3);
 #endif
                     if (!m_real_sc || !m_present_queue || !m_fence12_d11 || !m_fence11_d11 ||
                         !m_fence12_d12 || !m_fence11_d12 || !m_d11_ctx || !m_d11_ctx4 ||
@@ -2887,7 +2912,7 @@ void main(uint3 tid : SV_DispatchThreadID)
                                              " eff_flags=" + std::to_string(eff_flags) +
                                              " fs=" + std::to_string(
                                                  m_fullscreen.load(std::memory_order_acquire) ? 1 : 0) +
-                                             " mode=streamline" +
+                                             " mode=" + (m_streamline_mode ? "streamline" : "1copy_reflex") +
                                              " hr=" + std::to_string(static_cast<long>(hr)));
                                 }
                             }
@@ -2928,7 +2953,9 @@ void main(uint3 tid : SV_DispatchThreadID)
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                 if (prof_sample && prof_log_fn != nullptr)
                 {
-                    prof_log_fn("d3d12_proxy_prof mode=streamline sig11_us=" +
+                    prof_log_fn(std::string("d3d12_proxy_prof mode=") +
+                                (m_streamline_mode ? "streamline" : "1copy_reflex") +
+                                " sig11_us=" +
                                 std::to_string(prof_snap.sig11_us) +
                                 " exec12_us=" + std::to_string(prof_snap.exec12_us) +
                                 " present_us=" + std::to_string(prof_snap.present_us) +
@@ -2942,9 +2969,11 @@ void main(uint3 tid : SV_DispatchThreadID)
 #endif
 
                 // 锁外调用 on_present_post（即使提前失败也闭合帧，避免 NgxDlssG present_pre_done 卡死）。
-                if (m_cb.streamline.on_present_post != nullptr)
+                if (m_streamline_mode && m_cb.streamline.on_present_post != nullptr)
                     m_cb.streamline.on_present_post(m_cb.streamline.user, this,
                                                     static_cast<std::int32_t>(hr), v_post);
+                if (m_reflex_mode && reflex_sc && m_cb.reflex.on_present_post != nullptr)
+                    m_cb.reflex.on_present_post(reflex_sc.Get(), static_cast<std::int32_t>(hr));
                 return hr;
             }
 
@@ -2952,8 +2981,8 @@ void main(uint3 tid : SV_DispatchThreadID)
                 UINT sync_interval, UINT flags,
                 const DXGI_PRESENT_PARAMETERS *params, bool use_present1)
             {
-                if (m_streamline_mode)
-                    return present_streamline(sync_interval, flags, params, use_present1);
+                if (m_streamline_mode || m_reflex_mode)
+                    return present_sync(sync_interval, flags, params, use_present1);
                 std::lock_guard<std::mutex> lock(m_mutex);
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                 note_present_prof_mode(1);
@@ -3397,6 +3426,7 @@ void main(uint3 tid : SV_DispatchThreadID)
             std::atomic<UINT64> m_pending_bb_wait_v2 { 0 };
             std::atomic<bool> m_midframe_seen_this_frame { false };
             bool m_streamline_mode = false;
+            bool m_reflex_mode = false;
             bool m_streamline_ready = false;
             bool m_init_ok = false;
             bool m_on_destroy_called = false;

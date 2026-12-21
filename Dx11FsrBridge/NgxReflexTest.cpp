@@ -269,6 +269,33 @@ void test_optiscaler_probes_and_conflict()
     CHECK(probe_str(parse_optiscaler_fg_enabled, L"ON"));
     CHECK(probe_str(parse_optiscaler_fg_enabled, L"yes"));
 
+    // Enabled 显式非启用态（auto/false/0/off/no）：用于在 OptiScaler 关闭 FG 时忽略残留 FGOutput。
+    CHECK(!parse_optiscaler_fg_enabled_inactive(nullptr, 0, 64));
+    CHECK(!probe_str(parse_optiscaler_fg_enabled_inactive, L""));
+    CHECK(!probe_str(parse_optiscaler_fg_enabled_inactive, L"   "));
+    CHECK(!probe_str(parse_optiscaler_fg_enabled_inactive, L"1"));
+    CHECK(!probe_str(parse_optiscaler_fg_enabled_inactive, L"true"));
+    CHECK(!probe_str(parse_optiscaler_fg_enabled_inactive, L"TRUEX"));
+    CHECK(!probe_str(parse_optiscaler_fg_enabled_inactive, L"on"));
+    CHECK(!probe_str(parse_optiscaler_fg_enabled_inactive, L"yes"));
+    CHECK(!probe_str(parse_optiscaler_fg_enabled_inactive, L"autox"));
+    CHECK(!probe_str(parse_optiscaler_fg_enabled_inactive, L"auto1"));
+    CHECK(probe_str(parse_optiscaler_fg_enabled_inactive, L"auto"));
+    CHECK(probe_str(parse_optiscaler_fg_enabled_inactive, L"AUTO"));
+    CHECK(probe_str(parse_optiscaler_fg_enabled_inactive, L" auto "));
+    CHECK(probe_str(parse_optiscaler_fg_enabled_inactive, L"false"));
+    CHECK(probe_str(parse_optiscaler_fg_enabled_inactive, L"FALSE"));
+    CHECK(probe_str(parse_optiscaler_fg_enabled_inactive, L"0"));
+    CHECK(probe_str(parse_optiscaler_fg_enabled_inactive, L"off"));
+    CHECK(probe_str(parse_optiscaler_fg_enabled_inactive, L"OFF"));
+    CHECK(probe_str(parse_optiscaler_fg_enabled_inactive, L"no"));
+    CHECK(probe_str(parse_optiscaler_fg_enabled_inactive, L"NO"));
+    {
+        // 截断（count >= buf_cap - 1）保守判非 inactive ⇒ 继续检查 FGOutput。
+        wchar_t trunc[4] = {L'a', L'u', L't', L'o'};
+        CHECK(!parse_optiscaler_fg_enabled_inactive(trunc, 4, sizeof(trunc) / sizeof(trunc[0])));
+    }
+
     // FGOutput：缺失/空/空白/auto/nofg 无冲突；其余非空值冲突。
     CHECK(!parse_optiscaler_fg_output_active(nullptr, 0, 64));
     CHECK(!probe_str(parse_optiscaler_fg_output_active, L""));

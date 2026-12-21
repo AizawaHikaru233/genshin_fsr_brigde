@@ -11250,6 +11250,11 @@ ngx_reflex::ConflictProbe optiscaler_reflex_conflict_probe()
         GetModuleHandleW(L"sl.dlss_g.dll") != nullptr ||
         GetModuleHandleW(L"sl.reflex.dll") != nullptr;
 
+    // 2026-12-21：仅在 OptiScaler.dll 已实际加载到进程时检查 ini，避免磁盘残留
+    // OptiScaler.ini 在未加载 OptiScaler 时误触发退让（与 ngx_dlssg_conflict_probe 一致）。
+    if (GetModuleHandleW(L"OptiScaler.dll") == nullptr)
+        return probe;
+
     wchar_t buf[64] {};
     for (const std::filesystem::path &ini_path : optiscaler_ini_candidates())
     {
@@ -11257,21 +11262,29 @@ ngx_reflex::ConflictProbe optiscaler_reflex_conflict_probe()
         if (!std::filesystem::exists(ini_path, error))
             continue;
 
-        DWORD len = GetPrivateProfileStringW(
-            L"FrameGen", L"Enabled", L"", buf, static_cast<DWORD>(std::size(buf)),
-            ini_path.c_str());
-        if (ngx_reflex::parse_optiscaler_fg_enabled(
-                buf, static_cast<std::size_t>(len), std::size(buf)))
+        wchar_t enabled_buf[64] {};
+        const DWORD enabled_len = GetPrivateProfileStringW(
+            L"FrameGen", L"Enabled", L"", enabled_buf,
+            static_cast<DWORD>(std::size(enabled_buf)), ini_path.c_str());
+        const bool fg_enabled = ngx_reflex::parse_optiscaler_fg_enabled(
+            enabled_buf, static_cast<std::size_t>(enabled_len), std::size(enabled_buf));
+        const bool fg_inactive = ngx_reflex::parse_optiscaler_fg_enabled_inactive(
+            enabled_buf, static_cast<std::size_t>(enabled_len), std::size(enabled_buf));
+        if (fg_enabled)
             probe.optiscaler_fg_enabled = true;
 
-        len = GetPrivateProfileStringW(
-            L"FrameGen", L"FGOutput", L"", buf, static_cast<DWORD>(std::size(buf)),
-            ini_path.c_str());
-        if (ngx_reflex::parse_optiscaler_fg_output_active(
-                buf, static_cast<std::size_t>(len), std::size(buf)))
-            probe.optiscaler_fg_output_active = true;
+        // 2026-12-21：Enabled 显式为 auto/false/0/off/no 时 FG 未启用，忽略残留 FGOutput。
+        if (!fg_inactive)
+        {
+            const DWORD len = GetPrivateProfileStringW(
+                L"FrameGen", L"FGOutput", L"", buf, static_cast<DWORD>(std::size(buf)),
+                ini_path.c_str());
+            if (ngx_reflex::parse_optiscaler_fg_output_active(
+                    buf, static_cast<std::size_t>(len), std::size(buf)))
+                probe.optiscaler_fg_output_active = true;
+        }
 
-        len = GetPrivateProfileStringW(
+        const DWORD len = GetPrivateProfileStringW(
             L"Framerate", L"FramerateLimit", L"0", buf, static_cast<DWORD>(std::size(buf)),
             ini_path.c_str());
         if (ngx_reflex::parse_optiscaler_framerate_limit(
@@ -17247,7 +17260,8 @@ void install_context_hooks(ID3D11DeviceContext *context)
     // 2026-12-20（Phase 2B）：Ffx12FrameGen && Ffx12FrameGenHudless 同样需要追踪后缓冲绑定。
     // 不因本功能挂回 PSSetShaderResources / PSSetConstantBuffers / RSSetViewports 三个高频钩子。
     const bool need_hudless_rtv_hook =
-        g_config.ffx12_frame_gen && g_config.ffx12_frame_gen_hudless;
+        g_config.ffx12_frame_gen && g_config.ffx12_frame_gen_hudless &&
+        ffx12::backend() == ffx12::BackendKind::Native;
     if (!release_on_demand_minimal || g_config.nameplate_overlay_split || need_hudless_rtv_hook)
     {
         patches.emplace_back(k_idx_om_set_render_targets,
@@ -19109,18 +19123,23 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
 #endif
             };
             bool dlssg_streamline_allowed = false;
+            // 2026-12-21：无条件幂等落位后端选择（Ffx12Backend=auto 时按适配器决定），
+            // 供下方后端专属帧生成路由（NGX=DLSS-G / native=FSRFG）判断。
+            route_from_d3d11_device(d11_dev);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
             if (g_config.ngx_dlssg_on)
             {
-                // 幂等路由，确保 backend() 与 g_adapter_vendor 已落位后再做唯一一次预检。
-                route_from_d3d11_device(d11_dev);
                 dlssg_streamline_allowed = ngx_dlssg::precheck_allow();
                 if (!dlssg_streamline_allowed)
                     ngx::set_dlssg_shared_input(false);
             }
 #endif
-            // 与 Streamline 互斥：NgxDlssg 生效时不启用 FFX FrameGen 交换链。
-            const bool want_fg = g_config.ffx12_frame_gen && !dlssg_streamline_allowed;
+            // 2026-12-21：默认情况下 NGX 后端帧生成只走 DLSS-G，FFX（native）超分后端只走 FSRFG。
+            const bool backend_is_native = (ffx12::backend() == ffx12::BackendKind::Native);
+            const bool want_fg =
+                g_config.ffx12_frame_gen && backend_is_native && !dlssg_streamline_allowed;
+            if (g_config.ffx12_frame_gen && !backend_is_native && !dlssg_streamline_allowed)
+                LOG_INFO(blog::cat::core, "ffx12_frame_gen skipped reason=ngx_backend");
             cb.enable_frame_gen = want_fg;
             cb.enable_hudless = want_fg && g_config.ffx12_frame_gen_hudless;
             cb.fg_dll_dir = g_module_dir.wstring();
@@ -19239,6 +19258,20 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             if (!handled_proxy && (g_config.ffx12_d3d12_swapchain || want_fg))
             {
                 // 普通非 Streamline 代理（既有路径，或 Streamline 失败/预检拒绝后的重试）。
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+                if (ffx12::backend() == ffx12::BackendKind::Ngx && ngx_reflex::requested())
+                {
+                    cb.reflex.on_present_pre = [](void *real_sc) {
+                        ngx_reflex::on_present_pre(real_sc);
+                    };
+                    cb.reflex.on_present_post = [](void *real_sc, std::int32_t present_hr) {
+                        ngx_reflex::on_present_post(real_sc, present_hr);
+                    };
+                    cb.reflex.on_resize = [](void *real_sc) {
+                        ngx_reflex::on_resize(real_sc);
+                    };
+                }
+#endif
                 d3d12_proxy::CreateResult res {};
                 HRESULT proxy_hr = E_FAIL;
                 {
@@ -20479,8 +20512,10 @@ void initialize()
                 LOG_DEBUG(blog::cat::upscale, "ffx12_camera_hook_rejected rva=" +
                     hex64(hook_cfg.camera_rva));
         }
-        // 2026-12-20（FSR 4.0.2 MLFI 相机位姿）：原生 FG 开启时一并安装 proj_setter 钩子以获取真实相机位姿。
-        const bool want_proj_for_fg = (g_config.ffx12_d3d12_swapchain && g_config.ffx12_frame_gen);
+        // 2026-12-21：Ffx12FrameGen=1 隐含启用 D3D12 代理，不再要求同时设 Ffx12D3D12SwapChain=1；
+        // 显式 Ffx12Backend=ngx 时跳过 FSRFG 专用的 proj_setter 钩子。
+        const bool want_proj_for_fg =
+            g_config.ffx12_frame_gen && (ffx12::backend() == ffx12::BackendKind::Native);
         if (g_config.ffx12_projection_hook || want_proj_for_fg)
         {
             if (il2cpp_callsite::install_projection_setter(exe_base, hook_cfg))

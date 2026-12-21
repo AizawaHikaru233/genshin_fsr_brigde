@@ -2,6 +2,7 @@
 
 #include <Windows.h>
 #include <d3d11.h>
+#include <d3d12.h>
 #include <dxgi.h>
 #include <wrl/client.h>
 
@@ -200,7 +201,7 @@ struct ResolvedApi
 
 std::mutex g_mutex;
 ResolvedApi g_api;                 // 仅持 g_mutex 访问；激活成功时写入一次
-ComPtr<ID3D11Device> g_device;     // 仅持 g_mutex 访问；退出时无锁 Detach()
+ComPtr<IUnknown> g_device;         // 仅持 g_mutex 访问；D3D11/D3D12 设备均以 IUnknown 传递；退出时无锁 Detach()
 FrameState g_frame;                // 仅持 g_mutex 访问
 LatchState g_latch;                // 仅持 g_mutex 访问
 bool g_sleep_mode_enabled = false; // 仅持 g_mutex 访问
@@ -230,7 +231,7 @@ struct FailurePlan
     int rc = 0;
     unsigned long crash = 0;
     bool do_disable_sleep_mode = false;
-    ComPtr<ID3D11Device> device;
+    ComPtr<IUnknown> device;
     PFN_NvAPI_D3D_SetSleepMode set_sleep_mode = nullptr;
 };
 
@@ -300,6 +301,36 @@ bool resolve_symbols(PFN_QueryInterface query, ResolvedApi &api, unsigned long &
     return query_crash == 0 && api.initialize != nullptr && api.set_sleep_mode != nullptr &&
            api.get_sleep_status != nullptr && api.sleep != nullptr &&
            api.set_latency_marker != nullptr;
+}
+
+// 2026-12-21：兼容原生 D3D11 交换链与 D3D12SwapChainProxy 的真实 D3D12 交换链。
+// 优先查 ID3D11Device（原生路径零变化），失败时再查 ID3D12Device。
+HRESULT query_swapchain_device(
+    IDXGISwapChain *sc, ComPtr<IUnknown> &out_device, const char *&out_api)
+{
+    out_device.Reset();
+    out_api = "none";
+    if (sc == nullptr)
+        return E_INVALIDARG;
+    ComPtr<ID3D11Device> d11;
+    HRESULT hr = sc->GetDevice(
+        __uuidof(ID3D11Device), reinterpret_cast<void **>(d11.GetAddressOf()));
+    if (SUCCEEDED(hr) && d11)
+    {
+        out_device = d11;
+        out_api = "d3d11";
+        return S_OK;
+    }
+    ComPtr<ID3D12Device> d12;
+    hr = sc->GetDevice(
+        __uuidof(ID3D12Device), reinterpret_cast<void **>(d12.GetAddressOf()));
+    if (SUCCEEDED(hr) && d12)
+    {
+        out_device = d12;
+        out_api = "d3d12";
+        return S_OK;
+    }
+    return FAILED(hr) ? hr : E_FAIL;
 }
 
 bool try_arm(void *swapchain)
@@ -382,11 +413,11 @@ bool try_arm(void *swapchain)
         }
     };
 
-    // 4) 从交换链取 D3D11 设备：局部 ComPtr + GetAddressOf()，禁止 &g_device。
-    ComPtr<ID3D11Device> next;
+    // 4) 从交换链取 D3D11/D3D12 设备：局部 ComPtr + GetAddressOf()，禁止 &g_device。
+    ComPtr<IUnknown> next;
+    const char *device_api = "none";
     IDXGISwapChain *const sc = static_cast<IDXGISwapChain *>(swapchain);
-    const HRESULT get_device_hr = sc->GetDevice(
-        __uuidof(ID3D11Device), reinterpret_cast<void **>(next.GetAddressOf()));
+    const HRESULT get_device_hr = query_swapchain_device(sc, next, device_api);
     if (FAILED(get_device_hr) || !next)
     {
         release_initialized_api();
@@ -443,7 +474,7 @@ bool try_arm(void *swapchain)
     // !g_exiting && g_yielded 时锁外撤销刚设置的驱动 sleep mode 并释放已初始化 API。
     bool exiting = false;
     bool yielded = false;
-    ComPtr<ID3D11Device> old_device;
+    ComPtr<IUnknown> old_device;
     {
         std::lock_guard lock(g_mutex);
         exiting = g_exiting.load(std::memory_order_acquire);
@@ -476,6 +507,7 @@ bool try_arm(void *swapchain)
 
     std::string armed = "ngx_reflex armed mode=";
     armed += boost ? "boost" : "on";
+    armed += std::string(" api=") + device_api;
     armed += " set_sleep_rc=0 status_rc=" + std::to_string(status_rc);
     armed += " low_lat=" + std::to_string(low_lat);
     armed += " vrr=" + std::to_string(fs_vrr);
@@ -488,10 +520,10 @@ bool rebind_device(void *swapchain)
 {
     if (swapchain == nullptr)
         return false;
-    ComPtr<ID3D11Device> next;
+    ComPtr<IUnknown> next;
+    const char *device_api = "none";
     IDXGISwapChain *const sc = static_cast<IDXGISwapChain *>(swapchain);
-    const HRESULT hr = sc->GetDevice(
-        __uuidof(ID3D11Device), reinterpret_cast<void **>(next.GetAddressOf()));
+    const HRESULT hr = query_swapchain_device(sc, next, device_api);
     if (FAILED(hr) || !next)
     {
         FailurePlan plan {};
@@ -524,7 +556,7 @@ bool rebind_device(void *swapchain)
         return false;
     }
 
-    ComPtr<ID3D11Device> old_device;
+    ComPtr<IUnknown> old_device;
     bool keep_armed = false;
     {
         std::lock_guard lock(g_mutex);
@@ -738,7 +770,7 @@ void on_present_post(void *swapchain, std::int32_t present_hr) noexcept
     FailurePlan failure {};
     bool should_sleep = false;
     PFN_NvAPI_D3D_Sleep sleep_fn = nullptr;
-    ComPtr<ID3D11Device> sleep_device;
+    ComPtr<IUnknown> sleep_device;
     {
         std::lock_guard lock(g_mutex);
         if (!g_armed.load(std::memory_order_relaxed) || g_exiting.load(std::memory_order_relaxed))

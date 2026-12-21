@@ -146,6 +146,25 @@ inline bool parse_optiscaler_fg_enabled(const wchar_t *buf, std::size_t count, s
            span_equals_ascii_ci(buf, first, last, L"yes");
 }
 
+// 2026-12-21：OptiScaler v0.9+ 的 [FrameGen] Enabled 显式为 auto/false/0/off/no 时，
+// 启动期 FG 处于关闭状态，不应被 ini 中残留的 FGOutput（如 Nukems）误判为冲突而退让。
+// 缺键或空串（旧版 OptiScaler.ini 无 Enabled 键）以及非法/截断值一律返回 false（保守继续检查 FGOutput）。
+inline bool parse_optiscaler_fg_enabled_inactive(
+    const wchar_t *buf, std::size_t count, std::size_t buf_cap) noexcept
+{
+    if (buf == nullptr || buf_cap < 2 || count == 0 || count >= buf_cap - 1)
+        return false;
+    std::size_t first = 0;
+    std::size_t last = 0;
+    if (!trimmed_span(buf, count, buf_cap, first, last))
+        return false;
+    return span_equals_ascii_ci(buf, first, last, L"auto") ||
+           span_equals_ascii_ci(buf, first, last, L"false") ||
+           span_equals_ascii_ci(buf, first, last, L"0") ||
+           span_equals_ascii_ci(buf, first, last, L"off") ||
+           span_equals_ascii_ci(buf, first, last, L"no");
+}
+
 // [FrameGen] FGOutput：缺键/空串/空白/auto/nofg（大小写无关）视为无 FrameGen 冲突；
 // 其余任何非空值（dlssg/dlssgWithNvngx/fsrfg/xefg/...）视为启用并退让。
 inline bool parse_optiscaler_fg_output_active(
