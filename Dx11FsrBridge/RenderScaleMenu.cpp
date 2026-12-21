@@ -16,6 +16,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "detours.h"
@@ -40,6 +41,7 @@ constexpr std::array<const wchar_t *, 9> k_native_labels {
 std::array<std::wstring, 9> g_bridge_labels {
     L"0.5", L"0.6", L"0.7", L"0.8", L"0.9", L"1.0", L"1.2", L"1.5", L"2.0"
 };
+RenderScaleBackend g_render_scale_backend = RenderScaleBackend::Native;
 
 constexpr std::array<float, 9> k_native_scales {
     0.6f, 0.8f, 0.9f, 1.0f, 1.1f, 1.2f, 1.3f, 1.4f, 1.5f
@@ -992,6 +994,224 @@ std::wstring format_render_scale_label(float scale)
     return out.str();
 }
 
+// 2026-12-22（派蒙图像菜单）：按当前超分技术给渲染精度档位命名，并在切换 AA 时
+// 按“相同档位名”自动选择新后端对应的档位。
+// 依据各 SDK 的质量档名与比例：
+//   DLSS：DLAA(1.0) / Ultra Quality(1.3) / Quality(1.5) / Balanced(1.7) /
+//         Performance(2.0) / Ultra Performance(3.0)
+//   FSR ：Native AA(1.0；AMD 官方名，社区常称 FSR AA) / Quality(1.5) / Balanced(1.7) /
+//         Performance(2.0) / Ultra Performance(3.0)
+//   XeSS：Native Anti-Aliasing(1.0，这里写 XeSS Native AA) / Ultra Quality Plus(1.3) /
+//         Ultra Quality(1.5) / Quality(1.7) / Balanced(2.0) / Performance(2.3) /
+//         Ultra Performance(3.0)
+// 现有 9 档数值保持不变；括号内保留实际渲染比例，便于区分 0.8/0.9 等非标准档。
+enum class RenderMode
+{
+    Native,
+    AA,
+    UltraQualityPlus,
+    UltraQuality,
+    Quality,
+    Balanced,
+    Performance,
+    UltraPerformance,
+    Supersample,
+    Custom
+};
+
+RenderMode render_mode_for_scale(float scale, RenderScaleBackend backend)
+{
+    if (!std::isfinite(scale) || scale <= 0.0f)
+        return RenderMode::Custom;
+    if (scale > 1.0f + 0.0001f)
+        return RenderMode::Supersample;
+    if (backend == RenderScaleBackend::Native)
+        return RenderMode::Native;
+    const float ratio = 1.0f / scale;
+    switch (backend)
+    {
+    case RenderScaleBackend::Dlss:
+        if (ratio > 2.0f)
+            return RenderMode::UltraPerformance;
+        if (ratio > 1.7f)
+            return RenderMode::Performance;
+        if (ratio > 1.5f)
+            return RenderMode::Balanced;
+        if (ratio > 1.3f)
+            return RenderMode::Quality;
+        if (ratio > 1.0f + 0.0001f)
+            return RenderMode::UltraQuality;
+        return RenderMode::AA;
+    case RenderScaleBackend::Fsr:
+        if (ratio > 2.5f)
+            return RenderMode::UltraPerformance;
+        if (ratio > 1.85f)
+            return RenderMode::Performance;
+        if (ratio > 1.6f)
+            return RenderMode::Balanced;
+        if (ratio >= 1.25f)
+            return RenderMode::Quality;
+        return RenderMode::AA;
+    case RenderScaleBackend::Xess:
+        if (ratio > 2.0f)
+            return RenderMode::UltraPerformance;
+        if (ratio > 1.7f)
+            return RenderMode::Balanced;
+        if (ratio > 1.5f)
+            return RenderMode::Quality;
+        if (ratio > 1.3f)
+            return RenderMode::UltraQuality;
+        if (ratio > 1.0f + 0.0001f)
+            return RenderMode::UltraQualityPlus;
+        return RenderMode::AA;
+    default:
+        return RenderMode::Native;
+    }
+}
+
+const wchar_t *render_mode_name(RenderMode mode, RenderScaleBackend backend)
+{
+    switch (mode)
+    {
+    case RenderMode::Native:
+        return L"原生";
+    case RenderMode::AA:
+        switch (backend)
+        {
+        case RenderScaleBackend::Dlss:
+            return L"DLAA";
+        case RenderScaleBackend::Fsr:
+            return L"Native AA";
+        case RenderScaleBackend::Xess:
+            return L"XeSS Native AA";
+        default:
+            return L"原生";
+        }
+    case RenderMode::UltraQualityPlus:
+        return L"超高质量+";
+    case RenderMode::UltraQuality:
+        return L"超高质量";
+    case RenderMode::Quality:
+        return L"质量";
+    case RenderMode::Balanced:
+        return L"平衡";
+    case RenderMode::Performance:
+        return L"性能";
+    case RenderMode::UltraPerformance:
+        return L"超性能";
+    case RenderMode::Supersample:
+        return L"超采样";
+    default:
+        return L"";
+    }
+}
+
+std::wstring format_render_scale_label_for_backend(float scale, RenderScaleBackend backend)
+{
+    if (!std::isfinite(scale) || scale <= 0.0f)
+        return format_render_scale_label(scale);
+    const RenderMode mode = render_mode_for_scale(scale, backend);
+    if (mode == RenderMode::Custom)
+        return format_render_scale_label(scale);
+    return std::wstring(render_mode_name(mode, backend)) + L" (" +
+           format_render_scale_label(scale) + L")";
+}
+
+void apply_render_scale_labels_locked(RenderScaleBackend backend)
+{
+    g_render_scale_backend = backend;
+    log_line("render_scale_backend=" + std::to_string(static_cast<int>(backend)));
+    for (std::size_t i = 0; i < g_bridge_labels.size(); ++i)
+    {
+        g_bridge_labels[i] = format_render_scale_label_for_backend(g_render_scales[i], backend);
+        g_label_replacements[i].store(nullptr, std::memory_order_release);
+    }
+}
+
+void set_render_scale_backend(RenderScaleBackend backend)
+{
+    std::lock_guard lock(g_replacement_mutex);
+    apply_render_scale_labels_locked(backend);
+}
+
+std::wstring render_scale_label_for_index(int index)
+{
+    std::lock_guard lock(g_replacement_mutex);
+    if (index < 0 || index >= static_cast<int>(g_bridge_labels.size()))
+        return {};
+    return g_bridge_labels[static_cast<std::size_t>(index)];
+}
+
+int render_scale_target_index(int current_index, RenderScaleBackend old_backend,
+                              RenderScaleBackend new_backend)
+{
+    if (current_index < 0 || current_index >= static_cast<int>(g_render_scales.size()) ||
+        old_backend == new_backend || new_backend == RenderScaleBackend::Native)
+        return current_index;
+    const float current_scale = g_render_scales[static_cast<std::size_t>(current_index)];
+    const RenderMode mode = render_mode_for_scale(current_scale, old_backend);
+    if (mode == RenderMode::Custom || mode == RenderMode::Native ||
+        mode == RenderMode::Supersample)
+        return current_index;
+    RenderMode target_mode = mode;
+    // 目标后端没有同名档位时，退到最接近的档位名。
+    if (new_backend == RenderScaleBackend::Xess && target_mode == RenderMode::Performance)
+        target_mode = RenderMode::Balanced;
+    if (new_backend == RenderScaleBackend::Dlss && target_mode == RenderMode::UltraQualityPlus)
+        target_mode = RenderMode::UltraQuality;
+    if (new_backend == RenderScaleBackend::Fsr &&
+        (target_mode == RenderMode::UltraQualityPlus || target_mode == RenderMode::UltraQuality))
+        target_mode = RenderMode::Quality;
+    int best = current_index;
+    float best_distance = 1.0e9f;
+    for (std::size_t i = 0; i < g_render_scales.size(); ++i)
+    {
+        if (render_mode_for_scale(g_render_scales[i], new_backend) != target_mode)
+            continue;
+        const float distance = std::fabs(g_render_scales[i] - current_scale);
+        if (distance < best_distance - 1.0e-6f)
+        {
+            best_distance = distance;
+            best = static_cast<int>(i);
+        }
+    }
+    return best;
+}
+
+void select_render_scale_index(int index)
+{
+    if (index < 0 || index >= static_cast<int>(g_render_scales.size()))
+        return;
+    g_selected_index.store(index, std::memory_order_release);
+    save_selection_cache(index);
+    log_line("render_scale_auto_selected index=" + std::to_string(index) +
+             " scale=" + std::to_string(g_render_scales[static_cast<std::size_t>(index)]));
+}
+
+int switch_render_scale_backend(RenderScaleBackend backend)
+{
+    const int current_index = g_selected_index.load(std::memory_order_acquire);
+    int target_index = current_index;
+    RenderScaleBackend old_backend = RenderScaleBackend::Native;
+    {
+        std::lock_guard lock(g_replacement_mutex);
+        old_backend = g_render_scale_backend;
+        if (old_backend != backend && current_index >= 0)
+            target_index = render_scale_target_index(current_index, old_backend, backend);
+        apply_render_scale_labels_locked(backend);
+    }
+    if (target_index >= 0 && target_index != current_index)
+    {
+        select_render_scale_index(target_index);
+        log_line("render_scale_backend_switch from=" + std::to_string(static_cast<int>(old_backend)) +
+                 " to=" + std::to_string(static_cast<int>(backend)) +
+                 " from_index=" + std::to_string(current_index) +
+                 " to_index=" + std::to_string(target_index));
+        return target_index;
+    }
+    return -1;
+}
+
 bool parse_render_scale_scales(const std::wstring &raw, std::array<float, 9> &out)
 {
     std::array<float, 9> parsed {};
@@ -1427,7 +1647,8 @@ void initialize_render_scale_menu(HMODULE bridge_module, render_scale_menu_log_f
     }
     g_render_scales = chosen;
     for (std::size_t i = 0; i < g_bridge_labels.size(); ++i)
-        g_bridge_labels[i] = format_render_scale_label(g_render_scales[i]);
+        g_bridge_labels[i] =
+            format_render_scale_label_for_backend(g_render_scales[i], g_render_scale_backend);
     g_shutdown_requested.store(false, std::memory_order_release);
     if (const HANDLE thread = CreateThread(nullptr, 0, initialize_menu, nullptr, 0, nullptr))
         CloseHandle(thread);

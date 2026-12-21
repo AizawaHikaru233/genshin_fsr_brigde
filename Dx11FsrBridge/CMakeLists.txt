@@ -192,6 +192,7 @@ add_library(Dx11FsrBridge SHARED
     #    2026-11-23（审核 R7）：本 TU 改为**由 option 门控**，见下方 target_sources。
     Dx11FsrBridge.rc
     RenderScaleMenu.cpp
+    PaimonImageMenuRuntime.cpp
     Fsr2FamilyTakeover.cpp
     Il2CppCallSiteHook.cpp
     TransparentJitterHook.cpp

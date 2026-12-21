@@ -11,6 +11,7 @@
 #include <dxgi1_6.h>
 #include <detours/detours.h>
 #include "RenderScaleMenu.h"
+#include "PaimonImageMenuRuntime.h"
 #include "Fsr2FamilyTakeover.h"
 #include "Il2CppCallSiteHook.h"
 #include "TransparentJitterHook.h"
@@ -717,6 +718,10 @@ struct RouteSnapshot
     std::string vendor_label;
     std::string sdk_path;
     std::string backend_auto_note;
+    // 2026-12-22（派蒙 AA 选项）：供能力检测复用同一份适配器信息，避免另起一套 DXGI 探测。
+    std::uint32_t vendor_id = 0;
+    std::uint32_t device_id = 0;
+    std::wstring description;
 };
 
 // ⚠️ 生命周期：本快照**只发布一次**（进程内），旧快照**不释放**，生命周期等于进程
@@ -19667,7 +19672,8 @@ static void record_adapter_info(std::uint32_t vendor, std::uint32_t device_id, c
         if (g_route_snapshot.load(std::memory_order_relaxed) == nullptr)
         {
             RouteSnapshot *const snapshot =
-                new (std::nothrow) RouteSnapshot {gpu_name, vendor_label, sdk_path, backend_auto_note};
+                new (std::nothrow) RouteSnapshot {gpu_name, vendor_label, sdk_path, backend_auto_note,
+                                                  vendor, device_id, desc};
             if (snapshot != nullptr)
             {
                 g_route_snapshot.store(snapshot, std::memory_order_release);
@@ -19724,12 +19730,23 @@ static std::string resolve_backend_auto(std::uint32_t vendor, std::uint32_t devi
     if (g_backend_auto_resolved.exchange(true, std::memory_order_acq_rel))
         return {};
     resolved_out = true;
-    const bool want_ngx = gpu_pick::supports_dlss(vendor, device_id, desc);
+    bool want_ngx = gpu_pick::supports_dlss(vendor, device_id, desc);
+    // 2026-12-22（派蒙 AA 切换）：AA=FSR 4/SMAA 时，auto 不能按显卡型号选成 NGX，
+    // 否则桥会把本应自己跑的 FSR4 交给 OptiScaler 的 NGX 代理；AA=DLSS/XeSS/FSR4 INT8 才走 NGX。
+    const int paimon_aa_pref = paimon_aa_backend_preference();
+    if (paimon_aa_pref == 1)
+        want_ngx = false;
+    else if (paimon_aa_pref == 2)
+        want_ngx = true;
     // 厂商文字由调用方传入（就是即将写进同一份快照的那一份），不再自己 snprintf + narrow
     // 一遍：同一事实两套口径迟早会漂（AGENTS.md §五.2）。
     // 摘要里也不再重复打印 GPU 型号 —— 焦点框的 "  GPU : <型号> (vendor=0x…)" 已经打过。
-    const std::string note = std::string("auto=") + (want_ngx ? "ngx" : "native") +
+    std::string note = std::string("auto=") + (want_ngx ? "ngx" : "native") +
         " vendor=" + vendor_label;
+    if (paimon_aa_pref == 1)
+        note += " paimon_aa=native";
+    else if (paimon_aa_pref == 2)
+        note += " paimon_aa=ngx";
     // ★ 2026-11-14（审查：发布窗口）：本函数原先在这里就做 set_backend 与打日志，
     //   而调用方要等它返回后才发布快照 ⇒ 中间夹着一次文件 I/O（日志落盘），窗口可达毫秒级。
     //   并发 draw 线程若恰在此刻首次进入 log_focus_block，会读到 nullptr 打出
@@ -20684,6 +20701,56 @@ void final_shutdown()
         });
 }
 
+// 2026-12-22（派蒙 AA 选项能力检测）：把当前 GPU/后端实际可用的超分选项打包给派蒙菜单。
+// 位定义：1=SMAA（始终可用），2=DLSS，4=FSR 4（桥自带 FFX12），8=FSR 4 INT8（OptiScaler），
+//         16=XeSS（OptiScaler）。
+// 依据：
+//   - DLSS：复用 gpu_pick::supports_dlss() 的 RTX 判据；
+//   - FSR 4（原生）：FFX12 实际匹配到的 SDK 版本为 4.x 才可用；N 卡会回落到 3.1.x，
+//     因此不会把原生 FSR 4 显示给 N 卡；版本尚未可用时仅在 AMD 上保留（由后端再判）；
+//   - FSR 4 INT8 / XeSS：需要 OptiScaler 及其对应运行时文件，文件缺失时隐藏。
+// 这些是**预判**：真正运行仍由各后端自身 fail-open 处理，预判错只会少一个选项。
+// ★ 必须定义在**所有匿名 namespace 之外**（与 DllMain 同理）：否则只有内部链接，
+//   PaimonImageMenuRuntime.cpp 链接时报 unresolved external symbol（2026-12-22 CI 实测）。
+std::uint32_t paimon_aa_capability_mask()
+{
+    std::uint32_t mask = 1u;
+    const RouteSnapshot *const route = g_route_snapshot.load(std::memory_order_acquire);
+    std::uint32_t vendor = 0;
+    std::uint32_t device_id = 0;
+    std::wstring description;
+    if (route != nullptr)
+    {
+        vendor = route->vendor_id;
+        device_id = route->device_id;
+        description = route->description;
+    }
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    if (route != nullptr && gpu_pick::supports_dlss(vendor, device_id, description))
+        mask |= 2u;
+#endif
+    const char *const matched = ffx12::matched_version_name();
+    const bool version_known = matched != nullptr && matched[0] != '?' && matched[0] != '\0';
+    if ((version_known && matched[0] == '4') || (!version_known && vendor == 0x1002u))
+        mask |= 4u;
+
+    const auto exists = [](const std::filesystem::path &path)
+    {
+        std::error_code ec;
+        return std::filesystem::exists(path, ec) && !ec;
+    };
+    const std::filesystem::path opti_dir = std::filesystem::path(optiscaler_ini_path()).parent_path();
+    const bool opti_present = exists(opti_dir / L"OptiScaler.ini") && exists(opti_dir / L"OptiScaler.dll");
+    if (opti_present && exists(opti_dir / L"amd_fidelityfx_upscaler_dx12.dll"))
+        mask |= 8u;
+    if (opti_present && (exists(opti_dir / L"libxess.dll") || exists(opti_dir / L"libxess_dx11.dll")))
+        mask |= 16u;
+#if !defined(DX11FSRBRIDGE_ENABLE_NGX)
+    mask &= ~(2u | 8u | 16u);
+#endif
+    return mask;
+}
+
 // ⚠️ DllMain 必须留在**全局作用域**：放进匿名命名空间会变成内部链接，
 // 链接器就找不到它，转而使用 CRT 的 dll_dllmain_stub.obj 里的空实现——
 // 表现为 DLL 体积骤降（575KB → 77KB）且桥完全不工作（initialize 从不执行），
@@ -20706,8 +20773,13 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         DisableThreadLibraryCalls(module);
         initialize_once();
         if (g_active)
+        {
             initialize_render_scale_menu(module, &log_line, g_config.render_scale_menu,
                                          &provide_fsr2_render_rva, &g_config.render_scale_scales);
+            initialize_paimon_image_menu(module, &log_line, g_config.paimon_image_menu,
+                                         g_config.paimon_fps_menu, g_config.paimon_aa_menu,
+                                         g_config.paimon_reshade_menu);
+        }
         // 注册到 CRT 退出流程：进程正常退出时在这里做真正的资源释放。
         // 注册失败不致命（退化为"交给 OS 回收"，与旧行为一致）。
         std::atexit(&final_shutdown);
@@ -20715,6 +20787,7 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
     else if (reason == DLL_PROCESS_DETACH)
     {
         request_render_scale_menu_shutdown();
+        request_paimon_image_menu_shutdown();
         // 2026-11-23（诊断探针）：DETACH 体第一行。本行有输出 = DETACH 确实被调用过；
         // 与 atexit_final_* 的时间戳合起来，可核对"DETACH 体在前、atexit 在后"这一顺序。
         tjtrace::write("detach_enter", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
@@ -20753,6 +20826,7 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
             uninstall_exit_process_hook();
 #endif
             uninstall_swapchain_detour_hooks();
+            detach_paimon_image_menu_hooks();
             d3d12_proxy::detach_on_process_exit();
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
             ngx_reflex::shutdown();
