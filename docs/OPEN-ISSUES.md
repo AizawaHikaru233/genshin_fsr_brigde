@@ -6,7 +6,7 @@
 > 条目关闭后直接删除；要留结论就移入文末「已解决」，并注明解决它的提交。
 > **章节号一经分配不再复用** —— 条目删除后编号留空（例如 13 之后直接是 16），因为代码注释按编号引用，重编号会让旧注释指向错误条目。
 
-最后更新：2026-12-21
+最后更新：2026-12-22
 
 > 本文用 E0–E3 标注证据强度：E0 静态阅读 / E1 离线可复现实验 / E2 实机运行日志 / E3 玩家侧反馈。
 
@@ -217,6 +217,32 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 **推进需要什么**：1) 先决定是否做 `.dds↔.gdds` 回退并准备真实 GDDS 样本；2) 做 GPU 计数器/同分辨率 A/B 证明性能后果；3) 多设备/淘汰/observe 回归按需补 E2；4) 评估 `ActiveRemove` 重复扫描与 `EnqueueLoad` 早退终态是否单独改；5) 如需验证 `[stat]`，先找到可正常退出的测试路径。
 
 **相关代码位置**：`TextureLoader/TextureLoader.cpp`（`ReplacementEntry::load_states`、`FindLoadState` / `LoadStateBlocksDevice` / `SetLoadState`、`ExecuteLoadTask`、`HookCreateTexture2D`、`HookSetShaderResourcesCommon`、`EnqueueLoad`）、`TextureLoader/mod_ini.cpp`、`TextureLoader/dds_loader.cpp`、`TextureLoader/ARCHITECTURE.md`。
+
+---
+
+## 23. 派蒙图像菜单的 ReShade 键盘列尚未实现
+
+**现状**：`PaimonImageMenu` 总门控与 `PaimonFpsMenu` / `PaimonAaMenu` / `PaimonReshadeMenu` 子门控已进入配置键白名单、`scripts/Deploy-Bridge.ps1` 与 `Dx11FsrBridge.package.ini`（均默认 `0`）。运行时目前只实现了帧率行与抗锯齿行；`initialize_paimon_image_menu` 在只开 `PaimonReshadeMenu` 时打印 `reshade_only_unimplemented=1` 并直接返回，不安装任何钩子。
+
+**影响**：设计中的 ReShade 键盘列不在本次改动范围内。开启 `PaimonImageMenu=1` 与 `PaimonReshadeMenu=1` 不会产生任何效果；帧率/抗锯齿行不受影响。
+
+**推进需要什么**：先确定 ReShade 键盘列在产品上的交互（显示什么键位、如何绑定与冲突检测、如何回写 ReShade 配置），再在游戏原生“图像”页增加对应行并接入钩子；同时补充门控启用时的日志与失败回退。
+
+**相关代码位置**：`Dx11FsrBridge/PaimonImageMenuRuntime.cpp`（`initialize_paimon_image_menu` 的 `reshade_only_unimplemented` 分支）、`Dx11FsrBridge/PaimonImageMenu.cpp/.h`（配置键与预览状态）、`scripts/Deploy-Bridge.ps1`、`Dx11FsrBridge/Dx11FsrBridge.package.ini`。
+
+---
+
+## 24. 派蒙 AA 菜单对 OptiScaler 内部超分器的运行时切换与能力检测边界
+
+**现状（2026-12-22，E2：RTX 5080 + 游戏 7.3.0）**：菜单选 AA 时会做三件事：写 `OptiScaler.ini` 的 `[Upscalers] Dx11Upscaler/Dx12Upscaler`、`Fsr4Update`、`Fsr4ForceEnableInt8`；即时切换桥的后端 `ffx12::set_backend`（Native ↔ Ngx）；按当前 GPU/后端刷新渲染精度档位。桥后端切换与 AA 能力过滤是即时的（实机下拉只显示 SMAA / DLSS / FSR 4 INT8 / XeSS，原生 FFX FSR 4 在 RTX 上隐藏）。但 OptiScaler v0.9.5 在启动时读取这些配置；运行中修改 `OptiScaler.ini` 不会更新它内存里的 `Dx11Upscaler` / `Fsr4ForceEnableInt8`，其公开插件 API 也没有设置核心 upscaler 的入口。因此在 DLSS / XeSS / FSR 4 INT8 之间运行时切换时，OptiScaler 实际使用的超分器可能仍是启动时那一项，直到下次启动游戏；桥自带 FFX12（原生 FSR 4 / SMAA）与 NGX 后端之间的切换不受此限。
+
+**能力过滤边界**：原生 FSR 4 按 FFX SDK 实际匹配版本隐藏（RTX 上实测回落到 FSR3.1.6；AMD 上匹配到 4.x 才显示），DLSS 按 `gpu_pick::supports_dlss` 的 RTX 判据；FSR 4 INT8 与 XeSS 目前按 OptiScaler 及其运行时文件（`amd_fidelityfx_upscaler_dx12.dll`、`libxess.dll` / `libxess_dx11.dll`）是否存在来显示，未读取 OptiScaler 内部的逐 GPU 能力判定。文件齐全但 GPU 不支持时仍可能显示。
+
+**影响**：菜单选项、渲染精度标签、桥后端与原生 FSR 4 对 NVIDIA 卡的隐藏/回落可用；OptiScaler 内部超分器在运行时切换不保证立即生效；FSR 4 INT8 / XeSS 的可用性可能比实际更宽。
+
+**推进需要什么**：① 与 OptiScaler 协调稳定的运行时切换或重载配置接口（或在其插件 API 补充核心 upscaler 设置），再让桥在 AA 切换时通知 OptiScaler 并重建 NGX feature；② 如需精确过滤 FSR 4 INT8 / XeSS，接入 OptiScaler 的 GPU 能力检测，或由桥侧实现等价探测。
+
+**相关代码位置**：`Dx11FsrBridge/PaimonImageMenuRuntime.cpp`（`write_aa_mode`、`build_aa_state`、`resolve_available_aa_mode`、`apply_aa_bridge_backend`、`paimon_aa_backend_preference`）、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`paimon_aa_capability_mask`、`optiscaler_ini_path`、`read_optiscaler_output_state`、`resolve_backend_auto`）。
 
 ---
 
