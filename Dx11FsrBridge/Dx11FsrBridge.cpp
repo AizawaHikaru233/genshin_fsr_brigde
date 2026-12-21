@@ -20544,9 +20544,15 @@ void initialize()
                     hex64(hook_cfg.camera_rva));
         }
         // 2026-12-21：Ffx12FrameGen=1 隐含启用 D3D12 代理，不再要求同时设 Ffx12D3D12SwapChain=1；
-        // 显式 Ffx12Backend=ngx 时跳过 FSRFG 专用的 proj_setter 钩子。
-        const bool want_proj_for_fg =
+        // NGX+DLSS-G 同样需要 proj_setter 钩子，以便给 Nukem/FSR3 FG 提供真实相机 fov/near/far。
+        bool want_proj_for_fg =
             g_config.ffx12_frame_gen && (ffx12::backend() == ffx12::BackendKind::Native);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+        // initialize() 在 DLL_PROCESS_ATTACH 时执行，Ffx12Backend=auto 尚未经过设备级路由，
+        // 此时 ffx12::backend() 必为 Native；因此 NGX+DLSS-G 只看 g_config.ngx_dlssg_on。
+        if (g_config.ngx_dlssg_on)
+            want_proj_for_fg = true;
+#endif
         if (g_config.ffx12_projection_hook || want_proj_for_fg)
         {
             if (il2cpp_callsite::install_projection_setter(exe_base, hook_cfg))

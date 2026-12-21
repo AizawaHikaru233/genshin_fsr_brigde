@@ -8,6 +8,7 @@
 
 #include "NgxDlssG.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -37,6 +38,11 @@ void check(bool cond, const char *what, int line)
 bool near_eq(float a, float b)
 {
     return std::fabs(a - b) <= 1e-5f;
+}
+
+bool near_eq_tol(float a, float b, float tol)
+{
+    return std::fabs(a - b) <= tol;
 }
 
 ngx_dlssg::ModeParseResult parse_mode_str(const wchar_t *text)
@@ -670,6 +676,70 @@ void test_build_constants()
         CHECK(near_eq(cd.near_z, 0.01f));
         CHECK(near_eq(cd.far_z, 0.5f));
         CHECK(near_eq(cd.fov_v, 0.3f));
+    }
+
+    // 2026-12-21：reverse-Z 左手系透视投影与逆投影数值、互逆、深度范围与 fallback。
+    {
+        ConstantsInput in {};
+        in.near_z = 0.25f;
+        in.far_z = 6000.0f;
+        in.fov_v = 0.7853981634f;
+        in.display_w = 3840.0f;
+        in.display_h = 2160.0f;
+        const ConstantsData cd = build_constants(in);
+        CHECK(cd.proj_valid);
+        const float aspect = 3840.0f / 2160.0f;
+        const float f = 1.0f / std::tan(0.7853981634f * 0.5f);
+        const float a = 0.25f / (0.25f - 6000.0f);
+        const float b = (0.25f * 6000.0f) / (6000.0f - 0.25f);
+        CHECK(near_eq_tol(cd.proj[0], f / aspect, 1e-4f));
+        CHECK(near_eq_tol(cd.proj[5], f, 1e-4f));
+        CHECK(near_eq_tol(cd.proj[10], a, 1e-6f));
+        CHECK(near_eq_tol(cd.proj[11], 1.0f, 1e-6f));
+        CHECK(near_eq_tol(cd.proj[14], b, 1e-3f));
+        CHECK(near_eq_tol(cd.proj[15], 0.0f, 1e-6f));
+
+        // proj * inv_proj ≈ 单位阵（行主序、行向量）。
+        auto mul = [](const float *lhs, const float *rhs, int r, int c) -> float
+        {
+            float sum = 0.0f;
+            for (int k = 0; k < 4; ++k)
+                sum += lhs[r * 4 + k] * rhs[k * 4 + c];
+            return sum;
+        };
+        for (int r = 0; r < 4; ++r)
+        {
+            for (int c = 0; c < 4; ++c)
+            {
+                const float want = (r == c) ? 1.0f : 0.0f;
+                const float tol = 1e-4f * std::max(1.0f, std::fabs(cd.proj[r * 4 + c]));
+                CHECK(near_eq_tol(mul(cd.proj, cd.inv_proj, r, c), want, tol));
+                const float tol2 = 1e-4f * std::max(1.0f, std::fabs(cd.inv_proj[r * 4 + c]));
+                CHECK(near_eq_tol(mul(cd.inv_proj, cd.proj, r, c), want, tol2));
+            }
+        }
+
+        // 视空间点 (0,0,z) 投影后 depth = (A*z+B)/z：近面=1、远面=0。
+        auto depth_at = [&](float z) -> float
+        {
+            const float zc = z * cd.proj[10] + cd.proj[14];
+            const float wc = z * cd.proj[11] + cd.proj[15];
+            return zc / wc;
+        };
+        CHECK(near_eq_tol(depth_at(0.25f), 1.0f, 1e-4f));
+        CHECK(near_eq_tol(depth_at(6000.0f), 0.0f, 1e-4f));
+
+        // far <= near 时 proj/inv_proj 退回单位阵且 proj_valid=false。
+        ConstantsInput bad = in;
+        bad.far_z = 0.25f;
+        const ConstantsData cdb = build_constants(bad);
+        CHECK(!cdb.proj_valid);
+        for (int i = 0; i < 16; ++i)
+        {
+            const float want = (i == 0 || i == 5 || i == 10 || i == 15) ? 1.0f : 0.0f;
+            CHECK_EQ(cdb.proj[i], want);
+            CHECK_EQ(cdb.inv_proj[i], want);
+        }
     }
 }
 
