@@ -202,6 +202,24 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 ---
 
+## 22. issue #29 后续：TextureLoader 失败终态已落地，但 `.dds↔.gdds` 回退、性能骤降与多设备覆盖仍缺
+
+**现状**：2026-12-21 已把 `TextureLoader` 的加载失败 / `max_texture_side` 跳过改为 per-(hash, device) 终态（`ReplacementEntry::load_states`）：`ExecuteLoadTask` 失败后在 `g_lock` 内按设备记 `Failed`/`Skipped`，只有首次转换在锁外打一行 `[fail]`/`[skip]`；`HookCreateTexture2D` 的 `need_load` 与 `HookSetShaderResourcesCommon` 的 `need_reload` 对终态设备不再 `EnqueueLoad`，绑定时在锁外 `ActiveRemove`，终态 hash 的新原纹理不再 `ActiveAdd`。本机 E2（`EnableTextureLoader=1`，把 Mods 目录的 3345 个 `.dds` 临时改名 `.gdds`）：修前 48.704 s 230,308 条 `[fail]` / 41,461,212 B → 修后 35 条（=35 个不同 hash =35 个 (hash,device) 对，含修前 27 个 hash 全覆盖），日志 11,083 B，无 `[HIT]`/`[srv]`；正常回归（恢复 `.dds`）新 DLL `[HIT]=20`、`[srv]=11`、`[fail]=0`（同场同法旧 DLL 19/10/0）；`max_texture_side=1` 的 skip 分支 17 条 `[skip]` / 17 hash / 无重复。
+
+**仍待解决**：
+1. **`.dds` ↔ `.gdds` 扩展名回退未做**（issue #29 的期望 1）：ini 写 `.dds`、磁盘只有同名 `.gdds` 时现在只是不再重试/刷日志，这些 hash 仍 `bound=0`，mod 不生效。`mod_ini.cpp` 的 `e.dds_path = dir + L"\\" + filename` 仍原样拼路径；本机没有真实 GDDS 样本（复现用的 `.gdds` 只是把 `.dds` 改名，内容仍是 DDS），无法做 E2。推进需先决定是否自动回退（及是否双向），再在解析或加载前探测扩展名存在性，并用真实 GDDS 文件做 E1/E2。
+2. **“GPU 占用与帧率骤降”未复现**：本机修前复现只有日志风暴；`ffx12_instance` 转场后稳态 85.24/s vs 未启用 TextureLoader 基线 86.19/s（−1.1%），没有采 GPU 占用计数器 → NOT VERIFIED。推进需：在报告者相同的 2560×1440 输出 / 2048×1152 渲染或 Windows GPU Engine 计数器下做同场景 A/B；不得把“日志风暴已复现”写成“性能骤降已复现”。
+3. **多设备 / 并发 / 显存淘汰重载 / observe_only 未实机覆盖**：本轮 E2 仅单设备。per-(hash, device) 终态、设备不匹配分支不触碰终态、成功不覆盖终态、淘汰后仍可重载均只有代码审核（E0）；无实机用例。并发同步加载仍可能两个线程各做一次文件 I/O（最多两次，日志只一次），按 D3D11 immediate context 单线程约定接受。
+4. **终态槽位每次绑定仍会重复 `ActiveRemove`**：若同批还有其它成功替换资源使 `g_activeCount>0`，每次绑定仍会对终态 slot 取 `g_activeMutex` 并线性扫（首次已移除后为 no-op）。比修前的同步加载/写盘小得多，属已知取舍；优化需一次性标记或 `ActiveRemove` 前置 `g_activeCount==0` 快返。
+5. **`EnqueueLoad` 早退不置终态**：`!device` / `!loader` / `gdds_enabled=0` / `gdds::Failed()` 的 early return 不写 `load_states`；无日志风暴、无文件 I/O，已知 MINOR，本轮不做。
+6. **`[stat]` 的 `active=0` 未取得**：本轮只能 `stop_game` 强停（进程提升权限，普通关闭请求/输入均不可用），无 `[stat]` 行；`active` 归零/极速通道恢复只有代码与日志推断，标 NOT VERIFIED，缺正常退出条件。
+
+**推进需要什么**：1) 先决定是否做 `.dds↔.gdds` 回退并准备真实 GDDS 样本；2) 做 GPU 计数器/同分辨率 A/B 证明性能后果；3) 多设备/淘汰/observe 回归按需补 E2；4) 评估 `ActiveRemove` 重复扫描与 `EnqueueLoad` 早退终态是否单独改；5) 如需验证 `[stat]`，先找到可正常退出的测试路径。
+
+**相关代码位置**：`TextureLoader/TextureLoader.cpp`（`ReplacementEntry::load_states`、`FindLoadState` / `LoadStateBlocksDevice` / `SetLoadState`、`ExecuteLoadTask`、`HookCreateTexture2D`、`HookSetShaderResourcesCommon`、`EnqueueLoad`）、`TextureLoader/mod_ini.cpp`、`TextureLoader/dds_loader.cpp`、`TextureLoader/ARCHITECTURE.md`。
+
+---
+
 ## 已解决
 
 ### `g_hdr` / `set_hdr` 死状态清理（原 §38 第一组，2026-12-05）

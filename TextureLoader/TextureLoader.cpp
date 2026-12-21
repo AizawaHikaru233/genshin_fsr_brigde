@@ -352,6 +352,27 @@ static void EnqueueLoad(uint32_t hash, std::wstring path, ID3D11Device *device)
 // 原纹理销毁只减 refcount，不释放替换缓存——同 hash 再创建直接复用，避免
 // 反复重载与释放（NVIDIA 驱动对释放路径敏感）。显存压力时由 VramMonitor
 // 淘汰（释放 texture/srv 保留条目，命中时重新加载），进程退出时统一释放。
+// ---------------------------------------------------------------------------
+// 2026-12-21（issue #29）：加载失败 / max_texture_side 跳过的设备级终态
+// ---------------------------------------------------------------------------
+// 本机复现（E2）：3345 个 .dds 临时改名 .gdds 后 48.704 秒 230,308 条 [fail]
+// hr=0x80070002（27 个 hash，均 4,728.7/s，峰 6,715/s，日志 41,461,212 B），
+// [HIT]=0、[srv]=0。失败只打日志、texture 仍为 nullptr ⇒ need_load / need_reload
+// 每次都再 EnqueueLoad（NVIDIA 下 async_load 自动改为 0 → 渲染线程同步重试）。
+// 终态按 (hash, device) 记：一台设备的失败不能挡住另一台；成功/无状态即无条目。
+// 裸指针只做身份比较（同 owner_device：不 AddRef、不解引用）；设备销毁后地址被复用
+// 可能误挡新设备，属已知风险，沿用既有约定。
+enum class LoadState : uint8_t
+{
+    None = 0,
+    Failed = 1,
+    Skipped = 2,
+};
+struct DeviceLoadState
+{
+    ID3D11Device *device;
+    LoadState state;
+};
 struct ReplacementEntry {
     ID3D11Texture2D *texture = nullptr;          // 替换纹理（缓存持有）
     ID3D11ShaderResourceView *srv = nullptr;     // 替换 SRV（缓存持有）
@@ -363,8 +384,48 @@ struct ReplacementEntry {
     DXGI_FORMAT original_format = DXGI_FORMAT_UNKNOWN; // 游戏原纹理格式（CreateTexture2D 时记录）
     DXGI_FORMAT concrete_format = DXGI_FORMAT_UNKNOWN; // 替换纹理原始具体格式（供 TYPELESS 纹理回退视图用）
     UINT original_mips = 0;                       // 游戏原纹理 mip 数（0=未知）
+    std::vector<DeviceLoadState> load_states;    // 只记非 None 的 (hash, device) 终态（2026-12-21 issue #29）
 };
 std::unordered_map<uint32_t, ReplacementEntry> g_replacements;
+
+// 以下 helper 只做指针比较（同 owner_device：不 AddRef、不解引用）。
+// dev == nullptr 表示无法识别设备：Find 返回 None、Blocked 返回 false，让原逻辑照走
+// （EnqueueLoad 用 g_device 兜底，ExecuteLoadTask 再按实际 dev 判）。
+static LoadState FindLoadState(const ReplacementEntry &e, ID3D11Device *dev)
+{
+    if (!dev)
+        return LoadState::None;
+    for (const auto &ls : e.load_states)
+    {
+        if (ls.device == dev)
+            return ls.state;
+    }
+    return LoadState::None;
+}
+static bool LoadStateBlocksDevice(const ReplacementEntry &e, ID3D11Device *dev)
+{
+    return FindLoadState(e, dev) != LoadState::None;
+}
+// state == None → 删除该 dev 的条目（只清当前设备，不抹掉别的设备）；
+// 否则更新/插入该 dev 的 state。无状态/成功即无条目。
+static void SetLoadState(ReplacementEntry &e, ID3D11Device *dev, LoadState state)
+{
+    if (!dev)
+        return;
+    for (auto it = e.load_states.begin(); it != e.load_states.end(); ++it)
+    {
+        if (it->device == dev)
+        {
+            if (state == LoadState::None)
+                e.load_states.erase(it);
+            else
+                it->state = state;
+            return;
+        }
+    }
+    if (state != LoadState::None)
+        e.load_states.push_back({dev, state});
+}
 // 从 Mods 解析出的 [TextureOverride] hash -> dds
 std::unordered_map<uint32_t, TextureOverrideEntry> g_overrides;
 
@@ -955,10 +1016,14 @@ static HRESULT STDMETHODCALLTYPE HookCreateTexture2D(
                            This, g_device);
                 }
                 bool need_load = false;
+                bool terminal_this = false;
                 {
                     std::lock_guard<std::mutex> lk(g_lock);
                     auto &entry = g_replacements[hash];
                     entry.refcount++;
+                    // 2026-12-21（issue #29）：设备不匹配清空分支只清 texture/srv，
+                    // 不碰任何 load_states——终态只能由进程结束清空；若清掉本设备终态，
+                    // 每次新建原纹理都会再次 EnqueueLoad，回到本机复现的日志风暴。
                     if (entry.texture && entry.owner_device && entry.owner_device != This) {
                         if (entry.srv) {
                             RepSrvRemove(entry.srv);
@@ -973,7 +1038,9 @@ static HRESULT STDMETHODCALLTYPE HookCreateTexture2D(
                         entry.mem_bytes = 0;
                         entry.ready_fence = 0;
                     }
-                    need_load = (entry.texture == nullptr);
+                    terminal_this = LoadStateBlocksDevice(entry, This);
+                    // 终态设备即使 texture 为 null 也不再 EnqueueLoad（失败/跳过只尝试一次）。
+                    need_load = (entry.texture == nullptr && !terminal_this);
                     // 记录游戏原纹理格式/mip——用于与替换纹理对比（SRV 视图格式诊断）
                     if (entry.original_format == DXGI_FORMAT_UNKNOWN) {
                         entry.original_format = pDesc->Format;
@@ -1015,7 +1082,10 @@ static HRESULT STDMETHODCALLTYPE HookCreateTexture2D(
                 // 不查活跃数组；hash=0 直接跳过，最多多走一次慢路径。
                 // ⇒ 现有「不进活跃集」是正确的安全取舍，缺的只是可见性（g_trackerAttachFail + [stat]）。
                 if (SUCCEEDED(thr)) {
-                    ActiveAdd(*ppTexture2D);
+                    // 2026-12-21（issue #29）：终态设备的新原纹理不进活跃集，否则 activeCount
+                    // 不归零、极速通道失效；失败前已 ActiveAdd 的那个由绑定的终态分支移除。
+                    if (!terminal_this)
+                        ActiveAdd(*ppTexture2D);
                 }
                 if (need_load) {
                     EnqueueLoad(hash, ov->dds_path, This);
@@ -1043,8 +1113,9 @@ static void ExecuteLoadTask(const AsyncLoadTask &task)
         std::lock_guard<std::mutex> lk(g_lock);
         auto it = g_replacements.find(task.hash);
         if (it == g_replacements.end() ||
-            (it->second.texture && it->second.owner_device == dev))
-            return; // 已在同设备加载或条目已移除
+            (it->second.texture && it->second.owner_device == dev) ||
+            LoadStateBlocksDevice(it->second, dev))
+            return; // 已在同设备加载、该设备已处终态或条目已移除
     }
     TextureLoadResult res;
     HRESULT lhr;
@@ -1057,8 +1128,11 @@ static void ExecuteLoadTask(const AsyncLoadTask &task)
     if (SUCCEEDED(lhr) && res.texture) {
         std::lock_guard<std::mutex> lk(g_lock);
         auto it = g_replacements.find(task.hash);
+        // 2026-12-21（issue #29）：加载期间该 dev 可能已被另一线程置终态；
+        // 此时不能把成功结果写回（进入条件已保证无终态，成功 = 保持无终态）。
         if (it != g_replacements.end() &&
-            (!it->second.texture || it->second.owner_device != dev)) {
+            (!it->second.texture || it->second.owner_device != dev) &&
+            !LoadStateBlocksDevice(it->second, dev)) {
             if (it->second.srv) {
                 RepSrvRemove(it->second.srv);
                 QueueRelease(it->second.srv);
@@ -1087,12 +1161,32 @@ static void ExecuteLoadTask(const AsyncLoadTask &task)
             // 锁内不直接 Release（D3D 回调可能反向等 g_lock）——延迟到渲染线程
             QueueRelease(res.texture);
         }
-    } else if (res.skipped) {
-        // max_texture_side 配置跳过（非错误）——仅 level>=1 记录
-        TL_LOG_IF(1, L"[skip] tex hash=0x%08X dds over max_texture_side", task.hash);
     } else {
-        TL_LOG(L"[fail] tex hash=0x%08X load failed hr=0x%08X dev=%p (%ls)",
-               task.hash, lhr, dev, task.path.c_str());
+        // 2026-12-21（issue #29）：失败 / 跳过在 g_lock 内按设备记终态：
+        // 同一 (hash, device) 只尝试一次，[fail]/[skip] 每个终态至多一行。
+        // 不能拿 texture == nullptr 当门槛：另一设备有 texture 时，本设备仍要记终态。
+        const LoadState fail_state = res.skipped ? LoadState::Skipped : LoadState::Failed;
+        bool first_terminal = false;
+        {
+            std::lock_guard<std::mutex> lk(g_lock);
+            auto it = g_replacements.find(task.hash);
+            if (it != g_replacements.end() &&
+                !(it->second.texture && it->second.owner_device == dev)) {
+                // 已有本设备的成功纹理：不拿失败覆盖（也不打日志）。
+                first_terminal = (FindLoadState(it->second, dev) == LoadState::None);
+                SetLoadState(it->second, dev, fail_state);
+            }
+        }
+        // TL_LOG 在 g_lock 作用域外（log_write 会 fflush，避免持锁写盘）。
+        if (first_terminal) {
+            if (fail_state == LoadState::Skipped) {
+                // max_texture_side 配置跳过（非错误）——仅 level>=1 记录
+                TL_LOG_IF(1, L"[skip] tex hash=0x%08X dds over max_texture_side", task.hash);
+            } else {
+                TL_LOG(L"[fail] tex hash=0x%08X load failed hr=0x%08X dev=%p (%ls)",
+                       task.hash, lhr, dev, task.path.c_str());
+            }
+        }
     }
 }
 
@@ -1198,14 +1292,29 @@ static void STDMETHODCALLTYPE HookSetShaderResourcesCommon(
             // 条目不存在（原纹理全销毁）→ 跳过（保留原纹理）。
             // （移除独立 g_hasReplacement 集：g_replacements.find 即判定，
             //   省一次 shared_lock + unordered_set 查询。）
+            // 2026-12-21（issue #29）：同一个 g_lock 块内同时取终态快照与 need_reload
+            // （合并成一次取锁，避免每 slot 多一次锁）；终态设备不再 EnqueueLoad 重试，也不建 SRV。
+            bool terminal = false;
             bool need_reload = false;
             {
                 std::lock_guard<std::mutex> lk(g_lock);
                 auto it = g_replacements.find(hash);
-                if (it != g_replacements.end() &&
-                    (!it->second.texture ||
-                     (it->second.owner_device && ctxDev && it->second.owner_device != ctxDev)))
-                    need_reload = true;
+                if (it != g_replacements.end()) {
+                    terminal = LoadStateBlocksDevice(it->second, ctxDev);
+                    if (!terminal &&
+                        (!it->second.texture ||
+                         (it->second.owner_device && ctxDev && it->second.owner_device != ctxDev)))
+                        need_reload = true;
+                }
+            }
+            if (terminal)
+            {
+                // 2026-12-21（issue #29）：该 (hash, ctxDev) 已是失败/跳过终态——
+                // 不再 EnqueueLoad 重试，也不建 SRV；把原纹理从活跃集移除（锁外），
+                // 否则 g_activeCount 不归零、极速通道永远走不到。
+                ActiveRemove(res);   // 锁外；g_activeMutex
+                res->Release();      // 锁外；g_lock 内不 Release（D3D 回调可能反向等 g_lock）
+                continue;
             }
             if (need_reload) {
                 // 重新异步加载被淘汰的替换纹理

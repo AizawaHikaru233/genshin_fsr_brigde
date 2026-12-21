@@ -52,13 +52,14 @@
 
 ## 3. 替换缓存与生命周期
 
-- `g_replacements`（`unordered_map<hash, ReplacementEntry{texture, srv, refcount, last_used, mem_bytes}>`）
+- `g_replacements`（`unordered_map<hash, ReplacementEntry{texture, srv, refcount, last_used, mem_bytes, load_states}>`）
 - **ReplacementTracker**（IUnknown，经 `SetPrivateDataInterface` 挂到原纹理）：原纹理销毁时
   D3D 回调 Release → refcount-- → 归零释放替换纹理/SRV。**AB-BA 死锁规避**：锁内只操作
   map 收集指针、锁外 Release D3D 资源。
 - **活跃资源数组**（`g_activeArr[4096]` 紧凑数组，写互斥/读无锁）：替换命中时登记；
   原纹理销毁时移除（swap-remove）——绑定热路径线性扫存活条目（几十~几百项 ~20ns），
   替代 GetPrivateData COM 调用。
+- **加载终态（2026-12-21，issue #29）**：`ReplacementEntry::load_states` 按 `(hash, device)` 记 `LoadState::Failed` / `Skipped`（只存非 None 的条目；裸设备指针只比较、不 AddRef）。`ExecuteLoadTask` 在 `g_lock` 内写入终态，只有首次转换在锁外打一行 `[fail]` / `[skip]`；`HookCreateTexture2D` 的 `need_load` 与 `HookSetShaderResourcesCommon` 的 `need_reload` 对终态设备不再 `EnqueueLoad`，绑定时在锁外 `ActiveRemove` 原纹理并跳过建 SRV。成功加载与显存淘汰不写 `load_states`（仍可重载）；设备不匹配清空 texture 的分支不触碰终态。
 
 ## 4. 性能与并发
 
