@@ -1042,6 +1042,43 @@ void test_state_sample_gate()
     CHECK(gate.begin(k));
 }
 
+// 2026-12-21（P5 复审）：UiAlphaFallbackLatch 锁存命中/指纹失配 + fallback_epoch 并发防回写判据。
+void test_ui_alpha_fallback_latch()
+{
+    using namespace ngx_dlssg;
+    DlssgOptionsKey k {};
+    k.valid = true;
+    k.mode = 1;
+    k.num_back_buffers = 3;
+    k.render_w = 1920;
+    k.render_h = 1080;
+    k.color_w = 3840;
+    k.color_h = 2160;
+    k.color_format = 24;
+    k.hudless_fmt = 24;
+    k.uialpha_fmt = 61;
+    UiAlphaFallbackLatch latch {};
+    CHECK(!uialpha_latch_matches(latch, k)); // active=false 不命中
+    latch.active = true;
+    latch.render_w = k.render_w;
+    latch.render_h = k.render_h;
+    latch.color_w = k.color_w;
+    latch.color_h = k.color_h;
+    latch.sc_format = k.color_format;
+    latch.hudless_fmt = k.hudless_fmt;
+    latch.uialpha_fmt = k.uialpha_fmt;
+    CHECK(uialpha_latch_matches(latch, k));
+    { auto c = k; c.render_w = 1280; CHECK(!uialpha_latch_matches(latch, c)); }
+    { auto c = k; c.render_h = 720; CHECK(!uialpha_latch_matches(latch, c)); }
+    { auto c = k; c.color_w = 1920; CHECK(!uialpha_latch_matches(latch, c)); }
+    { auto c = k; c.color_h = 1080; CHECK(!uialpha_latch_matches(latch, c)); }
+    { auto c = k; c.color_format = 28; CHECK(!uialpha_latch_matches(latch, c)); }
+    { auto c = k; c.hudless_fmt = 0; CHECK(!uialpha_latch_matches(latch, c)); }
+    { auto c = k; c.uialpha_fmt = 0; CHECK(!uialpha_latch_matches(latch, c)); }
+    CHECK(dlssg_opts_epoch_still_valid(7u, 7u));
+    CHECK(!dlssg_opts_epoch_still_valid(7u, 8u)); // 锁外调用期间并发失效 → 不提交
+}
+
 } // namespace
 
 int main()
@@ -1057,6 +1094,7 @@ int main()
     test_state_machine_latch_suspend_fatal();
     test_dlssg_options_key();
     test_state_sample_gate();
+    test_ui_alpha_fallback_latch();
 
     std::printf("NgxDlssGTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

@@ -618,6 +618,36 @@ struct DlssgOptionsKey
     }
 };
 
+
+// 2026-12-21（P5）：UIAlpha Preset A 回退锁存（指纹）与 epoch 提交判据（纯逻辑，单测覆盖）。
+struct UiAlphaFallbackLatch
+{
+    bool active = false;
+    std::uint32_t render_w = 0;
+    std::uint32_t render_h = 0;
+    std::uint32_t color_w = 0;
+    std::uint32_t color_h = 0;
+    std::uint32_t sc_format = 0;
+    std::uint32_t hudless_fmt = 0;
+    std::uint32_t uialpha_fmt = 0;
+};
+
+inline bool uialpha_latch_matches(const UiAlphaFallbackLatch &latch,
+                                  const DlssgOptionsKey &key) noexcept
+{
+    return latch.active && latch.render_w == key.render_w && latch.render_h == key.render_h &&
+           latch.color_w == key.color_w && latch.color_h == key.color_h &&
+           latch.sc_format == key.color_format && latch.hudless_fmt == key.hudless_fmt &&
+           latch.uialpha_fmt == key.uialpha_fmt;
+}
+
+// fallback_epoch 并发防回写：锁外调用返回后仅当在锁内捕获的 epoch 仍等于当前 epoch 才提交。
+inline bool dlssg_opts_epoch_still_valid(std::uint64_t captured_epoch,
+                                         std::uint64_t current_epoch) noexcept
+{
+    return captured_epoch == current_epoch;
+}
+
 // ---- P4（2026-12-21）：on_present_post slDLSSGGetState 采样门控（纯逻辑，单测覆盖）----
 struct StateSampleKey
 {

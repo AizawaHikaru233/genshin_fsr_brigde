@@ -196,12 +196,12 @@ namespace d3d12_proxy
                     m_fence12_d12->GetCompletedValue() < need_v2)
                 {
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-                    ++m_prof_wait_v2_hits;
+                    m_prof_wait_v2_hits.fetch_add(1, std::memory_order_relaxed);
 #endif
                     if (FAILED(m_d11_ctx4->Wait(m_fence11_d12.Get(), need_v2)))
                     {
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-                        ++m_prof_wait_fail_hits;
+                        m_prof_wait_fail_hits.fetch_add(1, std::memory_order_relaxed);
 #endif
                     }
                 }
@@ -1902,10 +1902,10 @@ namespace d3d12_proxy
                     return;
                 m_prof_mode = mode;
                 m_prof_prev_qpc = 0;
-                m_prof_wait_v2_hits = 0;
+                m_prof_wait_v2_hits.store(0, std::memory_order_relaxed);
                 m_prof_wait_slot_hits.store(0, std::memory_order_relaxed);
-                m_prof_entry_fallback_wait_hits = 0;
-                m_prof_wait_fail_hits = 0;
+                m_prof_entry_fallback_wait_hits.store(0, std::memory_order_relaxed);
+                m_prof_wait_fail_hits.store(0, std::memory_order_relaxed);
             }
 #endif
 
@@ -1933,7 +1933,6 @@ namespace d3d12_proxy
 
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                 // 2026-12-21（P0）：present_streamline 1/256 采样剖析；非采样帧零 QPC 调用。
-                note_present_prof_mode(2);
                 const UINT64 prof_n = ++m_prof_present_count;
                 const bool prof_sample = ((prof_n & 255u) == 0u);
                 auto prof_qpc = []() -> UINT64
@@ -1968,6 +1967,9 @@ namespace d3d12_proxy
                 std::uint64_t v_post = 0;
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                    note_present_prof_mode(2);
+#endif
                     if (!m_real_sc || !m_present_queue || !m_fence12_d11 || !m_fence11_d11 ||
                         !m_fence12_d12 || !m_fence11_d12 || !m_d11_ctx || !m_d11_ctx4 ||
                         !m_bb_d11 || !m_bb_d12 || m_real_bbs.empty())
@@ -1984,12 +1986,12 @@ namespace d3d12_proxy
                         if (stale_v2 != 0 && m_fence12_d12->GetCompletedValue() < stale_v2)
                         {
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-                            ++m_prof_entry_fallback_wait_hits;
+                            m_prof_entry_fallback_wait_hits.fetch_add(1, std::memory_order_relaxed);
 #endif
                             if (FAILED(m_d11_ctx4->Wait(m_fence11_d12.Get(), stale_v2)))
                             {
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-                                ++m_prof_wait_fail_hits;
+                                m_prof_wait_fail_hits.fetch_add(1, std::memory_order_relaxed);
 #endif
                             }
                         }
@@ -2183,7 +2185,7 @@ namespace d3d12_proxy
                                                                         next_v_post)))
                                             {
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-                                                ++m_prof_wait_fail_hits;
+                                                m_prof_wait_fail_hits.fetch_add(1, std::memory_order_relaxed);
 #endif
                                                 static std::atomic<std::uint32_t>
                                                     s_wait_vpost_fail { 0 };
@@ -2241,15 +2243,14 @@ namespace d3d12_proxy
                                  m_prof_qpc_freq) / 256ULL);
                         }
                         m_prof_prev_qpc = prof_t_sample_end;
-                        prof_snap.wait_v2_hits = m_prof_wait_v2_hits;
+                        prof_snap.wait_v2_hits =
+                            m_prof_wait_v2_hits.exchange(0, std::memory_order_relaxed);
                         prof_snap.wait_slot_hits =
-                            m_prof_wait_slot_hits.load(std::memory_order_relaxed);
-                        prof_snap.entry_fb_hits = m_prof_entry_fallback_wait_hits;
-                        prof_snap.wait_fail_hits = m_prof_wait_fail_hits;
-                        m_prof_wait_v2_hits = 0;
-                        m_prof_wait_slot_hits.store(0, std::memory_order_relaxed);
-                        m_prof_entry_fallback_wait_hits = 0;
-                        m_prof_wait_fail_hits = 0;
+                            m_prof_wait_slot_hits.exchange(0, std::memory_order_relaxed);
+                        prof_snap.entry_fb_hits =
+                            m_prof_entry_fallback_wait_hits.exchange(0, std::memory_order_relaxed);
+                        prof_snap.wait_fail_hits =
+                            m_prof_wait_fail_hits.exchange(0, std::memory_order_relaxed);
                         prof_log_fn = m_cb.log;
                     }
 #endif
@@ -2284,10 +2285,10 @@ namespace d3d12_proxy
             {
                 if (m_streamline_mode)
                     return present_streamline(sync_interval, flags, params, use_present1);
+                std::lock_guard<std::mutex> lock(m_mutex);
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                 note_present_prof_mode(1);
 #endif
-                std::lock_guard<std::mutex> lock(m_mutex);
                 if (flags & DXGI_PRESENT_TEST)
                 {
                     if (!m_real_sc)
@@ -2328,7 +2329,7 @@ namespace d3d12_proxy
                     if (m_fence12_d12 && m_d11_ctx4 && m_fence12_d12->GetCompletedValue() < stale_v2)
                     {
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-                        ++m_prof_wait_v2_hits;
+                        m_prof_wait_v2_hits.fetch_add(1, std::memory_order_relaxed);
 #endif
                         if (FAILED(m_d11_ctx4->Wait(m_fence11_d12.Get(), stale_v2)))
                             return E_FAIL;
@@ -2444,7 +2445,7 @@ namespace d3d12_proxy
                         if (m_fence12_d12->GetCompletedValue() < v2)
                         {
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-                            ++m_prof_wait_v2_hits;
+                            m_prof_wait_v2_hits.fetch_add(1, std::memory_order_relaxed);
 #endif
                             if (FAILED(m_d11_ctx4->Wait(m_fence11_d12.Get(), v2)))
                                 return E_FAIL;
@@ -2479,12 +2480,10 @@ namespace d3d12_proxy
                                      " exec12_cpu_us=" + std::to_string(m_prof_last_exec12_us.load(std::memory_order_relaxed)) +
                                      " present_cpu_us=" + std::to_string(m_prof_last_present_us.load(std::memory_order_relaxed)) +
                                      " copy12_gpu_us=" + std::to_string(m_prof_last_copy12_gpu_us.load(std::memory_order_relaxed)) +
-                                     " wait_v2_hits=" + std::to_string(m_prof_wait_v2_hits) +
-                                     " wait_slot_hits=" + std::to_string(m_prof_wait_slot_hits.load(std::memory_order_relaxed)) +
+                                     " wait_v2_hits=" + std::to_string(m_prof_wait_v2_hits.exchange(0, std::memory_order_relaxed)) +
+                                     " wait_slot_hits=" + std::to_string(m_prof_wait_slot_hits.exchange(0, std::memory_order_relaxed)) +
                                      " inflight=" + std::to_string(inflight_now));
                         }
-                        m_prof_wait_v2_hits = 0;
-                        m_prof_wait_slot_hits.store(0, std::memory_order_relaxed);
                     }
 #endif
                 }
@@ -2738,12 +2737,12 @@ namespace d3d12_proxy
             UINT64 m_prof_present_count = 0;
             UINT64 m_prof_qpc_freq = 0;
             UINT64 m_prof_prev_qpc = 0;
-            std::uint32_t m_prof_wait_v2_hits = 0;
+            // 2026-12-21（复审）：midframe 回调与 Present 可能分属不同线程，计数一律原子。
+            std::atomic<std::uint32_t> m_prof_wait_v2_hits { 0 };
             std::atomic<std::uint32_t> m_prof_wait_slot_hits { 0 };
-            // 2026-12-21（P0/P1）：1/256 窗口增量计数（采样帧在 m_mutex 内快照并清零）。
-            std::uint32_t m_prof_entry_fallback_wait_hits = 0;
-            std::uint32_t m_prof_wait_fail_hits = 0;
-            std::uint32_t m_prof_mode = 0; // 0=未采样 1=1copy 2=streamline
+            std::atomic<std::uint32_t> m_prof_entry_fallback_wait_hits { 0 };
+            std::atomic<std::uint32_t> m_prof_wait_fail_hits { 0 };
+            std::uint32_t m_prof_mode = 0; // 0=未采样 1=1copy 2=streamline（m_mutex 保护）
             UINT64 m_prof_last_d12_ts_v2 = 0;
             std::atomic<long long> m_prof_last_exec12_us { -1 };
             std::atomic<long long> m_prof_last_present_us { -1 };

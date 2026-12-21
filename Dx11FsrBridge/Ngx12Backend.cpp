@@ -761,8 +761,6 @@ Ngx12Instance g_inst;
 std::mutex g_snap_mutex;
 ComPtr<ID3D11Texture2D> g_snap_depth;
 ComPtr<ID3D11Texture2D> g_snap_motion;
-ComPtr<ID3D11UnorderedAccessView> g_snap_depth_uav;
-ComPtr<ID3D11UnorderedAccessView> g_snap_motion_uav;
 std::uint32_t g_snap_rw = 0;
 std::uint32_t g_snap_rh = 0;
 std::uint32_t g_snap_dw = 0;
@@ -1190,8 +1188,6 @@ void update_dlssg_snapshot(bool valid, bool share_failed)
     {
         g_snap_depth.Reset();
         g_snap_motion.Reset();
-        g_snap_depth_uav.Reset();
-        g_snap_motion_uav.Reset();
         g_snap_rw = g_snap_rh = g_snap_dw = g_snap_dh = 0;
         g_snap_output_fmt = 0;
         g_snap_valid = false;
@@ -1200,9 +1196,6 @@ void update_dlssg_snapshot(bool valid, bool share_failed)
     }
     g_snap_depth = g_inst.depth_d11;
     g_snap_motion = g_inst.motion_d11;
-    // 2026-12-21（P3）：翻转融合预取的 UAV 快照（与池同步）；只在 g_snap_valid 时有效。
-    g_snap_depth_uav = g_inst.depth_uav;
-    g_snap_motion_uav = g_inst.motion_uav;
     g_snap_rw = g_inst.key.rw;
     g_snap_rh = g_inst.key.rh;
     g_snap_dw = g_inst.key.dw;
@@ -2893,8 +2886,6 @@ void detach_on_process_exit() noexcept
         {
             g_snap_depth.Detach();
             g_snap_motion.Detach();
-            g_snap_depth_uav.Detach();
-            g_snap_motion_uav.Detach();
             g_snap_valid = false;
             g_snap_share_failed = false;
         }
