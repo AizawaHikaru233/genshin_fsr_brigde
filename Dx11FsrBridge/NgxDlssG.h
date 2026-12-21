@@ -724,6 +724,93 @@ struct StateSampleGate
     }
 };
 
+// 2026-12-21（SDR 交换链清后缓冲 Alpha + 影子 BlendState 捕获 2D UIAlpha）：
+// 纯逻辑层（零 D3D/Win32 依赖，NgxDlssGTest 直接覆盖）。
+// 枚举值严格对照 Windows SDK 10.0.26100.0\um\d3d11.h:1785-1795（D3D11_BLEND / D3D11_BLEND_OP_ADD）：
+// 注意 DEST_ALPHA=7、INV_DEST_ALPHA=8、SRC_ALPHA_SAT=11（9/10 是 DEST_COLOR/INV_DEST_COLOR）。
+inline constexpr std::uint32_t kBlendZero = 1u;
+inline constexpr std::uint32_t kBlendOne = 2u;
+inline constexpr std::uint32_t kBlendSrcAlpha = 5u;
+inline constexpr std::uint32_t kBlendInvSrcAlpha = 6u;
+inline constexpr std::uint32_t kBlendDestAlpha = 7u;
+inline constexpr std::uint32_t kBlendInvDestAlpha = 8u;
+inline constexpr std::uint32_t kBlendSrcAlphaSat = 11u;
+inline constexpr std::uint32_t kBlendOpAdd = 1u;
+
+// SDR 8-bit 交换链格式判据（27=R8G8B8A8_TYPELESS, 28=UNORM, 29=UNORM_SRGB,
+// 90=B8G8R8A8_TYPELESS, 87=UNORM, 91=UNORM_SRGB）；HDR10(24)/23/10/9/0/61 返回 false。
+inline constexpr bool is_sdr_bb_uialpha_format(std::uint32_t fmt) noexcept
+{
+    return fmt == 27u || fmt == 28u || fmt == 29u ||
+           fmt == 87u || fmt == 90u || fmt == 91u;
+}
+
+// SDR 后缓冲 SRV 格式映射（按纹理实际 GetDesc().Format 查表）：
+//   27(TYPELESS)->28, 28->28, 29->29, 90(TYPELESS)->87, 87->87, 91->91，其余返回 0。
+// 为什么 29 必须映射到 29（区别于 hudless_typed_format(29)=28 / ui_src_srv_format(29)=28）：
+//   D3D11 规定 typed 纹理建 SRV 必须使用完全同格式，m_bb_d11 实际为 R8G8B8A8_UNORM_SRGB(29)，
+//   传 28 会返回 E_INVALIDARG；sRGB 仅作用于 RGB，.a 恒为线性 UNORM。
+inline constexpr std::uint32_t sdr_bb_srv_format(std::uint32_t tex_fmt) noexcept
+{
+    switch (tex_fmt)
+    {
+        case 27u:
+            return 28u;
+        case 28u:
+            return 28u;
+        case 29u:
+            return 29u;
+        case 90u:
+            return 87u;
+        case 87u:
+            return 87u;
+        case 91u:
+            return 91u;
+        default:
+            return 0u;
+    }
+}
+
+struct SdrBlendDesc
+{
+    bool blend_enable = false;
+    bool independent_blend = false;
+    bool alpha_to_coverage = false;
+    std::uint32_t src_blend = 0;
+    std::uint32_t dest_blend = 0;
+    std::uint32_t blend_op = 0;
+    std::uint32_t src_blend_alpha = 0;
+    std::uint32_t dest_blend_alpha = 0;
+    std::uint32_t blend_op_alpha = 0;
+    std::uint32_t write_mask = 0;
+};
+
+// 决定是否把游戏的 2D UI BlendState 替换为影子状态（仅改 Alpha 混合因子，RGB 逐字段不变）：
+//   1) 未开混合 / 独立混合 / alpha_to_coverage / write_mask==0 → false（不改写）；
+//   2) RGB 混合因子含 DEST_ALPHA(7)/INV_DEST_ALPHA(8)/SRC_ALPHA_SAT(11) → false（RGB 安全硬守卫）；
+//   3) 已是干净累加（sba=ONE, dba∈{INV_SRC_ALPHA,ONE}, opa=ADD, mask含0x8）→ false；
+//   4) 其余：仅设 sba=ONE, dba=INV_SRC_ALPHA, opa=ADD, write_mask|=0x8，返回 true。
+inline bool decide_sdr_ui_shadow_blend(const SdrBlendDesc &in, SdrBlendDesc &out) noexcept
+{
+    if (!in.blend_enable || in.independent_blend || in.alpha_to_coverage || in.write_mask == 0u)
+        return false;
+    if (in.src_blend == kBlendDestAlpha || in.src_blend == kBlendInvDestAlpha ||
+        in.src_blend == kBlendSrcAlphaSat ||
+        in.dest_blend == kBlendDestAlpha || in.dest_blend == kBlendInvDestAlpha ||
+        in.dest_blend == kBlendSrcAlphaSat)
+        return false;
+    if (in.src_blend_alpha == kBlendOne &&
+        (in.dest_blend_alpha == kBlendInvSrcAlpha || in.dest_blend_alpha == kBlendOne) &&
+        in.blend_op_alpha == kBlendOpAdd && (in.write_mask & 0x8u) != 0u)
+        return false;
+    out = in;
+    out.src_blend_alpha = kBlendOne;
+    out.dest_blend_alpha = kBlendInvSrcAlpha;
+    out.blend_op_alpha = kBlendOpAdd;
+    out.write_mask |= 0x8u;
+    return true;
+}
+
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
 
 using Microsoft::WRL::ComPtr;
@@ -785,6 +872,29 @@ void on_upscale_submit(const void *input, void *context) noexcept;
 void on_post_dispatch_pre_overlay(void *context, void *output_target) noexcept;
 bool is_ui_capture_armed() noexcept;
 void on_draw3_candidate(void *context, void *backbuffer_tex) noexcept;
+
+// 2026-12-21（SDR 交换链清后缓冲 Alpha + 影子 BlendState 捕获 2D UIAlpha）：
+// 由 Dx11FsrBridge.cpp 在 install_context_hooks 捕获原虚表函数后、clone_and_patch_vtable 前注入，
+// 保证内部调用不重入挂钩。
+using OrigDrawFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT);
+using OrigOmSetBlendStateFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11BlendState *,
+                                                        const FLOAT *, UINT);
+using OrigOmSetRenderTargetsFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT,
+                                                           ID3D11RenderTargetView *const *,
+                                                           ID3D11DepthStencilView *);
+
+void set_d3d11_orig_fns(OrigDrawFn orig_draw, OrigOmSetBlendStateFn orig_om_set_blend,
+                        OrigOmSetRenderTargetsFn orig_om_set_rt) noexcept;
+bool is_sdr_ui_blit_armed() noexcept;
+bool on_sdr_blit_pre(void *context, void *backbuffer_tex) noexcept;
+void on_sdr_blit_post(void *context, void *backbuffer_tex) noexcept;
+bool is_sdr_ui_phase_active() noexcept;
+void on_sdr_om_set_blend_state(void *context, void *blend_state, const float *blend_factor,
+                               std::uint32_t sample_mask) noexcept;
+void on_sdr_om_set_render_targets(void *context, std::uint32_t count, void *const *rtvs,
+                                  void *backbuffer_tex, bool rt_unchanged_sentinel) noexcept;
+void on_sdr_ui_extract_pre_present(void *backbuffer_tex) noexcept;
+
 void on_present_pre(void *proxy_swapchain) noexcept;
 void on_present_post(void *proxy_swapchain, std::int32_t present_hr, std::uint64_t v_post) noexcept;
 void on_suspend_pre(const char *reason) noexcept;

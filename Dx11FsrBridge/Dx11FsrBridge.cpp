@@ -137,6 +137,8 @@ constexpr std::size_t k_idx_draw_instanced = k_context_base_methods + 14;
 #endif
 constexpr std::size_t k_idx_om_set_render_targets = k_context_base_methods + 26;
 constexpr std::size_t k_idx_om_set_render_targets_and_uavs = k_context_base_methods + 27;
+// Windows SDK 10.0.26100.0\um\d3d11.h:8905-8906：OMSetBlendState 紧随 OMSetRenderTargetsAndUnorderedAccessViews（槽位 35）。
+constexpr std::size_t k_idx_om_set_blend_state = k_context_base_methods + 28;
 constexpr std::size_t k_idx_dispatch = k_context_base_methods + 34;
 constexpr std::size_t k_idx_rs_set_viewports = k_context_base_methods + 37;
 constexpr std::size_t k_idx_copy_subresource_region = k_context_base_methods + 39;
@@ -1130,6 +1132,8 @@ using om_set_render_targets_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *
 using om_set_render_targets_and_uavs_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT,
     ID3D11RenderTargetView *const *, ID3D11DepthStencilView *, UINT, UINT,
     ID3D11UnorderedAccessView *const *, const UINT *);
+using om_set_blend_state_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11BlendState *,
+    const FLOAT[4], UINT);
 using dispatch_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT, UINT);
 using draw_indexed_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT, INT);
 using draw_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT);
@@ -1310,6 +1314,7 @@ cs_set_shader_fn g_original_cs_set_shader = nullptr;
 cs_set_constant_buffers_fn g_original_cs_set_constant_buffers = nullptr;
 om_set_render_targets_fn g_original_om_set_render_targets = nullptr;
 om_set_render_targets_and_uavs_fn g_original_om_set_render_targets_and_uavs = nullptr;
+om_set_blend_state_fn g_original_om_set_blend_state = nullptr;
 dispatch_fn g_original_dispatch = nullptr;
 draw_indexed_fn g_original_draw_indexed = nullptr;
 draw_fn g_original_draw = nullptr;
@@ -9879,12 +9884,39 @@ void ensure_context_device_texture_hook(ID3D11DeviceContext *context)
     device->Release();
 }
 
+void STDMETHODCALLTYPE hooked_om_set_blend_state(
+    ID3D11DeviceContext *context,
+    ID3D11BlendState *blend_state,
+    const FLOAT blend_factor[4],
+    UINT sample_mask)
+{
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    // 3D 阶段仅 1 次原子 load 早退；激活期交由 on_sdr_om_set_blend_state 唯一一次转发原函数。
+    if (ngx_dlssg::is_sdr_ui_phase_active())
+    {
+        ngx_dlssg::on_sdr_om_set_blend_state(context, blend_state, blend_factor, sample_mask);
+        return;
+    }
+#endif
+    if (g_original_om_set_blend_state != nullptr)
+        g_original_om_set_blend_state(context, blend_state, blend_factor, sample_mask);
+}
+
 void STDMETHODCALLTYPE hooked_om_set_render_targets(ID3D11DeviceContext *context, UINT count, ID3D11RenderTargetView *const *rtvs, ID3D11DepthStencilView *dsv)
 {
     ensure_context_device_texture_hook(context);
     // 2026-12-18（NPC 名牌分流）：必须在 release_on_demand 早退之前同步当前 RTV[0] 归属。
     if (g_config.nameplate_overlay_split)
         nameplate_overlay::on_om_set_render_targets(count, rtvs, dsv);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    // 2026-12-21（SDR UIAlpha 方法 A）：必须在 RELEASE_RUNTIME 早退前跟踪 RT 切离/切回后缓冲。
+    if (ngx_dlssg::is_sdr_ui_phase_active())
+    {
+        ngx_dlssg::on_sdr_om_set_render_targets(
+            context, count, reinterpret_cast<void *const *>(rtvs),
+            d3d12_proxy::get_backbuffer_d11_raw(), false);
+    }
+#endif
 #if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
     if (g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state)
     {
@@ -9930,6 +9962,15 @@ void STDMETHODCALLTYPE hooked_om_set_render_targets_and_uavs(
     ensure_context_device_texture_hook(context);
     if (g_config.nameplate_overlay_split)
         nameplate_overlay::on_om_set_render_targets(render_target_count, render_targets, depth_stencil);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    if (ngx_dlssg::is_sdr_ui_phase_active())
+    {
+        ngx_dlssg::on_sdr_om_set_render_targets(
+            context, render_target_count, reinterpret_cast<void *const *>(render_targets),
+            d3d12_proxy::get_backbuffer_d11_raw(),
+            render_target_count == static_cast<UINT>(-1));
+    }
+#endif
     if (g_config.dx11_on12_swapchain)
     {
         ResourceInfo first_target {};
@@ -16516,6 +16557,12 @@ void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT in
     record_final_scene_probe_draw(index_count, true);
 #endif
     record_hdr_composite_candidate(index_count, true);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    // 2026-12-21（SDR UIAlpha 方法 A）：无副作用预校验；早退分支不消费武装，本帧自动回退 Preset A。
+    const bool sdr_blit =
+        (index_count == 3) && ngx_dlssg::is_sdr_ui_blit_armed() &&
+        ngx_dlssg::on_sdr_blit_pre(context, d3d12_proxy::get_backbuffer_d11_raw());
+#endif
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
     poll_fsr2_transient_capture_hotkey();
@@ -16627,6 +16674,10 @@ void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT in
     // 2026-12-18（NPC 名牌分流）：必须在原生 draw 之后合成，避免被原生 FSR2 输出覆写擦掉。
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
     composite_fallback_if_pending(target_draw_info ? &*target_draw_info : nullptr);
+#endif
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    if (sdr_blit)
+        ngx_dlssg::on_sdr_blit_post(context, d3d12_proxy::get_backbuffer_d11_raw());
 #endif
 #if defined(DX11FSRBRIDGE_FINAL_SCENE_PROBE)
     if (final_scene_snapshot_boundary)
@@ -17126,6 +17177,8 @@ void install_context_hooks(ID3D11DeviceContext *context)
         g_original_om_set_render_targets_and_uavs =
             reinterpret_cast<om_set_render_targets_and_uavs_fn>(vtable[k_idx_om_set_render_targets_and_uavs]);
     }
+    if (g_original_om_set_blend_state == nullptr)
+        g_original_om_set_blend_state = reinterpret_cast<om_set_blend_state_fn>(vtable[k_idx_om_set_blend_state]);
     if (g_original_dispatch == nullptr)
         g_original_dispatch = reinterpret_cast<dispatch_fn>(vtable[k_idx_dispatch]);
     if (g_original_draw_indexed == nullptr)
@@ -17199,16 +17252,27 @@ void install_context_hooks(ID3D11DeviceContext *context)
     }
     // 2026-12-18（NPC 名牌分流）：只额外挂 OMSetRenderTargets* 两个槽位同步 RTV[0] 归属；
     // 不因本功能挂回 PSSetShaderResources / PSSetConstantBuffers / RSSetViewports 三个高频钩子。
-    if (!release_on_demand_minimal || g_config.nameplate_overlay_split)
+    const bool need_dlssg_sdr_ui_hooks =
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+        g_config.ngx_dlssg_on;
+#else
+        false;
+#endif
+    if (!release_on_demand_minimal || g_config.nameplate_overlay_split || need_dlssg_sdr_ui_hooks)
     {
         patches.emplace_back(k_idx_om_set_render_targets,
                              reinterpret_cast<void *>(&hooked_om_set_render_targets));
     }
     if (!release_on_demand_minimal || g_config.dx11_on12_swapchain ||
-        g_config.nameplate_overlay_split)
+        g_config.nameplate_overlay_split || need_dlssg_sdr_ui_hooks)
     {
         patches.emplace_back(k_idx_om_set_render_targets_and_uavs,
                              reinterpret_cast<void *>(&hooked_om_set_render_targets_and_uavs));
+    }
+    if (need_dlssg_sdr_ui_hooks)
+    {
+        patches.emplace_back(k_idx_om_set_blend_state,
+                             reinterpret_cast<void *>(&hooked_om_set_blend_state));
     }
     if (!release_on_demand_minimal || g_config.log_resource_ops || g_config.hdr_composite_probe ||
         BLOG_ENABLED(blog::Level::Debug, blog::cat::upscale))
@@ -17234,11 +17298,25 @@ void install_context_hooks(ID3D11DeviceContext *context)
         { k_idx_clear_rtv, reinterpret_cast<void *>(&hooked_clear_rtv) },
         { k_idx_clear_dsv, reinterpret_cast<void *>(&hooked_clear_dsv) },
     });
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    if (g_config.ngx_dlssg_on)
+    {
+        patches.emplace_back(k_idx_om_set_blend_state,
+                             reinterpret_cast<void *>(&hooked_om_set_blend_state));
+    }
+#endif
 #endif
     if (need_ps_set_samplers_hook())
     {
         patches.emplace_back(k_idx_ps_set_samplers, reinterpret_cast<void *>(&hooked_ps_set_samplers));
     }
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    // 必须在 clone_and_patch_vtable 之前注入原始未挂钩虚函数指针（零重入）。
+    ngx_dlssg::set_d3d11_orig_fns(
+        g_original_draw,
+        g_original_om_set_blend_state,
+        g_original_om_set_render_targets);
+#endif
     clone_and_patch_vtable(context, context_vtable_size(context), patches, "context");
     // 2026-12-18（NPC 名牌分流）：登记分流/合成回调与原始未挂钩函数指针（零递归重入）。
     nameplate_overlay::configure(
@@ -19112,6 +19190,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                     return ok;
                 };
                 cb.streamline.on_present_pre = [](void * /*user*/, void *proxy) {
+                    ngx_dlssg::on_sdr_ui_extract_pre_present(d3d12_proxy::get_backbuffer_d11_raw());
                     ngx_dlssg::on_present_pre(proxy);
                 };
                 cb.streamline.on_present_post = [](void * /*user*/, void *proxy,

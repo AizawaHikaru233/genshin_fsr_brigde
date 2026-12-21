@@ -1079,6 +1079,137 @@ void test_ui_alpha_fallback_latch()
     CHECK(!dlssg_opts_epoch_still_valid(7u, 8u)); // 锁外调用期间并发失效 → 不提交
 }
 
+// 2026-12-21（SDR UIAlpha 方法 A）：格式判据、SRV 映射与影子 BlendState 决策全矩阵。
+void test_sdr_uialpha_pure_logic()
+{
+    using namespace ngx_dlssg;
+
+    // is_sdr_bb_uialpha_format
+    const std::uint32_t sdr_yes[] = { 27u, 28u, 29u, 87u, 90u, 91u };
+    for (std::uint32_t f : sdr_yes)
+        CHECK(is_sdr_bb_uialpha_format(f));
+    const std::uint32_t sdr_no[] = { 24u, 23u, 10u, 9u, 0u, 61u };
+    for (std::uint32_t f : sdr_no)
+        CHECK(!is_sdr_bb_uialpha_format(f));
+
+    // sdr_bb_srv_format（显式对照 29->29 与 hudless_typed_format(29)==28 / ui_src_srv_format(29)==28）
+    CHECK_EQ(sdr_bb_srv_format(27u), 28u);
+    CHECK_EQ(sdr_bb_srv_format(28u), 28u);
+    CHECK_EQ(sdr_bb_srv_format(29u), 29u);
+    CHECK_EQ(hudless_typed_format(29u), 28u);
+    CHECK_EQ(ui_src_srv_format(29u), 28u);
+    CHECK(sdr_bb_srv_format(29u) != hudless_typed_format(29u));
+    CHECK_EQ(sdr_bb_srv_format(90u), 87u);
+    CHECK_EQ(sdr_bb_srv_format(87u), 87u);
+    CHECK_EQ(sdr_bb_srv_format(91u), 91u);
+    for (std::uint32_t f : sdr_no)
+        CHECK_EQ(sdr_bb_srv_format(f), 0u);
+
+    auto make_bd = [](std::uint32_t sb, std::uint32_t db, std::uint32_t sba, std::uint32_t dba,
+                      std::uint32_t op = kBlendOpAdd, std::uint32_t opa = kBlendOpAdd,
+                      std::uint32_t mask = 0xFu)
+    {
+        SdrBlendDesc d {};
+        d.blend_enable = true;
+        d.independent_blend = false;
+        d.alpha_to_coverage = false;
+        d.src_blend = sb;
+        d.dest_blend = db;
+        d.blend_op = op;
+        d.src_blend_alpha = sba;
+        d.dest_blend_alpha = dba;
+        d.blend_op_alpha = opa;
+        d.write_mask = mask;
+        return d;
+    };
+
+    // 拒改写守卫：!blend_enable / independent_blend / alpha_to_coverage / write_mask==0
+    {
+        SdrBlendDesc out {};
+        auto d = make_bd(kBlendSrcAlpha, kBlendInvSrcAlpha, kBlendSrcAlpha, kBlendInvSrcAlpha);
+        d.blend_enable = false;
+        CHECK(!decide_sdr_ui_shadow_blend(d, out));
+
+        d = make_bd(kBlendSrcAlpha, kBlendInvSrcAlpha, kBlendSrcAlpha, kBlendInvSrcAlpha);
+        d.independent_blend = true;
+        CHECK(!decide_sdr_ui_shadow_blend(d, out));
+
+        d = make_bd(kBlendSrcAlpha, kBlendInvSrcAlpha, kBlendSrcAlpha, kBlendInvSrcAlpha);
+        d.alpha_to_coverage = true;
+        CHECK(!decide_sdr_ui_shadow_blend(d, out));
+
+        d = make_bd(kBlendSrcAlpha, kBlendInvSrcAlpha, kBlendSrcAlpha, kBlendInvSrcAlpha,
+                    kBlendOpAdd, kBlendOpAdd, 0u);
+        CHECK(!decide_sdr_ui_shadow_blend(d, out));
+    }
+
+    // RGB 安全硬守卫：sb 或 db ∈ {7 (DEST_ALPHA), 8 (INV_DEST_ALPHA), 11 (SRC_ALPHA_SAT)}
+    const std::uint32_t forbidden[] = { kBlendDestAlpha, kBlendInvDestAlpha, kBlendSrcAlphaSat };
+    for (std::uint32_t f : forbidden)
+    {
+        SdrBlendDesc out {};
+        CHECK(!decide_sdr_ui_shadow_blend(make_bd(f, kBlendInvSrcAlpha, kBlendSrcAlpha, kBlendInvSrcAlpha), out));
+        CHECK(!decide_sdr_ui_shadow_blend(make_bd(kBlendSrcAlpha, f, kBlendSrcAlpha, kBlendInvSrcAlpha), out));
+    }
+
+    // (5,6,5,6) -> true，仅改 Alpha 字段与 write_mask，RGB 原样保留
+    {
+        SdrBlendDesc in = make_bd(kBlendSrcAlpha, kBlendInvSrcAlpha, kBlendSrcAlpha, kBlendInvSrcAlpha);
+        SdrBlendDesc out {};
+        CHECK(decide_sdr_ui_shadow_blend(in, out));
+        CHECK_EQ(out.src_blend, in.src_blend);
+        CHECK_EQ(out.dest_blend, in.dest_blend);
+        CHECK_EQ(out.blend_op, in.blend_op);
+        CHECK(out.blend_enable == in.blend_enable);
+        CHECK_EQ(out.src_blend_alpha, kBlendOne);
+        CHECK_EQ(out.dest_blend_alpha, kBlendInvSrcAlpha);
+        CHECK_EQ(out.blend_op_alpha, kBlendOpAdd);
+        CHECK_EQ(out.write_mask, 0xFu);
+    }
+
+    // (5,2,5,2) -> true，仅改 Alpha 字段
+    {
+        SdrBlendDesc in = make_bd(kBlendSrcAlpha, kBlendOne, kBlendSrcAlpha, kBlendOne);
+        SdrBlendDesc out {};
+        CHECK(decide_sdr_ui_shadow_blend(in, out));
+        CHECK_EQ(out.src_blend, kBlendSrcAlpha);
+        CHECK_EQ(out.dest_blend, kBlendOne);
+        CHECK_EQ(out.blend_op, kBlendOpAdd);
+        CHECK_EQ(out.src_blend_alpha, kBlendOne);
+        CHECK_EQ(out.dest_blend_alpha, kBlendInvSrcAlpha);
+        CHECK_EQ(out.blend_op_alpha, kBlendOpAdd);
+        CHECK_EQ(out.write_mask, 0xFu);
+    }
+
+    // (2,2,2,2) -> false（已是干净累加）
+    {
+        SdrBlendDesc out {};
+        CHECK(!decide_sdr_ui_shadow_blend(make_bd(kBlendOne, kBlendOne, kBlendOne, kBlendOne), out));
+    }
+
+    // sba=ONE, dba=INV_SRC_ALPHA, opa=ADD, mask=0x7（缺 Alpha 写位）-> true 且补 0x8
+    {
+        SdrBlendDesc in = make_bd(kBlendSrcAlpha, kBlendInvSrcAlpha, kBlendOne, kBlendInvSrcAlpha,
+                                  kBlendOpAdd, kBlendOpAdd, 0x7u);
+        SdrBlendDesc out {};
+        CHECK(decide_sdr_ui_shadow_blend(in, out));
+        CHECK_EQ(out.write_mask, 0xFu);
+        CHECK_EQ(out.src_blend_alpha, kBlendOne);
+        CHECK_EQ(out.dest_blend_alpha, kBlendInvSrcAlpha);
+        CHECK_EQ(out.blend_op_alpha, kBlendOpAdd);
+    }
+
+    // sb/db ∈ {9 (DEST_COLOR), 10 (INV_DEST_COLOR)} 允许（区别于误标 9/10）
+    {
+        SdrBlendDesc out {};
+        CHECK(decide_sdr_ui_shadow_blend(make_bd(9u, 10u, kBlendSrcAlpha, kBlendInvSrcAlpha), out));
+        CHECK_EQ(out.src_blend, 9u);
+        CHECK_EQ(out.dest_blend, 10u);
+        CHECK_EQ(out.src_blend_alpha, kBlendOne);
+        CHECK_EQ(out.dest_blend_alpha, kBlendInvSrcAlpha);
+    }
+}
+
 } // namespace
 
 int main()
@@ -1095,6 +1226,7 @@ int main()
     test_dlssg_options_key();
     test_state_sample_gate();
     test_ui_alpha_fallback_latch();
+    test_sdr_uialpha_pure_logic();
 
     std::printf("NgxDlssGTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
