@@ -192,7 +192,7 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 ## 21. DLSS-G 帧生成路径性能改动的实机与性能验证未完成
 
-**现状**：2026-12-21 有一批内置 DLSS-G 帧生成路径性能改动（`present_streamline` 1/256 采样剖析与翻转 CS GPU 时间戳、`slDLSSGGetState` 采样门控、`slDLSSGSetOptions` 值语义脏检查与 Preset A 锁存、同帧池快照复用、`on_draw3_candidate` CS 状态 RAII、Depth/MV 预处理翻转融合、HUDLess 翻转融合与 SDR `output_srv` 直读）。**E2 首轮已发现并回退**：同场景 4K DLSS-G 172→164 帧的回退由 `present_streamline` 延迟 `Wait(next_v_post)` 引起（单独关闭该改动恢复 173~174 帧），已在提交 `5ec3e1c` 回退该项。其余改动的实机与性能验证尚未完成；诊断构建的 `ngx_dlssg_prof` 无输出（0 条，待查）。
+**现状**：2026-12-21 有一批内置 DLSS-G 帧生成路径性能改动（`present_streamline` 1/256 采样剖析与翻转 CS GPU 时间戳、`slDLSSGGetState` 采样门控、`slDLSSGSetOptions` 值语义脏检查与 Preset A 锁存、同帧池快照复用、`on_draw3_candidate` CS 状态 RAII、Depth/MV 预处理翻转融合、HUDLess 翻转融合与 SDR `output_srv` 直读）。**E2 首轮已发现并回退**：同场景 4K DLSS-G 172→164 帧的回退由 `present_streamline` 延迟 `Wait(next_v_post)` 引起（单独关闭该改动恢复 173~174 帧），已在提交 `5ec3e1c` 回退该项。回退后同场景复验 173~174 帧，与基线 172~173 持平（差<1%，未测出可测收益）。其余改动的实机与性能验证尚未完成；诊断构建的 `ngx_dlssg_prof` 无输出（0 条，待查）。
 
 **影响**：其余各项改动的实际 GPU 收益与实机稳定性没有 E2/E3 证据；`flip_ui_us` 门槛下的 `numthreads` 线程组 A/B 未触发、未调参。
 
