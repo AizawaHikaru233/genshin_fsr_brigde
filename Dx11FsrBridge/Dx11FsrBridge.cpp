@@ -15053,10 +15053,15 @@ bool try_fsr2_translation_draw(
                 sdk_in.camera_far = g_config.ffx12_camera_far;
                 sdk_in.camera_fov_vertical =
                     0.7853981634f * g_config.ffx12_fov_scale;
-                // 2026-12-20（FSR 4.0.2 MLFI 相机位姿）：透视主相机位姿就绪时同步填入世界空间基底与真实垂直 FOV。
+                // 2026-12-21（FSR 4.0.2 MLFI 帧锁定位姿 + 真实 near/far）：优先消费主线程 RenderToken 快照的
+                // camera_pose，保证与本帧 jitter/depth/mv 严格同帧且无跨线程撕裂；并采用投影矩阵解析出的真实
+                // near/far（原神实测 0.25 / 6000.0，避免 INI 0.5 造成 MLFI invProj 深度 2 倍偏差）。
                 {
                     il2cpp_callsite::CameraPose pose {};
-                    if (il2cpp_callsite::latest_camera_pose(pose))
+                    const bool have_pose = call_params.camera_pose.valid
+                        ? ((pose = call_params.camera_pose), true)
+                        : il2cpp_callsite::latest_camera_pose(pose);
+                    if (have_pose)
                     {
                         std::memcpy(sdk_in.camera_position, pose.position, sizeof(sdk_in.camera_position));
                         std::memcpy(sdk_in.camera_up, pose.up, sizeof(sdk_in.camera_up));
@@ -15064,6 +15069,11 @@ bool try_fsr2_translation_draw(
                         std::memcpy(sdk_in.camera_forward, pose.forward, sizeof(sdk_in.camera_forward));
                         sdk_in.camera_pose_valid = true;
                         sdk_in.camera_fov_vertical = pose.fov_y * g_config.ffx12_fov_scale;
+                        if (pose.near_plane > 0.0f && pose.far_plane > pose.near_plane)
+                        {
+                            sdk_in.camera_near = pose.near_plane;
+                            sdk_in.camera_far = pose.far_plane;
+                        }
                     }
                 }
                 // 帧时间：FSR 语义 = 游戏帧时长（运动矢量按帧归一化的时间步）。

@@ -50,6 +50,8 @@ float g_projection_matrix[16] {};
 std::uint64_t g_projection_camera = 0;
 void *g_last_native_cam = nullptr;
 float g_last_fov_y = 0.0f;
+float g_last_near = 0.0f;
+float g_last_far = 0.0f;
 CameraPose g_camera_pose {};
 std::atomic_uint64_t g_projection_generation { 0 };
 std::mutex g_projection_mutex;
@@ -105,6 +107,11 @@ __declspec(noinline) void on_render_enter(void *this_ptr, void *context_ptr)
         std::memcpy(&cp.frame_index, p + g_offsets.frame_index, 4);
         std::memcpy(&cp.jitter_x, p + g_offsets.jitter, 4);
         std::memcpy(&cp.jitter_y, p + g_offsets.jitter + 4, 4);
+        // 2026-12-21（修复 MLFI 跨线程相机位姿失步）：在 Unity 主线程 FFX_FSR2::Render 入口当场快照
+        // CameraPose（含实时 [native_cam + w2c_off] 与投影 near/far/fov）并随 RenderToken 传递，
+        // 避免渲染线程滞后 1~2 帧读取主线程下一帧矩阵或遭遇跨线程撕裂读。
+        // 锁序：必须在取 g_inst_mutex 之前完成，绝不与 g_projection_mutex 嵌套。
+        (void)il2cpp_callsite::latest_camera_pose(cp.camera_pose);
         // 按实例记录（保持全局兼容 + 每实例代次）
         //
         // ⚠️ 数据竞争修复（2026-09-19）：
@@ -1028,6 +1035,8 @@ void shutdown()
         g_projection_camera = 0;
         g_last_native_cam = nullptr;
         g_last_fov_y = 0.0f;
+        g_last_near = 0.0f;
+        g_last_far = 0.0f;
         std::memset(g_projection_matrix, 0, sizeof(g_projection_matrix));
         g_projection_generation.store(0, std::memory_order_release);
     }
@@ -1339,7 +1348,29 @@ static bool try_read_matrix_at_offset(const void *native_cam, std::uint32_t offs
     }
 }
 
-static bool extract_pose_from_w2c(const float w2c[16], float fov_y, CameraPose &out)
+static bool extract_near_far_from_proj(const float matrix[16], float &out_near, float &out_far)
+{
+    out_near = 0.0f;
+    out_far = 0.0f;
+    // 2026-12-21（真实近远裁剪面）：Unity 透视投影矩阵在 OpenGL 约定下 m[11]≈-1、m[15]≈0，
+    // m[10]=-(F+N)/(F-N)、m[14]=-2FN/(F-N)，反解得 N=B/(A-1)、F=B/(A+1)。
+    // 实测原神投影矩阵 m[5]=2.414213（fov=45°）、m[10]=-1.000083、m[14]=-0.500021 ⇒ N=0.250000、F=6000.0。
+    const float A = matrix[10];
+    const float B = matrix[14];
+    if (!std::isfinite(A) || !std::isfinite(B) || A >= -1.0f - 1e-6f || B >= -1e-6f)
+        return false;
+    const float near_v = B / (A - 1.0f);
+    const float far_v = B / (A + 1.0f);
+    if (!std::isfinite(near_v) || !std::isfinite(far_v) ||
+        near_v < 0.01f || near_v > 100.0f ||
+        far_v <= near_v * 2.0f || far_v > 1000000.0f)
+        return false;
+    out_near = near_v;
+    out_far = far_v;
+    return true;
+}
+
+static bool extract_pose_from_w2c(const float w2c[16], float fov_y, float near_plane, float far_plane, CameraPose &out)
 {
     // 校验刚体变换矩阵末行 (0, 0, 0, 1)，避免读取到未初始化或已释放对象内存。
     if (!std::isfinite(fov_y) ||
@@ -1389,6 +1420,8 @@ static bool extract_pose_from_w2c(const float w2c[16], float fov_y, CameraPose &
     out.position[1] = py;
     out.position[2] = pz;
     out.fov_y = fov_y;
+    out.near_plane = near_plane;
+    out.far_plane = far_plane;
     out.valid = true;
     return true;
 }
@@ -1403,6 +1436,8 @@ __declspec(noinline) void on_projection_setter_enter(void *camera_ptr, const voi
 
     // 2026-12-20：仅透视 3D 主相机更新 g_last_native_cam / g_camera_pose，避免 UI/正交/阴影相机覆盖。
     float fov_y = 0.0f;
+    float near_v = 0.0f;
+    float far_v = 0.0f;
     void *native_cam = nullptr;
     CameraPose new_pose {};
     bool pose_ok = false;
@@ -1413,12 +1448,13 @@ __declspec(noinline) void on_projection_setter_enter(void *camera_ptr, const voi
     if (is_persp && camera_ptr != nullptr)
     {
         fov_y = std::clamp(2.0f * std::atan(1.0f / std::fabs(matrix[5])), 0.15f, 2.5f);
+        (void)extract_near_far_from_proj(matrix, near_v, far_v);
         if (try_read_native_cam(camera_ptr, native_cam))
         {
             const std::uint32_t w2c_off = g_w2c_offset.load(std::memory_order_acquire);
             float w2c[16] {};
             if (w2c_off != 0 && try_read_matrix_at_offset(native_cam, w2c_off, w2c))
-                pose_ok = extract_pose_from_w2c(w2c, fov_y, new_pose);
+                pose_ok = extract_pose_from_w2c(w2c, fov_y, near_v, far_v, new_pose);
         }
     }
 
@@ -1429,6 +1465,8 @@ __declspec(noinline) void on_projection_setter_enter(void *camera_ptr, const voi
     {
         g_last_native_cam = native_cam;
         g_last_fov_y = fov_y;
+        g_last_near = near_v;
+        g_last_far = far_v;
     }
     if (pose_ok)
         g_camera_pose = new_pose;
@@ -1636,11 +1674,15 @@ bool latest_camera_pose(CameraPose &out)
 {
     void *native_cam = nullptr;
     float fov_y = 0.0f;
+    float near_v = 0.0f;
+    float far_v = 0.0f;
     CameraPose cached {};
     {
         std::lock_guard lock(g_projection_mutex);
         native_cam = g_last_native_cam;
         fov_y = g_last_fov_y;
+        near_v = g_last_near;
+        far_v = g_last_far;
         cached = g_camera_pose;
     }
     // 2026-12-20：在锁外直读实时 [native_cam + w2c_offset]，避免 OnPreCull 时序滞后或持锁读取游戏内存。
@@ -1650,7 +1692,7 @@ bool latest_camera_pose(CameraPose &out)
         float w2c[16] {};
         CameraPose live {};
         if (try_read_matrix_at_offset(native_cam, w2c_off, w2c) &&
-            extract_pose_from_w2c(w2c, fov_y, live))
+            extract_pose_from_w2c(w2c, fov_y, near_v, far_v, live))
         {
             out = live;
             return true;

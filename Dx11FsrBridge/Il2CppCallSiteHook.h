@@ -71,6 +71,20 @@ struct Config
     FieldOffsets offsets {};                 // 2026-12-16：语义解析出的字段偏移
 };
 
+// 2026-12-20（FSR 4.0.2 MLFI 相机位姿）：动态解析 native GetWorldToCameraMatrix 并提取透视主相机位姿与垂直 FOV。
+// 2026-12-21：新增 near_plane / far_plane，从透视投影矩阵动态反算真实近远裁剪面。
+struct CameraPose
+{
+    float position[3] { 0.0f, 0.0f, 0.0f };
+    float up[3] { 0.0f, 1.0f, 0.0f };
+    float right[3] { 1.0f, 0.0f, 0.0f };
+    float forward[3] { 0.0f, 0.0f, 1.0f };
+    float fov_y = 0.0f;
+    float near_plane = 0.0f;
+    float far_plane = 0.0f;
+    bool valid = false;
+};
+
 // stub 从 FFX_FSR2 实例捕获的每帧参数（字段偏移来自 6.6/6.7 dump，getter 字节已实证）
 struct CapturedParams
 {
@@ -80,6 +94,7 @@ struct CapturedParams
     std::uint32_t display_w = 0, display_h = 0;
     std::uint32_t frame_index = 0;
     float jitter_x = 0.0f, jitter_y = 0.0f;
+    CameraPose camera_pose {};
 };
 
 // One concrete FFX_FSR2::Render invocation.  The draw hook must consume a
@@ -153,16 +168,6 @@ std::size_t camera_floats(float *out, std::size_t capacity); // 拷贝捕获到�
 
 // 在 ConfigureJitteredProjectionMatrix 的已确认 setter 入口观察最终 4x4 矩阵。
 // 只复制 setter 的 rdx 入参，绝不修改 Camera 或矩阵内容。
-// 2026-12-20（FSR 4.0.2 MLFI 相机位姿）：动态解析 native GetWorldToCameraMatrix 并提取透视主相机位姿与垂直 FOV。
-struct CameraPose
-{
-    float position[3] { 0.0f, 0.0f, 0.0f };
-    float up[3] { 0.0f, 1.0f, 0.0f };
-    float right[3] { 1.0f, 0.0f, 0.0f };
-    float forward[3] { 0.0f, 0.0f, 1.0f };
-    float fov_y = 0.0f;
-    bool valid = false;
-};
 bool install_projection_setter(std::uint64_t exe_base, const Config &cfg);
 bool projection_ready();
 bool projection_w2c_resolved();

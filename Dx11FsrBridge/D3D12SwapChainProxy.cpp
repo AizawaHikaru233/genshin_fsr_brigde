@@ -2090,7 +2090,9 @@ void main(uint3 tid : SV_DispatchThreadID)
                                              " up=" + std::to_string(prep.cameraUp[0]) + "," +
                                              std::to_string(prep.cameraUp[1]) + "," +
                                              std::to_string(prep.cameraUp[2]) +
-                                             " fov=" + std::to_string(prep.cameraFovAngleVertical));
+                                             " fov=" + std::to_string(prep.cameraFovAngleVertical) +
+                                             " near=" + std::to_string(prep.cameraNear) +
+                                             " far=" + std::to_string(prep.cameraFar));
                                 }
                                 const ffxReturnCode_t prep_rc = m_fg_api.dispatch(&m_fg_ctx, &prep.header);
                                 if (prep_rc != FFX_API_RETURN_OK && m_cb.log && m_fg_prep_err_logs < 3)
