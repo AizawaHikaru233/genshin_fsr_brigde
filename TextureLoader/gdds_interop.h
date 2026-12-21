@@ -46,6 +46,18 @@ ID3D11Texture2D *LoadGddsTexture(const wchar_t *gdds_path, uint64_t *out_ready_f
 HRESULT LoadGddsTextureEntry(ID3D11Device *device, const wchar_t *path,
                              TextureLoadResult *out);
 
+// 2026-12-22 两阶段流水线：Begin 在渲染线程创建共享纹理并把多个请求提交给 DirectStorage；
+// Finish 在后台线程等待完成并 Signal 共享 fence。渲染线程之后用 TryTake 非阻塞取结果。
+// 与同步 LoadGddsTexture 互斥使用（async_load=2 时仅流水线调用这两个入口）。
+struct GddsJob;
+GddsJob *BeginGddsLoad(const wchar_t *path);
+void FinishGddsLoad(GddsJob *job);
+// 返回 0=未完成 1=成功 2=失败；成功时 out 接收结果（texture 所有权转交调用方）。
+int TakeGddsResult(GddsJob *job, TextureLoadResult *out);
+void DestroyGddsJob(GddsJob *job);
+// 仅 DLL_PROCESS_DETACH：放弃静态 COM 持有而不 Release，避免在 loader lock 内析构 DStorage。
+void DetachGlobalsForProcessExit() noexcept;
+
 // 渲染线程在绑定替换纹理前调用：等待 GDDS 写入完成（幂等，仅当 fence 值
 // 未达到时阻塞；DS 已完成后通常立即返回）。必须在游戏渲染线程（拥有立即
 // 上下文的线程）调用。

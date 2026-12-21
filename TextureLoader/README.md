@@ -131,7 +131,7 @@ dump_hashes = 0                 ; 1=每个不同纹理哈希导出一行 `[hash]
 vram_threshold =                ; 显存危急阈值；留空=按显存容量自适应（4GB→20%...24GB→13%）
 max_texture_side = 0            ; 替换纹理最大边长；0=不限制（默认）
 gdds_enabled = 1                ; 1=启用 GDDS（DirectStorage GPU 解压，默认）；0=禁用
-async_load =                    ; 留空=自动（NVIDIA→同步，AMD/Intel→异步）；0=强制同步；1=强制异步
+async_load =                    ; 留空=自动（NVIDIA→2 两阶段流水线，AMD/Intel→1）；0=强制同步；1=旧版后台异步；2=两阶段流水线
 ```
 
 > **加载方式说明**：`async_load` 留空时按 GPU 厂商自动选择——NVIDIA 用**同步**

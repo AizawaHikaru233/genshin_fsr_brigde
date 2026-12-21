@@ -67,7 +67,7 @@
 |---|---|
 | 极速通道：`g_activeCount==0` 时单条 volatile 读直接透传 | 未启用替换时零开销 |
 | 紧凑活跃数组替代 `unordered_set` + 共享锁 | 消除 93 万次/秒绑定 × 锁的原子操作开销 |
-| 异步 DDS/GDDS 加载（`AsyncLoadThread` 消费 `g_loadQueue`；`async_load` 留空按厂商自动：NVIDIA→同步（后台线程建纹理曾触发驱动崩溃，已修复）、AMD/Intel→异步） | 切换角色掉帧大幅下降（渲染线程不阻塞于磁盘 IO + 建纹理） |
+| 异步 DDS/GDDS 加载（`AsyncLoadThread` 消费 `g_loadQueue`；`async_load` 留空按厂商自动：NVIDIA→2 两阶段流水线、AMD/Intel→1 旧版后台异步；0=同步，1=旧版后台建纹理，2=渲染线程建纹理/后台读文件与等 GDDS 完成，GDDS 最多 2 张在途，首次绑定才提交 GPU） | 避免 NVIDIA 在后台线程建纹理的驱动缺陷，同时把 DDS 读取、GDDS 解压等待移出渲染线程；`[HIT] load_ms` 给出分项实测 |
 | 渲染线程延迟释放（`QueueRelease`/`FlushPendingRelease`） | 非渲染线程不直接 Release D3D11 对象——修复 AMD 驱动内 UAF（快速切换角色崩溃） |
 | 显存压力驱动淘汰 v2（`VramMonitorThread` 查 `IDXGIAdapter3::QueryVideoMemoryInfo`，探针频率按压力 5s/3s/1.5s/0.8s 自适应；四分区 Comfort/Mild/Pressure/Critical + P 压力系数） | 可用显存低于阈值（`vram_threshold`，留空按容量自适应 4GB→20%…24GB→13%）时淘汰 `refcount==0` 缓存：LRU 为主、大纹理优先；热豁免：30s 内重载的纹理 5min 内不再淘汰；未达阈值不清理 |
 
