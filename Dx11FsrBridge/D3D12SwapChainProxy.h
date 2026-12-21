@@ -36,8 +36,11 @@ namespace d3d12_proxy
     {
         ID3D12Resource *depth = nullptr;
         ID3D12Resource *motion_vectors = nullptr;
+        // 2026-12-21（Phase 2B pre-overlay HUDLess）：超分输出直出、先于 NameplateOverlay 与后处理的正立 3D 帧。
+        ID3D12Resource *hudless = nullptr;
         DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;
         DXGI_FORMAT mv_format = DXGI_FORMAT_UNKNOWN;
+        DXGI_FORMAT hudless_format = DXGI_FORMAT_UNKNOWN;
         ID3D12Fence *upscale_fence = nullptr;
         std::uint64_t upscale_fence_value = 0;
         std::uint32_t render_width = 0;

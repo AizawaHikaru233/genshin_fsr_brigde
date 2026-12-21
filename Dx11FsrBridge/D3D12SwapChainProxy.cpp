@@ -91,9 +91,12 @@ namespace d3d12_proxy
             ComPtr<ID3D12Resource> motion_vectors;
             ComPtr<ID3D12Resource> hudless;
             ComPtr<ID3D12Resource> ui;
+            // 2026-12-21（Phase 2B pre-overlay HUDLess）：超分输出直出、先于 NameplateOverlay 与后处理的正立 3D 帧。
+            ComPtr<ID3D12Resource> pre_overlay_hudless;
             ComPtr<ID3D12Fence> upscale_fence;
             DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;
             DXGI_FORMAT mv_format = DXGI_FORMAT_UNKNOWN;
+            DXGI_FORMAT pre_overlay_hudless_format = DXGI_FORMAT_UNKNOWN;
             std::uint64_t upscale_fence_value = 0;
             std::uint32_t render_width = 0;
             std::uint32_t render_height = 0;
@@ -322,6 +325,8 @@ void main(uint3 tid : SV_DispatchThreadID)
                     return;
                 m_staged_fg.depth = data.depth;
                 m_staged_fg.motion_vectors = data.motion_vectors;
+                m_staged_fg.pre_overlay_hudless = data.hudless;
+                m_staged_fg.pre_overlay_hudless_format = data.hudless_format;
                 m_staged_fg.hudless.Reset();
                 m_staged_fg.ui.Reset();
                 m_staged_fg.upscale_fence = data.upscale_fence;
@@ -346,7 +351,12 @@ void main(uint3 tid : SV_DispatchThreadID)
                 m_staged_fg.reset = data.reset;
                 m_staged_fg.valid = true;
                 // 2026-12-20（Phase 2B）：超分派发成功后武装本帧 HUD-less 抓帧，等首个全屏不透明后缓冲合成 draw。
-                if (m_hudless_enabled.load(std::memory_order_acquire))
+                // 2026-12-21：Phase 2B 若已有超分输出直出的 pre-overlay HUDLess（同名格式），
+                // 跳过冗余 4K PS SRV[1] 翻转 CS；Phase 2C 仍按需抓取独立 UI 环。
+                const bool have_pre_overlay_hudless =
+                    (!m_cb.enable_separate_ui && data.hudless != nullptr &&
+                     data.hudless_format == m_real_format);
+                if (m_hudless_enabled.load(std::memory_order_acquire) && !have_pre_overlay_hudless)
                     m_hudless_armed.store(true, std::memory_order_release);
             }
 
@@ -2003,13 +2013,36 @@ void main(uint3 tid : SV_DispatchThreadID)
                         // 2026-12-20（Phase 2C）：纯 3D 已直拷交换链 dst，清空 HUDLessColor 关闭启发式差分。
                         fg_cfg.HUDLessColor = FfxApiResource {};
                     }
-                    else if (run_fg && job.fg.hudless)
+                    else if (run_fg && (job.fg.pre_overlay_hudless || job.fg.hudless))
                     {
-                        // 2026-12-20（Phase 2B）：共享 NT 纹理经 v1 围栏保证 D3D11 CopyResource 已完成，
+                        // 2026-12-20（Phase 2B）：共享 NT 纹理经 v1 围栏保证 D3D11 写入已完成，
                         // 在 D3D12 侧初始为 COMMON 态交给 FFX FG 提取 UI。
-                        fg_cfg.HUDLessColor = ffxApiGetResourceDX12(
-                            job.fg.hudless.Get(), FFX_API_RESOURCE_STATE_COMMON);
-                        fg_cfg.HUDLessColor.description.format = ffxApiGetSurfaceFormatDX12(m_real_format);
+                        // 2026-12-21：优先使用 Ffx12Backend 超分输出直出的 pre-overlay HUDLess（对齐 NGX 链路），
+                        // 格式不匹配或未命中时 fail-open 回退 PS SRV[1] 后处理帧。
+                        const bool use_pre_overlay =
+                            (job.fg.pre_overlay_hudless != nullptr &&
+                             job.fg.pre_overlay_hudless_format == m_real_format);
+                        ID3D12Resource *const hudless_res = use_pre_overlay
+                            ? job.fg.pre_overlay_hudless.Get()
+                            : job.fg.hudless.Get();
+                        if (hudless_res != nullptr)
+                        {
+                            fg_cfg.HUDLessColor = ffxApiGetResourceDX12(
+                                hudless_res, FFX_API_RESOURCE_STATE_COMMON);
+                            fg_cfg.HUDLessColor.description.format =
+                                ffxApiGetSurfaceFormatDX12(m_real_format);
+                            if (m_cb.log && !m_fg_hudless_src_logged)
+                            {
+                                m_fg_hudless_src_logged = true;
+                                m_cb.log(std::string("d3d12_proxy_fg_hudless_src mode=") +
+                                         (use_pre_overlay ? "pre_overlay_output" : "srv1_postprocess") +
+                                         " fmt=" + std::to_string(static_cast<unsigned>(m_real_format)));
+                            }
+                        }
+                        else
+                        {
+                            fg_cfg.HUDLessColor = FfxApiResource {};
+                        }
                     }
                     else
                     {
@@ -2532,6 +2565,7 @@ void main(uint3 tid : SV_DispatchThreadID)
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
                 m_fg_local_copy_logged = false;
                 m_fg_world_pose_logged = false;
+                m_fg_hudless_src_logged = false;
 #endif
                 m_real_bbs.clear();
                 m_bb_d12.Reset();
@@ -3314,8 +3348,12 @@ void main(uint3 tid : SV_DispatchThreadID)
                     job.prof_sample = prof_sample;
 #endif
                     m_hudless_armed.store(false, std::memory_order_release);
+                    const bool have_staged_hudless =
+                        (m_staged_fg.hudless != nullptr) ||
+                        (!m_cb.enable_separate_ui && m_staged_fg.pre_overlay_hudless != nullptr &&
+                         m_staged_fg.pre_overlay_hudless_format == m_real_format);
                     if (m_hudless_enabled.load(std::memory_order_acquire) &&
-                        m_staged_fg.valid && !m_staged_fg.hudless)
+                        m_staged_fg.valid && !have_staged_hudless)
                     {
                         ++m_hudless_miss_frames;
                         if (m_hudless_miss_frames == 30 && !m_hudless_miss_logged)
@@ -3584,6 +3622,7 @@ void main(uint3 tid : SV_DispatchThreadID)
                 (void)m_hudless_yflip_cs.Detach();
                 (void)m_staged_fg.ui.Detach();
                 (void)m_staged_fg.hudless.Detach();
+                (void)m_staged_fg.pre_overlay_hudless.Detach();
                 (void)m_staged_fg.depth.Detach();
                 (void)m_staged_fg.motion_vectors.Detach();
                 (void)m_staged_fg.upscale_fence.Detach();
@@ -3705,6 +3744,7 @@ void main(uint3 tid : SV_DispatchThreadID)
             std::uint32_t m_fg_pose_logs = 0;
             bool m_fg_local_copy_logged = false;
             bool m_fg_world_pose_logged = false;
+            bool m_fg_hudless_src_logged = false;
 #endif
             CreateCallbacks m_cb {};
             static constexpr std::size_t k_max_pending_presents = 2;
