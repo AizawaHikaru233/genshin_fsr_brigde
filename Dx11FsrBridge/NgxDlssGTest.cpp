@@ -1704,6 +1704,243 @@ void test_camera_matrices_pure_logic()
     }
 }
 
+// 2026-12-22（DLSS-G 静态世界 FP32 运动矢量去量化）：纯函数单测。
+void test_dequantize_static_mv_pixel()
+{
+    using namespace ngx_dlssg;
+
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+
+    // 构造纯平移重投影矩阵，使任意像素处的解析相机运动矢量恰为 (cmvx, cmvy)：
+    // prev_clip = (cur_ndc.x + 2*cmvx, cur_ndc.y - 2*cmvy, z, 1)
+    // 经 prev_ndc / prev_uv 换算后 cam_mv == (cmvx, cmvy)。
+    auto make_clip_to_prev = [](float cmvx, float cmvy, float m[16])
+    {
+        std::memset(m, 0, sizeof(float) * 16u);
+        m[0] = 1.0f;
+        m[5] = 1.0f;
+        m[10] = 1.0f;
+        m[12] = 2.0f * cmvx;
+        m[13] = -2.0f * cmvy;
+        m[15] = 1.0f;
+    };
+
+    const float kRenderW = 3840.0f;
+    const float kRenderH = 2160.0f;
+    const float kPixelX = 1920.0f;
+    const float kPixelY = 1080.0f;
+    const float kZ = 0.7f;
+
+    // 1) 静态天空：|cam_mv| ≈ 0.04，game_mv 落在 cam_mv ± q1 内 → 输出 ≈ cam_mv。
+    {
+        float m[16] {};
+        make_clip_to_prev(0.04f, 0.0f, m);
+        const float q1 = 4.0f * std::sqrt(0.04f) / 1023.0f;
+        const float gx = 0.04f + q1;
+        const float gy = 0.0f;
+        const MvDequantOut r =
+            dequantize_static_mv_pixel(kPixelX, kPixelY, kZ, gx, gy, m, kRenderW, kRenderH);
+        CHECK(std::fabs(r.x - 0.04f) < 1e-5f);
+        CHECK(std::fabs(r.y - 0.0f) < 1e-5f);
+        CHECK(r.replaced);
+    }
+
+    // 2) 静态墙面：game_mv 恰为 cam_mv ± 1.5 个 LSB → 输出 ≈ cam_mv。
+    {
+        float m[16] {};
+        make_clip_to_prev(0.04f, 0.04f, m);
+        const float q1 = 4.0f * std::sqrt(0.04f) / 1023.0f;
+        const float delta = 1.5f * q1;
+        {
+            const float gx = 0.04f + delta;
+            const float gy = 0.04f + delta;
+            const MvDequantOut r =
+                dequantize_static_mv_pixel(kPixelX, kPixelY, kZ, gx, gy, m, kRenderW, kRenderH);
+            CHECK(std::fabs(r.x - 0.04f) < 1e-5f);
+            CHECK(std::fabs(r.y - 0.04f) < 1e-5f);
+            CHECK(r.replaced);
+        }
+        {
+            const float gx = 0.04f - delta;
+            const float gy = 0.04f - delta;
+            const MvDequantOut r =
+                dequantize_static_mv_pixel(kPixelX, kPixelY, kZ, gx, gy, m, kRenderW, kRenderH);
+            CHECK(std::fabs(r.x - 0.04f) < 1e-5f);
+            CHECK(std::fabs(r.y - 0.04f) < 1e-5f);
+            CHECK(r.replaced);
+        }
+    }
+
+    // 3) 动态物体：game_mv 与 cam_mv 相差 10 个 LSB 以上 → 输出严格等于 game_mv。
+    {
+        float m[16] {};
+        make_clip_to_prev(0.04f, 0.04f, m);
+        const float q1 = 4.0f * std::sqrt(0.04f) / 1023.0f;
+        const float gx = 0.04f + 10.0f * q1;
+        const float gy = 0.04f - 10.0f * q1;
+        const MvDequantOut r =
+            dequantize_static_mv_pixel(kPixelX, kPixelY, kZ, gx, gy, m, kRenderW, kRenderH);
+        CHECK(r.x == gx);
+        CHECK(r.y == gy);
+        CHECK(!r.replaced);
+    }
+
+    // 4) 过渡带单调性：err <= lo 时 blend == 0，err >= hi 时 blend == 1，带内单调过渡。
+    {
+        float m[16] {};
+        const float cmvx = 0.04f;
+        make_clip_to_prev(cmvx, 0.0f, m);
+        const float q1_base = 4.0f * std::sqrt(cmvx) / 1023.0f;
+        const float step = q1_base; // 10 步覆盖 0 .. 10 个 LSB
+        const float lo_base = 3.0f * q1_base + 0.75f / kRenderW;
+
+        float prev_dist = 0.0f;
+        for (int k = 0; k <= 10; ++k)
+        {
+            const float err = static_cast<float>(k) * step;
+            const float gx = cmvx + err;
+            const MvDequantOut r =
+                dequantize_static_mv_pixel(kPixelX, kPixelY, kZ, gx, 0.0f, m, kRenderW, kRenderH);
+            const float dist = r.x - cmvx;
+            CHECK(dist >= prev_dist - 1e-12f);
+            prev_dist = dist;
+            if (err <= lo_base)
+            {
+                // err <= lo：blend == 0，输出等于 cam_mv。
+                CHECK(std::fabs(r.x - cmvx) < 1e-5f);
+            }
+        }
+
+        // err 远大于 hi（hi ≈ 5*q1 + 1.5/w）→ blend == 1，输出严格等于 game_mv。
+        {
+            const float gx = cmvx + 0.02f;
+            const MvDequantOut r =
+                dequantize_static_mv_pixel(kPixelX, kPixelY, kZ, gx, 0.0f, m, kRenderW, kRenderH);
+            CHECK(r.x == gx);
+            CHECK(!r.replaced);
+        }
+    }
+
+    // 5) fail-open 边界：任一无效应均返回原 game_mv 且 replaced == false。
+    {
+        const float gx = 0.123f;
+        const float gy = -0.456f;
+        float m[16] {};
+        make_clip_to_prev(0.04f, 0.0f, m);
+
+        auto expect_fail_open = [&](float z, float gmvx, float gmvy, const float mm[16], float w,
+                                    float h)
+        {
+            const MvDequantOut r =
+                dequantize_static_mv_pixel(kPixelX, kPixelY, z, gmvx, gmvy, mm, w, h);
+            CHECK(!r.replaced);
+            if (std::isnan(gmvx))
+                CHECK(std::isnan(r.x));
+            else
+                CHECK(r.x == gmvx);
+            if (std::isnan(gmvy))
+                CHECK(std::isnan(r.y));
+            else
+                CHECK(r.y == gmvy);
+        };
+
+        // prev_clip.w <= 1e-5：w == 0、w == 1e-6、w < 0。
+        float m_w0[16] {};
+        m_w0[0] = 1.0f; m_w0[5] = 1.0f; m_w0[10] = 1.0f; m_w0[15] = 0.0f;
+        expect_fail_open(kZ, gx, gy, m_w0, kRenderW, kRenderH);
+
+        float m_w_small[16] {};
+        m_w_small[0] = 1.0f; m_w_small[5] = 1.0f; m_w_small[10] = 1.0f; m_w_small[15] = 1e-6f;
+        expect_fail_open(kZ, gx, gy, m_w_small, kRenderW, kRenderH);
+
+        float m_w_neg[16] {};
+        m_w_neg[0] = 1.0f; m_w_neg[5] = 1.0f; m_w_neg[10] = 1.0f; m_w_neg[15] = -1.0f;
+        expect_fail_open(kZ, gx, gy, m_w_neg, kRenderW, kRenderH);
+
+        // prev_clip.w == +Inf（满足 > 1e-5，必须显式排除）与 NaN。
+        float m_w_inf[16] {};
+        m_w_inf[0] = 1.0f; m_w_inf[5] = 1.0f; m_w_inf[10] = 1.0f; m_w_inf[15] = pinf;
+        expect_fail_open(kZ, gx, gy, m_w_inf, kRenderW, kRenderH);
+
+        float m_w_nan[16] {};
+        m_w_nan[0] = 1.0f; m_w_nan[5] = 1.0f; m_w_nan[10] = 1.0f; m_w_nan[15] = qnan;
+        expect_fail_open(kZ, gx, gy, m_w_nan, kRenderW, kRenderH);
+
+        // prev_clip.xy 非有限（cam_mv 计算来源含 NaN / Inf）。
+        float m_xy_nan[16] {};
+        make_clip_to_prev(0.04f, 0.0f, m_xy_nan);
+        m_xy_nan[12] = qnan;
+        expect_fail_open(kZ, gx, gy, m_xy_nan, kRenderW, kRenderH);
+
+        float m_xy_inf[16] {};
+        make_clip_to_prev(0.04f, 0.0f, m_xy_inf);
+        m_xy_inf[13] = pinf;
+        expect_fail_open(kZ, gx, gy, m_xy_inf, kRenderW, kRenderH);
+
+        // cam_mv 非有限：prev_clip.x 有限但 prev_clip.w 极小 → prev_clip.x / prev_clip.w
+        // 在 float 范围溢出为 +Inf，必须 fail-open 返回原 game_mv。
+        float m_cam_inf[16] {};
+        m_cam_inf[0] = 1.0f;
+        m_cam_inf[5] = 1.0f;
+        m_cam_inf[10] = 1.0f;
+        m_cam_inf[12] = 3.0e38f;
+        m_cam_inf[15] = 1.1e-5f;
+        expect_fail_open(kZ, gx, gy, m_cam_inf, kRenderW, kRenderH);
+
+        // z_ndc NaN / ±Inf。
+        expect_fail_open(qnan, gx, gy, m, kRenderW, kRenderH);
+        expect_fail_open(pinf, gx, gy, m, kRenderW, kRenderH);
+        expect_fail_open(-pinf, gx, gy, m, kRenderW, kRenderH);
+
+        // game_mv 含 NaN / Inf。
+        expect_fail_open(kZ, qnan, gy, m, kRenderW, kRenderH);
+        expect_fail_open(kZ, gx, qnan, m, kRenderW, kRenderH);
+        expect_fail_open(kZ, pinf, gy, m, kRenderW, kRenderH);
+        expect_fail_open(kZ, gx, -pinf, m, kRenderW, kRenderH);
+
+        // render_w / render_h 非法（0 或负）。
+        expect_fail_open(kZ, gx, gy, m, 0.0f, kRenderH);
+        expect_fail_open(kZ, gx, gy, m, kRenderW, 0.0f);
+        expect_fail_open(kZ, gx, gy, m, -kRenderW, kRenderH);
+        expect_fail_open(kZ, gx, gy, m, kRenderW, -kRenderH);
+    }
+
+    // 6) 量化带自洽：用 blend 起始边界 err_lo = 3*q1 + 0.75/w 反推 q1，
+    //    与理论 4*sqrt(|mv|)/1023 误差 < 1%。
+    {
+        const float mvs[] = { 0.001f, 0.01f, 0.04f, 0.10f };
+        for (float mv : mvs)
+        {
+            float m[16] {};
+            make_clip_to_prev(mv, 0.0f, m);
+            const double q1_theory = 4.0 * std::sqrt(static_cast<double>(mv)) / 1023.0;
+            // err == 0 时 blend == 0，输出即 cam_mv 的浮点值，用作比较基准。
+            const float cam_ref =
+                dequantize_static_mv_pixel(kPixelX, kPixelY, kZ, mv, 0.0f, m, kRenderW, kRenderH).x;
+
+            double lo = 0.0;
+            double hi = 1.5 * static_cast<double>(mv);
+            for (int it = 0; it < 80; ++it)
+            {
+                const double mid = 0.5 * (lo + hi);
+                // game = cam - err，使 max(|cam|, |game|) == |mv|，与理论 q1 同口径。
+                const float gx = mv - static_cast<float>(mid);
+                const MvDequantOut r =
+                    dequantize_static_mv_pixel(kPixelX, kPixelY, kZ, gx, 0.0f, m, kRenderW, kRenderH);
+                if (r.x != cam_ref)
+                    hi = mid;
+                else
+                    lo = mid;
+            }
+            const double q1_inferred =
+                (hi - 0.75 / static_cast<double>(kRenderW)) / 3.0;
+            const double rel = std::fabs(q1_inferred - q1_theory) / q1_theory;
+            CHECK(rel < 0.01);
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -1723,6 +1960,7 @@ int main()
     test_sdr_uialpha_pure_logic();
     test_temporal_reset_tracker();
     test_camera_matrices_pure_logic();
+    test_dequantize_static_mv_pixel();
 
     std::printf("NgxDlssGTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

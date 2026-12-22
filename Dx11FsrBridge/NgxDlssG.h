@@ -1381,6 +1381,118 @@ struct TemporalResetTracker
     }
 };
 
+// 2026-12-22（DLSS-G 静态世界 FP32 运动矢量去量化）：
+// 原神运动矢量为 R10G10B10A2 平方编码，4K 转动镜头时静态世界会出现等距的量化阶梯断层。
+// 本函数用无量化 R32_FLOAT 深度经 clip_to_prev_clip 重投影得到解析相机运动矢量 cam_mv，
+// 仅在 game_mv 与 cam_mv 的差值落在 10-bit 量化误差带内时替换为 cam_mv，否则保留 game_mv。
+// 返回：去量化后的 UV 空间运动矢量（顶左原点）+ 是否发生替换（仅单测断言用）。
+struct MvDequantOut
+{
+    float x = 0.0f;
+    float y = 0.0f;
+    bool replaced = false; // = (x != game_mv_x || y != game_mv_y)
+};
+
+// 2026-12-22（DLSS-G 静态世界 FP32 运动矢量去量化）：
+// 与 NgxDlssG.cpp 的 kDequantMvHlsl 逐项同式（系数 / 顺序 / 逐分量运算一致）；
+// 内部中间量用 double 计算，返回值转 float；所有 fail-open 路径均原样返回 game_mv。
+inline MvDequantOut dequantize_static_mv_pixel(float pixel_x, float pixel_y, float z_ndc,
+                                               float game_mv_x, float game_mv_y,
+                                               const float clip_to_prev_clip[16],
+                                               float render_w, float render_h) noexcept
+{
+    const MvDequantOut fail_open { game_mv_x, game_mv_y, false };
+    const double w = static_cast<double>(render_w);
+    const double h = static_cast<double>(render_h);
+    if (!(w > 0.0) || !(h > 0.0))
+        return fail_open;
+    if (!std::isfinite(z_ndc) || !std::isfinite(game_mv_x) || !std::isfinite(game_mv_y))
+        return fail_open;
+
+    const double px = static_cast<double>(pixel_x);
+    const double py = static_cast<double>(pixel_y);
+    const double z = static_cast<double>(z_ndc);
+    const double uv_x = (px + 0.5) / w;
+    const double uv_y = (py + 0.5) / h;
+    // 顶左原点像素坐标 → NDC（y 向上）。
+    const double cur_ndc_x = uv_x * 2.0 - 1.0;
+    const double cur_ndc_y = 1.0 - uv_y * 2.0;
+
+    // clip_to_prev_clip 按 4 行 float4 行向量索引（行 r = [r*4 .. r*4+3]）：
+    // prev_clip = cur_ndc.x * row0 + cur_ndc.y * row1 + z_ndc * row2 + row3。
+    const double r0x = static_cast<double>(clip_to_prev_clip[0]);
+    const double r0y = static_cast<double>(clip_to_prev_clip[1]);
+    const double r0w = static_cast<double>(clip_to_prev_clip[3]);
+    const double r1x = static_cast<double>(clip_to_prev_clip[4]);
+    const double r1y = static_cast<double>(clip_to_prev_clip[5]);
+    const double r1w = static_cast<double>(clip_to_prev_clip[7]);
+    const double r2x = static_cast<double>(clip_to_prev_clip[8]);
+    const double r2y = static_cast<double>(clip_to_prev_clip[9]);
+    const double r2w = static_cast<double>(clip_to_prev_clip[11]);
+    const double r3x = static_cast<double>(clip_to_prev_clip[12]);
+    const double r3y = static_cast<double>(clip_to_prev_clip[13]);
+    const double r3w = static_cast<double>(clip_to_prev_clip[15]);
+    const double prev_clip_x = cur_ndc_x * r0x + cur_ndc_y * r1x + z * r2x + r3x;
+    const double prev_clip_y = cur_ndc_x * r0y + cur_ndc_y * r1y + z * r2y + r3y;
+    const double prev_clip_w = cur_ndc_x * r0w + cur_ndc_y * r1w + z * r2w + r3w;
+    // prev_clip.w 必须严格大于 1e-5 且有限：+Inf 满足 > 1e-5，必须显式排除。
+    if (!(prev_clip_w > 1e-5) || std::isnan(prev_clip_w) || std::isinf(prev_clip_w))
+        return fail_open;
+    if (!std::isfinite(prev_clip_x) || !std::isfinite(prev_clip_y))
+        return fail_open;
+
+    const double prev_ndc_x = prev_clip_x / prev_clip_w;
+    const double prev_ndc_y = prev_clip_y / prev_clip_w;
+    const double prev_uv_x = prev_ndc_x * 0.5 + 0.5;
+    const double prev_uv_y = 0.5 - prev_ndc_y * 0.5;
+    const double cam_mv_x = prev_uv_x - uv_x;
+    const double cam_mv_y = prev_uv_y - uv_y;
+    if (!std::isfinite(cam_mv_x) || !std::isfinite(cam_mv_y))
+        return fail_open;
+    // CS 侧全程 float 运算：若中间量在 float 范围内已溢出为 Inf/NaN（如 prev_clip.x / prev_clip.w 极大），
+    // HLSL 会判 cam_mv 非有限并保留原值；此处对 double 结果做同样的 float 可表示性判定以保持同口径。
+    if (!std::isfinite(static_cast<float>(cam_mv_x)) ||
+        !std::isfinite(static_cast<float>(cam_mv_y)))
+        return fail_open;
+
+    const double gmv_x = static_cast<double>(game_mv_x);
+    const double gmv_y = static_cast<double>(game_mv_y);
+    // d_est = 0.5 * sqrt(max(|cam_mv|, |game_mv|))；
+    // q1 = 8 * max(d_est, 1/1023) / 1023 为一个 10-bit LSB 对应的 |mv| 跳变。
+    const double min_d = 1.0 / 1023.0;
+    const double d_est_x =
+        0.5 * std::sqrt(std::fmax(std::fabs(cam_mv_x), std::fabs(gmv_x)));
+    const double d_est_y =
+        0.5 * std::sqrt(std::fmax(std::fabs(cam_mv_y), std::fabs(gmv_y)));
+    const double q1_x = 8.0 * std::fmax(d_est_x, min_d) / 1023.0;
+    const double q1_y = 8.0 * std::fmax(d_est_y, min_d) / 1023.0;
+    const double err_x = std::fabs(gmv_x - cam_mv_x);
+    const double err_y = std::fabs(gmv_y - cam_mv_y);
+    const double lo_x = 3.0 * q1_x + 0.75 / w;
+    const double lo_y = 3.0 * q1_y + 0.75 / h;
+    const double hi_x = 5.0 * q1_x + 1.50 / w;
+    const double hi_y = 5.0 * q1_y + 1.50 / h;
+    double t_x = (err_x - lo_x) / std::fmax(hi_x - lo_x, 1e-7);
+    double t_y = (err_y - lo_y) / std::fmax(hi_y - lo_y, 1e-7);
+    if (t_x < 0.0)
+        t_x = 0.0;
+    else if (t_x > 1.0)
+        t_x = 1.0;
+    if (t_y < 0.0)
+        t_y = 0.0;
+    else if (t_y > 1.0)
+        t_y = 1.0;
+    const double t = std::fmax(t_x, t_y);
+    const double blend = t * t * (3.0 - 2.0 * t);
+    const double out_x = cam_mv_x + (gmv_x - cam_mv_x) * blend;
+    const double out_y = cam_mv_y + (gmv_y - cam_mv_y) * blend;
+    MvDequantOut out;
+    out.x = static_cast<float>(out_x);
+    out.y = static_cast<float>(out_y);
+    out.replaced = (out.x != game_mv_x || out.y != game_mv_y);
+    return out;
+}
+
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
 
 using Microsoft::WRL::ComPtr;

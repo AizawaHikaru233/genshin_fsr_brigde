@@ -251,8 +251,10 @@ std::atomic<bool> g_pool_share_failed { false };
 //     不持锁释放 to_destroy。
 std::mutex g_pre_overlay_mutex;
 std::mutex g_control_mutex;
-// 2026-12-20（DLSS-G Y 轴翻转）：g_flip_mutex 也是叶子锁（仅保护翻转 CS / 翻转后共享纹理 UAV / 源 SRV），
-// 持有期间绝不调 D3DCompile、COM Create* 或 COM Release，且不与 g_control_mutex / g_pre_overlay_mutex 嵌套。
+// 2026-12-20（DLSS-G Y 轴翻转）：g_flip_mutex 也是叶子锁（保护翻转 CS / 翻转后共享纹理 UAV / 源 SRV
+// 以及 2026-12-22 新增的去量化 CS / 常量缓冲 / 翻转深度 SRV 缓存），
+// 持有期间绝不调 D3DCompile、COM Create* / Release、UpdateSubresource、CSSet* 或 Dispatch，
+// 且不与 g_control_mutex / g_pre_overlay_mutex 嵌套。
 std::mutex g_flip_mutex;
 // 2026-12-20（DLSS-G Preset B UIAlpha）：g_uialpha_mutex 同样严格作为叶子锁，
 // 持有期间绝不取 g_control_mutex / g_pre_overlay_mutex / g_flip_mutex，也不做 COM Release。
@@ -567,6 +569,16 @@ void *g_src_motion_ptr = nullptr;
 std::uint64_t g_src_srv_epoch = 0;
 std::uint32_t g_src_srv_w = 0;
 std::uint32_t g_src_srv_h = 0;
+
+// 2026-12-22（DLSS-G 静态世界 FP32 运动矢量去量化）：
+// 复用的既有 g_flip_mutex 保护（不新增锁，锁纪律同上）。
+// g_flipped_depth_srv_tex 持强引用，避免旧纹理地址被新纹理复用造成 ABA 身份误判。
+ComPtr<ID3D11ComputeShader> g_dequant_mv_cs;
+ComPtr<ID3D11Buffer> g_dequant_mv_cb;
+ComPtr<ID3D11ShaderResourceView> g_flipped_depth_srv;
+ComPtr<ID3D11Texture2D> g_flipped_depth_srv_tex;
+bool g_dequant_hlsl_compile_failed = false; // 编译失败永久锁存
+bool g_dequant_dev_failed = false;          // 设备级失败，切设备/失效时复位
 
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
 void log_msg(int level, const std::string &msg) noexcept; // 定义见本文件日志区
@@ -1704,6 +1716,76 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 )";
 
+// 2026-12-22（DLSS-G 静态世界 FP32 运动矢量去量化）：
+// 原神运动矢量为 R10G10B10A2 平方编码（10-bit/通道），4K 转动镜头时静态世界会出现等距量化阶梯断层。
+// 本 CS 对已翻转的 R16G16_FLOAT 运动矢量原地重算：用无量化 R32_FLOAT 深度经 clip_to_prev_clip
+// 得到解析相机运动矢量 cam_mv，仅在 game_mv 与 cam_mv 的差值落在 10-bit 量化误差带内才替换。
+// 逐项与 NgxDlssG.h 的 dequantize_static_mv_pixel 同式（系数 / 顺序 / 逐分量运算一致）。
+constexpr char kDequantMvHlsl[] = R"(
+cbuffer DequantMvParams : register(b0)
+{
+    float4 clip_to_prev_clip[4];
+};
+
+Texture2D<float> in_depth : register(t0);
+RWTexture2D<float2> io_mv : register(u0);
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint w = 0;
+    uint h = 0;
+    io_mv.GetDimensions(w, h);
+    if (w == 0u || h == 0u)
+        return;
+    if (id.x >= w || id.y >= h)
+        return;
+
+    float2 game_mv = io_mv[id.xy];
+    float z_ndc = in_depth.Load(int3(id.xy, 0));
+    // cs_5_0 无 isfinite：标量逐个用 isnan / isinf，float2 用 any(isnan(v)) || any(isinf(v))。
+    if (isnan(z_ndc) || isinf(z_ndc) ||
+        isnan(game_mv.x) || isinf(game_mv.x) ||
+        isnan(game_mv.y) || isinf(game_mv.y))
+        return;
+
+    float wf = float(w);
+    float hf = float(h);
+    float2 pixel = float2(id.xy);
+    float2 uv = (pixel + float2(0.5, 0.5)) / float2(wf, hf);
+    // 顶左原点像素坐标 → NDC（y 向上）。
+    float2 cur_ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+
+    // clip_to_prev_clip 为 4 个 float4 行向量：prev_clip = cur_ndc.x*r0 + cur_ndc.y*r1 + z*r2 + r3。
+    float4 prev_clip = cur_ndc.x * clip_to_prev_clip[0] +
+                       cur_ndc.y * clip_to_prev_clip[1] +
+                       z_ndc * clip_to_prev_clip[2] +
+                       clip_to_prev_clip[3];
+    // prev_clip.w 必须严格大于 1e-5 且有限：+Inf 也满足 > 1e-5，必须显式排除。
+    if (!(prev_clip.w > 1e-5f) || isnan(prev_clip.w) || isinf(prev_clip.w))
+        return;
+    if (any(isnan(prev_clip.xy)) || any(isinf(prev_clip.xy)))
+        return;
+
+    float2 prev_ndc = prev_clip.xy / prev_clip.w;
+    float2 prev_uv = float2(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+    float2 cam_mv = prev_uv - uv;
+    if (any(isnan(cam_mv)) || any(isinf(cam_mv)))
+        return;
+
+    // d_est = 0.5 * sqrt(max(|cam_mv|, |game_mv|))，q1 为一个 10-bit LSB 对应的 |mv| 跳变。
+    float2 d_est = 0.5 * sqrt(max(abs(cam_mv), abs(game_mv)));
+    float2 q1 = 8.0 * max(d_est, float2(1.0 / 1023.0, 1.0 / 1023.0)) / 1023.0;
+    float2 err = abs(game_mv - cam_mv);
+    float2 lo = 3.0 * q1 + float2(0.75 / wf, 0.75 / hf);
+    float2 hi = 5.0 * q1 + float2(1.50 / wf, 1.50 / hf);
+    float2 t = saturate((err - lo) / max(hi - lo, float2(1e-7, 1e-7)));
+    float tb = max(t.x, t.y);
+    float blend = tb * tb * (3.0 - 2.0 * tb);
+    io_mv[id.xy] = lerp(cam_mv, game_mv, blend);
+}
+)";
+
 constexpr char kFlipHudlessHlsl[] = R"(
 Texture2D<float4> in_color : register(t0);
 RWTexture2D<float4> out_color : register(u0);
@@ -2175,6 +2257,345 @@ private:
     ComPtr<ID3D11UnorderedAccessView> orig_uav_;
 };
 
+// 2026-12-22（DLSS-G 静态世界 FP32 运动矢量去量化）：公共清理 helper。
+// 调用前提：已持 g_flip_mutex。只做 Detach，绝不触发 COM Release，由调用方在锁外析构释放。
+void detach_dequant_cache_locked(ComPtr<ID3D11ComputeShader> &out_cs,
+                                 ComPtr<ID3D11Buffer> &out_cb,
+                                 ComPtr<ID3D11ShaderResourceView> &out_srv,
+                                 ComPtr<ID3D11Texture2D> &out_srv_tex) noexcept
+{
+    out_cs.Attach(g_dequant_mv_cs.Detach());
+    out_cb.Attach(g_dequant_mv_cb.Detach());
+    out_srv.Attach(g_flipped_depth_srv.Detach());
+    out_srv_tex.Attach(g_flipped_depth_srv_tex.Detach());
+}
+
+// 2026-12-22（DLSS-G 静态世界 FP32 运动矢量去量化）：
+// CS 派发前后的计算管线状态 RAII 保存/恢复；语义对齐既有 CsStateGuard。
+// 与 CsStateGuard 的差别：单次 CSGetShader 以 D3D11_SHADER_MAX_INTERFACES 为容量完整保存类实例
+// （禁止先用 CSGetShader(nullptr, nullptr, &count) 探测容量，该调用在数组为空时会返回 0 丢实例）；
+// save() 返回 bool，失败时不触碰 u0 且释放已取得引用；同时保存 CB0 并按「解绑 u0 → t0 → b0，
+// 恢复 CB0 → SRV0 → UAV0 → CS」顺序恢复。退出期只 Detach 不 Release。
+class DequantCsStateGuard
+{
+public:
+    DequantCsStateGuard() = default;
+    DequantCsStateGuard(const DequantCsStateGuard &) = delete;
+    DequantCsStateGuard &operator=(const DequantCsStateGuard &) = delete;
+    ~DequantCsStateGuard() noexcept { restore(); }
+
+    bool save(ID3D11DeviceContext *ctx) noexcept
+    {
+        if (ctx == nullptr || ctx_ != nullptr)
+            return false;
+        if (g_exiting.load(std::memory_order_acquire))
+            return false;
+        ctx_ = ctx;
+        prev_inst_count_ = D3D11_SHADER_MAX_INTERFACES;
+        ctx_->CSGetShader(orig_cs_.GetAddressOf(), prev_inst_, &prev_inst_count_);
+        ctx_->CSGetShaderResources(0u, 1u, orig_srv_.GetAddressOf());
+        ctx_->CSGetUnorderedAccessViews(0u, 1u, orig_uav_.GetAddressOf());
+        ctx_->CSGetConstantBuffers(0u, 1u, orig_cb_.GetAddressOf());
+        // 注意：D3D11 允许上下文当前无 CS / SRV / UAV / CB（对应保存为 null），
+        // 这是合法的原始状态、restore 时恢复为 null 即可，不能因此判 save 失败；
+        // 只有运行时返回非法类实例计数时才视为保存失败。
+        if (prev_inst_count_ > D3D11_SHADER_MAX_INTERFACES)
+        {
+            // 运行时返回非法计数视为保存失败：释放已取得引用并返回 false，绝不触碰 u0。
+            // 退出期遵循 loader-lock 纪律：只 Detach / 置空，不 Release。
+            if (g_exiting.load(std::memory_order_acquire))
+            {
+                (void)orig_cs_.Detach();
+                (void)orig_srv_.Detach();
+                (void)orig_uav_.Detach();
+                (void)orig_cb_.Detach();
+                for (UINT i = 0; i < D3D11_SHADER_MAX_INTERFACES; ++i)
+                    prev_inst_[i] = nullptr;
+            }
+            else
+            {
+                for (UINT i = 0; i < D3D11_SHADER_MAX_INTERFACES; ++i)
+                {
+                    if (prev_inst_[i] != nullptr)
+                    {
+                        prev_inst_[i]->Release();
+                        prev_inst_[i] = nullptr;
+                    }
+                }
+                orig_cs_.Reset();
+                orig_srv_.Reset();
+                orig_uav_.Reset();
+                orig_cb_.Reset();
+            }
+            prev_inst_count_ = 0;
+            ctx_ = nullptr;
+            return false;
+        }
+        return true;
+    }
+
+    void restore() noexcept
+    {
+        if (ctx_ == nullptr)
+            return;
+        if (g_exiting.load(std::memory_order_acquire))
+        {
+            (void)orig_cs_.Detach();
+            (void)orig_srv_.Detach();
+            (void)orig_uav_.Detach();
+            (void)orig_cb_.Detach();
+            for (UINT i = 0; i < prev_inst_count_ && i < D3D11_SHADER_MAX_INTERFACES; ++i)
+                prev_inst_[i] = nullptr; // 退出期不 Release，由 OS 回收
+            prev_inst_count_ = 0;
+            ctx_ = nullptr;
+            return;
+        }
+        // 先解绑本 Pass 绑定的 u0 / t0 / b0，再按 CB0 → SRV0 → UAV0 → CS 顺序恢复；
+        // 恢复 UAV0 时以 pUAVInitialCounts = -1 保留原 Append/Consume 计数器。
+        ID3D11UnorderedAccessView *null_uav = nullptr;
+        ctx_->CSSetUnorderedAccessViews(0u, 1u, &null_uav, nullptr);
+        ID3D11ShaderResourceView *null_srv = nullptr;
+        ctx_->CSSetShaderResources(0u, 1u, &null_srv);
+        ID3D11Buffer *null_cb = nullptr;
+        ctx_->CSSetConstantBuffers(0u, 1u, &null_cb);
+        UINT keep = static_cast<UINT>(-1);
+        ID3D11Buffer *cb0 = orig_cb_.Get();
+        ctx_->CSSetConstantBuffers(0u, 1u, &cb0);
+        ID3D11ShaderResourceView *srv0 = orig_srv_.Get();
+        ctx_->CSSetShaderResources(0u, 1u, &srv0);
+        ID3D11UnorderedAccessView *uav0 = orig_uav_.Get();
+        ctx_->CSSetUnorderedAccessViews(0u, 1u, &uav0, &keep);
+        ctx_->CSSetShader(orig_cs_.Get(), prev_inst_, prev_inst_count_);
+        for (UINT i = 0; i < prev_inst_count_ && i < D3D11_SHADER_MAX_INTERFACES; ++i)
+        {
+            if (prev_inst_[i] != nullptr)
+            {
+                prev_inst_[i]->Release();
+                prev_inst_[i] = nullptr;
+            }
+        }
+        prev_inst_count_ = 0;
+        orig_cb_.Reset();
+        orig_srv_.Reset();
+        orig_uav_.Reset();
+        orig_cs_.Reset();
+        ctx_ = nullptr;
+    }
+
+private:
+    ID3D11DeviceContext *ctx_ = nullptr;
+    ComPtr<ID3D11ComputeShader> orig_cs_;
+    ID3D11ClassInstance *prev_inst_[D3D11_SHADER_MAX_INTERFACES] {};
+    UINT prev_inst_count_ = 0;
+    ComPtr<ID3D11ShaderResourceView> orig_srv_;
+    ComPtr<ID3D11UnorderedAccessView> orig_uav_;
+    ComPtr<ID3D11Buffer> orig_cb_;
+};
+
+// 2026-12-22（DLSS-G 静态世界 FP32 运动矢量去量化）：失败日志限频（前 4 次 + 每 256 次）。
+void log_dequant_failure_limited() noexcept
+{
+    static std::atomic<std::uint32_t> s_dequant_fail_count { 0 };
+    const std::uint32_t n = s_dequant_fail_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 4u || (n % 256u) == 0u)
+        log_msg(2, "ngx_dlssg mv_dequant_failed");
+}
+
+// 2026-12-22（DLSS-G 静态世界 FP32 运动矢量去量化）：仅在设备仍匹配时置位设备级熔断。
+void latch_dequant_dev_failed(ID3D11Device *dev) noexcept
+{
+    std::lock_guard<std::mutex> lock(g_flip_mutex);
+    if (g_flip_device == dev)
+        g_dequant_dev_failed = true;
+}
+
+// 2026-12-22（DLSS-G 静态世界 FP32 运动矢量去量化）：
+// 对已翻转的 R16G16_FLOAT 运动矢量原地派发去量化 CS。
+// 锁纪律：g_flip_mutex 内只做身份复核、缓存命中判断、熔断标志检查与局部 ComPtr 复制；
+// 编译 / COM 创建 / UpdateSubresource / CSSet* / Dispatch / Release 全部在锁外。
+// 任何失败都 fail-open 返回 false（绝不触碰 u0 的原值）。
+bool dispatch_dequant_mv(ID3D11DeviceContext *ctx, ID3D11Device *dev,
+                         ID3D11Texture2D *flipped_depth,
+                         ID3D11Texture2D *flipped_motion,
+                         ID3D11UnorderedAccessView *flipped_motion_uav,
+                         const ConstantsData &cd, std::uint32_t w, std::uint32_t h,
+                         std::uint64_t epoch) noexcept
+{
+    if (ctx == nullptr || dev == nullptr || flipped_depth == nullptr ||
+        flipped_motion == nullptr || flipped_motion_uav == nullptr || w == 0u || h == 0u)
+        return false;
+    if (g_exiting.load(std::memory_order_acquire))
+        return false;
+
+    ComPtr<ID3D11ComputeShader> local_cs;
+    ComPtr<ID3D11Buffer> local_cb;
+    ComPtr<ID3D11ShaderResourceView> local_srv;
+    {
+        std::lock_guard<std::mutex> lock(g_flip_mutex);
+        if (g_exiting.load(std::memory_order_acquire))
+            return false;
+        if (g_flip_device != dev || g_flipped_depth_d11.Get() != flipped_depth ||
+            g_flipped_motion_d11.Get() != flipped_motion ||
+            g_flipped_motion_uav.Get() != flipped_motion_uav ||
+            g_flipped_epoch != epoch || g_flipped_w != w || g_flipped_h != h)
+            return false; // 身份失配只跳过本次，不写熔断标志
+        if (g_dequant_hlsl_compile_failed || g_dequant_dev_failed)
+            return false;
+        local_cs = g_dequant_mv_cs;
+        local_cb = g_dequant_mv_cb;
+        if (g_flipped_depth_srv && g_flipped_depth_srv_tex.Get() == flipped_depth)
+            local_srv = g_flipped_depth_srv;
+    }
+
+    // CS：缓存缺失时锁外编译；失败按 CsCompileResult 分类落熔断标志。
+    if (!local_cs)
+    {
+        ComPtr<ID3D11ComputeShader> new_cs;
+        const CsCompileResult rc = compile_cs_hlsl(dev, kDequantMvHlsl,
+                                                  sizeof(kDequantMvHlsl) - 1,
+                                                  "ngx_dlssg_dequant_mv", new_cs);
+        if (rc != CsCompileResult::Ok || !new_cs)
+        {
+            if (rc == CsCompileResult::CompileFailed)
+            {
+                {
+                    std::lock_guard<std::mutex> lock(g_flip_mutex);
+                    if (g_flip_device == dev)
+                        g_dequant_hlsl_compile_failed = true;
+                }
+                NGX_DLSSG_LOG_ONCE(2, dlssg_dequant_mv_shader_failed,
+                                   std::string("ngx_dlssg dequant_mv_shader_failed rc=") +
+                                       std::to_string(static_cast<int>(rc)));
+            }
+            else
+            {
+                latch_dequant_dev_failed(dev);
+                log_dequant_failure_limited();
+            }
+            return false;
+        }
+        bool committed = false;
+        {
+            std::lock_guard<std::mutex> lock(g_flip_mutex);
+            if (g_flip_device == dev && !g_exiting.load(std::memory_order_acquire) &&
+                !g_dequant_hlsl_compile_failed && !g_dequant_dev_failed)
+            {
+                if (!g_dequant_mv_cs)
+                    g_dequant_mv_cs.Attach(new_cs.Detach());
+                local_cs = g_dequant_mv_cs;
+                committed = static_cast<bool>(local_cs);
+            }
+        }
+        if (!committed)
+            return false;
+    }
+
+    // 常量缓冲：64 字节 4×float4 行向量；每帧锁外 UpdateSubresource 写入最新 clip_to_prev_clip。
+    if (!local_cb)
+    {
+        D3D11_BUFFER_DESC bd {};
+        bd.ByteWidth = static_cast<UINT>(sizeof(float) * 16u);
+        bd.Usage = D3D11_USAGE_DEFAULT;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        D3D11_SUBRESOURCE_DATA init {};
+        init.pSysMem = cd.clip_to_prev_clip;
+        ComPtr<ID3D11Buffer> new_cb;
+        if (FAILED(dev->CreateBuffer(&bd, &init, new_cb.GetAddressOf())) || !new_cb)
+        {
+            latch_dequant_dev_failed(dev);
+            log_dequant_failure_limited();
+            return false;
+        }
+        bool committed = false;
+        {
+            std::lock_guard<std::mutex> lock(g_flip_mutex);
+            if (g_flip_device == dev && !g_exiting.load(std::memory_order_acquire) &&
+                !g_dequant_hlsl_compile_failed && !g_dequant_dev_failed)
+            {
+                if (!g_dequant_mv_cb)
+                    g_dequant_mv_cb.Attach(new_cb.Detach());
+                local_cb = g_dequant_mv_cb;
+                committed = static_cast<bool>(local_cb);
+            }
+        }
+        if (!committed)
+            return false;
+    }
+    ctx->UpdateSubresource(local_cb.Get(), 0u, nullptr, cd.clip_to_prev_clip, 0u, 0u);
+
+    // 翻转深度 SRV（R32_FLOAT）：缓存缺失或指向旧纹理时锁外重建，提交时二次加锁复核，
+    // 旧 SRV / 旧纹理引用移出锁外释放。
+    ComPtr<ID3D11ShaderResourceView> old_srv;
+    ComPtr<ID3D11Texture2D> old_srv_tex;
+    if (!local_srv)
+    {
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd {};
+        sd.Format = DXGI_FORMAT_R32_FLOAT;
+        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sd.Texture2D.MostDetailedMip = 0;
+        sd.Texture2D.MipLevels = 1;
+        ComPtr<ID3D11ShaderResourceView> new_srv;
+        if (FAILED(dev->CreateShaderResourceView(flipped_depth, &sd, new_srv.GetAddressOf())) ||
+            !new_srv)
+        {
+            latch_dequant_dev_failed(dev);
+            log_dequant_failure_limited();
+            return false;
+        }
+        bool committed = false;
+        {
+            std::lock_guard<std::mutex> lock(g_flip_mutex);
+            if (g_flip_device == dev && !g_exiting.load(std::memory_order_acquire) &&
+                g_flipped_depth_d11.Get() == flipped_depth &&
+                !g_dequant_hlsl_compile_failed && !g_dequant_dev_failed)
+            {
+                if (g_flipped_depth_srv && g_flipped_depth_srv_tex.Get() == flipped_depth)
+                {
+                    local_srv = g_flipped_depth_srv;
+                }
+                else
+                {
+                    old_srv.Attach(g_flipped_depth_srv.Detach());
+                    old_srv_tex.Attach(g_flipped_depth_srv_tex.Detach());
+                    g_flipped_depth_srv.Attach(new_srv.Detach());
+                    g_flipped_depth_srv_tex = flipped_depth;
+                    local_srv = g_flipped_depth_srv;
+                }
+                committed = static_cast<bool>(local_srv);
+            }
+        }
+        if (!committed)
+            return false;
+    }
+
+    // save 失败不得触碰 u0：在保存成功前不调用任何 CSSet*。
+    DequantCsStateGuard guard;
+    if (!guard.save(ctx))
+    {
+        if (g_exiting.load(std::memory_order_acquire))
+            return false;
+        latch_dequant_dev_failed(dev);
+        log_dequant_failure_limited();
+        return false;
+    }
+
+    ID3D11Buffer *cb0 = local_cb.Get();
+    ID3D11ShaderResourceView *srv0 = local_srv.Get();
+    ID3D11UnorderedAccessView *uav0 = flipped_motion_uav;
+    UINT keep = static_cast<UINT>(-1);
+    ctx->CSSetShader(local_cs.Get(), nullptr, 0);
+    ctx->CSSetConstantBuffers(0u, 1u, &cb0);
+    ctx->CSSetShaderResources(0u, 1u, &srv0);
+    ctx->CSSetUnorderedAccessViews(0u, 1u, &uav0, &keep);
+    ctx->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+
+    // 每次进程首次成功派发只打 1 条；去量化生效的唯一日志判据。
+    NGX_DLSSG_LOG_ONCE(2, dlssg_mv_dequant_active,
+                       std::string("ngx_dlssg mv_dequant_active w=") + std::to_string(w) +
+                           " h=" + std::to_string(h));
+    return true;
+}
+
 // 2026-12-21（P3 复审）：仅做「g_flip_device 绑定 + 旧设备缓存清空」，不编译原 kFlipDepthMvHlsl /
 // kFlipHudlessHlsl。P3 融合路径的 prepare 只需要合法的 g_flip_device 记账；原翻转 CS 留给
 // on_upscale_submit 的兜底路径按需（ensure_flip_shaders）编译，避免首帧白编译两条 CS。
@@ -2190,6 +2611,10 @@ bool ensure_flip_device_bound(ID3D11Device *dev) noexcept
     ComPtr<ID3D11UnorderedAccessView> old_fmu;
     ComPtr<ID3D11ShaderResourceView> old_sd;
     ComPtr<ID3D11ShaderResourceView> old_sm;
+    ComPtr<ID3D11ComputeShader> old_deq_cs;
+    ComPtr<ID3D11Buffer> old_deq_cb;
+    ComPtr<ID3D11ShaderResourceView> old_deq_srv;
+    ComPtr<ID3D11Texture2D> old_deq_srv_tex;
     {
         std::lock_guard<std::mutex> lock(g_flip_mutex);
         if (g_flip_device != dev)
@@ -2202,8 +2627,10 @@ bool ensure_flip_device_bound(ID3D11Device *dev) noexcept
             old_fmu.Attach(g_flipped_motion_uav.Detach());
             old_sd.Attach(g_src_depth_srv.Detach());
             old_sm.Attach(g_src_motion_srv.Detach());
+            detach_dequant_cache_locked(old_deq_cs, old_deq_cb, old_deq_srv, old_deq_srv_tex);
             g_flip_device = dev;
             g_flip_cs_dev_failed = false;
+            g_dequant_dev_failed = false;
             g_src_depth_ptr = nullptr;
             g_src_motion_ptr = nullptr;
             g_src_srv_epoch = 0;
@@ -2224,6 +2651,10 @@ bool ensure_flip_device_bound(ID3D11Device *dev) noexcept
         (void)old_fmu.Detach();
         (void)old_sd.Detach();
         (void)old_sm.Detach();
+        (void)old_deq_cs.Detach();
+        (void)old_deq_cb.Detach();
+        (void)old_deq_srv.Detach();
+        (void)old_deq_srv_tex.Detach();
     }
     return true;
 }
@@ -2245,6 +2676,10 @@ bool ensure_flip_shaders(ID3D11Device *dev, ComPtr<ID3D11ComputeShader> *out_dm,
     ComPtr<ID3D11UnorderedAccessView> old_fmu;
     ComPtr<ID3D11ShaderResourceView> old_sd;
     ComPtr<ID3D11ShaderResourceView> old_sm;
+    ComPtr<ID3D11ComputeShader> old_deq_cs;
+    ComPtr<ID3D11Buffer> old_deq_cb;
+    ComPtr<ID3D11ShaderResourceView> old_deq_srv;
+    ComPtr<ID3D11Texture2D> old_deq_srv_tex;
     {
         std::lock_guard<std::mutex> lock(g_flip_mutex);
         if (g_flip_hlsl_compile_failed)
@@ -2259,8 +2694,10 @@ bool ensure_flip_shaders(ID3D11Device *dev, ComPtr<ID3D11ComputeShader> *out_dm,
             old_fmu.Attach(g_flipped_motion_uav.Detach());
             old_sd.Attach(g_src_depth_srv.Detach());
             old_sm.Attach(g_src_motion_srv.Detach());
+            detach_dequant_cache_locked(old_deq_cs, old_deq_cb, old_deq_srv, old_deq_srv_tex);
             g_flip_device = dev;
             g_flip_cs_dev_failed = false;
+            g_dequant_dev_failed = false;
             g_src_depth_ptr = nullptr;
             g_src_motion_ptr = nullptr;
             g_src_srv_epoch = 0;
@@ -2343,6 +2780,10 @@ void invalidate_flip_cache()
     ComPtr<ID3D11UnorderedAccessView> old_fmu;
     ComPtr<ID3D11ShaderResourceView> old_sd;
     ComPtr<ID3D11ShaderResourceView> old_sm;
+    ComPtr<ID3D11ComputeShader> old_deq_cs;
+    ComPtr<ID3D11Buffer> old_deq_cb;
+    ComPtr<ID3D11ShaderResourceView> old_deq_srv;
+    ComPtr<ID3D11Texture2D> old_deq_srv_tex;
     {
         std::lock_guard<std::mutex> lock(g_flip_mutex);
         old_dm.Attach(g_flip_depth_mv_cs.Detach());
@@ -2353,8 +2794,10 @@ void invalidate_flip_cache()
         old_fmu.Attach(g_flipped_motion_uav.Detach());
         old_sd.Attach(g_src_depth_srv.Detach());
         old_sm.Attach(g_src_motion_srv.Detach());
+        detach_dequant_cache_locked(old_deq_cs, old_deq_cb, old_deq_srv, old_deq_srv_tex);
         g_flip_device = nullptr;
         g_flip_cs_dev_failed = false;
+        g_dequant_dev_failed = false;
         g_src_depth_ptr = nullptr;
         g_src_motion_ptr = nullptr;
         g_src_srv_epoch = 0;
@@ -2389,6 +2832,8 @@ bool ensure_flipped_depth_mv_textures(ID3D11Device *dev, const PoolSnapshotLocal
     ComPtr<ID3D11Texture2D> old_fm;
     ComPtr<ID3D11UnorderedAccessView> old_fdu;
     ComPtr<ID3D11UnorderedAccessView> old_fmu;
+    ComPtr<ID3D11ShaderResourceView> old_depth_srv;
+    ComPtr<ID3D11Texture2D> old_depth_srv_tex;
     bool tex_hit = false;
     {
         std::lock_guard<std::mutex> lock(g_flip_mutex);
@@ -2460,6 +2905,10 @@ bool ensure_flipped_depth_mv_textures(ID3D11Device *dev, const PoolSnapshotLocal
                 old_fm.Attach(g_flipped_motion_d11.Detach());
                 old_fdu.Attach(g_flipped_depth_uav.Detach());
                 old_fmu.Attach(g_flipped_motion_uav.Detach());
+                // 2026-12-22（DLSS-G 静态世界 FP32 运动矢量去量化）：翻转深度纹理重建即令其 SRV 失效，
+                // 防止 SRV 仍指向旧纹理（地址复用会导致身份校验误判）。旧对象移出锁外释放。
+                old_depth_srv.Attach(g_flipped_depth_srv.Detach());
+                old_depth_srv_tex.Attach(g_flipped_depth_srv_tex.Detach());
                 g_flipped_depth_d11.Attach(new_fd.Detach());
                 g_flipped_motion_d11.Attach(new_fm.Detach());
                 g_flipped_depth_uav.Attach(new_fdu.Detach());
@@ -2483,7 +2932,8 @@ bool ensure_flipped_depth_mv_textures(ID3D11Device *dev, const PoolSnapshotLocal
 bool ensure_and_dispatch_flip_depth_mv(ID3D11DeviceContext *ctx, ID3D11Device *dev,
                                        const PoolSnapshotLocal &snap,
                                        ComPtr<ID3D11Texture2D> &out_depth_d11,
-                                       ComPtr<ID3D11Texture2D> &out_motion_d11)
+                                       ComPtr<ID3D11Texture2D> &out_motion_d11,
+                                       ComPtr<ID3D11UnorderedAccessView> *out_motion_uav = nullptr)
 {
     if (ctx == nullptr || dev == nullptr || !snap.depth || !snap.motion ||
         snap.render_w == 0u || snap.render_h == 0u)
@@ -2599,6 +3049,8 @@ bool ensure_and_dispatch_flip_depth_mv(ID3D11DeviceContext *ctx, ID3D11Device *d
 
     out_depth_d11 = dst_depth;
     out_motion_d11 = dst_motion;
+    if (out_motion_uav != nullptr)
+        *out_motion_uav = dst_motion_uav;
     return true;
 }
 
@@ -4030,6 +4482,10 @@ void on_upscale_submit(const void *input, void *context) noexcept
     // 3b) 锁外将 Depth / Motion 垂直翻转（mv.y 取反）后再交给 Streamline。
     ComPtr<ID3D11Texture2D> local_flipped_depth_d11;
     ComPtr<ID3D11Texture2D> local_flipped_motion_d11;
+    // 2026-12-22（DLSS-G 静态世界 FP32 运动矢量去量化）：设备与运动矢量 UAV 提升到 3b 块外，
+    // 供后续去量化派发点使用（去量化需锁内复核后原地改写同一张 g_flipped_motion_d11）。
+    ComPtr<ID3D11Device> flip_d3d11_device;
+    ComPtr<ID3D11UnorderedAccessView> local_flipped_motion_uav;
     bool flip_ok = false;
     // 2026-12-21（P3）：ngx12 的 merged CS 本帧已融合翻转时跳过 kFlipDepthMvHlsl，
     // 仅从 g_flipped_* 缓存取回纹理；失配则自动回退原翻转 CS。
@@ -4038,35 +4494,35 @@ void on_upscale_submit(const void *input, void *context) noexcept
     if (pool_valid && snap.depth && snap.motion && context != nullptr)
     {
         ID3D11DeviceContext *ctx = static_cast<ID3D11DeviceContext *>(context);
-        ComPtr<ID3D11Device> d3d11_device;
         {
             std::lock_guard<std::mutex> lock(g_control_mutex);
-            d3d11_device = g_d3d11_device;
+            flip_d3d11_device = g_d3d11_device;
         }
-        if (!d3d11_device)
+        if (!flip_d3d11_device)
         {
             ID3D11Device *dev = nullptr;
             ctx->GetDevice(&dev);
             if (dev != nullptr)
-                d3d11_device.Attach(dev);
+                flip_d3d11_device.Attach(dev);
         }
-        if (did_flip_this_frame && d3d11_device)
+        if (did_flip_this_frame && flip_d3d11_device)
         {
             std::lock_guard<std::mutex> lock(g_flip_mutex);
-            if (g_flip_device == d3d11_device.Get() && g_flipped_depth_d11 &&
+            if (g_flip_device == flip_d3d11_device.Get() && g_flipped_depth_d11 &&
                 g_flipped_motion_d11 && g_flipped_epoch == snap.pool_epoch &&
                 g_flipped_w == snap.render_w && g_flipped_h == snap.render_h)
             {
                 local_flipped_depth_d11 = g_flipped_depth_d11;
                 local_flipped_motion_d11 = g_flipped_motion_d11;
+                local_flipped_motion_uav = g_flipped_motion_uav;
                 flip_ok = true;
             }
         }
         if (!flip_ok)
         {
-            flip_ok = d3d11_device && ensure_and_dispatch_flip_depth_mv(
-                ctx, d3d11_device.Get(), snap, local_flipped_depth_d11,
-                local_flipped_motion_d11);
+            flip_ok = flip_d3d11_device && ensure_and_dispatch_flip_depth_mv(
+                ctx, flip_d3d11_device.Get(), snap, local_flipped_depth_d11,
+                local_flipped_motion_d11, std::addressof(local_flipped_motion_uav));
         }
         if (!flip_ok)
         {
@@ -4299,6 +4755,21 @@ void on_upscale_submit(const void *input, void *context) noexcept
                            std::to_string(reset_key.sc_h) +
                            " fmt=" + std::to_string(reset_key.sc_fmt));
         }
+    }
+
+    // 2026-12-22（DLSS-G 静态世界 FP32 运动矢量去量化）：
+    // 在 slSetConstants 成功且状态机提交之后、slSetTagForFrame 之前，对已翻转的运动矢量纹理
+    // 原地派发去量化 CS。reset 帧 / 首帧 / 换相机时 has_prev_reprojection == false，整帧不派发；
+    // 任一资源身份缺失都 fail-open 保留原始 game_mv。
+    if (accepted && local_depth && local_motion && flip_ok &&
+        cd.has_real_camera && cd.has_prev_reprojection && context != nullptr &&
+        flip_d3d11_device && local_flipped_depth_d11 && local_flipped_motion_d11 &&
+        local_flipped_motion_uav && snap_rw > 0u && snap_rh > 0u)
+    {
+        (void)dispatch_dequant_mv(static_cast<ID3D11DeviceContext *>(context),
+                                  flip_d3d11_device.Get(), local_flipped_depth_d11.Get(),
+                                  local_flipped_motion_d11.Get(), local_flipped_motion_uav.Get(),
+                                  cd, snap_rw, snap_rh, snap.pool_epoch);
     }
 
     // slSetTagForFrame（depth/motion/hudless，仅当 HUDLess 有效；ResourceTag 数组）。
@@ -6553,6 +7024,10 @@ void detach_on_process_exit() noexcept
             (void)g_flipped_motion_uav.Detach();
             (void)g_src_depth_srv.Detach();
             (void)g_src_motion_srv.Detach();
+            (void)g_dequant_mv_cs.Detach();
+            (void)g_dequant_mv_cb.Detach();
+            (void)g_flipped_depth_srv.Detach();
+            (void)g_flipped_depth_srv_tex.Detach();
             g_flip_device = nullptr;
         }
     }
