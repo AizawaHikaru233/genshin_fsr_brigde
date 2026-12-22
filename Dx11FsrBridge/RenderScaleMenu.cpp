@@ -1646,9 +1646,11 @@ void initialize_render_scale_menu(HMODULE bridge_module, render_scale_menu_log_f
             log_line("custom_scales_invalid fallback=default");
     }
     g_render_scales = chosen;
+    // 2026-12-22（整改）：默认用纯数字标签（与上游 RenderScaleMenu 行为一致）；
+    // 仅当派蒙图像菜单启用时，由 initialize_paimon_image_menu 调 set_render_scale_backend
+    // 再切换成按超分技术命名的标签。这样 PaimonImageMenu=0 时本模块与上游逐字节等价。
     for (std::size_t i = 0; i < g_bridge_labels.size(); ++i)
-        g_bridge_labels[i] =
-            format_render_scale_label_for_backend(g_render_scales[i], g_render_scale_backend);
+        g_bridge_labels[i] = format_render_scale_label(g_render_scales[i]);
     g_shutdown_requested.store(false, std::memory_order_release);
     if (const HANDLE thread = CreateThread(nullptr, 0, initialize_menu, nullptr, 0, nullptr))
         CloseHandle(thread);
