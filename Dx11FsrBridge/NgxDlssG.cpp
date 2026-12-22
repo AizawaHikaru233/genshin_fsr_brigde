@@ -966,6 +966,8 @@ StateSampleGate g_state_sample_gate;
 // 2026-12-22（官方状态跃迁单帧 reset 与能力日志）：仅受 g_control_mutex 保护，
 // 与 invalidate_dlssg_opts_locked 解耦，保证选项失效/UIAlpha 回退不误触发 reset。
 TemporalResetTracker g_temporal_reset;
+// 2026-12-22（DLSS-G 真实相机矩阵）：受既有 g_control_mutex 保护，与 g_temporal_reset 同 epoch 守卫。
+CameraHistoryTracker g_camera_history;
 bool g_caps_logged_this_swapchain = false;
 // 无锁日志限频计数器；on_swapchain_created 复位以便每次交换链重建都能记录 reason=first。
 std::atomic<std::uint32_t> g_temporal_reset_log_count { 0 };
@@ -3227,18 +3229,18 @@ void fill_sl_constants(const ConstantsData &cd, sl::Constants &sc) noexcept
         mat.row[3].z = m[14];
         mat.row[3].w = m[15];
     };
-    set_matrix(sc.cameraViewToClip, cd.m);
-    set_matrix(sc.clipToCameraView, cd.m);
+    set_matrix(sc.cameraViewToClip, cd.camera_view_to_clip);
+    set_matrix(sc.clipToCameraView, cd.clip_to_camera_view);
     set_matrix(sc.clipToLensClip, cd.m);
-    set_matrix(sc.clipToPrevClip, cd.m);
-    set_matrix(sc.prevClipToClip, cd.m);
+    set_matrix(sc.clipToPrevClip, cd.clip_to_prev_clip);
+    set_matrix(sc.prevClipToClip, cd.prev_clip_to_clip);
     sc.jitterOffset = sl::float2(cd.jitter[0], cd.jitter[1]);
     sc.mvecScale = sl::float2(cd.mvec_scale[0], cd.mvec_scale[1]);
     sc.cameraPinholeOffset = sl::float2(0.0f, 0.0f);
-    sc.cameraPos = sl::float3(0.0f, 0.0f, 0.0f);
-    sc.cameraUp = sl::float3(0.0f, 1.0f, 0.0f);
-    sc.cameraRight = sl::float3(1.0f, 0.0f, 0.0f);
-    sc.cameraFwd = sl::float3(0.0f, 0.0f, 1.0f);
+    sc.cameraPos = sl::float3(cd.camera_pos[0], cd.camera_pos[1], cd.camera_pos[2]);
+    sc.cameraUp = sl::float3(cd.camera_up[0], cd.camera_up[1], cd.camera_up[2]);
+    sc.cameraRight = sl::float3(cd.camera_right[0], cd.camera_right[1], cd.camera_right[2]);
+    sc.cameraFwd = sl::float3(cd.camera_fwd[0], cd.camera_fwd[1], cd.camera_fwd[2]);
     sc.cameraNear = cd.near_z;
     sc.cameraFar = cd.far_z;
     sc.cameraFOV = cd.fov_v;
@@ -3866,6 +3868,7 @@ void on_swapchain_created(void *d3d11_device, void *d3d12_native_dev,
             // 2026-12-21（P5）：交换链重建 → 选项缓存与采样门控全量失效。
             invalidate_dlssg_opts_locked();
             g_temporal_reset.reset_all();
+            g_camera_history.clear();
             g_caps_logged_this_swapchain = false;
             g_temporal_reset_log_count.store(0, std::memory_order_relaxed);
             log_w = g_swapchain_desc.width;
@@ -4001,9 +4004,7 @@ void on_upscale_submit(const void *input, void *context) noexcept
         ci.display_w = static_cast<float>(snap.display_w);
     if (!(ci.display_h > 0.0f))
         ci.display_h = static_cast<float>(snap.display_h);
-    const ConstantsData cd = build_constants(ci);
-    sl::Constants sc {};
-    fill_sl_constants(cd, sc);
+    ConstantsData cd = build_constants(ci);
     if (!cd.valid)
     {
         pool_valid = false;
@@ -4011,6 +4012,20 @@ void on_upscale_submit(const void *input, void *context) noexcept
                            std::string("ngx_dlssg constants_invalid render=") +
                                std::to_string(ci.render_w) + "x" + std::to_string(ci.render_h));
     }
+    CameraPoseInput cam_in {};
+    if (fi != nullptr && fi->camera_pose.valid)
+    {
+        cam_in.valid = fi->camera_pose.valid;
+        cam_in.orthographic = fi->camera_pose.orthographic;
+        cam_in.camera_id = fi->camera_pose.camera_id;
+        std::memcpy(cam_in.w2c, fi->camera_pose.w2c, sizeof(cam_in.w2c));
+        cam_in.fov_v_rad = fi->camera_pose.fov_v_rad;
+        cam_in.aspect = fi->camera_pose.aspect;
+        cam_in.near_z = fi->camera_pose.near_z;
+        cam_in.far_z = fi->camera_pose.far_z;
+    }
+    CameraBasis cur_cam {};
+    (void)decode_unity_camera_basis(cam_in, cur_cam);
 
     // 3b) 锁外将 Depth / Motion 垂直翻转（mv.y 取反）后再交给 Streamline。
     ComPtr<ID3D11Texture2D> local_flipped_depth_d11;
@@ -4081,6 +4096,8 @@ void on_upscale_submit(const void *input, void *context) noexcept
     std::uint32_t sc_fmt = 0;
     TemporalResetKey reset_key {};
     TemporalResetDecision reset_dec {};
+    bool has_prev_cam = false;
+    CameraBasis prev_cam_copy {};
     {
         std::lock_guard<std::mutex> lock(g_control_mutex);
         if (g_disabled.load(std::memory_order_relaxed) ||
@@ -4161,6 +4178,9 @@ void on_upscale_submit(const void *input, void *context) noexcept
                 reset_key = TemporalResetKey { snap_rw, snap_rh, snap_dw, snap_dh,
                                                sc_w, sc_h, sc_fmt };
                 reset_dec = g_temporal_reset.evaluate(reset_key, fi != nullptr ? fi->reset : false);
+                has_prev_cam = g_camera_history.has_prev;
+                if (has_prev_cam)
+                    prev_cam_copy = g_camera_history.prev;
             }
         }
     }
@@ -4174,6 +4194,36 @@ void on_upscale_submit(const void *input, void *context) noexcept
     }
     if (!accepted)
         return;
+
+    // 2026-12-22（DLSS-G 真实相机矩阵）：在取得 reset_dec 与 prev_cam_copy 后（锁外）
+    // 计算矩阵并填充 sl::Constants，确保 reset_dec.reset==true 时强制单位重投影阵。
+    if (cur_cam.valid)
+    {
+        const CameraMatricesResult cm = compute_camera_matrices(
+            cur_cam, has_prev_cam ? &prev_cam_copy : nullptr, reset_dec.reset);
+        apply_camera_matrices(cd, cm);
+    }
+    sl::Constants sc {};
+    fill_sl_constants(cd, sc);
+    if (cd.has_real_camera)
+    {
+        NGX_DLSSG_LOG_ONCE(3, dlssg_camera_matrices_active,
+                           std::string("ngx_dlssg camera_matrices_active near=") +
+                               std::to_string(cd.near_z) + " far=" + std::to_string(cd.far_z) +
+                               " fov_rad=" + std::to_string(cd.fov_v) +
+                               " aspect=" + std::to_string(cd.aspect) +
+                               " prev_reproj=" + std::to_string(cd.has_prev_reprojection ? 1 : 0));
+    }
+    else if (fi != nullptr && fi->camera_pose.valid)
+    {
+        NGX_DLSSG_LOG_ONCE(2, dlssg_camera_matrices_fallback,
+                           std::string("ngx_dlssg camera_matrices_fallback ortho=") +
+                               std::to_string(fi->camera_pose.orthographic ? 1 : 0) +
+                               " fov_rad=" + std::to_string(fi->camera_pose.fov_v_rad) +
+                               " aspect=" + std::to_string(fi->camera_pose.aspect) +
+                               " near=" + std::to_string(fi->camera_pose.near_z) +
+                               " far=" + std::to_string(fi->camera_pose.far_z));
+    }
 
     // 5) 锁外获取帧 token。
     sl::FrameToken *ft = nullptr;
@@ -4222,6 +4272,15 @@ void on_upscale_submit(const void *input, void *context) noexcept
             !g_exiting.load(std::memory_order_relaxed) && g_cur_token == ft)
         {
             (void)g_temporal_reset.commit_submitted_if_epoch(reset_key, reset_dec.epoch);
+            if (cd.has_real_camera)
+            {
+                (void)g_camera_history.commit_if_epoch(
+                    cur_cam, reset_dec.epoch, g_temporal_reset.current_epoch());
+            }
+            else if (reset_dec.epoch == g_temporal_reset.current_epoch())
+            {
+                g_camera_history.clear();
+            }
         }
     }
     if (reset_dec.reset && reset_dec.reason != TemporalResetReason::Game)
@@ -5654,7 +5713,10 @@ void on_present_pre(void *proxy_swapchain) noexcept
         act = g_frame_sm.on_present_pre();
         // 非 3D 帧在此处立即标记中断，确保即使后续获取 token 失败也不漏标。
         if (act.acquire_token)
+        {
             g_temporal_reset.mark_discontinuity();
+            g_camera_history.clear();
+        }
         ft = g_cur_token;
     }
     if (!act.acquire_token && act.pcl_count == 0u)
@@ -6244,6 +6306,7 @@ void on_suspend_pre(const char *reason) noexcept
         g_last_dims.uialpha_fmt = 0u;
         invalidate_dlssg_opts_locked();
         g_temporal_reset.mark_discontinuity();
+        g_camera_history.clear();
     }
 
     // 使本帧 HUDLess / UIAlpha 缓存失效（叶子锁，不持 control 锁）。
@@ -6423,6 +6486,7 @@ void on_destroy() noexcept
         g_last_v_post = 0;
         invalidate_dlssg_opts_locked();
         g_temporal_reset.reset_all();
+        g_camera_history.clear();
         g_caps_logged_this_swapchain = false;
         old_d11.Attach(g_d3d11_device.Detach());
         old_d12.Attach(g_native_d12.Detach());
@@ -6458,6 +6522,7 @@ void detach_on_process_exit() noexcept
                 (void)rr.resource.Detach();
             g_retired.clear();
             g_temporal_reset.reset_all();
+            g_camera_history.clear();
             g_caps_logged_this_swapchain = false;
         }
     }

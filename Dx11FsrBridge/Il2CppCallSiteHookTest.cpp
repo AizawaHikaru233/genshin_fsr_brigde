@@ -591,6 +591,219 @@ void run_synthetic_pe_detect_test()
     VirtualFree(img, 0, MEM_RELEASE);
 }
 
+void run_native_camera_offsets_and_snapshot_test()
+{
+    // 2026-12-22（DLSS-G 真实相机矩阵）：合成 PE 字节码验证语义偏移提取与 on_camera_enter -> on_render_enter 快照。
+    constexpr std::size_t k_img_size = 0x10000;
+    auto *img = static_cast<std::uint8_t *>(
+        VirtualAlloc(nullptr, k_img_size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    std::memset(img, 0xCC, k_img_size);
+
+    auto emit_rel32 = [&](std::uint32_t at_rva, std::uint8_t op, std::uint32_t target_rva)
+    {
+        img[at_rva] = op;
+        const std::int32_t rel =
+            static_cast<std::int32_t>(target_rva) - static_cast<std::int32_t>(at_rva + 5u);
+        std::memcpy(img + at_rva + 1u, &rel, 4);
+    };
+    auto emit_movups_disp = [&](std::uint32_t at_rva, std::uint8_t modrm, std::uint32_t disp)
+    {
+        img[at_rva] = 0x0Fu;
+        img[at_rva + 1u] = 0x11u;
+        img[at_rva + 2u] = modrm;
+        std::memcpy(img + at_rva + 3u, &disp, 4);
+    };
+    auto emit_movss_disp = [&](std::uint32_t at_rva, std::uint8_t modrm, std::uint32_t disp)
+    {
+        img[at_rva] = 0xF3u;
+        img[at_rva + 1u] = 0x0Fu;
+        img[at_rva + 2u] = 0x10u;
+        img[at_rva + 3u] = modrm;
+        std::memcpy(img + at_rva + 4u, &disp, 4);
+    };
+
+    constexpr std::uint32_t k_to_obj_rva = 0x1100;
+    constexpr std::uint32_t k_proj_setter_rva = 0x1200;
+    constexpr std::uint32_t k_set_proj_rva = 0x1500;
+    constexpr std::uint32_t k_cam_rva = 0x2000;
+    constexpr std::uint32_t k_icall_fov_rva = 0x2400;
+    constexpr std::uint32_t k_icall_aspect_rva = 0x2480;
+    constexpr std::uint32_t k_icall_near_rva = 0x2500;
+    constexpr std::uint32_t k_icall_far_rva = 0x2580;
+    constexpr std::uint32_t k_get_fov_rva = 0x2700;
+    constexpr std::uint32_t k_get_aspect_rva = 0x2800;
+    constexpr std::uint32_t k_get_near_rva = 0x2880;
+    constexpr std::uint32_t k_get_far_rva = 0x2900;
+
+    // to_obj: mov rax, [rcx + 0x10]; ret
+    img[k_to_obj_rva + 0] = 0x48u;
+    img[k_to_obj_rva + 1] = 0x8Bu;
+    img[k_to_obj_rva + 2] = 0x41u;
+    img[k_to_obj_rva + 3] = 0x10u;
+    img[k_to_obj_rva + 4] = 0xC3u;
+
+    // proj_setter: call to_obj; nop; jmp set_proj
+    emit_rel32(k_proj_setter_rva + 4u, 0xE8u, k_to_obj_rva);
+    emit_rel32(k_proj_setter_rva + 12u, 0xE9u, k_set_proj_rva);
+
+    // set_w2c in [k_set_proj_rva - 0x60, k_set_proj_rva): 0x898..0x8C8
+    emit_movups_disp(k_set_proj_rva - 0x50u, 0x81u, 0x898u);
+    emit_movups_disp(k_set_proj_rva - 0x40u, 0x89u, 0x8A8u);
+    emit_movups_disp(k_set_proj_rva - 0x30u, 0x91u, 0x8B8u);
+    emit_movups_disp(k_set_proj_rva - 0x20u, 0x99u, 0x8C8u);
+
+    // set_proj: 0x8D8..0x908 (also include an unrelated F3 0F 11 movss that must be skipped)
+    img[k_set_proj_rva + 0x10u] = 0xF3u;
+    emit_movups_disp(k_set_proj_rva + 0x11u, 0x81u, 0x200u);
+    emit_movups_disp(k_set_proj_rva + 0x20u, 0x81u, 0x8D8u);
+    emit_movups_disp(k_set_proj_rva + 0x30u, 0x89u, 0x8E8u);
+    emit_movups_disp(k_set_proj_rva + 0x40u, 0x91u, 0x8F8u);
+    emit_movups_disp(k_set_proj_rva + 0x50u, 0x99u, 0x908u);
+
+    // camera_rva: divps (0F 5E), skipped call to proj_setter, then 4 icalls calling to_obj
+    img[k_cam_rva + 0x20u] = 0x0Fu;
+    img[k_cam_rva + 0x21u] = 0x5Eu;
+    emit_rel32(k_cam_rva + 0x30u, 0xE8u, k_proj_setter_rva);
+    emit_rel32(k_cam_rva + 0x40u, 0xE8u, k_icall_fov_rva);
+    emit_rel32(k_cam_rva + 0x50u, 0xE8u, k_icall_aspect_rva);
+    emit_rel32(k_cam_rva + 0x60u, 0xE8u, k_icall_near_rva);
+    emit_rel32(k_cam_rva + 0x70u, 0xE8u, k_icall_far_rva);
+
+    auto setup_icall = [&](std::uint32_t icall_rva, std::uint32_t native_rva)
+    {
+        emit_rel32(icall_rva + 4u, 0xE8u, k_to_obj_rva);
+        emit_rel32(icall_rva + 12u, 0xE9u, native_rva);
+    };
+    setup_icall(k_icall_fov_rva, k_get_fov_rva);
+    setup_icall(k_icall_aspect_rva, k_get_aspect_rva);
+    setup_icall(k_icall_near_rva, k_get_near_rva);
+    setup_icall(k_icall_far_rva, k_get_far_rva);
+
+    // GetFieldOfView: earlier decoy offset + final true offset 0xA58 using [rax+disp32]
+    emit_movss_disp(k_get_fov_rva + 0x08u, 0x81u, 0x500u);
+    emit_movss_disp(k_get_fov_rva + 0x80u, 0x80u, 0xA58u);
+    // GetAspect / GetNear / GetFar using [rcx+disp32] (modrm 0x81)
+    emit_movss_disp(k_get_aspect_rva + 0x04u, 0x81u, 0xEA0u);
+    emit_movss_disp(k_get_near_rva + 0x04u, 0x81u, 0xD90u);
+    emit_movss_disp(k_get_far_rva + 0x04u, 0x81u, 0xD94u);
+
+    const std::uint64_t base = reinterpret_cast<std::uint64_t>(img);
+    il2cpp_callsite::NativeCameraOffsets off {};
+    CHECK(il2cpp_callsite::extract_native_camera_offsets(base, k_cam_rva, k_proj_setter_rva, off),
+          "native_cam_off: valid synthetic layout extracted");
+    CHECK(off.valid && off.cached_ptr == 0x10u && off.world_to_cam == 0x898u &&
+              off.proj == 0x8D8u && off.fov == 0xA58u && off.aspect == 0xEA0u &&
+              off.near_clip == 0xD90u && off.far_clip == 0xD94u,
+          "native_cam_off: all 7 offsets exact");
+
+    // 负例：RVA == 0
+    il2cpp_callsite::NativeCameraOffsets bad {};
+    CHECK(!il2cpp_callsite::extract_native_camera_offsets(base, 0u, k_proj_setter_rva, bad) &&
+              !bad.valid,
+          "native_cam_off: camera_rva=0 rejected");
+    CHECK(!il2cpp_callsite::extract_native_camera_offsets(base, k_cam_rva, 0u, bad) &&
+              !bad.valid,
+          "native_cam_off: proj_setter_rva=0 rejected");
+
+    // 负例：缺失 SetWorldToCameraMatrix
+    std::uint8_t saved_w2c[0x60] {};
+    std::memcpy(saved_w2c, img + k_set_proj_rva - 0x60u, sizeof(saved_w2c));
+    std::memset(img + k_set_proj_rva - 0x60u, 0x90, sizeof(saved_w2c));
+    CHECK(!il2cpp_callsite::extract_native_camera_offsets(base, k_cam_rva, k_proj_setter_rva, bad) &&
+              !bad.valid,
+          "native_cam_off: missing w2c rejected");
+    std::memcpy(img + k_set_proj_rva - 0x60u, saved_w2c, sizeof(saved_w2c));
+
+    // 负例：w2c + 0x40 != proj
+    const std::uint32_t wrong_w2c = 0x888u;
+    std::memcpy(img + k_set_proj_rva - 0x50u + 3u, &wrong_w2c, 4);
+    const std::uint32_t wrong_w2c_1 = 0x898u;
+    const std::uint32_t wrong_w2c_2 = 0x8A8u;
+    const std::uint32_t wrong_w2c_3 = 0x8B8u;
+    std::memcpy(img + k_set_proj_rva - 0x40u + 3u, &wrong_w2c_1, 4);
+    std::memcpy(img + k_set_proj_rva - 0x30u + 3u, &wrong_w2c_2, 4);
+    std::memcpy(img + k_set_proj_rva - 0x20u + 3u, &wrong_w2c_3, 4);
+    CHECK(!il2cpp_callsite::extract_native_camera_offsets(base, k_cam_rva, k_proj_setter_rva, bad) &&
+              !bad.valid,
+          "native_cam_off: w2c+0x40!=proj rejected");
+    std::memcpy(img + k_set_proj_rva - 0x60u, saved_w2c, sizeof(saved_w2c));
+
+    // on_camera_enter -> on_render_enter 快照测试（透视 + 正交 + shutdown 清理）
+    il2cpp_callsite::set_native_camera_offsets(off);
+    il2cpp_callsite::Config cfg;
+    cfg.skip_render = true;
+    cfg.render_rva = 0x2000;
+    cfg.camera_rva = 0x1000;
+    cfg.update_cmd_buffer_rva = 0x2000 - 0x70;
+    cfg.offsets = {0x24, 0x50, 0x58, 0x68, true};
+    const std::uint64_t exe_base = reinterpret_cast<std::uint64_t>(g_base);
+    CHECK(il2cpp_callsite::install(exe_base, cfg), "native_snap: install render ok");
+    CHECK(il2cpp_callsite::install_camera(exe_base, cfg), "native_snap: install camera ok");
+
+    alignas(16) std::uint8_t inst[0x80] {};
+    *reinterpret_cast<std::uint32_t *>(inst + 0x50) = 77;
+    *reinterpret_cast<std::uint32_t *>(inst + 0x58) = 1280;
+    *reinterpret_cast<std::uint32_t *>(inst + 0x5C) = 720;
+    *reinterpret_cast<std::uint32_t *>(inst + 0x68) = 1920;
+    *reinterpret_cast<std::uint32_t *>(inst + 0x6C) = 1080;
+
+    alignas(16) std::uint8_t native_cam[0x1000] {};
+    alignas(16) std::uint8_t managed_cam[0x100] {};
+    *reinterpret_cast<std::uint64_t *>(managed_cam + off.cached_ptr) =
+        reinterpret_cast<std::uint64_t>(native_cam);
+
+    const float w2c[16] = {
+        -1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 0.995066f, -0.0992157f, 0.0f,
+        0.0f, 0.0992157f, 0.995066f, 0.0f,
+        0.0f, -5.9704f, 0.595294f, 1.0f,
+    };
+    std::memcpy(native_cam + off.world_to_cam, w2c, sizeof(w2c));
+    float proj[16] {};
+    proj[11] = -1.0f;
+    proj[15] = 0.0f;
+    std::memcpy(native_cam + off.proj, proj, sizeof(proj));
+    *reinterpret_cast<float *>(native_cam + off.fov) = 45.0f;
+    *reinterpret_cast<float *>(native_cam + off.aspect) = 1.77795f;
+    *reinterpret_cast<float *>(native_cam + off.near_clip) = 0.25f;
+    *reinterpret_cast<float *>(native_cam + off.far_clip) = 600.0f;
+
+    using camera_fn = void (*)(void *this_ptr, void *camera_ptr);
+    const camera_fn cam_fn = reinterpret_cast<camera_fn>(g_camera);
+    const render_fn ren_fn = reinterpret_cast<render_fn>(g_render);
+
+    // OnPreCull 先登记 managed_cam，随后 Render 读取当帧原生快照。
+    cam_fn(inst, managed_cam);
+    ren_fn(inst, nullptr);
+    il2cpp_callsite::CapturedParams cp {};
+    CHECK(il2cpp_callsite::last_params(cp) && cp.camera.valid,
+          "native_snap: perspective snapshot captured");
+    CHECK(!cp.camera.orthographic &&
+              cp.camera.camera_id == reinterpret_cast<std::uint64_t>(native_cam) &&
+              cp.camera.fov_deg == 45.0f && cp.camera.aspect == 1.77795f &&
+              cp.camera.near_clip == 0.25f && cp.camera.far_clip == 600.0f &&
+              cp.camera.w2c[13] == -5.9704f,
+          "native_snap: perspective fields match");
+
+    // 正交投影标记
+    proj[11] = 0.0f;
+    proj[15] = 1.0f;
+    std::memcpy(native_cam + off.proj, proj, sizeof(proj));
+    ren_fn(inst, nullptr);
+    CHECK(il2cpp_callsite::last_params(cp) && cp.camera.valid && cp.camera.orthographic,
+          "native_snap: orthographic detected");
+
+    // shutdown 清理 managed_cam 与 valid 标志：再次重新 install 后未调 cam_fn 前无快照
+    il2cpp_callsite::shutdown();
+    CHECK(il2cpp_callsite::install(exe_base, cfg), "native_snap: reinstall render ok");
+    ren_fn(inst, nullptr);
+    CHECK(il2cpp_callsite::last_params(cp) && !cp.camera.valid,
+          "native_snap: shutdown cleared native camera state");
+    il2cpp_callsite::shutdown();
+
+    VirtualFree(img, 0, MEM_RELEASE);
+}
+
 int main()
 {
     std::printf("Il2CppCallSiteHookTest\n");
@@ -606,6 +819,7 @@ int main()
     run_pending_token_sentinel_test();
     run_camera_hook_test();
     run_synthetic_pe_detect_test();
+    run_native_camera_offsets_and_snapshot_test();
     VirtualFree(g_base, 0, MEM_RELEASE);
     std::printf(failures == 0 ? "ALL PASS\n" : "FAILURES: %d\n", failures);
     return failures == 0 ? 0 : 1;

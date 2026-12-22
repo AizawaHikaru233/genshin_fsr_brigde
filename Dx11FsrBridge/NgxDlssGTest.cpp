@@ -1426,6 +1426,284 @@ void test_temporal_reset_tracker()
     }
 }
 
+void test_camera_matrices_pure_logic()
+{
+    using namespace ngx_dlssg;
+
+    constexpr double kPi = 3.14159265358979323846;
+    constexpr float kDegToRad = static_cast<float>(kPi / 180.0);
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+
+    auto near_d = [](double a, double b, double eps) { return std::fabs(a - b) <= eps; };
+    auto is_identity_f = [&](const float m[16], float eps)
+    {
+        for (int i = 0; i < 16; ++i)
+        {
+            const float want = (i == 0 || i == 5 || i == 10 || i == 15) ? 1.0f : 0.0f;
+            if (std::fabs(m[i] - want) > eps)
+                return false;
+        }
+        return true;
+    };
+    auto mul4_d = [](const double a[16], const double b[16], double out[16])
+    {
+        for (int r = 0; r < 4; ++r)
+        {
+            for (int c = 0; c < 4; ++c)
+            {
+                double s = 0.0;
+                for (int k = 0; k < 4; ++k)
+                    s += a[r * 4 + k] * b[k * 4 + c];
+                out[r * 4 + c] = s;
+            }
+        }
+    };
+    auto mul4_f = [](const float a[16], const float b[16], float out[16])
+    {
+        for (int r = 0; r < 4; ++r)
+        {
+            for (int c = 0; c < 4; ++c)
+            {
+                double s = 0.0;
+                for (int k = 0; k < 4; ++k)
+                    s += static_cast<double>(a[r * 4 + k]) * static_cast<double>(b[k * 4 + c]);
+                out[r * 4 + c] = static_cast<float>(s);
+            }
+        }
+    };
+
+    // 1) 实机 e2-camera-probe-20261222.log dcount=1 / dcount=2 样本验证。
+    CameraPoseInput in1 {};
+    in1.valid = true;
+    in1.orthographic = false;
+    in1.camera_id = 0x2992ED38090ull;
+    const float w2c_d1[16] = {
+        -1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 0.995066f, -0.0992157f, 0.0f,
+        0.0f, 0.0992157f, 0.995066f, 0.0f,
+        0.0f, -5.9704f, 0.595294f, 1.0f,
+    };
+    std::memcpy(in1.w2c, w2c_d1, sizeof(w2c_d1));
+    in1.fov_v_rad = 45.0f * kDegToRad;
+    in1.aspect = 1.77795f;
+    in1.near_z = 0.25f;
+    in1.far_z = 600.0f;
+
+    CameraBasis b1 {};
+    CHECK(decode_unity_camera_basis(in1, b1));
+    CHECK(near_d(b1.pos[0], 0.0, 1e-4));
+    CHECK(near_d(b1.pos[1], 6.0, 1e-4));
+    CHECK(near_d(b1.pos[2], 0.0, 1e-4));
+    CHECK(near_d(dot3_d(b1.right, b1.up), 0.0, 1e-12));
+    CHECK(near_d(dot3_d(b1.right, b1.fwd), 0.0, 1e-12));
+    CHECK(near_d(dot3_d(b1.up, b1.fwd), 0.0, 1e-12));
+    double cr1[3] {};
+    cross3_d(b1.fwd, b1.right, cr1);
+    CHECK(near_d(dot3_d(cr1, b1.up), 1.0, 1e-12));
+
+    CameraPoseInput in2 = in1;
+    const float w2c_d2[16] = {
+        -1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 0.995066f, -0.0992157f, 0.0f,
+        0.0f, 0.0992157f, 0.995066f, 0.0f,
+        0.0f, -5.9577f, 0.72265f, 1.0f,
+    };
+    std::memcpy(in2.w2c, w2c_d2, sizeof(w2c_d2));
+    CameraBasis b2 {};
+    CHECK(decode_unity_camera_basis(in2, b2));
+    CHECK(near_d(b2.pos[0], 0.0, 1e-4));
+    CHECK(near_d(b2.pos[1], 6.0, 1e-4));
+    CHECK(near_d(b2.pos[2], -0.127987, 1e-4));
+
+    // 2) 误传角度制 fov=45.0f 必须被拒绝（弧度制 45*pi/180 通过）。
+    {
+        CameraPoseInput deg_bug = in1;
+        deg_bug.fov_v_rad = 45.0f;
+        CameraBasis out {};
+        CHECK(!decode_unity_camera_basis(deg_bug, out));
+    }
+
+    // 3) 负例：正交 / NaN / 非正交 / 镜像（右手系）/ 非法范围。
+    {
+        CameraBasis out {};
+        CameraPoseInput p = in1;
+        p.orthographic = true;
+        CHECK(!decode_unity_camera_basis(p, out));
+
+        p = in1;
+        p.w2c[12] = qnan;
+        CHECK(!decode_unity_camera_basis(p, out));
+
+        p = in1;
+        p.w2c[0] = 2.0f; // 缩放破坏正交性
+        CHECK(!decode_unity_camera_basis(p, out));
+
+        p = in1;
+        p.w2c[0] = 1.0f; // 翻转 X 轴破坏左手手性
+        CHECK(!decode_unity_camera_basis(p, out));
+
+        p = in1;
+        p.near_z = 0.0f;
+        CHECK(!decode_unity_camera_basis(p, out));
+
+        p = in1;
+        p.far_z = p.near_z;
+        CHECK(!decode_unity_camera_basis(p, out));
+
+        p = in1;
+        p.aspect = 0.0f;
+        CHECK(!decode_unity_camera_basis(p, out));
+    }
+
+    // 4) build_reverse_z_proj_and_inv：P * P_inv = I，near -> 1，far -> 0。
+    {
+        double p[16] {};
+        double inv[16] {};
+        CHECK(build_reverse_z_proj_and_inv(45.0 * kPi / 180.0, 1.77795, 0.25, 600.0, p, inv));
+        double prod[16] {};
+        mul4_d(p, inv, prod);
+        for (int i = 0; i < 16; ++i)
+        {
+            const double want = (i == 0 || i == 5 || i == 10 || i == 15) ? 1.0 : 0.0;
+            CHECK(near_d(prod[i], want, 1e-12));
+        }
+        const double z_near = (0.25 * p[10] + p[14]) / (0.25 * p[11]);
+        const double z_far = (600.0 * p[10] + p[14]) / (600.0 * p[11]);
+        CHECK(near_d(z_near, 1.0, 1e-12));
+        CHECK(near_d(z_far, 0.0, 1e-12));
+    }
+
+    // 5) compute_camera_matrices：平移 + clipToPrevClip * prevClipToClip = I。
+    {
+        const CameraMatricesResult cm = compute_camera_matrices(b2, &b1, false);
+        CHECK(cm.valid && cm.has_prev_reprojection);
+        float prod[16] {};
+        mul4_f(cm.clip_to_prev_clip, cm.prev_clip_to_clip, prod);
+        CHECK(is_identity_f(prod, 1e-3f));
+
+        // reset=true 强制单位重投影阵。
+        const CameraMatricesResult cm_rst = compute_camera_matrices(b2, &b1, true);
+        CHECK(cm_rst.valid && !cm_rst.has_prev_reprojection);
+        CHECK(is_identity_f(cm_rst.clip_to_prev_clip, 1e-6f));
+        CHECK(is_identity_f(cm_rst.prev_clip_to_clip, 1e-6f));
+
+        // camera_id 切换强制单位重投影阵。
+        CameraBasis b2_other = b2;
+        b2_other.camera_id = 0x12345678ull;
+        const CameraMatricesResult cm_sw = compute_camera_matrices(b2_other, &b1, false);
+        CHECK(cm_sw.valid && !cm_sw.has_prev_reprojection);
+        CHECK(is_identity_f(cm_sw.clip_to_prev_clip, 1e-6f));
+        CHECK(is_identity_f(cm_sw.prev_clip_to_clip, 1e-6f));
+    }
+
+    // 6) 90° 偏航旋转 + FOV 变化 + 大坐标(100,000) Camera-Centred 精度。
+    {
+        CameraBasis p0 {};
+        p0.valid = true;
+        p0.camera_id = 1u;
+        p0.pos[0] = 100000.0; p0.pos[1] = 200.0; p0.pos[2] = -100000.0;
+        p0.right[0] = 1.0; p0.up[1] = 1.0; p0.fwd[2] = 1.0;
+        p0.fov_v_rad = 45.0 * kPi / 180.0;
+        p0.aspect = 16.0 / 9.0;
+        p0.near_z = 0.25;
+        p0.far_z = 6000.0;
+
+        // 向前移动 1m，同时向 +X 偏航 90°（right=-Z, up=+Y, fwd=+X），FOV 变到 60°。
+        CameraBasis p1 = p0;
+        p1.pos[0] += 0.0;
+        p1.pos[2] += 1.0;
+        p1.right[0] = 0.0; p1.right[1] = 0.0; p1.right[2] = -1.0;
+        p1.up[0] = 0.0; p1.up[1] = 1.0; p1.up[2] = 0.0;
+        p1.fwd[0] = 1.0; p1.fwd[1] = 0.0; p1.fwd[2] = 0.0;
+        p1.fov_v_rad = 60.0 * kPi / 180.0;
+
+        const CameraMatricesResult cm = compute_camera_matrices(p1, &p0, false);
+        CHECK(cm.valid && cm.has_prev_reprojection);
+        float prod[16] {};
+        mul4_f(cm.clip_to_prev_clip, cm.prev_clip_to_clip, prod);
+        CHECK(is_identity_f(prod, 1e-3f));
+
+        // 零大坐标版本与 100,000 大坐标版本的 clip_to_prev_clip 必须几乎完全一致。
+        CameraBasis z0 = p0; z0.pos[0] = 0.0; z0.pos[1] = 0.0; z0.pos[2] = 0.0;
+        CameraBasis z1 = p1; z1.pos[0] = 0.0; z1.pos[1] = 0.0; z1.pos[2] = 1.0;
+        const CameraMatricesResult cm_z = compute_camera_matrices(z1, &z0, false);
+        CHECK(cm_z.valid && cm_z.has_prev_reprojection);
+        for (int i = 0; i < 16; ++i)
+            CHECK(near_d(cm.clip_to_prev_clip[i], cm_z.clip_to_prev_clip[i], 1e-5));
+
+        // 任意世界点 W 真值断言：分别投影到 prev/cur 裁剪空间后，经 c2p/p2c 互转透视除法后相等。
+        const double world_pt[3] = { 100012.5, 203.25, -99997.0 };
+        auto mul_row_vec4_f = [](const double v[4], const float m[16], double out[4])
+        {
+            for (int c = 0; c < 4; ++c)
+            {
+                double s = 0.0;
+                for (int k = 0; k < 4; ++k)
+                    s += v[k] * static_cast<double>(m[k * 4 + c]);
+                out[c] = s;
+            }
+        };
+        auto project_world = [&](const CameraBasis &cam, const float proj_f[16], double out_clip[4])
+        {
+            const double rel[3] = {
+                world_pt[0] - cam.pos[0],
+                world_pt[1] - cam.pos[1],
+                world_pt[2] - cam.pos[2],
+            };
+            const double view_v[4] = {
+                dot3_d(rel, cam.right),
+                dot3_d(rel, cam.up),
+                dot3_d(rel, cam.fwd),
+                1.0,
+            };
+            mul_row_vec4_f(view_v, proj_f, out_clip);
+        };
+        const CameraMatricesResult cm_prev = compute_camera_matrices(p0, nullptr, true);
+        CHECK(cm_prev.valid);
+        double clip_cur[4] {};
+        double clip_prev[4] {};
+        project_world(p1, cm.view_to_clip, clip_cur);
+        project_world(p0, cm_prev.view_to_clip, clip_prev);
+        CHECK(clip_cur[3] > 0.0 && clip_prev[3] > 0.0);
+
+        double clip_cur_to_prev[4] {};
+        double clip_prev_to_cur[4] {};
+        mul_row_vec4_f(clip_cur, cm.clip_to_prev_clip, clip_cur_to_prev);
+        mul_row_vec4_f(clip_prev, cm.prev_clip_to_clip, clip_prev_to_cur);
+        for (int i = 0; i < 3; ++i)
+        {
+            CHECK(near_d(clip_cur_to_prev[i] / clip_cur_to_prev[3], clip_prev[i] / clip_prev[3], 1e-3));
+            CHECK(near_d(clip_prev_to_cur[i] / clip_prev_to_cur[3], clip_cur[i] / clip_cur[3], 1e-3));
+        }
+
+        // apply_camera_matrices 写入 ConstantsData，且不影响兼容字段 m[]。
+        ConstantsInput ci {};
+        ConstantsData cd = build_constants(ci);
+        CHECK(!cd.has_real_camera && !cd.has_prev_reprojection);
+        apply_camera_matrices(cd, cm);
+        CHECK(cd.has_real_camera && cd.has_prev_reprojection);
+        CHECK(is_identity_f(cd.m, 1e-6f));
+        CHECK(near_eq(cd.fov_v, cm.fov_v_rad));
+        CHECK(near_eq(cd.near_z, cm.near_z));
+        CHECK(near_eq(cd.far_z, cm.far_z));
+        CHECK(near_eq(cd.camera_pos[0], 100000.0f));
+    }
+
+    // 7) CameraHistoryTracker：epoch 守卫与 clear。
+    {
+        CameraHistoryTracker ht {};
+        CHECK(!ht.has_prev);
+        CHECK(!ht.commit_if_epoch(b1, 1u, 2u));
+        CHECK(!ht.has_prev);
+        CHECK(ht.commit_if_epoch(b1, 2u, 2u));
+        CHECK(ht.has_prev && ht.prev.camera_id == b1.camera_id);
+        ht.clear();
+        CHECK(!ht.has_prev);
+        CHECK(!ht.commit_if_epoch(CameraBasis {}, 2u, 2u));
+        CHECK(!ht.has_prev);
+    }
+}
+
 } // namespace
 
 int main()
@@ -1444,6 +1722,7 @@ int main()
     test_ui_alpha_fallback_latch();
     test_sdr_uialpha_pure_logic();
     test_temporal_reset_tracker();
+    test_camera_matrices_pure_logic();
 
     std::printf("NgxDlssGTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

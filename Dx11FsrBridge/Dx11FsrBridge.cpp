@@ -15083,6 +15083,22 @@ bool try_fsr2_translation_draw(
                 sdk_in.camera_far = g_config.ffx12_camera_far;
                 sdk_in.camera_fov_vertical =
                     0.7853981634f * g_config.ffx12_fov_scale;
+                // 2026-12-22（DLSS-G 真实相机矩阵）：不改动超分链路 sdk_in.camera_near/far/fov_vertical；
+                // 仅将主线程 on_render_enter 捕获的原生相机快照透传至 DLSS-G，并显式做度→弧度转换
+                // （Unity m_FieldOfView 为角度制，实证 45° 对应 1/tan(45°/2)=2.41421）。
+                if (call_params.camera.valid)
+                {
+                    sdk_in.camera_pose.valid = true;
+                    sdk_in.camera_pose.orthographic = call_params.camera.orthographic;
+                    sdk_in.camera_pose.camera_id = call_params.camera.camera_id;
+                    std::memcpy(sdk_in.camera_pose.w2c, call_params.camera.w2c,
+                                sizeof(sdk_in.camera_pose.w2c));
+                    sdk_in.camera_pose.fov_v_rad =
+                        call_params.camera.fov_deg * (3.14159265358979323846f / 180.0f);
+                    sdk_in.camera_pose.aspect = call_params.camera.aspect;
+                    sdk_in.camera_pose.near_z = call_params.camera.near_clip;
+                    sdk_in.camera_pose.far_z = call_params.camera.far_clip;
+                }
                 // 帧时间：FSR 语义 = 游戏帧时长（运动矢量按帧归一化的时间步）。
                 // 旧实现按"两次 dispatch"的 GetTickCount64 墙钟间隔：同帧多 dispatch
                 // 得 ~0ms（clamp 1），跨帧又受 15.6ms 分辨率量化（1/15/47/100 跳变），
@@ -20414,6 +20430,11 @@ void initialize()
         " target_process_filter=disabled");
 #endif
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
+    // 2026-12-22（安装顺序修复）：延迟 install_camera 到 transparent_jitter::install 之后，
+    // 避免先改写 camera_rva 序言导致 camera_prologue_mismatch。
+    bool deferred_cam_hook_ready = false;
+    std::uint64_t deferred_cam_exe_base = 0;
+    il2cpp_callsite::Config deferred_cam_hook_cfg {};
     // FSR2 GetProcAddress shim（旧 OptiScaler 接入）已移除。
     if (g_config.fsr2_il2cpp_hook)
     {
@@ -20494,15 +20515,9 @@ void initialize()
                 LOG_INFO(blog::cat::probe, cand_log.str());
             }
         }
-        if (g_config.ffx12_camera_hook)
-        {
-            if (il2cpp_callsite::install_camera(exe_base, hook_cfg))
-                LOG_DEBUG(blog::cat::upscale, "ffx12_camera_hook_installed va=" +
-                    hex64(exe_base + hook_cfg.camera_rva));
-            else
-                LOG_DEBUG(blog::cat::upscale, "ffx12_camera_hook_rejected rva=" +
-                    hex64(hook_cfg.camera_rva));
-        }
+        deferred_cam_hook_ready = true;
+        deferred_cam_exe_base = exe_base;
+        deferred_cam_hook_cfg = hook_cfg;
         if (g_config.ffx12_projection_hook)
         {
             if (il2cpp_callsite::install_projection_setter(exe_base, hook_cfg))
@@ -20579,6 +20594,53 @@ void initialize()
         // 用户**明确**关掉了修复：说清楚回退到了游戏原行为，不留静默。
         LOG_INFO(blog::cat::hook, "transparent_jitter_disabled key=TransparentJitter=0 fallback=game_default");
     }
+#if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
+    if (deferred_cam_hook_ready && g_config.fsr2_il2cpp_hook)
+    {
+        bool dlssg_camera_wanted = false;
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+        dlssg_camera_wanted = g_config.ngx_dlssg_on;
+#endif
+        if (dlssg_camera_wanted)
+        {
+            il2cpp_callsite::NativeCameraOffsets cam_offsets {};
+            bool hook_ok = false;
+            if (deferred_cam_hook_cfg.camera_rva != 0u &&
+                deferred_cam_hook_cfg.projection_setter_rva != 0u)
+            {
+                const bool extracted = il2cpp_callsite::extract_native_camera_offsets(
+                    deferred_cam_exe_base,
+                    deferred_cam_hook_cfg.camera_rva,
+                    deferred_cam_hook_cfg.projection_setter_rva,
+                    cam_offsets);
+                if (extracted && cam_offsets.valid)
+                {
+                    il2cpp_callsite::set_native_camera_offsets(cam_offsets);
+                    hook_ok = il2cpp_callsite::install_camera(deferred_cam_exe_base, deferred_cam_hook_cfg);
+                }
+            }
+            LOG_INFO(blog::cat::hook,
+                "dlssg_camera_offsets valid=" + std::to_string(cam_offsets.valid ? 1 : 0) +
+                " cached=" + hex64(cam_offsets.cached_ptr) +
+                " w2c=" + hex64(cam_offsets.world_to_cam) +
+                " proj=" + hex64(cam_offsets.proj) +
+                " fov=" + hex64(cam_offsets.fov) +
+                " aspect=" + hex64(cam_offsets.aspect) +
+                " near=" + hex64(cam_offsets.near_clip) +
+                " far=" + hex64(cam_offsets.far_clip) +
+                " hook_ok=" + std::to_string(hook_ok ? 1 : 0));
+        }
+        if (g_config.ffx12_camera_hook)
+        {
+            if (il2cpp_callsite::install_camera(deferred_cam_exe_base, deferred_cam_hook_cfg))
+                LOG_DEBUG(blog::cat::upscale, "ffx12_camera_hook_installed va=" +
+                    hex64(deferred_cam_exe_base + deferred_cam_hook_cfg.camera_rva));
+            else
+                LOG_DEBUG(blog::cat::upscale, "ffx12_camera_hook_rejected rva=" +
+                    hex64(deferred_cam_hook_cfg.camera_rva));
+        }
+    }
+#endif
 
     // ---- 【诊断】分段性能探针（PerfProbe，默认 0 = 关）----
     // 关时 `enabled()` 为 false ⇒ 所有埋点只剩一次 relaxed 原子读（纳秒级、可忽略）。

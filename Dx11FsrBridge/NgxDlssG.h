@@ -318,7 +318,17 @@ struct ConstantsInput
 
 struct ConstantsData
 {
-    float m[16] {}; // 行主序单位阵
+    float m[16] {}; // 行主序单位阵（保留供 clipToLensClip 等向后兼容）
+    float camera_view_to_clip[16] {};
+    float clip_to_camera_view[16] {};
+    float clip_to_prev_clip[16] {};
+    float prev_clip_to_clip[16] {};
+    float camera_pos[3] {};
+    float camera_up[3] {};
+    float camera_right[3] {};
+    float camera_fwd[3] {};
+    bool has_real_camera = false;
+    bool has_prev_reprojection = false;
     float jitter[2] {};
     float mvec_scale[2] {};
     float aspect = 1.0f;
@@ -332,6 +342,417 @@ struct ConstantsData
     bool valid = false;
 };
 
+// 2026-12-22（DLSS-G 真实相机矩阵）：纯逻辑相机位姿与重投影矩阵构造（零 D3D/Win32/SL 依赖）。
+struct CameraPoseInput
+{
+    bool valid = false;
+    bool orthographic = false;
+    std::uint64_t camera_id = 0;
+    float w2c[16] {};
+    float fov_v_rad = 0.0f;
+    float aspect = 0.0f;
+    float near_z = 0.0f;
+    float far_z = 0.0f;
+};
+
+struct CameraBasis
+{
+    bool valid = false;
+    std::uint64_t camera_id = 0;
+    double pos[3] {};
+    double right[3] {};
+    double up[3] {};
+    double fwd[3] {};
+    double fov_v_rad = 0.0;
+    double aspect = 1.0;
+    double near_z = 0.1;
+    double far_z = 1000.0;
+};
+
+struct CameraMatricesResult
+{
+    bool valid = false;
+    bool has_prev_reprojection = false;
+    float view_to_clip[16] {};
+    float clip_to_view[16] {};
+    float clip_to_prev_clip[16] {};
+    float prev_clip_to_clip[16] {};
+    float pos[3] {};
+    float up[3] {};
+    float right[3] {};
+    float fwd[3] {};
+    float near_z = 0.1f;
+    float far_z = 1000.0f;
+    float fov_v_rad = 1.0472f;
+    float aspect = 1.0f;
+};
+
+struct CameraHistoryTracker
+{
+    bool has_prev = false;
+    CameraBasis prev {};
+
+    void clear() noexcept
+    {
+        has_prev = false;
+        prev = CameraBasis {};
+    }
+
+    bool commit_if_epoch(const CameraBasis &cur, std::uint64_t captured_epoch,
+                         std::uint64_t current_epoch) noexcept
+    {
+        if (captured_epoch != current_epoch)
+            return false;
+        if (!cur.valid || cur.camera_id == 0u)
+        {
+            clear();
+            return false;
+        }
+        prev = cur;
+        has_prev = true;
+        return true;
+    }
+};
+
+inline void set_identity_4x4(float m[16]) noexcept
+{
+    for (int i = 0; i < 16; ++i)
+        m[i] = 0.0f;
+    m[0] = 1.0f;
+    m[5] = 1.0f;
+    m[10] = 1.0f;
+    m[15] = 1.0f;
+}
+
+inline void set_identity_4x4_d(double m[16]) noexcept
+{
+    for (int i = 0; i < 16; ++i)
+        m[i] = 0.0;
+    m[0] = 1.0;
+    m[5] = 1.0;
+    m[10] = 1.0;
+    m[15] = 1.0;
+}
+
+inline void mul_4x4_d(const double a[16], const double b[16], double out[16]) noexcept
+{
+    for (int r = 0; r < 4; ++r)
+    {
+        for (int c = 0; c < 4; ++c)
+        {
+            double s = 0.0;
+            for (int k = 0; k < 4; ++k)
+                s += a[r * 4 + k] * b[k * 4 + c];
+            out[r * 4 + c] = s;
+        }
+    }
+}
+
+inline double dot3_d(const double a[3], const double b[3]) noexcept
+{
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+inline void cross3_d(const double a[3], const double b[3], double out[3]) noexcept
+{
+    out[0] = a[1] * b[2] - a[2] * b[1];
+    out[1] = a[2] * b[0] - a[0] * b[2];
+    out[2] = a[0] * b[1] - a[1] * b[0];
+}
+
+inline bool normalize3_d(double v[3]) noexcept
+{
+    const double n2 = dot3_d(v, v);
+    if (!std::isfinite(n2) || n2 <= 1e-12)
+        return false;
+    const double inv = 1.0 / std::sqrt(n2);
+    v[0] *= inv;
+    v[1] *= inv;
+    v[2] *= inv;
+    return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
+}
+
+inline bool decode_unity_camera_basis(const CameraPoseInput &in, CameraBasis &out) noexcept
+{
+    out = CameraBasis {};
+    if (!in.valid || in.orthographic || in.camera_id == 0u)
+        return false;
+    for (int i = 0; i < 16; ++i)
+    {
+        if (!std::isfinite(in.w2c[i]))
+            return false;
+    }
+    if (!std::isfinite(in.fov_v_rad) || !std::isfinite(in.aspect) ||
+        !std::isfinite(in.near_z) || !std::isfinite(in.far_z))
+        return false;
+
+    const double near_z = static_cast<double>(in.near_z);
+    const double far_z = static_cast<double>(in.far_z);
+    const double fov_v = static_cast<double>(in.fov_v_rad);
+    const double aspect = static_cast<double>(in.aspect);
+    if (!(near_z > 1e-4 && far_z > near_z + 1e-3 &&
+          fov_v > 0.01 && fov_v < 3.13 &&
+          aspect > 0.01 && aspect < 100.0))
+        return false;
+
+    // OpenGL 列主序 w2c：row0=(m0,m4,m8), row1=(m1,m5,m9), row2=(m2,m6,m10), t=(m12,m13,m14)。
+    const double row0[3] = { in.w2c[0], in.w2c[4], in.w2c[8] };
+    const double row1[3] = { in.w2c[1], in.w2c[5], in.w2c[9] };
+    const double row2[3] = { in.w2c[2], in.w2c[6], in.w2c[10] };
+    const double t[3] = { in.w2c[12], in.w2c[13], in.w2c[14] };
+
+    double max_ortho_err = 0.0;
+    const double *rows[3] = { row0, row1, row2 };
+    for (int i = 0; i < 3; ++i)
+    {
+        for (int j = 0; j < 3; ++j)
+        {
+            double s = 0.0;
+            for (int k = 0; k < 3; ++k)
+                s += rows[k][i] * rows[k][j];
+            const double target = (i == j) ? 1.0 : 0.0;
+            const double err = std::fabs(s - target);
+            if (err > max_ortho_err)
+                max_ortho_err = err;
+        }
+    }
+    if (!std::isfinite(max_ortho_err) || max_ortho_err > 1e-2)
+        return false;
+
+    double right[3] = { row0[0], row0[1], row0[2] };
+    double up[3] = { row1[0], row1[1], row1[2] };
+    double fwd[3] = { -row2[0], -row2[1], -row2[2] };
+    double fwd_cross_right[3] {};
+    cross3_d(fwd, right, fwd_cross_right);
+    if (dot3_d(fwd_cross_right, up) <= 0.5)
+        return false;
+
+    double pos[3] = {
+        -(t[0] * row0[0] + t[1] * row1[0] + t[2] * row2[0]),
+        -(t[0] * row0[1] + t[1] * row1[1] + t[2] * row2[1]),
+        -(t[0] * row0[2] + t[1] * row1[2] + t[2] * row2[2]),
+    };
+
+    // Gram-Schmidt 轻度正交归一化，满足 Streamline ASCD 正交基要求。
+    if (!normalize3_d(right))
+        return false;
+    const double d_fr = dot3_d(fwd, right);
+    fwd[0] -= d_fr * right[0];
+    fwd[1] -= d_fr * right[1];
+    fwd[2] -= d_fr * right[2];
+    if (!normalize3_d(fwd))
+        return false;
+    cross3_d(fwd, right, up);
+    if (!normalize3_d(up))
+        return false;
+
+    for (int i = 0; i < 3; ++i)
+    {
+        if (!std::isfinite(pos[i]) || !std::isfinite(right[i]) ||
+            !std::isfinite(up[i]) || !std::isfinite(fwd[i]))
+            return false;
+        out.pos[i] = pos[i];
+        out.right[i] = right[i];
+        out.up[i] = up[i];
+        out.fwd[i] = fwd[i];
+    }
+    out.camera_id = in.camera_id;
+    out.fov_v_rad = fov_v;
+    out.aspect = aspect;
+    out.near_z = near_z;
+    out.far_z = far_z;
+    out.valid = true;
+    return true;
+}
+
+inline bool build_reverse_z_proj_and_inv(double fov_v_rad, double aspect,
+                                         double near_z, double far_z,
+                                         double out_p[16], double out_inv[16]) noexcept
+{
+    const double tan_half = std::tan(fov_v_rad * 0.5);
+    if (!std::isfinite(tan_half) || tan_half <= 1e-6)
+        return false;
+    const double fy = 1.0 / tan_half;
+    const double fx = fy / aspect;
+    const double q = far_z - near_z;
+    const double fn = far_z * near_z;
+    if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(q) || !std::isfinite(fn) ||
+        fx <= 1e-9 || fy <= 1e-9 || q <= 1e-9 || fn <= 1e-9)
+        return false;
+
+    for (int i = 0; i < 16; ++i)
+    {
+        out_p[i] = 0.0;
+        out_inv[i] = 0.0;
+    }
+    // 行主序行向量 LH Reverse-Z（near -> 1, far -> 0）。
+    out_p[0] = fx;
+    out_p[5] = fy;
+    out_p[10] = -near_z / q;
+    out_p[11] = 1.0;
+    out_p[14] = fn / q;
+
+    out_inv[0] = 1.0 / fx;
+    out_inv[5] = 1.0 / fy;
+    out_inv[11] = q / fn;
+    out_inv[14] = 1.0;
+    out_inv[15] = 1.0 / far_z;
+
+    for (int i = 0; i < 16; ++i)
+    {
+        if (!std::isfinite(out_p[i]) || !std::isfinite(out_inv[i]))
+            return false;
+    }
+    return true;
+}
+
+inline CameraMatricesResult compute_camera_matrices(const CameraBasis &cur,
+                                                    const CameraBasis *prev,
+                                                    bool reset) noexcept
+{
+    CameraMatricesResult res {};
+    set_identity_4x4(res.view_to_clip);
+    set_identity_4x4(res.clip_to_view);
+    set_identity_4x4(res.clip_to_prev_clip);
+    set_identity_4x4(res.prev_clip_to_clip);
+    res.up[1] = 1.0f;
+    res.right[0] = 1.0f;
+    res.fwd[2] = 1.0f;
+    if (!cur.valid)
+        return res;
+
+    double p_cur[16] {};
+    double p_cur_inv[16] {};
+    if (!build_reverse_z_proj_and_inv(cur.fov_v_rad, cur.aspect, cur.near_z, cur.far_z,
+                                      p_cur, p_cur_inv))
+        return res;
+
+    double c2p[16] {};
+    double p2c[16] {};
+    set_identity_4x4_d(c2p);
+    set_identity_4x4_d(p2c);
+    bool has_prev_reproj = false;
+
+    if (!reset && prev != nullptr && prev->valid && prev->camera_id == cur.camera_id)
+    {
+        double p_prev[16] {};
+        double p_prev_inv[16] {};
+        if (build_reverse_z_proj_and_inv(prev->fov_v_rad, prev->aspect, prev->near_z, prev->far_z,
+                                         p_prev, p_prev_inv))
+        {
+            const double *cur_axes[3] = { cur.right, cur.up, cur.fwd };
+            const double *prev_axes[3] = { prev->right, prev->up, prev->fwd };
+            const double delta[3] = {
+                cur.pos[0] - prev->pos[0],
+                cur.pos[1] - prev->pos[1],
+                cur.pos[2] - prev->pos[2],
+            };
+            const double neg_delta[3] = { -delta[0], -delta[1], -delta[2] };
+
+            double v_c2p[16] {};
+            double v_p2c[16] {};
+            set_identity_4x4_d(v_c2p);
+            set_identity_4x4_d(v_p2c);
+            for (int r = 0; r < 3; ++r)
+            {
+                for (int c = 0; c < 3; ++c)
+                {
+                    const double d = dot3_d(cur_axes[r], prev_axes[c]);
+                    v_c2p[r * 4 + c] = d;
+                    v_p2c[c * 4 + r] = d;
+                }
+                v_c2p[3 * 4 + r] = dot3_d(delta, prev_axes[r]);
+                v_p2c[3 * 4 + r] = dot3_d(neg_delta, cur_axes[r]);
+            }
+
+            double tmp1[16] {};
+            double tmp2[16] {};
+            mul_4x4_d(p_cur_inv, v_c2p, tmp1);
+            mul_4x4_d(tmp1, p_prev, c2p);
+            mul_4x4_d(p_prev_inv, v_p2c, tmp2);
+            mul_4x4_d(tmp2, p_cur, p2c);
+
+            bool all_ok = true;
+            for (int i = 0; i < 16; ++i)
+            {
+                const float fc = static_cast<float>(c2p[i]);
+                const float fp = static_cast<float>(p2c[i]);
+                if (!std::isfinite(c2p[i]) || !std::isfinite(p2c[i]) ||
+                    !std::isfinite(fc) || !std::isfinite(fp))
+                {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if (all_ok)
+                has_prev_reproj = true;
+            else
+            {
+                set_identity_4x4_d(c2p);
+                set_identity_4x4_d(p2c);
+            }
+        }
+    }
+
+    for (int i = 0; i < 16; ++i)
+    {
+        const float vp = static_cast<float>(p_cur[i]);
+        const float vi = static_cast<float>(p_cur_inv[i]);
+        if (!std::isfinite(vp) || !std::isfinite(vi))
+            return res;
+        res.view_to_clip[i] = vp;
+        res.clip_to_view[i] = vi;
+        res.clip_to_prev_clip[i] = static_cast<float>(c2p[i]);
+        res.prev_clip_to_clip[i] = static_cast<float>(p2c[i]);
+    }
+    for (int i = 0; i < 3; ++i)
+    {
+        res.pos[i] = static_cast<float>(cur.pos[i]);
+        res.up[i] = static_cast<float>(cur.up[i]);
+        res.right[i] = static_cast<float>(cur.right[i]);
+        res.fwd[i] = static_cast<float>(cur.fwd[i]);
+        if (!std::isfinite(res.pos[i]) || !std::isfinite(res.up[i]) ||
+            !std::isfinite(res.right[i]) || !std::isfinite(res.fwd[i]))
+            return res;
+    }
+    res.near_z = static_cast<float>(cur.near_z);
+    res.far_z = static_cast<float>(cur.far_z);
+    res.fov_v_rad = static_cast<float>(cur.fov_v_rad);
+    res.aspect = static_cast<float>(cur.aspect);
+    if (!std::isfinite(res.near_z) || !std::isfinite(res.far_z) ||
+        !std::isfinite(res.fov_v_rad) || !std::isfinite(res.aspect))
+        return res;
+    res.has_prev_reprojection = has_prev_reproj;
+    res.valid = true;
+    return res;
+}
+
+inline void apply_camera_matrices(ConstantsData &cd, const CameraMatricesResult &cm) noexcept
+{
+    if (!cm.valid)
+        return;
+    for (int i = 0; i < 16; ++i)
+    {
+        cd.camera_view_to_clip[i] = cm.view_to_clip[i];
+        cd.clip_to_camera_view[i] = cm.clip_to_view[i];
+        cd.clip_to_prev_clip[i] = cm.clip_to_prev_clip[i];
+        cd.prev_clip_to_clip[i] = cm.prev_clip_to_clip[i];
+    }
+    for (int i = 0; i < 3; ++i)
+    {
+        cd.camera_pos[i] = cm.pos[i];
+        cd.camera_up[i] = cm.up[i];
+        cd.camera_right[i] = cm.right[i];
+        cd.camera_fwd[i] = cm.fwd[i];
+    }
+    cd.near_z = cm.near_z;
+    cd.far_z = cm.far_z;
+    cd.fov_v = cm.fov_v_rad;
+    cd.aspect = cm.aspect;
+    cd.has_real_camera = true;
+    cd.has_prev_reprojection = cm.has_prev_reprojection;
+}
+
 inline constexpr float kDefaultNearZ = 0.1f;
 inline constexpr float kDefaultFarZ = 1000.0f;
 inline constexpr float kDefaultFovV = 1.0472f;
@@ -344,12 +765,17 @@ inline float sanitize_finite(float v, float fallback = 0.0f) noexcept
 inline ConstantsData build_constants(const ConstantsInput &in) noexcept
 {
     ConstantsData out {};
-    for (int i = 0; i < 16; ++i)
-        out.m[i] = 0.0f;
-    out.m[0] = 1.0f;
-    out.m[5] = 1.0f;
-    out.m[10] = 1.0f;
-    out.m[15] = 1.0f;
+    set_identity_4x4(out.m);
+    set_identity_4x4(out.camera_view_to_clip);
+    set_identity_4x4(out.clip_to_camera_view);
+    set_identity_4x4(out.clip_to_prev_clip);
+    set_identity_4x4(out.prev_clip_to_clip);
+    out.camera_pos[0] = 0.0f; out.camera_pos[1] = 0.0f; out.camera_pos[2] = 0.0f;
+    out.camera_up[0] = 0.0f; out.camera_up[1] = 1.0f; out.camera_up[2] = 0.0f;
+    out.camera_right[0] = 1.0f; out.camera_right[1] = 0.0f; out.camera_right[2] = 0.0f;
+    out.camera_fwd[0] = 0.0f; out.camera_fwd[1] = 0.0f; out.camera_fwd[2] = 1.0f;
+    out.has_real_camera = false;
+    out.has_prev_reprojection = false;
 
     out.jitter[0] = sanitize_finite(in.jitter_x, 0.0f);
     out.jitter[1] = sanitize_finite(in.jitter_y, 0.0f);

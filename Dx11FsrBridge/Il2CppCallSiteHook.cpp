@@ -66,15 +66,62 @@ struct PerInstanceParams
     CapturedParams params {};
     RenderToken pending[4] {};
     std::size_t next_pending = 0;
+    // 2026-12-22（DLSS-G 真实相机矩阵）：on_camera_enter 按实例记录托管 Camera*，
+    // 供同在主线程的 on_render_enter 读取当帧已刷新的原生 w2c 与投影参数。
+    std::uint64_t managed_cam = 0;
 };
 PerInstanceParams g_inst_params[8] {};
 std::size_t g_inst_count = 0;
 std::mutex g_inst_mutex;
+// 2026-12-22（DLSS-G 真实相机矩阵）：偏移结构经 atomic_bool acquire/release 发布；
+// shutdown() 仅置 valid=false，不非原子抹除结构字段，防在途 stub 数据竞争。
+NativeCameraOffsets g_native_camera_offsets {};
+std::atomic_bool g_native_camera_valid { false };
 // pending 环形槽溢出计数（4 槽满时覆盖最旧 token 是静默的）。
 // 每次"该槽位已有未消费 token 却被覆盖"时 +1；桥侧可据此判断环形是否不足。
 std::atomic_uint64_t g_pending_overflow { 0 };
 // 2026-12-19（1.0/超采样最小验证）：尺寸变化观测回调（默认空，仅桥安装时注册）。
 std::atomic<SizeChangeCallback> g_size_change_cb { nullptr };
+
+// 纯 SEH helper（无 C++ 栈展开对象，防 MSVC C2712）：从托管 Camera* 经 m_CachedPtr 读取原生快照。
+static bool try_read_native_camera_snapshot(std::uint64_t managed_cam,
+                                            const NativeCameraOffsets &off,
+                                            NativeCameraSnapshot &out) noexcept
+{
+    out = NativeCameraSnapshot {};
+    if (managed_cam < 0x10000ull || !off.valid)
+        return false;
+    __try
+    {
+        const auto *mc = reinterpret_cast<const std::uint8_t *>(managed_cam);
+        std::uint64_t native_ptr = 0;
+        std::memcpy(&native_ptr, mc + off.cached_ptr, sizeof(native_ptr));
+        if (native_ptr < 0x10000ull)
+            return false;
+        const auto *nc = reinterpret_cast<const std::uint8_t *>(native_ptr);
+        std::memcpy(out.w2c, nc + off.world_to_cam, sizeof(out.w2c));
+        float p11 = 0.0f;
+        float p15 = 0.0f;
+        std::memcpy(&p11, nc + off.proj + 11u * sizeof(float), sizeof(p11));
+        std::memcpy(&p15, nc + off.proj + 15u * sizeof(float), sizeof(p15));
+        const float ap15 = (p15 < 0.0f) ? -p15 : p15;
+        const float d_p11 = (p11 + 1.0f < 0.0f) ? -(p11 + 1.0f) : (p11 + 1.0f);
+        // 反向比较确保 p11/p15 为 NaN 时也判为正交/不可用，fail-closed 退回单位阵。
+        out.orthographic = (!(ap15 <= 0.5f) || !(d_p11 <= 0.1f));
+        std::memcpy(&out.fov_deg, nc + off.fov, sizeof(out.fov_deg));
+        std::memcpy(&out.aspect, nc + off.aspect, sizeof(out.aspect));
+        std::memcpy(&out.near_clip, nc + off.near_clip, sizeof(out.near_clip));
+        std::memcpy(&out.far_clip, nc + off.far_clip, sizeof(out.far_clip));
+        out.camera_id = native_ptr;
+        out.valid = true;
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        out = NativeCameraSnapshot {};
+        return false;
+    }
+}
 
 // 由 stub 调用的计数 + 参数捕获入口（rcx=this, rdx=context）。
 // 字段偏移（7.0，getter 字节实证）：jitter Vector2@0x24, m_FrameIndex int@0x50,
@@ -100,6 +147,26 @@ __declspec(noinline) void on_render_enter(void *this_ptr, void *context_ptr)
         std::memcpy(&cp.frame_index, p + g_offsets.frame_index, 4);
         std::memcpy(&cp.jitter_x, p + g_offsets.jitter, 4);
         std::memcpy(&cp.jitter_y, p + g_offsets.jitter + 4, 4);
+        // 2026-12-22（DLSS-G 真实相机矩阵）：实测 OnPreCull 时 m_WorldToCameraMatrix 仍是上一帧，
+        // 到 FFX_FSR2::Render 才刷新为当帧最新值。锁内仅取出 managed_cam，锁外经纯 SEH 读取原生相机。
+        if (g_native_camera_valid.load(std::memory_order_acquire))
+        {
+            const NativeCameraOffsets cam_off = g_native_camera_offsets;
+            std::uint64_t managed_cam = 0;
+            {
+                std::lock_guard lock(g_inst_mutex);
+                for (std::size_t i = 0; i < g_inst_count; ++i)
+                {
+                    if (g_inst_params[i].instance == cp.instance)
+                    {
+                        managed_cam = g_inst_params[i].managed_cam;
+                        break;
+                    }
+                }
+            }
+            if (managed_cam != 0u)
+                (void)try_read_native_camera_snapshot(managed_cam, cam_off, cp.camera);
+        }
         // 按实例记录（保持全局兼容 + 每实例代次）
         //
         // ⚠️ 数据竞争修复（2026-09-19）：
@@ -955,6 +1022,9 @@ static bool safe_memcmp_equal(const void *a, const void *b, std::size_t len) noe
 void shutdown()
 {
     g_size_change_cb.store(nullptr, std::memory_order_release);
+    // 2026-12-22（DLSS-G 真实相机矩阵）：仅置 valid=false 阻断新读取，
+    // 不在此非原子清零 g_native_camera_offsets，避免与在途 stub 数据竞争。
+    g_native_camera_valid.store(false, std::memory_order_release);
     const bool render_active = g_active.exchange(false, std::memory_order_acq_rel);
     const bool camera_active = g_camera_active.exchange(false, std::memory_order_acq_rel);
     const bool projection_active = g_projection_active.exchange(false, std::memory_order_acq_rel);
@@ -1249,10 +1319,344 @@ __declspec(noinline) void on_camera_enter(void *this_ptr, void *camera_ptr)
     float buf[64] {};
     if (!try_copy_camera(camera_ptr, buf))
         return;
-    std::lock_guard lock(g_camera_mutex);
-    std::memcpy(g_camera_buf, buf, sizeof(buf));
-    g_camera_count = 64;
-    g_camera_generation.fetch_add(1, std::memory_order_release);
+    {
+        std::lock_guard lock(g_camera_mutex);
+        std::memcpy(g_camera_buf, buf, sizeof(buf));
+        g_camera_count = 64;
+        g_camera_generation.fetch_add(1, std::memory_order_release);
+    }
+    // 2026-12-22（DLSS-G 真实相机矩阵）：先释放 g_camera_mutex 再单独获取 g_inst_mutex（绝不嵌套锁）。
+    if (this_ptr != nullptr && g_native_camera_valid.load(std::memory_order_acquire))
+    {
+        const std::uint64_t inst = reinterpret_cast<std::uint64_t>(this_ptr);
+        const std::uint64_t cam = reinterpret_cast<std::uint64_t>(camera_ptr);
+        std::lock_guard lock(g_inst_mutex);
+        std::size_t slot = g_inst_count;
+        for (std::size_t i = 0; i < g_inst_count; ++i)
+        {
+            if (g_inst_params[i].instance == inst)
+            {
+                slot = i;
+                break;
+            }
+        }
+        if (slot >= 8)
+        {
+            std::size_t oldest = 0;
+            for (std::size_t i = 1; i < 8; ++i)
+            {
+                if (g_inst_params[i].generation < g_inst_params[oldest].generation)
+                    oldest = i;
+            }
+            slot = oldest;
+            g_inst_params[slot] = PerInstanceParams {};
+            g_inst_params[slot].instance = inst;
+        }
+        else if (slot == g_inst_count)
+        {
+            ++g_inst_count;
+            g_inst_params[slot] = PerInstanceParams {};
+            g_inst_params[slot].instance = inst;
+        }
+        g_inst_params[slot].managed_cam = cam;
+    }
+}
+
+namespace
+{
+bool resolve_rel32_rva(std::uint32_t base_rva, std::size_t op_off, const std::uint8_t *code,
+                       std::size_t code_len, std::uint32_t &out_rva)
+{
+    if (op_off + 5u > code_len)
+        return false;
+    std::int32_t rel = 0;
+    std::memcpy(&rel, code + op_off + 1u, 4);
+    const std::int64_t target =
+        static_cast<std::int64_t>(base_rva) + static_cast<std::int64_t>(op_off) + 5 + rel;
+    if (target <= 0 || target > 0x7FFFFFFFll)
+        return false;
+    out_rva = static_cast<std::uint32_t>(target);
+    return true;
+}
+
+bool find_movups_mat4_run(const std::vector<std::uint8_t> &code, std::uint32_t required_proj,
+                          std::uint32_t &out_base)
+{
+    out_base = 0;
+    std::vector<std::uint32_t> disps;
+    for (std::size_t i = 0; i + 7u <= code.size(); ++i)
+    {
+        if (code[i] != 0x0Fu || code[i + 1u] != 0x11u)
+            continue;
+        // 排除带标量/双精度前缀的 movss/movsd/movupd（含可选 REX 字节）。
+        if (i > 0u)
+        {
+            const std::uint8_t p1 = code[i - 1u];
+            if (p1 == 0xF3u || p1 == 0xF2u || p1 == 0x66u)
+                continue;
+            if ((p1 & 0xF0u) == 0x40u && i >= 2u)
+            {
+                const std::uint8_t p2 = code[i - 2u];
+                if (p2 == 0xF3u || p2 == 0xF2u || p2 == 0x66u)
+                    continue;
+            }
+        }
+        const std::uint8_t modrm = code[i + 2u];
+        const std::uint8_t mod = (modrm >> 6) & 3u;
+        const std::uint8_t rm = modrm & 7u;
+        if (mod != 2u || rm == 4u)
+            continue;
+        std::int32_t disp = 0;
+        std::memcpy(&disp, code.data() + i + 3u, 4);
+        if (disp < 0x100 || disp > 0x4000)
+            continue;
+        disps.push_back(static_cast<std::uint32_t>(disp));
+    }
+    if (disps.size() < 4u)
+        return false;
+    std::sort(disps.begin(), disps.end());
+    disps.erase(std::unique(disps.begin(), disps.end()), disps.end());
+    for (const std::uint32_t d : disps)
+    {
+        if (required_proj != 0u && d + 0x40u != required_proj)
+            continue;
+        if (std::binary_search(disps.begin(), disps.end(), d + 0x10u) &&
+            std::binary_search(disps.begin(), disps.end(), d + 0x20u) &&
+            std::binary_search(disps.begin(), disps.end(), d + 0x30u))
+        {
+            out_base = d;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool follow_first_jmp_rel32(std::uint64_t exe_base, std::uint32_t icall_rva, std::uint32_t &out_rva)
+{
+    out_rva = 0;
+    std::vector<std::uint8_t> code;
+    if (!read_committed_range(exe_base, icall_rva, 64u, true, code))
+        return false;
+    for (std::size_t i = 0; i + 5u <= code.size(); ++i)
+    {
+        if (code[i] == 0xE9u && resolve_rel32_rva(icall_rva, i, code.data(), code.size(), out_rva))
+            return true;
+    }
+    return false;
+}
+
+bool extract_float_getter_offset(std::uint64_t exe_base, std::uint32_t getter_rva,
+                                 std::size_t scan_len, bool take_last, bool any_base_reg,
+                                 std::uint32_t &out_disp)
+{
+    out_disp = 0;
+    std::vector<std::uint8_t> code;
+    if (!read_committed_range(exe_base, getter_rva, scan_len, true, code))
+        return false;
+    bool found = false;
+    for (std::size_t i = 0; i + 8u <= code.size(); ++i)
+    {
+        if (code[i] != 0xF3u || code[i + 1u] != 0x0Fu || code[i + 2u] != 0x10u)
+            continue;
+        const std::uint8_t modrm = code[i + 3u];
+        if (any_base_reg)
+        {
+            if (modrm < 0x80u || modrm > 0x87u || modrm == 0x84u)
+                continue;
+        }
+        else if (modrm != 0x81u)
+        {
+            continue;
+        }
+        std::int32_t disp = 0;
+        std::memcpy(&disp, code.data() + i + 4u, 4);
+        if (disp < 0x100 || disp > 0x4000)
+            continue;
+        out_disp = static_cast<std::uint32_t>(disp);
+        found = true;
+        if (!take_last)
+            return true;
+    }
+    return found;
+}
+} // namespace
+
+// 2026-12-22（DLSS-G 真实相机矩阵）：从语义定位出的 camera_rva 与 projection_setter_rva
+// 沿 icall/jmp 链动态解析 m_CachedPtr 及原生 Camera 结构体字段偏移，严禁硬编码版本偏移。
+bool extract_native_camera_offsets(std::uint64_t exe_base,
+                                   std::uint32_t camera_rva,
+                                   std::uint32_t proj_setter_rva,
+                                   NativeCameraOffsets &out)
+{
+    out = NativeCameraOffsets {};
+    if (exe_base == 0u || camera_rva == 0u || proj_setter_rva == 0u)
+        return false;
+
+    // 1) proj_setter_rva(64B)：首个 E8 得 to_obj_rva；其后首个 E9 得 set_proj_rva。
+    std::vector<std::uint8_t> ps_code;
+    if (!read_committed_range(exe_base, proj_setter_rva, 64u, true, ps_code))
+        return false;
+    std::uint32_t to_obj_rva = 0;
+    std::size_t call_pos = 0;
+    bool got_to_obj = false;
+    for (std::size_t i = 0; i + 5u <= ps_code.size(); ++i)
+    {
+        if (ps_code[i] == 0xE8u &&
+            resolve_rel32_rva(proj_setter_rva, i, ps_code.data(), ps_code.size(), to_obj_rva))
+        {
+            call_pos = i;
+            got_to_obj = true;
+            break;
+        }
+    }
+    if (!got_to_obj)
+        return false;
+
+    std::vector<std::uint8_t> to_obj_code;
+    if (!read_committed_range(exe_base, to_obj_rva, 32u, true, to_obj_code))
+        return false;
+    std::uint32_t cached_ptr = 0;
+    for (std::size_t i = 0; i + 4u <= to_obj_code.size(); ++i)
+    {
+        if (to_obj_code[i] == 0x48u && to_obj_code[i + 1u] == 0x8Bu && to_obj_code[i + 2u] == 0x41u)
+        {
+            const std::uint32_t imm = to_obj_code[i + 3u];
+            if (imm != 0u && imm <= 0x100u)
+            {
+                cached_ptr = imm;
+                break;
+            }
+        }
+    }
+    if (cached_ptr == 0u)
+        return false;
+
+    std::uint32_t set_proj_rva = 0;
+    bool got_set_proj = false;
+    for (std::size_t i = call_pos + 5u; i + 5u <= ps_code.size(); ++i)
+    {
+        if (ps_code[i] == 0xE9u &&
+            resolve_rel32_rva(proj_setter_rva, i, ps_code.data(), ps_code.size(), set_proj_rva))
+        {
+            got_set_proj = true;
+            break;
+        }
+    }
+    if (!got_set_proj || set_proj_rva < 0x60u)
+        return false;
+
+    // 2) set_proj_rva(768B) 解析 proj；[set_proj_rva-0x60, set_proj_rva) 解析 world_to_cam。
+    std::vector<std::uint8_t> set_proj_code;
+    if (!read_committed_range(exe_base, set_proj_rva, 768u, true, set_proj_code))
+        return false;
+    std::uint32_t proj_off = 0;
+    if (!find_movups_mat4_run(set_proj_code, 0u, proj_off))
+        return false;
+
+    std::vector<std::uint8_t> w2c_code;
+    if (!read_committed_range(exe_base, set_proj_rva - 0x60u, 0x60u, true, w2c_code))
+        return false;
+    std::uint32_t w2c_off = 0;
+    if (!find_movups_mat4_run(w2c_code, proj_off, w2c_off))
+        return false;
+
+    // 3) camera_rva(768B)：定位 divps(0F 5E) 后收集前 4 个调用 to_obj_rva 的 icall（跳过 proj_setter_rva）。
+    std::vector<std::uint8_t> cam_code;
+    if (!read_committed_range(exe_base, camera_rva, 768u, true, cam_code))
+        return false;
+    std::size_t divps_pos = 0;
+    bool got_divps = false;
+    for (std::size_t i = 0; i + 2u <= cam_code.size(); ++i)
+    {
+        if (cam_code[i] == 0x0Fu && cam_code[i + 1u] == 0x5Eu)
+        {
+            divps_pos = i;
+            got_divps = true;
+            break;
+        }
+    }
+    if (!got_divps)
+        return false;
+
+    std::vector<std::uint32_t> icalls;
+    std::vector<std::uint8_t> icall_head;
+    for (std::size_t i = divps_pos + 2u; i + 5u <= cam_code.size() && icalls.size() < 4u; ++i)
+    {
+        if (cam_code[i] != 0xE8u)
+            continue;
+        std::uint32_t target_rva = 0;
+        if (!resolve_rel32_rva(camera_rva, i, cam_code.data(), cam_code.size(), target_rva))
+            continue;
+        if (target_rva == proj_setter_rva)
+        {
+            i += 4u;
+            continue;
+        }
+        if (!read_committed_range(exe_base, target_rva, 48u, true, icall_head))
+            continue;
+        bool calls_to_obj = false;
+        for (std::size_t j = 0; j + 5u <= icall_head.size(); ++j)
+        {
+            std::uint32_t sub_target = 0;
+            if (icall_head[j] == 0xE8u &&
+                resolve_rel32_rva(target_rva, j, icall_head.data(), icall_head.size(), sub_target) &&
+                sub_target == to_obj_rva)
+            {
+                calls_to_obj = true;
+                break;
+            }
+        }
+        if (calls_to_obj)
+        {
+            icalls.push_back(target_rva);
+            i += 4u;
+        }
+    }
+    if (icalls.size() != 4u)
+        return false;
+
+    std::uint32_t native_getters[4] {};
+    for (std::size_t k = 0; k < 4u; ++k)
+    {
+        if (!follow_first_jmp_rel32(exe_base, icalls[k], native_getters[k]))
+            return false;
+    }
+
+    NativeCameraOffsets parsed {};
+    parsed.cached_ptr = cached_ptr;
+    parsed.world_to_cam = w2c_off;
+    parsed.proj = proj_off;
+    if (!extract_float_getter_offset(exe_base, native_getters[0], 176u, true, true, parsed.fov) ||
+        !extract_float_getter_offset(exe_base, native_getters[1], 32u, false, false, parsed.aspect) ||
+        !extract_float_getter_offset(exe_base, native_getters[2], 32u, false, false, parsed.near_clip) ||
+        !extract_float_getter_offset(exe_base, native_getters[3], 32u, false, false, parsed.far_clip))
+        return false;
+
+    if (parsed.cached_ptr == 0u || parsed.cached_ptr > 0x100u ||
+        parsed.world_to_cam == 0u || parsed.proj == 0u ||
+        parsed.fov == 0u || parsed.aspect == 0u ||
+        parsed.near_clip == 0u || parsed.far_clip == 0u ||
+        parsed.world_to_cam + 0x40u != parsed.proj)
+        return false;
+
+    parsed.valid = true;
+    out = parsed;
+    return true;
+}
+
+void set_native_camera_offsets(const NativeCameraOffsets &offsets)
+{
+    g_native_camera_valid.store(false, std::memory_order_release);
+    if (offsets.valid &&
+        offsets.cached_ptr != 0u && offsets.cached_ptr <= 0x100u &&
+        offsets.world_to_cam != 0u && offsets.proj != 0u &&
+        offsets.fov != 0u && offsets.aspect != 0u &&
+        offsets.near_clip != 0u && offsets.far_clip != 0u &&
+        offsets.world_to_cam + 0x40u == offsets.proj)
+    {
+        g_native_camera_offsets = offsets;
+        g_native_camera_valid.store(true, std::memory_order_release);
+    }
 }
 
 // 构建相机捕获 stub：保存 rcx/rdx → 调 on_camera_enter → 恢复 → 透传原函数。
