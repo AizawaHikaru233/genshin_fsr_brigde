@@ -166,27 +166,27 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 ---
 
-## 20. `NgxDlssg` Phase 1（NVIDIA DLSS-G 帧生成，opt-in 默认 `off`）：路线 1 已实机验收，路线 2 与画质优化待办
+## 20. `NgxDlssg` Phase 1（NVIDIA DLSS-G 帧生成，opt-in 默认 `off`）：`Ngx12Backend` / Y 翻转 / Preset B（HDR10 + SDR）已落地，剩余官方规范项与画质待办
 
-**现状**：`Dx11FsrBridge.ini` 的 `[Dx11FsrBridge]` 段新增 `NgxDlssg`（默认 `off`；接受 `off`/`on` 与数字 `0`/`1`，大小写无关；非法值回退 `off` 并记录 `ngx_dlssg config_warn reason=mode_invalid raw=...`）。仅在 `Ffx12Backend=ngx` 且 NVIDIA RTX 显卡上生效：启动期预检（NGX 后端 / NVIDIA 厂商 / 外部 Streamline 冲突 / 本地 `<BridgeDir>\..\NVIDIA\Streamline\` 下 6 个 DLL 与 `sl.interposer.dll` 版本 `2.14.16.`）通过后，交换链创建改用 D3D12 代理与 Streamline 升级设备/队列/工厂/交换链，同步 Present 驱动 DLSS-G；同时 `NgxBackend` 为资源池 depth/motion 纹理尝试 `0x802` 共享（失败回退 `MiscFlags=0` 并锁存关闭 DLSS-G，NGX 超分主链不中断），并让 `NgxReflex` 自动退让（`ngx_reflex yield reason=ngx_dlssg`）。当 `OptiScaler.dll` 实际加载到进程时检查 `OptiScaler.ini`：若 `[FrameGen] FGInput = dlssg`，视为 OptiScaler 主动消费桥的 Streamline DLSS-G 而放行（日志 `ngx_dlssg optiscaler_input_passthrough fg_input=dlssg`），否则对 `Enabled` / 非安全 `FGOutput` / 正值 `FramerateLimit` 正常退让；未加载 OptiScaler 时忽略磁盘残留 `OptiScaler.ini`。与上游 `Ffx12FrameGen` 互斥（`NgxDlssg` 生效时不启用 FFX FG 交换链）。任一阶段失败均 fail-open 回退原生 D3D11。`NgxDlssg=off` 时不启用代理、不注入共享标志、不调用 Streamline，行为与引入前一致。
+**现状**：`Dx11FsrBridge.ini` 的 `[Dx11FsrBridge]` 段新增 `NgxDlssg`（默认 `off`；接受 `off`/`on` 与数字 `0`/`1`，大小写无关；非法值回退 `off` 并记录 `ngx_dlssg config_warn reason=mode_invalid raw=...`）。仅在 `Ffx12Backend=ngx` 且 NVIDIA RTX 显卡上生效：启动期预检（NGX 后端 / NVIDIA 厂商 / 外部 Streamline 冲突 / 本地 `<BridgeDir>\..\NVIDIA\Streamline\` 下 6 个 DLL 与 `sl.interposer.dll` 版本 `2.14.16.`）通过后，交换链创建改用 D3D12 代理与 Streamline 升级设备/队列/工厂/交换链，超分经 `Ngx12Backend` 共享同一 `ID3D12Device`（绝不回落 D3D11 `NgxBackend`），同步 Present 驱动 DLSS-G 2x 并让 `NgxReflex` 自动退让（`ngx_reflex yield reason=ngx_dlssg`，由 Streamline `sl.reflex` 接管为固定 `eLowLatency`）。已支持 Depth/MV/HUDLess 垂直翻转（与 `Ngx12Backend` dispatch 融合）、HDR10 与 SDR 交换链的 2D `UIAlpha` 捕获（启用 Preset B / UIR，缺失时自动回退 Preset A）、以及 `ExitProcess` 前按 Streamline 契约执行 `slShutdown`。当 `OptiScaler.dll` 实际加载到进程且 `[FrameGen] FGInput = dlssg` 时放行供 OptiScaler 消费桥的 DLSS-G；否则对冲突配置正常退让。与上游 `Ffx12FrameGen` 互斥（DLSS-G 优先），任一阶段失败 fail-open 回退原生 D3D11。
 
-**已实机验证（E2，2026-12-20，4K HDR10 3840x2160 `DXGI_FORMAT_R10G10B10A2_UNORM` PQ）**：
+**已实机验证（E2，2026-12-20 ~ 2026-12-21，4K 3840x2160）**：
 
-1. **桥原生 NVIDIA DLSS-G 基线通过**：`d3d12_proxy_swapchain mode=streamline`、`ngx_dlssg activated`、`ngx_reflex yield reason=ngx_dlssg`；进入 3D 后持续 `ngx_dlssg state status=0 presented=2 mode=eOn`（5,187 帧，`eval_fail_total=0`），画面目视确认无异常。
-2. **OptiScaler 冲突退让分支实机命中通过**：`optiscaler_framerate_limit` 与 `optiscaler_fg_output` 两种配置均正常退让并安全回退原生 D3D11，零崩溃。
-3. **OptiScaler 以 `FGInput = dlssg` 消费桥 DLSS-G 通过（`FGOutput = xefg`、`EnableDlssInputs = false`）**：OptiScaler 成功接收桥的 `Depth` / `Velocity` / `HudlessColor` / 常量 / `eOn` 选项，实测 4,551 次 `XeFG_Dispatch`、13,459 次 `FGPresent`、0 错误、正常退出。
+1. **桥原生 NVIDIA DLSS-G 基线通过（HDR10 `format=24`）**：`d3d12_proxy_swapchain mode=streamline`、`ngx_dlssg activated`、`ngx_reflex yield reason=ngx_dlssg`；持续 `ngx_dlssg state status=0 presented=2 mode=eOn`（`eval_fail_total=0`），`uialpha_captured w=3840 h=2160`，画面目视确认无异常。
+2. **SDR 2D `UIAlpha`（Preset B）与 HDR10 回归通过（`ec96fa2`）**：SDR（`format=29 real_format=28`）日志 `uialpha_captured w=3840 h=2160 src=sdr_bb`、`presented=2 mode=eOn`（5,376 帧，0 错误，`sl_shutdown_before_exit res=0`）；HDR10 回归 `uialpha_captured w=3840 h=2160` 正常、`sl_shutdown_before_exit res=0`。
+3. **OptiScaler 冲突退让与 `FGInput = dlssg` 消费通过**：`optiscaler_framerate_limit` 与 `optiscaler_fg_output` 退让回退原生 D3D11 零崩溃；`FGInput = dlssg` + `FGOutput = xefg` 成功接收桥输入（4,551 次 `XeFG_Dispatch`、13,459 次 `FGPresent`、0 错误、正常退出）。
 
 **未验证 / 后续待办（NOT VERIFIED）**：
 
-1. **路线 2（NGX 超分迁移至 D3D12 NGX）**：路线 1 下超分走 D3D11 NGX、帧生成走 D3D12 交换链；当 OptiScaler 同时开启 `EnableDlssInputs = auto` 与 `FGInput = dlssg` 时，其 `FGHooks::FGPresent` 按 DX12 交换链将 `ID3D12CommandQueue*` 传入 `DLSSFeatureDx11::ReadGpuTime` 触发空指针崩溃（`D3D12Core.dll`）。将 NGX 超分迁至与 Streamline 共享同一 `ID3D12Device` 的 D3D12 NGX 可根治该跨 API 类型错配，并消除超分到帧生成之间的跨 API 拷贝。
-2. **帧生成画面质量优化（计划于路线 2 后推进）**：① `HUDLessColor` 抓取点与后处理 / HDR10 PQ 色空间对齐；② 真实相机矩阵替换当前占位单位阵；③ 运动矢量量纲/符号与切场景 `reset` 时机校核。
-3. **退出残留待查**：原生 DLSS-G 实机后观察到一次关闭窗口后单线程残留（需管理员结束），当前未归因，留待后续单变量排查。
+1. **官方状态跃迁单帧 `reset` 与 `DLSSGState` 能力字段日志**：当前 `sl::Constants::reset` 仅透传游戏 `fi->reset`，在交换链重建、分辨率/格式变化、`eOff → eOn` 切回、UIR Preset A↔B 切换时未补发单帧 `reset = eTrue`；首条 `slDLSSGGetState` 日志也未打印 `numFramesToGenerateMax` / `bIsDynamicMFGSupported` / `bIsVsyncSupportAvailable` / `estimatedVRAMUsageInBytes`。
+2. **真实相机矩阵（`cameraViewToClip` / `clipToPrevClip`）**：当前 `fill_sl_constants` 中 5 个相机矩阵与 `cameraPos/Up/Right/Fwd` 仍为占位单位阵/固定向量，待确认稳定取数路径并用 DLSS-G Visualizer（`Test - Camera ClipToPrevClip Matrix` 等）核验。
+3. **`DLSSGFlags::eEnableFullscreenMenuDetection` 评估**：当前仅设 `eRetainResourcesWhenOff`，尚未单变量实机评估全屏菜单检测标志对大地图/角色界面切换伪影的影响。
 4. **`FGOutput = DLSSG` 双 Streamline 嵌套**：同时加载桥与 OptiScaler 各自 `sl.interposer.dll` 时，切入 `eOn` 后触发 GPU 围栏 500 ms 超时与画面定格。
-5. **其余未覆盖项**：多分辨率/窗口/全屏切换与长会话稳定性、外部工具（PresentMon）性能/延迟 A/B（不声明帧率或延迟收益）、发布包未自动拉取 Streamline 运行时、Phase 1 非目标（MFG/动态限帧/游戏内菜单开关）、`NgxDlssg` opt-in 键不进部署脚本 `$configValues`（仅在 `$ini`/`$defIni` 用 `Set-IniValueIfMissing` 补缺）、NGX 编入但 DLSS-G 未编入时回退 `dlssg_not_compiled`。
+5. **其余未覆盖项**：多分辨率/窗口/全屏切换与长会话稳定性、外部工具（PresentMon）性能/延迟 A/B（不声明帧率或延迟收益）、发布包未自动拉取 Streamline 运行时、MFG/动态帧率/游戏内菜单开关（暂无 RTX 50 硬件可做 E2 验收，暂缓）、`NgxDlssg` opt-in 键不进部署脚本 `$configValues`（仅在 `$ini`/`$defIni` 用 `Set-IniValueIfMissing` 补缺）、NGX 编入但 DLSS-G 未编入时回退 `dlssg_not_compiled`。
 
-**推进需要什么**：1) 新开批次设计并实现路线 2（D3D12 NGX 超分）及 `OptiScaler` 双识别验收；2) 随后按上述 3 项开展帧生成画质优化与实机对比；3) 如需面向普通用户默认启用，补齐 Streamline 运行时获取分发与外部工具性能 A/B 评估。
+**推进需要什么**：1) 先按 Streamline 官方规范补齐状态跃迁单帧 `reset` 与 `DLSSGState` 能力日志并做 E2 验收；2) 单变量评估 `eEnableFullscreenMenuDetection`；3) 调研并接入真实相机矩阵；4) 如需面向普通用户默认启用，补齐 Streamline 运行时获取分发与外部工具性能 A/B 评估。
 
-**相关代码位置**：`Dx11FsrBridge/NgxDlssG.h`、`Dx11FsrBridge/NgxDlssG.cpp`、`Dx11FsrBridge/D3D12SwapChainProxy.h`、`Dx11FsrBridge/D3D12SwapChainProxy.cpp`、`Dx11FsrBridge/NgxBackend.h`、`Dx11FsrBridge/NgxBackend.cpp`、`Dx11FsrBridge/Ffx12Backend.cpp`、`Dx11FsrBridge/NgxReflex.h`、`Dx11FsrBridge/NgxReflex.cpp`、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`load_config`、`ngx_dlssg_conflict_probe`、`hooked_factory2_create_swap_chain_for_hwnd`、`try_fsr2_translation_draw`、`DllMain`）、`Dx11FsrBridge/Dx11FsrBridge.package.ini`、`scripts/Deploy-Bridge.ps1`、`.github/workflows/compile-check.yml`、`.github/workflows/build-release.yml`。
+**相关代码位置**：`Dx11FsrBridge/NgxDlssG.h`、`Dx11FsrBridge/NgxDlssG.cpp`、`Dx11FsrBridge/D3D12SwapChainProxy.h`、`Dx11FsrBridge/D3D12SwapChainProxy.cpp`、`Dx11FsrBridge/Ngx12Backend.cpp`、`Dx11FsrBridge/NgxBackend.h`、`Dx11FsrBridge/NgxBackend.cpp`、`Dx11FsrBridge/Ffx12Backend.cpp`、`Dx11FsrBridge/NgxReflex.h`、`Dx11FsrBridge/NgxReflex.cpp`、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`load_config`、`ngx_dlssg_conflict_probe`、`hooked_factory2_create_swap_chain_for_hwnd`、`hooked_draw_indexed`、`hooked_om_set_blend_state`、`hooked_om_set_render_targets*`、`DllMain`）、`Dx11FsrBridge/Dx11FsrBridge.package.ini`、`scripts/Deploy-Bridge.ps1`、`.github/workflows/compile-check.yml`、`.github/workflows/build-release.yml`。
 
 ---
 
