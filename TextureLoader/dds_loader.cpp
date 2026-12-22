@@ -5,7 +5,10 @@
 
 #include <stdio.h>
 #include <malloc.h>
+#include <share.h>
 #include <string.h>
+#include <errno.h>
+#include <new>
 
 #pragma pack(push, 1)
 
@@ -491,21 +494,34 @@ HRESULT ReadDdsFileForPrefetch(const wchar_t *path, std::vector<uint8_t> *bytes)
     if (!path || !bytes)
         return E_INVALIDARG;
     bytes->clear();
-    FILE *f = nullptr;
-    if (_wfopen_s(&f, path, L"rb") != 0 || !f)
-        return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    // Review 2：用 _SH_DENYNO 只读共享，避免与其他只读工具/程序的句柄冲突。
+    FILE *f = _wfsopen(path, L"rb", _SH_DENYNO);
+    if (!f)
+        return HRESULT_FROM_WIN32(errno == ENOENT ? ERROR_FILE_NOT_FOUND : ERROR_OPEN_FAILED);
     if (_fseeki64(f, 0, SEEK_END) != 0)
     {
         fclose(f);
         return E_FAIL;
     }
     const __int64 end = _ftelli64(f);
-    if (end <= 0 || _fseeki64(f, 0, SEEK_SET) != 0)
+    // 合理上限防损坏文件/异常长度触发巨额分配；正常 8K/16K DDS 远小于 1 GiB。
+    constexpr uint64_t kMaxPrefetchBytes = 1024ull * 1024ull * 1024ull;
+    if (end <= 0 || static_cast<uint64_t>(end) > kMaxPrefetchBytes ||
+        _fseeki64(f, 0, SEEK_SET) != 0)
     {
         fclose(f);
         return E_FAIL;
     }
-    bytes->resize((size_t)end);
+    try
+    {
+        bytes->resize((size_t)end);
+    }
+    catch (const std::bad_alloc &)
+    {
+        fclose(f);
+        bytes->clear();
+        return E_OUTOFMEMORY;
+    }
     const size_t got = fread(bytes->data(), 1, (size_t)end, f);
     fclose(f);
     if (got != (size_t)end)

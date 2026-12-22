@@ -134,19 +134,21 @@ gdds_enabled = 1                ; 1=启用 GDDS（DirectStorage GPU 解压，默
 async_load =                    ; 留空=自动（NVIDIA→2 两阶段流水线，AMD/Intel→1）；0=强制同步；1=旧版后台异步；2=两阶段流水线
 ```
 
-> **加载方式说明**：`async_load` 留空时按 GPU 厂商自动选择——NVIDIA 用**同步**
-> （渲染线程建纹理，规避驱动对后台线程建纹理的缺陷，实测 RTX 4060 Laptop +
-> 566.64 异步会崩溃/卡死）；AMD/Intel 用**异步**（后台线程加载，避免渲染线程
-> 阻塞磁盘 IO/纹理创建导致 GPU 负载不满）。可显式设置 `0`/`1` 覆盖。
+> **加载方式说明**：`async_load` 留空时按 GPU 厂商自动选择——NVIDIA 用 **2 两阶段流水线**
+> （纹理仍在渲染线程创建，规避驱动对后台线程建纹理的缺陷，实测 RTX 4060 Laptop +
+> 566.64 异步会崩溃/卡死；DDS 后台读取、GDDS 后台等解压，渲染线程只做纹理创建/提交）；
+> AMD/Intel 用 **1 旧版异步**（后台线程加载，避免渲染线程阻塞磁盘 IO/纹理创建导致 GPU
+> 负载不满）。可显式设置 `0` 同步、`1` 旧异步、`2` 两阶段流水线覆盖。
 
 ## 架构
 
 - **统一加载器注册表**（`dds_loader.h`）：`TextureLoadResult` 统一结果类型 +
   `TextureLoaderEntry{extension, load}` 注册表；入队时按扩展名选定加载器
   （`.gdds` → DirectStorage GPU 解压；`.dds`/默认 → CPU 加载），替代运行时 if/else。
-- **双队列双线程（异步模式）**：GDDS 与 DDS 各自独立消费队列——大 GDDS 任务
-  （8-128MB GPU 解压）不阻塞 DDS 小纹理；登记/淘汰共享 `g_lock`。同步模式
-  （`async_load=0`，NVIDIA 默认）绕过队列，渲染线程直接执行加载。
+- **两阶段流水线（`async_load=2`，NVIDIA 默认）**：DDS 后台线程只读文件到内存，
+  GDDS 完成线程等待解压并 Signal fence（最多 2 张在途）；纹理创建/提交仍在渲染线程，
+  首次绑定才请求 GPU 上传。`async_load=1` 保留旧版双队列双线程（后台线程直接建纹理），
+  `async_load=0` 为显式强制同步、绕过队列在渲染线程直接加载。
 - **GDDS 失败终态隔离**：DirectStorage 初始化失败后 `Failed()` 置位，GDDS 任务不再
   入队（避免队列堆积/日志刷屏）；DDS 路径完全不受影响。
 - **热路径两级无锁判定**：绑定热路径先比替换 SRV 指针（命中=无需处理，省 GetResource

@@ -129,8 +129,11 @@ HANDLE g_done_event = nullptr;       // 复用完成事件；仅在加载超时�
 // 共享 fence（D3D12 Signal → D3D11 Wait）
 ComPtr<ID3D12Fence> g_shared_fence;
 ComPtr<ID3D11Fence> g_shared_fence11;
-UINT64 g_fence_value = 0;
+std::atomic<UINT64> g_fence_value{ 0 };
+std::mutex g_signal_mutex; // 序列化 Signal+完成值轮询，保证 fence 值单调发布
 ComPtr<ID3D12CommandQueue> g_signal_queue; // 专用 COPY 队列（Signal 用）
+// FreeLibrary 卸载时由 TextureLoader 置位：让流水线 Finish 的等待尽快放弃并保活仍在飞行的请求。
+std::atomic<bool> g_abort_waits{ false };
 
 void debug_log(const char *msg, HRESULT hr)
 {
@@ -293,29 +296,36 @@ bool CreateReplacementTexture(const GddsInfo &info, ComPtr<ID3D11Texture2D> &d11
 // 绑定替换纹理时 ctx4->Wait(fence) 会阻塞等待 Signal 执行（N 卡笔记本混合显卡
 // 上曾导致游戏永久卡死）。等待上限 ~500ms，超时仅告警（渲染线程 Wait 前还有
 // GetCompletedValue 快速路径兜底，见 WaitOnRenderThread）。
-void SignalSharedFence()
+// 2026-12-23：流水线完成线程与同步加载线程都可能调用本函数；用 g_signal_mutex
+// 序列化「取递增 fence 值 + Signal + 轮询」，g_fence_value 用原子维护，避免非原子
+// 读写与并发 Signal 的次序颠倒。返回值由调用方保存，不再事后再读全局值。
+UINT64 SignalSharedFence()
 {
-    const UINT64 value = ++g_fence_value;
+    std::lock_guard<std::mutex> lock(g_signal_mutex);
+    if (!g_signal_queue || !g_shared_fence)
+        return 0;
+    const UINT64 value = g_fence_value.fetch_add(1, std::memory_order_acq_rel) + 1;
     g_signal_queue->Signal(g_shared_fence.Get(), value);
     // 2026-12-22：原实现未完成即 Sleep(10)，高清 GDDS 连续加载时即便信号只晚到几十微秒，
     // 每张也可能平白多等一个约 10ms 的调度节拍（同步模式下全压在渲染线程）。
     // 先短旋，再让出时间片，最后才退回毫秒睡眠；总等待上限仍约 500ms。
     for (int spin = 0; spin < 64; ++spin) {
         if (g_shared_fence->GetCompletedValue() >= value)
-            return;
+            return value;
         YieldProcessor();
     }
     for (int yield = 0; yield < 256; ++yield) {
         if (g_shared_fence->GetCompletedValue() >= value)
-            return;
+            return value;
         SwitchToThread();
     }
     for (int i = 0; i < 500; ++i) {
         if (g_shared_fence->GetCompletedValue() >= value)
-            return;
+            return value;
         Sleep(1);
     }
     debug_log("SignalSharedFence: GPU did not complete signal within 500ms");
+    return value;
 }
 
 } // namespace (anonymous 内部实现)
@@ -447,6 +457,7 @@ bool Initialize(ID3D11Device *game_device)
         g_init_failed.store(true, std::memory_order_release);
         return false;
     }
+    g_abort_waits.store(false, std::memory_order_release);
     g_initialized.store(true, std::memory_order_release);
     debug_log("GDDS interop initialized (self D3D12 + DirectStorage)");
     return true;
@@ -624,9 +635,9 @@ ID3D11Texture2D *LoadGddsTexture(const wchar_t *gdds_path, uint64_t *out_ready_f
     //    内部管理目标状态，且 barrier 的 allocator 生命周期在异步加载线程
     //    中释放会与 GPU 执行竞争（曾导致 ntdll 崩溃）。D3D11 侧共享纹理
     //    由渲染线程 WaitOnRenderThread 建立读写可见性（Phase 1 已验证）。
-    SignalSharedFence();
+    const UINT64 ready_fence = SignalSharedFence();
     if (out_ready_fence != nullptr)
-        *out_ready_fence = g_fence_value;
+        *out_ready_fence = ready_fence;
 
     d11.Get()->AddRef();
     return d11.Get();
@@ -676,7 +687,12 @@ void Shutdown()
 // 在**渲染线程**上调用，而 g_mutex 会被异步加载线程在 LoadGddsTexture 内长期持有
 // （含 DS 等待与 500ms 忙等，最坏数十秒）→ 渲染线程被堵住数十秒。
 // 两个状态位已是 atomic，直接读即可（零成本，无阻塞）。
-void DetachGlobalsForProcessExit() noexcept
+void RequestAbortPendingWaits() noexcept
+{
+    g_abort_waits.store(true, std::memory_order_release);
+}
+
+void DetachGlobalsForUnload() noexcept
 {
     (void)g_signal_queue.Detach();
     (void)g_shared_fence11.Detach();
@@ -701,14 +717,29 @@ bool Failed()
 }
 
 // 2026-12-22：流水线第一阶段——只做头解析、共享纹理创建、DS 入队/提交，不等待完成。
-GddsJob *BeginGddsLoad(const wchar_t *gdds_path)
+GddsJob *BeginGddsLoad(const wchar_t *gdds_path, ID3D11Device *device, bool *out_skipped)
 {
-    if (!gdds_path)
+    if (out_skipped)
+        *out_skipped = false;
+    if (!gdds_path || !device)
         return nullptr;
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_initialized.load(std::memory_order_acquire) || !g_ds_queue || !g_ds_queue1 ||
         !g_ds_factory || !g_d12dev || !g_signal_queue || !g_shared_fence)
         return nullptr;
+    // 多设备防护：与同步入口 LoadGddsTextureEntry 同口径。GDDS 的共享纹理、DS 队列与
+    // 共享 fence 全部绑定在首次初始化的 g_game_device 上，其他设备的请求必须拒绝，
+    // 不能把旧设备创建的资源登记到另一个设备。
+    if (!g_game_device || device != g_game_device)
+    {
+        char msg[192];
+        std::snprintf(msg, sizeof(msg),
+                      "reject pipeline GDDS load on mismatched device=%p (g_game_device=%p)",
+                      static_cast<const void *>(device),
+                      static_cast<const void *>(g_game_device));
+        debug_log(msg);
+        return nullptr;
+    }
 
     const auto header = ReadFileHeader(gdds_path, 4096, nullptr);
     GddsInfo info;
@@ -726,7 +757,12 @@ GddsJob *BeginGddsLoad(const wchar_t *gdds_path)
         ((int)info.width > ::tloader::g_max_texture_side ||
          (int)info.height > ::tloader::g_max_texture_side))
     {
-        debug_log("skip GDDS over max_texture_side");
+        if (out_skipped)
+            *out_skipped = true;
+        char big[256];
+        std::snprintf(big, sizeof(big), "skip GDDS over max_texture_side %ux%u (>%d)",
+                      info.width, info.height, ::tloader::g_max_texture_side);
+        debug_log(big);
         return nullptr;
     }
 
@@ -798,12 +834,31 @@ GddsJob *BeginGddsLoad(const wchar_t *gdds_path)
 }
 
 // 第二阶段在后台线程执行：只等待/检查/Signal，不调用任何 D3D11 立即上下文方法。
+// 2026-12-23：等待期间每 50ms 检查一次 g_abort_waits（FreeLibrary 卸载请求），避免
+// DllMain 等 3s 超时后释放仍被本线程访问的 DStorage 全局对象；超时/中止均走僵尸保活。
+// 注意：IDStorageQueue 的 ErrorEvent / RetrieveErrorRecord 是队列级而非请求级；最多
+// 两张 GDDS 同时在途时，某张失败可能让随后完成的另一张也观察到同一错误事件（保守
+// 失败，不会误用坏数据），首错记录不一定精确对应 job。这里只把当前 job 标记失败并
+// 记录队列首错，不声称请求级归因。队列访问用 g_mutex 与 Begin 串行，fence 用原子值。
 void FinishGddsLoad(GddsJob *job)
 {
     if (!job)
         return;
-    const DWORD wr = WaitForSingleObject(job->done_event, 30000);
-    if (wr != WAIT_OBJECT_0)
+    const ULONGLONG start_ms = GetTickCount64();
+    bool completed = false;
+    while (true)
+    {
+        const DWORD wr = WaitForSingleObject(job->done_event, 50);
+        if (wr == WAIT_OBJECT_0)
+        {
+            completed = true;
+            break;
+        }
+        if (g_abort_waits.load(std::memory_order_acquire) ||
+            GetTickCount64() - start_ms >= 30000ull)
+            break;
+    }
+    if (!completed)
     {
         static std::mutex zombie_mx;
         static std::vector<ComPtr<ID3D11Texture2D>> zombie_tex;
@@ -816,22 +871,39 @@ void FinishGddsLoad(GddsJob *job)
         job->d11.Reset();
         job->d12.Reset();
         job->done_event = nullptr; // 请求仍可能写该事件：不能关闭/复用
-        debug_log("DS pipeline wait timeout (texture zombie-kept)");
+        debug_log(g_abort_waits.load(std::memory_order_acquire)
+                      ? "DS pipeline wait aborted at unload (texture zombie-kept)"
+                      : "DS pipeline wait timeout (texture zombie-kept)");
         job->state.store(2, std::memory_order_release);
         return;
     }
-    HANDLE errEvt = g_ds_queue->GetErrorEvent();
-    if (errEvt && WaitForSingleObject(errEvt, 0) == WAIT_OBJECT_0)
+    bool queue_error = false;
+    DSTORAGE_ERROR_RECORD rec = {};
     {
-        DSTORAGE_ERROR_RECORD rec = {};
-        g_ds_queue->RetrieveErrorRecord(&rec);
+        // 与渲染线程 Begin 的 EnqueueRequest/Submit 串行；只做瞬时队列检查，不等待完成。
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (!g_initialized.load(std::memory_order_acquire) || !g_ds_queue)
+        {
+            debug_log("DS pipeline queue unavailable after wait");
+            job->state.store(2, std::memory_order_release);
+            return;
+        }
+        HANDLE errEvt = g_ds_queue->GetErrorEvent();
+        if (errEvt && WaitForSingleObject(errEvt, 0) == WAIT_OBJECT_0)
+        {
+            g_ds_queue->RetrieveErrorRecord(&rec);
+            queue_error = true;
+        }
+    }
+    if (queue_error)
+    {
         char ctx[256];
         std::snprintf(ctx, sizeof(ctx), "DS pipeline ERROR file=%ls", job->path.c_str());
         debug_log(ctx, rec.FirstFailure.HResult);
         job->state.store(2, std::memory_order_release);
         return;
     }
-    SignalSharedFence();
+    const UINT64 ready_fence = SignalSharedFence();
     D3D11_TEXTURE2D_DESC td;
     job->d11->GetDesc(&td);
     job->result.texture = job->d11.Get();
@@ -841,7 +913,7 @@ void FinishGddsLoad(GddsJob *job)
     job->result.height = td.Height;
     job->result.array_size = td.ArraySize;
     job->result.mip_levels = td.MipLevels;
-    job->result.ready_fence = g_fence_value;
+    job->result.ready_fence = ready_fence;
     job->state.store(1, std::memory_order_release);
 }
 

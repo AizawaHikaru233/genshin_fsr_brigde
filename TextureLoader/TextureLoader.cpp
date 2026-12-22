@@ -164,7 +164,7 @@ static void ActiveRemove(ID3D11Resource *res)
 {
     if (!res)
         return;
-    // 2026-12-22（issue #22 后续）：终态槽位在混合批次里每次绑定都会再走一次移除路径；
+    // 2026-12-22（docs/OPEN-ISSUES.md §22，对应 GitHub issue #29）：终态槽位在混合批次里每次绑定都会再走一次移除路径；
     // 活跃集已空时用 acquire 读直接返回，避免为已移除的 slot 反复取 g_activeMutex。
     if (g_activeCount.load(std::memory_order_acquire) <= 0)
         return;
@@ -380,7 +380,7 @@ static void EnqueueLoad(uint32_t hash, std::wstring path, ID3D11Device *device,
 // 本机复现（E2）：3345 个 .dds 临时改名 .gdds 后 48.704 秒 230,308 条 [fail]
 // hr=0x80070002（27 个 hash，均 4,728.7/s，峰 6,715/s，日志 41,461,212 B），
 // [HIT]=0、[srv]=0。失败只打日志、texture 仍为 nullptr ⇒ need_load / need_reload
-// 每次都再 EnqueueLoad（NVIDIA 下 async_load 自动改为 0 → 渲染线程同步重试）。
+// 每次都再 EnqueueLoad（当时 NVIDIA 下 async_load 自动改为 0 → 渲染线程同步重试；本 PR 后默认 2 流水线）。
 // 终态按 (hash, device) 记：一台设备的失败不能挡住另一台；成功/无状态即无条目。
 // 裸指针只做身份比较（同 owner_device：不 AddRef、不解引用）；设备销毁后地址被复用
 // 可能误挡新设备，属已知风险，沿用既有约定。
@@ -466,10 +466,30 @@ struct PipelineTask
     std::vector<uint8_t> bytes;
     tloader_gdds::GddsJob *job = nullptr;
 };
+struct PipelineKey
+{
+    uint32_t hash = 0;
+    ID3D11Device *device = nullptr;
+    bool operator==(const PipelineKey &o) const noexcept
+    {
+        return hash == o.hash && device == o.device;
+    }
+};
+struct PipelineKeyHash
+{
+    size_t operator()(const PipelineKey &k) const noexcept
+    {
+        const size_t h = std::hash<uint32_t>{}(k.hash);
+        const size_t d = std::hash<uintptr_t>{}(reinterpret_cast<uintptr_t>(k.device));
+        return h ^ (d + 0x9e3779b9u + (h << 6) + (h >> 2));
+    }
+};
 std::mutex g_pipeMutex;
 std::condition_variable g_pipeDdsCv;
 std::condition_variable g_pipeGddsCv;
-std::unordered_map<uint32_t, std::shared_ptr<PipelineTask>> g_pipeTasks;
+// 2026-12-23：流水线任务按 (hash, device) 隔离，避免第二台 D3D11 设备复用另一台设备的
+// 在途任务/纹理；与 g_replacements 的 owner_device 语义对齐。
+std::unordered_map<PipelineKey, std::shared_ptr<PipelineTask>, PipelineKeyHash> g_pipeTasks;
 std::deque<std::shared_ptr<PipelineTask>> g_pipeDdsInput;
 std::deque<std::shared_ptr<PipelineTask>> g_pipeDdsReady;
 std::deque<std::shared_ptr<PipelineTask>> g_pipeGddsPending;
@@ -479,50 +499,134 @@ std::atomic<bool> g_pipeMaybe{ false };
 size_t g_pipeDdsBuffered = 0;
 size_t g_pipeGddsActive = 0;
 
+// 2026-12-23（Review 2）：预取配额满时按 FIFO 丢弃最老的「未被绑定请求」DDS 预取缓冲，
+// 优先回收已完成（g_pipeDdsReady）的字节，其次回收尚未出队（g_pipeDdsInput）的任务；
+// 在途读取中的任务不在这里驱逐。被驱逐任务从 g_pipeTasks 删除并释放 device 引用，
+// 之后首次绑定会重新创建 wanted 任务并补投。必须在持 g_pipeMutex 时调用。
+static std::shared_ptr<PipelineTask> EvictOldestUnwantedDdsLocked()
+{
+    auto erase_task = [](std::shared_ptr<PipelineTask> &task) {
+        if (!task)
+            return;
+        PipelineKey key{task->base.hash, task->base.device};
+        auto it = g_pipeTasks.find(key);
+        if (it != g_pipeTasks.end() && it->second == task)
+            g_pipeTasks.erase(it);
+        if (g_pipeDdsBuffered > 0)
+            --g_pipeDdsBuffered;
+        task->dds_queued = false;
+        task->worker_done = false;
+    };
+    for (auto it = g_pipeDdsReady.begin(); it != g_pipeDdsReady.end(); ++it)
+    {
+        if ((*it)->gpu_wanted)
+            continue;
+        auto task = *it;
+        g_pipeDdsReady.erase(it);
+        erase_task(task);
+        return task;
+    }
+    for (auto it = g_pipeDdsInput.begin(); it != g_pipeDdsInput.end(); ++it)
+    {
+        if ((*it)->gpu_wanted)
+            continue;
+        auto task = *it;
+        g_pipeDdsInput.erase(it);
+        erase_task(task);
+        return task;
+    }
+    return nullptr;
+}
+
+static void ReleaseEvictedPipelineTasks(std::vector<std::shared_ptr<PipelineTask>> &evicted)
+{
+    for (auto &task : evicted)
+    {
+        std::vector<uint8_t>().swap(task->bytes);
+        ID3D11Device *dev = task->base.device;
+        task->base.device = nullptr;
+        if (dev)
+            dev->Release();
+    }
+}
+
 static void EnqueuePipelineLoad(AsyncLoadTask &&task, ID3D11Device *device, bool gpu_wanted)
 {
-    std::lock_guard<std::mutex> lk(g_pipeMutex);
-    auto it = g_pipeTasks.find(task.hash);
-    if (it != g_pipeTasks.end())
+    std::vector<std::shared_ptr<PipelineTask>> evicted;
+    uint32_t evicted_hash = 0;
     {
-        if (gpu_wanted && !it->second->gpu_wanted)
+        std::lock_guard<std::mutex> lk(g_pipeMutex);
+        const PipelineKey key{task.hash, device};
+        auto it = g_pipeTasks.find(key);
+        if (it != g_pipeTasks.end())
         {
-            PipelineTask *t = it->second.get();
-            t->gpu_wanted = true;
-            if (!t->is_gdds && !t->dds_queued && !t->worker_done)
+            if (gpu_wanted && !it->second->gpu_wanted)
             {
-                // 创建时因预取预算未入队的 DDS：首次绑定必须补投，否则永远不加载。
-                g_pipeDdsInput.push_back(it->second);
-                t->dds_queued = true;
-                ++g_pipeDdsBuffered;
-                g_pipeDdsCv.notify_one();
+                PipelineTask *t = it->second.get();
+                t->gpu_wanted = true;
+                if (!t->is_gdds && !t->dds_queued && !t->worker_done)
+                {
+                    // 创建时因预取预算未入队的 DDS：首次绑定必须补投，否则永远不加载。
+                    if (g_pipeDdsBuffered >= kPipelineDdsPrefetchMax)
+                    {
+                        auto victim = EvictOldestUnwantedDdsLocked();
+                        if (victim)
+                        {
+                            evicted_hash = victim->base.hash;
+                            evicted.push_back(std::move(victim));
+                        }
+                    }
+                    g_pipeDdsInput.push_back(it->second);
+                    t->dds_queued = true;
+                    ++g_pipeDdsBuffered;
+                    g_pipeDdsCv.notify_one();
+                }
+                else if (t->is_gdds || t->worker_done)
+                    g_pipeMaybe.store(true, std::memory_order_release);
             }
-            else if (t->is_gdds || t->worker_done)
-                g_pipeMaybe.store(true, std::memory_order_release);
         }
-        return;
+        else
+        {
+            auto pt = std::make_shared<PipelineTask>();
+            pt->base = std::move(task);
+            pt->base.device = device;
+            if (device)
+                device->AddRef();
+            pt->is_gdds = IsGddsLoader(pt->base.loader);
+            pt->gpu_wanted = gpu_wanted;
+            g_pipeTasks[key] = pt;
+            if (pt->is_gdds)
+            {
+                g_pipeGddsPending.push_back(pt);
+                if (gpu_wanted)
+                    g_pipeMaybe.store(true, std::memory_order_release);
+            }
+            else
+            {
+                if (g_pipeDdsBuffered >= kPipelineDdsPrefetchMax)
+                {
+                    auto victim = EvictOldestUnwantedDdsLocked();
+                    if (victim)
+                    {
+                        evicted_hash = victim->base.hash;
+                        evicted.push_back(std::move(victim));
+                    }
+                }
+                if (gpu_wanted || g_pipeDdsBuffered < kPipelineDdsPrefetchMax)
+                {
+                    g_pipeDdsInput.push_back(pt);
+                    pt->dds_queued = true;
+                    ++g_pipeDdsBuffered;
+                    g_pipeDdsCv.notify_one();
+                }
+            }
+        }
     }
-    auto pt = std::make_shared<PipelineTask>();
-    pt->base = std::move(task);
-    pt->base.device = device;
-    if (device)
-        device->AddRef();
-    pt->is_gdds = IsGddsLoader(pt->base.loader);
-    pt->gpu_wanted = gpu_wanted;
-    g_pipeTasks[pt->base.hash] = pt;
-    if (pt->is_gdds)
+    if (!evicted.empty())
     {
-        g_pipeGddsPending.push_back(pt);
-        if (gpu_wanted)
-            g_pipeMaybe.store(true, std::memory_order_release);
-        return;
-    }
-    if (gpu_wanted || g_pipeDdsBuffered < kPipelineDdsPrefetchMax)
-    {
-        g_pipeDdsInput.push_back(pt);
-        pt->dds_queued = true;
-        ++g_pipeDdsBuffered;
-        g_pipeDdsCv.notify_one();
+        // 锁外释放 device 引用（D3D Release 可能回调进本 DLL）。
+        ReleaseEvictedPipelineTasks(evicted);
+        TL_LOG_IF(2, L"[pipe] evict unbound DDS prefetch hash=0x%08X", evicted_hash);
     }
 }
 
@@ -1350,7 +1454,8 @@ static void ErasePipelineTask(const std::shared_ptr<PipelineTask> &task)
     ID3D11Device *dev = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_pipeMutex);
-        auto it = g_pipeTasks.find(task->base.hash);
+        const PipelineKey key{task->base.hash, task->base.device};
+        auto it = g_pipeTasks.find(key);
         if (it != g_pipeTasks.end() && it->second == task)
             g_pipeTasks.erase(it);
         dev = task->base.device;
@@ -1371,7 +1476,8 @@ DWORD WINAPI PipelineDdsReadThread(LPVOID)
             g_pipeDdsCv.wait(lk, [] {
                 return !g_pipeDdsInput.empty() || g_shutdownRequested.load(std::memory_order_acquire);
             });
-            if (g_pipeDdsInput.empty() && g_shutdownRequested.load(std::memory_order_acquire))
+            // Review 2：停机时不排空未开始任务；收到信号立即退出，避免拖满 DllMain 等待窗口。
+            if (g_shutdownRequested.load(std::memory_order_acquire))
             {
                 g_workerExited.fetch_add(1, std::memory_order_release);
                 return 0;
@@ -1408,7 +1514,9 @@ DWORD WINAPI PipelineGddsWaitThread(LPVOID)
             g_pipeGddsCv.wait(lk, [] {
                 return !g_pipeGddsWait.empty() || g_shutdownRequested.load(std::memory_order_acquire);
             });
-            if (g_pipeGddsWait.empty() && g_shutdownRequested.load(std::memory_order_acquire))
+            // 停机时不再取下一个等待项；正在 Finish 的作业由 RequestAbortPendingWaits 促使其
+            // 在 50ms 轮询内放弃等待并保活仍在飞行的请求，然后本线程在下一轮立即退出。
+            if (g_shutdownRequested.load(std::memory_order_acquire))
             {
                 g_workerExited.fetch_add(1, std::memory_order_release);
                 return 0;
@@ -1517,6 +1625,7 @@ static void PumpPipelineOnRenderThread()
     for (const auto &task : starts)
     {
         tloader_gdds::GddsJob *job = nullptr;
+        bool skipped = false;
         const uint64_t t0 = LoadQpcNow();
         {
             CreateTextureReentryGuard reentry_guard;
@@ -1524,13 +1633,15 @@ static void PumpPipelineOnRenderThread()
             if (!tloader_gdds::Active() && !tloader_gdds::Failed())
                 tloader_gdds::Initialize(task->base.device);
             if (tloader_gdds::Active())
-                job = tloader_gdds::BeginGddsLoad(task->base.path.c_str());
+                job = tloader_gdds::BeginGddsLoad(task->base.path.c_str(), task->base.device, &skipped);
         }
         const double submit_ms = LoadQpcMs(t0, LoadQpcNow());
         task->submit_ms = submit_ms;
         if (!job)
         {
             TextureLoadResult res {};
+            // Review 2：Begin 因 max_texture_side 拒绝时必须保留 skipped 语义，否则会误记终态 Failed。
+            res.skipped = skipped;
             CommitLoadResult(task->base, task->base.device, E_FAIL, res, submit_ms,
                              L"pipeline-gdds", 0.0, submit_ms, 0.0);
             g_pipelineGddsCount.fetch_add(1, std::memory_order_relaxed);
@@ -1633,8 +1744,6 @@ static void STDMETHODCALLTYPE HookSetShaderResourcesCommon(
     // 渲染线程批量释放：非渲染线程排队的 D3D11 对象在此释放，与游戏提交串行
     // （避免 AMD 驱动 worker 在对象释放后仍引用 → 快速切换角色崩溃）。
     FlushPendingRelease();
-    if (::tloader::g_async_load == 2)
-        PumpPipelineOnRenderThread();
 
     // 极速通道：未启用替换（g_activeCount==0）时，单条内存读直接透传。
     // 这是 93万次/秒调用下成本最低的形态：1 次 volatile 读 + 1 次间接跳转。
@@ -1642,6 +1751,11 @@ static void STDMETHODCALLTYPE HookSetShaderResourcesCommon(
         real(This, StartSlot, NumViews, ppShaderResourceViews);
         return;
     }
+
+    // 2026-12-23（Review 2）：泵放在极速通道之后，无活跃替换时保持原零开销透传；
+    // 且仅对已绑定的立即上下文泵，避免 Deferred Context 在非渲染线程触发建纹理/DS 提交。
+    if (::tloader::g_async_load == 2 && This != nullptr && This == g_context)
+        PumpPipelineOnRenderThread();
 
     // 有活跃替换资源：遍历判断本次绑定是否含替换资源。
     // 两级无锁判定（均不解引用/无 COM 调用）：
@@ -2099,10 +2213,10 @@ DWORD WINAPI AsyncLoadThread(LPVOID param)
             g_loadCv[idx].wait(lk, [idx] {
                 return !g_loadQueue[idx].empty() || g_shutdownRequested.load(std::memory_order_acquire);
             });
-            if (g_loadQueue[idx].empty() && g_shutdownRequested.load(std::memory_order_acquire))
+            if (g_shutdownRequested.load(std::memory_order_acquire))
             {
                 g_workerExited.fetch_add(1, std::memory_order_release);
-                return 0;   // 队列已排空且要求停机 → 退出
+                return 0;   // 收到停机信号立即退出，不排空剩余队列
             }
             task = std::move(g_loadQueue[idx].front());
             g_loadQueue[idx].pop_front();
@@ -3098,8 +3212,16 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved)
         // 里写这张表 → use-after-free；VramMonitorThread 也可能正在淘汰条目。
         // 线程也没有退出条件，会一直跑到进程终结。
         g_shutdownRequested.store(true, std::memory_order_release);
+        // 2026-12-23（Review 2）：lpReserved != nullptr 表示进程正在终止，loader 已终止其它
+        // 线程且可能停在任意持锁位置；此时任何锁/COM 清理都可能死锁或与仍在收尾的线程
+        // 竞态。直接交给 OS 回收，不再清空 g_ds_queue/g_signal_queue/g_shared_fence 等指针。
+        if (lpReserved != nullptr)
+            return TRUE;
+
+        // FreeLibrary（lpReserved == nullptr）路径：先请求在途 GDDS 等待尽快放弃，再唤醒线程。
+        ::tloader_gdds::RequestAbortPendingWaits();
         {
-            // 唤醒两个加载线程（它们可能正卡在 cv.wait 上）
+            // 唤醒两个旧异步加载线程（它们可能正卡在 cv.wait 上）
             std::lock_guard<std::mutex> lk(g_loadMutex);
             g_loadCv[0].notify_all();
             g_loadCv[1].notify_all();
@@ -3111,19 +3233,14 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved)
         const int expectedWorkers = (g_loadThreadRunning[0] ? 1 : 0) +
                                     (g_loadThreadRunning[1] ? 1 : 0) +
                                     (g_vramMonitorRunning ? 1 : 0);
-        // lpReserved != nullptr 表示进程正在终止，loader 已终止其它线程，此时计数不会
-        // 再递增；实机退出等满 3s 只会延迟关闭窗口。FreeLibrary（lpReserved==nullptr）
-        // 才需要等协作退出，确保释放缓存前线程已离开工作循环。
-        if (lpReserved == nullptr) {
-            for (int wait_ms = 0; wait_ms < 3000; ++wait_ms) {
-                if (g_workerExited.load(std::memory_order_acquire) >= expectedWorkers)
-                    break;
-                Sleep(1);
-            }
-            if (g_workerExited.load(std::memory_order_acquire) < expectedWorkers)
-                TL_LOG(L"[shut] workers exited=%d expected=%d (bounded wait expired)",
-                       g_workerExited.load(std::memory_order_relaxed), expectedWorkers);
+        for (int wait_ms = 0; wait_ms < 3000; ++wait_ms) {
+            if (g_workerExited.load(std::memory_order_acquire) >= expectedWorkers)
+                break;
+            Sleep(1);
         }
+        if (g_workerExited.load(std::memory_order_acquire) < expectedWorkers)
+            TL_LOG(L"[shut] workers exited=%d expected=%d (bounded wait expired)",
+                   g_workerExited.load(std::memory_order_relaxed), expectedWorkers);
         HANDLE waits[3] = { g_loadThread[0], g_loadThread[1], g_vramThread };
         for (HANDLE &h : waits) {
             if (h != nullptr) {
@@ -3282,8 +3399,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved)
             g_evictRecords.clear();
             g_cacheBytesTotal.store(0, std::memory_order_relaxed);
         }
-        // 进程快退出：静态 DStorage COM 对象不能在 loader lock 内 Release（等内部线程会互锁）。
-        ::tloader_gdds::DetachGlobalsForProcessExit();
+        // FreeLibrary 路径：静态 DStorage COM 对象不能在 loader lock 内 Release（等内部线程会互锁），
+        // 仅剥离静态持有；进程终止路径已在上方直接返回，由 OS 回收。
+        ::tloader_gdds::DetachGlobalsForUnload();
         ::tloader::log_shutdown();
     }
     return TRUE;
