@@ -151,6 +151,42 @@ void test_parse_mode()
         }
     }
 
+    // 2026-12-23（官方 MFG）：固定 2x..6x 与动态 MFG 解析。
+    {
+        struct MfgCase
+        {
+            const wchar_t *text;
+            Mode want_mode;
+            std::uint32_t want_gen;
+            std::uint32_t want_fps;
+        };
+        const MfgCase mfg_cases[] = {
+            {L"on", Mode::On, 1u, 0u},
+            {L"1", Mode::On, 1u, 0u},
+            {L"2x", Mode::On, 1u, 0u},
+            {L" 2X\t", Mode::On, 1u, 0u},
+            {L"3x", Mode::On, 2u, 0u},
+            {L" 4X\r\n", Mode::On, 3u, 0u},
+            {L"5x", Mode::On, 4u, 0u},
+            {L"6x", Mode::On, 5u, 0u},
+            {L"dynamic", Mode::Dynamic, 1u, 0u},
+            {L"DYNAMIC", Mode::Dynamic, 1u, 0u},
+            {L"dynamic:30", Mode::Dynamic, 1u, 30u},
+            {L"dynamic:120", Mode::Dynamic, 1u, 120u},
+            {L"dynamic:240", Mode::Dynamic, 1u, 240u},
+            {L"dynamic:1000", Mode::Dynamic, 1u, 1000u},
+            {L"  Dynamic:144\t", Mode::Dynamic, 1u, 144u},
+        };
+        for (const MfgCase &c : mfg_cases)
+        {
+            const ModeParseResult result = parse_mode_str(c.text);
+            CHECK(!result.invalid);
+            CHECK(result.mode == c.want_mode);
+            CHECK_EQ(result.num_frames_to_generate, c.want_gen);
+            CHECK_EQ(result.dynamic_target_fps, c.want_fps);
+        }
+    }
+
     // 非法值：越界数字 / 符号 / 拼错 / 非 ASCII 空白 / 布尔词。
     {
         const wchar_t *const invalid_cases[] = {
@@ -167,13 +203,34 @@ void test_parse_mode()
             L"\u3000on",
             L"on\u3000",
             L"启用",
+            // 2026-12-23（官方 MFG）：越界倍率/非法动态目标帧率。
+            L"1x",
+            L"7x",
+            L"0x",
+            L"dynamic:",
+            L"dynamic:0",
+            L"dynamic:29",
+            L"dynamic:1001",
+            L"dynamic:0120",
+            L"dynamic: 120",
+            L"dynamic:120.5",
+            L"dynamic:abc",
+            L"dynamic:-60",
+            L"dynamic:+60",
         };
         for (const wchar_t *text : invalid_cases)
         {
             const ModeParseResult result = parse_mode_str(text);
             CHECK(result.invalid);
             CHECK(result.mode == Mode::Off);
+            CHECK_EQ(result.num_frames_to_generate, 1u);
+            CHECK_EQ(result.dynamic_target_fps, 0u);
         }
+        const ModeParseResult off_result = parse_mode_str(L"off");
+        CHECK(!off_result.invalid);
+        CHECK(off_result.mode == Mode::Off);
+        CHECK_EQ(off_result.num_frames_to_generate, 1u);
+        CHECK_EQ(off_result.dynamic_target_fps, 0u);
     }
 }
 
@@ -682,6 +739,7 @@ void test_state_machine_3d()
     CHECK_EQ(kSleepFailureThreshold, 3u);
     CHECK_EQ(static_cast<std::uint8_t>(Mode::Off), 0u);
     CHECK_EQ(static_cast<std::uint8_t>(Mode::On), 1u);
+    CHECK_EQ(static_cast<std::uint8_t>(Mode::Dynamic), 2u);
 
     const std::uint8_t p012[] = {0, 1, 2};
     const std::uint8_t p34[] = {3, 4};
@@ -963,6 +1021,8 @@ void test_dlssg_options_key()
     a.valid = true;
     a.viewport_id = 0;
     a.mode = 1;
+    a.num_frames_to_generate = 1;
+    a.dynamic_target_fps = 0;
     a.num_back_buffers = 3;
     a.render_w = 1920;
     a.render_h = 1080;
@@ -977,6 +1037,8 @@ void test_dlssg_options_key()
     { auto c = a; c.valid = false; CHECK(a != c); }
     { auto c = a; c.viewport_id = 1; CHECK(a != c); }
     { auto c = a; c.mode = 0; CHECK(a != c); }
+    { auto c = a; c.num_frames_to_generate = 3; CHECK(a != c); }
+    { auto c = a; c.dynamic_target_fps = 120; CHECK(a != c); }
     { auto c = a; c.num_back_buffers = 2; CHECK(a != c); }
     { auto c = a; c.render_w = 1280; CHECK(a != c); }
     { auto c = a; c.render_h = 720; CHECK(a != c); }
@@ -1032,6 +1094,9 @@ void test_state_sample_gate()
     StateSampleKey k2 = k;
     k2.effective_uialpha_fmt = 0;
     CHECK(gate.begin(k2));
+    { auto c = k; c.effective_mode = 2; CHECK(gate.begin(c)); }
+    { auto c = k; c.num_frames_to_generate = 3; CHECK(gate.begin(c)); }
+    { auto c = k; c.dynamic_target_fps = 120; CHECK(gate.begin(c)); }
 
     // 生命周期重置：tick/has_prev_key/last_failed/err_logged 清零，下一帧立即采样。
     gate.reset();
@@ -1049,6 +1114,8 @@ void test_ui_alpha_fallback_latch()
     DlssgOptionsKey k {};
     k.valid = true;
     k.mode = 1;
+    k.num_frames_to_generate = 2;
+    k.dynamic_target_fps = 0;
     k.num_back_buffers = 3;
     k.render_w = 1920;
     k.render_h = 1080;
@@ -1060,6 +1127,9 @@ void test_ui_alpha_fallback_latch()
     UiAlphaFallbackLatch latch {};
     CHECK(!uialpha_latch_matches(latch, k)); // active=false 不命中
     latch.active = true;
+    latch.mode = k.mode;
+    latch.num_frames_to_generate = k.num_frames_to_generate;
+    latch.dynamic_target_fps = k.dynamic_target_fps;
     latch.render_w = k.render_w;
     latch.render_h = k.render_h;
     latch.color_w = k.color_w;
@@ -1069,6 +1139,9 @@ void test_ui_alpha_fallback_latch()
     latch.uialpha_fmt = k.uialpha_fmt;
     CHECK(uialpha_latch_matches(latch, k));
     { auto c = k; c.render_w = 1280; CHECK(!uialpha_latch_matches(latch, c)); }
+    { auto c = k; c.mode = 3; CHECK(!uialpha_latch_matches(latch, c)); }
+    { auto c = k; c.num_frames_to_generate = 3; CHECK(!uialpha_latch_matches(latch, c)); }
+    { auto c = k; c.dynamic_target_fps = 120; CHECK(!uialpha_latch_matches(latch, c)); }
     { auto c = k; c.render_h = 720; CHECK(!uialpha_latch_matches(latch, c)); }
     { auto c = k; c.color_w = 1920; CHECK(!uialpha_latch_matches(latch, c)); }
     { auto c = k; c.color_h = 1080; CHECK(!uialpha_latch_matches(latch, c)); }
@@ -1941,6 +2014,217 @@ void test_dequantize_static_mv_pixel()
     }
 }
 
+// 2026-12-23（官方 MFG 3x..6x 与 Dynamic MFG）：能力探测判据与硬件钳制/回退解析。
+void test_mfg_resolve()
+{
+    using namespace ngx_dlssg;
+
+    // mfg_needs_capability_probe：仅 3x..6x 与 dynamic 需要探测；on/2x/off 零额外调用。
+    {
+        MfgConfig c {};
+        CHECK(!mfg_needs_capability_probe(c)); // Off
+        c.mode = Mode::On;
+        c.num_frames_to_generate = 1u;
+        CHECK(!mfg_needs_capability_probe(c)); // 2x
+        c.num_frames_to_generate = 2u;
+        CHECK(mfg_needs_capability_probe(c)); // 3x
+        c.num_frames_to_generate = 0u;
+        CHECK(!mfg_needs_capability_probe(c)); // 非法 0 归入 2x，无需探测
+        c.num_frames_to_generate = 5u;
+        CHECK(mfg_needs_capability_probe(c)); // 6x
+        c.num_frames_to_generate = 6u;
+        CHECK(!mfg_needs_capability_probe(c)); // 越界 6 由解析器归入 2x，无需探测
+        c.mode = Mode::Dynamic;
+        c.num_frames_to_generate = 1u;
+        CHECK(mfg_needs_capability_probe(c));
+    }
+
+    // Off：恒 Off/2x Exact。
+    {
+        MfgConfig cfg {};
+        cfg.mode = Mode::Off;
+        MfgCapabilities caps {};
+        caps.probed = true;
+        caps.max_frames_to_generate = 5u;
+        caps.dynamic_mfg_supported = true;
+        caps.fallback_2x_latched = true;
+        const EffectiveMfgOptions e = resolve_effective_mfg(cfg, caps);
+        CHECK(e.mode == Mode::Off);
+        CHECK_EQ(e.num_frames_to_generate, 1u);
+        CHECK_EQ(e.dynamic_target_fps, 0u);
+        CHECK(e.outcome == MfgResolveOutcome::Exact);
+    }
+
+    // 固定 2x：即使未探测也直接 Exact（不走探测）。
+    {
+        MfgConfig cfg {};
+        cfg.mode = Mode::On;
+        cfg.num_frames_to_generate = 1u;
+        MfgCapabilities caps {};
+        const EffectiveMfgOptions e = resolve_effective_mfg(cfg, caps);
+        CHECK(e.mode == Mode::On);
+        CHECK_EQ(e.num_frames_to_generate, 1u);
+        CHECK(e.outcome == MfgResolveOutcome::Exact);
+    }
+
+    // 固定 3x 未探测：PendingProbe2x 暂按 2x；已探测 RTX40(max_gen=1)：钳制 2x；
+    // RTX50(max_gen=3)：4x 精确放行、6x 钳制 4x；max_gen=5：6x 精确放行。
+    {
+        MfgConfig cfg {};
+        cfg.mode = Mode::On;
+        cfg.num_frames_to_generate = 3u;
+        MfgCapabilities unprobed {};
+        EffectiveMfgOptions e = resolve_effective_mfg(cfg, unprobed);
+        CHECK(e.mode == Mode::On);
+        CHECK_EQ(e.num_frames_to_generate, 1u);
+        CHECK(e.outcome == MfgResolveOutcome::PendingProbe2x);
+
+        MfgCapabilities rtx40 {};
+        rtx40.probed = true;
+        rtx40.max_frames_to_generate = 1u;
+        e = resolve_effective_mfg(cfg, rtx40);
+        CHECK(e.mode == Mode::On);
+        CHECK_EQ(e.num_frames_to_generate, 1u);
+        CHECK(e.outcome == MfgResolveOutcome::ClampedToMax);
+
+        MfgCapabilities max3 {};
+        max3.probed = true;
+        max3.max_frames_to_generate = 3u;
+        e = resolve_effective_mfg(cfg, max3);
+        CHECK(e.mode == Mode::On);
+        CHECK_EQ(e.num_frames_to_generate, 3u);
+        CHECK(e.outcome == MfgResolveOutcome::Exact);
+
+        MfgConfig cfg6 {};
+        cfg6.mode = Mode::On;
+        cfg6.num_frames_to_generate = 5u;
+        e = resolve_effective_mfg(cfg6, max3);
+        CHECK(e.mode == Mode::On);
+        CHECK_EQ(e.num_frames_to_generate, 3u);
+        CHECK(e.outcome == MfgResolveOutcome::ClampedToMax);
+
+        MfgCapabilities max5 {};
+        max5.probed = true;
+        max5.max_frames_to_generate = 5u;
+        e = resolve_effective_mfg(cfg6, max5);
+        CHECK(e.mode == Mode::On);
+        CHECK_EQ(e.num_frames_to_generate, 5u);
+        CHECK(e.outcome == MfgResolveOutcome::Exact);
+
+        // max_gen 下限钳制与极大值不溢出。
+        MfgCapabilities max0 {};
+        max0.probed = true;
+        max0.max_frames_to_generate = 0u;
+        e = resolve_effective_mfg(cfg, max0);
+        CHECK(e.mode == Mode::On);
+        CHECK_EQ(e.num_frames_to_generate, 1u);
+        CHECK(e.outcome == MfgResolveOutcome::ClampedToMax);
+        MfgCapabilities max_u32 {};
+        max_u32.probed = true;
+        max_u32.max_frames_to_generate = 0xFFFFFFFFu;
+        e = resolve_effective_mfg(cfg6, max_u32);
+        CHECK(e.mode == Mode::On);
+        CHECK_EQ(e.num_frames_to_generate, 5u);
+        CHECK(e.outcome == MfgResolveOutcome::Exact);
+
+        // 越界请求（0/6）保守回退 2x。
+        MfgConfig bad0 {};
+        bad0.mode = Mode::On;
+        bad0.num_frames_to_generate = 0u;
+        e = resolve_effective_mfg(bad0, max5);
+        CHECK(e.mode == Mode::On);
+        CHECK_EQ(e.num_frames_to_generate, 1u);
+        CHECK(e.outcome == MfgResolveOutcome::Exact);
+        MfgConfig bad6 {};
+        bad6.mode = Mode::On;
+        bad6.num_frames_to_generate = 6u;
+        e = resolve_effective_mfg(bad6, max5);
+        CHECK(e.mode == Mode::On);
+        CHECK_EQ(e.num_frames_to_generate, 1u);
+        CHECK(e.outcome == MfgResolveOutcome::Exact);
+    }
+
+    // 动态 MFG。
+    {
+        MfgConfig cfg {};
+        cfg.mode = Mode::Dynamic;
+        cfg.dynamic_target_fps = 0u;
+        MfgCapabilities unprobed {};
+        EffectiveMfgOptions e = resolve_effective_mfg(cfg, unprobed);
+        CHECK(e.mode == Mode::On);
+        CHECK_EQ(e.num_frames_to_generate, 1u);
+        CHECK(e.outcome == MfgResolveOutcome::PendingProbe2x);
+
+        MfgCapabilities unsupported {};
+        unsupported.probed = true;
+        unsupported.dynamic_mfg_supported = false;
+        e = resolve_effective_mfg(cfg, unsupported);
+        CHECK(e.mode == Mode::On);
+        CHECK_EQ(e.num_frames_to_generate, 1u);
+        CHECK_EQ(e.dynamic_target_fps, 0u);
+        CHECK(e.outcome == MfgResolveOutcome::FallbackDynamic);
+
+        MfgCapabilities supported {};
+        supported.probed = true;
+        supported.dynamic_mfg_supported = true;
+        e = resolve_effective_mfg(cfg, supported);
+        CHECK(e.mode == Mode::Dynamic);
+        CHECK_EQ(e.num_frames_to_generate, 1u);
+        CHECK_EQ(e.dynamic_target_fps, 0u);
+        CHECK(e.outcome == MfgResolveOutcome::Exact);
+
+        cfg.dynamic_target_fps = 240u;
+        e = resolve_effective_mfg(cfg, supported);
+        CHECK(e.mode == Mode::Dynamic);
+        CHECK_EQ(e.dynamic_target_fps, 240u);
+        CHECK(e.outcome == MfgResolveOutcome::Exact);
+
+        cfg.dynamic_target_fps = 20u; // 非法目标帧率归零（自动刷新率）
+        e = resolve_effective_mfg(cfg, supported);
+        CHECK(e.mode == Mode::Dynamic);
+        CHECK_EQ(e.dynamic_target_fps, 0u);
+        CHECK(e.outcome == MfgResolveOutcome::Exact);
+    }
+
+    // 设置失败后的 2x 锁存覆盖所有非 Off 配置。
+    {
+        MfgCapabilities latched {};
+        latched.probed = true;
+        latched.max_frames_to_generate = 5u;
+        latched.dynamic_mfg_supported = true;
+        latched.fallback_2x_latched = true;
+
+        MfgConfig cfg {};
+        cfg.mode = Mode::On;
+        cfg.num_frames_to_generate = 5u;
+        EffectiveMfgOptions e = resolve_effective_mfg(cfg, latched);
+        CHECK(e.mode == Mode::On);
+        CHECK_EQ(e.num_frames_to_generate, 1u);
+        CHECK(e.outcome == MfgResolveOutcome::FallbackLatched2x);
+
+        cfg.mode = Mode::Dynamic;
+        e = resolve_effective_mfg(cfg, latched);
+        CHECK(e.mode == Mode::On);
+        CHECK_EQ(e.num_frames_to_generate, 1u);
+        CHECK(e.outcome == MfgResolveOutcome::FallbackLatched2x);
+    }
+
+    // 非法 Mode 枚举保守归入 Off，不向 Streamline 下发未知模式。
+    {
+        MfgConfig cfg {};
+        cfg.mode = static_cast<Mode>(99);
+        MfgCapabilities caps {};
+        caps.probed = true;
+        caps.max_frames_to_generate = 5u;
+        caps.dynamic_mfg_supported = true;
+        const EffectiveMfgOptions e = resolve_effective_mfg(cfg, caps);
+        CHECK(e.mode == Mode::Off);
+        CHECK_EQ(e.num_frames_to_generate, 1u);
+        CHECK_EQ(e.dynamic_target_fps, 0u);
+        CHECK(e.outcome == MfgResolveOutcome::Exact);
+    }
+}
+
 } // namespace
 
 int main()
@@ -1961,6 +2245,7 @@ int main()
     test_temporal_reset_tracker();
     test_camera_matrices_pure_logic();
     test_dequantize_static_mv_pixel();
+    test_mfg_resolve();
 
     std::printf("NgxDlssGTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

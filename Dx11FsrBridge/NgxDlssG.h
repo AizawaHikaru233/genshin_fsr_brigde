@@ -9,9 +9,10 @@
 //   3) 运行期 API 仅在 DX11FSRBRIDGE_ENABLE_NGX && DX11FSRBRIDGE_ENABLE_DLSSG 下声明，
 //      与其他模块通过回调解耦，不引用其他模块的符号。
 //
-// 证据口径（2026-12-20 实测）：
-//   - Streamline v2.14.16 所有 slDLSSGSetOptions 调用（含 eOff）均须 numFramesToGenerate=1
-//     （numFramesToGenerate=0 被拒为 eErrorInvalidParameter(25)，dlss_gEntry.cpp:1272）；
+// 证据口径（2026-12-20 实测；2026-12-23 按官方规范放开 MFG）：
+//   - Streamline v2.14.16 拒绝 numFramesToGenerate=0（eErrorInvalidParameter 25）；
+//     eOff / eDynamic 恒传 1，eOn 可传 1..numFramesToGenerateMax（对应 2x..6x），
+//     动态 MFG 由 mode=eDynamic + dynamicTargetFrameRate 控制；
 //   - 8 对真实 DXGI 同族格式经探针 Debug Layer 0 error / diff_bytes=0 验证。
 
 #include <cmath>
@@ -27,16 +28,19 @@
 namespace ngx_dlssg
 {
 
-// ---- 配置模式（NgxDlssg=off/on，兼容数字 0/1）----
+// ---- 配置模式（NgxDlssg=off/on/3x..6x/dynamic[/FPS]，兼容数字 0/1/2x）----
 enum class Mode : std::uint8_t
 {
     Off = 0,
     On = 1,
+    Dynamic = 2,
 };
 
 struct ModeParseResult
 {
     Mode mode = Mode::Off;
+    std::uint32_t num_frames_to_generate = 1;
+    std::uint32_t dynamic_target_fps = 0;
     bool invalid = false;
 };
 
@@ -87,7 +91,7 @@ inline bool trimmed_span(const wchar_t *buf, std::size_t count, std::size_t buf_
 // 解析 NgxDlssg：
 //   - 缺键由调用方用默认值 L"off" 传入 → 合法 Off；
 //   - 显式空串 / 全空白 / 非法 token / 超长截断（count >= buf_cap - 1）/ 缺 NUL → invalid=true + Off；
-//   - 接受（trim + ASCII 大小写无关）：off/0、on/1。
+//   - 接受（trim + ASCII 大小写无关）：off/0、on/1/2x、3x/4x/5x/6x、dynamic、dynamic:<FPS>(30..1000)。
 inline ModeParseResult parse_mode(const wchar_t *buf, std::size_t count, std::size_t buf_cap) noexcept
 {
     ModeParseResult result {};
@@ -115,14 +119,220 @@ inline ModeParseResult parse_mode(const wchar_t *buf, std::size_t count, std::si
         return result;
     }
     if (span_equals_ascii_ci(buf, first, last, L"on") ||
-        span_equals_ascii_ci(buf, first, last, L"1"))
+        span_equals_ascii_ci(buf, first, last, L"1") ||
+        span_equals_ascii_ci(buf, first, last, L"2x"))
     {
         result.mode = Mode::On;
+        result.num_frames_to_generate = 1;
         return result;
     }
+    if (span_equals_ascii_ci(buf, first, last, L"3x"))
+    {
+        result.mode = Mode::On;
+        result.num_frames_to_generate = 2;
+        return result;
+    }
+    if (span_equals_ascii_ci(buf, first, last, L"4x"))
+    {
+        result.mode = Mode::On;
+        result.num_frames_to_generate = 3;
+        return result;
+    }
+    if (span_equals_ascii_ci(buf, first, last, L"5x"))
+    {
+        result.mode = Mode::On;
+        result.num_frames_to_generate = 4;
+        return result;
+    }
+    if (span_equals_ascii_ci(buf, first, last, L"6x"))
+    {
+        result.mode = Mode::On;
+        result.num_frames_to_generate = 5;
+        return result;
+    }
+    if (span_equals_ascii_ci(buf, first, last, L"dynamic"))
+    {
+        result.mode = Mode::Dynamic;
+        result.num_frames_to_generate = 1;
+        result.dynamic_target_fps = 0;
+        return result;
+    }
+    // dynamic:<FPS>：冒号后必须是纯 ASCII 数字、禁止前导零，且范围在 [30, 1000]。
+    std::size_t colon = first;
+    while (colon < last && buf[colon] != L':')
+        ++colon;
+    if (colon < last && span_equals_ascii_ci(buf, first, colon, L"dynamic") && colon + 1 < last)
+    {
+        const std::size_t dig_first = colon + 1;
+        if (buf[dig_first] != L'0' || (last - dig_first) == 1)
+        {
+            std::uint32_t val = 0;
+            bool ok = true;
+            for (std::size_t i = dig_first; i < last; ++i)
+            {
+                const wchar_t c = buf[i];
+                if (c < L'0' || c > L'9')
+                {
+                    ok = false;
+                    break;
+                }
+                val = val * 10u + static_cast<std::uint32_t>(c - L'0');
+                if (val > 1000u)
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok && val >= 30u && val <= 1000u)
+            {
+                result.mode = Mode::Dynamic;
+                result.num_frames_to_generate = 1;
+                result.dynamic_target_fps = val;
+                return result;
+            }
+        }
+    }
     result.mode = Mode::Off;
+    result.num_frames_to_generate = 1;
+    result.dynamic_target_fps = 0;
     result.invalid = true;
     return result;
+}
+
+// ---- 2026-12-23（官方 MFG 3x..6x 与 Dynamic MFG）：纯逻辑解析 ----
+struct MfgConfig
+{
+    Mode mode = Mode::Off;
+    std::uint32_t num_frames_to_generate = 1;
+    std::uint32_t dynamic_target_fps = 0;
+};
+
+struct MfgCapabilities
+{
+    bool probed = false;
+    std::uint32_t max_frames_to_generate = 1;
+    bool dynamic_mfg_supported = false;
+    bool fallback_2x_latched = false;
+};
+
+enum class MfgResolveOutcome : std::uint8_t
+{
+    Exact = 0,
+    ClampedToMax = 1,
+    FallbackDynamic = 2,
+    PendingProbe2x = 3,
+    FallbackLatched2x = 4,
+};
+
+struct EffectiveMfgOptions
+{
+    Mode mode = Mode::Off;
+    std::uint32_t num_frames_to_generate = 1;
+    std::uint32_t dynamic_target_fps = 0;
+    MfgResolveOutcome outcome = MfgResolveOutcome::Exact;
+};
+
+// 仅当请求动态 MFG 或固定倍率 >2x 时才需要一次 slDLSSGGetState 能力探测；
+// 默认 on/2x 不探测，保持零额外开销与现网行为完全等价。
+inline bool mfg_needs_capability_probe(const MfgConfig &cfg) noexcept
+{
+    return cfg.mode == Mode::Dynamic ||
+           (cfg.mode == Mode::On && cfg.num_frames_to_generate >= 2u &&
+            cfg.num_frames_to_generate <= 5u);
+}
+
+// 按官方规范（ProgrammingGuideDLSS_G §6.2/§6.3）依据 slDLSSGGetState 能力把配置解析为
+// 当前硬件实际可下发的有效选项：不支持时自动钳制到 max_gen 或回退 2x。
+inline EffectiveMfgOptions resolve_effective_mfg(const MfgConfig &cfg,
+                                                const MfgCapabilities &caps) noexcept
+{
+    EffectiveMfgOptions out {};
+    if (cfg.mode == Mode::Off)
+    {
+        out.mode = Mode::Off;
+        out.num_frames_to_generate = 1u;
+        out.dynamic_target_fps = 0u;
+        out.outcome = MfgResolveOutcome::Exact;
+        return out;
+    }
+    if (caps.fallback_2x_latched)
+    {
+        out.mode = Mode::On;
+        out.num_frames_to_generate = 1u;
+        out.dynamic_target_fps = 0u;
+        out.outcome = MfgResolveOutcome::FallbackLatched2x;
+        return out;
+    }
+    if (cfg.mode == Mode::On)
+    {
+        std::uint32_t req = cfg.num_frames_to_generate;
+        if (req < 1u || req > 5u)
+            req = 1u;
+        if (req == 1u)
+        {
+            out.mode = Mode::On;
+            out.num_frames_to_generate = 1u;
+            out.dynamic_target_fps = 0u;
+            out.outcome = MfgResolveOutcome::Exact;
+            return out;
+        }
+        if (!caps.probed)
+        {
+            out.mode = Mode::On;
+            out.num_frames_to_generate = 1u;
+            out.dynamic_target_fps = 0u;
+            out.outcome = MfgResolveOutcome::PendingProbe2x;
+            return out;
+        }
+        const std::uint32_t max_gen =
+            caps.max_frames_to_generate >= 1u ? caps.max_frames_to_generate : 1u;
+        out.mode = Mode::On;
+        out.dynamic_target_fps = 0u;
+        if (req <= max_gen)
+        {
+            out.num_frames_to_generate = req;
+            out.outcome = MfgResolveOutcome::Exact;
+        }
+        else
+        {
+            out.num_frames_to_generate = max_gen;
+            out.outcome = MfgResolveOutcome::ClampedToMax;
+        }
+        return out;
+    }
+    // 非法 Mode 枚举（强转/未初始化）保守归入 Off，避免把未知值下发给 Streamline。
+    if (cfg.mode != Mode::Dynamic)
+    {
+        out.mode = Mode::Off;
+        out.num_frames_to_generate = 1u;
+        out.dynamic_target_fps = 0u;
+        out.outcome = MfgResolveOutcome::Exact;
+        return out;
+    }
+    if (!caps.probed)
+    {
+        out.mode = Mode::On;
+        out.num_frames_to_generate = 1u;
+        out.dynamic_target_fps = 0u;
+        out.outcome = MfgResolveOutcome::PendingProbe2x;
+        return out;
+    }
+    if (caps.dynamic_mfg_supported)
+    {
+        std::uint32_t fps = cfg.dynamic_target_fps;
+        if (fps != 0u && (fps < 30u || fps > 1000u))
+            fps = 0u;
+        out.mode = Mode::Dynamic;
+        out.num_frames_to_generate = 1u;
+        out.dynamic_target_fps = fps;
+        out.outcome = MfgResolveOutcome::Exact;
+        return out;
+    }
+    out.mode = Mode::On;
+    out.num_frames_to_generate = 1u;
+    out.dynamic_target_fps = 0u;
+    out.outcome = MfgResolveOutcome::FallbackDynamic;
+    return out;
 }
 
 // 解析 OptiScaler.ini [FrameGen] FGInput：仅当显式设为 dlssg（trim + ASCII 大小写无关）时返回 true。
@@ -1021,6 +1231,8 @@ struct DlssgOptionsKey
     bool valid = false;
     std::uint32_t viewport_id = 0;
     std::uint32_t mode = 0;
+    std::uint32_t num_frames_to_generate = 1;
+    std::uint32_t dynamic_target_fps = 0;
     std::uint32_t num_back_buffers = 0;
     std::uint32_t render_w = 0;
     std::uint32_t render_h = 0;
@@ -1033,6 +1245,8 @@ struct DlssgOptionsKey
     bool operator==(const DlssgOptionsKey &o) const noexcept
     {
         return valid == o.valid && viewport_id == o.viewport_id && mode == o.mode &&
+               num_frames_to_generate == o.num_frames_to_generate &&
+               dynamic_target_fps == o.dynamic_target_fps &&
                num_back_buffers == o.num_back_buffers && render_w == o.render_w &&
                render_h == o.render_h && color_w == o.color_w && color_h == o.color_h &&
                color_format == o.color_format && hudless_fmt == o.hudless_fmt &&
@@ -1049,6 +1263,9 @@ struct DlssgOptionsKey
 struct UiAlphaFallbackLatch
 {
     bool active = false;
+    std::uint32_t mode = 0;
+    std::uint32_t num_frames_to_generate = 1;
+    std::uint32_t dynamic_target_fps = 0;
     std::uint32_t render_w = 0;
     std::uint32_t render_h = 0;
     std::uint32_t color_w = 0;
@@ -1061,7 +1278,10 @@ struct UiAlphaFallbackLatch
 inline bool uialpha_latch_matches(const UiAlphaFallbackLatch &latch,
                                   const DlssgOptionsKey &key) noexcept
 {
-    return latch.active && latch.render_w == key.render_w && latch.render_h == key.render_h &&
+    return latch.active && latch.mode == key.mode &&
+           latch.num_frames_to_generate == key.num_frames_to_generate &&
+           latch.dynamic_target_fps == key.dynamic_target_fps &&
+           latch.render_w == key.render_w && latch.render_h == key.render_h &&
            latch.color_w == key.color_w && latch.color_h == key.color_h &&
            latch.sc_format == key.color_format && latch.hudless_fmt == key.hudless_fmt &&
            latch.uialpha_fmt == key.uialpha_fmt;
@@ -1084,13 +1304,19 @@ struct StateSampleKey
     std::uint32_t display_h = 0;
     std::uint32_t hudless_fmt = 0;
     std::uint32_t effective_uialpha_fmt = 0;
+    std::uint32_t effective_mode = 0;
+    std::uint32_t num_frames_to_generate = 1;
+    std::uint32_t dynamic_target_fps = 0;
 
     bool operator==(const StateSampleKey &o) const noexcept
     {
         return was_3d == o.was_3d && render_w == o.render_w && render_h == o.render_h &&
                display_w == o.display_w && display_h == o.display_h &&
                hudless_fmt == o.hudless_fmt &&
-               effective_uialpha_fmt == o.effective_uialpha_fmt;
+               effective_uialpha_fmt == o.effective_uialpha_fmt &&
+               effective_mode == o.effective_mode &&
+               num_frames_to_generate == o.num_frames_to_generate &&
+               dynamic_target_fps == o.dynamic_target_fps;
     }
     bool operator!=(const StateSampleKey &o) const noexcept
     {
@@ -1537,6 +1763,7 @@ void set_completed_fence_getter(GetCompletedFenceFn fn, void *user) noexcept;
 void set_on_activated_callback(void (*fn)()) noexcept;
 void set_conflict_probe(PrecheckInput (*fn)()) noexcept;
 void set_log_callback(void (*fn)(int level, const char *msg)) noexcept;
+void set_mfg_config(const MfgConfig &cfg) noexcept;
 // 2026-12-20：追加 Streamline 插件搜索目录（由 load_config 注入 NgxFeatureDirs）。
 void add_extra_plugin_dir(const wchar_t *dir);
 

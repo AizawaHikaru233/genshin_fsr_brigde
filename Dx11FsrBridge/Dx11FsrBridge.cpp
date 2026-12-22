@@ -5209,6 +5209,8 @@ void load_config()
     ngx_reflex::set_conflict_probe(&optiscaler_reflex_conflict_probe);
 
     // ---- NgxDlssg（2026-12-20 增；默认 off）：NVIDIA DLSS-G 帧生成（仅 NGX 后端 + NVIDIA RTX）----
+    // 2026-12-23：按 Streamline v2.14.16 官方规范放开 MFG（on/1/2x、3x..6x、dynamic、dynamic:<FPS>），
+    // 真 MFG 能力与动态倍率统一由运行期 slDLSSGGetState() 探测钳制/回退 2x。
     // 缺键走默认 L"off"（不告警）；显式空值/非法值/超长截断回退 off 并写入 pending_warnings。
     // parse_mode 为纯内联函数（4 构型均可编译）；运行期回调仅在 NGX && DLSSG 双宏下注册。
     {
@@ -5220,7 +5222,7 @@ void load_config()
             static_cast<std::size_t>(dlssg_len) >= std::size(dlssg_buf) - 1;
         const ngx_dlssg::ModeParseResult dlssg_parsed = ngx_dlssg::parse_mode(
             dlssg_buf, static_cast<std::size_t>(dlssg_len), std::size(dlssg_buf));
-        const bool dlssg_requested = (dlssg_parsed.mode == ngx_dlssg::Mode::On);
+        const bool dlssg_requested = (dlssg_parsed.mode != ngx_dlssg::Mode::Off);
         if (dlssg_parsed.invalid || dlssg_truncated)
         {
             // load_config() 跑在 blog::init() 之前，直接写日志会被丢弃，故写入 pending_warnings 延迟回放。
@@ -5230,6 +5232,11 @@ void load_config()
 #if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
         g_config.ngx_dlssg_on = dlssg_requested;
         ngx::set_dlssg_shared_input(g_config.ngx_dlssg_on);
+        ngx_dlssg::MfgConfig mfg_cfg {};
+        mfg_cfg.mode = dlssg_parsed.mode;
+        mfg_cfg.num_frames_to_generate = dlssg_parsed.num_frames_to_generate;
+        mfg_cfg.dynamic_target_fps = dlssg_parsed.dynamic_target_fps;
+        ngx_dlssg::set_mfg_config(mfg_cfg);
         ngx_dlssg::set_pool_exporter(&dlssg_pool_export_adapter, nullptr);
         ngx_dlssg::set_completed_fence_getter(&dlssg_completed_fence_adapter, nullptr);
         ngx_dlssg::set_on_activated_callback(&dlssg_on_activated_adapter);
