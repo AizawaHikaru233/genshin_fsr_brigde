@@ -1210,6 +1210,222 @@ void test_sdr_uialpha_pure_logic()
     }
 }
 
+void test_temporal_reset_tracker()
+{
+    using ngx_dlssg::TemporalResetDecision;
+    using ngx_dlssg::TemporalResetKey;
+    using ngx_dlssg::TemporalResetReason;
+    using ngx_dlssg::TemporalResetTracker;
+    using ngx_dlssg::temporal_reset_reason_name;
+
+    // 枚举名全覆盖。
+    CHECK(std::strcmp(temporal_reset_reason_name(TemporalResetReason::None), "none") == 0);
+    CHECK(std::strcmp(temporal_reset_reason_name(TemporalResetReason::Game), "game") == 0);
+    CHECK(std::strcmp(temporal_reset_reason_name(TemporalResetReason::FirstFrame), "first") == 0);
+    CHECK(std::strcmp(temporal_reset_reason_name(TemporalResetReason::Discontinuity),
+                      "discontinuity") == 0);
+    CHECK(std::strcmp(temporal_reset_reason_name(TemporalResetReason::DimsOrFmt),
+                      "dims_or_fmt") == 0);
+    CHECK(std::strcmp(temporal_reset_reason_name(TemporalResetReason::UirSwitch),
+                      "uir_switch") == 0);
+
+    const TemporalResetKey base {1280u, 720u, 1920u, 1080u, 1920u, 1080u, 28u};
+    const TemporalResetKey alt {1600u, 900u, 1920u, 1080u, 1920u, 1080u, 28u};
+
+    // FirstFrame → commit → 稳态 None。
+    {
+        TemporalResetTracker tr {};
+        const TemporalResetDecision d0 = tr.evaluate(base, false);
+        CHECK(d0.reset);
+        CHECK(d0.reason == TemporalResetReason::FirstFrame);
+        CHECK(d0.epoch == tr.current_epoch());
+        CHECK(tr.commit_submitted_if_epoch(base, d0.epoch));
+
+        const TemporalResetDecision d1 = tr.evaluate(base, false);
+        CHECK(!d1.reset);
+        CHECK(d1.reason == TemporalResetReason::None);
+    }
+
+    // Game 优先于 FirstFrame / Discontinuity / DimsOrFmt / UirSwitch，且 commit 仍清 pending。
+    {
+        TemporalResetTracker tr {};
+        const TemporalResetDecision g0 = tr.evaluate(base, true);
+        CHECK(g0.reset);
+        CHECK(g0.reason == TemporalResetReason::Game);
+        CHECK(tr.commit_submitted_if_epoch(base, g0.epoch));
+        CHECK(!tr.evaluate(base, false).reset);
+
+        tr.mark_discontinuity();
+        const TemporalResetDecision g1 = tr.evaluate(alt, true);
+        CHECK(g1.reset);
+        CHECK(g1.reason == TemporalResetReason::Game);
+        CHECK(tr.commit_submitted_if_epoch(alt, g1.epoch));
+        CHECK(!tr.pending_discontinuity);
+        CHECK(!tr.pending_uir_switch);
+        CHECK(!tr.evaluate(alt, false).reset);
+
+        CHECK(tr.note_3d_uir_if_epoch(false, tr.current_epoch()));
+        CHECK(tr.note_3d_uir_if_epoch(true, tr.current_epoch()));
+        CHECK(tr.pending_uir_switch);
+        const TemporalResetDecision g2 = tr.evaluate(alt, true);
+        CHECK(g2.reset);
+        CHECK(g2.reason == TemporalResetReason::Game);
+        CHECK(tr.commit_submitted_if_epoch(alt, g2.epoch));
+        CHECK(!tr.pending_uir_switch);
+        CHECK(!tr.evaluate(alt, false).reset);
+    }
+
+    // mark_discontinuity 触发单次 Discontinuity，并清空 UIR 历史。
+    {
+        TemporalResetTracker tr {};
+        const TemporalResetDecision d0 = tr.evaluate(base, false);
+        CHECK(tr.commit_submitted_if_epoch(base, d0.epoch));
+        CHECK(tr.note_3d_uir_if_epoch(true, tr.current_epoch()));
+        const std::uint64_t before_ep = tr.current_epoch();
+
+        tr.mark_discontinuity();
+        CHECK(tr.current_epoch() > before_ep);
+        CHECK(!tr.has_prev_uir);
+        CHECK(!tr.pending_uir_switch);
+        CHECK(!tr.prev_uir);
+
+        const TemporalResetDecision d1 = tr.evaluate(base, false);
+        CHECK(d1.reset);
+        CHECK(d1.reason == TemporalResetReason::Discontinuity);
+        CHECK(tr.commit_submitted_if_epoch(base, d1.epoch));
+        // 中断后的首个 3D 帧只建 UIR 基线（即使与中断前相反），不误触 uir_switch。
+        CHECK(tr.note_3d_uir_if_epoch(false, tr.current_epoch()));
+        CHECK(!tr.pending_uir_switch);
+        CHECK(!tr.evaluate(base, false).reset);
+    }
+
+    // DimsOrFmt 覆盖全部 7 个字段各自变化。
+    {
+        const TemporalResetKey variants[7] = {
+            {1281u, 720u, 1920u, 1080u, 1920u, 1080u, 28u},
+            {1280u, 721u, 1920u, 1080u, 1920u, 1080u, 28u},
+            {1280u, 720u, 1921u, 1080u, 1920u, 1080u, 28u},
+            {1280u, 720u, 1920u, 1081u, 1920u, 1080u, 28u},
+            {1280u, 720u, 1920u, 1080u, 1921u, 1080u, 28u},
+            {1280u, 720u, 1920u, 1080u, 1920u, 1081u, 28u},
+            {1280u, 720u, 1920u, 1080u, 1920u, 1080u, 24u},
+        };
+        TemporalResetTracker tr {};
+        TemporalResetKey cur = base;
+        CHECK(tr.commit_submitted_if_epoch(cur, tr.evaluate(cur, false).epoch));
+        for (const TemporalResetKey &next : variants)
+        {
+            CHECK(cur != next);
+            const TemporalResetDecision d = tr.evaluate(next, false);
+            CHECK(d.reset);
+            CHECK(d.reason == TemporalResetReason::DimsOrFmt);
+            CHECK(tr.commit_submitted_if_epoch(next, d.epoch));
+            cur = next;
+            CHECK(!tr.evaluate(cur, false).reset);
+        }
+    }
+
+    // commit_submitted_if_epoch：并发 mark_discontinuity 后旧 epoch 不吞中断。
+    {
+        TemporalResetTracker tr {};
+        CHECK(tr.commit_submitted_if_epoch(base, tr.evaluate(base, false).epoch));
+        const TemporalResetDecision stale = tr.evaluate(base, false);
+        CHECK(!stale.reset);
+        tr.mark_discontinuity();
+        CHECK(!tr.commit_submitted_if_epoch(base, stale.epoch));
+        const TemporalResetDecision after = tr.evaluate(base, false);
+        CHECK(after.reset);
+        CHECK(after.reason == TemporalResetReason::Discontinuity);
+    }
+
+    // commit_submitted_if_epoch：并发 reset_all 后旧 epoch 不吞 FirstFrame。
+    {
+        TemporalResetTracker tr {};
+        const TemporalResetDecision stale = tr.evaluate(base, false);
+        CHECK(stale.reason == TemporalResetReason::FirstFrame);
+        tr.reset_all();
+        CHECK(!tr.commit_submitted_if_epoch(base, stale.epoch));
+        const TemporalResetDecision after = tr.evaluate(base, false);
+        CHECK(after.reset);
+        CHECK(after.reason == TemporalResetReason::FirstFrame);
+    }
+
+    // UIR A<->B 单帧触发；首帧建基线不触发；Preset A 回退传 false 触发一次。
+    {
+        TemporalResetTracker tr {};
+        CHECK(tr.commit_submitted_if_epoch(base, tr.evaluate(base, false).epoch));
+        CHECK(tr.note_3d_uir_if_epoch(false, tr.current_epoch()));
+        CHECK(!tr.evaluate(base, false).reset);
+
+        // 稳态不变。
+        CHECK(tr.note_3d_uir_if_epoch(false, tr.current_epoch()));
+        CHECK(!tr.evaluate(base, false).reset);
+
+        // A -> B。
+        CHECK(tr.note_3d_uir_if_epoch(true, tr.current_epoch()));
+        const TemporalResetDecision to_b = tr.evaluate(base, false);
+        CHECK(to_b.reset);
+        CHECK(to_b.reason == TemporalResetReason::UirSwitch);
+        CHECK(tr.commit_submitted_if_epoch(base, to_b.epoch));
+        CHECK(!tr.evaluate(base, false).reset);
+
+        // B 稳态。
+        CHECK(tr.note_3d_uir_if_epoch(true, tr.current_epoch()));
+        CHECK(!tr.evaluate(base, false).reset);
+
+        // B -> Preset A 回退（uir_on = false）。
+        CHECK(tr.note_3d_uir_if_epoch(false, tr.current_epoch()));
+        const TemporalResetDecision to_a = tr.evaluate(base, false);
+        CHECK(to_a.reset);
+        CHECK(to_a.reason == TemporalResetReason::UirSwitch);
+        CHECK(tr.commit_submitted_if_epoch(base, to_a.epoch));
+        CHECK(!tr.evaluate(base, false).reset);
+    }
+
+    // note_3d_uir_if_epoch：epoch 失配不回写状态。
+    {
+        TemporalResetTracker tr {};
+        CHECK(tr.commit_submitted_if_epoch(base, tr.evaluate(base, false).epoch));
+        CHECK(tr.note_3d_uir_if_epoch(true, tr.current_epoch()));
+        const std::uint64_t stale_ep = tr.current_epoch();
+
+        tr.mark_discontinuity();
+        CHECK(!tr.note_3d_uir_if_epoch(false, stale_ep));
+        CHECK(!tr.has_prev_uir);
+        CHECK(!tr.prev_uir);
+        CHECK(!tr.pending_uir_switch);
+
+        const std::uint64_t ep2 = tr.current_epoch();
+        tr.reset_all();
+        CHECK(!tr.note_3d_uir_if_epoch(true, ep2));
+        CHECK(!tr.has_prev_uir);
+        CHECK(!tr.prev_uir);
+        CHECK(!tr.pending_uir_switch);
+    }
+
+    // reset_all 完整复位。
+    {
+        TemporalResetTracker tr {};
+        CHECK(tr.commit_submitted_if_epoch(base, tr.evaluate(base, false).epoch));
+        tr.mark_discontinuity();
+        CHECK(tr.note_3d_uir_if_epoch(false, tr.current_epoch()));
+        CHECK(tr.note_3d_uir_if_epoch(true, tr.current_epoch()));
+        const std::uint64_t before_ep = tr.current_epoch();
+
+        tr.reset_all();
+        CHECK(tr.current_epoch() > before_ep);
+        CHECK(!tr.has_prev);
+        CHECK(!tr.pending_discontinuity);
+        CHECK(!tr.pending_uir_switch);
+        CHECK(!tr.has_prev_uir);
+        CHECK(!tr.prev_uir);
+        CHECK(tr.prev_key == TemporalResetKey {});
+        const TemporalResetDecision d = tr.evaluate(base, false);
+        CHECK(d.reset);
+        CHECK(d.reason == TemporalResetReason::FirstFrame);
+    }
+}
+
 } // namespace
 
 int main()
@@ -1227,6 +1443,7 @@ int main()
     test_state_sample_gate();
     test_ui_alpha_fallback_latch();
     test_sdr_uialpha_pure_logic();
+    test_temporal_reset_tracker();
 
     std::printf("NgxDlssGTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

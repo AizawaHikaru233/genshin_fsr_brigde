@@ -963,6 +963,12 @@ std::uint64_t g_opts_epoch = 0;
 UiAlphaFallbackLatch g_uialpha_preset_a_latch {};
 // 2026-12-21（P4）：slDLSSGGetState 采样门控（仅 g_control_mutex 保护）。
 StateSampleGate g_state_sample_gate;
+// 2026-12-22（官方状态跃迁单帧 reset 与能力日志）：仅受 g_control_mutex 保护，
+// 与 invalidate_dlssg_opts_locked 解耦，保证选项失效/UIAlpha 回退不误触发 reset。
+TemporalResetTracker g_temporal_reset;
+bool g_caps_logged_this_swapchain = false;
+// 无锁日志限频计数器；on_swapchain_created 复位以便每次交换链重建都能记录 reason=first。
+std::atomic<std::uint32_t> g_temporal_reset_log_count { 0 };
 // 2026-12-21（P2/P3）：本帧 ngx12 融合结果（由 Ffx12Backend 在 dispatch 后 note_dispatch_fusion 写入）。
 std::atomic<bool> g_did_flip_this_frame { false };
 std::atomic<bool> g_hudless_written_this_frame { false };
@@ -3859,6 +3865,9 @@ void on_swapchain_created(void *d3d11_device, void *d3d12_native_dev,
             g_last_dims = FrameDimsCache {};
             // 2026-12-21（P5）：交换链重建 → 选项缓存与采样门控全量失效。
             invalidate_dlssg_opts_locked();
+            g_temporal_reset.reset_all();
+            g_caps_logged_this_swapchain = false;
+            g_temporal_reset_log_count.store(0, std::memory_order_relaxed);
             log_w = g_swapchain_desc.width;
             log_h = g_swapchain_desc.height;
             log_fmt = g_swapchain_desc.format;
@@ -4070,6 +4079,8 @@ void on_upscale_submit(const void *input, void *context) noexcept
     std::uint32_t snap_dw = 0;
     std::uint32_t snap_dh = 0;
     std::uint32_t sc_fmt = 0;
+    TemporalResetKey reset_key {};
+    TemporalResetDecision reset_dec {};
     {
         std::lock_guard<std::mutex> lock(g_control_mutex);
         if (g_disabled.load(std::memory_order_relaxed) ||
@@ -4144,6 +4155,12 @@ void on_upscale_submit(const void *input, void *context) noexcept
                     (hudless_valid && local_hudless && snap_typed_fmt != 0u) ? snap_typed_fmt : 0u;
                 g_last_dims.pool_epoch = snap.pool_epoch;
                 g_last_dims.uialpha_fmt = 0u;
+                // 在既有 control 锁内读取真实交换链尺寸/格式与最终 snap 尺寸并评估单帧 reset。
+                const std::uint32_t sc_w = g_swapchain_desc.width;
+                const std::uint32_t sc_h = g_swapchain_desc.height;
+                reset_key = TemporalResetKey { snap_rw, snap_rh, snap_dw, snap_dh,
+                                               sc_w, sc_h, sc_fmt };
+                reset_dec = g_temporal_reset.evaluate(reset_key, fi != nullptr ? fi->reset : false);
             }
         }
     }
@@ -4191,11 +4208,38 @@ void on_upscale_submit(const void *input, void *context) noexcept
     const sl::ViewportHandle vp(0);
 
     // slSetConstants（ViewportHandle(0)）。
+    // 按官方状态跃迁决策覆写单帧 reset；仅在返回 eOk 后提交状态机。
+    sc.reset = reset_dec.reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     r = se_sl_set_constants(g_core.set_constants, &sc, ft, &vp);
     if (r != sl::Result::eOk)
     {
         latch_disabled("set_constants_failed", static_cast<int>(r));
         return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        if (!g_disabled.load(std::memory_order_relaxed) &&
+            !g_exiting.load(std::memory_order_relaxed) && g_cur_token == ft)
+        {
+            (void)g_temporal_reset.commit_submitted_if_epoch(reset_key, reset_dec.epoch);
+        }
+    }
+    if (reset_dec.reset && reset_dec.reason != TemporalResetReason::Game)
+    {
+        const std::uint32_t n =
+            g_temporal_reset_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8u || (n % 64u) == 0u)
+        {
+            log_msg(3, std::string("ngx_dlssg temporal_reset reason=") +
+                           temporal_reset_reason_name(reset_dec.reason) +
+                           " render=" + std::to_string(reset_key.render_w) + "x" +
+                           std::to_string(reset_key.render_h) +
+                           " display=" + std::to_string(reset_key.display_w) + "x" +
+                           std::to_string(reset_key.display_h) +
+                           " sc=" + std::to_string(reset_key.sc_w) + "x" +
+                           std::to_string(reset_key.sc_h) +
+                           " fmt=" + std::to_string(reset_key.sc_fmt));
+        }
     }
 
     // slSetTagForFrame（depth/motion/hudless，仅当 HUDLess 有效；ResourceTag 数组）。
@@ -5608,6 +5652,9 @@ void on_present_pre(void *proxy_swapchain) noexcept
             g_exiting.load(std::memory_order_relaxed))
             return;
         act = g_frame_sm.on_present_pre();
+        // 非 3D 帧在此处立即标记中断，确保即使后续获取 token 失败也不漏标。
+        if (act.acquire_token)
+            g_temporal_reset.mark_discontinuity();
         ft = g_cur_token;
     }
     if (!act.acquire_token && act.pcl_count == 0u)
@@ -5758,6 +5805,7 @@ void on_present_pre(void *proxy_swapchain) noexcept
         bool need_clear_uialpha = false;
         bool uialpha_open_failed = false;
         bool preset_a_latch_hit = false;
+        std::uint64_t reset_epoch = 0;
         {
             std::lock_guard<std::mutex> lock(g_control_mutex);
             if (g_disabled.load(std::memory_order_relaxed) ||
@@ -5765,6 +5813,7 @@ void on_present_pre(void *proxy_swapchain) noexcept
                 return;
             sc_desc = g_swapchain_desc;
             dims = g_last_dims;
+            reset_epoch = g_temporal_reset.current_epoch();
             // 2026-12-21（P5 复审）：Preset A 锁存指纹判定必须前移到打开共享纹理与打 UIAlpha tag
             // 之前 —— 锁存命中时不再打开/打 tag（若上帧曾 tag 则清 tag），并令 uialpha_ok=false。
             if (g_uialpha_preset_a_latch.active)
@@ -5851,6 +5900,15 @@ void on_present_pre(void *proxy_swapchain) noexcept
             {
                 if (uialpha_ok && effective_ua_fmt != 0u)
                     g_uialpha_opt_fail_streak.store(0, std::memory_order_relaxed);
+                // 因 slDLSSGSetOptions 延后到 on_present_pre，UIR A<->B 切换在帧 N 发生时，
+                // 帧 N 的 slSetConstants 已发完；此处记账会在帧 N+1 首帧触发 1 次 uir_switch（固有 1 帧滞后）。
+                std::lock_guard<std::mutex> lock(g_control_mutex);
+                if (!g_disabled.load(std::memory_order_relaxed) &&
+                    !g_exiting.load(std::memory_order_relaxed))
+                {
+                    (void)g_temporal_reset.note_3d_uir_if_epoch(
+                        dims.hudless_fmt != 0u && effective_ua_fmt != 0u, reset_epoch);
+                }
             }
             else if (uialpha_ok && effective_ua_fmt != 0u)
             {
@@ -5911,6 +5969,12 @@ void on_present_pre(void *proxy_swapchain) noexcept
                         g_uialpha_preset_a_latch.sc_format = fallback_key.color_format;
                         g_uialpha_preset_a_latch.hudless_fmt = fallback_key.hudless_fmt;
                         g_uialpha_preset_a_latch.uialpha_fmt = ua_fmt_opt;
+                    }
+                    // Preset A 回退成功时实际生效态无 UIAlpha/UIR。
+                    if (!g_disabled.load(std::memory_order_relaxed) &&
+                        !g_exiting.load(std::memory_order_relaxed))
+                    {
+                        (void)g_temporal_reset.note_3d_uir_if_epoch(false, reset_epoch);
                     }
                 }
             }
@@ -6081,6 +6145,7 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
             bool recovered = false;
             bool periodic = false;
             bool log_err = false;
+            bool log_caps = false;
             {
                 std::lock_guard<std::mutex> lock(g_control_mutex);
                 periodic = g_state_sample_gate.is_periodic();
@@ -6092,6 +6157,11 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
                     if (log_err)
                         g_state_sample_gate.err_logged = true;
                 }
+                else if (!g_caps_logged_this_swapchain)
+                {
+                    g_caps_logged_this_swapchain = true;
+                    log_caps = true;
+                }
             }
             if (st_res != sl::Result::eOk)
             {
@@ -6102,14 +6172,32 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
                                    " mode=" + (was_3d ? "eOn" : "eOff"));
                 }
             }
-            else if (periodic || recovered)
+            else
             {
-                const std::string msg =
-                    std::string("ngx_dlssg state status=") +
-                    std::to_string(static_cast<std::uint32_t>(st.status)) +
-                    " presented=" + std::to_string(st.numFramesActuallyPresented) +
-                    " mode=" + (was_3d ? "eOn" : "eOff");
-                log_msg(static_cast<std::uint32_t>(st.status) == 0u ? 3 : 2, msg);
+                if (log_caps)
+                {
+                    // build_dlssg_options 未置 eRequestVRAMEstimate，故运行期 vram_mb=0 属预期；
+                    // sl::Boolean 必须显式与 eTrue 比较，避免 eInvalid(2) 被误判为 1。
+                    const std::uint64_t vram_mb =
+                        st.estimatedVRAMUsageInBytes / (1024ull * 1024ull);
+                    log_msg(3, std::string("ngx_dlssg caps mode=") + (was_3d ? "eOn" : "eOff") +
+                                   " max_gen=" + std::to_string(st.numFramesToGenerateMax) +
+                                   " dyn_mfg=" +
+                                   (st.bIsDynamicMFGSupported == sl::Boolean::eTrue ? "1" : "0") +
+                                   " vsync_sup=" +
+                                   (st.bIsVsyncSupportAvailable == sl::Boolean::eTrue ? "1" : "0") +
+                                   " min_dim=" + std::to_string(st.minWidthOrHeight) +
+                                   " vram_mb=" + std::to_string(vram_mb));
+                }
+                if (periodic || recovered)
+                {
+                    const std::string msg =
+                        std::string("ngx_dlssg state status=") +
+                        std::to_string(static_cast<std::uint32_t>(st.status)) +
+                        " presented=" + std::to_string(st.numFramesActuallyPresented) +
+                        " mode=" + (was_3d ? "eOn" : "eOff");
+                    log_msg(static_cast<std::uint32_t>(st.status) == 0u ? 3 : 2, msg);
+                }
             }
         }
     }
@@ -6155,6 +6243,7 @@ void on_suspend_pre(const char *reason) noexcept
         g_uialpha_tagged_prev = false;
         g_last_dims.uialpha_fmt = 0u;
         invalidate_dlssg_opts_locked();
+        g_temporal_reset.mark_discontinuity();
     }
 
     // 使本帧 HUDLess / UIAlpha 缓存失效（叶子锁，不持 control 锁）。
@@ -6333,6 +6422,8 @@ void on_destroy() noexcept
         g_last_dims = FrameDimsCache {};
         g_last_v_post = 0;
         invalidate_dlssg_opts_locked();
+        g_temporal_reset.reset_all();
+        g_caps_logged_this_swapchain = false;
         old_d11.Attach(g_d3d11_device.Detach());
         old_d12.Attach(g_native_d12.Detach());
     }
@@ -6366,6 +6457,8 @@ void detach_on_process_exit() noexcept
             for (auto &rr : g_retired)
                 (void)rr.resource.Detach();
             g_retired.clear();
+            g_temporal_reset.reset_all();
+            g_caps_logged_this_swapchain = false;
         }
     }
     {

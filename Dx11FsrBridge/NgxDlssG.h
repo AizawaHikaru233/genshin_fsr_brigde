@@ -811,6 +811,150 @@ inline bool decide_sdr_ui_shadow_blend(const SdrBlendDesc &in, SdrBlendDesc &out
     return true;
 }
 
+// 2026-12-22（官方状态跃迁单帧 reset）：触发 sl::Constants::reset 的纯逻辑键。
+// 覆盖超分渲染/显示分辨率及交换链尺寸/格式，全字段均为 uint32 POD，零 D3D/Win32 依赖。
+struct TemporalResetKey
+{
+    std::uint32_t render_w = 0;
+    std::uint32_t render_h = 0;
+    std::uint32_t display_w = 0;
+    std::uint32_t display_h = 0;
+    std::uint32_t sc_w = 0;
+    std::uint32_t sc_h = 0;
+    std::uint32_t sc_fmt = 0;
+
+    bool operator==(const TemporalResetKey &o) const noexcept
+    {
+        return render_w == o.render_w && render_h == o.render_h &&
+               display_w == o.display_w && display_h == o.display_h &&
+               sc_w == o.sc_w && sc_h == o.sc_h && sc_fmt == o.sc_fmt;
+    }
+
+    bool operator!=(const TemporalResetKey &o) const noexcept
+    {
+        return !(*this == o);
+    }
+};
+
+enum class TemporalResetReason : std::uint8_t
+{
+    None = 0,
+    Game,
+    FirstFrame,
+    Discontinuity,
+    DimsOrFmt,
+    UirSwitch,
+};
+
+struct TemporalResetDecision
+{
+    bool reset = false;
+    TemporalResetReason reason = TemporalResetReason::None;
+    std::uint64_t epoch = 0;
+};
+
+inline const char *temporal_reset_reason_name(TemporalResetReason r) noexcept
+{
+    switch (r)
+    {
+        case TemporalResetReason::None:
+            return "none";
+        case TemporalResetReason::Game:
+            return "game";
+        case TemporalResetReason::FirstFrame:
+            return "first";
+        case TemporalResetReason::Discontinuity:
+            return "discontinuity";
+        case TemporalResetReason::DimsOrFmt:
+            return "dims_or_fmt";
+        case TemporalResetReason::UirSwitch:
+            return "uir_switch";
+        default:
+            return "none";
+    }
+}
+
+// 2026-12-22（官方状态跃迁单帧 reset）：单调 epoch 保护的状态机。
+// epoch 仅在 reset_all() 与 mark_discontinuity() 递增，不受选项缓存失效或 UIAlpha 回退影响，
+// 防止并发 submit/present_pre 在中断后提交旧状态而吞掉中断或回写过期 UIR 状态。
+struct TemporalResetTracker
+{
+    std::uint64_t epoch = 0;
+    bool has_prev = false;
+    bool pending_discontinuity = false;
+    bool pending_uir_switch = false;
+    bool has_prev_uir = false;
+    bool prev_uir = false;
+    TemporalResetKey prev_key {};
+
+    void reset_all() noexcept
+    {
+        ++epoch;
+        has_prev = false;
+        pending_discontinuity = false;
+        pending_uir_switch = false;
+        has_prev_uir = false;
+        prev_uir = false;
+        prev_key = TemporalResetKey {};
+    }
+
+    void mark_discontinuity() noexcept
+    {
+        ++epoch;
+        pending_discontinuity = true;
+        // 清空 UIR 历史，避免中断恢复首帧同时叠加语义重复的 uir_switch。
+        pending_uir_switch = false;
+        has_prev_uir = false;
+        prev_uir = false;
+    }
+
+    std::uint64_t current_epoch() const noexcept
+    {
+        return epoch;
+    }
+
+    TemporalResetDecision evaluate(const TemporalResetKey &cur, bool game_reset) const noexcept
+    {
+        if (game_reset)
+            return {true, TemporalResetReason::Game, epoch};
+        if (!has_prev)
+            return {true, TemporalResetReason::FirstFrame, epoch};
+        if (pending_discontinuity)
+            return {true, TemporalResetReason::Discontinuity, epoch};
+        if (cur != prev_key)
+            return {true, TemporalResetReason::DimsOrFmt, epoch};
+        if (pending_uir_switch)
+            return {true, TemporalResetReason::UirSwitch, epoch};
+        return {false, TemporalResetReason::None, epoch};
+    }
+
+    // 仅在 slSetConstants 返回 eOk 后调用；epoch 失配时不提交，避免吞掉并发中断/重置。
+    bool commit_submitted_if_epoch(const TemporalResetKey &cur,
+                                   std::uint64_t captured_epoch) noexcept
+    {
+        if (captured_epoch != epoch)
+            return false;
+        has_prev = true;
+        prev_key = cur;
+        pending_discontinuity = false;
+        pending_uir_switch = false;
+        return true;
+    }
+
+    // 仅在 on_present_pre 3D 分支 slDLSSGSetOptions（或 Preset A 回退）返回 eOk 后调用；
+    // 初始化/中断后的首个 3D 帧只建基线，不误触 uir_switch。
+    bool note_3d_uir_if_epoch(bool uir_on, std::uint64_t captured_epoch) noexcept
+    {
+        if (captured_epoch != epoch)
+            return false;
+        if (has_prev_uir && prev_uir != uir_on)
+            pending_uir_switch = true;
+        has_prev_uir = true;
+        prev_uir = uir_on;
+        return true;
+    }
+};
+
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
 
 using Microsoft::WRL::ComPtr;
