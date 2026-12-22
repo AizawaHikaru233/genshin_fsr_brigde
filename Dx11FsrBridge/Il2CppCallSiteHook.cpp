@@ -17,7 +17,7 @@ namespace
 
 constexpr std::size_t k_max_patch_len = 24;
 constexpr std::size_t k_stub_len = 96;
-constexpr std::size_t k_camera_stub_len = 96;
+constexpr std::size_t k_camera_stub_len = 192;
 constexpr std::size_t k_projection_patch_len = 16;
 constexpr std::size_t k_projection_stub_len = 96;
 constexpr std::uint8_t k_projection_head[k_projection_patch_len] = {
@@ -39,6 +39,11 @@ float g_camera_buf[64] {};
 std::size_t g_camera_count = 0;
 std::atomic_uint64_t g_camera_generation { 0 };
 std::mutex g_camera_mutex;
+// 2026-12-23（DLSS-G 相机钩子去锁与易失寄存器保存）：仅 ffx12_camera_hook 需要 256B 浮点拷贝；
+// 仅 DLSS-G 相机矩阵模式跳过 try_copy_camera 与 g_camera_mutex，并记录调用/异常计数。
+std::atomic_bool g_camera_copy_enabled { false };
+std::atomic_uint64_t g_camera_calls { 0 };
+std::atomic_uint64_t g_native_camera_faults { 0 };
 
 std::uint8_t *g_projection_setter = nullptr;
 std::uint8_t g_projection_saved[k_projection_patch_len] {};
@@ -66,9 +71,6 @@ struct PerInstanceParams
     CapturedParams params {};
     RenderToken pending[4] {};
     std::size_t next_pending = 0;
-    // 2026-12-22（DLSS-G 真实相机矩阵）：on_camera_enter 按实例记录托管 Camera*，
-    // 供同在主线程的 on_render_enter 读取当帧已刷新的原生 w2c 与投影参数。
-    std::uint64_t managed_cam = 0;
 };
 PerInstanceParams g_inst_params[8] {};
 std::size_t g_inst_count = 0;
@@ -77,6 +79,82 @@ std::mutex g_inst_mutex;
 // shutdown() 仅置 valid=false，不非原子抹除结构字段，防在途 stub 数据竞争。
 NativeCameraOffsets g_native_camera_offsets {};
 std::atomic_bool g_native_camera_valid { false };
+// 2026-12-23（DLSS-G 相机钩子去锁与易失寄存器保存）：托管 Camera* 经无锁 8 槽 seqlock 原子表按实例传递，
+// 避免 on_camera_enter 抢 g_inst_mutex、on_render_enter 二次加锁与渲染热路径争用。
+struct AtomicCameraSlot
+{
+    std::atomic_uint32_t seq { 0 }; // 偶数=稳定，奇数=写入中
+    std::uint64_t inst = 0;
+    std::uint64_t cam = 0;
+};
+AtomicCameraSlot g_cam_slots[8] {};
+std::atomic_uint32_t g_cam_slot_rr { 0 };
+
+void record_managed_cam_lockfree(std::uint64_t inst, std::uint64_t cam) noexcept
+{
+    if (inst == 0)
+        return;
+    for (int attempt = 0; attempt < 2; ++attempt)
+    {
+        // 1) 命中已有实例：用 seq CAS 独占写入，避免并发淘汰覆盖他实例。
+        for (std::size_t i = 0; i < 8; ++i)
+        {
+            std::uint32_t s = g_cam_slots[i].seq.load(std::memory_order_acquire);
+            if ((s & 1u) != 0u || g_cam_slots[i].inst != inst)
+                continue;
+            if (!g_cam_slots[i].seq.compare_exchange_strong(
+                    s, s + 1u, std::memory_order_acq_rel, std::memory_order_acquire))
+                continue;
+            g_cam_slots[i].cam = cam;
+            g_cam_slots[i].seq.store(s + 2u, std::memory_order_release);
+            return;
+        }
+        // 2) 空槽写入（inst == 0），seq 发布前读者不会命中。
+        for (std::size_t i = 0; i < 8; ++i)
+        {
+            std::uint32_t s = g_cam_slots[i].seq.load(std::memory_order_acquire);
+            if ((s & 1u) != 0u || g_cam_slots[i].inst != 0)
+                continue;
+            if (!g_cam_slots[i].seq.compare_exchange_strong(
+                    s, s + 1u, std::memory_order_acq_rel, std::memory_order_acquire))
+                continue;
+            g_cam_slots[i].inst = inst;
+            g_cam_slots[i].cam = cam;
+            g_cam_slots[i].seq.store(s + 2u, std::memory_order_release);
+            return;
+        }
+        // 3) 表满：轮转覆盖一个槽位。
+        const std::uint32_t idx = g_cam_slot_rr.fetch_add(1u, std::memory_order_relaxed) & 7u;
+        std::uint32_t s = g_cam_slots[idx].seq.load(std::memory_order_acquire);
+        if ((s & 1u) == 0u &&
+            g_cam_slots[idx].seq.compare_exchange_strong(
+                s, s + 1u, std::memory_order_acq_rel, std::memory_order_acquire))
+        {
+            g_cam_slots[idx].inst = inst;
+            g_cam_slots[idx].cam = cam;
+            g_cam_slots[idx].seq.store(s + 2u, std::memory_order_release);
+            return;
+        }
+    }
+}
+
+std::uint64_t lookup_managed_cam_lockfree(std::uint64_t inst) noexcept
+{
+    if (inst == 0)
+        return 0;
+    for (std::size_t i = 0; i < 8; ++i)
+    {
+        const std::uint32_t s1 = g_cam_slots[i].seq.load(std::memory_order_acquire);
+        if ((s1 & 1u) != 0u || g_cam_slots[i].inst != inst)
+            continue;
+        const std::uint64_t cam = g_cam_slots[i].cam;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const std::uint32_t s2 = g_cam_slots[i].seq.load(std::memory_order_acquire);
+        if (s1 == s2)
+            return cam;
+    }
+    return 0;
+}
 // pending 环形槽溢出计数（4 槽满时覆盖最旧 token 是静默的）。
 // 每次"该槽位已有未消费 token 却被覆盖"时 +1；桥侧可据此判断环形是否不足。
 std::atomic_uint64_t g_pending_overflow { 0 };
@@ -118,6 +196,7 @@ static bool try_read_native_camera_snapshot(std::uint64_t managed_cam,
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
+        g_native_camera_faults.fetch_add(1u, std::memory_order_relaxed);
         out = NativeCameraSnapshot {};
         return false;
     }
@@ -148,22 +227,12 @@ __declspec(noinline) void on_render_enter(void *this_ptr, void *context_ptr)
         std::memcpy(&cp.jitter_x, p + g_offsets.jitter, 4);
         std::memcpy(&cp.jitter_y, p + g_offsets.jitter + 4, 4);
         // 2026-12-22（DLSS-G 真实相机矩阵）：实测 OnPreCull 时 m_WorldToCameraMatrix 仍是上一帧，
-        // 到 FFX_FSR2::Render 才刷新为当帧最新值。锁内仅取出 managed_cam，锁外经纯 SEH 读取原生相机。
+        // 到 FFX_FSR2::Render 才刷新为当帧最新值。managed_cam 经无锁 8 槽原子表读取（不抢 g_inst_mutex），
+        // 原生快照在锁外经纯 SEH 读取。
         if (g_native_camera_valid.load(std::memory_order_acquire))
         {
             const NativeCameraOffsets cam_off = g_native_camera_offsets;
-            std::uint64_t managed_cam = 0;
-            {
-                std::lock_guard lock(g_inst_mutex);
-                for (std::size_t i = 0; i < g_inst_count; ++i)
-                {
-                    if (g_inst_params[i].instance == cp.instance)
-                    {
-                        managed_cam = g_inst_params[i].managed_cam;
-                        break;
-                    }
-                }
-            }
+            const std::uint64_t managed_cam = lookup_managed_cam_lockfree(cp.instance);
             if (managed_cam != 0u)
                 (void)try_read_native_camera_snapshot(managed_cam, cam_off, cp.camera);
         }
@@ -1022,9 +1091,24 @@ static bool safe_memcmp_equal(const void *a, const void *b, std::size_t len) noe
 void shutdown()
 {
     g_size_change_cb.store(nullptr, std::memory_order_release);
+    g_camera_copy_enabled.store(false, std::memory_order_release);
+    for (std::size_t i = 0; i < 8; ++i)
+    {
+        g_cam_slots[i].seq.store(1u, std::memory_order_release);
+        g_cam_slots[i].inst = 0;
+        g_cam_slots[i].cam = 0;
+        g_cam_slots[i].seq.store(0u, std::memory_order_release);
+    }
+    g_cam_slot_rr.store(0u, std::memory_order_relaxed);
     // 2026-12-22（DLSS-G 真实相机矩阵）：仅置 valid=false 阻断新读取，
     // 不在此非原子清零 g_native_camera_offsets，避免与在途 stub 数据竞争。
     g_native_camera_valid.store(false, std::memory_order_release);
+    // 释放期同样不阻塞：拿不到 g_camera_mutex 就放弃清零（进程即将终止）。
+    {
+        std::unique_lock<std::mutex> lock(g_camera_mutex, std::defer_lock);
+        if (lock.try_lock())
+            g_camera_count = 0;
+    }
     const bool render_active = g_active.exchange(false, std::memory_order_acq_rel);
     const bool camera_active = g_camera_active.exchange(false, std::memory_order_acq_rel);
     const bool projection_active = g_projection_active.exchange(false, std::memory_order_acq_rel);
@@ -1314,51 +1398,25 @@ __declspec(noinline) void on_projection_setter_enter(void *camera_ptr, const voi
 // 由 stub 调用（rcx=this, rdx=camera）。SEH 保护：camera 指针可能非法/越界。
 __declspec(noinline) void on_camera_enter(void *this_ptr, void *camera_ptr)
 {
+    g_camera_calls.fetch_add(1u, std::memory_order_relaxed);
     if (camera_ptr == nullptr)
         return;
-    float buf[64] {};
-    if (!try_copy_camera(camera_ptr, buf))
-        return;
+    // 仅 ffx12_camera_hook 需要前 64 个 float；仅 DLSS-G 相机矩阵时跳过 256B SEH 拷贝与 g_camera_mutex。
+    if (g_camera_copy_enabled.load(std::memory_order_acquire))
     {
-        std::lock_guard lock(g_camera_mutex);
-        std::memcpy(g_camera_buf, buf, sizeof(buf));
-        g_camera_count = 64;
-        g_camera_generation.fetch_add(1, std::memory_order_release);
+        float buf[64] {};
+        if (try_copy_camera(camera_ptr, buf))
+        {
+            std::lock_guard lock(g_camera_mutex);
+            std::memcpy(g_camera_buf, buf, sizeof(buf));
+            g_camera_count = 64;
+            g_camera_generation.fetch_add(1, std::memory_order_release);
+        }
     }
-    // 2026-12-22（DLSS-G 真实相机矩阵）：先释放 g_camera_mutex 再单独获取 g_inst_mutex（绝不嵌套锁）。
     if (this_ptr != nullptr && g_native_camera_valid.load(std::memory_order_acquire))
     {
-        const std::uint64_t inst = reinterpret_cast<std::uint64_t>(this_ptr);
-        const std::uint64_t cam = reinterpret_cast<std::uint64_t>(camera_ptr);
-        std::lock_guard lock(g_inst_mutex);
-        std::size_t slot = g_inst_count;
-        for (std::size_t i = 0; i < g_inst_count; ++i)
-        {
-            if (g_inst_params[i].instance == inst)
-            {
-                slot = i;
-                break;
-            }
-        }
-        if (slot >= 8)
-        {
-            std::size_t oldest = 0;
-            for (std::size_t i = 1; i < 8; ++i)
-            {
-                if (g_inst_params[i].generation < g_inst_params[oldest].generation)
-                    oldest = i;
-            }
-            slot = oldest;
-            g_inst_params[slot] = PerInstanceParams {};
-            g_inst_params[slot].instance = inst;
-        }
-        else if (slot == g_inst_count)
-        {
-            ++g_inst_count;
-            g_inst_params[slot] = PerInstanceParams {};
-            g_inst_params[slot].instance = inst;
-        }
-        g_inst_params[slot].managed_cam = cam;
+        record_managed_cam_lockfree(reinterpret_cast<std::uint64_t>(this_ptr),
+                                    reinterpret_cast<std::uint64_t>(camera_ptr));
     }
 }
 
@@ -1659,30 +1717,50 @@ void set_native_camera_offsets(const NativeCameraOffsets &offsets)
     }
 }
 
-// 构建相机捕获 stub：保存 rcx/rdx → 调 on_camera_enter → 恢复 → 透传原函数。
+// 构建相机捕获 stub：保存 rcx/rdx/r8/r9 与 xmm0..xmm3 → 调 on_camera_enter → 恢复 → 透传原函数。
 bool build_camera_stub(std::uint8_t *target, std::uint8_t *stub, std::size_t patch_len)
 {
-    constexpr std::size_t k_needed_max = 4 + 5 + 5 + 10 + 2 + 5 + 5 + 4 + k_max_patch_len + 10 + 2;
+    // 7 + 20（4 GPR 保存）+ 20（4 XMM 保存）+ 12（call）+ 20（XMM 恢复）+ 20（GPR 恢复）+ 7 + 24 + 12
+    constexpr std::size_t k_needed_max =
+        7 + 20 + 20 + 12 + 20 + 20 + 7 + k_max_patch_len + 12;
     static_assert(k_needed_max <= k_camera_stub_len,
                   "camera stub 超出 k_camera_stub_len —— 同步调整 k_camera_stub_len");
     const std::uint64_t observer = reinterpret_cast<std::uint64_t>(&on_camera_enter);
     std::size_t p = 0;
-    // Shadow space plus two private save slots.  Saving at +0x18/+0x20 put
-    // the old stub inside the callee's shadow space and allowed the observer
-    // to overwrite rcx/rdx before the original function resumed.
-    // sub rsp, 0x38
-    stub[p++] = 0x48; stub[p++] = 0x83; stub[p++] = 0xEC; stub[p++] = 0x38;
+    // 2026-12-23（DLSS-G 相机钩子去锁与易失寄存器保存）：相机函数是通用 x64 序言，调用方可能把参数放在
+    // r8/r9 与 xmm0..xmm3；只保存 rcx/rdx 会让观察者调用破坏这些易失寄存器。
+    // Windows x64 约定：入口 rsp % 16 == 8，sub rsp, 0x88 后 rsp % 16 == 0，
+    // [rsp..rsp+0x1F] 是 on_camera_enter 的 shadow space，保存槽位在其之上。
+    // sub rsp, 0x88
+    stub[p++] = 0x48; stub[p++] = 0x81; stub[p++] = 0xEC;
+    stub[p++] = 0x88; stub[p++] = 0x00; stub[p++] = 0x00; stub[p++] = 0x00;
     // mov [rsp+0x20], rcx（this）; mov [rsp+0x28], rdx（camera）
     stub[p++] = 0x48; stub[p++] = 0x89; stub[p++] = 0x4C; stub[p++] = 0x24; stub[p++] = 0x20;
     stub[p++] = 0x48; stub[p++] = 0x89; stub[p++] = 0x54; stub[p++] = 0x24; stub[p++] = 0x28;
+    // mov [rsp+0x30], r8 ; mov [rsp+0x38], r9
+    stub[p++] = 0x4C; stub[p++] = 0x89; stub[p++] = 0x44; stub[p++] = 0x24; stub[p++] = 0x30;
+    stub[p++] = 0x4C; stub[p++] = 0x89; stub[p++] = 0x4C; stub[p++] = 0x24; stub[p++] = 0x38;
+    // movups [rsp+0x40..0x70], xmm0..xmm3
+    stub[p++] = 0x0F; stub[p++] = 0x11; stub[p++] = 0x44; stub[p++] = 0x24; stub[p++] = 0x40;
+    stub[p++] = 0x0F; stub[p++] = 0x11; stub[p++] = 0x4C; stub[p++] = 0x24; stub[p++] = 0x50;
+    stub[p++] = 0x0F; stub[p++] = 0x11; stub[p++] = 0x54; stub[p++] = 0x24; stub[p++] = 0x60;
+    stub[p++] = 0x0F; stub[p++] = 0x11; stub[p++] = 0x5C; stub[p++] = 0x24; stub[p++] = 0x70;
     // mov rax, on_camera_enter; call rax
     stub[p++] = 0x48; stub[p++] = 0xB8; write_u64(stub + p, observer); p += 8;
     stub[p++] = 0xFF; stub[p++] = 0xD0;
-    // mov rcx, [rsp+0x20]; mov rdx, [rsp+0x28]
+    // 恢复 xmm0..xmm3
+    stub[p++] = 0x0F; stub[p++] = 0x10; stub[p++] = 0x44; stub[p++] = 0x24; stub[p++] = 0x40;
+    stub[p++] = 0x0F; stub[p++] = 0x10; stub[p++] = 0x4C; stub[p++] = 0x24; stub[p++] = 0x50;
+    stub[p++] = 0x0F; stub[p++] = 0x10; stub[p++] = 0x54; stub[p++] = 0x24; stub[p++] = 0x60;
+    stub[p++] = 0x0F; stub[p++] = 0x10; stub[p++] = 0x5C; stub[p++] = 0x24; stub[p++] = 0x70;
+    // 恢复 rcx/rdx/r8/r9
     stub[p++] = 0x48; stub[p++] = 0x8B; stub[p++] = 0x4C; stub[p++] = 0x24; stub[p++] = 0x20;
     stub[p++] = 0x48; stub[p++] = 0x8B; stub[p++] = 0x54; stub[p++] = 0x24; stub[p++] = 0x28;
-    // add rsp, 0x38
-    stub[p++] = 0x48; stub[p++] = 0x83; stub[p++] = 0xC4; stub[p++] = 0x38;
+    stub[p++] = 0x4C; stub[p++] = 0x8B; stub[p++] = 0x44; stub[p++] = 0x24; stub[p++] = 0x30;
+    stub[p++] = 0x4C; stub[p++] = 0x8B; stub[p++] = 0x4C; stub[p++] = 0x24; stub[p++] = 0x38;
+    // add rsp, 0x88
+    stub[p++] = 0x48; stub[p++] = 0x81; stub[p++] = 0xC4;
+    stub[p++] = 0x88; stub[p++] = 0x00; stub[p++] = 0x00; stub[p++] = 0x00;
     // 原序言
     std::memcpy(stub + p, g_camera_saved, patch_len);
     p += patch_len;
@@ -1696,10 +1774,14 @@ bool build_camera_stub(std::uint8_t *target, std::uint8_t *stub, std::size_t pat
     return true;
 }
 
-bool install_camera(std::uint64_t exe_base, const Config &cfg)
+bool install_camera(std::uint64_t exe_base, const Config &cfg, bool capture_floats)
 {
     if (g_camera_active.load(std::memory_order_relaxed))
+    {
+        if (capture_floats)
+            g_camera_copy_enabled.store(true, std::memory_order_release);
         return true;
+    }
     if (exe_base == 0 || cfg.camera_rva == 0)
         return false;
 
@@ -1731,13 +1813,17 @@ bool install_camera(std::uint64_t exe_base, const Config &cfg)
 
     g_camera_patch_len = patch_len;
     g_camera_render = target;
+    if (capture_floats)
+        g_camera_copy_enabled.store(true, std::memory_order_release);
     g_camera_active.store(true, std::memory_order_release);
     return true;
 }
 
 bool camera_ready()
 {
-    return g_camera_active.load(std::memory_order_relaxed) && g_camera_count > 0;
+    return g_camera_active.load(std::memory_order_relaxed) &&
+           g_camera_copy_enabled.load(std::memory_order_acquire) &&
+           g_camera_count > 0;
 }
 
 std::uint64_t camera_generation()
@@ -1751,6 +1837,16 @@ std::size_t camera_floats(float *out, std::size_t capacity)
     const std::size_t n = g_camera_count < capacity ? g_camera_count : capacity;
     std::memcpy(out, g_camera_buf, n * sizeof(float));
     return n;
+}
+
+std::uint64_t camera_call_count()
+{
+    return g_camera_calls.load(std::memory_order_relaxed);
+}
+
+std::uint64_t native_camera_fault_count()
+{
+    return g_native_camera_faults.load(std::memory_order_relaxed);
 }
 
 bool build_projection_stub(std::uint8_t *target, std::uint8_t *stub)

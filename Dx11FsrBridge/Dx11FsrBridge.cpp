@@ -15518,6 +15518,14 @@ bool try_fsr2_translation_draw(
                                 static_cast<int>(has_obs ? last_value : 0),
                                 static_cast<unsigned long long>(dcount));
                             LOG_INFO(blog::cat::probe, std::string(heartbeat_buf));
+                            // 2026-12-23（DLSS-G 相机钩子去锁与易失寄存器保存）：同 30s 周期观测相机钩子调用频次与原生读取异常。
+                            LOG_INFO(blog::cat::probe,
+                                "dlssg_camera_hook_stats camera_calls=" +
+                                    std::to_string(il2cpp_callsite::camera_call_count()) +
+                                    " render_calls=" +
+                                    std::to_string(il2cpp_callsite::render_call_count()) +
+                                    " native_faults=" +
+                                    std::to_string(il2cpp_callsite::native_camera_fault_count()));
                         }
                     }
                     // 首次成功时上报实际 FSR 版本（含降级结果）
@@ -20616,7 +20624,10 @@ void initialize()
                 if (extracted && cam_offsets.valid)
                 {
                     il2cpp_callsite::set_native_camera_offsets(cam_offsets);
-                    hook_ok = il2cpp_callsite::install_camera(deferred_cam_exe_base, deferred_cam_hook_cfg);
+                    // 2026-12-23（DLSS-G 相机钩子去锁与易失寄存器保存）：仅 ffx12_camera_hook 需要前 64 float 拷贝；
+                    // 仅 DLSS-G 相机矩阵时跳过 256B SEH 拷贝与 g_camera_mutex。
+                    hook_ok = il2cpp_callsite::install_camera(
+                        deferred_cam_exe_base, deferred_cam_hook_cfg, g_config.ffx12_camera_hook);
                 }
             }
             LOG_INFO(blog::cat::hook,
@@ -20632,7 +20643,8 @@ void initialize()
         }
         if (g_config.ffx12_camera_hook)
         {
-            if (il2cpp_callsite::install_camera(deferred_cam_exe_base, deferred_cam_hook_cfg))
+            if (il2cpp_callsite::install_camera(
+                    deferred_cam_exe_base, deferred_cam_hook_cfg, true))
                 LOG_DEBUG(blog::cat::upscale, "ffx12_camera_hook_installed va=" +
                     hex64(deferred_cam_exe_base + deferred_cam_hook_cfg.camera_rva));
             else

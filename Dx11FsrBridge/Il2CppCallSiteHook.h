@@ -182,10 +182,12 @@ void set_native_camera_offsets(const NativeCameraOffsets &offsets);
 // 2026-08-26（AA 修复）：相机参数捕获——ConfigureJitteredProjectionMatrix(camera)
 // 每帧把本帧 jitter 写进相机投影矩阵（OnPreCull 调用，rdx=camera 结构体指针）。
 // 抓取其结构体前 64 个 float（512B），用于确定游戏真实 near/far/FOV（RE 未确定）。
-bool install_camera(std::uint64_t exe_base, const Config &cfg);
+bool install_camera(std::uint64_t exe_base, const Config &cfg, bool capture_floats = true);
 bool camera_ready();
 std::uint64_t camera_generation();
 std::size_t camera_floats(float *out, std::size_t capacity); // 拷贝捕获到的相机前段浮点
+std::uint64_t camera_call_count();
+std::uint64_t native_camera_fault_count();
 
 // 在 ConfigureJitteredProjectionMatrix 的已确认 setter 入口观察最终 4x4 矩阵。
 // 只复制 setter 的 rdx 入参，绝不修改 Camera 或矩阵内容。
