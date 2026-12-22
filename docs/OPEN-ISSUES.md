@@ -234,15 +234,22 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 ## 24. 派蒙 AA 菜单对 OptiScaler 内部超分器的运行时切换与能力检测边界
 
-**现状（2026-12-22，E2：RTX 5080 + 游戏 7.3.0）**：菜单选 AA 时会做三件事：写 `OptiScaler.ini` 的 `[Upscalers] Dx11Upscaler/Dx12Upscaler`、`Fsr4Update`、`Fsr4ForceEnableInt8`；即时切换桥的后端 `ffx12::set_backend`（Native ↔ Ngx）；按当前 GPU/后端刷新渲染精度档位。桥后端切换与 AA 能力过滤是即时的（实机下拉只显示 SMAA / DLSS / FSR 4 INT8 / XeSS，原生 FFX FSR 4 在 RTX 上隐藏）。但 OptiScaler v0.9.5 在启动时读取这些配置；运行中修改 `OptiScaler.ini` 不会更新它内存里的 `Dx11Upscaler` / `Fsr4ForceEnableInt8`，其公开插件 API 也没有设置核心 upscaler 的入口。因此在 DLSS / XeSS / FSR 4 INT8 之间运行时切换时，OptiScaler 实际使用的超分器可能仍是启动时那一项，直到下次启动游戏；桥自带 FFX12（原生 FSR 4 / SMAA）与 NGX 后端之间的切换不受此限。
+**现状（2026-12-22 更新）**：派蒙 AA 菜单已改为以桥自有状态 `PaimonImageMenuAa.json` 为选择来源，`OptiScaler.ini` 仅在其预期加载/实际加载时同步写入。桥后端分工：
+- **FFX**：原生 FSR 4 / SMAA 走桥自带 FFX12（`ffx12::set_backend(Native)`），不依赖 OptiScaler；FFX SDK 实际匹配版本为 4.x 才显示原生 FSR 4（RTX 上实测回落到 FSR3.1.6 ⇒ 隐藏）。
+- **NGX**：DLSS 走桥 Ngx 后端；OptiScaler 未加载时由 `NgxProvider=auto` 直接使用 NVIDIA NGX，同样不依赖 OptiScaler。
+- **FSR 4 INT8 / XeSS**：必须由 OptiScaler 提供；仅当 `OptiScaler.dll` 已实际加载且标准 ini / 运行时文件可用时进入菜单，否则能力位 8/16 被清除。
 
-**能力过滤边界**：原生 FSR 4 按 FFX SDK 实际匹配版本隐藏（RTX 上实测回落到 FSR3.1.6；AMD 上匹配到 4.x 才显示），DLSS 按 `gpu_pick::supports_dlss` 的 RTX 判据；FSR 4 INT8 与 XeSS 目前按 OptiScaler 及其运行时文件（`amd_fidelityfx_upscaler_dx12.dll`、`libxess.dll` / `libxess_dx11.dll`）是否存在来显示，未读取 OptiScaler 内部的逐 GPU 能力判定。文件齐全但 GPU 不支持时仍可能显示。
+启动阶段（OptiScaler 的 DllMain 读配置之前）通过 best-effort DXGI 适配器枚举（按专用显存选主卡）+ `fps_config.json` 的 `DllList` 判断 OptiScaler 是否预期加载；在预期加载时把桥侧选择同步回 `OptiScaler.ini` 并做能力归一化（如 NVIDIA 上保存了原生 FSR 4 时不再保留不可用的 FFX FSR 4），在 OptiScaler 不加载时优先回落到 DLSS(NGX) / 原生 FSR 4(FFX) / SMAA 等桥后端模式。菜单对 OptiScaler 内部模式的待生效态标注「（需重启）」并记录 `aa_optiscaler_restart_required`；待重启期间 `read_optiscaler_output_state` 的 jitter 定向按 OptiScaler 实际启动加载模式覆盖（`paimon_aa_bridge_output_override`）；无 OptiScaler 时按桥当前 AA 模式（DLSS→Dlss，原生 FSR/SMAA→Fsr）定向。
 
-**影响**：菜单选项、渲染精度标签、桥后端与原生 FSR 4 对 NVIDIA 卡的隐藏/回落可用；OptiScaler 内部超分器在运行时切换不保证立即生效；FSR 4 INT8 / XeSS 的可用性可能比实际更宽。
+**仍存在的边界**：
+1. OptiScaler v0.9.5 只在启动时读取核心配置（`Config::Reload` 的 `set_from_config` 也不会覆盖已有值），运行期在 DLSS / XeSS / FSR 4 INT8 之间切换仍不能即时更换 OptiScaler 内部超分器，需要下次启动；公开插件 API 没有核心 upscaler setter。上述标记、日志与定向覆盖只避免误导与 jitter 失配，未实现运行期切换。
+2. 能力过滤的 FSR 4 INT8 / XeSS 仍按 OptiScaler 运行时文件存在判定，未读取 OptiScaler 内部的逐 GPU 能力判定；文件齐全但 GPU 不支持时仍可能显示。
+3. 启动归一化在加载器锁下枚举 DXGI 可能失败（失败时跳过归一化；OptiScaler 不加载且保存项依赖 OptiScaler 时回退 SMAA）；无 `DllList` 时回退文件探测。OptiScaler 实际加载状态与 DllList 不符时，首次启动可能短暂按预期模式运行，打开图像设置页后会按实际模块状态（`GetModuleHandleW(L"OptiScaler.dll")`）纠正。
+4. 本轮新增的启动归一化、桥自有 AA 状态与「（需重启）」菜单标记仅通过 CI 编译/离线测试，尚未重新做实机回归（测试包已清理）；此前实机证据仍为 RTX 5080 + 游戏 7.3.0 上下拉只显示 SMAA / DLSS / FSR 4 INT8 / XeSS、原生 FFX FSR 4 隐藏及启动日志 `FFX : FSR3.1.6`。
 
-**推进需要什么**：① 与 OptiScaler 协调稳定的运行时切换或重载配置接口（或在其插件 API 补充核心 upscaler 设置），再让桥在 AA 切换时通知 OptiScaler 并重建 NGX feature；② 如需精确过滤 FSR 4 INT8 / XeSS，接入 OptiScaler 的 GPU 能力检测，或由桥侧实现等价探测。
+**推进需要什么**：① 与 OptiScaler 协调稳定的运行时切换或重载配置接口（或在其插件 API 补充核心 upscaler 设置），再让桥在 AA 切换时通知 OptiScaler 并重建 NGX feature；② 如需精确过滤 FSR 4 INT8 / XeSS，接入 OptiScaler 的 GPU 能力检测，或由桥侧实现等价探测；③ 找回测试包后实机回归无 OptiScaler 时 DLSS/原生 FSR 4 与 OptiScaler 缺席时的启动归一化/重启标记。
 
-**相关代码位置**：`Dx11FsrBridge/PaimonImageMenuRuntime.cpp`（`write_aa_mode`、`build_aa_state`、`resolve_available_aa_mode`、`apply_aa_bridge_backend`、`paimon_aa_backend_preference`）、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`paimon_aa_capability_mask`、`optiscaler_ini_path`、`read_optiscaler_output_state`、`resolve_backend_auto`）。
+**相关代码位置**：`Dx11FsrBridge/PaimonImageMenuRuntime.cpp`（`optiscaler_active`、`optiscaler_expected_at_startup`、`aa_sidecar_path`/`read_aa_sidecar`/`write_aa_sidecar`、`read_aa_mode_from_ini`、`persist_aa_mode`、`build_aa_state`/`build_aa_state_for_mask`、`resolve_available_aa_mode`、`initialize_paimon_image_menu`、`paimon_aa_bridge_output_override`）、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`paimon_aa_capability_mask`、`paimon_aa_startup_capability_mask`、`read_optiscaler_output_state`、`resolve_backend_auto`）。
 
 ---
 

@@ -113,6 +113,8 @@ std::atomic_bool g_enabled { false };
 std::atomic_bool g_fps_enabled { false };
 std::atomic_bool g_aa_enabled { false };
 std::atomic<int> g_current_aa_mode { -2 };   // -2 = 未读取；-1 = SMAA；0..3 = AaMode
+std::atomic<int> g_opti_loaded_aa_mode { -2 }; // OptiScaler 启动加载的 AA 模式；-2 未知
+std::atomic_bool g_aa_opti_present { false };   // OptiScaler 是否实际加载且标准配置可用
 std::atomic_bool g_hooks_attached { false };
 std::atomic_bool g_in_bind { false };
 std::atomic_bool g_applying { false };
@@ -152,6 +154,14 @@ enum class AaMode
     Xess = 3
 };
 
+// 这三种模式依赖 OptiScaler 的内部超分器；原生 FSR 4 / SMAA 走桥自带 FFX12，不在此列。
+bool opti_scaler_dependent_aa_mode(int mode)
+{
+    return mode == static_cast<int>(AaMode::Dlss) ||
+           mode == static_cast<int>(AaMode::Fsr4Int8) ||
+           mode == static_cast<int>(AaMode::Xess);
+}
+
 RenderScaleBackend render_scale_backend_from_aa_mode(int mode)
 {
     switch (mode)
@@ -181,6 +191,19 @@ constexpr std::uint32_t kFpsMinTarget = 10;
 constexpr std::uint32_t kFpsMaxTarget = 100000;
 constexpr std::uint32_t kFpsFixedTargets[] {30, 60, 120, 180, 240};
 constexpr const wchar_t *kFpsUnlimitedLabel = L"无限制";
+
+// 2026-12-22（用户要求）：帧率菜单不提供 300 帧固定档；固定档仅 30/60/120/180/240，
+// 其它数值一律走「自定义」输入。下面断言防止后续误加回 300。
+constexpr bool fps_fixed_targets_exclude_300()
+{
+    for (const std::uint32_t target : kFpsFixedTargets)
+    {
+        if (target == 300u)
+            return false;
+    }
+    return true;
+}
+static_assert(fps_fixed_targets_exclude_300(), "300 FPS preset must remain removed");
 
 // UnlockerStub.dll 3.6.3 的帧率写回循环（RVA 来自官方 release 的 disassembly）：
 //   0x26AC  mov dword ptr [rsp+0x44], 0x3e8   ; clamp 上界
@@ -231,6 +254,19 @@ void apply_aa_bridge_backend(int mode, const char *source)
     log_msg(std::string("aa_bridge_backend source=") + source +
             " backend=" + (native_backend ? "native" : "ngx") +
             " mode=" + std::to_string(mode));
+}
+
+// 2026-12-22（OptiScaler 运行时切换限制）：OptiScaler v0.9.5 只在启动时读取核心配置，
+// 运行期改 ini 不会更新内存中的 Dx11Upscaler/Fsr4ForceEnableInt8。若派蒙 AA 目标依赖
+// OptiScaler 且与启动加载模式不同，当前会话的重点超分器仍是启动项，需要重启后生效。
+// 该判定只用于菜单「需重启」标记、日志与待生效期间的 jitter 定向，不改变目标模式的持久化。
+bool aa_optiscaler_restart_required(int mode)
+{
+    if (!g_aa_opti_present.load(std::memory_order_acquire) ||
+        !opti_scaler_dependent_aa_mode(mode))
+        return false;
+    const int loaded = g_opti_loaded_aa_mode.load(std::memory_order_acquire);
+    return loaded >= -1 && loaded != mode;
 }
 
 bool read_bytes(const void *address, void *out, std::size_t size)
@@ -443,6 +479,24 @@ bool read_file_bytes(const std::filesystem::path &path, std::string &out)
     }
 }
 
+std::string to_lower_ascii(std::string value)
+{
+    for (char &ch : value)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return value;
+}
+
+std::string trim_ascii(std::string value)
+{
+    std::size_t begin = 0;
+    std::size_t end = value.size();
+    while (begin < end && std::isspace(static_cast<unsigned char>(value[begin])) != 0)
+        ++begin;
+    while (end > begin && std::isspace(static_cast<unsigned char>(value[end - 1])) != 0)
+        --end;
+    return value.substr(begin, end - begin);
+}
+
 bool write_file_atomic(const std::filesystem::path &path, const std::string &bytes)
 {
     try
@@ -504,6 +558,71 @@ std::filesystem::path optiscaler_ini_path()
         g_module_dir / L"OptiScaler.ini",
         g_module_dir / L"OptiScaler" / L"OptiScaler.ini",
     });
+}
+
+bool optiscaler_installed()
+{
+    const auto ini = optiscaler_ini_path();
+    if (ini.empty())
+        return false;
+    std::error_code ec;
+    if (!std::filesystem::exists(ini, ec) || ec)
+        return false;
+    return std::filesystem::exists(ini.parent_path() / L"OptiScaler.dll", ec) && !ec;
+}
+
+// 只有模块已实际加载且标准配置存在时才把 OptiScaler 视为可用；FFX/NGX 桥后端
+// 本身不依赖 OptiScaler，OptiScaler 未加载时 DLSS(直接 NGX)/FSR 4 原生(FFX) 仍可工作。
+bool optiscaler_active()
+{
+    return GetModuleHandleW(L"OptiScaler.dll") != nullptr && optiscaler_installed();
+}
+
+// DllList 是 FpsUnlocker 的注入模块列表；只从中检查 OptiScaler 是否会被加载。
+// found=false 表示配置里没有可用的 DllList（调用方回退到文件探测）。
+bool dll_list_contains_optiscaler(const std::string &text, bool &found)
+{
+    found = false;
+    const std::string key = "\"DllList\"";
+    const std::size_t key_pos = text.find(key);
+    if (key_pos == std::string::npos)
+        return false;
+    const std::size_t colon = text.find(':', key_pos + key.size());
+    if (colon == std::string::npos)
+        return false;
+    const std::size_t begin = text.find('[', colon + 1);
+    if (begin == std::string::npos)
+        return false;
+    const std::size_t end = text.find(']', begin + 1);
+    if (end == std::string::npos)
+        return false;
+    found = true;
+    const std::string list = to_lower_ascii(text.substr(begin, end - begin));
+    return list.find("optiscaler") != std::string::npos;
+}
+
+bool optiscaler_expected_at_startup()
+{
+    const auto path = fps_config_path();
+    if (!path.empty())
+    {
+        std::string text;
+        if (read_file_bytes(path, text))
+        {
+            bool found = false;
+            const bool listed = dll_list_contains_optiscaler(text, found);
+            if (found)
+            {
+                log_msg(std::string("aa_startup_opti_expect=") + (listed ? "1" : "0") +
+                        " source=dlllist");
+                return listed;
+            }
+        }
+    }
+    const bool installed = optiscaler_installed();
+    log_msg(std::string("aa_startup_opti_expect=") + (installed ? "1" : "0") +
+            " source=files");
+    return installed;
 }
 
 bool json_find_uint(const std::string &text, const char *key, std::uint32_t &out,
@@ -618,6 +737,49 @@ bool write_fps_sidecar(std::uint32_t target)
     if (!write_file_atomic(path, text))
     {
         log_line("fps_sidecar_write_failed");
+        return false;
+    }
+    return true;
+}
+
+// 桥自有 AA 状态：OptiScaler 不安装/不加载时，帧率之外的 AA 选择仍要能由桥菜单持久化，
+// 不被 OptiScaler.ini 缺失牵制。ModeIndex = mode + 1（0=SMAA，1..4=AaMode）。
+std::filesystem::path aa_sidecar_path()
+{
+    if (g_module_dir.empty())
+        return {};
+    return g_module_dir / L"PaimonImageMenuAa.json";
+}
+
+bool read_aa_sidecar(int &mode)
+{
+    mode = -1;
+    const auto path = aa_sidecar_path();
+    if (path.empty())
+        return false;
+    std::string text;
+    if (!read_file_bytes(path, text))
+        return false;
+    std::uint32_t index = 0;
+    std::size_t begin = 0;
+    std::size_t end = 0;
+    if (!json_find_uint(text, "ModeIndex", index, begin, end) || index > 4u)
+        return false;
+    mode = static_cast<int>(index) - 1;
+    return true;
+}
+
+bool write_aa_sidecar(int mode)
+{
+    if (mode < -1 || mode > 3)
+        return false;
+    const auto path = aa_sidecar_path();
+    if (path.empty())
+        return false;
+    const std::string text = "{\n  \"ModeIndex\": " + std::to_string(mode + 1) + "\n}\n";
+    if (!write_file_atomic(path, text))
+    {
+        log_line("aa_sidecar_write_failed");
         return false;
     }
     return true;
@@ -923,29 +1085,11 @@ void persist_fps_target(std::uint32_t target)
     log_msg("fps_target_persisted target=" + std::to_string(target));
 }
 
-std::string to_lower_ascii(std::string value)
-{
-    for (char &ch : value)
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    return value;
-}
-
 std::string strip_cr(std::string line)
 {
     if (!line.empty() && line.back() == '\r')
         line.pop_back();
     return line;
-}
-
-std::string trim_ascii(std::string value)
-{
-    std::size_t begin = 0;
-    std::size_t end = value.size();
-    while (begin < end && std::isspace(static_cast<unsigned char>(value[begin])) != 0)
-        ++begin;
-    while (end > begin && std::isspace(static_cast<unsigned char>(value[end - 1])) != 0)
-        --end;
-    return value.substr(begin, end - begin);
 }
 
 bool ini_find_section(const std::vector<std::string> &lines, std::string_view section,
@@ -1089,14 +1233,15 @@ bool ini_set_values(std::string &text, std::string_view section,
     return true;
 }
 
-int read_aa_mode()
+bool read_aa_mode_from_ini(int &mode)
 {
+    mode = -1;
     const auto path = optiscaler_ini_path();
     if (path.empty())
-        return -1;
+        return false;
     std::string text;
     if (!read_file_bytes(path, text))
-        return -1;
+        return false;
     std::string dx11;
     std::string dx12;
     std::string int8;
@@ -1106,12 +1251,32 @@ int read_aa_mode()
     const std::string low11 = to_lower_ascii(trim_ascii(dx11));
     const std::string low12 = to_lower_ascii(trim_ascii(dx12));
     if (low11.find("dlss") != std::string::npos || low12.find("dlss") != std::string::npos)
-        return static_cast<int>(AaMode::Dlss);
+    {
+        mode = static_cast<int>(AaMode::Dlss);
+        return true;
+    }
     if (low11.find("xess") != std::string::npos || low12.find("xess") != std::string::npos)
-        return static_cast<int>(AaMode::Xess);
+    {
+        mode = static_cast<int>(AaMode::Xess);
+        return true;
+    }
     if (low11.find("fsr31") != std::string::npos || low12.find("fsr31") != std::string::npos)
-        return trim_ascii(int8) == "1" ? static_cast<int>(AaMode::Fsr4Int8)
-                                      : static_cast<int>(AaMode::Fsr4);
+    {
+        mode = trim_ascii(int8) == "1" ? static_cast<int>(AaMode::Fsr4Int8)
+                                       : static_cast<int>(AaMode::Fsr4);
+        return true;
+    }
+    return true; // 文件可读但未命中超分配置 = SMAA/auto（有效）
+}
+
+// 桥菜单当前 AA 选择：优先读自有状态（OptiScaler 关闭时仍可用），缺失时回退 OptiScaler.ini。
+int read_aa_mode()
+{
+    int mode = -1;
+    if (read_aa_sidecar(mode))
+        return mode;
+    if (read_aa_mode_from_ini(mode))
+        return mode;
     return -1;
 }
 
@@ -1172,6 +1337,25 @@ bool write_aa_mode(int mode, bool clear)
     }
     log_msg("aa_backend_applied mode=" + std::to_string(mode));
     return true;
+}
+
+// 仅在 OptiScaler 实际可用时写 OptiScaler.ini；否则只持久化桥自有状态，避免把
+// 「没开 OptiScaler」误写成写配置失败。FFX/NGX 桥后端不依赖 OptiScaler.ini。
+void persist_aa_mode(int mode, const char *source)
+{
+    (void)write_aa_sidecar(mode);
+    if (g_aa_opti_present.load(std::memory_order_acquire))
+    {
+        if (mode == -1)
+            (void)write_aa_mode(-1, true);
+        else
+            (void)write_aa_mode(mode, false);
+    }
+    else
+    {
+        log_msg(std::string("aa_opti_inactive mode=") + std::to_string(mode) +
+                " source=" + source);
+    }
 }
 
 // ---- 标签列表扩展 -----------------------------------------------------------
@@ -1632,17 +1816,18 @@ KindState build_fps_state(std::uint32_t target)
     return state;
 }
 
-KindState build_aa_state()
+KindState build_aa_state_for_mask(std::uint32_t mask)
 {
     KindState state;
     state.active = true;
-    // 2026-12-22（派蒙 AA 能力过滤）：按当前桥后端/GPU 的检测结果生成可见列表，
-    // 不可用的超分技术不进入下拉。例如 N 卡上原生 FFX FSR 4 回落到 FSR 3.1.x ⇒ 隐藏；
-    // FSR 4 INT8 / XeSS 仅在 OptiScaler 及对应运行时文件存在时显示。
-    const std::uint32_t mask = paimon_aa_capability_mask();
     const auto add = [&state](const wchar_t *label, int mode)
     {
-        state.visible_labels.emplace_back(label);
+        // 需重启标记：OptiScaler 只加载启动配置；非启动模式（且依赖 OptiScaler）在
+        // 当前会话不会真正换超分器。启动归一化成功时 loaded 与保存项一致，不出现标记。
+        std::wstring text(label);
+        if (aa_optiscaler_restart_required(mode))
+            text += L"（需重启）";
+        state.visible_labels.push_back(std::move(text));
         state.aa_modes.push_back(mode);
     };
     add(L"SMAA", -1);
@@ -1654,7 +1839,32 @@ KindState build_aa_state()
         add(L"FSR 4 INT8", static_cast<int>(AaMode::Fsr4Int8));
     if ((mask & 16u) != 0)
         add(L"XeSS", static_cast<int>(AaMode::Xess));
+    return state;
+}
+
+KindState build_aa_state()
+{
+    // 2026-12-22（派蒙 AA 能力过滤）：按当前桥后端/GPU 的检测结果生成可见列表，
+    // 不可用的超分技术不进入下拉。例如 N 卡上原生 FFX FSR 4 回落到 FSR 3.1.x ⇒ 隐藏；
+    // FSR 4 INT8 / XeSS 仅在 OptiScaler 实际运行时才显示；DLSS(NGX) / FSR 4(FFX)
+    // 由桥后端直接实现，OptiScaler 不在时仍保留。
+    const bool opti_active = optiscaler_active();
+    g_aa_opti_present.store(opti_active, std::memory_order_release);
+    if (opti_active &&
+        g_opti_loaded_aa_mode.load(std::memory_order_acquire) == -2)
+    {
+        // 启动期未能确认 OptiScaler 会加载（如无 fps_config）时的补记：首次打开菜单用
+        // 它当前 ini 作为启动加载模式，之后不随运行期写入变化。
+        int ini_mode = -1;
+        if (read_aa_mode_from_ini(ini_mode))
+            g_opti_loaded_aa_mode.store(ini_mode, std::memory_order_release);
+    }
+    std::uint32_t mask = paimon_aa_capability_mask();
+    if (!opti_active)
+        mask &= ~(8u | 16u);
+    KindState state = build_aa_state_for_mask(mask);
     log_msg("aa_visible mask=" + std::to_string(mask) +
+            " opti=" + (opti_active ? "1" : "0") +
             " count=" + std::to_string(state.visible_labels.size()));
     return state;
 }
@@ -1722,11 +1932,15 @@ int resolve_available_aa_mode(KindState &state)
     if (aa_mode_visible(state, saved_mode))
         return saved_mode;
     const int fallback = choose_available_aa_mode(saved_mode, state);
-    (void)write_aa_mode(fallback, fallback == -1);
+    persist_aa_mode(fallback, "aa_fallback");
     apply_aa_bridge_backend(fallback, "aa_fallback");
     log_msg("aa_saved_unavailable saved=" + std::to_string(saved_mode) +
             " fallback=" + std::to_string(fallback) +
             " visible=" + std::to_string(state.visible_labels.size()));
+    if (aa_optiscaler_restart_required(fallback))
+        log_msg("aa_optiscaler_restart_required source=aa_fallback loaded=" +
+                std::to_string(g_opti_loaded_aa_mode.load(std::memory_order_acquire)) +
+                " requested=" + std::to_string(fallback));
     return fallback;
 }
 
@@ -1996,11 +2210,12 @@ void handle_value_changed(void *ctx, int index, int kind, void *method, ValueCha
                 log_msg(std::string("aa_pick handler=") + handler +
                         " missing_native_index mode=" + std::to_string(mode));
             }
-            if (mode == -1)
-                (void)write_aa_mode(-1, true);
-            else
-                (void)write_aa_mode(mode, false);
+            persist_aa_mode(mode, "aa_pick");
             apply_aa_bridge_backend(mode, "aa_pick");
+            if (aa_optiscaler_restart_required(mode))
+                log_msg("aa_optiscaler_restart_required source=aa_pick loaded=" +
+                        std::to_string(g_opti_loaded_aa_mode.load(std::memory_order_acquire)) +
+                        " requested=" + std::to_string(mode));
             const RenderScaleBackend new_backend = render_scale_backend_from_aa_mode(mode);
             const int target_scale_index = switch_render_scale_backend(new_backend);
             if (g_render_scale_dropdown != nullptr)
@@ -2191,7 +2406,88 @@ void initialize_paimon_image_menu(HMODULE bridge_module, paimon_image_menu_log_f
     }
     if (aa_menu)
     {
-        const int initial_mode = read_aa_mode();
+        // 2026-12-22（派蒙 AA 启动归一化 + OptiScaler 缺席）：
+        //   · 桥自有 AA 状态优先；OptiScaler.ini 作为迁移/回退源，并在预期 OptiScaler
+        //     加载时同步回 ini（必须在 OptiScaler 的 DllMain 读配置之前完成）。
+        //   · FSR 4 INT8 / XeSS 需要 OptiScaler；未在 DllList 中且未安装时，启动能力位图
+        //     不会保留这两种模式，回落到 DLSS(NGX)/FSR 4(FFX)/SMAA 等桥后端模式。
+        const bool opti_expected = optiscaler_expected_at_startup();
+        const bool opti_installed = optiscaler_installed();
+        int side_mode = -1;
+        const bool side_ok = read_aa_sidecar(side_mode);
+        int ini_mode = -1;
+        const bool ini_ok = read_aa_mode_from_ini(ini_mode);
+        int initial_mode = side_ok ? side_mode : (ini_ok ? ini_mode : -1);
+        if (initial_mode < -1 || initial_mode > 3)
+            initial_mode = -1;
+        bool normalized = false;
+        if (initial_mode != -1)
+        {
+            const std::uint32_t startup_mask = paimon_aa_startup_capability_mask();
+            if (startup_mask != 0)
+            {
+                const std::uint32_t effective_mask =
+                    opti_expected ? startup_mask : (startup_mask & ~(8u | 16u));
+                KindState available = build_aa_state_for_mask(effective_mask);
+                const int fallback = choose_available_aa_mode(initial_mode, available);
+                if (fallback != initial_mode)
+                {
+                    log_msg("aa_startup_normalized saved=" + std::to_string(initial_mode) +
+                            " fallback=" + std::to_string(fallback) +
+                            " mask=" + std::to_string(effective_mask) +
+                            " opti=" + (opti_expected ? "1" : "0"));
+                    initial_mode = fallback;
+                    normalized = true;
+                }
+                else
+                {
+                    log_msg("aa_startup_kept saved=" + std::to_string(initial_mode) +
+                            " mask=" + std::to_string(effective_mask) +
+                            " opti=" + (opti_expected ? "1" : "0"));
+                }
+            }
+            else
+            {
+                log_msg("aa_startup_skip reason=adapter_unknown saved=" +
+                        std::to_string(initial_mode) +
+                        " opti=" + (opti_expected ? "1" : "0"));
+                if (!opti_expected && opti_scaler_dependent_aa_mode(initial_mode))
+                {
+                    // OptiScaler 不加载且无法确认 GPU 能力：不保留依赖 OptiScaler 的模式。
+                    log_msg("aa_startup_no_opti_fallback saved=" +
+                            std::to_string(initial_mode) + " fallback=-1");
+                    initial_mode = -1;
+                    normalized = true;
+                }
+            }
+        }
+        else
+        {
+            log_msg(std::string("aa_startup_kept saved=-1 reason=auto_or_smaa opti=") +
+                    (opti_expected ? "1" : "0"));
+        }
+
+        if (!side_ok || side_mode != initial_mode)
+            (void)write_aa_sidecar(initial_mode);
+        if (opti_expected && opti_installed &&
+            (!ini_ok || ini_mode != initial_mode || normalized))
+        {
+            if (initial_mode == -1)
+                (void)write_aa_mode(-1, true);
+            else
+                (void)write_aa_mode(initial_mode, false);
+            log_msg("aa_startup_opti_sync mode=" + std::to_string(initial_mode) +
+                    " ini=" + (ini_ok ? std::to_string(ini_mode) : std::string("missing")));
+        }
+
+        // 运行期 OptiScaler 是否生效由菜单绑定时实际模块检查决定；这里只记录启动时
+        // 预期其会加载的模式（供重启标记/待生效 jitter 定向使用）。
+        g_opti_loaded_aa_mode.store(opti_expected ? initial_mode : -2, std::memory_order_release);
+        g_aa_opti_present.store(false, std::memory_order_release);
+        log_msg("aa_startup_mode mode=" + std::to_string(initial_mode) +
+                " opti_expected=" + (opti_expected ? "1" : "0") +
+                " sidecar=" + (side_ok ? "1" : "0") +
+                " ini=" + (ini_ok ? "1" : "0"));
         set_render_scale_backend(render_scale_backend_from_aa_mode(initial_mode));
         apply_aa_bridge_backend(initial_mode, "init");
     }
@@ -2216,6 +2512,37 @@ int paimon_aa_backend_preference()
     if (mode == -1 || mode == static_cast<int>(AaMode::Fsr4))
         return 1;
     return 2;
+}
+
+// 返回 -2 = 不覆盖（桥照旧读 OptiScaler.ini）；-1 = 覆盖为 Fsr/无 jitter 夹紧；
+// 0/1/2/3 = 覆盖为 DLSS/FSR4/FSR4 INT8/XeSS 对应输出。
+// 1) OptiScaler 未加载：桥 NGX 直连 NVIDIA 与 FFX 原生路径不依赖 OptiScaler.ini，
+//    输出定向跟桥当前 AA 模式（DLSS→Dlss，原生 FSR/SMAA→Fsr）。
+// 2) OptiScaler 已加载：运行期目标与其启动加载模式不同期间，实际仍是启动模式，
+//    定向跟随实际加载模式直到重启。
+int paimon_aa_bridge_output_override()
+{
+    if (!g_aa_enabled.load(std::memory_order_acquire))
+        return -2;
+    const int target = g_current_aa_mode.load(std::memory_order_acquire);
+    if (target < -1 || target > 3)
+        return -2;
+    if (!optiscaler_active())
+    {
+        if (target == 0)
+            return 0;
+        if (target == 1 || target == -1)
+            return -1;
+        return -2;
+    }
+    const int loaded = g_opti_loaded_aa_mode.load(std::memory_order_acquire);
+    if (loaded < -1 || loaded > 3)
+        return -2;
+    if (!opti_scaler_dependent_aa_mode(target))
+        return -2;
+    if (target == loaded)
+        return -2;
+    return loaded;
 }
 
 // 2026-12-22（AGENTS §二.6：DetourAttach 必须有对应 DetourDetach）：

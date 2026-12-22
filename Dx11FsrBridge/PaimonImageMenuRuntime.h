@@ -5,8 +5,9 @@
 #include <cstdint>
 #include <string>
 
-// 派蒙「图像」菜单运行时扩展：在游戏原生图像页的帧率/抗锯齿下拉里追加选项，
-// 并把选择同步到上游 bridge 的控制器（FpsUnlocker / OptiScaler）。
+// 派蒙「图像」菜单运行时扩展：在游戏原生图像页的帧率/抗锯齿下拉里追加选项。
+// 帧率同步到 FpsUnlocker；AA 由桥自带 FFX12 / NGX 后端与 OptiScaler（仅在加载时）
+// 共同承担，OptiScaler 缺席时 DLSS(NGX) 与原生 FSR 4(FFX) 仍可用。
 //
 // 门控：总开关 PaimonImageMenu + 子开关 PaimonFpsMenu / PaimonAaMenu。
 // 所有定位都基于当前游戏版本（7.3.0）的固定 RVA；序言/入口字节不符时整项关闭，
@@ -30,3 +31,14 @@ void detach_paimon_image_menu_hooks();
 // 当前 GPU/后端可用的抗锯齿选项位图（由主桥实现）：1=SMAA，2=DLSS，4=FSR 4（原生），
 // 8=FSR 4 INT8，16=XeSS。位为 0 的选项不应显示在派蒙 AA 下拉中。
 std::uint32_t paimon_aa_capability_mask();
+
+// 启动阶段（OptiScaler 读取 OptiScaler.ini 之前）的能力预判位图：用 best-effort DXGI 适配器
+// 探测 + OptiScaler 运行时文件，FFX 实际版本尚未就绪时按厂商保守处理。
+// 返回 0 = 适配器无法确认；调用方跳过归一化（OptiScaler 未加载且保存项依赖它时回退 SMAA）。
+std::uint32_t paimon_aa_startup_capability_mask();
+
+// 桥的 OptiScaler 输出定向覆盖：-2 = 不覆盖（照旧读 ini）；-1 = Fsr/无 jitter 夹紧；
+// 0/1/2/3 = DLSS/FSR 4/FSR 4 INT8/XeSS。
+//  - OptiScaler 未加载时：DLSS 直连 NGX、FSR 4 原生走 FFX，定向跟随桥当前 AA 模式；
+//  - OptiScaler 已加载且目标依赖它但与其启动加载模式不同：定向跟随实际加载模式，直到重启。
+int paimon_aa_bridge_output_override();

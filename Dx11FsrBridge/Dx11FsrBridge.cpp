@@ -774,6 +774,9 @@ static bool contains_ci(const std::wstring &hay, const wchar_t *needle); // 定�
 // 查盘并在文件未变化时反复 GetPrivateProfileStringW；文件不存在时降频为 5000ms 复查。
 static std::atomic<std::uint64_t> g_opti_ini_mtime_raw { 0 };
 static std::atomic_bool g_opti_ini_exists { false };
+// 派蒙 AA 的输出定向覆盖生效时（无 OptiScaler 时 DLSS/FFX 切换、或待重启期间）用 500ms
+// 刷新，避免沿用「ini 不存在 → 5000ms」而在无 OptiScaler 环境里跟不上菜单切换。
+static std::atomic_bool g_aa_output_override_active { false };
 
 static const std::wstring &optiscaler_ini_path()
 {
@@ -790,6 +793,20 @@ static const std::wstring &optiscaler_ini_path()
 
 static OptiOutput read_optiscaler_output_state()
 {
+    // 2026-12-22（派蒙 AA / 无 OptiScaler 构型）：OptiScaler 未加载时输出定向跟随
+    // 桥当前 AA（DLSS 直连 NGX / 原生 FSR 4 走 FFX）；OptiScaler 已加载但运行期目标与
+    // 其启动加载模式不同时，跟随实际加载模式直到重启。仅在此 500ms 限频刷新路径求值。
+    const int aa_override = paimon_aa_bridge_output_override();
+    g_aa_output_override_active.store(aa_override != -2, std::memory_order_relaxed);
+    if (aa_override != -2)
+    {
+        if (aa_override == 0)
+            return OptiOutput::Dlss;
+        if (aa_override == 3)
+            return OptiOutput::XeSS;
+        return OptiOutput::Fsr;
+    }
+
     OptiOutput out = OptiOutput::Fsr; // 默认 FSR（不干预）
     const std::wstring &ini_path = optiscaler_ini_path();
     WIN32_FILE_ATTRIBUTE_DATA fad {};
@@ -826,7 +843,11 @@ static OptiOutput opti_output_current()
 {
     const std::uint64_t now = GetTickCount64();
     const std::uint64_t last = g_opti_output_check_tick.load(std::memory_order_relaxed);
-    const std::uint64_t interval = g_opti_ini_exists.load(std::memory_order_relaxed) ? 500 : 5000;
+    const std::uint64_t interval =
+        (g_opti_ini_exists.load(std::memory_order_relaxed) ||
+         g_aa_output_override_active.load(std::memory_order_relaxed))
+            ? 500
+            : 5000;
     if (last == 0 || now - last >= interval)
     {
         g_opti_output_check_tick.store(now, std::memory_order_relaxed);
@@ -20705,13 +20726,110 @@ void final_shutdown()
 // 位定义：1=SMAA（始终可用），2=DLSS，4=FSR 4（桥自带 FFX12），8=FSR 4 INT8（OptiScaler），
 //         16=XeSS（OptiScaler）。
 // 依据：
-//   - DLSS：复用 gpu_pick::supports_dlss() 的 RTX 判据；
+//   - DLSS：复用 gpu_pick::supports_dlss() 的 RTX 判据；NGX 后端在 OptiScaler 未加载时
+//     直接使用 NVIDIA NGX，因此不依赖 OptiScaler；
 //   - FSR 4（原生）：FFX12 实际匹配到的 SDK 版本为 4.x 才可用；N 卡会回落到 3.1.x，
 //     因此不会把原生 FSR 4 显示给 N 卡；版本尚未可用时仅在 AMD 上保留（由后端再判）；
-//   - FSR 4 INT8 / XeSS：需要 OptiScaler 及其对应运行时文件，文件缺失时隐藏。
+//     桥自带 FFX12 在 OptiScaler 未加载时仍独立工作；
+//   - FSR 4 INT8 / XeSS：需要 OptiScaler 及其对应运行时文件（调用方还会按 OptiScaler
+//     是否实际加载清除这两位）。
 // 这些是**预判**：真正运行仍由各后端自身 fail-open 处理，预判错只会少一个选项。
 // ★ 必须定义在**所有匿名 namespace 之外**（与 DllMain 同理）：否则只有内部链接，
 //   PaimonImageMenuRuntime.cpp 链接时报 unresolved external symbol（2026-12-22 CI 实测）。
+static bool paimon_aa_path_exists(const std::filesystem::path &path)
+{
+    std::error_code ec;
+    return std::filesystem::exists(path, ec) && !ec;
+}
+
+static bool paimon_aa_optiscaler_installed()
+{
+    const std::filesystem::path dir = std::filesystem::path(optiscaler_ini_path()).parent_path();
+    return paimon_aa_path_exists(dir / L"OptiScaler.ini") &&
+           paimon_aa_path_exists(dir / L"OptiScaler.dll");
+}
+
+static std::uint32_t paimon_aa_optiscaler_file_bits()
+{
+    std::uint32_t bits = 0;
+    if (!paimon_aa_optiscaler_installed())
+        return bits;
+    const std::filesystem::path dir = std::filesystem::path(optiscaler_ini_path()).parent_path();
+    if (paimon_aa_path_exists(dir / L"amd_fidelityfx_upscaler_dx12.dll"))
+        bits |= 8u;
+    if (paimon_aa_path_exists(dir / L"libxess.dll") ||
+        paimon_aa_path_exists(dir / L"libxess_dx11.dll"))
+        bits |= 16u;
+    return bits;
+}
+
+static bool paimon_aa_fsr4_native_available(std::uint32_t vendor)
+{
+    const char *const matched = ffx12::matched_version_name();
+    const bool version_known = matched != nullptr && matched[0] != '?' && matched[0] != '\0';
+    return (version_known && matched[0] == '4') || (!version_known && vendor == 0x1002u);
+}
+
+// 启动期（OptiScaler 的 DllMain 之前）无法使用 D3D11 设备路由快照，只能 best-effort
+// 枚举 DXGI 适配器（按专用显存选主渲染卡）；加载器锁下 DXGI 可能失败，失败时返回 false，
+// 调用方跳过启动归一化并保留保存配置。FFX 实际版本此时也未知，按厂商保守处理。
+static bool paimon_aa_query_startup_adapter(std::uint32_t &vendor, std::uint32_t &device_id,
+                                            std::wstring &description)
+{
+    vendor = 0;
+    device_id = 0;
+    description.clear();
+    IDXGIFactory1 *factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&factory))) ||
+        factory == nullptr)
+    {
+        LOG_INFO(blog::cat::config, "paimon_aa_startup_adapter unavailable reason=factory");
+        return false;
+    }
+    IDXGIAdapter1 *best = nullptr;
+    SIZE_T best_memory = 0;
+    for (UINT index = 0;; ++index)
+    {
+        IDXGIAdapter1 *adapter = nullptr;
+        const HRESULT hr = factory->EnumAdapters1(index, &adapter);
+        if (hr == DXGI_ERROR_NOT_FOUND)
+            break;
+        if (FAILED(hr) || adapter == nullptr)
+            break;
+        DXGI_ADAPTER_DESC1 desc {};
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) &&
+            (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0)
+        {
+            if (best == nullptr || desc.DedicatedVideoMemory > best_memory)
+            {
+                if (best != nullptr)
+                    best->Release();
+                best = adapter;
+                best_memory = desc.DedicatedVideoMemory;
+                vendor = desc.VendorId;
+                device_id = desc.DeviceId;
+                description = desc.Description;
+                continue;
+            }
+        }
+        adapter->Release();
+    }
+    factory->Release();
+    const bool found = best != nullptr && vendor != 0;
+    if (best != nullptr)
+        best->Release();
+    if (!found)
+    {
+        LOG_INFO(blog::cat::config, "paimon_aa_startup_adapter unavailable reason=no_adapter");
+        return false;
+    }
+    char vendor_hex[16] {};
+    std::snprintf(vendor_hex, sizeof(vendor_hex), "0x%04X", vendor);
+    LOG_INFO(blog::cat::config, std::string("paimon_aa_startup_adapter vendor=") + vendor_hex +
+             " device=" + hex64(device_id) + " name=" + narrow(description));
+    return true;
+}
+
 std::uint32_t paimon_aa_capability_mask()
 {
     std::uint32_t mask = 1u;
@@ -20729,22 +20847,30 @@ std::uint32_t paimon_aa_capability_mask()
     if (route != nullptr && gpu_pick::supports_dlss(vendor, device_id, description))
         mask |= 2u;
 #endif
-    const char *const matched = ffx12::matched_version_name();
-    const bool version_known = matched != nullptr && matched[0] != '?' && matched[0] != '\0';
-    if ((version_known && matched[0] == '4') || (!version_known && vendor == 0x1002u))
+    if (paimon_aa_fsr4_native_available(vendor))
         mask |= 4u;
+    mask |= paimon_aa_optiscaler_file_bits();
+#if !defined(DX11FSRBRIDGE_ENABLE_NGX)
+    mask &= ~(2u | 8u | 16u);
+#endif
+    return mask;
+}
 
-    const auto exists = [](const std::filesystem::path &path)
-    {
-        std::error_code ec;
-        return std::filesystem::exists(path, ec) && !ec;
-    };
-    const std::filesystem::path opti_dir = std::filesystem::path(optiscaler_ini_path()).parent_path();
-    const bool opti_present = exists(opti_dir / L"OptiScaler.ini") && exists(opti_dir / L"OptiScaler.dll");
-    if (opti_present && exists(opti_dir / L"amd_fidelityfx_upscaler_dx12.dll"))
-        mask |= 8u;
-    if (opti_present && (exists(opti_dir / L"libxess.dll") || exists(opti_dir / L"libxess_dx11.dll")))
-        mask |= 16u;
+std::uint32_t paimon_aa_startup_capability_mask()
+{
+    std::uint32_t vendor = 0;
+    std::uint32_t device_id = 0;
+    std::wstring description;
+    if (!paimon_aa_query_startup_adapter(vendor, device_id, description))
+        return 0;
+    std::uint32_t mask = 1u;
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    if (gpu_pick::supports_dlss(vendor, device_id, description))
+        mask |= 2u;
+#endif
+    if (paimon_aa_fsr4_native_available(vendor))
+        mask |= 4u;
+    mask |= paimon_aa_optiscaler_file_bits();
 #if !defined(DX11FSRBRIDGE_ENABLE_NGX)
     mask &= ~(2u | 8u | 16u);
 #endif
