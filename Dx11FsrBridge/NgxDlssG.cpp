@@ -2463,7 +2463,7 @@ bool dispatch_dequant_mv(ID3D11DeviceContext *ctx, ID3D11Device *dev,
                     if (g_flip_device == dev)
                         g_dequant_hlsl_compile_failed = true;
                 }
-                NGX_DLSSG_LOG_ONCE(2, dlssg_dequant_mv_shader_failed,
+                NGX_DLSSG_LOG_ONCE(1, dlssg_dequant_mv_shader_failed,
                                    std::string("ngx_dlssg dequant_mv_shader_failed rc=") +
                                        std::to_string(static_cast<int>(rc)));
             }
@@ -4722,12 +4722,14 @@ void on_upscale_submit(const void *input, void *context) noexcept
         latch_disabled("set_constants_failed", static_cast<int>(r));
         return;
     }
+    bool reset_committed = false;
     {
         std::lock_guard<std::mutex> lock(g_control_mutex);
         if (!g_disabled.load(std::memory_order_relaxed) &&
             !g_exiting.load(std::memory_order_relaxed) && g_cur_token == ft)
         {
-            (void)g_temporal_reset.commit_submitted_if_epoch(reset_key, reset_dec.epoch);
+            reset_committed =
+                g_temporal_reset.commit_submitted_if_epoch(reset_key, reset_dec.epoch);
             if (cd.has_real_camera)
             {
                 (void)g_camera_history.commit_if_epoch(
@@ -4753,7 +4755,8 @@ void on_upscale_submit(const void *input, void *context) noexcept
                            std::to_string(reset_key.display_h) +
                            " sc=" + std::to_string(reset_key.sc_w) + "x" +
                            std::to_string(reset_key.sc_h) +
-                           " fmt=" + std::to_string(reset_key.sc_fmt));
+                           " fmt=" + std::to_string(reset_key.sc_fmt) +
+                           (reset_committed ? "" : " committed=0"));
         }
     }
 
