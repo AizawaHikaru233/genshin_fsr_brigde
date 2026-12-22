@@ -81,11 +81,13 @@ NativeCameraOffsets g_native_camera_offsets {};
 std::atomic_bool g_native_camera_valid { false };
 // 2026-12-23（DLSS-G 相机钩子去锁与易失寄存器保存）：托管 Camera* 经无锁 8 槽 seqlock 原子表按实例传递，
 // 避免 on_camera_enter 抢 g_inst_mutex、on_render_enter 二次加锁与渲染热路径争用。
+// 单写者前提：写方为 Unity 主线程 OnPreCull 串行调用，按槽 seq CAS 仅用于与 shutdown() 互斥，
+// 不提供多写者并发建槽表；inst/cam 使用 atomic（relaxed）避免 C++20 抽象内存模型数据竞争。
 struct AtomicCameraSlot
 {
     std::atomic_uint32_t seq { 0 }; // 偶数=稳定，奇数=写入中
-    std::uint64_t inst = 0;
-    std::uint64_t cam = 0;
+    std::atomic_uint64_t inst { 0 };
+    std::atomic_uint64_t cam { 0 };
 };
 AtomicCameraSlot g_cam_slots[8] {};
 std::atomic_uint32_t g_cam_slot_rr { 0 };
@@ -100,12 +102,14 @@ void record_managed_cam_lockfree(std::uint64_t inst, std::uint64_t cam) noexcept
         for (std::size_t i = 0; i < 8; ++i)
         {
             std::uint32_t s = g_cam_slots[i].seq.load(std::memory_order_acquire);
-            if ((s & 1u) != 0u || g_cam_slots[i].inst != inst)
+            if ((s & 1u) != 0u ||
+                g_cam_slots[i].inst.load(std::memory_order_relaxed) != inst)
                 continue;
             if (!g_cam_slots[i].seq.compare_exchange_strong(
                     s, s + 1u, std::memory_order_acq_rel, std::memory_order_acquire))
                 continue;
-            g_cam_slots[i].cam = cam;
+            std::atomic_thread_fence(std::memory_order_release);
+            g_cam_slots[i].cam.store(cam, std::memory_order_relaxed);
             g_cam_slots[i].seq.store(s + 2u, std::memory_order_release);
             return;
         }
@@ -113,13 +117,15 @@ void record_managed_cam_lockfree(std::uint64_t inst, std::uint64_t cam) noexcept
         for (std::size_t i = 0; i < 8; ++i)
         {
             std::uint32_t s = g_cam_slots[i].seq.load(std::memory_order_acquire);
-            if ((s & 1u) != 0u || g_cam_slots[i].inst != 0)
+            if ((s & 1u) != 0u ||
+                g_cam_slots[i].inst.load(std::memory_order_relaxed) != 0)
                 continue;
             if (!g_cam_slots[i].seq.compare_exchange_strong(
                     s, s + 1u, std::memory_order_acq_rel, std::memory_order_acquire))
                 continue;
-            g_cam_slots[i].inst = inst;
-            g_cam_slots[i].cam = cam;
+            std::atomic_thread_fence(std::memory_order_release);
+            g_cam_slots[i].inst.store(inst, std::memory_order_relaxed);
+            g_cam_slots[i].cam.store(cam, std::memory_order_relaxed);
             g_cam_slots[i].seq.store(s + 2u, std::memory_order_release);
             return;
         }
@@ -130,8 +136,9 @@ void record_managed_cam_lockfree(std::uint64_t inst, std::uint64_t cam) noexcept
             g_cam_slots[idx].seq.compare_exchange_strong(
                 s, s + 1u, std::memory_order_acq_rel, std::memory_order_acquire))
         {
-            g_cam_slots[idx].inst = inst;
-            g_cam_slots[idx].cam = cam;
+            std::atomic_thread_fence(std::memory_order_release);
+            g_cam_slots[idx].inst.store(inst, std::memory_order_relaxed);
+            g_cam_slots[idx].cam.store(cam, std::memory_order_relaxed);
             g_cam_slots[idx].seq.store(s + 2u, std::memory_order_release);
             return;
         }
@@ -145,11 +152,13 @@ std::uint64_t lookup_managed_cam_lockfree(std::uint64_t inst) noexcept
     for (std::size_t i = 0; i < 8; ++i)
     {
         const std::uint32_t s1 = g_cam_slots[i].seq.load(std::memory_order_acquire);
-        if ((s1 & 1u) != 0u || g_cam_slots[i].inst != inst)
+        if ((s1 & 1u) != 0u ||
+            g_cam_slots[i].inst.load(std::memory_order_relaxed) != inst)
             continue;
-        const std::uint64_t cam = g_cam_slots[i].cam;
+        const std::uint64_t cam = g_cam_slots[i].cam.load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
         const std::uint32_t s2 = g_cam_slots[i].seq.load(std::memory_order_acquire);
+        // 单写者下并发写仅来自 shutdown()：冲突时直接跳过返回 0（退回单位阵）为预期 fail-open，不自旋。
         if (s1 == s2)
             return cam;
     }
@@ -1092,17 +1101,23 @@ void shutdown()
 {
     g_size_change_cb.store(nullptr, std::memory_order_release);
     g_camera_copy_enabled.store(false, std::memory_order_release);
+    // 2026-12-22（DLSS-G 真实相机矩阵）：先阻断新读取，再清槽与非原子偏移，避免在途 stub 数据竞争。
+    g_native_camera_valid.store(false, std::memory_order_release);
     for (std::size_t i = 0; i < 8; ++i)
     {
-        g_cam_slots[i].seq.store(1u, std::memory_order_release);
-        g_cam_slots[i].inst = 0;
-        g_cam_slots[i].cam = 0;
-        g_cam_slots[i].seq.store(0u, std::memory_order_release);
+        std::uint32_t s = g_cam_slots[i].seq.load(std::memory_order_acquire);
+        if ((s & 1u) == 0u &&
+            g_cam_slots[i].seq.compare_exchange_strong(
+                s, s + 1u, std::memory_order_acq_rel, std::memory_order_acquire))
+        {
+            std::atomic_thread_fence(std::memory_order_release);
+            g_cam_slots[i].inst.store(0u, std::memory_order_relaxed);
+            g_cam_slots[i].cam.store(0u, std::memory_order_relaxed);
+            g_cam_slots[i].seq.store(s + 2u, std::memory_order_release);
+        }
+        // 槽位正被在途写方占用：不阻塞等待，进程即将终止由系统回收。
     }
     g_cam_slot_rr.store(0u, std::memory_order_relaxed);
-    // 2026-12-22（DLSS-G 真实相机矩阵）：仅置 valid=false 阻断新读取，
-    // 不在此非原子清零 g_native_camera_offsets，避免与在途 stub 数据竞争。
-    g_native_camera_valid.store(false, std::memory_order_release);
     // 释放期同样不阻塞：拿不到 g_camera_mutex 就放弃清零（进程即将终止）。
     {
         std::unique_lock<std::mutex> lock(g_camera_mutex, std::defer_lock);
