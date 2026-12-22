@@ -28,9 +28,12 @@ int paimon_aa_backend_preference();
 // 进程终止路径不需要调用（与主桥其余钩子的处置一致）。
 void detach_paimon_image_menu_hooks();
 
-// 当前 GPU/后端可用的抗锯齿选项位图（由主桥实现）：1=SMAA，2=DLSS，4=FSR 4（原生），
+// 当前 GPU/后端可用的抗锯齿选项位图（由主桥实现）：1=SMAA，2=DLSS，4=FSR（桥 FFX，总是可用），
 // 8=FSR 4 INT8，16=XeSS。位为 0 的选项不应显示在派蒙 AA 下拉中。
 std::uint32_t paimon_aa_capability_mask();
+
+// 桥 FFX 原生超分选项的显示名：按 FFX SDK 实际匹配版本返回 FSR 4 / FSR 3 / FSR 2 / FSR。
+const wchar_t *paimon_aa_fsr_label();
 
 // 启动阶段（OptiScaler 读取 OptiScaler.ini 之前）的能力预判位图：用 best-effort DXGI 适配器
 // 探测 + OptiScaler 运行时文件，FFX 实际版本尚未就绪时按厂商保守处理。

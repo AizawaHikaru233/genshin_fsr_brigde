@@ -154,11 +154,12 @@ enum class AaMode
     Xess = 3
 };
 
-// 这三种模式依赖 OptiScaler 的内部超分器；原生 FSR 4 / SMAA 走桥自带 FFX12，不在此列。
+// FSR4 INT8 / XeSS 依赖 OptiScaler 的内部超分器，切换后需 OptiScaler 内部重建才即时生效。
+// DLSS 走桥 NGX 直连 NVIDIA、原生 FSR 4 / SMAA 走桥自带 FFX12，均不依赖 OptiScaler，
+// 可即时热切换（与是否加载 OptiScaler 无关）。
 bool opti_scaler_dependent_aa_mode(int mode)
 {
-    return mode == static_cast<int>(AaMode::Dlss) ||
-           mode == static_cast<int>(AaMode::Fsr4Int8) ||
+    return mode == static_cast<int>(AaMode::Fsr4Int8) ||
            mode == static_cast<int>(AaMode::Xess);
 }
 
@@ -1834,7 +1835,7 @@ KindState build_aa_state_for_mask(std::uint32_t mask)
     if ((mask & 2u) != 0)
         add(L"DLSS", static_cast<int>(AaMode::Dlss));
     if ((mask & 4u) != 0)
-        add(L"FSR 4", static_cast<int>(AaMode::Fsr4));
+        add(paimon_aa_fsr_label(), static_cast<int>(AaMode::Fsr4));   // FSR 4 / FSR 3 / FSR 2 / FSR
     if ((mask & 8u) != 0)
         add(L"FSR 4 INT8", static_cast<int>(AaMode::Fsr4Int8));
     if ((mask & 16u) != 0)
@@ -1845,9 +1846,8 @@ KindState build_aa_state_for_mask(std::uint32_t mask)
 KindState build_aa_state()
 {
     // 2026-12-22（派蒙 AA 能力过滤）：按当前桥后端/GPU 的检测结果生成可见列表，
-    // 不可用的超分技术不进入下拉。例如 N 卡上原生 FFX FSR 4 回落到 FSR 3.1.x ⇒ 隐藏；
-    // FSR 4 INT8 / XeSS 仅在 OptiScaler 实际运行时才显示；DLSS(NGX) / FSR 4(FFX)
-    // 由桥后端直接实现，OptiScaler 不在时仍保留。
+    // 不可用的超分技术不进入下拉。SMAA / DLSS / 原生 FSR（桥 FFX，标签随实际版本 FSR 4/3/2）
+    // 由桥后端直接实现，OptiScaler 不在时仍保留；FSR 4 INT8 / XeSS 仅在 OptiScaler 实际运行时显示。
     const bool opti_active = optiscaler_active();
     g_aa_opti_present.store(opti_active, std::memory_order_release);
     if (opti_active &&
@@ -2216,45 +2216,54 @@ void handle_value_changed(void *ctx, int index, int kind, void *method, ValueCha
                 log_msg("aa_optiscaler_restart_required source=aa_pick loaded=" +
                         std::to_string(g_opti_loaded_aa_mode.load(std::memory_order_acquire)) +
                         " requested=" + std::to_string(mode));
-            const RenderScaleBackend new_backend = render_scale_backend_from_aa_mode(mode);
-            const int target_scale_index = switch_render_scale_backend(new_backend);
-            if (g_render_scale_dropdown != nullptr)
+            // 2026-12-22（问题1）：SMAA 是纯后处理抗锯齿、不涉及超分；选 SMAA 时不动渲染精度行，
+            // 渲染精度保持游戏原生语义，桥不再联动标签/档位/标题。DLSS / FSR4 / FSR4 INT8 / XeSS 才联动。
+            if (mode != -1)
             {
-                int scale_index = target_scale_index;
-                if (scale_index < 0)
+                const RenderScaleBackend new_backend = render_scale_backend_from_aa_mode(mode);
+                const int target_scale_index = switch_render_scale_backend(new_backend);
+                if (g_render_scale_dropdown != nullptr)
                 {
-                    std::int32_t current = -1;
-                    if (read_value(reinterpret_cast<const void *>(
-                                       reinterpret_cast<std::uintptr_t>(g_render_scale_dropdown) + 0x100),
-                                   current) &&
-                        current >= 0)
-                        scale_index = current;
+                    int scale_index = target_scale_index;
+                    if (scale_index < 0)
+                    {
+                        std::int32_t current = -1;
+                        if (read_value(reinterpret_cast<const void *>(
+                                           reinterpret_cast<std::uintptr_t>(g_render_scale_dropdown) + 0x100),
+                                       current) &&
+                            current >= 0)
+                            scale_index = current;
+                    }
+                    if (scale_index >= 0)
+                    {
+                        // 即使下标不变（如 DLAA → FSR Native AA，均为 1.0）也重新 SetValue；
+                        // 游戏同值时不会重跑 value_changed，因此再直接刷新 captionText。
+                        select_render_scale_dropdown_native(g_render_scale_dropdown, scale_index);
+                        const std::wstring before = read_render_scale_caption_text();
+                        const std::wstring label = render_scale_label_for_index(scale_index);
+                        const bool caption_set = set_render_scale_caption_text(label);
+                        const std::wstring after = read_render_scale_caption_text();
+                        log_msg("aa_auto_render_scale index=" + std::to_string(scale_index) +
+                                " changed=" + (target_scale_index >= 0 ? "1" : "0") +
+                                " caption=" + (caption_set ? "1" : "0") +
+                                " before=" + wide_to_utf8(before) +
+                                " after=" + wide_to_utf8(after) +
+                                " label=" + wide_to_utf8(label));
+                    }
+                    else if (g_refresh_dropdown != nullptr)
+                    {
+                        g_refresh_dropdown(g_render_scale_dropdown, nullptr);
+                        log_line("aa_render_scale_caption_refresh");
+                    }
                 }
-                if (scale_index >= 0)
+                else
                 {
-                    // 即使下标不变（如 DLAA → FSR Native AA，均为 1.0）也重新 SetValue；
-                    // 游戏同值时不会重跑 value_changed，因此再直接刷新 captionText。
-                    select_render_scale_dropdown_native(g_render_scale_dropdown, scale_index);
-                    const std::wstring before = read_render_scale_caption_text();
-                    const std::wstring label = render_scale_label_for_index(scale_index);
-                    const bool caption_set = set_render_scale_caption_text(label);
-                    const std::wstring after = read_render_scale_caption_text();
-                    log_msg("aa_auto_render_scale index=" + std::to_string(scale_index) +
-                            " changed=" + (target_scale_index >= 0 ? "1" : "0") +
-                            " caption=" + (caption_set ? "1" : "0") +
-                            " before=" + wide_to_utf8(before) +
-                            " after=" + wide_to_utf8(after) +
-                            " label=" + wide_to_utf8(label));
-                }
-                else if (g_refresh_dropdown != nullptr)
-                {
-                    g_refresh_dropdown(g_render_scale_dropdown, nullptr);
-                    log_line("aa_render_scale_caption_refresh");
+                    log_line("aa_auto_render_scale_ui_missing");
                 }
             }
             else
             {
-                log_line("aa_auto_render_scale_ui_missing");
+                log_msg("aa_render_scale_untouched source=aa_pick reason=smaa");
             }
             // original 可能把 dropDown 的显示值改回原生下标；恢复成本菜单的可见项。
             set_selected_dropdown(state.dropdown, index);
@@ -2420,6 +2429,22 @@ void initialize_paimon_image_menu(HMODULE bridge_module, paimon_image_menu_log_f
         int initial_mode = side_ok ? side_mode : (ini_ok ? ini_mode : -1);
         if (initial_mode < -1 || initial_mode > 3)
             initial_mode = -1;
+        // 2026-12-22（默认策略）：从未通过派蒙菜单选择过（无 sidecar）且没有可迁移的
+        // 显式超分配置（ini 为 auto/SMAA 或缺失）时，按 GPU 能力选默认：
+        //   RTX → DLSS（桥 NGX 直连 NVIDIA）；非 RTX（A 卡/GTX）→ FSR4（桥 FFX，非 A 卡回落 FSR3.x）。
+        // 用户显式选过 SMAA（sidecar 存在且 mode=-1）时不会走这里，尊重用户选择。
+        if (!side_ok && initial_mode == -1)
+        {
+            const std::uint32_t startup_mask = paimon_aa_startup_capability_mask();
+            if (startup_mask != 0 && (startup_mask & 2u) != 0)
+                initial_mode = static_cast<int>(AaMode::Dlss);
+            else if (startup_mask != 0)
+                initial_mode = static_cast<int>(AaMode::Fsr4);
+            else
+                initial_mode = -1;
+            log_msg("aa_startup_default mode=" + std::to_string(initial_mode) +
+                    " mask=" + std::to_string(startup_mask));
+        }
         bool normalized = false;
         if (initial_mode != -1)
         {

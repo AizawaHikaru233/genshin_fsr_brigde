@@ -20763,11 +20763,21 @@ static std::uint32_t paimon_aa_optiscaler_file_bits()
     return bits;
 }
 
-static bool paimon_aa_fsr4_native_available(std::uint32_t vendor)
+// 桥 FFX12 后端自带 4→3→2 回落链，任何显卡都能跑（RDNA4/3=F SR4，RDNA2=4.0.2c 模型，
+// 其余回落 FSR3.1/FSR2.x）。所以原生 FSR 超分选项总是可用，只有菜单标签按实际匹配版本变化。
+const wchar_t *paimon_aa_fsr_label()
 {
     const char *const matched = ffx12::matched_version_name();
-    const bool version_known = matched != nullptr && matched[0] != '?' && matched[0] != '\0';
-    return (version_known && matched[0] == '4') || (!version_known && vendor == 0x1002u);
+    if (matched != nullptr && matched[0] != '?' && matched[0] != '\0')
+    {
+        if (matched[0] == '4')
+            return L"FSR 4";
+        if (matched[0] == '3')
+            return L"FSR 3";
+        if (matched[0] == '2')
+            return L"FSR 2";
+    }
+    return L"FSR";
 }
 
 // 启动期（OptiScaler 的 DllMain 之前）无法使用 D3D11 设备路由快照，只能 best-effort
@@ -20847,8 +20857,7 @@ std::uint32_t paimon_aa_capability_mask()
     if (route != nullptr && gpu_pick::supports_dlss(vendor, device_id, description))
         mask |= 2u;
 #endif
-    if (paimon_aa_fsr4_native_available(vendor))
-        mask |= 4u;
+    mask |= 4u; // 桥 FFX 后端总是可用（回落链），标签由 paimon_aa_fsr_label() 反映实际版本
     mask |= paimon_aa_optiscaler_file_bits();
 #if !defined(DX11FSRBRIDGE_ENABLE_NGX)
     mask &= ~(2u | 8u | 16u);
@@ -20868,8 +20877,7 @@ std::uint32_t paimon_aa_startup_capability_mask()
     if (gpu_pick::supports_dlss(vendor, device_id, description))
         mask |= 2u;
 #endif
-    if (paimon_aa_fsr4_native_available(vendor))
-        mask |= 4u;
+    mask |= 4u; // 桥 FFX 后端总是可用（回落链）
     mask |= paimon_aa_optiscaler_file_bits();
 #if !defined(DX11FSRBRIDGE_ENABLE_NGX)
     mask &= ~(2u | 8u | 16u);
