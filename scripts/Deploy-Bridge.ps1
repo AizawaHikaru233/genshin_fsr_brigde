@@ -93,8 +93,8 @@ $configValues = [ordered]@{
     'DrawEntryFilterCanary'     = '64'  # 保险抽样：每 64 个非 3 绘制放行 1 个（默认）
     # ---- 4. 传输与性能 / Transport & performance ----
     'Ffx12GpuInterop'           = '1'
-    'Ffx12D3D12SwapChain'       = '0'   # 2026-12-20：共享 BackBuffer D3D12 Flip SwapChain 代理（Phase 1 帧生成前置，默认 0）
-    'Ffx12FrameGen'             = '0'   # 2026-12-20：原生 FidelityFX 帧生成（Phase 2A，默认 0；隐含启用 D3D12 交换链代理）
+    'Ffx12D3D12SwapChain'       = '0'   # 共享 BackBuffer D3D12 代理（默认 0）；开启会隐式将 ngx 切到 Ngx12Backend（NgxZeroCopy 无效）且 NgxReflex Phase 1 不触发
+    'Ffx12FrameGen'             = '0'   # 原生 FidelityFX 帧生成（默认 0；隐含 D3D12 代理交换链；与 NgxDlssg=on 互斥）
     'Fsr2FastStateTracking'     = '1'   # 学到目标 PS hash 后旁路状态镜像钩子（必须为 1）
     # ---- 5. 画面参数（已按本游戏调优，勿改）/ Frame parameters ----
     # 运动解码：**必须为 1**。2026-09-18 实测 Ffx12MotionDecode=0（raw 变体）会**大幅加剧闪烁**
@@ -151,7 +151,7 @@ $configValues = [ordered]@{
     'NgxUseReactiveMask'        = '0'
     'NgxDepthScale'             = '1.0' # 深度提取归一化倍数（b0.x）。1.0 = 不改行为（默认）；>0 且 <=64。是否要非 1.0 需实机 A/B
     'NgxLogLevel'               = '1'   # 0=全关 1=error（默认，取证行已可见）2=info 3=debug
-    'NgxPassthrough'            = '0'
+    'NgxPassthrough'            = '0'   # 1 = 两个 NGX 后端均跳过初始化与建 feature（不做超分），并自动强制 Ffx12FailClosed=0
     'NgxProvider'               = 'auto' # NGX 实现来源：auto（默认）/ nvidia / external（非 N 卡经 OptiScaler）
     'NgxCrossKeyReuse'          = '1'   # 1 = key 变化但尺寸/格式全等时复用实例（消除角色界面切换 ~500ms 卡顿）；0 = 每次切换都销毁重建
     'NgxPqChain'                = '1'   # 1 = 真实 HDR10 交换链下启用 GPU PQ↔FP16 线性链（SDR 自动旁路；启用时为 DLSS 置 IsHDR|AutoExposure）
