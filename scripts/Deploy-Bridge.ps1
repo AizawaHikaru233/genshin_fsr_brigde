@@ -72,9 +72,9 @@ $routes = @()
 #      掐断该功能的现场样本通道；键缺失时代码内建缺省 0，故不写也安全。
 #    · RenderScaleScales —— 9 档自定义渲染精度（可经 ini 或安装器修改）；绝不能每次部署写死默认值盖子用户自定义，
 #      仅当目标 ini 缺失该键时由 Set-IniValueIfMissing 补写默认 0.5,0.6,0.7,0.8,0.9,1.0,1.2,1.5,2.0。
-#    · NgxReflex / NgxDlssg —— NGX 侧 opt-in 键（默认 off）：写死会抹掉用户手改的 on/boost；与
+#    · NgxReflex / NgxDlssg —— NGX 侧开关键（NgxReflex 默认 on，NgxDlssg 默认 off）：写死会抹掉用户手改的 on/boost；与
 #      RenderScaleScales 相同改用 Set-IniValueIfMissing（沿用既有全文件扫键实现：目标 ini 已有该键即不动，
-#      缺键才补写 off 到 [Dx11FsrBridge] 段）；当前 opt-in 例外为 NgxReflex 与 NgxDlssg 两项。
+#      缺键才补写默认值到 [Dx11FsrBridge] 段）；当前例外为 NgxReflex（默认 on）与 NgxDlssg（默认 off）两项。
 $configValues = [ordered]@{
     # ---- 1. 核心功能 / Core features ----
     'Enabled'                   = '1'
@@ -93,7 +93,7 @@ $configValues = [ordered]@{
     'DrawEntryFilterCanary'     = '64'  # 保险抽样：每 64 个非 3 绘制放行 1 个（默认）
     # ---- 4. 传输与性能 / Transport & performance ----
     'Ffx12GpuInterop'           = '1'
-    'Ffx12D3D12SwapChain'       = '0'   # 共享 BackBuffer D3D12 代理（默认 0）；开启会隐式将 ngx 切到 Ngx12Backend（NgxZeroCopy 无效）且 NgxReflex Phase 1 不触发
+    'Ffx12D3D12SwapChain'       = '0'   # 共享 BackBuffer D3D12 代理（默认 0）；开启会隐式将 ngx 切到 Ngx12Backend（NgxZeroCopy 无效）NgxReflex 经代理路径挂载
     'Ffx12FrameGen'             = '0'   # 原生 FidelityFX 帧生成（默认 0；隐含 D3D12 代理交换链；与 NgxDlssg=on 互斥）
     'Fsr2FastStateTracking'     = '1'   # 学到目标 PS hash 后旁路状态镜像钩子（必须为 1）
     # ---- 5. 画面参数（已按本游戏调优，勿改）/ Frame parameters ----
@@ -334,7 +334,7 @@ foreach ($route in $routes) {
         Copy-Item -LiteralPath $ini -Destination (Join-Path $dir "Dx11FsrBridge.ini.bak-$stamp") -Force
         foreach ($k in $configValues.Keys) { Set-IniValue -Path $ini -Key $k -Value $configValues[$k] }
         Set-IniValueIfMissing -Path $ini -Key 'RenderScaleScales' -Value '0.5,0.6,0.7,0.8,0.9,1.0,1.2,1.5,2.0'
-        Set-IniValueIfMissing -Path $ini -Key 'NgxReflex' -Value 'off'
+        Set-IniValueIfMissing -Path $ini -Key 'NgxReflex' -Value 'on'
         Set-IniValueIfMissing -Path $ini -Key 'NgxDlssg' -Value 'off'
         $added = Add-LogSection -Path $ini
         # 重置模板同步（否则 FufuLauncher 的 reset_file 会把配置打回没有探针的版本）
@@ -342,7 +342,7 @@ foreach ($route in $routes) {
             Copy-Item -LiteralPath $defIni -Destination "$defIni.bak-$stamp" -Force
             foreach ($k in $configValues.Keys) { Set-IniValue -Path $defIni -Key $k -Value $configValues[$k] }
             Set-IniValueIfMissing -Path $defIni -Key 'RenderScaleScales' -Value '0.5,0.6,0.7,0.8,0.9,1.0,1.2,1.5,2.0'
-            Set-IniValueIfMissing -Path $defIni -Key 'NgxReflex' -Value 'off'
+            Set-IniValueIfMissing -Path $defIni -Key 'NgxReflex' -Value 'on'
             Set-IniValueIfMissing -Path $defIni -Key 'NgxDlssg' -Value 'off'
             [void](Add-LogSection -Path $defIni)
             $cfgNote = if ($added) { 'config 已改（含新增 [Log] 段）+ default_config 同步' } else { 'config 已改 + default_config 同步' }

@@ -223,17 +223,13 @@ struct ConflictDecision
     ConflictReason reason = ConflictReason::None;
 };
 
-// 优先级：Streamline DLL > OptiScaler FG Enabled > FGOutput 非空且非 auto/nofg > FramerateLimit 正值。
+// 2026-12-23（NgxReflex 默认挂载）：仅在 Streamline 存在时退让（由 Streamline 接管 Reflex）。
+// OptiScaler 的 FG / FGOutput / FramerateLimit 不再触发退让：OptiScaler / fakenvapi 需要截获
+// 游戏侧 NVAPI Reflex 调用（标记与休眠）来驱动 FSR-FG / XeLL / Anti-Lag 2 节奏与超分识别。
 inline ConflictDecision decide_conflict(const ConflictProbe &probe) noexcept
 {
     if (probe.streamline_present)
         return {true, ConflictReason::Streamline};
-    if (probe.optiscaler_fg_enabled)
-        return {true, ConflictReason::OptiscalerFg};
-    if (probe.optiscaler_fg_output_active)
-        return {true, ConflictReason::OptiscalerFgOutput};
-    if (probe.optiscaler_framerate_limit)
-        return {true, ConflictReason::OptiscalerFramerateLimit};
     return {false, ConflictReason::None};
 }
 
@@ -495,7 +491,9 @@ void set_conflict_probe(ConflictProbeFn probe) noexcept;
 // 2026-12-20（Stage B）：DLSS-G（Streamline）激活接管后让 NgxReflex 退让（幂等、可在锁外调用）。
 void set_yielded() noexcept;
 
-void on_present_pre(void *swapchain) noexcept;
+// 2026-12-23（NgxReflex 默认挂载 + 代理交换链接入）：explicit_device 非空时直接绑定该设备
+// （代理交换链路径传入 ID3D12Device*）；为空时从 swapchain 依次探测 D3D11 / D3D12 设备。
+void on_present_pre(void *swapchain, void *explicit_device = nullptr) noexcept;
 void on_present_post(void *swapchain, std::int32_t present_hr) noexcept;
 void on_upscale_submit() noexcept;
 void on_resize(void *swapchain) noexcept;

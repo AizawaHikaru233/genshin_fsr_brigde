@@ -764,6 +764,9 @@ namespace d3d12_proxy
                 if (sl && m_cb.streamline.on_state_post != nullptr)
                     m_cb.streamline.on_state_post(m_cb.streamline.user, this, SUCCEEDED(hr),
                                                   post_w, post_h, post_fmt);
+                // 2026-12-23（NgxReflex 默认挂载）：非 Streamline 代理交换链重建后通知 Reflex 重绑设备。
+                if (!sl && m_cb.on_sync_resize != nullptr)
+                    m_cb.on_sync_resize(this);
                 return hr;
             }
 
@@ -1701,6 +1704,10 @@ namespace d3d12_proxy
                         ? m_real_sc->Present1(0, DXGI_PRESENT_TEST, params)
                         : m_real_sc->Present(0, DXGI_PRESENT_TEST);
                 }
+                // 2026-12-23（NgxReflex 默认挂载）：非 Streamline 路径在锁外预先激活/发送 Reflex 帧起始标记；
+                // DXGI_PRESENT_TEST 探测请求已在前方早退，不进入 Reflex 帧边界。
+                if (m_cb.on_sync_present_pre != nullptr && m_d12_dev)
+                    m_cb.on_sync_present_pre(this, m_d12_dev.Get());
 
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                 const UINT64 prof_n =
@@ -1734,6 +1741,19 @@ namespace d3d12_proxy
 #endif
 
                 HRESULT hr = S_OK;
+                // 2026-12-23（NgxReflex 默认挂载）：局部 guard 位于 m_mutex 块外层，
+                // 保证任何路径（含早退失败）都先释放 m_mutex 再在锁外闭合 Reflex 帧并执行 Sleep。
+                struct SyncPostGuard
+                {
+                    SwapChainProxy *self;
+                    HRESULT *hr_value;
+                    ~SyncPostGuard()
+                    {
+                        if (self->m_cb.on_sync_present_post != nullptr)
+                            self->m_cb.on_sync_present_post(
+                                self, static_cast<std::int32_t>(*hr_value));
+                    }
+                } sync_post_guard { this, &hr };
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
@@ -1742,7 +1762,10 @@ namespace d3d12_proxy
                     if (!m_real_sc || !m_present_queue || !m_fence12_d11 || !m_fence11_d11 ||
                         !m_fence12_d12 || !m_fence11_d12 || !m_d11_ctx || !m_d11_ctx4 ||
                         !m_bb_d11 || !m_bb_d12 || m_real_bbs.empty())
-                        return E_FAIL;
+                    {
+                        hr = E_FAIL;
+                        return hr;
+                    }
 
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
                     // 2026-12-20（Phase 2A 延迟建上下文）：启动期连续经历 CreateSwapChain -> SetColorSpace1 -> ResizeBuffers，
@@ -1766,7 +1789,10 @@ namespace d3d12_proxy
 #endif
                     const UINT64 v1 = ++m_d11_fence_val;
                     if (FAILED(m_d11_ctx4->Signal(m_fence11_d11.Get(), v1)))
-                        return E_FAIL;
+                    {
+                        hr = E_FAIL;
+                        return hr;
+                    }
                     m_d11_ctx->Flush();
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                     if (prof_sample)
@@ -1776,7 +1802,10 @@ namespace d3d12_proxy
                     }
 #endif
                     if (FAILED(m_present_queue->Wait(m_fence12_d11.Get(), v1)))
-                        return E_FAIL;
+                    {
+                        hr = E_FAIL;
+                        return hr;
+                    }
 
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
                     const bool run_fg = (m_fg_ctx != nullptr && m_fg_api.configure != nullptr &&

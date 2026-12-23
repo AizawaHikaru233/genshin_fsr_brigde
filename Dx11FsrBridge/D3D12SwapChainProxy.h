@@ -95,6 +95,11 @@ namespace d3d12_proxy
         bool enable_frame_gen = false;
         std::wstring fg_dll_dir;
         StreamlineHooks streamline {};
+        // 2026-12-23（NgxReflex 默认挂载）：非 Streamline 路径的锁外 Reflex 回调；
+        // 默认全空 ⇒ 未启用 Reflex 时与既有路径零差异。
+        void (*on_sync_present_pre)(void *proxy, ID3D12Device *d12_device) = nullptr;
+        void (*on_sync_present_post)(void *proxy, std::int32_t present_hr) = nullptr;
+        void (*on_sync_resize)(void *proxy) = nullptr;
     };
 
     struct CreateResult

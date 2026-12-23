@@ -5187,12 +5187,12 @@ void load_config()
     ngx::set_refuse_unsupported(ngx_refuse != 0);
     ngx12::set_refuse_unsupported(ngx_refuse != 0);
 
-    // ---- NgxReflex（2026-12-20 增；默认 off）：NVIDIA Reflex 低延迟（仅 NGX 后端）----
-    // 缺键走默认 L"off"（不告警）；显式空值/非法值/超长截断回退 off 并写入 pending_warnings。
+    // ---- NgxReflex（2026-12-20 增；2026-12-23 默认 on）：NVIDIA Reflex 低延迟（仅 NGX 后端）----
+    // 缺键走默认 L"on"（不告警）；显式空值/非法值/超长截断回退 off 并写入 pending_warnings。
     {
         wchar_t reflex_buf[64] {};
         const DWORD reflex_len = GetPrivateProfileStringW(
-            L"Dx11FsrBridge", L"NgxReflex", L"off", reflex_buf,
+            L"Dx11FsrBridge", L"NgxReflex", L"on", reflex_buf,
             static_cast<DWORD>(std::size(reflex_buf)), config_path.c_str());
         const bool reflex_truncated =
             static_cast<std::size_t>(reflex_len) >= std::size(reflex_buf) - 1;
@@ -11279,42 +11279,14 @@ std::vector<std::filesystem::path> optiscaler_ini_candidates()
 
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
 // 2026-12-20（NGX Reflex Phase 1）：仅首次激活时由 NgxReflex 运行时调用一次，不在每帧热路径
-// 做文件 I/O。任一候选 OptiScaler.ini 命中 FG 启用 / 非安全 FGOutput / 正值限帧即退让。
+// 做文件 I/O。2026-12-23（NgxReflex 默认挂载）：仅 Streamline 存在时退让；
+// OptiScaler 的 FG / FGOutput / FramerateLimit 不再退让，以便 fakenvapi 截获 Reflex 标记与休眠。
 ngx_reflex::ConflictProbe optiscaler_reflex_conflict_probe()
 {
     ngx_reflex::ConflictProbe probe;
     probe.streamline_present =
         GetModuleHandleW(L"sl.dlss_g.dll") != nullptr ||
         GetModuleHandleW(L"sl.reflex.dll") != nullptr;
-
-    wchar_t buf[64] {};
-    for (const std::filesystem::path &ini_path : optiscaler_ini_candidates())
-    {
-        std::error_code error;
-        if (!std::filesystem::exists(ini_path, error))
-            continue;
-
-        DWORD len = GetPrivateProfileStringW(
-            L"FrameGen", L"Enabled", L"", buf, static_cast<DWORD>(std::size(buf)),
-            ini_path.c_str());
-        if (ngx_reflex::parse_optiscaler_fg_enabled(
-                buf, static_cast<std::size_t>(len), std::size(buf)))
-            probe.optiscaler_fg_enabled = true;
-
-        len = GetPrivateProfileStringW(
-            L"FrameGen", L"FGOutput", L"", buf, static_cast<DWORD>(std::size(buf)),
-            ini_path.c_str());
-        if (ngx_reflex::parse_optiscaler_fg_output_active(
-                buf, static_cast<std::size_t>(len), std::size(buf)))
-            probe.optiscaler_fg_output_active = true;
-
-        len = GetPrivateProfileStringW(
-            L"Framerate", L"FramerateLimit", L"0", buf, static_cast<DWORD>(std::size(buf)),
-            ini_path.c_str());
-        if (ngx_reflex::parse_optiscaler_framerate_limit(
-                buf, static_cast<std::size_t>(len), std::size(buf)))
-            probe.optiscaler_framerate_limit = true;
-    }
     return probe;
 }
 #endif
@@ -18322,9 +18294,9 @@ void update_swapchain_backbuffer_resources(IDXGISwapChain *swapchain)
 // 2026-12-04（OPEN-ISSUES §9 裁决）：发布构建按设计不默认安装 Present 钩子（零 Present 热路径
 // 开销，异步交叠已在下帧 dispatch 内完成）；上述诊断功能（present_probe / fsr2_runtime_status /
 // tone_map_hdr_backbuffer_to_sdr / final_scene_probe）仅在诊断构建按需启用；发布构建仅由下方
-// NgxReflex opt-in 按需启用。
+// NgxReflex（2026-12-23 起默认 on）按需启用。
 // 2026-12-20（NgxReflex Phase 1）：NgxReflex=on/boost 且 ffx12::backend()==Ngx 时也启用 Present
-// 钩子（发 Reflex PCL 标记与 NvAPI_D3D_Sleep）；off 或非 Ngx 后端仍为 false。
+// 钩子（发 Reflex 延迟标记与 NvAPI_D3D_Sleep）；off 或非 Ngx 后端仍为 false。
 bool swapchain_present_hook_needed()
 {
     if (g_config.hook_present || g_config.final_scene_probe || g_config.final_scene_snapshot ||
@@ -19168,6 +19140,22 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                 ngx12::set_external_d3d12_device(nullptr);
 #endif
             };
+            // 2026-12-23（NgxReflex 默认挂载）：ngx 后端下将非 Streamline 代理交换链接入 Reflex；
+            // 回调均锁外调用，代理路径直接传入 D3D12 设备供 NVAPI/fakenvapi 绑定。
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+            cb.on_sync_present_pre = [](void *proxy, ID3D12Device *d12_dev) {
+                if (ffx12::backend() == ffx12::BackendKind::Ngx)
+                    ngx_reflex::on_present_pre(proxy, d12_dev);
+            };
+            cb.on_sync_present_post = [](void *proxy, std::int32_t present_hr) {
+                if (ffx12::backend() == ffx12::BackendKind::Ngx)
+                    ngx_reflex::on_present_post(proxy, present_hr);
+            };
+            cb.on_sync_resize = [](void *proxy) {
+                if (ffx12::backend() == ffx12::BackendKind::Ngx)
+                    ngx_reflex::on_resize(proxy);
+            };
+#endif
             bool dlssg_streamline_allowed = false;
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
             if (g_config.ngx_dlssg_on)
