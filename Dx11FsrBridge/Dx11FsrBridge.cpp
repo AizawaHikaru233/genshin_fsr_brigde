@@ -14301,6 +14301,12 @@ bool try_fsr2_translation_draw(
             // 未消费 token 在 250ms 内一直有效，留着会污染后续的 draw→实例匹配。
             if (take_inst != 0 && take_inst != match_inst)
             {
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+                // 2026-12-24（重叠期 UIAlpha 捕获）：把非接管实例本帧输出记为同一 Present 帧内的可接受备选，
+                // 避免切场景重叠期丢弃 UIAlpha 导致 Streamline 反复切 Preset；无 D3D 调用、不增配置键。
+                ngx_dlssg::note_passthrough_output(
+                    reinterpret_cast<const void *>(static_cast<std::uintptr_t>(draw_out_ptr)));
+#endif
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                 ++st->acc_pass_not_taker; // 【仅诊断】② 未被选中 ⇒ 放行原生（按实例记账）
 #endif

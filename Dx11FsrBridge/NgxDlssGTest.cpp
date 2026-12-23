@@ -2492,6 +2492,206 @@ void test_p1_present_liveness()
     }
 }
 
+// 2026-12-24（重叠期 passthrough 输出备选）：UiExpectedOutputs 纯逻辑判据边界全覆盖。
+void test_ui_expected_outputs()
+{
+    using ngx_dlssg::UiExpectedOutputs;
+
+    int a = 0;
+    int b = 0;
+    int c = 0;
+    int x = 0;
+    int y = 0;
+
+    // 1) 默认构造：无主/备选，nullptr 恒不匹配，任意指针不匹配。
+    {
+        UiExpectedOutputs out {};
+        CHECK(!out.any());
+        CHECK(!out.matches(nullptr));
+        CHECK(!out.matches(&a));
+        CHECK_EQ(out.alt_count, 0u);
+        CHECK(out.primary == nullptr);
+    }
+
+    // 2) set_primary：匹配主指针、不匹配无关指针/nullptr；set_primary(nullptr) 仅清主指针。
+    {
+        UiExpectedOutputs out {};
+        out.set_primary(&a);
+        CHECK(out.any());
+        CHECK(out.matches(&a));
+        CHECK(!out.matches(&b));
+        CHECK(!out.matches(nullptr));
+        CHECK_EQ(out.alt_count, 0u);
+
+        out.set_primary(nullptr);
+        CHECK(!out.any());
+        CHECK(!out.matches(&a));
+        CHECK(!out.matches(nullptr));
+        CHECK(out.primary == nullptr);
+    }
+
+    // 3) add_alt：同时接受主/备选；无主指针仅备选时 any() 为真且只匹配备选；
+    //    set_primary(nullptr) 仅清主指针、保留已有备选。
+    {
+        UiExpectedOutputs out {};
+        out.set_primary(&a);
+        out.add_alt(&b);
+        CHECK(out.matches(&a));
+        CHECK(out.matches(&b));
+        CHECK(!out.matches(&c));
+        CHECK_EQ(out.alt_count, 1u);
+
+        UiExpectedOutputs alts_only {};
+        alts_only.add_alt(&b);
+        CHECK(alts_only.any());
+        CHECK(alts_only.primary == nullptr);
+        CHECK(alts_only.matches(&b));
+        CHECK(!alts_only.matches(&a));
+        CHECK(!alts_only.matches(nullptr));
+        CHECK_EQ(alts_only.alt_count, 1u);
+
+        UiExpectedOutputs keep_alts {};
+        keep_alts.set_primary(&a);
+        keep_alts.add_alt(&b);
+        keep_alts.set_primary(nullptr);
+        CHECK(keep_alts.any());
+        CHECK(!keep_alts.matches(&a));
+        CHECK(keep_alts.matches(&b));
+        CHECK_EQ(keep_alts.alt_count, 1u);
+    }
+
+    // 4) add_alt 忽略 nullptr、主指针重复、备选重复（alt_count 不增）。
+    {
+        UiExpectedOutputs out {};
+        out.set_primary(&a);
+        out.add_alt(nullptr);
+        CHECK_EQ(out.alt_count, 0u);
+        out.add_alt(&a);
+        CHECK_EQ(out.alt_count, 0u);
+
+        out.add_alt(&b);
+        CHECK_EQ(out.alt_count, 1u);
+        out.add_alt(&b);
+        CHECK_EQ(out.alt_count, 1u);
+        out.add_alt(nullptr);
+        CHECK_EQ(out.alt_count, 1u);
+        CHECK(out.matches(&a));
+        CHECK(out.matches(&b));
+        CHECK(!out.matches(&c));
+    }
+
+    // 5) 槽上限 kMaxAlts：满槽后加第 kMaxAlts+1 个被忽略；满槽重复插入已有项不增计数。
+    {
+        int slots[UiExpectedOutputs::kMaxAlts + 1] = {};
+        UiExpectedOutputs out {};
+        for (std::size_t i = 0; i < UiExpectedOutputs::kMaxAlts; ++i)
+        {
+            out.add_alt(&slots[i]);
+            CHECK_EQ(out.alt_count, i + 1);
+        }
+        CHECK_EQ(out.alt_count, UiExpectedOutputs::kMaxAlts);
+        CHECK(!out.matches(&slots[UiExpectedOutputs::kMaxAlts]));
+        out.add_alt(&slots[UiExpectedOutputs::kMaxAlts]);
+        CHECK_EQ(out.alt_count, UiExpectedOutputs::kMaxAlts);
+        CHECK(!out.matches(&slots[UiExpectedOutputs::kMaxAlts]));
+        for (std::size_t i = 0; i < UiExpectedOutputs::kMaxAlts; ++i)
+            CHECK(out.matches(&slots[i]));
+        out.add_alt(&slots[0]);
+        CHECK_EQ(out.alt_count, UiExpectedOutputs::kMaxAlts);
+    }
+
+    // 6) 反向顺序：先 add_alt(&x) 再 set_primary(&y)（同帧 passthrough 先于 submit）；
+    //    set_primary(&c) 仅改主指针、保留已有备选。
+    {
+        UiExpectedOutputs out {};
+        out.add_alt(&x);
+        out.set_primary(&y);
+        CHECK(out.matches(&x));
+        CHECK(out.matches(&y));
+        CHECK_EQ(out.alt_count, 1u);
+
+        out.set_primary(&c);
+        CHECK(out.matches(&c));
+        CHECK(out.matches(&x));
+        CHECK(!out.matches(&y));
+        CHECK_EQ(out.alt_count, 1u);
+    }
+
+    // 7) 整体复制快照（复制构造与默认构造后赋值，对应锁内快照锁外比较）：
+    //    修改/清空源后快照保持原匹配结果与原 alt_count。
+    {
+        UiExpectedOutputs src {};
+        src.set_primary(&a);
+        src.add_alt(&b);
+        src.add_alt(&c);
+
+        UiExpectedOutputs snap = src;
+        UiExpectedOutputs snap2 {};
+        snap2 = src;
+
+        src.clear_all();
+        src.add_alt(&x);
+        CHECK(!src.matches(&a));
+        CHECK(src.matches(&x));
+        CHECK_EQ(src.alt_count, 1u);
+
+        CHECK(snap.matches(&a));
+        CHECK(snap.matches(&b));
+        CHECK(snap.matches(&c));
+        CHECK(!snap.matches(&x));
+        CHECK(!snap.matches(nullptr));
+        CHECK_EQ(snap.alt_count, 2u);
+
+        CHECK(snap2.matches(&a));
+        CHECK(snap2.matches(&b));
+        CHECK(snap2.matches(&c));
+        CHECK(!snap2.matches(&x));
+        CHECK(!snap2.matches(nullptr));
+        CHECK_EQ(snap2.alt_count, 2u);
+    }
+
+    // 8) clear_alts：保留主指针、清空全部备选槽与计数。
+    {
+        UiExpectedOutputs out {};
+        out.set_primary(&a);
+        out.add_alt(&b);
+        out.add_alt(&c);
+        out.clear_alts();
+        CHECK(out.matches(&a));
+        CHECK(!out.matches(&b));
+        CHECK(!out.matches(&c));
+        CHECK(!out.matches(nullptr));
+        CHECK(out.any());
+        CHECK_EQ(out.alt_count, 0u);
+    }
+
+    // 9) clear_primary：仅清主指针、保留备选。
+    {
+        UiExpectedOutputs out {};
+        out.set_primary(&a);
+        out.add_alt(&b);
+        out.clear_primary();
+        CHECK(out.primary == nullptr);
+        CHECK(!out.matches(&a));
+        CHECK(out.matches(&b));
+        CHECK(out.any());
+        CHECK_EQ(out.alt_count, 1u);
+    }
+
+    // 10) clear_all：主/备选全部清空，!any() 且均不匹配。
+    {
+        UiExpectedOutputs out {};
+        out.set_primary(&a);
+        out.add_alt(&b);
+        out.clear_all();
+        CHECK(!out.any());
+        CHECK(!out.matches(nullptr));
+        CHECK(!out.matches(&a));
+        CHECK(!out.matches(&b));
+        CHECK_EQ(out.alt_count, 0u);
+        CHECK(out.primary == nullptr);
+    }
+}
 
 } // namespace
 
@@ -2516,6 +2716,7 @@ int main()
     test_mfg_resolve();
     test_cloth_depth_repair_pure_logic();
     test_p1_present_liveness();
+    test_ui_expected_outputs();
 
     std::printf("NgxDlssGTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

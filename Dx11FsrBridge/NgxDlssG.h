@@ -1786,6 +1786,51 @@ inline bool repair_cloth_depth_decide_pixel(float cur_depth, bool reactive_high,
     return true;
 }
 
+// 2026-12-24（重叠期 passthrough 输出备选）：多实例重叠期非接管实例的 passthrough 输出纹理
+// 只需作为同一 Present 帧内的可接受备选，不跨帧持久；固定 4 槽避免无界增长/堆分配，
+// 定义在 NGX+DLSSG 开关之外，供全构型纯逻辑单测直接覆盖。
+struct UiExpectedOutputs
+{
+    static constexpr std::size_t kMaxAlts = 4;
+    const void *primary = nullptr;
+    const void *alts[kMaxAlts] {};
+    std::size_t alt_count = 0;
+
+    void set_primary(const void *ptr) noexcept { primary = ptr; }
+    void add_alt(const void *ptr) noexcept
+    {
+        if (ptr == nullptr || ptr == primary || matches(ptr) || alt_count >= kMaxAlts)
+            return;
+        alts[alt_count++] = ptr;
+    }
+    bool matches(const void *ptr) const noexcept
+    {
+        if (ptr == nullptr)
+            return false;
+        if (ptr == primary)
+            return true;
+        for (std::size_t i = 0; i < alt_count; ++i)
+        {
+            if (alts[i] == ptr)
+                return true;
+        }
+        return false;
+    }
+    bool any() const noexcept { return primary != nullptr || alt_count != 0u; }
+    void clear_primary() noexcept { primary = nullptr; }
+    void clear_alts() noexcept
+    {
+        for (std::size_t i = 0; i < kMaxAlts; ++i)
+            alts[i] = nullptr;
+        alt_count = 0u;
+    }
+    void clear_all() noexcept
+    {
+        clear_primary();
+        clear_alts();
+    }
+};
+
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
 
 using Microsoft::WRL::ComPtr;
@@ -1847,6 +1892,8 @@ void on_swapchain_created(void *d3d11_device, void *d3d12_native_dev, void *prox
 void on_upscale_submit(const void *input, void *context) noexcept;
 void on_post_dispatch_pre_overlay(void *context, void *output_target) noexcept;
 bool is_ui_capture_armed() noexcept;
+// 2026-12-24（重叠期 passthrough 输出备选）：记录非接管实例同帧输出纹理，供 UIAlpha 捕获判据接受。
+void note_passthrough_output(const void *output_tex) noexcept;
 void on_draw3_candidate(void *context, void *backbuffer_tex) noexcept;
 
 // 2026-12-21（SDR 交换链清后缓冲 Alpha + 影子 BlendState 捕获 2D UIAlpha）：
