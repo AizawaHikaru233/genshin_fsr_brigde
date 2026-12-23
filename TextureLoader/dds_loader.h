@@ -15,6 +15,7 @@
 #include <dxgiformat.h>
 #include <stdint.h>
 #include <wchar.h>
+#include <vector>
 
 // 统一加载结果：DDS（CPU）与 GDDS（DirectStorage GPU 解压）共用。
 // 加载成功后 out->texture 非空且已 AddRef（调用方登记持有）。
@@ -48,6 +49,12 @@ const TextureLoaderEntry *SelectTextureLoader(const wchar_t *path,
 
 // CPU DDS 加载器（实现见 dds_loader.cpp）。
 HRESULT LoadDdsTexture(ID3D11Device *device, const wchar_t *path, TextureLoadResult *out);
+
+// 两阶段 DDS 加载：后台线程只做文件读取（不触碰任何 D3D 接口）。
+HRESULT ReadDdsFileForPrefetch(const wchar_t *path, std::vector<uint8_t> *bytes);
+// 渲染线程用预取字节创建 D3D11 纹理；只读 bytes，不保留其指针。
+HRESULT LoadDdsTextureFromPrefetched(ID3D11Device *device, const uint8_t *bytes, size_t size,
+                                     TextureLoadResult *out);
 
 // 2026-09-19：删除死代码 `IsDdsMagic()`。
 // 全仓库搜索确认**无任何调用点**；而 `dds_loader.cpp` 自己用 `DDS_MAGIC`

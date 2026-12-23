@@ -26,7 +26,7 @@ int g_vram_threshold_pct = 0;    // 0=自适应（按显存容量推导临界值
 uint64_t g_vram_threshold_bytes = 0; // 0=百分比模式；>0=用户显式容量
 int g_max_texture_side = 0;
 int g_gdds_enabled = 1;          // 默认启用 GDDS（DirectStorage GPU 解压）
-int g_async_load = 1;            // 默认异步（后台线程）；N 卡在 AttachToDevice 时自动切同步
+int g_async_load = 1;            // 默认值；未显式配置时 AttachToDevice 按厂商选 2（两阶段流水线）或 1（旧异步）
 int g_async_load_explicit = 0;   // 0=未显式设置（按 GPU 厂商自动调整）
 // 默认 0 = 不导出任何纹理哈希（见 log.h 的说明与 TextureLoader.cpp 的 [cfg] 行）。
 // 诊断类开关默认关：发布构建里它一个字节都不写、一把锁都不取，行为等价于没有这个功能。
