@@ -52,13 +52,14 @@
 
 ## 3. 替换缓存与生命周期
 
-- `g_replacements`（`unordered_map<hash, ReplacementEntry{texture, srv, refcount, last_used, mem_bytes}>`）
+- `g_replacements`（`unordered_map<hash, ReplacementEntry{texture, srv, refcount, last_used, mem_bytes, load_states}>`）
 - **ReplacementTracker**（IUnknown，经 `SetPrivateDataInterface` 挂到原纹理）：原纹理销毁时
   D3D 回调 Release → refcount-- → 归零释放替换纹理/SRV。**AB-BA 死锁规避**：锁内只操作
   map 收集指针、锁外 Release D3D 资源。
 - **活跃资源数组**（`g_activeArr[4096]` 紧凑数组，写互斥/读无锁）：替换命中时登记；
   原纹理销毁时移除（swap-remove）——绑定热路径线性扫存活条目（几十~几百项 ~20ns），
   替代 GetPrivateData COM 调用。
+- **加载终态（2026-12-21，issue #29）**：`ReplacementEntry::load_states` 按 `(hash, device)` 记 `LoadState::Failed` / `Skipped`（只存非 None 的条目；裸设备指针只比较、不 AddRef）。`ExecuteLoadTask` 在 `g_lock` 内写入终态，只有首次转换在锁外打一行 `[fail]` / `[skip]`；`HookCreateTexture2D` 的 `need_load` 与 `HookSetShaderResourcesCommon` 的 `need_reload` 对终态设备不再 `EnqueueLoad`，绑定时在锁外 `ActiveRemove` 原纹理并跳过建 SRV。成功加载与显存淘汰不写 `load_states`（仍可重载）；设备不匹配清空 texture 的分支不触碰终态。
 
 ## 4. 性能与并发
 
@@ -66,7 +67,7 @@
 |---|---|
 | 极速通道：`g_activeCount==0` 时单条 volatile 读直接透传 | 未启用替换时零开销 |
 | 紧凑活跃数组替代 `unordered_set` + 共享锁 | 消除 93 万次/秒绑定 × 锁的原子操作开销 |
-| 异步 DDS/GDDS 加载（`AsyncLoadThread` 消费 `g_loadQueue`；`async_load` 留空按厂商自动：NVIDIA→同步（后台线程建纹理曾触发驱动崩溃，已修复）、AMD/Intel→异步） | 切换角色掉帧大幅下降（渲染线程不阻塞于磁盘 IO + 建纹理） |
+| 异步 DDS/GDDS 加载（`AsyncLoadThread` 消费 `g_loadQueue`；`async_load` 留空按厂商自动：NVIDIA→2 两阶段流水线、AMD/Intel→1 旧版后台异步；0=同步，1=旧版后台建纹理，2=渲染线程建纹理/后台读文件与等 GDDS 完成，GDDS 最多 2 张在途，首次绑定才提交 GPU） | 避免 NVIDIA 在后台线程建纹理的驱动缺陷，同时把 DDS 读取、GDDS 解压等待移出渲染线程；`[HIT] load_ms` 给出分项实测 |
 | 渲染线程延迟释放（`QueueRelease`/`FlushPendingRelease`） | 非渲染线程不直接 Release D3D11 对象——修复 AMD 驱动内 UAF（快速切换角色崩溃） |
 | 显存压力驱动淘汰 v2（`VramMonitorThread` 查 `IDXGIAdapter3::QueryVideoMemoryInfo`，探针频率按压力 5s/3s/1.5s/0.8s 自适应；四分区 Comfort/Mild/Pressure/Critical + P 压力系数） | 可用显存低于阈值（`vram_threshold`，留空按容量自适应 4GB→20%…24GB→13%）时淘汰 `refcount==0` 缓存：LRU 为主、大纹理优先；热豁免：30s 内重载的纹理 5min 内不再淘汰；未达阈值不清理 |
 

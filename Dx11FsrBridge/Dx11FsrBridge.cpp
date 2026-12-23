@@ -137,6 +137,8 @@ constexpr std::size_t k_idx_draw_instanced = k_context_base_methods + 14;
 #endif
 constexpr std::size_t k_idx_om_set_render_targets = k_context_base_methods + 26;
 constexpr std::size_t k_idx_om_set_render_targets_and_uavs = k_context_base_methods + 27;
+// Windows SDK 10.0.26100.0\um\d3d11.h:8905-8906：OMSetBlendState 紧随 OMSetRenderTargetsAndUnorderedAccessViews（槽位 35）。
+constexpr std::size_t k_idx_om_set_blend_state = k_context_base_methods + 28;
 constexpr std::size_t k_idx_dispatch = k_context_base_methods + 34;
 constexpr std::size_t k_idx_rs_set_viewports = k_context_base_methods + 37;
 constexpr std::size_t k_idx_copy_subresource_region = k_context_base_methods + 39;
@@ -1132,6 +1134,8 @@ using om_set_render_targets_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *
 using om_set_render_targets_and_uavs_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT,
     ID3D11RenderTargetView *const *, ID3D11DepthStencilView *, UINT, UINT,
     ID3D11UnorderedAccessView *const *, const UINT *);
+using om_set_blend_state_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11BlendState *,
+    const FLOAT[4], UINT);
 using dispatch_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT, UINT);
 using draw_indexed_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT, INT);
 using draw_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT);
@@ -1312,6 +1316,7 @@ cs_set_shader_fn g_original_cs_set_shader = nullptr;
 cs_set_constant_buffers_fn g_original_cs_set_constant_buffers = nullptr;
 om_set_render_targets_fn g_original_om_set_render_targets = nullptr;
 om_set_render_targets_and_uavs_fn g_original_om_set_render_targets_and_uavs = nullptr;
+om_set_blend_state_fn g_original_om_set_blend_state = nullptr;
 dispatch_fn g_original_dispatch = nullptr;
 draw_indexed_fn g_original_draw_indexed = nullptr;
 draw_fn g_original_draw = nullptr;
@@ -5210,6 +5215,8 @@ void load_config()
     ngx_reflex::set_conflict_probe(&optiscaler_reflex_conflict_probe);
 
     // ---- NgxDlssg（2026-12-20 增；默认 off）：NVIDIA DLSS-G 帧生成（仅 NGX 后端 + NVIDIA RTX）----
+    // 2026-12-23：按 Streamline v2.14.16 官方规范放开 MFG（on/1/2x、3x..6x、dynamic、dynamic:<FPS>），
+    // 真 MFG 能力与动态倍率统一由运行期 slDLSSGGetState() 探测钳制/回退 2x。
     // 缺键走默认 L"off"（不告警）；显式空值/非法值/超长截断回退 off 并写入 pending_warnings。
     // parse_mode 为纯内联函数（4 构型均可编译）；运行期回调仅在 NGX && DLSSG 双宏下注册。
     {
@@ -5221,7 +5228,7 @@ void load_config()
             static_cast<std::size_t>(dlssg_len) >= std::size(dlssg_buf) - 1;
         const ngx_dlssg::ModeParseResult dlssg_parsed = ngx_dlssg::parse_mode(
             dlssg_buf, static_cast<std::size_t>(dlssg_len), std::size(dlssg_buf));
-        const bool dlssg_requested = (dlssg_parsed.mode == ngx_dlssg::Mode::On);
+        const bool dlssg_requested = (dlssg_parsed.mode != ngx_dlssg::Mode::Off);
         if (dlssg_parsed.invalid || dlssg_truncated)
         {
             // load_config() 跑在 blog::init() 之前，直接写日志会被丢弃，故写入 pending_warnings 延迟回放。
@@ -5231,6 +5238,11 @@ void load_config()
 #if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
         g_config.ngx_dlssg_on = dlssg_requested;
         ngx::set_dlssg_shared_input(g_config.ngx_dlssg_on);
+        ngx_dlssg::MfgConfig mfg_cfg {};
+        mfg_cfg.mode = dlssg_parsed.mode;
+        mfg_cfg.num_frames_to_generate = dlssg_parsed.num_frames_to_generate;
+        mfg_cfg.dynamic_target_fps = dlssg_parsed.dynamic_target_fps;
+        ngx_dlssg::set_mfg_config(mfg_cfg);
         ngx_dlssg::set_pool_exporter(&dlssg_pool_export_adapter, nullptr);
         ngx_dlssg::set_completed_fence_getter(&dlssg_completed_fence_adapter, nullptr);
         ngx_dlssg::set_on_activated_callback(&dlssg_on_activated_adapter);
@@ -9885,6 +9897,24 @@ void ensure_context_device_texture_hook(ID3D11DeviceContext *context)
     device->Release();
 }
 
+void STDMETHODCALLTYPE hooked_om_set_blend_state(
+    ID3D11DeviceContext *context,
+    ID3D11BlendState *blend_state,
+    const FLOAT blend_factor[4],
+    UINT sample_mask)
+{
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    // 3D 阶段仅 1 次原子 load 早退；激活期交由 on_sdr_om_set_blend_state 唯一一次转发原函数。
+    if (ngx_dlssg::is_sdr_ui_phase_active())
+    {
+        ngx_dlssg::on_sdr_om_set_blend_state(context, blend_state, blend_factor, sample_mask);
+        return;
+    }
+#endif
+    if (g_original_om_set_blend_state != nullptr)
+        g_original_om_set_blend_state(context, blend_state, blend_factor, sample_mask);
+}
+
 void STDMETHODCALLTYPE hooked_om_set_render_targets(ID3D11DeviceContext *context, UINT count, ID3D11RenderTargetView *const *rtvs, ID3D11DepthStencilView *dsv)
 {
     ensure_context_device_texture_hook(context);
@@ -9894,6 +9924,15 @@ void STDMETHODCALLTYPE hooked_om_set_render_targets(ID3D11DeviceContext *context
     // 2026-12-20（Phase 2B 真 4K HUD-less 抓帧）：同步追踪代理后缓冲绑定（未启用时仅一次原子读）。
     if (d3d12_proxy::is_hudless_enabled())
         d3d12_proxy::on_om_set_render_targets(count, rtvs);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    // 2026-12-21（SDR UIAlpha 方法 A）：必须在 RELEASE_RUNTIME 早退前跟踪 RT 切离/切回后缓冲。
+    if (ngx_dlssg::is_sdr_ui_phase_active())
+    {
+        ngx_dlssg::on_sdr_om_set_render_targets(
+            context, count, reinterpret_cast<void *const *>(rtvs),
+            d3d12_proxy::get_backbuffer_d11_raw(), false);
+    }
+#endif
 #if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
     if (g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state)
     {
@@ -9941,6 +9980,15 @@ void STDMETHODCALLTYPE hooked_om_set_render_targets_and_uavs(
         nameplate_overlay::on_om_set_render_targets(render_target_count, render_targets, depth_stencil);
     if (d3d12_proxy::is_hudless_enabled())
         d3d12_proxy::on_om_set_render_targets(render_target_count, render_targets);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    if (ngx_dlssg::is_sdr_ui_phase_active())
+    {
+        ngx_dlssg::on_sdr_om_set_render_targets(
+            context, render_target_count, reinterpret_cast<void *const *>(render_targets),
+            d3d12_proxy::get_backbuffer_d11_raw(),
+            render_target_count == static_cast<UINT>(-1));
+    }
+#endif
     if (g_config.dx11_on12_swapchain)
     {
         ResourceInfo first_target {};
@@ -15150,6 +15198,22 @@ bool try_fsr2_translation_draw(
                         }
                     }
                 }
+                // 2026-12-22（DLSS-G 真实相机矩阵）：不改动超分链路 sdk_in.camera_near/far/fov_vertical；
+                // 仅将主线程 on_render_enter 捕获的原生相机快照透传至 DLSS-G，并显式做度→弧度转换
+                // （Unity m_FieldOfView 为角度制，实证 45° 对应 1/tan(45°/2)=2.41421）。
+                if (call_params.camera.valid)
+                {
+                    sdk_in.camera_pose.valid = true;
+                    sdk_in.camera_pose.orthographic = call_params.camera.orthographic;
+                    sdk_in.camera_pose.camera_id = call_params.camera.camera_id;
+                    std::memcpy(sdk_in.camera_pose.w2c, call_params.camera.w2c,
+                                sizeof(sdk_in.camera_pose.w2c));
+                    sdk_in.camera_pose.fov_v_rad =
+                        call_params.camera.fov_deg * (3.14159265358979323846f / 180.0f);
+                    sdk_in.camera_pose.aspect = call_params.camera.aspect;
+                    sdk_in.camera_pose.near_z = call_params.camera.near_clip;
+                    sdk_in.camera_pose.far_z = call_params.camera.far_clip;
+                }
                 // 帧时间：FSR 语义 = 游戏帧时长（运动矢量按帧归一化的时间步）。
                 // 旧实现按"两次 dispatch"的 GetTickCount64 墙钟间隔：同帧多 dispatch
                 // 得 ~0ms（clamp 1），跨帧又受 15.6ms 分辨率量化（1/15/47/100 跳变），
@@ -15569,6 +15633,14 @@ bool try_fsr2_translation_draw(
                                 static_cast<int>(has_obs ? last_value : 0),
                                 static_cast<unsigned long long>(dcount));
                             LOG_INFO(blog::cat::probe, std::string(heartbeat_buf));
+                            // 2026-12-23（DLSS-G 相机钩子去锁与易失寄存器保存）：同 30s 周期观测相机钩子调用频次与原生读取异常。
+                            LOG_INFO(blog::cat::probe,
+                                "dlssg_camera_hook_stats camera_calls=" +
+                                    std::to_string(il2cpp_callsite::camera_call_count()) +
+                                    " render_calls=" +
+                                    std::to_string(il2cpp_callsite::render_call_count()) +
+                                    " native_faults=" +
+                                    std::to_string(il2cpp_callsite::native_camera_fault_count()));
                         }
                     }
                     // 首次成功时上报实际 FSR 版本（含降级结果）
@@ -16624,6 +16696,12 @@ void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT in
     record_final_scene_probe_draw(index_count, true);
 #endif
     record_hdr_composite_candidate(index_count, true);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    // 2026-12-21（SDR UIAlpha 方法 A）：无副作用预校验；早退分支不消费武装，本帧自动回退 Preset A。
+    const bool sdr_blit =
+        (index_count == 3) && ngx_dlssg::is_sdr_ui_blit_armed() &&
+        ngx_dlssg::on_sdr_blit_pre(context, d3d12_proxy::get_backbuffer_d11_raw());
+#endif
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
     poll_fsr2_transient_capture_hotkey();
@@ -16741,6 +16819,10 @@ void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT in
     // 2026-12-18（NPC 名牌分流）：必须在原生 draw 之后合成，避免被原生 FSR2 输出覆写擦掉。
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
     composite_fallback_if_pending(target_draw_info ? &*target_draw_info : nullptr);
+#endif
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    if (sdr_blit)
+        ngx_dlssg::on_sdr_blit_post(context, d3d12_proxy::get_backbuffer_d11_raw());
 #endif
 #if defined(DX11FSRBRIDGE_FINAL_SCENE_PROBE)
     if (final_scene_snapshot_boundary)
@@ -17246,6 +17328,8 @@ void install_context_hooks(ID3D11DeviceContext *context)
         g_original_om_set_render_targets_and_uavs =
             reinterpret_cast<om_set_render_targets_and_uavs_fn>(vtable[k_idx_om_set_render_targets_and_uavs]);
     }
+    if (g_original_om_set_blend_state == nullptr)
+        g_original_om_set_blend_state = reinterpret_cast<om_set_blend_state_fn>(vtable[k_idx_om_set_blend_state]);
     if (g_original_dispatch == nullptr)
         g_original_dispatch = reinterpret_cast<dispatch_fn>(vtable[k_idx_dispatch]);
     if (g_original_draw_indexed == nullptr)
@@ -17323,16 +17407,28 @@ void install_context_hooks(ID3D11DeviceContext *context)
     const bool need_hudless_rtv_hook =
         g_config.ffx12_frame_gen && g_config.ffx12_frame_gen_hudless &&
         ffx12::backend() == ffx12::BackendKind::Native;
-    if (!release_on_demand_minimal || g_config.nameplate_overlay_split || need_hudless_rtv_hook)
+    const bool need_dlssg_sdr_ui_hooks =
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+        g_config.ngx_dlssg_on;
+#else
+        false;
+#endif
+    if (!release_on_demand_minimal || g_config.nameplate_overlay_split ||
+        need_hudless_rtv_hook || need_dlssg_sdr_ui_hooks)
     {
         patches.emplace_back(k_idx_om_set_render_targets,
                              reinterpret_cast<void *>(&hooked_om_set_render_targets));
     }
     if (!release_on_demand_minimal || g_config.dx11_on12_swapchain ||
-        g_config.nameplate_overlay_split || need_hudless_rtv_hook)
+        g_config.nameplate_overlay_split || need_hudless_rtv_hook || need_dlssg_sdr_ui_hooks)
     {
         patches.emplace_back(k_idx_om_set_render_targets_and_uavs,
                              reinterpret_cast<void *>(&hooked_om_set_render_targets_and_uavs));
+    }
+    if (need_dlssg_sdr_ui_hooks)
+    {
+        patches.emplace_back(k_idx_om_set_blend_state,
+                             reinterpret_cast<void *>(&hooked_om_set_blend_state));
     }
     if (!release_on_demand_minimal || g_config.log_resource_ops || g_config.hdr_composite_probe ||
         BLOG_ENABLED(blog::Level::Debug, blog::cat::upscale))
@@ -17358,11 +17454,25 @@ void install_context_hooks(ID3D11DeviceContext *context)
         { k_idx_clear_rtv, reinterpret_cast<void *>(&hooked_clear_rtv) },
         { k_idx_clear_dsv, reinterpret_cast<void *>(&hooked_clear_dsv) },
     });
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    if (g_config.ngx_dlssg_on)
+    {
+        patches.emplace_back(k_idx_om_set_blend_state,
+                             reinterpret_cast<void *>(&hooked_om_set_blend_state));
+    }
+#endif
 #endif
     if (need_ps_set_samplers_hook())
     {
         patches.emplace_back(k_idx_ps_set_samplers, reinterpret_cast<void *>(&hooked_ps_set_samplers));
     }
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    // 必须在 clone_and_patch_vtable 之前注入原始未挂钩虚函数指针（零重入）。
+    ngx_dlssg::set_d3d11_orig_fns(
+        g_original_draw,
+        g_original_om_set_blend_state,
+        g_original_om_set_render_targets);
+#endif
     clone_and_patch_vtable(context, context_vtable_size(context), patches, "context");
     // 2026-12-18（NPC 名牌分流）：登记分流/合成回调与原始未挂钩函数指针（零递归重入）。
     nameplate_overlay::configure(
@@ -19246,6 +19356,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                     return ok;
                 };
                 cb.streamline.on_present_pre = [](void * /*user*/, void *proxy) {
+                    ngx_dlssg::on_sdr_ui_extract_pre_present(d3d12_proxy::get_backbuffer_d11_raw());
                     ngx_dlssg::on_present_pre(proxy);
                 };
                 cb.streamline.on_present_post = [](void * /*user*/, void *proxy,
@@ -20488,6 +20599,11 @@ void initialize()
         " target_process_filter=disabled");
 #endif
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
+    // 2026-12-22（安装顺序修复）：延迟 install_camera 到 transparent_jitter::install 之后，
+    // 避免先改写 camera_rva 序言导致 camera_prologue_mismatch。
+    bool deferred_cam_hook_ready = false;
+    std::uint64_t deferred_cam_exe_base = 0;
+    il2cpp_callsite::Config deferred_cam_hook_cfg {};
     // FSR2 GetProcAddress shim（旧 OptiScaler 接入）已移除。
     if (g_config.fsr2_il2cpp_hook)
     {
@@ -20568,15 +20684,9 @@ void initialize()
                 LOG_INFO(blog::cat::probe, cand_log.str());
             }
         }
-        if (g_config.ffx12_camera_hook)
-        {
-            if (il2cpp_callsite::install_camera(exe_base, hook_cfg))
-                LOG_DEBUG(blog::cat::upscale, "ffx12_camera_hook_installed va=" +
-                    hex64(exe_base + hook_cfg.camera_rva));
-            else
-                LOG_DEBUG(blog::cat::upscale, "ffx12_camera_hook_rejected rva=" +
-                    hex64(hook_cfg.camera_rva));
-        }
+        deferred_cam_hook_ready = true;
+        deferred_cam_exe_base = exe_base;
+        deferred_cam_hook_cfg = hook_cfg;
         // 2026-12-21：Ffx12FrameGen=1 隐含启用 D3D12 代理，不再要求同时设 Ffx12D3D12SwapChain=1；
         // 显式 Ffx12Backend=ngx 时跳过 FSRFG 专用的 proj_setter 钩子。
         const bool want_proj_for_fg =
@@ -20680,6 +20790,57 @@ void initialize()
         // 用户**明确**关掉了修复：说清楚回退到了游戏原行为，不留静默。
         LOG_INFO(blog::cat::hook, "transparent_jitter_disabled key=TransparentJitter=0 fallback=game_default");
     }
+#if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
+    if (deferred_cam_hook_ready && g_config.fsr2_il2cpp_hook)
+    {
+        bool dlssg_camera_wanted = false;
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+        dlssg_camera_wanted = g_config.ngx_dlssg_on;
+#endif
+        if (dlssg_camera_wanted)
+        {
+            il2cpp_callsite::NativeCameraOffsets cam_offsets {};
+            bool hook_ok = false;
+            if (deferred_cam_hook_cfg.camera_rva != 0u &&
+                deferred_cam_hook_cfg.projection_setter_rva != 0u)
+            {
+                const bool extracted = il2cpp_callsite::extract_native_camera_offsets(
+                    deferred_cam_exe_base,
+                    deferred_cam_hook_cfg.camera_rva,
+                    deferred_cam_hook_cfg.projection_setter_rva,
+                    cam_offsets);
+                if (extracted && cam_offsets.valid)
+                {
+                    il2cpp_callsite::set_native_camera_offsets(cam_offsets);
+                    // 2026-12-23（DLSS-G 相机钩子去锁与易失寄存器保存）：仅 ffx12_camera_hook 需要前 64 float 拷贝；
+                    // 仅 DLSS-G 相机矩阵时跳过 256B SEH 拷贝与 g_camera_mutex。
+                    hook_ok = il2cpp_callsite::install_camera(
+                        deferred_cam_exe_base, deferred_cam_hook_cfg, g_config.ffx12_camera_hook);
+                }
+            }
+            LOG_INFO(blog::cat::hook,
+                "dlssg_camera_offsets valid=" + std::to_string(cam_offsets.valid ? 1 : 0) +
+                " cached=" + hex64(cam_offsets.cached_ptr) +
+                " w2c=" + hex64(cam_offsets.world_to_cam) +
+                " proj=" + hex64(cam_offsets.proj) +
+                " fov=" + hex64(cam_offsets.fov) +
+                " aspect=" + hex64(cam_offsets.aspect) +
+                " near=" + hex64(cam_offsets.near_clip) +
+                " far=" + hex64(cam_offsets.far_clip) +
+                " hook_ok=" + std::to_string(hook_ok ? 1 : 0));
+        }
+        if (g_config.ffx12_camera_hook)
+        {
+            if (il2cpp_callsite::install_camera(
+                    deferred_cam_exe_base, deferred_cam_hook_cfg, true))
+                LOG_DEBUG(blog::cat::upscale, "ffx12_camera_hook_installed va=" +
+                    hex64(deferred_cam_exe_base + deferred_cam_hook_cfg.camera_rva));
+            else
+                LOG_DEBUG(blog::cat::upscale, "ffx12_camera_hook_rejected rva=" +
+                    hex64(deferred_cam_hook_cfg.camera_rva));
+        }
+    }
+#endif
 
     // ---- 【诊断】分段性能探针（PerfProbe，默认 0 = 关）----
     // 关时 `enabled()` 为 false ⇒ 所有埋点只剩一次 relaxed 原子读（纳秒级、可忽略）。

@@ -9,9 +9,10 @@
 //   3) 运行期 API 仅在 DX11FSRBRIDGE_ENABLE_NGX && DX11FSRBRIDGE_ENABLE_DLSSG 下声明，
 //      与其他模块通过回调解耦，不引用其他模块的符号。
 //
-// 证据口径（2026-12-20 实测）：
-//   - Streamline v2.14.16 所有 slDLSSGSetOptions 调用（含 eOff）均须 numFramesToGenerate=1
-//     （numFramesToGenerate=0 被拒为 eErrorInvalidParameter(25)，dlss_gEntry.cpp:1272）；
+// 证据口径（2026-12-20 实测；2026-12-23 按官方规范放开 MFG）：
+//   - Streamline v2.14.16 拒绝 numFramesToGenerate=0（eErrorInvalidParameter 25）；
+//     eOff / eDynamic 恒传 1，eOn 可传 1..numFramesToGenerateMax（对应 2x..6x），
+//     动态 MFG 由 mode=eDynamic + dynamicTargetFrameRate 控制；
 //   - 8 对真实 DXGI 同族格式经探针 Debug Layer 0 error / diff_bytes=0 验证。
 
 #include <cmath>
@@ -27,16 +28,19 @@
 namespace ngx_dlssg
 {
 
-// ---- 配置模式（NgxDlssg=off/on，兼容数字 0/1）----
+// ---- 配置模式（NgxDlssg=off/on/3x..6x/dynamic[/FPS]，兼容数字 0/1/2x）----
 enum class Mode : std::uint8_t
 {
     Off = 0,
     On = 1,
+    Dynamic = 2,
 };
 
 struct ModeParseResult
 {
     Mode mode = Mode::Off;
+    std::uint32_t num_frames_to_generate = 1;
+    std::uint32_t dynamic_target_fps = 0;
     bool invalid = false;
 };
 
@@ -87,7 +91,7 @@ inline bool trimmed_span(const wchar_t *buf, std::size_t count, std::size_t buf_
 // 解析 NgxDlssg：
 //   - 缺键由调用方用默认值 L"off" 传入 → 合法 Off；
 //   - 显式空串 / 全空白 / 非法 token / 超长截断（count >= buf_cap - 1）/ 缺 NUL → invalid=true + Off；
-//   - 接受（trim + ASCII 大小写无关）：off/0、on/1。
+//   - 接受（trim + ASCII 大小写无关）：off/0、on/1/2x、3x/4x/5x/6x、dynamic、dynamic:<FPS>(30..1000)。
 inline ModeParseResult parse_mode(const wchar_t *buf, std::size_t count, std::size_t buf_cap) noexcept
 {
     ModeParseResult result {};
@@ -115,14 +119,220 @@ inline ModeParseResult parse_mode(const wchar_t *buf, std::size_t count, std::si
         return result;
     }
     if (span_equals_ascii_ci(buf, first, last, L"on") ||
-        span_equals_ascii_ci(buf, first, last, L"1"))
+        span_equals_ascii_ci(buf, first, last, L"1") ||
+        span_equals_ascii_ci(buf, first, last, L"2x"))
     {
         result.mode = Mode::On;
+        result.num_frames_to_generate = 1;
         return result;
     }
+    if (span_equals_ascii_ci(buf, first, last, L"3x"))
+    {
+        result.mode = Mode::On;
+        result.num_frames_to_generate = 2;
+        return result;
+    }
+    if (span_equals_ascii_ci(buf, first, last, L"4x"))
+    {
+        result.mode = Mode::On;
+        result.num_frames_to_generate = 3;
+        return result;
+    }
+    if (span_equals_ascii_ci(buf, first, last, L"5x"))
+    {
+        result.mode = Mode::On;
+        result.num_frames_to_generate = 4;
+        return result;
+    }
+    if (span_equals_ascii_ci(buf, first, last, L"6x"))
+    {
+        result.mode = Mode::On;
+        result.num_frames_to_generate = 5;
+        return result;
+    }
+    if (span_equals_ascii_ci(buf, first, last, L"dynamic"))
+    {
+        result.mode = Mode::Dynamic;
+        result.num_frames_to_generate = 1;
+        result.dynamic_target_fps = 0;
+        return result;
+    }
+    // dynamic:<FPS>：冒号后必须是纯 ASCII 数字、禁止前导零，且范围在 [30, 1000]。
+    std::size_t colon = first;
+    while (colon < last && buf[colon] != L':')
+        ++colon;
+    if (colon < last && span_equals_ascii_ci(buf, first, colon, L"dynamic") && colon + 1 < last)
+    {
+        const std::size_t dig_first = colon + 1;
+        if (buf[dig_first] != L'0' || (last - dig_first) == 1)
+        {
+            std::uint32_t val = 0;
+            bool ok = true;
+            for (std::size_t i = dig_first; i < last; ++i)
+            {
+                const wchar_t c = buf[i];
+                if (c < L'0' || c > L'9')
+                {
+                    ok = false;
+                    break;
+                }
+                val = val * 10u + static_cast<std::uint32_t>(c - L'0');
+                if (val > 1000u)
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok && val >= 30u && val <= 1000u)
+            {
+                result.mode = Mode::Dynamic;
+                result.num_frames_to_generate = 1;
+                result.dynamic_target_fps = val;
+                return result;
+            }
+        }
+    }
     result.mode = Mode::Off;
+    result.num_frames_to_generate = 1;
+    result.dynamic_target_fps = 0;
     result.invalid = true;
     return result;
+}
+
+// ---- 2026-12-23（官方 MFG 3x..6x 与 Dynamic MFG）：纯逻辑解析 ----
+struct MfgConfig
+{
+    Mode mode = Mode::Off;
+    std::uint32_t num_frames_to_generate = 1;
+    std::uint32_t dynamic_target_fps = 0;
+};
+
+struct MfgCapabilities
+{
+    bool probed = false;
+    std::uint32_t max_frames_to_generate = 1;
+    bool dynamic_mfg_supported = false;
+    bool fallback_2x_latched = false;
+};
+
+enum class MfgResolveOutcome : std::uint8_t
+{
+    Exact = 0,
+    ClampedToMax = 1,
+    FallbackDynamic = 2,
+    PendingProbe2x = 3,
+    FallbackLatched2x = 4,
+};
+
+struct EffectiveMfgOptions
+{
+    Mode mode = Mode::Off;
+    std::uint32_t num_frames_to_generate = 1;
+    std::uint32_t dynamic_target_fps = 0;
+    MfgResolveOutcome outcome = MfgResolveOutcome::Exact;
+};
+
+// 仅当请求动态 MFG 或固定倍率 >2x 时才需要一次 slDLSSGGetState 能力探测；
+// 默认 on/2x 不探测，保持零额外开销与现网行为完全等价。
+inline bool mfg_needs_capability_probe(const MfgConfig &cfg) noexcept
+{
+    return cfg.mode == Mode::Dynamic ||
+           (cfg.mode == Mode::On && cfg.num_frames_to_generate >= 2u &&
+            cfg.num_frames_to_generate <= 5u);
+}
+
+// 按官方规范（ProgrammingGuideDLSS_G §6.2/§6.3）依据 slDLSSGGetState 能力把配置解析为
+// 当前硬件实际可下发的有效选项：不支持时自动钳制到 max_gen 或回退 2x。
+inline EffectiveMfgOptions resolve_effective_mfg(const MfgConfig &cfg,
+                                                const MfgCapabilities &caps) noexcept
+{
+    EffectiveMfgOptions out {};
+    if (cfg.mode == Mode::Off)
+    {
+        out.mode = Mode::Off;
+        out.num_frames_to_generate = 1u;
+        out.dynamic_target_fps = 0u;
+        out.outcome = MfgResolveOutcome::Exact;
+        return out;
+    }
+    if (caps.fallback_2x_latched)
+    {
+        out.mode = Mode::On;
+        out.num_frames_to_generate = 1u;
+        out.dynamic_target_fps = 0u;
+        out.outcome = MfgResolveOutcome::FallbackLatched2x;
+        return out;
+    }
+    if (cfg.mode == Mode::On)
+    {
+        std::uint32_t req = cfg.num_frames_to_generate;
+        if (req < 1u || req > 5u)
+            req = 1u;
+        if (req == 1u)
+        {
+            out.mode = Mode::On;
+            out.num_frames_to_generate = 1u;
+            out.dynamic_target_fps = 0u;
+            out.outcome = MfgResolveOutcome::Exact;
+            return out;
+        }
+        if (!caps.probed)
+        {
+            out.mode = Mode::On;
+            out.num_frames_to_generate = 1u;
+            out.dynamic_target_fps = 0u;
+            out.outcome = MfgResolveOutcome::PendingProbe2x;
+            return out;
+        }
+        const std::uint32_t max_gen =
+            caps.max_frames_to_generate >= 1u ? caps.max_frames_to_generate : 1u;
+        out.mode = Mode::On;
+        out.dynamic_target_fps = 0u;
+        if (req <= max_gen)
+        {
+            out.num_frames_to_generate = req;
+            out.outcome = MfgResolveOutcome::Exact;
+        }
+        else
+        {
+            out.num_frames_to_generate = max_gen;
+            out.outcome = MfgResolveOutcome::ClampedToMax;
+        }
+        return out;
+    }
+    // 非法 Mode 枚举（强转/未初始化）保守归入 Off，避免把未知值下发给 Streamline。
+    if (cfg.mode != Mode::Dynamic)
+    {
+        out.mode = Mode::Off;
+        out.num_frames_to_generate = 1u;
+        out.dynamic_target_fps = 0u;
+        out.outcome = MfgResolveOutcome::Exact;
+        return out;
+    }
+    if (!caps.probed)
+    {
+        out.mode = Mode::On;
+        out.num_frames_to_generate = 1u;
+        out.dynamic_target_fps = 0u;
+        out.outcome = MfgResolveOutcome::PendingProbe2x;
+        return out;
+    }
+    if (caps.dynamic_mfg_supported)
+    {
+        std::uint32_t fps = cfg.dynamic_target_fps;
+        if (fps != 0u && (fps < 30u || fps > 1000u))
+            fps = 0u;
+        out.mode = Mode::Dynamic;
+        out.num_frames_to_generate = 1u;
+        out.dynamic_target_fps = fps;
+        out.outcome = MfgResolveOutcome::Exact;
+        return out;
+    }
+    out.mode = Mode::On;
+    out.num_frames_to_generate = 1u;
+    out.dynamic_target_fps = 0u;
+    out.outcome = MfgResolveOutcome::FallbackDynamic;
+    return out;
 }
 
 // 解析 OptiScaler.ini [FrameGen] FGInput：显式设为 dlssg 或 nukems（trim + ASCII 大小写无关）时返回 true。
@@ -320,7 +530,17 @@ struct ConstantsInput
 
 struct ConstantsData
 {
-    float m[16] {}; // 行主序单位阵
+    float m[16] {}; // 行主序单位阵（保留供 clipToLensClip 等向后兼容）
+    float camera_view_to_clip[16] {};
+    float clip_to_camera_view[16] {};
+    float clip_to_prev_clip[16] {};
+    float prev_clip_to_clip[16] {};
+    float camera_pos[3] {};
+    float camera_up[3] {};
+    float camera_right[3] {};
+    float camera_fwd[3] {};
+    bool has_real_camera = false;
+    bool has_prev_reprojection = false;
     float jitter[2] {};
     float mvec_scale[2] {};
     float aspect = 1.0f;
@@ -334,6 +554,417 @@ struct ConstantsData
     bool valid = false;
 };
 
+// 2026-12-22（DLSS-G 真实相机矩阵）：纯逻辑相机位姿与重投影矩阵构造（零 D3D/Win32/SL 依赖）。
+struct CameraPoseInput
+{
+    bool valid = false;
+    bool orthographic = false;
+    std::uint64_t camera_id = 0;
+    float w2c[16] {};
+    float fov_v_rad = 0.0f;
+    float aspect = 0.0f;
+    float near_z = 0.0f;
+    float far_z = 0.0f;
+};
+
+struct CameraBasis
+{
+    bool valid = false;
+    std::uint64_t camera_id = 0;
+    double pos[3] {};
+    double right[3] {};
+    double up[3] {};
+    double fwd[3] {};
+    double fov_v_rad = 0.0;
+    double aspect = 1.0;
+    double near_z = 0.1;
+    double far_z = 1000.0;
+};
+
+struct CameraMatricesResult
+{
+    bool valid = false;
+    bool has_prev_reprojection = false;
+    float view_to_clip[16] {};
+    float clip_to_view[16] {};
+    float clip_to_prev_clip[16] {};
+    float prev_clip_to_clip[16] {};
+    float pos[3] {};
+    float up[3] {};
+    float right[3] {};
+    float fwd[3] {};
+    float near_z = 0.1f;
+    float far_z = 1000.0f;
+    float fov_v_rad = 1.0472f;
+    float aspect = 1.0f;
+};
+
+struct CameraHistoryTracker
+{
+    bool has_prev = false;
+    CameraBasis prev {};
+
+    void clear() noexcept
+    {
+        has_prev = false;
+        prev = CameraBasis {};
+    }
+
+    bool commit_if_epoch(const CameraBasis &cur, std::uint64_t captured_epoch,
+                         std::uint64_t current_epoch) noexcept
+    {
+        if (captured_epoch != current_epoch)
+            return false;
+        if (!cur.valid || cur.camera_id == 0u)
+        {
+            clear();
+            return false;
+        }
+        prev = cur;
+        has_prev = true;
+        return true;
+    }
+};
+
+inline void set_identity_4x4(float m[16]) noexcept
+{
+    for (int i = 0; i < 16; ++i)
+        m[i] = 0.0f;
+    m[0] = 1.0f;
+    m[5] = 1.0f;
+    m[10] = 1.0f;
+    m[15] = 1.0f;
+}
+
+inline void set_identity_4x4_d(double m[16]) noexcept
+{
+    for (int i = 0; i < 16; ++i)
+        m[i] = 0.0;
+    m[0] = 1.0;
+    m[5] = 1.0;
+    m[10] = 1.0;
+    m[15] = 1.0;
+}
+
+inline void mul_4x4_d(const double a[16], const double b[16], double out[16]) noexcept
+{
+    for (int r = 0; r < 4; ++r)
+    {
+        for (int c = 0; c < 4; ++c)
+        {
+            double s = 0.0;
+            for (int k = 0; k < 4; ++k)
+                s += a[r * 4 + k] * b[k * 4 + c];
+            out[r * 4 + c] = s;
+        }
+    }
+}
+
+inline double dot3_d(const double a[3], const double b[3]) noexcept
+{
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+inline void cross3_d(const double a[3], const double b[3], double out[3]) noexcept
+{
+    out[0] = a[1] * b[2] - a[2] * b[1];
+    out[1] = a[2] * b[0] - a[0] * b[2];
+    out[2] = a[0] * b[1] - a[1] * b[0];
+}
+
+inline bool normalize3_d(double v[3]) noexcept
+{
+    const double n2 = dot3_d(v, v);
+    if (!std::isfinite(n2) || n2 <= 1e-12)
+        return false;
+    const double inv = 1.0 / std::sqrt(n2);
+    v[0] *= inv;
+    v[1] *= inv;
+    v[2] *= inv;
+    return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
+}
+
+inline bool decode_unity_camera_basis(const CameraPoseInput &in, CameraBasis &out) noexcept
+{
+    out = CameraBasis {};
+    if (!in.valid || in.orthographic || in.camera_id == 0u)
+        return false;
+    for (int i = 0; i < 16; ++i)
+    {
+        if (!std::isfinite(in.w2c[i]))
+            return false;
+    }
+    if (!std::isfinite(in.fov_v_rad) || !std::isfinite(in.aspect) ||
+        !std::isfinite(in.near_z) || !std::isfinite(in.far_z))
+        return false;
+
+    const double near_z = static_cast<double>(in.near_z);
+    const double far_z = static_cast<double>(in.far_z);
+    const double fov_v = static_cast<double>(in.fov_v_rad);
+    const double aspect = static_cast<double>(in.aspect);
+    if (!(near_z > 1e-4 && far_z > near_z + 1e-3 &&
+          fov_v > 0.01 && fov_v < 3.13 &&
+          aspect > 0.01 && aspect < 100.0))
+        return false;
+
+    // OpenGL 列主序 w2c：row0=(m0,m4,m8), row1=(m1,m5,m9), row2=(m2,m6,m10), t=(m12,m13,m14)。
+    const double row0[3] = { in.w2c[0], in.w2c[4], in.w2c[8] };
+    const double row1[3] = { in.w2c[1], in.w2c[5], in.w2c[9] };
+    const double row2[3] = { in.w2c[2], in.w2c[6], in.w2c[10] };
+    const double t[3] = { in.w2c[12], in.w2c[13], in.w2c[14] };
+
+    double max_ortho_err = 0.0;
+    const double *rows[3] = { row0, row1, row2 };
+    for (int i = 0; i < 3; ++i)
+    {
+        for (int j = 0; j < 3; ++j)
+        {
+            double s = 0.0;
+            for (int k = 0; k < 3; ++k)
+                s += rows[k][i] * rows[k][j];
+            const double target = (i == j) ? 1.0 : 0.0;
+            const double err = std::fabs(s - target);
+            if (err > max_ortho_err)
+                max_ortho_err = err;
+        }
+    }
+    if (!std::isfinite(max_ortho_err) || max_ortho_err > 1e-2)
+        return false;
+
+    double right[3] = { row0[0], row0[1], row0[2] };
+    double up[3] = { row1[0], row1[1], row1[2] };
+    double fwd[3] = { -row2[0], -row2[1], -row2[2] };
+    double fwd_cross_right[3] {};
+    cross3_d(fwd, right, fwd_cross_right);
+    if (dot3_d(fwd_cross_right, up) <= 0.5)
+        return false;
+
+    double pos[3] = {
+        -(t[0] * row0[0] + t[1] * row1[0] + t[2] * row2[0]),
+        -(t[0] * row0[1] + t[1] * row1[1] + t[2] * row2[1]),
+        -(t[0] * row0[2] + t[1] * row1[2] + t[2] * row2[2]),
+    };
+
+    // Gram-Schmidt 轻度正交归一化，满足 Streamline ASCD 正交基要求。
+    if (!normalize3_d(right))
+        return false;
+    const double d_fr = dot3_d(fwd, right);
+    fwd[0] -= d_fr * right[0];
+    fwd[1] -= d_fr * right[1];
+    fwd[2] -= d_fr * right[2];
+    if (!normalize3_d(fwd))
+        return false;
+    cross3_d(fwd, right, up);
+    if (!normalize3_d(up))
+        return false;
+
+    for (int i = 0; i < 3; ++i)
+    {
+        if (!std::isfinite(pos[i]) || !std::isfinite(right[i]) ||
+            !std::isfinite(up[i]) || !std::isfinite(fwd[i]))
+            return false;
+        out.pos[i] = pos[i];
+        out.right[i] = right[i];
+        out.up[i] = up[i];
+        out.fwd[i] = fwd[i];
+    }
+    out.camera_id = in.camera_id;
+    out.fov_v_rad = fov_v;
+    out.aspect = aspect;
+    out.near_z = near_z;
+    out.far_z = far_z;
+    out.valid = true;
+    return true;
+}
+
+inline bool build_reverse_z_proj_and_inv(double fov_v_rad, double aspect,
+                                         double near_z, double far_z,
+                                         double out_p[16], double out_inv[16]) noexcept
+{
+    const double tan_half = std::tan(fov_v_rad * 0.5);
+    if (!std::isfinite(tan_half) || tan_half <= 1e-6)
+        return false;
+    const double fy = 1.0 / tan_half;
+    const double fx = fy / aspect;
+    const double q = far_z - near_z;
+    const double fn = far_z * near_z;
+    if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(q) || !std::isfinite(fn) ||
+        fx <= 1e-9 || fy <= 1e-9 || q <= 1e-9 || fn <= 1e-9)
+        return false;
+
+    for (int i = 0; i < 16; ++i)
+    {
+        out_p[i] = 0.0;
+        out_inv[i] = 0.0;
+    }
+    // 行主序行向量 LH Reverse-Z（near -> 1, far -> 0）。
+    out_p[0] = fx;
+    out_p[5] = fy;
+    out_p[10] = -near_z / q;
+    out_p[11] = 1.0;
+    out_p[14] = fn / q;
+
+    out_inv[0] = 1.0 / fx;
+    out_inv[5] = 1.0 / fy;
+    out_inv[11] = q / fn;
+    out_inv[14] = 1.0;
+    out_inv[15] = 1.0 / far_z;
+
+    for (int i = 0; i < 16; ++i)
+    {
+        if (!std::isfinite(out_p[i]) || !std::isfinite(out_inv[i]))
+            return false;
+    }
+    return true;
+}
+
+inline CameraMatricesResult compute_camera_matrices(const CameraBasis &cur,
+                                                    const CameraBasis *prev,
+                                                    bool reset) noexcept
+{
+    CameraMatricesResult res {};
+    set_identity_4x4(res.view_to_clip);
+    set_identity_4x4(res.clip_to_view);
+    set_identity_4x4(res.clip_to_prev_clip);
+    set_identity_4x4(res.prev_clip_to_clip);
+    res.up[1] = 1.0f;
+    res.right[0] = 1.0f;
+    res.fwd[2] = 1.0f;
+    if (!cur.valid)
+        return res;
+
+    double p_cur[16] {};
+    double p_cur_inv[16] {};
+    if (!build_reverse_z_proj_and_inv(cur.fov_v_rad, cur.aspect, cur.near_z, cur.far_z,
+                                      p_cur, p_cur_inv))
+        return res;
+
+    double c2p[16] {};
+    double p2c[16] {};
+    set_identity_4x4_d(c2p);
+    set_identity_4x4_d(p2c);
+    bool has_prev_reproj = false;
+
+    if (!reset && prev != nullptr && prev->valid && prev->camera_id == cur.camera_id)
+    {
+        double p_prev[16] {};
+        double p_prev_inv[16] {};
+        if (build_reverse_z_proj_and_inv(prev->fov_v_rad, prev->aspect, prev->near_z, prev->far_z,
+                                         p_prev, p_prev_inv))
+        {
+            const double *cur_axes[3] = { cur.right, cur.up, cur.fwd };
+            const double *prev_axes[3] = { prev->right, prev->up, prev->fwd };
+            const double delta[3] = {
+                cur.pos[0] - prev->pos[0],
+                cur.pos[1] - prev->pos[1],
+                cur.pos[2] - prev->pos[2],
+            };
+            const double neg_delta[3] = { -delta[0], -delta[1], -delta[2] };
+
+            double v_c2p[16] {};
+            double v_p2c[16] {};
+            set_identity_4x4_d(v_c2p);
+            set_identity_4x4_d(v_p2c);
+            for (int r = 0; r < 3; ++r)
+            {
+                for (int c = 0; c < 3; ++c)
+                {
+                    const double d = dot3_d(cur_axes[r], prev_axes[c]);
+                    v_c2p[r * 4 + c] = d;
+                    v_p2c[c * 4 + r] = d;
+                }
+                v_c2p[3 * 4 + r] = dot3_d(delta, prev_axes[r]);
+                v_p2c[3 * 4 + r] = dot3_d(neg_delta, cur_axes[r]);
+            }
+
+            double tmp1[16] {};
+            double tmp2[16] {};
+            mul_4x4_d(p_cur_inv, v_c2p, tmp1);
+            mul_4x4_d(tmp1, p_prev, c2p);
+            mul_4x4_d(p_prev_inv, v_p2c, tmp2);
+            mul_4x4_d(tmp2, p_cur, p2c);
+
+            bool all_ok = true;
+            for (int i = 0; i < 16; ++i)
+            {
+                const float fc = static_cast<float>(c2p[i]);
+                const float fp = static_cast<float>(p2c[i]);
+                if (!std::isfinite(c2p[i]) || !std::isfinite(p2c[i]) ||
+                    !std::isfinite(fc) || !std::isfinite(fp))
+                {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if (all_ok)
+                has_prev_reproj = true;
+            else
+            {
+                set_identity_4x4_d(c2p);
+                set_identity_4x4_d(p2c);
+            }
+        }
+    }
+
+    for (int i = 0; i < 16; ++i)
+    {
+        const float vp = static_cast<float>(p_cur[i]);
+        const float vi = static_cast<float>(p_cur_inv[i]);
+        if (!std::isfinite(vp) || !std::isfinite(vi))
+            return res;
+        res.view_to_clip[i] = vp;
+        res.clip_to_view[i] = vi;
+        res.clip_to_prev_clip[i] = static_cast<float>(c2p[i]);
+        res.prev_clip_to_clip[i] = static_cast<float>(p2c[i]);
+    }
+    for (int i = 0; i < 3; ++i)
+    {
+        res.pos[i] = static_cast<float>(cur.pos[i]);
+        res.up[i] = static_cast<float>(cur.up[i]);
+        res.right[i] = static_cast<float>(cur.right[i]);
+        res.fwd[i] = static_cast<float>(cur.fwd[i]);
+        if (!std::isfinite(res.pos[i]) || !std::isfinite(res.up[i]) ||
+            !std::isfinite(res.right[i]) || !std::isfinite(res.fwd[i]))
+            return res;
+    }
+    res.near_z = static_cast<float>(cur.near_z);
+    res.far_z = static_cast<float>(cur.far_z);
+    res.fov_v_rad = static_cast<float>(cur.fov_v_rad);
+    res.aspect = static_cast<float>(cur.aspect);
+    if (!std::isfinite(res.near_z) || !std::isfinite(res.far_z) ||
+        !std::isfinite(res.fov_v_rad) || !std::isfinite(res.aspect))
+        return res;
+    res.has_prev_reprojection = has_prev_reproj;
+    res.valid = true;
+    return res;
+}
+
+inline void apply_camera_matrices(ConstantsData &cd, const CameraMatricesResult &cm) noexcept
+{
+    if (!cm.valid)
+        return;
+    for (int i = 0; i < 16; ++i)
+    {
+        cd.camera_view_to_clip[i] = cm.view_to_clip[i];
+        cd.clip_to_camera_view[i] = cm.clip_to_view[i];
+        cd.clip_to_prev_clip[i] = cm.clip_to_prev_clip[i];
+        cd.prev_clip_to_clip[i] = cm.prev_clip_to_clip[i];
+    }
+    for (int i = 0; i < 3; ++i)
+    {
+        cd.camera_pos[i] = cm.pos[i];
+        cd.camera_up[i] = cm.up[i];
+        cd.camera_right[i] = cm.right[i];
+        cd.camera_fwd[i] = cm.fwd[i];
+    }
+    cd.near_z = cm.near_z;
+    cd.far_z = cm.far_z;
+    cd.fov_v = cm.fov_v_rad;
+    cd.aspect = cm.aspect;
+    cd.has_real_camera = true;
+    cd.has_prev_reprojection = cm.has_prev_reprojection;
+}
+
 inline constexpr float kDefaultNearZ = 0.1f;
 inline constexpr float kDefaultFarZ = 1000.0f;
 inline constexpr float kDefaultFovV = 1.0472f;
@@ -346,12 +977,17 @@ inline float sanitize_finite(float v, float fallback = 0.0f) noexcept
 inline ConstantsData build_constants(const ConstantsInput &in) noexcept
 {
     ConstantsData out {};
-    for (int i = 0; i < 16; ++i)
-        out.m[i] = 0.0f;
-    out.m[0] = 1.0f;
-    out.m[5] = 1.0f;
-    out.m[10] = 1.0f;
-    out.m[15] = 1.0f;
+    set_identity_4x4(out.m);
+    set_identity_4x4(out.camera_view_to_clip);
+    set_identity_4x4(out.clip_to_camera_view);
+    set_identity_4x4(out.clip_to_prev_clip);
+    set_identity_4x4(out.prev_clip_to_clip);
+    out.camera_pos[0] = 0.0f; out.camera_pos[1] = 0.0f; out.camera_pos[2] = 0.0f;
+    out.camera_up[0] = 0.0f; out.camera_up[1] = 1.0f; out.camera_up[2] = 0.0f;
+    out.camera_right[0] = 1.0f; out.camera_right[1] = 0.0f; out.camera_right[2] = 0.0f;
+    out.camera_fwd[0] = 0.0f; out.camera_fwd[1] = 0.0f; out.camera_fwd[2] = 1.0f;
+    out.has_real_camera = false;
+    out.has_prev_reprojection = false;
 
     out.jitter[0] = sanitize_finite(in.jitter_x, 0.0f);
     out.jitter[1] = sanitize_finite(in.jitter_y, 0.0f);
@@ -597,6 +1233,8 @@ struct DlssgOptionsKey
     bool valid = false;
     std::uint32_t viewport_id = 0;
     std::uint32_t mode = 0;
+    std::uint32_t num_frames_to_generate = 1;
+    std::uint32_t dynamic_target_fps = 0;
     std::uint32_t num_back_buffers = 0;
     std::uint32_t render_w = 0;
     std::uint32_t render_h = 0;
@@ -609,6 +1247,8 @@ struct DlssgOptionsKey
     bool operator==(const DlssgOptionsKey &o) const noexcept
     {
         return valid == o.valid && viewport_id == o.viewport_id && mode == o.mode &&
+               num_frames_to_generate == o.num_frames_to_generate &&
+               dynamic_target_fps == o.dynamic_target_fps &&
                num_back_buffers == o.num_back_buffers && render_w == o.render_w &&
                render_h == o.render_h && color_w == o.color_w && color_h == o.color_h &&
                color_format == o.color_format && hudless_fmt == o.hudless_fmt &&
@@ -625,6 +1265,9 @@ struct DlssgOptionsKey
 struct UiAlphaFallbackLatch
 {
     bool active = false;
+    std::uint32_t mode = 0;
+    std::uint32_t num_frames_to_generate = 1;
+    std::uint32_t dynamic_target_fps = 0;
     std::uint32_t render_w = 0;
     std::uint32_t render_h = 0;
     std::uint32_t color_w = 0;
@@ -637,7 +1280,10 @@ struct UiAlphaFallbackLatch
 inline bool uialpha_latch_matches(const UiAlphaFallbackLatch &latch,
                                   const DlssgOptionsKey &key) noexcept
 {
-    return latch.active && latch.render_w == key.render_w && latch.render_h == key.render_h &&
+    return latch.active && latch.mode == key.mode &&
+           latch.num_frames_to_generate == key.num_frames_to_generate &&
+           latch.dynamic_target_fps == key.dynamic_target_fps &&
+           latch.render_w == key.render_w && latch.render_h == key.render_h &&
            latch.color_w == key.color_w && latch.color_h == key.color_h &&
            latch.sc_format == key.color_format && latch.hudless_fmt == key.hudless_fmt &&
            latch.uialpha_fmt == key.uialpha_fmt;
@@ -660,13 +1306,19 @@ struct StateSampleKey
     std::uint32_t display_h = 0;
     std::uint32_t hudless_fmt = 0;
     std::uint32_t effective_uialpha_fmt = 0;
+    std::uint32_t effective_mode = 0;
+    std::uint32_t num_frames_to_generate = 1;
+    std::uint32_t dynamic_target_fps = 0;
 
     bool operator==(const StateSampleKey &o) const noexcept
     {
         return was_3d == o.was_3d && render_w == o.render_w && render_h == o.render_h &&
                display_w == o.display_w && display_h == o.display_h &&
                hudless_fmt == o.hudless_fmt &&
-               effective_uialpha_fmt == o.effective_uialpha_fmt;
+               effective_uialpha_fmt == o.effective_uialpha_fmt &&
+               effective_mode == o.effective_mode &&
+               num_frames_to_generate == o.num_frames_to_generate &&
+               dynamic_target_fps == o.dynamic_target_fps;
     }
     bool operator!=(const StateSampleKey &o) const noexcept
     {
@@ -726,6 +1378,349 @@ struct StateSampleGate
     }
 };
 
+// 2026-12-21（SDR 交换链清后缓冲 Alpha + 影子 BlendState 捕获 2D UIAlpha）：
+// 纯逻辑层（零 D3D/Win32 依赖，NgxDlssGTest 直接覆盖）。
+// 枚举值严格对照 Windows SDK 10.0.26100.0\um\d3d11.h:1785-1795（D3D11_BLEND / D3D11_BLEND_OP_ADD）：
+// 注意 DEST_ALPHA=7、INV_DEST_ALPHA=8、SRC_ALPHA_SAT=11（9/10 是 DEST_COLOR/INV_DEST_COLOR）。
+inline constexpr std::uint32_t kBlendZero = 1u;
+inline constexpr std::uint32_t kBlendOne = 2u;
+inline constexpr std::uint32_t kBlendSrcAlpha = 5u;
+inline constexpr std::uint32_t kBlendInvSrcAlpha = 6u;
+inline constexpr std::uint32_t kBlendDestAlpha = 7u;
+inline constexpr std::uint32_t kBlendInvDestAlpha = 8u;
+inline constexpr std::uint32_t kBlendSrcAlphaSat = 11u;
+inline constexpr std::uint32_t kBlendOpAdd = 1u;
+
+// SDR 8-bit 交换链格式判据（27=R8G8B8A8_TYPELESS, 28=UNORM, 29=UNORM_SRGB,
+// 90=B8G8R8A8_TYPELESS, 87=UNORM, 91=UNORM_SRGB）；HDR10(24)/23/10/9/0/61 返回 false。
+inline constexpr bool is_sdr_bb_uialpha_format(std::uint32_t fmt) noexcept
+{
+    return fmt == 27u || fmt == 28u || fmt == 29u ||
+           fmt == 87u || fmt == 90u || fmt == 91u;
+}
+
+// SDR 后缓冲 SRV 格式映射（按纹理实际 GetDesc().Format 查表）：
+//   27(TYPELESS)->28, 28->28, 29->29, 90(TYPELESS)->87, 87->87, 91->91，其余返回 0。
+// 为什么 29 必须映射到 29（区别于 hudless_typed_format(29)=28 / ui_src_srv_format(29)=28）：
+//   D3D11 规定 typed 纹理建 SRV 必须使用完全同格式，m_bb_d11 实际为 R8G8B8A8_UNORM_SRGB(29)，
+//   传 28 会返回 E_INVALIDARG；sRGB 仅作用于 RGB，.a 恒为线性 UNORM。
+inline constexpr std::uint32_t sdr_bb_srv_format(std::uint32_t tex_fmt) noexcept
+{
+    switch (tex_fmt)
+    {
+        case 27u:
+            return 28u;
+        case 28u:
+            return 28u;
+        case 29u:
+            return 29u;
+        case 90u:
+            return 87u;
+        case 87u:
+            return 87u;
+        case 91u:
+            return 91u;
+        default:
+            return 0u;
+    }
+}
+
+struct SdrBlendDesc
+{
+    bool blend_enable = false;
+    bool independent_blend = false;
+    bool alpha_to_coverage = false;
+    std::uint32_t src_blend = 0;
+    std::uint32_t dest_blend = 0;
+    std::uint32_t blend_op = 0;
+    std::uint32_t src_blend_alpha = 0;
+    std::uint32_t dest_blend_alpha = 0;
+    std::uint32_t blend_op_alpha = 0;
+    std::uint32_t write_mask = 0;
+};
+
+// 决定是否把游戏的 2D UI BlendState 替换为影子状态（仅改 Alpha 混合因子，RGB 逐字段不变）：
+//   1) 未开混合 / 独立混合 / alpha_to_coverage / write_mask==0 → false（不改写）；
+//   2) RGB 混合因子含 DEST_ALPHA(7)/INV_DEST_ALPHA(8)/SRC_ALPHA_SAT(11) → false（RGB 安全硬守卫）；
+//   3) 已是干净累加（sba=ONE, dba∈{INV_SRC_ALPHA,ONE}, opa=ADD, mask含0x8）→ false；
+//   4) 其余：仅设 sba=ONE, dba=INV_SRC_ALPHA, opa=ADD, write_mask|=0x8，返回 true。
+inline bool decide_sdr_ui_shadow_blend(const SdrBlendDesc &in, SdrBlendDesc &out) noexcept
+{
+    if (!in.blend_enable || in.independent_blend || in.alpha_to_coverage || in.write_mask == 0u)
+        return false;
+    if (in.src_blend == kBlendDestAlpha || in.src_blend == kBlendInvDestAlpha ||
+        in.src_blend == kBlendSrcAlphaSat ||
+        in.dest_blend == kBlendDestAlpha || in.dest_blend == kBlendInvDestAlpha ||
+        in.dest_blend == kBlendSrcAlphaSat)
+        return false;
+    if (in.src_blend_alpha == kBlendOne &&
+        (in.dest_blend_alpha == kBlendInvSrcAlpha || in.dest_blend_alpha == kBlendOne) &&
+        in.blend_op_alpha == kBlendOpAdd && (in.write_mask & 0x8u) != 0u)
+        return false;
+    out = in;
+    out.src_blend_alpha = kBlendOne;
+    out.dest_blend_alpha = kBlendInvSrcAlpha;
+    out.blend_op_alpha = kBlendOpAdd;
+    out.write_mask |= 0x8u;
+    return true;
+}
+
+// 2026-12-22（官方状态跃迁单帧 reset）：触发 sl::Constants::reset 的纯逻辑键。
+// 覆盖超分渲染/显示分辨率及交换链尺寸/格式，全字段均为 uint32 POD，零 D3D/Win32 依赖。
+struct TemporalResetKey
+{
+    std::uint32_t render_w = 0;
+    std::uint32_t render_h = 0;
+    std::uint32_t display_w = 0;
+    std::uint32_t display_h = 0;
+    std::uint32_t sc_w = 0;
+    std::uint32_t sc_h = 0;
+    std::uint32_t sc_fmt = 0;
+
+    bool operator==(const TemporalResetKey &o) const noexcept
+    {
+        return render_w == o.render_w && render_h == o.render_h &&
+               display_w == o.display_w && display_h == o.display_h &&
+               sc_w == o.sc_w && sc_h == o.sc_h && sc_fmt == o.sc_fmt;
+    }
+
+    bool operator!=(const TemporalResetKey &o) const noexcept
+    {
+        return !(*this == o);
+    }
+};
+
+enum class TemporalResetReason : std::uint8_t
+{
+    None = 0,
+    Game,
+    FirstFrame,
+    Discontinuity,
+    DimsOrFmt,
+    UirSwitch,
+};
+
+struct TemporalResetDecision
+{
+    bool reset = false;
+    TemporalResetReason reason = TemporalResetReason::None;
+    std::uint64_t epoch = 0;
+};
+
+inline const char *temporal_reset_reason_name(TemporalResetReason r) noexcept
+{
+    switch (r)
+    {
+        case TemporalResetReason::None:
+            return "none";
+        case TemporalResetReason::Game:
+            return "game";
+        case TemporalResetReason::FirstFrame:
+            return "first";
+        case TemporalResetReason::Discontinuity:
+            return "discontinuity";
+        case TemporalResetReason::DimsOrFmt:
+            return "dims_or_fmt";
+        case TemporalResetReason::UirSwitch:
+            return "uir_switch";
+        default:
+            return "none";
+    }
+}
+
+// 2026-12-22（官方状态跃迁单帧 reset）：单调 epoch 保护的状态机。
+// epoch 仅在 reset_all() 与 mark_discontinuity() 递增，不受选项缓存失效或 UIAlpha 回退影响，
+// 防止并发 submit/present_pre 在中断后提交旧状态而吞掉中断或回写过期 UIR 状态。
+struct TemporalResetTracker
+{
+    std::uint64_t epoch = 0;
+    bool has_prev = false;
+    bool pending_discontinuity = false;
+    bool pending_uir_switch = false;
+    bool has_prev_uir = false;
+    bool prev_uir = false;
+    TemporalResetKey prev_key {};
+
+    void reset_all() noexcept
+    {
+        ++epoch;
+        has_prev = false;
+        pending_discontinuity = false;
+        pending_uir_switch = false;
+        has_prev_uir = false;
+        prev_uir = false;
+        prev_key = TemporalResetKey {};
+    }
+
+    void mark_discontinuity() noexcept
+    {
+        ++epoch;
+        pending_discontinuity = true;
+        // 清空 UIR 历史，避免中断恢复首帧同时叠加语义重复的 uir_switch。
+        pending_uir_switch = false;
+        has_prev_uir = false;
+        prev_uir = false;
+    }
+
+    std::uint64_t current_epoch() const noexcept
+    {
+        return epoch;
+    }
+
+    TemporalResetDecision evaluate(const TemporalResetKey &cur, bool game_reset) const noexcept
+    {
+        if (game_reset)
+            return {true, TemporalResetReason::Game, epoch};
+        if (!has_prev)
+            return {true, TemporalResetReason::FirstFrame, epoch};
+        if (pending_discontinuity)
+            return {true, TemporalResetReason::Discontinuity, epoch};
+        if (cur != prev_key)
+            return {true, TemporalResetReason::DimsOrFmt, epoch};
+        if (pending_uir_switch)
+            return {true, TemporalResetReason::UirSwitch, epoch};
+        return {false, TemporalResetReason::None, epoch};
+    }
+
+    // 仅在 slSetConstants 返回 eOk 后调用；epoch 失配时不提交，避免吞掉并发中断/重置。
+    bool commit_submitted_if_epoch(const TemporalResetKey &cur,
+                                   std::uint64_t captured_epoch) noexcept
+    {
+        if (captured_epoch != epoch)
+            return false;
+        has_prev = true;
+        prev_key = cur;
+        pending_discontinuity = false;
+        pending_uir_switch = false;
+        return true;
+    }
+
+    // 仅在 on_present_pre 3D 分支 slDLSSGSetOptions（或 Preset A 回退）返回 eOk 后调用；
+    // 初始化/中断后的首个 3D 帧只建基线，不误触 uir_switch。
+    bool note_3d_uir_if_epoch(bool uir_on, std::uint64_t captured_epoch) noexcept
+    {
+        if (captured_epoch != epoch)
+            return false;
+        if (has_prev_uir && prev_uir != uir_on)
+            pending_uir_switch = true;
+        has_prev_uir = true;
+        prev_uir = uir_on;
+        return true;
+    }
+};
+
+// 2026-12-22（DLSS-G 静态世界 FP32 运动矢量去量化）：
+// 原神运动矢量为 R10G10B10A2 平方编码，4K 转动镜头时静态世界会出现等距的量化阶梯断层。
+// 本函数用无量化 R32_FLOAT 深度经 clip_to_prev_clip 重投影得到解析相机运动矢量 cam_mv，
+// 仅在 game_mv 与 cam_mv 的差值落在 10-bit 量化误差带内时替换为 cam_mv，否则保留 game_mv。
+// 返回：去量化后的 UV 空间运动矢量（顶左原点）+ 是否发生替换（仅单测断言用）。
+struct MvDequantOut
+{
+    float x = 0.0f;
+    float y = 0.0f;
+    bool replaced = false; // = (x != game_mv_x || y != game_mv_y)
+};
+
+// 2026-12-22（DLSS-G 静态世界 FP32 运动矢量去量化）：
+// 与 NgxDlssG.cpp 的 kDequantMvHlsl 逐项同式（系数 / 顺序 / 逐分量运算一致）；
+// 内部中间量用 double 计算，返回值转 float；所有 fail-open 路径均原样返回 game_mv。
+inline MvDequantOut dequantize_static_mv_pixel(float pixel_x, float pixel_y, float z_ndc,
+                                               float game_mv_x, float game_mv_y,
+                                               const float clip_to_prev_clip[16],
+                                               float render_w, float render_h) noexcept
+{
+    const MvDequantOut fail_open { game_mv_x, game_mv_y, false };
+    const double w = static_cast<double>(render_w);
+    const double h = static_cast<double>(render_h);
+    if (!(w > 0.0) || !(h > 0.0))
+        return fail_open;
+    if (!std::isfinite(z_ndc) || !std::isfinite(game_mv_x) || !std::isfinite(game_mv_y))
+        return fail_open;
+
+    const double px = static_cast<double>(pixel_x);
+    const double py = static_cast<double>(pixel_y);
+    const double z = static_cast<double>(z_ndc);
+    const double uv_x = (px + 0.5) / w;
+    const double uv_y = (py + 0.5) / h;
+    // 顶左原点像素坐标 → NDC（y 向上）。
+    const double cur_ndc_x = uv_x * 2.0 - 1.0;
+    const double cur_ndc_y = 1.0 - uv_y * 2.0;
+
+    // clip_to_prev_clip 按 4 行 float4 行向量索引（行 r = [r*4 .. r*4+3]）：
+    // prev_clip = cur_ndc.x * row0 + cur_ndc.y * row1 + z_ndc * row2 + row3。
+    const double r0x = static_cast<double>(clip_to_prev_clip[0]);
+    const double r0y = static_cast<double>(clip_to_prev_clip[1]);
+    const double r0w = static_cast<double>(clip_to_prev_clip[3]);
+    const double r1x = static_cast<double>(clip_to_prev_clip[4]);
+    const double r1y = static_cast<double>(clip_to_prev_clip[5]);
+    const double r1w = static_cast<double>(clip_to_prev_clip[7]);
+    const double r2x = static_cast<double>(clip_to_prev_clip[8]);
+    const double r2y = static_cast<double>(clip_to_prev_clip[9]);
+    const double r2w = static_cast<double>(clip_to_prev_clip[11]);
+    const double r3x = static_cast<double>(clip_to_prev_clip[12]);
+    const double r3y = static_cast<double>(clip_to_prev_clip[13]);
+    const double r3w = static_cast<double>(clip_to_prev_clip[15]);
+    const double prev_clip_x = cur_ndc_x * r0x + cur_ndc_y * r1x + z * r2x + r3x;
+    const double prev_clip_y = cur_ndc_x * r0y + cur_ndc_y * r1y + z * r2y + r3y;
+    const double prev_clip_w = cur_ndc_x * r0w + cur_ndc_y * r1w + z * r2w + r3w;
+    // prev_clip.w 必须严格大于 1e-5 且有限：+Inf 满足 > 1e-5，必须显式排除。
+    if (!(prev_clip_w > 1e-5) || std::isnan(prev_clip_w) || std::isinf(prev_clip_w))
+        return fail_open;
+    if (!std::isfinite(prev_clip_x) || !std::isfinite(prev_clip_y))
+        return fail_open;
+
+    const double prev_ndc_x = prev_clip_x / prev_clip_w;
+    const double prev_ndc_y = prev_clip_y / prev_clip_w;
+    const double prev_uv_x = prev_ndc_x * 0.5 + 0.5;
+    const double prev_uv_y = 0.5 - prev_ndc_y * 0.5;
+    const double cam_mv_x = prev_uv_x - uv_x;
+    const double cam_mv_y = prev_uv_y - uv_y;
+    if (!std::isfinite(cam_mv_x) || !std::isfinite(cam_mv_y))
+        return fail_open;
+    // CS 侧全程 float 运算：若中间量在 float 范围内已溢出为 Inf/NaN（如 prev_clip.x / prev_clip.w 极大），
+    // HLSL 会判 cam_mv 非有限并保留原值；此处对 double 结果做同样的 float 可表示性判定以保持同口径。
+    if (!std::isfinite(static_cast<float>(cam_mv_x)) ||
+        !std::isfinite(static_cast<float>(cam_mv_y)))
+        return fail_open;
+
+    const double gmv_x = static_cast<double>(game_mv_x);
+    const double gmv_y = static_cast<double>(game_mv_y);
+    // d_est = 0.5 * sqrt(max(|cam_mv|, |game_mv|))；
+    // q1 = 8 * max(d_est, 1/1023) / 1023 为一个 10-bit LSB 对应的 |mv| 跳变。
+    const double min_d = 1.0 / 1023.0;
+    const double d_est_x =
+        0.5 * std::sqrt(std::fmax(std::fabs(cam_mv_x), std::fabs(gmv_x)));
+    const double d_est_y =
+        0.5 * std::sqrt(std::fmax(std::fabs(cam_mv_y), std::fabs(gmv_y)));
+    const double q1_x = 8.0 * std::fmax(d_est_x, min_d) / 1023.0;
+    const double q1_y = 8.0 * std::fmax(d_est_y, min_d) / 1023.0;
+    const double err_x = std::fabs(gmv_x - cam_mv_x);
+    const double err_y = std::fabs(gmv_y - cam_mv_y);
+    const double lo_x = 3.0 * q1_x + 0.75 / w;
+    const double lo_y = 3.0 * q1_y + 0.75 / h;
+    const double hi_x = 5.0 * q1_x + 1.50 / w;
+    const double hi_y = 5.0 * q1_y + 1.50 / h;
+    double t_x = (err_x - lo_x) / std::fmax(hi_x - lo_x, 1e-7);
+    double t_y = (err_y - lo_y) / std::fmax(hi_y - lo_y, 1e-7);
+    if (t_x < 0.0)
+        t_x = 0.0;
+    else if (t_x > 1.0)
+        t_x = 1.0;
+    if (t_y < 0.0)
+        t_y = 0.0;
+    else if (t_y > 1.0)
+        t_y = 1.0;
+    const double t = std::fmax(t_x, t_y);
+    const double blend = t * t * (3.0 - 2.0 * t);
+    const double out_x = cam_mv_x + (gmv_x - cam_mv_x) * blend;
+    const double out_y = cam_mv_y + (gmv_y - cam_mv_y) * blend;
+    MvDequantOut out;
+    out.x = static_cast<float>(out_x);
+    out.y = static_cast<float>(out_y);
+    out.replaced = (out.x != game_mv_x || out.y != game_mv_y);
+    return out;
+}
+
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
 
 using Microsoft::WRL::ComPtr;
@@ -770,6 +1765,7 @@ void set_completed_fence_getter(GetCompletedFenceFn fn, void *user) noexcept;
 void set_on_activated_callback(void (*fn)()) noexcept;
 void set_conflict_probe(PrecheckInput (*fn)()) noexcept;
 void set_log_callback(void (*fn)(int level, const char *msg)) noexcept;
+void set_mfg_config(const MfgConfig &cfg) noexcept;
 // 2026-12-20：追加 Streamline 插件搜索目录（由 load_config 注入 NgxFeatureDirs）。
 void add_extra_plugin_dir(const wchar_t *dir);
 
@@ -787,6 +1783,29 @@ void on_upscale_submit(const void *input, void *context) noexcept;
 void on_post_dispatch_pre_overlay(void *context, void *output_target) noexcept;
 bool is_ui_capture_armed() noexcept;
 void on_draw3_candidate(void *context, void *backbuffer_tex) noexcept;
+
+// 2026-12-21（SDR 交换链清后缓冲 Alpha + 影子 BlendState 捕获 2D UIAlpha）：
+// 由 Dx11FsrBridge.cpp 在 install_context_hooks 捕获原虚表函数后、clone_and_patch_vtable 前注入，
+// 保证内部调用不重入挂钩。
+using OrigDrawFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT);
+using OrigOmSetBlendStateFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11BlendState *,
+                                                        const FLOAT *, UINT);
+using OrigOmSetRenderTargetsFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT,
+                                                           ID3D11RenderTargetView *const *,
+                                                           ID3D11DepthStencilView *);
+
+void set_d3d11_orig_fns(OrigDrawFn orig_draw, OrigOmSetBlendStateFn orig_om_set_blend,
+                        OrigOmSetRenderTargetsFn orig_om_set_rt) noexcept;
+bool is_sdr_ui_blit_armed() noexcept;
+bool on_sdr_blit_pre(void *context, void *backbuffer_tex) noexcept;
+void on_sdr_blit_post(void *context, void *backbuffer_tex) noexcept;
+bool is_sdr_ui_phase_active() noexcept;
+void on_sdr_om_set_blend_state(void *context, void *blend_state, const float *blend_factor,
+                               std::uint32_t sample_mask) noexcept;
+void on_sdr_om_set_render_targets(void *context, std::uint32_t count, void *const *rtvs,
+                                  void *backbuffer_tex, bool rt_unchanged_sentinel) noexcept;
+void on_sdr_ui_extract_pre_present(void *backbuffer_tex) noexcept;
+
 void on_present_pre(void *proxy_swapchain) noexcept;
 void on_present_post(void *proxy_swapchain, std::int32_t present_hr, std::uint64_t v_post) noexcept;
 void on_suspend_pre(const char *reason) noexcept;

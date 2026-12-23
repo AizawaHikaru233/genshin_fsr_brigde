@@ -85,6 +85,33 @@ struct CameraPose
     bool valid = false;
 };
 
+// 2026-12-22（DLSS-G 真实相机矩阵）：由语义特征动态提取的 Unity 原生相机字段偏移。
+struct NativeCameraOffsets
+{
+    std::uint32_t cached_ptr = 0;
+    std::uint32_t world_to_cam = 0;
+    std::uint32_t proj = 0;
+    std::uint32_t fov = 0;
+    std::uint32_t aspect = 0;
+    std::uint32_t near_clip = 0;
+    std::uint32_t far_clip = 0;
+    bool valid = false;
+};
+
+// 2026-12-22（DLSS-G 真实相机矩阵）：在 Unity 主线程 on_render_enter 读取的当帧原生相机快照。
+// 注意：fov_deg 为 Unity 原生 m_FieldOfView 角度制（非弧度）；下游填充 FrameInput 时显式转换。
+struct NativeCameraSnapshot
+{
+    bool valid = false;
+    bool orthographic = false;
+    std::uint64_t camera_id = 0;
+    float w2c[16] {};
+    float fov_deg = 0.0f;
+    float aspect = 0.0f;
+    float near_clip = 0.0f;
+    float far_clip = 0.0f;
+};
+
 // stub 从 FFX_FSR2 实例捕获的每帧参数（字段偏移来自 6.6/6.7 dump，getter 字节已实证）
 struct CapturedParams
 {
@@ -95,6 +122,7 @@ struct CapturedParams
     std::uint32_t frame_index = 0;
     float jitter_x = 0.0f, jitter_y = 0.0f;
     CameraPose camera_pose {};
+    NativeCameraSnapshot camera {};
 };
 
 // One concrete FFX_FSR2::Render invocation.  The draw hook must consume a
@@ -158,13 +186,23 @@ using SizeChangeCallback = void(*)(std::uint64_t instance,
                                    std::uint64_t render_calls);
 void set_size_change_callback(SizeChangeCallback cb);
 
+// 2026-12-22（DLSS-G 真实相机矩阵）：从 camera_rva / projection_setter_rva 动态提取原生偏移。
+bool extract_native_camera_offsets(std::uint64_t exe_base,
+                                   std::uint32_t camera_rva,
+                                   std::uint32_t proj_setter_rva,
+                                   NativeCameraOffsets &out);
+// 发布已验证的原生相机偏移（atomic_bool 守卫，零锁读）。
+void set_native_camera_offsets(const NativeCameraOffsets &offsets);
+
 // 2026-08-26（AA 修复）：相机参数捕获——ConfigureJitteredProjectionMatrix(camera)
 // 每帧把本帧 jitter 写进相机投影矩阵（OnPreCull 调用，rdx=camera 结构体指针）。
 // 抓取其结构体前 64 个 float（512B），用于确定游戏真实 near/far/FOV（RE 未确定）。
-bool install_camera(std::uint64_t exe_base, const Config &cfg);
+bool install_camera(std::uint64_t exe_base, const Config &cfg, bool capture_floats = true);
 bool camera_ready();
 std::uint64_t camera_generation();
 std::size_t camera_floats(float *out, std::size_t capacity); // 拷贝捕获到的相机前段浮点
+std::uint64_t camera_call_count();
+std::uint64_t native_camera_fault_count();
 
 // 在 ConfigureJitteredProjectionMatrix 的已确认 setter 入口观察最终 4x4 矩阵。
 // 只复制 setter 的 rdx 入参，绝不修改 Camera 或矩阵内容。

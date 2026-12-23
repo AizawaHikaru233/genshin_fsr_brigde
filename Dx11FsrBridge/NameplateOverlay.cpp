@@ -5,7 +5,8 @@
 //   · RTV[0] == 已知 FSR 输入 color_tex，RTV 仅 1 个，且 DSV != nullptr（保留硬件 ZTest）；
 //   · BlendEnable == TRUE，SrcBlend=SRC_ALPHA，DestBlend=INV_SRC_ALPHA，BlendOp=ADD；
 //   · DepthStencilState.DepthWriteMask == ZERO；
-//   · PS SRV 中存在 A8_UNORM 方形字体图集（实测 SRV[0]=1024x1024:fmt65）。
+//   · 实机取证观测到名牌绑定 A8_UNORM 方形字体图集（SRV[0]=1024x1024:fmt65）；当前
+//     try_redirect_draw 仅按上述 RTV/DSV/Blend/DSS 状态匹配，不额外查 PS SRV，避免每 draw 增加 COM 开销。
 //
 // 流程：
 //   1) 超分前：把满足上述特征的 DrawCall 改写到同尺寸透明 R16G16B16A16_FLOAT OverlayRT，
@@ -248,12 +249,6 @@ DXGI_FORMAT rtv_format_for_texture(const D3D11_TEXTURE2D_DESC &desc)
         default:
             return desc.Format;
     }
-}
-
-bool is_a8_font_atlas_format(DXGI_FORMAT fmt)
-{
-    // DXGI_FORMAT_A8_UNORM == 65；实测名牌 SRV[0]=1024x1024:fmt65
-    return fmt == DXGI_FORMAT_A8_UNORM;
 }
 
 void reset_device_dependent_locked()

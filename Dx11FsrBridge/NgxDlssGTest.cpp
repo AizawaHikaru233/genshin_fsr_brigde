@@ -151,6 +151,42 @@ void test_parse_mode()
         }
     }
 
+    // 2026-12-23（官方 MFG）：固定 2x..6x 与动态 MFG 解析。
+    {
+        struct MfgCase
+        {
+            const wchar_t *text;
+            Mode want_mode;
+            std::uint32_t want_gen;
+            std::uint32_t want_fps;
+        };
+        const MfgCase mfg_cases[] = {
+            {L"on", Mode::On, 1u, 0u},
+            {L"1", Mode::On, 1u, 0u},
+            {L"2x", Mode::On, 1u, 0u},
+            {L" 2X\t", Mode::On, 1u, 0u},
+            {L"3x", Mode::On, 2u, 0u},
+            {L" 4X\r\n", Mode::On, 3u, 0u},
+            {L"5x", Mode::On, 4u, 0u},
+            {L"6x", Mode::On, 5u, 0u},
+            {L"dynamic", Mode::Dynamic, 1u, 0u},
+            {L"DYNAMIC", Mode::Dynamic, 1u, 0u},
+            {L"dynamic:30", Mode::Dynamic, 1u, 30u},
+            {L"dynamic:120", Mode::Dynamic, 1u, 120u},
+            {L"dynamic:240", Mode::Dynamic, 1u, 240u},
+            {L"dynamic:1000", Mode::Dynamic, 1u, 1000u},
+            {L"  Dynamic:144\t", Mode::Dynamic, 1u, 144u},
+        };
+        for (const MfgCase &c : mfg_cases)
+        {
+            const ModeParseResult result = parse_mode_str(c.text);
+            CHECK(!result.invalid);
+            CHECK(result.mode == c.want_mode);
+            CHECK_EQ(result.num_frames_to_generate, c.want_gen);
+            CHECK_EQ(result.dynamic_target_fps, c.want_fps);
+        }
+    }
+
     // 非法值：越界数字 / 符号 / 拼错 / 非 ASCII 空白 / 布尔词。
     {
         const wchar_t *const invalid_cases[] = {
@@ -167,13 +203,34 @@ void test_parse_mode()
             L"\u3000on",
             L"on\u3000",
             L"启用",
+            // 2026-12-23（官方 MFG）：越界倍率/非法动态目标帧率。
+            L"1x",
+            L"7x",
+            L"0x",
+            L"dynamic:",
+            L"dynamic:0",
+            L"dynamic:29",
+            L"dynamic:1001",
+            L"dynamic:0120",
+            L"dynamic: 120",
+            L"dynamic:120.5",
+            L"dynamic:abc",
+            L"dynamic:-60",
+            L"dynamic:+60",
         };
         for (const wchar_t *text : invalid_cases)
         {
             const ModeParseResult result = parse_mode_str(text);
             CHECK(result.invalid);
             CHECK(result.mode == Mode::Off);
+            CHECK_EQ(result.num_frames_to_generate, 1u);
+            CHECK_EQ(result.dynamic_target_fps, 0u);
         }
+        const ModeParseResult off_result = parse_mode_str(L"off");
+        CHECK(!off_result.invalid);
+        CHECK(off_result.mode == Mode::Off);
+        CHECK_EQ(off_result.num_frames_to_generate, 1u);
+        CHECK_EQ(off_result.dynamic_target_fps, 0u);
     }
 }
 
@@ -688,6 +745,7 @@ void test_state_machine_3d()
     CHECK_EQ(kSleepFailureThreshold, 3u);
     CHECK_EQ(static_cast<std::uint8_t>(Mode::Off), 0u);
     CHECK_EQ(static_cast<std::uint8_t>(Mode::On), 1u);
+    CHECK_EQ(static_cast<std::uint8_t>(Mode::Dynamic), 2u);
 
     const std::uint8_t p012[] = {0, 1, 2};
     const std::uint8_t p34[] = {3, 4};
@@ -969,6 +1027,8 @@ void test_dlssg_options_key()
     a.valid = true;
     a.viewport_id = 0;
     a.mode = 1;
+    a.num_frames_to_generate = 1;
+    a.dynamic_target_fps = 0;
     a.num_back_buffers = 3;
     a.render_w = 1920;
     a.render_h = 1080;
@@ -983,6 +1043,8 @@ void test_dlssg_options_key()
     { auto c = a; c.valid = false; CHECK(a != c); }
     { auto c = a; c.viewport_id = 1; CHECK(a != c); }
     { auto c = a; c.mode = 0; CHECK(a != c); }
+    { auto c = a; c.num_frames_to_generate = 3; CHECK(a != c); }
+    { auto c = a; c.dynamic_target_fps = 120; CHECK(a != c); }
     { auto c = a; c.num_back_buffers = 2; CHECK(a != c); }
     { auto c = a; c.render_w = 1280; CHECK(a != c); }
     { auto c = a; c.render_h = 720; CHECK(a != c); }
@@ -1038,6 +1100,9 @@ void test_state_sample_gate()
     StateSampleKey k2 = k;
     k2.effective_uialpha_fmt = 0;
     CHECK(gate.begin(k2));
+    { auto c = k; c.effective_mode = 2; CHECK(gate.begin(c)); }
+    { auto c = k; c.num_frames_to_generate = 3; CHECK(gate.begin(c)); }
+    { auto c = k; c.dynamic_target_fps = 120; CHECK(gate.begin(c)); }
 
     // 生命周期重置：tick/has_prev_key/last_failed/err_logged 清零，下一帧立即采样。
     gate.reset();
@@ -1055,6 +1120,8 @@ void test_ui_alpha_fallback_latch()
     DlssgOptionsKey k {};
     k.valid = true;
     k.mode = 1;
+    k.num_frames_to_generate = 2;
+    k.dynamic_target_fps = 0;
     k.num_back_buffers = 3;
     k.render_w = 1920;
     k.render_h = 1080;
@@ -1066,6 +1133,9 @@ void test_ui_alpha_fallback_latch()
     UiAlphaFallbackLatch latch {};
     CHECK(!uialpha_latch_matches(latch, k)); // active=false 不命中
     latch.active = true;
+    latch.mode = k.mode;
+    latch.num_frames_to_generate = k.num_frames_to_generate;
+    latch.dynamic_target_fps = k.dynamic_target_fps;
     latch.render_w = k.render_w;
     latch.render_h = k.render_h;
     latch.color_w = k.color_w;
@@ -1075,6 +1145,9 @@ void test_ui_alpha_fallback_latch()
     latch.uialpha_fmt = k.uialpha_fmt;
     CHECK(uialpha_latch_matches(latch, k));
     { auto c = k; c.render_w = 1280; CHECK(!uialpha_latch_matches(latch, c)); }
+    { auto c = k; c.mode = 3; CHECK(!uialpha_latch_matches(latch, c)); }
+    { auto c = k; c.num_frames_to_generate = 3; CHECK(!uialpha_latch_matches(latch, c)); }
+    { auto c = k; c.dynamic_target_fps = 120; CHECK(!uialpha_latch_matches(latch, c)); }
     { auto c = k; c.render_h = 720; CHECK(!uialpha_latch_matches(latch, c)); }
     { auto c = k; c.color_w = 1920; CHECK(!uialpha_latch_matches(latch, c)); }
     { auto c = k; c.color_h = 1080; CHECK(!uialpha_latch_matches(latch, c)); }
@@ -1083,6 +1156,1079 @@ void test_ui_alpha_fallback_latch()
     { auto c = k; c.uialpha_fmt = 0; CHECK(!uialpha_latch_matches(latch, c)); }
     CHECK(dlssg_opts_epoch_still_valid(7u, 7u));
     CHECK(!dlssg_opts_epoch_still_valid(7u, 8u)); // 锁外调用期间并发失效 → 不提交
+}
+
+// 2026-12-21（SDR UIAlpha 方法 A）：格式判据、SRV 映射与影子 BlendState 决策全矩阵。
+void test_sdr_uialpha_pure_logic()
+{
+    using namespace ngx_dlssg;
+
+    // is_sdr_bb_uialpha_format
+    const std::uint32_t sdr_yes[] = { 27u, 28u, 29u, 87u, 90u, 91u };
+    for (std::uint32_t f : sdr_yes)
+        CHECK(is_sdr_bb_uialpha_format(f));
+    const std::uint32_t sdr_no[] = { 24u, 23u, 10u, 9u, 0u, 61u };
+    for (std::uint32_t f : sdr_no)
+        CHECK(!is_sdr_bb_uialpha_format(f));
+
+    // sdr_bb_srv_format（显式对照 29->29 与 hudless_typed_format(29)==28 / ui_src_srv_format(29)==28）
+    CHECK_EQ(sdr_bb_srv_format(27u), 28u);
+    CHECK_EQ(sdr_bb_srv_format(28u), 28u);
+    CHECK_EQ(sdr_bb_srv_format(29u), 29u);
+    CHECK_EQ(hudless_typed_format(29u), 28u);
+    CHECK_EQ(ui_src_srv_format(29u), 28u);
+    CHECK(sdr_bb_srv_format(29u) != hudless_typed_format(29u));
+    CHECK_EQ(sdr_bb_srv_format(90u), 87u);
+    CHECK_EQ(sdr_bb_srv_format(87u), 87u);
+    CHECK_EQ(sdr_bb_srv_format(91u), 91u);
+    for (std::uint32_t f : sdr_no)
+        CHECK_EQ(sdr_bb_srv_format(f), 0u);
+
+    auto make_bd = [](std::uint32_t sb, std::uint32_t db, std::uint32_t sba, std::uint32_t dba,
+                      std::uint32_t op = kBlendOpAdd, std::uint32_t opa = kBlendOpAdd,
+                      std::uint32_t mask = 0xFu)
+    {
+        SdrBlendDesc d {};
+        d.blend_enable = true;
+        d.independent_blend = false;
+        d.alpha_to_coverage = false;
+        d.src_blend = sb;
+        d.dest_blend = db;
+        d.blend_op = op;
+        d.src_blend_alpha = sba;
+        d.dest_blend_alpha = dba;
+        d.blend_op_alpha = opa;
+        d.write_mask = mask;
+        return d;
+    };
+
+    // 拒改写守卫：!blend_enable / independent_blend / alpha_to_coverage / write_mask==0
+    {
+        SdrBlendDesc out {};
+        auto d = make_bd(kBlendSrcAlpha, kBlendInvSrcAlpha, kBlendSrcAlpha, kBlendInvSrcAlpha);
+        d.blend_enable = false;
+        CHECK(!decide_sdr_ui_shadow_blend(d, out));
+
+        d = make_bd(kBlendSrcAlpha, kBlendInvSrcAlpha, kBlendSrcAlpha, kBlendInvSrcAlpha);
+        d.independent_blend = true;
+        CHECK(!decide_sdr_ui_shadow_blend(d, out));
+
+        d = make_bd(kBlendSrcAlpha, kBlendInvSrcAlpha, kBlendSrcAlpha, kBlendInvSrcAlpha);
+        d.alpha_to_coverage = true;
+        CHECK(!decide_sdr_ui_shadow_blend(d, out));
+
+        d = make_bd(kBlendSrcAlpha, kBlendInvSrcAlpha, kBlendSrcAlpha, kBlendInvSrcAlpha,
+                    kBlendOpAdd, kBlendOpAdd, 0u);
+        CHECK(!decide_sdr_ui_shadow_blend(d, out));
+    }
+
+    // RGB 安全硬守卫：sb 或 db ∈ {7 (DEST_ALPHA), 8 (INV_DEST_ALPHA), 11 (SRC_ALPHA_SAT)}
+    const std::uint32_t forbidden[] = { kBlendDestAlpha, kBlendInvDestAlpha, kBlendSrcAlphaSat };
+    for (std::uint32_t f : forbidden)
+    {
+        SdrBlendDesc out {};
+        CHECK(!decide_sdr_ui_shadow_blend(make_bd(f, kBlendInvSrcAlpha, kBlendSrcAlpha, kBlendInvSrcAlpha), out));
+        CHECK(!decide_sdr_ui_shadow_blend(make_bd(kBlendSrcAlpha, f, kBlendSrcAlpha, kBlendInvSrcAlpha), out));
+    }
+
+    // (5,6,5,6) -> true，仅改 Alpha 字段与 write_mask，RGB 原样保留
+    {
+        SdrBlendDesc in = make_bd(kBlendSrcAlpha, kBlendInvSrcAlpha, kBlendSrcAlpha, kBlendInvSrcAlpha);
+        SdrBlendDesc out {};
+        CHECK(decide_sdr_ui_shadow_blend(in, out));
+        CHECK_EQ(out.src_blend, in.src_blend);
+        CHECK_EQ(out.dest_blend, in.dest_blend);
+        CHECK_EQ(out.blend_op, in.blend_op);
+        CHECK(out.blend_enable == in.blend_enable);
+        CHECK_EQ(out.src_blend_alpha, kBlendOne);
+        CHECK_EQ(out.dest_blend_alpha, kBlendInvSrcAlpha);
+        CHECK_EQ(out.blend_op_alpha, kBlendOpAdd);
+        CHECK_EQ(out.write_mask, 0xFu);
+    }
+
+    // (5,2,5,2) -> true，仅改 Alpha 字段
+    {
+        SdrBlendDesc in = make_bd(kBlendSrcAlpha, kBlendOne, kBlendSrcAlpha, kBlendOne);
+        SdrBlendDesc out {};
+        CHECK(decide_sdr_ui_shadow_blend(in, out));
+        CHECK_EQ(out.src_blend, kBlendSrcAlpha);
+        CHECK_EQ(out.dest_blend, kBlendOne);
+        CHECK_EQ(out.blend_op, kBlendOpAdd);
+        CHECK_EQ(out.src_blend_alpha, kBlendOne);
+        CHECK_EQ(out.dest_blend_alpha, kBlendInvSrcAlpha);
+        CHECK_EQ(out.blend_op_alpha, kBlendOpAdd);
+        CHECK_EQ(out.write_mask, 0xFu);
+    }
+
+    // (2,2,2,2) -> false（已是干净累加）
+    {
+        SdrBlendDesc out {};
+        CHECK(!decide_sdr_ui_shadow_blend(make_bd(kBlendOne, kBlendOne, kBlendOne, kBlendOne), out));
+    }
+
+    // sba=ONE, dba=INV_SRC_ALPHA, opa=ADD, mask=0x7（缺 Alpha 写位）-> true 且补 0x8
+    {
+        SdrBlendDesc in = make_bd(kBlendSrcAlpha, kBlendInvSrcAlpha, kBlendOne, kBlendInvSrcAlpha,
+                                  kBlendOpAdd, kBlendOpAdd, 0x7u);
+        SdrBlendDesc out {};
+        CHECK(decide_sdr_ui_shadow_blend(in, out));
+        CHECK_EQ(out.write_mask, 0xFu);
+        CHECK_EQ(out.src_blend_alpha, kBlendOne);
+        CHECK_EQ(out.dest_blend_alpha, kBlendInvSrcAlpha);
+        CHECK_EQ(out.blend_op_alpha, kBlendOpAdd);
+    }
+
+    // sb/db ∈ {9 (DEST_COLOR), 10 (INV_DEST_COLOR)} 允许（区别于误标 9/10）
+    {
+        SdrBlendDesc out {};
+        CHECK(decide_sdr_ui_shadow_blend(make_bd(9u, 10u, kBlendSrcAlpha, kBlendInvSrcAlpha), out));
+        CHECK_EQ(out.src_blend, 9u);
+        CHECK_EQ(out.dest_blend, 10u);
+        CHECK_EQ(out.src_blend_alpha, kBlendOne);
+        CHECK_EQ(out.dest_blend_alpha, kBlendInvSrcAlpha);
+    }
+}
+
+void test_temporal_reset_tracker()
+{
+    using ngx_dlssg::TemporalResetDecision;
+    using ngx_dlssg::TemporalResetKey;
+    using ngx_dlssg::TemporalResetReason;
+    using ngx_dlssg::TemporalResetTracker;
+    using ngx_dlssg::temporal_reset_reason_name;
+
+    // 枚举名全覆盖。
+    CHECK(std::strcmp(temporal_reset_reason_name(TemporalResetReason::None), "none") == 0);
+    CHECK(std::strcmp(temporal_reset_reason_name(TemporalResetReason::Game), "game") == 0);
+    CHECK(std::strcmp(temporal_reset_reason_name(TemporalResetReason::FirstFrame), "first") == 0);
+    CHECK(std::strcmp(temporal_reset_reason_name(TemporalResetReason::Discontinuity),
+                      "discontinuity") == 0);
+    CHECK(std::strcmp(temporal_reset_reason_name(TemporalResetReason::DimsOrFmt),
+                      "dims_or_fmt") == 0);
+    CHECK(std::strcmp(temporal_reset_reason_name(TemporalResetReason::UirSwitch),
+                      "uir_switch") == 0);
+
+    const TemporalResetKey base {1280u, 720u, 1920u, 1080u, 1920u, 1080u, 28u};
+    const TemporalResetKey alt {1600u, 900u, 1920u, 1080u, 1920u, 1080u, 28u};
+
+    // FirstFrame → commit → 稳态 None。
+    {
+        TemporalResetTracker tr {};
+        const TemporalResetDecision d0 = tr.evaluate(base, false);
+        CHECK(d0.reset);
+        CHECK(d0.reason == TemporalResetReason::FirstFrame);
+        CHECK(d0.epoch == tr.current_epoch());
+        CHECK(tr.commit_submitted_if_epoch(base, d0.epoch));
+
+        const TemporalResetDecision d1 = tr.evaluate(base, false);
+        CHECK(!d1.reset);
+        CHECK(d1.reason == TemporalResetReason::None);
+    }
+
+    // Game 优先于 FirstFrame / Discontinuity / DimsOrFmt / UirSwitch，且 commit 仍清 pending。
+    {
+        TemporalResetTracker tr {};
+        const TemporalResetDecision g0 = tr.evaluate(base, true);
+        CHECK(g0.reset);
+        CHECK(g0.reason == TemporalResetReason::Game);
+        CHECK(tr.commit_submitted_if_epoch(base, g0.epoch));
+        CHECK(!tr.evaluate(base, false).reset);
+
+        tr.mark_discontinuity();
+        const TemporalResetDecision g1 = tr.evaluate(alt, true);
+        CHECK(g1.reset);
+        CHECK(g1.reason == TemporalResetReason::Game);
+        CHECK(tr.commit_submitted_if_epoch(alt, g1.epoch));
+        CHECK(!tr.pending_discontinuity);
+        CHECK(!tr.pending_uir_switch);
+        CHECK(!tr.evaluate(alt, false).reset);
+
+        CHECK(tr.note_3d_uir_if_epoch(false, tr.current_epoch()));
+        CHECK(tr.note_3d_uir_if_epoch(true, tr.current_epoch()));
+        CHECK(tr.pending_uir_switch);
+        const TemporalResetDecision g2 = tr.evaluate(alt, true);
+        CHECK(g2.reset);
+        CHECK(g2.reason == TemporalResetReason::Game);
+        CHECK(tr.commit_submitted_if_epoch(alt, g2.epoch));
+        CHECK(!tr.pending_uir_switch);
+        CHECK(!tr.evaluate(alt, false).reset);
+    }
+
+    // mark_discontinuity 触发单次 Discontinuity，并清空 UIR 历史。
+    {
+        TemporalResetTracker tr {};
+        const TemporalResetDecision d0 = tr.evaluate(base, false);
+        CHECK(tr.commit_submitted_if_epoch(base, d0.epoch));
+        CHECK(tr.note_3d_uir_if_epoch(true, tr.current_epoch()));
+        const std::uint64_t before_ep = tr.current_epoch();
+
+        tr.mark_discontinuity();
+        CHECK(tr.current_epoch() > before_ep);
+        CHECK(!tr.has_prev_uir);
+        CHECK(!tr.pending_uir_switch);
+        CHECK(!tr.prev_uir);
+
+        const TemporalResetDecision d1 = tr.evaluate(base, false);
+        CHECK(d1.reset);
+        CHECK(d1.reason == TemporalResetReason::Discontinuity);
+        CHECK(tr.commit_submitted_if_epoch(base, d1.epoch));
+        // 中断后的首个 3D 帧只建 UIR 基线（即使与中断前相反），不误触 uir_switch。
+        CHECK(tr.note_3d_uir_if_epoch(false, tr.current_epoch()));
+        CHECK(!tr.pending_uir_switch);
+        CHECK(!tr.evaluate(base, false).reset);
+    }
+
+    // DimsOrFmt 覆盖全部 7 个字段各自变化。
+    {
+        const TemporalResetKey variants[7] = {
+            {1281u, 720u, 1920u, 1080u, 1920u, 1080u, 28u},
+            {1280u, 721u, 1920u, 1080u, 1920u, 1080u, 28u},
+            {1280u, 720u, 1921u, 1080u, 1920u, 1080u, 28u},
+            {1280u, 720u, 1920u, 1081u, 1920u, 1080u, 28u},
+            {1280u, 720u, 1920u, 1080u, 1921u, 1080u, 28u},
+            {1280u, 720u, 1920u, 1080u, 1920u, 1081u, 28u},
+            {1280u, 720u, 1920u, 1080u, 1920u, 1080u, 24u},
+        };
+        TemporalResetTracker tr {};
+        TemporalResetKey cur = base;
+        CHECK(tr.commit_submitted_if_epoch(cur, tr.evaluate(cur, false).epoch));
+        for (const TemporalResetKey &next : variants)
+        {
+            CHECK(cur != next);
+            const TemporalResetDecision d = tr.evaluate(next, false);
+            CHECK(d.reset);
+            CHECK(d.reason == TemporalResetReason::DimsOrFmt);
+            CHECK(tr.commit_submitted_if_epoch(next, d.epoch));
+            cur = next;
+            CHECK(!tr.evaluate(cur, false).reset);
+        }
+    }
+
+    // commit_submitted_if_epoch：并发 mark_discontinuity 后旧 epoch 不吞中断。
+    {
+        TemporalResetTracker tr {};
+        CHECK(tr.commit_submitted_if_epoch(base, tr.evaluate(base, false).epoch));
+        const TemporalResetDecision stale = tr.evaluate(base, false);
+        CHECK(!stale.reset);
+        tr.mark_discontinuity();
+        CHECK(!tr.commit_submitted_if_epoch(base, stale.epoch));
+        const TemporalResetDecision after = tr.evaluate(base, false);
+        CHECK(after.reset);
+        CHECK(after.reason == TemporalResetReason::Discontinuity);
+    }
+
+    // commit_submitted_if_epoch：并发 reset_all 后旧 epoch 不吞 FirstFrame。
+    {
+        TemporalResetTracker tr {};
+        const TemporalResetDecision stale = tr.evaluate(base, false);
+        CHECK(stale.reason == TemporalResetReason::FirstFrame);
+        tr.reset_all();
+        CHECK(!tr.commit_submitted_if_epoch(base, stale.epoch));
+        const TemporalResetDecision after = tr.evaluate(base, false);
+        CHECK(after.reset);
+        CHECK(after.reason == TemporalResetReason::FirstFrame);
+    }
+
+    // UIR A<->B 单帧触发；首帧建基线不触发；Preset A 回退传 false 触发一次。
+    {
+        TemporalResetTracker tr {};
+        CHECK(tr.commit_submitted_if_epoch(base, tr.evaluate(base, false).epoch));
+        CHECK(tr.note_3d_uir_if_epoch(false, tr.current_epoch()));
+        CHECK(!tr.evaluate(base, false).reset);
+
+        // 稳态不变。
+        CHECK(tr.note_3d_uir_if_epoch(false, tr.current_epoch()));
+        CHECK(!tr.evaluate(base, false).reset);
+
+        // A -> B。
+        CHECK(tr.note_3d_uir_if_epoch(true, tr.current_epoch()));
+        const TemporalResetDecision to_b = tr.evaluate(base, false);
+        CHECK(to_b.reset);
+        CHECK(to_b.reason == TemporalResetReason::UirSwitch);
+        CHECK(tr.commit_submitted_if_epoch(base, to_b.epoch));
+        CHECK(!tr.evaluate(base, false).reset);
+
+        // B 稳态。
+        CHECK(tr.note_3d_uir_if_epoch(true, tr.current_epoch()));
+        CHECK(!tr.evaluate(base, false).reset);
+
+        // B -> Preset A 回退（uir_on = false）。
+        CHECK(tr.note_3d_uir_if_epoch(false, tr.current_epoch()));
+        const TemporalResetDecision to_a = tr.evaluate(base, false);
+        CHECK(to_a.reset);
+        CHECK(to_a.reason == TemporalResetReason::UirSwitch);
+        CHECK(tr.commit_submitted_if_epoch(base, to_a.epoch));
+        CHECK(!tr.evaluate(base, false).reset);
+    }
+
+    // note_3d_uir_if_epoch：epoch 失配不回写状态。
+    {
+        TemporalResetTracker tr {};
+        CHECK(tr.commit_submitted_if_epoch(base, tr.evaluate(base, false).epoch));
+        CHECK(tr.note_3d_uir_if_epoch(true, tr.current_epoch()));
+        const std::uint64_t stale_ep = tr.current_epoch();
+
+        tr.mark_discontinuity();
+        CHECK(!tr.note_3d_uir_if_epoch(false, stale_ep));
+        CHECK(!tr.has_prev_uir);
+        CHECK(!tr.prev_uir);
+        CHECK(!tr.pending_uir_switch);
+
+        const std::uint64_t ep2 = tr.current_epoch();
+        tr.reset_all();
+        CHECK(!tr.note_3d_uir_if_epoch(true, ep2));
+        CHECK(!tr.has_prev_uir);
+        CHECK(!tr.prev_uir);
+        CHECK(!tr.pending_uir_switch);
+    }
+
+    // reset_all 完整复位。
+    {
+        TemporalResetTracker tr {};
+        CHECK(tr.commit_submitted_if_epoch(base, tr.evaluate(base, false).epoch));
+        tr.mark_discontinuity();
+        CHECK(tr.note_3d_uir_if_epoch(false, tr.current_epoch()));
+        CHECK(tr.note_3d_uir_if_epoch(true, tr.current_epoch()));
+        const std::uint64_t before_ep = tr.current_epoch();
+
+        tr.reset_all();
+        CHECK(tr.current_epoch() > before_ep);
+        CHECK(!tr.has_prev);
+        CHECK(!tr.pending_discontinuity);
+        CHECK(!tr.pending_uir_switch);
+        CHECK(!tr.has_prev_uir);
+        CHECK(!tr.prev_uir);
+        CHECK(tr.prev_key == TemporalResetKey {});
+        const TemporalResetDecision d = tr.evaluate(base, false);
+        CHECK(d.reset);
+        CHECK(d.reason == TemporalResetReason::FirstFrame);
+    }
+}
+
+void test_camera_matrices_pure_logic()
+{
+    using namespace ngx_dlssg;
+
+    constexpr double kPi = 3.14159265358979323846;
+    constexpr float kDegToRad = static_cast<float>(kPi / 180.0);
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+
+    auto near_d = [](double a, double b, double eps) { return std::fabs(a - b) <= eps; };
+    auto is_identity_f = [&](const float m[16], float eps)
+    {
+        for (int i = 0; i < 16; ++i)
+        {
+            const float want = (i == 0 || i == 5 || i == 10 || i == 15) ? 1.0f : 0.0f;
+            if (std::fabs(m[i] - want) > eps)
+                return false;
+        }
+        return true;
+    };
+    auto mul4_d = [](const double a[16], const double b[16], double out[16])
+    {
+        for (int r = 0; r < 4; ++r)
+        {
+            for (int c = 0; c < 4; ++c)
+            {
+                double s = 0.0;
+                for (int k = 0; k < 4; ++k)
+                    s += a[r * 4 + k] * b[k * 4 + c];
+                out[r * 4 + c] = s;
+            }
+        }
+    };
+    auto mul4_f = [](const float a[16], const float b[16], float out[16])
+    {
+        for (int r = 0; r < 4; ++r)
+        {
+            for (int c = 0; c < 4; ++c)
+            {
+                double s = 0.0;
+                for (int k = 0; k < 4; ++k)
+                    s += static_cast<double>(a[r * 4 + k]) * static_cast<double>(b[k * 4 + c]);
+                out[r * 4 + c] = static_cast<float>(s);
+            }
+        }
+    };
+
+    // 1) 实机 e2-camera-probe-20261222.log dcount=1 / dcount=2 样本验证。
+    CameraPoseInput in1 {};
+    in1.valid = true;
+    in1.orthographic = false;
+    in1.camera_id = 0x2992ED38090ull;
+    const float w2c_d1[16] = {
+        -1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 0.995066f, -0.0992157f, 0.0f,
+        0.0f, 0.0992157f, 0.995066f, 0.0f,
+        0.0f, -5.9704f, 0.595294f, 1.0f,
+    };
+    std::memcpy(in1.w2c, w2c_d1, sizeof(w2c_d1));
+    in1.fov_v_rad = 45.0f * kDegToRad;
+    in1.aspect = 1.77795f;
+    in1.near_z = 0.25f;
+    in1.far_z = 600.0f;
+
+    CameraBasis b1 {};
+    CHECK(decode_unity_camera_basis(in1, b1));
+    CHECK(near_d(b1.pos[0], 0.0, 1e-4));
+    CHECK(near_d(b1.pos[1], 6.0, 1e-4));
+    CHECK(near_d(b1.pos[2], 0.0, 1e-4));
+    CHECK(near_d(dot3_d(b1.right, b1.up), 0.0, 1e-12));
+    CHECK(near_d(dot3_d(b1.right, b1.fwd), 0.0, 1e-12));
+    CHECK(near_d(dot3_d(b1.up, b1.fwd), 0.0, 1e-12));
+    double cr1[3] {};
+    cross3_d(b1.fwd, b1.right, cr1);
+    CHECK(near_d(dot3_d(cr1, b1.up), 1.0, 1e-12));
+
+    CameraPoseInput in2 = in1;
+    const float w2c_d2[16] = {
+        -1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 0.995066f, -0.0992157f, 0.0f,
+        0.0f, 0.0992157f, 0.995066f, 0.0f,
+        0.0f, -5.9577f, 0.72265f, 1.0f,
+    };
+    std::memcpy(in2.w2c, w2c_d2, sizeof(w2c_d2));
+    CameraBasis b2 {};
+    CHECK(decode_unity_camera_basis(in2, b2));
+    CHECK(near_d(b2.pos[0], 0.0, 1e-4));
+    CHECK(near_d(b2.pos[1], 6.0, 1e-4));
+    CHECK(near_d(b2.pos[2], -0.127987, 1e-4));
+
+    // 2) 误传角度制 fov=45.0f 必须被拒绝（弧度制 45*pi/180 通过）。
+    {
+        CameraPoseInput deg_bug = in1;
+        deg_bug.fov_v_rad = 45.0f;
+        CameraBasis out {};
+        CHECK(!decode_unity_camera_basis(deg_bug, out));
+    }
+
+    // 3) 负例：正交 / NaN / 非正交 / 镜像（右手系）/ 非法范围。
+    {
+        CameraBasis out {};
+        CameraPoseInput p = in1;
+        p.orthographic = true;
+        CHECK(!decode_unity_camera_basis(p, out));
+
+        p = in1;
+        p.w2c[12] = qnan;
+        CHECK(!decode_unity_camera_basis(p, out));
+
+        p = in1;
+        p.w2c[0] = 2.0f; // 缩放破坏正交性
+        CHECK(!decode_unity_camera_basis(p, out));
+
+        p = in1;
+        p.w2c[0] = 1.0f; // 翻转 X 轴破坏左手手性
+        CHECK(!decode_unity_camera_basis(p, out));
+
+        p = in1;
+        p.near_z = 0.0f;
+        CHECK(!decode_unity_camera_basis(p, out));
+
+        p = in1;
+        p.far_z = p.near_z;
+        CHECK(!decode_unity_camera_basis(p, out));
+
+        p = in1;
+        p.aspect = 0.0f;
+        CHECK(!decode_unity_camera_basis(p, out));
+    }
+
+    // 4) build_reverse_z_proj_and_inv：P * P_inv = I，near -> 1，far -> 0。
+    {
+        double p[16] {};
+        double inv[16] {};
+        CHECK(build_reverse_z_proj_and_inv(45.0 * kPi / 180.0, 1.77795, 0.25, 600.0, p, inv));
+        double prod[16] {};
+        mul4_d(p, inv, prod);
+        for (int i = 0; i < 16; ++i)
+        {
+            const double want = (i == 0 || i == 5 || i == 10 || i == 15) ? 1.0 : 0.0;
+            CHECK(near_d(prod[i], want, 1e-12));
+        }
+        const double z_near = (0.25 * p[10] + p[14]) / (0.25 * p[11]);
+        const double z_far = (600.0 * p[10] + p[14]) / (600.0 * p[11]);
+        CHECK(near_d(z_near, 1.0, 1e-12));
+        CHECK(near_d(z_far, 0.0, 1e-12));
+    }
+
+    // 5) compute_camera_matrices：平移 + clipToPrevClip * prevClipToClip = I。
+    {
+        const CameraMatricesResult cm = compute_camera_matrices(b2, &b1, false);
+        CHECK(cm.valid && cm.has_prev_reprojection);
+        float prod[16] {};
+        mul4_f(cm.clip_to_prev_clip, cm.prev_clip_to_clip, prod);
+        CHECK(is_identity_f(prod, 1e-3f));
+
+        // reset=true 强制单位重投影阵。
+        const CameraMatricesResult cm_rst = compute_camera_matrices(b2, &b1, true);
+        CHECK(cm_rst.valid && !cm_rst.has_prev_reprojection);
+        CHECK(is_identity_f(cm_rst.clip_to_prev_clip, 1e-6f));
+        CHECK(is_identity_f(cm_rst.prev_clip_to_clip, 1e-6f));
+
+        // camera_id 切换强制单位重投影阵。
+        CameraBasis b2_other = b2;
+        b2_other.camera_id = 0x12345678ull;
+        const CameraMatricesResult cm_sw = compute_camera_matrices(b2_other, &b1, false);
+        CHECK(cm_sw.valid && !cm_sw.has_prev_reprojection);
+        CHECK(is_identity_f(cm_sw.clip_to_prev_clip, 1e-6f));
+        CHECK(is_identity_f(cm_sw.prev_clip_to_clip, 1e-6f));
+    }
+
+    // 6) 90° 偏航旋转 + FOV 变化 + 大坐标(100,000) Camera-Centred 精度。
+    {
+        CameraBasis p0 {};
+        p0.valid = true;
+        p0.camera_id = 1u;
+        p0.pos[0] = 100000.0; p0.pos[1] = 200.0; p0.pos[2] = -100000.0;
+        p0.right[0] = 1.0; p0.up[1] = 1.0; p0.fwd[2] = 1.0;
+        p0.fov_v_rad = 45.0 * kPi / 180.0;
+        p0.aspect = 16.0 / 9.0;
+        p0.near_z = 0.25;
+        p0.far_z = 6000.0;
+
+        // 向前移动 1m，同时向 +X 偏航 90°（right=-Z, up=+Y, fwd=+X），FOV 变到 60°。
+        CameraBasis p1 = p0;
+        p1.pos[0] += 0.0;
+        p1.pos[2] += 1.0;
+        p1.right[0] = 0.0; p1.right[1] = 0.0; p1.right[2] = -1.0;
+        p1.up[0] = 0.0; p1.up[1] = 1.0; p1.up[2] = 0.0;
+        p1.fwd[0] = 1.0; p1.fwd[1] = 0.0; p1.fwd[2] = 0.0;
+        p1.fov_v_rad = 60.0 * kPi / 180.0;
+
+        const CameraMatricesResult cm = compute_camera_matrices(p1, &p0, false);
+        CHECK(cm.valid && cm.has_prev_reprojection);
+        float prod[16] {};
+        mul4_f(cm.clip_to_prev_clip, cm.prev_clip_to_clip, prod);
+        CHECK(is_identity_f(prod, 1e-3f));
+
+        // 零大坐标版本与 100,000 大坐标版本的 clip_to_prev_clip 必须几乎完全一致。
+        CameraBasis z0 = p0; z0.pos[0] = 0.0; z0.pos[1] = 0.0; z0.pos[2] = 0.0;
+        CameraBasis z1 = p1; z1.pos[0] = 0.0; z1.pos[1] = 0.0; z1.pos[2] = 1.0;
+        const CameraMatricesResult cm_z = compute_camera_matrices(z1, &z0, false);
+        CHECK(cm_z.valid && cm_z.has_prev_reprojection);
+        for (int i = 0; i < 16; ++i)
+            CHECK(near_d(cm.clip_to_prev_clip[i], cm_z.clip_to_prev_clip[i], 1e-5));
+
+        // 任意世界点 W 真值断言：分别投影到 prev/cur 裁剪空间后，经 c2p/p2c 互转透视除法后相等。
+        const double world_pt[3] = { 100012.5, 203.25, -99997.0 };
+        auto mul_row_vec4_f = [](const double v[4], const float m[16], double out[4])
+        {
+            for (int c = 0; c < 4; ++c)
+            {
+                double s = 0.0;
+                for (int k = 0; k < 4; ++k)
+                    s += v[k] * static_cast<double>(m[k * 4 + c]);
+                out[c] = s;
+            }
+        };
+        auto project_world = [&](const CameraBasis &cam, const float proj_f[16], double out_clip[4])
+        {
+            const double rel[3] = {
+                world_pt[0] - cam.pos[0],
+                world_pt[1] - cam.pos[1],
+                world_pt[2] - cam.pos[2],
+            };
+            const double view_v[4] = {
+                dot3_d(rel, cam.right),
+                dot3_d(rel, cam.up),
+                dot3_d(rel, cam.fwd),
+                1.0,
+            };
+            mul_row_vec4_f(view_v, proj_f, out_clip);
+        };
+        const CameraMatricesResult cm_prev = compute_camera_matrices(p0, nullptr, true);
+        CHECK(cm_prev.valid);
+        double clip_cur[4] {};
+        double clip_prev[4] {};
+        project_world(p1, cm.view_to_clip, clip_cur);
+        project_world(p0, cm_prev.view_to_clip, clip_prev);
+        CHECK(clip_cur[3] > 0.0 && clip_prev[3] > 0.0);
+
+        double clip_cur_to_prev[4] {};
+        double clip_prev_to_cur[4] {};
+        mul_row_vec4_f(clip_cur, cm.clip_to_prev_clip, clip_cur_to_prev);
+        mul_row_vec4_f(clip_prev, cm.prev_clip_to_clip, clip_prev_to_cur);
+        for (int i = 0; i < 3; ++i)
+        {
+            CHECK(near_d(clip_cur_to_prev[i] / clip_cur_to_prev[3], clip_prev[i] / clip_prev[3], 1e-3));
+            CHECK(near_d(clip_prev_to_cur[i] / clip_prev_to_cur[3], clip_cur[i] / clip_cur[3], 1e-3));
+        }
+
+        // apply_camera_matrices 写入 ConstantsData，且不影响兼容字段 m[]。
+        ConstantsInput ci {};
+        ConstantsData cd = build_constants(ci);
+        CHECK(!cd.has_real_camera && !cd.has_prev_reprojection);
+        apply_camera_matrices(cd, cm);
+        CHECK(cd.has_real_camera && cd.has_prev_reprojection);
+        CHECK(is_identity_f(cd.m, 1e-6f));
+        CHECK(near_eq(cd.fov_v, cm.fov_v_rad));
+        CHECK(near_eq(cd.near_z, cm.near_z));
+        CHECK(near_eq(cd.far_z, cm.far_z));
+        CHECK(near_eq(cd.camera_pos[0], 100000.0f));
+    }
+
+    // 7) CameraHistoryTracker：epoch 守卫与 clear。
+    {
+        CameraHistoryTracker ht {};
+        CHECK(!ht.has_prev);
+        CHECK(!ht.commit_if_epoch(b1, 1u, 2u));
+        CHECK(!ht.has_prev);
+        CHECK(ht.commit_if_epoch(b1, 2u, 2u));
+        CHECK(ht.has_prev && ht.prev.camera_id == b1.camera_id);
+        ht.clear();
+        CHECK(!ht.has_prev);
+        CHECK(!ht.commit_if_epoch(CameraBasis {}, 2u, 2u));
+        CHECK(!ht.has_prev);
+    }
+}
+
+// 2026-12-22（DLSS-G 静态世界 FP32 运动矢量去量化）：纯函数单测。
+void test_dequantize_static_mv_pixel()
+{
+    using namespace ngx_dlssg;
+
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+
+    // 构造纯平移重投影矩阵，使任意像素处的解析相机运动矢量恰为 (cmvx, cmvy)：
+    // prev_clip = (cur_ndc.x + 2*cmvx, cur_ndc.y - 2*cmvy, z, 1)
+    // 经 prev_ndc / prev_uv 换算后 cam_mv == (cmvx, cmvy)。
+    auto make_clip_to_prev = [](float cmvx, float cmvy, float m[16])
+    {
+        std::memset(m, 0, sizeof(float) * 16u);
+        m[0] = 1.0f;
+        m[5] = 1.0f;
+        m[10] = 1.0f;
+        m[12] = 2.0f * cmvx;
+        m[13] = -2.0f * cmvy;
+        m[15] = 1.0f;
+    };
+
+    const float kRenderW = 3840.0f;
+    const float kRenderH = 2160.0f;
+    const float kPixelX = 1920.0f;
+    const float kPixelY = 1080.0f;
+    const float kZ = 0.7f;
+
+    // 1) 静态天空：|cam_mv| ≈ 0.04，game_mv 落在 cam_mv ± q1 内 → 输出 ≈ cam_mv。
+    {
+        float m[16] {};
+        make_clip_to_prev(0.04f, 0.0f, m);
+        const float q1 = 4.0f * std::sqrt(0.04f) / 1023.0f;
+        const float gx = 0.04f + q1;
+        const float gy = 0.0f;
+        const MvDequantOut r =
+            dequantize_static_mv_pixel(kPixelX, kPixelY, kZ, gx, gy, m, kRenderW, kRenderH);
+        CHECK(std::fabs(r.x - 0.04f) < 1e-5f);
+        CHECK(std::fabs(r.y - 0.0f) < 1e-5f);
+        CHECK(r.replaced);
+    }
+
+    // 2) 静态墙面：game_mv 恰为 cam_mv ± 1.5 个 LSB → 输出 ≈ cam_mv。
+    {
+        float m[16] {};
+        make_clip_to_prev(0.04f, 0.04f, m);
+        const float q1 = 4.0f * std::sqrt(0.04f) / 1023.0f;
+        const float delta = 1.5f * q1;
+        {
+            const float gx = 0.04f + delta;
+            const float gy = 0.04f + delta;
+            const MvDequantOut r =
+                dequantize_static_mv_pixel(kPixelX, kPixelY, kZ, gx, gy, m, kRenderW, kRenderH);
+            CHECK(std::fabs(r.x - 0.04f) < 1e-5f);
+            CHECK(std::fabs(r.y - 0.04f) < 1e-5f);
+            CHECK(r.replaced);
+        }
+        {
+            const float gx = 0.04f - delta;
+            const float gy = 0.04f - delta;
+            const MvDequantOut r =
+                dequantize_static_mv_pixel(kPixelX, kPixelY, kZ, gx, gy, m, kRenderW, kRenderH);
+            CHECK(std::fabs(r.x - 0.04f) < 1e-5f);
+            CHECK(std::fabs(r.y - 0.04f) < 1e-5f);
+            CHECK(r.replaced);
+        }
+    }
+
+    // 3) 动态物体：game_mv 与 cam_mv 相差 10 个 LSB 以上 → 输出严格等于 game_mv。
+    {
+        float m[16] {};
+        make_clip_to_prev(0.04f, 0.04f, m);
+        const float q1 = 4.0f * std::sqrt(0.04f) / 1023.0f;
+        const float gx = 0.04f + 10.0f * q1;
+        const float gy = 0.04f - 10.0f * q1;
+        const MvDequantOut r =
+            dequantize_static_mv_pixel(kPixelX, kPixelY, kZ, gx, gy, m, kRenderW, kRenderH);
+        CHECK(r.x == gx);
+        CHECK(r.y == gy);
+        CHECK(!r.replaced);
+    }
+
+    // 4) 过渡带单调性：err <= lo 时 blend == 0，err >= hi 时 blend == 1，带内单调过渡。
+    {
+        float m[16] {};
+        const float cmvx = 0.04f;
+        make_clip_to_prev(cmvx, 0.0f, m);
+        const float q1_base = 4.0f * std::sqrt(cmvx) / 1023.0f;
+        const float step = q1_base; // 10 步覆盖 0 .. 10 个 LSB
+        const float lo_base = 3.0f * q1_base + 0.75f / kRenderW;
+
+        float prev_dist = 0.0f;
+        for (int k = 0; k <= 10; ++k)
+        {
+            const float err = static_cast<float>(k) * step;
+            const float gx = cmvx + err;
+            const MvDequantOut r =
+                dequantize_static_mv_pixel(kPixelX, kPixelY, kZ, gx, 0.0f, m, kRenderW, kRenderH);
+            const float dist = r.x - cmvx;
+            CHECK(dist >= prev_dist - 1e-12f);
+            prev_dist = dist;
+            if (err <= lo_base)
+            {
+                // err <= lo：blend == 0，输出等于 cam_mv。
+                CHECK(std::fabs(r.x - cmvx) < 1e-5f);
+            }
+        }
+
+        // err 远大于 hi（hi ≈ 5*q1 + 1.5/w）→ blend == 1，输出严格等于 game_mv。
+        {
+            const float gx = cmvx + 0.02f;
+            const MvDequantOut r =
+                dequantize_static_mv_pixel(kPixelX, kPixelY, kZ, gx, 0.0f, m, kRenderW, kRenderH);
+            CHECK(r.x == gx);
+            CHECK(!r.replaced);
+        }
+    }
+
+    // 5) fail-open 边界：任一无效应均返回原 game_mv 且 replaced == false。
+    {
+        const float gx = 0.123f;
+        const float gy = -0.456f;
+        float m[16] {};
+        make_clip_to_prev(0.04f, 0.0f, m);
+
+        auto expect_fail_open = [&](float z, float gmvx, float gmvy, const float mm[16], float w,
+                                    float h)
+        {
+            const MvDequantOut r =
+                dequantize_static_mv_pixel(kPixelX, kPixelY, z, gmvx, gmvy, mm, w, h);
+            CHECK(!r.replaced);
+            if (std::isnan(gmvx))
+                CHECK(std::isnan(r.x));
+            else
+                CHECK(r.x == gmvx);
+            if (std::isnan(gmvy))
+                CHECK(std::isnan(r.y));
+            else
+                CHECK(r.y == gmvy);
+        };
+
+        // prev_clip.w <= 1e-5：w == 0、w == 1e-6、w < 0。
+        float m_w0[16] {};
+        m_w0[0] = 1.0f; m_w0[5] = 1.0f; m_w0[10] = 1.0f; m_w0[15] = 0.0f;
+        expect_fail_open(kZ, gx, gy, m_w0, kRenderW, kRenderH);
+
+        float m_w_small[16] {};
+        m_w_small[0] = 1.0f; m_w_small[5] = 1.0f; m_w_small[10] = 1.0f; m_w_small[15] = 1e-6f;
+        expect_fail_open(kZ, gx, gy, m_w_small, kRenderW, kRenderH);
+
+        float m_w_neg[16] {};
+        m_w_neg[0] = 1.0f; m_w_neg[5] = 1.0f; m_w_neg[10] = 1.0f; m_w_neg[15] = -1.0f;
+        expect_fail_open(kZ, gx, gy, m_w_neg, kRenderW, kRenderH);
+
+        // prev_clip.w == +Inf（满足 > 1e-5，必须显式排除）与 NaN。
+        float m_w_inf[16] {};
+        m_w_inf[0] = 1.0f; m_w_inf[5] = 1.0f; m_w_inf[10] = 1.0f; m_w_inf[15] = pinf;
+        expect_fail_open(kZ, gx, gy, m_w_inf, kRenderW, kRenderH);
+
+        float m_w_nan[16] {};
+        m_w_nan[0] = 1.0f; m_w_nan[5] = 1.0f; m_w_nan[10] = 1.0f; m_w_nan[15] = qnan;
+        expect_fail_open(kZ, gx, gy, m_w_nan, kRenderW, kRenderH);
+
+        // prev_clip.xy 非有限（cam_mv 计算来源含 NaN / Inf）。
+        float m_xy_nan[16] {};
+        make_clip_to_prev(0.04f, 0.0f, m_xy_nan);
+        m_xy_nan[12] = qnan;
+        expect_fail_open(kZ, gx, gy, m_xy_nan, kRenderW, kRenderH);
+
+        float m_xy_inf[16] {};
+        make_clip_to_prev(0.04f, 0.0f, m_xy_inf);
+        m_xy_inf[13] = pinf;
+        expect_fail_open(kZ, gx, gy, m_xy_inf, kRenderW, kRenderH);
+
+        // cam_mv 非有限：prev_clip.x 有限但 prev_clip.w 极小 → prev_clip.x / prev_clip.w
+        // 在 float 范围溢出为 +Inf，必须 fail-open 返回原 game_mv。
+        float m_cam_inf[16] {};
+        m_cam_inf[0] = 1.0f;
+        m_cam_inf[5] = 1.0f;
+        m_cam_inf[10] = 1.0f;
+        m_cam_inf[12] = 3.0e38f;
+        m_cam_inf[15] = 1.1e-5f;
+        expect_fail_open(kZ, gx, gy, m_cam_inf, kRenderW, kRenderH);
+
+        // z_ndc NaN / ±Inf。
+        expect_fail_open(qnan, gx, gy, m, kRenderW, kRenderH);
+        expect_fail_open(pinf, gx, gy, m, kRenderW, kRenderH);
+        expect_fail_open(-pinf, gx, gy, m, kRenderW, kRenderH);
+
+        // game_mv 含 NaN / Inf。
+        expect_fail_open(kZ, qnan, gy, m, kRenderW, kRenderH);
+        expect_fail_open(kZ, gx, qnan, m, kRenderW, kRenderH);
+        expect_fail_open(kZ, pinf, gy, m, kRenderW, kRenderH);
+        expect_fail_open(kZ, gx, -pinf, m, kRenderW, kRenderH);
+
+        // render_w / render_h 非法（0 或负）。
+        expect_fail_open(kZ, gx, gy, m, 0.0f, kRenderH);
+        expect_fail_open(kZ, gx, gy, m, kRenderW, 0.0f);
+        expect_fail_open(kZ, gx, gy, m, -kRenderW, kRenderH);
+        expect_fail_open(kZ, gx, gy, m, kRenderW, -kRenderH);
+    }
+
+    // 6) 量化带自洽：用 blend 起始边界 err_lo = 3*q1 + 0.75/w 反推 q1，
+    //    与理论 4*sqrt(|mv|)/1023 误差 < 1%。
+    {
+        const float mvs[] = { 0.001f, 0.01f, 0.04f, 0.10f };
+        for (float mv : mvs)
+        {
+            float m[16] {};
+            make_clip_to_prev(mv, 0.0f, m);
+            const double q1_theory = 4.0 * std::sqrt(static_cast<double>(mv)) / 1023.0;
+            // err == 0 时 blend == 0，输出即 cam_mv 的浮点值，用作比较基准。
+            const float cam_ref =
+                dequantize_static_mv_pixel(kPixelX, kPixelY, kZ, mv, 0.0f, m, kRenderW, kRenderH).x;
+
+            double lo = 0.0;
+            double hi = 1.5 * static_cast<double>(mv);
+            for (int it = 0; it < 80; ++it)
+            {
+                const double mid = 0.5 * (lo + hi);
+                // game = cam - err，使 max(|cam|, |game|) == |mv|，与理论 q1 同口径。
+                const float gx = mv - static_cast<float>(mid);
+                const MvDequantOut r =
+                    dequantize_static_mv_pixel(kPixelX, kPixelY, kZ, gx, 0.0f, m, kRenderW, kRenderH);
+                if (r.x != cam_ref)
+                    hi = mid;
+                else
+                    lo = mid;
+            }
+            const double q1_inferred =
+                (hi - 0.75 / static_cast<double>(kRenderW)) / 3.0;
+            const double rel = std::fabs(q1_inferred - q1_theory) / q1_theory;
+            CHECK(rel < 0.01);
+        }
+    }
+}
+
+// 2026-12-23（官方 MFG 3x..6x 与 Dynamic MFG）：能力探测判据与硬件钳制/回退解析。
+void test_mfg_resolve()
+{
+    using namespace ngx_dlssg;
+
+    // mfg_needs_capability_probe：仅 3x..6x 与 dynamic 需要探测；on/2x/off 零额外调用。
+    {
+        MfgConfig c {};
+        CHECK(!mfg_needs_capability_probe(c)); // Off
+        c.mode = Mode::On;
+        c.num_frames_to_generate = 1u;
+        CHECK(!mfg_needs_capability_probe(c)); // 2x
+        c.num_frames_to_generate = 2u;
+        CHECK(mfg_needs_capability_probe(c)); // 3x
+        c.num_frames_to_generate = 0u;
+        CHECK(!mfg_needs_capability_probe(c)); // 非法 0 归入 2x，无需探测
+        c.num_frames_to_generate = 5u;
+        CHECK(mfg_needs_capability_probe(c)); // 6x
+        c.num_frames_to_generate = 6u;
+        CHECK(!mfg_needs_capability_probe(c)); // 越界 6 由解析器归入 2x，无需探测
+        c.mode = Mode::Dynamic;
+        c.num_frames_to_generate = 1u;
+        CHECK(mfg_needs_capability_probe(c));
+    }
+
+    // Off：恒 Off/2x Exact。
+    {
+        MfgConfig cfg {};
+        cfg.mode = Mode::Off;
+        MfgCapabilities caps {};
+        caps.probed = true;
+        caps.max_frames_to_generate = 5u;
+        caps.dynamic_mfg_supported = true;
+        caps.fallback_2x_latched = true;
+        const EffectiveMfgOptions e = resolve_effective_mfg(cfg, caps);
+        CHECK(e.mode == Mode::Off);
+        CHECK_EQ(e.num_frames_to_generate, 1u);
+        CHECK_EQ(e.dynamic_target_fps, 0u);
+        CHECK(e.outcome == MfgResolveOutcome::Exact);
+    }
+
+    // 固定 2x：即使未探测也直接 Exact（不走探测）。
+    {
+        MfgConfig cfg {};
+        cfg.mode = Mode::On;
+        cfg.num_frames_to_generate = 1u;
+        MfgCapabilities caps {};
+        const EffectiveMfgOptions e = resolve_effective_mfg(cfg, caps);
+        CHECK(e.mode == Mode::On);
+        CHECK_EQ(e.num_frames_to_generate, 1u);
+        CHECK(e.outcome == MfgResolveOutcome::Exact);
+    }
+
+    // 固定 3x 未探测：PendingProbe2x 暂按 2x；已探测 RTX40(max_gen=1)：钳制 2x；
+    // RTX50(max_gen=3)：4x 精确放行、6x 钳制 4x；max_gen=5：6x 精确放行。
+    {
+        MfgConfig cfg {};
+        cfg.mode = Mode::On;
+        cfg.num_frames_to_generate = 3u;
+        MfgCapabilities unprobed {};
+        EffectiveMfgOptions e = resolve_effective_mfg(cfg, unprobed);
+        CHECK(e.mode == Mode::On);
+        CHECK_EQ(e.num_frames_to_generate, 1u);
+        CHECK(e.outcome == MfgResolveOutcome::PendingProbe2x);
+
+        MfgCapabilities rtx40 {};
+        rtx40.probed = true;
+        rtx40.max_frames_to_generate = 1u;
+        e = resolve_effective_mfg(cfg, rtx40);
+        CHECK(e.mode == Mode::On);
+        CHECK_EQ(e.num_frames_to_generate, 1u);
+        CHECK(e.outcome == MfgResolveOutcome::ClampedToMax);
+
+        MfgCapabilities max3 {};
+        max3.probed = true;
+        max3.max_frames_to_generate = 3u;
+        e = resolve_effective_mfg(cfg, max3);
+        CHECK(e.mode == Mode::On);
+        CHECK_EQ(e.num_frames_to_generate, 3u);
+        CHECK(e.outcome == MfgResolveOutcome::Exact);
+
+        MfgConfig cfg6 {};
+        cfg6.mode = Mode::On;
+        cfg6.num_frames_to_generate = 5u;
+        e = resolve_effective_mfg(cfg6, max3);
+        CHECK(e.mode == Mode::On);
+        CHECK_EQ(e.num_frames_to_generate, 3u);
+        CHECK(e.outcome == MfgResolveOutcome::ClampedToMax);
+
+        MfgCapabilities max5 {};
+        max5.probed = true;
+        max5.max_frames_to_generate = 5u;
+        e = resolve_effective_mfg(cfg6, max5);
+        CHECK(e.mode == Mode::On);
+        CHECK_EQ(e.num_frames_to_generate, 5u);
+        CHECK(e.outcome == MfgResolveOutcome::Exact);
+
+        // max_gen 下限钳制与极大值不溢出。
+        MfgCapabilities max0 {};
+        max0.probed = true;
+        max0.max_frames_to_generate = 0u;
+        e = resolve_effective_mfg(cfg, max0);
+        CHECK(e.mode == Mode::On);
+        CHECK_EQ(e.num_frames_to_generate, 1u);
+        CHECK(e.outcome == MfgResolveOutcome::ClampedToMax);
+        MfgCapabilities max_u32 {};
+        max_u32.probed = true;
+        max_u32.max_frames_to_generate = 0xFFFFFFFFu;
+        e = resolve_effective_mfg(cfg6, max_u32);
+        CHECK(e.mode == Mode::On);
+        CHECK_EQ(e.num_frames_to_generate, 5u);
+        CHECK(e.outcome == MfgResolveOutcome::Exact);
+
+        // 越界请求（0/6）保守回退 2x。
+        MfgConfig bad0 {};
+        bad0.mode = Mode::On;
+        bad0.num_frames_to_generate = 0u;
+        e = resolve_effective_mfg(bad0, max5);
+        CHECK(e.mode == Mode::On);
+        CHECK_EQ(e.num_frames_to_generate, 1u);
+        CHECK(e.outcome == MfgResolveOutcome::Exact);
+        MfgConfig bad6 {};
+        bad6.mode = Mode::On;
+        bad6.num_frames_to_generate = 6u;
+        e = resolve_effective_mfg(bad6, max5);
+        CHECK(e.mode == Mode::On);
+        CHECK_EQ(e.num_frames_to_generate, 1u);
+        CHECK(e.outcome == MfgResolveOutcome::Exact);
+    }
+
+    // 动态 MFG。
+    {
+        MfgConfig cfg {};
+        cfg.mode = Mode::Dynamic;
+        cfg.dynamic_target_fps = 0u;
+        MfgCapabilities unprobed {};
+        EffectiveMfgOptions e = resolve_effective_mfg(cfg, unprobed);
+        CHECK(e.mode == Mode::On);
+        CHECK_EQ(e.num_frames_to_generate, 1u);
+        CHECK(e.outcome == MfgResolveOutcome::PendingProbe2x);
+
+        MfgCapabilities unsupported {};
+        unsupported.probed = true;
+        unsupported.dynamic_mfg_supported = false;
+        e = resolve_effective_mfg(cfg, unsupported);
+        CHECK(e.mode == Mode::On);
+        CHECK_EQ(e.num_frames_to_generate, 1u);
+        CHECK_EQ(e.dynamic_target_fps, 0u);
+        CHECK(e.outcome == MfgResolveOutcome::FallbackDynamic);
+
+        MfgCapabilities supported {};
+        supported.probed = true;
+        supported.dynamic_mfg_supported = true;
+        e = resolve_effective_mfg(cfg, supported);
+        CHECK(e.mode == Mode::Dynamic);
+        CHECK_EQ(e.num_frames_to_generate, 1u);
+        CHECK_EQ(e.dynamic_target_fps, 0u);
+        CHECK(e.outcome == MfgResolveOutcome::Exact);
+
+        cfg.dynamic_target_fps = 240u;
+        e = resolve_effective_mfg(cfg, supported);
+        CHECK(e.mode == Mode::Dynamic);
+        CHECK_EQ(e.dynamic_target_fps, 240u);
+        CHECK(e.outcome == MfgResolveOutcome::Exact);
+
+        cfg.dynamic_target_fps = 20u; // 非法目标帧率归零（自动刷新率）
+        e = resolve_effective_mfg(cfg, supported);
+        CHECK(e.mode == Mode::Dynamic);
+        CHECK_EQ(e.dynamic_target_fps, 0u);
+        CHECK(e.outcome == MfgResolveOutcome::Exact);
+    }
+
+    // 设置失败后的 2x 锁存覆盖所有非 Off 配置。
+    {
+        MfgCapabilities latched {};
+        latched.probed = true;
+        latched.max_frames_to_generate = 5u;
+        latched.dynamic_mfg_supported = true;
+        latched.fallback_2x_latched = true;
+
+        MfgConfig cfg {};
+        cfg.mode = Mode::On;
+        cfg.num_frames_to_generate = 5u;
+        EffectiveMfgOptions e = resolve_effective_mfg(cfg, latched);
+        CHECK(e.mode == Mode::On);
+        CHECK_EQ(e.num_frames_to_generate, 1u);
+        CHECK(e.outcome == MfgResolveOutcome::FallbackLatched2x);
+
+        cfg.mode = Mode::Dynamic;
+        e = resolve_effective_mfg(cfg, latched);
+        CHECK(e.mode == Mode::On);
+        CHECK_EQ(e.num_frames_to_generate, 1u);
+        CHECK(e.outcome == MfgResolveOutcome::FallbackLatched2x);
+    }
+
+    // 非法 Mode 枚举保守归入 Off，不向 Streamline 下发未知模式。
+    {
+        MfgConfig cfg {};
+        cfg.mode = static_cast<Mode>(99);
+        MfgCapabilities caps {};
+        caps.probed = true;
+        caps.max_frames_to_generate = 5u;
+        caps.dynamic_mfg_supported = true;
+        const EffectiveMfgOptions e = resolve_effective_mfg(cfg, caps);
+        CHECK(e.mode == Mode::Off);
+        CHECK_EQ(e.num_frames_to_generate, 1u);
+        CHECK_EQ(e.dynamic_target_fps, 0u);
+        CHECK(e.outcome == MfgResolveOutcome::Exact);
+    }
 }
 
 } // namespace
@@ -1101,6 +2247,11 @@ int main()
     test_dlssg_options_key();
     test_state_sample_gate();
     test_ui_alpha_fallback_latch();
+    test_sdr_uialpha_pure_logic();
+    test_temporal_reset_tracker();
+    test_camera_matrices_pure_logic();
+    test_dequantize_static_mv_pixel();
+    test_mfg_resolve();
 
     std::printf("NgxDlssGTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

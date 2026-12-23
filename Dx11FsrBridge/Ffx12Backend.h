@@ -19,6 +19,19 @@ struct ID3D12Resource;
 
 namespace ffx12
 {
+// 2026-12-22（DLSS-G 真实相机矩阵）：随 FrameInput 传递的原生相机位姿（仅 DLSS-G 使用，不影响超分参数）。
+struct CameraPose
+{
+    bool valid = false;
+    bool orthographic = false;
+    std::uint64_t camera_id = 0;
+    float w2c[16] {};
+    float fov_v_rad = 0.0f;
+    float aspect = 0.0f;
+    float near_z = 0.0f;
+    float far_z = 0.0f;
+};
+
 struct FrameInput
 {
     ID3D11Texture2D *color = nullptr;       // render-size（游戏场景颜色）
@@ -49,6 +62,7 @@ struct FrameInput
     // 2026-12-18（NPC 名牌分流）：本帧超分后需叠回的 OverlayRT 槽位 token（0=无）。
     // 由桥在 dispatch 前填入，后端在输出真正写回 output_target 后调合成回调消费该 token。
     std::uint32_t overlay_token = 0;
+    CameraPose camera_pose {};
 };
 
 // 初始化：解析游戏 D3D11 设备的适配器 → 建 D3D12 设备 → 加载 ffx-api runtime。

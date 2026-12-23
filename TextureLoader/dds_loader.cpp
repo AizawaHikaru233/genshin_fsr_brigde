@@ -5,7 +5,10 @@
 
 #include <stdio.h>
 #include <malloc.h>
+#include <share.h>
 #include <string.h>
+#include <errno.h>
+#include <new>
 
 #pragma pack(push, 1)
 
@@ -284,44 +287,16 @@ static DXGI_FORMAT MakeTypelessFormat(DXGI_FORMAT fmt)
     }
 }
 
-HRESULT LoadDdsTexture(ID3D11Device *device, const wchar_t *path, TextureLoadResult *out)
+static HRESULT CreateDdsTextureFromMemory(ID3D11Device *device, const uint8_t *buf,
+                                         size_t fileSize, TextureLoadResult *out)
 {
-    if (!device || !path || !out)
-        return E_INVALIDARG;
-
-    FILE *f = nullptr;
-    if (_wfopen_s(&f, path, L"rb") != 0 || !f)
-        return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
-
-    fseek(f, 0, SEEK_END);
-    long fileSize = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (fileSize < 4 + (long)sizeof(DdsHeader)) {
-        fclose(f);
-        return E_FAIL;
-    }
-
-    uint8_t *buf = (uint8_t *)_malloca((size_t)fileSize);
-    if (!buf) {
-        fclose(f);
-        return E_OUTOFMEMORY;
-    }
-    if (fread(buf, 1, (size_t)fileSize, f) != (size_t)fileSize) {
-        fclose(f);
-        _freea(buf);
-        return E_FAIL;
-    }
-    fclose(f);
-
     const uint32_t magic = *(const uint32_t *)buf;
     if (magic != DDS_MAGIC) {
-        _freea(buf);
         return E_FAIL;
     }
 
     const DdsHeader *hdr = (const DdsHeader *)(buf + 4);
     if (hdr->size != sizeof(DdsHeader)) {
-        _freea(buf);
         return E_FAIL;
     }
 
@@ -339,7 +314,6 @@ HRESULT LoadDdsTexture(ID3D11Device *device, const wchar_t *path, TextureLoadRes
         ((int)width > ::tloader::g_max_texture_side ||
          (int)height > ::tloader::g_max_texture_side)) {
         out->skipped = true;
-        _freea(buf);
         return E_FAIL; // 非错误：调用方据 skipped 标记按"跳过"处理（不记 [fail]）
     }
 
@@ -347,13 +321,11 @@ HRESULT LoadDdsTexture(ID3D11Device *device, const wchar_t *path, TextureLoadRes
     const uint8_t *dataEnd = buf + fileSize;
 
     if (hdr->ddspf.size != sizeof(DdsPixelFormat)) {
-        _freea(buf);
         return E_FAIL;
     }
 
     if ((hdr->ddspf.flags & DDPF_FOURCC) && hdr->ddspf.fourCC == FOURCC_DX10) {
         if (fileSize < 4 + (long)sizeof(DdsHeader) + (long)sizeof(DdsHeaderDx10)) {
-            _freea(buf);
             return E_FAIL;
         }
         const DdsHeaderDx10 *dx10 = (const DdsHeaderDx10 *)(buf + 4 + sizeof(DdsHeader));
@@ -381,7 +353,6 @@ HRESULT LoadDdsTexture(ID3D11Device *device, const wchar_t *path, TextureLoadRes
             case 0x55354342: format = DXGI_FORMAT_BC5_UNORM; break; // 'BC5U'
             case 0x44335232: format = DXGI_FORMAT_BC7_UNORM; break; // 'D32R'
             default:
-                _freea(buf);
                 return E_FAIL;
         }
         pixelData = (const uint8_t *)(hdr + 1);
@@ -394,22 +365,18 @@ HRESULT LoadDdsTexture(ID3D11Device *device, const wchar_t *path, TextureLoadRes
                  hdr->ddspf.bBitMask == 0x00ff0000 && hdr->ddspf.aBitMask == 0xff000000)
             format = DXGI_FORMAT_R8G8B8A8_UNORM;
         else {
-            _freea(buf);
             return E_FAIL;
         }
         pixelData = (const uint8_t *)(hdr + 1);
     } else {
-        _freea(buf);
         return E_FAIL;
     }
 
     if (format == DXGI_FORMAT_UNKNOWN || DxgiFormatIsPalettized(format)) {
-        _freea(buf);
         return E_FAIL;
     }
 
     if (pixelData > dataEnd) {
-        _freea(buf);
         return E_FAIL;
     }
 
@@ -418,7 +385,6 @@ HRESULT LoadDdsTexture(ID3D11Device *device, const wchar_t *path, TextureLoadRes
     D3D11_SUBRESOURCE_DATA *initData = (D3D11_SUBRESOURCE_DATA *)_malloca(
         sizeof(D3D11_SUBRESOURCE_DATA) * subresourceCount);
     if (!initData) {
-        _freea(buf);
         return E_OUTOFMEMORY;
     }
 
@@ -436,7 +402,6 @@ HRESULT LoadDdsTexture(ID3D11Device *device, const wchar_t *path, TextureLoadRes
             size_t sliceBytes = (size_t)rowBytes * numRows;
             if (cursor + sliceBytes > limit) {
                 _freea(initData);
-                _freea(buf);
                 return E_FAIL;
             }
             initData[idx].pSysMem = cursor;
@@ -474,6 +439,95 @@ HRESULT LoadDdsTexture(ID3D11Device *device, const wchar_t *path, TextureLoadRes
     }
 
     _freea(initData);
-    _freea(buf);
     return hr;
+}
+
+HRESULT LoadDdsTexture(ID3D11Device *device, const wchar_t *path, TextureLoadResult *out)
+{
+    if (!device || !path || !out)
+        return E_INVALIDARG;
+
+    FILE *f = nullptr;
+    if (_wfopen_s(&f, path, L"rb") != 0 || !f)
+        return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+
+    fseek(f, 0, SEEK_END);
+    long fileSize = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fileSize < 4 + (long)sizeof(DdsHeader)) {
+        fclose(f);
+        return E_FAIL;
+    }
+
+    uint8_t *buf = (uint8_t *)_malloca((size_t)fileSize);
+    if (!buf) {
+        fclose(f);
+        return E_OUTOFMEMORY;
+    }
+    if (fread(buf, 1, (size_t)fileSize, f) != (size_t)fileSize) {
+        fclose(f);
+        _freea(buf);
+        return E_FAIL;
+    }
+    fclose(f);
+
+    TextureLoadResult result {};
+    HRESULT result_hr = CreateDdsTextureFromMemory(device, buf, (size_t)fileSize, &result);
+    _freea(buf);
+    if (SUCCEEDED(result_hr))
+        *out = result;
+    else
+        out->skipped = result.skipped;
+    return result_hr;
+}
+
+HRESULT LoadDdsTextureFromPrefetched(ID3D11Device *device, const uint8_t *bytes, size_t size,
+                                     TextureLoadResult *out)
+{
+    if (!device || !bytes || size == 0 || !out)
+        return E_INVALIDARG;
+    return CreateDdsTextureFromMemory(device, bytes, size, out);
+}
+
+HRESULT ReadDdsFileForPrefetch(const wchar_t *path, std::vector<uint8_t> *bytes)
+{
+    if (!path || !bytes)
+        return E_INVALIDARG;
+    bytes->clear();
+    // Review 2：用 _SH_DENYNO 只读共享，避免与其他只读工具/程序的句柄冲突。
+    FILE *f = _wfsopen(path, L"rb", _SH_DENYNO);
+    if (!f)
+        return HRESULT_FROM_WIN32(errno == ENOENT ? ERROR_FILE_NOT_FOUND : ERROR_OPEN_FAILED);
+    if (_fseeki64(f, 0, SEEK_END) != 0)
+    {
+        fclose(f);
+        return E_FAIL;
+    }
+    const __int64 end = _ftelli64(f);
+    // 合理上限防损坏文件/异常长度触发巨额分配；正常 8K/16K DDS 远小于 1 GiB。
+    constexpr uint64_t kMaxPrefetchBytes = 1024ull * 1024ull * 1024ull;
+    if (end <= 0 || static_cast<uint64_t>(end) > kMaxPrefetchBytes ||
+        _fseeki64(f, 0, SEEK_SET) != 0)
+    {
+        fclose(f);
+        return E_FAIL;
+    }
+    try
+    {
+        bytes->resize((size_t)end);
+    }
+    catch (const std::bad_alloc &)
+    {
+        fclose(f);
+        bytes->clear();
+        return E_OUTOFMEMORY;
+    }
+    const size_t got = fread(bytes->data(), 1, (size_t)end, f);
+    fclose(f);
+    if (got != (size_t)end)
+    {
+        bytes->clear();
+        return E_FAIL;
+    }
+    return S_OK;
 }
