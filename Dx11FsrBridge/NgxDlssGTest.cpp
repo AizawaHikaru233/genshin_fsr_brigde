@@ -6,6 +6,7 @@
 // suspend 粘滞/fatal/pool_share_failed）。断言风格与 NgxReflexTest.cpp 一致（自计数 +
 // 失败行），不引第三方框架。
 
+#include "Fsr2FamilyTakeover.h"
 #include "NgxDlssG.h"
 
 #include <cmath>
@@ -2335,6 +2336,163 @@ void test_cloth_depth_repair_pure_logic()
     }
 }
 
+// 2026-12-23（P1 多实例活性改用 Present 帧级 + 同帧次序交棒）：纯函数判据边界全覆盖。
+void test_p1_present_liveness()
+{
+    using fsr2_family_takeover::P1LivenessInput;
+    using fsr2_family_takeover::p1_candidate_is_live;
+
+    // 基线：落后 1 个 Present 帧、墙钟 50 ms、次序相反（候选晚于当前实例上一帧）
+    // ⇒ 保留 1 帧迟滞，判活跃。
+    const auto base = []() {
+        P1LivenessInput in {};
+        in.now_ms = 10000;
+        in.live_ms = 200;
+        in.stale_cap_ms = 2000;
+        in.cur_present = 100;
+        in.cand_last_seen_ms = 9950;
+        in.cand_last_present = 99;
+        in.cand_last_order = 2;
+        in.self_prev_present = 99;
+        in.self_prev_order = 1;
+        in.has_self_order = true;
+        in.cand_is_current_taker = true;
+        return in;
+    };
+
+    CHECK(p1_candidate_is_live(base()));
+
+    // 1) 从未匹配 / 时间戳在未来 ⇒ 不活跃。
+    {
+        P1LivenessInput in = base();
+        in.cand_last_seen_ms = 0;
+        CHECK(!p1_candidate_is_live(in));
+
+        in = base();
+        in.cand_last_seen_ms = in.now_ms + 1;
+        CHECK(!p1_candidate_is_live(in));
+    }
+
+    // 2) 无 Present 计数或计数回退 ⇒ 回落 200 ms 墙钟（200 保活 / 201 过期）。
+    {
+        P1LivenessInput in = base();
+        in.cur_present = 0;
+        in.cand_last_seen_ms = in.now_ms - 200;
+        CHECK(p1_candidate_is_live(in));
+        in.cand_last_seen_ms = in.now_ms - 201;
+        CHECK(!p1_candidate_is_live(in));
+    }
+    {
+        P1LivenessInput in = base();
+        in.cand_last_present = 0;
+        in.cand_last_seen_ms = in.now_ms - 200;
+        CHECK(p1_candidate_is_live(in));
+        in.cand_last_seen_ms = in.now_ms - 201;
+        CHECK(!p1_candidate_is_live(in));
+    }
+    {
+        P1LivenessInput in = base();
+        in.cur_present = 98;
+        in.cand_last_present = 99; // 计数回退（防御）
+        in.cand_last_seen_ms = in.now_ms - 200;
+        CHECK(p1_candidate_is_live(in));
+        in.cand_last_seen_ms = in.now_ms - 201;
+        CHECK(!p1_candidate_is_live(in));
+    }
+
+    // 3) 帧差 == 0（本帧已出现）⇒ 直接活跃；即使墙钟超过 stale_cap_ms、
+    //    且同帧次序条件看似不利，也不受影响。
+    {
+        P1LivenessInput in = base();
+        in.cur_present = 100;
+        in.cand_last_present = 100;
+        CHECK(p1_candidate_is_live(in));
+
+        in.cand_last_seen_ms = in.now_ms - 5000; // wall_age > stale_cap_ms
+        in.has_self_order = true;
+        in.cand_is_current_taker = true;
+        in.cand_last_order = 1;
+        in.self_prev_order = 2; // 次序条件若生效会判失活，但 diff==0 不受影响
+        CHECK(p1_candidate_is_live(in));
+    }
+
+    // 4) 帧差 == 1 的 stale_cap_ms 边界（2000 保活 / 2001 过期）。
+    {
+        P1LivenessInput in = base();
+        in.cand_last_seen_ms = in.now_ms - 2000;
+        CHECK(p1_candidate_is_live(in));
+        in.cand_last_seen_ms = in.now_ms - 2001;
+        CHECK(!p1_candidate_is_live(in));
+    }
+
+    // 5) 帧差 > 1（已错过完成帧）⇒ 直接失活，即使墙钟很小。
+    {
+        P1LivenessInput in = base();
+        in.cur_present = 101;
+        in.cand_last_present = 99; // diff == 2
+        in.cand_last_seen_ms = in.now_ms;
+        CHECK(!p1_candidate_is_live(in));
+    }
+
+    // 6) 同帧次序 0 帧交棒：上一帧候选早于当前实例绘制、候选本帧尚未出现、
+    //    候选为当前接管者且当前实例已出现 ⇒ 判失活。
+    {
+        P1LivenessInput in = base();
+        in.cand_last_order = 1;
+        in.self_prev_order = 2;
+        CHECK(!p1_candidate_is_live(in));
+
+        // 任一条件不成立都必须保持活跃（不误交棒）。
+        in = base();
+        in.cand_last_order = 3;
+        in.self_prev_order = 2; // 候选晚于当前实例
+        CHECK(p1_candidate_is_live(in));
+
+        in = base();
+        in.cand_last_order = 0; // 候选次序未知
+        in.self_prev_order = 2;
+        CHECK(p1_candidate_is_live(in));
+
+        in = base();
+        in.cand_last_order = 1;
+        in.self_prev_order = 0; // 当前实例次序未知
+        CHECK(p1_candidate_is_live(in));
+
+        in = base();
+        in.cand_last_order = 1;
+        in.self_prev_order = 2;
+        in.self_prev_present = 98; // 不同帧的次序不可比
+        CHECK(p1_candidate_is_live(in));
+
+        in = base();
+        in.cand_last_order = 1;
+        in.self_prev_order = 2;
+        in.cand_is_current_taker = false; // 候选不是当前接管者
+        CHECK(p1_candidate_is_live(in));
+
+        in = base();
+        in.cand_last_order = 1;
+        in.self_prev_order = 2;
+        in.has_self_order = false; // 无 self 上下文
+        CHECK(p1_candidate_is_live(in));
+    }
+
+    // 7) 缺省构造（全部取默认值）：从未匹配 ⇒ 不活跃；现场会话且无 Present 计数 ⇒
+    //    以默认 live_ms=200 回落墙钟（200 保活 / 201 过期）。
+    {
+        const P1LivenessInput defaults {};
+        CHECK(!p1_candidate_is_live(defaults));
+
+        P1LivenessInput in {};
+        in.now_ms = 5000;
+        in.cand_last_seen_ms = 4800;
+        CHECK(p1_candidate_is_live(in));
+        in.cand_last_seen_ms = 4799;
+        CHECK(!p1_candidate_is_live(in));
+    }
+}
+
+
 } // namespace
 
 int main()
@@ -2357,6 +2515,7 @@ int main()
     test_dequantize_static_mv_pixel();
     test_mfg_resolve();
     test_cloth_depth_repair_pure_logic();
+    test_p1_present_liveness();
 
     std::printf("NgxDlssGTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

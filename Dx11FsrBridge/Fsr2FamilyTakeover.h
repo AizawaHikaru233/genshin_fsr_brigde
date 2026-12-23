@@ -166,6 +166,62 @@ bool p1_other_instance_currently_live(const std::uint64_t *instances,
                                       std::uint64_t live_ms);
 
 // ---------------------------------------------------------------------------
+// 2026-12-23（P1 多实例活性：Present 帧级 + 同帧次序交棒）：
+//   原先活性只看 200 ms 墙钟：已停渲的实例在墙钟窗口内仍会霸占接管权（期间另一路
+//   被迫走原生），而加载/卡顿导致 Present 长时间停顿时又可能把仍在画的实例误判失活。
+//   改为以**成功完成的 Present 帧计数**为主判据，并在同一个 Present 帧内记录匹配
+//   次序，使"上一帧候选早于当前实例绘制、本帧尚未出现"时可直接完成 0 帧交棒。
+//   纯头文件 inline：不链接 Fsr2FamilyTakeover.cpp 的单测也可直接覆盖。
+struct P1LivenessInput
+{
+    std::uint64_t now_ms = 0;              // 当前墙钟时刻（毫秒）
+    std::uint64_t live_ms = 200;           // 无 Present 计数/计数回退时的回落活性窗
+    std::uint64_t stale_cap_ms = 2000;     // 仅落后 1 个 Present 帧时的墙钟兜底上限
+    std::uint64_t cur_present = 0;         // 当前观察到的成功 Present 帧计数（0 = 无计数）
+    std::uint64_t cand_last_seen_ms = 0;   // 候选最近一次被匹配到的墙钟时刻
+    std::uint64_t cand_last_present = 0;   // 候选最近一次被匹配时观察到的 Present 帧计数
+    std::uint64_t cand_last_order = 0;     // 候选在该 Present 帧内的匹配次序（0 = 未知）
+    std::uint64_t self_prev_present = 0;   // 当前实例上一帧匹配时的 Present 帧计数
+    std::uint64_t self_prev_order = 0;     // 当前实例上一帧内的匹配次序
+    bool has_self_order = false;           // 调用方是否提供当前实例的上一帧次序上下文
+    bool cand_is_current_taker = false;    // 候选是否为当前接管者
+};
+
+// 候选实例当前是否活跃（纯函数，供 P1 选举/活性表/诊断共用同一口径）。
+// 判定顺序（为什么按这个顺序）：
+//   1) 从未匹配或时间戳在未来 ⇒ 不活跃；
+//   2) 无 Present 计数或计数回退 ⇒ 回落既有墙钟窗口，保持与旧判据逐字等价；
+//   3) Present 帧计数相同（本帧已出现）⇒ 直接活跃，不受墙钟兜底影响；
+//   4) 落后超过 1 个完成帧 ⇒ 不活跃（已错过至少一帧）；
+//   5) 仅落后 1 帧且墙钟超过兜底上限 ⇒ 不活跃（Present 长期停滞防永久保活）；
+//   6) 同帧次序交棒：上一帧候选早于当前实例绘制、候选本帧尚未出现、候选为当前
+//      接管者且当前实例已出现 ⇒ 候选不再活跃（0 帧无缝交棒）；
+//   7) 其余（顺序相反/不同帧/非当前接管者/无 self 上下文）⇒ 活跃，保留 1 帧迟滞
+//      以防逐帧来回乒乓。
+inline bool p1_candidate_is_live(const P1LivenessInput &in) noexcept
+{
+    if (in.cand_last_seen_ms == 0 || in.now_ms < in.cand_last_seen_ms)
+        return false;
+    const std::uint64_t wall_age = in.now_ms - in.cand_last_seen_ms;
+    if (in.cur_present == 0 || in.cand_last_present == 0 ||
+        in.cur_present < in.cand_last_present)
+        return wall_age <= in.live_ms;
+    const std::uint64_t frame_diff = in.cur_present - in.cand_last_present;
+    if (frame_diff == 0)
+        return true;
+    if (frame_diff > 1)
+        return false;
+    if (wall_age > in.stale_cap_ms)
+        return false;
+    if (in.has_self_order && in.cand_is_current_taker &&
+        in.self_prev_present == in.cand_last_present &&
+        in.cand_last_order != 0 && in.self_prev_order != 0 &&
+        in.cand_last_order < in.self_prev_order)
+        return false;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // ★★【发布构建裁剪（2026-10-01 · 收尾清理）】下面这一段（直到本文件末尾的三个 `#endif`
 //   之前）全部是**只喂日志**的东西，发布构建整体排除（`DX11FSRBRIDGE_ENABLE_DIAGNOSTICS`
 //   未定义）；**诊断构建照旧全部保留** ⇒ 将来复查靠诊断构建。

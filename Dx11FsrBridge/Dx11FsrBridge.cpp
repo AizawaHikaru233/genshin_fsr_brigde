@@ -920,6 +920,11 @@ std::unordered_set<std::uint64_t> g_swapchain_backbuffer_resources;
 std::mutex g_hdr_composite_probe_mutex;
 std::unordered_set<std::uint64_t> g_hdr_composite_probe_signatures;
 std::atomic_uint32_t g_hdr_composite_probe_count = 0;
+// 2026-12-23（P1 多实例活性改用 Present 帧级）：仅在真实 Present 成功完成时递增的帧计数。
+// 为什么需要它：墙钟活性窗口会把已停渲、但 Present 稍晚的实例继续当作活跃，而加载/卡顿
+// 停帧又可能把仍在画的实例误判失活；改用成功完成的 Present 推进量，逐帧区分"谁还在出画"。
+// 放在 FSR2 翻译实验门控之外：所有构型都要在 Present 回调与 P1 裁决处可见。
+std::atomic<std::uint64_t> g_p1_present_epoch { 0 };
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
 std::atomic_uint64_t g_fsr2_translation_dispatch_count = 0;
 std::atomic_uint32_t g_fsr2_translation_failure_count = 0;
@@ -8979,6 +8984,11 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_in
     if (reflex_backend)
         ngx_reflex::on_present_post(swapchain, static_cast<std::int32_t>(present_hr));
 #endif
+    // 2026-12-23（P1 多实例活性改用 Present 帧级）：仅真实完成一次呈现才推进帧计数。
+    // DXGI_PRESENT_TEST 只查询可用性、不产出新画面；失败返回同样没有完成帧 ⇒ 都不计入，
+    // 否则停帧/失败期间活性会被错误刷新，已停渲实例会继续霸占接管权。
+    if ((flags & DXGI_PRESENT_TEST) == 0 && SUCCEEDED(present_hr))
+        g_p1_present_epoch.fetch_add(1, std::memory_order_relaxed);
     return present_hr;
 }
 
@@ -13272,6 +13282,15 @@ bool try_fsr2_translation_draw(
             std::uint64_t render_area = 0;       // 该实例的 render 面积（裁决主键）
             std::uint64_t first_seen_seq = 0;    // 首次出现次序（裁决次键，越小越早）
             std::uint64_t p1_last_seen_tick = 0; // 最近一次被本函数匹配到的时刻（活性判据）
+            // 2026-12-23（P1 多实例活性改用 Present 帧级 + 同帧次序交棒）：
+            //   记录匹配时的 Present 帧计数与本帧内匹配次序，才能按"真实完成帧"
+            //   判断实例是否还在出画，并在同帧次序允许时完成 0 帧交棒。默认 0
+            //   由 `Sdk234InstState{}` 归零；它们不是接管残留（交棒释放时刻意保留，
+            //   否则老实例的活性/次序记忆会被抹掉）。
+            std::uint64_t p1_last_seen_present = 0; // 最近一次匹配时观察到的 Present 帧计数
+            std::uint64_t p1_last_frame_order = 0;  // 该 Present 帧内的匹配次序（1 起）
+            std::uint64_t p1_prev_seen_present = 0; // 上一帧匹配时的 Present 帧计数
+            std::uint64_t p1_prev_frame_order = 0;  // 上一帧内的匹配次序
             bool p1_was_taker = false;           // 诊断：上一轮是否持接管权（判"交棒"事件用）
             // 修复①：本实例"离开接管"（交棒给别人）的次数 + 交棒后纯原生窗口的截止 tick
             // （窗口内绝不拦截它的累积 draw，见下方 k_p1_native_release_ms）。
@@ -13340,6 +13359,11 @@ bool try_fsr2_translation_draw(
         // P1：**当前接管者**（每轮裁决都会刷新；未裁决时保持上一次的值）。
         // 放在函数层静态是为了让下方的"strict match"实验块也能读到它。
         static std::uint64_t sdk234_take_cur = 0;
+        // 2026-12-23（P1 同帧次序记录）：每个新 Present 帧把帧内次序从 0 重新计起。
+        // 与 sdk234_take_cur/sdk234_insts 同一线程约定（非原子）；放函数层静态是为了
+        // 跨调用保存"上一帧匹配次序"的比较基准。
+        static std::uint64_t sdk234_order_seq = 0;
+        static std::uint64_t sdk234_order_present = 0;
         // 诊断：交棒总次数（**单调计数**，与日志行是否被丢弃无关）。
         static std::atomic_uint64_t sdk234_flip_total { 0 };
         static std::atomic_uint64_t sdk234_dispatch_count { 0 };
@@ -13454,20 +13478,28 @@ bool try_fsr2_translation_draw(
         std::uint32_t match_token_candidates = 0; // bootstrap 时"仍有未消费 token 且**当前活跃**"的实例数
         std::uint32_t match_token_ghosts = 0;     // 诊断：有未消费 token 但**已经不再画**的实例数
         // ---- P1 活性判据（**非粘性**）：某个实例**当前**是否真在画目标累积 draw ----
-        // 纯函数 `fsr2_family_takeover::p1_other_instance_currently_live`（可离线单测）定义口径；
+        // 纯函数 `fsr2_family_takeover::p1_candidate_is_live`（输入 `P1LivenessInput`，可离线单测）定义口径；
         // 下面建一张查询表，供本次匹配（token 候选计数）与后续所有"多实例/多义"判据（拒绝认领、
         // 放行无归属 draw）**共用同一个**活性语义 —— 避免出现"裁决说只有一个活跃实例、认领判据
         // 却认为有两个"的自相矛盾。
         //
-        // 活性 = 该实例在最近 k_p1_live_ms 内被本函数匹配到过（确实还在画）。
+        // 活性 = 按 Present 帧计数/同帧次序判断该实例仍在画（无计数时回落最近 k_p1_live_ms 内被匹配到）。
+        // 2026-12-23（P1 活性改用 Present 帧级）：判据带 Present 帧计数与同帧次序；
+        // 无 Present 计数或计数回退时仍回落上述 k_p1_live_ms 墙钟窗口。
         // 反例（幽灵实例）：曾经画过、但早已沉默，却仍被游戏调用 Render（FSR2 上下文尚未销毁）
         // ⇒ 每帧都有一枚新鲜的 250ms token、却**不再产画面**。它**不得**参与任何"多义/多实例"
         // 裁决，否则单视图场景里接管者会被永久拒绝（实机回归 2026-09-28：
         // `ffx12_ambiguous_bootstrap` 每帧命中一次、涨到 5376，而另一路的 :g 代次已冻住 54 秒
         // ⇒ 桥超分隔帧推进 ⇒ 静止边缘抖动/锯齿）。
         constexpr std::uint64_t k_p1_live_ms = 200;
+        // 2026-12-23（P1 多实例活性改用 Present 帧级）：stale_cap_ms 仅在候选落后 1 个
+        // 完成帧时作墙钟兜底；落后 0 帧直接保活，落后 >1 帧直接失活。
+        constexpr std::uint64_t k_p1_stale_cap_ms = 2000;
+        // 每个候选 draw 只读一次 Present 帧计数：活性表、选举、幽灵诊断与转储必须
+        // 基于同一个快照，否则同一 draw 内会出现互相矛盾的活跃结论。
+        const std::uint64_t p1_present_snap =
+            g_p1_present_epoch.load(std::memory_order_relaxed);
         std::uint64_t p1_liveness_inst[8] {};
-        std::uint64_t p1_liveness_seen[8] {};
         std::uint32_t p1_liveness_n = 0;
         {
             std::uint64_t all_insts[8] {};
@@ -13478,19 +13510,30 @@ bool try_fsr2_translation_draw(
             {
                 if (all_insts[k] == 0)
                     continue;
-                std::uint64_t seen = 0;
+                const Sdk234InstState *cand = nullptr;
                 for (std::size_t j = 0; j < sdk234_inst_count; ++j)
                 {
                     if (sdk234_insts[j].instance == all_insts[k])
                     {
-                        seen = sdk234_insts[j].p1_last_seen_tick;
+                        cand = &sdk234_insts[j];
                         break;
                     }
                 }
-                if (seen != 0 && live_now >= seen && live_now - seen <= k_p1_live_ms)
+                // 匹配前尚无本次认领实例的 self 上下文 ⇒ 不启用同帧次序交棒；
+                // 候选是否活跃只看它自己的帧计数/次序与当前 Present 快照。
+                fsr2_family_takeover::P1LivenessInput liveness {};
+                liveness.now_ms = live_now;
+                liveness.live_ms = k_p1_live_ms;
+                liveness.stale_cap_ms = k_p1_stale_cap_ms;
+                liveness.cur_present = p1_present_snap;
+                liveness.cand_last_seen_ms = cand != nullptr ? cand->p1_last_seen_tick : 0;
+                liveness.cand_last_present = cand != nullptr ? cand->p1_last_seen_present : 0;
+                liveness.cand_last_order = cand != nullptr ? cand->p1_last_frame_order : 0;
+                liveness.has_self_order = false;
+                liveness.cand_is_current_taker = false;
+                if (fsr2_family_takeover::p1_candidate_is_live(liveness))
                 {
                     p1_liveness_inst[p1_liveness_n] = all_insts[k];
-                    p1_liveness_seen[p1_liveness_n] = seen;
                     ++p1_liveness_n;
                 }
             }
@@ -13542,11 +13585,9 @@ bool try_fsr2_translation_draw(
             {
                 if (all_insts[k] == 0 || p1_instance_is_live(all_insts[k]))
                     continue;
-                // 它自己不在活性表里 ⇒ 用纯函数确认"确实没有别的活跃实例"（口径一致性）
-                const bool others_live =
-                    fsr2_family_takeover::p1_other_instance_currently_live(
-                        p1_liveness_inst, p1_liveness_seen, p1_liveness_n, all_insts[k],
-                        GetTickCount64(), k_p1_live_ms);
+                // 它自己不在活性表里 ⇒ 复用同一张活性表确认"确实没有别的活跃实例"
+                // （2026-12-23：改走 p1_other_instance_live，口径与选举/认领共源）。
+                const bool others_live = p1_other_instance_live(all_insts[k]);
                 if (others_live)
                     continue;
                 bool ever_matched = false;
@@ -13932,6 +13973,21 @@ bool try_fsr2_translation_draw(
             constexpr std::uint64_t k_p1_live_ms = 200;
             const std::uint64_t p1_now = GetTickCount64();
             st->p1_last_seen_tick = p1_now;
+            // 2026-12-23（P1 同帧次序记录）：必须在选举循环构造候选输入之前轮转，
+            // 这样本次循环看到的是"上一帧的 self 次序"与"本帧候选次序"。
+            // 同一 Present 帧内的二次/配对匹配不覆写上一帧次序与首次匹配次序。
+            if (p1_present_snap != 0 && st->p1_last_seen_present != p1_present_snap)
+            {
+                if (sdk234_order_present != p1_present_snap)
+                {
+                    sdk234_order_seq = 0;
+                    sdk234_order_present = p1_present_snap;
+                }
+                st->p1_prev_seen_present = st->p1_last_seen_present;
+                st->p1_prev_frame_order = st->p1_last_frame_order;
+                st->p1_last_seen_present = p1_present_snap;
+                st->p1_last_frame_order = ++sdk234_order_seq;
+            }
             std::uint64_t take_inst = 0;
             std::uint64_t take_area = 0;
             std::uint64_t take_seq = 0;
@@ -13941,7 +13997,23 @@ bool try_fsr2_translation_draw(
                 const Sdk234InstState &c = sdk234_insts[j];
                 if (c.instance == 0 || c.p1_last_seen_tick == 0)
                     continue;
-                if (p1_now - c.p1_last_seen_tick > k_p1_live_ms)
+                // 2026-12-23（P1 活性改用 Present 帧级 + 同帧次序交棒）：
+                // 原有 200 ms 墙钟判据会把已停渲实例继续算作活跃；改用统一快照，
+                // 无 Present 计数/计数回退时仍回落同一墙钟窗口。
+                fsr2_family_takeover::P1LivenessInput liveness {};
+                liveness.now_ms = p1_now;
+                liveness.live_ms = k_p1_live_ms;
+                liveness.stale_cap_ms = k_p1_stale_cap_ms;
+                liveness.cur_present = p1_present_snap;
+                liveness.cand_last_seen_ms = c.p1_last_seen_tick;
+                liveness.cand_last_present = c.p1_last_seen_present;
+                liveness.cand_last_order = c.p1_last_frame_order;
+                liveness.self_prev_present = st->p1_prev_seen_present;
+                liveness.self_prev_order = st->p1_prev_frame_order;
+                liveness.has_self_order = true;
+                liveness.cand_is_current_taker =
+                    c.p1_last_seen_present != 0 && c.instance == sdk234_take_cur;
+                if (!fsr2_family_takeover::p1_candidate_is_live(liveness))
                     continue;
                 ++p1_live;
                 bool better = take_inst == 0;
@@ -14006,6 +14078,7 @@ bool try_fsr2_translation_draw(
                 std::uint64_t prev_age = 0;
                 std::uint32_t prev_present = 0;
                 std::uint64_t prev_seq = 0;
+                const Sdk234InstState *prev_state = nullptr;
                 for (std::size_t j = 0; j < sdk234_inst_count; ++j)
                 {
                     const Sdk234InstState &c = sdk234_insts[j];
@@ -14014,9 +14087,20 @@ bool try_fsr2_translation_draw(
                         prev_present = 1;
                         prev_seq = c.first_seen_seq;
                         prev_age = c.p1_last_seen_tick != 0 ? p1_now - c.p1_last_seen_tick : 0;
+                        prev_state = &c;
                         break;
                     }
                 }
+                // 2026-12-23（交棒诊断）：prev_pdiff / prev_ord 给出上一任交棒时的
+                // 帧差与帧内次序，self_pord 给出当前实例上一帧的匹配次序 ⇒ 可直接
+                // 区分"0 帧次序交棒"与"1 帧迟滞交棒"。
+                const std::uint64_t prev_ord =
+                    prev_state != nullptr ? prev_state->p1_last_frame_order : 0;
+                const std::uint64_t self_pord = st->p1_prev_frame_order;
+                const std::uint64_t prev_pdiff =
+                    (prev_state != nullptr && p1_present_snap >= prev_state->p1_last_seen_present)
+                        ? p1_present_snap - prev_state->p1_last_seen_present
+                        : 0;
                 LOG_INFO(blog::cat::upscale, "ffx12_election_flip prev=" +
                     hex64(sdk234_take_cur & 0xFFFFFFFFull) + " now=" +
                     hex64(take_inst & 0xFFFFFFFFull) +
@@ -14027,7 +14111,10 @@ bool try_fsr2_translation_draw(
                     " natural=" + hex64(p1_natural_take & 0xFFFFFFFFull) +
                     " sticky=" + std::to_string(g_config.ffx12_single_instance_sticky ? 1 : 0) +
                     " live=" + std::to_string(p1_live) +
-                    " match_path=" + std::to_string(match_path));
+                    " match_path=" + std::to_string(match_path) +
+                    " prev_pdiff=" + std::to_string(prev_pdiff) +
+                    " prev_ord=" + std::to_string(prev_ord) +
+                    " self_pord=" + std::to_string(self_pord));
             }
             // ---- 修复①：交棒瞬间显式让"老接管者"离开接管 ----
             // 实机现象（定案）：`ffx12_takeover_leave` **恒 0 次**、一个机位冻住、另一个
@@ -14118,6 +14205,8 @@ bool try_fsr2_translation_draw(
                         il2cpp_callsite::CapturedParams dump_params {};
                         std::uint64_t dump_gen = 0;
                         il2cpp_callsite::last_params_for(c.instance, dump_params, dump_gen);
+                        // 2026-12-23：pd=本候选当前 Present 帧差，ord=其帧内匹配次序
+                        // （与交棒诊断的 prev_pdiff/prev_ord/self_pord 对齐）。
                         dump += hex64(c.instance & 0xFFFFFFFFull) +
                             "(age=" + std::to_string(p1_now - c.p1_last_seen_tick) +
                             ",seq=" + std::to_string(c.first_seen_seq) +
@@ -14126,7 +14215,12 @@ bool try_fsr2_translation_draw(
                             ",g=" + std::to_string(dump_gen) +
                             ",f=" + std::to_string(dump_params.frame_index) +
                             ",r=" + std::to_string(dump_params.render_w) + "x" +
-                            std::to_string(dump_params.render_h) + ")";
+                            std::to_string(dump_params.render_h) +
+                            ",pd=" + std::to_string(
+                                p1_present_snap >= c.p1_last_seen_present
+                                    ? p1_present_snap - c.p1_last_seen_present
+                                    : 0) +
+                            ",ord=" + std::to_string(c.p1_last_frame_order) + ")";
                     }
                     LOG_INFO(blog::cat::upscale, "ffx12_election take=" +
                         hex64(take_inst & 0xFFFFFFFFull) +
@@ -14168,8 +14262,25 @@ bool try_fsr2_translation_draw(
                 for (std::size_t j = 0; j < sdk234_inst_count; ++j)
                 {
                     const Sdk234InstState &c = sdk234_insts[j];
-                    if (c.instance == 0 || c.p1_last_seen_tick == 0 ||
-                        p1_now - c.p1_last_seen_tick > k_p1_live_ms)
+                    if (c.instance == 0 || c.p1_last_seen_tick == 0)
+                        continue;
+                    // 2026-12-23（P1 活性改用 Present 帧级）：与上方选举使用同一上下文
+                    // 与同一快照，保证 all= 与 live= 口径一致（cand_is_current_taker
+                    // 对齐选举时的 sdk234_take_cur，即本块的 p1_prev_take）。
+                    fsr2_family_takeover::P1LivenessInput liveness {};
+                    liveness.now_ms = p1_now;
+                    liveness.live_ms = k_p1_live_ms;
+                    liveness.stale_cap_ms = k_p1_stale_cap_ms;
+                    liveness.cur_present = p1_present_snap;
+                    liveness.cand_last_seen_ms = c.p1_last_seen_tick;
+                    liveness.cand_last_present = c.p1_last_seen_present;
+                    liveness.cand_last_order = c.p1_last_frame_order;
+                    liveness.self_prev_present = st->p1_prev_seen_present;
+                    liveness.self_prev_order = st->p1_prev_frame_order;
+                    liveness.has_self_order = true;
+                    liveness.cand_is_current_taker =
+                        c.p1_last_seen_present != 0 && c.instance == p1_prev_take;
+                    if (!fsr2_family_takeover::p1_candidate_is_live(liveness))
                         continue;
                     if (!p1_all.empty())
                         p1_all += ",";
@@ -19345,10 +19456,22 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                 if (ffx12::backend() == ffx12::BackendKind::Ngx)
                     ngx_reflex::on_present_pre(proxy, d12_dev);
             };
+#endif
+            // 2026-12-23（P1 多实例活性改用 Present 帧级）：代理路径的 Present 完成回调
+            // 同样要推进帧计数，因此移到 NGX 门控之外（NGX OFF 构型也需要该计数）。
+            // Reflex 回调仍只在 NGX 构型且后端为 Ngx 时编译/调用；NGX OFF 下用 (void)
+            // 消掉未用参数告警（present_hr 已被上方 SUCCEEDED 判断使用）。
             cb.on_sync_present_post = [](void *proxy, std::int32_t present_hr) {
+                if (SUCCEEDED(static_cast<HRESULT>(present_hr)))
+                    g_p1_present_epoch.fetch_add(1, std::memory_order_relaxed);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
                 if (ffx12::backend() == ffx12::BackendKind::Ngx)
                     ngx_reflex::on_present_post(proxy, present_hr);
+#else
+                (void)proxy;
+#endif
             };
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
             cb.on_sync_resize = [](void *proxy) {
                 if (ffx12::backend() == ffx12::BackendKind::Ngx)
                     ngx_reflex::on_resize(proxy);
@@ -19423,6 +19546,10 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                 cb.streamline.on_present_post = [](void * /*user*/, void *proxy,
                                                    std::int32_t present_hr,
                                                    std::uint64_t v_post) {
+                    // 2026-12-23（P1 多实例活性改用 Present 帧级）：仅成功完成时推进帧计数；
+                    // ngx_dlssg::on_present_post 仍无条件调用（其内部状态机需看到失败结果）。
+                    if (SUCCEEDED(static_cast<HRESULT>(present_hr)))
+                        g_p1_present_epoch.fetch_add(1, std::memory_order_relaxed);
                     ngx_dlssg::on_present_post(proxy, present_hr, v_post);
                 };
                 cb.streamline.on_suspend_pre = [](void * /*user*/, void * /*proxy*/,
