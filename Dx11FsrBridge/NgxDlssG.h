@@ -1692,10 +1692,13 @@ inline MvDequantOut dequantize_static_mv_pixel(float pixel_x, float pixel_y, flo
     const double q1_y = 8.0 * std::fmax(d_est_y, min_d) / 1023.0;
     const double err_x = std::fabs(gmv_x - cam_mv_x);
     const double err_y = std::fabs(gmv_y - cam_mv_y);
-    const double lo_x = 3.0 * q1_x + 0.75 / w;
-    const double lo_y = 3.0 * q1_y + 0.75 / h;
-    const double hi_x = 5.0 * q1_x + 1.50 / w;
-    const double hi_y = 5.0 * q1_y + 1.50 / h;
+    // 2026-12-24（收紧静态世界去量化钳位带）：与 kDequantMvHlsl 及 Ffx12Backend.cpp:671-675 同式；
+    // 实测 11.51°/0.61° 镜头扫视下 100.00%/99.99% 静态像素落于 1.0*q1+0.25/w 内（实现取 0.35/w 留余量），
+    // 旧 3.0*q1..5.0*q1 会误将动态伴随物体钳死到 cam_mv；收紧后可保留动态 MV 同时稳定静态世界。
+    const double lo_x = 1.0 * q1_x + 0.35 / w;
+    const double lo_y = 1.0 * q1_y + 0.35 / h;
+    const double hi_x = 1.75 * q1_x + 0.75 / w;
+    const double hi_y = 1.75 * q1_y + 0.75 / h;
     double t_x = (err_x - lo_x) / std::fmax(hi_x - lo_x, 1e-7);
     double t_y = (err_y - lo_y) / std::fmax(hi_y - lo_y, 1e-7);
     if (t_x < 0.0)

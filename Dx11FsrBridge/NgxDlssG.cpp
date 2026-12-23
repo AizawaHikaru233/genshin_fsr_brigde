@@ -1950,8 +1950,12 @@ void main(uint3 id : SV_DispatchThreadID)
     float2 d_est = 0.5 * sqrt(max(abs(cam_mv), abs(game_mv)));
     float2 q1 = 8.0 * max(d_est, float2(1.0 / 1023.0, 1.0 / 1023.0)) / 1023.0;
     float2 err = abs(game_mv - cam_mv);
-    float2 lo = 3.0 * q1 + float2(0.75 / wf, 0.75 / hf);
-    float2 hi = 5.0 * q1 + float2(1.50 / wf, 1.50 / hf);
+    // 2026-12-24（收紧静态世界去量化钳位带）：对齐上游 Ffx12Backend.cpp:671-675 同源注释实测，
+    // 11.51°/0.61° 镜头扫视下 100.00%/99.99% 静态像素落于 1.0*q1+0.25/wf 内（实现取 0.35/wf 留余量）；
+    // 旧 3.0*q1..5.0*q1 在 4K 下宽达 9~27 px，误将 35.4%（3321/9373）动态伴随物体像素钳死到 cam_mv
+    // （warp SAD 6.920 -> 12.836），导致行走/待机角色与动态物体局部撕裂；收紧后可保留动态 MV 同时稳定静态世界。
+    float2 lo = 1.0 * q1 + float2(0.35 / wf, 0.35 / hf);
+    float2 hi = 1.75 * q1 + float2(0.75 / wf, 0.75 / hf);
     float2 t = saturate((err - lo) / max(hi - lo, float2(1e-7, 1e-7)));
     float tb = max(t.x, t.y);
     float blend = tb * tb * (3.0 - 2.0 * tb);
