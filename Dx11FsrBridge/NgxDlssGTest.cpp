@@ -2231,7 +2231,7 @@ void test_mfg_resolve()
     }
 }
 
-// 2026-12-24（对齐上游 7df0f6912086）：JFA 参数与逐像素回写判据。
+// 2026-12-23（DLSS-G 无深度半透明布料/丝带前景深度补全，方向 A）：JFA 参数与逐像素回写判据。
 void test_cloth_depth_repair_pure_logic()
 {
     using namespace ngx_dlssg;

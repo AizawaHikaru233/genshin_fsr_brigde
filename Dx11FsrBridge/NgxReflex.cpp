@@ -190,6 +190,9 @@ __declspec(noinline) static int se_d3d_set_latency_marker(
 struct ResolvedApi
 {
     HMODULE module = nullptr;
+    // 2026-12-23（NgxReflex 默认挂载）：LoadLibraryW(nvapi64) 为 true；借用已加载 fakenvapi 为 false。
+    bool module_owned = false;
+    const char *provider = "nvapi64";
     PFN_NvAPI_Initialize initialize = nullptr;
     PFN_NvAPI_Unload unload = nullptr;
     PFN_NvAPI_D3D_SetSleepMode set_sleep_mode = nullptr;
@@ -201,7 +204,7 @@ struct ResolvedApi
 
 std::mutex g_mutex;
 ResolvedApi g_api;                 // 仅持 g_mutex 访问；激活成功时写入一次
-ComPtr<IUnknown> g_device;         // 仅持 g_mutex 访问；D3D11/D3D12 设备均以 IUnknown 传递；退出时无锁 Detach()
+ComPtr<IUnknown> g_device;         // 仅持 g_mutex 访问；退出时无锁 Detach()（D3D11/D3D12 通用）
 FrameState g_frame;                // 仅持 g_mutex 访问
 LatchState g_latch;                // 仅持 g_mutex 访问
 bool g_sleep_mode_enabled = false; // 仅持 g_mutex 访问
@@ -291,49 +294,52 @@ bool resolve_symbols(PFN_QueryInterface query, ResolvedApi &api, unsigned long &
     api.unload = reinterpret_cast<PFN_NvAPI_Unload>(resolve_optional(kNvApiIdUnload));
     api.set_sleep_mode = reinterpret_cast<PFN_NvAPI_D3D_SetSleepMode>(
         resolve_required(kNvApiIdD3dSetSleepMode));
+    // 2026-12-23（NgxReflex 默认挂载）：fakenvapi 可能不实现 GetSleepStatus，改为可选符号。
     api.get_sleep_status = reinterpret_cast<PFN_NvAPI_D3D_GetSleepStatus>(
-        resolve_required(kNvApiIdD3dGetSleepStatus));
+        resolve_optional(kNvApiIdD3dGetSleepStatus));
     api.sleep = reinterpret_cast<PFN_NvAPI_D3D_Sleep>(resolve_required(kNvApiIdD3dSleep));
     api.set_latency_marker = reinterpret_cast<PFN_NvAPI_D3D_SetLatencyMarker>(
         resolve_required(kNvApiIdD3dSetLatencyMarker));
     api.get_latency = reinterpret_cast<PFN_NvAPI_D3D_GetLatency>(
         resolve_optional(kNvApiIdD3dGetLatency));
     return query_crash == 0 && api.initialize != nullptr && api.set_sleep_mode != nullptr &&
-           api.get_sleep_status != nullptr && api.sleep != nullptr &&
-           api.set_latency_marker != nullptr;
+           api.sleep != nullptr && api.set_latency_marker != nullptr;
 }
 
-// 2026-12-21：兼容原生 D3D11 交换链与 D3D12SwapChainProxy 的真实 D3D12 交换链。
-// 优先查 ID3D11Device（原生路径零变化），失败时再查 ID3D12Device。
-HRESULT query_swapchain_device(
-    IDXGISwapChain *sc, ComPtr<IUnknown> &out_device, const char *&out_api)
+// 2026-12-23（NgxReflex 默认挂载 + 代理交换链接入）：explicit_device 非空时直接绑定该设备
+// （代理交换链路径传入 ID3D12Device*）；否则从交换链先取 D3D11 设备，失败再取 D3D12 设备。
+bool acquire_device(void *swapchain, void *explicit_device, ComPtr<IUnknown> &out,
+                    HRESULT &out_hr, bool &out_d3d12)
 {
-    out_device.Reset();
-    out_api = "none";
-    if (sc == nullptr)
-        return E_INVALIDARG;
-    ComPtr<ID3D11Device> d11;
-    HRESULT hr = sc->GetDevice(
-        __uuidof(ID3D11Device), reinterpret_cast<void **>(d11.GetAddressOf()));
-    if (SUCCEEDED(hr) && d11)
+    out_d3d12 = false;
+    if (explicit_device != nullptr)
     {
-        out_device = d11;
-        out_api = "d3d11";
-        return S_OK;
+        out = static_cast<IUnknown *>(explicit_device);
+        out_hr = out ? S_OK : E_INVALIDARG;
+        out_d3d12 = out != nullptr;
+        return out != nullptr;
     }
-    ComPtr<ID3D12Device> d12;
-    hr = sc->GetDevice(
-        __uuidof(ID3D12Device), reinterpret_cast<void **>(d12.GetAddressOf()));
-    if (SUCCEEDED(hr) && d12)
+    if (swapchain == nullptr)
     {
-        out_device = d12;
-        out_api = "d3d12";
-        return S_OK;
+        out_hr = E_INVALIDARG;
+        return false;
     }
-    return FAILED(hr) ? hr : E_FAIL;
+    IDXGISwapChain *const sc = static_cast<IDXGISwapChain *>(swapchain);
+    out_hr = sc->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void **>(out.GetAddressOf()));
+    if (SUCCEEDED(out_hr) && out)
+        return true;
+    out.Reset();
+    out_hr = sc->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void **>(out.GetAddressOf()));
+    if (SUCCEEDED(out_hr) && out)
+    {
+        out_d3d12 = true;
+        return true;
+    }
+    out.Reset();
+    return false;
 }
 
-bool try_arm(void *swapchain)
+bool try_arm(void *swapchain, void *explicit_device)
 {
     if (swapchain == nullptr || g_exiting.load(std::memory_order_acquire) ||
         g_yielded.load(std::memory_order_acquire))
@@ -353,8 +359,14 @@ bool try_arm(void *swapchain)
         return false;
     }
 
-    // 2) 动态加载 nvapi64.dll 并解析符号（全部在状态锁外）。
+    // 2) 动态加载 nvapi64.dll；失败时借用进程内已加载的 fakenvapi.dll（OptiScaler 场景）。
+    bool module_owned = true;
     HMODULE module = LoadLibraryW(L"nvapi64.dll");
+    if (module == nullptr)
+    {
+        module = GetModuleHandleW(L"fakenvapi.dll");
+        module_owned = false;
+    }
     if (module == nullptr)
     {
         fail_activation("nvapi_load_failed", "");
@@ -364,17 +376,22 @@ bool try_arm(void *swapchain)
         GetProcAddress(module, "nvapi_QueryInterface"));
     if (query == nullptr)
     {
-        // 2026-12-20（代码复审 MINOR-3）：激活失败路径必须释放 LoadLibraryW 引用。
-        FreeLibrary(module);
+        // 2026-12-20（代码复审 MINOR-3）：激活失败路径必须释放 LoadLibraryW 引用；
+        // 2026-12-23：借用模块（fakenvapi）不得 FreeLibrary。
+        if (module_owned)
+            FreeLibrary(module);
         fail_activation("query_interface_missing", "");
         return false;
     }
     ResolvedApi api {};
     api.module = module;
+    api.module_owned = module_owned;
+    api.provider = module_owned ? "nvapi64" : "fakenvapi";
     unsigned long query_crash = 0;
     if (!resolve_symbols(query, api, query_crash))
     {
-        FreeLibrary(module);
+        if (module_owned)
+            FreeLibrary(module);
         api.module = nullptr;
         if (query_crash != 0)
             fail_activation("query_interface_crash", " ex=" + hex32(query_crash));
@@ -388,7 +405,8 @@ bool try_arm(void *swapchain)
     const int init_rc = se_nvapi_initialize(api.initialize, &init_crash);
     if (init_rc != 0 || init_crash != 0)
     {
-        FreeLibrary(module);
+        if (module_owned)
+            FreeLibrary(module);
         api.module = nullptr;
         std::string detail = " rc=" + std::to_string(init_rc);
         if (init_crash != 0)
@@ -408,17 +426,18 @@ bool try_arm(void *swapchain)
         }
         if (api.module != nullptr)
         {
-            FreeLibrary(api.module);
+            if (api.module_owned)
+                FreeLibrary(api.module);
             api.module = nullptr;
         }
     };
 
-    // 4) 从交换链取 D3D11/D3D12 设备：局部 ComPtr + GetAddressOf()，禁止 &g_device。
+    // 4) 取目标设备：显式设备优先（代理交换链 D3D12），否则从交换链探测 D3D11/D3D12；
+    //    局部 ComPtr + GetAddressOf()，禁止 &g_device。
     ComPtr<IUnknown> next;
-    const char *device_api = "none";
-    IDXGISwapChain *const sc = static_cast<IDXGISwapChain *>(swapchain);
-    const HRESULT get_device_hr = query_swapchain_device(sc, next, device_api);
-    if (FAILED(get_device_hr) || !next)
+    bool device_is_d3d12 = false;
+    HRESULT get_device_hr = E_FAIL;
+    if (!acquire_device(swapchain, explicit_device, next, get_device_hr, device_is_d3d12))
     {
         release_initialized_api();
         fail_activation("get_device_failed",
@@ -461,8 +480,10 @@ bool try_arm(void *swapchain)
     SleepStatusParams status {};
     status.version = kSleepStatusParamsVersion;
     unsigned long status_crash = 0;
-    const int status_rc = se_d3d_get_sleep_status(
-        api.get_sleep_status, next.Get(), &status, &status_crash);
+    int status_rc = -1;
+    if (api.get_sleep_status != nullptr)
+        status_rc = se_d3d_get_sleep_status(
+            api.get_sleep_status, next.Get(), &status, &status_crash);
     const bool status_ok = status_rc == 0 && status_crash == 0;
     const unsigned int low_lat = status_ok ? static_cast<unsigned int>(status.bLowLatencyMode) : 0u;
     const unsigned int fs_vrr = status_ok ? static_cast<unsigned int>(status.bFsVrr) : 0u;
@@ -507,7 +528,10 @@ bool try_arm(void *swapchain)
 
     std::string armed = "ngx_reflex armed mode=";
     armed += boost ? "boost" : "on";
-    armed += std::string(" api=") + device_api;
+    armed += " provider=";
+    armed += api.provider;
+    armed += " dev=";
+    armed += device_is_d3d12 ? "d3d12" : "d3d11";
     armed += " set_sleep_rc=0 status_rc=" + std::to_string(status_rc);
     armed += " low_lat=" + std::to_string(low_lat);
     armed += " vrr=" + std::to_string(fs_vrr);
@@ -516,15 +540,12 @@ bool try_arm(void *swapchain)
     return true;
 }
 
-bool rebind_device(void *swapchain)
+bool rebind_device(void *swapchain, void *explicit_device)
 {
-    if (swapchain == nullptr)
-        return false;
     ComPtr<IUnknown> next;
-    const char *device_api = "none";
-    IDXGISwapChain *const sc = static_cast<IDXGISwapChain *>(swapchain);
-    const HRESULT hr = query_swapchain_device(sc, next, device_api);
-    if (FAILED(hr) || !next)
+    bool device_is_d3d12 = false;
+    HRESULT hr = E_FAIL;
+    if (!acquire_device(swapchain, explicit_device, next, hr, device_is_d3d12))
     {
         FailurePlan plan {};
         {
@@ -713,13 +734,13 @@ void on_resize(void *swapchain) noexcept
         (void)frame_reset_binding(g_frame);
 }
 
-void on_present_pre(void *swapchain) noexcept
+void on_present_pre(void *swapchain, void *explicit_device) noexcept
 {
     if (g_yielded.load(std::memory_order_acquire))
         return;
     if (!requested())
         return;
-    if (swapchain == nullptr)
+    if (swapchain == nullptr && explicit_device == nullptr)
         return;
     if (g_exiting.load(std::memory_order_acquire))
         return;
@@ -728,13 +749,13 @@ void on_present_pre(void *swapchain) noexcept
         if (g_disabled.load(std::memory_order_acquire) ||
             g_yielded.load(std::memory_order_acquire))
             return;
-        if (!try_arm(swapchain))
+        if (!try_arm(swapchain, explicit_device))
             return;
     }
     if (g_rebind_needed.load(std::memory_order_acquire) ||
         g_bound_swapchain.load(std::memory_order_acquire) != swapchain)
     {
-        if (!rebind_device(swapchain))
+        if (!rebind_device(swapchain, explicit_device))
             return;
     }
 

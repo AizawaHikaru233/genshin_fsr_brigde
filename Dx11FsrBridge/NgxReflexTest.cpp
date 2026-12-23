@@ -360,26 +360,28 @@ void test_optiscaler_probes_and_conflict()
         CHECK(d1.reason == ConflictReason::Streamline);
         CHECK(std::strcmp(conflict_reason_token(d1.reason), "streamline") == 0);
 
+        // 2026-12-23（NgxReflex 默认挂载）：OptiScaler 的 FG / FGOutput / FramerateLimit 不再触发退让；
+        // 保留 ConflictReason 枚举与 token 映射的稳定断言。
         ConflictProbe fg {};
         fg.optiscaler_fg_enabled = true;
         const ConflictDecision d2 = decide_conflict(fg);
-        CHECK(d2.yield);
-        CHECK(d2.reason == ConflictReason::OptiscalerFg);
-        CHECK(std::strcmp(conflict_reason_token(d2.reason), "optiscaler_fg") == 0);
+        CHECK(!d2.yield);
+        CHECK(d2.reason == ConflictReason::None);
+        CHECK(std::strcmp(conflict_reason_token(ConflictReason::OptiscalerFg), "optiscaler_fg") == 0);
 
         ConflictProbe output {};
         output.optiscaler_fg_output_active = true;
         const ConflictDecision d3 = decide_conflict(output);
-        CHECK(d3.yield);
-        CHECK(d3.reason == ConflictReason::OptiscalerFgOutput);
-        CHECK(std::strcmp(conflict_reason_token(d3.reason), "optiscaler_fg_output") == 0);
+        CHECK(!d3.yield);
+        CHECK(d3.reason == ConflictReason::None);
+        CHECK(std::strcmp(conflict_reason_token(ConflictReason::OptiscalerFgOutput), "optiscaler_fg_output") == 0);
 
         ConflictProbe limit {};
         limit.optiscaler_framerate_limit = true;
         const ConflictDecision d4 = decide_conflict(limit);
-        CHECK(d4.yield);
-        CHECK(d4.reason == ConflictReason::OptiscalerFramerateLimit);
-        CHECK(std::strcmp(conflict_reason_token(d4.reason), "optiscaler_framerate_limit") == 0);
+        CHECK(!d4.yield);
+        CHECK(d4.reason == ConflictReason::None);
+        CHECK(std::strcmp(conflict_reason_token(ConflictReason::OptiscalerFramerateLimit), "optiscaler_framerate_limit") == 0);
 
         // 2026-12-20（Stage B）：ConflictReason::NgxDlssg = 5，token 为 "ngx_dlssg"。
         // decide_conflict 的输入不含 dlssg 字段（由 set_yielded 主动触发）；确认枚举值、
@@ -397,14 +399,8 @@ void test_optiscaler_probes_and_conflict()
 
         ConflictProbe no_streamline = all;
         no_streamline.streamline_present = false;
-        CHECK(decide_conflict(no_streamline).reason == ConflictReason::OptiscalerFg);
-
-        ConflictProbe only_output_and_limit = no_streamline;
-        only_output_and_limit.optiscaler_fg_enabled = false;
-        CHECK(decide_conflict(only_output_and_limit).reason == ConflictReason::OptiscalerFgOutput);
-
-        only_output_and_limit.optiscaler_fg_output_active = false;
-        CHECK(decide_conflict(only_output_and_limit).reason == ConflictReason::OptiscalerFramerateLimit);
+        CHECK(!decide_conflict(no_streamline).yield);
+        CHECK(decide_conflict(no_streamline).reason == ConflictReason::None);
     }
 }
 

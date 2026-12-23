@@ -1721,9 +1721,9 @@ inline MvDequantOut dequantize_static_mv_pixel(float pixel_x, float pixel_y, flo
     return out;
 }
 
-// 2026-12-24（对齐上游 7df0f6912086）：无深度半透明布料/丝带前景深度补全纯逻辑。
-// 原神半透明丝带/内层裙摆满足 reactiveB>0.5 且 (stencil & 4)==0（无深度写入），
-// 深度缓冲残留远景背景，与前景运动矢量冲突导致 FG/超分产生糊块与双影。
+// 2026-12-23（DLSS-G 无深度半透明布料/丝带前景深度补全）：
+// 原神半透明丝带/内层裙摆像素满足 reactiveB>0.5 且 (stencil & 4)==0（无深度写入），
+// 其深度缓冲残留远景背景，与前景运动矢量冲突导致 DLSS-G 解遮挡产生黑灰糊块与双影。
 // 本组纯逻辑函数计算 1/4 分辨率 Jump-Flooding 参数并给出逐像素回写判据（零 D3D/Win32/SL 依赖）。
 struct ClothDepthRepairParams
 {
