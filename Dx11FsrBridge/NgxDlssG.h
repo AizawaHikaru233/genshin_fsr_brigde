@@ -1719,6 +1719,75 @@ inline MvDequantOut dequantize_static_mv_pixel(float pixel_x, float pixel_y, flo
     return out;
 }
 
+// 2026-12-23（DLSS-G 无深度半透明布料/丝带前景深度补全）：
+// 原神半透明丝带/内层裙摆像素满足 reactiveB>0.5 且 (stencil & 4)==0（无深度写入），
+// 其深度缓冲残留远景背景，与前景运动矢量冲突导致 DLSS-G 解遮挡产生黑灰糊块与双影。
+// 本组纯逻辑函数计算 1/4 分辨率 Jump-Flooding 参数并给出逐像素回写判据（零 D3D/Win32/SL 依赖）。
+struct ClothDepthRepairParams
+{
+    std::uint32_t quarter_w = 0;
+    std::uint32_t quarter_h = 0;
+    std::uint32_t max_radius_cells = 0;
+    std::uint32_t max_radius_cells_sq = 0;
+    std::uint32_t jfa_steps[6] {};
+    std::uint32_t jfa_step_count = 0;
+    bool valid = false;
+};
+
+inline ClothDepthRepairParams compute_cloth_depth_repair_params(std::uint32_t render_w,
+                                                                std::uint32_t render_h) noexcept
+{
+    ClothDepthRepairParams out {};
+    if (render_w == 0u || render_h == 0u ||
+        render_w > 65535u * 4u || render_h > 65535u * 4u)
+        return out;
+    out.quarter_w = (render_w + 3u) / 4u;
+    out.quarter_h = (render_h + 3u) / 4u;
+    const std::uint32_t scaled_px =
+        static_cast<std::uint32_t>(std::lround(static_cast<double>(render_h) * 0.08));
+    const std::uint32_t max_radius_px = scaled_px > 96u ? scaled_px : 96u;
+    std::uint32_t cells = (max_radius_px + 3u) / 4u;
+    if (cells > 63u)
+        cells = 63u;
+    if (cells == 0u)
+        cells = 1u;
+    out.max_radius_cells = cells;
+    out.max_radius_cells_sq = cells * cells;
+    std::uint32_t p = 32u;
+    while (p > cells)
+        p >>= 1u;
+    if (p == 0u)
+        p = 1u;
+    while (p >= 1u && out.jfa_step_count < 6u)
+    {
+        out.jfa_steps[out.jfa_step_count++] = p;
+        if (p == 1u)
+            break;
+        p >>= 1u;
+    }
+    out.valid = out.jfa_step_count > 0u;
+    return out;
+}
+
+inline bool repair_cloth_depth_decide_pixel(float cur_depth, bool reactive_high,
+                                            bool stencil_opaque, bool seed_valid,
+                                            std::uint32_t dist_cells_sq,
+                                            std::uint32_t max_radius_cells_sq,
+                                            float seed_depth, float &out_depth) noexcept
+{
+    out_depth = cur_depth;
+    if (!reactive_high || stencil_opaque || !seed_valid)
+        return false;
+    if (dist_cells_sq > max_radius_cells_sq)
+        return false;
+    if (!std::isfinite(seed_depth) || !(seed_depth > 0.0f))
+        return false;
+    if (std::isfinite(cur_depth) && !(seed_depth > cur_depth))
+        return false;
+    out_depth = seed_depth;
+    return true;
+}
+
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
 
 using Microsoft::WRL::ComPtr;

@@ -580,6 +580,31 @@ ComPtr<ID3D11Texture2D> g_flipped_depth_srv_tex;
 bool g_dequant_hlsl_compile_failed = false; // 编译失败永久锁存
 bool g_dequant_dev_failed = false;          // 设备级失败，切设备/失效时复位
 
+// 2026-12-23（DLSS-G 无深度半透明布料/丝带前景深度补全，方向 A）：
+// 复用的既有 g_flip_mutex 保护（不新增锁，锁纪律同上）。
+struct ClothRawSrvSlot
+{
+    ComPtr<ID3D11Texture2D> tex;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    DXGI_FORMAT srv_fmt = DXGI_FORMAT_UNKNOWN;
+    std::uint64_t tick = 0;
+};
+ComPtr<ID3D11ComputeShader> g_cloth_seed_cs;
+ComPtr<ID3D11ComputeShader> g_cloth_jfa_cs;
+ComPtr<ID3D11ComputeShader> g_cloth_apply_cs;
+ComPtr<ID3D11Buffer> g_cloth_cb;
+bool g_cloth_hlsl_compile_failed = false; // 编译失败永久锁存
+bool g_cloth_dev_failed = false;          // 设备级失败，切设备/失效时复位
+ComPtr<ID3D11Texture2D> g_cloth_jfa_tex[2];
+ComPtr<ID3D11ShaderResourceView> g_cloth_jfa_srv[2];
+ComPtr<ID3D11UnorderedAccessView> g_cloth_jfa_uav[2];
+std::uint32_t g_cloth_jfa_qw = 0;
+std::uint32_t g_cloth_jfa_qh = 0;
+std::uint64_t g_cloth_jfa_epoch = 0;
+ClothRawSrvSlot g_cloth_stencil_srvs[4];
+ClothRawSrvSlot g_cloth_motion_srvs[4];
+std::uint64_t g_cloth_raw_tick = 0;
+
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
 void log_msg(int level, const std::string &msg) noexcept; // 定义见本文件日志区
 // 2026-12-21（P0）：三个翻转 CS 的 GPU 时间戳（各 4 槽 × 3 query = 36 个 ID3D11Query）。
@@ -1794,6 +1819,171 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 )";
 
+// 2026-12-23（DLSS-G 无深度半透明布料/丝带前景深度补全，方向 A）：
+// 原神半透明丝带/内层裙摆满足 reactiveB>0.5 且 (stencil & 4)==0（无深度写入），
+// 深度缓冲残留远景背景，与前景运动矢量冲突导致 DLSS-G 解遮挡黑灰糊块与双影。
+// Pass 0（1/4 分辨率）：4×4 块内取不透明角色锚点（reactiveB>0.5 且 (stencil&4)!=0）
+//   的最大 reverse-Z 前景深度，打包为 uint2(坐标, asuint(depth))；无锚点写 (0xFFFFFFFF, 0)。
+constexpr char kClothDepthSeedHlsl[] = R"(
+Texture2D<float> in_flipped_depth : register(t0);
+Texture2D<uint2> in_stencil : register(t1);
+Texture2D<float4> in_motion_raw : register(t2);
+RWTexture2D<uint2> out_seed : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint fw = 0;
+    uint fh = 0;
+    in_flipped_depth.GetDimensions(fw, fh);
+    uint qw = 0;
+    uint qh = 0;
+    out_seed.GetDimensions(qw, qh);
+    if (id.x >= qw || id.y >= qh)
+        return;
+    bool found = false;
+    float best_d = 0.0f;
+    for (uint dy = 0; dy < 4u; ++dy)
+    {
+        for (uint dx = 0; dx < 4u; ++dx)
+        {
+            uint px = id.x * 4u + dx;
+            uint py = id.y * 4u + dy;
+            if (px >= fw || py >= fh)
+                continue;
+            float4 mv = in_motion_raw.Load(int3(px, py, 0));
+            if (!(mv.b > 0.5f))
+                continue;
+            uint st = in_stencil.Load(int3(px, py, 0)).g;
+            if ((st & 4u) == 0u)
+                continue;
+            float d = in_flipped_depth.Load(int3(px, fh - 1u - py, 0));
+            if (isnan(d) || isinf(d) || !(d > 0.0f))
+                continue;
+            if (!found || d > best_d)
+            {
+                best_d = d;
+                found = true;
+            }
+        }
+    }
+    if (found)
+        out_seed[id.xy] = uint2((id.x & 0xFFFFu) | ((id.y & 0xFFFFu) << 16u), asuint(best_d));
+    else
+        out_seed[id.xy] = uint2(0xFFFFFFFFu, 0u);
+}
+)";
+
+// Pass 1..K（1/4 分辨率 Jump-Flooding）：3×3 邻域按步长 jfa_step 扩散最近锚点种子；
+// 最大半径 63 格，超界候选直接跳过（避免大坐标平方溢出 uint32）。
+constexpr char kClothDepthJfaHlsl[] = R"(
+cbuffer ClothDepthParams : register(b0)
+{
+    uint jfa_step;
+    uint max_radius_sq;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    uint pad3;
+    uint pad4;
+    uint pad5;
+};
+Texture2D<uint2> in_jfa : register(t0);
+RWTexture2D<uint2> out_jfa : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint w = 0;
+    uint h = 0;
+    out_jfa.GetDimensions(w, h);
+    if (id.x >= w || id.y >= h)
+        return;
+    int2 p = int2(id.xy);
+    uint2 best = uint2(0xFFFFFFFFu, 0u);
+    uint best_dist2 = 0xFFFFFFFFu;
+    for (int dy = -1; dy <= 1; ++dy)
+    {
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            int2 q = p + int2(dx, dy) * int(jfa_step);
+            if (q.x < 0 || q.y < 0 || q.x >= int(w) || q.y >= int(h))
+                continue;
+            uint2 s = in_jfa.Load(int3(q.x, q.y, 0));
+            if (s.x == 0xFFFFFFFFu)
+                continue;
+            int sx = int(s.x & 0xFFFFu);
+            int sy = int(s.x >> 16u);
+            int ddx = sx - p.x;
+            int ddy = sy - p.y;
+            if (ddx > 63 || ddx < -63 || ddy > 63 || ddy < -63)
+                continue;
+            uint d2 = uint(ddx * ddx + ddy * ddy);
+            if (d2 < best_dist2)
+            {
+                best_dist2 = d2;
+                best = s;
+            }
+        }
+    }
+    out_jfa[id.xy] = best;
+}
+)";
+
+// Final Pass（全分辨率）：仅 reactiveB>0.5 且 (stencil&4)==0 的无深度像素查 JFA，
+// 若种子有效、在最大半径内且前景深度更近（reverse-Z 更大），原地写回已翻转深度。
+constexpr char kClothDepthApplyHlsl[] = R"(
+cbuffer ClothDepthParams : register(b0)
+{
+    uint jfa_step;
+    uint max_radius_sq;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    uint pad3;
+    uint pad4;
+    uint pad5;
+};
+Texture2D<uint2> in_stencil : register(t0);
+Texture2D<float4> in_motion_raw : register(t1);
+Texture2D<uint2> in_jfa : register(t2);
+RWTexture2D<float> io_flipped_depth : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint w = 0;
+    uint h = 0;
+    io_flipped_depth.GetDimensions(w, h);
+    if (id.x >= w || id.y >= h)
+        return;
+    float4 mv = in_motion_raw.Load(int3(id.x, id.y, 0));
+    if (!(mv.b > 0.5f))
+        return;
+    uint st = in_stencil.Load(int3(id.x, id.y, 0)).g;
+    if ((st & 4u) != 0u)
+        return;
+    uint2 s = in_jfa.Load(int3(id.x >> 2u, id.y >> 2u, 0));
+    if (s.x == 0xFFFFFFFFu)
+        return;
+    int qx = int(id.x >> 2u);
+    int qy = int(id.y >> 2u);
+    int sx = int(s.x & 0xFFFFu);
+    int sy = int(s.x >> 16u);
+    int ddx = qx - sx;
+    int ddy = qy - sy;
+    if (ddx > 63 || ddx < -63 || ddy > 63 || ddy < -63)
+        return;
+    uint d2 = uint(ddx * ddx + ddy * ddy);
+    if (d2 > max_radius_sq)
+        return;
+    float seed_d = asfloat(s.y);
+    if (isnan(seed_d) || isinf(seed_d) || !(seed_d > 0.0f))
+        return;
+    uint2 dst = uint2(id.x, h - 1u - id.y);
+    float cur = io_flipped_depth[dst];
+    if (isnan(cur) || isinf(cur) || seed_d > cur)
+        io_flipped_depth[dst] = seed_d;
+}
+)";
+
 constexpr char kFlipHudlessHlsl[] = R"(
 Texture2D<float4> in_color : register(t0);
 RWTexture2D<float4> out_color : register(u0);
@@ -2278,6 +2468,73 @@ void detach_dequant_cache_locked(ComPtr<ID3D11ComputeShader> &out_cs,
     out_srv_tex.Attach(g_flipped_depth_srv_tex.Detach());
 }
 
+// 2026-12-23（DLSS-G 无深度半透明布料/丝带前景深度补全，方向 A）：公共清理容器。
+struct ClothCacheDetached
+{
+    ComPtr<ID3D11ComputeShader> seed_cs;
+    ComPtr<ID3D11ComputeShader> jfa_cs;
+    ComPtr<ID3D11ComputeShader> apply_cs;
+    ComPtr<ID3D11Buffer> cb;
+    ComPtr<ID3D11Texture2D> jfa_tex[2];
+    ComPtr<ID3D11ShaderResourceView> jfa_srv[2];
+    ComPtr<ID3D11UnorderedAccessView> jfa_uav[2];
+    ComPtr<ID3D11Texture2D> stencil_tex[4];
+    ComPtr<ID3D11ShaderResourceView> stencil_srv[4];
+    ComPtr<ID3D11Texture2D> motion_tex[4];
+    ComPtr<ID3D11ShaderResourceView> motion_srv[4];
+
+    void detach_all() noexcept
+    {
+        (void)seed_cs.Detach();
+        (void)jfa_cs.Detach();
+        (void)apply_cs.Detach();
+        (void)cb.Detach();
+        for (int i = 0; i < 2; ++i)
+        {
+            (void)jfa_tex[i].Detach();
+            (void)jfa_srv[i].Detach();
+            (void)jfa_uav[i].Detach();
+        }
+        for (int i = 0; i < 4; ++i)
+        {
+            (void)stencil_tex[i].Detach();
+            (void)stencil_srv[i].Detach();
+            (void)motion_tex[i].Detach();
+            (void)motion_srv[i].Detach();
+        }
+    }
+};
+
+// 调用前提：已持 g_flip_mutex。只做 Detach，绝不触发 COM Release，由调用方在锁外析构释放。
+void detach_cloth_cache_locked(ClothCacheDetached &out) noexcept
+{
+    out.seed_cs.Attach(g_cloth_seed_cs.Detach());
+    out.jfa_cs.Attach(g_cloth_jfa_cs.Detach());
+    out.apply_cs.Attach(g_cloth_apply_cs.Detach());
+    out.cb.Attach(g_cloth_cb.Detach());
+    for (int i = 0; i < 2; ++i)
+    {
+        out.jfa_tex[i].Attach(g_cloth_jfa_tex[i].Detach());
+        out.jfa_srv[i].Attach(g_cloth_jfa_srv[i].Detach());
+        out.jfa_uav[i].Attach(g_cloth_jfa_uav[i].Detach());
+    }
+    for (int i = 0; i < 4; ++i)
+    {
+        out.stencil_tex[i].Attach(g_cloth_stencil_srvs[i].tex.Detach());
+        out.stencil_srv[i].Attach(g_cloth_stencil_srvs[i].srv.Detach());
+        g_cloth_stencil_srvs[i].srv_fmt = DXGI_FORMAT_UNKNOWN;
+        g_cloth_stencil_srvs[i].tick = 0;
+        out.motion_tex[i].Attach(g_cloth_motion_srvs[i].tex.Detach());
+        out.motion_srv[i].Attach(g_cloth_motion_srvs[i].srv.Detach());
+        g_cloth_motion_srvs[i].srv_fmt = DXGI_FORMAT_UNKNOWN;
+        g_cloth_motion_srvs[i].tick = 0;
+    }
+    g_cloth_jfa_qw = 0;
+    g_cloth_jfa_qh = 0;
+    g_cloth_jfa_epoch = 0;
+    g_cloth_raw_tick = 0;
+}
+
 // 2026-12-22（DLSS-G 静态世界 FP32 运动矢量去量化）：
 // CS 派发前后的计算管线状态 RAII 保存/恢复；语义对齐既有 CsStateGuard。
 // 与 CsStateGuard 的差别：单次 CSGetShader 以 D3D11_SHADER_MAX_INTERFACES 为容量完整保存类实例
@@ -2604,6 +2861,660 @@ bool dispatch_dequant_mv(ID3D11DeviceContext *ctx, ID3D11Device *dev,
     return true;
 }
 
+// 2026-12-23（DLSS-G 无深度半透明布料/丝带前景深度补全，方向 A）：
+// 失败日志限频（前 4 次 + 每 256 次）。
+void log_cloth_failure_limited() noexcept
+{
+    static std::atomic<std::uint32_t> s_cloth_fail_count { 0 };
+    const std::uint32_t n = s_cloth_fail_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 4u || (n % 256u) == 0u)
+        log_msg(2, "ngx_dlssg cloth_depth_repair_failed");
+}
+
+// 2026-12-23（DLSS-G 无深度半透明布料/丝带前景深度补全，方向 A）：仅在设备仍匹配时置位熔断。
+void latch_cloth_dev_failed(ID3D11Device *dev) noexcept
+{
+    std::lock_guard<std::mutex> lock(g_flip_mutex);
+    if (g_flip_device == dev)
+        g_cloth_dev_failed = true;
+}
+
+// 2026-12-23（DLSS-G 无深度半透明布料/丝带前景深度补全，方向 A）：
+// 计算管线状态 RAII 保存/恢复（保存 t0..t2 三个 SRV、u0、b0、CS 与类实例）。
+// 退出期只 Detach 不 Release；save() 失败时不触碰任何绑定。
+class ClothDepthCsStateGuard
+{
+public:
+    ClothDepthCsStateGuard() = default;
+    ClothDepthCsStateGuard(const ClothDepthCsStateGuard &) = delete;
+    ClothDepthCsStateGuard &operator=(const ClothDepthCsStateGuard &) = delete;
+    ~ClothDepthCsStateGuard() noexcept { restore(); }
+
+    bool save(ID3D11DeviceContext *ctx) noexcept
+    {
+        if (ctx == nullptr || ctx_ != nullptr)
+            return false;
+        if (g_exiting.load(std::memory_order_acquire))
+            return false;
+        ctx_ = ctx;
+        prev_inst_count_ = D3D11_SHADER_MAX_INTERFACES;
+        ctx_->CSGetShader(orig_cs_.GetAddressOf(), prev_inst_, &prev_inst_count_);
+        for (UINT i = 0; i < 3u; ++i)
+            ctx_->CSGetShaderResources(i, 1u, orig_srv_[i].GetAddressOf());
+        ctx_->CSGetUnorderedAccessViews(0u, 1u, orig_uav_.GetAddressOf());
+        ctx_->CSGetConstantBuffers(0u, 1u, orig_cb_.GetAddressOf());
+        if (prev_inst_count_ > D3D11_SHADER_MAX_INTERFACES)
+        {
+            if (g_exiting.load(std::memory_order_acquire))
+            {
+                (void)orig_cs_.Detach();
+                for (UINT i = 0; i < 3u; ++i)
+                    (void)orig_srv_[i].Detach();
+                (void)orig_uav_.Detach();
+                (void)orig_cb_.Detach();
+                for (UINT i = 0; i < D3D11_SHADER_MAX_INTERFACES; ++i)
+                    prev_inst_[i] = nullptr;
+            }
+            else
+            {
+                for (UINT i = 0; i < D3D11_SHADER_MAX_INTERFACES; ++i)
+                {
+                    if (prev_inst_[i] != nullptr)
+                    {
+                        prev_inst_[i]->Release();
+                        prev_inst_[i] = nullptr;
+                    }
+                }
+                orig_cs_.Reset();
+                for (UINT i = 0; i < 3u; ++i)
+                    orig_srv_[i].Reset();
+                orig_uav_.Reset();
+                orig_cb_.Reset();
+            }
+            prev_inst_count_ = 0;
+            ctx_ = nullptr;
+            return false;
+        }
+        return true;
+    }
+
+    void restore() noexcept
+    {
+        if (ctx_ == nullptr)
+            return;
+        if (g_exiting.load(std::memory_order_acquire))
+        {
+            (void)orig_cs_.Detach();
+            for (UINT i = 0; i < 3u; ++i)
+                (void)orig_srv_[i].Detach();
+            (void)orig_uav_.Detach();
+            (void)orig_cb_.Detach();
+            for (UINT i = 0; i < prev_inst_count_ && i < D3D11_SHADER_MAX_INTERFACES; ++i)
+                prev_inst_[i] = nullptr;
+            prev_inst_count_ = 0;
+            ctx_ = nullptr;
+            return;
+        }
+        ID3D11UnorderedAccessView *null_uav = nullptr;
+        ctx_->CSSetUnorderedAccessViews(0u, 1u, &null_uav, nullptr);
+        ID3D11ShaderResourceView *null_srvs[3] = { nullptr, nullptr, nullptr };
+        ctx_->CSSetShaderResources(0u, 3u, null_srvs);
+        ID3D11Buffer *null_cb = nullptr;
+        ctx_->CSSetConstantBuffers(0u, 1u, &null_cb);
+        UINT keep = static_cast<UINT>(-1);
+        ID3D11Buffer *cb0 = orig_cb_.Get();
+        ctx_->CSSetConstantBuffers(0u, 1u, &cb0);
+        ID3D11ShaderResourceView *srv0[3] = { orig_srv_[0].Get(), orig_srv_[1].Get(),
+                                              orig_srv_[2].Get() };
+        ctx_->CSSetShaderResources(0u, 3u, srv0);
+        ID3D11UnorderedAccessView *uav0 = orig_uav_.Get();
+        ctx_->CSSetUnorderedAccessViews(0u, 1u, &uav0, &keep);
+        ctx_->CSSetShader(orig_cs_.Get(), prev_inst_, prev_inst_count_);
+        for (UINT i = 0; i < prev_inst_count_ && i < D3D11_SHADER_MAX_INTERFACES; ++i)
+        {
+            if (prev_inst_[i] != nullptr)
+            {
+                prev_inst_[i]->Release();
+                prev_inst_[i] = nullptr;
+            }
+        }
+        prev_inst_count_ = 0;
+        orig_cb_.Reset();
+        orig_srv_[0].Reset();
+        orig_srv_[1].Reset();
+        orig_srv_[2].Reset();
+        orig_uav_.Reset();
+        orig_cs_.Reset();
+        ctx_ = nullptr;
+    }
+
+private:
+    ID3D11DeviceContext *ctx_ = nullptr;
+    ComPtr<ID3D11ComputeShader> orig_cs_;
+    ID3D11ClassInstance *prev_inst_[D3D11_SHADER_MAX_INTERFACES] {};
+    UINT prev_inst_count_ = 0;
+    ComPtr<ID3D11ShaderResourceView> orig_srv_[3];
+    ComPtr<ID3D11UnorderedAccessView> orig_uav_;
+    ComPtr<ID3D11Buffer> orig_cb_;
+};
+
+// 2026-12-23（DLSS-G 无深度半透明布料/丝带前景深度补全，方向 A）：
+// 复用 g_flipped_depth_srv 缓存（与 dispatch_dequant_mv 共用同一翻转深度 SRV 槽位）。
+// 退出期（g_exiting）不提交且只 Detach 不 Release，避免 D3D 退出死锁。
+bool ensure_cloth_flipped_depth_srv(ID3D11Device *dev, ID3D11Texture2D *flipped_depth,
+                                    ComPtr<ID3D11ShaderResourceView> &out_srv)
+{
+    if (g_exiting.load(std::memory_order_acquire))
+        return false;
+    {
+        std::lock_guard<std::mutex> lock(g_flip_mutex);
+        if (g_flip_device == dev && g_flipped_depth_d11.Get() == flipped_depth &&
+            g_flipped_depth_srv && g_flipped_depth_srv_tex.Get() == flipped_depth)
+        {
+            out_srv = g_flipped_depth_srv;
+            return true;
+        }
+    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd {};
+    sd.Format = DXGI_FORMAT_R32_FLOAT;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D.MostDetailedMip = 0;
+    sd.Texture2D.MipLevels = 1;
+    ComPtr<ID3D11ShaderResourceView> new_srv;
+    if (FAILED(dev->CreateShaderResourceView(flipped_depth, &sd, new_srv.GetAddressOf())) ||
+        !new_srv)
+    {
+        if (g_exiting.load(std::memory_order_acquire))
+            return false;
+        latch_cloth_dev_failed(dev);
+        log_cloth_failure_limited();
+        return false;
+    }
+    ComPtr<ID3D11ShaderResourceView> old_srv;
+    ComPtr<ID3D11Texture2D> old_tex;
+    bool committed = false;
+    {
+        std::lock_guard<std::mutex> lock(g_flip_mutex);
+        if (g_flip_device == dev && !g_exiting.load(std::memory_order_acquire) &&
+            g_flipped_depth_d11.Get() == flipped_depth)
+        {
+            if (g_flipped_depth_srv && g_flipped_depth_srv_tex.Get() == flipped_depth)
+            {
+                out_srv = g_flipped_depth_srv;
+            }
+            else
+            {
+                old_srv.Attach(g_flipped_depth_srv.Detach());
+                old_tex.Attach(g_flipped_depth_srv_tex.Detach());
+                g_flipped_depth_srv.Attach(new_srv.Detach());
+                g_flipped_depth_srv_tex = flipped_depth;
+                out_srv = g_flipped_depth_srv;
+            }
+            committed = static_cast<bool>(out_srv);
+        }
+    }
+    if (g_exiting.load(std::memory_order_acquire))
+    {
+        (void)old_srv.Detach();
+        (void)old_tex.Detach();
+        (void)new_srv.Detach();
+        (void)out_srv.Detach();
+        return false;
+    }
+    return committed;
+}
+
+// 2026-12-23（DLSS-G 无深度半透明布料/丝带前景深度补全，方向 A）：
+// 原生游戏纹理 4 槽 LRU SRV 缓存（持纹理强引用防 ABA）；创建在锁外，淘汰旧对象锁外释放。
+// 退出期（g_exiting）不提交且只 Detach 不 Release，避免 D3D 退出死锁。
+bool ensure_cloth_raw_srv(ID3D11Device *dev, ClothRawSrvSlot slots[4],
+                          ID3D11Texture2D *tex, DXGI_FORMAT srv_fmt,
+                          ComPtr<ID3D11ShaderResourceView> &out_srv)
+{
+    if (dev == nullptr || tex == nullptr || srv_fmt == DXGI_FORMAT_UNKNOWN ||
+        g_exiting.load(std::memory_order_acquire))
+        return false;
+    {
+        std::lock_guard<std::mutex> lock(g_flip_mutex);
+        if (g_flip_device != dev)
+            return false;
+        for (int i = 0; i < 4; ++i)
+        {
+            if (slots[i].tex.Get() == tex && slots[i].srv_fmt == srv_fmt)
+            {
+                slots[i].tick = ++g_cloth_raw_tick;
+                out_srv = slots[i].srv;
+                return static_cast<bool>(out_srv);
+            }
+        }
+    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd {};
+    sd.Format = srv_fmt;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D.MostDetailedMip = 0;
+    sd.Texture2D.MipLevels = 1;
+    ComPtr<ID3D11ShaderResourceView> new_srv;
+    if (FAILED(dev->CreateShaderResourceView(tex, &sd, new_srv.GetAddressOf())) || !new_srv)
+    {
+        if (g_exiting.load(std::memory_order_acquire))
+            return false;
+        latch_cloth_dev_failed(dev);
+        log_cloth_failure_limited();
+        return false;
+    }
+    ClothRawSrvSlot old;
+    bool committed = false;
+    {
+        std::lock_guard<std::mutex> lock(g_flip_mutex);
+        if (g_flip_device == dev && !g_exiting.load(std::memory_order_acquire))
+        {
+            ClothRawSrvSlot *evict = &slots[0];
+            for (int i = 0; i < 4; ++i)
+            {
+                if (slots[i].tex.Get() == tex && slots[i].srv_fmt == srv_fmt)
+                {
+                    evict = &slots[i];
+                    break;
+                }
+                if (!slots[i].tex)
+                {
+                    evict = &slots[i];
+                    break;
+                }
+                if (slots[i].tick < evict->tick)
+                    evict = &slots[i];
+            }
+            old.tex.Attach(evict->tex.Detach());
+            old.srv.Attach(evict->srv.Detach());
+            old.srv_fmt = evict->srv_fmt;
+            evict->tex = tex;
+            evict->srv.Attach(new_srv.Detach());
+            evict->srv_fmt = srv_fmt;
+            evict->tick = ++g_cloth_raw_tick;
+            out_srv = evict->srv;
+            committed = true;
+        }
+    }
+    if (g_exiting.load(std::memory_order_acquire))
+    {
+        (void)old.tex.Detach();
+        (void)old.srv.Detach();
+        (void)new_srv.Detach();
+        (void)out_srv.Detach();
+        return false;
+    }
+    return committed;
+}
+
+// 2026-12-23（DLSS-G 无深度半透明布料/丝带前景深度补全，方向 A）：
+// 对已翻转深度做 1/4 分辨率 Jump-Flooding 前景深度扩散并回写无深度丝带/裙摆像素。
+// 锁纪律：g_flip_mutex 内只做身份复核、缓存命中与局部 ComPtr 复制；编译/COM 创建/
+// UpdateSubresource/CSSet*/Dispatch/Release 全部在锁外。任意失败 fail-open 返回 false。
+bool dispatch_cloth_depth_repair(ID3D11DeviceContext *ctx, ID3D11Device *dev,
+                                 ID3D11Texture2D *flipped_depth,
+                                 ID3D11UnorderedAccessView *flipped_depth_uav,
+                                 ID3D11Texture2D *raw_depth, ID3D11Texture2D *raw_motion,
+                                 std::uint32_t w, std::uint32_t h, std::uint64_t epoch) noexcept
+{
+    if (ctx == nullptr || dev == nullptr || flipped_depth == nullptr ||
+        flipped_depth_uav == nullptr || raw_depth == nullptr || raw_motion == nullptr ||
+        w == 0u || h == 0u)
+        return false;
+    if (g_exiting.load(std::memory_order_acquire))
+        return false;
+
+    const ClothDepthRepairParams params = compute_cloth_depth_repair_params(w, h);
+    if (!params.valid)
+        return false;
+
+    // 原始纹理格式/尺寸校验：不匹配仅跳过本次（可能处于格式切换过渡帧），不锁存。
+    D3D11_TEXTURE2D_DESC dd {};
+    D3D11_TEXTURE2D_DESC md {};
+    raw_depth->GetDesc(&dd);
+    raw_motion->GetDesc(&md);
+    const bool depth_fmt_ok =
+        dd.Format == DXGI_FORMAT_R32G8X24_TYPELESS ||
+        dd.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
+        dd.Format == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS ||
+        dd.Format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+    const bool motion_fmt_ok =
+        md.Format == DXGI_FORMAT_R10G10B10A2_TYPELESS ||
+        md.Format == DXGI_FORMAT_R10G10B10A2_UNORM;
+    if (!depth_fmt_ok || !motion_fmt_ok)
+    {
+        if (dd.Width == w && dd.Height == h && md.Width == w && md.Height == h)
+        {
+            NGX_DLSSG_LOG_ONCE(2, dlssg_cloth_depth_format_unsupported,
+                               std::string("ngx_dlssg cloth_depth_format_unsupported depth_fmt=") +
+                                   std::to_string(static_cast<int>(dd.Format)) +
+                                   " motion_fmt=" + std::to_string(static_cast<int>(md.Format)));
+        }
+        return false;
+    }
+    if (dd.Width != w || dd.Height != h ||
+        md.Width != w || md.Height != h || dd.MipLevels != 1 || dd.ArraySize != 1 ||
+        dd.SampleDesc.Count != 1 || md.MipLevels != 1 || md.ArraySize != 1 ||
+        md.SampleDesc.Count != 1 || (dd.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0 ||
+        (md.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0)
+        return false;
+
+    ComPtr<ID3D11ComputeShader> local_seed;
+    ComPtr<ID3D11ComputeShader> local_jfa;
+    ComPtr<ID3D11ComputeShader> local_apply;
+    ComPtr<ID3D11Buffer> local_cb;
+    ComPtr<ID3D11ShaderResourceView> local_jfa_srv[2];
+    ComPtr<ID3D11UnorderedAccessView> local_jfa_uav[2];
+    bool jfa_hit = false;
+    {
+        std::lock_guard<std::mutex> lock(g_flip_mutex);
+        if (g_exiting.load(std::memory_order_acquire))
+            return false;
+        if (g_flip_device != dev || g_flipped_depth_d11.Get() != flipped_depth ||
+            g_flipped_depth_uav.Get() != flipped_depth_uav || g_flipped_epoch != epoch ||
+            g_flipped_w != w || g_flipped_h != h)
+            return false;
+        if (g_cloth_hlsl_compile_failed || g_cloth_dev_failed)
+            return false;
+        local_seed = g_cloth_seed_cs;
+        local_jfa = g_cloth_jfa_cs;
+        local_apply = g_cloth_apply_cs;
+        local_cb = g_cloth_cb;
+        if (g_cloth_jfa_tex[0] && g_cloth_jfa_tex[1] && g_cloth_jfa_srv[0] &&
+            g_cloth_jfa_srv[1] && g_cloth_jfa_uav[0] && g_cloth_jfa_uav[1] &&
+            g_cloth_jfa_qw == params.quarter_w && g_cloth_jfa_qh == params.quarter_h &&
+            g_cloth_jfa_epoch == epoch)
+        {
+            local_jfa_srv[0] = g_cloth_jfa_srv[0];
+            local_jfa_srv[1] = g_cloth_jfa_srv[1];
+            local_jfa_uav[0] = g_cloth_jfa_uav[0];
+            local_jfa_uav[1] = g_cloth_jfa_uav[1];
+            jfa_hit = true;
+        }
+    }
+
+    // 编译缺失的 CS（锁外）。
+    if (!local_seed || !local_jfa || !local_apply)
+    {
+        ComPtr<ID3D11ComputeShader> new_seed;
+        ComPtr<ID3D11ComputeShader> new_jfa;
+        ComPtr<ID3D11ComputeShader> new_apply;
+        const CsCompileResult rc_seed = compile_cs_hlsl(
+            dev, kClothDepthSeedHlsl, sizeof(kClothDepthSeedHlsl) - 1,
+            "ngx_dlssg_cloth_depth_seed", new_seed);
+        const CsCompileResult rc_jfa =
+            (rc_seed == CsCompileResult::Ok)
+                ? compile_cs_hlsl(dev, kClothDepthJfaHlsl, sizeof(kClothDepthJfaHlsl) - 1,
+                                  "ngx_dlssg_cloth_depth_jfa", new_jfa)
+                : rc_seed;
+        const CsCompileResult rc_apply =
+            (rc_jfa == CsCompileResult::Ok)
+                ? compile_cs_hlsl(dev, kClothDepthApplyHlsl, sizeof(kClothDepthApplyHlsl) - 1,
+                                  "ngx_dlssg_cloth_depth_apply", new_apply)
+                : rc_jfa;
+        if (rc_seed != CsCompileResult::Ok || rc_jfa != CsCompileResult::Ok ||
+            rc_apply != CsCompileResult::Ok)
+        {
+            if (rc_seed == CsCompileResult::CompileFailed ||
+                rc_jfa == CsCompileResult::CompileFailed ||
+                rc_apply == CsCompileResult::CompileFailed)
+            {
+                {
+                    std::lock_guard<std::mutex> lock(g_flip_mutex);
+                    if (g_flip_device == dev)
+                        g_cloth_hlsl_compile_failed = true;
+                }
+                NGX_DLSSG_LOG_ONCE(1, dlssg_cloth_depth_shader_failed,
+                                   std::string("ngx_dlssg cloth_depth_shader_failed"));
+            }
+            else
+            {
+                latch_cloth_dev_failed(dev);
+                log_cloth_failure_limited();
+            }
+            return false;
+        }
+        bool committed = false;
+        {
+            std::lock_guard<std::mutex> lock(g_flip_mutex);
+            if (g_flip_device == dev && !g_exiting.load(std::memory_order_acquire) &&
+                !g_cloth_hlsl_compile_failed && !g_cloth_dev_failed)
+            {
+                if (!g_cloth_seed_cs)
+                    g_cloth_seed_cs.Attach(new_seed.Detach());
+                if (!g_cloth_jfa_cs)
+                    g_cloth_jfa_cs.Attach(new_jfa.Detach());
+                if (!g_cloth_apply_cs)
+                    g_cloth_apply_cs.Attach(new_apply.Detach());
+                local_seed = g_cloth_seed_cs;
+                local_jfa = g_cloth_jfa_cs;
+                local_apply = g_cloth_apply_cs;
+                committed = local_seed && local_jfa && local_apply;
+            }
+        }
+        if (g_exiting.load(std::memory_order_acquire))
+        {
+            (void)new_seed.Detach();
+            (void)new_jfa.Detach();
+            (void)new_apply.Detach();
+            (void)local_seed.Detach();
+            (void)local_jfa.Detach();
+            (void)local_apply.Detach();
+            return false;
+        }
+        if (!committed)
+            return false;
+    }
+
+    // 常量缓冲（32 字节 = 8 个 uint32）。
+    if (!local_cb)
+    {
+        D3D11_BUFFER_DESC bd {};
+        bd.ByteWidth = 32u;
+        bd.Usage = D3D11_USAGE_DEFAULT;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        ComPtr<ID3D11Buffer> new_cb;
+        if (FAILED(dev->CreateBuffer(&bd, nullptr, new_cb.GetAddressOf())) || !new_cb)
+        {
+            latch_cloth_dev_failed(dev);
+            log_cloth_failure_limited();
+            return false;
+        }
+        bool committed = false;
+        {
+            std::lock_guard<std::mutex> lock(g_flip_mutex);
+            if (g_flip_device == dev && !g_exiting.load(std::memory_order_acquire) &&
+                !g_cloth_hlsl_compile_failed && !g_cloth_dev_failed)
+            {
+                if (!g_cloth_cb)
+                    g_cloth_cb.Attach(new_cb.Detach());
+                local_cb = g_cloth_cb;
+                committed = static_cast<bool>(local_cb);
+            }
+        }
+        if (g_exiting.load(std::memory_order_acquire))
+        {
+            (void)new_cb.Detach();
+            (void)local_cb.Detach();
+            return false;
+        }
+        if (!committed)
+            return false;
+    }
+
+    // 1/4 分辨率 ping-pong JFA 纹理（R32G32_UINT，按 epoch/qw/qh 缓存）。
+    if (!jfa_hit)
+    {
+        auto create_jfa_tex = [dev, &params](ComPtr<ID3D11Texture2D> &tex,
+                                             ComPtr<ID3D11ShaderResourceView> &srv,
+                                             ComPtr<ID3D11UnorderedAccessView> &uav) -> bool
+        {
+            D3D11_TEXTURE2D_DESC td {};
+            td.Width = params.quarter_w;
+            td.Height = params.quarter_h;
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_R32G32_UINT;
+            td.SampleDesc.Count = 1;
+            td.SampleDesc.Quality = 0;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+            if (FAILED(dev->CreateTexture2D(&td, nullptr, tex.GetAddressOf())) || !tex)
+                return false;
+            D3D11_SHADER_RESOURCE_VIEW_DESC sd {};
+            sd.Format = DXGI_FORMAT_R32G32_UINT;
+            sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            sd.Texture2D.MostDetailedMip = 0;
+            sd.Texture2D.MipLevels = 1;
+            if (FAILED(dev->CreateShaderResourceView(tex.Get(), &sd, srv.GetAddressOf())) || !srv)
+                return false;
+            D3D11_UNORDERED_ACCESS_VIEW_DESC ud {};
+            ud.Format = DXGI_FORMAT_R32G32_UINT;
+            ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+            if (FAILED(dev->CreateUnorderedAccessView(tex.Get(), &ud, uav.GetAddressOf())) || !uav)
+                return false;
+            return true;
+        };
+        ComPtr<ID3D11Texture2D> new_tex[2];
+        ComPtr<ID3D11ShaderResourceView> new_srv[2];
+        ComPtr<ID3D11UnorderedAccessView> new_uav[2];
+        if (!create_jfa_tex(new_tex[0], new_srv[0], new_uav[0]) ||
+            !create_jfa_tex(new_tex[1], new_srv[1], new_uav[1]))
+        {
+            latch_cloth_dev_failed(dev);
+            log_cloth_failure_limited();
+            return false;
+        }
+        ClothCacheDetached old_cloth;
+        bool committed = false;
+        {
+            std::lock_guard<std::mutex> lock(g_flip_mutex);
+            if (g_flip_device == dev && !g_exiting.load(std::memory_order_acquire) &&
+                !g_cloth_hlsl_compile_failed && !g_cloth_dev_failed)
+            {
+                for (int i = 0; i < 2; ++i)
+                {
+                    old_cloth.jfa_tex[i].Attach(g_cloth_jfa_tex[i].Detach());
+                    old_cloth.jfa_srv[i].Attach(g_cloth_jfa_srv[i].Detach());
+                    old_cloth.jfa_uav[i].Attach(g_cloth_jfa_uav[i].Detach());
+                    g_cloth_jfa_tex[i].Attach(new_tex[i].Detach());
+                    g_cloth_jfa_srv[i].Attach(new_srv[i].Detach());
+                    g_cloth_jfa_uav[i].Attach(new_uav[i].Detach());
+                    local_jfa_srv[i] = g_cloth_jfa_srv[i];
+                    local_jfa_uav[i] = g_cloth_jfa_uav[i];
+                }
+                g_cloth_jfa_qw = params.quarter_w;
+                g_cloth_jfa_qh = params.quarter_h;
+                g_cloth_jfa_epoch = epoch;
+                committed = true;
+            }
+        }
+        if (g_exiting.load(std::memory_order_acquire))
+        {
+            old_cloth.detach_all();
+            for (int i = 0; i < 2; ++i)
+            {
+                (void)new_tex[i].Detach();
+                (void)new_srv[i].Detach();
+                (void)new_uav[i].Detach();
+                (void)local_jfa_srv[i].Detach();
+                (void)local_jfa_uav[i].Detach();
+            }
+            return false;
+        }
+        if (!committed)
+            return false;
+    }
+
+    // 翻转深度 SRV（复用去量化缓存）与原生 stencil/motion SRV。
+    ComPtr<ID3D11ShaderResourceView> local_flip_depth_srv;
+    ComPtr<ID3D11ShaderResourceView> local_stencil_srv;
+    ComPtr<ID3D11ShaderResourceView> local_motion_srv;
+    if (!ensure_cloth_flipped_depth_srv(dev, flipped_depth, local_flip_depth_srv))
+        return false;
+    if (!ensure_cloth_raw_srv(dev, g_cloth_stencil_srvs, raw_depth,
+                              DXGI_FORMAT_X32_TYPELESS_G8X24_UINT, local_stencil_srv))
+        return false;
+    if (!ensure_cloth_raw_srv(dev, g_cloth_motion_srvs, raw_motion,
+                              DXGI_FORMAT_R10G10B10A2_UNORM, local_motion_srv))
+        return false;
+
+    ClothDepthCsStateGuard guard;
+    if (!guard.save(ctx))
+    {
+        if (g_exiting.load(std::memory_order_acquire))
+            return false;
+        latch_cloth_dev_failed(dev);
+        log_cloth_failure_limited();
+        return false;
+    }
+
+    std::uint32_t cb_data[8] = { 0u, params.max_radius_cells_sq, 0u, 0u, 0u, 0u, 0u, 0u };
+    ID3D11Buffer *cb0 = local_cb.Get();
+    const UINT qgx = (params.quarter_w + 7u) / 8u;
+    const UINT qgy = (params.quarter_h + 7u) / 8u;
+    ID3D11UnorderedAccessView *null_uav = nullptr;
+    ID3D11ShaderResourceView *null_srvs[3] = { nullptr, nullptr, nullptr };
+
+    // Pass 0：4×4 块内取不透明角色锚点最大 reverse-Z 深度。
+    {
+        ID3D11ShaderResourceView *srvs[3] = { local_flip_depth_srv.Get(),
+                                              local_stencil_srv.Get(),
+                                              local_motion_srv.Get() };
+        ID3D11UnorderedAccessView *uavs[1] = { local_jfa_uav[0].Get() };
+        ctx->CSSetShader(local_seed.Get(), nullptr, 0);
+        ctx->CSSetShaderResources(0u, 3u, srvs);
+        ctx->CSSetUnorderedAccessViews(0u, 1u, uavs, nullptr);
+        ctx->Dispatch(qgx, qgy, 1u);
+        ctx->CSSetUnorderedAccessViews(0u, 1u, &null_uav, nullptr);
+        ctx->CSSetShaderResources(0u, 3u, null_srvs);
+    }
+
+    // Pass 1..K：1/4 分辨率 Jump-Flooding 扩散。
+    for (std::uint32_t i = 0; i < params.jfa_step_count; ++i)
+    {
+        const std::uint32_t src = i & 1u;
+        const std::uint32_t dst = src ^ 1u;
+        cb_data[0] = params.jfa_steps[i];
+        ctx->UpdateSubresource(local_cb.Get(), 0u, nullptr, cb_data, 0u, 0u);
+        ID3D11ShaderResourceView *srvs[1] = { local_jfa_srv[src].Get() };
+        ID3D11UnorderedAccessView *uavs[1] = { local_jfa_uav[dst].Get() };
+        ctx->CSSetShader(local_jfa.Get(), nullptr, 0);
+        ctx->CSSetConstantBuffers(0u, 1u, &cb0);
+        ctx->CSSetShaderResources(0u, 1u, srvs);
+        ctx->CSSetUnorderedAccessViews(0u, 1u, uavs, nullptr);
+        ctx->Dispatch(qgx, qgy, 1u);
+        ctx->CSSetUnorderedAccessViews(0u, 1u, &null_uav, nullptr);
+        ctx->CSSetShaderResources(0u, 1u, null_srvs);
+    }
+
+    // Final Pass：全分辨率回写无深度丝带/裙摆像素的前景深度。
+    {
+        const std::uint32_t final_idx = params.jfa_step_count & 1u;
+        cb_data[0] = 0u;
+        ctx->UpdateSubresource(local_cb.Get(), 0u, nullptr, cb_data, 0u, 0u);
+        ID3D11ShaderResourceView *srvs[3] = { local_stencil_srv.Get(),
+                                              local_motion_srv.Get(),
+                                              local_jfa_srv[final_idx].Get() };
+        ID3D11UnorderedAccessView *uavs[1] = { flipped_depth_uav };
+        ctx->CSSetShader(local_apply.Get(), nullptr, 0);
+        ctx->CSSetConstantBuffers(0u, 1u, &cb0);
+        ctx->CSSetShaderResources(0u, 3u, srvs);
+        ctx->CSSetUnorderedAccessViews(0u, 1u, uavs, nullptr);
+        ctx->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+        ctx->CSSetUnorderedAccessViews(0u, 1u, &null_uav, nullptr);
+        ctx->CSSetShaderResources(0u, 3u, null_srvs);
+    }
+
+    NGX_DLSSG_LOG_ONCE(3, dlssg_cloth_depth_repair_active,
+                       std::string("ngx_dlssg cloth_depth_repair_active w=") +
+                           std::to_string(w) + " h=" + std::to_string(h) + " q=" +
+                           std::to_string(params.quarter_w) + "x" +
+                           std::to_string(params.quarter_h) + " r_cells=" +
+                           std::to_string(params.max_radius_cells) + " steps=" +
+                           std::to_string(params.jfa_step_count));
+    return true;
+}
+
 // 2026-12-21（P3 复审）：仅做「g_flip_device 绑定 + 旧设备缓存清空」，不编译原 kFlipDepthMvHlsl /
 // kFlipHudlessHlsl。P3 融合路径的 prepare 只需要合法的 g_flip_device 记账；原翻转 CS 留给
 // on_upscale_submit 的兜底路径按需（ensure_flip_shaders）编译，避免首帧白编译两条 CS。
@@ -2623,6 +3534,7 @@ bool ensure_flip_device_bound(ID3D11Device *dev) noexcept
     ComPtr<ID3D11Buffer> old_deq_cb;
     ComPtr<ID3D11ShaderResourceView> old_deq_srv;
     ComPtr<ID3D11Texture2D> old_deq_srv_tex;
+    ClothCacheDetached old_cloth;
     {
         std::lock_guard<std::mutex> lock(g_flip_mutex);
         if (g_flip_device != dev)
@@ -2636,9 +3548,11 @@ bool ensure_flip_device_bound(ID3D11Device *dev) noexcept
             old_sd.Attach(g_src_depth_srv.Detach());
             old_sm.Attach(g_src_motion_srv.Detach());
             detach_dequant_cache_locked(old_deq_cs, old_deq_cb, old_deq_srv, old_deq_srv_tex);
+            detach_cloth_cache_locked(old_cloth);
             g_flip_device = dev;
             g_flip_cs_dev_failed = false;
             g_dequant_dev_failed = false;
+            g_cloth_dev_failed = false;
             g_src_depth_ptr = nullptr;
             g_src_motion_ptr = nullptr;
             g_src_srv_epoch = 0;
@@ -2663,6 +3577,7 @@ bool ensure_flip_device_bound(ID3D11Device *dev) noexcept
         (void)old_deq_cb.Detach();
         (void)old_deq_srv.Detach();
         (void)old_deq_srv_tex.Detach();
+        old_cloth.detach_all();
     }
     return true;
 }
@@ -2688,6 +3603,7 @@ bool ensure_flip_shaders(ID3D11Device *dev, ComPtr<ID3D11ComputeShader> *out_dm,
     ComPtr<ID3D11Buffer> old_deq_cb;
     ComPtr<ID3D11ShaderResourceView> old_deq_srv;
     ComPtr<ID3D11Texture2D> old_deq_srv_tex;
+    ClothCacheDetached old_cloth;
     {
         std::lock_guard<std::mutex> lock(g_flip_mutex);
         if (g_flip_hlsl_compile_failed)
@@ -2703,9 +3619,11 @@ bool ensure_flip_shaders(ID3D11Device *dev, ComPtr<ID3D11ComputeShader> *out_dm,
             old_sd.Attach(g_src_depth_srv.Detach());
             old_sm.Attach(g_src_motion_srv.Detach());
             detach_dequant_cache_locked(old_deq_cs, old_deq_cb, old_deq_srv, old_deq_srv_tex);
+            detach_cloth_cache_locked(old_cloth);
             g_flip_device = dev;
             g_flip_cs_dev_failed = false;
             g_dequant_dev_failed = false;
+            g_cloth_dev_failed = false;
             g_src_depth_ptr = nullptr;
             g_src_motion_ptr = nullptr;
             g_src_srv_epoch = 0;
@@ -2792,6 +3710,7 @@ void invalidate_flip_cache()
     ComPtr<ID3D11Buffer> old_deq_cb;
     ComPtr<ID3D11ShaderResourceView> old_deq_srv;
     ComPtr<ID3D11Texture2D> old_deq_srv_tex;
+    ClothCacheDetached old_cloth;
     {
         std::lock_guard<std::mutex> lock(g_flip_mutex);
         old_dm.Attach(g_flip_depth_mv_cs.Detach());
@@ -2803,9 +3722,11 @@ void invalidate_flip_cache()
         old_sd.Attach(g_src_depth_srv.Detach());
         old_sm.Attach(g_src_motion_srv.Detach());
         detach_dequant_cache_locked(old_deq_cs, old_deq_cb, old_deq_srv, old_deq_srv_tex);
+        detach_cloth_cache_locked(old_cloth);
         g_flip_device = nullptr;
         g_flip_cs_dev_failed = false;
         g_dequant_dev_failed = false;
+        g_cloth_dev_failed = false;
         g_src_depth_ptr = nullptr;
         g_src_motion_ptr = nullptr;
         g_src_srv_epoch = 0;
@@ -2941,7 +3862,8 @@ bool ensure_and_dispatch_flip_depth_mv(ID3D11DeviceContext *ctx, ID3D11Device *d
                                        const PoolSnapshotLocal &snap,
                                        ComPtr<ID3D11Texture2D> &out_depth_d11,
                                        ComPtr<ID3D11Texture2D> &out_motion_d11,
-                                       ComPtr<ID3D11UnorderedAccessView> *out_motion_uav = nullptr)
+                                       ComPtr<ID3D11UnorderedAccessView> *out_motion_uav = nullptr,
+                                       ComPtr<ID3D11UnorderedAccessView> *out_depth_uav = nullptr)
 {
     if (ctx == nullptr || dev == nullptr || !snap.depth || !snap.motion ||
         snap.render_w == 0u || snap.render_h == 0u)
@@ -3059,6 +3981,8 @@ bool ensure_and_dispatch_flip_depth_mv(ID3D11DeviceContext *ctx, ID3D11Device *d
     out_motion_d11 = dst_motion;
     if (out_motion_uav != nullptr)
         *out_motion_uav = dst_motion_uav;
+    if (out_depth_uav != nullptr)
+        *out_depth_uav = dst_depth_uav;
     return true;
 }
 
@@ -4550,8 +5474,10 @@ void on_upscale_submit(const void *input, void *context) noexcept
     ComPtr<ID3D11Texture2D> local_flipped_motion_d11;
     // 2026-12-22（DLSS-G 静态世界 FP32 运动矢量去量化）：设备与运动矢量 UAV 提升到 3b 块外，
     // 供后续去量化派发点使用（去量化需锁内复核后原地改写同一张 g_flipped_motion_d11）。
+    // 2026-12-23（无深度布料/丝带前景深度补全）：同步取回翻转深度 UAV 供补全 CS 原地回写。
     ComPtr<ID3D11Device> flip_d3d11_device;
     ComPtr<ID3D11UnorderedAccessView> local_flipped_motion_uav;
+    ComPtr<ID3D11UnorderedAccessView> local_flipped_depth_uav;
     bool flip_ok = false;
     // 2026-12-21（P3）：ngx12 的 merged CS 本帧已融合翻转时跳过 kFlipDepthMvHlsl，
     // 仅从 g_flipped_* 缓存取回纹理；失配则自动回退原翻转 CS。
@@ -4581,6 +5507,7 @@ void on_upscale_submit(const void *input, void *context) noexcept
                 local_flipped_depth_d11 = g_flipped_depth_d11;
                 local_flipped_motion_d11 = g_flipped_motion_d11;
                 local_flipped_motion_uav = g_flipped_motion_uav;
+                local_flipped_depth_uav = g_flipped_depth_uav;
                 flip_ok = true;
             }
         }
@@ -4588,7 +5515,8 @@ void on_upscale_submit(const void *input, void *context) noexcept
         {
             flip_ok = flip_d3d11_device && ensure_and_dispatch_flip_depth_mv(
                 ctx, flip_d3d11_device.Get(), snap, local_flipped_depth_d11,
-                local_flipped_motion_d11, std::addressof(local_flipped_motion_uav));
+                local_flipped_motion_d11, std::addressof(local_flipped_motion_uav),
+                std::addressof(local_flipped_depth_uav));
         }
         if (!flip_ok)
         {
@@ -4824,6 +5752,19 @@ void on_upscale_submit(const void *input, void *context) noexcept
                            " fmt=" + std::to_string(reset_key.sc_fmt) +
                            (reset_committed ? "" : " committed=0"));
         }
+    }
+
+    // 2026-12-23（DLSS-G 无深度半透明布料/丝带前景深度补全，方向 A）：
+    // 在去量化之前对所有有效 3D 帧执行（不依赖 has_prev_reprojection）；任意失败 fail-open。
+    if (accepted && local_depth && local_motion && flip_ok && context != nullptr &&
+        flip_d3d11_device && local_flipped_depth_d11 && local_flipped_depth_uav &&
+        fi != nullptr && fi->depth != nullptr && fi->motion != nullptr &&
+        snap_rw > 0u && snap_rh > 0u)
+    {
+        (void)dispatch_cloth_depth_repair(
+            static_cast<ID3D11DeviceContext *>(context), flip_d3d11_device.Get(),
+            local_flipped_depth_d11.Get(), local_flipped_depth_uav.Get(),
+            fi->depth, fi->motion, snap_rw, snap_rh, snap.pool_epoch);
     }
 
     // 2026-12-22（DLSS-G 静态世界 FP32 运动矢量去量化）：
@@ -7311,6 +8252,23 @@ void detach_on_process_exit() noexcept
             (void)g_dequant_mv_cb.Detach();
             (void)g_flipped_depth_srv.Detach();
             (void)g_flipped_depth_srv_tex.Detach();
+            (void)g_cloth_seed_cs.Detach();
+            (void)g_cloth_jfa_cs.Detach();
+            (void)g_cloth_apply_cs.Detach();
+            (void)g_cloth_cb.Detach();
+            for (int ci = 0; ci < 2; ++ci)
+            {
+                (void)g_cloth_jfa_tex[ci].Detach();
+                (void)g_cloth_jfa_srv[ci].Detach();
+                (void)g_cloth_jfa_uav[ci].Detach();
+            }
+            for (int ci = 0; ci < 4; ++ci)
+            {
+                (void)g_cloth_stencil_srvs[ci].tex.Detach();
+                (void)g_cloth_stencil_srvs[ci].srv.Detach();
+                (void)g_cloth_motion_srvs[ci].tex.Detach();
+                (void)g_cloth_motion_srvs[ci].srv.Detach();
+            }
             g_flip_device = nullptr;
         }
     }

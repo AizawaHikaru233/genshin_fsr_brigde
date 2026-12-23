@@ -2225,6 +2225,107 @@ void test_mfg_resolve()
     }
 }
 
+// 2026-12-23（DLSS-G 无深度半透明布料/丝带前景深度补全，方向 A）：JFA 参数与逐像素回写判据。
+void test_cloth_depth_repair_pure_logic()
+{
+    using namespace ngx_dlssg;
+
+    // 2160p：960x540、44 格半径、6 步 32..1。
+    {
+        const ClothDepthRepairParams p = compute_cloth_depth_repair_params(3840u, 2160u);
+        CHECK(p.valid);
+        CHECK_EQ(p.quarter_w, 960u);
+        CHECK_EQ(p.quarter_h, 540u);
+        CHECK_EQ(p.max_radius_cells, 44u);
+        CHECK_EQ(p.max_radius_cells_sq, 44u * 44u);
+        CHECK_EQ(p.jfa_step_count, 6u);
+        CHECK_EQ(p.jfa_steps[0], 32u);
+        CHECK_EQ(p.jfa_steps[1], 16u);
+        CHECK_EQ(p.jfa_steps[2], 8u);
+        CHECK_EQ(p.jfa_steps[3], 4u);
+        CHECK_EQ(p.jfa_steps[4], 2u);
+        CHECK_EQ(p.jfa_steps[5], 1u);
+    }
+
+    // 1080p：96px 下限 → 24 格、5 步 16..1。
+    {
+        const ClothDepthRepairParams p = compute_cloth_depth_repair_params(1920u, 1080u);
+        CHECK(p.valid);
+        CHECK_EQ(p.quarter_w, 480u);
+        CHECK_EQ(p.quarter_h, 270u);
+        CHECK_EQ(p.max_radius_cells, 24u);
+        CHECK_EQ(p.jfa_step_count, 5u);
+        CHECK_EQ(p.jfa_steps[0], 16u);
+        CHECK_EQ(p.jfa_steps[4], 1u);
+    }
+
+    // 非 4 倍数尺寸向上取整。
+    {
+        const ClothDepthRepairParams p = compute_cloth_depth_repair_params(1921u, 1081u);
+        CHECK(p.valid);
+        CHECK_EQ(p.quarter_w, 481u);
+        CHECK_EQ(p.quarter_h, 271u);
+        CHECK_EQ(p.max_radius_cells, 24u);
+    }
+
+    // 极大尺寸：半径钳制到 63 格，步数 6 且总和 63 覆盖半径。
+    {
+        const ClothDepthRepairParams p = compute_cloth_depth_repair_params(65535u * 4u, 100000u);
+        CHECK(p.valid);
+        CHECK_EQ(p.max_radius_cells, 63u);
+        CHECK_EQ(p.jfa_step_count, 6u);
+        std::uint32_t sum = 0;
+        for (std::uint32_t i = 0; i < p.jfa_step_count; ++i)
+            sum += p.jfa_steps[i];
+        CHECK(sum >= p.max_radius_cells);
+        CHECK_EQ(p.jfa_steps[p.jfa_step_count - 1u], 1u);
+    }
+
+    // 非法尺寸。
+    {
+        CHECK(!compute_cloth_depth_repair_params(0u, 1080u).valid);
+        CHECK(!compute_cloth_depth_repair_params(1920u, 0u).valid);
+        CHECK(!compute_cloth_depth_repair_params(65535u * 4u + 1u, 1080u).valid);
+    }
+
+    // 逐像素回写判据。
+    {
+        float out = 0.0f;
+        // 背景像素：不写。
+        CHECK(!repair_cloth_depth_decide_pixel(0.02f, false, false, true, 1u, 1936u, 0.05f, out));
+        CHECK(near_eq(out, 0.02f));
+        // 不透明角色：不写。
+        CHECK(!repair_cloth_depth_decide_pixel(0.02f, true, true, true, 1u, 1936u, 0.05f, out));
+        CHECK(near_eq(out, 0.02f));
+        // 无种子：不写。
+        CHECK(!repair_cloth_depth_decide_pixel(0.02f, true, false, false, 1u, 1936u, 0.05f, out));
+        CHECK(near_eq(out, 0.02f));
+        // 超最大半径：不写。
+        CHECK(!repair_cloth_depth_decide_pixel(0.02f, true, false, true, 1937u, 1936u, 0.05f, out));
+        CHECK(near_eq(out, 0.02f));
+        // 非法种子：不写。
+        CHECK(!repair_cloth_depth_decide_pixel(0.02f, true, false, true, 1u, 1936u,
+                                               std::numeric_limits<float>::quiet_NaN(), out));
+        CHECK(!repair_cloth_depth_decide_pixel(0.02f, true, false, true, 1u, 1936u,
+                                               std::numeric_limits<float>::infinity(), out));
+        CHECK(!repair_cloth_depth_decide_pixel(0.02f, true, false, true, 1u, 1936u, 0.0f, out));
+        CHECK(!repair_cloth_depth_decide_pixel(0.02f, true, false, true, 1u, 1936u, -1.0f, out));
+        // 当前深度更近（reverse-Z 更大）：不覆盖。
+        CHECK(!repair_cloth_depth_decide_pixel(0.06f, true, false, true, 1u, 1936u, 0.05f, out));
+        CHECK(near_eq(out, 0.06f));
+        // 相等：不覆盖。
+        CHECK(!repair_cloth_depth_decide_pixel(0.05f, true, false, true, 1u, 1936u, 0.05f, out));
+        CHECK(near_eq(out, 0.05f));
+        // 无深度丝带（当前为远景 0.02、前景种子 0.05）：写入并返回 true。
+        CHECK(repair_cloth_depth_decide_pixel(0.02f, true, false, true, 44u, 1936u, 0.05f, out));
+        CHECK(near_eq(out, 0.05f));
+        // 当前深度 NaN：容错写入。
+        CHECK(repair_cloth_depth_decide_pixel(std::numeric_limits<float>::quiet_NaN(), true, false,
+                                              true, 1u, 1936u, 0.05f, out));
+        CHECK(near_eq(out, 0.05f));
+    }
+}
+
 } // namespace
 
 int main()
@@ -2246,6 +2347,7 @@ int main()
     test_camera_matrices_pure_logic();
     test_dequantize_static_mv_pixel();
     test_mfg_resolve();
+    test_cloth_depth_repair_pure_logic();
 
     std::printf("NgxDlssGTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
