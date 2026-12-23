@@ -9903,6 +9903,11 @@ void STDMETHODCALLTYPE hooked_om_set_blend_state(
     const FLOAT blend_factor[4],
     UINT sample_mask)
 {
+    if (d3d12_proxy::is_sdr_ui_redirect_active())
+    {
+        d3d12_proxy::on_sdr_om_set_blend_state(context, blend_state, blend_factor, sample_mask);
+        return;
+    }
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
     // 3D 阶段仅 1 次原子 load 早退；激活期交由 on_sdr_om_set_blend_state 唯一一次转发原函数。
     if (ngx_dlssg::is_sdr_ui_phase_active())
@@ -9921,6 +9926,11 @@ void STDMETHODCALLTYPE hooked_om_set_render_targets(ID3D11DeviceContext *context
     // 2026-12-18（NPC 名牌分流）：必须在 release_on_demand 早退之前同步当前 RTV[0] 归属。
     if (g_config.nameplate_overlay_split)
         nameplate_overlay::on_om_set_render_targets(count, rtvs, dsv);
+    if (d3d12_proxy::is_sdr_ui_redirect_active())
+    {
+        d3d12_proxy::on_sdr_om_set_render_targets(context, count, rtvs, dsv);
+        return;
+    }
     // 2026-12-20（Phase 2B 真 4K HUD-less 抓帧）：同步追踪代理后缓冲绑定（未启用时仅一次原子读）。
     if (d3d12_proxy::is_hudless_enabled())
         d3d12_proxy::on_om_set_render_targets(count, rtvs);
@@ -9978,6 +9988,13 @@ void STDMETHODCALLTYPE hooked_om_set_render_targets_and_uavs(
     ensure_context_device_texture_hook(context);
     if (g_config.nameplate_overlay_split)
         nameplate_overlay::on_om_set_render_targets(render_target_count, render_targets, depth_stencil);
+    if (d3d12_proxy::is_sdr_ui_redirect_active())
+    {
+        d3d12_proxy::on_sdr_om_set_render_targets_and_uavs(
+            context, render_target_count, render_targets, depth_stencil,
+            uav_start_slot, uav_count, unordered_access_views, uav_initial_counts);
+        return;
+    }
     if (d3d12_proxy::is_hudless_enabled())
         d3d12_proxy::on_om_set_render_targets(render_target_count, render_targets);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
@@ -11288,9 +11305,8 @@ std::vector<std::filesystem::path> optiscaler_ini_candidates()
     return paths;
 }
 
-// 2026-12-21（OptiScaler FSRFG 输入兼容）：OptiScaler 启用 FGInput=FSRFG 接管 FFX FG 时
-// 不消费 RegisterUiResourceDX12；若仍走 Phase 2C（向交换链写纯 3D），会导致画面丢失全部 2D UI。
-// 仅在进程已加载 OptiScaler.dll 且任一候选 OptiScaler.ini 配置 FGInput=FSRFG/fsr 时返回 true。
+// 2026-12-23（独立 UI 合成）：OptiScaler 启用 FGInput=FSRFG 接管 FFX FG 时不消费
+// RegisterUiResourceDX12；此时回退 Phase 2B（完整后缓冲 + 纯 3D HUDLessColor）。
 bool optiscaler_fg_input_is_fsrfg()
 {
     if (GetModuleHandleW(L"OptiScaler.dll") == nullptr)
@@ -15213,6 +15229,18 @@ bool try_fsr2_translation_draw(
                     sdk_in.camera_pose.aspect = call_params.camera.aspect;
                     sdk_in.camera_pose.near_z = call_params.camera.near_clip;
                     sdk_in.camera_pose.far_z = call_params.camera.far_clip;
+                    // 2026-12-23（纯超分补齐相机裁剪面）：未装 projection_setter 钩子时上方无投影矩阵位姿，
+                    // 同步用逐帧原生相机快照的真实 near/far/fov，避免回落 INI 默认 near=0.5 造成深度线性化偏差。
+                    if (!sdk_in.camera_pose_valid &&
+                        call_params.camera.near_clip > 0.0f &&
+                        call_params.camera.far_clip > call_params.camera.near_clip &&
+                        call_params.camera.fov_deg > 1.0f && call_params.camera.fov_deg < 179.0f)
+                    {
+                        sdk_in.camera_near = call_params.camera.near_clip;
+                        sdk_in.camera_far = call_params.camera.far_clip;
+                        sdk_in.camera_fov_vertical =
+                            sdk_in.camera_pose.fov_v_rad * g_config.ffx12_fov_scale;
+                    }
                 }
                 // 帧时间：FSR 语义 = 游戏帧时长（运动矢量按帧归一化的时间步）。
                 // 旧实现按"两次 dispatch"的 GetTickCount64 墙钟间隔：同帧多 dispatch
@@ -15657,6 +15685,77 @@ bool try_fsr2_translation_draw(
                             " d12_luid=" + hex64(d12_luid) +
                             " match=" + std::to_string(d11_luid == d12_luid ? 1 : 0) +
                             " (DX11 render + D3D12 FSR2 共享纹理互操作，无 swapchain 转译)");
+                    }
+                    // 2026-12-23（超分后端 P0 契约校验）：一次性超分审计 INFO 日志，只在首次派发或 context 重建次数变化时打 1~2 行，
+                    // 零热路径开销；用于实机确认真实输入格式映射、create/dispatch 色彩标志、相机/曝光与 SDK 自检消息。
+                    {
+                        static std::atomic_uint64_t last_audit_recreates { ~0ull };
+                        bool dbg_reset_audit = false;
+                        std::uint64_t dbg_recreates_audit = 0;
+                        ffx12::debug_state(dbg_reset_audit, dbg_recreates_audit);
+                        if (dcount == 1 || last_audit_recreates.load(std::memory_order_relaxed) != dbg_recreates_audit)
+                        {
+                            last_audit_recreates.store(dbg_recreates_audit, std::memory_order_relaxed);
+                            std::uint32_t f_color = 0, f_depth = 0, f_motion = 0, f_output = 0;
+                            ffx12::input_formats(f_color, f_depth, f_motion, f_output);
+                            std::uint32_t enc_color = 0, enc_output = 0;
+                            ffx12::encoded_formats(enc_color, enc_output);
+                            const std::uint32_t disp_flags = ffx12::last_dispatch_flags();
+                            std::wstring sdk_msgs;
+                            ffx12::get_sdk_messages(sdk_msgs);
+                            LOG_INFO(blog::cat::upscale, "ffx12_upscale_audit count=" + std::to_string(dcount) +
+                                " inst=" + hex64(match_inst & 0xFFFFFFFFull) +
+                                " recreates=" + std::to_string(dbg_recreates_audit) +
+                                " render=" + std::to_string(sdk_in.render_w) + "x" + std::to_string(sdk_in.render_h) +
+                                " display=" + std::to_string(sdk_in.display_w) + "x" + std::to_string(sdk_in.display_h) +
+                                " create_flags=" + ffx12::create_flags_hex() + "(" + ffx12::create_flags_text() + ")" +
+                                " dispatch_flags=" + hex64(disp_flags) +
+                                " color_fmt=" + std::to_string(f_color) + "->" + std::to_string(enc_color) +
+                                " out_fmt=" + std::to_string(f_output) + "->" + std::to_string(enc_output) +
+                                " depth_fmt=" + std::to_string(f_depth) +
+                                " mv_fmt=" + std::to_string(f_motion) +
+                                " pq_active=" + std::to_string(ffx12::pq_chain_active() ? 1 : 0) +
+                                " nonlin_cfg=" + std::to_string(g_config.ffx12_non_linear ? 1 : 0) +
+                                " hdr_cfg=" + std::to_string(g_config.ffx12_hdr_input ? 1 : 0) +
+                                " autoexp_cfg=" + std::to_string(g_config.ffx12_auto_exposure ? 1 : 0) +
+                                " near=" + std::to_string(sdk_in.camera_near) +
+                                " far=" + std::to_string(sdk_in.camera_far) +
+                                " fov=" + std::to_string(sdk_in.camera_fov_vertical) +
+                                " mvscale=" + std::to_string(sdk_in.motion_scale_x) + "," + std::to_string(sdk_in.motion_scale_y) +
+                                " vf=" + std::to_string(g_config.ffx12_velocity_factor) +
+                                " reactive=" + std::to_string(sdk_in.use_reactive_mask ? 1 : 0) +
+                                " sdk_msgs=" + (sdk_msgs.empty() ? std::string("none") : narrow(sdk_msgs)));
+                        }
+                        // 2026-12-23（超分 P1）：首次观测到超分输入 MV 去量化激活时打印一行 INFO（零热路径开销）。
+                        static std::atomic_bool upscale_mv_dequant_logged { false };
+                        if (!upscale_mv_dequant_logged.load(std::memory_order_relaxed) &&
+                            ffx12::upscale_mv_dequant_active())
+                        {
+                            upscale_mv_dequant_logged.store(true, std::memory_order_relaxed);
+                            LOG_INFO(blog::cat::upscale, "ffx12_upscale_mv_dequant active=1 src=" +
+                                std::string(ffx12::upscale_mv_dequant_src()) +
+                                " mode=" + std::string(ffx12::upscale_mv_dequant_mode()) +
+                                " count=" + std::to_string(dcount));
+                        }
+                    }
+                    // 2026-12-23（超分后端 P0 契约校验）：前 8 帧抖动与投影矩阵对照取证（8 帧后仅一次分支预测，零开销）。
+                    if (dcount <= 8)
+                    {
+                        float proj[16] {};
+                        std::uint64_t proj_cam = 0;
+                        const std::size_t proj_count = il2cpp_callsite::projection_matrix(
+                            proj, std::size(proj), &proj_cam);
+                        LOG_INFO(blog::cat::upscale, "ffx12_jitter_audit n=" + std::to_string(dcount) +
+                            " frame=" + std::to_string(call_params.frame_index) +
+                            " jm=" + std::to_string(g_config.ffx12_jitter_mode) +
+                            " raw=" + std::to_string(jit_src_x) + "," + std::to_string(jit_src_y) +
+                            " disp=" + std::to_string(sdk_in.jitter_x) + "," + std::to_string(sdk_in.jitter_y) +
+                            " render=" + std::to_string(sdk_in.render_w) + "x" + std::to_string(sdk_in.render_h) +
+                            " proj_n=" + std::to_string(proj_count) +
+                            " p2=" + std::to_string(proj[2]) +
+                            " p6=" + std::to_string(proj[6]) +
+                            " p8=" + std::to_string(proj[8]) +
+                            " p9=" + std::to_string(proj[9]));
                     }
                     if (dcount == 1 || dcount % 15 == 0)
                     {
@@ -17425,7 +17524,7 @@ void install_context_hooks(ID3D11DeviceContext *context)
         patches.emplace_back(k_idx_om_set_render_targets_and_uavs,
                              reinterpret_cast<void *>(&hooked_om_set_render_targets_and_uavs));
     }
-    if (need_dlssg_sdr_ui_hooks)
+    if (need_dlssg_sdr_ui_hooks || need_hudless_rtv_hook)
     {
         patches.emplace_back(k_idx_om_set_blend_state,
                              reinterpret_cast<void *>(&hooked_om_set_blend_state));
@@ -17466,6 +17565,11 @@ void install_context_hooks(ID3D11DeviceContext *context)
     {
         patches.emplace_back(k_idx_ps_set_samplers, reinterpret_cast<void *>(&hooked_ps_set_samplers));
     }
+    // 2026-12-23（SDR 独立 UI 重定向）：在 patch vtable 前注入原始未挂钩 OM 函数指针（零重入）。
+    d3d12_proxy::set_d3d11_orig_fns(
+        g_original_om_set_render_targets,
+        g_original_om_set_render_targets_and_uavs,
+        g_original_om_set_blend_state);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
     // 必须在 clone_and_patch_vtable 之前注入原始未挂钩虚函数指针（零重入）。
     ngx_dlssg::set_d3d11_orig_fns(
@@ -19288,6 +19392,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             // 2026-12-21：代理销毁回调统一由 cb.on_destroy 负责（Streamline 与普通代理均触发），
             // 避免共享外部 D3D12 设备在代理销毁后仍指向已释放设备（含 FFX 与 NGX 两处引用）。
             cb.on_destroy = []() {
+                ffx12::set_fg_frame_export_callback(nullptr);
                 ffx12::set_external_d3d12_device(nullptr);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
                 ngx12::set_external_d3d12_device(nullptr);
@@ -19314,7 +19419,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             const bool opti_fsrfg_input = want_fg && optiscaler_fg_input_is_fsrfg();
             cb.enable_frame_gen = want_fg;
             cb.enable_hudless = want_fg && g_config.ffx12_frame_gen_hudless;
-            cb.enable_separate_ui = !opti_fsrfg_input;
+            cb.enable_separate_ui = want_fg && g_config.ffx12_frame_gen_hudless && !opti_fsrfg_input;
             if (opti_fsrfg_input)
                 LOG_INFO(blog::cat::core, "d3d12_proxy_fg optiscaler_fsrfg_input=1 ui_sep=0 mode=hudless_color");
             cb.fg_dll_dir = g_module_dir.wstring();
@@ -19469,6 +19574,9 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                     }
                     if (want_fg && d3d12_proxy::is_frame_gen_active())
                     {
+                        // 2026-12-23（FFX FG 重塑）：FFX-FG 同步呈现路径要求超分同步（UpscaleEnd 当场捕获）。
+                        ffx12::set_async_upscale(false);
+                        LOG_INFO(blog::cat::core, "ffx12_fg sync_upscale_enforced=1");
                         ffx12::set_fg_frame_export_callback([](const ffx12::FgSharedFrameExport &ex) {
                             d3d12_proxy::FgFrameData fd {};
                             fd.depth = ex.depth;
@@ -19492,6 +19600,8 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                             std::memcpy(fd.camera_right, ex.camera_right, sizeof(fd.camera_right));
                             std::memcpy(fd.camera_forward, ex.camera_forward, sizeof(fd.camera_forward));
                             fd.camera_pose_valid = ex.camera_pose_valid;
+                            fd.mv_dequant_active = ex.mv_dequant_active;
+                            fd.camera_src = ex.camera_src;
                             fd.reset = ex.reset;
                             fd.valid = true;
                             d3d12_proxy::submit_midframe_fg_data(fd);
@@ -20604,6 +20714,12 @@ void initialize()
     bool deferred_cam_hook_ready = false;
     std::uint64_t deferred_cam_exe_base = 0;
     il2cpp_callsite::Config deferred_cam_hook_cfg {};
+    // 2026-12-23（相机偏移提取顺序）：在 install_projection_setter 写入跳板补丁之前，从原始代码段预提取原生相机偏移。
+    // 根因（20:49 实机 L12/L14）：install_projection_setter 先以 FF 25 跳转覆盖 proj_setter_rva 头部并写入
+    // 64 位 VirtualAlloc stub 地址，随后 extract_native_camera_offsets 扫描首个 0xE8 字节时会误把 stub 地址里的
+    // 0xE8 当成 CALL rel32，导致 dlssg_camera_offsets valid=0 hook_ok=0，整局退化为 fallback_pose。
+    il2cpp_callsite::NativeCameraOffsets pre_cam_offsets {};
+    bool pre_cam_extract_ok = false;
     // FSR2 GetProcAddress shim（旧 OptiScaler 接入）已移除。
     if (g_config.fsr2_il2cpp_hook)
     {
@@ -20687,6 +20803,18 @@ void initialize()
         deferred_cam_hook_ready = true;
         deferred_cam_exe_base = exe_base;
         deferred_cam_hook_cfg = hook_cfg;
+        // 2026-12-23（相机偏移提取顺序）：与下方 dlssg_camera_wanted 共用同一谓词，在任何跳板补丁安装前预提取原生相机偏移。
+        const bool dlssg_camera_wanted_pre = g_config.ffx12_frame_gen ||
+            (g_config.ffx12 && ffx12::backend() == ffx12::BackendKind::Native)
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+            || g_config.ngx_dlssg_on
+#endif
+            ;
+        if (dlssg_camera_wanted_pre && hook_cfg.camera_rva != 0u && hook_cfg.projection_setter_rva != 0u)
+        {
+            pre_cam_extract_ok = il2cpp_callsite::extract_native_camera_offsets(
+                exe_base, hook_cfg.camera_rva, hook_cfg.projection_setter_rva, pre_cam_offsets);
+        }
         // 2026-12-21：Ffx12FrameGen=1 隐含启用 D3D12 代理，不再要求同时设 Ffx12D3D12SwapChain=1；
         // 显式 Ffx12Backend=ngx 时跳过 FSRFG 专用的 proj_setter 钩子。
         const bool want_proj_for_fg =
@@ -20793,30 +20921,26 @@ void initialize()
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
     if (deferred_cam_hook_ready && g_config.fsr2_il2cpp_hook)
     {
-        bool dlssg_camera_wanted = false;
+        // 2026-12-23（MLFI 4.0.2 相机去量化 / 超分 P1）：Ffx12FrameGen=1 及 native 纯超分路径均安装原生相机钩子，
+        // 使超分器（`ffxDispatch` 前置 MV 去量化）与 FFX-FG 都能取得逐实例 NativeCameraSnapshot，避免退回到无精度旧位姿。
+        bool dlssg_camera_wanted = g_config.ffx12_frame_gen ||
+            (g_config.ffx12 && ffx12::backend() == ffx12::BackendKind::Native);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
-        dlssg_camera_wanted = g_config.ngx_dlssg_on;
+        dlssg_camera_wanted = dlssg_camera_wanted || g_config.ngx_dlssg_on;
 #endif
         if (dlssg_camera_wanted)
         {
-            il2cpp_callsite::NativeCameraOffsets cam_offsets {};
+            // 2026-12-23（相机偏移提取顺序）：直接使用 install_projection_setter 之前已从原始代码段提取的偏移，
+            // 严禁在 proj_setter_rva 被跳板补丁覆写后再扫 0xE8（会因 ASLR stub 地址含 0xE8 随机失效）。
+            il2cpp_callsite::NativeCameraOffsets cam_offsets = pre_cam_offsets;
             bool hook_ok = false;
-            if (deferred_cam_hook_cfg.camera_rva != 0u &&
-                deferred_cam_hook_cfg.projection_setter_rva != 0u)
+            if (pre_cam_extract_ok && cam_offsets.valid)
             {
-                const bool extracted = il2cpp_callsite::extract_native_camera_offsets(
-                    deferred_cam_exe_base,
-                    deferred_cam_hook_cfg.camera_rva,
-                    deferred_cam_hook_cfg.projection_setter_rva,
-                    cam_offsets);
-                if (extracted && cam_offsets.valid)
-                {
-                    il2cpp_callsite::set_native_camera_offsets(cam_offsets);
-                    // 2026-12-23（DLSS-G 相机钩子去锁与易失寄存器保存）：仅 ffx12_camera_hook 需要前 64 float 拷贝；
-                    // 仅 DLSS-G 相机矩阵时跳过 256B SEH 拷贝与 g_camera_mutex。
-                    hook_ok = il2cpp_callsite::install_camera(
-                        deferred_cam_exe_base, deferred_cam_hook_cfg, g_config.ffx12_camera_hook);
-                }
+                il2cpp_callsite::set_native_camera_offsets(cam_offsets);
+                // 2026-12-23（DLSS-G 相机钩子去锁与易失寄存器保存）：仅 ffx12_camera_hook 需要前 64 float 拷贝；
+                // 仅 DLSS-G 相机矩阵时跳过 256B SEH 拷贝与 g_camera_mutex。
+                hook_ok = il2cpp_callsite::install_camera(
+                    deferred_cam_exe_base, deferred_cam_hook_cfg, g_config.ffx12_camera_hook);
             }
             LOG_INFO(blog::cat::hook,
                 "dlssg_camera_offsets valid=" + std::to_string(cam_offsets.valid ? 1 : 0) +

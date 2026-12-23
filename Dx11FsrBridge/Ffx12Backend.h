@@ -172,6 +172,13 @@ void debug_pixels(float out_pixels[16]);
 void set_debug_layer(bool enable);
 // 实际输入/输出格式（DXGI_FORMAT 值，诊断用）。
 void input_formats(std::uint32_t &color, std::uint32_t &depth, std::uint32_t &motion, std::uint32_t &output);
+// 2026-12-23（超分后端 P0 契约校验）：最近一次 dispatch 的 FSR 4.1.2 dispatch.flags 与落地颜色格式。
+std::uint32_t last_dispatch_flags();
+void encoded_formats(std::uint32_t &color_enc, std::uint32_t &output_enc);
+// 2026-12-23（超分 P1）：最近一次超分输入 MV 去量化状态（只读/仅诊断）。
+bool upscale_mv_dequant_active();
+const char *upscale_mv_dequant_src();
+const char *upscale_mv_dequant_mode();
 // 诊断：最近一次 dispatch 的 reset 标志 + 上下文重建累计次数。
 void debug_state(bool &last_reset, std::uint64_t &ctx_recreates);
 // 最近一次实际 ffxDispatch 的返回码。负哨兵值表示本次调用尚未到达 FFX dispatch
@@ -310,12 +317,21 @@ struct FgSharedFrameExport
 {
     ID3D12Resource *depth = nullptr;
     ID3D12Resource *motion_vectors = nullptr;
-    std::uint32_t depth_format = 0; // DXGI_FORMAT
-    std::uint32_t mv_format = 0;    // DXGI_FORMAT
+    // 2026-12-23（FFX FG 重塑）：直接由 D3D12 超分输出经垂直翻转写出，对齐 OptiFG 拖影修复方案。
+    ID3D12Resource *hudless = nullptr;
+    std::uint32_t depth_format = 0;    // DXGI_FORMAT
+    std::uint32_t mv_format = 0;       // DXGI_FORMAT
+    std::uint32_t hudless_format = 0;  // DXGI_FORMAT
+    // 2026-12-23（MLFI 4.0.2 静态世界 MV 去量化）：一次性可观测标志与相机来源静态字面量，
+    // 避免仅写入内存 g_sdk_notes 无法在 Dx11FsrBridge.log 中确认去量化是否生效。
+    bool mv_dequant_active = false;
+    const char *camera_src = "none";
     ID3D12Fence *fence = nullptr;
     std::uint64_t fence_value = 0;
     std::uint32_t render_w = 0;
     std::uint32_t render_h = 0;
+    std::uint32_t display_w = 0;
+    std::uint32_t display_h = 0;
     float jitter_x = 0.0f;
     float jitter_y = 0.0f;
     float motion_scale_x = 1.0f;

@@ -400,4 +400,167 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 )";
 
+// 2026-12-24（对齐上游 7df0f6912086）：无深度半透明丝带/裙摆前景深度补全（Seed / JFA / Apply）。
+// 三个 shader 直接在 D3D11 底向上空间就地修补 r.tex_depth_share（R32_FLOAT），无需 Y 翻转。
+// Pass 0（1/4 分辨率）：4×4 块内取不透明角色锚点（reactiveB>0.5 且 (stencil&4)!=0）的最大 reverse-Z 前景深度，
+// 打包为 uint2(坐标, asuint(depth))；无锚点写 (0xFFFFFFFF, 0)。
+inline constexpr char kD11ClothDepthSeedHlsl[] = R"(
+Texture2D<float> in_depth : register(t0);
+Texture2D<uint2> in_stencil : register(t1);
+Texture2D<float4> in_motion_raw : register(t2);
+RWTexture2D<uint2> out_seed : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint fw = 0;
+    uint fh = 0;
+    in_depth.GetDimensions(fw, fh);
+    uint qw = 0;
+    uint qh = 0;
+    out_seed.GetDimensions(qw, qh);
+    if (id.x >= qw || id.y >= qh)
+        return;
+    bool found = false;
+    float best_d = 0.0f;
+    for (uint dy = 0; dy < 4u; ++dy)
+    {
+        for (uint dx = 0; dx < 4u; ++dx)
+        {
+            uint px = id.x * 4u + dx;
+            uint py = id.y * 4u + dy;
+            if (px >= fw || py >= fh)
+                continue;
+            float4 mv = in_motion_raw.Load(int3(px, py, 0));
+            if (!(mv.b > 0.5f))
+                continue;
+            uint st = in_stencil.Load(int3(px, py, 0)).g;
+            if ((st & 4u) == 0u)
+                continue;
+            float d = in_depth.Load(int3(px, py, 0));
+            if (isnan(d) || isinf(d) || !(d > 0.0f))
+                continue;
+            if (!found || d > best_d)
+            {
+                best_d = d;
+                found = true;
+            }
+        }
+    }
+    if (found)
+        out_seed[id.xy] = uint2((id.x & 0xFFFFu) | ((id.y & 0xFFFFu) << 16u), asuint(best_d));
+    else
+        out_seed[id.xy] = uint2(0xFFFFFFFFu, 0u);
+}
+)";
+
+// Pass 1..K（1/4 分辨率 Jump-Flooding）：3×3 邻域按步长 jfa_step 扩散最近锚点种子；
+// 最大半径 63 格，超界候选直接跳过（避免大坐标平方溢出 uint32）。
+inline constexpr char kD11ClothDepthJfaHlsl[] = R"(
+cbuffer ClothDepthParams : register(b0)
+{
+    uint jfa_step;
+    uint max_radius_sq;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    uint pad3;
+    uint pad4;
+    uint pad5;
+};
+Texture2D<uint2> in_jfa : register(t0);
+RWTexture2D<uint2> out_jfa : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint w = 0;
+    uint h = 0;
+    out_jfa.GetDimensions(w, h);
+    if (id.x >= w || id.y >= h)
+        return;
+    int2 p = int2(id.xy);
+    uint2 best = uint2(0xFFFFFFFFu, 0u);
+    uint best_dist2 = 0xFFFFFFFFu;
+    for (int dy = -1; dy <= 1; ++dy)
+    {
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            int2 q = p + int2(dx, dy) * int(jfa_step);
+            if (q.x < 0 || q.y < 0 || q.x >= int(w) || q.y >= int(h))
+                continue;
+            uint2 s = in_jfa.Load(int3(q.x, q.y, 0));
+            if (s.x == 0xFFFFFFFFu)
+                continue;
+            int sx = int(s.x & 0xFFFFu);
+            int sy = int(s.x >> 16u);
+            int ddx = sx - p.x;
+            int ddy = sy - p.y;
+            if (ddx > 63 || ddx < -63 || ddy > 63 || ddy < -63)
+                continue;
+            uint d2 = uint(ddx * ddx + ddy * ddy);
+            if (d2 < best_dist2)
+            {
+                best_dist2 = d2;
+                best = s;
+            }
+        }
+    }
+    out_jfa[id.xy] = best;
+}
+)";
+
+// Final Pass（全分辨率）：仅 reactiveB>0.5 且 (stencil&4)==0 的无深度像素查 JFA，
+// 若种子有效、在最大半径内且前景深度更近（reverse-Z 更大），原地写回深度。
+inline constexpr char kD11ClothDepthApplyHlsl[] = R"(
+cbuffer ClothDepthParams : register(b0)
+{
+    uint jfa_step;
+    uint max_radius_sq;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    uint pad3;
+    uint pad4;
+    uint pad5;
+};
+Texture2D<uint2> in_stencil : register(t0);
+Texture2D<float4> in_motion_raw : register(t1);
+Texture2D<uint2> in_jfa : register(t2);
+RWTexture2D<float> io_depth : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint w = 0;
+    uint h = 0;
+    io_depth.GetDimensions(w, h);
+    if (id.x >= w || id.y >= h)
+        return;
+    float4 mv = in_motion_raw.Load(int3(id.x, id.y, 0));
+    if (!(mv.b > 0.5f))
+        return;
+    uint st = in_stencil.Load(int3(id.x, id.y, 0)).g;
+    if ((st & 4u) != 0u)
+        return;
+    uint2 s = in_jfa.Load(int3(id.x >> 2u, id.y >> 2u, 0));
+    if (s.x == 0xFFFFFFFFu)
+        return;
+    int qx = int(id.x >> 2u);
+    int qy = int(id.y >> 2u);
+    int sx = int(s.x & 0xFFFFu);
+    int sy = int(s.x >> 16u);
+    int ddx = qx - sx;
+    int ddy = qy - sy;
+    if (ddx > 63 || ddx < -63 || ddy > 63 || ddy < -63)
+        return;
+    uint d2 = uint(ddx * ddx + ddy * ddy);
+    if (d2 > max_radius_sq)
+        return;
+    float seed_d = asfloat(s.y);
+    if (isnan(seed_d) || isinf(seed_d) || !(seed_d > 0.0f))
+        return;
+    float cur = io_depth[id.xy];
+    if (isnan(cur) || isinf(cur) || seed_d > cur)
+        io_depth[id.xy] = seed_d;
+}
+)";
+
 } // namespace ffx12

@@ -36,12 +36,18 @@ namespace d3d12_proxy
     {
         ID3D12Resource *depth = nullptr;
         ID3D12Resource *motion_vectors = nullptr;
+        // 2026-12-23（FFX FG 重塑）：由 Ffx12Backend 在 UpscaleEnd 同一 D3D12 命令列表内捕获的
+        // 翻转超分输出（HUDLess，pre-overlay）与原生深度/运动参数。
+        ID3D12Resource *hudless = nullptr;
         DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;
         DXGI_FORMAT mv_format = DXGI_FORMAT_UNKNOWN;
+        DXGI_FORMAT hudless_format = DXGI_FORMAT_UNKNOWN;
         ID3D12Fence *upscale_fence = nullptr;
         std::uint64_t upscale_fence_value = 0;
         std::uint32_t render_width = 0;
         std::uint32_t render_height = 0;
+        std::uint32_t display_width = 0;
+        std::uint32_t display_height = 0;
         float jitter_x = 0.0f;
         float jitter_y = 0.0f;
         float mv_scale_x = 1.0f;
@@ -57,6 +63,9 @@ namespace d3d12_proxy
         bool camera_pose_valid = false;
         bool reset = false;
         bool valid = false;
+        // 2026-12-23（MLFI 4.0.2 静态世界 MV 去量化）：逐帧回传去量化是否激活与相机来源静态字面量。
+        bool mv_dequant_active = false;
+        const char *camera_src = "none";
     };
 
     // 2026-12-20（Stage B，NGX DLSS-G Phase 1）：可选 Streamline 升级建链回调。
@@ -109,9 +118,9 @@ namespace d3d12_proxy
         ProxyDestroyFn on_destroy = nullptr;
         bool enable_frame_gen = false;
         bool enable_hudless = false;
-        // 2026-12-21：OptiScaler FGInput=FSRFG 接管 FFX FG 时不消费 RegisterUiResourceDX12，
-        // 需关闭 Phase 2C 独立 UI 通道并回退 Phase 2B（完整后缓冲 + 纯 3D HUDLessColor）。
-        bool enable_separate_ui = true;
+        // 2026-12-23（独立 UI 合成）：启用 RegisterUiResourceDX12（SDR 离屏 UI 重定向 / HDR10 Phase 2C）。
+        // OptiScaler FGInput=FSRFG 或建环失败时自动回退 Phase 2B HUDLessColor。
+        bool enable_separate_ui = false;
         std::wstring fg_dll_dir;
         StreamlineHooks streamline {};
         ReflexHooks reflex {};
@@ -168,18 +177,46 @@ namespace d3d12_proxy
     //（不 delete 代理对象）。
     void shutdown_before_process_exit(void (*before_d3d12_release)() = nullptr) noexcept;
 
-    // 2026-12-20（Phase 2B）：查询 4K HUD-less 共享抓帧是否已就绪；未启用时仅一次 relaxed 原子读。
+    // 2026-12-23（Phase 2B 后处理完成/UI 前 HUDLess 抓帧恢复）：查询 4K HUD-less 共享抓帧是否已就绪；
+    // 未启用时仅一次 relaxed 原子读。
     bool is_hudless_enabled();
 
-    // 2026-12-20（Phase 2B）：追踪当前 RTV[0] 是否绑定代理后缓冲 m_bb_d11（16 槽指针缓存，命中零 COM）。
+    // 2026-12-23（Phase 2B）：跟踪当前 RTV[0] 是否绑定代理后缓冲 m_bb_d11（16 槽指针缓存，命中零 COM）。
     void on_om_set_render_targets(UINT count, ID3D11RenderTargetView *const *rtvs);
 
-    // 2026-12-20（Phase 2B）：热路径快判——仅在“超分已派发待抓帧 && 后缓冲已绑定”时返回 true。
+    // 2026-12-23（Phase 2B）：热路径快判——仅在“超分已派发待抓帧 && 后缓冲已绑定”时返回 true。
     bool should_capture_hudless_now();
 
-    // 2026-12-20（Phase 2B）：复核当前 3 顶点 draw 是否以不透明全屏视口写入 m_bb_d11。
+    // 2026-12-23（Phase 2B）：复核当前 3 顶点 draw 是否以不透明全屏视口写入 m_bb_d11。
     bool verify_hudless_draw_target(ID3D11DeviceContext *context);
 
-    // 2026-12-20（Phase 2B）：在后缓冲合成 draw 刚完成、UI draw 开始前拷贝 m_bb_d11 到 4 槽共享环。
+    // 2026-12-23（Phase 2B）：在后缓冲合成 draw 刚完成、UI draw 开始前抓取纯 3D 帧（
+    // HDR10 走 PS SRV[1] 翻转，SDR 走 bb_copy）到 4 槽共享环。
     void capture_hudless_after_draw(ID3D11DeviceContext *context, bool indexed);
+
+    // 2026-12-23（SDR 独立 UI 重定向）：零重入原始 D3D11 OM 虚函数签名与入口。
+    using OrigOmSetRenderTargetsFn = void (STDMETHODCALLTYPE *)(
+        ID3D11DeviceContext *, UINT, ID3D11RenderTargetView *const *, ID3D11DepthStencilView *);
+    using OrigOmSetRenderTargetsAndUavsFn = void (STDMETHODCALLTYPE *)(
+        ID3D11DeviceContext *, UINT, ID3D11RenderTargetView *const *, ID3D11DepthStencilView *,
+        UINT, UINT, ID3D11UnorderedAccessView *const *, const UINT *);
+    using OrigOmSetBlendStateFn = void (STDMETHODCALLTYPE *)(
+        ID3D11DeviceContext *, ID3D11BlendState *, const FLOAT[4], UINT);
+
+    void set_d3d11_orig_fns(
+        OrigOmSetRenderTargetsFn orig_om_set_rt,
+        OrigOmSetRenderTargetsAndUavsFn orig_om_set_rt_uavs,
+        OrigOmSetBlendStateFn orig_om_set_blend) noexcept;
+    bool is_sdr_ui_redirect_active() noexcept;
+    void on_sdr_om_set_render_targets(
+        ID3D11DeviceContext *context, UINT count,
+        ID3D11RenderTargetView *const *rtvs, ID3D11DepthStencilView *dsv) noexcept;
+    void on_sdr_om_set_render_targets_and_uavs(
+        ID3D11DeviceContext *context, UINT rt_count,
+        ID3D11RenderTargetView *const *rtvs, ID3D11DepthStencilView *dsv,
+        UINT uav_start, UINT uav_count,
+        ID3D11UnorderedAccessView *const *uavs, const UINT *uav_init_counts) noexcept;
+    void on_sdr_om_set_blend_state(
+        ID3D11DeviceContext *context, ID3D11BlendState *blend_state,
+        const FLOAT blend_factor[4], UINT sample_mask) noexcept;
 }
