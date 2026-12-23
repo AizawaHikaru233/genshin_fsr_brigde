@@ -337,7 +337,9 @@ inline EffectiveMfgOptions resolve_effective_mfg(const MfgConfig &cfg,
 
 // 解析 OptiScaler.ini [FrameGen] FGInput：显式设为 dlssg 或 nukems（trim + ASCII 大小写无关）时返回 true。
 // 2026-12-20（E2 实测）+ 2026-12-21：FGInput=dlssg|nukems 表示 OptiScaler 以桥的 Streamline v2
-// DLSS-G 作为输入（StreamlineSpoofing 接管转换），此时应放行非 N 卡与输出/限帧配置，不再按冲突退让。
+// DLSS-G 作为输入（StreamlineSpoofing 接管转换），用于放行非 NVIDIA 显卡透传。
+// 2026-12-23：decide_precheck() 已移除对 OptiScaler.ini FG/输出/限帧的退让分支，本函数仅保留
+// 作非 NVIDIA 透传判定与历史单测兼容，不再触发预检退让。
 inline bool parse_optiscaler_fg_input_dlssg(const wchar_t *buf, std::size_t count,
                                             std::size_t buf_cap) noexcept
 {
@@ -389,13 +391,16 @@ struct PrecheckDecision
 };
 
 // 优先级：
+// 优先级：
 // ModeOff > NotNgxBackend > (optiscaler_fg_input_dlssg == false 时) NonNvidiaVendor >
-// ExternalStreamline > (optiscaler_fg_input_dlssg == false 时) OptiscalerFg >
-// OptiscalerFgOutput > OptiscalerFramerateLimit >
-// RuntimeMissing > RuntimeVersionMismatch > Allow
+// ExternalStreamline > RuntimeMissing > RuntimeVersionMismatch > Allow
 // 2026-12-20（E2 实测）+ 2026-12-21：OptiScaler 加载且 FGInput=dlssg|nukems 时，
 // OptiScaler 主动以桥发出的 Streamline DLSS-G 作为输入（StreamlineSpoofing 接管），
-// 故放行非 NVIDIA 显卡及输出/限帧配置，避免误退让；仍受 ExternalStreamline 与运行时 DLL 校验约束。
+// 故放行非 NVIDIA 显卡；仍受 ExternalStreamline 与运行时 DLL 校验约束。
+// 2026-12-23：不再读取 OptiScaler.ini 的 OptiscalerFg/FgOutput/FramerateLimit 字段退让
+// （避免 FGInput=auto/nofg 时残留 FGOutput=DLSSG 导致预检持续退让、停掉桥的 DLSS-G 后
+// OptiScaler 菜单无法识别而无法切回的死锁）；用户若改用 OptiScaler 自有 OptiFG 或手动启用
+// FGOutput=DLSSG（双 Streamline 嵌套），自行将 NgxDlssg 设为 off。
 inline PrecheckDecision decide_precheck(const PrecheckInput &in) noexcept
 {
     if (!in.enabled)
@@ -406,15 +411,6 @@ inline PrecheckDecision decide_precheck(const PrecheckInput &in) noexcept
         return {false, PrecheckReason::NonNvidiaVendor};
     if (in.external_streamline)
         return {false, PrecheckReason::ExternalStreamline};
-    if (!in.optiscaler_fg_input_dlssg)
-    {
-        if (in.optiscaler_fg_enabled)
-            return {false, PrecheckReason::OptiscalerFg};
-        if (in.optiscaler_fg_output_active)
-            return {false, PrecheckReason::OptiscalerFgOutput};
-        if (in.optiscaler_framerate_limit)
-            return {false, PrecheckReason::OptiscalerFramerateLimit};
-    }
     if (!in.runtime_files_present)
         return {false, PrecheckReason::RuntimeMissing};
     if (!in.runtime_version_match)

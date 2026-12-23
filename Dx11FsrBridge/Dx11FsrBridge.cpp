@@ -11474,10 +11474,12 @@ ngx_dlssg::PrecheckInput ngx_dlssg_conflict_probe()
         }
     }
 
-    // OptiScaler 冲突探测：仅在 OptiScaler.dll 已实际加载到进程时检查 ini（磁盘残留的
-    // OptiScaler.ini 不应在未加载 OptiScaler 时误触发退让）。
-    // 2026-12-20（E2 实测）：FGInput=dlssg 表示 OptiScaler 主动以桥的 Streamline DLSS-G 为输入，
-    // 此时由 decide_precheck 放行，不再因输出/限帧配置退让。
+    // 2026-12-23：NgxDlssG 不再按 OptiScaler.ini 的 Enabled/FGOutput/FramerateLimit 退让，
+    // 仅按自身 NgxDlssg 开关、NGX 后端、NVIDIA 厂商与外部 Streamline 等客观条件挂载；
+    // 避免 FGInput=auto/nofg 时残留 FGOutput=DLSSG 导致预检持续退让、停掉桥的 DLSS-G 后
+    // OptiScaler 菜单无法识别而无法切回（死锁）。保留 FGInput=dlssg|nukems 检测用于
+    // 非 NVIDIA 显卡经 OptiScaler StreamlineSpoofing 透传；用户若改用 OptiScaler 自有
+    // OptiFG 或手动启用 FGOutput=DLSSG（双 Streamline 嵌套），自行将 NgxDlssg 设为 off。
     if (GetModuleHandleW(L"OptiScaler.dll") != nullptr)
     {
         wchar_t buf[64] {};
@@ -11488,32 +11490,11 @@ ngx_dlssg::PrecheckInput ngx_dlssg_conflict_probe()
                 continue;
 
             DWORD len = GetPrivateProfileStringW(
-                L"FrameGen", L"Enabled", L"", buf, static_cast<DWORD>(std::size(buf)),
-                ini_path.c_str());
-            if (ngx_reflex::parse_optiscaler_fg_enabled(
-                    buf, static_cast<std::size_t>(len), std::size(buf)))
-                in.optiscaler_fg_enabled = true;
-
-            len = GetPrivateProfileStringW(
                 L"FrameGen", L"FGInput", L"", buf, static_cast<DWORD>(std::size(buf)),
                 ini_path.c_str());
             if (ngx_dlssg::parse_optiscaler_fg_input_dlssg(
                     buf, static_cast<std::size_t>(len), std::size(buf)))
                 in.optiscaler_fg_input_dlssg = true;
-
-            len = GetPrivateProfileStringW(
-                L"FrameGen", L"FGOutput", L"", buf, static_cast<DWORD>(std::size(buf)),
-                ini_path.c_str());
-            if (ngx_reflex::parse_optiscaler_fg_output_active(
-                    buf, static_cast<std::size_t>(len), std::size(buf)))
-                in.optiscaler_fg_output_active = true;
-
-            len = GetPrivateProfileStringW(
-                L"Framerate", L"FramerateLimit", L"0", buf,
-                static_cast<DWORD>(std::size(buf)), ini_path.c_str());
-            if (ngx_reflex::parse_optiscaler_framerate_limit(
-                    buf, static_cast<std::size_t>(len), std::size(buf)))
-                in.optiscaler_framerate_limit = true;
         }
     }
     if (in.optiscaler_fg_input_dlssg)

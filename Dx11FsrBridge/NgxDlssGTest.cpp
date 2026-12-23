@@ -288,31 +288,29 @@ void test_precheck()
         p.runtime_version_match = false;
         CHECK_DEC(decide_precheck(p), false, PrecheckReason::RuntimeMissing, "runtime_missing");
     }
-    {
-        PrecheckInput p = good;
-        p.optiscaler_framerate_limit = true;
-        p.runtime_files_present = false;
-        p.runtime_version_match = false;
-        CHECK_DEC(decide_precheck(p), false, PrecheckReason::OptiscalerFramerateLimit,
-                  "optiscaler_framerate_limit");
-    }
-    {
-        PrecheckInput p = good;
-        p.optiscaler_fg_output_active = true;
-        p.optiscaler_framerate_limit = true;
-        p.runtime_files_present = false;
-        p.runtime_version_match = false;
-        CHECK_DEC(decide_precheck(p), false, PrecheckReason::OptiscalerFgOutput,
-                  "optiscaler_fg_output");
-    }
+    // 2026-12-23：OptiScaler.ini 的 FG/输出/限帧标志不再触发预检退让，仍遵守后续硬门禁优先级。
     {
         PrecheckInput p = good;
         p.optiscaler_fg_enabled = true;
         p.optiscaler_fg_output_active = true;
         p.optiscaler_framerate_limit = true;
+        CHECK_DEC(decide_precheck(p), true, PrecheckReason::Allow, "allow");
+
+        p = good;
+        p.optiscaler_fg_enabled = true;
+        p.optiscaler_fg_output_active = true;
+        p.optiscaler_framerate_limit = true;
         p.runtime_files_present = false;
         p.runtime_version_match = false;
-        CHECK_DEC(decide_precheck(p), false, PrecheckReason::OptiscalerFg, "optiscaler_fg");
+        CHECK_DEC(decide_precheck(p), false, PrecheckReason::RuntimeMissing, "runtime_missing");
+
+        p = good;
+        p.optiscaler_fg_enabled = true;
+        p.optiscaler_fg_output_active = true;
+        p.optiscaler_framerate_limit = true;
+        p.runtime_version_match = false;
+        CHECK_DEC(decide_precheck(p), false, PrecheckReason::RuntimeVersionMismatch,
+                  "runtime_version_mismatch");
     }
     {
         PrecheckInput p = good;
@@ -368,17 +366,21 @@ void test_precheck()
         p.external_streamline = true;
         CHECK_DEC(decide_precheck(p), false, PrecheckReason::ExternalStreamline,
                   "external_streamline");
+        // 2026-12-23：OptiScaler 三项标志不再触发预检退让；显式保留 token 映射断言。
+        CHECK(std::strcmp(precheck_reason_token(PrecheckReason::OptiscalerFg), "optiscaler_fg") == 0);
+        CHECK(std::strcmp(precheck_reason_token(PrecheckReason::OptiscalerFgOutput),
+                          "optiscaler_fg_output") == 0);
+        CHECK(std::strcmp(precheck_reason_token(PrecheckReason::OptiscalerFramerateLimit),
+                          "optiscaler_framerate_limit") == 0);
         p = good;
         p.optiscaler_fg_enabled = true;
-        CHECK_DEC(decide_precheck(p), false, PrecheckReason::OptiscalerFg, "optiscaler_fg");
+        CHECK_DEC(decide_precheck(p), true, PrecheckReason::Allow, "allow");
         p = good;
         p.optiscaler_fg_output_active = true;
-        CHECK_DEC(decide_precheck(p), false, PrecheckReason::OptiscalerFgOutput,
-                  "optiscaler_fg_output");
+        CHECK_DEC(decide_precheck(p), true, PrecheckReason::Allow, "allow");
         p = good;
         p.optiscaler_framerate_limit = true;
-        CHECK_DEC(decide_precheck(p), false, PrecheckReason::OptiscalerFramerateLimit,
-                  "optiscaler_framerate_limit");
+        CHECK_DEC(decide_precheck(p), true, PrecheckReason::Allow, "allow");
         p = good;
         p.runtime_files_present = false;
         CHECK_DEC(decide_precheck(p), false, PrecheckReason::RuntimeMissing, "runtime_missing");
@@ -388,7 +390,8 @@ void test_precheck()
                   "runtime_version_mismatch");
     }
 
-    // 2026-12-20：FGInput=dlssg 放行 OptiScaler FG/FGOutput/FramerateLimit，但不绕过更前置/更基础拒绝。
+    // 2026-12-23：OptiScaler 的 FG/输出/限帧三项标志不再触发退让（无论 optiscaler_fg_input_dlssg
+    // 取值），但 optiscaler_fg_input_dlssg 仍放行非 NVIDIA 显卡；其余硬门禁照常拒绝。
     {
         PrecheckInput p = good;
         p.optiscaler_fg_input_dlssg = true;
