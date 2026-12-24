@@ -50,6 +50,7 @@
 
 #include "BridgeLogger.h"
 #include "Ffx12Backend.h"
+#include "MvPrecisionUpgrade.h"
 #include "NgxBackend.h"
 #include "NgxDepthSrvFmt.h"
 #include "NgxFeatureGate.h"
@@ -1763,7 +1764,7 @@ bool want_pq_linear_chain(ID3D11Device *dev, DXGI_FORMAT color_fmt, DXGI_FORMAT 
 {
     return g_pq_chain.load(std::memory_order_relaxed) &&
            g_swapchain_hdr_state.load(std::memory_order_acquire) == 2u &&
-           is_r10g10b10a2_family(static_cast<std::uint32_t>(color_fmt)) &&
+           mv_precision::is_pq_input_color_format(static_cast<std::uint32_t>(color_fmt)) &&
            is_r10g10b10a2_family(static_cast<std::uint32_t>(output_fmt)) &&
            ngxshaders::ensure_pq_shaders(dev, g_use_reactive, &ngx12_shader_log_cb);
 }
@@ -1859,7 +1860,8 @@ bool ensure_motion_srv(ID3D11Texture2D *motion, SrcSrvSlot **out_slot)
     D3D11_TEXTURE2D_DESC td {};
     motion->GetDesc(&td);
     D3D11_SHADER_RESOURCE_VIEW_DESC sd {};
-    sd.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+    sd.Format = static_cast<DXGI_FORMAT>(
+        mv_precision::resolved_r10_or_r16_srv_format(static_cast<std::uint32_t>(td.Format)));
     sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
     sd.Texture2D.MipLevels = 1;
     const HRESULT hr = g_d11_device->CreateShaderResourceView(motion, &sd, slot->srv.GetAddressOf());
@@ -1892,7 +1894,8 @@ bool ensure_color_srv(ID3D11Texture2D *color, SrcSrvSlot **out_slot)
     D3D11_TEXTURE2D_DESC td {};
     color->GetDesc(&td);
     D3D11_SHADER_RESOURCE_VIEW_DESC sd {};
-    sd.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+    sd.Format = static_cast<DXGI_FORMAT>(
+        mv_precision::resolved_r10_or_r16_srv_format(static_cast<std::uint32_t>(td.Format)));
     sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
     sd.Texture2D.MipLevels = 1;
     const HRESULT hr = g_d11_device->CreateShaderResourceView(color, &sd, slot->srv.GetAddressOf());

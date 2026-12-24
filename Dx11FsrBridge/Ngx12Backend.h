@@ -48,6 +48,8 @@ inline constexpr std::uint32_t typed_d12_color_format(std::uint32_t dxgi_fmt) no
     case 9u:  // DXGI_FORMAT_R16G16B16A16_TYPELESS
     case 10u: // DXGI_FORMAT_R16G16B16A16_FLOAT
         return 10u;
+    case 11u: // DXGI_FORMAT_R16G16B16A16_UNORM（NgxMvPrecisionUpgrade=1 升格后的 16-bit 颜色池）
+        return 11u;
     case 26u: // DXGI_FORMAT_R11G11B10_FLOAT
         return 26u;
     default:

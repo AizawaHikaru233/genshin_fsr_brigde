@@ -41,6 +41,10 @@
 #include "VolumetricCloudUnlock.h"
 // 2026-12-19（自适应负 MipLODBias 与强制各向异性过滤）：默认双关（off / 0），正式模块。
 #include "SamplerMipBias.h"
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+// 2026-12-24（路线 A 生产化）：16-bit 运动矢量 / 颜色 RT 池精度升格纯逻辑层，仅依赖标准库。
+#include "MvPrecisionUpgrade.h"
+#endif
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
 #include "NameplateProbe.h"
 #endif
@@ -116,6 +120,11 @@ constexpr bool k_color_diagnostics_enabled = false;
 #endif
 constexpr std::size_t k_idx_device_create_buffer = 3;
 constexpr std::size_t k_idx_device_create_texture_2d = 5;
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+constexpr std::size_t k_idx_device_create_srv = 7;
+constexpr std::size_t k_idx_device_create_uav = 8;
+constexpr std::size_t k_idx_device_create_rtv = 9;
+#endif
 constexpr std::size_t k_idx_device_create_vertex_shader = 12;
 constexpr std::size_t k_idx_device_create_pixel_shader = 15;
 constexpr std::size_t k_idx_device_create_compute_shader = 18;
@@ -464,6 +473,10 @@ struct Config
     bool ffx12_zero_copy_output = false;
     // 2026-12-19（自适应负 MipLODBias 与强制各向异性过滤）：放在所有守卫之外，确保任意构型可读。
     sampler_mip_bias::Config sampler_mip_bias_cfg {};
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    // 2026-12-24（路线 A 生产化）：NGX 专用 16-bit MV/RT 池精度升格（NgxMvPrecisionUpgrade，默认 0=关）。
+    bool ngx_mv_precision_upgrade = false;
+#endif
     bool show_osd = false;
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
     bool enable_similarity_probe = false;
@@ -1123,6 +1136,11 @@ using create_vertex_shader_fn = HRESULT(STDMETHODCALLTYPE *)(ID3D11Device *, con
 using create_pixel_shader_fn = HRESULT(STDMETHODCALLTYPE *)(ID3D11Device *, const void *, SIZE_T, ID3D11ClassLinkage *, ID3D11PixelShader **);
 using create_compute_shader_fn = HRESULT(STDMETHODCALLTYPE *)(ID3D11Device *, const void *, SIZE_T, ID3D11ClassLinkage *, ID3D11ComputeShader **);
 using create_sampler_state_fn = HRESULT(STDMETHODCALLTYPE *)(ID3D11Device *, const D3D11_SAMPLER_DESC *, ID3D11SamplerState **);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+using create_srv_fn = HRESULT(STDMETHODCALLTYPE *)(ID3D11Device *, ID3D11Resource *, const D3D11_SHADER_RESOURCE_VIEW_DESC *, ID3D11ShaderResourceView **);
+using create_uav_fn = HRESULT(STDMETHODCALLTYPE *)(ID3D11Device *, ID3D11Resource *, const D3D11_UNORDERED_ACCESS_VIEW_DESC *, ID3D11UnorderedAccessView **);
+using create_rtv_fn = HRESULT(STDMETHODCALLTYPE *)(ID3D11Device *, ID3D11Resource *, const D3D11_RENDER_TARGET_VIEW_DESC *, ID3D11RenderTargetView **);
+#endif
 
 using present_fn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT);
 using vs_set_constant_buffers_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT, ID3D11Buffer *const *);
@@ -1182,6 +1200,11 @@ create_vertex_shader_fn g_original_create_vertex_shader = nullptr;
 create_pixel_shader_fn g_original_create_pixel_shader = nullptr;
 create_compute_shader_fn g_original_create_compute_shader = nullptr;
 create_sampler_state_fn g_original_create_sampler_state = nullptr;
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+create_srv_fn g_original_create_srv = nullptr;
+create_uav_fn g_original_create_uav = nullptr;
+create_rtv_fn g_original_create_rtv = nullptr;
+#endif
 present_fn g_original_present = nullptr;
 std::mutex g_swapchain_present_mutex;
 std::unordered_map<void *, present_fn> g_original_present_by_instance;
@@ -1481,6 +1504,11 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
 void apply_hdr_swapchain_force(IDXGISwapChain *swapchain);
 HRESULT STDMETHODCALLTYPE hooked_create_buffer(ID3D11Device *device, const D3D11_BUFFER_DESC *desc, const D3D11_SUBRESOURCE_DATA *initial_data, ID3D11Buffer **buffer);
 HRESULT STDMETHODCALLTYPE hooked_create_texture_2d(ID3D11Device *device, const D3D11_TEXTURE2D_DESC *desc, const D3D11_SUBRESOURCE_DATA *initial_data, ID3D11Texture2D **texture);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+HRESULT STDMETHODCALLTYPE hooked_create_srv(ID3D11Device *device, ID3D11Resource *resource, const D3D11_SHADER_RESOURCE_VIEW_DESC *desc, ID3D11ShaderResourceView **srv);
+HRESULT STDMETHODCALLTYPE hooked_create_uav(ID3D11Device *device, ID3D11Resource *resource, const D3D11_UNORDERED_ACCESS_VIEW_DESC *desc, ID3D11UnorderedAccessView **uav);
+HRESULT STDMETHODCALLTYPE hooked_create_rtv(ID3D11Device *device, ID3D11Resource *resource, const D3D11_RENDER_TARGET_VIEW_DESC *desc, ID3D11RenderTargetView **rtv);
+#endif
 HRESULT STDMETHODCALLTYPE hooked_create_vertex_shader(ID3D11Device *device, const void *shader_bytecode, SIZE_T bytecode_length, ID3D11ClassLinkage *class_linkage, ID3D11VertexShader **vertex_shader);
 HRESULT STDMETHODCALLTYPE hooked_create_pixel_shader(ID3D11Device *device, const void *shader_bytecode, SIZE_T bytecode_length, ID3D11ClassLinkage *class_linkage, ID3D11PixelShader **pixel_shader);
 HRESULT STDMETHODCALLTYPE hooked_create_compute_shader(ID3D11Device *device, const void *shader_bytecode, SIZE_T bytecode_length, ID3D11ClassLinkage *class_linkage, ID3D11ComputeShader **compute_shader);
@@ -4728,6 +4756,11 @@ void load_config()
             g_config.sampler_mip_bias_cfg.force_anisotropy = fa_parsed.value;
         }
     }
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    // 2026-12-24（路线 A 生产化）：仅 NGX 后端生效，默认 0（关）；置 1 时将 motion/color 共享池升格为 R16G16B16A16_UNORM。
+    g_config.ngx_mv_precision_upgrade =
+        GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxMvPrecisionUpgrade", 0, config_path.c_str()) != 0;
+#endif
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
     // ⚠️ 2026-09-27：ini 键 `EnableFsr2GetProcAddressShim` 的读取点与
     //   `Config::enable_fsr2_get_proc_address_shim` 字段**已删除** —— 它是**幻影键**：
@@ -9825,7 +9858,22 @@ void STDMETHODCALLTYPE hooked_cs_set_constant_buffers(ID3D11DeviceContext *conte
 bool need_create_texture_hook()
 {
     return g_config.trace_texture_creates || g_config.native_ldr_final_target_unorm ||
-        g_config.ffx12_zero_copy;
+        g_config.ffx12_zero_copy
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+        || g_config.ngx_mv_precision_upgrade
+#endif
+        ;
+}
+
+// 2026-12-24（路线 A 生产化）：仅 NgxMvPrecisionUpgrade=1 时补挂 CreateSRV/UAV/RTV 槽位（7/8/9），
+// 默认 0 时零额外 vtable 补丁，与改动前行为逐字节等价。
+bool need_mv_precision_view_hooks()
+{
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    return g_config.ngx_mv_precision_upgrade;
+#else
+    return false;
+#endif
 }
 
 // 2026-12-04（CPU 热路径精简）：cb0 快照链（CreateBuffer / Map / Unmap / UpdateSubresource +
@@ -10322,6 +10370,7 @@ bool fsr_feature_color(const ResourceInfo &info)
     {
     case DXGI_FORMAT_R10G10B10A2_UNORM:
     case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+    case DXGI_FORMAT_R16G16B16A16_UNORM: // 路线 A 升格后的 16-bit 颜色池
     case DXGI_FORMAT_R11G11B10_FLOAT:
     case DXGI_FORMAT_R16G16B16A16_FLOAT:
     case DXGI_FORMAT_R8G8B8A8_UNORM:
@@ -10344,6 +10393,7 @@ bool fsr_feature_motion(const ResourceInfo &info)
     case DXGI_FORMAT_R8G8_UNORM:
     case DXGI_FORMAT_R10G10B10A2_UNORM: // Genshin's square-encoded MV surface
     case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+    case DXGI_FORMAT_R16G16B16A16_UNORM: // 路线 A 升格后的 16-bit motion 池
         return true;
     default:
         return false;
@@ -17871,6 +17921,77 @@ private:
     std::atomic_bool m_released { false };
 };
 
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+// 2026-12-24（路线 A 生产化）：16-bit 精度升格登记表与生命周期令牌（仅 NGX 构型编译）。
+// 为什么永生长存：IUnknown::Release 可能在 DLL_PROCESS_DETACH 期间触发，函数内静态指针永不析构，
+// 避免静态析构顺序导致的 use-after-free；令牌回调内只做无锁 CAS，不取锁、不打日志。
+std::atomic<std::uint32_t> g_mv16_upgraded_logged { 0 };
+std::atomic<std::uint32_t> g_mv16_fallback_logged { 0 };
+std::atomic<std::uint32_t> g_mv16_view_fail_logged { 0 };
+std::atomic<std::uint32_t> g_mv16_unexpected_view_logged { 0 };
+
+mv_precision::Tracker &mv_precision_tracker() noexcept
+{
+    static auto *tracker = new mv_precision::Tracker();
+    return *tracker;
+}
+
+constexpr GUID k_mv16_track_token_guid =
+{ 0x6b3a91d4, 0x2f47, 0x4c8e, { 0xa1, 0x73, 0x5e, 0x90, 0xc4, 0x2d, 0x8b, 0x15 } };
+
+class Mv16TrackToken final : public IUnknown
+{
+public:
+    Mv16TrackToken(std::size_t slot, std::uint64_t ptr) noexcept
+        : m_slot(slot), m_ptr(ptr)
+    {
+    }
+
+    // 未成功挂接（SetPrivateDataInterface 失败）或创建失败时调用：撤销回收动作。
+    void disarm() noexcept
+    {
+        m_released.store(true, std::memory_order_relaxed);
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv_object) noexcept override
+    {
+        if (ppv_object == nullptr)
+            return E_POINTER;
+        if (riid == IID_IUnknown)
+        {
+            *ppv_object = static_cast<IUnknown *>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv_object = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override
+    {
+        return m_ref.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() noexcept override
+    {
+        const ULONG next = m_ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (next == 0)
+        {
+            if (!m_released.exchange(true, std::memory_order_relaxed))
+                mv_precision_tracker().erase_slot(m_slot, m_ptr);
+            delete this;
+        }
+        return next;
+    }
+
+private:
+    std::atomic<ULONG> m_ref { 1 };
+    std::size_t m_slot = 0;
+    std::uint64_t m_ptr = 0;
+    std::atomic_bool m_released { false };
+};
+#endif
+
 // 预算耗尽的一次性留痕。没有这一行，日志里只会看到前 16 张 zc_mark、之后全是
 // zc_in=0，看起来像"零拷贝只生效了几张就坏了"——必须说明是预算封顶而不是失败。
 // 字段口径（§五.6：累计值 / 当时值写进字段名，不许含糊）：
@@ -17974,6 +18095,36 @@ HRESULT STDMETHODCALLTYPE hooked_create_texture_2d(ID3D11Device *device, const D
     }
     D3D11_TEXTURE2D_DESC effective_texture_desc {};
     const D3D11_TEXTURE2D_DESC *effective_desc = desc;
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    // 2026-12-24（路线 A 生产化）：仅 NgxMvPrecisionUpgrade=1 且当前后端为 NGX 时，
+    // 将 motion/color 共享池升格为 R16G16B16A16_UNORM；native 后端严禁升格以免影响未改动的 Ffx12Backend。
+    D3D11_TEXTURE2D_DESC mv16_texture_desc {};
+    bool mv16_upgraded_attempt = false;
+    if (g_config.ngx_mv_precision_upgrade &&
+        ffx12::backend() == ffx12::BackendKind::Ngx &&
+        effective_desc != nullptr)
+    {
+        const mv_precision::TextureCandidateDesc cand {
+            effective_desc->Width,
+            effective_desc->Height,
+            effective_desc->MipLevels,
+            effective_desc->ArraySize,
+            static_cast<std::uint32_t>(effective_desc->Format),
+            effective_desc->SampleDesc.Count,
+            static_cast<std::uint32_t>(effective_desc->Usage),
+            effective_desc->BindFlags,
+            effective_desc->CPUAccessFlags,
+            effective_desc->MiscFlags,
+        };
+        if (mv_precision::is_upgrade_candidate(cand))
+        {
+            mv16_texture_desc = *effective_desc;
+            mv16_texture_desc.Format = DXGI_FORMAT_R16G16B16A16_UNORM;
+            effective_desc = &mv16_texture_desc;
+            mv16_upgraded_attempt = true;
+        }
+    }
+#endif
     // 用独立 bool 记录"格式被 native_ldr 改写过"，不能再靠 effective_desc != desc 判断：
     // 零拷贝注入也会让 create_desc != effective_desc，那个指针比较会把注入当成格式改写、
     // 多打一条 native_ldr_final_target_created 假日志（日志口径必须自洽，AGENTS.md §五.6）。
@@ -18206,6 +18357,22 @@ HRESULT STDMETHODCALLTYPE hooked_create_texture_2d(ID3D11Device *device, const D
         }
     }
     HRESULT result = g_original_create_texture_2d(device, create_desc, initial_data, texture);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    if (mv16_upgraded_attempt && FAILED(result))
+    {
+        // 升格创建失败（驱动/显存等）：按升格前的原 desc 原样重试一次，绝不把失败暴露给游戏（fail-open）。
+        const HRESULT upgraded_hr = result;
+        result = g_original_create_texture_2d(device, desc, initial_data, texture);
+        mv16_upgraded_attempt = false;
+        const std::uint32_t n = g_mv16_fallback_logged.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8u)
+        {
+            LOG_WARN(blog::cat::core, "ngx_mv_precision_upgrade fallback=original count=" + std::to_string(n) +
+                " size=" + std::to_string(desc->Width) + "x" + std::to_string(desc->Height) +
+                " hr=" + hex64(static_cast<std::uint64_t>(static_cast<std::uint32_t>(upgraded_hr))));
+        }
+    }
+#endif
     if ((zc_injected || zc_out_injected) && FAILED(result))
     {
         // 注入本身失败（驱动不支持该组合 / 资源不足）：必须按**原 desc** 原样重试一次，
@@ -18274,6 +18441,64 @@ HRESULT STDMETHODCALLTYPE hooked_create_texture_2d(ID3D11Device *device, const D
                 LOG_DEBUG(blog::cat::core, zc_line);
         }
     }
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    if (SUCCEEDED(result) && texture != nullptr && *texture != nullptr)
+    {
+        ID3D11Texture2D *created_texture = *texture;
+        const std::uint64_t created_ptr = reinterpret_cast<std::uint64_t>(created_texture);
+        if (mv16_upgraded_attempt)
+        {
+            std::size_t slot = 0u;
+            bool token_attached = false;
+            if (mv_precision_tracker().insert(created_ptr, slot))
+            {
+                // 纹理已按 R16G16B16A16_UNORM 创建成功：只要登记成功就必须保留 tracked=1，
+                // 否则后续 SRV/RTV/UAV 格式重映射会失效。令牌仅负责提前回收槽位；
+                // 挂接失败时 disarm 并保持登记（由非升格路径的 erase_ptr 兜底防地址复用）。
+                auto *token = new (std::nothrow) Mv16TrackToken(slot, created_ptr);
+                if (token != nullptr)
+                {
+                    const HRESULT pd_hr = created_texture->SetPrivateDataInterface(k_mv16_track_token_guid, token);
+                    if (FAILED(pd_hr))
+                        token->disarm();
+                    else
+                        token_attached = true;
+                    token->Release();
+                }
+                const std::uint32_t n = g_mv16_upgraded_logged.fetch_add(1, std::memory_order_relaxed) + 1;
+                const std::string line = "ngx_mv_precision_upgrade upgraded index=" + std::to_string(n) +
+                    " size=" + std::to_string(mv16_texture_desc.Width) + "x" + std::to_string(mv16_texture_desc.Height) +
+                    " fmt=23->11 slot=" + std::to_string(slot) + " tracked=1" +
+                    " token=" + (token_attached ? "1" : "0") +
+                    " ptr=" + hex64(created_ptr);
+                if (n <= 16u)
+                    LOG_INFO(blog::cat::core, line);
+                else
+                    LOG_DEBUG(blog::cat::core, line);
+            }
+            else
+            {
+                // 满表闭环（>256 槽）：绝不把未登记的 R16G16B16A16_UNORM 纹理交给游戏，
+                // 立即释放并以原始 desc 重建（fail-open），且不输出本张的 upgraded 日志。
+                created_texture->Release();
+                *texture = nullptr;
+                result = g_original_create_texture_2d(device, desc, initial_data, texture);
+                const std::uint32_t n = g_mv16_fallback_logged.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 8u)
+                {
+                    LOG_WARN(blog::cat::core, "ngx_mv_precision_upgrade fallback=tracker_full count=" + std::to_string(n) +
+                        " size=" + std::to_string(desc->Width) + "x" + std::to_string(desc->Height) +
+                        " hr=" + hex64(static_cast<std::uint64_t>(static_cast<std::uint32_t>(result))));
+                }
+            }
+        }
+        else if (g_config.ngx_mv_precision_upgrade)
+        {
+            // 地址复用防护：非升格创建成功时若命中旧指针，立即清除残留登记。
+            mv_precision_tracker().erase_ptr(created_ptr);
+        }
+    }
+#endif
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     // ---- 输出零拷贝标记留痕（2026-11-28，Stage 2；**只在诊断构建**）----
     // 为什么只在诊断构建：验收口径要求发布 DLL 里检索不到 `zc_out_mark`（诊断串不占发布体积、
@@ -18476,6 +18701,119 @@ HRESULT STDMETHODCALLTYPE hooked_create_compute_shader(ID3D11Device *device, con
     return hr;
 }
 
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+HRESULT STDMETHODCALLTYPE hooked_create_srv(ID3D11Device *device, ID3D11Resource *resource, const D3D11_SHADER_RESOURCE_VIEW_DESC *desc, ID3D11ShaderResourceView **srv)
+{
+    if (desc != nullptr &&
+        mv_precision_tracker().contains(reinterpret_cast<std::uint64_t>(resource)))
+    {
+        const mv_precision::ViewRemapAction action =
+            mv_precision::decide_view_remap(static_cast<std::uint32_t>(desc->Format));
+        if (action == mv_precision::ViewRemapAction::RemapToR16Unorm)
+        {
+            D3D11_SHADER_RESOURCE_VIEW_DESC fixed = *desc;
+            fixed.Format = DXGI_FORMAT_R16G16B16A16_UNORM;
+            const HRESULT hr = g_original_create_srv(device, resource, &fixed, srv);
+            if (FAILED(hr))
+            {
+                const std::uint32_t n = g_mv16_view_fail_logged.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 8u)
+                {
+                    LOG_WARN(blog::cat::core, "ngx_mv_precision_upgrade view_fail kind=SRV count=" + std::to_string(n) +
+                        " hr=" + hex64(static_cast<std::uint64_t>(static_cast<std::uint32_t>(hr))) +
+                        " fmt=" + std::to_string(static_cast<std::uint32_t>(desc->Format)));
+                }
+            }
+            return hr;
+        }
+        if (action == mv_precision::ViewRemapAction::UnexpectedFormat)
+        {
+            const std::uint32_t n = g_mv16_unexpected_view_logged.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 8u)
+            {
+                LOG_WARN(blog::cat::core, "ngx_mv_precision_upgrade unexpected_view kind=SRV count=" + std::to_string(n) +
+                    " fmt=" + std::to_string(static_cast<std::uint32_t>(desc->Format)));
+            }
+        }
+    }
+    return g_original_create_srv(device, resource, desc, srv);
+}
+
+HRESULT STDMETHODCALLTYPE hooked_create_uav(ID3D11Device *device, ID3D11Resource *resource, const D3D11_UNORDERED_ACCESS_VIEW_DESC *desc, ID3D11UnorderedAccessView **uav)
+{
+    if (desc != nullptr &&
+        mv_precision_tracker().contains(reinterpret_cast<std::uint64_t>(resource)))
+    {
+        const mv_precision::ViewRemapAction action =
+            mv_precision::decide_view_remap(static_cast<std::uint32_t>(desc->Format));
+        if (action == mv_precision::ViewRemapAction::RemapToR16Unorm)
+        {
+            D3D11_UNORDERED_ACCESS_VIEW_DESC fixed = *desc;
+            fixed.Format = DXGI_FORMAT_R16G16B16A16_UNORM;
+            const HRESULT hr = g_original_create_uav(device, resource, &fixed, uav);
+            if (FAILED(hr))
+            {
+                const std::uint32_t n = g_mv16_view_fail_logged.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 8u)
+                {
+                    LOG_WARN(blog::cat::core, "ngx_mv_precision_upgrade view_fail kind=UAV count=" + std::to_string(n) +
+                        " hr=" + hex64(static_cast<std::uint64_t>(static_cast<std::uint32_t>(hr))) +
+                        " fmt=" + std::to_string(static_cast<std::uint32_t>(desc->Format)));
+                }
+            }
+            return hr;
+        }
+        if (action == mv_precision::ViewRemapAction::UnexpectedFormat)
+        {
+            const std::uint32_t n = g_mv16_unexpected_view_logged.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 8u)
+            {
+                LOG_WARN(blog::cat::core, "ngx_mv_precision_upgrade unexpected_view kind=UAV count=" + std::to_string(n) +
+                    " fmt=" + std::to_string(static_cast<std::uint32_t>(desc->Format)));
+            }
+        }
+    }
+    return g_original_create_uav(device, resource, desc, uav);
+}
+
+HRESULT STDMETHODCALLTYPE hooked_create_rtv(ID3D11Device *device, ID3D11Resource *resource, const D3D11_RENDER_TARGET_VIEW_DESC *desc, ID3D11RenderTargetView **rtv)
+{
+    if (desc != nullptr &&
+        mv_precision_tracker().contains(reinterpret_cast<std::uint64_t>(resource)))
+    {
+        const mv_precision::ViewRemapAction action =
+            mv_precision::decide_view_remap(static_cast<std::uint32_t>(desc->Format));
+        if (action == mv_precision::ViewRemapAction::RemapToR16Unorm)
+        {
+            D3D11_RENDER_TARGET_VIEW_DESC fixed = *desc;
+            fixed.Format = DXGI_FORMAT_R16G16B16A16_UNORM;
+            const HRESULT hr = g_original_create_rtv(device, resource, &fixed, rtv);
+            if (FAILED(hr))
+            {
+                const std::uint32_t n = g_mv16_view_fail_logged.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 8u)
+                {
+                    LOG_WARN(blog::cat::core, "ngx_mv_precision_upgrade view_fail kind=RTV count=" + std::to_string(n) +
+                        " hr=" + hex64(static_cast<std::uint64_t>(static_cast<std::uint32_t>(hr))) +
+                        " fmt=" + std::to_string(static_cast<std::uint32_t>(desc->Format)));
+                }
+            }
+            return hr;
+        }
+        if (action == mv_precision::ViewRemapAction::UnexpectedFormat)
+        {
+            const std::uint32_t n = g_mv16_unexpected_view_logged.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 8u)
+            {
+                LOG_WARN(blog::cat::core, "ngx_mv_precision_upgrade unexpected_view kind=RTV count=" + std::to_string(n) +
+                    " fmt=" + std::to_string(static_cast<std::uint32_t>(desc->Format)));
+            }
+        }
+    }
+    return g_original_create_rtv(device, resource, desc, rtv);
+}
+#endif
+
 HRESULT STDMETHODCALLTYPE hooked_create_sampler_state(
     ID3D11Device *device, const D3D11_SAMPLER_DESC *desc, ID3D11SamplerState **sampler_state)
 {
@@ -18506,6 +18844,14 @@ void install_device_hooks(ID3D11Device *device)
         g_original_create_compute_shader = reinterpret_cast<create_compute_shader_fn>(vtable[k_idx_device_create_compute_shader]);
     if (g_original_create_sampler_state == nullptr)
         g_original_create_sampler_state = reinterpret_cast<create_sampler_state_fn>(vtable[k_idx_device_create_sampler_state]);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    if (g_original_create_srv == nullptr)
+        g_original_create_srv = reinterpret_cast<create_srv_fn>(vtable[k_idx_device_create_srv]);
+    if (g_original_create_uav == nullptr)
+        g_original_create_uav = reinterpret_cast<create_uav_fn>(vtable[k_idx_device_create_uav]);
+    if (g_original_create_rtv == nullptr)
+        g_original_create_rtv = reinterpret_cast<create_rtv_fn>(vtable[k_idx_device_create_rtv]);
+#endif
 
     std::vector<std::pair<std::size_t, void *>> patches {
         { k_idx_device_create_pixel_shader, reinterpret_cast<void *>(&hooked_create_pixel_shader) },
@@ -18526,6 +18872,14 @@ void install_device_hooks(ID3D11Device *device)
     {
         patches.emplace_back(k_idx_device_create_sampler_state, reinterpret_cast<void *>(&hooked_create_sampler_state));
     }
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    if (need_mv_precision_view_hooks())
+    {
+        patches.emplace_back(k_idx_device_create_srv, reinterpret_cast<void *>(&hooked_create_srv));
+        patches.emplace_back(k_idx_device_create_uav, reinterpret_cast<void *>(&hooked_create_uav));
+        patches.emplace_back(k_idx_device_create_rtv, reinterpret_cast<void *>(&hooked_create_rtv));
+    }
+#endif
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
     patches.emplace_back(k_idx_device_create_compute_shader, reinterpret_cast<void *>(&hooked_create_compute_shader));
 #endif
@@ -18538,6 +18892,14 @@ void install_device_hooks(ID3D11Device *device)
             extended_patches.emplace_back(k_idx_device_create_texture_2d, reinterpret_cast<void *>(&hooked_create_texture_2d));
         if (need_create_sampler_hook())
             extended_patches.emplace_back(k_idx_device_create_sampler_state, reinterpret_cast<void *>(&hooked_create_sampler_state));
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+        if (need_mv_precision_view_hooks())
+        {
+            extended_patches.emplace_back(k_idx_device_create_srv, reinterpret_cast<void *>(&hooked_create_srv));
+            extended_patches.emplace_back(k_idx_device_create_uav, reinterpret_cast<void *>(&hooked_create_uav));
+            extended_patches.emplace_back(k_idx_device_create_rtv, reinterpret_cast<void *>(&hooked_create_rtv));
+        }
+#endif
         auto patch_extended_interface = [&](REFIID interface_id, const char *interface_name)
         {
             IUnknown *extended = nullptr;
@@ -20743,6 +21105,10 @@ void initialize()
     LOG_INFO(blog::cat::core, "Dx11FsrBridge active pid=" + std::to_string(GetCurrentProcessId()));
     blog::log_effective_config();
     sampler_mip_bias::configure(g_config.sampler_mip_bias_cfg, &sampler_mip_bias_log_sink);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    if (g_config.ngx_mv_precision_upgrade)
+        LOG_INFO(blog::cat::config, "ngx_mv_precision_upgrade enabled=1 fmt=23->11");
+#endif
     if (g_config.volumetric_cloud_unlock)
     {
         volumetric_cloud_unlock::install(

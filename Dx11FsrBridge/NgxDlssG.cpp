@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "BridgeLogger.h"
+#include "MvPrecisionUpgrade.h"
 #include "Ngx12Backend.h"
 // 2026-12-20（Stage B）：on_upscale_submit(const void *input, ...) 由桥主文件传入
 // &sdk_in（类型为 ffx12::FrameInput）。Ffx12Backend.h 是既有头，仅用于读取 POD 字段
@@ -3323,7 +3324,8 @@ bool dispatch_cloth_depth_repair(ID3D11DeviceContext *ctx, ID3D11Device *dev,
         dd.Format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
     const bool motion_fmt_ok =
         md.Format == DXGI_FORMAT_R10G10B10A2_TYPELESS ||
-        md.Format == DXGI_FORMAT_R10G10B10A2_UNORM;
+        md.Format == DXGI_FORMAT_R10G10B10A2_UNORM ||
+        md.Format == DXGI_FORMAT_R16G16B16A16_UNORM;
     if (!depth_fmt_ok || !motion_fmt_ok)
     {
         if (dd.Width == w && dd.Height == h && md.Width == w && md.Height == h)
@@ -3579,7 +3581,10 @@ bool dispatch_cloth_depth_repair(ID3D11DeviceContext *ctx, ID3D11Device *dev,
                               DXGI_FORMAT_X32_TYPELESS_G8X24_UINT, local_stencil_srv))
         return false;
     if (!ensure_cloth_raw_srv(dev, g_cloth_motion_srvs, raw_motion,
-                              DXGI_FORMAT_R10G10B10A2_UNORM, local_motion_srv))
+                              static_cast<DXGI_FORMAT>(
+                                  mv_precision::resolved_r10_or_r16_srv_format(
+                                      static_cast<std::uint32_t>(md.Format))),
+                              local_motion_srv))
         return false;
 
     ClothDepthCsStateGuard guard;
@@ -5931,10 +5936,25 @@ void on_upscale_submit(const void *input, void *context) noexcept
         flip_d3d11_device && local_flipped_depth_d11 && local_flipped_motion_d11 &&
         local_flipped_motion_uav && snap_rw > 0u && snap_rh > 0u)
     {
-        (void)dispatch_dequant_mv(static_cast<ID3D11DeviceContext *>(context),
-                                  flip_d3d11_device.Get(), local_flipped_depth_d11.Get(),
-                                  local_flipped_motion_d11.Get(), local_flipped_motion_uav.Get(),
-                                  cd, snap_rw, snap_rh, snap.pool_epoch);
+        bool skip_dequant_mv16 = false;
+        if (fi != nullptr && fi->motion != nullptr)
+        {
+            D3D11_TEXTURE2D_DESC md {};
+            fi->motion->GetDesc(&md);
+            skip_dequant_mv16 = mv_precision::is_upgraded_motion_format(static_cast<std::uint32_t>(md.Format));
+        }
+        if (skip_dequant_mv16)
+        {
+            NGX_DLSSG_LOG_ONCE(2, dlssg_mv_dequant_skipped_mv16,
+                               "ngx_dlssg mv_dequant_skipped reason=mv16_unorm");
+        }
+        else
+        {
+            (void)dispatch_dequant_mv(static_cast<ID3D11DeviceContext *>(context),
+                                      flip_d3d11_device.Get(), local_flipped_depth_d11.Get(),
+                                      local_flipped_motion_d11.Get(), local_flipped_motion_uav.Get(),
+                                      cd, snap_rw, snap_rh, snap.pool_epoch);
+        }
     }
 
     // slSetTagForFrame（depth/motion/hudless，仅当 HUDLess 有效；ResourceTag 数组）。

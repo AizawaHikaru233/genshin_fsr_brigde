@@ -3062,7 +3062,7 @@ static bool want_pq_linear_chain(ID3D11Device *dev, DXGI_FORMAT color_fmt, DXGI_
 {
     return g_pq_chain.load(std::memory_order_relaxed) &&
            g_swapchain_hdr_state.load(std::memory_order_acquire) == 2u &&
-           is_r10_color_format(color_fmt) &&
+           (is_r10_color_format(color_fmt) || color_fmt == DXGI_FORMAT_R16G16B16A16_UNORM) &&
            is_r10_color_format(output_fmt) &&
            ngxshaders::ensure_pq_shaders(dev, g_use_reactive, &log_ngx_error);
 }
@@ -5257,7 +5257,9 @@ static bool ensure_motion_src_srv(const ffx12::FrameInput &in, NgxInstance &inst
     D3D11_TEXTURE2D_DESC mdd {};
     in.motion->GetDesc(&mdd);
     D3D11_SHADER_RESOURCE_VIEW_DESC srv {};
-    srv.Format        = DXGI_FORMAT_R10G10B10A2_UNORM;   // 固定
+    srv.Format        = (mdd.Format == DXGI_FORMAT_R16G16B16A16_UNORM)
+        ? DXGI_FORMAT_R16G16B16A16_UNORM
+        : DXGI_FORMAT_R10G10B10A2_UNORM;
     srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
     srv.Texture2D.MipLevels = 1;
     // 2026-12-04（37a）：hr 是区分「格式/族不支持」与「设备/资源状态异常」的唯一线索，此前
@@ -5304,7 +5306,9 @@ static bool ensure_color_src_srv(ID3D11Texture2D *color, const D3D11_TEXTURE2D_D
     }
 
     D3D11_SHADER_RESOURCE_VIEW_DESC srv {};
-    srv.Format              = DXGI_FORMAT_R10G10B10A2_UNORM;
+    srv.Format              = (cdesc.Format == DXGI_FORMAT_R16G16B16A16_UNORM)
+        ? DXGI_FORMAT_R16G16B16A16_UNORM
+        : DXGI_FORMAT_R10G10B10A2_UNORM;
     srv.ViewDimension       = D3D11_SRV_DIMENSION_TEXTURE2D;
     srv.Texture2D.MipLevels = 1;
     const HRESULT srv_hr = g_device->CreateShaderResourceView(color, &srv, slot->srv.GetAddressOf());

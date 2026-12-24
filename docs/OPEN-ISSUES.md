@@ -6,7 +6,7 @@
 > 条目关闭后直接删除；要留结论就移入文末「已解决」，并注明解决它的提交。
 > **章节号一经分配不再复用** —— 条目删除后编号留空（例如 13 之后直接是 16），因为代码注释按编号引用，重编号会让旧注释指向错误条目。
 
-最后更新：2026-12-21
+最后更新：2026-12-24
 
 > 本文用 E0–E3 标注证据强度：E0 静态阅读 / E1 离线可复现实验 / E2 实机运行日志 / E3 玩家侧反馈。
 
@@ -221,6 +221,30 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 **推进需要什么**：1) 先决定是否做 `.dds↔.gdds` 回退并准备真实 GDDS 样本；2) 做 GPU 计数器/同分辨率 A/B 证明性能后果；3) 多设备/淘汰/observe 回归按需补 E2；4) 评估 `ActiveRemove` 重复扫描与 `EnqueueLoad` 早退终态是否单独改；5) 如需验证 `[stat]`，先找到可正常退出的测试路径。
 
 **相关代码位置**：`TextureLoader/TextureLoader.cpp`（`ReplacementEntry::load_states`、`FindLoadState` / `LoadStateBlocksDevice` / `SetLoadState`、`ExecuteLoadTask`、`HookCreateTexture2D`、`HookSetShaderResourcesCommon`、`EnqueueLoad`）、`TextureLoader/mod_ini.cpp`、`TextureLoader/dds_loader.cpp`、`TextureLoader/ARCHITECTURE.md`。
+
+---
+
+## 23. `NgxMvPrecisionUpgrade`（NGX 专用 16-bit MV/RT 池精度升格，opt-in 默认 `0`）：HDR10 + `Ngx12Backend` + DLSS-G 路径已通过 E2，SDR / D3D11 NGX / 关闭分支仍待实机覆盖
+
+**现状**：2026-12-24 落地 NGX 专用 opt-in 配置键 `NgxMvPrecisionUpgrade`（默认 `0` = 关；`[Dx11FsrBridge]` 段内读取；`Dx11FsrBridge/Dx11FsrBridge.package.ini` 第四节 NGX 专用；`scripts/Deploy-Bridge.ps1` 走 `Set-IniValueIfMissing` 在 live ini 与 default_config 双侧补默认 `0`，不覆盖用户手改）。仅在 `DX11FSRBRIDGE_ENABLE_NGX` 编译守卫内生效，且运行期要求 `ffx12::backend() == ffx12::BackendKind::Ngx`（`Ffx12Backend=native` 或非 RTX `auto` 永不升格；`Dx11FsrBridge/Ffx12Backend.cpp` 零改动）。开启时在 `ID3D11Device::CreateTexture2D` 将原神 motion/color 共享池（`DXGI_FORMAT_R10G10B10A2_TYPELESS`、`bind=0x28(SRV|RT)`、`misc=0`、默认 usage、`cpu=0`、1 mip / 1 array / 1 sample、`w>=640 && h>=360`）升格为 `DXGI_FORMAT_R16G16B16A16_UNORM (11)`，通过 `CreateSRV/UAV/RTV` 钩子（vtable 槽位 7/8/9）把 `23/24` 视图重映射为 `11`；`Mv16TrackToken`（`SetPrivateDataInterface` 无锁令牌）随纹理销毁回收 256 槽登记表，满表（`insert` 失败）与创建失败均按原始 `desc` 重建 fail-open。`NgxDlssG` 检测到 `fmt=11` motion 时跳过 10-bit `kDequantMvHlsl`（`ngx_dlssg mv_dequant_skipped reason=mv16_unorm`）。`Ngx12Backend` / `NgxBackend` / `NgxDlssG` 均已适配 `fmt=11`。
+
+**已实测（E1 / E2）**：
+- **E1**：六道离线门禁 G1–G6 全绿；`DX11FSRBRIDGE_ENABLE_NGX=OFF` 独立构建 0 错误 / 0 未引用符号告警；`MvPrecisionUpgradeTest` 与 `Ngx12BackendTest` 通过；独立前置审核与独立代码审核均为 `PASS_WITH_NOTES`（`§3.6` 九项全 `PASS`）。
+- **E2（2026-12-24，RTX 4070 SUPER，4K HDR10，`NgxMvPrecisionUpgrade=1`，`NgxDlssg=on`，`9,216` dispatches）**：`ngx_mv_precision_upgrade enabled=1 fmt=23->11`；跨 2 个场景共升格 8 张纹理（6×3840×2160 + 2×1920×1080，全部 `tracked=1 token=1`）；场景切换回收槽位 1/3 并被新纹理复用（验证无锁 CAS 回收与 ABA 安全）；`fallback=original` / `fallback=tracker_full` / `view_fail` / `unexpected_view` 均为 0；`fsr2_id_sig fmts=c11/d19/m11/o0_48/o1_23`；`ngx12_core create_feature ok=1`；`ngx_dlssg mv_dequant_skipped reason=mv16_unorm` 生效；`dlssg_camera_hook_stats native_faults=0`；`sl_shutdown_before_exit res=0`；画面正常。
+- **原型轮 16-bit 精度自证（E2）**：开启同机制升格后读回统计角色与世界 `off10_pct=98.8%~99.2%`、`mean_err10=0.331~0.346`，连续 1-LSB 16-bit 步进；DLSS-G Visualizer `Test - Depth/MVec Alignment` 确认角色网格状假边缘消失。
+
+**仍待解决 / 未验证**：
+1. **SDR 会话与 D3D11 `NgxBackend` / 纯 DLSS SR 路径未做 E2**：当前 E2 仅覆盖 4K HDR10 + `Ngx12Backend` + DLSS-G 路径；SDR（`NgxPqChain` 自动旁路）与 `NgxDlssg=off`（含 D3D11 `NgxBackend`）仅有 E1 单测/审核覆盖，缺实机 E2。
+2. **`NgxMvPrecisionUpgrade=0` 默认关闭分支回归局未单独跑**：E1 已验证 `=0` 时不挂槽位 `7/8/9`、不进入升格分支；本轮部署测试只跑了 `=1`，缺一局 `=0` 实机回归确认零异常。
+3. **显存成本与长跑稳定性未量化**：4K 下 `fmt=23` (4 B/px) → `fmt=11` (8 B/px) 约增加 ~200 MB 显存（估算，非实测）；未做长会话显存曲线观测，也未做 PresentMon A/B（不得声称帧率收益）。
+4. **已知 MINOR（不阻塞放行）**：三类视图钩子共用 `g_mv16_view_fail_logged` / `g_mv16_unexpected_view_logged` 前 8 条配额；`NgxDlssG` 在 `dispatch_dequant_mv` 门控内每帧调 1 次 `fi->motion->GetDesc(&md)`；诊断构建下极罕见 `tracker_full` 分支未复位 `effective_desc = desc`；`SetPrivateDataInterface` 失败保持 `tracked=1` 时若释放地址被非 `CreateTexture2D` 资源复用并请求 `R10G10B10A2` 视图存在理论误重映射风险；未改动 `Ffx12Backend.cpp` 的 `g_backend` 为非原子既有变量（依赖 `route_from_d3d11_device` 先于 RT 池创建的时序）；`NgxMvPrecisionUpgrade=1` 且 `Ffx12Backend=native` 时仍挂空转钩子（运行期严格拒绝升格）。
+
+**推进需要什么**：
+1. 补跑 SDR 会话、纯 DLSS SR（`NgxDlssg=off`，含 D3D11 `NgxBackend`）实机 E2，以及 `NgxMvPrecisionUpgrade=0` 回归局。
+2. 视上述 E2 结果再评估是否将默认值由 `0` 调整为 `1`（需先有 SDR / D3D11 NGX / 长跑与显存观测数据）。
+3. 若后续处理 MINOR，可在不改动 `Ffx12Backend.cpp` 的前提下拆分三类视图的限频日志计数、缓存 motion 格式、诊断分支 `tracker_full` 复位 `effective_desc = desc`。
+
+**相关代码位置**：`Dx11FsrBridge/MvPrecisionUpgrade.h`、`Dx11FsrBridge/MvPrecisionUpgradeTest.cpp`、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`mv_precision_tracker`、`Mv16TrackToken`、`hooked_create_texture_2d`、`hooked_create_srv`/`hooked_create_uav`/`hooked_create_rtv`、`need_mv_precision_view_hooks`、`load_config`）、`Dx11FsrBridge/Ngx12Backend.h`、`Dx11FsrBridge/Ngx12Backend.cpp`、`Dx11FsrBridge/Ngx12BackendTest.cpp`、`Dx11FsrBridge/NgxDlssG.cpp`、`Dx11FsrBridge/NgxBackend.cpp`、`Dx11FsrBridge/Dx11FsrBridge.package.ini`、`scripts/Deploy-Bridge.ps1`。
 
 ---
 
