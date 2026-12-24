@@ -72,9 +72,10 @@ $routes = @()
 #      掐断该功能的现场样本通道；键缺失时代码内建缺省 0，故不写也安全。
 #    · RenderScaleScales —— 9 档自定义渲染精度（可经 ini 或安装器修改）；绝不能每次部署写死默认值盖子用户自定义，
 #      仅当目标 ini 缺失该键时由 Set-IniValueIfMissing 补写默认 0.5,0.6,0.7,0.8,0.9,1.0,1.2,1.5,2.0。
-#    · NgxReflex / NgxDlssg —— NGX 侧开关键（NgxReflex 默认 on，NgxDlssg 默认 off）：写死会抹掉用户手改的 on/boost；与
-#      RenderScaleScales 相同改用 Set-IniValueIfMissing（沿用既有全文件扫键实现：目标 ini 已有该键即不动，
-#      缺键才补写默认值到 [Dx11FsrBridge] 段）；当前例外为 NgxReflex（默认 on）与 NgxDlssg（默认 off）两项。
+#    · NgxReflex / NgxDlssg / NgxMvPrecisionUpgrade —— NGX 侧开关键（NgxReflex 默认 on，NgxDlssg 默认 off，
+#      NgxMvPrecisionUpgrade 默认 0）：写死会抹掉用户手改的值；与 RenderScaleScales 相同改用 Set-IniValueIfMissing
+#      （沿用既有全文件扫键实现：目标 ini 已有该键即不动，缺键才补写默认值到 [Dx11FsrBridge] 段）；
+#      当前例外为 NgxReflex（默认 on）、NgxDlssg（默认 off）与 NgxMvPrecisionUpgrade（默认 0）三项。
 $configValues = [ordered]@{
     # ---- 1. 核心功能 / Core features ----
     'Enabled'                   = '1'
@@ -339,6 +340,7 @@ foreach ($route in $routes) {
         Set-IniValueIfMissing -Path $ini -Key 'RenderScaleScales' -Value '0.5,0.6,0.7,0.8,0.9,1.0,1.2,1.5,2.0'
         Set-IniValueIfMissing -Path $ini -Key 'NgxReflex' -Value 'on'
         Set-IniValueIfMissing -Path $ini -Key 'NgxDlssg' -Value 'off'
+        Set-IniValueIfMissing -Path $ini -Key 'NgxMvPrecisionUpgrade' -Value '0'
         $added = Add-LogSection -Path $ini
         # 重置模板同步（否则 FufuLauncher 的 reset_file 会把配置打回没有探针的版本）
         if (Test-Path -LiteralPath $defIni) {
@@ -347,6 +349,7 @@ foreach ($route in $routes) {
             Set-IniValueIfMissing -Path $defIni -Key 'RenderScaleScales' -Value '0.5,0.6,0.7,0.8,0.9,1.0,1.2,1.5,2.0'
             Set-IniValueIfMissing -Path $defIni -Key 'NgxReflex' -Value 'on'
             Set-IniValueIfMissing -Path $defIni -Key 'NgxDlssg' -Value 'off'
+            Set-IniValueIfMissing -Path $defIni -Key 'NgxMvPrecisionUpgrade' -Value '0'
             [void](Add-LogSection -Path $defIni)
             $cfgNote = if ($added) { 'config 已改（含新增 [Log] 段）+ default_config 同步' } else { 'config 已改 + default_config 同步' }
         } else {

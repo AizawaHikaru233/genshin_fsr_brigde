@@ -50,6 +50,7 @@
 
 #include "BridgeLogger.h"
 #include "Ffx12Backend.h"
+#include "MvPrecisionUpgrade.h"
 #include "NgxBackend.h"
 #include "NgxDepthSrvFmt.h"
 #include "NgxFeatureGate.h"
@@ -658,6 +659,9 @@ std::uint64_t g_d11_to_d12_val = 0;
 ComPtr<ID3D12Fence> g_fence_d12_to_d11_d12;
 ComPtr<ID3D11Fence> g_fence_d12_to_d11_d11;
 std::uint64_t g_d12_to_d11_val = 0;
+// 2026-12-23（每帧双 Signal 合并为单 Signal）：g_internal_fence 仅用于低频 wait_queue_idle()
+// 排空（CreateFeature / 释放 / 失败兜底），热路径不再每帧单独 Signal；g_slot_fence_val[3]
+// 改为记录 g_fence_d12_to_d11_d12 的值（前置审核 INFO-4），用于 3 槽命令环槽位复用等待。
 std::uint64_t g_internal_val = 0;
 std::uint64_t g_slot_fence_val[3] = { 0, 0, 0 };
 
@@ -1760,7 +1764,7 @@ bool want_pq_linear_chain(ID3D11Device *dev, DXGI_FORMAT color_fmt, DXGI_FORMAT 
 {
     return g_pq_chain.load(std::memory_order_relaxed) &&
            g_swapchain_hdr_state.load(std::memory_order_acquire) == 2u &&
-           is_r10g10b10a2_family(static_cast<std::uint32_t>(color_fmt)) &&
+           mv_precision::is_pq_input_color_format(static_cast<std::uint32_t>(color_fmt)) &&
            is_r10g10b10a2_family(static_cast<std::uint32_t>(output_fmt)) &&
            ngxshaders::ensure_pq_shaders(dev, g_use_reactive, &ngx12_shader_log_cb);
 }
@@ -1856,7 +1860,8 @@ bool ensure_motion_srv(ID3D11Texture2D *motion, SrcSrvSlot **out_slot)
     D3D11_TEXTURE2D_DESC td {};
     motion->GetDesc(&td);
     D3D11_SHADER_RESOURCE_VIEW_DESC sd {};
-    sd.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+    sd.Format = static_cast<DXGI_FORMAT>(
+        mv_precision::resolved_r10_or_r16_srv_format(static_cast<std::uint32_t>(td.Format)));
     sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
     sd.Texture2D.MipLevels = 1;
     const HRESULT hr = g_d11_device->CreateShaderResourceView(motion, &sd, slot->srv.GetAddressOf());
@@ -1889,7 +1894,8 @@ bool ensure_color_srv(ID3D11Texture2D *color, SrcSrvSlot **out_slot)
     D3D11_TEXTURE2D_DESC td {};
     color->GetDesc(&td);
     D3D11_SHADER_RESOURCE_VIEW_DESC sd {};
-    sd.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+    sd.Format = static_cast<DXGI_FORMAT>(
+        mv_precision::resolved_r10_or_r16_srv_format(static_cast<std::uint32_t>(td.Format)));
     sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
     sd.Texture2D.MipLevels = 1;
     const HRESULT hr = g_d11_device->CreateShaderResourceView(color, &sd, slot->srv.GetAddressOf());
@@ -3212,9 +3218,10 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64
     ctx->Flush();
 
     // 5) 3 槽命令环：仅在该槽上轮任务尚未完成时等待（异步 GPU 流水）。
+    // 2026-12-23：槽位完成围栏复用 g_fence_d12_to_d11_d12，与 D3D12->D3D11 交接共用单次 Signal。
     const std::uint32_t slot = static_cast<std::uint32_t>(g_inst.frame_count % 3u);
     if (g_slot_fence_val[slot] != 0 &&
-        !wait_fence_value(g_internal_fence.Get(), g_slot_fence_val[slot]))
+        !wait_fence_value(g_fence_d12_to_d11_d12.Get(), g_slot_fence_val[slot]))
     {
         static std::atomic<std::uint32_t> s_slot_wait_log { 0 };
         if (allow_throttled_log(s_slot_wait_log))
@@ -3405,22 +3412,9 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64
     ID3D12CommandList *lists[] = { g_cmd_list.Get() };
     g_d12_queue->ExecuteCommandLists(1, lists);
 
-    ++g_internal_val;
-    const HRESULT sig_int_hr = g_d12_queue->Signal(g_internal_fence.Get(), g_internal_val);
-    if (FAILED(sig_int_hr))
-    {
-        static std::atomic<std::uint32_t> s_sig_int_log { 0 };
-        if (allow_throttled_log(s_sig_int_log))
-            log_line(blog::Level::Error, "ngx12_core signal_internal_fail hr=" +
-                                             hex32(static_cast<std::uint32_t>(sig_int_hr)));
-        // 2026-12-20：内部围栏信号失败时不得继续用未受围栏保护的槽位；先判设备移除，
-        // 设备仍在则等待队列排空后返回 false。
-        if (!check_and_handle_device_removed_locked())
-            (void)wait_queue_idle();
-        return false;
-    }
-    g_slot_fence_val[slot] = g_internal_val;
-
+    // 2026-12-23（单 Signal 合并）：同一 FIFO 队列 g_d12_queue 严格按提交顺序完成，
+    // 单次 Signal(g_fence_d12_to_d11_d12) 同时承担 3 槽命令环完成与 D3D12->D3D11 交接；
+    // 热路径每帧少一次内核队列 Signal（仅代码层语义，帧数收益未测前不作承诺）。
     const std::uint64_t v_out = g_d12_to_d11_val + 1;
     const HRESULT sig_out_hr = g_d12_queue->Signal(g_fence_d12_to_d11_d12.Get(), v_out);
     if (FAILED(sig_out_hr))
@@ -3436,6 +3430,8 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64
         return false;
     }
     g_d12_to_d11_val = v_out;
+    // 不变式 1：槽位完成值必须在 D3D11 Wait 之前落位，即使 Wait 失败，下帧复用同槽仍会等 v_out。
+    g_slot_fence_val[slot] = v_out;
 
     // 只要 ExecuteCommandLists 已提交且 D3D12->D3D11 共享围栏 Signal 成功，就必须无条件 Wait
     // 回 D3D11（包括 eval_rc 失败路径），防止 D3D11 下一帧覆写仍在执行的共享纹理。

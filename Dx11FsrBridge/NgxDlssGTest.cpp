@@ -6,6 +6,7 @@
 // suspend 粘滞/fatal/pool_share_failed）。断言风格与 NgxReflexTest.cpp 一致（自计数 +
 // 失败行），不引第三方框架。
 
+#include "Fsr2FamilyTakeover.h"
 #include "NgxDlssG.h"
 
 #include <cmath>
@@ -288,31 +289,29 @@ void test_precheck()
         p.runtime_version_match = false;
         CHECK_DEC(decide_precheck(p), false, PrecheckReason::RuntimeMissing, "runtime_missing");
     }
-    {
-        PrecheckInput p = good;
-        p.optiscaler_framerate_limit = true;
-        p.runtime_files_present = false;
-        p.runtime_version_match = false;
-        CHECK_DEC(decide_precheck(p), false, PrecheckReason::OptiscalerFramerateLimit,
-                  "optiscaler_framerate_limit");
-    }
-    {
-        PrecheckInput p = good;
-        p.optiscaler_fg_output_active = true;
-        p.optiscaler_framerate_limit = true;
-        p.runtime_files_present = false;
-        p.runtime_version_match = false;
-        CHECK_DEC(decide_precheck(p), false, PrecheckReason::OptiscalerFgOutput,
-                  "optiscaler_fg_output");
-    }
+    // 2026-12-23：OptiScaler.ini 的 FG/输出/限帧标志不再触发预检退让，仍遵守后续硬门禁优先级。
     {
         PrecheckInput p = good;
         p.optiscaler_fg_enabled = true;
         p.optiscaler_fg_output_active = true;
         p.optiscaler_framerate_limit = true;
+        CHECK_DEC(decide_precheck(p), true, PrecheckReason::Allow, "allow");
+
+        p = good;
+        p.optiscaler_fg_enabled = true;
+        p.optiscaler_fg_output_active = true;
+        p.optiscaler_framerate_limit = true;
         p.runtime_files_present = false;
         p.runtime_version_match = false;
-        CHECK_DEC(decide_precheck(p), false, PrecheckReason::OptiscalerFg, "optiscaler_fg");
+        CHECK_DEC(decide_precheck(p), false, PrecheckReason::RuntimeMissing, "runtime_missing");
+
+        p = good;
+        p.optiscaler_fg_enabled = true;
+        p.optiscaler_fg_output_active = true;
+        p.optiscaler_framerate_limit = true;
+        p.runtime_version_match = false;
+        CHECK_DEC(decide_precheck(p), false, PrecheckReason::RuntimeVersionMismatch,
+                  "runtime_version_mismatch");
     }
     {
         PrecheckInput p = good;
@@ -368,17 +367,21 @@ void test_precheck()
         p.external_streamline = true;
         CHECK_DEC(decide_precheck(p), false, PrecheckReason::ExternalStreamline,
                   "external_streamline");
+        // 2026-12-23：OptiScaler 三项标志不再触发预检退让；显式保留 token 映射断言。
+        CHECK(std::strcmp(precheck_reason_token(PrecheckReason::OptiscalerFg), "optiscaler_fg") == 0);
+        CHECK(std::strcmp(precheck_reason_token(PrecheckReason::OptiscalerFgOutput),
+                          "optiscaler_fg_output") == 0);
+        CHECK(std::strcmp(precheck_reason_token(PrecheckReason::OptiscalerFramerateLimit),
+                          "optiscaler_framerate_limit") == 0);
         p = good;
         p.optiscaler_fg_enabled = true;
-        CHECK_DEC(decide_precheck(p), false, PrecheckReason::OptiscalerFg, "optiscaler_fg");
+        CHECK_DEC(decide_precheck(p), true, PrecheckReason::Allow, "allow");
         p = good;
         p.optiscaler_fg_output_active = true;
-        CHECK_DEC(decide_precheck(p), false, PrecheckReason::OptiscalerFgOutput,
-                  "optiscaler_fg_output");
+        CHECK_DEC(decide_precheck(p), true, PrecheckReason::Allow, "allow");
         p = good;
         p.optiscaler_framerate_limit = true;
-        CHECK_DEC(decide_precheck(p), false, PrecheckReason::OptiscalerFramerateLimit,
-                  "optiscaler_framerate_limit");
+        CHECK_DEC(decide_precheck(p), true, PrecheckReason::Allow, "allow");
         p = good;
         p.runtime_files_present = false;
         CHECK_DEC(decide_precheck(p), false, PrecheckReason::RuntimeMissing, "runtime_missing");
@@ -388,7 +391,8 @@ void test_precheck()
                   "runtime_version_mismatch");
     }
 
-    // 2026-12-20：FGInput=dlssg 放行 OptiScaler FG/FGOutput/FramerateLimit，但不绕过更前置/更基础拒绝。
+    // 2026-12-23：OptiScaler 的 FG/输出/限帧三项标志不再触发退让（无论 optiscaler_fg_input_dlssg
+    // 取值），但 optiscaler_fg_input_dlssg 仍放行非 NVIDIA 显卡；其余硬门禁照常拒绝。
     {
         PrecheckInput p = good;
         p.optiscaler_fg_input_dlssg = true;
@@ -1825,12 +1829,12 @@ void test_dequantize_static_mv_pixel()
         CHECK(r.replaced);
     }
 
-    // 2) 静态墙面：game_mv 恰为 cam_mv ± 1.5 个 LSB → 输出 ≈ cam_mv。
+    // 2) 静态墙面：game_mv 恰为 cam_mv ± 0.75 个 LSB → 输出 ≈ cam_mv。
     {
         float m[16] {};
         make_clip_to_prev(0.04f, 0.04f, m);
         const float q1 = 4.0f * std::sqrt(0.04f) / 1023.0f;
-        const float delta = 1.5f * q1;
+        const float delta = 0.75f * q1;
         {
             const float gx = 0.04f + delta;
             const float gy = 0.04f + delta;
@@ -1865,17 +1869,62 @@ void test_dequantize_static_mv_pixel()
         CHECK(!r.replaced);
     }
 
+    // 3b) 动态伴随物体防钳死回归：err 曾被旧带钳死（err <= 旧 lo）但超出新 hi 时须完整保留 game_mv。
+    // 仅对基准 mv = 0.04f 断言 2.5*q1 > hi，不得泛化到任意 mv（如 mv = 0.001 不成立）。
+    {
+        float m[16] {};
+        make_clip_to_prev(0.04f, 0.0f, m);
+        const float q1 = 4.0f * std::sqrt(0.04f) / 1023.0f;
+        // err = 2.5*q1 > hi（仅对基准 mv = 0.04f）→ blend == 1，输出严格等于 game_mv。
+        {
+            const float gx = 0.04f + 2.5f * q1;
+            const float gy = 0.0f;
+            const MvDequantOut r =
+                dequantize_static_mv_pixel(kPixelX, kPixelY, kZ, gx, gy, m, kRenderW, kRenderH);
+            CHECK(r.x == gx);
+            CHECK(r.y == gy);
+            CHECK(!r.replaced);
+        }
+        // err = 1.5*q1 落于新带 (lo, hi) 内 → 部分混合，输出严格介于 cam_mv 与 game_mv 之间。
+        {
+            const float gx = 0.04f + 1.5f * q1;
+            const float gy = 0.0f;
+            const MvDequantOut r =
+                dequantize_static_mv_pixel(kPixelX, kPixelY, kZ, gx, gy, m, kRenderW, kRenderH);
+            CHECK(r.x > 0.04f && r.x < gx);
+            CHECK(r.replaced);
+        }
+        // err == 0：game_mv == cam_mv，输出等于 gx 但不发生替换（不得断言 replaced）。
+        {
+            const float gx = 0.04f;
+            const float gy = 0.0f;
+            const MvDequantOut r =
+                dequantize_static_mv_pixel(kPixelX, kPixelY, kZ, gx, gy, m, kRenderW, kRenderH);
+            CHECK(r.x == gx);
+            CHECK(!r.replaced);
+        }
+        // err = 3.0*q1 > hi → 完整保留 game_mv。
+        {
+            const float gx = 0.04f + 3.0f * q1;
+            const float gy = 0.0f;
+            const MvDequantOut r =
+                dequantize_static_mv_pixel(kPixelX, kPixelY, kZ, gx, gy, m, kRenderW, kRenderH);
+            CHECK(r.x == gx);
+            CHECK(!r.replaced);
+        }
+    }
+
     // 4) 过渡带单调性：err <= lo 时 blend == 0，err >= hi 时 blend == 1，带内单调过渡。
     {
         float m[16] {};
         const float cmvx = 0.04f;
         make_clip_to_prev(cmvx, 0.0f, m);
         const float q1_base = 4.0f * std::sqrt(cmvx) / 1023.0f;
-        const float step = q1_base; // 10 步覆盖 0 .. 10 个 LSB
-        const float lo_base = 3.0f * q1_base + 0.75f / kRenderW;
+        const float step = 0.25f * q1_base; // 13 步覆盖 0 .. 3.0*q1_base（含低于 lo、带内、高于 hi）
+        const float lo_base = 1.0f * q1_base + 0.35f / kRenderW;
 
         float prev_dist = 0.0f;
-        for (int k = 0; k <= 10; ++k)
+        for (int k = 0; k <= 12; ++k)
         {
             const float err = static_cast<float>(k) * step;
             const float gx = cmvx + err;
@@ -1891,9 +1940,16 @@ void test_dequantize_static_mv_pixel()
             }
         }
 
-        // err 远大于 hi（hi ≈ 5*q1 + 1.5/w）→ blend == 1，输出严格等于 game_mv。
+        // err > hi（hi ≈ 1.75*q1 + 0.75/w）：cmvx + 0.02 远大于，cmvx + 3*q1_base 严格大于（约 1.5×hi）→ blend == 1，输出严格等于 game_mv。
         {
             const float gx = cmvx + 0.02f;
+            const MvDequantOut r =
+                dequantize_static_mv_pixel(kPixelX, kPixelY, kZ, gx, 0.0f, m, kRenderW, kRenderH);
+            CHECK(r.x == gx);
+            CHECK(!r.replaced);
+        }
+        {
+            const float gx = cmvx + 3.0f * q1_base;
             const MvDequantOut r =
                 dequantize_static_mv_pixel(kPixelX, kPixelY, kZ, gx, 0.0f, m, kRenderW, kRenderH);
             CHECK(r.x == gx);
@@ -1985,8 +2041,8 @@ void test_dequantize_static_mv_pixel()
         expect_fail_open(kZ, gx, gy, m, kRenderW, -kRenderH);
     }
 
-    // 6) 量化带自洽：用 blend 起始边界 err_lo = 3*q1 + 0.75/w 反推 q1，
-    //    与理论 4*sqrt(|mv|)/1023 误差 < 1%。
+    // 6) 量化带自洽：分别用下边界 err_lo = 1.0*q1 + 0.35/w 与上边界 err_hi = 1.75*q1 + 0.75/w
+    //    反推 q1，与理论 4*sqrt(|mv|)/1023 误差均 < 1%。
     {
         const float mvs[] = { 0.001f, 0.01f, 0.04f, 0.10f };
         for (float mv : mvs)
@@ -1998,6 +2054,8 @@ void test_dequantize_static_mv_pixel()
             const float cam_ref =
                 dequantize_static_mv_pixel(kPixelX, kPixelY, kZ, mv, 0.0f, m, kRenderW, kRenderH).x;
 
+            // 下边界：out 首次偏离 cam_ref 的阈值略高于 lo（float 舍入偏差远小于 1%，由 rel < 0.01 覆盖）；
+            // err <= lo 时输出恒等于 cam_ref。
             double lo = 0.0;
             double hi = 1.5 * static_cast<double>(mv);
             for (int it = 0; it < 80; ++it)
@@ -2013,9 +2071,31 @@ void test_dequantize_static_mv_pixel()
                     lo = mid;
             }
             const double q1_inferred =
-                (hi - 0.75 / static_cast<double>(kRenderW)) / 3.0;
+                (hi - 0.35 / static_cast<double>(kRenderW)) / 1.0;
             const double rel = std::fabs(q1_inferred - q1_theory) / q1_theory;
             CHECK(rel < 0.01);
+
+            // 上边界：blend 达到 1 后 out 严格等于 game_mv，以 r.x == gx 为谓词二分搜索阈值。
+            // 注意：err == 0 时 gx == cam_mv 使谓词 r.x == gx 也为真（闭区间并非单纯假→真），
+            // 故不得在 mid == 0 写端点假断言，也不得把 r.replaced 加入谓词（blend == 1 时
+            // 输出等于 game_mv，replaced 必为 false）；err ~ hi < mv 保持 max(|cam|, |game|) == mv。
+            lo = 0.0;
+            hi = 1.5 * static_cast<double>(mv);
+            for (int it = 0; it < 80; ++it)
+            {
+                const double mid = 0.5 * (lo + hi);
+                const float gx = mv - static_cast<float>(mid);
+                const MvDequantOut r =
+                    dequantize_static_mv_pixel(kPixelX, kPixelY, kZ, gx, 0.0f, m, kRenderW, kRenderH);
+                if (r.x == gx)
+                    hi = mid;
+                else
+                    lo = mid;
+            }
+            const double q1_inferred_hi =
+                (hi - 0.75 / static_cast<double>(kRenderW)) / 1.75;
+            const double rel_hi = std::fabs(q1_inferred_hi - q1_theory) / q1_theory;
+            CHECK(rel_hi < 0.01);
         }
     }
 }
@@ -2332,6 +2412,363 @@ void test_cloth_depth_repair_pure_logic()
     }
 }
 
+// 2026-12-23（P1 多实例活性改用 Present 帧级 + 同帧次序交棒）：纯函数判据边界全覆盖。
+void test_p1_present_liveness()
+{
+    using fsr2_family_takeover::P1LivenessInput;
+    using fsr2_family_takeover::p1_candidate_is_live;
+
+    // 基线：落后 1 个 Present 帧、墙钟 50 ms、次序相反（候选晚于当前实例上一帧）
+    // ⇒ 保留 1 帧迟滞，判活跃。
+    const auto base = []() {
+        P1LivenessInput in {};
+        in.now_ms = 10000;
+        in.live_ms = 200;
+        in.stale_cap_ms = 2000;
+        in.cur_present = 100;
+        in.cand_last_seen_ms = 9950;
+        in.cand_last_present = 99;
+        in.cand_last_order = 2;
+        in.self_prev_present = 99;
+        in.self_prev_order = 1;
+        in.has_self_order = true;
+        in.cand_is_current_taker = true;
+        return in;
+    };
+
+    CHECK(p1_candidate_is_live(base()));
+
+    // 1) 从未匹配 / 时间戳在未来 ⇒ 不活跃。
+    {
+        P1LivenessInput in = base();
+        in.cand_last_seen_ms = 0;
+        CHECK(!p1_candidate_is_live(in));
+
+        in = base();
+        in.cand_last_seen_ms = in.now_ms + 1;
+        CHECK(!p1_candidate_is_live(in));
+    }
+
+    // 2) 无 Present 计数或计数回退 ⇒ 回落 200 ms 墙钟（200 保活 / 201 过期）。
+    {
+        P1LivenessInput in = base();
+        in.cur_present = 0;
+        in.cand_last_seen_ms = in.now_ms - 200;
+        CHECK(p1_candidate_is_live(in));
+        in.cand_last_seen_ms = in.now_ms - 201;
+        CHECK(!p1_candidate_is_live(in));
+    }
+    {
+        P1LivenessInput in = base();
+        in.cand_last_present = 0;
+        in.cand_last_seen_ms = in.now_ms - 200;
+        CHECK(p1_candidate_is_live(in));
+        in.cand_last_seen_ms = in.now_ms - 201;
+        CHECK(!p1_candidate_is_live(in));
+    }
+    {
+        P1LivenessInput in = base();
+        in.cur_present = 98;
+        in.cand_last_present = 99; // 计数回退（防御）
+        in.cand_last_seen_ms = in.now_ms - 200;
+        CHECK(p1_candidate_is_live(in));
+        in.cand_last_seen_ms = in.now_ms - 201;
+        CHECK(!p1_candidate_is_live(in));
+    }
+
+    // 3) 帧差 == 0（本帧已出现）⇒ 直接活跃；即使墙钟超过 stale_cap_ms、
+    //    且同帧次序条件看似不利，也不受影响。
+    {
+        P1LivenessInput in = base();
+        in.cur_present = 100;
+        in.cand_last_present = 100;
+        CHECK(p1_candidate_is_live(in));
+
+        in.cand_last_seen_ms = in.now_ms - 5000; // wall_age > stale_cap_ms
+        in.has_self_order = true;
+        in.cand_is_current_taker = true;
+        in.cand_last_order = 1;
+        in.self_prev_order = 2; // 次序条件若生效会判失活，但 diff==0 不受影响
+        CHECK(p1_candidate_is_live(in));
+    }
+
+    // 4) 帧差 == 1 的 stale_cap_ms 边界（2000 保活 / 2001 过期）。
+    {
+        P1LivenessInput in = base();
+        in.cand_last_seen_ms = in.now_ms - 2000;
+        CHECK(p1_candidate_is_live(in));
+        in.cand_last_seen_ms = in.now_ms - 2001;
+        CHECK(!p1_candidate_is_live(in));
+    }
+
+    // 5) 帧差 > 1（已错过完成帧）⇒ 直接失活，即使墙钟很小。
+    {
+        P1LivenessInput in = base();
+        in.cur_present = 101;
+        in.cand_last_present = 99; // diff == 2
+        in.cand_last_seen_ms = in.now_ms;
+        CHECK(!p1_candidate_is_live(in));
+    }
+
+    // 6) 同帧次序 0 帧交棒：上一帧候选早于当前实例绘制、候选本帧尚未出现、
+    //    候选为当前接管者且当前实例已出现 ⇒ 判失活。
+    {
+        P1LivenessInput in = base();
+        in.cand_last_order = 1;
+        in.self_prev_order = 2;
+        CHECK(!p1_candidate_is_live(in));
+
+        // 任一条件不成立都必须保持活跃（不误交棒）。
+        in = base();
+        in.cand_last_order = 3;
+        in.self_prev_order = 2; // 候选晚于当前实例
+        CHECK(p1_candidate_is_live(in));
+
+        in = base();
+        in.cand_last_order = 0; // 候选次序未知
+        in.self_prev_order = 2;
+        CHECK(p1_candidate_is_live(in));
+
+        in = base();
+        in.cand_last_order = 1;
+        in.self_prev_order = 0; // 当前实例次序未知
+        CHECK(p1_candidate_is_live(in));
+
+        in = base();
+        in.cand_last_order = 1;
+        in.self_prev_order = 2;
+        in.self_prev_present = 98; // 不同帧的次序不可比
+        CHECK(p1_candidate_is_live(in));
+
+        in = base();
+        in.cand_last_order = 1;
+        in.self_prev_order = 2;
+        in.cand_is_current_taker = false; // 候选不是当前接管者
+        CHECK(p1_candidate_is_live(in));
+
+        in = base();
+        in.cand_last_order = 1;
+        in.self_prev_order = 2;
+        in.has_self_order = false; // 无 self 上下文
+        CHECK(p1_candidate_is_live(in));
+    }
+
+    // 7) 缺省构造（全部取默认值）：从未匹配 ⇒ 不活跃；现场会话且无 Present 计数 ⇒
+    //    以默认 live_ms=200 回落墙钟（200 保活 / 201 过期）。
+    {
+        const P1LivenessInput defaults {};
+        CHECK(!p1_candidate_is_live(defaults));
+
+        P1LivenessInput in {};
+        in.now_ms = 5000;
+        in.cand_last_seen_ms = 4800;
+        CHECK(p1_candidate_is_live(in));
+        in.cand_last_seen_ms = 4799;
+        CHECK(!p1_candidate_is_live(in));
+    }
+}
+
+// 2026-12-24（重叠期 passthrough 输出备选）：UiExpectedOutputs 纯逻辑判据边界全覆盖。
+void test_ui_expected_outputs()
+{
+    using ngx_dlssg::UiExpectedOutputs;
+
+    int a = 0;
+    int b = 0;
+    int c = 0;
+    int x = 0;
+    int y = 0;
+
+    // 1) 默认构造：无主/备选，nullptr 恒不匹配，任意指针不匹配。
+    {
+        UiExpectedOutputs out {};
+        CHECK(!out.any());
+        CHECK(!out.matches(nullptr));
+        CHECK(!out.matches(&a));
+        CHECK_EQ(out.alt_count, 0u);
+        CHECK(out.primary == nullptr);
+    }
+
+    // 2) set_primary：匹配主指针、不匹配无关指针/nullptr；set_primary(nullptr) 仅清主指针。
+    {
+        UiExpectedOutputs out {};
+        out.set_primary(&a);
+        CHECK(out.any());
+        CHECK(out.matches(&a));
+        CHECK(!out.matches(&b));
+        CHECK(!out.matches(nullptr));
+        CHECK_EQ(out.alt_count, 0u);
+
+        out.set_primary(nullptr);
+        CHECK(!out.any());
+        CHECK(!out.matches(&a));
+        CHECK(!out.matches(nullptr));
+        CHECK(out.primary == nullptr);
+    }
+
+    // 3) add_alt：同时接受主/备选；无主指针仅备选时 any() 为真且只匹配备选；
+    //    set_primary(nullptr) 仅清主指针、保留已有备选。
+    {
+        UiExpectedOutputs out {};
+        out.set_primary(&a);
+        out.add_alt(&b);
+        CHECK(out.matches(&a));
+        CHECK(out.matches(&b));
+        CHECK(!out.matches(&c));
+        CHECK_EQ(out.alt_count, 1u);
+
+        UiExpectedOutputs alts_only {};
+        alts_only.add_alt(&b);
+        CHECK(alts_only.any());
+        CHECK(alts_only.primary == nullptr);
+        CHECK(alts_only.matches(&b));
+        CHECK(!alts_only.matches(&a));
+        CHECK(!alts_only.matches(nullptr));
+        CHECK_EQ(alts_only.alt_count, 1u);
+
+        UiExpectedOutputs keep_alts {};
+        keep_alts.set_primary(&a);
+        keep_alts.add_alt(&b);
+        keep_alts.set_primary(nullptr);
+        CHECK(keep_alts.any());
+        CHECK(!keep_alts.matches(&a));
+        CHECK(keep_alts.matches(&b));
+        CHECK_EQ(keep_alts.alt_count, 1u);
+    }
+
+    // 4) add_alt 忽略 nullptr、主指针重复、备选重复（alt_count 不增）。
+    {
+        UiExpectedOutputs out {};
+        out.set_primary(&a);
+        out.add_alt(nullptr);
+        CHECK_EQ(out.alt_count, 0u);
+        out.add_alt(&a);
+        CHECK_EQ(out.alt_count, 0u);
+
+        out.add_alt(&b);
+        CHECK_EQ(out.alt_count, 1u);
+        out.add_alt(&b);
+        CHECK_EQ(out.alt_count, 1u);
+        out.add_alt(nullptr);
+        CHECK_EQ(out.alt_count, 1u);
+        CHECK(out.matches(&a));
+        CHECK(out.matches(&b));
+        CHECK(!out.matches(&c));
+    }
+
+    // 5) 槽上限 kMaxAlts：满槽后加第 kMaxAlts+1 个被忽略；满槽重复插入已有项不增计数。
+    {
+        int slots[UiExpectedOutputs::kMaxAlts + 1] = {};
+        UiExpectedOutputs out {};
+        for (std::size_t i = 0; i < UiExpectedOutputs::kMaxAlts; ++i)
+        {
+            out.add_alt(&slots[i]);
+            CHECK_EQ(out.alt_count, i + 1);
+        }
+        CHECK_EQ(out.alt_count, UiExpectedOutputs::kMaxAlts);
+        CHECK(!out.matches(&slots[UiExpectedOutputs::kMaxAlts]));
+        out.add_alt(&slots[UiExpectedOutputs::kMaxAlts]);
+        CHECK_EQ(out.alt_count, UiExpectedOutputs::kMaxAlts);
+        CHECK(!out.matches(&slots[UiExpectedOutputs::kMaxAlts]));
+        for (std::size_t i = 0; i < UiExpectedOutputs::kMaxAlts; ++i)
+            CHECK(out.matches(&slots[i]));
+        out.add_alt(&slots[0]);
+        CHECK_EQ(out.alt_count, UiExpectedOutputs::kMaxAlts);
+    }
+
+    // 6) 反向顺序：先 add_alt(&x) 再 set_primary(&y)（同帧 passthrough 先于 submit）；
+    //    set_primary(&c) 仅改主指针、保留已有备选。
+    {
+        UiExpectedOutputs out {};
+        out.add_alt(&x);
+        out.set_primary(&y);
+        CHECK(out.matches(&x));
+        CHECK(out.matches(&y));
+        CHECK_EQ(out.alt_count, 1u);
+
+        out.set_primary(&c);
+        CHECK(out.matches(&c));
+        CHECK(out.matches(&x));
+        CHECK(!out.matches(&y));
+        CHECK_EQ(out.alt_count, 1u);
+    }
+
+    // 7) 整体复制快照（复制构造与默认构造后赋值，对应锁内快照锁外比较）：
+    //    修改/清空源后快照保持原匹配结果与原 alt_count。
+    {
+        UiExpectedOutputs src {};
+        src.set_primary(&a);
+        src.add_alt(&b);
+        src.add_alt(&c);
+
+        UiExpectedOutputs snap = src;
+        UiExpectedOutputs snap2 {};
+        snap2 = src;
+
+        src.clear_all();
+        src.add_alt(&x);
+        CHECK(!src.matches(&a));
+        CHECK(src.matches(&x));
+        CHECK_EQ(src.alt_count, 1u);
+
+        CHECK(snap.matches(&a));
+        CHECK(snap.matches(&b));
+        CHECK(snap.matches(&c));
+        CHECK(!snap.matches(&x));
+        CHECK(!snap.matches(nullptr));
+        CHECK_EQ(snap.alt_count, 2u);
+
+        CHECK(snap2.matches(&a));
+        CHECK(snap2.matches(&b));
+        CHECK(snap2.matches(&c));
+        CHECK(!snap2.matches(&x));
+        CHECK(!snap2.matches(nullptr));
+        CHECK_EQ(snap2.alt_count, 2u);
+    }
+
+    // 8) clear_alts：保留主指针、清空全部备选槽与计数。
+    {
+        UiExpectedOutputs out {};
+        out.set_primary(&a);
+        out.add_alt(&b);
+        out.add_alt(&c);
+        out.clear_alts();
+        CHECK(out.matches(&a));
+        CHECK(!out.matches(&b));
+        CHECK(!out.matches(&c));
+        CHECK(!out.matches(nullptr));
+        CHECK(out.any());
+        CHECK_EQ(out.alt_count, 0u);
+    }
+
+    // 9) clear_primary：仅清主指针、保留备选。
+    {
+        UiExpectedOutputs out {};
+        out.set_primary(&a);
+        out.add_alt(&b);
+        out.clear_primary();
+        CHECK(out.primary == nullptr);
+        CHECK(!out.matches(&a));
+        CHECK(out.matches(&b));
+        CHECK(out.any());
+        CHECK_EQ(out.alt_count, 1u);
+    }
+
+    // 10) clear_all：主/备选全部清空，!any() 且均不匹配。
+    {
+        UiExpectedOutputs out {};
+        out.set_primary(&a);
+        out.add_alt(&b);
+        out.clear_all();
+        CHECK(!out.any());
+        CHECK(!out.matches(nullptr));
+        CHECK(!out.matches(&a));
+        CHECK(!out.matches(&b));
+        CHECK_EQ(out.alt_count, 0u);
+        CHECK(out.primary == nullptr);
+    }
+}
+
 } // namespace
 
 int main()
@@ -2354,6 +2791,8 @@ int main()
     test_dequantize_static_mv_pixel();
     test_mfg_resolve();
     test_cloth_depth_repair_pure_logic();
+    test_p1_present_liveness();
+    test_ui_expected_outputs();
 
     std::printf("NgxDlssGTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

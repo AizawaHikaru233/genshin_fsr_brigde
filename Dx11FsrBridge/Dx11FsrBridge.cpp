@@ -43,6 +43,10 @@
 #include "VolumetricCloudUnlock.h"
 // 2026-12-19（自适应负 MipLODBias 与强制各向异性过滤）：默认双关（off / 0），正式模块。
 #include "SamplerMipBias.h"
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+// 2026-12-24（路线 A 生产化）：16-bit 运动矢量 / 颜色 RT 池精度升格纯逻辑层，仅依赖标准库。
+#include "MvPrecisionUpgrade.h"
+#endif
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
 #include "NameplateProbe.h"
 #endif
@@ -118,6 +122,11 @@ constexpr bool k_color_diagnostics_enabled = false;
 #endif
 constexpr std::size_t k_idx_device_create_buffer = 3;
 constexpr std::size_t k_idx_device_create_texture_2d = 5;
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+constexpr std::size_t k_idx_device_create_srv = 7;
+constexpr std::size_t k_idx_device_create_uav = 8;
+constexpr std::size_t k_idx_device_create_rtv = 9;
+#endif
 constexpr std::size_t k_idx_device_create_vertex_shader = 12;
 constexpr std::size_t k_idx_device_create_pixel_shader = 15;
 constexpr std::size_t k_idx_device_create_compute_shader = 18;
@@ -470,6 +479,10 @@ struct Config
     bool ffx12_zero_copy_output = false;
     // 2026-12-19（自适应负 MipLODBias 与强制各向异性过滤）：放在所有守卫之外，确保任意构型可读。
     sampler_mip_bias::Config sampler_mip_bias_cfg {};
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    // 2026-12-24（路线 A 生产化）：NGX 专用 16-bit MV/RT 池精度升格（NgxMvPrecisionUpgrade，默认 0=关）。
+    bool ngx_mv_precision_upgrade = false;
+#endif
     bool show_osd = false;
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
     bool enable_similarity_probe = false;
@@ -926,6 +939,11 @@ std::unordered_set<std::uint64_t> g_swapchain_backbuffer_resources;
 std::mutex g_hdr_composite_probe_mutex;
 std::unordered_set<std::uint64_t> g_hdr_composite_probe_signatures;
 std::atomic_uint32_t g_hdr_composite_probe_count = 0;
+// 2026-12-23（P1 多实例活性改用 Present 帧级）：仅在真实 Present 成功完成时递增的帧计数。
+// 为什么需要它：墙钟活性窗口会把已停渲、但 Present 稍晚的实例继续当作活跃，而加载/卡顿
+// 停帧又可能把仍在画的实例误判失活；改用成功完成的 Present 推进量，逐帧区分"谁还在出画"。
+// 放在 FSR2 翻译实验门控之外：所有构型都要在 Present 回调与 P1 裁决处可见。
+std::atomic<std::uint64_t> g_p1_present_epoch { 0 };
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
 std::atomic_uint64_t g_fsr2_translation_dispatch_count = 0;
 std::atomic_uint32_t g_fsr2_translation_failure_count = 0;
@@ -1124,6 +1142,11 @@ using create_vertex_shader_fn = HRESULT(STDMETHODCALLTYPE *)(ID3D11Device *, con
 using create_pixel_shader_fn = HRESULT(STDMETHODCALLTYPE *)(ID3D11Device *, const void *, SIZE_T, ID3D11ClassLinkage *, ID3D11PixelShader **);
 using create_compute_shader_fn = HRESULT(STDMETHODCALLTYPE *)(ID3D11Device *, const void *, SIZE_T, ID3D11ClassLinkage *, ID3D11ComputeShader **);
 using create_sampler_state_fn = HRESULT(STDMETHODCALLTYPE *)(ID3D11Device *, const D3D11_SAMPLER_DESC *, ID3D11SamplerState **);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+using create_srv_fn = HRESULT(STDMETHODCALLTYPE *)(ID3D11Device *, ID3D11Resource *, const D3D11_SHADER_RESOURCE_VIEW_DESC *, ID3D11ShaderResourceView **);
+using create_uav_fn = HRESULT(STDMETHODCALLTYPE *)(ID3D11Device *, ID3D11Resource *, const D3D11_UNORDERED_ACCESS_VIEW_DESC *, ID3D11UnorderedAccessView **);
+using create_rtv_fn = HRESULT(STDMETHODCALLTYPE *)(ID3D11Device *, ID3D11Resource *, const D3D11_RENDER_TARGET_VIEW_DESC *, ID3D11RenderTargetView **);
+#endif
 
 using present_fn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT);
 using vs_set_constant_buffers_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT, ID3D11Buffer *const *);
@@ -1183,6 +1206,11 @@ create_vertex_shader_fn g_original_create_vertex_shader = nullptr;
 create_pixel_shader_fn g_original_create_pixel_shader = nullptr;
 create_compute_shader_fn g_original_create_compute_shader = nullptr;
 create_sampler_state_fn g_original_create_sampler_state = nullptr;
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+create_srv_fn g_original_create_srv = nullptr;
+create_uav_fn g_original_create_uav = nullptr;
+create_rtv_fn g_original_create_rtv = nullptr;
+#endif
 present_fn g_original_present = nullptr;
 std::mutex g_swapchain_present_mutex;
 std::unordered_map<void *, present_fn> g_original_present_by_instance;
@@ -1482,6 +1510,11 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
 void apply_hdr_swapchain_force(IDXGISwapChain *swapchain);
 HRESULT STDMETHODCALLTYPE hooked_create_buffer(ID3D11Device *device, const D3D11_BUFFER_DESC *desc, const D3D11_SUBRESOURCE_DATA *initial_data, ID3D11Buffer **buffer);
 HRESULT STDMETHODCALLTYPE hooked_create_texture_2d(ID3D11Device *device, const D3D11_TEXTURE2D_DESC *desc, const D3D11_SUBRESOURCE_DATA *initial_data, ID3D11Texture2D **texture);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+HRESULT STDMETHODCALLTYPE hooked_create_srv(ID3D11Device *device, ID3D11Resource *resource, const D3D11_SHADER_RESOURCE_VIEW_DESC *desc, ID3D11ShaderResourceView **srv);
+HRESULT STDMETHODCALLTYPE hooked_create_uav(ID3D11Device *device, ID3D11Resource *resource, const D3D11_UNORDERED_ACCESS_VIEW_DESC *desc, ID3D11UnorderedAccessView **uav);
+HRESULT STDMETHODCALLTYPE hooked_create_rtv(ID3D11Device *device, ID3D11Resource *resource, const D3D11_RENDER_TARGET_VIEW_DESC *desc, ID3D11RenderTargetView **rtv);
+#endif
 HRESULT STDMETHODCALLTYPE hooked_create_vertex_shader(ID3D11Device *device, const void *shader_bytecode, SIZE_T bytecode_length, ID3D11ClassLinkage *class_linkage, ID3D11VertexShader **vertex_shader);
 HRESULT STDMETHODCALLTYPE hooked_create_pixel_shader(ID3D11Device *device, const void *shader_bytecode, SIZE_T bytecode_length, ID3D11ClassLinkage *class_linkage, ID3D11PixelShader **pixel_shader);
 HRESULT STDMETHODCALLTYPE hooked_create_compute_shader(ID3D11Device *device, const void *shader_bytecode, SIZE_T bytecode_length, ID3D11ClassLinkage *class_linkage, ID3D11ComputeShader **compute_shader);
@@ -5015,6 +5048,11 @@ void load_config()
             g_config.sampler_mip_bias_cfg.force_anisotropy = fa_parsed.value;
         }
     }
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    // 2026-12-24（路线 A 生产化）：仅 NGX 后端生效，默认 0（关）；置 1 时将 motion/color 共享池升格为 R16G16B16A16_UNORM。
+    g_config.ngx_mv_precision_upgrade =
+        GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxMvPrecisionUpgrade", 0, config_path.c_str()) != 0;
+#endif
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
     // ⚠️ 2026-09-27：ini 键 `EnableFsr2GetProcAddressShim` 的读取点与
     //   `Config::enable_fsr2_get_proc_address_shim` 字段**已删除** —— 它是**幻影键**：
@@ -9290,6 +9328,11 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_in
     if (reflex_backend)
         ngx_reflex::on_present_post(swapchain, static_cast<std::int32_t>(present_hr));
 #endif
+    // 2026-12-23（P1 多实例活性改用 Present 帧级）：仅真实完成一次呈现才推进帧计数。
+    // DXGI_PRESENT_TEST 只查询可用性、不产出新画面；失败返回同样没有完成帧 ⇒ 都不计入，
+    // 否则停帧/失败期间活性会被错误刷新，已停渲实例会继续霸占接管权。
+    if ((flags & DXGI_PRESENT_TEST) == 0 && SUCCEEDED(present_hr))
+        g_p1_present_epoch.fetch_add(1, std::memory_order_relaxed);
     // 2026-12-25（Feat #1）：纯 D3D11 回退路径 AMD Anti-Lag 2（Present 返回后由驱动插入同步延时）。
     if (ffx12::backend() == ffx12::BackendKind::Native && g_config.ffx12_antilag2 &&
         (flags & DXGI_PRESENT_TEST) == 0)
@@ -10139,7 +10182,22 @@ void STDMETHODCALLTYPE hooked_cs_set_constant_buffers(ID3D11DeviceContext *conte
 bool need_create_texture_hook()
 {
     return g_config.trace_texture_creates || g_config.native_ldr_final_target_unorm ||
-        g_config.ffx12_zero_copy;
+        g_config.ffx12_zero_copy
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+        || g_config.ngx_mv_precision_upgrade
+#endif
+        ;
+}
+
+// 2026-12-24（路线 A 生产化）：仅 NgxMvPrecisionUpgrade=1 时补挂 CreateSRV/UAV/RTV 槽位（7/8/9），
+// 默认 0 时零额外 vtable 补丁，与改动前行为逐字节等价。
+bool need_mv_precision_view_hooks()
+{
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    return g_config.ngx_mv_precision_upgrade;
+#else
+    return false;
+#endif
 }
 
 // 2026-12-04（CPU 热路径精简）：cb0 快照链（CreateBuffer / Map / Unmap / UpdateSubresource +
@@ -10645,6 +10703,7 @@ bool fsr_feature_color(const ResourceInfo &info)
     {
     case DXGI_FORMAT_R10G10B10A2_UNORM:
     case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+    case DXGI_FORMAT_R16G16B16A16_UNORM: // 路线 A 升格后的 16-bit 颜色池
     case DXGI_FORMAT_R11G11B10_FLOAT:
     case DXGI_FORMAT_R16G16B16A16_FLOAT:
     case DXGI_FORMAT_R8G8B8A8_UNORM:
@@ -10667,6 +10726,7 @@ bool fsr_feature_motion(const ResourceInfo &info)
     case DXGI_FORMAT_R8G8_UNORM:
     case DXGI_FORMAT_R10G10B10A2_UNORM: // Genshin's square-encoded MV surface
     case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+    case DXGI_FORMAT_R16G16B16A16_UNORM: // 路线 A 升格后的 16-bit motion 池
         return true;
     default:
         return false;
@@ -11807,10 +11867,12 @@ ngx_dlssg::PrecheckInput ngx_dlssg_conflict_probe()
         }
     }
 
-    // OptiScaler 冲突探测：仅在 OptiScaler.dll 已实际加载到进程时检查 ini（磁盘残留的
-    // OptiScaler.ini 不应在未加载 OptiScaler 时误触发退让）。
-    // 2026-12-20（E2 实测）：FGInput=dlssg 表示 OptiScaler 主动以桥的 Streamline DLSS-G 为输入，
-    // 此时由 decide_precheck 放行，不再因输出/限帧配置退让。
+    // 2026-12-23：NgxDlssG 不再按 OptiScaler.ini 的 Enabled/FGOutput/FramerateLimit 退让，
+    // 仅按自身 NgxDlssg 开关、NGX 后端、NVIDIA 厂商与外部 Streamline 等客观条件挂载；
+    // 避免 FGInput=auto/nofg 时残留 FGOutput=DLSSG 导致预检持续退让、停掉桥的 DLSS-G 后
+    // OptiScaler 菜单无法识别而无法切回（死锁）。保留 FGInput=dlssg|nukems 检测用于
+    // 非 NVIDIA 显卡经 OptiScaler StreamlineSpoofing 透传；用户若改用 OptiScaler 自有
+    // OptiFG 或手动启用 FGOutput=DLSSG（双 Streamline 嵌套），自行将 NgxDlssg 设为 off。
     if (GetModuleHandleW(L"OptiScaler.dll") != nullptr)
     {
         wchar_t buf[64] {};
@@ -11821,32 +11883,11 @@ ngx_dlssg::PrecheckInput ngx_dlssg_conflict_probe()
                 continue;
 
             DWORD len = GetPrivateProfileStringW(
-                L"FrameGen", L"Enabled", L"", buf, static_cast<DWORD>(std::size(buf)),
-                ini_path.c_str());
-            if (ngx_reflex::parse_optiscaler_fg_enabled(
-                    buf, static_cast<std::size_t>(len), std::size(buf)))
-                in.optiscaler_fg_enabled = true;
-
-            len = GetPrivateProfileStringW(
                 L"FrameGen", L"FGInput", L"", buf, static_cast<DWORD>(std::size(buf)),
                 ini_path.c_str());
             if (ngx_dlssg::parse_optiscaler_fg_input_dlssg(
                     buf, static_cast<std::size_t>(len), std::size(buf)))
                 in.optiscaler_fg_input_dlssg = true;
-
-            len = GetPrivateProfileStringW(
-                L"FrameGen", L"FGOutput", L"", buf, static_cast<DWORD>(std::size(buf)),
-                ini_path.c_str());
-            if (ngx_reflex::parse_optiscaler_fg_output_active(
-                    buf, static_cast<std::size_t>(len), std::size(buf)))
-                in.optiscaler_fg_output_active = true;
-
-            len = GetPrivateProfileStringW(
-                L"Framerate", L"FramerateLimit", L"0", buf,
-                static_cast<DWORD>(std::size(buf)), ini_path.c_str());
-            if (ngx_reflex::parse_optiscaler_framerate_limit(
-                    buf, static_cast<std::size_t>(len), std::size(buf)))
-                in.optiscaler_framerate_limit = true;
         }
     }
     if (in.optiscaler_fg_input_dlssg)
@@ -13624,6 +13665,15 @@ bool try_fsr2_translation_draw(
             std::uint64_t render_area = 0;       // 该实例的 render 面积（裁决主键）
             std::uint64_t first_seen_seq = 0;    // 首次出现次序（裁决次键，越小越早）
             std::uint64_t p1_last_seen_tick = 0; // 最近一次被本函数匹配到的时刻（活性判据）
+            // 2026-12-23（P1 多实例活性改用 Present 帧级 + 同帧次序交棒）：
+            //   记录匹配时的 Present 帧计数与本帧内匹配次序，才能按"真实完成帧"
+            //   判断实例是否还在出画，并在同帧次序允许时完成 0 帧交棒。默认 0
+            //   由 `Sdk234InstState{}` 归零；它们不是接管残留（交棒释放时刻意保留，
+            //   否则老实例的活性/次序记忆会被抹掉）。
+            std::uint64_t p1_last_seen_present = 0; // 最近一次匹配时观察到的 Present 帧计数
+            std::uint64_t p1_last_frame_order = 0;  // 该 Present 帧内的匹配次序（1 起）
+            std::uint64_t p1_prev_seen_present = 0; // 上一帧匹配时的 Present 帧计数
+            std::uint64_t p1_prev_frame_order = 0;  // 上一帧内的匹配次序
             bool p1_was_taker = false;           // 诊断：上一轮是否持接管权（判"交棒"事件用）
             // 修复①：本实例"离开接管"（交棒给别人）的次数 + 交棒后纯原生窗口的截止 tick
             // （窗口内绝不拦截它的累积 draw，见下方 k_p1_native_release_ms）。
@@ -13692,6 +13742,11 @@ bool try_fsr2_translation_draw(
         // P1：**当前接管者**（每轮裁决都会刷新；未裁决时保持上一次的值）。
         // 放在函数层静态是为了让下方的"strict match"实验块也能读到它。
         static std::uint64_t sdk234_take_cur = 0;
+        // 2026-12-23（P1 同帧次序记录）：每个新 Present 帧把帧内次序从 0 重新计起。
+        // 与 sdk234_take_cur/sdk234_insts 同一线程约定（非原子）；放函数层静态是为了
+        // 跨调用保存"上一帧匹配次序"的比较基准。
+        static std::uint64_t sdk234_order_seq = 0;
+        static std::uint64_t sdk234_order_present = 0;
         // 诊断：交棒总次数（**单调计数**，与日志行是否被丢弃无关）。
         static std::atomic_uint64_t sdk234_flip_total { 0 };
         static std::atomic_uint64_t sdk234_dispatch_count { 0 };
@@ -13806,20 +13861,28 @@ bool try_fsr2_translation_draw(
         std::uint32_t match_token_candidates = 0; // bootstrap 时"仍有未消费 token 且**当前活跃**"的实例数
         std::uint32_t match_token_ghosts = 0;     // 诊断：有未消费 token 但**已经不再画**的实例数
         // ---- P1 活性判据（**非粘性**）：某个实例**当前**是否真在画目标累积 draw ----
-        // 纯函数 `fsr2_family_takeover::p1_other_instance_currently_live`（可离线单测）定义口径；
+        // 纯函数 `fsr2_family_takeover::p1_candidate_is_live`（输入 `P1LivenessInput`，可离线单测）定义口径；
         // 下面建一张查询表，供本次匹配（token 候选计数）与后续所有"多实例/多义"判据（拒绝认领、
         // 放行无归属 draw）**共用同一个**活性语义 —— 避免出现"裁决说只有一个活跃实例、认领判据
         // 却认为有两个"的自相矛盾。
         //
-        // 活性 = 该实例在最近 k_p1_live_ms 内被本函数匹配到过（确实还在画）。
+        // 活性 = 按 Present 帧计数/同帧次序判断该实例仍在画（无计数时回落最近 k_p1_live_ms 内被匹配到）。
+        // 2026-12-23（P1 活性改用 Present 帧级）：判据带 Present 帧计数与同帧次序；
+        // 无 Present 计数或计数回退时仍回落上述 k_p1_live_ms 墙钟窗口。
         // 反例（幽灵实例）：曾经画过、但早已沉默，却仍被游戏调用 Render（FSR2 上下文尚未销毁）
         // ⇒ 每帧都有一枚新鲜的 250ms token、却**不再产画面**。它**不得**参与任何"多义/多实例"
         // 裁决，否则单视图场景里接管者会被永久拒绝（实机回归 2026-09-28：
         // `ffx12_ambiguous_bootstrap` 每帧命中一次、涨到 5376，而另一路的 :g 代次已冻住 54 秒
         // ⇒ 桥超分隔帧推进 ⇒ 静止边缘抖动/锯齿）。
         constexpr std::uint64_t k_p1_live_ms = 200;
+        // 2026-12-23（P1 多实例活性改用 Present 帧级）：stale_cap_ms 仅在候选落后 1 个
+        // 完成帧时作墙钟兜底；落后 0 帧直接保活，落后 >1 帧直接失活。
+        constexpr std::uint64_t k_p1_stale_cap_ms = 2000;
+        // 每个候选 draw 只读一次 Present 帧计数：活性表、选举、幽灵诊断与转储必须
+        // 基于同一个快照，否则同一 draw 内会出现互相矛盾的活跃结论。
+        const std::uint64_t p1_present_snap =
+            g_p1_present_epoch.load(std::memory_order_relaxed);
         std::uint64_t p1_liveness_inst[8] {};
-        std::uint64_t p1_liveness_seen[8] {};
         std::uint32_t p1_liveness_n = 0;
         {
             std::uint64_t all_insts[8] {};
@@ -13830,19 +13893,30 @@ bool try_fsr2_translation_draw(
             {
                 if (all_insts[k] == 0)
                     continue;
-                std::uint64_t seen = 0;
+                const Sdk234InstState *cand = nullptr;
                 for (std::size_t j = 0; j < sdk234_inst_count; ++j)
                 {
                     if (sdk234_insts[j].instance == all_insts[k])
                     {
-                        seen = sdk234_insts[j].p1_last_seen_tick;
+                        cand = &sdk234_insts[j];
                         break;
                     }
                 }
-                if (seen != 0 && live_now >= seen && live_now - seen <= k_p1_live_ms)
+                // 匹配前尚无本次认领实例的 self 上下文 ⇒ 不启用同帧次序交棒；
+                // 候选是否活跃只看它自己的帧计数/次序与当前 Present 快照。
+                fsr2_family_takeover::P1LivenessInput liveness {};
+                liveness.now_ms = live_now;
+                liveness.live_ms = k_p1_live_ms;
+                liveness.stale_cap_ms = k_p1_stale_cap_ms;
+                liveness.cur_present = p1_present_snap;
+                liveness.cand_last_seen_ms = cand != nullptr ? cand->p1_last_seen_tick : 0;
+                liveness.cand_last_present = cand != nullptr ? cand->p1_last_seen_present : 0;
+                liveness.cand_last_order = cand != nullptr ? cand->p1_last_frame_order : 0;
+                liveness.has_self_order = false;
+                liveness.cand_is_current_taker = false;
+                if (fsr2_family_takeover::p1_candidate_is_live(liveness))
                 {
                     p1_liveness_inst[p1_liveness_n] = all_insts[k];
-                    p1_liveness_seen[p1_liveness_n] = seen;
                     ++p1_liveness_n;
                 }
             }
@@ -13894,11 +13968,9 @@ bool try_fsr2_translation_draw(
             {
                 if (all_insts[k] == 0 || p1_instance_is_live(all_insts[k]))
                     continue;
-                // 它自己不在活性表里 ⇒ 用纯函数确认"确实没有别的活跃实例"（口径一致性）
-                const bool others_live =
-                    fsr2_family_takeover::p1_other_instance_currently_live(
-                        p1_liveness_inst, p1_liveness_seen, p1_liveness_n, all_insts[k],
-                        GetTickCount64(), k_p1_live_ms);
+                // 它自己不在活性表里 ⇒ 复用同一张活性表确认"确实没有别的活跃实例"
+                // （2026-12-23：改走 p1_other_instance_live，口径与选举/认领共源）。
+                const bool others_live = p1_other_instance_live(all_insts[k]);
                 if (others_live)
                     continue;
                 bool ever_matched = false;
@@ -14284,6 +14356,21 @@ bool try_fsr2_translation_draw(
             constexpr std::uint64_t k_p1_live_ms = 200;
             const std::uint64_t p1_now = GetTickCount64();
             st->p1_last_seen_tick = p1_now;
+            // 2026-12-23（P1 同帧次序记录）：必须在选举循环构造候选输入之前轮转，
+            // 这样本次循环看到的是"上一帧的 self 次序"与"本帧候选次序"。
+            // 同一 Present 帧内的二次/配对匹配不覆写上一帧次序与首次匹配次序。
+            if (p1_present_snap != 0 && st->p1_last_seen_present != p1_present_snap)
+            {
+                if (sdk234_order_present != p1_present_snap)
+                {
+                    sdk234_order_seq = 0;
+                    sdk234_order_present = p1_present_snap;
+                }
+                st->p1_prev_seen_present = st->p1_last_seen_present;
+                st->p1_prev_frame_order = st->p1_last_frame_order;
+                st->p1_last_seen_present = p1_present_snap;
+                st->p1_last_frame_order = ++sdk234_order_seq;
+            }
             std::uint64_t take_inst = 0;
             std::uint64_t take_area = 0;
             std::uint64_t take_seq = 0;
@@ -14293,7 +14380,23 @@ bool try_fsr2_translation_draw(
                 const Sdk234InstState &c = sdk234_insts[j];
                 if (c.instance == 0 || c.p1_last_seen_tick == 0)
                     continue;
-                if (p1_now - c.p1_last_seen_tick > k_p1_live_ms)
+                // 2026-12-23（P1 活性改用 Present 帧级 + 同帧次序交棒）：
+                // 原有 200 ms 墙钟判据会把已停渲实例继续算作活跃；改用统一快照，
+                // 无 Present 计数/计数回退时仍回落同一墙钟窗口。
+                fsr2_family_takeover::P1LivenessInput liveness {};
+                liveness.now_ms = p1_now;
+                liveness.live_ms = k_p1_live_ms;
+                liveness.stale_cap_ms = k_p1_stale_cap_ms;
+                liveness.cur_present = p1_present_snap;
+                liveness.cand_last_seen_ms = c.p1_last_seen_tick;
+                liveness.cand_last_present = c.p1_last_seen_present;
+                liveness.cand_last_order = c.p1_last_frame_order;
+                liveness.self_prev_present = st->p1_prev_seen_present;
+                liveness.self_prev_order = st->p1_prev_frame_order;
+                liveness.has_self_order = true;
+                liveness.cand_is_current_taker =
+                    c.p1_last_seen_present != 0 && c.instance == sdk234_take_cur;
+                if (!fsr2_family_takeover::p1_candidate_is_live(liveness))
                     continue;
                 ++p1_live;
                 bool better = take_inst == 0;
@@ -14358,6 +14461,7 @@ bool try_fsr2_translation_draw(
                 std::uint64_t prev_age = 0;
                 std::uint32_t prev_present = 0;
                 std::uint64_t prev_seq = 0;
+                const Sdk234InstState *prev_state = nullptr;
                 for (std::size_t j = 0; j < sdk234_inst_count; ++j)
                 {
                     const Sdk234InstState &c = sdk234_insts[j];
@@ -14366,9 +14470,20 @@ bool try_fsr2_translation_draw(
                         prev_present = 1;
                         prev_seq = c.first_seen_seq;
                         prev_age = c.p1_last_seen_tick != 0 ? p1_now - c.p1_last_seen_tick : 0;
+                        prev_state = &c;
                         break;
                     }
                 }
+                // 2026-12-23（交棒诊断）：prev_pdiff / prev_ord 给出上一任交棒时的
+                // 帧差与帧内次序，self_pord 给出当前实例上一帧的匹配次序 ⇒ 可直接
+                // 区分"0 帧次序交棒"与"1 帧迟滞交棒"。
+                const std::uint64_t prev_ord =
+                    prev_state != nullptr ? prev_state->p1_last_frame_order : 0;
+                const std::uint64_t self_pord = st->p1_prev_frame_order;
+                const std::uint64_t prev_pdiff =
+                    (prev_state != nullptr && p1_present_snap >= prev_state->p1_last_seen_present)
+                        ? p1_present_snap - prev_state->p1_last_seen_present
+                        : 0;
                 LOG_INFO(blog::cat::upscale, "ffx12_election_flip prev=" +
                     hex64(sdk234_take_cur & 0xFFFFFFFFull) + " now=" +
                     hex64(take_inst & 0xFFFFFFFFull) +
@@ -14379,7 +14494,10 @@ bool try_fsr2_translation_draw(
                     " natural=" + hex64(p1_natural_take & 0xFFFFFFFFull) +
                     " sticky=" + std::to_string(g_config.ffx12_single_instance_sticky ? 1 : 0) +
                     " live=" + std::to_string(p1_live) +
-                    " match_path=" + std::to_string(match_path));
+                    " match_path=" + std::to_string(match_path) +
+                    " prev_pdiff=" + std::to_string(prev_pdiff) +
+                    " prev_ord=" + std::to_string(prev_ord) +
+                    " self_pord=" + std::to_string(self_pord));
             }
             // ---- 修复①：交棒瞬间显式让"老接管者"离开接管 ----
             // 实机现象（定案）：`ffx12_takeover_leave` **恒 0 次**、一个机位冻住、另一个
@@ -14470,6 +14588,8 @@ bool try_fsr2_translation_draw(
                         il2cpp_callsite::CapturedParams dump_params {};
                         std::uint64_t dump_gen = 0;
                         il2cpp_callsite::last_params_for(c.instance, dump_params, dump_gen);
+                        // 2026-12-23：pd=本候选当前 Present 帧差，ord=其帧内匹配次序
+                        // （与交棒诊断的 prev_pdiff/prev_ord/self_pord 对齐）。
                         dump += hex64(c.instance & 0xFFFFFFFFull) +
                             "(age=" + std::to_string(p1_now - c.p1_last_seen_tick) +
                             ",seq=" + std::to_string(c.first_seen_seq) +
@@ -14478,7 +14598,12 @@ bool try_fsr2_translation_draw(
                             ",g=" + std::to_string(dump_gen) +
                             ",f=" + std::to_string(dump_params.frame_index) +
                             ",r=" + std::to_string(dump_params.render_w) + "x" +
-                            std::to_string(dump_params.render_h) + ")";
+                            std::to_string(dump_params.render_h) +
+                            ",pd=" + std::to_string(
+                                p1_present_snap >= c.p1_last_seen_present
+                                    ? p1_present_snap - c.p1_last_seen_present
+                                    : 0) +
+                            ",ord=" + std::to_string(c.p1_last_frame_order) + ")";
                     }
                     LOG_INFO(blog::cat::upscale, "ffx12_election take=" +
                         hex64(take_inst & 0xFFFFFFFFull) +
@@ -14520,8 +14645,25 @@ bool try_fsr2_translation_draw(
                 for (std::size_t j = 0; j < sdk234_inst_count; ++j)
                 {
                     const Sdk234InstState &c = sdk234_insts[j];
-                    if (c.instance == 0 || c.p1_last_seen_tick == 0 ||
-                        p1_now - c.p1_last_seen_tick > k_p1_live_ms)
+                    if (c.instance == 0 || c.p1_last_seen_tick == 0)
+                        continue;
+                    // 2026-12-23（P1 活性改用 Present 帧级）：与上方选举使用同一上下文
+                    // 与同一快照，保证 all= 与 live= 口径一致（cand_is_current_taker
+                    // 对齐选举时的 sdk234_take_cur，即本块的 p1_prev_take）。
+                    fsr2_family_takeover::P1LivenessInput liveness {};
+                    liveness.now_ms = p1_now;
+                    liveness.live_ms = k_p1_live_ms;
+                    liveness.stale_cap_ms = k_p1_stale_cap_ms;
+                    liveness.cur_present = p1_present_snap;
+                    liveness.cand_last_seen_ms = c.p1_last_seen_tick;
+                    liveness.cand_last_present = c.p1_last_seen_present;
+                    liveness.cand_last_order = c.p1_last_frame_order;
+                    liveness.self_prev_present = st->p1_prev_seen_present;
+                    liveness.self_prev_order = st->p1_prev_frame_order;
+                    liveness.has_self_order = true;
+                    liveness.cand_is_current_taker =
+                        c.p1_last_seen_present != 0 && c.instance == p1_prev_take;
+                    if (!fsr2_family_takeover::p1_candidate_is_live(liveness))
                         continue;
                     if (!p1_all.empty())
                         p1_all += ",";
@@ -14542,6 +14684,12 @@ bool try_fsr2_translation_draw(
             // 未消费 token 在 250ms 内一直有效，留着会污染后续的 draw→实例匹配。
             if (take_inst != 0 && take_inst != match_inst)
             {
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+                // 2026-12-24（重叠期 UIAlpha 捕获）：把非接管实例本帧输出记为同一 Present 帧内的可接受备选，
+                // 避免切场景重叠期丢弃 UIAlpha 导致 Streamline 反复切 Preset；无 D3D 调用、不增配置键。
+                ngx_dlssg::note_passthrough_output(
+                    reinterpret_cast<const void *>(static_cast<std::uintptr_t>(draw_out_ptr)));
+#endif
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                 ++st->acc_pass_not_taker; // 【仅诊断】② 未被选中 ⇒ 放行原生（按实例记账）
 #endif
@@ -18151,6 +18299,77 @@ private:
     std::atomic_bool m_released { false };
 };
 
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+// 2026-12-24（路线 A 生产化）：16-bit 精度升格登记表与生命周期令牌（仅 NGX 构型编译）。
+// 为什么永生长存：IUnknown::Release 可能在 DLL_PROCESS_DETACH 期间触发，函数内静态指针永不析构，
+// 避免静态析构顺序导致的 use-after-free；令牌回调内只做无锁 CAS，不取锁、不打日志。
+std::atomic<std::uint32_t> g_mv16_upgraded_logged { 0 };
+std::atomic<std::uint32_t> g_mv16_fallback_logged { 0 };
+std::atomic<std::uint32_t> g_mv16_view_fail_logged { 0 };
+std::atomic<std::uint32_t> g_mv16_unexpected_view_logged { 0 };
+
+mv_precision::Tracker &mv_precision_tracker() noexcept
+{
+    static auto *tracker = new mv_precision::Tracker();
+    return *tracker;
+}
+
+constexpr GUID k_mv16_track_token_guid =
+{ 0x6b3a91d4, 0x2f47, 0x4c8e, { 0xa1, 0x73, 0x5e, 0x90, 0xc4, 0x2d, 0x8b, 0x15 } };
+
+class Mv16TrackToken final : public IUnknown
+{
+public:
+    Mv16TrackToken(std::size_t slot, std::uint64_t ptr) noexcept
+        : m_slot(slot), m_ptr(ptr)
+    {
+    }
+
+    // 未成功挂接（SetPrivateDataInterface 失败）或创建失败时调用：撤销回收动作。
+    void disarm() noexcept
+    {
+        m_released.store(true, std::memory_order_relaxed);
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv_object) noexcept override
+    {
+        if (ppv_object == nullptr)
+            return E_POINTER;
+        if (riid == IID_IUnknown)
+        {
+            *ppv_object = static_cast<IUnknown *>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv_object = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override
+    {
+        return m_ref.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() noexcept override
+    {
+        const ULONG next = m_ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (next == 0)
+        {
+            if (!m_released.exchange(true, std::memory_order_relaxed))
+                mv_precision_tracker().erase_slot(m_slot, m_ptr);
+            delete this;
+        }
+        return next;
+    }
+
+private:
+    std::atomic<ULONG> m_ref { 1 };
+    std::size_t m_slot = 0;
+    std::uint64_t m_ptr = 0;
+    std::atomic_bool m_released { false };
+};
+#endif
+
 // 预算耗尽的一次性留痕。没有这一行，日志里只会看到前 16 张 zc_mark、之后全是
 // zc_in=0，看起来像"零拷贝只生效了几张就坏了"——必须说明是预算封顶而不是失败。
 // 字段口径（§五.6：累计值 / 当时值写进字段名，不许含糊）：
@@ -18254,6 +18473,36 @@ HRESULT STDMETHODCALLTYPE hooked_create_texture_2d(ID3D11Device *device, const D
     }
     D3D11_TEXTURE2D_DESC effective_texture_desc {};
     const D3D11_TEXTURE2D_DESC *effective_desc = desc;
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    // 2026-12-24（路线 A 生产化）：仅 NgxMvPrecisionUpgrade=1 且当前后端为 NGX 时，
+    // 将 motion/color 共享池升格为 R16G16B16A16_UNORM；native 后端严禁升格以免影响未改动的 Ffx12Backend。
+    D3D11_TEXTURE2D_DESC mv16_texture_desc {};
+    bool mv16_upgraded_attempt = false;
+    if (g_config.ngx_mv_precision_upgrade &&
+        ffx12::backend() == ffx12::BackendKind::Ngx &&
+        effective_desc != nullptr)
+    {
+        const mv_precision::TextureCandidateDesc cand {
+            effective_desc->Width,
+            effective_desc->Height,
+            effective_desc->MipLevels,
+            effective_desc->ArraySize,
+            static_cast<std::uint32_t>(effective_desc->Format),
+            effective_desc->SampleDesc.Count,
+            static_cast<std::uint32_t>(effective_desc->Usage),
+            effective_desc->BindFlags,
+            effective_desc->CPUAccessFlags,
+            effective_desc->MiscFlags,
+        };
+        if (mv_precision::is_upgrade_candidate(cand))
+        {
+            mv16_texture_desc = *effective_desc;
+            mv16_texture_desc.Format = DXGI_FORMAT_R16G16B16A16_UNORM;
+            effective_desc = &mv16_texture_desc;
+            mv16_upgraded_attempt = true;
+        }
+    }
+#endif
     // 用独立 bool 记录"格式被 native_ldr 改写过"，不能再靠 effective_desc != desc 判断：
     // 零拷贝注入也会让 create_desc != effective_desc，那个指针比较会把注入当成格式改写、
     // 多打一条 native_ldr_final_target_created 假日志（日志口径必须自洽，AGENTS.md §五.6）。
@@ -18486,6 +18735,22 @@ HRESULT STDMETHODCALLTYPE hooked_create_texture_2d(ID3D11Device *device, const D
         }
     }
     HRESULT result = g_original_create_texture_2d(device, create_desc, initial_data, texture);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    if (mv16_upgraded_attempt && FAILED(result))
+    {
+        // 升格创建失败（驱动/显存等）：按升格前的原 desc 原样重试一次，绝不把失败暴露给游戏（fail-open）。
+        const HRESULT upgraded_hr = result;
+        result = g_original_create_texture_2d(device, desc, initial_data, texture);
+        mv16_upgraded_attempt = false;
+        const std::uint32_t n = g_mv16_fallback_logged.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8u)
+        {
+            LOG_WARN(blog::cat::core, "ngx_mv_precision_upgrade fallback=original count=" + std::to_string(n) +
+                " size=" + std::to_string(desc->Width) + "x" + std::to_string(desc->Height) +
+                " hr=" + hex64(static_cast<std::uint64_t>(static_cast<std::uint32_t>(upgraded_hr))));
+        }
+    }
+#endif
     if ((zc_injected || zc_out_injected) && FAILED(result))
     {
         // 注入本身失败（驱动不支持该组合 / 资源不足）：必须按**原 desc** 原样重试一次，
@@ -18554,6 +18819,64 @@ HRESULT STDMETHODCALLTYPE hooked_create_texture_2d(ID3D11Device *device, const D
                 LOG_DEBUG(blog::cat::core, zc_line);
         }
     }
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    if (SUCCEEDED(result) && texture != nullptr && *texture != nullptr)
+    {
+        ID3D11Texture2D *created_texture = *texture;
+        const std::uint64_t created_ptr = reinterpret_cast<std::uint64_t>(created_texture);
+        if (mv16_upgraded_attempt)
+        {
+            std::size_t slot = 0u;
+            bool token_attached = false;
+            if (mv_precision_tracker().insert(created_ptr, slot))
+            {
+                // 纹理已按 R16G16B16A16_UNORM 创建成功：只要登记成功就必须保留 tracked=1，
+                // 否则后续 SRV/RTV/UAV 格式重映射会失效。令牌仅负责提前回收槽位；
+                // 挂接失败时 disarm 并保持登记（由非升格路径的 erase_ptr 兜底防地址复用）。
+                auto *token = new (std::nothrow) Mv16TrackToken(slot, created_ptr);
+                if (token != nullptr)
+                {
+                    const HRESULT pd_hr = created_texture->SetPrivateDataInterface(k_mv16_track_token_guid, token);
+                    if (FAILED(pd_hr))
+                        token->disarm();
+                    else
+                        token_attached = true;
+                    token->Release();
+                }
+                const std::uint32_t n = g_mv16_upgraded_logged.fetch_add(1, std::memory_order_relaxed) + 1;
+                const std::string line = "ngx_mv_precision_upgrade upgraded index=" + std::to_string(n) +
+                    " size=" + std::to_string(mv16_texture_desc.Width) + "x" + std::to_string(mv16_texture_desc.Height) +
+                    " fmt=23->11 slot=" + std::to_string(slot) + " tracked=1" +
+                    " token=" + (token_attached ? "1" : "0") +
+                    " ptr=" + hex64(created_ptr);
+                if (n <= 16u)
+                    LOG_INFO(blog::cat::core, line);
+                else
+                    LOG_DEBUG(blog::cat::core, line);
+            }
+            else
+            {
+                // 满表闭环（>256 槽）：绝不把未登记的 R16G16B16A16_UNORM 纹理交给游戏，
+                // 立即释放并以原始 desc 重建（fail-open），且不输出本张的 upgraded 日志。
+                created_texture->Release();
+                *texture = nullptr;
+                result = g_original_create_texture_2d(device, desc, initial_data, texture);
+                const std::uint32_t n = g_mv16_fallback_logged.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 8u)
+                {
+                    LOG_WARN(blog::cat::core, "ngx_mv_precision_upgrade fallback=tracker_full count=" + std::to_string(n) +
+                        " size=" + std::to_string(desc->Width) + "x" + std::to_string(desc->Height) +
+                        " hr=" + hex64(static_cast<std::uint64_t>(static_cast<std::uint32_t>(result))));
+                }
+            }
+        }
+        else if (g_config.ngx_mv_precision_upgrade)
+        {
+            // 地址复用防护：非升格创建成功时若命中旧指针，立即清除残留登记。
+            mv_precision_tracker().erase_ptr(created_ptr);
+        }
+    }
+#endif
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     // ---- 输出零拷贝标记留痕（2026-11-28，Stage 2；**只在诊断构建**）----
     // 为什么只在诊断构建：验收口径要求发布 DLL 里检索不到 `zc_out_mark`（诊断串不占发布体积、
@@ -18757,6 +19080,119 @@ HRESULT STDMETHODCALLTYPE hooked_create_compute_shader(ID3D11Device *device, con
     return hr;
 }
 
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+HRESULT STDMETHODCALLTYPE hooked_create_srv(ID3D11Device *device, ID3D11Resource *resource, const D3D11_SHADER_RESOURCE_VIEW_DESC *desc, ID3D11ShaderResourceView **srv)
+{
+    if (desc != nullptr &&
+        mv_precision_tracker().contains(reinterpret_cast<std::uint64_t>(resource)))
+    {
+        const mv_precision::ViewRemapAction action =
+            mv_precision::decide_view_remap(static_cast<std::uint32_t>(desc->Format));
+        if (action == mv_precision::ViewRemapAction::RemapToR16Unorm)
+        {
+            D3D11_SHADER_RESOURCE_VIEW_DESC fixed = *desc;
+            fixed.Format = DXGI_FORMAT_R16G16B16A16_UNORM;
+            const HRESULT hr = g_original_create_srv(device, resource, &fixed, srv);
+            if (FAILED(hr))
+            {
+                const std::uint32_t n = g_mv16_view_fail_logged.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 8u)
+                {
+                    LOG_WARN(blog::cat::core, "ngx_mv_precision_upgrade view_fail kind=SRV count=" + std::to_string(n) +
+                        " hr=" + hex64(static_cast<std::uint64_t>(static_cast<std::uint32_t>(hr))) +
+                        " fmt=" + std::to_string(static_cast<std::uint32_t>(desc->Format)));
+                }
+            }
+            return hr;
+        }
+        if (action == mv_precision::ViewRemapAction::UnexpectedFormat)
+        {
+            const std::uint32_t n = g_mv16_unexpected_view_logged.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 8u)
+            {
+                LOG_WARN(blog::cat::core, "ngx_mv_precision_upgrade unexpected_view kind=SRV count=" + std::to_string(n) +
+                    " fmt=" + std::to_string(static_cast<std::uint32_t>(desc->Format)));
+            }
+        }
+    }
+    return g_original_create_srv(device, resource, desc, srv);
+}
+
+HRESULT STDMETHODCALLTYPE hooked_create_uav(ID3D11Device *device, ID3D11Resource *resource, const D3D11_UNORDERED_ACCESS_VIEW_DESC *desc, ID3D11UnorderedAccessView **uav)
+{
+    if (desc != nullptr &&
+        mv_precision_tracker().contains(reinterpret_cast<std::uint64_t>(resource)))
+    {
+        const mv_precision::ViewRemapAction action =
+            mv_precision::decide_view_remap(static_cast<std::uint32_t>(desc->Format));
+        if (action == mv_precision::ViewRemapAction::RemapToR16Unorm)
+        {
+            D3D11_UNORDERED_ACCESS_VIEW_DESC fixed = *desc;
+            fixed.Format = DXGI_FORMAT_R16G16B16A16_UNORM;
+            const HRESULT hr = g_original_create_uav(device, resource, &fixed, uav);
+            if (FAILED(hr))
+            {
+                const std::uint32_t n = g_mv16_view_fail_logged.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 8u)
+                {
+                    LOG_WARN(blog::cat::core, "ngx_mv_precision_upgrade view_fail kind=UAV count=" + std::to_string(n) +
+                        " hr=" + hex64(static_cast<std::uint64_t>(static_cast<std::uint32_t>(hr))) +
+                        " fmt=" + std::to_string(static_cast<std::uint32_t>(desc->Format)));
+                }
+            }
+            return hr;
+        }
+        if (action == mv_precision::ViewRemapAction::UnexpectedFormat)
+        {
+            const std::uint32_t n = g_mv16_unexpected_view_logged.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 8u)
+            {
+                LOG_WARN(blog::cat::core, "ngx_mv_precision_upgrade unexpected_view kind=UAV count=" + std::to_string(n) +
+                    " fmt=" + std::to_string(static_cast<std::uint32_t>(desc->Format)));
+            }
+        }
+    }
+    return g_original_create_uav(device, resource, desc, uav);
+}
+
+HRESULT STDMETHODCALLTYPE hooked_create_rtv(ID3D11Device *device, ID3D11Resource *resource, const D3D11_RENDER_TARGET_VIEW_DESC *desc, ID3D11RenderTargetView **rtv)
+{
+    if (desc != nullptr &&
+        mv_precision_tracker().contains(reinterpret_cast<std::uint64_t>(resource)))
+    {
+        const mv_precision::ViewRemapAction action =
+            mv_precision::decide_view_remap(static_cast<std::uint32_t>(desc->Format));
+        if (action == mv_precision::ViewRemapAction::RemapToR16Unorm)
+        {
+            D3D11_RENDER_TARGET_VIEW_DESC fixed = *desc;
+            fixed.Format = DXGI_FORMAT_R16G16B16A16_UNORM;
+            const HRESULT hr = g_original_create_rtv(device, resource, &fixed, rtv);
+            if (FAILED(hr))
+            {
+                const std::uint32_t n = g_mv16_view_fail_logged.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 8u)
+                {
+                    LOG_WARN(blog::cat::core, "ngx_mv_precision_upgrade view_fail kind=RTV count=" + std::to_string(n) +
+                        " hr=" + hex64(static_cast<std::uint64_t>(static_cast<std::uint32_t>(hr))) +
+                        " fmt=" + std::to_string(static_cast<std::uint32_t>(desc->Format)));
+                }
+            }
+            return hr;
+        }
+        if (action == mv_precision::ViewRemapAction::UnexpectedFormat)
+        {
+            const std::uint32_t n = g_mv16_unexpected_view_logged.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 8u)
+            {
+                LOG_WARN(blog::cat::core, "ngx_mv_precision_upgrade unexpected_view kind=RTV count=" + std::to_string(n) +
+                    " fmt=" + std::to_string(static_cast<std::uint32_t>(desc->Format)));
+            }
+        }
+    }
+    return g_original_create_rtv(device, resource, desc, rtv);
+}
+#endif
+
 HRESULT STDMETHODCALLTYPE hooked_create_sampler_state(
     ID3D11Device *device, const D3D11_SAMPLER_DESC *desc, ID3D11SamplerState **sampler_state)
 {
@@ -18787,6 +19223,14 @@ void install_device_hooks(ID3D11Device *device)
         g_original_create_compute_shader = reinterpret_cast<create_compute_shader_fn>(vtable[k_idx_device_create_compute_shader]);
     if (g_original_create_sampler_state == nullptr)
         g_original_create_sampler_state = reinterpret_cast<create_sampler_state_fn>(vtable[k_idx_device_create_sampler_state]);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    if (g_original_create_srv == nullptr)
+        g_original_create_srv = reinterpret_cast<create_srv_fn>(vtable[k_idx_device_create_srv]);
+    if (g_original_create_uav == nullptr)
+        g_original_create_uav = reinterpret_cast<create_uav_fn>(vtable[k_idx_device_create_uav]);
+    if (g_original_create_rtv == nullptr)
+        g_original_create_rtv = reinterpret_cast<create_rtv_fn>(vtable[k_idx_device_create_rtv]);
+#endif
 
     std::vector<std::pair<std::size_t, void *>> patches {
         { k_idx_device_create_pixel_shader, reinterpret_cast<void *>(&hooked_create_pixel_shader) },
@@ -18807,6 +19251,14 @@ void install_device_hooks(ID3D11Device *device)
     {
         patches.emplace_back(k_idx_device_create_sampler_state, reinterpret_cast<void *>(&hooked_create_sampler_state));
     }
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    if (need_mv_precision_view_hooks())
+    {
+        patches.emplace_back(k_idx_device_create_srv, reinterpret_cast<void *>(&hooked_create_srv));
+        patches.emplace_back(k_idx_device_create_uav, reinterpret_cast<void *>(&hooked_create_uav));
+        patches.emplace_back(k_idx_device_create_rtv, reinterpret_cast<void *>(&hooked_create_rtv));
+    }
+#endif
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
     patches.emplace_back(k_idx_device_create_compute_shader, reinterpret_cast<void *>(&hooked_create_compute_shader));
 #endif
@@ -18819,6 +19271,14 @@ void install_device_hooks(ID3D11Device *device)
             extended_patches.emplace_back(k_idx_device_create_texture_2d, reinterpret_cast<void *>(&hooked_create_texture_2d));
         if (need_create_sampler_hook())
             extended_patches.emplace_back(k_idx_device_create_sampler_state, reinterpret_cast<void *>(&hooked_create_sampler_state));
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+        if (need_mv_precision_view_hooks())
+        {
+            extended_patches.emplace_back(k_idx_device_create_srv, reinterpret_cast<void *>(&hooked_create_srv));
+            extended_patches.emplace_back(k_idx_device_create_uav, reinterpret_cast<void *>(&hooked_create_uav));
+            extended_patches.emplace_back(k_idx_device_create_rtv, reinterpret_cast<void *>(&hooked_create_rtv));
+        }
+#endif
         auto patch_extended_interface = [&](REFIID interface_id, const char *interface_name)
         {
             IUnknown *extended = nullptr;
@@ -19750,10 +20210,22 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                 if (ffx12::backend() == ffx12::BackendKind::Ngx)
                     ngx_reflex::on_present_pre(proxy, d12_dev);
             };
+#endif
+            // 2026-12-23（P1 多实例活性改用 Present 帧级）：代理路径的 Present 完成回调
+            // 同样要推进帧计数，因此移到 NGX 门控之外（NGX OFF 构型也需要该计数）。
+            // Reflex 回调仍只在 NGX 构型且后端为 Ngx 时编译/调用；NGX OFF 下用 (void)
+            // 消掉未用参数告警（present_hr 已被上方 SUCCEEDED 判断使用）。
             cb.on_sync_present_post = [](void *proxy, std::int32_t present_hr) {
+                if (SUCCEEDED(static_cast<HRESULT>(present_hr)))
+                    g_p1_present_epoch.fetch_add(1, std::memory_order_relaxed);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
                 if (ffx12::backend() == ffx12::BackendKind::Ngx)
                     ngx_reflex::on_present_post(proxy, present_hr);
+#else
+                (void)proxy;
+#endif
             };
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
             cb.on_sync_resize = [](void *proxy) {
                 if (ffx12::backend() == ffx12::BackendKind::Ngx)
                     ngx_reflex::on_resize(proxy);
@@ -19835,6 +20307,10 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                 cb.streamline.on_present_post = [](void * /*user*/, void *proxy,
                                                    std::int32_t present_hr,
                                                    std::uint64_t v_post) {
+                    // 2026-12-23（P1 多实例活性改用 Present 帧级）：仅成功完成时推进帧计数；
+                    // ngx_dlssg::on_present_post 仍无条件调用（其内部状态机需看到失败结果）。
+                    if (SUCCEEDED(static_cast<HRESULT>(present_hr)))
+                        g_p1_present_epoch.fetch_add(1, std::memory_order_relaxed);
                     ngx_dlssg::on_present_post(proxy, present_hr, v_post);
                 };
                 cb.streamline.on_suspend_pre = [](void * /*user*/, void * /*proxy*/,
@@ -21039,6 +21515,10 @@ void initialize()
     LOG_INFO(blog::cat::core, "Dx11FsrBridge active pid=" + std::to_string(GetCurrentProcessId()));
     blog::log_effective_config();
     sampler_mip_bias::configure(g_config.sampler_mip_bias_cfg, &sampler_mip_bias_log_sink);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    if (g_config.ngx_mv_precision_upgrade)
+        LOG_INFO(blog::cat::config, "ngx_mv_precision_upgrade enabled=1 fmt=23->11");
+#endif
     if (g_config.volumetric_cloud_unlock)
     {
         volumetric_cloud_unlock::install(

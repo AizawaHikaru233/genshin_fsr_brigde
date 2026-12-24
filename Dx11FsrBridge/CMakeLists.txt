@@ -637,6 +637,15 @@ fsrbridge_configure_test(SamplerMipBiasTest)
 target_include_directories(SamplerMipBiasTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME SamplerMipBiasTest COMMAND SamplerMipBiasTest)
 
+# ---- MvPrecisionUpgradeTest：路线 A 16-bit MV/RT 池精度升格纯函数与无锁登记表单测 ----
+# 零 GPU / 零 d3d11.lib / 零 Detours 依赖，在任意构型（含 Release 发布构建）默认编译运行。
+add_executable(MvPrecisionUpgradeTest
+    MvPrecisionUpgradeTest.cpp
+)
+fsrbridge_configure_test(MvPrecisionUpgradeTest)
+target_include_directories(MvPrecisionUpgradeTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME MvPrecisionUpgradeTest COMMAND MvPrecisionUpgradeTest)
+
 if(DX11FSRBRIDGE_BUILD_TESTS)
     # il2cpp callsite hook：观察/跳过/还原模式 + per-instance 隔离 + 相机 hook。
     # 需链 Il2CppCallSiteHook.cpp。**此测试已实测通过**。

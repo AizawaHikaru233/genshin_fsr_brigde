@@ -2138,6 +2138,7 @@ MrtOut main(float4 pos : SV_Position)
 
                 // 2026-12-23（同步 Present）：非 Streamline 路径统一走主线程同步 Present，
                 // m_ffx_fg_mode 仅标识 FFX FG 交换链模式，与 Ffx12Backend 同步超分保证输入/输出同帧对齐。
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
                 m_ffx_fg_mode = (!m_streamline_mode && m_fg_sc_active);
                 // 2026-12-24（Perf #7，对齐 7645280/2e7c0b9）：FFX FG 模式恢复默认异步 Present 线程；
                 // Perf #6 主线程 CPU 等 v1 实测仅约 280 FPS（已证伪），异步路径已移除 Flush() 与 Present 后 v_post。
@@ -2181,6 +2182,10 @@ MrtOut main(float4 pos : SV_Position)
                         }
                     }
                 }
+#else
+                // 2026-12-24（对齐 upstream d4ff823）：无 FFX FG 头文件构型下 m_fg_sc_active 未声明，固定为 false。
+                m_ffx_fg_mode = false;
+#endif
                 if (m_cb.log)
                 {
                     m_cb.log("d3d12_proxy_swapchain created size=" +

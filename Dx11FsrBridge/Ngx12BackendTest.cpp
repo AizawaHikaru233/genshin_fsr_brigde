@@ -50,6 +50,7 @@ static void test_typed_d12_color_format()
     // R16G16B16A16 族
     CHECK_EQ(typed_d12_color_format(9u), 10u);
     CHECK_EQ(typed_d12_color_format(10u), 10u);
+    CHECK_EQ(typed_d12_color_format(11u), 11u); // NgxMvPrecisionUpgrade=1 升格后的 16-bit 颜色池
     // R11G11B10_FLOAT
     CHECK_EQ(typed_d12_color_format(26u), 26u);
 
@@ -99,6 +100,20 @@ static void test_resolve_pool_formats()
         CHECK(r.ok);
         CHECK_EQ(r.color_d12_fmt, 10u);
         CHECK_EQ(r.output_d12_fmt, 26u);
+    }
+    {
+        // NgxMvPrecisionUpgrade=1 升格后的 16-bit 颜色池 + 原生 23 输出池
+        const PoolFormatResult r = resolve_pool_formats(11u, 23u, false);
+        CHECK(r.ok);
+        CHECK_EQ(r.color_d12_fmt, 11u);
+        CHECK_EQ(r.output_d12_fmt, 24u);
+    }
+    {
+        // PQ 线性链激活时无论输入格式为何，统一 FP16(10)
+        const PoolFormatResult r = resolve_pool_formats(11u, 23u, true);
+        CHECK(r.ok);
+        CHECK_EQ(r.color_d12_fmt, 10u);
+        CHECK_EQ(r.output_d12_fmt, 10u);
     }
 
     // 任一方向不支持 ⇒ 整帧 fail-open（ok=false 且两字段为 0）

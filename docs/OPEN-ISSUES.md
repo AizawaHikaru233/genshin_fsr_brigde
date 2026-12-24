@@ -6,7 +6,7 @@
 > 条目关闭后直接删除；要留结论就移入文末「已解决」，并注明解决它的提交。
 > **章节号一经分配不再复用** —— 条目删除后编号留空（例如 13 之后直接是 16），因为代码注释按编号引用，重编号会让旧注释指向错误条目。
 
-最后更新：2026-12-21
+最后更新：2026-12-24
 
 > 本文用 E0–E3 标注证据强度：E0 静态阅读 / E1 离线可复现实验 / E2 实机运行日志 / E3 玩家侧反馈。
 
@@ -143,24 +143,22 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 ---
 
-## 19. `NgxReflex` Phase 1（NVIDIA Reflex 低延迟，opt-in 默认 `off`）：`on` 已通过实机验收；其余分支与延迟/帧率 A/B 未验证
+## 19. `NgxReflex` Phase 1（NVIDIA Reflex 低延迟，默认 `on`）：`on` 已通过实机验收；其余分支与延迟/帧率 A/B 未验证
 
-**现状**：`Dx11FsrBridge.ini` 的 `[Dx11FsrBridge]` 段新增 `NgxReflex`（默认 `off`；接受 `off`/`on`/`boost` 与数字 `0`/`1`/`2`，大小写无关）。仅在 `Ffx12Backend=ngx` 且 NVIDIA 显卡（动态加载 `nvapi64.dll`）时生效：首次 Present 激活后每帧发 `NVIDIA Reflex` PCL 延迟标记 `0..5` 并在 `PRESENT_END` 后调用 `NvAPI_D3D_Sleep`。首次激活时探测到 Streamline（`sl.dlss_g.dll` / `sl.reflex.dll`）或 OptiScaler `[FrameGen] Enabled` / 非 `auto|nofg` 的 `FGOutput` / 正值 `[Framerate] FramerateLimit` 会输出一次 `ngx_reflex yield reason=...` 并退让（不调用 NVAPI）。任一设备/NVAPI 失败锁存 disabled 并尝试 `SetSleepMode(disable)`，游戏按原路径继续（fail-open）。`NgxReflex=off` 时不安装 Present 钩子、不加载 NVAPI。
+**现状**：`Dx11FsrBridge.ini` 的 `[Dx11FsrBridge]` 段提供 `NgxReflex`（默认 `on`；接受 `off`/`on`/`boost` 与数字 `0`/`1`/`2`，大小写无关）。仅在 `Ffx12Backend=ngx` 且 NVIDIA 显卡时生效（`native` 后端不挂载）：首次 Present 激活后每帧发 `NVIDIA Reflex` PCL 延迟标记 `0..5` 并在 `PRESENT_END` 后调用 `NvAPI_D3D_Sleep`。设备绑定改为通用 `IUnknown`（支持显式 D3D12 设备与 D3D11/D3D12 自动探测）；`nvapi64.dll` 不可用时借用已加载 `fakenvapi.dll`（不卸载借用模块），`GetSleepStatus` 改为可选，激活日志补充 `provider=` 与 `dev=`。冲突判定改为仅在 Streamline（`sl.dlss_g.dll` / `sl.reflex.dll`）存在时输出一次 `ngx_reflex yield reason=...` 并退让（不再因 `OptiScaler.ini` 帧生成/限帧配置主动退让，以便 OptiScaler 转 FSR 等模型识别 Reflex）。`D3D12SwapChainProxy` 非 Streamline 路径在锁外接入 Reflex 帧前/帧后/Resize 回调（RAII 保证异常早退闭合帧且不持锁 Sleep）。任一设备/NVAPI 失败锁存 disabled 并尝试 `SetSleepMode(disable)`，游戏按原路径继续（fail-open）。`NgxReflex=off` 时不安装 Present 钩子、不加载 NVAPI。
 
 **实机验收（2026-12-20，RTX 4070 SUPER，HDR10，发布构建，`NgxReflex=on`）**：用户目视确认「画面没问题」并正常退出。日志：`ngx_core backend=ngx`、`ngx_reflex armed mode=on set_sleep_rc=0 status_rc=0 low_lat=0 vrr=0 cpl_vsync=0`（仅 1 次，位于首个 Present 之前，故 `low_lat=0` 属预期时序）、`present frame=1→17408`、`DISPATCH_OK`×24（`gen=1→16384`）、`ngx_vt_guard armed wrappers=10`；0 `ngx_reflex yield` / 0 `ngx_reflex disabled` / 0 `DISPATCH_FAILED` / 0 `ngx_vt_guard trip|state` / 0 崩溃，`Call QuitApplication` → `OnApplicationQuit` 正常退出。
 
 **未验证 / 待办（NOT VERIFIED）**：
 
-1. **其余 E2 分支待做**：`NgxReflex=off` 默认回归（0 新增日志 / 安装 Present 钩子回归）、`NgxReflex=boost`、OptiScaler/Streamline 冲突 `yield`、非法值分支（`pending_warnings` 回放 `ngx_reflex config_warn reason=mode_invalid raw=...` 并回落 `off`）。改完 ini 需重启游戏（配置只在启动时读一次）。
+1. **其余 E2 分支待做**：`NgxReflex=off` 回归（0 新增日志 / 不安装 Present 钩子）、`NgxReflex=boost`、非法值分支（`pending_warnings` 回放 `ngx_reflex config_warn reason=mode_invalid raw=...` 并回落 `off`）；默认 `on` 经 `D3D12SwapChainProxy` 代理路径（含 `NgxDlssg=on`）与 Streamline 冲突退让目前仅有构建/单测覆盖，尚缺单独实机日志对照。改完 ini 需重启游戏（配置只在启动时读一次）。
 2. **`GetSleepStatus` 的 `low_lat` 翻转未验证**：激活时在首个 `Present`/`Sleep` 之前查询一次，实测 `rc=0 low_lat=0`；首次 `Sleep` 后 `low_lat` 是否变为 1 尚无日志证据。
 3. **无外部 A/B 数据**：尚未用 PresentMon 等外部工具做 `off`/`on`/`boost` 同场景对照；Phase 1 不声明延迟或帧率改善百分比（禁用进程内热路径计时探针）。
 4. **冲突检测仅首次激活一次**：首次 Present 之后才延迟加载 Streamline、或中途在 OptiScaler 菜单开启 FG/限帧时不会二次检测；遇到此类情况需重启或手动 `NgxReflex=off`。
 5. **合成标记时点近似**：Phase 1 无游戏 simulation 钩子，`SIMULATION_START(0)` / `SIMULATION_END(1)` / `RENDERSUBMIT_START(2)` 在 `try_fsr2_translation_draw` 调用 `ffx12::dispatch` 前统一发出，并非真实 simulation 帧边界；精确时点需后续接入 simulation 钩子。
-6. **opt-in 键不进部署脚本 `$configValues`**：`scripts/Deploy-Bridge.ps1` 每次部署都会覆盖 `$configValues`，若把 `NgxReflex` 写死为 `off` 会抹掉用户手改的 `on`/`boost`；故仅在 `$ini` 与 `$defIni` 用 `Set-IniValueIfMissing` 补缺（沿用既有全文件扫键行为），用户可安全 opt-in。
-7. **可选符号不参与 Phase 1**：`NvAPI_Unload` 与 `NvAPI_D3D_GetLatency` 仅做可选解析，不调用；正常退出不调用 `SetSleepMode(disable)`（由 OS/驱动随进程回收）。
-8. **`Ffx12D3D12SwapChain=1` 时 Phase 1 Reflex 不生效**：上游 `D3D12SwapChainProxy` 路径在 `hooked_factory2_create_swap_chain_for_hwnd` 提前返回 `res.proxy_swapchain`，不安装 `hooked_present`；`NgxReflex` 目前仅覆盖默认 `Ffx12D3D12SwapChain=0` 的原生 D3D11 交换链路径，代理侧 Present 回调需在后续 DLSS-G 阶段整合。
+6. **可选符号不参与 Phase 1**：`NvAPI_Unload` 与 `NvAPI_D3D_GetLatency` 仅做可选解析，不调用；正常退出不调用 `SetSleepMode(disable)`（由 OS/驱动随进程回收）。
 
-**推进需要什么**：按上述剩余分支各跑一局并核对日志；若需量化收益，需提权后用外部工具做无诊断构建 A/B。后续 D3D12 DLSS-G 上屏桥与真实 simulation 标记另立变更单。
+**推进需要什么**：按上述剩余分支各跑一局并核对日志；若需量化收益，需提权后用外部工具做无诊断构建 A/B。真实 simulation 帧边界标记另立变更单。
 
 **相关代码位置**：`Dx11FsrBridge/NgxReflex.h`、`Dx11FsrBridge/NgxReflex.cpp`、`Dx11FsrBridge/NgxReflexTest.cpp`、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`load_config`、`optiscaler_reflex_conflict_probe`、`swapchain_present_hook_needed`、`hooked_present`、`try_fsr2_translation_draw`、`hooked_resize_buffers`、`install_swapchain_hooks`、`DllMain`）、`Dx11FsrBridge/Dx11FsrBridge.package.ini`、`scripts/Deploy-Bridge.ps1`。
 
@@ -168,26 +166,29 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 ## 20. `NgxDlssg` Phase 1（NVIDIA DLSS-G 帧生成，opt-in 默认 `off`）：`Ngx12Backend` / Y 翻转 / Preset B / 状态跃迁单帧 `reset` / 真实相机矩阵 / 静态世界运动矢量去量化已落地，剩余评估待办
 
-**现状**：`Dx11FsrBridge.ini` 的 `[Dx11FsrBridge]` 段新增 `NgxDlssg`（默认 `off`；接受 `off`/`0`、`on`/`1`/`2x`、`3x`..`6x`、`dynamic`、`dynamic:<FPS>`（`30..1000`），大小写无关；非法值回退 `off` 并记录 `ngx_dlssg config_warn reason=mode_invalid raw=...`）。仅在 `Ffx12Backend=ngx` 且 NVIDIA RTX 显卡上生效：启动期预检（NGX 后端 / NVIDIA 厂商 / 外部 Streamline 冲突 / 本地 `<BridgeDir>\..\NVIDIA\Streamline\` 下 6 个 DLL 与 `sl.interposer.dll` 版本 `2.14.16.`）通过后，交换链创建改用 D3D12 代理与 Streamline 升级设备/队列/工厂/交换链，超分经 `Ngx12Backend` 共享同一 `ID3D12Device`（绝不回落 D3D11 `NgxBackend`），同步 Present 驱动 DLSS-G（`on`/`1`/`2x` 为 2x 固定倍率，`3x`..`6x` 为固定多帧生成，`dynamic`/`dynamic:<FPS>` 为官方动态多帧生成，均按 `slDLSSGGetState()` 返回的 `numFramesToGenerateMax` / `bIsDynamicMFGSupported` 运行期钳制或回退 2x，设置失败时先安全回退 2x）并让 `NgxReflex` 自动退让（`ngx_reflex yield reason=ngx_dlssg`，由 Streamline `sl.reflex` 接管为固定 `eLowLatency`）。已支持 Depth/MV/HUDLess 垂直翻转（与 `Ngx12Backend` dispatch 融合）、HDR10 与 SDR 交换链的 2D `UIAlpha` 捕获（启用 Preset B / UIR，缺失时自动回退 Preset A）、官方状态跃迁单帧 `reset` 补发与 `DLSSGState` 能力日志、通过语义解析原生相机并向 Streamline 填充真实 `cameraViewToClip` / `clipToCameraView` / `clipToPrevClip` / `prevClipToClip` 与正交归一基向量（含 `Camera-Centred` 双精度重投影、与 `TemporalResetTracker` 同锁同 epoch 的历史守卫及失败 fail-open 回退单位阵）、以及 `ExitProcess` 前按 Streamline 契约执行 `slShutdown`；并对喂给 DLSS-G 的已翻转运动矢量原地派发去量化 CS，用无量化 `R32_FLOAT` 深度经 `clip_to_prev_clip` 重投影得到解析相机运动矢量，仅在差值落在 10-bit 量化误差带内时替换静态世界 MV（动态物体与失败路径 fail-open 保留原值），消除 4K 转动镜头时天空/山体/石板地的等距斜向条纹拉丝。当 `OptiScaler.dll` 实际加载到进程且 `[FrameGen] FGInput = dlssg` 时放行供 OptiScaler 消费桥的 DLSS-G；否则对冲突配置正常退让。与上游 `Ffx12FrameGen` 互斥（DLSS-G 优先），任一阶段失败 fail-open 回退原生 D3D11。
+**现状**：`Dx11FsrBridge.ini` 的 `[Dx11FsrBridge]` 段新增 `NgxDlssg`（默认 `off`；接受 `off`/`0`、`on`/`1`/`2x`、`3x`..`6x`、`dynamic`、`dynamic:<FPS>`（`30..1000`），大小写无关；非法值回退 `off` 并记录 `ngx_dlssg config_warn reason=mode_invalid raw=...`）。仅在 `Ffx12Backend=ngx` 且 NVIDIA RTX 显卡上生效：启动期预检（NGX 后端 / NVIDIA 厂商 / 外部 Streamline 冲突 / 本地 `<BridgeDir>\..\NVIDIA\Streamline\` 下 6 个 DLL 与 `sl.interposer.dll` 版本 `2.14.16.`）通过后，交换链创建改用 D3D12 代理与 Streamline 升级设备/队列/工厂/交换链，超分经 `Ngx12Backend` 共享同一 `ID3D12Device`（绝不回落 D3D11 `NgxBackend`），同步 Present 驱动 DLSS-G（`on`/`1`/`2x` 为 2x 固定倍率，`3x`..`6x` 为固定多帧生成，`dynamic`/`dynamic:<FPS>` 为官方动态多帧生成，均按 `slDLSSGGetState()` 返回的 `numFramesToGenerateMax` / `bIsDynamicMFGSupported` 运行期钳制或回退 2x，设置失败时先安全回退 2x）并让 `NgxReflex` 自动退让（`ngx_reflex yield reason=ngx_dlssg`，由 Streamline `sl.reflex` 接管为固定 `eLowLatency`）。已支持 Depth/MV/HUDLess 垂直翻转（与 `Ngx12Backend` dispatch 融合）、HDR10 与 SDR 交换链的 2D `UIAlpha` 捕获（启用 Preset B / UIR，缺失时自动回退 Preset A）、官方状态跃迁单帧 `reset` 补发与 `DLSSGState` 能力日志、通过语义解析原生相机并向 Streamline 填充真实 `cameraViewToClip` / `clipToCameraView` / `clipToPrevClip` / `prevClipToClip` 与正交归一基向量（含 `Camera-Centred` 双精度重投影、与 `TemporalResetTracker` 同锁同 epoch 的历史守卫及失败 fail-open 回退单位阵）、以及 `ExitProcess` 前按 Streamline 契约执行 `slShutdown`；并对喂给 DLSS-G 的已翻转运动矢量原地派发去量化 CS，用无量化 `R32_FLOAT` 深度经 `clip_to_prev_clip` 重投影得到解析相机运动矢量，仅在差值落在 10-bit 量化误差带内时替换静态世界 MV（动态物体与失败路径 fail-open 保留原值），消除 4K 转动镜头时天空/山体/石板地的等距斜向条纹拉丝。不再读取 `OptiScaler.ini` 做冲突退让（仅按自身 `NgxDlssg` 开关与客观硬件/外部 Streamline 门禁决定挂载，与原生 DLSS-G 游戏行为一致）；若需使用 OptiScaler 自有 OptiFG 或避免 `FGOutput=DLSSG` 双 Streamline 嵌套，由用户手动设为 `NgxDlssg=off`。与上游 `Ffx12FrameGen` 互斥（DLSS-G 优先），任一阶段失败 fail-open 回退原生 D3D11。
 
-**已实机验证（E2，2026-12-20 ~ 2026-12-23，4K 3840x2160）**：
+**已实机验证（E2，2026-12-20 ~ 2026-12-24，4K 3840x2160）**：
 
 1. **桥原生 NVIDIA DLSS-G 基线通过（HDR10 `format=24`）**：`d3d12_proxy_swapchain mode=streamline`、`ngx_dlssg activated`、`ngx_reflex yield reason=ngx_dlssg`；持续 `ngx_dlssg state status=0 presented=2 mode=eOn`（`eval_fail_total=0`），`uialpha_captured w=3840 h=2160`，画面目视确认无异常。
 2. **SDR 2D `UIAlpha`（Preset B）与 HDR10 回归通过（`ec96fa2`）**：SDR（`format=29 real_format=28`）日志 `uialpha_captured w=3840 h=2160 src=sdr_bb`、`presented=2 mode=eOn`（5,376 帧，0 错误，`sl_shutdown_before_exit res=0`）；HDR10 回归 `uialpha_captured w=3840 h=2160` 正常、`sl_shutdown_before_exit res=0`。
 3. **官方状态跃迁单帧 `reset` 与 `DLSSGState` 能力日志通过（HDR10 `format=24`）**：日志输出 `ngx_dlssg caps mode=eOff max_gen=1 dyn_mfg=0 vsync_sup=1 min_dim=100 vram_mb=0`（每交换链 1 次）、`temporal_reset reason=first`、`temporal_reset reason=discontinuity`，完成 `3840x2160 ↔ 2560x1440` 切换与 `7,168` 帧运行无异常、`sl_shutdown_before_exit res=0`（`dims_or_fmt` 与 `uir_switch` 仅 E1 单测覆盖，本次实机未命中对应日志行）。
 4. **真实相机矩阵与位姿通过（HDR10 `format=24`，开发版 DLSS-G Visualizer 验证）**：日志输出 `transparent_jitter_installed ... force=1`（`calls_total=15360 overridden_total=15360`，安装顺序冲突已消除）、`dlssg_camera_offsets valid=1 ... hook_ok=1`、`ngx_dlssg camera_matrices_active near=0.250000 far=600.000000 fov_rad=0.785398 aspect=1.777778 prev_reproj=0`，15,360+ 帧全程 0 次 `camera_matrices_fallback` 与 ASCD 告警、`sl_shutdown_before_exit res=0`；DLSS-G Visualizer `Test - Camera ClipToPrevClip Matrix`（仅运动角色/大幅动作高亮，静态场景不高亮）与 `Test - Motion and Camera Vectors`（与相机运动方向匹配）目视通过。
-5. **OptiScaler 冲突退让与 `FGInput = dlssg` 消费通过**：`optiscaler_framerate_limit` 与 `optiscaler_fg_output` 退让回退原生 D3D11 零崩溃；`FGInput = dlssg` + `FGOutput = xefg` 成功接收桥输入（4,551 次 `XeFG_Dispatch`、13,459 次 `FGPresent`、0 错误、正常退出）。
+5. **OptiScaler 冲突退让与 `FGInput = dlssg` 消费通过**：`optiscaler_framerate_limit` 与 `optiscaler_fg_output` 退让回退原生 D3D11 零崩溃；`FGInput = dlssg` + `FGOutput = xefg` 成功接收桥输入（4,551 次 `XeFG_Dispatch`、13,459 次 `FGPresent`、0 错误、正常退出）。（注：2026-12-23 后已移除 `NgxDlssG` 对 `OptiScaler.ini` 的预检退让，不再因 `OptiScaler.ini` 残留键停用 DLSS-G，`FGInput = dlssg` 消费不受影响）。
 6. **静态世界 FP32 运动矢量去量化通过（HDR10 `format=24`，生产版 DLL）**：日志输出 `transparent_jitter_installed ... force=1`、`dlssg_camera_offsets valid=1 ... hook_ok=1`、`ngx_dlssg camera_matrices_active near=0.250000 far=600.000000 fov_rad=0.785398 aspect=1.777778 prev_reproj=0`、`ngx_dlssg mv_dequant_active w=3840 h=2160`、`sl_shutdown_before_exit res=0`，全程 0 次 `mv_dequant_failed` 与 0 次 `dequant_mv_shader_failed`；4K 大世界快速转视角目视确认天空/山体斜向条纹拉丝消除、角色/精灵运动正常、超分画面无异常。
 7. **相机钩子锁争用与易失寄存器修复通过（HDR10 `format=24`，生产版 DLL，含真实相机矩阵与运动矢量去量化全量回归）**：`Il2CppCallSiteHook` 在仅 DLSS-G 相机矩阵启用时跳过 `on_camera_enter` 未使用的 256B SEH 浮点拷贝与 `g_camera_mutex`，改用无锁 8 槽 seqlock 原子表传递托管 `Camera*`，并扩展 `build_camera_stub` 完整保存/恢复 `rcx/rdx/r8/r9` 与 `xmm0..xmm3`。全量实机日志输出 `transparent_jitter_installed ... force=1`、`dlssg_camera_offsets valid=1 ... hook_ok=1`、`ngx_dlssg camera_matrices_active near=0.250000 far=600.000000 fov_rad=0.785398 aspect=1.777778 prev_reproj=0`（0 次 fallback）、`ngx_dlssg mv_dequant_active w=3840 h=2160`（0 次 `mv_dequant_failed` / `dequant_mv_shader_failed`）、`dlssg_camera_hook_stats camera_calls=1024 render_calls=1024 native_faults=0`、`ngx_dlssg state status=0 presented=2 mode=eOn`、`sl_shutdown_before_exit res=0`；用户确认画面正常、GPU 恢复跑满且消除 128 FPS 锯齿（修复了 `39ba367` 引入的 GPU 利用率下降回退；未做 PresentMon 外部工具定量采集，不宣称额外帧率收益）。
 8. **官方 MFG 路由与 RTX 40 安全钳制/回退通过（HDR10 `format=24`，生产版 DLL，RTX 4070 SUPER）**：实机三轮单变量验证——① `NgxDlssg=on`（2x 零回归）：落 `caps mode=eOff max_gen=1 dyn_mfg=0 vsync_sup=1 min_dim=100`，稳态 `ngx_dlssg state status=0 presented=2 mode=eOn gen=1`，`camera_matrices_active` / `uialpha_captured w=3840 h=2160` / `mv_dequant_active w=3840 h=2160` / `dlssg_camera_hook_stats camera_calls=4096 render_calls=4096 native_faults=0` 正常，无 `mfg_*` 日志（`on` 不探测）；② `NgxDlssg=4x`（固定倍率钳制）：加载页同口径能力探测，首 3D 帧单次输出 `ngx_dlssg mfg_clamped requested=4x effective=2x max_gen=1`，稳态 `state status=0 presented=2 mode=eOn gen=1`；③ `NgxDlssg=dynamic:120`（动态 MFG 回退）：无 `config_warn reason=mode_invalid`，首 3D 帧单次输出 `ngx_dlssg mfg_fallback requested=dynamic effective=2x dyn_mfg=0`，稳态 `state status=0 presented=2 mode=eOn gen=1`，相机矩阵/UIAlpha/MV 去量化与相机钩子计数（`camera_calls=1024 render_calls=1024 native_faults=0`）均正常；三轮均无禁用锁存，`sl_shutdown_before_exit res=0`。
+9. **Present 帧级多实例交棒、UIAlpha 备选输出与 MV 去量化钳位带收紧（2026-12-24，HDR10 `format=24`）**：`5e4e78d` 将多实例活性由 200 ms 墙钟改为成功 Present 帧差 + 同帧绘制次序交棒后，角色界面进出 12 轮日志显示进入 12/12 次 0 帧交棒（`prev_pdiff=1 prev_ord=1 self_pord=2`，`prev_age_ms=15~31 ms`，`passthrough_total` 每次仅 +2），`mode=eOn` 全程保持，不再出现旧版 ~200 ms `eOff` 空窗；`759cdf7` 让 `on_draw3_candidate` / `on_sdr_blit_pre` 接受同帧 passthrough 备选输出后，角色界面进出 7 轮日志中 `temporal_reset reason=uir_switch` 由每次进入 2 行（~306 ms 停顿）降为 0 行，重叠首帧至交棒约 20~22 ms；`9954001` 收紧静态世界 MV 去量化钳位带（`lo=1.0*q1+(0.35/w,0.35/h)`、`hi=1.75*q1+(0.75/w,0.75/h)`），4K HDR10 日志确认 `mv_dequant_active w=3840 h=2160`、`mode=eOn` 全程保持、无 `DXGI_ERROR`/`device_removed`/fence 超时，用户目视确认静态世界平移无量化阶梯/闪烁、行走/待机角色与动态物体边缘无局部撕裂。
 
 **未验证 / 后续待办（NOT VERIFIED）**：
 
 1. **`DLSSGFlags::eEnableFullscreenMenuDetection` 评估**：当前仅设 `eRetainResourcesWhenOff`，尚未单变量实机评估全屏菜单检测标志对大地图/角色界面切换伪影的影响。
-2. **`FGOutput = DLSSG` 双 Streamline 嵌套**：同时加载桥与 OptiScaler 各自 `sl.interposer.dll` 时，切入 `eOn` 后触发 GPU 围栏 500 ms 超时与画面定格。
-3. **其余未覆盖项**：`dims_or_fmt` / `uir_switch` 实机日志观测、多分辨率/窗口/全屏长会话稳定性、外部工具（PresentMon）性能/延迟 A/B（不声明帧率或延迟收益）、发布包未自动拉取 Streamline 运行时、RTX 40 已实机验收 `on`（2x）零回归与 `4x` 钳制 / `dynamic:120` 回退 2x 并分别输出 `mfg_clamped` / `mfg_fallback`，但 **RTX 50 真多帧生成（`3x`..`6x`）、`eDynamic` 实际运行效果与 `mfg_set_options_fallback` 设置失败回退** 暂无 RTX 50 硬件做 E2 验收（仅 E1 单测覆盖），标为 **NOT VERIFIED**；游戏内菜单开关、`NgxDlssg` opt-in 键不进部署脚本 `$configValues`（仅在 `$ini`/`$defIni` 用 `Set-IniValueIfMissing` 补缺）、NGX 编入但 DLSS-G 未编入时回退 `dlssg_not_compiled`。
+2. **`FGOutput = DLSSG` 双 Streamline 嵌套**：同时加载桥与 OptiScaler 各自 `sl.interposer.dll` 时，切入 `eOn` 后触发 GPU 围栏 500 ms 超时与画面定格（移除 `OptiScaler.ini` 预检退让后该路径不再由桥自动拦截，当前缓解方式为使用 OptiScaler OptiFG / `FGOutput = DLSSG` 时手动设 `NgxDlssg=off`，同原生 DLSS-G 游戏）。
+3. **其余未覆盖项**：`dims_or_fmt` 实机日志观测（`uir_switch` 已在上列第 9 项实测消除）、多分辨率/窗口/全屏长会话稳定性、外部工具（PresentMon）性能/延迟 A/B（不声明帧率或延迟收益）、发布包未自动拉取 Streamline 运行时、RTX 40 已实机验收 `on`（2x）零回归与 `4x` 钳制 / `dynamic:120` 回退 2x 并分别输出 `mfg_clamped` / `mfg_fallback`，但 **RTX 50 真多帧生成（`3x`..`6x`）、`eDynamic` 实际运行效果与 `mfg_set_options_fallback` 设置失败回退** 暂无 RTX 50 硬件做 E2 验收（仅 E1 单测覆盖），标为 **NOT VERIFIED**；游戏内菜单开关、`NgxDlssg` opt-in 键不进部署脚本 `$configValues`（仅在 `$ini`/`$defIni` 用 `Set-IniValueIfMissing` 补缺）、NGX 编入但 DLSS-G 未编入时回退 `dlssg_not_compiled`。
 
-**推进需要什么**：1) 单变量评估 `eEnableFullscreenMenuDetection`；2) 如需面向普通用户默认启用，补齐 Streamline 运行时获取分发与外部工具性能 A/B 评估。
+4. **上游 `b48131d..d4ff823` 可借鉴至 NGX / DLSS-G 的三项后续优化（均未开始）**：① 将静态世界 FP32 MV 去量化扩展至 DLSS SR（`Ngx12Backend` / `NgxBackend`；开启 DLSS-G 时一次去量化由 SR 与 DLSS-G 共享，关闭时仅启用 `UPSCALE_MV_ONLY` 路径）；② 评估将半透明丝带/裙摆 1/4 分辨率 JFA 前景深度补全前移至 D3D11 共享深度（建议带配置开关做实机 A/B 后再默认启用）；③ 在 `on_sdr_om_set_render_targets` 增加 16 槽 RTV 指针缓存以消除每帧 `GetResource` COM 开销（代理重建/生命周期边界清空缓存）。
+
+**推进需要什么**：1) 单变量评估 `eEnableFullscreenMenuDetection`；2) 如需面向普通用户默认启用，补齐 Streamline 运行时获取分发与外部工具性能 A/B 评估；3) 按需推进上列第 4 项的三项后续优化。
 
 **相关代码位置**：`Dx11FsrBridge/NgxDlssG.h`、`Dx11FsrBridge/NgxDlssG.cpp`、`Dx11FsrBridge/NgxDlssGTest.cpp`、`Dx11FsrBridge/Il2CppCallSiteHook.h`、`Dx11FsrBridge/Il2CppCallSiteHook.cpp`、`Dx11FsrBridge/Il2CppCallSiteHookTest.cpp`、`Dx11FsrBridge/Ffx12Backend.h`、`Dx11FsrBridge/D3D12SwapChainProxy.h`、`Dx11FsrBridge/D3D12SwapChainProxy.cpp`、`Dx11FsrBridge/Ngx12Backend.cpp`、`Dx11FsrBridge/NgxBackend.h`、`Dx11FsrBridge/NgxBackend.cpp`、`Dx11FsrBridge/Ffx12Backend.cpp`、`Dx11FsrBridge/NgxReflex.h`、`Dx11FsrBridge/NgxReflex.cpp`、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`load_config`、`ngx_dlssg_conflict_probe`、`hooked_factory2_create_swap_chain_for_hwnd`、`hooked_draw_indexed`、`hooked_om_set_blend_state`、`hooked_om_set_render_targets*`、`DllMain`）、`Dx11FsrBridge/Dx11FsrBridge.package.ini`、`scripts/Deploy-Bridge.ps1`、`.github/workflows/compile-check.yml`、`.github/workflows/build-release.yml`。
 
@@ -220,6 +221,30 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 **推进需要什么**：1) 先决定是否做 `.dds↔.gdds` 回退并准备真实 GDDS 样本；2) 做 GPU 计数器/同分辨率 A/B 证明性能后果；3) 多设备/淘汰/observe 回归按需补 E2；4) 评估 `ActiveRemove` 重复扫描与 `EnqueueLoad` 早退终态是否单独改；5) 如需验证 `[stat]`，先找到可正常退出的测试路径。
 
 **相关代码位置**：`TextureLoader/TextureLoader.cpp`（`ReplacementEntry::load_states`、`FindLoadState` / `LoadStateBlocksDevice` / `SetLoadState`、`ExecuteLoadTask`、`HookCreateTexture2D`、`HookSetShaderResourcesCommon`、`EnqueueLoad`）、`TextureLoader/mod_ini.cpp`、`TextureLoader/dds_loader.cpp`、`TextureLoader/ARCHITECTURE.md`。
+
+---
+
+## 23. `NgxMvPrecisionUpgrade`（NGX 专用 16-bit MV/RT 池精度升格，opt-in 默认 `0`）：HDR10 + `Ngx12Backend` + DLSS-G 路径已通过 E2，SDR / D3D11 NGX / 关闭分支仍待实机覆盖
+
+**现状**：2026-12-24 落地 NGX 专用 opt-in 配置键 `NgxMvPrecisionUpgrade`（默认 `0` = 关；`[Dx11FsrBridge]` 段内读取；`Dx11FsrBridge/Dx11FsrBridge.package.ini` 第四节 NGX 专用；`scripts/Deploy-Bridge.ps1` 走 `Set-IniValueIfMissing` 在 live ini 与 default_config 双侧补默认 `0`，不覆盖用户手改）。仅在 `DX11FSRBRIDGE_ENABLE_NGX` 编译守卫内生效，且运行期要求 `ffx12::backend() == ffx12::BackendKind::Ngx`（`Ffx12Backend=native` 或非 RTX `auto` 永不升格；`Dx11FsrBridge/Ffx12Backend.cpp` 零改动）。开启时在 `ID3D11Device::CreateTexture2D` 将原神 motion/color 共享池（`DXGI_FORMAT_R10G10B10A2_TYPELESS`、`bind=0x28(SRV|RT)`、`misc=0`、默认 usage、`cpu=0`、1 mip / 1 array / 1 sample、`w>=640 && h>=360`）升格为 `DXGI_FORMAT_R16G16B16A16_UNORM (11)`，通过 `CreateSRV/UAV/RTV` 钩子（vtable 槽位 7/8/9）把 `23/24` 视图重映射为 `11`；`Mv16TrackToken`（`SetPrivateDataInterface` 无锁令牌）随纹理销毁回收 256 槽登记表，满表（`insert` 失败）与创建失败均按原始 `desc` 重建 fail-open。`NgxDlssG` 检测到 `fmt=11` motion 时跳过 10-bit `kDequantMvHlsl`（`ngx_dlssg mv_dequant_skipped reason=mv16_unorm`）。`Ngx12Backend` / `NgxBackend` / `NgxDlssG` 均已适配 `fmt=11`。
+
+**已实测（E1 / E2）**：
+- **E1**：六道离线门禁 G1–G6 全绿；`DX11FSRBRIDGE_ENABLE_NGX=OFF` 独立构建 0 错误 / 0 未引用符号告警；`MvPrecisionUpgradeTest` 与 `Ngx12BackendTest` 通过；独立前置审核与独立代码审核均为 `PASS_WITH_NOTES`（`§3.6` 九项全 `PASS`）。
+- **E2（2026-12-24，RTX 4070 SUPER，4K HDR10，`NgxMvPrecisionUpgrade=1`，`NgxDlssg=on`，`9,216` dispatches）**：`ngx_mv_precision_upgrade enabled=1 fmt=23->11`；跨 2 个场景共升格 8 张纹理（6×3840×2160 + 2×1920×1080，全部 `tracked=1 token=1`）；场景切换回收槽位 1/3 并被新纹理复用（验证无锁 CAS 回收与 ABA 安全）；`fallback=original` / `fallback=tracker_full` / `view_fail` / `unexpected_view` 均为 0；`fsr2_id_sig fmts=c11/d19/m11/o0_48/o1_23`；`ngx12_core create_feature ok=1`；`ngx_dlssg mv_dequant_skipped reason=mv16_unorm` 生效；`dlssg_camera_hook_stats native_faults=0`；`sl_shutdown_before_exit res=0`；画面正常。
+- **原型轮 16-bit 精度自证（E2）**：开启同机制升格后读回统计角色与世界 `off10_pct=98.8%~99.2%`、`mean_err10=0.331~0.346`，连续 1-LSB 16-bit 步进；DLSS-G Visualizer `Test - Depth/MVec Alignment` 确认角色网格状假边缘消失。
+
+**仍待解决 / 未验证**：
+1. **SDR 会话与 D3D11 `NgxBackend` / 纯 DLSS SR 路径未做 E2**：当前 E2 仅覆盖 4K HDR10 + `Ngx12Backend` + DLSS-G 路径；SDR（`NgxPqChain` 自动旁路）与 `NgxDlssg=off`（含 D3D11 `NgxBackend`）仅有 E1 单测/审核覆盖，缺实机 E2。
+2. **`NgxMvPrecisionUpgrade=0` 默认关闭分支回归局未单独跑**：E1 已验证 `=0` 时不挂槽位 `7/8/9`、不进入升格分支；本轮部署测试只跑了 `=1`，缺一局 `=0` 实机回归确认零异常。
+3. **显存成本与长跑稳定性未量化**：4K 下 `fmt=23` (4 B/px) → `fmt=11` (8 B/px) 约增加 ~200 MB 显存（估算，非实测）；未做长会话显存曲线观测，也未做 PresentMon A/B（不得声称帧率收益）。
+4. **已知 MINOR（不阻塞放行）**：三类视图钩子共用 `g_mv16_view_fail_logged` / `g_mv16_unexpected_view_logged` 前 8 条配额；`NgxDlssG` 在 `dispatch_dequant_mv` 门控内每帧调 1 次 `fi->motion->GetDesc(&md)`；诊断构建下极罕见 `tracker_full` 分支未复位 `effective_desc = desc`；`SetPrivateDataInterface` 失败保持 `tracked=1` 时若释放地址被非 `CreateTexture2D` 资源复用并请求 `R10G10B10A2` 视图存在理论误重映射风险；未改动 `Ffx12Backend.cpp` 的 `g_backend` 为非原子既有变量（依赖 `route_from_d3d11_device` 先于 RT 池创建的时序）；`NgxMvPrecisionUpgrade=1` 且 `Ffx12Backend=native` 时仍挂空转钩子（运行期严格拒绝升格）。
+
+**推进需要什么**：
+1. 补跑 SDR 会话、纯 DLSS SR（`NgxDlssg=off`，含 D3D11 `NgxBackend`）实机 E2，以及 `NgxMvPrecisionUpgrade=0` 回归局。
+2. 视上述 E2 结果再评估是否将默认值由 `0` 调整为 `1`（需先有 SDR / D3D11 NGX / 长跑与显存观测数据）。
+3. 若后续处理 MINOR，可在不改动 `Ffx12Backend.cpp` 的前提下拆分三类视图的限频日志计数、缓存 motion 格式、诊断分支 `tracker_full` 复位 `effective_desc = desc`。
+
+**相关代码位置**：`Dx11FsrBridge/MvPrecisionUpgrade.h`、`Dx11FsrBridge/MvPrecisionUpgradeTest.cpp`、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`mv_precision_tracker`、`Mv16TrackToken`、`hooked_create_texture_2d`、`hooked_create_srv`/`hooked_create_uav`/`hooked_create_rtv`、`need_mv_precision_view_hooks`、`load_config`）、`Dx11FsrBridge/Ngx12Backend.h`、`Dx11FsrBridge/Ngx12Backend.cpp`、`Dx11FsrBridge/Ngx12BackendTest.cpp`、`Dx11FsrBridge/NgxDlssG.cpp`、`Dx11FsrBridge/NgxBackend.cpp`、`Dx11FsrBridge/Dx11FsrBridge.package.ini`、`scripts/Deploy-Bridge.ps1`。
 
 ---
 

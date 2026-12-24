@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "BridgeLogger.h"
+#include "MvPrecisionUpgrade.h"
 #include "Ngx12Backend.h"
 // 2026-12-20（Stage B）：on_upscale_submit(const void *input, ...) 由桥主文件传入
 // &sdk_in（类型为 ffx12::FrameInput）。Ffx12Backend.h 是既有头，仅用于读取 POD 字段
@@ -371,10 +372,21 @@ std::uint64_t g_uialpha_epoch = 0;
 std::uint32_t g_uialpha_w = 0;
 std::uint32_t g_uialpha_h = 0;
 std::uint64_t g_uialpha_generation = 0;
-const void *g_uialpha_expected_output = nullptr;
+UiExpectedOutputs g_uialpha_expected_outputs {};
 std::uint64_t g_uialpha_expected_epoch = 0;
 std::uint32_t g_uialpha_expected_w = 0;
 std::uint32_t g_uialpha_expected_h = 0;
+
+// 2026-12-24（重叠期 passthrough 输出备选）：调用方必须已持叶子锁 g_uialpha_mutex；
+// 清空主/备选输出并同步清零 epoch/尺寸元组，避免残留状态在后续 Present 误匹配旧地址。
+void clear_uialpha_expected_outputs_locked() noexcept
+{
+    g_uialpha_expected_outputs.clear_all();
+    g_uialpha_expected_epoch = 0;
+    g_uialpha_expected_w = 0;
+    g_uialpha_expected_h = 0;
+}
+
 bool g_uialpha_frame_ready = false;
 
 // 2026-12-21（SDR 交换链清后缓冲 Alpha + 影子 BlendState 捕获 2D UIAlpha）：
@@ -509,6 +521,8 @@ void reset_uialpha_device_locked(ID3D11Device *new_dev, SdrDetachedResources &de
     g_uialpha_epoch = 0;
     g_uialpha_w = 0;
     g_uialpha_h = 0;
+    // 2026-12-24：设备重建时同步清空主/备选输出与 epoch/尺寸元组。
+    clear_uialpha_expected_outputs_locked();
     g_uialpha_frame_ready = false;
     ++g_uialpha_generation;
     ++g_sdr_shadow_gen;
@@ -1937,8 +1951,12 @@ void main(uint3 id : SV_DispatchThreadID)
     float2 d_est = 0.5 * sqrt(max(abs(cam_mv), abs(game_mv)));
     float2 q1 = 8.0 * max(d_est, float2(1.0 / 1023.0, 1.0 / 1023.0)) / 1023.0;
     float2 err = abs(game_mv - cam_mv);
-    float2 lo = 3.0 * q1 + float2(0.75 / wf, 0.75 / hf);
-    float2 hi = 5.0 * q1 + float2(1.50 / wf, 1.50 / hf);
+    // 2026-12-24（收紧静态世界去量化钳位带）：对齐上游 Ffx12Backend.cpp:671-675 同源注释实测，
+    // 11.51°/0.61° 镜头扫视下 100.00%/99.99% 静态像素落于 1.0*q1+0.25/wf 内（实现取 0.35/wf 留余量）；
+    // 旧 3.0*q1..5.0*q1 在 4K 下宽达 9~27 px，误将 35.4%（3321/9373）动态伴随物体像素钳死到 cam_mv
+    // （warp SAD 6.920 -> 12.836），导致行走/待机角色与动态物体局部撕裂；收紧后可保留动态 MV 同时稳定静态世界。
+    float2 lo = 1.0 * q1 + float2(0.35 / wf, 0.35 / hf);
+    float2 hi = 1.75 * q1 + float2(0.75 / wf, 0.75 / hf);
     float2 t = saturate((err - lo) / max(hi - lo, float2(1e-7, 1e-7)));
     float tb = max(t.x, t.y);
     float blend = tb * tb * (3.0 - 2.0 * tb);
@@ -3306,7 +3324,8 @@ bool dispatch_cloth_depth_repair(ID3D11DeviceContext *ctx, ID3D11Device *dev,
         dd.Format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
     const bool motion_fmt_ok =
         md.Format == DXGI_FORMAT_R10G10B10A2_TYPELESS ||
-        md.Format == DXGI_FORMAT_R10G10B10A2_UNORM;
+        md.Format == DXGI_FORMAT_R10G10B10A2_UNORM ||
+        md.Format == DXGI_FORMAT_R16G16B16A16_UNORM;
     if (!depth_fmt_ok || !motion_fmt_ok)
     {
         if (dd.Width == w && dd.Height == h && md.Width == w && md.Height == h)
@@ -3562,7 +3581,10 @@ bool dispatch_cloth_depth_repair(ID3D11DeviceContext *ctx, ID3D11Device *dev,
                               DXGI_FORMAT_X32_TYPELESS_G8X24_UINT, local_stencil_srv))
         return false;
     if (!ensure_cloth_raw_srv(dev, g_cloth_motion_srvs, raw_motion,
-                              DXGI_FORMAT_R10G10B10A2_UNORM, local_motion_srv))
+                              static_cast<DXGI_FORMAT>(
+                                  mv_precision::resolved_r10_or_r16_srv_format(
+                                      static_cast<std::uint32_t>(md.Format))),
+                              local_motion_srv))
         return false;
 
     ClothDepthCsStateGuard guard;
@@ -4614,10 +4636,8 @@ void invalidate_uialpha_cache(bool reset_shader = false)
         g_uialpha_w = 0;
         g_uialpha_h = 0;
         ++g_uialpha_generation;
-        g_uialpha_expected_output = nullptr;
-        g_uialpha_expected_epoch = 0;
-        g_uialpha_expected_w = 0;
-        g_uialpha_expected_h = 0;
+        // 2026-12-24：缓存失效时同步清空主/备选输出与 epoch/尺寸元组。
+        clear_uialpha_expected_outputs_locked();
         g_uialpha_frame_ready = false;
         if (reset_shader)
         {
@@ -5000,6 +5020,19 @@ void note_dispatch_fusion(bool did_flip, bool hudless_written) noexcept
 bool is_active() noexcept
 {
     return g_active.load(std::memory_order_acquire);
+}
+
+// 2026-12-24（重叠期 passthrough 输出备选）：无锁早退；仅活跃期持叶子锁记录同帧备选输出纹理。
+// 不检查 g_ui_capture_armed/g_sdr_ui_blit_armed：同帧绘制顺序可能 passthrough 先于 on_upscale_submit 武装。
+void note_passthrough_output(const void *output_tex) noexcept
+{
+    if (output_tex == nullptr ||
+        !g_active.load(std::memory_order_acquire) ||
+        g_disabled.load(std::memory_order_acquire) ||
+        g_exiting.load(std::memory_order_acquire))
+        return;
+    std::lock_guard<std::mutex> lock(g_uialpha_mutex);
+    g_uialpha_expected_outputs.add_alt(output_tex);
 }
 
 // 2026-12-21（P3）：调用方在获取 Ngx12Backend::g_mutex 之前调用；只读池元信息 + 叶子锁内取缓存。
@@ -5903,10 +5936,25 @@ void on_upscale_submit(const void *input, void *context) noexcept
         flip_d3d11_device && local_flipped_depth_d11 && local_flipped_motion_d11 &&
         local_flipped_motion_uav && snap_rw > 0u && snap_rh > 0u)
     {
-        (void)dispatch_dequant_mv(static_cast<ID3D11DeviceContext *>(context),
-                                  flip_d3d11_device.Get(), local_flipped_depth_d11.Get(),
-                                  local_flipped_motion_d11.Get(), local_flipped_motion_uav.Get(),
-                                  cd, snap_rw, snap_rh, snap.pool_epoch);
+        bool skip_dequant_mv16 = false;
+        if (fi != nullptr && fi->motion != nullptr)
+        {
+            D3D11_TEXTURE2D_DESC md {};
+            fi->motion->GetDesc(&md);
+            skip_dequant_mv16 = mv_precision::is_upgraded_motion_format(static_cast<std::uint32_t>(md.Format));
+        }
+        if (skip_dequant_mv16)
+        {
+            NGX_DLSSG_LOG_ONCE(2, dlssg_mv_dequant_skipped_mv16,
+                               "ngx_dlssg mv_dequant_skipped reason=mv16_unorm");
+        }
+        else
+        {
+            (void)dispatch_dequant_mv(static_cast<ID3D11DeviceContext *>(context),
+                                      flip_d3d11_device.Get(), local_flipped_depth_d11.Get(),
+                                      local_flipped_motion_d11.Get(), local_flipped_motion_uav.Get(),
+                                      cd, snap_rw, snap_rh, snap.pool_epoch);
+        }
     }
 
     // slSetTagForFrame（depth/motion/hudless，仅当 HUDLess 有效；ResourceTag 数组）。
@@ -5954,17 +6002,16 @@ void on_upscale_submit(const void *input, void *context) noexcept
         g_uialpha_frame_ready = false;
         if (can_arm_ui_capture)
         {
-            g_uialpha_expected_output = hudless_src_output_ptr;
+            // 2026-12-24（重叠期 passthrough 输出备选）：只更新主指针并保留同帧备选，
+            // 支持同帧 passthrough draw 先于本帧 submit 的绘制顺序。
+            g_uialpha_expected_outputs.set_primary(hudless_src_output_ptr);
             g_uialpha_expected_epoch = snap.pool_epoch;
             g_uialpha_expected_w = snap.display_w;
             g_uialpha_expected_h = snap.display_h;
         }
         else
         {
-            g_uialpha_expected_output = nullptr;
-            g_uialpha_expected_epoch = 0;
-            g_uialpha_expected_w = 0;
-            g_uialpha_expected_h = 0;
+            clear_uialpha_expected_outputs_locked();
         }
     }
     if (can_arm_ui_capture)
@@ -6403,18 +6450,18 @@ void on_draw3_candidate(void *context, void *backbuffer_tex) noexcept
         context == nullptr || backbuffer_tex == nullptr)
         return;
 
-    const void *expected_output = nullptr;
+    UiExpectedOutputs expected {};
     std::uint64_t expected_epoch = 0;
     std::uint32_t expected_w = 0;
     std::uint32_t expected_h = 0;
     {
         std::lock_guard<std::mutex> lock(g_uialpha_mutex);
-        expected_output = g_uialpha_expected_output;
+        expected = g_uialpha_expected_outputs;
         expected_epoch = g_uialpha_expected_epoch;
         expected_w = g_uialpha_expected_w;
         expected_h = g_uialpha_expected_h;
     }
-    if (expected_output == nullptr || expected_w == 0u || expected_h == 0u)
+    if (!expected.any() || expected_w == 0u || expected_h == 0u)
     {
         g_ui_capture_armed.store(false, std::memory_order_release);
         return;
@@ -6448,12 +6495,12 @@ void on_draw3_candidate(void *context, void *backbuffer_tex) noexcept
     {
         ComPtr<ID3D11Resource> s1_res;
         srv1->GetResource(s1_res.GetAddressOf());
-        if (!s1_res || s1_res.Get() != expected_output)
+        if (!s1_res || !expected.matches(s1_res.Get()))
             return;
     }
     ComPtr<ID3D11Resource> s0_res;
     srv0->GetResource(s0_res.GetAddressOf());
-    if (!s0_res || s0_res.Get() == expected_output || s0_res.Get() == backbuffer_tex)
+    if (!s0_res || expected.matches(s0_res.Get()) || s0_res.Get() == backbuffer_tex)
         return;
 
     // 校验 UI 源 SRV 与纹理描述。
@@ -6658,7 +6705,7 @@ bool is_sdr_ui_phase_active() noexcept
     return g_sdr_ui_phase_active.load(std::memory_order_acquire);
 }
 
-// 无副作用校验：仅确认武装状态、RTV[0] == backbuffer_tex、PS SRV[0] == g_uialpha_expected_output。
+// 无副作用校验：仅确认武装状态、RTV[0] == backbuffer_tex、PS SRV[0] 匹配主输出或本帧备选。
 // 不消费武装，确保 hooked_draw_indexed 早退路径下本帧安全回退 Preset A。
 bool on_sdr_blit_pre(void *context, void *backbuffer_tex) noexcept
 {
@@ -6669,12 +6716,12 @@ bool on_sdr_blit_pre(void *context, void *backbuffer_tex) noexcept
         context == nullptr || backbuffer_tex == nullptr)
         return false;
 
-    const void *expected_output = nullptr;
+    UiExpectedOutputs expected {};
     {
         std::lock_guard<std::mutex> lock(g_uialpha_mutex);
-        expected_output = g_uialpha_expected_output;
+        expected = g_uialpha_expected_outputs;
     }
-    if (expected_output == nullptr)
+    if (!expected.any())
         return false;
 
     ID3D11DeviceContext *ctx = static_cast<ID3D11DeviceContext *>(context);
@@ -6699,7 +6746,7 @@ bool on_sdr_blit_pre(void *context, void *backbuffer_tex) noexcept
         return false;
     ComPtr<ID3D11Resource> s0_res;
     srv0->GetResource(s0_res.GetAddressOf());
-    return s0_res && s0_res.Get() == expected_output;
+    return s0_res && expected.matches(s0_res.Get());
 }
 
 // 2026-12-21（SDR 方法 A）：最终 DrawIndexed(3) blit 正常路径结束后执行仅写 Alpha 清零。
@@ -7054,6 +7101,10 @@ void on_sdr_ui_extract_pre_present(void *backbuffer_tex) noexcept
         g_sdr_shadow_bound = false;
         if (was_phase_active)
             g_uialpha_frame_ready = false;
+        // 2026-12-24（重叠期 passthrough 输出备选）：桥回调每次 Present 均先调用本函数再调用
+        // on_present_pre，因此这里是全部 Present 出口（含 on_present_pre 各早退分支）的主清空点；
+        // 必须在既有锁块内无条件清空，避免上一帧的输出指针在下一帧因地址复用被误匹配。
+        clear_uialpha_expected_outputs_locked();
     }
 
     if (g_exiting.load(std::memory_order_acquire))
@@ -7374,6 +7425,9 @@ void on_present_pre(void *proxy_swapchain) noexcept
 
         {
             std::lock_guard<std::mutex> lock(g_uialpha_mutex);
+            // 2026-12-24（重叠期 passthrough 输出备选）：双保险清空，依赖桥回调先调用
+            // on_sdr_ui_extract_pre_present 的调用顺序约束；复用既有锁块，不新增锁。
+            clear_uialpha_expected_outputs_locked();
             g_uialpha_frame_ready = false;
         }
         {
@@ -7465,6 +7519,9 @@ void on_present_pre(void *proxy_swapchain) noexcept
                 ua_ready = true;
             }
             g_uialpha_frame_ready = false;
+            // 2026-12-24（重叠期 passthrough 输出备选）：双保险清空，依赖桥回调先调用
+            // on_sdr_ui_extract_pre_present 的调用顺序约束；复用既有锁块，不新增锁。
+            clear_uialpha_expected_outputs_locked();
         }
         if (ft == nullptr)
             return;
@@ -8460,10 +8517,7 @@ void detach_on_process_exit() noexcept
             g_uialpha_w = 0;
             g_uialpha_h = 0;
             ++g_uialpha_generation;
-            g_uialpha_expected_output = nullptr;
-            g_uialpha_expected_epoch = 0;
-            g_uialpha_expected_w = 0;
-            g_uialpha_expected_h = 0;
+            clear_uialpha_expected_outputs_locked();
             g_uialpha_frame_ready = false;
         }
     }
