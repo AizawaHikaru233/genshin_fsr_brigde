@@ -3,7 +3,6 @@
 # 用法：
 #   powershell -ExecutionPolicy Bypass -File .\deploy-test.ps1
 #   powershell -ExecutionPolicy Bypass -File .\deploy-test.ps1 -Route Starward
-#   powershell -ExecutionPolicy Bypass -File .\deploy-test.ps1 -Route Fufu
 #
 # 前提：已运行 build.ps1，产物为 <root>\build\TextureLoader.dll
 #
@@ -14,12 +13,12 @@
 #       `set_target_properties(... OUTPUT_NAME "TextureLoader")`，并注明
 #       "作为普通 DLL 由宿主插件加载器（如 Starward DllList）加载"）
 #   即本项目**不再**以 d3d11.dll 代理形式部署，而是作为独立 DLL 由宿主加载。
-#   因此改为部署到宿主插件的 payload 目录（两条真实路线），与
+#   因此改为部署到宿主插件的 payload 目录（Starward 路线），与
 #   scripts/Deploy-Bridge.ps1 的路线定义保持一致。
 param(
-    # 目标路线：Both（默认）/ Starward / Fufu
-    [ValidateSet('Both', 'Starward', 'Fufu')]
-    [string]$Route = 'Both',
+    # 目标路线：Starward（默认）
+    [ValidateSet('Starward')]
+    [string]$Route = 'Starward',
     # 覆盖构建目录（默认 = 本脚本同目录 \ build）
     [string]$BuildDir = ''
 )
@@ -44,8 +43,7 @@ if (-not (Test-Path -LiteralPath $srcIni)) {
 
 # 与 scripts/Deploy-Bridge.ps1 一致的路线定义（payload\TextureLoader 子目录）
 $routes = @(
-    [pscustomobject]@{ Name = 'Starward'; Dir = 'D:\miHoYo Games\Starward\原神解帧FSR插件包\payload\TextureLoader' },
-    [pscustomobject]@{ Name = 'Fufu';     Dir = 'D:\Program Files\FufuLauncher\Plugins\FSR-Bridge-Plugin\payload\TextureLoader' }
+    [pscustomobject]@{ Name = 'Starward'; Dir = 'D:\miHoYo Games\Starward\原神解帧FSR插件包\payload\TextureLoader' }
 )
 if ($Route -ne 'Both') {
     $routes = $routes | Where-Object { $_.Name -eq $Route }

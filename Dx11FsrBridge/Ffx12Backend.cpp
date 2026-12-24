@@ -90,7 +90,7 @@ bool g_gpu_only_transport_available = false;
 //   false        = dispatch 内提交+等待+拷贝（同步，输出目标始终与 Present 一致）
 // 注意：异步要求输出目标在 dispatch 与 Present 之间不变。AMD RDNA2（RX 6000 系）
 // 在游戏 HDR 渲染下输出目标逐帧双缓冲交替，会与单槽 pending 错位（黑屏与正常
-// 画面交替）——安装器/芙芙启动器按显卡写入 ini Ffx12AsyncUpscale=0（RDNA2）或
+// 画面交替）——安装器按显卡写入 ini Ffx12AsyncUpscale=0（RDNA2）或
 // =1（其他显卡）；此处缺省值为非 RDNA2 的默认。
 bool g_async_upscale = true;
 // 2026-12-20：无锁镜像供 async_upscale_enabled()（Present 路径）无锁读取，

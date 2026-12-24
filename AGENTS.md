@@ -92,11 +92,8 @@
 | 指针/引用 | `Type *p` / `Type &r`（空格靠左） | `ID3D11Device *device` |
 | 空指针 | **`nullptr`**，禁止 `NULL` | 历史遗留的 `NULL` 属待清理项 |
 | 行宽 | 目标 ≤120 字符 | 新代码不要加剧超标 |
-| 行尾 | **提交为 LF**，工作区 CRLF | `core.autocrlf=true`；`.gitattributes` 仅对 `*.lua` 强制 CRLF |
+| 行尾 | **提交为 LF**，工作区 CRLF | `core.autocrlf=true` |
 | 命名 | 全局 `g_xxx`；常量 `k_xxx`；类型 `PascalCase`；函数 `snake_case` | 仓库统一 |
-
-**行尾红线**：`.lua` 文件**必须是 CRLF**。宿主（FufuLauncher）按行解析，
-LF 会让 `install.write_config` 整张表被当成一行 → **静默不写 config.ini，无任何报错**。
 
 ### 2. 注释
 
@@ -204,13 +201,12 @@ LF 会让 `install.write_config` 整张表被当成一行 → **静默不写 con
 | 31 | **同一份数据存在两套坐标系，却没在交付物上标明** | 转储同时产出 `.raw`（精确统计用）与 `.png`（人眼看），而 `.png` 相对 `.raw` 是上下镜像的 ⇒ **任何「目视给的坐标」在分析器里都落到镜像位置**，据之下结论全错 | 一个交付里若有两种表示（raw/png、行/列、0 基/1 基、左上/左下原点），必须 ① 在文件头/文档写明 ② 加自检断言两者一致；**人给的坐标在喂给程序前，先换算并回报换算结果** |
 | 32 | **自动化判据产出的候选，没做一次独立的感官确认** | 用「前景 + 低 MV + 连成片」自定位目标 ⇒ **实际找到的是一棵静止的树**；该判据对任何静止大块前景都成立 | **判据再漂亮，也必须用一次独立确认兜底**：把候选区域裁出来用眼睛看是不是目标；形状不对就换判据，始终找不到就**如实说「无法证明」** |
 
-### 编码类改动的三条硬规则
+### 编码类改动的两条硬规则
 
 | 文件类型 | 编码要求 | 原因 |
 |---|---|---|
 | `.ps1` | **UTF-8 带 BOM** | PS 5.1 对无 BOM 文件按 GBK 解码 → 吃引号 → ParserError |
 | `.bat` | **不能有 BOM，且体内不能有非 ASCII** | cmd 按 ANSI/OEM 码页解码 |
-| `.lua` | **CRLF，且文件内零注释** | 宿主按行解析（见 §二.1 行尾红线、§四.H④） |
 
 > 两者规则相反，混用必坏。且**编码类改动不能只看「没有乱码」**（见错误 #19/#21）。
 
@@ -260,7 +256,7 @@ LF 会让 `install.write_config` 整张表被当成一行 → **静默不写 con
 ### E. 部署（需要实机验证时）
 
 - [ ] **游戏已完全退出**（部署脚本拒绝覆盖被占用的 DLL）
-- [ ] 两条安装路线都已部署，且 sha 一致
+- [ ] 已部署路线均与构建产物一致，且 sha 一致
 - [ ] 诊断开关**处于预期状态**（生产应为关）
 - [ ] 旧版本已备份（`.bak-*`），**记录可回退的 sha**
 
@@ -284,9 +280,7 @@ LF 会让 `install.write_config` 整张表被当成一行 → **静默不写 con
       `商城完整包`；也不点具体发布渠道名
 - [ ] 替代表述：用**中性**说法 —— `发布包` / `GitHub 发布包` / `本地发布包` / `本包` / `随包内置` / `本地分发包`
 - [ ] ★ **「不内置、由安装器在用户机器上获取」这个事实必须保留**（重要分发合规信息），只去掉标签，不删事实
-- [ ] ⚠️ **不属于本约束的两种「命中」，不要一刀切**：
-      · `FufuGraphicsPlugin/**` 的**旧 Lite 包布局** = 历史目录布局名（`..\..\FSRGraphicsPayload\...`），
-        描述代码为什么回退到该路径 ⇒ **保留**
+- [ ] ⚠️ **不属于本约束的命中，不要一刀切**：
       · `.github/workflows/build-release.yml` 的注释提到**已移除的旧包概念** ⇒ **保留**
         （该文件名沿用自旧概念，但 workflow 本身仍在使用，**勿删**）
 - [ ] 自查（**应 0 命中**）：
@@ -307,14 +301,14 @@ LF 会让 `install.write_config` 整张表被当成一行 → **静默不写 con
 
 **术语**
 
-- **自有组件** = 本项目自己写、自己编译的组件（下表 4 个）。
+- **自有组件** = 本项目自己写、自己编译的组件（下表 3 个）。
 - **上游组件** = 别人分发、本项目只做搬运与校验的组件（OptiScaler / ReShade + RenoDX / 3dmigoto /
   DirectStorage / DLSS / FPS Unlocker / `amd_fidelityfx_*`）⇒ **不参与**本规则：版本记在
   `SharedResources/upstream-versions.json`，由 `tools/Update-UpstreamComponents.ps1` 按官方 SHA-256 校验。
 
 **单一事实源**：仓库根 **`Version.cmake`** 的 `set(FSR_SUITE_VERSION x.y.z.w)`。
 
-- 4 个自有组件的 `CMakeLists.txt` 顶部统一 `include(.../Version.cmake)`，
+- 3 个自有组件的 `CMakeLists.txt` 顶部统一 `include(.../Version.cmake)`，
   再 `project(<Name> VERSION ${FSR_SUITE_VERSION} ...)`。
 - 各 `.rc` **不写版本字面量**：经 `configure_file` 由 `Version.h.in` 生成的头
   （`*_VERSION_COMMA` / `*_VERSION_DOTTED`）取宏。
@@ -326,72 +320,39 @@ LF 会让 `install.write_config` 整张表被当成一行 → **静默不写 con
 | 自有组件 | 产物 DLL | 版本来源链 |
 | --- | --- | --- |
 | `Dx11FsrBridge` | `Dx11FsrBridge.dll` | `Version.cmake` → `CMakeLists.txt` 的 `project()` → `Version.h.in` → 生成 `Version.h` → `Dx11FsrBridge.rc` |
-| `FufuGraphicsPlugin` | **`FSR-Bridge-Plugin.dll`** | 同上链（`FufuGraphicsPlugin.rc`） |
 | `AntiPlayerMosaic` | `AntiPlayerMosaic.dll` | 同上链（`AntiPlayerMosaic.rc`） |
 | `TextureLoader` | `TextureLoader.dll` | 同上链（`TextureLoader.rc`） |
 
-> ⚠️ 芙芙商城包里的 `FSR-Bridge-Plugin.dll` **不是第 5 个自有组件**：它就是
-> `FufuGraphicsPlugin` 的产物（`set_target_properties(... OUTPUT_NAME "FSR-Bridge-Plugin")`），
-> 打包脚本按 `FileVersion == "$version.0"` 断言两者一致。
 > 另：`payload\` 下的 `UnlockerStub.dll` 由**上游** unlockfps 运行时自建，**非**自有组件。
-
-#### ② 读不到 CMake 的「一致性副本」（必须手工跟号）
-
-| 文件 | 内容 | 要求 |
-| --- | --- | --- |
-| `FufuGraphicsPlugin/config.ini` | `Version = x.y.z`（启动器插件清单，**只能 3 段式**） | 与 `Version.cmake` 同步，文件内注释写明该要求 |
-
 > 打包脚本 `Build-OnlineInstaller.ps1` 用 `^(\d+\.\d+\.\d+)` 从 `Dx11FsrBridge.dll` 的 `FileVersion`
-> 取 **3 段式** 版本号，用于包名与 `Package-Version.txt`，并**改写** stage 里的 `config.ini` ——
-> 这是**包内**唯一需要手工跟号的一致性副本。
+> 取 **3 段式** 版本号，用于包名与 `Package-Version.txt`。
 
-#### ③ 发版时改哪些文件（照此清单，不会漏）
+#### ② 发版时改哪些文件（照此清单，不会漏）
 
 1. `Version.cmake` —— 只改 `set(FSR_SUITE_VERSION x.y.z.w)` **一行**（唯一动作）
-2. `FufuGraphicsPlugin/config.ini` —— `Version = x.y.z`
 
-- **不用动**（自动派生）：4 个 `CMakeLists.txt`、4 个 `Version.h.in`、4 个 `.rc`。
+- **不用动**（自动派生）：3 个 `CMakeLists.txt`、3 个 `Version.h.in`、3 个 `.rc`。
 - **不用动**（无自身版本号）：`tools/FpsUnlockInstaller/**`（运行时用 `Get-FileVersionLabel` 读各 DLL 的
   `FileVersion` 显示）、`Build-OnlineInstaller.ps1`。
-- **不用动**（**不进任何包** ⇒ **不跟版本号**）：`FufuGraphicsPlugin/*.lua`。
 
-#### ④ `FufuGraphicsPlugin/*.lua`：文件内【零注释】（硬约束）
-
-> ⚠️ 两个 Lua 安装脚本里不得出现任何注释 —— 整行 `--`、行尾 `--`、块注释 `--[[ ... ]]` / `--[==[ ... ]==]`
-> **一律禁止，一个都不留**。版本号一类说明写在别处，不写进 Lua。
-
-**理由**：宿主按行解析安装脚本（与 §二.1 行尾红线同一个宿主），注释行会让它**认不出脚本** ⇒ 安装中断。
-历史上已两次踩坑并专门清理，且因「版本号同步注释」回归过一次。
-
-**实测判据（每次改完必跑，期望 0 命中）**：
-
-```powershell
-Select-String -Path 'FufuGraphicsPlugin\*.lua' -Pattern '--'
-# 期望：无任何输出
-```
-
-- ⚠️ **不是**注释、**不要**误删：Lua 里的 `Version = "x.y.z"` 是**普通表字段**，
-  由 `install.write_config` 写进**启动器可见的** `config.ini` 清单。
-
-#### ⑤ 自查命令（交付前必跑；期望：4 个值全相同）
+#### ③ 自查命令（交付前必跑；期望：3 个值全相同）
 
 ```powershell
 # 在仓库根目录执行
 $repo = (Get-Location).Path
-# 4 个自有组件产物 —— 每个构建目录都 --clean-first 重编后执行
+# 3 个自有组件产物 —— 每个构建目录都 --clean-first 重编后执行
 $dlls = @(
     "$repo\build-package-bridge\Dx11FsrBridge.dll",
-    "$repo\build-package-fufu-graphics\FSR-Bridge-Plugin.dll",
     "$repo\build-package-antiplayermosaic\AntiPlayerMosaic.dll",
     "$repo\build-tloader-gdds\TextureLoader.dll"
 )
 $dlls | ForEach-Object { "{0,-26} {1}" -f (Split-Path -Leaf $_), (Get-Item -LiteralPath $_).VersionInfo.FileVersion }
-# 期望：上面 4 行版本号全部相同，且下面这行输出 1
+# 期望：上面 3 行版本号全部相同，且下面这行输出 1
 @($dlls | ForEach-Object { (Get-Item -LiteralPath $_).VersionInfo.FileVersion } | Select-Object -Unique).Count
 
 # 源码侧：4 段式版本字面量应只存在于 Version.cmake（下面应 0 命中）
 git grep -n -E 'VERSION [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' -- '*/CMakeLists.txt'
-# 4 个组件都应 include 同一个事实源（应 4 命中）
+# 3 个组件都应 include 同一个事实源（应 3 命中）
 git grep -n 'Version\.cmake' -- '*/CMakeLists.txt'
 ```
 

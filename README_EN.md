@@ -28,7 +28,7 @@ For the Chinese documentation, see [README.md](README.md).
 
 | Overview | Usage | Development & Support |
 | :--- | :--- | :--- |
-| [Support Scope and Risk Notice](#support-scope-and-risk-notice)<br>[Demo](#demo)<br>[Features](#features)<br>[GPU Support and NVIDIA Caveats](#gpu-support-and-nvidia-caveats) | [Release Packages](#release-packages)<br>[FuFu Launcher Plugin Source and Local Build](#fufu-launcher-plugin-source-and-local-build)<br>[Usage](#usage)<br>[Logs and Issue Feedback](#logs-and-issue-feedback) | [Repository Layout](#repository-layout)<br>[Build](#build)<br>[Third-Party Components](#third-party-components)<br>[License](#license) |
+| [Support Scope and Risk Notice](#support-scope-and-risk-notice)<br>[Demo](#demo)<br>[Features](#features)<br>[GPU Support and NVIDIA Caveats](#gpu-support-and-nvidia-caveats) | [Release Packages](#release-packages)<br>[Usage](#usage)<br>[Logs and Issue Feedback](#logs-and-issue-feedback) | [Repository Layout](#repository-layout)<br>[Build](#build)<br>[Third-Party Components](#third-party-components)<br>[License](#license) |
 
 ## Support Scope and Risk Notice
 
@@ -94,18 +94,7 @@ To generate the GitHub release package, run the following command on Windows:
 powershell -ExecutionPolicy Bypass -File .\Build-OnlineInstaller.ps1 -Configuration Release -GithubOnly
 ```
 
-The output is written to `dist\原神解帧FSR插件包_v*.7z`, while the GitHub release directory contains `dist\github-release\GenshinFSRBridge_v*.7z` (the GitHub package is 7z as well). GitHub Actions builds and publishes only this GitHub release package; it does not generate a FuFu package.
-
-## FuFu Launcher Plugin Source and Local Build
-
-(OptiScaler is pinned to v0.9.5;
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\Update-UpstreamComponents.ps1 -WorkspaceRoot .
-powershell -ExecutionPolicy Bypass -File .\Build-OnlineInstaller.ps1 -Configuration Release
-```
-
-`-FetchUpstream` can be passed to the build script to refresh upstream components before packaging. The FuFu Launcher plugin package is written only to local `dist\FSR-Bridge-Plugin.v*.zip`; it is not included in GitHub Actions or GitHub Releases.
+The output is written to `dist\原神解帧FSR插件包_v*.7z`, while the GitHub release directory contains `dist\github-release\GenshinFSRBridge_v*.7z` (the GitHub package is 7z as well). GitHub Actions builds and publishes only this GitHub release package.
 
 ## Features
 
@@ -215,7 +204,7 @@ The author does not own an NVIDIA card and could only rely on repeated testing b
 
 Every distribution channel therefore behaves as follows:
 
-- **TextureLoader's configuration and installation entries are always visible and can be enabled manually**: the **FuFu Launcher plugin package** and the **GitHub release package** no longer hide or force-disable this component per GPU vendor. On NVIDIA cards it only prints a "not recommended" note when you select/switch it on.
+- **TextureLoader's configuration and installation entries are always visible and can be enabled manually**: the **GitHub release package** and local release package no longer hide or force-disable this component per GPU vendor. On NVIDIA cards it only prints a "not recommended" note when you select/switch it on.
 - **On NVIDIA cards no automatic path ever enables it**: on NVIDIA, "install all modules at once" excludes TextureLoader (you must select module 5 by hand to get it); restoring factory settings, restoring/applying configuration templates, and the defaults used when the configuration is missing or corrupt never turn it on either — it stays **off** unless you enabled it yourself, and these paths will not switch off an enablement you made. It is loaded only when you explicitly enable it (manually selecting module 5 during installation, switching it on in the plugin configuration screen, or passing `-EnableTextureLoader` on the command line).
 - **NVIDIA users who want this fixed properly** are welcome to fork the repository, fix it, and submit a Pull Request.
 - **You can also sponsor an NVIDIA GPU for the author**, who will then attempt to locate and fix the issue.
@@ -247,7 +236,6 @@ The hashing algorithm is a verbatim port of 3DMigoto, so **pre-generated `hash=`
 | --- | --- |
 | Repository root | FSR Bridge source, configuration, and build files. |
 | `AntiPlayerMosaic/` | Anti-aliasing blur removal, UID hiding, and underwater mosaic fix plugin. |
-| `FufuGraphicsPlugin/` | FuFu Launcher bootstrap, configuration files, and install scripts. |
 | `TextureLoader/` | 3DMigoto-compatible texture replacement / Mod loader (DDS + GDDS, **pure texture mods only**). |
 | `Installer/` | Graphical installer (Tauri 2 + Rust + WebView2): manages the injection chain, component versions, component logs, and self-update of the plugin package. |
 | `SharedResources/` | Runtime resources and component archives shipped with the package. The Genshin-specific RenoDX HDR shader add-on and its redistribution authorization record are archived under `SharedResources/ReShade/runtime/reshade-shaders/`. |
@@ -365,7 +353,7 @@ Then build all release packages:
 powershell -ExecutionPolicy Bypass -File .\Build-OnlineInstaller.ps1 -Configuration Release
 ```
 
-`-FetchUpstream` combines both steps. The four first-party DLLs (Bridge / AntiPlayerMosaic / TextureLoader / FufuGraphicsPlugin) are compiled automatically by the build script with the Ninja generator; no manual cmake invocation is needed.
+`-FetchUpstream` combines both steps. The three first-party DLLs (Bridge / AntiPlayerMosaic / TextureLoader) are compiled automatically by the build script with the Ninja generator; no manual cmake invocation is needed.
 
 ### Code Signing (optional)
 
@@ -376,7 +364,7 @@ $env:FSR_SIGN_PFX_PASSWORD = '<password>'
 pwsh -File .\scripts\New-SigningCertificate.ps1
 ```
 
-Then package with the same environment variable set — the script signs the four first-party DLLs and the graphical installer, and reads every signature back to check it (signature, hash, signer thumbprint, timestamp):
+Then package with the same environment variable set — the script signs the three first-party DLLs and the graphical installer, and reads every signature back to check it (signature, hash, signer thumbprint, timestamp):
 
 ```powershell
 $env:FSR_SIGN_PFX_PASSWORD = '<password>'
@@ -400,8 +388,7 @@ If the game fails to start, FSR cannot be activated, switching upscalers causes 
 | 4 | `payload/ReShade/ReShade.log` | For ReShade-related issues |
 | 5 | `payload/AntiPlayerMosaic/AntiPlayerMosaic.log` | For anti-mosaic, UID, or underwater mosaic issues |
 | 6 | `payload/TextureLoader/TextureLoader.log` | For texture replacement / Mod loading issues |
-| 7 | `FSR-Bridge-Plugin.log` from the FuFu plugin directory | When using the FuFu Launcher plugin |
-| 8 | GPU model, game version, the stage at which the issue occurs, and the selected upscaling mode | — |
+| 7 | GPU model, game version, the stage at which the issue occurs, and the selected upscaling mode | — |
 
 When further diagnostics are needed, temporarily change `LogLevel` under `Log` in `OptiScaler.ini` (when OptiScaler is used) to `1 (Debug)` or `0 (Trace)`. Restore the release setting after diagnostics to avoid additional overhead.
 

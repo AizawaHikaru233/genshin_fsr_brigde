@@ -1385,8 +1385,7 @@ static void resolve_feature_dirs()
 }
 
 // 从 VS_VERSION_INFO 取 FileVersion 的前三段（"310,9,16,0" → "310.9.16"）。
-// 实现照抄 FufuGraphicsPlugin/FufuGraphicsPlugin.cpp 的 module_version_string()
-// （GetFileVersionInfoSizeW → GetFileVersionInfoW → VerQueryValueW），只改两处：
+// 实现使用 Win32 版本 API（GetFileVersionInfoSizeW → GetFileVersionInfoW → VerQueryValueW），两处细节：
 //   ① 取的是 **VS_FIXEDFILEINFO 的数值四元组**而不是 StringFileInfo 的 FileVersion 字符串 ——
 //      这里只要前三段数字，数值四元组不依赖语言/代码页（字符串版要试 0804/0409 两个 key）；
 //   ② 用已加载模块的实际路径，而不是"首个特征目录里的文件"（见下面 resolve_dlss_dll_path）。

@@ -252,7 +252,6 @@ Windows 的 `curl.exe` 并不保证存在（本机 `System32` 里就没有）。
 
 - Starward：原神 - 游戏设置 - 启动参数 - 自定义启动程序，选中上面目录里的 `unlockfps_nc.exe`（英文用官方译法 Genshin - Game Setting - Startup Arguments - Custom Startup Executable）。
 - BetterGI：启动选项卡 - 同时启动原神 - 原神安装位置，同样选中 `unlockfps_nc.exe`（英文用本项目的译法）。
-- 芙芙启动器（FuFuLauncher）：插件已上架插件商城，在商城装「FSR-Bridge-Plugin（原神FSR2桥接插件）」后用芙芙启动即可，不需要填路径。
 - `state` 字段：`desktopShortcut` / `unlockerDir` / `shortcutName`。
 
 ## 超分输入类型（Ffx12Backend）
@@ -315,7 +314,7 @@ Windows 的 `curl.exe` 并不保证存在（本机 `System32` 里就没有）。
 - **FSR4 由谁决定（2026-11-08 起）**：安装器**不再按显卡型号判定 FSR4 支持**。`install::apply` 把
   `OptiScaler.ini` 的 `Fsr4Update` / `UpscalerIndex` / `Fsr4ForceEnableInt8` **一律写成 `auto`**，
   由 OptiScaler 自己问驱动决定是否启用（新架构/新驱动不需要等安装器更新）。
-  - 旧 PS1 流程（`Configure.ps1` 的 `Set-Fsr4GpuPolicy`）与芙芙 bootstrap 同步改成同一口径。
+  - 旧 PS1 流程（`Configure.ps1` 的 `Set-Fsr4GpuPolicy`）同步改成同一口径。
   - `gpu::info()` 现在只用于**三件事**：`vendor` 界面提示、是否部署 DLSS 运行时（`has_rtx`）、
     是否强制桥的同步交叠（`has_rdna2`）。`policy()` / `Mode::supported` 已删除。
 - 档位判定仍收在纯函数 `gpu::classify_device(vendor, device, name)`（只供上面三件事与驱动提示弹窗用）：

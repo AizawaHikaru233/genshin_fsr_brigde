@@ -1,6 +1,6 @@
 ﻿# Deploy-Bridge.ps1 — 把构建好的 Bridge 铺到实机路线（含备份与配置校验）
 #
-# 为什么需要它：实测踩过"只铺了一条路线"的坑——桥实际从芙芙插件路线加载（ReShade.ini
+# 为什么需要它：实测踩过"只铺了一条路线"的坑——桥实际从插件路线加载（ReShade.ini
 # 指向它），而我只铺了 Starward 路线，导致整场采集零输出、白排查一轮。
 # 本脚本把所有**已知加载路线**一次铺齐，并显式校验关键开关是否生效。
 #
@@ -22,26 +22,11 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 # 已知的桥加载路线（新增路线时在此登记）
-#
-# 2026-11-10（实机路线已迁移，旧表整体失效）：启动器日志 `FSR-Bridge-Plugin.log` 里的
-#   `bridge_path` 与 `bridge_load_success module=0x7FF984140000` 证明本机真正加载的是
-#   FufuLauncher 的**用户级**安装目录（%LOCALAPPDATA%\Programs\...），不是全机安装的
-#   D:\Program Files\...。本机实测原两条路线 Test-Path 均为 False ⇒ 旧脚本一条都铺不到
-#   （循环里全部「跳过」然后 exit 0，见文件末尾的兜底）。
-#   故新增 FufuLauncherUser 一条；旧的 Starward / FufuLauncher **保留**——别的机器上它们
-#   可能仍然有效，删掉会让那些机器部署不到。Legacy=$true 只影响「跳过」时的提示文案。
-#   FufuLauncherUser 用 %LOCALAPPDATA% 环境变量拼接（用户级安装目录随用户而异），
-#   不写死任何本机绝对路径。该变量为空时自动跳过这条路线（不报错）。
+# Starward = 目前活跃的插件加载路线；Legacy=$true 仅影响「跳过」时的提示文案。
 $routes = @()
 
-    # 用户级安装目录由 %LOCALAPPDATA% 拼接；变量为空（非 Windows 或被清空）时跳过本条，不抛错。
-    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-        $routes += @{ Name = 'FufuLauncherUser'; Dir = (Join-Path $env:LOCALAPPDATA 'Programs\FufuLauncher\Plugins\FSR-Bridge-Plugin\payload\Bridge'); Legacy = $false }
-    }
-
     $routes += @(
-        @{ Name = 'Starward';         Dir = 'D:\miHoYo Games\Starward\原神解帧FSR插件包\payload\Bridge'; Legacy = $true },
-        @{ Name = 'FufuLauncher';     Dir = 'D:\Program Files\FufuLauncher\Plugins\FSR-Bridge-Plugin\payload\Bridge'; Legacy = $true }
+        @{ Name = 'Starward';         Dir = 'D:\miHoYo Games\Starward\原神解帧FSR插件包\payload\Bridge'; Legacy = $false }
     )
 
 # 必须显式写入的功能键 —— **与 `Dx11FsrBridge\Dx11FsrBridge.package.ini` 的
@@ -56,7 +41,7 @@ $routes = @()
 #    Diagnostic keys are excluded from the release build - do not add them back here.
 #
 # ⚠️ 以下**故意不写进 `$configValues`** 的例外：
-#    · Ffx12AsyncUpscale / Ffx12ComputeQueue —— 由安装器 / 芙芙启动器按显卡自动写入（RDNA2→0、其他→1），
+#    · Ffx12AsyncUpscale / Ffx12ComputeQueue —— 由安装器按显卡自动写入（RDNA2→0、其他→1），
 #      本脚本写死 1 会与它的按显卡判定打架；缺键时代码缺省分别为 1 / 1，且同步模式下 Ffx12ComputeQueue 自动走 DIRECT；
 #    · Ffx12DllPath     —— 路径键：留空即"随包 payload\AMD 的 SDK"，本脚本不覆盖
 #      用户自定义路径；
@@ -297,8 +282,8 @@ foreach ($route in $routes) {
     $ini = Join-Path $dir 'Dx11FsrBridge.ini'
     # default_config 与 Bridge 同级（都在 payload\ 下）：<dir>\..\default_config。
     # 旧写法 Split-Path(Split-Path $dir -Parent) -Parent 多推了一级——Starward 布局
-    # （payload\Bridge）恰好凑对，芙芙布局（payload\Bridge）却落到 FSR-Bridge-Plugin\ 下，
-    # Test-Path 为假 → 模板**静默不同步**（实测模板长期停留在 Ffx12JitterMode=4、无 [Log] 段）。
+    # 直接使用 (payload\Bridge) 的父级 (payload\default_config)，避免静默不同步
+    # （实测模板曾长期停留在旧键值、无 [Log] 段）。
     $defIni = Join-Path (Split-Path $dir -Parent) 'default_config\Dx11FsrBridge.ini'
 
     if ($Rollback) {
@@ -342,7 +327,7 @@ foreach ($route in $routes) {
         Set-IniValueIfMissing -Path $ini -Key 'NgxDlssg' -Value 'off'
         Set-IniValueIfMissing -Path $ini -Key 'NgxMvPrecisionUpgrade' -Value '0'
         $added = Add-LogSection -Path $ini
-        # 重置模板同步（否则 FufuLauncher 的 reset_file 会把配置打回没有探针的版本）
+        # 重置模板同步（防止升级后模板不同步）
         if (Test-Path -LiteralPath $defIni) {
             Copy-Item -LiteralPath $defIni -Destination "$defIni.bak-$stamp" -Force
             foreach ($k in $configValues.Keys) { Set-IniValue -Path $defIni -Key $k -Value $configValues[$k] }

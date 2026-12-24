@@ -1,4 +1,4 @@
-﻿# Build-OnlineInstaller.ps1 — 发布包构建入口（本地 7z 包 / GitHub 发布包 / 芙芙商城包）。
+﻿# Build-OnlineInstaller.ps1 — 发布包构建入口（本地 7z 包 / GitHub 发布包）。
 #
 # ── 打包产物清理规则（每次运行都执行；实现见 Remove-DistArtifacts）────────────
 # ① 打包产物**每次编译都先清理再重建**：本脚本在编译**之前**按**模式**删除 dist 下
@@ -9,7 +9,7 @@
 #    清理失败（产物被解压工具 / 启动器 / 资源管理器预览占用）会**直接报错中止**，
 #    绝不静默跳过 —— 静默跳过会让人以为"清了"其实没清。
 # ② 已解压、已部署的安装目录**不清理**：本脚本只动 dist 下的构建产物，不触碰任何已部署
-#    目录（例如 Starward 启动器的插件包目录、芙芙启动器的插件目录）。
+#    目录（例如 Starward 启动器的插件包目录）。
 #    这些目录升级一律走**手动增量替换**（覆盖同名文件、保留用户配置与用户新增文件），
 #    不做整目录清空 —— 清掉会毁掉一个正在用的安装。
 #    安装器侧对应说明见 README.md「构建」与 Installer/README.md。
@@ -35,7 +35,7 @@ param(
     # GUI 安装器 exe 路径；留空则用 Installer\app\GenshinFSRBridgeInstaller.exe。
     [string]$GuiInstallerExe,
     # ---- 代码签名（可选）----
-    # 只签本项目**自己编译**的 4 个自有 DLL 与 GUI 安装器；上游组件（OptiScaler/ReShade/DLSS/FFX/
+    # 只签本项目**自己编译**的 3 个自有 DLL 与 GUI 安装器；上游组件（OptiScaler/ReShade/DLSS/FFX/
     # FPS Unlocker）一律不签 —— 给别人的二进制签名等于冒充来源。
     # 证书优先用 $SignPfx（配合环境变量 FSR_SIGN_PFX_PASSWORD），其次 $SignThumbprint（证书+私钥
     # 已在证书存储里，例如硬件令牌）。都不给则不签名，但只要配了证书而签失败就**直接报错中止**。
@@ -71,9 +71,6 @@ if (-not (Test-Path -LiteralPath $guiInstallerExe -PathType Leaf)) {
     throw "找不到 GUI 安装器 exe：$guiInstallerExe（先跑 Installer\app\build-app.ps1）"
 }
 $packageAssets = Join-Path $root 'assets\FpsUnlockPackage'
-$fufuSource = Join-Path $root 'FufuGraphicsPlugin'
-$fufuBuild = Join-Path $root 'build-package-fufu-graphics'
-$fufuDll = Join-Path $fufuBuild 'FSR-Bridge-Plugin.dll'
 $dist = Join-Path $root 'dist'
 $optiRuntime = Join-Path $root 'SharedResources\OptiScaler\runtime'
 # FFX 运行时优先用 AMD 官方 release 的 signedbin 版本（tools\Update-UpstreamComponents.ps1 -Component FfxSdk），
@@ -108,28 +105,21 @@ $script:tloaderDll = $null
 # 已知产物清单（脚本内 Join-Path $dist 的全部落点）：
 #   dist\原神解帧FSR插件包_v<ver>.7z                 本地发布包（7z；历史版本曾用 .zip）
 #   dist\原神解帧FSR插件包Lite_* / Full_*.7z|.zip     历史命名（保留兼容）
-#   dist\芙芙启动器插件包Lite_* / Full_*.zip          历史命名（保留兼容）
-#   dist\FSR-Bridge-Plugin.v<ver>.zip                芙芙启动器商城包
 #   dist\GenshinFSRBridge_v<ver>.7z                  GitHub 发布包在 dist 的中间产物
 #                                                    （-GithubOnly 时会留在 dist）
 #   dist\GenshinFSRBridge_v<ver>\                    同名目录：手工解压该包做验证时的遗留
 #   dist\github-release\GenshinFSRBridge_v<ver>.7z   GitHub 发布目录（整目录由本脚本重建）
-#   dist\.fps-full-stage\ .fps-github-stage\ .fufu-marketplace-stage\  中间 stage 目录
+#   dist\.fps-full-stage\ .fps-github-stage\         中间 stage 目录
 $script:distArtifactPatterns = @(
     '原神解帧FSR插件包_v*',
     '原神解帧FSR插件包Lite_*',
     '原神解帧FSR插件包Full_*',
-    '芙芙启动器插件包Lite_*',
-    '芙芙启动器插件包Full_*',
-    # ⚠️ 这一条是历史缺陷的根因：旧清理 glob 只覆盖 `原神解帧FSR插件包_v*` 与
-    # `FSR-Bridge-Plugin.v*`，漏了 GitHub 包的命名前缀，于是旧包/旧解压目录无限累积。
-    # 该模式同时匹配文件（.zip）与目录（解压出来的同名目录）。
+    # ⚠️ 这一条是历史缺陷的根因：旧清理 glob 曾漏掉 GitHub 包的命名前缀，
+    # 导致旧包/旧解压目录无限累积。该模式同时匹配文件（.7z）与目录（解压出来的同名目录）。
     'GenshinFSRBridge_v*',
-    'FSR-Bridge-Plugin.v*',
     # 仅列出本脚本真实创建并重建的 stage 目录，避免通配模式误删用户手工放入 dist 的文件。
     '.fps-full-stage',
-    '.fps-github-stage',
-    '.fufu-marketplace-stage'
+    '.fps-github-stage'
 )
 # 完全由本脚本生成、每轮都会重建的目录：连目录本身一起删（含 github-release\GenshinFSRBridge_v*）。
 $script:distOwnedDirectories = @('github-release')
@@ -502,7 +492,7 @@ function Assert-RequiredFiles {
     param([string]$Path, [string[]]$RelativePaths)
     foreach ($relativePath in $RelativePaths) {
         if (-not (Test-Path -LiteralPath (Join-Path $Path $relativePath) -PathType Leaf)) {
-            throw "商城包缺少文件: $relativePath"
+            throw "发布包缺少文件: $relativePath"
         }
     }
 }
@@ -523,13 +513,13 @@ function Assert-CleanPackage {
                 $fileFull.Substring($rootFull.Length + 1).Replace('\', '/')
             } else { $file.Name }
             if ($file.Name -ieq 'nvngx_dlssg.dll' -and $rel -ieq 'payload/NVIDIA/Streamline/nvngx_dlssg.dll') {
-                # 白名单：本地发布包 / 商城包内置官方 NVIDIA DLSS-G 运行时，仅允许该精确路径
+                # 白名单：本地发布包内置官方 NVIDIA DLSS-G 运行时，仅允许该精确路径
             }
             else {
-                throw "商城包包含禁止文件: $($file.FullName)"
+                throw "发布包包含禁止文件: $($file.FullName)"
             }
         }
-        if ($file.Extension -in @('.log', '.dmp', '.bak')) { throw "商城包包含运行残留: $($file.FullName)" }
+        if ($file.Extension -in @('.log', '.dmp', '.bak')) { throw "发布包包含运行残留: $($file.FullName)" }
     }
 }
 
@@ -563,7 +553,7 @@ function Assert-ManifestMatchesStagedFiles {
     $streamlineProp = $manifest.dlss.PSObject.Properties['Streamline']
     $hasStreamline = ($null -ne $streamlineProp -and $null -ne $streamlineProp.Value)
     if ($RequireStreamline -and -not $hasStreamline) {
-        throw '清单缺少 dlss.Streamline：本地发布包/商城包必须记录并校验 Streamline 运行时（先跑 tools\Update-UpstreamComponents.ps1 -Component Dlss）'
+        throw '清单缺少 dlss.Streamline：本地发布包必须记录并校验 Streamline 运行时（先跑 tools\Update-UpstreamComponents.ps1 -Component Dlss）'
     }
     if ($RequireStreamline -or $hasStreamline) {
         $streamline = $streamlineProp.Value
@@ -966,42 +956,6 @@ function Build-FpsPackage {
     }
 }
 
-function Assert-FufuInstallerVersionSynced {
-    # 2026-12-04（OPEN-ISSUES §12 实机证实后收口）：FufuLauncher 的 `install.write_config`
-    # 会**整份重渲染覆盖** `config.ini` —— 写死 `Version` 会把包内新号覆盖回旧号（2.3.1 事故），
-    # 省略 `Version` 则会直接把包内 `Version = x.y.z` 删掉（2.5.1 实测证实）。
-    # 因此两个 Lua 安装脚本**完全不调用 `install.write_config`**，直接沿用包内自带的 `config.ini`；
-    # 本函数断言两件事：
-    #   ① 两个 Lua 脚本中不得出现 `install.write_config` 或 `Version = "..."`（防回退）；
-    #   ② 包内 `FufuGraphicsPlugin/config.ini` 的 `Version` 必须等于本次包版本（唯一事实源），
-    #      且包含 `[TextureLoaderModPath]` 与 `[ResetConfigurations]` 节。
-    param([Parameter(Mandatory)][string]$Version)
-    foreach ($name in @('Install-FufuPlugin.lua', 'Install-FufuPlugin-Marketplace.lua')) {
-        $path = Join-Path $fufuSource $name
-        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "缺少 Fufu 安装脚本：$path" }
-        $text = [IO.File]::ReadAllText($path)
-        if ([regex]::IsMatch($text, '\binstall\.write_config\b')) {
-            throw "$name 里出现了 install.write_config：宿主会整份重渲染覆盖包内 config.ini 并抹掉或覆盖 Version，请直接沿用包内 config.ini"
-        }
-        if ([regex]::IsMatch($text, '(?m)^\s*Version\s*=\s*"')) {
-            throw "$name 里出现了 Version = `"x.y.z`"：版本号只允许写在包内 config.ini"
-        }
-    }
-    $configPath = Join-Path $fufuSource 'config.ini'
-    if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) { throw "缺少 Fufu 插件清单：$configPath" }
-    $configText = [IO.File]::ReadAllText($configPath)
-    $found = [regex]::Match($configText, '(?m)^\s*Version\s*=\s*([0-9][0-9.]*)\s*$')
-    if (-not $found.Success) { throw "config.ini 里找不到 Version = x.y.z 行：$configPath" }
-    if ($found.Groups[1].Value -ne $Version) {
-        throw "config.ini 版本未同步：实际 $($found.Groups[1].Value)，期望 $Version"
-    }
-    foreach ($sec in @('TextureLoaderModPath', 'ResetConfigurations')) {
-        if (-not [regex]::IsMatch($configText, "(?m)^\[$sec\]\s*$")) {
-            throw "config.ini 缺少 [$sec] 节：$configPath"
-        }
-    }
-}
-
 function Invoke-ReleaseSigning {
     # 用 scripts\Sign-Binaries.ps1 给**本项目自己编译**的二进制签名，并由该脚本回读校验
     # （签名存在 / 哈希一致 / 签名者指纹匹配 / 时间戳存在）。
@@ -1023,171 +977,6 @@ function Invoke-ReleaseSigning {
     if (-not [string]::IsNullOrWhiteSpace($script:signCert.Thumbprint)) { $signParams['Thumbprint'] = $script:signCert.Thumbprint }
     else { $signParams['Pfx'] = $script:signCert.Pfx }
     & (Join-Path $root 'scripts\Sign-Binaries.ps1') @signParams
-}
-
-function Build-FufuMarketplacePackage {
-param([Parameter(Mandatory)][string]$Version)
-$version = $Version
-New-Item -ItemType Directory -Path $dist -Force | Out-Null
-# 旧的 FSR-Bridge-Plugin.v*.zip 已由编译前的 Remove-DistArtifacts 按模式清除（规则①），
-# 这里不再重复清理（同一套模式只保留一个权威实现）。
-
-Invoke-Cmake @('-S', $fufuSource, '-B', $fufuBuild, '-G', 'Ninja',
-    "-DCMAKE_BUILD_TYPE=$Configuration") -CertifyBuildDir $fufuBuild
-Invoke-Cmake @('--build', $fufuBuild)
-if (-not (Test-Path -LiteralPath $fufuDll -PathType Leaf)) { throw "插件编译输出不存在: $fufuDll" }
-if ((Get-Item -LiteralPath $fufuDll).VersionInfo.FileVersion -ne "$version.0") {
-    throw "FSR-Bridge-Plugin.dll 版本未同步：实际 $((Get-Item $fufuDll).VersionInfo.FileVersion)，期望 $version.0"
-}
-Assert-FufuInstallerVersionSynced -Version $version
-Invoke-ReleaseSigning -Paths @($fufuDll)
-
-$stage = Join-Path $dist '.fufu-marketplace-stage'
-Reset-Stage -Path $stage
-try {
-    Copy-Item -LiteralPath $fufuDll -Destination (Join-Path $stage 'FSR-Bridge-Plugin.dll') -Force
-    Copy-Item -LiteralPath (Join-Path $packageAssets 'Feedback.txt') -Destination $stage -Force
-    [IO.File]::WriteAllText((Join-Path $stage 'Package-Version.txt'), "$version`r`n", [Text.UTF8Encoding]::new($false))
-
-    $config = Get-Content -LiteralPath (Join-Path $fufuSource 'config.ini') -Raw -Encoding UTF8
-    $config = ([regex]'(?m)^Name\s*=[^\r\n]*').Replace($config, 'Name = 原神FSR2桥接插件', 1)
-    $config = ([regex]'(?m)^Developer\s*=[^\r\n]*').Replace($config, 'Developer = シリアCelia', 1)
-    $config = ([regex]'(?m)^Version\s*=[^\r\n]*').Replace($config, "Version = $version", 1)
-    [IO.File]::WriteAllText((Join-Path $stage 'config.ini'), $config, [Text.UTF8Encoding]::new($false))
-
-    $payload = Join-Path $stage 'payload'
-    $bridge = Join-Path $payload 'Bridge'
-    $opti = Join-Path $payload 'OptiScaler'
-    $amd = Join-Path $payload 'AMD'
-    $nvidia = Join-Path $payload 'NVIDIA\DLSS'
-    $nvidiaStreamline = Join-Path $payload 'NVIDIA\Streamline'
-    $reshade = Join-Path $payload 'ReShade'
-    $textureLoader = Join-Path $payload 'TextureLoader'
-    $defaults = Join-Path $payload 'default_config'
-
-    New-Item -ItemType Directory -Path $bridge, $opti, $amd, $nvidia, $nvidiaStreamline, $reshade, $textureLoader, $defaults -Force | Out-Null
-    Copy-Item -LiteralPath $bridgeDll -Destination (Join-Path $bridge 'Dx11FsrBridge.dll') -Force
-    Copy-Item -LiteralPath $bridgePackageConfig -Destination (Join-Path $bridge 'Dx11FsrBridge.ini') -Force
-    # NVIDIA RTX SDKs License §2.c：分发对象须随附许可文本（NGX SDK 头是桥的编译期依赖）。
-    # 与 FPS 包同一规则；此前只加进了 FPS 包的 required 列表与复制流程，商城包漏了复制，
-    # 于是 2.5.0 首次打包在 Assert-RequiredFiles 处失败（缺 payload\Bridge\NVIDIA-NGX-SDK-LICENSE.txt）。
-    $ngxLicense = Join-Path $root 'Dx11FsrBridge\third_party\ngx\NVIDIA-SDK-LICENSE.txt'
-    if (-not (Test-Path -LiteralPath $ngxLicense -PathType Leaf)) {
-        throw "缺少 NVIDIA NGX SDK 许可文本: $ngxLicense（third_party\ngx 目录不完整，先跑 tools\Fetch-NgxHeaders.ps1）"
-    }
-    Copy-Item -LiteralPath $ngxLicense -Destination (Join-Path $bridge 'NVIDIA-NGX-SDK-LICENSE.txt') -Force
-    Copy-DirectoryContents -Source $optiRuntime -Destination $opti
-    # 芙芙包的 OptiScaler 同样保留上游自带的 FFX 运行时（与 AMD 官方基线同源，见上方说明）。
-    Copy-Item -LiteralPath $ffxDll -Destination (Join-Path $amd 'amd_fidelityfx_upscaler_dx12.dll') -Force
-    # AMD FFX12 SDK license（FSR4 = FFX API 2.x，从 OptiScaler\Licenses 复制）。
-    Copy-Item -LiteralPath (Join-Path $optiRuntime 'Licenses\FidelityFX_v2_LICENSE.md') -Destination (Join-Path $amd 'FidelityFX_v2_LICENSE.md') -Force
-    Copy-Item -LiteralPath (Join-Path $dlssRuntime 'nvngx_dlss.dll') -Destination $nvidia -Force
-    Copy-Item -LiteralPath (Join-Path $dlssRuntime 'nvngx_dlss.license.txt') -Destination $nvidia -Force
-    foreach ($name in @(
-        'sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlssg.dll',
-        'Streamline-LICENSE.txt', 'Streamline-3rd-party-licenses.md', 'nvngx_dlss.license.txt', 'reflex.license.txt'
-    )) {
-        $source = Join-Path $dlssStreamlineRuntime $name
-        if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
-            throw "缺少 Streamline 运行时文件: $source（先跑 tools\Update-UpstreamComponents.ps1 -Component Dlss）"
-        }
-        Copy-Item -LiteralPath $source -Destination (Join-Path $nvidiaStreamline $name) -Force
-    }
-    Copy-DirectoryContents -Source $reshadeRuntime -Destination $reshade
-    Remove-NonBundledReShadeEffects -ReShadeDirectory $reshade
-    # TextureLoader（纹理/Mod 加载器）；许可收进模块内 licenses/ 子文件夹
-    Copy-Item -LiteralPath $tloaderDll -Destination (Join-Path $textureLoader 'TextureLoader.dll') -Force
-    Copy-Item -LiteralPath ($tloaderConfig) -Destination (Join-Path $textureLoader 'TextureLoader.ini') -Force
-    foreach ($name in @('dstorage.dll', 'dstoragecore.dll')) {
-        $source = Join-Path $tloaderBuild $name
-        if (Test-Path -LiteralPath $source -PathType Leaf) {
-            Copy-Item -LiteralPath $source -Destination (Join-Path $textureLoader $name) -Force
-        }
-    }
-    $textureLoaderLicenses = Join-Path $textureLoader 'licenses'
-    New-Item -ItemType Directory -Path $textureLoaderLicenses -Force | Out-Null
-    foreach ($name in @('LICENSE.GPL.txt', 'NOTICE.md', 'AUTHORS.txt')) {
-        $source = Join-Path $tloaderSource $name
-        if (Test-Path -LiteralPath $source -PathType Leaf) {
-            Copy-Item -LiteralPath $source -Destination (Join-Path $textureLoaderLicenses $name) -Force
-        }
-    }
-    foreach ($name in @('LICENSE.txt', 'LICENSE-CODE.txt', 'NOTICES.txt')) {
-        $source = Join-Path $tloaderSource "third_party\dstorage\$name"
-        if (Test-Path -LiteralPath $source -PathType Leaf) {
-            Copy-Item -LiteralPath $source -Destination (Join-Path $textureLoaderLicenses "DirectStorage-$name") -Force
-        }
-    }
-    New-Item -ItemType Directory -Path (Join-Path $textureLoader 'Mods') -Force | Out-Null
-    Copy-Item -LiteralPath $bridgePackageConfig -Destination (Join-Path $defaults 'Dx11FsrBridge.ini') -Force
-    Copy-Item -LiteralPath (Join-Path $optiRuntime 'OptiScaler.ini'), (Join-Path $optiRuntime 'OptiScaler-UpscalingFiles.json') -Destination $defaults -Force
-    Copy-Item -LiteralPath (Join-Path $reshadeRuntime 'ReShade.ini'), (Join-Path $reshadeRuntime 'ReShadePreset.ini') -Destination $defaults -Force
-    Copy-Item -LiteralPath ($tloaderConfig) -Destination (Join-Path $defaults 'TextureLoader.ini') -Force
-    Remove-Item -LiteralPath (Join-Path $reshade 'ReShade.ini'), (Join-Path $reshade 'ReShadePreset.ini') -Force -ErrorAction SilentlyContinue
-
-    # 外部组件 license 集中（同 FPS 包：只放外部单模块的 license）
-    $stageLicense = Join-Path $stage 'license'
-    New-Item -ItemType Directory -Path $stageLicense -Force | Out-Null
-    $licenseSources = @(
-        @{ Source = (Join-Path $root 'SharedResources\OptiScaler-LICENSE.txt'); Target = 'OptiScaler-LICENSE.txt' },
-        @{ Source = (Join-Path $root 'SharedResources\FpsUnlocker-LICENSE.txt'); Target = 'FPSUnlocker-LICENSE.txt' },
-        @{ Source = (Join-Path $reshadeRuntime 'LICENSE-ReShade-BSD-3-Clause.txt'); Target = 'ReShade-LICENSE.txt' }
-    )
-    foreach ($entry in $licenseSources) {
-        if (Test-Path -LiteralPath $entry.Source -PathType Leaf) {
-            Copy-Item -LiteralPath $entry.Source -Destination (Join-Path $stageLicense $entry.Target) -Force
-        }
-    }
-
-    Assert-RequiredFiles -Path $stage -RelativePaths @(
-        'FSR-Bridge-Plugin.dll', 'config.ini', 'Feedback.txt', 'Package-Version.txt',
-        'license\OptiScaler-LICENSE.txt', 'license\FPSUnlocker-LICENSE.txt', 'license\ReShade-LICENSE.txt',
-        'payload\Bridge\Dx11FsrBridge.dll', 'payload\Bridge\Dx11FsrBridge.ini',
-        'payload\Bridge\NVIDIA-NGX-SDK-LICENSE.txt',
-        'payload\OptiScaler\OptiScaler.dll', 'payload\OptiScaler\amd_fidelityfx_dx12.dll',
-        'payload\OptiScaler\amd_fidelityfx_upscaler_dx12.dll', 'payload\OptiScaler\libxell.dll',
-        'payload\OptiScaler\libxess.dll', 'payload\OptiScaler\libxess_dx11.dll',
-        'payload\OptiScaler\D3D12_Optiscaler\D3D12Core.dll',
-        'payload\AMD\amd_fidelityfx_upscaler_dx12.dll', 'payload\AMD\FidelityFX_v2_LICENSE.md',
-        'payload\NVIDIA\DLSS\nvngx_dlss.dll', 'payload\NVIDIA\DLSS\nvngx_dlss.license.txt',
-        'payload\NVIDIA\Streamline\sl.interposer.dll', 'payload\NVIDIA\Streamline\sl.common.dll',
-        'payload\NVIDIA\Streamline\sl.dlss_g.dll', 'payload\NVIDIA\Streamline\sl.reflex.dll',
-        'payload\NVIDIA\Streamline\sl.pcl.dll', 'payload\NVIDIA\Streamline\nvngx_dlssg.dll',
-        'payload\NVIDIA\Streamline\Streamline-LICENSE.txt', 'payload\NVIDIA\Streamline\Streamline-3rd-party-licenses.md',
-        'payload\NVIDIA\Streamline\nvngx_dlss.license.txt', 'payload\NVIDIA\Streamline\reflex.license.txt',
-        'payload\TextureLoader\TextureLoader.dll', 'payload\TextureLoader\TextureLoader.ini',
-        'payload\TextureLoader\dstorage.dll', 'payload\TextureLoader\dstoragecore.dll',
-        'payload\TextureLoader\licenses\LICENSE.GPL.txt', 'payload\TextureLoader\licenses\NOTICE.md',
-        'payload\TextureLoader\licenses\DirectStorage-LICENSE.txt',
-        'payload\TextureLoader\licenses\DirectStorage-LICENSE-CODE.txt',
-        'payload\TextureLoader\licenses\DirectStorage-NOTICES.txt',
-        'payload\ReShade\ReShade64.dll', 'payload\ReShade\reshade-shaders\Addons\renodx-genshin.addon64',
-        'payload\ReShade\reshade-shaders\NOTICE-RenoDX-genshin.txt',
-        'payload\ReShade\reshade-shaders\NOTICE-RenoDX-genshin-permission.png',
-        'payload\default_config\Dx11FsrBridge.ini', 'payload\default_config\OptiScaler.ini',
-        'payload\default_config\OptiScaler-UpscalingFiles.json', 'payload\default_config\ReShade.ini',
-        'payload\default_config\ReShadePreset.ini', 'payload\default_config\TextureLoader.ini'
-    )
-    Assert-ManifestMatchesStagedFiles -Stage $stage -ManifestPath (Join-Path $root 'SharedResources\upstream-versions.json') -RequireStreamline
-    Assert-CleanPackage -Path $stage
-
-    $archive = Join-Path $dist "FSR-Bridge-Plugin.v$version.zip"
-    New-ZipArchive -SourceDirectory $stage -ArchivePath $archive
-    Assert-PackageSizeLimit -ArchivePath $archive
-    $item = Get-Item -LiteralPath $archive
-    Write-Host ''
-    Write-Host 'FufuLauncher 官方商城包构建完成。' -ForegroundColor Green
-    Write-Host "$($item.Name)  $($item.Length) bytes  SHA256=$((Get-FileHash $archive -Algorithm SHA256).Hash)"
-}
-finally {
-    # 清理中间 stage：失败时告警而非抛错，避免覆盖 finally 之前真正的打包异常。
-    $removeFailure = Remove-BuildOutputPath -Path $stage
-    if ($null -ne $removeFailure) {
-        Write-Warning ("中间 stage 目录未能删除：$removeFailure" + [Environment]::NewLine + $script:cleanupFailureHint)
-    }
-}
-
-return (Join-Path $dist "FSR-Bridge-Plugin.v$version.zip")
 }
 
 if ($FetchUpstream) {
@@ -1224,11 +1013,9 @@ $version = Get-BridgeVersion
 # 不要把清理挪回这里：清理放在编译前，不依赖编译产物版本号，且产物被占用时能早失败。
 
 $localArchive = $null
-$fufuArchive = $null
 if (-not $GithubOnly) {
     # 本地发布包：内置全部组件（含 NVIDIA DLSS Runtime 与 ReShade64.dll）。
     $localArchive = Build-FpsPackage -Version $version -LocalFull -ArchiveFormat SevenZip
-    $fufuArchive = Build-FufuMarketplacePackage -Version $version
 }
 
 # GitHub 发布包：组件齐全但不内置 NVIDIA DLSS 与 ReShade64.dll（两者分发均为灰色地带：
@@ -1248,9 +1035,9 @@ if ($GithubOnly) {
     Write-Host 'GitHub 发布包构建完成。' -ForegroundColor Green
 }
 else {
-    Write-Host '本地发布包、GitHub 发布包与 FufuLauncher 商城包构建完成。' -ForegroundColor Green
+    Write-Host '本地发布包与 GitHub 发布包构建完成。' -ForegroundColor Green
 }
-foreach ($archive in @($localArchive, $fufuArchive, $githubArchive) | Where-Object { $null -ne $_ }) {
+foreach ($archive in @($localArchive, $githubArchive) | Where-Object { $null -ne $_ }) {
     $item = Get-Item -LiteralPath $archive
     Write-Host "$($item.FullName)  $($item.Length) bytes  SHA256=$((Get-FileHash $archive -Algorithm SHA256).Hash)"
 }

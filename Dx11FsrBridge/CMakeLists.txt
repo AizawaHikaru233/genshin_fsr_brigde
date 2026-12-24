@@ -360,8 +360,7 @@ target_link_libraries(Dx11FsrBridge PRIVATE
     #     d3d11 / dxgi 也不在本 DLL 的导入表里（d3d11 是运行期 LoadLibrary）。
     #   真正同类的例子是导入表里那些非 KnownDLL 项：MSVCP140 / VCRUNTIME140 /
     #   D3DCOMPILER_47 / d3d12 —— 它们同样按搜索顺序解析。
-    #   代价只是一条静态 import 表项（三个函数），与 FufuGraphicsPlugin 的 target_link_libraries
-    #   里链 version 的写法一致（那边是读自身 .rc 的版本资源，同一个库、同一种取舍）。
+    #   代价只是一条静态 import 表项（三个函数），用于读取模块自身的 .rc 版本资源。
     version
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/detours/detours.lib"
 )

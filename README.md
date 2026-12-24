@@ -28,7 +28,7 @@
 
 | 概览 | 使用 | 开发与支持 |
 | :--- | :--- | :--- |
-| [支持范围与风险声明](#支持范围与风险声明)<br>[效果演示](#效果演示)<br>[功能](#功能)<br>[GPU 支持与 N 卡注意事项](#gpu-支持与-n-卡注意事项) | [发布包](#发布包)<br>[芙芙启动器插件包源码与本地构建](#芙芙启动器插件包源码与本地构建)<br>[使用方法](#使用方法)<br>[日志与问题反馈](#日志与问题反馈) | [仓库结构](#仓库结构)<br>[构建](#构建)<br>[第三方组件](#第三方组件)<br>[许可证](#许可证)<br>[赞赏与支持](#赞赏与支持) |
+| [支持范围与风险声明](#支持范围与风险声明)<br>[效果演示](#效果演示)<br>[功能](#功能)<br>[GPU 支持与 N 卡注意事项](#gpu-支持与-n-卡注意事项) | [发布包](#发布包)<br>[使用方法](#使用方法)<br>[日志与问题反馈](#日志与问题反馈) | [仓库结构](#仓库结构)<br>[构建](#构建)<br>[第三方组件](#第三方组件)<br>[许可证](#许可证)<br>[赞赏与支持](#赞赏与支持) |
 
 ## 支持范围与风险声明
 
@@ -92,18 +92,7 @@ GitHub 发布包不会内置 ReShade 二进制与 NVIDIA DLSS 运行时：勾了
 powershell -ExecutionPolicy Bypass -File .\Build-OnlineInstaller.ps1 -Configuration Release -GithubOnly
 ```
 
-构建结果位于 `dist\原神解帧FSR插件包_v*.7z`，GitHub 发布目录生成 `dist\github-release\GenshinFSRBridge_v*.7z`。GitHub Actions 只构建和发布这个 GitHub 发布包，不生成芙芙包。
-
-## 芙芙启动器插件包源码与本地构建
-
-上游组件基线（OptiScaler 固定 v0.9.5，
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\Update-UpstreamComponents.ps1 -WorkspaceRoot .
-powershell -ExecutionPolicy Bypass -File .\Build-OnlineInstaller.ps1 -Configuration Release
-```
-
-也可以让构建脚本先自动更新上游组件再打包（`-FetchUpstream`）。芙芙启动器插件包仅写入本地 `dist\FSR-Bridge-Plugin.v*.zip`，不会进入 GitHub Actions 或 GitHub Release。
+构建结果位于 `dist\原神解帧FSR插件包_v*.7z`，GitHub 发布目录生成 `dist\github-release\GenshinFSRBridge_v*.7z`。GitHub Actions 只构建和发布这个 GitHub 发布包。
 
 ## 功能
 
@@ -213,7 +202,7 @@ ngx_core create_feature ok=1 preset=0 rc=0x1
 
 因此发布包一律按下列方式处理：
 
-- **TextureLoader 的配置项与安装项始终可见、可手动开启**：芙芙启动器插件包与 GitHub 发布包不再按显卡隐藏或强制停用该组件；在 N 卡上选择/打开它时会给出「不推荐」的提示，仅此而已。
+- **TextureLoader 的配置项与安装项始终可见、可手动开启**：GitHub 发布包与本地发布包不再按显卡隐藏或强制停用该组件；在 N 卡上选择/打开它时会给出「不推荐」的提示，仅此而已。
 - **在 N 卡上所有自动路径都不会主动开启它**：N 卡的「一键安装全部模块」不含 TextureLoader（必须手动输入 5 才会装上）、恢复出厂设置、还原配置 / 应用配置模板、配置缺失或配置损坏时的默认值都不会开启它——你没手动启用过时它保持**关闭**，已手动启用的也不会被这些路径替你关掉。只有你显式启用（安装时手动选择模块 5、在插件配置界面打开开关，或命令行传入 `-EnableTextureLoader`）才会加载该 DLL。
 - **想彻底修复的 N 卡用户**：欢迎自行拉取本仓库源码修复，然后提交合并请求（Pull Request）。
 - **也可以赞助作者一张 NVIDIA 显卡**，作者会尝试定位并修复该问题。
@@ -248,7 +237,6 @@ ngx_core create_feature ok=1 preset=0 rc=0x1
 | --- | --- |
 | 仓库根目录 | FSR Bridge 源码、配置与构建文件。 |
 | `AntiPlayerMosaic/` | 反虚化、隐藏 UID 与水下马赛克修复插件。 |
-| `FufuGraphicsPlugin/` | 芙芙启动器的bootstrap、配置文件和安装脚本。 |
 | `TextureLoader/` | 3DMigoto 兼容纹理替换 / Mod 加载器（DDS + GDDS，**仅纯纹理贴图类 Mod**）。 |
 | `Installer/` | 图形安装器（Tauri 2 + Rust + WebView2）：管理注入链、组件版本、组件日志与插件包自更新。 |
 | `SharedResources/` | 随包分发的运行时资源与组件归档。原神专用 RenoDX HDR 滤镜 Add-on 及其再分发授权记录归档于 `SharedResources/ReShade/runtime/reshade-shaders/`。 |
@@ -358,7 +346,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\Update-UpstreamComponents.ps1 -
 powershell -ExecutionPolicy Bypass -File .\Build-OnlineInstaller.ps1 -Configuration Release
 ```
 
-需要先更新组件再打包时可合并为 `-FetchUpstream`。四个自有 DLL（Bridge / AntiPlayerMosaic / TextureLoader / FufuGraphicsPlugin）由构建脚本以 Ninja 生成器自动编译，无需手动执行 cmake。
+需要先更新组件再打包时可合并为 `-FetchUpstream`。三个自有 DLL（Bridge / AntiPlayerMosaic / TextureLoader）由构建脚本以 Ninja 生成器自动编译，无需手动执行 cmake。
 
 ### 代码签名（可选）
 
@@ -369,7 +357,7 @@ $env:FSR_SIGN_PFX_PASSWORD = '<口令>'
 pwsh -File .\scripts\New-SigningCertificate.ps1
 ```
 
-然后带着同一个环境变量打包即可 —— 脚本会签 4 个自有 DLL 与图形安装器，并回读校验签名、哈希、签名者指纹与时间戳：
+然后带着同一个环境变量打包即可 —— 脚本会签 3 个自有 DLL 与图形安装器，并回读校验签名、哈希、签名者指纹与时间戳：
 
 ```powershell
 $env:FSR_SIGN_PFX_PASSWORD = '<口令>'
@@ -393,8 +381,7 @@ Bridge 和反虚化组件默认会保留错误日志（接入 OptiScaler/ReShade
 | 4 | `payload/ReShade/ReShade.log` | 涉及 ReShade 时 |
 | 5 | `payload/AntiPlayerMosaic/AntiPlayerMosaic.log` | 涉及反虚化、UID 或水下马赛克时 |
 | 6 | `payload/TextureLoader/TextureLoader.log` | 涉及纹理替换 / Mod 加载时 |
-| 7 | 芙芙插件目录下的 `FSR-Bridge-Plugin.log` | 使用芙芙启动器插件时 |
-| 8 | 显卡型号、游戏版本、异常发生阶段和所选超分模式 | — |
+| 7 | 显卡型号、游戏版本、异常发生阶段和所选超分模式 | — |
 
 需要进一步排查时，可临时将 `OptiScaler.ini`（接入 OptiScaler 时）中 `Log` 下的 `LogLevel` 改为 `1（Debug）`或 `0（Trace）`，但诊断结束后应恢复正式配置以避免额外开销。
 

@@ -13,7 +13,7 @@
 #
 # 用法（仓库根目录）：
 #   $env:FSR_SIGN_PFX_PASSWORD = '<口令>'
-#   pwsh -File scripts\Sign-Binaries.ps1                       # 签 4 个自有 DLL + GUI 安装器
+#   pwsh -File scripts\Sign-Binaries.ps1                       # 签 3 个自有 DLL + GUI 安装器
 #   pwsh -File scripts\Sign-Binaries.ps1 -Paths build-package-bridge\Dx11FsrBridge.dll
 #   pwsh -File scripts\Sign-Binaries.ps1 -VerifyOnly           # 只校验现有签名
 #   pwsh -File scripts\Sign-Binaries.ps1 -Thumbprint <sha1>    # 用证书存储里的证书
@@ -22,7 +22,7 @@
 #   但要知道后果：不打时间戳的签名在证书过期后**全部失效**。
 [CmdletBinding()]
 param(
-    # 要签的文件；留空 = 本项目的 4 个自有组件产物 + GUI 安装器（存在哪个签哪个）
+    # 要签的文件；留空 = 本项目的 3 个自有组件产物 + GUI 安装器（存在哪个签哪个）
     [string[]]$Paths,
     [string]$Pfx = $env:FSR_SIGN_PFX,
     [string]$PfxPassword = $env:FSR_SIGN_PFX_PASSWORD,
@@ -45,7 +45,6 @@ if (-not $Paths -or @($Paths).Count -eq 0)
 {
     $Paths = @(
         (Join-Path $root 'build-package-bridge\Dx11FsrBridge.dll'),
-        (Join-Path $root 'build-package-fufu-graphics\FSR-Bridge-Plugin.dll'),
         (Join-Path $root 'build-package-antiplayermosaic\AntiPlayerMosaic.dll'),
         (Join-Path $root 'build-tloader-gdds\TextureLoader.dll'),
         (Join-Path $root 'Installer\app\GenshinFSRBridgeInstaller.exe')

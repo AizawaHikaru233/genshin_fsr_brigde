@@ -1,4 +1,4 @@
-﻿# undeploy-test.ps1 — 移除 TextureLoader 部署（两条宿主路线）
+﻿# undeploy-test.ps1 — 移除 TextureLoader 部署（Starward 宿主路线）
 #
 # 用法：
 #   powershell -ExecutionPolicy Bypass -File .\undeploy-test.ps1
@@ -12,8 +12,8 @@
 # 默认只移除 DLL 与 ini；日志默认保留（便于事后排查），加 -RemoveLogs 一并删除。
 # 备份文件（*.bak-*）默认保留以便回退，加 -RemoveBackups 一并删除。
 param(
-    [ValidateSet('Both', 'Starward', 'Fufu')]
-    [string]$Route = 'Both',
+    [ValidateSet('Starward')]
+    [string]$Route = 'Starward',
     [switch]$RemoveLogs,
     [switch]$RemoveBackups
 )
@@ -21,8 +21,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $routes = @(
-    [pscustomobject]@{ Name = 'Starward'; Dir = 'D:\miHoYo Games\Starward\原神解帧FSR插件包\payload\TextureLoader' },
-    [pscustomobject]@{ Name = 'Fufu';     Dir = 'D:\Program Files\FufuLauncher\Plugins\FSR-Bridge-Plugin\payload\TextureLoader' }
+    [pscustomobject]@{ Name = 'Starward'; Dir = 'D:\miHoYo Games\Starward\原神解帧FSR插件包\payload\TextureLoader' }
 )
 if ($Route -ne 'Both') {
     $routes = $routes | Where-Object { $_.Name -eq $Route }

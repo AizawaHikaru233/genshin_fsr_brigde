@@ -124,7 +124,7 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 - 键=`1`（默认）：在 `Ffx12Backend.cpp` 的 `init_locked()` 中以 `D3D12_COMMAND_LIST_TYPE_COMPUTE` 创建队列与 3 槽命令环（创建失败时自动回退 `DIRECT`）；仅当 `g_async_upscale` 为真时启用（同步模式下自动走 `DIRECT`）。启动横幅打印 `queue=compute`（回退时为 `queue=direct`）。`dispatch_gpu_shared` 内的资源屏障全部为 `COMMON <-> NON_PIXEL_SHADER_RESOURCE / UNORDERED_ACCESS`，与 `COMPUTE` 队列契约兼容。
 - 键=`0`（RDNA2 / 同步模式 / 手动关闭）：使用 `D3D12_COMMAND_LIST_TYPE_DIRECT`；启动横幅打印 `queue=direct`。
-- **部署与磁盘策略**：`scripts/Deploy-Bridge.ps1` 的 `$configValues` **有意不包含**本键（与 `Ffx12AsyncUpscale` 同理，由安装器 / 芙芙启动器按显卡写入：RDNA2→`0`、其余→`1`，避免部署覆盖用户手改）；缺键时代码内部缺省为 `1` 且同步模式自动退回 `DIRECT`。
+- **部署与磁盘策略**：`scripts/Deploy-Bridge.ps1` 的 `$configValues` **有意不包含**本键（与 `Ffx12AsyncUpscale` 同理，由安装器按显卡写入：RDNA2→`0`、其余→`1`，避免部署覆盖用户手改）；缺键时代码内部缺省为 `1` 且同步模式自动退回 `DIRECT`。
 
 **已实测（2026-12-04，AMD Radeon RX 9070 XT，`0x1002` / `0x7550`）**：
 
@@ -370,15 +370,6 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 - **DX11 FSR2 导出层路线**：现行 `Ffx12Backend`（native/ngx）主路线已稳定，不再推进 DX11 FSR2 导出层。
 - **OptiScaler `Dx11wDx12` 帧生成闪退**：已知现象对应 `Ffx12Backend=native` + FFX FG 输入路径；`Ffx12Backend=ngx` + `FGInput=Upscaler` + `FGOutput=DLSSG` + HDR10 已于 2026-11-12 实测数万帧无崩溃，原 FFX 路径闪退不再跟进。
 
-### Fufu Lua 安装脚本移除 `install.write_config`，直接沿用包内 `config.ini`（原 §12，2026-12-04）
-
-**解决提交**：《fix(fufu): 移除 Lua 安装脚本中的 install.write_config，直接沿用包内 config.ini》（`git log --oneline --grep=install.write_config` 可定位）
-
-**结论**：真实 FufuLauncher 实测证实 `install.write_config` 会**整份重渲染覆盖** `config.ini`（表里写死 `Version` 会把新包版本盖回旧号，省略 `Version` 则会直接删除包内 `Version = x.y.z`）。改为：
-- 两个 Lua 安装脚本（`Install-FufuPlugin.lua`、`Install-FufuPlugin-Marketplace.lua`）彻底移除 `install.write_config` 调用，仅校验解压出的 `plugin_dir\config.ini` 存在，不再触碰清单与版本号（保持无 BOM、纯 CRLF、零注释）；
-- 包内 `FufuGraphicsPlugin/config.ini` 补齐 `[TextureLoaderModPath]` 段、`[EnableReShade]` 保持 `Value = 0`（全显卡默认关，用户按需开启）、`[ResetConfigurations]` 设为 `Value = 1`（安装/升级后首次启动自动重置一次下层组件 ini 并自动写回 `0`），`Version` 仍由 `Version.cmake` 单一事实源维护；
-- `Build-OnlineInstaller.ps1` 的 `Assert-FufuInstallerVersionSynced` 升级为反向断言两个 Lua 不含 `install.write_config` 与 `Version = "..."`，并校验 `config.ini` 版本与必备配置节；`Version.cmake` 规则注释同步。
-- **验证**：Lua 编码/CRLF/零注释与 PS 5.1 `[Parser]::ParseFile` + 断言正反隔离实跑全通过，并经真实 FufuLauncher 安装验证通过。
 
 ### 代码注释悬空编号清理与 `NgxBackend.cpp` 行号自引用锚点化（原 §2，2026-11-14 / 2026-12-04）
 
@@ -540,7 +531,7 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
   ① 焦点块加 `BACKEND :` 行（`native` / `ngx`；`Ffx12Backend=auto` 时带 `auto=… vendor=…` 落位摘要），排在 `GPU :` 之后；取 `ffx12::backend()` 的真值而非 ini 字面量 —— `auto` 时 ini 里写的是 `auto`，实际落位由型号决定。
   ② `SDK :` → `FFX SDK :`、`FSR :` → `FFX :`；ngx 模式下两行标注 `(unused, backend=ngx)`，不再把未使用的 AMD SDK 与 `FSR?` 当成「这局在用什么」。两处改名与 `BACKEND :` 行**无条件生效**，故 native 也从三行变四行。
   ③ `ngx_core init ok=1` 行追加 `dlss=` / `source=` / `provider=` / `entry=`：`source` 取 `loaded` / `file` / `none`，用来区分「本进程已装载的模块」与「特征目录里的候选文件」；`dlss=` 取**已加载模块**的 FileVersion，模块未加载才退回特征目录里的文件，取不到打 `dlss=?` 而不省略字段（行格式要稳定，便于脚本比对）；`entry=` 是真正被绑上十个 `NVSDK_NGX_D3D11_*` 导出的模块路径，与「从哪条路找来的」`provider=` 是两个不同事实 —— 装外部实现时 `provider=` 常指向它自己，而真正提供入口的是另一份模块。版本与 entry 只在首次初始化成功时读一次、写一次。
-  ④ `Dx11FsrBridge/CMakeLists.txt` 链 `version` 库；用直接链接而非 `GetProcAddress`（少一条运行期失败路径，依赖在加载期暴露，与 `FufuGraphicsPlugin/CMakeLists.txt` 同写法）。
+  ④ `Dx11FsrBridge/CMakeLists.txt` 链 `version` 库；用直接链接而非 `GetProcAddress`（少一条运行期失败路径，依赖在加载期暴露）。
 - **原条目「DLSS 版本没有任何一行」不完全成立**：`ngx_log_cb` 透传的 `[NGXSecureLoadFeature] … nvngx_dlss.dll version: 310.9.16` 就是版本行，但它受 `NgxLogLevel>0` 与回调内 200 条硬限流约束，`NgxLogLevel=0` 时整条消失 ⇒ 需要一个不依赖日志等级、行格式稳定的自有字段。
 - **⚠️ 如实记录的风险面**：`version.dll` **不是** KnownDLL（本机实测 KnownDLLs 共 38 项、无 VERSION）⇒ 这条 import 走标准 DLL 搜索顺序，**游戏 exe 目录优先于 System32**。这与仓库既有的 `user32` / `d3d11` / `dxgi` 属同一类风险面，不是本改动新引入的类别。
 - **锁存缺陷（`987e43d` 修）**：版本读取原先「先置标志再读」，首次读失败会把 `dlss=?` 永久锁存；现改为**取到非空才锁存**。另：该行的版本字段在**首次初始化成功的那一局**内不可观测（代码在 `g_inited = true` 之后，而 `ensure_init` 首行即 `if (g_inited) return`，退避窗口只用于失败的 init），只有 `shutdown_all()` 之后重建才重读。
