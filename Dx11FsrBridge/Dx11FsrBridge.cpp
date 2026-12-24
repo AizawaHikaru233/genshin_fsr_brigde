@@ -31,6 +31,8 @@
 // 2026-12-20（NGX Reflex Phase 1）：纯标准库头（零 D3D/Win32/NGX），OFF 构型包含同样安全；
 // 所有 ngx_reflex:: 调用点与 optiscaler_reflex_conflict_probe 均在 DX11FSRBRIDGE_ENABLE_NGX 内。
 #include "NgxReflex.h"
+// 2026-12-25（Feat #1）：AMD Anti-Lag 2 纯逻辑头（无条件包含，Release/测试构型均安全）。
+#include "AmdAntiLag2.h"
 // 2026-12-20（Stage B，NGX DLSS-G Phase 1）：纯标准库头（零 D3D/Win32/NGX），4 构型均可包含；
 // 运行期 ngx_dlssg::* 调用点均在 DX11FSRBRIDGE_ENABLE_NGX && DX11FSRBRIDGE_ENABLE_DLSSG 内。
 #include "NgxDlssG.h"
@@ -261,6 +263,10 @@ struct Config
     bool ngx_dlssg_on = false;
     // 2026-12-20（Phase 2B 真 4K HUD-less 抓帧）：仅在 Ffx12FrameGen=1 时生效，默认 1。
     bool ffx12_frame_gen_hudless = true;
+    // 2026-12-25（Feat #1）：AMD Anti-Lag 2 低延迟（非 Streamline 且 native 后端生效，默认开）。
+    bool ffx12_antilag2 = true;
+    // 0 = 不限帧；> 0 为 Anti-Lag 2 帧率上限（钳制到 1000）。
+    std::uint32_t ffx12_antilag2_max_fps = 0u;
     // Experimental native-LDR test: rewrite only full-resolution RTV|SRV targets.
     bool native_ldr_final_target_unorm = false;
     // Compresses the spoofed HDR backbuffer to the SDR display range immediately
@@ -1502,6 +1508,8 @@ void record_hdr_composite_target_bind(const ResourceInfo &target);
 // 定义在文件后段（紧邻 install_factory_hooks_from_device），故此处只放声明。
 void **original_vtable_of_instance(void *instance);
 void uninstall_swapchain_detour_hooks();
+bool clone_and_patch_vtable(void *instance, std::size_t method_count,
+    const std::vector<std::pair<std::size_t, void *>> &patches, const char *what);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
 // 2026-12-20（NGX Reflex Phase 1）：首次 Present 激活时由 NgxReflex 运行时回调一次，
 // 定义在 optiscaler_ini_candidates 附近；OFF 构型无消费者，故整块 #if 守卫。
@@ -1528,6 +1536,290 @@ struct ScopedD3D12ProxyCreateGuard
     ScopedD3D12ProxyCreateGuard(const ScopedD3D12ProxyCreateGuard &) = delete;
     ScopedD3D12ProxyCreateGuard &operator=(const ScopedD3D12ProxyCreateGuard &) = delete;
 };
+
+// 2026-12-24（Perf #25）：ReShade 识别、原生 D3D11 OMSetRenderTargets 监听与 D3D11 交换链桥接。
+// 仅在非 Streamline 路径且检测到 ReShade 时启用，未加载 ReShade 时零副作用。
+namespace
+{
+    bool module_is_reshade(HMODULE mod) noexcept
+    {
+        return mod != nullptr && GetProcAddress(mod, "ReShadeRegisterAddon") != nullptr;
+    }
+
+    bool detect_reshade_for_factory_hook(factory2_create_swap_chain_for_hwnd_fn orig_fn) noexcept
+    {
+        if (orig_fn != nullptr)
+        {
+            HMODULE fn_mod = nullptr;
+            if (GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    reinterpret_cast<LPCWSTR>(orig_fn), &fn_mod) &&
+                module_is_reshade(fn_mod))
+            {
+                return true;
+            }
+        }
+        return GetModuleHandleW(L"ReShade64.dll") != nullptr;
+    }
+
+    std::mutex g_real_d11_om_detour_mutex;
+    d3d12_proxy::OrigOmSetRenderTargetsFn g_orig_real_d11_om_set_rt = nullptr;
+    void *g_real_d11_om_set_rt_target = nullptr;
+
+    void STDMETHODCALLTYPE hooked_real_d11_om_set_render_targets(
+        ID3D11DeviceContext *context,
+        UINT count,
+        ID3D11RenderTargetView *const *rtvs,
+        ID3D11DepthStencilView *dsv)
+    {
+        if (d3d12_proxy::is_hdr_post_capture_watching())
+            d3d12_proxy::on_real_d11_om_set_render_targets(count, rtvs);
+        const auto orig = g_orig_real_d11_om_set_rt;
+        if (orig != nullptr)
+            orig(context, count, rtvs, dsv);
+    }
+
+    bool install_real_d11_om_detour_from_device(IUnknown *raw_device) noexcept
+    {
+        if (raw_device == nullptr)
+            return false;
+        std::lock_guard<std::mutex> lock(g_real_d11_om_detour_mutex);
+        if (g_real_d11_om_set_rt_target != nullptr)
+            return true;
+
+        ID3D11Device *raw_d11 = nullptr;
+        if (FAILED(raw_device->QueryInterface(__uuidof(ID3D11Device),
+                                              reinterpret_cast<void **>(&raw_d11))) ||
+            raw_d11 == nullptr)
+        {
+            return false;
+        }
+        ID3D11DeviceContext *raw_ctx = nullptr;
+        raw_d11->GetImmediateContext(&raw_ctx);
+        raw_d11->Release();
+        if (raw_ctx == nullptr)
+            return false;
+
+        void **vtbl = *reinterpret_cast<void ***>(raw_ctx);
+        void *const target = (vtbl != nullptr) ? vtbl[k_idx_om_set_render_targets] : nullptr;
+        raw_ctx->Release();
+        if (target == nullptr)
+            return false;
+
+        HMODULE d3d11_mod = GetModuleHandleW(L"d3d11.dll");
+        HMODULE target_mod = nullptr;
+        if (d3d11_mod == nullptr ||
+            !GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(target), &target_mod) ||
+            target_mod != d3d11_mod)
+        {
+            return false;
+        }
+
+        d3d12_proxy::OrigOmSetRenderTargetsFn trampoline =
+            reinterpret_cast<d3d12_proxy::OrigOmSetRenderTargetsFn>(target);
+        LONG status = DetourTransactionBegin();
+        if (status == NO_ERROR)
+            status = DetourUpdateThread(GetCurrentThread());
+        if (status == NO_ERROR)
+            status = DetourAttach(reinterpret_cast<PVOID *>(&trampoline),
+                                  reinterpret_cast<PVOID>(&hooked_real_d11_om_set_render_targets));
+        if (status == NO_ERROR)
+            status = DetourTransactionCommit();
+        else
+            DetourTransactionAbort();
+
+        if (status != NO_ERROR)
+            return false;
+        g_orig_real_d11_om_set_rt = trampoline;
+        g_real_d11_om_set_rt_target = target;
+        return true;
+    }
+
+    void uninstall_real_d11_om_detour() noexcept
+    {
+        // 遵循 DLL_PROCESS_DETACH loader-lock 纪律：只使用 try_to_lock。
+        std::unique_lock<std::mutex> lock(g_real_d11_om_detour_mutex, std::try_to_lock);
+        if (!lock.owns_lock() || g_orig_real_d11_om_set_rt == nullptr)
+            return;
+
+        LONG status = DetourTransactionBegin();
+        if (status == NO_ERROR)
+            status = DetourUpdateThread(GetCurrentThread());
+        if (status == NO_ERROR)
+            status = DetourDetach(reinterpret_cast<PVOID *>(&g_orig_real_d11_om_set_rt),
+                                  reinterpret_cast<PVOID>(&hooked_real_d11_om_set_render_targets));
+        if (status == NO_ERROR)
+            status = DetourTransactionCommit();
+        else
+            DetourTransactionAbort();
+
+        if (status == NO_ERROR)
+        {
+            g_orig_real_d11_om_set_rt = nullptr;
+            g_real_d11_om_set_rt_target = nullptr;
+        }
+    }
+
+    thread_local IDXGISwapChain1 *g_pending_reshade_wrap_proxy = nullptr;
+    std::mutex g_raw_dxgi_create_sc_mutex;
+    d3d12_proxy::OrigCreateSwapChainForHwndFn g_orig_raw_dxgi_create_sc_for_hwnd = nullptr;
+
+    HRESULT STDMETHODCALLTYPE hooked_raw_dxgi_create_sc_for_hwnd(
+        IDXGIFactory2 *factory,
+        IUnknown *device,
+        HWND hwnd,
+        const DXGI_SWAP_CHAIN_DESC1 *desc,
+        const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen_desc,
+        IDXGIOutput *restrict_to_output,
+        IDXGISwapChain1 **swapchain)
+    {
+        if (g_pending_reshade_wrap_proxy != nullptr && swapchain != nullptr)
+        {
+            if (device != nullptr)
+                (void)install_real_d11_om_detour_from_device(device);
+            *swapchain = g_pending_reshade_wrap_proxy;
+            g_pending_reshade_wrap_proxy = nullptr;
+            return S_OK;
+        }
+        const auto orig = g_orig_raw_dxgi_create_sc_for_hwnd;
+        return orig != nullptr
+            ? orig(factory, device, hwnd, desc, fullscreen_desc, restrict_to_output, swapchain)
+            : E_FAIL;
+    }
+
+    IDXGISwapChain1 *try_wrap_proxy_with_reshade(
+        IDXGIFactory2 *factory,
+        factory2_create_swap_chain_for_hwnd_fn reshade_create_fn,
+        d3d12_proxy::OrigCreateSwapChainForHwndFn raw_dxgi_fn,
+        IUnknown *device,
+        HWND hwnd,
+        const DXGI_SWAP_CHAIN_DESC1 *desc,
+        const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen_desc,
+        IDXGIOutput *restrict_to_output,
+        IDXGISwapChain1 *proxy_sc)
+    {
+        if (factory == nullptr || reshade_create_fn == nullptr || raw_dxgi_fn == nullptr ||
+            device == nullptr || proxy_sc == nullptr)
+            return nullptr;
+
+        HMODULE fn_mod = nullptr;
+        if (!GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(reshade_create_fn), &fn_mod) ||
+            !module_is_reshade(fn_mod))
+        {
+            return nullptr;
+        }
+
+        std::lock_guard<std::mutex> lock(g_raw_dxgi_create_sc_mutex);
+        // 预先持有 1 份保护引用（1 -> 2），避免 ReShade 失败释放时误销毁 proxy_sc。
+        proxy_sc->AddRef();
+
+        g_orig_raw_dxgi_create_sc_for_hwnd = raw_dxgi_fn;
+        LONG attach_status = DetourTransactionBegin();
+        if (attach_status == NO_ERROR)
+            attach_status = DetourUpdateThread(GetCurrentThread());
+        if (attach_status == NO_ERROR)
+            attach_status = DetourAttach(
+                reinterpret_cast<PVOID *>(&g_orig_raw_dxgi_create_sc_for_hwnd),
+                reinterpret_cast<PVOID>(&hooked_raw_dxgi_create_sc_for_hwnd));
+        if (attach_status == NO_ERROR)
+            attach_status = DetourTransactionCommit();
+        else
+            DetourTransactionAbort();
+
+        if (attach_status != NO_ERROR)
+        {
+            g_orig_raw_dxgi_create_sc_for_hwnd = nullptr;
+            proxy_sc->Release();
+            return nullptr;
+        }
+
+        IDXGISwapChain1 *wrapped_sc = nullptr;
+        g_pending_reshade_wrap_proxy = proxy_sc;
+        HRESULT wrap_hr = E_FAIL;
+        d3d12_proxy::begin_reshade_swapchain_capture(proxy_sc);
+        {
+            ScopedD3D12ProxyCreateGuard guard;
+            wrap_hr = reshade_create_fn(
+                factory, device, hwnd, desc, fullscreen_desc, restrict_to_output, &wrapped_sc);
+        }
+        IDXGISwapChain1 *const captured_reshade_sc =
+            d3d12_proxy::end_reshade_swapchain_capture(proxy_sc);
+        const bool consumed = (g_pending_reshade_wrap_proxy == nullptr);
+        g_pending_reshade_wrap_proxy = nullptr;
+
+        LONG detach_status = DetourTransactionBegin();
+        if (detach_status == NO_ERROR)
+            detach_status = DetourUpdateThread(GetCurrentThread());
+        if (detach_status == NO_ERROR)
+            detach_status = DetourDetach(
+                reinterpret_cast<PVOID *>(&g_orig_raw_dxgi_create_sc_for_hwnd),
+                reinterpret_cast<PVOID>(&hooked_raw_dxgi_create_sc_for_hwnd));
+        if (detach_status == NO_ERROR)
+            detach_status = DetourTransactionCommit();
+        else
+            DetourTransactionAbort();
+        g_orig_raw_dxgi_create_sc_for_hwnd = nullptr;
+
+        if (SUCCEEDED(wrap_hr) && wrapped_sc != nullptr && consumed)
+        {
+            bool outer_is_reshade = false;
+            void **sc_vtbl = *reinterpret_cast<void ***>(wrapped_sc);
+            if (sc_vtbl != nullptr && sc_vtbl[0] != nullptr)
+            {
+                HMODULE sc_mod = nullptr;
+                if (GetModuleHandleExW(
+                        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                        reinterpret_cast<LPCWSTR>(sc_vtbl[0]), &sc_mod))
+                {
+                    outer_is_reshade = module_is_reshade(sc_mod);
+                }
+            }
+            if (outer_is_reshade)
+            {
+                // ReShade 已直接接管 1 份 proxy_sc 引用，释放本函数保护引用。
+                proxy_sc->Release();
+                LOG_INFO(blog::cat::core, "d3d12_proxy_reshade d3d11_wrap=1 stripped_outer_wrap=0 real_om_hook=" +
+                    std::to_string(g_real_d11_om_set_rt_target != nullptr ? 1 : 0));
+                return wrapped_sc;
+            }
+            if (captured_reshade_sc != nullptr && captured_reshade_sc != wrapped_sc)
+            {
+                // 2026-12-24（Perf #25B）：外层存在第三方重复包装（叠加在 ReShade 之上的外层交换链），
+                // 先 AddRef 保活内层 ReShade 交换链，再立即 Release 剥离多余外层避免双交换链并发冲突。
+                captured_reshade_sc->AddRef();
+                wrapped_sc->Release();
+                proxy_sc->Release();
+                LOG_INFO(blog::cat::core, "d3d12_proxy_reshade d3d11_wrap=1 stripped_outer_wrap=1 real_om_hook=" +
+                    std::to_string(g_real_d11_om_set_rt_target != nullptr ? 1 : 0));
+                return captured_reshade_sc;
+            }
+            // 无法剥离外层重复包装时 fail-open 退回直出 proxy_sc，绝不返回冲突包装器。
+            wrapped_sc->Release();
+            LOG_WARN(blog::cat::core, "d3d12_proxy_reshade d3d11_wrap=0 reason=outer_wrap_unstripped fallback=direct_proxy");
+            return nullptr;
+        }
+
+        if (wrapped_sc != nullptr)
+            wrapped_sc->Release();
+        if (!consumed)
+            proxy_sc->Release();
+        char hr_buf[16] {};
+        std::snprintf(hr_buf, sizeof(hr_buf), "0x%08lX", static_cast<unsigned long>(wrap_hr));
+        LOG_WARN(blog::cat::core, std::string("d3d12_proxy_reshade d3d11_wrap=0 hr=") +
+            hr_buf +
+            " consumed=" + std::to_string(consumed ? 1 : 0) +
+            " fallback=direct_proxy");
+        return nullptr;
+    }
+}
 
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
 bool dlssg_pool_export_adapter(void *user, void *snapshot_out);
@@ -4947,6 +5239,25 @@ void load_config()
     // 0 = 关闭（便于单变量 A/B 对比 UI 边缘清晰度与帧率）。
     g_config.ffx12_frame_gen_hudless =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12FrameGenHudless", 1, config_path.c_str()) != 0;
+    // 2026-12-25（Feat #1）：AMD Anti-Lag 2（默认 1=开，支持 on/off/1/0/true/false/yes/no）。
+    // 按 §二.7 与 package.ini / Deploy-Bridge.ps1 / 实机 ini 同步；Release 分支无条件读取。
+    {
+        wchar_t al2_buf[64] {};
+        const DWORD al2_len = GetPrivateProfileStringW(
+            L"Dx11FsrBridge", L"Ffx12AntiLag2", L"1", al2_buf,
+            static_cast<DWORD>(std::size(al2_buf)), config_path.c_str());
+        const amd_antilag2::EnabledParseResult al2_parsed =
+            amd_antilag2::parse_enabled(al2_buf, static_cast<std::size_t>(al2_len),
+                                        std::size(al2_buf));
+        g_config.ffx12_antilag2 = al2_parsed.enabled;
+        if (al2_parsed.invalid)
+        {
+            LOG_WARN(blog::cat::core, "amd_antilag2 config_warn reason=invalid raw=" + narrow(al2_buf));
+        }
+        const int al2_max_fps =
+            GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12AntiLag2MaxFps", 0, config_path.c_str());
+        g_config.ffx12_antilag2_max_fps = amd_antilag2::clamp_max_fps(al2_max_fps);
+    }
     // 输入颜色零拷贝（2026-11-28，L2 #24② Stage 1）：1 = 游戏颜色纹理直接跨 API 共享、
     // 跳过输入 CopyResource；0（默认）= 完全走既有拷贝路径（与改动前逐字节一致）。
     // 默认值必须与发布 ini（Dx11FsrBridge.package.ini 的 Ffx12ZeroCopy=0）一致。
@@ -8979,6 +9290,14 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_in
     if (reflex_backend)
         ngx_reflex::on_present_post(swapchain, static_cast<std::int32_t>(present_hr));
 #endif
+    // 2026-12-25（Feat #1）：纯 D3D11 回退路径 AMD Anti-Lag 2（Present 返回后由驱动插入同步延时）。
+    if (ffx12::backend() == ffx12::BackendKind::Native && g_config.ffx12_antilag2 &&
+        (flags & DXGI_PRESENT_TEST) == 0)
+    {
+        amd_antilag2::dx11_on_present_post(
+            true, g_config.ffx12_antilag2_max_fps, static_cast<std::int32_t>(present_hr),
+            [](const char *line) { LOG_INFO(blog::cat::core, std::string(line ? line : "")); });
+    }
     return present_hr;
 }
 
@@ -9772,6 +10091,11 @@ void STDMETHODCALLTYPE hooked_cs_set_uavs(ID3D11DeviceContext *context, UINT sta
 
 void STDMETHODCALLTYPE hooked_cs_set_shader(ID3D11DeviceContext *context, ID3D11ComputeShader *shader, ID3D11ClassInstance *const *class_instances, UINT class_instances_count)
 {
+    if (g_internal_bridge_dispatch)
+    {
+        g_original_cs_set_shader(context, shader, class_instances, class_instances_count);
+        return;
+    }
 #if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
     if (g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state)
     {
@@ -9908,6 +10232,8 @@ void STDMETHODCALLTYPE hooked_om_set_blend_state(
         d3d12_proxy::on_sdr_om_set_blend_state(context, blend_state, blend_factor, sample_mask);
         return;
     }
+    if (g_config.nameplate_overlay_split)
+        nameplate_overlay::on_om_set_blend_state(blend_state);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
     // 3D 阶段仅 1 次原子 load 早退；激活期交由 on_sdr_om_set_blend_state 唯一一次转发原函数。
     if (ngx_dlssg::is_sdr_ui_phase_active())
@@ -10035,10 +10361,17 @@ void STDMETHODCALLTYPE hooked_dispatch(ID3D11DeviceContext *context, UINT group_
 {
     if (g_internal_bridge_dispatch)
     {
-        // 桥自己发起的 dispatch 不算游戏侧开销（且它已在 upscale 段内被计入）。
+        // 桥自己发起的 dispatch 直接透传原生。
         g_original_dispatch(context, group_x, group_y, group_z);
         return;
     }
+#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
+    if (!g_config.log_all_dispatch && !g_config.log_interesting_dispatch_details)
+    {
+        g_original_dispatch(context, group_x, group_y, group_z);
+        return;
+    }
+#endif
 
     // 【诊断】PerfProbe：compute dispatch 钩子整体（**抽样**计时）。
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
@@ -15454,10 +15787,13 @@ bool try_fsr2_translation_draw(
                 if (ffx12::backend() == ffx12::BackendKind::Ngx)
                     ngx_reflex::on_upscale_submit();
 #endif
-                // 2026-12-20（Phase 1/2A 延迟等待）：必须在 ffx12::dispatch 之前完成上帧 D3D12 Wait(v2)，
-                // 确保共享 Depth/MV 与 BackBuffer 在本帧写入前已空闲（未启用代理时仅一次空指针原子读）。
+                // 2026-12-24（Perf #17）：将 m_bb_d11 的延迟 Wait(v2) 移至 ffx12::dispatch() 之后、后处理写后缓冲之前。
+                // 自 2026-12-23 起 D3D12 FG 已改用独立 4 槽 fg_ring，ffx12::dispatch 不读写 m_bb_d11；
+                // 此前在 dispatch 前等 v2 会连带卡住 d11_merged/cloth/color 与 Signal(v1)，推迟 FSR 4.1.2 启动并形成
+                // 「v2 晚到 → FSR 晚启 → finish_pending 晚完 → 下帧 v2 更晚」的自锁反馈（静态大世界 369 ↔ 343 FPS 落差）。
+                const bool ffx_dispatched = ffx12::dispatch(sdk_in, context, call_params.instance);
                 d3d12_proxy::notify_midframe_before_backbuffer_write();
-                if (ffx12::dispatch(sdk_in, context, call_params.instance))
+                if (ffx_dispatched)
                 {
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
                     // 2026-12-20（Stage B，NGX DLSS-G Phase 1）：超分提交成功后锁外通知 NgxDlssG
@@ -16871,9 +17207,31 @@ void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT in
         (index_count == 3 && !g_internal_bridge_dispatch &&
          d3d12_proxy::should_capture_hudless_now() &&
          d3d12_proxy::verify_hudless_draw_target(context));
-    g_original_draw_indexed(context, index_count, start_index_location, base_vertex_location);
+    bool hudless_replaced = false;
     if (hudless_capture_this_draw)
-        d3d12_proxy::capture_hudless_after_draw(context, true);
+    {
+        struct MrtDrawIndexedArgs
+        {
+            UINT index_count;
+            UINT start_index_location;
+            INT base_vertex_location;
+        } mrt_args { index_count, start_index_location, base_vertex_location };
+        hudless_replaced = d3d12_proxy::try_hdr10_mrt_replace_draw(
+            context, true,
+            [](ID3D11DeviceContext *ctx, void *user)
+            {
+                const auto *a = static_cast<const MrtDrawIndexedArgs *>(user);
+                g_original_draw_indexed(ctx, a->index_count,
+                                        a->start_index_location, a->base_vertex_location);
+            },
+            &mrt_args);
+    }
+    if (!hudless_replaced)
+    {
+        g_original_draw_indexed(context, index_count, start_index_location, base_vertex_location);
+        if (hudless_capture_this_draw)
+            d3d12_proxy::capture_hudless_after_draw(context, true);
+    }
     // 2026-12-18（NPC 名牌分流）：必须在原生 draw 之后合成，避免被原生 FSR2 输出覆写擦掉。
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
     composite_fallback_if_pending(target_draw_info ? &*target_draw_info : nullptr);
@@ -17052,9 +17410,29 @@ void STDMETHODCALLTYPE hooked_draw(ID3D11DeviceContext *context, UINT vertex_cou
         (vertex_count == 3 && !g_internal_bridge_dispatch &&
          d3d12_proxy::should_capture_hudless_now() &&
          d3d12_proxy::verify_hudless_draw_target(context));
-    g_original_draw(context, vertex_count, start_vertex_location);
+    bool hudless_replaced = false;
     if (hudless_capture_this_draw)
-        d3d12_proxy::capture_hudless_after_draw(context, false);
+    {
+        struct MrtDrawArgs
+        {
+            UINT vertex_count;
+            UINT start_vertex_location;
+        } mrt_args { vertex_count, start_vertex_location };
+        hudless_replaced = d3d12_proxy::try_hdr10_mrt_replace_draw(
+            context, false,
+            [](ID3D11DeviceContext *ctx, void *user)
+            {
+                const auto *a = static_cast<const MrtDrawArgs *>(user);
+                g_original_draw(ctx, a->vertex_count, a->start_vertex_location);
+            },
+            &mrt_args);
+    }
+    if (!hudless_replaced)
+    {
+        g_original_draw(context, vertex_count, start_vertex_location);
+        if (hudless_capture_this_draw)
+            d3d12_proxy::capture_hudless_after_draw(context, false);
+    }
     // 2026-12-18（NPC 名牌分流）：必须在原生 draw 之后合成，避免被原生 FSR2 输出覆写擦掉。
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
     if (g_config.nameplate_overlay_split && target_draw_info)
@@ -17483,7 +17861,7 @@ void install_context_hooks(ID3D11DeviceContext *context)
         patches.emplace_back(k_idx_om_set_render_targets_and_uavs,
                              reinterpret_cast<void *>(&hooked_om_set_render_targets_and_uavs));
     }
-    if (need_dlssg_sdr_ui_hooks || need_hudless_rtv_hook)
+    if (need_dlssg_sdr_ui_hooks || need_hudless_rtv_hook || g_config.nameplate_overlay_split)
     {
         patches.emplace_back(k_idx_om_set_blend_state,
                              reinterpret_cast<void *>(&hooked_om_set_blend_state));
@@ -18359,13 +18737,13 @@ HRESULT STDMETHODCALLTYPE hooked_create_vertex_shader(ID3D11Device *device, cons
 
 HRESULT STDMETHODCALLTYPE hooked_create_compute_shader(ID3D11Device *device, const void *shader_bytecode, SIZE_T bytecode_length, ID3D11ClassLinkage *class_linkage, ID3D11ComputeShader **compute_shader)
 {
-    const std::uint64_t bytecode_hash = shader_bytecode != nullptr && bytecode_length != 0
-        ? fnv1a64(shader_bytecode, static_cast<std::size_t>(bytecode_length))
-        : 0;
-
     const HRESULT hr = g_original_create_compute_shader(device, shader_bytecode, bytecode_length, class_linkage, compute_shader);
     if (SUCCEEDED(hr) && compute_shader != nullptr && *compute_shader != nullptr)
     {
+#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
+        const std::uint64_t bytecode_hash = shader_bytecode != nullptr && bytecode_length != 0
+            ? fnv1a64(shader_bytecode, static_cast<std::size_t>(bytecode_length))
+            : 0;
         const auto key = reinterpret_cast<std::uint64_t>(*compute_shader);
         ShaderInfo info = reflect_compute_shader(bytecode_hash, shader_bytecode, static_cast<std::size_t>(bytecode_length));
         {
@@ -18374,6 +18752,7 @@ HRESULT STDMETHODCALLTYPE hooked_create_compute_shader(ID3D11Device *device, con
             if (bytecode_hash != 0)
                 g_compute_shader_info_by_hash[bytecode_hash] = info;
         }
+#endif
     }
     return hr;
 }
@@ -18524,6 +18903,13 @@ bool swapchain_present_hook_needed()
     if (ffx12::backend() == ffx12::BackendKind::Ngx && ngx_reflex::requested())
         return true;
 #endif
+    // 2026-12-25（Feat #1）：纯 D3D11 回退路径（未走 D3D12 代理/FG）且存在 AMD DX11 驱动扩展时，
+    // 启用 Present 钩子在 Present 后驱动侧插入 Anti-Lag 2 同步延时。
+    if (g_config.ffx12_antilag2 &&
+        ffx12::backend() == ffx12::BackendKind::Native &&
+        !g_config.ffx12_frame_gen && !g_config.ffx12_d3d12_swapchain &&
+        GetModuleHandleA("amdxx64.dll") != nullptr)
+        return true;
     return false;
 }
 
@@ -19387,6 +19773,8 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
 #endif
             // 2026-12-21：默认情况下 NGX 后端帧生成只走 DLSS-G，FFX（native）超分后端只走 FSRFG。
             const bool backend_is_native = (ffx12::backend() == ffx12::BackendKind::Native);
+            const bool reshade_present =
+                detect_reshade_for_factory_hook(original_create_swap_chain_for_hwnd);
             const bool want_fg =
                 g_config.ffx12_frame_gen && backend_is_native && !dlssg_streamline_allowed;
             if (g_config.ffx12_frame_gen && !backend_is_native && !dlssg_streamline_allowed)
@@ -19395,6 +19783,11 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             cb.enable_frame_gen = want_fg;
             cb.enable_hudless = want_fg && g_config.ffx12_frame_gen_hudless;
             cb.enable_separate_ui = want_fg && g_config.ffx12_frame_gen_hudless && !opti_fsrfg_input;
+            // 2026-12-25（Feat #1）：AMD Anti-Lag 2（仅 native 后端且非 Streamline 时启用；
+            // 与 NgxReflex 互斥于后端，不会重复挂接）。
+            cb.enable_antilag2 = g_config.ffx12_antilag2 && backend_is_native && !dlssg_streamline_allowed;
+            cb.antilag2_max_fps = g_config.ffx12_antilag2_max_fps;
+            cb.bypass_reshade_d3d12 = (!dlssg_streamline_allowed && reshade_present);
             if (opti_fsrfg_input)
                 LOG_INFO(blog::cat::core, "d3d12_proxy_fg optiscaler_fsrfg_input=1 ui_sep=0 mode=hudless_color");
             cb.fg_dll_dir = g_module_dir.wstring();
@@ -19535,9 +19928,10 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                     }
                     if (want_fg && d3d12_proxy::is_frame_gen_active())
                     {
-                        // 2026-12-23（FFX FG 重塑）：FFX-FG 同步呈现路径要求超分同步（UpscaleEnd 当场捕获）。
-                        ffx12::set_async_upscale(false);
-                        LOG_INFO(blog::cat::core, "ffx12_fg sync_upscale_enforced=1");
+                        // 2026-12-24（Perf #8）：Perf #3 已移除每帧 4K HUDLess 采集，
+                        // Ffx12Backend 已恢复 pending_fg_export + target_fg_map 异步相位对齐与
+                        // 8 槽 FG 环；不再强制同步超分，让实机 ini 的 Ffx12AsyncUpscale（默认 1）
+                        // 与 Ffx12ComputeQueue（默认 1）生效（对齐 7645280 异步超分路径）。
                         ffx12::set_fg_frame_export_callback([](const ffx12::FgSharedFrameExport &ex) {
                             d3d12_proxy::FgFrameData fd {};
                             fd.depth = ex.depth;
@@ -19572,7 +19966,23 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                     {
                         ffx12::set_fg_frame_export_callback(nullptr);
                     }
-                    *swapchain = res.proxy_swapchain;
+                    IDXGISwapChain1 *out_sc = res.proxy_swapchain;
+                    if (reshade_present)
+                    {
+                        IDXGISwapChain1 *wrapped_sc = try_wrap_proxy_with_reshade(
+                            factory,
+                            original_create_swap_chain_for_hwnd,
+                            res.raw_dxgi_create_sc_for_hwnd,
+                            device,
+                            hwnd,
+                            effective_desc,
+                            fullscreen_desc,
+                            restrict_to_output,
+                            res.proxy_swapchain);
+                        if (wrapped_sc != nullptr)
+                            out_sc = wrapped_sc;
+                    }
+                    *swapchain = out_sc;
                     set_output_size(effective_desc->Width, effective_desc->Height,
                                     "CreateSwapChainForHwnd(D3D12Proxy)");
                     LOG_INFO(blog::cat::core, "hooked CreateSwapChainForHwnd d3d12_proxy=1 fg=" +
@@ -21069,7 +21479,10 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         if (reserved != nullptr)
         {
             ffx12::set_process_exiting();
+            // 2026-12-24（Fix #10B）：退出期 Detach 名牌叠加全局 D3D11 ComPtr，避免 CRT 静态析构访问已销毁对象。
+            nameplate_overlay::shutdown_on_detach();
             d3d12_proxy::detach_on_process_exit();
+            amd_antilag2::dx11_detach_on_exit();
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
             ngx::detach_on_process_exit();
             ngx12::detach_on_process_exit();
@@ -21086,7 +21499,9 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
             uninstall_exit_process_hook();
 #endif
             uninstall_swapchain_detour_hooks();
+            uninstall_real_d11_om_detour();
             d3d12_proxy::detach_on_process_exit();
+            amd_antilag2::dx11_shutdown();
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
             ngx_reflex::shutdown();
             ngx12::detach_on_process_exit();

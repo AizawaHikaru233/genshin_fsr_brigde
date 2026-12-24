@@ -508,6 +508,161 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 )";
 
+// 2026-12-24（Perf #15）：将 JFA 末尾 4 步（step=8, 4, 2, 1）合并为单次 16×16 线程组 LDS 派发，
+// 消除 3 次 D3D11 派发与 3 道全流水 UAV 屏障（s_a[46×46] + s_b[30×30] = 24,128 B ≤ 32 KB CS 5.0 LDS）。
+// 按原 9 邻域顺序逐像素计算，越界像素置 (0xFFFFFFFF, 0) 与原多遍语义逐比特等价（含距离 < 比较的平局顺序）。
+inline constexpr char kD11ClothDepthJfa8421Hlsl[] = R"(
+Texture2D<uint2> in_jfa : register(t0);
+RWTexture2D<uint2> out_jfa : register(u0);
+groupshared uint2 s_a[2116]; // 46×46 (step=8 halo 15) -> step=4 后复用为 22×22
+groupshared uint2 s_b[900];  // 30×30 (step=4 halo 7)  -> step=2 后复用为 18×18
+
+void jfa_consider(uint2 s, int px, int py, inout uint2 best, inout uint best_dist2)
+{
+    if (s.x == 0xFFFFFFFFu)
+        return;
+    int sx = int(s.x & 0xFFFFu);
+    int sy = int(s.x >> 16u);
+    int ddx = sx - px;
+    int ddy = sy - py;
+    if (ddx > 63 || ddx < -63 || ddy > 63 || ddy < -63)
+        return;
+    uint d2 = uint(ddx * ddx + ddy * ddy);
+    if (d2 < best_dist2)
+    {
+        best_dist2 = d2;
+        best = s;
+    }
+}
+
+[numthreads(16, 16, 1)]
+void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gidx : SV_GroupIndex)
+{
+    uint w = 0;
+    uint h = 0;
+    out_jfa.GetDimensions(w, h);
+    int iw = int(w);
+    int ih = int(h);
+    int gx = int(gid.x) * 16;
+    int gy = int(gid.y) * 16;
+
+    // 载入 46×46（halo=15）到 s_a
+    for (uint idx = gidx; idx < 2116u; idx += 256u)
+    {
+        int lx = int(idx % 46u);
+        int ly = int(idx / 46u);
+        int px = gx - 15 + lx;
+        int py = gy - 15 + ly;
+        if (px >= 0 && py >= 0 && px < iw && py < ih)
+            s_a[idx] = in_jfa.Load(int3(px, py, 0));
+        else
+            s_a[idx] = uint2(0xFFFFFFFFu, 0u);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Step 8: 46×46 (s_a) -> 30×30 (s_b)
+    for (uint idx = gidx; idx < 900u; idx += 256u)
+    {
+        int ux = int(idx % 30u);
+        int uy = int(idx / 30u);
+        int px = gx - 7 + ux;
+        int py = gy - 7 + uy;
+        uint2 best = uint2(0xFFFFFFFFu, 0u);
+        if (px >= 0 && py >= 0 && px < iw && py < ih)
+        {
+            uint best_dist2 = 0xFFFFFFFFu;
+            int cx = ux + 8;
+            int cy = uy + 8;
+            [unroll]
+            for (int dy = -1; dy <= 1; ++dy)
+            {
+                [unroll]
+                for (int dx = -1; dx <= 1; ++dx)
+                {
+                    jfa_consider(s_a[(cy + dy * 8) * 46 + (cx + dx * 8)], px, py, best, best_dist2);
+                }
+            }
+        }
+        s_b[idx] = best;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Step 4: 30×30 (s_b) -> 22×22 (s_a)
+    for (uint idx = gidx; idx < 484u; idx += 256u)
+    {
+        int ux = int(idx % 22u);
+        int uy = int(idx / 22u);
+        int px = gx - 3 + ux;
+        int py = gy - 3 + uy;
+        uint2 best = uint2(0xFFFFFFFFu, 0u);
+        if (px >= 0 && py >= 0 && px < iw && py < ih)
+        {
+            uint best_dist2 = 0xFFFFFFFFu;
+            int cx = ux + 4;
+            int cy = uy + 4;
+            [unroll]
+            for (int dy = -1; dy <= 1; ++dy)
+            {
+                [unroll]
+                for (int dx = -1; dx <= 1; ++dx)
+                {
+                    jfa_consider(s_b[(cy + dy * 4) * 30 + (cx + dx * 4)], px, py, best, best_dist2);
+                }
+            }
+        }
+        s_a[idx] = best;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Step 2: 22×22 (s_a) -> 18×18 (s_b)
+    for (uint idx = gidx; idx < 324u; idx += 256u)
+    {
+        int ux = int(idx % 18u);
+        int uy = int(idx / 18u);
+        int px = gx - 1 + ux;
+        int py = gy - 1 + uy;
+        uint2 best = uint2(0xFFFFFFFFu, 0u);
+        if (px >= 0 && py >= 0 && px < iw && py < ih)
+        {
+            uint best_dist2 = 0xFFFFFFFFu;
+            int cx = ux + 2;
+            int cy = uy + 2;
+            [unroll]
+            for (int dy = -1; dy <= 1; ++dy)
+            {
+                [unroll]
+                for (int dx = -1; dx <= 1; ++dx)
+                {
+                    jfa_consider(s_a[(cy + dy * 2) * 22 + (cx + dx * 2)], px, py, best, best_dist2);
+                }
+            }
+        }
+        s_b[idx] = best;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Step 1: 18×18 (s_b) -> 16×16 (out_jfa)
+    int px = gx + int(gtid.x);
+    int py = gy + int(gtid.y);
+    if (px >= iw || py >= ih)
+        return;
+    uint2 best = uint2(0xFFFFFFFFu, 0u);
+    uint best_dist2 = 0xFFFFFFFFu;
+    int cx = int(gtid.x) + 1;
+    int cy = int(gtid.y) + 1;
+    [unroll]
+    for (int dy = -1; dy <= 1; ++dy)
+    {
+        [unroll]
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            jfa_consider(s_b[(cy + dy) * 18 + (cx + dx)], px, py, best, best_dist2);
+        }
+    }
+    out_jfa[uint2(px, py)] = best;
+}
+)";
+
 // Final Pass（全分辨率）：仅 reactiveB>0.5 且 (stencil&4)==0 的无深度像素查 JFA，
 // 若种子有效、在最大半径内且前景深度更近（reverse-Z 更大），原地写回深度。
 inline constexpr char kD11ClothDepthApplyHlsl[] = R"(

@@ -117,6 +117,42 @@ std::uint32_t g_rtv_cache_cursor = 0;
 std::array<OverlaySlot, k_overlay_slots> g_slots {};
 std::uint64_t g_next_frame_tag = 1;
 
+// ---- 2026-12-24（Perf #20）：无锁 RTV 快缓存 + BlendState 候选追踪 ----
+constexpr std::size_t k_fast_non_fsr_rtv_cap = 16;
+std::atomic<std::uintptr_t> g_fast_fsr_rtv { 0 };
+std::atomic<std::uint64_t> g_fast_fsr_tex { 0 };
+std::array<std::atomic<std::uintptr_t>, k_fast_non_fsr_rtv_cap> g_fast_non_fsr_rtvs {};
+std::atomic<std::uint32_t> g_fast_non_fsr_cursor { 0 };
+
+constexpr std::size_t k_fast_bs_cap = 16;
+struct FastBsSlot
+{
+    std::atomic<std::uintptr_t> ptr { 0 };
+    std::atomic<std::uint8_t> match { 0 };
+};
+std::array<FastBsSlot, k_fast_bs_cap> g_fast_bs_slots {};
+std::atomic<std::uint32_t> g_fast_bs_cursor { 0 };
+std::atomic<bool> g_blend_hook_seen { false };
+std::atomic<bool> g_blend_is_nameplate_candidate { false };
+
+void clear_fast_rtv_cache()
+{
+    g_fast_fsr_rtv.store(0, std::memory_order_release);
+    g_fast_fsr_tex.store(0, std::memory_order_relaxed);
+    for (std::atomic<std::uintptr_t> &slot : g_fast_non_fsr_rtvs)
+        slot.store(0, std::memory_order_relaxed);
+}
+
+void clear_fast_bs_cache()
+{
+    g_blend_is_nameplate_candidate.store(false, std::memory_order_relaxed);
+    for (FastBsSlot &slot : g_fast_bs_slots)
+    {
+        slot.ptr.store(0, std::memory_order_release);
+        slot.match.store(0, std::memory_order_relaxed);
+    }
+}
+
 // ---- 输出纹理 RTV 缓存（受 g_ov_mutex 保护）----
 std::array<OutputRtvEntry, k_output_rtv_cache_capacity> g_output_rtvs {};
 std::uint32_t g_output_rtv_cursor = 0;
@@ -253,6 +289,8 @@ DXGI_FORMAT rtv_format_for_texture(const D3D11_TEXTURE2D_DESC &desc)
 
 void reset_device_dependent_locked()
 {
+    clear_fast_rtv_cache();
+    clear_fast_bs_cache();
     for (OverlaySlot &slot : g_slots)
     {
         slot = OverlaySlot {};
@@ -692,6 +730,28 @@ void shutdown_on_detach()
     g_detached.store(true, std::memory_order_relaxed);
     g_enabled.store(false, std::memory_order_relaxed);
     g_bound_fsr_color.store(0, std::memory_order_relaxed);
+    g_fast_fsr_rtv.store(0, std::memory_order_release);
+    g_blend_is_nameplate_candidate.store(false, std::memory_order_relaxed);
+    // 2026-12-24（Fix #10B）：loader-lock 安全，仅 Detach 全局 D3D11 ComPtr（零 Release / 零锁）。
+    for (OverlaySlot &s : g_slots)
+    {
+        (void)s.texture.Detach();
+        (void)s.rtv.Detach();
+        (void)s.srv.Detach();
+        (void)s.hires_texture.Detach();
+        (void)s.hires_rtv.Detach();
+        (void)s.hires_srv.Detach();
+    }
+    for (OutputRtvEntry &e : g_output_rtvs)
+        (void)e.rtv.Detach();
+    (void)g_fullscreen_vs.Detach();
+    (void)g_composite_ps.Detach();
+    (void)g_composite_hires_ps.Detach();
+    (void)g_linear_clamp_sampler.Detach();
+    (void)g_premul_blend.Detach();
+    (void)g_accum_blend.Detach();
+    (void)g_depth_disabled_dss.Detach();
+    (void)g_no_cull_rs.Detach();
 }
 
 void note_fsr_color_texture(ID3D11Texture2D *color_tex,
@@ -716,6 +776,7 @@ void note_fsr_color_texture(ID3D11Texture2D *color_tex,
             return;
         }
     }
+    clear_fast_rtv_cache();
     const std::uint32_t slot =
         g_fsr_color_count.fetch_add(1, std::memory_order_acq_rel) % k_fsr_color_table_capacity;
     g_fsr_colors[slot].texture.store(color_tex, std::memory_order_release);
@@ -725,32 +786,104 @@ void note_fsr_color_texture(ID3D11Texture2D *color_tex,
     g_fsr_colors[slot].display_height.store(display_h, std::memory_order_relaxed);
 }
 
+void on_om_set_blend_state(ID3D11BlendState *blend_state)
+{
+    if (!is_enabled_fast())
+        return;
+    g_blend_hook_seen.store(true, std::memory_order_release);
+    if (blend_state == nullptr)
+    {
+        g_blend_is_nameplate_candidate.store(false, std::memory_order_relaxed);
+        return;
+    }
+    const std::uintptr_t ptr = reinterpret_cast<std::uintptr_t>(blend_state);
+    for (const FastBsSlot &slot : g_fast_bs_slots)
+    {
+        if (slot.ptr.load(std::memory_order_acquire) == ptr)
+        {
+            g_blend_is_nameplate_candidate.store(
+                slot.match.load(std::memory_order_relaxed) != 0, std::memory_order_relaxed);
+            return;
+        }
+    }
+    D3D11_BLEND_DESC bd {};
+    blend_state->GetDesc(&bd);
+    const D3D11_RENDER_TARGET_BLEND_DESC &rtb = bd.RenderTarget[0];
+    const bool match = (rtb.BlendEnable != FALSE &&
+                        rtb.SrcBlend == D3D11_BLEND_SRC_ALPHA &&
+                        rtb.DestBlend == D3D11_BLEND_INV_SRC_ALPHA &&
+                        rtb.BlendOp == D3D11_BLEND_OP_ADD);
+    FastBsSlot &dst =
+        g_fast_bs_slots[g_fast_bs_cursor.fetch_add(1, std::memory_order_relaxed) % k_fast_bs_cap];
+    dst.ptr.store(0, std::memory_order_release);
+    dst.match.store(match ? 1u : 0u, std::memory_order_relaxed);
+    dst.ptr.store(ptr, std::memory_order_release);
+    g_blend_is_nameplate_candidate.store(match, std::memory_order_relaxed);
+}
+
 void on_om_set_render_targets(UINT count, ID3D11RenderTargetView *const *rtvs,
                               ID3D11DepthStencilView *dsv)
 {
     if (!is_enabled_fast())
         return;
+    if (count == static_cast<UINT>(-1))
+        return;
     // 2026-12-20：先无锁快速排除 MRT / 空 DSV（无深度后处理/阴影图等），
     // 避免每次非 FSR 绑定也取 g_ov_mutex 并污染 g_bound_fsr_color。
-    if (count != 1 || dsv == nullptr || rtvs == nullptr || rtvs[0] == nullptr)
+    if (count != 1 || dsv == nullptr || rtvs == nullptr || rtvs[0] == nullptr ||
+        g_fsr_color_count.load(std::memory_order_acquire) == 0)
     {
         g_bound_fsr_color.store(0, std::memory_order_relaxed);
         return;
+    }
+    const std::uintptr_t rtv_bits = reinterpret_cast<std::uintptr_t>(rtvs[0]);
+    if (rtv_bits == g_fast_fsr_rtv.load(std::memory_order_acquire))
+    {
+        g_bound_fsr_color.store(g_fast_fsr_tex.load(std::memory_order_relaxed),
+                                std::memory_order_relaxed);
+        return;
+    }
+    for (const std::atomic<std::uintptr_t> &slot : g_fast_non_fsr_rtvs)
+    {
+        if (slot.load(std::memory_order_relaxed) == rtv_bits)
+        {
+            g_bound_fsr_color.store(0, std::memory_order_relaxed);
+            return;
+        }
     }
     std::lock_guard lock(g_ov_mutex);
     const std::uint64_t tex_key = resolve_rtv_texture_locked(rtvs[0]);
     std::uint32_t w = 0, h = 0;
     if (tex_key != 0 && lookup_fsr_color(tex_key, w, h))
+    {
+        g_fast_fsr_tex.store(tex_key, std::memory_order_relaxed);
+        g_fast_fsr_rtv.store(rtv_bits, std::memory_order_release);
         g_bound_fsr_color.store(tex_key, std::memory_order_relaxed);
+    }
     else
+    {
+        if (tex_key != 0)
+        {
+            const std::uint32_t idx =
+                g_fast_non_fsr_cursor.fetch_add(1, std::memory_order_relaxed) %
+                static_cast<std::uint32_t>(k_fast_non_fsr_rtv_cap);
+            g_fast_non_fsr_rtvs[idx].store(rtv_bits, std::memory_order_relaxed);
+        }
         g_bound_fsr_color.store(0, std::memory_order_relaxed);
+    }
 }
 
 std::uint64_t bound_fsr_color()
 {
     if (!is_enabled_fast())
         return 0;
-    return g_bound_fsr_color.load(std::memory_order_relaxed);
+    const std::uint64_t color = g_bound_fsr_color.load(std::memory_order_relaxed);
+    if (color == 0)
+        return 0;
+    if (g_blend_hook_seen.load(std::memory_order_acquire) &&
+        !g_blend_is_nameplate_candidate.load(std::memory_order_relaxed))
+        return 0;
+    return color;
 }
 
 bool try_redirect_draw(ID3D11DeviceContext *context,
@@ -828,8 +961,9 @@ bool try_redirect_draw(ID3D11DeviceContext *context,
             }
             if (actual_tex_key != bound_color_key)
             {
-                // 缓存已过期：把 g_bound_fsr_color 清 0（本帧后续不再走此快路），fail-open。
+                // 缓存已过期：把 g_bound_fsr_color 与快缓存清 0（本帧后续不再走此快路），fail-open。
                 g_bound_fsr_color.store(0, std::memory_order_relaxed);
+                g_fast_fsr_rtv.store(0, std::memory_order_release);
                 break;
             }
         }

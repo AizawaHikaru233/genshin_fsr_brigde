@@ -31,6 +31,7 @@ struct ID3D11DeviceContext;
 struct ID3D11RenderTargetView;
 struct ID3D11DepthStencilView;
 struct ID3D11Texture2D;
+struct ID3D11BlendState;
 
 namespace nameplate_overlay
 {
@@ -68,6 +69,10 @@ void note_fsr_color_texture(ID3D11Texture2D *color_tex,
 // 更新原子变量 g_bound_fsr_color（若 rtvs[0] 对应已知 fsr_color_tex 则存其指针，否则清 0）。
 void on_om_set_render_targets(UINT count, ID3D11RenderTargetView *const *rtvs,
                               ID3D11DepthStencilView *dsv);
+
+// 2026-12-24（Perf #20）：在 hooked_om_set_blend_state 调用，维护无锁 BlendState 候选标志，
+// 让非 SRC_ALPHA/INV_SRC_ALPHA 绘制在 bound_fsr_color() 处零 COM 早退。
+void on_om_set_blend_state(ID3D11BlendState *blend_state);
 
 // 热路径快判：单次 relaxed atomic 读，非 0 表示当前 RTV[0] 绑定着已知 fsr_color_tex。
 std::uint64_t bound_fsr_color();

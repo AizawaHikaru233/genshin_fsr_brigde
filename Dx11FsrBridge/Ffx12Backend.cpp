@@ -269,6 +269,8 @@ struct InstanceRes
     SharedTex tex_color;            // 游戏颜色（同格式；D3D11 CopyResource 写入）
     SharedTex tex_depth_share;      // R32_FLOAT 深度提取输出（D3D11 CS 写 → D3D12 直读）
     SharedTex tex_motion_cvt_share; // R16G16_FLOAT 运动解码输出（同上）
+    // 2026-12-24（Perf #21）：建池时缓存 tex_motion_cvt_share.d12 是否带 ALLOW_UNORDERED_ACCESS，消除每帧 GetDesc()。
+    bool motion_cvt_allow_uav = false;
     SharedTex tex_reactive_share;   // R8_UNORM reactive（motion B 通道，同 CS 的 u2）
     SharedTex tex_output;           // display 尺寸；FFX UAV 输出 → D3D11 CopyResource 回游戏
     // 这套池的尺寸 = **按实例的判等键**（甲实例改尺寸不得重建乙实例的纹理）
@@ -279,24 +281,58 @@ struct InstanceRes
     ComPtr<ID3D11UnorderedAccessView> reactive_share_uav;
     // 2026-12-24（无深度半透明前景深度补全，对齐上游 7df0f69）：无深度半透明布料/丝带 1/4 分辨率 JFA 前景深度补全。
     ComPtr<ID3D11ShaderResourceView> depth_share_srv;
-    ComPtr<ID3D11Buffer> cloth_cb;
+    // 2026-12-24（Perf #1）：6 步 JFA 与 Apply 的常量缓冲内容仅按分辨率决定、帧间不变，预建为 IMMUTABLE 避免每帧 UpdateSubresource。
+    ComPtr<ID3D11Buffer> cloth_jfa_cbs[6];
+    ComPtr<ID3D11Buffer> cloth_apply_cb;
+    std::uint32_t cloth_cb_radius_sq = 0;
+    std::uint32_t cloth_cb_step_count = 0;
     ComPtr<ID3D11Texture2D> cloth_jfa_tex[2];
     ComPtr<ID3D11ShaderResourceView> cloth_jfa_srv[2];
     ComPtr<ID3D11UnorderedAccessView> cloth_jfa_uav[2];
     std::uint32_t cloth_jfa_qw = 0;
     std::uint32_t cloth_jfa_qh = 0;
     bool cloth_depth_logged = false;
-    // 2026-12-23（FFX FG 重塑）：移除旧 D3D11 跨 API 翻转环，改为纯原生 D3D12 4 槽环，
-    // 在 ffxDispatch（UpscaleEnd）同一 D3D12 命令列表内直接抓取翻转后的 Depth/MV 与超分输出 HUDLess。
-    static constexpr std::size_t k_d12_fg_ring = 4;
+    // 2026-12-23（FFX FG 重塑）：移除旧 D3D11 跨 API 翻转环，改为纯原生 D3D12 FG 环，
+    // 在 ffxDispatch（UpscaleEnd）同一 D3D12 命令列表内直接抓取翻转后的 Depth/MV（Perf #3 已移除未消费的 HUDLess）。
+    // 2026-12-24（Perf #8）：扩为 8 槽，容纳异步超分 pending_fg_export + target_fg_map + 代理异步 Present 多帧在途。
+    static constexpr std::size_t k_d12_fg_ring = 8;
     struct D12FgSlot
     {
         ComPtr<ID3D12Resource> depth;
         ComPtr<ID3D12Resource> mv;
-        ComPtr<ID3D12Resource> hudless;
-        // 缓存当前写入 t2 描述符的游戏/共享输出 SRV 绑定指针与格式，变更时重写描述符。
-        ID3D12Resource *bound_output = nullptr;
-        DXGI_FORMAT bound_output_fmt = DXGI_FORMAT_UNKNOWN;
+    };
+    // 2026-12-24（Perf #8）：异步超分相位对齐元数据（对齐 7645280 FgSavedExport/FgTargetEntry），
+    // 记录输出纹理对应的 D3D12 FG 环槽号与共享围栏值。
+    struct FgSavedExport
+    {
+        std::size_t slot_idx = 0;
+        std::uint64_t fence_value = 0;
+        std::uint32_t render_w = 0;
+        std::uint32_t render_h = 0;
+        std::uint32_t display_w = 0;
+        std::uint32_t display_h = 0;
+        float jitter_x = 0.0f;
+        float jitter_y = 0.0f;
+        float motion_scale_x = 1.0f;
+        float motion_scale_y = 1.0f;
+        float frame_time_delta_ms = 16.67f;
+        float camera_near = 0.25f;
+        float camera_far = 6000.0f;
+        float camera_fov_vertical = 0.785398f;
+        float camera_position[3] { 0.0f, 0.0f, 0.0f };
+        float camera_up[3] { 0.0f, 1.0f, 0.0f };
+        float camera_right[3] { 1.0f, 0.0f, 0.0f };
+        float camera_forward[3] { 0.0f, 0.0f, 1.0f };
+        bool camera_pose_valid = false;
+        bool mv_dequant_active = false;
+        const char *camera_src = "none";
+        bool reset = false;
+        bool valid = false;
+    };
+    struct FgTargetEntry
+    {
+        ID3D11Texture2D *target = nullptr;
+        FgSavedExport fg {};
     };
     std::array<D12FgSlot, k_d12_fg_ring> fg_ring {};
     ID3D12Resource *fg_ring_depth_src = nullptr;
@@ -304,10 +340,12 @@ struct InstanceRes
     ID3D12Resource *fg_ring_mv_dequant_dst = nullptr;
     ComPtr<ID3D12DescriptorHeap> fg_desc_heap;
     UINT fg_desc_inc_size = 0;
-    std::uint32_t fg_ring_rw = 0, fg_ring_rh = 0, fg_ring_dw = 0, fg_ring_dh = 0;
-    DXGI_FORMAT fg_ring_hudless_fmt = DXGI_FORMAT_UNKNOWN;
+    std::uint32_t fg_ring_rw = 0, fg_ring_rh = 0;
     std::uint32_t fg_ring_cursor = 0;
     bool fg_ring_logged = false;
+    FgSavedExport pending_fg_export {};
+    std::array<FgTargetEntry, 4> target_fg_map {};
+    std::uint32_t target_fg_cursor = 0;
     // 2026-12-23（超分 P1：静态世界 FP32 MV 去量化前移至超分输入）：每实例专用底向上去量化 MV 目标。
     ComPtr<ID3D12Resource> d12_mv_dequant;
     FfxApiResource cached_res_motion_dequant {};
@@ -578,6 +616,7 @@ ComPtr<ID3D11ComputeShader> g_depth_motion_stencil_reactive_cs;
 // 2026-12-24（无深度半透明前景深度补全，对齐上游 7df0f69）：半透明丝带/裙摆前景深度 JFA 补全（Seed / JFA / Apply）。
 ComPtr<ID3D11ComputeShader> g_cloth_seed_cs;
 ComPtr<ID3D11ComputeShader> g_cloth_jfa_cs;
+ComPtr<ID3D11ComputeShader> g_cloth_jfa_8421_cs;
 ComPtr<ID3D11ComputeShader> g_cloth_apply_cs;
 // 2026-12-19（优化 A）：带 PQ 解码的合并变体（t3=in_pq / u3=out_lin，同尺寸时与 depth+motion 合并为一次派发）。
 ComPtr<ID3D11ComputeShader> g_depth_motion_no_reactive_pq_cs;
@@ -589,14 +628,11 @@ ComPtr<ID3D11ComputeShader> g_pq_encode_cs;
 ComPtr<ID3D11ComputeShader> g_downsample_cs;
 ComPtr<ID3D11ComputeShader> g_downsample_pq_encode_cs;
 // 2026-12-23（FFX FG 重塑）：纯 D3D12 捕获管线（全部在与代理共享的 g_d12dev 上，零跨 API 共享）：
-//   CS #1：翻转 Depth/MV（mv.y 取反）；
-//   CS #2：翻转超分输出为 HUDLess（1:1 逐像素 Load，超采样时线性 SampleLevel）；
-//   CS #2b：PQ 线性变体（将线性 FP16 scRGB 按 ST.2084 编码为 R16G16B16A16_FLOAT→R10G10B10A2）。
+//   CS #1：翻转 Depth/MV（mv.y 取反）+ 静态世界 MV 去量化（u3 供超分器；Perf #3 移除未消费的 4K HUDLess CS）。
 ComPtr<ID3D12RootSignature> g_d12_fg_root_sig;
 ComPtr<ID3D12PipelineState> g_d12_fg_dm_pso;
 ComPtr<ID3D12PipelineState> g_d12_upscale_dm_pso;
-ComPtr<ID3D12PipelineState> g_d12_fg_hudless_pso;
-ComPtr<ID3D12PipelineState> g_d12_fg_hudless_pq_pso;
+ComPtr<ID3D12PipelineState> g_d12_fg_dm_inplace_pso;
 bool g_d12_fg_pso_tried = false;
 // 2026-12-23（超分 P1）：最近一次超分输入 MV 去量化状态镜像（供桥侧一次性 INFO 取证，不参与决策）。
 std::atomic_bool g_upscale_mv_dequant_active { false };
@@ -614,7 +650,9 @@ cbuffer FgDmParams : register(b0)
     uint dequant_enabled;
 };
 Texture2D<float> in_depth : register(t0);
+#if !defined(INPLACE_MV_UAV)
 Texture2D<float2> in_mv : register(t1);
+#endif
 #if !defined(UPSCALE_MV_ONLY)
 RWTexture2D<float> out_depth : register(u0);
 RWTexture2D<float2> out_mv : register(u1);
@@ -630,16 +668,33 @@ void main(uint3 id : SV_DispatchThreadID)
 #if !defined(UPSCALE_MV_ONLY)
     uint wd = 0, hd = 0;
     out_depth.GetDimensions(wd, hd);
-    if (id.x >= wd || id.y >= hd)
-        return;
+    // 2026-12-25（Fix #14）：渲染精度 >1.0x（render > display）时 FG 环封顶至 displaySize，
+    // 用纯 uint32 精确双射映射，仅由每目标像素对应的代表线程写入一次（零重复写/零空洞/零竞态）。
+    uint2 fg_dst = id.xy;
+    bool write_fg = (id.x < wd && id.y < hd);
+    if (wd > 0u && hd > 0u && (wd < w || hd < h))
+    {
+        uint dx = min(((id.x * 2u + 1u) * wd) / (2u * w), wd - 1u);
+        uint dy = min(((id.y * 2u + 1u) * hd) / (2u * h), hd - 1u);
+        uint rx = min(((dx * 2u + 1u) * w) / (2u * wd), w - 1u);
+        uint ry = min(((dy * 2u + 1u) * h) / (2u * hd), h - 1u);
+        write_fg = (id.x == rx && id.y == ry);
+        fg_dst = uint2(dx, dy);
+    }
 #endif
     uint2 src_xy = uint2(id.x, h - 1u - id.y);
     int3 src = int3(src_xy, 0);
     float z_ndc = in_depth.Load(src);
 #if !defined(UPSCALE_MV_ONLY)
-    out_depth[id.xy] = z_ndc;
+    if (write_fg)
+        out_depth[fg_dst] = z_ndc;
 #endif
+#if defined(INPLACE_MV_UAV)
+    float2 mv = out_mv_upscale[src_xy];
+    bool mv_modified = false;
+#else
     float2 mv = in_mv.Load(src);
+#endif
     float2 game_mv = float2(mv.x, -mv.y);
     if (dequant_enabled != 0u &&
         !isnan(z_ndc) && !isinf(z_ndc) &&
@@ -665,62 +720,40 @@ void main(uint3 id : SV_DispatchThreadID)
             if (!isnan(cam_mv.x) && !isinf(cam_mv.x) &&
                 !isnan(cam_mv.y) && !isinf(cam_mv.y))
             {
-                float2 d_est = 0.5 * sqrt(max(abs(cam_mv), abs(game_mv)));
-                float2 q1 = 8.0 * max(d_est, float2(1.0 / 1023.0, 1.0 / 1023.0)) / 1023.0;
-                float2 err = abs(game_mv - cam_mv);
-                // 2026-12-23（收紧静态去量化钳位带）：实测 11.51°/0.61° 镜头扫视下 100.00%/99.99% 静态像素落于 1.0*q1+0.25/wf 内；
-                // 原 3*q1..5*q1 在 4K 下宽达 9~27 px，实机误将 35.4%(3321/9373) 动态伴随物体像素钳死到 cam_mv
-                // （warp SAD 6.920->12.836），导致动态物体与行走/待机角色局部撕裂。
-                float2 lo = 1.0 * q1 + float2(0.35 / wf, 0.35 / hf);
-                float2 hi = 1.75 * q1 + float2(0.75 / wf, 0.75 / hf);
-                float2 t = saturate((err - lo) / max(hi - lo, float2(1e-7, 1e-7)));
-                float tb = max(t.x, t.y);
-                float blend = tb * tb * (3.0 - 2.0 * tb);
-                game_mv = lerp(cam_mv, game_mv, blend);
+                float2 cam_px = abs(cam_mv) * float2(wf, hf);
+                float cam_gate = smoothstep(0.05, 0.50, max(cam_px.x, cam_px.y));
+                if (cam_gate > 0.0)
+                {
+                    float2 d_est = 0.5 * sqrt(max(abs(cam_mv), abs(game_mv)));
+                    float2 q1 = 8.0 * max(d_est, float2(1.0 / 1023.0, 1.0 / 1023.0)) / 1023.0;
+                    float2 err = abs(game_mv - cam_mv);
+                    // 2026-12-23（收紧静态去量化钳位带）+ 2026-12-24（静止镜头门控）：
+                    // 镜头静止（|cam_mv|<0.05 px）时无镜头运动量化误差，cam_gate=0 完整保留角色翅膀/发丝待机微动 MV，
+                    // 避免 0.35~0.75 px 死区将待机微动清零导致静态变糊；镜头转动 >=0.50 px 时 cam_gate=1 保持原钳位带。
+                    float2 lo = 1.0 * q1 + float2(0.35 / wf, 0.35 / hf);
+                    float2 hi = 1.75 * q1 + float2(0.75 / wf, 0.75 / hf);
+                    float2 t = saturate((err - lo) / max(hi - lo, float2(1e-7, 1e-7)));
+                    float tb = max(t.x, t.y);
+                    float blend = tb * tb * (3.0 - 2.0 * tb);
+                    game_mv = lerp(game_mv, cam_mv, (1.0 - blend) * cam_gate);
+#if defined(INPLACE_MV_UAV)
+                    mv_modified = true;
+#endif
+                }
             }
         }
     }
 #if !defined(UPSCALE_MV_ONLY)
-    out_mv[id.xy] = game_mv;
+    if (write_fg)
+        out_mv[fg_dst] = game_mv;
 #endif
     // 2026-12-23（超分 P1）：底向上原坐标写出供 FSR 4.1.2 使用的无量化静态世界 MV（动态物体或未启用时恒等于原 mv）。
+#if defined(INPLACE_MV_UAV)
+    if (mv_modified)
+        out_mv_upscale[src_xy] = float2(game_mv.x, -game_mv.y);
+#else
     out_mv_upscale[src_xy] = float2(game_mv.x, -game_mv.y);
-}
-)";
-constexpr char kD12FgHudlessHlsl[] = R"(
-Texture2D<float4> in_color : register(t2);
-RWTexture2D<float4> out_hudless : register(u2);
-SamplerState s_linear_clamp : register(s0);
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID)
-{
-    uint dw = 0, dh = 0;
-    out_hudless.GetDimensions(dw, dh);
-    if (id.x >= dw || id.y >= dh)
-        return;
-    uint sw = 0, sh = 0;
-    in_color.GetDimensions(sw, sh);
-    if (sw == 0 || sh == 0)
-        return;
-    float4 c;
-    if (sw == dw && sh == dh)
-    {
-        c = in_color.Load(int3((int)id.x, (int)(sh - 1u - id.y), 0));
-    }
-    else
-    {
-        float2 uv = (float2(id.xy) + float2(0.5, 0.5)) / float2((float)dw, (float)dh);
-        uv.y = 1.0 - uv.y;
-        c = in_color.SampleLevel(s_linear_clamp, uv, 0);
-    }
-#if defined(FG_HUDLESS_PQ_ENCODE)
-    float3 y = clamp(max(c.rgb, 0.0) * (80.0 / 10000.0), 0.0, 1.0);
-    float3 ym = pow(y, 2610.0 / 16384.0);
-    float3 v = ((3424.0 / 4096.0) + (2413.0 / 128.0) * ym) / (1.0 + (2392.0 / 128.0) * ym);
-    float3 pq = saturate(pow(max(v, 0.0), 2523.0 / 32.0));
-    c = float4(pq, c.a);
 #endif
-    out_hudless[id.xy] = c;
 }
 )";
 bool g_motion_deadzone = false;                  // =true 用死区变体（微小 motion 归零）
@@ -1266,18 +1299,17 @@ void release_shared(SharedTex &st)
 // PSO 与根签名全局重建（与 g_d12dev 共用）；环/描述符堆按实例建，且仅在 fg_export_cb 存在时懒分配。
 static bool ensure_d12_fg_pipelines()
 {
-    if (g_d12_fg_root_sig && g_d12_fg_dm_pso && g_d12_upscale_dm_pso &&
-        g_d12_fg_hudless_pso && g_d12_fg_hudless_pq_pso)
+    if (g_d12_fg_root_sig && g_d12_fg_dm_pso && g_d12_upscale_dm_pso)
         return true;
     if (g_d12_fg_pso_tried || !g_d12dev)
         return false;
     g_d12_fg_pso_tried = true;
 
-    // 根签名：参数 0 = SRV 表 t0..t2，参数 1 = UAV 表 u0..u2，参数 2 = b0（clip_to_prev_clip[4] + dequant 开关，17 DWORD），
-    // 外加静态 Linear Clamp 采样器 s0。
+    // 根签名：参数 0 = SRV 表 t0..t1，参数 1 = UAV 表 u0..u3，参数 2 = b0（clip_to_prev_clip[4] + dequant 开关，17 DWORD）。
+    // 2026-12-24（Perf #3）：移除已无消费者使用的 t2（HUDLess 输入 SRV）与静态 Linear Clamp 采样器 s0。
     D3D12_DESCRIPTOR_RANGE srv_range {};
     srv_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    srv_range.NumDescriptors = 3;
+    srv_range.NumDescriptors = 2;
     srv_range.BaseShaderRegister = 0;
     srv_range.RegisterSpace = 0;
     srv_range.OffsetInDescriptorsFromTableStart = 0;
@@ -1302,22 +1334,11 @@ static bool ensure_d12_fg_pipelines()
     params[2].Constants.RegisterSpace = 0;
     params[2].Constants.Num32BitValues = 17;
     params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    D3D12_STATIC_SAMPLER_DESC static_sampler {};
-    static_sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-    static_sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-    static_sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-    static_sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-    static_sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
-    static_sampler.BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK;
-    static_sampler.MaxLOD = D3D12_FLOAT32_MAX;
-    static_sampler.ShaderRegister = 0;
-    static_sampler.RegisterSpace = 0;
-    static_sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     D3D12_ROOT_SIGNATURE_DESC rs_desc {};
     rs_desc.NumParameters = 3;
     rs_desc.pParameters = params;
-    rs_desc.NumStaticSamplers = 1;
-    rs_desc.pStaticSamplers = &static_sampler;
+    rs_desc.NumStaticSamplers = 0;
+    rs_desc.pStaticSamplers = nullptr;
     rs_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
 
     ComPtr<ID3DBlob> sig_blob, sig_err, cs_blob, cs_err;
@@ -1337,11 +1358,11 @@ static bool ensure_d12_fg_pipelines()
     }
 
     auto compile_cs = [&](const char *hlsl, const char *name, const D3D_SHADER_MACRO *defs,
-                          ID3D12PipelineState **out_pso) -> bool
+                          const char *target, ID3D12PipelineState **out_pso) -> bool
     {
         ComPtr<ID3DBlob> blob, err;
         if (FAILED(D3DCompile(hlsl, std::strlen(hlsl), name, defs, nullptr,
-                              "main", "cs_5_0",
+                              "main", target,
                               D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err)) || !blob)
         {
             sdk_note(L"d12_fg cs compile failed %hs", name);
@@ -1354,28 +1375,36 @@ static bool ensure_d12_fg_pipelines()
         return SUCCEEDED(g_d12dev->CreateComputePipelineState(
             &pso, IID_PPV_ARGS(out_pso))) && *out_pso != nullptr;
     };
-    const bool dm_ok = compile_cs(kD12FgDmHlsl, "ffx12_d12_fg_dm", nullptr,
+    const bool dm_ok = compile_cs(kD12FgDmHlsl, "ffx12_d12_fg_dm", nullptr, "cs_5_0",
                                   &g_d12_fg_dm_pso);
     // 2026-12-23（超分 P1）：同源 CS 的纯超分变体（仅写 u3 底向上去量化 MV），共用同一根签名。
     const D3D_SHADER_MACRO upscale_only_defs[] = {{"UPSCALE_MV_ONLY", "1"}, {nullptr, nullptr}};
-    const bool udm_ok = compile_cs(kD12FgDmHlsl, "ffx12_d12_upscale_dm", upscale_only_defs,
+    const bool udm_ok = compile_cs(kD12FgDmHlsl, "ffx12_d12_upscale_dm", upscale_only_defs, "cs_5_0",
                                    &g_d12_upscale_dm_pso);
-    const bool hl_ok = compile_cs(kD12FgHudlessHlsl, "ffx12_d12_fg_hudless", nullptr,
-                                  &g_d12_fg_hudless_pso);
-    const D3D_SHADER_MACRO pq_defs[] = {{"FG_HUDLESS_PQ_ENCODE", "1"}, {nullptr, nullptr}};
-    const bool pq_ok = compile_cs(kD12FgHudlessHlsl, "ffx12_d12_fg_hudless_pq", pq_defs,
-                                  &g_d12_fg_hudless_pq_pso);
-    if (!dm_ok || !udm_ok || !hl_ok || !pq_ok)
+    if (!dm_ok || !udm_ok)
     {
         g_d12_fg_dm_pso.Reset();
         g_d12_upscale_dm_pso.Reset();
-        g_d12_fg_hudless_pso.Reset();
-        g_d12_fg_hudless_pq_pso.Reset();
+        g_d12_fg_dm_inplace_pso.Reset();
         g_d12_fg_root_sig.Reset();
         // 保留 g_d12_fg_pso_tried=true：失败后不在热路径反复 D3DCompile，仅在显式重置时重试。
         return false;
     }
-    sdk_note(L"d3d12_fg_upscale_end capture pipeline ready");
+    // 2026-12-24（Perf #19）：cs_5_1 原地 io_mv 变体（仅在 cam_gate > 0 修改像素时写回），
+    // 需硬件支持 TypedUAVLoadAdditionalFormats（RDNA4 原生支持）；失败 fail-open 回退原 PSO + d12_mv_dequant。
+    D3D12_FEATURE_DATA_D3D12_OPTIONS d12_opts {};
+    if (SUCCEEDED(g_d12dev->CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS, &d12_opts, sizeof(d12_opts))) &&
+        d12_opts.TypedUAVLoadAdditionalFormats)
+    {
+        const D3D_SHADER_MACRO inplace_defs[] = {{"INPLACE_MV_UAV", "1"}, {nullptr, nullptr}};
+        if (!compile_cs(kD12FgDmHlsl, "ffx12_d12_fg_dm_inplace", inplace_defs, "cs_5_1",
+                        &g_d12_fg_dm_inplace_pso))
+        {
+            g_d12_fg_dm_inplace_pso.Reset();
+        }
+    }
+    sdk_note(L"d3d12_fg_dm pipeline ready (inplace_mv=%d)", g_d12_fg_dm_inplace_pso ? 1 : 0);
     return true;
 }
 
@@ -1383,8 +1412,7 @@ static void reset_d12_fg_pipelines()
 {
     g_d12_fg_dm_pso.Reset();
     g_d12_upscale_dm_pso.Reset();
-    g_d12_fg_hudless_pso.Reset();
-    g_d12_fg_hudless_pq_pso.Reset();
+    g_d12_fg_dm_inplace_pso.Reset();
     g_d12_fg_root_sig.Reset();
     g_d12_fg_pso_tried = false;
 }
@@ -1393,8 +1421,7 @@ static void detach_d12_fg_pipelines_on_exit()
 {
     (void)g_d12_fg_dm_pso.Detach();
     (void)g_d12_upscale_dm_pso.Detach();
-    (void)g_d12_fg_hudless_pso.Detach();
-    (void)g_d12_fg_hudless_pq_pso.Detach();
+    (void)g_d12_fg_dm_inplace_pso.Detach();
     (void)g_d12_fg_root_sig.Detach();
     g_d12_fg_pso_tried = false;
 }
@@ -1531,26 +1558,30 @@ static bool ensure_d12_upscale_mv_dequant(InstanceRes &r, bool need_standalone_h
     return true;
 }
 
-// 为实例懒建 4 槽纯 D3D12 FG 环与 28 槽描述符堆；失败返回 false（fail-open）。
-static bool ensure_d12_fg_ring(InstanceRes &r)
+// 为实例懒建 8 槽纯 D3D12 FG 环与 48 槽描述符堆；失败返回 false（fail-open）。
+static bool ensure_d12_fg_ring(InstanceRes &r, bool use_inplace_mv)
 {
     if (!g_d12dev || !r.tex_depth_share.d12 || !r.tex_motion_cvt_share.d12 ||
-        !r.d12_mv_dequant ||
-        r.rw == 0 || r.rh == 0 || r.dw == 0 || r.dh == 0)
+        r.rw == 0 || r.rh == 0)
         return false;
-    // 2026-12-23（FFX SDK 精度组约束）：HUDLessColor 必须与交换链 backBufferFormat 同精度组且格式匹配。
-    // SDR 交换链（R8G8B8A8/B8G8R8A8）下即使用 R8G8B8A8_UNORM；HDR10 / PQ 线性链下使用 R10G10B10A2_UNORM。
-    const bool hdr10 = g_swapchain_hdr.load(std::memory_order_acquire);
-    const DXGI_FORMAT hudless_fmt = (hdr10 || r.pq_linear_active)
-        ? DXGI_FORMAT_R10G10B10A2_UNORM
-        : DXGI_FORMAT_R8G8B8A8_UNORM;
-    if (r.fg_desc_heap && r.fg_ring[0].depth && r.fg_ring[0].mv && r.fg_ring[0].hudless &&
+    ID3D12Resource *const mv_uav_dst = use_inplace_mv
+        ? r.tex_motion_cvt_share.d12.Get() : r.d12_mv_dequant.Get();
+    if (mv_uav_dst == nullptr)
+        return false;
+    if (use_inplace_mv &&
+        (mv_uav_dst->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0)
+        return false;
+    // 2026-12-25（Fix #14）：FG 导出环尺寸封顶至显示分辨率（<= 1.0x 等于 r.rw/rh；> 1.0x 如 2.0x 封顶至 displaySize，
+    // 既满足 FFX maxRenderSize=displaySize 契约以在 >1.0x 下保持帧生成生效，也在 2.0x 下省 ~1.6 GB 显存）。
+    const std::uint32_t fg_w = (r.dw > 0u && r.rw > r.dw) ? r.dw : r.rw;
+    const std::uint32_t fg_h = (r.dh > 0u && r.rh > r.dh) ? r.dh : r.rh;
+    if (fg_w == 0u || fg_h == 0u)
+        return false;
+    if (r.fg_desc_heap && r.fg_ring[0].depth && r.fg_ring[0].mv &&
         r.fg_ring_depth_src == r.tex_depth_share.d12.Get() &&
         r.fg_ring_mv_src == r.tex_motion_cvt_share.d12.Get() &&
-        r.fg_ring_mv_dequant_dst == r.d12_mv_dequant.Get() &&
-        r.fg_ring_rw == r.rw && r.fg_ring_rh == r.rh &&
-        r.fg_ring_dw == r.dw && r.fg_ring_dh == r.dh &&
-        r.fg_ring_hudless_fmt == hudless_fmt)
+        r.fg_ring_mv_dequant_dst == mv_uav_dst &&
+        r.fg_ring_rw == fg_w && r.fg_ring_rh == fg_h)
     {
         return true;
     }
@@ -1583,17 +1614,21 @@ static bool ensure_d12_fg_ring(InstanceRes &r)
     r.fg_ring_depth_src = nullptr;
     r.fg_ring_mv_src = nullptr;
     r.fg_ring_mv_dequant_dst = nullptr;
-    r.fg_ring_rw = r.fg_ring_rh = r.fg_ring_dw = r.fg_ring_dh = 0;
-    r.fg_ring_hudless_fmt = DXGI_FORMAT_UNKNOWN;
+    r.fg_ring_rw = r.fg_ring_rh = 0;
     r.fg_ring_cursor = 0;
+    r.fg_ring_logged = false;
     r.fg_prev_cam = {};
     r.fg_has_prev_cam = false;
     r.fg_dequant_logged = false;
+    r.pending_fg_export = {};
+    r.target_fg_map = {};
+    r.target_fg_cursor = 0;
 
     D3D12_DESCRIPTOR_HEAP_DESC hd {};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    // 2026-12-23（超分 P1）：每槽 7 槽（0..2 SRV: depth/mv/output；3..6 UAV: depth/mv/hudless/mv_upscale）。
-    hd.NumDescriptors = static_cast<UINT>(InstanceRes::k_d12_fg_ring) * 7u;
+    // 2026-12-24（Perf #3）：每槽 6 槽（0..1 SRV: depth/mv；2..5 UAV: fg_depth/fg_mv/null/d12_mv_dequant），
+    // 移除未消费的 4K hudless 纹理与 t2 SRV。
+    hd.NumDescriptors = static_cast<UINT>(InstanceRes::k_d12_fg_ring) * 6u;
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(g_d12dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&r.fg_desc_heap))) || !r.fg_desc_heap)
         return false;
@@ -1622,7 +1657,7 @@ static bool ensure_d12_fg_ring(InstanceRes &r)
     auto desc_at = [&](UINT slot, UINT off) -> D3D12_CPU_DESCRIPTOR_HANDLE
     {
         D3D12_CPU_DESCRIPTOR_HANDLE h = base;
-        h.ptr += static_cast<SIZE_T>(slot * 7u + off) * r.fg_desc_inc_size;
+        h.ptr += static_cast<SIZE_T>(slot * 6u + off) * r.fg_desc_inc_size;
         return h;
     };
     auto make_srv = [&](ID3D12Resource *res, DXGI_FORMAT fmt, D3D12_CPU_DESCRIPTOR_HANDLE dst)
@@ -1645,33 +1680,29 @@ static bool ensure_d12_fg_ring(InstanceRes &r)
     for (std::size_t i = 0; i < InstanceRes::k_d12_fg_ring; ++i)
     {
         InstanceRes::D12FgSlot &s = r.fg_ring[i];
-        if (!create_tex(r.rw, r.rh, DXGI_FORMAT_R32_FLOAT, s.depth) ||
-            !create_tex(r.rw, r.rh, DXGI_FORMAT_R16G16_FLOAT, s.mv) ||
-            !create_tex(r.dw, r.dh, hudless_fmt, s.hudless))
+        if (!create_tex(fg_w, fg_h, DXGI_FORMAT_R32_FLOAT, s.depth) ||
+            !create_tex(fg_w, fg_h, DXGI_FORMAT_R16G16_FLOAT, s.mv))
         {
             r.fg_ring = {};
             r.fg_desc_heap.Reset();
             return false;
         }
-        // 固定绑定：t0=共享 depth 输入 SRV, t1=共享 mv 输入 SRV, u0=fg_depth UAV, u1=fg_mv UAV, u2=fg_hudless UAV,
-        // u3=超分底向上去量化 MV UAV；t2（off=2）根据实际写入 active_output_d12 在每帧按需更新。
+        // 固定绑定：t0=共享 depth 输入 SRV, t1=共享 mv 输入 SRV（原地模式下空）, u0=fg_depth UAV, u1=fg_mv UAV,
+        // u2=null UAV（占位，kD12FgDmHlsl 未声明 u2 但 UAV 表覆盖 u0..u3），u3=超分底向上去量化 MV UAV
+        // （Perf #19 原地模式直接指向 tex_motion_cvt_share.d12，不再单独分配 d12_mv_dequant）。
         make_srv(r.tex_depth_share.d12.Get(), DXGI_FORMAT_R32_FLOAT, desc_at(static_cast<UINT>(i), 0));
-        make_srv(r.tex_motion_cvt_share.d12.Get(), DXGI_FORMAT_R16G16_FLOAT, desc_at(static_cast<UINT>(i), 1));
-        make_uav(s.depth.Get(), DXGI_FORMAT_R32_FLOAT, desc_at(static_cast<UINT>(i), 3));
-        make_uav(s.mv.Get(), DXGI_FORMAT_R16G16_FLOAT, desc_at(static_cast<UINT>(i), 4));
-        make_uav(s.hudless.Get(), hudless_fmt, desc_at(static_cast<UINT>(i), 5));
-        make_uav(r.d12_mv_dequant.Get(), DXGI_FORMAT_R16G16_FLOAT, desc_at(static_cast<UINT>(i), 6));
-        s.bound_output = nullptr;
-        s.bound_output_fmt = DXGI_FORMAT_UNKNOWN;
+        make_srv(use_inplace_mv ? nullptr : r.tex_motion_cvt_share.d12.Get(),
+                 DXGI_FORMAT_R16G16_FLOAT, desc_at(static_cast<UINT>(i), 1));
+        make_uav(s.depth.Get(), DXGI_FORMAT_R32_FLOAT, desc_at(static_cast<UINT>(i), 2));
+        make_uav(s.mv.Get(), DXGI_FORMAT_R16G16_FLOAT, desc_at(static_cast<UINT>(i), 3));
+        make_uav(nullptr, DXGI_FORMAT_R16G16_FLOAT, desc_at(static_cast<UINT>(i), 4));
+        make_uav(mv_uav_dst, DXGI_FORMAT_R16G16_FLOAT, desc_at(static_cast<UINT>(i), 5));
     }
     r.fg_ring_depth_src = r.tex_depth_share.d12.Get();
     r.fg_ring_mv_src = r.tex_motion_cvt_share.d12.Get();
-    r.fg_ring_mv_dequant_dst = r.d12_mv_dequant.Get();
-    r.fg_ring_rw = r.rw;
-    r.fg_ring_rh = r.rh;
-    r.fg_ring_dw = r.dw;
-    r.fg_ring_dh = r.dh;
-    r.fg_ring_hudless_fmt = hudless_fmt;
+    r.fg_ring_mv_dequant_dst = mv_uav_dst;
+    r.fg_ring_rw = fg_w;
+    r.fg_ring_rh = fg_h;
     return true;
 }
 
@@ -1683,13 +1714,15 @@ static void clear_d12_fg_ring(InstanceRes &r)
     r.fg_ring_depth_src = nullptr;
     r.fg_ring_mv_src = nullptr;
     r.fg_ring_mv_dequant_dst = nullptr;
-    r.fg_ring_rw = r.fg_ring_rh = r.fg_ring_dw = r.fg_ring_dh = 0;
-    r.fg_ring_hudless_fmt = DXGI_FORMAT_UNKNOWN;
+    r.fg_ring_rw = r.fg_ring_rh = 0;
     r.fg_ring_cursor = 0;
     r.fg_ring_logged = false;
     r.fg_prev_cam = {};
     r.fg_has_prev_cam = false;
     r.fg_dequant_logged = false;
+    r.pending_fg_export = {};
+    r.target_fg_map = {};
+    r.target_fg_cursor = 0;
 }
 
 static void detach_d12_fg_ring_on_exit(InstanceRes &r)
@@ -1698,9 +1731,6 @@ static void detach_d12_fg_ring_on_exit(InstanceRes &r)
     {
         (void)s.depth.Detach();
         (void)s.mv.Detach();
-        (void)s.hudless.Detach();
-        s.bound_output = nullptr;
-        s.bound_output_fmt = DXGI_FORMAT_UNKNOWN;
     }
     (void)r.fg_desc_heap.Detach();
     r.fg_desc_inc_size = 0;
@@ -1709,12 +1739,82 @@ static void detach_d12_fg_ring_on_exit(InstanceRes &r)
     r.fg_ring_mv_dequant_dst = nullptr;
 }
 
-// 2026-12-24（无深度半透明前景深度补全，对齐上游 7df0f69）：按实例懒建 JFA 1/4 分辨率补全资源；失败 fail-open 返回 false。
-static bool ensure_cloth_depth_jfa(InstanceRes &r, std::uint32_t rw, std::uint32_t rh)
+// 2026-12-24（Fix #10B，Alt+F4 退出静态析构崩溃修复）：loader-lock 安全释放实例全部 COM 引用——
+// 仅对 ComPtr Detach()（零 Release / 零阻塞锁 / 零 CloseHandle），避免 DllMain(DETACH) 后
+// CRT 静态析构在驱动已卸载顺序下做 COM Release 触发 amdxc64 0xC0000409。
+static void detach_instance_res_on_exit(InstanceRes &r)
 {
-    const ngx_dlssg::ClothDepthRepairParams params =
-        ngx_dlssg::compute_cloth_depth_repair_params(rw, rh);
-    if (!params.valid || g_d11dev == nullptr || !r.tex_depth_share.d11)
+    auto detach_shared_tex = [](SharedTex &t) {
+        (void)t.d11.Detach();
+        (void)t.d12.Detach();
+        t.handle = nullptr;
+    };
+    detach_shared_tex(r.tex_color);
+    detach_shared_tex(r.tex_depth_share);
+    detach_shared_tex(r.tex_motion_cvt_share);
+    detach_shared_tex(r.tex_reactive_share);
+    detach_shared_tex(r.tex_output);
+    (void)r.depth_share_uav.Detach();
+    (void)r.motion_cvt_share_uav.Detach();
+    (void)r.reactive_share_uav.Detach();
+    (void)r.depth_share_srv.Detach();
+    for (ComPtr<ID3D11Buffer> &cb : r.cloth_jfa_cbs)
+        (void)cb.Detach();
+    (void)r.cloth_apply_cb.Detach();
+    for (ComPtr<ID3D11Texture2D> &t : r.cloth_jfa_tex)
+        (void)t.Detach();
+    for (ComPtr<ID3D11ShaderResourceView> &s : r.cloth_jfa_srv)
+        (void)s.Detach();
+    for (ComPtr<ID3D11UnorderedAccessView> &u : r.cloth_jfa_uav)
+        (void)u.Detach();
+    detach_d12_fg_ring_on_exit(r);
+    (void)r.d12_mv_dequant.Detach();
+    (void)r.upscale_dequant_heap.Detach();
+    auto detach_src_srvs = [](std::array<SrcSrvSlot, 4> &slots) {
+        for (SrcSrvSlot &s : slots)
+        {
+            (void)s.src.Detach();
+            (void)s.srv.Detach();
+            (void)s.aux_srv.Detach();
+        }
+    };
+    detach_src_srvs(r.depth_src_srvs);
+    detach_src_srvs(r.color_src_srvs);
+    detach_src_srvs(r.motion_src_srvs);
+    (void)r.color_share_uav.Detach();
+    (void)r.output_linear_srv.Detach();
+    (void)r.tex_output_pq_d11.Detach();
+    (void)r.output_pq_uav.Detach();
+    for (DirectOutUav &d : r.direct_out_uavs)
+    {
+        (void)d.src.Detach();
+        (void)d.uav.Detach();
+    }
+    (void)r.depth_cb.Detach();
+    (void)r.motion_cb.Detach();
+    (void)r.merged_cb.Detach();
+    (void)r.ctx_src.Detach();
+    (void)r.game_ctx4.Detach();
+    (void)r.pending_output_target.Detach();
+    (void)r.pending_context.Detach();
+    for (ZcInput &z : r.zc_inputs)
+    {
+        (void)z.src.Detach();
+        detach_shared_tex(z.tex);
+    }
+    for (ZcOutput &z : r.zc_outputs)
+    {
+        (void)z.src.Detach();
+        detach_shared_tex(z.tex);
+    }
+}
+
+// 2026-12-24（无深度半透明前景深度补全，对齐上游 7df0f69）：按实例懒建 JFA 1/4 分辨率补全资源；失败 fail-open 返回 false。
+static bool ensure_cloth_depth_jfa(InstanceRes &r,
+                                   const ngx_dlssg::ClothDepthRepairParams &params)
+{
+    if (!params.valid || params.jfa_step_count == 0u || params.jfa_step_count > 6u ||
+        g_d11dev == nullptr || !r.tex_depth_share.d11)
         return false;
     if (!r.depth_share_srv)
     {
@@ -1727,16 +1827,60 @@ static bool ensure_cloth_depth_jfa(InstanceRes &r, std::uint32_t rw, std::uint32
             !r.depth_share_srv)
             return false;
     }
-    if (!r.cloth_cb)
+    bool cb_ready = (r.cloth_cb_radius_sq == params.max_radius_cells_sq &&
+                     r.cloth_cb_step_count == params.jfa_step_count &&
+                     r.cloth_apply_cb != nullptr);
+    if (cb_ready)
     {
+        for (std::uint32_t i = 0; i < params.jfa_step_count; ++i)
+        {
+            if (!r.cloth_jfa_cbs[i])
+            {
+                cb_ready = false;
+                break;
+            }
+        }
+    }
+    if (!cb_ready)
+    {
+        for (int i = 0; i < 6; ++i)
+            r.cloth_jfa_cbs[i].Reset();
+        r.cloth_apply_cb.Reset();
+        r.cloth_cb_radius_sq = 0;
+        r.cloth_cb_step_count = 0;
         D3D11_BUFFER_DESC cbd {};
         cbd.ByteWidth = 32;
-        cbd.Usage = D3D11_USAGE_DEFAULT;
+        cbd.Usage = D3D11_USAGE_IMMUTABLE;
         cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        const std::uint32_t init_data[8] {};
-        D3D11_SUBRESOURCE_DATA init_sub {init_data, 0, 0};
-        if (FAILED(g_d11dev->CreateBuffer(&cbd, &init_sub, &r.cloth_cb)) || !r.cloth_cb)
+        for (std::uint32_t i = 0; i < params.jfa_step_count; ++i)
+        {
+            const std::uint32_t step_data[8] = {
+                params.jfa_steps[i], params.max_radius_cells_sq, 0u, 0u, 0u, 0u, 0u, 0u
+            };
+            D3D11_SUBRESOURCE_DATA init_sub {step_data, 0, 0};
+            if (FAILED(g_d11dev->CreateBuffer(&cbd, &init_sub, &r.cloth_jfa_cbs[i])) ||
+                !r.cloth_jfa_cbs[i])
+            {
+                for (int k = 0; k < 6; ++k)
+                    r.cloth_jfa_cbs[k].Reset();
+                r.cloth_apply_cb.Reset();
+                return false;
+            }
+        }
+        const std::uint32_t apply_data[8] = {
+            0u, params.max_radius_cells_sq, 0u, 0u, 0u, 0u, 0u, 0u
+        };
+        D3D11_SUBRESOURCE_DATA apply_sub {apply_data, 0, 0};
+        if (FAILED(g_d11dev->CreateBuffer(&cbd, &apply_sub, &r.cloth_apply_cb)) ||
+            !r.cloth_apply_cb)
+        {
+            for (int k = 0; k < 6; ++k)
+                r.cloth_jfa_cbs[k].Reset();
+            r.cloth_apply_cb.Reset();
             return false;
+        }
+        r.cloth_cb_radius_sq = params.max_radius_cells_sq;
+        r.cloth_cb_step_count = params.jfa_step_count;
     }
     if (r.cloth_jfa_qw != params.quarter_w || r.cloth_jfa_qh != params.quarter_h ||
         !r.cloth_jfa_tex[0] || !r.cloth_jfa_tex[1] ||
@@ -1795,10 +1939,10 @@ static void dispatch_cloth_depth_repair(ID3D11DeviceContext *ctx, InstanceRes &r
     if (ctx == nullptr || !g_cloth_seed_cs || !g_cloth_jfa_cs || !g_cloth_apply_cs ||
         stencil_srv == nullptr || motion_srv == nullptr || !r.depth_share_uav)
         return;
-    if (!ensure_cloth_depth_jfa(r, r.rw, r.rh))
-        return;
     const ngx_dlssg::ClothDepthRepairParams params =
         ngx_dlssg::compute_cloth_depth_repair_params(r.rw, r.rh);
+    if (!ensure_cloth_depth_jfa(r, params))
+        return;
     const UINT qgx = (params.quarter_w + 7u) / 8u;
     const UINT qgy = (params.quarter_h + 7u) / 8u;
 
@@ -1818,37 +1962,64 @@ static void dispatch_cloth_depth_repair(ID3D11DeviceContext *ctx, InstanceRes &r
         ctx->CSSetShaderResources(0u, 3u, null_srvs);
     }
 
-    // Pass 1..K（1/4 分辨率 JFA 乒乓扩散，每步解绑避免 SRV/UAV 同纹理竞争）。
-    for (std::uint32_t i = 0; i < params.jfa_step_count; ++i)
+    // 2026-12-24（Perf #15）：JFA 末尾 4 步 8/4/2/1 合并为单次 groupshared LDS 派发（7 派发/7 屏障 → 4 派发/4 屏障）。
+    // 编译失败或步长序列非标准时 fail-open 回退原逐拍循环。
+    const bool use_jfa_8421 = g_cloth_jfa_8421_cs != nullptr &&
+        params.jfa_step_count >= 4u &&
+        params.jfa_steps[params.jfa_step_count - 4u] == 8u &&
+        params.jfa_steps[params.jfa_step_count - 3u] == 4u &&
+        params.jfa_steps[params.jfa_step_count - 2u] == 2u &&
+        params.jfa_steps[params.jfa_step_count - 1u] == 1u;
+    const std::uint32_t single_step_count =
+        use_jfa_8421 ? (params.jfa_step_count - 4u) : params.jfa_step_count;
+    std::uint32_t cur_idx = 0u;
+    if (single_step_count > 0u)
     {
-        const std::uint32_t src_idx = i & 1u;
-        const std::uint32_t dst_idx = src_idx ^ 1u;
-        const std::uint32_t cb_data[8] = {
-            params.jfa_steps[i], params.max_radius_cells_sq, 0u, 0u, 0u, 0u, 0u, 0u
-        };
-        ctx->UpdateSubresource(r.cloth_cb.Get(), 0u, nullptr, cb_data, 0u, 0u);
-        ID3D11Buffer *cb0 = r.cloth_cb.Get();
+        // Pass 1..K（1/4 分辨率 JFA 乒乓扩散，每步解绑避免 SRV/UAV 同纹理竞争）。
+        ctx->CSSetShader(g_cloth_jfa_cs.Get(), nullptr, 0);
+        for (std::uint32_t i = 0; i < single_step_count; ++i)
+        {
+            const std::uint32_t src_idx = cur_idx;
+            const std::uint32_t dst_idx = cur_idx ^ 1u;
+            // 2026-12-24（Perf #1）：绑预建 IMMUTABLE 常量缓冲，消除每帧 UpdateSubresource。
+            ID3D11Buffer *cb0 = r.cloth_jfa_cbs[i].Get();
+            ID3D11ShaderResourceView *srvs[1] = { r.cloth_jfa_srv[src_idx].Get() };
+            ID3D11UnorderedAccessView *uavs[1] = { r.cloth_jfa_uav[dst_idx].Get() };
+            ctx->CSSetConstantBuffers(0u, 1u, &cb0);
+            ctx->CSSetShaderResources(0u, 1u, srvs);
+            ctx->CSSetUnorderedAccessViews(0u, 1u, uavs, nullptr);
+            ctx->Dispatch(qgx, qgy, 1u);
+            ID3D11UnorderedAccessView *null_uav = nullptr;
+            ID3D11ShaderResourceView *null_srvs[1] = { nullptr };
+            ctx->CSSetUnorderedAccessViews(0u, 1u, &null_uav, nullptr);
+            ctx->CSSetShaderResources(0u, 1u, null_srvs);
+            cur_idx = dst_idx;
+        }
+    }
+    if (use_jfa_8421)
+    {
+        const std::uint32_t src_idx = cur_idx;
+        const std::uint32_t dst_idx = cur_idx ^ 1u;
+        const UINT qgx16 = (params.quarter_w + 15u) / 16u;
+        const UINT qgy16 = (params.quarter_h + 15u) / 16u;
         ID3D11ShaderResourceView *srvs[1] = { r.cloth_jfa_srv[src_idx].Get() };
         ID3D11UnorderedAccessView *uavs[1] = { r.cloth_jfa_uav[dst_idx].Get() };
-        ctx->CSSetShader(g_cloth_jfa_cs.Get(), nullptr, 0);
-        ctx->CSSetConstantBuffers(0u, 1u, &cb0);
+        ctx->CSSetShader(g_cloth_jfa_8421_cs.Get(), nullptr, 0);
         ctx->CSSetShaderResources(0u, 1u, srvs);
         ctx->CSSetUnorderedAccessViews(0u, 1u, uavs, nullptr);
-        ctx->Dispatch(qgx, qgy, 1u);
+        ctx->Dispatch(qgx16, qgy16, 1u);
         ID3D11UnorderedAccessView *null_uav = nullptr;
         ID3D11ShaderResourceView *null_srvs[1] = { nullptr };
         ctx->CSSetUnorderedAccessViews(0u, 1u, &null_uav, nullptr);
         ctx->CSSetShaderResources(0u, 1u, null_srvs);
+        cur_idx = dst_idx;
     }
 
     // Final Pass（全分辨率）：仅 reactiveB>0.5 && (stencil&4)==0 且更近像素回写前景深度。
     {
-        const std::uint32_t final_idx = params.jfa_step_count & 1u;
-        const std::uint32_t cb_data[8] = {
-            0u, params.max_radius_cells_sq, 0u, 0u, 0u, 0u, 0u, 0u
-        };
-        ctx->UpdateSubresource(r.cloth_cb.Get(), 0u, nullptr, cb_data, 0u, 0u);
-        ID3D11Buffer *cb0 = r.cloth_cb.Get();
+        const std::uint32_t final_idx = cur_idx;
+        // 2026-12-24（Perf #1）：绑预建 IMMUTABLE Apply 常量缓冲，消除每帧 UpdateSubresource。
+        ID3D11Buffer *cb0 = r.cloth_apply_cb.Get();
         ID3D11ShaderResourceView *srvs[3] = {
             stencil_srv, motion_srv, r.cloth_jfa_srv[final_idx].Get()
         };
@@ -1868,9 +2039,9 @@ static void dispatch_cloth_depth_repair(ID3D11DeviceContext *ctx, InstanceRes &r
     if (!r.cloth_depth_logged)
     {
         r.cloth_depth_logged = true;
-        sdk_note(L"d11_fg_cloth_depth_repair active=1 render=%ux%u quarter=%ux%u radius_cells=%u steps=%u",
+        sdk_note(L"d11_fg_cloth_depth_repair active=1 render=%ux%u quarter=%ux%u radius_cells=%u steps=%u jfa8421=%d",
                  r.rw, r.rh, params.quarter_w, params.quarter_h,
-                 params.max_radius_cells, params.jfa_step_count);
+                 params.max_radius_cells, params.jfa_step_count, use_jfa_8421 ? 1 : 0);
     }
 }
 
@@ -2202,6 +2373,9 @@ bool ensure_pool(const FrameInput &input, SdkContext &sc)
             release_instance_res(sc);
             return false;
         }
+        r.motion_cvt_allow_uav =
+            (r.tex_motion_cvt_share.d12->GetDesc().Flags &
+             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
         // 超采样下采样 CS 缺失时必须 fail-open：pool_ok=false 下一帧会不断重建且
         // 超分器已按合法尺寸派发，但无法写回 display 目标，宁可拒绝本帧也不输出脏画面。
         if (want_downsample &&
@@ -2938,15 +3112,6 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
         game_context->CSSetShaderResources(0, 1, null_srvs);
         game_context->CSSetShader(nullptr, nullptr, 0);
     }
-    // 2026-12-24（无深度半透明前景深度补全，对齐上游 7df0f69）：FG 激活时对 reactiveB>0.5 && (stencil&4)==0 的无深度半透明丝带/裙摆补全前景深度，
-    // 使 D3D12 去量化与 MLFI 4.0.2 PrepareV2 同步拿到前景深度，消除角色头后/裙摆糊块。
-    if (g_fg_frame_export_cb.load(std::memory_order_acquire) != nullptr &&
-        depth_ready && motion_ready && has_stencil_srv &&
-        r.depth_src_w == r.rw && r.depth_src_h == r.rh &&
-        r.motion_src_w == r.rw && r.motion_src_h == r.rh)
-    {
-        dispatch_cloth_depth_repair(game_context, r, depth_slot->aux_srv.Get(), motion_slot->srv.Get());
-    }
     if (!merged_done && motion_ready)
     {
         if (r.motion_cb)
@@ -2973,8 +3138,9 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
         game_context->CSSetShaderResources(0, 1, null_srvs);
         game_context->CSSetShader(nullptr, nullptr, 0);
     }
-    // 2026-12-24（无深度半透明前景深度补全，对齐上游 7df0f69）：FG 激活时对 reactiveB>0.5 && (stencil&4)==0 的无深度半透明丝带/裙摆补全前景深度，
-    // 使 D3D12 去量化与 MLFI 4.0.2 PrepareV2 同步拿到前景深度，消除角色头后/裙摆糊块。
+    // 2026-12-24（无深度半透明前景深度补全，对齐上游 7df0f69；Perf #1 移除前方重复调用）：
+    // FG 激活时对 reactiveB>0.5 && (stencil&4)==0 的无深度半透明丝带/裙摆补全前景深度，
+    // 在深度与运动提取全部完成后仅执行一次，避免合并路径下每帧执行两遍 JFA。
     if (g_fg_frame_export_cb.load(std::memory_order_acquire) != nullptr &&
         depth_ready && motion_ready && has_stencil_srv &&
         r.depth_src_w == r.rw && r.depth_src_h == r.rh &&
@@ -3283,32 +3449,38 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
     ID3D12Resource *const active_output_d12 = zc_out != nullptr ? zc_out : r.tex_output.d12.Get();
 
     // 相机基与重投影矩阵：优先逐实例 NativeCameraSnapshot（call_params.camera），失败时退回到位姿向量。
-    // 2026-12-23（超分 P1）：前移至 pre_barriers 之前，本帧去量化 DM CS 在 ffxDispatch 之前运行并同时产出：
-    //   （a）FG 邮箱（u0=翻转 depth / u1=翻转 mv）；
-    //   （b）超分底向上去量化 mv（u3 -> r.d12_mv_dequant，供 ffxDispatch.motionVectors 消费）。
+    // 2026-12-24（Perf/Fix #2）：仅在 FG 导出回调激活时才执行相机重投影与 MV 去量化 CS；
+    // 关闭帧生成时纯超分直通原生 motionVectors，省去每帧 1080p CS、3 道屏障与 4×4 矩阵求逆，并保留原生 10-bit 平方根微动精度。
+    const FgFrameExportFn fg_export_cb = g_fg_frame_export_cb.load(std::memory_order_acquire);
     ngx_dlssg::CameraBasis fg_cur_basis {};
     const char *fg_cam_src = "none";
-    if (input.camera_pose.valid && !input.camera_pose.orthographic &&
-        input.camera_pose.camera_id != 0u)
+    bool fg_dequant_enabled = false;
+    bool fg_reset_eff = reset;
+    ngx_dlssg::CameraMatricesResult fg_cm {};
+    float fg_dm_cb[17] {};
+    if (fg_export_cb != nullptr)
     {
-        ngx_dlssg::CameraPoseInput cam_in {};
-        cam_in.valid = true;
-        cam_in.orthographic = false;
-        cam_in.camera_id = input.camera_pose.camera_id;
-        std::memcpy(cam_in.w2c, input.camera_pose.w2c, sizeof(cam_in.w2c));
-        cam_in.fov_v_rad = input.camera_pose.fov_v_rad;
-        // 与 MLFI 4.0.2 内部 0x1800F76EC 一致：aspect = render_w / render_h。
-        cam_in.aspect = (r.rw > 0u && r.rh > 0u)
-            ? static_cast<float>(r.rw) / static_cast<float>(r.rh)
-            : input.camera_pose.aspect;
-        cam_in.near_z = input.camera_pose.near_z;
-        cam_in.far_z = input.camera_pose.far_z;
-        if (ngx_dlssg::decode_unity_camera_basis(cam_in, fg_cur_basis))
-            fg_cam_src = "native_cam";
-        else
-            fg_cur_basis = {};
-    }
-    if (!fg_cur_basis.valid && input.camera_pose_valid && r.rw > 0u && r.rh > 0u)
+        if (input.camera_pose.valid && !input.camera_pose.orthographic &&
+            input.camera_pose.camera_id != 0u)
+        {
+            ngx_dlssg::CameraPoseInput cam_in {};
+            cam_in.valid = true;
+            cam_in.orthographic = false;
+            cam_in.camera_id = input.camera_pose.camera_id;
+            std::memcpy(cam_in.w2c, input.camera_pose.w2c, sizeof(cam_in.w2c));
+            cam_in.fov_v_rad = input.camera_pose.fov_v_rad;
+            // 与 MLFI 4.0.2 内部 0x1800F76EC 一致：aspect = render_w / render_h。
+            cam_in.aspect = (r.rw > 0u && r.rh > 0u)
+                ? static_cast<float>(r.rw) / static_cast<float>(r.rh)
+                : input.camera_pose.aspect;
+            cam_in.near_z = input.camera_pose.near_z;
+            cam_in.far_z = input.camera_pose.far_z;
+            if (ngx_dlssg::decode_unity_camera_basis(cam_in, fg_cur_basis))
+                fg_cam_src = "native_cam";
+            else
+                fg_cur_basis = {};
+        }
+        if (!fg_cur_basis.valid && input.camera_pose_valid && r.rw > 0u && r.rh > 0u)
     {
         const double aspect = static_cast<double>(r.rw) / static_cast<double>(r.rh);
         double right[3] = { input.camera_right[0], input.camera_right[1], input.camera_right[2] };
@@ -3346,45 +3518,54 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
             }
         }
     }
-    const bool fg_cam_switched = (fg_cur_basis.valid && r.fg_has_prev_cam &&
-                                  r.fg_prev_cam.camera_id != fg_cur_basis.camera_id);
-    const bool fg_reset_eff = reset || fg_cam_switched;
-    const ngx_dlssg::CameraMatricesResult fg_cm = ngx_dlssg::compute_camera_matrices(
-        fg_cur_basis, r.fg_has_prev_cam ? &r.fg_prev_cam : nullptr, fg_reset_eff);
-    const bool fg_dequant_enabled = fg_cm.valid && fg_cm.has_prev_reprojection && !fg_reset_eff;
-    float fg_dm_cb[17] {};
-    std::memcpy(fg_dm_cb, fg_cm.clip_to_prev_clip, sizeof(fg_cm.clip_to_prev_clip));
-    {
+        const bool fg_cam_switched = (fg_cur_basis.valid && r.fg_has_prev_cam &&
+                                      r.fg_prev_cam.camera_id != fg_cur_basis.camera_id);
+        fg_reset_eff = reset || fg_cam_switched;
+        fg_cm = ngx_dlssg::compute_camera_matrices(
+            fg_cur_basis, r.fg_has_prev_cam ? &r.fg_prev_cam : nullptr, fg_reset_eff);
+        fg_dequant_enabled = fg_cm.valid && fg_cm.has_prev_reprojection && !fg_reset_eff;
+        std::memcpy(fg_dm_cb, fg_cm.clip_to_prev_clip, sizeof(fg_cm.clip_to_prev_clip));
         const std::uint32_t deq = fg_dequant_enabled ? 1u : 0u;
         std::memcpy(&fg_dm_cb[16], &deq, sizeof(std::uint32_t));
     }
 
-    const FgFrameExportFn fg_export_cb = g_fg_frame_export_cb.load(std::memory_order_acquire);
     bool pre_dm_fused_fg = false;
-    bool pre_dm_upscale_only = false;
-    bool fg_captured = false;
+    bool use_inplace_mv = false;
     std::size_t fg_slot_idx = 0;
     InstanceRes::D12FgSlot *fg_slot = nullptr;
-    if (fg_export_cb != nullptr && active_output_d12 != nullptr &&
-        ensure_d12_fg_pipelines() && ensure_d12_upscale_mv_dequant(r, false) &&
-        ensure_d12_fg_ring(r))
+    if (fg_export_cb != nullptr && active_output_d12 != nullptr && ensure_d12_fg_pipelines())
     {
-        pre_dm_fused_fg = true;
-        fg_slot_idx = static_cast<std::size_t>(r.fg_ring_cursor % InstanceRes::k_d12_fg_ring);
-        fg_slot = &r.fg_ring[fg_slot_idx];
+        const bool can_inplace_mv = g_d12_fg_dm_inplace_pso != nullptr &&
+            r.tex_motion_cvt_share.d12 != nullptr && r.motion_cvt_allow_uav;
+        if (can_inplace_mv && ensure_d12_fg_ring(r, true))
+        {
+            pre_dm_fused_fg = true;
+            use_inplace_mv = true;
+        }
+        else if (ensure_d12_upscale_mv_dequant(r, false) && ensure_d12_fg_ring(r, false))
+        {
+            pre_dm_fused_fg = true;
+            use_inplace_mv = false;
+        }
+        if (pre_dm_fused_fg)
+        {
+            fg_slot_idx = static_cast<std::size_t>(r.fg_ring_cursor % InstanceRes::k_d12_fg_ring);
+            fg_slot = &r.fg_ring[fg_slot_idx];
+        }
     }
-    else if (fg_dequant_enabled && ensure_d12_fg_pipelines() &&
-             ensure_d12_upscale_mv_dequant(r, true))
-    {
-        pre_dm_upscale_only = true;
-    }
-    const bool use_dequant_mv = pre_dm_fused_fg || pre_dm_upscale_only;
+    const bool use_dequant_mv = pre_dm_fused_fg;
 
     D3D12_RESOURCE_BARRIER pre_barriers[9] {};
     UINT pre_barrier_count = 0;
     for (ID3D12Resource *resource : inputs)
+    {
+        const bool mv_inplace_res = use_inplace_mv &&
+            resource == r.tex_motion_cvt_share.d12.Get();
         push_barrier(pre_barriers, pre_barrier_count, resource,
-                     D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                     D3D12_RESOURCE_STATE_COMMON,
+                     mv_inplace_res ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                                    : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
     // FFX：color/depth/motion 全为共享纹理（SRV），输出直写共享输出（UAV）
     // 2026-11-28（Stage 2）：输出零拷贝命中时写的是**游戏自己的输出纹理**，自建共享输出纹理
     // 本帧不参与（它的两条 barrier 一并跳过 —— 对没用到的资源做 transition 会让驱动白等）。
@@ -3397,7 +3578,7 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
         push_barrier(pre_barriers, pre_barrier_count, fg_slot->mv.Get(),
                      D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
-    if (use_dequant_mv)
+    if (use_dequant_mv && !use_inplace_mv)
     {
         push_barrier(pre_barriers, pre_barrier_count, r.d12_mv_dequant.Get(),
                      D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -3411,35 +3592,21 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
         cmd->SetDescriptorHeaps(1, fg_heaps);
         cmd->SetComputeRootSignature(g_d12_fg_root_sig.Get());
         D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu = r.fg_desc_heap->GetGPUDescriptorHandleForHeapStart();
-        srv_gpu.ptr += static_cast<UINT64>(fg_slot_idx * 7u) * r.fg_desc_inc_size;
+        srv_gpu.ptr += static_cast<UINT64>(fg_slot_idx * 6u) * r.fg_desc_inc_size;
         D3D12_GPU_DESCRIPTOR_HANDLE uav_gpu = r.fg_desc_heap->GetGPUDescriptorHandleForHeapStart();
-        uav_gpu.ptr += static_cast<UINT64>(fg_slot_idx * 7u + 3u) * r.fg_desc_inc_size;
+        uav_gpu.ptr += static_cast<UINT64>(fg_slot_idx * 6u + 2u) * r.fg_desc_inc_size;
         cmd->SetComputeRootDescriptorTable(0, srv_gpu);
         cmd->SetComputeRootDescriptorTable(1, uav_gpu);
         cmd->SetComputeRoot32BitConstants(2, 17, fg_dm_cb, 0);
-        cmd->SetPipelineState(g_d12_fg_dm_pso.Get());
-        cmd->Dispatch((r.rw + 7u) / 8u, (r.rh + 7u) / 8u, 1u);
-    }
-    else if (pre_dm_upscale_only)
-    {
-        ID3D12DescriptorHeap *up_heaps[] = { r.upscale_dequant_heap.Get() };
-        cmd->SetDescriptorHeaps(1, up_heaps);
-        cmd->SetComputeRootSignature(g_d12_fg_root_sig.Get());
-        D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu = r.upscale_dequant_heap->GetGPUDescriptorHandleForHeapStart();
-        D3D12_GPU_DESCRIPTOR_HANDLE uav_gpu = r.upscale_dequant_heap->GetGPUDescriptorHandleForHeapStart();
-        const UINT inc = g_d12dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        uav_gpu.ptr += static_cast<UINT64>(3u) * inc;
-        cmd->SetComputeRootDescriptorTable(0, srv_gpu);
-        cmd->SetComputeRootDescriptorTable(1, uav_gpu);
-        cmd->SetComputeRoot32BitConstants(2, 17, fg_dm_cb, 0);
-        cmd->SetPipelineState(g_d12_upscale_dm_pso.Get());
+        cmd->SetPipelineState(use_inplace_mv ? g_d12_fg_dm_inplace_pso.Get() : g_d12_fg_dm_pso.Get());
         cmd->Dispatch((r.rw + 7u) / 8u, (r.rh + 7u) / 8u, 1u);
     }
     if (use_dequant_mv)
     {
         D3D12_RESOURCE_BARRIER mv_pre[1] {};
         UINT mv_pre_count = 0;
-        push_barrier(mv_pre, mv_pre_count, r.d12_mv_dequant.Get(),
+        push_barrier(mv_pre, mv_pre_count,
+                     use_inplace_mv ? r.tex_motion_cvt_share.d12.Get() : r.d12_mv_dequant.Get(),
                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         if (mv_pre_count != 0)
@@ -3458,7 +3625,8 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
         dispatch.color.description.format = ffxApiGetSurfaceFormatDX12(r.color_enc_format);
     }
     dispatch.depth = r.cached_res_depth;
-    dispatch.motionVectors = use_dequant_mv ? r.cached_res_motion_dequant : r.cached_res_motion;
+    dispatch.motionVectors = (use_dequant_mv && !use_inplace_mv)
+        ? r.cached_res_motion_dequant : r.cached_res_motion;
     // reactive（motion B 通道提取，共享 R8）——历史"无改善"结论在 motion=0 坏基线上，重估
     if (input.use_reactive_mask && r.tex_reactive_share.d12)
     {
@@ -3515,66 +3683,24 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
         return false;
     }
 
-    // 2026-12-23（超分 P1）：ffxDispatch 成功且 pre_dm_fused_fg 已写完 FG depth/mv 后，
-    // 仅需派发 HUDLess CS；u3 去量化 MV 已在 ffxDispatch 之前写入 r.d12_mv_dequant。
-    if (pre_dm_fused_fg && active_output_d12 != nullptr && fg_slot != nullptr)
+    // 2026-12-24（Perf #3）：ffxDispatch 成功后 u3 去量化 MV 与 fg depth/mv 均已写好；
+    // 移除每帧 4K HUDLess CS 与 fg_pre 屏障（消费者已改为 Phase 2B/2C 抓帧）。
+    if (pre_dm_fused_fg && fg_slot != nullptr)
     {
-        const DXGI_FORMAT output_srv_fmt = r.pq_linear_active
-            ? DXGI_FORMAT_R16G16B16A16_FLOAT
-            : (zc_out != nullptr ? zc_out_enc : r.output_enc_format);
-        if (fg_slot->bound_output != active_output_d12 ||
-            fg_slot->bound_output_fmt != output_srv_fmt)
-        {
-            D3D12_CPU_DESCRIPTOR_HANDLE t2_cpu = r.fg_desc_heap->GetCPUDescriptorHandleForHeapStart();
-            t2_cpu.ptr += static_cast<SIZE_T>(fg_slot_idx * 7u + 2u) * r.fg_desc_inc_size;
-            D3D12_SHADER_RESOURCE_VIEW_DESC sd {};
-            sd.Format = output_srv_fmt;
-            sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-            sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            sd.Texture2D.MipLevels = 1;
-            g_d12dev->CreateShaderResourceView(active_output_d12, &sd, t2_cpu);
-            fg_slot->bound_output = active_output_d12;
-            fg_slot->bound_output_fmt = output_srv_fmt;
-        }
-        D3D12_RESOURCE_BARRIER fg_pre[2] {};
-        UINT fg_pre_count = 0;
-        push_barrier(fg_pre, fg_pre_count, active_output_d12,
-                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        push_barrier(fg_pre, fg_pre_count, fg_slot->hudless.Get(),
-                     D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        if (fg_pre_count != 0)
-            cmd->ResourceBarrier(fg_pre_count, fg_pre);
-        ID3D12DescriptorHeap *fg_heaps[] = { r.fg_desc_heap.Get() };
-        cmd->SetDescriptorHeaps(1, fg_heaps);
-        cmd->SetComputeRootSignature(g_d12_fg_root_sig.Get());
-        D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu = r.fg_desc_heap->GetGPUDescriptorHandleForHeapStart();
-        srv_gpu.ptr += static_cast<UINT64>(fg_slot_idx * 7u) * r.fg_desc_inc_size;
-        D3D12_GPU_DESCRIPTOR_HANDLE uav_gpu = r.fg_desc_heap->GetGPUDescriptorHandleForHeapStart();
-        uav_gpu.ptr += static_cast<UINT64>(fg_slot_idx * 7u + 3u) * r.fg_desc_inc_size;
-        cmd->SetComputeRootDescriptorTable(0, srv_gpu);
-        cmd->SetComputeRootDescriptorTable(1, uav_gpu);
-        cmd->SetComputeRoot32BitConstants(2, 17, fg_dm_cb, 0);
-        cmd->SetPipelineState(r.pq_linear_active ? g_d12_fg_hudless_pq_pso.Get()
-                                                 : g_d12_fg_hudless_pso.Get());
-        cmd->Dispatch((r.dw + 7u) / 8u, (r.dh + 7u) / 8u, 1u);
-        fg_captured = true;
         r.fg_ring_cursor++;
         if (!r.fg_ring_logged)
         {
             r.fg_ring_logged = true;
-            sdk_note(L"d3d12_fg_upscale_end active=1 render=%ux%u display=%ux%u fmt=%u pq=%d",
-                     r.rw, r.rh, r.dw, r.dh,
-                     static_cast<unsigned>(r.fg_ring_hudless_fmt), r.pq_linear_active ? 1 : 0);
+            sdk_note(L"d3d12_fg_dm_only active=1 render=%ux%u fg=%ux%u inplace_mv=%d",
+                     r.rw, r.rh, r.fg_ring_rw, r.fg_ring_rh, use_inplace_mv ? 1 : 0);
         }
     }
 
     // 全部归还 COMMON（跨 API 交接契约），再交给 D3D11 侧
-    D3D12_RESOURCE_BARRIER post_barriers[10] {};
+    D3D12_RESOURCE_BARRIER post_barriers[8] {};
     UINT post_barrier_count = 0;
     push_barrier(post_barriers, post_barrier_count, active_output_d12,
-                 (fg_captured || pre_dm_fused_fg) ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                                                  : D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                  D3D12_RESOURCE_STATE_COMMON);
     if (pre_dm_fused_fg && fg_slot != nullptr)
     {
@@ -3584,13 +3710,8 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
         push_barrier(post_barriers, post_barrier_count, fg_slot->mv.Get(),
                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                      D3D12_RESOURCE_STATE_COMMON);
-        if (fg_captured)
-        {
-            push_barrier(post_barriers, post_barrier_count, fg_slot->hudless.Get(),
-                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
-        }
     }
-    if (use_dequant_mv)
+    if (use_dequant_mv && !use_inplace_mv)
     {
         push_barrier(post_barriers, post_barrier_count, r.d12_mv_dequant.Get(),
                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
@@ -3625,7 +3746,9 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
     ensure_optiscaler_time_probed();
     g_optiscaler_time_submitted_fence = v2;
     // 2026-12-23（超分 P1）：只要本帧相机基有效就刷新上一帧相机基（纯超分无 FG 回调也需第 2 帧起拥有 prev_cam）。
-    if (fg_cur_basis.valid)
+    // 2026-12-24（Perf/Fix #2）：仅 FG 激活时维护上一帧相机基；关闭帧生成时清空，
+    // 避免随后切回开 FG 时把过渡期间的旧相机基当作 prev_cam。
+    if (fg_export_cb != nullptr && fg_cur_basis.valid)
     {
         r.fg_prev_cam = fg_cur_basis;
         r.fg_has_prev_cam = true;
@@ -3637,65 +3760,127 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
     }
     g_upscale_mv_dequant_active.store(use_dequant_mv && fg_dequant_enabled, std::memory_order_relaxed);
     g_upscale_mv_dequant_src.store(fg_cam_src, std::memory_order_relaxed);
-    g_upscale_mv_dequant_mode.store(pre_dm_fused_fg ? "fused_fg"
-                                    : (pre_dm_upscale_only ? "upscale_only" : "off"),
+    g_upscale_mv_dequant_mode.store(pre_dm_fused_fg ? "fused_fg" : "off",
                                     std::memory_order_relaxed);
-    if (fg_captured && fg_export_cb != nullptr && fg_slot != nullptr)
+    if (pre_dm_fused_fg && fg_export_cb != nullptr && fg_slot != nullptr)
     {
         if (!r.fg_dequant_logged && fg_dequant_enabled)
         {
             r.fg_dequant_logged = true;
             sdk_note(L"d3d12_fg_mv_dequant active=1 src=%hs", fg_cam_src);
         }
-        FgSharedFrameExport ex {};
-        ex.depth = fg_slot->depth.Get();
-        ex.motion_vectors = fg_slot->mv.Get();
-        ex.hudless = fg_slot->hudless.Get();
-        ex.depth_format = static_cast<std::uint32_t>(DXGI_FORMAT_R32_FLOAT);
-        ex.mv_format = static_cast<std::uint32_t>(DXGI_FORMAT_R16G16_FLOAT);
-        ex.hudless_format = static_cast<std::uint32_t>(r.fg_ring_hudless_fmt);
-        ex.fence = g_shared_fence.Get();
-        ex.fence_value = v2;
-        ex.render_w = input.render_w;
-        ex.render_h = input.render_h;
-        ex.display_w = input.display_w;
-        ex.display_h = input.display_h;
+        // 2026-12-24（Perf #8）：同步模式直接导出当前帧；异步模式先保存本帧元数据到
+        // pending_fg_export，并按 input.output_target 查找上一轮已落盘到该输出纹理的 FG 环槽（对齐 7645280）。
+        InstanceRes::FgSavedExport cur_fg {};
+        cur_fg.slot_idx = fg_slot_idx;
+        cur_fg.fence_value = v2;
+        cur_fg.render_w = (r.fg_ring_rw > 0u) ? r.fg_ring_rw : input.render_w;
+        cur_fg.render_h = (r.fg_ring_rh > 0u) ? r.fg_ring_rh : input.render_h;
+        cur_fg.display_w = input.display_w;
+        cur_fg.display_h = input.display_h;
         // CS #1 已把 depth/mv 垂直翻转并把 mv.y 取反 ⇒ jitter_y 取反、motion_scale_y 保持正号。
-        ex.jitter_x = input.jitter_x;
-        ex.jitter_y = -input.jitter_y;
-        ex.motion_scale_x = input.motion_scale_x;
-        ex.motion_scale_y = input.motion_scale_y;
-        ex.frame_time_delta_ms = input.frame_time_delta_ms;
+        // 2026-12-25（Fix #14）：>1.0x 时按 fg_w/render_w 同步缩放 jitter 与 motion_scale 匹配下采样后的 FG 槽。
+        const float fg_sx = static_cast<float>(cur_fg.render_w) /
+            static_cast<float>(std::max(1u, input.render_w));
+        const float fg_sy = static_cast<float>(cur_fg.render_h) /
+            static_cast<float>(std::max(1u, input.render_h));
+        cur_fg.jitter_x = input.jitter_x * fg_sx;
+        cur_fg.jitter_y = -input.jitter_y * fg_sy;
+        cur_fg.motion_scale_x = input.motion_scale_x * fg_sx;
+        cur_fg.motion_scale_y = input.motion_scale_y * fg_sy;
+        cur_fg.frame_time_delta_ms = input.frame_time_delta_ms;
         // 2026-12-23（MLFI 4.0.2 静态世界 MV 去量化）：回传实际去量化开关与相机来源。
-        ex.mv_dequant_active = fg_dequant_enabled;
-        ex.camera_src = fg_cam_src;
+        cur_fg.mv_dequant_active = fg_dequant_enabled;
+        cur_fg.camera_src = fg_cam_src;
         if (fg_cm.valid)
         {
-            ex.camera_near = fg_cm.near_z;
-            ex.camera_far = fg_cm.far_z;
-            ex.camera_fov_vertical = fg_cm.fov_v_rad;
+            cur_fg.camera_near = fg_cm.near_z;
+            cur_fg.camera_far = fg_cm.far_z;
+            cur_fg.camera_fov_vertical = fg_cm.fov_v_rad;
             for (int i = 0; i < 3; ++i)
             {
-                ex.camera_position[i] = fg_cm.pos[i];
-                ex.camera_up[i] = fg_cm.up[i];
-                ex.camera_right[i] = fg_cm.right[i];
-                ex.camera_forward[i] = fg_cm.fwd[i];
+                cur_fg.camera_position[i] = fg_cm.pos[i];
+                cur_fg.camera_up[i] = fg_cm.up[i];
+                cur_fg.camera_right[i] = fg_cm.right[i];
+                cur_fg.camera_forward[i] = fg_cm.fwd[i];
             }
-            ex.camera_pose_valid = true;
+            cur_fg.camera_pose_valid = true;
         }
         else
         {
-            ex.camera_near = input.camera_near;
-            ex.camera_far = input.camera_far;
-            ex.camera_fov_vertical = input.camera_fov_vertical;
-            std::memcpy(ex.camera_position, input.camera_position, sizeof(ex.camera_position));
-            std::memcpy(ex.camera_up, input.camera_up, sizeof(ex.camera_up));
-            std::memcpy(ex.camera_right, input.camera_right, sizeof(ex.camera_right));
-            std::memcpy(ex.camera_forward, input.camera_forward, sizeof(ex.camera_forward));
-            ex.camera_pose_valid = input.camera_pose_valid;
+            cur_fg.camera_near = input.camera_near;
+            cur_fg.camera_far = input.camera_far;
+            cur_fg.camera_fov_vertical = input.camera_fov_vertical;
+            std::memcpy(cur_fg.camera_position, input.camera_position, sizeof(cur_fg.camera_position));
+            std::memcpy(cur_fg.camera_up, input.camera_up, sizeof(cur_fg.camera_up));
+            std::memcpy(cur_fg.camera_right, input.camera_right, sizeof(cur_fg.camera_right));
+            std::memcpy(cur_fg.camera_forward, input.camera_forward, sizeof(cur_fg.camera_forward));
+            cur_fg.camera_pose_valid = input.camera_pose_valid;
         }
-        ex.reset = fg_reset_eff;
-        fg_export_cb(ex);
+        cur_fg.reset = fg_reset_eff;
+        cur_fg.valid = true;
+
+        const InstanceRes::FgSavedExport *export_src = nullptr;
+        InstanceRes::FgSavedExport matched_fg {};
+        if (!g_async_upscale)
+        {
+            export_src = &cur_fg;
+        }
+        else
+        {
+            // 异步模式下，游戏本帧将合成进 HUDLess/BackBuffer 的是 input.output_target 里
+            // 已经落盘的上一轮超分结果；cur_fg 需等下次 finish_instance 写回时再绑定。
+            r.pending_fg_export = cur_fg;
+            if (input.output_target != nullptr)
+            {
+                for (const InstanceRes::FgTargetEntry &entry : r.target_fg_map)
+                {
+                    if (entry.target == input.output_target && entry.fg.valid)
+                    {
+                        matched_fg = entry.fg;
+                        export_src = &matched_fg;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (export_src != nullptr &&
+            export_src->slot_idx < InstanceRes::k_d12_fg_ring &&
+            r.fg_ring[export_src->slot_idx].depth &&
+            r.fg_ring[export_src->slot_idx].mv)
+        {
+            FgSharedFrameExport ex {};
+            ex.depth = r.fg_ring[export_src->slot_idx].depth.Get();
+            ex.motion_vectors = r.fg_ring[export_src->slot_idx].mv.Get();
+            ex.hudless = nullptr;
+            ex.depth_format = static_cast<std::uint32_t>(DXGI_FORMAT_R32_FLOAT);
+            ex.mv_format = static_cast<std::uint32_t>(DXGI_FORMAT_R16G16_FLOAT);
+            ex.hudless_format = 0u;
+            ex.fence = g_shared_fence.Get();
+            ex.fence_value = export_src->fence_value;
+            ex.render_w = export_src->render_w;
+            ex.render_h = export_src->render_h;
+            ex.display_w = export_src->display_w;
+            ex.display_h = export_src->display_h;
+            ex.jitter_x = export_src->jitter_x;
+            ex.jitter_y = export_src->jitter_y;
+            ex.motion_scale_x = export_src->motion_scale_x;
+            ex.motion_scale_y = export_src->motion_scale_y;
+            ex.frame_time_delta_ms = export_src->frame_time_delta_ms;
+            ex.mv_dequant_active = export_src->mv_dequant_active;
+            ex.camera_src = export_src->camera_src;
+            ex.camera_near = export_src->camera_near;
+            ex.camera_far = export_src->camera_far;
+            ex.camera_fov_vertical = export_src->camera_fov_vertical;
+            std::memcpy(ex.camera_position, export_src->camera_position, sizeof(ex.camera_position));
+            std::memcpy(ex.camera_up, export_src->camera_up, sizeof(ex.camera_up));
+            std::memcpy(ex.camera_right, export_src->camera_right, sizeof(ex.camera_right));
+            std::memcpy(ex.camera_forward, export_src->camera_forward, sizeof(ex.camera_forward));
+            ex.camera_pose_valid = export_src->camera_pose_valid;
+            ex.reset = export_src->reset;
+            fg_export_cb(ex);
+        }
     }
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     const std::uint64_t t_submit_dt = qpc_us() - t_submit_start;
@@ -3745,9 +3930,6 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
         r.pending_v2 = v2;
         r.pending_output_target = input.output_target; // AddRef（ComPtr 赋值）
         r.pending_context = game_context;              // AddRef（Present 前使用）
-        // 2026-12-18（NPC 名牌分流）：异步模式下把 overlay token 随本实例挂起，
-        // 等 finish_instance 把输出拷回 game_context 后再合成。
-        // rc != OK 时不在此丢弃 token（由调用方决定 put_back_token / discard_token）。
         if (rc == FFX_API_RETURN_OK && input.output_target != nullptr && input.overlay_token != 0)
             r.pending_overlay_token = input.overlay_token;
     }
@@ -3779,6 +3961,7 @@ void drop_instance_pending(InstanceRes &r)
         g_pending_count.fetch_sub(1, std::memory_order_release);
     }
     r.pending_v2 = 0;
+    r.pending_fg_export = {};
     r.pending_output_target.Reset();
     r.pending_context.Reset();
 }
@@ -3824,6 +4007,27 @@ bool finish_instance(SdkContext &sc, bool preserve_cs_state)
             finalize_output_d11(game_context, r, output, preserve_cs_state);
         else
             game_context->CopyResource(output, r.tex_output.d11.Get());
+    }
+    // 2026-12-24（Perf #8）：异步超分结果刚落盘到 output，记录该输出纹理对应的 FG 元数据槽位。
+    if (r.pending_fg_export.valid && output != nullptr)
+    {
+        bool updated = false;
+        for (InstanceRes::FgTargetEntry &entry : r.target_fg_map)
+        {
+            if (entry.target == output)
+            {
+                entry.fg = r.pending_fg_export;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated)
+        {
+            InstanceRes::FgTargetEntry &entry = r.target_fg_map[r.target_fg_cursor++ % r.target_fg_map.size()];
+            entry.target = output;
+            entry.fg = r.pending_fg_export;
+        }
+        r.pending_fg_export.valid = false;
     }
     // 2026-12-18（NPC 名牌分流）：超分结果已写入 output 输出纹理，叠回本帧 OverlayRT（若有）。
     // 必须在 drop_instance_pending 之前消费 token，否则 drop 会把它当作未完成而丢弃。
@@ -3913,13 +4117,19 @@ void release_instance_res(SdkContext &sc)
     release_shared(r.tex_output);
     release_shared_nt(r.tex_depth_share);
     release_shared_nt(r.tex_motion_cvt_share);
+    r.motion_cvt_allow_uav = false;
     release_shared_nt(r.tex_reactive_share);
     r.depth_share_uav.Reset();
     r.motion_cvt_share_uav.Reset();
     r.reactive_share_uav.Reset();
     // 2026-12-24（无深度半透明前景深度补全，对齐上游 7df0f69）：释放实例级 JFA 丝带深度补全缓存。
     r.depth_share_srv.Reset();
-    r.cloth_cb.Reset();
+    // 2026-12-24（Perf #1）：释放预建的 IMMUTABLE 常量缓冲。
+    for (int ci = 0; ci < 6; ++ci)
+        r.cloth_jfa_cbs[ci].Reset();
+    r.cloth_apply_cb.Reset();
+    r.cloth_cb_radius_sq = 0;
+    r.cloth_cb_step_count = 0;
     for (int ci = 0; ci < 2; ++ci)
     {
         r.cloth_jfa_uav[ci].Reset();
@@ -4045,6 +4255,7 @@ void cleanup_partial_init_locked()
     g_depth_motion_stencil_reactive_cs.Reset();
     g_cloth_seed_cs.Reset();
     g_cloth_jfa_cs.Reset();
+    g_cloth_jfa_8421_cs.Reset();
     g_cloth_apply_cs.Reset();
     g_depth_motion_no_reactive_pq_cs.Reset();
     g_depth_motion_stencil_reactive_pq_cs.Reset();
@@ -4107,6 +4318,57 @@ BackendKind backend() { return g_backend; }
 void set_process_exiting()
 {
     g_process_exiting.store(true, std::memory_order_release);
+    // 2026-12-24（Fix #10B，Alt+F4 退出静态析构崩溃修复）：在 DllMain(DETACH) 下不取阻塞锁、
+    // 不做任何 COM Release / CloseHandle / FreeLibrary，只置停机标志并 Detach 全局 ComPtr，
+    // 防止 DllMain 返回后 CRT 静态析构在驱动卸载顺序下访问已销毁对象触发 amdxc64 0xC0000409。
+    g_shutting_down.store(true, std::memory_order_release);
+    g_active.store(false, std::memory_order_release);
+    g_pq_chain_active.store(false, std::memory_order_relaxed);
+    g_pending_count.store(0, std::memory_order_release);
+    for (SdkContext &sc : g_sdk_ctxs)
+    {
+        detach_instance_res_on_exit(sc.res);
+        sc.ctx = nullptr;
+        sc.created = false;
+    }
+    detach_d12_fg_pipelines_on_exit();
+    (void)g_mirror_color_tex.Detach();
+    (void)g_mirror_output_tex.Detach();
+#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
+    (void)g_info_queue.Detach();
+#endif
+    (void)g_depth_extract_cs.Detach();
+    (void)g_motion_decode_cs.Detach();
+    (void)g_motion_decode_dz_cs.Detach();
+    (void)g_motion_raw_cs.Detach();
+    (void)g_depth_motion_cs.Detach();
+    (void)g_depth_motion_no_reactive_cs.Detach();
+    (void)g_depth_motion_stencil_reactive_cs.Detach();
+    (void)g_cloth_seed_cs.Detach();
+    (void)g_cloth_jfa_cs.Detach();
+    (void)g_cloth_jfa_8421_cs.Detach();
+    (void)g_cloth_apply_cs.Detach();
+    (void)g_depth_motion_no_reactive_pq_cs.Detach();
+    (void)g_depth_motion_stencil_reactive_pq_cs.Detach();
+    (void)g_pq_decode_cs.Detach();
+    (void)g_pq_encode_cs.Detach();
+    (void)g_downsample_cs.Detach();
+    (void)g_downsample_pq_encode_cs.Detach();
+    (void)g_shared_fence11.Detach();
+    (void)g_shared_fence.Detach();
+    (void)g_d11_5.Detach();
+    g_shared_fence_handle = nullptr;
+    g_fence_event = nullptr;
+    for (On12CommandSlot &slot : g_on12_command_slots)
+    {
+        (void)slot.list.Detach();
+        (void)slot.allocator.Detach();
+        slot.fence_event = nullptr;
+    }
+    (void)g_queue.Detach();
+    (void)g_external_d12dev.Detach();
+    (void)g_d12dev.Detach();
+    (void)g_d11dev.Detach();
 }
 
 bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
@@ -4188,7 +4450,33 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
         }
         if (!adopted)
         {
-            const HRESULT hr = D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&g_d12dev));
+            // 2026-12-24（Perf #25）：关闭 FG 时若进程已加载 ReShade64.dll，同样通过官方
+            // ID3D12DeviceFactory 创建原生未包装 D3D12 设备，失败则 fail-open 回退 D3D12CreateDevice。
+            HRESULT hr = E_FAIL;
+            if (GetModuleHandleW(L"ReShade64.dll") != nullptr)
+            {
+                static constexpr GUID k_clsid_d3d12_device_factory =
+                    { 0x114863bf, 0xc386, 0x4aee, { 0xb3, 0x9d, 0x8f, 0x0b, 0xbb, 0x06, 0x29, 0x55 } };
+                HMODULE d3d12_mod = GetModuleHandleW(L"d3d12.dll");
+                if (d3d12_mod != nullptr)
+                {
+                    auto p_get_iface = reinterpret_cast<PFN_D3D12_GET_INTERFACE>(
+                        GetProcAddress(d3d12_mod, "D3D12GetInterface"));
+                    if (p_get_iface != nullptr)
+                    {
+                        ComPtr<ID3D12DeviceFactory> dev_factory;
+                        if (SUCCEEDED(p_get_iface(k_clsid_d3d12_device_factory,
+                                                  IID_PPV_ARGS(&dev_factory))) &&
+                            dev_factory)
+                        {
+                            hr = dev_factory->CreateDevice(
+                                adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&g_d12dev));
+                        }
+                    }
+                }
+            }
+            if (FAILED(hr) || !g_d12dev)
+                hr = D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&g_d12dev));
             if (FAILED(hr) || !g_d12dev)
                 return false;
         }
@@ -4450,12 +4738,18 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
                 {
                     g_cloth_seed_cs.Reset();
                     g_cloth_jfa_cs.Reset();
+                    g_cloth_jfa_8421_cs.Reset();
                     g_cloth_apply_cs.Reset();
                     sdk_note(L"cloth depth repair cs compile/create failed (fail-open)");
                 }
                 else
                 {
-                    sdk_note(L"cloth depth repair cs ready: 1/4-res JFA");
+                    // 2026-12-24（Perf #15）：JFA 8/4/2/1 LDS 融合变体为可选优化，编译失败仅回退原逐拍循环。
+                    const bool jfa8421_ok =
+                        compile_cloth_cs(kD11ClothDepthJfa8421Hlsl, "ffx12_cloth_jfa_8421", g_cloth_jfa_8421_cs);
+                    if (!jfa8421_ok)
+                        g_cloth_jfa_8421_cs.Reset();
+                    sdk_note(L"cloth depth repair cs ready: 1/4-res JFA (jfa8421=%d)", jfa8421_ok ? 1 : 0);
                 }
             }
             // 2026-12-19（优化 A）：带 PQ 解码的合并变体（可选优化：失败不影响 setup_ok，
@@ -4841,6 +5135,7 @@ void shutdown()
     g_depth_motion_stencil_reactive_cs.Reset();
     g_cloth_seed_cs.Reset();
     g_cloth_jfa_cs.Reset();
+    g_cloth_jfa_8421_cs.Reset();
     g_cloth_apply_cs.Reset();
     g_depth_motion_no_reactive_pq_cs.Reset();
     g_depth_motion_stencil_reactive_pq_cs.Reset();
@@ -4962,6 +5257,7 @@ void recover_device_removed_locked()
     g_depth_motion_stencil_reactive_cs.Reset();
     g_cloth_seed_cs.Reset();
     g_cloth_jfa_cs.Reset();
+    g_cloth_jfa_8421_cs.Reset();
     g_cloth_apply_cs.Reset();
     g_depth_motion_no_reactive_pq_cs.Reset();
     g_depth_motion_stencil_reactive_pq_cs.Reset();

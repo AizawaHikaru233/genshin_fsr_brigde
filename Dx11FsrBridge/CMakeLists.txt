@@ -184,6 +184,8 @@ add_library(Dx11FsrBridge SHARED
     SamplerMipBias.cpp
     # 2026-12-20（Phase 1 DX11 帧生成前置）：共享 BackBuffer D3D12 Flip 交换链代理（默认 0）。
     D3D12SwapChainProxy.cpp
+    # 2026-12-25（Feat #1）：AMD Anti-Lag 2（DX12 + FFX 4.0.2 帧生成原生协同 + 纯 D3D11 回退）。
+    AmdAntiLag2.cpp
 )
 
 # ⚠️ `Fsr2InputDump.cpp`（抓帧诊断）**只在诊断构建里**进源列表：
@@ -476,6 +478,16 @@ add_executable(NgxReflexTest
 fsrbridge_configure_test(NgxReflexTest)
 target_include_directories(NgxReflexTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME NgxReflexTest COMMAND NgxReflexTest)
+
+# ---- AmdAntiLag2Test：AMD Anti-Lag 2 纯逻辑层单测（2026-12-25，Feat #1）----
+# AmdAntiLag2.h 只依赖标准 C++ 头（零 D3D / Win32 / AMD 驱动 / 全局），
+# 验证配置解析、MaxFps 钳制、官方 ABI 尺寸/偏移/位域与失败锁存状态机。
+add_executable(AmdAntiLag2Test
+    AmdAntiLag2Test.cpp
+)
+fsrbridge_configure_test(AmdAntiLag2Test)
+target_include_directories(AmdAntiLag2Test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME AmdAntiLag2Test COMMAND AmdAntiLag2Test)
 
 # ---- NgxDlssGTest：NGX DLSS-G Phase 1 纯逻辑层单测（2026-12-20）----
 # 与 NgxReflexTest 同性质：NgxDlssG.h 纯逻辑层只依赖标准 C++ 头（零 D3D / Win32 / Streamline /

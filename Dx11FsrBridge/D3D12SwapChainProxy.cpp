@@ -15,11 +15,15 @@ Licensed under the AGPL-3.0 License.
 #include <wrl/client.h>
 
 #include "D3D12SwapChainProxy.h"
+#include "AmdAntiLag2.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
+#include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <mutex>
 #include <vector>
@@ -102,6 +106,8 @@ namespace d3d12_proxy
             DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;
             DXGI_FORMAT mv_format = DXGI_FORMAT_UNKNOWN;
             DXGI_FORMAT hudless_format = DXGI_FORMAT_UNKNOWN;
+            // 2026-12-24（Perf #21）：缓存独立 UI 环格式，消除每帧 2 次 fg.ui->GetDesc()。
+            DXGI_FORMAT ui_format = DXGI_FORMAT_UNKNOWN;
             std::uint64_t upscale_fence_value = 0;
             std::uint32_t render_width = 0;
             std::uint32_t render_height = 0;
@@ -129,6 +135,27 @@ namespace d3d12_proxy
             // HDR10 Phase 2C 为 straight alpha 且纯 3D 在 hudless。
             bool ui_premul_alpha = false;
             bool ui_scene_in_hudless = false;
+            // 2026-12-24（Perf #9）：本帧 HUDLess/UI 4 槽环索引（无效为 0xFFFFFFFFu），用于逐槽守护 v2 围栏。
+            std::uint32_t hudless_slot = 0xFFFFFFFFu;
+        };
+
+        // 2026-12-24（Perf #5，对齐 7645280/2e7c0b9）：FFX FG 专用异步 Present 任务。
+        // 主线程只做 Signal(v1)+入队，工作线程等 D3D11 v1 完成后才提交 D3D12 Present，
+        // 消除未就绪跨设备围栏导致 Dxgkrnl Present 3-10 ms 抖动尖峰。
+        struct PresentJob
+        {
+            UINT64 v1 = 0;
+            UINT64 v2 = 0;
+            UINT sync_interval = 0;
+            UINT flags = 0;
+            bool use_present1 = false;
+            bool has_params = false;
+            bool has_scroll_rect = false;
+            bool has_scroll_offset = false;
+            RECT scroll_rect {};
+            POINT scroll_offset {};
+            std::vector<RECT> dirty_rects;
+            RetainedFgFrame fg {};
         };
 
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
@@ -198,6 +225,91 @@ namespace d3d12_proxy
         std::atomic<OrigOmSetRenderTargetsAndUavsFn> g_orig_om_set_rt_uavs { nullptr };
         std::atomic<OrigOmSetBlendStateFn> g_orig_om_set_blend { nullptr };
 
+        // 2026-12-24（Perf #25）：局部定义 CLSID_D3D12DeviceFactory（与 Windows SDK d3d12.h 一致），
+        // 避免引入 initguid.h 产生重复符号；经实机验证 d3d12.dll!D3D12GetInterface 返回 S_OK，
+        // 且 ReShade64!D3D12GetInterface 为纯透传，从而创建零 ReShade 包装的原生 D3D12 设备。
+        static constexpr GUID k_clsid_d3d12_device_factory =
+            { 0x114863bf, 0xc386, 0x4aee, { 0xb3, 0x9d, 0x8f, 0x0b, 0xbb, 0x06, 0x29, 0x55 } };
+
+        HRESULT create_d3d12_device_maybe_bypass_reshade(
+            IDXGIAdapter *adapter,
+            bool bypass_reshade,
+            ID3D12Device **out_dev,
+            bool &used_bypass)
+        {
+            used_bypass = false;
+            if (out_dev == nullptr)
+                return E_POINTER;
+            *out_dev = nullptr;
+
+            if (bypass_reshade)
+            {
+                HMODULE d3d12_mod = GetModuleHandleW(L"d3d12.dll");
+                if (d3d12_mod != nullptr)
+                {
+                    auto p_get_iface = reinterpret_cast<PFN_D3D12_GET_INTERFACE>(
+                        GetProcAddress(d3d12_mod, "D3D12GetInterface"));
+                    if (p_get_iface != nullptr)
+                    {
+                        ComPtr<ID3D12DeviceFactory> dev_factory;
+                        if (SUCCEEDED(p_get_iface(k_clsid_d3d12_device_factory,
+                                                  IID_PPV_ARGS(&dev_factory))) &&
+                            dev_factory)
+                        {
+                            const HRESULT hr = dev_factory->CreateDevice(
+                                adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(out_dev));
+                            if (SUCCEEDED(hr) && *out_dev != nullptr)
+                            {
+                                used_bypass = true;
+                                return S_OK;
+                            }
+                            *out_dev = nullptr;
+                        }
+                    }
+                }
+            }
+
+            return D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(out_dev));
+        }
+
+        // 2026-12-24（Perf #25B）：纯 C SEH 探测 COM 对象首虚表项，避免 SetPrivateData 传入非指针标量触发 AV。
+        bool seh_read_com_vtable0(void *cand, void **out_fn0) noexcept
+        {
+            if (cand == nullptr || out_fn0 == nullptr)
+                return false;
+            *out_fn0 = nullptr;
+            __try
+            {
+                void **vtbl = *reinterpret_cast<void ***>(cand);
+                if (vtbl == nullptr)
+                    return false;
+                *out_fn0 = vtbl[0];
+                return (*out_fn0 != nullptr);
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+                *out_fn0 = nullptr;
+                return false;
+            }
+        }
+
+        bool is_reshade_com_object(void *cand) noexcept
+        {
+            void *fn0 = nullptr;
+            if (!seh_read_com_vtable0(cand, &fn0))
+                return false;
+            HMODULE mod = nullptr;
+            if (!GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    reinterpret_cast<LPCWSTR>(fn0), &mod) ||
+                mod == nullptr)
+            {
+                return false;
+            }
+            return GetProcAddress(mod, "ReShadeRegisterAddon") != nullptr;
+        }
+
         // 2026-12-23（SDR 独立 UI 重定向）：为离屏清零 UI RT 决定影子 BlendState（仅改 Alpha 通道）。
         // 保留 additive glow（Dest=ONE, Op=ADD）的 alpha 不变（SrcA=ZERO, DstA=ONE），其余按 premul alpha-over 累加。
         bool decide_sdr_ui_shadow_blend(const D3D11_BLEND_DESC &in, D3D11_BLEND_DESC &out) noexcept
@@ -243,42 +355,51 @@ namespace d3d12_proxy
             return true;
         }
 
-        // 2026-12-23（Phase 2B）：仅用于 HDR10 管线 PS SRV[1]（bottom-up 纯 3D）垂直翻转为 top-down；
-        // SDR（fmt=28/29）禁止走 SRV[1] 路径，统一用 bb_copy 避免误读非纯 3D SRV。
-        const char *const k_hudless_yflip_hlsl = R"(
-Texture2D<float4> g_src : register(t0);
-RWTexture2D<float4> g_dst : register(u0);
-[numthreads(8, 8, 1)]
-void main(uint3 tid : SV_DispatchThreadID)
+        // 2026-12-24（Perf #29）：HDR10 单 RTV 回退 PS（仅无独立 UI 时直接把原生 PS t1 纯 3D 翻转写至 m_hudless_rtv）；
+        // 取代原 4K UAV Compute Shader，去掉 BIND_UNORDERED_ACCESS 以恢复 AMD 硬件 DCC。
+        const char *const k_hudless_yflip_ps_hlsl = R"(
+Texture2D<float4> g_scene_src : register(t1);
+float4 main(float4 pos : SV_Position) : SV_Target0
 {
     uint w, h;
-    g_dst.GetDimensions(w, h);
-    if (tid.x >= w || tid.y >= h)
-        return;
-    g_dst[tid.xy] = g_src.Load(int3(tid.x, (h - 1) - tid.y, 0));
+    g_scene_src.GetDimensions(w, h);
+    int2 p = clamp(int2(pos.xy), int2(0, 0), int2(int(w) - 1, int(h) - 1));
+    return g_scene_src.Load(int3(p.x, int(h) - 1 - p.y, 0));
 }
 )";
 
-        // 2026-12-20（Phase 2C 独立 UI 通道）：同时垂直翻转 PS SRV[1]（纯 3D）与 PS SRV[0]（纯 2D UI），
-        // 并按交换链色彩空间把 UI RGB 转码到与 BackBuffer 一致的空间（HDR10: 203 nit BT.2020 ST.2084 PQ）。
-        // 第 600 帧实测：实心白 UI 在 HDR10 映射为 148/255 ≈ 0.5804 PQ，与 ITU-R BT.2408 203 nit 一致。
-        const char *const k_hudless_ui_yflip_hlsl = R"(
-Texture2D<float4> g_scene_src : register(t0);
-Texture2D<float4> g_ui_src    : register(t1);
-RWTexture2D<float4> g_scene_dst : register(u0);
-RWTexture2D<float4> g_ui_dst    : register(u1);
-cbuffer UiParams : register(b0)
+        // 2026-12-24（Perf #29）：HDR10 单遍 MRT Pixel Shader（2-RTV）直接替代游戏对 m_bb_d11 的 4K 合成 Draw + 4K 双 UAV CS。
+        // 直绑原生 PS t0(UI)/t1(3D)/b0(原生 HDR UI)/b13(RenoDX)，仅补绑 b12(UiParams)，单次 Draw 同时输出：
+        //   SV_Target0：垂直翻转纯 3D（R10G10B10A2_UNORM）→ m_hudless_rtv[slot]；
+        //   SV_Target1：Fix #11/PQ 转码独立 UI（R8G8B8A8_UNORM）→ m_ui_rtv[slot]。
+        // 保留 Perf #28 空白 UI 早退与 srgb_to_linear_ext 快路径。
+        const char *const k_hudless_ui_mrt_ps_hlsl = R"(
+Texture2D<float4> g_ui_src    : register(t0);
+Texture2D<float4> g_scene_src : register(t1);
+cbuffer GameCompositeCb0 : register(b0)
+{
+    float4 g_game_cb0[3];
+};
+cbuffer UiParams : register(b12)
 {
     float g_hdr10;
     float g_ui_is_srgb_view;
-    float g_paper_white_scale;
-    float g_pad;
+    float g_has_cb0;
+    float g_has_cb13;
 };
-float3 srgb_to_linear(float3 c)
+cbuffer RenodxCb13 : register(b13)
+{
+    float4 g_renodx_cb13[7];
+};
+float3 srgb_to_linear_ext(float3 c)
 {
     float3 lo = c / 12.92;
-    float3 hi = pow(max((c + 0.055) / 1.055, 0.0), 2.4);
-    return lerp(hi, lo, step(c, 0.04045));
+    float3 mid = pow(max((c + 0.055) / 1.055, 0.0), 2.4);
+    if (all(c <= 1.0))
+        return lerp(mid, lo, step(c, 0.04045));
+    float3 hi = pow(max(c, 0.0), 2.2);
+    float3 non_lo = lerp(hi, mid, step(c, 1.0));
+    return lerp(non_lo, lo, step(c, 0.04045));
 }
 float3 linear_to_srgb(float3 c)
 {
@@ -300,35 +421,95 @@ float3 linear_to_pq(float3 nits_norm)
     float3 ratio = max(num / den, 0.0);
     return (ratio > 0.0) ? pow(max(ratio, 1e-12), m2) : 0.0;
 }
-[numthreads(8, 8, 1)]
-void main(uint3 tid : SV_DispatchThreadID)
+// 2026-12-25（Fix #12）：BT.709 sRGB -> BT.2020 线性 -> PQ（与原生 HDR10 UI 合成 Shader #3 一致）。
+float3 srgb_rec709_to_pq_rec2020(float3 srgb_val, float paper_white_nits)
+{
+    float3 lin709 = srgb_to_linear_ext(max(srgb_val, 0.0));
+    float3 lin2020 = float3(
+        0.6274040 * lin709.r + 0.3292820 * lin709.g + 0.0433136 * lin709.b,
+        0.0690970 * lin709.r + 0.9195400 * lin709.g + 0.0113612 * lin709.b,
+        0.0163916 * lin709.r + 0.0880132 * lin709.g + 0.8955950 * lin709.b);
+    return linear_to_pq(max(lin2020, 0.0) * (paper_white_nits / 10000.0));
+}
+struct MrtOut
+{
+    float4 scene : SV_Target0;
+    float4 ui    : SV_Target1;
+};
+MrtOut main(float4 pos : SV_Position)
 {
     uint w, h;
-    g_scene_dst.GetDimensions(w, h);
-    if (tid.x >= w || tid.y >= h)
-        return;
-    int3 src = int3(tid.x, (h - 1) - tid.y, 0);
-    g_scene_dst[tid.xy] = g_scene_src.Load(src);
+    g_scene_src.GetDimensions(w, h);
+    int2 p = clamp(int2(pos.xy), int2(0, 0), int2(int(w) - 1, int(h) - 1));
+    int3 src = int3(p.x, int(h) - 1 - p.y, 0);
+    MrtOut o;
+    o.scene = g_scene_src.Load(src);
     float4 ui = g_ui_src.Load(src);
+    // 2026-12-25（Fix #12）：反汇编 Shader #3 证实原神 g_ui_src（t0, ui_fmt=28）为 sRGB 预乘 Alpha：
+    // ui.a 为透射率 t = 1 - alpha，且纯加法光晕像素满足 ui.a == 1.0 && any(ui.rgb > 0.0)。
+    // 早退条件与原生 Shader #3 对齐（跳过 ~90-95% 空白 3D 区，同时保留纯加法光晕）。
+    float t = saturate(ui.a);
     float3 rgb = saturate(ui.rgb);
-    // 2026-12-20（实机截图取证，ui_fmt=28）：原神 PS SRV[0].a 存储的是透射率 (1 - alpha)，
-    // 空白 3D 区 ui.a=1.0、不透明 UI 区 ui.a=0.0；反转后交由 RegisterUiResourceDX12 直通 Alpha 合成。
-    float alpha = saturate(1.0 - ui.a);
+    if (t >= 1.0 && all(rgb <= 0.0))
+    {
+        o.ui = float4(0.0, 0.0, 0.0, 0.0);
+        return o;
+    }
     if (g_hdr10 > 0.5)
     {
-        float3 lin709 = (g_ui_is_srgb_view < 0.5) ? srgb_to_linear(rgb) : rgb;
-        float3 lin2020 = float3(
-            0.6274040 * lin709.r + 0.3292820 * lin709.g + 0.0433136 * lin709.b,
-            0.0690970 * lin709.r + 0.9195400 * lin709.g + 0.0113612 * lin709.b,
-            0.0163916 * lin709.r + 0.0880132 * lin709.g + 0.8955950 * lin709.b);
-        float3 pq = linear_to_pq(max(lin2020, 0.0) * g_paper_white_scale);
-        g_ui_dst[tid.xy] = float4(saturate(pq), alpha);
+        // 2026-12-24（Fix #11）：直绑 PS b0/b13（零 CPU 回读），复刻 RenoDX Shader #3 的
+        // UI Gamma Correction（cb13[4].w）与 ToneMapUINits（cb13[0].z，含 VideoAutoHDR 回退），
+        // 以及原生 HDR UI 亮度（cb0[2].wx），修复硬编码 203 nits 绕过亮度滑块的问题。
+        float3 ui_srgb = (g_ui_is_srgb_view > 0.5) ? linear_to_srgb(rgb) : rgb;
+        float ui_scale = 1.0;
+        float paper_white_nits = 203.0;
+        if (g_has_cb13 > 0.5 && g_renodx_cb13[0].w != 0.0)
+        {
+            float ui_gamma_mode = g_renodx_cb13[4].w;
+            if (ui_gamma_mode == 1.0)
+                ui_srgb = linear_to_srgb(pow(max(ui_srgb, 0.0), 2.2));
+            else if (ui_gamma_mode == 2.0)
+                ui_srgb = linear_to_srgb(pow(max(ui_srgb, 0.0), 2.4));
+            bool video_auto_hdr = (g_renodx_cb13[6].y > 0.5 && g_renodx_cb13[6].w > 0.5);
+            ui_scale = video_auto_hdr ? 1.0 : (max(1.0, g_renodx_cb13[0].z) / 203.0);
+            paper_white_nits = 203.0;
+        }
+        else if (g_has_cb0 > 0.5 && g_game_cb0[2].x > 1.0 && g_game_cb0[2].w > 0.01)
+        {
+            ui_scale = g_game_cb0[2].w;
+            paper_white_nits = g_game_cb0[2].x;
+        }
+        float3 u_scaled = max(ui_srgb * ui_scale, 0.0);
+        if (t <= 0.0)
+        {
+            // 不透明 UI 快路径：与原生 Shader #3 100% 等价。
+            float3 pq = srgb_rec709_to_pq_rec2020(u_scaled, paper_white_nits);
+            o.ui = float4(saturate(pq), 1.0);
+        }
+        else
+        {
+            // 2026-12-25（Fix #12）：半透明 / 加法光晕 / AA 边缘像素改由预乘 Alpha 通道输出给 FFX Premul UI 合成。
+            // 原生混合为 sRGB 空间 t * scene + u，转 PQ 后非线性；这里在 [s0=0.08, s1=0.75] 两点做 PQ 空间割线
+            // 拟合（以中灰 sm=0.35 定截距），输出 a_pq = 1 - m 与 c_pq = saturate(ym - m * xm)，
+            // 使 (1 - a_pq) * scene_PQ + c_pq 在任意场景背景下与原生 sRGB 预乘混合误差 ≤ 0.03。
+            const float3 s01m = float3(0.08, 0.75, 0.35);
+            float3 x01m = linear_to_pq(srgb_to_linear_ext(s01m) * (paper_white_nits / 10000.0));
+            float3 y0 = srgb_rec709_to_pq_rec2020(t * s01m.x + u_scaled, paper_white_nits);
+            float3 y1 = srgb_rec709_to_pq_rec2020(t * s01m.y + u_scaled, paper_white_nits);
+            float3 ym = srgb_rec709_to_pq_rec2020(t * s01m.z + u_scaled, paper_white_nits);
+            float3 mv = (y1 - y0) / max(x01m.y - x01m.x, 1e-5);
+            float m = saturate((mv.r + mv.g + mv.b) * (1.0 / 3.0));
+            float a_pq = 1.0 - m;
+            float3 c_pq = saturate(ym - m * x01m.z);
+            o.ui = float4(c_pq, a_pq);
+        }
     }
     else
     {
         float3 srgb = (g_ui_is_srgb_view > 0.5) ? linear_to_srgb(rgb) : rgb;
-        g_ui_dst[tid.xy] = float4(saturate(srgb), alpha);
+        o.ui = float4(saturate(srgb), 1.0 - t);
     }
+    return o;
 }
 )";
 
@@ -338,9 +519,31 @@ void main(uint3 tid : SV_DispatchThreadID)
             SwapChainProxy() = default;
             ~SwapChainProxy() { destroy(); }
 
-            // 2026-12-23（同步 Present 修复 1 帧错位）：非 Streamline 路径改为主线程同步 Present，
-            // Present 返回后立即 D3D11 Wait(v_post)，不再需要帧中延迟等待；保留空实现避免改动调用方。
-            void on_midframe_before_backbuffer_write() {}
+            // 2026-12-24（Perf #4，对齐 7645280）：FFX FG 激活帧的共享后缓冲/UI 拷贝在 Present 前 v2 即完成，
+            // 将 D3D11 Wait(v2) 延迟至下一帧 ffx12::dispatch（写后缓冲）前，解除 MLFI 4.0.2 对下一帧 3D 渲染的串行阻塞。
+            void on_midframe_before_backbuffer_write()
+            {
+                if (m_torn_down.load(std::memory_order_acquire))
+                    return;
+                // 2026-12-24（Perf #5）：本帧进入过 3D 写后缓冲路径，供主线程决定是否延后 v2 等待。
+                m_midframe_seen_this_frame.store(true, std::memory_order_release);
+                const UINT64 need_v2 = m_pending_bb_wait_v2.exchange(0, std::memory_order_acq_rel);
+                if (need_v2 == 0)
+                    return;
+                if (m_fence12_d12 && m_fence11_d12 && m_d11_ctx4 &&
+                    m_fence12_d12->GetCompletedValue() < need_v2)
+                {
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                    m_prof_wait_v2_hits.fetch_add(1, std::memory_order_relaxed);
+#endif
+                    if (FAILED(m_d11_ctx4->Wait(m_fence11_d12.Get(), need_v2)))
+                    {
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                        m_prof_wait_fail_hits.fetch_add(1, std::memory_order_relaxed);
+#endif
+                    }
+                }
+            }
 
             // 2026-12-20（Phase 2A）：记录本帧 Ffx12Backend 导出的共享 Depth/MV 与相机参数。
             // 2026-12-23（FFX FG 重塑）：记录本帧 Ffx12Backend 在 UpscaleEnd 同命令列表内捕获的
@@ -349,7 +552,11 @@ void main(uint3 tid : SV_DispatchThreadID)
             {
                 if (!m_fg_active.load(std::memory_order_acquire) || !data.valid ||
                     data.depth == nullptr || data.motion_vectors == nullptr)
+                {
+                    // 2026-12-25（Fix #13）：无效帧同样撤销 armed，防止残留拦截状态泄露到后续帧。
+                    m_hudless_armed.store(false, std::memory_order_release);
                     return;
+                }
                 // 2026-12-23（SDR 独立 UI 重定向）：若上一帧未及在 Present 收尾，先安全退出重定向。
                 if (m_sdr_ui_redirect_active.load(std::memory_order_acquire))
                     end_sdr_ui_redirect_locked(m_d11_ctx.Get());
@@ -360,6 +567,7 @@ void main(uint3 tid : SV_DispatchThreadID)
                 m_staged_fg.ui.Reset();
                 m_staged_fg.ui_premul_alpha = false;
                 m_staged_fg.ui_scene_in_hudless = false;
+                m_staged_fg.hudless_slot = 0xFFFFFFFFu;
                 m_staged_fg.upscale_fence = data.upscale_fence;
                 m_staged_fg.depth_format = data.depth_format;
                 m_staged_fg.mv_format = data.mv_format;
@@ -390,8 +598,23 @@ void main(uint3 tid : SV_DispatchThreadID)
                 // 改由后处理完成、UI 绘制前的全屏合成 draw 抓取（bb_copy / HDR10 srv1_yflip），避免假 UI 提取。
                 m_staged_fg.hudless.Reset();
                 m_staged_fg.hudless_format = DXGI_FORMAT_UNKNOWN;
-                if (m_hudless_enabled.load(std::memory_order_acquire))
-                    m_hudless_armed.store(true, std::memory_order_release);
+                // 2026-12-25（Fix #13，同源谓词）：与 execute_ffx_fg_present_job/present_sync 的 run_fg 保持一致；
+                // 渲染精度 >1.0x（render > display，如 1.2x/1.5x/2.0x）或 FG 上下文未就绪时 run_fg 为 false，
+                // 必须撤销 m_hudless_armed，防止 HDR10 try_hdr10_mrt_replace_draw 跳过写入 m_bb_d11 导致画面冻结在上一帧，
+                // 以及 SDR sdr_ui_redirect 重定向离屏导致 2D UI 丢失。
+                const bool fg_size_eligible =
+                    (data.render_width > 0 && data.render_height > 0 &&
+                     data.render_width <= m_display_w && data.render_height <= m_display_h);
+                const bool can_arm_hudless =
+                    m_hudless_enabled.load(std::memory_order_acquire) &&
+                    fg_size_eligible
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                    && (!m_ffx_fg_mode ||
+                        (m_fg_ctx != nullptr && !m_fg_ctx_failed &&
+                         m_fg_api.configure != nullptr && m_fg_api.dispatch != nullptr))
+#endif
+                    ;
+                m_hudless_armed.store(can_arm_hudless, std::memory_order_release);
             }
 
             bool is_fg_active() const
@@ -468,11 +691,20 @@ void main(uint3 tid : SV_DispatchThreadID)
                 context->OMGetRenderTargets(1, &rtv0, nullptr);
                 if (rtv0 == nullptr)
                     return false;
-                ID3D11Resource *res = nullptr;
-                rtv0->GetResource(&res);
-                const bool is_bb = (res == m_bb_d11.Get());
-                if (res != nullptr)
-                    res->Release();
+                // 2026-12-25（Perf #32）：m_bb_d11 RTV 指针缓存快路径，命中时跳过 GetResource/Release。
+                bool is_bb = false;
+                if (m_cached_bb_rtv != nullptr && rtv0 == m_cached_bb_rtv)
+                {
+                    is_bb = true;
+                }
+                else
+                {
+                    ID3D11Resource *res = nullptr;
+                    rtv0->GetResource(&res);
+                    is_bb = (res == m_bb_d11.Get());
+                    if (res != nullptr)
+                        res->Release();
+                }
                 rtv0->Release();
                 if (!is_bb)
                     return false;
@@ -495,10 +727,22 @@ void main(uint3 tid : SV_DispatchThreadID)
                 context->OMGetBlendState(&blend, blend_factor, &sample_mask);
                 if (blend != nullptr)
                 {
-                    D3D11_BLEND_DESC bd {};
-                    blend->GetDesc(&bd);
+                    // 2026-12-25（Perf #32）：不透明 BlendState 指针缓存，命中时跳过每次 GetDesc。
+                    bool blend_disabled = false;
+                    if (m_hudless_cached_opaque_bs != nullptr && blend == m_hudless_cached_opaque_bs)
+                    {
+                        blend_disabled = true;
+                    }
+                    else
+                    {
+                        D3D11_BLEND_DESC bd {};
+                        blend->GetDesc(&bd);
+                        blend_disabled = (bd.RenderTarget[0].BlendEnable == FALSE);
+                        if (blend_disabled)
+                            m_hudless_cached_opaque_bs = blend;
+                    }
                     blend->Release();
-                    if (bd.RenderTarget[0].BlendEnable != FALSE)
+                    if (!blend_disabled)
                     {
                         ++m_hudless_diag_blend_reject;
                         return false;
@@ -728,31 +972,404 @@ void main(uint3 tid : SV_DispatchThreadID)
                 m_sdr_ui_shadow_bound = false;
             }
 
-            // 2026-12-23（独立 UI 合成）：在后缓冲合成 draw 刚完成、UI draw 开始前抓取纯 3D / 独立 UI。
-            // HDR10：PS SRV[1]+SRV[0] 经 k_hudless_ui_yflip_hlsl 翻转转码（mode=srv1_ui_sep），失败退 srv1_yflip；
-            // SDR：清零离屏 m_ui_rtv[slot] 并重定向后续 2D UI draw（mode=sdr_ui_redirect），失败退 bb_copy。
-            void capture_hudless_after_draw(ID3D11DeviceContext *context, bool indexed)
+            // 2026-12-24（Perf #21）：SDR 独立 UI 模式按需懒建 4 槽共享 HUD-less 环；
+            // 正常 SDR sdr_ui_redirect 下不分配 m_hudless_*（省 4×33 MB = 132 MB VRAM），仅 HDR10 或回退 bb_copy 时调用。
+            // 2026-12-24（Perf #29）：将 4 槽共享 HUD-less 环由 UAV 改为 2-RTV 版本：
+            // 使用 BIND_RENDER_TARGET | BIND_SHADER_RESOURCE（去掉 BIND_UNORDERED_ACCESS 与 UAV），
+            // 恢复 AMD RDNA 硬件 DCC 并在游戏合成 Draw(3) 内单遍输出翻转纯 3D + 独立 UI。
+            // 调用方必须持有 m_mutex（在 create_shared_backbuffer_locked / capture_hudless_after_draw 内）。
+            bool ensure_hudless_ring_locked(UINT width, UINT height, DXGI_FORMAT real_fmt)
             {
-                if (context == nullptr || !m_bb_d11 || !m_hudless_armed.load(std::memory_order_acquire))
-                    return;
-                const std::size_t slot = static_cast<std::size_t>(m_hudless_cursor++ % k_hudless_ring);
-                if (!m_hudless_d11[slot] || !m_hudless_d12[slot])
-                    return;
-
-                const bool hdr10 = m_hdr10.load(std::memory_order_acquire);
-                bool used_srv1_yflip = false;
-                bool used_srv0_ui = false;
-                bool used_sdr_redirect = false;
-                DXGI_FORMAT logged_ui_fmt = DXGI_FORMAT_UNKNOWN;
-                if (hdr10 && m_hudless_yflip_cs && m_hudless_uav[slot])
+                if (m_hudless_d11[0] && m_hudless_d12[0] && m_hudless_rtv[0])
                 {
-                    ID3D11ShaderResourceView *ps_srvs[2] = { nullptr, nullptr };
-                    context->PSGetShaderResources(0, 2, ps_srvs);
-                    ID3D11ShaderResourceView *srv0 = ps_srvs[0];
-                    ID3D11ShaderResourceView *srv1 = ps_srvs[1];
-                    if (srv1 != nullptr)
+                    if (!m_hudless_yflip_ps)
                     {
-                        bool match_srv1 = false;
+                        ComPtr<ID3DBlob> blob, err;
+                        if (SUCCEEDED(D3DCompile(k_hudless_yflip_ps_hlsl,
+                                                 std::strlen(k_hudless_yflip_ps_hlsl),
+                                                 "hudless_yflip_ps", nullptr, nullptr, "main", "ps_5_0",
+                                                 D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err)) &&
+                            blob)
+                        {
+                            (void)m_d11_dev->CreatePixelShader(
+                                blob->GetBufferPointer(), blob->GetBufferSize(),
+                                nullptr, &m_hudless_yflip_ps);
+                        }
+                        if (!m_hudless_yflip_ps)
+                            return false;
+                    }
+                    if (!m_mrt_opaque_bs)
+                    {
+                        D3D11_BLEND_DESC bd {};
+                        bd.AlphaToCoverageEnable = FALSE;
+                        bd.IndependentBlendEnable = FALSE;
+                        bd.RenderTarget[0].BlendEnable = FALSE;
+                        bd.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+                        bd.RenderTarget[0].DestBlend = D3D11_BLEND_ZERO;
+                        bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+                        bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+                        bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+                        bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+                        bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+                        if (FAILED(m_d11_dev->CreateBlendState(&bd, &m_mrt_opaque_bs)) || !m_mrt_opaque_bs)
+                            return false;
+                    }
+                    return true;
+                }
+                if (!m_d11_dev || !m_d12_dev || width == 0 || height == 0)
+                    return false;
+                for (std::size_t i = 0; i < k_hudless_ring; ++i)
+                {
+                    m_hudless_rtv[i].Reset();
+                    m_hudless_d12[i].Reset();
+                    m_hudless_d11[i].Reset();
+                }
+                bool hudless_ok = true;
+                for (std::size_t i = 0; i < k_hudless_ring; ++i)
+                {
+                    D3D11_TEXTURE2D_DESC hd {};
+                    hd.Width = width;
+                    hd.Height = height;
+                    hd.MipLevels = 1;
+                    hd.ArraySize = 1;
+                    hd.Format = real_fmt;
+                    hd.SampleDesc.Count = 1;
+                    hd.Usage = D3D11_USAGE_DEFAULT;
+                    hd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+                    hd.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+                    if (FAILED(m_d11_dev->CreateTexture2D(&hd, nullptr, &m_hudless_d11[i])) ||
+                        !m_hudless_d11[i])
+                    {
+                        hudless_ok = false;
+                        break;
+                    }
+                    D3D11_RENDER_TARGET_VIEW_DESC rtv_desc {};
+                    rtv_desc.Format = real_fmt;
+                    rtv_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+                    if (FAILED(m_d11_dev->CreateRenderTargetView(
+                            m_hudless_d11[i].Get(), &rtv_desc, &m_hudless_rtv[i])) ||
+                        !m_hudless_rtv[i])
+                    {
+                        hudless_ok = false;
+                        break;
+                    }
+                    ComPtr<IDXGIResource1> h_res;
+                    if (FAILED(m_hudless_d11[i].As(&h_res)) || !h_res)
+                    {
+                        hudless_ok = false;
+                        break;
+                    }
+                    HANDLE h_handle = nullptr;
+                    if (FAILED(h_res->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &h_handle)) ||
+                        h_handle == nullptr)
+                    {
+                        hudless_ok = false;
+                        break;
+                    }
+                    const HRESULT h_open_hr = m_d12_dev->OpenSharedHandle(
+                        h_handle, IID_PPV_ARGS(&m_hudless_d12[i]));
+                    CloseHandle(h_handle);
+                    if (FAILED(h_open_hr) || !m_hudless_d12[i])
+                    {
+                        hudless_ok = false;
+                        break;
+                    }
+                }
+                if (!hudless_ok)
+                {
+                    for (std::size_t i = 0; i < k_hudless_ring; ++i)
+                    {
+                        m_hudless_rtv[i].Reset();
+                        m_hudless_d12[i].Reset();
+                        m_hudless_d11[i].Reset();
+                    }
+                    return false;
+                }
+                if (!m_hudless_yflip_ps)
+                {
+                    ComPtr<ID3DBlob> blob, err;
+                    if (SUCCEEDED(D3DCompile(k_hudless_yflip_ps_hlsl,
+                                             std::strlen(k_hudless_yflip_ps_hlsl),
+                                             "hudless_yflip_ps", nullptr, nullptr, "main", "ps_5_0",
+                                             D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err)) && blob)
+                    {
+                        (void)m_d11_dev->CreatePixelShader(
+                            blob->GetBufferPointer(), blob->GetBufferSize(),
+                            nullptr, &m_hudless_yflip_ps);
+                    }
+                }
+                if (!m_mrt_opaque_bs)
+                {
+                    D3D11_BLEND_DESC bd {};
+                    bd.AlphaToCoverageEnable = FALSE;
+                    bd.IndependentBlendEnable = FALSE;
+                    bd.RenderTarget[0].BlendEnable = FALSE;
+                    bd.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+                    bd.RenderTarget[0].DestBlend = D3D11_BLEND_ZERO;
+                    bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+                    bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+                    bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+                    bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+                    bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+                    (void)m_d11_dev->CreateBlendState(&bd, &m_mrt_opaque_bs);
+                }
+                if (!m_hudless_yflip_ps || !m_mrt_opaque_bs)
+                {
+                    for (std::size_t i = 0; i < k_hudless_ring; ++i)
+                    {
+                        m_hudless_rtv[i].Reset();
+                        m_hudless_d12[i].Reset();
+                        m_hudless_d11[i].Reset();
+                    }
+                    return false;
+                }
+                return true;
+            }
+
+            // 2026-12-24（Perf #21）：按需创建 4 槽 SDR RTV 共享 UI 环（sdr_ui_redirect）。
+            // 失败时清零并返回 false，调用方 fail-open 回退 HUD-less 环。
+            bool ensure_sdr_ui_ring_locked(UINT width, UINT height, DXGI_FORMAT game_fmt)
+            {
+                if (!m_d11_dev || !m_d12_dev || width == 0 || height == 0)
+                    return false;
+                for (std::size_t i = 0; i < k_hudless_ring; ++i)
+                {
+                    m_ui_rtv[i].Reset();
+                    m_ui_d12[i].Reset();
+                    m_ui_d11[i].Reset();
+                }
+                bool sdr_ok = true;
+                for (std::size_t i = 0; i < k_hudless_ring; ++i)
+                {
+                    D3D11_TEXTURE2D_DESC ud {};
+                    ud.Width = width;
+                    ud.Height = height;
+                    ud.MipLevels = 1;
+                    ud.ArraySize = 1;
+                    ud.Format = game_fmt;
+                    ud.SampleDesc.Count = 1;
+                    ud.Usage = D3D11_USAGE_DEFAULT;
+                    ud.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+                    ud.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+                    if (FAILED(m_d11_dev->CreateTexture2D(&ud, nullptr, &m_ui_d11[i])) ||
+                        !m_ui_d11[i])
+                    {
+                        sdr_ok = false;
+                        break;
+                    }
+                    if (FAILED(m_d11_dev->CreateRenderTargetView(
+                            m_ui_d11[i].Get(), nullptr, &m_ui_rtv[i])) || !m_ui_rtv[i])
+                    {
+                        sdr_ok = false;
+                        break;
+                    }
+                    ComPtr<IDXGIResource1> u_res;
+                    if (FAILED(m_ui_d11[i].As(&u_res)) || !u_res)
+                    {
+                        sdr_ok = false;
+                        break;
+                    }
+                    HANDLE u_handle = nullptr;
+                    if (FAILED(u_res->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &u_handle)) ||
+                        u_handle == nullptr)
+                    {
+                        sdr_ok = false;
+                        break;
+                    }
+                    const HRESULT u_open_hr = m_d12_dev->OpenSharedHandle(
+                        u_handle, IID_PPV_ARGS(&m_ui_d12[i]));
+                    CloseHandle(u_handle);
+                    if (FAILED(u_open_hr) || !m_ui_d12[i])
+                    {
+                        sdr_ok = false;
+                        break;
+                    }
+                }
+                if (!sdr_ok)
+                {
+                    for (std::size_t i = 0; i < k_hudless_ring; ++i)
+                    {
+                        m_ui_rtv[i].Reset();
+                        m_ui_d12[i].Reset();
+                        m_ui_d11[i].Reset();
+                    }
+                    return false;
+                }
+                m_sdr_ui_ring_ready = true;
+                m_ui_ring_format = game_fmt;
+                return true;
+            }
+
+            // 2026-12-24（Perf #29）：按需创建 4 槽 HDR10 RTV 共享 UI 环（srv1_ui_mrt）。
+            // 去掉 BIND_UNORDERED_ACCESS / UAV，使用 BIND_RENDER_TARGET | BIND_SHADER_RESOURCE 恢复硬件 DCC。
+            bool ensure_hdr_ui_ring_locked(UINT width, UINT height)
+            {
+                if (!m_d11_dev || !m_d12_dev || width == 0 || height == 0)
+                    return false;
+                for (std::size_t i = 0; i < k_hudless_ring; ++i)
+                {
+                    m_ui_rtv[i].Reset();
+                    m_ui_d12[i].Reset();
+                    m_ui_d11[i].Reset();
+                }
+                bool ui_ok = true;
+                for (std::size_t i = 0; i < k_hudless_ring; ++i)
+                {
+                    D3D11_TEXTURE2D_DESC ud {};
+                    ud.Width = width;
+                    ud.Height = height;
+                    ud.MipLevels = 1;
+                    ud.ArraySize = 1;
+                    ud.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    ud.SampleDesc.Count = 1;
+                    ud.Usage = D3D11_USAGE_DEFAULT;
+                    ud.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+                    ud.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+                    if (FAILED(m_d11_dev->CreateTexture2D(&ud, nullptr, &m_ui_d11[i])) ||
+                        !m_ui_d11[i])
+                    {
+                        ui_ok = false;
+                        break;
+                    }
+                    D3D11_RENDER_TARGET_VIEW_DESC rtv_desc {};
+                    rtv_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    rtv_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+                    if (FAILED(m_d11_dev->CreateRenderTargetView(
+                            m_ui_d11[i].Get(), &rtv_desc, &m_ui_rtv[i])) ||
+                        !m_ui_rtv[i])
+                    {
+                        ui_ok = false;
+                        break;
+                    }
+                    ComPtr<IDXGIResource1> u_res;
+                    if (FAILED(m_ui_d11[i].As(&u_res)) || !u_res)
+                    {
+                        ui_ok = false;
+                        break;
+                    }
+                    HANDLE u_handle = nullptr;
+                    if (FAILED(u_res->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &u_handle)) ||
+                        u_handle == nullptr)
+                    {
+                        ui_ok = false;
+                        break;
+                    }
+                    const HRESULT u_open_hr = m_d12_dev->OpenSharedHandle(
+                        u_handle, IID_PPV_ARGS(&m_ui_d12[i]));
+                    CloseHandle(u_handle);
+                    if (FAILED(u_open_hr) || !m_ui_d12[i])
+                    {
+                        ui_ok = false;
+                        break;
+                    }
+                }
+                if (ui_ok && !m_hudless_ui_mrt_ps)
+                {
+                    ComPtr<ID3DBlob> blob, err;
+                    if (SUCCEEDED(D3DCompile(k_hudless_ui_mrt_ps_hlsl,
+                                             std::strlen(k_hudless_ui_mrt_ps_hlsl),
+                                             "hudless_ui_mrt_ps", nullptr, nullptr, "main", "ps_5_0",
+                                             D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err)) &&
+                        blob)
+                    {
+                        (void)m_d11_dev->CreatePixelShader(
+                            blob->GetBufferPointer(), blob->GetBufferSize(),
+                            nullptr, &m_hudless_ui_mrt_ps);
+                    }
+                    if (!m_hudless_ui_mrt_ps)
+                        ui_ok = false;
+                }
+                if (ui_ok && !m_ui_cb)
+                {
+                    D3D11_BUFFER_DESC cbd {};
+                    cbd.ByteWidth = 16;
+                    cbd.Usage = D3D11_USAGE_DEFAULT;
+                    cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+                    const float cb_init[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                    D3D11_SUBRESOURCE_DATA init_data { cb_init, 0, 0 };
+                    if (FAILED(m_d11_dev->CreateBuffer(&cbd, &init_data, &m_ui_cb)) || !m_ui_cb)
+                        ui_ok = false;
+                    m_ui_cb_hdr10 = -1;
+                    m_ui_cb_srgb = -1;
+                    m_ui_cb_flags = -1;
+                }
+                if (!ui_ok)
+                {
+                    for (std::size_t i = 0; i < k_hudless_ring; ++i)
+                    {
+                        m_ui_rtv[i].Reset();
+                        m_ui_d12[i].Reset();
+                        m_ui_d11[i].Reset();
+                    }
+                    return false;
+                }
+                m_ui_ring_ready = true;
+                m_ui_ring_format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                return true;
+            }
+
+            // 2026-12-24（Perf #29）：HDR10 单遍 MRT Pixel Shader 替代原合成 Draw + 4K UAV Compute Shader。
+            // 利用游戏合成 Draw(3) 时原生已绑定的 PS t0(UI)/t1(3D)/b0/b13，仅补绑 b12 与 m_mrt_opaque_bs：
+            // 单次 Draw 同时写 m_hudless_rtv[slot]（垂直翻转纯 3D）与 m_ui_rtv[slot]（Fix #11 PQ 独立 UI），
+            // 完全省去对 m_bb_d11 的 4K 主合成 Draw 与 k_hudless_ui_yflip_hlsl 4K 双 UAV CS。
+            // 若当前重放需保留 m_bb_d11（如 ReShade overlay 保持期），直接返回 false 走原生 Draw + capture_hudless_after_draw。
+            // 每条返回路径均显式释放获取到的 COM 指针。
+            bool try_hdr10_mrt_replace_draw(
+                ID3D11DeviceContext *context, bool indexed,
+                OrigDrawCallbackFn orig_draw_fn, void *draw_user)
+            {
+                if (context == nullptr || orig_draw_fn == nullptr || !m_bb_d11 ||
+                    !m_hudless_armed.load(std::memory_order_acquire) ||
+                    !m_hdr10.load(std::memory_order_acquire) ||
+                    !m_fg_active.load(std::memory_order_acquire) ||
+                    m_hdr_overlay_hold_frames.load(std::memory_order_acquire) > 0u)
+                    return false;
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                if (m_ffx_fg_mode)
+                {
+                    // 2026-12-25（Fix #13，防冻纵深守卫）：仅当 Present 侧必然消费 m_hudless_d12/m_ui_d12 时
+                    // 才允许替代写入 m_bb_d11，避免 FG 上下文未就绪时绕过后缓冲写导致画面冻结。
+                    if (m_fg_ctx == nullptr || m_fg_ctx_failed || m_fg_sc_ctx == nullptr ||
+                        m_fg_api.configure == nullptr || m_fg_api.dispatch == nullptr)
+                        return false;
+                }
+#endif
+                const OrigOmSetRenderTargetsFn orig_rt = g_orig_om_set_rt.load(std::memory_order_acquire);
+                const OrigOmSetBlendStateFn orig_bs = g_orig_om_set_blend.load(std::memory_order_acquire);
+                if (orig_rt == nullptr || orig_bs == nullptr)
+                    return false;
+
+                if (!m_hudless_d11[0] || !m_hudless_rtv[0] || !m_hudless_yflip_ps || !m_mrt_opaque_bs)
+                    (void)ensure_hudless_ring_locked(m_display_w, m_display_h, m_real_format);
+                if (!m_hudless_d11[0] || !m_hudless_rtv[0] || !m_hudless_yflip_ps || !m_mrt_opaque_bs)
+                    return false;
+                if (m_cb.enable_separate_ui && !m_ui_ring_ready)
+                    (void)ensure_hdr_ui_ring_locked(m_display_w, m_display_h);
+
+                ID3D11ShaderResourceView *ps_srvs[2] = { nullptr, nullptr };
+                context->PSGetShaderResources(0, 2, ps_srvs);
+                ID3D11ShaderResourceView *srv0 = ps_srvs[0];
+                ID3D11ShaderResourceView *srv1 = ps_srvs[1];
+
+                bool match_srv1 = false;
+                DXGI_FORMAT logged_srv1_fmt = DXGI_FORMAT_UNKNOWN;
+                if (srv1 != nullptr)
+                {
+                    // 2026-12-25（Perf #32）：2 槽乒乓 SRV 指针缓存（不持强引用，仅比对当前帧实得指针身份），
+                    // 命中时跳过每帧 GetResource/QueryInterface/GetDesc/Release 5 次 COM 虚调。
+                    bool cache_hit = false;
+                    for (const HdrSrv1CacheEntry &e : m_hdr_srv1_cache)
+                    {
+                        if (e.srv != nullptr && e.srv == srv1)
+                        {
+                            match_srv1 = e.match;
+                            logged_srv1_fmt = e.fmt;
+                            cache_hit = true;
+                            break;
+                        }
+                    }
+                    if (!cache_hit)
+                    {
                         ID3D11Resource *sr1 = nullptr;
                         srv1->GetResource(&sr1);
                         if (sr1 != nullptr)
@@ -763,146 +1380,357 @@ void main(uint3 tid : SV_DispatchThreadID)
                                 D3D11_TEXTURE2D_DESC td {};
                                 t2->GetDesc(&td);
                                 match_srv1 = (td.Width == m_display_w && td.Height == m_display_h);
+                                logged_srv1_fmt = td.Format;
                                 t2->Release();
                             }
                             sr1->Release();
                         }
-
-                        bool match_srv0 = false;
-                        bool srv0_is_srgb = false;
-                        if (match_srv1 && srv0 != nullptr && m_cb.enable_separate_ui &&
-                            m_ui_ring_ready && m_hudless_ui_yflip_cs &&
-                            m_ui_uav[slot] && m_ui_d12[slot] && m_ui_cb)
-                        {
-                            ID3D11Resource *sr0 = nullptr;
-                            srv0->GetResource(&sr0);
-                            if (sr0 != nullptr)
-                            {
-                                ID3D11Texture2D *t0 = nullptr;
-                                if (SUCCEEDED(sr0->QueryInterface(IID_PPV_ARGS(&t0))) && t0 != nullptr)
-                                {
-                                    D3D11_TEXTURE2D_DESC td0 {};
-                                    t0->GetDesc(&td0);
-                                    const bool fmt_ok =
-                                        (td0.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS ||
-                                         td0.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
-                                         td0.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
-                                         td0.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS ||
-                                         td0.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
-                                         td0.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
-                                    match_srv0 = (td0.Width == m_display_w && td0.Height == m_display_h && fmt_ok);
-                                    t0->Release();
-                                }
-                                sr0->Release();
-                            }
-                            if (match_srv0)
-                            {
-                                D3D11_SHADER_RESOURCE_VIEW_DESC sd0 {};
-                                srv0->GetDesc(&sd0);
-                                logged_ui_fmt = sd0.Format;
-                                srv0_is_srgb = (sd0.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
-                                                sd0.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
-                            }
-                        }
-
-                        if (match_srv1 && match_srv0)
-                        {
-                            const int hdr10_i = 1;
-                            const int srgb_i = srv0_is_srgb ? 1 : 0;
-                            if (hdr10_i != m_ui_cb_hdr10 || srgb_i != m_ui_cb_srgb)
-                            {
-                                const float cb_data[4] = {
-                                    1.0f,
-                                    srgb_i ? 1.0f : 0.0f,
-                                    203.0f / 10000.0f,
-                                    0.0f
-                                };
-                                context->UpdateSubresource(m_ui_cb.Get(), 0, nullptr, cb_data, 0, 0);
-                                m_ui_cb_hdr10 = hdr10_i;
-                                m_ui_cb_srgb = srgb_i;
-                            }
-
-                            ID3D11ComputeShader *old_cs = nullptr;
-                            ID3D11ShaderResourceView *old_srvs[2] = { nullptr, nullptr };
-                            ID3D11UnorderedAccessView *old_uavs[2] = { nullptr, nullptr };
-                            ID3D11Buffer *old_cb0 = nullptr;
-                            context->CSGetShader(&old_cs, nullptr, nullptr);
-                            context->CSGetShaderResources(0, 2, old_srvs);
-                            context->CSGetUnorderedAccessViews(0, 2, old_uavs);
-                            context->CSGetConstantBuffers(0, 1, &old_cb0);
-
-                            ID3D11ShaderResourceView *in_srvs[2] = { srv1, srv0 };
-                            ID3D11UnorderedAccessView *out_uavs[2] = { m_hudless_uav[slot].Get(), m_ui_uav[slot].Get() };
-                            ID3D11Buffer *cb0 = m_ui_cb.Get();
-                            context->CSSetShader(m_hudless_ui_yflip_cs.Get(), nullptr, 0);
-                            context->CSSetConstantBuffers(0, 1, &cb0);
-                            context->CSSetShaderResources(0, 2, in_srvs);
-                            context->CSSetUnorderedAccessViews(0, 2, out_uavs, nullptr);
-                            context->Dispatch((m_display_w + 7u) / 8u, (m_display_h + 7u) / 8u, 1u);
-
-                            ID3D11UnorderedAccessView *null_uavs[2] = { nullptr, nullptr };
-                            ID3D11ShaderResourceView *null_srvs[2] = { nullptr, nullptr };
-                            context->CSSetUnorderedAccessViews(0, 2, null_uavs, nullptr);
-                            context->CSSetShaderResources(0, 2, null_srvs);
-                            context->CSSetConstantBuffers(0, 1, &old_cb0);
-                            context->CSSetShader(old_cs, nullptr, 0);
-                            context->CSSetShaderResources(0, 2, old_srvs);
-                            context->CSSetUnorderedAccessViews(0, 2, old_uavs, nullptr);
-                            if (old_cb0 != nullptr)
-                                old_cb0->Release();
-                            if (old_uavs[0] != nullptr)
-                                old_uavs[0]->Release();
-                            if (old_uavs[1] != nullptr)
-                                old_uavs[1]->Release();
-                            if (old_srvs[0] != nullptr)
-                                old_srvs[0]->Release();
-                            if (old_srvs[1] != nullptr)
-                                old_srvs[1]->Release();
-                            if (old_cs != nullptr)
-                                old_cs->Release();
-
-                            used_srv1_yflip = true;
-                            used_srv0_ui = true;
-                        }
-                        else if (match_srv1)
-                        {
-                            ID3D11ComputeShader *old_cs = nullptr;
-                            ID3D11ShaderResourceView *old_srv0 = nullptr;
-                            ID3D11UnorderedAccessView *old_uav0 = nullptr;
-                            context->CSGetShader(&old_cs, nullptr, nullptr);
-                            context->CSGetShaderResources(0, 1, &old_srv0);
-                            context->CSGetUnorderedAccessViews(0, 1, &old_uav0);
-
-                            ID3D11ShaderResourceView *in_srvs[1] = { srv1 };
-                            ID3D11UnorderedAccessView *out_uavs[1] = { m_hudless_uav[slot].Get() };
-                            context->CSSetShader(m_hudless_yflip_cs.Get(), nullptr, 0);
-                            context->CSSetShaderResources(0, 1, in_srvs);
-                            context->CSSetUnorderedAccessViews(0, 1, out_uavs, nullptr);
-                            context->Dispatch((m_display_w + 7u) / 8u, (m_display_h + 7u) / 8u, 1u);
-
-                            ID3D11UnorderedAccessView *null_uav[1] = { nullptr };
-                            ID3D11ShaderResourceView *null_srv[1] = { nullptr };
-                            context->CSSetUnorderedAccessViews(0, 1, null_uav, nullptr);
-                            context->CSSetShaderResources(0, 1, null_srv);
-                            context->CSSetShader(old_cs, nullptr, 0);
-                            context->CSSetShaderResources(0, 1, &old_srv0);
-                            context->CSSetUnorderedAccessViews(0, 1, &old_uav0, nullptr);
-                            if (old_uav0 != nullptr)
-                                old_uav0->Release();
-                            if (old_srv0 != nullptr)
-                                old_srv0->Release();
-                            if (old_cs != nullptr)
-                                old_cs->Release();
-                            used_srv1_yflip = true;
-                        }
+                        HdrSrv1CacheEntry &e =
+                            m_hdr_srv1_cache[m_hdr_srv1_cache_cursor++ & 1u];
+                        e.srv = srv1;
+                        e.match = match_srv1;
+                        e.fmt = logged_srv1_fmt;
                     }
+                }
+                if (!match_srv1)
+                {
                     if (srv0 != nullptr)
                         srv0->Release();
                     if (srv1 != nullptr)
                         srv1->Release();
+                    return false;
                 }
 
-                // SDR 独立 UI 重定向：3D blit 刚写完 m_bb_d11，切到清零的离屏 UI RT 承接后续所有 2D UI。
+                bool match_srv0 = false;
+                bool srv0_is_srgb = false;
+                DXGI_FORMAT logged_ui_fmt = DXGI_FORMAT_UNKNOWN;
+                if (srv0 != nullptr && m_cb.enable_separate_ui &&
+                    m_ui_ring_ready && m_hudless_ui_mrt_ps && m_ui_cb)
+                {
+                    // 2026-12-25（Perf #32）：2 槽乒乓 UI SRV 指针缓存，命中跳过每帧 7 次 COM 虚调。
+                    bool cache_hit = false;
+                    for (const HdrSrv0CacheEntry &e : m_hdr_srv0_cache)
+                    {
+                        if (e.srv != nullptr && e.srv == srv0)
+                        {
+                            match_srv0 = e.match;
+                            srv0_is_srgb = e.is_srgb;
+                            logged_ui_fmt = e.fmt;
+                            cache_hit = true;
+                            break;
+                        }
+                    }
+                    if (!cache_hit)
+                    {
+                        ID3D11Resource *sr0 = nullptr;
+                        srv0->GetResource(&sr0);
+                        if (sr0 != nullptr)
+                        {
+                            ID3D11Texture2D *t0 = nullptr;
+                            if (SUCCEEDED(sr0->QueryInterface(IID_PPV_ARGS(&t0))) && t0 != nullptr)
+                            {
+                                D3D11_TEXTURE2D_DESC td0 {};
+                                t0->GetDesc(&td0);
+                                const bool fmt_ok =
+                                    (td0.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS ||
+                                     td0.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+                                     td0.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+                                     td0.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS ||
+                                     td0.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                                     td0.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+                                match_srv0 = (td0.Width == m_display_w && td0.Height == m_display_h && fmt_ok);
+                                t0->Release();
+                            }
+                            sr0->Release();
+                        }
+                        if (match_srv0)
+                        {
+                            D3D11_SHADER_RESOURCE_VIEW_DESC sd0 {};
+                            srv0->GetDesc(&sd0);
+                            logged_ui_fmt = sd0.Format;
+                            srv0_is_srgb = (sd0.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+                                            sd0.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+                        }
+                        HdrSrv0CacheEntry &e =
+                            m_hdr_srv0_cache[m_hdr_srv0_cache_cursor++ & 1u];
+                        e.srv = srv0;
+                        e.match = match_srv0;
+                        e.is_srgb = srv0_is_srgb;
+                        e.fmt = logged_ui_fmt;
+                    }
+                }
+
+                const std::size_t slot = static_cast<std::size_t>(m_hudless_cursor++ % k_hudless_ring);
+                const UINT64 slot_v2 = m_hudless_slot_v2[slot].load(std::memory_order_acquire);
+                if (slot_v2 != 0 && m_fence12_d12 && m_fence11_d12 && m_d11_ctx4 &&
+                    m_fence12_d12->GetCompletedValue() < slot_v2)
+                {
+                    (void)m_d11_ctx4->Wait(m_fence11_d12.Get(), slot_v2);
+                }
+
+                if (match_srv1 && match_srv0 && m_hudless_rtv[slot] &&
+                    m_ui_rtv[slot] && m_ui_d12[slot])
+                {
+                    // 2026-12-24（Perf #29 + Fix #11）：b0/b13 不重新绑定（原生 PS 槽位已绑定），
+                    // 仅探活 Buffer 尺寸以设置 UiParams 标志位，随后立即释放。
+                    // 2026-12-25（Perf #32）：cb0/cb13 指针缓存，命中跳过每帧 GetDesc。
+                    ID3D11Buffer *ps_cb0 = nullptr;
+                    ID3D11Buffer *ps_cb13 = nullptr;
+                    context->PSGetConstantBuffers(0, 1, &ps_cb0);
+                    context->PSGetConstantBuffers(13, 1, &ps_cb13);
+                    bool has_cb0 = false;
+                    if (ps_cb0 != nullptr)
+                    {
+                        if (m_hdr_cached_cb0 != nullptr && ps_cb0 == m_hdr_cached_cb0)
+                        {
+                            has_cb0 = m_hdr_cached_cb0_ok;
+                        }
+                        else
+                        {
+                            D3D11_BUFFER_DESC bd0 {};
+                            ps_cb0->GetDesc(&bd0);
+                            has_cb0 = (bd0.ByteWidth >= 48u);
+                            m_hdr_cached_cb0 = ps_cb0;
+                            m_hdr_cached_cb0_ok = has_cb0;
+                        }
+                        ps_cb0->Release();
+                    }
+                    bool has_cb13 = false;
+                    if (ps_cb13 != nullptr)
+                    {
+                        if (m_hdr_cached_cb13 != nullptr && ps_cb13 == m_hdr_cached_cb13)
+                        {
+                            has_cb13 = m_hdr_cached_cb13_ok;
+                        }
+                        else
+                        {
+                            D3D11_BUFFER_DESC bd13 {};
+                            ps_cb13->GetDesc(&bd13);
+                            has_cb13 = (bd13.ByteWidth >= 112u);
+                            m_hdr_cached_cb13 = ps_cb13;
+                            m_hdr_cached_cb13_ok = has_cb13;
+                        }
+                        ps_cb13->Release();
+                    }
+
+                    const int hdr10_i = 1;
+                    const int srgb_i = srv0_is_srgb ? 1 : 0;
+                    const int cb_flags_i = (has_cb0 ? 1 : 0) | (has_cb13 ? 2 : 0);
+                    if (hdr10_i != m_ui_cb_hdr10 || srgb_i != m_ui_cb_srgb ||
+                        cb_flags_i != m_ui_cb_flags)
+                    {
+                        const float cb_data[4] = {
+                            1.0f,
+                            srgb_i ? 1.0f : 0.0f,
+                            has_cb0 ? 1.0f : 0.0f,
+                            has_cb13 ? 1.0f : 0.0f
+                        };
+                        context->UpdateSubresource(m_ui_cb.Get(), 0, nullptr, cb_data, 0, 0);
+                        m_ui_cb_hdr10 = hdr10_i;
+                        m_ui_cb_srgb = srgb_i;
+                        m_ui_cb_flags = cb_flags_i;
+                    }
+
+                    ID3D11PixelShader *old_ps = nullptr;
+                    context->PSGetShader(&old_ps, nullptr, nullptr);
+                    ID3D11Buffer *old_cb12 = nullptr;
+                    context->PSGetConstantBuffers(12u, 1u, &old_cb12);
+                    ID3D11RenderTargetView *old_rtvs[2] = { nullptr, nullptr };
+                    ID3D11DepthStencilView *old_dsv = nullptr;
+                    context->OMGetRenderTargets(2u, old_rtvs, &old_dsv);
+                    ID3D11BlendState *old_bs = nullptr;
+                    FLOAT old_bf[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+                    UINT old_mask = 0xFFFFFFFFu;
+                    context->OMGetBlendState(&old_bs, old_bf, &old_mask);
+
+                    // 2026-12-25（Perf #32）：回退 Perf #31，恢复 Fix #12 单遍 2-RTV MRT（省去 ClearRenderTargetView + 第二遍全屏光栅 + RTV 切换）。
+                    ID3D11RenderTargetView *mrt_rtvs[2] = {
+                        m_hudless_rtv[slot].Get(), m_ui_rtv[slot].Get()
+                    };
+                    orig_rt(context, 2u, mrt_rtvs, nullptr);
+                    const FLOAT opaque_bf[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+                    orig_bs(context, m_mrt_opaque_bs.Get(), opaque_bf, 0xFFFFFFFFu);
+                    context->PSSetShader(m_hudless_ui_mrt_ps.Get(), nullptr, 0);
+                    ID3D11Buffer *ui_cb_ptr = m_ui_cb.Get();
+                    context->PSSetConstantBuffers(12u, 1u, &ui_cb_ptr);
+
+                    orig_draw_fn(context, draw_user);
+
+                    context->PSSetConstantBuffers(12u, 1u, &old_cb12);
+                    context->PSSetShader(old_ps, nullptr, 0);
+                    orig_bs(context, old_bs, old_bf, old_mask);
+                    const UINT old_rt_count =
+                        (old_rtvs[0] != nullptr) ? ((old_rtvs[1] != nullptr) ? 2u : 1u) : 0u;
+                    orig_rt(context, old_rt_count,
+                            (old_rt_count != 0u) ? old_rtvs : nullptr, old_dsv);
+                    if (old_cb12 != nullptr)
+                        old_cb12->Release();
+                    if (old_ps != nullptr)
+                        old_ps->Release();
+                    if (old_bs != nullptr)
+                        old_bs->Release();
+                    if (old_rtvs[0] != nullptr)
+                        old_rtvs[0]->Release();
+                    if (old_rtvs[1] != nullptr)
+                        old_rtvs[1]->Release();
+                    if (old_dsv != nullptr)
+                        old_dsv->Release();
+                    if (srv0 != nullptr)
+                        srv0->Release();
+                    if (srv1 != nullptr)
+                        srv1->Release();
+
+                    {
+                        std::lock_guard<std::mutex> fg_lock(m_fg_stage_mutex);
+                        m_staged_fg.hudless = m_hudless_d12[slot];
+                        m_staged_fg.hudless_format = m_real_format;
+                        m_staged_fg.ui = m_ui_d12[slot];
+                        m_staged_fg.ui_format = m_ui_ring_format;
+                        // 2026-12-25（Fix #12）：k_hudless_ui_mrt_ps_hlsl 输出预乘 Alpha（c_pq + a_pq），
+                        // 配合 FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_USE_PREMUL_ALPHA 消除半透明 UI 二次乘 Alpha 发黑，
+                        // 并保留 ui.a == 1 && rgb > 0 的纯加法光晕。
+                        m_staged_fg.ui_premul_alpha = true;
+                        m_staged_fg.ui_scene_in_hudless = true;
+                        m_staged_fg.hudless_slot = static_cast<std::uint32_t>(slot);
+                        m_staged_fg.display_width = m_display_w;
+                        m_staged_fg.display_height = m_display_h;
+                    }
+                    m_hudless_armed.store(false, std::memory_order_release);
+                    m_hdr_post_capture_bb_dirty.store(false, std::memory_order_relaxed);
+                    m_hdr_post_capture_watch.store(true, std::memory_order_release);
+                    m_hudless_miss_frames = 0;
+                    if (m_cb.log && m_hudless_cap_logs < 3)
+                    {
+                        ++m_hudless_cap_logs;
+                        m_cb.log(std::string("d3d12_proxy_hudless captured n=") +
+                                 std::to_string(m_hudless_cap_logs) +
+                                 " api=" + (indexed ? "ix" : "dr") +
+                                 " mode=srv1_ui_mrt" +
+                                 " slot=" + std::to_string(slot) +
+                                 " size=" + std::to_string(m_display_w) + "x" +
+                                 std::to_string(m_display_h) +
+                                 " fmt=" + std::to_string(static_cast<unsigned>(m_real_format)) +
+                                 " ui_fmt=" + std::to_string(static_cast<unsigned>(logged_ui_fmt)) +
+                                 " srv1_fmt=" + std::to_string(static_cast<unsigned>(logged_srv1_fmt)) +
+                                 " cb0=" + std::to_string(has_cb0 ? 1 : 0) +
+                                 " cb13=" + std::to_string(has_cb13 ? 1 : 0));
+                    }
+                    return true;
+                }
+
+                if (match_srv1 && m_hudless_yflip_ps && m_hudless_rtv[slot])
+                {
+                    orig_draw_fn(context, draw_user);
+
+                    ID3D11PixelShader *old_ps = nullptr;
+                    context->PSGetShader(&old_ps, nullptr, nullptr);
+                    ID3D11RenderTargetView *old_rtv0 = nullptr;
+                    ID3D11DepthStencilView *old_dsv = nullptr;
+                    context->OMGetRenderTargets(1u, &old_rtv0, &old_dsv);
+                    ID3D11BlendState *old_bs = nullptr;
+                    FLOAT old_bf[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+                    UINT old_mask = 0xFFFFFFFFu;
+                    context->OMGetBlendState(&old_bs, old_bf, &old_mask);
+
+                    ID3D11RenderTargetView *rtv = m_hudless_rtv[slot].Get();
+                    orig_rt(context, 1u, &rtv, nullptr);
+                    const FLOAT opaque_bf[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+                    orig_bs(context, m_mrt_opaque_bs.Get(), opaque_bf, 0xFFFFFFFFu);
+                    context->PSSetShader(m_hudless_yflip_ps.Get(), nullptr, 0);
+
+                    orig_draw_fn(context, draw_user);
+
+                    orig_rt(context, 1u, &old_rtv0, old_dsv);
+                    orig_bs(context, old_bs, old_bf, old_mask);
+                    context->PSSetShader(old_ps, nullptr, 0);
+                    if (old_bs != nullptr)
+                        old_bs->Release();
+                    if (old_dsv != nullptr)
+                        old_dsv->Release();
+                    if (old_rtv0 != nullptr)
+                        old_rtv0->Release();
+                    if (old_ps != nullptr)
+                        old_ps->Release();
+                    if (srv0 != nullptr)
+                        srv0->Release();
+                    if (srv1 != nullptr)
+                        srv1->Release();
+
+                    {
+                        std::lock_guard<std::mutex> fg_lock(m_fg_stage_mutex);
+                        m_staged_fg.hudless = m_hudless_d12[slot];
+                        m_staged_fg.hudless_format = m_real_format;
+                        m_staged_fg.ui.Reset();
+                        m_staged_fg.ui_format = DXGI_FORMAT_UNKNOWN;
+                        m_staged_fg.ui_premul_alpha = false;
+                        m_staged_fg.ui_scene_in_hudless = false;
+                        m_staged_fg.hudless_slot = static_cast<std::uint32_t>(slot);
+                        m_staged_fg.display_width = m_display_w;
+                        m_staged_fg.display_height = m_display_h;
+                    }
+                    m_hudless_armed.store(false, std::memory_order_release);
+                    m_hdr_post_capture_watch.store(false, std::memory_order_relaxed);
+                    m_hudless_miss_frames = 0;
+                    if (m_cb.log && m_hudless_cap_logs < 3)
+                    {
+                        ++m_hudless_cap_logs;
+                        m_cb.log(std::string("d3d12_proxy_hudless captured n=") +
+                                 std::to_string(m_hudless_cap_logs) +
+                                 " api=" + (indexed ? "ix" : "dr") +
+                                 " mode=srv1_yflip_ps" +
+                                 " slot=" + std::to_string(slot) +
+                                 " size=" + std::to_string(m_display_w) + "x" +
+                                 std::to_string(m_display_h) +
+                                 " fmt=" + std::to_string(static_cast<unsigned>(m_real_format)) +
+                                 " srv1_fmt=" + std::to_string(static_cast<unsigned>(logged_srv1_fmt)));
+                    }
+                    return true;
+                }
+
+                if (srv0 != nullptr)
+                    srv0->Release();
+                if (srv1 != nullptr)
+                    srv1->Release();
+                return false;
+            }
+
+            // 2026-12-23（独立 UI 合成）：在后缓冲合成 draw 刚完成、UI draw 开始前抓取纯 3D / 独立 UI。
+            // 2026-12-24（Perf #29）：HDR10 单遍 MRT 路径已前移至 try_hdr10_mrt_replace_draw；
+            // 此处保留 ReShade overlay 保持期跳过逻辑、SDR sdr_ui_redirect 与 bb_copy 回退。
+            void capture_hudless_after_draw(ID3D11DeviceContext *context, bool indexed)
+            {
+                if (context == nullptr || !m_bb_d11 || !m_hudless_armed.load(std::memory_order_acquire))
+                    return;
+                if (m_hdr10.load(std::memory_order_acquire) &&
+                    m_hdr_overlay_hold_frames.load(std::memory_order_acquire) > 0u)
+                {
+                    {
+                        std::lock_guard<std::mutex> fg_lock(m_fg_stage_mutex);
+                        m_staged_fg.hudless.Reset();
+                        m_staged_fg.hudless_format = DXGI_FORMAT_UNKNOWN;
+                        m_staged_fg.ui.Reset();
+                        m_staged_fg.ui_format = DXGI_FORMAT_UNKNOWN;
+                        m_staged_fg.ui_premul_alpha = false;
+                        m_staged_fg.ui_scene_in_hudless = false;
+                        m_staged_fg.hudless_slot = 0xFFFFFFFFu;
+                    }
+                    m_hudless_armed.store(false, std::memory_order_release);
+                    m_hdr_post_capture_bb_dirty.store(false, std::memory_order_relaxed);
+                    m_hdr_post_capture_watch.store(true, std::memory_order_release);
+                    return;
+                }
+                const std::size_t slot = static_cast<std::size_t>(m_hudless_cursor++ % k_hudless_ring);
+                // 2026-12-24（Perf #9）：按 4 槽环各自守护对应的 D3D12 v2 围栏；
+                // 仅当 4 帧前使用同一槽的 D3D12 拷贝尚未完成时才插入 GPU Wait，避免每帧卡死上一帧 v2。
+                const UINT64 slot_v2 = m_hudless_slot_v2[slot].load(std::memory_order_acquire);
+                if (slot_v2 != 0 && m_fence12_d12 && m_fence11_d12 && m_d11_ctx4 &&
+                    m_fence12_d12->GetCompletedValue() < slot_v2)
+                {
+                    (void)m_d11_ctx4->Wait(m_fence11_d12.Get(), slot_v2);
+                }
+
+                const bool hdr10 = m_hdr10.load(std::memory_order_acquire);
+                bool used_sdr_redirect = false;
                 if (!hdr10 && m_cb.enable_separate_ui && m_sdr_ui_ring_ready &&
                     m_ui_rtv[slot] && m_ui_d12[slot] && m_fg_active.load(std::memory_order_acquire))
                 {
@@ -956,8 +1784,17 @@ void main(uint3 tid : SV_DispatchThreadID)
                     }
                 }
 
-                if (!used_srv1_yflip && !used_sdr_redirect)
+                if (!used_sdr_redirect)
+                {
+                    if (!m_hudless_d11[slot] || !m_hudless_d12[slot])
+                        (void)ensure_hudless_ring_locked(m_display_w, m_display_h, m_real_format);
+                    if (!m_hudless_d11[slot] || !m_hudless_d12[slot])
+                    {
+                        m_hudless_armed.store(false, std::memory_order_release);
+                        return;
+                    }
                     context->CopyResource(m_hudless_d11[slot].Get(), m_bb_d11.Get());
+                }
 
                 {
                     std::lock_guard<std::mutex> fg_lock(m_fg_stage_mutex);
@@ -966,47 +1803,38 @@ void main(uint3 tid : SV_DispatchThreadID)
                         m_staged_fg.hudless.Reset();
                         m_staged_fg.hudless_format = DXGI_FORMAT_UNKNOWN;
                         m_staged_fg.ui = m_ui_d12[slot];
+                        m_staged_fg.ui_format = m_ui_ring_format;
                         m_staged_fg.ui_premul_alpha = true;
                         m_staged_fg.ui_scene_in_hudless = false;
-                    }
-                    else if (used_srv0_ui)
-                    {
-                        m_staged_fg.hudless = m_hudless_d12[slot];
-                        m_staged_fg.hudless_format = m_real_format;
-                        m_staged_fg.ui = m_ui_d12[slot];
-                        m_staged_fg.ui_premul_alpha = false;
-                        m_staged_fg.ui_scene_in_hudless = true;
                     }
                     else
                     {
                         m_staged_fg.hudless = m_hudless_d12[slot];
                         m_staged_fg.hudless_format = m_real_format;
                         m_staged_fg.ui.Reset();
+                        m_staged_fg.ui_format = DXGI_FORMAT_UNKNOWN;
                         m_staged_fg.ui_premul_alpha = false;
                         m_staged_fg.ui_scene_in_hudless = false;
                     }
+                    m_staged_fg.hudless_slot = static_cast<std::uint32_t>(slot);
                     m_staged_fg.display_width = m_display_w;
                     m_staged_fg.display_height = m_display_h;
                 }
                 m_hudless_armed.store(false, std::memory_order_release);
+                m_hdr_post_capture_watch.store(false, std::memory_order_relaxed);
                 m_hudless_miss_frames = 0;
                 if (m_cb.log && m_hudless_cap_logs < 3)
                 {
                     ++m_hudless_cap_logs;
-                    const char *mode_str = used_sdr_redirect ? "sdr_ui_redirect"
-                                         : (used_srv0_ui ? "srv1_ui_sep"
-                                         : (used_srv1_yflip ? "srv1_yflip" : "bb_copy"));
-                    std::string msg = std::string("d3d12_proxy_hudless captured n=") +
-                                      std::to_string(m_hudless_cap_logs) +
-                                      " api=" + (indexed ? "ix" : "dr") +
-                                      " mode=" + mode_str +
-                                      " slot=" + std::to_string(slot) +
-                                      " size=" + std::to_string(m_display_w) + "x" +
-                                      std::to_string(m_display_h) +
-                                      " fmt=" + std::to_string(static_cast<unsigned>(m_real_format));
-                    if (used_srv0_ui)
-                        msg += " ui_fmt=" + std::to_string(static_cast<unsigned>(logged_ui_fmt));
-                    m_cb.log(msg);
+                    const char *mode_str = used_sdr_redirect ? "sdr_ui_redirect" : "bb_copy";
+                    m_cb.log(std::string("d3d12_proxy_hudless captured n=") +
+                             std::to_string(m_hudless_cap_logs) +
+                             " api=" + (indexed ? "ix" : "dr") +
+                             " mode=" + mode_str +
+                             " slot=" + std::to_string(slot) +
+                             " size=" + std::to_string(m_display_w) + "x" +
+                             std::to_string(m_display_h) +
+                             " fmt=" + std::to_string(static_cast<unsigned>(m_real_format)));
                 }
             }
 
@@ -1047,10 +1875,17 @@ void main(uint3 tid : SV_DispatchThreadID)
                 if (!m_d11_ctx || FAILED(m_d11_ctx.As(&m_d11_ctx4)) || !m_d11_ctx4)
                     return E_FAIL;
 
-                if (FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0,
-                                             IID_PPV_ARGS(&m_d12_dev))) ||
+                bool used_d12_bypass = false;
+                const bool want_d12_bypass = (!m_streamline_mode && callbacks.bypass_reshade_d3d12);
+                if (FAILED(create_d3d12_device_maybe_bypass_reshade(
+                        adapter.Get(), want_d12_bypass, &m_d12_dev, used_d12_bypass)) ||
                     !m_d12_dev)
                     return E_FAIL;
+                if (want_d12_bypass && m_cb.log)
+                {
+                    m_cb.log(std::string("d3d12_proxy_d12dev source=") +
+                             (used_d12_bypass ? "device_factory_bypass_reshade" : "standard_fallback"));
+                }
 
                 // 查询 tearing 支持（在 Phase 1 完成，供 d12_desc 与后续建链共用）。
                 bool allow_tearing = false;
@@ -1164,6 +1999,32 @@ void main(uint3 tid : SV_DispatchThreadID)
                             hr = S_OK;
                             if (m_cb.log)
                                 m_cb.log("d3d12_proxy_fg swapchain_ready=1");
+                            // 2026-12-24（Perf #24，低方差对照）：保留 hybrid spin + fence event wait 避免两条
+                            // THREAD_PRIORITY_HIGHEST 100% CPU 自旋等待，同时把 margin/varianceFactor 改回
+                            // AMD 官方低方差默认值（0.1f / 0.1f），验证无边框全屏实时帧时间方差是否收窄。
+                            if (m_fg_api.configure != nullptr)
+                            {
+                                FfxApiSwapchainFramePacingTuning pacing {};
+                                pacing.safetyMarginInMs = 0.1f;
+                                pacing.varianceFactor = 0.1f;
+                                pacing.allowHybridSpin = true;
+                                pacing.hybridSpinTime = 2u;
+                                pacing.allowWaitForSingleObjectOnFence = true;
+                                ffxConfigureDescFrameGenerationSwapChainKeyValueDX12 kv {};
+                                kv.header.type =
+                                    FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_KEYVALUE_DX12;
+                                kv.key = FFX_API_CONFIGURE_FG_SWAPCHAIN_KEY_FRAMEPACINGTUNING;
+                                kv.u64 = 0;
+                                kv.ptr = &pacing;
+                                const ffxReturnCode_t pacing_rc =
+                                    m_fg_api.configure(&m_fg_sc_ctx, &kv.header);
+                                if (m_cb.log)
+                                {
+                                    m_cb.log("d3d12_proxy_fg pacing_tuning rc=" +
+                                             std::to_string(static_cast<int>(pacing_rc)) +
+                                             " margin=0.1 var=0.1 hybrid=1 spin=2 wfso=1");
+                                }
+                            }
                         }
                         else
                         {
@@ -1278,6 +2139,48 @@ void main(uint3 tid : SV_DispatchThreadID)
                 // 2026-12-23（同步 Present）：非 Streamline 路径统一走主线程同步 Present，
                 // m_ffx_fg_mode 仅标识 FFX FG 交换链模式，与 Ffx12Backend 同步超分保证输入/输出同帧对齐。
                 m_ffx_fg_mode = (!m_streamline_mode && m_fg_sc_active);
+                // 2026-12-24（Perf #7，对齐 7645280/2e7c0b9）：FFX FG 模式恢复默认异步 Present 线程；
+                // Perf #6 主线程 CPU 等 v1 实测仅约 280 FPS（已证伪），异步路径已移除 Flush() 与 Present 后 v_post。
+                if (m_ffx_fg_mode)
+                {
+                    m_v1_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                    if (k_enable_ffx_fg_async_present_thread && m_v1_event != nullptr)
+                    {
+                        m_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                        if (m_stop_event != nullptr)
+                        {
+                            m_worker_stop.store(false, std::memory_order_release);
+                            m_worker_busy = false;
+                            m_last_present_hr.store(S_OK, std::memory_order_release);
+                            m_worker_thread = CreateThread(nullptr, 0, &SwapChainProxy::worker_thread_proc,
+                                                           this, 0, nullptr);
+                            if (m_worker_thread != nullptr)
+                            {
+                                (void)SetThreadPriority(m_worker_thread, THREAD_PRIORITY_HIGHEST);
+                                m_async_present_active = true;
+                            }
+                            else
+                            {
+                                CloseHandle(m_stop_event);
+                                m_stop_event = nullptr;
+                            }
+                        }
+                    }
+                    // 2026-12-24（Perf #7）：未启用异步线程（回退 present_sync）时不再保留 m_v1_event/m_stop_event。
+                    if (!m_async_present_active)
+                    {
+                        if (m_v1_event != nullptr)
+                        {
+                            CloseHandle(m_v1_event);
+                            m_v1_event = nullptr;
+                        }
+                        if (m_stop_event != nullptr)
+                        {
+                            CloseHandle(m_stop_event);
+                            m_stop_event = nullptr;
+                        }
+                    }
+                }
                 if (m_cb.log)
                 {
                     m_cb.log("d3d12_proxy_swapchain created size=" +
@@ -1288,15 +2191,37 @@ void main(uint3 tid : SV_DispatchThreadID)
                              std::to_string(static_cast<unsigned>(d12_desc.Format)) +
                              " buffers=" + std::to_string(d12_desc.BufferCount) +
                              " mode=" + (m_streamline_mode ? "streamline" :
-                                         (m_ffx_fg_mode ? "ffx_fg" : "sync")) +
+                                         (m_ffx_fg_mode ? (m_async_present_active ? "ffx_fg_async" : "ffx_fg")
+                                                        : "sync")) +
                              " tearing=" + std::to_string(allow_tearing ? 1 : 0) +
                              " fs=" + std::to_string(m_fullscreen.load(std::memory_order_acquire) ? 1 : 0) +
                              " req_se=" + std::to_string(static_cast<unsigned>(req_desc->SwapEffect)) +
                              " req_flags=" + std::to_string(req_desc->Flags));
                 }
-                // 2026-12-23（同步 Present 修复 1 帧错位）：非 Streamline 路径同样在主线程同步 Present，
-                // 不再启动后台呈现线程，避免下一帧 EvaluateFeature(N+1) 抢跑 Present(N)。
+                // 2026-12-23（同步 Present 修复 1 帧错位）：非 Streamline 且非 FFX FG 路径仍在主线程同步 Present；
+                // 2026-12-24（Perf #7）：FFX FG 默认启用异步 Present 线程（对齐 7645280），仅开关为 false 时回退 present_sync。
                 m_streamline_ready = m_streamline_mode;
+                // 2026-12-25（Feat #1）：AMD Anti-Lag 2 DX12 初始化（非 Streamline 且启用时）。
+                // m_real_sc 与 m_fg_sc_active 此时均已确定，成功后通过 SetPrivateData 将上下文绑定给 FFX 交换链，
+                // FFX presenterThread 会在真实帧/插帧呈现前自动调用 SetFrameGenFrameType。
+                if (!m_streamline_mode && m_cb.enable_antilag2 && m_d12_dev && m_real_sc)
+                {
+                    const char *al2_diag = "skipped";
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                    const bool al2_bind_fg = m_fg_sc_active;
+#else
+                    const bool al2_bind_fg = false;
+#endif
+                    const bool al2_ok = amd_antilag2::dx12_init(
+                        m_al2_dx12, m_d12_dev.Get(), m_real_sc.Get(),
+                        al2_bind_fg, m_cb.antilag2_max_fps, &al2_diag);
+                    if (m_cb.log)
+                    {
+                        m_cb.log(std::string("d3d12_proxy_antilag2 active=") + (al2_ok ? "1" : "0") +
+                                 " api=dx12 " + (al2_diag != nullptr ? al2_diag : "unknown") +
+                                 " max_fps=" + std::to_string(m_cb.antilag2_max_fps));
+                    }
+                }
                 m_init_ok = true;
                 {
                     std::lock_guard<std::mutex> lc(g_active_proxy_lifecycle_mutex);
@@ -1334,6 +2259,7 @@ void main(uint3 tid : SV_DispatchThreadID)
                 }
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
+                    stop_present_thread_locked();
                     (void)wait_idle_locked();
                 }
                 if (m_streamline_mode && m_streamline_ready &&
@@ -1401,6 +2327,17 @@ void main(uint3 tid : SV_DispatchThreadID)
             // ---- IDXGIObject ----
             HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID name, UINT data_size, const void *data) override
             {
+                if (m_capturing_reshade_sc.load(std::memory_order_acquire) &&
+                    data_size == sizeof(void *) && data != nullptr)
+                {
+                    void *cand = nullptr;
+                    std::memcpy(&cand, data, sizeof(cand));
+                    if (cand != nullptr && cand != static_cast<void *>(this) &&
+                        is_reshade_com_object(cand))
+                    {
+                        m_captured_reshade_sc = static_cast<IDXGISwapChain1 *>(cand);
+                    }
+                }
                 return m_real_sc ? m_real_sc->SetPrivateData(name, data_size, data) : E_FAIL;
             }
             HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID name, const IUnknown *unk) override
@@ -1450,6 +2387,10 @@ void main(uint3 tid : SV_DispatchThreadID)
                     std::lock_guard<std::mutex> lock(m_mutex);
                     if (m_real_sc)
                     {
+                        drain_present_thread_locked();
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                        wait_fg_presents_locked();
+#endif
                         hr = m_real_sc->SetFullscreenState(fullscreen, target);
                         if (SUCCEEDED(hr))
                             m_fullscreen.store(fullscreen != FALSE, std::memory_order_release);
@@ -1534,10 +2475,12 @@ void main(uint3 tid : SV_DispatchThreadID)
                         UINT real_flags = swap_chain_flags;
                         if (m_allow_tearing)
                             real_flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
-                        release_backbuffers_locked();
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                        // 2026-12-24（Fix #10A）：先排空 FFX 在途呈现并销毁 FG 上下文，再释放旧后缓冲/UI 环，
+                        // 避免 FFX 内部呈现线程仍引用 m_ui_d12/m_real_bbs 时提前释放触发 amdxc64 0xC0000409。
                         destroy_fg_context_locked();
 #endif
+                        release_backbuffers_locked();
                         hr = m_real_sc->ResizeBuffers(
                             real_count, width, height, real_fmt, real_flags);
                         if (SUCCEEDED(hr))
@@ -1579,6 +2522,15 @@ void main(uint3 tid : SV_DispatchThreadID)
                                 }
                             }
                         }
+                        if (m_cb.log)
+                        {
+                            m_cb.log("d3d12_proxy_resize req=" +
+                                     std::to_string(width) + "x" + std::to_string(height) +
+                                     " out=" + std::to_string(post_w) + "x" + std::to_string(post_h) +
+                                     " fmt=" + std::to_string(static_cast<unsigned>(real_fmt)) +
+                                     " flags=" + std::to_string(real_flags) +
+                                     " hr=" + std::to_string(static_cast<long>(hr)));
+                        }
                     }
                 }
                 if (sl && m_cb.streamline.on_state_post != nullptr)
@@ -1600,6 +2552,10 @@ void main(uint3 tid : SV_DispatchThreadID)
                     std::lock_guard<std::mutex> lock(m_mutex);
                     if (m_real_sc)
                     {
+                        drain_present_thread_locked();
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                        wait_fg_presents_locked();
+#endif
                         hr = m_real_sc->ResizeTarget(new_target);
                     }
                 }
@@ -1731,6 +2687,10 @@ void main(uint3 tid : SV_DispatchThreadID)
                     std::lock_guard<std::mutex> lock(m_mutex);
                     if (m_real_sc)
                     {
+                        drain_present_thread_locked();
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                        wait_fg_presents_locked();
+#endif
                         hr = m_real_sc->SetColorSpace1(color_space);
                         if (SUCCEEDED(hr))
                         {
@@ -1752,6 +2712,9 @@ void main(uint3 tid : SV_DispatchThreadID)
                             // 由下次真实 Present 按新 HDR 状态重建一次，避免启动期重复建/毁。
                             if (m_fg_sc_active)
                             {
+                                // 2026-12-24（Perf #5）：HDR 切换可能销毁/重建 FG 上下文，先排空异步 Present 队列。
+                                drain_present_thread_locked();
+                                wait_fg_presents_locked();
                                 if (m_fg_ctx != nullptr && m_fg_ctx_hdr10 != hdr10)
                                     destroy_fg_context_locked();
                                 m_fg_ctx_failed = false;
@@ -1789,6 +2752,10 @@ void main(uint3 tid : SV_DispatchThreadID)
                     std::lock_guard<std::mutex> lock(m_mutex);
                     if (m_real_sc)
                     {
+                        drain_present_thread_locked();
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                        wait_fg_presents_locked();
+#endif
                         hr = m_real_sc->SetHDRMetaData(type, size, metadata);
                     }
                 }
@@ -1813,6 +2780,75 @@ void main(uint3 tid : SV_DispatchThreadID)
             void detach_for_process_exit() noexcept
             {
                 detach_com_on_process_exit();
+            }
+
+            void begin_reshade_sc_capture() noexcept
+            {
+                m_captured_reshade_sc = nullptr;
+                m_capturing_reshade_sc.store(true, std::memory_order_release);
+            }
+
+            IDXGISwapChain1 *end_reshade_sc_capture() noexcept
+            {
+                m_capturing_reshade_sc.store(false, std::memory_order_release);
+                IDXGISwapChain1 *out = m_captured_reshade_sc;
+                m_captured_reshade_sc = nullptr;
+                return out;
+            }
+
+            // 2026-12-24（Perf #25）：从真实交换链父工厂读取 IDXGIFactory2::CreateSwapChainForHwnd（槽 15），
+            // 仅当地址确在 dxgi.dll 内时返回，避免误 Detour 第三方包装层。
+            OrigCreateSwapChainForHwndFn query_raw_dxgi_create_sc_for_hwnd() const noexcept
+            {
+                if (!m_real_sc)
+                    return nullptr;
+                ComPtr<IDXGIFactory2> raw_factory;
+                if (FAILED(m_real_sc->GetParent(IID_PPV_ARGS(&raw_factory))) || !raw_factory)
+                    return nullptr;
+                void **vtbl = *reinterpret_cast<void ***>(raw_factory.Get());
+                if (vtbl == nullptr || vtbl[15] == nullptr)
+                    return nullptr;
+                void *const fn_ptr = vtbl[15];
+                HMODULE dxgi_mod = GetModuleHandleW(L"dxgi.dll");
+                HMODULE fn_mod = nullptr;
+                if (dxgi_mod == nullptr ||
+                    !GetModuleHandleExW(
+                        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                        reinterpret_cast<LPCWSTR>(fn_ptr), &fn_mod) ||
+                    fn_mod != dxgi_mod)
+                {
+                    return nullptr;
+                }
+                return reinterpret_cast<OrigCreateSwapChainForHwndFn>(fn_ptr);
+            }
+
+            bool is_hdr_post_capture_watching() const noexcept
+            {
+                return m_hdr_post_capture_watch.load(std::memory_order_relaxed);
+            }
+
+            void on_real_d11_om_set_render_targets(
+                UINT count, ID3D11RenderTargetView *const *rtvs) noexcept
+            {
+                if (!m_hdr_post_capture_watch.load(std::memory_order_acquire))
+                    return;
+                if (count == 0 || rtvs == nullptr || rtvs[0] == nullptr || !m_bb_d11)
+                    return;
+                // 跳过游戏自身 RTV（例如 ReShade state_block 还原游戏状态时重新绑定 m_cached_bb_rtv）；
+                // 仅当 ReShade 绑定自有 RTV 绘制 Home 菜单或 .fx 特效到 m_bb_d11 时触发回退。
+                if (rtvs[0] == m_cached_bb_rtv)
+                    return;
+                ID3D11Resource *res = nullptr;
+                rtvs[0]->GetResource(&res);
+                const bool is_bb = (res == m_bb_d11.Get());
+                if (res != nullptr)
+                    res->Release();
+                if (is_bb)
+                {
+                    m_hdr_post_capture_bb_dirty.store(true, std::memory_order_release);
+                    m_hdr_post_capture_watch.store(false, std::memory_order_relaxed);
+                }
             }
 
         private:
@@ -1931,7 +2967,9 @@ void main(uint3 tid : SV_DispatchThreadID)
                 // 2026-12-23（Phase 2B 恢复）：HUDLess 纹理格式与交换链 backBufferFormat 完全一致，
                 // 无需额外 B8G8R8A8->R8G8B8A8 格式重映射。
                 m_fg_hudless_expected_fmt = real_fmt;
-                fg_desc.flags = FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED |
+                // 2026-12-24（Perf #4，对齐 7645280）：恢复 FG 异步计算支持标志，由 allowAsyncWorkloads 控制运行期开关。
+                fg_desc.flags = FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT |
+                                FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED |
                                 (hdr10 ? FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE : 0u);
 
                 bool seh_fault = false;
@@ -1959,9 +2997,22 @@ void main(uint3 tid : SV_DispatchThreadID)
                     m_cb.log("d3d12_proxy_fg context_ready=1 size=" +
                              std::to_string(width) + "x" + std::to_string(height) +
                              " fmt=" + std::to_string(static_cast<unsigned>(real_fmt)) +
-                             " hdr10=" + std::to_string(hdr10 ? 1 : 0));
+                             " hdr10=" + std::to_string(hdr10 ? 1 : 0) +
+                             " async=1");
                 }
                 return true;
+            }
+
+            // 2026-12-24（Fix #10A，窗口化↔无边框切换崩溃修复）：排空 FFX 内部呈现与插帧线程的全部在途帧，
+            // 避免 ResizeBuffers / 模式切换 / 销毁期间提前释放 m_ui_d12 或后缓冲触发 amdxc64 0xC0000409。
+            void wait_fg_presents_locked()
+            {
+                if (!m_fg_sc_active || m_fg_sc_ctx == nullptr || m_fg_api.dispatch == nullptr)
+                    return;
+                ffxDispatchDescFrameGenerationSwapChainWaitForPresentsDX12 wait_desc {};
+                wait_desc.header.type =
+                    FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_WAIT_FOR_PRESENTS_DX12;
+                (void)m_fg_api.dispatch(&m_fg_sc_ctx, &wait_desc.header);
             }
 
             // 2026-12-23（独立 UI 合成）：注销已注册的独立 UI 资源，避免交换链在 Resize/Destroy/回退帧持悬空指针。
@@ -1982,24 +3033,32 @@ void main(uint3 tid : SV_DispatchThreadID)
 
             void destroy_fg_context_locked()
             {
-                unregister_fg_ui_locked();
+                wait_fg_presents_locked();
                 if (m_fg_ctx == nullptr)
                 {
+                    unregister_fg_ui_locked();
                     m_fg_configured_enabled = false;
                     m_fg_last_dispatched_frame_id.store(0, std::memory_order_release);
                     return;
                 }
-                // 2026-12-20：按 AMD SDK 关停规范，销毁 FG 上下文前仅在当前已启用时 Configure(enabled=false)
-                // 等待在途任务，避免禁用态重复递增 frameID。
+                // 2026-12-24（Fix #10A）：按 AMD SDK 关停顺序，先等在途呈现排空，再 Configure(enabled=false)
+                // 停用插帧，再注销 UI 资源并再次排空 FFX 呈现与 m_present_queue GPU，最后销毁 FG 上下文。
                 if (m_fg_configured_enabled && m_fg_api.configure != nullptr && m_real_sc)
                 {
                     ffxConfigureDescFrameGeneration cfg {};
                     cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
                     cfg.swapChain = m_real_sc.Get();
+                    cfg.presentCallback = nullptr;
+                    cfg.frameGenerationCallback = nullptr;
+                    cfg.frameGenerationCallbackUserContext = nullptr;
                     cfg.frameGenerationEnabled = false;
+                    cfg.HUDLessColor = FfxApiResource {};
                     cfg.frameID = ++m_fg_frame_id;
                     (void)m_fg_api.configure(&m_fg_ctx, &cfg.header);
                 }
+                unregister_fg_ui_locked();
+                wait_fg_presents_locked();
+                (void)flush_present_queue_gpu_idle_locked();
                 m_fg_configured_enabled = false;
                 m_fg_last_dispatched_frame_id.store(0, std::memory_order_release);
                 if (m_fg_api.destroy != nullptr)
@@ -2069,8 +3128,144 @@ void main(uint3 tid : SV_DispatchThreadID)
                 return SUCCEEDED(open_hr) && f11 != nullptr;
             }
 
+            static DWORD WINAPI worker_thread_proc(LPVOID param)
+            {
+                if (param != nullptr)
+                    static_cast<SwapChainProxy *>(param)->worker_thread_loop();
+                return 0;
+            }
+
+            // 2026-12-24（Perf #5）：FFX FG 异步呈现线程主循环。串行化全部 D3D12 Present 工作，
+            // 不接触 m_mutex，避免主线程渲染被 Present/Dxgkrnl 阻塞。
+            void worker_thread_loop()
+            {
+                for (;;)
+                {
+                    if (g_exiting.load(std::memory_order_acquire))
+                        return;
+                    PresentJob job {};
+                    {
+                        std::unique_lock<std::mutex> qlock(m_queue_mutex);
+                        m_worker_cv.wait(qlock, [this]() {
+                            return m_worker_stop.load(std::memory_order_acquire) || !m_present_jobs.empty();
+                        });
+                        if (m_worker_stop.load(std::memory_order_acquire))
+                            return;
+                        job = std::move(m_present_jobs.front());
+                        m_present_jobs.pop_front();
+                        m_worker_busy = true;
+                    }
+
+                    execute_ffx_fg_present_job(job);
+
+                    // 锁外 notify；若队列已有下一帧则直接接续执行，避免多余睡眠唤醒往返。
+                    for (;;)
+                    {
+                        bool popped_next = false;
+                        {
+                            std::lock_guard<std::mutex> qlock(m_queue_mutex);
+                            if (m_worker_stop.load(std::memory_order_acquire))
+                            {
+                                m_worker_busy = false;
+                                break;
+                            }
+                            if (!m_present_jobs.empty())
+                            {
+                                job = std::move(m_present_jobs.front());
+                                m_present_jobs.pop_front();
+                                popped_next = true;
+                            }
+                            else
+                            {
+                                m_worker_busy = false;
+                            }
+                        }
+                        m_space_cv.notify_all();
+                        if (!popped_next)
+                            break;
+                        execute_ffx_fg_present_job(job);
+                    }
+                    if (m_worker_stop.load(std::memory_order_acquire))
+                        return;
+                }
+            }
+
+            // 2026-12-24（Perf #5）：排空已入队的异步 Present 任务，供 Resize/状态变更/等待空闲/销毁使用。
+            // 调用方必须已持 m_mutex（与 Present 入队路径串行化）。
+            void drain_present_thread_locked()
+            {
+                if (!m_async_present_active)
+                    return;
+                std::unique_lock<std::mutex> qlock(m_queue_mutex);
+                m_space_cv.wait(qlock, [this]() {
+                    return (m_present_jobs.empty() && !m_worker_busy) ||
+                           m_worker_stop.load(std::memory_order_acquire) ||
+                           g_exiting.load(std::memory_order_acquire);
+                });
+            }
+
+            // 2026-12-24（Perf #5）：先置停机标志唤醒线程并回收句柄，再清理未执行任务，
+            // 避免进程退出期 g_exiting 已置位时 worker 直接返回导致 drain 永久死锁。
+            // 调用方必须已持 m_mutex。
+            void stop_present_thread_locked()
+            {
+                if (!m_async_present_active && m_worker_thread == nullptr)
+                {
+                    std::lock_guard<std::mutex> qlock(m_queue_mutex);
+                    m_present_jobs.clear();
+                    return;
+                }
+                HANDLE h = nullptr;
+                {
+                    std::lock_guard<std::mutex> qlock(m_queue_mutex);
+                    m_worker_stop.store(true, std::memory_order_release);
+                    h = m_worker_thread;
+                    m_worker_thread = nullptr;
+                }
+                m_worker_cv.notify_all();
+                m_space_cv.notify_all();
+                if (m_stop_event != nullptr)
+                    SetEvent(m_stop_event);
+                if (h != nullptr)
+                {
+                    WaitForSingleObject(h, 2000);
+                    CloseHandle(h);
+                }
+                m_async_present_active = false;
+                {
+                    std::lock_guard<std::mutex> qlock(m_queue_mutex);
+                    m_present_jobs.clear();
+                }
+            }
+
+            // 2026-12-24（Fix #10A）：Present 前的 job.v2 不覆盖 Present() 期间在 m_present_queue 提交的 GPU 工作；
+            // 在排空异步呈现线程与 FFX 在途呈现后追加一次新围栏 Signal 并等待，确保 m_present_queue GPU 完全空闲。
+            bool flush_present_queue_gpu_idle_locked()
+            {
+                if (!m_present_queue || !m_fence12_d12)
+                    return true;
+                const UINT64 flush_v2 = ++m_d12_fence_val;
+                if (FAILED(m_present_queue->Signal(m_fence12_d12.Get(), flush_v2)))
+                    return false;
+                if (m_fence12_d12->GetCompletedValue() < flush_v2)
+                {
+                    if (m_idle_event == nullptr ||
+                        FAILED(m_fence12_d12->SetEventOnCompletion(flush_v2, m_idle_event)) ||
+                        WaitForSingleObject(m_idle_event, 2000) != WAIT_OBJECT_0)
+                        return false;
+                }
+                return true;
+            }
+
             bool wait_idle_locked()
             {
+                drain_present_thread_locked();
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                wait_fg_presents_locked();
+#endif
+                m_pending_bb_wait_v2.store(0, std::memory_order_release);
+                for (std::atomic<UINT64> &sv : m_hudless_slot_v2)
+                    sv.store(0, std::memory_order_release);
                 if (m_d11_ctx)
                     m_d11_ctx->Flush();
                 if (!m_present_queue || !m_fence12_d11 || !m_fence12_d12)
@@ -2079,43 +3274,49 @@ void main(uint3 tid : SV_DispatchThreadID)
                 {
                     if (m_idle_event == nullptr ||
                         FAILED(m_fence12_d11->SetEventOnCompletion(m_d11_fence_val, m_idle_event)) ||
-                        WaitForSingleObject(m_idle_event, 1000) != WAIT_OBJECT_0)
+                        WaitForSingleObject(m_idle_event, 2000) != WAIT_OBJECT_0)
                         return false;
                 }
-                if (m_fence12_d12->GetCompletedValue() < m_d12_fence_val)
-                {
-                    if (m_idle_event == nullptr ||
-                        FAILED(m_fence12_d12->SetEventOnCompletion(m_d12_fence_val, m_idle_event)) ||
-                        WaitForSingleObject(m_idle_event, 1000) != WAIT_OBJECT_0)
-                        return false;
-                }
-                return true;
+                return flush_present_queue_gpu_idle_locked();
             }
 
             void release_backbuffers_locked()
             {
                 end_sdr_ui_redirect_locked(m_d11_ctx.Get());
+                {
+                    std::lock_guard<std::mutex> fg_lock(m_fg_stage_mutex);
+                    m_staged_fg = {};
+                }
+                m_pending_bb_wait_v2.store(0, std::memory_order_release);
+                m_midframe_seen_this_frame.store(false, std::memory_order_release);
                 m_hudless_enabled.store(false, std::memory_order_release);
                 m_hudless_armed.store(false, std::memory_order_release);
+                m_hdr_post_capture_watch.store(false, std::memory_order_release);
+                m_hdr_post_capture_bb_dirty.store(false, std::memory_order_release);
+                m_hdr_overlay_fallback_logged.store(false, std::memory_order_relaxed);
+                m_hdr_overlay_hold_frames.store(0u, std::memory_order_release);
                 m_bb_rtv_bound.store(false, std::memory_order_release);
                 m_cached_bb_rtv = nullptr;
+                clear_hdr_mrt_caches();
                 m_non_bb_rtv_cache.fill(nullptr);
                 m_non_bb_rtv_cursor = 0;
                 m_non_bb_cache_clear_req.store(false, std::memory_order_release);
                 m_hudless_cursor = 0;
+                for (std::atomic<UINT64> &sv : m_hudless_slot_v2)
+                    sv.store(0, std::memory_order_release);
                 m_ui_ring_ready = false;
                 m_sdr_ui_ring_ready = false;
+                m_ui_ring_format = DXGI_FORMAT_UNKNOWN;
                 m_sdr_ui_orig_bs.Reset();
                 m_sdr_ui_orig_need_shadow = false;
                 m_sdr_ui_shadow_bound = false;
                 m_sdr_ui_bb_bound = false;
                 for (std::size_t i = 0; i < k_hudless_ring; ++i)
                 {
-                    m_hudless_uav[i].Reset();
+                    m_hudless_rtv[i].Reset();
                     m_hudless_d12[i].Reset();
                     m_hudless_d11[i].Reset();
                     m_ui_rtv[i].Reset();
-                    m_ui_uav[i].Reset();
                     m_ui_d12[i].Reset();
                     m_ui_d11[i].Reset();
                 }
@@ -2216,75 +3417,30 @@ void main(uint3 tid : SV_DispatchThreadID)
                 g_active_bb_d11.store(m_bb_d11.Get(), std::memory_order_release);
 
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
-                // 2026-12-23（Phase 2B 恢复）：为异步 FG 创建 4 槽共享 HUD-less 环形纹理（格式严格等于 m_real_format）。
-                // 任一槽创建失败仅 fail-open 关闭 HUD-less，不阻断主交换链。
+                // 2026-12-24（Perf #21）：SDR 独立 UI 模式按需懒建 HUD-less 环（不分配 132 MB m_hudless_*），
+                // 仅 HDR10 / 非独立 UI / SDR UI 环失败时才分配 m_hudless_*。
                 if (m_fg_sc_active && m_cb.enable_hudless)
                 {
                     const DXGI_FORMAT real_fmt = sanitize_swapchain_format(game_fmt);
-                    bool hudless_ok = true;
-                    for (std::size_t i = 0; i < k_hudless_ring; ++i)
+                    const bool sdr_rgba8_bb =
+                        (game_fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+                         game_fmt == DXGI_FORMAT_R8G8B8A8_UNORM);
+                    const bool prefer_sdr_ui_only = m_cb.enable_separate_ui && sdr_rgba8_bb;
+                    bool ready = false;
+                    if (prefer_sdr_ui_only)
                     {
-                        D3D11_TEXTURE2D_DESC hd {};
-                        hd.Width = width;
-                        hd.Height = height;
-                        hd.MipLevels = 1;
-                        hd.ArraySize = 1;
-                        hd.Format = real_fmt;
-                        hd.SampleDesc.Count = 1;
-                        hd.Usage = D3D11_USAGE_DEFAULT;
-                        hd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-                        hd.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
-                        if (FAILED(m_d11_dev->CreateTexture2D(&hd, nullptr, &m_hudless_d11[i])) || !m_hudless_d11[i])
-                        {
-                            hudless_ok = false;
-                            break;
-                        }
-                        D3D11_UNORDERED_ACCESS_VIEW_DESC uav_desc {};
-                        uav_desc.Format = real_fmt;
-                        uav_desc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
-                        if (FAILED(m_d11_dev->CreateUnorderedAccessView(
-                                m_hudless_d11[i].Get(), &uav_desc, &m_hudless_uav[i])) ||
-                            !m_hudless_uav[i])
-                        {
-                            hudless_ok = false;
-                            break;
-                        }
-                        ComPtr<IDXGIResource1> h_res;
-                        if (FAILED(m_hudless_d11[i].As(&h_res)) || !h_res)
-                        {
-                            hudless_ok = false;
-                            break;
-                        }
-                        HANDLE h_handle = nullptr;
-                        if (FAILED(h_res->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &h_handle)) ||
-                            h_handle == nullptr)
-                        {
-                            hudless_ok = false;
-                            break;
-                        }
-                        const HRESULT h_open_hr = m_d12_dev->OpenSharedHandle(
-                            h_handle, IID_PPV_ARGS(&m_hudless_d12[i]));
-                        CloseHandle(h_handle);
-                        if (FAILED(h_open_hr) || !m_hudless_d12[i])
-                        {
-                            hudless_ok = false;
-                            break;
-                        }
+                        ready = ensure_sdr_ui_ring_locked(width, height, game_fmt);
+                        if (!ready)
+                            ready = ensure_hudless_ring_locked(width, height, real_fmt);
                     }
-                    if (hudless_ok)
+                    else
                     {
-                        if (!m_hudless_yflip_cs)
-                        {
-                            ComPtr<ID3DBlob> blob, err;
-                            if (SUCCEEDED(D3DCompile(k_hudless_yflip_hlsl, std::strlen(k_hudless_yflip_hlsl),
-                                                     "hudless_yflip", nullptr, nullptr, "main", "cs_5_0",
-                                                     D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err)) && blob)
-                            {
-                                (void)m_d11_dev->CreateComputeShader(
-                                    blob->GetBufferPointer(), blob->GetBufferSize(),
-                                    nullptr, &m_hudless_yflip_cs);
-                            }
-                        }
+                        ready = ensure_hudless_ring_locked(width, height, real_fmt);
+                        if (ready && m_cb.enable_separate_ui && !sdr_rgba8_bb)
+                            (void)ensure_hdr_ui_ring_locked(width, height);
+                    }
+                    if (ready)
+                    {
                         m_hudless_cursor = 0;
                         m_hudless_miss_frames = 0;
                         m_hudless_miss_logged = false;
@@ -2294,193 +3450,32 @@ void main(uint3 tid : SV_DispatchThreadID)
                         m_hudless_cap_logs = 0;
                         m_non_bb_cache_clear_req.store(true, std::memory_order_release);
                         m_hudless_enabled.store(true, std::memory_order_release);
-
-                        // 2026-12-23（独立 UI 合成）：按交换链格式分配独立 UI 环。
-                        // SDR（RGBA8 UNORM/SRGB）：RTV 共享环承接 3D blit 后的 2D UI draw；
-                        // HDR10（R10G10B10A2）：UAV 共享环 + 双目标 CS 同步翻转并做 203 nit PQ 转码。
-                        if (m_cb.enable_separate_ui)
-                        {
-                            const bool sdr_rgba8_bb =
-                                (game_fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
-                                 game_fmt == DXGI_FORMAT_R8G8B8A8_UNORM);
-                            if (sdr_rgba8_bb)
-                            {
-                                bool sdr_ok = true;
-                                for (std::size_t i = 0; i < k_hudless_ring; ++i)
-                                {
-                                    D3D11_TEXTURE2D_DESC ud {};
-                                    ud.Width = width;
-                                    ud.Height = height;
-                                    ud.MipLevels = 1;
-                                    ud.ArraySize = 1;
-                                    ud.Format = game_fmt;
-                                    ud.SampleDesc.Count = 1;
-                                    ud.Usage = D3D11_USAGE_DEFAULT;
-                                    ud.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-                                    ud.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
-                                    if (FAILED(m_d11_dev->CreateTexture2D(&ud, nullptr, &m_ui_d11[i])) ||
-                                        !m_ui_d11[i])
-                                    {
-                                        sdr_ok = false;
-                                        break;
-                                    }
-                                    if (FAILED(m_d11_dev->CreateRenderTargetView(
-                                            m_ui_d11[i].Get(), nullptr, &m_ui_rtv[i])) || !m_ui_rtv[i])
-                                    {
-                                        sdr_ok = false;
-                                        break;
-                                    }
-                                    ComPtr<IDXGIResource1> u_res;
-                                    if (FAILED(m_ui_d11[i].As(&u_res)) || !u_res)
-                                    {
-                                        sdr_ok = false;
-                                        break;
-                                    }
-                                    HANDLE u_handle = nullptr;
-                                    if (FAILED(u_res->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &u_handle)) ||
-                                        u_handle == nullptr)
-                                    {
-                                        sdr_ok = false;
-                                        break;
-                                    }
-                                    const HRESULT u_open_hr = m_d12_dev->OpenSharedHandle(
-                                        u_handle, IID_PPV_ARGS(&m_ui_d12[i]));
-                                    CloseHandle(u_handle);
-                                    if (FAILED(u_open_hr) || !m_ui_d12[i])
-                                    {
-                                        sdr_ok = false;
-                                        break;
-                                    }
-                                }
-                                if (sdr_ok)
-                                {
-                                    m_sdr_ui_ring_ready = true;
-                                }
-                                else
-                                {
-                                    for (std::size_t i = 0; i < k_hudless_ring; ++i)
-                                    {
-                                        m_ui_rtv[i].Reset();
-                                        m_ui_d12[i].Reset();
-                                        m_ui_d11[i].Reset();
-                                    }
-                                    m_sdr_ui_ring_ready = false;
-                                }
-                            }
-                            else
-                            {
-                                bool ui_ok = true;
-                                for (std::size_t i = 0; i < k_hudless_ring; ++i)
-                                {
-                                    D3D11_TEXTURE2D_DESC ud {};
-                                    ud.Width = width;
-                                    ud.Height = height;
-                                    ud.MipLevels = 1;
-                                    ud.ArraySize = 1;
-                                    ud.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-                                    ud.SampleDesc.Count = 1;
-                                    ud.Usage = D3D11_USAGE_DEFAULT;
-                                    ud.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-                                    ud.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
-                                    if (FAILED(m_d11_dev->CreateTexture2D(&ud, nullptr, &m_ui_d11[i])) ||
-                                        !m_ui_d11[i])
-                                    {
-                                        ui_ok = false;
-                                        break;
-                                    }
-                                    D3D11_UNORDERED_ACCESS_VIEW_DESC u_uav_desc {};
-                                    u_uav_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-                                    u_uav_desc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
-                                    if (FAILED(m_d11_dev->CreateUnorderedAccessView(
-                                            m_ui_d11[i].Get(), &u_uav_desc, &m_ui_uav[i])) || !m_ui_uav[i])
-                                    {
-                                        ui_ok = false;
-                                        break;
-                                    }
-                                    ComPtr<IDXGIResource1> u_res;
-                                    if (FAILED(m_ui_d11[i].As(&u_res)) || !u_res)
-                                    {
-                                        ui_ok = false;
-                                        break;
-                                    }
-                                    HANDLE u_handle = nullptr;
-                                    if (FAILED(u_res->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &u_handle)) ||
-                                        u_handle == nullptr)
-                                    {
-                                        ui_ok = false;
-                                        break;
-                                    }
-                                    const HRESULT u_open_hr = m_d12_dev->OpenSharedHandle(
-                                        u_handle, IID_PPV_ARGS(&m_ui_d12[i]));
-                                    CloseHandle(u_handle);
-                                    if (FAILED(u_open_hr) || !m_ui_d12[i])
-                                    {
-                                        ui_ok = false;
-                                        break;
-                                    }
-                                }
-                                if (ui_ok && !m_hudless_ui_yflip_cs)
-                                {
-                                    ComPtr<ID3DBlob> blob, err;
-                                    if (SUCCEEDED(D3DCompile(k_hudless_ui_yflip_hlsl,
-                                                             std::strlen(k_hudless_ui_yflip_hlsl),
-                                                             "hudless_ui_yflip", nullptr, nullptr, "main", "cs_5_0",
-                                                             D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err)) &&
-                                        blob)
-                                    {
-                                        (void)m_d11_dev->CreateComputeShader(
-                                            blob->GetBufferPointer(), blob->GetBufferSize(),
-                                            nullptr, &m_hudless_ui_yflip_cs);
-                                    }
-                                    if (!m_hudless_ui_yflip_cs)
-                                        ui_ok = false;
-                                }
-                                if (ui_ok && !m_ui_cb)
-                                {
-                                    D3D11_BUFFER_DESC cbd {};
-                                    cbd.ByteWidth = 16;
-                                    cbd.Usage = D3D11_USAGE_DEFAULT;
-                                    cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-                                    const float cb_init[4] = { 0.0f, 0.0f, 203.0f / 10000.0f, 0.0f };
-                                    D3D11_SUBRESOURCE_DATA init_data { cb_init, 0, 0 };
-                                    if (FAILED(m_d11_dev->CreateBuffer(&cbd, &init_data, &m_ui_cb)) || !m_ui_cb)
-                                        ui_ok = false;
-                                    m_ui_cb_hdr10 = -1;
-                                    m_ui_cb_srgb = -1;
-                                }
-                                if (ui_ok)
-                                {
-                                    m_ui_ring_ready = true;
-                                }
-                                else
-                                {
-                                    for (std::size_t i = 0; i < k_hudless_ring; ++i)
-                                    {
-                                        m_ui_uav[i].Reset();
-                                        m_ui_d12[i].Reset();
-                                        m_ui_d11[i].Reset();
-                                    }
-                                    m_ui_ring_ready = false;
-                                }
-                            }
-                        }
                         if (m_cb.log)
                         {
-                            m_cb.log("d3d12_proxy_hudless ready=1 slots=" + std::to_string(k_hudless_ring) +
+                            m_cb.log("d3d12_proxy_hudless ready=1 slots=" +
+                                     std::to_string(k_hudless_ring) +
                                      " ui_sep_hdr=" + std::to_string(m_ui_ring_ready ? 1 : 0) +
                                      " ui_sep_sdr=" + std::to_string(m_sdr_ui_ring_ready ? 1 : 0) +
-                                     " size=" + std::to_string(width) + "x" + std::to_string(height) +
-                                     " fmt=" + std::to_string(static_cast<unsigned>(real_fmt)));
+                                     " hudless_alloc=" + std::to_string(m_hudless_d11[0] ? 1 : 0) +
+                                     " size=" + std::to_string(width) + "x" +
+                                     std::to_string(height) +
+                                     " fmt=" +
+                                     std::to_string(static_cast<unsigned>(real_fmt)));
                         }
                     }
                     else
                     {
                         for (std::size_t i = 0; i < k_hudless_ring; ++i)
                         {
-                            m_hudless_uav[i].Reset();
+                            m_hudless_rtv[i].Reset();
                             m_hudless_d12[i].Reset();
                             m_hudless_d11[i].Reset();
+                            m_ui_rtv[i].Reset();
+                            m_ui_d12[i].Reset();
+                            m_ui_d11[i].Reset();
                         }
+                        m_ui_ring_ready = false;
+                        m_sdr_ui_ring_ready = false;
                         m_hudless_enabled.store(false, std::memory_order_release);
                     }
                 }
@@ -2585,6 +3580,600 @@ void main(uint3 tid : SV_DispatchThreadID)
             }
 #endif
 
+            // 2026-12-24（Perf #5，对齐 2e7c0b9）：FFX FG 异步工作线程体。
+            // 该函数只由 worker_thread_loop 串行调用，绝不获取 m_mutex；其他主线程状态变更均先
+            // drain_present_thread_locked() 排空队列后才动 m_slots/m_real_sc/m_fg_*。
+            void execute_ffx_fg_present_job(const PresentJob &job)
+            {
+                // 2026-12-24（Perf #7，对齐 7645280）：RAII 守卫保证任何提前返回路径下 v2 都会在 Present 前被
+                // m_present_queue（队列优先，失败兜底直接 m_fence12_d12）Signal；Present() 返回后不再触碰 m_present_queue。
+                bool signaled_v2 = false;
+                struct V2SignalGuard
+                {
+                    SwapChainProxy *self;
+                    const PresentJob *job_ptr;
+                    bool *flag;
+                    ~V2SignalGuard()
+                    {
+                        if (*flag || self->m_fence12_d12 == nullptr ||
+                            g_exiting.load(std::memory_order_acquire))
+                            return;
+                        *flag = true;
+                        if (FAILED(self->m_present_queue ?
+                                self->m_present_queue->Signal(self->m_fence12_d12.Get(), job_ptr->v2)
+                                : E_FAIL))
+                        {
+                            (void)self->m_fence12_d12->Signal(job_ptr->v2);
+                        }
+                    }
+                } v2_guard { this, &job, &signaled_v2 };
+
+                if (g_exiting.load(std::memory_order_acquire) ||
+                    m_worker_stop.load(std::memory_order_acquire))
+                    return;
+                if (!m_real_sc || !m_present_queue || !m_fence12_d11 || !m_fence12_d12 ||
+                    !m_bb_d12 || m_real_bbs.empty())
+                    return;
+
+                // 2026-12-24（Perf #5，对齐 2e7c0b9）：先在工作线程 CPU 等待 D3D11 v1 完成，
+                // 再向 m_present_queue 提交 CopyResource + PrepareV2 + Present，
+                // 避免 m_present_queue 带未就绪跨设备围栏进 Present 导致 Dxgkrnl 3-10 ms 抖动尖峰。
+                bool v1_ready_on_cpu = (m_fence12_d11->GetCompletedValue() >= job.v1);
+                if (!v1_ready_on_cpu && m_v1_event != nullptr && m_stop_event != nullptr)
+                {
+                    if (SUCCEEDED(m_fence12_d11->SetEventOnCompletion(job.v1, m_v1_event)))
+                    {
+                        HANDLE waits[2] = { m_v1_event, m_stop_event };
+                        const DWORD wr = WaitForMultipleObjects(2, waits, FALSE, 1000);
+                        if (wr == WAIT_OBJECT_0 + 1 || m_worker_stop.load(std::memory_order_acquire))
+                            return;
+                        v1_ready_on_cpu = (m_fence12_d11->GetCompletedValue() >= job.v1);
+                    }
+                }
+                const bool queue_ready = v1_ready_on_cpu ||
+                    SUCCEEDED(m_present_queue->Wait(m_fence12_d11.Get(), job.v1));
+
+                CmdSlot *active_slot = nullptr;
+                bool slot_ok = false;
+                if (queue_ready)
+                {
+                    active_slot = &m_slots[m_cursor++ % m_slots.size()];
+                    if (active_slot->allocator && active_slot->list)
+                    {
+                        slot_ok = true;
+                        if (active_slot->fence_value != 0 &&
+                            m_fence12_d12->GetCompletedValue() < active_slot->fence_value)
+                        {
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                            m_prof_wait_slot_hits.fetch_add(1, std::memory_order_relaxed);
+#endif
+                            const ULONGLONG deadline = GetTickCount64() + 1000;
+                            while (m_fence12_d12->GetCompletedValue() < active_slot->fence_value)
+                            {
+                                if (GetTickCount64() >= deadline)
+                                {
+                                    slot_ok = false;
+                                    break;
+                                }
+                                if (active_slot->event == nullptr ||
+                                    FAILED(m_fence12_d12->SetEventOnCompletion(
+                                        active_slot->fence_value, active_slot->event)))
+                                {
+                                    slot_ok = false;
+                                    break;
+                                }
+                                if (WaitForSingleObject(active_slot->event, 1000) != WAIT_OBJECT_0)
+                                {
+                                    slot_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                const RetainedFgFrame &fg = job.fg;
+                const bool run_fg = m_ffx_fg_mode && m_fg_ctx != nullptr &&
+                    m_fg_api.configure != nullptr && m_fg_api.dispatch != nullptr &&
+                    fg.valid && fg.depth && fg.motion_vectors &&
+                    fg.render_width > 0 && fg.render_height > 0 &&
+                    fg.render_width <= m_display_w && fg.render_height <= m_display_h;
+#else
+                const bool run_fg = false;
+#endif
+
+                bool attach_hudless = false;
+                bool use_local_hudless = false;
+                bool use_separate_ui = false;
+                bool use_local_ui = false;
+                ID3D12Resource *bb_copy_src = m_bb_d12.Get();
+                UINT64 fg_frame_id = 0;
+
+                if (queue_ready && slot_ok && active_slot != nullptr)
+                {
+                    CmdSlot &slot = *active_slot;
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                    if (m_ffx_fg_mode)
+                    {
+                        if (run_fg && fg.upscale_fence && fg.upscale_fence_value != 0 &&
+                            fg.upscale_fence->GetCompletedValue() < fg.upscale_fence_value)
+                        {
+                            (void)m_present_queue->Wait(fg.upscale_fence.Get(), fg.upscale_fence_value);
+                        }
+                        // 2026-12-23（MLFI 4.0.2 静态世界 MV 去量化）：一次性可观测日志。
+                        if (run_fg && fg.mv_dequant_active && !m_fg_dequant_logged && m_cb.log)
+                        {
+                            m_fg_dequant_logged = true;
+                            m_cb.log(std::string("d3d12_proxy_fg_dequant active=1 src=") +
+                                     (fg.camera_src ? fg.camera_src : "none"));
+                        }
+                        // 保持本帧 FG 资源存活直到本命令槽 4 帧后被复用且 v2 完成。
+                        if (run_fg)
+                        {
+                            slot.retained_fg_depth = fg.depth;
+                            slot.retained_fg_mv = fg.motion_vectors;
+                            slot.retained_fg_hudless = fg.hudless;
+                            slot.retained_fg_ui = fg.ui;
+                        }
+                        else
+                        {
+                            slot.retained_fg_depth.Reset();
+                            slot.retained_fg_mv.Reset();
+                            slot.retained_fg_hudless.Reset();
+                            slot.retained_fg_ui.Reset();
+                        }
+                        if (m_fg_ctx != nullptr && m_fg_api.configure != nullptr &&
+                            (run_fg || m_fg_configured_enabled))
+                        {
+                            fg_frame_id = ++m_fg_frame_id;
+                            m_last_fg_reset.store(fg.reset, std::memory_order_release);
+                            use_separate_ui = run_fg && m_cb.enable_separate_ui &&
+                                fg.ui != nullptr && m_fg_sc_ctx != nullptr &&
+                                (!fg.ui_scene_in_hudless || fg.hudless != nullptr);
+                            if (use_separate_ui)
+                            {
+                                DXGI_FORMAT ui_dxgi_fmt = (fg.ui_format != DXGI_FORMAT_UNKNOWN)
+                                    ? fg.ui_format : DXGI_FORMAT_R8G8B8A8_UNORM;
+                                use_local_ui = k_enable_fg_local_ui_copy &&
+                                    ensure_fg_local_ui_slot(slot, m_display_w, m_display_h, ui_dxgi_fmt);
+                                bb_copy_src = fg.ui_scene_in_hudless
+                                    ? fg.hudless.Get()
+                                    : m_bb_d12.Get();
+                            }
+                            else
+                            {
+                                attach_hudless = run_fg && m_cb.enable_hudless &&
+                                    fg.hudless && fg.display_width == m_display_w &&
+                                    fg.display_height == m_display_h &&
+                                    fg.hudless_format == m_fg_hudless_expected_fmt;
+                                if (attach_hudless)
+                                {
+                                    use_local_hudless =
+                                        ensure_fg_local_hudless_slot(slot, fg.hudless.Get());
+                                    if (!m_fg_local_hudless_logged && m_cb.log)
+                                    {
+                                        m_fg_local_hudless_logged = true;
+                                        m_cb.log(std::string("d3d12_proxy_fg_local_hudless active=") +
+                                                 (use_local_hudless ? "1" : "0"));
+                                    }
+                                }
+                            }
+                            ffxConfigureDescFrameGeneration fg_cfg {};
+                            fg_cfg.header.type =
+                                FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
+                            fg_cfg.swapChain = m_real_sc.Get();
+                            fg_cfg.presentCallback = nullptr;
+                            fg_cfg.frameGenerationCallback =
+                                run_fg ? &SwapChainProxy::fg_dispatch_callback : nullptr;
+                            fg_cfg.frameGenerationCallbackUserContext =
+                                run_fg ? this : nullptr;
+                            fg_cfg.frameGenerationEnabled = run_fg;
+                            fg_cfg.allowAsyncWorkloads = true;
+                            if (!use_separate_ui && attach_hudless)
+                            {
+                                ID3D12Resource *const hudless_res = use_local_hudless
+                                    ? slot.fg_local_hudless.Get()
+                                    : fg.hudless.Get();
+                                fg_cfg.HUDLessColor = ffxApiGetResourceDX12(
+                                    hudless_res, FFX_API_RESOURCE_STATE_COMMON);
+                                fg_cfg.HUDLessColor.description.format =
+                                    ffxApiGetSurfaceFormatDX12(fg.hudless_format);
+                            }
+                            else
+                            {
+                                fg_cfg.HUDLessColor = FfxApiResource {};
+                            }
+                            fg_cfg.flags = 0;
+                            fg_cfg.onlyPresentGenerated = false;
+                            fg_cfg.generationRect = {
+                                0, 0,
+                                static_cast<std::int32_t>(m_display_w),
+                                static_cast<std::int32_t>(m_display_h)
+                            };
+                            fg_cfg.frameID = fg_frame_id;
+                            (void)m_fg_api.configure(&m_fg_ctx, &fg_cfg.header);
+                            m_fg_configured_enabled = run_fg;
+                            if (use_separate_ui)
+                            {
+                                DXGI_FORMAT ui_dxgi_fmt = (fg.ui_format != DXGI_FORMAT_UNKNOWN)
+                                    ? fg.ui_format : DXGI_FORMAT_R8G8B8A8_UNORM;
+                                ID3D12Resource *const ui_res = use_local_ui
+                                    ? slot.fg_local_ui.Get()
+                                    : fg.ui.Get();
+                                ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12 ui_reg {};
+                                ui_reg.header.type =
+                                    FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_REGISTERUIRESOURCE_DX12;
+                                ui_reg.uiResource = ffxApiGetResourceDX12(
+                                    ui_res, FFX_API_RESOURCE_STATE_COMMON);
+                                ui_reg.uiResource.description.format =
+                                    ffxApiGetSurfaceFormatDX12(ui_dxgi_fmt);
+                                ui_reg.flags = fg.ui_premul_alpha
+                                    ? FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_USE_PREMUL_ALPHA
+                                    : 0u;
+                                const ffxReturnCode_t ui_rc =
+                                    m_fg_api.configure(&m_fg_sc_ctx, &ui_reg.header);
+                                m_fg_ui_registered = true;
+                                if (!m_fg_ui_sep_logged && m_cb.log)
+                                {
+                                    m_fg_ui_sep_logged = true;
+                                    m_cb.log(std::string("d3d12_proxy_fg_ui_sep active=1 mode=") +
+                                             (fg.ui_scene_in_hudless ? "hdr10_srv0" : "sdr_redirect") +
+                                             " premul=" + (fg.ui_premul_alpha ? "1" : "0") +
+                                             " local_ui=" + (use_local_ui ? "1" : "0") +
+                                             " ui_fmt=" + std::to_string(static_cast<unsigned>(ui_dxgi_fmt)) +
+                                             " rc=" + std::to_string(static_cast<int>(ui_rc)));
+                                }
+                            }
+                            else
+                            {
+                                unregister_fg_ui_locked();
+                            }
+                            if (run_fg && !m_fg_upscale_end_logged && m_cb.log)
+                            {
+                                m_fg_upscale_end_logged = true;
+                                m_cb.log("d3d12_proxy_fg_hudless_mode active=1 hudless=" +
+                                         std::to_string(attach_hudless ? 1 : 0) +
+                                         " local_hudless=" +
+                                         std::to_string(use_local_hudless ? 1 : 0) +
+                                         " ui_sep=" + std::to_string(use_separate_ui ? 1 : 0) +
+                                         " source=" +
+                                         (use_separate_ui ? "separate_ui" : "phase2b") +
+                                         " size=" +
+                                         std::to_string(m_display_w) + "x" +
+                                         std::to_string(m_display_h) +
+                                         " fmt=" +
+                                         std::to_string(static_cast<unsigned>(m_real_format)));
+                            }
+                        }
+                    }
+#endif
+
+                    // 2026-12-25（Fix #13，防冻兜底）：若本帧合成 Draw 已被 MRT 替代未写入 m_bb_d11（ui_scene_in_hudless=true）
+                    // 而 Present 侧因并发状态切换未走 use_separate_ui，退而拷贝 fg.hudless 避免呈现冻结旧帧。
+                    if (!use_separate_ui && fg.ui_scene_in_hudless && fg.hudless != nullptr)
+                        bb_copy_src = fg.hudless.Get();
+
+                    if (SUCCEEDED(slot.allocator->Reset()) &&
+                        SUCCEEDED(slot.list->Reset(slot.allocator.Get(), nullptr)))
+                    {
+                        ID3D12GraphicsCommandList *cmd = slot.list.Get();
+                        const UINT idx =
+                            m_real_sc->GetCurrentBackBufferIndex() % m_real_bbs.size();
+                        ID3D12Resource *real_bb = m_real_bbs[idx].Get();
+
+                        D3D12_RESOURCE_BARRIER barriers[6] {};
+                        UINT pre_count = 2;
+                        barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        barriers[0].Transition.pResource = bb_copy_src;
+                        barriers[0].Transition.Subresource =
+                            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                        barriers[0].Transition.StateBefore =
+                            D3D12_RESOURCE_STATE_COMMON;
+                        barriers[0].Transition.StateAfter =
+                            D3D12_RESOURCE_STATE_COPY_SOURCE;
+                        barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        barriers[1].Transition.pResource = real_bb;
+                        barriers[1].Transition.Subresource =
+                            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                        barriers[1].Transition.StateBefore =
+                            D3D12_RESOURCE_STATE_PRESENT;
+                        barriers[1].Transition.StateAfter =
+                            D3D12_RESOURCE_STATE_COPY_DEST;
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                        if (run_fg)
+                        {
+                            barriers[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                            barriers[2].Transition.pResource = fg.depth.Get();
+                            barriers[2].Transition.Subresource =
+                                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                            barriers[2].Transition.StateBefore =
+                                D3D12_RESOURCE_STATE_COMMON;
+                            barriers[2].Transition.StateAfter =
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                            barriers[3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                            barriers[3].Transition.pResource = fg.motion_vectors.Get();
+                            barriers[3].Transition.Subresource =
+                                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                            barriers[3].Transition.StateBefore =
+                                D3D12_RESOURCE_STATE_COMMON;
+                            barriers[3].Transition.StateAfter =
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                            pre_count = 4;
+                        }
+                        if (use_separate_ui && use_local_ui)
+                        {
+                            barriers[4].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                            barriers[4].Transition.pResource = fg.ui.Get();
+                            barriers[4].Transition.Subresource =
+                                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                            barriers[4].Transition.StateBefore =
+                                D3D12_RESOURCE_STATE_COMMON;
+                            barriers[4].Transition.StateAfter =
+                                D3D12_RESOURCE_STATE_COPY_SOURCE;
+                            barriers[5].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                            barriers[5].Transition.pResource = slot.fg_local_ui.Get();
+                            barriers[5].Transition.Subresource =
+                                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                            barriers[5].Transition.StateBefore =
+                                D3D12_RESOURCE_STATE_COMMON;
+                            barriers[5].Transition.StateAfter =
+                                D3D12_RESOURCE_STATE_COPY_DEST;
+                            pre_count = 6;
+                        }
+                        else if (!use_separate_ui && attach_hudless && use_local_hudless)
+                        {
+                            barriers[4].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                            barriers[4].Transition.pResource = fg.hudless.Get();
+                            barriers[4].Transition.Subresource =
+                                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                            barriers[4].Transition.StateBefore =
+                                D3D12_RESOURCE_STATE_COMMON;
+                            barriers[4].Transition.StateAfter =
+                                D3D12_RESOURCE_STATE_COPY_SOURCE;
+                            barriers[5].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                            barriers[5].Transition.pResource = slot.fg_local_hudless.Get();
+                            barriers[5].Transition.Subresource =
+                                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                            barriers[5].Transition.StateBefore =
+                                D3D12_RESOURCE_STATE_COMMON;
+                            barriers[5].Transition.StateAfter =
+                                D3D12_RESOURCE_STATE_COPY_DEST;
+                            pre_count = 6;
+                        }
+#endif
+                        cmd->ResourceBarrier(pre_count, barriers);
+                        cmd->CopyResource(real_bb, bb_copy_src);
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                        if (use_separate_ui && use_local_ui)
+                            cmd->CopyResource(slot.fg_local_ui.Get(), fg.ui.Get());
+                        else if (!use_separate_ui && attach_hudless && use_local_hudless)
+                            cmd->CopyResource(slot.fg_local_hudless.Get(), fg.hudless.Get());
+                        if (run_fg)
+                        {
+                            ffxDispatchDescFrameGenerationPrepareV2 prep {};
+                            prep.header.type =
+                                FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
+                            prep.frameID = fg_frame_id;
+                            prep.flags = 0;
+                            prep.commandList = cmd;
+                            prep.renderSize = { fg.render_width, fg.render_height };
+                            prep.jitterOffset = { fg.jitter_x, fg.jitter_y };
+                            prep.motionVectorScale = { fg.mv_scale_x, fg.mv_scale_y };
+                            prep.frameTimeDelta = std::clamp(fg.frame_time_delta_ms, 0.1f, 250.0f);
+                            prep.reset = fg.reset;
+                            prep.cameraNear = fg.camera_near;
+                            prep.cameraFar = fg.camera_far;
+                            prep.cameraFovAngleVertical = fg.camera_fov_vertical;
+                            prep.viewSpaceToMetersFactor = 1.0f;
+                            prep.depth = ffxApiGetResourceDX12(
+                                fg.depth.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                            prep.depth.description.format =
+                                ffxApiGetSurfaceFormatDX12(fg.depth_format);
+                            prep.motionVectors = ffxApiGetResourceDX12(
+                                fg.motion_vectors.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                            prep.motionVectors.description.format =
+                                ffxApiGetSurfaceFormatDX12(fg.mv_format);
+                            prep.cameraPosition[0] = fg.camera_pose_valid ? fg.camera_position[0] : 0.0f;
+                            prep.cameraPosition[1] = fg.camera_pose_valid ? fg.camera_position[1] : 0.0f;
+                            prep.cameraPosition[2] = fg.camera_pose_valid ? fg.camera_position[2] : 0.0f;
+                            prep.cameraUp[0] = fg.camera_pose_valid ? fg.camera_up[0] : 0.0f;
+                            prep.cameraUp[1] = fg.camera_pose_valid ? fg.camera_up[1] : 1.0f;
+                            prep.cameraUp[2] = fg.camera_pose_valid ? fg.camera_up[2] : 0.0f;
+                            prep.cameraRight[0] = fg.camera_pose_valid ? fg.camera_right[0] : 1.0f;
+                            prep.cameraRight[1] = fg.camera_pose_valid ? fg.camera_right[1] : 0.0f;
+                            prep.cameraRight[2] = fg.camera_pose_valid ? fg.camera_right[2] : 0.0f;
+                            prep.cameraForward[0] = fg.camera_pose_valid ? fg.camera_forward[0] : 0.0f;
+                            prep.cameraForward[1] = fg.camera_pose_valid ? fg.camera_forward[1] : 0.0f;
+                            prep.cameraForward[2] = fg.camera_pose_valid ? fg.camera_forward[2] : 1.0f;
+                            if (m_cb.log &&
+                                ((m_fg_pose_logs < 4 &&
+                                  (fg_frame_id == 1 || fg_frame_id == 600 ||
+                                   fg_frame_id == 1200 || fg_frame_id == 1800)) ||
+                                 (!m_fg_world_pose_logged && prep.cameraFar > 1000.0f)))
+                            {
+                                if (!m_fg_world_pose_logged && prep.cameraFar > 1000.0f)
+                                    m_fg_world_pose_logged = true;
+                                else
+                                    ++m_fg_pose_logs;
+                                m_cb.log("d3d12_proxy_fg_pose fid=" +
+                                         std::to_string(fg_frame_id) +
+                                         " valid=" + std::to_string(fg.camera_pose_valid ? 1 : 0) +
+                                         " pos=" + std::to_string(prep.cameraPosition[0]) + "," +
+                                         std::to_string(prep.cameraPosition[1]) + "," +
+                                         std::to_string(prep.cameraPosition[2]) +
+                                         " fwd=" + std::to_string(prep.cameraForward[0]) + "," +
+                                         std::to_string(prep.cameraForward[1]) + "," +
+                                         std::to_string(prep.cameraForward[2]) +
+                                         " up=" + std::to_string(prep.cameraUp[0]) + "," +
+                                         std::to_string(prep.cameraUp[1]) + "," +
+                                         std::to_string(prep.cameraUp[2]) +
+                                         " fov=" + std::to_string(prep.cameraFovAngleVertical) +
+                                         " near=" + std::to_string(prep.cameraNear) +
+                                         " far=" + std::to_string(prep.cameraFar));
+                            }
+                            const ffxReturnCode_t prep_rc =
+                                m_fg_api.dispatch(&m_fg_ctx, &prep.header);
+                            if (prep_rc != FFX_API_RETURN_OK && m_cb.log &&
+                                m_fg_prep_err_logs < 3)
+                            {
+                                ++m_fg_prep_err_logs;
+                                m_cb.log("d3d12_proxy_fg prepare_failed rc=" +
+                                         std::to_string(static_cast<int>(prep_rc)));
+                            }
+                        }
+#endif
+                        barriers[0].Transition.StateBefore =
+                            D3D12_RESOURCE_STATE_COPY_SOURCE;
+                        barriers[0].Transition.StateAfter =
+                            D3D12_RESOURCE_STATE_COMMON;
+                        barriers[1].Transition.StateBefore =
+                            D3D12_RESOURCE_STATE_COPY_DEST;
+                        barriers[1].Transition.StateAfter =
+                            D3D12_RESOURCE_STATE_PRESENT;
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                        if (run_fg)
+                        {
+                            barriers[2].Transition.StateBefore =
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                            barriers[2].Transition.StateAfter =
+                                D3D12_RESOURCE_STATE_COMMON;
+                            barriers[3].Transition.StateBefore =
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                            barriers[3].Transition.StateAfter =
+                                D3D12_RESOURCE_STATE_COMMON;
+                        }
+                        if ((use_separate_ui && use_local_ui) ||
+                            (!use_separate_ui && attach_hudless && use_local_hudless))
+                        {
+                            barriers[4].Transition.StateBefore =
+                                D3D12_RESOURCE_STATE_COPY_SOURCE;
+                            barriers[4].Transition.StateAfter =
+                                D3D12_RESOURCE_STATE_COMMON;
+                            barriers[5].Transition.StateBefore =
+                                D3D12_RESOURCE_STATE_COPY_DEST;
+                            barriers[5].Transition.StateAfter =
+                                D3D12_RESOURCE_STATE_COMMON;
+                        }
+#endif
+                        cmd->ResourceBarrier(pre_count, barriers);
+                        if (SUCCEEDED(slot.list->Close()))
+                        {
+                            ID3D12CommandList *lists[] = { cmd };
+                            m_present_queue->ExecuteCommandLists(1, lists);
+                            if (SUCCEEDED(m_present_queue->Signal(m_fence12_d12.Get(), job.v2)))
+                            {
+                                slot.fence_value = job.v2;
+                                signaled_v2 = true;
+                            }
+                        }
+                    }
+                }
+                if (!signaled_v2 && m_fence12_d12)
+                {
+                    (void)m_fence12_d12->Signal(job.v2);
+                    signaled_v2 = true;
+                }
+
+                // 2026-12-25（Feat #1）：游戏主渲染命令列表已提交，在 FFX 交换链 Present（MLFI 插帧）前
+                // 标记 EndOfFrameRendering（ApiDataV2 signalEndOfFrameIdx=1）。
+                amd_antilag2::dx12_mark_end_of_frame(m_al2_dx12);
+
+                // 沿用现行 tearing 标志与重试逻辑。
+                UINT eff_flags = job.flags;
+                bool auto_added_tearing = false;
+                const bool fullscreen = m_fullscreen.load(std::memory_order_acquire);
+                if (m_allow_tearing && job.sync_interval == 0 && !fullscreen &&
+                    (eff_flags & (DXGI_PRESENT_TEST | DXGI_PRESENT_RESTART)) == 0)
+                {
+                    if ((eff_flags & DXGI_PRESENT_ALLOW_TEARING) == 0)
+                    {
+                        eff_flags |= DXGI_PRESENT_ALLOW_TEARING;
+                        auto_added_tearing = true;
+                    }
+                }
+                else if ((eff_flags & DXGI_PRESENT_ALLOW_TEARING) != 0)
+                {
+                    eff_flags &= ~DXGI_PRESENT_ALLOW_TEARING;
+                }
+
+                DXGI_PRESENT_PARAMETERS local_params {};
+                const DXGI_PRESENT_PARAMETERS *use_params = nullptr;
+                RECT local_scroll_rect {};
+                POINT local_scroll_offset {};
+                if (job.use_present1 && job.has_params)
+                {
+                    local_params.DirtyRectsCount = static_cast<UINT>(job.dirty_rects.size());
+                    local_params.pDirtyRects = job.dirty_rects.empty()
+                        ? nullptr
+                        : const_cast<RECT *>(job.dirty_rects.data());
+                    if (job.has_scroll_rect)
+                    {
+                        local_scroll_rect = job.scroll_rect;
+                        local_params.pScrollRect = &local_scroll_rect;
+                    }
+                    if (job.has_scroll_offset)
+                    {
+                        local_scroll_offset = job.scroll_offset;
+                        local_params.pScrollOffset = &local_scroll_offset;
+                    }
+                    use_params = &local_params;
+                }
+
+                HRESULT hr = (job.use_present1 && job.has_params)
+                    ? m_real_sc->Present1(job.sync_interval, eff_flags, use_params)
+                    : (job.use_present1
+                        ? m_real_sc->Present1(job.sync_interval, eff_flags, nullptr)
+                        : m_real_sc->Present(job.sync_interval, eff_flags));
+                if (hr == DXGI_ERROR_INVALID_CALL && auto_added_tearing)
+                {
+                    BOOL real_fs = FALSE;
+                    if (SUCCEEDED(m_real_sc->GetFullscreenState(&real_fs, nullptr)))
+                        m_fullscreen.store(real_fs != FALSE, std::memory_order_release);
+                    eff_flags &= ~DXGI_PRESENT_ALLOW_TEARING;
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                    // 2026-12-23（FFX FG 重塑）：tearing 重试前先注销独立 UI 并禁用 FG，
+                    // 避免同 frameID 二次回调。
+                    unregister_fg_ui_locked();
+                    if (m_ffx_fg_mode && m_fg_ctx != nullptr &&
+                        m_fg_api.configure != nullptr && m_fg_configured_enabled)
+                    {
+                        ffxConfigureDescFrameGeneration fg_cfg {};
+                        fg_cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
+                        fg_cfg.swapChain = m_real_sc.Get();
+                        fg_cfg.frameGenerationCallback = nullptr;
+                        fg_cfg.frameGenerationCallbackUserContext = nullptr;
+                        fg_cfg.frameGenerationEnabled = false;
+                        fg_cfg.frameID = ++m_fg_frame_id;
+                        (void)m_fg_api.configure(&m_fg_ctx, &fg_cfg.header);
+                        m_fg_configured_enabled = false;
+                    }
+#endif
+                    hr = (job.use_present1 && job.has_params)
+                        ? m_real_sc->Present1(job.sync_interval, eff_flags, use_params)
+                        : (job.use_present1
+                            ? m_real_sc->Present1(job.sync_interval, eff_flags, nullptr)
+                            : m_real_sc->Present(job.sync_interval, eff_flags));
+                }
+
+                if (m_cb.log && m_present_log_count < 3)
+                {
+                    ++m_present_log_count;
+                    m_cb.log("d3d12_proxy_present n=" +
+                             std::to_string(m_present_log_count) +
+                             " sync=" + std::to_string(job.sync_interval) +
+                             " in_flags=" + std::to_string(job.flags) +
+                             " eff_flags=" + std::to_string(eff_flags) +
+                             " fs=" + std::to_string(
+                                 m_fullscreen.load(std::memory_order_acquire) ? 1 : 0) +
+                             " mode=ffx_fg_async" +
+                             " hr=" + std::to_string(static_cast<long>(hr)));
+                }
+                if (FAILED(hr))
+                    m_last_present_hr.store(hr, std::memory_order_release);
+            }
+
+
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
             // 2026-12-21（P0）：sync 与 streamline 是两条独立 Present 路径，切换时窗口计数与
             // prev_qpc 都属于旧路径，必须清零避免把两条路径的增量混在同一个 256 帧窗口里。
@@ -2660,11 +4249,32 @@ void main(uint3 tid : SV_DispatchThreadID)
                 // 2026-12-23（FFX FG 重塑）：取本帧 Ffx12Backend 在 UpscaleEnd 同命令列表内捕获的
                 // 翻转 Depth/MV 与翻转超分输出（HUDLess）。
                 RetainedFgFrame fg {};
+                bool hdr_reshade_bb_dirty = false;
+                bool hdr_overlay_was_holding = false;
                 if (m_ffx_fg_mode)
                 {
+                    m_hdr_post_capture_watch.store(false, std::memory_order_release);
+                    hdr_reshade_bb_dirty =
+                        m_hdr_post_capture_bb_dirty.exchange(false, std::memory_order_acq_rel);
+                    hdr_overlay_was_holding =
+                        m_hdr_overlay_hold_frames.load(std::memory_order_relaxed) > 0u;
+                    if (hdr_reshade_bb_dirty)
+                        m_hdr_overlay_hold_frames.store(8u, std::memory_order_release);
+                    else if (hdr_overlay_was_holding)
+                        m_hdr_overlay_hold_frames.fetch_sub(1u, std::memory_order_release);
                     std::lock_guard<std::mutex> fg_lock(m_fg_stage_mutex);
                     fg = std::move(m_staged_fg);
                     m_staged_fg = {};
+                    if (hdr_reshade_bb_dirty && fg.ui_scene_in_hudless)
+                    {
+                        fg.ui_scene_in_hudless = false;
+                        fg.ui.Reset();
+                        if (!m_hdr_overlay_fallback_logged.exchange(true, std::memory_order_relaxed) &&
+                            m_cb.log)
+                        {
+                            m_cb.log("d3d12_proxy_hudless reshade_overlay_detected=1 fallback=bb_copy");
+                        }
+                    }
                 }
 
                 HRESULT hr = S_OK;
@@ -2680,6 +4290,11 @@ void main(uint3 tid : SV_DispatchThreadID)
                         if (!self->m_streamline_mode && self->m_cb.on_sync_present_post != nullptr)
                             self->m_cb.on_sync_present_post(
                                 self, static_cast<std::int32_t>(*hr_value));
+                        // 2026-12-25（Feat #1）：主线程已释放 m_mutex 且 Present 已返回，
+                        // 插入 AMD Anti-Lag 2 低延迟同步延时（稳态仅传 nullptr）。
+                        if (!self->m_streamline_mode && SUCCEEDED(*hr_value))
+                            amd_antilag2::dx12_update(
+                                self->m_al2_dx12, true, self->m_cb.antilag2_max_fps);
                     }
                 } sync_post_guard { this, &hr };
                 {
@@ -2719,6 +4334,16 @@ void main(uint3 tid : SV_DispatchThreadID)
                             prof_has_sig11 = true;
                         }
 #endif
+                        // 2026-12-24（Perf #4）：兜底消费残留的延迟 v2（3D 帧切入纯 UI 帧跳过 ffx12::dispatch 时），
+                        // 在 Signal(v1)/Flush 前保证上一帧共享后缓冲拷贝已完成。
+                        const UINT64 leftover_v2 = m_pending_bb_wait_v2.exchange(0, std::memory_order_acq_rel);
+                        if (leftover_v2 != 0 && m_fence12_d12->GetCompletedValue() < leftover_v2)
+                        {
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                            m_prof_entry_fallback_wait_hits.fetch_add(1, std::memory_order_relaxed);
+#endif
+                            (void)m_d11_ctx4->Wait(m_fence11_d12.Get(), leftover_v2);
+                        }
                         // 2026-12-23（SDR 独立 UI 重定向）：Signal(v1)/Flush 前收尾离屏 UI RT 并恢复 BlendState，
                         // 确保 D3D11 对 m_ui_d11[slot] 的写入在 v1 围栏前全部落盘。
                         end_sdr_ui_redirect_locked(m_d11_ctx.Get());
@@ -2799,7 +4424,8 @@ void main(uint3 tid : SV_DispatchThreadID)
                                             }
                                             // 2026-12-23（Phase 2B 恢复）：若本帧既未捕获到独立 UI 也未捕获到 HUDLess 则计数诊断。
                                             if (run_fg && m_hudless_enabled.load(std::memory_order_acquire) &&
-                                                !fg.hudless && !fg.ui)
+                                                !fg.hudless && !fg.ui &&
+                                                !hdr_reshade_bb_dirty && !hdr_overlay_was_holding)
                                             {
                                                 m_hudless_armed.store(false, std::memory_order_release);
                                                 ++m_hudless_miss_frames;
@@ -2844,11 +4470,10 @@ void main(uint3 tid : SV_DispatchThreadID)
                                                     (!fg.ui_scene_in_hudless || fg.hudless != nullptr);
                                                 if (use_separate_ui)
                                                 {
-                                                    DXGI_FORMAT ui_dxgi_fmt = fg.ui->GetDesc().Format;
-                                                    if (ui_dxgi_fmt == DXGI_FORMAT_UNKNOWN)
-                                                        ui_dxgi_fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
-                                                    use_local_ui = ensure_fg_local_ui_slot(
-                                                        slot, m_display_w, m_display_h, ui_dxgi_fmt);
+                                                    DXGI_FORMAT ui_dxgi_fmt = (fg.ui_format != DXGI_FORMAT_UNKNOWN)
+                                                        ? fg.ui_format : DXGI_FORMAT_R8G8B8A8_UNORM;
+                                                    use_local_ui = k_enable_fg_local_ui_copy &&
+                                                        ensure_fg_local_ui_slot(slot, m_display_w, m_display_h, ui_dxgi_fmt);
                                                     bb_copy_src = fg.ui_scene_in_hudless
                                                         ? fg.hudless.Get()
                                                         : m_bb_d12.Get();
@@ -2881,7 +4506,9 @@ void main(uint3 tid : SV_DispatchThreadID)
                                                 fg_cfg.frameGenerationCallbackUserContext =
                                                     run_fg ? this : nullptr;
                                                 fg_cfg.frameGenerationEnabled = run_fg;
-                                                fg_cfg.allowAsyncWorkloads = false;
+                                                // 2026-12-24（Perf #4，对齐 7645280）：恢复 FG 异步计算队列副通道，
+                                                // 使 MLFI 4.0.2 计算可与 D3D11 下一帧渲染重叠。
+                                                fg_cfg.allowAsyncWorkloads = true;
                                                 if (!use_separate_ui && attach_hudless)
                                                 {
                                                     ID3D12Resource *const hudless_res = use_local_hudless
@@ -2908,9 +4535,8 @@ void main(uint3 tid : SV_DispatchThreadID)
                                                 m_fg_configured_enabled = run_fg;
                                                 if (use_separate_ui)
                                                 {
-                                                    DXGI_FORMAT ui_dxgi_fmt = fg.ui->GetDesc().Format;
-                                                    if (ui_dxgi_fmt == DXGI_FORMAT_UNKNOWN)
-                                                        ui_dxgi_fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+                                                    DXGI_FORMAT ui_dxgi_fmt = (fg.ui_format != DXGI_FORMAT_UNKNOWN)
+                                                        ? fg.ui_format : DXGI_FORMAT_R8G8B8A8_UNORM;
                                                     ID3D12Resource *const ui_res = use_local_ui
                                                         ? slot.fg_local_ui.Get()
                                                         : fg.ui.Get();
@@ -2963,6 +4589,9 @@ void main(uint3 tid : SV_DispatchThreadID)
                                             }
                                         }
 #endif
+                                        // 2026-12-25（Fix #13，防冻兜底）：与 execute_ffx_fg_present_job 同源，避免非独立 UI 路径误读未更新的 m_bb_d12。
+                                        if (m_ffx_fg_mode && !use_separate_ui && fg.ui_scene_in_hudless && fg.hudless != nullptr)
+                                            bb_copy_src = fg.hudless.Get();
                                         D3D12_RESOURCE_BARRIER barriers[6] {};
                                         UINT pre_count = 2;
                                         barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -3205,6 +4834,8 @@ void main(uint3 tid : SV_DispatchThreadID)
                                 if (prof_sample)
                                     prof_t_present_start = prof_qpc();
 #endif
+                                // 2026-12-25（Feat #1）：同步 Present 路径在 Present 前先发 EndOfFrameRendering。
+                                amd_antilag2::dx12_mark_end_of_frame(m_al2_dx12);
                                 hr = use_present1
                                     ? m_real_sc->Present1(sync_interval, eff_flags, params)
                                     : m_real_sc->Present(sync_interval, eff_flags);
@@ -3245,13 +4876,20 @@ void main(uint3 tid : SV_DispatchThreadID)
                                 }
 #endif
 
-                                // Present 返回后（仍持锁，均为非阻塞提交）：v_post 信号并让 D3D11 Wait，
-                                // 保证 CopyResource 完成前 D3D11 不会覆写共享 m_bb_d11。
+                                // Present 返回后（仍持锁，均为非阻塞提交）：v_post 信号保证 CopyResource 完成前
+                                // D3D11 不会覆写共享 m_bb_d11；FFX FG 激活帧延迟至下一帧 on_midframe_before_backbuffer_write() 等 v2。
                                 const UINT64 next_v_post = ++m_d12_fence_val;
                                 if (SUCCEEDED(m_present_queue->Signal(m_fence12_d12.Get(), next_v_post)))
                                 {
                                     slot.fence_value = next_v_post;
-                                    if (SUCCEEDED(m_d11_ctx4->Wait(m_fence11_d12.Get(), next_v_post)))
+                                    if (m_ffx_fg_mode && run_fg)
+                                    {
+                                        // 2026-12-24（Perf #4，对齐 7645280）：v2 已在 Present/MLFI 提交前完成拷贝，
+                                        // 延迟到下一帧 ffx12::dispatch 前等待 v2，避免拖住 D3D11 下一帧渲染。
+                                        m_pending_bb_wait_v2.store(v2, std::memory_order_release);
+                                        v_post = next_v_post;
+                                    }
+                                    else if (SUCCEEDED(m_d11_ctx4->Wait(m_fence11_d12.Get(), next_v_post)))
                                     {
                                         v_post = next_v_post;
                                     }
@@ -3267,6 +4905,8 @@ void main(uint3 tid : SV_DispatchThreadID)
                                 }
                                 else
                                 {
+                                    if (m_ffx_fg_mode && run_fg)
+                                        m_pending_bb_wait_v2.store(v2, std::memory_order_release);
                                     static std::atomic<std::uint32_t> s_sig_vpost_fail { 0 };
                                     const std::uint32_t n =
                                         s_sig_vpost_fail.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -3274,7 +4914,6 @@ void main(uint3 tid : SV_DispatchThreadID)
                                         m_cb.log("d3d12_proxy signal_vpost_failed n=" +
                                                  std::to_string(n));
                                 }
-
                                 if (m_cb.log && m_present_log_count < 3)
                                 {
                                     ++m_present_log_count;
@@ -3350,11 +4989,239 @@ void main(uint3 tid : SV_DispatchThreadID)
                 return hr;
             }
 
+            // 2026-12-24（Perf #7，对齐 7645280）：FFX FG 专用异步 Present 主线程路径。
+            // 主线程仅做 end_sdr_ui_redirect + Signal(v1) + 入队（不再立即 Flush）；等待 v1 与 D3D12 拷贝/PrepareV2/Present
+            // 全部交给工作线程，消除已结束帧的 Dxgkrnl Present 3-10 ms 抖动尖峰。
+            HRESULT present_ffx_fg_async(
+                UINT sync_interval, UINT flags,
+                const DXGI_PRESENT_PARAMETERS *params, bool use_present1)
+            {
+                if (m_torn_down.load(std::memory_order_acquire) ||
+                    g_exiting.load(std::memory_order_acquire))
+                    return S_OK;
+                if ((flags & DXGI_PRESENT_TEST) != 0)
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    if (!m_real_sc)
+                        return E_FAIL;
+                    drain_present_thread_locked();
+                    return use_present1
+                        ? m_real_sc->Present1(0, DXGI_PRESENT_TEST, params)
+                        : m_real_sc->Present(0, DXGI_PRESENT_TEST);
+                }
+
+                // 2026-12-23（NgxReflex 默认挂载）：非 Streamline 路径在锁外预先激活/发送 Reflex 帧起始标记。
+                if (!m_streamline_mode && m_cb.on_sync_present_pre != nullptr && m_d12_dev)
+                    m_cb.on_sync_present_pre(this, m_d12_dev.Get());
+
+                HRESULT hr = S_OK;
+            struct SyncPostGuard
+            {
+                SwapChainProxy *self;
+                HRESULT *hr_value;
+                ~SyncPostGuard()
+                {
+                    if (!self->m_streamline_mode && self->m_cb.on_sync_present_post != nullptr)
+                        self->m_cb.on_sync_present_post(
+                            self, static_cast<std::int32_t>(*hr_value));
+                    // 2026-12-25（Feat #1）：主线程已释放 m_mutex 且 Present 已返回，
+                    // 插入 AMD Anti-Lag 2 低延迟同步延时（稳态仅传 nullptr）。
+                    if (!self->m_streamline_mode && SUCCEEDED(*hr_value))
+                        amd_antilag2::dx12_update(
+                            self->m_al2_dx12, true, self->m_cb.antilag2_max_fps);
+                }
+            } sync_post_guard { this, &hr };
+
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (!m_real_sc || !m_present_queue || !m_fence12_d11 || !m_fence11_d11 ||
+                    !m_fence12_d12 || !m_fence11_d12 || !m_d11_ctx || !m_d11_ctx4 ||
+                    !m_bb_d11 || !m_bb_d12 || m_real_bbs.empty())
+                {
+                    hr = E_FAIL;
+                    return hr;
+                }
+
+                // 2026-12-20（复审 MAJOR-1）：异步 Present 失败通过 m_last_present_hr 回传本帧，不跨帧重复上报。
+                const HRESULT prev_hr = m_last_present_hr.exchange(S_OK, std::memory_order_acq_rel);
+                if (FAILED(prev_hr))
+                {
+                    hr = prev_hr;
+                    return hr;
+                }
+
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                // 2026-12-23（FFX FG 重塑）：首次真实 Present 时按最终尺寸/HDR 状态懒建 FG 上下文。
+                if (m_ffx_fg_mode && m_fg_sc_active && m_fg_ctx == nullptr && !m_fg_ctx_failed)
+                {
+                    drain_present_thread_locked();
+                    if (!create_fg_context_locked(m_display_w, m_display_h, m_real_format,
+                                                  m_hdr10.load(std::memory_order_acquire)))
+                        m_fg_ctx_failed = true;
+                }
+#endif
+
+                // 2026-12-24（Perf #4）：兜底消费残留的延迟 v2（3D 帧切入纯 UI 帧跳过 ffx12::dispatch 时），
+                // 在 Signal(v1) 前保证上一帧共享后缓冲拷贝已完成。
+                const UINT64 leftover_v2 = m_pending_bb_wait_v2.exchange(0, std::memory_order_acq_rel);
+                if (leftover_v2 != 0 && m_fence12_d12->GetCompletedValue() < leftover_v2)
+                {
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                    m_prof_entry_fallback_wait_hits.fetch_add(1, std::memory_order_relaxed);
+#endif
+                    if (FAILED(m_d11_ctx4->Wait(m_fence11_d12.Get(), leftover_v2)))
+                    {
+                        hr = E_FAIL;
+                        return hr;
+                    }
+                }
+
+                // 2026-12-23（SDR 独立 UI 重定向）：Signal(v1) 前收尾离屏 UI RT 并恢复 BlendState，
+                // 确保 D3D11 对 m_ui_d11[slot] 的写入在 v1 围栏前全部落盘。
+                end_sdr_ui_redirect_locked(m_d11_ctx.Get());
+
+                // 2026-12-24（Perf #7，对齐 7645280）：恢复背压上限 k_max_pending_presents=2，
+                // 配合移除 Present 后 v_post 触碰 m_present_queue，保持异步 Present 流水。
+                {
+                    std::unique_lock<std::mutex> qlock(m_queue_mutex);
+                    m_space_cv.wait(qlock, [this]() {
+                        const std::size_t pending = m_present_jobs.size() + (m_worker_busy ? 1u : 0u);
+                        return m_worker_stop.load(std::memory_order_acquire) || pending < k_max_pending_presents;
+                    });
+                    if (m_worker_stop.load(std::memory_order_acquire))
+                    {
+                        hr = E_FAIL;
+                        return hr;
+                    }
+                }
+
+                const UINT64 v1 = ++m_d11_fence_val;
+                const UINT64 v2 = ++m_d12_fence_val;
+                if (FAILED(m_d11_ctx4->Signal(m_fence11_d11.Get(), v1)))
+                {
+                    hr = E_FAIL;
+                    return hr;
+                }
+                // 2026-12-24（Perf #7）：对齐 7645280，主线程不在 Signal(v1) 后立刻 Flush，
+                // 避免阻塞主线程 D3D11 下一帧提交。
+
+                PresentJob job {};
+                job.v1 = v1;
+                job.v2 = v2;
+                job.sync_interval = sync_interval;
+                job.flags = flags;
+                job.use_present1 = use_present1;
+                if (use_present1 && params != nullptr)
+                {
+                    job.has_params = true;
+                    if (params->pScrollRect != nullptr)
+                    {
+                        job.has_scroll_rect = true;
+                        job.scroll_rect = *params->pScrollRect;
+                    }
+                    if (params->pScrollOffset != nullptr)
+                    {
+                        job.has_scroll_offset = true;
+                        job.scroll_offset = *params->pScrollOffset;
+                    }
+                    if (params->pDirtyRects != nullptr && params->DirtyRectsCount > 0)
+                    {
+                        job.dirty_rects.assign(params->pDirtyRects,
+                                                params->pDirtyRects + params->DirtyRectsCount);
+                    }
+                }
+
+                if (m_ffx_fg_mode)
+                {
+                    m_hdr_post_capture_watch.store(false, std::memory_order_release);
+                    const bool hdr_reshade_bb_dirty =
+                        m_hdr_post_capture_bb_dirty.exchange(false, std::memory_order_acq_rel);
+                    const bool hdr_overlay_was_holding =
+                        m_hdr_overlay_hold_frames.load(std::memory_order_relaxed) > 0u;
+                    if (hdr_reshade_bb_dirty)
+                        m_hdr_overlay_hold_frames.store(8u, std::memory_order_release);
+                    else if (hdr_overlay_was_holding)
+                        m_hdr_overlay_hold_frames.fetch_sub(1u, std::memory_order_release);
+                    std::lock_guard<std::mutex> fg_lock(m_fg_stage_mutex);
+                    job.fg = std::move(m_staged_fg);
+                    m_staged_fg = {};
+                    m_hudless_armed.store(false, std::memory_order_release);
+                    if (hdr_reshade_bb_dirty && job.fg.ui_scene_in_hudless)
+                    {
+                        job.fg.ui_scene_in_hudless = false;
+                        job.fg.ui.Reset();
+                        if (!m_hdr_overlay_fallback_logged.exchange(true, std::memory_order_relaxed) &&
+                            m_cb.log)
+                        {
+                            m_cb.log("d3d12_proxy_hudless reshade_overlay_detected=1 fallback=bb_copy");
+                        }
+                    }
+                    // 2026-12-23（Phase 2B 恢复）：若本帧既未捕获到独立 UI 也未捕获到 HUDLess 则计数诊断。
+                    if (m_hudless_enabled.load(std::memory_order_acquire) &&
+                        job.fg.valid && !job.fg.hudless && !job.fg.ui &&
+                        !hdr_reshade_bb_dirty && !hdr_overlay_was_holding)
+                    {
+                        ++m_hudless_miss_frames;
+                        if (m_hudless_miss_frames >= 120 && !m_hudless_miss_logged && m_cb.log)
+                        {
+                            m_hudless_miss_logged = true;
+                            m_cb.log("d3d12_proxy_hudless miss_120 bb_seen=" +
+                                     std::to_string(m_hudless_diag_bb_seen) +
+                                     " vp_rej=" + std::to_string(m_hudless_diag_vp_reject) +
+                                     " blend_rej=" + std::to_string(m_hudless_diag_blend_reject));
+                        }
+                    }
+                }
+
+                const std::uint32_t job_hudless_slot = job.fg.hudless_slot;
+                if (job_hudless_slot < k_hudless_ring)
+                    m_hudless_slot_v2[job_hudless_slot].store(v2, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> qlock(m_queue_mutex);
+                    if (m_worker_stop.load(std::memory_order_acquire))
+                    {
+                        hr = E_FAIL;
+                        return hr;
+                    }
+                    m_present_jobs.push_back(std::move(job));
+                }
+                m_worker_cv.notify_one();
+
+                // 2026-12-25（Perf #30，回退 Perf #9 遗留 job_uses_ring_bb 跳过）：
+                // Perf #9（HDR10 295→275，+0.50 ms）、Perf #10（SDR -14 FPS）与 Perf #18（-17 FPS）均证实
+                // 跳过 m_pending_bb_wait_v2 会绕开 Perf #17（ffx12::dispatch() 后等待上一帧 v2）的 1 帧并发节拍，
+                // 使 D3D11 提前 2 帧撞上 m_space_cv(k_max_pending_presents=2) 背压并吞掉 Perf #29 MRT 的收益。
+                // 统一所有 saw_midframe 路径走 Perf #17 节拍（仍保留 m_hudless_slot_v2[slot] 按槽安全守护）。
+                const bool saw_midframe =
+                    m_midframe_seen_this_frame.exchange(false, std::memory_order_acq_rel);
+                if (saw_midframe)
+                {
+                    m_pending_bb_wait_v2.store(v2, std::memory_order_release);
+                }
+                else
+                {
+                    m_pending_bb_wait_v2.store(0, std::memory_order_release);
+                    if (m_fence12_d12->GetCompletedValue() < v2)
+                    {
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                        m_prof_wait_v2_hits.fetch_add(1, std::memory_order_relaxed);
+#endif
+                        if (FAILED(m_d11_ctx4->Wait(m_fence11_d12.Get(), v2)))
+                        {
+                            hr = E_FAIL;
+                            return hr;
+                        }
+                    }
+                }
+                return hr;
+            }
+
             HRESULT present_locked(
                 UINT sync_interval, UINT flags,
                 const DXGI_PRESENT_PARAMETERS *params, bool use_present1)
             {
-                // 所有模式（Streamline / FFX FG / 普通同步代理）统一走主线程同步 Present。
+                // 2026-12-24（Perf #5）：仅 FFX FG 模式启用异步呈现线程，其余模式保持主线程同步 Present。
+                if (m_ffx_fg_mode && m_async_present_active)
+                    return present_ffx_fg_async(sync_interval, flags, params, use_present1);
                 return present_sync(sync_interval, flags, params, use_present1);
             }
 
@@ -3390,6 +5257,7 @@ void main(uint3 tid : SV_DispatchThreadID)
                 }
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
+                    stop_present_thread_locked();
                     (void)wait_idle_locked();
                 }
                 if (m_streamline_mode && m_streamline_ready &&
@@ -3427,6 +5295,10 @@ void main(uint3 tid : SV_DispatchThreadID)
                 // 围栏），再释放 m_real_sc / m_present_queue / m_proxy_factory /
                 // m_d12_dev_proxy / m_d12_dev，避免 D3D12 设备先归零导致子对象析构访问失效设备。
                 release_backbuffers_locked();
+                {
+                    std::lock_guard<std::mutex> qlock(m_queue_mutex);
+                    m_present_jobs.clear();
+                }
                 for (CmdSlot &slot : m_slots)
                 {
                     slot.list.Reset();
@@ -3450,12 +5322,18 @@ void main(uint3 tid : SV_DispatchThreadID)
                 m_fence12_d11.Reset();
                 m_fence11_d12.Reset();
                 m_fence12_d12.Reset();
-                m_hudless_yflip_cs.Reset();
-                m_hudless_ui_yflip_cs.Reset();
+                for (std::atomic<UINT64> &sv : m_hudless_slot_v2)
+                    sv.store(0, std::memory_order_release);
+                m_hudless_yflip_ps.Reset();
+                m_hudless_ui_mrt_ps.Reset();
+                m_mrt_opaque_bs.Reset();
                 m_ui_cb.Reset();
+                clear_hdr_mrt_caches();
                 m_sdr_ui_shadow_cache.clear();
                 m_d11_fence_val = 0;
                 m_d12_fence_val = 0;
+                // 2026-12-25（Feat #1）：释放 AMD Anti-Lag 2 前先清 FFX 交换链私有数据（m_real_sc 仍存活）。
+                amd_antilag2::dx12_deinit(m_al2_dx12, m_real_sc.Get());
                 if (m_real_sc)
                 {
                     // 2026-12-21（退出期窗口安全）：仅在全屏状态下调用 SetFullscreenState(FALSE)，
@@ -3477,6 +5355,16 @@ void main(uint3 tid : SV_DispatchThreadID)
                     CloseHandle(m_idle_event);
                     m_idle_event = nullptr;
                 }
+                if (m_v1_event != nullptr)
+                {
+                    CloseHandle(m_v1_event);
+                    m_v1_event = nullptr;
+                }
+                if (m_stop_event != nullptr)
+                {
+                    CloseHandle(m_stop_event);
+                    m_stop_event = nullptr;
+                }
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
                 if (m_fg_api.owned && m_fg_api.module != nullptr)
                     FreeLibrary(m_fg_api.module);
@@ -3488,6 +5376,25 @@ void main(uint3 tid : SV_DispatchThreadID)
             // 零 join / 零 CloseHandle / 零 Streamline 回调；进程退出时由 OS 回收资源。
             void detach_com_on_process_exit()
             {
+                // 2026-12-24（Perf #5，loader-lock 安全）：仅置停机标志，不 join / 不 CloseHandle / 不取锁。
+                m_worker_stop.store(true, std::memory_order_release);
+                m_hdr_overlay_hold_frames.store(0u, std::memory_order_release);
+                clear_hdr_mrt_caches();
+                m_async_present_active = false;
+                // 2026-12-25（Feat #1）：loader-lock 安全，仅清 AMD Anti-Lag 2 指针/标志（零 COM Release）。
+                amd_antilag2::dx12_detach_on_exit(m_al2_dx12);
+                m_worker_thread = nullptr;
+                m_v1_event = nullptr;
+                m_stop_event = nullptr;
+                for (PresentJob &job : m_present_jobs)
+                {
+                    (void)job.fg.depth.Detach();
+                    (void)job.fg.motion_vectors.Detach();
+                    (void)job.fg.hudless.Detach();
+                    (void)job.fg.ui.Detach();
+                    (void)job.fg.upscale_fence.Detach();
+                }
+                m_present_jobs.clear();
                 (void)m_d11_dev.Detach();
                 (void)m_d11_dev5.Detach();
                 (void)m_d11_ctx.Detach();
@@ -3511,16 +5418,16 @@ void main(uint3 tid : SV_DispatchThreadID)
                 (void)m_staged_fg.upscale_fence.Detach();
                 for (std::size_t i = 0; i < k_hudless_ring; ++i)
                 {
-                    (void)m_hudless_uav[i].Detach();
+                    (void)m_hudless_rtv[i].Detach();
                     (void)m_hudless_d12[i].Detach();
                     (void)m_hudless_d11[i].Detach();
                     (void)m_ui_rtv[i].Detach();
-                    (void)m_ui_uav[i].Detach();
                     (void)m_ui_d12[i].Detach();
                     (void)m_ui_d11[i].Detach();
                 }
-                (void)m_hudless_yflip_cs.Detach();
-                (void)m_hudless_ui_yflip_cs.Detach();
+                (void)m_hudless_yflip_ps.Detach();
+                (void)m_hudless_ui_mrt_ps.Detach();
+                (void)m_mrt_opaque_bs.Detach();
                 (void)m_ui_cb.Detach();
                 (void)m_sdr_ui_orig_bs.Detach();
                 for (ShadowBlendEntry &e : m_sdr_ui_shadow_cache)
@@ -3563,6 +5470,8 @@ void main(uint3 tid : SV_DispatchThreadID)
             std::vector<ComPtr<ID3D12Resource>> m_real_bbs;
             ComPtr<ID3D11Texture2D> m_bb_d11;
             ComPtr<ID3D12Resource> m_bb_d12;
+            // 2026-12-25（Feat #1）：AMD Anti-Lag 2 DX12 运行时状态（非 Streamline 且启用时初始化）。
+            amd_antilag2::Dx12State m_al2_dx12 {};
             bool m_streamline_mode = false;
             bool m_ffx_fg_mode = false;
             bool m_streamline_ready = false;
@@ -3576,6 +5485,29 @@ void main(uint3 tid : SV_DispatchThreadID)
             ComPtr<ID3D12Fence> m_fence12_d12;
             ComPtr<ID3D11Fence> m_fence11_d12;
             UINT64 m_d12_fence_val = 0;
+            // 2026-12-24（Perf #4）：延迟至下一帧 on_midframe_before_backbuffer_write() 等待的 D3D11 v2 围栏值。
+            std::atomic<UINT64> m_pending_bb_wait_v2 { 0 };
+            // 2026-12-24（Perf #5，对齐 7645280/2e7c0b9）：FFX FG 专用异步 Present 线程与队列状态。
+            bool m_async_present_active = false;
+            HANDLE m_v1_event = nullptr;
+            HANDLE m_stop_event = nullptr;
+            HANDLE m_worker_thread = nullptr;
+            std::mutex m_queue_mutex;
+            std::condition_variable m_worker_cv;
+            std::condition_variable m_space_cv;
+            std::deque<PresentJob> m_present_jobs;
+            bool m_worker_busy = false;
+            std::atomic<bool> m_worker_stop { false };
+            std::atomic<HRESULT> m_last_present_hr { S_OK };
+            std::atomic<bool> m_midframe_seen_this_frame { false };
+            // 2026-12-24（Perf #7，对齐 7645280）：恢复 2 个在途任务上限，并移除 Perf #5 在 Signal(v1) 后额外 Flush()
+            // 与 Present() 后追加 m_present_queue->Signal(v_post)；Perf #5B 降至 1 与 Perf #6 主线程 CPU 等 v1 均已证伪。
+            static constexpr std::size_t k_max_pending_presents = 2;
+            // 2026-12-24（Perf #7）：恢复 FFX FG 异步 Present 工作线程为默认路径，对齐 7645280（~360 FPS，无 200 ms 卡顿）。
+            static constexpr bool k_enable_ffx_fg_async_present_thread = true;
+            // 2026-12-24（Perf #14，零拷贝 UI）：直接将 4 槽共享 m_ui_d12[slot] 注册给 FFX 合成，
+            // 省去 4x33 MB 显存与每帧 4K CopyResource（66 MB/帧 + 4 条屏障）；若驱动直采异常可切回 true。
+            static constexpr bool k_enable_fg_local_ui_copy = false;
             HANDLE m_idle_event = nullptr;
             std::array<CmdSlot, 4> m_slots {};
             std::uint32_t m_cursor = 0;
@@ -3592,12 +5524,61 @@ void main(uint3 tid : SV_DispatchThreadID)
             std::mutex m_fg_stage_mutex;
             static constexpr std::size_t k_hudless_ring = 4;
             std::array<ComPtr<ID3D11Texture2D>, k_hudless_ring> m_hudless_d11 {};
-            std::array<ComPtr<ID3D11UnorderedAccessView>, k_hudless_ring> m_hudless_uav {};
+            std::array<ComPtr<ID3D11RenderTargetView>, k_hudless_ring> m_hudless_rtv {};
             std::array<ComPtr<ID3D12Resource>, k_hudless_ring> m_hudless_d12 {};
-            ComPtr<ID3D11ComputeShader> m_hudless_yflip_cs;
+            ComPtr<ID3D11PixelShader> m_hudless_yflip_ps;
+            ComPtr<ID3D11BlendState> m_mrt_opaque_bs;
+            // 2026-12-25（Perf #32）：HDR10 抓帧路径轻量 COM 指针缓存（不持强引用，仅比对当前帧实得指针身份）。
+            struct HdrSrv1CacheEntry
+            {
+                ID3D11ShaderResourceView *srv = nullptr;
+                bool match = false;
+                DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+            };
+            struct HdrSrv0CacheEntry
+            {
+                ID3D11ShaderResourceView *srv = nullptr;
+                bool match = false;
+                bool is_srgb = false;
+                DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+            };
+            std::array<HdrSrv1CacheEntry, 2> m_hdr_srv1_cache {};
+            std::uint32_t m_hdr_srv1_cache_cursor = 0;
+            std::array<HdrSrv0CacheEntry, 2> m_hdr_srv0_cache {};
+            std::uint32_t m_hdr_srv0_cache_cursor = 0;
+            ID3D11Buffer *m_hdr_cached_cb0 = nullptr;
+            bool m_hdr_cached_cb0_ok = false;
+            ID3D11Buffer *m_hdr_cached_cb13 = nullptr;
+            bool m_hdr_cached_cb13_ok = false;
+            ID3D11BlendState *m_hudless_cached_opaque_bs = nullptr;
+
+            void clear_hdr_mrt_caches() noexcept
+            {
+                for (HdrSrv1CacheEntry &e : m_hdr_srv1_cache)
+                    e = {};
+                m_hdr_srv1_cache_cursor = 0;
+                for (HdrSrv0CacheEntry &e : m_hdr_srv0_cache)
+                    e = {};
+                m_hdr_srv0_cache_cursor = 0;
+                m_hdr_cached_cb0 = nullptr;
+                m_hdr_cached_cb0_ok = false;
+                m_hdr_cached_cb13 = nullptr;
+                m_hdr_cached_cb13_ok = false;
+                m_hudless_cached_opaque_bs = nullptr;
+            }
+
             std::uint32_t m_hudless_cursor = 0;
+            // 2026-12-24（Perf #9）：4 槽 HUDLess/UI 环逐槽 D3D12 v2 围栏值。
+            std::array<std::atomic<UINT64>, k_hudless_ring> m_hudless_slot_v2 {};
             std::atomic<bool> m_hudless_enabled { false };
             std::atomic<bool> m_hudless_armed { false };
+            std::atomic<bool> m_hdr_post_capture_watch { false };
+            std::atomic<bool> m_hdr_post_capture_bb_dirty { false };
+            std::atomic<bool> m_hdr_overlay_fallback_logged { false };
+            // 2026-12-24（Perf #29）：ReShade overlay 保持期（检测到 overlay 绘制后保持 8 帧走 bb_copy，防菜单闪烁）。
+            std::atomic<std::uint32_t> m_hdr_overlay_hold_frames { 0 };
+            std::atomic<bool> m_capturing_reshade_sc { false };
+            IDXGISwapChain1 *m_captured_reshade_sc = nullptr;
             std::atomic<bool> m_bb_rtv_bound { false };
             std::atomic<bool> m_non_bb_cache_clear_req { false };
             ID3D11RenderTargetView *m_cached_bb_rtv = nullptr;
@@ -3611,14 +5592,15 @@ void main(uint3 tid : SV_DispatchThreadID)
             std::uint64_t m_hudless_diag_blend_reject = 0;
             std::array<ComPtr<ID3D11Texture2D>, k_hudless_ring> m_ui_d11 {};
             std::array<ComPtr<ID3D11RenderTargetView>, k_hudless_ring> m_ui_rtv {};
-            std::array<ComPtr<ID3D11UnorderedAccessView>, k_hudless_ring> m_ui_uav {};
             std::array<ComPtr<ID3D12Resource>, k_hudless_ring> m_ui_d12 {};
-            ComPtr<ID3D11ComputeShader> m_hudless_ui_yflip_cs;
+            ComPtr<ID3D11PixelShader> m_hudless_ui_mrt_ps;
             ComPtr<ID3D11Buffer> m_ui_cb;
             int m_ui_cb_hdr10 = -1;
             int m_ui_cb_srgb = -1;
+            int m_ui_cb_flags = -1;
             bool m_ui_ring_ready = false;
             bool m_sdr_ui_ring_ready = false;
+            DXGI_FORMAT m_ui_ring_format = DXGI_FORMAT_UNKNOWN;
             std::atomic<bool> m_sdr_ui_redirect_active { false };
             bool m_sdr_ui_bb_bound = false;
             std::size_t m_sdr_ui_slot = 0;
@@ -3746,6 +5728,16 @@ void main(uint3 tid : SV_DispatchThreadID)
             proxy->capture_hudless_after_draw(context, indexed);
     }
 
+    bool try_hdr10_mrt_replace_draw(
+        ID3D11DeviceContext *context, bool indexed,
+        OrigDrawCallbackFn orig_draw_fn, void *draw_user)
+    {
+        SwapChainProxy *proxy = g_active_proxy.load(std::memory_order_acquire);
+        if (proxy == nullptr)
+            return false;
+        return proxy->try_hdr10_mrt_replace_draw(context, indexed, orig_draw_fn, draw_user);
+    }
+
     // 2026-12-23（SDR 独立 UI 重定向）：零重入原始 D3D11 OM 虚函数注入与转发入口。
     void set_d3d11_orig_fns(
         OrigOmSetRenderTargetsFn orig_om_set_rt,
@@ -3815,6 +5807,41 @@ void main(uint3 tid : SV_DispatchThreadID)
             orig_bs(context, blend_state, blend_factor, sample_mask);
     }
 
+    bool is_hdr_post_capture_watching() noexcept
+    {
+        SwapChainProxy *proxy = g_active_proxy.load(std::memory_order_relaxed);
+        return proxy != nullptr && proxy->is_hdr_post_capture_watching();
+    }
+
+    void on_real_d11_om_set_render_targets(
+        UINT count, ID3D11RenderTargetView *const *rtvs) noexcept
+    {
+        SwapChainProxy *proxy = g_active_proxy.load(std::memory_order_acquire);
+        if (proxy != nullptr)
+            proxy->on_real_d11_om_set_render_targets(count, rtvs);
+    }
+
+    void begin_reshade_swapchain_capture(IDXGISwapChain1 *proxy_sc) noexcept
+    {
+        SwapChainProxy *active = g_active_proxy.load(std::memory_order_acquire);
+        if (proxy_sc != nullptr && active != nullptr &&
+            static_cast<IDXGISwapChain1 *>(active) == proxy_sc)
+        {
+            active->begin_reshade_sc_capture();
+        }
+    }
+
+    IDXGISwapChain1 *end_reshade_swapchain_capture(IDXGISwapChain1 *proxy_sc) noexcept
+    {
+        SwapChainProxy *active = g_active_proxy.load(std::memory_order_acquire);
+        if (proxy_sc != nullptr && active != nullptr &&
+            static_cast<IDXGISwapChain1 *>(active) == proxy_sc)
+        {
+            return active->end_reshade_sc_capture();
+        }
+        return nullptr;
+    }
+
     void shutdown_before_process_exit(void (*before_d3d12_release)()) noexcept
     {
         // 2026-12-21（退出期前置清理）：在宿主 ExitProcess 进入 loader lock 前置位 g_exiting，
@@ -3868,6 +5895,10 @@ void main(uint3 tid : SV_DispatchThreadID)
             d12->AddRef();
         out.d12_device = d12;
         out.proxy_swapchain = static_cast<IDXGISwapChain1 *>(proxy);
+        out.raw_dxgi_create_sc_for_hwnd =
+            (callbacks.streamline.create_swapchain == nullptr && callbacks.bypass_reshade_d3d12)
+                ? proxy->query_raw_dxgi_create_sc_for_hwnd()
+                : nullptr;
         return S_OK;
     }
 }

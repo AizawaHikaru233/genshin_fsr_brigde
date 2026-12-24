@@ -96,6 +96,8 @@ $configValues = [ordered]@{
     'Ffx12D3D12SwapChain'       = '0'   # 共享 BackBuffer D3D12 代理（默认 0）；开启会隐式将 ngx 切到 Ngx12Backend（NgxZeroCopy 无效）NgxReflex 经代理路径挂载
     'Ffx12FrameGen'             = '0'   # 原生 FidelityFX 帧生成（默认 0；隐含 D3D12 代理交换链；与 NgxDlssg=on 互斥）
     'Ffx12FrameGenHudless'      = '1'   # 2026-12-23：Phase 2B 后处理完成/UI 前真 4K HUD-less 抓帧（HDR10 srv1_yflip / SDR bb_copy，默认 1；仅 Ffx12FrameGen=1 时生效）
+    'Ffx12AntiLag2'             = '1'   # 2026-12-25（Feat #1）：AMD Anti-Lag 2 低延迟（DX12 + FFX 4.0.2 帧生成原生协同 + 纯 D3D11 回退，默认 1=开；非 AMD / NGX / Streamline 自动跳过）
+    'Ffx12AntiLag2MaxFps'       = '0'   # 2026-12-25（Feat #1）：Anti-Lag 2 内置帧率上限（0=不限帧，上限 1000）
     'Fsr2FastStateTracking'     = '1'   # 学到目标 PS hash 后旁路状态镜像钩子（必须为 1）
     # ---- 5. 画面参数（已按本游戏调优，勿改）/ Frame parameters ----
     # 运动解码：**必须为 1**。2026-09-18 实测 Ffx12MotionDecode=0（raw 变体）会**大幅加剧闪烁**

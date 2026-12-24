@@ -108,9 +108,15 @@ namespace d3d12_proxy
         ProxyDestroyFn on_destroy = nullptr;
         bool enable_frame_gen = false;
         bool enable_hudless = false;
+        // 2026-12-25（Feat #1）：AMD Anti-Lag 2（DX12 + FFX 4.0.2 帧生成原生协同）。
+        bool enable_antilag2 = false;
+        std::uint32_t antilag2_max_fps = 0u;
         // 2026-12-23（独立 UI 合成）：启用 RegisterUiResourceDX12（SDR 离屏 UI 重定向 / HDR10 Phase 2C）。
         // OptiScaler FGInput=FSRFG 或建环失败时自动回退 Phase 2B HUDLessColor。
         bool enable_separate_ui = false;
+        // 2026-12-24（Perf #25）：检测到 ReShade 时（非 Streamline 路径）改用 ID3D12DeviceFactory
+        // 绕过 ReShade D3D12 包装，消除 D3D12 队列锁争用与 RootSignature 改写开销。
+        bool bypass_reshade_d3d12 = false;
         std::wstring fg_dll_dir;
         StreamlineHooks streamline {};
         // 2026-12-23（NgxReflex 默认挂载）：非 Streamline 路径的锁外 Reflex 回调；
@@ -124,6 +130,9 @@ namespace d3d12_proxy
     {
         IDXGISwapChain1 *proxy_swapchain = nullptr;
         ID3D12Device *d12_device = nullptr;
+        // 2026-12-24（Perf #25）：经校验位于 dxgi.dll 内的原始 IDXGIFactory2::CreateSwapChainForHwnd，
+        // 供外层短暂 Detour 让 ReShade 以 D3D11 方式包装 proxy_swapchain（未启用或校验失败为 nullptr）。
+        OrigCreateSwapChainForHwndFn raw_dxgi_create_sc_for_hwnd = nullptr;
     };
 
     // 2026-12-20（Phase 1：DX11 帧生成呈现层前置原型）：
@@ -188,6 +197,13 @@ namespace d3d12_proxy
     // HDR10 走 PS SRV[1] 翻转，SDR 走 bb_copy）到 4 槽共享环。
     void capture_hudless_after_draw(ID3D11DeviceContext *context, bool indexed);
 
+    // 2026-12-24（Perf #29）：HDR10 单遍 MRT Pixel Shader 替代原合成 Draw + 4K UAV Compute Shader。
+    // 返回 true 表示本 Draw 已在内部替换执行并完成 m_staged_fg 暂存。
+    using OrigDrawCallbackFn = void (*)(ID3D11DeviceContext *, void *);
+    bool try_hdr10_mrt_replace_draw(
+        ID3D11DeviceContext *context, bool indexed,
+        OrigDrawCallbackFn orig_draw_fn, void *draw_user);
+
     // 2026-12-23（SDR 独立 UI 重定向）：零重入原始 D3D11 OM 虚函数签名与入口。
     using OrigOmSetRenderTargetsFn = void (STDMETHODCALLTYPE *)(
         ID3D11DeviceContext *, UINT, ID3D11RenderTargetView *const *, ID3D11DepthStencilView *);
@@ -213,4 +229,15 @@ namespace d3d12_proxy
     void on_sdr_om_set_blend_state(
         ID3D11DeviceContext *context, ID3D11BlendState *blend_state,
         const FLOAT blend_factor[4], UINT sample_mask) noexcept;
+
+    // 2026-12-24（Perf #25）：HDR10 抓帧后至 Present 前监听原生 D3D11 OMSetRenderTargets，
+    // 检测 ReShade Home 菜单或 .fx 特效向代理后缓冲绘制，仅在该帧回退 bb_copy 保持菜单可见。
+    bool is_hdr_post_capture_watching() noexcept;
+    void on_real_d11_om_set_render_targets(
+        UINT count, ID3D11RenderTargetView *const *rtvs) noexcept;
+
+    // 2026-12-24（Perf #25B）：在 ReShade D3D11 包装窗口内通过标准 SetPrivateData 捕获内层 ReShade 交换链指针，
+    // 供外层在检测到第三方重复包装时剥离多余外层，避免双交换链并发冲突。
+    void begin_reshade_swapchain_capture(IDXGISwapChain1 *proxy_sc) noexcept;
+    IDXGISwapChain1 *end_reshade_swapchain_capture(IDXGISwapChain1 *proxy_sc) noexcept;
 }
