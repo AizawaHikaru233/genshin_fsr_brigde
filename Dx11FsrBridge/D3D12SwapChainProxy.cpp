@@ -16,6 +16,7 @@ Licensed under the AGPL-3.0 License.
 
 #include "D3D12SwapChainProxy.h"
 #include "AmdAntiLag2.h"
+#include "AmdFfxDriverUpgrade.h"
 
 #include <algorithm>
 #include <array>
@@ -3071,6 +3072,9 @@ MrtOut main(float4 pos : SV_Position)
             {
                 if (m_fg_api.module != nullptr && m_fg_api.create != nullptr)
                     return true;
+                // 2026-12-25（参考 dlssg-to-fsr3）：加载 FG 运行时前挂接 AMD 驱动 FSR4 FG 升级代理，
+                // 使 amd_fidelityfx_loader_dx12.dll 在非白名单游戏中也能启用驱动内置 FSR4 FG 模型。
+                amd_ffx_driver_upgrade::initialize(m_d12_dev.Get(), m_cb.log);
                 auto try_bind = [this](HMODULE mod, bool owned, const char *how) -> bool
                 {
                     if (mod == nullptr)
@@ -3333,7 +3337,7 @@ MrtOut main(float4 pos : SV_Position)
                 params->backbufferTransferFunction = hdr10
                     ? FFX_API_BACKBUFFER_TRANSFER_FUNCTION_PQ
                     : FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
-                params->minMaxLuminance[0] = 0.0f;
+                params->minMaxLuminance[0] = 0.0001f;
                 params->minMaxLuminance[1] = hdr10 ? 1000.0f : 1.0f;
                 params->reset = self->m_last_fg_reset.load(std::memory_order_acquire);
                 const ffxReturnCode_t rc = self->m_fg_api.dispatch(&self->m_fg_ctx, &params->header);

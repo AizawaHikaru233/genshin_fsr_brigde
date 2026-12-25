@@ -33,6 +33,7 @@
 #include "NgxReflex.h"
 // 2026-12-25（Feat #1）：AMD Anti-Lag 2 纯逻辑头（无条件包含，Release/测试构型均安全）。
 #include "AmdAntiLag2.h"
+#include "AmdFfxDriverUpgrade.h"
 // 2026-12-20（Stage B，NGX DLSS-G Phase 1）：纯标准库头（零 D3D/Win32/NGX），4 构型均可包含；
 // 运行期 ngx_dlssg::* 调用点均在 DX11FSRBRIDGE_ENABLE_NGX && DX11FSRBRIDGE_ENABLE_DLSSG 内。
 #include "NgxDlssG.h"
@@ -1357,6 +1358,27 @@ static ScannedModelCatalog scan_all_model_versions()
         {
             push(opti_root / L"OptiScaler", L"amd_fidelityfx_framegeneration_dx12.dll", "OptiScaler");
             push(opti_root, L"amd_fidelityfx_framegeneration_dx12.dll", "OptiScaler");
+        }
+        // 2026-12-25：接入 AMD 驱动内置 FSR4 FG（经 amd_fidelityfx_loader_dx12.dll + AmdFfxDriverUpgrade）。
+        const bool amd_drv_fg = (GetModuleHandleW(L"amdxcffx64.dll") != nullptr) ||
+                                (GetModuleHandleA("amdxx64.dll") != nullptr) ||
+                                (g_adapter_vendor.load(std::memory_order_relaxed) == 0x1002u);
+        if (amd_drv_fg)
+        {
+            for (const std::filesystem::path &p : {
+                     opti_root.empty() ? std::filesystem::path() : (opti_root / L"OptiScaler" / L"amd_fidelityfx_loader_dx12.dll"),
+                     opti_root.empty() ? std::filesystem::path() : (opti_root / L"amd_fidelityfx_loader_dx12.dll"),
+                     payload_amd.empty() ? std::filesystem::path() : (payload_amd / L"amd_fidelityfx_loader_dx12.dll"),
+                     g_module_dir.empty() ? std::filesystem::path() : (g_module_dir / L"amd_fidelityfx_loader_dx12.dll"),
+                     sys_p.empty() ? std::filesystem::path() : (sys_p / L"amd_fidelityfx_loader_dx12.dll"),
+                 })
+            {
+                if (file_exists_w(p))
+                {
+                    cands.push_back(CandFile { p, "AMD Driver (amd_fidelityfx_loader_dx12.dll)" });
+                    break;
+                }
+            }
         }
         std::vector<bridge_osd_logic::ModelVersionOption> raw;
         for (const auto &entry : collect_unique_files(cands))
@@ -14283,6 +14305,7 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
             // 2026-12-24（Fix #10B）：退出期 Detach 名牌叠加全局 D3D11 ComPtr，避免 CRT 静态析构访问已销毁对象。
             nameplate_overlay::shutdown_on_detach();
             bridge_osd::shutdown_on_detach(true);
+            amd_ffx_driver_upgrade::shutdown(true);
             d3d12_proxy::detach_on_process_exit();
             amd_antilag2::dx11_detach_on_exit();
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
@@ -14303,6 +14326,7 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
             uninstall_swapchain_detour_hooks();
             uninstall_real_d11_om_detour();
             bridge_osd::shutdown_on_detach(false);
+            amd_ffx_driver_upgrade::shutdown(false);
             d3d12_proxy::detach_on_process_exit();
             amd_antilag2::dx11_shutdown();
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)

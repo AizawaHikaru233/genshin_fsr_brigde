@@ -182,6 +182,8 @@ add_library(Dx11FsrBridge SHARED
     D3D12SwapChainProxy.cpp
     # 2026-12-25（Feat #1）：AMD Anti-Lag 2（DX12 + FFX 4.0.2 帧生成原生协同 + 纯 D3D11 回退）。
     AmdAntiLag2.cpp
+    # 2026-12-25（参考 dlssg-to-fsr3）：AMD 驱动内置 FSR4 帧生成 Provider 升级代理。
+    AmdFfxDriverUpgrade.cpp
     # 2026-12-25（Feat OSD v2）：基于 Dear ImGui 的轻量化内置 OSD 叠加层与 FPS 浮窗。
     BridgeOsd.cpp
     third_party/imgui/imgui.cpp
