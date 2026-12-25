@@ -2410,6 +2410,148 @@ void test_cloth_depth_repair_pure_logic()
                                               true, 1u, 1936u, 0.05f, out));
         CHECK(near_eq(out, 0.05f));
     }
+
+    // 2026-12-25：compute_cloth_apply_dispatch_groups 边界（[32,8,1] 每线程 4px，x 组宽 128）。
+    {
+        CHECK(!compute_cloth_apply_dispatch_groups(0u, 1080u).valid);
+        CHECK(!compute_cloth_apply_dispatch_groups(1920u, 0u).valid);
+        CHECK(!compute_cloth_apply_dispatch_groups(65535u * 4u + 1u, 1080u).valid);
+        CHECK(!compute_cloth_apply_dispatch_groups(1920u, 65535u * 4u + 1u).valid);
+
+        const ClothApplyDispatchGroups g1 = compute_cloth_apply_dispatch_groups(1u, 1u);
+        CHECK(g1.valid);
+        CHECK_EQ(g1.gx, 1u);
+        CHECK_EQ(g1.gy, 1u);
+
+        const ClothApplyDispatchGroups g128 = compute_cloth_apply_dispatch_groups(128u, 8u);
+        CHECK(g128.valid);
+        CHECK_EQ(g128.gx, 1u);
+        CHECK_EQ(g128.gy, 1u);
+
+        const ClothApplyDispatchGroups g129 = compute_cloth_apply_dispatch_groups(129u, 9u);
+        CHECK(g129.valid);
+        CHECK_EQ(g129.gx, 2u);
+        CHECK_EQ(g129.gy, 2u);
+
+        const ClothApplyDispatchGroups g1080 = compute_cloth_apply_dispatch_groups(1920u, 1080u);
+        CHECK(g1080.valid);
+        CHECK_EQ(g1080.gx, 15u);
+        CHECK_EQ(g1080.gy, 135u);
+
+        const ClothApplyDispatchGroups g4k = compute_cloth_apply_dispatch_groups(3840u, 2160u);
+        CHECK(g4k.valid);
+        CHECK_EQ(g4k.gx, 30u);
+        CHECK_EQ(g4k.gy, 270u);
+
+        const ClothApplyDispatchGroups gmax =
+            compute_cloth_apply_dispatch_groups(65535u * 4u, 65535u * 4u);
+        CHECK(gmax.valid);
+        CHECK_EQ(gmax.gx, 2048u);
+        CHECK_EQ(gmax.gy, 32768u);
+    }
+
+    // 2026-12-25：compute_cloth_seed_dispatch_groups（[32,4,1] 4 线程/格，覆盖 8×4）边界。
+    {
+        CHECK(!compute_cloth_seed_dispatch_groups(0u, 540u).valid);
+        CHECK(!compute_cloth_seed_dispatch_groups(960u, 0u).valid);
+        CHECK(!compute_cloth_seed_dispatch_groups(65536u, 540u).valid);
+        CHECK(!compute_cloth_seed_dispatch_groups(960u, 65536u).valid);
+
+        const ClothApplyDispatchGroups g1 = compute_cloth_seed_dispatch_groups(1u, 1u);
+        CHECK(g1.valid);
+        CHECK_EQ(g1.gx, 1u);
+        CHECK_EQ(g1.gy, 1u);
+
+        const ClothApplyDispatchGroups g_aligned = compute_cloth_seed_dispatch_groups(8u, 4u);
+        CHECK(g_aligned.valid);
+        CHECK_EQ(g_aligned.gx, 1u);
+        CHECK_EQ(g_aligned.gy, 1u);
+
+        const ClothApplyDispatchGroups g_unaligned = compute_cloth_seed_dispatch_groups(9u, 5u);
+        CHECK(g_unaligned.valid);
+        CHECK_EQ(g_unaligned.gx, 2u);
+        CHECK_EQ(g_unaligned.gy, 2u);
+
+        const ClothApplyDispatchGroups g4k = compute_cloth_seed_dispatch_groups(960u, 540u);
+        CHECK(g4k.valid);
+        CHECK_EQ(g4k.gx, 120u);
+        CHECK_EQ(g4k.gy, 135u);
+
+        const ClothApplyDispatchGroups g_odd = compute_cloth_seed_dispatch_groups(481u, 271u);
+        CHECK(g_odd.valid);
+        CHECK_EQ(g_odd.gx, 61u);
+        CHECK_EQ(g_odd.gy, 68u);
+
+        const ClothApplyDispatchGroups gmax =
+            compute_cloth_seed_dispatch_groups(65535u, 65535u);
+        CHECK(gmax.valid);
+        CHECK_EQ(gmax.gx, 8192u);
+        CHECK_EQ(gmax.gy, 16384u);
+    }
+
+    // 2026-12-25：compute_cloth_jfa_dispatch_groups（[32,4,1] 2px/thread，覆盖 64×4）边界。
+    {
+        CHECK(!compute_cloth_jfa_dispatch_groups(0u, 540u).valid);
+        CHECK(!compute_cloth_jfa_dispatch_groups(960u, 0u).valid);
+        CHECK(!compute_cloth_jfa_dispatch_groups(65536u, 540u).valid);
+        CHECK(!compute_cloth_jfa_dispatch_groups(960u, 65536u).valid);
+
+        const ClothApplyDispatchGroups g1 = compute_cloth_jfa_dispatch_groups(1u, 1u);
+        CHECK(g1.valid);
+        CHECK_EQ(g1.gx, 1u);
+        CHECK_EQ(g1.gy, 1u);
+
+        const ClothApplyDispatchGroups g_aligned = compute_cloth_jfa_dispatch_groups(64u, 4u);
+        CHECK(g_aligned.valid);
+        CHECK_EQ(g_aligned.gx, 1u);
+        CHECK_EQ(g_aligned.gy, 1u);
+
+        const ClothApplyDispatchGroups g_unaligned = compute_cloth_jfa_dispatch_groups(65u, 5u);
+        CHECK(g_unaligned.valid);
+        CHECK_EQ(g_unaligned.gx, 2u);
+        CHECK_EQ(g_unaligned.gy, 2u);
+
+        const ClothApplyDispatchGroups g4k = compute_cloth_jfa_dispatch_groups(960u, 540u);
+        CHECK(g4k.valid);
+        CHECK_EQ(g4k.gx, 15u);
+        CHECK_EQ(g4k.gy, 135u);
+
+        const ClothApplyDispatchGroups g_odd = compute_cloth_jfa_dispatch_groups(481u, 271u);
+        CHECK(g_odd.valid);
+        CHECK_EQ(g_odd.gx, 8u);
+        CHECK_EQ(g_odd.gy, 68u);
+
+        const ClothApplyDispatchGroups gmax =
+            compute_cloth_jfa_dispatch_groups(65535u, 65535u);
+        CHECK(gmax.valid);
+        CHECK_EQ(gmax.gx, 1024u);
+        CHECK_EQ(gmax.gy, 16384u);
+    }
+
+    // 2026-12-25：pack_cloth_apply_dequant_cb 布局、对齐、逐元素复制与 nullptr 防护。
+    {
+        CHECK_EQ(sizeof(ClothApplyDequantCb), 80u);
+        CHECK_EQ(alignof(ClothApplyDequantCb), 16u);
+
+        float mat[16] {};
+        for (int i = 0; i < 16; ++i)
+            mat[i] = static_cast<float>(i) * 0.25f - 1.5f;
+        const ClothApplyDequantCb cb = pack_cloth_apply_dequant_cb(mat, 1936u);
+        for (int i = 0; i < 16; ++i)
+            CHECK(cb.clip_to_prev_clip[i] == mat[i]);
+        CHECK_EQ(cb.max_radius_sq, 1936u);
+        CHECK_EQ(cb.pad0, 0u);
+        CHECK_EQ(cb.pad1, 0u);
+        CHECK_EQ(cb.pad2, 0u);
+
+        const ClothApplyDequantCb cb_null = pack_cloth_apply_dequant_cb(nullptr, 576u);
+        for (int i = 0; i < 16; ++i)
+            CHECK(cb_null.clip_to_prev_clip[i] == 0.0f);
+        CHECK_EQ(cb_null.max_radius_sq, 576u);
+        CHECK_EQ(cb_null.pad0, 0u);
+        CHECK_EQ(cb_null.pad1, 0u);
+        CHECK_EQ(cb_null.pad2, 0u);
+    }
 }
 
 // 2026-12-23（P1 多实例活性改用 Present 帧级 + 同帧次序交棒）：纯函数判据边界全覆盖。
@@ -2769,6 +2911,247 @@ void test_ui_expected_outputs()
     }
 }
 
+// 2026-12-25（DLSS SR 静态世界 FP32 运动矢量去量化）：纯逻辑单测。
+void test_is_identity_reprojection()
+{
+    using namespace ngx_dlssg;
+
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+
+    float id[16] {};
+    id[0] = 1.0f; id[5] = 1.0f; id[10] = 1.0f; id[15] = 1.0f;
+    CHECK(is_identity_reprojection(id));
+    CHECK(!is_identity_reprojection(nullptr));
+
+    // 5e-7 <= 1e-6 视为单位阵；2e-6 > 1e-6 视为非单位阵。
+    float within[16] {};
+    std::memcpy(within, id, sizeof(id));
+    within[0] = 1.0f + 5e-7f;
+    CHECK(is_identity_reprojection(within));
+
+    float beyond[16] {};
+    std::memcpy(beyond, id, sizeof(id));
+    beyond[15] = 1.0f - 2e-6f;
+    CHECK(!is_identity_reprojection(beyond));
+
+    float offdiag[16] {};
+    std::memcpy(offdiag, id, sizeof(id));
+    offdiag[12] = 2e-6f;
+    CHECK(!is_identity_reprojection(offdiag));
+
+    float has_nan[16] {};
+    std::memcpy(has_nan, id, sizeof(id));
+    has_nan[3] = qnan;
+    CHECK(!is_identity_reprojection(has_nan));
+
+    float has_inf[16] {};
+    std::memcpy(has_inf, id, sizeof(id));
+    has_inf[7] = pinf;
+    CHECK(!is_identity_reprojection(has_inf));
+}
+
+void test_dequantize_static_upscale_mv_pixel()
+{
+    using namespace ngx_dlssg;
+
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+
+    auto make_clip_to_prev = [](float cmvx, float cmvy, float m[16])
+    {
+        std::memset(m, 0, sizeof(float) * 16u);
+        m[0] = 1.0f;
+        m[5] = 1.0f;
+        m[10] = 1.0f;
+        m[12] = 2.0f * cmvx;
+        m[13] = -2.0f * cmvy;
+        m[15] = 1.0f;
+    };
+
+    const float kW = 1920.0f;
+    const float kH = 1080.0f;
+    const float kZ = 0.5f;
+
+    // 1) 静止镜头门控：cam_px <= 0.05 时 cam_gate == 0，微运动必须原样保留。
+    {
+        float m[16] {};
+        make_clip_to_prev(0.02f / kW, 0.0f, m); // 0.02 px < 0.05 px
+        const float raw_x = 0.0005f;
+        const float raw_y = -0.0003f;
+        const MvDequantOut r =
+            dequantize_static_upscale_mv_pixel(100.0f, 200.0f, kZ, raw_x, raw_y, m, kW, kH);
+        CHECK(!r.replaced);
+        CHECK(r.x == raw_x);
+        CHECK(r.y == raw_y);
+    }
+
+    // 2) 底向上 Y 映射与 Y 符号往返验证：使用含 Y 缩放的透视/剪切项区分 y_top 与 y_bottom。
+    {
+        float m[16] {};
+        std::memset(m, 0, sizeof(float) * 16u);
+        m[0] = 1.0f;
+        m[5] = 1.05f; // 非 1 缩放，使得 y_top 与 y_bottom 产生相反符号的 cam_mv.y
+        m[10] = 1.0f;
+        m[12] = 0.08f; // cam_mv.x = 0.04
+        m[15] = 1.0f;
+        const float px = 960.0f;
+        const float py_bottom = 100.0f; // 对应 y_top = 979
+        const double y_top = (static_cast<double>(kH) - 1.0) - static_cast<double>(py_bottom);
+        const double uv_y = (y_top + 0.5) / static_cast<double>(kH);
+        const double cur_ndc_y = 1.0 - uv_y * 2.0;
+        const double prev_uv_y = 0.5 - (cur_ndc_y * 1.05) * 0.5;
+        const float expected_cam_top_y = static_cast<float>(prev_uv_y - uv_y);
+        const float raw_y = -expected_cam_top_y; // 共享缓冲 Y 符号相反
+        const float q1 = 4.0f * std::sqrt(0.04f) / 1023.0f;
+        const float raw_x = 0.04f + 0.5f * q1;
+        const MvDequantOut r =
+            dequantize_static_upscale_mv_pixel(px, py_bottom, kZ, raw_x, raw_y, m, kW, kH);
+        CHECK(r.replaced);
+        CHECK(std::fabs(r.x - 0.04f) < 1e-5f);
+        CHECK(std::fabs(r.y - (-expected_cam_top_y)) < 1e-5f);
+        // 若误用 y_bottom 而非 y_top，expected_cam_top_y 会反号（误差极大），此处确保符号正确。
+        CHECK(expected_cam_top_y * r.y < 0.0f);
+    }
+
+    // 3) 运动镜头静态像素：落在误差带内的 raw_mv 被替换为解析 cam_mv（带 Y 符号翻转）。
+    {
+        float m[16] {};
+        make_clip_to_prev(0.04f, 0.02f, m);
+        const float q1 = 4.0f * std::sqrt(0.04f) / 1023.0f;
+        const float raw_x = 0.04f + 0.7f * q1;
+        const float raw_y = -(0.02f + 0.5f * q1);
+        const MvDequantOut r =
+            dequantize_static_upscale_mv_pixel(500.0f, 300.0f, kZ, raw_x, raw_y, m, kW, kH);
+        CHECK(r.replaced);
+        CHECK(std::fabs(r.x - 0.04f) < 1e-5f);
+        CHECK(std::fabs(r.y - (-0.02f)) < 1e-5f);
+    }
+
+    // 4) 运动镜头动态像素：偏差远超 1.75*q1 + 0.75/dim，必须原样保留。
+    {
+        float m[16] {};
+        make_clip_to_prev(0.04f, 0.02f, m);
+        const float q1 = 4.0f * std::sqrt(0.04f) / 1023.0f;
+        const float raw_x = 0.04f + 10.0f * q1;
+        const float raw_y = -(0.02f - 10.0f * q1);
+        const MvDequantOut r =
+            dequantize_static_upscale_mv_pixel(500.0f, 300.0f, kZ, raw_x, raw_y, m, kW, kH);
+        CHECK(!r.replaced);
+        CHECK(r.x == raw_x);
+        CHECK(r.y == raw_y);
+    }
+
+    // 5) fail-open：NaN / Inf / 小 w / 空矩阵 / 零尺寸。
+    {
+        float m[16] {};
+        make_clip_to_prev(0.04f, 0.02f, m);
+        const float rx = 0.11f;
+        const float ry = -0.22f;
+
+        MvDequantOut r =
+            dequantize_static_upscale_mv_pixel(10.0f, 20.0f, qnan, rx, ry, m, kW, kH);
+        CHECK(!r.replaced && r.x == rx && r.y == ry);
+
+        r = dequantize_static_upscale_mv_pixel(10.0f, 20.0f, pinf, rx, ry, m, kW, kH);
+        CHECK(!r.replaced && r.x == rx && r.y == ry);
+
+        r = dequantize_static_upscale_mv_pixel(10.0f, 20.0f, kZ, qnan, ry, m, kW, kH);
+        CHECK(!r.replaced && std::isnan(r.x) && r.y == ry);
+
+        r = dequantize_static_upscale_mv_pixel(10.0f, 20.0f, kZ, rx, pinf, m, kW, kH);
+        CHECK(!r.replaced && r.x == rx && std::isinf(r.y));
+
+        r = dequantize_static_upscale_mv_pixel(10.0f, 20.0f, kZ, rx, ry, nullptr, kW, kH);
+        CHECK(!r.replaced && r.x == rx && r.y == ry);
+
+        r = dequantize_static_upscale_mv_pixel(10.0f, 20.0f, kZ, rx, ry, m, 0.0f, kH);
+        CHECK(!r.replaced && r.x == rx && r.y == ry);
+
+        float m_small_w[16] {};
+        make_clip_to_prev(0.04f, 0.02f, m_small_w);
+        m_small_w[15] = 1e-6f;
+        r = dequantize_static_upscale_mv_pixel(10.0f, 20.0f, kZ, rx, ry, m_small_w, kW, kH);
+        CHECK(!r.replaced && r.x == rx && r.y == ry);
+    }
+}
+
+void test_upscale_camera_tracker()
+{
+    using namespace ngx_dlssg;
+
+    auto make_pose = [](std::uint64_t cam_id, float tx, float ty, float tz,
+                        bool ortho = false) -> CameraPoseInput
+    {
+        CameraPoseInput p {};
+        p.valid = true;
+        p.orthographic = ortho;
+        p.camera_id = cam_id;
+        p.fov_v_rad = 1.04719755f; // 60 deg
+        p.aspect = 16.0f / 9.0f;
+        p.near_z = 0.1f;
+        p.far_z = 1000.0f;
+        // OpenGL 列主序 w2c：平移分量位于 m12/m13/m14。
+        p.w2c[0] = 1.0f;
+        p.w2c[5] = 1.0f;
+        p.w2c[10] = -1.0f;
+        p.w2c[15] = 1.0f;
+        p.w2c[12] = tx;
+        p.w2c[13] = ty;
+        p.w2c[14] = tz;
+        return p;
+    };
+
+    UpscaleCameraTracker tr;
+    float out[16] {};
+
+    // 1) 首帧建基线返回 false。
+    CHECK(!tr.step(make_pose(101u, 0.0f, 0.0f, 0.0f), 1920u, 1080u, 1u, false, out));
+    CHECK(tr.has_prev);
+
+    // 2) 静止帧（单位重投影）返回 false。
+    CHECK(!tr.step(make_pose(101u, 0.0f, 0.0f, 0.0f), 1920u, 1080u, 1u, false, out));
+
+    // 3) 移动帧返回 true 且输出非单位矩阵。
+    CHECK(tr.step(make_pose(101u, 1.0f, 0.0f, 0.0f), 1920u, 1080u, 1u, false, out));
+    CHECK(!is_identity_reprojection(out));
+
+    // 4) camera_id 切换复位返回 false，下一帧移动可恢复。
+    CHECK(!tr.step(make_pose(202u, 2.0f, 0.0f, 0.0f), 1920u, 1080u, 1u, false, out));
+    CHECK(tr.step(make_pose(202u, 3.0f, 0.0f, 0.0f), 1920u, 1080u, 1u, false, out));
+
+    // 5) instance_key 切换复位返回 false，下一帧移动可恢复。
+    CHECK(!tr.step(make_pose(202u, 4.0f, 0.0f, 0.0f), 1920u, 1080u, 2u, false, out));
+    CHECK(tr.step(make_pose(202u, 5.0f, 0.0f, 0.0f), 1920u, 1080u, 2u, false, out));
+
+    // 6) 分辨率 (rw, rh) 切换复位返回 false，下一帧移动可恢复。
+    CHECK(!tr.step(make_pose(202u, 6.0f, 0.0f, 0.0f), 2560u, 1440u, 2u, false, out));
+    CHECK(tr.step(make_pose(202u, 7.0f, 0.0f, 0.0f), 2560u, 1440u, 2u, false, out));
+
+    // 7) frame_reset 复位返回 false，下一帧移动可恢复。
+    CHECK(!tr.step(make_pose(202u, 8.0f, 0.0f, 0.0f), 2560u, 1440u, 2u, true, out));
+    CHECK(tr.step(make_pose(202u, 9.0f, 0.0f, 0.0f), 2560u, 1440u, 2u, false, out));
+
+    // 8) 无效 / 正交帧必须清除 has_prev，使随后的首个有效帧不能与陈旧历史重投影。
+    CHECK(!tr.step(make_pose(202u, 10.0f, 0.0f, 0.0f, true), 2560u, 1440u, 2u, false, out));
+    CHECK(!tr.has_prev);
+    CHECK(!tr.step(make_pose(202u, 11.0f, 0.0f, 0.0f), 2560u, 1440u, 2u, false, out));
+    CHECK(tr.has_prev);
+    CHECK(tr.step(make_pose(202u, 12.0f, 0.0f, 0.0f), 2560u, 1440u, 2u, false, out));
+
+    CameraPoseInput invalid {};
+    CHECK(!tr.step(invalid, 2560u, 1440u, 2u, false, out));
+    CHECK(!tr.has_prev);
+    CHECK(!tr.step(make_pose(202u, 13.0f, 0.0f, 0.0f), 2560u, 1440u, 2u, false, out));
+
+    // 9) 显式 reset 清空所有状态。
+    tr.reset();
+    CHECK(!tr.has_prev);
+    CHECK_EQ(tr.last_instance_key, 0u);
+    CHECK_EQ(tr.last_rw, 0u);
+    CHECK_EQ(tr.last_rh, 0u);
+}
+
 } // namespace
 
 int main()
@@ -2789,6 +3172,9 @@ int main()
     test_temporal_reset_tracker();
     test_camera_matrices_pure_logic();
     test_dequantize_static_mv_pixel();
+    test_is_identity_reprojection();
+    test_dequantize_static_upscale_mv_pixel();
+    test_upscale_camera_tracker();
     test_mfg_resolve();
     test_cloth_depth_repair_pure_logic();
     test_p1_present_liveness();

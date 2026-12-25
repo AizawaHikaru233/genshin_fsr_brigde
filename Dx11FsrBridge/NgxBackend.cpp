@@ -43,6 +43,7 @@
 #include <cstdarg>        // va_list / va_start / va_end（log_ngx_* 的 varargs）
 #include <cstdint>        // std::uint8_t（DLSS 版本资源的读缓冲）
 #include <cstdio>         // _vsnwprintf_s / std::snprintf
+#include <cmath>          // fabs
 #include <cstring>        // memcpy / strlen
 #include <limits>         // std::numeric_limits<float>::quiet_NaN()（cb_uploaded_* 初值）
 #include <mutex>          // std::once_flag / std::call_once（ngx_vt_guard armed 行只打一次，T3a）
@@ -82,6 +83,8 @@
 #include "NgxParamMap.h"
 #include "NgxProviderPick.h"   // 实现来源选择（纯函数，零平台依赖；PR A / A2）
 #include "NgxProviderProbe.h"  // Provider 探测、模块路径读取与 10 个导出入口绑定（内部 TU）
+#include "MvPrecisionUpgrade.h"
+#include "NgxDlssG.h"
 #include "NgxShaders.h"        // 自写 CS 编译/上传/派发/生命周期（内部 TU）
 #include "NgxDecisions.h"   // 纯决策层：HDR 两态判定 + CreateFlags 输入位图（A-1 / A-3）
 // ★ 2026-11-13（独立审查第 1 条）：白名单 rc 失败时必须回报"累积 pass 未被替换"，
@@ -316,6 +319,7 @@ struct SrcSrvSlot
     ComPtr<ID3D11ShaderResourceView> srv;
     UINT w = 0;
     UINT h = 0;
+    DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
     std::uint64_t tick = 0;
 };
 
@@ -354,7 +358,12 @@ struct NgxInstance
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> depth_uav;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> motion_uav;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> reactive_uav;
-    // **没有 output_uav / depth_srv / motion_srv / reactive_srv**：v1 不用，不要加。
+    // 2026-12-25（DLSS SR 静态世界 FP32 运动矢量去量化）：只读深度 SRV 与独立相机追踪器；
+    // 仍无 output_uav / motion_srv / reactive_srv。
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> depth_srv;
+    DXGI_FORMAT motion_src_fmt = DXGI_FORMAT_UNKNOWN;
+    ngx_dlssg::UpscaleCameraTracker cam_tracker;
+    bool sr_mv_dequant_logged = false;
 
     // ---- 2026-12-19：PQ ↔ FP16 线性 HDR 链（FbPqChain=1 且真实 HDR10 + R10G10B10A2 时生效）----
     bool pq_linear_active = false;
@@ -4479,12 +4488,14 @@ static void release_pool_resources(NgxInstance &inst)
     inst.color.Reset();  inst.depth.Reset();  inst.motion.Reset();
     inst.reactive.Reset(); inst.output.Reset();
 
-    // ---- 池内视图 + cb：3 UAV + 2 cb（共享 b0 + 独立 motion 专用 b0）----
-    // ★ 只 Reset 真实存在的字段。**没有** output_uav / depth_srv / motion_srv / reactive_srv
-    //   （§3.3.4.1 明文「v1 不用，不要加」；写过它们会 C2039）
+    // ---- 池内视图 + cb：3 UAV + 只读 depth_srv + 2 cb（共享 b0 + 独立 motion 专用 b0）----
+    // ★ 只 Reset 真实存在的字段；仍无 output_uav / motion_srv / reactive_srv。
     inst.depth_uav.Reset(); inst.motion_uav.Reset();
-    inst.reactive_uav.Reset(); inst.cb.Reset();
+    inst.reactive_uav.Reset(); inst.depth_srv.Reset(); inst.cb.Reset();
     inst.motion_cb.Reset();   // 2026-11-28（§10）：独立 motion CS 的专用 b0，与 cb 同生共死
+    inst.motion_src_fmt = DXGI_FORMAT_UNKNOWN;
+    inst.cam_tracker.reset();
+    inst.sr_mv_dequant_logged = false;
 
     // ---- 2026-12-20（照上游 a619fe2）：输入侧 SRV 4 槽 LRU 缓存与借用指针 ----
     // 槽数组持有 src/srv 强引用；借用指针仅指向槽内 srv、不拥有引用，直接置空即可（不 Release）。
@@ -4502,6 +4513,7 @@ static void release_pool_resources(NgxInstance &inst)
         slot.src.Reset();
         slot.w = 0;
         slot.h = 0;
+        slot.fmt = DXGI_FORMAT_UNKNOWN;
         slot.tick = 0;
     }
     inst.depth_src_tick = 0;
@@ -4756,6 +4768,21 @@ static bool create_pool(ID3D11Device *dev, NgxInstance &inst,
             log_ngx_error_throttled<log_throttle_slot::Slot::UavFail>(
                 L"ngx_inst uav fail k=%d hr=0x%08X", k, static_cast<unsigned>(hr));
             return fail();
+        }
+    }
+
+    // 2026-12-25（DLSS SR 静态世界 FP32 运动矢量去量化）：只读深度 SRV 非致命，
+    // 创建失败仅停用 SR 去量化，不影响超分建池与主链。
+    {
+        D3D11_SHADER_RESOURCE_VIEW_DESC dsd {};
+        dsd.Format = DXGI_FORMAT_R32_FLOAT;
+        dsd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        dsd.Texture2D.MipLevels = 1;
+        if (FAILED(dev->CreateShaderResourceView(inst.depth.Get(), &dsd,
+                                                 inst.depth_srv.ReleaseAndGetAddressOf())) ||
+            !inst.depth_srv)
+        {
+            inst.depth_srv.Reset();
         }
     }
 
@@ -5232,6 +5259,7 @@ static bool ensure_motion_src_srv(const ffx::FrameInput &in, NgxInstance &inst)
     // 2026-12-20（照上游 a619fe2）：入口先清空借用指针与尺寸，确保任何早退/失败不残留上一帧值。
     inst.motion_src_srv = nullptr;
     inst.motion_src_w = inst.motion_src_h = 0;
+    inst.motion_src_fmt = DXGI_FORMAT_UNKNOWN;
 
     // ★★ T-4 第 2 轮修复（MAJOR-2）：与 ensure_depth_src_srv 对齐的显式判空。
     //   本函数当前不会崩（不调 GetDesc），但不判空时 CreateShaderResourceView(nullptr)
@@ -5254,6 +5282,7 @@ static bool ensure_motion_src_srv(const ffx::FrameInput &in, NgxInstance &inst)
         inst.motion_src_srv = slot->srv.Get();
         inst.motion_src_w = slot->w;
         inst.motion_src_h = slot->h;
+        inst.motion_src_fmt = slot->fmt;
         return true;
     }
 
@@ -5279,14 +5308,17 @@ static bool ensure_motion_src_srv(const ffx::FrameInput &in, NgxInstance &inst)
         slot->src.Reset();
         slot->w = 0;
         slot->h = 0;
+        slot->fmt = DXGI_FORMAT_UNKNOWN;
         slot->tick = 0;
         return false;
     }
     slot->w = mdd.Width;
     slot->h = mdd.Height;
+    slot->fmt = mdd.Format;
     inst.motion_src_srv = slot->srv.Get();
     inst.motion_src_w = slot->w;
     inst.motion_src_h = slot->h;
+    inst.motion_src_fmt = slot->fmt;
     return true;
 }
 
@@ -5671,6 +5703,45 @@ static bool finalize_output_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *outpu
     return true;
 }
 
+// 2026-12-25（DLSS SR 静态世界 FP32 运动矢量去量化）：置于 T-19 12 步扫描区间之外。
+// 仅在非升格 10-bit MV、depth_scale==1 且相机有效运动时原地去量化共享 inst.motion；
+// 若条件不满足则清空相机历史，避免模式切换时沿用旧位姿。
+static void maybe_dequant_sr_mv(ID3D11DeviceContext *ctx, const ffx::FrameInput &in,
+                                NgxInstance &inst)
+{
+    if (!mv_precision::is_upgraded_motion_format(static_cast<std::uint32_t>(inst.motion_src_fmt)) &&
+        std::fabs(g_depth_scale - 1.0f) < 1e-6f && inst.depth_srv && inst.motion_uav && g_device)
+    {
+        ngx_dlssg::CameraPoseInput cam_in {};
+        cam_in.valid = in.camera_pose.valid;
+        cam_in.orthographic = in.camera_pose.orthographic;
+        cam_in.camera_id = in.camera_pose.camera_id;
+        std::memcpy(cam_in.w2c, in.camera_pose.w2c, sizeof(cam_in.w2c));
+        cam_in.fov_v_rad = in.camera_pose.fov_v_rad;
+        cam_in.aspect = in.camera_pose.aspect;
+        cam_in.near_z = in.camera_pose.near_z;
+        cam_in.far_z = in.camera_pose.far_z;
+        float clip_to_prev[16] {};
+        if (inst.cam_tracker.step(cam_in, inst.rw, inst.rh, inst.key,
+                                  in.reset || inst.first, clip_to_prev) &&
+            ngxshaders::dispatch_dequant_upscale_mv_cs(
+                ctx, g_device.Get(), inst.depth_srv.Get(), inst.motion_uav.Get(),
+                clip_to_prev, inst.rw, inst.rh, &log_ngx_error))
+        {
+            if (!inst.sr_mv_dequant_logged)
+            {
+                inst.sr_mv_dequant_logged = true;
+                log_ngx_core(blog::Level::Info,
+                             L"ngx_core sr_mv_dequant_active w=%u h=%u", inst.rw, inst.rh);
+            }
+        }
+    }
+    else
+    {
+        inst.cam_tracker.reset();
+    }
+}
+
 // 2026-12-20（优化 B，照上游 962a11f）：depth + motion (+ reactive?) + 可选 PQ 解码合并派发。
 // 返回 true 表示本帧颜色已由合并 PQ 变体解码进 inst.color（调用方跳过独立 decode_pq_color_d11）。
 // ★ 定义位置必须在 dispatch_step_passthrough 之前（T-19 扫描区间之外）：内部有 log_ngx_error，
@@ -5719,7 +5790,10 @@ static bool dispatch_depth_motion_and_opt_pq(ID3D11DeviceContext *ctx, const ffx
     }
 
     if (decoded_in_merged)
+    {
+        maybe_dequant_sr_mv(ctx, in, inst);
         return true;
+    }
 
     // 未命中或派发失败：回退原 dispatch_merged_cs / 独立 depth + motion 派发。
     if (ngxshaders::merged_available() && inst.cb && same_dm)
@@ -5747,6 +5821,7 @@ static bool dispatch_depth_motion_and_opt_pq(ID3D11DeviceContext *ctx, const ffx
                                        inst.motion_uav.Get(), inst.reactive_uav.Get(),
                                        inst.rw, inst.rh);
     }
+    maybe_dequant_sr_mv(ctx, in, inst);
     return false;
 }
 
@@ -7343,8 +7418,8 @@ void notify_post_dispatch_pre_overlay(ID3D11DeviceContext *context,
 // 不碰 g_release_all；reserved == nullptr（动态 FreeLibrary）不调用本函数，静态析构照常释放。
 void detach_on_process_exit() noexcept
 {
-    // 1) g_inst 内 54 个 ComPtr
-    //    （6 纹理 + 5 UAV + 1 SRV + 2 CB + 4 槽直写×2 + 3×4 槽输入 SRV×2 + 2×4 槽纹理 desc 缓存×1）
+    // 1) g_inst 内 55 个 ComPtr
+    //    （6 纹理 + 5 UAV + 2 SRV + 2 CB + 4 槽直写×2 + 3×4 槽输入 SRV×2 + 2×4 槽纹理 desc 缓存×1）
     (void)g_inst.color.Detach();
     (void)g_inst.depth.Detach();
     (void)g_inst.motion.Detach();
@@ -7354,7 +7429,11 @@ void detach_on_process_exit() noexcept
     (void)g_inst.depth_uav.Detach();
     (void)g_inst.motion_uav.Detach();
     (void)g_inst.reactive_uav.Detach();
+    (void)g_inst.depth_srv.Detach();
     (void)g_inst.output_srv.Detach();
+    g_inst.motion_src_fmt = DXGI_FORMAT_UNKNOWN;
+    g_inst.cam_tracker.reset();
+    g_inst.sr_mv_dequant_logged = false;
     (void)g_inst.output_pq.Detach();
     (void)g_inst.output_pq_uav.Detach();
     (void)g_inst.cb.Detach();
@@ -7382,6 +7461,7 @@ void detach_on_process_exit() noexcept
         (void)slot.srv.Detach();
         slot.w = 0;
         slot.h = 0;
+        slot.fmt = DXGI_FORMAT_UNKNOWN;
         slot.tick = 0;
     }
     for (SrcSrvSlot &slot : g_inst.color_src_srvs)

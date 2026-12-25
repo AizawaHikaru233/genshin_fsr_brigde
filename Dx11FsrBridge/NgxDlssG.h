@@ -1720,6 +1720,209 @@ inline MvDequantOut dequantize_static_mv_pixel(float pixel_x, float pixel_y, flo
     return out;
 }
 
+// 2026-12-25（DLSS SR 静态世界 FP32 运动矢量去量化）：
+// 判断 clip_to_prev_clip 是否在容差 eps 内为单位矩阵。
+// 任何非有限元素或空指针均返回 false；1e-6 阈值保证即使 8K 下相机位移 < 0.035 px，
+// 静止镜头可直接跳过 GPU 派发，零额外开销。
+inline bool is_identity_reprojection(const float clip_to_prev_clip[16],
+                                     float eps = 1e-6f) noexcept
+{
+    if (clip_to_prev_clip == nullptr)
+        return false;
+    for (int i = 0; i < 16; ++i)
+    {
+        const float v = clip_to_prev_clip[i];
+        if (!std::isfinite(v))
+            return false;
+        const float expected = ((i % 5) == 0) ? 1.0f : 0.0f;
+        if (std::fabs(v - expected) > eps)
+            return false;
+    }
+    return true;
+}
+
+// 2026-12-25（DLSS SR 静态世界 FP32 运动矢量去量化）：
+// 底向上像素坐标 (pixel_x, pixel_y_bottom) 的 CPU oracle，精确复现 g_dequant_upscale_mv_hlsl。
+// 内部直接实现静止镜头门控 cam_gate 与 w_cam，避免与无门控的 dequantize_static_mv_pixel 混用。
+inline MvDequantOut dequantize_static_upscale_mv_pixel(float pixel_x, float pixel_y_bottom,
+                                                       float z_ndc, float raw_mv_x, float raw_mv_y,
+                                                       const float clip_to_prev_clip[16],
+                                                       float render_w, float render_h) noexcept
+{
+    const MvDequantOut fail_open { raw_mv_x, raw_mv_y, false };
+    const double w = static_cast<double>(render_w);
+    const double h = static_cast<double>(render_h);
+    if (!(w > 0.0) || !(h > 0.0) || clip_to_prev_clip == nullptr)
+        return fail_open;
+    if (!std::isfinite(z_ndc) || !std::isfinite(raw_mv_x) || !std::isfinite(raw_mv_y))
+        return fail_open;
+
+    const double px = static_cast<double>(pixel_x);
+    const double y_top = (h - 1.0) - static_cast<double>(pixel_y_bottom);
+    const double z = static_cast<double>(z_ndc);
+    const double uv_x = (px + 0.5) / w;
+    const double uv_y = (y_top + 0.5) / h;
+    // 顶左原点 UV → NDC（y 向上）。
+    const double cur_ndc_x = uv_x * 2.0 - 1.0;
+    const double cur_ndc_y = 1.0 - uv_y * 2.0;
+
+    // clip_to_prev_clip 按 4 行 float4 行向量索引：
+    // prev_clip = cur_ndc.x * row0 + cur_ndc.y * row1 + z_ndc * row2 + row3。
+    const double r0x = static_cast<double>(clip_to_prev_clip[0]);
+    const double r0y = static_cast<double>(clip_to_prev_clip[1]);
+    const double r0w = static_cast<double>(clip_to_prev_clip[3]);
+    const double r1x = static_cast<double>(clip_to_prev_clip[4]);
+    const double r1y = static_cast<double>(clip_to_prev_clip[5]);
+    const double r1w = static_cast<double>(clip_to_prev_clip[7]);
+    const double r2x = static_cast<double>(clip_to_prev_clip[8]);
+    const double r2y = static_cast<double>(clip_to_prev_clip[9]);
+    const double r2w = static_cast<double>(clip_to_prev_clip[11]);
+    const double r3x = static_cast<double>(clip_to_prev_clip[12]);
+    const double r3y = static_cast<double>(clip_to_prev_clip[13]);
+    const double r3w = static_cast<double>(clip_to_prev_clip[15]);
+    const double prev_clip_x = cur_ndc_x * r0x + cur_ndc_y * r1x + z * r2x + r3x;
+    const double prev_clip_y = cur_ndc_x * r0y + cur_ndc_y * r1y + z * r2y + r3y;
+    const double prev_clip_w = cur_ndc_x * r0w + cur_ndc_y * r1w + z * r2w + r3w;
+    // prev_clip.w 必须严格大于 1e-5 且有限：+Inf 满足 > 1e-5，必须显式排除。
+    if (!(prev_clip_w > 1e-5) || std::isnan(prev_clip_w) || std::isinf(prev_clip_w))
+        return fail_open;
+    if (!std::isfinite(prev_clip_x) || !std::isfinite(prev_clip_y))
+        return fail_open;
+
+    const double prev_ndc_x = prev_clip_x / prev_clip_w;
+    const double prev_ndc_y = prev_clip_y / prev_clip_w;
+    const double prev_uv_x = prev_ndc_x * 0.5 + 0.5;
+    const double prev_uv_y = 0.5 - prev_ndc_y * 0.5;
+    const double cam_mv_x = prev_uv_x - uv_x;
+    const double cam_mv_y = prev_uv_y - uv_y;
+    if (!std::isfinite(cam_mv_x) || !std::isfinite(cam_mv_y))
+        return fail_open;
+    if (!std::isfinite(static_cast<float>(cam_mv_x)) ||
+        !std::isfinite(static_cast<float>(cam_mv_y)))
+        return fail_open;
+
+    // 静止镜头门控：像素级位移在 [0.05, 0.50] 之间平滑开启，避免微动时误吞动态微运动。
+    const double cam_px_x = std::fabs(cam_mv_x) * w;
+    const double cam_px_y = std::fabs(cam_mv_y) * h;
+    const double cam_px_max = std::fmax(cam_px_x, cam_px_y);
+    double s = (cam_px_max - 0.05) / (0.50 - 0.05);
+    if (s < 0.0)
+        s = 0.0;
+    else if (s > 1.0)
+        s = 1.0;
+    const double cam_gate = s * s * (3.0 - 2.0 * s);
+    if (!(cam_gate > 0.0))
+        return fail_open;
+
+    // SR 共享缓冲为顶向下/Y 翻转约定：计算前翻到顶左坐标系，写回前再翻回。
+    const double game_mv_x = static_cast<double>(raw_mv_x);
+    const double game_mv_y = -static_cast<double>(raw_mv_y);
+    const double min_d = 1.0 / 1023.0;
+    const double d_est_x =
+        0.5 * std::sqrt(std::fmax(std::fabs(cam_mv_x), std::fabs(game_mv_x)));
+    const double d_est_y =
+        0.5 * std::sqrt(std::fmax(std::fabs(cam_mv_y), std::fabs(game_mv_y)));
+    const double q1_x = 8.0 * std::fmax(d_est_x, min_d) / 1023.0;
+    const double q1_y = 8.0 * std::fmax(d_est_y, min_d) / 1023.0;
+    const double err_x = std::fabs(game_mv_x - cam_mv_x);
+    const double err_y = std::fabs(game_mv_y - cam_mv_y);
+    const double lo_x = 1.0 * q1_x + 0.35 / w;
+    const double lo_y = 1.0 * q1_y + 0.35 / h;
+    const double hi_x = 1.75 * q1_x + 0.75 / w;
+    const double hi_y = 1.75 * q1_y + 0.75 / h;
+    double t_x = (err_x - lo_x) / std::fmax(hi_x - lo_x, 1e-7);
+    double t_y = (err_y - lo_y) / std::fmax(hi_y - lo_y, 1e-7);
+    if (t_x < 0.0)
+        t_x = 0.0;
+    else if (t_x > 1.0)
+        t_x = 1.0;
+    if (t_y < 0.0)
+        t_y = 0.0;
+    else if (t_y > 1.0)
+        t_y = 1.0;
+    const double tb = std::fmax(t_x, t_y);
+    const double blend = tb * tb * (3.0 - 2.0 * tb);
+    const double w_cam = (1.0 - blend) * cam_gate;
+    if (!(w_cam > 0.0))
+        return fail_open;
+
+    const double out_top_x = game_mv_x + (cam_mv_x - game_mv_x) * w_cam;
+    const double out_top_y = game_mv_y + (cam_mv_y - game_mv_y) * w_cam;
+    MvDequantOut out;
+    out.x = static_cast<float>(out_top_x);
+    out.y = static_cast<float>(-out_top_y);
+    out.replaced = (out.x != raw_mv_x || out.y != raw_mv_y);
+    return out;
+}
+
+// 2026-12-25（DLSS SR 静态世界 FP32 运动矢量去量化）：
+// 超分侧跨帧相机追踪器，隔离于 DLSS-G 历史之外；任何无效/切换/分辨率变更/显式复位
+// 都清除历史并阻断当帧重投影，避免用陈旧位姿去量化当前帧。
+struct UpscaleCameraTracker
+{
+    CameraBasis prev_cam {};
+    bool has_prev = false;
+    std::uint64_t last_instance_key = 0;
+    std::uint32_t last_rw = 0;
+    std::uint32_t last_rh = 0;
+
+    void reset() noexcept
+    {
+        prev_cam = CameraBasis {};
+        has_prev = false;
+        last_instance_key = 0;
+        last_rw = 0;
+        last_rh = 0;
+    }
+
+    bool step(const CameraPoseInput &pose_in, std::uint32_t rw, std::uint32_t rh,
+              std::uint64_t instance_key, bool frame_reset,
+              float out_clip_to_prev[16]) noexcept
+    {
+        if (!pose_in.valid || pose_in.orthographic || pose_in.camera_id == 0u ||
+            rw == 0u || rh == 0u)
+        {
+            has_prev = false;
+            return false;
+        }
+        CameraPoseInput cam_in = pose_in;
+        cam_in.aspect = static_cast<float>(rw) / static_cast<float>(rh);
+        CameraBasis cur {};
+        if (!decode_unity_camera_basis(cam_in, cur))
+        {
+            has_prev = false;
+            return false;
+        }
+        const bool effective_reset = frame_reset || !has_prev ||
+                                     (prev_cam.camera_id != cur.camera_id) ||
+                                     (last_instance_key != instance_key) ||
+                                     (last_rw != rw) || (last_rh != rh);
+        const CameraMatricesResult cm =
+            compute_camera_matrices(cur, has_prev ? &prev_cam : nullptr, effective_reset);
+        if (!cm.valid)
+        {
+            has_prev = false;
+            return false;
+        }
+        prev_cam = cur;
+        has_prev = true;
+        last_instance_key = instance_key;
+        last_rw = rw;
+        last_rh = rh;
+        if (cm.has_prev_reprojection && !effective_reset &&
+            !is_identity_reprojection(cm.clip_to_prev_clip))
+        {
+            if (out_clip_to_prev != nullptr)
+            {
+                for (int i = 0; i < 16; ++i)
+                    out_clip_to_prev[i] = cm.clip_to_prev_clip[i];
+            }
+            return true;
+        }
+        return false;
+    }
+};
+
 // 2026-12-23（DLSS-G 无深度半透明布料/丝带前景深度补全）：
 // 原神半透明丝带/内层裙摆像素满足 reactiveB>0.5 且 (stencil & 4)==0（无深度写入），
 // 其深度缓冲残留远景背景，与前景运动矢量冲突导致 DLSS-G 解遮挡产生黑灰糊块与双影。
@@ -1787,6 +1990,81 @@ inline bool repair_cloth_depth_decide_pixel(float cur_depth, bool reactive_high,
         return false;
     out_depth = seed_depth;
     return true;
+}
+
+// 2026-12-25（DLSS-G 融合 cloth_apply + dequant_mv，[32,8,1] 4px/thread 合并访存）：
+// 线程组 x 方向覆盖 32*4 = 128 列、y 方向覆盖 8 行；与独立 kClothDepthApplyHlsl 及
+// 融合 kClothApplyDequantMvHlsl 共用同一派发组数计算与 80 字节常量缓冲布局（零 D3D/Win32/SL 依赖）。
+struct ClothApplyDispatchGroups
+{
+    std::uint32_t gx = 0;
+    std::uint32_t gy = 0;
+    bool valid = false;
+};
+
+inline ClothApplyDispatchGroups compute_cloth_apply_dispatch_groups(std::uint32_t w,
+                                                                    std::uint32_t h) noexcept
+{
+    ClothApplyDispatchGroups out {};
+    if (w == 0u || h == 0u || w > 65535u * 4u || h > 65535u * 4u)
+        return out;
+    out.gx = (w + 127u) / 128u;
+    out.gy = (h + 7u) / 8u;
+    out.valid = true;
+    return out;
+}
+
+// 2026-12-25（DLSS-G 布料深度 Seed/JFA 拆分与合并访存）：
+// Seed Pass 为 [numthreads(32, 4, 1)] 每 4 线程协作 1 个 4×4 块，每组覆盖 8×4 个 1/4 分辨率格。
+inline ClothApplyDispatchGroups compute_cloth_seed_dispatch_groups(std::uint32_t qw,
+                                                                   std::uint32_t qh) noexcept
+{
+    ClothApplyDispatchGroups out {};
+    if (qw == 0u || qh == 0u || qw > 65535u || qh > 65535u)
+        return out;
+    out.gx = (qw + 7u) / 8u;
+    out.gy = (qh + 3u) / 4u;
+    out.valid = true;
+    return out;
+}
+
+// JFA Pass 为 [numthreads(32, 4, 1)] 每线程沿 x 隔 32 列处理 2 格，每组覆盖 64×4 个 1/4 分辨率格。
+inline ClothApplyDispatchGroups compute_cloth_jfa_dispatch_groups(std::uint32_t qw,
+                                                                  std::uint32_t qh) noexcept
+{
+    ClothApplyDispatchGroups out {};
+    if (qw == 0u || qh == 0u || qw > 65535u || qh > 65535u)
+        return out;
+    out.gx = (qw + 63u) / 64u;
+    out.gy = (qh + 3u) / 4u;
+    out.valid = true;
+    return out;
+}
+
+struct alignas(16) ClothApplyDequantCb
+{
+    float clip_to_prev_clip[16] {};
+    std::uint32_t max_radius_sq = 0;
+    std::uint32_t pad0 = 0;
+    std::uint32_t pad1 = 0;
+    std::uint32_t pad2 = 0;
+};
+static_assert(sizeof(ClothApplyDequantCb) == 80u, "ClothApplyDequantCb must be 80 bytes");
+
+inline ClothApplyDequantCb pack_cloth_apply_dequant_cb(const float clip_to_prev_clip[16],
+                                                       std::uint32_t max_radius_sq) noexcept
+{
+    ClothApplyDequantCb cb {};
+    if (clip_to_prev_clip != nullptr)
+    {
+        for (int i = 0; i < 16; ++i)
+            cb.clip_to_prev_clip[i] = clip_to_prev_clip[i];
+    }
+    cb.max_radius_sq = max_radius_sq;
+    cb.pad0 = 0u;
+    cb.pad1 = 0u;
+    cb.pad2 = 0u;
+    return cb;
 }
 
 // 2026-12-24（重叠期 passthrough 输出备选）：多实例重叠期非接管实例的 passthrough 输出纹理

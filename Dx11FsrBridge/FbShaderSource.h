@@ -711,4 +711,86 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 )";
 
+// 2026-12-25（DLSS SR 静态世界 FP32 运动矢量去量化）：
+// [32,8,1] 每线程沿 x 隔 32 列处理 4 像素（tile 128×8），行常量外提，
+// 仅在静止镜头门控 cam_gate > 0 且权重 w_cam > 0 时原地写回共享 MV 纹理。
+inline constexpr char g_dequant_upscale_mv_hlsl[] = R"HLSL(
+cbuffer DequantUpscaleMvParams : register(b0)
+{
+    float4 clip_to_prev_clip[4];
+};
+Texture2D<float> in_depth : register(t0);
+RWTexture2D<float2> io_mv : register(u0);
+
+[numthreads(32, 8, 1)]
+void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+{
+    uint w = 0u, h = 0u;
+    io_mv.GetDimensions(w, h);
+    uint dw = 0u, dh = 0u;
+    in_depth.GetDimensions(dw, dh);
+    if (w == 0u || h == 0u || dw != w || dh != h)
+        return;
+
+    uint y = gid.y * 8u + gtid.y;
+    if (y >= h)
+        return;
+
+    float wf = float(w);
+    float hf = float(h);
+    uint y_top = h - 1u - y;
+    float uv_y = (float(y_top) + 0.5) / hf;
+    float cur_ndc_y = 1.0 - uv_y * 2.0;
+    float4 prev_clip_y_row = cur_ndc_y * clip_to_prev_clip[1] + clip_to_prev_clip[3];
+
+    for (uint k = 0u; k < 4u; ++k)
+    {
+        uint px = gid.x * 128u + gtid.x + k * 32u;
+        if (px >= w)
+            break;
+
+        uint2 dst = uint2(px, y);
+        float z_ndc = in_depth.Load(int3(dst, 0));
+        float2 raw_mv = io_mv[dst];
+        if (isnan(z_ndc) || isinf(z_ndc) || any(isnan(raw_mv)) || any(isinf(raw_mv)))
+            continue;
+
+        float uv_x = (float(px) + 0.5) / wf;
+        float cur_ndc_x = uv_x * 2.0 - 1.0;
+        float4 prev_clip = cur_ndc_x * clip_to_prev_clip[0] + z_ndc * clip_to_prev_clip[2] + prev_clip_y_row;
+        if (!(prev_clip.w > 1e-5f) || isnan(prev_clip.w) || isinf(prev_clip.w))
+            continue;
+        if (any(isnan(prev_clip.xy)) || any(isinf(prev_clip.xy)))
+            continue;
+
+        float2 prev_ndc = prev_clip.xy / prev_clip.w;
+        float2 prev_uv = float2(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+        float2 cam_mv = prev_uv - float2(uv_x, uv_y);
+        if (any(isnan(cam_mv)) || any(isinf(cam_mv)))
+            continue;
+
+        float2 cam_px = abs(cam_mv) * float2(wf, hf);
+        float cam_gate = smoothstep(0.05, 0.50, max(cam_px.x, cam_px.y));
+        if (!(cam_gate > 0.0))
+            continue;
+
+        float2 game_mv = float2(raw_mv.x, -raw_mv.y);
+        float2 d_est = 0.5 * sqrt(max(abs(cam_mv), abs(game_mv)));
+        float2 q1 = 8.0 * max(d_est, float2(1.0 / 1023.0, 1.0 / 1023.0)) / 1023.0;
+        float2 err = abs(game_mv - cam_mv);
+        float2 lo = 1.0 * q1 + float2(0.35 / wf, 0.35 / hf);
+        float2 hi = 1.75 * q1 + float2(0.75 / wf, 0.75 / hf);
+        float2 t = saturate((err - lo) / max(hi - lo, float2(1e-7, 1e-7)));
+        float tb = max(t.x, t.y);
+        float blend = tb * tb * (3.0 - 2.0 * tb);
+        float w_cam = (1.0 - blend) * cam_gate;
+        if (w_cam > 0.0)
+        {
+            float2 deq_mv = lerp(game_mv, cam_mv, w_cam);
+            io_mv[dst] = float2(deq_mv.x, -deq_mv.y);
+        }
+    }
+}
+)HLSL";
+
 } // namespace ffx

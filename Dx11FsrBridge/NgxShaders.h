@@ -15,6 +15,15 @@ using LogErrorFn = void (*)(const wchar_t *, ...);
 bool ensure_shaders(ID3D11Device *dev, bool use_reactive, LogErrorFn log_err);
 bool ensure_pq_shaders(ID3D11Device *dev, bool use_reactive, LogErrorFn log_err);
 bool ensure_downsample_shaders(ID3D11Device *dev, bool pq_linear, LogErrorFn log_err);
+// 2026-12-25（DLSS SR 静态世界 FP32 运动矢量去量化）：独立懒编译与派发，失败绝不锁存主链。
+bool ensure_dequant_mv_shader(ID3D11Device *dev, LogErrorFn log_err);
+bool dispatch_dequant_upscale_mv_cs(ID3D11DeviceContext *ctx,
+                                    ID3D11Device *dev,
+                                    ID3D11ShaderResourceView *depth_srv,
+                                    ID3D11UnorderedAccessView *motion_uav,
+                                    const float clip_to_prev_clip[16],
+                                    std::uint32_t rw, std::uint32_t rh,
+                                    LogErrorFn log_err = nullptr);
 bool merged_available() noexcept;
 bool merged_pq_available() noexcept;
 bool merged_pq_is_2uav() noexcept;

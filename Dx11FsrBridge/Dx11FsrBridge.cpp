@@ -13747,8 +13747,9 @@ void initialize()
         deferred_cam_exe_base = exe_base;
         deferred_cam_hook_cfg = hook_cfg;
         // 2026-12-23（相机偏移提取顺序）：与下方 dlssg_camera_wanted 共用同一谓词，在任何跳板补丁安装前预提取原生相机偏移。
+        // 2026-12-25（DLSS SR 静态世界 FP32 MV 去量化）：显式 FbUpscaleBackend=ngx 且未开帧生成时同样安装无锁相机钩子。
         const bool dlssg_camera_wanted_pre = g_config.fb_frame_gen ||
-            (g_config.fb_upscale && ffx::backend() == ffx::BackendKind::Native)
+            g_config.fb_upscale
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
             || fg_wants_ngx()
 #endif
@@ -13862,10 +13863,10 @@ void initialize()
     }
     if (deferred_cam_hook_ready && g_config.fb_il2cpp_hook)
     {
-        // 2026-12-23（MLFI 4.0.2 相机去量化 / 超分 P1）：FfxFrameGen=1 及 native 纯超分路径均安装原生相机钩子，
-        // 使超分器（`ffxDispatch` 前置 MV 去量化）与 FFX-FG 都能取得逐实例 NativeCameraSnapshot，避免退回到无精度旧位姿。
+        // 2026-12-23（MLFI 4.0.2 相机去量化 / 超分 P1）：FbFrameGen=1 及超分路径均安装原生相机钩子，
+        // 使超分器（Native / NGX 前置 MV 去量化）与 FFX-FG 都能取得逐实例 NativeCameraSnapshot。
         bool dlssg_camera_wanted = g_config.fb_frame_gen ||
-            (g_config.fb_upscale && ffx::backend() == ffx::BackendKind::Native);
+            g_config.fb_upscale;
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
         dlssg_camera_wanted = dlssg_camera_wanted || fg_wants_ngx();
 #endif
