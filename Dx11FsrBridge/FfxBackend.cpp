@@ -5456,14 +5456,16 @@ bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::u
             ngx_dlssg::prepare_hudless_uav(hudless_target);
             bool did_flip = false;
             bool hudless_written = false;
+            bool did_cloth_repair = false;
             ok = ngx12::dispatch(input, game_context, instance_key, &flip_targets, &did_flip,
-                                 &hudless_target, &hudless_written);
-            ngx_dlssg::note_dispatch_fusion(ok && did_flip, ok && hudless_written);
+                                 &hudless_target, &hudless_written, &did_cloth_repair);
+            ngx_dlssg::note_dispatch_fusion(ok && did_flip, ok && hudless_written,
+                                            ok && did_cloth_repair);
         }
         else
         {
             ok = ngx::dispatch(input, game_context, instance_key);
-            ngx_dlssg::note_dispatch_fusion(false, false);
+            ngx_dlssg::note_dispatch_fusion(false, false, false);
         }
 #else
         ok = ngx12::is_routed() ? ngx12::dispatch(input, game_context, instance_key)

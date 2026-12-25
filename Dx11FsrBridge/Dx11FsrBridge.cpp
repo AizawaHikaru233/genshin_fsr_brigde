@@ -413,6 +413,8 @@ struct Config
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
     // 2026-12-24（路线 A 生产化）：NGX 专用 16-bit MV/RT 池精度升格（NgxMvPrecisionUpgrade，默认 0=关）。
     bool ngx_mv_precision_upgrade = false;
+    // 2026-12-25（DLSS SR 共享深度 1/4 JFA 前景布料深度补全）：默认 0（关）。
+    bool ngx_cloth_depth_repair = false;
 #endif
     std::wstring run_label;
 };
@@ -2429,6 +2431,11 @@ void load_config()
     // 2026-12-24（路线 A 生产化）：仅 NGX 后端生效，默认 0（关）；置 1 时将 motion/color 共享池升格为 R16G16B16A16_UNORM。
     g_config.ngx_mv_precision_upgrade =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxMvPrecisionUpgrade", 0, config_path.c_str()) != 0;
+    // 2026-12-25（DLSS SR 共享深度 1/4 JFA 前景布料深度补全）：仅 NGX 后端生效，默认 0（关）。
+    g_config.ngx_cloth_depth_repair =
+        GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxClothDepthRepair", 0, config_path.c_str()) != 0;
+    ngx::set_cloth_depth_repair(g_config.ngx_cloth_depth_repair);
+    ngx12::set_cloth_depth_repair(g_config.ngx_cloth_depth_repair);
 #endif
     g_config.fb_motion_vectors_jittered =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbMotionVectorsJittered", 0, config_path.c_str()) != 0;

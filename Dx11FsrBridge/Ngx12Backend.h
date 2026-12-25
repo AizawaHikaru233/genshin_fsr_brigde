@@ -234,6 +234,7 @@ void set_swapchain_hdr(bool hdr);
 void set_render_preset(int v);
 void set_frame_time_delta(bool on);
 void set_use_reactive_mask(bool on);
+void set_cloth_depth_repair(bool on);
 void set_depth_scale(float scale);
 void set_log_level(int lv);
 void set_passthrough(bool on);
@@ -259,7 +260,8 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
               const ngx_dlssg::DlssgFlipTargets *flip_targets = nullptr,
               bool *out_did_flip = nullptr,
               const ngx_dlssg::DlssgHudlessTarget *hudless_target = nullptr,
-              bool *out_hudless_written = nullptr);
+              bool *out_hudless_written = nullptr,
+              bool *out_did_cloth_repair = nullptr);
 
 // 向 NgxDlssG 导出当前共享池 depth/motion 快照（字段布局与 NgxBackend::DlssgPoolSnapshot 一致）。
 bool export_dlssg_pool_snapshot(ngx::DlssgPoolSnapshot &out);

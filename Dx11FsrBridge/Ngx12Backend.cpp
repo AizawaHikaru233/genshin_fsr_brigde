@@ -620,6 +620,7 @@ std::atomic<int> g_render_preset { 0 };
 bool g_preset_ever_written = false;
 bool g_set_frame_time_delta = true;
 bool g_use_reactive = false;
+std::atomic<bool> g_cloth_depth_repair { false };
 float g_depth_scale = 1.0f;
 bool g_passthrough = false;
 bool g_refuse_unsupported = false;
@@ -674,6 +675,8 @@ struct SrcSrvSlot
 {
     ComPtr<ID3D11Texture2D> src;
     ComPtr<ID3D11ShaderResourceView> srv;
+    ComPtr<ID3D11ShaderResourceView> stencil_srv;
+    bool stencil_tried = false;
     std::uint32_t w = 0;
     std::uint32_t h = 0;
     DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
@@ -727,6 +730,7 @@ struct Ngx12Instance
     ComPtr<ID3D11ShaderResourceView> depth_srv;
     ngx_dlssg::UpscaleCameraTracker cam_tracker;
     bool sr_mv_dequant_logged = false;
+    bool sr_cloth_repair_logged = false;
 
     ComPtr<ID3D11Buffer> cb;
     ComPtr<ID3D11Buffer> motion_cb;
@@ -1264,11 +1268,14 @@ void release_feature_and_pool_locked()
     g_inst.output_pq_fallback_uav.Reset();
     g_inst.output_srv.Reset();
     g_inst.depth_srv.Reset();
-    // 2026-12-25：池释放时同步清空 motion_src_srvs 格式与槽，防止复用旧格式标记或悬空历史。
+    // 2026-12-25：池释放时同步清空 depth_src_srvs / motion_src_srvs 格式与槽，防止复用旧格式标记或悬空历史。
+    for (SrcSrvSlot &slot : g_inst.depth_src_srvs)
+        slot = SrcSrvSlot {};
     for (SrcSrvSlot &slot : g_inst.motion_src_srvs)
         slot = SrcSrvSlot {};
     g_inst.cam_tracker.reset();
     g_inst.sr_mv_dequant_logged = false;
+    g_inst.sr_cloth_repair_logged = false;
     for (DirectOutUav &entry : g_inst.direct_out_uavs)
     {
         entry.src.Reset();
@@ -1809,9 +1816,12 @@ SrcSrvSlot *find_or_alloc_slot(SrcSrvSlot slots[4], ID3D11Texture2D *src, std::u
     if (slot == nullptr)
         slot = &slots[0];
     slot->srv.Reset();
+    slot->stencil_srv.Reset();
+    slot->stencil_tried = false;
     slot->src = src;
     slot->w = 0;
     slot->h = 0;
+    slot->fmt = DXGI_FORMAT_UNKNOWN;
     slot->tick = tick;
     return slot;
 }
@@ -1850,13 +1860,37 @@ bool ensure_depth_srv(ID3D11Texture2D *depth, SrcSrvSlot **out_slot)
             log_line(blog::Level::Error,
                      "ngx12_core depth_srv_fail hr=" + hex32(static_cast<std::uint32_t>(hr)));
         slot->srv.Reset();
+        slot->stencil_srv.Reset();
+        slot->stencil_tried = false;
         slot->src.Reset();
+        slot->fmt = DXGI_FORMAT_UNKNOWN;
         return false;
     }
     slot->w = td.Width;
     slot->h = td.Height;
+    slot->fmt = td.Format;
     *out_slot = slot;
     return true;
+}
+
+// 2026-12-25（DLSS SR 共享深度 1/4 JFA 前景布料深度补全）：
+// 在 depth_src_srvs 槽内按需懒建只读 stencil SRV（每槽仅尝试一次），避免每帧重复 CreateSRV。
+ID3D11ShaderResourceView *ensure_depth_stencil_srv(ID3D11Texture2D *depth, SrcSrvSlot *slot)
+{
+    if (depth == nullptr || slot == nullptr || !g_d11_device)
+        return nullptr;
+    if (slot->stencil_tried)
+        return slot->stencil_srv.Get();
+    slot->stencil_tried = true;
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd {};
+    sd.Format = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D.MipLevels = 1;
+    const HRESULT hr =
+        g_d11_device->CreateShaderResourceView(depth, &sd, slot->stencil_srv.GetAddressOf());
+    if (FAILED(hr) || !slot->stencil_srv)
+        slot->stencil_srv.Reset();
+    return slot->stencil_srv.Get();
 }
 
 bool ensure_motion_srv(ID3D11Texture2D *motion, SrcSrvSlot **out_slot)
@@ -2729,6 +2763,11 @@ void set_use_reactive_mask(bool on)
     g_use_reactive = on;
 }
 
+void set_cloth_depth_repair(bool on)
+{
+    g_cloth_depth_repair.store(on, std::memory_order_release);
+}
+
 void set_depth_scale(float scale)
 {
     g_depth_scale = (scale > 0.0f && scale <= 64.0f) ? scale : 1.0f;
@@ -2899,6 +2938,7 @@ void detach_on_process_exit() noexcept
             g_inst.depth_srv.Detach();
             g_inst.cam_tracker.reset();
             g_inst.sr_mv_dequant_logged = false;
+            g_inst.sr_cloth_repair_logged = false;
             g_inst.cb.Detach();
             g_inst.motion_cb.Detach();
             g_inst.feature = nullptr;
@@ -2915,6 +2955,9 @@ void detach_on_process_exit() noexcept
             {
                 g_inst.depth_src_srvs[i].src.Detach();
                 g_inst.depth_src_srvs[i].srv.Detach();
+                g_inst.depth_src_srvs[i].stencil_srv.Detach();
+                g_inst.depth_src_srvs[i].stencil_tried = false;
+                g_inst.depth_src_srvs[i].fmt = DXGI_FORMAT_UNKNOWN;
                 g_inst.motion_src_srvs[i].src.Detach();
                 g_inst.motion_src_srvs[i].srv.Detach();
                 g_inst.motion_src_srvs[i].fmt = DXGI_FORMAT_UNKNOWN;
@@ -2943,13 +2986,16 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
               const ngx_dlssg::DlssgFlipTargets *flip_targets,
               bool *out_did_flip,
               const ngx_dlssg::DlssgHudlessTarget *hudless_target,
-              bool *out_hudless_written)
+              bool *out_hudless_written,
+              bool *out_did_cloth_repair)
 {
-    // 2026-12-21（P3/P2）：入口立即清零两个本帧融合结果；失败/失配保持 false → 调用方兜底。
+    // 2026-12-21（P3/P2）：入口立即清零本帧融合结果；失败/失配保持 false → 调用方兜底。
     if (out_did_flip != nullptr)
         *out_did_flip = false;
     if (out_hudless_written != nullptr)
         *out_hudless_written = false;
+    if (out_did_cloth_repair != nullptr)
+        *out_did_cloth_repair = false;
     if (!is_routed() || g_passthrough)
         return false;
     if (ctx == nullptr || in.color == nullptr || in.depth == nullptr || in.motion == nullptr ||
@@ -3138,6 +3184,9 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
                   flip_targets->depth_uav && flip_targets->mv_uav && same_dm;
 #endif
 
+    // 函数级作用域覆盖两条融合分支，供后续布料深度补全判定是否需要双 UAV 同步写回 top-down 深度。
+    bool flip_written = false;
+
     if (pq_linear && g_inst.color_uav && g_inst.cb && same_dm &&
         ngxshaders::merged_pq_available())
     {
@@ -3169,8 +3218,12 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
                         g_inst.reactive_uav.Get(), g_inst.color_uav.Get(), key.rw, key.rh);
                 if (merged_dispatched)
                     decoded_in_merged = true;
-                if (flip_dispatched && out_did_flip != nullptr)
-                    *out_did_flip = true;
+                if (flip_dispatched)
+                {
+                    flip_written = true;
+                    if (out_did_flip != nullptr)
+                        *out_did_flip = true;
+                }
             }
         }
     }
@@ -3191,8 +3244,12 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
                     key.rw, key.rh, flip_targets->depth_uav.Get(), flip_targets->mv_uav.Get());
 #endif
             }
-            if (flip_dispatched && out_did_flip != nullptr)
-                *out_did_flip = true;
+            if (flip_dispatched)
+            {
+                flip_written = true;
+                if (out_did_flip != nullptr)
+                    *out_did_flip = true;
+            }
             if (!flip_dispatched)
                 (void)ngxshaders::dispatch_merged_cs(
                     ctx, depth_slot->srv.Get(), motion_slot->srv.Get(), g_inst.cb.Get(),
@@ -3241,6 +3298,45 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
         {
             const D3D11_BOX box { 0u, 0u, 0u, key.rw, key.rh, 1u };
             ctx->CopySubresourceRegion(g_inst.color_d11.Get(), 0u, 0u, 0u, 0u, in.color, 0u, &box);
+        }
+    }
+
+    // 2026-12-25（DLSS SR 共享深度 1/4 JFA 前景布料深度补全）：
+    // 严格置于 sr_mv_dequant 与 Signal(v_in) 之前，使去量化与 DLSS SR 读到补全后的前景深度。
+    if (g_cloth_depth_repair.load(std::memory_order_relaxed) && g_depth_scale > 0.0f &&
+        depth_slot->w == key.rw && depth_slot->h == key.rh &&
+        motion_slot->w == key.rw && motion_slot->h == key.rh &&
+        ngx_dlssg::is_cloth_supported_depth_format(static_cast<std::uint32_t>(depth_slot->fmt)) &&
+        ngx_dlssg::is_cloth_supported_motion_format(static_cast<std::uint32_t>(motion_slot->fmt)) &&
+        g_inst.depth_srv && g_inst.depth_uav)
+    {
+        ID3D11ShaderResourceView *stencil_srv = ensure_depth_stencil_srv(in.depth, depth_slot);
+        if (stencil_srv != nullptr)
+        {
+            ID3D11UnorderedAccessView *flip_depth_uav = nullptr;
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+            if (flip_written && flip_targets != nullptr && flip_targets->depth_uav)
+                flip_depth_uav = flip_targets->depth_uav.Get();
+#endif
+            bool wrote_flip = false;
+            if (ngxshaders::dispatch_cloth_depth_repair_cs(
+                    ctx, g_d11_device.Get(), g_inst.depth_srv.Get(), stencil_srv,
+                    motion_slot->srv.Get(), g_inst.depth_uav.Get(), key.rw, key.rh,
+                    flip_depth_uav, &wrote_flip, &ngx12_shader_log_cb))
+            {
+                const bool shared =
+                    ngx_dlssg::should_skip_dlssg_cloth_repair(true, flip_written, wrote_flip);
+                if (out_did_cloth_repair != nullptr)
+                    *out_did_cloth_repair = shared;
+                if (!g_inst.sr_cloth_repair_logged)
+                {
+                    g_inst.sr_cloth_repair_logged = true;
+                    log_line(blog::Level::Info,
+                             "ngx12_core sr_cloth_depth_repair_active w=" + std::to_string(key.rw) +
+                                 " h=" + std::to_string(key.rh) +
+                                 " flip_shared=" + (shared ? "1" : "0"));
+                }
+            }
         }
     }
 

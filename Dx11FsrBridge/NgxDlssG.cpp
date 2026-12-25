@@ -1045,6 +1045,8 @@ std::atomic<std::uint32_t> g_temporal_reset_log_count { 0 };
 // 2026-12-21（P2/P3）：本帧 ngx12 融合结果（由 FfxBackend 在 dispatch 后 note_dispatch_fusion 写入）。
 std::atomic<bool> g_did_flip_this_frame { false };
 std::atomic<bool> g_hudless_written_this_frame { false };
+// 2026-12-25（DLSS SR 共享深度 1/4 JFA 前景布料深度补全）：本帧 SR 已共享修补且覆盖 DLSS-G 所需视图时置 true。
+std::atomic<bool> g_did_cloth_repair_this_frame { false };
 
 void reset_state_sample_gate_locked() noexcept
 {
@@ -5481,10 +5483,11 @@ DlssgHudlessTarget::~DlssgHudlessTarget() noexcept
         (void)hudless_uav.Detach();
 }
 
-void note_dispatch_fusion(bool did_flip, bool hudless_written) noexcept
+void note_dispatch_fusion(bool did_flip, bool hudless_written, bool did_cloth_repair) noexcept
 {
     g_did_flip_this_frame.store(did_flip, std::memory_order_release);
     g_hudless_written_this_frame.store(hudless_written, std::memory_order_release);
+    g_did_cloth_repair_this_frame.store(did_cloth_repair, std::memory_order_release);
 }
 
 bool is_active() noexcept
@@ -6113,6 +6116,9 @@ void on_upscale_submit(const void *input, void *context) noexcept
     // 仅从 g_flipped_* 缓存取回纹理；失配则自动回退原翻转 CS。
     const bool did_flip_this_frame =
         g_did_flip_this_frame.exchange(false, std::memory_order_acq_rel);
+    // 无条件消费本帧共享布料补全标记，防止某帧未进入 can_cloth 时残留到下一帧误跳过。
+    const bool did_cloth_repair_this_frame =
+        g_did_cloth_repair_this_frame.exchange(false, std::memory_order_acq_rel);
     if (pool_valid && snap.depth && snap.motion && context != nullptr)
     {
         ID3D11DeviceContext *ctx = static_cast<ID3D11DeviceContext *>(context);
@@ -6417,6 +6423,7 @@ void on_upscale_submit(const void *input, void *context) noexcept
     }
 
     const bool can_cloth =
+        !did_cloth_repair_this_frame &&
         accepted && local_depth && local_motion && flip_ok && context != nullptr &&
         flip_d3d11_device && local_flipped_depth_d11 && local_flipped_depth_uav &&
         fi != nullptr && fi->depth != nullptr && fi->motion != nullptr &&
@@ -6432,6 +6439,11 @@ void on_upscale_submit(const void *input, void *context) noexcept
             want_dequant ? local_flipped_motion_uav.Get() : nullptr,
             want_dequant ? &cd : nullptr,
             want_dequant ? &fused_dequant_done : nullptr);
+    }
+    else if (did_cloth_repair_this_frame && accepted && flip_ok)
+    {
+        NGX_DLSSG_LOG_ONCE(3, dlssg_cloth_depth_repair_shared_sr,
+                           "ngx_dlssg cloth_depth_repair_skipped reason=sr_shared");
     }
 
     // 2026-12-22（DLSS-G 静态世界 FP32 运动矢量去量化）：
@@ -8813,6 +8825,7 @@ void on_state_post(bool ok, std::uint32_t w, std::uint32_t h,
 void on_destroy() noexcept
 {
     g_active.store(false, std::memory_order_release);
+    g_did_cloth_repair_this_frame.store(false, std::memory_order_release);
 
     std::vector<ComPtr<ID3D12Resource>> to_destroy;
     ComPtr<ID3D11Device> old_d11;
@@ -8867,6 +8880,7 @@ void detach_on_process_exit() noexcept
 {
     g_exiting.store(true, std::memory_order_release);
     g_active.store(false, std::memory_order_release);
+    g_did_cloth_repair_this_frame.store(false, std::memory_order_release);
 
     // 2026-12-20（loader-lock 纪律）：只 try_lock + Detach() 全部 ComPtr，不调 slShutdown /
     // FreeLibrary / 不阻塞等待任何锁。进程即将结束，未取得锁的资源交由 OS/驱动回收。
@@ -9034,6 +9048,7 @@ void shutdown_streamline_before_exit() noexcept
     // NVSDK_NGX_D3D12_ReleaseFeature 访问已销毁的 NGXDLSSGContext 单例（AV=0x48）并卡死退出。
     g_exiting.store(true, std::memory_order_release);
     g_active.store(false, std::memory_order_release);
+    g_did_cloth_repair_this_frame.store(false, std::memory_order_release);
     g_ui_capture_armed.store(false, std::memory_order_release);
     g_sdr_ui_blit_armed.store(false, std::memory_order_release);
     g_sdr_ui_phase_active.store(false, std::memory_order_release);

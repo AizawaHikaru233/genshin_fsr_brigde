@@ -2411,6 +2411,41 @@ void test_cloth_depth_repair_pure_logic()
         CHECK(near_eq(out, 0.05f));
     }
 
+    // 2026-12-25（DLSS SR 共享深度 1/4 JFA 前景布料深度补全）：格式门控与跳过判据全真值表。
+    {
+        CHECK(is_cloth_supported_depth_format(19u));
+        CHECK(is_cloth_supported_depth_format(20u));
+        CHECK(is_cloth_supported_depth_format(21u));
+        CHECK(is_cloth_supported_depth_format(22u));
+        CHECK(!is_cloth_supported_depth_format(0u));
+        CHECK(!is_cloth_supported_depth_format(9u));
+        CHECK(!is_cloth_supported_depth_format(11u));
+        CHECK(!is_cloth_supported_depth_format(23u));
+        CHECK(!is_cloth_supported_depth_format(24u));
+        CHECK(!is_cloth_supported_depth_format(39u));
+        CHECK(!is_cloth_supported_depth_format(41u));
+
+        CHECK(is_cloth_supported_motion_format(23u));
+        CHECK(is_cloth_supported_motion_format(24u));
+        CHECK(is_cloth_supported_motion_format(11u));
+        // 特别断言排除 9u（R16G16B16A16_TYPELESS），防止 SRV 格式回退为 24u 触发 E_INVALIDARG。
+        CHECK(!is_cloth_supported_motion_format(9u));
+        CHECK(!is_cloth_supported_motion_format(0u));
+        CHECK(!is_cloth_supported_motion_format(19u));
+        CHECK(!is_cloth_supported_motion_format(20u));
+        CHECK(!is_cloth_supported_motion_format(28u));
+
+        // should_skip_dlssg_cloth_repair(sr_repaired, flip_written, wrote_flip) 全部 8 组组合。
+        CHECK(!should_skip_dlssg_cloth_repair(false, false, false));
+        CHECK(!should_skip_dlssg_cloth_repair(false, false, true));
+        CHECK(!should_skip_dlssg_cloth_repair(false, true, false));
+        CHECK(!should_skip_dlssg_cloth_repair(false, true, true));
+        CHECK(should_skip_dlssg_cloth_repair(true, false, false));
+        CHECK(should_skip_dlssg_cloth_repair(true, false, true));
+        CHECK(!should_skip_dlssg_cloth_repair(true, true, false));
+        CHECK(should_skip_dlssg_cloth_repair(true, true, true));
+    }
+
     // 2026-12-25：compute_cloth_apply_dispatch_groups 边界（[32,8,1] 每线程 4px，x 组宽 128）。
     {
         CHECK(!compute_cloth_apply_dispatch_groups(0u, 1080u).valid);

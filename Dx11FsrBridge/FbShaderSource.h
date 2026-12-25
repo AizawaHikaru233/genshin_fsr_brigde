@@ -793,4 +793,207 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 }
 )HLSL";
 
+// 2026-12-25（DLSS SR 共享深度 1/4 JFA 前景布料深度补全）：
+// SR 共享深度（depth_d11 / inst.depth）与游戏原始 depth / stencil / motion_raw 全部为 bottom-up，
+// 因此 Seed 与 Apply 的 u0 均不做 Y 翻转；仅可选 WITH_FLIP_DEPTH 分支的 u1（top-down）写 h - 1 - y。
+// Pass 0（1/4 分辨率）：[32,4,1] 每 4 线程协作一个 4×4 块，经 512 B LDS 归约最大 reverse-Z 锚点；
+// 保留 isnan/isinf/!(d > 0.0f) 与 best_d = 0.0f; if (d > best_d)，避免 LEVEL3 下漏入 quiet-NaN。
+inline constexpr char g_ngx_cloth_depth_seed_hlsl[] = R"HLSL(
+Texture2D<float> in_depth : register(t0);
+Texture2D<uint2> in_stencil : register(t1);
+Texture2D<float4> in_motion_raw : register(t2);
+RWTexture2D<uint> out_seed_coord : register(u0);
+RWTexture2D<float> out_seed_depth : register(u1);
+groupshared float s_best[4][32];
+[numthreads(32, 4, 1)]
+void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
+{
+    uint fw = 0u;
+    uint fh = 0u;
+    in_depth.GetDimensions(fw, fh);
+    uint qw = 0u;
+    uint qh = 0u;
+    out_seed_coord.GetDimensions(qw, qh);
+    uint lane = gtid.x & 3u;
+    uint cx = gid.x * 8u + (gtid.x >> 2u);
+    uint cy = gid.y * 4u + gtid.y;
+    uint px = cx * 4u + lane;
+    float best_d = 0.0f;
+    if (px < fw && cy < qh)
+    {
+        for (uint dy = 0u; dy < 4u; ++dy)
+        {
+            uint py = cy * 4u + dy;
+            if (py >= fh)
+                break;
+            float4 mv = in_motion_raw.Load(int3(px, py, 0));
+            if (!(mv.b > 0.5f))
+                continue;
+            uint st = in_stencil.Load(int3(px, py, 0)).g;
+            if ((st & 4u) == 0u)
+                continue;
+            float d = in_depth.Load(int3(px, py, 0));
+            if (isnan(d) || isinf(d) || !(d > 0.0f))
+                continue;
+            if (d > best_d)
+                best_d = d;
+        }
+    }
+    s_best[gtid.y][gtid.x] = best_d;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0u && cx < qw && cy < qh)
+    {
+        uint base = gtid.x;
+        float m = max(max(s_best[gtid.y][base + 0u], s_best[gtid.y][base + 1u]),
+                      max(s_best[gtid.y][base + 2u], s_best[gtid.y][base + 3u]));
+        if (m > 0.0f)
+        {
+            out_seed_coord[uint2(cx, cy)] = (cx & 0xFFFFu) | ((cy & 0xFFFFu) << 16u);
+            out_seed_depth[uint2(cx, cy)] = m;
+        }
+        else
+        {
+            out_seed_coord[uint2(cx, cy)] = 0xFFFFFFFFu;
+            out_seed_depth[uint2(cx, cy)] = 0.0f;
+        }
+    }
+}
+)HLSL";
+
+// Pass 1..K（1/4 分辨率 Jump-Flooding）：单通道 R32_UINT 坐标扩散，[32,4,1] 每线程 2 格（组宽 64 列）；
+// 与 NgxDlssG.cpp 的 kClothDepthJfaHlsl 逐项等价，±63 格保护避免距离平方溢出 uint32。
+inline constexpr char g_ngx_cloth_depth_jfa_hlsl[] = R"HLSL(
+cbuffer ClothDepthParams : register(b0)
+{
+    uint jfa_step;
+    uint max_radius_sq;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    uint pad3;
+    uint pad4;
+    uint pad5;
+};
+Texture2D<uint> in_jfa : register(t0);
+RWTexture2D<uint> out_jfa : register(u0);
+[numthreads(32, 4, 1)]
+void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
+{
+    uint w = 0u;
+    uint h = 0u;
+    out_jfa.GetDimensions(w, h);
+    uint y = gid.y * 4u + gtid.y;
+    if (y >= h)
+        return;
+    uint x0 = gid.x * 64u + gtid.x;
+    for (uint k = 0u; k < 2u; ++k)
+    {
+        uint x = x0 + k * 32u;
+        if (x >= w)
+            break;
+        int2 p = int2(x, y);
+        uint best = 0xFFFFFFFFu;
+        uint best_dist2 = 0xFFFFFFFFu;
+        for (int dy = -1; dy <= 1; ++dy)
+        {
+            for (int dx = -1; dx <= 1; ++dx)
+            {
+                int2 q = p + int2(dx, dy) * int(jfa_step);
+                if (q.x < 0 || q.y < 0 || q.x >= int(w) || q.y >= int(h))
+                    continue;
+                uint s = in_jfa.Load(int3(q.x, q.y, 0));
+                if (s == 0xFFFFFFFFu)
+                    continue;
+                int sx = int(s & 0xFFFFu);
+                int sy = int(s >> 16u);
+                int ddx = sx - p.x;
+                int ddy = sy - p.y;
+                if (ddx > 63 || ddx < -63 || ddy > 63 || ddy < -63)
+                    continue;
+                uint d2 = uint(ddx * ddx + ddy * ddy);
+                if (d2 < best_dist2)
+                {
+                    best_dist2 = d2;
+                    best = s;
+                }
+            }
+        }
+        out_jfa[uint2(x, y)] = best;
+    }
+}
+)HLSL";
+
+// Final Pass（全分辨率）：[32,8,1] 每线程沿 x 隔 32 列处理 4 像素（组宽 128 列）；
+// u0 原地写回 bottom-up 共享深度，定义 WITH_FLIP_DEPTH 时同步写出 u1 top-down 翻转深度。
+inline constexpr char g_ngx_cloth_depth_apply_hlsl[] = R"HLSL(
+cbuffer ClothDepthParams : register(b0)
+{
+    uint jfa_step;
+    uint max_radius_sq;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    uint pad3;
+    uint pad4;
+    uint pad5;
+};
+Texture2D<uint2> in_stencil : register(t0);
+Texture2D<float4> in_motion_raw : register(t1);
+Texture2D<uint> in_jfa_coord : register(t2);
+Texture2D<float> in_seed_depth : register(t3);
+RWTexture2D<float> io_depth : register(u0);
+#ifdef WITH_FLIP_DEPTH
+RWTexture2D<float> io_depth_flip : register(u1);
+#endif
+[numthreads(32, 8, 1)]
+void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
+{
+    uint w = 0u;
+    uint h = 0u;
+    io_depth.GetDimensions(w, h);
+    uint y = gid.y * 8u + gtid.y;
+    if (y >= h)
+        return;
+    uint x = gid.x * 128u + gtid.x;
+    for (uint k = 0u; k < 4u; ++k)
+    {
+        uint px = x + k * 32u;
+        if (px >= w)
+            break;
+        float4 mv = in_motion_raw.Load(int3(px, y, 0));
+        if (!(mv.b > 0.5f))
+            continue;
+        uint st = in_stencil.Load(int3(px, y, 0)).g;
+        if ((st & 4u) != 0u)
+            continue;
+        uint s = in_jfa_coord.Load(int3(px >> 2u, y >> 2u, 0));
+        if (s == 0xFFFFFFFFu)
+            continue;
+        int qx = int(px >> 2u);
+        int qy = int(y >> 2u);
+        int sx = int(s & 0xFFFFu);
+        int sy = int(s >> 16u);
+        int ddx = qx - sx;
+        int ddy = qy - sy;
+        if (ddx > 63 || ddx < -63 || ddy > 63 || ddy < -63)
+            continue;
+        uint d2 = uint(ddx * ddx + ddy * ddy);
+        if (d2 > max_radius_sq)
+            continue;
+        float seed_d = in_seed_depth.Load(int3(sx, sy, 0));
+        if (isnan(seed_d) || isinf(seed_d) || !(seed_d > 0.0f))
+            continue;
+        uint2 dst = uint2(px, y);
+        float cur = io_depth[dst];
+        if (isnan(cur) || isinf(cur) || seed_d > cur)
+        {
+            io_depth[dst] = seed_d;
+#ifdef WITH_FLIP_DEPTH
+            io_depth_flip[uint2(px, h - 1u - y)] = seed_d;
+#endif
+        }
+    }
+}
+)HLSL";
+
 } // namespace ffx

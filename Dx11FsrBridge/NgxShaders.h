@@ -24,6 +24,18 @@ bool dispatch_dequant_upscale_mv_cs(ID3D11DeviceContext *ctx,
                                     const float clip_to_prev_clip[16],
                                     std::uint32_t rw, std::uint32_t rh,
                                     LogErrorFn log_err = nullptr);
+// 2026-12-25（DLSS SR 共享深度 1/4 JFA 前景布料深度补全）：独立懒编译与派发，失败绝不锁存主链。
+bool ensure_cloth_depth_shaders(ID3D11Device *dev, LogErrorFn log_err);
+bool dispatch_cloth_depth_repair_cs(ID3D11DeviceContext *ctx,
+                                    ID3D11Device *dev,
+                                    ID3D11ShaderResourceView *depth_srv,
+                                    ID3D11ShaderResourceView *stencil_srv,
+                                    ID3D11ShaderResourceView *motion_raw_srv,
+                                    ID3D11UnorderedAccessView *depth_uav,
+                                    std::uint32_t rw, std::uint32_t rh,
+                                    ID3D11UnorderedAccessView *out_depth_flip = nullptr,
+                                    bool *out_wrote_flip = nullptr,
+                                    LogErrorFn log_err = nullptr);
 bool merged_available() noexcept;
 bool merged_pq_available() noexcept;
 bool merged_pq_is_2uav() noexcept;

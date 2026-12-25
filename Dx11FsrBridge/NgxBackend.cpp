@@ -317,6 +317,8 @@ struct SrcSrvSlot
 {
     ComPtr<ID3D11Texture2D> src;
     ComPtr<ID3D11ShaderResourceView> srv;
+    ComPtr<ID3D11ShaderResourceView> stencil_srv;
+    bool stencil_tried = false;
     UINT w = 0;
     UINT h = 0;
     DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
@@ -361,9 +363,11 @@ struct NgxInstance
     // 2026-12-25（DLSS SR 静态世界 FP32 运动矢量去量化）：只读深度 SRV 与独立相机追踪器；
     // 仍无 output_uav / motion_srv / reactive_srv。
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> depth_srv;
+    DXGI_FORMAT depth_src_fmt = DXGI_FORMAT_UNKNOWN;
     DXGI_FORMAT motion_src_fmt = DXGI_FORMAT_UNKNOWN;
     ngx_dlssg::UpscaleCameraTracker cam_tracker;
     bool sr_mv_dequant_logged = false;
+    bool sr_cloth_repair_logged = false;
 
     // ---- 2026-12-19：PQ ↔ FP16 线性 HDR 链（FbPqChain=1 且真实 HDR10 + R10G10B10A2 时生效）----
     bool pq_linear_active = false;
@@ -648,6 +652,7 @@ std::atomic<int>          g_render_preset { 0 };        // P-11：默认 0 = 不
 bool                      g_preset_ever_written = false;
 bool                      g_dt_enabled    = true;
 bool                      g_use_reactive  = false;
+static std::atomic<bool>  g_cloth_depth_repair { false };
 // §3.6.5 深度值域归一化倍数（b0.x）。默认 1.0 = 与改动前逐字节等价（见 set_depth_scale 注释）。
 float                     g_depth_scale = 1.0f;
 int                       g_log_level     = 1;
@@ -4493,18 +4498,23 @@ static void release_pool_resources(NgxInstance &inst)
     inst.depth_uav.Reset(); inst.motion_uav.Reset();
     inst.reactive_uav.Reset(); inst.depth_srv.Reset(); inst.cb.Reset();
     inst.motion_cb.Reset();   // 2026-11-28（§10）：独立 motion CS 的专用 b0，与 cb 同生共死
+    inst.depth_src_fmt = DXGI_FORMAT_UNKNOWN;
     inst.motion_src_fmt = DXGI_FORMAT_UNKNOWN;
     inst.cam_tracker.reset();
     inst.sr_mv_dequant_logged = false;
+    inst.sr_cloth_repair_logged = false;
 
     // ---- 2026-12-20（照上游 a619fe2）：输入侧 SRV 4 槽 LRU 缓存与借用指针 ----
     // 槽数组持有 src/srv 强引用；借用指针仅指向槽内 srv、不拥有引用，直接置空即可（不 Release）。
     for (SrcSrvSlot &slot : inst.depth_src_srvs)
     {
         slot.srv.Reset();
+        slot.stencil_srv.Reset();
+        slot.stencil_tried = false;
         slot.src.Reset();
         slot.w = 0;
         slot.h = 0;
+        slot.fmt = DXGI_FORMAT_UNKNOWN;
         slot.tick = 0;
     }
     for (SrcSrvSlot &slot : inst.motion_src_srvs)
@@ -5125,9 +5135,12 @@ static SrcSrvSlot *find_or_alloc_src_srv_slot(std::array<SrcSrvSlot, 4> &slots,
             evict = &slot;
     }
     evict->srv.Reset();
+    evict->stencil_srv.Reset();
+    evict->stencil_tried = false;
     evict->src = tex;
     evict->w = 0;
     evict->h = 0;
+    evict->fmt = DXGI_FORMAT_UNKNOWN;
     evict->tick = ++tick;
     return evict;
 }
@@ -5175,6 +5188,7 @@ static bool ensure_depth_src_srv(const ffx::FrameInput &in, NgxInstance &inst)
     // 2026-12-20（照上游 a619fe2）：入口先清空借用指针与尺寸，确保任何早退/失败不残留上一帧值。
     inst.depth_src_srv = nullptr;
     inst.depth_src_w = inst.depth_src_h = 0;
+    inst.depth_src_fmt = DXGI_FORMAT_UNKNOWN;
 
     // ★★ T-4 第 2 轮修复（MAJOR-2）：入口判空。旧代码直接 in.depth->GetDesc(&dtd)，
     //   **E0 推断**（空指针解引用；未做崩溃复现归档故不标 E1，见 SDS §0 的 S-109）：注入型 DLL 里是游戏进程崩溃而非 fail-open。
@@ -5207,6 +5221,7 @@ static bool ensure_depth_src_srv(const ffx::FrameInput &in, NgxInstance &inst)
         inst.depth_src_srv = slot->srv.Get();
         inst.depth_src_w = slot->w;
         inst.depth_src_h = slot->h;
+        inst.depth_src_fmt = slot->fmt;
         return true;
     }
 
@@ -5236,18 +5251,23 @@ static bool ensure_depth_src_srv(const ffx::FrameInput &in, NgxInstance &inst)
             static_cast<unsigned>(dtd.Format), static_cast<unsigned>(srv_hr), dtd.Width, dtd.Height);
         // 2026-12-20（照上游 a619fe2）：失败清槽，不占槽、不钉住失败纹理。
         slot->srv.Reset();
+        slot->stencil_srv.Reset();
+        slot->stencil_tried = false;
         slot->src.Reset();
         slot->w = 0;
         slot->h = 0;
+        slot->fmt = DXGI_FORMAT_UNKNOWN;
         slot->tick = 0;
         return false;
     }
     // 尺寸在重建时随 desc 一并缓存，供合并判据用。
     slot->w = dtd.Width;
     slot->h = dtd.Height;
+    slot->fmt = dtd.Format;
     inst.depth_src_srv = slot->srv.Get();
     inst.depth_src_w = slot->w;
     inst.depth_src_h = slot->h;
+    inst.depth_src_fmt = slot->fmt;
     return true;
 }
 
@@ -5703,6 +5723,67 @@ static bool finalize_output_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *outpu
     return true;
 }
 
+// 2026-12-25（DLSS SR 共享深度 1/4 JFA 前景布料深度补全）：置于 T-19 12 步扫描区间之外。
+// 在同一 depth_src_srvs LRU 槽内懒创建只读 stencil SRV（每槽仅尝试一次），失败则静默跳过。
+static ID3D11ShaderResourceView *ensure_depth_stencil_src_srv(ID3D11Texture2D *depth,
+                                                              NgxInstance &inst)
+{
+    if (depth == nullptr || !g_device)
+        return nullptr;
+    for (SrcSrvSlot &slot : inst.depth_src_srvs)
+    {
+        if (slot.src.Get() == depth && slot.srv != nullptr)
+        {
+            if (slot.stencil_tried)
+                return slot.stencil_srv.Get();
+            slot.stencil_tried = true;
+            D3D11_SHADER_RESOURCE_VIEW_DESC sd {};
+            sd.Format = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+            sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            sd.Texture2D.MipLevels = 1;
+            const HRESULT hr =
+                g_device->CreateShaderResourceView(depth, &sd, slot.stencil_srv.GetAddressOf());
+            if (FAILED(hr) || !slot.stencil_srv)
+                slot.stencil_srv.Reset();
+            return slot.stencil_srv.Get();
+        }
+    }
+    return nullptr;
+}
+
+// 2026-12-25（DLSS SR 共享深度 1/4 JFA 前景布料深度补全）：置于 maybe_dequant_sr_mv 与
+// T-19 12 步扫描区间之外。必须在运动矢量去量化之前执行，使去量化直接读取补全后的前景深度。
+static void maybe_repair_sr_cloth_depth(ID3D11DeviceContext *ctx, const ffx::FrameInput &in,
+                                        NgxInstance &inst)
+{
+    if (!g_cloth_depth_repair.load(std::memory_order_relaxed))
+        return;
+    if (!(g_depth_scale > 0.0f) || !g_device || in.depth == nullptr ||
+        !inst.depth_srv || !inst.depth_uav || !inst.motion_src_srv)
+        return;
+    if (inst.depth_src_w != inst.rw || inst.depth_src_h != inst.rh ||
+        inst.motion_src_w != inst.rw || inst.motion_src_h != inst.rh)
+        return;
+    if (!ngx_dlssg::is_cloth_supported_depth_format(static_cast<std::uint32_t>(inst.depth_src_fmt)) ||
+        !ngx_dlssg::is_cloth_supported_motion_format(static_cast<std::uint32_t>(inst.motion_src_fmt)))
+        return;
+    ID3D11ShaderResourceView *stencil_srv = ensure_depth_stencil_src_srv(in.depth, inst);
+    if (stencil_srv == nullptr)
+        return;
+    if (ngxshaders::dispatch_cloth_depth_repair_cs(
+            ctx, g_device.Get(), inst.depth_srv.Get(), stencil_srv, inst.motion_src_srv,
+            inst.depth_uav.Get(), inst.rw, inst.rh, nullptr, nullptr, &log_ngx_error))
+    {
+        if (!inst.sr_cloth_repair_logged)
+        {
+            inst.sr_cloth_repair_logged = true;
+            log_ngx_core(blog::Level::Info,
+                         L"ngx_core sr_cloth_depth_repair_active w=%u h=%u",
+                         inst.rw, inst.rh);
+        }
+    }
+}
+
 // 2026-12-25（DLSS SR 静态世界 FP32 运动矢量去量化）：置于 T-19 12 步扫描区间之外。
 // 仅在非升格 10-bit MV、depth_scale==1 且相机有效运动时原地去量化共享 inst.motion；
 // 若条件不满足则清空相机历史，避免模式切换时沿用旧位姿。
@@ -5791,6 +5872,7 @@ static bool dispatch_depth_motion_and_opt_pq(ID3D11DeviceContext *ctx, const ffx
 
     if (decoded_in_merged)
     {
+        maybe_repair_sr_cloth_depth(ctx, in, inst);
         maybe_dequant_sr_mv(ctx, in, inst);
         return true;
     }
@@ -5821,6 +5903,7 @@ static bool dispatch_depth_motion_and_opt_pq(ID3D11DeviceContext *ctx, const ffx
                                        inst.motion_uav.Get(), inst.reactive_uav.Get(),
                                        inst.rw, inst.rh);
     }
+    maybe_repair_sr_cloth_depth(ctx, in, inst);
     maybe_dequant_sr_mv(ctx, in, inst);
     return false;
 }
@@ -6167,6 +6250,11 @@ void set_frame_time_delta(bool on)
 void set_use_reactive_mask(bool on)
 {
     g_use_reactive = on;
+}
+
+void set_cloth_depth_repair(bool on)
+{
+    g_cloth_depth_repair.store(on, std::memory_order_release);
 }
 
 void set_depth_scale(float scale)
@@ -7431,9 +7519,11 @@ void detach_on_process_exit() noexcept
     (void)g_inst.reactive_uav.Detach();
     (void)g_inst.depth_srv.Detach();
     (void)g_inst.output_srv.Detach();
+    g_inst.depth_src_fmt = DXGI_FORMAT_UNKNOWN;
     g_inst.motion_src_fmt = DXGI_FORMAT_UNKNOWN;
     g_inst.cam_tracker.reset();
     g_inst.sr_mv_dequant_logged = false;
+    g_inst.sr_cloth_repair_logged = false;
     (void)g_inst.output_pq.Detach();
     (void)g_inst.output_pq_uav.Detach();
     (void)g_inst.cb.Detach();
@@ -7451,8 +7541,11 @@ void detach_on_process_exit() noexcept
     {
         (void)slot.src.Detach();
         (void)slot.srv.Detach();
+        (void)slot.stencil_srv.Detach();
+        slot.stencil_tried = false;
         slot.w = 0;
         slot.h = 0;
+        slot.fmt = DXGI_FORMAT_UNKNOWN;
         slot.tick = 0;
     }
     for (SrcSrvSlot &slot : g_inst.motion_src_srvs)

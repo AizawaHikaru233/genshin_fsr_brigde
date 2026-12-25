@@ -1973,6 +1973,29 @@ inline ClothDepthRepairParams compute_cloth_depth_repair_params(std::uint32_t re
     return out;
 }
 
+// 2026-12-25（DLSS SR 共享深度 1/4 JFA 前景布料深度补全）：
+// 格式门控与 DLSS-G 跳过判据纯函数化，供 NgxBackend / Ngx12Backend / NgxDlssG / 单测共用，
+// 避免多处手写 DXGI_FORMAT 编号漂移。motion 排除 9u（R16G16B16A16_TYPELESS），
+// 否则 resolved_r10_or_r16_srv_format 返回 24u 会导致 CreateShaderResourceView 报 E_INVALIDARG。
+inline bool is_cloth_supported_depth_format(std::uint32_t dxgi_fmt) noexcept
+{
+    return dxgi_fmt == 19u || dxgi_fmt == 20u || dxgi_fmt == 21u || dxgi_fmt == 22u;
+}
+
+inline bool is_cloth_supported_motion_format(std::uint32_t dxgi_fmt) noexcept
+{
+    return dxgi_fmt == 23u || dxgi_fmt == 24u || dxgi_fmt == 11u;
+}
+
+// SR 侧已完成共享深度补全时：若本帧尚未写 flip_targets->depth_uav（!flip_written），
+// DLSS-G 后续直接翻转已修补的 depth_d11 即可跳过重复 JFA；若已写入（flip_written），
+// 仅当双 UAV Apply 确实同步回写了 top-down 目标（wrote_flip）才允许跳过。
+inline bool should_skip_dlssg_cloth_repair(bool sr_repaired, bool flip_written,
+                                           bool wrote_flip) noexcept
+{
+    return sr_repaired && (!flip_written || wrote_flip);
+}
+
 inline bool repair_cloth_depth_decide_pixel(float cur_depth, bool reactive_high,
                                             bool stencil_opaque, bool seed_valid,
                                             std::uint32_t dist_cells_sq,
@@ -2144,7 +2167,8 @@ struct DlssgHudlessTarget
 
 bool prepare_flip_depth_mv_uavs(DlssgFlipTargets &out) noexcept;
 bool prepare_hudless_uav(DlssgHudlessTarget &out) noexcept;
-void note_dispatch_fusion(bool did_flip, bool hudless_written) noexcept;
+void note_dispatch_fusion(bool did_flip, bool hudless_written,
+                          bool did_cloth_repair = false) noexcept;
 bool is_active() noexcept;
 
 // ---- 运行期回调解耦（不依赖其他模块符号）----
