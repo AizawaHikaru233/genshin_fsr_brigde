@@ -84,7 +84,6 @@ EditableConfig g_saved_cfg {};   // 上次加载或保存到磁盘的基线，�
 Callbacks g_cb {};
 RuntimeSnapshot g_rt {};
 Language g_lang = Language::Zh;
-bool g_fps_compact = false;
 
 HWND g_hwnd = nullptr;
 HWND g_imgui_hwnd = nullptr;
@@ -93,11 +92,14 @@ bool g_subclassed = false;
 
 ImGuiContext *g_imgui_ctx = nullptr;
 bool g_need_initial_place = true;
+bool g_need_fps_place = true;
+int g_last_fps_corner_placed = -1;
 float g_panel_scale = 1.0f;
 float g_font_scale_built = 0.0f;
 std::uint32_t g_last_dw = 0;
 std::uint32_t g_last_dh = 0;
 Rect g_last_panel_rect {};
+Rect g_last_fps_rect {};
 
 bool g_hotkey_prev = false;
 double g_last_toggle_ms = -1000.0;
@@ -405,7 +407,7 @@ bool upload_font_atlas_locked(ID3D11Device *device, float scale)
         "启用停用应用保存到配置文件路径无法读取失败被占用已生效部分需重启游戏"
         "未检测到居中右侧避让共存环境信息显卡色彩管线呼出未应用待确认改动锁"
         "均帧时间其他设置独立通道倍率热切换立即"
-        "暂退让匹配手重切跨换挂链归属并仍更需改保上采样紧凑单行");
+        "暂退让匹配手重切跨换挂链归属并仍更需改保上采样紧凑单行锁定不透明度更新间隔毫秒复位");
     builder.BuildRanges(&ranges);
 
     wchar_t win_dir[MAX_PATH] {};
@@ -1225,10 +1227,11 @@ void draw_single_page_body()
 
     ImGui::Separator();
 
-    // 3) 性能曲线与常驻 FPS 小浮窗（数据按 500ms 刷新，每类单独换行，透明底）
+    // 3) 性能曲线与常驻 FPS 小浮窗（数据按自定义间隔刷新，每类单独换行）
     {
+        const double update_ms = static_cast<double>(std::clamp(g_cfg.fb_osd_update_ms, 100, 2000));
         const double now = now_ms();
-        if (now - g_last_fps_ui_ms >= 500.0 || g_ui_fps_now <= 0.0 ||
+        if (now - g_last_fps_ui_ms >= update_ms || g_ui_fps_now <= 0.0 ||
             g_fps.last_presented_mult() != g_ui_fg_mult)
         {
             g_last_fps_ui_ms = now;
@@ -1282,13 +1285,26 @@ void draw_single_page_body()
 
         ImGui::Checkbox(tr("常驻 FPS 浮窗", "FPS Overlay"), &g_cfg.fb_osd_show_fps);
         ImGui::SameLine();
-        ImGui::Checkbox(tr("紧凑单行", "Single-Line"), &g_fps_compact);
+        ImGui::Checkbox(tr("紧凑单行", "Single-Line"), &g_cfg.fb_osd_fps_compact);
         ImGui::SameLine();
+        ImGui::Checkbox(tr("锁定位置", "Lock"), &g_cfg.fb_osd_fps_locked);
+        help_tooltip("未锁定时在菜单打开状态下可自由拖动浮窗；锁定后点击鼠标直接穿透。",
+                     "Drag overlay freely when unlocked; mouse clicks pass through when locked.");
+
         const char *corner_zh[] = { "自动", "左上", "右上", "左下", "右下" };
         const char *corner_en[] = { "Auto", "TL", "TR", "BL", "BR" };
         ImGui::SetNextItemWidth(76.0f * g_panel_scale);
-        ImGui::Combo("##fps_corner", &g_cfg.fb_osd_fps_corner,
-                     (g_lang == Language::Zh) ? corner_zh : corner_en, 5);
+        if (ImGui::Combo(tr("默认角位", "Corner"), &g_cfg.fb_osd_fps_corner,
+                         (g_lang == Language::Zh) ? corner_zh : corner_en, 5))
+            g_need_fps_place = true;
+        ImGui::SameLine();
+        if (ImGui::SmallButton(tr("复位##fpspos", "Reset##fpspos")))
+            g_need_fps_place = true;
+
+        ImGui::SetNextItemWidth(combo_w);
+        ImGui::SliderFloat(tr("浮窗透明度", "Overlay Alpha"), &g_cfg.fb_osd_fps_alpha, 0.0f, 1.0f, "%.2f");
+        ImGui::SetNextItemWidth(combo_w);
+        ImGui::SliderInt(tr("更新间隔 (ms)", "Update (ms)"), &g_cfg.fb_osd_update_ms, 100, 2000, "%d ms");
     }
 
     ImGui::Spacing();
@@ -1474,55 +1490,72 @@ void build_menu_window_locked(std::uint32_t width, std::uint32_t height)
         set_menu_visible_locked(false);
 }
 
-void build_fps_window_locked(std::uint32_t width, std::uint32_t height)
+void build_fps_window_locked(std::uint32_t width, std::uint32_t height, bool menu_open)
 {
+    const bool compact = g_cfg.fb_osd_fps_compact;
+    const bool locked = g_cfg.fb_osd_fps_locked;
+    const float bg_alpha = std::clamp(g_cfg.fb_osd_fps_alpha, 0.0f, 1.0f);
+    const double update_ms = static_cast<double>(std::clamp(g_cfg.fb_osd_update_ms, 100, 2000));
+
+    // 性能指示栏独立半透明底 + 固定尺寸防文本长度抖动；
+    // 未锁定且菜单打开时可自由拖动；锁定后（或菜单关闭时）点击鼠标直接穿透。
+    const float fixed_w = compact ? (430.0f * g_panel_scale) : (320.0f * g_panel_scale);
+    const float fixed_h = compact ? (34.0f * g_panel_scale) : (148.0f * g_panel_scale);
+
     const FpsCorner corner = resolve_fps_corner(
         g_cfg.fb_osd_fps_corner, g_optiscaler_present.load(std::memory_order_acquire));
-    const float pad = 12.0f * g_panel_scale;
-    ImVec2 pos {};
-    ImVec2 pivot {};
-    switch (corner)
+    if (g_need_fps_place || g_last_fps_corner_placed != static_cast<int>(corner))
     {
-    case FpsCorner::TopLeft:
-        pos = ImVec2(pad, pad);
-        pivot = ImVec2(0.0f, 0.0f);
-        break;
-    case FpsCorner::TopRight:
-        pos = ImVec2(static_cast<float>(width) - pad, pad);
-        pivot = ImVec2(1.0f, 0.0f);
-        break;
-    case FpsCorner::BottomLeft:
-        pos = ImVec2(pad, static_cast<float>(height) - pad);
-        pivot = ImVec2(0.0f, 1.0f);
-        break;
-    case FpsCorner::BottomRight:
-        pos = ImVec2(static_cast<float>(width) - pad, static_cast<float>(height) - pad);
-        pivot = ImVec2(1.0f, 1.0f);
-        break;
+        const float pad = 12.0f * g_panel_scale;
+        float px = pad;
+        float py = pad;
+        switch (corner)
+        {
+        case FpsCorner::TopLeft:
+            px = pad;
+            py = pad;
+            break;
+        case FpsCorner::TopRight:
+            px = std::max(pad, static_cast<float>(width) - fixed_w - pad);
+            py = pad;
+            break;
+        case FpsCorner::BottomLeft:
+            px = pad;
+            py = std::max(pad, static_cast<float>(height) - fixed_h - pad);
+            break;
+        case FpsCorner::BottomRight:
+            px = std::max(pad, static_cast<float>(width) - fixed_w - pad);
+            py = std::max(pad, static_cast<float>(height) - fixed_h - pad);
+            break;
+        }
+        ImGui::SetNextWindowPos(ImVec2(px, py), ImGuiCond_Always);
+        g_need_fps_place = false;
+        g_last_fps_corner_placed = static_cast<int>(corner);
     }
 
-    // 性能指示栏独立半透明底（alpha=0.45，与主菜单背景解耦）+ 固定尺寸防文本长度抖动；
-    // 提供两种显示方式：① 紧凑单行（纯文本，无曲线）；② 详细多行展开（分项换行 + 透明底帧时间曲线）。
-    const float fixed_w = g_fps_compact ? (430.0f * g_panel_scale) : (320.0f * g_panel_scale);
-    const float fixed_h = g_fps_compact ? (34.0f * g_panel_scale) : (148.0f * g_panel_scale);
-    ImGui::SetNextWindowPos(pos, ImGuiCond_Always, pivot);
     ImGui::SetNextWindowSize(ImVec2(fixed_w, fixed_h), ImGuiCond_Always);
-    ImGui::SetNextWindowBgAlpha(0.45f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::SetNextWindowBgAlpha(bg_alpha);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, (!locked && menu_open) ? 1.0f : 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
-                        g_fps_compact ? ImVec2(8.0f * g_panel_scale, 6.0f * g_panel_scale)
-                                      : ImVec2(10.0f * g_panel_scale, 8.0f * g_panel_scale));
+                        compact ? ImVec2(8.0f * g_panel_scale, 6.0f * g_panel_scale)
+                                : ImVec2(10.0f * g_panel_scale, 8.0f * g_panel_scale));
     ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-    const ImGuiWindowFlags flags =
+    ImGuiWindowFlags flags =
         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoResize |
         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
-        ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoMove |
-        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
+        ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
+    // 锁定后或菜单关闭时鼠标直接穿透；未锁定且菜单打开时允许自由拖动
+    if (locked || !menu_open)
+        flags |= ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoMove;
 
     if (ImGui::Begin("##BridgeFpsOverlay", nullptr, flags))
     {
+        const ImVec2 wp = ImGui::GetWindowPos();
+        const ImVec2 ws = ImGui::GetWindowSize();
+        g_last_fps_rect = Rect { wp.x, wp.y, ws.x, ws.y };
+
         const double now = now_ms();
-        if (now - g_last_fps_ui_ms >= 500.0 || g_ui_fps_now <= 0.0 ||
+        if (now - g_last_fps_ui_ms >= update_ms || g_ui_fps_now <= 0.0 ||
             g_fps.last_presented_mult() != g_ui_fg_mult)
         {
             g_last_fps_ui_ms = now;
@@ -1551,7 +1584,7 @@ void build_fps_window_locked(std::uint32_t width, std::uint32_t height)
         };
 
         char line[192] {};
-        if (g_fps_compact)
+        if (compact)
         {
             // 模式 1：紧凑单行纯文本（无曲线）
             const char *bk_short = g_rt.backend_is_native ? "FFX" : "DLSS";
@@ -1940,6 +1973,7 @@ void render_on_target_impl(ID3D11DeviceContext *ctx,
         g_last_dh = height;
         g_panel_scale = compute_auto_scale(width, height);
         g_need_initial_place = true;
+        g_need_fps_place = true;
     }
 
     ensure_imgui_context_locked(g_hwnd);
@@ -2052,7 +2086,9 @@ void render_on_target_impl(ID3D11DeviceContext *ctx,
                 const bool rdown = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
                 const bool mdown = (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
                 const bool popup_open = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
-                const bool in_our_rect = g_last_panel_rect.contains(mx, my);
+                const bool in_fps_rect = fps_open && !g_cfg.fb_osd_fps_locked &&
+                                         g_last_fps_rect.contains(mx, my);
+                const bool in_our_rect = g_last_panel_rect.contains(mx, my) || in_fps_rect;
                 if (!ldown)
                     s_opti_drag_active = false;
                 else if (in_our_rect || popup_open)
@@ -2070,13 +2106,16 @@ void render_on_target_impl(ID3D11DeviceContext *ctx,
     if (menu_open)
         build_menu_window_locked(width, height);
     if (fps_open)
-        build_fps_window_locked(width, height);
+        build_fps_window_locked(width, height, menu_open);
     ImGui::Render();
 
-    // 更新无锁命中标志供 WndProc（已注入 OptiScaler 时仅拦截面板内鼠标）
+    // 更新无锁命中标志供 WndProc（已注入 OptiScaler 时仅拦截面板与未锁定浮窗内鼠标）
+    const bool in_fps_hit = fps_open && !g_cfg.fb_osd_fps_locked &&
+                            g_last_fps_rect.contains(io.MousePos.x, io.MousePos.y);
     const bool in_panel = menu_open &&
                           (io.WantCaptureMouse ||
-                           g_last_panel_rect.contains(io.MousePos.x, io.MousePos.y));
+                           g_last_panel_rect.contains(io.MousePos.x, io.MousePos.y) ||
+                           in_fps_hit);
     g_want_capture_mouse.store(in_panel, std::memory_order_release);
 
     render_imgui_draw_data_locked(ctx, rtv, ImGui::GetDrawData(),

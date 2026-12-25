@@ -467,6 +467,10 @@ struct EditableConfig
     int ffx_antilag2_max_fps = 0;
     bool fb_osd_show_fps = false;
     int fb_osd_fps_corner = 0; // 0=auto, 1=TL, 2=TR, 3=BL, 4=BR
+    bool fb_osd_fps_compact = false; // false=详细多行展开, true=紧凑单行纯文本
+    bool fb_osd_fps_locked = false;  // false=可自由拖动, true=锁定且鼠标穿透
+    float fb_osd_fps_alpha = 0.45f;  // 0.00..1.00 性能指示栏背景不透明度
+    int fb_osd_update_ms = 500;      // 100..2000 数值刷新间隔（ms）
     int log_level = 2; // 0=off, 1=error, 2=info, 3=debug, 4=trace
 
     // --- 其余启动项（需保存并重启生效）---
@@ -526,6 +530,10 @@ inline bool has_any_changes(const EditableConfig &saved, const EditableConfig &c
            saved.ffx_antilag2_max_fps != cur.ffx_antilag2_max_fps ||
            saved.fb_osd_show_fps != cur.fb_osd_show_fps ||
            saved.fb_osd_fps_corner != cur.fb_osd_fps_corner ||
+           saved.fb_osd_fps_compact != cur.fb_osd_fps_compact ||
+           saved.fb_osd_fps_locked != cur.fb_osd_fps_locked ||
+           !float_near(saved.fb_osd_fps_alpha, cur.fb_osd_fps_alpha) ||
+           saved.fb_osd_update_ms != cur.fb_osd_update_ms ||
            saved.log_level != cur.log_level;
 }
 
@@ -645,6 +653,18 @@ inline std::vector<IniEdit> build_ini_edits(const EditableConfig &c,
         const int corner = std::clamp(c.fb_osd_fps_corner, 0, 4);
         add(S, "FbOsdFpsCorner", corner == 0 ? "auto" : std::to_string(corner));
     }
+    if (baseline == nullptr || baseline->fb_osd_fps_compact != c.fb_osd_fps_compact)
+        add(S, "FbOsdFpsCompact", c.fb_osd_fps_compact ? "1" : "0");
+    if (baseline == nullptr || baseline->fb_osd_fps_locked != c.fb_osd_fps_locked)
+        add(S, "FbOsdFpsLocked", c.fb_osd_fps_locked ? "1" : "0");
+    if (baseline == nullptr || !float_near(baseline->fb_osd_fps_alpha, c.fb_osd_fps_alpha))
+    {
+        char abuf[32] {};
+        std::snprintf(abuf, sizeof(abuf), "%.2f", std::clamp(c.fb_osd_fps_alpha, 0.0f, 1.0f));
+        add(S, "FbOsdFpsAlpha", abuf);
+    }
+    if (baseline == nullptr || baseline->fb_osd_update_ms != c.fb_osd_update_ms)
+        add(S, "FbOsdUpdateMs", std::to_string(std::clamp(c.fb_osd_update_ms, 100, 2000)));
     if (baseline == nullptr || baseline->log_level != c.log_level)
         add("Log", "level", kLogLv[std::clamp(c.log_level, 0, 4)]);
 

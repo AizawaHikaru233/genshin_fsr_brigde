@@ -259,6 +259,10 @@ struct Config
     bool fb_osd = true;
     bool fb_osd_show_fps = false;
     int fb_osd_fps_corner = 0; // 0=auto, 1=TL, 2=TR, 3=BL, 4=BR
+    bool fb_osd_fps_compact = false;
+    bool fb_osd_fps_locked = false;
+    float fb_osd_fps_alpha = 0.45f;
+    int fb_osd_update_ms = 500;
     int ngx_dlssg_mode_idx = 0; // 0=2x, 1=3x, 2=4x, 3=5x, 4=6x, 5=dynamic（供 OSD 初始同步）
     int ngx_render_preset = 0;  // 0=Default, 5..15（供 OSD 初始同步与热切换）
     // 2026-12-20（Phase 2B 真 4K HUD-less 抓帧）：仅在 FbFrameGen=1 且走 native 帧生成时生效，默认 1。
@@ -2710,6 +2714,23 @@ void load_config()
         else if (oc_s != L"auto")
             g_config.logging.pending_warnings.emplace_back(
                 "bridge_osd config_warn reason=corner_invalid raw=" + narrow(oc_buf) + " fallback=auto");
+        g_config.fb_osd_fps_compact =
+            GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbOsdFpsCompact", 0, config_path.c_str()) != 0;
+        g_config.fb_osd_fps_locked =
+            GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbOsdFpsLocked", 0, config_path.c_str()) != 0;
+        {
+            wchar_t a_buf[32] {};
+            const DWORD a_len = GetPrivateProfileStringW(
+                L"Dx11FsrBridge", L"FbOsdFpsAlpha", L"0.45", a_buf,
+                static_cast<DWORD>(std::size(a_buf)), config_path.c_str());
+            const auto a_parsed = ngx_config::parse_ini_decimal_float(
+                a_buf, static_cast<std::size_t>(a_len), std::size(a_buf));
+            g_config.fb_osd_fps_alpha = a_parsed.ok ? std::clamp(a_parsed.value, 0.0f, 1.0f) : 0.45f;
+        }
+        g_config.fb_osd_update_ms = std::clamp(
+            static_cast<int>(GetPrivateProfileIntW(
+                L"Dx11FsrBridge", L"FbOsdUpdateMs", 500, config_path.c_str())),
+            100, 2000);
     }
     // 输入颜色零拷贝（2026-11-28，L2 #24② Stage 1）：1 = 游戏颜色纹理直接跨 API 共享、
     // 跳过输入 CopyResource；0（默认）= 完全走既有拷贝路径（与改动前逐字节一致）。
@@ -10464,6 +10485,10 @@ void install_context_hooks(ID3D11DeviceContext *context)
     osd_cfg.ffx_antilag2_max_fps = static_cast<int>(g_config.ffx_antilag2_max_fps);
     osd_cfg.fb_osd_show_fps = g_config.fb_osd_show_fps;
     osd_cfg.fb_osd_fps_corner = g_config.fb_osd_fps_corner;
+    osd_cfg.fb_osd_fps_compact = g_config.fb_osd_fps_compact;
+    osd_cfg.fb_osd_fps_locked = g_config.fb_osd_fps_locked;
+    osd_cfg.fb_osd_fps_alpha = g_config.fb_osd_fps_alpha;
+    osd_cfg.fb_osd_update_ms = g_config.fb_osd_update_ms;
     switch (blog::level())
     {
     case blog::Level::Off:   osd_cfg.log_level = 0; break;
@@ -10736,6 +10761,10 @@ void install_context_hooks(ID3D11DeviceContext *context)
 #endif
         g_config.fb_osd_show_fps = c.fb_osd_show_fps;
         g_config.fb_osd_fps_corner = c.fb_osd_fps_corner;
+        g_config.fb_osd_fps_compact = c.fb_osd_fps_compact;
+        g_config.fb_osd_fps_locked = c.fb_osd_fps_locked;
+        g_config.fb_osd_fps_alpha = std::clamp(c.fb_osd_fps_alpha, 0.0f, 1.0f);
+        g_config.fb_osd_update_ms = std::clamp(c.fb_osd_update_ms, 100, 2000);
         g_config.nameplate_overlay_split = c.fb_nameplate_split;
         g_config.nameplate_overlay_hires = c.fb_nameplate_hires;
         nameplate_overlay::set_enabled(c.fb_nameplate_split);
