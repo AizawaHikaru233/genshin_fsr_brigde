@@ -6229,16 +6229,25 @@ std::vector<std::string> probe_sdk_versions(const wchar_t *dll_path, bool is_fra
             return out;
         }
         dev = g_d12dev.Get();
+        // 2026-12-25（版本枚举丢失 FSR4 修复）：首次 OSD 扫描常早于首个超分帧（此时 g_d12dev 尚未 adopt），
+        // 若 q.device 为空，FFX SDK 无法查询 AMD 驱动/GPU 能力，会漏掉 FSR4（4.x）与驱动 FG（4.0.2）。
+        // 优先回退到代理注册的共享 D3D12 设备 g_external_d12dev。
+        if (dev == nullptr)
+            dev = g_external_d12dev.Get();
         if (dev != nullptr)
             dev->AddRef();
     }
 
-    // 尽量借用进程内已加载句柄，否则临时 LoadLibraryW 查询后立即 FreeLibrary。
+    // 尽量借用进程内已加载句柄，否则临时 LoadLibraryExW 查询后立即 FreeLibrary。
     bool owned = false;
     HMODULE mod = GetModuleHandleW(dll_path);
     if (mod == nullptr)
     {
-        mod = LoadLibraryW(dll_path);
+        mod = LoadLibraryExW(
+            dll_path, nullptr,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        if (mod == nullptr)
+            mod = LoadLibraryW(dll_path);
         owned = (mod != nullptr);
     }
     if (mod != nullptr)

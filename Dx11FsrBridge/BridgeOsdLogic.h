@@ -587,6 +587,7 @@ struct RuntimeSnapshot
     std::string bridge_version;
     std::string backend_label;
     std::string version_label;
+    std::string ffx_matched_version; // 实际匹配的 FFX 精确版本名（如 "4.1.2-rdna4"），用于模型下拉框当前项对齐
     std::string fg_label;
     std::string low_latency_label;
     std::uint32_t render_w = 0;

@@ -1295,13 +1295,32 @@ static ScannedModelCatalog scan_all_model_versions()
         return out;
     };
 
-    // ---- 1) FFX 超分 SDK：Bridge / AMD / OptiScaler / AMD 驱动(Loader) ----
+    // ---- 1) FFX 超分 SDK：当前已加载优先，随后 Bridge / AMD / OptiScaler / AMD 驱动(Loader) ----
     {
         std::vector<CandFile> cands;
         auto push = [&](const std::filesystem::path &dir, const wchar_t *fname, const char *tag) {
             if (dir.empty()) return;
             cands.push_back(CandFile { dir / fname, std::string(tag) + "/" + wide_path_to_utf8(fname) });
         };
+        // 2026-12-25：将当前运行期实际加载的 FFX SDK 置首，确保运行中版本（如 FSR 4.1.2-rdna4）
+        // 零 LoadLibrary 直接复用 g_available_versions，且不会被其他目录的同版本覆盖来源标签。
+        const std::wstring loaded_sdk = ffx::loaded_sdk_path();
+        if (!loaded_sdk.empty())
+        {
+            const std::filesystem::path lp(loaded_sdk);
+            const std::filesystem::path ldir = lp.parent_path();
+            const std::string lfile = wide_path_to_utf8(lp.filename().wstring());
+            std::string tag = lfile;
+            if (!g_module_dir.empty() && ldir == g_module_dir)
+                tag = "Bridge/" + lfile;
+            else if (!payload_amd.empty() && ldir == payload_amd)
+                tag = "AMD/" + lfile;
+            else if (!opti_root.empty() && (ldir == opti_root || ldir == (opti_root / L"OptiScaler")))
+                tag = "OptiScaler/" + lfile;
+            else if (lp.filename() == L"amd_fidelityfx_loader_dx12.dll")
+                tag = "AMD Driver (amd_fidelityfx_loader_dx12.dll)";
+            cands.push_back(CandFile { lp, tag });
+        }
         push(g_module_dir, L"amd_fidelityfx_upscaler_dx12.dll", "Bridge");
         push(g_module_dir, L"amd_fidelityfx_dx12.dll", "Bridge");
         push(payload_amd, L"amd_fidelityfx_upscaler_dx12.dll", "AMD");
@@ -10690,6 +10709,7 @@ void install_context_hooks(ID3D11DeviceContext *context)
 #endif
         out.backend_label = (bk == ffx::BackendKind::Ngx) ? "NGX (DLSS)" : "FFX (FSR)";
         out.version_label = ffx::selected_version_name();
+        out.ffx_matched_version = ffx::matched_version_name();
         out.render_w = g_osd_render_w.load(std::memory_order_relaxed);
         out.render_h = g_osd_render_h.load(std::memory_order_relaxed);
         ffx::set_upscale_timing_enabled(bridge_osd::should_render());
@@ -10725,13 +10745,22 @@ void install_context_hooks(ID3D11DeviceContext *context)
         out.optiscaler_present = GetModuleHandleW(L"OptiScaler.dll") != nullptr;
         out.reshade_present = GetModuleHandleW(L"ReShade64.dll") != nullptr ||
                               GetModuleHandleW(L"ReShade32.dll") != nullptr;
-        // 缓存四目录统一版本目录（首次打开且 D3D12 就绪后扫描一次，避免每帧触碰文件系统）
+        // 缓存四目录统一版本目录：首帧与运行时已加载 SDK / 可用版本数变化时自动刷新，
+        // 避免首个超分帧前扫描时缺少 FSR4（4.x）后永久锁死旧列表。
         static ScannedModelCatalog s_catalog;
         static bool s_catalog_scanned = false;
-        if (!s_catalog_scanned || (s_catalog.ffx_sr.empty() && !ffx::available_versions().empty()))
+        static std::size_t s_catalog_ffx_ver_count = 0;
+        static std::wstring s_catalog_sdk_path;
+        const std::size_t cur_ffx_ver_count = ffx::available_versions().size();
+        const std::wstring cur_sdk_path = ffx::loaded_sdk_path();
+        if (!s_catalog_scanned ||
+            cur_ffx_ver_count != s_catalog_ffx_ver_count ||
+            cur_sdk_path != s_catalog_sdk_path)
         {
             s_catalog = scan_all_model_versions();
             s_catalog_scanned = true;
+            s_catalog_ffx_ver_count = cur_ffx_ver_count;
+            s_catalog_sdk_path = cur_sdk_path;
         }
         out.ffx_sr_options = s_catalog.ffx_sr;
         out.ffx_fg_options = s_catalog.ffx_fg;

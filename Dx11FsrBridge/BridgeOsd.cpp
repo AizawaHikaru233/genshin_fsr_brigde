@@ -1163,8 +1163,12 @@ void draw_single_page_body()
     {
         if (!g_rt.ffx_sr_options.empty())
         {
+            const std::string fallback_ver =
+                (!g_rt.ffx_matched_version.empty() && g_rt.ffx_matched_version != "?")
+                    ? g_rt.ffx_matched_version
+                    : g_rt.ffx_sr_options.front().version;
             const std::string active_ver = g_cfg.ffx_version_name.empty()
-                                               ? (g_rt.version_label.empty() ? g_rt.ffx_sr_options.front().version : g_rt.version_label)
+                                               ? fallback_ver
                                                : g_cfg.ffx_version_name;
             int sel_idx = 0;
             for (std::size_t i = 0; i < g_rt.ffx_sr_options.size(); ++i)
