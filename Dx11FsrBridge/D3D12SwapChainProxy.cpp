@@ -3022,26 +3022,29 @@ MrtOut main(float4 pos : SV_Position)
                 return !m_torn_down.load(std::memory_order_acquire) && m_ffx_fg_mode;
             }
 
-            // 2026-12-26（FFX FG 版本热切换）：排空异步呈现线程并销毁旧 FG 上下文，
-            // 下一次 Present 时按新目标版本（ffxOverrideVersion）自动重建，免重启。
             bool switch_fg_version_live(const char *version_name) noexcept
             {
                 if (version_name == nullptr || version_name[0] == '\0')
                     return false;
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
-                std::lock_guard<std::mutex> lock(m_mutex);
                 if (m_torn_down.load(std::memory_order_acquire) || !m_ffx_fg_mode)
                     return false;
-                if (m_fg_active_version == version_name && m_fg_ctx != nullptr)
+                try
+                {
+                    // 2026-12-26（修复按 Insert / 点应用重入 m_mutex 触发 ucrtbase 0xC0000409）：
+                    // render_osd 在 present_locked 持 m_mutex 期间回调，此处绝不可再锁 m_mutex；
+                    // 仅用独立叶锁 m_fg_ver_mutex 登记待切版本，交由下帧 present_locked 安全排空重建。
+                    std::lock_guard<std::mutex> vlock(m_fg_ver_mutex);
+                    if (m_fg_active_version == version_name && !m_fg_version_switch_pending.load(std::memory_order_relaxed))
+                        return true;
+                    m_fg_pending_version = version_name;
+                    m_fg_version_switch_pending.store(true, std::memory_order_release);
                     return true;
-                m_fg_target_version = version_name;
-                drain_present_thread_locked();
-                destroy_fg_context_locked();
-                m_fg_ctx_failed = false;
-                m_fg_active.store(m_fg_sc_active || m_fg_direct_dispatch, std::memory_order_release);
-                if (m_cb.log)
-                    m_cb.log(std::string("d3d12_proxy_fg live_version_switch target=") + version_name);
-                return true;
+                }
+                catch (...)
+                {
+                    return false;
+                }
 #else
                 return false;
 #endif
@@ -3050,8 +3053,15 @@ MrtOut main(float4 pos : SV_Position)
             std::string active_fg_version_copy() noexcept
             {
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
-                std::lock_guard<std::mutex> lock(m_mutex);
-                return m_fg_active_version;
+                try
+                {
+                    std::lock_guard<std::mutex> vlock(m_fg_ver_mutex);
+                    return m_fg_active_version;
+                }
+                catch (...)
+                {
+                    return {};
+                }
 #else
                 return {};
 #endif
@@ -3309,7 +3319,10 @@ MrtOut main(float4 pos : SV_Position)
                 m_fg_last_ok_cb_frame_id.store(0u, std::memory_order_release);
                 m_fg_last_ok_cb_num_gen.store(0u, std::memory_order_release);
                 m_fg_last_dispatched_frame_id.store(0, std::memory_order_release);
-                m_fg_active_version = matched_ver_name;
+                {
+                    std::lock_guard<std::mutex> vlock(m_fg_ver_mutex);
+                    m_fg_active_version = matched_ver_name;
+                }
                 m_fg_active.store(true, std::memory_order_release);
                 refresh_fg_sep_ui_ready_locked();
                 if (m_cb.log)
@@ -3320,7 +3333,7 @@ MrtOut main(float4 pos : SV_Position)
                              " hdr10=" + std::to_string(hdr10 ? 1 : 0) +
                              " async=" + std::to_string(m_fg_direct_dispatch ? 0 : 1) +
                              " direct=" + std::to_string(m_fg_direct_dispatch ? 1 : 0) +
-                             " ver=" + (m_fg_active_version.empty() ? "?" : m_fg_active_version));
+                             " ver=" + (matched_ver_name.empty() ? "?" : matched_ver_name));
                 }
                 return true;
             }
@@ -6257,6 +6270,19 @@ MrtOut main(float4 pos : SV_Position)
                 }
 
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                if (m_ffx_fg_mode && m_fg_version_switch_pending.exchange(false, std::memory_order_acq_rel))
+                {
+                    {
+                        std::lock_guard<std::mutex> vlock(m_fg_ver_mutex);
+                        m_fg_target_version = m_fg_pending_version;
+                    }
+                    drain_present_thread_locked();
+                    destroy_fg_context_locked();
+                    m_fg_ctx_failed = false;
+                    m_fg_active.store(m_fg_sc_active || m_fg_direct_dispatch, std::memory_order_release);
+                    if (m_cb.log)
+                        m_cb.log("d3d12_proxy_fg live_version_switch target=" + m_fg_target_version);
+                }
                 // 2026-12-23（FFX FG 重塑）：首次真实 Present 时按最终尺寸/HDR 状态懒建 FG 上下文。
                 if (m_ffx_fg_mode && (m_fg_sc_active || m_fg_direct_dispatch) &&
                     m_fg_ctx == nullptr && !m_fg_ctx_failed)
@@ -6884,8 +6910,11 @@ MrtOut main(float4 pos : SV_Position)
             UINT64 m_direct_pacing_qpc_freq = 0;
             double m_direct_pacing_avg_ms = 8.33;
             std::uint32_t m_fg_direct_err_logs = 0;
+            std::mutex m_fg_ver_mutex;
             std::string m_fg_target_version;
+            std::string m_fg_pending_version;
             std::string m_fg_active_version;
+            std::atomic<bool> m_fg_version_switch_pending { false };
             bool m_fg_ctx_hdr10 = false;
             bool m_fg_ctx_failed = false;
             bool m_fg_configured_enabled = false;
