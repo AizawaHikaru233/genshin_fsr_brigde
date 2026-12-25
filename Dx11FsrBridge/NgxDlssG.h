@@ -522,6 +522,7 @@ struct ConstantsInput
     float fov_v = 1.0472f;
     bool reset = false;
     bool motion_vectors_jittered = false;
+    bool motion_vectors_dilated = false;
 };
 
 struct ConstantsData
@@ -545,6 +546,7 @@ struct ConstantsData
     float fov_v = 1.0472f;
     bool reset = false;
     bool motion_vectors_jittered = false;
+    bool motion_vectors_dilated = false;
     bool camera_motion_included = true;
     bool depth_inverted = true; // 原神 reverse-z
     bool valid = false;
@@ -965,6 +967,113 @@ inline constexpr float kDefaultNearZ = 0.1f;
 inline constexpr float kDefaultFarZ = 1000.0f;
 inline constexpr float kDefaultFovV = 1.0472f;
 
+// 2026-12-26（DLSS-G 专属深度+运动矢量同步膨胀）：
+//   Off (0/off) = 关；
+//   Auto (auto, 默认) = 按 render_h / 360 四舍五入并钳制 [1, 16]（720p->2 / 1080p->3 / 1440p->4 / 4K->6）；
+//   Manual (1..16) = 手动像素半径；
+// 启用时内部固定同步膨胀 Depth + MV，并向 Streamline 上报 motionVectorsDilated=eTrue。
+inline constexpr std::uint32_t kMaxDilateMvRadius = 16u;
+
+enum class DilateMvMode : std::uint8_t
+{
+    Off = 0,
+    Auto = 1,
+    Manual = 2,
+};
+
+struct DilateMvParseResult
+{
+    DilateMvMode mode = DilateMvMode::Auto;
+    std::uint32_t manual_radius = 0u;
+    bool invalid = false;
+};
+
+struct DilateMvConfig
+{
+    DilateMvMode mode = DilateMvMode::Auto;
+    std::uint32_t manual_radius = 0u;
+};
+
+inline DilateMvParseResult parse_dilate_mv(const wchar_t *buf, std::size_t count,
+                                           std::size_t buf_cap) noexcept
+{
+    DilateMvParseResult res {};
+    if (buf == nullptr || buf_cap < 2u || count == 0u || count >= buf_cap - 1u ||
+        buf[count] != L'\0')
+    {
+        res.invalid = true;
+        return res;
+    }
+    std::size_t first = 0u;
+    std::size_t last = 0u;
+    if (!trimmed_span(buf, count, buf_cap, first, last))
+    {
+        res.invalid = true;
+        return res;
+    }
+    if (span_equals_ascii_ci(buf, first, last, L"auto"))
+    {
+        res.mode = DilateMvMode::Auto;
+        res.manual_radius = 0u;
+        return res;
+    }
+    if (span_equals_ascii_ci(buf, first, last, L"off") ||
+        span_equals_ascii_ci(buf, first, last, L"0"))
+    {
+        res.mode = DilateMvMode::Off;
+        res.manual_radius = 0u;
+        return res;
+    }
+    std::uint32_t val = 0u;
+    for (std::size_t i = first; i < last; ++i)
+    {
+        const wchar_t ch = buf[i];
+        if (ch < L'0' || ch > L'9')
+        {
+            res.invalid = true;
+            return res;
+        }
+        const std::uint32_t digit = static_cast<std::uint32_t>(ch - L'0');
+        if (val > (kMaxDilateMvRadius - digit) / 10u)
+        {
+            res.invalid = true;
+            return res;
+        }
+        val = val * 10u + digit;
+    }
+    if (val == 0u)
+    {
+        res.mode = DilateMvMode::Off;
+        res.manual_radius = 0u;
+    }
+    else
+    {
+        res.mode = DilateMvMode::Manual;
+        res.manual_radius = val;
+    }
+    return res;
+}
+
+inline std::uint32_t resolve_dilate_mv_radius(const DilateMvConfig &cfg,
+                                              std::uint32_t render_h) noexcept
+{
+    if (cfg.mode == DilateMvMode::Off)
+        return 0u;
+    if (cfg.mode == DilateMvMode::Manual)
+    {
+        return (cfg.manual_radius >= 1u && cfg.manual_radius <= kMaxDilateMvRadius)
+                   ? cfg.manual_radius
+                   : 0u;
+    }
+    if (render_h == 0u)
+        return 0u;
+    constexpr std::uint32_t kMaxUnclampedH = kMaxDilateMvRadius * 360u;
+    if (render_h >= kMaxUnclampedH)
+        return kMaxDilateMvRadius;
+    const std::uint32_t rounded = (render_h + 180u) / 360u;
+    return rounded < 1u ? 1u : (rounded > kMaxDilateMvRadius ? kMaxDilateMvRadius : rounded);
+}
+
 inline float sanitize_finite(float v, float fallback = 0.0f) noexcept
 {
     return std::isfinite(v) ? v : fallback;
@@ -1023,6 +1132,7 @@ inline ConstantsData build_constants(const ConstantsInput &in) noexcept
 
     out.reset = in.reset;
     out.motion_vectors_jittered = in.motion_vectors_jittered;
+    out.motion_vectors_dilated = in.motion_vectors_dilated;
     out.camera_motion_included = true;
     out.depth_inverted = true;
     out.valid = render_ok;
@@ -2303,6 +2413,9 @@ void set_on_activated_callback(void (*fn)()) noexcept;
 void set_conflict_probe(PrecheckInput (*fn)()) noexcept;
 void set_log_callback(void (*fn)(int level, const char *msg)) noexcept;
 void set_mfg_config(const MfgConfig &cfg) noexcept;
+// 2026-12-26（DLSS-G 专属深度+运动矢量同步膨胀）：配置 NgxDlssgDilateMv（Off/Auto/Manual）。
+void set_dilate_mv_config(const DilateMvConfig &cfg) noexcept;
+DilateMvConfig dilate_mv_config() noexcept;
 // 2026-12-20：追加 Streamline 插件搜索目录（由 load_config 注入 NgxFeatureDirs）。
 void add_extra_plugin_dir(const wchar_t *dir);
 

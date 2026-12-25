@@ -3149,6 +3149,26 @@ void load_config()
         mfg_cfg.dynamic_target_fps = dlssg_parsed.dynamic_target_fps;
         ngx_dlssg::set_mfg_config(mfg_cfg);
         ngx_dlssg::set_reflex_boost(g_config.fb_low_latency == ngx_reflex::Mode::Boost);
+        // 2026-12-26（DLSS-G 专属深度+运动矢量同步膨胀）：RELEASE 分支读取 NgxDlssgDilateMv，
+        // auto=按 render_h/360 自适应（默认，4K->6），0/off=关，1..16=手动像素半径；非法回退 auto 并告警。
+        {
+            wchar_t dilate_buf[32] {};
+            const DWORD dilate_len = GetPrivateProfileStringW(
+                L"Dx11FsrBridge", L"NgxDlssgDilateMv", L"auto", dilate_buf,
+                static_cast<DWORD>(std::size(dilate_buf)), config_path.c_str());
+            const bool dilate_truncated =
+                static_cast<std::size_t>(dilate_len) >= std::size(dilate_buf) - 1u;
+            ngx_dlssg::DilateMvParseResult dilate_parsed = ngx_dlssg::parse_dilate_mv(
+                dilate_buf, static_cast<std::size_t>(dilate_len), std::size(dilate_buf));
+            if (dilate_parsed.invalid || dilate_truncated)
+            {
+                g_config.logging.pending_warnings.emplace_back(
+                    "ngx_dlssg config_warn reason=dilate_mv_invalid raw=" + narrow(dilate_buf));
+                dilate_parsed.mode = ngx_dlssg::DilateMvMode::Auto;
+                dilate_parsed.manual_radius = 0u;
+            }
+            ngx_dlssg::set_dilate_mv_config({ dilate_parsed.mode, dilate_parsed.manual_radius });
+        }
         ngx_dlssg::set_pool_exporter(&dlssg_pool_export_adapter, nullptr);
         ngx_dlssg::set_completed_fence_getter(&dlssg_completed_fence_adapter, nullptr);
         ngx_dlssg::set_on_activated_callback(&dlssg_on_activated_adapter);

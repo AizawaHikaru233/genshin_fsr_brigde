@@ -734,6 +734,116 @@ void test_build_constants()
     }
 }
 
+void test_dilate_mv_pure_logic()
+{
+    using namespace ngx_dlssg;
+
+    CHECK_EQ(kMaxDilateMvRadius, 16u);
+
+    auto p = [](const wchar_t *s) { return parse_dilate_mv(s, std::wcslen(s), 32u); };
+
+    // auto
+    {
+        const DilateMvParseResult r = p(L"auto");
+        CHECK(!r.invalid && r.mode == DilateMvMode::Auto && r.manual_radius == 0u);
+    }
+    {
+        const DilateMvParseResult r = p(L"AUTO");
+        CHECK(!r.invalid && r.mode == DilateMvMode::Auto && r.manual_radius == 0u);
+    }
+    {
+        const DilateMvParseResult r = p(L"  auto  ");
+        CHECK(!r.invalid && r.mode == DilateMvMode::Auto && r.manual_radius == 0u);
+    }
+
+    // off / 0 / 00
+    {
+        const DilateMvParseResult r = p(L"off");
+        CHECK(!r.invalid && r.mode == DilateMvMode::Off && r.manual_radius == 0u);
+    }
+    {
+        const DilateMvParseResult r = p(L"OFF");
+        CHECK(!r.invalid && r.mode == DilateMvMode::Off && r.manual_radius == 0u);
+    }
+    {
+        const DilateMvParseResult r = p(L"0");
+        CHECK(!r.invalid && r.mode == DilateMvMode::Off && r.manual_radius == 0u);
+    }
+    {
+        const DilateMvParseResult r = p(L"00");
+        CHECK(!r.invalid && r.mode == DilateMvMode::Off && r.manual_radius == 0u);
+    }
+
+    // manual 1..16
+    {
+        const DilateMvParseResult r = p(L"1");
+        CHECK(!r.invalid && r.mode == DilateMvMode::Manual && r.manual_radius == 1u);
+    }
+    {
+        const DilateMvParseResult r = p(L"6");
+        CHECK(!r.invalid && r.mode == DilateMvMode::Manual && r.manual_radius == 6u);
+    }
+    {
+        const DilateMvParseResult r = p(L"16");
+        CHECK(!r.invalid && r.mode == DilateMvMode::Manual && r.manual_radius == 16u);
+    }
+    {
+        const DilateMvParseResult r = p(L"  12  ");
+        CHECK(!r.invalid && r.mode == DilateMvMode::Manual && r.manual_radius == 12u);
+    }
+
+    // invalid
+    CHECK(p(L"-1").invalid);
+    CHECK(p(L"+6").invalid);
+    CHECK(p(L"17").invalid);
+    CHECK(p(L"160").invalid);
+    CHECK(p(L"2.5").invalid);
+    CHECK(p(L"abc").invalid);
+    CHECK(p(L"").invalid);
+    CHECK(p(L"   ").invalid);
+    CHECK(parse_dilate_mv(nullptr, 4u, 32u).invalid);
+    CHECK(parse_dilate_mv(L"auto", 4u, 5u).invalid);  // 截断态 (count >= cap - 1)
+    CHECK(parse_dilate_mv(L"1", 1u, 2u).invalid);     // 边界截断态 (count == cap - 1)
+    {
+        const wchar_t no_nul[4] = { L'a', L'u', L't', L'o' };
+        CHECK(parse_dilate_mv(no_nul, 3u, 4u).invalid);  // 截断且缺 NUL（count == cap - 1 且无结尾 '\0'）
+        const wchar_t bad_nul[5] = { L'6', L'x', L'y', L'z', L'\0' };
+        CHECK(parse_dilate_mv(bad_nul, 1u, 5u).invalid); // 非截断但 buf[count] != L'\0'
+    }
+
+    // resolve_dilate_mv_radius
+    CHECK_EQ(resolve_dilate_mv_radius({ DilateMvMode::Off, 6u }, 2160u), 0u);
+    CHECK_EQ(resolve_dilate_mv_radius({ DilateMvMode::Auto, 0u }, 0u), 0u);
+    CHECK_EQ(resolve_dilate_mv_radius({ DilateMvMode::Auto, 0u }, 100u), 1u);
+    CHECK_EQ(resolve_dilate_mv_radius({ DilateMvMode::Auto, 0u }, 360u), 1u);
+    CHECK_EQ(resolve_dilate_mv_radius({ DilateMvMode::Auto, 0u }, 720u), 2u);
+    CHECK_EQ(resolve_dilate_mv_radius({ DilateMvMode::Auto, 0u }, 1080u), 3u);
+    CHECK_EQ(resolve_dilate_mv_radius({ DilateMvMode::Auto, 0u }, 1440u), 4u);
+    CHECK_EQ(resolve_dilate_mv_radius({ DilateMvMode::Auto, 0u }, 2160u), 6u);
+    CHECK_EQ(resolve_dilate_mv_radius({ DilateMvMode::Auto, 0u }, 4320u), 12u);
+    CHECK_EQ(resolve_dilate_mv_radius({ DilateMvMode::Auto, 0u }, 8000u), 16u);
+    CHECK_EQ(resolve_dilate_mv_radius({ DilateMvMode::Auto, 0u },
+                                      std::numeric_limits<std::uint32_t>::max()), 16u);
+    CHECK_EQ(resolve_dilate_mv_radius({ DilateMvMode::Manual, 0u }, 2160u), 0u);
+    CHECK_EQ(resolve_dilate_mv_radius({ DilateMvMode::Manual, 1u }, 2160u), 1u);
+    CHECK_EQ(resolve_dilate_mv_radius({ DilateMvMode::Manual, 6u }, 1080u), 6u);
+    CHECK_EQ(resolve_dilate_mv_radius({ DilateMvMode::Manual, 16u }, 720u), 16u);
+    CHECK_EQ(resolve_dilate_mv_radius({ DilateMvMode::Manual, 17u }, 2160u), 0u);
+
+    // ConstantsData 透传
+    {
+        const ConstantsInput in {};
+        const ConstantsData cd = build_constants(in);
+        CHECK(!cd.motion_vectors_dilated);
+    }
+    {
+        ConstantsInput in {};
+        in.motion_vectors_dilated = true;
+        const ConstantsData cd = build_constants(in);
+        CHECK(cd.motion_vectors_dilated);
+    }
+}
+
 bool pcl_eq(const std::uint8_t *got, std::size_t got_n, const std::uint8_t *want,
             std::size_t want_n)
 {
@@ -3327,6 +3437,7 @@ int main()
     test_hudless_typed_format();
     test_ui_src_srv_format();
     test_build_constants();
+    test_dilate_mv_pure_logic();
     test_state_machine_3d();
     test_state_machine_rollback_and_non3d();
     test_state_machine_latch_suspend_fatal();
