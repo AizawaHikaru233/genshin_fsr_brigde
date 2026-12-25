@@ -41,11 +41,8 @@ option(DX11FSRBRIDGE_BUILD_FAMILY_TEST "Build the Fsr2FamilyTakeover state-machi
 #     仅依赖 <cstdint>/<string>，不需要 ffx_api 头）
 #
 # **未接入**（原因已核实，非疏漏）：
-#   - `Ffx12Test` / `Ffx12AccumTest` —— `#include "ffx_api.h"` / `"ffx_upscale.h"`，
-#     需 FFX SDK 头 staging（本文件的 FFX_API_STAGE_ROOT 流程），且运行需真实 SDK DLL
-#   - `Ffx12DescTest`               —— 纯 D3D12 计算着色器验证，运行需 GPU
 #   - 历史参考表（GPU id → 架构）已删除：其被测函数在生产代码中已不存在，见提交历史
-# 这些留待需要时按 FFX SDK staging 接入；先保证"能无外部依赖编译"的两个进 CI。
+# 先保证"能无外部依赖编译"的测试进 CI。
 option(DX11FSRBRIDGE_BUILD_TESTS "Build the SDK-free unit tests (il2cpp callsite, ffx12 backend)" OFF)
 
 # ---- 诊断/探针代码开关（2026-09-27）----
@@ -415,8 +412,6 @@ endif()
 #      接入后立刻暴露一个真实缺陷：`shutdown()` 不清 per-instance 表，
 #      残留的**失效实例指针**会污染下一次 `install()`（已修）。
 #   ⚠️ `Ffx12BackendTest` —— 可编译，但**运行仍崩溃**（见下），故单独开关。
-#   ❌ `Ffx12Test` / `Ffx12AccumTest` —— `#include "ffx_api.h"` 等，需 FFX SDK 头
-#      staging；`Ffx12DescTest` 另需 GPU。
 option(DX11FSRBRIDGE_BUILD_TESTS "Build the runnable SDK-free unit tests (il2cpp callsite)" OFF)
 option(DX11FSRBRIDGE_BUILD_BACKEND_TEST
     "Build Ffx12BackendTest (KNOWN ISSUE: crashes in ffxCreateContext under the isolated test harness)"

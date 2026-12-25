@@ -291,7 +291,6 @@ struct Pending
     float motion_scale_y = 1.0f;
     float frame_time_delta_ms = 16.7f;
     bool use_reactive_mask = false;
-    bool use_transparency_mask = false;
     bool enable_sharpening = false;
     float sharpness = 0.0f;
     bool reset = false;
@@ -535,7 +534,6 @@ void write_meta(const std::filesystem::path &dir, const Pending &p, const std::v
     lines.push_back("frame_time_delta_ms=" + std::to_string(p.frame_time_delta_ms));
     lines.push_back("reset=" + std::string(p.reset ? "1" : "0"));
     lines.push_back("use_reactive_mask=" + std::string(p.use_reactive_mask ? "1" : "0"));
-    lines.push_back("use_transparency_mask=" + std::string(p.use_transparency_mask ? "1" : "0"));
     lines.push_back("sharpening=" + std::string(p.enable_sharpening ? "1" : "0") + " sharpness=" +
                     std::to_string(p.sharpness));
     lines.push_back("fmt_color=" + std::to_string(p.fmt_color));
@@ -1023,7 +1021,6 @@ void on_dispatch(ID3D11DeviceContext *ctx, const FrameDesc &desc, bool allow_rea
     p.motion_scale_y = desc.motion_scale_y;
     p.frame_time_delta_ms = desc.frame_time_delta_ms;
     p.use_reactive_mask = desc.use_reactive_mask;
-    p.use_transparency_mask = desc.use_transparency_mask;
     p.enable_sharpening = desc.enable_sharpening;
     p.sharpness = desc.sharpness;
     p.reset = desc.reset;

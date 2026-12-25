@@ -51,7 +51,6 @@ struct FrameDesc
     float motion_scale_y = 1.0f;
     float frame_time_delta_ms = 16.7f;
     bool use_reactive_mask = false;
-    bool use_transparency_mask = false;
     bool enable_sharpening = false;
     float sharpness = 0.0f;
     bool reset = false;

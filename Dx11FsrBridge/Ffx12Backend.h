@@ -57,7 +57,6 @@ struct FrameInput
     bool enable_sharpening = false;
     // 从游戏运动纹理的第三通道提取的 R8 reactive mask；仅在后端能够安全生成时使用。
     bool use_reactive_mask = false;
-    bool use_transparency_mask = false;
     float sharpness = 0.0f;
     // 2026-12-18（NPC 名牌分流）：本帧超分后需叠回的 OverlayRT 槽位 token（0=无）。
     // 由桥在 dispatch 前填入，后端在输出真正写回 output_target 后调合成回调消费该 token。
@@ -145,17 +144,6 @@ void set_gpu_interop(bool enable);
 bool gpu_interop_ready();
 // AMD SDK 消息缓冲（fpMessage 回调捕获，诊断版本/功能启用）。
 void get_sdk_messages(std::wstring &out);
-// 输出标记（诊断）：=true 时 ffx12 输出加亮红点（左上角+中央），验证画面来源。
-void set_output_mark(bool mark);
-// 解码常数注入测试（诊断）：=true 时 PQ 解码 pass 输出固定 0.5（判断 pass 执行 vs SRV 读取断裂）。
-void set_decode_test(bool test);
-// motion 解码金丝雀——=true 时 motion 解码 pass 输出固定 (0.5,0.5)（无视输入）。
-// 判读：cvt 变 0.5 → pass 执行、描述符链路 OK（问题在 SRV 源/输入交接）；
-//       cvt 仍 0 → pass 未执行或 UAV/描述符断。
-void set_motion_decode_test(bool test);
-// 静止死区——=true 时 motion 解码把 |mv|<0.0005UV（≈1px@1920）的像素归零，
-// 触发 FSR 静止锁定（消除静止残余 motion 驱动的时间累积网格/竖纹）。动态不受影响。
-void set_motion_deadzone(bool enable);
 // 与 OptiScaler 共存兼容——
 // preload：注入早期（OptiScaler loader hook 前）装载 FFX 模块并缓存句柄。
 // passthrough 机制已整体移除（实测会让 OptiScaler 丢失 FFX 输入识别）——
@@ -184,9 +172,6 @@ void debug_state(bool &last_reset, std::uint64_t &ctx_recreates);
 // 最近一次实际 ffxDispatch 的返回码。负哨兵值表示本次调用尚未到达 FFX dispatch
 // （例如资源/上下文准备阶段已经失败）。仅用于 bridge 的结果日志。
 int last_ffx_dispatch_return_code();
-// 诊断（2026-08-25）：dump 前 N 帧 FSR4 输出（enc readback，R10G10B10A2 raw，游戏 cwd）。
-// 用于离线分析"边缘抖动"：连续帧 diff 的振荡模式（亚像素 vs 像素级）。
-void set_dump_frames(std::uint32_t n);
 // 诊断（E1）：D3D12 自有输出纹理（PQ 编码结果，readback 采集）5 点原始像素。
 // 用于区分"D3D12 链不渲染"（全 0）vs "写了共享纹理但 D3D11 不可见"（有内容）——
 // P0-1 修复后输出经 readback → D3D11 UpdateSubresource 落地共享纹理。

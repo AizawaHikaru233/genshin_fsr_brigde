@@ -510,7 +510,6 @@ struct DebugPixel
 DebugPixel g_debug_pixels[4]; // 0=PQ解码(color_linear) 1=ffxDispatch(output_linear) 2=PQ编码(输出共享) 3=motion解码(motion_cvt)
 std::mutex g_debug_px_mutex;
 bool g_debug_layer = false;           // D3D12 debug layer + info queue
-std::uint32_t g_dump_frames = 0;      // 2026-08-25：dump 前 N 帧 FSR4 输出（诊断边缘抖动）
 ComPtr<ID3D12InfoQueue> g_info_queue;
 #endif
 std::atomic_uint64_t g_dispatch_counter { 0 };
@@ -604,7 +603,6 @@ std::uint64_t g_shared_fence_value = 0;   // 单调（D3D11/D3D12 共用）
 ComPtr<ID3D11ComputeShader> g_depth_extract_cs;
 // D3D11 侧 motion 解码（金丝雀证实原 D3D12 decode pass 从不写 cvt）
 ComPtr<ID3D11ComputeShader> g_motion_decode_cs;   // D3D11 decode compute
-ComPtr<ID3D11ComputeShader> g_motion_decode_dz_cs; // 静止死区变体
 ComPtr<ID3D11ComputeShader> g_motion_raw_cs;       // 不解码变体（Ffx12MotionDecode=0 时选用）
 // 合并变体（2026-11-27）：深度提取 + motion 默认解码一次派发（省 1 次 Dispatch 与一半状态切换）。
 // 2026-12-04：新增无 reactive 的 2-UAV 变体（默认 Fsr2UseReactiveMask=0 时选用，省整图 UAV 写）。
@@ -756,7 +754,6 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
 }
 )";
-bool g_motion_deadzone = false;                  // =true 用死区变体（微小 motion 归零）
 // P2 诊断（**默认关**，由桥的 Ffx12SingleInstanceDiag 打开）：池重建 / context 重建留痕。
 // 上限 32 条：g_sdk_messages 是 8192 字符的累积缓冲，不设上限会把其它消息挤掉。
 bool g_instance_diag = false;
@@ -796,14 +793,9 @@ BackendKind g_backend = BackendKind::Native;   // 初值 Native = 改造前行�
 
 
 // ---- D3D11 侧 motion 解码内置 HLSL 位于下方，此处的 D3D12 motion/PQ/canary/CPU-staging 遗留路径已移除 ----
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-bool g_motion_decode_test = false;
-#endif
 
 // 诊断采样（保留公开 get_output_samples / get_chain_samples 接口）
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-bool g_output_mark = false;                    // 输出标记开关（诊断）
-bool g_decode_test = false;                    // 解码常数注入测试（诊断：判断 pass 执行 vs SRV 读）
 struct OutputSamples
 {
     std::uint32_t raw[5] = {};
@@ -2847,15 +2839,13 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
     //   故默认配置下合并成**一次**派发：t0 深度 / t1 motion → u0 深度 / u1 motion / u2 reactive。
     //   合并的前提全是结构性的（不靠猜），任一条不成立就走本段末尾的两次派发：
     //     · 两条输入都在，且三个 UAV + 合并用 b0 齐备；
-    //     · motion 当前选中的是**默认平方解码**变体（RAW / 死区是诊断开关，行为保持不变）；
+    //     · motion 当前选中的是**默认平方解码**变体（RAW 是诊断开关，行为保持不变）；
     //     · 两张输入纹理同尺寸（合并后共用同一套 id.xy，尺寸不同就不再等价）。
-    // 变体选择（让 Ffx12MotionDecode 真正生效——此前它是空开关）：
-    //   decode_motion=false → raw 变体（不解码）；true 且 deadzone → dz 变体；否则 decode
+    // 变体选择（让 Ffx12MotionDecode 真正生效）：
+    //   decode_motion=false → raw 变体（不解码）；否则 decode
     ID3D11ComputeShader *motion_cs = nullptr;
     if (!g_decode_motion && g_motion_raw_cs)
         motion_cs = g_motion_raw_cs.Get();
-    else if (g_motion_deadzone && g_motion_decode_dz_cs)
-        motion_cs = g_motion_decode_dz_cs.Get();
     else
         motion_cs = g_motion_decode_cs.Get();   // 可能为 nullptr（编译失败时）
     const bool motion_is_default = motion_cs != nullptr && motion_cs == g_motion_decode_cs.Get();
@@ -4248,7 +4238,6 @@ void cleanup_partial_init_locked()
     g_d11_5.Reset();
     g_depth_extract_cs.Reset();
     g_motion_decode_cs.Reset();
-    g_motion_decode_dz_cs.Reset();
     g_motion_raw_cs.Reset();
     g_depth_motion_cs.Reset();
     g_depth_motion_no_reactive_cs.Reset();
@@ -4339,7 +4328,6 @@ void set_process_exiting()
 #endif
     (void)g_depth_extract_cs.Detach();
     (void)g_motion_decode_cs.Detach();
-    (void)g_motion_decode_dz_cs.Detach();
     (void)g_motion_raw_cs.Detach();
     (void)g_depth_motion_cs.Detach();
     (void)g_depth_motion_no_reactive_cs.Detach();
@@ -4599,22 +4587,6 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
             else if (FAILED(g_d11dev->CreateComputeShader(
                              blob->GetBufferPointer(), blob->GetBufferSize(), nullptr,
                              &g_motion_decode_cs)))
-                setup_ok = false;
-        }
-        // 静止死区变体（微小 motion 归零；触发 FSR 静止锁定）
-        if (setup_ok)
-        {
-            ComPtr<ID3DBlob> blob, err;
-            const D3D_SHADER_MACRO defs[] = {{"FFX12_MOTION_DEADZONE", "1"}, {nullptr, nullptr}};
-            const HRESULT chr = D3DCompile(g_motion_decode_d11_hlsl, std::strlen(g_motion_decode_d11_hlsl),
-                                           nullptr, defs, nullptr, "main", "cs_5_0",
-                                           D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
-                                           &blob, &err);
-            if (FAILED(chr) || !blob)
-                setup_ok = false;
-            else if (FAILED(g_d11dev->CreateComputeShader(
-                             blob->GetBufferPointer(), blob->GetBufferSize(), nullptr,
-                             &g_motion_decode_dz_cs)))
                 setup_ok = false;
         }
         // 不解码变体（Ffx12MotionDecode=0 时启用；让该开关真正生效）
@@ -5128,7 +5100,6 @@ void shutdown()
     g_mirror_output_tex.Reset();
     g_depth_extract_cs.Reset();
     g_motion_decode_cs.Reset();
-    g_motion_decode_dz_cs.Reset();
     g_motion_raw_cs.Reset();
     g_depth_motion_cs.Reset();
     g_depth_motion_no_reactive_cs.Reset();
@@ -5250,7 +5221,6 @@ void recover_device_removed_locked()
     g_d11_5.Reset();
     g_depth_extract_cs.Reset();
     g_motion_decode_cs.Reset();
-    g_motion_decode_dz_cs.Reset();
     g_motion_raw_cs.Reset();
     g_depth_motion_cs.Reset();
     g_depth_motion_no_reactive_cs.Reset();
@@ -5938,11 +5908,6 @@ void get_sdk_messages(std::wstring &out)
     out = g_sdk_messages;
 }
 
-void set_motion_deadzone(bool enable)
-{
-    g_motion_deadzone = enable;
-}
-
 // 与 OptiScaler 共存兼容。
 // preload 提前装载**全部候选** provider（默认 4.1.1 + 402c）并缓存句柄——
 // OptiScaler 的 LoadLibrary hook 会劫持任意 ffx-api 文件名（含 402c，4070 Super 实测 err=18），
@@ -6049,22 +6014,6 @@ int last_ffx_dispatch_return_code()
 }
 
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-void set_dump_frames(std::uint32_t n)
-{
-    g_dump_frames = n;
-}
-void set_output_mark(bool mark)
-{
-    g_output_mark = mark;
-}
-void set_decode_test(bool test)
-{
-    g_decode_test = test;
-}
-void set_motion_decode_test(bool test)
-{
-    g_motion_decode_test = test;
-}
 void set_debug_layer(bool enable)
 {
     g_debug_layer = enable;

@@ -115,11 +115,6 @@ constexpr std::size_t k_swapchain_vtable_size = 41;
 constexpr std::size_t k_swapchain3_vtable_size = 40;
 constexpr std::size_t k_factory_vtable_size = 32;
 constexpr std::size_t k_factory2_vtable_size = 40;
-#if defined(DX11FSRBRIDGE_COLOR_DIAGNOSTICS)
-constexpr bool k_color_diagnostics_enabled = true;
-#else
-constexpr bool k_color_diagnostics_enabled = false;
-#endif
 constexpr std::size_t k_idx_device_create_buffer = 3;
 constexpr std::size_t k_idx_device_create_texture_2d = 5;
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
@@ -163,22 +158,12 @@ constexpr std::size_t k_idx_cs_set_shader = k_context_base_methods + 62;
 constexpr std::size_t k_idx_cs_set_constant_buffers = k_context_base_methods + 64;
 constexpr std::size_t k_swapchain_base_methods = 8;
 constexpr std::size_t k_idx_present = k_swapchain_base_methods + 0;
-constexpr std::size_t k_idx_set_fullscreen_state = k_swapchain_base_methods + 2;
-constexpr std::size_t k_idx_get_fullscreen_state = k_swapchain_base_methods + 3;
 constexpr std::size_t k_idx_resize_buffers = k_swapchain_base_methods + 5;
-constexpr std::size_t k_idx_resize_target = k_swapchain_base_methods + 6;
 // 槽位来源：Windows SDK 10.0.26100.0 的 shared/dxgi1_5.h:511 —— IDXGISwapChain4Vtbl 共 41 项，
-// [37] CheckColorSpaceSupport、[38] SetColorSpace1、[39] ResizeBuffers1、[40] SetHDRMetaData。
-// ★ [39] ResizeBuffers1 有意不钩，不是漏的：桥自身不发起重建、也不读回队列信息，只在
-//   ResizeBuffers（槽 13）成功后做后置刷新；ResizeBuffers1 上未做属已知取舍。
-// 2026-11-18：k_idx_set_hdr_metadata 原写作 39（指向 ResizeBuffers1，与 hooked_set_hdr_metadata
-//   逐参不符），依据见上面这处 SDK 头原文。
-constexpr std::size_t k_idx_check_color_space_support = 37;
+// [38] SetColorSpace1。
 constexpr std::size_t k_idx_set_color_space1 = 38;
-constexpr std::size_t k_idx_set_hdr_metadata = 40;
 constexpr std::size_t k_idx_factory_create_swap_chain = 10;
 constexpr std::size_t k_idx_factory2_create_swap_chain_for_hwnd = 15;
-constexpr std::size_t k_idx_output6_get_desc1 = 27;
 
 struct Config
 {
@@ -229,38 +214,6 @@ struct Config
         std::vector<std::string> pending_warnings;
     };
     LoggingConfig logging;
-    DWORD target_process_id = 0;
-    std::wstring target_process_name;
-    bool log_all_dispatch = false;
-    bool log_resource_ops = false;
-    bool log_loader_activity = false;
-    bool log_interesting_dispatch_details = false;
-    bool hook_present = false;
-    bool final_scene_probe = false;
-    std::uint32_t final_scene_probe_limit = 6;
-    std::uint32_t final_scene_probe_signature_limit = 128;
-    bool final_scene_snapshot = false;
-    std::uint32_t final_scene_snapshot_interval_frames = 240;
-    int dlssg_dxgi_workaround = -1;
-    // Exposes HDR10 capability to the game while keeping the physical output
-    // on the SDR color space. This is an isolated experimental path.
-    bool hdr_swapchain_spoof = false;
-    // Actively requests the legacy linear HDR color space on the physical
-    // swapchain. It never rewrites swapchain or render-target formats.
-    bool hdr_swapchain_force = false;
-    // Records the system advanced-color capability query used by the engine.
-    // This diagnostic path never changes the returned display state.
-    bool hdr_environment_probe = false;
-    // Records DXGI output color capabilities without changing output objects.
-    bool hdr_output_desc_probe = false;
-    // Reports HDR output capability to the game through the DXGI output
-    // descriptor only. It does not change the physical display state.
-    bool hdr_output_desc_spoof = false;
-    // Experimental native-LDR test: request UNORM swapchain buffers instead of sRGB.
-    bool native_ldr_swapchain_unorm = false;
-    // Experimental process-start renderer replacement.  It is deliberately
-    // opt-in: enables a D3D11On12 device plus a DX12 flip-model swapchain.
-    bool dx11_on12_swapchain = false;
     // 2026-12-20（Phase 1 DX11 帧生成前置）：用共享 BackBuffer 的 D3D12 Flip SwapChain 代理输出，
     // 默认 0；成功时游戏 D3D11 渲染零转译，失败自动 fail-open 回退原生交换链。
     bool ffx12_d3d12_swapchain = false;
@@ -276,54 +229,12 @@ struct Config
     bool ffx12_antilag2 = true;
     // 0 = 不限帧；> 0 为 Anti-Lag 2 帧率上限（钳制到 1000）。
     std::uint32_t ffx12_antilag2_max_fps = 0u;
-    // Experimental native-LDR test: rewrite only full-resolution RTV|SRV targets.
-    bool native_ldr_final_target_unorm = false;
-    // Compresses the spoofed HDR backbuffer to the SDR display range immediately
-    // before Present. This is intentionally isolated from OptiScaler and the
-    // game's render passes.
-    bool hdr_sdr_tone_map = false;
-    bool hdr_sdr_tone_map_pq_input = true;
-    std::uint32_t hdr_sdr_tone_map_paper_white = 80;
-    std::uint32_t hdr_sdr_tone_map_peak = 100;
-    // Read-only identification of the last full-resolution draw into a known
-    // swapchain target. It is used to select a future tone-map insertion point.
-    bool hdr_composite_probe = false;
-    std::uint32_t hdr_composite_probe_limit = 32;
-    bool dump_pixel_shaders = false;
-    bool trace_pixel_shader_draws = false;
-    bool trace_texture_creates = false;
-    std::uint32_t texture_trace_hotkey = VK_F11;
-    std::uint32_t texture_trace_duration_ms = 10000;
-    std::uint32_t texture_trace_limit = 128;
-    std::uint64_t trace_pixel_shader_hash = 0x78057A29AF6C2D99ull;
-    std::uint32_t pixel_shader_trace_limit = 512;
-    std::uint64_t target_pixel_shader_hash = 0x78057A29AF6C2D99ull;
-    std::uint32_t pixel_shader_replacement_mode = 0;
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
-    std::uint32_t fsr2_translation_mode = 0;
     bool fsr2_fast_state_tracking = false;
-    bool fsr2_mode2_on_demand_state = true;
-    std::uint32_t fsr2_output_validation_target = 0;
     bool fsr2_motion_vectors_jittered = false;
     bool fsr2_positive_motion_vector_scale = false;
     bool fsr2_use_reactive_mask = false;
-    bool fsr2_use_transparency_mask = false;
-    std::uint32_t fsr2_jitter_mode = 0;
-    std::uint32_t fsr2_dump_input_textures = 0;
-    // ⚠️ 2026-09-27：`fsr2_compare_output_capture` 已按死代码删除（零读取点、零消费者）。
     std::uint32_t fsr2_sharpness_percent = 0;
-    bool fsr2_use_native_exposure = true;
-    bool fsr2_compact_linear_output = false;
-    bool fsr2_lock_color_producer_shader = true;
-    bool fsr2_reset_on_color_path_change = false;
-    bool fsr2_reset_on_optiscaler_config_change = false;
-    std::uint32_t fsr2_optiscaler_config_reset_frames = 4;
-    bool fsr2_reset_on_optiscaler_log_change = false;
-    std::uint32_t fsr2_optiscaler_log_reset_duration_ms = 4000;
-    bool fsr2_trace_color_producers = false;
-    bool fsr2_early_output_probe = false;
-    std::uint32_t fsr2_early_output_probe_frames = 60;
-    bool block_dx11_on12_upscalers = true;
     // Phase 1：FSR2 5-PS 合成族跳过（默认关闭）。开启后在"上一次累积 pass 被桥成功替换"
     // 的前提下跳过 4 个 render-size 预处理 pass，消除双跑残余。见 Fsr2FamilyTakeover.h。
     bool fsr2_family_skip = false;
@@ -335,12 +246,7 @@ struct Config
     bool fsr2_il2cpp_skip_render = false;
     std::uint32_t fsr2_il2cpp_render_rva = 0;
     std::uint32_t fsr2_il2cpp_ucb_rva = 0;
-    // 2026-08-26（AA 修复）：抓取游戏真实相机参数（near/far/FOV，RE 未确定）——
-    // ConfigureJitteredProjectionMatrix(camera) 每帧被 OnPreCull 调用。
-    bool ffx12_probe_camera = true;
-    bool ffx12_camera_hook = false;    // 只在已验证完整序言后显式启用
     std::uint32_t ffx12_camera_rva = 0;
-    bool ffx12_projection_hook = false; // 观察已构造的 Camera projection matrix
     std::uint32_t ffx12_projection_setter_rva = 0;
     // 【正式功能】透明队列抖动修复（TransparentJitter，默认**开**）。
     // 强制 Camera.set_useJitteredProjectionMatrixForTransparentRendering 的实参为 true，
@@ -421,19 +327,9 @@ struct Config
     //   （即只靠 token bootstrap 认领，而两路 render 尺寸相同 ⇒ 无法区分），
     //   则不接管、放行原生。用于判定"闪烁是否由 视图↔实例 归属错配引起"。
     bool ffx12_single_instance_strict = false;
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    bool ffx12_probe = false; // 一次性槽位/cb0 探测（诊断用，默认关）
-#endif
-    // 后端输出读回采样（诊断）。**默认关**：它会 CopySubresourceRegion + Flush +
-    // 同步 Map(READ)，阻塞渲染线程直到 GPU 画完，期间 GPU 空转。
-    // 此前无条件运行，是正式版里唯一持续存在的 GPU 同步点。
-    bool ffx12_readback_probes = false;
     // Present 参数/帧间隔诊断（默认关）。用于定位"焦点窗口下帧数降低"是否来自呈现限速。
     bool ffx12_present_probe = false;
     bool ffx12_feature_fallback = true; // 特征识别兜底：1=运行时特征优先+已有样本(硬编码)兜底；0=纯特征识别（验证用——关闭所有版本特定样本）
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    bool optiscaler_bridge_probe = false; // 遗留 OptiScaler 候选桥路径（frames.jsonl 记录，默认关）
-#endif
     // 抖动生成模式。**默认 3**（2026-09-18 由 4 改为 3）：
     //   游戏 jitter 为 [0,1) 的 Halton 相位；FSR2 的 jitterOffset 期望**零中心**亚像素偏移。
     //   模式 4 = -(norm×width)      → 值域 [-1,0]，**恒定带 -0.5px 偏置**、从不跨零；
@@ -456,7 +352,6 @@ struct Config
     float ffx12_camera_far = 6000.0f;
     // 同一 Render generation 的双缓冲输出只复制首个 SDK 结果，绝不二次推进 FSR2 history。
     bool ffx12_reuse_same_generation = true;
-    bool ffx12_output_mark = false;     // 输出标记（诊断：验证画面来源是否 ffx12）
     float ffx12_fov_scale = 1.0f;       // FOV 缩放（AA 重投影验证：1.0=45°）
     // 2026-11-10 实机复测推翻 2026-08-25 的结论：本版本游戏**不再**滞后一帧。
     // 设 1（用上一帧 jitter）会让整个画面变模糊，且不解决 K 预设拖影；设 0 才与 FFX 持平。
@@ -482,17 +377,6 @@ struct Config
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
     // 2026-12-24（路线 A 生产化）：NGX 专用 16-bit MV/RT 池精度升格（NgxMvPrecisionUpgrade，默认 0=关）。
     bool ngx_mv_precision_upgrade = false;
-#endif
-    bool show_osd = false;
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    bool enable_similarity_probe = false;
-    bool reset_similarity_on_recording = true;
-#endif
-    std::uint32_t candidate_limit_per_frame = 64;
-    std::uint32_t interesting_dispatch_log_limit = 256;
-    std::uint32_t interesting_dispatch_phase_gap_ms = 1500;
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    std::uint32_t similarity_report_interval_ms = 2000;
 #endif
     std::wstring run_label;
 };
@@ -546,87 +430,6 @@ struct DispatchState
     std::uint32_t backbuffer_height = 0;
 };
 
-#if defined(DX11FSRBRIDGE_FINAL_SCENE_PROBE)
-struct FinalSceneProbeCandidate
-{
-    std::uint64_t resource_key = 0;
-    ResourceInfo source0 {};
-    std::uint64_t pixel_shader_hash = 0;
-    std::size_t pixel_shader_size = 0;
-    std::uint64_t vertex_shader_hash = 0;
-    std::size_t vertex_shader_size = 0;
-    std::uint32_t width = 0;
-    std::uint32_t height = 0;
-    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-    std::uint32_t viewport_width = 0;
-    std::uint32_t viewport_height = 0;
-    std::uint32_t render_target_count = 0;
-    std::uint32_t element_count = 0;
-    bool indexed = false;
-    bool backbuffer = false;
-    std::uint32_t display_draw_ordinal = 0;
-    std::uint32_t backbuffer_draw_ordinal = 0;
-};
-
-struct FinalSceneProbeFrame
-{
-    std::uint64_t frame_index = 0;
-    std::uint32_t display_target_draws = 0;
-    std::uint32_t backbuffer_draws = 0;
-    std::array<FinalSceneProbeCandidate, 16> candidates {};
-    std::uint32_t candidate_count = 0;
-    std::array<FinalSceneProbeCandidate, 16> tail_candidates {};
-    std::uint32_t tail_candidate_count = 0;
-};
-
-struct FinalSceneSnapshotState
-{
-    ID3D11Texture2D *texture = nullptr;
-    ID3D11Query *completion_query = nullptr;
-    std::uint32_t width = 0;
-    std::uint32_t height = 0;
-    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-    std::uint64_t queued_frame = 0;
-    std::uint64_t queued_count = 0;
-    std::uint64_t completed_count = 0;
-    bool pending = false;
-};
-#endif
-
-struct ColorSourceWrite
-{
-    std::uint64_t sequence = 0;
-    std::string stage;
-    std::uint64_t shader_hash = 0;
-    std::size_t shader_size = 0;
-    std::uint32_t call_x = 0;
-    std::uint32_t call_y = 0;
-    std::uint32_t call_z = 0;
-    std::uint32_t viewport_width = 0;
-    std::uint32_t viewport_height = 0;
-    std::uint64_t vertex_shader_hash = 0;
-    std::size_t vertex_shader_size = 0;
-    std::vector<ResourceInfo> inputs;
-    std::vector<BufferInfo> constant_buffers;
-    std::vector<BufferInfo> vertex_constant_buffers;
-};
-
-struct OptiScalerBridgePacket
-{
-    std::uint64_t frame_index = 0;
-    std::uint32_t output_width = 0;
-    std::uint32_t output_height = 0;
-    std::uint32_t render_width = 0;
-    std::uint32_t render_height = 0;
-    ResourceInfo color {};
-    ResourceInfo motion {};
-    ResourceInfo depth {};
-    ResourceInfo output {};
-    std::uint64_t compute_shader = 0;
-    std::uint64_t compute_shader_hash = 0;
-    std::wstring path = L"compute";
-};
-
 struct ShaderInfo
 {
     std::uint64_t hash = 0;
@@ -645,70 +448,12 @@ struct ShaderInfo
     UINT uav_other_count = 0;
 };
 
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-struct SimilarityStats
-{
-    ULONGLONG first_event_tick = 0;
-    ULONGLONG last_event_tick = 0;
-    std::uint64_t dispatch_count = 0;
-    std::uint64_t draw_count = 0;
-    std::uint64_t lowres_input_hits = 0;
-    std::uint64_t fullres_output_hits = 0;
-    std::uint64_t depth_input_hits = 0;
-    std::uint64_t motion_input_hits = 0;
-    std::uint64_t history_read_after_write_hits = 0;
-    std::uint64_t temporal_chain_hits = 0;
-    std::uint32_t output_width = 0;
-    std::uint32_t output_height = 0;
-    ULONGLONG last_report_tick = 0;
-    std::unordered_map<std::uint64_t, std::uint64_t> cs_hash_counts;
-    std::unordered_map<std::uint64_t, std::uint64_t> ps_hash_counts;
-    std::unordered_map<std::uint64_t, std::uint64_t> ps_post_hash_counts;
-    std::unordered_map<std::uint64_t, std::string> resource_last_writer;
-    std::unordered_map<std::uint64_t, std::uint64_t> resource_read_after_write_counts;
-    std::unordered_map<std::string, std::uint64_t> lowres_candidates;
-    std::unordered_map<std::string, std::uint64_t> fullres_candidates;
-    std::unordered_map<std::string, std::uint64_t> depth_candidates;
-    std::unordered_map<std::string, std::uint64_t> motion_candidates;
-    std::unordered_map<std::string, std::uint64_t> cs_2d_post_contexts;
-    std::unordered_map<std::string, std::uint64_t> ps_post_contexts;
-};
-#endif
-
-struct ModeMatch
-{
-    std::wstring name = L"未确定";
-    std::uint32_t score = 0;
-    std::uint32_t total = 0;
-};
 
 HMODULE g_module = nullptr;
 Config g_config;
 std::filesystem::path g_module_dir;
 std::filesystem::path g_log_path;
-#if defined(DX11FSRBRIDGE_FG_DXGI_DIAGNOSTICS)
-std::atomic_uint64_t g_dxgi_swapchain_request_id = 0;
-#endif
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-std::filesystem::path g_frames_path;
-std::filesystem::path g_ps_trace_path;
-std::filesystem::path g_texture_trace_path;
-#endif
 std::mutex g_log_mutex;
-#if defined(DX11FSRBRIDGE_FINAL_SCENE_PROBE)
-std::mutex g_final_scene_probe_mutex;
-std::unordered_set<std::uint64_t> g_final_scene_probe_backbuffers;
-std::unordered_set<std::uint64_t> g_final_scene_probe_signatures;
-FinalSceneProbeFrame g_final_scene_probe_frame;
-std::mutex g_final_scene_snapshot_mutex;
-FinalSceneSnapshotState g_final_scene_snapshot;
-#endif
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-std::filesystem::path g_similarity_path;
-std::mutex g_similarity_mutex;
-SimilarityStats g_similarity;
-std::unordered_map<std::string, SimilarityStats> g_similarity_archives;
-#endif
 std::atomic_bool g_logging_enabled = false;
 // 当前日志等级（0=error 1=info 2=debug 3=trace）；load_config 同步 g_config.log_level。
 // Ffx12Backend 等跨模块引用（timing 独立落盘门控）。
@@ -882,199 +627,27 @@ static std::string single_instance_log_suffix()
         ? " single_instance=forced"
         : "";
 }
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-std::mutex g_ps_trace_mutex;
-std::ofstream g_ps_trace_stream;
-std::atomic_uint32_t g_ps_trace_count = 0;
-std::atomic_uint64_t g_texture_trace_until_tick = 0;
-std::atomic_uint32_t g_texture_trace_count = 0;
-#endif
 // jitter 数据源定位（功能性，正式版保留）：记录当前目标 draw 的 PS cb0。
 // 快照链只跟踪这一个 buffer（全量跟踪每帧 Map/Unmap 会导致 3 FPS），
 // target_jitter_pixels 依赖它的 g_buffer_snapshots 内容读取 TAA 抖动。
 std::atomic_uint64_t g_trace_ps_cb0_key = 0;
-std::atomic_uint64_t g_current_ps_hash = 0;
-// 2026-11-27：on-demand 模式下 `hooked_ps_set_shader` 直接透传、不维护 `g_current_ps_hash`
-// （那样要保持原有开销/行为），但 PS 门控需要一个"当前 PS 是谁"的廉价影子。
+// 2026-11-27：on-demand 模式下 `hooked_ps_set_shader` 直接透传、不维护 g_current_ps_hash，
+// 但 PS 门控需要一个"当前 PS 是谁"的廉价影子。
 // 这里只存**原始指针**（不做哈希查找、不进锁）——门控只拿它和自己学到的集合比。
 std::atomic_uint64_t g_on_demand_ps_key = 0;
-std::atomic_uint64_t g_mode2_fast_target_ps_hash = 0;
-std::atomic_uint64_t g_mode2_fast_target_ps_key = 0;
-std::mutex g_replacement_mutex;
-std::vector<std::uint8_t> g_spatial_copy_bytecode;
-bool g_spatial_copy_compile_attempted = false;
-ID3D11Device *g_replacement_device = nullptr;
-ID3D11PixelShader *g_spatial_copy_shader = nullptr;
-bool g_spatial_copy_create_failed = false;
-std::atomic_uint64_t g_replacement_draw_count = 0;
-
-struct HdrSdrToneMapResources
-{
-    ID3D11Device *device = nullptr;
-    ID3D11Texture2D *source_copy = nullptr;
-    ID3D11ShaderResourceView *source_view = nullptr;
-    ID3D11RenderTargetView *source_target_view = nullptr;
-    ID3D11RenderTargetView *target_view = nullptr;
-    ID3D11Texture2D *target_texture = nullptr;
-    ID3D11VertexShader *vertex_shader = nullptr;
-    ID3D11PixelShader *pixel_shader = nullptr;
-    ID3D11SamplerState *sampler = nullptr;
-    ID3D11Buffer *constants = nullptr;
-    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-    UINT width = 0;
-    UINT height = 0;
-    std::uint64_t target_key = 0;
-};
-
-std::mutex g_hdr_sdr_tone_map_mutex;
-HdrSdrToneMapResources g_hdr_sdr_tone_map_resources;
-std::vector<std::uint8_t> g_hdr_sdr_tone_map_vs_bytecode;
-std::vector<std::uint8_t> g_hdr_sdr_tone_map_ps_bytecode;
-bool g_hdr_sdr_tone_map_shader_compile_attempted = false;
-bool g_hdr_sdr_tone_map_shader_create_failed = false;
-std::atomic_bool g_hdr_sdr_tone_map_logged = false;
-
-std::mutex g_swapchain_backbuffer_mutex;
-std::unordered_set<std::uint64_t> g_swapchain_backbuffer_resources;
-std::mutex g_hdr_composite_probe_mutex;
-std::unordered_set<std::uint64_t> g_hdr_composite_probe_signatures;
-std::atomic_uint32_t g_hdr_composite_probe_count = 0;
 // 2026-12-23（P1 多实例活性改用 Present 帧级）：仅在真实 Present 成功完成时递增的帧计数。
 // 为什么需要它：墙钟活性窗口会把已停渲、但 Present 稍晚的实例继续当作活跃，而加载/卡顿
 // 停帧又可能把仍在画的实例误判失活；改用成功完成的 Present 推进量，逐帧区分"谁还在出画"。
 // 放在 FSR2 翻译实验门控之外：所有构型都要在 Present 回调与 P1 裁决处可见。
 std::atomic<std::uint64_t> g_p1_present_epoch { 0 };
-#if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
-std::atomic_uint64_t g_fsr2_translation_dispatch_count = 0;
-std::atomic_uint32_t g_fsr2_translation_failure_count = 0;
 std::atomic_uint64_t g_fsr2_translation_candidate_count = 0;
-std::atomic_uint64_t g_fsr2_stale_producer_fallback_count = 0;
-std::atomic_uint64_t g_fsr2_late_composed_dispatch_count = 0;
-std::atomic_bool g_fsr2_dx11on12_block_logged = false;
-std::atomic_bool g_fsr2_output_validation_logged = false;
-std::atomic_bool g_fsr2_input_textures_dumped = false;
-std::atomic_bool g_fsr2_output_pair_dumped = false;
-std::atomic_uint32_t g_fsr2_pre_color_capture_index = 0;
-std::atomic_bool g_fsr2_pre_color_capture_key_down = false;
-std::atomic_uint32_t g_fsr2_input_sequence_capture_index = 0;
-std::atomic_uint32_t g_fsr2_input_sequence_frames_remaining = 0;
-std::atomic_bool g_fsr2_input_sequence_key_down = false;
-std::atomic_bool g_fsr2_color_producers_dumped = false;
-std::atomic_bool g_fsr2_motion_producers_dumped = false;
-std::atomic_bool g_fsr2_color_candidate_dumped = false;
-std::atomic_bool g_fsr2_same_frame_capture_pending = false;
-std::atomic_uint32_t g_fsr2_early_output_probe_frames_remaining = 0;
-std::atomic_uint64_t g_fsr2_candidate_color_resource = 0;
-std::atomic_uint64_t g_fsr2_candidate_producer_output_resource = 0;
-std::atomic_uint64_t g_fsr2_candidate_producer_generation = 0;
-std::atomic_uint64_t g_fsr2_dynamic_producer_generation = 0;
-std::atomic_uint64_t g_fsr2_locked_color_producer_ps_hash = 0;
-std::atomic_uint64_t g_fsr2_rejected_color_producer_count = 0;
-std::atomic_uint64_t g_fsr2_candidate_sequence = 0;
-std::mutex g_fsr2_candidate_color_view_mutex;
-ID3D11ShaderResourceView *g_fsr2_candidate_color_view = nullptr;
-struct Fsr2DynamicColorTarget
-{
-    std::uint64_t resource_key = 0;
-    std::uint32_t render_width = 0;
-    std::uint32_t render_height = 0;
-    std::uint32_t output_width = 0;
-    std::uint32_t output_height = 0;
-};
-std::mutex g_fsr2_dynamic_color_path_mutex;
-std::deque<Fsr2DynamicColorTarget> g_fsr2_dynamic_color_targets;
-std::unordered_map<std::uint64_t, std::uint64_t> g_fsr2_latest_producer_write_generations;
-std::unordered_map<std::uint64_t, std::uint64_t> g_fsr2_consumed_producer_generations;
-std::unordered_map<std::uint64_t, bool> g_fsr2_late_path_states;
-std::atomic_uint64_t g_fsr2_color_path_switch_count = 0;
-std::atomic_uint64_t g_fsr2_optiscaler_config_next_poll_tick = 0;
-std::atomic_uint64_t g_fsr2_optiscaler_config_last_write = 0;
-std::atomic_uint32_t g_fsr2_optiscaler_config_reset_frames_remaining = 0;
-std::atomic_uint64_t g_fsr2_optiscaler_log_next_poll_tick = 0;
-std::atomic_uint64_t g_fsr2_optiscaler_log_last_write = 0;
-std::atomic_uint64_t g_fsr2_optiscaler_log_reset_until_tick = 0;
-std::optional<Fsr2DynamicColorTarget> match_fsr2_dynamic_color_producer();
-struct Fsr2ColorReplayState
-{
-    ID3D11PixelShader *pixel_shader = nullptr;
-    std::array<ID3D11ShaderResourceView *, 7> shader_resources {};
-    ID3D11Buffer *constant_buffer = nullptr;
-    std::array<ID3D11SamplerState *, 6> samplers {};
-    UINT exposure_slot = UINT_MAX;
-    std::uint64_t producer_output_resource_key = 0;
-    std::uint64_t producer_generation = 0;
-    std::uint32_t render_width = 0;
-    std::uint32_t render_height = 0;
-};
-std::mutex g_fsr2_color_replay_mutex;
-Fsr2ColorReplayState g_fsr2_color_replay_state;
-ID3D11Device *g_fsr2_color_replay_device = nullptr;
-ID3D11Texture2D *g_fsr2_color_replay_output = nullptr;
-ID3D11ShaderResourceView *g_fsr2_color_replay_output_view = nullptr;
-std::uint32_t g_fsr2_color_replay_output_width = 0;
-std::uint32_t g_fsr2_color_replay_output_height = 0;
-DXGI_FORMAT g_fsr2_color_replay_output_format = DXGI_FORMAT_UNKNOWN;
-std::atomic_uint64_t g_fsr2_color_replay_count = 0;
-// ⚠️ 2026-09-27：`Fsr2GpuTimingSlot` 与 `g_fsr2_gpu_timing_*` 全局已随死代码删除
-//   （详见 `consume_fsr2_optiscaler_config_reset()` 上方的说明）。
-// ⚠️ 2026-09-27：`g_fsr2_translation_recovery_requested` 已按死代码删除（只写不读、无任何引用）。
-// 上次成功接管（skip_original_draw）的 tick；用于检测"翻译空窗"（切原生档、
-// 加载、过场、dispatch 失败回退）后恢复时强制重置 FSR2 历史，避免旧场景鬼影。
-std::atomic<ULONGLONG> g_fsr2_last_translation_tick { 0 };
-std::mutex g_fsr2_neutral_exposure_mutex;
-ID3D11Device *g_fsr2_neutral_exposure_device = nullptr;
-ID3D11Texture2D *g_fsr2_neutral_exposure_texture = nullptr;
-ID3D11ShaderResourceView *g_fsr2_neutral_exposure_view = nullptr;
-std::atomic_bool g_fsr2_transient_capture_key_down = false;
-std::atomic_uint32_t g_fsr2_transient_capture_frames_remaining = 0;
-std::atomic_uint32_t g_fsr2_transient_capture_session = 0;
-std::atomic_uint32_t g_fsr2_transient_capture_sample = 0;
-std::mutex g_fsr2_transient_capture_mutex;
-thread_local std::uint32_t g_fsr2_transient_capture_current_session = 0;
-thread_local std::uint32_t g_fsr2_transient_capture_current_sample = 0;
-thread_local bool g_fsr2_transient_capture_snapshot = false;
-thread_local bool g_fsr2_transient_capture_result_recorded = false;
-#endif
-thread_local bool g_internal_bridge_dispatch = false;
-
-struct ScopedInternalBridgeDispatch
-{
-    ScopedInternalBridgeDispatch()
-    {
-        g_internal_bridge_dispatch = true;
-    }
-
-    ~ScopedInternalBridgeDispatch()
-    {
-        g_internal_bridge_dispatch = false;
-    }
-
-    ScopedInternalBridgeDispatch(const ScopedInternalBridgeDispatch &) = delete;
-    ScopedInternalBridgeDispatch &operator=(const ScopedInternalBridgeDispatch &) = delete;
-};
-
 std::mutex g_state_mutex;
 std::atomic_bool g_active { false };
 DispatchState g_state;
-std::mutex g_color_source_mutex;
-std::unordered_map<std::uint64_t, std::deque<ColorSourceWrite>> g_color_source_writes;
-std::atomic_uint64_t g_color_source_sequence = 0;
 std::mutex g_hook_scan_mutex;
 std::string g_last_create_hook_scan;
 std::string g_last_loader_hook_scan;
-// 上次打印 `patch_skipped` 时的值（2026-09-22）。该计数不受
-// `log_loader_activity` 门槛约束，靠这个比较"只在变化时打印"来防刷屏。
 std::size_t g_last_iat_patch_skipped = 0;
-std::string g_last_hdr_environment_hook_scan;
-std::atomic_uint32_t g_hdr_environment_probe_call_count = 0;
-std::atomic_bool g_hdr_environment_probe_suppressed_logged = false;
-std::atomic_bool g_hdr_output_desc_probe_install_started = false;
-std::atomic_uint32_t g_hdr_output_desc_probe_call_count = 0;
-std::atomic_bool g_hdr_output_desc_probe_suppressed_logged = false;
-std::mutex g_dispatch_signature_mutex;
-std::unordered_map<std::string, std::uint32_t> g_dispatch_signature_counts;
-ULONGLONG g_last_interesting_dispatch_tick = 0;
-std::uint32_t g_dispatch_phase = 0;
 std::mutex g_shader_info_mutex;
 std::unordered_map<std::uint64_t, ShaderInfo> g_compute_shader_info;
 std::unordered_map<std::uint64_t, ShaderInfo> g_vertex_shader_info;
@@ -1089,18 +662,6 @@ struct MappedBufferInfo
 };
 std::unordered_map<std::uint64_t, MappedBufferInfo> g_mapped_buffers;
 std::unordered_map<std::uint64_t, std::vector<std::uint8_t>> g_buffer_snapshots;
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-std::mutex g_osd_mutex;
-std::wstring g_osd_text = L"Dx11FsrBridge\n正在初始化";
-std::atomic_bool g_osd_running { false };
-std::atomic<HWND> g_osd_window { nullptr };
-HANDLE g_osd_thread = nullptr;
-#endif
-std::mutex g_mode_mutex;
-std::vector<std::string> g_recent_mode_features;
-std::unordered_map<int, std::vector<std::string>> g_mode_samples;
-std::wstring g_mode_status = L"未校准";
-int g_recording_mode = 0;
 
 using create_device_and_swapchain_fn = HRESULT(WINAPI *)(
     IDXGIAdapter *,
@@ -1131,9 +692,6 @@ using load_library_w_fn = HMODULE(WINAPI *)(LPCWSTR);
 using load_library_ex_a_fn = HMODULE(WINAPI *)(LPCSTR, HANDLE, DWORD);
 using load_library_ex_w_fn = HMODULE(WINAPI *)(LPCWSTR, HANDLE, DWORD);
 using get_proc_address_fn = FARPROC(WINAPI *)(HMODULE, LPCSTR);
-using display_config_get_device_info_fn = LONG(WINAPI *)(DISPLAYCONFIG_DEVICE_INFO_HEADER *);
-using display_config_set_device_info_fn = LONG(WINAPI *)(DISPLAYCONFIG_DEVICE_INFO_HEADER *);
-using output_get_desc1_fn = HRESULT(STDMETHODCALLTYPE *)(IDXGIOutput6 *, DXGI_OUTPUT_DESC1 *);
 using factory_create_swap_chain_fn = HRESULT(STDMETHODCALLTYPE *)(IDXGIFactory *, IUnknown *, DXGI_SWAP_CHAIN_DESC *, IDXGISwapChain **);
 using factory2_create_swap_chain_for_hwnd_fn = HRESULT(STDMETHODCALLTYPE *)(IDXGIFactory2 *, IUnknown *, HWND, const DXGI_SWAP_CHAIN_DESC1 *, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *, IDXGIOutput *, IDXGISwapChain1 **);
 using create_buffer_fn = HRESULT(STDMETHODCALLTYPE *)(ID3D11Device *, const D3D11_BUFFER_DESC *, const D3D11_SUBRESOURCE_DATA *, ID3D11Buffer **);
@@ -1180,13 +738,8 @@ using copy_subresource_region_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext
 using update_subresource_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11Resource *, UINT, const D3D11_BOX *, const void *, UINT, UINT);
 using clear_rtv_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11RenderTargetView *, const FLOAT[4]);
 using clear_dsv_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11DepthStencilView *, UINT, FLOAT, UINT8);
-using set_fullscreen_state_fn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, BOOL, IDXGIOutput *);
-using get_fullscreen_state_fn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, BOOL *, IDXGIOutput **);
 using resize_buffers_fn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT, UINT, DXGI_FORMAT, UINT);
-using resize_target_fn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, const DXGI_MODE_DESC *);
-using check_color_space_support_fn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain3 *, DXGI_COLOR_SPACE_TYPE, UINT *);
 using set_color_space1_fn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain3 *, DXGI_COLOR_SPACE_TYPE);
-using set_hdr_metadata_fn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain4 *, DXGI_HDR_METADATA_TYPE, UINT, void *);
 
 create_device_and_swapchain_fn g_original_create_device_and_swapchain = nullptr;
 create_device_fn g_original_create_device = nullptr;
@@ -1195,9 +748,6 @@ load_library_w_fn g_original_load_library_w = nullptr;
 load_library_ex_a_fn g_original_load_library_ex_a = nullptr;
 load_library_ex_w_fn g_original_load_library_ex_w = nullptr;
 get_proc_address_fn g_original_get_proc_address = nullptr;
-display_config_get_device_info_fn g_original_display_config_get_device_info = nullptr;
-display_config_set_device_info_fn g_original_display_config_set_device_info = nullptr;
-output_get_desc1_fn g_original_output_get_desc1 = nullptr;
 factory_create_swap_chain_fn g_original_factory_create_swap_chain = nullptr;
 factory2_create_swap_chain_for_hwnd_fn g_original_factory2_create_swap_chain_for_hwnd = nullptr;
 create_buffer_fn g_original_create_buffer = nullptr;
@@ -1261,13 +811,8 @@ struct SwapchainDetourEntry
 std::mutex g_swapchain_detours_mutex;
 std::unordered_map<void *, void *> g_swapchain_detour_trampolines;
 std::vector<SwapchainDetourEntry> g_swapchain_detour_entries;
-set_fullscreen_state_fn g_original_set_fullscreen_state = nullptr;
-get_fullscreen_state_fn g_original_get_fullscreen_state = nullptr;
 resize_buffers_fn g_original_resize_buffers = nullptr;
-resize_target_fn g_original_resize_target = nullptr;
-check_color_space_support_fn g_original_check_color_space_support = nullptr;
 set_color_space1_fn g_original_set_color_space1 = nullptr;
-set_hdr_metadata_fn g_original_set_hdr_metadata = nullptr;
 std::mutex g_swapchain_resize_mutex;
 std::unordered_map<void *, resize_buffers_fn> g_original_resize_buffers_by_instance;
 
@@ -1327,13 +872,8 @@ std::unordered_map<void *, resize_buffers_fn> g_original_resize_buffers_by_insta
 // 键的类型是 `void **`（即 clone_and_patch_vtable 的 source、原 vtable 的首地址）。
 // ---------------------------------------------------------------------------
 std::mutex g_swapchain_vtable_originals_mutex;
-std::unordered_map<void **, set_fullscreen_state_fn> g_original_set_fullscreen_state_by_vtable;
-std::unordered_map<void **, get_fullscreen_state_fn> g_original_get_fullscreen_state_by_vtable;
 std::unordered_map<void **, resize_buffers_fn> g_original_resize_buffers_by_vtable;
-std::unordered_map<void **, resize_target_fn> g_original_resize_target_by_vtable;
-std::unordered_map<void **, check_color_space_support_fn> g_original_check_color_space_support_by_vtable;
 std::unordered_map<void **, set_color_space1_fn> g_original_set_color_space1_by_vtable;
-std::unordered_map<void **, set_hdr_metadata_fn> g_original_set_hdr_metadata_by_vtable;
 #if defined(DX11FSRBRIDGE_COLOR_DIAGNOSTICS)
 std::mutex g_fsr2_color_diagnostics_mutex;
 std::string g_last_fsr2_color_diagnostics;
@@ -1377,8 +917,6 @@ std::unordered_set<std::uint64_t> g_context_device_hook_attempts;
 // 都要走 GetDevice + g_context_device_hook_mutex + unordered_set::insert + Release；
 // 这里在 install_device_hooks 完成后 release 发布指针，热路径 1 次 acquire 读即返回。
 std::atomic<std::uintptr_t> g_context_device_hook_fast_ctx { 0 };
-std::atomic_uint32_t g_native_ldr_final_target_candidate_count { 0 };
-std::atomic_uint32_t g_native_ldr_texture_create_observed_count { 0 };
 // ---- 输入颜色零拷贝（2026-11-28，L2 #24② Stage 1，opt-in Ffx12ZeroCopy）----
 // 这些计数器/配额放在这里而不是贴着钩子：桥的低频 ffx12_dispatch 行（本文件 14000 行附近）
 // 要用 g_zc_marked，不能引用"定义在它之后"的变量（C++ 要求先声明）。
@@ -1502,12 +1040,8 @@ HMODULE WINAPI hooked_load_library_w(LPCWSTR file_name);
 HMODULE WINAPI hooked_load_library_ex_a(LPCSTR file_name, HANDLE file, DWORD flags);
 HMODULE WINAPI hooked_load_library_ex_w(LPCWSTR file_name, HANDLE file, DWORD flags);
 FARPROC WINAPI hooked_get_proc_address(HMODULE module, LPCSTR proc_name);
-LONG WINAPI hooked_display_config_get_device_info(DISPLAYCONFIG_DEVICE_INFO_HEADER *request);
-LONG WINAPI hooked_display_config_set_device_info(DISPLAYCONFIG_DEVICE_INFO_HEADER *request);
-HRESULT STDMETHODCALLTYPE hooked_output_get_desc1(IDXGIOutput6 *output, DXGI_OUTPUT_DESC1 *desc);
 HRESULT STDMETHODCALLTYPE hooked_factory_create_swap_chain(IDXGIFactory *factory, IUnknown *device, DXGI_SWAP_CHAIN_DESC *desc, IDXGISwapChain **swapchain);
 HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactory2 *factory, IUnknown *device, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1 *desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen_desc, IDXGIOutput *restrict_to_output, IDXGISwapChain1 **swapchain);
-void apply_hdr_swapchain_force(IDXGISwapChain *swapchain);
 HRESULT STDMETHODCALLTYPE hooked_create_buffer(ID3D11Device *device, const D3D11_BUFFER_DESC *desc, const D3D11_SUBRESOURCE_DATA *initial_data, ID3D11Buffer **buffer);
 HRESULT STDMETHODCALLTYPE hooked_create_texture_2d(ID3D11Device *device, const D3D11_TEXTURE2D_DESC *desc, const D3D11_SUBRESOURCE_DATA *initial_data, ID3D11Texture2D **texture);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
@@ -1517,41 +1051,16 @@ HRESULT STDMETHODCALLTYPE hooked_create_rtv(ID3D11Device *device, ID3D11Resource
 #endif
 HRESULT STDMETHODCALLTYPE hooked_create_vertex_shader(ID3D11Device *device, const void *shader_bytecode, SIZE_T bytecode_length, ID3D11ClassLinkage *class_linkage, ID3D11VertexShader **vertex_shader);
 HRESULT STDMETHODCALLTYPE hooked_create_pixel_shader(ID3D11Device *device, const void *shader_bytecode, SIZE_T bytecode_length, ID3D11ClassLinkage *class_linkage, ID3D11PixelShader **pixel_shader);
-HRESULT STDMETHODCALLTYPE hooked_create_compute_shader(ID3D11Device *device, const void *shader_bytecode, SIZE_T bytecode_length, ID3D11ClassLinkage *class_linkage, ID3D11ComputeShader **compute_shader);
 void install_device_hooks(ID3D11Device *device);
-void log_line(const std::string &line);
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-void set_osd_text(const std::wstring &text);
-void start_osd();
-void update_osd_from_dispatch(std::uint32_t phase, UINT group_x, UINT group_y, UINT group_z);
-#endif
-bool dlssg_framegen_selected();
-bool dlssg_dxgi_workaround_active();
-// 交换链钩子决策的唯一来源：外层调用点与 install_swapchain_hooks 内部必须共用这些谓词，
-// 否则条件组合（例如只开 HdrCompositeProbe）下外层放行、内层提前 return，钩子静默不装。
-bool swapchain_present_hook_needed();
-bool swapchain_control_hook_needed();
-bool swapchain_color_hook_needed();
-bool swapchain_hook_needed();
-void update_swapchain_backbuffer_resources(IDXGISwapChain *swapchain);
-void record_hdr_composite_candidate(UINT element_count, bool indexed);
-void record_hdr_composite_target_bind(const ResourceInfo &target);
+bool is_sdr_8bit_swapchain_format(DXGI_FORMAT format);
+HRESULT STDMETHODCALLTYPE hooked_create_compute_shader(ID3D11Device *device, const void *shader_bytecode, SIZE_T bytecode_length, ID3D11ClassLinkage *class_linkage, ID3D11ComputeShader **compute_shader);
 
-// 2026-11-21（跨类尾调缺陷，Refs #19）：回调侧要用它由 this 反查「原 vtable」作查表键。
-// 定义在文件后段（紧邻 install_factory_hooks_from_device），故此处只放声明。
-void **original_vtable_of_instance(void *instance);
-void uninstall_swapchain_detour_hooks();
-bool clone_and_patch_vtable(void *instance, std::size_t method_count,
-    const std::vector<std::pair<std::size_t, void *>> &patches, const char *what);
+// 2026-12-24（Perf #25）：ReShade 识别、原生 D3D11 OMSetRenderTargets 监听与 D3D11 交换链桥接。
+// 仅在非 Streamline 路径且检测到 ReShade 时启用，未加载 ReShade 时零副作用。
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
-// 2026-12-20（NGX Reflex Phase 1）：首次 Present 激活时由 NgxReflex 运行时回调一次，
-// 定义在 optiscaler_ini_candidates 附近；OFF 构型无消费者，故整块 #if 守卫。
 ngx_reflex::ConflictProbe optiscaler_reflex_conflict_probe();
 #endif
 
-// 2026-12-20（Stage B，NGX DLSS-G Phase 1）：代理建链重入守卫。
-// Streamline 升级工厂/交换链期间若重入 hooked_factory2_create_swap_chain_for_hwnd，
-// 必须直接透传原函数，不得再进代理逻辑或对 Streamline 真实交换链装钩子。
 thread_local bool g_in_d3d12_proxy_create_swapchain = false;
 
 struct ScopedD3D12ProxyCreateGuard
@@ -1570,8 +1079,6 @@ struct ScopedD3D12ProxyCreateGuard
     ScopedD3D12ProxyCreateGuard &operator=(const ScopedD3D12ProxyCreateGuard &) = delete;
 };
 
-// 2026-12-24（Perf #25）：ReShade 识别、原生 D3D11 OMSetRenderTargets 监听与 D3D11 交换链桥接。
-// 仅在非 Streamline 路径且检测到 ReShade 时启用，未加载 ReShade 时零副作用。
 namespace
 {
     bool module_is_reshade(HMODULE mod) noexcept
@@ -2078,218 +1585,11 @@ void zc_out_note_window(ID3D11Texture2D *output)
 
 // 只读诊断：在尝试安装任何 IL2CPP 相机 hook 前，记录目标函数的实际机器码。
 // 这避免把历史版本的 RVA/序言假设直接带入运行中的渲染线程。
-static void append_code_bytes(std::string &out, std::uint64_t address, std::size_t count)
-{
-    out += " bytes=";
-    const auto *p = reinterpret_cast<const std::uint8_t *>(address);
-    MEMORY_BASIC_INFORMATION mbi {};
-    if (address == 0 || !VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
-        mbi.Protect == PAGE_NOACCESS || (mbi.Protect & PAGE_GUARD) != 0)
-    {
-        out += "unreadable";
-        return;
-    }
-    static constexpr char k_hex[] = "0123456789ABCDEF";
-    for (std::size_t i = 0; i < count; ++i)
-    {
-        const std::uint8_t value = p[i];
-        out += k_hex[value >> 4];
-        out += k_hex[value & 0x0F];
-    }
-}
-
 // 诊断：staging 读回纹理，取 5 个采样点（四角+中心）或 9 点 3×3 网格（dense），
 // 按格式解码追加到日志字符串。report_mvmax 时额外输出 R/G 通道 max|sgn|（motion 幅度诊断）。
 // 仅诊断用（Ffx12Probe=1 时调用）；不做任何绑定/状态修改。
-static void append_tex_samples(std::string &out, const char *tag,
-                               ID3D11Texture2D *tex, ID3D11DeviceContext *ctx,
-                               bool dense = false, bool report_mvmax = false)
-{
-    if (!tex || !ctx)
-        return;
-    // On12 shared-queue renderer（游戏 D3D11 设备是 D3D11On12）：下面的 staging
-    // 读回（CreateTexture2D → CopySubresourceRegion → Flush → Map(READ)）是在游戏
-    // draw 内发起的 CPU 同步等待，落在共享队列上可能永远不返回 → 游戏在进入渲染
-    // 场景前整体无响应（日志精确断在 ffx12_pipeline 之后、
-    // ffx12_backend_samples 之前）。采样仅为诊断，On12 路径一律跳过；
-    // native-D3D11 CPU-bridge 路径（dx11on12=0）保持原行为。
-    {
-        bool dx11on12 = false, gpu_only = false;
-        ffx12::interop_capabilities(dx11on12, gpu_only);
-        if (dx11on12)
-            return;
-    }
-    D3D11_TEXTURE2D_DESC td {};
-    tex->GetDesc(&td);
-    ID3D11Device *dev = nullptr;
-    ctx->GetDevice(&dev);
-    if (!dev)
-        return;
-    D3D11_TEXTURE2D_DESC sd = td;
-    sd.Usage = D3D11_USAGE_STAGING;
-    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    sd.BindFlags = 0;
-    sd.MiscFlags = 0;
-    sd.MipLevels = 1;
-    sd.ArraySize = 1;
-    ID3D11Texture2D *staging = nullptr;
-    const HRESULT hr = dev->CreateTexture2D(&sd, nullptr, &staging);
-    dev->Release();
-    if (FAILED(hr) || !staging)
-        return;
-    ctx->CopySubresourceRegion(staging, 0, 0, 0, 0, tex, 0, nullptr);
-    ctx->Flush();
-    D3D11_MAPPED_SUBRESOURCE mapped {};
-    if (FAILED(ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData)
-    {
-        staging->Release();
-        return;
-    }
-    const std::size_t bpp = (td.Format == DXGI_FORMAT_R32G8X24_TYPELESS) ? 8u : 4u;
-    const std::uint32_t mx = td.Width > 0 ? td.Width - 1 : 0u;
-    const std::uint32_t my = td.Height > 0 ? td.Height - 1 : 0u;
-    std::uint32_t pts[9][2] = {};
-    int npts = 0;
-    if (dense)
-    {
-        const std::uint32_t xs[3] = {0u, td.Width / 2, mx};
-        const std::uint32_t ys[3] = {0u, td.Height / 2, my};
-        for (int yy = 0; yy < 3; ++yy)
-            for (int xx = 0; xx < 3; ++xx)
-            {
-                pts[npts][0] = xs[xx];
-                pts[npts][1] = ys[yy];
-                ++npts;
-            }
-    }
-    else
-    {
-        pts[0][0] = 0u;            pts[0][1] = 0u;
-        pts[1][0] = mx;            pts[1][1] = 0u;
-        pts[2][0] = td.Width / 2;  pts[2][1] = td.Height / 2;
-        pts[3][0] = 0u;            pts[3][1] = my;
-        pts[4][0] = mx;            pts[4][1] = my;
-        npts = 5;
-    }
-    out += ' ';
-    out += tag;
-    out += '=';
-    float mvmax = 0.0f;
-    for (int i = 0; i < npts; ++i)
-    {
-        const std::uint32_t x = pts[i][0];
-        const std::uint32_t y = pts[i][1];
-        const std::uint8_t *pixel =
-            static_cast<const std::uint8_t *>(mapped.pData) +
-            static_cast<std::size_t>(y) * mapped.RowPitch + static_cast<std::size_t>(x) * bpp;
-        std::uint32_t raw = 0;
-        std::memcpy(&raw, pixel, 4);
-        out += "(" + std::to_string(x) + "," + std::to_string(y) + ")=";
-        if (td.Format == DXGI_FORMAT_R10G10B10A2_TYPELESS ||
-            td.Format == DXGI_FORMAT_R10G10B10A2_UNORM)
-        {
-            const float r = static_cast<float>(raw & 0x3FFu) / 1023.0f;
-            const float g = static_cast<float>((raw >> 10) & 0x3FFu) / 1023.0f;
-            const float b = static_cast<float>((raw >> 20) & 0x3FFu) / 1023.0f;
-            const float sr = r * 2.0f - 1.0f;
-            const float sg = g * 2.0f - 1.0f;
-            if (report_mvmax)
-            {
-                const float a = sr * sr + sg * sg;
-                if (a > mvmax)
-                    mvmax = a;
-            }
-            out += hex64(raw) + " r=" + std::to_string(r) + " g=" + std::to_string(g) +
-                " b=" + std::to_string(b) + " sgn=" + std::to_string(sr) + "," +
-                std::to_string(sg) + "," + std::to_string(b * 2.0f - 1.0f);
-        }
-        else if (td.Format == DXGI_FORMAT_R32G8X24_TYPELESS || td.Format == DXGI_FORMAT_R32_FLOAT)
-        {
-            float d = 0.0f;
-            std::memcpy(&d, pixel, 4);
-            out += "d=" + std::to_string(d);
-        }
-        else
-        {
-            out += hex64(raw) + " fmt=" + std::to_string(static_cast<std::uint32_t>(td.Format));
-        }
-    }
-    if (report_mvmax)
-        out += " mvmax=" + std::to_string(std::sqrt(mvmax));
-    ctx->Unmap(staging, 0);
-    staging->Release();
-}
-
 // 诊断：把地址处内存按 float4 追加到日志（带 VirtualQuery 保护检查）。
-static void append_mem_dump(std::string &out, const char *tag, std::uint64_t addr, int f4_count)
-{
-    out += ' ';
-    out += tag;
-    out += '=';
-    if (addr == 0)
-    {
-        out += "null";
-        return;
-    }
-    const std::uint8_t *base = reinterpret_cast<const std::uint8_t *>(addr);
-    MEMORY_BASIC_INFORMATION mbi {};
-    if (!VirtualQuery(base, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT || mbi.Protect == PAGE_NOACCESS ||
-        (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
-                        PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)) == 0)
-    {
-        out += "unreadable";
-        return;
-    }
-    const std::uintptr_t region_end = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-    const std::size_t avail = std::min<std::size_t>(region_end - static_cast<std::uintptr_t>(addr),
-                                                    static_cast<std::size_t>(f4_count) * 16u);
-    const int n = static_cast<int>(avail / 16u);
-    for (int i = 0; i < n; ++i)
-    {
-        if (i > 0)
-            out += ";";
-        const float *f = reinterpret_cast<const float *>(base + i * 16);
-        out += "f4[" + std::to_string(i) + "]=" + std::to_string(f[0]) + "," + std::to_string(f[1]) + "," +
-               std::to_string(f[2]) + "," + std::to_string(f[3]);
-    }
-}
-
 // 诊断：把地址处内存按 u64 指针追加（找 il2cpp 对象引用/非零指针字段）。
-static void append_mem_u64(std::string &out, const char *tag, std::uint64_t addr, int qword_count)
-{
-    out += ' ';
-    out += tag;
-    out += '=';
-    if (addr == 0)
-    {
-        out += "null";
-        return;
-    }
-    const std::uint8_t *base = reinterpret_cast<const std::uint8_t *>(addr);
-    MEMORY_BASIC_INFORMATION mbi {};
-    if (!VirtualQuery(base, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT || mbi.Protect == PAGE_NOACCESS ||
-        (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
-                        PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)) == 0)
-    {
-        out += "unreadable";
-        return;
-    }
-    const std::uintptr_t region_end = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-    const std::size_t avail = std::min<std::size_t>(region_end - static_cast<std::uintptr_t>(addr),
-                                                    static_cast<std::size_t>(qword_count) * 8u);
-    const int n = static_cast<int>(avail / 8u);
-    for (int i = 0; i < n; ++i)
-    {
-        std::uint64_t v = 0;
-        std::memcpy(&v, base + i * 8, 8);
-        if (v == 0)
-            continue;
-        if (out.size() > 0 && out.back() != '=' && out.back() != ' ')
-            out += ",";
-        out += std::to_string(i) + "=" + hex64(v);
-    }
-}
-
 // sdk234 输出防覆盖：sdk234 dispatch 写过的输出指针（try_fsr2_translation_draw 内共享，
 // 同输出后续 draw 跳过，防止转译层/原生覆盖 sdk234 的结果）。
 static std::uint64_t g_sdk234_output_ptr = 0;
@@ -2334,327 +1634,7 @@ constexpr std::uint64_t k_p1_bootstrap_health_ms = 500;
 constexpr std::uint64_t k_input_alias_recent_ms = 100;
 #endif // DX11FSRBRIDGE_ENABLE_DIAGNOSTICS（ffx12_input_alias 的分类窗口 —— 只喂日志）
 
-#if defined(DX11FSRBRIDGE_FG_DXGI_DIAGNOSTICS)
-std::string hex32(std::uint32_t value)
-{
-    std::ostringstream out;
-    out << "0x" << std::uppercase << std::hex << value;
-    return out.str();
-}
-#endif
 
-std::wstring widen_ascii(std::string_view value)
-{
-    return std::wstring(value.begin(), value.end());
-}
-
-std::wstring calibrated_mode_name(int mode)
-{
-    switch (mode)
-    {
-    case 1:
-        return L"FSR2 开启";
-    case 2:
-        return L"FSR2 关闭";
-    case 3:
-        return L"SMAA 开启";
-    default:
-        return L"未确定";
-    }
-}
-
-std::string mode_label_ascii(int mode)
-{
-    switch (mode)
-    {
-    case 1:
-        return "FSR_ON";
-    case 2:
-        return "FSR_OFF";
-    case 3:
-        return "SMAA";
-    default:
-        return "UNKNOWN";
-    }
-}
-
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-std::filesystem::path similarity_path_for_label(const std::string &label);
-void write_similarity_report_to_path_locked(const std::filesystem::path &path, const SimilarityStats &stats, const std::string &label);
-void write_similarity_diff_locked();
-void reset_similarity_locked();
-#endif
-
-void add_unique_feature(std::vector<std::string> &target, const std::string &feature)
-{
-    if (feature.empty())
-        return;
-    for (const std::string &existing : target)
-    {
-        if (existing == feature)
-            return;
-    }
-    target.push_back(feature);
-}
-
-void add_limited_recent_feature(const std::string &feature)
-{
-    if (feature.empty())
-        return;
-    g_recent_mode_features.push_back(feature);
-    constexpr std::size_t k_max_recent_features = 256;
-    if (g_recent_mode_features.size() > k_max_recent_features)
-        g_recent_mode_features.erase(g_recent_mode_features.begin(), g_recent_mode_features.begin() + (g_recent_mode_features.size() - k_max_recent_features));
-}
-
-std::vector<std::string> build_mode_features_from_state(UINT group_x, UINT group_y, UINT group_z)
-{
-    std::vector<std::string> features;
-    std::uint64_t shader_hash = 0;
-    std::size_t shader_size = 0;
-    std::array<ResourceInfo, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> srvs {};
-    std::array<ResourceInfo, D3D11_1_UAV_SLOT_COUNT> uavs {};
-    std::array<BufferInfo, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT> cbs {};
-    {
-        std::lock_guard lock(g_state_mutex);
-        shader_hash = g_state.current_cs_hash;
-        shader_size = g_state.current_cs_size;
-        srvs = g_state.cs_srvs;
-        uavs = g_state.cs_uavs;
-        cbs = g_state.cs_cbs;
-    }
-
-    if (shader_hash == 0)
-        return features;
-
-    const std::string cs = hex64(shader_hash);
-    add_unique_feature(features, "cs:" + cs);
-    add_unique_feature(features, "cs_size:" + cs + ":" + std::to_string(shader_size));
-    add_unique_feature(features, "groups:" + cs + ":" + std::to_string(group_x) + "x" + std::to_string(group_y) + "x" + std::to_string(group_z));
-
-    for (const BufferInfo &cb : cbs)
-    {
-        if (cb.resource_key == 0 || cb.byte_width == 0)
-            continue;
-        add_unique_feature(features, "cb_size:" + cs + ":" + std::to_string(cb.byte_width));
-        if (cb.last_update_hash != 0)
-            add_unique_feature(features, "cb_hash:" + cs + ":" + std::to_string(cb.byte_width) + ":" + hex64(cb.last_update_hash));
-    }
-
-    for (const ResourceInfo &srv : srvs)
-    {
-        if (srv.width == 0 || srv.height == 0)
-            continue;
-        add_unique_feature(features, "srv_fmt:" + cs + ":" + std::to_string(static_cast<std::uint32_t>(srv.format)));
-    }
-
-    for (const ResourceInfo &uav : uavs)
-    {
-        if (uav.width == 0 || uav.height == 0)
-            continue;
-        add_unique_feature(features, "uav_fmt:" + cs + ":" + std::to_string(static_cast<std::uint32_t>(uav.format)));
-    }
-
-    return features;
-}
-
-void append_features_to_mode_sample_locked(int mode, const std::vector<std::string> &features)
-{
-    if (mode == 0 || features.empty())
-        return;
-
-    std::vector<std::string> &sample = g_mode_samples[mode];
-    for (const std::string &feature : features)
-        add_unique_feature(sample, feature);
-}
-
-void toggle_recording_mode(int mode)
-{
-    std::wstring status;
-    std::size_t sample_size = 0;
-    bool started = false;
-    bool stopped = false;
-    bool switched = false;
-    std::string archive_label = mode_label_ascii(mode);
-    const std::string label = mode_label_ascii(mode);
-    {
-        std::lock_guard lock(g_mode_mutex);
-        if (g_recording_mode == mode)
-        {
-            g_recording_mode = 0;
-            sample_size = g_mode_samples[mode].size();
-            g_mode_status = L"已停止记录 " + calibrated_mode_name(mode) + L" 样本: " + std::to_wstring(sample_size);
-            stopped = true;
-        }
-        else
-        {
-            if (g_recording_mode != 0)
-            {
-                archive_label = mode_label_ascii(g_recording_mode);
-                stopped = true;
-                switched = true;
-            }
-            g_recording_mode = mode;
-            append_features_to_mode_sample_locked(mode, g_recent_mode_features);
-            sample_size = g_mode_samples[mode].size();
-            started = true;
-            g_mode_status = L"正在记录 " + calibrated_mode_name(mode) + L" 样本: " + std::to_wstring(sample_size);
-        }
-        status = g_mode_status;
-    }
-
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    if (started && g_config.reset_similarity_on_recording)
-    {
-        std::lock_guard lock(g_similarity_mutex);
-        if (switched)
-        {
-            g_similarity_archives[archive_label] = g_similarity;
-            write_similarity_report_to_path_locked(similarity_path_for_label(archive_label), g_similarity, archive_label);
-            write_similarity_diff_locked();
-            LOG_INFO(blog::cat::probe, "similarity_recording_saved label=" + archive_label + " dispatch=" + std::to_string(g_similarity.dispatch_count) +
-                " draw=" + std::to_string(g_similarity.draw_count));
-        }
-        reset_similarity_locked();
-        LOG_INFO(blog::cat::probe, "similarity_recording_reset label=" + label);
-    }
-
-    if (stopped && !switched)
-    {
-        std::lock_guard lock(g_similarity_mutex);
-        g_similarity_archives[archive_label] = g_similarity;
-        write_similarity_report_to_path_locked(similarity_path_for_label(archive_label), g_similarity, archive_label);
-        write_similarity_report_to_path_locked(g_similarity_path, g_similarity, archive_label);
-        write_similarity_diff_locked();
-        LOG_INFO(blog::cat::probe, "similarity_recording_saved label=" + archive_label + " dispatch=" + std::to_string(g_similarity.dispatch_count) +
-            " draw=" + std::to_string(g_similarity.draw_count));
-    }
-#endif
-
-    LOG_INFO(blog::cat::core, std::string(started ? "mode_recording_started " : "mode_recording_stopped ") +
-        "mode=" + narrow(calibrated_mode_name(mode)) + " features=" + std::to_string(sample_size));
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    set_osd_text(L"Dx11FsrBridge OSD\n" + status);
-#endif
-}
-
-void clear_mode_samples()
-{
-    {
-        std::lock_guard lock(g_mode_mutex);
-        g_mode_samples.clear();
-        g_recent_mode_features.clear();
-        g_recording_mode = 0;
-        g_mode_status = L"已清空样本";
-    }
-    {
-        std::lock_guard lock(g_dispatch_signature_mutex);
-        g_dispatch_signature_counts.clear();
-        g_last_interesting_dispatch_tick = 0;
-        g_dispatch_phase = 0;
-    }
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    {
-        std::lock_guard lock(g_similarity_mutex);
-        reset_similarity_locked();
-        g_similarity_archives.clear();
-    }
-#endif
-
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    std::ofstream(g_frames_path, std::ios::trunc).close();
-    {
-        std::lock_guard lock(g_ps_trace_mutex);
-        if (g_ps_trace_stream.is_open())
-            g_ps_trace_stream.close();
-        g_ps_trace_stream.open(g_ps_trace_path, std::ios::trunc);
-    }
-    g_ps_trace_count = 0;
-    std::ofstream(g_similarity_path, std::ios::trunc).close();
-    std::ofstream(g_module_dir / L"Dx11FsrBridge.similarity.diff.txt", std::ios::trunc).close();
-    std::ofstream(similarity_path_for_label("FSR_ON"), std::ios::trunc).close();
-    std::ofstream(similarity_path_for_label("FSR_OFF"), std::ios::trunc).close();
-    std::ofstream(similarity_path_for_label("SMAA"), std::ios::trunc).close();
-#endif
-
-    LOG_INFO(blog::cat::core, "mode_calibration_and_similarity_cleared");
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    set_osd_text(L"Dx11FsrBridge OSD\n已清空全部记录");
-#endif
-}
-
-void poll_mode_hotkeys()
-{
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    if (g_config.trace_texture_creates && (GetAsyncKeyState(g_config.texture_trace_hotkey) & 1))
-    {
-        const ULONGLONG now = GetTickCount64();
-        g_texture_trace_count.store(0, std::memory_order_relaxed);
-        g_texture_trace_until_tick.store(now + g_config.texture_trace_duration_ms, std::memory_order_relaxed);
-        LOG_INFO(blog::cat::probe, "texture_trace_started duration_ms=" + std::to_string(g_config.texture_trace_duration_ms) +
-            " main_base=" + hex64(reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr))));
-    }
-#endif
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    if (GetAsyncKeyState(VK_F10) & 1)
-    {
-        clear_mode_samples();
-        return;
-    }
-    if (GetAsyncKeyState(VK_F7) & 1)
-        toggle_recording_mode(1);
-    if (GetAsyncKeyState(VK_F8) & 1)
-        toggle_recording_mode(2);
-    if (GetAsyncKeyState(VK_F9) & 1)
-        toggle_recording_mode(3);
-#endif
-}
-
-ModeMatch classify_current_mode()
-{
-    std::lock_guard lock(g_mode_mutex);
-    ModeMatch best {};
-    if (g_recent_mode_features.empty() || g_mode_samples.empty())
-    {
-        best.name = L"未校准";
-        best.total = static_cast<std::uint32_t>(g_recent_mode_features.size());
-        return best;
-    }
-
-    std::unordered_set<std::string> recent(g_recent_mode_features.begin(), g_recent_mode_features.end());
-    best.total = static_cast<std::uint32_t>(recent.size());
-    std::uint32_t second_score = 0;
-    int best_mode = 0;
-
-    for (const auto &[mode, sample] : g_mode_samples)
-    {
-        std::uint32_t score = 0;
-        for (const std::string &feature : sample)
-        {
-            if (recent.contains(feature))
-                ++score;
-        }
-        if (score > best.score)
-        {
-            second_score = best.score;
-            best.score = score;
-            best_mode = mode;
-        }
-        else if (score > second_score)
-        {
-            second_score = score;
-        }
-    }
-
-    if (best.score < 4 || best.score <= second_score + 1)
-    {
-        best.name = L"未确定";
-        return best;
-    }
-
-    best.name = calibrated_mode_name(best_mode);
-    return best;
-}
 
 std::uint64_t fnv1a64(const void *data, std::size_t size)
 {
@@ -2795,42 +1775,6 @@ BufferInfo lookup_buffer_info(ID3D11Buffer *buffer)
     return it->second;
 }
 
-std::vector<std::uint8_t> lookup_buffer_snapshot(std::uint64_t resource_key)
-{
-    if (resource_key == 0)
-        return {};
-    std::lock_guard lock(g_buffer_info_mutex);
-    const auto it = g_buffer_snapshots.find(resource_key);
-    if (it == g_buffer_snapshots.end())
-        return {};
-    return it->second;
-}
-
-bool read_buffer_snapshot_bytes(std::uint64_t resource_key, std::size_t offset, void *destination, std::size_t size)
-{
-    if (resource_key == 0 || destination == nullptr || size == 0)
-        return false;
-    std::lock_guard lock(g_buffer_info_mutex);
-    const auto it = g_buffer_snapshots.find(resource_key);
-    if (it == g_buffer_snapshots.end() || it->second.size() < offset + size)
-        return false;
-    std::memcpy(destination, it->second.data() + offset, size);
-    return true;
-}
-
-std::string bytes_to_hex(const std::vector<std::uint8_t> &bytes)
-{
-    static constexpr char digits[] = "0123456789ABCDEF";
-    std::string result;
-    result.resize(bytes.size() * 2);
-    for (std::size_t i = 0; i < bytes.size(); ++i)
-    {
-        result[i * 2] = digits[bytes[i] >> 4];
-        result[i * 2 + 1] = digits[bytes[i] & 0x0F];
-    }
-    return result;
-}
-
 void update_constant_buffer_array(std::array<BufferInfo, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT> &target, UINT start_slot, UINT count, ID3D11Buffer *const *buffers)
 {
     for (UINT i = 0; i < count && (start_slot + i) < target.size(); ++i)
@@ -2840,1464 +1784,6 @@ void update_constant_buffer_array(std::array<BufferInfo, D3D11_COMMONSHADER_CONS
             info = lookup_buffer_info(buffers[i]);
         info.binding_slot = start_slot + i;
         target[start_slot + i] = info;
-    }
-}
-
-std::vector<std::uint8_t> readback_buffer_bytes(ID3D11DeviceContext *context, std::uint64_t resource_key)
-{
-    if (context == nullptr || resource_key == 0)
-        return {};
-
-    auto *source = reinterpret_cast<ID3D11Buffer *>(resource_key);
-    D3D11_BUFFER_DESC source_desc {};
-    source->GetDesc(&source_desc);
-    if (source_desc.ByteWidth == 0)
-        return {};
-
-    D3D11_BUFFER_DESC staging_desc {};
-    staging_desc.ByteWidth = source_desc.ByteWidth;
-    staging_desc.Usage = D3D11_USAGE_STAGING;
-    staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-
-    ID3D11Device *device = nullptr;
-    context->GetDevice(&device);
-    ID3D11Buffer *staging = nullptr;
-    const HRESULT create_result = device != nullptr
-        ? device->CreateBuffer(&staging_desc, nullptr, &staging)
-        : E_POINTER;
-    if (device != nullptr)
-        device->Release();
-    if (FAILED(create_result) || staging == nullptr)
-        return {};
-
-    context->CopyResource(staging, source);
-    D3D11_MAPPED_SUBRESOURCE mapped {};
-    const HRESULT map_result = context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped);
-    if (FAILED(map_result) || mapped.pData == nullptr)
-    {
-        staging->Release();
-        return {};
-    }
-
-    const auto *bytes = static_cast<const std::uint8_t *>(mapped.pData);
-    std::vector<std::uint8_t> result(bytes, bytes + source_desc.ByteWidth);
-    context->Unmap(staging, 0);
-    staging->Release();
-    return result;
-}
-
-void append_constant_buffer_list(std::ostringstream &out, const char *label, const std::array<BufferInfo, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT> &buffers)
-{
-    bool wrote_any = false;
-    std::size_t emitted = 0;
-    for (std::size_t i = 0; i < buffers.size() && emitted < 6; ++i)
-    {
-        const BufferInfo &info = buffers[i];
-        if (info.resource_key == 0 || info.byte_width == 0)
-            continue;
-
-        if (!wrote_any)
-        {
-            out << " " << label << "=";
-            wrote_any = true;
-        }
-        else
-        {
-            out << ",";
-        }
-
-        out << i << ":" << info.byte_width
-            << "/h" << hex64(info.last_update_hash)
-            << "/u" << info.last_update_size;
-        ++emitted;
-    }
-}
-
-// ---- shader 转储诊断（正式版不编译）----
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-// ⚠️ 2026-09-27：`dump_compute_shader_bytecode()` 与 `Config::dump_compute_shaders`
-//   **已按死代码删除** —— 该开关**没有任何 ini 读取点**（没有对应的键），
-//   所以它恒为 false、函数永不可达；同时删掉它唯一的调用点。
-//   像素/顶点着色器 dump 仍保留（它们有 `DumpPixelShaders` 键，属诊断构建）。
-void dump_pixel_shader_bytecode(std::uint64_t hash, const void *shader_bytecode, std::size_t bytecode_length)
-{
-    if (!g_config.dump_pixel_shaders || hash == 0 || shader_bytecode == nullptr || bytecode_length == 0)
-        return;
-
-    try
-    {
-        const std::filesystem::path dump_dir = g_module_dir / L"Dx11FsrBridge.pixel_shaders";
-        std::filesystem::create_directories(dump_dir);
-        const std::filesystem::path dump_path = dump_dir / (hex64(hash) + ".cso");
-        if (std::filesystem::exists(dump_path))
-            return;
-
-        std::ofstream out(dump_path, std::ios::binary);
-        out.write(static_cast<const char *>(shader_bytecode), static_cast<std::streamsize>(bytecode_length));
-    }
-    catch (...)
-    {
-    }
-}
-
-void dump_vertex_shader_bytecode(std::uint64_t hash, const void *shader_bytecode, std::size_t bytecode_length)
-{
-    if (!g_config.dump_pixel_shaders || hash == 0 || shader_bytecode == nullptr || bytecode_length == 0)
-        return;
-
-    try
-    {
-        const std::filesystem::path dump_dir = g_module_dir / L"Dx11FsrBridge.vertex_shaders";
-        std::filesystem::create_directories(dump_dir);
-        const std::filesystem::path dump_path = dump_dir / (hex64(hash) + ".cso");
-        if (std::filesystem::exists(dump_path))
-            return;
-
-        std::ofstream out(dump_path, std::ios::binary);
-        out.write(static_cast<const char *>(shader_bytecode), static_cast<std::streamsize>(bytecode_length));
-    }
-    catch (...)
-    {
-    }
-}
-#endif // shader 转储诊断
-
-bool is_fullres_surface(const ResourceInfo &info, std::uint32_t output_width, std::uint32_t output_height)
-{
-    if (info.width == 0 || info.height == 0 || output_width == 0 || output_height == 0)
-        return false;
-    const std::uint32_t width_delta = info.width > output_width ? info.width - output_width : output_width - info.width;
-    const std::uint32_t height_delta = info.height > output_height ? info.height - output_height : output_height - info.height;
-    return width_delta <= 2 && height_delta <= 2;
-}
-
-bool is_lowres_surface(const ResourceInfo &info, std::uint32_t output_width, std::uint32_t output_height)
-{
-    if (info.width == 0 || info.height == 0 || output_width == 0 || output_height == 0)
-        return false;
-    if (is_fullres_surface(info, output_width, output_height))
-        return false;
-    if (info.width > output_width || info.height > output_height)
-        return false;
-    return info.width >= output_width / 3 && info.height >= output_height / 3;
-}
-
-bool is_fullres_viewport(const DispatchState &snapshot)
-{
-    if (snapshot.viewport_width == 0 || snapshot.viewport_height == 0 ||
-        snapshot.backbuffer_width == 0 || snapshot.backbuffer_height == 0)
-        return false;
-
-    const std::uint32_t width_delta = snapshot.viewport_width > snapshot.backbuffer_width
-        ? snapshot.viewport_width - snapshot.backbuffer_width
-        : snapshot.backbuffer_width - snapshot.viewport_width;
-    const std::uint32_t height_delta = snapshot.viewport_height > snapshot.backbuffer_height
-        ? snapshot.viewport_height - snapshot.backbuffer_height
-        : snapshot.backbuffer_height - snapshot.viewport_height;
-    return width_delta <= 2 && height_delta <= 2;
-}
-
-bool is_depth_like_format(DXGI_FORMAT format)
-{
-    switch (format)
-    {
-    case DXGI_FORMAT_D32_FLOAT:
-    case DXGI_FORMAT_D24_UNORM_S8_UINT:
-    case DXGI_FORMAT_D16_UNORM:
-    case DXGI_FORMAT_R32_FLOAT:
-    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
-    case DXGI_FORMAT_R16_UNORM:
-        return true;
-    default:
-        return false;
-    }
-}
-
-bool is_motion_like_format(DXGI_FORMAT format)
-{
-    switch (format)
-    {
-    case DXGI_FORMAT_R16G16_FLOAT:
-    case DXGI_FORMAT_R16G16_SNORM:
-    case DXGI_FORMAT_R16G16_UNORM:
-    case DXGI_FORMAT_R32G32_FLOAT:
-    case DXGI_FORMAT_R8G8_SNORM:
-    case DXGI_FORMAT_R8G8_UNORM:
-        return true;
-    default:
-        return false;
-    }
-}
-
-std::string resource_signature(const ResourceInfo &info)
-{
-    std::ostringstream out;
-    out << info.width << "x" << info.height
-        << "/f" << static_cast<std::uint32_t>(info.format)
-        << "/rh" << hex64(info.resource_key);
-    return out.str();
-}
-
-std::string resource_shape_signature(const ResourceInfo &info)
-{
-    std::ostringstream out;
-    out << info.width << "x" << info.height
-        << "/f" << static_cast<std::uint32_t>(info.format);
-    return out.str();
-}
-
-template <std::size_t Count>
-std::string limited_resource_shapes(const std::array<ResourceInfo, Count> &resources, std::size_t limit)
-{
-    std::ostringstream out;
-    std::size_t emitted = 0;
-    for (std::size_t i = 0; i < resources.size() && emitted < limit; ++i)
-    {
-        const ResourceInfo &info = resources[i];
-        if (info.resource_key == 0 || info.width == 0 || info.height == 0)
-            continue;
-        if (emitted != 0)
-            out << "|";
-        out << i << ":" << resource_shape_signature(info);
-        ++emitted;
-    }
-    if (emitted == 0)
-        out << "none";
-    return out.str();
-}
-
-void increment_string_counter(std::unordered_map<std::string, std::uint64_t> &map, const std::string &key)
-{
-    if (!key.empty())
-        map[key]++;
-}
-
-template <typename Map>
-std::string top_entries_string(const Map &map, std::size_t limit)
-{
-    std::vector<std::pair<typename Map::key_type, std::uint64_t>> entries;
-    entries.reserve(map.size());
-    for (const auto &[key, value] : map)
-        entries.push_back({ key, value });
-    std::sort(entries.begin(), entries.end(), [](const auto &a, const auto &b) {
-        return a.second > b.second;
-    });
-
-    std::ostringstream out;
-    for (std::size_t i = 0; i < entries.size() && i < limit; ++i)
-    {
-        if (i != 0)
-            out << ", ";
-        if constexpr (std::is_integral_v<typename Map::key_type>)
-            out << hex64(static_cast<std::uint64_t>(entries[i].first));
-        else
-            out << entries[i].first;
-        out << "=" << entries[i].second;
-    }
-    if (entries.empty())
-        out << "none";
-    return out.str();
-}
-
-std::string compute_shader_reflection_string(std::uint64_t hash)
-{
-    const ShaderInfo info = lookup_compute_shader_info_by_hash(hash);
-    if (!info.reflected)
-        return "reflect=none";
-
-    std::ostringstream out;
-    out << "tg=" << info.thread_x << "x" << info.thread_y << "x" << info.thread_z
-        << "/srv2d=" << info.srv_2d_count
-        << "/srv3d=" << info.srv_3d_count
-        << "/srvO=" << info.srv_other_count
-        << "/uav2d=" << info.uav_2d_count
-        << "/uav3d=" << info.uav_3d_count
-        << "/uavO=" << info.uav_other_count
-        << "/cb=" << info.cb_count;
-    return out.str();
-}
-
-bool is_compute_shader_2d_post_candidate(std::uint64_t hash)
-{
-    const ShaderInfo info = lookup_compute_shader_info_by_hash(hash);
-    if (!info.reflected)
-        return false;
-    if (info.thread_z != 1)
-        return false;
-    if (info.srv_3d_count != 0 || info.uav_3d_count != 0)
-        return false;
-    return info.srv_2d_count >= 1 && info.uav_2d_count >= 1;
-}
-
-std::string top_compute_entries_with_reflection(const std::unordered_map<std::uint64_t, std::uint64_t> &map, std::size_t limit)
-{
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> entries;
-    entries.reserve(map.size());
-    for (const auto &[key, value] : map)
-        entries.push_back({ key, value });
-    std::sort(entries.begin(), entries.end(), [](const auto &a, const auto &b) {
-        return a.second > b.second;
-    });
-
-    std::ostringstream out;
-    for (std::size_t i = 0; i < entries.size() && i < limit; ++i)
-    {
-        if (i != 0)
-            out << ", ";
-        out << hex64(entries[i].first) << "=" << entries[i].second
-            << "(" << compute_shader_reflection_string(entries[i].first) << ")";
-    }
-    if (entries.empty())
-        out << "none";
-    return out.str();
-}
-
-// ---- similarity 对比诊断系统（正式版不编译：SDK 输出 vs 游戏输出对比报告）----
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-void note_resource_read(SimilarityStats &stats, const ResourceInfo &info, const char *reader)
-{
-    if (info.resource_key == 0)
-        return;
-
-    const auto writer_it = stats.resource_last_writer.find(info.resource_key);
-    if (writer_it != stats.resource_last_writer.end())
-    {
-        stats.history_read_after_write_hits++;
-        stats.resource_read_after_write_counts[info.resource_key]++;
-        if (std::strstr(writer_it->second.c_str(), reader) == nullptr)
-            stats.temporal_chain_hits++;
-    }
-}
-
-void note_resource_write(SimilarityStats &stats, const ResourceInfo &info, const std::string &writer)
-{
-    if (info.resource_key == 0)
-        return;
-    stats.resource_last_writer[info.resource_key] = writer;
-}
-
-bool is_color_source_trace_surface(
-    const ResourceInfo &info,
-    std::uint32_t output_width,
-    std::uint32_t output_height)
-{
-    if (info.resource_key == 0 || info.width == 0 || info.height == 0 ||
-        output_width == 0 || output_height == 0)
-    {
-        return false;
-    }
-    if (info.width > output_width || info.height > output_height ||
-        info.width < output_width / 3 || info.height < output_height / 3)
-    {
-        return false;
-    }
-    return !is_depth_like_format(info.format);
-}
-
-void record_color_source_call(
-    const char *stage,
-    std::uint32_t call_x,
-    std::uint32_t call_y,
-    std::uint32_t call_z)
-{
-    if (!g_config.fsr2_trace_color_producers || stage == nullptr)
-        return;
-
-    DispatchState snapshot {};
-    {
-        std::lock_guard lock(g_state_mutex);
-        snapshot = g_state;
-    }
-
-    ColorSourceWrite write;
-    write.sequence = g_color_source_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
-    write.stage = stage;
-    write.call_x = call_x;
-    write.call_y = call_y;
-    write.call_z = call_z;
-    write.viewport_width = snapshot.viewport_width;
-    write.viewport_height = snapshot.viewport_height;
-
-    std::vector<ResourceInfo> outputs;
-    if (write.stage == "dispatch")
-    {
-        write.shader_hash = snapshot.current_cs_hash;
-        write.shader_size = snapshot.current_cs_size;
-        for (std::size_t slot = 0; slot < snapshot.cs_srvs.size() && slot < 32; ++slot)
-        {
-            if (snapshot.cs_srvs[slot].resource_key != 0)
-                write.inputs.push_back(snapshot.cs_srvs[slot]);
-        }
-        for (const ResourceInfo &uav : snapshot.cs_uavs)
-        {
-            if (is_color_source_trace_surface(uav, snapshot.backbuffer_width, snapshot.backbuffer_height))
-                outputs.push_back(uav);
-        }
-        for (const BufferInfo &buffer : snapshot.cs_cbs)
-        {
-            if (buffer.resource_key != 0)
-                write.constant_buffers.push_back(buffer);
-        }
-    }
-    else
-    {
-        write.shader_hash = snapshot.current_ps_hash;
-        write.shader_size = snapshot.current_ps_size;
-        write.vertex_shader_hash = snapshot.current_vs_hash;
-        write.vertex_shader_size = snapshot.current_vs_size;
-        for (std::size_t slot = 0; slot < snapshot.ps_srvs.size() && slot < 32; ++slot)
-        {
-            if (snapshot.ps_srvs[slot].resource_key != 0)
-                write.inputs.push_back(snapshot.ps_srvs[slot]);
-        }
-        for (const ResourceInfo &rtv : snapshot.rtvs)
-        {
-            if (is_color_source_trace_surface(rtv, snapshot.backbuffer_width, snapshot.backbuffer_height))
-                outputs.push_back(rtv);
-        }
-        for (const BufferInfo &buffer : snapshot.ps_cbs)
-        {
-            if (buffer.resource_key != 0)
-                write.constant_buffers.push_back(buffer);
-        }
-        for (const BufferInfo &buffer : snapshot.vs_cbs)
-        {
-            if (buffer.resource_key != 0)
-                write.vertex_constant_buffers.push_back(buffer);
-        }
-    }
-
-    if (outputs.empty())
-        return;
-
-    std::lock_guard lock(g_color_source_mutex);
-    for (const ResourceInfo &output : outputs)
-    {
-        auto &history = g_color_source_writes[output.resource_key];
-        history.push_back(write);
-        while (history.size() > 1024)
-            history.pop_front();
-    }
-}
-
-void record_color_source_copy(const ResourceInfo &destination, const ResourceInfo &source, const char *stage)
-{
-    if (!g_config.fsr2_trace_color_producers)
-        return;
-    std::uint32_t output_width = 0;
-    std::uint32_t output_height = 0;
-    {
-        std::lock_guard lock(g_state_mutex);
-        output_width = g_state.backbuffer_width;
-        output_height = g_state.backbuffer_height;
-    }
-    if (!is_color_source_trace_surface(destination, output_width, output_height))
-    {
-        return;
-    }
-
-    ColorSourceWrite write;
-    write.sequence = g_color_source_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
-    write.stage = stage != nullptr ? stage : "copy";
-    if (source.resource_key != 0)
-        write.inputs.push_back(source);
-
-    std::lock_guard lock(g_color_source_mutex);
-    auto &history = g_color_source_writes[destination.resource_key];
-    history.push_back(std::move(write));
-    while (history.size() > 1024)
-        history.pop_front();
-}
-
-void write_color_source_record_json(std::ofstream &out, const ColorSourceWrite &write)
-{
-    out << "{\"sequence\":" << write.sequence
-        << ",\"stage\":\"" << write.stage << "\""
-        << ",\"shader\":\"" << hex64(write.shader_hash) << "\""
-        << ",\"shader_size\":" << write.shader_size
-        << ",\"vertex_shader\":\"" << hex64(write.vertex_shader_hash) << "\""
-        << ",\"vertex_shader_size\":" << write.vertex_shader_size
-        << ",\"call\":[" << write.call_x << "," << write.call_y << "," << write.call_z << "]"
-        << ",\"viewport\":[" << write.viewport_width << "," << write.viewport_height << "]"
-        << ",\"inputs\":[";
-    for (std::size_t index = 0; index < write.inputs.size(); ++index)
-    {
-        if (index != 0)
-            out << ",";
-        const ResourceInfo &input = write.inputs[index];
-        out << "{\"resource\":\"" << hex64(input.resource_key) << "\""
-            << ",\"width\":" << input.width
-            << ",\"height\":" << input.height
-            << ",\"format\":" << static_cast<std::uint32_t>(input.format) << "}";
-    }
-    out << "],\"constant_buffers\":[";
-    for (std::size_t index = 0; index < write.constant_buffers.size(); ++index)
-    {
-        if (index != 0)
-            out << ",";
-        const BufferInfo &buffer = write.constant_buffers[index];
-        out << "{\"slot\":" << buffer.binding_slot
-            << ",\"resource\":\"" << hex64(buffer.resource_key) << "\""
-            << ",\"bytes\":" << buffer.byte_width
-            << ",\"update_hash\":\"" << hex64(buffer.last_update_hash) << "\"}";
-    }
-    out << "],\"vertex_constant_buffers\":[";
-    for (std::size_t index = 0; index < write.vertex_constant_buffers.size(); ++index)
-    {
-        if (index != 0)
-            out << ",";
-        const BufferInfo &buffer = write.vertex_constant_buffers[index];
-        out << "{\"slot\":" << buffer.binding_slot
-            << ",\"resource\":\"" << hex64(buffer.resource_key) << "\""
-            << ",\"bytes\":" << buffer.byte_width
-            << ",\"update_hash\":\"" << hex64(buffer.last_update_hash) << "\"}";
-    }
-    out << "]}";
-}
-
-void maybe_dump_source_history(
-    ID3D11DeviceContext *context,
-    std::uint64_t target_resource_key,
-    const wchar_t *file_stem,
-    const char *log_label,
-    std::atomic_bool &dumped)
-{
-    if (!g_config.fsr2_trace_color_producers || target_resource_key == 0 || file_stem == nullptr ||
-        log_label == nullptr ||
-        (GetAsyncKeyState(VK_F6) & 0x8000) == 0 ||
-        dumped.exchange(true, std::memory_order_relaxed))
-    {
-        return;
-    }
-
-    std::deque<ColorSourceWrite> target_writes;
-    std::unordered_map<std::uint64_t, ColorSourceWrite> related_writes;
-    {
-        std::lock_guard lock(g_color_source_mutex);
-        const auto target_it = g_color_source_writes.find(target_resource_key);
-        if (target_it != g_color_source_writes.end())
-            target_writes = target_it->second;
-        for (const ColorSourceWrite &write : target_writes)
-        {
-            for (const ResourceInfo &input : write.inputs)
-            {
-                const auto input_it = g_color_source_writes.find(input.resource_key);
-                if (input_it != g_color_source_writes.end() && !input_it->second.empty())
-                    related_writes[input.resource_key] = input_it->second.back();
-            }
-        }
-    }
-
-    const std::filesystem::path output_path = g_module_dir / (std::wstring(file_stem) + L".json");
-    std::ofstream out(output_path, std::ios::trunc);
-    if (!out)
-    {
-        LOG_DEBUG(blog::cat::upscale, std::string("fsr2_") + log_label + "_dump_failed open=0");
-        return;
-    }
-
-    out << "{\"target_resource\":\"" << hex64(target_resource_key) << "\",\"writes\":[";
-    for (std::size_t index = 0; index < target_writes.size(); ++index)
-    {
-        if (index != 0)
-            out << ",";
-        write_color_source_record_json(out, target_writes[index]);
-    }
-    out << "],\"related_last_writes\":[";
-    std::size_t related_index = 0;
-    for (const auto &[resource_key, write] : related_writes)
-    {
-        if (related_index++ != 0)
-            out << ",";
-        out << "{\"resource\":\"" << hex64(resource_key) << "\",\"write\":";
-        write_color_source_record_json(out, write);
-        out << "}";
-    }
-    out << "],\"last_write_constant_buffers\":[";
-    if (!target_writes.empty())
-    {
-        const ColorSourceWrite &last_write = target_writes.back();
-        for (std::size_t index = 0; index < last_write.constant_buffers.size(); ++index)
-        {
-            if (index != 0)
-                out << ",";
-            const BufferInfo &buffer = last_write.constant_buffers[index];
-            std::vector<std::uint8_t> snapshot = readback_buffer_bytes(context, buffer.resource_key);
-            const char *source = "gpu_readback";
-            if (snapshot.empty())
-            {
-                snapshot = lookup_buffer_snapshot(buffer.resource_key);
-                source = "cpu_snapshot";
-            }
-            out << "{\"slot\":" << buffer.binding_slot
-                << ",\"resource\":\"" << hex64(buffer.resource_key) << "\""
-                << ",\"bytes\":" << buffer.byte_width
-                << ",\"source\":\"" << source << "\""
-                << ",\"data_hex\":\"" << bytes_to_hex(snapshot) << "\"}";
-        }
-    }
-    out << "],\"last_write_vertex_constant_buffers\":[";
-    if (!target_writes.empty())
-    {
-        const ColorSourceWrite &last_write = target_writes.back();
-        for (std::size_t index = 0; index < last_write.vertex_constant_buffers.size(); ++index)
-        {
-            if (index != 0)
-                out << ",";
-            const BufferInfo &buffer = last_write.vertex_constant_buffers[index];
-            std::vector<std::uint8_t> snapshot = readback_buffer_bytes(context, buffer.resource_key);
-            const char *source = "gpu_readback";
-            if (snapshot.empty())
-            {
-                snapshot = lookup_buffer_snapshot(buffer.resource_key);
-                source = "cpu_snapshot";
-            }
-            out << "{\"slot\":" << buffer.binding_slot
-                << ",\"resource\":\"" << hex64(buffer.resource_key) << "\""
-                << ",\"bytes\":" << buffer.byte_width
-                << ",\"source\":\"" << source << "\""
-                << ",\"data_hex\":\"" << bytes_to_hex(snapshot) << "\"}";
-        }
-    }
-    out << "]}";
-    LOG_DEBUG(blog::cat::upscale, std::string("fsr2_") + log_label + "_dumped target=" + hex64(target_resource_key) +
-        " writes=" + std::to_string(target_writes.size()) +
-        " related=" + std::to_string(related_writes.size()));
-}
-
-void maybe_dump_color_source_history(ID3D11DeviceContext *context, std::uint64_t target_resource_key)
-{
-    maybe_dump_source_history(
-        context,
-        target_resource_key,
-        L"Dx11FsrBridge.color_chain",
-        "color_chain",
-        g_fsr2_color_producers_dumped);
-}
-
-void maybe_dump_motion_source_history(ID3D11DeviceContext *context, std::uint64_t target_resource_key)
-{
-    maybe_dump_source_history(
-        context,
-        target_resource_key,
-        L"Dx11FsrBridge.motion_chain",
-        "motion_chain",
-        g_fsr2_motion_producers_dumped);
-}
-
-void note_2d_post_context(SimilarityStats &stats, const DispatchState &snapshot, UINT group_x, UINT group_y, UINT group_z)
-{
-    if (snapshot.current_cs_hash == 0 || !is_compute_shader_2d_post_candidate(snapshot.current_cs_hash))
-        return;
-
-    std::ostringstream out;
-    out << "cs=" << hex64(snapshot.current_cs_hash)
-        << " groups=" << group_x << "x" << group_y << "x" << group_z
-        << " out=" << snapshot.backbuffer_width << "x" << snapshot.backbuffer_height
-        << " srv=" << limited_resource_shapes(snapshot.cs_srvs, 6)
-        << " uav=" << limited_resource_shapes(snapshot.cs_uavs, 4)
-        << " rtv=" << limited_resource_shapes(snapshot.rtvs, 4);
-    increment_string_counter(stats.cs_2d_post_contexts, out.str());
-}
-
-void note_pixel_shader_post_context(SimilarityStats &stats, const DispatchState &snapshot, const char *kind, UINT element_count)
-{
-    if (snapshot.current_ps_hash == 0 || !is_fullres_viewport(snapshot))
-        return;
-
-    bool has_fullres_rtv = false;
-    for (const ResourceInfo &rtv : snapshot.rtvs)
-    {
-        if (is_fullres_surface(rtv, snapshot.backbuffer_width, snapshot.backbuffer_height))
-        {
-            has_fullres_rtv = true;
-            break;
-        }
-    }
-    if (!has_fullres_rtv)
-        return;
-
-    bool has_lowres_srv = false;
-    for (const ResourceInfo &srv : snapshot.ps_srvs)
-    {
-        if (is_lowres_surface(srv, snapshot.backbuffer_width, snapshot.backbuffer_height))
-        {
-            has_lowres_srv = true;
-            break;
-        }
-    }
-
-    if (element_count > 6 && !has_lowres_srv)
-        return;
-
-    stats.ps_post_hash_counts[snapshot.current_ps_hash]++;
-
-    std::ostringstream out;
-    out << "ps=" << hex64(snapshot.current_ps_hash)
-        << " size=" << snapshot.current_ps_size
-        << " kind=" << kind
-        << " count=" << element_count
-        << " vp=" << snapshot.viewport_width << "x" << snapshot.viewport_height
-        << " out=" << snapshot.backbuffer_width << "x" << snapshot.backbuffer_height
-        << " srv=" << limited_resource_shapes(snapshot.ps_srvs, 8)
-        << " rtv=" << limited_resource_shapes(snapshot.rtvs, 4);
-    if (snapshot.dsv.resource_key != 0)
-        out << " dsv=" << resource_shape_signature(snapshot.dsv);
-    else
-        out << " dsv=none";
-    increment_string_counter(stats.ps_post_contexts, out.str());
-}
-
-void note_similarity_event(SimilarityStats &stats)
-{
-    const ULONGLONG now = GetTickCount64();
-    if (stats.first_event_tick == 0)
-        stats.first_event_tick = now;
-    stats.last_event_tick = now;
-}
-
-std::uint64_t similarity_duration_ms(const SimilarityStats &stats)
-{
-    if (stats.first_event_tick == 0 || stats.last_event_tick <= stats.first_event_tick)
-        return 0;
-    return stats.last_event_tick - stats.first_event_tick;
-}
-
-double similarity_rate(std::uint64_t count, const SimilarityStats &stats)
-{
-    const std::uint64_t duration_ms = similarity_duration_ms(stats);
-    if (duration_ms == 0)
-        return 0.0;
-    return static_cast<double>(count) * 1000.0 / static_cast<double>(duration_ms);
-}
-
-template <std::size_t Count>
-void append_resource_array_json(std::ostringstream &out, const char *name, const std::array<ResourceInfo, Count> &resources)
-{
-    out << "\"" << name << "\":[";
-    bool first = true;
-    for (std::size_t slot = 0; slot < resources.size(); ++slot)
-    {
-        const ResourceInfo &info = resources[slot];
-        if (info.resource_key == 0)
-            continue;
-        if (!first)
-            out << ",";
-        first = false;
-        out << "{\"slot\":" << slot
-            << ",\"resource\":\"" << hex64(info.resource_key) << "\""
-            << ",\"w\":" << info.width
-            << ",\"h\":" << info.height
-            << ",\"fmt\":" << static_cast<std::uint32_t>(info.format)
-            << "}";
-    }
-    out << "]";
-}
-
-template <std::size_t Count>
-void append_buffer_array_json(std::ostringstream &out, const char *name, const std::array<BufferInfo, Count> &buffers)
-{
-    out << "\"" << name << "\":[";
-    bool first = true;
-    for (std::size_t slot = 0; slot < buffers.size(); ++slot)
-    {
-        const BufferInfo &info = buffers[slot];
-        if (info.resource_key == 0)
-            continue;
-        if (!first)
-            out << ",";
-        first = false;
-        out << "{\"slot\":" << slot
-            << ",\"resource\":\"" << hex64(info.resource_key) << "\""
-            << ",\"bytes\":" << info.byte_width
-            << ",\"update_hash\":\"" << hex64(info.last_update_hash) << "\""
-            << ",\"update_size\":" << info.last_update_size;
-        if (slot == 0)
-        {
-            const std::vector<std::uint8_t> snapshot = lookup_buffer_snapshot(info.resource_key);
-            if (!snapshot.empty())
-                out << ",\"data_hex\":\"" << bytes_to_hex(snapshot) << "\"";
-        }
-        out << "}";
-    }
-    out << "]";
-}
-
-void maybe_write_pixel_shader_trace(const DispatchState &snapshot, const char *kind, UINT element_count)
-{
-    if (!g_config.trace_pixel_shader_draws || g_config.trace_pixel_shader_hash == 0 ||
-        snapshot.current_ps_hash != g_config.trace_pixel_shader_hash)
-        return;
-
-    const std::uint32_t trace_index = g_ps_trace_count.fetch_add(1);
-    if (trace_index >= g_config.pixel_shader_trace_limit)
-        return;
-
-    if (snapshot.ps_cbs[0].resource_key != 0)
-        g_trace_ps_cb0_key = snapshot.ps_cbs[0].resource_key;
-
-    std::ostringstream line;
-    line << "{\"index\":" << trace_index
-        << ",\"tick\":" << GetTickCount64()
-        << ",\"kind\":\"" << kind << "\""
-        << ",\"count\":" << element_count
-        << ",\"ps\":\"" << hex64(snapshot.current_ps_hash) << "\""
-        << ",\"viewport\":[" << snapshot.viewport_width << "," << snapshot.viewport_height << "]"
-        << ",\"output\":[" << snapshot.backbuffer_width << "," << snapshot.backbuffer_height << "]";
-    line << ",";
-    append_resource_array_json(line, "srvs", snapshot.ps_srvs);
-    line << ",";
-    append_resource_array_json(line, "rtvs", snapshot.rtvs);
-    line << ",\"dsv\":";
-    if (snapshot.dsv.resource_key != 0)
-    {
-        line << "{\"resource\":\"" << hex64(snapshot.dsv.resource_key) << "\""
-            << ",\"w\":" << snapshot.dsv.width
-            << ",\"h\":" << snapshot.dsv.height
-            << ",\"fmt\":" << static_cast<std::uint32_t>(snapshot.dsv.format)
-            << "}";
-    }
-    else
-    {
-        line << "null";
-    }
-    line << ",";
-    append_buffer_array_json(line, "cbs", snapshot.ps_cbs);
-    line << "}";
-
-    std::lock_guard lock(g_ps_trace_mutex);
-    if (!g_ps_trace_stream.is_open())
-        g_ps_trace_stream.open(g_ps_trace_path, std::ios::app);
-    if (g_ps_trace_stream)
-    {
-        g_ps_trace_stream << line.str() << "\n";
-        if ((trace_index + 1) % 64 == 0 || trace_index + 1 == g_config.pixel_shader_trace_limit)
-            g_ps_trace_stream.flush();
-    }
-}
-
-std::string sanitize_label(std::string label)
-{
-    if (label.empty())
-        return "UNLABELED";
-
-    for (char &ch : label)
-    {
-        const bool keep = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-            (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
-        if (!keep)
-            ch = '_';
-    }
-    return label;
-}
-
-std::filesystem::path similarity_path_for_label(const std::string &label)
-{
-    std::wstring file = L"Dx11FsrBridge.similarity.";
-    file += widen_ascii(sanitize_label(label));
-    file += L".txt";
-    return g_module_dir / file;
-}
-
-void write_similarity_report_to_path_locked(const std::filesystem::path &path, const SimilarityStats &stats, const std::string &label)
-{
-    if (!g_config.enable_similarity_probe)
-        return;
-
-    std::ofstream out(path, std::ios::trunc);
-    if (!out)
-        return;
-
-    int temporal_score = 0;
-    if (stats.lowres_input_hits > 0)
-        temporal_score += 20;
-    if (stats.fullres_output_hits > 0)
-        temporal_score += 15;
-    if (stats.depth_input_hits > 0)
-        temporal_score += 15;
-    if (stats.motion_input_hits > 0)
-        temporal_score += 20;
-    if (stats.history_read_after_write_hits > 5)
-        temporal_score += 20;
-    if (stats.cs_hash_counts.size() >= 6 || stats.ps_hash_counts.size() >= 6)
-        temporal_score += 10;
-
-    int fsr2_score = 0;
-    if (stats.lowres_input_hits > 0 && stats.fullres_output_hits > 0)
-        fsr2_score += 20;
-    if (stats.depth_input_hits > 0)
-        fsr2_score += 20;
-    if (stats.motion_input_hits > 0)
-        fsr2_score += 30;
-    if (stats.history_read_after_write_hits > 5 && stats.temporal_chain_hits > 5)
-        fsr2_score += 20;
-    if (stats.cs_hash_counts.size() >= 6 || stats.ps_hash_counts.size() >= 6)
-        fsr2_score += 10;
-
-    const char *temporal_verdict = "low";
-    if (temporal_score >= 75)
-        temporal_verdict = "high";
-    else if (temporal_score >= 45)
-        temporal_verdict = "medium";
-
-    const char *fsr2_verdict = "unconfirmed";
-    if (stats.motion_input_hits > 0)
-    {
-        if (fsr2_score >= 75)
-            fsr2_verdict = "high";
-        else if (fsr2_score >= 45)
-            fsr2_verdict = "medium";
-        else
-            fsr2_verdict = "low";
-    }
-
-    out << "Dx11FsrBridge FSR-like similarity report\n";
-    out << "run_label=" << (label.empty() ? "UNLABELED" : label) << "\n";
-    out << "temporal_upscale_verdict=" << temporal_verdict << "\n";
-    out << "temporal_upscale_score=" << temporal_score << "/100\n";
-    out << "fsr2_specific_verdict=" << fsr2_verdict << "\n";
-    out << "fsr2_specific_score=" << fsr2_score << "/100\n";
-    out << "note=Temporal score detects generic temporal reconstruction/upscaling. Render scale below 1.0 can trigger lowres-to-window output even when the game mode is not FSR2. FSR2-specific evidence must be mode-specific and preferably include motion-vector input.\n";
-    out << "output_size=" << stats.output_width << "x" << stats.output_height << "\n";
-    out << "capture_duration_ms=" << similarity_duration_ms(stats) << "\n";
-    out << "dispatch_count=" << stats.dispatch_count << "\n";
-    out << "draw_count=" << stats.draw_count << "\n";
-    out << std::fixed << std::setprecision(2);
-    out << "dispatch_per_second=" << similarity_rate(stats.dispatch_count, stats) << "\n";
-    out << "draw_per_second=" << similarity_rate(stats.draw_count, stats) << "\n";
-    out << std::defaultfloat;
-    out << "lowres_input_hits=" << stats.lowres_input_hits << "\n";
-    out << "fullres_output_hits=" << stats.fullres_output_hits << "\n";
-    out << "depth_input_hits=" << stats.depth_input_hits << "\n";
-    out << "motion_input_hits=" << stats.motion_input_hits << "\n";
-    out << "history_read_after_write_hits=" << stats.history_read_after_write_hits << "\n";
-    out << "temporal_chain_hits=" << stats.temporal_chain_hits << "\n";
-    out << "unique_cs_hashes=" << stats.cs_hash_counts.size() << "\n";
-    out << "unique_ps_hashes=" << stats.ps_hash_counts.size() << "\n";
-    out << "top_cs=" << top_entries_string(stats.cs_hash_counts, 12) << "\n";
-    out << "top_cs_reflect=" << top_compute_entries_with_reflection(stats.cs_hash_counts, 12) << "\n";
-    out << "top_ps=" << top_entries_string(stats.ps_hash_counts, 12) << "\n";
-    out << "top_ps_post=" << top_entries_string(stats.ps_post_hash_counts, 16) << "\n";
-    out << "lowres_candidates=" << top_entries_string(stats.lowres_candidates, 10) << "\n";
-    out << "fullres_candidates=" << top_entries_string(stats.fullres_candidates, 10) << "\n";
-    out << "depth_candidates=" << top_entries_string(stats.depth_candidates, 10) << "\n";
-    out << "motion_candidates=" << top_entries_string(stats.motion_candidates, 10) << "\n";
-    out << "history_candidates=" << top_entries_string(stats.resource_read_after_write_counts, 12) << "\n";
-    out << "cs_2d_post_contexts=" << top_entries_string(stats.cs_2d_post_contexts, 16) << "\n";
-    out << "ps_post_contexts=" << top_entries_string(stats.ps_post_contexts, 24) << "\n";
-
-    out << "\ninterpretation:\n";
-    out << "- temporal_upscale high: the frame graph strongly looks like temporal reconstruction/upscaling, not necessarily FSR2.\n";
-    out << "- fsr2_specific unconfirmed: motion vectors were not identified, so do not call it FSR2-like yet.\n";
-    out << "- Compare FSR_ON/FSR_OFF/SMAA reports; FSR_ON-only deltas matter more than one absolute score.\n";
-}
-
-void write_similarity_report_locked()
-{
-    std::string label;
-    if (!g_config.run_label.empty())
-        label = sanitize_label(narrow(g_config.run_label));
-
-    write_similarity_report_to_path_locked(g_similarity_path, g_similarity, label);
-    if (!label.empty())
-        write_similarity_report_to_path_locked(similarity_path_for_label(label), g_similarity, label);
-}
-
-void reset_similarity_locked()
-{
-    g_similarity = {};
-}
-
-template <typename Key>
-std::string format_delta_key(const Key &key)
-{
-    if constexpr (std::is_integral_v<Key>)
-        return hex64(static_cast<std::uint64_t>(key));
-    else
-        return key;
-}
-
-template <typename Key>
-std::string positive_delta_entries_string(
-    const std::unordered_map<Key, std::uint64_t> &current,
-    const std::unordered_map<Key, std::uint64_t> &baseline,
-    std::size_t limit)
-{
-    std::vector<std::pair<Key, std::uint64_t>> entries;
-    for (const auto &[key, value] : current)
-    {
-        const auto it = baseline.find(key);
-        const std::uint64_t base_value = it == baseline.end() ? 0 : it->second;
-        if (value <= base_value)
-            continue;
-
-        const std::uint64_t delta = value - base_value;
-        if (delta < 8 && value < base_value * 2 + 8)
-            continue;
-        entries.emplace_back(key, delta);
-    }
-
-    std::sort(entries.begin(), entries.end(), [](const auto &left, const auto &right) {
-        return left.second > right.second;
-    });
-
-    std::ostringstream out;
-    for (std::size_t i = 0; i < entries.size() && i < limit; ++i)
-    {
-        if (i != 0)
-            out << ", ";
-        out << format_delta_key(entries[i].first) << "=+" << entries[i].second;
-    }
-    if (entries.empty())
-        out << "none";
-    return out.str();
-}
-
-std::string positive_compute_delta_entries_with_reflection(
-    const std::unordered_map<std::uint64_t, std::uint64_t> &current,
-    const std::unordered_map<std::uint64_t, std::uint64_t> &baseline,
-    std::size_t limit,
-    bool only_2d_post_candidates)
-{
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> entries;
-    for (const auto &[key, value] : current)
-    {
-        if (only_2d_post_candidates && !is_compute_shader_2d_post_candidate(key))
-            continue;
-
-        const auto it = baseline.find(key);
-        const std::uint64_t base_value = it == baseline.end() ? 0 : it->second;
-        if (value <= base_value)
-            continue;
-
-        const std::uint64_t delta = value - base_value;
-        if (delta < 8 && value < base_value * 2 + 8)
-            continue;
-        entries.emplace_back(key, delta);
-    }
-
-    std::sort(entries.begin(), entries.end(), [](const auto &left, const auto &right) {
-        return left.second > right.second;
-    });
-
-    std::ostringstream out;
-    for (std::size_t i = 0; i < entries.size() && i < limit; ++i)
-    {
-        if (i != 0)
-            out << ", ";
-        out << hex64(entries[i].first) << "=+" << entries[i].second
-            << "(" << compute_shader_reflection_string(entries[i].first) << ")";
-    }
-    if (entries.empty())
-        out << "none";
-    return out.str();
-}
-
-template <typename Key>
-std::string positive_rate_delta_entries_string(
-    const std::unordered_map<Key, std::uint64_t> &current,
-    const SimilarityStats &current_stats,
-    const std::unordered_map<Key, std::uint64_t> &baseline,
-    const SimilarityStats &baseline_stats,
-    std::size_t limit)
-{
-    struct Entry
-    {
-        Key key;
-        double delta_rate = 0.0;
-        double current_rate = 0.0;
-        double baseline_rate = 0.0;
-    };
-
-    std::vector<Entry> entries;
-    for (const auto &[key, value] : current)
-    {
-        const auto it = baseline.find(key);
-        const std::uint64_t base_value = it == baseline.end() ? 0 : it->second;
-        const double current_rate = similarity_rate(value, current_stats);
-        const double baseline_rate = similarity_rate(base_value, baseline_stats);
-        if (current_rate <= baseline_rate)
-            continue;
-
-        const double delta_rate = current_rate - baseline_rate;
-        if (delta_rate < 1.0 && current_rate < baseline_rate * 2.0 + 1.0)
-            continue;
-        entries.push_back({ key, delta_rate, current_rate, baseline_rate });
-    }
-
-    std::sort(entries.begin(), entries.end(), [](const Entry &left, const Entry &right) {
-        return left.delta_rate > right.delta_rate;
-    });
-
-    std::ostringstream out;
-    out << std::fixed << std::setprecision(2);
-    for (std::size_t i = 0; i < entries.size() && i < limit; ++i)
-    {
-        if (i != 0)
-            out << ", ";
-        out << format_delta_key(entries[i].key)
-            << "=+" << entries[i].delta_rate << "/s"
-            << "(on=" << entries[i].current_rate << "/s base=" << entries[i].baseline_rate << "/s)";
-    }
-    if (entries.empty())
-        out << "none";
-    return out.str();
-}
-
-void write_similarity_diff_locked()
-{
-    const auto on_it = g_similarity_archives.find("FSR_ON");
-    if (on_it == g_similarity_archives.end())
-        return;
-
-    const std::filesystem::path diff_path = g_module_dir / L"Dx11FsrBridge.similarity.diff.txt";
-    std::ofstream out(diff_path, std::ios::trunc);
-    if (!out)
-        return;
-
-    const SimilarityStats &on = on_it->second;
-    out << "Dx11FsrBridge mode differential report\n";
-    out << "note=This compares recorded hotkey windows. It is intended to separate generic render-scale upscaling from FSR_ON-specific features.\n";
-    out << "note_rates=Rate-normalized fields should be preferred when recording window durations differ.\n";
-    out << "fsr_on_capture_duration_ms=" << similarity_duration_ms(on) << "\n";
-    out << "fsr_on_dispatch_count=" << on.dispatch_count << "\n";
-    out << "fsr_on_draw_count=" << on.draw_count << "\n";
-
-    const auto write_compare = [&](const char *baseline_label) {
-        const auto base_it = g_similarity_archives.find(baseline_label);
-        if (base_it == g_similarity_archives.end())
-            return;
-
-        const SimilarityStats &base = base_it->second;
-        out << "\n[FSR_ON minus " << baseline_label << "]\n";
-        out << "baseline_capture_duration_ms=" << similarity_duration_ms(base) << "\n";
-        out << "dispatch_delta=" << static_cast<std::int64_t>(on.dispatch_count) - static_cast<std::int64_t>(base.dispatch_count) << "\n";
-        out << "draw_delta=" << static_cast<std::int64_t>(on.draw_count) - static_cast<std::int64_t>(base.draw_count) << "\n";
-        out << std::fixed << std::setprecision(2);
-        out << "dispatch_rate_delta_per_second=" << similarity_rate(on.dispatch_count, on) - similarity_rate(base.dispatch_count, base) << "\n";
-        out << "draw_rate_delta_per_second=" << similarity_rate(on.draw_count, on) - similarity_rate(base.draw_count, base) << "\n";
-        out << std::defaultfloat;
-        out << "lowres_input_delta=" << static_cast<std::int64_t>(on.lowres_input_hits) - static_cast<std::int64_t>(base.lowres_input_hits) << "\n";
-        out << "fullres_output_delta=" << static_cast<std::int64_t>(on.fullres_output_hits) - static_cast<std::int64_t>(base.fullres_output_hits) << "\n";
-        out << "depth_input_delta=" << static_cast<std::int64_t>(on.depth_input_hits) - static_cast<std::int64_t>(base.depth_input_hits) << "\n";
-        out << "motion_input_delta=" << static_cast<std::int64_t>(on.motion_input_hits) - static_cast<std::int64_t>(base.motion_input_hits) << "\n";
-        out << "history_read_after_write_delta=" << static_cast<std::int64_t>(on.history_read_after_write_hits) - static_cast<std::int64_t>(base.history_read_after_write_hits) << "\n";
-        out << "temporal_chain_delta=" << static_cast<std::int64_t>(on.temporal_chain_hits) - static_cast<std::int64_t>(base.temporal_chain_hits) << "\n";
-        out << "cs_more_in_fsr_on=" << positive_delta_entries_string(on.cs_hash_counts, base.cs_hash_counts, 16) << "\n";
-        out << "cs_more_in_fsr_on_reflect=" << positive_compute_delta_entries_with_reflection(on.cs_hash_counts, base.cs_hash_counts, 16, false) << "\n";
-        out << "cs_2d_post_more_in_fsr_on=" << positive_compute_delta_entries_with_reflection(on.cs_hash_counts, base.cs_hash_counts, 16, true) << "\n";
-        out << "ps_more_in_fsr_on=" << positive_delta_entries_string(on.ps_hash_counts, base.ps_hash_counts, 16) << "\n";
-        out << "ps_rate_more_in_fsr_on=" << positive_rate_delta_entries_string(on.ps_hash_counts, on, base.ps_hash_counts, base, 20) << "\n";
-        out << "ps_post_more_in_fsr_on=" << positive_delta_entries_string(on.ps_post_hash_counts, base.ps_post_hash_counts, 20) << "\n";
-        out << "ps_post_rate_more_in_fsr_on=" << positive_rate_delta_entries_string(on.ps_post_hash_counts, on, base.ps_post_hash_counts, base, 20) << "\n";
-        out << "lowres_more_in_fsr_on=" << positive_delta_entries_string(on.lowres_candidates, base.lowres_candidates, 12) << "\n";
-        out << "fullres_more_in_fsr_on=" << positive_delta_entries_string(on.fullres_candidates, base.fullres_candidates, 12) << "\n";
-        out << "depth_more_in_fsr_on=" << positive_delta_entries_string(on.depth_candidates, base.depth_candidates, 12) << "\n";
-        out << "motion_more_in_fsr_on=" << positive_delta_entries_string(on.motion_candidates, base.motion_candidates, 12) << "\n";
-        out << "history_more_in_fsr_on=" << positive_delta_entries_string(on.resource_read_after_write_counts, base.resource_read_after_write_counts, 12) << "\n";
-        out << "cs_2d_post_contexts_more_in_fsr_on=" << positive_delta_entries_string(on.cs_2d_post_contexts, base.cs_2d_post_contexts, 20) << "\n";
-        out << "ps_post_contexts_more_in_fsr_on=" << positive_delta_entries_string(on.ps_post_contexts, base.ps_post_contexts, 30) << "\n";
-    };
-
-    write_compare("FSR_OFF");
-    write_compare("SMAA");
-}
-
-void maybe_write_similarity_report_locked()
-{
-    const ULONGLONG now = GetTickCount64();
-    if (g_similarity.last_report_tick != 0 && now - g_similarity.last_report_tick < g_config.similarity_report_interval_ms)
-        return;
-    g_similarity.last_report_tick = now;
-    write_similarity_report_locked();
-}
-
-void record_similarity_dispatch(UINT group_x, UINT group_y, UINT group_z)
-{
-    if (!g_config.enable_similarity_probe)
-        return;
-
-    DispatchState snapshot {};
-    {
-        std::lock_guard lock(g_state_mutex);
-        snapshot = g_state;
-    }
-
-    std::lock_guard lock(g_similarity_mutex);
-    SimilarityStats &stats = g_similarity;
-    note_similarity_event(stats);
-    stats.dispatch_count++;
-    stats.output_width = snapshot.backbuffer_width;
-    stats.output_height = snapshot.backbuffer_height;
-    if (snapshot.current_cs_hash != 0)
-        stats.cs_hash_counts[snapshot.current_cs_hash]++;
-    note_2d_post_context(stats, snapshot, group_x, group_y, group_z);
-
-    const std::string writer = "cs=" + hex64(snapshot.current_cs_hash) + " dispatch=" +
-        std::to_string(group_x) + "x" + std::to_string(group_y) + "x" + std::to_string(group_z);
-
-    for (const ResourceInfo &srv : snapshot.cs_srvs)
-    {
-        if (srv.resource_key == 0)
-            continue;
-        note_resource_read(stats, srv, "cs");
-        if (is_lowres_surface(srv, snapshot.backbuffer_width, snapshot.backbuffer_height))
-        {
-            stats.lowres_input_hits++;
-            increment_string_counter(stats.lowres_candidates, resource_signature(srv));
-        }
-        if (is_depth_like_format(srv.format))
-        {
-            stats.depth_input_hits++;
-            increment_string_counter(stats.depth_candidates, resource_signature(srv));
-        }
-        if (is_motion_like_format(srv.format) && is_lowres_surface(srv, snapshot.backbuffer_width, snapshot.backbuffer_height))
-        {
-            stats.motion_input_hits++;
-            increment_string_counter(stats.motion_candidates, resource_signature(srv));
-        }
-    }
-
-    for (const ResourceInfo &uav : snapshot.cs_uavs)
-    {
-        if (uav.resource_key == 0)
-            continue;
-        if (is_fullres_surface(uav, snapshot.backbuffer_width, snapshot.backbuffer_height))
-        {
-            stats.fullres_output_hits++;
-            increment_string_counter(stats.fullres_candidates, resource_signature(uav));
-        }
-        note_resource_write(stats, uav, writer);
-    }
-
-    for (const ResourceInfo &rtv : snapshot.rtvs)
-    {
-        if (rtv.resource_key == 0)
-            continue;
-        if (is_fullres_surface(rtv, snapshot.backbuffer_width, snapshot.backbuffer_height))
-        {
-            stats.fullres_output_hits++;
-            increment_string_counter(stats.fullres_candidates, resource_signature(rtv));
-        }
-        note_resource_write(stats, rtv, writer + " rtv");
-    }
-
-    if (snapshot.dsv.resource_key != 0)
-    {
-        stats.depth_input_hits++;
-        increment_string_counter(stats.depth_candidates, resource_signature(snapshot.dsv));
-    }
-
-    maybe_write_similarity_report_locked();
-}
-
-void record_similarity_draw(const char *kind, UINT element_count)
-{
-    const bool trace_target = g_config.trace_pixel_shader_draws &&
-        g_config.trace_pixel_shader_hash != 0 &&
-        g_current_ps_hash.load(std::memory_order_relaxed) == g_config.trace_pixel_shader_hash;
-    if (!g_config.enable_similarity_probe && !trace_target)
-        return;
-
-    DispatchState snapshot {};
-    {
-        std::lock_guard lock(g_state_mutex);
-        snapshot = g_state;
-    }
-
-    if (trace_target)
-        maybe_write_pixel_shader_trace(snapshot, kind, element_count);
-
-    if (!g_config.enable_similarity_probe)
-        return;
-
-    std::lock_guard lock(g_similarity_mutex);
-    SimilarityStats &stats = g_similarity;
-    note_similarity_event(stats);
-    stats.draw_count++;
-    stats.output_width = snapshot.backbuffer_width;
-    stats.output_height = snapshot.backbuffer_height;
-    if (snapshot.current_ps_hash != 0)
-        stats.ps_hash_counts[snapshot.current_ps_hash]++;
-    note_pixel_shader_post_context(stats, snapshot, kind, element_count);
-
-    const std::string writer = std::string(kind) + " ps=" + hex64(snapshot.current_ps_hash);
-
-    for (const ResourceInfo &srv : snapshot.ps_srvs)
-    {
-        if (srv.resource_key == 0)
-            continue;
-        note_resource_read(stats, srv, "ps");
-        if (is_lowres_surface(srv, snapshot.backbuffer_width, snapshot.backbuffer_height))
-        {
-            stats.lowres_input_hits++;
-            increment_string_counter(stats.lowres_candidates, resource_signature(srv));
-        }
-        if (is_depth_like_format(srv.format))
-        {
-            stats.depth_input_hits++;
-            increment_string_counter(stats.depth_candidates, resource_signature(srv));
-        }
-        if (is_motion_like_format(srv.format) && is_lowres_surface(srv, snapshot.backbuffer_width, snapshot.backbuffer_height))
-        {
-            stats.motion_input_hits++;
-            increment_string_counter(stats.motion_candidates, resource_signature(srv));
-        }
-    }
-
-    for (const ResourceInfo &rtv : snapshot.rtvs)
-    {
-        if (rtv.resource_key == 0)
-            continue;
-        if (is_fullres_surface(rtv, snapshot.backbuffer_width, snapshot.backbuffer_height))
-        {
-            stats.fullres_output_hits++;
-            increment_string_counter(stats.fullres_candidates, resource_signature(rtv));
-        }
-        note_resource_write(stats, rtv, writer);
-    }
-
-    if (snapshot.dsv.resource_key != 0)
-    {
-        stats.depth_input_hits++;
-        increment_string_counter(stats.depth_candidates, resource_signature(snapshot.dsv));
-    }
-
-    maybe_write_similarity_report_locked();
-}
-#endif // similarity 诊断系统（!DX11FSRBRIDGE_RELEASE_RUNTIME）
-
-bool is_relevant_surface(const ResourceInfo &info, std::uint32_t output_width, std::uint32_t output_height)
-{
-    if (info.width == 0 || info.height == 0 || output_width == 0 || output_height == 0)
-        return false;
-    if (info.width > output_width || info.height > output_height)
-        return false;
-    return info.width >= output_width / 4 || info.height >= output_height / 4;
-}
-
-void append_resource_list(std::ostringstream &out, const char *label, const auto &resources, std::uint32_t output_width, std::uint32_t output_height)
-{
-    bool wrote_any = false;
-    std::size_t emitted = 0;
-    for (std::size_t i = 0; i < resources.size() && emitted < 6; ++i)
-    {
-        const ResourceInfo &info = resources[i];
-        if (!is_relevant_surface(info, output_width, output_height))
-            continue;
-
-        if (!wrote_any)
-        {
-            out << " " << label << "=";
-            wrote_any = true;
-        }
-        else
-        {
-            out << ",";
-        }
-
-        out << i << ":" << info.width << "x" << info.height << "/f" << static_cast<std::uint32_t>(info.format);
-        ++emitted;
-    }
-}
-
-bool should_log_interesting_dispatch(UINT group_x, UINT group_y, UINT group_z)
-{
-    if (group_z != 1)
-        return false;
-
-    std::lock_guard lock(g_state_mutex);
-    const std::uint32_t output_width = g_state.backbuffer_width;
-    const std::uint32_t output_height = g_state.backbuffer_height;
-    if (output_width == 0 || output_height == 0)
-        return false;
-
-    for (const ResourceInfo &info : g_state.cs_srvs)
-    {
-        if (is_relevant_surface(info, output_width, output_height))
-            return true;
-    }
-    for (const ResourceInfo &info : g_state.cs_uavs)
-    {
-        if (is_relevant_surface(info, output_width, output_height))
-            return true;
-    }
-
-    return false;
-}
-
-void log_interesting_dispatch_details(UINT group_x, UINT group_y, UINT group_z)
-{
-    std::ostringstream signature;
-    std::ostringstream message;
-    {
-        std::lock_guard lock(g_state_mutex);
-        const std::uint64_t shader_identity = g_state.current_cs_hash != 0 ? g_state.current_cs_hash : g_state.current_cs_shader;
-        signature << hex64(shader_identity) << "|" << group_x << "x" << group_y << "x" << group_z
-                  << "|" << g_state.backbuffer_width << "x" << g_state.backbuffer_height;
-        message << "dispatch_detail cs=" << hex64(g_state.current_cs_shader)
-                << " cs_hash=" << hex64(g_state.current_cs_hash)
-                << " cs_size=" << g_state.current_cs_size
-                << " groups=" << group_x << "x" << group_y << "x" << group_z
-                << " output=" << g_state.backbuffer_width << "x" << g_state.backbuffer_height;
-
-        append_resource_list(message, "srv", g_state.cs_srvs, g_state.backbuffer_width, g_state.backbuffer_height);
-        append_resource_list(message, "uav", g_state.cs_uavs, g_state.backbuffer_width, g_state.backbuffer_height);
-        append_resource_list(message, "rtv", g_state.rtvs, g_state.backbuffer_width, g_state.backbuffer_height);
-        append_constant_buffer_list(message, "cb", g_state.cs_cbs);
-
-        for (const ResourceInfo &info : g_state.cs_srvs)
-        {
-            if (is_relevant_surface(info, g_state.backbuffer_width, g_state.backbuffer_height))
-                signature << "|s:" << info.width << "x" << info.height << "/" << static_cast<std::uint32_t>(info.format);
-        }
-        for (const ResourceInfo &info : g_state.cs_uavs)
-        {
-            if (is_relevant_surface(info, g_state.backbuffer_width, g_state.backbuffer_height))
-                signature << "|u:" << info.width << "x" << info.height << "/" << static_cast<std::uint32_t>(info.format);
-        }
-    }
-
-    bool should_emit = false;
-    bool phase_reset = false;
-    std::uint32_t phase = 0;
-    {
-        std::lock_guard lock(g_dispatch_signature_mutex);
-        const ULONGLONG now = GetTickCount64();
-        if (g_last_interesting_dispatch_tick != 0 && now >= g_last_interesting_dispatch_tick &&
-            now - g_last_interesting_dispatch_tick >= g_config.interesting_dispatch_phase_gap_ms)
-        {
-            g_dispatch_signature_counts.clear();
-            ++g_dispatch_phase;
-            phase_reset = true;
-        }
-        g_last_interesting_dispatch_tick = now;
-        phase = g_dispatch_phase;
-
-        if (g_dispatch_signature_counts.size() < g_config.interesting_dispatch_log_limit || g_dispatch_signature_counts.contains(signature.str()))
-        {
-            std::uint32_t &count = g_dispatch_signature_counts[signature.str()];
-            if (count < 2)
-            {
-                ++count;
-                should_emit = true;
-            }
-        }
-    }
-
-    if (phase_reset)
-        LOG_INFO(blog::cat::core, "dispatch_phase phase=" + std::to_string(phase));
-
-    if (should_emit)
-    {
-        const std::string prefix = "dispatch_detail";
-        std::string text = message.str();
-        if (text.starts_with(prefix))
-            text.insert(prefix.size(), " phase=" + std::to_string(phase));
-        LOG_INFO(blog::cat::core, text);
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-        update_osd_from_dispatch(phase, group_x, group_y, group_z);
-#endif
     }
 }
 
@@ -4478,128 +1964,6 @@ static bool caller_is_driver_or_overlay_module(void *caller_address)
     return false;
 }
 
-#if defined(DX11FSRBRIDGE_FG_DXGI_DIAGNOSTICS)
-std::string describe_dxgi_swapchain_device(IUnknown *device)
-{
-    if (device == nullptr)
-        return "null";
-
-    std::ostringstream out;
-    out << "ptr=" << hex64(reinterpret_cast<std::uintptr_t>(device));
-
-    ID3D12CommandQueue *queue = nullptr;
-    if (SUCCEEDED(device->QueryInterface(__uuidof(ID3D12CommandQueue), reinterpret_cast<void **>(&queue))) && queue != nullptr)
-    {
-        const D3D12_COMMAND_QUEUE_DESC desc = queue->GetDesc();
-        ID3D12Device *d3d12_device = nullptr;
-        const HRESULT device_hr = queue->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void **>(&d3d12_device));
-        out << " kind=d3d12_queue type=" << static_cast<unsigned>(desc.Type)
-            << " priority=" << desc.Priority
-            << " flags=" << hex32(static_cast<std::uint32_t>(desc.Flags))
-            << " node_mask=" << desc.NodeMask
-            << " get_device_hr=" << hex32(static_cast<std::uint32_t>(device_hr));
-        if (d3d12_device != nullptr)
-        {
-            const LUID luid = d3d12_device->GetAdapterLuid();
-            out << " adapter_luid=" << hex32(static_cast<std::uint32_t>(luid.HighPart))
-                << ":" << hex32(luid.LowPart);
-            d3d12_device->Release();
-        }
-        queue->Release();
-        return out.str();
-    }
-
-    ID3D12Device *d3d12_device = nullptr;
-    if (SUCCEEDED(device->QueryInterface(__uuidof(ID3D12Device), reinterpret_cast<void **>(&d3d12_device))) && d3d12_device != nullptr)
-    {
-        const LUID luid = d3d12_device->GetAdapterLuid();
-        out << " kind=d3d12_device adapter_luid=" << hex32(static_cast<std::uint32_t>(luid.HighPart))
-            << ":" << hex32(luid.LowPart);
-        d3d12_device->Release();
-        return out.str();
-    }
-
-    ID3D11Device *d3d11_device = nullptr;
-    if (SUCCEEDED(device->QueryInterface(__uuidof(ID3D11Device), reinterpret_cast<void **>(&d3d11_device))) && d3d11_device != nullptr)
-    {
-        out << " kind=d3d11_device feature_level=" << hex32(static_cast<std::uint32_t>(d3d11_device->GetFeatureLevel()))
-            << " creation_flags=" << hex32(d3d11_device->GetCreationFlags());
-        d3d11_device->Release();
-        return out.str();
-    }
-
-    return out.str() + " kind=unknown";
-}
-
-std::string describe_dxgi_swapchain_desc(const DXGI_SWAP_CHAIN_DESC1 *desc)
-{
-    if (desc == nullptr)
-        return "desc=null";
-
-    std::ostringstream out;
-    out << "size=" << desc->Width << "x" << desc->Height
-        << " format=" << static_cast<unsigned>(desc->Format)
-        << " sample=" << desc->SampleDesc.Count << "/" << desc->SampleDesc.Quality
-        << " usage=" << hex32(desc->BufferUsage)
-        << " buffers=" << desc->BufferCount
-        << " scaling=" << static_cast<unsigned>(desc->Scaling)
-        << " swap_effect=" << static_cast<unsigned>(desc->SwapEffect)
-        << " alpha=" << static_cast<unsigned>(desc->AlphaMode)
-        << " flags=" << hex32(desc->Flags)
-        << " stereo=" << (desc->Stereo ? 1 : 0);
-    return out.str();
-}
-
-std::string describe_dxgi_swapchain_desc(const DXGI_SWAP_CHAIN_DESC *desc)
-{
-    if (desc == nullptr)
-        return "desc=null";
-
-    std::ostringstream out;
-    out << "size=" << desc->BufferDesc.Width << "x" << desc->BufferDesc.Height
-        << " format=" << static_cast<unsigned>(desc->BufferDesc.Format)
-        << " refresh=" << desc->BufferDesc.RefreshRate.Numerator << "/" << desc->BufferDesc.RefreshRate.Denominator
-        << " sample=" << desc->SampleDesc.Count << "/" << desc->SampleDesc.Quality
-        << " usage=" << hex32(desc->BufferUsage)
-        << " buffers=" << desc->BufferCount
-        << " windowed=" << (desc->Windowed ? 1 : 0)
-        << " swap_effect=" << static_cast<unsigned>(desc->SwapEffect)
-        << " flags=" << hex32(desc->Flags)
-        << " output_window=" << hex64(reinterpret_cast<std::uintptr_t>(desc->OutputWindow));
-    return out.str();
-}
-
-std::string describe_dxgi_fullscreen_desc(const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *desc)
-{
-    if (desc == nullptr)
-        return "fullscreen=null";
-
-    std::ostringstream out;
-    out << "fullscreen_windowed=" << (desc->Windowed ? 1 : 0)
-        << " refresh=" << desc->RefreshRate.Numerator << "/" << desc->RefreshRate.Denominator
-        << " scanline=" << static_cast<unsigned>(desc->ScanlineOrdering)
-        << " scaling=" << static_cast<unsigned>(desc->Scaling);
-    return out.str();
-}
-
-std::string describe_dxgi_window(HWND hwnd)
-{
-    if (hwnd == nullptr)
-        return "hwnd=null";
-
-    RECT client {};
-    RECT window {};
-    GetClientRect(hwnd, &client);
-    GetWindowRect(hwnd, &window);
-    std::ostringstream out;
-    out << "hwnd=" << hex64(reinterpret_cast<std::uintptr_t>(hwnd))
-        << " client=" << (client.right - client.left) << "x" << (client.bottom - client.top)
-        << " window=" << (window.right - window.left) << "x" << (window.bottom - window.top)
-        << " style=" << hex64(static_cast<std::uint64_t>(GetWindowLongPtrW(hwnd, GWL_STYLE)))
-        << " exstyle=" << hex64(static_cast<std::uint64_t>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE)));
-    return out.str();
-}
-#endif
 
 const char *dxgi_format_name(DXGI_FORMAT format)
 {
@@ -4633,296 +1997,6 @@ std::string describe_dxgi_format(DXGI_FORMAT format)
     return std::to_string(static_cast<unsigned>(format)) + "/" + dxgi_format_name(format);
 }
 
-const char *color_space_name(DXGI_COLOR_SPACE_TYPE color_space)
-{
-    switch (color_space)
-    {
-    case DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709: return "RGB_FULL_G22_NONE_P709";
-    case DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709: return "RGB_FULL_G10_NONE_P709";
-    case DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709: return "RGB_STUDIO_G22_NONE_P709";
-    case DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P2020: return "RGB_STUDIO_G22_NONE_P2020";
-    case DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020: return "RGB_FULL_G2084_NONE_P2020";
-    case DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020: return "RGB_STUDIO_G2084_NONE_P2020";
-    case DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020: return "RGB_FULL_G22_NONE_P2020";
-    case DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020: return "YCBCR_STUDIO_GHLG_TOPLEFT_P2020";
-    case DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020: return "YCBCR_FULL_GHLG_TOPLEFT_P2020";
-    default: return "OTHER";
-    }
-}
-
-const char *hdr_metadata_type_name(DXGI_HDR_METADATA_TYPE type)
-{
-    switch (type)
-    {
-    case DXGI_HDR_METADATA_TYPE_NONE: return "NONE";
-    case DXGI_HDR_METADATA_TYPE_HDR10: return "HDR10";
-    default: return "OTHER";
-    }
-}
-
-DXGI_FORMAT shader_resource_view_format(ID3D11ShaderResourceView *view)
-{
-    if (view == nullptr)
-        return DXGI_FORMAT_UNKNOWN;
-    D3D11_SHADER_RESOURCE_VIEW_DESC desc {};
-    view->GetDesc(&desc);
-    return desc.Format;
-}
-
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-void set_osd_text(const std::wstring &text)
-{
-    if (!g_config.show_osd)
-        return;
-
-    {
-        std::lock_guard lock(g_osd_mutex);
-        g_osd_text = text;
-    }
-
-    HWND window = g_osd_window.load(std::memory_order_acquire);
-    if (window != nullptr)
-        InvalidateRect(window, nullptr, TRUE);
-}
-
-// OSD：显示桥内 FSR 路径的生效状态（用户据此确认当前运行模式与传输，
-// 悬浮文本窗口方式呈现，不干涉游戏画面——替代画面内版本标记）。
-static void update_osd_sdk234(std::uint64_t count, std::uint32_t rw, std::uint32_t rh,
-                              std::uint32_t dw, std::uint32_t dh)
-{
-    if (!g_config.show_osd)
-        return;
-    std::wostringstream out;
-    out << L"Dx11FsrBridge OSD\n";
-    out << L"FSR " << widen_ascii(ffx12::selected_version_name())
-        << L" ACTIVE  disp=" << count << L"\n";
-    {
-        bool on12 = false, gpu_only = false;
-        ffx12::interop_capabilities(on12, gpu_only);
-        const bool gpu_ready = ffx12::gpu_interop_ready();
-        out << L"transport=" << (on12 ? L"d3d11on12" : (gpu_ready ? L"gpu-shared(NT)" : L"cpu-staging"))
-            << (gpu_only ? L"  gpu_only" : L"") << L"\n";
-    }
-    out << L"render=" << rw << L"x" << rh << L"  display=" << dw << L"x" << dh << L"\n";
-    set_osd_text(out.str());
-}
-
-// OSD 悬浮窗跟随同进程游戏主窗口左上角，并强制置顶。
-// 解决无边框/串流（GameViewer）场景独立桌面窗口被游戏画面覆盖的问题。
-static void osd_anchor_to_game_window(HWND osd)
-{
-    if (osd == nullptr)
-        return;
-    HWND best = nullptr;
-    for (HWND w = GetTopWindow(nullptr); w != nullptr; w = GetWindow(w, GW_HWNDNEXT))
-    {
-        if (!IsWindowVisible(w))
-            continue;
-        DWORD pid = 0;
-        GetWindowThreadProcessId(w, &pid);
-        if (pid != GetCurrentProcessId())
-            continue;
-        wchar_t cls[64] {};
-        GetClassNameW(w, cls, 63);
-        if (wcscmp(cls, L"UnityWndClass") == 0)
-        {
-            best = w;
-            break;
-        }
-        if (best == nullptr)
-            best = w;
-    }
-    if (best == nullptr)
-        return;
-    RECT r {};
-    if (!GetWindowRect(best, &r))
-        return;
-    SetWindowPos(osd, HWND_TOPMOST, r.left + 12, r.top + 12, 0, 0,
-                 SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-}
-
-LRESULT CALLBACK osd_window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
-{
-    switch (message)
-    {
-    case WM_TIMER:
-        poll_mode_hotkeys();
-        osd_anchor_to_game_window(hwnd);
-        InvalidateRect(hwnd, nullptr, TRUE);
-        return 0;
-    case WM_PAINT:
-    {
-        PAINTSTRUCT ps {};
-        HDC dc = BeginPaint(hwnd, &ps);
-        RECT rect {};
-        GetClientRect(hwnd, &rect);
-
-        HBRUSH background = CreateSolidBrush(RGB(16, 18, 20));
-        FillRect(dc, &rect, background);
-        DeleteObject(background);
-
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, RGB(232, 238, 245));
-        HFONT font = CreateFontW(
-            18, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
-        HFONT old_font = static_cast<HFONT>(SelectObject(dc, font));
-
-        RECT text_rect { 12, 10, rect.right - 12, rect.bottom - 10 };
-        std::wstring text;
-        {
-            std::lock_guard lock(g_osd_mutex);
-            text = g_osd_text;
-        }
-        DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &text_rect, DT_LEFT | DT_TOP | DT_NOPREFIX | DT_WORDBREAK);
-
-        SelectObject(dc, old_font);
-        DeleteObject(font);
-        EndPaint(hwnd, &ps);
-        return 0;
-    }
-    case WM_DESTROY:
-        KillTimer(hwnd, 1);
-        PostQuitMessage(0);
-        return 0;
-    default:
-        return DefWindowProcW(hwnd, message, wparam, lparam);
-    }
-}
-
-DWORD WINAPI osd_thread_proc(LPVOID)
-{
-    const wchar_t *class_name = L"Dx11FsrBridgeOsdWindow";
-    WNDCLASSEXW wc {};
-    wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = osd_window_proc;
-    wc.hInstance = g_module;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.lpszClassName = class_name;
-    RegisterClassExW(&wc);
-
-    HWND hwnd = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW,
-        class_name,
-        L"Dx11FsrBridge OSD",
-        WS_POPUP,
-        24, 24, 560, 170,
-        nullptr,
-        nullptr,
-        g_module,
-        nullptr);
-
-    if (hwnd == nullptr)
-    {
-        UnregisterClassW(class_name, g_module);
-        return 0;
-    }
-
-    g_osd_window.store(hwnd, std::memory_order_release);
-    SetLayeredWindowAttributes(hwnd, 0, 220, LWA_ALPHA);
-    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    SetTimer(hwnd, 1, 250, nullptr);
-
-    MSG msg {};
-    while (g_osd_running && GetMessageW(&msg, nullptr, 0, 0) > 0)
-    {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-
-    g_osd_window.store(nullptr, std::memory_order_release);
-    if (IsWindow(hwnd))
-        DestroyWindow(hwnd);
-    UnregisterClassW(class_name, g_module);
-    return 0;
-}
-
-void start_osd()
-{
-    if (!g_config.show_osd || g_osd_running)
-        return;
-
-    g_osd_running = true;
-    g_osd_thread = CreateThread(nullptr, 0, osd_thread_proc, nullptr, 0, nullptr);
-    if (g_osd_thread == nullptr)
-        g_osd_running = false;
-}
-
-void update_osd_from_dispatch(std::uint32_t phase, UINT group_x, UINT group_y, UINT group_z)
-{
-    if (!g_config.show_osd)
-        return;
-
-    const std::vector<std::string> features = build_mode_features_from_state(group_x, group_y, group_z);
-    {
-        std::lock_guard lock(g_mode_mutex);
-        for (const std::string &feature : features)
-            add_limited_recent_feature(feature);
-        if (g_recording_mode != 0)
-        {
-            append_features_to_mode_sample_locked(g_recording_mode, features);
-            g_mode_status = L"正在记录 " + calibrated_mode_name(g_recording_mode) + L" 样本: " + std::to_wstring(g_mode_samples[g_recording_mode].size());
-        }
-    }
-    poll_mode_hotkeys();
-    const ModeMatch match = classify_current_mode();
-    std::wstring mode_status;
-    int recording_mode = 0;
-    {
-        std::lock_guard lock(g_mode_mutex);
-        mode_status = g_mode_status;
-        recording_mode = g_recording_mode;
-    }
-
-    std::uint64_t shader_hash = 0;
-    std::size_t shader_size = 0;
-    std::uint32_t output_width = 0;
-    std::uint32_t output_height = 0;
-    std::vector<BufferInfo> cbs;
-    {
-        std::lock_guard lock(g_state_mutex);
-        shader_hash = g_state.current_cs_hash;
-        shader_size = g_state.current_cs_size;
-        output_width = g_state.backbuffer_width;
-        output_height = g_state.backbuffer_height;
-        for (const BufferInfo &cb : g_state.cs_cbs)
-        {
-            if (cb.resource_key != 0 && cb.byte_width != 0)
-                cbs.push_back(cb);
-            if (cbs.size() >= 3)
-                break;
-        }
-    }
-
-    std::wostringstream out;
-    out << L"Dx11FsrBridge OSD\n";
-    out << L"当前模式: " << match.name << L"    匹配=" << match.score << L"/" << match.total << L"    phase=" << phase << L"\n";
-    out << L"输出分辨率: " << output_width << L"x" << output_height
-        << L"    dispatch=" << group_x << L"x" << group_y << L"x" << group_z << L"\n";
-    out << L"CS: " << widen_ascii(hex64(shader_hash)) << L"    size=" << shader_size << L"\n";
-    out << L"CB: ";
-    if (cbs.empty())
-    {
-        out << L"未捕获";
-    }
-    else
-    {
-        for (std::size_t i = 0; i < cbs.size(); ++i)
-        {
-            if (i != 0)
-                out << L" | ";
-            out << cbs[i].byte_width << L"/" << widen_ascii(hex64(cbs[i].last_update_hash));
-        }
-    }
-    out << L"\n" << mode_status;
-    if (recording_mode != 0)
-        out << L"    REC=" << calibrated_mode_name(recording_mode);
-    out << L"\nF7=FSR2开/停 F8=FSR2关/停 F9=SMAA/停 F10=清空全部";
-
-    set_osd_text(out.str());
-}
-#endif
 
 void load_config()
 {
@@ -4933,58 +2007,6 @@ void load_config()
     // 这里只给**保守初值**：在 [Log] 段解析完成前保持开启，避免早期日志被丢。
     g_config.enable_logging = true;
     g_logging_enabled.store(true, std::memory_order_relaxed);
-    g_config.dlssg_dxgi_workaround =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"DlssgDxgiWorkaround", -1, config_path.c_str());
-    // ---- 【诊断】HDR / 输出路径（native-LDR）/ D3D11On12 / 元数据抓取 整块 ----
-    // 归属判定（按"读取点 + 消费者"实证，不按名字猜）：
-    //   - `HdrEnvironmentProbe` / `HdrOutputDescProbe` / `HdrCompositeProbe*` 是**只读观测**，
-    //     源码注释本身就写着 "never changes the returned display state" ⇒ 纯诊断；
-    //   - `HdrSwapchainSpoof` / `HdrSwapchainForce` / `HdrOutputDescSpoof` / `HdrSdrToneMap*` /
-    //     `NativeLdr*` / `Dx11On12Swapchain` 是 "HDR / 输出路径" **实验装置**
-    //     （伪装 HDR 能力再压回 SDR、改写交换链格式），发布 ini 模板里**一个键都没有**；
-    //     发布的 HDR 通路是 `Ffx12Hdr` / `Ffx12PqChain` / `Ffx12NonLinear`，**不在本块内**；
-    //     ini 模板头部已把"HDR 与输出路径探针"划归**开发构建专属**；
-    //   - `CaptureMetadataOnly` 在读取点之外**没有任何消费者** ⇒ 幻影键 ⇒ 一并排除。
-    // ⇒ 整块只在诊断构建里读取；发布构建连键名字符串都不进产物。
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    g_config.hdr_swapchain_spoof =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"HdrSwapchainSpoof", 0, config_path.c_str()) != 0;
-    g_config.hdr_swapchain_force =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"HdrSwapchainForce", 0, config_path.c_str()) != 0;
-    g_config.hdr_environment_probe =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"HdrEnvironmentProbe", 0, config_path.c_str()) != 0;
-    g_config.hdr_output_desc_probe =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"HdrOutputDescProbe", 0, config_path.c_str()) != 0;
-    g_config.hdr_output_desc_spoof =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"HdrOutputDescSpoof", 0, config_path.c_str()) != 0;
-    g_config.native_ldr_swapchain_unorm =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"NativeLdrSwapchainUnorm", 0, config_path.c_str()) != 0;
-    g_config.dx11_on12_swapchain =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"Dx11On12Swapchain", 0, config_path.c_str()) != 0;
-    g_config.native_ldr_final_target_unorm =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"NativeLdrFinalTargetUnorm", 0, config_path.c_str()) != 0;
-    g_config.hdr_sdr_tone_map =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"HdrSdrToneMap", 0, config_path.c_str()) != 0;
-    g_config.hdr_sdr_tone_map_pq_input =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"HdrSdrToneMapPqInput", 1, config_path.c_str()) != 0;
-    g_config.hdr_sdr_tone_map_paper_white = std::clamp<std::uint32_t>(
-        static_cast<std::uint32_t>(GetPrivateProfileIntW(
-            L"Dx11FsrBridge", L"HdrSdrToneMapPaperWhite", 80, config_path.c_str())),
-        1u,
-        1000u);
-    g_config.hdr_sdr_tone_map_peak = std::clamp<std::uint32_t>(
-        static_cast<std::uint32_t>(GetPrivateProfileIntW(
-            L"Dx11FsrBridge", L"HdrSdrToneMapPeak", 100, config_path.c_str())),
-        1u,
-        10000u);
-    g_config.hdr_composite_probe =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"HdrCompositeProbe", 0, config_path.c_str()) != 0;
-    g_config.hdr_composite_probe_limit = std::clamp<std::uint32_t>(
-        static_cast<std::uint32_t>(GetPrivateProfileIntW(
-            L"Dx11FsrBridge", L"HdrCompositeProbeLimit", 32, config_path.c_str())),
-        1u,
-        512u);
-#endif // DX11FSRBRIDGE_ENABLE_DIAGNOSTICS（HDR / native-LDR / D3D11On12）
     // FSR2 输入纹理转储（诊断，默认关）。放在无条件区，避免被下面的 #if 吞掉。
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     fsr2dump::configure(config_path.c_str());
@@ -5054,14 +2076,6 @@ void load_config()
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxMvPrecisionUpgrade", 0, config_path.c_str()) != 0;
 #endif
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
-    // ⚠️ 2026-09-27：ini 键 `EnableFsr2GetProcAddressShim` 的读取点与
-    //   `Config::enable_fsr2_get_proc_address_shim` 字段**已删除** —— 它是**幻影键**：
-    //   读取点之外没有任何消费者（`fsr2_get_proc_address_shim_query_mask()` 走的是
-    //   `DX11FSRBRIDGE_SERVER_DEBUG_RUNTIME` 构建宏，与本 ini 键无关）⇒ 用户设了等于没设。
-    g_config.fsr2_translation_mode = static_cast<std::uint32_t>(
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2TranslationMode", 2, config_path.c_str()));
-    g_config.fsr2_mode2_on_demand_state =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2Mode2OnDemandState", 1, config_path.c_str()) != 0;
     g_config.fsr2_motion_vectors_jittered =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2MotionVectorsJittered", 0, config_path.c_str()) != 0;
     g_config.fsr2_positive_motion_vector_scale =
@@ -5073,23 +2087,6 @@ void load_config()
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2MotionVectorScaleMode", 1, config_path.c_str()) == 1;
     g_config.fsr2_use_reactive_mask =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2UseReactiveMask", 1, config_path.c_str()) != 0;
-    g_config.fsr2_use_transparency_mask =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2UseTransparencyMask", 0, config_path.c_str()) != 0;
-    g_config.fsr2_jitter_mode = static_cast<std::uint32_t>(
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2JitterMode", 3, config_path.c_str()));
-    // ⚠️ 2026-09-27：ini 键 `Fsr2Hdr10PqColor` 的读取点与字段**已删除**（幻影键：
-    //   声明 + 读取点之外无任何消费者）。
-    g_config.fsr2_use_native_exposure =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2UseNativeExposure", 1, config_path.c_str()) != 0;
-    // ⚠️ 2026-09-27：ini 键 `Fsr2FastMetadataCopy` 的读取点与字段**已删除**（幻影键同上）。
-    g_config.fsr2_compact_linear_output =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2CompactLinearOutput", 1, config_path.c_str()) != 0;
-    g_config.fsr2_lock_color_producer_shader =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2LockColorProducerShader", 1, config_path.c_str()) != 0;
-    g_config.fsr2_reset_on_color_path_change =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2ResetOnColorPathChange", 1, config_path.c_str()) != 0;
-    g_config.block_dx11_on12_upscalers =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"BlockDx11On12Upscalers", 0, config_path.c_str()) != 0;
     g_config.fsr2_family_skip =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2FamilySkip", 0, config_path.c_str()) != 0;
     g_config.fsr2_family_expire_ms = std::clamp<std::uint32_t>(
@@ -5101,17 +2098,6 @@ void load_config()
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2Il2CppHook", 0, config_path.c_str()) != 0;
     g_config.fsr2_il2cpp_skip_render =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2Il2CppSkipRender", 0, config_path.c_str()) != 0;
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    // 【诊断】相机/投影观测钩子（只读抓取游戏侧矩阵用于对照）——
-    // 发布的相机参数走**静态 ini 值**（Ffx12CameraNear / Ffx12CameraFar / Ffx12FovScale），
-    // 不依赖这三个钩子 ⇒ 归 B 组，只在诊断构建里读取。
-    g_config.ffx12_probe_camera =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12ProbeCamera", 0, config_path.c_str()) != 0;
-    g_config.ffx12_camera_hook =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12CameraHook", 0, config_path.c_str()) != 0;
-    g_config.ffx12_projection_hook =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12ProjectionHook", 0, config_path.c_str()) != 0;
-#endif
     // 【正式功能】透明队列抖动修复（TransparentJitter，默认 **1 = 修复生效**）。
     // ⚠️ 键名/段位必须与发布 ini 一致：段必须是 `[Dx11FsrBridge]`（放错段读不到，
     // 本项目踩过），且必须在**生产分支**读取（load_config 无条件执行，不受
@@ -5166,14 +2152,6 @@ void load_config()
     }
     g_config.ffx12 =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12", 0, config_path.c_str()) != 0;
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    g_config.ffx12_probe =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12Probe", 0, config_path.c_str()) != 0;
-#endif
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    g_config.optiscaler_bridge_probe =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"OptiScalerBridgeProbe", 0, config_path.c_str()) != 0;
-#endif
     g_config.ffx12_jitter_mode = static_cast<std::uint32_t>(
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12JitterMode", 3, config_path.c_str()));
     g_config.ffx12_depth_inverted =
@@ -5206,16 +2184,6 @@ void load_config()
     g_config.ffx12_reuse_same_generation =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12ReuseSameGeneration", 0,
                               config_path.c_str()) != 0;
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    // 【诊断】`Ffx12OutputMark`：源码注释即"输出标记（诊断：验证画面来源是否 ffx12）"，
-    // 且消费点 `ffx12::set_output_mark()` 本身就在 `!RELEASE_RUNTIME` 内
-    // ⇒ 发布构建里它连消费者都没有（幻影）⇒ 归 B 组。
-    g_config.ffx12_output_mark =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12OutputMark", 0, config_path.c_str()) != 0;
-#endif
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    ffx12::set_output_mark(g_config.ffx12_output_mark);
-#endif
     {
         wchar_t fov_buf[32] {};
         GetPrivateProfileStringW(L"Dx11FsrBridge", L"Ffx12FovScale", L"1.0", fov_buf,
@@ -5232,22 +2200,8 @@ void load_config()
         g_config.ffx12_camera_far = std::clamp<float>(std::wcstof(far_buf, nullptr), 10.0f, 100000.0f);
     }
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    // 键归属（此前两行都写同一个 setter，第一行被第二行覆盖，等于死代码）：
-    //   Ffx12DecodeTest       -> g_decode_test（输出标记/解码测试）
-    //   Ffx12MotionDecodeTest -> g_motion_decode_test（motion 解码单独测试）
-    // 两者是后端里两个独立标志，不要再让其中一个写两次。
-    ffx12::set_decode_test(
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12DecodeTest", 0, config_path.c_str()) != 0);
-    ffx12::set_motion_decode_test(
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12MotionDecodeTest", 0, config_path.c_str()) != 0);
     ffx12::set_debug_layer(
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12DebugLayer", 0, config_path.c_str()) != 0);
-#endif
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    // 【诊断】`Ffx12MotionDeadzone`：已实测**无效**的 motion 死区实验键
-    // （审查矩阵：102 轮实测 motion<0.0005UV 归零无效果）⇒ 归 B 组，不再进发布构建。
-    ffx12::set_motion_deadzone(
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12MotionDeadzone", 0, config_path.c_str()) != 0);
 #endif
     ffx12::set_depth_inverted(g_config.ffx12_depth_inverted);
     ffx12::set_decode_motion(g_config.ffx12_decode_motion);
@@ -5763,10 +2717,6 @@ void load_config()
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12SingleInstanceStrictMatch", 0, config_path.c_str()) != 0;
     // 后端侧同开关：池重建 / context 重建留痕（默认关；见 Ffx12Backend.h 的说明）
     ffx12::set_instance_diag(g_config.ffx12_single_instance_diag);
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    ffx12::set_dump_frames(static_cast<std::uint32_t>(
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12DumpFrames", 0, config_path.c_str())));
-#endif
     {
         wchar_t ver_buf[32] {};
         // 默认请求最高版本前缀（4.x）——provider 的 GET_VERSIONS 按 GPU
@@ -5775,20 +2725,6 @@ void load_config()
                                  static_cast<DWORD>(std::size(ver_buf)), config_path.c_str());
         ffx12::set_sdk_version(narrow(ver_buf).c_str());
     }
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    // 【诊断】像素着色器 dump（把 .cso 落盘）。消费者 `dump_pixel_shader_bytecode` /
-    // `dump_vertex_shader_bytecode` 本身都在 `!RELEASE_RUNTIME` 内 ⇒ 归 B 组。
-    // 诊断 shader dump 也必须在 RELEASE 分支读取（非 RELEASE 分支的读取不生效）
-    g_config.dump_pixel_shaders = GetPrivateProfileIntW(L"Dx11FsrBridge", L"DumpPixelShaders", 0, config_path.c_str()) != 0;
-#endif
-    // 后端输出读回采样（诊断，默认关）。开启会引入同步 GPU 等待 → 掉帧，仅排查用。
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    // 【诊断】`Ffx12ReadbackProbes`：**本项目唯一持续 GPU 同步读回点**
-    // （Begin/End + GetData；源码注释即"开启会引入同步 GPU 等待 → 掉帧，仅排查用"）
-    // ⇒ 归 B 组，发布构建整块不参与编译。
-    g_config.ffx12_readback_probes =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12ReadbackProbes", 0, config_path.c_str()) != 0;
-#endif
     // ⚠️ Fsr2FastStateTracking —— 生产构建下**必须读**，且默认开启（=1）。
     //
     // 该键门控的是**状态镜像钩子的整体旁路**，共 11 处：
@@ -5806,59 +2742,15 @@ void load_config()
     // 默认值取 1：这是该开关的设计意图（学到目标后旁路），也是发布配置期望的行为。
     g_config.fsr2_fast_state_tracking =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2FastStateTracking", 1, config_path.c_str()) != 0;
-    // ---- 【诊断束】呈现探针 / 着色器与纹理追踪 / 像素着色器替换 ----
-    // 归属判定（读取点 + 消费者）：
-    //   - `Ffx12PresentProbe` 只 LOG present 参数与帧间隔（源码注释：仅记录）；
-    //   - `TracePixelShaderDraws` + `PixelShaderTraceLimit` + `TargetPixelShaderHash` +
-    //     `PixelShaderReplacementMode` + `DumpPixelShaders` 是同一支"目标 PS 追踪/替换"实验
-    //     （消费者只写 JSON 追踪流与替换 shader，不参与发布通路）；
-    //   - `TraceTextureCreates` + `TextureTrace*`（热键触发的限时纹理创建追踪）同理。
-    // ⇒ 整束归 B 组，只在诊断构建里读取。
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     // Present 参数/帧间隔诊断（默认关）。仅记录 sync_interval/flags/帧间隔/前台状态。
     g_config.ffx12_present_probe =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12PresentProbe", 0, config_path.c_str()) != 0;
-    g_config.trace_pixel_shader_draws =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"TracePixelShaderDraws", 0, config_path.c_str()) != 0;
-    // 纹理创建追踪（热键触发的限时追踪）
-    g_config.trace_texture_creates =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"TraceTextureCreates", 0, config_path.c_str()) != 0;
-    g_config.texture_trace_hotkey = static_cast<std::uint32_t>(
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"TextureTraceHotkey", VK_F11, config_path.c_str()));
-    g_config.texture_trace_duration_ms = static_cast<std::uint32_t>(std::max<INT>(
-        1, GetPrivateProfileIntW(L"Dx11FsrBridge", L"TextureTraceDurationMs", 10000, config_path.c_str())));
-    g_config.texture_trace_limit = static_cast<std::uint32_t>(std::max<INT>(
-        1, GetPrivateProfileIntW(L"Dx11FsrBridge", L"TextureTraceLimit", 128, config_path.c_str())));
-    // 像素着色器替换（target hash 为 16 进制字符串）
-    {
-        wchar_t hash_buf[32] {};
-        GetPrivateProfileStringW(L"Dx11FsrBridge", L"TargetPixelShaderHash", L"78057A29AF6C2D99", hash_buf,
-                                 static_cast<DWORD>(std::size(hash_buf)), config_path.c_str());
-        wchar_t *hash_end = nullptr;
-        const unsigned long long parsed = std::wcstoull(hash_buf, &hash_end, 16);
-        if (hash_end != hash_buf)
-            g_config.target_pixel_shader_hash = parsed;
-        g_config.pixel_shader_replacement_mode = static_cast<std::uint32_t>(
-            GetPrivateProfileIntW(L"Dx11FsrBridge", L"PixelShaderReplacementMode", 0, config_path.c_str()));
-    }
-    g_config.pixel_shader_trace_limit = static_cast<std::uint32_t>(std::max<INT>(
-        1, GetPrivateProfileIntW(L"Dx11FsrBridge", L"PixelShaderTraceLimit", 512, config_path.c_str())));
-#endif // DX11FSRBRIDGE_ENABLE_DIAGNOSTICS（呈现探针 / PS+纹理追踪 / PS 替换）
+#endif
     // FSR2 锐化：**此前只在非 RELEASE 分支读取**，导致 sdk_in.enable_sharpening 那处
     // "日志撒谎修复"在生产里拿到的永远是默认 0 —— 等于该功能从未生效。
     g_config.fsr2_sharpness_percent = static_cast<std::uint32_t>(std::clamp<INT>(
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2SharpnessPercent", 0, config_path.c_str()), 0, 100));
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    // ---- 【诊断束】色彩产出者追踪 / 早输出探针（`Fsr2GpuTiming` 整支已按死代码删除）----
-    //   - `Fsr2TraceColorProducers`：色彩产出者写历史追踪（F6 手动落盘）；
-    //   - `Fsr2EarlyOutputProbe(+Frames)`：早输出探针。
-    g_config.fsr2_trace_color_producers =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2TraceColorProducers", 0, config_path.c_str()) != 0;
-    g_config.fsr2_early_output_probe =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2EarlyOutputProbe", 0, config_path.c_str()) != 0;
-    g_config.fsr2_early_output_probe_frames = static_cast<std::uint32_t>(std::max<INT>(
-        1, GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2EarlyOutputProbeFrames", 60, config_path.c_str())));
-#endif // DX11FSRBRIDGE_ENABLE_DIAGNOSTICS（色彩产出者追踪 / 早输出探针）
     {
         wchar_t buf[520] {};
         GetPrivateProfileStringW(L"Dx11FsrBridge", L"Ffx12DllPath", L"", buf,
@@ -6091,30 +2983,11 @@ void load_config()
     g_config.render_scale_menu =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"RenderScaleMenu", 1, config_path.c_str()) != 0;
 #endif
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    g_config.show_osd = GetPrivateProfileIntW(L"Dx11FsrBridge", L"ShowOSD", 0, config_path.c_str()) != 0;
-#endif
     g_config.ffx12_feature_fallback =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12FeatureFallback", 1, config_path.c_str()) != 0;
     // ⚠️ 2026-09-27：ini 键 `AssumePhaseOrder` 的读取点与字段**已删除**，同时删除其
     //   唯一（死）消费者 `mode_name_for_phase()` —— 该函数全仓没有任何调用点，
     //   读到的值不改变任何行为（幻影键）。
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    g_config.enable_similarity_probe = GetPrivateProfileIntW(L"Dx11FsrBridge", L"EnableSimilarityProbe", 0, config_path.c_str()) != 0;
-    g_config.reset_similarity_on_recording = GetPrivateProfileIntW(L"Dx11FsrBridge", L"ResetSimilarityOnRecording", 1, config_path.c_str()) != 0;
-#endif
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    // 【诊断束】候选上限 + 有趣 dispatch 的日志节流参数。
-    //   - `CandidateLimitPerFrame`：唯一消费者是 `maybe_track_fsr2_color_candidate`
-    //     （每帧候选记录上限），消费者本身与色彩产出者追踪同属诊断观测；
-    //   - `InterestingDispatch*`：只控制"有趣 dispatch"日志的条数与相位间隔 ⇒ 日志节流参数。
-    g_config.candidate_limit_per_frame = static_cast<std::uint32_t>(GetPrivateProfileIntW(L"Dx11FsrBridge", L"CandidateLimitPerFrame", 64, config_path.c_str()));
-    g_config.interesting_dispatch_log_limit = static_cast<std::uint32_t>(GetPrivateProfileIntW(L"Dx11FsrBridge", L"InterestingDispatchLogLimit", 256, config_path.c_str()));
-    g_config.interesting_dispatch_phase_gap_ms = static_cast<std::uint32_t>(GetPrivateProfileIntW(L"Dx11FsrBridge", L"InterestingDispatchPhaseGapMs", 1500, config_path.c_str()));
-#endif
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    g_config.similarity_report_interval_ms = static_cast<std::uint32_t>(GetPrivateProfileIntW(L"Dx11FsrBridge", L"SimilarityReportIntervalMs", 2000, config_path.c_str()));
-#endif
     wchar_t label_buffer[128] {};
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     GetPrivateProfileStringW(L"Dx11FsrBridge", L"RunLabel", L"", label_buffer, static_cast<DWORD>(std::size(label_buffer)), config_path.c_str());
@@ -6148,17 +3021,7 @@ void load_config()
 
 bool process_matches()
 {
-    if (!g_config.enabled)
-        return false;
-    if (g_config.target_process_id != 0 && GetCurrentProcessId() != g_config.target_process_id)
-        return false;
-    if (!g_config.target_process_name.empty())
-    {
-        std::wstring current = current_process_name();
-        if (_wcsicmp(current.c_str(), g_config.target_process_name.c_str()) != 0)
-            return false;
-    }
-    return true;
+    return g_config.enabled;
 }
 
 bool read_resource_info(ID3D11View *view, const wchar_t *kind, ResourceInfo &out_info); // 定义见下（cached 版本在其后调用）
@@ -6277,511 +3140,7 @@ bool safe_read_resource_info_counted(ID3D11View *view, const wchar_t *kind, Reso
 }
 
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
-std::uint32_t format_bytes_per_pixel(DXGI_FORMAT format)
-{
-    switch (format)
-    {
-    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
-    case DXGI_FORMAT_R16G16B16A16_FLOAT:
-    case DXGI_FORMAT_R16G16B16A16_UNORM:
-    case DXGI_FORMAT_R16G16B16A16_UINT:
-    case DXGI_FORMAT_R16G16B16A16_SNORM:
-    case DXGI_FORMAT_R16G16B16A16_SINT:
-        return 8;
-    case DXGI_FORMAT_R32G32B32A32_TYPELESS:
-    case DXGI_FORMAT_R32G32B32A32_FLOAT:
-    case DXGI_FORMAT_R32G32B32A32_UINT:
-    case DXGI_FORMAT_R32G32B32A32_SINT:
-        return 16;
-    case DXGI_FORMAT_R32G8X24_TYPELESS:
-    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
-    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
-        return 8;
-    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
-    case DXGI_FORMAT_R10G10B10A2_UNORM:
-    case DXGI_FORMAT_R10G10B10A2_UINT:
-    case DXGI_FORMAT_R11G11B10_FLOAT:
-    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-    case DXGI_FORMAT_R8G8B8A8_UNORM:
-    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-    case DXGI_FORMAT_R8G8B8A8_UINT:
-    case DXGI_FORMAT_R8G8B8A8_SNORM:
-    case DXGI_FORMAT_R8G8B8A8_SINT:
-    case DXGI_FORMAT_R32_TYPELESS:
-    case DXGI_FORMAT_D32_FLOAT:
-    case DXGI_FORMAT_R32_FLOAT:
-    case DXGI_FORMAT_R32_UINT:
-    case DXGI_FORMAT_R32_SINT:
-        return 4;
-    case DXGI_FORMAT_R8G8_TYPELESS:
-    case DXGI_FORMAT_R8G8_UNORM:
-    case DXGI_FORMAT_R8G8_UINT:
-    case DXGI_FORMAT_R8G8_SNORM:
-    case DXGI_FORMAT_R8G8_SINT:
-    case DXGI_FORMAT_R16_TYPELESS:
-    case DXGI_FORMAT_R16_FLOAT:
-    case DXGI_FORMAT_D16_UNORM:
-    case DXGI_FORMAT_R16_UNORM:
-    case DXGI_FORMAT_R16_UINT:
-    case DXGI_FORMAT_R16_SNORM:
-    case DXGI_FORMAT_R16_SINT:
-        return 2;
-    case DXGI_FORMAT_R8_TYPELESS:
-    case DXGI_FORMAT_R8_UNORM:
-    case DXGI_FORMAT_R8_UINT:
-    case DXGI_FORMAT_R8_SNORM:
-    case DXGI_FORMAT_R8_SINT:
-        return 1;
-    default:
-        return 0;
-    }
-}
-
-bool dump_fsr2_input_texture(
-    ID3D11DeviceContext *context,
-    ID3D11ShaderResourceView *view,
-    UINT slot,
-    const std::wstring &file_stem = {})
-{
-    if (context == nullptr || view == nullptr)
-        return false;
-
-    D3D11_SHADER_RESOURCE_VIEW_DESC view_desc {};
-    view->GetDesc(&view_desc);
-    if (view_desc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D)
-    {
-        LOG_DEBUG(blog::cat::upscale, "fsr2_input_dump_unsupported slot=" + std::to_string(slot) +
-            " view_dimension=" + std::to_string(static_cast<std::uint32_t>(view_desc.ViewDimension)));
-        return false;
-    }
-
-    ID3D11Resource *resource = nullptr;
-    view->GetResource(&resource);
-    if (resource == nullptr)
-        return false;
-
-    ID3D11Texture2D *texture = nullptr;
-    const HRESULT query_result = resource->QueryInterface(
-        __uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&texture));
-    resource->Release();
-    if (FAILED(query_result) || texture == nullptr)
-        return false;
-
-    D3D11_TEXTURE2D_DESC source_desc {};
-    texture->GetDesc(&source_desc);
-    const UINT source_mip = view_desc.Texture2D.MostDetailedMip;
-    const std::uint32_t width = std::max(1u, source_desc.Width >> source_mip);
-    const std::uint32_t height = std::max(1u, source_desc.Height >> source_mip);
-    const std::uint32_t bytes_per_pixel = format_bytes_per_pixel(source_desc.Format);
-    if (bytes_per_pixel == 0 || source_desc.SampleDesc.Count != 1)
-    {
-        LOG_DEBUG(blog::cat::upscale, "fsr2_input_dump_unsupported slot=" + std::to_string(slot) +
-            " resource_format=" + std::to_string(static_cast<std::uint32_t>(source_desc.Format)) +
-            " view_format=" + std::to_string(static_cast<std::uint32_t>(view_desc.Format)) +
-            " samples=" + std::to_string(source_desc.SampleDesc.Count));
-        texture->Release();
-        return false;
-    }
-
-    D3D11_TEXTURE2D_DESC staging_desc {};
-    staging_desc.Width = width;
-    staging_desc.Height = height;
-    staging_desc.MipLevels = 1;
-    staging_desc.ArraySize = 1;
-    staging_desc.Format = source_desc.Format;
-    staging_desc.SampleDesc.Count = 1;
-    staging_desc.Usage = D3D11_USAGE_STAGING;
-    staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-
-    ID3D11Device *device = nullptr;
-    context->GetDevice(&device);
-    ID3D11Texture2D *staging = nullptr;
-    HRESULT result = device != nullptr ? device->CreateTexture2D(&staging_desc, nullptr, &staging) : E_POINTER;
-    if (device != nullptr)
-        device->Release();
-    if (FAILED(result) || staging == nullptr)
-    {
-        LOG_DEBUG(blog::cat::upscale, "fsr2_input_dump_create_failed slot=" + std::to_string(slot) +
-            " hr=" + std::to_string(static_cast<long>(result)));
-        texture->Release();
-        return false;
-    }
-
-    const UINT source_subresource = D3D11CalcSubresource(source_mip, 0, source_desc.MipLevels);
-    context->CopySubresourceRegion(staging, 0, 0, 0, 0, texture, source_subresource, nullptr);
-    texture->Release();
-
-    D3D11_MAPPED_SUBRESOURCE mapped {};
-    result = context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped);
-    if (FAILED(result))
-    {
-        LOG_DEBUG(blog::cat::upscale, "fsr2_input_dump_map_failed slot=" + std::to_string(slot) +
-            " hr=" + std::to_string(static_cast<long>(result)));
-        staging->Release();
-        return false;
-    }
-
-    const std::filesystem::path dump_dir = g_module_dir / L"Dx11FsrBridge.inputs";
-    std::error_code directory_error;
-    std::filesystem::create_directories(dump_dir, directory_error);
-    const std::wstring output_stem = file_stem.empty()
-        ? L"t" + std::to_wstring(slot)
-        : file_stem;
-    const std::filesystem::path raw_path = dump_dir / (output_stem + L".raw");
-    std::ofstream raw(raw_path, std::ios::binary | std::ios::trunc);
-    const std::size_t row_bytes = static_cast<std::size_t>(width) * bytes_per_pixel;
-    if (raw)
-    {
-        for (std::uint32_t y = 0; y < height; ++y)
-        {
-            const auto *row = static_cast<const std::uint8_t *>(mapped.pData) +
-                static_cast<std::size_t>(y) * mapped.RowPitch;
-            raw.write(reinterpret_cast<const char *>(row), row_bytes);
-        }
-    }
-    context->Unmap(staging, 0);
-    staging->Release();
-
-    const std::filesystem::path json_path = dump_dir / (output_stem + L".json");
-    std::ofstream metadata(json_path, std::ios::trunc);
-    if (metadata)
-    {
-        metadata << "{\"name\":\"" << narrow(output_stem) << "\""
-            << ",\"slot\":" << slot
-            << ",\"width\":" << width
-            << ",\"height\":" << height
-            << ",\"resource_format\":" << static_cast<std::uint32_t>(source_desc.Format)
-            << ",\"view_format\":" << static_cast<std::uint32_t>(view_desc.Format)
-            << ",\"bytes_per_pixel\":" << bytes_per_pixel
-            << ",\"row_bytes\":" << row_bytes << "}";
-    }
-
-    LOG_DEBUG(blog::cat::upscale, "fsr2_input_dumped slot=" + std::to_string(slot) +
-        " name=" + narrow(output_stem) +
-        " size=" + std::to_string(width) + "x" + std::to_string(height) +
-        " resource_format=" + std::to_string(static_cast<std::uint32_t>(source_desc.Format)) +
-        " view_format=" + std::to_string(static_cast<std::uint32_t>(view_desc.Format)) +
-        " bytes_per_pixel=" + std::to_string(bytes_per_pixel));
-    return raw.good();
-}
-
-bool dump_fsr2_render_target_texture(
-    ID3D11DeviceContext *context,
-    ID3D11RenderTargetView *render_target,
-    UINT slot,
-    const std::wstring &file_stem = {})
-{
-    if (context == nullptr || render_target == nullptr)
-        return false;
-
-    D3D11_RENDER_TARGET_VIEW_DESC render_target_desc {};
-    render_target->GetDesc(&render_target_desc);
-    if (render_target_desc.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D)
-    {
-        LOG_DEBUG(blog::cat::upscale, "fsr2_output_dump_unsupported slot=" + std::to_string(slot) +
-            " view_dimension=" +
-            std::to_string(static_cast<std::uint32_t>(render_target_desc.ViewDimension)));
-        return false;
-    }
-
-    ID3D11Resource *resource = nullptr;
-    render_target->GetResource(&resource);
-    if (resource == nullptr)
-        return false;
-
-    ID3D11Texture2D *texture = nullptr;
-    const HRESULT query_result = resource->QueryInterface(
-        __uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&texture));
-    resource->Release();
-    if (FAILED(query_result) || texture == nullptr)
-        return false;
-
-    D3D11_TEXTURE2D_DESC texture_desc {};
-    texture->GetDesc(&texture_desc);
-    D3D11_SHADER_RESOURCE_VIEW_DESC shader_resource_desc {};
-    shader_resource_desc.Format = render_target_desc.Format;
-    shader_resource_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-    shader_resource_desc.Texture2D.MostDetailedMip = render_target_desc.Texture2D.MipSlice;
-    shader_resource_desc.Texture2D.MipLevels = 1;
-
-    ID3D11Device *device = nullptr;
-    context->GetDevice(&device);
-    ID3D11ShaderResourceView *view = nullptr;
-    const HRESULT create_result = device != nullptr
-        ? device->CreateShaderResourceView(texture, &shader_resource_desc, &view)
-        : E_POINTER;
-    if (device != nullptr)
-        device->Release();
-    texture->Release();
-    if (FAILED(create_result) || view == nullptr)
-    {
-        LOG_DEBUG(blog::cat::upscale, "fsr2_output_dump_view_failed slot=" + std::to_string(slot) +
-            " hr=" + std::to_string(static_cast<long>(create_result)));
-        return false;
-    }
-
-    const bool dumped = dump_fsr2_input_texture(context, view, slot, file_stem);
-    view->Release();
-    return dumped;
-}
-
-bool write_fsr2_constant_buffer_dump(
-    const std::uint8_t *data,
-    std::size_t size,
-    std::uint64_t resource_key,
-    const char *source)
-{
-    const std::filesystem::path dump_dir = g_module_dir / L"Dx11FsrBridge.inputs";
-    std::error_code directory_error;
-    std::filesystem::create_directories(dump_dir, directory_error);
-
-    const std::filesystem::path raw_path = dump_dir / L"cb0.raw";
-    std::ofstream raw(raw_path, std::ios::binary | std::ios::trunc);
-    if (raw)
-        raw.write(reinterpret_cast<const char *>(data), static_cast<std::streamsize>(size));
-
-    const std::filesystem::path json_path = dump_dir / L"cb0.json";
-    std::ofstream metadata(json_path, std::ios::trunc);
-    if (metadata)
-    {
-        metadata << "{\"byte_count\":" << size
-            << ",\"float_count\":" << size / sizeof(float)
-            << ",\"source\":\"" << source << "\"}";
-    }
-
-    LOG_DEBUG(blog::cat::upscale, "fsr2_input_dumped_cb0 bytes=" + std::to_string(size) +
-        " resource=" + hex64(resource_key) + " source=" + source);
-    return raw.good();
-}
-
-bool dump_fsr2_constant_buffer(std::uint64_t resource_key)
-{
-    const std::vector<std::uint8_t> snapshot = lookup_buffer_snapshot(resource_key);
-    if (snapshot.empty())
-    {
-        LOG_DEBUG(blog::cat::upscale, "fsr2_input_dump_cb0_missing resource=" + hex64(resource_key));
-        return false;
-    }
-    return write_fsr2_constant_buffer_dump(
-        snapshot.data(), snapshot.size(), resource_key, "cpu_snapshot");
-}
-
-bool dump_fsr2_bound_constant_buffer(
-    ID3D11DeviceContext *context,
-    ID3D11Buffer *constant_buffer)
-{
-    if (context == nullptr || constant_buffer == nullptr)
-        return false;
-
-    D3D11_BUFFER_DESC source_desc {};
-    constant_buffer->GetDesc(&source_desc);
-
-    D3D11_BUFFER_DESC staging_desc {};
-    staging_desc.ByteWidth = source_desc.ByteWidth;
-    staging_desc.Usage = D3D11_USAGE_STAGING;
-    staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-
-    ID3D11Device *device = nullptr;
-    context->GetDevice(&device);
-    ID3D11Buffer *staging = nullptr;
-    HRESULT result = device != nullptr ? device->CreateBuffer(&staging_desc, nullptr, &staging) : E_POINTER;
-    if (device != nullptr)
-        device->Release();
-    if (FAILED(result) || staging == nullptr)
-    {
-        LOG_DEBUG(blog::cat::upscale, "fsr2_input_dump_cb0_create_failed bytes=" + std::to_string(source_desc.ByteWidth) +
-            " hr=" + std::to_string(static_cast<long>(result)));
-        return false;
-    }
-
-    context->CopyResource(staging, constant_buffer);
-    D3D11_MAPPED_SUBRESOURCE mapped {};
-    result = context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped);
-    if (FAILED(result))
-    {
-        LOG_DEBUG(blog::cat::upscale, "fsr2_input_dump_cb0_map_failed bytes=" + std::to_string(source_desc.ByteWidth) +
-            " hr=" + std::to_string(static_cast<long>(result)));
-        staging->Release();
-        return false;
-    }
-
-    const std::uint64_t resource_key = reinterpret_cast<std::uint64_t>(constant_buffer);
-    const bool dumped = write_fsr2_constant_buffer_dump(
-        static_cast<const std::uint8_t *>(mapped.pData),
-        source_desc.ByteWidth,
-        resource_key,
-        "gpu_readback");
-    context->Unmap(staging, 0);
-    staging->Release();
-    return dumped;
-}
-
-void maybe_dump_color_candidate_inputs(ID3D11DeviceContext *context, UINT element_count)
-{
-    if (context == nullptr || element_count != 3 || (GetAsyncKeyState(VK_F6) & 0x8000) == 0)
-    {
-        return;
-    }
-    const std::optional<Fsr2DynamicColorTarget> target = match_fsr2_dynamic_color_producer();
-    if (!target ||
-        g_fsr2_candidate_producer_output_resource.load(std::memory_order_acquire) != target->resource_key ||
-        g_fsr2_color_candidate_dumped.exchange(true, std::memory_order_relaxed))
-    {
-        return;
-    }
-
-    std::array<ID3D11ShaderResourceView *, 7> views {};
-    context->PSGetShaderResources(0, static_cast<UINT>(views.size()), views.data());
-    ResourceInfo candidate_color {};
-    read_resource_info(views[0], L"fsr2_color_candidate", candidate_color);
-    if (views[0] != nullptr)
-    {
-        views[0]->AddRef();
-        std::lock_guard lock(g_fsr2_candidate_color_view_mutex);
-        if (g_fsr2_candidate_color_view != nullptr)
-            g_fsr2_candidate_color_view->Release();
-        g_fsr2_candidate_color_view = views[0];
-    }
-    for (UINT slot = 0; slot < views.size(); ++slot)
-    {
-        dump_fsr2_input_texture(context, views[slot], slot);
-        if (views[slot] != nullptr)
-            views[slot]->Release();
-    }
-
-    ID3D11Buffer *constant_buffer = nullptr;
-    context->PSGetConstantBuffers(0, 1, &constant_buffer);
-    if (constant_buffer != nullptr)
-    {
-        if (!dump_fsr2_bound_constant_buffer(context, constant_buffer))
-        {
-            const BufferInfo info = lookup_buffer_info(constant_buffer);
-            dump_fsr2_constant_buffer(info.resource_key);
-        }
-        constant_buffer->Release();
-    }
-    else
-    {
-        LOG_DEBUG(blog::cat::upscale, "fsr2_input_dump_cb0_unbound");
-    }
-    g_fsr2_candidate_color_resource.store(candidate_color.resource_key, std::memory_order_relaxed);
-    g_fsr2_candidate_sequence.store(g_color_source_sequence.load(std::memory_order_relaxed), std::memory_order_relaxed);
-    g_fsr2_same_frame_capture_pending.store(true, std::memory_order_release);
-    g_fsr2_early_output_probe_frames_remaining.store(
-        g_config.fsr2_early_output_probe ? g_config.fsr2_early_output_probe_frames : 0,
-        std::memory_order_release);
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    maybe_dump_color_source_history(context, candidate_color.resource_key);
-#endif
-    LOG_DEBUG(blog::cat::upscale, "fsr2_color_candidate_dumped shader=" +
-        hex64(g_current_ps_hash.load(std::memory_order_relaxed)) +
-        " output=" + hex64(target->resource_key));
-}
-#endif
-
-template <typename ViewType>
-void update_view_array(std::array<ResourceInfo, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> &target, UINT start_slot, UINT count, ViewType *const *views, const wchar_t *kind)
-{
-    for (UINT i = 0; i < count && (start_slot + i) < target.size(); ++i)
-    {
-        ResourceInfo info {};
-        if (views != nullptr)
-            read_resource_info(views[i], kind, info);
-        target[start_slot + i] = info;
-    }
-}
-
-void update_uav_array(std::array<ResourceInfo, D3D11_1_UAV_SLOT_COUNT> &target, UINT start_slot, UINT count, ID3D11UnorderedAccessView *const *views)
-{
-    for (UINT i = 0; i < count && (start_slot + i) < target.size(); ++i)
-    {
-        ResourceInfo info {};
-        if (views != nullptr)
-            read_resource_info(views[i], L"uav", info);
-        target[start_slot + i] = info;
-    }
-}
-
 // ---- 遗留 OptiScaler 候选桥路径（frames.jsonl 记录，诊断；正式版不编译）----
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-void write_candidate_packet(const OptiScalerBridgePacket &packet, UINT group_x, UINT group_y, UINT group_z)
-{
-    std::ofstream out(g_frames_path, std::ios::app);
-    out << "{";
-    out << "\"frame\":" << packet.frame_index << ",";
-    out << "\"path\":\"" << narrow(packet.path) << "\",";
-    out << "\"dispatch\":[" << group_x << "," << group_y << "," << group_z << "],";
-    out << "\"render_size\":[" << packet.render_width << "," << packet.render_height << "],";
-    out << "\"output_size\":[" << packet.output_width << "," << packet.output_height << "],";
-    out << "\"compute_shader\":\"" << hex64(packet.compute_shader) << "\",";
-    out << "\"color\":{\"w\":" << packet.color.width << ",\"h\":" << packet.color.height << ",\"fmt\":" << static_cast<std::uint32_t>(packet.color.format) << "},";
-    out << "\"motion\":{\"w\":" << packet.motion.width << ",\"h\":" << packet.motion.height << ",\"fmt\":" << static_cast<std::uint32_t>(packet.motion.format) << "},";
-    out << "\"depth\":{\"w\":" << packet.depth.width << ",\"h\":" << packet.depth.height << ",\"fmt\":" << static_cast<std::uint32_t>(packet.depth.format) << "},";
-    out << "\"output\":{\"w\":" << packet.output.width << ",\"h\":" << packet.output.height << ",\"fmt\":" << static_cast<std::uint32_t>(packet.output.format) << "}";
-    out << "}\n";
-}
-
-std::optional<OptiScalerBridgePacket> build_dispatch_candidate(UINT group_x, UINT group_y, UINT group_z)
-{
-    if (!g_config.optiscaler_bridge_probe)
-        return std::nullopt;
-    std::lock_guard lock(g_state_mutex);
-
-    if (g_state.candidate_count >= g_config.candidate_limit_per_frame)
-        return std::nullopt;
-    if (g_state.backbuffer_width == 0 || g_state.backbuffer_height == 0)
-        return std::nullopt;
-
-    OptiScalerBridgePacket packet {};
-    packet.frame_index = g_state.frame_index;
-    packet.output_width = g_state.backbuffer_width;
-    packet.output_height = g_state.backbuffer_height;
-    packet.compute_shader = g_state.current_cs_shader;
-    packet.compute_shader_hash = g_state.current_cs_hash;
-
-    for (const ResourceInfo &uav : g_state.cs_uavs)
-    {
-        if (uav.width == g_state.backbuffer_width && uav.height == g_state.backbuffer_height)
-        {
-            packet.output = uav;
-            break;
-        }
-    }
-
-    for (const ResourceInfo &srv : g_state.cs_srvs)
-    {
-        if (srv.width == 0 || srv.height == 0)
-            continue;
-        if (packet.render_width == 0 && srv.width <= g_state.backbuffer_width && srv.height <= g_state.backbuffer_height)
-        {
-            packet.render_width = srv.width;
-            packet.render_height = srv.height;
-            packet.color = srv;
-            continue;
-        }
-
-        const auto fmt = static_cast<std::uint32_t>(srv.format);
-        if (packet.motion.width == 0 && (fmt == DXGI_FORMAT_R8G8_UNORM || fmt == DXGI_FORMAT_R16G16_FLOAT))
-        {
-            packet.motion = srv;
-            continue;
-        }
-
-        if (packet.depth.width == 0 && (fmt == DXGI_FORMAT_R32_FLOAT || fmt == DXGI_FORMAT_R24_UNORM_X8_TYPELESS || fmt == DXGI_FORMAT_R16_UNORM))
-            packet.depth = srv;
-    }
-
-    if (packet.output.width == 0 || packet.color.width == 0)
-        return std::nullopt;
-    if (packet.output.width == packet.color.width && packet.output.height == packet.color.height)
-        return std::nullopt;
-
-    g_state.candidate_count++;
-    write_candidate_packet(packet, group_x, group_y, group_z);
-    return packet;
-}
-#endif // OptiScaler 候选桥探测
 
 // IAT 打补丁过程中被跳过的次数（2026-09-22）。
 //
@@ -7126,105 +3485,6 @@ std::vector<HMODULE> enumerate_process_modules()
     return modules;
 }
 
-void capture_runtime_snapshot_if_requested()
-{
-    if ((GetAsyncKeyState(VK_F12) & 1) == 0)
-        return;
-
-    if (g_config.trace_texture_creates)
-    {
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-        const ULONGLONG now = GetTickCount64();
-        g_texture_trace_count.store(0, std::memory_order_relaxed);
-        g_texture_trace_until_tick.store(now + g_config.texture_trace_duration_ms, std::memory_order_relaxed);
-#endif
-        LOG_INFO(blog::cat::probe, "texture_trace_started source=F12 duration_ms=" + std::to_string(g_config.texture_trace_duration_ms) +
-            " main_base=" + hex64(reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr))));
-    }
-
-    DispatchState snapshot {};
-    {
-        std::lock_guard lock(g_state_mutex);
-        snapshot = g_state;
-    }
-
-    std::size_t dynamic_color_targets = 0;
-    std::size_t latest_producer_generations = 0;
-    std::size_t consumed_producer_generations = 0;
-    std::size_t late_path_states = 0;
-#if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
-    {
-        std::lock_guard lock(g_fsr2_dynamic_color_path_mutex);
-        dynamic_color_targets = g_fsr2_dynamic_color_targets.size();
-        latest_producer_generations = g_fsr2_latest_producer_write_generations.size();
-        consumed_producer_generations = g_fsr2_consumed_producer_generations.size();
-        late_path_states = g_fsr2_late_path_states.size();
-    }
-#endif
-
-    SYSTEMTIME st {};
-    GetLocalTime(&st);
-    const std::filesystem::path path = g_module_dir / L"Dx11FsrBridge.runtime.snapshots.log";
-    std::ofstream out(path, std::ios::app);
-    out << "snapshot_begin time="
-        << st.wYear << "-" << st.wMonth << "-" << st.wDay << "T"
-        << st.wHour << ":" << st.wMinute << ":" << st.wSecond << "." << st.wMilliseconds
-        << " pid=" << GetCurrentProcessId() << " tick=" << GetTickCount64() << "\n";
-    out << "bridge active=" << g_active.load(std::memory_order_relaxed)
-        << " translation_mode=" << g_config.fsr2_translation_mode
-        << " fast_state_tracking=" << g_config.fsr2_fast_state_tracking
-        << " reactive_mask=" << g_config.fsr2_use_reactive_mask
-        << " transparency_mask=" << g_config.fsr2_use_transparency_mask
-        << " jitter_mode=" << g_config.fsr2_jitter_mode
-        << " native_exposure=" << g_config.fsr2_use_native_exposure
-        << " compact_output=" << g_config.fsr2_compact_linear_output
-        << " lock_color_producer=" << g_config.fsr2_lock_color_producer_shader
-        << " reset_on_color_change=" << g_config.fsr2_reset_on_color_path_change << "\n";
-    out << "render frame=" << snapshot.frame_index
-        << " output=" << snapshot.backbuffer_width << "x" << snapshot.backbuffer_height
-        << " viewport=" << snapshot.viewport_width << "x" << snapshot.viewport_height
-        << " candidates=" << snapshot.candidate_count
-        << " cs=" << hex64(snapshot.current_cs_hash)
-        << " ps=" << hex64(snapshot.current_ps_hash)
-        << " vs=" << hex64(snapshot.current_vs_hash) << "\n";
-#if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
-    out << "translation dispatches=" << g_fsr2_translation_dispatch_count.load(std::memory_order_relaxed)
-        << " failures=" << g_fsr2_translation_failure_count.load(std::memory_order_relaxed)
-        << " late_composed=" << g_fsr2_late_composed_dispatch_count.load(std::memory_order_relaxed)
-        << " stale_fallback=" << g_fsr2_stale_producer_fallback_count.load(std::memory_order_relaxed)
-        << " color_replays=" << g_fsr2_color_replay_count.load(std::memory_order_relaxed)
-        << " color_path_switches=" << g_fsr2_color_path_switch_count.load(std::memory_order_relaxed)
-        << " rejected_producers=" << g_fsr2_rejected_color_producer_count.load(std::memory_order_relaxed)
-        << " locked_producer=" << hex64(g_fsr2_locked_color_producer_ps_hash.load(std::memory_order_relaxed))
-        << " dynamic_targets=" << dynamic_color_targets
-        << " producer_generations=" << latest_producer_generations
-        << " consumed_generations=" << consumed_producer_generations
-        << " late_path_states=" << late_path_states << "\n";
-#endif
-    std::string create_scan_copy;
-    std::string loader_scan_copy;
-    {
-        std::lock_guard hook_scan_lock(g_hook_scan_mutex);
-        create_scan_copy = g_last_create_hook_scan;
-        loader_scan_copy = g_last_loader_hook_scan;
-    }
-    out << "hooks create_scan=" << create_scan_copy
-        << " loader_scan=" << loader_scan_copy << "\n";
-
-    const std::vector<HMODULE> modules = enumerate_process_modules();
-    out << "modules count=" << modules.size() << "\n";
-    for (HMODULE module : modules)
-    {
-        wchar_t module_path[MAX_PATH] {};
-        const DWORD length = GetModuleFileNameW(module, module_path, MAX_PATH);
-        if (length != 0)
-            out << "module base=" << hex64(reinterpret_cast<std::uintptr_t>(module))
-                << " path=" << narrow(std::wstring(module_path, module_path + length)) << "\n";
-    }
-    out << "snapshot_end\n\n";
-    out.flush();
-}
-
 bool is_d3d11_module(HMODULE module)
 {
     if (module == nullptr)
@@ -7254,177 +3514,6 @@ bool is_d3d11_module(HMODULE module)
     }
     return false;
 }
-
-bool is_user32_module(HMODULE module)
-{
-    if (module == nullptr)
-        return false;
-
-    wchar_t path[MAX_PATH] {};
-    const DWORD length = GetModuleFileNameW(module, path, MAX_PATH);
-    if (length == 0)
-        return false;
-
-    const std::wstring file_name = std::filesystem::path(std::wstring(path, path + length)).filename().wstring();
-    return _wcsicmp(file_name.c_str(), L"user32.dll") == 0;
-}
-
-void install_hdr_environment_probe_for_loaded_modules()
-{
-#if !defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    // 发布构建：HDR 环境探针整块不参与编译 ⇒ 本安装点保留为**空实现**
-    //（调用点 `on_module_activity` / `initialize` 无需改动）。
-    return;
-#else
-    if (!g_config.hdr_environment_probe && !g_config.hdr_output_desc_spoof)
-        return;
-
-    std::size_t get_hook_count = 0;
-    std::size_t set_hook_count = 0;
-    for (HMODULE module : enumerate_process_modules())
-    {
-        if (hook_iat(module, "USER32.dll", "DisplayConfigGetDeviceInfo",
-                reinterpret_cast<void *>(&hooked_display_config_get_device_info),
-                reinterpret_cast<void **>(&g_original_display_config_get_device_info)))
-        {
-            ++get_hook_count;
-        }
-        if (hook_iat(module, "USER32.dll", "DisplayConfigSetDeviceInfo",
-                reinterpret_cast<void *>(&hooked_display_config_set_device_info),
-                reinterpret_cast<void **>(&g_original_display_config_set_device_info)))
-        {
-            ++set_hook_count;
-        }
-    }
-
-    const std::string summary = "hdr_environment_probe get_iat_hooks=" + std::to_string(get_hook_count) +
-        " set_iat_hooks=" + std::to_string(set_hook_count);
-    bool summary_changed = false;
-    {
-        std::lock_guard lock(g_hook_scan_mutex);
-        if (summary != g_last_hdr_environment_hook_scan)
-        {
-            g_last_hdr_environment_hook_scan = summary;
-            summary_changed = true;
-        }
-    }
-    if (summary_changed)
-        LOG_INFO(blog::cat::hdr, summary);
-#endif // DX11FSRBRIDGE_ENABLE_DIAGNOSTICS（HDR 环境探针）
-}
-
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-HRESULT STDMETHODCALLTYPE hooked_output_get_desc1(IDXGIOutput6 *output, DXGI_OUTPUT_DESC1 *desc)
-{
-    const HRESULT result = g_original_output_get_desc1 != nullptr
-        ? g_original_output_get_desc1(output, desc)
-        : E_FAIL;
-
-    const bool spoof = g_config.hdr_output_desc_spoof && SUCCEEDED(result) && desc != nullptr;
-    const DXGI_COLOR_SPACE_TYPE physical_color_space = spoof ? desc->ColorSpace : DXGI_COLOR_SPACE_CUSTOM;
-    if (spoof)
-        desc->ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-
-    if (!g_config.hdr_output_desc_probe && !spoof)
-        return result;
-
-    constexpr std::uint32_t k_log_limit = 32;
-    const std::uint32_t call_index = g_hdr_output_desc_probe_call_count.fetch_add(1, std::memory_order_relaxed);
-    if (call_index >= k_log_limit)
-    {
-        if (!g_hdr_output_desc_probe_suppressed_logged.exchange(true, std::memory_order_relaxed))
-            LOG_DEBUG(blog::cat::probe, "hdr_output_desc_probe query log limit reached");
-        return result;
-    }
-
-    std::ostringstream out;
-    out << "hdr_output_desc_probe result=" << hex64(static_cast<std::uint32_t>(result));
-    if (SUCCEEDED(result) && desc != nullptr)
-    {
-        out << " color_space=" << static_cast<std::uint32_t>(desc->ColorSpace)
-            << " bits_per_color=" << desc->BitsPerColor
-            << " min_luminance=" << desc->MinLuminance
-            << " max_luminance=" << desc->MaxLuminance
-            << " max_full_frame_luminance=" << desc->MaxFullFrameLuminance;
-        if (spoof)
-            out << " physical_color_space=" << static_cast<std::uint32_t>(physical_color_space)
-                << " spoof=1";
-    }
-    else
-    {
-        out << " response=unavailable";
-    }
-    LOG_INFO(blog::cat::hdr, out.str());
-    return result;
-}
-
-void install_hdr_output_desc_probe_from_adapter(IDXGIAdapter *adapter)
-{
-    if ((!g_config.hdr_output_desc_probe && !g_config.hdr_output_desc_spoof) || adapter == nullptr)
-        return;
-
-    bool expected = false;
-    if (!g_hdr_output_desc_probe_install_started.compare_exchange_strong(expected, true, std::memory_order_relaxed))
-        return;
-
-    IDXGIOutput *output = nullptr;
-    const HRESULT enum_result = adapter->EnumOutputs(0, &output);
-    if (FAILED(enum_result) || output == nullptr)
-    {
-        LOG_DEBUG(blog::cat::probe, "hdr_output_desc_probe install_failed stage=EnumOutputs hr=" +
-            hex64(static_cast<std::uint32_t>(enum_result)));
-        return;
-    }
-
-    IDXGIOutput6 *output6 = nullptr;
-    const HRESULT query_result = output->QueryInterface(
-        __uuidof(IDXGIOutput6), reinterpret_cast<void **>(&output6));
-    output->Release();
-    if (FAILED(query_result) || output6 == nullptr)
-    {
-        LOG_DEBUG(blog::cat::probe, "hdr_output_desc_probe install_failed stage=QueryInterface hr=" +
-            hex64(static_cast<std::uint32_t>(query_result)));
-        return;
-    }
-
-    void **const vtable = *reinterpret_cast<void ***>(output6);
-    g_original_output_get_desc1 = reinterpret_cast<output_get_desc1_fn>(vtable[k_idx_output6_get_desc1]);
-    output6->Release();
-    if (g_original_output_get_desc1 == nullptr)
-    {
-        LOG_DEBUG(blog::cat::probe, "hdr_output_desc_probe install_failed stage=vtable");
-        return;
-    }
-
-    LONG status = DetourTransactionBegin();
-    if (status == NO_ERROR)
-        status = DetourUpdateThread(GetCurrentThread());
-    if (status == NO_ERROR)
-        status = DetourAttach(reinterpret_cast<PVOID *>(&g_original_output_get_desc1),
-            reinterpret_cast<PVOID>(&hooked_output_get_desc1));
-    if (status == NO_ERROR)
-        status = DetourTransactionCommit();
-    else
-        DetourTransactionAbort();
-
-    if (status == NO_ERROR)
-    {
-        LOG_DEBUG(blog::cat::probe, "hdr_output_desc_probe installed method=IDXGIOutput6.GetDesc1");
-    }
-    else
-    {
-        LOG_DEBUG(blog::cat::probe, "hdr_output_desc_probe install_failed stage=Detours error=" + std::to_string(status));
-        g_original_output_get_desc1 = nullptr;
-    }
-}
-#else
-// 发布构建：HDR 输出描述探针 / 伪装整块不参与编译 ⇒
-// 安装点保留为空实现（`hooked_output_get_desc1` 只在本安装点里被挂钩）。
-void install_hdr_output_desc_probe_from_adapter(IDXGIAdapter *adapter)
-{
-    static_cast<void>(adapter);
-}
-#endif // DX11FSRBRIDGE_ENABLE_DIAGNOSTICS（HDR 输出描述探针 / 伪装）
 
 void install_create_hooks_for_loaded_modules()
 {
@@ -7546,7 +3635,7 @@ void install_loader_hooks_for_loaded_modules()
             skipped_changed = true;
         }
     }
-    if ((summary_changed && g_config.log_loader_activity) || skipped_changed)
+    if (skipped_changed)
         LOG_INFO(blog::cat::core, summary);
 }
 
@@ -7918,1213 +4007,6 @@ std::size_t context_vtable_size(ID3D11DeviceContext *context)
     return shared_instance ? k_context4_vtable_size : k_context_vtable_size;
 }
 
-bool set_cloned_vtable_enabled(void *instance, bool enabled)
-{
-    if (instance == nullptr)
-        return false;
-
-    std::lock_guard lock(g_vtable_mutex);
-    const auto cloned = g_cloned_vtables.find(instance);
-    const auto original = g_original_vtables.find(instance);
-    if (cloned == g_cloned_vtables.end() || original == g_original_vtables.end())
-        return false;
-
-    void ***object = reinterpret_cast<void ***>(instance);
-    *object = enabled ? cloned->second : original->second;
-    return true;
-}
-
-class ScopedContextVtableBypass
-{
-  public:
-    explicit ScopedContextVtableBypass(ID3D11DeviceContext *context)
-        : context_(context), active_(set_cloned_vtable_enabled(context, false))
-    {
-    }
-
-    ~ScopedContextVtableBypass()
-    {
-        if (active_)
-            set_cloned_vtable_enabled(context_, true);
-    }
-
-    ScopedContextVtableBypass(const ScopedContextVtableBypass &) = delete;
-    ScopedContextVtableBypass &operator=(const ScopedContextVtableBypass &) = delete;
-
-  private:
-    ID3D11DeviceContext *context_ = nullptr;
-    bool active_ = false;
-};
-
-#if defined(DX11FSRBRIDGE_FINAL_SCENE_PROBE)
-void update_final_scene_probe_backbuffers(IDXGISwapChain *swapchain)
-{
-    if ((!g_config.final_scene_probe && !g_config.final_scene_snapshot) ||
-        swapchain == nullptr)
-        return;
-
-    DXGI_SWAP_CHAIN_DESC desc {};
-    if (FAILED(swapchain->GetDesc(&desc)) || desc.BufferCount == 0)
-        return;
-
-    std::unordered_set<std::uint64_t> backbuffers;
-    for (UINT index = 0; index < desc.BufferCount; ++index)
-    {
-        ID3D11Texture2D *buffer = nullptr;
-        if (SUCCEEDED(swapchain->GetBuffer(index, IID_PPV_ARGS(&buffer))) && buffer != nullptr)
-        {
-            backbuffers.insert(reinterpret_cast<std::uint64_t>(buffer));
-            buffer->Release();
-        }
-    }
-
-    std::lock_guard lock(g_final_scene_probe_mutex);
-    g_final_scene_probe_backbuffers = std::move(backbuffers);
-}
-
-bool matches_final_scene_boundary(
-    UINT element_count,
-    bool indexed,
-    std::uint64_t &frame_index)
-{
-    if (!g_config.final_scene_snapshot || !indexed ||
-        element_count != 3 || g_internal_bridge_dispatch)
-        return false;
-
-    ResourceInfo target {};
-    std::uint64_t pixel_shader_hash = 0;
-    std::uint64_t vertex_shader_hash = 0;
-    std::uint32_t viewport_width = 0;
-    std::uint32_t viewport_height = 0;
-    {
-        std::lock_guard lock(g_state_mutex);
-        target = g_state.rtvs[0];
-        pixel_shader_hash = g_state.current_ps_hash;
-        vertex_shader_hash = g_state.current_vs_hash;
-        viewport_width = g_state.viewport_width;
-        viewport_height = g_state.viewport_height;
-        frame_index = g_state.frame_index + 1;
-    }
-
-    constexpr std::uint64_t k_final_scene_ps = 0x773B7BD7A2C6971Full;
-    constexpr std::uint64_t k_final_scene_vs = 0x778E7E69BB2060F5ull;
-    bool is_backbuffer = false;
-    {
-        std::lock_guard lock(g_final_scene_probe_mutex);
-        is_backbuffer = g_final_scene_probe_backbuffers.contains(target.resource_key);
-    }
-
-    // 特征识别（版本无关）：final scene = 已知 backbuffer 资源 + 输出尺寸==viewport。
-    // 样本兜底（fallback=1 时）：已知 ps/vs shader hash 匹配也接受（版本特定——仅诊断确认）。
-    const bool feature_matches = target.resource_key != 0 && target.width != 0 && target.height != 0 &&
-        target.width == viewport_width && target.height == viewport_height && is_backbuffer;
-    const bool sample_matches = g_config.ffx12_feature_fallback &&
-        pixel_shader_hash == k_final_scene_ps && vertex_shader_hash == k_final_scene_vs;
-    return (feature_matches || sample_matches) &&
-        frame_index % g_config.final_scene_snapshot_interval_frames == 0;
-}
-
-bool final_scene_snapshot_desc_matches(const D3D11_TEXTURE2D_DESC &desc)
-{
-    return g_final_scene_snapshot.texture != nullptr &&
-        g_final_scene_snapshot.width == desc.Width &&
-        g_final_scene_snapshot.height == desc.Height &&
-        g_final_scene_snapshot.format == desc.Format;
-}
-
-void queue_final_scene_snapshot(ID3D11DeviceContext *context, std::uint64_t frame_index)
-{
-    if (context == nullptr)
-        return;
-
-    ID3D11RenderTargetView *render_target = nullptr;
-    context->OMGetRenderTargets(1, &render_target, nullptr);
-    if (render_target == nullptr)
-        return;
-
-    ID3D11Resource *resource = nullptr;
-    render_target->GetResource(&resource);
-    render_target->Release();
-    ID3D11Texture2D *source = nullptr;
-    const HRESULT source_result = resource != nullptr
-        ? resource->QueryInterface(IID_PPV_ARGS(&source))
-        : E_POINTER;
-    if (resource != nullptr)
-        resource->Release();
-    if (FAILED(source_result) || source == nullptr)
-    {
-        LOG_INFO(blog::cat::probe, "final_scene_snapshot_source_failed hr=" +
-            std::to_string(static_cast<std::uint32_t>(source_result)));
-        return;
-    }
-
-    D3D11_TEXTURE2D_DESC source_desc {};
-    source->GetDesc(&source_desc);
-    if (source_desc.Width == 0 || source_desc.Height == 0)
-    {
-        source->Release();
-        return;
-    }
-
-    std::lock_guard lock(g_final_scene_snapshot_mutex);
-    if (g_final_scene_snapshot.pending)
-    {
-        source->Release();
-        return;
-    }
-
-    if (!final_scene_snapshot_desc_matches(source_desc))
-    {
-        if (g_final_scene_snapshot.texture != nullptr)
-        {
-            g_final_scene_snapshot.texture->Release();
-            g_final_scene_snapshot.texture = nullptr;
-        }
-        if (g_final_scene_snapshot.completion_query != nullptr)
-        {
-            g_final_scene_snapshot.completion_query->Release();
-            g_final_scene_snapshot.completion_query = nullptr;
-        }
-
-        D3D11_TEXTURE2D_DESC snapshot_desc = source_desc;
-        snapshot_desc.BindFlags = 0;
-        snapshot_desc.CPUAccessFlags = 0;
-        snapshot_desc.MiscFlags = 0;
-        snapshot_desc.Usage = D3D11_USAGE_DEFAULT;
-        ID3D11Device *device = nullptr;
-        context->GetDevice(&device);
-        const HRESULT texture_result = device != nullptr
-            ? device->CreateTexture2D(&snapshot_desc, nullptr, &g_final_scene_snapshot.texture)
-            : E_POINTER;
-        if (SUCCEEDED(texture_result) && device != nullptr)
-        {
-            const D3D11_QUERY_DESC query_desc { D3D11_QUERY_EVENT, 0 };
-            const HRESULT query_result = device->CreateQuery(&query_desc, &g_final_scene_snapshot.completion_query);
-            if (FAILED(query_result))
-            {
-                g_final_scene_snapshot.texture->Release();
-                g_final_scene_snapshot.texture = nullptr;
-                LOG_INFO(blog::cat::probe, "final_scene_snapshot_query_create_failed hr=" +
-                    std::to_string(static_cast<std::uint32_t>(query_result)));
-            }
-        }
-        if (device != nullptr)
-            device->Release();
-        if (FAILED(texture_result) || g_final_scene_snapshot.texture == nullptr ||
-            g_final_scene_snapshot.completion_query == nullptr)
-        {
-            LOG_INFO(blog::cat::probe, "final_scene_snapshot_texture_create_failed hr=" +
-                std::to_string(static_cast<std::uint32_t>(texture_result)));
-            source->Release();
-            return;
-        }
-        g_final_scene_snapshot.width = source_desc.Width;
-        g_final_scene_snapshot.height = source_desc.Height;
-        g_final_scene_snapshot.format = source_desc.Format;
-        LOG_INFO(blog::cat::probe, "final_scene_snapshot_resources_created size=" +
-            std::to_string(source_desc.Width) + "x" + std::to_string(source_desc.Height) +
-            " format=" + std::to_string(static_cast<std::uint32_t>(source_desc.Format)));
-    }
-
-    {
-        ScopedInternalBridgeDispatch internal_dispatch_scope;
-        ScopedContextVtableBypass context_vtable_bypass(context);
-        context->CopyResource(g_final_scene_snapshot.texture, source);
-        context->End(g_final_scene_snapshot.completion_query);
-    }
-    source->Release();
-
-    g_final_scene_snapshot.queued_frame = frame_index;
-    g_final_scene_snapshot.queued_count++;
-    g_final_scene_snapshot.pending = true;
-    LOG_INFO(blog::cat::probe, "final_scene_snapshot_queued frame=" + std::to_string(frame_index) +
-        " count=" + std::to_string(g_final_scene_snapshot.queued_count) +
-        " source=post_scene_pre_ui");
-}
-
-// 【B130 清理】原 `submit_final_scene_to_optiscaler()`（把最终场景 RTV 经
-// `OptiScalerSubmitFinalSceneD3D11` 交给 OptiScaler 当 OptiFG 输入）已删除：OptiScaler v10 的
-// 946 个导出里没有任何 `OptiScaler*` 名字 ⇒ 该导出【必然取不到】，而原逻辑取不到就跳过 ⇒ 删除
-// 不改变任何行为；`final_scene_optifg_input` 开关与判据函数里的 OptiFG 分支已一并移除。
-
-void poll_final_scene_snapshot(IDXGISwapChain *swapchain)
-{
-    if (!g_config.final_scene_snapshot || swapchain == nullptr)
-        return;
-
-    {
-        std::lock_guard lock(g_final_scene_snapshot_mutex);
-        if (!g_final_scene_snapshot.pending || g_final_scene_snapshot.completion_query == nullptr)
-            return;
-    }
-
-    ID3D11Device *device = nullptr;
-    if (FAILED(swapchain->GetDevice(IID_PPV_ARGS(&device))) || device == nullptr)
-        return;
-    ID3D11DeviceContext *context = nullptr;
-    device->GetImmediateContext(&context);
-    device->Release();
-    if (context == nullptr)
-        return;
-
-    std::lock_guard lock(g_final_scene_snapshot_mutex);
-    if (g_final_scene_snapshot.pending && g_final_scene_snapshot.completion_query != nullptr &&
-        context->GetData(g_final_scene_snapshot.completion_query, nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK)
-    {
-        g_final_scene_snapshot.pending = false;
-        g_final_scene_snapshot.completed_count++;
-        LOG_INFO(blog::cat::probe, "final_scene_snapshot_complete frame=" +
-            std::to_string(g_final_scene_snapshot.queued_frame) +
-            " queued=" + std::to_string(g_final_scene_snapshot.queued_count) +
-            " completed=" + std::to_string(g_final_scene_snapshot.completed_count));
-    }
-    context->Release();
-}
-
-void flush_final_scene_probe(std::uint64_t frame_index)
-{
-    if (!g_config.final_scene_probe)
-        return;
-
-    FinalSceneProbeFrame frame {};
-    bool should_log = false;
-    {
-        std::lock_guard lock(g_final_scene_probe_mutex);
-        if (g_final_scene_probe_frame.frame_index != frame_index)
-            return;
-        frame = g_final_scene_probe_frame;
-        g_final_scene_probe_frame = {};
-
-        std::uint64_t signature = 1469598103934665603ull;
-        const auto mix_signature = [&](std::uint64_t value)
-        {
-            signature ^= value;
-            signature *= 1099511628211ull;
-        };
-        mix_signature(frame.display_target_draws);
-        mix_signature(frame.backbuffer_draws);
-        mix_signature(frame.candidate_count);
-        mix_signature(frame.tail_candidate_count);
-        const auto mix_candidate = [&](const FinalSceneProbeCandidate &candidate)
-        {
-            mix_signature(candidate.pixel_shader_hash);
-            mix_signature(candidate.pixel_shader_size);
-            mix_signature(candidate.vertex_shader_hash);
-            mix_signature(candidate.vertex_shader_size);
-            mix_signature(candidate.source0.width);
-            mix_signature(candidate.source0.height);
-            mix_signature(static_cast<std::uint32_t>(candidate.source0.format));
-            mix_signature(candidate.width);
-            mix_signature(candidate.height);
-            mix_signature(static_cast<std::uint32_t>(candidate.format));
-            mix_signature(candidate.viewport_width);
-            mix_signature(candidate.viewport_height);
-            mix_signature(candidate.render_target_count);
-            mix_signature(candidate.element_count);
-            mix_signature(candidate.indexed ? 1u : 0u);
-            mix_signature(candidate.backbuffer ? 1u : 0u);
-            mix_signature(candidate.display_draw_ordinal);
-            mix_signature(candidate.backbuffer_draw_ordinal);
-        };
-        for (std::uint32_t index = 0; index < frame.candidate_count; ++index)
-        {
-            mix_candidate(frame.candidates[index]);
-        }
-        if (frame.display_target_draws > frame.candidate_count)
-        {
-            for (std::uint32_t index = 0; index < frame.tail_candidate_count; ++index)
-                mix_candidate(frame.tail_candidates[index]);
-        }
-        if (g_final_scene_probe_signatures.size() < g_config.final_scene_probe_signature_limit)
-            should_log = g_final_scene_probe_signatures.insert(signature).second;
-    }
-
-    if (!should_log)
-        return;
-
-    std::ostringstream out;
-    out << "final_scene_probe frame=" << frame.frame_index
-        << " display_target_draws=" << frame.display_target_draws
-        << " backbuffer_draws=" << frame.backbuffer_draws
-        << " recorded=" << frame.candidate_count
-        << " tail_recorded=" << frame.tail_candidate_count;
-    const auto append_candidate = [&](const char *label, std::uint32_t index, const FinalSceneProbeCandidate &candidate)
-    {
-        out << " " << label << index
-            << "={draw=" << (candidate.indexed ? "indexed" : "nonindexed")
-            << ",elements=" << candidate.element_count
-            << ",target=" << hex64(candidate.resource_key)
-            << ",srv0=" << hex64(candidate.source0.resource_key)
-            << ",srv0_size=" << candidate.source0.width << "x" << candidate.source0.height
-            << ",srv0_format=" << format_string(candidate.source0.format)
-            << ",ps=" << hex64(candidate.pixel_shader_hash)
-            << ",ps_size=" << candidate.pixel_shader_size
-            << ",vs=" << hex64(candidate.vertex_shader_hash)
-            << ",vs_size=" << candidate.vertex_shader_size
-            << ",size=" << candidate.width << "x" << candidate.height
-            << ",format=" << format_string(candidate.format)
-            << ",viewport=" << candidate.viewport_width << "x" << candidate.viewport_height
-            << ",rtvs=" << candidate.render_target_count
-            << ",backbuffer=" << (candidate.backbuffer ? 1 : 0)
-            << ",display_order=" << candidate.display_draw_ordinal
-            << ",backbuffer_order=" << candidate.backbuffer_draw_ordinal << "}";
-    };
-    for (std::uint32_t index = 0; index < frame.candidate_count; ++index)
-    {
-        append_candidate("candidate", index, frame.candidates[index]);
-    }
-    if (frame.display_target_draws > frame.candidate_count)
-    {
-        for (std::uint32_t index = 0; index < frame.tail_candidate_count; ++index)
-            append_candidate("tail", index, frame.tail_candidates[index]);
-    }
-    LOG_INFO(blog::cat::probe, out.str());
-}
-
-void record_final_scene_probe_draw(UINT element_count, bool indexed)
-{
-    if (!g_config.final_scene_probe || g_internal_bridge_dispatch)
-        return;
-
-    FinalSceneProbeCandidate candidate {};
-    std::uint64_t frame_index = 0;
-    {
-        std::lock_guard state_lock(g_state_mutex);
-        const ResourceInfo &target = g_state.rtvs[0];
-        if (target.resource_key == 0 || target.width == 0 || target.height == 0 ||
-            g_state.backbuffer_width == 0 || g_state.backbuffer_height == 0 ||
-            target.width != g_state.backbuffer_width || target.height != g_state.backbuffer_height)
-        {
-            return;
-        }
-
-        candidate.resource_key = target.resource_key;
-        candidate.source0 = g_state.ps_srvs[0];
-        candidate.pixel_shader_hash = g_state.current_ps_hash;
-        candidate.pixel_shader_size = g_state.current_ps_size;
-        candidate.vertex_shader_hash = g_state.current_vs_hash;
-        candidate.vertex_shader_size = g_state.current_vs_size;
-        candidate.width = target.width;
-        candidate.height = target.height;
-        candidate.format = target.format;
-        candidate.viewport_width = g_state.viewport_width;
-        candidate.viewport_height = g_state.viewport_height;
-        candidate.element_count = element_count;
-        candidate.indexed = indexed;
-        for (const ResourceInfo &rtv : g_state.rtvs)
-        {
-            if (rtv.resource_key != 0)
-                ++candidate.render_target_count;
-        }
-        frame_index = g_state.frame_index + 1;
-    }
-
-    std::lock_guard probe_lock(g_final_scene_probe_mutex);
-    candidate.backbuffer = g_final_scene_probe_backbuffers.contains(candidate.resource_key);
-    if (g_final_scene_probe_frame.frame_index != frame_index)
-        g_final_scene_probe_frame = { .frame_index = frame_index };
-
-    candidate.display_draw_ordinal = ++g_final_scene_probe_frame.display_target_draws;
-    if (candidate.backbuffer)
-        candidate.backbuffer_draw_ordinal = ++g_final_scene_probe_frame.backbuffer_draws;
-    if (g_final_scene_probe_frame.candidate_count < g_config.final_scene_probe_limit)
-        g_final_scene_probe_frame.candidates[g_final_scene_probe_frame.candidate_count++] = candidate;
-    if (g_final_scene_probe_frame.tail_candidate_count < g_config.final_scene_probe_limit)
-    {
-        g_final_scene_probe_frame.tail_candidates[g_final_scene_probe_frame.tail_candidate_count++] = candidate;
-    }
-    else
-    {
-        std::move(g_final_scene_probe_frame.tail_candidates.begin() + 1,
-            g_final_scene_probe_frame.tail_candidates.begin() + g_config.final_scene_probe_limit,
-            g_final_scene_probe_frame.tail_candidates.begin());
-        g_final_scene_probe_frame.tail_candidates[g_config.final_scene_probe_limit - 1] = candidate;
-    }
-}
-#endif
-
-bool is_known_swapchain_backbuffer(std::uint64_t resource_key)
-{
-    if (resource_key == 0)
-        return false;
-    std::lock_guard lock(g_swapchain_backbuffer_mutex);
-    return g_swapchain_backbuffer_resources.contains(resource_key);
-}
-
-void record_hdr_composite_candidate(UINT element_count, bool indexed)
-{
-    if (!g_config.hdr_composite_probe || g_internal_bridge_dispatch)
-        return;
-
-    ResourceInfo target {};
-    ResourceInfo source {};
-    std::uint64_t pixel_shader_hash = 0;
-    std::uint64_t vertex_shader_hash = 0;
-    std::uint32_t viewport_width = 0;
-    std::uint32_t viewport_height = 0;
-    std::uint32_t backbuffer_width = 0;
-    std::uint32_t backbuffer_height = 0;
-    std::uint64_t frame_index = 0;
-    {
-        std::lock_guard lock(g_state_mutex);
-        target = g_state.rtvs[0];
-        source = g_state.ps_srvs[0];
-        pixel_shader_hash = g_state.current_ps_hash;
-        vertex_shader_hash = g_state.current_vs_hash;
-        viewport_width = g_state.viewport_width;
-        viewport_height = g_state.viewport_height;
-        backbuffer_width = g_state.backbuffer_width;
-        backbuffer_height = g_state.backbuffer_height;
-        frame_index = g_state.frame_index;
-    }
-
-    if (target.resource_key == 0 || target.width == 0 || target.height == 0 ||
-        (target.format != DXGI_FORMAT_R10G10B10A2_UNORM &&
-            target.format != DXGI_FORMAT_R8G8B8A8_UNORM &&
-            target.format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) ||
-        target.width != backbuffer_width || target.height != backbuffer_height)
-        return;
-
-    const bool full_resolution_source = source.resource_key != 0 && source.resource_key != target.resource_key &&
-        source.width == target.width && source.height == target.height;
-    const bool full_resolution_viewport = viewport_width == target.width && viewport_height == target.height;
-
-    std::uint64_t signature = pixel_shader_hash;
-    signature ^= vertex_shader_hash + 0x9E3779B97F4A7C15ull + (signature << 6) + (signature >> 2);
-    signature ^= static_cast<std::uint64_t>(element_count) << 32 | (indexed ? 1u : 0u);
-    signature ^= source.resource_key + 0x9E3779B97F4A7C15ull + (signature << 6) + (signature >> 2);
-    signature ^= static_cast<std::uint64_t>(source.format) << 32 | static_cast<std::uint32_t>(target.format);
-    {
-        std::lock_guard lock(g_hdr_composite_probe_mutex);
-        if (g_hdr_composite_probe_signatures.size() >= g_config.hdr_composite_probe_limit ||
-            !g_hdr_composite_probe_signatures.insert(signature).second)
-        {
-            return;
-        }
-    }
-
-    const std::uint32_t index = g_hdr_composite_probe_count.fetch_add(1, std::memory_order_relaxed) + 1;
-    LOG_DEBUG(blog::cat::probe, "hdr_composite_candidate index=" + std::to_string(index) +
-        " frame=" + std::to_string(frame_index) +
-        " draw=" + std::string(indexed ? "indexed" : "nonindexed") +
-        " elements=" + std::to_string(element_count) +
-        " ps=" + hex64(pixel_shader_hash) +
-        " vs=" + hex64(vertex_shader_hash) +
-        " source=" + hex64(source.resource_key) +
-        " source_size=" + std::to_string(source.width) + "x" + std::to_string(source.height) +
-        " source_format=" + describe_dxgi_format(source.format) +
-        " source_view_format=" + describe_dxgi_format(source.view_format) +
-        " source_bind_flags=" + hex64(source.bind_flags) +
-        " source_misc_flags=" + hex64(source.misc_flags) +
-        " target=" + hex64(target.resource_key) +
-        " target_format=" + describe_dxgi_format(target.format) +
-        " target_view_format=" + describe_dxgi_format(target.view_format) +
-        " target_bind_flags=" + hex64(target.bind_flags) +
-        " size=" + std::to_string(target.width) + "x" + std::to_string(target.height) +
-        " full_source=" + std::to_string(full_resolution_source ? 1 : 0) +
-        " full_viewport=" + std::to_string(full_resolution_viewport ? 1 : 0));
-}
-
-void record_hdr_composite_copy(const ResourceInfo &destination, const ResourceInfo &source, const char *kind)
-{
-    if (!g_config.hdr_composite_probe || !is_known_swapchain_backbuffer(destination.resource_key))
-        return;
-
-    std::uint64_t signature = destination.resource_key;
-    signature ^= source.resource_key + 0x9E3779B97F4A7C15ull + (signature << 6) + (signature >> 2);
-    signature ^= static_cast<std::uint64_t>(destination.format) << 32 | static_cast<std::uint32_t>(source.format);
-    {
-        std::lock_guard lock(g_hdr_composite_probe_mutex);
-        if (g_hdr_composite_probe_signatures.size() >= g_config.hdr_composite_probe_limit ||
-            !g_hdr_composite_probe_signatures.insert(signature).second)
-        {
-            return;
-        }
-    }
-
-    const std::uint32_t index = g_hdr_composite_probe_count.fetch_add(1, std::memory_order_relaxed) + 1;
-    LOG_DEBUG(blog::cat::probe, "hdr_composite_copy index=" + std::to_string(index) +
-        " kind=" + kind +
-        " source=" + hex64(source.resource_key) +
-        " source_size=" + std::to_string(source.width) + "x" + std::to_string(source.height) +
-        " source_format=" + describe_dxgi_format(source.format) +
-        " target_format=" + describe_dxgi_format(destination.format) +
-        " size=" + std::to_string(destination.width) + "x" + std::to_string(destination.height));
-}
-
-void record_hdr_composite_target_bind(const ResourceInfo &target)
-{
-    if (!g_config.hdr_composite_probe || target.resource_key == 0 || target.width == 0 || target.height == 0)
-        return;
-
-    std::uint32_t output_width = 0;
-    std::uint32_t output_height = 0;
-    {
-        std::lock_guard lock(g_state_mutex);
-        output_width = g_state.backbuffer_width;
-        output_height = g_state.backbuffer_height;
-    }
-    if (target.width != output_width || target.height != output_height)
-        return;
-
-    std::uint64_t signature = target.resource_key;
-    signature ^= static_cast<std::uint64_t>(target.format) << 32;
-    {
-        std::lock_guard lock(g_hdr_composite_probe_mutex);
-        if (g_hdr_composite_probe_signatures.size() >= g_config.hdr_composite_probe_limit ||
-            !g_hdr_composite_probe_signatures.insert(signature).second)
-        {
-            return;
-        }
-    }
-
-    const std::uint32_t index = g_hdr_composite_probe_count.fetch_add(1, std::memory_order_relaxed) + 1;
-    LOG_DEBUG(blog::cat::probe, "hdr_composite_target_bind index=" + std::to_string(index) +
-        " target=" + hex64(target.resource_key) +
-        " format=" + describe_dxgi_format(target.format) +
-        " size=" + std::to_string(target.width) + "x" + std::to_string(target.height) +
-        " swapchain_backbuffer=" + std::to_string(is_known_swapchain_backbuffer(target.resource_key) ? 1 : 0));
-}
-
-// HDR→SDR tone-map 的「保存/恢复立即上下文状态」助手。
-//
-// 为什么需要它：tone-map 有两条入口（swapchain 后处理 tone_map_hdr_backbuffer_to_sdr、
-// 合成 draw 拦截 try_hdr_sdr_tone_map_draw），两条都手工保存/恢复同一组十几个状态，
-// 逐行重复约 50 行，且**两处已经不一致**：
-//   - 后处理入口用 `VSGetShader(..., instances, &count)` 连 class instance 一起存/恢复；
-//   - draw 入口用 `VSGetShader(..., nullptr, nullptr)` 只存 shader，恢复时同样丢 instances。
-//     一旦游戏在该 PS/VS 上绑了 class instance，拦截后就会被静默清掉。
-// 现在统一由本结构保存并恢复（含 class instances），并顺带修掉泄漏：
-// 旧 draw 入口保存了 viewport/blend/depth/rasterizer 却只 Release 了其中一部分。
-struct ToneMapContextState
-{
-    ID3D11RenderTargetView *rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] {};
-    ID3D11DepthStencilView *dsv = nullptr;
-    D3D11_VIEWPORT viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] {};
-    UINT viewport_count = static_cast<UINT>(std::size(viewports));
-    ID3D11InputLayout *layout = nullptr;
-    D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
-    ID3D11VertexShader *vs = nullptr;
-    std::array<ID3D11ClassInstance *, 256> vs_instances {};
-    UINT vs_instance_count = static_cast<UINT>(vs_instances.size());
-    ID3D11PixelShader *ps = nullptr;
-    std::array<ID3D11ClassInstance *, 256> ps_instances {};
-    UINT ps_instance_count = static_cast<UINT>(ps_instances.size());
-    ID3D11ShaderResourceView *srv0 = nullptr;
-    ID3D11SamplerState *sampler0 = nullptr;
-    ID3D11Buffer *cb0 = nullptr;
-    ID3D11BlendState *blend = nullptr;
-    FLOAT blend_factor[4] {};
-    UINT sample_mask = 0;
-    ID3D11DepthStencilState *depth = nullptr;
-    UINT stencil_ref = 0;
-    ID3D11RasterizerState *rasterizer = nullptr;
-
-    ToneMapContextState() = default;
-    ToneMapContextState(const ToneMapContextState &) = delete;
-    ToneMapContextState &operator=(const ToneMapContextState &) = delete;
-    ~ToneMapContextState() { release(); }
-
-    void release()
-    {
-        for (ID3D11RenderTargetView *rtv : rtvs)
-            if (rtv != nullptr)
-                rtv->Release();
-        for (ID3D11ClassInstance *instance : vs_instances)
-            if (instance != nullptr)
-                instance->Release();
-        for (ID3D11ClassInstance *instance : ps_instances)
-            if (instance != nullptr)
-                instance->Release();
-        if (dsv != nullptr) dsv->Release();
-        if (layout != nullptr) layout->Release();
-        if (vs != nullptr) vs->Release();
-        if (ps != nullptr) ps->Release();
-        if (srv0 != nullptr) srv0->Release();
-        if (sampler0 != nullptr) sampler0->Release();
-        if (cb0 != nullptr) cb0->Release();
-        if (blend != nullptr) blend->Release();
-        if (depth != nullptr) depth->Release();
-        if (rasterizer != nullptr) rasterizer->Release();
-        dsv = nullptr; layout = nullptr; vs = nullptr; ps = nullptr;
-        srv0 = nullptr; sampler0 = nullptr; cb0 = nullptr;
-        blend = nullptr; depth = nullptr; rasterizer = nullptr;
-        for (ID3D11RenderTargetView *&rtv : rtvs) rtv = nullptr;
-        for (ID3D11ClassInstance *&instance : vs_instances) instance = nullptr;
-        for (ID3D11ClassInstance *&instance : ps_instances) instance = nullptr;
-    }
-
-    void save(ID3D11DeviceContext *context)
-    {
-        context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
-        context->RSGetViewports(&viewport_count, viewports);
-        context->IAGetInputLayout(&layout);
-        context->IAGetPrimitiveTopology(&topology);
-        context->VSGetShader(&vs, vs_instances.data(), &vs_instance_count);
-        context->PSGetShader(&ps, ps_instances.data(), &ps_instance_count);
-        context->PSGetShaderResources(0, 1, &srv0);
-        context->PSGetSamplers(0, 1, &sampler0);
-        context->PSGetConstantBuffers(0, 1, &cb0);
-        context->OMGetBlendState(&blend, blend_factor, &sample_mask);
-        context->OMGetDepthStencilState(&depth, &stencil_ref);
-        context->RSGetState(&rasterizer);
-    }
-
-    // 恢复时优先走已缓存的原始 vtable 函数（ScopedContextVtableBypass 期间直接调用
-    // context->X() 会被自己的钩子再拦一次）。
-    void restore(ID3D11DeviceContext *context) const
-    {
-        if (g_original_om_set_render_targets != nullptr)
-            g_original_om_set_render_targets(context, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, dsv);
-        else
-            context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, dsv);
-        if (viewport_count != 0)
-        {
-            if (g_original_rs_set_viewports != nullptr)
-                g_original_rs_set_viewports(context, viewport_count, viewports);
-            else
-                context->RSSetViewports(viewport_count, viewports);
-        }
-        context->IASetInputLayout(layout);
-        context->IASetPrimitiveTopology(topology);
-        if (g_original_vs_set_shader != nullptr)
-            g_original_vs_set_shader(context, vs, vs_instances.data(), vs_instance_count);
-        else
-            context->VSSetShader(vs, vs_instances.data(), vs_instance_count);
-        if (g_original_ps_set_shader != nullptr)
-            g_original_ps_set_shader(context, ps, ps_instances.data(), ps_instance_count);
-        else
-            context->PSSetShader(ps, ps_instances.data(), ps_instance_count);
-        ID3D11ShaderResourceView *views[1] = { srv0 };
-        if (g_original_ps_set_shader_resources != nullptr)
-            g_original_ps_set_shader_resources(context, 0, 1, views);
-        else
-            context->PSSetShaderResources(0, 1, views);
-        if (g_original_ps_set_samplers != nullptr)
-            g_original_ps_set_samplers(context, 0, 1, &sampler0);
-        else
-            context->PSSetSamplers(0, 1, &sampler0);
-        context->PSSetConstantBuffers(0, 1, &cb0);
-        context->OMSetBlendState(blend, blend_factor, sample_mask);
-        context->OMSetDepthStencilState(depth, stencil_ref);
-        context->RSSetState(rasterizer);
-    }
-};
-
-// 绑定 tone-map 的输入/输出并画全屏三角，然后恢复传入的上下文状态。
-// 两条入口共用同一段绑定序列——这正是此前逐行重复、容易只改一边的部分。
-void tone_map_bind_and_draw(ID3D11DeviceContext *context, const HdrSdrToneMapResources &resources,
-                            const ToneMapContextState &state)
-{
-    const D3D11_VIEWPORT viewport {
-        0.0f, 0.0f,
-        static_cast<float>(resources.width), static_cast<float>(resources.height),
-        0.0f, 1.0f,
-    };
-    struct ToneMapConstants
-    {
-        float paper_white;
-        float peak;
-        float pq_input;
-        float padding;
-    } constants {
-        static_cast<float>(g_config.hdr_sdr_tone_map_paper_white),
-        static_cast<float>(std::max(g_config.hdr_sdr_tone_map_peak, g_config.hdr_sdr_tone_map_paper_white)),
-        g_config.hdr_sdr_tone_map_pq_input ? 1.0f : 0.0f,
-        0.0f,
-    };
-
-    if (g_original_om_set_render_targets != nullptr)
-        g_original_om_set_render_targets(context, 1, &resources.target_view, nullptr);
-    else
-        context->OMSetRenderTargets(1, &resources.target_view, nullptr);
-    if (g_original_rs_set_viewports != nullptr)
-        g_original_rs_set_viewports(context, 1, &viewport);
-    else
-        context->RSSetViewports(1, &viewport);
-    context->IASetInputLayout(nullptr);
-    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    if (g_original_vs_set_shader != nullptr)
-        g_original_vs_set_shader(context, resources.vertex_shader, nullptr, 0);
-    else
-        context->VSSetShader(resources.vertex_shader, nullptr, 0);
-    if (g_original_ps_set_shader != nullptr)
-        g_original_ps_set_shader(context, resources.pixel_shader, nullptr, 0);
-    else
-        context->PSSetShader(resources.pixel_shader, nullptr, 0);
-    if (g_original_ps_set_shader_resources != nullptr)
-        g_original_ps_set_shader_resources(context, 0, 1, &resources.source_view);
-    else
-        context->PSSetShaderResources(0, 1, &resources.source_view);
-    if (g_original_ps_set_samplers != nullptr)
-        g_original_ps_set_samplers(context, 0, 1, &resources.sampler);
-    else
-        context->PSSetSamplers(0, 1, &resources.sampler);
-    context->UpdateSubresource(resources.constants, 0, nullptr, &constants, 0, 0);
-    context->PSSetConstantBuffers(0, 1, &resources.constants);
-    context->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
-    context->OMSetDepthStencilState(nullptr, 0);
-    context->RSSetState(nullptr);
-    if (g_original_draw != nullptr)
-        g_original_draw(context, 3, 0);
-    else
-        context->Draw(3, 0);
-    // 解绑 SRV0：tone-map 的源纹理马上可能被上层复用为渲染目标，
-    // 留着绑定会触发 D3D11 的 "resource still bound" 警告并阻止后续写。
-    ID3D11ShaderResourceView *null_view = nullptr;
-    if (g_original_ps_set_shader_resources != nullptr)
-        g_original_ps_set_shader_resources(context, 0, 1, &null_view);
-    else
-        context->PSSetShaderResources(0, 1, &null_view);
-    state.restore(context);
-}
-
-bool is_hdr_sdr_tone_map_composite_draw(UINT element_count)
-{
-    if (!g_config.hdr_sdr_tone_map || !g_config.hdr_swapchain_spoof || element_count != 3 ||
-        g_internal_bridge_dispatch)
-    {
-        return false;
-    }
-
-    ResourceInfo target {};
-    ResourceInfo source {};
-    std::uint32_t viewport_width = 0;
-    std::uint32_t viewport_height = 0;
-    std::uint32_t backbuffer_width = 0;
-    std::uint32_t backbuffer_height = 0;
-    {
-        std::lock_guard lock(g_state_mutex);
-        target = g_state.rtvs[0];
-        source = g_state.ps_srvs[0];
-        viewport_width = g_state.viewport_width;
-        viewport_height = g_state.viewport_height;
-        backbuffer_width = g_state.backbuffer_width;
-        backbuffer_height = g_state.backbuffer_height;
-    }
-
-    return target.format == DXGI_FORMAT_R10G10B10A2_UNORM &&
-        target.width == backbuffer_width && target.height == backbuffer_height &&
-        source.resource_key != 0 && source.resource_key != target.resource_key &&
-        source.format == DXGI_FORMAT_R8G8B8A8_TYPELESS &&
-        source.width == target.width && source.height == target.height &&
-        viewport_width == target.width && viewport_height == target.height;
-}
-
-bool hdr_sdr_tone_map_format_supported(DXGI_FORMAT format)
-{
-    switch (format)
-    {
-    case DXGI_FORMAT_R10G10B10A2_UNORM:
-    case DXGI_FORMAT_R16G16B16A16_FLOAT:
-    case DXGI_FORMAT_R11G11B10_FLOAT:
-    case DXGI_FORMAT_R8G8B8A8_UNORM:
-    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-        return true;
-    default:
-        return false;
-    }
-}
-
-void release_hdr_sdr_tone_map_resources_locked()
-{
-    auto release = [](auto *&resource)
-    {
-        if (resource != nullptr)
-        {
-            resource->Release();
-            resource = nullptr;
-        }
-    };
-    release(g_hdr_sdr_tone_map_resources.source_copy);
-    release(g_hdr_sdr_tone_map_resources.source_view);
-    release(g_hdr_sdr_tone_map_resources.source_target_view);
-    release(g_hdr_sdr_tone_map_resources.target_view);
-    release(g_hdr_sdr_tone_map_resources.target_texture);
-    release(g_hdr_sdr_tone_map_resources.vertex_shader);
-    release(g_hdr_sdr_tone_map_resources.pixel_shader);
-    release(g_hdr_sdr_tone_map_resources.sampler);
-    release(g_hdr_sdr_tone_map_resources.constants);
-    release(g_hdr_sdr_tone_map_resources.device);
-    g_hdr_sdr_tone_map_resources = {};
-    g_hdr_sdr_tone_map_shader_create_failed = false;
-}
-
-bool compile_hdr_sdr_tone_map_shaders_locked()
-{
-    if (g_hdr_sdr_tone_map_shader_compile_attempted)
-        return !g_hdr_sdr_tone_map_vs_bytecode.empty() && !g_hdr_sdr_tone_map_ps_bytecode.empty();
-
-    g_hdr_sdr_tone_map_shader_compile_attempted = true;
-    static constexpr char vertex_source[] = R"(
-struct VertexOutput
-{
-    float4 position : SV_Position;
-    float2 uv : TEXCOORD0;
-};
-
-VertexOutput main(uint vertex_id : SV_VertexID)
-{
-    VertexOutput output;
-    const float2 position = float2((vertex_id << 1) & 2, vertex_id & 2);
-    output.uv = position;
-    output.position = float4(position * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
-    return output;
-}
-)";
-    static constexpr char pixel_source[] = R"(
-cbuffer ToneMapConstants : register(b0)
-{
-    float paper_white_nits;
-    float peak_nits;
-    float pq_input;
-    float padding;
-};
-
-Texture2D<float4> SourceColor : register(t0);
-SamplerState LinearSampler : register(s0);
-
-float3 pq_to_nits(float3 value)
-{
-    const float m1 = 2610.0 / 16384.0;
-    const float m2 = 2523.0 / 32.0;
-    const float c1 = 3424.0 / 4096.0;
-    const float c2 = 2413.0 / 128.0;
-    const float c3 = 2392.0 / 128.0;
-    const float3 powered = pow(max(value, 0.0), 1.0 / m2);
-    return pow(max(powered - c1, 0.0) / max(c2 - c3 * powered, 1e-5), 1.0 / m1) * 10000.0;
-}
-
-float3 bt2020_to_bt709(float3 value)
-{
-    return float3(
-        dot(value, float3(1.660491, -0.587641, -0.072850)),
-        dot(value, float3(-0.124551, 1.132900, -0.008349)),
-        dot(value, float3(-0.018151, -0.100579, 1.118730)));
-}
-
-float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
-{
-    const float3 sampled = max(SourceColor.SampleLevel(LinearSampler, uv, 0.0).rgb, 0.0);
-    float3 scene_linear = sampled;
-    if (pq_input > 0.5)
-    {
-        // The spoofed SDR path still carries the game's HDR10 signal in a
-        // 10-bit UNORM target: decode ST.2084, convert its Rec.2020 gamut,
-        // then normalize against the SDR paper white before encoding gamma.
-        const float3 scene_nits = pq_to_nits(sampled);
-        // The engine advertises a P2020 swapchain, but the copied composite
-        // already carries display-referred RGB primaries. Treating it as
-        // P2020 here applies a second gamut conversion and desaturates the
-        // SDR result, so retain the composite's native RGB basis.
-        scene_linear = scene_nits / max(paper_white_nits, 1.0);
-
-        // Compress against the configured content peak. This leaves headroom
-        // above scene paper white instead of hard-clipping the whole HDR
-        // range at that anchor.
-        const float white_point = max(peak_nits / max(paper_white_nits, 1.0), 1.0);
-        const float white_point_sq = white_point * white_point;
-        const float scene_luma = dot(scene_linear, float3(0.2126, 0.7152, 0.0722));
-        const float mapped_luma = scene_luma * (1.0 + scene_luma / white_point_sq) /
-            (1.0 + scene_luma);
-        const float chroma_scale = mapped_luma / max(scene_luma, 1e-5);
-        scene_linear *= chroma_scale;
-    }
-    return float4(pow(saturate(scene_linear), 1.0 / 2.2), 1.0);
-}
-)";
-
-    const auto compile = [](const char *source, const char *name, const char *entry, const char *target,
-        std::vector<std::uint8_t> &output) -> bool
-    {
-        ID3DBlob *bytecode = nullptr;
-        ID3DBlob *errors = nullptr;
-        const HRESULT result = D3DCompile(
-            source,
-            std::strlen(source),
-            name,
-            nullptr,
-            nullptr,
-            entry,
-            target,
-            D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3,
-            0,
-            &bytecode,
-            &errors);
-        if (FAILED(result) || bytecode == nullptr)
-        {
-            std::string message = std::string("hdr_sdr_tone_map_shader_compile_failed stage=") + name +
-                " hr=" + std::to_string(static_cast<long>(result));
-            if (errors != nullptr && errors->GetBufferPointer() != nullptr)
-                message += " error=" + std::string(static_cast<const char *>(errors->GetBufferPointer()), errors->GetBufferSize());
-            LOG_ERROR(blog::cat::hdr, message);
-            if (errors != nullptr)
-                errors->Release();
-            if (bytecode != nullptr)
-                bytecode->Release();
-            return false;
-        }
-        const auto *begin = static_cast<const std::uint8_t *>(bytecode->GetBufferPointer());
-        output.assign(begin, begin + bytecode->GetBufferSize());
-        if (errors != nullptr)
-            errors->Release();
-        bytecode->Release();
-        return true;
-    };
-
-    return compile(vertex_source, "Dx11FsrBridgeHdrSdrToneMapVS", "main", "vs_5_0", g_hdr_sdr_tone_map_vs_bytecode) &&
-        compile(pixel_source, "Dx11FsrBridgeHdrSdrToneMapPS", "main", "ps_5_0", g_hdr_sdr_tone_map_ps_bytecode);
-}
-
-// ⚠️ 2026-09-27：`HdrSdrToneMapDrawResources` / `g_hdr_sdr_tone_map_draw_resources` /
-//   `release_hdr_sdr_tone_map_draw_resources_locked()` /
-//   `acquire_hdr_sdr_tone_map_draw_resources()` **已按死代码删除** ——
-//   这一组"draw 入口色调映射"资源从未被接线：`acquire_...` 全仓只有定义、没有调用点。
-
-bool ensure_hdr_sdr_tone_map_resources_locked(
-    ID3D11Device *device,
-    ID3D11Texture2D *target_texture,
-    ID3D11RenderTargetView *target_view)
-{
-    if (device == nullptr || target_texture == nullptr || target_view == nullptr)
-        return false;
-
-    D3D11_TEXTURE2D_DESC target_desc {};
-    target_texture->GetDesc(&target_desc);
-    if (target_desc.Width == 0 || target_desc.Height == 0 || target_desc.SampleDesc.Count != 1 ||
-        !hdr_sdr_tone_map_format_supported(target_desc.Format))
-        return false;
-
-    const std::uint64_t target_key = reinterpret_cast<std::uint64_t>(target_texture);
-    auto &resources = g_hdr_sdr_tone_map_resources;
-    const bool device_changed = resources.device != device;
-    const bool size_changed = resources.width != target_desc.Width || resources.height != target_desc.Height ||
-        resources.format != target_desc.Format;
-    if (device_changed || size_changed)
-    {
-        release_hdr_sdr_tone_map_resources_locked();
-        device->AddRef();
-        resources.device = device;
-        resources.width = target_desc.Width;
-        resources.height = target_desc.Height;
-        resources.format = target_desc.Format;
-
-        if (!compile_hdr_sdr_tone_map_shaders_locked())
-            return false;
-
-        D3D11_TEXTURE2D_DESC source_desc = target_desc;
-        source_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-        source_desc.CPUAccessFlags = 0;
-        source_desc.MiscFlags = 0;
-        source_desc.Usage = D3D11_USAGE_DEFAULT;
-        HRESULT result = device->CreateTexture2D(&source_desc, nullptr, &resources.source_copy);
-        if (FAILED(result) || resources.source_copy == nullptr)
-        {
-            LOG_DEBUG(blog::cat::hdr, "hdr_sdr_tone_map_source_create_failed hr=" + std::to_string(static_cast<long>(result)) +
-                " format=" + describe_dxgi_format(target_desc.Format));
-            release_hdr_sdr_tone_map_resources_locked();
-            return false;
-        }
-
-        D3D11_SHADER_RESOURCE_VIEW_DESC view_desc {};
-        view_desc.Format = target_desc.Format;
-        view_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        view_desc.Texture2D.MostDetailedMip = 0;
-        view_desc.Texture2D.MipLevels = 1;
-        result = device->CreateShaderResourceView(resources.source_copy, &view_desc, &resources.source_view);
-        if (FAILED(result) || resources.source_view == nullptr)
-        {
-            LOG_DEBUG(blog::cat::hdr, "hdr_sdr_tone_map_srv_create_failed hr=" + std::to_string(static_cast<long>(result)));
-            release_hdr_sdr_tone_map_resources_locked();
-            return false;
-        }
-
-        D3D11_RENDER_TARGET_VIEW_DESC target_view_desc {};
-        target_view_desc.Format = target_desc.Format;
-        target_view_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-        target_view_desc.Texture2D.MipSlice = 0;
-        result = device->CreateRenderTargetView(resources.source_copy, &target_view_desc, &resources.source_target_view);
-        if (FAILED(result) || resources.source_target_view == nullptr)
-        {
-            LOG_DEBUG(blog::cat::hdr, "hdr_sdr_tone_map_intermediate_rtv_create_failed hr=" + std::to_string(static_cast<long>(result)));
-            release_hdr_sdr_tone_map_resources_locked();
-            return false;
-        }
-
-        result = device->CreateVertexShader(
-            g_hdr_sdr_tone_map_vs_bytecode.data(), g_hdr_sdr_tone_map_vs_bytecode.size(), nullptr,
-            &resources.vertex_shader);
-        if (SUCCEEDED(result))
-        {
-            result = device->CreatePixelShader(
-                g_hdr_sdr_tone_map_ps_bytecode.data(), g_hdr_sdr_tone_map_ps_bytecode.size(), nullptr,
-                &resources.pixel_shader);
-        }
-        if (FAILED(result) || resources.vertex_shader == nullptr || resources.pixel_shader == nullptr)
-        {
-            LOG_DEBUG(blog::cat::hdr, "hdr_sdr_tone_map_shader_create_failed hr=" + std::to_string(static_cast<long>(result)));
-            release_hdr_sdr_tone_map_resources_locked();
-            return false;
-        }
-
-        D3D11_SAMPLER_DESC sampler_desc {};
-        sampler_desc.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
-        sampler_desc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sampler_desc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sampler_desc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sampler_desc.MinLOD = 0.0f;
-        sampler_desc.MaxLOD = D3D11_FLOAT32_MAX;
-        result = device->CreateSamplerState(&sampler_desc, &resources.sampler);
-        if (SUCCEEDED(result))
-        {
-            D3D11_BUFFER_DESC buffer_desc {};
-            buffer_desc.ByteWidth = 16;
-            buffer_desc.Usage = D3D11_USAGE_DEFAULT;
-            buffer_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-            result = device->CreateBuffer(&buffer_desc, nullptr, &resources.constants);
-        }
-        if (FAILED(result) || resources.sampler == nullptr || resources.constants == nullptr)
-        {
-            LOG_DEBUG(blog::cat::hdr, "hdr_sdr_tone_map_state_create_failed hr=" + std::to_string(static_cast<long>(result)));
-            release_hdr_sdr_tone_map_resources_locked();
-            return false;
-        }
-
-        LOG_DEBUG(blog::cat::hdr, "hdr_sdr_tone_map_resources_created size=" +
-            std::to_string(target_desc.Width) + "x" + std::to_string(target_desc.Height) +
-            " format=" + describe_dxgi_format(target_desc.Format));
-    }
-
-    if (resources.target_key != target_key)
-    {
-        if (resources.target_view != nullptr)
-            resources.target_view->Release();
-        if (resources.target_texture != nullptr)
-            resources.target_texture->Release();
-        target_texture->AddRef();
-        target_view->AddRef();
-        resources.target_texture = target_texture;
-        resources.target_view = target_view;
-        resources.target_key = target_key;
-    }
-    return resources.source_copy != nullptr && resources.source_view != nullptr &&
-        resources.target_view != nullptr && resources.vertex_shader != nullptr &&
-        resources.pixel_shader != nullptr && resources.sampler != nullptr && resources.constants != nullptr;
-}
-
-// 2026-12-19：交换链重建为 8-bit SDR 后缓冲时清除 PQ 链门控。
-// 不凭 R10G10B10A2 判 HDR：原神 SDR 的 pre-FSR2 颜色缓冲同样是 fmt 23。
-bool is_sdr_8bit_swapchain_format(DXGI_FORMAT format);
-
-void tone_map_hdr_backbuffer_to_sdr(IDXGISwapChain *swapchain, std::uint64_t frame_index)
-{
-    if (!g_config.hdr_sdr_tone_map || !g_config.hdr_swapchain_spoof || swapchain == nullptr || g_internal_bridge_dispatch)
-        return;
-
-    ID3D11Device *device = nullptr;
-    if (FAILED(swapchain->GetDevice(IID_PPV_ARGS(&device))) || device == nullptr)
-        return;
-    ID3D11DeviceContext *context = nullptr;
-    device->GetImmediateContext(&context);
-    if (context == nullptr)
-    {
-        device->Release();
-        return;
-    }
-
-    ID3D11RenderTargetView *bound_target = nullptr;
-    context->OMGetRenderTargets(1, &bound_target, nullptr);
-    if (bound_target == nullptr)
-    {
-        context->Release();
-        device->Release();
-        return;
-    }
-    ID3D11Resource *target_resource = nullptr;
-    bound_target->GetResource(&target_resource);
-    ID3D11Texture2D *target_texture = nullptr;
-    if (target_resource != nullptr)
-        target_resource->QueryInterface(IID_PPV_ARGS(&target_texture));
-    if (target_resource != nullptr)
-        target_resource->Release();
-    if (target_texture == nullptr)
-    {
-        bound_target->Release();
-        context->Release();
-        device->Release();
-        return;
-    }
-
-    DXGI_SWAP_CHAIN_DESC swapchain_desc {};
-    bool is_swapchain_target = SUCCEEDED(swapchain->GetDesc(&swapchain_desc));
-    if (is_swapchain_target)
-    {
-        is_swapchain_target = false;
-        for (UINT index = 0; index < swapchain_desc.BufferCount; ++index)
-        {
-            ID3D11Texture2D *buffer = nullptr;
-            if (SUCCEEDED(swapchain->GetBuffer(index, IID_PPV_ARGS(&buffer))) && buffer != nullptr)
-            {
-                is_swapchain_target = buffer == target_texture;
-                buffer->Release();
-                if (is_swapchain_target)
-                    break;
-            }
-        }
-    }
-    if (!is_swapchain_target)
-    {
-        target_texture->Release();
-        bound_target->Release();
-        context->Release();
-        device->Release();
-        return;
-    }
-
-    std::lock_guard tone_map_lock(g_hdr_sdr_tone_map_mutex);
-    if (!ensure_hdr_sdr_tone_map_resources_locked(device, target_texture, bound_target))
-    {
-        target_texture->Release();
-        bound_target->Release();
-        context->Release();
-        device->Release();
-        return;
-    }
-
-    auto &resources = g_hdr_sdr_tone_map_resources;
-    ToneMapContextState state;
-    state.save(context);
-
-    {
-        ScopedInternalBridgeDispatch internal_dispatch_scope;
-        ScopedContextVtableBypass context_vtable_bypass(context);
-        // 后处理入口没有「游戏 draw 要落到源纹理」这一步：直接把后备缓冲拷进 source_copy。
-        if (g_original_om_set_render_targets != nullptr)
-            g_original_om_set_render_targets(context, 0, nullptr, nullptr);
-        else
-            context->OMSetRenderTargets(0, nullptr, nullptr);
-        if (g_original_copy_resource != nullptr)
-            g_original_copy_resource(context, resources.source_copy, target_texture);
-        else
-            context->CopyResource(resources.source_copy, target_texture);
-        tone_map_bind_and_draw(context, resources, state);
-    }
-    // 析构释放所有保存的引用（含 class instances、viewport/blend/depth/rasterizer）。
-
-    if (!g_hdr_sdr_tone_map_logged.exchange(true, std::memory_order_relaxed))
-    {
-        LOG_DEBUG(blog::cat::hdr, "hdr_sdr_tone_map_active frame=" + std::to_string(frame_index) +
-            " paper_white=" + std::to_string(g_config.hdr_sdr_tone_map_paper_white) +
-            " peak=" + std::to_string(g_config.hdr_sdr_tone_map_peak) +
-            " pq_input=" + std::to_string(g_config.hdr_sdr_tone_map_pq_input ? 1 : 0));
-    }
-
-    target_texture->Release();
-    bound_target->Release();
-    context->Release();
-    device->Release();
-}
-
 static void **current_original_vtable_key(void *instance)
 {
     if (instance == nullptr)
@@ -9179,24 +4061,6 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_in
     perf_probe::note_frame(perf_probe::FrameSource::present);
     perf_probe::maybe_flush();
 #endif
-#if defined(DX11FSRBRIDGE_SERVER_DEBUG_RUNTIME) && defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
-    static std::uint32_t last_fsr2_query_mask = UINT32_MAX;
-    const std::uint32_t fsr2_query_mask = fsr2_get_proc_address_shim_query_mask();
-    if (fsr2_query_mask != last_fsr2_query_mask)
-    {
-        last_fsr2_query_mask = fsr2_query_mask;
-        LOG_INFO(blog::cat::core, "server_debug_fsr2_queries mask=" + hex64(fsr2_query_mask) +
-            " create=" + std::to_string((fsr2_query_mask & (1u << 0)) != 0) +
-            " dispatch=" + std::to_string((fsr2_query_mask & (1u << 1)) != 0) +
-            " destroy=" + std::to_string((fsr2_query_mask & (1u << 2)) != 0) +
-            " ratio=" + std::to_string((fsr2_query_mask & (1u << 3)) != 0) +
-            " resolution=" + std::to_string((fsr2_query_mask & (1u << 4)) != 0) +
-            " jitter=" + std::to_string((fsr2_query_mask & (1u << 5)) != 0));
-    }
-#endif
-#if defined(DX11FSRBRIDGE_FINAL_SCENE_PROBE)
-    update_final_scene_probe_backbuffers(swapchain);
-#endif
     DXGI_SWAP_CHAIN_DESC desc {};
     const bool desc_available = SUCCEEDED(swapchain->GetDesc(&desc));
     std::uint64_t frame_index = 0;
@@ -9220,11 +4084,6 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_in
     // 刻意**没有**热键轮询：`JitterFlagHotkey` 在游戏里被游戏吃掉（用户实测按 F3 无反应），
     // 而 A/B 已在调查期完成 ⇒ 正式版不再留一个"看起来能用、实际按不动"的热键
     // （见 TransparentJitterHook.h 的说明）。要关掉修复就在 ini 里写 TransparentJitter=0。
-
-#if defined(DX11FSRBRIDGE_FINAL_SCENE_PROBE)
-    flush_final_scene_probe(frame_index);
-    poll_final_scene_snapshot(swapchain);
-#endif
 
     // 2026-12-04（OPEN-ISSUES §9）：present frame= 补计数闸门（前 4 帧 + 每 1024 帧一次），
     // 避免诊断构建启用 Present 钩子时每帧构造字符串并写 INFO 日志（曾 4 分钟产出 35,102 条 /
@@ -9271,20 +4130,6 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_in
         last_present_tick = probe_now;
     }
 #endif // DX11FSRBRIDGE_ENABLE_DIAGNOSTICS（Ffx12PresentProbe）
-#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME) && defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
-    static std::atomic_uint64_t last_runtime_status_tick { 0 };
-    const ULONGLONG now = GetTickCount64();
-    std::uint64_t last_tick = last_runtime_status_tick.load(std::memory_order_relaxed);
-    if (now - last_tick >= 5000 &&
-        last_runtime_status_tick.compare_exchange_strong(last_tick, now, std::memory_order_relaxed))
-    {
-        LOG_DEBUG(blog::cat::upscale, "fsr2_runtime_status frame=" + std::to_string(frame_index) +
-            " candidates=" + std::to_string(g_fsr2_translation_candidate_count.load(std::memory_order_relaxed)) +
-            " dispatches=" + std::to_string(g_fsr2_translation_dispatch_count.load(std::memory_order_relaxed)) +
-            " failures=" + std::to_string(g_fsr2_translation_failure_count.load(std::memory_order_relaxed))); // 旧 shim 已移除
-    }
-#endif
-    tone_map_hdr_backbuffer_to_sdr(swapchain, frame_index);
     // 异步交叠（async upscale）：Present 前完成挂起的 FFX——等待输出就绪并
     // 拷贝回游戏目标。FFX 与游戏本帧后续渲染已在 GPU 上并行（消除每帧硬停）。
     // 无挂起时零开销（单锁内布尔检查）。
@@ -9464,81 +4309,10 @@ static resize_buffers_fn original_resize_buffers_for(void *instance)
     return nullptr;
 }
 
-static set_fullscreen_state_fn original_set_fullscreen_state_for(void *instance)
-{
-    return lookup_swapchain_vtable_original(
-        instance, g_original_set_fullscreen_state_by_vtable, g_original_set_fullscreen_state);
-}
-
-static get_fullscreen_state_fn original_get_fullscreen_state_for(void *instance)
-{
-    return lookup_swapchain_vtable_original(
-        instance, g_original_get_fullscreen_state_by_vtable, g_original_get_fullscreen_state);
-}
-
-static resize_target_fn original_resize_target_for(void *instance)
-{
-    return lookup_swapchain_vtable_original(
-        instance, g_original_resize_target_by_vtable, g_original_resize_target);
-}
-
-static check_color_space_support_fn original_check_color_space_support_for(void *instance)
-{
-    return lookup_swapchain_vtable_original(
-        instance, g_original_check_color_space_support_by_vtable, g_original_check_color_space_support);
-}
-
 static set_color_space1_fn original_set_color_space1_for(void *instance)
 {
     return lookup_swapchain_vtable_original(
         instance, g_original_set_color_space1_by_vtable, g_original_set_color_space1);
-}
-
-static set_hdr_metadata_fn original_set_hdr_metadata_for(void *instance)
-{
-    return lookup_swapchain_vtable_original(
-        instance, g_original_set_hdr_metadata_by_vtable, g_original_set_hdr_metadata);
-}
-
-HRESULT STDMETHODCALLTYPE hooked_set_fullscreen_state(IDXGISwapChain *swapchain, BOOL fullscreen, IDXGIOutput *target)
-{
-    if (!is_hooked_game_swapchain(swapchain))
-    {
-        const set_fullscreen_state_fn original = original_set_fullscreen_state_for(swapchain);
-        return original != nullptr ? original(swapchain, fullscreen, target) : DXGI_ERROR_INVALID_CALL;
-    }
-    if (!fullscreen && dlssg_dxgi_workaround_active())
-    {
-        static std::atomic_uint64_t skip_count = 0;
-        const std::uint64_t count = skip_count.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (count == 1 || count % 16 == 0)
-        {
-            LOG_INFO(blog::cat::coexist, "dlssg_dxgi_workaround skip_set_fullscreen_state fullscreen=0 count=" +
-                std::to_string(count) + " target=" + hex64(reinterpret_cast<std::uint64_t>(target)));
-        }
-        return S_OK;
-    }
-
-    // 兜底链（2026-11-21，Refs #19）：按 vtable 查本类的原函数 → 全局 → DXGI_ERROR_INVALID_CALL。
-    // 本槽没有「按对象为键」的表（那是 present / resize_buffers 独有的更细粒度机制）。
-    const set_fullscreen_state_fn original = original_set_fullscreen_state_for(swapchain);
-    return original != nullptr
-        ? original(swapchain, fullscreen, target)
-        : DXGI_ERROR_INVALID_CALL;
-}
-
-HRESULT STDMETHODCALLTYPE hooked_get_fullscreen_state(IDXGISwapChain *swapchain, BOOL *fullscreen, IDXGIOutput **target)
-{
-    if (!is_hooked_game_swapchain(swapchain))
-    {
-        const get_fullscreen_state_fn original = original_get_fullscreen_state_for(swapchain);
-        return original != nullptr ? original(swapchain, fullscreen, target) : DXGI_ERROR_INVALID_CALL;
-    }
-    // 兜底链同 hooked_set_fullscreen_state：按 vtable → 全局 → DXGI_ERROR_INVALID_CALL。
-    const get_fullscreen_state_fn original = original_get_fullscreen_state_for(swapchain);
-    return original != nullptr
-        ? original(swapchain, fullscreen, target)
-        : DXGI_ERROR_INVALID_CALL;
 }
 
 HRESULT STDMETHODCALLTYPE hooked_resize_buffers(
@@ -9556,40 +4330,6 @@ HRESULT STDMETHODCALLTYPE hooked_resize_buffers(
             ? original(swapchain, buffer_count, width, height, format, flags)
             : DXGI_ERROR_INVALID_CALL;
     }
-    DXGI_FORMAT effective_format = format;
-    if (g_config.native_ldr_swapchain_unorm && format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
-    {
-        effective_format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        LOG_INFO(blog::cat::core, "native_ldr_resize_buffers_format from=29/R8G8B8A8_UNORM_SRGB to=28/R8G8B8A8_UNORM");
-    }
-    if (dlssg_dxgi_workaround_active() && swapchain != nullptr)
-    {
-        DXGI_SWAP_CHAIN_DESC current {};
-        if (SUCCEEDED(swapchain->GetDesc(&current)))
-        {
-            const bool unchanged =
-                (buffer_count == 0 || buffer_count == current.BufferCount) &&
-                (width == 0 || width == current.BufferDesc.Width) &&
-                (height == 0 || height == current.BufferDesc.Height) &&
-                (format == DXGI_FORMAT_UNKNOWN || format == current.BufferDesc.Format) &&
-                flags == current.Flags;
-            if (unchanged)
-            {
-                static std::atomic_uint64_t skip_count = 0;
-                const std::uint64_t count = skip_count.fetch_add(1, std::memory_order_relaxed) + 1;
-                if (count == 1 || count % 16 == 0)
-                {
-                    LOG_INFO(blog::cat::coexist, "dlssg_dxgi_workaround skip_noop_resize_buffers count=" +
-                        std::to_string(count) + " request=" +
-                        std::to_string(buffer_count) + "/" + std::to_string(width) + "x" +
-                        std::to_string(height) + " fmt=" + std::to_string(static_cast<UINT>(format)) +
-                        " flags=" + std::to_string(flags));
-                }
-                return S_OK;
-            }
-        }
-    }
-
     // 兜底链（2026-11-21，Refs #19；同日修正**顺序**，理由见下）：
     //   ① g_original_resize_buffers_by_vtable（按类 / 原 vtable）—— 优先
     //   ② g_original_resize_buffers_by_instance（按对象）—— 只在 ① 拿不到键或未命中时
@@ -9609,12 +4349,10 @@ HRESULT STDMETHODCALLTYPE hooked_resize_buffers(
     const resize_buffers_fn original_resize = original_resize_buffers_for(swapchain);
 
     const HRESULT result = original_resize != nullptr
-        ? original_resize(swapchain, buffer_count, width, height, effective_format, flags)
+        ? original_resize(swapchain, buffer_count, width, height, format, flags)
         : DXGI_ERROR_INVALID_CALL;
     if (SUCCEEDED(result))
     {
-        update_swapchain_backbuffer_resources(swapchain);
-        apply_hdr_swapchain_force(swapchain);
         // 2026-12-19：ResizeBuffers 成功后重读后缓冲格式：
         //   ① 8-bit SDR 后缓冲 → 清零 ffx12 PQ 链的 HDR10 门控（NGX=OFF 构型也必须生效）；
         //   ② 交给 ngx 侧刷新格式（G10 判据依赖后缓冲格式；必须留在 ENABLE_NGX 守卫内，
@@ -9647,59 +4385,6 @@ HRESULT STDMETHODCALLTYPE hooked_resize_buffers(
         }
     }
     return result;
-}
-
-HRESULT STDMETHODCALLTYPE hooked_resize_target(IDXGISwapChain *swapchain, const DXGI_MODE_DESC *target_parameters)
-{
-    if (!is_hooked_game_swapchain(swapchain))
-    {
-        const resize_target_fn original = original_resize_target_for(swapchain);
-        return original != nullptr ? original(swapchain, target_parameters) : DXGI_ERROR_INVALID_CALL;
-    }
-    if (dlssg_dxgi_workaround_active())
-    {
-        static std::atomic_uint64_t skip_count = 0;
-        const std::uint64_t count = skip_count.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (count == 1 || count % 16 == 0)
-        {
-            std::string detail = "null";
-            if (target_parameters != nullptr)
-            {
-                detail = std::to_string(target_parameters->Width) + "x" +
-                    std::to_string(target_parameters->Height) + " fmt=" +
-                    std::to_string(static_cast<UINT>(target_parameters->Format));
-            }
-            LOG_INFO(blog::cat::coexist, "dlssg_dxgi_workaround skip_resize_target count=" +
-                std::to_string(count) + " target=" + detail);
-        }
-        return S_OK;
-    }
-
-    // 兜底链（2026-11-21，Refs #19）：按 vtable → 全局 → DXGI_ERROR_INVALID_CALL。
-    const resize_target_fn original = original_resize_target_for(swapchain);
-    return original != nullptr
-        ? original(swapchain, target_parameters)
-        : DXGI_ERROR_INVALID_CALL;
-}
-
-bool hdr_swapchain_spoof_active()
-{
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    return g_config.hdr_swapchain_spoof;
-#else
-    // 发布构建：HDR 交换链伪装整块不参与编译 ⇒ 判据恒为假（键也不再读取）
-    return false;
-#endif
-}
-
-bool hdr_swapchain_force_active()
-{
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    return g_config.hdr_swapchain_force;
-#else
-    // 发布构建：HDR 线性色彩空间强制整块不参与编译 ⇒ 判据恒为假（键也不再读取）
-    return false;
-#endif
 }
 
 bool is_sdr_8bit_swapchain_format(DXGI_FORMAT format)
@@ -9801,46 +4486,6 @@ bool is_hdr10_color_space(DXGI_COLOR_SPACE_TYPE color_space)
     return false;
 }
 
-HRESULT STDMETHODCALLTYPE hooked_check_color_space_support(
-    IDXGISwapChain3 *swapchain,
-    DXGI_COLOR_SPACE_TYPE color_space,
-    UINT *support)
-{
-    if (!is_hooked_game_swapchain(swapchain))
-    {
-        const check_color_space_support_fn original = original_check_color_space_support_for(swapchain);
-        return original != nullptr ? original(swapchain, color_space, support) : DXGI_ERROR_INVALID_CALL;
-    }
-    void *const caller = _ReturnAddress();
-    // 兜底链（2026-11-21，Refs #19）：按 vtable → 全局 → DXGI_ERROR_INVALID_CALL。
-    // ★ 本槽**不能**像 hooked_set_hdr_metadata 那样在 spoof 为真时短路跳过原函数：
-    //   它的原函数负责把 *support 填上（本函数随后只对 spoof 命中项 OR 标志位），
-    //   先算 spoof 再跳过原函数会让 *support 保持调用方传入的旧值 ⇒ 调用方读到垃圾。
-    //   这里「先调原函数、后算 spoof」是有意的顺序，不是遗漏。
-    const check_color_space_support_fn original = original_check_color_space_support_for(swapchain);
-    const HRESULT physical_hr = original != nullptr
-        ? original(swapchain, color_space, support)
-        : DXGI_ERROR_INVALID_CALL;
-    const bool spoof = hdr_swapchain_spoof_active() && is_hdr10_color_space(color_space);
-    if (spoof && support != nullptr)
-        *support |= DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT;
-
-#if defined(DX11FSRBRIDGE_COLOR_DIAGNOSTICS)
-    const bool should_log = true;
-#else
-    const bool should_log = spoof;
-#endif
-    if (should_log)
-    {
-        LOG_DEBUG(blog::cat::hook, "dxgi_color_check swapchain=" + hex64(reinterpret_cast<std::uintptr_t>(swapchain)) +
-            " caller=" + module_path_from_address(caller) +
-            " requested=" + std::to_string(static_cast<unsigned>(color_space)) + "/" + color_space_name(color_space) +
-            " physical_hr=" + hex64(static_cast<std::uint32_t>(physical_hr)) +
-            " support=" + (support != nullptr ? hex64(*support) : std::string("null")) +
-            " spoof=" + std::to_string(spoof ? 1 : 0));
-    }
-    return spoof ? S_OK : physical_hr;
-}
 
 HRESULT STDMETHODCALLTYPE hooked_set_color_space1(
     IDXGISwapChain3 *swapchain,
@@ -9851,190 +4496,32 @@ HRESULT STDMETHODCALLTYPE hooked_set_color_space1(
         const set_color_space1_fn original = original_set_color_space1_for(swapchain);
         return original != nullptr ? original(swapchain, color_space) : DXGI_ERROR_INVALID_CALL;
     }
-    void *const caller = _ReturnAddress();
-    // 原实现在本调用点对 is_hdr10_color_space(color_space) **求值两次**
-    //   （① spoof 判据、② ngx::set_swapchain_hdr 的实参）。该函数内部读
-    //   ngx::swapchain_format()（atomic），两次求值之间可能被写方翻转
-    //   ⇒「放行/拦截的判定」与「告诉 NGX 的状态」可能不是同一个结论。
-    //   改为**一次求值、两处复用**：spoof 与 NGX 侧看到同一结果。
     const bool hdr10 = is_hdr10_color_space(color_space);
-    const bool spoof = hdr_swapchain_spoof_active() && hdr10;
     ffx12::set_swapchain_hdr(hdr10);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
     // T-8：把 swapchain 的 HDR 状态告诉 NGX（本游戏 HDR 由注册表在启动时决定，不运行时切换）
     ngx::set_swapchain_hdr(hdr10);
     ngx12::set_swapchain_hdr(hdr10);
 #endif
-    const DXGI_COLOR_SPACE_TYPE physical_color_space = spoof
-        ? DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
-        : color_space;
     // 兜底链（2026-11-21，Refs #19）：按 vtable → 全局 → DXGI_ERROR_INVALID_CALL。
     const set_color_space1_fn original = original_set_color_space1_for(swapchain);
-    const HRESULT physical_hr = original != nullptr
-        ? original(swapchain, physical_color_space)
+    return original != nullptr
+        ? original(swapchain, color_space)
         : DXGI_ERROR_INVALID_CALL;
-
-#if defined(DX11FSRBRIDGE_COLOR_DIAGNOSTICS)
-    const bool should_log = true;
-#else
-    const bool should_log = spoof;
-#endif
-    if (should_log)
-    {
-        LOG_DEBUG(blog::cat::hook, "dxgi_color_set swapchain=" + hex64(reinterpret_cast<std::uintptr_t>(swapchain)) +
-            " caller=" + module_path_from_address(caller) +
-            " requested=" + std::to_string(static_cast<unsigned>(color_space)) + "/" + color_space_name(color_space) +
-            " physical=" + std::to_string(static_cast<unsigned>(physical_color_space)) + "/" + color_space_name(physical_color_space) +
-            " physical_hr=" + hex64(static_cast<std::uint32_t>(physical_hr)) +
-            " spoof=" + std::to_string(spoof ? 1 : 0));
-    }
-    return spoof ? S_OK : physical_hr;
-}
-
-HRESULT STDMETHODCALLTYPE hooked_set_hdr_metadata(
-    IDXGISwapChain4 *swapchain,
-    DXGI_HDR_METADATA_TYPE type,
-    UINT size,
-    void *metadata)
-{
-    if (!is_hooked_game_swapchain(swapchain))
-    {
-        const set_hdr_metadata_fn original = original_set_hdr_metadata_for(swapchain);
-        return original != nullptr ? original(swapchain, type, size, metadata) : DXGI_ERROR_INVALID_CALL;
-    }
-    void *const caller = _ReturnAddress();
-    const bool spoof = hdr_swapchain_spoof_active() && type == DXGI_HDR_METADATA_TYPE_HDR10;
-    // 兜底链（2026-11-21，Refs #19）：按 vtable → 全局 → DXGI_ERROR_INVALID_CALL。
-    // 注意 spoof 分支仍然最先短路（spoof 为真时**不调用**原函数），这与兜底链无关。
-    const set_hdr_metadata_fn original = spoof ? nullptr : original_set_hdr_metadata_for(swapchain);
-    const HRESULT physical_hr = spoof
-        ? S_OK
-        : (original != nullptr
-            ? original(swapchain, type, size, metadata)
-            : DXGI_ERROR_INVALID_CALL);
-
-#if defined(DX11FSRBRIDGE_COLOR_DIAGNOSTICS)
-    const bool should_log = true;
-#else
-    const bool should_log = spoof;
-#endif
-    // 发布构建下 should_log 恒为假：拼串整体下沉进 if，避免每帧白做格式化与模块扫描
-    if (should_log)
-    {
-        std::ostringstream message;
-        message << "dxgi_hdr_metadata swapchain=" << hex64(reinterpret_cast<std::uintptr_t>(swapchain))
-            << " caller=" << module_path_from_address(caller)
-            << " type=" << static_cast<unsigned>(type) << "/" << hdr_metadata_type_name(type)
-            << " size=" << size
-            << " physical_hr=" << hex64(static_cast<std::uint32_t>(physical_hr))
-            << " spoof=" << (spoof ? 1 : 0);
-        if (type == DXGI_HDR_METADATA_TYPE_HDR10 && metadata != nullptr && size >= sizeof(DXGI_HDR_METADATA_HDR10))
-        {
-            const auto &hdr10 = *static_cast<const DXGI_HDR_METADATA_HDR10 *>(metadata);
-            message << " red=" << hdr10.RedPrimary[0] << "," << hdr10.RedPrimary[1]
-                << " green=" << hdr10.GreenPrimary[0] << "," << hdr10.GreenPrimary[1]
-                << " blue=" << hdr10.BluePrimary[0] << "," << hdr10.BluePrimary[1]
-                << " white=" << hdr10.WhitePoint[0] << "," << hdr10.WhitePoint[1]
-                << " max_mastering=" << hdr10.MaxMasteringLuminance
-                << " min_mastering=" << hdr10.MinMasteringLuminance
-                << " max_cll=" << hdr10.MaxContentLightLevel
-                << " max_fall=" << hdr10.MaxFrameAverageLightLevel;
-        }
-        LOG_INFO(blog::cat::hdr, message.str());
-    }
-    return spoof ? S_OK : physical_hr;
-}
-
-void apply_hdr_swapchain_force(IDXGISwapChain *swapchain)
-{
-    if (!hdr_swapchain_force_active() || swapchain == nullptr)
-        return;
-
-    IDXGISwapChain3 *swapchain3 = nullptr;
-    if (FAILED(swapchain->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void **>(&swapchain3))) ||
-        swapchain3 == nullptr)
-    {
-        LOG_DEBUG(blog::cat::hdr, "dxgi_hdr_force unavailable reason=no_IDXGISwapChain3");
-        return;
-    }
-
-    constexpr DXGI_COLOR_SPACE_TYPE requested_color_space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-    UINT support = 0;
-    const HRESULT check_hr = swapchain3->CheckColorSpaceSupport(requested_color_space, &support);
-    HRESULT set_hr = S_FALSE;
-    if (SUCCEEDED(check_hr) && (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) != 0)
-        set_hr = swapchain3->SetColorSpace1(requested_color_space);
-
-    LOG_DEBUG(blog::cat::hdr, "dxgi_hdr_force requested=" + std::to_string(static_cast<unsigned>(requested_color_space)) + "/" +
-        color_space_name(requested_color_space) +
-        " check_hr=" + hex64(static_cast<std::uint32_t>(check_hr)) +
-        " support=" + hex64(support) +
-        " set_hr=" + hex64(static_cast<std::uint32_t>(set_hr)));
-    swapchain3->Release();
 }
 
 void STDMETHODCALLTYPE hooked_ps_set_shader_resources(ID3D11DeviceContext *context, UINT start_slot, UINT count, ID3D11ShaderResourceView *const *views)
 {
-#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    if (g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state)
-    {
-        g_original_ps_set_shader_resources(context, start_slot, count, views);
-        return;
-    }
-    if (g_config.fsr2_fast_state_tracking && g_config.fsr2_translation_mode == 2 &&
-        g_mode2_fast_target_ps_hash.load(std::memory_order_relaxed) != 0)
-    {
-        g_original_ps_set_shader_resources(context, start_slot, count, views);
-        return;
-    }
-    constexpr UINT tracked_slot_count = 7;
-    if (start_slot < tracked_slot_count)
-    {
-        const UINT tracked_count = std::min(count, tracked_slot_count - start_slot);
-        std::lock_guard lock(g_state_mutex);
-        update_view_array(g_state.ps_srvs, start_slot, tracked_count, views, L"ps_srv");
-    }
-#else
-    {
-        std::lock_guard lock(g_state_mutex);
-        update_view_array(g_state.ps_srvs, start_slot, count, views, L"ps_srv");
-    }
-#endif
     g_original_ps_set_shader_resources(context, start_slot, count, views);
 }
 
 void STDMETHODCALLTYPE hooked_vs_set_shader(ID3D11DeviceContext *context, ID3D11VertexShader *shader, ID3D11ClassInstance *const *class_instances, UINT class_instances_count)
 {
-#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    if (g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state)
-    {
-        g_original_vs_set_shader(context, shader, class_instances, class_instances_count);
-        return;
-    }
-#endif
-    const ShaderInfo shader_info = lookup_vertex_shader_info(shader);
-    {
-        std::lock_guard lock(g_state_mutex);
-        g_state.current_vs_shader = reinterpret_cast<std::uint64_t>(shader);
-        g_state.current_vs_hash = shader_info.hash;
-        g_state.current_vs_size = shader_info.bytecode_size;
-    }
     g_original_vs_set_shader(context, shader, class_instances, class_instances_count);
 }
 
 void STDMETHODCALLTYPE hooked_vs_set_constant_buffers(ID3D11DeviceContext *context, UINT start_slot, UINT count, ID3D11Buffer *const *buffers)
 {
-#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    if (g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state)
-    {
-        g_original_vs_set_constant_buffers(context, start_slot, count, buffers);
-        return;
-    }
-#endif
-    {
-        std::lock_guard lock(g_state_mutex);
-        update_constant_buffer_array(g_state.vs_cbs, start_slot, count, buffers);
-    }
     g_original_vs_set_constant_buffers(context, start_slot, count, buffers);
 }
 
@@ -10045,130 +4532,31 @@ void STDMETHODCALLTYPE hooked_ps_set_shader(ID3D11DeviceContext *context, ID3D11
     // ⚠️ 已知局限（未验证）：这是全局影子，若多 immediate context 交替驱动，抓取可能读到
     //    另一 context 的 PS（与原 PS 门控同一权衡；本游戏实机未观测到多 immediate context）。
     g_on_demand_ps_key.store(reinterpret_cast<std::uint64_t>(shader), std::memory_order_relaxed);
-#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    if (g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state)
-    {
-        g_original_ps_set_shader(context, shader, class_instances, class_instances_count);
-        return;
-    }
-    const std::uint64_t fast_target_hash = g_mode2_fast_target_ps_hash.load(std::memory_order_relaxed);
-    if (g_config.fsr2_fast_state_tracking && g_config.fsr2_translation_mode == 2 && fast_target_hash != 0)
-    {
-        const std::uint64_t shader_key = reinterpret_cast<std::uint64_t>(shader);
-        const std::uint64_t target_key = g_mode2_fast_target_ps_key.load(std::memory_order_relaxed);
-        g_current_ps_hash.store(shader_key == target_key ? fast_target_hash : 0, std::memory_order_relaxed);
-        g_original_ps_set_shader(context, shader, class_instances, class_instances_count);
-        return;
-    }
-#endif
-    const ShaderInfo shader_info = lookup_pixel_shader_info(shader);
-    g_current_ps_hash.store(shader_info.hash, std::memory_order_relaxed);
-    {
-        std::lock_guard lock(g_state_mutex);
-        g_state.current_ps_shader = reinterpret_cast<std::uint64_t>(shader);
-        g_state.current_ps_hash = shader_info.hash;
-        g_state.current_ps_size = shader_info.bytecode_size;
-    }
     g_original_ps_set_shader(context, shader, class_instances, class_instances_count);
 }
 
 void STDMETHODCALLTYPE hooked_ps_set_constant_buffers(ID3D11DeviceContext *context, UINT start_slot, UINT count, ID3D11Buffer *const *buffers)
 {
-#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    if (g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state)
-    {
-        g_original_ps_set_constant_buffers(context, start_slot, count, buffers);
-        return;
-    }
-    if (g_config.fsr2_fast_state_tracking && g_config.fsr2_translation_mode == 2 &&
-        g_mode2_fast_target_ps_hash.load(std::memory_order_relaxed) != 0)
-    {
-        g_original_ps_set_constant_buffers(context, start_slot, count, buffers);
-        return;
-    }
-    if (start_slot == 0 && count != 0)
-    {
-        std::lock_guard lock(g_state_mutex);
-        update_constant_buffer_array(g_state.ps_cbs, 0, 1, buffers);
-    }
-#else
-    {
-        std::lock_guard lock(g_state_mutex);
-        update_constant_buffer_array(g_state.ps_cbs, start_slot, count, buffers);
-    }
-#endif
     g_original_ps_set_constant_buffers(context, start_slot, count, buffers);
 }
 
 void STDMETHODCALLTYPE hooked_cs_set_shader_resources(ID3D11DeviceContext *context, UINT start_slot, UINT count, ID3D11ShaderResourceView *const *views)
 {
-#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    if (g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state)
-    {
-        g_original_cs_set_shader_resources(context, start_slot, count, views);
-        return;
-    }
-#endif
-    {
-        std::lock_guard lock(g_state_mutex);
-        update_view_array(g_state.cs_srvs, start_slot, count, views, L"cs_srv");
-    }
     g_original_cs_set_shader_resources(context, start_slot, count, views);
 }
 
 void STDMETHODCALLTYPE hooked_cs_set_uavs(ID3D11DeviceContext *context, UINT start_slot, UINT count, ID3D11UnorderedAccessView *const *views, const UINT *initial_counts)
 {
-#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    if (g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state)
-    {
-        g_original_cs_set_uavs(context, start_slot, count, views, initial_counts);
-        return;
-    }
-#endif
-    {
-        std::lock_guard lock(g_state_mutex);
-        update_uav_array(g_state.cs_uavs, start_slot, count, views);
-    }
     g_original_cs_set_uavs(context, start_slot, count, views, initial_counts);
 }
 
 void STDMETHODCALLTYPE hooked_cs_set_shader(ID3D11DeviceContext *context, ID3D11ComputeShader *shader, ID3D11ClassInstance *const *class_instances, UINT class_instances_count)
 {
-    if (g_internal_bridge_dispatch)
-    {
-        g_original_cs_set_shader(context, shader, class_instances, class_instances_count);
-        return;
-    }
-#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    if (g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state)
-    {
-        g_original_cs_set_shader(context, shader, class_instances, class_instances_count);
-        return;
-    }
-#endif
-    const ShaderInfo shader_info = lookup_compute_shader_info(shader);
-    {
-        std::lock_guard lock(g_state_mutex);
-        g_state.current_cs_shader = reinterpret_cast<std::uint64_t>(shader);
-        g_state.current_cs_hash = shader_info.hash;
-        g_state.current_cs_size = shader_info.bytecode_size;
-    }
     g_original_cs_set_shader(context, shader, class_instances, class_instances_count);
 }
 
 void STDMETHODCALLTYPE hooked_cs_set_constant_buffers(ID3D11DeviceContext *context, UINT start_slot, UINT count, ID3D11Buffer *const *buffers)
 {
-#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    if (g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state)
-    {
-        g_original_cs_set_constant_buffers(context, start_slot, count, buffers);
-        return;
-    }
-#endif
-    {
-        std::lock_guard lock(g_state_mutex);
-        update_constant_buffer_array(g_state.cs_cbs, start_slot, count, buffers);
-    }
     g_original_cs_set_constant_buffers(context, start_slot, count, buffers);
 }
 
@@ -10181,8 +4569,7 @@ void STDMETHODCALLTYPE hooked_cs_set_constant_buffers(ID3D11DeviceContext *conte
 // 谓词里必须包含这个发布版读得到的键。
 bool need_create_texture_hook()
 {
-    return g_config.trace_texture_creates || g_config.native_ldr_final_target_unorm ||
-        g_config.ffx12_zero_copy
+    return g_config.ffx12_zero_copy
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
         || g_config.ngx_mv_precision_upgrade
 #endif
@@ -10208,7 +4595,7 @@ bool need_mv_precision_view_hooks()
 bool need_cb0_tracking_hooks()
 {
 #if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    return !(g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state);
+    return false;
 #else
     return true;
 #endif
@@ -10327,35 +4714,6 @@ void STDMETHODCALLTYPE hooked_om_set_render_targets(ID3D11DeviceContext *context
             d3d12_proxy::get_backbuffer_d11_raw(), false);
     }
 #endif
-#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    if (g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state)
-    {
-        g_original_om_set_render_targets(context, count, rtvs, dsv);
-        return;
-    }
-    if (g_config.fsr2_fast_state_tracking && g_config.fsr2_translation_mode == 2 &&
-        g_mode2_fast_target_ps_hash.load(std::memory_order_relaxed) != 0)
-    {
-        g_original_om_set_render_targets(context, count, rtvs, dsv);
-        return;
-    }
-#endif
-    ResourceInfo first_target {};
-    {
-        std::lock_guard lock(g_state_mutex);
-        for (std::size_t i = 0; i < g_state.rtvs.size(); ++i)
-            g_state.rtvs[i] = {};
-#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-        for (UINT i = 0; i < count && i < 2; ++i)
-            read_resource_info(rtvs[i], L"rtv", g_state.rtvs[i]);
-#else
-        for (UINT i = 0; i < count && i < g_state.rtvs.size(); ++i)
-            read_resource_info(rtvs[i], L"rtv", g_state.rtvs[i]);
-        read_resource_info(dsv, L"dsv", g_state.dsv);
-#endif
-        first_target = g_state.rtvs[0];
-    }
-    record_hdr_composite_target_bind(first_target);
     g_original_om_set_render_targets(context, count, rtvs, dsv);
 }
 
@@ -10390,20 +4748,6 @@ void STDMETHODCALLTYPE hooked_om_set_render_targets_and_uavs(
             render_target_count == static_cast<UINT>(-1));
     }
 #endif
-    if (g_config.dx11_on12_swapchain)
-    {
-        ResourceInfo first_target {};
-        {
-            std::lock_guard lock(g_state_mutex);
-            for (std::size_t i = 0; i < g_state.rtvs.size(); ++i)
-                g_state.rtvs[i] = {};
-            for (UINT i = 0; i < render_target_count && i < g_state.rtvs.size(); ++i)
-                read_resource_info(render_targets[i], L"rtv_uav", g_state.rtvs[i]);
-            read_resource_info(depth_stencil, L"dsv_uav", g_state.dsv);
-            first_target = g_state.rtvs[0];
-        }
-        record_hdr_composite_target_bind(first_target);
-    }
     g_original_om_set_render_targets_and_uavs(
         context,
         render_target_count,
@@ -10417,56 +4761,6 @@ void STDMETHODCALLTYPE hooked_om_set_render_targets_and_uavs(
 
 void STDMETHODCALLTYPE hooked_dispatch(ID3D11DeviceContext *context, UINT group_x, UINT group_y, UINT group_z)
 {
-    if (g_internal_bridge_dispatch)
-    {
-        // 桥自己发起的 dispatch 直接透传原生。
-        g_original_dispatch(context, group_x, group_y, group_z);
-        return;
-    }
-#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    if (!g_config.log_all_dispatch && !g_config.log_interesting_dispatch_details)
-    {
-        g_original_dispatch(context, group_x, group_y, group_z);
-        return;
-    }
-#endif
-
-    // 【诊断】PerfProbe：compute dispatch 钩子整体（**抽样**计时）。
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    perf_probe::SampledScope perf_scope(perf_probe::Segment::dispatch_hook,
-                                        perf_probe::dispatch_call_counter(),
-                                        perf_probe::dispatch_sample_counter(),
-                                        perf_probe::draw_sample_stride());
-    perf_probe::maybe_flush();
-#endif
-
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    record_color_source_call("dispatch", group_x, group_y, group_z);
-#endif
-
-    if (g_config.log_all_dispatch)
-        LOG_INFO(blog::cat::core, "dispatch groups=" + std::to_string(group_x) + "x" + std::to_string(group_y) + "x" + std::to_string(group_z));
-
-    if (g_config.log_interesting_dispatch_details && should_log_interesting_dispatch(group_x, group_y, group_z))
-        log_interesting_dispatch_details(group_x, group_y, group_z);
-
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    if (const auto candidate = build_dispatch_candidate(group_x, group_y, group_z))
-    {
-        LOG_INFO(blog::cat::core, "fsr_candidate frame=" + std::to_string(candidate->frame_index) +
-            " render=" + std::to_string(candidate->render_width) + "x" + std::to_string(candidate->render_height) +
-            " output=" + std::to_string(candidate->output_width) + "x" + std::to_string(candidate->output_height) +
-            " cs=" + hex64(candidate->compute_shader) +
-            " color=" + hex64(candidate->color.resource_key) +
-            " motion=" + hex64(candidate->motion.resource_key) +
-            " depth=" + hex64(candidate->depth.resource_key) +
-            " out=" + hex64(candidate->output.resource_key));
-    }
-#endif
-
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    record_similarity_dispatch(group_x, group_y, group_z);
-#endif
     g_original_dispatch(context, group_x, group_y, group_z);
 }
 
@@ -10875,60 +5169,6 @@ std::optional<TargetUpscalerDrawInfo> identify_target_upscaler_resources(
         static_cast<std::uint32_t>(motion_slot),
         transparency_slot >= 0 ? static_cast<std::uint32_t>(transparency_slot) : UINT_MAX,
         static_cast<std::uint32_t>(output_slot)};
-}
-
-std::optional<TargetUpscalerDrawInfo> inspect_target_upscaler_draw(UINT element_count)
-{
-    if (element_count != 3)
-        return std::nullopt;
-#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    const std::uint64_t fast_target_hash = g_mode2_fast_target_ps_hash.load(std::memory_order_relaxed);
-    if (g_config.fsr2_fast_state_tracking && g_config.fsr2_translation_mode == 2 && fast_target_hash != 0 &&
-        g_current_ps_hash.load(std::memory_order_relaxed) != fast_target_hash)
-    {
-        return std::nullopt;
-    }
-#endif
-
-    std::lock_guard lock(g_state_mutex);
-    if (g_state.current_ps_hash == 0)
-        return std::nullopt;
-
-    const auto identified = identify_target_upscaler_resources(
-        g_state.ps_srvs, g_state.rtvs, g_state.viewport_width, g_state.viewport_height,
-        g_state.ps_cbs[0].byte_width, g_state.ps_cbs[0].resource_key);
-    if (!identified)
-        return std::nullopt;
-
-    if (g_state.current_ps_hash != g_config.target_pixel_shader_hash)
-    {
-        static std::atomic_bool fallback_shader_logged { false };
-        if (!fallback_shader_logged.load(std::memory_order_relaxed) &&
-            !fallback_shader_logged.exchange(true, std::memory_order_relaxed))
-        {
-            LOG_DEBUG(blog::cat::upscale, "target_upscaler_signature_fallback ps=" + hex64(g_state.current_ps_hash) +
-                " configured=" + hex64(g_config.target_pixel_shader_hash));
-        }
-    }
-
-    g_trace_ps_cb0_key.store(g_state.ps_cbs[0].resource_key, std::memory_order_relaxed);
-#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    if (g_config.fsr2_fast_state_tracking && g_config.fsr2_translation_mode == 2 && fast_target_hash == 0)
-    {
-        g_mode2_fast_target_ps_hash.store(g_state.current_ps_hash, std::memory_order_relaxed);
-        g_mode2_fast_target_ps_key.store(g_state.current_ps_shader, std::memory_order_relaxed);
-        LOG_DEBUG(blog::cat::upscale, "mode2_fast_target_learned ps=" + hex64(g_state.current_ps_hash));
-    }
-#endif
-
-    // 【B109 保险】识别成功点 ④（g_state 镜像路径）：这条路径**代码上**在本函数第一行就
-    // 拒绝了非 3（`element_count != 3 ⇒ nullopt`）⇒ 检查在此**必然成立**；它与另外三处
-    // 一起构成"所有识别成功路径都检查过"的完整覆盖（将来若有人放宽上面那个判据，
-    // 这里就会立刻把入口过滤器自我证伪掉，而不是静默缩小识别集合）。
-    perf_probe::note_draw_identified_element_count(element_count, perf_probe::DrawEntryKind::mirror,
-                                                   false);
-
-    return identified;
 }
 
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
@@ -11571,96 +5811,11 @@ std::optional<TargetUpscalerDrawInfo> inspect_target_upscaler_draw(
     const perf_probe::DrawEntryAdmit *prechecked_entry_admit = nullptr)
 {
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
-    if (g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state)
-        return inspect_target_upscaler_draw_on_demand(context, element_count, draw_shape_mark, prechecked_entry_admit);
+    return inspect_target_upscaler_draw_on_demand(context, element_count, draw_shape_mark, prechecked_entry_admit);
+#else
+    (void)context; (void)element_count; (void)draw_shape_mark; (void)prechecked_entry_admit;
+    return std::nullopt;
 #endif
-#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    const std::uint64_t fast_target_hash = g_mode2_fast_target_ps_hash.load(std::memory_order_relaxed);
-    if (g_config.fsr2_fast_state_tracking && g_config.fsr2_translation_mode == 2 && fast_target_hash != 0)
-    {
-        if (context == nullptr || element_count != 3 ||
-            g_current_ps_hash.load(std::memory_order_relaxed) != fast_target_hash)
-        {
-            return std::nullopt;
-        }
-
-        std::array<ID3D11ShaderResourceView *, 7> shader_resources {};
-        std::array<ID3D11RenderTargetView *, 2> render_targets {};
-        ID3D11Buffer *constant_buffer = nullptr;
-        context->PSGetShaderResources(0, static_cast<UINT>(shader_resources.size()), shader_resources.data());
-        context->OMGetRenderTargets(static_cast<UINT>(render_targets.size()), render_targets.data(), nullptr);
-        context->PSGetConstantBuffers(0, 1, &constant_buffer);
-
-        D3D11_VIEWPORT viewport {};
-        UINT viewport_count = 1;
-        context->RSGetViewports(&viewport_count, &viewport);
-
-        std::array<ResourceInfo, 7> inputs {};
-        std::array<ResourceInfo, 2> outputs {};
-        for (std::size_t index = 0; index < shader_resources.size(); ++index)
-            read_resource_info(shader_resources[index], L"fsr2_fast_srv", inputs[index]);
-        for (std::size_t index = 0; index < render_targets.size(); ++index)
-            read_resource_info(render_targets[index], L"fsr2_fast_rtv", outputs[index]);
-
-        D3D11_BUFFER_DESC constant_buffer_description {};
-        if (constant_buffer != nullptr)
-            constant_buffer->GetDesc(&constant_buffer_description);
-        const std::uint64_t constant_buffer_key =
-            reinterpret_cast<std::uint64_t>(constant_buffer);
-
-        for (ID3D11ShaderResourceView *view : shader_resources)
-        {
-            if (view != nullptr)
-                view->Release();
-        }
-        for (ID3D11RenderTargetView *render_target : render_targets)
-        {
-            if (render_target != nullptr)
-                render_target->Release();
-        }
-        if (constant_buffer != nullptr)
-            constant_buffer->Release();
-
-        const auto identified = identify_target_upscaler_resources(
-            inputs, outputs,
-            viewport_count != 0 ? static_cast<std::uint32_t>(viewport.Width) : 0,
-            viewport_count != 0 ? static_cast<std::uint32_t>(viewport.Height) : 0,
-            constant_buffer_description.ByteWidth, constant_buffer_key);
-        if (!identified)
-            return std::nullopt;
-
-        g_trace_ps_cb0_key.store(constant_buffer_key, std::memory_order_relaxed);
-        // 【诊断】B108：这条"快速状态跟踪"路径**也是一次识别成功**，此前漏记 ⇒
-        // 形状行与漏斗行的 `identified` 会与真实识别次数不符（自洽断言会直接报出来）。
-        // 这里只补两笔纯计数（形状层 + 漏斗层），**判定逻辑一行未动**。
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-        perf_probe::mark_draw_shape_identified(draw_shape_mark);
-#endif
-        // 【B109 保险】识别成功点 ③（"快速状态跟踪"路径，B108 补记过的那一条）：
-        // 这条路径**代码上**要求 `element_count == 3`（本分支开头就拒绝非 3）
-        // ⇒ 检查在此**必然成立**，它是"防止将来有人放宽上面那个判据"的护栏。
-        perf_probe::note_draw_identified_element_count(element_count, draw_shape_mark, false);
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-        perf_probe::note_identified_total();
-#endif
-        return identified;
-    }
-#endif
-    return inspect_target_upscaler_draw(element_count);
-}
-
-void maybe_dump_target_color_chain(ID3D11DeviceContext *context, UINT element_count)
-{
-    if (!g_config.fsr2_trace_color_producers)
-        return;
-    const auto draw_info = inspect_target_upscaler_draw(element_count);
-    if (draw_info)
-    {
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-        maybe_dump_color_source_history(context, draw_info->color_resource_key);
-        maybe_dump_motion_source_history(context, draw_info->motion_resource_key);
-#endif
-    }
 }
 
 std::wstring lower_wstring(std::wstring value)
@@ -11897,1345 +6052,6 @@ ngx_dlssg::PrecheckInput ngx_dlssg_conflict_probe()
     return in;
 }
 #endif
-
-bool optiscaler_framegen_value_is_dlssg(const std::wstring &value)
-{
-    const std::wstring lower = lower_wstring(value);
-    return lower == L"dlssg" || lower == L"dlssgwithnvngx";
-}
-
-bool dlssg_framegen_selected()
-{
-    // 【诊断】PerfProbe：本函数是**带文件 IO 的 250 ms 限流轮询**
-    // （`std::filesystem::exists` + `GetPrivateProfileStringW`，且持锁）。
-    // 它只可能在交换链控制钩子里被调到 —— 这一段用来**证明**它不在帧路径上。
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    perf_probe::Scope perf_scope(perf_probe::Segment::config_io);
-#endif
-    static std::mutex mutex;
-    static ULONGLONG last_check_tick = 0;
-    static bool cached_result = false;
-    static bool logged_active = false;
-    const ULONGLONG now = GetTickCount64();
-
-    std::lock_guard lock(mutex);
-    if (now - last_check_tick < 250)
-        return cached_result;
-    last_check_tick = now;
-
-    cached_result = false;
-    for (const std::filesystem::path &ini_path : optiscaler_ini_candidates())
-    {
-        std::error_code error;
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-        perf_probe::count(perf_probe::Counter::file_probe);
-#endif
-        if (!std::filesystem::exists(ini_path, error))
-            continue;
-
-        wchar_t output_buffer[64] {};
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-        perf_probe::count(perf_probe::Counter::config_read);
-#endif
-        GetPrivateProfileStringW(
-            L"FrameGen",
-            L"FGOutput",
-            L"",
-            output_buffer,
-            static_cast<DWORD>(std::size(output_buffer)),
-            ini_path.c_str());
-
-        const std::wstring output = output_buffer;
-        if (!optiscaler_framegen_value_is_dlssg(output))
-            continue;
-
-        cached_result = true;
-        if (!logged_active)
-        {
-            logged_active = true;
-            LOG_INFO(blog::cat::coexist, "dlssg_dxgi_workaround auto_enabled optiscaler_ini=" +
-                narrow(ini_path.wstring()) + " fg_output=" + narrow(output));
-        }
-        break;
-    }
-
-    return cached_result;
-}
-
-bool dlssg_dxgi_workaround_active()
-{
-    if (g_config.dlssg_dxgi_workaround > 0)
-        return true;
-    if (g_config.dlssg_dxgi_workaround == 0)
-        return false;
-    return dlssg_framegen_selected();
-}
-
-#if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
-void maybe_dump_same_frame_fsr2_inputs(ID3D11DeviceContext *context, UINT element_count)
-{
-    if (context == nullptr || !g_fsr2_same_frame_capture_pending.load(std::memory_order_acquire))
-        return;
-
-    const auto draw_info = inspect_target_upscaler_draw(element_count);
-    if (!draw_info || !g_fsr2_same_frame_capture_pending.exchange(false, std::memory_order_acq_rel))
-        return;
-
-    std::array<ID3D11ShaderResourceView *, 5> views {};
-    context->PSGetShaderResources(0, static_cast<UINT>(views.size()), views.data());
-    for (UINT slot = 2; slot <= 4; ++slot)
-        dump_fsr2_input_texture(context, views[slot], slot);
-
-    ID3D11Buffer *constant_buffer = nullptr;
-    context->PSGetConstantBuffers(0, 1, &constant_buffer);
-    if (constant_buffer != nullptr)
-    {
-        if (!dump_fsr2_bound_constant_buffer(context, constant_buffer))
-            dump_fsr2_constant_buffer(draw_info->constant_buffer_key);
-        constant_buffer->Release();
-    }
-
-    for (ID3D11ShaderResourceView *view : views)
-    {
-        if (view != nullptr)
-            view->Release();
-    }
-
-    LOG_DEBUG(blog::cat::upscale, "fsr2_same_frame_inputs_dumped raw_color=" +
-        hex64(g_fsr2_candidate_color_resource.load(std::memory_order_relaxed)) +
-        " late_color=" + hex64(draw_info->color_resource_key) +
-        " sequence_begin=" + std::to_string(g_fsr2_candidate_sequence.load(std::memory_order_relaxed)) +
-        " sequence_end=" + std::to_string(g_color_source_sequence.load(std::memory_order_relaxed)));
-}
-
-// 返回 nullopt 表示"jitter 不可用"（快照缺失或数据非法），调用方必须区分
-// 该情形与真实零抖动：用 (0,0) 或坏数据 dispatch 会让 FSR2 历史累积错位。
-std::optional<std::pair<float, float>> target_jitter_pixels(const TargetUpscalerDrawInfo &draw_info)
-{
-    constexpr std::size_t jitter_offset = 28 * sizeof(float) * 4;
-    float normalized_jitter[2] {};
-    if (!read_buffer_snapshot_bytes(
-            draw_info.constant_buffer_key, jitter_offset, normalized_jitter, sizeof(normalized_jitter)))
-        return std::nullopt;
-    if (!std::isfinite(normalized_jitter[0]) || !std::isfinite(normalized_jitter[1]))
-        return std::nullopt;
-
-    float jitter_x = normalized_jitter[0] * static_cast<float>(draw_info.render_width) - 0.5f;
-    float jitter_y = normalized_jitter[1] * static_cast<float>(draw_info.render_height) - 0.5f;
-    // TAA jitter 换算成像素后必然落在亚像素范围（约 ±0.5px）内；超出说明 cb0
-    // 偏移 448 处并非 jitter（识别到布局不同的 pass 或快照内容错位），此时放弃
-    // 本帧翻译比把数百像素的"jitter"喂给 FSR2 安全得多。
-    constexpr float k_max_jitter_pixels = 0.6f;
-    if (std::abs(jitter_x) > k_max_jitter_pixels || std::abs(jitter_y) > k_max_jitter_pixels)
-        return std::nullopt;
-    switch (g_config.fsr2_jitter_mode)
-    {
-    case 1:
-        jitter_x = -jitter_x;
-        break;
-    case 2:
-        jitter_y = -jitter_y;
-        break;
-    case 3:
-        jitter_x = -jitter_x;
-        jitter_y = -jitter_y;
-        break;
-    case 4:
-        jitter_x = 0.0f;
-        jitter_y = 0.0f;
-        break;
-    default:
-        break;
-    }
-    return std::pair<float, float> { jitter_x, jitter_y };
-}
-
-bool unsafe_dx11_on12_backend_selected()
-{
-    if (!g_config.block_dx11_on12_upscalers)
-        return false;
-
-    static std::mutex mutex;
-    static ULONGLONG last_check_tick = 0;
-    static bool cached_result = false;
-    const ULONGLONG now = GetTickCount64();
-    std::lock_guard lock(mutex);
-    if (now - last_check_tick < 250)
-        return cached_result;
-    last_check_tick = now;
-
-    wchar_t process_path[MAX_PATH] {};
-    const DWORD length = GetModuleFileNameW(nullptr, process_path, static_cast<DWORD>(std::size(process_path)));
-    if (length == 0)
-    {
-        cached_result = false;
-        return false;
-    }
-
-    const std::filesystem::path ini_path =
-        std::filesystem::path(std::wstring(process_path, process_path + length)).parent_path() / L"OptiScaler.ini";
-    wchar_t backend_buffer[64] {};
-    GetPrivateProfileStringW(
-        L"Upscalers",
-        L"Dx11Upscaler",
-        L"",
-        backend_buffer,
-        static_cast<DWORD>(std::size(backend_buffer)),
-        ini_path.c_str());
-    std::wstring backend = backend_buffer;
-    std::transform(backend.begin(), backend.end(), backend.begin(), [](wchar_t value)
-        {
-            return static_cast<wchar_t>(std::towlower(value));
-        });
-    cached_result = backend.ends_with(L"_12") || backend.find(L"on12") != std::wstring::npos;
-    return cached_result;
-}
-
-ID3D11ShaderResourceView *acquire_fsr2_candidate_color_view(
-    std::uint64_t producer_output_resource_key = 0,
-    std::uint64_t producer_generation = 0)
-{
-    std::lock_guard lock(g_fsr2_candidate_color_view_mutex);
-    if (producer_output_resource_key != 0 &&
-        g_fsr2_candidate_producer_output_resource.load(std::memory_order_acquire) !=
-            producer_output_resource_key)
-    {
-        return nullptr;
-    }
-    if (producer_generation != 0 &&
-        g_fsr2_candidate_producer_generation.load(std::memory_order_acquire) != producer_generation)
-    {
-        return nullptr;
-    }
-    if (g_fsr2_candidate_color_view != nullptr)
-        g_fsr2_candidate_color_view->AddRef();
-    return g_fsr2_candidate_color_view;
-}
-
-bool is_linear_scene_color_format(DXGI_FORMAT format)
-{
-    return format == DXGI_FORMAT_R11G11B10_FLOAT ||
-        format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
-        format == DXGI_FORMAT_R32G32B32A32_FLOAT;
-}
-
-bool is_single_channel_float_format(DXGI_FORMAT format)
-{
-    return format == DXGI_FORMAT_R16_FLOAT || format == DXGI_FORMAT_R32_FLOAT;
-}
-
-void release_fsr2_color_replay_state(Fsr2ColorReplayState &state);
-bool acquire_fsr2_color_replay_state(Fsr2ColorReplayState &state);
-
-void invalidate_fsr2_dynamic_color_path()
-{
-    g_fsr2_locked_color_producer_ps_hash.store(0, std::memory_order_relaxed);
-    {
-        std::lock_guard lock(g_fsr2_candidate_color_view_mutex);
-        if (g_fsr2_candidate_color_view != nullptr)
-            g_fsr2_candidate_color_view->Release();
-        g_fsr2_candidate_color_view = nullptr;
-    }
-    g_fsr2_candidate_color_resource.store(0, std::memory_order_relaxed);
-    g_fsr2_candidate_producer_output_resource.store(0, std::memory_order_release);
-    g_fsr2_candidate_producer_generation.store(0, std::memory_order_release);
-    {
-        std::lock_guard lock(g_fsr2_color_replay_mutex);
-        release_fsr2_color_replay_state(g_fsr2_color_replay_state);
-    }
-    {
-        std::lock_guard lock(g_fsr2_dynamic_color_path_mutex);
-        g_fsr2_latest_producer_write_generations.clear();
-        g_fsr2_consumed_producer_generations.clear();
-        g_fsr2_late_path_states.clear();
-    }
-}
-
-void observe_fsr2_dynamic_color_target(const TargetUpscalerDrawInfo &draw_info)
-{
-    bool dimensions_changed = false;
-    {
-        std::lock_guard lock(g_fsr2_dynamic_color_path_mutex);
-        const auto existing = std::find_if(
-            g_fsr2_dynamic_color_targets.begin(),
-            g_fsr2_dynamic_color_targets.end(),
-            [&](const Fsr2DynamicColorTarget &target)
-            {
-                return target.resource_key == draw_info.color_resource_key;
-            });
-        if (existing != g_fsr2_dynamic_color_targets.end())
-        {
-            dimensions_changed = existing->render_width != draw_info.render_width ||
-                existing->render_height != draw_info.render_height ||
-                existing->output_width != draw_info.output_width ||
-                existing->output_height != draw_info.output_height;
-            g_fsr2_dynamic_color_targets.erase(existing);
-        }
-        g_fsr2_dynamic_color_targets.push_back(Fsr2DynamicColorTarget {
-            draw_info.color_resource_key,
-            draw_info.render_width,
-            draw_info.render_height,
-            draw_info.output_width,
-            draw_info.output_height,
-        });
-        while (g_fsr2_dynamic_color_targets.size() > 8)
-            g_fsr2_dynamic_color_targets.pop_front();
-    }
-
-    if (dimensions_changed)
-    {
-        invalidate_fsr2_dynamic_color_path();
-        LOG_DEBUG(blog::cat::upscale, "fsr2_dynamic_color_path_invalidated reason=dimensions_changed render=" +
-            std::to_string(draw_info.render_width) + "x" + std::to_string(draw_info.render_height) +
-            " output=" + std::to_string(draw_info.output_width) + "x" +
-            std::to_string(draw_info.output_height));
-    }
-}
-
-std::optional<Fsr2DynamicColorTarget> match_fsr2_dynamic_color_producer()
-{
-    DispatchState snapshot {};
-    {
-        std::lock_guard lock(g_state_mutex);
-        snapshot = g_state;
-    }
-
-    std::lock_guard lock(g_fsr2_dynamic_color_path_mutex);
-    for (const ResourceInfo &render_target : snapshot.rtvs)
-    {
-        if (render_target.resource_key == 0)
-            continue;
-        const auto target = std::find_if(
-            g_fsr2_dynamic_color_targets.rbegin(),
-            g_fsr2_dynamic_color_targets.rend(),
-            [&](const Fsr2DynamicColorTarget &candidate)
-            {
-                return candidate.resource_key == render_target.resource_key &&
-                    candidate.render_width == render_target.width &&
-                    candidate.render_height == render_target.height;
-            });
-        if (target != g_fsr2_dynamic_color_targets.rend())
-            return *target;
-    }
-    return std::nullopt;
-}
-
-std::uint64_t note_fsr2_dynamic_producer_write(std::uint64_t producer_output_resource_key)
-{
-    const std::uint64_t generation =
-        g_fsr2_dynamic_producer_generation.fetch_add(1, std::memory_order_relaxed) + 1;
-    std::lock_guard lock(g_fsr2_dynamic_color_path_mutex);
-    g_fsr2_latest_producer_write_generations[producer_output_resource_key] = generation;
-    return generation;
-}
-
-struct Fsr2FreshProducerPath
-{
-    bool has_fresh_write = false;
-    bool has_fresh_linear_color = false;
-    std::uint64_t linear_generation = 0;
-};
-
-Fsr2FreshProducerPath consume_fsr2_fresh_producer_path(
-    std::uint64_t producer_output_resource_key)
-{
-    if (producer_output_resource_key == 0)
-        return {};
-
-    std::lock_guard lock(g_fsr2_dynamic_color_path_mutex);
-    const auto latest = g_fsr2_latest_producer_write_generations.find(producer_output_resource_key);
-    if (latest == g_fsr2_latest_producer_write_generations.end())
-        return {};
-    std::uint64_t &consumed = g_fsr2_consumed_producer_generations[producer_output_resource_key];
-    if (latest->second <= consumed)
-        return {};
-
-    Fsr2FreshProducerPath path;
-    path.has_fresh_write = true;
-    const std::uint64_t linear_generation =
-        g_fsr2_candidate_producer_generation.load(std::memory_order_acquire);
-    path.has_fresh_linear_color =
-        g_fsr2_candidate_producer_output_resource.load(std::memory_order_acquire) ==
-            producer_output_resource_key &&
-        linear_generation > consumed && linear_generation <= latest->second;
-    path.linear_generation = path.has_fresh_linear_color ? linear_generation : 0;
-    consumed = latest->second;
-    return path;
-}
-
-bool update_fsr2_late_path_state(std::uint64_t producer_output_resource_key, bool late_path)
-{
-    std::lock_guard lock(g_fsr2_dynamic_color_path_mutex);
-    const auto existing = g_fsr2_late_path_states.find(producer_output_resource_key);
-    const bool changed = existing == g_fsr2_late_path_states.end() || existing->second != late_path;
-    g_fsr2_late_path_states[producer_output_resource_key] = late_path;
-    return changed;
-}
-
-UINT infer_fsr2_exposure_slot(const std::array<ID3D11ShaderResourceView *, 7> &shader_resources)
-{
-    UINT best_slot = UINT_MAX;
-    std::uint64_t best_score = UINT64_MAX;
-    for (UINT slot = 1; slot < shader_resources.size(); ++slot)
-    {
-        ResourceInfo info {};
-        if (!read_resource_info(shader_resources[slot], L"fsr2_dynamic_exposure", info) ||
-            info.width == 0 || info.height == 0 || info.width > 4 || info.height > 4 ||
-            is_depth_like_format(info.format))
-        {
-            continue;
-        }
-        const std::uint64_t area = static_cast<std::uint64_t>(info.width) * info.height;
-        const std::uint64_t score = area * 2 + (is_single_channel_float_format(info.format) ? 0 : 1);
-        if (score < best_score)
-        {
-            best_score = score;
-            best_slot = slot;
-        }
-    }
-    return best_slot;
-}
-
-void poll_fsr2_transient_capture_hotkey()
-{
-    const bool key_down = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
-    const bool was_down = g_fsr2_transient_capture_key_down.exchange(key_down, std::memory_order_relaxed);
-    if (!key_down || was_down)
-        return;
-
-    const std::uint32_t session =
-        g_fsr2_transient_capture_session.fetch_add(1, std::memory_order_relaxed) + 1;
-    g_fsr2_transient_capture_sample.store(0, std::memory_order_relaxed);
-    g_fsr2_transient_capture_frames_remaining.store(90, std::memory_order_release);
-    LOG_DEBUG(blog::cat::probe, "fsr2_transient_capture_started session=" + std::to_string(session) +
-        " samples=90 snapshot_interval=10 hotkey=F11");
-}
-
-std::filesystem::path fsr2_transient_capture_path(std::uint32_t session)
-{
-    const std::filesystem::path directory = g_module_dir / L"Dx11FsrBridge.inputs";
-    std::error_code directory_error;
-    std::filesystem::create_directories(directory, directory_error);
-    return directory / (L"transient_" + std::to_wstring(GetCurrentProcessId()) + L"_s" +
-        std::to_wstring(session) + L".jsonl");
-}
-
-void write_fsr2_transient_resource(std::ofstream &out, const ResourceInfo &info)
-{
-    out << "{\"key\":\"" << hex64(info.resource_key) << "\""
-        << ",\"width\":" << info.width
-        << ",\"height\":" << info.height
-        << ",\"format\":" << static_cast<std::uint32_t>(info.format) << "}";
-}
-
-std::string escape_fsr2_transient_json(std::string_view value)
-{
-    std::string escaped;
-    escaped.reserve(value.size());
-    for (const char character : value)
-    {
-        if (character == '\\' || character == '"')
-            escaped.push_back('\\');
-        if (character == '\n')
-        {
-            escaped += "\\n";
-            continue;
-        }
-        if (character == '\r')
-            continue;
-        escaped.push_back(character);
-    }
-    return escaped;
-}
-
-void record_fsr2_transient_producer(
-    const Fsr2DynamicColorTarget &target,
-    const ResourceInfo &input,
-    bool accepted,
-    const char *reason,
-    UINT exposure_slot)
-{
-    if (g_fsr2_transient_capture_frames_remaining.load(std::memory_order_acquire) == 0)
-        return;
-    const std::uint32_t session = g_fsr2_transient_capture_session.load(std::memory_order_relaxed);
-    std::lock_guard lock(g_fsr2_transient_capture_mutex);
-    std::ofstream out(fsr2_transient_capture_path(session), std::ios::app);
-    if (!out)
-        return;
-    out << "{\"event\":\"producer\",\"session\":" << session
-        << ",\"tick_ms\":" << GetTickCount64()
-        << ",\"ps\":\"" << hex64(g_current_ps_hash.load(std::memory_order_relaxed)) << "\""
-        << ",\"output\":\"" << hex64(target.resource_key) << "\""
-        << ",\"input\":";
-    write_fsr2_transient_resource(out, input);
-    out << ",\"accepted\":" << (accepted ? 1 : 0)
-        << ",\"reason\":\"" << (reason != nullptr ? reason : "") << "\""
-        << ",\"exposure_slot\":";
-    if (exposure_slot == UINT_MAX)
-        out << "null";
-    else
-        out << exposure_slot;
-    out << "}\n";
-}
-
-bool begin_fsr2_transient_capture(
-    ID3D11DeviceContext *context,
-    const TargetUpscalerDrawInfo &draw_info)
-{
-    g_fsr2_transient_capture_current_session = 0;
-    g_fsr2_transient_capture_current_sample = 0;
-    g_fsr2_transient_capture_snapshot = false;
-    g_fsr2_transient_capture_result_recorded = false;
-
-    std::uint32_t remaining =
-        g_fsr2_transient_capture_frames_remaining.load(std::memory_order_acquire);
-    while (remaining != 0 &&
-        !g_fsr2_transient_capture_frames_remaining.compare_exchange_weak(
-            remaining, remaining - 1, std::memory_order_acq_rel, std::memory_order_relaxed))
-    {
-    }
-    if (remaining == 0)
-        return false;
-
-    const std::uint32_t session = g_fsr2_transient_capture_session.load(std::memory_order_relaxed);
-    const std::uint32_t sample =
-        g_fsr2_transient_capture_sample.fetch_add(1, std::memory_order_relaxed) + 1;
-    g_fsr2_transient_capture_current_session = session;
-    g_fsr2_transient_capture_current_sample = sample;
-    g_fsr2_transient_capture_snapshot = sample == 1 || sample % 10 == 0 || remaining == 1;
-
-    DispatchState snapshot {};
-    {
-        std::lock_guard lock(g_state_mutex);
-        snapshot = g_state;
-    }
-    Fsr2ColorReplayState replay_state;
-    const bool replay_available = acquire_fsr2_color_replay_state(replay_state);
-    std::deque<Fsr2DynamicColorTarget> targets;
-    {
-        std::lock_guard lock(g_fsr2_dynamic_color_path_mutex);
-        targets = g_fsr2_dynamic_color_targets;
-    }
-
-    {
-        std::lock_guard lock(g_fsr2_transient_capture_mutex);
-        std::ofstream out(fsr2_transient_capture_path(session), std::ios::app);
-        if (out)
-        {
-            out << "{\"event\":\"target\",\"session\":" << session
-                << ",\"sample\":" << sample
-                << ",\"tick_ms\":" << GetTickCount64()
-                << ",\"game_frame\":" << snapshot.frame_index
-                << ",\"ps\":\"" << hex64(snapshot.current_ps_hash) << "\""
-                << ",\"render_size\":[" << draw_info.render_width << "," << draw_info.render_height << "]"
-                << ",\"output_size\":[" << draw_info.output_width << "," << draw_info.output_height << "]"
-                << ",\"target_color\":\"" << hex64(draw_info.color_resource_key) << "\""
-                << ",\"candidate_color\":\""
-                << hex64(g_fsr2_candidate_color_resource.load(std::memory_order_relaxed)) << "\""
-                << ",\"candidate_output\":\""
-                << hex64(g_fsr2_candidate_producer_output_resource.load(std::memory_order_acquire)) << "\""
-                << ",\"replay_available\":" << (replay_available ? 1 : 0);
-            if (replay_available)
-            {
-                out << ",\"replay_output\":\"" << hex64(replay_state.producer_output_resource_key) << "\""
-                    << ",\"replay_render_size\":[" << replay_state.render_width << ","
-                    << replay_state.render_height << "]"
-                    << ",\"exposure_slot\":";
-                if (replay_state.exposure_slot == UINT_MAX)
-                    out << "null";
-                else
-                    out << replay_state.exposure_slot;
-            }
-            out << ",\"srvs\":[";
-            for (std::size_t slot = 0; slot < 7; ++slot)
-            {
-                if (slot != 0)
-                    out << ",";
-                write_fsr2_transient_resource(out, snapshot.ps_srvs[slot]);
-            }
-            out << "],\"rtvs\":[";
-            for (std::size_t slot = 0; slot < 2; ++slot)
-            {
-                if (slot != 0)
-                    out << ",";
-                write_fsr2_transient_resource(out, snapshot.rtvs[slot]);
-            }
-            out << "],\"learned_targets\":[";
-            for (std::size_t index = 0; index < targets.size(); ++index)
-            {
-                if (index != 0)
-                    out << ",";
-                out << "{\"key\":\"" << hex64(targets[index].resource_key) << "\""
-                    << ",\"render_size\":[" << targets[index].render_width << ","
-                    << targets[index].render_height << "]"
-                    << ",\"output_size\":[" << targets[index].output_width << ","
-                    << targets[index].output_height << "]}";
-            }
-            out << "]}\n";
-        }
-    }
-    if (replay_available)
-        release_fsr2_color_replay_state(replay_state);
-
-    if (g_fsr2_transient_capture_snapshot && context != nullptr)
-    {
-        std::wostringstream stem;
-        stem << L"transient_" << GetCurrentProcessId() << L"_s" << session << L"_"
-            << std::setw(3) << std::setfill(L'0') << sample;
-        ID3D11ShaderResourceView *early_color = acquire_fsr2_candidate_color_view(draw_info.color_resource_key);
-        dump_fsr2_input_texture(context, early_color, 0, stem.str() + L"_early");
-        if (early_color != nullptr)
-            early_color->Release();
-        ID3D11ShaderResourceView *late_color = nullptr;
-        context->PSGetShaderResources(0, 1, &late_color);
-        dump_fsr2_input_texture(context, late_color, 0, stem.str() + L"_late");
-        if (late_color != nullptr)
-            late_color->Release();
-    }
-
-    if (remaining == 1)
-        LOG_DEBUG(blog::cat::probe, "fsr2_transient_capture_target_sequence_complete session=" + std::to_string(session));
-    return true;
-}
-
-void record_fsr2_transient_capture_result(
-    bool dispatch_succeeded,
-    bool hook_entry_detected,
-    bool color_replayed,
-    bool skip_original_draw,
-    std::uint32_t error_code,
-    const std::string &error)
-{
-    if (g_fsr2_transient_capture_current_session == 0)
-        return;
-    std::lock_guard lock(g_fsr2_transient_capture_mutex);
-    std::ofstream out(
-        fsr2_transient_capture_path(g_fsr2_transient_capture_current_session), std::ios::app);
-    if (out)
-    {
-        out << "{\"event\":\"result\",\"session\":" << g_fsr2_transient_capture_current_session
-            << ",\"sample\":" << g_fsr2_transient_capture_current_sample
-            << ",\"tick_ms\":" << GetTickCount64()
-            << ",\"dispatch_succeeded\":" << (dispatch_succeeded ? 1 : 0)
-            << ",\"hook_entry_detected\":" << (hook_entry_detected ? 1 : 0)
-            << ",\"color_replayed\":" << (color_replayed ? 1 : 0)
-            << ",\"skip_original_draw\":" << (skip_original_draw ? 1 : 0)
-            << ",\"error_code\":" << error_code
-            << ",\"error\":\"" << escape_fsr2_transient_json(error) << "\"}\n";
-    }
-    g_fsr2_transient_capture_result_recorded = true;
-}
-
-void finish_fsr2_transient_capture_fallback()
-{
-    if (g_fsr2_transient_capture_current_session != 0 &&
-        !g_fsr2_transient_capture_result_recorded)
-    {
-        record_fsr2_transient_capture_result(false, false, false, false, 0, "fallback_before_dispatch");
-    }
-    g_fsr2_transient_capture_current_session = 0;
-    g_fsr2_transient_capture_current_sample = 0;
-    g_fsr2_transient_capture_snapshot = false;
-    g_fsr2_transient_capture_result_recorded = false;
-}
-
-void release_fsr2_color_replay_state(Fsr2ColorReplayState &state)
-{
-    if (state.pixel_shader != nullptr)
-        state.pixel_shader->Release();
-    for (ID3D11ShaderResourceView *view : state.shader_resources)
-    {
-        if (view != nullptr)
-            view->Release();
-    }
-    if (state.constant_buffer != nullptr)
-        state.constant_buffer->Release();
-    for (ID3D11SamplerState *sampler : state.samplers)
-    {
-        if (sampler != nullptr)
-            sampler->Release();
-    }
-    state = {};
-}
-
-bool acquire_fsr2_color_replay_state(Fsr2ColorReplayState &state)
-{
-    std::lock_guard lock(g_fsr2_color_replay_mutex);
-    if (g_fsr2_color_replay_state.pixel_shader == nullptr ||
-        g_fsr2_color_replay_state.constant_buffer == nullptr)
-    {
-        return false;
-    }
-
-    state = g_fsr2_color_replay_state;
-    state.pixel_shader->AddRef();
-    for (ID3D11ShaderResourceView *view : state.shader_resources)
-    {
-        if (view != nullptr)
-            view->AddRef();
-    }
-    state.constant_buffer->AddRef();
-    for (ID3D11SamplerState *sampler : state.samplers)
-    {
-        if (sampler != nullptr)
-            sampler->AddRef();
-    }
-    return true;
-}
-
-ID3D11ShaderResourceView *acquire_fsr2_color_replay_exposure_view(
-    std::uint64_t producer_output_resource_key,
-    std::uint64_t producer_generation,
-    std::uint32_t render_width,
-    std::uint32_t render_height)
-{
-    std::lock_guard lock(g_fsr2_color_replay_mutex);
-    if (g_fsr2_color_replay_state.producer_output_resource_key != producer_output_resource_key ||
-        g_fsr2_color_replay_state.producer_generation != producer_generation ||
-        g_fsr2_color_replay_state.render_width != render_width ||
-        g_fsr2_color_replay_state.render_height != render_height ||
-        g_fsr2_color_replay_state.exposure_slot >= g_fsr2_color_replay_state.shader_resources.size())
-    {
-        return nullptr;
-    }
-    const UINT exposure_slot = g_fsr2_color_replay_state.exposure_slot;
-    ID3D11ShaderResourceView *exposure = g_fsr2_color_replay_state.shader_resources[exposure_slot];
-    if (exposure != nullptr)
-        exposure->AddRef();
-    return exposure;
-}
-
-bool acquire_fsr2_color_replay_output(
-    ID3D11DeviceContext *context,
-    std::uint32_t width,
-    std::uint32_t height,
-    DXGI_FORMAT format,
-    ID3D11Resource **output,
-    ID3D11ShaderResourceView **output_view)
-{
-    if (context == nullptr || output == nullptr || output_view == nullptr)
-        return false;
-
-    *output = nullptr;
-    *output_view = nullptr;
-    ID3D11Device *device = nullptr;
-    context->GetDevice(&device);
-    if (device == nullptr)
-        return false;
-
-    std::lock_guard lock(g_fsr2_color_replay_mutex);
-    const bool recreate =
-        g_fsr2_color_replay_device != device || g_fsr2_color_replay_output == nullptr ||
-        g_fsr2_color_replay_output_width != width || g_fsr2_color_replay_output_height != height ||
-        g_fsr2_color_replay_output_format != format;
-    if (recreate)
-    {
-        if (g_fsr2_color_replay_output_view != nullptr)
-            g_fsr2_color_replay_output_view->Release();
-        if (g_fsr2_color_replay_output != nullptr)
-            g_fsr2_color_replay_output->Release();
-        if (g_fsr2_color_replay_device != nullptr)
-            g_fsr2_color_replay_device->Release();
-        g_fsr2_color_replay_device = device;
-        g_fsr2_color_replay_output = nullptr;
-        g_fsr2_color_replay_output_view = nullptr;
-        g_fsr2_color_replay_output_width = 0;
-        g_fsr2_color_replay_output_height = 0;
-        g_fsr2_color_replay_output_format = DXGI_FORMAT_UNKNOWN;
-
-        D3D11_TEXTURE2D_DESC description {};
-        description.Width = width;
-        description.Height = height;
-        description.MipLevels = 1;
-        description.ArraySize = 1;
-        description.Format = format;
-        description.SampleDesc.Count = 1;
-        description.Usage = D3D11_USAGE_DEFAULT;
-        description.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-        HRESULT result = device->CreateTexture2D(&description, nullptr, &g_fsr2_color_replay_output);
-        if (SUCCEEDED(result))
-        {
-            result = device->CreateShaderResourceView(
-                g_fsr2_color_replay_output, nullptr, &g_fsr2_color_replay_output_view);
-        }
-        if (FAILED(result) || g_fsr2_color_replay_output == nullptr ||
-            g_fsr2_color_replay_output_view == nullptr)
-        {
-            if (g_fsr2_color_replay_output_view != nullptr)
-            {
-                g_fsr2_color_replay_output_view->Release();
-                g_fsr2_color_replay_output_view = nullptr;
-            }
-            if (g_fsr2_color_replay_output != nullptr)
-            {
-                g_fsr2_color_replay_output->Release();
-                g_fsr2_color_replay_output = nullptr;
-            }
-            LOG_DEBUG(blog::cat::upscale, "fsr2_color_replay_output_create_failed hr=" +
-                std::to_string(static_cast<long>(result)));
-            return false;
-        }
-        g_fsr2_color_replay_output_width = width;
-        g_fsr2_color_replay_output_height = height;
-        g_fsr2_color_replay_output_format = format;
-        LOG_DEBUG(blog::cat::upscale, "fsr2_color_replay_output_created size=" + std::to_string(width) + "x" +
-            std::to_string(height) + " format=" + std::to_string(static_cast<std::uint32_t>(format)));
-    }
-    else
-    {
-        device->Release();
-    }
-
-    g_fsr2_color_replay_output->AddRef();
-    g_fsr2_color_replay_output_view->AddRef();
-    *output = g_fsr2_color_replay_output;
-    *output_view = g_fsr2_color_replay_output_view;
-    return true;
-}
-
-ID3D11ShaderResourceView *acquire_fsr2_neutral_exposure_view(ID3D11DeviceContext *context)
-{
-    if (context == nullptr)
-        return nullptr;
-    ID3D11Device *device = nullptr;
-    context->GetDevice(&device);
-    if (device == nullptr)
-        return nullptr;
-
-    std::lock_guard lock(g_fsr2_neutral_exposure_mutex);
-    if (g_fsr2_neutral_exposure_device != device || g_fsr2_neutral_exposure_view == nullptr)
-    {
-        if (g_fsr2_neutral_exposure_view != nullptr)
-            g_fsr2_neutral_exposure_view->Release();
-        if (g_fsr2_neutral_exposure_texture != nullptr)
-            g_fsr2_neutral_exposure_texture->Release();
-        if (g_fsr2_neutral_exposure_device != nullptr)
-            g_fsr2_neutral_exposure_device->Release();
-        g_fsr2_neutral_exposure_device = device;
-        g_fsr2_neutral_exposure_texture = nullptr;
-        g_fsr2_neutral_exposure_view = nullptr;
-
-        D3D11_TEXTURE2D_DESC description {};
-        description.Width = 1;
-        description.Height = 1;
-        description.MipLevels = 1;
-        description.ArraySize = 1;
-        description.Format = DXGI_FORMAT_R32_FLOAT;
-        description.SampleDesc.Count = 1;
-        description.Usage = D3D11_USAGE_IMMUTABLE;
-        description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        const float neutral_exposure = 1.0f;
-        D3D11_SUBRESOURCE_DATA initial_data {};
-        initial_data.pSysMem = &neutral_exposure;
-        initial_data.SysMemPitch = sizeof(neutral_exposure);
-        HRESULT result = device->CreateTexture2D(
-            &description, &initial_data, &g_fsr2_neutral_exposure_texture);
-        if (SUCCEEDED(result))
-        {
-            result = device->CreateShaderResourceView(
-                g_fsr2_neutral_exposure_texture, nullptr, &g_fsr2_neutral_exposure_view);
-        }
-        if (FAILED(result) || g_fsr2_neutral_exposure_view == nullptr)
-        {
-            if (g_fsr2_neutral_exposure_view != nullptr)
-            {
-                g_fsr2_neutral_exposure_view->Release();
-                g_fsr2_neutral_exposure_view = nullptr;
-            }
-            if (g_fsr2_neutral_exposure_texture != nullptr)
-            {
-                g_fsr2_neutral_exposure_texture->Release();
-                g_fsr2_neutral_exposure_texture = nullptr;
-            }
-            LOG_DEBUG(blog::cat::upscale, "fsr2_neutral_exposure_create_failed hr=" +
-                std::to_string(static_cast<long>(result)));
-            return nullptr;
-        }
-        LOG_DEBUG(blog::cat::upscale, "fsr2_neutral_exposure_created value=1");
-    }
-    else
-    {
-        device->Release();
-    }
-
-    g_fsr2_neutral_exposure_view->AddRef();
-    return g_fsr2_neutral_exposure_view;
-}
-
-void maybe_track_fsr2_color_candidate(ID3D11DeviceContext *context, UINT element_count)
-{
-    if (g_config.fsr2_translation_mode < 3 || context == nullptr || element_count != 3)
-        return;
-
-    const std::optional<Fsr2DynamicColorTarget> target = match_fsr2_dynamic_color_producer();
-    if (!target)
-        return;
-    const std::uint64_t producer_write_generation =
-        note_fsr2_dynamic_producer_write(target->resource_key);
-
-    std::array<ID3D11ShaderResourceView *, 7> shader_resources {};
-    const UINT resource_count = g_config.fsr2_translation_mode >= 4
-        ? static_cast<UINT>(shader_resources.size())
-        : 1u;
-    context->PSGetShaderResources(0, resource_count, shader_resources.data());
-    if (shader_resources[0] == nullptr)
-    {
-        for (ID3D11ShaderResourceView *view : shader_resources)
-        {
-            if (view != nullptr)
-                view->Release();
-        }
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-        record_fsr2_transient_producer(*target, {}, false, "t0_unbound", UINT_MAX);
-#endif
-        return;
-    }
-
-    ResourceInfo candidate_color {};
-    if (!read_resource_info(shader_resources[0], L"fsr2_color_candidate", candidate_color) ||
-        candidate_color.width != target->render_width ||
-        candidate_color.height != target->render_height ||
-        !is_linear_scene_color_format(candidate_color.format))
-    {
-        for (ID3D11ShaderResourceView *view : shader_resources)
-        {
-            if (view != nullptr)
-                view->Release();
-        }
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-        record_fsr2_transient_producer(*target, candidate_color, false, "non_linear_or_size_mismatch", UINT_MAX);
-#endif
-        return;
-    }
-    if (g_config.fsr2_translation_mode >= 4 && g_config.fsr2_lock_color_producer_shader)
-    {
-        const std::uint64_t producer_shader_hash =
-            g_current_ps_hash.load(std::memory_order_relaxed);
-        std::uint64_t locked_shader_hash =
-            g_fsr2_locked_color_producer_ps_hash.load(std::memory_order_relaxed);
-        if (locked_shader_hash == 0 && producer_shader_hash != 0)
-        {
-            g_fsr2_locked_color_producer_ps_hash.compare_exchange_strong(
-                locked_shader_hash,
-                producer_shader_hash,
-                std::memory_order_relaxed);
-            locked_shader_hash = g_fsr2_locked_color_producer_ps_hash.load(std::memory_order_relaxed);
-            if (locked_shader_hash == producer_shader_hash)
-                LOG_DEBUG(blog::cat::upscale, "fsr2_color_producer_shader_locked ps=" + hex64(producer_shader_hash));
-        }
-        if (locked_shader_hash != 0 && producer_shader_hash != locked_shader_hash)
-        {
-            for (ID3D11ShaderResourceView *view : shader_resources)
-            {
-                if (view != nullptr)
-                    view->Release();
-            }
-            const std::uint64_t rejected_count =
-                g_fsr2_rejected_color_producer_count.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (rejected_count <= 8 || rejected_count % 1024 == 0)
-            {
-                LOG_DEBUG(blog::cat::upscale, "fsr2_color_producer_shader_rejected count=" +
-                    std::to_string(rejected_count) + " ps=" + hex64(producer_shader_hash) +
-                    " locked=" + hex64(locked_shader_hash));
-            }
-            return;
-        }
-    }
-    shader_resources[0]->AddRef();
-    {
-        std::lock_guard lock(g_fsr2_candidate_color_view_mutex);
-        if (g_fsr2_candidate_color_view != nullptr)
-            g_fsr2_candidate_color_view->Release();
-        g_fsr2_candidate_color_view = shader_resources[0];
-    }
-    const std::uint64_t producer_generation = producer_write_generation;
-    g_fsr2_candidate_color_resource.store(candidate_color.resource_key, std::memory_order_relaxed);
-    g_fsr2_candidate_producer_output_resource.store(target->resource_key, std::memory_order_release);
-    g_fsr2_candidate_producer_generation.store(producer_generation, std::memory_order_release);
-
-    const UINT inferred_exposure_slot = g_config.fsr2_translation_mode >= 4
-        ? infer_fsr2_exposure_slot(shader_resources)
-        : UINT_MAX;
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    record_fsr2_transient_producer(
-        *target, candidate_color, true, "matched", inferred_exposure_slot);
-#endif
-
-    if (g_config.fsr2_translation_mode >= 4)
-    {
-        Fsr2ColorReplayState state;
-        context->PSGetShader(&state.pixel_shader, nullptr, nullptr);
-        state.shader_resources = shader_resources;
-        state.exposure_slot = inferred_exposure_slot;
-        state.producer_output_resource_key = target->resource_key;
-        state.producer_generation = producer_generation;
-        state.render_width = target->render_width;
-        state.render_height = target->render_height;
-        context->PSGetConstantBuffers(0, 1, &state.constant_buffer);
-        context->PSGetSamplers(0, static_cast<UINT>(state.samplers.size()), state.samplers.data());
-        if (state.pixel_shader == nullptr || state.constant_buffer == nullptr)
-        {
-            release_fsr2_color_replay_state(state);
-            return;
-        }
-        {
-            std::lock_guard lock(g_fsr2_color_replay_mutex);
-            release_fsr2_color_replay_state(g_fsr2_color_replay_state);
-            g_fsr2_color_replay_state = state;
-        }
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-        static std::atomic_uint64_t last_logged_output { 0 };
-        const std::uint64_t previous_output = last_logged_output.exchange(
-            target->resource_key, std::memory_order_relaxed);
-        if (previous_output != target->resource_key)
-        {
-            LOG_DEBUG(blog::cat::upscale, "fsr2_dynamic_color_path_learned ps=" +
-                hex64(g_current_ps_hash.load(std::memory_order_relaxed)) +
-                " output=" + hex64(target->resource_key) +
-                " input=" + hex64(candidate_color.resource_key) +
-                " render=" + std::to_string(target->render_width) + "x" +
-                std::to_string(target->render_height) +
-                " exposure_slot=" +
-                (state.exposure_slot == UINT_MAX ? std::string("none") : std::to_string(state.exposure_slot)));
-        }
-#endif
-    }
-    else
-    {
-        for (ID3D11ShaderResourceView *view : shader_resources)
-        {
-            if (view != nullptr)
-                view->Release();
-        }
-    }
-}
-
-
-template <typename DrawCall>
-bool replay_fsr2_color_processing(
-    ID3D11DeviceContext *context,
-    ID3D11ShaderResourceView *fsr_output_view,
-    ID3D11RenderTargetView *final_render_target,
-    const std::array<ID3D11RenderTargetView *, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> &restore_render_targets,
-    ID3D11DepthStencilView *restore_depth_stencil,
-    std::uint64_t producer_output_resource_key,
-    std::uint64_t producer_generation,
-    std::uint32_t render_width,
-    std::uint32_t render_height,
-    std::uint32_t output_width,
-    std::uint32_t output_height,
-    DrawCall &&draw_call)
-{
-    if (context == nullptr || fsr_output_view == nullptr || final_render_target == nullptr)
-        return false;
-
-    Fsr2ColorReplayState replay_state;
-    if (!acquire_fsr2_color_replay_state(replay_state))
-        return false;
-    if (replay_state.producer_output_resource_key != producer_output_resource_key ||
-        replay_state.producer_generation != producer_generation ||
-        replay_state.render_width != render_width || replay_state.render_height != render_height)
-    {
-        release_fsr2_color_replay_state(replay_state);
-        return false;
-    }
-
-    ID3D11PixelShader *restore_pixel_shader = nullptr;
-    std::array<ID3D11ShaderResourceView *, 7> restore_shader_resources {};
-    ID3D11Buffer *restore_constant_buffer = nullptr;
-    std::array<ID3D11SamplerState *, 6> restore_samplers {};
-    std::array<D3D11_VIEWPORT, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> restore_viewports {};
-    UINT restore_viewport_count = static_cast<UINT>(restore_viewports.size());
-    context->PSGetShader(&restore_pixel_shader, nullptr, nullptr);
-    context->PSGetShaderResources(
-        0, static_cast<UINT>(restore_shader_resources.size()), restore_shader_resources.data());
-    context->PSGetConstantBuffers(0, 1, &restore_constant_buffer);
-    context->PSGetSamplers(0, static_cast<UINT>(restore_samplers.size()), restore_samplers.data());
-    context->RSGetViewports(&restore_viewport_count, restore_viewports.data());
-
-    std::array<ID3D11ShaderResourceView *, 7> replay_shader_resources = replay_state.shader_resources;
-    replay_shader_resources[0] = fsr_output_view;
-    D3D11_VIEWPORT replay_viewport {};
-    replay_viewport.Width = static_cast<float>(output_width);
-    replay_viewport.Height = static_cast<float>(output_height);
-    replay_viewport.MinDepth = 0.0f;
-    replay_viewport.MaxDepth = 1.0f;
-
-    if (g_original_om_set_render_targets != nullptr)
-        g_original_om_set_render_targets(context, 1, &final_render_target, nullptr);
-    else
-        context->OMSetRenderTargets(1, &final_render_target, nullptr);
-    if (g_original_rs_set_viewports != nullptr)
-        g_original_rs_set_viewports(context, 1, &replay_viewport);
-    else
-        context->RSSetViewports(1, &replay_viewport);
-    if (g_original_ps_set_shader != nullptr)
-        g_original_ps_set_shader(context, replay_state.pixel_shader, nullptr, 0);
-    else
-        context->PSSetShader(replay_state.pixel_shader, nullptr, 0);
-    if (g_original_ps_set_constant_buffers != nullptr)
-        g_original_ps_set_constant_buffers(context, 0, 1, &replay_state.constant_buffer);
-    else
-        context->PSSetConstantBuffers(0, 1, &replay_state.constant_buffer);
-    if (g_original_ps_set_samplers != nullptr)
-        g_original_ps_set_samplers(context, 0, static_cast<UINT>(replay_state.samplers.size()), replay_state.samplers.data());
-    else
-        context->PSSetSamplers(0, static_cast<UINT>(replay_state.samplers.size()), replay_state.samplers.data());
-    if (g_original_ps_set_shader_resources != nullptr)
-    {
-        g_original_ps_set_shader_resources(
-            context, 0, static_cast<UINT>(replay_shader_resources.size()), replay_shader_resources.data());
-    }
-    else
-    {
-        context->PSSetShaderResources(
-            0, static_cast<UINT>(replay_shader_resources.size()), replay_shader_resources.data());
-    }
-
-    std::forward<DrawCall>(draw_call)();
-
-    std::array<ID3D11ShaderResourceView *, 7> null_shader_resources {};
-    if (g_original_ps_set_shader_resources != nullptr)
-        g_original_ps_set_shader_resources(
-            context, 0, static_cast<UINT>(null_shader_resources.size()), null_shader_resources.data());
-    else
-        context->PSSetShaderResources(
-            0, static_cast<UINT>(null_shader_resources.size()), null_shader_resources.data());
-    if (g_original_om_set_render_targets != nullptr)
-    {
-        g_original_om_set_render_targets(
-            context,
-            static_cast<UINT>(restore_render_targets.size()),
-            restore_render_targets.data(),
-            restore_depth_stencil);
-    }
-    else
-    {
-        context->OMSetRenderTargets(
-            static_cast<UINT>(restore_render_targets.size()),
-            restore_render_targets.data(),
-            restore_depth_stencil);
-    }
-    if (g_original_rs_set_viewports != nullptr)
-        g_original_rs_set_viewports(context, restore_viewport_count, restore_viewports.data());
-    else
-        context->RSSetViewports(restore_viewport_count, restore_viewports.data());
-    if (g_original_ps_set_shader != nullptr)
-        g_original_ps_set_shader(context, restore_pixel_shader, nullptr, 0);
-    else
-        context->PSSetShader(restore_pixel_shader, nullptr, 0);
-    if (g_original_ps_set_constant_buffers != nullptr)
-        g_original_ps_set_constant_buffers(context, 0, 1, &restore_constant_buffer);
-    else
-        context->PSSetConstantBuffers(0, 1, &restore_constant_buffer);
-    if (g_original_ps_set_samplers != nullptr)
-        g_original_ps_set_samplers(context, 0, static_cast<UINT>(restore_samplers.size()), restore_samplers.data());
-    else
-        context->PSSetSamplers(0, static_cast<UINT>(restore_samplers.size()), restore_samplers.data());
-    if (g_original_ps_set_shader_resources != nullptr)
-    {
-        g_original_ps_set_shader_resources(
-            context, 0, static_cast<UINT>(restore_shader_resources.size()), restore_shader_resources.data());
-    }
-    else
-    {
-        context->PSSetShaderResources(
-            0, static_cast<UINT>(restore_shader_resources.size()), restore_shader_resources.data());
-    }
-
-    if (restore_pixel_shader != nullptr)
-        restore_pixel_shader->Release();
-    for (ID3D11ShaderResourceView *view : restore_shader_resources)
-    {
-        if (view != nullptr)
-            view->Release();
-    }
-    if (restore_constant_buffer != nullptr)
-        restore_constant_buffer->Release();
-    for (ID3D11SamplerState *sampler : restore_samplers)
-    {
-        if (sampler != nullptr)
-            sampler->Release();
-    }
-    release_fsr2_color_replay_state(replay_state);
-
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    const std::uint64_t replay_index = g_fsr2_color_replay_count.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (replay_index == 1 || replay_index % 1024 == 0)
-        LOG_DEBUG(blog::cat::upscale, "fsr2_color_replay_succeeded count=" + std::to_string(replay_index));
-#endif
-    return true;
-}
-
-bool copy_fsr2_history_metadata(
-    ID3D11DeviceContext *context,
-    ID3D11ShaderResourceView *history_metadata_view,
-    ID3D11RenderTargetView *output_metadata_view,
-    const std::array<ID3D11RenderTargetView *, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> &restore_render_targets,
-    ID3D11DepthStencilView *restore_depth_stencil)
-{
-    if (context == nullptr || history_metadata_view == nullptr || output_metadata_view == nullptr)
-        return false;
-
-    ResourceInfo history_info {};
-    ResourceInfo output_info {};
-    if (!read_resource_info(history_metadata_view, L"fsr2_history_metadata", history_info) ||
-        !read_resource_info(output_metadata_view, L"fsr2_output_metadata", output_info) ||
-        history_info.width != output_info.width || history_info.height != output_info.height ||
-        history_info.format != output_info.format)
-    {
-        return false;
-    }
-
-    ID3D11Resource *history_resource = nullptr;
-    ID3D11Resource *output_resource = nullptr;
-    history_metadata_view->GetResource(&history_resource);
-    output_metadata_view->GetResource(&output_resource);
-    if (history_resource == nullptr || output_resource == nullptr || history_resource == output_resource)
-    {
-        if (history_resource != nullptr)
-            history_resource->Release();
-        if (output_resource != nullptr)
-            output_resource->Release();
-        return false;
-    }
-
-    ID3D11ShaderResourceView *null_view = nullptr;
-    if (g_original_ps_set_shader_resources != nullptr)
-        g_original_ps_set_shader_resources(context, 5, 1, &null_view);
-    else
-        context->PSSetShaderResources(5, 1, &null_view);
-    if (g_original_om_set_render_targets != nullptr)
-        g_original_om_set_render_targets(context, 0, nullptr, nullptr);
-    else
-        context->OMSetRenderTargets(0, nullptr, nullptr);
-
-    if (g_original_copy_resource != nullptr)
-        g_original_copy_resource(context, output_resource, history_resource);
-    else
-        context->CopyResource(output_resource, history_resource);
-
-    if (g_original_ps_set_shader_resources != nullptr)
-        g_original_ps_set_shader_resources(context, 5, 1, &history_metadata_view);
-    else
-        context->PSSetShaderResources(5, 1, &history_metadata_view);
-    if (g_original_om_set_render_targets != nullptr)
-    {
-        g_original_om_set_render_targets(
-            context,
-            static_cast<UINT>(restore_render_targets.size()),
-            restore_render_targets.data(),
-            restore_depth_stencil);
-    }
-    else
-    {
-        context->OMSetRenderTargets(
-            static_cast<UINT>(restore_render_targets.size()),
-            restore_render_targets.data(),
-            restore_depth_stencil);
-    }
-
-    history_resource->Release();
-    output_resource->Release();
-    return true;
-}
-
-// ⚠️ 2026-09-27：`Fsr2GpuTiming`（GPU timestamp 分段计时）整支**已删除** ——
-//   实测全仓**无任何调用点**：`begin_fsr2_gpu_timing()` / `end_fsr2_gpu_timing()`
-//   只被彼此引用，没有任何外部调用者，也不出现在函数指针表 / 宏展开 / 条件编译分支里
-//   ⇒ 纯死代码。随之一并删除：`Fsr2GpuTimingSlot`、`g_fsr2_gpu_timing_*` 全局、
-//   `release_fsr2_gpu_timing_queries()`、`collect_fsr2_gpu_timing_slot()`，
-//   以及 ini 键 `Fsr2GpuTiming` 的读取点与 `Config::fsr2_gpu_timing` 字段。
-bool consume_fsr2_optiscaler_config_reset()
-{
-    if (!g_config.fsr2_reset_on_optiscaler_config_change)
-        return false;
-
-    const ULONGLONG now = GetTickCount64();
-    std::uint64_t next_poll = g_fsr2_optiscaler_config_next_poll_tick.load(std::memory_order_relaxed);
-    if (now >= next_poll &&
-        g_fsr2_optiscaler_config_next_poll_tick.compare_exchange_strong(
-            next_poll,
-            now + 250,
-            std::memory_order_relaxed))
-    {
-        WIN32_FILE_ATTRIBUTE_DATA attributes {};
-        const std::filesystem::path optiscaler_config =
-            g_module_dir.parent_path() / L"OptiScaler" / L"OptiScaler.ini";
-        if (GetFileAttributesExW(
-                optiscaler_config.c_str(),
-                GetFileExInfoStandard,
-                &attributes) != 0)
-        {
-            ULARGE_INTEGER last_write {};
-            last_write.LowPart = attributes.ftLastWriteTime.dwLowDateTime;
-            last_write.HighPart = attributes.ftLastWriteTime.dwHighDateTime;
-            const std::uint64_t previous_write = g_fsr2_optiscaler_config_last_write.exchange(
-                last_write.QuadPart,
-                std::memory_order_relaxed);
-            if (previous_write != 0 && previous_write != last_write.QuadPart)
-            {
-                g_fsr2_optiscaler_config_reset_frames_remaining.store(
-                    g_config.fsr2_optiscaler_config_reset_frames,
-                    std::memory_order_release);
-                LOG_INFO(blog::cat::coexist, "fsr2_optiscaler_config_changed reset_frames=" +
-                    std::to_string(g_config.fsr2_optiscaler_config_reset_frames));
-            }
-        }
-    }
-
-    std::uint32_t remaining =
-        g_fsr2_optiscaler_config_reset_frames_remaining.load(std::memory_order_acquire);
-    while (remaining != 0)
-    {
-        if (g_fsr2_optiscaler_config_reset_frames_remaining.compare_exchange_weak(
-                remaining,
-                remaining - 1,
-                std::memory_order_acq_rel))
-        {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool should_reset_for_optiscaler_log_activity()
-{
-    if (!g_config.fsr2_reset_on_optiscaler_log_change)
-        return false;
-
-    const ULONGLONG now = GetTickCount64();
-    std::uint64_t next_poll = g_fsr2_optiscaler_log_next_poll_tick.load(std::memory_order_relaxed);
-    if (now >= next_poll &&
-        g_fsr2_optiscaler_log_next_poll_tick.compare_exchange_strong(
-            next_poll,
-            now + 100,
-            std::memory_order_relaxed))
-    {
-        WIN32_FILE_ATTRIBUTE_DATA attributes {};
-        const std::filesystem::path optiscaler_log =
-            g_module_dir.parent_path() / L"OptiScaler" / L"OptiScaler.log";
-        if (GetFileAttributesExW(optiscaler_log.c_str(), GetFileExInfoStandard, &attributes) != 0)
-        {
-            ULARGE_INTEGER last_write {};
-            last_write.LowPart = attributes.ftLastWriteTime.dwLowDateTime;
-            last_write.HighPart = attributes.ftLastWriteTime.dwHighDateTime;
-            const std::uint64_t previous_write = g_fsr2_optiscaler_log_last_write.exchange(
-                last_write.QuadPart,
-                std::memory_order_relaxed);
-            if (previous_write != 0 && previous_write != last_write.QuadPart)
-            {
-                const ULONGLONG reset_until = now + g_config.fsr2_optiscaler_log_reset_duration_ms;
-                g_fsr2_optiscaler_log_reset_until_tick.store(reset_until, std::memory_order_release);
-                LOG_INFO(blog::cat::coexist, "fsr2_optiscaler_log_activity reset_duration_ms=" +
-                    std::to_string(g_config.fsr2_optiscaler_log_reset_duration_ms));
-            }
-        }
-    }
-
-    return now < g_fsr2_optiscaler_log_reset_until_tick.load(std::memory_order_acquire);
-}
-
 // SEH 保护的进程内浮点转储（读取游戏内存；仅用于诊断，指针无效时安全返回 0）。
 static std::size_t read_game_floats_seh(std::uint64_t ptr, float *out, std::size_t count)
 {
@@ -13322,238 +6138,6 @@ void log_sdk234_skip_reason(
 // 整个函数体在 !RELEASE_RUNTIME 下才编译，故对发布版是**编译期无操作**。
 //
 // 外部依赖仅 5 个：context、call_params，以及 color/depth/motion 三张纹理（用于记录格式）。
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-void probe_native_params_once(
-    ID3D11DeviceContext *context,
-    const il2cpp_callsite::CapturedParams &call_params,
-    ID3D11Texture2D *color_tex,
-    ID3D11Texture2D *depth_tex,
-    ID3D11Texture2D *motion_tex)
-{
-    if (g_config.ffx12_probe)
-    {
-    static std::atomic_uint32_t sdk234_probe_round { 0 };
-    static std::atomic_bool sdk234_cb0_done { false };
-    const std::uint32_t probe_round = sdk234_probe_round.fetch_add(1, std::memory_order_relaxed) + 1;
-    const bool probe_full = probe_round == 1;
-    const bool probe_cb0 = !sdk234_cb0_done.load(std::memory_order_relaxed) && probe_round <= 32;
-    if (probe_full || probe_cb0)
-    {
-        std::string probe;
-        if (probe_full)
-            probe = "ffx12_probe";
-        else
-            probe = "ffx12_probe_cb0";
-        if (probe_full)
-        {
-            ID3D11PixelShader *ps = nullptr;
-            context->PSGetShader(&ps, nullptr, nullptr);
-            if (ps)
-            {
-                const ShaderInfo si = lookup_pixel_shader_info(ps);
-                probe += " ps_hash=" + hex64(si.hash);
-                ps->Release();
-            }
-            ID3D11ShaderResourceView *psrvs[8] = {};
-            context->PSGetShaderResources(0, 8, psrvs);
-            for (int i = 0; i < 8; ++i)
-            {
-                if (!psrvs[i])
-                    continue;
-                ID3D11Resource *res = nullptr;
-                psrvs[i]->GetResource(&res);
-                if (res)
-                {
-                    ID3D11Texture2D *tex = nullptr;
-                    if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D),
-                                                      reinterpret_cast<void **>(&tex))))
-                    {
-                        D3D11_TEXTURE2D_DESC td {};
-                        tex->GetDesc(&td);
-                        probe += " s" + std::to_string(i) + "=" + std::to_string(td.Format) + "x" +
-                            std::to_string(td.Width) + "x" + std::to_string(td.Height);
-                        tex->Release();
-                    }
-                    res->Release();
-                }
-                psrvs[i]->Release();
-            }
-            ID3D11RenderTargetView *prtvs[4] = {};
-            ID3D11DepthStencilView *pdsv = nullptr;
-            context->OMGetRenderTargets(4, prtvs, &pdsv);
-            for (int i = 0; i < 4; ++i)
-            {
-                if (!prtvs[i])
-                    continue;
-                ID3D11Resource *res = nullptr;
-                prtvs[i]->GetResource(&res);
-                if (res)
-                {
-                    ID3D11Texture2D *tex = nullptr;
-                    if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D),
-                                                      reinterpret_cast<void **>(&tex))))
-                    {
-                        D3D11_TEXTURE2D_DESC td {};
-                        tex->GetDesc(&td);
-                        probe += " r" + std::to_string(i) + "=" + std::to_string(td.Format) + "x" +
-                            std::to_string(td.Width) + "x" + std::to_string(td.Height);
-                        tex->Release();
-                    }
-                    res->Release();
-                }
-                prtvs[i]->Release();
-            }
-            if (pdsv)
-                pdsv->Release();
-        }
-        std::uint8_t cb0[512] {};
-        std::size_t cb0_size = 0;
-        {
-            ID3D11Buffer *bound_cb = nullptr;
-            context->PSGetConstantBuffers(0, 1, &bound_cb);
-            if (bound_cb)
-            {
-                const std::uint64_t cb_key = reinterpret_cast<std::uint64_t>(bound_cb);
-                g_trace_ps_cb0_key.store(cb_key, std::memory_order_relaxed);
-                const auto snap_it = g_buffer_snapshots.find(cb_key);
-                if (snap_it != g_buffer_snapshots.end())
-                {
-                    cb0_size = snap_it->second.size();
-                    std::memcpy(cb0, snap_it->second.data(),
-                                cb0_size < sizeof(cb0) ? cb0_size : sizeof(cb0));
-                }
-                bound_cb->Release();
-            }
-        }
-        probe += " cb0_size=" + std::to_string(cb0_size);
-        if (cb0_size > 0)
-        {
-            sdk234_cb0_done.store(true, std::memory_order_relaxed);
-            probe += " cb0=";
-            const std::size_t floats = cb0_size / 4;
-            for (std::size_t i = 0; i < floats; ++i)
-            {
-                probe += std::to_string(reinterpret_cast<const float *>(cb0)[i]);
-                if (i + 1 < floats)
-                    probe += ",";
-            }
-        }
-        LOG_INFO(blog::cat::probe, probe);
-    }
-    // ---- 输入内容采样（前 3 轮 + 每 64 轮；motion 3×3 网格 + mvmax） ----
-    if (probe_round <= 3 || probe_round % 64 == 0)
-    {
-        std::string samples = "ffx12_samples round=" + std::to_string(probe_round);
-        append_tex_samples(samples, "color", color_tex, context);
-        append_tex_samples(samples, "depth", depth_tex, context);
-        append_tex_samples(samples, "motion", motion_tex, context, true, true);
-        bool last_reset = false;
-        std::uint64_t ctx_recreates = 0;
-        ffx12::debug_state(last_reset, ctx_recreates);
-        samples += " reset=" + std::to_string(last_reset ? 1 : 0) +
-            " recreates=" + std::to_string(ctx_recreates);
-        LOG_INFO(blog::cat::upscale, samples);
-    }
-    // ---- cb0 逐帧跟踪（前 32 轮）：jitter/frame/instance 与 cb0 tail 的对应 ----
-    if (probe_round <= 32)
-    {
-        std::string track = "ffx12_cb0_track round=" + std::to_string(probe_round) +
-            " inst=" + hex64(call_params.instance & 0xFFFFFFFFull) +
-            " frame=" + std::to_string(call_params.frame_index) +
-            " jit_norm=" + std::to_string(call_params.jitter_x) + "," +
-            std::to_string(call_params.jitter_y);
-        ID3D11Buffer *bound_cb = nullptr;
-        context->PSGetConstantBuffers(0, 1, &bound_cb);
-        if (bound_cb)
-        {
-            const std::uint64_t cb_key = reinterpret_cast<std::uint64_t>(bound_cb);
-            g_trace_ps_cb0_key.store(cb_key, std::memory_order_relaxed);
-            const auto snap_it = g_buffer_snapshots.find(cb_key);
-            if (snap_it != g_buffer_snapshots.end() && snap_it->second.size() >= 464)
-            {
-                const float *f = reinterpret_cast<const float *>(snap_it->second.data());
-                track += " cb0_96_115=";
-                for (int i = 96; i < 116; ++i)
-                {
-                    track += std::to_string(f[i]);
-                    if (i < 115)
-                        track += ",";
-                }
-            }
-            else
-            {
-                track += " cb0_snap_missing";
-            }
-            bound_cb->Release();
-        }
-        LOG_INFO(blog::cat::upscale, track);
-    }
-    // ---- 一次性实例/上下文内存 dump（前 2 轮；找原生 near/far/fov/exposure 等参数） ----
-    if (probe_round <= 2)
-    {
-        std::string mem = "ffx12_mem_dump round=" + std::to_string(probe_round);
-        append_mem_dump(mem, "inst", call_params.instance, 32);
-        append_mem_u64(mem, "inst_ptr", call_params.instance, 32);
-        append_mem_dump(mem, "ctx", call_params.context, 16);
-        append_mem_u64(mem, "ctx_ptr", call_params.context, 32);
-        LOG_INFO(blog::cat::probe, mem);
-        // 原生参数全量转储（日志截断放不下；第 1 轮写文件，供离线分析 fov/near/far）：
-        // 实例前 8KB + 上下文前 4KB + cb0 全量（496B）
-        if (probe_round == 1)
-        {
-            FILE *f = nullptr;
-            if (fopen_s(&f, "sdk234_native_dump.bin", "wb") == 0 && f)
-            {
-                if (call_params.instance)
-                    fwrite(reinterpret_cast<const void *>(call_params.instance), 1, 8192, f);
-                if (call_params.context)
-                    fwrite(reinterpret_cast<const void *>(call_params.context), 1, 4096, f);
-                // cb0 全量（含实例字段的 render/display/jitter 段）：快照钩子可能缺失，
-                // 用 staging 直读兜底（CopyResource + Map）
-                {
-                    ID3D11Buffer *bound_cb = nullptr;
-                    context->PSGetConstantBuffers(0, 1, &bound_cb);
-                    if (bound_cb)
-                    {
-                        D3D11_BUFFER_DESC bd {};
-                        bound_cb->GetDesc(&bd);
-                        const UINT cb_size = bd.ByteWidth > 4096 ? 4096 : bd.ByteWidth;
-                        D3D11_BUFFER_DESC sd {};
-                        sd.ByteWidth = cb_size;
-                        sd.Usage = D3D11_USAGE_STAGING;
-                        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-                        ID3D11Buffer *staging_cb = nullptr;
-                        ID3D11Device *dev = nullptr;
-                        context->GetDevice(&dev);
-                        if (dev &&
-                            SUCCEEDED(dev->CreateBuffer(&sd, nullptr, &staging_cb)) &&
-                            staging_cb != nullptr)
-                        {
-                            context->CopyResource(staging_cb, bound_cb);
-                            context->Flush();
-                            D3D11_MAPPED_SUBRESOURCE m {};
-                            if (SUCCEEDED(context->Map(staging_cb, 0,
-                                                       D3D11_MAP_READ, 0, &m)) &&
-                                m.pData)
-                            {
-                                fwrite(m.pData, 1, cb_size, f);
-                                context->Unmap(staging_cb, 0);
-                            }
-                            staging_cb->Release();
-                        }
-                        if (dev)
-                            dev->Release();
-                        bound_cb->Release();
-                    }
-                }
-                fclose(f);
-                LOG_DEBUG(blog::cat::upscale, "ffx12_native_dump written=sdk234_native_dump.bin");
-            }
-        }
-    }
-    } // if (g_config.ffx12_probe)
-}
-#endif // !DX11FSRBRIDGE_RELEASE_RUNTIME
 
 // 2026-12-17（多机位斜切分屏串台）：禁止做成模板函数——此前未使用的 DrawCall 模板参数
 // 让 hooked_draw_indexed 与 hooked_draw 各自实例化了一份 try_fsr2_translation_draw，
@@ -13564,21 +6148,8 @@ bool try_fsr2_translation_draw(
     UINT element_count,
     const std::optional<TargetUpscalerDrawInfo> &inspected_draw_info)
 {
-    const std::uint32_t translation_mode = g_config.fsr2_translation_mode;
-    if (translation_mode == 0 || context == nullptr)
+    if (context == nullptr)
         return false;
-
-    // 旧翻译层上下文重置（upscaler_stall 恢复）已移除——新架构仅 ffx12 链路。
-
-    if (unsafe_dx11_on12_backend_selected())
-    {
-        if (!g_fsr2_dx11on12_block_logged.load(std::memory_order_relaxed) &&
-            !g_fsr2_dx11on12_block_logged.exchange(true, std::memory_order_relaxed))
-            LOG_WARN(blog::cat::upscale, "fsr2_translation_blocked unsafe_dx11_on12_backend=1 fallback=original_draw");
-        return false;
-    }
-    if (g_fsr2_dx11on12_block_logged.load(std::memory_order_relaxed))
-        g_fsr2_dx11on12_block_logged.store(false, std::memory_order_relaxed);
 
     // 两个调用点（hooked_draw / hooked_draw_indexed）都已在本帧对该 draw inspect
     // 过一次并传入结果；这里不再回退重查，避免按需查询模式下的重复内省。
@@ -13606,8 +6177,7 @@ bool try_fsr2_translation_draw(
     {
         LOG_INFO(blog::cat::upscale, "fsr2_translation_candidate render=" +
             std::to_string(draw_info->render_width) + "x" + std::to_string(draw_info->render_height) +
-            " output=" + std::to_string(draw_info->output_width) + "x" + std::to_string(draw_info->output_height) +
-            " mode=" + std::to_string(translation_mode));
+            " output=" + std::to_string(draw_info->output_width) + "x" + std::to_string(draw_info->output_height));
     }
 
     // ---- Phase 2: 调用点驱动的 FSR2 2.3.4 后端（不经 OptiScaler、不经 cb0 jitter） ----
@@ -15350,7 +7920,6 @@ bool try_fsr2_translation_draw(
                 sdk_in.output_target = output_tex;
                 sdk_in.reset = g_config.ffx12_force_reset || st->reset_next;
                 sdk_in.use_reactive_mask = g_config.fsr2_use_reactive_mask;
-                sdk_in.use_transparency_mask = g_config.fsr2_use_transparency_mask;
                 // RCAS 锐化：此前 `Fsr2SharpnessPercent` 只被读取、**从不使用**（与
                 // mv_decode / transparency / 硬编码 flags 同类的"配置存在但从未接线"死键）。
                 // 默认 0 ⇒ enable_sharpening=false，行为与现状一致；设 >0 才真正打开。
@@ -15724,9 +8293,6 @@ bool try_fsr2_translation_draw(
 
                 // 一次性原生参数探测（诊断用）—— 已抽为独立函数，见上方
                 // probe_native_params_once；纯诊断、不改状态。
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-                probe_native_params_once(context, call_params, color_tex, depth_tex, motion_tex);
-#endif // !DX11FSRBRIDGE_RELEASE_RUNTIME
 
                 // FSR2 输入纹理转储（诊断，默认关；Fsr2InputDump=1 才启用）。
                 // **必须无条件调用**：热键/延时触发要在里面轮询，若先判"已启用"再调用，
@@ -15754,7 +8320,6 @@ bool try_fsr2_translation_draw(
                     dump_desc.motion_scale_y = sdk_in.motion_scale_y;
                     dump_desc.frame_time_delta_ms = sdk_in.frame_time_delta_ms;
                     dump_desc.use_reactive_mask = sdk_in.use_reactive_mask;
-                    dump_desc.use_transparency_mask = sdk_in.use_transparency_mask;
                     dump_desc.enable_sharpening = sdk_in.enable_sharpening;
                     dump_desc.sharpness = sdk_in.sharpness;
                     dump_desc.reset = sdk_in.reset;
@@ -16203,8 +8768,6 @@ bool try_fsr2_translation_draw(
                     if (dcount == 1 || dcount % 15 == 0)
                     {
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-                        update_osd_sdk234(dcount, sdk_in.render_w, sdk_in.render_h,
-                                          sdk_in.display_w, sdk_in.display_h);
 #endif
                     }
                     if ((dcount == 1 || dcount % 1024 == 0) &&
@@ -16248,23 +8811,6 @@ bool try_fsr2_translation_draw(
                             " (pqdec=PQ解码输出; ffxout=ffxDispatch输出; pqenc=PQ编码输出; mvdec=motion解码)");
                     }
 #endif
-                    // ⚠️ 诊断采样会**阻塞渲染线程**：append_tex_samples 内部做
-                    //   CopySubresourceRegion → Flush() → Map(READ)
-                    // 同步等待 GPU 画完，期间 GPU 空转（典型的"CPU 卡住、GPU 闲着"）。
-                    // 此前它无条件运行（每 1024 次 dispatch 触发两次），是正式版里
-                    // 唯一持续存在的 GPU 同步点。改为由 Ffx12ReadbackProbes 显式开启，
-                    // 默认关；排查画面问题时再打开。
-                    if (g_config.ffx12_readback_probes && (dcount == 1 || dcount % 1024 == 0))
-                    {
-                        // 读回 ffx12 后端输出与游戏 rtv1 的 5 点采样：
-                        // 判断后端是否有画面内容（四角+中央），定位"空转"还是"显示链未用"
-                        std::string bd = "backend";
-                        append_tex_samples(bd, "", ffx12::debug_output_texture(), context);
-                        std::string r1 = "rtv1";
-                        append_tex_samples(r1, "", output_tex, context);
-                        LOG_DEBUG(blog::cat::upscale, "ffx12_backend_samples count=" + std::to_string(dcount) + bd);
-                        LOG_DEBUG(blog::cat::upscale, "ffx12_rtv1_samples count=" + std::to_string(dcount) + r1);
-                    }
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
                     if (dcount == 1 || dcount % 1024 == 0)
                     {
@@ -16361,11 +8907,6 @@ bool try_fsr2_translation_draw(
                             " mv_decode=" + std::to_string(g_config.ffx12_decode_motion ? 1 : 0) +
                             " mv_decode_wired=" + std::to_string(ffx12::decode_motion_wired() ? 1 : 0) +
                             " reactive=" + std::to_string(sdk_in.use_reactive_mask ? 1 : 0) +
-                            // transparency 如实标注：桥取到了纹理、也赋值了开关，但后端**从未写进
-                            // dispatch**（transparencyAndComposition 全项目 0 次出现），
-                            // 且后端没有对应共享纹理 → 整条链未实现。
-                            " transparency_cfg=" + std::to_string(sdk_in.use_transparency_mask ? 1 : 0) +
-                            " transparency_sent=0" +
                             " hdr=" + std::to_string(g_config.ffx12_hdr_input ? 1 : 0) +
                             " autoexp=" + std::to_string(g_config.ffx12_auto_exposure ? 1 : 0) +
                             " nonlin=" + std::to_string(g_config.ffx12_non_linear ? 1 : 0) +
@@ -16395,35 +8936,6 @@ bool try_fsr2_translation_draw(
                             " zc_out=" + std::to_string(ffx12::zero_copy_last_out() ? 1 : 0) +
                             " zc_out_reason=" + ffx12::zero_copy_reason_out() +
                             " version=" + ffx12::selected_version_name());
-                        if (g_config.ffx12_camera_hook)
-                        {
-                            float camera_values[64] {};
-                            const std::size_t camera_count =
-                                il2cpp_callsite::camera_floats(camera_values, std::size(camera_values));
-                            std::string camera_line = "ffx12_camera_capture count=" +
-                                std::to_string(dcount) + " frame=" +
-                                std::to_string(call_params.frame_index) + " generation=" +
-                                std::to_string(il2cpp_callsite::camera_generation()) + " n=" +
-                                std::to_string(camera_count);
-                            for (std::size_t i = 0; i < camera_count; ++i)
-                                camera_line += " " + std::to_string(camera_values[i]);
-                            LOG_INFO(blog::cat::upscale, camera_line);
-                        }
-                        if (g_config.ffx12_projection_hook)
-                        {
-                            float projection[16] {};
-                            std::uint64_t projection_camera = 0;
-                            const std::size_t projection_count = il2cpp_callsite::projection_matrix(
-                                projection, std::size(projection), &projection_camera);
-                            std::string projection_line = "ffx12_projection_capture count=" +
-                                std::to_string(dcount) + " frame=" +
-                                std::to_string(call_params.frame_index) + " generation=" +
-                                std::to_string(il2cpp_callsite::projection_generation()) + " camera=" +
-                                hex64(projection_camera) + " n=" + std::to_string(projection_count);
-                            for (std::size_t i = 0; i < projection_count; ++i)
-                                projection_line += " " + std::to_string(projection[i]);
-                            LOG_INFO(blog::cat::upscale, projection_line);
-                        }
                     }
                     fsr2_family_takeover::notify_accumulate_result(true, GetTickCount64());
                     if (st->last_sdk_output != nullptr)
@@ -16638,272 +9150,6 @@ bool try_fsr2_translation_draw(
 }
 #endif
 
-bool compile_spatial_copy_bytecode_locked()
-{
-    if (g_spatial_copy_compile_attempted)
-        return !g_spatial_copy_bytecode.empty();
-
-    g_spatial_copy_compile_attempted = true;
-    static constexpr char source[] = R"(
-cbuffer ExistingConstants : register(b0)
-{
-    float4 constants[31];
-};
-
-Texture2D<float4> CurrentColor : register(t0);
-SamplerState LinearSampler : register(s0);
-
-struct SpatialOutput
-{
-    float2 metadata : SV_Target0;
-    float4 color : SV_Target1;
-};
-
-SpatialOutput main(float4 position : SV_Position)
-{
-    SpatialOutput output;
-    const float2 outputSize = constants[27].xy;
-    const float2 uv = position.xy / outputSize;
-    output.metadata = float2(0.0, 0.0);
-    output.color = CurrentColor.SampleLevel(LinearSampler, uv, 0.0);
-    return output;
-}
-)";
-
-    ID3DBlob *bytecode = nullptr;
-    ID3DBlob *errors = nullptr;
-    const HRESULT hr = D3DCompile(
-        source,
-        sizeof(source) - 1,
-        "Dx11FsrBridgeSpatialCopy",
-        nullptr,
-        nullptr,
-        "main",
-        "ps_5_0",
-        D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3,
-        0,
-        &bytecode,
-        &errors);
-
-    if (FAILED(hr) || bytecode == nullptr)
-    {
-        std::string message = "pixel_shader_replacement_compile_failed hr=" + std::to_string(static_cast<long>(hr));
-        if (errors != nullptr && errors->GetBufferPointer() != nullptr)
-            message += " error=" + std::string(static_cast<const char *>(errors->GetBufferPointer()), errors->GetBufferSize());
-        LOG_ERROR(blog::cat::core, message);
-        if (errors != nullptr)
-            errors->Release();
-        if (bytecode != nullptr)
-            bytecode->Release();
-        return false;
-    }
-
-    const auto *begin = static_cast<const std::uint8_t *>(bytecode->GetBufferPointer());
-    g_spatial_copy_bytecode.assign(begin, begin + bytecode->GetBufferSize());
-    if (errors != nullptr)
-        errors->Release();
-    bytecode->Release();
-    return true;
-}
-
-ID3D11PixelShader *acquire_spatial_copy_shader(ID3D11DeviceContext *context)
-{
-    ID3D11Device *device = nullptr;
-    context->GetDevice(&device);
-    if (device == nullptr)
-        return nullptr;
-
-    std::lock_guard lock(g_replacement_mutex);
-    if (g_replacement_device != device)
-    {
-        if (g_spatial_copy_shader != nullptr)
-        {
-            g_spatial_copy_shader->Release();
-            g_spatial_copy_shader = nullptr;
-        }
-        if (g_replacement_device != nullptr)
-            g_replacement_device->Release();
-        g_replacement_device = device;
-        g_spatial_copy_create_failed = false;
-    }
-    else
-    {
-        device->Release();
-    }
-
-    if (g_spatial_copy_shader == nullptr && !g_spatial_copy_create_failed)
-    {
-        if (!compile_spatial_copy_bytecode_locked())
-            return nullptr;
-
-        const HRESULT hr = g_original_create_pixel_shader != nullptr
-            ? g_original_create_pixel_shader(
-                g_replacement_device,
-                g_spatial_copy_bytecode.data(),
-                g_spatial_copy_bytecode.size(),
-                nullptr,
-                &g_spatial_copy_shader)
-            : g_replacement_device->CreatePixelShader(
-                g_spatial_copy_bytecode.data(),
-                g_spatial_copy_bytecode.size(),
-                nullptr,
-                &g_spatial_copy_shader);
-        if (FAILED(hr) || g_spatial_copy_shader == nullptr)
-        {
-            g_spatial_copy_create_failed = true;
-            LOG_ERROR(blog::cat::core, "pixel_shader_replacement_create_failed hr=" + std::to_string(static_cast<long>(hr)));
-            return nullptr;
-        }
-        LOG_INFO(blog::cat::core, "pixel_shader_replacement_ready mode=spatial_copy target=" + hex64(g_config.target_pixel_shader_hash));
-    }
-
-    if (g_spatial_copy_shader != nullptr)
-        g_spatial_copy_shader->AddRef();
-    return g_spatial_copy_shader;
-}
-
-struct PixelShaderRestoreState
-{
-    ID3D11PixelShader *shader = nullptr;
-    std::array<ID3D11ClassInstance *, 256> class_instances {};
-    UINT class_instance_count = 0;
-};
-
-bool begin_spatial_copy_draw(ID3D11DeviceContext *context, PixelShaderRestoreState &restore_state)
-{
-    ID3D11PixelShader *replacement = acquire_spatial_copy_shader(context);
-    if (replacement == nullptr)
-        return false;
-
-    restore_state.class_instance_count = static_cast<UINT>(restore_state.class_instances.size());
-    context->PSGetShader(
-        &restore_state.shader,
-        restore_state.class_instances.data(),
-        &restore_state.class_instance_count);
-    if (restore_state.shader == nullptr)
-    {
-        for (UINT i = 0; i < restore_state.class_instance_count; ++i)
-        {
-            if (restore_state.class_instances[i] != nullptr)
-                restore_state.class_instances[i]->Release();
-        }
-        replacement->Release();
-        return false;
-    }
-
-    g_original_ps_set_shader(context, replacement, nullptr, 0);
-    replacement->Release();
-    if (g_replacement_draw_count.fetch_add(1, std::memory_order_relaxed) == 0)
-        LOG_INFO(blog::cat::core, "pixel_shader_replacement_active mode=spatial_copy");
-    return true;
-}
-
-void end_spatial_copy_draw(ID3D11DeviceContext *context, PixelShaderRestoreState &restore_state)
-{
-    g_original_ps_set_shader(
-        context,
-        restore_state.shader,
-        restore_state.class_instances.data(),
-        restore_state.class_instance_count);
-    restore_state.shader->Release();
-    for (UINT i = 0; i < restore_state.class_instance_count; ++i)
-    {
-        if (restore_state.class_instances[i] != nullptr)
-            restore_state.class_instances[i]->Release();
-    }
-}
-
-template <typename DrawCall>
-bool try_hdr_sdr_tone_map_draw(ID3D11DeviceContext *context, UINT element_count, DrawCall &&draw_call)
-{
-    if (!is_hdr_sdr_tone_map_composite_draw(element_count))
-        return false;
-
-    ID3D11RenderTargetView *original_target = nullptr;
-    context->OMGetRenderTargets(1, &original_target, nullptr);
-    if (original_target == nullptr)
-        return false;
-    ID3D11Resource *target_resource = nullptr;
-    ID3D11Texture2D *target_texture = nullptr;
-    original_target->GetResource(&target_resource);
-    if (target_resource != nullptr)
-        target_resource->QueryInterface(IID_PPV_ARGS(&target_texture));
-    if (target_resource != nullptr)
-        target_resource->Release();
-    if (target_texture == nullptr)
-    {
-        original_target->Release();
-        return false;
-    }
-
-    ID3D11Device *device = nullptr;
-    context->GetDevice(&device);
-    std::lock_guard tone_map_lock(g_hdr_sdr_tone_map_mutex);
-    if (device == nullptr || !ensure_hdr_sdr_tone_map_resources_locked(device, target_texture, original_target))
-    {
-        if (device != nullptr)
-            device->Release();
-        target_texture->Release();
-        original_target->Release();
-        return false;
-    }
-    device->Release();
-    auto &resources = g_hdr_sdr_tone_map_resources;
-
-    ToneMapContextState state;
-    state.save(context);
-
-    {
-        ScopedInternalBridgeDispatch internal_dispatch_scope;
-        ScopedContextVtableBypass context_vtable_bypass(context);
-        // 第一段：让游戏原合成 draw 落到 tone-map 的源纹理（离屏）。
-        {
-            const D3D11_VIEWPORT viewport { 0.0f, 0.0f, static_cast<float>(resources.width),
-                static_cast<float>(resources.height), 0.0f, 1.0f };
-            context->OMSetRenderTargets(1, &resources.source_target_view, nullptr);
-            context->RSSetViewports(1, &viewport);
-            std::forward<DrawCall>(draw_call)();
-        }
-        // 第二段：tone-map 源纹理 → 游戏原始目标。
-        tone_map_bind_and_draw(context, resources, state);
-    }
-    // 析构释放所有保存的引用（含 class instances、viewport/blend/depth/rasterizer）。
-    target_texture->Release();
-    original_target->Release();
-
-    static std::atomic_uint64_t applied_count { 0 };
-    const auto count = applied_count.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (count == 1 || count % 1024 == 0)
-        LOG_DEBUG(blog::cat::hdr, "hdr_sdr_tone_map_offscreen_applied count=" + std::to_string(count) +
-            " paper_white=" + std::to_string(g_config.hdr_sdr_tone_map_paper_white) +
-            " peak=" + std::to_string(g_config.hdr_sdr_tone_map_peak) +
-            " pq_input=" + std::to_string(g_config.hdr_sdr_tone_map_pq_input ? 1 : 0));
-    return true;
-}
-
-template <typename DrawCall>
-bool try_spatial_copy_draw(ID3D11DeviceContext *context, UINT element_count, DrawCall &&draw_call)
-{
-    if (g_config.pixel_shader_replacement_mode != 1 || !inspect_target_upscaler_draw(element_count))
-        return false;
-
-    PixelShaderRestoreState restore_state;
-    if (!begin_spatial_copy_draw(context, restore_state))
-        return false;
-
-    std::forward<DrawCall>(draw_call)();
-    end_spatial_copy_draw(context, restore_state);
-    return true;
-}
-
-// FSR2 合成族预处理 pass 跳过判定（draw / draw_indexed 共用）。
-//
-// 为什么需要缓存：这段判定对**每个 3 顶点 draw** 都要跑一次，而 PSGetShader 是 COM 调用
-// （内部 AddRef/Release），lookup_pixel_shader_info 又要取全局 shader 表锁 + unordered_map
-// 查找。UI/精灵等 3 顶点 draw 每帧成百上千次，落在渲染线程热路径上。
-// 立即上下文（immediate context）只有一个 PS 绑定槽，相邻 draw 复用同一 PS 是常态
-// （典型成片精灵批次），因此单条目缓存命中率很高。
-// 只在渲染线程使用，无需加锁；缓存键是 PS 指针，D3D11 shader 对象生命周期内地址稳定。
 bool fsr2_family_should_skip_draw(ID3D11DeviceContext *context)
 {
     if (!g_config.fsr2_family_skip)
@@ -16997,44 +9243,6 @@ bool fsr2_family_should_skip_draw(ID3D11DeviceContext *context)
 
 // family skip 命中时的收尾：`hooked_draw` 独有的 PRE-pass cb0 一次性探测。
 // 原样保留其触发条件（仅 ffx12_probe 且非 release 构建）。
-void probe_pre_pass_cb0_if_enabled(ID3D11DeviceContext *context)
-{
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    if (!g_config.ffx12_probe)
-        return;
-    static std::atomic_int pre_cb0_probe_round { 0 };
-    static std::atomic_bool pre_cb0_done { false };
-    const int pre_round = pre_cb0_probe_round.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (pre_cb0_done.load(std::memory_order_relaxed) || pre_round > 96)
-        return;
-    ID3D11Buffer *pre_cb = nullptr;
-    context->PSGetConstantBuffers(0, 1, &pre_cb);
-    if (pre_cb == nullptr)
-        return;
-    const std::uint64_t pre_key = reinterpret_cast<std::uint64_t>(pre_cb);
-    g_trace_ps_cb0_key.store(pre_key, std::memory_order_relaxed);
-    const auto pre_it = g_buffer_snapshots.find(pre_key);
-    if (pre_it != g_buffer_snapshots.end() && pre_it->second.size() > 496)
-    {
-        std::string probe = "ffx12_pre_cb0 size=" + std::to_string(pre_it->second.size());
-        const std::size_t floats = pre_it->second.size() / 4;
-        probe += " cb0=";
-        const auto *fb = reinterpret_cast<const float *>(pre_it->second.data());
-        for (std::size_t i = 0; i < floats; ++i)
-        {
-            probe += std::to_string(fb[i]);
-            if (i + 1 < floats)
-                probe += ",";
-        }
-        LOG_INFO(blog::cat::upscale, probe);
-        pre_cb0_done.store(true, std::memory_order_relaxed);
-    }
-    pre_cb->Release();
-#else
-    (void)context;
-#endif
-}
-
 // FSR2 合成族预处理 pass 跳过判定（仅当上一帧累积 pass 被桥成功替换且未超时）。
 // 返回 true 表示本次 draw 应被跳过。
 bool fsr2_family_skip_gate(ID3D11DeviceContext *context, UINT count, bool indexed)
@@ -17047,9 +9255,6 @@ bool fsr2_family_skip_gate(ID3D11DeviceContext *context, UINT count, bool indexe
     if (log_count == 1 || log_count % 1024 == 0)
         LOG_DEBUG(blog::cat::upscale, "fsr2_family_skip_draw indexed=" + std::to_string(indexed ? 1 : 0) +
             " total=" + std::to_string(fsr2_family_takeover::skipped_count()));
-    // draw 路径独有的 PRE-pass cb0 探测（原 hooked_draw 内的诊断块）
-    if (!indexed)
-        probe_pre_pass_cb0_if_enabled(context);
     return true;
 #else
     (void)context;
@@ -17176,10 +9381,7 @@ void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT in
     // 说明（诚实记录）：帧数收益尚未经无诊断构建 + PresentMon 实测。
     perf_probe::DrawEntryAdmit prechecked_admit {};
     const perf_probe::DrawEntryAdmit *prechecked_admit_ptr = nullptr;
-    if (index_count != 3 &&
-        hook_logged.load(std::memory_order_relaxed) &&
-        !g_config.hdr_composite_probe &&
-        g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state)
+    if (index_count != 3 && hook_logged.load(std::memory_order_relaxed))
     {
         prechecked_admit = perf_probe::draw_entry_filter_admit(index_count);
         if (!prechecked_admit.admitted)
@@ -17224,20 +9426,9 @@ void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT in
     // passthrough 机制已整体移除（实测让 OptiScaler 丢失 FFX 输入识别）。
     // 所有显卡统一桥直连；OptiScaler 共存时并行（各自独立链路，实测无冲突；
     // N/Intel 上 OptiScaler 用于提供 DLSS/XeSS，不依赖桥让路）。
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    capture_runtime_snapshot_if_requested();
-#endif
     if (!hook_logged.load(std::memory_order_relaxed) &&
         !hook_logged.exchange(true, std::memory_order_relaxed))
         LOG_INFO(blog::cat::core, "draw_indexed_hook_active");
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    record_color_source_call("draw_indexed", index_count, 0, 0);
-    maybe_dump_target_color_chain(context, index_count);
-#endif
-#if defined(DX11FSRBRIDGE_FINAL_SCENE_PROBE)
-    record_final_scene_probe_draw(index_count, true);
-#endif
-    record_hdr_composite_candidate(index_count, true);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
     // 2026-12-21（SDR UIAlpha 方法 A）：无副作用预校验；早退分支不消费武装，本帧自动回退 Preset A。
     const bool sdr_blit =
@@ -17245,9 +9436,6 @@ void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT in
         ngx_dlssg::on_sdr_blit_pre(context, d3d12_proxy::get_backbuffer_d11_raw());
 #endif
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    poll_fsr2_transient_capture_hotkey();
-#endif
     // Phase 1：FSR2 合成族预处理 pass 跳过（仅当上一帧累积 pass 被桥成功替换且未超时）
     if (fsr2_family_skip_gate(context, index_count, true))
         return;
@@ -17265,16 +9453,6 @@ void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT in
 #endif
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     perf_inspect_scope.stop();
-#endif
-    if (target_draw_info && g_config.fsr2_translation_mode >= 3)
-        observe_fsr2_dynamic_color_target(*target_draw_info);
-    maybe_track_fsr2_color_candidate(context, index_count);
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    if (target_draw_info)
-        begin_fsr2_transient_capture(context, *target_draw_info);
-    maybe_dump_color_candidate_inputs(context, index_count);
-    maybe_dump_same_frame_fsr2_inputs(context, index_count);
-    // 旧翻译层 probe 停用（旧方案隔离）
 #endif
 #endif
     // 2026-12-18（NPC 名牌分流）：原生回退兜底合成。
@@ -17321,38 +9499,12 @@ void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT in
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
     const bool fsr2_translation_handled = try_fsr2_translation_draw(context, index_count, target_draw_info);
     note_family_notify(fsr2_translation_handled, target_draw_info ? &*target_draw_info : nullptr);
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    finish_fsr2_transient_capture_fallback();
-#endif
     if (fsr2_translation_handled)
         return;
 #endif
 
-    if (try_hdr_sdr_tone_map_draw(context, index_count, [&]
-        {
-            g_original_draw_indexed(context, index_count, start_index_location, base_vertex_location);
-        }))
-        return;
-
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    if (try_spatial_copy_draw(context, index_count, [&]
-        {
-            g_original_draw_indexed(context, index_count, start_index_location, base_vertex_location);
-        }))
-        return;
-
-    if (g_config.enable_similarity_probe ||
-        (g_config.trace_pixel_shader_draws && g_current_ps_hash.load(std::memory_order_relaxed) == g_config.trace_pixel_shader_hash))
-        record_similarity_draw("draw_indexed", index_count);
-#endif
-#if defined(DX11FSRBRIDGE_FINAL_SCENE_PROBE)
-    bool final_scene_snapshot_boundary = false;
-    std::uint64_t final_scene_snapshot_frame = 0;
-    final_scene_snapshot_boundary =
-        matches_final_scene_boundary(index_count, true, final_scene_snapshot_frame);
-#endif
     const bool hudless_capture_this_draw =
-        (index_count == 3 && !g_internal_bridge_dispatch &&
+        (index_count == 3 &&
          d3d12_proxy::should_capture_hudless_now() &&
          d3d12_proxy::verify_hudless_draw_target(context));
     bool hudless_replaced = false;
@@ -17387,10 +9539,6 @@ void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT in
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
     if (sdr_blit)
         ngx_dlssg::on_sdr_blit_post(context, d3d12_proxy::get_backbuffer_d11_raw());
-#endif
-#if defined(DX11FSRBRIDGE_FINAL_SCENE_PROBE)
-    if (final_scene_snapshot_boundary)
-        queue_final_scene_snapshot(context, final_scene_snapshot_frame);
 #endif
 }
 
@@ -17440,10 +9588,7 @@ void STDMETHODCALLTYPE hooked_draw(ID3D11DeviceContext *context, UINT vertex_cou
     // 直接尾调用原函数返回；canary 放行时透传结果避免二次过滤。
     perf_probe::DrawEntryAdmit prechecked_admit {};
     const perf_probe::DrawEntryAdmit *prechecked_admit_ptr = nullptr;
-    if (vertex_count != 3 &&
-        hook_logged.load(std::memory_order_relaxed) &&
-        !g_config.hdr_composite_probe &&
-        g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state)
+    if (vertex_count != 3 && hook_logged.load(std::memory_order_relaxed))
     {
         prechecked_admit = perf_probe::draw_entry_filter_admit(vertex_count);
         if (!prechecked_admit.admitted)
@@ -17476,24 +9621,10 @@ void STDMETHODCALLTYPE hooked_draw(ID3D11DeviceContext *context, UINT vertex_cou
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     perf_probe::mark_draw_shape_call(perf_draw_shape);
 #endif
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    capture_runtime_snapshot_if_requested();
-#endif
     if (!hook_logged.load(std::memory_order_relaxed) &&
         !hook_logged.exchange(true, std::memory_order_relaxed))
         LOG_INFO(blog::cat::core, "draw_hook_active");
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    record_color_source_call("draw", vertex_count, 0, 0);
-    maybe_dump_target_color_chain(context, vertex_count);
-#endif
-#if defined(DX11FSRBRIDGE_FINAL_SCENE_PROBE)
-    record_final_scene_probe_draw(vertex_count, false);
-#endif
-    record_hdr_composite_candidate(vertex_count, false);
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    poll_fsr2_transient_capture_hotkey();
-#endif
     // Phase 1：FSR2 合成族预处理 pass 跳过（仅当上一帧累积 pass 被桥成功替换且未超时）
     if (fsr2_family_skip_gate(context, vertex_count, false))
         return;
@@ -17510,52 +9641,16 @@ void STDMETHODCALLTYPE hooked_draw(ID3D11DeviceContext *context, UINT vertex_cou
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     perf_inspect_scope.stop();
 #endif
-    if (target_draw_info && g_config.fsr2_translation_mode >= 3)
-        observe_fsr2_dynamic_color_target(*target_draw_info);
-    maybe_track_fsr2_color_candidate(context, vertex_count);
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    if (target_draw_info)
-        begin_fsr2_transient_capture(context, *target_draw_info);
-    maybe_dump_color_candidate_inputs(context, vertex_count);
-    maybe_dump_same_frame_fsr2_inputs(context, vertex_count);
-    // 旧翻译层 probe 停用（旧方案隔离）
-#endif
 #endif
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
     const bool fsr2_translation_handled = try_fsr2_translation_draw(context, vertex_count, target_draw_info);
     note_family_notify(fsr2_translation_handled, target_draw_info ? &*target_draw_info : nullptr);
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    finish_fsr2_transient_capture_fallback();
-#endif
     if (fsr2_translation_handled)
         return;
 #endif
 
-    if (try_hdr_sdr_tone_map_draw(context, vertex_count, [&]
-        {
-            g_original_draw(context, vertex_count, start_vertex_location);
-        }))
-        return;
-
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    if (try_spatial_copy_draw(context, vertex_count, [&]
-        {
-            g_original_draw(context, vertex_count, start_vertex_location);
-        }))
-        return;
-
-    if (g_config.enable_similarity_probe ||
-        (g_config.trace_pixel_shader_draws && g_current_ps_hash.load(std::memory_order_relaxed) == g_config.trace_pixel_shader_hash))
-        record_similarity_draw("draw", vertex_count);
-#endif
-#if defined(DX11FSRBRIDGE_FINAL_SCENE_PROBE)
-    bool final_scene_snapshot_boundary = false;
-    std::uint64_t final_scene_snapshot_frame = 0;
-    final_scene_snapshot_boundary =
-        matches_final_scene_boundary(vertex_count, false, final_scene_snapshot_frame);
-#endif
     const bool hudless_capture_this_draw =
-        (vertex_count == 3 && !g_internal_bridge_dispatch &&
+        (vertex_count == 3 &&
          d3d12_proxy::should_capture_hudless_now() &&
          d3d12_proxy::verify_hudless_draw_target(context));
     bool hudless_replaced = false;
@@ -17620,10 +9715,6 @@ void STDMETHODCALLTYPE hooked_draw(ID3D11DeviceContext *context, UINT vertex_cou
         }
     }
 #endif
-#if defined(DX11FSRBRIDGE_FINAL_SCENE_PROBE)
-    if (final_scene_snapshot_boundary)
-        queue_final_scene_snapshot(context, final_scene_snapshot_frame);
-#endif
 }
 
 HRESULT STDMETHODCALLTYPE hooked_map(ID3D11DeviceContext *context, ID3D11Resource *resource, UINT subresource, D3D11_MAP map_type, UINT map_flags, D3D11_MAPPED_SUBRESOURCE *mapped)
@@ -17673,136 +9764,16 @@ void STDMETHODCALLTYPE hooked_unmap(ID3D11DeviceContext *context, ID3D11Resource
 
 void STDMETHODCALLTYPE hooked_rs_set_viewports(ID3D11DeviceContext *context, UINT count, const D3D11_VIEWPORT *viewports)
 {
-#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    if (g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state)
-    {
-        g_original_rs_set_viewports(context, count, viewports);
-        return;
-    }
-    if (g_config.fsr2_fast_state_tracking && g_config.fsr2_translation_mode == 2 &&
-        g_mode2_fast_target_ps_hash.load(std::memory_order_relaxed) != 0)
-    {
-        g_original_rs_set_viewports(context, count, viewports);
-        return;
-    }
-#endif
-    {
-        std::lock_guard lock(g_state_mutex);
-        if (count != 0 && viewports != nullptr)
-        {
-            g_state.viewport_width = static_cast<std::uint32_t>(viewports[0].Width);
-            g_state.viewport_height = static_cast<std::uint32_t>(viewports[0].Height);
-        }
-        else
-        {
-            g_state.viewport_width = 0;
-            g_state.viewport_height = 0;
-        }
-    }
     g_original_rs_set_viewports(context, count, viewports);
 }
 
 void STDMETHODCALLTYPE hooked_copy_resource(ID3D11DeviceContext *context, ID3D11Resource *dst, ID3D11Resource *src)
 {
-    static std::atomic_uint32_t sdk234_copy_chain_logs { 0 };
-#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    // Release 只为 sdk234 输出链追踪 CopyResource（最多 64 条 DEBUG 日志）。
-    // 2026-12-04：超过 64 条或未开启其它消费者时直接透传，避免每帧输出拷贝继续付
-    // 2× read_resource_info_from_resource（QI + GetDesc + Release）与原子自增。
-    const bool copy_chain_still_needed =
-        g_config.log_resource_ops || g_config.hdr_composite_probe ||
-        (sdk234_copy_chain_logs.load(std::memory_order_relaxed) < 64 &&
-         BLOG_ENABLED(blog::Level::Debug, blog::cat::upscale));
-    if (!copy_chain_still_needed)
-    {
-        g_original_copy_resource(context, dst, src);
-        return;
-    }
-    const std::uint64_t sdk_output_fast = g_sdk234_output_ptr;
-    const std::uint64_t sdk_tick_fast = g_sdk234_output_tick.load(std::memory_order_relaxed);
-    const bool sdk_copy_candidate = g_config.ffx12 && sdk_output_fast != 0 &&
-        sdk_tick_fast != 0 && GetTickCount64() - sdk_tick_fast < 300 &&
-        (reinterpret_cast<std::uint64_t>(dst) == sdk_output_fast ||
-         reinterpret_cast<std::uint64_t>(src) == sdk_output_fast);
-    if (!sdk_copy_candidate && !g_config.log_resource_ops && !g_config.hdr_composite_probe)
-    {
-        g_original_copy_resource(context, dst, src);
-        return;
-    }
-#endif
-    ResourceInfo dst_info {};
-    ResourceInfo src_info {};
-    read_resource_info_from_resource(dst, L"copy_dst", dst_info);
-    read_resource_info_from_resource(src, L"copy_src", src_info);
-    // 只跟踪 SDK 刚写过的输出参与的复制，判定它是被后续链覆盖（dst）还是
-    // 正常转交给显示链（src）。限量记录，避免全量 D3D11 CopyResource 日志扰动时序。
-    const std::uint64_t sdk_output = g_sdk234_output_ptr;
-    const std::uint64_t sdk_tick = g_sdk234_output_tick.load(std::memory_order_relaxed);
-    const std::uint64_t sdk_age_ms = sdk_tick ? GetTickCount64() - sdk_tick : UINT64_MAX;
-    if (g_config.ffx12 && sdk_output != 0 && sdk_age_ms < 300 &&
-        (reinterpret_cast<std::uint64_t>(dst) == sdk_output ||
-         reinterpret_cast<std::uint64_t>(src) == sdk_output))
-    {
-        const std::uint32_t n = sdk234_copy_chain_logs.fetch_add(1, std::memory_order_relaxed);
-        if (n < 64)
-        {
-            const char *role = reinterpret_cast<std::uint64_t>(src) == sdk_output ? "src" : "dst";
-            // 【谁在拷？】本钩子挂在游戏 immediate context 的 vtable 上，本桥后端自己
-            // 交付输出时也是 context->CopyResource(游戏输出 ← 本桥共享输出) ⇒ **同样会
-            // 经过这里**。因此 role=dst 既不等于"游戏覆盖了我们的输出"。
-            // 判据：src 是否就是后端那张内部共享输出纹理（debug_output_texture，P2 起
-            // 按实例、经镜像暴露）。src==our_out ⇒ 这是我们的交付拷贝；否则是游戏自己的
-            // 拷贝（游戏把某张恒定 4K 纹理拷进它自己的输出/显示链）。
-            const std::uint64_t our_out =
-                reinterpret_cast<std::uint64_t>(ffx12::debug_output_texture());
-            const std::uint64_t our_color =
-                reinterpret_cast<std::uint64_t>(ffx12::debug_color_texture());
-            const std::uint64_t src_bits = reinterpret_cast<std::uint64_t>(src);
-            const std::uint64_t dst_bits = reinterpret_cast<std::uint64_t>(dst);
-            const bool src_is_ours = our_out != 0 && src_bits == our_out;
-            const bool dst_is_ours = our_out != 0 && dst_bits == our_out;
-            LOG_DEBUG(blog::cat::upscale, "ffx12_copy_chain role=" + std::string(role) +
-                " age_ms=" + std::to_string(sdk_age_ms) +
-                " dst=" + hex64(dst_info.resource_key) +
-                " src=" + hex64(src_info.resource_key) +
-                " dst_dims=" + std::to_string(dst_info.width) + "x" + std::to_string(dst_info.height) +
-                " src_dims=" + std::to_string(src_info.width) + "x" + std::to_string(src_info.height) +
-                " origin=" + std::string(src_is_ours ? "ours_handoff" :
-                                         (dst_is_ours ? "game_into_ours" : "game")) +
-                " our_out=" + hex64(our_out) +
-                " our_color=" + hex64(our_color));
-        }
-    }
-    if (g_config.log_resource_ops)
-        LOG_INFO(blog::cat::core, "copy_resource dst=" + hex64(dst_info.resource_key) + " src=" + hex64(src_info.resource_key));
-    record_hdr_composite_copy(dst_info, src_info, "copy_resource");
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    record_color_source_copy(dst_info, src_info, "copy_resource");
-#endif
     g_original_copy_resource(context, dst, src);
 }
 
 void STDMETHODCALLTYPE hooked_copy_subresource_region(ID3D11DeviceContext *context, ID3D11Resource *dst, UINT dst_subresource, UINT dst_x, UINT dst_y, UINT dst_z, ID3D11Resource *src, UINT src_subresource, const D3D11_BOX *src_box)
 {
-#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    // Release：全部内省消费点默认关闭时直接透传（同 copy_resource 快路径模式）。
-    if (!g_config.log_resource_ops && !g_config.hdr_composite_probe && !g_config.fsr2_trace_color_producers)
-    {
-        g_original_copy_subresource_region(context, dst, dst_subresource, dst_x, dst_y, dst_z, src, src_subresource, src_box);
-        return;
-    }
-#endif
-    ResourceInfo dst_info {};
-    ResourceInfo src_info {};
-    read_resource_info_from_resource(dst, L"copy_dst", dst_info);
-    read_resource_info_from_resource(src, L"copy_src", src_info);
-    if (g_config.log_resource_ops)
-        LOG_INFO(blog::cat::core, "copy_subresource dst=" + hex64(dst_info.resource_key) + " src=" + hex64(src_info.resource_key) +
-            " dst_sub=" + std::to_string(dst_subresource) + " src_sub=" + std::to_string(src_subresource));
-    record_hdr_composite_copy(dst_info, src_info, "copy_subresource");
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    record_color_source_copy(dst_info, src_info, "copy_subresource");
-#endif
     g_original_copy_subresource_region(context, dst, dst_subresource, dst_x, dst_y, dst_z, src, src_subresource, src_box);
 }
 
@@ -17836,32 +9807,11 @@ void STDMETHODCALLTYPE hooked_update_subresource(ID3D11DeviceContext *context, I
 
 void STDMETHODCALLTYPE hooked_clear_rtv(ID3D11DeviceContext *context, ID3D11RenderTargetView *rtv, const FLOAT color[4])
 {
-    if (g_config.dx11_on12_swapchain)
-    {
-        ResourceInfo info {};
-        read_resource_info(rtv, L"rtv", info);
-        if (g_config.log_resource_ops)
-            LOG_INFO(blog::cat::core, "clear_rtv res=" + hex64(info.resource_key) + " size=" + std::to_string(info.width) + "x" + std::to_string(info.height) +
-                " fmt=" + format_string(info.format) + " color=(" +
-                std::to_string(color[0]) + "," + std::to_string(color[1]) + "," + std::to_string(color[2]) + "," + std::to_string(color[3]) + ")");
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-        record_color_source_copy(info, {}, "clear_rtv");
-#endif
-    }
     g_original_clear_rtv(context, rtv, color);
 }
 
 void STDMETHODCALLTYPE hooked_clear_dsv(ID3D11DeviceContext *context, ID3D11DepthStencilView *dsv, UINT flags, FLOAT depth, UINT8 stencil)
 {
-    if (g_config.dx11_on12_swapchain)
-    {
-        ResourceInfo info {};
-        read_resource_info(dsv, L"dsv", info);
-        if (g_config.log_resource_ops)
-            LOG_INFO(blog::cat::core, "clear_dsv res=" + hex64(info.resource_key) + " size=" + std::to_string(info.width) + "x" + std::to_string(info.height) +
-                " fmt=" + format_string(info.format) + " flags=" + std::to_string(flags) +
-                " depth=" + std::to_string(depth) + " stencil=" + std::to_string(stencil));
-    }
     g_original_clear_dsv(context, dsv, flags, depth, stencil);
 }
 
@@ -17970,24 +9920,8 @@ void install_context_hooks(ID3D11DeviceContext *context)
         });
     }
 #if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    // Release on-demand 默认模式（mode==2 && on_demand_state）下，PSSetShaderResources /
-    // PSSetConstantBuffers / RSSetViewports / OMSetRenderTargets* 钩子函数体本身就是
-    // 判断启动期常量后直接转发原函数；这里直接不 patch 这些高频槽位，减少每帧数千次
-    // 间接封装调用（上方 g_original_* 仍已采集，内部回放与色调映射路径不受影响）。
-    // 说明（诚实记录）：帧数收益尚未经无诊断构建 + PresentMon 实测。
-    const bool release_on_demand_minimal =
-        g_config.fsr2_translation_mode == 2 && g_config.fsr2_mode2_on_demand_state;
-    if (!release_on_demand_minimal)
-    {
-        patches.insert(patches.end(), {
-            { k_idx_ps_set_shader_resources, reinterpret_cast<void *>(&hooked_ps_set_shader_resources) },
-            { k_idx_ps_set_constant_buffers, reinterpret_cast<void *>(&hooked_ps_set_constant_buffers) },
-            { k_idx_rs_set_viewports, reinterpret_cast<void *>(&hooked_rs_set_viewports) },
-        });
-    }
-    // 2026-12-18（NPC 名牌分流）：只额外挂 OMSetRenderTargets* 两个槽位同步 RTV[0] 归属；
-    // 2026-12-20（Phase 2B）：Ffx12FrameGen && Ffx12FrameGenHudless 同样需要追踪后缓冲绑定。
-    // 不因本功能挂回 PSSetShaderResources / PSSetConstantBuffers / RSSetViewports 三个高频钩子。
+    // Release 恒为 on-demand 极简模式：不 patch PSSetShaderResources / PSSetConstantBuffers /
+    // RSSetViewports / CopyResource 四个高频透传槽位。
     const bool need_hudless_rtv_hook =
         g_config.ffx12_frame_gen && g_config.ffx12_frame_gen_hudless &&
         ffx12::backend() == ffx12::BackendKind::Native;
@@ -17997,27 +9931,14 @@ void install_context_hooks(ID3D11DeviceContext *context)
 #else
         false;
 #endif
-    if (!release_on_demand_minimal || g_config.nameplate_overlay_split ||
-        need_hudless_rtv_hook || need_dlssg_sdr_ui_hooks)
+    if (g_config.nameplate_overlay_split || need_hudless_rtv_hook || need_dlssg_sdr_ui_hooks)
     {
         patches.emplace_back(k_idx_om_set_render_targets,
                              reinterpret_cast<void *>(&hooked_om_set_render_targets));
-    }
-    if (!release_on_demand_minimal || g_config.dx11_on12_swapchain ||
-        g_config.nameplate_overlay_split || need_hudless_rtv_hook || need_dlssg_sdr_ui_hooks)
-    {
         patches.emplace_back(k_idx_om_set_render_targets_and_uavs,
                              reinterpret_cast<void *>(&hooked_om_set_render_targets_and_uavs));
-    }
-    if (need_dlssg_sdr_ui_hooks || need_hudless_rtv_hook || g_config.nameplate_overlay_split)
-    {
         patches.emplace_back(k_idx_om_set_blend_state,
                              reinterpret_cast<void *>(&hooked_om_set_blend_state));
-    }
-    if (!release_on_demand_minimal || g_config.log_resource_ops || g_config.hdr_composite_probe ||
-        BLOG_ENABLED(blog::Level::Debug, blog::cat::upscale))
-    {
-        patches.emplace_back(k_idx_copy_resource, reinterpret_cast<void *>(&hooked_copy_resource));
     }
 #else
     patches.insert(patches.end(), {
@@ -18051,6 +9972,11 @@ void install_context_hooks(ID3D11DeviceContext *context)
         patches.emplace_back(k_idx_ps_set_samplers, reinterpret_cast<void *>(&hooked_ps_set_samplers));
     }
     // 2026-12-23（SDR 独立 UI 重定向）：在 patch vtable 前注入原始未挂钩 OM 函数指针（零重入）。
+    d3d12_proxy::set_d3d11_orig_fns(
+        g_original_om_set_render_targets,
+        g_original_om_set_render_targets_and_uavs,
+        g_original_om_set_blend_state);
+
     d3d12_proxy::set_d3d11_orig_fns(
         g_original_om_set_render_targets,
         g_original_om_set_render_targets_and_uavs,
@@ -18400,7 +10326,7 @@ void zc_note_budget_skip(ZcLimit limit)
     }
 }
 
-// 注入候选判据（只对"最终要传下去的 desc"判定：native_ldr 改写后的 effective_desc）：
+// 注入候选判据（只对"最终要传下去的 desc"判定：native_ldr 改写后的 desc）：
 // 每条都来自 GpuInteropProbe P4 验证过的边界（bind=0x28 + 23/TYPELESS 可跨 API 共享读）。
 bool zc_input_candidate(const D3D11_TEXTURE2D_DESC &candidate, std::uint32_t backbuffer_width)
 {
@@ -18459,19 +10385,6 @@ bool zc_output_candidate(const D3D11_TEXTURE2D_DESC &candidate, std::uint32_t ba
 
 HRESULT STDMETHODCALLTYPE hooked_create_texture_2d(ID3D11Device *device, const D3D11_TEXTURE2D_DESC *desc, const D3D11_SUBRESOURCE_DATA *initial_data, ID3D11Texture2D **texture)
 {
-    if (g_config.native_ldr_final_target_unorm && desc != nullptr)
-    {
-        const std::uint32_t observed_index = g_native_ldr_texture_create_observed_count.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (observed_index <= 16)
-        {
-            LOG_INFO(blog::cat::core, std::string("native_ldr_texture_create_observed index=") + std::to_string(observed_index) +
-                " device=" + hex64(reinterpret_cast<std::uintptr_t>(device)) +
-                " format=" + describe_dxgi_format(desc->Format) +
-                " size=" + std::to_string(desc->Width) + "x" + std::to_string(desc->Height) +
-                " bind=" + hex64(desc->BindFlags));
-        }
-    }
-    D3D11_TEXTURE2D_DESC effective_texture_desc {};
     const D3D11_TEXTURE2D_DESC *effective_desc = desc;
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
     // 2026-12-24（路线 A 生产化）：仅 NgxMvPrecisionUpgrade=1 且当前后端为 NGX 时，
@@ -18500,78 +10413,6 @@ HRESULT STDMETHODCALLTYPE hooked_create_texture_2d(ID3D11Device *device, const D
             mv16_texture_desc.Format = DXGI_FORMAT_R16G16B16A16_UNORM;
             effective_desc = &mv16_texture_desc;
             mv16_upgraded_attempt = true;
-        }
-    }
-#endif
-    // 用独立 bool 记录"格式被 native_ldr 改写过"，不能再靠 effective_desc != desc 判断：
-    // 零拷贝注入也会让 create_desc != effective_desc，那个指针比较会把注入当成格式改写、
-    // 多打一条 native_ldr_final_target_created 假日志（日志口径必须自洽，AGENTS.md §五.6）。
-    bool native_ldr_format_changed = false;
-    const bool final_target_bind_shape = desc != nullptr &&
-        (desc->BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE)) ==
-            (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE) &&
-        desc->Width >= 1280 && desc->Height >= 720;
-    if (g_config.native_ldr_final_target_unorm && desc != nullptr &&
-        desc->Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB &&
-        final_target_bind_shape)
-    {
-        std::uint32_t output_width = 0;
-        std::uint32_t output_height = 0;
-        {
-            std::lock_guard lock(g_state_mutex);
-            output_width = g_state.backbuffer_width;
-            output_height = g_state.backbuffer_height;
-        }
-        const bool matches_known_output = output_width != 0 && output_height != 0 &&
-            desc->Width == output_width && desc->Height == output_height;
-        const std::uint32_t candidate_index = g_native_ldr_final_target_candidate_count.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (candidate_index <= 32)
-        {
-            LOG_INFO(blog::cat::core, std::string("native_ldr_final_target_candidate index=") + std::to_string(candidate_index) +
-                " device=" + hex64(reinterpret_cast<std::uintptr_t>(device)) +
-                " format=29/R8G8B8A8_UNORM_SRGB size=" + std::to_string(desc->Width) + "x" + std::to_string(desc->Height) +
-                " bind=" + hex64(desc->BindFlags) +
-                " known_output=" + std::to_string(matches_known_output ? 1 : 0));
-        }
-        if (matches_known_output || (output_width == 0 && output_height == 0))
-        {
-            effective_texture_desc = *desc;
-            effective_texture_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            effective_desc = &effective_texture_desc;
-            native_ldr_format_changed = true;
-            LOG_INFO(blog::cat::core, std::string("native_ldr_final_target_format from=29/R8G8B8A8_UNORM_SRGB to=28/R8G8B8A8_UNORM") +
-                " size=" + std::to_string(desc->Width) + "x" + std::to_string(desc->Height) +
-                " bind=" + hex64(desc->BindFlags));
-        }
-    }
-
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    const ULONGLONG trace_until = g_texture_trace_until_tick.load(std::memory_order_relaxed);
-    if (desc != nullptr && trace_until >= GetTickCount64() && desc->Width >= 512 && desc->Height >= 288)
-    {
-        const std::uint32_t trace_index = g_texture_trace_count.fetch_add(1, std::memory_order_relaxed);
-        if (trace_index < g_config.texture_trace_limit)
-        {
-            void *frames[6] {};
-            const USHORT frame_count = CaptureStackBackTrace(1, static_cast<DWORD>(std::size(frames)), frames, nullptr);
-            std::ostringstream out;
-            out << "texture_create index=" << trace_index
-                << " size=" << desc->Width << "x" << desc->Height
-                << " mip=" << desc->MipLevels
-                << " array=" << desc->ArraySize
-                << " format=" << static_cast<std::uint32_t>(desc->Format)
-                << " sample=" << desc->SampleDesc.Count
-                << " usage=" << static_cast<std::uint32_t>(desc->Usage)
-                << " bind=0x" << std::hex << desc->BindFlags
-                << " misc=0x" << desc->MiscFlags
-                << " stack=";
-            for (USHORT frame_index = 0; frame_index < frame_count; ++frame_index)
-            {
-                if (frame_index != 0)
-                    out << ',';
-                out << hex64(reinterpret_cast<std::uintptr_t>(frames[frame_index]));
-            }
-            LOG_INFO(blog::cat::hook, out.str());
         }
     }
 #endif
@@ -18930,14 +10771,6 @@ HRESULT STDMETHODCALLTYPE hooked_create_texture_2d(ID3D11Device *device, const D
         }
     }
 #endif // DX11FSRBRIDGE_ENABLE_DIAGNOSTICS（zc_out_cand + 登记表 —— 只喂日志）
-    if (SUCCEEDED(result) && native_ldr_format_changed && texture != nullptr && *texture != nullptr)
-    {
-        LOG_INFO(blog::cat::core, std::string("native_ldr_final_target_created device=") +
-            hex64(reinterpret_cast<std::uintptr_t>(device)) +
-            " resource=" + hex64(reinterpret_cast<std::uintptr_t>(*texture)) +
-            " requested_format=29/R8G8B8A8_UNORM_SRGB created_format=28/R8G8B8A8_UNORM" +
-            " size=" + std::to_string(desc->Width) + "x" + std::to_string(desc->Height));
-    }
     return result;
 }
 
@@ -18951,11 +10784,6 @@ HRESULT STDMETHODCALLTYPE hooked_create_pixel_shader(ID3D11Device *device, const
     if (SUCCEEDED(hr) && pixel_shader != nullptr && *pixel_shader != nullptr)
     {
         const auto key = reinterpret_cast<std::uint64_t>(*pixel_shader);
-#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-        const std::uint64_t fast_target_hash = g_mode2_fast_target_ps_hash.load(std::memory_order_relaxed);
-        if (g_config.fsr2_fast_state_tracking && fast_target_hash != 0 && bytecode_hash == fast_target_hash)
-            g_mode2_fast_target_ps_key.store(key, std::memory_order_relaxed);
-#endif
         {
             std::lock_guard lock(g_shader_info_mutex);
             g_pixel_shader_info[key] = { bytecode_hash, static_cast<std::size_t>(bytecode_length) };
@@ -18963,9 +10791,6 @@ HRESULT STDMETHODCALLTYPE hooked_create_pixel_shader(ID3D11Device *device, const
             // （命中 4 个预 pass 哈希即登记，同址换非预 pass 时立即清除防误判）。
             fsr2_family_takeover::note_pixel_shader_created(key, bytecode_hash);
         }
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-        dump_pixel_shader_bytecode(bytecode_hash, shader_bytecode, static_cast<std::size_t>(bytecode_length));
-#endif
     }
     return hr;
 }
@@ -19051,9 +10876,6 @@ HRESULT STDMETHODCALLTYPE hooked_create_vertex_shader(ID3D11Device *device, cons
             std::lock_guard lock(g_shader_info_mutex);
             g_vertex_shader_info[key] = { bytecode_hash, static_cast<std::size_t>(bytecode_length) };
         }
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-        dump_vertex_shader_bytecode(bytecode_hash, shader_bytecode, static_cast<std::size_t>(bytecode_length));
-#endif
     }
     return hr;
 }
@@ -19302,45 +11124,6 @@ void install_device_hooks(ID3D11Device *device)
     }
 }
 
-void update_swapchain_backbuffer_resources(IDXGISwapChain *swapchain)
-{
-    if ((!g_config.hdr_composite_probe && !g_config.hdr_sdr_tone_map) || swapchain == nullptr)
-        return;
-
-    DXGI_SWAP_CHAIN_DESC desc {};
-    if (FAILED(swapchain->GetDesc(&desc)) || desc.BufferCount == 0)
-        return;
-
-    std::unordered_set<std::uint64_t> resources;
-    for (UINT index = 0; index < desc.BufferCount; ++index)
-    {
-        ID3D11Texture2D *buffer = nullptr;
-        if (SUCCEEDED(swapchain->GetBuffer(index, IID_PPV_ARGS(&buffer))) && buffer != nullptr)
-        {
-            resources.insert(reinterpret_cast<std::uint64_t>(static_cast<ID3D11Resource *>(buffer)));
-            buffer->Release();
-        }
-    }
-    if (resources.empty())
-        return;
-
-    {
-        std::lock_guard lock(g_swapchain_backbuffer_mutex);
-        g_swapchain_backbuffer_resources.insert(resources.begin(), resources.end());
-    }
-    std::string resource_keys;
-    for (const std::uint64_t resource_key : resources)
-    {
-        if (!resource_keys.empty())
-            resource_keys += ",";
-        resource_keys += hex64(resource_key);
-    }
-    LOG_DEBUG(blog::cat::probe, "hdr_composite_backbuffers_registered count=" + std::to_string(resources.size()) +
-        " resources=" + resource_keys +
-        " format=" + describe_dxgi_format(desc.BufferDesc.Format) +
-        " size=" + std::to_string(desc.BufferDesc.Width) + "x" + std::to_string(desc.BufferDesc.Height));
-}
-
 // ---- 交换链钩子决策（唯一来源） ----
 // 这三个谓词同时被外层 CreateSwapChain* 调用点与 install_swapchain_hooks 内部使用。
 // 历史上两处各写一份条件，外层含 hdr_composite_probe、内层不含，导致
@@ -19354,10 +11137,7 @@ void update_swapchain_backbuffer_resources(IDXGISwapChain *swapchain)
 // 钩子（发 Reflex 延迟标记与 NvAPI_D3D_Sleep）；off 或非 Ngx 后端仍为 false。
 bool swapchain_present_hook_needed()
 {
-    if (g_config.hook_present || g_config.final_scene_probe || g_config.final_scene_snapshot ||
-        g_config.hdr_composite_probe ||
-        // 呈现诊断需要 Present 钩子才能观测 sync_interval/flags/帧间隔
-        g_config.ffx12_present_probe)
+    if (g_config.ffx12_present_probe)
         return true;
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
     if (ffx12::backend() == ffx12::BackendKind::Ngx && ngx_reflex::requested())
@@ -19375,46 +11155,20 @@ bool swapchain_present_hook_needed()
 
 bool swapchain_control_hook_needed()
 {
-    // ★ 把 Ngx 后端并入本谓词 —— 这是修既有刷新块的
-    //   **可达性**，不是新功能。原实现把「ResizeBuffers 成功后重读后缓冲格式」
-    //   （hooked_resize_buffers 内、ngx::set_swapchain_format 那一段）当成缺口已修，
-    //   但本谓词当时只有 dlssg 与 HdrSwapchainForce 两项，而 HdrSwapchainForce 在
-    //   发布构型恒假（见 hdr_swapchain_force_active）⇒ 在「NGX 后端 + 默认发布 ini
-    //   + 未启用 dlssg 帧生成」构型下 resize_buffers 槽不会被 patch，那段刷新块
-    //   不执行（静默：无日志、无报错）。
-    // ★ 为什么 NGX 需要它：ngx 的 G10 判据（is_hdr10_color_space）依赖后缓冲格式
-    //   的实时性。游戏在 SDR↔HDR / 全屏 / 分辨率切换时会重建交换链并可能改变
-    //   BufferDesc.Format；只在 install_swapchain_hooks 里读一次，ngx 侧就会一直
-    //   用安装时刻的旧格式。
-    // 注：ffx12::backend() 与 BackendKind 在 Ffx12Backend.h 中无条件声明，
-    //     Ffx12Backend.cpp 无条件进 target_sources ⇒ OFF 构型也安全，不需要 #if 守卫
-    //     （与下方 swapchain_color_hook_needed 同构）。
-    // ★ 副作用（改这里前必读）：本谓词 = should_hook_general_swapchain_controls，
-    //   除 resize_buffers 外还会 patch set/get_fullscreen_state 与 resize_target
-    //   三个槽（见 install_swapchain_hooks）。三者在 Ngx 构型且 dlssg 未启用时均为
-    //   纯透传；只有 dlssg_dxgi_workaround_active() 为真时才短路，而那种情形
-    //   本谓词本来就返回真、钩子本来就装 —— 即三个槽的行为与本次改动前一致。
-    return dlssg_dxgi_workaround_active() || hdr_swapchain_force_active() || ffx12::pq_chain() ||
-        ffx12::backend() == ffx12::BackendKind::Ngx;
+    // Ngx 后端需要重读后缓冲格式（G10 判据依赖 BufferDesc.Format），FFX PQ 链也需要在
+    // 8-bit SDR 后缓冲重建时清零 HDR10 门控。
+    return ffx12::pq_chain() || ffx12::backend() == ffx12::BackendKind::Ngx;
 }
 
 bool swapchain_color_hook_needed()
 {
-    // T-8：ngx 后端需要读 swapchain 的 color space 来判定 IsHDR 标志。
-    // 发布构建下 k_color_diagnostics_enabled / spoof / force 三者恒假，
-    // 若不在此加条件，set_color_space1 hook 永不安装 ⇒ ngx 的 auto 探测退化为
-    // 仅按输入纹理格式推导（不可靠：本机存在 10-bit SDR 会话）。
-    // 注：ffx12::backend() 与 BackendKind 在 Ffx12Backend.h 中无条件声明，
-    //     Ffx12Backend.cpp 无条件进 target_sources ⇒ OFF 构型也安全，不需要 #if 守卫。
-    if (ffx12::backend() == ffx12::BackendKind::Ngx || ffx12::pq_chain())
-        return true;
-    return k_color_diagnostics_enabled || hdr_swapchain_spoof_active() || hdr_swapchain_force_active();
+    // Ngx 后端与 FFX PQ 链需要读 swapchain 的 color space 来判定真实 HDR10 状态。
+    return ffx12::backend() == ffx12::BackendKind::Ngx || ffx12::pq_chain();
 }
 
 bool swapchain_hook_needed()
 {
-    return swapchain_present_hook_needed() || swapchain_control_hook_needed() || swapchain_color_hook_needed() ||
-        g_config.native_ldr_swapchain_unorm;
+    return swapchain_present_hook_needed() || swapchain_control_hook_needed() || swapchain_color_hook_needed();
 }
 
 void install_swapchain_hooks(IDXGISwapChain *swapchain)
@@ -19435,12 +11189,8 @@ void install_swapchain_hooks(IDXGISwapChain *swapchain)
             hex64(reinterpret_cast<std::uintptr_t>(swapchain)));
     }
 
-    update_swapchain_backbuffer_resources(swapchain);
-
     const bool should_hook_present = swapchain_present_hook_needed();
-    const bool should_hook_general_swapchain_controls = swapchain_control_hook_needed();
-    const bool should_hook_native_ldr_resize = g_config.native_ldr_swapchain_unorm;
-    const bool should_hook_swapchain_controls = should_hook_general_swapchain_controls || should_hook_native_ldr_resize;
+    const bool should_hook_swapchain_controls = swapchain_control_hook_needed();
     const bool should_hook_color = swapchain_color_hook_needed();
     if (!should_hook_present && !should_hook_swapchain_controls && !should_hook_color)
     {
@@ -19456,35 +11206,14 @@ void install_swapchain_hooks(IDXGISwapChain *swapchain)
     LOG_DEBUG(blog::cat::hook, "swapchain_hook_decision install=1"
         " present=" + std::to_string(should_hook_present ? 1 : 0) +
         " controls=" + std::to_string(should_hook_swapchain_controls ? 1 : 0) +
-        " native_ldr_resize=" + std::to_string(should_hook_native_ldr_resize ? 1 : 0) +
         " color=" + std::to_string(should_hook_color ? 1 : 0) +
         " swapchain=" + hex64(reinterpret_cast<std::uintptr_t>(swapchain)));
 
     void *hook_instance = swapchain;
-    IDXGISwapChain4 *swapchain4 = nullptr;
     IDXGISwapChain3 *swapchain3 = nullptr;
-    bool supports_hdr_metadata = false;
     if (should_hook_color)
     {
-        if (SUCCEEDED(swapchain->QueryInterface(__uuidof(IDXGISwapChain4), reinterpret_cast<void **>(&swapchain4))) && swapchain4 != nullptr)
-        {
-            if (static_cast<IDXGISwapChain *>(swapchain4) != swapchain)
-            {
-                LOG_WARN(blog::cat::hook, "swapchain_hook_identity_mismatch"
-                    " swapchain=" + hex64(reinterpret_cast<std::uintptr_t>(swapchain)) +
-                    " other=" + hex64(reinterpret_cast<std::uintptr_t>(swapchain4)) +
-                    " iid=IDXGISwapChain4 action=fallback");
-                swapchain4->Release();
-                swapchain4 = nullptr;
-                supports_hdr_metadata = false;
-            }
-            else
-            {
-                hook_instance = swapchain4;
-                supports_hdr_metadata = true;
-            }
-        }
-        else if (SUCCEEDED(swapchain->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void **>(&swapchain3))) && swapchain3 != nullptr)
+        if (SUCCEEDED(swapchain->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void **>(&swapchain3))) && swapchain3 != nullptr)
         {
             if (static_cast<IDXGISwapChain *>(swapchain3) != swapchain)
             {
@@ -19522,20 +11251,16 @@ void install_swapchain_hooks(IDXGISwapChain *swapchain)
     {
         LOG_WARN(blog::cat::hook, "swapchain_original_vtable_unavailable instance=" +
             hex64(reinterpret_cast<std::uintptr_t>(hook_instance)) + " action=skip_detour_no_original_key");
-        if (swapchain4 != nullptr)
-            swapchain4->Release();
         if (swapchain3 != nullptr)
             swapchain3->Release();
         return;
     }
 
-    const bool has_color_interface = swapchain4 != nullptr || swapchain3 != nullptr;
+    const bool has_color_interface = (swapchain3 != nullptr);
     const bool any_slot_requested =
         should_hook_present || should_hook_swapchain_controls || (should_hook_color && has_color_interface);
     if (!any_slot_requested)
     {
-        if (swapchain4 != nullptr)
-            swapchain4->Release();
         if (swapchain3 != nullptr)
             swapchain3->Release();
         return;
@@ -19551,8 +11276,7 @@ void install_swapchain_hooks(IDXGISwapChain *swapchain)
             LOG_DEBUG(blog::cat::hook, "dxgi_color_hooks_active swapchain=" +
                 hex64(reinterpret_cast<std::uintptr_t>(hook_instance)) +
                 " format=" + describe_dxgi_format(desc.BufferDesc.Format) +
-                " size=" + std::to_string(desc.BufferDesc.Width) + "x" + std::to_string(desc.BufferDesc.Height) +
-                " swapchain4=" + std::to_string(supports_hdr_metadata ? 1 : 0));
+                " size=" + std::to_string(desc.BufferDesc.Width) + "x" + std::to_string(desc.BufferDesc.Height));
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
             if (is_sdr_8bit_swapchain_format(desc.BufferDesc.Format))
             {
@@ -19570,16 +11294,11 @@ void install_swapchain_hooks(IDXGISwapChain *swapchain)
         std::size_t vtable_index;
         void *detour;
     };
-    const std::array<SwapchainSlotSpec, 8> slot_specs
+    const std::array<SwapchainSlotSpec, 3> slot_specs
     {{
         { should_hook_present, k_idx_present, reinterpret_cast<void *>(&hooked_present) },
-        { should_hook_general_swapchain_controls, k_idx_set_fullscreen_state, reinterpret_cast<void *>(&hooked_set_fullscreen_state) },
-        { should_hook_general_swapchain_controls, k_idx_get_fullscreen_state, reinterpret_cast<void *>(&hooked_get_fullscreen_state) },
         { should_hook_swapchain_controls, k_idx_resize_buffers, reinterpret_cast<void *>(&hooked_resize_buffers) },
-        { should_hook_general_swapchain_controls, k_idx_resize_target, reinterpret_cast<void *>(&hooked_resize_target) },
-        { should_hook_color && has_color_interface, k_idx_check_color_space_support, reinterpret_cast<void *>(&hooked_check_color_space_support) },
         { should_hook_color && has_color_interface, k_idx_set_color_space1, reinterpret_cast<void *>(&hooked_set_color_space1) },
-        { should_hook_color && has_color_interface && supports_hdr_metadata, k_idx_set_hdr_metadata, reinterpret_cast<void *>(&hooked_set_hdr_metadata) },
     }};
 
     bool attach_failed = false;
@@ -19593,9 +11312,9 @@ void install_swapchain_hooks(IDXGISwapChain *swapchain)
         std::lock_guard detour_lock(g_swapchain_detours_mutex);
         // 2026-12-07（M-11）：使用栈上定长数组防止扩容导致 DetourAttach 悬垂指针；
         // 收集时先查全局已挂表，再线性扫描 pending[0..pending_count-1] 做同批去重与异 detour 冲突检查（MINOR-1）。
-        SwapchainDetourEntry pending[8] {};
-        void *existing_trampolines[8] {};
-        int pending_indices[8] { -1, -1, -1, -1, -1, -1, -1, -1 };
+        SwapchainDetourEntry pending[3] {};
+        void *existing_trampolines[3] {};
+        int pending_indices[3] { -1, -1, -1 };
 
         for (std::size_t s = 0; s < slot_specs.size(); ++s)
         {
@@ -19683,7 +11402,7 @@ void install_swapchain_hooks(IDXGISwapChain *swapchain)
                 g_original_present_by_instance.try_emplace(swapchain, fn);
                 g_original_present_by_vtable.try_emplace(original_vtable, fn);
             }
-            if (void *const resize_trampoline = resolve_trampoline(3))
+            if (void *const resize_trampoline = resolve_trampoline(1))
             {
                 const auto fn = reinterpret_cast<resize_buffers_fn>(resize_trampoline);
                 std::lock_guard lock(g_swapchain_resize_mutex);
@@ -19695,50 +11414,17 @@ void install_swapchain_hooks(IDXGISwapChain *swapchain)
                 std::lock_guard lock(g_swapchain_vtable_originals_mutex);
                 if (void *const fn_ptr = resolve_trampoline(1))
                 {
-                    const auto fn = reinterpret_cast<set_fullscreen_state_fn>(fn_ptr);
-                    if (g_original_set_fullscreen_state == nullptr)
-                        g_original_set_fullscreen_state = fn;
-                    registered_vtables += g_original_set_fullscreen_state_by_vtable.try_emplace(original_vtable, fn).second ? 1 : 0;
-                }
-                if (void *const fn_ptr = resolve_trampoline(2))
-                {
-                    const auto fn = reinterpret_cast<get_fullscreen_state_fn>(fn_ptr);
-                    if (g_original_get_fullscreen_state == nullptr)
-                        g_original_get_fullscreen_state = fn;
-                    registered_vtables += g_original_get_fullscreen_state_by_vtable.try_emplace(original_vtable, fn).second ? 1 : 0;
-                }
-                if (void *const fn_ptr = resolve_trampoline(3))
-                {
                     const auto fn = reinterpret_cast<resize_buffers_fn>(fn_ptr);
+                    if (g_original_resize_buffers == nullptr)
+                        g_original_resize_buffers = fn;
                     registered_vtables += g_original_resize_buffers_by_vtable.try_emplace(original_vtable, fn).second ? 1 : 0;
                 }
-                if (void *const fn_ptr = resolve_trampoline(4))
-                {
-                    const auto fn = reinterpret_cast<resize_target_fn>(fn_ptr);
-                    if (g_original_resize_target == nullptr)
-                        g_original_resize_target = fn;
-                    registered_vtables += g_original_resize_target_by_vtable.try_emplace(original_vtable, fn).second ? 1 : 0;
-                }
-                if (void *const fn_ptr = resolve_trampoline(5))
-                {
-                    const auto fn = reinterpret_cast<check_color_space_support_fn>(fn_ptr);
-                    if (g_original_check_color_space_support == nullptr)
-                        g_original_check_color_space_support = fn;
-                    registered_vtables += g_original_check_color_space_support_by_vtable.try_emplace(original_vtable, fn).second ? 1 : 0;
-                }
-                if (void *const fn_ptr = resolve_trampoline(6))
+                if (void *const fn_ptr = resolve_trampoline(2))
                 {
                     const auto fn = reinterpret_cast<set_color_space1_fn>(fn_ptr);
                     if (g_original_set_color_space1 == nullptr)
                         g_original_set_color_space1 = fn;
                     registered_vtables += g_original_set_color_space1_by_vtable.try_emplace(original_vtable, fn).second ? 1 : 0;
-                }
-                if (void *const fn_ptr = resolve_trampoline(7))
-                {
-                    const auto fn = reinterpret_cast<set_hdr_metadata_fn>(fn_ptr);
-                    if (g_original_set_hdr_metadata == nullptr)
-                        g_original_set_hdr_metadata = fn;
-                    registered_vtables += g_original_set_hdr_metadata_by_vtable.try_emplace(original_vtable, fn).second ? 1 : 0;
                 }
             }
             total_entries = g_swapchain_detour_entries.size();
@@ -19752,8 +11438,6 @@ void install_swapchain_hooks(IDXGISwapChain *swapchain)
             " error=" + std::to_string(attach_error) +
             " pending=" + std::to_string(pending_count) +
             " action=attach_failed");
-        if (swapchain4 != nullptr)
-            swapchain4->Release();
         if (swapchain3 != nullptr)
             swapchain3->Release();
         return;
@@ -19774,8 +11458,6 @@ void install_swapchain_hooks(IDXGISwapChain *swapchain)
         " registered_vtables=" + std::to_string(registered_vtables) +
         " action=installed");
 
-    if (swapchain4 != nullptr)
-        swapchain4->Release();
     if (swapchain3 != nullptr)
         swapchain3->Release();
 }
@@ -19960,7 +11642,6 @@ void install_factory_hooks_from_device(ID3D11Device *device)
         factory->Release();
     }
 
-    install_hdr_output_desc_probe_from_adapter(adapter);
     adapter->Release();
     dxgi_device->Release();
 }
@@ -19980,16 +11661,6 @@ HRESULT WINAPI hooked_create_device_and_swapchain(
     ID3D11DeviceContext **context)
 {
     // 旧 On12 引导移除（旧方案隔离）。
-    DXGI_SWAP_CHAIN_DESC effective_swapchain_desc {};
-    const DXGI_SWAP_CHAIN_DESC *effective_desc = swapchain_desc;
-    if (g_config.native_ldr_swapchain_unorm && swapchain_desc != nullptr &&
-        swapchain_desc->BufferDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
-    {
-        effective_swapchain_desc = *swapchain_desc;
-        effective_swapchain_desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        effective_desc = &effective_swapchain_desc;
-        LOG_INFO(blog::cat::hdr, "native_ldr_swapchain_format from=29/R8G8B8A8_UNORM_SRGB to=28/R8G8B8A8_UNORM api=CreateDeviceAndSwapChain");
-    }
 
     const HRESULT hr = g_original_create_device_and_swapchain(
         adapter,
@@ -19999,7 +11670,7 @@ HRESULT WINAPI hooked_create_device_and_swapchain(
         feature_levels,
         feature_levels_count,
         sdk_version,
-        effective_desc,
+        swapchain_desc,
         swapchain,
         device,
         feature_level,
@@ -20077,26 +11748,7 @@ HRESULT WINAPI hooked_create_device(
 
 HRESULT STDMETHODCALLTYPE hooked_factory_create_swap_chain(IDXGIFactory *factory, IUnknown *device, DXGI_SWAP_CHAIN_DESC *desc, IDXGISwapChain **swapchain)
 {
-#if defined(DX11FSRBRIDGE_FG_DXGI_DIAGNOSTICS)
-    const std::uint64_t request_id = g_dxgi_swapchain_request_id.fetch_add(1, std::memory_order_relaxed) + 1;
-    void *const caller = _ReturnAddress();
-    LOG_DEBUG(blog::cat::hook, "dxgi_swapchain_request id=" + std::to_string(request_id) +
-        " api=CreateSwapChain caller=" + module_path_from_address(caller) +
-        " factory=" + hex64(reinterpret_cast<std::uintptr_t>(factory)) +
-        " device={" + describe_dxgi_swapchain_device(device) + "} " +
-        describe_dxgi_swapchain_desc(desc));
-#endif
 
-    DXGI_SWAP_CHAIN_DESC effective_swapchain_desc {};
-    DXGI_SWAP_CHAIN_DESC *effective_desc = desc;
-    if (g_config.native_ldr_swapchain_unorm && desc != nullptr &&
-        desc->BufferDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
-    {
-        effective_swapchain_desc = *desc;
-        effective_swapchain_desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        effective_desc = &effective_swapchain_desc;
-        LOG_INFO(blog::cat::hdr, "native_ldr_swapchain_format from=29/R8G8B8A8_UNORM_SRGB to=28/R8G8B8A8_UNORM api=CreateSwapChain");
-    }
 
     // 2026-11-21（自递归修复）：判空与 hooked_present 的既有写法一致。
     // 取不到原函数时返回失败而不是解引用 —— 此前这条路径把「钩子自身」当原函数，
@@ -20104,13 +11756,8 @@ HRESULT STDMETHODCALLTYPE hooked_factory_create_swap_chain(IDXGIFactory *factory
     // 不会带走整个进程。未验证部分：本行触发时的游戏侧现象未实测（生产里目前没有解引用空指针的路径）。
     factory_create_swap_chain_fn const original_create_swap_chain = g_original_factory_create_swap_chain;
     HRESULT hr = original_create_swap_chain != nullptr
-        ? original_create_swap_chain(factory, device, effective_desc, swapchain)
+        ? original_create_swap_chain(factory, device, desc, swapchain)
         : E_FAIL;
-#if defined(DX11FSRBRIDGE_FG_DXGI_DIAGNOSTICS)
-    LOG_DEBUG(blog::cat::hook, "dxgi_swapchain_result id=" + std::to_string(request_id) +
-        " api=CreateSwapChain hr=" + hex32(static_cast<std::uint32_t>(hr)) +
-        " swapchain=" + hex64(reinterpret_cast<std::uintptr_t>(swapchain != nullptr ? *swapchain : nullptr)));
-#endif
     if (SUCCEEDED(hr))
     {
         if (desc != nullptr)
@@ -20127,29 +11774,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory_create_swap_chain(IDXGIFactory *factory
 
 HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactory2 *factory, IUnknown *device, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1 *desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen_desc, IDXGIOutput *restrict_to_output, IDXGISwapChain1 **swapchain)
 {
-#if defined(DX11FSRBRIDGE_FG_DXGI_DIAGNOSTICS)
-    const std::uint64_t request_id = g_dxgi_swapchain_request_id.fetch_add(1, std::memory_order_relaxed) + 1;
-    void *const caller = _ReturnAddress();
-    LOG_DEBUG(blog::cat::hook, "dxgi_swapchain_request id=" + std::to_string(request_id) +
-        " api=CreateSwapChainForHwnd caller=" + module_path_from_address(caller) +
-        " factory=" + hex64(reinterpret_cast<std::uintptr_t>(factory)) +
-        " restrict_output=" + hex64(reinterpret_cast<std::uintptr_t>(restrict_to_output)) +
-        " device={" + describe_dxgi_swapchain_device(device) + "} " +
-        describe_dxgi_swapchain_desc(desc) + " " +
-        describe_dxgi_fullscreen_desc(fullscreen_desc) + " " +
-        describe_dxgi_window(hwnd));
-#endif
 
-    DXGI_SWAP_CHAIN_DESC1 effective_swapchain_desc {};
-    const DXGI_SWAP_CHAIN_DESC1 *effective_desc = desc;
-    if (g_config.native_ldr_swapchain_unorm && desc != nullptr &&
-        desc->Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
-    {
-        effective_swapchain_desc = *desc;
-        effective_swapchain_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        effective_desc = &effective_swapchain_desc;
-        LOG_INFO(blog::cat::hdr, "native_ldr_swapchain_format from=29/R8G8B8A8_UNORM_SRGB to=28/R8G8B8A8_UNORM api=CreateSwapChainForHwnd");
-    }
 
     // 2026-11-21（自递归修复）：判空写法同 hooked_present / hooked_factory_create_swap_chain。
     factory2_create_swap_chain_for_hwnd_fn const original_create_swap_chain_for_hwnd = g_original_factory2_create_swap_chain_for_hwnd;
@@ -20174,7 +11799,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
 #endif
          false) &&
         original_create_swap_chain_for_hwnd != nullptr &&
-        device != nullptr && hwnd != nullptr && effective_desc != nullptr && swapchain != nullptr;
+        device != nullptr && hwnd != nullptr && desc != nullptr && swapchain != nullptr;
     if (want_proxy)
     {
         ID3D11Device *d11_dev = nullptr;
@@ -20336,7 +11961,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                     ScopedD3D12ProxyCreateGuard guard;
                     proxy_hr = d3d12_proxy::create_swap_chain_for_hwnd(
                         factory, original_create_swap_chain_for_hwnd, d11_dev, hwnd,
-                        effective_desc, fullscreen_desc, restrict_to_output, cb, res);
+                        desc, fullscreen_desc, restrict_to_output, cb, res);
                 }
                 if (SUCCEEDED(proxy_hr) && res.proxy_swapchain != nullptr)
                 {
@@ -20352,12 +11977,12 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                         res.d12_device = nullptr;
                     }
                     *swapchain = res.proxy_swapchain;
-                    set_output_size(effective_desc->Width, effective_desc->Height,
+                    set_output_size(desc->Width, desc->Height,
                                     "CreateSwapChainForHwnd(D3D12Proxy)");
                     LOG_INFO(blog::cat::core,
                              "hooked CreateSwapChainForHwnd d3d12_proxy=1 streamline=1 size=" +
-                                 std::to_string(effective_desc->Width) + "x" +
-                                 std::to_string(effective_desc->Height));
+                                 std::to_string(desc->Width) + "x" +
+                                 std::to_string(desc->Height));
                     handled_proxy = true;
                 }
                 else
@@ -20389,7 +12014,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                     ScopedD3D12ProxyCreateGuard guard;
                     proxy_hr = d3d12_proxy::create_swap_chain_for_hwnd(
                         factory, original_create_swap_chain_for_hwnd, d11_dev, hwnd,
-                        effective_desc, fullscreen_desc, restrict_to_output, cb, res);
+                        desc, fullscreen_desc, restrict_to_output, cb, res);
                 }
                 if (SUCCEEDED(proxy_hr) && res.proxy_swapchain != nullptr)
                 {
@@ -20451,7 +12076,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                             res.raw_dxgi_create_sc_for_hwnd,
                             device,
                             hwnd,
-                            effective_desc,
+                            desc,
                             fullscreen_desc,
                             restrict_to_output,
                             res.proxy_swapchain);
@@ -20459,12 +12084,12 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                             out_sc = wrapped_sc;
                     }
                     *swapchain = out_sc;
-                    set_output_size(effective_desc->Width, effective_desc->Height,
+                    set_output_size(desc->Width, desc->Height,
                                     "CreateSwapChainForHwnd(D3D12Proxy)");
                     LOG_INFO(blog::cat::core, "hooked CreateSwapChainForHwnd d3d12_proxy=1 fg=" +
                         std::to_string(d3d12_proxy::is_frame_gen_active() ? 1 : 0) +
-                        " size=" + std::to_string(effective_desc->Width) + "x" +
-                        std::to_string(effective_desc->Height));
+                        " size=" + std::to_string(desc->Width) + "x" +
+                        std::to_string(desc->Height));
                     handled_proxy = true;
                 }
                 else
@@ -20485,13 +12110,8 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
     }
 
     HRESULT hr = original_create_swap_chain_for_hwnd != nullptr
-        ? original_create_swap_chain_for_hwnd(factory, device, hwnd, effective_desc, fullscreen_desc, restrict_to_output, swapchain)
+        ? original_create_swap_chain_for_hwnd(factory, device, hwnd, desc, fullscreen_desc, restrict_to_output, swapchain)
         : E_FAIL;
-#if defined(DX11FSRBRIDGE_FG_DXGI_DIAGNOSTICS)
-    LOG_DEBUG(blog::cat::hook, "dxgi_swapchain_result id=" + std::to_string(request_id) +
-        " api=CreateSwapChainForHwnd hr=" + hex32(static_cast<std::uint32_t>(hr)) +
-        " swapchain=" + hex64(reinterpret_cast<std::uintptr_t>(swapchain != nullptr ? *swapchain : nullptr)));
-#endif
     if (SUCCEEDED(hr))
     {
         if (desc != nullptr)
@@ -20518,7 +12138,6 @@ void on_module_activity(const char *source, HMODULE module)
 
     install_create_hooks_for_loaded_modules();
     install_loader_hooks_for_loaded_modules();
-    install_hdr_environment_probe_for_loaded_modules();
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
     // 旧 FSR2 shim 查询日志已移除（旧 OptiScaler 接入）。
 #endif
@@ -20552,108 +12171,6 @@ HMODULE WINAPI hooked_load_library_ex_w(LPCWSTR file_name, HANDLE file, DWORD fl
     return module;
 }
 
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-LONG WINAPI hooked_display_config_get_device_info(DISPLAYCONFIG_DEVICE_INFO_HEADER *request)
-{
-    const LONG result = g_original_display_config_get_device_info != nullptr
-        ? g_original_display_config_get_device_info(request)
-        : ERROR_PROC_NOT_FOUND;
-
-    if (!g_config.hdr_environment_probe || request == nullptr)
-        return result;
-
-    constexpr std::uint32_t k_advanced_color_info_2 = 15;
-    const std::uint32_t query_type = static_cast<std::uint32_t>(request->type);
-    if (query_type != DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO && query_type != k_advanced_color_info_2)
-        return result;
-
-    constexpr std::uint32_t k_log_limit = 32;
-    const std::uint32_t call_index = g_hdr_environment_probe_call_count.fetch_add(1, std::memory_order_relaxed);
-    if (call_index >= k_log_limit)
-    {
-        if (!g_hdr_environment_probe_suppressed_logged.exchange(true, std::memory_order_relaxed))
-            LOG_DEBUG(blog::cat::probe, "hdr_environment_probe query log limit reached");
-        return result;
-    }
-
-    std::ostringstream out;
-    out << "hdr_environment_probe query=" << query_type
-        << " result=" << result
-        << " adapter=" << request->adapterId.HighPart << ":" << request->adapterId.LowPart
-        << " target=" << request->id;
-
-    if (result != ERROR_SUCCESS || request->size < sizeof(DISPLAYCONFIG_DEVICE_INFO_HEADER) + sizeof(std::uint32_t))
-    {
-        out << " response=unavailable size=" << request->size;
-        LOG_INFO(blog::cat::hdr, out.str());
-        return result;
-    }
-
-    const auto *flags = reinterpret_cast<const std::uint32_t *>(
-        reinterpret_cast<const std::uint8_t *>(request) + sizeof(DISPLAYCONFIG_DEVICE_INFO_HEADER));
-    const std::uint32_t value = *flags;
-    if (query_type == DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO)
-    {
-        out << " advanced_supported=" << ((value & (1u << 0)) != 0 ? 1 : 0)
-            << " advanced_enabled=" << ((value & (1u << 1)) != 0 ? 1 : 0)
-            << " policy_disabled=" << ((value & (1u << 3)) != 0 ? 1 : 0);
-    }
-    else
-    {
-        out << " advanced_supported=" << ((value & (1u << 0)) != 0 ? 1 : 0)
-            << " advanced_active=" << ((value & (1u << 1)) != 0 ? 1 : 0)
-            << " hdr_supported=" << ((value & (1u << 4)) != 0 ? 1 : 0)
-            << " hdr_user_enabled=" << ((value & (1u << 5)) != 0 ? 1 : 0);
-    }
-    LOG_INFO(blog::cat::hdr, out.str());
-    return result;
-}
-
-LONG WINAPI hooked_display_config_set_device_info(DISPLAYCONFIG_DEVICE_INFO_HEADER *request)
-{
-    constexpr std::uint32_t k_set_advanced_color_state = 10;
-    constexpr std::uint32_t k_set_hdr_state = 16;
-    const std::uint32_t request_type = request != nullptr
-        ? static_cast<std::uint32_t>(request->type)
-        : UINT32_MAX;
-    const bool is_hdr_state_request = request_type == k_set_advanced_color_state ||
-        request_type == k_set_hdr_state;
-
-    if (g_config.hdr_output_desc_spoof && is_hdr_state_request)
-    {
-        std::uint32_t requested_enabled = 0;
-        if (request->size >= sizeof(DISPLAYCONFIG_DEVICE_INFO_HEADER) + sizeof(std::uint32_t))
-        {
-            const auto *value = reinterpret_cast<const std::uint32_t *>(
-                reinterpret_cast<const std::uint8_t *>(request) + sizeof(DISPLAYCONFIG_DEVICE_INFO_HEADER));
-            requested_enabled = *value & 1u;
-        }
-        LOG_INFO(blog::cat::hdr, "hdr_output_desc_spoof blocked_system_hdr_change query=" +
-            std::to_string(request_type) + " enabled=" + std::to_string(requested_enabled));
-        return ERROR_SUCCESS;
-    }
-
-    return g_original_display_config_set_device_info != nullptr
-        ? g_original_display_config_set_device_info(request)
-        : ERROR_PROC_NOT_FOUND;
-}
-#else
-// 发布构建：HDR 环境探针 + HDR 输出描述伪装整块不参与编译 ⇒ 两个 user32 钩子纯透传
-// （`GetProcAddress` 拦截点仍在，但两个配置开关恒为假 ⇒ 永远不会返回这两个钩子）。
-LONG WINAPI hooked_display_config_get_device_info(DISPLAYCONFIG_DEVICE_INFO_HEADER *request)
-{
-    return g_original_display_config_get_device_info != nullptr
-        ? g_original_display_config_get_device_info(request)
-        : ERROR_PROC_NOT_FOUND;
-}
-
-LONG WINAPI hooked_display_config_set_device_info(DISPLAYCONFIG_DEVICE_INFO_HEADER *request)
-{
-    return g_original_display_config_set_device_info != nullptr
-        ? g_original_display_config_set_device_info(request)
-        : ERROR_PROC_NOT_FOUND;
-}
-#endif // DX11FSRBRIDGE_ENABLE_DIAGNOSTICS（HDR 环境探针 / 输出描述伪装）
 
 FARPROC WINAPI hooked_get_proc_address(HMODULE module, LPCSTR proc_name)
 {
@@ -20682,24 +12199,6 @@ FARPROC WINAPI hooked_get_proc_address(HMODULE module, LPCSTR proc_name)
             LOG_DEBUG(blog::cat::hook, "GetProcAddress intercepted D3D11CreateDevice");
             return reinterpret_cast<FARPROC>(&hooked_create_device);
         }
-    }
-
-    if ((g_config.hdr_environment_probe || g_config.hdr_output_desc_spoof) && is_user32_module(module) &&
-        std::strcmp(proc_name, "DisplayConfigGetDeviceInfo") == 0)
-    {
-        if (g_original_display_config_get_device_info == nullptr)
-            g_original_display_config_get_device_info = reinterpret_cast<display_config_get_device_info_fn>(address);
-        LOG_DEBUG(blog::cat::hook, "GetProcAddress intercepted DisplayConfigGetDeviceInfo");
-        return reinterpret_cast<FARPROC>(&hooked_display_config_get_device_info);
-    }
-
-    if (g_config.hdr_output_desc_spoof && is_user32_module(module) &&
-        std::strcmp(proc_name, "DisplayConfigSetDeviceInfo") == 0)
-    {
-        if (g_original_display_config_set_device_info == nullptr)
-            g_original_display_config_set_device_info = reinterpret_cast<display_config_set_device_info_fn>(address);
-        LOG_DEBUG(blog::cat::hook, "GetProcAddress intercepted DisplayConfigSetDeviceInfo");
-        return reinterpret_cast<FARPROC>(&hooked_display_config_set_device_info);
     }
 
     return address;
@@ -21421,11 +12920,6 @@ void initialize()
     DWORD length = GetModuleFileNameW(g_module, module_path, MAX_PATH);
     g_module_dir = std::filesystem::path(std::wstring(module_path, module_path + length)).parent_path();
     g_log_path = g_module_dir / L"Dx11FsrBridge.log";
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    g_frames_path = g_module_dir / L"Dx11FsrBridge.frames.jsonl";
-    g_similarity_path = g_module_dir / L"Dx11FsrBridge.similarity.txt";
-    g_ps_trace_path = g_module_dir / L"Dx11FsrBridge.ps_trace.jsonl";
-#endif
     load_config();
 
     // 进程匹配确认必须在 preload 之前：不匹配宿主进程不应加载 provider DLL，
@@ -21499,17 +12993,6 @@ void initialize()
 #endif
     }
 
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    if (g_config.trace_pixel_shader_draws)
-    {
-        std::lock_guard lock(g_ps_trace_mutex);
-        if (g_ps_trace_stream.is_open())
-            g_ps_trace_stream.close();
-        g_ps_trace_stream.open(g_ps_trace_path, std::ios::trunc);
-    }
-    g_ps_trace_count = 0;
-    g_trace_ps_cb0_key = 0;
-#endif
 
     g_active = true;
     LOG_INFO(blog::cat::core, "Dx11FsrBridge active pid=" + std::to_string(GetCurrentProcessId()));
@@ -21533,32 +13016,6 @@ void initialize()
         install_render_scale_cap_unlock(reinterpret_cast<std::uint64_t>(GetModuleHandleW(nullptr)));
     else
         LOG_INFO(blog::cat::hook, "render_scale_cap_unlock disabled_by_ini");
-#if defined(DX11FSRBRIDGE_SERVER_DEBUG_RUNTIME)
-    wchar_t process_path[MAX_PATH] {};
-    const DWORD process_path_length = GetModuleFileNameW(nullptr, process_path, static_cast<DWORD>(std::size(process_path)));
-    HMODULE process_module = GetModuleHandleW(nullptr);
-    std::uint32_t pe_timestamp = 0;
-    std::uint32_t image_size = 0;
-    if (process_module != nullptr)
-    {
-        const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(process_module);
-        if (dos->e_magic == IMAGE_DOS_SIGNATURE)
-        {
-            const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(
-                reinterpret_cast<const std::uint8_t *>(process_module) + dos->e_lfanew);
-            if (nt->Signature == IMAGE_NT_SIGNATURE)
-            {
-                pe_timestamp = nt->FileHeader.TimeDateStamp;
-                image_size = nt->OptionalHeader.SizeOfImage;
-            }
-        }
-    }
-    LOG_INFO(blog::cat::core, "build_profile=server_debug process=" +
-        narrow(std::wstring(process_path, process_path + process_path_length)) +
-        " pe_timestamp=" + hex64(pe_timestamp) +
-        " image_size=" + std::to_string(image_size) +
-        " target_process_filter=disabled");
-#endif
 #if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
     // 2026-12-22（安装顺序修复）：延迟 install_camera 到 transparent_jitter::install 之后，
     // 避免先改写 camera_rva 序言导致 camera_prologue_mismatch。
@@ -21578,9 +13035,9 @@ void initialize()
         hook_cfg.skip_render = g_config.fsr2_il2cpp_skip_render;
         hook_cfg.render_rva = g_config.fsr2_il2cpp_render_rva;
         hook_cfg.update_cmd_buffer_rva = g_config.fsr2_il2cpp_ucb_rva;
-        hook_cfg.capture_camera = g_config.ffx12_probe_camera;
+        hook_cfg.capture_camera = false;
         hook_cfg.camera_rva = g_config.ffx12_camera_rva;
-        hook_cfg.capture_projection = g_config.ffx12_projection_hook;
+        hook_cfg.capture_projection = false;
         hook_cfg.projection_setter_rva = g_config.ffx12_projection_setter_rva;
         const std::uint64_t exe_base = reinterpret_cast<std::uint64_t>(GetModuleHandleW(nullptr));
         // 特征识别优先（不依赖硬编码 RVA——国服/国际服/版本更新通用）。
@@ -21602,19 +13059,6 @@ void initialize()
                 " frame_index=" + hex64(detected.callsite.offsets.frame_index) +
                 " render_size=" + hex64(detected.callsite.offsets.render_size) +
                 " display_size=" + hex64(detected.callsite.offsets.display_size));
-        }
-        LOG_DEBUG(blog::cat::upscale, "ffx12_camera_config probe=" +
-            std::to_string(g_config.ffx12_probe_camera ? 1 : 0) +
-            " hook=" + std::to_string(g_config.ffx12_camera_hook ? 1 : 0) +
-            " rva=" + hex64(g_config.ffx12_camera_rva) +
-            " projection_hook=" + std::to_string(g_config.ffx12_projection_hook ? 1 : 0) +
-            " projection_setter=" + hex64(g_config.ffx12_projection_setter_rva));
-        if (g_config.ffx12_probe_camera)
-        {
-            std::string camera_target = "ffx12_camera_target rva=" +
-                hex64(hook_cfg.camera_rva) + " va=" + hex64(exe_base + hook_cfg.camera_rva);
-            append_code_bytes(camera_target, exe_base + hook_cfg.camera_rva, 16);
-            LOG_INFO(blog::cat::probe, camera_target);
         }
         const char *install_reason = nullptr;
         il2cpp_callsite::set_size_change_callback(&on_il2cpp_fsr2_size_change);
@@ -21670,7 +13114,7 @@ void initialize()
         // 显式 Ffx12Backend=ngx 时跳过 FSRFG 专用的 proj_setter 钩子。
         const bool want_proj_for_fg =
             g_config.ffx12_frame_gen && (ffx12::backend() == ffx12::BackendKind::Native);
-        if (g_config.ffx12_projection_hook || want_proj_for_fg)
+        if (want_proj_for_fg)
         {
             if (il2cpp_callsite::install_projection_setter(exe_base, hook_cfg))
             {
@@ -21791,7 +13235,7 @@ void initialize()
                 // 2026-12-23（DLSS-G 相机钩子去锁与易失寄存器保存）：仅 ffx12_camera_hook 需要前 64 float 拷贝；
                 // 仅 DLSS-G 相机矩阵时跳过 256B SEH 拷贝与 g_camera_mutex。
                 hook_ok = il2cpp_callsite::install_camera(
-                    deferred_cam_exe_base, deferred_cam_hook_cfg, g_config.ffx12_camera_hook);
+                    deferred_cam_exe_base, deferred_cam_hook_cfg, false);
             }
             LOG_INFO(blog::cat::hook,
                 "dlssg_camera_offsets valid=" + std::to_string(cam_offsets.valid ? 1 : 0) +
@@ -21803,16 +13247,6 @@ void initialize()
                 " near=" + hex64(cam_offsets.near_clip) +
                 " far=" + hex64(cam_offsets.far_clip) +
                 " hook_ok=" + std::to_string(hook_ok ? 1 : 0));
-        }
-        if (g_config.ffx12_camera_hook)
-        {
-            if (il2cpp_callsite::install_camera(
-                    deferred_cam_exe_base, deferred_cam_hook_cfg, true))
-                LOG_DEBUG(blog::cat::upscale, "ffx12_camera_hook_installed va=" +
-                    hex64(deferred_cam_exe_base + deferred_cam_hook_cfg.camera_rva));
-            else
-                LOG_DEBUG(blog::cat::upscale, "ffx12_camera_hook_rejected rva=" +
-                    hex64(deferred_cam_hook_cfg.camera_rva));
         }
     }
 #endif
@@ -21843,15 +13277,6 @@ void initialize()
             " note=one_line_per_interval_only");
     }
 #endif
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    // Release 构建同样需要 OSD（show_osd 配置控制）：此前被 Release 条件编译切掉，
-    // 导致 OSD 悬浮窗从未启动（"无可见 OSD"根因）。以下两行移到 #endif 之后。
-#endif
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    // OSD 属诊断整块（键 `ShowOSD`）⇒ 只在诊断构建里启动并喂首帧文本。
-    start_osd();
-    set_osd_text(L"Dx11FsrBridge OSD\n等待 DX11 dispatch 数据");
-#endif
 
     LOG_DEBUG(blog::cat::hook, std::string("d3d11_loaded=") + (GetModuleHandleW(L"d3d11.dll") != nullptr ? "1" : "0"));
     install_create_hooks_for_loaded_modules();
@@ -21859,7 +13284,6 @@ void initialize()
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
     install_exit_process_hook();
 #endif
-    install_hdr_environment_probe_for_loaded_modules();
 }
 
 void initialize_once()
@@ -22000,28 +13424,6 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         // 它会输出一行 `transparent_jitter_stats ...`（本会话调用/改写次数）。
         transparent_jitter::shutdown();
         volumetric_cloud_unlock::shutdown();
-#if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-        {
-            // DllMain(DETACH) 不得阻塞等 g_ps_trace_mutex：渲染线程可能正在持锁写文件，
-            // 拿不到锁直接放弃收尾以保持 loader-lock 纪律。
-            std::unique_lock lock(g_ps_trace_mutex, std::try_to_lock);
-            if (lock.owns_lock() && g_ps_trace_stream.is_open())
-            {
-                g_ps_trace_stream.flush();
-                g_ps_trace_stream.close();
-            }
-        }
-#endif
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-        g_osd_running = false;
-        if (HWND osd = g_osd_window.load(std::memory_order_acquire))
-            PostMessageW(osd, WM_CLOSE, 0, 0);
-        if (g_osd_thread != nullptr)
-        {
-            CloseHandle(g_osd_thread);
-            g_osd_thread = nullptr;
-        }
-#endif
         // 排空并关闭日志文件。即使 atexit 因宿主直接 TerminateProcess 而没跑到，
         // 尾部日志也已经落盘。
         blog::shutdown();

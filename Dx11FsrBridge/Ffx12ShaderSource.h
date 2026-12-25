@@ -22,7 +22,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
 // motion 解码：float2 d = c.rg - 0.498039; float2 mv = -sign(d)*(4.0*d*d)*g_flip;
 //              out_reactive[id.xy] = c.b;                                        （u1）
-// 来源：Ffx12Backend.cpp:478-511（原文逐字节迁出，含 FFX12_MOTION_RAW / FFX12_MOTION_DEADZONE 两个变体宏）
+// 来源：Ffx12Backend.cpp:478-511（原文逐字节迁出，含 FFX12_MOTION_RAW 变体宏）
 inline constexpr char g_motion_decode_d11_hlsl[] = R"(
 cbuffer MotionParams : register(b0)
 {
@@ -47,13 +47,6 @@ void main(uint3 id : SV_DispatchThreadID)
     #else
     float2 d = c.rg - 0.498039;
     float2 mv = -sign(d) * (4.0 * d * d) * g_flip;
-    #endif
-    #if defined(FFX12_MOTION_DEADZONE)
-    // 静止死区——|mv| 低于阈值归零，让 FSR 进入静止锁定（lock），
-    // 消除静止时残余 motion 驱动的时间累积网格（竖纹/云刺）。阈值 0.0005 UV ≈ 1px@1920。
-    static const float2 k_dz = float2(0.0005, 0.0005);
-    if (abs(mv.x) < k_dz.x && abs(mv.y) < k_dz.y)
-        mv = float2(0.0, 0.0);
     #endif
     out_mv[id.xy] = mv;
 #if !defined(FFX12_MOTION_NO_REACTIVE)
