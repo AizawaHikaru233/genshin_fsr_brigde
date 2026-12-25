@@ -9,6 +9,9 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+#include <cstring>
+#endif
 #include <mutex>
 #include <string>
 
@@ -41,7 +44,7 @@ using PFN_NvAPI_D3D_GetSleepStatus = int(__cdecl *)(IUnknown *device, SleepStatu
 using PFN_NvAPI_D3D_Sleep = int(__cdecl *)(IUnknown *device);
 using PFN_NvAPI_D3D_SetLatencyMarker =
     int(__cdecl *)(IUnknown *device, const LatencyMarkerParams *params);
-using PFN_NvAPI_D3D_GetLatency = int(__cdecl *)(IUnknown *device, void *params);
+using PFN_NvAPI_D3D_GetLatency = int(__cdecl *)(IUnknown *device, LatencyResultParams *params);
 
 // ============================================================================
 // SEH 包装（2026-12-20 Phase 1）
@@ -186,6 +189,30 @@ __declspec(noinline) static int se_d3d_set_latency_marker(
     }
 }
 
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+// 2026-12-25（NGX Reflex Phase 2）：诊断侧 GetLatency 纯 POD SEH 包装（防 MSVC C2712）；
+// 仅在 DIAGNOSTICS=ON 时编入，生产构建零开销。
+__declspec(noinline) static int se_d3d_get_latency(
+    PFN_NvAPI_D3D_GetLatency fn, IUnknown *device, LatencyResultParams *params,
+    unsigned long *crash_code)
+{
+    if (crash_code != nullptr)
+        *crash_code = 0;
+    if (fn == nullptr || device == nullptr || params == nullptr)
+        return -1;
+    __try
+    {
+        return fn(device, params);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        if (crash_code != nullptr)
+            *crash_code = static_cast<unsigned long>(GetExceptionCode());
+        return kSehCrashStatus;
+    }
+}
+#endif
+
 // ---- 运行态 ----
 struct ResolvedApi
 {
@@ -218,6 +245,18 @@ std::atomic<bool> g_yielded { false };
 std::atomic<bool> g_activation_claimed { false };
 std::atomic<bool> g_rebind_needed { false };
 std::atomic<bool> g_exiting { false };
+// 2026-12-25（NGX Reflex Phase 2）：Render 线程首 RT/DSV/UAV 绑定快出口与线程归属过滤。
+// 仅 Present/Render 线程可消费 g_render_submit_pending，跨线程绝不清零，避免吞掉本帧起点。
+std::atomic<bool> g_render_submit_pending { false };
+std::atomic<DWORD> g_present_thread_id { 0 };
+
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+// 专用锁 + 静态缓冲：15,400 B 不放栈上，且不占 g_mutex；uint32 计数规避 MSVC 19.52 /O2 64 位位掩码误优化。
+std::mutex g_diag_latency_mutex;
+LatencyResultParams g_diag_latency_buf {};
+std::atomic<std::uint32_t> g_diag_sleep_count { 0 };
+std::atomic<std::uint32_t> g_diag_latency_warn_count { 0 };
+#endif
 
 std::string hex32(unsigned long value)
 {
@@ -510,6 +549,9 @@ bool try_arm(void *swapchain, void *explicit_device)
             g_latch = LatchState {};
             g_sleep_mode_enabled = true;
             g_rebind_needed.store(false, std::memory_order_release);
+            // 2026-12-25（NGX Reflex Phase 2）：在 g_armed=true 之前写入 Present 线程与待发起点标志。
+            g_present_thread_id.store(GetCurrentThreadId(), std::memory_order_release);
+            g_render_submit_pending.store(true, std::memory_order_release);
             g_armed.store(true, std::memory_order_release);
         }
     }
@@ -555,6 +597,8 @@ bool rebind_device(void *swapchain, void *explicit_device)
             {
                 const LatchDecision decision = latch_disable(g_latch);
                 g_armed.store(false, std::memory_order_release);
+                g_render_submit_pending.store(false, std::memory_order_release);
+                g_present_thread_id.store(0, std::memory_order_release);
                 if (decision.newly_disabled)
                     g_disabled.store(true, std::memory_order_release);
                 if (decision.newly_disabled)
@@ -587,6 +631,8 @@ bool rebind_device(void *swapchain, void *explicit_device)
             g_device = next; // 新设备成功后才替换，旧引用不提前释放且在锁外析构
             g_bound_swapchain.store(swapchain, std::memory_order_release);
             g_rebind_needed.store(false, std::memory_order_release);
+            g_render_submit_pending.store(false, std::memory_order_release);
+            g_present_thread_id.store(GetCurrentThreadId(), std::memory_order_release);
             (void)frame_reset_binding(g_frame);
             keep_armed = true;
         }
@@ -622,6 +668,8 @@ void latch_disable_locked(FailurePlan &plan, const char *reason, int rc, unsigne
 {
     const LatchDecision decision = latch_disable(g_latch);
     g_armed.store(false, std::memory_order_release);
+    g_render_submit_pending.store(false, std::memory_order_release);
+    g_present_thread_id.store(0, std::memory_order_release);
     if (decision.newly_disabled)
         g_disabled.store(true, std::memory_order_release);
     if (!decision.newly_disabled)
@@ -671,6 +719,8 @@ void set_yielded() noexcept
     FailurePlan plan {};
     {
         std::lock_guard lock(g_mutex);
+        g_render_submit_pending.store(false, std::memory_order_release);
+        g_present_thread_id.store(0, std::memory_order_release);
         if (g_armed.load(std::memory_order_relaxed) &&
             !g_exiting.load(std::memory_order_relaxed))
         {
@@ -691,18 +741,31 @@ void set_yielded() noexcept
         execute_failure_plan(plan);
 }
 
-void on_upscale_submit() noexcept
+void on_render_submit_start() noexcept
 {
-    if (g_yielded.load(std::memory_order_acquire))
+    // 热路径快出口：无待发起点时仅 1 次 atomic acquire 读，无锁无 COM。
+    if (!g_render_submit_pending.load(std::memory_order_acquire))
         return;
-    if (!g_armed.load(std::memory_order_acquire))
+    // 跨线程过滤：绝不清零 pending，避免非 Present/Render 线程吞掉本帧首绑定标记。
+    const DWORD ptid = g_present_thread_id.load(std::memory_order_acquire);
+    if (ptid == 0 || GetCurrentThreadId() != ptid)
         return;
+    // 锁外状态守卫：绝不清零 pending，统一在持有 g_mutex 复查后处理。
+    if (g_yielded.load(std::memory_order_acquire) ||
+        !g_armed.load(std::memory_order_acquire) ||
+        g_rebind_needed.load(std::memory_order_acquire))
+        return;
+
     FailurePlan plan {};
     {
         std::lock_guard lock(g_mutex);
-        if (!g_armed.load(std::memory_order_relaxed) || g_exiting.load(std::memory_order_relaxed))
+        if (!g_armed.load(std::memory_order_relaxed) ||
+            g_exiting.load(std::memory_order_relaxed) ||
+            g_yielded.load(std::memory_order_relaxed) ||
+            g_rebind_needed.load(std::memory_order_relaxed))
             return;
-        const FrameActions actions = frame_upscale_submit(g_frame);
+        g_render_submit_pending.store(false, std::memory_order_release);
+        const FrameActions actions = frame_render_submit_start(g_frame);
         if (actions.marker_count > 0)
         {
             int rc = 0;
@@ -719,6 +782,11 @@ void on_upscale_submit() noexcept
         execute_failure_plan(plan);
 }
 
+void on_upscale_submit() noexcept
+{
+    on_render_submit_start();
+}
+
 void on_resize(void *swapchain) noexcept
 {
     (void)swapchain;
@@ -727,9 +795,11 @@ void on_resize(void *swapchain) noexcept
     if (g_exiting.load(std::memory_order_acquire))
         return;
     g_rebind_needed.store(true, std::memory_order_release);
+    g_render_submit_pending.store(false, std::memory_order_release);
     if (!g_armed.load(std::memory_order_acquire))
         return;
     std::lock_guard lock(g_mutex);
+    g_render_submit_pending.store(false, std::memory_order_release);
     if (g_armed.load(std::memory_order_relaxed))
         (void)frame_reset_binding(g_frame);
 }
@@ -762,9 +832,14 @@ void on_present_pre(void *swapchain, void *explicit_device) noexcept
     FailurePlan plan {};
     {
         std::lock_guard lock(g_mutex);
-        if (!g_armed.load(std::memory_order_relaxed) || g_exiting.load(std::memory_order_relaxed))
+        if (!g_armed.load(std::memory_order_relaxed) ||
+            g_exiting.load(std::memory_order_relaxed) ||
+            g_yielded.load(std::memory_order_relaxed))
             return;
+        // 2026-12-25（复核 MINOR-1）：确认已武装且未退出/未退让后再写入 Present/Render 线程 ID。
+        g_present_thread_id.store(GetCurrentThreadId(), std::memory_order_release);
         const FrameActions actions = frame_present_pre(g_frame);
+        g_render_submit_pending.store(false, std::memory_order_release);
         if (actions.marker_count > 0)
         {
             int rc = 0;
@@ -794,8 +869,12 @@ void on_present_post(void *swapchain, std::int32_t present_hr) noexcept
     ComPtr<IUnknown> sleep_device;
     {
         std::lock_guard lock(g_mutex);
-        if (!g_armed.load(std::memory_order_relaxed) || g_exiting.load(std::memory_order_relaxed))
+        if (!g_armed.load(std::memory_order_relaxed) ||
+            g_exiting.load(std::memory_order_relaxed) ||
+            g_yielded.load(std::memory_order_relaxed))
             return;
+        // 2026-12-25（复核 MINOR-1）：确认已武装且未退出/未退让后再写入 Present/Render 线程 ID。
+        g_present_thread_id.store(GetCurrentThreadId(), std::memory_order_release);
         const FrameActions actions = frame_present_post(g_frame, present_hr);
         if (actions.marker_count > 0)
         {
@@ -813,6 +892,11 @@ void on_present_post(void *swapchain, std::int32_t present_hr) noexcept
                 sleep_fn = g_api.sleep;
                 sleep_device = g_device; // 局部强引用保证锁外 Sleep 期间设备有效
             }
+            else if (!g_rebind_needed.load(std::memory_order_relaxed))
+            {
+                // 失败 Present 未 Sleep 且未等待重绑：由下一帧首 RT 绑定补发 [0,1,2]。
+                g_render_submit_pending.store(true, std::memory_order_release);
+            }
         }
     }
     if (failure.active)
@@ -828,35 +912,126 @@ void on_present_post(void *swapchain, std::int32_t present_hr) noexcept
     const int sleep_rc = se_d3d_sleep(sleep_fn, sleep_device.Get(), &sleep_crash);
     if (sleep_rc == 0 && sleep_crash == 0)
     {
-        std::lock_guard lock(g_mutex);
-        if (g_armed.load(std::memory_order_relaxed))
+        FailurePlan sim_failure {};
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+        PFN_NvAPI_D3D_GetLatency get_latency_fn = nullptr;
+#endif
+        {
+            std::lock_guard lock(g_mutex);
+            if (!g_armed.load(std::memory_order_relaxed) ||
+                g_exiting.load(std::memory_order_relaxed) ||
+                g_yielded.load(std::memory_order_relaxed) ||
+                g_rebind_needed.load(std::memory_order_relaxed))
+                return;
             (void)latch_on_sleep_success(g_latch);
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+            get_latency_fn = g_api.get_latency;
+#endif
+            const FrameActions sim_actions = frame_sim_start_after_sleep(g_frame);
+            if (sim_actions.marker_count > 0)
+            {
+                int rc = 0;
+                unsigned long crash = 0;
+                if (emit_markers_locked(sim_actions, rc, crash))
+                {
+                    const char *reason = crash != 0 ? "set_latency_marker_crash"
+                                                    : "set_latency_marker_failed";
+                    latch_disable_locked(sim_failure, reason, rc, crash);
+                }
+                else
+                {
+                    g_render_submit_pending.store(true, std::memory_order_release);
+                }
+            }
+        }
+        if (sim_failure.active)
+        {
+            execute_failure_plan(sim_failure);
+            return;
+        }
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+        // 2026-12-25（NGX Reflex Phase 2）：诊断遥测在 g_mutex 外执行，每 256 次 Sleep 采样一次；
+        // 不检查输出 version（驱动成功也会清零），失败仅限频 WARN，绝不锁存 Reflex disabled。
+        if (get_latency_fn != nullptr && sleep_device)
+        {
+            const std::uint32_t n =
+                g_diag_sleep_count.fetch_add(1u, std::memory_order_relaxed) + 1u;
+            if ((n & 255u) == 0u)
+            {
+                int lat_rc = 0;
+                unsigned long lat_crash = 0;
+                LatencySummary summary {};
+                {
+                    std::lock_guard diag_lock(g_diag_latency_mutex);
+                    std::memset(&g_diag_latency_buf, 0, sizeof(g_diag_latency_buf));
+                    g_diag_latency_buf.version = kLatencyResultParamsVersion;
+                    lat_rc = se_d3d_get_latency(
+                        get_latency_fn, sleep_device.Get(), &g_diag_latency_buf, &lat_crash);
+                    if (lat_rc == 0 && lat_crash == 0)
+                        summary = summarize_latency_report(g_diag_latency_buf);
+                }
+                if (lat_rc == 0 && lat_crash == 0)
+                {
+                    LOG_INFO(blog::cat::upscale,
+                             "ngx_reflex latency_stats valid=" + std::to_string(summary.valid_count) +
+                                 " pcl_n=" + std::to_string(summary.pcl_count) +
+                                 " fid=" + std::to_string(summary.latest_frame_id) +
+                                 " sim_us=" + std::to_string(summary.sim_us) +
+                                 " submit_us=" + std::to_string(summary.submit_us) +
+                                 " present_us=" + std::to_string(summary.present_us) +
+                                 " drv_us=" + std::to_string(summary.drv_us) +
+                                 " osq_us=" + std::to_string(summary.osq_us) +
+                                 " gpu_us=" + std::to_string(summary.gpu_us) +
+                                 " gpu_active_us=" + std::to_string(summary.gpu_active_us) +
+                                 " gpu_frame_us=" + std::to_string(summary.gpu_frame_us) +
+                                 " pcl_us=" + std::to_string(summary.pcl_us));
+                }
+                else if (g_diag_latency_warn_count.fetch_add(1u, std::memory_order_relaxed) < 4u)
+                {
+                    std::string detail =
+                        "ngx_reflex get_latency failed rc=" + std::to_string(lat_rc);
+                    if (lat_crash != 0)
+                        detail += " ex=" + hex32(lat_crash);
+                    LOG_WARN(blog::cat::upscale, detail);
+                }
+            }
+        }
+#endif
         return;
     }
 
     FailurePlan sleep_failure {};
     {
         std::lock_guard lock(g_mutex);
-        if (g_armed.load(std::memory_order_relaxed) && !g_exiting.load(std::memory_order_relaxed) &&
-            !g_latch.disabled)
+        if (!g_armed.load(std::memory_order_relaxed) ||
+            g_exiting.load(std::memory_order_relaxed) ||
+            g_yielded.load(std::memory_order_relaxed) ||
+            g_rebind_needed.load(std::memory_order_relaxed) ||
+            g_latch.disabled)
+            return;
+        const LatchDecision decision = latch_on_sleep_failure(g_latch);
+        if (decision.newly_disabled)
         {
-            const LatchDecision decision = latch_on_sleep_failure(g_latch);
-            if (decision.newly_disabled)
+            g_armed.store(false, std::memory_order_release);
+            g_disabled.store(true, std::memory_order_release);
+            g_render_submit_pending.store(false, std::memory_order_release);
+            g_present_thread_id.store(0, std::memory_order_release);
+            sleep_failure.active = true;
+            sleep_failure.reason = "sleep_failed_threshold";
+            sleep_failure.rc = sleep_rc;
+            sleep_failure.crash = sleep_crash;
+            if (decision.should_disable_sleep_mode && g_sleep_mode_enabled)
             {
-                g_armed.store(false, std::memory_order_release);
-                g_disabled.store(true, std::memory_order_release);
-                sleep_failure.active = true;
-                sleep_failure.reason = "sleep_failed_threshold";
-                sleep_failure.rc = sleep_rc;
-                sleep_failure.crash = sleep_crash;
-                if (decision.should_disable_sleep_mode && g_sleep_mode_enabled)
-                {
-                    g_sleep_mode_enabled = false;
-                    sleep_failure.do_disable_sleep_mode = true;
-                    sleep_failure.device = g_device;
-                    sleep_failure.set_sleep_mode = g_api.set_sleep_mode;
-                }
+                g_sleep_mode_enabled = false;
+                sleep_failure.do_disable_sleep_mode = true;
+                sleep_failure.device = g_device;
+                sleep_failure.set_sleep_mode = g_api.set_sleep_mode;
             }
+        }
+        else
+        {
+            // Sleep 失败且未达阈值：不发 SIMULATION_START，交由下一帧首 RT 绑定补发 [0,1,2]。
+            g_render_submit_pending.store(true, std::memory_order_release);
         }
     }
     if (sleep_failure.active)
@@ -867,6 +1042,8 @@ void detach_on_process_exit() noexcept
 {
     g_exiting.store(true, std::memory_order_release);
     g_armed.store(false, std::memory_order_release);
+    g_render_submit_pending.store(false, std::memory_order_release);
+    g_present_thread_id.store(0, std::memory_order_release);
     (void)g_device.Detach();
 }
 
@@ -874,6 +1051,8 @@ void shutdown() noexcept
 {
     g_exiting.store(true, std::memory_order_release);
     g_armed.store(false, std::memory_order_release);
+    g_render_submit_pending.store(false, std::memory_order_release);
+    g_present_thread_id.store(0, std::memory_order_release);
     (void)g_device.Detach();
 }
 

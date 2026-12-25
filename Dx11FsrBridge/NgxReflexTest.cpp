@@ -244,6 +244,143 @@ void test_abi_and_constants()
     CHECK(static_cast<std::uint32_t>(LatencyMarker::RenderSubmitEnd) == 3u);
     CHECK(static_cast<std::uint32_t>(LatencyMarker::PresentStart) == 4u);
     CHECK(static_cast<std::uint32_t>(LatencyMarker::PresentEnd) == 5u);
+
+    // 2026-12-25（NGX Reflex Phase 2，E1 实机 ABI 证据）：LatencyFrameReport 全部 16 字段 + rsvd，
+    // 以及 LatencyResultParams 尺寸/版本/frameReport/rsvd。
+    CHECK(sizeof(LatencyFrameReport) == 240);
+    CHECK(offsetof(LatencyFrameReport, frameID) == 0x00);
+    CHECK(offsetof(LatencyFrameReport, inputSampleTime) == 0x08);
+    CHECK(offsetof(LatencyFrameReport, simStartTime) == 0x10);
+    CHECK(offsetof(LatencyFrameReport, simEndTime) == 0x18);
+    CHECK(offsetof(LatencyFrameReport, renderSubmitStartTime) == 0x20);
+    CHECK(offsetof(LatencyFrameReport, renderSubmitEndTime) == 0x28);
+    CHECK(offsetof(LatencyFrameReport, presentStartTime) == 0x30);
+    CHECK(offsetof(LatencyFrameReport, presentEndTime) == 0x38);
+    CHECK(offsetof(LatencyFrameReport, driverStartTime) == 0x40);
+    CHECK(offsetof(LatencyFrameReport, driverEndTime) == 0x48);
+    CHECK(offsetof(LatencyFrameReport, osRenderQueueStartTime) == 0x50);
+    CHECK(offsetof(LatencyFrameReport, osRenderQueueEndTime) == 0x58);
+    CHECK(offsetof(LatencyFrameReport, gpuRenderStartTime) == 0x60);
+    CHECK(offsetof(LatencyFrameReport, gpuRenderEndTime) == 0x68);
+    CHECK(offsetof(LatencyFrameReport, gpuActiveRenderTimeUs) == 0x70);
+    CHECK(offsetof(LatencyFrameReport, gpuFrameTimeUs) == 0x74);
+    CHECK(offsetof(LatencyFrameReport, rsvd) == 0x78);
+
+    LatencyFrameReport report {};
+    CHECK(sizeof(report.rsvd) == 120);
+
+    CHECK(sizeof(LatencyResultParams) == 15400);
+    CHECK(offsetof(LatencyResultParams, version) == 0);
+    CHECK(offsetof(LatencyResultParams, frameReport) == 8);
+    CHECK(offsetof(LatencyResultParams, rsvd) == 15368);
+    CHECK(kLatencyFrameReportCount == 64);
+    CHECK(kLatencyResultParamsVersion == 0x00013C28u);
+    CHECK(kLatencyResultParamsVersion == (sizeof(LatencyResultParams) | (1u << 16)));
+    LatencyResultParams result {};
+    CHECK(sizeof(result.rsvd) == 32);
+    CHECK(result.version == 0);
+}
+
+void test_summarize_latency_report()
+{
+    using namespace ngx_reflex;
+
+    // 1) 空表。
+    {
+        LatencyResultParams empty {};
+        const LatencySummary s = summarize_latency_report(empty);
+        CHECK_EQ(s.valid_count, 0u);
+        CHECK_EQ(s.pcl_count, 0u);
+        CHECK_EQ(s.latest_frame_id, 0u);
+        CHECK_EQ(s.sim_us, 0u);
+        CHECK_EQ(s.submit_us, 0u);
+        CHECK_EQ(s.present_us, 0u);
+        CHECK_EQ(s.drv_us, 0u);
+        CHECK_EQ(s.osq_us, 0u);
+        CHECK_EQ(s.gpu_us, 0u);
+        CHECK_EQ(s.gpu_active_us, 0u);
+        CHECK_EQ(s.gpu_frame_us, 0u);
+        CHECK_EQ(s.pcl_us, 0u);
+    }
+
+    // 2) 64 帧真实微秒量级（参考 E1 FLIP_DISCARD slot[63] 样本）。
+    {
+        LatencyResultParams params {};
+        for (std::size_t i = 0; i < kLatencyFrameReportCount; ++i)
+        {
+            LatencyFrameReport &r = params.frameReport[i];
+            r.frameID = 16u + static_cast<std::uint64_t>(i);
+            const std::uint64_t base = 1000000u + static_cast<std::uint64_t>(i) * 16000u;
+            r.simStartTime = base;
+            r.simEndTime = base + 2050u;
+            r.renderSubmitStartTime = base + 2050u;
+            r.renderSubmitEndTime = base + 3126u;
+            r.presentStartTime = base + 3126u;
+            r.presentEndTime = base + 6330u;
+            r.driverStartTime = base + 3200u;
+            r.driverEndTime = base + 6331u;
+            r.osRenderQueueStartTime = base + 6331u;
+            r.osRenderQueueEndTime = base + 12402u;
+            r.gpuRenderStartTime = base + 12402u;
+            r.gpuRenderEndTime = base + 12411u;
+            r.gpuActiveRenderTimeUs = 8u;
+            r.gpuFrameTimeUs = 6208u;
+        }
+        const LatencySummary s = summarize_latency_report(params);
+        CHECK_EQ(s.valid_count, 64u);
+        CHECK_EQ(s.pcl_count, 64u);
+        CHECK_EQ(s.latest_frame_id, 79u);
+        CHECK_EQ(s.sim_us, 2050u);
+        CHECK_EQ(s.submit_us, 1076u);
+        CHECK_EQ(s.present_us, 3204u);
+        CHECK_EQ(s.drv_us, 3131u);
+        CHECK_EQ(s.osq_us, 6071u);
+        CHECK_EQ(s.gpu_us, 9u);
+        CHECK_EQ(s.gpu_active_us, 8u);
+        CHECK_EQ(s.gpu_frame_us, 6208u);
+        CHECK_EQ(s.pcl_us, 12411u);
+    }
+
+    // 3) 非单调 end < start 防下溢 + 零起点保护。
+    {
+        LatencyResultParams params {};
+        LatencyFrameReport &r = params.frameReport[10];
+        r.frameID = 42u;
+        r.simStartTime = 5000u;
+        r.simEndTime = 4000u; // end < start -> 0
+        r.renderSubmitStartTime = 0u; // 零起点 -> 0
+        r.renderSubmitEndTime = 9000u;
+        r.presentStartTime = 2000u;
+        r.presentEndTime = 2500u;
+        r.driverStartTime = 3000u;
+        r.driverEndTime = 2999u; // end < start -> 0
+        r.osRenderQueueStartTime = 0u;
+        r.osRenderQueueEndTime = 1234u;
+        r.gpuRenderStartTime = 6000u;
+        r.gpuRenderEndTime = 4999u; // gpuRenderEnd < simStart -> pcl=0且不计 pcl_count
+        r.gpuActiveRenderTimeUs = 12u;
+        r.gpuFrameTimeUs = 4659u;
+
+        // 另一条零 simStartTime 的有效帧：不计 pcl_count。
+        LatencyFrameReport &older = params.frameReport[5];
+        older.frameID = 41u;
+        older.simStartTime = 0u;
+        older.gpuRenderEndTime = 8000u;
+
+        const LatencySummary s = summarize_latency_report(params);
+        CHECK_EQ(s.valid_count, 2u);
+        CHECK_EQ(s.pcl_count, 0u);
+        CHECK_EQ(s.latest_frame_id, 42u);
+        CHECK_EQ(s.sim_us, 0u);
+        CHECK_EQ(s.submit_us, 0u);
+        CHECK_EQ(s.present_us, 500u);
+        CHECK_EQ(s.drv_us, 0u);
+        CHECK_EQ(s.osq_us, 0u);
+        CHECK_EQ(s.gpu_us, 0u);
+        CHECK_EQ(s.gpu_active_us, 12u);
+        CHECK_EQ(s.gpu_frame_us, 4659u);
+        CHECK_EQ(s.pcl_us, 0u);
+    }
 }
 
 void test_optiscaler_probes_and_conflict()
@@ -627,6 +764,97 @@ void test_frame_id_progression_and_reset_binding()
     CHECK_MARKERS(post, 7, post_only, 1, true, "after reset frame7 post");
 }
 
+void test_phase2_state_machine()
+{
+    using namespace ngx_reflex;
+    const LatencyMarker sim_start_only[] = {LatencyMarker::SimulationStart};
+    const LatencyMarker sim_end_submit[] = {LatencyMarker::SimulationEnd,
+                                            LatencyMarker::RenderSubmitStart};
+    const LatencyMarker pre_tail[] = {LatencyMarker::RenderSubmitEnd,
+                                      LatencyMarker::PresentStart};
+    const LatencyMarker pre_after_sim[] = {LatencyMarker::SimulationEnd,
+                                           LatencyMarker::RenderSubmitStart,
+                                           LatencyMarker::RenderSubmitEnd,
+                                           LatencyMarker::PresentStart};
+    const LatencyMarker pre_all[] = {LatencyMarker::SimulationStart, LatencyMarker::SimulationEnd,
+                                     LatencyMarker::RenderSubmitStart, LatencyMarker::RenderSubmitEnd,
+                                     LatencyMarker::PresentStart};
+    const LatencyMarker post_only[] = {LatencyMarker::PresentEnd};
+
+    // 1) 标准 Phase 2：Sleep->SIM_START -> 首 RT 绑定 [1,2] -> 重复 no-op -> present_pre [3,4] -> present_post(0) [5]+sleep。
+    {
+        FrameState s {};
+        FrameActions a = frame_sim_start_after_sleep(s);
+        CHECK_MARKERS(a, 1, sim_start_only, 1, false, "p2 sim_start");
+        // 已在帧内重复调用 frame_sim_start_after_sleep 应 no-op。
+        FrameActions dup_sim = frame_sim_start_after_sleep(s);
+        CHECK_MARKERS(dup_sim, 1, nullptr, 0, false, "p2 sim_start in_frame noop");
+
+        a = frame_render_submit_start(s);
+        CHECK_MARKERS(a, 1, sim_end_submit, 2, false, "p2 first rt bind");
+        FrameActions dup_rt = frame_render_submit_start(s);
+        CHECK_MARKERS(dup_rt, 1, nullptr, 0, false, "p2 dup rt bind noop");
+        // upscale 兜底委托同样应 no-op。
+        FrameActions dup_up = frame_upscale_submit(s);
+        CHECK_MARKERS(dup_up, 1, nullptr, 0, false, "p2 upscale fallback noop");
+
+        a = frame_present_pre(s);
+        CHECK_MARKERS(a, 1, pre_tail, 2, false, "p2 present_pre");
+        // present_pre_done == true 时 render_submit_start 应 no-op。
+        FrameActions late_rt = frame_render_submit_start(s);
+        CHECK_MARKERS(late_rt, 1, nullptr, 0, false, "p2 late rt bind noop");
+
+        a = frame_present_post(s, 0);
+        CHECK_MARKERS(a, 1, post_only, 1, true, "p2 present_post ok");
+    }
+
+    // 2) 无绘制帧：Sleep->SIM_START -> present_pre [1,2,3,4] -> present_post(0) [5]+sleep。
+    {
+        FrameState s {};
+        FrameActions a = frame_sim_start_after_sleep(s);
+        CHECK_MARKERS(a, 1, sim_start_only, 1, false, "p2 nodraw sim_start");
+        a = frame_present_pre(s);
+        CHECK_MARKERS(a, 1, pre_after_sim, 4, false, "p2 nodraw pre");
+        // present_pre_done == true 后 render_submit_start no-op。
+        FrameActions late_rt = frame_render_submit_start(s);
+        CHECK_MARKERS(late_rt, 1, nullptr, 0, false, "p2 nodraw late rt noop");
+        a = frame_present_post(s, 0);
+        CHECK_MARKERS(a, 1, post_only, 1, true, "p2 nodraw post ok");
+    }
+
+    // 3) 无绘制帧 + 失败 Present（present_hr < 0）：[0] -> [1,2,3,4] -> [5] 且 should_sleep=false。
+    {
+        FrameState s {};
+        FrameActions a = frame_sim_start_after_sleep(s);
+        CHECK_MARKERS(a, 1, sim_start_only, 1, false, "p2 nodraw fail sim_start");
+        a = frame_present_pre(s);
+        CHECK_MARKERS(a, 1, pre_after_sim, 4, false, "p2 nodraw fail pre");
+        a = frame_present_post(s, static_cast<std::int32_t>(0x887A0005u));
+        CHECK_MARKERS(a, 1, post_only, 1, false, "p2 nodraw fail post no sleep");
+    }
+
+    // 4) sim_start 后 frame_reset_binding 丢弃未闭合帧并保持递增 frame_id。
+    {
+        FrameState s {};
+        FrameActions a = frame_sim_start_after_sleep(s);
+        CHECK_MARKERS(a, 1, sim_start_only, 1, false, "p2 reset sim_start");
+        FrameActions reset = frame_reset_binding(s);
+        CHECK(reset.reset_binding);
+        CHECK_MARKERS(reset, 1, nullptr, 0, false, "p2 reset drops sim_start frame");
+        CHECK(!s.in_frame);
+        CHECK(!s.sim_started);
+        CHECK(!s.render_submit_started);
+        CHECK(!s.present_pre_done);
+        CHECK_EQ(s.frame_id, 1u);
+
+        // 下一帧无 Sleep 时由 present_pre 补齐 [0,1,2,3,4]，frame_id 递增到 2。
+        a = frame_present_pre(s);
+        CHECK_MARKERS(a, 2, pre_all, 5, false, "p2 after reset next frame");
+        a = frame_present_post(s, 0);
+        CHECK_MARKERS(a, 2, post_only, 1, true, "p2 after reset post");
+    }
+}
+
 void test_latch_state_machine()
 {
     using namespace ngx_reflex;
@@ -713,12 +941,14 @@ int main()
 {
     test_parse_mode();
     test_abi_and_constants();
+    test_summarize_latency_report();
     test_optiscaler_probes_and_conflict();
     test_frame_no_upscale();
     test_frame_one_upscale();
     test_frame_multiple_upscale();
     test_frame_post_without_pre();
     test_frame_id_progression_and_reset_binding();
+    test_phase2_state_machine();
     test_latch_state_machine();
 
     std::printf("NgxReflexTest: %d checks, %d failures\n", g_checks, g_failures);

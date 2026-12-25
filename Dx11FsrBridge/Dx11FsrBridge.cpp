@@ -4586,8 +4586,10 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_in
     // 2026-12-20（NGX Reflex Phase 1）：必须在 original_present 判空之后、调用原 Present 之前；
     // 避免无原函数时留下未闭合帧。外源交换链早退已在本函数开头处理。
     // 2026-12-25（配置键合并）：由 FbLowLatencyBackend 选中 Reflex 且 FbLowLatency!=off 时调用。
-    const bool reflex_backend = low_latency_uses_reflex();
-    if (reflex_backend)
+    // 2026-12-25（NGX Reflex Phase 2）：排除 DXGI_PRESENT_TEST，避免探测性 Present 误发标记或 Sleep。
+    const bool reflex_present =
+        low_latency_uses_reflex() && (flags & DXGI_PRESENT_TEST) == 0;
+    if (reflex_present)
         ngx_reflex::on_present_pre(swapchain);
 #endif
     // 2026-12-25（Feat OSD v2）：原生 D3D11 交换链路径在 Present 前合成内置 OSD（关闭态零 GetBuffer）。
@@ -4600,7 +4602,7 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_in
     }
     const HRESULT present_hr = original_present(swapchain, sync_interval, flags);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
-    if (reflex_backend)
+    if (reflex_present)
         ngx_reflex::on_present_post(swapchain, static_cast<std::int32_t>(present_hr));
 #endif
     // 2026-12-23（P1 多实例活性改用 Present 帧级）：仅真实完成一次呈现才推进帧计数。
@@ -5133,6 +5135,12 @@ void STDMETHODCALLTYPE hooked_om_set_render_targets(ID3D11DeviceContext *context
     // 2026-12-18（NPC 名牌分流）：必须在 release_on_demand 早退之前同步当前 RTV[0] 归属。
     if (g_config.nameplate_overlay_split)
         nameplate_overlay::on_om_set_render_targets(count, rtvs, dsv);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    // 2026-12-25（NGX Reflex Phase 2）：以本帧首个 D3D11 RT/DSV 绑定作为提交起点；
+    // 刻意不扫描 rtvs[] 元素以避免热路径解引用（即便遇到全空解绑，最多多触发一次待发帧起点）。
+    if ((count > 0 && rtvs != nullptr) || dsv != nullptr)
+        ngx_reflex::on_render_submit_start();
+#endif
     if (d3d12_proxy::is_sdr_ui_redirect_active())
     {
         d3d12_proxy::on_sdr_om_set_render_targets(context, count, rtvs, dsv);
@@ -5166,6 +5174,20 @@ void STDMETHODCALLTYPE hooked_om_set_render_targets_and_uavs(
     ensure_context_device_texture_hook(context);
     if (g_config.nameplate_overlay_split)
         nameplate_overlay::on_om_set_render_targets(render_target_count, render_targets, depth_stencil);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    // 2026-12-25（NGX Reflex Phase 2）：排除 D3D11 两个 KEEP 哨兵值，防止「保持原绑定」被误判为首绑定；
+    // 刻意不扫描数组元素以避免热路径解引用。
+    if ((render_target_count > 0 &&
+         render_target_count != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL &&
+         render_targets != nullptr) ||
+        depth_stencil != nullptr ||
+        (uav_count > 0 &&
+         uav_count != D3D11_KEEP_UNORDERED_ACCESS_VIEWS &&
+         unordered_access_views != nullptr))
+    {
+        ngx_reflex::on_render_submit_start();
+    }
+#endif
     if (d3d12_proxy::is_sdr_ui_redirect_active())
     {
         d3d12_proxy::on_sdr_om_set_render_targets_and_uavs(
@@ -8922,9 +8944,8 @@ bool try_fb_upscale_draw(
 #endif
                     sdk_in.overlay_token = nameplate_overlay::take_pending_token(color_tex);
                 }
-                // 2026-12-20（NGX Reflex Phase 1）：在 NGX 超分提交前发 PCL 标记 0/1/2。
-                // Phase 1 尚无游戏 simulation 钩子，此处以 upscale 提交点近似 SIMULATION_START/END 与
-                // RENDERSUBMIT_START；未激活时 on_upscale_submit 仅一次原子读早退。
+                // 2026-12-25（NGX Reflex Phase 2）：主起点已移至本帧首个 OMSetRenderTargets* 绑定；
+                // 此处保留 on_upscale_submit()（内部委托 on_render_submit_start）作为跳过 RT 绑定帧的兜底。
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
                 if (low_latency_uses_reflex())
                     ngx_reflex::on_upscale_submit();
@@ -10337,12 +10358,25 @@ void install_context_hooks(ID3D11DeviceContext *context)
 #else
         false;
 #endif
-    if (g_config.nameplate_overlay_split || need_hudless_rtv_hook || need_dlssg_sdr_ui_hooks)
+    // 2026-12-25（NGX Reflex Phase 2）：不依赖尚未执行的 route_from_d3d11_device()，
+    // 仅按 NgxReflex 请求挂 OMSetRenderTargets* 捕获首绑定起点；不额外拖入 blend hook。
+    const bool need_reflex_rt_hooks =
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+        ngx_reflex::requested();
+#else
+        false;
+#endif
+    const bool need_om_rt_hooks =
+        g_config.nameplate_overlay_split || need_hudless_rtv_hook || need_dlssg_sdr_ui_hooks;
+    if (need_om_rt_hooks || need_reflex_rt_hooks)
     {
         patches.emplace_back(k_idx_om_set_render_targets,
                              reinterpret_cast<void *>(&hooked_om_set_render_targets));
         patches.emplace_back(k_idx_om_set_render_targets_and_uavs,
                              reinterpret_cast<void *>(&hooked_om_set_render_targets_and_uavs));
+    }
+    if (need_om_rt_hooks)
+    {
         patches.emplace_back(k_idx_om_set_blend_state,
                              reinterpret_cast<void *>(&hooked_om_set_blend_state));
     }

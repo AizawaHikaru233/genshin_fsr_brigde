@@ -11,6 +11,7 @@
 //   - NV_SET_SLEEP_MODE_PARAMS_V1 44 B（version=0x1002C）
 //   - NV_GET_SLEEP_STATUS_PARAMS_V1 136 B（version=0x10088；132 B 实测返回 -9）
 //   - NV_LATENCY_MARKER_PARAMS_V1 88 B（version=0x10058；80 B 实测返回 -9）
+//   - NV_LATENCY_RESULT_PARAMS_V1 15400 B（version=0x13C28；15396/15404 B 实测返回 -9，2026-12-25 E1）
 //   - LatencyMarker 只发 0..5（6=INPUT_SAMPLE 已被 Streamline 标为废弃）。
 //
 // 为什么不 include <Windows.h>/<d3d11.h>：本头被 Dx11FsrBridge.cpp 无条件包含（含 NGX OFF
@@ -344,15 +345,141 @@ static_assert(offsetof(LatencyMarkerParams, frameID) == 8, "frameID must be at o
 static_assert(offsetof(LatencyMarkerParams, markerType) == 16, "markerType must be at offset 16");
 static_assert(kLatencyMarkerParamsVersion == 0x00010058u, "LatencyMarkerParams version must be 0x10058");
 
+// 2026-12-25（NGX Reflex Phase 2，E1 实机 nvapi64.dll 32.0.16.2147 ABI 探测）：
+// NV_LATENCY_RESULT_PARAMS_V1 = 15400 B（0x00013C28）；15396/15404 B 均返回 -9，且成功时驱动会清零输出 version。
+inline constexpr std::size_t kLatencyFrameReportCount = 64;
+
+struct LatencyFrameReport
+{
+    std::uint64_t frameID;
+    std::uint64_t inputSampleTime;
+    std::uint64_t simStartTime;
+    std::uint64_t simEndTime;
+    std::uint64_t renderSubmitStartTime;
+    std::uint64_t renderSubmitEndTime;
+    std::uint64_t presentStartTime;
+    std::uint64_t presentEndTime;
+    std::uint64_t driverStartTime;
+    std::uint64_t driverEndTime;
+    std::uint64_t osRenderQueueStartTime;
+    std::uint64_t osRenderQueueEndTime;
+    std::uint64_t gpuRenderStartTime;
+    std::uint64_t gpuRenderEndTime;
+    std::uint32_t gpuActiveRenderTimeUs;
+    std::uint32_t gpuFrameTimeUs;
+    std::uint8_t rsvd[120];
+};
+
+struct LatencyResultParams
+{
+    std::uint32_t version;
+    LatencyFrameReport frameReport[kLatencyFrameReportCount];
+    std::uint8_t rsvd[32];
+};
+
+inline constexpr std::uint32_t kLatencyResultParamsVersion = sizeof(LatencyResultParams) | (1u << 16);
+
+static_assert(std::is_standard_layout_v<LatencyFrameReport>, "LatencyFrameReport must be standard layout");
+static_assert(std::is_trivially_copyable_v<LatencyFrameReport>, "LatencyFrameReport must be trivially copyable");
+static_assert(sizeof(LatencyFrameReport) == 240, "LatencyFrameReport must be 240 bytes");
+static_assert(offsetof(LatencyFrameReport, frameID) == 0x00, "frameID must be at offset 0x00");
+static_assert(offsetof(LatencyFrameReport, inputSampleTime) == 0x08, "inputSampleTime must be at offset 0x08");
+static_assert(offsetof(LatencyFrameReport, simStartTime) == 0x10, "simStartTime must be at offset 0x10");
+static_assert(offsetof(LatencyFrameReport, simEndTime) == 0x18, "simEndTime must be at offset 0x18");
+static_assert(offsetof(LatencyFrameReport, renderSubmitStartTime) == 0x20,
+              "renderSubmitStartTime must be at offset 0x20");
+static_assert(offsetof(LatencyFrameReport, renderSubmitEndTime) == 0x28,
+              "renderSubmitEndTime must be at offset 0x28");
+static_assert(offsetof(LatencyFrameReport, presentStartTime) == 0x30, "presentStartTime must be at offset 0x30");
+static_assert(offsetof(LatencyFrameReport, presentEndTime) == 0x38, "presentEndTime must be at offset 0x38");
+static_assert(offsetof(LatencyFrameReport, driverStartTime) == 0x40, "driverStartTime must be at offset 0x40");
+static_assert(offsetof(LatencyFrameReport, driverEndTime) == 0x48, "driverEndTime must be at offset 0x48");
+static_assert(offsetof(LatencyFrameReport, osRenderQueueStartTime) == 0x50,
+              "osRenderQueueStartTime must be at offset 0x50");
+static_assert(offsetof(LatencyFrameReport, osRenderQueueEndTime) == 0x58,
+              "osRenderQueueEndTime must be at offset 0x58");
+static_assert(offsetof(LatencyFrameReport, gpuRenderStartTime) == 0x60,
+              "gpuRenderStartTime must be at offset 0x60");
+static_assert(offsetof(LatencyFrameReport, gpuRenderEndTime) == 0x68,
+              "gpuRenderEndTime must be at offset 0x68");
+static_assert(offsetof(LatencyFrameReport, gpuActiveRenderTimeUs) == 0x70,
+              "gpuActiveRenderTimeUs must be at offset 0x70");
+static_assert(offsetof(LatencyFrameReport, gpuFrameTimeUs) == 0x74,
+              "gpuFrameTimeUs must be at offset 0x74");
+static_assert(offsetof(LatencyFrameReport, rsvd) == 0x78, "rsvd must be at offset 0x78");
+
+static_assert(std::is_standard_layout_v<LatencyResultParams>, "LatencyResultParams must be standard layout");
+static_assert(std::is_trivially_copyable_v<LatencyResultParams>, "LatencyResultParams must be trivially copyable");
+static_assert(sizeof(LatencyResultParams) == 15400, "NV_LATENCY_RESULT_PARAMS_V1 must be 15400 bytes");
+static_assert(offsetof(LatencyResultParams, version) == 0, "version must be at offset 0");
+static_assert(offsetof(LatencyResultParams, frameReport) == 8, "frameReport must be at offset 8");
+static_assert(offsetof(LatencyResultParams, rsvd) == 15368, "rsvd must be at offset 15368");
+static_assert(kLatencyResultParamsVersion == 0x00013C28u, "LatencyResultParams version must be 0x13C28");
+
+// 诊断侧 GetLatency 汇总结果（纯函数，无 GPU / Win32 依赖）。
+struct LatencySummary
+{
+    std::size_t valid_count = 0;
+    std::size_t pcl_count = 0;
+    std::uint64_t latest_frame_id = 0;
+    std::uint64_t sim_us = 0;
+    std::uint64_t submit_us = 0;
+    std::uint64_t present_us = 0;
+    std::uint64_t drv_us = 0;
+    std::uint64_t osq_us = 0;
+    std::uint64_t gpu_us = 0;
+    std::uint32_t gpu_active_us = 0;
+    std::uint32_t gpu_frame_us = 0;
+    std::uint64_t pcl_us = 0;
+};
+
+// 安全时间差：起点为 0 或出现非单调 end < start 时归零，防止无符号下溢污染日志。
+inline constexpr std::uint64_t safe_timestamp_diff_us(std::uint64_t end, std::uint64_t start) noexcept
+{
+    return (start != 0 && end >= start) ? (end - start) : 0u;
+}
+
+inline LatencySummary summarize_latency_report(const LatencyResultParams &params) noexcept
+{
+    LatencySummary out {};
+    const LatencyFrameReport *latest = nullptr;
+    for (std::size_t i = 0; i < kLatencyFrameReportCount; ++i)
+    {
+        const LatencyFrameReport &r = params.frameReport[i];
+        if (r.frameID == 0)
+            continue;
+        ++out.valid_count;
+        if (r.simStartTime != 0 && r.gpuRenderEndTime >= r.simStartTime)
+            ++out.pcl_count;
+        if (latest == nullptr || r.frameID >= latest->frameID)
+            latest = &r;
+    }
+    if (latest == nullptr)
+        return out;
+    out.latest_frame_id = latest->frameID;
+    out.sim_us = safe_timestamp_diff_us(latest->simEndTime, latest->simStartTime);
+    out.submit_us = safe_timestamp_diff_us(latest->renderSubmitEndTime, latest->renderSubmitStartTime);
+    out.present_us = safe_timestamp_diff_us(latest->presentEndTime, latest->presentStartTime);
+    out.drv_us = safe_timestamp_diff_us(latest->driverEndTime, latest->driverStartTime);
+    out.osq_us = safe_timestamp_diff_us(latest->osRenderQueueEndTime, latest->osRenderQueueStartTime);
+    out.gpu_us = safe_timestamp_diff_us(latest->gpuRenderEndTime, latest->gpuRenderStartTime);
+    out.gpu_active_us = latest->gpuActiveRenderTimeUs;
+    out.gpu_frame_us = latest->gpuFrameTimeUs;
+    out.pcl_us = safe_timestamp_diff_us(latest->gpuRenderEndTime, latest->simStartTime);
+    return out;
+}
+
 // ---- 帧标记状态机（运行时与单测共用同一份实现）----
-// 2026-12-20（Phase 1）：无游戏 simulation 钩子，upscale 提交点近似发 0/1/2；
-// 每帧 frame_id 从 1 递增，同帧所有标记共用同一个 frame_id。
+// 2026-12-25（NGX Reflex Phase 2）：升级为 Render 线程精准边界：
+// Sleep 成功后立即发 SIMULATION_START(0)，本帧首个 D3D11 RT/DSV/UAV 绑定处发 1,2；
+// 若 Sleep 失败或未开帧，由首个绑定补发 0,1,2，或由 Present 前补齐 0..4 / 1..4。
 struct FrameState
 {
     std::uint64_t frame_id = 0;
     bool in_frame = false;
+    bool sim_started = false;
+    bool render_submit_started = false;
     bool present_pre_done = false;
-    bool upscale_submitted = false;
 };
 
 struct FrameActions
@@ -364,29 +491,65 @@ struct FrameActions
     bool reset_binding = false;
 };
 
-// 超分提交：本帧首次调用开启新帧并返回 0,1,2；同帧多次调用/在 present_pre 之后调用不再重复发。
-inline FrameActions frame_upscale_submit(FrameState &state) noexcept
+// Sleep 成功后立即开帧发 SIMULATION_START(0)；若已在帧内则 no-op。
+inline FrameActions frame_sim_start_after_sleep(FrameState &state) noexcept
+{
+    FrameActions out {};
+    out.frame_id = state.frame_id;
+    if (state.in_frame)
+        return out;
+    ++state.frame_id;
+    state.in_frame = true;
+    state.sim_started = true;
+    state.render_submit_started = false;
+    state.present_pre_done = false;
+    out.frame_id = state.frame_id;
+    out.markers[0] = LatencyMarker::SimulationStart;
+    out.marker_count = 1;
+    return out;
+}
+
+// 渲染提交起点（首 RT/DSV/UAV 绑定，或跳过 OMSetRenderTargets* 时的 upscale 兜底）：
+// 已开帧且 sim_started 则发 1,2；未开帧则发 0,1,2；同帧重复或在 present_pre 之后 no-op。
+inline FrameActions frame_render_submit_start(FrameState &state) noexcept
 {
     FrameActions out {};
     if (!state.in_frame)
     {
         ++state.frame_id;
         state.in_frame = true;
+        state.sim_started = false;
+        state.render_submit_started = false;
         state.present_pre_done = false;
-        state.upscale_submitted = false;
     }
     out.frame_id = state.frame_id;
-    if (state.present_pre_done || state.upscale_submitted)
+    if (state.present_pre_done || state.render_submit_started)
         return out;
-    state.upscale_submitted = true;
-    out.markers[0] = LatencyMarker::SimulationStart;
-    out.markers[1] = LatencyMarker::SimulationEnd;
-    out.markers[2] = LatencyMarker::RenderSubmitStart;
-    out.marker_count = 3;
+    state.render_submit_started = true;
+    if (state.sim_started)
+    {
+        out.markers[0] = LatencyMarker::SimulationEnd;
+        out.markers[1] = LatencyMarker::RenderSubmitStart;
+        out.marker_count = 2;
+    }
+    else
+    {
+        state.sim_started = true;
+        out.markers[0] = LatencyMarker::SimulationStart;
+        out.markers[1] = LatencyMarker::SimulationEnd;
+        out.markers[2] = LatencyMarker::RenderSubmitStart;
+        out.marker_count = 3;
+    }
     return out;
 }
 
-// Present 前：已有 upscale 提交则只补 3,4；否则补发 0,1,2,3,4。
+// 超分提交兜底：委托 frame_render_submit_start，避免与首 RT 绑定双份状态逻辑漂移。
+inline FrameActions frame_upscale_submit(FrameState &state) noexcept
+{
+    return frame_render_submit_start(state);
+}
+
+// Present 前：已有 render_submit_started 发 3,4；仅 sim_started 发 1,2,3,4；未开帧补发 0,1,2,3,4。
 inline FrameActions frame_present_pre(FrameState &state) noexcept
 {
     FrameActions out {};
@@ -394,21 +557,33 @@ inline FrameActions frame_present_pre(FrameState &state) noexcept
     {
         ++state.frame_id;
         state.in_frame = true;
+        state.sim_started = false;
+        state.render_submit_started = false;
         state.present_pre_done = false;
-        state.upscale_submitted = false;
     }
     out.frame_id = state.frame_id;
     if (state.present_pre_done)
         return out;
     state.present_pre_done = true;
-    if (state.upscale_submitted)
+    if (state.render_submit_started)
     {
         out.markers[0] = LatencyMarker::RenderSubmitEnd;
         out.markers[1] = LatencyMarker::PresentStart;
         out.marker_count = 2;
     }
+    else if (state.sim_started)
+    {
+        state.render_submit_started = true;
+        out.markers[0] = LatencyMarker::SimulationEnd;
+        out.markers[1] = LatencyMarker::RenderSubmitStart;
+        out.markers[2] = LatencyMarker::RenderSubmitEnd;
+        out.markers[3] = LatencyMarker::PresentStart;
+        out.marker_count = 4;
+    }
     else
     {
+        state.sim_started = true;
+        state.render_submit_started = true;
         out.markers[0] = LatencyMarker::SimulationStart;
         out.markers[1] = LatencyMarker::SimulationEnd;
         out.markers[2] = LatencyMarker::RenderSubmitStart;
@@ -430,8 +605,9 @@ inline FrameActions frame_present_post(FrameState &state, std::int32_t present_h
     out.marker_count = 1;
     out.should_sleep = present_hr >= 0;
     state.in_frame = false;
+    state.sim_started = false;
+    state.render_submit_started = false;
     state.present_pre_done = false;
-    state.upscale_submitted = false;
     return out;
 }
 
@@ -442,8 +618,9 @@ inline FrameActions frame_reset_binding(FrameState &state) noexcept
     out.frame_id = state.frame_id;
     out.reset_binding = true;
     state.in_frame = false;
+    state.sim_started = false;
+    state.render_submit_started = false;
     state.present_pre_done = false;
-    state.upscale_submitted = false;
     return out;
 }
 
@@ -514,6 +691,9 @@ void set_yielded() noexcept;
 // （代理交换链路径传入 ID3D12Device*）；为空时从 swapchain 依次探测 D3D11 / D3D12 设备。
 void on_present_pre(void *swapchain, void *explicit_device = nullptr) noexcept;
 void on_present_post(void *swapchain, std::int32_t present_hr) noexcept;
+// 2026-12-25（NGX Reflex Phase 2）：本帧首个 D3D11 RT/DSV/UAV 绑定处触发提交起点；
+// on_upscale_submit() 直接委托给它，作为跳过 OMSetRenderTargets* 帧的兜底。
+void on_render_submit_start() noexcept;
 void on_upscale_submit() noexcept;
 void on_resize(void *swapchain) noexcept;
 
