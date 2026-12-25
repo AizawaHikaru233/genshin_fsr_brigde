@@ -249,6 +249,10 @@ std::atomic<bool> g_pool_share_failed { false };
 // 热路径仅读原子，避免持锁判据。
 std::atomic<bool> g_user_fg_enabled { false };
 std::atomic<bool> g_upscaler_paused { false };
+// 2026-12-25（Reflex Boost 热切）：分离目标值与驱动已生效值，仅 eOk 时更新后者。
+std::atomic<bool> g_reflex_boost { false };
+std::atomic<bool> g_applied_reflex_boost { false };
+std::atomic<bool> g_reflex_opts_dirty { false };
 // 2026-12-25（OSD/FPS 浮窗 FG 呈现帧率检测）：缓存最近一次有效 3D FG 呈现倍率（钳制到 [1, 6]），
 // 热路径仅做一次无锁原子读，不在 Present 上增加 slDLSSGGetState 调用。
 std::atomic<std::uint32_t> g_last_presented_frames { 1u };
@@ -410,6 +414,13 @@ std::atomic<bool> g_sdr_ui_phase_active { false };
 std::atomic<bool> g_sdr_ui_bb_bound { false };
 std::atomic<bool> g_sdr_ui_extract_skip { false };
 
+// 2026-12-26（SDR RTV 16 槽指针缓存，对齐 D3D12SwapChainProxy）：
+// 仅单渲染线程 immediate context 访问 g_sdr_rtv_bb_cache（多设备风险同 g_sdr_ui_bb_bound）；
+// 残余 ABA 边界：若非 BB RTV 复用为同一 backbuffer_tex 的新 BB RTV（假阴性）或相反（假阳性），
+// 会短暂失配直至后缓冲指针变化或下次生命周期重置。
+SdrRtvBbCache g_sdr_rtv_bb_cache {};
+std::atomic<bool> g_sdr_rtv_cache_clear_req { false };
+
 // SDR 独立提取 CS 与清 Alpha 管线状态（均由叶子锁 g_uialpha_mutex 保护）。
 ComPtr<ID3D11ComputeShader> g_sdr_uialpha_cs;
 bool g_sdr_uialpha_hlsl_compile_failed = false;
@@ -534,6 +545,8 @@ void reset_uialpha_device_locked(ID3D11Device *new_dev, SdrDetachedResources &de
     g_uialpha_frame_ready = false;
     ++g_uialpha_generation;
     ++g_sdr_shadow_gen;
+    // 2026-12-26：勿在锁内直接调 clear()，由渲染线程消费清空请求以保持单线程访问前提。
+    g_sdr_rtv_cache_clear_req.store(true, std::memory_order_release);
 }
 
 bool sdr_blend_desc_equal(const D3D11_BLEND_DESC &a, const D3D11_BLEND_DESC &b) noexcept
@@ -1380,6 +1393,27 @@ __declspec(noinline) static sl::Result se_sl_reflex_set_options(
     {
         return sl::Result::eErrorExceptionHandler;
     }
+}
+
+bool apply_sl_reflex_options(bool boost, const char *log_tag) noexcept
+{
+    if (g_feature_fns.reflex_set_options == nullptr)
+        return false;
+    sl::ReflexOptions ropt {};
+    ropt.mode = boost ? sl::ReflexMode::eLowLatencyWithBoost : sl::ReflexMode::eLowLatency;
+    ropt.frameLimitUs = 0;
+    ropt.useMarkersToOptimize = false;
+    const sl::Result rr = se_sl_reflex_set_options(g_feature_fns.reflex_set_options, &ropt);
+    if (rr == sl::Result::eOk)
+    {
+        g_applied_reflex_boost.store(boost, std::memory_order_release);
+        log_msg(3, std::string("ngx_dlssg ") + log_tag +
+                       (boost ? " mode=boost res=0" : " mode=on res=0"));
+        return true;
+    }
+    log_msg(2, std::string("ngx_dlssg ") + log_tag + "_failed res=" +
+                   std::to_string(static_cast<int>(rr)));
+    return false;
 }
 
 __declspec(noinline) static sl::Result se_sl_reflex_sleep(
@@ -5024,6 +5058,9 @@ bool get_or_create_sdr_shadow_blend(ID3D11Device *dev, const D3D11_BLEND_DESC &o
 void reset_sdr_uialpha_state(bool reset_shader = false, bool clear_bb_srv = true) noexcept
 {
     g_sdr_ui_blit_armed.store(false, std::memory_order_release);
+    // 2026-12-26：仅在 clear_bb_srv=true（生命周期/重置边界）清空，保留 on_upscale_submit(false,false) 跨帧命中。
+    if (clear_bb_srv)
+        g_sdr_rtv_cache_clear_req.store(true, std::memory_order_release);
     g_sdr_ui_phase_active.store(false, std::memory_order_release);
     g_sdr_ui_bb_bound.store(false, std::memory_order_release);
     g_sdr_ui_extract_skip.store(false, std::memory_order_release);
@@ -5571,6 +5608,19 @@ void set_upscaler_paused(bool paused) noexcept
         clear_dlssg_transient_frame_state_unlocked();
 }
 
+void set_reflex_boost(bool boost) noexcept
+{
+    if (g_reflex_boost.exchange(boost, std::memory_order_acq_rel) != boost)
+        g_reflex_opts_dirty.store(true, std::memory_order_release);
+}
+
+bool is_reflex_boost() noexcept
+{
+    return g_sl_features_ready.load(std::memory_order_acquire)
+               ? g_applied_reflex_boost.load(std::memory_order_acquire)
+               : g_reflex_boost.load(std::memory_order_acquire);
+}
+
 // 2026-12-24（重叠期 passthrough 输出备选）：无锁早退；仅活跃期持叶子锁记录同帧备选输出纹理。
 // 不检查 g_ui_capture_armed/g_sdr_ui_blit_armed：同帧绘制顺序可能 passthrough 先于 on_upscale_submit 武装。
 void note_passthrough_output(const void *output_tex) noexcept
@@ -5822,6 +5872,7 @@ bool init_streamline_swapchain(void *native_factory, void *native_d12, const voi
         }
         g_sl_d3d_device.store(native_d12, std::memory_order_release);
         g_sl_features_ready.store(false, std::memory_order_release);
+        g_applied_reflex_boost.store(false, std::memory_order_release);
         // 2026-12-21（P5）：D3D 设备重绑 → 选项缓存与采样门控全量失效（不持叶子锁）。
         {
             std::lock_guard<std::mutex> lock(g_control_mutex);
@@ -5834,20 +5885,11 @@ bool init_streamline_swapchain(void *native_factory, void *native_d12, const voi
             return false;
         }
 
-        // 2026-12-20（Stage B）：Reflex 选项固定 eLowLatency（DLSS-G Phase 1 无 boost 模式）、
-        // frameLimitUs=0、useMarkersToOptimize=false。失败仅告警不阻断（状态查询会如实上报）。
-        sl::ReflexOptions ropt {};
-        const bool boost = false;
-        ropt.mode = boost ? sl::ReflexMode::eLowLatencyWithBoost : sl::ReflexMode::eLowLatency;
-        ropt.frameLimitUs = 0;
-        ropt.useMarkersToOptimize = false;
-        const sl::Result rr = se_sl_reflex_set_options(g_feature_fns.reflex_set_options, &ropt);
-        if (rr != sl::Result::eOk)
-        {
-            NGX_DLSSG_LOG_ONCE(2, dlssg_reflex_opts_failed,
-                               std::string("ngx_dlssg reflex_opts_failed res=") +
-                                   std::to_string(static_cast<int>(rr)));
-        }
+        // 2026-12-25（Reflex Boost 热切）：先清脏再读目标，避免建链与热切并发时丢更新。
+        // frameLimitUs=0、useMarkersToOptimize=false；失败仅告警不阻断。
+        (void)g_reflex_opts_dirty.exchange(false, std::memory_order_acq_rel);
+        const bool boost = g_reflex_boost.load(std::memory_order_acquire);
+        (void)apply_sl_reflex_options(boost, "reflex_opts");
         g_sl_features_ready.store(true, std::memory_order_release);
     }
 
@@ -7599,13 +7641,34 @@ void on_sdr_om_set_render_targets(void *context, std::uint32_t count, void *cons
         context == nullptr || backbuffer_tex == nullptr)
         return;
 
+    // 2026-12-26：在早退守卫后、rtv0 判空前消费异步清空请求，避免退出/非 UI 阶段误触缓存。
+    if (g_sdr_rtv_cache_clear_req.load(std::memory_order_acquire) &&
+        g_sdr_rtv_cache_clear_req.exchange(false, std::memory_order_acq_rel))
+        g_sdr_rtv_bb_cache.clear();
+
     bool is_bb = false;
     if (count > 0u && rtvs != nullptr && rtvs[0] != nullptr)
     {
-        ID3D11RenderTargetView *rtv0 = static_cast<ID3D11RenderTargetView *>(rtvs[0]);
-        ComPtr<ID3D11Resource> res;
-        rtv0->GetResource(res.GetAddressOf());
-        is_bb = (res && res.Get() == backbuffer_tex);
+        const SdrRtvBbCache::Lookup hit = g_sdr_rtv_bb_cache.lookup(backbuffer_tex, rtvs[0]);
+        if (hit == SdrRtvBbCache::Lookup::HitBb)
+        {
+            is_bb = true;
+        }
+        else if (hit == SdrRtvBbCache::Lookup::HitNonBb)
+        {
+            is_bb = false;
+        }
+        else
+        {
+            ID3D11RenderTargetView *rtv0 = static_cast<ID3D11RenderTargetView *>(rtvs[0]);
+            ComPtr<ID3D11Resource> res;
+            rtv0->GetResource(res.GetAddressOf());
+            if (res)
+            {
+                is_bb = (res.Get() == backbuffer_tex);
+                g_sdr_rtv_bb_cache.record(backbuffer_tex, rtvs[0], is_bb);
+            }
+        }
     }
 
     const bool prev_bb = g_sdr_ui_bb_bound.exchange(is_bb, std::memory_order_acq_rel);
@@ -7974,6 +8037,17 @@ void on_present_pre(void *proxy_swapchain) noexcept
     {
         g_last_presented_frames.store(1u, std::memory_order_release);
         return;
+    }
+
+    // 2026-12-25（Reflex Boost 热切）：未热切时仅 1 次 acquire 读；
+    // 置于无 token 早退之前，确保非 3D 帧/菜单界面同样即时生效，且不持 g_control_mutex 调 Streamline。
+    if (g_reflex_opts_dirty.load(std::memory_order_acquire) &&
+        g_sl_features_ready.load(std::memory_order_acquire) &&
+        g_reflex_opts_dirty.exchange(false, std::memory_order_acq_rel))
+    {
+        const bool want_boost = g_reflex_boost.load(std::memory_order_acquire);
+        if (want_boost != g_applied_reflex_boost.load(std::memory_order_acquire))
+            (void)apply_sl_reflex_options(want_boost, "live_reflex_opts");
     }
 
     PresentPreActions act {};
@@ -9064,6 +9138,8 @@ void detach_on_process_exit() noexcept
     g_exiting.store(true, std::memory_order_release);
     g_active.store(false, std::memory_order_release);
     g_upscaler_paused.store(false, std::memory_order_release);
+    g_reflex_opts_dirty.store(false, std::memory_order_release);
+    g_applied_reflex_boost.store(false, std::memory_order_release);
     g_last_presented_frames.store(1u, std::memory_order_release);
     g_did_cloth_repair_this_frame.store(false, std::memory_order_release);
 
@@ -9173,6 +9249,8 @@ void detach_on_process_exit() noexcept
 #endif
     g_ui_capture_armed.store(false, std::memory_order_release);
     g_sdr_ui_blit_armed.store(false, std::memory_order_release);
+    // 2026-12-26：置于 try_to_lock 块外且早于 g_sdr_ui_phase_active 清零。
+    g_sdr_rtv_cache_clear_req.store(true, std::memory_order_release);
     g_sdr_ui_phase_active.store(false, std::memory_order_release);
     g_sdr_ui_bb_bound.store(false, std::memory_order_release);
     g_sdr_ui_extract_skip.store(false, std::memory_order_release);
@@ -9235,10 +9313,14 @@ void shutdown_streamline_before_exit() noexcept
     g_exiting.store(true, std::memory_order_release);
     g_active.store(false, std::memory_order_release);
     g_upscaler_paused.store(false, std::memory_order_release);
+    g_reflex_opts_dirty.store(false, std::memory_order_release);
+    g_applied_reflex_boost.store(false, std::memory_order_release);
     g_last_presented_frames.store(1u, std::memory_order_release);
     g_did_cloth_repair_this_frame.store(false, std::memory_order_release);
     g_ui_capture_armed.store(false, std::memory_order_release);
     g_sdr_ui_blit_armed.store(false, std::memory_order_release);
+    // 2026-12-26：Streamline 关停边界同步置位缓存清空请求，早于 g_sdr_ui_phase_active 清零。
+    g_sdr_rtv_cache_clear_req.store(true, std::memory_order_release);
     g_sdr_ui_phase_active.store(false, std::memory_order_release);
     g_sdr_ui_bb_bound.store(false, std::memory_order_release);
     g_sdr_ui_extract_skip.store(false, std::memory_order_release);

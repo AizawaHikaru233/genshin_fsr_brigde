@@ -2151,6 +2151,105 @@ inline constexpr std::uint32_t clamp_presented_frames(std::uint32_t raw) noexcep
     return raw < 1u ? 1u : (raw > 6u ? 6u : raw);
 }
 
+// 2026-12-26（SDR RTV 16 槽指针缓存，对齐 D3D12SwapChainProxy）：
+// 纯逻辑、零 <array>/Win32/D3D 依赖，供运行期（NgxDlssG.cpp）与单测（NgxDlssGTest.cpp）共用。
+// 命中时跳过 on_sdr_om_set_render_targets() 中每帧的 ID3D11RenderTargetView::GetResource 调用。
+struct SdrRtvBbCache
+{
+    static constexpr std::size_t kBbSlots = 2u;
+    static constexpr std::size_t kNonBbSlots = 16u;
+
+    enum class Lookup : std::uint8_t
+    {
+        Miss = 0,
+        HitBb = 1,
+        HitNonBb = 2,
+    };
+
+    const void *bb_tex = nullptr;
+    const void *bb_rtvs[kBbSlots] {};
+    std::uint32_t bb_cursor = 0u;
+    const void *non_bb_rtvs[kNonBbSlots] {};
+    std::uint32_t non_bb_cursor = 0u;
+
+    void clear() noexcept
+    {
+        bb_tex = nullptr;
+        for (std::size_t i = 0; i < kBbSlots; ++i)
+            bb_rtvs[i] = nullptr;
+        bb_cursor = 0u;
+        for (std::size_t i = 0; i < kNonBbSlots; ++i)
+            non_bb_rtvs[i] = nullptr;
+        non_bb_cursor = 0u;
+    }
+
+    Lookup lookup(const void *cur_bb_tex, const void *rtv0) noexcept
+    {
+        // 解绑 RTV（nullptr）不能清空整表，否则 UI 阶段穿插 Clear/Unbind 会让跨帧缓存失效。
+        if (rtv0 == nullptr)
+            return Lookup::Miss;
+        if (cur_bb_tex == nullptr || cur_bb_tex != bb_tex)
+        {
+            clear();
+            if (cur_bb_tex != nullptr)
+                bb_tex = cur_bb_tex;
+            return Lookup::Miss;
+        }
+        for (std::size_t i = 0; i < kBbSlots; ++i)
+        {
+            if (bb_rtvs[i] == rtv0)
+                return Lookup::HitBb;
+        }
+        for (std::size_t i = 0; i < kNonBbSlots; ++i)
+        {
+            if (non_bb_rtvs[i] == rtv0)
+                return Lookup::HitNonBb;
+        }
+        return Lookup::Miss;
+    }
+
+    void record(const void *cur_bb_tex, const void *rtv0, bool is_bb) noexcept
+    {
+        if (cur_bb_tex == nullptr || rtv0 == nullptr)
+            return;
+        if (cur_bb_tex != bb_tex)
+        {
+            clear();
+            bb_tex = cur_bb_tex;
+        }
+        if (is_bb)
+        {
+            for (std::size_t i = 0; i < kNonBbSlots; ++i)
+            {
+                if (non_bb_rtvs[i] == rtv0)
+                    non_bb_rtvs[i] = nullptr;
+            }
+            for (std::size_t i = 0; i < kBbSlots; ++i)
+            {
+                if (bb_rtvs[i] == rtv0)
+                    return;
+            }
+            bb_rtvs[bb_cursor] = rtv0;
+            bb_cursor = (bb_cursor + 1u) % static_cast<std::uint32_t>(kBbSlots);
+        }
+        else
+        {
+            for (std::size_t i = 0; i < kBbSlots; ++i)
+            {
+                if (bb_rtvs[i] == rtv0)
+                    bb_rtvs[i] = nullptr;
+            }
+            for (std::size_t i = 0; i < kNonBbSlots; ++i)
+            {
+                if (non_bb_rtvs[i] == rtv0)
+                    return;
+            }
+            non_bb_rtvs[non_bb_cursor] = rtv0;
+            non_bb_cursor = (non_bb_cursor + 1u) % static_cast<std::uint32_t>(kNonBbSlots);
+        }
+    }
+};
+
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
 
 using Microsoft::WRL::ComPtr;
@@ -2190,6 +2289,9 @@ bool is_runtime_active() noexcept;
 bool is_upscaler_paused() noexcept;
 std::uint32_t last_presented_frames() noexcept;
 void set_upscaler_paused(bool paused) noexcept;
+// 2026-12-25（Reflex Boost 热切）：记录目标 Boost 模式并置脏，由建链或下一帧 Present 前安全下发。
+void set_reflex_boost(bool boost) noexcept;
+bool is_reflex_boost() noexcept;
 
 // ---- 运行期回调解耦（不依赖其他模块符号）----
 using PoolExportFn = bool (*)(void *user, void *snapshot_out);

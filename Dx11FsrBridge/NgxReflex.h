@@ -35,6 +35,13 @@ enum class Mode : std::uint8_t
     Boost = 2,
 };
 
+// 2026-12-25（Reflex Boost 热切）：仅允许 On ↔ Boost 运行期热切换，Off 涉及钩子安装需重启。
+inline constexpr bool can_hot_switch_boost(Mode cur, Mode target) noexcept
+{
+    return (cur == Mode::On || cur == Mode::Boost) &&
+           (target == Mode::On || target == Mode::Boost);
+}
+
 struct ModeParseResult
 {
     Mode mode = Mode::Off;
@@ -683,6 +690,9 @@ using ConflictProbeFn = ConflictProbe (*)();
 
 void set_mode(Mode mode) noexcept;
 bool requested() noexcept;
+bool is_armed() noexcept;
+bool is_boost_active() noexcept;
+bool set_boost_live(bool boost) noexcept;
 void set_conflict_probe(ConflictProbeFn probe) noexcept;
 // 2026-12-20（Stage B）：DLSS-G（Streamline）激活接管后让 NgxReflex 退让（幂等、可在锁外调用）。
 void set_yielded() noexcept;

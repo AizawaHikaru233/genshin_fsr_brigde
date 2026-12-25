@@ -522,10 +522,24 @@ inline bool float_near(float a, float b) noexcept
     return std::fabs(a - b) < 0.005f;
 }
 
+// 2026-12-25（Reflex Boost 热切）：仅当已武装 Reflex 且前后均为 On(1)/Boost(2) 时无需重启。
+inline constexpr bool low_latency_change_needs_restart(int saved_ll, int cur_ll,
+                                                       bool reflex_hot_ok) noexcept
+{
+    if (saved_ll == cur_ll)
+        return false;
+    if (reflex_hot_ok &&
+        (saved_ll == 1 || saved_ll == 2) &&
+        (cur_ll == 1 || cur_ll == 2))
+        return false;
+    return true;
+}
+
 inline bool has_restart_changes(const EditableConfig &saved, const EditableConfig &cur,
                                 bool upscale_hot_ok = true,
                                 bool fg_hot_ok = false,
-                                bool fg_is_streamline = false) noexcept
+                                bool fg_is_streamline = false,
+                                bool reflex_hot_ok = false) noexcept
 {
     const bool upscale_needs_restart = (!upscale_hot_ok) && (saved.fb_upscale != cur.fb_upscale);
     const bool fg_toggle_needs_restart = (!fg_hot_ok) && (saved.fb_frame_gen != cur.fb_frame_gen);
@@ -538,7 +552,7 @@ inline bool has_restart_changes(const EditableConfig &saved, const EditableConfi
            saved.ngx_feature_dir != cur.ngx_feature_dir ||
            saved.ffx_frame_gen_hudless != cur.ffx_frame_gen_hudless ||
            saved.ffx_fg_direct_dispatch != cur.ffx_fg_direct_dispatch ||
-           saved.fb_low_latency != cur.fb_low_latency ||
+           low_latency_change_needs_restart(saved.fb_low_latency, cur.fb_low_latency, reflex_hot_ok) ||
            saved.fb_low_latency_backend != cur.fb_low_latency_backend ||
            saved.fb_pq_chain != cur.fb_pq_chain ||
            saved.fb_transparent_jitter != cur.fb_transparent_jitter;
@@ -612,6 +626,7 @@ struct RuntimeSnapshot
     bool upscale_hot_toggleable = true;
     bool fg_hot_toggleable = false;
     bool fg_is_streamline = false;
+    bool reflex_boost_hot_toggleable = false;
     bool optiscaler_present = false;
     bool reshade_present = false;
     std::vector<ModelVersionOption> ffx_sr_options;

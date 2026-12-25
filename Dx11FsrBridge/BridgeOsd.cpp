@@ -750,7 +750,10 @@ void save_config_to_ini_locked()
         DWORD written = 0;
         WriteFile(out, updated.data(), static_cast<DWORD>(updated.size()), &written, nullptr);
         CloseHandle(out);
-        const bool had_restart = has_restart_changes(g_saved_cfg, g_cfg);
+        const bool had_restart = has_restart_changes(
+            g_saved_cfg, g_cfg,
+            g_rt.upscale_hot_toggleable, g_rt.fg_hot_toggleable, g_rt.fg_is_streamline,
+            g_rt.reflex_boost_hot_toggleable);
         g_saved_cfg = g_cfg;
         ++g_save_count;
         g_save_msg = had_restart
@@ -1418,7 +1421,10 @@ void draw_single_page_body()
                             &g_cfg.ffx_frame_gen_hudless);
 
         ImGui::SetNextItemWidth(combo_w);
-        ImGui::Combo(tr("低延迟模式 (重启)", "Low Latency (Restart)"), &g_cfg.fb_low_latency,
+        ImGui::Combo(g_rt.reflex_boost_hot_toggleable
+                         ? tr("低延迟模式 (On/Boost 热切)", "Low Latency (On/Boost Live)")
+                         : tr("低延迟模式 (重启)", "Low Latency (Restart)"),
+                     &g_cfg.fb_low_latency,
                      (g_lang == Language::Zh) ? ll_zh : ll_en, 3);
         ImGui::SetNextItemWidth(combo_w);
         ImGui::Combo(tr("低延迟后端 (重启)", "LL Backend (Restart)"), &g_cfg.fb_low_latency_backend,
@@ -1499,7 +1505,8 @@ void build_menu_window_locked(std::uint32_t width, std::uint32_t height)
         const bool dirty_save = has_any_changes(g_saved_cfg, g_cfg);
         const bool dirty_restart = has_restart_changes(
             g_saved_cfg, g_cfg,
-            g_rt.upscale_hot_toggleable, g_rt.fg_hot_toggleable, g_rt.fg_is_streamline);
+            g_rt.upscale_hot_toggleable, g_rt.fg_hot_toggleable, g_rt.fg_is_streamline,
+            g_rt.reflex_boost_hot_toggleable);
 
         if (now < g_save_msg_until && !g_save_msg.empty())
         {
@@ -1541,7 +1548,8 @@ void build_menu_window_locked(std::uint32_t width, std::uint32_t height)
         {
             const bool need_restart_part = has_restart_changes(
                 g_applied_cfg, g_cfg,
-                g_rt.upscale_hot_toggleable, g_rt.fg_hot_toggleable, g_rt.fg_is_streamline);
+                g_rt.upscale_hot_toggleable, g_rt.fg_hot_toggleable, g_rt.fg_is_streamline,
+                g_rt.reflex_boost_hot_toggleable);
             apply_live_cb_locked();
             // 2026-12-25：立即刷新运行态，若超分/FG 不匹配导致退让，则自动取消勾选并同步 g_applied_cfg
             // （不改动 g_saved_cfg），避免切回原超分后自动恢复帧生成。

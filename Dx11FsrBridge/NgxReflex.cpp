@@ -235,6 +235,7 @@ ComPtr<IUnknown> g_device;         // 仅持 g_mutex 访问；退出时无锁 De
 FrameState g_frame;                // 仅持 g_mutex 访问
 LatchState g_latch;                // 仅持 g_mutex 访问
 bool g_sleep_mode_enabled = false; // 仅持 g_mutex 访问
+bool g_sleep_reapply_pending = false; // 仅持 g_mutex 访问：跨设备重绑后强制重下发 SleepMode
 
 std::atomic<const void *> g_bound_swapchain { nullptr };
 std::atomic<ConflictProbeFn> g_conflict_probe { nullptr };
@@ -245,6 +246,9 @@ std::atomic<bool> g_yielded { false };
 std::atomic<bool> g_activation_claimed { false };
 std::atomic<bool> g_rebind_needed { false };
 std::atomic<bool> g_exiting { false };
+// 2026-12-25（Reflex Boost 热切）：分离脏位与驱动已生效 Boost，未热切时热路径仅 1 次 acquire 读。
+std::atomic<bool> g_sleep_mode_dirty { false };
+std::atomic<bool> g_applied_boost { false };
 // 2026-12-25（NGX Reflex Phase 2）：Render 线程首 RT/DSV/UAV 绑定快出口与线程归属过滤。
 // 仅 Present/Render 线程可消费 g_render_submit_pending，跨线程绝不清零，避免吞掉本帧起点。
 std::atomic<bool> g_render_submit_pending { false };
@@ -493,6 +497,8 @@ bool try_arm(void *swapchain, void *explicit_device)
     }
 
     // 5) 开启低延迟模式（状态锁外）：minimumIntervalUs 固定 0（Phase 1 不做帧率上限）。
+    // 2026-12-25（Reflex Boost 热切）：先清脏再读 g_mode，避免武装与热切并发丢更新。
+    (void)g_sleep_mode_dirty.exchange(false, std::memory_order_acq_rel);
     const int mode_value = g_mode.load(std::memory_order_acquire);
     const bool boost = mode_value == static_cast<int>(Mode::Boost);
     SleepModeParams enable {};
@@ -548,6 +554,8 @@ bool try_arm(void *swapchain, void *explicit_device)
             g_frame = FrameState {};
             g_latch = LatchState {};
             g_sleep_mode_enabled = true;
+            g_sleep_reapply_pending = false;
+            g_applied_boost.store(boost, std::memory_order_release);
             g_rebind_needed.store(false, std::memory_order_release);
             // 2026-12-25（NGX Reflex Phase 2）：在 g_armed=true 之前写入 Present 线程与待发起点标志。
             g_present_thread_id.store(GetCurrentThreadId(), std::memory_order_release);
@@ -597,6 +605,9 @@ bool rebind_device(void *swapchain, void *explicit_device)
             {
                 const LatchDecision decision = latch_disable(g_latch);
                 g_armed.store(false, std::memory_order_release);
+                g_sleep_mode_dirty.store(false, std::memory_order_release);
+                g_applied_boost.store(false, std::memory_order_release);
+                g_sleep_reapply_pending = false;
                 g_render_submit_pending.store(false, std::memory_order_release);
                 g_present_thread_id.store(0, std::memory_order_release);
                 if (decision.newly_disabled)
@@ -631,6 +642,11 @@ bool rebind_device(void *swapchain, void *explicit_device)
             g_device = next; // 新设备成功后才替换，旧引用不提前释放且在锁外析构
             g_bound_swapchain.store(swapchain, std::memory_order_release);
             g_rebind_needed.store(false, std::memory_order_release);
+            if (g_sleep_mode_enabled && old_device.Get() != next.Get())
+            {
+                g_sleep_reapply_pending = true;
+                g_sleep_mode_dirty.store(true, std::memory_order_release);
+            }
             g_render_submit_pending.store(false, std::memory_order_release);
             g_present_thread_id.store(GetCurrentThreadId(), std::memory_order_release);
             (void)frame_reset_binding(g_frame);
@@ -668,6 +684,9 @@ void latch_disable_locked(FailurePlan &plan, const char *reason, int rc, unsigne
 {
     const LatchDecision decision = latch_disable(g_latch);
     g_armed.store(false, std::memory_order_release);
+    g_sleep_mode_dirty.store(false, std::memory_order_release);
+    g_applied_boost.store(false, std::memory_order_release);
+    g_sleep_reapply_pending = false;
     g_render_submit_pending.store(false, std::memory_order_release);
     g_present_thread_id.store(0, std::memory_order_release);
     if (decision.newly_disabled)
@@ -699,6 +718,41 @@ bool requested() noexcept
     return g_mode.load(std::memory_order_acquire) != static_cast<int>(Mode::Off);
 }
 
+bool is_armed() noexcept
+{
+    return g_armed.load(std::memory_order_acquire) &&
+           !g_yielded.load(std::memory_order_acquire) &&
+           !g_disabled.load(std::memory_order_acquire) &&
+           !g_exiting.load(std::memory_order_acquire);
+}
+
+bool is_boost_active() noexcept
+{
+    return is_armed() && g_applied_boost.load(std::memory_order_acquire);
+}
+
+bool set_boost_live(bool boost) noexcept
+{
+    if (!is_armed())
+        return false;
+    const Mode target_mode = boost ? Mode::Boost : Mode::On;
+    const int target = static_cast<int>(target_mode);
+    int cur = g_mode.load(std::memory_order_acquire);
+    for (;;)
+    {
+        if (!can_hot_switch_boost(static_cast<Mode>(cur), target_mode))
+            return false;
+        if (cur == target)
+            return true;
+        if (g_mode.compare_exchange_weak(cur, target, std::memory_order_acq_rel,
+                                         std::memory_order_acquire))
+        {
+            g_sleep_mode_dirty.store(true, std::memory_order_release);
+            return true;
+        }
+    }
+}
+
 void set_conflict_probe(ConflictProbeFn probe) noexcept
 {
     g_conflict_probe.store(probe, std::memory_order_release);
@@ -719,6 +773,9 @@ void set_yielded() noexcept
     FailurePlan plan {};
     {
         std::lock_guard lock(g_mutex);
+        g_sleep_mode_dirty.store(false, std::memory_order_release);
+        g_applied_boost.store(false, std::memory_order_release);
+        g_sleep_reapply_pending = false;
         g_render_submit_pending.store(false, std::memory_order_release);
         g_present_thread_id.store(0, std::memory_order_release);
         if (g_armed.load(std::memory_order_relaxed) &&
@@ -827,6 +884,92 @@ void on_present_pre(void *swapchain, void *explicit_device) noexcept
     {
         if (!rebind_device(swapchain, explicit_device))
             return;
+    }
+
+    // 2026-12-25（Reflex Boost 热切）：未热切时仅 1 次 acquire 读；
+    // 锁外调用 SetSleepMode，失败回滚 g_mode 且不锁存 disabled。
+    if (g_sleep_mode_dirty.load(std::memory_order_acquire) &&
+        g_sleep_mode_dirty.exchange(false, std::memory_order_acq_rel))
+    {
+        ComPtr<IUnknown> dev;
+        PFN_NvAPI_D3D_SetSleepMode set_fn = nullptr;
+        Mode mode_val = Mode::Off;
+        bool applied = false;
+        bool need_apply = false;
+        {
+            std::lock_guard lock(g_mutex);
+            if (g_armed.load(std::memory_order_relaxed) &&
+                !g_exiting.load(std::memory_order_relaxed) &&
+                !g_yielded.load(std::memory_order_relaxed) &&
+                g_device && g_api.set_sleep_mode != nullptr)
+            {
+                mode_val = static_cast<Mode>(g_mode.load(std::memory_order_acquire));
+                applied = g_applied_boost.load(std::memory_order_acquire);
+                const bool reapply = g_sleep_reapply_pending;
+                g_sleep_reapply_pending = false;
+                if (mode_val == Mode::On || mode_val == Mode::Boost)
+                {
+                    const bool want_boost = (mode_val == Mode::Boost);
+                    if (want_boost != applied || reapply)
+                    {
+                        dev = g_device;
+                        set_fn = g_api.set_sleep_mode;
+                        need_apply = true;
+                    }
+                }
+            }
+        }
+        if (need_apply && dev && set_fn != nullptr)
+        {
+            const bool want_boost = (mode_val == Mode::Boost);
+            SleepModeParams params {};
+            params.version = kSleepModeParamsVersion;
+            params.bLowLatencyMode = 1;
+            params.bLowLatencyBoost = want_boost ? 1 : 0;
+            params.minimumIntervalUs = 0;
+            params.bUseMarkersToOptimize = 1;
+            unsigned long crash = 0;
+            const int rc = se_d3d_set_sleep_mode(set_fn, dev.Get(), &params, &crash);
+            if (rc == 0 && crash == 0)
+            {
+                bool committed = false;
+                {
+                    std::lock_guard lock(g_mutex);
+                    if (!g_exiting.load(std::memory_order_relaxed) &&
+                        !g_yielded.load(std::memory_order_relaxed) &&
+                        g_armed.load(std::memory_order_relaxed) &&
+                        g_device.Get() == dev.Get())
+                    {
+                        g_applied_boost.store(want_boost, std::memory_order_release);
+                        committed = true;
+                    }
+                }
+                if (committed)
+                {
+                    LOG_INFO(blog::cat::upscale,
+                             std::string("ngx_reflex live_mode mode=") +
+                                 (want_boost ? "boost" : "on") + " rc=0");
+                }
+            }
+            else
+            {
+                int expected_mode = static_cast<int>(mode_val);
+                const int rollback_mode = static_cast<int>(applied ? Mode::Boost : Mode::On);
+                (void)g_mode.compare_exchange_strong(expected_mode, rollback_mode,
+                                                     std::memory_order_acq_rel,
+                                                     std::memory_order_acquire);
+                static std::atomic<std::uint32_t> s_live_mode_warn_count { 0 };
+                const std::uint32_t n =
+                    s_live_mode_warn_count.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                if (n <= 4u || (n & 255u) == 0u)
+                {
+                    std::string detail = "ngx_reflex live_mode failed rc=" + std::to_string(rc);
+                    if (crash != 0)
+                        detail += " ex=" + hex32(crash);
+                    LOG_WARN(blog::cat::upscale, detail);
+                }
+            }
+        }
     }
 
     FailurePlan plan {};
@@ -1014,6 +1157,9 @@ void on_present_post(void *swapchain, std::int32_t present_hr) noexcept
         {
             g_armed.store(false, std::memory_order_release);
             g_disabled.store(true, std::memory_order_release);
+            g_sleep_mode_dirty.store(false, std::memory_order_release);
+            g_applied_boost.store(false, std::memory_order_release);
+            g_sleep_reapply_pending = false;
             g_render_submit_pending.store(false, std::memory_order_release);
             g_present_thread_id.store(0, std::memory_order_release);
             sleep_failure.active = true;
@@ -1042,6 +1188,8 @@ void detach_on_process_exit() noexcept
 {
     g_exiting.store(true, std::memory_order_release);
     g_armed.store(false, std::memory_order_release);
+    g_sleep_mode_dirty.store(false, std::memory_order_release);
+    g_applied_boost.store(false, std::memory_order_release);
     g_render_submit_pending.store(false, std::memory_order_release);
     g_present_thread_id.store(0, std::memory_order_release);
     (void)g_device.Detach();
@@ -1051,6 +1199,8 @@ void shutdown() noexcept
 {
     g_exiting.store(true, std::memory_order_release);
     g_armed.store(false, std::memory_order_release);
+    g_sleep_mode_dirty.store(false, std::memory_order_release);
+    g_applied_boost.store(false, std::memory_order_release);
     g_render_submit_pending.store(false, std::memory_order_release);
     g_present_thread_id.store(0, std::memory_order_release);
     (void)g_device.Detach();
