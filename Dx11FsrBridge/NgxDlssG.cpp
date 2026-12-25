@@ -615,9 +615,15 @@ ComPtr<ID3D11ComputeShader> g_cloth_apply_dequant_cs;
 ComPtr<ID3D11Buffer> g_cloth_apply_dequant_cb;
 bool g_cloth_apply_dequant_compile_failed = false; // 编译失败永久锁存
 bool g_cloth_apply_dequant_dev_failed = false;     // 设备级失败，切设备/失效时复位
+// 2026-12-25（拆分 R32_UINT 坐标与 R32_FLOAT 种子深度）：
+// JFA ping-pong 仅存单通道 R32_UINT 种子坐标；种子深度独立为只读 R32_FLOAT 纹理，
+// 降低 JFA 迭代访存带宽并减少 1/4 分辨率总显存占用（4K 下三张合计 6.22 MB，旧双 R32G32_UINT 为 8.30 MB）。
 ComPtr<ID3D11Texture2D> g_cloth_jfa_tex[2];
 ComPtr<ID3D11ShaderResourceView> g_cloth_jfa_srv[2];
 ComPtr<ID3D11UnorderedAccessView> g_cloth_jfa_uav[2];
+ComPtr<ID3D11Texture2D> g_cloth_seed_depth_tex;
+ComPtr<ID3D11ShaderResourceView> g_cloth_seed_depth_srv;
+ComPtr<ID3D11UnorderedAccessView> g_cloth_seed_depth_uav;
 std::uint32_t g_cloth_jfa_qw = 0;
 std::uint32_t g_cloth_jfa_qh = 0;
 std::uint64_t g_cloth_jfa_epoch = 0;
@@ -1974,33 +1980,40 @@ void main(uint3 id : SV_DispatchThreadID)
 // 原神半透明丝带/内层裙摆满足 reactiveB>0.5 且 (stencil & 4)==0（无深度写入），
 // 深度缓冲残留远景背景，与前景运动矢量冲突导致 DLSS-G 解遮挡黑灰糊块与双影。
 // Pass 0（1/4 分辨率）：4×4 块内取不透明角色锚点（reactiveB>0.5 且 (stencil&4)!=0）
-//   的最大 reverse-Z 前景深度，打包为 uint2(坐标, asuint(depth))；无锚点写 (0xFFFFFFFF, 0)。
+//   的最大 reverse-Z 前景深度，拆分写入 R32_UINT 坐标 (u0) 与 R32_FLOAT 深度 (u1)；
+//   无锚点写 (0xFFFFFFFF, 0.0f)。
+// 2026-12-25（合并访存与 NaN 防护）：改为 [numthreads(32, 4, 1)] 每 4 线程协作一个 4×4 块，
+//   四线程连续读 px（循环 dy=0..3）实现合并访存，经 512 B LDS 无分歧屏障归约。
+//   必须保留显式 isnan/isinf/!(d > 0.0f) 过滤并配合 best_d = 0.0f; if (d > best_d) 比较，
+//   避免 D3DCOMPILE_OPTIMIZATION_LEVEL3 下 !found || d > best_d 漏入 quiet-NaN。
 constexpr char kClothDepthSeedHlsl[] = R"(
 Texture2D<float> in_flipped_depth : register(t0);
 Texture2D<uint2> in_stencil : register(t1);
 Texture2D<float4> in_motion_raw : register(t2);
-RWTexture2D<uint2> out_seed : register(u0);
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID)
+RWTexture2D<uint> out_seed_coord : register(u0);
+RWTexture2D<float> out_seed_depth : register(u1);
+groupshared float s_best[4][32];
+[numthreads(32, 4, 1)]
+void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
 {
     uint fw = 0;
     uint fh = 0;
     in_flipped_depth.GetDimensions(fw, fh);
     uint qw = 0;
     uint qh = 0;
-    out_seed.GetDimensions(qw, qh);
-    if (id.x >= qw || id.y >= qh)
-        return;
-    bool found = false;
+    out_seed_coord.GetDimensions(qw, qh);
+    uint lane = gtid.x & 3u;
+    uint cx = gid.x * 8u + (gtid.x >> 2u);
+    uint cy = gid.y * 4u + gtid.y;
+    uint px = cx * 4u + lane;
     float best_d = 0.0f;
-    for (uint dy = 0; dy < 4u; ++dy)
+    if (px < fw && cy < qh)
     {
-        for (uint dx = 0; dx < 4u; ++dx)
+        for (uint dy = 0; dy < 4u; ++dy)
         {
-            uint px = id.x * 4u + dx;
-            uint py = id.y * 4u + dy;
-            if (px >= fw || py >= fh)
-                continue;
+            uint py = cy * 4u + dy;
+            if (py >= fh)
+                break;
             float4 mv = in_motion_raw.Load(int3(px, py, 0));
             if (!(mv.b > 0.5f))
                 continue;
@@ -2010,22 +2023,34 @@ void main(uint3 id : SV_DispatchThreadID)
             float d = in_flipped_depth.Load(int3(px, fh - 1u - py, 0));
             if (isnan(d) || isinf(d) || !(d > 0.0f))
                 continue;
-            if (!found || d > best_d)
-            {
+            if (d > best_d)
                 best_d = d;
-                found = true;
-            }
         }
     }
-    if (found)
-        out_seed[id.xy] = uint2((id.x & 0xFFFFu) | ((id.y & 0xFFFFu) << 16u), asuint(best_d));
-    else
-        out_seed[id.xy] = uint2(0xFFFFFFFFu, 0u);
+    s_best[gtid.y][gtid.x] = best_d;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0u && cx < qw && cy < qh)
+    {
+        uint base = gtid.x;
+        float m = max(max(s_best[gtid.y][base + 0u], s_best[gtid.y][base + 1u]),
+                      max(s_best[gtid.y][base + 2u], s_best[gtid.y][base + 3u]));
+        if (m > 0.0f)
+        {
+            out_seed_coord[uint2(cx, cy)] = (cx & 0xFFFFu) | ((cy & 0xFFFFu) << 16u);
+            out_seed_depth[uint2(cx, cy)] = m;
+        }
+        else
+        {
+            out_seed_coord[uint2(cx, cy)] = 0xFFFFFFFFu;
+            out_seed_depth[uint2(cx, cy)] = 0.0f;
+        }
+    }
 }
 )";
 
-// Pass 1..K（1/4 分辨率 Jump-Flooding）：3×3 邻域按步长 jfa_step 扩散最近锚点种子；
+// Pass 1..K（1/4 分辨率 Jump-Flooding）：3×3 邻域按步长 jfa_step 扩散最近锚点坐标；
 // 最大半径 63 格，超界候选直接跳过（避免大坐标平方溢出 uint32）。
+// 2026-12-25：改为单通道 R32_UINT（仅扩散坐标）+ [numthreads(32, 4, 1)] 每线程 2 格（组宽 64 列）。
 constexpr char kClothDepthJfaHlsl[] = R"(
 cbuffer ClothDepthParams : register(b0)
 {
@@ -2038,44 +2063,52 @@ cbuffer ClothDepthParams : register(b0)
     uint pad4;
     uint pad5;
 };
-Texture2D<uint2> in_jfa : register(t0);
-RWTexture2D<uint2> out_jfa : register(u0);
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID)
+Texture2D<uint> in_jfa : register(t0);
+RWTexture2D<uint> out_jfa : register(u0);
+[numthreads(32, 4, 1)]
+void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
 {
     uint w = 0;
     uint h = 0;
     out_jfa.GetDimensions(w, h);
-    if (id.x >= w || id.y >= h)
+    uint y = gid.y * 4u + gtid.y;
+    if (y >= h)
         return;
-    int2 p = int2(id.xy);
-    uint2 best = uint2(0xFFFFFFFFu, 0u);
-    uint best_dist2 = 0xFFFFFFFFu;
-    for (int dy = -1; dy <= 1; ++dy)
+    uint x0 = gid.x * 64u + gtid.x;
+    for (uint k = 0; k < 2u; ++k)
     {
-        for (int dx = -1; dx <= 1; ++dx)
+        uint x = x0 + k * 32u;
+        if (x >= w)
+            break;
+        int2 p = int2(x, y);
+        uint best = 0xFFFFFFFFu;
+        uint best_dist2 = 0xFFFFFFFFu;
+        for (int dy = -1; dy <= 1; ++dy)
         {
-            int2 q = p + int2(dx, dy) * int(jfa_step);
-            if (q.x < 0 || q.y < 0 || q.x >= int(w) || q.y >= int(h))
-                continue;
-            uint2 s = in_jfa.Load(int3(q.x, q.y, 0));
-            if (s.x == 0xFFFFFFFFu)
-                continue;
-            int sx = int(s.x & 0xFFFFu);
-            int sy = int(s.x >> 16u);
-            int ddx = sx - p.x;
-            int ddy = sy - p.y;
-            if (ddx > 63 || ddx < -63 || ddy > 63 || ddy < -63)
-                continue;
-            uint d2 = uint(ddx * ddx + ddy * ddy);
-            if (d2 < best_dist2)
+            for (int dx = -1; dx <= 1; ++dx)
             {
-                best_dist2 = d2;
-                best = s;
+                int2 q = p + int2(dx, dy) * int(jfa_step);
+                if (q.x < 0 || q.y < 0 || q.x >= int(w) || q.y >= int(h))
+                    continue;
+                uint s = in_jfa.Load(int3(q.x, q.y, 0));
+                if (s == 0xFFFFFFFFu)
+                    continue;
+                int sx = int(s & 0xFFFFu);
+                int sy = int(s >> 16u);
+                int ddx = sx - p.x;
+                int ddy = sy - p.y;
+                if (ddx > 63 || ddx < -63 || ddy > 63 || ddy < -63)
+                    continue;
+                uint d2 = uint(ddx * ddx + ddy * ddy);
+                if (d2 < best_dist2)
+                {
+                    best_dist2 = d2;
+                    best = s;
+                }
             }
         }
+        out_jfa[uint2(x, y)] = best;
     }
-    out_jfa[id.xy] = best;
 }
 )";
 
@@ -2083,6 +2116,7 @@ void main(uint3 id : SV_DispatchThreadID)
 // 若种子有效、在最大半径内且前景深度更近（reverse-Z 更大），原地写回已翻转深度。
 // 2026-12-25（合并访存优化）：改为 [numthreads(32, 8, 1)] 每线程沿 x 隔 32 列处理 4 像素
 // （组宽 128 列，Dispatch 组数由 compute_cloth_apply_dispatch_groups 计算）；
+// t2 读取 R32_UINT 坐标、命中有效且在半径内后才按 (sx, sy) 读取 t3 R32_FLOAT 种子深度。
 // 保持 !(mv.b > 0.5f) 早跳过不白读深度；单像素跳过用 continue（禁止 return）。
 constexpr char kClothDepthApplyHlsl[] = R"(
 cbuffer ClothDepthParams : register(b0)
@@ -2098,7 +2132,8 @@ cbuffer ClothDepthParams : register(b0)
 };
 Texture2D<uint2> in_stencil : register(t0);
 Texture2D<float4> in_motion_raw : register(t1);
-Texture2D<uint2> in_jfa : register(t2);
+Texture2D<uint> in_jfa_coord : register(t2);
+Texture2D<float> in_seed_depth : register(t3);
 RWTexture2D<float> io_flipped_depth : register(u0);
 [numthreads(32, 8, 1)]
 void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
@@ -2122,13 +2157,13 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
         uint st = in_stencil.Load(int3(px, raw_y, 0)).g;
         if ((st & 4u) != 0u)
             continue;
-        uint2 s = in_jfa.Load(int3(px >> 2u, raw_y >> 2u, 0));
-        if (s.x == 0xFFFFFFFFu)
+        uint s = in_jfa_coord.Load(int3(px >> 2u, raw_y >> 2u, 0));
+        if (s == 0xFFFFFFFFu)
             continue;
         int qx = int(px >> 2u);
         int qy = int(raw_y >> 2u);
-        int sx = int(s.x & 0xFFFFu);
-        int sy = int(s.x >> 16u);
+        int sx = int(s & 0xFFFFu);
+        int sy = int(s >> 16u);
         int ddx = qx - sx;
         int ddy = qy - sy;
         if (ddx > 63 || ddx < -63 || ddy > 63 || ddy < -63)
@@ -2136,7 +2171,7 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
         uint d2 = uint(ddx * ddx + ddy * ddy);
         if (d2 > max_radius_sq)
             continue;
-        float seed_d = asfloat(s.y);
+        float seed_d = in_seed_depth.Load(int3(sx, sy, 0));
         if (isnan(seed_d) || isinf(seed_d) || !(seed_d > 0.0f))
             continue;
         uint2 dst = uint2(px, y);
@@ -2150,6 +2185,7 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
 // 2026-12-25（DLSS-G 融合 cloth_apply + dequant_mv，零 LDS / 零 halo）：
 // 将独立 kClothDepthApplyHlsl 与 kDequantMvHlsl 合并为单次 [numthreads(32, 8, 1)] 4px/thread
 // Dispatch，写回前景深度后直接复用寄存器 z_ndc 去量化，消除 FP32 深度写后全屏读回。
+// t2 读取 R32_UINT 坐标、命中有效且在半径内后才按 (sx, sy) 读取 t3 R32_FLOAT 种子深度。
 // 控制流约束：布料深度修复判据仅用嵌套 if，严禁 continue/return 误跳过去量化；
 // 所有常量、公式顺序与系数均与原 kClothDepthApplyHlsl / kDequantMvHlsl 逐项一致。
 constexpr char kClothApplyDequantMvHlsl[] = R"(
@@ -2163,7 +2199,8 @@ cbuffer ClothApplyDequantParams : register(b0)
 };
 Texture2D<uint2> in_stencil : register(t0);
 Texture2D<float4> in_motion_raw : register(t1);
-Texture2D<uint2> in_jfa : register(t2);
+Texture2D<uint> in_jfa_coord : register(t2);
+Texture2D<float> in_seed_depth : register(t3);
 RWTexture2D<float> io_flipped_depth : register(u0);
 RWTexture2D<float2> io_mv : register(u1);
 [numthreads(32, 8, 1)]
@@ -2200,13 +2237,13 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
             uint st = in_stencil.Load(int3(px, raw_y, 0)).g;
             if ((st & 4u) == 0u)
             {
-                uint2 s = in_jfa.Load(int3(px >> 2u, raw_y >> 2u, 0));
-                if (s.x != 0xFFFFFFFFu)
+                uint s = in_jfa_coord.Load(int3(px >> 2u, raw_y >> 2u, 0));
+                if (s != 0xFFFFFFFFu)
                 {
                     int qx = int(px >> 2u);
                     int qy = int(raw_y >> 2u);
-                    int sx = int(s.x & 0xFFFFu);
-                    int sy = int(s.x >> 16u);
+                    int sx = int(s & 0xFFFFu);
+                    int sy = int(s >> 16u);
                     int ddx = qx - sx;
                     int ddy = qy - sy;
                     if (ddx <= 63 && ddx >= -63 && ddy <= 63 && ddy >= -63)
@@ -2214,7 +2251,7 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
                         uint d2 = uint(ddx * ddx + ddy * ddy);
                         if (d2 <= max_radius_sq)
                         {
-                            float seed_d = asfloat(s.y);
+                            float seed_d = in_seed_depth.Load(int3(sx, sy, 0));
                             if (!isnan(seed_d) && !isinf(seed_d) && seed_d > 0.0f)
                             {
                                 if (isnan(z_ndc) || isinf(z_ndc) || seed_d > z_ndc)
@@ -2767,6 +2804,9 @@ struct ClothCacheDetached
     ComPtr<ID3D11Texture2D> jfa_tex[2];
     ComPtr<ID3D11ShaderResourceView> jfa_srv[2];
     ComPtr<ID3D11UnorderedAccessView> jfa_uav[2];
+    ComPtr<ID3D11Texture2D> seed_depth_tex;
+    ComPtr<ID3D11ShaderResourceView> seed_depth_srv;
+    ComPtr<ID3D11UnorderedAccessView> seed_depth_uav;
     ComPtr<ID3D11Texture2D> stencil_tex[4];
     ComPtr<ID3D11ShaderResourceView> stencil_srv[4];
     ComPtr<ID3D11Texture2D> motion_tex[4];
@@ -2786,6 +2826,9 @@ struct ClothCacheDetached
             (void)jfa_srv[i].Detach();
             (void)jfa_uav[i].Detach();
         }
+        (void)seed_depth_tex.Detach();
+        (void)seed_depth_srv.Detach();
+        (void)seed_depth_uav.Detach();
         for (int i = 0; i < 4; ++i)
         {
             (void)stencil_tex[i].Detach();
@@ -2811,6 +2854,9 @@ void detach_cloth_cache_locked(ClothCacheDetached &out) noexcept
         out.jfa_srv[i].Attach(g_cloth_jfa_srv[i].Detach());
         out.jfa_uav[i].Attach(g_cloth_jfa_uav[i].Detach());
     }
+    out.seed_depth_tex.Attach(g_cloth_seed_depth_tex.Detach());
+    out.seed_depth_srv.Attach(g_cloth_seed_depth_srv.Detach());
+    out.seed_depth_uav.Attach(g_cloth_seed_depth_uav.Detach());
     for (int i = 0; i < 4; ++i)
     {
         out.stencil_tex[i].Attach(g_cloth_stencil_srvs[i].tex.Detach());
@@ -3180,8 +3226,8 @@ void latch_cloth_dev_failed(ID3D11Device *dev) noexcept
 }
 
 // 2026-12-23（DLSS-G 无深度半透明布料/丝带前景深度补全，方向 A）：
-// 2026-12-25：扩展为保存/恢复 u0..u1 两槽 UAV（逐槽 GetAddressOf 取址），
-// 以支持融合 Final Pass 同时绑定 io_flipped_depth(u0) 与 io_mv(u1)。
+// 2026-12-25：扩展为保存/恢复 t0..t3 四槽 SRV 与 u0..u1 两槽 UAV（逐槽 GetAddressOf 取址），
+// 以支持拆分后的种子深度纹理 t3、Pass 0 双 UAV (u0..u1) 及融合 Final Pass。
 // 退出期只 Detach 不 Release；save() 失败时不触碰任何绑定。
 class ClothDepthCsStateGuard
 {
@@ -3200,7 +3246,7 @@ public:
         ctx_ = ctx;
         prev_inst_count_ = D3D11_SHADER_MAX_INTERFACES;
         ctx_->CSGetShader(orig_cs_.GetAddressOf(), prev_inst_, &prev_inst_count_);
-        for (UINT i = 0; i < 3u; ++i)
+        for (UINT i = 0; i < 4u; ++i)
             ctx_->CSGetShaderResources(i, 1u, orig_srv_[i].GetAddressOf());
         for (UINT i = 0; i < 2u; ++i)
             ctx_->CSGetUnorderedAccessViews(i, 1u, orig_uav_[i].GetAddressOf());
@@ -3210,7 +3256,7 @@ public:
             if (g_exiting.load(std::memory_order_acquire))
             {
                 (void)orig_cs_.Detach();
-                for (UINT i = 0; i < 3u; ++i)
+                for (UINT i = 0; i < 4u; ++i)
                     (void)orig_srv_[i].Detach();
                 for (UINT i = 0; i < 2u; ++i)
                     (void)orig_uav_[i].Detach();
@@ -3229,7 +3275,7 @@ public:
                     }
                 }
                 orig_cs_.Reset();
-                for (UINT i = 0; i < 3u; ++i)
+                for (UINT i = 0; i < 4u; ++i)
                     orig_srv_[i].Reset();
                 for (UINT i = 0; i < 2u; ++i)
                     orig_uav_[i].Reset();
@@ -3249,7 +3295,7 @@ public:
         if (g_exiting.load(std::memory_order_acquire))
         {
             (void)orig_cs_.Detach();
-            for (UINT i = 0; i < 3u; ++i)
+            for (UINT i = 0; i < 4u; ++i)
                 (void)orig_srv_[i].Detach();
             for (UINT i = 0; i < 2u; ++i)
                 (void)orig_uav_[i].Detach();
@@ -3262,16 +3308,16 @@ public:
         }
         ID3D11UnorderedAccessView *null_uavs[2] = { nullptr, nullptr };
         ctx_->CSSetUnorderedAccessViews(0u, 2u, null_uavs, nullptr);
-        ID3D11ShaderResourceView *null_srvs[3] = { nullptr, nullptr, nullptr };
-        ctx_->CSSetShaderResources(0u, 3u, null_srvs);
+        ID3D11ShaderResourceView *null_srvs[4] = { nullptr, nullptr, nullptr, nullptr };
+        ctx_->CSSetShaderResources(0u, 4u, null_srvs);
         ID3D11Buffer *null_cb = nullptr;
         ctx_->CSSetConstantBuffers(0u, 1u, &null_cb);
         UINT keep[2] = { static_cast<UINT>(-1), static_cast<UINT>(-1) };
         ID3D11Buffer *cb0 = orig_cb_.Get();
         ctx_->CSSetConstantBuffers(0u, 1u, &cb0);
-        ID3D11ShaderResourceView *srv0[3] = { orig_srv_[0].Get(), orig_srv_[1].Get(),
-                                              orig_srv_[2].Get() };
-        ctx_->CSSetShaderResources(0u, 3u, srv0);
+        ID3D11ShaderResourceView *srv0[4] = { orig_srv_[0].Get(), orig_srv_[1].Get(),
+                                              orig_srv_[2].Get(), orig_srv_[3].Get() };
+        ctx_->CSSetShaderResources(0u, 4u, srv0);
         ID3D11UnorderedAccessView *uav0[2] = { orig_uav_[0].Get(), orig_uav_[1].Get() };
         ctx_->CSSetUnorderedAccessViews(0u, 2u, uav0, keep);
         ctx_->CSSetShader(orig_cs_.Get(), prev_inst_, prev_inst_count_);
@@ -3285,7 +3331,7 @@ public:
         }
         prev_inst_count_ = 0;
         orig_cb_.Reset();
-        for (UINT i = 0; i < 3u; ++i)
+        for (UINT i = 0; i < 4u; ++i)
             orig_srv_[i].Reset();
         for (UINT i = 0; i < 2u; ++i)
             orig_uav_[i].Reset();
@@ -3298,7 +3344,7 @@ private:
     ComPtr<ID3D11ComputeShader> orig_cs_;
     ID3D11ClassInstance *prev_inst_[D3D11_SHADER_MAX_INTERFACES] {};
     UINT prev_inst_count_ = 0;
-    ComPtr<ID3D11ShaderResourceView> orig_srv_[3];
+    ComPtr<ID3D11ShaderResourceView> orig_srv_[4];
     ComPtr<ID3D11UnorderedAccessView> orig_uav_[2];
     ComPtr<ID3D11Buffer> orig_cb_;
 };
@@ -3478,8 +3524,12 @@ bool dispatch_cloth_depth_repair(ID3D11DeviceContext *ctx, ID3D11Device *dev,
         return false;
 
     const ClothDepthRepairParams params = compute_cloth_depth_repair_params(w, h);
+    const ClothApplyDispatchGroups seed_groups =
+        compute_cloth_seed_dispatch_groups(params.quarter_w, params.quarter_h);
+    const ClothApplyDispatchGroups jfa_groups =
+        compute_cloth_jfa_dispatch_groups(params.quarter_w, params.quarter_h);
     const ClothApplyDispatchGroups apply_groups = compute_cloth_apply_dispatch_groups(w, h);
-    if (!params.valid || !apply_groups.valid)
+    if (!params.valid || !seed_groups.valid || !jfa_groups.valid || !apply_groups.valid)
         return false;
 
     // 原始纹理格式/尺寸校验：不匹配仅跳过本次（可能处于格式切换过渡帧），不锁存。
@@ -3524,6 +3574,8 @@ bool dispatch_cloth_depth_repair(ID3D11DeviceContext *ctx, ID3D11Device *dev,
     ComPtr<ID3D11Buffer> local_cb;
     ComPtr<ID3D11ShaderResourceView> local_jfa_srv[2];
     ComPtr<ID3D11UnorderedAccessView> local_jfa_uav[2];
+    ComPtr<ID3D11ShaderResourceView> local_seed_depth_srv;
+    ComPtr<ID3D11UnorderedAccessView> local_seed_depth_uav;
     ComPtr<ID3D11ShaderResourceView> local_flip_depth_srv;
     ComPtr<ID3D11ShaderResourceView> local_stencil_srv;
     ComPtr<ID3D11ShaderResourceView> local_motion_srv;
@@ -3540,6 +3592,8 @@ bool dispatch_cloth_depth_repair(ID3D11DeviceContext *ctx, ID3D11Device *dev,
             (void)local_jfa_srv[i].Detach();
             (void)local_jfa_uav[i].Detach();
         }
+        (void)local_seed_depth_srv.Detach();
+        (void)local_seed_depth_uav.Detach();
         (void)local_flip_depth_srv.Detach();
         (void)local_stencil_srv.Detach();
         (void)local_motion_srv.Detach();
@@ -3563,6 +3617,7 @@ bool dispatch_cloth_depth_repair(ID3D11DeviceContext *ctx, ID3D11Device *dev,
         local_cb = g_cloth_cb;
         if (g_cloth_jfa_tex[0] && g_cloth_jfa_tex[1] && g_cloth_jfa_srv[0] &&
             g_cloth_jfa_srv[1] && g_cloth_jfa_uav[0] && g_cloth_jfa_uav[1] &&
+            g_cloth_seed_depth_tex && g_cloth_seed_depth_srv && g_cloth_seed_depth_uav &&
             g_cloth_jfa_qw == params.quarter_w && g_cloth_jfa_qh == params.quarter_h &&
             g_cloth_jfa_epoch == epoch)
         {
@@ -3570,6 +3625,8 @@ bool dispatch_cloth_depth_repair(ID3D11DeviceContext *ctx, ID3D11Device *dev,
             local_jfa_srv[1] = g_cloth_jfa_srv[1];
             local_jfa_uav[0] = g_cloth_jfa_uav[0];
             local_jfa_uav[1] = g_cloth_jfa_uav[1];
+            local_seed_depth_srv = g_cloth_seed_depth_srv;
+            local_seed_depth_uav = g_cloth_seed_depth_uav;
             jfa_hit = true;
         }
         if (want_fuse_input && g_flipped_motion_d11.Get() == flipped_motion &&
@@ -3821,10 +3878,11 @@ bool dispatch_cloth_depth_repair(ID3D11DeviceContext *ctx, ID3D11Device *dev,
         }
     }
 
-    // 1/4 分辨率 ping-pong JFA 纹理（R32G32_UINT，按 epoch/qw/qh 缓存）。
+    // 1/4 分辨率拆分缓存：ping-pong JFA 坐标纹理（R32_UINT）+ 只读种子深度纹理（R32_FLOAT），按 epoch/qw/qh 缓存。
     if (!jfa_hit)
     {
-        auto create_jfa_tex = [dev, &params](ComPtr<ID3D11Texture2D> &tex,
+        auto create_jfa_tex = [dev, &params](DXGI_FORMAT fmt,
+                                             ComPtr<ID3D11Texture2D> &tex,
                                              ComPtr<ID3D11ShaderResourceView> &srv,
                                              ComPtr<ID3D11UnorderedAccessView> &uav) -> bool
         {
@@ -3833,7 +3891,7 @@ bool dispatch_cloth_depth_repair(ID3D11DeviceContext *ctx, ID3D11Device *dev,
             td.Height = params.quarter_h;
             td.MipLevels = 1;
             td.ArraySize = 1;
-            td.Format = DXGI_FORMAT_R32G32_UINT;
+            td.Format = fmt;
             td.SampleDesc.Count = 1;
             td.SampleDesc.Quality = 0;
             td.Usage = D3D11_USAGE_DEFAULT;
@@ -3841,14 +3899,14 @@ bool dispatch_cloth_depth_repair(ID3D11DeviceContext *ctx, ID3D11Device *dev,
             if (FAILED(dev->CreateTexture2D(&td, nullptr, tex.GetAddressOf())) || !tex)
                 return false;
             D3D11_SHADER_RESOURCE_VIEW_DESC sd {};
-            sd.Format = DXGI_FORMAT_R32G32_UINT;
+            sd.Format = fmt;
             sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
             sd.Texture2D.MostDetailedMip = 0;
             sd.Texture2D.MipLevels = 1;
             if (FAILED(dev->CreateShaderResourceView(tex.Get(), &sd, srv.GetAddressOf())) || !srv)
                 return false;
             D3D11_UNORDERED_ACCESS_VIEW_DESC ud {};
-            ud.Format = DXGI_FORMAT_R32G32_UINT;
+            ud.Format = fmt;
             ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
             if (FAILED(dev->CreateUnorderedAccessView(tex.Get(), &ud, uav.GetAddressOf())) || !uav)
                 return false;
@@ -3857,8 +3915,13 @@ bool dispatch_cloth_depth_repair(ID3D11DeviceContext *ctx, ID3D11Device *dev,
         ComPtr<ID3D11Texture2D> new_tex[2];
         ComPtr<ID3D11ShaderResourceView> new_srv[2];
         ComPtr<ID3D11UnorderedAccessView> new_uav[2];
-        if (!create_jfa_tex(new_tex[0], new_srv[0], new_uav[0]) ||
-            !create_jfa_tex(new_tex[1], new_srv[1], new_uav[1]))
+        ComPtr<ID3D11Texture2D> new_seed_depth_tex;
+        ComPtr<ID3D11ShaderResourceView> new_seed_depth_srv;
+        ComPtr<ID3D11UnorderedAccessView> new_seed_depth_uav;
+        if (!create_jfa_tex(DXGI_FORMAT_R32_UINT, new_tex[0], new_srv[0], new_uav[0]) ||
+            !create_jfa_tex(DXGI_FORMAT_R32_UINT, new_tex[1], new_srv[1], new_uav[1]) ||
+            !create_jfa_tex(DXGI_FORMAT_R32_FLOAT, new_seed_depth_tex, new_seed_depth_srv,
+                            new_seed_depth_uav))
         {
             if (g_exiting.load(std::memory_order_acquire))
             {
@@ -3868,6 +3931,9 @@ bool dispatch_cloth_depth_repair(ID3D11DeviceContext *ctx, ID3D11Device *dev,
                     (void)new_srv[i].Detach();
                     (void)new_uav[i].Detach();
                 }
+                (void)new_seed_depth_tex.Detach();
+                (void)new_seed_depth_srv.Detach();
+                (void)new_seed_depth_uav.Detach();
                 detach_cached_locals();
                 return false;
             }
@@ -3893,6 +3959,14 @@ bool dispatch_cloth_depth_repair(ID3D11DeviceContext *ctx, ID3D11Device *dev,
                     local_jfa_srv[i] = g_cloth_jfa_srv[i];
                     local_jfa_uav[i] = g_cloth_jfa_uav[i];
                 }
+                old_cloth.seed_depth_tex.Attach(g_cloth_seed_depth_tex.Detach());
+                old_cloth.seed_depth_srv.Attach(g_cloth_seed_depth_srv.Detach());
+                old_cloth.seed_depth_uav.Attach(g_cloth_seed_depth_uav.Detach());
+                g_cloth_seed_depth_tex.Attach(new_seed_depth_tex.Detach());
+                g_cloth_seed_depth_srv.Attach(new_seed_depth_srv.Detach());
+                g_cloth_seed_depth_uav.Attach(new_seed_depth_uav.Detach());
+                local_seed_depth_srv = g_cloth_seed_depth_srv;
+                local_seed_depth_uav = g_cloth_seed_depth_uav;
                 g_cloth_jfa_qw = params.quarter_w;
                 g_cloth_jfa_qh = params.quarter_h;
                 g_cloth_jfa_epoch = epoch;
@@ -3908,6 +3982,9 @@ bool dispatch_cloth_depth_repair(ID3D11DeviceContext *ctx, ID3D11Device *dev,
                 (void)new_srv[i].Detach();
                 (void)new_uav[i].Detach();
             }
+            (void)new_seed_depth_tex.Detach();
+            (void)new_seed_depth_srv.Detach();
+            (void)new_seed_depth_uav.Detach();
             detach_cached_locals();
             return false;
         }
@@ -3955,26 +4032,27 @@ bool dispatch_cloth_depth_repair(ID3D11DeviceContext *ctx, ID3D11Device *dev,
 
     std::uint32_t cb_data[8] = { 0u, params.max_radius_cells_sq, 0u, 0u, 0u, 0u, 0u, 0u };
     ID3D11Buffer *cb0 = local_cb.Get();
-    const UINT qgx = (params.quarter_w + 7u) / 8u;
-    const UINT qgy = (params.quarter_h + 7u) / 8u;
     ID3D11UnorderedAccessView *null_uav = nullptr;
-    ID3D11ShaderResourceView *null_srvs[3] = { nullptr, nullptr, nullptr };
+    ID3D11UnorderedAccessView *null_uavs2[2] = { nullptr, nullptr };
+    ID3D11ShaderResourceView *null_srvs[4] = { nullptr, nullptr, nullptr, nullptr };
+    UINT keep2[2] = { static_cast<UINT>(-1), static_cast<UINT>(-1) };
 
-    // Pass 0：4×4 块内取不透明角色锚点最大 reverse-Z 深度。
+    // Pass 0：4×4 块内取不透明角色锚点最大 reverse-Z 深度，拆分写入 R32_UINT 坐标与 R32_FLOAT 深度。
     {
         ID3D11ShaderResourceView *srvs[3] = { local_flip_depth_srv.Get(),
                                               local_stencil_srv.Get(),
                                               local_motion_srv.Get() };
-        ID3D11UnorderedAccessView *uavs[1] = { local_jfa_uav[0].Get() };
+        ID3D11UnorderedAccessView *uavs[2] = { local_jfa_uav[0].Get(),
+                                               local_seed_depth_uav.Get() };
         ctx->CSSetShader(local_seed.Get(), nullptr, 0);
         ctx->CSSetShaderResources(0u, 3u, srvs);
-        ctx->CSSetUnorderedAccessViews(0u, 1u, uavs, nullptr);
-        ctx->Dispatch(qgx, qgy, 1u);
-        ctx->CSSetUnorderedAccessViews(0u, 1u, &null_uav, nullptr);
+        ctx->CSSetUnorderedAccessViews(0u, 2u, uavs, keep2);
+        ctx->Dispatch(seed_groups.gx, seed_groups.gy, 1u);
+        ctx->CSSetUnorderedAccessViews(0u, 2u, null_uavs2, nullptr);
         ctx->CSSetShaderResources(0u, 3u, null_srvs);
     }
 
-    // Pass 1..K：1/4 分辨率 Jump-Flooding 扩散。
+    // Pass 1..K：1/4 分辨率 Jump-Flooding 仅扩散 R32_UINT 坐标（[32,4,1] 2px/thread）。
     for (std::uint32_t i = 0; i < params.jfa_step_count; ++i)
     {
         const std::uint32_t src = i & 1u;
@@ -3987,7 +4065,7 @@ bool dispatch_cloth_depth_repair(ID3D11DeviceContext *ctx, ID3D11Device *dev,
         ctx->CSSetConstantBuffers(0u, 1u, &cb0);
         ctx->CSSetShaderResources(0u, 1u, srvs);
         ctx->CSSetUnorderedAccessViews(0u, 1u, uavs, nullptr);
-        ctx->Dispatch(qgx, qgy, 1u);
+        ctx->Dispatch(jfa_groups.gx, jfa_groups.gy, 1u);
         ctx->CSSetUnorderedAccessViews(0u, 1u, &null_uav, nullptr);
         ctx->CSSetShaderResources(0u, 1u, null_srvs);
     }
@@ -4001,21 +4079,20 @@ bool dispatch_cloth_depth_repair(ID3D11DeviceContext *ctx, ID3D11Device *dev,
             pack_cloth_apply_dequant_cb(dequant_cd->clip_to_prev_clip,
                                         params.max_radius_cells_sq);
         ID3D11Buffer *fused_cb0 = local_apply_dequant_cb.Get();
-        ID3D11ShaderResourceView *srvs[3] = { local_stencil_srv.Get(),
+        ID3D11ShaderResourceView *srvs[4] = { local_stencil_srv.Get(),
                                               local_motion_srv.Get(),
-                                              local_jfa_srv[final_idx].Get() };
+                                              local_jfa_srv[final_idx].Get(),
+                                              local_seed_depth_srv.Get() };
         ID3D11UnorderedAccessView *uavs[2] = { flipped_depth_uav, flipped_motion_uav };
-        UINT keep2[2] = { static_cast<UINT>(-1), static_cast<UINT>(-1) };
-        ID3D11UnorderedAccessView *null_uavs2[2] = { nullptr, nullptr };
         ID3D11Buffer *null_cb = nullptr;
         ctx->UpdateSubresource(fused_cb0, 0u, nullptr, &fused_cb, 0u, 0u);
         ctx->CSSetShader(local_apply_dequant_cs.Get(), nullptr, 0);
         ctx->CSSetConstantBuffers(0u, 1u, &fused_cb0);
-        ctx->CSSetShaderResources(0u, 3u, srvs);
+        ctx->CSSetShaderResources(0u, 4u, srvs);
         ctx->CSSetUnorderedAccessViews(0u, 2u, uavs, keep2);
         ctx->Dispatch(apply_groups.gx, apply_groups.gy, 1u);
         ctx->CSSetUnorderedAccessViews(0u, 2u, null_uavs2, nullptr);
-        ctx->CSSetShaderResources(0u, 3u, null_srvs);
+        ctx->CSSetShaderResources(0u, 4u, null_srvs);
         ctx->CSSetConstantBuffers(0u, 1u, &null_cb);
         if (out_dequant_done != nullptr)
             *out_dequant_done = true;
@@ -4030,17 +4107,18 @@ bool dispatch_cloth_depth_repair(ID3D11DeviceContext *ctx, ID3D11Device *dev,
     {
         cb_data[0] = 0u;
         ctx->UpdateSubresource(local_cb.Get(), 0u, nullptr, cb_data, 0u, 0u);
-        ID3D11ShaderResourceView *srvs[3] = { local_stencil_srv.Get(),
+        ID3D11ShaderResourceView *srvs[4] = { local_stencil_srv.Get(),
                                               local_motion_srv.Get(),
-                                              local_jfa_srv[final_idx].Get() };
+                                              local_jfa_srv[final_idx].Get(),
+                                              local_seed_depth_srv.Get() };
         ID3D11UnorderedAccessView *uavs[1] = { flipped_depth_uav };
         ctx->CSSetShader(local_apply.Get(), nullptr, 0);
         ctx->CSSetConstantBuffers(0u, 1u, &cb0);
-        ctx->CSSetShaderResources(0u, 3u, srvs);
+        ctx->CSSetShaderResources(0u, 4u, srvs);
         ctx->CSSetUnorderedAccessViews(0u, 1u, uavs, nullptr);
         ctx->Dispatch(apply_groups.gx, apply_groups.gy, 1u);
         ctx->CSSetUnorderedAccessViews(0u, 1u, &null_uav, nullptr);
-        ctx->CSSetShaderResources(0u, 3u, null_srvs);
+        ctx->CSSetShaderResources(0u, 4u, null_srvs);
     }
 
     NGX_DLSSG_LOG_ONCE(3, dlssg_cloth_depth_repair_active,
@@ -8859,6 +8937,9 @@ void detach_on_process_exit() noexcept
                 (void)g_cloth_jfa_srv[ci].Detach();
                 (void)g_cloth_jfa_uav[ci].Detach();
             }
+            (void)g_cloth_seed_depth_tex.Detach();
+            (void)g_cloth_seed_depth_srv.Detach();
+            (void)g_cloth_seed_depth_uav.Detach();
             for (int ci = 0; ci < 4; ++ci)
             {
                 (void)g_cloth_stencil_srvs[ci].tex.Detach();

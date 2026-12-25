@@ -2450,6 +2450,84 @@ void test_cloth_depth_repair_pure_logic()
         CHECK_EQ(gmax.gy, 32768u);
     }
 
+    // 2026-12-25：compute_cloth_seed_dispatch_groups（[32,4,1] 4 线程/格，覆盖 8×4）边界。
+    {
+        CHECK(!compute_cloth_seed_dispatch_groups(0u, 540u).valid);
+        CHECK(!compute_cloth_seed_dispatch_groups(960u, 0u).valid);
+        CHECK(!compute_cloth_seed_dispatch_groups(65536u, 540u).valid);
+        CHECK(!compute_cloth_seed_dispatch_groups(960u, 65536u).valid);
+
+        const ClothApplyDispatchGroups g1 = compute_cloth_seed_dispatch_groups(1u, 1u);
+        CHECK(g1.valid);
+        CHECK_EQ(g1.gx, 1u);
+        CHECK_EQ(g1.gy, 1u);
+
+        const ClothApplyDispatchGroups g_aligned = compute_cloth_seed_dispatch_groups(8u, 4u);
+        CHECK(g_aligned.valid);
+        CHECK_EQ(g_aligned.gx, 1u);
+        CHECK_EQ(g_aligned.gy, 1u);
+
+        const ClothApplyDispatchGroups g_unaligned = compute_cloth_seed_dispatch_groups(9u, 5u);
+        CHECK(g_unaligned.valid);
+        CHECK_EQ(g_unaligned.gx, 2u);
+        CHECK_EQ(g_unaligned.gy, 2u);
+
+        const ClothApplyDispatchGroups g4k = compute_cloth_seed_dispatch_groups(960u, 540u);
+        CHECK(g4k.valid);
+        CHECK_EQ(g4k.gx, 120u);
+        CHECK_EQ(g4k.gy, 135u);
+
+        const ClothApplyDispatchGroups g_odd = compute_cloth_seed_dispatch_groups(481u, 271u);
+        CHECK(g_odd.valid);
+        CHECK_EQ(g_odd.gx, 61u);
+        CHECK_EQ(g_odd.gy, 68u);
+
+        const ClothApplyDispatchGroups gmax =
+            compute_cloth_seed_dispatch_groups(65535u, 65535u);
+        CHECK(gmax.valid);
+        CHECK_EQ(gmax.gx, 8192u);
+        CHECK_EQ(gmax.gy, 16384u);
+    }
+
+    // 2026-12-25：compute_cloth_jfa_dispatch_groups（[32,4,1] 2px/thread，覆盖 64×4）边界。
+    {
+        CHECK(!compute_cloth_jfa_dispatch_groups(0u, 540u).valid);
+        CHECK(!compute_cloth_jfa_dispatch_groups(960u, 0u).valid);
+        CHECK(!compute_cloth_jfa_dispatch_groups(65536u, 540u).valid);
+        CHECK(!compute_cloth_jfa_dispatch_groups(960u, 65536u).valid);
+
+        const ClothApplyDispatchGroups g1 = compute_cloth_jfa_dispatch_groups(1u, 1u);
+        CHECK(g1.valid);
+        CHECK_EQ(g1.gx, 1u);
+        CHECK_EQ(g1.gy, 1u);
+
+        const ClothApplyDispatchGroups g_aligned = compute_cloth_jfa_dispatch_groups(64u, 4u);
+        CHECK(g_aligned.valid);
+        CHECK_EQ(g_aligned.gx, 1u);
+        CHECK_EQ(g_aligned.gy, 1u);
+
+        const ClothApplyDispatchGroups g_unaligned = compute_cloth_jfa_dispatch_groups(65u, 5u);
+        CHECK(g_unaligned.valid);
+        CHECK_EQ(g_unaligned.gx, 2u);
+        CHECK_EQ(g_unaligned.gy, 2u);
+
+        const ClothApplyDispatchGroups g4k = compute_cloth_jfa_dispatch_groups(960u, 540u);
+        CHECK(g4k.valid);
+        CHECK_EQ(g4k.gx, 15u);
+        CHECK_EQ(g4k.gy, 135u);
+
+        const ClothApplyDispatchGroups g_odd = compute_cloth_jfa_dispatch_groups(481u, 271u);
+        CHECK(g_odd.valid);
+        CHECK_EQ(g_odd.gx, 8u);
+        CHECK_EQ(g_odd.gy, 68u);
+
+        const ClothApplyDispatchGroups gmax =
+            compute_cloth_jfa_dispatch_groups(65535u, 65535u);
+        CHECK(gmax.valid);
+        CHECK_EQ(gmax.gx, 1024u);
+        CHECK_EQ(gmax.gy, 16384u);
+    }
+
     // 2026-12-25：pack_cloth_apply_dequant_cb 布局、对齐、逐元素复制与 nullptr 防护。
     {
         CHECK_EQ(sizeof(ClothApplyDequantCb), 80u);

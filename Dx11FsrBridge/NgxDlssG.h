@@ -1811,6 +1811,33 @@ inline ClothApplyDispatchGroups compute_cloth_apply_dispatch_groups(std::uint32_
     return out;
 }
 
+// 2026-12-25（DLSS-G 布料深度 Seed/JFA 拆分与合并访存）：
+// Seed Pass 为 [numthreads(32, 4, 1)] 每 4 线程协作 1 个 4×4 块，每组覆盖 8×4 个 1/4 分辨率格。
+inline ClothApplyDispatchGroups compute_cloth_seed_dispatch_groups(std::uint32_t qw,
+                                                                   std::uint32_t qh) noexcept
+{
+    ClothApplyDispatchGroups out {};
+    if (qw == 0u || qh == 0u || qw > 65535u || qh > 65535u)
+        return out;
+    out.gx = (qw + 7u) / 8u;
+    out.gy = (qh + 3u) / 4u;
+    out.valid = true;
+    return out;
+}
+
+// JFA Pass 为 [numthreads(32, 4, 1)] 每线程沿 x 隔 32 列处理 2 格，每组覆盖 64×4 个 1/4 分辨率格。
+inline ClothApplyDispatchGroups compute_cloth_jfa_dispatch_groups(std::uint32_t qw,
+                                                                  std::uint32_t qh) noexcept
+{
+    ClothApplyDispatchGroups out {};
+    if (qw == 0u || qh == 0u || qw > 65535u || qh > 65535u)
+        return out;
+    out.gx = (qw + 63u) / 64u;
+    out.gy = (qh + 3u) / 4u;
+    out.valid = true;
+    return out;
+}
+
 struct alignas(16) ClothApplyDequantCb
 {
     float clip_to_prev_clip[16] {};
