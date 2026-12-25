@@ -57,6 +57,11 @@ bool g_downsample_compile_failed = false;
 bool g_downsample_attempted = false;
 bool g_downsample_pq_compile_failed = false;
 bool g_downsample_pq_attempted = false;
+// 2026-12-25（DLSS SR 静态世界 FP32 运动矢量去量化）：独立 CS/CB 与熔断标志，绝不污染主链状态。
+ComPtr<ID3D11ComputeShader> g_dequant_mv_cs;
+ComPtr<ID3D11Buffer> g_dequant_mv_cb;
+bool g_dequant_mv_compile_failed = false;
+bool g_dequant_mv_attempted = false;
 
 enum class CsBuildResult
 {
@@ -447,6 +452,82 @@ bool ensure_downsample_shaders(ID3D11Device *dev, bool pq_linear, LogErrorFn log
     return true;
 }
 
+bool ensure_dequant_mv_shader(ID3D11Device *dev, LogErrorFn log_err)
+{
+    if (g_dequant_mv_cs != nullptr && g_dequant_mv_cb != nullptr)
+        return true;
+    if (g_dequant_mv_compile_failed || g_dequant_mv_attempted || dev == nullptr)
+        return false;
+    g_dequant_mv_attempted = true;
+
+    const CsBuildResult rc = compile_cs(
+        dev, log_err,
+        ffx::g_dequant_upscale_mv_hlsl, sizeof(ffx::g_dequant_upscale_mv_hlsl) - 1,
+        "ngx_dequant_upscale_mv", nullptr, L"dequant_upscale_mv",
+        L" (跳过 SR MV 去量化)", L" (跳过 SR MV 去量化)", g_dequant_mv_cs);
+    if (rc != CsBuildResult::Ok)
+    {
+        g_dequant_mv_cs.Reset();
+        g_dequant_mv_cb.Reset();
+        if (rc == CsBuildResult::CompileFailed)
+            g_dequant_mv_compile_failed = true;
+        return false;
+    }
+
+    D3D11_BUFFER_DESC bd {};
+    bd.ByteWidth = 64u;
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    bd.CPUAccessFlags = 0u;
+    const HRESULT hr = dev->CreateBuffer(&bd, nullptr, g_dequant_mv_cb.ReleaseAndGetAddressOf());
+    if (FAILED(hr) || !g_dequant_mv_cb)
+    {
+        g_dequant_mv_cs.Reset();
+        g_dequant_mv_cb.Reset();
+        if (log_err != nullptr)
+            log_err(L"ngx_core create_cb fail stage=dequant_upscale_mv hr=0x%08X (跳过 SR MV 去量化)",
+                    static_cast<unsigned>(hr));
+        return false;
+    }
+    return true;
+}
+
+bool dispatch_dequant_upscale_mv_cs(ID3D11DeviceContext *ctx,
+                                    ID3D11Device *dev,
+                                    ID3D11ShaderResourceView *depth_srv,
+                                    ID3D11UnorderedAccessView *motion_uav,
+                                    const float clip_to_prev_clip[16],
+                                    std::uint32_t rw, std::uint32_t rh,
+                                    LogErrorFn log_err)
+{
+    if (ctx == nullptr || dev == nullptr || depth_srv == nullptr || motion_uav == nullptr ||
+        clip_to_prev_clip == nullptr || rw == 0u || rh == 0u)
+        return false;
+    if (!ensure_dequant_mv_shader(dev, log_err))
+        return false;
+
+    ctx->UpdateSubresource(g_dequant_mv_cb.Get(), 0u, nullptr, clip_to_prev_clip, 0u, 0u);
+    ctx->CSSetShader(g_dequant_mv_cs.Get(), nullptr, 0u);
+    ID3D11ShaderResourceView *srvs[1] = { depth_srv };
+    ctx->CSSetShaderResources(0u, 1u, srvs);
+    ID3D11Buffer *cbs[1] = { g_dequant_mv_cb.Get() };
+    ctx->CSSetConstantBuffers(0u, 1u, cbs);
+    ID3D11UnorderedAccessView *uavs[1] = { motion_uav };
+    ctx->CSSetUnorderedAccessViews(0u, 1u, uavs, nullptr);
+
+    ctx->Dispatch(((rw - 1u) / 128u) + 1u, ((rh - 1u) / 8u) + 1u, 1u);
+
+    // 对称解绑顺序：u0 -> t0 -> b0 -> CS。
+    ID3D11UnorderedAccessView *null_uavs[1] = { nullptr };
+    ctx->CSSetUnorderedAccessViews(0u, 1u, null_uavs, nullptr);
+    ID3D11ShaderResourceView *null_srvs[1] = { nullptr };
+    ctx->CSSetShaderResources(0u, 1u, null_srvs);
+    ID3D11Buffer *null_cbs[1] = { nullptr };
+    ctx->CSSetConstantBuffers(0u, 1u, null_cbs);
+    ctx->CSSetShader(nullptr, nullptr, 0u);
+    return true;
+}
+
 bool merged_available() noexcept
 {
     return g_merged_cs != nullptr;
@@ -511,6 +592,8 @@ void on_device_lost() noexcept
     g_pq_encode_cs.Reset();
     g_downsample_cs.Reset();
     g_downsample_pq_encode_cs.Reset();
+    g_dequant_mv_cs.Reset();
+    g_dequant_mv_cb.Reset();
     g_merged_2uav = false;
     g_merged_pq_2uav = false;
     g_motion_1uav = false;
@@ -519,6 +602,7 @@ void on_device_lost() noexcept
     g_pq_attempted = false;               // 保留 g_pq_compile_failed（编译输入进程级不变）
     g_downsample_attempted = false;       // 保留 g_downsample_compile_failed
     g_downsample_pq_attempted = false;    // 保留 g_downsample_pq_compile_failed
+    g_dequant_mv_attempted = false;       // 保留 g_dequant_mv_compile_failed
 }
 
 void detach_on_process_exit() noexcept
@@ -541,6 +625,8 @@ void detach_on_process_exit() noexcept
     (void)g_pq_encode_cs.Detach();
     (void)g_downsample_cs.Detach();
     (void)g_downsample_pq_encode_cs.Detach();
+    (void)g_dequant_mv_cs.Detach();
+    (void)g_dequant_mv_cb.Detach();
     g_merged_2uav = false;
     g_merged_pq_2uav = false;
     g_motion_1uav = false;
@@ -548,6 +634,7 @@ void detach_on_process_exit() noexcept
     g_pq_attempted = false;
     g_downsample_attempted = false;
     g_downsample_pq_attempted = false;
+    g_dequant_mv_attempted = false;
 }
 
 // 每帧派发之前调用一次；值与上次相同则跳过上传。
