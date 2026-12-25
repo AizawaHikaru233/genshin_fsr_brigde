@@ -935,11 +935,29 @@ void test_latch_state_machine()
     CHECK(s3.disabled);
 }
 
+void test_can_hot_switch_boost()
+{
+    using ngx_reflex::Mode;
+    using ngx_reflex::can_hot_switch_boost;
+
+    const Mode all[3] = { Mode::Off, Mode::On, Mode::Boost };
+    for (Mode cur : all)
+    {
+        for (Mode target : all)
+        {
+            const bool expected = (cur == Mode::On || cur == Mode::Boost) &&
+                                  (target == Mode::On || target == Mode::Boost);
+            CHECK_EQ(can_hot_switch_boost(cur, target), expected);
+        }
+    }
+}
+
 } // namespace
 
 int main()
 {
     test_parse_mode();
+    test_can_hot_switch_boost();
     test_abi_and_constants();
     test_summarize_latency_report();
     test_optiscaler_probes_and_conflict();

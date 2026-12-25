@@ -2958,6 +2958,7 @@ void load_config()
         mfg_cfg.num_frames_to_generate = dlssg_parsed.num_frames_to_generate;
         mfg_cfg.dynamic_target_fps = dlssg_parsed.dynamic_target_fps;
         ngx_dlssg::set_mfg_config(mfg_cfg);
+        ngx_dlssg::set_reflex_boost(g_config.fb_low_latency == ngx_reflex::Mode::Boost);
         ngx_dlssg::set_pool_exporter(&dlssg_pool_export_adapter, nullptr);
         ngx_dlssg::set_completed_fence_getter(&dlssg_completed_fence_adapter, nullptr);
         ngx_dlssg::set_on_activated_callback(&dlssg_on_activated_adapter);
@@ -10542,9 +10543,35 @@ void install_context_hooks(ID3D11DeviceContext *context)
         out.fg_hot_toggleable = ffx_fg_ready || sl_fg_ready;
         out.fg_is_streamline = sl_fg_ready;
         out.fg_label = sl_fg_ready ? "DLSS-G" : (ffx_fg_ready ? "FSR-FG" : ((bk == ffx::BackendKind::Ngx) ? "DLSS-G" : "FSR-FG"));
-        out.low_latency_label = low_latency_uses_reflex()
-                                    ? "NVIDIA Reflex"
-                                    : (low_latency_uses_antilag2() ? "AMD Anti-Lag 2" : "off");
+        out.reflex_boost_hot_toggleable = false;
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+        if (sl_fg_ready)
+        {
+            // 2026-12-25（复审修复）：与 apply_live_config 守卫一致，启动期 Off(0) 时不标记可热切。
+            out.reflex_boost_hot_toggleable = (g_config.fb_low_latency != ngx_reflex::Mode::Off);
+            out.low_latency_label = ngx_dlssg::is_reflex_boost()
+                                        ? "NVIDIA Reflex (Boost)"
+                                        : "NVIDIA Reflex (On)";
+        }
+        else
+#endif
+        if (low_latency_uses_reflex())
+        {
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+            const bool reflex_armed = ngx_reflex::is_armed();
+            out.reflex_boost_hot_toggleable = reflex_armed;
+            const bool boost_on = reflex_armed
+                                      ? ngx_reflex::is_boost_active()
+                                      : (g_config.fb_low_latency == ngx_reflex::Mode::Boost);
+            out.low_latency_label = boost_on ? "NVIDIA Reflex (Boost)" : "NVIDIA Reflex (On)";
+#else
+            out.low_latency_label = "NVIDIA Reflex";
+#endif
+        }
+        else
+        {
+            out.low_latency_label = low_latency_uses_antilag2() ? "AMD Anti-Lag 2" : "off";
+        }
         out.optiscaler_present = GetModuleHandleW(L"OptiScaler.dll") != nullptr;
         out.reshade_present = GetModuleHandleW(L"ReShade64.dll") != nullptr ||
                               GetModuleHandleW(L"ReShade32.dll") != nullptr;
@@ -10730,6 +10757,39 @@ void install_context_hooks(ID3D11DeviceContext *context)
             ngx::set_render_preset(clamped_preset);
             ngx12::set_render_preset(clamped_preset);
             LOG_INFO(blog::cat::core, "bridge_osd live_dlss_preset preset=" + std::to_string(clamped_preset));
+        }
+        // 2026-12-25（Reflex Boost 热切）：仅允许 On(1) ↔ Boost(2) 热切换，涉及 Off(0) 需重启。
+        if (g_config.fb_low_latency != ngx_reflex::Mode::Off &&
+            (c.fb_low_latency == 1 || c.fb_low_latency == 2))
+        {
+            const auto target_ll = static_cast<ngx_reflex::Mode>(c.fb_low_latency);
+            const bool want_boost = (target_ll == ngx_reflex::Mode::Boost);
+            const bool changed = (target_ll != g_config.fb_low_latency);
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+            if (d3d12_proxy::is_streamline_swapchain_ready())
+            {
+                if (changed)
+                {
+                    g_config.fb_low_latency = target_ll;
+                    ngx_dlssg::set_reflex_boost(want_boost);
+                    LOG_INFO(blog::cat::core, "bridge_osd live_reflex_boost backend=streamline boost=" +
+                                                  std::to_string(want_boost ? 1 : 0));
+                }
+            }
+            else
+#endif
+            {
+                // 2026-12-25（复审修复）：若此前 SetSleepMode 失败回滚，真实生效态与目标不一致时也允许再次应用重试。
+                const bool need_retry = ngx_reflex::is_armed() &&
+                                        (ngx_reflex::is_boost_active() != want_boost);
+                if ((changed || need_retry) && ngx_reflex::set_boost_live(want_boost))
+                {
+                    g_config.fb_low_latency = target_ll;
+                    if (changed)
+                        LOG_INFO(blog::cat::core, "bridge_osd live_reflex_boost backend=nvapi boost=" +
+                                                      std::to_string(want_boost ? 1 : 0));
+                }
+            }
         }
 #endif
         g_config.fb_osd_show_fps = c.fb_osd_show_fps;

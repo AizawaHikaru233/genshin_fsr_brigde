@@ -2190,6 +2190,9 @@ bool is_runtime_active() noexcept;
 bool is_upscaler_paused() noexcept;
 std::uint32_t last_presented_frames() noexcept;
 void set_upscaler_paused(bool paused) noexcept;
+// 2026-12-25（Reflex Boost 热切）：记录目标 Boost 模式并置脏，由建链或下一帧 Present 前安全下发。
+void set_reflex_boost(bool boost) noexcept;
+bool is_reflex_boost() noexcept;
 
 // ---- 运行期回调解耦（不依赖其他模块符号）----
 using PoolExportFn = bool (*)(void *user, void *snapshot_out);

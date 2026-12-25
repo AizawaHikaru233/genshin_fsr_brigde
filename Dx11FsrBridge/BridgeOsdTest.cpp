@@ -225,6 +225,33 @@ static void test_fg_yield_no_auto_resume()
     CHECK(should_auto_disable_fg_on_yield(true, true));
 }
 
+static void test_low_latency_hot_switch()
+{
+    // 全组合穷举：(saved 0/1/2) × (cur 0/1/2) × (reflex_hot_ok false/true)。
+    for (int saved = 0; saved <= 2; ++saved)
+    {
+        for (int cur = 0; cur <= 2; ++cur)
+        {
+            const bool want_no_hot = (saved != cur);
+            CHECK(low_latency_change_needs_restart(saved, cur, false) == want_no_hot);
+
+            const bool on_boost_pair = (saved == 1 || saved == 2) && (cur == 1 || cur == 2);
+            const bool want_hot = (saved != cur) && !on_boost_pair;
+            CHECK(low_latency_change_needs_restart(saved, cur, true) == want_hot);
+
+            EditableConfig base {};
+            EditableConfig next = base;
+            base.fb_low_latency = saved;
+            next.fb_low_latency = cur;
+            CHECK(has_restart_changes(base, next, true, false, false, false) == want_no_hot);
+            CHECK(has_restart_changes(base, next, true, false, false, true) == want_hot);
+        }
+    }
+
+    RuntimeSnapshot rt {};
+    CHECK(!rt.reflex_boost_hot_toggleable);
+}
+
 int main()
 {
     test_geometry_and_avoidance();
@@ -232,6 +259,7 @@ int main()
     test_fps_tracker_fg_multiplier();
     test_ini_diff_and_comment_preserve();
     test_fg_yield_no_auto_resume();
+    test_low_latency_hot_switch();
     std::printf("BridgeOsdTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
