@@ -94,9 +94,14 @@ namespace d3d12_proxy
             UINT fg_local_ui_w = 0;
             UINT fg_local_ui_h = 0;
             DXGI_FORMAT fg_local_ui_fmt = DXGI_FORMAT_UNKNOWN;
-            // 2026-12-25（方案 2 直派发 FG）：第二段真实帧呈现命令列表（与首段插帧呈现分开提交，互不阻塞）。
+            // 2026-12-25（方案 2 直派发 FG）：第二段真实帧呈现命令列表 + 本地真实帧副本（解除 v2 等待半帧节拍的阻塞）。
             ComPtr<ID3D12CommandAllocator> direct_real_allocator;
             ComPtr<ID3D12GraphicsCommandList> direct_real_list;
+            ComPtr<ID3D12Resource> direct_local_real;
+            UINT direct_local_real_w = 0;
+            UINT direct_local_real_h = 0;
+            DXGI_FORMAT direct_local_real_fmt = DXGI_FORMAT_UNKNOWN;
+            UINT64 direct_slot_fence_val = 0;
 #endif
         };
 
@@ -3949,6 +3954,62 @@ MrtOut main(float4 pos : SV_Position)
                 return true;
             }
 
+            bool ensure_direct_local_real_locked(CmdSlot &slot, UINT width, UINT height, DXGI_FORMAT fmt)
+            {
+                if (!m_d12_dev || width == 0 || height == 0 || fmt == DXGI_FORMAT_UNKNOWN)
+                    return false;
+                if (slot.direct_local_real && slot.direct_local_real_w == width &&
+                    slot.direct_local_real_h == height && slot.direct_local_real_fmt == fmt)
+                    return true;
+                slot.direct_local_real.Reset();
+                slot.direct_local_real_w = 0;
+                slot.direct_local_real_h = 0;
+                slot.direct_local_real_fmt = DXGI_FORMAT_UNKNOWN;
+
+                D3D12_HEAP_PROPERTIES hp {};
+                hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+                D3D12_RESOURCE_DESC rd {};
+                rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                rd.Width = width;
+                rd.Height = height;
+                rd.DepthOrArraySize = 1;
+                rd.MipLevels = 1;
+                rd.Format = fmt;
+                rd.SampleDesc.Count = 1;
+                rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+                rd.Flags = D3D12_RESOURCE_FLAG_NONE;
+                if (FAILED(m_d12_dev->CreateCommittedResource(
+                        &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                        D3D12_RESOURCE_STATE_COMMON, nullptr,
+                        IID_PPV_ARGS(&slot.direct_local_real))) ||
+                    !slot.direct_local_real)
+                {
+                    slot.direct_local_real.Reset();
+                    return false;
+                }
+                slot.direct_local_real_w = width;
+                slot.direct_local_real_h = height;
+                slot.direct_local_real_fmt = fmt;
+                return true;
+            }
+
+            bool ensure_direct_slot_fence_locked()
+            {
+                if (m_direct_slot_fence)
+                    return true;
+                if (!m_d12_dev)
+                    return false;
+                if (FAILED(m_d12_dev->CreateFence(
+                        0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_direct_slot_fence))) ||
+                    !m_direct_slot_fence)
+                {
+                    m_direct_slot_fence.Reset();
+                    return false;
+                }
+                m_direct_slot_fence_val = 0;
+                return true;
+            }
+
             // 2026-12-25（方案 2 半帧节拍）：在插帧 Present 与真实帧 Present 之间等待半帧间隔，
             // 仅运行在独立异步 Present 线程，不阻塞游戏 D3D11 渲染线程。
             void direct_pacing_wait_half_frame() noexcept
@@ -3989,7 +4050,7 @@ MrtOut main(float4 pos : SV_Position)
                     const double rem_ms =
                         static_cast<double>(target_qpc - cur) * 1000.0 /
                         static_cast<double>(m_direct_pacing_qpc_freq);
-                    if (rem_ms > 2.0)
+                    if (rem_ms > 3.5)
                         Sleep(1);
                     else
                         YieldProcessor();
@@ -4085,6 +4146,27 @@ MrtOut main(float4 pos : SV_Position)
                 if (queue_ready && slot_ok && active_slot != nullptr)
                 {
                     CmdSlot &slot = *active_slot;
+                    // 若该槽上一轮直派发第二段命令尚未完成，先等待其独立围栏，保证 direct_real_allocator / direct_local_real 安全复用。
+                    if (m_direct_slot_fence && slot.direct_slot_fence_val != 0 &&
+                        m_direct_slot_fence->GetCompletedValue() < slot.direct_slot_fence_val)
+                    {
+                        const ULONGLONG deadline = GetTickCount64() + 1000;
+                        while (m_direct_slot_fence->GetCompletedValue() < slot.direct_slot_fence_val)
+                        {
+                            if (GetTickCount64() >= deadline)
+                                break;
+                            if (slot.event != nullptr &&
+                                SUCCEEDED(m_direct_slot_fence->SetEventOnCompletion(
+                                    slot.direct_slot_fence_val, slot.event)))
+                            {
+                                (void)WaitForSingleObject(slot.event, 1000);
+                            }
+                            else
+                            {
+                                YieldProcessor();
+                            }
+                        }
+                    }
                     if (run_fg && fg.upscale_fence && fg.upscale_fence_value != 0 &&
                         fg.upscale_fence->GetCompletedValue() < fg.upscale_fence_value)
                     {
@@ -4099,7 +4181,9 @@ MrtOut main(float4 pos : SV_Position)
 
                     const bool direct_ready = run_fg &&
                         ensure_fg_interp_output_locked(m_display_w, m_display_h, m_real_format) &&
-                        ensure_direct_real_cmd_locked(slot);
+                        ensure_direct_real_cmd_locked(slot) &&
+                        ensure_direct_local_real_locked(slot, m_display_w, m_display_h, m_real_format) &&
+                        ensure_direct_slot_fence_locked();
 
                     if (direct_ready)
                     {
@@ -4282,7 +4366,9 @@ MrtOut main(float4 pos : SV_Position)
                                 const UINT gen_idx =
                                     m_real_sc->GetCurrentBackBufferIndex() % m_real_bbs.size();
                                 ID3D12Resource *real_bb_gen = m_real_bbs[gen_idx].Get();
-                                D3D12_RESOURCE_BARRIER copy_pre[2] {};
+                                // 2026-12-25（直派发性能修复）：在同一命令列表内将 m_bb_d12 拷贝到 slot.direct_local_real
+                                // 并立刻 Signal(job.v2)，解除游戏 D3D11 线程等待半帧节拍（~2.7ms）的阻塞。
+                                D3D12_RESOURCE_BARRIER copy_pre[4] {};
                                 copy_pre[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                                 copy_pre[0].Transition.pResource = m_fg_interp_out.Get();
                                 copy_pre[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
@@ -4293,10 +4379,21 @@ MrtOut main(float4 pos : SV_Position)
                                 copy_pre[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
                                 copy_pre[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
                                 copy_pre[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-                                cmd->ResourceBarrier(2, copy_pre);
+                                copy_pre[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                copy_pre[2].Transition.pResource = m_bb_d12.Get();
+                                copy_pre[2].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                copy_pre[2].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                                copy_pre[2].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                                copy_pre[3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                copy_pre[3].Transition.pResource = slot.direct_local_real.Get();
+                                copy_pre[3].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                copy_pre[3].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                                copy_pre[3].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+                                cmd->ResourceBarrier(4, copy_pre);
                                 cmd->CopyResource(real_bb_gen, m_fg_interp_out.Get());
+                                cmd->CopyResource(slot.direct_local_real.Get(), m_bb_d12.Get());
 
-                                D3D12_RESOURCE_BARRIER post[5] {};
+                                D3D12_RESOURCE_BARRIER post[6] {};
                                 post[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                                 post[0].Transition.pResource = m_fg_interp_out.Get();
                                 post[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
@@ -4310,7 +4407,7 @@ MrtOut main(float4 pos : SV_Position)
                                 post[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                                 post[2].Transition.pResource = m_bb_d12.Get();
                                 post[2].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                                post[2].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                                post[2].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
                                 post[2].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
                                 post[3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                                 post[3].Transition.pResource = fg.depth.Get();
@@ -4322,11 +4419,21 @@ MrtOut main(float4 pos : SV_Position)
                                 post[4].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
                                 post[4].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                                 post[4].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
-                                cmd->ResourceBarrier(5, post);
+                                post[5].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                post[5].Transition.pResource = slot.direct_local_real.Get();
+                                post[5].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                post[5].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                                post[5].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                                cmd->ResourceBarrier(6, post);
                                 if (SUCCEEDED(slot.list->Close()))
                                 {
                                     ID3D12CommandList *lists[] = { cmd };
                                     m_present_queue->ExecuteCommandLists(1, lists);
+                                    if (SUCCEEDED(m_present_queue->Signal(m_fence12_d12.Get(), job.v2)))
+                                    {
+                                        slot.fence_value = job.v2;
+                                        signaled_v2 = true;
+                                    }
                                     const HRESULT gen_hr = do_present(0, gen_eff_flags, false);
                                     if (SUCCEEDED(gen_hr))
                                     {
@@ -4343,7 +4450,7 @@ MrtOut main(float4 pos : SV_Position)
                                                      std::to_string(m_display_h) +
                                                      " fmt=" + std::to_string(static_cast<unsigned>(m_real_format)));
                                         }
-                                        // 半帧节拍等待后呈现真实帧。
+                                        // 半帧节拍等待后从 slot.direct_local_real 呈现真实帧（不再阻塞游戏 D3D11 线程的 v2）。
                                         direct_pacing_wait_half_frame();
                                         if (SUCCEEDED(slot.direct_real_allocator->Reset()) &&
                                             SUCCEEDED(slot.direct_real_list->Reset(
@@ -4353,33 +4460,33 @@ MrtOut main(float4 pos : SV_Position)
                                             const UINT real_idx =
                                                 m_real_sc->GetCurrentBackBufferIndex() % m_real_bbs.size();
                                             ID3D12Resource *real_bb = m_real_bbs[real_idx].Get();
-                                            D3D12_RESOURCE_BARRIER rb[2] {};
-                                            rb[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                                            rb[0].Transition.pResource = m_bb_d12.Get();
-                                            rb[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                                            rb[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
-                                            rb[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-                                            rb[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                                            rb[1].Transition.pResource = real_bb;
-                                            rb[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                                            rb[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
-                                            rb[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-                                            rcmd->ResourceBarrier(2, rb);
-                                            rcmd->CopyResource(real_bb, m_bb_d12.Get());
-                                            rb[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-                                            rb[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
-                                            rb[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-                                            rb[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-                                            rcmd->ResourceBarrier(2, rb);
+                                            D3D12_RESOURCE_BARRIER rb_pre {};
+                                            rb_pre.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                            rb_pre.Transition.pResource = real_bb;
+                                            rb_pre.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                            rb_pre.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+                                            rb_pre.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+                                            rcmd->ResourceBarrier(1, &rb_pre);
+                                            rcmd->CopyResource(real_bb, slot.direct_local_real.Get());
+                                            D3D12_RESOURCE_BARRIER rb_post[2] {};
+                                            rb_post[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                            rb_post[0].Transition.pResource = slot.direct_local_real.Get();
+                                            rb_post[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                            rb_post[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                                            rb_post[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                                            rb_post[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                            rb_post[1].Transition.pResource = real_bb;
+                                            rb_post[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                            rb_post[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                                            rb_post[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+                                            rcmd->ResourceBarrier(2, rb_post);
                                             if (SUCCEEDED(slot.direct_real_list->Close()))
                                             {
                                                 ID3D12CommandList *rlists[] = { rcmd };
                                                 m_present_queue->ExecuteCommandLists(1, rlists);
-                                                if (SUCCEEDED(m_present_queue->Signal(m_fence12_d12.Get(), job.v2)))
-                                                {
-                                                    slot.fence_value = job.v2;
-                                                    signaled_v2 = true;
-                                                }
+                                                const UINT64 sfv = ++m_direct_slot_fence_val;
+                                                if (SUCCEEDED(m_present_queue->Signal(m_direct_slot_fence.Get(), sfv)))
+                                                    slot.direct_slot_fence_val = sfv;
                                             }
                                         }
                                         amd_antilag2::dx12_mark_end_of_frame(m_al2_dx12);
@@ -4387,6 +4494,30 @@ MrtOut main(float4 pos : SV_Position)
                                         LARGE_INTEGER t_now {};
                                         QueryPerformanceCounter(&t_now);
                                         m_direct_pacing_prev_qpc = static_cast<UINT64>(t_now.QuadPart);
+                                    }
+                                    else
+                                    {
+                                        // 插帧 Present 失败：将 slot.direct_local_real 恢复回 COMMON 状态。
+                                        if (SUCCEEDED(slot.direct_real_allocator->Reset()) &&
+                                            SUCCEEDED(slot.direct_real_list->Reset(
+                                                slot.direct_real_allocator.Get(), nullptr)))
+                                        {
+                                            D3D12_RESOURCE_BARRIER fix_b {};
+                                            fix_b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                            fix_b.Transition.pResource = slot.direct_local_real.Get();
+                                            fix_b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                            fix_b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                                            fix_b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                                            slot.direct_real_list->ResourceBarrier(1, &fix_b);
+                                            if (SUCCEEDED(slot.direct_real_list->Close()))
+                                            {
+                                                ID3D12CommandList *flists[] = { slot.direct_real_list.Get() };
+                                                m_present_queue->ExecuteCommandLists(1, flists);
+                                                const UINT64 sfv = ++m_direct_slot_fence_val;
+                                                if (SUCCEEDED(m_present_queue->Signal(m_direct_slot_fence.Get(), sfv)))
+                                                    slot.direct_slot_fence_val = sfv;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -6335,6 +6466,8 @@ MrtOut main(float4 pos : SV_Position)
                     slot.fg_local_ui.Reset();
                     slot.direct_real_list.Reset();
                     slot.direct_real_allocator.Reset();
+                    slot.direct_local_real.Reset();
+                    slot.direct_slot_fence_val = 0;
 #endif
                     if (slot.event != nullptr)
                     {
@@ -6347,6 +6480,10 @@ MrtOut main(float4 pos : SV_Position)
                 m_fence12_d11.Reset();
                 m_fence11_d12.Reset();
                 m_fence12_d12.Reset();
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                m_direct_slot_fence.Reset();
+                m_direct_slot_fence_val = 0;
+#endif
                 for (std::atomic<UINT64> &sv : m_hudless_slot_v2)
                     sv.store(0, std::memory_order_release);
                 m_hudless_yflip_ps.Reset();
@@ -6434,6 +6571,7 @@ MrtOut main(float4 pos : SV_Position)
                 (void)m_real_sc.Detach();
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
                 (void)m_fg_interp_out.Detach();
+                (void)m_direct_slot_fence.Detach();
 #endif
                 for (ComPtr<ID3D12Resource> &bb : m_real_bbs)
                     (void)bb.Detach();
@@ -6481,6 +6619,8 @@ MrtOut main(float4 pos : SV_Position)
                     (void)slot.fg_local_ui.Detach();
                     (void)slot.direct_real_list.Detach();
                     (void)slot.direct_real_allocator.Detach();
+                    (void)slot.direct_local_real.Detach();
+                    slot.direct_slot_fence_val = 0;
 #endif
                     slot.event = nullptr;
                     slot.fence_value = 0;
@@ -6671,6 +6811,8 @@ MrtOut main(float4 pos : SV_Position)
             UINT m_fg_interp_out_w = 0;
             UINT m_fg_interp_out_h = 0;
             DXGI_FORMAT m_fg_interp_out_fmt = DXGI_FORMAT_UNKNOWN;
+            ComPtr<ID3D12Fence> m_direct_slot_fence;
+            UINT64 m_direct_slot_fence_val = 0;
             UINT64 m_direct_pacing_prev_qpc = 0;
             UINT64 m_direct_pacing_qpc_freq = 0;
             double m_direct_pacing_avg_ms = 8.33;
