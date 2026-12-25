@@ -3717,8 +3717,10 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
     dispatch.cameraFovAngleVertical = input.camera_fov_vertical;
     dispatch.viewSpaceToMetersFactor = 1.0f;
 
-    // 2026-12-25（OSD 上采样 GPU 耗时）：先回读当前已完成槽位的时间戳（无锁无等待），
-    // 再在 g_runtime.dispatch 前后写入本槽位起止时间戳；关闭 OSD 时仅 1 次 relaxed 读跳过。
+    // 2026-12-25（OSD 上采样 GPU 耗时，按 §二.5 降采样至 1/32 帧）：
+    // 先回读当前已完成槽位的时间戳（无锁无等待），仅每 32 帧在异步计算队列写一次起止时间戳
+    // （约 8 Hz，满足 500ms OSD 刷新且避免每帧 EndQuery(TIMESTAMP) 触发计算队列管线排空）。
+    static std::uint32_t s_upscale_ts_seq = 0;
     bool record_ts = false;
     if (g_upscale_timing_enabled.load(std::memory_order_relaxed))
     {
@@ -3779,15 +3781,18 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
                         {
                             g_upscale_latest_ms.store(ms, std::memory_order_relaxed);
                             const float prev_avg = g_upscale_avg_ms.load(std::memory_order_relaxed);
-                            const float next_avg = (prev_avg <= 0.0f) ? ms : (prev_avg * 0.92f + ms * 0.08f);
+                            const float next_avg = (prev_avg <= 0.0f) ? ms : (prev_avg * 0.85f + ms * 0.15f);
                             g_upscale_avg_ms.store(next_avg, std::memory_order_relaxed);
                         }
                     }
                 }
                 slot.ts_recorded = false;
             }
-            cmd->EndQuery(g_upscale_ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot_idx * 2);
-            record_ts = true;
+            if ((s_upscale_ts_seq++ & 31u) == 0u)
+            {
+                cmd->EndQuery(g_upscale_ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot_idx * 2);
+                record_ts = true;
+            }
         }
     }
     else
