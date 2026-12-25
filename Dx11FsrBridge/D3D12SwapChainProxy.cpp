@@ -2333,6 +2333,12 @@ MrtOut main(float4 pos : SV_Position)
 #endif
                 if (m_cb.log)
                 {
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                    const bool fg_direct_dispatch = m_fg_direct_dispatch;
+#else
+                    // 2026-12-26（对齐 upstream 205eddc）：无 FFX FG 头文件构型下 m_fg_direct_dispatch 未声明，固定为 false。
+                    const bool fg_direct_dispatch = false;
+#endif
                     m_cb.log("d3d12_proxy_swapchain created size=" +
                              std::to_string(d12_desc.Width) + "x" +
                              std::to_string(d12_desc.Height) +
@@ -2342,7 +2348,7 @@ MrtOut main(float4 pos : SV_Position)
                              " buffers=" + std::to_string(d12_desc.BufferCount) +
                              " mode=" + (m_streamline_mode ? "streamline" :
                                          (m_ffx_fg_mode
-                                              ? (m_fg_direct_dispatch
+                                              ? (fg_direct_dispatch
                                                      ? "ffx_fg_direct"
                                                      : (m_async_present_active ? "ffx_fg_async" : "ffx_fg"))
                                               : "sync")) +
