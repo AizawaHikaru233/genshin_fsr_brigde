@@ -72,7 +72,11 @@ std::atomic_bool g_want_capture_mouse { false };
 std::atomic_bool g_cursor_unclipped { false };
 
 // ---- 受 g_mutex 保护的状态 ----
-std::mutex g_mutex;
+// 2026-12-25（Fix 0xC000041D）：必须用 recursive_mutex。
+// ImGui_ImplWin32_WndProcHandler 在鼠标按下/松开时会调 ::SetCapture / ::ReleaseCapture，
+// Windows 会在同线程同步重入 osd_wndproc(WM_CAPTURECHANGED)；非递归 std::mutex 会抛出
+// std::system_error(resource_deadlock_would_occur) 并穿透 WndProc 触发 0xC000041D 崩溃。
+std::recursive_mutex g_mutex;
 std::wstring g_ini_path;
 EditableConfig g_cfg {};
 EditableConfig g_saved_cfg {}; // 上次加载或保存到磁盘的基线，用于差异化保存与“未保存”提示
@@ -83,7 +87,7 @@ bool g_fps_compact = false;
 
 HWND g_hwnd = nullptr;
 HWND g_imgui_hwnd = nullptr;
-WNDPROC g_orig_wndproc = nullptr;
+std::atomic<WNDPROC> g_orig_wndproc { nullptr };
 bool g_subclassed = false;
 
 ImGuiContext *g_imgui_ctx = nullptr;
@@ -761,107 +765,137 @@ bool is_mouse_raw_input(LPARAM lp) noexcept
     return false;
 }
 
+thread_local int g_wndproc_depth = 0;
+
+struct ScopedWndProcDepth
+{
+    ScopedWndProcDepth() noexcept { ++g_wndproc_depth; }
+    ~ScopedWndProcDepth() noexcept { --g_wndproc_depth; }
+};
+
 LRESULT CALLBACK osd_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    const WNDPROC orig_wp = g_orig_wndproc.load(std::memory_order_acquire);
+    auto call_orig = [&]() -> LRESULT {
+        return orig_wp != nullptr ? CallWindowProcW(orig_wp, hwnd, msg, wp, lp)
+                                  : DefWindowProcW(hwnd, msg, wp, lp);
+    };
+
     if (!g_enabled_fast.load(std::memory_order_acquire) ||
         g_detached.load(std::memory_order_acquire))
-        return CallWindowProcW(g_orig_wndproc, hwnd, msg, wp, lp);
+        return call_orig();
 
-    // 1) Insert 按下边沿：切换开关，绝不吞键（保证与 OptiScaler 同步）
-    if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wp == k_hotkey_vk && ((lp & (1LL << 30)) == 0))
+    // 2026-12-25（Fix 0xC000041D）：同步重入（例如 SetCapture/ReleaseCapture 触发的
+    // WM_CAPTURECHANGED）直接透传，避免重入 ImGui；同时兜底 catch(...) 杜绝 C++ 异常穿透 WndProc。
+    if (g_wndproc_depth > 0)
+        return call_orig();
+
+    try
     {
-        std::lock_guard lock(g_mutex);
-        const double now = now_ms();
-        if (now - g_last_toggle_ms >= k_toggle_debounce_ms)
-            set_menu_visible_locked(!g_menu_visible.load(std::memory_order_acquire));
-        return CallWindowProcW(g_orig_wndproc, hwnd, msg, wp, lp);
-    }
+        ScopedWndProcDepth depth_guard;
 
-    if (!g_menu_visible.load(std::memory_order_acquire))
-        return CallWindowProcW(g_orig_wndproc, hwnd, msg, wp, lp);
-
-    const bool opti = g_optiscaler_present.load(std::memory_order_acquire);
-
-    // 2) 未注入 OptiScaler 时，Esc 关闭面板并吞掉按键（避免同时呼出游戏派蒙菜单）
-    if (!opti && msg == WM_KEYDOWN && wp == VK_ESCAPE && ((lp & (1LL << 30)) == 0))
-    {
-        std::lock_guard lock(g_mutex);
-        set_menu_visible_locked(false);
-        return 0;
-    }
-
-    // 3) 喂给 ImGui（仅短时持锁，绝不跨 CallWindowProcW 持锁）
-    bool inside_panel = g_want_capture_mouse.load(std::memory_order_acquire);
-    {
-        std::lock_guard lock(g_mutex);
-        if (g_imgui_ctx != nullptr)
+        // 1) Insert 按下边沿：切换开关，绝不吞键（保证与 OptiScaler 同步）
+        if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wp == k_hotkey_vk && ((lp & (1LL << 30)) == 0))
         {
-            ScopedImGuiContext sc(g_imgui_ctx);
-            ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp);
-            const ImGuiIO &io = ImGui::GetIO();
-            if (io.WantCaptureMouse)
-                inside_panel = true;
-        }
-    }
-
-    // 4) 已注入 OptiScaler：仅拦截落在我方面板内的鼠标操作，其余全部放行给 OptiScaler / 游戏
-    if (opti)
-    {
-        if (inside_panel)
-        {
-            switch (msg)
             {
-            case WM_LBUTTONDOWN:
-            case WM_LBUTTONUP:
-            case WM_LBUTTONDBLCLK:
-            case WM_RBUTTONDOWN:
-            case WM_RBUTTONUP:
-            case WM_RBUTTONDBLCLK:
-            case WM_MBUTTONDOWN:
-            case WM_MBUTTONUP:
-            case WM_MOUSEWHEEL:
-            case WM_MOUSEHWHEEL:
-                return 0;
-            default:
-                break;
+                std::lock_guard lock(g_mutex);
+                const double now = now_ms();
+                if (now - g_last_toggle_ms >= k_toggle_debounce_ms)
+                    set_menu_visible_locked(!g_menu_visible.load(std::memory_order_acquire));
+            }
+            return call_orig();
+        }
+
+        if (!g_menu_visible.load(std::memory_order_acquire))
+            return call_orig();
+
+        const bool opti = g_optiscaler_present.load(std::memory_order_acquire);
+
+        // 2) 未注入 OptiScaler 时，Esc 关闭面板并吞掉按键（避免同时呼出游戏派蒙菜单）
+        if (!opti && msg == WM_KEYDOWN && wp == VK_ESCAPE && ((lp & (1LL << 30)) == 0))
+        {
+            std::lock_guard lock(g_mutex);
+            set_menu_visible_locked(false);
+            return 0;
+        }
+
+        // 3) 喂给 ImGui（仅短时持锁，绝不跨 CallWindowProcW 持锁）
+        bool inside_panel = g_want_capture_mouse.load(std::memory_order_acquire);
+        {
+            std::lock_guard lock(g_mutex);
+            if (g_imgui_ctx != nullptr)
+            {
+                ScopedImGuiContext sc(g_imgui_ctx);
+                ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp);
+                const ImGuiIO &io = ImGui::GetIO();
+                if (io.WantCaptureMouse)
+                    inside_panel = true;
             }
         }
-        return CallWindowProcW(g_orig_wndproc, hwnd, msg, wp, lp);
-    }
 
-    // 5) 未注入 OptiScaler：拦截游戏鼠标与鼠标 Raw Input（阻止背后镜头转动），由 ImGui 渲染光标
-    switch (msg)
-    {
-    case WM_SETCURSOR:
-        if (LOWORD(lp) == HTCLIENT)
+        // 4) 已注入 OptiScaler：仅拦截落在我方面板内的鼠标操作，其余全部放行给 OptiScaler / 游戏
+        if (opti)
         {
-            SetCursor(nullptr);
-            return TRUE;
+            if (inside_panel)
+            {
+                switch (msg)
+                {
+                case WM_LBUTTONDOWN:
+                case WM_LBUTTONUP:
+                case WM_LBUTTONDBLCLK:
+                case WM_RBUTTONDOWN:
+                case WM_RBUTTONUP:
+                case WM_RBUTTONDBLCLK:
+                case WM_MBUTTONDOWN:
+                case WM_MBUTTONUP:
+                case WM_MOUSEWHEEL:
+                case WM_MOUSEHWHEEL:
+                    return 0;
+                default:
+                    break;
+                }
+            }
+            return call_orig();
         }
-        break;
-    case WM_INPUT:
-        if (is_mouse_raw_input(lp))
+
+        // 5) 未注入 OptiScaler：拦截游戏鼠标与鼠标 Raw Input（阻止背后镜头转动），由 ImGui 渲染光标
+        switch (msg)
+        {
+        case WM_SETCURSOR:
+            if (LOWORD(lp) == HTCLIENT)
+            {
+                SetCursor(nullptr);
+                return TRUE;
+            }
+            break;
+        case WM_INPUT:
+            if (is_mouse_raw_input(lp))
+                return 0;
+            break;
+        case WM_MOUSEMOVE:
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONUP:
+        case WM_LBUTTONDBLCLK:
+        case WM_RBUTTONDOWN:
+        case WM_RBUTTONUP:
+        case WM_RBUTTONDBLCLK:
+        case WM_MBUTTONDOWN:
+        case WM_MBUTTONUP:
+        case WM_XBUTTONDOWN:
+        case WM_XBUTTONUP:
+        case WM_MOUSEWHEEL:
+        case WM_MOUSEHWHEEL:
             return 0;
-        break;
-    case WM_MOUSEMOVE:
-    case WM_LBUTTONDOWN:
-    case WM_LBUTTONUP:
-    case WM_LBUTTONDBLCLK:
-    case WM_RBUTTONDOWN:
-    case WM_RBUTTONUP:
-    case WM_RBUTTONDBLCLK:
-    case WM_MBUTTONDOWN:
-    case WM_MBUTTONUP:
-    case WM_XBUTTONDOWN:
-    case WM_XBUTTONUP:
-    case WM_MOUSEWHEEL:
-    case WM_MOUSEHWHEEL:
-        return 0;
-    default:
-        break;
+        default:
+            break;
+        }
+    }
+    catch (...)
+    {
+        // 钩子内禁止向外抛异常（§二.3）
     }
 
-    return CallWindowProcW(g_orig_wndproc, hwnd, msg, wp, lp);
+    return call_orig();
 }
 
 // ---- 帧计时与热键兜底轮询 ----
@@ -1782,17 +1816,23 @@ void on_hwnd_seen(HWND hwnd) noexcept
     std::lock_guard lock(g_mutex);
     if (g_hwnd == hwnd && g_subclassed)
         return;
-    if (g_subclassed && g_hwnd != nullptr && g_orig_wndproc != nullptr)
+    if (g_subclassed && g_hwnd != nullptr)
     {
-        SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_orig_wndproc));
+        const WNDPROC prev = g_orig_wndproc.exchange(nullptr, std::memory_order_acq_rel);
+        if (prev != nullptr)
+            SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(prev));
         g_subclassed = false;
-        g_orig_wndproc = nullptr;
     }
     g_hwnd = hwnd;
-    g_orig_wndproc = reinterpret_cast<WNDPROC>(
+    // 先预置当前 WndProc，避免 SetWindowLongPtrW 生效瞬间窗口线程进入 osd_wndproc 读到空指针。
+    const WNDPROC pre = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(hwnd, GWLP_WNDPROC));
+    if (pre != nullptr && pre != &osd_wndproc)
+        g_orig_wndproc.store(pre, std::memory_order_release);
+    const WNDPROC orig = reinterpret_cast<WNDPROC>(
         SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&osd_wndproc)));
-    if (g_orig_wndproc != nullptr)
+    if (orig != nullptr && orig != &osd_wndproc)
     {
+        g_orig_wndproc.store(orig, std::memory_order_release);
         g_subclassed = true;
         log_line("bridge_osd wndproc_installed");
     }
@@ -1807,8 +1847,14 @@ void render_on_target(ID3D11DeviceContext *ctx,
                       bool target_is_srgb,
                       bool premul_out) noexcept
 {
-    render_on_target_impl(ctx, explicit_rtv, target_tex, width, height,
-                          is_hdr10, target_is_srgb, premul_out, false);
+    try
+    {
+        render_on_target_impl(ctx, explicit_rtv, target_tex, width, height,
+                              is_hdr10, target_is_srgb, premul_out, false);
+    }
+    catch (...)
+    {
+    }
 }
 
 void render_on_swapchain(IDXGISwapChain *swapchain, bool is_hdr10) noexcept
@@ -1862,11 +1908,12 @@ void shutdown_on_detach(bool process_exiting) noexcept
     }
 
     std::lock_guard lock(g_mutex);
-    if (g_subclassed && g_hwnd != nullptr && g_orig_wndproc != nullptr)
+    if (g_subclassed && g_hwnd != nullptr)
     {
-        SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_orig_wndproc));
+        const WNDPROC prev = g_orig_wndproc.exchange(nullptr, std::memory_order_acq_rel);
+        if (prev != nullptr)
+            SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(prev));
         g_subclassed = false;
-        g_orig_wndproc = nullptr;
     }
     release_d3d_resources();
     if (g_imgui_ctx != nullptr)
