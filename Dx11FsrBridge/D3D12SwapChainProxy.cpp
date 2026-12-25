@@ -3852,12 +3852,13 @@ MrtOut main(float4 pos : SV_Position)
                             }
                         }
                     }
-#endif
 
                     // 2026-12-25（Fix #13，防冻兜底）：若本帧合成 Draw 已被 MRT 替代未写入 m_bb_d11（ui_scene_in_hudless=true）
                     // 而 Present 侧因并发状态切换未走 use_separate_ui，退而拷贝 fg.hudless 避免呈现冻结旧帧。
+                    // 2026-12-25：移入 DX11FSRBRIDGE_HAS_FFX_FRAMEGEN 宏内，修复无宏构型引用 fg 的编译错误。
                     if (!use_separate_ui && fg.ui_scene_in_hudless && fg.hudless != nullptr)
                         bb_copy_src = fg.hudless.Get();
+#endif
 
                     if (SUCCEEDED(slot.allocator->Reset()) &&
                         SUCCEEDED(slot.list->Reset(slot.allocator.Get(), nullptr)))
