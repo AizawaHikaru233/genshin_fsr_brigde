@@ -5298,7 +5298,8 @@ MrtOut main(float4 pos : SV_Position)
                     {
                         // 2026-12-23（FFX FG 重塑）：首次真实 Present 时按最终尺寸/HDR 状态懒建 FG 上下文。
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
-                        if (m_ffx_fg_mode && m_fg_sc_active && m_fg_ctx == nullptr && !m_fg_ctx_failed)
+                        if (m_ffx_fg_mode && (m_fg_sc_active || m_fg_direct_dispatch) &&
+                            m_fg_ctx == nullptr && !m_fg_ctx_failed)
                         {
                             if (!create_fg_context_locked(m_display_w, m_display_h, m_real_format,
                                                           m_hdr10.load(std::memory_order_acquire)))
@@ -6059,7 +6060,8 @@ MrtOut main(float4 pos : SV_Position)
 
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
                 // 2026-12-23（FFX FG 重塑）：首次真实 Present 时按最终尺寸/HDR 状态懒建 FG 上下文。
-                if (m_ffx_fg_mode && m_fg_sc_active && m_fg_ctx == nullptr && !m_fg_ctx_failed)
+                if (m_ffx_fg_mode && (m_fg_sc_active || m_fg_direct_dispatch) &&
+                    m_fg_ctx == nullptr && !m_fg_ctx_failed)
                 {
                     drain_present_thread_locked();
                     if (!create_fg_context_locked(m_display_w, m_display_h, m_real_format,
