@@ -1,0 +1,127 @@
+// BridgeOsdTest.cpp — BridgeOsdLogic.h 纯逻辑单元测试（零 Win32 / D3D / ImGui 依赖）。
+
+#include "BridgeOsdLogic.h"
+
+#include <cmath>
+#include <cstdio>
+#include <string>
+
+using namespace bridge_osd_logic;
+
+static int g_checks = 0;
+static int g_failures = 0;
+
+#define CHECK(cond)                                                              \
+    do                                                                           \
+    {                                                                            \
+        ++g_checks;                                                              \
+        if (!(cond))                                                             \
+        {                                                                        \
+            ++g_failures;                                                        \
+            std::printf("FAIL line %d: %s\n", __LINE__, #cond);                  \
+        }                                                                        \
+    } while (0)
+
+static void test_geometry_and_avoidance()
+{
+    CHECK(std::fabs(compute_auto_scale(1920, 1080) - 1.0f) < 0.001f);
+    CHECK(std::fabs(compute_auto_scale(3840, 2160) - 2.0f) < 0.001f);
+    CHECK(compute_auto_scale(1280, 720) >= 0.749f);
+
+    // 未注入 OptiScaler：严格居中
+    const Rect centered = compute_initial_panel_rect(1920, 1080, 1.0f, false);
+    CHECK(std::fabs((centered.x + centered.w * 0.5f) - 960.0f) < 1.0f);
+    CHECK(std::fabs((centered.y + centered.h * 0.5f) - 540.0f) < 1.0f);
+
+    // 已注入 OptiScaler：右侧避让
+    const Rect docked = compute_initial_panel_rect(1920, 1080, 1.0f, true);
+    CHECK(docked.x > centered.x + 200.0f);
+    CHECK(docked.x + docked.w <= 1920.0f);
+
+    // FPS 浮窗角位解析
+    CHECK(resolve_fps_corner(0, false) == FpsCorner::TopLeft);
+    CHECK(resolve_fps_corner(0, true) == FpsCorner::TopRight);
+    CHECK(resolve_fps_corner(3, true) == FpsCorner::BottomLeft);
+    CHECK(resolve_fps_corner(4, false) == FpsCorner::BottomRight);
+}
+
+static void test_fps_tracker()
+{
+    FpsTracker t;
+    CHECK(t.sample_count() == 0);
+    CHECK(t.fps_instant() == 0.0);
+
+    // 99 帧 10ms（100 FPS）+ 1 帧 50ms（20 FPS）→ 1% Low 应接近 20 FPS
+    for (int i = 0; i < 99; ++i)
+        t.record_ms(10.0);
+    t.record_ms(50.0);
+    CHECK(t.sample_count() == 100);
+    CHECK(t.fps_avg() > 90.0 && t.fps_avg() < 100.0);
+    CHECK(t.fps_1pct_low() > 19.0 && t.fps_1pct_low() < 21.0);
+
+    float graph[FpsTracker::kGraphPoints] {};
+    t.graph_ms(graph);
+    CHECK(std::fabs(graph[FpsTracker::kGraphPoints - 1] - 50.0f) < 0.01f);
+    CHECK(std::fabs(graph[FpsTracker::kGraphPoints - 2] - 10.0f) < 0.01f);
+    CHECK(graph[0] == 0.0f); // 前 20 点未填满补 0
+
+    t.reset();
+    CHECK(t.sample_count() == 0);
+}
+
+static void test_ini_diff_and_comment_preserve()
+{
+    const std::string src =
+        "; 中文注释 保留\r\n"
+        "[Dx11FsrBridge]\r\n"
+        "; FbUpscale 说明\r\n"
+        "FbUpscale=1\r\n"
+        "FbUpscaleBackend=auto\r\n"
+        "FfxComputeQueue=0\r\n"
+        "FbMotionScale=1.0\r\n"
+        "; 尾部注释\r\n"
+        "\r\n"
+        "[Log]\r\n"
+        "level=info\r\n"
+        "to_file=1\r\n";
+
+    EditableConfig base {};
+    EditableConfig cur = base;
+    CHECK(!has_any_changes(base, cur));
+    CHECK(!has_restart_changes(base, cur));
+
+    // 只改 3 个键（2 个 Live + 1 个 Startup）
+    cur.fb_osd_show_fps = true;
+    cur.fb_motion_scale = 1.25f;
+    cur.fb_upscale_backend = 2; // ngx
+    cur.log_level = 3; // debug
+    CHECK(has_any_changes(base, cur));
+    CHECK(has_restart_changes(base, cur));
+
+    const auto edits = build_ini_edits(cur, &base);
+    CHECK(edits.size() == 4);
+
+    const std::string out = update_ini_text(src, edits);
+    // 注释与 CRLF 保留，未触碰的高级键 FfxComputeQueue=0 完好无损
+    CHECK(out.find("; 中文注释 保留\r\n") != std::string::npos);
+    CHECK(out.find("; 尾部注释\r\n") != std::string::npos);
+    CHECK(out.find("FfxComputeQueue=0\r\n") != std::string::npos);
+    CHECK(out.find("FbUpscaleBackend=ngx\r\n") != std::string::npos);
+    CHECK(out.find("FbMotionScale=1.25\r\n") != std::string::npos);
+    CHECK(out.find("FbOsdShowFps=1\r\n") != std::string::npos);
+    CHECK(out.find("level=debug\r\n") != std::string::npos);
+
+    // 缺键追加到 [Dx11FsrBridge] 段尾（在 [Log] 之前）
+    const std::size_t p_fps = out.find("FbOsdShowFps=1");
+    const std::size_t p_log = out.find("[Log]\r\n");
+    CHECK(p_fps != std::string::npos && p_log != std::string::npos && p_fps < p_log);
+}
+
+int main()
+{
+    test_geometry_and_avoidance();
+    test_fps_tracker();
+    test_ini_diff_and_comment_preserve();
+    std::printf("BridgeOsdTest: %d checks, %d failures\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+}

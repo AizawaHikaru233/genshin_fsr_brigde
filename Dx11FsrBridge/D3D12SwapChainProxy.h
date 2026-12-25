@@ -125,6 +125,16 @@ namespace d3d12_proxy
         using NameplateDiscardFn = void (*)(std::uint32_t token);
         NameplateUiCompositeFn composite_nameplate_to_ui = nullptr;
         NameplateDiscardFn discard_nameplate_token = nullptr;
+        // 2026-12-25（Feat OSD v2）：Present 前 v1 Signal 前由代理调用，将内置 OSD 合入独立 UI 通道或后缓冲。
+        using OsdRenderFn = void (*)(ID3D11DeviceContext *ctx,
+                                     ID3D11RenderTargetView *explicit_rtv,
+                                     ID3D11Texture2D *target_tex,
+                                     std::uint32_t width,
+                                     std::uint32_t height,
+                                     bool is_hdr10,
+                                     bool target_is_srgb,
+                                     bool premul_out) noexcept;
+        OsdRenderFn render_osd = nullptr;
         // 2026-12-24（Perf #25）：检测到 ReShade 时（非 Streamline 路径）改用 ID3D12DeviceFactory
         // 绕过 ReShade D3D12 包装，消除 D3D12 队列锁争用与 RootSignature 改写开销。
         bool bypass_reshade_d3d12 = false;

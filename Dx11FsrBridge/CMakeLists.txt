@@ -182,6 +182,13 @@ add_library(Dx11FsrBridge SHARED
     D3D12SwapChainProxy.cpp
     # 2026-12-25（Feat #1）：AMD Anti-Lag 2（DX12 + FFX 4.0.2 帧生成原生协同 + 纯 D3D11 回退）。
     AmdAntiLag2.cpp
+    # 2026-12-25（Feat OSD v2）：基于 Dear ImGui 的轻量化内置 OSD 叠加层与 FPS 浮窗。
+    BridgeOsd.cpp
+    third_party/imgui/imgui.cpp
+    third_party/imgui/imgui_draw.cpp
+    third_party/imgui/imgui_tables.cpp
+    third_party/imgui/imgui_widgets.cpp
+    third_party/imgui/imgui_impl_win32.cpp
 )
 
 # ⚠️ `FbInputDump.cpp`（抓帧诊断）**只在诊断构建里**进源列表：
@@ -307,6 +314,7 @@ target_compile_definitions(Dx11FsrBridge PRIVATE
 )
 target_include_directories(Dx11FsrBridge PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/detours"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui"
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
     "${FFX_API_INCLUDE_ROOT}"
     "${FFX_UPSCALER_INCLUDE_ROOT}"
@@ -477,6 +485,14 @@ add_executable(AmdAntiLag2Test
 fsrbridge_configure_test(AmdAntiLag2Test)
 target_include_directories(AmdAntiLag2Test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME AmdAntiLag2Test COMMAND AmdAntiLag2Test)
+
+# ---- BridgeOsdTest：内置 OSD 纯逻辑层单测（2026-12-25，v2）----
+add_executable(BridgeOsdTest
+    BridgeOsdTest.cpp
+)
+fsrbridge_configure_test(BridgeOsdTest)
+target_include_directories(BridgeOsdTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME BridgeOsdTest COMMAND BridgeOsdTest)
 
 # ---- NgxDlssGTest：NGX DLSS-G Phase 1 纯逻辑层单测（2026-12-20）----
 # 与 NgxReflexTest 同性质：NgxDlssG.h 纯逻辑层只依赖标准 C++ 头（零 D3D / Win32 / Streamline /

@@ -1,0 +1,519 @@
+#pragma once
+
+// BridgeOsdLogic.h — 内置 OSD 叠加层的纯逻辑层（零 Win32 / D3D / ImGui 依赖）。
+//
+// 2026-12-25（v2 重构）：
+//   · 面板居中/避让定位与自动 DPI 缩放计算；
+//   · 120 帧环形 FPS / 帧时间 / 1% Low 统计与曲线数据；
+//   · 保留 UTF-8 中文注释与 CRLF/LF 的 INI 增量更新器；
+//   · 精简的 Live（实时生效）与 Config（重启生效）配置模型及差异化 INI 生成。
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace bridge_osd_logic
+{
+
+struct Rect
+{
+    float x = 0.0f;
+    float y = 0.0f;
+    float w = 0.0f;
+    float h = 0.0f;
+
+    constexpr bool contains(float px, float py) const noexcept
+    {
+        return px >= x && px <= (x + w) && py >= y && py <= (y + h);
+    }
+};
+
+// 按显示高度计算自动缩放（1080p=1.0, 1440p=1.33, 2160p=2.0，限制在 [0.75, 2.0]）。
+inline float compute_auto_scale(std::uint32_t display_w, std::uint32_t display_h) noexcept
+{
+    (void)display_w;
+    if (display_h == 0)
+        return 1.0f;
+    const float raw = static_cast<float>(display_h) / 1080.0f;
+    return std::clamp(raw, 0.75f, 2.0f);
+}
+
+// 计算 OSD 主面板初始位置与尺寸：
+//   未注入 OptiScaler：屏幕中央；
+//   已注入 OptiScaler：屏幕右侧避让（距右边缘 24*scale，垂直居中）。
+inline Rect compute_initial_panel_rect(std::uint32_t display_w,
+                                       std::uint32_t display_h,
+                                       float scale,
+                                       bool optiscaler_present,
+                                       float logical_w = 460.0f,
+                                       float logical_h = 560.0f) noexcept
+{
+    const float dw = static_cast<float>(std::max<std::uint32_t>(320u, display_w));
+    const float dh = static_cast<float>(std::max<std::uint32_t>(240u, display_h));
+    const float s = std::clamp(scale, 0.5f, 2.5f);
+    const float margin = 16.0f * s;
+    const float w = std::min(logical_w * s, std::max(260.0f, dw - 2.0f * margin));
+    const float h = std::min(logical_h * s, std::max(220.0f, dh - 2.0f * margin));
+
+    float x = (dw - w) * 0.5f;
+    if (optiscaler_present)
+    {
+        const float dock_margin = 24.0f * s;
+        x = std::max(margin, dw - w - dock_margin);
+    }
+    const float y = std::max(margin, (dh - h) * 0.5f);
+    return Rect { x, y, w, h };
+}
+
+// ---- 常驻 FPS 小浮窗角位 ----
+
+enum class FpsCorner : int
+{
+    TopLeft = 1,
+    TopRight = 2,
+    BottomLeft = 3,
+    BottomRight = 4,
+};
+
+// 解析 FbOsdFpsCorner（0=auto, 1=左上, 2=右上, 3=左下, 4=右下）。
+// auto 时：未注入 OptiScaler → 左上；已注入 OptiScaler → 右上（避开 OptiScaler 左侧菜单）。
+inline FpsCorner resolve_fps_corner(int cfg_corner, bool optiscaler_present) noexcept
+{
+    if (cfg_corner >= 1 && cfg_corner <= 4)
+        return static_cast<FpsCorner>(cfg_corner);
+    return optiscaler_present ? FpsCorner::TopRight : FpsCorner::TopLeft;
+}
+
+// ---- 120 帧环形 FPS / 帧时间 / 1% Low 统计 ----
+
+class FpsTracker
+{
+public:
+    static constexpr std::size_t kGraphPoints = 120;
+
+    void reset() noexcept
+    {
+        m_samples.fill(0.0f);
+        m_write = 0;
+        m_count = 0;
+        m_latest_ms = 0.0;
+    }
+
+    void record_ms(double dt_ms) noexcept
+    {
+        if (!(dt_ms > 0.05 && dt_ms < 2000.0))
+            return;
+        m_latest_ms = dt_ms;
+        m_samples[m_write] = static_cast<float>(dt_ms);
+        m_write = (m_write + 1) % kGraphPoints;
+        if (m_count < kGraphPoints)
+            ++m_count;
+    }
+
+    std::size_t sample_count() const noexcept { return m_count; }
+    double frame_ms_latest() const noexcept { return m_latest_ms; }
+
+    double frame_ms_avg() const noexcept
+    {
+        if (m_count == 0)
+            return 0.0;
+        double sum = 0.0;
+        for (std::size_t i = 0; i < m_count; ++i)
+            sum += static_cast<double>(m_samples[i]);
+        return sum / static_cast<double>(m_count);
+    }
+
+    // 近 8 帧平滑瞬时 FPS，避免单帧抖动导致数字闪烁难以阅读。
+    double fps_instant() const noexcept
+    {
+        if (m_count == 0)
+            return 0.0;
+        const std::size_t n = std::min<std::size_t>(m_count, 8);
+        double sum = 0.0;
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            const std::size_t idx = (m_write + kGraphPoints - 1 - i) % kGraphPoints;
+            sum += static_cast<double>(m_samples[idx]);
+        }
+        const double avg = sum / static_cast<double>(n);
+        return avg > 0.0 ? (1000.0 / avg) : 0.0;
+    }
+
+    double fps_avg() const noexcept
+    {
+        const double avg = frame_ms_avg();
+        return avg > 0.0 ? (1000.0 / avg) : 0.0;
+    }
+
+    // 窗口内 99% 分位（最慢 1% 帧）换算的 1% Low FPS。
+    double fps_1pct_low() const noexcept
+    {
+        if (m_count == 0)
+            return 0.0;
+        std::array<float, kGraphPoints> sorted {};
+        for (std::size_t i = 0; i < m_count; ++i)
+            sorted[i] = m_samples[i];
+        std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(m_count));
+        const std::size_t idx = std::min(m_count - 1, (m_count * 99) / 100);
+        const double p99_ms = static_cast<double>(sorted[idx]);
+        return p99_ms > 0.0 ? (1000.0 / p99_ms) : 0.0;
+    }
+
+    // 按时间从旧到新输出 kGraphPoints 个帧时间（ms），未填满前部补 0。
+    void graph_ms(float out[kGraphPoints]) const noexcept
+    {
+        for (std::size_t i = 0; i < kGraphPoints; ++i)
+            out[i] = 0.0f;
+        if (m_count == 0)
+            return;
+        const std::size_t pad = kGraphPoints - m_count;
+        const std::size_t start = (m_count == kGraphPoints) ? m_write : 0;
+        for (std::size_t i = 0; i < m_count; ++i)
+            out[pad + i] = m_samples[(start + i) % kGraphPoints];
+    }
+
+private:
+    std::array<float, kGraphPoints> m_samples {};
+    std::size_t m_write = 0;
+    std::size_t m_count = 0;
+    double m_latest_ms = 0.0;
+};
+
+// ---- 保留 UTF-8 注释的 INI 文本更新器 ----
+
+struct IniEdit
+{
+    std::string section;
+    std::string key;
+    std::string value;
+};
+
+inline bool ascii_ieq(std::string_view a, std::string_view b) noexcept
+{
+    if (a.size() != b.size())
+        return false;
+    for (std::size_t i = 0; i < a.size(); ++i)
+    {
+        unsigned char ca = static_cast<unsigned char>(a[i]);
+        unsigned char cb = static_cast<unsigned char>(b[i]);
+        if (ca >= 'A' && ca <= 'Z')
+            ca = static_cast<unsigned char>(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z')
+            cb = static_cast<unsigned char>(cb - 'A' + 'a');
+        if (ca != cb)
+            return false;
+    }
+    return true;
+}
+
+inline std::string_view trim_ascii(std::string_view s) noexcept
+{
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r'))
+        s.remove_prefix(1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r'))
+        s.remove_suffix(1);
+    return s;
+}
+
+inline bool parse_section_header(std::string_view line, std::string_view &out_name) noexcept
+{
+    const std::string_view t = trim_ascii(line);
+    if (t.size() < 2 || t.front() != '[' || t.back() != ']')
+        return false;
+    out_name = trim_ascii(t.substr(1, t.size() - 2));
+    return !out_name.empty();
+}
+
+inline bool parse_key_line(std::string_view line, std::string_view &out_key,
+                           std::string_view &out_val) noexcept
+{
+    const std::string_view t = trim_ascii(line);
+    if (t.empty() || t.front() == ';' || t.front() == '#' || t.front() == '[')
+        return false;
+    const std::size_t eq = t.find('=');
+    if (eq == std::string_view::npos || eq == 0)
+        return false;
+    out_key = trim_ascii(t.substr(0, eq));
+    out_val = trim_ascii(t.substr(eq + 1));
+    return !out_key.empty();
+}
+
+// 在 src_utf8 上按段就地替换或段尾插入 edits，完整保留原换行风格与全部注释。
+inline std::string update_ini_text(std::string_view src_utf8, const std::vector<IniEdit> &edits)
+{
+    if (edits.empty())
+        return std::string(src_utf8);
+
+    const bool use_crlf = (src_utf8.find("\r\n") != std::string_view::npos);
+    const std::string nl = use_crlf ? "\r\n" : "\n";
+
+    std::vector<std::string> lines;
+    {
+        std::size_t pos = 0;
+        while (pos <= src_utf8.size())
+        {
+            const std::size_t end = src_utf8.find('\n', pos);
+            std::size_t len = (end == std::string_view::npos) ? (src_utf8.size() - pos) : (end - pos);
+            if (len > 0 && src_utf8[pos + len - 1] == '\r')
+                --len;
+            lines.emplace_back(src_utf8.substr(pos, len));
+            if (end == std::string_view::npos)
+                break;
+            pos = end + 1;
+        }
+    }
+    bool trailing_nl = false;
+    if (!lines.empty() && lines.back().empty())
+    {
+        lines.pop_back();
+        trailing_nl = true;
+    }
+    if (!src_utf8.empty() && src_utf8.back() == '\n')
+        trailing_nl = true;
+
+    auto find_section = [&](std::string_view sec_name, std::size_t &start_out,
+                            std::size_t &end_out) -> bool
+    {
+        std::size_t header_idx = lines.size();
+        for (std::size_t i = 0; i < lines.size(); ++i)
+        {
+            std::string_view name {};
+            if (parse_section_header(lines[i], name) && ascii_ieq(name, sec_name))
+            {
+                header_idx = i;
+                break;
+            }
+        }
+        if (header_idx == lines.size())
+            return false;
+        start_out = header_idx + 1;
+        end_out = lines.size();
+        for (std::size_t i = start_out; i < lines.size(); ++i)
+        {
+            std::string_view name {};
+            if (parse_section_header(lines[i], name))
+            {
+                end_out = i;
+                break;
+            }
+        }
+        return true;
+    };
+
+    for (const IniEdit &e : edits)
+    {
+        if (e.section.empty() || e.key.empty())
+            continue;
+        const std::string new_line = e.key + "=" + e.value;
+        std::size_t sec_start = 0;
+        std::size_t sec_end = 0;
+        if (!find_section(e.section, sec_start, sec_end))
+        {
+            if (!lines.empty() && !lines.back().empty())
+                lines.emplace_back();
+            lines.push_back("[" + e.section + "]");
+            lines.push_back(new_line);
+            continue;
+        }
+        std::size_t found = lines.size();
+        for (std::size_t i = sec_start; i < sec_end; ++i)
+        {
+            std::string_view k {};
+            std::string_view v {};
+            if (parse_key_line(lines[i], k, v) && ascii_ieq(k, e.key))
+            {
+                found = i;
+                break;
+            }
+        }
+        if (found < lines.size())
+        {
+            lines[found] = new_line;
+        }
+        else
+        {
+            std::size_t insert_at = sec_end;
+            while (insert_at > sec_start && trim_ascii(lines[insert_at - 1]).empty())
+                --insert_at;
+            lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(insert_at), new_line);
+        }
+    }
+
+    std::size_t total = 0;
+    for (const std::string &l : lines)
+        total += l.size() + nl.size();
+    std::string out;
+    out.reserve(total + nl.size());
+    for (std::size_t i = 0; i < lines.size(); ++i)
+    {
+        if (i > 0)
+            out += nl;
+        out += lines[i];
+    }
+    if (trailing_nl || lines.empty())
+        out += nl;
+    return out;
+}
+
+// ---- 配置与运行状态模型（v2：精简且严格区分 Live / Startup）----
+
+enum class Language : std::uint8_t
+{
+    Zh = 0,
+    En = 1,
+};
+
+struct EditableConfig
+{
+    // --- Live（实时生效，无需重启）---
+    bool fb_nameplate_split = true;
+    bool fb_nameplate_hires = true;
+    bool ffx_non_linear = false;
+    bool fb_use_reactive_mask = false;
+    float fb_motion_scale = 1.0f;
+    int ffx_antilag2_max_fps = 0;
+    bool fb_osd_show_fps = false;
+    int fb_osd_fps_corner = 0; // 0=auto, 1=TL, 2=TR, 3=BL, 4=BR
+    int log_level = 2; // 0=off, 1=error, 2=info, 3=debug, 4=trace
+
+    // --- Startup（核心启动项，需保存并重启生效）---
+    bool fb_upscale = true;
+    int fb_upscale_backend = 0; // 0=auto, 1=native, 2=ngx
+    bool fb_frame_gen = false;
+    int fb_frame_gen_backend = 0; // 0=auto, 1=native, 2=ngx
+    int ngx_dlssg_mode = 0; // 0=2x, 1=3x, 2=4x, 3=5x, 4=6x, 5=dynamic
+    bool ffx_frame_gen_hudless = true;
+    int fb_low_latency = 1; // 0=off, 1=on, 2=boost
+    int fb_low_latency_backend = 0; // 0=auto, 1=native, 2=ngx
+    bool fb_pq_chain = true;
+    bool fb_transparent_jitter = true;
+};
+
+inline bool float_near(float a, float b) noexcept
+{
+    return std::fabs(a - b) < 0.005f;
+}
+
+inline bool has_restart_changes(const EditableConfig &saved, const EditableConfig &cur) noexcept
+{
+    return saved.fb_upscale != cur.fb_upscale ||
+           saved.fb_upscale_backend != cur.fb_upscale_backend ||
+           saved.fb_frame_gen != cur.fb_frame_gen ||
+           saved.fb_frame_gen_backend != cur.fb_frame_gen_backend ||
+           saved.ngx_dlssg_mode != cur.ngx_dlssg_mode ||
+           saved.ffx_frame_gen_hudless != cur.ffx_frame_gen_hudless ||
+           saved.fb_low_latency != cur.fb_low_latency ||
+           saved.fb_low_latency_backend != cur.fb_low_latency_backend ||
+           saved.fb_pq_chain != cur.fb_pq_chain ||
+           saved.fb_transparent_jitter != cur.fb_transparent_jitter;
+}
+
+inline bool has_any_changes(const EditableConfig &saved, const EditableConfig &cur) noexcept
+{
+    return has_restart_changes(saved, cur) ||
+           saved.fb_nameplate_split != cur.fb_nameplate_split ||
+           saved.fb_nameplate_hires != cur.fb_nameplate_hires ||
+           saved.ffx_non_linear != cur.ffx_non_linear ||
+           saved.fb_use_reactive_mask != cur.fb_use_reactive_mask ||
+           !float_near(saved.fb_motion_scale, cur.fb_motion_scale) ||
+           saved.ffx_antilag2_max_fps != cur.ffx_antilag2_max_fps ||
+           saved.fb_osd_show_fps != cur.fb_osd_show_fps ||
+           saved.fb_osd_fps_corner != cur.fb_osd_fps_corner ||
+           saved.log_level != cur.log_level;
+}
+
+struct RuntimeSnapshot
+{
+    std::string gpu_name;
+    std::string bridge_version;
+    std::string backend_label;
+    std::string version_label;
+    std::string fg_label;
+    std::string low_latency_label;
+    std::uint32_t render_w = 0;
+    std::uint32_t render_h = 0;
+    std::uint32_t display_w = 0;
+    std::uint32_t display_h = 0;
+    bool backend_is_native = true;
+    bool hdr10 = false;
+    bool pq_active = false;
+    bool fg_active = false;
+    bool separate_ui_active = false;
+    bool optiscaler_present = false;
+    bool reshade_present = false;
+};
+
+// 生成 INI 编辑列表：
+//   当 baseline != nullptr 时，仅输出相对 baseline 发生变化的键，绝不误改用户其他手动配置。
+inline std::vector<IniEdit> build_ini_edits(const EditableConfig &c,
+                                            const EditableConfig *baseline = nullptr)
+{
+    static const char *kBackendStr[3] = { "auto", "native", "ngx" };
+    static const char *kLlStr[3] = { "off", "on", "boost" };
+    static const char *kNgxDlssg[6] = { "2x", "3x", "4x", "5x", "6x", "dynamic" };
+    static const char *kLogLv[5] = { "off", "error", "info", "debug", "trace" };
+
+    std::vector<IniEdit> edits;
+    auto add = [&](const char *sec, const char *key, const std::string &val)
+    {
+        edits.push_back(IniEdit { sec, key, val });
+    };
+    const char *S = "Dx11FsrBridge";
+
+    if (baseline == nullptr || baseline->fb_upscale != c.fb_upscale)
+        add(S, "FbUpscale", c.fb_upscale ? "1" : "0");
+    if (baseline == nullptr || baseline->fb_upscale_backend != c.fb_upscale_backend)
+        add(S, "FbUpscaleBackend", kBackendStr[std::clamp(c.fb_upscale_backend, 0, 2)]);
+    if (baseline == nullptr || baseline->fb_frame_gen != c.fb_frame_gen)
+        add(S, "FbFrameGen", c.fb_frame_gen ? "1" : "0");
+    if (baseline == nullptr || baseline->fb_frame_gen_backend != c.fb_frame_gen_backend)
+        add(S, "FbFrameGenBackend", kBackendStr[std::clamp(c.fb_frame_gen_backend, 0, 2)]);
+    if (baseline == nullptr || baseline->ngx_dlssg_mode != c.ngx_dlssg_mode)
+        add(S, "NgxDlssgMode", kNgxDlssg[std::clamp(c.ngx_dlssg_mode, 0, 5)]);
+    if (baseline == nullptr || baseline->ffx_frame_gen_hudless != c.ffx_frame_gen_hudless)
+        add(S, "FfxFrameGenHudless", c.ffx_frame_gen_hudless ? "1" : "0");
+    if (baseline == nullptr || baseline->fb_low_latency != c.fb_low_latency)
+        add(S, "FbLowLatency", kLlStr[std::clamp(c.fb_low_latency, 0, 2)]);
+    if (baseline == nullptr || baseline->fb_low_latency_backend != c.fb_low_latency_backend)
+        add(S, "FbLowLatencyBackend", kBackendStr[std::clamp(c.fb_low_latency_backend, 0, 2)]);
+    if (baseline == nullptr || baseline->fb_pq_chain != c.fb_pq_chain)
+        add(S, "FbPqChain", c.fb_pq_chain ? "1" : "0");
+    if (baseline == nullptr || baseline->fb_transparent_jitter != c.fb_transparent_jitter)
+        add(S, "FbTransparentJitter", c.fb_transparent_jitter ? "1" : "0");
+
+    if (baseline == nullptr || baseline->fb_nameplate_split != c.fb_nameplate_split)
+        add(S, "FbNameplateOverlaySplit", c.fb_nameplate_split ? "1" : "0");
+    if (baseline == nullptr || baseline->fb_nameplate_hires != c.fb_nameplate_hires)
+        add(S, "FbNameplateOverlayHiRes", c.fb_nameplate_hires ? "1" : "0");
+    if (baseline == nullptr || baseline->ffx_non_linear != c.ffx_non_linear)
+        add(S, "FfxNonLinear", c.ffx_non_linear ? "1" : "0");
+    if (baseline == nullptr || baseline->fb_use_reactive_mask != c.fb_use_reactive_mask)
+        add(S, "FbUseReactiveMask", c.fb_use_reactive_mask ? "1" : "0");
+    if (baseline == nullptr || !float_near(baseline->fb_motion_scale, c.fb_motion_scale))
+    {
+        char fbuf[32] {};
+        std::snprintf(fbuf, sizeof(fbuf), "%.2f", std::clamp(c.fb_motion_scale, 0.0f, 4.0f));
+        add(S, "FbMotionScale", fbuf);
+    }
+    if (baseline == nullptr || baseline->ffx_antilag2_max_fps != c.ffx_antilag2_max_fps)
+        add(S, "FfxAntiLag2MaxFps", std::to_string(std::clamp(c.ffx_antilag2_max_fps, 0, 1000)));
+    if (baseline == nullptr || baseline->fb_osd_show_fps != c.fb_osd_show_fps)
+        add(S, "FbOsdShowFps", c.fb_osd_show_fps ? "1" : "0");
+    if (baseline == nullptr || baseline->fb_osd_fps_corner != c.fb_osd_fps_corner)
+    {
+        const int corner = std::clamp(c.fb_osd_fps_corner, 0, 4);
+        add(S, "FbOsdFpsCorner", corner == 0 ? "auto" : std::to_string(corner));
+    }
+    if (baseline == nullptr || baseline->log_level != c.log_level)
+        add("Log", "level", kLogLv[std::clamp(c.log_level, 0, 4)]);
+
+    return edits;
+}
+
+} // namespace bridge_osd_logic

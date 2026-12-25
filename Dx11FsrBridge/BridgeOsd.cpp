@@ -1,0 +1,1885 @@
+// ============================================================================
+// BridgeOsd.cpp — 基于 Dear ImGui 的轻量化内置 OSD 叠加层（仿 OptiScaler v10）
+//
+// 2026-12-25（v2 重构）：
+//   · Dear ImGui 核心 + 定制 D3D11 渲染后端（支持 SDR / *_SRGB / HDR10 ST.2084 PQ /
+//     FFX 帧生成独立 UI 通道预乘 Alpha），绕过 Bridge 自身 D3D11 钩子零递归；
+//   · 独立 ImGuiContext（每次进出保存/恢复 GetCurrentContext），不写 imgui.ini；
+//   · 按 Insert 呼出/关闭（WndProc + 进程前台 PID 轮询双路径 + 防抖去重），不吞 Insert
+//     以与 OptiScaler 保持同步；
+//   · 未注入 OptiScaler 时居中、解除 ClipCursor 并拦截鼠标消息与鼠标 Raw Input（WM_INPUT）
+//     防止游戏镜头跟随转动，由 ImGui 绘制光标，Esc 吞键关闭；
+//   · 已注入 OptiScaler 时右侧避让、复用 OptiScaler 光标、仅在面板内拦截鼠标；
+//   · 3 页精简布局：实时控制（全热改）/ 启动配置（顶部统一标注重启生效）/ 性能监控，
+//     保存 INI 仅写入相对基线发生变化的键，保留 UTF-8 中文注释且不动用户其他高级键。
+// ============================================================================
+
+#include "BridgeOsd.h"
+
+#include "third_party/imgui/imgui.h"
+#include "third_party/imgui/imgui_impl_win32.h"
+
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <dxgi.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(
+    HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+namespace bridge_osd
+{
+
+using bridge_osd_logic::EditableConfig;
+using bridge_osd_logic::FpsCorner;
+using bridge_osd_logic::FpsTracker;
+using bridge_osd_logic::IniEdit;
+using bridge_osd_logic::Language;
+using bridge_osd_logic::Rect;
+using bridge_osd_logic::RuntimeSnapshot;
+using bridge_osd_logic::build_ini_edits;
+using bridge_osd_logic::compute_auto_scale;
+using bridge_osd_logic::compute_initial_panel_rect;
+using bridge_osd_logic::has_any_changes;
+using bridge_osd_logic::has_restart_changes;
+using bridge_osd_logic::resolve_fps_corner;
+using bridge_osd_logic::update_ini_text;
+using Microsoft::WRL::ComPtr;
+
+namespace
+{
+
+constexpr int k_hotkey_vk = VK_INSERT;
+constexpr double k_toggle_debounce_ms = 180.0;
+
+// ---- 无锁原子快标志（热路径关闭态零锁早退）----
+std::atomic_bool g_enabled_fast { false };
+std::atomic_bool g_detached { false };
+std::atomic_bool g_menu_visible { false };
+std::atomic_bool g_show_fps { false };
+std::atomic_bool g_optiscaler_present { false };
+std::atomic_bool g_want_capture_mouse { false };
+std::atomic_bool g_cursor_unclipped { false };
+
+// ---- 受 g_mutex 保护的状态 ----
+std::mutex g_mutex;
+std::wstring g_ini_path;
+EditableConfig g_cfg {};
+EditableConfig g_saved_cfg {}; // 上次加载或保存到磁盘的基线，用于差异化保存与“未保存”提示
+Callbacks g_cb {};
+RuntimeSnapshot g_rt {};
+Language g_lang = Language::Zh;
+bool g_fps_compact = false;
+
+HWND g_hwnd = nullptr;
+HWND g_imgui_hwnd = nullptr;
+WNDPROC g_orig_wndproc = nullptr;
+bool g_subclassed = false;
+
+ImGuiContext *g_imgui_ctx = nullptr;
+bool g_need_initial_place = true;
+float g_panel_scale = 1.0f;
+float g_font_scale_built = 0.0f;
+std::uint32_t g_last_dw = 0;
+std::uint32_t g_last_dh = 0;
+Rect g_last_panel_rect {};
+
+bool g_hotkey_prev = false;
+double g_last_toggle_ms = -1000.0;
+std::uint64_t g_qpc_freq = 0;
+std::uint64_t g_last_qpc = 0;
+FpsTracker g_fps;
+
+std::string g_save_msg;
+bool g_save_msg_ok = true;
+double g_save_msg_until = 0.0;
+std::uint64_t g_save_count = 0;
+
+// ---- 定制 D3D11 ImGui 渲染资源 ----
+ID3D11Device *g_device = nullptr;
+bool g_pipe_attempted = false;
+bool g_pipe_ready = false;
+ComPtr<ID3D11VertexShader> g_vs;
+ComPtr<ID3D11PixelShader> g_ps;
+ComPtr<ID3D11InputLayout> g_il;
+ComPtr<ID3D11Buffer> g_vs_cb;
+ComPtr<ID3D11Buffer> g_ps_cb;
+ComPtr<ID3D11Buffer> g_vb;
+ComPtr<ID3D11Buffer> g_ib;
+int g_vb_cap = 0;
+int g_ib_cap = 0;
+ComPtr<ID3D11BlendState> g_blend_sdr;         // SRC_ALPHA / INV_SRC_ALPHA, RGB mask
+ComPtr<ID3D11BlendState> g_blend_premul_rgba; // ONE / INV_SRC_ALPHA, RGBA mask (独立 UI 通道)
+ComPtr<ID3D11RasterizerState> g_rs;
+ComPtr<ID3D11DepthStencilState> g_dss;
+ComPtr<ID3D11SamplerState> g_font_sampler;
+ComPtr<ID3D11Texture2D> g_font_tex;
+ComPtr<ID3D11ShaderResourceView> g_font_srv;
+
+struct VsConstBuffer
+{
+    float mvp[4][4];
+};
+
+struct PsConstBuffer
+{
+    float is_hdr10_pq;
+    float target_is_srgb;
+    float premul_out;
+    float hdr_white_nits;
+};
+
+constexpr const char *k_imgui_vs_hlsl = R"(
+cbuffer vertexBuffer : register(b0)
+{
+    float4x4 ProjectionMatrix;
+};
+struct VS_INPUT
+{
+    float2 pos : POSITION;
+    float4 col : COLOR0;
+    float2 uv  : TEXCOORD0;
+};
+struct PS_INPUT
+{
+    float4 pos : SV_POSITION;
+    float4 col : COLOR0;
+    float2 uv  : TEXCOORD0;
+};
+PS_INPUT main(VS_INPUT input)
+{
+    PS_INPUT output;
+    output.pos = mul(ProjectionMatrix, float4(input.pos.xy, 0.0f, 1.0f));
+    output.col = input.col;
+    output.uv  = input.uv;
+    return output;
+}
+)";
+
+// 支持 SDR / *_SRGB 目标 / HDR10 ST.2084 PQ（BT.2020 + 203 nits 白点）/ 独立 UI 预乘 Alpha。
+constexpr const char *k_imgui_ps_hlsl = R"(
+cbuffer psParams : register(b1)
+{
+    float g_hdr10_pq;
+    float g_target_srgb;
+    float g_premul_out;
+    float g_white_nits;
+};
+Texture2D texture0 : register(t0);
+SamplerState sampler0 : register(s0);
+
+struct PS_INPUT
+{
+    float4 pos : SV_POSITION;
+    float4 col : COLOR0;
+    float2 uv  : TEXCOORD0;
+};
+
+float3 srgb_to_linear(float3 c)
+{
+    float3 lo = c / 12.92f;
+    float3 hi = pow(max((c + 0.055f) / 1.055f, 0.0f), 2.4f);
+    return lerp(lo, hi, step(0.04045f, c));
+}
+
+float3 rec709_to_bt2020(float3 c)
+{
+    const float3x3 m = float3x3(
+        0.6274040f, 0.3292820f, 0.0433136f,
+        0.0690970f, 0.9195400f, 0.0113612f,
+        0.0163916f, 0.0880132f, 0.8955950f);
+    return max(mul(m, c), 0.0f);
+}
+
+float3 linear_to_pq(float3 L)
+{
+    const float m1 = 0.1593017578125f;
+    const float m2 = 78.84375f;
+    const float c1 = 0.8359375f;
+    const float c2 = 18.8515625f;
+    const float c3 = 18.6875f;
+    float3 Lm1 = pow(max(L, 0.0f), m1);
+    return pow(saturate((c1 + c2 * Lm1) / (1.0f + c3 * Lm1)), m2);
+}
+
+float4 main(PS_INPUT input) : SV_Target
+{
+    float4 out_col = input.col * texture0.Sample(sampler0, input.uv);
+    float3 rgb = out_col.rgb;
+    float a = out_col.a;
+    if (g_hdr10_pq > 0.5f)
+    {
+        float3 lin709 = srgb_to_linear(saturate(rgb));
+        float3 lin2020 = rec709_to_bt2020(lin709) * (g_white_nits / 10000.0f);
+        rgb = linear_to_pq(lin2020);
+    }
+    else if (g_target_srgb > 0.5f)
+    {
+        rgb = srgb_to_linear(saturate(rgb));
+    }
+    if (g_premul_out > 0.5f)
+        return float4(rgb * a, a);
+    return float4(rgb, a);
+}
+)";
+
+// ---- 基础工具 ----
+
+void log_line(const std::string &line)
+{
+    if (g_cb.log_fn != nullptr)
+        g_cb.log_fn(line);
+}
+
+double now_ms() noexcept
+{
+    if (g_qpc_freq == 0)
+    {
+        LARGE_INTEGER f {};
+        QueryPerformanceFrequency(&f);
+        g_qpc_freq = static_cast<std::uint64_t>(std::max<LONGLONG>(1, f.QuadPart));
+    }
+    LARGE_INTEGER c {};
+    QueryPerformanceCounter(&c);
+    return static_cast<double>(c.QuadPart) * 1000.0 / static_cast<double>(g_qpc_freq);
+}
+
+const char *tr(const char *zh, const char *en) noexcept
+{
+    return (g_lang == Language::Zh) ? zh : en;
+}
+
+bool is_game_foreground(HWND hwnd) noexcept
+{
+    const HWND fg = GetForegroundWindow();
+    if (fg == nullptr)
+        return false;
+    if (hwnd != nullptr)
+    {
+        if (fg == hwnd || fg == GetAncestor(hwnd, GA_ROOT))
+            return true;
+    }
+    DWORD fg_pid = 0;
+    GetWindowThreadProcessId(fg, &fg_pid);
+    return fg_pid == GetCurrentProcessId();
+}
+
+std::string wide_to_utf8(const std::wstring &w)
+{
+    if (w.empty())
+        return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()),
+                                      nullptr, 0, nullptr, nullptr);
+    if (n <= 0)
+        return {};
+    std::string out(static_cast<std::size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()),
+                        out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+struct ScopedImGuiContext
+{
+    ImGuiContext *prev = nullptr;
+    explicit ScopedImGuiContext(ImGuiContext *ctx) noexcept
+    {
+        prev = ImGui::GetCurrentContext();
+        ImGui::SetCurrentContext(ctx);
+    }
+    ~ScopedImGuiContext() noexcept
+    {
+        ImGui::SetCurrentContext(prev);
+    }
+};
+
+// ---- D3D11 资源与字体图集 ----
+
+void detach_d3d_on_exit() noexcept
+{
+    g_pipe_ready = false;
+    g_pipe_attempted = false;
+    (void)g_vs.Detach();
+    (void)g_ps.Detach();
+    (void)g_il.Detach();
+    (void)g_vs_cb.Detach();
+    (void)g_ps_cb.Detach();
+    (void)g_vb.Detach();
+    (void)g_ib.Detach();
+    (void)g_blend_sdr.Detach();
+    (void)g_blend_premul_rgba.Detach();
+    (void)g_rs.Detach();
+    (void)g_dss.Detach();
+    (void)g_font_sampler.Detach();
+    (void)g_font_tex.Detach();
+    (void)g_font_srv.Detach();
+    g_vb_cap = 0;
+    g_ib_cap = 0;
+    g_device = nullptr;
+}
+
+void release_d3d_resources() noexcept
+{
+    g_pipe_ready = false;
+    g_pipe_attempted = false;
+    g_vs.Reset();
+    g_ps.Reset();
+    g_il.Reset();
+    g_vs_cb.Reset();
+    g_ps_cb.Reset();
+    g_vb.Reset();
+    g_ib.Reset();
+    g_blend_sdr.Reset();
+    g_blend_premul_rgba.Reset();
+    g_rs.Reset();
+    g_dss.Reset();
+    g_font_sampler.Reset();
+    g_font_tex.Reset();
+    g_font_srv.Reset();
+    g_vb_cap = 0;
+    g_ib_cap = 0;
+    g_device = nullptr;
+}
+
+bool upload_font_atlas_locked(ID3D11Device *device, float scale)
+{
+    if (device == nullptr || g_imgui_ctx == nullptr)
+        return false;
+
+    ImGuiIO &io = ImGui::GetIO();
+    io.Fonts->Clear();
+
+    const float px_size = std::clamp(std::round(16.0f * scale), 13.0f, 30.0f);
+    ImFontConfig fc {};
+    fc.OversampleH = 2;
+    fc.OversampleV = 2;
+    fc.PixelSnapH = true;
+
+    // 简体常用汉字 + ASCII + UI 特殊符号（→、×、·、—），体积极小且完整覆盖全部中英标签。
+    ImVector<ImWchar> ranges;
+    ImFontGlyphRangesBuilder builder;
+    builder.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
+    builder.AddText("\xE2\x86\x92\xC3\x97\xC2\xB7\xE2\x80\x94\xEF\xBC\x88\xEF\xBC\x89"); // → × · — （ ）
+    builder.BuildRanges(&ranges);
+
+    wchar_t win_dir[MAX_PATH] {};
+    const UINT wlen = GetWindowsDirectoryW(win_dir, MAX_PATH);
+    bool font_loaded = false;
+    if (wlen > 0 && wlen < MAX_PATH - 32)
+    {
+        const std::wstring base = std::wstring(win_dir, wlen) + L"\\Fonts\\";
+        static const wchar_t *k_candidates[] = {
+            L"msyh.ttc",
+            L"msyh.ttf",
+            L"simhei.ttf",
+            L"segoeui.ttf",
+        };
+        for (const wchar_t *fname : k_candidates)
+        {
+            const std::wstring full = base + fname;
+            if (GetFileAttributesW(full.c_str()) != INVALID_FILE_ATTRIBUTES)
+            {
+                const std::string utf8_path = wide_to_utf8(full);
+                if (!utf8_path.empty() &&
+                    io.Fonts->AddFontFromFileTTF(utf8_path.c_str(), px_size, &fc, ranges.Data) != nullptr)
+                {
+                    font_loaded = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!font_loaded)
+        io.Fonts->AddFontDefault();
+
+    unsigned char *pixels = nullptr;
+    int tex_w = 0, tex_h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &tex_w, &tex_h);
+    if (pixels == nullptr || tex_w <= 0 || tex_h <= 0)
+        return false;
+
+    g_font_srv.Reset();
+    g_font_tex.Reset();
+
+    D3D11_TEXTURE2D_DESC td {};
+    td.Width = static_cast<UINT>(tex_w);
+    td.Height = static_cast<UINT>(tex_h);
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SUBRESOURCE_DATA init {};
+    init.pSysMem = pixels;
+    init.SysMemPitch = static_cast<UINT>(tex_w * 4);
+
+    if (FAILED(device->CreateTexture2D(&td, &init, &g_font_tex)) || !g_font_tex)
+        return false;
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvd {};
+    srvd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srvd.Texture2D.MipLevels = 1;
+    if (FAILED(device->CreateShaderResourceView(g_font_tex.Get(), &srvd, &g_font_srv)) || !g_font_srv)
+        return false;
+
+    io.Fonts->SetTexID(reinterpret_cast<ImTextureID>(g_font_srv.Get()));
+    g_font_scale_built = scale;
+    return true;
+}
+
+void apply_optiscaler_v10_style(float scale) noexcept
+{
+    ImGuiStyle style {};
+    ImGui::StyleColorsDark(&style);
+
+    style.WindowRounding = 2.0f;
+    style.ChildRounding = 2.0f;
+    style.FrameRounding = 2.0f;
+    style.PopupRounding = 2.0f;
+    style.ScrollbarRounding = 2.0f;
+    style.GrabRounding = 2.0f;
+    style.TabRounding = 2.0f;
+
+    style.WindowBorderSize = 1.0f;
+    style.ChildBorderSize = 1.0f;
+    style.FrameBorderSize = 0.0f;
+    style.WindowPadding = ImVec2(10.0f, 10.0f);
+    style.FramePadding = ImVec2(7.0f, 4.0f);
+    style.ItemSpacing = ImVec2(8.0f, 6.0f);
+    style.ItemInnerSpacing = ImVec2(6.0f, 4.0f);
+    style.ScrollbarSize = 11.0f;
+
+    ImVec4 *c = style.Colors;
+    c[ImGuiCol_Text]                 = ImVec4(0.95f, 0.96f, 0.98f, 1.00f);
+    c[ImGuiCol_TextDisabled]         = ImVec4(0.58f, 0.62f, 0.68f, 1.00f);
+    c[ImGuiCol_WindowBg]             = ImVec4(0.00f, 0.00f, 0.00f, 0.93f); // OptiScaler v10 默认黑底 0.93
+    c[ImGuiCol_ChildBg]              = ImVec4(0.06f, 0.07f, 0.09f, 0.86f);
+    c[ImGuiCol_PopupBg]              = ImVec4(0.04f, 0.05f, 0.07f, 0.96f);
+    c[ImGuiCol_Border]               = ImVec4(1.00f, 1.00f, 1.00f, 0.14f);
+    c[ImGuiCol_FrameBg]              = ImVec4(0.12f, 0.14f, 0.18f, 0.92f);
+    c[ImGuiCol_FrameBgHovered]       = ImVec4(0.18f, 0.22f, 0.28f, 0.96f);
+    c[ImGuiCol_FrameBgActive]        = ImVec4(0.00f, 0.40f, 0.77f, 0.95f); // OptiScaler 强调蓝 #0066C4
+    c[ImGuiCol_TitleBg]              = ImVec4(0.04f, 0.05f, 0.07f, 0.98f);
+    c[ImGuiCol_TitleBgActive]        = ImVec4(0.06f, 0.08f, 0.11f, 0.98f);
+    c[ImGuiCol_TitleBgCollapsed]     = ImVec4(0.04f, 0.05f, 0.07f, 0.85f);
+    c[ImGuiCol_ScrollbarBg]          = ImVec4(0.03f, 0.04f, 0.05f, 0.65f);
+    c[ImGuiCol_ScrollbarGrab]        = ImVec4(0.24f, 0.28f, 0.34f, 0.90f);
+    c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.00f, 0.40f, 0.77f, 0.85f);
+    c[ImGuiCol_ScrollbarGrabActive]  = ImVec4(0.00f, 0.40f, 0.77f, 1.00f);
+    c[ImGuiCol_CheckMark]            = ImVec4(0.24f, 0.68f, 1.00f, 1.00f);
+    c[ImGuiCol_SliderGrab]           = ImVec4(0.00f, 0.40f, 0.77f, 1.00f);
+    c[ImGuiCol_SliderGrabActive]     = ImVec4(0.16f, 0.56f, 0.94f, 1.00f);
+    c[ImGuiCol_Button]               = ImVec4(0.14f, 0.17f, 0.22f, 0.95f);
+    c[ImGuiCol_ButtonHovered]        = ImVec4(0.00f, 0.40f, 0.77f, 1.00f);
+    c[ImGuiCol_ButtonActive]         = ImVec4(0.00f, 0.31f, 0.62f, 1.00f);
+    c[ImGuiCol_Header]               = ImVec4(0.00f, 0.40f, 0.77f, 0.52f);
+    c[ImGuiCol_HeaderHovered]        = ImVec4(0.00f, 0.40f, 0.77f, 0.82f);
+    c[ImGuiCol_HeaderActive]         = ImVec4(0.00f, 0.40f, 0.77f, 1.00f);
+    c[ImGuiCol_Separator]            = ImVec4(1.00f, 1.00f, 1.00f, 0.12f);
+    c[ImGuiCol_Tab]                  = ImVec4(0.09f, 0.11f, 0.15f, 0.95f);
+    c[ImGuiCol_TabHovered]           = ImVec4(0.00f, 0.40f, 0.77f, 0.85f);
+    c[ImGuiCol_TabSelected]          = ImVec4(0.00f, 0.40f, 0.77f, 1.00f);
+    c[ImGuiCol_TabDimmed]            = ImVec4(0.07f, 0.09f, 0.12f, 0.90f);
+    c[ImGuiCol_TabDimmedSelected]    = ImVec4(0.00f, 0.32f, 0.62f, 1.00f);
+    c[ImGuiCol_PlotLines]            = ImVec4(0.00f, 1.00f, 0.00f, 0.95f);
+    c[ImGuiCol_PlotLinesHovered]     = ImVec4(0.40f, 1.00f, 0.40f, 1.00f);
+    c[ImGuiCol_ResizeGrip]           = ImVec4(0.00f, 0.40f, 0.77f, 0.35f);
+    c[ImGuiCol_ResizeGripHovered]    = ImVec4(0.00f, 0.40f, 0.77f, 0.75f);
+    c[ImGuiCol_ResizeGripActive]     = ImVec4(0.00f, 0.40f, 0.77f, 1.00f);
+
+    style.ScaleAllSizes(scale);
+    ImGui::GetStyle() = style;
+}
+
+bool ensure_pipeline_locked(ID3D11Device *device, float scale)
+{
+    if (device == nullptr)
+        return false;
+    if (g_device != nullptr && g_device != device)
+        release_d3d_resources();
+    g_device = device;
+
+    if (g_pipe_attempted)
+    {
+        if (g_pipe_ready && std::fabs(scale - g_font_scale_built) > 0.12f)
+        {
+            upload_font_atlas_locked(device, scale);
+            apply_optiscaler_v10_style(scale);
+        }
+        return g_pipe_ready;
+    }
+    g_pipe_attempted = true;
+
+    ComPtr<ID3DBlob> vs_blob, ps_blob;
+    if (FAILED(D3DCompile(k_imgui_vs_hlsl, std::strlen(k_imgui_vs_hlsl), "osd_imgui_vs",
+                          nullptr, nullptr, "main", "vs_4_0", 0, 0, &vs_blob, nullptr)) || !vs_blob)
+    {
+        log_line("bridge_osd pipeline_failed stage=vs");
+        return false;
+    }
+    if (FAILED(D3DCompile(k_imgui_ps_hlsl, std::strlen(k_imgui_ps_hlsl), "osd_imgui_ps",
+                          nullptr, nullptr, "main", "ps_4_0", 0, 0, &ps_blob, nullptr)) || !ps_blob)
+    {
+        log_line("bridge_osd pipeline_failed stage=ps");
+        return false;
+    }
+    if (FAILED(device->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(),
+                                          nullptr, &g_vs)) || !g_vs)
+        return false;
+    if (FAILED(device->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(),
+                                         nullptr, &g_ps)) || !g_ps)
+        return false;
+
+    const D3D11_INPUT_ELEMENT_DESC elems[] = {
+        { "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT,   0, static_cast<UINT>(offsetof(ImDrawVert, pos)), D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,   0, static_cast<UINT>(offsetof(ImDrawVert, uv)),  D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "COLOR",    0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, static_cast<UINT>(offsetof(ImDrawVert, col)), D3D11_INPUT_PER_VERTEX_DATA, 0 },
+    };
+    if (FAILED(device->CreateInputLayout(elems, 3, vs_blob->GetBufferPointer(),
+                                         vs_blob->GetBufferSize(), &g_il)) || !g_il)
+        return false;
+
+    D3D11_BUFFER_DESC cbd {};
+    cbd.ByteWidth = sizeof(VsConstBuffer);
+    cbd.Usage = D3D11_USAGE_DYNAMIC;
+    cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(device->CreateBuffer(&cbd, nullptr, &g_vs_cb)) || !g_vs_cb)
+        return false;
+
+    cbd.ByteWidth = sizeof(PsConstBuffer);
+    if (FAILED(device->CreateBuffer(&cbd, nullptr, &g_ps_cb)) || !g_ps_cb)
+        return false;
+
+    // 常规后缓冲混合：直通 Alpha，写 RGB 不破坏后缓冲 Alpha
+    {
+        D3D11_BLEND_DESC bd {};
+        bd.RenderTarget[0].BlendEnable = TRUE;
+        bd.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+        bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+        bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED |
+                                                   D3D11_COLOR_WRITE_ENABLE_GREEN |
+                                                   D3D11_COLOR_WRITE_ENABLE_BLUE;
+        if (FAILED(device->CreateBlendState(&bd, &g_blend_sdr)) || !g_blend_sdr)
+            return false;
+    }
+    // 独立 UI 通道混合：预乘 Alpha，全 RGBA 写出供 FFX FG 合成
+    {
+        D3D11_BLEND_DESC bd {};
+        bd.RenderTarget[0].BlendEnable = TRUE;
+        bd.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+        bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+        bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        if (FAILED(device->CreateBlendState(&bd, &g_blend_premul_rgba)) || !g_blend_premul_rgba)
+            return false;
+    }
+
+    D3D11_RASTERIZER_DESC rsd {};
+    rsd.FillMode = D3D11_FILL_SOLID;
+    rsd.CullMode = D3D11_CULL_NONE;
+    rsd.ScissorEnable = TRUE;
+    rsd.DepthClipEnable = TRUE;
+    if (FAILED(device->CreateRasterizerState(&rsd, &g_rs)) || !g_rs)
+        return false;
+
+    D3D11_DEPTH_STENCIL_DESC dsd {};
+    dsd.DepthEnable = FALSE;
+    dsd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+    dsd.DepthFunc = D3D11_COMPARISON_ALWAYS;
+    if (FAILED(device->CreateDepthStencilState(&dsd, &g_dss)) || !g_dss)
+        return false;
+
+    D3D11_SAMPLER_DESC sd {};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.ComparisonFunc = D3D11_COMPARISON_ALWAYS;
+    if (FAILED(device->CreateSamplerState(&sd, &g_font_sampler)) || !g_font_sampler)
+        return false;
+
+    if (!upload_font_atlas_locked(device, scale))
+    {
+        log_line("bridge_osd pipeline_failed stage=font_atlas");
+        return false;
+    }
+    apply_optiscaler_v10_style(scale);
+    g_pipe_ready = true;
+    log_line("bridge_osd imgui_pipeline_ready");
+    return true;
+}
+
+void ensure_imgui_context_locked(HWND hwnd)
+{
+    if (g_imgui_ctx == nullptr)
+    {
+        g_imgui_ctx = ImGui::CreateContext();
+        ScopedImGuiContext sc(g_imgui_ctx);
+        ImGuiIO &io = ImGui::GetIO();
+        io.IniFilename = nullptr; // 绝不在游戏目录写出 imgui.ini
+        io.LogFilename = nullptr;
+        io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+    }
+    if (hwnd != nullptr && g_imgui_hwnd != hwnd)
+    {
+        ScopedImGuiContext sc(g_imgui_ctx);
+        if (g_imgui_hwnd != nullptr)
+            ImGui_ImplWin32_Shutdown();
+        ImGui_ImplWin32_Init(hwnd);
+        g_imgui_hwnd = hwnd;
+    }
+}
+
+// ---- 配置热应用与保存 ----
+
+void apply_live_cb_locked()
+{
+    g_show_fps.store(g_cfg.fb_osd_show_fps, std::memory_order_release);
+    if (g_cb.apply_live_config != nullptr)
+        g_cb.apply_live_config(g_cfg);
+}
+
+void save_config_to_ini_locked()
+{
+    if (g_ini_path.empty())
+    {
+        g_save_msg = tr("未找到配置文件路径", "INI path missing");
+        g_save_msg_ok = false;
+        g_save_msg_until = now_ms() + 3000.0;
+        return;
+    }
+
+    const std::vector<IniEdit> edits = build_ini_edits(g_cfg, &g_saved_cfg);
+    if (edits.empty())
+    {
+        g_save_msg = tr("当前无未保存改动", "No unsaved changes");
+        g_save_msg_ok = true;
+        g_save_msg_until = now_ms() + 2000.0;
+        return;
+    }
+
+    HANDLE h = CreateFileW(g_ini_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+    {
+        g_save_msg = tr("无法读取 Dx11FsrBridge.ini", "Failed to read INI");
+        g_save_msg_ok = false;
+        g_save_msg_until = now_ms() + 3000.0;
+        return;
+    }
+    LARGE_INTEGER sz {};
+    GetFileSizeEx(h, &sz);
+    std::string src;
+    if (sz.QuadPart > 0 && sz.QuadPart < 4 * 1024 * 1024)
+    {
+        src.resize(static_cast<std::size_t>(sz.QuadPart));
+        DWORD read = 0;
+        ReadFile(h, src.data(), static_cast<DWORD>(src.size()), &read, nullptr);
+        src.resize(read);
+    }
+    CloseHandle(h);
+
+    const std::string updated = update_ini_text(src, edits);
+    HANDLE out = CreateFileW(g_ini_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                             nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (out != INVALID_HANDLE_VALUE)
+    {
+        DWORD written = 0;
+        WriteFile(out, updated.data(), static_cast<DWORD>(updated.size()), &written, nullptr);
+        CloseHandle(out);
+        const bool had_restart = has_restart_changes(g_saved_cfg, g_cfg);
+        g_saved_cfg = g_cfg;
+        ++g_save_count;
+        g_save_msg = had_restart
+                         ? tr("已保存（部分配置需重启游戏生效）", "Saved (restart required for Config tab)")
+                         : tr("已保存到 Dx11FsrBridge.ini", "Saved to Dx11FsrBridge.ini");
+        g_save_msg_ok = true;
+        g_save_msg_until = now_ms() + 3200.0;
+        log_line("bridge_osd saved count=" + std::to_string(g_save_count) +
+                 " edits=" + std::to_string(edits.size()));
+    }
+    else
+    {
+        g_save_msg = tr("保存失败（文件被占用）", "Save failed (file locked)");
+        g_save_msg_ok = false;
+        g_save_msg_until = now_ms() + 3200.0;
+    }
+}
+
+void set_menu_visible_locked(bool show)
+{
+    const bool prev = g_menu_visible.exchange(show, std::memory_order_acq_rel);
+    if (prev == show)
+        return;
+    g_last_toggle_ms = now_ms();
+    if (show)
+    {
+        g_optiscaler_present.store(GetModuleHandleW(L"OptiScaler.dll") != nullptr,
+                                   std::memory_order_release);
+        if (!g_optiscaler_present.load(std::memory_order_acquire))
+        {
+            ClipCursor(nullptr);
+            g_cursor_unclipped.store(true, std::memory_order_release);
+        }
+    }
+    else
+    {
+        g_want_capture_mouse.store(false, std::memory_order_release);
+        g_cursor_unclipped.store(false, std::memory_order_release);
+    }
+    log_line(std::string("bridge_osd menu=") + (show ? "open" : "closed"));
+}
+
+// ---- WndProc 子类化（与游戏 / OptiScaler 共存）----
+
+bool is_mouse_raw_input(LPARAM lp) noexcept
+{
+    RAWINPUTHEADER hdr {};
+    UINT sz = sizeof(hdr);
+    if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_HEADER, &hdr, &sz, sizeof(hdr)) == sizeof(hdr))
+        return hdr.dwType == RIM_TYPEMOUSE;
+    return false;
+}
+
+LRESULT CALLBACK osd_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (!g_enabled_fast.load(std::memory_order_acquire) ||
+        g_detached.load(std::memory_order_acquire))
+        return CallWindowProcW(g_orig_wndproc, hwnd, msg, wp, lp);
+
+    // 1) Insert 按下边沿：切换开关，绝不吞键（保证与 OptiScaler 同步）
+    if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wp == k_hotkey_vk && ((lp & (1LL << 30)) == 0))
+    {
+        std::lock_guard lock(g_mutex);
+        const double now = now_ms();
+        if (now - g_last_toggle_ms >= k_toggle_debounce_ms)
+            set_menu_visible_locked(!g_menu_visible.load(std::memory_order_acquire));
+        return CallWindowProcW(g_orig_wndproc, hwnd, msg, wp, lp);
+    }
+
+    if (!g_menu_visible.load(std::memory_order_acquire))
+        return CallWindowProcW(g_orig_wndproc, hwnd, msg, wp, lp);
+
+    const bool opti = g_optiscaler_present.load(std::memory_order_acquire);
+
+    // 2) 未注入 OptiScaler 时，Esc 关闭面板并吞掉按键（避免同时呼出游戏派蒙菜单）
+    if (!opti && msg == WM_KEYDOWN && wp == VK_ESCAPE && ((lp & (1LL << 30)) == 0))
+    {
+        std::lock_guard lock(g_mutex);
+        set_menu_visible_locked(false);
+        return 0;
+    }
+
+    // 3) 喂给 ImGui（仅短时持锁，绝不跨 CallWindowProcW 持锁）
+    bool inside_panel = g_want_capture_mouse.load(std::memory_order_acquire);
+    {
+        std::lock_guard lock(g_mutex);
+        if (g_imgui_ctx != nullptr)
+        {
+            ScopedImGuiContext sc(g_imgui_ctx);
+            ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp);
+            const ImGuiIO &io = ImGui::GetIO();
+            if (io.WantCaptureMouse)
+                inside_panel = true;
+        }
+    }
+
+    // 4) 已注入 OptiScaler：仅拦截落在我方面板内的鼠标操作，其余全部放行给 OptiScaler / 游戏
+    if (opti)
+    {
+        if (inside_panel)
+        {
+            switch (msg)
+            {
+            case WM_LBUTTONDOWN:
+            case WM_LBUTTONUP:
+            case WM_LBUTTONDBLCLK:
+            case WM_RBUTTONDOWN:
+            case WM_RBUTTONUP:
+            case WM_RBUTTONDBLCLK:
+            case WM_MBUTTONDOWN:
+            case WM_MBUTTONUP:
+            case WM_MOUSEWHEEL:
+            case WM_MOUSEHWHEEL:
+                return 0;
+            default:
+                break;
+            }
+        }
+        return CallWindowProcW(g_orig_wndproc, hwnd, msg, wp, lp);
+    }
+
+    // 5) 未注入 OptiScaler：拦截游戏鼠标与鼠标 Raw Input（阻止背后镜头转动），由 ImGui 渲染光标
+    switch (msg)
+    {
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT)
+        {
+            SetCursor(nullptr);
+            return TRUE;
+        }
+        break;
+    case WM_INPUT:
+        if (is_mouse_raw_input(lp))
+            return 0;
+        break;
+    case WM_MOUSEMOVE:
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONUP:
+    case WM_LBUTTONDBLCLK:
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONUP:
+    case WM_RBUTTONDBLCLK:
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONUP:
+    case WM_XBUTTONDOWN:
+    case WM_XBUTTONUP:
+    case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL:
+        return 0;
+    default:
+        break;
+    }
+
+    return CallWindowProcW(g_orig_wndproc, hwnd, msg, wp, lp);
+}
+
+// ---- 帧计时与热键兜底轮询 ----
+
+void poll_hotkey_and_tick_locked()
+{
+    if (!g_enabled_fast.load(std::memory_order_acquire))
+        return;
+
+    const bool fg = is_game_foreground(g_hwnd);
+    if (!fg)
+    {
+        if (g_menu_visible.load(std::memory_order_acquire))
+            set_menu_visible_locked(false);
+        g_hotkey_prev = false;
+        g_last_qpc = 0;
+        return;
+    }
+
+    // 轮询兜底：即便某些输入管线未走 WM_KEYDOWN，Insert 仍可稳定呼出/关闭
+    const bool down = (GetAsyncKeyState(k_hotkey_vk) & 0x8000) != 0;
+    if (down && !g_hotkey_prev)
+    {
+        const double now = now_ms();
+        if (now - g_last_toggle_ms >= k_toggle_debounce_ms)
+            set_menu_visible_locked(!g_menu_visible.load(std::memory_order_acquire));
+    }
+    g_hotkey_prev = down;
+
+    // 帧时间采样（仅菜单或 FPS 浮窗可见时记录，避免后台无用计算）
+    if (g_menu_visible.load(std::memory_order_acquire) ||
+        g_show_fps.load(std::memory_order_acquire))
+    {
+        const double now = now_ms();
+        const std::uint64_t qpc_us = static_cast<std::uint64_t>(now * 1000.0);
+        if (g_last_qpc != 0 && qpc_us > g_last_qpc)
+        {
+            const double dt_ms = static_cast<double>(qpc_us - g_last_qpc) / 1000.0;
+            g_fps.record_ms(dt_ms);
+        }
+        g_last_qpc = qpc_us;
+    }
+    else
+    {
+        g_last_qpc = 0;
+    }
+}
+
+// ---- ImGui 界面绘制（3 页精简结构）----
+
+void help_tooltip(const char *zh, const char *en)
+{
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+    {
+        ImGui::BeginTooltip();
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 24.0f);
+        ImGui::TextUnformatted(tr(zh, en));
+        ImGui::PopTextWrapPos();
+        ImGui::EndTooltip();
+    }
+}
+
+void draw_live_tab()
+{
+    // 1) 运行状态摘要卡片（2 列紧凑表格）
+    ImGui::TextColored(ImVec4(0.32f, 0.72f, 1.00f, 1.00f), "%s",
+                       tr("当前运行状态", "Runtime Status"));
+    if (ImGui::BeginTable("rt_tbl", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_BordersInnerH))
+    {
+        ImGui::TableSetupColumn("k", ImGuiTableColumnFlags_WidthFixed, 128.0f * g_panel_scale);
+        ImGui::TableSetupColumn("v", ImGuiTableColumnFlags_WidthStretch);
+
+        auto row = [](const char *k, const std::string &v, ImVec4 col = ImVec4(0.95f, 0.96f, 0.98f, 1.0f))
+        {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextDisabled("%s", k);
+            ImGui::TableSetColumnIndex(1);
+            ImGui::TextColored(col, "%s", v.c_str());
+        };
+
+        std::string up = g_rt.backend_label.empty() ? "FFX" : g_rt.backend_label;
+        if (!g_rt.version_label.empty())
+            up += " (" + g_rt.version_label + ")";
+        row(tr("超分后端", "Upscaler"), up);
+
+        char res_buf[96] {};
+        if (g_rt.render_w > 0 && g_rt.display_w > 0)
+        {
+            const float ratio = static_cast<float>(g_rt.display_w) / static_cast<float>(g_rt.render_w);
+            std::snprintf(res_buf, sizeof(res_buf), "%ux%u -> %ux%u (%.2fx)",
+                          g_rt.render_w, g_rt.render_h, g_rt.display_w, g_rt.display_h, ratio);
+        }
+        else
+        {
+            std::snprintf(res_buf, sizeof(res_buf), "%ux%u", g_rt.display_w, g_rt.display_h);
+        }
+        row(tr("渲染 -> 输出", "Render -> Out"), res_buf);
+
+        std::string fg_str = g_rt.fg_active
+                                 ? (std::string(tr("已启用", "Active")) +
+                                    (g_rt.fg_label.empty() ? "" : " (" + g_rt.fg_label + ")") +
+                                    (g_rt.separate_ui_active ? " + UI" : ""))
+                                 : tr("关闭", "Off");
+        row(tr("帧生成", "Frame Gen"), fg_str,
+            g_rt.fg_active ? ImVec4(0.30f, 0.90f, 0.52f, 1.0f) : ImVec4(0.70f, 0.74f, 0.80f, 1.0f));
+
+        row(tr("低延迟", "Low Latency"),
+            g_rt.low_latency_label.empty() ? tr("关闭", "Off") : g_rt.low_latency_label);
+
+        std::string color_str = g_rt.hdr10 ? "HDR10" : "SDR";
+        if (g_rt.pq_active)
+            color_str += " (PQ Linear)";
+        row(tr("色彩管线", "Color"), color_str);
+
+        if (!g_rt.gpu_name.empty())
+            row(tr("显卡", "GPU"), g_rt.gpu_name);
+
+        ImGui::EndTable();
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    // 2) 实时画面调节（改完立刻生效）
+    ImGui::TextColored(ImVec4(0.32f, 0.72f, 1.00f, 1.00f), "%s",
+                       tr("实时画面调节（立即生效）", "Live Visual Tuning (Instant)"));
+
+    bool changed = false;
+    if (ImGui::Checkbox(tr("名牌防拖影分流 (FbNameplateOverlaySplit)",
+                           "Nameplate Split (FbNameplateOverlaySplit)"),
+                        &g_cfg.fb_nameplate_split))
+        changed = true;
+    help_tooltip("将世界空间 NPC/角色名牌分流到超分/插帧之后合成，消除移动拖影。",
+                 "Splits world-space nameplates from upscaling/FG to eliminate ghosting.");
+
+    ImGui::BeginDisabled(!g_cfg.fb_nameplate_split);
+    if (ImGui::Checkbox(tr("名牌原生高清渲染 (FbNameplateOverlayHiRes)",
+                           "Nameplate HiRes (FbNameplateOverlayHiRes)"),
+                        &g_cfg.fb_nameplate_hires))
+        changed = true;
+    ImGui::EndDisabled();
+
+    ImGui::BeginDisabled(!g_rt.backend_is_native);
+    if (ImGui::Checkbox(tr("FFX 非线性输入 (FfxNonLinear)",
+                           "FFX Non-Linear Input (FfxNonLinear)"),
+                        &g_cfg.ffx_non_linear))
+        changed = true;
+    ImGui::EndDisabled();
+    help_tooltip("仅 FFX 后端生效；部分场景可对比线性(0)与非线性(1)的锐度与闪烁。",
+                 "FFX backend only. Compare linear (0) vs non-linear (1) color input.");
+
+    if (ImGui::Checkbox(tr("Reactive 动态蒙版 (FbUseReactiveMask)",
+                           "Reactive Mask (FbUseReactiveMask)"),
+                        &g_cfg.fb_use_reactive_mask))
+        changed = true;
+
+    ImGui::SetNextItemWidth(160.0f * g_panel_scale);
+    if (ImGui::SliderFloat(tr("运动矢量强度", "Motion Scale"), &g_cfg.fb_motion_scale, 0.0f, 2.0f, "%.2f"))
+        changed = true;
+    ImGui::SameLine();
+    if (ImGui::SmallButton(tr("重置##ms", "Reset##ms")))
+    {
+        g_cfg.fb_motion_scale = 1.0f;
+        changed = true;
+    }
+
+    ImGui::SetNextItemWidth(160.0f * g_panel_scale);
+    if (ImGui::SliderInt(tr("Anti-Lag 2 限帧 (0=不限)", "Anti-Lag 2 Max FPS"),
+                         &g_cfg.ffx_antilag2_max_fps, 0, 360))
+        changed = true;
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    // 3) 常驻 FPS 小浮窗设置（立即生效）
+    ImGui::TextColored(ImVec4(0.32f, 0.72f, 1.00f, 1.00f), "%s",
+                       tr("性能小浮窗（FPS Overlay）", "FPS Mini Overlay"));
+
+    if (ImGui::Checkbox(tr("显示常驻 FPS 浮窗 (FbOsdShowFps)",
+                           "Show FPS Overlay (FbOsdShowFps)"),
+                        &g_cfg.fb_osd_show_fps))
+        changed = true;
+
+    const char *corner_zh[] = { "自动避让 (auto)", "左上 (1)", "右上 (2)", "左下 (3)", "右下 (4)" };
+    const char *corner_en[] = { "Auto", "Top-Left (1)", "Top-Right (2)", "Bottom-Left (3)", "Bottom-Right (4)" };
+    ImGui::SetNextItemWidth(160.0f * g_panel_scale);
+    if (ImGui::Combo(tr("浮窗位置", "Corner"), &g_cfg.fb_osd_fps_corner,
+                     (g_lang == Language::Zh) ? corner_zh : corner_en, 5))
+        changed = true;
+
+    ImGui::Checkbox(tr("精简单行模式（隐藏帧时间曲线）", "Compact Mode (Hide Graph)"), &g_fps_compact);
+
+    if (changed)
+        apply_live_cb_locked();
+}
+
+void draw_config_tab()
+{
+    ImGui::TextColored(ImVec4(0.98f, 0.78f, 0.24f, 1.00f), "%s",
+                       tr("提示：本页配置需点击底部「保存到 INI」并重启游戏后生效。",
+                          "Note: Click 'Save INI' below and restart the game to apply."));
+    ImGui::Spacing();
+
+    const char *bk_zh[] = { "自动 (auto)", "FFX / FSR (native)", "NVIDIA DLSS (ngx)" };
+    const char *bk_en[] = { "Auto", "FFX / FSR (native)", "NVIDIA DLSS (ngx)" };
+    const char *fg_bk_zh[] = { "跟随超分 (auto)", "FFX Frame Gen (native)", "NVIDIA DLSS-G (ngx)" };
+    const char *fg_bk_en[] = { "Follow Upscaler (auto)", "FFX Frame Gen (native)", "NVIDIA DLSS-G (ngx)" };
+    const char *dlssg_items[] = { "2x", "3x", "4x", "5x", "6x", "dynamic" };
+    const char *ll_zh[] = { "关闭 (off)", "开启 (on)", "开启 + Boost (boost)" };
+    const char *ll_en[] = { "Off", "On", "Boost (Reflex)" };
+    const char *ll_bk_zh[] = { "按显卡自动 (auto)", "AMD Anti-Lag 2 (native)", "NVIDIA Reflex (ngx)" };
+    const char *ll_bk_en[] = { "Auto by GPU", "AMD Anti-Lag 2 (native)", "NVIDIA Reflex (ngx)" };
+    const char *log_zh[] = { "关闭 (off)", "仅错误 (error)", "常规 (info)", "调试 (debug)", "追踪 (trace)" };
+    const char *log_en[] = { "Off", "Error", "Info", "Debug", "Trace" };
+
+    const float combo_w = 185.0f * g_panel_scale;
+
+    ImGui::TextColored(ImVec4(0.32f, 0.72f, 1.00f, 1.00f), "%s",
+                       tr("超分与帧生成", "Upscaling & Frame Generation"));
+    ImGui::Checkbox(tr("启用超分 (FbUpscale)", "Enable Upscaling (FbUpscale)"), &g_cfg.fb_upscale);
+    ImGui::SetNextItemWidth(combo_w);
+    ImGui::Combo(tr("超分后端", "Upscaler Backend"), &g_cfg.fb_upscale_backend,
+                 (g_lang == Language::Zh) ? bk_zh : bk_en, 3);
+
+    ImGui::Checkbox(tr("启用帧生成 (FbFrameGen)", "Enable Frame Gen (FbFrameGen)"), &g_cfg.fb_frame_gen);
+    ImGui::SetNextItemWidth(combo_w);
+    ImGui::Combo(tr("帧生成后端", "Frame Gen Backend"), &g_cfg.fb_frame_gen_backend,
+                 (g_lang == Language::Zh) ? fg_bk_zh : fg_bk_en, 3);
+    ImGui::SetNextItemWidth(combo_w);
+    ImGui::Combo(tr("DLSS-G 倍率", "DLSS-G Mode"), &g_cfg.ngx_dlssg_mode, dlssg_items, 6);
+    ImGui::Checkbox(tr("FFX 帧生成 HUD-less 独立 UI (FfxFrameGenHudless)",
+                       "FFX FG HUD-less Separate UI"),
+                    &g_cfg.ffx_frame_gen_hudless);
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    ImGui::TextColored(ImVec4(0.32f, 0.72f, 1.00f, 1.00f), "%s",
+                       tr("低延迟与色彩管线", "Low Latency & Color"));
+    ImGui::SetNextItemWidth(combo_w);
+    ImGui::Combo(tr("低延迟模式", "Low Latency Mode"), &g_cfg.fb_low_latency,
+                 (g_lang == Language::Zh) ? ll_zh : ll_en, 3);
+    ImGui::SetNextItemWidth(combo_w);
+    ImGui::Combo(tr("低延迟后端", "Low Latency Backend"), &g_cfg.fb_low_latency_backend,
+                 (g_lang == Language::Zh) ? ll_bk_zh : ll_bk_en, 3);
+    ImGui::Checkbox(tr("HDR10 PQ 线性链 (FbPqChain)", "HDR10 PQ Linear Chain (FbPqChain)"),
+                    &g_cfg.fb_pq_chain);
+    ImGui::Checkbox(tr("透明物件抖动修复 (FbTransparentJitter)", "Transparent Jitter Fix"),
+                    &g_cfg.fb_transparent_jitter);
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    ImGui::TextColored(ImVec4(0.32f, 0.72f, 1.00f, 1.00f), "%s",
+                       tr("日志（立即生效）", "Logging (Instant)"));
+    ImGui::SetNextItemWidth(combo_w);
+    if (ImGui::Combo(tr("日志等级", "Log Level"), &g_cfg.log_level,
+                     (g_lang == Language::Zh) ? log_zh : log_en, 5))
+        apply_live_cb_locked();
+}
+
+void draw_perf_tab()
+{
+    const double fps_now = g_fps.fps_instant();
+    const double fps_avg = g_fps.fps_avg();
+    const double fps_low = g_fps.fps_1pct_low();
+    const double ft_now = g_fps.frame_ms_latest();
+
+    ImGui::TextColored(ImVec4(0.32f, 0.72f, 1.00f, 1.00f), "%s",
+                       tr("帧率与帧时间统计", "Frame Rate & Frame Time"));
+    ImGui::Text("FPS: %.1f   |   %s: %.1f   |   1%% Low: %.1f",
+                fps_now, tr("平均", "Avg"), fps_avg, fps_low);
+    ImGui::Text("%s: %.2f ms   (%s: %.2f ms)",
+                tr("当前帧时间", "Frame Time"), ft_now,
+                tr("均值", "Avg"), g_fps.frame_ms_avg());
+
+    ImGui::Spacing();
+    float samples[FpsTracker::kGraphPoints] {};
+    g_fps.graph_ms(samples);
+    float max_ms = 20.0f;
+    for (float v : samples)
+        if (v > max_ms) max_ms = v;
+    max_ms = std::min(max_ms * 1.15f, 100.0f);
+
+    char overlay_txt[48] {};
+    std::snprintf(overlay_txt, sizeof(overlay_txt), "%.2f ms (max %.1f)", ft_now, max_ms);
+    ImGui::PlotLines("##ft_plot", samples, static_cast<int>(FpsTracker::kGraphPoints), 0,
+                     overlay_txt, 0.0f, max_ms, ImVec2(-1.0f, 110.0f * g_panel_scale));
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    ImGui::TextColored(ImVec4(0.32f, 0.72f, 1.00f, 1.00f), "%s",
+                       tr("共存与环境信息", "Environment"));
+    ImGui::Text("Bridge: v%s", g_rt.bridge_version.empty() ? "-" : g_rt.bridge_version.c_str());
+    ImGui::Text("OptiScaler: %s",
+                g_rt.optiscaler_present
+                    ? tr("已检测到（自动右侧避让）", "Detected (Right-docked)")
+                    : tr("未检测到（居中模式）", "Not detected (Centered)"));
+    ImGui::Text("ReShade: %s", g_rt.reshade_present ? tr("已加载", "Loaded") : tr("未加载", "Off"));
+}
+
+void build_menu_window_locked(std::uint32_t width, std::uint32_t height)
+{
+    if (g_need_initial_place)
+    {
+        const Rect init_r = compute_initial_panel_rect(
+            width, height, g_panel_scale,
+            g_optiscaler_present.load(std::memory_order_acquire));
+        ImGui::SetNextWindowPos(ImVec2(init_r.x, init_r.y), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(init_r.w, init_r.h), ImGuiCond_Always);
+        g_need_initial_place = false;
+    }
+
+    ImGui::SetNextWindowSizeConstraints(
+        ImVec2(380.0f * g_panel_scale, 360.0f * g_panel_scale),
+        ImVec2(static_cast<float>(width) - 24.0f, static_cast<float>(height) - 24.0f));
+
+    std::string title = "Dx11FsrBridge";
+    if (!g_rt.bridge_version.empty())
+        title += " v" + g_rt.bridge_version;
+    title += "###BridgeOsdMain";
+
+    bool open = true;
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings;
+    if (ImGui::Begin(title.c_str(), &open, flags))
+    {
+        const ImVec2 wp = ImGui::GetWindowPos();
+        const ImVec2 ws = ImGui::GetWindowSize();
+        g_last_panel_rect = Rect { wp.x, wp.y, ws.x, ws.y };
+
+        // 顶部摘要条 + 语言切换按钮
+        char badge[160] {};
+        std::snprintf(badge, sizeof(badge), "%s | %s | %.0f FPS",
+                      g_rt.backend_label.empty() ? "FFX" : g_rt.backend_label.c_str(),
+                      g_rt.hdr10 ? (g_rt.pq_active ? "HDR10 PQ" : "HDR10") : "SDR",
+                      g_fps.fps_instant());
+        ImGui::TextColored(ImVec4(0.30f, 0.90f, 0.52f, 1.0f), "%s", badge);
+        ImGui::SameLine();
+        const float lang_btn_w = 56.0f * g_panel_scale;
+        const float avail = ImGui::GetContentRegionAvail().x;
+        if (avail > lang_btn_w)
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + avail - lang_btn_w);
+        if (ImGui::SmallButton((g_lang == Language::Zh) ? "EN##lang" : "中文##lang"))
+            g_lang = (g_lang == Language::Zh) ? Language::En : Language::Zh;
+
+        ImGui::Separator();
+
+        // 中部可滚动标签页区域（给底部保存栏留 38*scale 空间）
+        const float footer_h = 38.0f * g_panel_scale;
+        if (ImGui::BeginChild("##osd_body", ImVec2(0.0f, -footer_h), false))
+        {
+            if (ImGui::BeginTabBar("##osd_tabs"))
+            {
+                if (ImGui::BeginTabItem(tr("实时控制", "Live")))
+                {
+                    draw_live_tab();
+                    ImGui::EndTabItem();
+                }
+                if (ImGui::BeginTabItem(tr("启动配置", "Config")))
+                {
+                    draw_config_tab();
+                    ImGui::EndTabItem();
+                }
+                if (ImGui::BeginTabItem(tr("性能", "Perf")))
+                {
+                    draw_perf_tab();
+                    ImGui::EndTabItem();
+                }
+                ImGui::EndTabBar();
+            }
+        }
+        ImGui::EndChild();
+
+        // 底部固定操作栏
+        ImGui::Separator();
+        const double now = now_ms();
+        const bool dirty = has_any_changes(g_saved_cfg, g_cfg);
+        const bool dirty_restart = has_restart_changes(g_saved_cfg, g_cfg);
+
+        if (now < g_save_msg_until && !g_save_msg.empty())
+        {
+            ImGui::TextColored(g_save_msg_ok ? ImVec4(0.30f, 0.90f, 0.52f, 1.0f)
+                                             : ImVec4(1.00f, 0.42f, 0.42f, 1.0f),
+                               "%s", g_save_msg.c_str());
+        }
+        else if (dirty_restart)
+        {
+            ImGui::TextColored(ImVec4(0.98f, 0.78f, 0.24f, 1.00f), "%s",
+                               tr("有未保存的重启生效改动", "Unsaved changes (restart)"));
+        }
+        else if (dirty)
+        {
+            ImGui::TextColored(ImVec4(0.55f, 0.82f, 1.00f, 1.00f), "%s",
+                               tr("有未保存的实时改动", "Unsaved live changes"));
+        }
+        else
+        {
+            ImGui::TextDisabled("%s", tr("Insert 呼出/关闭", "Insert to toggle"));
+        }
+
+        const float save_w = 104.0f * g_panel_scale;
+        ImGui::SameLine();
+        const float rem = ImGui::GetContentRegionAvail().x;
+        if (rem > save_w)
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + rem - save_w);
+
+        if (dirty)
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.00f, 0.40f, 0.77f, 1.00f));
+        if (ImGui::Button(tr("保存到 INI", "Save INI"), ImVec2(save_w, 0.0f)))
+            save_config_to_ini_locked();
+        if (dirty)
+            ImGui::PopStyleColor();
+    }
+    ImGui::End();
+
+    if (!open)
+        set_menu_visible_locked(false);
+}
+
+void build_fps_window_locked(std::uint32_t width, std::uint32_t height)
+{
+    const FpsCorner corner = resolve_fps_corner(
+        g_cfg.fb_osd_fps_corner, g_optiscaler_present.load(std::memory_order_acquire));
+    const float pad = 12.0f * g_panel_scale;
+    ImVec2 pos {};
+    ImVec2 pivot {};
+    switch (corner)
+    {
+    case FpsCorner::TopLeft:
+        pos = ImVec2(pad, pad);
+        pivot = ImVec2(0.0f, 0.0f);
+        break;
+    case FpsCorner::TopRight:
+        pos = ImVec2(static_cast<float>(width) - pad, pad);
+        pivot = ImVec2(1.0f, 0.0f);
+        break;
+    case FpsCorner::BottomLeft:
+        pos = ImVec2(pad, static_cast<float>(height) - pad);
+        pivot = ImVec2(0.0f, 1.0f);
+        break;
+    case FpsCorner::BottomRight:
+        pos = ImVec2(static_cast<float>(width) - pad, static_cast<float>(height) - pad);
+        pivot = ImVec2(1.0f, 1.0f);
+        break;
+    }
+
+    ImGui::SetNextWindowPos(pos, ImGuiCond_Always, pivot);
+    ImGui::SetNextWindowBgAlpha(0.50f);
+    const ImGuiWindowFlags flags =
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+        ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoMove;
+
+    if (ImGui::Begin("##BridgeFpsOverlay", nullptr, flags))
+    {
+        ImGui::Text("%.1f FPS  (%.2f ms)  %s%s",
+                    g_fps.fps_instant(), g_fps.frame_ms_latest(),
+                    g_rt.backend_label.empty() ? "FFX" : g_rt.backend_label.c_str(),
+                    g_rt.fg_active ? " + FG" : "");
+        if (!g_fps_compact)
+        {
+            ImGui::TextDisabled("%s: %.1f | 1%%L: %.1f | %ux%u -> %ux%u",
+                                tr("均", "Avg"), g_fps.fps_avg(), g_fps.fps_1pct_low(),
+                                g_rt.render_w, g_rt.render_h, g_rt.display_w, g_rt.display_h);
+            float samples[FpsTracker::kGraphPoints] {};
+            g_fps.graph_ms(samples);
+            float max_ms = 20.0f;
+            for (float v : samples)
+                if (v > max_ms) max_ms = v;
+            ImGui::PlotLines("##fps_mini_plot", samples, static_cast<int>(FpsTracker::kGraphPoints),
+                             0, nullptr, 0.0f, std::min(max_ms * 1.15f, 80.0f),
+                             ImVec2(220.0f * g_panel_scale, 34.0f * g_panel_scale));
+        }
+    }
+    ImGui::End();
+}
+
+// ---- 定制 DX11 DrawData 渲染（保存/恢复完整 D3D11 状态）----
+
+void render_imgui_draw_data_locked(ID3D11DeviceContext *ctx,
+                                   ID3D11RenderTargetView *rtv,
+                                   ImDrawData *draw_data,
+                                   bool is_hdr10,
+                                   bool target_is_srgb,
+                                   bool premul_out)
+{
+    if (ctx == nullptr || rtv == nullptr || draw_data == nullptr)
+        return;
+    if (draw_data->DisplaySize.x <= 0.0f || draw_data->DisplaySize.y <= 0.0f ||
+        draw_data->TotalVtxCount <= 0 || draw_data->TotalIdxCount <= 0)
+        return;
+
+    // 扩容 VB / IB
+    if (!g_vb || g_vb_cap < draw_data->TotalVtxCount)
+    {
+        g_vb.Reset();
+        g_vb_cap = draw_data->TotalVtxCount + 5000;
+        D3D11_BUFFER_DESC bd {};
+        bd.Usage = D3D11_USAGE_DYNAMIC;
+        bd.ByteWidth = static_cast<UINT>(g_vb_cap) * sizeof(ImDrawVert);
+        bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(g_device->CreateBuffer(&bd, nullptr, &g_vb)) || !g_vb)
+            return;
+    }
+    if (!g_ib || g_ib_cap < draw_data->TotalIdxCount)
+    {
+        g_ib.Reset();
+        g_ib_cap = draw_data->TotalIdxCount + 10000;
+        D3D11_BUFFER_DESC bd {};
+        bd.Usage = D3D11_USAGE_DYNAMIC;
+        bd.ByteWidth = static_cast<UINT>(g_ib_cap) * sizeof(ImDrawIdx);
+        bd.BindFlags = D3D11_BIND_INDEX_BUFFER;
+        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(g_device->CreateBuffer(&bd, nullptr, &g_ib)) || !g_ib)
+            return;
+    }
+
+    // 写入顶点/索引
+    D3D11_MAPPED_SUBRESOURCE vtx_map {}, idx_map {};
+    if (FAILED(ctx->Map(g_vb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &vtx_map)))
+        return;
+    if (FAILED(ctx->Map(g_ib.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &idx_map)))
+    {
+        ctx->Unmap(g_vb.Get(), 0);
+        return;
+    }
+    auto *vtx_dst = static_cast<ImDrawVert *>(vtx_map.pData);
+    auto *idx_dst = static_cast<ImDrawIdx *>(idx_map.pData);
+    for (int n = 0; n < draw_data->CmdListsCount; ++n)
+    {
+        const ImDrawList *cmd_list = draw_data->CmdLists[n];
+        std::memcpy(vtx_dst, cmd_list->VtxBuffer.Data,
+                    static_cast<std::size_t>(cmd_list->VtxBuffer.Size) * sizeof(ImDrawVert));
+        std::memcpy(idx_dst, cmd_list->IdxBuffer.Data,
+                    static_cast<std::size_t>(cmd_list->IdxBuffer.Size) * sizeof(ImDrawIdx));
+        vtx_dst += cmd_list->VtxBuffer.Size;
+        idx_dst += cmd_list->IdxBuffer.Size;
+    }
+    ctx->Unmap(g_vb.Get(), 0);
+    ctx->Unmap(g_ib.Get(), 0);
+
+    // 写入 VS 正交矩阵与 PS 色彩空间参数
+    {
+        D3D11_MAPPED_SUBRESOURCE cb_map {};
+        if (SUCCEEDED(ctx->Map(g_vs_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &cb_map)))
+        {
+            const float L = draw_data->DisplayPos.x;
+            const float R = draw_data->DisplayPos.x + draw_data->DisplaySize.x;
+            const float T = draw_data->DisplayPos.y;
+            const float B = draw_data->DisplayPos.y + draw_data->DisplaySize.y;
+            const float mvp[4][4] = {
+                { 2.0f / (R - L),    0.0f,              0.0f, 0.0f },
+                { 0.0f,              2.0f / (T - B),    0.0f, 0.0f },
+                { 0.0f,              0.0f,              0.5f, 0.0f },
+                { (R + L) / (L - R), (T + B) / (B - T), 0.5f, 1.0f },
+            };
+            std::memcpy(cb_map.pData, mvp, sizeof(mvp));
+            ctx->Unmap(g_vs_cb.Get(), 0);
+        }
+    }
+    {
+        D3D11_MAPPED_SUBRESOURCE cb_map {};
+        if (SUCCEEDED(ctx->Map(g_ps_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &cb_map)))
+        {
+            PsConstBuffer p {};
+            p.is_hdr10_pq = is_hdr10 ? 1.0f : 0.0f;
+            p.target_is_srgb = target_is_srgb ? 1.0f : 0.0f;
+            p.premul_out = premul_out ? 1.0f : 0.0f;
+            p.hdr_white_nits = 203.0f;
+            std::memcpy(cb_map.pData, &p, sizeof(p));
+            ctx->Unmap(g_ps_cb.Get(), 0);
+        }
+    }
+
+    // 保存完整 D3D11 状态
+    struct StateBackup
+    {
+        UINT scissor_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+        UINT vp_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+        D3D11_RECT scissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] {};
+        D3D11_VIEWPORT vps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] {};
+        ID3D11RasterizerState *rs = nullptr;
+        ID3D11BlendState *blend = nullptr;
+        FLOAT blend_factor[4] {};
+        UINT sample_mask = 0;
+        UINT stencil_ref = 0;
+        ID3D11DepthStencilState *dss = nullptr;
+        ID3D11ShaderResourceView *ps_srv = nullptr;
+        ID3D11SamplerState *ps_samp = nullptr;
+        ID3D11Buffer *ps_cb1 = nullptr;
+        ID3D11PixelShader *ps = nullptr;
+        ID3D11VertexShader *vs = nullptr;
+        ID3D11GeometryShader *gs = nullptr;
+        ID3D11HullShader *hs = nullptr;
+        ID3D11DomainShader *ds = nullptr;
+        ID3D11Buffer *vs_cb0 = nullptr;
+        D3D11_PRIMITIVE_TOPOLOGY topo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+        ID3D11Buffer *ib = nullptr;
+        ID3D11Buffer *vb = nullptr;
+        DXGI_FORMAT ib_fmt = DXGI_FORMAT_UNKNOWN;
+        UINT ib_off = 0, vb_stride = 0, vb_off = 0;
+        ID3D11InputLayout *il = nullptr;
+        ID3D11RenderTargetView *rtvs[4] {};
+        ID3D11DepthStencilView *dsv = nullptr;
+    } old {};
+
+    ctx->RSGetScissorRects(&old.scissor_count, old.scissors);
+    ctx->RSGetViewports(&old.vp_count, old.vps);
+    ctx->RSGetState(&old.rs);
+    ctx->OMGetBlendState(&old.blend, old.blend_factor, &old.sample_mask);
+    ctx->OMGetDepthStencilState(&old.dss, &old.stencil_ref);
+    ctx->OMGetRenderTargets(4, old.rtvs, &old.dsv);
+    ctx->PSGetShaderResources(0, 1, &old.ps_srv);
+    ctx->PSGetSamplers(0, 1, &old.ps_samp);
+    ctx->PSGetConstantBuffers(1, 1, &old.ps_cb1);
+    ctx->PSGetShader(&old.ps, nullptr, nullptr);
+    ctx->VSGetShader(&old.vs, nullptr, nullptr);
+    ctx->VSGetConstantBuffers(0, 1, &old.vs_cb0);
+    ctx->GSGetShader(&old.gs, nullptr, nullptr);
+    ctx->HSGetShader(&old.hs, nullptr, nullptr);
+    ctx->DSGetShader(&old.ds, nullptr, nullptr);
+    ctx->IAGetPrimitiveTopology(&old.topo);
+    ctx->IAGetIndexBuffer(&old.ib, &old.ib_fmt, &old.ib_off);
+    ctx->IAGetVertexBuffers(0, 1, &old.vb, &old.vb_stride, &old.vb_off);
+    ctx->IAGetInputLayout(&old.il);
+
+    // 绑定 ImGui 管线
+    D3D11_VIEWPORT vp {};
+    vp.Width = draw_data->DisplaySize.x;
+    vp.Height = draw_data->DisplaySize.y;
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+    ctx->RSSetViewports(1, &vp);
+
+    const UINT stride = sizeof(ImDrawVert);
+    const UINT offset = 0;
+    ID3D11Buffer *vb_ptr = g_vb.Get();
+    ctx->IASetInputLayout(g_il.Get());
+    ctx->IASetVertexBuffers(0, 1, &vb_ptr, &stride, &offset);
+    ctx->IASetIndexBuffer(g_ib.Get(),
+                          sizeof(ImDrawIdx) == 2 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT, 0);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    ID3D11Buffer *vs_cb_ptr = g_vs_cb.Get();
+    ID3D11Buffer *ps_cb_ptr = g_ps_cb.Get();
+    ID3D11SamplerState *samp_ptr = g_font_sampler.Get();
+    ctx->VSSetShader(g_vs.Get(), nullptr, 0);
+    ctx->VSSetConstantBuffers(0, 1, &vs_cb_ptr);
+    ctx->PSSetShader(g_ps.Get(), nullptr, 0);
+    ctx->PSSetConstantBuffers(1, 1, &ps_cb_ptr);
+    ctx->PSSetSamplers(0, 1, &samp_ptr);
+    ctx->GSSetShader(nullptr, nullptr, 0);
+    ctx->HSSetShader(nullptr, nullptr, 0);
+    ctx->DSSetShader(nullptr, nullptr, 0);
+
+    const float blend_f[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    ctx->OMSetBlendState(premul_out ? g_blend_premul_rgba.Get() : g_blend_sdr.Get(),
+                         blend_f, 0xFFFFFFFFu);
+    ctx->OMSetDepthStencilState(g_dss.Get(), 0);
+    ctx->RSSetState(g_rs.Get());
+
+    ID3D11RenderTargetView *target = rtv;
+    if (g_cb.orig_om_set_rt != nullptr)
+        g_cb.orig_om_set_rt(ctx, 1, &target, nullptr);
+    else
+        ctx->OMSetRenderTargets(1, &target, nullptr);
+
+    int vtx_offset = 0;
+    int idx_offset = 0;
+    const ImVec2 clip_off = draw_data->DisplayPos;
+    for (int n = 0; n < draw_data->CmdListsCount; ++n)
+    {
+        const ImDrawList *cmd_list = draw_data->CmdLists[n];
+        for (int cmd_i = 0; cmd_i < cmd_list->CmdBuffer.Size; ++cmd_i)
+        {
+            const ImDrawCmd *pcmd = &cmd_list->CmdBuffer[cmd_i];
+            if (pcmd->UserCallback != nullptr)
+            {
+                if (pcmd->UserCallback != ImDrawCallback_ResetRenderState)
+                    pcmd->UserCallback(cmd_list, pcmd);
+                continue;
+            }
+            const D3D11_RECT r = {
+                static_cast<LONG>(pcmd->ClipRect.x - clip_off.x),
+                static_cast<LONG>(pcmd->ClipRect.y - clip_off.y),
+                static_cast<LONG>(pcmd->ClipRect.z - clip_off.x),
+                static_cast<LONG>(pcmd->ClipRect.w - clip_off.y),
+            };
+            if (r.right <= r.left || r.bottom <= r.top)
+                continue;
+            ctx->RSSetScissorRects(1, &r);
+
+            ID3D11ShaderResourceView *srv = reinterpret_cast<ID3D11ShaderResourceView *>(pcmd->GetTexID());
+            ctx->PSSetShaderResources(0, 1, &srv);
+
+            if (g_cb.orig_draw_indexed != nullptr)
+                g_cb.orig_draw_indexed(ctx, pcmd->ElemCount,
+                                       pcmd->IdxOffset + static_cast<UINT>(idx_offset),
+                                       static_cast<INT>(pcmd->VtxOffset) + vtx_offset);
+            else
+                ctx->DrawIndexed(pcmd->ElemCount,
+                                 pcmd->IdxOffset + static_cast<UINT>(idx_offset),
+                                 static_cast<INT>(pcmd->VtxOffset) + vtx_offset);
+        }
+        idx_offset += cmd_list->IdxBuffer.Size;
+        vtx_offset += cmd_list->VtxBuffer.Size;
+    }
+
+    // 还原完整 D3D11 状态并释放引用
+    if (g_cb.orig_om_set_rt != nullptr)
+        g_cb.orig_om_set_rt(ctx, 4, old.rtvs, old.dsv);
+    else
+        ctx->OMSetRenderTargets(4, old.rtvs, old.dsv);
+    for (ID3D11RenderTargetView *r : old.rtvs)
+        if (r != nullptr) r->Release();
+    if (old.dsv != nullptr) old.dsv->Release();
+
+    ctx->RSSetScissorRects(old.scissor_count, old.scissors);
+    ctx->RSSetViewports(old.vp_count, old.vps);
+    ctx->RSSetState(old.rs); if (old.rs) old.rs->Release();
+    ctx->OMSetBlendState(old.blend, old.blend_factor, old.sample_mask); if (old.blend) old.blend->Release();
+    ctx->OMSetDepthStencilState(old.dss, old.stencil_ref); if (old.dss) old.dss->Release();
+    ctx->PSSetShaderResources(0, 1, &old.ps_srv); if (old.ps_srv) old.ps_srv->Release();
+    ctx->PSSetSamplers(0, 1, &old.ps_samp); if (old.ps_samp) old.ps_samp->Release();
+    ctx->PSSetConstantBuffers(1, 1, &old.ps_cb1); if (old.ps_cb1) old.ps_cb1->Release();
+    ctx->PSSetShader(old.ps, nullptr, 0); if (old.ps) old.ps->Release();
+    ctx->VSSetShader(old.vs, nullptr, 0); if (old.vs) old.vs->Release();
+    ctx->VSSetConstantBuffers(0, 1, &old.vs_cb0); if (old.vs_cb0) old.vs_cb0->Release();
+    ctx->GSSetShader(old.gs, nullptr, 0); if (old.gs) old.gs->Release();
+    ctx->HSSetShader(old.hs, nullptr, 0); if (old.hs) old.hs->Release();
+    ctx->DSSetShader(old.ds, nullptr, 0); if (old.ds) old.ds->Release();
+    ctx->IASetPrimitiveTopology(old.topo);
+    ctx->IASetIndexBuffer(old.ib, old.ib_fmt, old.ib_off); if (old.ib) old.ib->Release();
+    ctx->IASetVertexBuffers(0, 1, &old.vb, &old.vb_stride, &old.vb_off); if (old.vb) old.vb->Release();
+    ctx->IASetInputLayout(old.il); if (old.il) old.il->Release();
+}
+
+void render_on_target_impl(ID3D11DeviceContext *ctx,
+                           ID3D11RenderTargetView *explicit_rtv,
+                           ID3D11Texture2D *target_tex,
+                           std::uint32_t width,
+                           std::uint32_t height,
+                           bool is_hdr10,
+                           bool target_is_srgb,
+                           bool premul_out,
+                           bool already_polled) noexcept
+{
+    if (!g_enabled_fast.load(std::memory_order_acquire) ||
+        g_detached.load(std::memory_order_acquire))
+        return;
+
+    std::lock_guard lock(g_mutex);
+    if (!already_polled)
+        poll_hotkey_and_tick_locked();
+
+    const bool menu_open = g_menu_visible.load(std::memory_order_acquire);
+    const bool fps_open = g_show_fps.load(std::memory_order_acquire);
+    if (!menu_open && !fps_open)
+        return;
+    if (ctx == nullptr || width == 0 || height == 0)
+        return;
+
+    ID3D11Device *device = nullptr;
+    ctx->GetDevice(&device);
+    if (device == nullptr)
+        return;
+
+    // 刷新分辨率与缩放
+    if (width != g_last_dw || height != g_last_dh)
+    {
+        g_last_dw = width;
+        g_last_dh = height;
+        g_panel_scale = compute_auto_scale(width, height);
+        g_need_initial_place = true;
+    }
+
+    ensure_imgui_context_locked(g_hwnd);
+    if (g_imgui_ctx == nullptr)
+    {
+        device->Release();
+        return;
+    }
+    ScopedImGuiContext sc(g_imgui_ctx);
+
+    if (!ensure_pipeline_locked(device, g_panel_scale))
+    {
+        device->Release();
+        return;
+    }
+
+    // 准备目标 RTV（若未传 explicit_rtv，则为后缓冲临时建 RTV，用完即释放）
+    ComPtr<ID3D11RenderTargetView> temp_rtv;
+    ID3D11RenderTargetView *rtv = explicit_rtv;
+    if (rtv == nullptr && target_tex != nullptr)
+    {
+        D3D11_TEXTURE2D_DESC td {};
+        target_tex->GetDesc(&td);
+        D3D11_RENDER_TARGET_VIEW_DESC rtd {};
+        rtd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        switch (td.Format)
+        {
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+            rtd.Format = target_is_srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
+            break;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+            rtd.Format = target_is_srgb ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_B8G8R8A8_UNORM;
+            break;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+            rtd.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+            break;
+        default:
+            rtd.Format = td.Format;
+            break;
+        }
+        if (SUCCEEDED(device->CreateRenderTargetView(target_tex, &rtd, &temp_rtv)) && temp_rtv)
+            rtv = temp_rtv.Get();
+    }
+    device->Release();
+    if (rtv == nullptr)
+        return;
+
+    // 刷新运行期快照与 OptiScaler 状态
+    if (g_cb.query_runtime != nullptr)
+        g_cb.query_runtime(g_rt);
+    const bool opti = g_rt.optiscaler_present || (GetModuleHandleW(L"OptiScaler.dll") != nullptr);
+    g_optiscaler_present.store(opti, std::memory_order_release);
+
+    // 未注入 OptiScaler 且菜单打开时持续解除 ClipCursor（防止游戏每帧重新锁死光标）
+    if (menu_open && !opti)
+        ClipCursor(nullptr);
+
+    if (g_imgui_hwnd != nullptr)
+        ImGui_ImplWin32_NewFrame();
+
+    ImGuiIO &io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(static_cast<float>(width), static_cast<float>(height));
+    io.MouseDrawCursor = (menu_open && !opti);
+
+    // DPI / 客户区尺寸与渲染目标尺寸不一致时映射鼠标坐标，保证点击精准
+    if (g_hwnd != nullptr && io.MousePos.x >= 0.0f && io.MousePos.y >= 0.0f)
+    {
+        RECT cr {};
+        if (GetClientRect(g_hwnd, &cr))
+        {
+            const float cw = static_cast<float>(std::max<LONG>(1, cr.right - cr.left));
+            const float ch = static_cast<float>(std::max<LONG>(1, cr.bottom - cr.top));
+            if (std::fabs(cw - static_cast<float>(width)) > 1.0f ||
+                std::fabs(ch - static_cast<float>(height)) > 1.0f)
+            {
+                io.MousePos.x *= static_cast<float>(width) / cw;
+                io.MousePos.y *= static_cast<float>(height) / ch;
+            }
+        }
+    }
+
+    ImGui::NewFrame();
+    if (menu_open)
+        build_menu_window_locked(width, height);
+    if (fps_open)
+        build_fps_window_locked(width, height);
+    ImGui::Render();
+
+    // 更新无锁命中标志供 WndProc（已注入 OptiScaler 时仅拦截面板内鼠标）
+    const bool in_panel = menu_open &&
+                          (io.WantCaptureMouse ||
+                           g_last_panel_rect.contains(io.MousePos.x, io.MousePos.y));
+    g_want_capture_mouse.store(in_panel, std::memory_order_release);
+
+    render_imgui_draw_data_locked(ctx, rtv, ImGui::GetDrawData(),
+                                  is_hdr10, target_is_srgb, premul_out);
+}
+
+} // namespace
+
+// ---- 对外接口 ----
+
+void configure(bool enabled,
+               const std::wstring &ini_path,
+               const EditableConfig &initial_cfg,
+               const Callbacks &cb)
+{
+    std::lock_guard lock(g_mutex);
+    g_ini_path = ini_path;
+    g_cfg = initial_cfg;
+    g_saved_cfg = initial_cfg;
+    g_cb = cb;
+    g_show_fps.store(initial_cfg.fb_osd_show_fps, std::memory_order_release);
+    g_enabled_fast.store(enabled && !g_detached.load(std::memory_order_acquire),
+                         std::memory_order_release);
+    g_optiscaler_present.store(GetModuleHandleW(L"OptiScaler.dll") != nullptr,
+                               std::memory_order_release);
+}
+
+bool enabled() noexcept
+{
+    return g_enabled_fast.load(std::memory_order_acquire);
+}
+
+bool should_render() noexcept
+{
+    return g_enabled_fast.load(std::memory_order_acquire) &&
+           (g_menu_visible.load(std::memory_order_acquire) ||
+            g_show_fps.load(std::memory_order_acquire));
+}
+
+void on_hwnd_seen(HWND hwnd) noexcept
+{
+    if (hwnd == nullptr || g_detached.load(std::memory_order_acquire))
+        return;
+    std::lock_guard lock(g_mutex);
+    if (g_hwnd == hwnd && g_subclassed)
+        return;
+    if (g_subclassed && g_hwnd != nullptr && g_orig_wndproc != nullptr)
+    {
+        SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_orig_wndproc));
+        g_subclassed = false;
+        g_orig_wndproc = nullptr;
+    }
+    g_hwnd = hwnd;
+    g_orig_wndproc = reinterpret_cast<WNDPROC>(
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&osd_wndproc)));
+    if (g_orig_wndproc != nullptr)
+    {
+        g_subclassed = true;
+        log_line("bridge_osd wndproc_installed");
+    }
+}
+
+void render_on_target(ID3D11DeviceContext *ctx,
+                      ID3D11RenderTargetView *explicit_rtv,
+                      ID3D11Texture2D *target_tex,
+                      std::uint32_t width,
+                      std::uint32_t height,
+                      bool is_hdr10,
+                      bool target_is_srgb,
+                      bool premul_out) noexcept
+{
+    render_on_target_impl(ctx, explicit_rtv, target_tex, width, height,
+                          is_hdr10, target_is_srgb, premul_out, false);
+}
+
+void render_on_swapchain(IDXGISwapChain *swapchain, bool is_hdr10) noexcept
+{
+    if (!g_enabled_fast.load(std::memory_order_acquire) ||
+        g_detached.load(std::memory_order_acquire) ||
+        swapchain == nullptr)
+        return;
+
+    {
+        std::lock_guard lock(g_mutex);
+        poll_hotkey_and_tick_locked();
+    }
+    // 关闭态零 GetBuffer / 零 D3D 调用早退
+    if (!should_render())
+        return;
+
+    ComPtr<ID3D11Texture2D> bb;
+    if (FAILED(swapchain->GetBuffer(0, __uuidof(ID3D11Texture2D),
+                                    reinterpret_cast<void **>(bb.GetAddressOf()))) || !bb)
+        return;
+    ComPtr<ID3D11Device> dev;
+    bb->GetDevice(&dev);
+    if (!dev)
+        return;
+    ComPtr<ID3D11DeviceContext> ctx;
+    dev->GetImmediateContext(&ctx);
+    if (!ctx)
+        return;
+
+    D3D11_TEXTURE2D_DESC td {};
+    bb->GetDesc(&td);
+    const bool srgb = !is_hdr10 && (td.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+                                    td.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+    render_on_target_impl(ctx.Get(), nullptr, bb.Get(), td.Width, td.Height,
+                          is_hdr10, srgb, false, true);
+}
+
+void shutdown_on_detach(bool process_exiting) noexcept
+{
+    g_detached.store(true, std::memory_order_release);
+    g_enabled_fast.store(false, std::memory_order_release);
+    g_menu_visible.store(false, std::memory_order_release);
+    g_show_fps.store(false, std::memory_order_release);
+
+    if (process_exiting)
+    {
+        // loader-lock 安全：绝不调 Release / ImGui::DestroyContext / SetWindowLongPtr
+        detach_d3d_on_exit();
+        return;
+    }
+
+    std::lock_guard lock(g_mutex);
+    if (g_subclassed && g_hwnd != nullptr && g_orig_wndproc != nullptr)
+    {
+        SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_orig_wndproc));
+        g_subclassed = false;
+        g_orig_wndproc = nullptr;
+    }
+    release_d3d_resources();
+    if (g_imgui_ctx != nullptr)
+    {
+        ScopedImGuiContext sc(g_imgui_ctx);
+        if (g_imgui_hwnd != nullptr)
+        {
+            ImGui_ImplWin32_Shutdown();
+            g_imgui_hwnd = nullptr;
+        }
+        ImGui::DestroyContext(g_imgui_ctx);
+        g_imgui_ctx = nullptr;
+    }
+}
+
+} // namespace bridge_osd

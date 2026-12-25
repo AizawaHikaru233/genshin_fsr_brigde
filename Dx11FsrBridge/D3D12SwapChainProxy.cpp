@@ -829,6 +829,56 @@ MrtOut main(float4 pos : SV_Position)
                 m_sdr_ui_orig_bs.Reset();
             }
 
+            // 2026-12-25（Feat OSD v2）：在 v1 Signal 前合成内置 OSD：
+            //   若本帧走 FFX 独立 UI 通道（存在有效 ui_slot），优先合入 m_ui_rtv[ui_slot]（premul_out=true），
+            //   避免被 MLFI 插帧拉伸/扭曲；否则合入共享后缓冲 m_bb_d11（premul_out=false）。
+            void render_osd_before_signal_v1_locked(const RetainedFgFrame *explicit_fg) noexcept
+            {
+                if (m_cb.render_osd == nullptr || m_d11_ctx == nullptr ||
+                    m_display_w == 0 || m_display_h == 0)
+                    return;
+
+                const bool hdr10 = m_hdr10.load(std::memory_order_acquire);
+                ID3D11RenderTargetView *ui_rtv = nullptr;
+                bool use_sep_ui = false;
+                if (m_ffx_fg_mode && m_cb.enable_separate_ui)
+                {
+                    std::size_t ui_slot = 0xFFFFFFFFu;
+                    bool has_ui = false;
+                    if (explicit_fg != nullptr)
+                    {
+                        has_ui = (explicit_fg->ui != nullptr &&
+                                  explicit_fg->hudless_slot < k_hudless_ring);
+                        ui_slot = explicit_fg->hudless_slot;
+                    }
+                    else
+                    {
+                        std::lock_guard<std::mutex> fg_lock(m_fg_stage_mutex);
+                        has_ui = (m_staged_fg.ui != nullptr &&
+                                  m_staged_fg.hudless_slot < k_hudless_ring);
+                        ui_slot = m_staged_fg.hudless_slot;
+                    }
+                    if (has_ui && ui_slot < k_hudless_ring && m_ui_rtv[ui_slot])
+                    {
+                        ui_rtv = m_ui_rtv[ui_slot].Get();
+                        use_sep_ui = true;
+                    }
+                }
+
+                if (use_sep_ui)
+                {
+                    const bool srgb = !hdr10 && is_srgb_format(m_ui_ring_format);
+                    m_cb.render_osd(m_d11_ctx.Get(), ui_rtv, nullptr,
+                                    m_display_w, m_display_h, hdr10, srgb, true);
+                }
+                else if (m_bb_d11)
+                {
+                    const bool srgb = !hdr10 && is_srgb_format(m_game_desc1.Format);
+                    m_cb.render_osd(m_d11_ctx.Get(), nullptr, m_bb_d11.Get(),
+                                    m_display_w, m_display_h, hdr10, srgb, false);
+                }
+            }
+
             void on_sdr_om_set_render_targets(
                 ID3D11DeviceContext *ctx, UINT count,
                 ID3D11RenderTargetView *const *rtvs, ID3D11DepthStencilView *dsv) noexcept
@@ -4472,6 +4522,7 @@ MrtOut main(float4 pos : SV_Position)
                         // 2026-12-23（SDR 独立 UI 重定向）：Signal(v1)/Flush 前收尾离屏 UI RT 并恢复 BlendState，
                         // 确保 D3D11 对 m_ui_d11[slot] 的写入在 v1 围栏前全部落盘。
                         end_sdr_ui_redirect_locked(m_d11_ctx.Get());
+                        render_osd_before_signal_v1_locked(&fg);
                         const UINT64 v1 = ++m_d11_fence_val;
                         if (FAILED(m_d11_ctx4->Signal(m_fence11_d11.Get(), v1)))
                         {
@@ -5206,6 +5257,7 @@ MrtOut main(float4 pos : SV_Position)
                 // 2026-12-23（SDR 独立 UI 重定向）：Signal(v1) 前收尾离屏 UI RT 并恢复 BlendState，
                 // 确保 D3D11 对 m_ui_d11[slot] 的写入在 v1 围栏前全部落盘。
                 end_sdr_ui_redirect_locked(m_d11_ctx.Get());
+                render_osd_before_signal_v1_locked(nullptr);
 
                 // 2026-12-24（Perf #7，对齐 7645280）：恢复背压上限 k_max_pending_presents=2，
                 // 配合移除 Present 后 v_post 触碰 m_present_queue，保持异步 Present 流水。

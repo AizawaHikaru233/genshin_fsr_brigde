@@ -38,6 +38,9 @@
 #include "NgxDlssG.h"
 #include "FbInputDump.h"
 #include "NameplateOverlay.h"
+// 2026-12-25（Feat OSD v2）：基于 Dear ImGui 的轻量化内置 OSD 叠加层与 FPS 浮窗。
+#include "BridgeOsd.h"
+#include "Version.h"
 // 2026-12-18（实验性角色描边倍率调节）：一次性 DXBC 修补器，仅依赖标准库。
 #include "OutlineWidthPatcher.h"
 #include "VolumetricCloudUnlock.h"
@@ -252,6 +255,11 @@ struct Config
     BackendPref fb_frame_gen_backend = BackendPref::Auto;
     ngx_reflex::Mode fb_low_latency = ngx_reflex::Mode::On;
     BackendPref fb_low_latency_backend = BackendPref::Auto;
+    // 2026-12-25（Feat OSD v2）：内置 OSD 叠加层与常驻 FPS 小浮窗配置。
+    bool fb_osd = true;
+    bool fb_osd_show_fps = false;
+    int fb_osd_fps_corner = 0; // 0=auto, 1=TL, 2=TR, 3=BL, 4=BR
+    int ngx_dlssg_mode_idx = 0; // 0=2x, 1=3x, 2=4x, 3=5x, 4=6x, 5=dynamic（供 OSD 初始同步）
     // 2026-12-20（Phase 2B 真 4K HUD-less 抓帧）：仅在 FbFrameGen=1 且走 native 帧生成时生效，默认 1。
     bool ffx_frame_gen_hudless = true;
     // 0 = 不限帧；> 0 为 Anti-Lag 2 帧率上限（钳制到 1000）。
@@ -1001,6 +1009,16 @@ std::atomic_uint32_t g_zc_out_mark_count { 0 }; // 累计标记次数；槽号 =
 constexpr std::uint32_t k_zc_vendor_nvidia = 0x10DEu;
 constexpr std::uint32_t k_zc_vendor_amd = 0x1002u;
 std::atomic_uint32_t g_adapter_vendor { 0 };        // 首个成功路由的适配器厂商；0=未知(fail-closed)
+
+// 2026-12-25（Feat OSD v2）：记录最近超分渲染分辨率与当前交换链 HDR10 状态，供 OSD 实时展示与着色。
+static std::atomic<std::uint32_t> g_osd_render_w { 0 };
+static std::atomic<std::uint32_t> g_osd_render_h { 0 };
+static std::atomic<bool> g_osd_swapchain_hdr10 { false };
+
+static void update_osd_hdr_state(bool hdr10) noexcept
+{
+    g_osd_swapchain_hdr10.store(hdr10, std::memory_order_release);
+}
 
 // 2026-12-25（配置键合并）：帧生成/低延迟统一谓词（全文件所有判断只调这四个谓词）。
 static bool fg_wants_native()
@@ -2407,6 +2425,25 @@ void load_config()
             GetPrivateProfileIntW(L"Dx11FsrBridge", L"FfxAntiLag2MaxFps", 0, config_path.c_str());
         g_config.ffx_antilag2_max_fps = amd_antilag2::clamp_max_fps(al2_max_fps);
     }
+    // 2026-12-25（Feat OSD v2）：内置 OSD 总开关（默认 1）、常驻 FPS 浮窗（默认 0）与角位（auto/1..4）。
+    {
+        g_config.fb_osd =
+            GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbOsd", 1, config_path.c_str()) != 0;
+        g_config.fb_osd_show_fps =
+            GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbOsdShowFps", 0, config_path.c_str()) != 0;
+        wchar_t oc_buf[32] {};
+        GetPrivateProfileStringW(L"Dx11FsrBridge", L"FbOsdFpsCorner", L"auto", oc_buf,
+                                 static_cast<DWORD>(std::size(oc_buf)), config_path.c_str());
+        const std::wstring oc_s(oc_buf);
+        g_config.fb_osd_fps_corner = 0;
+        if (oc_s == L"1") g_config.fb_osd_fps_corner = 1;
+        else if (oc_s == L"2") g_config.fb_osd_fps_corner = 2;
+        else if (oc_s == L"3") g_config.fb_osd_fps_corner = 3;
+        else if (oc_s == L"4") g_config.fb_osd_fps_corner = 4;
+        else if (oc_s != L"auto")
+            g_config.logging.pending_warnings.emplace_back(
+                "bridge_osd config_warn reason=corner_invalid raw=" + narrow(oc_buf) + " fallback=auto");
+    }
     // 输入颜色零拷贝（2026-11-28，L2 #24② Stage 1）：1 = 游戏颜色纹理直接跨 API 共享、
     // 跳过输入 CopyResource；0（默认）= 完全走既有拷贝路径（与改动前逐字节一致）。
     // 默认值必须与发布 ini（Dx11FsrBridge.package.ini 的 FfxZeroCopy=0）一致。
@@ -2635,6 +2672,14 @@ void load_config()
             dlssg_parsed.mode = ngx_dlssg::Mode::On;
             dlssg_parsed.num_frames_to_generate = 1;
             dlssg_parsed.dynamic_target_fps = 0;
+        }
+        // 2026-12-25（Feat OSD v2）：同步 NgxDlssgMode 索引（0=2x..4=6x, 5=dynamic）。
+        if (dlssg_parsed.mode == ngx_dlssg::Mode::Dynamic)
+            g_config.ngx_dlssg_mode_idx = 5;
+        else
+        {
+            const std::uint32_t n = dlssg_parsed.num_frames_to_generate;
+            g_config.ngx_dlssg_mode_idx = (n >= 1u && n <= 5u) ? static_cast<int>(n - 1u) : 0;
         }
         const bool read_dlssg_cb_active =
             g_config.fb_frame_gen && g_config.fb_frame_gen_backend != BackendPref::Native;
@@ -4274,6 +4319,14 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_in
     if (reflex_backend)
         ngx_reflex::on_present_pre(swapchain);
 #endif
+    // 2026-12-25（Feat OSD v2）：原生 D3D11 交换链路径在 Present 前合成内置 OSD（关闭态零 GetBuffer）。
+    if (g_config.fb_osd && (flags & DXGI_PRESENT_TEST) == 0)
+    {
+        if (desc_available && desc.OutputWindow != nullptr)
+            bridge_osd::on_hwnd_seen(desc.OutputWindow);
+        bridge_osd::render_on_swapchain(
+            swapchain, g_osd_swapchain_hdr10.load(std::memory_order_acquire));
+    }
     const HRESULT present_hr = original_present(swapchain, sync_interval, flags);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
     if (reflex_backend)
@@ -4475,7 +4528,10 @@ HRESULT STDMETHODCALLTYPE hooked_resize_buffers(
             if (SUCCEEDED(swapchain->GetDesc(&resized)))
             {
                 if (is_sdr_8bit_swapchain_format(resized.BufferDesc.Format))
+                {
+                    update_osd_hdr_state(false);
                     ffx::set_swapchain_hdr(false);
+                }
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
                 if (is_sdr_8bit_swapchain_format(resized.BufferDesc.Format))
                 {
@@ -4604,6 +4660,7 @@ HRESULT STDMETHODCALLTYPE hooked_set_color_space1(
         return original != nullptr ? original(swapchain, color_space) : DXGI_ERROR_INVALID_CALL;
     }
     const bool hdr10 = is_hdr10_color_space(color_space);
+    update_osd_hdr_state(hdr10);
     ffx::set_swapchain_hdr(hdr10);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
     // T-8：把 swapchain 的 HDR 状态告诉 NGX（本游戏 HDR 由注册表在启动时决定，不运行时切换）
@@ -8619,6 +8676,8 @@ bool try_fb_upscale_draw(
                     //   ⇒ 发布构建必须保留。口径：只在**派发成功**时更新（"上次派发用的那张"
                     //   才有归属含义）。
                     st->acc_in_color = reinterpret_cast<std::uint64_t>(color_tex);
+                    g_osd_render_w.store(sdk_in.render_w, std::memory_order_relaxed);
+                    g_osd_render_h.store(sdk_in.render_h, std::memory_order_relaxed);
                     sampler_mip_bias::on_resolution(
                         sdk_in.render_w, sdk_in.render_h, sdk_in.display_w, sdk_in.display_h);
                     // ---- 零拷贝可观测性（2026-11-28）：首次**真的**走零拷贝时留一行 ----
@@ -10079,6 +10138,100 @@ void install_context_hooks(ID3D11DeviceContext *context)
     ffx::set_overlay_fg_ui_callbacks(&d3d12_proxy::is_fg_separate_ui_ready,
                                      &d3d12_proxy::stage_fg_nameplate_token);
     nameplate_overlay::set_hires_enabled(g_config.nameplate_overlay_hires);
+
+    // 2026-12-25（Feat OSD v2）：初始化基于 Dear ImGui 的轻量化内置 OSD 叠加层。
+    bridge_osd::EditableConfig osd_cfg {};
+    osd_cfg.fb_nameplate_split = g_config.nameplate_overlay_split;
+    osd_cfg.fb_nameplate_hires = g_config.nameplate_overlay_hires;
+    osd_cfg.ffx_non_linear = g_config.ffx_non_linear;
+    osd_cfg.fb_use_reactive_mask = g_config.fb_use_reactive_mask;
+    osd_cfg.fb_motion_scale = g_config.fb_motion_scale;
+    osd_cfg.ffx_antilag2_max_fps = static_cast<int>(g_config.ffx_antilag2_max_fps);
+    osd_cfg.fb_osd_show_fps = g_config.fb_osd_show_fps;
+    osd_cfg.fb_osd_fps_corner = g_config.fb_osd_fps_corner;
+    switch (blog::level())
+    {
+    case blog::Level::Off:   osd_cfg.log_level = 0; break;
+    case blog::Level::Error: osd_cfg.log_level = 1; break;
+    case blog::Level::Warn:
+    case blog::Level::Info:  osd_cfg.log_level = 2; break;
+    case blog::Level::Debug: osd_cfg.log_level = 3; break;
+    case blog::Level::Trace: osd_cfg.log_level = 4; break;
+    default:                 osd_cfg.log_level = 2; break;
+    }
+    osd_cfg.fb_upscale = g_config.fb_upscale;
+    osd_cfg.fb_upscale_backend = g_backend_auto_requested
+        ? 0
+        : ((ffx::backend() == ffx::BackendKind::Ngx) ? 2 : 1);
+    osd_cfg.fb_frame_gen = g_config.fb_frame_gen;
+    osd_cfg.fb_frame_gen_backend = static_cast<int>(g_config.fb_frame_gen_backend);
+    osd_cfg.ngx_dlssg_mode = g_config.ngx_dlssg_mode_idx;
+    osd_cfg.ffx_frame_gen_hudless = g_config.ffx_frame_gen_hudless;
+    osd_cfg.fb_low_latency = static_cast<int>(g_config.fb_low_latency);
+    osd_cfg.fb_low_latency_backend = static_cast<int>(g_config.fb_low_latency_backend);
+    osd_cfg.fb_pq_chain = ffx::pq_chain();
+    osd_cfg.fb_transparent_jitter = g_config.transparent_jitter;
+
+    bridge_osd::Callbacks osd_cb {};
+    osd_cb.orig_om_set_rt = g_original_om_set_render_targets;
+    osd_cb.orig_draw_indexed = g_original_draw_indexed;
+    osd_cb.query_runtime = [](bridge_osd::RuntimeSnapshot &out) {
+        out = bridge_osd::RuntimeSnapshot {};
+        const RouteSnapshot *const route = g_route_snapshot.load(std::memory_order_acquire);
+        if (route != nullptr && !route->gpu_name.empty())
+            out.gpu_name = route->gpu_name;
+        out.bridge_version = DX11FSRBRIDGE_VERSION_DOTTED;
+        const ffx::BackendKind bk = ffx::backend();
+        out.backend_is_native = (bk == ffx::BackendKind::Native);
+        out.backend_label = (bk == ffx::BackendKind::Ngx) ? "NGX (DLSS)" : "FFX (FSR)";
+        out.version_label = ffx::selected_version_name();
+        out.render_w = g_osd_render_w.load(std::memory_order_relaxed);
+        out.render_h = g_osd_render_h.load(std::memory_order_relaxed);
+        {
+            std::lock_guard lock(g_state_mutex);
+            out.display_w = g_state.backbuffer_width;
+            out.display_h = g_state.backbuffer_height;
+        }
+        out.hdr10 = g_osd_swapchain_hdr10.load(std::memory_order_acquire);
+        out.pq_active = ffx::pq_chain_active();
+        out.fg_active = d3d12_proxy::is_frame_gen_active();
+        out.separate_ui_active = d3d12_proxy::is_fg_separate_ui_ready();
+        out.fg_label = (bk == ffx::BackendKind::Ngx) ? "DLSS-G" : "FSR-FG";
+        out.low_latency_label = low_latency_uses_reflex()
+                                    ? "NVIDIA Reflex"
+                                    : (low_latency_uses_antilag2() ? "AMD Anti-Lag 2" : "off");
+        out.optiscaler_present = GetModuleHandleW(L"OptiScaler.dll") != nullptr;
+        out.reshade_present = GetModuleHandleW(L"ReShade64.dll") != nullptr ||
+                              GetModuleHandleW(L"ReShade32.dll") != nullptr;
+    };
+    osd_cb.apply_live_config = [](const bridge_osd::EditableConfig &c) {
+        g_config.fb_osd_show_fps = c.fb_osd_show_fps;
+        g_config.fb_osd_fps_corner = c.fb_osd_fps_corner;
+        g_config.nameplate_overlay_split = c.fb_nameplate_split;
+        g_config.nameplate_overlay_hires = c.fb_nameplate_hires;
+        nameplate_overlay::set_enabled(c.fb_nameplate_split);
+        nameplate_overlay::set_hires_enabled(c.fb_nameplate_hires);
+        g_config.ffx_non_linear = c.ffx_non_linear;
+        ffx::set_non_linear(c.ffx_non_linear);
+        g_config.fb_use_reactive_mask = c.fb_use_reactive_mask;
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+        ngx::set_use_reactive_mask(c.fb_use_reactive_mask);
+        ngx12::set_use_reactive_mask(c.fb_use_reactive_mask);
+#endif
+        g_config.fb_motion_scale = std::clamp(c.fb_motion_scale, 0.0f, 4.0f);
+        g_config.ffx_antilag2_max_fps = amd_antilag2::clamp_max_fps(c.ffx_antilag2_max_fps);
+        g_config.log_level = c.log_level;
+        const blog::Level lv = (c.log_level <= 0) ? blog::Level::Off
+                             : (c.log_level == 1 ? blog::Level::Error
+                             : (c.log_level == 2 ? blog::Level::Info
+                             : (c.log_level == 3 ? blog::Level::Debug : blog::Level::Trace)));
+        blog::set_level(lv);
+    };
+    osd_cb.log_fn = [](const std::string &line) {
+        LOG_INFO(blog::cat::core, line);
+    };
+    const std::filesystem::path osd_ini_path = g_module_dir / L"Dx11FsrBridge.ini";
+    bridge_osd::configure(g_config.fb_osd, osd_ini_path.wstring(), osd_cfg, osd_cb);
 }
 
 HRESULT STDMETHODCALLTYPE hooked_create_buffer(ID3D11Device *device, const D3D11_BUFFER_DESC *desc, const D3D11_SUBRESOURCE_DATA *initial_data, ID3D11Buffer **buffer)
@@ -11215,6 +11368,8 @@ void install_device_hooks(ID3D11Device *device)
 // 钩子（发 Reflex 延迟标记与 NvAPI_D3D_Sleep）；off 或非 Ngx 后端仍为 false。
 bool swapchain_present_hook_needed()
 {
+    if (g_config.fb_osd)
+        return true;
     if (g_config.fb_present_probe)
         return true;
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
@@ -11838,6 +11993,8 @@ HRESULT STDMETHODCALLTYPE hooked_factory_create_swap_chain(IDXGIFactory *factory
         : E_FAIL;
     if (SUCCEEDED(hr))
     {
+        if (desc != nullptr && desc->OutputWindow != nullptr)
+            bridge_osd::on_hwnd_seen(desc->OutputWindow);
         if (desc != nullptr)
             set_output_size(desc->BufferDesc.Width, desc->BufferDesc.Height, "CreateSwapChain");
         if (swapchain_hook_needed())
@@ -11881,9 +12038,11 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                                               reinterpret_cast<void **>(&d11_dev))) &&
             d11_dev != nullptr)
         {
+            bridge_osd::on_hwnd_seen(hwnd);
             d3d12_proxy::CreateCallbacks cb {};
             cb.log = [](const std::string &line) { LOG_INFO(blog::cat::core, line); };
             cb.on_hdr = [](bool hdr10) {
+                update_osd_hdr_state(hdr10);
                 ffx::set_swapchain_hdr(hdr10);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
                 ngx::set_swapchain_hdr(hdr10);
@@ -11971,6 +12130,8 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             if (opti_fsrfg_input)
                 LOG_INFO(blog::cat::core, "d3d12_proxy_fg optiscaler_fsrfg_input=1 ui_sep=0 mode=hudless_color");
             cb.fg_dll_dir = g_module_dir.wstring();
+            // 2026-12-25（Feat OSD v2）：Present 前 v1 Signal 前合成内置 OSD。
+            cb.render_osd = g_config.fb_osd ? &bridge_osd::render_on_target : nullptr;
             bool handled_proxy = false;
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
             if (dlssg_streamline_allowed)
@@ -12197,6 +12358,8 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
         : E_FAIL;
     if (SUCCEEDED(hr))
     {
+        if (hwnd != nullptr)
+            bridge_osd::on_hwnd_seen(hwnd);
         if (desc != nullptr)
             set_output_size(desc->Width, desc->Height, "CreateSwapChainForHwnd");
         if (swapchain_hook_needed())
@@ -13462,6 +13625,7 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
             ffx::set_process_exiting();
             // 2026-12-24（Fix #10B）：退出期 Detach 名牌叠加全局 D3D11 ComPtr，避免 CRT 静态析构访问已销毁对象。
             nameplate_overlay::shutdown_on_detach();
+            bridge_osd::shutdown_on_detach(true);
             d3d12_proxy::detach_on_process_exit();
             amd_antilag2::dx11_detach_on_exit();
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
@@ -13481,6 +13645,7 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
 #endif
             uninstall_swapchain_detour_hooks();
             uninstall_real_d11_om_detour();
+            bridge_osd::shutdown_on_detach(false);
             d3d12_proxy::detach_on_process_exit();
             amd_antilag2::dx11_shutdown();
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)

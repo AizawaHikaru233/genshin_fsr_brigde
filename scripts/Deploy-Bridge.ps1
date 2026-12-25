@@ -60,6 +60,8 @@ $routes = @()
 #    · FbFrameGen / FbFrameGenBackend / FbLowLatency / FbLowLatencyBackend / NgxDlssgMode / NgxMvPrecisionUpgrade
 #      —— 合并后的帧生成/低延迟/模式开关键：同样不覆写用户手改的值，仅缺键时由 Set-IniValueIfMissing 补默认
 #      （FbFrameGen=0，FbFrameGenBackend=auto，FbLowLatency=on，FbLowLatencyBackend=auto，NgxDlssgMode=2x，NgxMvPrecisionUpgrade=0）。
+#    · FbOsd / FbOsdShowFps / FbOsdFpsCorner —— 内置 OSD 叠加层 / FPS 浮窗键：仅缺键时由 Set-IniValueIfMissing
+#      补默认（FbOsd=1，FbOsdShowFps=0，FbOsdFpsCorner=auto），不覆写用户手改。
 $configValues = [ordered]@{
     # ---- 1. 核心功能 / Core features ----
     'Enabled'                   = '1'
@@ -321,6 +323,9 @@ foreach ($route in $routes) {
         Set-IniValueIfMissing -Path $ini -Key 'FbLowLatencyBackend' -Value 'auto'
         Set-IniValueIfMissing -Path $ini -Key 'NgxDlssgMode' -Value '2x'
         Set-IniValueIfMissing -Path $ini -Key 'NgxMvPrecisionUpgrade' -Value '0'
+        Set-IniValueIfMissing -Path $ini -Key 'FbOsd' -Value '1'
+        Set-IniValueIfMissing -Path $ini -Key 'FbOsdShowFps' -Value '0'
+        Set-IniValueIfMissing -Path $ini -Key 'FbOsdFpsCorner' -Value 'auto'
         $added = Add-LogSection -Path $ini
         # 重置模板同步（防止升级后模板不同步）
         if (Test-Path -LiteralPath $defIni) {
@@ -333,6 +338,9 @@ foreach ($route in $routes) {
             Set-IniValueIfMissing -Path $defIni -Key 'FbLowLatencyBackend' -Value 'auto'
             Set-IniValueIfMissing -Path $defIni -Key 'NgxDlssgMode' -Value '2x'
             Set-IniValueIfMissing -Path $defIni -Key 'NgxMvPrecisionUpgrade' -Value '0'
+            Set-IniValueIfMissing -Path $defIni -Key 'FbOsd' -Value '1'
+            Set-IniValueIfMissing -Path $defIni -Key 'FbOsdShowFps' -Value '0'
+            Set-IniValueIfMissing -Path $defIni -Key 'FbOsdFpsCorner' -Value 'auto'
             [void](Add-LogSection -Path $defIni)
             $cfgNote = if ($added) { 'config 已改（含新增 [Log] 段）+ default_config 同步' } else { 'config 已改 + default_config 同步' }
         } else {
