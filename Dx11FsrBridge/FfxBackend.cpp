@@ -6209,6 +6209,78 @@ std::wstring loaded_sdk_path()
     return g_sdk_loaded_path;
 }
 
+std::vector<std::string> probe_sdk_versions(const wchar_t *dll_path, bool is_framegen)
+{
+    std::vector<std::string> out;
+    if (dll_path == nullptr || dll_path[0] == '\0')
+        return out;
+
+    ID3D12Device *dev = nullptr;
+    {
+        std::unique_lock<std::timed_mutex> lock(g_mutex, std::chrono::milliseconds(50));
+        if (!lock.owns_lock())
+            return out;
+        // 若查询的就是当前已加载超分 DLL，直接复用缓存的 g_available_versions，零 LoadLibrary。
+        if (!is_framegen && !g_available_versions.empty() && g_sdk_loaded_path == dll_path)
+        {
+            out.reserve(g_available_versions.size());
+            for (const auto &kv : g_available_versions)
+                out.push_back(kv.second);
+            return out;
+        }
+        dev = g_d12dev.Get();
+        if (dev != nullptr)
+            dev->AddRef();
+    }
+
+    // 尽量借用进程内已加载句柄，否则临时 LoadLibraryW 查询后立即 FreeLibrary。
+    bool owned = false;
+    HMODULE mod = GetModuleHandleW(dll_path);
+    if (mod == nullptr)
+    {
+        mod = LoadLibraryW(dll_path);
+        owned = (mod != nullptr);
+    }
+    if (mod != nullptr)
+    {
+        auto p_query = reinterpret_cast<PfnFfxQuery>(GetProcAddress(mod, "ffxQuery"));
+        if (p_query != nullptr)
+        {
+            std::uint64_t count = 0;
+            ffxQueryDescGetVersions q {};
+            q.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
+            q.createDescType = is_framegen
+                                   ? 0x00020001u // FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION
+                                   : FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+            q.device = dev;
+            q.outputCount = &count;
+            if (p_query(nullptr, reinterpret_cast<ffxQueryDescHeader *>(&q)) == FFX_API_RETURN_OK &&
+                count > 0 && count <= 64)
+            {
+                std::vector<std::uint64_t> ids(static_cast<std::size_t>(count));
+                std::vector<const char *> names(static_cast<std::size_t>(count));
+                std::uint64_t cap = count;
+                q.outputCount = &cap;
+                q.versionIds = ids.data();
+                q.versionNames = names.data();
+                if (p_query(nullptr, reinterpret_cast<ffxQueryDescHeader *>(&q)) == FFX_API_RETURN_OK)
+                {
+                    for (std::uint64_t i = 0; i < cap; ++i)
+                    {
+                        if (names[i] != nullptr && names[i][0] != '\0')
+                            out.emplace_back(names[i]);
+                    }
+                }
+            }
+        }
+        if (owned)
+            FreeLibrary(mod);
+    }
+    if (dev != nullptr)
+        dev->Release();
+    return out;
+}
+
 bool switch_sdk_version(const char *version_name)
 {
     if (version_name == nullptr || version_name[0] == '\0')

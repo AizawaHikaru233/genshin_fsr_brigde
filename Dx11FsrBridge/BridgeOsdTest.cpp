@@ -225,6 +225,21 @@ static void test_fg_yield_no_auto_resume()
     CHECK(should_auto_disable_fg_on_yield(true, true));
 }
 
+static void test_model_version_dedup()
+{
+    std::vector<ModelVersionOption> raw {
+        { "4.1.2", "D:\\OptiScaler\\amd_fidelityfx_upscaler_dx12.dll", "OptiScaler/amd_fidelityfx_upscaler_dx12.dll", 0x1111ull },
+        { "4.1.2", "D:\\AMD\\amd_fidelityfx_upscaler_dx12.dll", "AMD/amd_fidelityfx_upscaler_dx12.dll", 0x2222ull },
+        { "4.0.2", "D:\\AMD\\amd_fidelityfx_upscaler_dx12.dll", "AMD/amd_fidelityfx_upscaler_dx12.dll", 0x2222ull },
+        { "3.1.5", "D:\\Bridge\\amd_fidelityfx_upscaler_dx12.dll", "Bridge/amd_fidelityfx_upscaler_dx12.dll", 0x1111ull },
+    };
+    const auto deduped = dedup_model_options(raw);
+    CHECK(deduped.size() == 2);
+    CHECK(deduped[0].version == "4.1.2");
+    CHECK(deduped[0].short_src == "OptiScaler/amd_fidelityfx_upscaler_dx12.dll");
+    CHECK(deduped[1].version == "4.0.2");
+}
+
 int main()
 {
     test_geometry_and_avoidance();
@@ -232,6 +247,7 @@ int main()
     test_fps_tracker_fg_multiplier();
     test_ini_diff_and_comment_preserve();
     test_fg_yield_no_auto_resume();
+    test_model_version_dedup();
     std::printf("BridgeOsdTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

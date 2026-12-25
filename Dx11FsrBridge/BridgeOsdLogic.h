@@ -437,15 +437,48 @@ enum class Language : std::uint8_t
     En = 1,
 };
 
-struct SdkSourceEntry
+// 2026-12-25（OSD 统一版本枚举与去重）：
+// 合并各目录/驱动枚举出的模型版本选项，按“文件内容相同”和“版本号相同”双重去重；
+// 悬停选项时展示 short_src（短路径/来源名）。
+struct ModelVersionOption
 {
-    std::string label_zh;
-    std::string label_en;
-    std::string upscaler_path; // UTF-8 路径；空=默认自动
-    std::string fg_path;       // UTF-8 路径；空=默认自动
-    bool has_upscaler = false;
-    bool has_fg = false;
+    std::string version;    // 例如 "4.1.2" / "3.1.5" / "310.2.1.0"
+    std::string dll_path;   // 完整 UTF-8 路径（用于切换与保存 INI）
+    std::string short_src;  // 短来源展示，如 "OptiScaler/amd_fidelityfx_upscaler_dx12.dll"、"AMD Driver (Loader)"
+    std::uint64_t file_sig = 0; // 文件大小+内容指纹，0 表示跳过文件级去重
 };
+
+// 对候选版本选项按“版本号完全相同”与“文件内容完全一致（非 0 指纹且同版本/同文件）”去重，保持先到先得顺序。
+inline std::vector<ModelVersionOption> dedup_model_options(
+    const std::vector<ModelVersionOption> &raw)
+{
+    std::vector<ModelVersionOption> out;
+    out.reserve(raw.size());
+    for (const ModelVersionOption &item : raw)
+    {
+        if (item.version.empty())
+            continue;
+        bool dup = false;
+        for (const ModelVersionOption &ex : out)
+        {
+            if (ex.version == item.version)
+            {
+                dup = true;
+                break;
+            }
+            if (item.file_sig != 0u && ex.file_sig == item.file_sig &&
+                ex.dll_path != item.dll_path)
+            {
+                // 不同目录的完全一致文件，仅保留首次出现的那一份
+                dup = true;
+                break;
+            }
+        }
+        if (!dup)
+            out.push_back(item);
+    }
+    return out;
+}
 
 struct EditableConfig
 {
@@ -453,8 +486,9 @@ struct EditableConfig
     bool fb_upscale = true;
     int fb_upscale_backend = 0; // 0=auto, 1=native(FFX), 2=ngx(DLSS) — 支持热切换
     std::string ffx_version_name; // 空=自动，否则精确版本如 "4.1.2" / "3.1.5"
-    std::string ffx_dll_path;     // 空=默认，否则指定来源的超分 SDK 路径（UTF-8）
-    std::string ffx_fg_dll_path;  // 空=默认，否则指定来源的帧生成 SDK 路径（UTF-8）
+    std::string ffx_dll_path;     // 空=默认，否则对应版本所在的超分 SDK 路径（UTF-8）
+    std::string ffx_fg_dll_path;  // 空=默认，否则对应版本所在的帧生成 SDK 路径（UTF-8）
+    std::string ngx_feature_dir;  // 空=自动，否则选中 DLSS 版本所在目录（写入 NgxFeatureDirs）
     int ngx_render_preset = 0;  // 0=Default, 5=E, 6=F, 10=J, 11=K, 12=L, 13=M — NGX 热切换
     bool fb_frame_gen = false;
     int fb_frame_gen_backend = 0; // 0=auto, 1=native, 2=ngx
@@ -499,6 +533,7 @@ inline bool has_restart_changes(const EditableConfig &saved, const EditableConfi
            dlssg_needs_restart ||
            saved.fb_frame_gen_backend != cur.fb_frame_gen_backend ||
            saved.ffx_fg_dll_path != cur.ffx_fg_dll_path ||
+           saved.ngx_feature_dir != cur.ngx_feature_dir ||
            saved.ffx_frame_gen_hudless != cur.ffx_frame_gen_hudless ||
            saved.fb_low_latency != cur.fb_low_latency ||
            saved.fb_low_latency_backend != cur.fb_low_latency_backend ||
@@ -513,6 +548,7 @@ inline bool has_any_changes(const EditableConfig &saved, const EditableConfig &c
            saved.ffx_version_name != cur.ffx_version_name ||
            saved.ffx_dll_path != cur.ffx_dll_path ||
            saved.ffx_fg_dll_path != cur.ffx_fg_dll_path ||
+           saved.ngx_feature_dir != cur.ngx_feature_dir ||
            saved.ngx_render_preset != cur.ngx_render_preset ||
            saved.fb_frame_gen != cur.fb_frame_gen ||
            saved.fb_frame_gen_backend != cur.fb_frame_gen_backend ||
@@ -571,8 +607,10 @@ struct RuntimeSnapshot
     bool fg_is_streamline = false;
     bool optiscaler_present = false;
     bool reshade_present = false;
-    std::vector<std::string> ffx_versions;
-    std::vector<SdkSourceEntry> ffx_sources;
+    std::vector<ModelVersionOption> ffx_sr_options;
+    std::vector<ModelVersionOption> ffx_fg_options;
+    std::vector<ModelVersionOption> ngx_sr_options;
+    std::vector<ModelVersionOption> ngx_fg_options;
 };
 
 // 生成 INI 编辑列表：
@@ -605,6 +643,8 @@ inline std::vector<IniEdit> build_ini_edits(const EditableConfig &c,
         add(S, "FfxDllPath", c.ffx_dll_path);
     if (baseline == nullptr || baseline->ffx_fg_dll_path != c.ffx_fg_dll_path)
         add(S, "FfxFgDllPath", c.ffx_fg_dll_path);
+    if (baseline == nullptr || baseline->ngx_feature_dir != c.ngx_feature_dir)
+        add(S, "NgxFeatureDirs", c.ngx_feature_dir);
     if (baseline == nullptr || baseline->ngx_render_preset != c.ngx_render_preset)
     {
         const int pv = (c.ngx_render_preset == 0 ||

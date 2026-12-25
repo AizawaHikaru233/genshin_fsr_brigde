@@ -139,6 +139,8 @@ void set_sdk_version(const char *name);
 //   switch_sdk_dll     —— 运行期热切换 FFX SDK DLL（先校验导出与 GET_VERSIONS，失败自动保底旧 SDK）。
 std::vector<std::string> available_versions();
 std::wstring loaded_sdk_path();
+// 2026-12-25（OSD 统一版本枚举）：探测指定 FFX DLL 支持的内部模型版本列表（is_framegen=false 查超分，true 查帧生成）。
+std::vector<std::string> probe_sdk_versions(const wchar_t *dll_path, bool is_framegen = false);
 bool switch_sdk_version(const char *version_name);
 bool switch_sdk_dll(const wchar_t *dll_path, const char *preferred_version = nullptr);
 // 2026-12-25（OSD 上采样耗时）：仅在 OSD/FPS 浮窗开启时启用 D3D12 时间戳查询，关闭态零开销。

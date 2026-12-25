@@ -1070,9 +1070,58 @@ void draw_single_page_body()
                      "Hot-switch FFX (FSR) / NGX (DLSS). Click Apply to confirm.");
     }
 
-    // 仅 NGX (DLSS) 激活时显示：DLSS 预设 + DLSS-G 倍率
+    // 仅 NGX (DLSS) 激活时显示：DLSS 版本（Bridge/NVIDIA/OptiScaler/驱动枚举）+ DLSS 预设 + DLSS-G 倍率
     if (is_ngx)
     {
+        if (!g_rt.ngx_sr_options.empty())
+        {
+            int sel_idx = 0;
+            for (std::size_t i = 0; i < g_rt.ngx_sr_options.size(); ++i)
+            {
+                const std::string &p = g_rt.ngx_sr_options[i].dll_path;
+                const std::size_t sep = p.find_last_of("\\/");
+                const std::string dir = (sep != std::string::npos) ? p.substr(0, sep) : std::string();
+                if (!g_cfg.ngx_feature_dir.empty() && dir == g_cfg.ngx_feature_dir)
+                {
+                    sel_idx = static_cast<int>(i);
+                    break;
+                }
+            }
+            const auto &cur_opt = g_rt.ngx_sr_options[static_cast<std::size_t>(sel_idx)];
+            ImGui::SetNextItemWidth(combo_w);
+            if (ImGui::BeginCombo(tr("DLSS 版本 (重启)", "DLSS Version (Restart)"), cur_opt.version.c_str()))
+            {
+                for (std::size_t i = 0; i < g_rt.ngx_sr_options.size(); ++i)
+                {
+                    const auto &opt = g_rt.ngx_sr_options[i];
+                    const bool selected = (static_cast<int>(i) == sel_idx);
+                    const std::string lbl = opt.version + "##ngxsr" + std::to_string(i);
+                    if (ImGui::Selectable(lbl.c_str(), selected))
+                    {
+                        const std::size_t sep = opt.dll_path.find_last_of("\\/");
+                        g_cfg.ngx_feature_dir = (sep != std::string::npos)
+                                                    ? opt.dll_path.substr(0, sep)
+                                                    : opt.dll_path;
+                    }
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+                    {
+                        ImGui::BeginTooltip();
+                        ImGui::Text("%s: %s", tr("来源", "Source"), opt.short_src.c_str());
+                        ImGui::EndTooltip();
+                    }
+                    if (selected)
+                        ImGui::SetItemDefaultFocus();
+                }
+                ImGui::EndCombo();
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+            {
+                ImGui::BeginTooltip();
+                ImGui::Text("%s: %s", tr("来源", "Source"), cur_opt.short_src.c_str());
+                ImGui::EndTooltip();
+            }
+        }
+
         static constexpr int kPresetVals[7] = { 0, 10, 11, 12, 13, 5, 6 };
         const char *preset_zh[7] = {
             "默认 (0 · 跟随 NGX)",
@@ -1109,78 +1158,97 @@ void draw_single_page_body()
                      &g_cfg.ngx_dlssg_mode, dlssg_items, 6);
     }
 
-    // 仅 FFX (FSR) 激活时显示：SDK 三来源识别切换 + SDK 内部模型枚举切换 + FFX 专属项
+    // 仅 FFX (FSR) 激活时显示：统一枚举去重后的超分模型版本 & 帧生成版本（悬停显示短来源路径）
     if (is_native)
     {
-        if (!g_rt.ffx_sources.empty())
+        if (!g_rt.ffx_sr_options.empty())
         {
-            int src_idx = 0;
-            for (std::size_t i = 0; i < g_rt.ffx_sources.size(); ++i)
+            const std::string active_ver = g_cfg.ffx_version_name.empty()
+                                               ? (g_rt.version_label.empty() ? g_rt.ffx_sr_options.front().version : g_rt.version_label)
+                                               : g_cfg.ffx_version_name;
+            int sel_idx = 0;
+            for (std::size_t i = 0; i < g_rt.ffx_sr_options.size(); ++i)
             {
-                if (g_rt.ffx_sources[i].upscaler_path == g_cfg.ffx_dll_path)
+                if (g_rt.ffx_sr_options[i].version == active_ver)
                 {
-                    src_idx = static_cast<int>(i);
+                    sel_idx = static_cast<int>(i);
                     break;
                 }
             }
-            const auto &cur_src = g_rt.ffx_sources[static_cast<std::size_t>(src_idx)];
-            auto fmt_src = [&](const bridge_osd_logic::SdkSourceEntry &e) -> std::string
-            {
-                std::string s = (g_lang == Language::Zh) ? e.label_zh : e.label_en;
-                if (e.has_upscaler && e.has_fg)
-                    s += (g_lang == Language::Zh) ? " [超分+FG]" : " [SR+FG]";
-                else if (e.has_upscaler)
-                    s += (g_lang == Language::Zh) ? " [超分]" : " [SR]";
-                else if (e.has_fg)
-                    s += " [FG]";
-                return s;
-            };
-            const std::string preview = fmt_src(cur_src);
+            const auto &cur_opt = g_rt.ffx_sr_options[static_cast<std::size_t>(sel_idx)];
             ImGui::SetNextItemWidth(combo_w);
-            if (ImGui::BeginCombo(tr("FFX SDK 来源", "FFX SDK Source"), preview.c_str()))
+            if (ImGui::BeginCombo(tr("FFX 模型版本", "FFX Model Version"), cur_opt.version.c_str()))
             {
-                for (std::size_t i = 0; i < g_rt.ffx_sources.size(); ++i)
+                for (std::size_t i = 0; i < g_rt.ffx_sr_options.size(); ++i)
                 {
-                    const auto &e = g_rt.ffx_sources[i];
-                    const bool selected = (static_cast<int>(i) == src_idx);
-                    const std::string item_lbl = fmt_src(e) + "##src" + std::to_string(i);
-                    if (ImGui::Selectable(item_lbl.c_str(), selected))
+                    const auto &opt = g_rt.ffx_sr_options[i];
+                    const bool selected = (static_cast<int>(i) == sel_idx);
+                    const std::string lbl = opt.version + "##ffxsr" + std::to_string(i);
+                    if (ImGui::Selectable(lbl.c_str(), selected))
                     {
-                        if (e.has_upscaler)
-                            g_cfg.ffx_dll_path = e.upscaler_path;
-                        if (e.has_fg)
-                            g_cfg.ffx_fg_dll_path = e.fg_path;
+                        g_cfg.ffx_version_name = opt.version;
+                        g_cfg.ffx_dll_path = opt.dll_path;
+                    }
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+                    {
+                        ImGui::BeginTooltip();
+                        ImGui::Text("%s: %s", tr("来源", "Source"), opt.short_src.c_str());
+                        ImGui::EndTooltip();
                     }
                     if (selected)
                         ImGui::SetItemDefaultFocus();
                 }
                 ImGui::EndCombo();
             }
-            help_tooltip("自动识别 AMD 驱动内置 / payload/AMD / 当前 OptiScaler 目录内的 FFX 超分与帧生成 SDK；超分点击「应用」热切换，FG DLL 需保存重启。",
-                         "Auto-detects FFX SR & FG SDKs from AMD Driver / payload/AMD / Active OptiScaler. SR hot-switches on Apply; FG DLL needs restart.");
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+            {
+                ImGui::BeginTooltip();
+                ImGui::Text("%s: %s", tr("来源", "Source"), cur_opt.short_src.c_str());
+                ImGui::EndTooltip();
+            }
         }
 
-        // SDK 内部支持模型枚举切换（直接读 GET_VERSIONS 列表）
-        if (!g_rt.ffx_versions.empty())
+        if (!g_rt.ffx_fg_options.empty())
         {
-            const std::string active_ver = g_cfg.ffx_version_name.empty()
-                                               ? (g_rt.version_label.empty() ? g_rt.ffx_versions.front() : g_rt.version_label)
-                                               : g_cfg.ffx_version_name;
-            ImGui::SetNextItemWidth(combo_w);
-            if (ImGui::BeginCombo(tr("FFX 模型版本", "FFX Model Version"), active_ver.c_str()))
+            int sel_idx = 0;
+            for (std::size_t i = 0; i < g_rt.ffx_fg_options.size(); ++i)
             {
-                for (const std::string &v : g_rt.ffx_versions)
+                if (!g_cfg.ffx_fg_dll_path.empty() &&
+                    g_rt.ffx_fg_options[i].dll_path == g_cfg.ffx_fg_dll_path)
                 {
-                    const bool selected = (v == active_ver);
-                    if (ImGui::Selectable(v.c_str(), selected))
-                        g_cfg.ffx_version_name = v;
+                    sel_idx = static_cast<int>(i);
+                    break;
+                }
+            }
+            const auto &cur_opt = g_rt.ffx_fg_options[static_cast<std::size_t>(sel_idx)];
+            ImGui::SetNextItemWidth(combo_w);
+            if (ImGui::BeginCombo(tr("FFX 帧生成版本 (重启)", "FFX FG Version (Restart)"),
+                                  cur_opt.version.c_str()))
+            {
+                for (std::size_t i = 0; i < g_rt.ffx_fg_options.size(); ++i)
+                {
+                    const auto &opt = g_rt.ffx_fg_options[i];
+                    const bool selected = (static_cast<int>(i) == sel_idx);
+                    const std::string lbl = opt.version + "##ffxfg" + std::to_string(i);
+                    if (ImGui::Selectable(lbl.c_str(), selected))
+                        g_cfg.ffx_fg_dll_path = opt.dll_path;
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+                    {
+                        ImGui::BeginTooltip();
+                        ImGui::Text("%s: %s", tr("来源", "Source"), opt.short_src.c_str());
+                        ImGui::EndTooltip();
+                    }
                     if (selected)
                         ImGui::SetItemDefaultFocus();
                 }
                 ImGui::EndCombo();
             }
-            help_tooltip("列出当前 FFX SDK 内部支持的全部模型版本，选择后点击「应用」热切换。",
-                         "Lists all model versions supported by the active FFX SDK. Click Apply to hot-switch.");
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+            {
+                ImGui::BeginTooltip();
+                ImGui::Text("%s: %s", tr("来源", "Source"), cur_opt.short_src.c_str());
+                ImGui::EndTooltip();
+            }
         }
 
         ImGui::Checkbox(tr("FFX 非线性输入 (FfxNonLinear)", "FFX Non-Linear (FfxNonLinear)"),

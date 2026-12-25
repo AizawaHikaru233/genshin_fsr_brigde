@@ -1157,132 +1157,259 @@ static std::wstring read_ini_utf8_path(const std::filesystem::path &ini_path,
     return {};
 }
 
-// 2026-12-25（OSD FFX SDK 三来源智能识别）：
-//   扫描 ① AMD 驱动内置（amdxcffx64.dll + amd_fidelityfx_loader_dx12.dll）、
-//   ② payload/AMD、③ 当前启用的 OptiScaler 目录中的 FFX 超分与帧生成 SDK。
-static std::vector<bridge_osd_logic::SdkSourceEntry> scan_ffx_sdk_sources()
+// 2026-12-25（OSD 统一版本枚举）：计算文件大小 + 首/中/尾 64KB 的 FNV-1a 64 指纹，用于精确判定文件是否完全一致。
+static std::uint64_t compute_file_fast_sig(const std::filesystem::path &p) noexcept
 {
-    std::vector<bridge_osd_logic::SdkSourceEntry> out;
+    HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return 0u;
+    LARGE_INTEGER sz {};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0)
     {
-        bridge_osd_logic::SdkSourceEntry def {};
-        def.label_zh = "默认 (payload/AMD)";
-        def.label_en = "Default (payload/AMD)";
-        def.has_upscaler = true;
-        def.has_fg = true;
-        out.push_back(std::move(def));
+        CloseHandle(h);
+        return 0u;
     }
+    std::uint64_t hash = 14695981039346656037ull;
+    auto mix = [&](const void *data, std::size_t n) {
+        const auto *b = static_cast<const std::uint8_t *>(data);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            hash ^= b[i];
+            hash *= 1099511628211ull;
+        }
+    };
+    const std::uint64_t fsize = static_cast<std::uint64_t>(sz.QuadPart);
+    mix(&fsize, sizeof(fsize));
 
-    // 定位当前启用的 OptiScaler 目录（优先运行期已加载模块，回退 payload\OptiScaler）
+    constexpr DWORD kChunk = 65536u;
+    std::vector<std::uint8_t> buf(kChunk);
+    const std::uint64_t offsets[3] = {
+        0ull,
+        fsize > kChunk ? (fsize / 2ull - kChunk / 2ull) : 0ull,
+        fsize > kChunk ? (fsize - kChunk) : 0ull,
+    };
+    for (int i = 0; i < 3; ++i)
+    {
+        if (i > 0 && offsets[i] == offsets[i - 1])
+            continue;
+        LARGE_INTEGER off {};
+        off.QuadPart = static_cast<LONGLONG>(offsets[i]);
+        if (SetFilePointerEx(h, off, nullptr, FILE_BEGIN))
+        {
+            DWORD rd = 0;
+            if (ReadFile(h, buf.data(), kChunk, &rd, nullptr) && rd > 0)
+                mix(buf.data(), rd);
+        }
+    }
+    CloseHandle(h);
+    return hash == 0u ? 1u : hash;
+}
+
+static std::string read_pe_file_version_utf8(const std::filesystem::path &p)
+{
+    DWORD dummy = 0;
+    const DWORD sz = GetFileVersionInfoSizeW(p.c_str(), &dummy);
+    if (sz == 0 || sz > 2 * 1024 * 1024)
+        return {};
+    std::vector<std::uint8_t> data(sz);
+    if (!GetFileVersionInfoW(p.c_str(), 0, sz, data.data()))
+        return {};
+    VS_FIXEDFILEINFO *ffi = nullptr;
+    UINT len = 0;
+    if (!VerQueryValueW(data.data(), L"\\", reinterpret_cast<void **>(&ffi), &len) ||
+        ffi == nullptr || len < sizeof(VS_FIXEDFILEINFO))
+        return {};
+    char ver[64] {};
+    std::snprintf(ver, sizeof(ver), "%u.%u.%u.%u",
+                  static_cast<unsigned>(HIWORD(ffi->dwFileVersionMS)),
+                  static_cast<unsigned>(LOWORD(ffi->dwFileVersionMS)),
+                  static_cast<unsigned>(HIWORD(ffi->dwFileVersionLS)),
+                  static_cast<unsigned>(LOWORD(ffi->dwFileVersionLS)));
+    return ver;
+}
+
+struct ScannedModelCatalog
+{
+    std::vector<bridge_osd_logic::ModelVersionOption> ffx_sr;
+    std::vector<bridge_osd_logic::ModelVersionOption> ffx_fg;
+    std::vector<bridge_osd_logic::ModelVersionOption> ngx_sr;
+    std::vector<bridge_osd_logic::ModelVersionOption> ngx_fg;
+};
+
+// 2026-12-25（OSD 统一版本枚举与去重）：
+//   AMD/FFX 在 Bridge / AMD / OptiScaler / AMD 驱动 内自动查找并枚举支持的内部模型版本；
+//   NVIDIA/NGX 在 Bridge / NVIDIA / OptiScaler / 驱动 内自动查找并读取 PE 文件版本；
+//   按文件内容指纹 + 版本号双重去重，每项保留短来源路径供鼠标悬停展示。
+static ScannedModelCatalog scan_all_model_versions()
+{
+    ScannedModelCatalog cat {};
     std::filesystem::path opti_root;
-    bool opti_loaded = false;
     if (HMODULE opti_mod = GetModuleHandleW(L"OptiScaler.dll"))
     {
         wchar_t buf[MAX_PATH] {};
         const DWORD len = GetModuleFileNameW(opti_mod, buf, MAX_PATH);
         if (len > 0 && len < MAX_PATH)
-        {
             opti_root = std::filesystem::path(buf).parent_path();
-            opti_loaded = true;
-        }
     }
     if (opti_root.empty() && !g_module_dir.empty())
         opti_root = g_module_dir.parent_path() / L"OptiScaler";
 
-    auto pick_first = [](const std::initializer_list<std::filesystem::path> &cands) -> std::filesystem::path
-    {
-        for (const auto &p : cands)
-            if (file_exists_w(p))
-                return p;
-        return {};
-    };
-
     const std::filesystem::path payload_amd =
         g_module_dir.empty() ? std::filesystem::path() : (g_module_dir.parent_path() / L"AMD");
+    const std::filesystem::path payload_nv =
+        g_module_dir.empty() ? std::filesystem::path() : (g_module_dir.parent_path() / L"NVIDIA");
+    wchar_t sys_dir[MAX_PATH] {};
+    const UINT slen = GetSystemDirectoryW(sys_dir, MAX_PATH);
+    const std::filesystem::path sys_p = (slen > 0 && slen < MAX_PATH)
+                                            ? std::filesystem::path(sys_dir, sys_dir + slen)
+                                            : std::filesystem::path();
 
-    // 1) AMD 驱动内置（经 amd_fidelityfx_loader_dx12.dll 接入 amdxcffx64.dll 驱动提供者）
+    struct CandFile
     {
-        const bool amd_drv_present =
-            (GetModuleHandleW(L"amdxcffx64.dll") != nullptr) ||
-            (GetModuleHandleA("amdxx64.dll") != nullptr) ||
-            (g_adapter_vendor.load(std::memory_order_relaxed) == 0x1002u);
-        wchar_t sys_dir[MAX_PATH] {};
-        const UINT slen = GetSystemDirectoryW(sys_dir, MAX_PATH);
-        const std::filesystem::path sys_p = (slen > 0 && slen < MAX_PATH)
-                                                ? std::filesystem::path(sys_dir, sys_dir + slen)
-                                                : std::filesystem::path();
-        const std::filesystem::path loader = pick_first({
-            opti_root.empty() ? std::filesystem::path() : (opti_root / L"OptiScaler" / L"amd_fidelityfx_loader_dx12.dll"),
-            opti_root.empty() ? std::filesystem::path() : (opti_root / L"amd_fidelityfx_loader_dx12.dll"),
-            payload_amd.empty() ? std::filesystem::path() : (payload_amd / L"amd_fidelityfx_loader_dx12.dll"),
-            g_module_dir.empty() ? std::filesystem::path() : (g_module_dir / L"amd_fidelityfx_loader_dx12.dll"),
-            sys_p.empty() ? std::filesystem::path() : (sys_p / L"amd_fidelityfx_loader_dx12.dll"),
-        });
-        if (amd_drv_present && !loader.empty())
+        std::filesystem::path path;
+        std::string short_src;
+    };
+
+    auto collect_unique_files = [](const std::vector<CandFile> &in)
+    {
+        std::vector<std::pair<CandFile, std::uint64_t>> out;
+        for (const CandFile &c : in)
         {
-            bridge_osd_logic::SdkSourceEntry drv {};
-            drv.label_zh = "AMD 驱动内置 (Loader)";
-            drv.label_en = "AMD Driver (Loader)";
-            drv.upscaler_path = wide_path_to_utf8(loader.wstring());
-            drv.fg_path = drv.upscaler_path;
-            drv.has_upscaler = true;
-            drv.has_fg = true;
-            out.push_back(std::move(drv));
+            if (!file_exists_w(c.path))
+                continue;
+            const std::uint64_t sig = compute_file_fast_sig(c.path);
+            bool dup_file = false;
+            for (const auto &ex : out)
+            {
+                if (ex.first.path == c.path || (sig != 0u && ex.second == sig))
+                {
+                    dup_file = true;
+                    break;
+                }
+            }
+            if (!dup_file)
+                out.emplace_back(c, sig);
         }
+        return out;
+    };
+
+    // ---- 1) FFX 超分 SDK：Bridge / AMD / OptiScaler / AMD 驱动(Loader) ----
+    {
+        std::vector<CandFile> cands;
+        auto push = [&](const std::filesystem::path &dir, const wchar_t *fname, const char *tag) {
+            if (dir.empty()) return;
+            cands.push_back(CandFile { dir / fname, std::string(tag) + "/" + wide_path_to_utf8(fname) });
+        };
+        push(g_module_dir, L"amd_fidelityfx_upscaler_dx12.dll", "Bridge");
+        push(g_module_dir, L"amd_fidelityfx_dx12.dll", "Bridge");
+        push(payload_amd, L"amd_fidelityfx_upscaler_dx12.dll", "AMD");
+        push(payload_amd, L"amd_fidelityfx_dx12.dll", "AMD");
+        if (!opti_root.empty())
+        {
+            push(opti_root / L"OptiScaler", L"amd_fidelityfx_upscaler_dx12.dll", "OptiScaler");
+            push(opti_root, L"amd_fidelityfx_upscaler_dx12.dll", "OptiScaler");
+            push(opti_root / L"OptiScaler", L"amd_fidelityfx_dx12.dll", "OptiScaler");
+            push(opti_root, L"amd_fidelityfx_dx12.dll", "OptiScaler");
+        }
+        const bool amd_drv = (GetModuleHandleW(L"amdxcffx64.dll") != nullptr) ||
+                             (GetModuleHandleA("amdxx64.dll") != nullptr) ||
+                             (g_adapter_vendor.load(std::memory_order_relaxed) == 0x1002u);
+        if (amd_drv)
+        {
+            for (const std::filesystem::path &p : {
+                     opti_root.empty() ? std::filesystem::path() : (opti_root / L"OptiScaler" / L"amd_fidelityfx_loader_dx12.dll"),
+                     opti_root.empty() ? std::filesystem::path() : (opti_root / L"amd_fidelityfx_loader_dx12.dll"),
+                     payload_amd.empty() ? std::filesystem::path() : (payload_amd / L"amd_fidelityfx_loader_dx12.dll"),
+                     g_module_dir.empty() ? std::filesystem::path() : (g_module_dir / L"amd_fidelityfx_loader_dx12.dll"),
+                     sys_p.empty() ? std::filesystem::path() : (sys_p / L"amd_fidelityfx_loader_dx12.dll"),
+                 })
+            {
+                if (file_exists_w(p))
+                {
+                    cands.push_back(CandFile { p, "AMD Driver (amd_fidelityfx_loader_dx12.dll)" });
+                    break;
+                }
+            }
+        }
+
+        std::vector<bridge_osd_logic::ModelVersionOption> raw;
+        for (const auto &entry : collect_unique_files(cands))
+        {
+            const std::string utf8_p = wide_path_to_utf8(entry.first.path.wstring());
+            const auto vers = ffx::probe_sdk_versions(entry.first.path.c_str(), false);
+            for (const std::string &v : vers)
+                raw.push_back(bridge_osd_logic::ModelVersionOption { v, utf8_p, entry.first.short_src, entry.second });
+        }
+        cat.ffx_sr = bridge_osd_logic::dedup_model_options(raw);
     }
 
-    // 2) payload/AMD 目录
-    if (!payload_amd.empty())
+    // ---- 2) FFX 帧生成 SDK：Bridge / AMD / OptiScaler / AMD 驱动(Loader) ----
     {
-        const std::filesystem::path up = pick_first({
-            payload_amd / L"amd_fidelityfx_upscaler_dx12.dll",
-            payload_amd / L"amd_fidelityfx_dx12.dll",
-        });
-        const std::filesystem::path fg = pick_first({
-            payload_amd / L"amd_fidelityfx_framegeneration_dx12.dll",
-            payload_amd / L"amd_fidelityfx_dx12.dll",
-        });
-        if (!up.empty() || !fg.empty())
+        std::vector<CandFile> cands;
+        auto push = [&](const std::filesystem::path &dir, const wchar_t *fname, const char *tag) {
+            if (dir.empty()) return;
+            cands.push_back(CandFile { dir / fname, std::string(tag) + "/" + wide_path_to_utf8(fname) });
+        };
+        push(g_module_dir, L"amd_fidelityfx_framegeneration_dx12.dll", "Bridge");
+        push(payload_amd, L"amd_fidelityfx_framegeneration_dx12.dll", "AMD");
+        if (!opti_root.empty())
         {
-            bridge_osd_logic::SdkSourceEntry e {};
-            e.label_zh = "插件包 payload/AMD";
-            e.label_en = "Bundled payload/AMD";
-            e.upscaler_path = wide_path_to_utf8(up.wstring());
-            e.fg_path = wide_path_to_utf8(fg.wstring());
-            e.has_upscaler = !up.empty();
-            e.has_fg = !fg.empty();
-            out.push_back(std::move(e));
+            push(opti_root / L"OptiScaler", L"amd_fidelityfx_framegeneration_dx12.dll", "OptiScaler");
+            push(opti_root, L"amd_fidelityfx_framegeneration_dx12.dll", "OptiScaler");
         }
+        std::vector<bridge_osd_logic::ModelVersionOption> raw;
+        for (const auto &entry : collect_unique_files(cands))
+        {
+            const std::string utf8_p = wide_path_to_utf8(entry.first.path.wstring());
+            const auto vers = ffx::probe_sdk_versions(entry.first.path.c_str(), true);
+            for (const std::string &v : vers)
+                raw.push_back(bridge_osd_logic::ModelVersionOption { v, utf8_p, entry.first.short_src, entry.second });
+        }
+        cat.ffx_fg = bridge_osd_logic::dedup_model_options(raw);
     }
 
-    // 3) 当前启用的 OptiScaler 目录
-    if (!opti_root.empty())
+    // ---- 3) NVIDIA DLSS 超分 / DLSS-G 帧生成：Bridge / NVIDIA / OptiScaler / 驱动 ----
+    auto scan_nv = [&](const wchar_t *dll_name)
     {
-        const std::filesystem::path up = pick_first({
-            opti_root / L"OptiScaler" / L"amd_fidelityfx_upscaler_dx12.dll",
-            opti_root / L"amd_fidelityfx_upscaler_dx12.dll",
-            opti_root / L"OptiScaler" / L"amd_fidelityfx_dx12.dll",
-            opti_root / L"amd_fidelityfx_dx12.dll",
-        });
-        const std::filesystem::path fg = pick_first({
-            opti_root / L"OptiScaler" / L"amd_fidelityfx_framegeneration_dx12.dll",
-            opti_root / L"amd_fidelityfx_framegeneration_dx12.dll",
-            opti_root / L"OptiScaler" / L"amd_fidelityfx_dx12.dll",
-            opti_root / L"amd_fidelityfx_dx12.dll",
-        });
-        if (!up.empty() || !fg.empty())
+        std::vector<CandFile> cands;
+        auto push = [&](const std::filesystem::path &dir, const char *tag) {
+            if (dir.empty()) return;
+            cands.push_back(CandFile { dir / dll_name, std::string(tag) + "/" + wide_path_to_utf8(dll_name) });
+        };
+        push(g_module_dir, "Bridge");
+        push(payload_nv, "NVIDIA");
+        if (!opti_root.empty())
         {
-            bridge_osd_logic::SdkSourceEntry e {};
-            e.label_zh = opti_loaded ? "当前 OptiScaler 目录（运行中）" : "OptiScaler 目录";
-            e.label_en = opti_loaded ? "Active OptiScaler Dir" : "OptiScaler Dir";
-            e.upscaler_path = wide_path_to_utf8(up.wstring());
-            e.fg_path = wide_path_to_utf8(fg.wstring());
-            e.has_upscaler = !up.empty();
-            e.has_fg = !fg.empty();
-            out.push_back(std::move(e));
+            push(opti_root / L"OptiScaler", "OptiScaler");
+            push(opti_root, "OptiScaler");
         }
-    }
+        if (HMODULE loaded = GetModuleHandleW(dll_name))
+        {
+            wchar_t mbuf[MAX_PATH] {};
+            const DWORD mlen = GetModuleFileNameW(loaded, mbuf, MAX_PATH);
+            if (mlen > 0 && mlen < MAX_PATH)
+                cands.push_back(CandFile { std::filesystem::path(mbuf),
+                                           std::string("Driver/") + wide_path_to_utf8(dll_name) });
+        }
+        if (!sys_p.empty())
+            cands.push_back(CandFile { sys_p / dll_name, std::string("Driver/") + wide_path_to_utf8(dll_name) });
 
-    return out;
+        std::vector<bridge_osd_logic::ModelVersionOption> raw;
+        for (const auto &entry : collect_unique_files(cands))
+        {
+            std::string ver = read_pe_file_version_utf8(entry.first.path);
+            if (ver.empty())
+                ver = entry.first.short_src;
+            raw.push_back(bridge_osd_logic::ModelVersionOption {
+                ver, wide_path_to_utf8(entry.first.path.wstring()), entry.first.short_src, entry.second });
+        }
+        return bridge_osd_logic::dedup_model_options(raw);
+    };
+    cat.ngx_sr = scan_nv(L"nvngx_dlss.dll");
+    cat.ngx_fg = scan_nv(L"nvngx_dlssg.dll");
+
+    return cat;
 }
 
 // 2026-12-25（配置键合并）：帧生成/低延迟统一谓词（全文件所有判断只调这四个谓词）。
@@ -10576,25 +10703,18 @@ void install_context_hooks(ID3D11DeviceContext *context)
         out.optiscaler_present = GetModuleHandleW(L"OptiScaler.dll") != nullptr;
         out.reshade_present = GetModuleHandleW(L"ReShade64.dll") != nullptr ||
                               GetModuleHandleW(L"ReShade32.dll") != nullptr;
-        // 缓存 FFX 版本列表，仅在空或选中版本/SDK 变化时查询，避免菜单打开期每帧锁 FfxBackend::g_mutex。
-        static std::vector<std::string> s_cached_versions;
-        static std::string s_cached_ver_tag;
-        const std::string cur_ver_tag = out.version_label;
-        if (s_cached_versions.empty() || s_cached_ver_tag != cur_ver_tag)
+        // 缓存四目录统一版本目录（首次打开且 D3D12 就绪后扫描一次，避免每帧触碰文件系统）
+        static ScannedModelCatalog s_catalog;
+        static bool s_catalog_scanned = false;
+        if (!s_catalog_scanned || (s_catalog.ffx_sr.empty() && !ffx::available_versions().empty()))
         {
-            s_cached_versions = ffx::available_versions();
-            s_cached_ver_tag = cur_ver_tag;
+            s_catalog = scan_all_model_versions();
+            s_catalog_scanned = true;
         }
-        out.ffx_versions = s_cached_versions;
-        // 静态缓存 SDK 扫描列表（首次打开时扫描一次，避免每帧触碰文件系统）
-        static std::vector<bridge_osd_logic::SdkSourceEntry> s_cached_sources;
-        static bool s_sources_scanned = false;
-        if (!s_sources_scanned)
-        {
-            s_cached_sources = scan_ffx_sdk_sources();
-            s_sources_scanned = true;
-        }
-        out.ffx_sources = s_cached_sources;
+        out.ffx_sr_options = s_catalog.ffx_sr;
+        out.ffx_fg_options = s_catalog.ffx_fg;
+        out.ngx_sr_options = s_catalog.ngx_sr;
+        out.ngx_fg_options = s_catalog.ngx_fg;
     };
     osd_cb.apply_live_config = [](const bridge_osd::EditableConfig &c) {
         // 1) 超分运行期热启停（启动时 FbUpscale=1 已装钩子即可热切；停用时立即解除 family skip 防冻帧）
