@@ -191,6 +191,19 @@ inline constexpr bool route_select_release_all(bool external_d12_present,
     return external_d12_present ? ngx12_release_all : ngx11_release_all;
 }
 
+// 2026-12-25（Ngx12 P0）：D3D12 设备移除时 GetCompletedValue() 返回 UINT64_MAX，
+// 须识别为失败而非已完成，避免掩盖设备移除恢复路径。
+inline constexpr bool is_fence_device_removed(std::uint64_t completed) noexcept
+{
+    return completed == UINT64_MAX;
+}
+
+inline constexpr bool is_fence_value_reached(std::uint64_t completed,
+                                             std::uint64_t target) noexcept
+{
+    return !is_fence_device_removed(completed) && completed >= target;
+}
+
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
 
 } // namespace ngx12

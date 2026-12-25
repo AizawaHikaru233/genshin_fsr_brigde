@@ -45,6 +45,7 @@
 #include <limits>
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #pragma comment(lib, "advapi32.lib")
@@ -380,14 +381,20 @@ std::atomic<bool> g_let_go_released { false };
 std::atomic<bool> g_param_guard_tripped { false };
 void release_feature_and_pool_locked();
 
-void note_param_guard(unsigned long crash_ex) noexcept
+void note_param_guard(unsigned long crash_ex, const char *failed_key = nullptr) noexcept
 {
     if (crash_ex != 0 && !g_param_guard_tripped.exchange(true, std::memory_order_acq_rel))
     {
         g_release_all.store(true, std::memory_order_release);
         g_let_go_released.store(true, std::memory_order_release);
-        log_line(blog::Level::Error,
-                 "ngx12_core param_guard tripped ex=" + hex32(static_cast<std::uint32_t>(crash_ex)));
+        std::string msg = "ngx12_core param_guard tripped ex=" +
+                          hex32(static_cast<std::uint32_t>(crash_ex));
+        if (failed_key != nullptr)
+        {
+            msg += " key=";
+            msg += failed_key;
+        }
+        log_line(blog::Level::Error, msg);
         log_line(blog::Level::Error, "ngx12_core release_all reason=param_guard");
         release_feature_and_pool_locked();
     }
@@ -568,6 +575,114 @@ __declspec(noinline) NVSDK_NGX_Result guarded_optimal_cb(
     }
 }
 
+// 2026-12-25（Ngx12 P0）：将每帧 17-18 次独立 SEH 参数写入合并为单次 POD 批处理，
+// 降低帧内 SEH 帧与原子检查开销，同时保留 cur_key 定位具体崩溃键名。
+struct FrameParamBatch12
+{
+    ID3D12Resource *color;
+    ID3D12Resource *output;
+    ID3D12Resource *depth;
+    ID3D12Resource *motion_vectors;
+    ID3D12Resource *bias_current_color_mask;
+    float jitter_x;
+    float jitter_y;
+    float mv_scale_x;
+    float mv_scale_y;
+    float frame_time_delta_ms;
+    float exposure_scale;
+    float pre_exposure;
+    int reset;
+    int indicator_invert_y;
+    unsigned int width;
+    unsigned int height;
+    unsigned int subrect_w;
+    unsigned int subrect_h;
+    bool has_frame_time_delta;
+};
+static_assert(std::is_trivially_copyable_v<FrameParamBatch12> &&
+              std::is_trivially_destructible_v<FrameParamBatch12>,
+              "FrameParamBatch12 must remain pure POD for SEH");
+
+__declspec(noinline) bool guarded_set_frame_params_batch(
+    NVSDK_NGX_Parameter *p, const FrameParamBatch12 *b,
+    unsigned long *crash_ex, const char **failed_key) noexcept
+{
+    if (crash_ex != nullptr)
+        *crash_ex = 0;
+    if (failed_key != nullptr)
+        *failed_key = nullptr;
+    if (p == nullptr || b == nullptr)
+        return false;
+    if (g_param_guard_tripped.load(std::memory_order_relaxed))
+        return false;
+
+    const char *volatile cur_key = nullptr;
+    __try
+    {
+        cur_key = NVSDK_NGX_Parameter_Color;
+        p->Set(cur_key, b->color);
+        cur_key = NVSDK_NGX_Parameter_Output;
+        p->Set(cur_key, b->output);
+        cur_key = NVSDK_NGX_Parameter_Depth;
+        p->Set(cur_key, b->depth);
+        cur_key = NVSDK_NGX_Parameter_MotionVectors;
+        p->Set(cur_key, b->motion_vectors);
+        // 每帧无条件写入 reactive 参数（未启用时为 nullptr），避免上一帧残留悬空资源指针。
+        cur_key = NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask;
+        p->Set(cur_key, b->bias_current_color_mask);
+        cur_key = NVSDK_NGX_Parameter_Jitter_Offset_X;
+        p->Set(cur_key, b->jitter_x);
+        cur_key = NVSDK_NGX_Parameter_Jitter_Offset_Y;
+        p->Set(cur_key, b->jitter_y);
+        cur_key = NVSDK_NGX_Parameter_MV_Scale_X;
+        p->Set(cur_key, b->mv_scale_x);
+        cur_key = NVSDK_NGX_Parameter_MV_Scale_Y;
+        p->Set(cur_key, b->mv_scale_y);
+        cur_key = NVSDK_NGX_Parameter_Reset;
+        p->Set(cur_key, b->reset);
+        cur_key = NVSDK_NGX_Parameter_Width;
+        p->Set(cur_key, b->width);
+        cur_key = NVSDK_NGX_Parameter_Height;
+        p->Set(cur_key, b->height);
+        cur_key = NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width;
+        p->Set(cur_key, b->subrect_w);
+        cur_key = NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height;
+        p->Set(cur_key, b->subrect_h);
+        if (b->has_frame_time_delta)
+        {
+            cur_key = NVSDK_NGX_Parameter_FrameTimeDeltaInMsec;
+            p->Set(cur_key, b->frame_time_delta_ms);
+        }
+        cur_key = NVSDK_NGX_Parameter_DLSS_Exposure_Scale;
+        p->Set(cur_key, b->exposure_scale);
+        cur_key = NVSDK_NGX_Parameter_DLSS_Pre_Exposure;
+        p->Set(cur_key, b->pre_exposure);
+        // 2026-12-20（DLSS 超分指示器垂直翻转）：确保 EvaluateFeature 每帧读到 Y 翻转标志。
+        cur_key = NVSDK_NGX_Parameter_DLSS_Indicator_Invert_Y_Axis;
+        p->Set(cur_key, b->indicator_invert_y);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        if (crash_ex != nullptr)
+            *crash_ex = static_cast<unsigned long>(GetExceptionCode());
+        if (failed_key != nullptr)
+            *failed_key = cur_key;
+        return false;
+    }
+}
+
+bool set_frame_params_batch(NVSDK_NGX_Parameter *p, const FrameParamBatch12 &b)
+{
+    if (g_param_guard_tripped.load(std::memory_order_acquire))
+        return false;
+    unsigned long ex = 0;
+    const char *failed_key = nullptr;
+    const bool ok = guarded_set_frame_params_batch(p, &b, &ex, &failed_key);
+    note_param_guard(ex, failed_key);
+    return ok && !g_param_guard_tripped.load(std::memory_order_acquire);
+}
+
 // 包装常用参数写入并统一检查粘滞位。
 bool set_u32(NVSDK_NGX_Parameter *p, const char *name, unsigned int v)
 {
@@ -644,6 +759,9 @@ ComPtr<ID3D11Device> g_d11_device;
 ComPtr<ID3D11Device5> g_d11_device5;
 ComPtr<ID3D11DeviceContext4> g_d11_ctx4;
 ID3D11DeviceContext *g_cached_d11_ctx = nullptr;
+// 2026-12-25（Ngx12 P0）：记录最近持有 g_cached_d11_ctx 的渲染线程 ID，
+// 防止 wait_queue_idle() 在非渲染线程跨线程 Flush D3D11 immediate context。
+std::atomic<DWORD> g_d11_ctx_tid { 0 };
 
 // ---- NGX D3D12 设备级对象 ----
 bool g_inited = false;
@@ -651,7 +769,10 @@ ComPtr<ID3D12CommandQueue> g_d12_queue;
 ComPtr<ID3D12CommandAllocator> g_cmd_alloc[3];
 ComPtr<ID3D12GraphicsCommandList> g_cmd_list;
 ComPtr<ID3D12Fence> g_internal_fence;
-std::atomic<HANDLE> g_fence_event { nullptr };
+// 2026-12-25（Ngx12 P0）：拆分单全局围栏事件为 1 个内部排空事件 + 3 个槽位独立事件，
+// 避免并发或迟到信号共享同一 auto-reset 事件导致虚假唤醒与互相消费。
+std::atomic<HANDLE> g_internal_fence_event { nullptr };
+std::atomic<HANDLE> g_slot_fence_events[3] {};
 // 两条单向共享围栏（D3D11 -> D3D12 与 D3D12 -> D3D11 分离）：每条围栏仅由一方 Signal、
 // 另一方 Wait，避免单条双向围栏上双方交替 Signal 导致数值语义冲突与同步竞态。
 ComPtr<ID3D12Fence> g_fence_d11_to_d12_d12;
@@ -1090,28 +1211,57 @@ std::wstring resolve_appdata_path()
 // ============================================================================
 // D3D12 同步、状态转换与工具
 // ============================================================================
-bool wait_fence_value(ID3D12Fence *fence, std::uint64_t val) noexcept
+bool wait_fence_value(ID3D12Fence *fence, std::uint64_t val, HANDLE ev) noexcept
 {
-    if (fence == nullptr)
+    if (fence == nullptr || is_fence_device_removed(val))
         return false;
-    if (fence->GetCompletedValue() >= val)
+    std::uint64_t completed = fence->GetCompletedValue();
+    if (is_fence_device_removed(completed))
+        return false;
+    if (is_fence_value_reached(completed, val))
         return true;
-    const HANDLE ev = g_fence_event.load(std::memory_order_acquire);
     if (ev == nullptr)
         return false;
+    // 2026-12-25（Ngx12 P0）：循环外清零并注册完成事件，配合总截止时间与复核循环，
+    // 防止旧信号迟到或虚假唤醒时误判已完成，也避免设备移除返回的 UINT64_MAX 被当成成功。
+    (void)ResetEvent(ev);
     if (FAILED(fence->SetEventOnCompletion(val, ev)))
         return false;
-    return WaitForSingleObject(ev, 5000) == WAIT_OBJECT_0;
+    const std::uint64_t deadline = GetTickCount64() + 5000ull;
+    for (;;)
+    {
+        const std::uint64_t now = GetTickCount64();
+        if (now >= deadline)
+        {
+            completed = fence->GetCompletedValue();
+            return is_fence_value_reached(completed, val);
+        }
+        const std::uint64_t rem64 = deadline - now;
+        const DWORD timeout_ms = (rem64 > 5000ull) ? 5000u : static_cast<DWORD>(rem64);
+        const DWORD wait_rc = WaitForSingleObject(ev, timeout_ms);
+        completed = fence->GetCompletedValue();
+        if (is_fence_device_removed(completed))
+            return false;
+        if (is_fence_value_reached(completed, val))
+            return true;
+        if (wait_rc != WAIT_OBJECT_0)
+            return false;
+    }
 }
 
 bool wait_queue_idle()
 {
     if (!g_d12_queue || !g_internal_fence)
         return true;
+    // 2026-12-25（Ngx12 P0）：移除热路径 Signal 后立即 Flush 后，冷路径排空前必须仅在
+    // 渲染线程本线程显式冲刷 D3D11 immediate context，避免队列前挂 Wait(v_in) 尚未提交导致死锁。
+    if (g_d11_ctx4 && g_d11_ctx_tid.load(std::memory_order_acquire) == GetCurrentThreadId())
+        g_d11_ctx4->Flush();
     ++g_internal_val;
     if (FAILED(g_d12_queue->Signal(g_internal_fence.Get(), g_internal_val)))
         return false;
-    return wait_fence_value(g_internal_fence.Get(), g_internal_val);
+    return wait_fence_value(g_internal_fence.Get(), g_internal_val,
+                            g_internal_fence_event.load(std::memory_order_acquire));
 }
 
 // 资源池 / 共享句柄 / CreateFeature 失败日志闸门（首 4 条 + 每 1024 条），避免重试时刷屏。
@@ -1347,8 +1497,13 @@ void release_device_objects_locked()
     g_fence_d11_to_d12_d11.Reset();
     g_fence_d12_to_d11_d12.Reset();
     g_fence_d12_to_d11_d11.Reset();
-    if (HANDLE ev = g_fence_event.exchange(nullptr, std::memory_order_acq_rel))
+    if (HANDLE ev = g_internal_fence_event.exchange(nullptr, std::memory_order_acq_rel))
         CloseHandle(ev);
+    for (int i = 0; i < 3; ++i)
+    {
+        if (HANDLE ev = g_slot_fence_events[i].exchange(nullptr, std::memory_order_acq_rel))
+            CloseHandle(ev);
+    }
     g_internal_val = 0;
     g_d11_to_d12_val = 0;
     g_d12_to_d11_val = 0;
@@ -1361,6 +1516,7 @@ void release_device_objects_locked()
     g_d11_device5.Reset();
     g_d11_device.Reset();
     g_cached_d11_ctx = nullptr;
+    g_d11_ctx_tid.store(0, std::memory_order_release);
     g_range_cache = OptimalRangeCache {};
 }
 
@@ -1524,14 +1680,27 @@ bool ensure_init_locked()
             return false;
         return fail_init("ngx12_core init_failed step=create_fence");
     }
-    const HANDLE fence_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (fence_event == nullptr)
+    const HANDLE internal_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (internal_ev == nullptr)
     {
         if (handle_dev_removed_init())
             return false;
         return fail_init("ngx12_core init_failed step=create_event");
     }
-    g_fence_event.store(fence_event, std::memory_order_release);
+    g_internal_fence_event.store(internal_ev, std::memory_order_release);
+    for (int i = 0; i < 3; ++i)
+    {
+        const HANDLE slot_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (slot_ev == nullptr)
+        {
+            if (handle_dev_removed_init())
+                return false;
+            return fail_init("ngx12_core init_failed step=create_slot_event");
+        }
+        // 成功后立即存入全局原子槽位，确保后续任一初始化步骤失败时
+        // release_device_objects_locked() 可统一回收全部已建句柄，零泄漏。
+        g_slot_fence_events[i].store(slot_ev, std::memory_order_release);
+    }
 
     auto make_shared_fence = [&fail_init, &handle_dev_removed_init](
                                  const char *step, ComPtr<ID3D12Fence> &f12,
@@ -2567,6 +2736,7 @@ ID3D11UnorderedAccessView *resolve_direct_output_uav(ID3D11Texture2D *output_tar
 }
 
 bool finalize_output_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *output_target,
+                         const D3D11_TEXTURE2D_DESC &odesc,
                          const ngx_dlssg::DlssgHudlessTarget *hudless_target,
                          bool *out_hudless_written)
 {
@@ -2596,8 +2766,7 @@ bool finalize_output_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *output_targe
 #endif
         // 按目标实际尺寸走 CopyResource 或 CopySubresourceRegion，
         // 避免超分输出尺寸与游戏输出纹理尺寸不一致时 CopyResource 静默失败。
-        D3D11_TEXTURE2D_DESC odesc {};
-        output_target->GetDesc(&odesc);
+        // 2026-12-25（Ngx12 P0）：复用 dispatch() 已取的 odesc，消除重复 GetDesc。
         // 2026-12-20：非 CS 直拷路径同样要求单 mip、单层、单采样，避免多采样/数组目标上
         // CopyResource 静默失败或写错子资源。
         if (odesc.MipLevels != 1 || odesc.ArraySize != 1 || odesc.SampleDesc.Count != 1)
@@ -2628,8 +2797,6 @@ bool finalize_output_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *output_targe
     if (!g_inst.output_srv)
         return false;
 
-    D3D11_TEXTURE2D_DESC odesc {};
-    output_target->GetDesc(&odesc);
     // 2026-12-20：CS 编码/下采样写入目标要求 display 尺寸、单 mip、单层、单采样，
     // 不满足时拒绝直写并记限频告警，避免写到错误区域或静默产生黑屏。
     if (odesc.Width != g_inst.key.dw || odesc.Height != g_inst.key.dh ||
@@ -2896,7 +3063,11 @@ void detach_on_process_exit() noexcept
 {
     g_exiting.store(true, std::memory_order_release);
     g_external_d12_present.store(false, std::memory_order_release);
-    (void)g_fence_event.exchange(nullptr, std::memory_order_acq_rel);
+    g_d11_ctx_tid.store(0, std::memory_order_release);
+    // loader-lock 纪律：仅置空句柄指针，绝不调用 CloseHandle。
+    (void)g_internal_fence_event.exchange(nullptr, std::memory_order_acq_rel);
+    for (int i = 0; i < 3; ++i)
+        (void)g_slot_fence_events[i].exchange(nullptr, std::memory_order_acq_rel);
 
     // loader-lock 纪律：只 try_lock，不阻塞等待 g_mutex（dispatch 全程持锁且可能卡在 GPU
     // fence 等待上）；拿到锁后 Detach 全部文件级 ComPtr，避免 DETACH 期调用 COM Release。
@@ -3068,6 +3239,10 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
         }
         g_cached_d11_ctx = ctx;
     }
+    // 2026-12-25（Ngx12 P0）：放在分支外，避免渲染线程迁移但复用同一 ctx 指针时 tid 滞留旧线程。
+    const DWORD cur_tid = GetCurrentThreadId();
+    if (g_d11_ctx_tid.load(std::memory_order_relaxed) != cur_tid)
+        g_d11_ctx_tid.store(cur_tid, std::memory_order_release);
     if (!ensure_init_locked())
         return false;
 
@@ -3387,13 +3562,15 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
         return false;
     }
     g_d11_to_d12_val = v_in;
-    ctx->Flush();
+    // 2026-12-25（Ngx12 P0）：已与 FfxBackend.cpp 对齐移除此处冗余 Flush；正常路径由后续
+    // D3D12 Wait / D3D11 Wait 同步，冷路径（wait_queue_idle）与早退路径显式 Flush 防悬空。
 
     // 5) 3 槽命令环：仅在该槽上轮任务尚未完成时等待（异步 GPU 流水）。
     // 2026-12-23：槽位完成围栏复用 g_fence_d12_to_d11_d12，与 D3D12->D3D11 交接共用单次 Signal。
     const std::uint32_t slot = static_cast<std::uint32_t>(g_inst.frame_count % 3u);
     if (g_slot_fence_val[slot] != 0 &&
-        !wait_fence_value(g_fence_d12_to_d11_d12.Get(), g_slot_fence_val[slot]))
+        !wait_fence_value(g_fence_d12_to_d11_d12.Get(), g_slot_fence_val[slot],
+                          g_slot_fence_events[slot].load(std::memory_order_acquire)))
     {
         static std::atomic<std::uint32_t> s_slot_wait_log { 0 };
         if (allow_throttled_log(s_slot_wait_log))
@@ -3414,30 +3591,28 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
         return false;
     // ffx::FrameInput 的 jitter_x/y 与 motion_scale_x/y 已由 Dx11FsrBridge.cpp 完成像素映射，
     // 直接透传，不得再套 map_jitter/map_mv_scale（会二次翻转）。
-    set_tex12(g_params, NVSDK_NGX_Parameter_Color, g_inst.color_d12.Get());
-    set_tex12(g_params, NVSDK_NGX_Parameter_Output, g_inst.output_d12.Get());
-    set_tex12(g_params, NVSDK_NGX_Parameter_Depth, g_inst.depth_d12.Get());
-    set_tex12(g_params, NVSDK_NGX_Parameter_MotionVectors, g_inst.motion_d12.Get());
-    // 每帧无条件写入 reactive 参数（未启用时写 nullptr），避免上一帧残留的悬空资源指针。
-    set_tex12(g_params, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask,
-              use_reactive_param ? g_inst.reactive_d12.Get() : nullptr);
-    set_f32(g_params, NVSDK_NGX_Parameter_Jitter_Offset_X, in.jitter_x);
-    set_f32(g_params, NVSDK_NGX_Parameter_Jitter_Offset_Y, in.jitter_y);
-    set_f32(g_params, NVSDK_NGX_Parameter_MV_Scale_X, in.motion_scale_x);
-    set_f32(g_params, NVSDK_NGX_Parameter_MV_Scale_Y, in.motion_scale_y);
-    set_i32(g_params, NVSDK_NGX_Parameter_Reset, reset_val);
-    set_u32(g_params, NVSDK_NGX_Parameter_Width, key.rw);
-    set_u32(g_params, NVSDK_NGX_Parameter_Height, key.rh);
-    set_u32(g_params, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, key.rw);
-    set_u32(g_params, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, key.rh);
-    if (g_set_frame_time_delta)
-        set_f32(g_params, NVSDK_NGX_Parameter_FrameTimeDeltaInMsec, in.frame_time_delta_ms);
-    set_f32(g_params, NVSDK_NGX_Parameter_DLSS_Exposure_Scale, 1.0f);
-    set_f32(g_params, NVSDK_NGX_Parameter_DLSS_Pre_Exposure, in.pre_exposure);
-    // 2026-12-20（DLSS 超分指示器垂直翻转）：确保 EvaluateFeature 每帧读到 Y 翻转标志。
-    set_i32(g_params, NVSDK_NGX_Parameter_DLSS_Indicator_Invert_Y_Axis, 1);
-
-    if (g_param_guard_tripped.load(std::memory_order_acquire))
+    // 2026-12-25（Ngx12 P0）：批量单次 SEH 写入全部每帧参数；禁用 reactive 时无条件写 nullptr。
+    FrameParamBatch12 batch {};
+    batch.color = g_inst.color_d12.Get();
+    batch.output = g_inst.output_d12.Get();
+    batch.depth = g_inst.depth_d12.Get();
+    batch.motion_vectors = g_inst.motion_d12.Get();
+    batch.bias_current_color_mask = use_reactive_param ? g_inst.reactive_d12.Get() : nullptr;
+    batch.jitter_x = in.jitter_x;
+    batch.jitter_y = in.jitter_y;
+    batch.mv_scale_x = in.motion_scale_x;
+    batch.mv_scale_y = in.motion_scale_y;
+    batch.frame_time_delta_ms = in.frame_time_delta_ms;
+    batch.exposure_scale = 1.0f;
+    batch.pre_exposure = in.pre_exposure;
+    batch.reset = reset_val;
+    batch.indicator_invert_y = 1;
+    batch.width = key.rw;
+    batch.height = key.rh;
+    batch.subrect_w = key.rw;
+    batch.subrect_h = key.rh;
+    batch.has_frame_time_delta = g_set_frame_time_delta;
+    if (!set_frame_params_batch(g_params, batch))
         return false;
 
     // 7) D3D12 侧等待 D3D11 预处理完成，再 Reset 并记录命令列表。
@@ -3458,7 +3633,10 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
         if (allow_throttled_log(s_alloc_reset_log))
             log_line(blog::Level::Error, "ngx12_core alloc_reset_fail slot=" + std::to_string(slot) +
                                              " hr=" + hex32(static_cast<std::uint32_t>(ar_hr)));
-        (void)check_and_handle_device_removed_locked();
+        // 2026-12-25（Ngx12 P0）：前面已入队 g_d12_queue->Wait(v_in)，早退前须冲刷 D3D11
+        // 确保 Signal(v_in) 送达驱动，避免 Wait(v_in) 悬空。
+        if (!check_and_handle_device_removed_locked())
+            ctx->Flush();
         return false;
     }
     const HRESULT lr_hr = g_cmd_list->Reset(g_cmd_alloc[slot].Get(), nullptr);
@@ -3468,7 +3646,8 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
         if (allow_throttled_log(s_list_reset_log))
             log_line(blog::Level::Error, "ngx12_core list_reset_fail slot=" + std::to_string(slot) +
                                              " hr=" + hex32(static_cast<std::uint32_t>(lr_hr)));
-        (void)check_and_handle_device_removed_locked();
+        if (!check_and_handle_device_removed_locked())
+            ctx->Flush();
         return false;
     }
 
@@ -3575,9 +3754,12 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
         if (allow_throttled_log(s_list_close_log))
             log_line(blog::Level::Error, "ngx12_core list_close_fail hr=" +
                                              hex32(static_cast<std::uint32_t>(cl_hr)));
+        // 2026-12-25（Ngx12 P0）：不论 eval_rc 是否成功，未发生设备移除时均冲刷 D3D11 防 Wait(v_in) 悬空。
+        if (check_and_handle_device_removed_locked())
+            return false;
+        ctx->Flush();
         if (eval_rc != NVSDK_NGX_Result_Success)
             return handle_eval_failure();
-        (void)check_and_handle_device_removed_locked();
         return false;
     }
 
@@ -3615,7 +3797,9 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
             log_line(blog::Level::Error, "ngx12_core wait_d12_to_d11_fail hr=" +
                                              hex32(static_cast<std::uint32_t>(wait_out_hr)));
         // 2026-12-20：D3D11 未完成等待前绝不可继续 finalize_output_d11，避免读半成品共享输出。
-        (void)check_and_handle_device_removed_locked();
+        // 2026-12-25（Ngx12 P0）：未发生设备移除时冲刷 D3D11 防已入队 Wait(v_in) 导致同槽复用死锁。
+        if (!check_and_handle_device_removed_locked())
+            ctx->Flush();
         return false;
     }
 
@@ -3627,7 +3811,7 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
     g_inst.eval_fail_streak = 0;
 
     // 8) D3D11 已等待 D3D12 超分完成，执行输出后处理/回写。
-    if (!finalize_output_d11(ctx, in.output_target, hudless_target, out_hudless_written))
+    if (!finalize_output_d11(ctx, in.output_target, odesc, hudless_target, out_hudless_written))
     {
         static std::atomic<std::uint32_t> s_out_finalize_fail_log { 0 };
         if (allow_throttled_log(s_out_finalize_fail_log))

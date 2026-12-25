@@ -350,6 +350,27 @@ static void test_route_select_release_all()
     CHECK(!route_select_release_all(false, true, false));
 }
 
+// ---- is_fence_device_removed / is_fence_value_reached：UINT64_MAX 视为设备移除失败 ----
+static void test_fence_wait_predicates()
+{
+    CHECK(!is_fence_device_removed(0u));
+    CHECK(!is_fence_device_removed(1u));
+    CHECK(!is_fence_device_removed(UINT64_MAX - 1u));
+    CHECK(is_fence_device_removed(UINT64_MAX));
+
+    CHECK(!is_fence_value_reached(0u, 1u));
+    CHECK(is_fence_value_reached(0u, 0u));
+    CHECK(is_fence_value_reached(1u, 0u));
+    CHECK(!is_fence_value_reached(9u, 10u));
+    CHECK(is_fence_value_reached(10u, 10u));
+    CHECK(is_fence_value_reached(11u, 10u));
+    CHECK(is_fence_value_reached(UINT64_MAX - 1u, UINT64_MAX - 1u));
+    CHECK(!is_fence_value_reached(UINT64_MAX - 1u, UINT64_MAX));
+    CHECK(!is_fence_value_reached(UINT64_MAX, 0u));
+    CHECK(!is_fence_value_reached(UINT64_MAX, 1u));
+    CHECK(!is_fence_value_reached(UINT64_MAX, UINT64_MAX));
+}
+
 int main()
 {
     test_typed_d12_color_format();
@@ -362,6 +383,7 @@ int main()
     test_should_retry_create();
     test_provider_retry_exhausted();
     test_route_select_release_all();
+    test_fence_wait_predicates();
 
     std::printf("Ngx12BackendTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
