@@ -372,6 +372,8 @@ enum class Language : std::uint8_t
 struct EditableConfig
 {
     // --- Live（实时生效，无需重启）---
+    int fb_upscale_backend = 0; // 0=auto, 1=native(FFX), 2=ngx(DLSS) — 支持热切换
+    int ngx_render_preset = 0;  // 0=Default, 5=E, 6=F, 10=J, 11=K, 12=L, 13=M — NGX 热切换
     bool fb_nameplate_split = true;
     bool fb_nameplate_hires = true;
     bool ffx_non_linear = false;
@@ -384,7 +386,6 @@ struct EditableConfig
 
     // --- Startup（核心启动项，需保存并重启生效）---
     bool fb_upscale = true;
-    int fb_upscale_backend = 0; // 0=auto, 1=native, 2=ngx
     bool fb_frame_gen = false;
     int fb_frame_gen_backend = 0; // 0=auto, 1=native, 2=ngx
     int ngx_dlssg_mode = 0; // 0=2x, 1=3x, 2=4x, 3=5x, 4=6x, 5=dynamic
@@ -403,7 +404,6 @@ inline bool float_near(float a, float b) noexcept
 inline bool has_restart_changes(const EditableConfig &saved, const EditableConfig &cur) noexcept
 {
     return saved.fb_upscale != cur.fb_upscale ||
-           saved.fb_upscale_backend != cur.fb_upscale_backend ||
            saved.fb_frame_gen != cur.fb_frame_gen ||
            saved.fb_frame_gen_backend != cur.fb_frame_gen_backend ||
            saved.ngx_dlssg_mode != cur.ngx_dlssg_mode ||
@@ -417,6 +417,8 @@ inline bool has_restart_changes(const EditableConfig &saved, const EditableConfi
 inline bool has_any_changes(const EditableConfig &saved, const EditableConfig &cur) noexcept
 {
     return has_restart_changes(saved, cur) ||
+           saved.fb_upscale_backend != cur.fb_upscale_backend ||
+           saved.ngx_render_preset != cur.ngx_render_preset ||
            saved.fb_nameplate_split != cur.fb_nameplate_split ||
            saved.fb_nameplate_hires != cur.fb_nameplate_hires ||
            saved.ffx_non_linear != cur.ffx_non_linear ||
@@ -441,6 +443,7 @@ struct RuntimeSnapshot
     std::uint32_t display_w = 0;
     std::uint32_t display_h = 0;
     bool backend_is_native = true;
+    bool ngx_compiled = false;
     bool hdr10 = false;
     bool pq_active = false;
     bool fg_active = false;
@@ -470,6 +473,14 @@ inline std::vector<IniEdit> build_ini_edits(const EditableConfig &c,
         add(S, "FbUpscale", c.fb_upscale ? "1" : "0");
     if (baseline == nullptr || baseline->fb_upscale_backend != c.fb_upscale_backend)
         add(S, "FbUpscaleBackend", kBackendStr[std::clamp(c.fb_upscale_backend, 0, 2)]);
+    if (baseline == nullptr || baseline->ngx_render_preset != c.ngx_render_preset)
+    {
+        const int pv = (c.ngx_render_preset == 0 ||
+                        (c.ngx_render_preset >= 5 && c.ngx_render_preset <= 15))
+                           ? c.ngx_render_preset
+                           : 0;
+        add(S, "NgxRenderPreset", std::to_string(pv));
+    }
     if (baseline == nullptr || baseline->fb_frame_gen != c.fb_frame_gen)
         add(S, "FbFrameGen", c.fb_frame_gen ? "1" : "0");
     if (baseline == nullptr || baseline->fb_frame_gen_backend != c.fb_frame_gen_backend)

@@ -260,6 +260,7 @@ struct Config
     bool fb_osd_show_fps = false;
     int fb_osd_fps_corner = 0; // 0=auto, 1=TL, 2=TR, 3=BL, 4=BR
     int ngx_dlssg_mode_idx = 0; // 0=2x, 1=3x, 2=4x, 3=5x, 4=6x, 5=dynamic（供 OSD 初始同步）
+    int ngx_render_preset = 0;  // 0=Default, 5..15（供 OSD 初始同步与热切换）
     // 2026-12-20（Phase 2B 真 4K HUD-less 抓帧）：仅在 FbFrameGen=1 且走 native 帧生成时生效，默认 1。
     bool ffx_frame_gen_hudless = true;
     // 0 = 不限帧；> 0 为 Anti-Lag 2 帧率上限（钳制到 1000）。
@@ -2537,6 +2538,7 @@ void load_config()
     // RenderPresetForAll=0 同义）。合法值 5..15 可显式指定档位。
     const int ngx_preset =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxRenderPreset", 0, config_path.c_str());
+    g_config.ngx_render_preset = (ngx_preset == 0 || (ngx_preset >= 5 && ngx_preset <= 15)) ? ngx_preset : 0;
     ngx::set_render_preset(ngx_preset);
     ngx12::set_render_preset(ngx_preset);
 
@@ -10163,6 +10165,7 @@ void install_context_hooks(ID3D11DeviceContext *context)
     osd_cfg.fb_upscale_backend = g_backend_auto_requested
         ? 0
         : ((ffx::backend() == ffx::BackendKind::Ngx) ? 2 : 1);
+    osd_cfg.ngx_render_preset = g_config.ngx_render_preset;
     osd_cfg.fb_frame_gen = g_config.fb_frame_gen;
     osd_cfg.fb_frame_gen_backend = static_cast<int>(g_config.fb_frame_gen_backend);
     osd_cfg.ngx_dlssg_mode = g_config.ngx_dlssg_mode_idx;
@@ -10183,6 +10186,11 @@ void install_context_hooks(ID3D11DeviceContext *context)
         out.bridge_version = DX11FSRBRIDGE_VERSION_DOTTED;
         const ffx::BackendKind bk = ffx::backend();
         out.backend_is_native = (bk == ffx::BackendKind::Native);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+        out.ngx_compiled = true;
+#else
+        out.ngx_compiled = false;
+#endif
         out.backend_label = (bk == ffx::BackendKind::Ngx) ? "NGX (DLSS)" : "FFX (FSR)";
         out.version_label = ffx::selected_version_name();
         out.render_w = g_osd_render_w.load(std::memory_order_relaxed);
@@ -10205,6 +10213,60 @@ void install_context_hooks(ID3D11DeviceContext *context)
                               GetModuleHandleW(L"ReShade32.dll") != nullptr;
     };
     osd_cb.apply_live_config = [](const bridge_osd::EditableConfig &c) {
+        // 2026-12-25（OSD 超分后端热切换）：支持 auto / native(FFX) / ngx(DLSS) 运行期即时切换。
+        if (c.fb_upscale_backend == 1)
+        {
+            g_backend_auto_requested = false;
+            if (ffx::backend() != ffx::BackendKind::Native)
+            {
+                ffx::set_backend(ffx::BackendKind::Native);
+                LOG_INFO(blog::cat::core, "bridge_osd live_backend_switch target=native");
+            }
+        }
+        else if (c.fb_upscale_backend == 2)
+        {
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+            g_backend_auto_requested = false;
+            if (ffx::backend() != ffx::BackendKind::Ngx)
+            {
+                ffx::set_backend(ffx::BackendKind::Ngx);
+                LOG_INFO(blog::cat::core, "bridge_osd live_backend_switch target=ngx");
+            }
+#endif
+        }
+        else
+        {
+            g_backend_auto_requested = true;
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+            const RouteSnapshot *const route = g_route_snapshot.load(std::memory_order_acquire);
+            const bool want_ngx = (g_adapter_vendor.load(std::memory_order_relaxed) == 0x10DEu) &&
+                                  (route != nullptr && route->gpu_name.find("RTX") != std::string::npos);
+            const ffx::BackendKind auto_bk =
+                want_ngx ? ffx::BackendKind::Ngx : ffx::BackendKind::Native;
+            if (ffx::backend() != auto_bk)
+            {
+                ffx::set_backend(auto_bk);
+                LOG_INFO(blog::cat::core, std::string("bridge_osd live_backend_switch target=auto(") +
+                                              (want_ngx ? "ngx)" : "native)"));
+            }
+#else
+            ffx::set_backend(ffx::BackendKind::Native);
+#endif
+        }
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+        // 2026-12-25（OSD DLSS 预设热切换）：写入新预设，NGX/NGX12 下一帧自动热重建 feature。
+        const int clamped_preset = (c.ngx_render_preset == 0 ||
+                                    (c.ngx_render_preset >= 5 && c.ngx_render_preset <= 15))
+                                       ? c.ngx_render_preset
+                                       : 0;
+        if (clamped_preset != g_config.ngx_render_preset)
+        {
+            g_config.ngx_render_preset = clamped_preset;
+            ngx::set_render_preset(clamped_preset);
+            ngx12::set_render_preset(clamped_preset);
+            LOG_INFO(blog::cat::core, "bridge_osd live_dlss_preset preset=" + std::to_string(clamped_preset));
+        }
+#endif
         g_config.fb_osd_show_fps = c.fb_osd_show_fps;
         g_config.fb_osd_fps_corner = c.fb_osd_fps_corner;
         g_config.nameplate_overlay_split = c.fb_nameplate_split;

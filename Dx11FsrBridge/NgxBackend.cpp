@@ -423,6 +423,8 @@ struct NgxInstance
 
     // ---- NGX feature ----
     NVSDK_NGX_Handle *feature = nullptr;   // CreateFeature 的句柄；**实例切换销毁前必须 ReleaseFeature**（v8：无驱逐）
+    // 2026-12-25（OSD DLSS 预设热切换）：记录当前 feature 创建时使用的 render_preset，变更时热重建 feature。
+    int created_render_preset = 0;
     // ★ v7 改（S-81）：**同一对象生命周期内永不清除**。尺寸/格式变化只释放资源、不重试 CreateFeature。
     //   只有设备更换/丢失触发 shutdown_all() 时随实例表整体销毁 —— 那是"对象没了"，不是"清锁重试"。
     //   ⚠️ 上面这条 S-81 结论**已被部分推翻**（2026-11-13，见下方"为什么放宽"），原文保留不删。
@@ -632,7 +634,9 @@ std::atomic<unsigned>     g_swapchain_format { 0 };          // 0 = 未知（DXG
 //   ⇒ 不存在跨线程写，加 atomic 是纯开销。
 int                       g_hdr_mode      = 0;         // 0 = 强制 SDR，1 = 强制 HDR（NgxHdr 合法域 {0,1}）
 std::wstring              g_hdr_raw;                    // NgxHdr 原始串（非法值取证用；空 = 未提供）
-int                       g_render_preset = 0;          // P-11：默认 0 = 不设 preset，跟随 NGX 自身规则
+// 2026-12-25（OSD DLSS 预设热切换）：改为 atomic 支持运行期热改；记录是否写入过非 0 预设，切回 0 时显式重置。
+std::atomic<int>          g_render_preset { 0 };        // P-11：默认 0 = 不设 preset，跟随 NGX 自身规则
+bool                      g_preset_ever_written = false;
 bool                      g_dt_enabled    = true;
 bool                      g_use_reactive  = false;
 // §3.6.5 深度值域归一化倍数（b0.x）。默认 1.0 = 与改动前逐字节等价（见 set_depth_scale 注释）。
@@ -1556,7 +1560,7 @@ static void log_config_snapshot()
 
     // 第 2 行：**按 SDS 原样，不加 backend=**（用户裁决；后端状态行由桥在 blog::init() 后独立打）。
     log_ngx_error(L"ngx_core appid=%llu preset=%d loglevel=%d passthrough=%d",
-                  g_app_id, g_render_preset, g_log_level, g_passthrough ? 1 : 0);
+                  g_app_id, g_render_preset.load(std::memory_order_relaxed), g_log_level, g_passthrough ? 1 : 0);
 
     // 第 3 行：HDR 取值链。
     // ★ ffx12_hdr 取 ffx::hdr_input()（SDS §3.9A.2 的两个 getter 之一）。
@@ -2821,7 +2825,7 @@ static void ensure_init_publish(InitContext &ctx)
 #endif
     // ---- 第 10 步：成功 ----
     log_ngx_core(blog::Level::Info, L"ngx_core stage=enter fn=ensure_init_publish preset=%d",
-                 g_render_preset);
+                 g_render_preset.load(std::memory_order_relaxed));
     g_inited    = true;
     g_available = true;
     g_device    = ctx.dev;   // ComPtr::operator= 即 AddRef；只在首次成功时走到这里（g_inited 短路）
@@ -3608,27 +3612,26 @@ static int resolve_create_quality(std::uint32_t render_w, std::uint32_t render_h
 //   · 但 g_render_preset 只在 load_config 读一次、进程内不变 ⇒ 「运行期改值」不可达；
 //   · 若将来支持热重载，必须改成「v<=0 时显式 Set 回 0」而不是 return，否则会残留。
 //   这里只留说明，不改代码（§一.3：不混入无关改动）。
+// 2026-12-25（OSD DLSS 预设热切换）：若此前写入过非 0 预设，v<=0 时显式写回 0（NVSDK_NGX_DLSS_Hint_Render_Preset_Default），
+// 防止进程级单例 g_params 残留旧预设。
 static void apply_render_preset(int v)
 {
-    if (v <= 0) return;
-    // 2026-11-24（T2b）：本函数 6 处虚表写入改走 SEH 守卫（SDS §8.1 实测就是 6 处，
-    //   不是历史误记的 14 —— 另 8 处在 create_feature）。
-    //   v 是形参 int；6 个 preset 表项的 kind 都是 i32 ⇒ 值类型由表项决定、不符即编译期报错。
-    //   （迁前手写重载时 int 会隐式转 unsigned、静默换到另一个槽且编译零告警，见 SDS §2.2b。）
-    //   一个函数体只声明一个出参局部量，6 处共用（SDS §2.4）。
-    //   顺序与键名逐字保留：DLAA → Quality → Balanced → Performance → UltraPerformance → UltraQuality。
+    if (v <= 0 && !g_preset_ever_written)
+        return;
+    g_preset_ever_written = true;
+    const int val = (v > 0) ? v : 0;
     NgxGuardResult gr {};
-    ngxguard::set_typed<ngxguard::kParamPresetDLAA>(g_params, v, &gr);
+    ngxguard::set_typed<ngxguard::kParamPresetDLAA>(g_params, val, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, gr);
-    ngxguard::set_typed<ngxguard::kParamPresetQuality>(g_params, v, &gr);
+    ngxguard::set_typed<ngxguard::kParamPresetQuality>(g_params, val, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality, gr);
-    ngxguard::set_typed<ngxguard::kParamPresetBalanced>(g_params, v, &gr);
+    ngxguard::set_typed<ngxguard::kParamPresetBalanced>(g_params, val, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced, gr);
-    ngxguard::set_typed<ngxguard::kParamPresetPerformance>(g_params, v, &gr);
+    ngxguard::set_typed<ngxguard::kParamPresetPerformance>(g_params, val, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance, gr);
-    ngxguard::set_typed<ngxguard::kParamPresetUltraPerformance>(g_params, v, &gr);
+    ngxguard::set_typed<ngxguard::kParamPresetUltraPerformance>(g_params, val, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance, gr);
-    ngxguard::set_typed<ngxguard::kParamPresetUltraQuality>(g_params, v, &gr);
+    ngxguard::set_typed<ngxguard::kParamPresetUltraQuality>(g_params, val, &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality, gr);
 }
 
@@ -3669,7 +3672,7 @@ static CreateFeatureInputKey make_feature_input_key_from(const NgxInstance &inst
     // ★ log_decision=false：失败路径不重复打 pq_select（决策已在 create_feature 里打过），
     //   且区间查询有缓存 ⇒ 这里通常不触发任何 NGX 调用。
     k.perf_quality  = resolve_create_quality(inst.rw, inst.rh, inst.uw, inst.uh, false);
-    k.render_preset = g_render_preset;
+    k.render_preset = g_render_preset.load(std::memory_order_acquire);
     k.create_flags  = ev.flags;
     // 2026-11-13（独立审查第 5 条）：**格式也是 CreateFeature 的输入**，必须进 key。
     //   反例：后缓冲 R10G10B10A2 → R16G16B16A16_FLOAT。两态化后 IsHDR 只由 NgxHdr 决定，
@@ -4080,7 +4083,7 @@ static bool create_feature(NgxInstance &inst, const ffx::FrameInput &in,
     //   从未成功（T-5 的接线前提不成立）=> 直接失败，不空指针崩溃。
     if (g_params == nullptr || ngxprobe::entries().create == nullptr)
     {
-        log_ngx_error(L"ngx_core create_feature ok=0 preset=%d reason=no_params", g_render_preset);
+        log_ngx_error(L"ngx_core create_feature ok=0 preset=%d reason=no_params", g_render_preset.load(std::memory_order_relaxed));
         inst.feature_create_failed = true;
         // 2026-11-13（§5）：**本置位点不记录 key、也不参与 key 变化重试**。
         //   理由：no_params 的根因是 ensure_init 从未成功（g_params/g_create 为空），
@@ -4120,7 +4123,7 @@ static bool create_feature(NgxInstance &inst, const ffx::FrameInput &in,
         {
             // 与 ok=1 行的区别：无 rc= 字段、带 reason=null_resource 与具体缺哪个资源名。
             log_ngx_error(L"ngx_core create_feature ok=0 preset=%d reason=null_resource missing=%hs",
-                          g_render_preset, missing.c_str());
+                          g_render_preset.load(std::memory_order_relaxed), missing.c_str());
             // S-81：同一对象生命周期内永不清锁
             inst.feature_create_failed = true;
             // 2026-11-13（§5）：与 no_params 同一处置 —— **不记录 key、不参与重试**。
@@ -4194,7 +4197,8 @@ static bool create_feature(NgxInstance &inst, const ffx::FrameInput &in,
     set_tex<ngxguard::kParamOutput>(g_params, zc_output_tex(inst, in), &gr);
     NGX_VT_GUARD_LOG(NVSDK_NGX_Parameter_Output, gr);
     // 7. 六个 preset 键（v1 全设同一值）
-    apply_render_preset(g_render_preset);
+    const int cur_preset = g_render_preset.load(std::memory_order_acquire);
+    apply_render_preset(cur_preset);
 
     // 2026-11-24（T3c / S11 同帧闭合）：到这里参数袋已写完（8 处 set_typed +
     //   4 处 set_tex + apply_render_preset 的 6 处）。若**同一帧内**某个守卫已经命中，
@@ -4239,7 +4243,7 @@ static bool create_feature(NgxInstance &inst, const ffx::FrameInput &in,
         *out_rc = static_cast<unsigned int>(rr);
 
     log_ngx_core(blog::Level::Error, L"ngx_core create_feature ok=%d preset=%d rc=0x%X",
-                 rr == NVSDK_NGX_Result_Success ? 1 : 0, g_render_preset, rr);
+                 rr == NVSDK_NGX_Result_Success ? 1 : 0, cur_preset, rr);
     if (rr != NVSDK_NGX_Result_Success)
     {
         inst.feature = nullptr;
@@ -4338,6 +4342,7 @@ static bool create_feature(NgxInstance &inst, const ffx::FrameInput &in,
     //   而且会在 S-81 的锁存路径上留下一个"看着像已建"的假状态。
     inst.feature_flags_bits  = flag_eval.bits;
     inst.feature_flags_valid = true;
+    inst.created_render_preset = cur_preset;
 
     // flags 取证行（3.10.1 第 5 层）。注意：本行与 3.10.2 的配置快照第 3 行
     //   （ngx_core hdr_flag=1 src=ngx_hdr(1) ffx12_hdr=0）是两条不同的行、两套格式串，
@@ -6069,15 +6074,13 @@ DXGI_FORMAT swapchain_format()
 
 void set_render_preset(int v)
 {
-    // §3.13：不在 (0 或 5..15) → 回退 0 并记位。0 的语义是"六个 preset 参数一个都不设"，
-    // 不是"默认预设"（§3.8.3 / T-3 ③）。
-    // ★ P-11：非法值的回退目标从 12 改为 0 —— 与默认值一致，都是"跟随 NGX"。
+    // §3.13：不在 (0 或 5..15) → 回退 0 并记位。0 的语义是"跟随 NGX"。
     if (v == 0 || (v >= 5 && v <= 15))
     {
-        g_render_preset = v;
+        g_render_preset.store(v, std::memory_order_release);
         return;
     }
-    g_render_preset = 0;
+    g_render_preset.store(0, std::memory_order_release);
     g_config_warn |= kWarnPresetInvalid;
 }
 
@@ -6429,10 +6432,14 @@ static StepResult dispatch_step_pool(DispatchContext &c)
     const bool flags_changed = !inst.feature_create_failed &&
                                inst.feature_flags_valid &&
                                (flags_input_bits(want_pq) != inst.feature_flags_bits);
+    // 2026-12-25（OSD DLSS 预设热切换）：复用唯一 feature 重建闸门（遵循 S-81 与 T-19 约束）。
+    const bool preset_changed = !inst.feature_create_failed &&
+                                inst.feature_flags_valid &&
+                                (inst.created_render_preset != g_render_preset.load(std::memory_order_acquire));
     if (in.render_w != inst.rw || in.render_h != inst.rh ||
         in.display_w != inst.dw || in.display_h != inst.dh ||
         cdesc.Format != inst.color_fmt || odesc.Format != inst.output_fmt ||
-        flags_changed || pq_changed)
+        flags_changed || pq_changed || preset_changed)
     {
         // 2026-11-17：异常码改局部量并消费（见 §3.4.0 的「异常码去哪了」）。不进失败计数。
         release_feature_guarded(inst.feature, L"key_changed");

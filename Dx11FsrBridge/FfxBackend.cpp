@@ -790,8 +790,9 @@ bool g_use_pq_chain = true;     // PQ 链开关（2026-12-19 默认开启：仅�
 // g_pq_chain_active 镜像最近一次 ensure_pool 的 pq_linear_active（运行态是否真走 PQ 链），供日志如实输出。
 std::atomic<bool> g_swapchain_hdr { false };
 std::atomic<bool> g_pq_chain_active { false };
-// 后端选择（SDS §3.9A.3(b)）：由桥的 ini 读取点（FbUpscaleBackend 键）经 set_backend() 设置。
-BackendKind g_backend = BackendKind::Native;   // 初值 Native = 改造前行为（REQ-04）
+// 后端选择（SDS §3.9A.3(b)）：由桥的 ini 读取点（FbUpscaleBackend 键）及 OSD 热切换经 set_backend() 设置。
+// 2026-12-25（OSD 超分后端热切换）：改为 atomic 供运行期安全热切换。
+std::atomic<BackendKind> g_backend { BackendKind::Native };   // 初值 Native = 改造前行为（REQ-04）
 
 
 // 读取 D3D12 info queue 消息（诊断；正式版不编译）
@@ -4388,8 +4389,8 @@ bool hdr_input() { return g_hdr_input; }
 bool motion_vectors_jittered() { return g_motion_vectors_jittered; }
 bool depth_inverted() { return g_depth_inverted; }
 
-void set_backend(BackendKind k) { g_backend = k; }
-BackendKind backend() { return g_backend; }
+void set_backend(BackendKind k) { g_backend.store(k, std::memory_order_release); }
+BackendKind backend() { return g_backend.load(std::memory_order_acquire); }
 
 // 进程退出标志的对外入口（g_process_exiting 在匿名命名空间内，此处仅转发）。
 // 由桥的 DllMain(DLL_PROCESS_DETACH, lpReserved != nullptr) 调用。
@@ -5416,7 +5417,7 @@ bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::u
     // 与 g_backend 的存储（同一 TU 的匿名命名空间，FfxBackend.cpp:379）处于同一作用域
     // ⇒ 可直接裸写。若哪天这段被挪到别的 TU，必须改写成
     //   ffx::backend() == ffx::BackendKind::Ngx
-    if (g_backend == BackendKind::Ngx)
+    if (g_backend.load(std::memory_order_acquire) == BackendKind::Ngx)
     {
         // ★ 复刻 native 路径下游（本函数内、分流点之后）的两道判空。不能靠共用：分流后
         //   native 的判空不可达，而这里的失败形态是 return false（fail-open），不是崩溃。
@@ -5706,7 +5707,7 @@ bool zero_copy_enabled()
     // 为什么要求 native + 同步：ngx 后端根本不初始化 D3D12（无 g_d12dev/g_queue）；
     // 异步交叠的 pending 会让游戏在 FFX 真正读这张纹理前就去渲染下一帧（覆写）。
     return g_zero_copy.load(std::memory_order_relaxed) &&
-        g_backend == BackendKind::Native && !g_async_upscale &&
+        g_backend.load(std::memory_order_acquire) == BackendKind::Native && !g_async_upscale &&
         g_d12dev != nullptr && g_queue != nullptr;
 }
 
@@ -5717,7 +5718,7 @@ bool zero_copy_injectable(bool &backend_native, bool &async_overlap)
 {
     // 不取 g_mutex：后端持锁时会 CreateTexture2D 重入桥的创建钩子，同线程取非递归 timed_mutex = 死锁。
     // 也不要求 g_d12dev/g_queue 就绪：纹理创建远早于后端 init，那样会恒 false ⇒ 永不注入。
-    backend_native = g_backend == BackendKind::Native;
+    backend_native = g_backend.load(std::memory_order_acquire) == BackendKind::Native;
     async_overlap = g_async_upscale;
     return backend_native && !async_overlap;
 }

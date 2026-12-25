@@ -90,16 +90,17 @@ static void test_ini_diff_and_comment_preserve()
     CHECK(!has_any_changes(base, cur));
     CHECK(!has_restart_changes(base, cur));
 
-    // 只改 3 个键（2 个 Live + 1 个 Startup）
+    // 改实时热切换项（后端 + DLSS 预设 + FPS 浮窗 + 运动矢量 + 日志），不应触发重启提示
     cur.fb_osd_show_fps = true;
     cur.fb_motion_scale = 1.25f;
     cur.fb_upscale_backend = 2; // ngx
+    cur.ngx_render_preset = 11; // Preset K
     cur.log_level = 3; // debug
     CHECK(has_any_changes(base, cur));
-    CHECK(has_restart_changes(base, cur));
+    CHECK(!has_restart_changes(base, cur));
 
     const auto edits = build_ini_edits(cur, &base);
-    CHECK(edits.size() == 4);
+    CHECK(edits.size() == 5);
 
     const std::string out = update_ini_text(src, edits);
     // 注释与 CRLF 保留，未触碰的高级键 FfxComputeQueue=0 完好无损
@@ -107,9 +108,14 @@ static void test_ini_diff_and_comment_preserve()
     CHECK(out.find("; 尾部注释\r\n") != std::string::npos);
     CHECK(out.find("FfxComputeQueue=0\r\n") != std::string::npos);
     CHECK(out.find("FbUpscaleBackend=ngx\r\n") != std::string::npos);
+    CHECK(out.find("NgxRenderPreset=11\r\n") != std::string::npos);
     CHECK(out.find("FbMotionScale=1.25\r\n") != std::string::npos);
     CHECK(out.find("FbOsdShowFps=1\r\n") != std::string::npos);
     CHECK(out.find("level=debug\r\n") != std::string::npos);
+
+    // 改启动项应触发 has_restart_changes
+    cur.fb_frame_gen = true;
+    CHECK(has_restart_changes(base, cur));
 
     // 缺键追加到 [Dx11FsrBridge] 段尾（在 [Log] 之前）
     const std::size_t p_fps = out.find("FbOsdShowFps=1");

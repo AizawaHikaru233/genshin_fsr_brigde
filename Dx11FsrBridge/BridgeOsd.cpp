@@ -944,7 +944,7 @@ void poll_hotkey_and_tick_locked()
     }
 }
 
-// ---- ImGui 界面绘制（3 页精简结构）----
+// ---- ImGui 单页紧凑界面（按当前激活后端条件显示 FFX / NGX 专属项）----
 
 void help_tooltip(const char *zh, const char *en)
 {
@@ -958,250 +958,222 @@ void help_tooltip(const char *zh, const char *en)
     }
 }
 
-void draw_live_tab()
+void draw_single_page_body()
 {
-    // 1) 运行状态摘要卡片（2 列紧凑表格）
-    ImGui::TextColored(ImVec4(0.32f, 0.72f, 1.00f, 1.00f), "%s",
-                       tr("当前运行状态", "Runtime Status"));
-    if (ImGui::BeginTable("rt_tbl", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_BordersInnerH))
+    const bool is_native = g_rt.backend_is_native;
+    const bool is_ngx = !is_native;
+    const float combo_w = 188.0f * g_panel_scale;
+    bool live_changed = false;
+
+    // 1) 紧凑状态摘要（2 行搞定：分辨率倍率 + 帧生成/低延迟/GPU）
     {
-        ImGui::TableSetupColumn("k", ImGuiTableColumnFlags_WidthFixed, 128.0f * g_panel_scale);
-        ImGui::TableSetupColumn("v", ImGuiTableColumnFlags_WidthStretch);
-
-        auto row = [](const char *k, const std::string &v, ImVec4 col = ImVec4(0.95f, 0.96f, 0.98f, 1.0f))
-        {
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            ImGui::TextDisabled("%s", k);
-            ImGui::TableSetColumnIndex(1);
-            ImGui::TextColored(col, "%s", v.c_str());
-        };
-
-        std::string up = g_rt.backend_label.empty() ? "FFX" : g_rt.backend_label;
-        if (!g_rt.version_label.empty())
-            up += " (" + g_rt.version_label + ")";
-        row(tr("超分后端", "Upscaler"), up);
-
-        char res_buf[96] {};
+        char line1[160] {};
         if (g_rt.render_w > 0 && g_rt.display_w > 0)
         {
             const float ratio = static_cast<float>(g_rt.display_w) / static_cast<float>(g_rt.render_w);
-            std::snprintf(res_buf, sizeof(res_buf), "%ux%u -> %ux%u (%.2fx)",
-                          g_rt.render_w, g_rt.render_h, g_rt.display_w, g_rt.display_h, ratio);
+            std::snprintf(line1, sizeof(line1), "%ux%u -> %ux%u (%.2fx) | %s",
+                          g_rt.render_w, g_rt.render_h, g_rt.display_w, g_rt.display_h, ratio,
+                          g_rt.fg_active
+                              ? (std::string("FG: ") + (g_rt.fg_label.empty() ? "ON" : g_rt.fg_label) +
+                                 (g_rt.separate_ui_active ? " + UI" : "")).c_str()
+                              : "FG: Off");
         }
         else
         {
-            std::snprintf(res_buf, sizeof(res_buf), "%ux%u", g_rt.display_w, g_rt.display_h);
+            std::snprintf(line1, sizeof(line1), "%ux%u | FG: %s",
+                          g_rt.display_w, g_rt.display_h, g_rt.fg_active ? "ON" : "Off");
         }
-        row(tr("渲染 -> 输出", "Render -> Out"), res_buf);
-
-        std::string fg_str = g_rt.fg_active
-                                 ? (std::string(tr("已启用", "Active")) +
-                                    (g_rt.fg_label.empty() ? "" : " (" + g_rt.fg_label + ")") +
-                                    (g_rt.separate_ui_active ? " + UI" : ""))
-                                 : tr("关闭", "Off");
-        row(tr("帧生成", "Frame Gen"), fg_str,
-            g_rt.fg_active ? ImVec4(0.30f, 0.90f, 0.52f, 1.0f) : ImVec4(0.70f, 0.74f, 0.80f, 1.0f));
-
-        row(tr("低延迟", "Low Latency"),
-            g_rt.low_latency_label.empty() ? tr("关闭", "Off") : g_rt.low_latency_label);
-
-        std::string color_str = g_rt.hdr10 ? "HDR10" : "SDR";
-        if (g_rt.pq_active)
-            color_str += " (PQ Linear)";
-        row(tr("色彩管线", "Color"), color_str);
-
-        if (!g_rt.gpu_name.empty())
-            row(tr("显卡", "GPU"), g_rt.gpu_name);
-
-        ImGui::EndTable();
+        ImGui::TextUnformatted(line1);
+        ImGui::TextDisabled("%s: %s | %s",
+                            tr("低延迟", "LL"),
+                            g_rt.low_latency_label.empty() ? tr("关", "Off") : g_rt.low_latency_label.c_str(),
+                            g_rt.gpu_name.empty() ? "-" : g_rt.gpu_name.c_str());
     }
 
-    ImGui::Spacing();
     ImGui::Separator();
-    ImGui::Spacing();
 
-    // 2) 实时画面调节（改完立刻生效）
+    // 2) 超分与画质（全部实时热生效）
     ImGui::TextColored(ImVec4(0.32f, 0.72f, 1.00f, 1.00f), "%s",
-                       tr("实时画面调节（立即生效）", "Live Visual Tuning (Instant)"));
+                       tr("超分与画面（实时生效）", "Upscaling & Visual (Live)"));
 
-    bool changed = false;
-    if (ImGui::Checkbox(tr("名牌防拖影分流 (FbNameplateOverlaySplit)",
-                           "Nameplate Split (FbNameplateOverlaySplit)"),
-                        &g_cfg.fb_nameplate_split))
-        changed = true;
-    help_tooltip("将世界空间 NPC/角色名牌分流到超分/插帧之后合成，消除移动拖影。",
-                 "Splits world-space nameplates from upscaling/FG to eliminate ghosting.");
+    // 超分后端热切换（NGX=OFF 构型仅显示 auto / native）
+    {
+        const char *bk_zh[] = { "自动 (auto)", "FFX / FSR (native)", "NVIDIA DLSS (ngx)" };
+        const char *bk_en[] = { "Auto", "FFX / FSR (native)", "NVIDIA DLSS (ngx)" };
+        const int bk_count = g_rt.ngx_compiled ? 3 : 2;
+        if (g_cfg.fb_upscale_backend >= bk_count)
+            g_cfg.fb_upscale_backend = 0;
+        ImGui::SetNextItemWidth(combo_w);
+        if (ImGui::Combo(tr("超分后端", "Upscaler Backend"), &g_cfg.fb_upscale_backend,
+                         (g_lang == Language::Zh) ? bk_zh : bk_en, bk_count))
+            live_changed = true;
+        help_tooltip("运行期即时切换 FFX (FSR) / NGX (DLSS) 超分后端，无需重启。",
+                     "Hot-switch between FFX (FSR) and NGX (DLSS) at runtime without restart.");
+    }
 
-    ImGui::BeginDisabled(!g_cfg.fb_nameplate_split);
-    if (ImGui::Checkbox(tr("名牌原生高清渲染 (FbNameplateOverlayHiRes)",
-                           "Nameplate HiRes (FbNameplateOverlayHiRes)"),
-                        &g_cfg.fb_nameplate_hires))
-        changed = true;
-    ImGui::EndDisabled();
+    // 仅 NGX (DLSS) 激活时显示：DLSS 预设热切换
+    if (is_ngx)
+    {
+        static constexpr int kPresetVals[7] = { 0, 10, 11, 12, 13, 5, 6 };
+        const char *preset_zh[7] = {
+            "默认 (0 · 跟随 NGX)",
+            "Preset J (10 · Transformer)",
+            "Preset K (11 · Transformer 推荐)",
+            "Preset L (12 · Ultra Perf)",
+            "Preset M (13 · Perf)",
+            "Preset E (5 · 旧版 CNN)",
+            "Preset F (6 · 旧版 CNN)",
+        };
+        const char *preset_en[7] = {
+            "Default (0 · NGX Auto)",
+            "Preset J (10 · Transformer)",
+            "Preset K (11 · Transformer Best)",
+            "Preset L (12 · Ultra Perf)",
+            "Preset M (13 · Perf)",
+            "Preset E (5 · Legacy CNN)",
+            "Preset F (6 · Legacy CNN)",
+        };
+        int cur_idx = 0;
+        for (int i = 0; i < 7; ++i)
+            if (kPresetVals[i] == g_cfg.ngx_render_preset) cur_idx = i;
+        ImGui::SetNextItemWidth(combo_w);
+        if (ImGui::Combo(tr("DLSS 预设", "DLSS Preset"), &cur_idx,
+                         (g_lang == Language::Zh) ? preset_zh : preset_en, 7))
+        {
+            g_cfg.ngx_render_preset = kPresetVals[cur_idx];
+            live_changed = true;
+        }
+        help_tooltip("热重建 DLSS Feature 立即生效。Transformer 推荐 K（画质最佳）或 J（更少拖影）。",
+                     "Hot-rebuilds DLSS feature immediately. K (best quality) or J (less ghosting) recommended.");
+    }
 
-    ImGui::BeginDisabled(!g_rt.backend_is_native);
-    if (ImGui::Checkbox(tr("FFX 非线性输入 (FfxNonLinear)",
-                           "FFX Non-Linear Input (FfxNonLinear)"),
-                        &g_cfg.ffx_non_linear))
-        changed = true;
-    ImGui::EndDisabled();
-    help_tooltip("仅 FFX 后端生效；部分场景可对比线性(0)与非线性(1)的锐度与闪烁。",
-                 "FFX backend only. Compare linear (0) vs non-linear (1) color input.");
+    // 仅 FFX (FSR) 激活时显示：FFX 专属实时控制
+    if (is_native)
+    {
+        if (ImGui::Checkbox(tr("FFX 非线性输入 (FfxNonLinear)", "FFX Non-Linear (FfxNonLinear)"),
+                            &g_cfg.ffx_non_linear))
+            live_changed = true;
+        help_tooltip("仅 FFX 后端生效；可实时对比线性(0)与非线性(1)的锐度与闪烁。",
+                     "FFX backend only. Compare linear (0) vs non-linear (1) input live.");
 
-    if (ImGui::Checkbox(tr("Reactive 动态蒙版 (FbUseReactiveMask)",
-                           "Reactive Mask (FbUseReactiveMask)"),
-                        &g_cfg.fb_use_reactive_mask))
-        changed = true;
+        ImGui::SetNextItemWidth(combo_w);
+        if (ImGui::SliderInt(tr("Anti-Lag 2 限帧", "Anti-Lag 2 Max FPS"),
+                             &g_cfg.ffx_antilag2_max_fps, 0, 360,
+                             g_cfg.ffx_antilag2_max_fps == 0 ? tr("不限 (0)", "Off (0)") : "%d FPS"))
+            live_changed = true;
+    }
 
-    ImGui::SetNextItemWidth(160.0f * g_panel_scale);
-    if (ImGui::SliderFloat(tr("运动矢量强度", "Motion Scale"), &g_cfg.fb_motion_scale, 0.0f, 2.0f, "%.2f"))
-        changed = true;
+    // 共用实时画面项（紧凑同行排版）
+    if (ImGui::Checkbox(tr("名牌防拖影分流", "Nameplate Split"), &g_cfg.fb_nameplate_split))
+        live_changed = true;
     ImGui::SameLine();
-    if (ImGui::SmallButton(tr("重置##ms", "Reset##ms")))
+    ImGui::BeginDisabled(!g_cfg.fb_nameplate_split);
+    if (ImGui::Checkbox(tr("原生高清", "HiRes"), &g_cfg.fb_nameplate_hires))
+        live_changed = true;
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Checkbox(tr("Reactive 蒙版", "Reactive"), &g_cfg.fb_use_reactive_mask))
+        live_changed = true;
+
+    ImGui::SetNextItemWidth(combo_w);
+    if (ImGui::SliderFloat(tr("运动矢量强度", "Motion Scale"), &g_cfg.fb_motion_scale, 0.0f, 2.0f, "%.2f"))
+        live_changed = true;
+    ImGui::SameLine();
+    if (ImGui::SmallButton(tr("1.0##ms", "1.0##ms")))
     {
         g_cfg.fb_motion_scale = 1.0f;
-        changed = true;
+        live_changed = true;
     }
 
-    ImGui::SetNextItemWidth(160.0f * g_panel_scale);
-    if (ImGui::SliderInt(tr("Anti-Lag 2 限帧 (0=不限)", "Anti-Lag 2 Max FPS"),
-                         &g_cfg.ffx_antilag2_max_fps, 0, 360))
-        changed = true;
-
-    ImGui::Spacing();
     ImGui::Separator();
+
+    // 3) 性能曲线与常驻 FPS 小浮窗（紧凑同页）
+    {
+        const double fps_now = g_fps.fps_instant();
+        const double fps_avg = g_fps.fps_avg();
+        const double fps_low = g_fps.fps_1pct_low();
+        const double ft_now = g_fps.frame_ms_latest();
+        ImGui::Text("FPS: %.1f  |  %s: %.1f  |  1%%L: %.1f  |  %.2f ms",
+                    fps_now, tr("均", "Avg"), fps_avg, fps_low, ft_now);
+
+        float samples[FpsTracker::kGraphPoints] {};
+        g_fps.graph_ms(samples);
+        float max_ms = 20.0f;
+        for (float v : samples)
+            if (v > max_ms) max_ms = v;
+        max_ms = std::min(max_ms * 1.15f, 80.0f);
+        ImGui::PlotLines("##ft_plot", samples, static_cast<int>(FpsTracker::kGraphPoints), 0,
+                         nullptr, 0.0f, max_ms, ImVec2(-1.0f, 44.0f * g_panel_scale));
+
+        if (ImGui::Checkbox(tr("常驻 FPS 浮窗", "FPS Overlay"), &g_cfg.fb_osd_show_fps))
+            live_changed = true;
+        ImGui::SameLine();
+        ImGui::Checkbox(tr("精简", "Compact"), &g_fps_compact);
+        ImGui::SameLine();
+        const char *corner_zh[] = { "自动", "左上", "右上", "左下", "右下" };
+        const char *corner_en[] = { "Auto", "TL", "TR", "BL", "BR" };
+        ImGui::SetNextItemWidth(76.0f * g_panel_scale);
+        if (ImGui::Combo("##fps_corner", &g_cfg.fb_osd_fps_corner,
+                         (g_lang == Language::Zh) ? corner_zh : corner_en, 5))
+            live_changed = true;
+    }
+
     ImGui::Spacing();
 
-    // 3) 常驻 FPS 小浮窗设置（立即生效）
-    ImGui::TextColored(ImVec4(0.32f, 0.72f, 1.00f, 1.00f), "%s",
-                       tr("性能小浮窗（FPS Overlay）", "FPS Mini Overlay"));
+    // 4) 启动配置（可折叠，默认收起，保持主视图一页清爽；展开后同样按后端条件显示）
+    if (ImGui::CollapsingHeader(tr("启动配置（保存后重启游戏生效）###StartupSec",
+                                   "Startup Config (Save & Restart)###StartupSec")))
+    {
+        const char *fg_bk_zh[] = { "跟随超分 (auto)", "FFX FG (native)", "DLSS-G (ngx)" };
+        const char *fg_bk_en[] = { "Follow (auto)", "FFX FG (native)", "DLSS-G (ngx)" };
+        const char *dlssg_items[] = { "2x", "3x", "4x", "5x", "6x", "dynamic" };
+        const char *ll_zh[] = { "关闭 (off)", "开启 (on)", "Boost (boost)" };
+        const char *ll_en[] = { "Off", "On", "Boost" };
+        const char *ll_bk_zh[] = { "按显卡自动", "Anti-Lag 2", "Reflex" };
+        const char *ll_bk_en[] = { "Auto", "Anti-Lag 2", "Reflex" };
+        const char *log_zh[] = { "关闭", "Error", "Info", "Debug", "Trace" };
+        const char *log_en[] = { "Off", "Error", "Info", "Debug", "Trace" };
 
-    if (ImGui::Checkbox(tr("显示常驻 FPS 浮窗 (FbOsdShowFps)",
-                           "Show FPS Overlay (FbOsdShowFps)"),
-                        &g_cfg.fb_osd_show_fps))
-        changed = true;
+        ImGui::Checkbox(tr("超分总开关 (FbUpscale)", "Upscale Master"), &g_cfg.fb_upscale);
+        ImGui::SameLine();
+        ImGui::Checkbox(tr("帧生成 (FbFrameGen)", "Frame Gen"), &g_cfg.fb_frame_gen);
 
-    const char *corner_zh[] = { "自动避让 (auto)", "左上 (1)", "右上 (2)", "左下 (3)", "右下 (4)" };
-    const char *corner_en[] = { "Auto", "Top-Left (1)", "Top-Right (2)", "Bottom-Left (3)", "Bottom-Right (4)" };
-    ImGui::SetNextItemWidth(160.0f * g_panel_scale);
-    if (ImGui::Combo(tr("浮窗位置", "Corner"), &g_cfg.fb_osd_fps_corner,
-                     (g_lang == Language::Zh) ? corner_zh : corner_en, 5))
-        changed = true;
+        ImGui::SetNextItemWidth(combo_w);
+        ImGui::Combo(tr("帧生成后端", "FG Backend"), &g_cfg.fb_frame_gen_backend,
+                     (g_lang == Language::Zh) ? fg_bk_zh : fg_bk_en, 3);
 
-    ImGui::Checkbox(tr("精简单行模式（隐藏帧时间曲线）", "Compact Mode (Hide Graph)"), &g_fps_compact);
+        // 仅 NGX 激活时显示 DLSS-G 倍率；仅 FFX 激活时显示 FFX HUD-less 独立 UI
+        if (is_ngx)
+        {
+            ImGui::SetNextItemWidth(combo_w);
+            ImGui::Combo(tr("DLSS-G 倍率", "DLSS-G Mode"), &g_cfg.ngx_dlssg_mode, dlssg_items, 6);
+        }
+        if (is_native)
+        {
+            ImGui::Checkbox(tr("FFX 独立 UI 通道 (FfxFrameGenHudless)",
+                               "FFX Separate UI (FfxFrameGenHudless)"),
+                            &g_cfg.ffx_frame_gen_hudless);
+        }
 
-    if (changed)
+        ImGui::SetNextItemWidth(combo_w);
+        ImGui::Combo(tr("低延迟模式", "Low Latency"), &g_cfg.fb_low_latency,
+                     (g_lang == Language::Zh) ? ll_zh : ll_en, 3);
+        ImGui::SetNextItemWidth(combo_w);
+        ImGui::Combo(tr("低延迟后端", "LL Backend"), &g_cfg.fb_low_latency_backend,
+                     (g_lang == Language::Zh) ? ll_bk_zh : ll_bk_en, 3);
+
+        ImGui::Checkbox(tr("HDR10 PQ 链", "HDR10 PQ Chain"), &g_cfg.fb_pq_chain);
+        ImGui::SameLine();
+        ImGui::Checkbox(tr("透明抖动修复", "Transparent Jitter"), &g_cfg.fb_transparent_jitter);
+
+        ImGui::SetNextItemWidth(combo_w);
+        if (ImGui::Combo(tr("日志等级 (实时)", "Log Level (Live)"), &g_cfg.log_level,
+                         (g_lang == Language::Zh) ? log_zh : log_en, 5))
+            live_changed = true;
+    }
+
+    if (live_changed)
         apply_live_cb_locked();
-}
-
-void draw_config_tab()
-{
-    ImGui::TextColored(ImVec4(0.98f, 0.78f, 0.24f, 1.00f), "%s",
-                       tr("提示：本页配置需点击底部「保存到 INI」并重启游戏后生效。",
-                          "Note: Click 'Save INI' below and restart the game to apply."));
-    ImGui::Spacing();
-
-    const char *bk_zh[] = { "自动 (auto)", "FFX / FSR (native)", "NVIDIA DLSS (ngx)" };
-    const char *bk_en[] = { "Auto", "FFX / FSR (native)", "NVIDIA DLSS (ngx)" };
-    const char *fg_bk_zh[] = { "跟随超分 (auto)", "FFX Frame Gen (native)", "NVIDIA DLSS-G (ngx)" };
-    const char *fg_bk_en[] = { "Follow Upscaler (auto)", "FFX Frame Gen (native)", "NVIDIA DLSS-G (ngx)" };
-    const char *dlssg_items[] = { "2x", "3x", "4x", "5x", "6x", "dynamic" };
-    const char *ll_zh[] = { "关闭 (off)", "开启 (on)", "开启 + Boost (boost)" };
-    const char *ll_en[] = { "Off", "On", "Boost (Reflex)" };
-    const char *ll_bk_zh[] = { "按显卡自动 (auto)", "AMD Anti-Lag 2 (native)", "NVIDIA Reflex (ngx)" };
-    const char *ll_bk_en[] = { "Auto by GPU", "AMD Anti-Lag 2 (native)", "NVIDIA Reflex (ngx)" };
-    const char *log_zh[] = { "关闭 (off)", "仅错误 (error)", "常规 (info)", "调试 (debug)", "追踪 (trace)" };
-    const char *log_en[] = { "Off", "Error", "Info", "Debug", "Trace" };
-
-    const float combo_w = 185.0f * g_panel_scale;
-
-    ImGui::TextColored(ImVec4(0.32f, 0.72f, 1.00f, 1.00f), "%s",
-                       tr("超分与帧生成", "Upscaling & Frame Generation"));
-    ImGui::Checkbox(tr("启用超分 (FbUpscale)", "Enable Upscaling (FbUpscale)"), &g_cfg.fb_upscale);
-    ImGui::SetNextItemWidth(combo_w);
-    ImGui::Combo(tr("超分后端", "Upscaler Backend"), &g_cfg.fb_upscale_backend,
-                 (g_lang == Language::Zh) ? bk_zh : bk_en, 3);
-
-    ImGui::Checkbox(tr("启用帧生成 (FbFrameGen)", "Enable Frame Gen (FbFrameGen)"), &g_cfg.fb_frame_gen);
-    ImGui::SetNextItemWidth(combo_w);
-    ImGui::Combo(tr("帧生成后端", "Frame Gen Backend"), &g_cfg.fb_frame_gen_backend,
-                 (g_lang == Language::Zh) ? fg_bk_zh : fg_bk_en, 3);
-    ImGui::SetNextItemWidth(combo_w);
-    ImGui::Combo(tr("DLSS-G 倍率", "DLSS-G Mode"), &g_cfg.ngx_dlssg_mode, dlssg_items, 6);
-    ImGui::Checkbox(tr("FFX 帧生成 HUD-less 独立 UI (FfxFrameGenHudless)",
-                       "FFX FG HUD-less Separate UI"),
-                    &g_cfg.ffx_frame_gen_hudless);
-
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    ImGui::TextColored(ImVec4(0.32f, 0.72f, 1.00f, 1.00f), "%s",
-                       tr("低延迟与色彩管线", "Low Latency & Color"));
-    ImGui::SetNextItemWidth(combo_w);
-    ImGui::Combo(tr("低延迟模式", "Low Latency Mode"), &g_cfg.fb_low_latency,
-                 (g_lang == Language::Zh) ? ll_zh : ll_en, 3);
-    ImGui::SetNextItemWidth(combo_w);
-    ImGui::Combo(tr("低延迟后端", "Low Latency Backend"), &g_cfg.fb_low_latency_backend,
-                 (g_lang == Language::Zh) ? ll_bk_zh : ll_bk_en, 3);
-    ImGui::Checkbox(tr("HDR10 PQ 线性链 (FbPqChain)", "HDR10 PQ Linear Chain (FbPqChain)"),
-                    &g_cfg.fb_pq_chain);
-    ImGui::Checkbox(tr("透明物件抖动修复 (FbTransparentJitter)", "Transparent Jitter Fix"),
-                    &g_cfg.fb_transparent_jitter);
-
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    ImGui::TextColored(ImVec4(0.32f, 0.72f, 1.00f, 1.00f), "%s",
-                       tr("日志（立即生效）", "Logging (Instant)"));
-    ImGui::SetNextItemWidth(combo_w);
-    if (ImGui::Combo(tr("日志等级", "Log Level"), &g_cfg.log_level,
-                     (g_lang == Language::Zh) ? log_zh : log_en, 5))
-        apply_live_cb_locked();
-}
-
-void draw_perf_tab()
-{
-    const double fps_now = g_fps.fps_instant();
-    const double fps_avg = g_fps.fps_avg();
-    const double fps_low = g_fps.fps_1pct_low();
-    const double ft_now = g_fps.frame_ms_latest();
-
-    ImGui::TextColored(ImVec4(0.32f, 0.72f, 1.00f, 1.00f), "%s",
-                       tr("帧率与帧时间统计", "Frame Rate & Frame Time"));
-    ImGui::Text("FPS: %.1f   |   %s: %.1f   |   1%% Low: %.1f",
-                fps_now, tr("平均", "Avg"), fps_avg, fps_low);
-    ImGui::Text("%s: %.2f ms   (%s: %.2f ms)",
-                tr("当前帧时间", "Frame Time"), ft_now,
-                tr("均值", "Avg"), g_fps.frame_ms_avg());
-
-    ImGui::Spacing();
-    float samples[FpsTracker::kGraphPoints] {};
-    g_fps.graph_ms(samples);
-    float max_ms = 20.0f;
-    for (float v : samples)
-        if (v > max_ms) max_ms = v;
-    max_ms = std::min(max_ms * 1.15f, 100.0f);
-
-    char overlay_txt[48] {};
-    std::snprintf(overlay_txt, sizeof(overlay_txt), "%.2f ms (max %.1f)", ft_now, max_ms);
-    ImGui::PlotLines("##ft_plot", samples, static_cast<int>(FpsTracker::kGraphPoints), 0,
-                     overlay_txt, 0.0f, max_ms, ImVec2(-1.0f, 110.0f * g_panel_scale));
-
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    ImGui::TextColored(ImVec4(0.32f, 0.72f, 1.00f, 1.00f), "%s",
-                       tr("共存与环境信息", "Environment"));
-    ImGui::Text("Bridge: v%s", g_rt.bridge_version.empty() ? "-" : g_rt.bridge_version.c_str());
-    ImGui::Text("OptiScaler: %s",
-                g_rt.optiscaler_present
-                    ? tr("已检测到（自动右侧避让）", "Detected (Right-docked)")
-                    : tr("未检测到（居中模式）", "Not detected (Centered)"));
-    ImGui::Text("ReShade: %s", g_rt.reshade_present ? tr("已加载", "Loaded") : tr("未加载", "Off"));
 }
 
 void build_menu_window_locked(std::uint32_t width, std::uint32_t height)
@@ -1210,14 +1182,15 @@ void build_menu_window_locked(std::uint32_t width, std::uint32_t height)
     {
         const Rect init_r = compute_initial_panel_rect(
             width, height, g_panel_scale,
-            g_optiscaler_present.load(std::memory_order_acquire));
+            g_optiscaler_present.load(std::memory_order_acquire),
+            450.0f, 520.0f);
         ImGui::SetNextWindowPos(ImVec2(init_r.x, init_r.y), ImGuiCond_Always);
         ImGui::SetNextWindowSize(ImVec2(init_r.w, init_r.h), ImGuiCond_Always);
         g_need_initial_place = false;
     }
 
     ImGui::SetNextWindowSizeConstraints(
-        ImVec2(380.0f * g_panel_scale, 360.0f * g_panel_scale),
+        ImVec2(380.0f * g_panel_scale, 340.0f * g_panel_scale),
         ImVec2(static_cast<float>(width) - 24.0f, static_cast<float>(height) - 24.0f));
 
     std::string title = "Dx11FsrBridge";
@@ -1234,14 +1207,17 @@ void build_menu_window_locked(std::uint32_t width, std::uint32_t height)
         g_last_panel_rect = Rect { wp.x, wp.y, ws.x, ws.y };
 
         // 顶部摘要条 + 语言切换按钮
+        std::string bk = g_rt.backend_label.empty() ? "FFX" : g_rt.backend_label;
+        if (g_rt.backend_is_native && !g_rt.version_label.empty())
+            bk += " " + g_rt.version_label;
         char badge[160] {};
         std::snprintf(badge, sizeof(badge), "%s | %s | %.0f FPS",
-                      g_rt.backend_label.empty() ? "FFX" : g_rt.backend_label.c_str(),
+                      bk.c_str(),
                       g_rt.hdr10 ? (g_rt.pq_active ? "HDR10 PQ" : "HDR10") : "SDR",
                       g_fps.fps_instant());
         ImGui::TextColored(ImVec4(0.30f, 0.90f, 0.52f, 1.0f), "%s", badge);
         ImGui::SameLine();
-        const float lang_btn_w = 56.0f * g_panel_scale;
+        const float lang_btn_w = 52.0f * g_panel_scale;
         const float avail = ImGui::GetContentRegionAvail().x;
         if (avail > lang_btn_w)
             ImGui::SetCursorPosX(ImGui::GetCursorPosX() + avail - lang_btn_w);
@@ -1250,29 +1226,11 @@ void build_menu_window_locked(std::uint32_t width, std::uint32_t height)
 
         ImGui::Separator();
 
-        // 中部可滚动标签页区域（给底部保存栏留 38*scale 空间）
-        const float footer_h = 38.0f * g_panel_scale;
+        // 中部单页可滚动区域（给底部保存栏留 36*scale 空间）
+        const float footer_h = 36.0f * g_panel_scale;
         if (ImGui::BeginChild("##osd_body", ImVec2(0.0f, -footer_h), false))
         {
-            if (ImGui::BeginTabBar("##osd_tabs"))
-            {
-                if (ImGui::BeginTabItem(tr("实时控制", "Live")))
-                {
-                    draw_live_tab();
-                    ImGui::EndTabItem();
-                }
-                if (ImGui::BeginTabItem(tr("启动配置", "Config")))
-                {
-                    draw_config_tab();
-                    ImGui::EndTabItem();
-                }
-                if (ImGui::BeginTabItem(tr("性能", "Perf")))
-                {
-                    draw_perf_tab();
-                    ImGui::EndTabItem();
-                }
-                ImGui::EndTabBar();
-            }
+            draw_single_page_body();
         }
         ImGui::EndChild();
 

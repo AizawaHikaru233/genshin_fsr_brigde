@@ -617,7 +617,8 @@ unsigned long long g_app_id = 1337ull;
 std::vector<std::wstring> g_feature_dirs;
 int g_hdr_mode = 0;
 std::atomic<unsigned> g_swapchain_hdr_state { 0 }; // 0=unknown, 1=SDR, 2=HDR
-int g_render_preset = 0;
+std::atomic<int> g_render_preset { 0 };
+bool g_preset_ever_written = false;
 bool g_set_frame_time_delta = true;
 bool g_use_reactive = false;
 float g_depth_scale = 1.0f;
@@ -747,6 +748,7 @@ struct Ngx12Instance
     std::uint64_t last_fail_tick_ms = 0;
     std::uint32_t feature_flags = 0;
     bool feature_flags_valid = false;
+    int created_render_preset = 0;
     bool pool_share_failed = false;
     std::uint64_t pool_epoch = 0;
     std::uint64_t frame_count = 0;
@@ -2184,14 +2186,17 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
     // 2026-12-20（DLSS 超分指示器垂直翻转）：原神离屏 RT 相对 SwapChain BackBuffer 上下镜像，
     // 不设此键时 DLSS 超分调试指示器倒立在屏幕左上角（实机截图证据）。
     params_ok &= set_i32(g_params, NVSDK_NGX_Parameter_DLSS_Indicator_Invert_Y_Axis, 1);
-    if (g_render_preset > 0)
+    const int cur_preset = g_render_preset.load(std::memory_order_acquire);
+    if (cur_preset > 0 || g_preset_ever_written)
     {
-        params_ok &= set_i32(g_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, g_render_preset);
-        params_ok &= set_i32(g_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality, g_render_preset);
-        params_ok &= set_i32(g_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced, g_render_preset);
-        params_ok &= set_i32(g_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance, g_render_preset);
-        params_ok &= set_i32(g_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance, g_render_preset);
-        params_ok &= set_i32(g_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality, g_render_preset);
+        g_preset_ever_written = true;
+        const int pv = (cur_preset > 0) ? cur_preset : 0;
+        params_ok &= set_i32(g_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, pv);
+        params_ok &= set_i32(g_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality, pv);
+        params_ok &= set_i32(g_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced, pv);
+        params_ok &= set_i32(g_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance, pv);
+        params_ok &= set_i32(g_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance, pv);
+        params_ok &= set_i32(g_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality, pv);
     }
     if (!params_ok || g_param_guard_tripped.load(std::memory_order_relaxed))
     {
@@ -2336,6 +2341,7 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
     g_inst.last_fail_tick_ms = 0;
     g_inst.feature_flags = flags;
     g_inst.feature_flags_valid = true;
+    g_inst.created_render_preset = cur_preset;
     g_inst.pool_valid = true;
     ++g_inst.pool_epoch;
     update_dlssg_snapshot(true, false);
@@ -2683,7 +2689,7 @@ void set_swapchain_hdr(bool hdr)
 
 void set_render_preset(int v)
 {
-    g_render_preset = clamp_render_preset(v);
+    g_render_preset.store(clamp_render_preset(v), std::memory_order_release);
 }
 
 void set_frame_time_delta(bool on)
@@ -3032,8 +3038,11 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
     const bool key_rebuild_needed =
         !g_cross_key_reuse && g_inst.feature != nullptr &&
         g_inst.last_instance_key != instance_key;
+    const bool preset_changed =
+        g_inst.feature != nullptr &&
+        g_inst.created_render_preset != g_render_preset.load(std::memory_order_acquire);
 
-    if (g_inst.feature == nullptr || pool_changed || flags_changed || key_rebuild_needed)
+    if (g_inst.feature == nullptr || pool_changed || flags_changed || key_rebuild_needed || preset_changed)
     {
         const bool retry_ok = should_retry_create(
             g_inst.feature_failed, g_inst.feature_fail_retryable,
