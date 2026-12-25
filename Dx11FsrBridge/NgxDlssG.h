@@ -1789,6 +1789,54 @@ inline bool repair_cloth_depth_decide_pixel(float cur_depth, bool reactive_high,
     return true;
 }
 
+// 2026-12-25（DLSS-G 融合 cloth_apply + dequant_mv，[32,8,1] 4px/thread 合并访存）：
+// 线程组 x 方向覆盖 32*4 = 128 列、y 方向覆盖 8 行；与独立 kClothDepthApplyHlsl 及
+// 融合 kClothApplyDequantMvHlsl 共用同一派发组数计算与 80 字节常量缓冲布局（零 D3D/Win32/SL 依赖）。
+struct ClothApplyDispatchGroups
+{
+    std::uint32_t gx = 0;
+    std::uint32_t gy = 0;
+    bool valid = false;
+};
+
+inline ClothApplyDispatchGroups compute_cloth_apply_dispatch_groups(std::uint32_t w,
+                                                                    std::uint32_t h) noexcept
+{
+    ClothApplyDispatchGroups out {};
+    if (w == 0u || h == 0u || w > 65535u * 4u || h > 65535u * 4u)
+        return out;
+    out.gx = (w + 127u) / 128u;
+    out.gy = (h + 7u) / 8u;
+    out.valid = true;
+    return out;
+}
+
+struct alignas(16) ClothApplyDequantCb
+{
+    float clip_to_prev_clip[16] {};
+    std::uint32_t max_radius_sq = 0;
+    std::uint32_t pad0 = 0;
+    std::uint32_t pad1 = 0;
+    std::uint32_t pad2 = 0;
+};
+static_assert(sizeof(ClothApplyDequantCb) == 80u, "ClothApplyDequantCb must be 80 bytes");
+
+inline ClothApplyDequantCb pack_cloth_apply_dequant_cb(const float clip_to_prev_clip[16],
+                                                       std::uint32_t max_radius_sq) noexcept
+{
+    ClothApplyDequantCb cb {};
+    if (clip_to_prev_clip != nullptr)
+    {
+        for (int i = 0; i < 16; ++i)
+            cb.clip_to_prev_clip[i] = clip_to_prev_clip[i];
+    }
+    cb.max_radius_sq = max_radius_sq;
+    cb.pad0 = 0u;
+    cb.pad1 = 0u;
+    cb.pad2 = 0u;
+    return cb;
+}
+
 // 2026-12-24（重叠期 passthrough 输出备选）：多实例重叠期非接管实例的 passthrough 输出纹理
 // 只需作为同一 Present 帧内的可接受备选，不跨帧持久；固定 4 槽避免无界增长/堆分配，
 // 定义在 NGX+DLSSG 开关之外，供全构型纯逻辑单测直接覆盖。

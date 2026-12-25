@@ -2410,6 +2410,70 @@ void test_cloth_depth_repair_pure_logic()
                                               true, 1u, 1936u, 0.05f, out));
         CHECK(near_eq(out, 0.05f));
     }
+
+    // 2026-12-25：compute_cloth_apply_dispatch_groups 边界（[32,8,1] 每线程 4px，x 组宽 128）。
+    {
+        CHECK(!compute_cloth_apply_dispatch_groups(0u, 1080u).valid);
+        CHECK(!compute_cloth_apply_dispatch_groups(1920u, 0u).valid);
+        CHECK(!compute_cloth_apply_dispatch_groups(65535u * 4u + 1u, 1080u).valid);
+        CHECK(!compute_cloth_apply_dispatch_groups(1920u, 65535u * 4u + 1u).valid);
+
+        const ClothApplyDispatchGroups g1 = compute_cloth_apply_dispatch_groups(1u, 1u);
+        CHECK(g1.valid);
+        CHECK_EQ(g1.gx, 1u);
+        CHECK_EQ(g1.gy, 1u);
+
+        const ClothApplyDispatchGroups g128 = compute_cloth_apply_dispatch_groups(128u, 8u);
+        CHECK(g128.valid);
+        CHECK_EQ(g128.gx, 1u);
+        CHECK_EQ(g128.gy, 1u);
+
+        const ClothApplyDispatchGroups g129 = compute_cloth_apply_dispatch_groups(129u, 9u);
+        CHECK(g129.valid);
+        CHECK_EQ(g129.gx, 2u);
+        CHECK_EQ(g129.gy, 2u);
+
+        const ClothApplyDispatchGroups g1080 = compute_cloth_apply_dispatch_groups(1920u, 1080u);
+        CHECK(g1080.valid);
+        CHECK_EQ(g1080.gx, 15u);
+        CHECK_EQ(g1080.gy, 135u);
+
+        const ClothApplyDispatchGroups g4k = compute_cloth_apply_dispatch_groups(3840u, 2160u);
+        CHECK(g4k.valid);
+        CHECK_EQ(g4k.gx, 30u);
+        CHECK_EQ(g4k.gy, 270u);
+
+        const ClothApplyDispatchGroups gmax =
+            compute_cloth_apply_dispatch_groups(65535u * 4u, 65535u * 4u);
+        CHECK(gmax.valid);
+        CHECK_EQ(gmax.gx, 2048u);
+        CHECK_EQ(gmax.gy, 32768u);
+    }
+
+    // 2026-12-25：pack_cloth_apply_dequant_cb 布局、对齐、逐元素复制与 nullptr 防护。
+    {
+        CHECK_EQ(sizeof(ClothApplyDequantCb), 80u);
+        CHECK_EQ(alignof(ClothApplyDequantCb), 16u);
+
+        float mat[16] {};
+        for (int i = 0; i < 16; ++i)
+            mat[i] = static_cast<float>(i) * 0.25f - 1.5f;
+        const ClothApplyDequantCb cb = pack_cloth_apply_dequant_cb(mat, 1936u);
+        for (int i = 0; i < 16; ++i)
+            CHECK(cb.clip_to_prev_clip[i] == mat[i]);
+        CHECK_EQ(cb.max_radius_sq, 1936u);
+        CHECK_EQ(cb.pad0, 0u);
+        CHECK_EQ(cb.pad1, 0u);
+        CHECK_EQ(cb.pad2, 0u);
+
+        const ClothApplyDequantCb cb_null = pack_cloth_apply_dequant_cb(nullptr, 576u);
+        for (int i = 0; i < 16; ++i)
+            CHECK(cb_null.clip_to_prev_clip[i] == 0.0f);
+        CHECK_EQ(cb_null.max_radius_sq, 576u);
+        CHECK_EQ(cb_null.pad0, 0u);
+        CHECK_EQ(cb_null.pad1, 0u);
+        CHECK_EQ(cb_null.pad2, 0u);
+    }
 }
 
 // 2026-12-23（P1 多实例活性改用 Present 帧级 + 同帧次序交棒）：纯函数判据边界全覆盖。
