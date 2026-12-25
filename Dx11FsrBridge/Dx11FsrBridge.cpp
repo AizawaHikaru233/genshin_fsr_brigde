@@ -1091,6 +1091,66 @@ static bool file_exists_w(const std::filesystem::path &p) noexcept
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
+// 2026-12-25（Fix 中文路径 err=126）：GetPrivateProfileStringW 对无 BOM UTF-8 ini 按系统 ANSI(GBK) 解码，
+// 会把含中文的路径（如 原神解帧FSR插件包）解成乱码导致 LoadLibraryW err=126 每帧重编全部 CS 严重卡顿。
+// 对路径键直接按 UTF-8 读取 ini 原文，完整保留中文路径。
+static std::wstring read_ini_utf8_path(const std::filesystem::path &ini_path,
+                                       std::string_view section,
+                                       std::string_view key)
+{
+    HANDLE h = CreateFileW(ini_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return {};
+    LARGE_INTEGER sz {};
+    std::string content;
+    if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart < 4 * 1024 * 1024)
+    {
+        content.resize(static_cast<std::size_t>(sz.QuadPart));
+        DWORD read = 0;
+        if (ReadFile(h, content.data(), static_cast<DWORD>(content.size()), &read, nullptr))
+            content.resize(read);
+        else
+            content.clear();
+    }
+    CloseHandle(h);
+    if (content.size() >= 3 &&
+        static_cast<unsigned char>(content[0]) == 0xEF &&
+        static_cast<unsigned char>(content[1]) == 0xBB &&
+        static_cast<unsigned char>(content[2]) == 0xBF)
+    {
+        content.erase(0, 3);
+    }
+
+    bool in_sec = false;
+    std::size_t pos = 0;
+    while (pos <= content.size())
+    {
+        const std::size_t end = content.find('\n', pos);
+        std::string_view line = (end == std::string::npos)
+                                    ? std::string_view(content).substr(pos)
+                                    : std::string_view(content).substr(pos, end - pos);
+        std::string_view sec_name {};
+        if (bridge_osd_logic::parse_section_header(line, sec_name))
+        {
+            in_sec = bridge_osd_logic::ascii_ieq(sec_name, section);
+        }
+        else if (in_sec)
+        {
+            std::string_view k {}, v {};
+            if (bridge_osd_logic::parse_key_line(line, k, v) &&
+                bridge_osd_logic::ascii_ieq(k, key))
+            {
+                return utf8_path_to_wide(std::string(v));
+            }
+        }
+        if (end == std::string::npos)
+            break;
+        pos = end + 1;
+    }
+    return {};
+}
+
 // 2026-12-25（OSD FFX SDK 三来源智能识别）：
 //   扫描 ① AMD 驱动内置（amdxcffx64.dll + amd_fidelityfx_loader_dx12.dll）、
 //   ② payload/AMD、③ 当前启用的 OptiScaler 目录中的 FFX 超分与帧生成 SDK。
@@ -3102,19 +3162,26 @@ void load_config()
     g_config.ffx_sharpness_percent = static_cast<std::uint32_t>(std::clamp<INT>(
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"FfxSharpnessPercent", 0, config_path.c_str()), 0, 100));
     {
-        wchar_t buf[520] {};
-        GetPrivateProfileStringW(L"Dx11FsrBridge", L"FfxDllPath", L"", buf,
-                                 static_cast<DWORD>(std::size(buf)), config_path.c_str());
-        g_config.ffx_dll_path_raw = buf;
-        g_config.ffx_dll_path = buf;
-        if (g_config.ffx_dll_path.empty())
-            g_config.ffx_dll_path = g_module_dir.parent_path() / L"AMD" / L"amd_fidelityfx_upscaler_dx12.dll";
+        g_config.ffx_dll_path_raw = read_ini_utf8_path(config_path, "Dx11FsrBridge", "FfxDllPath");
+        g_config.ffx_dll_path = g_config.ffx_dll_path_raw;
+        const std::filesystem::path default_ffx_dll =
+            g_module_dir.parent_path() / L"AMD" / L"amd_fidelityfx_upscaler_dx12.dll";
+        if (g_config.ffx_dll_path.empty() || !file_exists_w(g_config.ffx_dll_path))
+        {
+            if (!g_config.ffx_dll_path.empty())
+                g_config.logging.pending_warnings.emplace_back(
+                    "ffx_dll_path config_warn reason=missing_fallback_default");
+            g_config.ffx_dll_path = default_ffx_dll.wstring();
+        }
         ffx::set_sdk_dll_path(g_config.ffx_dll_path.c_str());
 
-        wchar_t fg_buf[520] {};
-        GetPrivateProfileStringW(L"Dx11FsrBridge", L"FfxFgDllPath", L"", fg_buf,
-                                 static_cast<DWORD>(std::size(fg_buf)), config_path.c_str());
-        g_config.ffx_fg_dll_path = fg_buf;
+        g_config.ffx_fg_dll_path = read_ini_utf8_path(config_path, "Dx11FsrBridge", "FfxFgDllPath");
+        if (!g_config.ffx_fg_dll_path.empty() && !file_exists_w(g_config.ffx_fg_dll_path))
+        {
+            g_config.logging.pending_warnings.emplace_back(
+                "ffx_fg_dll_path config_warn reason=missing_fallback_auto");
+            g_config.ffx_fg_dll_path.clear();
+        }
     }
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     // 【诊断】`FbFailClosed`：源码注释即"禁止回退原生（测试/故障显式暴露）"——
