@@ -3022,6 +3022,41 @@ MrtOut main(float4 pos : SV_Position)
                 return !m_torn_down.load(std::memory_order_acquire) && m_ffx_fg_mode;
             }
 
+            // 2026-12-26（FFX FG 版本热切换）：排空异步呈现线程并销毁旧 FG 上下文，
+            // 下一次 Present 时按新目标版本（ffxOverrideVersion）自动重建，免重启。
+            bool switch_fg_version_live(const char *version_name) noexcept
+            {
+                if (version_name == nullptr || version_name[0] == '\0')
+                    return false;
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (m_torn_down.load(std::memory_order_acquire) || !m_ffx_fg_mode)
+                    return false;
+                if (m_fg_active_version == version_name && m_fg_ctx != nullptr)
+                    return true;
+                m_fg_target_version = version_name;
+                drain_present_thread_locked();
+                destroy_fg_context_locked();
+                m_fg_ctx_failed = false;
+                m_fg_active.store(m_fg_sc_active || m_fg_direct_dispatch, std::memory_order_release);
+                if (m_cb.log)
+                    m_cb.log(std::string("d3d12_proxy_fg live_version_switch target=") + version_name);
+                return true;
+#else
+                return false;
+#endif
+            }
+
+            std::string active_fg_version_copy() noexcept
+            {
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                std::lock_guard<std::mutex> lock(m_mutex);
+                return m_fg_active_version;
+#else
+                return {};
+#endif
+            }
+
             bool is_streamline_ready() const noexcept
             {
                 return !m_torn_down.load(std::memory_order_acquire) &&
@@ -3175,7 +3210,10 @@ MrtOut main(float4 pos : SV_Position)
                     return false;
                 destroy_fg_context_locked();
 
-                // 枚举并记录可用的 FG 版本（如 4.0.2 / 3.1.6）。
+                // 枚举并记录可用的 FG 版本（如 4.0.2 / 3.1.6），若指定了 m_fg_target_version 则匹配其 versionId。
+                bool has_override_ver = false;
+                std::uint64_t override_ver_id = 0;
+                std::string matched_ver_name;
                 if (m_fg_api.query != nullptr)
                 {
                     std::uint64_t count = 0;
@@ -3190,18 +3228,29 @@ MrtOut main(float4 pos : SV_Position)
                         std::vector<const char *> names(static_cast<std::size_t>(count));
                         q.versionIds = ids.data();
                         q.versionNames = names.data();
-                        if (m_fg_api.query(nullptr, &q.header) == FFX_API_RETURN_OK && m_cb.log)
+                        if (m_fg_api.query(nullptr, &q.header) == FFX_API_RETURN_OK)
                         {
                             std::string list;
                             for (std::uint64_t i = 0; i < count; ++i)
                             {
+                                const char *nm = (names[static_cast<std::size_t>(i)] != nullptr)
+                                    ? names[static_cast<std::size_t>(i)]
+                                    : "";
                                 if (i > 0)
                                     list += ",";
-                                list += (names[static_cast<std::size_t>(i)] != nullptr)
-                                    ? names[static_cast<std::size_t>(i)]
-                                    : "?";
+                                list += (nm[0] != '\0') ? nm : "?";
+                                if (i == 0 && nm[0] != '\0' && matched_ver_name.empty())
+                                    matched_ver_name = nm;
+                                if (!m_fg_target_version.empty() && nm[0] != '\0' &&
+                                    m_fg_target_version == nm)
+                                {
+                                    has_override_ver = true;
+                                    override_ver_id = ids[static_cast<std::size_t>(i)];
+                                    matched_ver_name = nm;
+                                }
                             }
-                            m_cb.log("d3d12_proxy_fg versions=" + list);
+                            if (m_cb.log)
+                                m_cb.log("d3d12_proxy_fg versions=" + list);
                         }
                     }
                 }
@@ -3215,9 +3264,14 @@ MrtOut main(float4 pos : SV_Position)
                 fg_ver.header.pNext = &backend_desc.header;
                 fg_ver.version = FFX_FRAMEGENERATION_VERSION;
 
+                ffxOverrideVersion fg_override {};
+                fg_override.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
+                fg_override.header.pNext = &fg_ver.header;
+                fg_override.versionId = override_ver_id;
+
                 ffxCreateContextDescFrameGeneration fg_desc {};
                 fg_desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
-                fg_desc.header.pNext = &fg_ver.header;
+                fg_desc.header.pNext = has_override_ver ? &fg_override.header : &fg_ver.header;
                 fg_desc.displaySize = { width, height };
                 fg_desc.maxRenderSize = { width, height };
                 fg_desc.backBufferFormat = ffxApiGetSurfaceFormatDX12(real_fmt);
@@ -3255,6 +3309,7 @@ MrtOut main(float4 pos : SV_Position)
                 m_fg_last_ok_cb_frame_id.store(0u, std::memory_order_release);
                 m_fg_last_ok_cb_num_gen.store(0u, std::memory_order_release);
                 m_fg_last_dispatched_frame_id.store(0, std::memory_order_release);
+                m_fg_active_version = matched_ver_name;
                 m_fg_active.store(true, std::memory_order_release);
                 refresh_fg_sep_ui_ready_locked();
                 if (m_cb.log)
@@ -3264,7 +3319,8 @@ MrtOut main(float4 pos : SV_Position)
                              " fmt=" + std::to_string(static_cast<unsigned>(real_fmt)) +
                              " hdr10=" + std::to_string(hdr10 ? 1 : 0) +
                              " async=" + std::to_string(m_fg_direct_dispatch ? 0 : 1) +
-                             " direct=" + std::to_string(m_fg_direct_dispatch ? 1 : 0));
+                             " direct=" + std::to_string(m_fg_direct_dispatch ? 1 : 0) +
+                             " ver=" + (m_fg_active_version.empty() ? "?" : m_fg_active_version));
                 }
                 return true;
             }
@@ -4025,6 +4081,8 @@ MrtOut main(float4 pos : SV_Position)
                 LARGE_INTEGER now_li {};
                 QueryPerformanceCounter(&now_li);
                 const UINT64 now_qpc = static_cast<UINT64>(now_li.QuadPart);
+                // 2026-12-26（直派发半帧节拍口径修正）：以相邻两帧插帧呈现间隔 T_gen(N)-T_gen(N-1)
+                // 计算真实整帧周期（此前误用 T_gen(N)-T_real(N-1) 仅测到半帧导致节拍塌缩）。
                 if (m_direct_pacing_prev_qpc != 0 && now_qpc > m_direct_pacing_prev_qpc)
                 {
                     const double dt_ms =
@@ -4033,7 +4091,19 @@ MrtOut main(float4 pos : SV_Position)
                     if (dt_ms >= 1.5 && dt_ms <= 60.0)
                         m_direct_pacing_avg_ms = m_direct_pacing_avg_ms * 0.85 + dt_ms * 0.15;
                 }
-                const double half_ms = std::clamp(m_direct_pacing_avg_ms * 0.5 - 0.25, 0.0, 20.0);
+                m_direct_pacing_prev_qpc = now_qpc;
+
+                // 背压保护：若异步呈现队列已有新帧排队，压缩等待防止反压游戏渲染线程。
+                std::size_t pending_jobs = 0;
+                {
+                    std::lock_guard<std::mutex> qlock(m_queue_mutex);
+                    pending_jobs = m_present_jobs.size();
+                }
+                if (pending_jobs >= 2)
+                    return;
+
+                const double scale = (pending_jobs == 1) ? 0.35 : 0.50;
+                const double half_ms = std::clamp(m_direct_pacing_avg_ms * scale - 0.20, 0.0, 20.0);
                 if (half_ms <= 0.1)
                     return;
                 const UINT64 target_qpc = now_qpc + static_cast<UINT64>(
@@ -4491,9 +4561,6 @@ MrtOut main(float4 pos : SV_Position)
                                         }
                                         amd_antilag2::dx12_mark_end_of_frame(m_al2_dx12);
                                         final_hr = do_present(job.sync_interval, eff_flags, true);
-                                        LARGE_INTEGER t_now {};
-                                        QueryPerformanceCounter(&t_now);
-                                        m_direct_pacing_prev_qpc = static_cast<UINT64>(t_now.QuadPart);
                                     }
                                     else
                                     {
@@ -6817,6 +6884,8 @@ MrtOut main(float4 pos : SV_Position)
             UINT64 m_direct_pacing_qpc_freq = 0;
             double m_direct_pacing_avg_ms = 8.33;
             std::uint32_t m_fg_direct_err_logs = 0;
+            std::string m_fg_target_version;
+            std::string m_fg_active_version;
             bool m_fg_ctx_hdr10 = false;
             bool m_fg_ctx_failed = false;
             bool m_fg_configured_enabled = false;
@@ -7062,6 +7131,18 @@ MrtOut main(float4 pos : SV_Position)
     {
         SwapChainProxy *proxy = g_active_proxy.load(std::memory_order_acquire);
         return proxy != nullptr && proxy->is_ffx_fg_ready();
+    }
+
+    bool switch_fg_version(const char *version_name) noexcept
+    {
+        SwapChainProxy *proxy = g_active_proxy.load(std::memory_order_acquire);
+        return proxy != nullptr && proxy->switch_fg_version_live(version_name);
+    }
+
+    std::string active_fg_version() noexcept
+    {
+        SwapChainProxy *proxy = g_active_proxy.load(std::memory_order_acquire);
+        return proxy != nullptr ? proxy->active_fg_version_copy() : std::string();
     }
 
     bool is_streamline_swapchain_ready() noexcept

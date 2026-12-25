@@ -10715,6 +10715,7 @@ void install_context_hooks(ID3D11DeviceContext *context)
         out.backend_label = (bk == ffx::BackendKind::Ngx) ? "NGX (DLSS)" : "FFX (FSR)";
         out.version_label = ffx::selected_version_name();
         out.ffx_matched_version = ffx::matched_version_name();
+        out.ffx_fg_active_version = d3d12_proxy::active_fg_version();
         out.render_w = g_osd_render_w.load(std::memory_order_relaxed);
         out.render_h = g_osd_render_h.load(std::memory_order_relaxed);
         ffx::set_upscale_timing_enabled(bridge_osd::should_render());
@@ -10856,9 +10857,16 @@ void install_context_hooks(ID3D11DeviceContext *context)
                                               c.ffx_version_name + " ok=" + std::to_string(ok ? 1 : 0));
             }
         }
-        // 4) 帧生成运行期热启停（FFX FG 交换链或 Streamline DLSS-G 交换链已就绪时）
+        // 4) 帧生成运行期热启停与 FFX FG 版本热切换（FFX FG 交换链或 Streamline DLSS-G 交换链已就绪时）
         if (d3d12_proxy::is_ffx_fg_swapchain_ready())
         {
+            if (!c.ffx_fg_version_name.empty() &&
+                c.ffx_fg_version_name != d3d12_proxy::active_fg_version())
+            {
+                const bool ok = d3d12_proxy::switch_fg_version(c.ffx_fg_version_name.c_str());
+                LOG_INFO(blog::cat::core, "bridge_osd live_ffx_fg_version_switch ver=" +
+                                              c.ffx_fg_version_name + " ok=" + std::to_string(ok ? 1 : 0));
+            }
             const bool ffx_mismatch = (ffx::backend() != ffx::BackendKind::Native);
             const bool eff_ffx_fg = c.fb_frame_gen && !ffx_mismatch;
             const bool prev_fg = d3d12_proxy::is_frame_gen_runtime_enabled();

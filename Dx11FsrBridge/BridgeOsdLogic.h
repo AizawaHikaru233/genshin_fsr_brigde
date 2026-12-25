@@ -488,6 +488,7 @@ struct EditableConfig
     std::string ffx_version_name; // 空=自动，否则精确版本如 "4.1.2" / "3.1.5"
     std::string ffx_dll_path;     // 空=默认，否则对应版本所在的超分 SDK 路径（UTF-8）
     std::string ffx_fg_dll_path;  // 空=默认，否则对应版本所在的帧生成 SDK 路径（UTF-8）
+    std::string ffx_fg_version_name; // 空=自动最高，否则精确版本如 "4.0.2" / "3.1.6"（同 DLL 内热切换）
     std::string ngx_feature_dir;  // 空=自动，否则选中 DLSS 版本所在目录（写入 NgxFeatureDirs）
     int ngx_render_preset = 0;  // 0=Default, 5=E, 6=F, 10=J, 11=K, 12=L, 13=M — NGX 热切换
     bool fb_frame_gen = false;
@@ -550,6 +551,7 @@ inline bool has_any_changes(const EditableConfig &saved, const EditableConfig &c
            saved.ffx_version_name != cur.ffx_version_name ||
            saved.ffx_dll_path != cur.ffx_dll_path ||
            saved.ffx_fg_dll_path != cur.ffx_fg_dll_path ||
+           saved.ffx_fg_version_name != cur.ffx_fg_version_name ||
            saved.ngx_feature_dir != cur.ngx_feature_dir ||
            saved.ngx_render_preset != cur.ngx_render_preset ||
            saved.fb_frame_gen != cur.fb_frame_gen ||
@@ -591,6 +593,7 @@ struct RuntimeSnapshot
     std::string backend_label;
     std::string version_label;
     std::string ffx_matched_version; // 实际匹配的 FFX 精确版本名（如 "4.1.2-rdna4"），用于模型下拉框当前项对齐
+    std::string ffx_fg_active_version; // 实际激活的 FFX FG 版本名（如 "4.0.2" / "3.1.6"）
     std::string fg_label;
     std::string low_latency_label;
     std::uint32_t render_w = 0;

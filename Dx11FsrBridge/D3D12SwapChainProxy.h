@@ -283,6 +283,10 @@ namespace d3d12_proxy
     void set_frame_gen_runtime_enabled(bool enabled) noexcept;
     bool is_frame_gen_runtime_enabled() noexcept;
     bool is_ffx_fg_swapchain_ready() noexcept;
+    // 2026-12-26（FFX FG 版本热切换）：在已加载的 FG 运行时内按精确版本名（如 "4.0.2" / "3.1.6"）
+    // 通过 ffxOverrideVersion 重建 FG 上下文（免重启），并查询当前激活的 FG 版本名。
+    bool switch_fg_version(const char *version_name) noexcept;
+    std::string active_fg_version() noexcept;
     bool is_streamline_swapchain_ready() noexcept;
     // 2026-12-25（OSD/FPS 浮窗 FG 呈现帧率检测）：无锁返回 FFX FG 实际呈现倍率（2u 或 1u）。
     std::uint32_t fg_presented_multiplier() noexcept;

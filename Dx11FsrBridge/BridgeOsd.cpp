@@ -1217,10 +1217,18 @@ void draw_single_page_body()
 
         if (!g_rt.ffx_fg_options.empty())
         {
+            const std::string fg_ver_cur = !g_cfg.ffx_fg_version_name.empty()
+                                               ? g_cfg.ffx_fg_version_name
+                                               : g_rt.ffx_fg_active_version;
             int sel_idx = 0;
             for (std::size_t i = 0; i < g_rt.ffx_fg_options.size(); ++i)
             {
-                if (!g_cfg.ffx_fg_dll_path.empty() &&
+                if (!fg_ver_cur.empty() && g_rt.ffx_fg_options[i].version == fg_ver_cur)
+                {
+                    sel_idx = static_cast<int>(i);
+                    break;
+                }
+                if (fg_ver_cur.empty() && !g_cfg.ffx_fg_dll_path.empty() &&
                     g_rt.ffx_fg_options[i].dll_path == g_cfg.ffx_fg_dll_path)
                 {
                     sel_idx = static_cast<int>(i);
@@ -1229,7 +1237,9 @@ void draw_single_page_body()
             }
             const auto &cur_opt = g_rt.ffx_fg_options[static_cast<std::size_t>(sel_idx)];
             ImGui::SetNextItemWidth(combo_w);
-            if (ImGui::BeginCombo(tr("FFX 帧生成版本 (重启)", "FFX FG Version (Restart)"),
+            if (ImGui::BeginCombo(g_rt.fg_hot_toggleable
+                                      ? tr("FFX 帧生成版本", "FFX FG Version")
+                                      : tr("FFX 帧生成版本 (重启)", "FFX FG Version (Restart)"),
                                   cur_opt.version.c_str()))
             {
                 for (std::size_t i = 0; i < g_rt.ffx_fg_options.size(); ++i)
@@ -1238,7 +1248,10 @@ void draw_single_page_body()
                     const bool selected = (static_cast<int>(i) == sel_idx);
                     const std::string lbl = opt.version + "##ffxfg" + std::to_string(i);
                     if (ImGui::Selectable(lbl.c_str(), selected))
+                    {
+                        g_cfg.ffx_fg_version_name = opt.version;
                         g_cfg.ffx_fg_dll_path = opt.dll_path;
+                    }
                     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
                     {
                         ImGui::BeginTooltip();
