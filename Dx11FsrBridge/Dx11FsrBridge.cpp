@@ -6554,6 +6554,9 @@ bool dlssg_pool_export_adapter(void *user, void *snapshot_out)
     (void)user;
     if (snapshot_out == nullptr)
         return false;
+    // 2026-12-26（FFX 超分 + NGX/OptiScaler DLSS-G 协同）：FFX 后端时优先导出 FFX 池的 D3D11 depth/mv 快照。
+    if (ffx::backend() == ffx::BackendKind::Native)
+        return ffx::export_dlssg_pool_snapshot(snapshot_out);
     // 2026-12-20：共享 D3D12 设备路由激活时，depth/motion 池快照来自 Ngx12Backend。
     if (ngx12::is_routed())
         return ngx12::export_dlssg_pool_snapshot(*static_cast<ngx::DlssgPoolSnapshot *>(snapshot_out));
@@ -6710,7 +6713,8 @@ ngx_dlssg::PrecheckInput ngx_dlssg_conflict_probe()
                     v.pop_back();
                 if (_wcsicmp(v.c_str(), L"nofg") == 0 ||
                     _wcsicmp(v.c_str(), L"fsrfg") == 0 ||
-                    _wcsicmp(v.c_str(), L"xefg") == 0)
+                    _wcsicmp(v.c_str(), L"xefg") == 0 ||
+                    _wcsicmp(v.c_str(), L"upscaler") == 0)
                 {
                     explicit_non_dlssg = true;
                 }
@@ -9186,11 +9190,9 @@ bool try_fb_upscale_draw(
                 if (ffx_dispatched)
                 {
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
-                    // 2026-12-20（Stage B，NGX DLSS-G Phase 1）：超分提交成功后锁外通知 NgxDlssG
-                    // （Task 2 内部同帧去重；未激活时仅一次原子读早退）。
-                    // 2026-12-25：热切到非 NGX 超分时禁止继续向 DLSS-G 提交帧。
-                    if (ffx::backend() == ffx::BackendKind::Ngx)
-                        ngx_dlssg::on_upscale_submit(&sdk_in, context);
+                    // 2026-12-26（FFX 超分 + NGX/OptiScaler DLSS-G 协同）：双后端均已提供 D3D11 depth/mv 快照，
+                    // 不再限定仅 NGX 超分才能向 DLSS-G 提交帧（未激活时内部 1 次原子读早退）。
+                    ngx_dlssg::on_upscale_submit(&sdk_in, context);
 #endif
                     // ---- 【功能 · B124】① 记下本路**自己的** color 采样来源 ----
                     // ⚠️ 这一行**不是诊断**：它是 B124 归属修法的"输入归属证据"
@@ -10912,14 +10914,10 @@ void install_context_hooks(ID3D11DeviceContext *context)
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
         if (d3d12_proxy::is_streamline_swapchain_ready())
         {
-            const bool sl_mismatch = (ffx::backend() != ffx::BackendKind::Ngx);
-            if (sl_mismatch != ngx_dlssg::is_upscaler_paused())
-            {
-                ngx_dlssg::set_upscaler_paused(sl_mismatch);
-                LOG_INFO(blog::cat::core, "bridge_osd live_dlssg_yield paused=" +
-                                              std::to_string(sl_mismatch ? 1 : 0));
-            }
-            const bool want_dlssg_en = c.fb_frame_gen && !sl_mismatch;
+            // 2026-12-26：FFX / NGX 双超分后端均已接入 DLSS-G 池快照，不再因超分后端不同而暂停 DLSS-G。
+            if (ngx_dlssg::is_upscaler_paused())
+                ngx_dlssg::set_upscaler_paused(false);
+            const bool want_dlssg_en = c.fb_frame_gen;
             static bool s_dlssg_inited = false;
             static bool s_last_dlssg_en = false;
             static int s_last_dlssg_mode = -1;
@@ -12991,8 +12989,8 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                     ngx_dlssg::on_swapchain_created(
                         d11_dev, res.d12_device,
                         static_cast<IDXGISwapChain1 *>(res.proxy_swapchain));
-                    // 2026-12-25：建链时按当前超分后端同步暂停态，避免启动即错配时误提交 DLSS-G。
-                    ngx_dlssg::set_upscaler_paused(ffx::backend() != ffx::BackendKind::Ngx);
+                    // 2026-12-26：FFX / NGX 双超分后端均支持喂给 Streamline DLSS-G，不再因 FFX 超分而暂停。
+                    ngx_dlssg::set_upscaler_paused(false);
                     if (res.d12_device != nullptr)
                     {
                         ffx::set_external_d3d12_device(res.d12_device);

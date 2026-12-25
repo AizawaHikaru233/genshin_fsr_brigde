@@ -103,6 +103,39 @@ struct NgxToFfxFgRing
 };
 NgxToFfxFgRing g_ngx_to_ffx_fg_ring {};
 
+// 2026-12-26（FFX 超分 + NGX/OptiScaler DLSS-G 帧生成协同）：保存最近一次 FFX 超分池的
+// D3D11 depth/motion 共享纹理快照，供 NgxDlssG::on_upscale_submit 消费（叶锁，绝不嵌套 g_mutex）。
+std::mutex g_ffx_dlssg_snap_mutex;
+ComPtr<ID3D11Texture2D> g_ffx_dlssg_snap_depth;
+ComPtr<ID3D11Texture2D> g_ffx_dlssg_snap_motion;
+std::uint32_t g_ffx_dlssg_snap_rw = 0;
+std::uint32_t g_ffx_dlssg_snap_rh = 0;
+std::uint32_t g_ffx_dlssg_snap_dw = 0;
+std::uint32_t g_ffx_dlssg_snap_dh = 0;
+std::uint32_t g_ffx_dlssg_snap_out_fmt = 0;
+std::uint64_t g_ffx_dlssg_snap_epoch = 0;
+bool g_ffx_dlssg_snap_valid = false;
+
+void reset_ffx_dlssg_snap(bool detach_only) noexcept
+{
+    if (detach_only)
+    {
+        (void)g_ffx_dlssg_snap_depth.Detach();
+        (void)g_ffx_dlssg_snap_motion.Detach();
+        g_ffx_dlssg_snap_valid = false;
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_ffx_dlssg_snap_mutex);
+    g_ffx_dlssg_snap_depth.Reset();
+    g_ffx_dlssg_snap_motion.Reset();
+    g_ffx_dlssg_snap_rw = 0;
+    g_ffx_dlssg_snap_rh = 0;
+    g_ffx_dlssg_snap_dw = 0;
+    g_ffx_dlssg_snap_dh = 0;
+    g_ffx_dlssg_snap_out_fmt = 0;
+    g_ffx_dlssg_snap_valid = false;
+}
+
 void reset_ngx_to_ffx_fg_ring(bool detach_only) noexcept
 {
     for (NgxToFfxFgSlot &s : g_ngx_to_ffx_fg_ring.slots)
@@ -3946,6 +3979,28 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
         }
     }
 
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    // 2026-12-26（FFX 超分 + NGX/OptiScaler DLSS-G 帧生成协同）：更新 FFX 池的 D3D11 depth/mv 快照。
+    if (r.tex_depth_share.d11 && r.tex_motion_cvt_share.d11)
+    {
+        std::lock_guard<std::mutex> slock(g_ffx_dlssg_snap_mutex);
+        const bool changed = (g_ffx_dlssg_snap_depth.Get() != r.tex_depth_share.d11.Get()) ||
+                             (g_ffx_dlssg_snap_motion.Get() != r.tex_motion_cvt_share.d11.Get()) ||
+                             (g_ffx_dlssg_snap_rw != r.rw) || (g_ffx_dlssg_snap_rh != r.rh);
+        if (changed)
+        {
+            g_ffx_dlssg_snap_depth = r.tex_depth_share.d11;
+            g_ffx_dlssg_snap_motion = r.tex_motion_cvt_share.d11;
+            g_ffx_dlssg_snap_rw = r.rw;
+            g_ffx_dlssg_snap_rh = r.rh;
+            g_ffx_dlssg_snap_dw = r.dw;
+            g_ffx_dlssg_snap_dh = r.dh;
+            g_ffx_dlssg_snap_out_fmt = static_cast<std::uint32_t>(r.in_output_fmt);
+            ++g_ffx_dlssg_snap_epoch;
+        }
+        g_ffx_dlssg_snap_valid = true;
+    }
+#endif
     // 全部归还 COMMON（跨 API 交接契约），再交给 D3D11 侧
     D3D12_RESOURCE_BARRIER post_barriers[8] {};
     UINT post_barrier_count = 0;
@@ -4610,6 +4665,7 @@ void cleanup_partial_init_locked()
     g_d12dev.Reset();
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
     reset_ngx_to_ffx_fg_ring(false);
+    reset_ffx_dlssg_snap(false);
 #endif
     g_external_d12dev.Reset();
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
@@ -4693,6 +4749,7 @@ void set_process_exiting()
     (void)g_queue.Detach();
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
     reset_ngx_to_ffx_fg_ring(true);
+    reset_ffx_dlssg_snap(true);
 #endif
     (void)g_external_d12dev.Detach();
     (void)g_d12dev.Detach();
@@ -5520,6 +5577,7 @@ void shutdown()
     g_d12dev.Reset();
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
     reset_ngx_to_ffx_fg_ring(false);
+    reset_ffx_dlssg_snap(false);
 #endif
     g_external_d12dev.Reset();
     // active provider 与 preload 缓存分开释放：仅 owned fallback 句柄随 active 释放，
@@ -6197,6 +6255,27 @@ void set_fg_frame_export_callback(FgFrameExportFn cb)
 {
     g_fg_frame_export_cb.store(cb, std::memory_order_release);
 }
+
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+bool export_dlssg_pool_snapshot(void *snapshot_out)
+{
+    if (snapshot_out == nullptr)
+        return false;
+    auto *out = static_cast<ngx::DlssgPoolSnapshot *>(snapshot_out);
+    std::lock_guard<std::mutex> lock(g_ffx_dlssg_snap_mutex);
+    out->depth = g_ffx_dlssg_snap_depth;
+    out->motion = g_ffx_dlssg_snap_motion;
+    out->render_w = g_ffx_dlssg_snap_rw;
+    out->render_h = g_ffx_dlssg_snap_rh;
+    out->display_w = g_ffx_dlssg_snap_dw;
+    out->display_h = g_ffx_dlssg_snap_dh;
+    out->output_format = g_ffx_dlssg_snap_out_fmt;
+    out->pool_epoch = g_ffx_dlssg_snap_epoch;
+    out->pool_valid = g_ffx_dlssg_snap_valid;
+    out->pool_share_failed = false;
+    return true;
+}
+#endif
 
 bool zero_copy_last_in()
 {

@@ -358,4 +358,9 @@ struct FgSharedFrameExport
 };
 using FgFrameExportFn = void (*)(const FgSharedFrameExport &frame);
 void set_fg_frame_export_callback(FgFrameExportFn cb);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+// 2026-12-26（FFX 超分 + NGX/OptiScaler DLSS-G 帧生成协同）：向 NgxDlssG 导出 FFX 池的
+// D3D11 depth (R32_FLOAT) / motion (R16G16_FLOAT) 快照（snapshot_out 指向 ngx::DlssgPoolSnapshot）。
+bool export_dlssg_pool_snapshot(void *snapshot_out);
+#endif
 } // namespace ffx
