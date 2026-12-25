@@ -10,10 +10,10 @@
 //   不靠推理。用户实测读数即可判定元凶在哪一段。
 //
 // 【为什么是 header-only】
-//   主干（`Dx11FsrBridge.cpp` / `Ffx12Backend.cpp` / `Il2CppCallSiteHook.cpp` /
-//   `TransparentJitterHook.cpp`）都要埋点，而 `Ffx12Backend.cpp` 与
+//   主干（`Dx11FsrBridge.cpp` / `FfxBackend.cpp` / `Il2CppCallSiteHook.cpp` /
+//   `TransparentJitterHook.cpp`）都要埋点，而 `FfxBackend.cpp` 与
 //   `TransparentJitterHook.cpp` **各自还被单测 target 单独编译**
-//   （见 `CMakeLists.txt`：`Ffx12BackendTest` / `TransparentJitterHookTest`）。
+//   （见 `CMakeLists.txt`：`FfxBackendTest` / `TransparentJitterHookTest`）。
 //   做成 header-only（`inline` 变量 + `inline` 函数）后，任何 TU 直接 include 即可，
 //   **不必改任何现有 test target 的源文件列表**，也就不会出现"加了 .cpp 但某个
 //   target 忘了加 ⇒ 链接失败 / 单测腐烂"这一类静默问题。
@@ -37,7 +37,7 @@
 //     80k draw/s 时吃掉 7~8% 帧数 ⇒ 那测的是探针不是代码）。
 //     改为**按 `PerfProbeDrawSample` 抽样**（默认每 32 次测 1 次），并用
 //     `抽到的总时长 × (实际次数 / 抽样次数)` 外推 ⇒ 开销降到 1/32，且 max 仍保留。
-//   - `upscale_dispatch` 与 `interop_*` **不额外取时间**：直接复用 Ffx12Backend
+//   - `upscale_dispatch` 与 `interop_*` **不额外取时间**：直接复用 FfxBackend
 //     已有的 `qpc_us()` 分段测量（`add_span_us`）⇒ 这些段零附加开销。
 //   - 日志：**每 `PerfProbeIntervalMs`（默认 1000 ms）两行**，不刷屏：
 //     ① `perf_probe …` 汇总行；② `perf_probe_hist_draw …` **单次调用成本直方图**
@@ -153,7 +153,7 @@ enum class Segment : std::uint32_t
     config_io,            // 帧路径上的配置/文件 IO（OptiScaler ini 探测等）
     render_scale,         // RenderScaleMenu 的两个游戏钩子（写渲染精度）
     // ---- 以下为**嵌套**段：只单独报告，不计入 acct ----
-    upscale_dispatch,     // ffx12::dispatch 整体
+    upscale_dispatch,     // ffx::dispatch 整体
     interop_prep,         // 互操作输入准备（motion 解码 CS + CopyResource）
     interop_signal,       // ctx4->Signal（D3D11 侧提交段）
     interop_queue_wait,   // g_queue->Wait（D3D12 队列插入等待，CPU 侧应≈0）
@@ -518,7 +518,7 @@ struct DrawElementHistogram
 // ---- 帧来源（用于按帧归一化）----
 enum class FrameSource : std::uint32_t
 {
-    upscale = 0,   // ffx12::dispatch（本桥的 upscale 调用 = 每游戏帧一次）
+    upscale = 0,   // ffx::dispatch（本桥的 upscale 调用 = 每游戏帧一次）
     present        // hooked_present
 };
 
@@ -1716,7 +1716,7 @@ inline BOOL flush_instruction_cache_counted(HANDLE process, LPCVOID base, SIZE_T
     return FlushInstructionCache(process, base, size);
 }
 
-// 显式阻塞等待：同上，必须原样转发（Ffx12Backend 的 fence 等待语义不能变）。
+// 显式阻塞等待：同上，必须原样转发（FfxBackend 的 fence 等待语义不能变）。
 inline DWORD wait_single_object_counted(HANDLE handle, DWORD milliseconds)
 {
     return WaitForSingleObject(handle, milliseconds);
@@ -2495,7 +2495,7 @@ private:
 };
 
 // ---- 复用已有的分段测量（不额外取时间）----
-// Ffx12Backend 已经用 qpc_us() 量了 prep/signal/w12/submit/wait/copy；
+// FfxBackend 已经用 qpc_us() 量了 prep/signal/w12/submit/wait/copy；
 // 这里只把这些已有的数字投进探针，**零附加开销**。
 inline void add_span_us(Segment segment, std::uint64_t microseconds)
 {
@@ -2560,7 +2560,7 @@ inline DWORD wait_single_object_counted(HANDLE handle, DWORD milliseconds)
 }
 
 // ---- 帧边界 ----
-// 每游戏帧调一次（ffx12::dispatch 入口 / hooked_present 入口）。
+// 每游戏帧调一次（ffx::dispatch 入口 / hooked_present 入口）。
 inline void note_frame(FrameSource source)
 {
     if (!detail::g_enabled.load(std::memory_order_relaxed))

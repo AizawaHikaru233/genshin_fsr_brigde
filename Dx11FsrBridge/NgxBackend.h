@@ -1,5 +1,5 @@
 // NgxBackend.h —— D3D11 NGX（DLSS Super Resolution）后端
-// 与 Ffx12Backend 完全解耦：不共享全局、不共享 D3D12 设备、不共享已编译 CS。
+// 与 FfxBackend 完全解耦：不共享全局、不共享 D3D12 设备、不共享已编译 CS。
 //
 // 【编号】本文件里的 `SDS §x.x`（设计文档章节）、`T-n`（实施任务）、
 //   `E0`–`E3`（证据强度：E0 推断 / E1 探针实测 / E2 实机实测 / E3 外部确证）、
@@ -11,13 +11,13 @@
 #include <string>
 #include <vector>
 #include <wrl/client.h>
-#include "Ffx12Backend.h"   // ffx12::FrameInput / ffx12::BackendKind
+#include "FfxBackend.h"   // ffx::FrameInput / ffx::BackendKind
 
 namespace ngx {
 
 // ---- 配置（由 Dx11FsrBridge.cpp 的 ini 读取点调用，全部幂等，只存值）----
-// ★ BackendKind / set_backend() / backend() 归 ffx12（Ffx12Backend.h），不在这里。
-//   理由：分流点在 ffx12::dispatch() 体内，该 TU 没有 using ngx::…（第七轮 BLK-4）。
+// ★ BackendKind / set_backend() / backend() 归 ffx12（FfxBackend.h），不在这里。
+//   理由：分流点在 ffx::dispatch() 体内，该 TU 没有 using ngx::…（第七轮 BLK-4）。
 void set_application_id(unsigned long long id);             // NgxApplicationId，默认 1337
 void set_feature_dirs(const std::vector<std::wstring> &d);  // NgxFeatureDirs；空 = 自动探测
 // NgxHdr 两态。mode: 1 = 强制 HDR / 0 = 强制 SDR（默认 0）。
@@ -49,7 +49,7 @@ void set_frame_time_delta(bool on);                         // NgxSetFrameTimeDe
 void set_use_reactive_mask(bool on);                        // NgxUseReactiveMask，默认 false
 // NgxDepthScale，默认 1.0。深度提取 CS 的值域归一化倍数（b0.x）。
 // ★ 2026-11-17（PR A / A3）：此前 NGX 路径把该系数**硬编码为 1.0**，而 shader
-//   本体支持相乘（Ffx12ShaderSource.h 的 `* g_depth_scale`），FFX 侧也有
+//   本体支持相乘（FbShaderSource.h 的 `* g_depth_scale`），FFX 侧也有
 //   set_depth_scale() —— 只有 NGX 分支没用上。原神是 reverse-z 且原始值域约
 //   [0, 0.03]，不放大则前后景在数值上几乎不可分，时间累积会把背景当同一平面。
 // ⚠️ 默认 1.0 = 与改动前**逐字节等价**，不改变现有行为；是否要非 1.0 需实机 A/B
@@ -62,7 +62,7 @@ void set_passthrough(bool on);                              // NgxPassthrough，
 //   这一局不创建超分实例，按既有 fail-open 交回原生上采样。
 // ★ 判定全在 NgxFeatureGate.h 的纯函数里（本 TU 不做位比较），本头只导出「存值」这一个入口。
 // ★ 默认 false ⇒ 与引入本键之前**行为等价**（键=0 时多两次 bool 判断与短路）：普通 bool，写于 load_config()、
-//   只在持 ffx12::g_mutex 的 ensure_init 调用栈内被读（形态纪律见 NgxBackend.cpp 的全局状态块）。
+//   只在持 ffx::g_mutex 的 ensure_init 调用栈内被读（形态纪律见 NgxBackend.cpp 的全局状态块）。
 void set_refuse_unsupported(bool on);
 // NgxCrossKeyReuse，默认 true（ini 里 1）。语义：instance_key 变了，但建池/建 feature 真正
 //   依赖的「render/display 尺寸 + color/output 格式」全等时，**复用**现有资源池与 feature，
@@ -76,8 +76,8 @@ void set_cross_key_reuse(bool on);
 // 语义：让 NGX 的 Color 参数直接指向游戏的 in.color（render 尺寸、SRV 位）、Output 参数直接
 //   指向游戏的 in.output_target（display 尺寸、UAV 位），从而省掉每帧两次整纹理 CopyResource
 //   （实机实测中位合计 64.7 µs/帧 = 153 fps 下的 0.99%；输入 13.3 µs @1080p、输出 51.4 µs @4K）。
-// ★ 只在 Ffx12Backend=ngx 且未 passthrough 时才可能生效：判据里读的是**解析后的**后端
-//   （ffx12::backend()），不是 ini 原文；键=1 但后端=native 时一律退回拷贝。
+// ★ 只在 FfxBackend=ngx 且未 passthrough 时才可能生效：判据里读的是**解析后的**后端
+//   （ffx::backend()），不是 ini 原文；键=1 但后端=native 时一律退回拷贝。
 // ★ 默认 0 的理由：零拷贝把「游戏的纹理能不能直接喂 NGX」这个**未实机验证过**的前提
 //   （格式/绑定/尺寸/OM 状态全部满足才算）压进了每帧路径，而失败形态是静默错图而不是报错。
 //   ⇒ 先以"默认关、实机 A/B 后再决定默认值"的方式交付；关闭时行为与引入该键之前逐字节一致。
@@ -123,7 +123,7 @@ bool cross_key_reuse();
 //     if (dev == nullptr) return false;
 //     const bool ok = ensure_init(dev);   // 幂等；只在首次成功时 AddRef 存 g_device
 //     dev->Release();                     // ★ 必须成对，否则每帧泄漏一个引用计数
-bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
+bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx,
               std::uint64_t instance_key);
 
 // ---- fail-open 信号（D9 两道拦截共用）----

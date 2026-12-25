@@ -45,9 +45,9 @@
 #include "MvPrecisionUpgrade.h"
 #include "Ngx12Backend.h"
 // 2026-12-20（Stage B）：on_upscale_submit(const void *input, ...) 由桥主文件传入
-// &sdk_in（类型为 ffx12::FrameInput）。Ffx12Backend.h 是既有头，仅用于读取 POD 字段
+// &sdk_in（类型为 ffx::FrameInput）。FfxBackend.h 是既有头，仅用于读取 POD 字段
 // （jitter / 尺寸 / motion scale / 相机参数 / reset）。
-#include "Ffx12Backend.h"
+#include "FfxBackend.h"
 
 namespace ngx_dlssg
 {
@@ -1030,7 +1030,7 @@ bool g_mfg_adjust_logged_this_swapchain = false;
 bool g_mfg_probe_attempted_this_swapchain = false;
 // 无锁日志限频计数器；on_swapchain_created 复位以便每次交换链重建都能记录 reason=first。
 std::atomic<std::uint32_t> g_temporal_reset_log_count { 0 };
-// 2026-12-21（P2/P3）：本帧 ngx12 融合结果（由 Ffx12Backend 在 dispatch 后 note_dispatch_fusion 写入）。
+// 2026-12-21（P2/P3）：本帧 ngx12 融合结果（由 FfxBackend 在 dispatch 后 note_dispatch_fusion 写入）。
 std::atomic<bool> g_did_flip_this_frame { false };
 std::atomic<bool> g_hudless_written_this_frame { false };
 
@@ -1951,7 +1951,7 @@ void main(uint3 id : SV_DispatchThreadID)
     float2 d_est = 0.5 * sqrt(max(abs(cam_mv), abs(game_mv)));
     float2 q1 = 8.0 * max(d_est, float2(1.0 / 1023.0, 1.0 / 1023.0)) / 1023.0;
     float2 err = abs(game_mv - cam_mv);
-    // 2026-12-24（收紧静态世界去量化钳位带）：对齐上游 Ffx12Backend.cpp:671-675 同源注释实测，
+    // 2026-12-24（收紧静态世界去量化钳位带）：对齐上游 FfxBackend.cpp:671-675 同源注释实测，
     // 11.51°/0.61° 镜头扫视下 100.00%/99.99% 静态像素落于 1.0*q1+0.25/wf 内（实现取 0.35/wf 留余量）；
     // 旧 3.0*q1..5.0*q1 在 4K 下宽达 9~27 px，误将 35.4%（3321/9373）动态伴随物体像素钳死到 cam_mv
     // （warp SAD 6.920 -> 12.836），导致行走/待机角色与动态物体局部撕裂；收紧后可保留动态 MV 同时稳定静态世界。
@@ -5578,7 +5578,7 @@ void on_upscale_submit(const void *input, void *context) noexcept
     }
 
     // 3) 锁外构造 sl::Constants（纯函数 build_constants + 字段填充）。
-    const ffx12::FrameInput *fi = static_cast<const ffx12::FrameInput *>(input);
+    const ffx::FrameInput *fi = static_cast<const ffx::FrameInput *>(input);
     ConstantsInput ci {};
     if (fi != nullptr)
     {
@@ -5596,7 +5596,7 @@ void on_upscale_submit(const void *input, void *context) noexcept
         ci.far_z = fi->camera_far;
         ci.fov_v = fi->camera_fov_vertical;
         ci.reset = fi->reset;
-        ci.motion_vectors_jittered = ffx12::motion_vectors_jittered();
+        ci.motion_vectors_jittered = ffx::motion_vectors_jittered();
     }
     if (!(ci.render_w > 0.0f))
         ci.render_w = static_cast<float>(snap.render_w);

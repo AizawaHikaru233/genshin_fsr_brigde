@@ -2228,7 +2228,7 @@ bool active_offsets(FieldOffsets &out)
 }
 
 // 2026-12-16（跨版本语义适配）：基于跨版本语义签名定位 FFX_FSR2 方法与字段偏移。
-bool detect_ffx12_callsite(std::uint64_t exe_base, SemanticCallsite &out)
+bool detect_fb_callsite(std::uint64_t exe_base, SemanticCallsite &out)
 {
     out = SemanticCallsite {};
     std::uint64_t il2_va = 0, il2_end = 0, image_size = 0;
@@ -2419,7 +2419,7 @@ bool detect_ffx12_callsite(std::uint64_t exe_base, SemanticCallsite &out)
 }
 
 // 兼容旧调用方的包装接口
-bool detect_ffx12_method_rvas(std::uint64_t exe_base,
+bool detect_fb_method_rvas(std::uint64_t exe_base,
                               std::uint32_t &render_rva,
                               std::uint32_t &ucb_rva,
                               std::uint32_t &camera_rva)
@@ -2428,7 +2428,7 @@ bool detect_ffx12_method_rvas(std::uint64_t exe_base,
     ucb_rva = 0;
     camera_rva = 0;
     SemanticCallsite cs {};
-    if (!detect_ffx12_callsite(exe_base, cs))
+    if (!detect_fb_callsite(exe_base, cs))
         return false;
     render_rva = cs.render_rva;
     ucb_rva = cs.ucb_rva;

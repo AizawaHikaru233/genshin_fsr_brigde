@@ -32,7 +32,7 @@ struct SemanticMenuTargets
     std::size_t scale_offset = 0;
 };
 
-bool detect_render_scale_menu_targets(HMODULE game_module, std::uint32_t fsr2_render_rva,
+bool detect_render_scale_menu_targets(HMODULE game_module, std::uint32_t fb_render_rva,
                                       SemanticMenuTargets &out);
 
 // Starts the Genshin render-scale menu integration on a worker thread.
@@ -41,7 +41,7 @@ bool detect_render_scale_menu_targets(HMODULE game_module, std::uint32_t fsr2_re
 // 游戏保持原生渲染精度档位与行为。
 void initialize_render_scale_menu(HMODULE bridge_module, render_scale_menu_log_fn log_callback,
                                   bool enabled,
-                                  render_scale_menu_rva_provider_fn fsr2_render_rva_provider = nullptr,
+                                  render_scale_menu_rva_provider_fn fb_render_rva_provider = nullptr,
                                   const std::array<float, 9> *custom_scales = nullptr);
 
 // 2026-12-16（生命周期安全）：DLL_PROCESS_DETACH 时无锁通知后台线程退出，避免 UAF。

@@ -1,8 +1,8 @@
 #pragma once
-// OptiScalerTimeBridge.h — 把 Ffx12Backend 的 D3D12 超分 GPU 耗时接入 OptiScaler 面板
+// OptiScalerTimeBridge.h — 把 FfxBackend 的 D3D12 超分 GPU 耗时接入 OptiScaler 面板
 //
 // 【为什么需要这个模块】
-//   原神是 D3D11 游戏，但 Ffx12Backend 自建 D3D12 设备/队列调用 ffx_api（FSR4）。
+//   原神是 D3D11 游戏，但 FfxBackend 自建 D3D12 设备/队列调用 ffx_api（FSR4）。
 //   OptiScaler（v0.9.5-final 已反汇编证实）通过拦截 ffxCreateContext / ffxDispatch：
 //     - 在 NVSDK_NGX_D3D12_Init 里初始化 UpscalerTimeDx12（2-slot Timestamp QueryHeap
 //       + 16B Readback 缓冲）；
@@ -42,7 +42,7 @@
 #include <cstdint>
 #include <cstring>
 
-namespace ffx12
+namespace ffx
 {
 namespace optiscaler_time
 {
@@ -558,4 +558,4 @@ __declspec(noinline) inline bool invoke_read_upscaling_time_seh(ReadUpscalingTim
 }
 
 } // namespace optiscaler_time
-} // namespace ffx12
+} // namespace ffx

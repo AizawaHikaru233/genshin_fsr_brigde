@@ -1,5 +1,5 @@
 #pragma once
-// Ffx12Backend.h — 进程内 ffx-api DX12 后端。
+// FfxBackend.h — 进程内 ffx-api DX12 后端。
 // 目标：桥在自有 D3D12 设备上通过部署的 runtime provider 运行 FSR，
 // 输入/输出经 D3D11 共享纹理与游戏互操作。
 //
@@ -17,7 +17,7 @@ struct ID3D12Device;
 struct ID3D12Fence;
 struct ID3D12Resource;
 
-namespace ffx12
+namespace ffx
 {
 // 2026-12-22（DLSS-G 真实相机矩阵）：随 FrameInput 传递的原生相机位姿（仅 DLSS-G 使用，不影响超分参数）。
 struct CameraPose
@@ -86,11 +86,11 @@ void set_motion_vectors_jittered(bool jittered);
 // 输入颜色为 HDR（10-bit 线性 HDR 管线）时置 true（FSR2 需按 HDR 处理颜色/曝光）。
 void set_hdr_input(bool hdr);
 // 后端选择（SDS §3.9A.3）：Native = 改造前行为（默认，REQ-04）；Ngx = 走 D3D11 NGX 后端。
-// 由桥的 ini 读取点（Ffx12Backend 键）设置；NgxBackend.cpp 只读 backend()，不自己存一份。
+// 由桥的 ini 读取点（FfxBackend 键）设置；NgxBackend.cpp 只读 backend()，不自己存一份。
 enum class BackendKind { Native, Ngx };
 void set_backend(BackendKind k);
 BackendKind backend();
-// 配置真值的只读查询（SDS §3.9A.2）：对应 g_* 在 Ffx12Backend.cpp 的匿名命名空间内，
+// 配置真值的只读查询（SDS §3.9A.2）：对应 g_* 在 FfxBackend.cpp 的匿名命名空间内，
 // 其它 TU（NgxBackend.cpp）读不到，必须经这两个 getter。实现在匿名命名空间之外。
 bool hdr_input();                 // ↔ set_hdr_input()
 bool motion_vectors_jittered();   // ↔ set_motion_vectors_jittered()
@@ -225,7 +225,7 @@ void set_compute_queue(bool enable);
 // 实际已建队列类型名（"compute" / "direct"），无锁只读（供启动横幅与日志上报）。
 const char *queue_type_name();
 // 2026-12-20（Phase 1：Ffx12D3D12SwapChain 交换链代理）：外部 D3D12 交换链代理在同适配器
-// 创建的 ID3D12Device，供 Ffx12Backend 直接复用（必须与游戏 D3D11 设备同一 LUID）；
+// 创建的 ID3D12Device，供 FfxBackend 直接复用（必须与游戏 D3D11 设备同一 LUID）；
 // 传入 nullptr 取消外部设备。仅保存 AddRef 引用；实际采用在 init_locked 里按 LUID 校验。
 void set_external_d3d12_device(ID3D12Device *device);
 
@@ -297,7 +297,7 @@ const char *selected_version_name();
 const char *matched_version_name();
 
 // 2026-12-20（Phase 2A）：向外部交换链代理导出本帧已共享的 Depth/MV 与相机/抖动参数，
-// 避免 Ffx12Backend 对 D3D12SwapChainProxy 产生编译期强耦合。
+// 避免 FfxBackend 对 D3D12SwapChainProxy 产生编译期强耦合。
 struct FgSharedFrameExport
 {
     ID3D12Resource *depth = nullptr;
@@ -334,4 +334,4 @@ struct FgSharedFrameExport
 };
 using FgFrameExportFn = void (*)(const FgSharedFrameExport &frame);
 void set_fg_frame_export_callback(FgFrameExportFn cb);
-} // namespace ffx12
+} // namespace ffx

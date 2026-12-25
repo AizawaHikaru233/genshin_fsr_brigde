@@ -1,5 +1,5 @@
-#include "Ffx12Backend.h"
-#include "Ffx12ShaderSource.h"   // 两份 HLSL 正文（T-1 迁出；native 与 ngx 共用）
+#include "FfxBackend.h"
+#include "FbShaderSource.h"   // 两份 HLSL 正文（T-1 迁出；native 与 ngx 共用）
 #include "NgxBackend.h"          // ngx::dispatch / ngx::should_release_all（T-6 分流点）
 #include "Ngx12Backend.h"         // ngx12::dispatch（D3D12 NGX 共享 ID3D12Device）
 // 2026-12-23（MLFI 4.0.2 静态世界 MV 去量化）：使用 NgxDlssG.h 纯逻辑层（双精度相机基 + 重投影矩阵），
@@ -41,7 +41,7 @@
 
 using namespace Microsoft::WRL;
 
-namespace ffx12
+namespace ffx
 {
 namespace
 {
@@ -550,7 +550,7 @@ constexpr int kFfxDispatchNotReached = -2147483647;
 std::atomic_int g_last_ffx_dispatch_rc { kFfxDispatchNotReached };
 
 // 2026-12-19（接入 OptiScaler Upscaler Time）：原神交换链为 DX11，OptiScaler 的
-// LocalPresent 只读 UpscalerTimeDx11 而不会读 UpscalerTimeDx12，导致 Ffx12Backend
+// LocalPresent 只读 UpscalerTimeDx11 而不会读 UpscalerTimeDx12，导致 FfxBackend
 // 在 D3D12 队列上录下的 GPU 时间戳从未落入 State::upscaleTimes。
 // 以下状态均在 g_mutex 内读写，无额外锁；探测失败/无 OptiScaler 时为 nullptr 空转。
 bool g_optiscaler_time_probed = false;
@@ -785,7 +785,7 @@ bool g_use_pq_chain = true;     // PQ 链开关（2026-12-19 默认开启：仅�
 // g_pq_chain_active 镜像最近一次 ensure_pool 的 pq_linear_active（运行态是否真走 PQ 链），供日志如实输出。
 std::atomic<bool> g_swapchain_hdr { false };
 std::atomic<bool> g_pq_chain_active { false };
-// 后端选择（SDS §3.9A.3(b)）：由桥的 ini 读取点（Ffx12Backend 键）经 set_backend() 设置。
+// 后端选择（SDS §3.9A.3(b)）：由桥的 ini 读取点（FfxBackend 键）经 set_backend() 设置。
 BackendKind g_backend = BackendKind::Native;   // 初值 Native = 改造前行为（REQ-04）
 
 
@@ -907,7 +907,7 @@ static const std::wstring &sdk234_log_dir()
 
 static void sdk234_step(const char *step)
 {
-#if defined(FFX12_DEBUG_STEPS)
+#if defined(FFX_DEBUG_STEPS)
     const std::wstring &dir = sdk234_log_dir();
     if (dir.empty())
         return; // 取不到模块目录则不写（避免又落到不可预测的位置）
@@ -926,7 +926,7 @@ static void sdk234_step(const char *step)
 }
 
 // 步进日志附参与异常过滤器以下保留
-#if defined(FFX12_DEBUG_STEPS)
+#if defined(FFX_DEBUG_STEPS)
 LPTOP_LEVEL_EXCEPTION_FILTER g_prev_exception_filter = nullptr;
 bool g_exception_filter_installed = false;
 
@@ -934,7 +934,7 @@ static LONG WINAPI sdk234_exception_filter(EXCEPTION_POINTERS *ep)
 {
     // 注意：异常处理器内不做可能抛异常/分配的操作 —— sdk234_log_dir() 返回的是
     // 已初始化的静态 wstring（首次调用在正常路径完成），此处仅做拼接与 fopen。
-    // 该处理器只在 FFX12_DEBUG_STEPS 下被安装（见 SetUnhandledExceptionFilter 调用点）。
+    // 该处理器只在 FFX_DEBUG_STEPS 下被安装（见 SetUnhandledExceptionFilter 调用点）。
     const std::wstring &dir = sdk234_log_dir();
     if (dir.empty())
         return EXCEPTION_CONTINUE_SEARCH;
@@ -1367,11 +1367,11 @@ static bool ensure_d12_fg_pipelines()
         return SUCCEEDED(g_d12dev->CreateComputePipelineState(
             &pso, IID_PPV_ARGS(out_pso))) && *out_pso != nullptr;
     };
-    const bool dm_ok = compile_cs(kD12FgDmHlsl, "ffx12_d12_fg_dm", nullptr, "cs_5_0",
+    const bool dm_ok = compile_cs(kD12FgDmHlsl, "ffx_d12_fg_dm", nullptr, "cs_5_0",
                                   &g_d12_fg_dm_pso);
     // 2026-12-23（超分 P1）：同源 CS 的纯超分变体（仅写 u3 底向上去量化 MV），共用同一根签名。
     const D3D_SHADER_MACRO upscale_only_defs[] = {{"UPSCALE_MV_ONLY", "1"}, {nullptr, nullptr}};
-    const bool udm_ok = compile_cs(kD12FgDmHlsl, "ffx12_d12_upscale_dm", upscale_only_defs, "cs_5_0",
+    const bool udm_ok = compile_cs(kD12FgDmHlsl, "ffx_d12_upscale_dm", upscale_only_defs, "cs_5_0",
                                    &g_d12_upscale_dm_pso);
     if (!dm_ok || !udm_ok)
     {
@@ -1390,7 +1390,7 @@ static bool ensure_d12_fg_pipelines()
         d12_opts.TypedUAVLoadAdditionalFormats)
     {
         const D3D_SHADER_MACRO inplace_defs[] = {{"INPLACE_MV_UAV", "1"}, {nullptr, nullptr}};
-        if (!compile_cs(kD12FgDmHlsl, "ffx12_d12_fg_dm_inplace", inplace_defs, "cs_5_1",
+        if (!compile_cs(kD12FgDmHlsl, "ffx_d12_fg_dm_inplace", inplace_defs, "cs_5_1",
                         &g_d12_fg_dm_inplace_pso))
         {
             g_d12_fg_dm_inplace_pso.Reset();
@@ -2680,7 +2680,7 @@ bool create_context(SdkContext &sc)
                  // 未带 jitter 的矢量重复施加补偿，表现为静止画面细微抖动。
                  (g_motion_vectors_jittered ? FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION : 0u);
     g_create_flags = desc.flags; // 供日志按真值输出（旧日志此处是硬编码字符串）
-    // 异常保护（2026-09-19，接入 Ffx12BackendTest 后实测发现）：
+    // 异常保护（2026-09-19，接入 FfxBackendTest 后实测发现）：
     // `g_runtime.create` 是**第三方 FFX SDK 的入口**，其 D3D12 后端路径在设备/适配器
     // 条件不满足时会**抛出异常**（实测：测试环境走到此处抛出非 std::exception 的异常；
     // 未捕获时表现为 std::terminate + 退出码 0xE06D7363，既无消息也无转储）。
@@ -4284,16 +4284,16 @@ void cleanup_partial_init_locked()
 #endif
     g_d11dev.Reset();
     release_active_sdk_module(true);
-#if defined(FFX12_DEBUG_STEPS)
+#if defined(FFX_DEBUG_STEPS)
     restore_debug_exception_filter();
 #endif
 }
 
 } // namespace
 
-// ★ 粘在匿名命名空间收口之后——此处【仍在 namespace ffx12 内】。★不要★再写 namespace ffx12 包裹：
-//   定义会落进 ffx12::ffx12，编译期完全干净、链接期 LNK2019 x4（SDS §3.9A.3(e)）。
-//   自验：grep -c "^namespace\|^} // namespace" Ffx12Backend.cpp 必须仍是 4。
+// ★ 粘在匿名命名空间收口之后——此处【仍在 namespace ffx 内】。★不要★再写 namespace ffx 包裹：
+//   定义会落进 ffx::ffx12，编译期完全干净、链接期 LNK2019 x4（SDS §3.9A.3(e)）。
+//   自验：grep -c "^namespace\|^} // namespace" FfxBackend.cpp 必须仍是 4。
 // §3.9A.2 的两个 getter + §3.9A.3(c) 的两个访问器（SDS §3.9A.3(f) 逐字）：
 bool hdr_input() { return g_hdr_input; }
 bool motion_vectors_jittered() { return g_motion_vectors_jittered; }
@@ -4380,11 +4380,11 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
     g_d11dev = game_device;
     // 清理：On12 引导已移除（不发生产品路线）。自建 D3D12 设备 + 共享句柄互操作。
     g_gpu_only_transport_available = false; // enabled only after direct gpu-interop dispatch lands.
-#if defined(FFX12_DEBUG_STEPS)
+#if defined(FFX_DEBUG_STEPS)
     install_debug_exception_filter(); // 仅 debug-step 构建安装，shutdown/回滚会恢复原过滤器
 #endif
     sdk234_step("init begin");
-#if defined(FFX12_DEBUG_STEPS)
+#if defined(FFX_DEBUG_STEPS)
     std::printf("[sdk234] init: device=%p dll=%ls\n", game_device, sdk_dll_path);
     std::fflush(stdout);
 #endif
@@ -4399,7 +4399,7 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
         adapter->GetDesc(&ad);
         g_d11_luid = (static_cast<std::uint64_t>(ad.AdapterLuid.HighPart) << 32) | ad.AdapterLuid.LowPart;
     }
-#if defined(FFX12_DEBUG_STEPS)
+#if defined(FFX_DEBUG_STEPS)
     std::printf("[sdk234] init: adapter obtained\n");
     std::fflush(stdout);
 #endif
@@ -4483,7 +4483,7 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
         const LUID d12 = g_d12dev->GetAdapterLuid();
         g_d12_luid = (static_cast<std::uint64_t>(d12.HighPart) << 32) | d12.LowPart;
     }
-#if defined(FFX12_DEBUG_STEPS)
+#if defined(FFX_DEBUG_STEPS)
     std::printf("[sdk234] init: d3d12 device ok\n");
     std::fflush(stdout);
 #endif
@@ -4593,7 +4593,7 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
         if (setup_ok)
         {
             ComPtr<ID3DBlob> blob, err;
-            const D3D_SHADER_MACRO defs[] = {{"FFX12_MOTION_RAW", "1"}, {nullptr, nullptr}};
+            const D3D_SHADER_MACRO defs[] = {{"FFX_MOTION_RAW", "1"}, {nullptr, nullptr}};
             const HRESULT chr = D3DCompile(g_motion_decode_d11_hlsl, std::strlen(g_motion_decode_d11_hlsl),
                                            nullptr, defs, nullptr, "main", "cs_5_0",
                                            D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
@@ -4614,7 +4614,7 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
             ComPtr<ID3DBlob> blob, err;
             const HRESULT chr = D3DCompile(g_depth_motion_merged_hlsl,
                                            std::strlen(g_depth_motion_merged_hlsl),
-                                           "ffx12_depth_motion_merged", nullptr, nullptr,
+                                           "ffx_depth_motion_merged", nullptr, nullptr,
                                            "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err);
             if (FAILED(chr) || !blob)
             {
@@ -4638,10 +4638,10 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
             // 2026-12-04：2-UAV 合并变体（默认 Fsr2UseReactiveMask=0 时省整图 reactive UAV 写）。
             // 同样可选：失败不置 setup_ok=false，退回上面的 3-UAV 合并变体或两次派发。
             ComPtr<ID3DBlob> blob2, err2;
-            const D3D_SHADER_MACRO defs2[] = {{"FFX12_MERGED_NO_REACTIVE", "1"}, {nullptr, nullptr}};
+            const D3D_SHADER_MACRO defs2[] = {{"FFX_MERGED_NO_REACTIVE", "1"}, {nullptr, nullptr}};
             const HRESULT chr2 = D3DCompile(g_depth_motion_merged_hlsl,
                                             std::strlen(g_depth_motion_merged_hlsl),
-                                            "ffx12_depth_motion_merged_2uav", defs2, nullptr,
+                                            "ffx_depth_motion_merged_2uav", defs2, nullptr,
                                             "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob2, &err2);
             if (FAILED(chr2) || !blob2)
             {
@@ -4662,10 +4662,10 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
             // 2026-12-19：stencil 过滤 reactive 变体（仅保留 (st & 4)==0 的无深度半透明层）。
             // 失败不置 setup_ok=false，dispatch_gpu_shared 自动退回 3-UAV 未过滤变体。
             ComPtr<ID3DBlob> blob_st, err_st;
-            const D3D_SHADER_MACRO defs_st[] = {{"FFX12_MERGED_STENCIL_REACTIVE", "1"}, {nullptr, nullptr}};
+            const D3D_SHADER_MACRO defs_st[] = {{"FFX_MERGED_STENCIL_REACTIVE", "1"}, {nullptr, nullptr}};
             const HRESULT chr_st = D3DCompile(g_depth_motion_merged_hlsl,
                                               std::strlen(g_depth_motion_merged_hlsl),
-                                              "ffx12_depth_motion_merged_stencil_reactive", defs_st, nullptr,
+                                              "ffx_depth_motion_merged_stencil_reactive", defs_st, nullptr,
                                               "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob_st, &err_st);
             if (FAILED(chr_st) || !blob_st)
             {
@@ -4704,9 +4704,9 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
                     }
                     return true;
                 };
-                if (!compile_cloth_cs(kD11ClothDepthSeedHlsl, "ffx12_cloth_seed", g_cloth_seed_cs) ||
-                    !compile_cloth_cs(kD11ClothDepthJfaHlsl, "ffx12_cloth_jfa", g_cloth_jfa_cs) ||
-                    !compile_cloth_cs(kD11ClothDepthApplyHlsl, "ffx12_cloth_apply", g_cloth_apply_cs))
+                if (!compile_cloth_cs(kD11ClothDepthSeedHlsl, "ffx_cloth_seed", g_cloth_seed_cs) ||
+                    !compile_cloth_cs(kD11ClothDepthJfaHlsl, "ffx_cloth_jfa", g_cloth_jfa_cs) ||
+                    !compile_cloth_cs(kD11ClothDepthApplyHlsl, "ffx_cloth_apply", g_cloth_apply_cs))
                 {
                     g_cloth_seed_cs.Reset();
                     g_cloth_jfa_cs.Reset();
@@ -4718,7 +4718,7 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
                 {
                     // 2026-12-24（Perf #15）：JFA 8/4/2/1 LDS 融合变体为可选优化，编译失败仅回退原逐拍循环。
                     const bool jfa8421_ok =
-                        compile_cloth_cs(kD11ClothDepthJfa8421Hlsl, "ffx12_cloth_jfa_8421", g_cloth_jfa_8421_cs);
+                        compile_cloth_cs(kD11ClothDepthJfa8421Hlsl, "ffx_cloth_jfa_8421", g_cloth_jfa_8421_cs);
                     if (!jfa8421_ok)
                         g_cloth_jfa_8421_cs.Reset();
                     sdk_note(L"cloth depth repair cs ready: 1/4-res JFA (jfa8421=%d)", jfa8421_ok ? 1 : 0);
@@ -4729,11 +4729,11 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
             {
                 ComPtr<ID3DBlob> blob_pq2, err_pq2;
                 const D3D_SHADER_MACRO defs_pq2[] = {
-                    {"FFX12_MERGED_NO_REACTIVE", "1"},
-                    {"FFX12_MERGED_PQ_DECODE", "1"}, {nullptr, nullptr}};
+                    {"FFX_MERGED_NO_REACTIVE", "1"},
+                    {"FFX_MERGED_PQ_DECODE", "1"}, {nullptr, nullptr}};
                 const HRESULT chr_pq2 = D3DCompile(g_depth_motion_merged_hlsl,
                                                     std::strlen(g_depth_motion_merged_hlsl),
-                                                    "ffx12_depth_motion_merged_2uav_pq",
+                                                    "ffx_depth_motion_merged_2uav_pq",
                                                     defs_pq2, nullptr, "main", "cs_5_0",
                                                     D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
                                                     &blob_pq2, &err_pq2);
@@ -4755,11 +4755,11 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
                 }
                 ComPtr<ID3DBlob> blob_pq3, err_pq3;
                 const D3D_SHADER_MACRO defs_pq3[] = {
-                    {"FFX12_MERGED_STENCIL_REACTIVE", "1"},
-                    {"FFX12_MERGED_PQ_DECODE", "1"}, {nullptr, nullptr}};
+                    {"FFX_MERGED_STENCIL_REACTIVE", "1"},
+                    {"FFX_MERGED_PQ_DECODE", "1"}, {nullptr, nullptr}};
                 const HRESULT chr_pq3 = D3DCompile(g_depth_motion_merged_hlsl,
                                                     std::strlen(g_depth_motion_merged_hlsl),
-                                                    "ffx12_depth_motion_merged_stencil_pq",
+                                                    "ffx_depth_motion_merged_stencil_pq",
                                                     defs_pq3, nullptr, "main", "cs_5_0",
                                                     D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
                                                     &blob_pq3, &err_pq3);
@@ -4785,7 +4785,7 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
             {
                 ComPtr<ID3DBlob> blob_pqd, err_pqd;
                 if (SUCCEEDED(D3DCompile(g_pq_decode_d11_hlsl, std::strlen(g_pq_decode_d11_hlsl),
-                                         "ffx12_pq_decode", nullptr, nullptr, "main", "cs_5_0",
+                                         "ffx_pq_decode", nullptr, nullptr, "main", "cs_5_0",
                                          D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
                                          &blob_pqd, &err_pqd)) &&
                     blob_pqd &&
@@ -4803,7 +4803,7 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
             {
                 ComPtr<ID3DBlob> blob_pqe, err_pqe;
                 if (SUCCEEDED(D3DCompile(g_pq_encode_d11_hlsl, std::strlen(g_pq_encode_d11_hlsl),
-                                         "ffx12_pq_encode", nullptr, nullptr, "main", "cs_5_0",
+                                         "ffx_pq_encode", nullptr, nullptr, "main", "cs_5_0",
                                          D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
                                          &blob_pqe, &err_pqe)) &&
                     blob_pqe &&
@@ -4824,7 +4824,7 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
             {
                 ComPtr<ID3DBlob> blob_ds, err_ds;
                 if (SUCCEEDED(D3DCompile(g_downsample_d11_hlsl, std::strlen(g_downsample_d11_hlsl),
-                                         "ffx12_downsample", nullptr, nullptr, "main", "cs_5_0",
+                                         "ffx_downsample", nullptr, nullptr, "main", "cs_5_0",
                                          D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
                                          &blob_ds, &err_ds)) &&
                     blob_ds &&
@@ -4843,7 +4843,7 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
                 ComPtr<ID3DBlob> blob_dsp, err_dsp;
                 if (SUCCEEDED(D3DCompile(g_downsample_pq_encode_d11_hlsl,
                                          std::strlen(g_downsample_pq_encode_d11_hlsl),
-                                         "ffx12_downsample_pq_encode", nullptr, nullptr, "main",
+                                         "ffx_downsample_pq_encode", nullptr, nullptr, "main",
                                          "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob_dsp, &err_dsp)) &&
                     blob_dsp &&
                     SUCCEEDED(g_d11dev->CreateComputeShader(blob_dsp->GetBufferPointer(),
@@ -5170,7 +5170,7 @@ void shutdown()
         }
     }
     g_preloaded.clear();
-#if defined(FFX12_DEBUG_STEPS)
+#if defined(FFX_DEBUG_STEPS)
     restore_debug_exception_filter();
 #endif
     // b0 缓存（含其失效）已随实例资源一起释放/失效，见 release_instance_res。
@@ -5323,10 +5323,10 @@ bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::u
     //   绝不能插在上方 if 的条件行与它唯一的 return false 之间——那样会被吞成 body，
     //   编译零警告但所有 dispatch 恒返回 false（本项目第 4 类 BLOCKER 的典型形态）。
     //
-    // g_backend 与 BackendKind 都是 ffx12 的符号，且本块就贴在 ffx12::dispatch() 体内，
-    // 与 g_backend 的存储（同一 TU 的匿名命名空间，Ffx12Backend.cpp:379）处于同一作用域
+    // g_backend 与 BackendKind 都是 ffx12 的符号，且本块就贴在 ffx::dispatch() 体内，
+    // 与 g_backend 的存储（同一 TU 的匿名命名空间，FfxBackend.cpp:379）处于同一作用域
     // ⇒ 可直接裸写。若哪天这段被挪到别的 TU，必须改写成
-    //   ffx12::backend() == ffx12::BackendKind::Ngx
+    //   ffx::backend() == ffx::BackendKind::Ngx
     if (g_backend == BackendKind::Ngx)
     {
         // ★ 复刻 native 路径下游（本函数内、分流点之后）的两道判空。不能靠共用：分流后
@@ -5387,7 +5387,7 @@ bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::u
 
         // 统计口径：不是与 native 完全同口径，而是「计数一致、rc 只记最终值」。
         // native 路径在下方两行写这两个全局；ngx 模式下那两行不可达，故本分支自己写一次。
-        // kFfxDispatchOk 不存在（全仓库只有 kFfxDispatchNotReached，Ffx12Backend.cpp:316）。
+        // kFfxDispatchOk 不存在（全仓库只有 kFfxDispatchNotReached，FfxBackend.cpp:316）。
         // 成功用 0（与 FFX_API_RETURN_OK 同值），失败沿用既有哨兵。
         g_dispatch_counter.fetch_add(1, std::memory_order_relaxed);
         g_last_ffx_dispatch_rc.store(ok ? 0 : kFfxDispatchNotReached, std::memory_order_relaxed);
@@ -5399,7 +5399,7 @@ bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::u
 #endif
     g_dispatch_counter.fetch_add(1, std::memory_order_relaxed);
     g_last_ffx_dispatch_rc.store(kFfxDispatchNotReached, std::memory_order_relaxed);
-#if defined(FFX12_DEBUG_STEPS)
+#if defined(FFX_DEBUG_STEPS)
     std::printf("[sdk234] dispatch enter active=%d\n", g_active.load(std::memory_order_relaxed) ? 1 : 0);
     std::fflush(stdout);
 #endif
@@ -5419,7 +5419,7 @@ bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::u
         if (!init_locked(device.Get(), g_sdk_path.c_str()))
             return false;
     }
-#if defined(FFX12_DEBUG_STEPS)
+#if defined(FFX_DEBUG_STEPS)
     std::printf("[sdk234] init done, ensuring pool %ux%u -> %ux%u\n", input.render_w, input.render_h,
                 input.display_w, input.display_h);
     std::fflush(stdout);
@@ -6054,4 +6054,4 @@ void get_chain_samples(ChainSampleData &out)
 }
 #endif
 
-} // namespace ffx12
+} // namespace ffx

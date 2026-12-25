@@ -566,8 +566,8 @@ void run_synthetic_pe_detect_test()
     std::memcpy(img + k_render_rva, render_body, sizeof(render_body));
 
     il2cpp_callsite::SemanticCallsite out {};
-    const bool ok = il2cpp_callsite::detect_ffx12_callsite(reinterpret_cast<std::uint64_t>(img), out);
-    CHECK(ok, "synthetic PE: detect_ffx12_callsite succeeds");
+    const bool ok = il2cpp_callsite::detect_fb_callsite(reinterpret_cast<std::uint64_t>(img), out);
+    CHECK(ok, "synthetic PE: detect_fb_callsite succeeds");
     CHECK(out.camera_rva == k_cam_rva, "synthetic PE: camera_rva exact");
     CHECK(out.render_rva == k_render_rva, "synthetic PE: render_rva exact");
     CHECK(out.projection_setter_rva == k_mat_rva, "synthetic PE: projection_setter_rva exact");
@@ -578,14 +578,14 @@ void run_synthetic_pe_detect_test()
 
     // 负例：BoolSetter 序言不匹配 -> 失败
     img[k_bool_rva + 10] = 0x48;
-    CHECK(!il2cpp_callsite::detect_ffx12_callsite(reinterpret_cast<std::uint64_t>(img), out),
+    CHECK(!il2cpp_callsite::detect_fb_callsite(reinterpret_cast<std::uint64_t>(img), out),
           "synthetic PE: mismatched BoolSetter rejected");
     img[k_bool_rva + 10] = 0x0F;
 
     // 负例：Render 歧义（窗口内出现第二个匹配函数）-> 失败
     std::memcpy(img + k_dup_render_rva, render_body, sizeof(render_body));
     ptrs[ptr_count++] = reinterpret_cast<std::uint64_t>(img) + k_dup_render_rva;
-    CHECK(!il2cpp_callsite::detect_ffx12_callsite(reinterpret_cast<std::uint64_t>(img), out),
+    CHECK(!il2cpp_callsite::detect_fb_callsite(reinterpret_cast<std::uint64_t>(img), out),
           "synthetic PE: ambiguous Render rejected");
 
     VirtualFree(img, 0, MEM_RELEASE);

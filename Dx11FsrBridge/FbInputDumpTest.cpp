@@ -7,10 +7,10 @@
 // 覆盖：
 //   1. crc32_bytes        —— 对齐标准测试向量
 //   2. half_to_float      —— 对齐 IEEE 754 半精度
-//   3. decode_motion_rgba10 —— 对齐 Ffx12Backend.cpp 的 CS 公式（含中性点 0.498039）
+//   3. decode_motion_rgba10 —— 对齐 FfxBackend.cpp 的 CS 公式（含中性点 0.498039）
 //   4. encode_png_rgba    —— 结构 + 每个 chunk 的 CRC + zlib stored 解压回读逐字节比对
 //   5. make_raw_header    —— 离线脚本依赖的定长头
-#include "Fsr2InputDump.h"
+#include "FbInputDump.h"
 
 #include <cmath>
 #include <cstdint>
@@ -102,33 +102,33 @@ int main()
     // ---------- 1. CRC32 标准向量 ----------
     {
         const char *s = "123456789";
-        const std::uint32_t crc = fsr2dump::crc32_bytes(reinterpret_cast<const std::uint8_t *>(s), 9);
+        const std::uint32_t crc = fb_input_dump::crc32_bytes(reinterpret_cast<const std::uint8_t *>(s), 9);
         check("crc32(\"123456789\") == 0xCBF43926", crc == 0xCBF43926u);
     }
 
     // ---------- 2. half → float ----------
     {
-        check("half 0x0000 == 0.0", nearly(fsr2dump::half_to_float(0x0000), 0.0f, 1e-6f));
-        check("half 0x3C00 == 1.0", nearly(fsr2dump::half_to_float(0x3C00), 1.0f, 1e-6f));
-        check("half 0x4000 == 2.0", nearly(fsr2dump::half_to_float(0x4000), 2.0f, 1e-6f));
-        check("half 0xBC00 == -1.0", nearly(fsr2dump::half_to_float(0xBC00), -1.0f, 1e-6f));
-        check("half 0x3555 ~= 0.3333", nearly(fsr2dump::half_to_float(0x3555), 0.333251953f, 1e-5f));
+        check("half 0x0000 == 0.0", nearly(fb_input_dump::half_to_float(0x0000), 0.0f, 1e-6f));
+        check("half 0x3C00 == 1.0", nearly(fb_input_dump::half_to_float(0x3C00), 1.0f, 1e-6f));
+        check("half 0x4000 == 2.0", nearly(fb_input_dump::half_to_float(0x4000), 2.0f, 1e-6f));
+        check("half 0xBC00 == -1.0", nearly(fb_input_dump::half_to_float(0xBC00), -1.0f, 1e-6f));
+        check("half 0x3555 ~= 0.3333", nearly(fb_input_dump::half_to_float(0x3555), 0.333251953f, 1e-5f));
     }
 
     // ---------- 3. motion 平方解码（必须与后端 CS 一致） ----------
     {
         float mx = 0, my = 0;
-        fsr2dump::decode_motion_rgba10(0.498039f, 0.498039f, &mx, &my);
+        fb_input_dump::decode_motion_rgba10(0.498039f, 0.498039f, &mx, &my);
         check("motion 中性点 0.498039 => 位移 0", nearly(mx, 0.0f, 1e-6f) && nearly(my, 0.0f, 1e-6f));
 
-        fsr2dump::decode_motion_rgba10(0.5f, 0.5f, &mx, &my);
+        fb_input_dump::decode_motion_rgba10(0.5f, 0.5f, &mx, &my);
         check("motion 0.5 => 极小负位移", mx < 0.0f && std::fabs(mx) < 1e-4f);
 
-        fsr2dump::decode_motion_rgba10(1.0f, 0.0f, &mx, &my);
+        fb_input_dump::decode_motion_rgba10(1.0f, 0.0f, &mx, &my);
         check("motion 1.0 => -4*d^2 (d=0.501961)", nearly(mx, -1.007843f, 1e-4f));
         check("motion 0.0 => +4*d^2 (d=-0.498039)", nearly(my, 0.992172f, 1e-4f));
 
-        fsr2dump::decode_motion_rgba10(0.498039f, 1.0f, &mx, &my);
+        fb_input_dump::decode_motion_rgba10(0.498039f, 1.0f, &mx, &my);
         check("motion x/y 独立解算", nearly(mx, 0.0f, 1e-6f) && my < 0.0f);
     }
 
@@ -139,7 +139,7 @@ int main()
         for (std::size_t i = 0; i < rgba.size(); ++i)
             rgba[i] = static_cast<std::uint8_t>(i * 7 + 3);
 
-        const std::vector<std::uint8_t> png = fsr2dump::encode_png_rgba(rgba.data(), w, h);
+        const std::vector<std::uint8_t> png = fb_input_dump::encode_png_rgba(rgba.data(), w, h);
         check("PNG 非空", !png.empty());
 
         const std::uint8_t sig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
@@ -158,7 +158,7 @@ int main()
             const char *type = reinterpret_cast<const char *>(&png[pos + 4]);
             const std::uint8_t *payload = &png[pos + 8];
             const std::uint32_t stored_crc = be32(&png[pos + 8 + len]);
-            const std::uint32_t calc_crc = fsr2dump::crc32_bytes(&png[pos + 4], 4 + len);
+            const std::uint32_t calc_crc = fb_input_dump::crc32_bytes(&png[pos + 4], 4 + len);
             if (stored_crc != calc_crc)
                 crc_all_ok = false;
             if (std::memcmp(type, "IHDR", 4) == 0)
@@ -210,13 +210,13 @@ int main()
         }
 
         // 边界：空输入与零尺寸
-        check("w=0 返回空", fsr2dump::encode_png_rgba(rgba.data(), 0, h).empty());
-        check("nullptr 返回空", fsr2dump::encode_png_rgba(nullptr, w, h).empty());
+        check("w=0 返回空", fb_input_dump::encode_png_rgba(rgba.data(), 0, h).empty());
+        check("nullptr 返回空", fb_input_dump::encode_png_rgba(nullptr, w, h).empty());
     }
 
     // ---------- 5. raw 头 ----------
     {
-        const std::vector<std::uint8_t> hdr = fsr2dump::make_raw_header(1920, 1080, 24, 7680, 12345);
+        const std::vector<std::uint8_t> hdr = fb_input_dump::make_raw_header(1920, 1080, 24, 7680, 12345);
         check("raw 头为 64 字节", hdr.size() == 64);
         check("magic = FDMP", hdr[0] == 'F' && hdr[1] == 'D' && hdr[2] == 'M' && hdr[3] == 'P');
         auto le32 = [&](std::size_t o)
@@ -241,101 +241,101 @@ int main()
     {
         // (a) 未配置触发 ⇒ 立刻开抓（保持旧行为），且抓满 frames 帧即停
         {
-            fsr2dump::TriggerConfig cfg;
+            fb_input_dump::TriggerConfig cfg;
             cfg.frames = 2;
             cfg.require_trigger = false;
-            fsr2dump::TriggerRuntime rt;
+            fb_input_dump::TriggerRuntime rt;
             const std::uint64_t t = 1000;
-            fsr2dump::TriggerOut a = fsr2dump::trigger_update(cfg, rt, t, false);
+            fb_input_dump::TriggerOut a = fb_input_dump::trigger_update(cfg, rt, t, false);
             check("触发:未配置 ⇒ 立刻开抓", a.started && a.capture_now && !a.finished);
             check("触发:source=immediate", std::string(a.source) == "immediate");
-            fsr2dump::TriggerOut b = fsr2dump::trigger_update(cfg, rt, t + 1, false);
+            fb_input_dump::TriggerOut b = fb_input_dump::trigger_update(cfg, rt, t + 1, false);
             check("触发:第2帧抓到且本轮结束", b.capture_now && b.finished);
-            fsr2dump::TriggerOut c = fsr2dump::trigger_update(cfg, rt, t + 2, false);
+            fb_input_dump::TriggerOut c = fb_input_dump::trigger_update(cfg, rt, t + 2, false);
             check("触发:未配置时不会无限抓（抓满即停）", !c.capture_now && !c.started);
         }
 
         // (b) 热键触发：可重复；会话进行中忽略新的按下
         {
-            fsr2dump::TriggerConfig cfg;
+            fb_input_dump::TriggerConfig cfg;
             cfg.frames = 3;
             cfg.hotkey = 122;
             cfg.require_trigger = true;
-            fsr2dump::TriggerRuntime rt;
+            fb_input_dump::TriggerRuntime rt;
             const std::uint64_t t = 5000;
             check("触发:配了热键但没按 ⇒ 不抓",
-                  !fsr2dump::trigger_update(cfg, rt, t, false).capture_now);
-            fsr2dump::TriggerOut s1 = fsr2dump::trigger_update(cfg, rt, t + 10, true);
+                  !fb_input_dump::trigger_update(cfg, rt, t, false).capture_now);
+            fb_input_dump::TriggerOut s1 = fb_input_dump::trigger_update(cfg, rt, t + 10, true);
             check("触发:热键按下 ⇒ 开抓且当帧即抓",
                   s1.started && s1.capture_now && std::string(s1.source) == "hotkey");
-            fsr2dump::TriggerOut s2 = fsr2dump::trigger_update(cfg, rt, t + 11, true);
+            fb_input_dump::TriggerOut s2 = fb_input_dump::trigger_update(cfg, rt, t + 11, true);
             check("触发:会话中再按热键被忽略", !s2.started && s2.capture_now);
-            fsr2dump::TriggerOut s3 = fsr2dump::trigger_update(cfg, rt, t + 12, false);
+            fb_input_dump::TriggerOut s3 = fb_input_dump::trigger_update(cfg, rt, t + 12, false);
             check("触发:第3帧抓完 ⇒ finished", s3.finished && s3.capture_now);
             check("触发:轮次计数=1", rt.session_count == 1);
-            fsr2dump::TriggerOut s4 = fsr2dump::trigger_update(cfg, rt, t + 20, true);
+            fb_input_dump::TriggerOut s4 = fb_input_dump::trigger_update(cfg, rt, t + 20, true);
             check("触发:抓完后热键可再次触发", s4.started && s4.capture_now);
             check("触发:轮次计数=2", rt.session_count == 2);
         }
 
         // (c) 延时自动：到点触发一次，之后不再自动触发
         {
-            fsr2dump::TriggerConfig cfg;
+            fb_input_dump::TriggerConfig cfg;
             cfg.frames = 1;
             cfg.autostart_sec = 30;
             cfg.require_trigger = true;
-            fsr2dump::TriggerRuntime rt;
+            fb_input_dump::TriggerRuntime rt;
             const std::uint64_t t = 100000;
-            check("触发:延时未到 ⇒ 不抓", !fsr2dump::trigger_update(cfg, rt, t, false).capture_now);
+            check("触发:延时未到 ⇒ 不抓", !fb_input_dump::trigger_update(cfg, rt, t, false).capture_now);
             check("触发:延时 29.9s ⇒ 不抓",
-                  !fsr2dump::trigger_update(cfg, rt, t + 29900, false).capture_now);
-            fsr2dump::TriggerOut a = fsr2dump::trigger_update(cfg, rt, t + 30000, false);
+                  !fb_input_dump::trigger_update(cfg, rt, t + 29900, false).capture_now);
+            fb_input_dump::TriggerOut a = fb_input_dump::trigger_update(cfg, rt, t + 30000, false);
             check("触发:延时 30s ⇒ 自动开抓",
                   a.started && a.capture_now && std::string(a.source) == "timer");
             check("触发:自动只发生一次（标志置位）", rt.autostart_fired);
-            fsr2dump::TriggerOut b = fsr2dump::trigger_update(cfg, rt, t + 90000, false);
+            fb_input_dump::TriggerOut b = fb_input_dump::trigger_update(cfg, rt, t + 90000, false);
             check("触发:再等 60s 也不会自动重复", !b.started && !b.capture_now);
         }
 
         // (d) 热键与定时都配 ⇒ 谁先到算谁；热键不消耗自动触发额度
         {
-            fsr2dump::TriggerConfig cfg;
+            fb_input_dump::TriggerConfig cfg;
             cfg.frames = 1;
             cfg.hotkey = 122;
             cfg.autostart_sec = 30;
             cfg.require_trigger = true;
-            fsr2dump::TriggerRuntime rt;
+            fb_input_dump::TriggerRuntime rt;
             const std::uint64_t t = 7000;
-            fsr2dump::TriggerOut a = fsr2dump::trigger_update(cfg, rt, t + 100, true);
+            fb_input_dump::TriggerOut a = fb_input_dump::trigger_update(cfg, rt, t + 100, true);
             check("触发:热键先到 ⇒ source=hotkey", a.started && std::string(a.source) == "hotkey");
             check("触发:热键触发不消耗自动触发", !rt.autostart_fired);
         }
 
         // (e) 帧间间隔：未到间隔不抓，到了才抓
         {
-            fsr2dump::TriggerConfig cfg;
+            fb_input_dump::TriggerConfig cfg;
             cfg.frames = 3;
             cfg.interval_ms = 100;
             cfg.require_trigger = false;
-            fsr2dump::TriggerRuntime rt;
+            fb_input_dump::TriggerRuntime rt;
             const std::uint64_t t = 2000;
-            fsr2dump::TriggerOut a = fsr2dump::trigger_update(cfg, rt, t, false);
+            fb_input_dump::TriggerOut a = fb_input_dump::trigger_update(cfg, rt, t, false);
             check("间隔:首帧立刻抓", a.capture_now && !a.finished);
-            fsr2dump::TriggerOut b = fsr2dump::trigger_update(cfg, rt, t + 50, false);
+            fb_input_dump::TriggerOut b = fb_input_dump::trigger_update(cfg, rt, t + 50, false);
             check("间隔:未到 100ms ⇒ 不抓", !b.capture_now);
-            fsr2dump::TriggerOut c = fsr2dump::trigger_update(cfg, rt, t + 100, false);
+            fb_input_dump::TriggerOut c = fb_input_dump::trigger_update(cfg, rt, t + 100, false);
             check("间隔:到 100ms ⇒ 抓", c.capture_now && !c.finished);
-            fsr2dump::TriggerOut d = fsr2dump::trigger_update(cfg, rt, t + 200, false);
+            fb_input_dump::TriggerOut d = fb_input_dump::trigger_update(cfg, rt, t + 200, false);
             check("间隔:第3帧抓完 ⇒ finished", d.capture_now && d.finished);
         }
 
         // (f) 退化输入 frames=0 不应永不停机（按 1 帧处理）
         {
-            fsr2dump::TriggerConfig cfg;
+            fb_input_dump::TriggerConfig cfg;
             cfg.frames = 0;
             cfg.require_trigger = false;
-            fsr2dump::TriggerRuntime rt;
-            fsr2dump::TriggerOut a = fsr2dump::trigger_update(cfg, rt, 42, false);
+            fb_input_dump::TriggerRuntime rt;
+            fb_input_dump::TriggerOut a = fb_input_dump::trigger_update(cfg, rt, 42, false);
             check("退化:frames=0 按 1 帧处理并结束", a.capture_now && a.finished);
         }
     }

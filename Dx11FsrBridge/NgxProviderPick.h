@@ -38,7 +38,7 @@
 // 只有 <cstdint> 与 <cstddef>。加依赖就会失去"能在任何机器上跑单测"这个唯一优势。
 //
 // 命名空间用小写 snake_case：与仓库其它模块（ffx12 / ngx / ngx_param_map /
-// fsr2_family_takeover / transparent_jitter …）一致。
+// fb_family_takeover / transparent_jitter …）一致。
 
 #pragma once
 

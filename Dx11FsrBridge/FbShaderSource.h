@@ -1,10 +1,10 @@
 #pragma once
-// 本头只放 HLSL 源码字符串，供 Ffx12Backend.cpp（native 路径）与 NgxBackend.cpp（ngx 路径）共用。
+// 本头只放 HLSL 源码字符串，供 FfxBackend.cpp（native 路径）与 NgxBackend.cpp（ngx 路径）共用。
 // 未定义任何变体宏时，预处理展开结果与迁移前逐字节相同；改公式必须两边同时验证。
-namespace ffx12 {
+namespace ffx {
 
 // 深度提取：out_depth[id.xy] = in_depth.Load(int3(id.xy,0)).x * g_depth_scale;   （b0.x）
-// 来源：Ffx12Backend.cpp:458-471（原文逐字节迁出，含 R"( ... )" 两端的空行）
+// 来源：FfxBackend.cpp:458-471（原文逐字节迁出，含 R"( ... )" 两端的空行）
 inline constexpr char g_depth_extract_hlsl[] = R"(
 cbuffer DepthParams : register(b0)
 {
@@ -22,7 +22,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
 // motion 解码：float2 d = c.rg - 0.498039; float2 mv = -sign(d)*(4.0*d*d)*g_flip;
 //              out_reactive[id.xy] = c.b;                                        （u1）
-// 来源：Ffx12Backend.cpp:478-511（原文逐字节迁出，含 FFX12_MOTION_RAW 变体宏）
+// 来源：FfxBackend.cpp:478-511（原文逐字节迁出，含 FFX_MOTION_RAW 变体宏）
 inline constexpr char g_motion_decode_d11_hlsl[] = R"(
 cbuffer MotionParams : register(b0)
 {
@@ -31,14 +31,14 @@ cbuffer MotionParams : register(b0)
 };
 Texture2D<float4> in_mv : register(t0);
 RWTexture2D<float2> out_mv : register(u0);
-#if !defined(FFX12_MOTION_NO_REACTIVE)
+#if !defined(FFX_MOTION_NO_REACTIVE)
 RWTexture2D<float> out_reactive : register(u1);
 #endif
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
     float4 c = in_mv.Load(int3(id.xy, 0));
-    #if defined(FFX12_MOTION_RAW)
+    #if defined(FFX_MOTION_RAW)
     // 不解码变体：把通道按 R16G16 归一化运动矢量直接读出（只做方向翻转）。
     // 用途：验证/绕开"游戏 motion 是 R10G10B10A2 signed-in-unorm 平方编码"这一前提。
     // 历史缺陷：Ffx12MotionDecode 曾是**空开关**（g_decode_motion 除赋值外无任何读取点，
@@ -49,7 +49,7 @@ void main(uint3 id : SV_DispatchThreadID)
     float2 mv = -sign(d) * (4.0 * d * d) * g_flip;
     #endif
     out_mv[id.xy] = mv;
-#if !defined(FFX12_MOTION_NO_REACTIVE)
+#if !defined(FFX_MOTION_NO_REACTIVE)
     out_reactive[id.xy] = c.b; // motion B 通道（bits 20..29）= reactive 源（历史第 62 轮实证）
 #endif
 }
@@ -58,9 +58,9 @@ void main(uint3 id : SV_DispatchThreadID)
 // 合并变体（2026-11-27）：深度提取 + motion 默认平方解码在一次派发里完成。
 //   t0 = 游戏深度，t1 = 游戏 motion；u0 = 提取后的深度，u1 = 解码 motion，u2 = reactive（可选）。
 //   b0 只有一份 cbuffer（原 DepthParams / MotionParams 合并）：x=depth_scale，y=flip。
-//   2026-12-04：新增 FFX12_MERGED_NO_REACTIVE 宏变体（默认 Fsr2UseReactiveMask=0 时由
-//   Ffx12Backend 选用），省略 u2 声明与整图写回，避免默认配置每帧白写一张 render 尺寸 UAV。
-//   2026-12-19（XeSS 拖影与角色边缘抖动兼顾）：新增 FFX12_MERGED_STENCIL_REACTIVE 宏变体，
+//   2026-12-04：新增 FFX_MERGED_NO_REACTIVE 宏变体（默认 Fsr2UseReactiveMask=0 时由
+//   FfxBackend 选用），省略 u2 声明与整图写回，避免默认配置每帧白写一张 render 尺寸 UAV。
+//   2026-12-19（XeSS 拖影与角色边缘抖动兼顾）：新增 FFX_MERGED_STENCIL_REACTIVE 宏变体，
 //   额外绑定 t2 stencil（.g = stencil 字节）并改用双阈值速度门控：
 //     · 无深度半透明羽翼/披风（(st & 4)==0）：smoothstep(0.0008, 0.0025, length(mv))；
 //     · 不透明角色（(st & 4)!=0）：smoothstep(0.0045, 0.0120, length(mv))；
@@ -81,18 +81,18 @@ cbuffer MergedParams : register(b0)
 };
 Texture2D<float4> in_depth : register(t0);
 Texture2D<float4> in_mv : register(t1);
-#if defined(FFX12_MERGED_STENCIL_REACTIVE)
+#if defined(FFX_MERGED_STENCIL_REACTIVE)
 Texture2D<uint2> in_stencil : register(t2);
 #endif
-#if defined(FFX12_MERGED_PQ_DECODE)
+#if defined(FFX_MERGED_PQ_DECODE)
 Texture2D<float4> in_pq : register(t3);
 #endif
 RWTexture2D<float> out_depth : register(u0);
 RWTexture2D<float2> out_mv : register(u1);
-#if !defined(FFX12_MERGED_NO_REACTIVE)
+#if !defined(FFX_MERGED_NO_REACTIVE)
 RWTexture2D<float> out_reactive : register(u2);
 #endif
-#if defined(FFX12_MERGED_PQ_DECODE)
+#if defined(FFX_MERGED_PQ_DECODE)
 RWTexture2D<float4> out_lin : register(u3);
 #endif
 #if defined(WITH_DLSSG_FLIP)
@@ -119,8 +119,8 @@ void main(uint3 id : SV_DispatchThreadID)
         out_mv_flip[flip_xy]    = float2(mv.x, -mv.y);
     }
 #endif
-#if !defined(FFX12_MERGED_NO_REACTIVE)
-#if defined(FFX12_MERGED_STENCIL_REACTIVE)
+#if !defined(FFX_MERGED_NO_REACTIVE)
+#if defined(FFX_MERGED_STENCIL_REACTIVE)
     // 2026-12-19（XeSS 双阈值速度门控 reactive）：
     //   · 无深度半透明羽翼/披风（(st & 4)==0）：18 帧实测静止 p99<=0.00066、转动 p10>=0.0032
     //     ⇒ smoothstep(0.0008, 0.0025, mv_mag)，静止零抖动、运动去残影；
@@ -136,7 +136,7 @@ void main(uint3 id : SV_DispatchThreadID)
     out_reactive[id.xy] = c.b; // motion B 通道（bits 20..29）= reactive 源（历史第 62 轮实证）
 #endif
 #endif
-#if defined(FFX12_MERGED_PQ_DECODE)
+#if defined(FFX_MERGED_PQ_DECODE)
     // 2026-12-19（优化 A）：与 g_pq_decode_d11_hlsl 逐字同公式的 ST.2084 PQ → scRGB 线性 FP16 解码，
     // 供同尺寸（render==color）合并输入路径一次派发写完 u3 = out_lin。
     float4 pq_c = in_pq.Load(int3(id.xy, 0));
@@ -711,4 +711,4 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 )";
 
-} // namespace ffx12
+} // namespace ffx

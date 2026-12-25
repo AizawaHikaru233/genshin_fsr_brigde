@@ -20,8 +20,8 @@ namespace ngx_param_map
 //     ev.flags   = 0;
 //     if (ev.is_hdr)                              ev.flags |= IsHDR;
 //                                                 ev.flags |= MVLowRes;     // ★ 恒设
-//     if (ffx12::motion_vectors_jittered())       ev.flags |= MVJittered;
-//     if (ffx12::depth_inverted())                ev.flags |= DepthInverted;
+//     if (ffx::motion_vectors_jittered())       ev.flags |= MVJittered;
+//     if (ffx::depth_inverted())                ev.flags |= DepthInverted;
 //
 // ★ 位顺序无关（|= 可交换），但**位的集合**必须一模一样：
 //   is_hdr ⇒ bit0；恒有 bit1；mv_jittered ⇒ bit2；depth_inverted ⇒ bit3。
@@ -41,10 +41,10 @@ CreateFlagsOutput map_create_flags(const CreateFlagsInput &in)
 // ---------------------------------------------------------------------------
 // b) Jitter
 // ---------------------------------------------------------------------------
-// 重构前（Dx11FsrBridge.cpp 的 try_fsr2_translation_draw()，jitter switch）：
-//     const float use_jx = g_config.ffx12_jitter_delay ? st->prev_jx : jit_src_x;
-//     const float use_jy = g_config.ffx12_jitter_delay ? st->prev_jy : jit_src_y;
-//     switch (g_config.ffx12_jitter_mode)
+// 重构前（Dx11FsrBridge.cpp 的 try_fb_upscale_draw()，jitter switch）：
+//     const float use_jx = g_config.fb_jitter_delay ? st->prev_jx : jit_src_x;
+//     const float use_jy = g_config.fb_jitter_delay ? st->prev_jy : jit_src_y;
+//     switch (g_config.fb_jitter_mode)
 //     {
 //         case 1: sdk_in.jitter_x = use_jx * (float)sdk_in.render_w;  ... break;
 //         case 2: break;   // ★ 不写 ⇒ 保留 switch 前的值
@@ -105,10 +105,10 @@ JitterOutput map_jitter(const JitterInput &in)
 // ---------------------------------------------------------------------------
 // c) MV scale
 // ---------------------------------------------------------------------------
-// 重构前（Dx11FsrBridge.cpp 的 try_fsr2_translation_draw()，motion scale 段）：
-//     const float mv_sign = g_config.fsr2_positive_motion_vector_scale ? 1.0f : -1.0f;
-//     sdk_in.motion_scale_x = mv_sign * (float)sdk_in.render_w * g_config.ffx12_motion_scale;
-//     sdk_in.motion_scale_y = mv_sign * (float)sdk_in.render_h * g_config.ffx12_motion_scale;
+// 重构前（Dx11FsrBridge.cpp 的 try_fb_upscale_draw()，motion scale 段）：
+//     const float mv_sign = g_config.fb_positive_motion_vector_scale ? 1.0f : -1.0f;
+//     sdk_in.motion_scale_x = mv_sign * (float)sdk_in.render_w * g_config.fb_motion_scale;
+//     sdk_in.motion_scale_y = mv_sign * (float)sdk_in.render_h * g_config.fb_motion_scale;
 //
 // ★ 结合顺序 = (mv_sign * W) * scale（左结合）。改成 mv_sign * (W * scale)
 //   在极端值下可能差一个 ulp ⇒ 这里**照抄左结合**。

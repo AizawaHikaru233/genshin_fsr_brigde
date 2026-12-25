@@ -49,7 +49,7 @@
 #pragma comment(lib, "advapi32.lib")
 
 #include "BridgeLogger.h"
-#include "Ffx12Backend.h"
+#include "FfxBackend.h"
 #include "MvPrecisionUpgrade.h"
 #include "NgxBackend.h"
 #include "NgxDepthSrvFmt.h"
@@ -2902,7 +2902,7 @@ void detach_on_process_exit() noexcept
 // ============================================================================
 // 每帧入口：D3D11 预处理 -> D3D12 NGX EvaluateFeature（共享围栏异步）-> D3D11 输出后处理
 // ============================================================================
-bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t instance_key,
+bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t instance_key,
               const ngx_dlssg::DlssgFlipTargets *flip_targets,
               bool *out_did_flip,
               const ngx_dlssg::DlssgHudlessTarget *hudless_target,
@@ -3022,7 +3022,7 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64
 
     const bool pool_changed = !g_inst.pool_valid || !same_pool_key(g_inst.key, key);
     const ngx_param_map::CreateFlagsInput cf_in {
-        resolve_is_hdr(pq_linear), ffx12::depth_inverted(), ffx12::motion_vectors_jittered(),
+        resolve_is_hdr(pq_linear), ffx::depth_inverted(), ffx::motion_vectors_jittered(),
         pq_linear
     };
     const std::uint32_t want_flags = ngx_param_map::map_create_flags(cf_in).flags;
@@ -3240,7 +3240,7 @@ bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64
     //    确保早退时命令列表保持闭合状态。
     if (g_params == nullptr)
         return false;
-    // ffx12::FrameInput 的 jitter_x/y 与 motion_scale_x/y 已由 Dx11FsrBridge.cpp 完成像素映射，
+    // ffx::FrameInput 的 jitter_x/y 与 motion_scale_x/y 已由 Dx11FsrBridge.cpp 完成像素映射，
     // 直接透传，不得再套 map_jitter/map_mv_scale（会二次翻转）。
     set_tex12(g_params, NVSDK_NGX_Parameter_Color, g_inst.color_d12.Get());
     set_tex12(g_params, NVSDK_NGX_Parameter_Output, g_inst.output_d12.Get());

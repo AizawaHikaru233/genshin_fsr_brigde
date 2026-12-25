@@ -76,7 +76,7 @@ namespace d3d12_proxy
             HANDLE event = nullptr;
             UINT64 fence_value = 0;
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
-            // 2026-12-23（FFX FG 重塑）：保持本帧 Ffx12Backend 导出的纯原生 D3D12 捕获槽资源存活，
+            // 2026-12-23（FFX FG 重塑）：保持本帧 FfxBackend 导出的纯原生 D3D12 捕获槽资源存活，
             // 直到 Present 后 next_v_post 完成（释放该命令槽时才能由后端复用）。
             ComPtr<ID3D12Resource> retained_fg_depth;
             ComPtr<ID3D12Resource> retained_fg_mv;
@@ -520,7 +520,7 @@ MrtOut main(float4 pos : SV_Position)
             ~SwapChainProxy() { destroy(); }
 
             // 2026-12-24（Perf #4，对齐 7645280）：FFX FG 激活帧的共享后缓冲/UI 拷贝在 Present 前 v2 即完成，
-            // 将 D3D11 Wait(v2) 延迟至下一帧 ffx12::dispatch（写后缓冲）前，解除 MLFI 4.0.2 对下一帧 3D 渲染的串行阻塞。
+            // 将 D3D11 Wait(v2) 延迟至下一帧 ffx::dispatch（写后缓冲）前，解除 MLFI 4.0.2 对下一帧 3D 渲染的串行阻塞。
             void on_midframe_before_backbuffer_write()
             {
                 if (m_torn_down.load(std::memory_order_acquire))
@@ -545,8 +545,8 @@ MrtOut main(float4 pos : SV_Position)
                 }
             }
 
-            // 2026-12-20（Phase 2A）：记录本帧 Ffx12Backend 导出的共享 Depth/MV 与相机参数。
-            // 2026-12-23（FFX FG 重塑）：记录本帧 Ffx12Backend 在 UpscaleEnd 同命令列表内捕获的
+            // 2026-12-20（Phase 2A）：记录本帧 FfxBackend 导出的共享 Depth/MV 与相机参数。
+            // 2026-12-23（FFX FG 重塑）：记录本帧 FfxBackend 在 UpscaleEnd 同命令列表内捕获的
             // 翻转 Depth/MV 与翻转超分输出（HUDLess，pre-overlay）及相机参数。
             void on_midframe_fg_data(const FgFrameData &data)
             {
@@ -1994,7 +1994,7 @@ MrtOut main(float4 pos : SV_Position)
                             m_fg_sc_active = true;
                             m_fg_ctx_failed = false;
                             // 2026-12-20（Phase 2A 延迟建上下文）：先置位 m_fg_active，确保外层
-                            // is_frame_gen_active() 立即为 true 并注册 Ffx12Backend 导出回调。
+                            // is_frame_gen_active() 立即为 true 并注册 FfxBackend 导出回调。
                             m_fg_active.store(true, std::memory_order_release);
                             hr = S_OK;
                             if (m_cb.log)
@@ -2137,7 +2137,7 @@ MrtOut main(float4 pos : SV_Position)
 #endif
 
                 // 2026-12-23（同步 Present）：非 Streamline 路径统一走主线程同步 Present，
-                // m_ffx_fg_mode 仅标识 FFX FG 交换链模式，与 Ffx12Backend 同步超分保证输入/输出同帧对齐。
+                // m_ffx_fg_mode 仅标识 FFX FG 交换链模式，与 FfxBackend 同步超分保证输入/输出同帧对齐。
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
                 m_ffx_fg_mode = (!m_streamline_mode && m_fg_sc_active);
                 // 2026-12-24（Perf #7，对齐 7645280/2e7c0b9）：FFX FG 模式恢复默认异步 Present 线程；
@@ -4251,7 +4251,7 @@ MrtOut main(float4 pos : SV_Position)
                 // 2026-12-23（NgxReflex 默认挂载）：非 Streamline 路径在锁外预先激活/发送 Reflex 帧起始标记。
                 if (!m_streamline_mode && m_cb.on_sync_present_pre != nullptr && m_d12_dev)
                     m_cb.on_sync_present_pre(this, m_d12_dev.Get());
-                // 2026-12-23（FFX FG 重塑）：取本帧 Ffx12Backend 在 UpscaleEnd 同命令列表内捕获的
+                // 2026-12-23（FFX FG 重塑）：取本帧 FfxBackend 在 UpscaleEnd 同命令列表内捕获的
                 // 翻转 Depth/MV 与翻转超分输出（HUDLess）。
                 RetainedFgFrame fg {};
                 bool hdr_reshade_bb_dirty = false;
@@ -4339,7 +4339,7 @@ MrtOut main(float4 pos : SV_Position)
                             prof_has_sig11 = true;
                         }
 #endif
-                        // 2026-12-24（Perf #4）：兜底消费残留的延迟 v2（3D 帧切入纯 UI 帧跳过 ffx12::dispatch 时），
+                        // 2026-12-24（Perf #4）：兜底消费残留的延迟 v2（3D 帧切入纯 UI 帧跳过 ffx::dispatch 时），
                         // 在 Signal(v1)/Flush 前保证上一帧共享后缓冲拷贝已完成。
                         const UINT64 leftover_v2 = m_pending_bb_wait_v2.exchange(0, std::memory_order_acq_rel);
                         if (leftover_v2 != 0 && m_fence12_d12->GetCompletedValue() < leftover_v2)
@@ -4890,7 +4890,7 @@ MrtOut main(float4 pos : SV_Position)
                                     if (m_ffx_fg_mode && run_fg)
                                     {
                                         // 2026-12-24（Perf #4，对齐 7645280）：v2 已在 Present/MLFI 提交前完成拷贝，
-                                        // 延迟到下一帧 ffx12::dispatch 前等待 v2，避免拖住 D3D11 下一帧渲染。
+                                        // 延迟到下一帧 ffx::dispatch 前等待 v2，避免拖住 D3D11 下一帧渲染。
                                         m_pending_bb_wait_v2.store(v2, std::memory_order_release);
                                         v_post = next_v_post;
                                     }
@@ -5065,7 +5065,7 @@ MrtOut main(float4 pos : SV_Position)
                 }
 #endif
 
-                // 2026-12-24（Perf #4）：兜底消费残留的延迟 v2（3D 帧切入纯 UI 帧跳过 ffx12::dispatch 时），
+                // 2026-12-24（Perf #4）：兜底消费残留的延迟 v2（3D 帧切入纯 UI 帧跳过 ffx::dispatch 时），
                 // 在 Signal(v1) 前保证上一帧共享后缓冲拷贝已完成。
                 const UINT64 leftover_v2 = m_pending_bb_wait_v2.exchange(0, std::memory_order_acq_rel);
                 if (leftover_v2 != 0 && m_fence12_d12->GetCompletedValue() < leftover_v2)
@@ -5193,7 +5193,7 @@ MrtOut main(float4 pos : SV_Position)
 
                 // 2026-12-25（Perf #30，回退 Perf #9 遗留 job_uses_ring_bb 跳过）：
                 // Perf #9（HDR10 295→275，+0.50 ms）、Perf #10（SDR -14 FPS）与 Perf #18（-17 FPS）均证实
-                // 跳过 m_pending_bb_wait_v2 会绕开 Perf #17（ffx12::dispatch() 后等待上一帧 v2）的 1 帧并发节拍，
+                // 跳过 m_pending_bb_wait_v2 会绕开 Perf #17（ffx::dispatch() 后等待上一帧 v2）的 1 帧并发节拍，
                 // 使 D3D11 提前 2 帧撞上 m_space_cv(k_max_pending_presents=2) 背压并吞掉 Perf #29 MRT 的收益。
                 // 统一所有 saw_midframe 路径走 Perf #17 节拍（仍保留 m_hudless_slot_v2[slot] 按槽安全守护）。
                 const bool saw_midframe =

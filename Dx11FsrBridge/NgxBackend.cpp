@@ -59,7 +59,7 @@
 
 // ---- ③ 本项目 ----
 #include "BridgeLogger.h" // ★★ blog::Level / blog::write / blog::cat（S5：漏它 ⇒ 39 条 error）
-#include "Ffx12Backend.h" // ffx12::FrameInput / ffx12::backend()
+#include "FfxBackend.h" // ffx::FrameInput / ffx::backend()
 #include "NgxBackend.h"
 // #11 阶段 B（2026-11-29）：NGX 初始化前的准入判定（纯函数，零平台依赖，只 include <cstdint>）。
 //   ensure_init 第 5c 步只调这里的 decide() / refusal_reason()，**不做任何位比较** ——
@@ -87,18 +87,18 @@
 // ★ 2026-11-13（独立审查第 1 条）：白名单 rc 失败时必须回报"累积 pass 未被替换"，
 //   否则 FSR2 族预处理 pass 会继续被跳过、而这一路没有桥输出 ⇒ 冻帧到 500ms 过期。
 //   为什么**可以**从这里直接调（跨模块耦合的评估结论）：
-//     · 同 Dll：Fsr2FamilyTakeover.cpp 与本文件同在 Dx11FsrBridge.dll，符号外部链接；
+//     · 同 Dll：FbFamilyTakeover.cpp 与本文件同在 Dx11FsrBridge.dll，符号外部链接；
 //     · 该模块的状态是 **std::atomic**（g_accumulate_replaced 是 atomic_bool），
-//       不在 ffx12::g_mutex 保护范围内也无所谓 —— 它自己的注释就写明是跨线程 atomic
+//       不在 ffx::g_mutex 保护范围内也无所谓 —— 它自己的注释就写明是跨线程 atomic
 //       （Dx11FsrBridge.cpp 的钩子上每 draw 读写它，这里持 g_mutex 调用只是**更严**的串行化）；
 //     · 语义上是"上报一个事实"（本次累积替换失败），不是"命令对方做事" ——
 //       调用方向与既有的 note_family_notify 一致（都是 Dx11FsrBridge.cpp → 本模块的
-//       反向：本模块 → fsr2_family_takeover）。两个方向都只碰 atomic，无环、无锁序问题。
+//       反向：本模块 → fb_family_takeover）。两个方向都只碰 atomic，无环、无锁序问题。
 //   ★ 备选方案（评估后否决）：在 NgxBackend.h 导出一个 ngx::notify_family_...
 //     再让 Dx11FsrBridge.cpp 转发 —— 那只是把同一次调用多绕一层；
 //     而"复用 g_release_all"（已评估）会**改变它的全局放手语义**（0→1 不可逆，
 //     置位后本实例再也回不来），远超本条要修的范围。⇒ 直接调是最小改动。
-#include "Fsr2FamilyTakeover.h"
+#include "FbFamilyTakeover.h"
 
 // ---- ④ NGX（本段显式引入的两个 NGX 头）----
 //   ★ 不保证「首次引入」：NgxParamGuard.h 更早被 include，且它已无条件引入 nvsdk_ngx_params.h。
@@ -111,7 +111,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shell32.lib")
 
-// ★ 本项目 Ffx12Backend.cpp:34 有 using namespace Microsoft::WRL; 的写法，
+// ★ 本项目 FfxBackend.cpp:34 有 using namespace Microsoft::WRL; 的写法，
 //   本 TU 不照抄，而是显式写一行（否则裸 ComPtr 处报 C7568：
 //   "ComPtr": 后面跟 "::" 的标识符必须是类或命名空间名）：
 using Microsoft::WRL::ComPtr;
@@ -201,10 +201,10 @@ namespace {
 
 // ============================================================================
 // §3.4.1 的 qpc_us()：**必须在 NgxBackend.cpp 里自己定义一份**
-// Ffx12Backend.cpp 的同名函数在匿名命名空间内（内部链接），本 TU 根本调不到
+// FfxBackend.cpp 的同名函数在匿名命名空间内（内部链接），本 TU 根本调不到
 // （照抄即 C3861）。2026-12-06：Windows 保证 QPC 频率在系统启动后全局恒定，
 // 改为进程内首次调用缓存一次频率；保留 c.QuadPart * 1000000.0 / k_freq 与零频
-// 守卫，浮点口径与改动前及 Ffx12Backend 两侧逐位一致。
+// 守卫，浮点口径与改动前及 FfxBackend 两侧逐位一致。
 // ============================================================================
 static std::uint64_t qpc_us()
 {
@@ -216,7 +216,7 @@ static std::uint64_t qpc_us()
             : 0.0;
     }();
     if (k_freq == 0.0)
-        return 0;   // 零频守卫，与改动前及 Ffx12Backend 口径一致
+        return 0;   // 零频守卫，与改动前及 FfxBackend 口径一致
     LARGE_INTEGER c {};
     QueryPerformanceCounter(&c);
     return static_cast<std::uint64_t>(c.QuadPart * 1000000.0 / k_freq);
@@ -402,21 +402,21 @@ struct NgxInstance
 
     // ---- b0 常数缓冲（16 B，depth/merged 两条 CS 共用）----
     Microsoft::WRL::ComPtr<ID3D11Buffer> cb;
-    float cb_uploaded_depth = std::numeric_limits<float>::quiet_NaN();  // 缓存判据（照 Ffx12Backend.cpp:1680-1683）
+    float cb_uploaded_depth = std::numeric_limits<float>::quiet_NaN();  // 缓存判据（照 FfxBackend.cpp:1680-1683）
     float cb_uploaded_flip  = std::numeric_limits<float>::quiet_NaN();
 
     // ---- 2026-11-28（OPEN-ISSUES §10）：**独立 motion CS 专用**的第二份 b0 ----
     // 为什么必须单独一份：g_motion_decode_d11_hlsl 的 cbuffer MotionParams 只声明了一个实参
-    //   g_flip（Ffx12ShaderSource.h:27-31，另一个成员只是 g_pad 占位）⇒ 它读的是 **b0.x**。
+    //   g_flip（FbShaderSource.h:27-31，另一个成员只是 g_pad 占位）⇒ 它读的是 **b0.x**。
     //   而共享 cb 的 b0.x 是 depth_scale ⇒ 合并派发不可用、退回两次派发时，motion 矢量被乘上
     //   depth_scale（NgxDepthScale=1.0 时两者相等，症状被掩盖）。
     //   合并变体的 MergedParams 有 g_depth_scale / g_flip 两个成员、读 b0.y，不受影响，仍绑 cb。
-    // 形状照 Ffx12Backend.cpp:254（motion_cb 字段）/ :2337（只写 {flip, 0, 0, 0}）；缓存判据与
+    // 形状照 FfxBackend.cpp:254（motion_cb 字段）/ :2337（只写 {flip, 0, 0, 0}）；缓存判据与
     //   cb_uploaded_flip 同风格。
-    // 与 Ffx12Backend.cpp 的关系（如实记录）：那边 *不是* 同样形状 —— r.motion_cb（:254）被
+    // 与 FfxBackend.cpp 的关系（如实记录）：那边 *不是* 同样形状 —— r.motion_cb（:254）被
     //   depth 提取（约 :2312）与独立 motion（约 :2338）**共用**，两者各有独立缓存判据；
     //   于是「写方按自己的缓存跳过上传、读方拿到对方刚写的值」这一同型隐患在那边依然存在
-    //   （当前不可达：ffx12::set_depth_scale 无调用者 ⇒ 其 g_depth_scale 恒 1.0、与 flip 同值）。
+    //   （当前不可达：ffx::set_depth_scale 无调用者 ⇒ 其 g_depth_scale 恒 1.0、与 flip 同值）。
     //   本条只在 NGX 侧修，Ffx12 侧另记 OPEN-ISSUES。
     Microsoft::WRL::ComPtr<ID3D11Buffer> motion_cb;
     float motion_cb_uploaded_flip = std::numeric_limits<float>::quiet_NaN();
@@ -518,7 +518,7 @@ struct NgxInstance
 // ---- 进程级状态位 ----
 std::atomic<bool> g_release_all { false };   // D9 全局放手；0→1 后不可逆，只读于两道 gate
 // 放手后已归还过一次（见 dispatch 第 2b 步）。普通 bool，不是 atomic：只在
-//   ffx12::dispatch() 持 g_mutex 的调用栈内读写；同段 g_inited / g_available 与 shader 段的
+//   ffx::dispatch() 持 g_mutex 的调用栈内读写；同段 g_inited / g_available 与 shader 段的
 //   g_shader_object_failed 都是普通 bool，原则见 g_passthrough / g_ngx_frame_count 旁的注释。
 bool g_let_go_released = false;
 bool g_inited    = false;   // ensure_init 成功过（**失败路径不置位**，见 §3.4.2 与 B-9 的更正）
@@ -534,7 +534,7 @@ bool g_available = false;   // SuperSampling 可用
 //   而 hit.path 已经打在紧邻的 "provider resolved=… module=…" 行上；再存一份**没有读取点**的
 //   副本只会变成死状态（本仓库对"加了字段却没人读"的历史事故有明确记录）。
 // ★ 形态纪律不变：它**不是** atomic —— 写方（ensure_init）与读方（日志）都在
-//   ffx12::dispatch() 持 g_mutex 的调用栈内，与 g_inited / g_available 的前提完全相同。
+//   ffx::dispatch() 持 g_mutex 的调用栈内，与 g_inited / g_available 的前提完全相同。
 const wchar_t *g_provider_kind = L"unknown";   // 指向字符串字面量（静态存储期），无需持有
 // 2026-11-15（谁在提供 CreateFeature 入口）：**入口模块**的完整路径。
 // 为什么在"不存 path"之上又加这一份：两者不是同一个事实。hit.path 是**装载来源**
@@ -587,7 +587,7 @@ std::uint64_t g_prev_key = 0;
 
 // 2026-12-20（Stage B，NGX DLSS-G Phase 1）：
 // g_dlssg_shared_input 由 load_config 写入（初始化线程）、create_pool 读取（渲染线程）⇒ atomic。
-// g_dlssg_pre_overlay_cb 由 load_config 注册、Ffx12Backend::dispatch 锁外读取。
+// g_dlssg_pre_overlay_cb 由 load_config 注册、FfxBackend::dispatch 锁外读取。
 // g_dlssg_snap 是叶子锁 g_dlssg_snap_mutex 保护的池快照（持 depth/motion 强引用）；
 // 持锁期间不调外部回调、不取其他锁。
 // ★ 不得插在 g_release_all 与 g_let_go_released 之间（NgxShapeGuardTest T-13 d 腿 60 行上限）。
@@ -597,8 +597,8 @@ std::mutex g_dlssg_snap_mutex;
 DlssgPoolSnapshot g_dlssg_snap;
 
 // ---- 配置（9 个 NGX ini 键 + NgxCrossKeyReuse 的落地变量，与 §3.13 的 8 个 setter
-//      + ngx::set_cross_key_reuse + ffx12::set_backend 一一对应）----
-// 注意：Ffx12Backend 那个键**不在这里** —— 它归 ffx12::set_backend()，见 §3.13.1。
+//      + ngx::set_cross_key_reuse + ffx::set_backend 一一对应）----
+// 注意：FfxBackend 那个键**不在这里** —— 它归 ffx::set_backend()，见 §3.13.1。
 unsigned long long        g_app_id        = 1337;
 std::vector<std::wstring> g_feature_dirs;              // NgxFeatureDirs 的**原始输入**（空 = 自动探测）
 std::vector<std::wstring> g_feature_dir_storage;       // ★ 解析后的字符串本体（PathListInfo 的持有者）
@@ -609,7 +609,7 @@ std::vector<const wchar_t *> g_feature_dir_ptrs;       // PathListInfo.Path 指�
 // T-8：三态与探测状态
 // ★ m4（T-8 审核）：探测状态是**跨线程**的——
 //   写方 = hooked_set_color_space1（在游戏的 Present/Init 线程上跑），
-//   读方 = ngx::dispatch（在 ffx12::g_mutex 内，但是另一个线程）。
+//   读方 = ngx::dispatch（在 ffx::g_mutex 内，但是另一个线程）。
 //   裸 bool 的读写在 C++ 内存模型下是数据竞争（UB），且编译器可以把它提到循环外/合并两次读。
 //   ⇒ 必须是 atomic，两端统一 memory_order_relaxed：
 //     这不是同步手段（没有任何数据靠这个标志发布），只是消除 UB。
@@ -645,7 +645,7 @@ bool                      g_passthrough   = false;
 //   （fail-open：这一局不创建超分实例，下游照旧交回原生上采样）；false = 与阶段 A **行为等价**
 //   （初始化前只观测、不参与任何判定；键=0 时只多两次 bool 判断与短路，不走任何新分支）。
 // ★ 为什么是普通 bool 而不是 std::atomic：与 g_passthrough 同形 —— 写方是 load_config()
-//   （初始化线程），读方只在 ffx12::dispatch() 持 g_mutex 的调用栈内（见本文件 414-417 行的
+//   （初始化线程），读方只在 ffx::dispatch() 持 g_mutex 的调用栈内（见本文件 414-417 行的
 //   形态纪律）。只有跨 TU **无锁**读取的量才必须是 atomic（g_release_all 是那种），配置项不是。
 // ★ 默认 false 的第二个理由（除「默认值 = 改动前行为」之外）：判定所依赖的反向命题
 //   「厂商答 raw∈{4,8} ⇒ Init 必然失败」在现场**零样本**；若默认开，这类机器永不再产出
@@ -654,7 +654,7 @@ bool                      g_refuse_unsupported { false };
 
 // ---- NgxCrossKeyReuse（默认 true）----
 // ★ 为什么是 std::atomic<bool> 而 g_passthrough 是普通 bool：
-//   两者形态不同，是**按访问面**选的，不是风格不一致。g_passthrough 只在 ffx12::dispatch()
+//   两者形态不同，是**按访问面**选的，不是风格不一致。g_passthrough 只在 ffx::dispatch()
 //   持 g_mutex 的调用栈内被读写（§3.3.4.2 形态纪律），加 atomic 是纯开销；
 //   而本键的**写**发生在 Dx11FsrBridge.cpp 的 load_config()（初始化线程），
 //   **读**发生在 ensure_instance()（渲染线程，被 draw 钩子调用）。二者之间没有 g_mutex
@@ -706,7 +706,7 @@ std::atomic<unsigned> g_ngx_log_count { 0 };   // §3.11.3 的 200 条硬限流
 // ★ 类型：普通 std::uint64_t，**不是 atomic** —— 本文件的状态形态纪律（§3.3.4.2）是
 //   「除 g_release_all / g_logged_config / g_ngx_log_count 外都是普通变量」；
 //   g_ngx_log_count 之所以必须是 atomic，是因为 NGX 日志回调来自任意线程（§3.11.3），
-//   而本计数器只在 ngx::dispatch 内自增/读取，dispatch 只在 ffx12::g_mutex 内被调用
+//   而本计数器只在 ngx::dispatch 内自增/读取，dispatch 只在 ffx::g_mutex 内被调用
 //   （SDS §4.4 B-8「timed_mutex 保证串行」），没有任何跨线程暴露面。
 //   ⇒ 加 atomic 等于为一个不存在的竞争付一次全内存序，且破坏本文件的形态纪律。
 std::uint64_t g_ngx_frame_count = 0;
@@ -1291,7 +1291,7 @@ static void NVSDK_CONV ngx_log_cb(const char *message,
 
 // 本 DLL 所在目录（**不含**尾部分隔符）。
 // ★ 必须 GetModuleHandleExW(FROM_ADDRESS)：GetModuleFileNameW(nullptr, …) 取到的是**宿主 exe**
-//   （Ffx12Backend.cpp 里「GetModuleFileNameW(nullptr) 取到宿主 exe」那条注释是同一教训；
+//   （FfxBackend.cpp 里「GetModuleFileNameW(nullptr) 取到宿主 exe」那条注释是同一教训；
 //   行号会漂移，按内容定位）。
 static std::wstring self_module_dir()
 {
@@ -1548,19 +1548,19 @@ static void log_config_snapshot()
 {
     // 第 1 行：三条前置的字面值（用户裁决：按 SDS 字面串打印）。
     // 到达本函数即证明三条前置成立（唯一调用链：Dx11FsrBridge.cpp 的
-    // try_fsr2_translation_draw() 内 if (g_config.ffx12 && il2cpp_callsite::active()) 块
-    // → ffx12::dispatch() 内的 ngx::dispatch 调用点 → 本函数）。
+    // try_fb_upscale_draw() 内 if (g_config.ffx12 && il2cpp_callsite::active()) 块
+    // → ffx::dispatch() 内的 ngx::dispatch 调用点 → 本函数）。
     // 行号会随其它改动漂移，故只写函数名，不写死行号。
-    // fsr2_mode 的字面值取自 SDS §3.10.2 的固定串。
-    log_ngx_error(L"ngx_core preconditions ffx12=1 fsr2_mode=2 callsite_active=1");
+    // fb_upscale_mode 的字面值取自 SDS §3.10.2 的固定串。
+    log_ngx_error(L"ngx_core preconditions ffx12=1 fb_upscale_mode=2 callsite_active=1");
 
     // 第 2 行：**按 SDS 原样，不加 backend=**（用户裁决；后端状态行由桥在 blog::init() 后独立打）。
     log_ngx_error(L"ngx_core appid=%llu preset=%d loglevel=%d passthrough=%d",
                   g_app_id, g_render_preset, g_log_level, g_passthrough ? 1 : 0);
 
     // 第 3 行：HDR 取值链。
-    // ★ ffx12_hdr 取 ffx12::hdr_input()（SDS §3.9A.2 的两个 getter 之一）。
-    //   **不能**在本 TU 里 extern 声明或直接读 g_hdr_input：后者位于 Ffx12Backend.cpp 的匿名
+    // ★ ffx12_hdr 取 ffx::hdr_input()（SDS §3.9A.2 的两个 getter 之一）。
+    //   **不能**在本 TU 里 extern 声明或直接读 g_hdr_input：后者位于 FfxBackend.cpp 的匿名
     //   命名空间内（:371），本 TU 根本读不到（照抄即 C2065）。
     //
     // ★★ M2 修复（T-8 审核）：本行的 HDR 字段**必须与 build_create_flags 同源**，
@@ -1592,7 +1592,7 @@ static void log_config_snapshot()
         const char *snap_src = "?";
         const bool snap_hdr = resolve_is_hdr(&snap_src);
         log_ngx_error(L"ngx_core hdr_flag=%d src=ngx_hdr(%d) ffx12_hdr=%d src_kind=%hs color_fmt=%d",
-                      snap_hdr ? 1 : 0, snap_hdr ? 1 : 0, ffx12::hdr_input() ? 1 : 0,
+                      snap_hdr ? 1 : 0, snap_hdr ? 1 : 0, ffx::hdr_input() ? 1 : 0,
                       snap_src, static_cast<int>(snap_fmt));
         // 2026-12-01（NgxHdr 两态化）：非法值的三件证据一起打 —— 原始串（用户到底写了什么）、
         //   生效值（实际用了什么）、invalid 位（输入是否被拒）。缺任一件，用户看到的行为与
@@ -1660,7 +1660,7 @@ static bool fail_init(const wchar_t *reason, unsigned rc)
 //   所以 external 走这里的**可重试**收尾：只做 5 秒退避、不置 g_release_all，最多
 //   kSoftInitRetries 次；用尽后才按确定性失败收尾（reason=provider_missing）。
 // ★ 计数器是普通 unsigned（与 g_init_retry_after_us 同形态纪律：只在
-//   ffx12::dispatch() 持 g_mutex 的调用栈内访问）；shutdown_all **不清**它 ——
+//   ffx::dispatch() 持 g_mutex 的调用栈内访问）；shutdown_all **不清**它 ——
 //   清掉会让换设备时把窗口计数重置，等于允许无限重试。
 // ============================================================================
 constexpr unsigned kSoftInitRetries = 12;   // 12 × 5 s ≈ 60 s 窗口
@@ -2373,7 +2373,7 @@ static bool ensure_init_prepare(InitContext &ctx)
         const ngx_provider_pick::PickOutcome outcome = ngx_provider_pick::pick(pick_mode, probes);
 
         // 决策取证行：把「要什么来源 / 注册表走到哪一档 / 外部有没有命中 / 最终怎么裁决」放在一行。
-        // 为什么值得单独一行：`Ffx12Backend=ngx` 只说用户要 ngx，provider resolved= 只说最终用了谁，
+        // 为什么值得单独一行：`FfxBackend=ngx` 只说用户要 ngx，provider resolved= 只说最终用了谁，
         //   而"为什么没用上外部实现"恰恰要靠**中间这一档**才能回答 —— 那正是这套纯函数抽出来的目的。
         // ★ 频次：每次 ensure_init 一条（首初始化 + 5 秒退避后的重试），不在每帧路径上。
         //   ⚠️ soft_fail 的 12 次重试会各打一条 —— 与既有的 soft_fail 行同频，不额外刷屏。
@@ -2412,7 +2412,7 @@ static bool ensure_init_prepare(InitContext &ctx)
     //   ⇒ 与改动前一样，下面一行 provider resolved= 一定打得出真实的 kind/path。
 
     // ---- 第 3 步收尾：来源取证（Error 级 ⇒ 默认 NgxLogLevel=1 就可见）----
-    // 为什么要单独一行：`Ffx12Backend=ngx` 只说明"用户要 ngx"，这一行才说明"实际用的是谁"。
+    // 为什么要单独一行：`FfxBackend=ngx` 只说明"用户要 ngx"，这一行才说明"实际用的是谁"。
     log_ngx_error(L"ngx_core provider resolved=%s module=%s",
                   ctx.hit.kind, ctx.hit.path.empty() ? L"(unknown)" : ctx.hit.path.c_str());
     // 2026-11-14：同一份事实**另存一份到全局**，供第 10 步的 init 行打印 provider= 字段。
@@ -3041,7 +3041,7 @@ static bool is_r10_color_format(DXGI_FORMAT fmt) noexcept
     return fmt == DXGI_FORMAT_R10G10B10A2_TYPELESS || fmt == DXGI_FORMAT_R10G10B10A2_UNORM;
 }
 
-// 2026-12-19：与 Ffx12Backend.cpp 同口径 —— UAV/SRV 视图对 TYPELESS 纹理必须给出 typed 格式；
+// 2026-12-19：与 FfxBackend.cpp 同口径 —— UAV/SRV 视图对 TYPELESS 纹理必须给出 typed 格式；
 // 资源本体保持游戏的 TYPELESS，确保最终 CopyResource 与游戏目标格式完全一致。
 static DXGI_FORMAT output_enc_format_for(DXGI_FORMAT fmt) noexcept
 {
@@ -3074,8 +3074,8 @@ static unsigned flags_input_bits(bool pq_linear = false)
     //   g_hdr_mode（普通 int，配置期写入、运行期只读）与 g_config_warn 的一个位 —— **零 atomic load**；
     //   src == nullptr ⇒ 不做来源取证。auto 四级探测链已整段删除，本路径不再有缓存/探测读。
     const bool is_hdr = pq_linear || resolve_is_hdr(nullptr);
-    const bool depth_inv = ffx12::depth_inverted();
-    const bool mv_jit = ffx12::motion_vectors_jittered();
+    const bool depth_inv = ffx::depth_inverted();
+    const bool mv_jit = ffx::motion_vectors_jittered();
     return ngx_decide::flags_input_bits(is_hdr, depth_inv, mv_jit);
 }
 
@@ -3138,12 +3138,12 @@ static CreateFlagsEval build_create_flags(DXGI_FORMAT color_fmt, bool log_decisi
     //   重构前的四行 `|=` **完全相同**，包括那行**恒设**的 MVLowRes。
     //   对照 oracle（重构前原代码另抄一份）在 NgxParamMapTest.cpp 第 [1] 节。
     // ★ 这里只搬"计算"，不搬"取值来源"：is_hdr 仍来自 resolve_is_hdr（本 TU 的
-    //   全局探测），另两位仍来自 ffx12::（ini 配置）—— 纯函数不读全局。
+    //   全局探测），另两位仍来自 ffx::（ini 配置）—— 纯函数不读全局。
     ngx_param_map::CreateFlagsInput cf {};
     cf.is_hdr         = ev.is_hdr;
     cf.auto_exposure  = pq_linear;
-    cf.depth_inverted = ffx12::depth_inverted();
-    cf.mv_jittered    = ffx12::motion_vectors_jittered();
+    cf.depth_inverted = ffx::depth_inverted();
+    cf.mv_jittered    = ffx::motion_vectors_jittered();
     ev.flags = ngx_param_map::map_create_flags(cf).flags;
     // ---- 同一组输入的位图（M4-a）----
     // ★ 位图是日志/重建判据，不属于 NGX 参数映射；映射已搬进 ngx_decide::flags_input_bits
@@ -3152,8 +3152,8 @@ static CreateFlagsEval build_create_flags(DXGI_FORMAT color_fmt, bool log_decisi
     //   逐字同次数、同顺序；并进纯函数 = 少读两次 = 直接破硬边界（两个 accessor 各只许读一次，读数次数不随重构变化）。
     //   ★ 赋值为什么等价于旧的三条 |=：CreateFlagsEval::bits 的默认成员初始化是 `= 0`（见结构体定义），
     //   ev 是刚构造的局部量 ⇒ ev.bits 从 0 起，赋值 == 从 0 起 OR。这里**不需要**再加清零。
-    const bool depth_inv = ffx12::depth_inverted();
-    const bool mv_jit = ffx12::motion_vectors_jittered();
+    const bool depth_inv = ffx::depth_inverted();
+    const bool mv_jit = ffx::motion_vectors_jittered();
     ev.bits = ngx_decide::flags_input_bits(ev.is_hdr, depth_inv, mv_jit);
     // 1<<4 Reserved_0 / 1<<5 DoSharpening / 1<<7 AlphaUpscaling / 1<<8 Reserved_8 一律不设；
     // 1<<6 AutoExposure 仅在 PQ 线性链（pq_linear == true）时置位。
@@ -3725,7 +3725,7 @@ static CreateFeatureInputKey make_feature_input_key(const NgxInstance &inst,
 //   调用点确认都在条件内，故下面那一处前面有 zero_copy_requested() 早退 + 逐方向条件。
 //
 // 判据（计划 v2 的 13 条，逐条对应）：
-//   ① 键=1（zero_copy_requested）；② 解析后的后端 = ngx（ffx12::backend()，**不是** ini 原文）；
+//   ① 键=1（zero_copy_requested）；② 解析后的后端 = ngx（ffx::backend()，**不是** ini 原文）；
 //   ③ 非 passthrough；④ 两张纹理非空；⑤ GetDevice() == g_device（NGX 的 feature 绑在它上面）；
 //   ⑥ 两张不是同一张资源（同一资源同时当 Color 与 Output 是 UB）；
 //   ⑦ Usage=DEFAULT / CPUAccessFlags=0 / MiscFlags ∈ {0, 0x802}；
@@ -3737,9 +3737,9 @@ static CreateFeatureInputKey make_feature_input_key(const NgxInstance &inst,
 //
 // ★★ 判据 ⑬ 只对**颜色**方向成立（计划修订：原稿对输出也要求「不在 OM 集合」，那条有致命
 //   冲突，已删）。实测事实：in.output_target 的**来源就是本 draw 绑定的那张 RTV** ——
-//   Dx11FsrBridge.cpp 的 try_fsr2_translation_draw 里 OMGetRenderTargets(4, bound_rtvs, …)
+//   Dx11FsrBridge.cpp 的 try_fb_upscale_draw 里 OMGetRenderTargets(4, bound_rtvs, …)
 //   → bound_rtvs[output_rtv_slot] 的 GetResource 就是 sdk_in.output_target，从那里到
-//   ffx12::dispatch 之间没有任何 OMSetRenderTargets（NgxBackend.cpp 全文件此前零 OM 调用）。
+//   ffx::dispatch 之间没有任何 OMSetRenderTargets（NgxBackend.cpp 全文件此前零 OM 调用）。
 //   若对输出也要求「不在 OM 集合」，这条判据在正常帧上**恒不成立** ⇒ used_out 永远 0、功能
 //   零帧生效；而「在 OM 集合才解绑」的保护分支也就永远进不去 = 死代码。
 //   ⇒ 输出方向**不做** OM 判据，改为 eval 前**每帧无条件**保存/解绑/恢复（见 dispatch 第 10b 步）。
@@ -3867,7 +3867,7 @@ static bool zc_color_in_om_set(ID3D11DeviceContext *ctx, ID3D11Texture2D *color)
 //   ★ 采集成序是硬约束，不是风格：zc_same_device 解引用纹理指针，只能在非空闸门之后调用；
 //   zc_texture_ok / zc_color_in_om_set 是逐帧 D3D 调用：配置/指针闸门语义不变，不提前把返回值算好
 //   当实参（仅输出侧在 downsample_needed 时短路跳过 zc_same_device 与 zc_texture_ok）。
-static void zc_evaluate(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
+static void zc_evaluate(const ffx::FrameInput &in, ID3D11DeviceContext *ctx,
                         const D3D11_TEXTURE2D_DESC &cdesc, const D3D11_TEXTURE2D_DESC &odesc,
                         NgxInstance &inst)
 {
@@ -3882,7 +3882,7 @@ static void zc_evaluate(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
     //   1 次跨 TU 调用 + 1 次 bool 读（三者都不含 D3D 调用，不违反零拷贝路径「每帧不新增 D3D 查询」的既有约束），但**未实机测量**。
     const bool zc_req         = zero_copy_requested();
     const bool zc_sticky      = g_zero_copy_disabled.load(std::memory_order_relaxed);
-    const bool backend_is_ngx = (ffx12::backend() == ffx12::BackendKind::Ngx);
+    const bool backend_is_ngx = (ffx::backend() == ffx::BackendKind::Ngx);
     const bool passthrough    = g_passthrough;
 
     // 步 3：第一级配置闸门（①–④）。off 同时承接「键=0」与「粘滞关闭」（旧代码两者都只 return、都不写
@@ -3980,12 +3980,12 @@ static void zc_evaluate(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
 // 四个使用点共用的取纹理函数（D1）：create_feature 与 eval 的 Color/Output 必须取**同一个**
 // 函数的结果，否则两处指向不同纹理 = 静默错图。把「用哪张」收敛到这两个函数，是判据单源
 // （R-7）的最后一道结构保证 —— 使用点想"顺手判一下"都没有入口。
-static ID3D11Texture2D *zc_color_tex(const NgxInstance &inst, const ffx12::FrameInput &in)
+static ID3D11Texture2D *zc_color_tex(const NgxInstance &inst, const ffx::FrameInput &in)
 {
     return inst.zc_in_ok ? in.color : inst.color.Get();
 }
 
-static ID3D11Texture2D *zc_output_tex(const NgxInstance &inst, const ffx12::FrameInput &in)
+static ID3D11Texture2D *zc_output_tex(const NgxInstance &inst, const ffx::FrameInput &in)
 {
     return inst.zc_out_ok ? in.output_target : inst.output.Get();
 }
@@ -4059,7 +4059,7 @@ static constexpr unsigned int kCreateFeatureRcNgxNotCalled = 0xFFFFFFFFu;
 //   改成**非白名单** rc 失败，字段仍是上一次的旧值 ⇒ 日志里 `same=1` 恒真 ⇒
 //   **描述了一种压根没发生的情况**（AGENTS.md §二.2：禁止日志/注释撒谎）。
 //   要让日志说实话，只能由本函数把本次的真实 rc 交出来。
-static bool create_feature(NgxInstance &inst, const ffx12::FrameInput &in,
+static bool create_feature(NgxInstance &inst, const ffx::FrameInput &in,
                            ID3D11DeviceContext *ctx, unsigned int *out_rc = nullptr)
 {
     // 出参初值 = "NGX 没有被调用"。下面**只有**在 g_create 真正返回之后才覆盖它
@@ -4277,18 +4277,18 @@ static bool create_feature(NgxInstance &inst, const ffx12::FrameInput &in,
             // ---- 2026-11-13（独立审查第 1 条）：必须在这里回报"累积 pass 未被替换" ----
             // 缺陷：白名单 rc 是**唯一**不置 g_release_all 的失败路径。而 g_release_all 原本
             //   承担了双重职责 —— 除了"让原生接手"，它还顺带关掉了「跳过原生 FSR2 预处理
-            //   pass」的许可（见 Dx11FsrBridge.cpp 的 fsr2_family_should_skip_draw：
+            //   pass」的许可（见 Dx11FsrBridge.cpp 的 fb_family_should_skip_draw：
             //   那里有一句 if (ngx::should_release_all()) return false;）。
-            //   ⇒ 本次不置位后，那道 gate 不再关闭，而 fsr2_family_takeover 里的
+            //   ⇒ 本次不置位后，那道 gate 不再关闭，而 fb_family_takeover 里的
             //     g_accumulate_replaced 可能**仍是上次成功时的 true**。
             //   后果：后续帧的原生 3-draw 预处理 pass 被继续跳过，可这一路此刻**没有**
             //   桥产出的输出（feature 没建起来）⇒ 原生 FSR2 拿不到输入 ⇒ 画面冻在最后一帧。
-            //   冻帧窗口最长 = fsr2_family_expire_ms（默认 500ms），之后 should_skip_pre
+            //   冻帧窗口最长 = fb_family_expire_ms（默认 500ms），之后 should_skip_pre
             //   因超时才自行放手。
             //
             // 为什么在这里显式回报 false、而不是只依赖 Dx11FsrBridge.cpp 的 note_family_notify：
             //   note_family_notify 确实会在**本次累积 draw** 结尾回报 false —— 但那次回报发生在
-            //   try_fsr2_translation_draw 返回**之后**，而本帧的原生预处理 pass 在它**之前**
+            //   try_fb_upscale_draw 返回**之后**，而本帧的原生预处理 pass 在它**之前**
             //   就已经被判过要不要跳过了。且若该帧根本没走到累积 draw（视图/场景切换、
             //   游戏停派发），回报就根本不会发生，跳过许可会一直留到过期。
             //   ⇒ 在这里（= 确定失败的当场）回报，把窗口从"最长 500ms + 若干帧"
@@ -4305,9 +4305,9 @@ static bool create_feature(NgxInstance &inst, const ffx12::FrameInput &in,
             //   顺序反了也不会错，但"先记事实"让日志行的时序与机制发生的时序一致。
             //
             // ⚠️ 诚实标注：本调用**未实机验证**（无游戏进程条件）。可达性已由静态分析确认：
-            //   本 TU 与 Fsr2FamilyTakeover.cpp 同在 Dx11FsrBridge.dll 内，
-            //   fsr2_family_takeover 的符号是外部链接（该文件无匿名命名空间包裹）。
-            fsr2_family_takeover::notify_accumulate_result(false, GetTickCount64());
+            //   本 TU 与 FbFamilyTakeover.cpp 同在 Dx11FsrBridge.dll 内，
+            //   fb_family_takeover 的符号是外部链接（该文件无匿名命名空间包裹）。
+            fb_family_takeover::notify_accumulate_result(false, GetTickCount64());
             // 2026-11-13（独立审查第二轮 · 建议 5）：把"这行调用真的执行了"留成一条**只打一次**的
             //   证据行，并带上进程级累计次数（accumulate_cleared_count() 在**同一行**之后读，
             //   因此本行的 cleared= 至少为 1 —— 它同时是"计数接线正确"的自检）。
@@ -4324,7 +4324,7 @@ static bool create_feature(NgxInstance &inst, const ffx12::FrameInput &in,
                               L"cleared=%llu",
                               static_cast<unsigned int>(rr),
                               static_cast<unsigned long long>(
-                                  fsr2_family_takeover::accumulate_cleared_count()));
+                                  fb_family_takeover::accumulate_cleared_count()));
             }
             return false;
         }
@@ -4363,7 +4363,7 @@ static bool create_feature(NgxInstance &inst, const ffx12::FrameInput &in,
         (flags & NVSDK_NGX_DLSS_Feature_Flags_AutoExposure) ? 1 : 0,
         (flags & NVSDK_NGX_DLSS_Feature_Flags_AutoExposure) ? "pq_linear_autoexp" : "ngx_no_exposure_texture",
         (flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR) ? 1 : 0,
-        flag_eval.is_hdr ? 1 : 0, ffx12::hdr_input() ? 1 : 0, flag_eval.hdr_src);
+        flag_eval.is_hdr ? 1 : 0, ffx::hdr_input() ? 1 : 0, flag_eval.hdr_src);
     return true;
 }
 
@@ -5138,7 +5138,7 @@ static void lookup_tex_desc(std::array<TexDescSlot, 4> &slots, std::uint64_t &ti
 // 深度 CS 的 t0：格式三分支 + 4 槽 LRU 缓存。
 // ★ 必须走 GetDesc(&td) 出参形式 —— ID3D11Texture2D 没有无参 GetDesc() 重载，
 //   写 GetDesc().Format 会 C2660。
-static bool ensure_depth_src_srv(const ffx12::FrameInput &in, NgxInstance &inst)
+static bool ensure_depth_src_srv(const ffx::FrameInput &in, NgxInstance &inst)
 {
     // 2026-12-20（照上游 a619fe2）：入口先清空借用指针与尺寸，确保任何早退/失败不残留上一帧值。
     inst.depth_src_srv = nullptr;
@@ -5222,7 +5222,7 @@ static bool ensure_depth_src_srv(const ffx12::FrameInput &in, NgxInstance &inst)
 // motion CS 的 t0：格式固定 R10G10B10A2_UNORM（没有三分支）。
 // ★ 不能照 in.motion 的实际格式：游戏 motion 是 R10G10B10A2_TYPELESS(23)，
 //   TYPELESS 不能直接建 SRV（E_INVALIDARG），且解码公式假定 rg 是 UNORM [0,1]。
-static bool ensure_motion_src_srv(const ffx12::FrameInput &in, NgxInstance &inst)
+static bool ensure_motion_src_srv(const ffx::FrameInput &in, NgxInstance &inst)
 {
     // 2026-12-20（照上游 a619fe2）：入口先清空借用指针与尺寸，确保任何早退/失败不残留上一帧值。
     inst.motion_src_srv = nullptr;
@@ -5671,7 +5671,7 @@ static bool finalize_output_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *outpu
 // ★ 定义位置必须在 dispatch_step_passthrough 之前（T-19 扫描区间之外）：内部有 log_ngx_error，
 //   落进 12 个步骤函数区间会让 T-19 g 腿的 log_ngx_error( 计数 14→15 变红。
 // ★ 局部名用 decoded_in_merged；代码里不得再出现与该局部名组合相同的独立 if 判断（A-6-M19 要求对应字面量全文件唯一）。
-static bool dispatch_depth_motion_and_opt_pq(ID3D11DeviceContext *ctx, const ffx12::FrameInput &in,
+static bool dispatch_depth_motion_and_opt_pq(ID3D11DeviceContext *ctx, const ffx::FrameInput &in,
                                              const D3D11_TEXTURE2D_DESC &cdesc, NgxInstance &inst)
 {
     const bool same_dm = inst.depth_src_w != 0 && inst.depth_src_w == inst.motion_src_w &&
@@ -6152,7 +6152,7 @@ void set_cross_key_reuse(bool on)
 
 // NgxZeroCopy（默认 false / ini 里 0）。只存值：判据在 zc_evaluate 里一次算清，
 //   本函数不做任何"顺手校验"（例如"后端不是 ngx 就提前关掉"）—— 那样会造出第二套口径，
-//   而判据读的是解析后的后端（ffx12::backend()），ini 原文在那里不可见也不该可见。
+//   而判据读的是解析后的后端（ffx::backend()），ini 原文在那里不可见也不该可见。
 void set_zero_copy(bool on)
 {
     g_zero_copy.store(on, std::memory_order_relaxed);
@@ -6217,7 +6217,7 @@ enum class StepResult { Proceed, Stop };
 //   dev_ptr 为非拥有设备指针（命中 g_cached_ctx 时指向 g_device，未命中时指向 c.dev），inst 指向进程级唯一实例。
 struct DispatchContext
 {
-    const ffx12::FrameInput &in;
+    const ffx::FrameInput &in;
     ID3D11DeviceContext *ctx;
     std::uint64_t instance_key;
     ComPtr<ID3D11Device> dev;
@@ -6267,7 +6267,7 @@ static StepResult dispatch_step_passthrough(DispatchContext &c)
 static StepResult dispatch_step_prologue(DispatchContext &c)
 {
     ID3D11DeviceContext *ctx = c.ctx;
-    const ffx12::FrameInput &in = c.in;
+    const ffx::FrameInput &in = c.in;
     // ---- 第 1 步：取设备（GetDevice 返回 void，失败时仍是 nullptr）----
     if (ctx == nullptr)
         return StepResult::Stop;   // 防御：调用方保证非空；不改变正常路径行为
@@ -6356,7 +6356,7 @@ static StepResult dispatch_step_init(DispatchContext &c)
 
 static StepResult dispatch_step_instance(DispatchContext &c)
 {
-    const ffx12::FrameInput &in = c.in;
+    const ffx::FrameInput &in = c.in;
     const std::uint64_t instance_key = c.instance_key;
     // ---- 第 4 步：单实例取/建（形参显式传入，§3.12.2 骨架）----
     // 先读出实际格式：create_pool 要用，且必须先于 ensure_instance（它是形参）。
@@ -6380,7 +6380,7 @@ static StepResult dispatch_step_instance(DispatchContext &c)
 
 static StepResult dispatch_step_pool(DispatchContext &c)
 {
-    const ffx12::FrameInput &in = c.in;
+    const ffx::FrameInput &in = c.in;
     const std::uint64_t instance_key = c.instance_key;
     NgxInstance &inst = *c.inst;
     const D3D11_TEXTURE2D_DESC &cdesc = c.cdesc;
@@ -6458,7 +6458,7 @@ static StepResult dispatch_step_pool(DispatchContext &c)
 static StepResult dispatch_step_zerocopy(DispatchContext &c)
 {
     ID3D11DeviceContext *ctx = c.ctx;
-    const ffx12::FrameInput &in = c.in;
+    const ffx::FrameInput &in = c.in;
     const std::uint64_t instance_key = c.instance_key;
     const std::uint64_t frame_count = c.frame_count;
     NgxInstance &inst = *c.inst;
@@ -6555,7 +6555,7 @@ static StepResult dispatch_step_zerocopy(DispatchContext &c)
 static StepResult dispatch_step_feature(DispatchContext &c)
 {
     ID3D11DeviceContext *ctx = c.ctx;
-    const ffx12::FrameInput &in = c.in;
+    const ffx::FrameInput &in = c.in;
     NgxInstance &inst = *c.inst;
     const D3D11_TEXTURE2D_DESC &cdesc = c.cdesc;
     // ---- 第 5 步之后：feature 的建与不建 ----
@@ -6743,7 +6743,7 @@ static StepResult dispatch_step_shaders(DispatchContext &c)
 static StepResult dispatch_step_inputs(DispatchContext &c)
 {
     ID3D11DeviceContext *ctx = c.ctx;
-    const ffx12::FrameInput &in = c.in;
+    const ffx::FrameInput &in = c.in;
     NgxInstance &inst = *c.inst;
     c.gate_win8_jitter = log_gate_win8_jitter(c.frame_count);
     // ★ CopyResource 返回 void，**无法检测失败**；正确性靠建池时的同 desc 构造性约束。
@@ -6841,7 +6841,7 @@ static StepResult dispatch_step_inputs(DispatchContext &c)
 
 static StepResult dispatch_step_params(DispatchContext &c)
 {
-    const ffx12::FrameInput &in = c.in;
+    const ffx::FrameInput &in = c.in;
     NgxInstance &inst = *c.inst;
     const D3D11_TEXTURE2D_DESC &cdesc = c.cdesc;
     // ---- 第 10 步：写 §3.9.1 的 16–18 项逐帧参数（协议 A：**不重写创建期七项**，§3.9.1a）----
@@ -6940,7 +6940,7 @@ static StepResult dispatch_step_params(DispatchContext &c)
 static StepResult dispatch_step_eval(DispatchContext &c)
 {
     ID3D11DeviceContext *ctx = c.ctx;
-    const ffx12::FrameInput &in = c.in;
+    const ffx::FrameInput &in = c.in;
     const std::uint64_t instance_key = c.instance_key;
     const std::uint64_t frame_count = c.frame_count;
     NgxInstance &inst = *c.inst;
@@ -7052,7 +7052,7 @@ static StepResult dispatch_step_eval(DispatchContext &c)
             // 设备没了：整体关停（保留进程级编译失败锁存），下一帧换新设备重建。
             // ★★ **绝不置 g_release_all**（§4.2 第 12 行「是否置位」列 = 否）。
             //    "设备没了"不是"NGX 用不了"：换新设备后 NGX 完全可以继续工作，此时放手
-            //    等于永久退回原生，而设备重建本来就能自愈（先例 Ffx12Backend.cpp:2886 的
+            //    等于永久退回原生，而设备重建本来就能自愈（先例 FfxBackend.cpp:2886 的
             //    recover_device_removed_locked()）。
             // ★★ **前缀不能写 release_all**：验收判据是「release_all 行出现后，日志中不得
             //    再出现 ngx_core eval 成功行 / ngx_out 行」（计划 §9.1-12）。在一条**没有**
@@ -7242,7 +7242,7 @@ static constexpr DispatchStepFn kDispatchSteps[] = {
     dispatch_step_inputs, dispatch_step_params, dispatch_step_eval,
 };
 
-bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,
+bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx,
               std::uint64_t instance_key)
 {
     DispatchContext c { in, ctx, instance_key };

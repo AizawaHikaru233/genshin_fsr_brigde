@@ -1692,7 +1692,7 @@ inline MvDequantOut dequantize_static_mv_pixel(float pixel_x, float pixel_y, flo
     const double q1_y = 8.0 * std::fmax(d_est_y, min_d) / 1023.0;
     const double err_x = std::fabs(gmv_x - cam_mv_x);
     const double err_y = std::fabs(gmv_y - cam_mv_y);
-    // 2026-12-24（收紧静态世界去量化钳位带）：与 kDequantMvHlsl 及 Ffx12Backend.cpp:671-675 同式；
+    // 2026-12-24（收紧静态世界去量化钳位带）：与 kDequantMvHlsl 及 FfxBackend.cpp:671-675 同式；
     // 实测 11.51°/0.61° 镜头扫视下 100.00%/99.99% 静态像素落于 1.0*q1+0.25/w 内（实现取 0.35/w 留余量），
     // 旧 3.0*q1..5.0*q1 会误将动态伴随物体钳死到 cam_mv；收紧后可保留动态 MV 同时稳定静态世界。
     const double lo_x = 1.0 * q1_x + 0.35 / w;

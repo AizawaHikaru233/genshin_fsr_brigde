@@ -378,7 +378,6 @@ function Build-PackageComponents {
     Invoke-Cmake @('-S', (Join-Path $root 'Dx11FsrBridge'), '-B', $bridgeBuild, '-G', 'Ninja',
         "-DCMAKE_BUILD_TYPE=$Configuration",
         '-DDX11FSRBRIDGE_RELEASE_RUNTIME=ON',
-        '-DDX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL=ON',
         '-DDX11FSRBRIDGE_DIAGNOSTICS=OFF',
         '-DDX11FSRBRIDGE_FORCE_NGX_RELEASE=OFF',
         '-DDX11FSRBRIDGE_TJ_TRACE_PROBE=OFF',

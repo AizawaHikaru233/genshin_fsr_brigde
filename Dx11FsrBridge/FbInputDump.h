@@ -15,7 +15,7 @@
 // 全部键都在 [Dx11FsrBridge] 段：
 //   Fsr2InputDump      = 0/1   总开关（默认 0）
 //   Fsr2InputDumpFrames= N     落盘帧数（默认 3）
-//   Fsr2InputDumpDir   = path  输出目录（默认 <模块目录>\fsr2dump）
+//   Fsr2InputDumpDir   = path  输出目录（默认 <模块目录>\fb_input_dump）
 //   Fsr2InputDumpRaw   = 0/1   写 .raw（精确原始数据，供离线统计，默认 1）
 //   Fsr2InputDumpPng   = 0/1   写 .png（可视化，默认 1）
 //   Fsr2InputDumpMaxDim= N     最长边超过 N 时整数抽稀（0=不抽稀，默认 0）
@@ -30,10 +30,10 @@
 struct ID3D11DeviceContext;
 struct ID3D11Texture2D;
 
-namespace fsr2dump
+namespace fb_input_dump
 {
 
-// 一次 dispatch 的输入与标量参数（由调用方在 ffx12::dispatch 之前填好）
+// 一次 dispatch 的输入与标量参数（由调用方在 ffx::dispatch 之前填好）
 struct FrameDesc
 {
     ID3D11Texture2D *color = nullptr;
@@ -75,7 +75,7 @@ void configure(const wchar_t *ini_path);
 //   allow_readback —— false 表示当前是 D3D11On12 共享队列路径，读回不安全（直接拒绝）
 void on_dispatch(ID3D11DeviceContext *ctx, const FrameDesc &desc, bool allow_readback);
 
-// 符号锚点：grep -n -F 'void on_dispatch_post' Dx11FsrBridge/Fsr2InputDump.h
+// 符号锚点：grep -n -F 'void on_dispatch_post' Dx11FsrBridge/FbInputDump.h
 //
 // dispatch **成功返回后**、output_tex->Release() **之前**调用一次。
 //
@@ -139,7 +139,7 @@ TriggerOut trigger_update(const TriggerConfig &cfg, TriggerRuntime &rt, std::uin
 // 半精度浮点转单精度
 float half_to_float(std::uint16_t bits);
 
-// 游戏 motion 的 R10G10B10A2 平方编码解码（与 Ffx12Backend.cpp 的 CS 一致）：
+// 游戏 motion 的 R10G10B10A2 平方编码解码（与 FfxBackend.cpp 的 CS 一致）：
 //   d = raw - 0.498039;  mv = -sign(d) * 4 * d^2
 void decode_motion_rgba10(float raw_r, float raw_g, float *out_x, float *out_y);
 
@@ -154,4 +154,4 @@ std::uint32_t crc32_bytes(const std::uint8_t *data, std::size_t size);
 std::vector<std::uint8_t> make_raw_header(std::uint32_t w, std::uint32_t h, std::uint32_t dxgi_format,
                                           std::uint32_t row_pitch, std::uint64_t frame_index);
 
-} // namespace fsr2dump
+} // namespace fb_input_dump

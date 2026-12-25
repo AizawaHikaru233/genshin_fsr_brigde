@@ -100,7 +100,7 @@ void configure(const Config &cfg, LogSink sink) noexcept;
 bool need_create_sampler_hook() noexcept;
 bool need_ps_set_samplers_hook() noexcept;
 
-// 在 ffx12::dispatch 成功后调用；仅当量化桶变化时输出 1 行日志。
+// 在 ffx::dispatch 成功后调用；仅当量化桶变化时输出 1 行日志。
 void on_resolution(
     std::uint32_t render_w, std::uint32_t render_h,
     std::uint32_t display_w, std::uint32_t display_h) noexcept;

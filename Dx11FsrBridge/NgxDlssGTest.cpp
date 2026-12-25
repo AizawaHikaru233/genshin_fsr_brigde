@@ -6,7 +6,7 @@
 // suspend 粘滞/fatal/pool_share_failed）。断言风格与 NgxReflexTest.cpp 一致（自计数 +
 // 失败行），不引第三方框架。
 
-#include "Fsr2FamilyTakeover.h"
+#include "FbFamilyTakeover.h"
 #include "NgxDlssG.h"
 
 #include <cmath>
@@ -2415,8 +2415,8 @@ void test_cloth_depth_repair_pure_logic()
 // 2026-12-23（P1 多实例活性改用 Present 帧级 + 同帧次序交棒）：纯函数判据边界全覆盖。
 void test_p1_present_liveness()
 {
-    using fsr2_family_takeover::P1LivenessInput;
-    using fsr2_family_takeover::p1_candidate_is_live;
+    using fb_family_takeover::P1LivenessInput;
+    using fb_family_takeover::p1_candidate_is_live;
 
     // 基线：落后 1 个 Present 帧、墙钟 50 ms、次序相反（候选晚于当前实例上一帧）
     // ⇒ 保留 1 帧迟滞，判活跃。

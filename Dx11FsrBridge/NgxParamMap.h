@@ -17,10 +17,10 @@
 // ============================================================================
 // 命名空间为什么是小写 snake_case
 // ============================================================================
-// 本仓库所有模块级命名空间都是小写：ffx12 / ngx / fsr2_family_takeover /
-// transparent_jitter / il2cpp_callsite / fsr2dump / perf_probe / blog。
+// 本仓库所有模块级命名空间都是小写：ffx12 / ngx / fb_family_takeover /
+// transparent_jitter / il2cpp_callsite / fb_input_dump / perf_probe / blog。
 // 任务书里的 `NgxParamMap::` 是**示意写法**，按仓库既有风格落地为
-// `ngx_param_map::`（与 `ffx12::depth_inverted()` 的调用形态一致）。
+// `ngx_param_map::`（与 `ffx::depth_inverted()` 的调用形态一致）。
 //
 // ============================================================================
 // 零依赖的硬约束
@@ -62,8 +62,8 @@ constexpr std::uint32_t kFlagAutoExposure  = 1u << 6;   // NVSDK_NGX_DLSS_Featur
 //     ev.flags = 0;
 //     if (ev.is_hdr)                              ev.flags |= IsHDR;        // 1<<0
 //                                                 ev.flags |= MVLowRes;     // 1<<1，恒设
-//     if (ffx12::motion_vectors_jittered())       ev.flags |= MVJittered;   // 1<<2，默认不设
-//     if (ffx12::depth_inverted())                ev.flags |= DepthInverted;// 1<<3
+//     if (ffx::motion_vectors_jittered())       ev.flags |= MVJittered;   // 1<<2，默认不设
+//     if (ffx::depth_inverted())                ev.flags |= DepthInverted;// 1<<3
 //
 // ★ MVLowRes **恒设**：重构前那一行是**无条件**语句（缩进成 if 块的样子，
 //   但它前面没有 if）—— 这是本层最容易被"顺手整理"掉的一位，单测专门钉它。
@@ -86,7 +86,7 @@ CreateFlagsOutput map_create_flags(const CreateFlagsInput &in);
 // ===========================================================================
 // b) Jitter 后处理（归一化 → 像素）
 // ===========================================================================
-// 与重构前 `Dx11FsrBridge.cpp` 里 `try_fsr2_translation_draw()` 的 jitter switch **逐字等价**。
+// 与重构前 `Dx11FsrBridge.cpp` 里 `try_fb_upscale_draw()` 的 jitter switch **逐字等价**。
 // 模式语义（对应 ini 的 Ffx12JitterMode，默认 3）：
 //   mode 0: +n·W − 0.5   （旧默认，A/B 保留；= switch 的 default 分支）
 //   mode 1: +n·W         （无 −0.5）
@@ -112,7 +112,7 @@ struct JitterInput
     std::uint32_t render_w;
     std::uint32_t render_h;
     std::uint32_t mode;        // 0..5；其它值按 0 处理（旧 default 分支）
-    bool delay_one_frame;      // ↔ g_config.ffx12_jitter_delay
+    bool delay_one_frame;      // ↔ g_config.fb_jitter_delay
     float prev_norm_x;         // delay 模式用（↔ st->prev_jx）
     float prev_norm_y;         //          （↔ st->prev_jy）
 };
@@ -129,14 +129,14 @@ JitterOutput map_jitter(const JitterInput &in);
 // ===========================================================================
 // c) MV scale 计算
 // ===========================================================================
-// 与重构前 `Dx11FsrBridge.cpp` 里 `try_fsr2_translation_draw()` 的 motion scale 段**逐字等价**：
+// 与重构前 `Dx11FsrBridge.cpp` 里 `try_fb_upscale_draw()` 的 motion scale 段**逐字等价**：
 //     const float mv_sign = positive ? 1.0f : -1.0f;
-//     motion_scale_x = mv_sign * (float)render_w * ffx12_motion_scale;
+//     motion_scale_x = mv_sign * (float)render_w * fb_motion_scale;
 // ★ 乘法结合顺序 (sign·W)·scale 必须保持（左结合），否则浮点末位可能不同。
 struct MvScaleInput
 {
-    bool positive_scale;   // ↔ g_config.fsr2_positive_motion_vector_scale
-    float motion_scale;    // ↔ g_config.ffx12_motion_scale（ini 侧已 clamp 到 [0,4]）
+    bool positive_scale;   // ↔ g_config.fb_positive_motion_vector_scale
+    float motion_scale;    // ↔ g_config.fb_motion_scale（ini 侧已 clamp 到 [0,4]）
     std::uint32_t render_w;
     std::uint32_t render_h;
 };

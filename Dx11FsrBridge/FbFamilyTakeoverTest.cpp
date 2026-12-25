@@ -1,7 +1,7 @@
-// Fsr2FamilyTakeoverTest.cpp — Fsr2FamilyTakeover 状态机单元测试（不起游戏）。
+// FbFamilyTakeoverTest.cpp — FbFamilyTakeover 状态机单元测试（不起游戏）。
 // 覆盖：首帧不跳 / notify(true) 后 PRE 跳、累积与 SMAA 不跳 / notify(false) 不跳 /
 //       超时不跳 / 未知哈希不跳 / 时钟回拨防御 / 计数。
-#include "Fsr2FamilyTakeover.h"
+#include "FbFamilyTakeover.h"
 
 #include <cstdio>
 #include <cstdint>
@@ -26,7 +26,7 @@ constexpr std::uint64_t T0 = 1000000ull;
 
 int main()
 {
-    using namespace fsr2_family_takeover;
+    using namespace fb_family_takeover;
 
     // ---- 1. 初始状态：什么都不跳 ----
     reset();
@@ -236,7 +236,7 @@ int main()
     }
 
     // ---- 10. 【本批新增 · 问题 A】累积 draw 去向分类（被选中实例"没进 dispatch 的那些去哪了"）----
-    // 背景（实机读不出来的局面）：`ffx12_single_instance_passthrough` 只统计**未选中**那一路；
+    // 背景（实机读不出来的局面）：`fb_single_instance_passthrough` 只统计**未选中**那一路；
     // 被选中那一路"没进 dispatch"的 draw 此前没有计数器（fail-closed 那一类完全不可见）。
     // 这里的分类口径 = 桥侧各 return 点的**决策顺序**，逐条钉住。
     {
@@ -604,7 +604,7 @@ int main()
     //   "notify(false) 之后不跳"的断言 —— 它证明的是**状态机语义**。
     //   把 NgxBackend.cpp 里那行调用**整行删掉**，本文件与 DLL 都照常编译链接、
     //   本测试也照常 ALL PASS（本轮实测：删掉后 cmake --build 仍 0 error，
-    //   Fsr2FamilyTakeoverTest 仍 ALL PASS）⇒ 那个修复点没有任何自动化证据。
+    //   FbFamilyTakeoverTest 仍 ALL PASS）⇒ 那个修复点没有任何自动化证据。
     //   ⇒ 新增 accumulate_cleared_count()：只在 notify_accumulate_result(false, …) 里 +1。
     //     下面三条断言把它钉住：① true **不**递增（否则"清锁"与"武装"两个相反事实
     //     共用一个计数器，读数无法区分是哪一种发生了）；② false 恰好 +1；③ 再 +1（累计）。
@@ -685,13 +685,13 @@ int main()
 
     if (g_failures == 0)
     {
-        std::printf("Fsr2FamilyTakeoverTest: ALL PASS (skipped=%llu replaced=%llu leave=%llu cleared=%llu)\n",
+        std::printf("FbFamilyTakeoverTest: ALL PASS (skipped=%llu replaced=%llu leave=%llu cleared=%llu)\n",
             static_cast<unsigned long long>(skipped_count()),
             static_cast<unsigned long long>(accumulate_replaced_count()),
             static_cast<unsigned long long>(takeover_leave_count()),
             static_cast<unsigned long long>(accumulate_cleared_count()));
         return 0;
     }
-    std::printf("Fsr2FamilyTakeoverTest: %d FAILURE(S)\n", g_failures);
+    std::printf("FbFamilyTakeoverTest: %d FAILURE(S)\n", g_failures);
     return 1;
 }

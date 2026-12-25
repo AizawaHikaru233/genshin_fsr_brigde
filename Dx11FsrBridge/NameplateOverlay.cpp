@@ -12,7 +12,7 @@
 //   1) 超分前：把满足上述特征的 DrawCall 改写到同尺寸透明 R16G16B16A16_FLOAT OverlayRT，
 //      保留原 DSV 不动；BlendState 换为预乘累积态（Color: SRC_ALPHA/INV_SRC_ALPHA/ADD，
 //      Alpha: ONE/INV_SRC_ALPHA/ADD），数学等价于原混合且记录覆盖度。
-//   2) 超分后：当 Ffx12Backend 写完 output_tex（或原生回退完成）时，用全屏三角形把
+//   2) 超分后：当 FfxBackend 写完 output_tex（或原生回退完成）时，用全屏三角形把
 //      OverlayRT 以 Premultiplied Alpha（ONE/INV_SRC_ALPHA/ADD）叠回 output_tex。
 // ============================================================================
 

@@ -1,5 +1,5 @@
 #pragma once
-// Fsr2FamilyTakeover.h — Phase 1：FSR2 5-PS 合成族识别与预处理 pass 跳过。
+// FbFamilyTakeover.h — Phase 1：FSR2 5-PS 合成族识别与预处理 pass 跳过。
 //
 // 背景（探针实测 7.0，见 D:\Dump\work\probe-verdicts-20260822.md）：
 //   游戏 FSR2 上采样 = 每帧 5 个连续合成 PS pass（固定顺序），其中前 4 个是
@@ -12,7 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace fsr2_family_takeover
+namespace fb_family_takeover
 {
 // ---- 7.0 观测的合成族哈希（适配表初值；随版本复核） ----
 constexpr std::uint64_t k_pre_hash_1 = 0x3CDF78FAC0ABCF6Dull; // PRE-1: cb0=1696, t1=render-size R8_TYPELESS
@@ -35,7 +35,7 @@ bool is_smaa(std::uint64_t hash);
 //   3) 未超过 expire_ms（now_ms - last_accumulate_tick <= expire_ms）
 bool should_skip_pre(std::uint64_t hash, std::uint64_t now_ms, std::uint64_t expire_ms);
 
-// 累积 pass 处理结果回填（try_fsr2_translation_draw 的返回值语义 + 当前时刻）
+// 累积 pass 处理结果回填（try_fb_upscale_draw 的返回值语义 + 当前时刻）
 void notify_accumulate_result(bool replaced_ok, std::uint64_t now_ms);
 
 // 接管权**交棒**（老接管者"离开接管"）时调用：立刻解除"跳过预处理 pass"的许可。
@@ -57,7 +57,7 @@ std::uint64_t takeover_leave_count();
 //
 // ★ 2026-11-13（独立审查第二轮 · 建议 5）新增。存在理由（验证缺口）：
 //   `create_feature` 的白名单失败分支里**真的调了** `notify_accumulate_result(false, …)`，
-//   而此前唯一的证据是 `Fsr2FamilyTakeoverTest.cpp:52` 那条断言 —— 它证明的是**状态机语义**
+//   而此前唯一的证据是 `FbFamilyTakeoverTest.cpp:52` 那条断言 —— 它证明的是**状态机语义**
 //   （false 之后 should_skip_pre 必须放手），**不证明调用发生过**。删掉那一行调用，
 //   单测照样全绿（实测：删掉后 DLL 仍能编译链接，见本地留痕）。
 //   ⇒ 用一个进程级计数把"调用发生过"变成可观测事实：读 `skipped_count()` 的前后差即可核对
@@ -69,7 +69,7 @@ std::uint64_t takeover_leave_count();
 //      量级与既有写入同阶、且不在每 draw 的成功路径上（AGENTS.md §二.5）。
 //   ② 不需要在 NgxBackend.cpp 里加状态字段，也不需要在 dispatch 的热路径上读它
 //      （审查建议的方案要在失败分支里读 skipped_count() 再打日志，反而多一次 atomic 读）。
-//   ③ 计数可以**离线**由既有单测断言（`Fsr2FamilyTakeoverTest` 已实时导入该头文件），
+//   ③ 计数可以**离线**由既有单测断言（`FbFamilyTakeoverTest` 已实时导入该头文件），
 //      不需要实机 —— 这正是本建议要的"不需要实机也能验证调用发生"。
 std::uint64_t accumulate_cleared_count();
 
@@ -82,7 +82,7 @@ std::uint64_t accumulate_cleared_count();
 // ffx12_result 停在 14 条）。所以判据抽成纯函数，并把两条"不可饿死"不变式写死在里面：
 //   · claimer_has_ownership == false       ⇒ 永不拒绝（放行它是建立归属的唯一途径）
 //   · claimer_recently_dispatched == false ⇒ 永不拒绝（拒绝不刷新派发时间戳 ⇒ 自愈）
-// 单测（Fsr2FamilyTakeoverTest）逐条钉住这两条 ⇒ 回归不可能再次悄悄发生。
+// 单测（FbFamilyTakeoverTest）逐条钉住这两条 ⇒ 回归不可能再次悄悄发生。
 struct TokenOnlyClaimFacts
 {
     bool single_instance_takeover = false;  // 单实例接管**生效**（Ffx12SingleInstance=1 或 NGX 后端强制）
@@ -143,7 +143,7 @@ bool p1_refuse_token_only_claim(const TokenOnlyClaimFacts &facts);
 //   早先的判据是 `sdk234_inst_count > 1`（状态槽只增不减 ⇒ 一次为真，终生为真）。而状态槽
 //   在**场景/视图切换**时并不回收：老实例的槽会一直留着（它的 :g 代次冻住不再推进，却仍在
 //   被游戏调用 Render ⇒ 每帧都有一枚新鲜的 250ms token）。于是"多实例"永久为真：
-//     · `fsr2_family_should_skip_draw` 永久关闭跳过许可；
+//     · `fb_family_should_skip_draw` 永久关闭跳过许可；
 //     · `release_untagged_accumulate` 永久放行认不出归属的累积 draw；
 //     · 同尺寸 token 候选数恒为 2 ⇒ `p1_refuse_token_only_claim` 永久拒绝接管者自己的认领。
 //   三者叠加 ⇒ 普通（单视图）场景下桥的超分被大面积放行给游戏原生 ⇒ 用户报告
@@ -171,7 +171,7 @@ bool p1_other_instance_currently_live(const std::uint64_t *instances,
 //   被迫走原生），而加载/卡顿导致 Present 长时间停顿时又可能把仍在画的实例误判失活。
 //   改为以**成功完成的 Present 帧计数**为主判据，并在同一个 Present 帧内记录匹配
 //   次序，使"上一帧候选早于当前实例绘制、本帧尚未出现"时可直接完成 0 帧交棒。
-//   纯头文件 inline：不链接 Fsr2FamilyTakeover.cpp 的单测也可直接覆盖。
+//   纯头文件 inline：不链接 FbFamilyTakeover.cpp 的单测也可直接覆盖。
 struct P1LivenessInput
 {
     std::uint64_t now_ms = 0;              // 当前墙钟时刻（毫秒）
@@ -232,14 +232,14 @@ inline bool p1_candidate_is_live(const P1LivenessInput &in) noexcept
 // ⚠️ 与之相对，**B124 的归属修法是功能**（修分屏可见抖动）：
 //   `claim_has_positive_evidence` / `p1_exclude_candidate_by_source` / `TokenOnlyClaimFacts::
 //   input_belongs_to_claimer` 位于本门控**之外**，发布构建必须保留。
-// ⚠️ 单测仍要能测这三组：`Fsr2FamilyTakeoverTest` 与主 target 用**同一个**诊断开关
+// ⚠️ 单测仍要能测这三组：`FbFamilyTakeoverTest` 与主 target 用**同一个**诊断开关
 //   （见 CMakeLists 的 `DX11FSRBRIDGE_BUILD_FAMILY_TEST` 块）⇒ 诊断构建里该宏已定义。
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
 // ---------------------------------------------------------------------------
 // 【本批新增 · 问题 A】被选中实例的累积 draw"去向"分类（纯函数 ⇒ 可离线单测）。
 //
 // 为什么需要它：单实例接管（Ffx12SingleInstance=1）下，
-//   · **未选中**那一路的累积 draw 有计数器（`ffx12_single_instance_passthrough`）；
+//   · **未选中**那一路的累积 draw 有计数器（`fb_single_instance_passthrough`）；
 //   · 而**被选中**那一路"没进 dispatch"的那些 draw 此前**没有任何计数器**：
 //     · 修复②的多义拒绝（`ffx12_ambiguous_bootstrap`）有计数但口径是"拒绝"；
 //     · 走到函数末 fail-closed（既不派发、也不放行）的那一类**完全不可见**
@@ -247,7 +247,7 @@ inline bool p1_candidate_is_live(const P1LivenessInput &in) noexcept
 //   ⇒ 实机出现过"被选中实例只派发 2 次 / 另一路 passthrough 6656 次"这种读不出来的局面。
 //
 // 分类口径 = 代码里的**决策顺序**（见 `classify_accumulate_destination` 的判定顺序），
-// 与 `try_fsr2_translation_draw` 里各个 return 点一一对应；纯函数只为"可离线单测"。
+// 与 `try_fb_upscale_draw` 里各个 return 点一一对应；纯函数只为"可离线单测"。
 enum class AccumulateDestination
 {
     None = 0,
@@ -397,7 +397,7 @@ std::uint64_t accumulate_replaced_count();
 // 2026-12-04（CPU 热路径去锁）：预 pass PS 指针的无锁快查表。
 //
 // 为什么需要这张表：
-//   `fsr2_family_should_skip_draw` 在**每个 3 顶点 draw** 上先于 PS 门控执行。
+//   `fb_family_should_skip_draw` 在**每个 3 顶点 draw** 上先于 PS 门控执行。
 //   旧实现每次调 `context->PSGetShader` + `Release`（COM 引用计数），再靠 1 槽
 //   `cached_ps` 缓存 hash（且明确不缓存 `hash == 0` 的 PS）⇒ 全屏多 pass 轮换时
 //   频繁未命中，落入 `lookup_pixel_shader_info` 抢全局 `g_shader_info_mutex` +
@@ -416,4 +416,4 @@ std::uint64_t accumulate_replaced_count();
 std::size_t pre_pass_ps_table_capacity();
 void note_pixel_shader_created(std::uint64_t ps_key, std::uint64_t bytecode_hash);
 bool match_pre_pass_ps(std::uint64_t ps_key, bool &overflow_out);
-} // namespace fsr2_family_takeover
+} // namespace fb_family_takeover

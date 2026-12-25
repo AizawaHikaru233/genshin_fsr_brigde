@@ -53,7 +53,7 @@ struct Il2CppStringSnapshot
 
 HMODULE g_bridge_module = nullptr;
 render_scale_menu_log_fn g_log_callback = nullptr;
-std::atomic<render_scale_menu_rva_provider_fn> g_fsr2_render_rva_provider { nullptr };
+std::atomic<render_scale_menu_rva_provider_fn> g_fb_render_rva_provider { nullptr };
 std::atomic_bool g_shutdown_requested { false };
 build_cmd_buffers_fn g_original_build_cmd_buffers = nullptr;
 update_inner_target_fn g_original_update_inner_target = nullptr;
@@ -850,17 +850,17 @@ DWORD WINAPI initialize_menu(void *)
             if (g_shutdown_requested.load(std::memory_order_acquire))
                 return 0;
 
-            const auto provider = g_fsr2_render_rva_provider.load(std::memory_order_acquire);
-            const std::uint32_t fsr2_render_rva = provider != nullptr ? provider() : 0;
-            if (fsr2_render_rva != 0 &&
-                detect_render_scale_menu_targets(game_module, fsr2_render_rva, targets))
+            const auto provider = g_fb_render_rva_provider.load(std::memory_order_acquire);
+            const std::uint32_t fb_render_rva = provider != nullptr ? provider() : 0;
+            if (fb_render_rva != 0 &&
+                detect_render_scale_menu_targets(game_module, fb_render_rva, targets))
                 break;
 
             targets = SemanticMenuTargets {};
             if (attempt == 0 || (attempt + 1) % 10 == 0)
             {
                 log_line("feature_query_retry attempt=" + std::to_string(attempt + 1) +
-                    " fsr2_render_rva=0x" + hex_address(fsr2_render_rva));
+                    " fb_render_rva=0x" + hex_address(fb_render_rva));
             }
             if (g_shutdown_requested.load(std::memory_order_acquire))
                 return 0;
@@ -1042,11 +1042,11 @@ bool parse_render_scale_scales(const std::wstring &raw, std::array<float, 9> &ou
     return true;
 }
 
-bool detect_render_scale_menu_targets(HMODULE game_module, std::uint32_t fsr2_render_rva,
+bool detect_render_scale_menu_targets(HMODULE game_module, std::uint32_t fb_render_rva,
                                       SemanticMenuTargets &out)
 {
     out = SemanticMenuTargets {};
-    if (game_module == nullptr || fsr2_render_rva == 0)
+    if (game_module == nullptr || fb_render_rva == 0)
         return false;
 
     const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(game_module);
@@ -1137,7 +1137,7 @@ bool detect_render_scale_menu_targets(HMODULE game_module, std::uint32_t fsr2_re
     std::sort(rvas.begin(), rvas.end());
     rvas.erase(std::unique(rvas.begin(), rvas.end()), rvas.end());
 
-    // 2) 单遍扫描 il2cpp：同时收集调用 fsr2_render_rva 的函数（PostProcessLayer::Render）
+    // 2) 单遍扫描 il2cpp：同时收集调用 fb_render_rva 的函数（PostProcessLayer::Render）
     //    以及 Text::set_text 语义体（8B 42 10 48 8B 8E <off32> + 前 48B 同偏移 48 8B 81 <off32> C3）
     std::vector<std::size_t> ppl_render_hits;
     std::vector<std::uint32_t> get_text_hits;
@@ -1236,7 +1236,7 @@ bool detect_render_scale_menu_targets(HMODULE game_module, std::uint32_t fsr2_re
         }
     };
 
-    scan_il2cpp_calls_to(fsr2_render_rva, ppl_render_hits, true);
+    scan_il2cpp_calls_to(fb_render_rva, ppl_render_hits, true);
     if (get_text_hits.size() != 1 || ppl_render_hits.size() != 1)
         return false;
 
@@ -1388,12 +1388,12 @@ bool detect_render_scale_menu_targets(HMODULE game_module, std::uint32_t fsr2_re
 
 void initialize_render_scale_menu(HMODULE bridge_module, render_scale_menu_log_fn log_callback,
                                   bool enabled,
-                                  render_scale_menu_rva_provider_fn fsr2_render_rva_provider,
+                                  render_scale_menu_rva_provider_fn fb_render_rva_provider,
                                   const std::array<float, 9> *custom_scales)
 {
     g_bridge_module = bridge_module;
     g_log_callback = log_callback;
-    g_fsr2_render_rva_provider.store(fsr2_render_rva_provider, std::memory_order_release);
+    g_fb_render_rva_provider.store(fb_render_rva_provider, std::memory_order_release);
 
     // 总开关（ini [Dx11FsrBridge] RenderScaleMenu，默认 1）。关闭时不启动工作线程，
     // 即不 hook 菜单文本 / 渲染命令构建 / 精度应用，也不扩展候选精度档位——

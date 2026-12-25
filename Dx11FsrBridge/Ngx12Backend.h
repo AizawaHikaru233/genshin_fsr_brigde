@@ -213,7 +213,7 @@ struct DlssgFlipTargets;
 struct DlssgHudlessTarget;
 }
 
-namespace ffx12
+namespace ffx
 {
 struct FrameInput;
 }
@@ -252,10 +252,10 @@ void set_external_d3d12_device(ID3D12Device *device);
 bool is_routed() noexcept;
 bool should_release_all() noexcept;
 
-// 每帧入口（由 Ffx12Backend.cpp 在 BackendKind::Ngx 且 is_routed() 时调用）。
-// 2026-12-21（P3/P2）：flip_targets / hudless_target 由 Ffx12Backend 在 g_mutex 之前预取传入；
+// 每帧入口（由 FfxBackend.cpp 在 BackendKind::Ngx 且 is_routed() 时调用）。
+// 2026-12-21（P3/P2）：flip_targets / hudless_target 由 FfxBackend 在 g_mutex 之前预取传入；
 // out_* 入口立即置 false，成功由 ngx12 写 true（失配则保持 false → 调用方走原翻转 CS 兜底）。
-bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t instance_key,
+bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t instance_key,
               const ngx_dlssg::DlssgFlipTargets *flip_targets = nullptr,
               bool *out_did_flip = nullptr,
               const ngx_dlssg::DlssgHudlessTarget *hudless_target = nullptr,

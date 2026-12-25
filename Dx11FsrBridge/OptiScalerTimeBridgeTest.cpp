@@ -51,7 +51,7 @@ void put_u32(std::vector<std::uint8_t> &buf, std::size_t off, std::uint32_t v)
 
 void test_vtable_and_semantics()
 {
-    using namespace ffx12::optiscaler_time;
+    using namespace ffx::optiscaler_time;
 
     // 正向：三种 D3D12 虚表调用偏移都出现（对应真实 ReadUpscalingTime 的 Map/Unmap/Freq）。
     const std::uint8_t good_body[] = {
@@ -112,7 +112,7 @@ void test_vtable_and_semantics()
 
 void test_find_unique_lea_xref()
 {
-    using namespace ffx12::optiscaler_time;
+    using namespace ffx::optiscaler_time;
 
     // 0 命中。
     const std::uint8_t sec_empty[32] {};
@@ -154,7 +154,7 @@ void test_find_unique_lea_xref()
 
 void test_lookup_root_function_bounds()
 {
-    using namespace ffx12::optiscaler_time;
+    using namespace ffx::optiscaler_time;
 
     std::vector<std::uint8_t> img(0x4000, 0);
     // 普通 .pdata 在 0x3000：两条 RUNTIME_FUNCTION。
@@ -195,7 +195,7 @@ std::vector<std::uint8_t> build_synthetic_pe(const char *symbol,
                                              std::uint32_t func_begin_rva,
                                              std::size_t extra_symbol_dup = 0)
 {
-    using namespace ffx12::optiscaler_time;
+    using namespace ffx::optiscaler_time;
     std::vector<std::uint8_t> img(0x4000, 0);
     // DOS header
     img[0] = 'M';
@@ -262,7 +262,7 @@ std::vector<std::uint8_t> build_synthetic_pe(const char *symbol,
 
 void test_resolve_from_mapped_image()
 {
-    using namespace ffx12::optiscaler_time;
+    using namespace ffx::optiscaler_time;
 
     std::uint8_t body[0x80] {};
     body[0] = 0x48;
@@ -321,7 +321,7 @@ void test_resolve_from_mapped_image()
 
 void test_should_read()
 {
-    using namespace ffx12::optiscaler_time;
+    using namespace ffx::optiscaler_time;
     // 首帧尚未提交 ⇒ 不读。
     check(!should_read_upscaling_time(5, 0, 0), "gate first frame not submitted");
     // 已提交但 GPU 未推进（completed == last_read == 0）⇒ 不读。
@@ -337,7 +337,7 @@ void test_should_read()
 // --inspect-pe <path>：把磁盘 PE 按节表映射为内存镜像并调用 resolve_from_mapped_image。
 int inspect_pe(const char *path)
 {
-    using namespace ffx12::optiscaler_time;
+    using namespace ffx::optiscaler_time;
     std::ifstream in(path, std::ios::binary);
     if (!in)
     {

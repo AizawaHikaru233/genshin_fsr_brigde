@@ -351,10 +351,10 @@ inline std::size_t decode_safe_prologue_len(const std::uint8_t *code, std::size_
 bool active_offsets(FieldOffsets &out);
 
 // 2026-12-16（跨版本语义适配）：基于语义签名定位 FFX_FSR2 方法与字段偏移。
-bool detect_ffx12_callsite(std::uint64_t exe_base, SemanticCallsite &out);
+bool detect_fb_callsite(std::uint64_t exe_base, SemanticCallsite &out);
 
 // 特征识别（优先于硬编码 RVA）：兼容旧调用方的包装接口。
-bool detect_ffx12_method_rvas(std::uint64_t exe_base,
+bool detect_fb_method_rvas(std::uint64_t exe_base,
                               std::uint32_t &render_rva,
                               std::uint32_t &ucb_rva,
                               std::uint32_t &camera_rva);

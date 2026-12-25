@@ -4195,7 +4195,7 @@ bool check_t19(const Sources &src, Ctx &c)
     Span drv;
     bool drv_ok = false;
     {
-        const char *const kDrvSig = "bool dispatch(const ffx12::FrameInput &in, ID3D11DeviceContext *ctx,";
+        const char *const kDrvSig = "bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx,";
         size_t hits = 0;
         size_t begin = 0;
         for (size_t i = 0; i < st.size(); ++i)
@@ -4256,7 +4256,7 @@ bool check_t19(const Sources &src, Ctx &c)
     if (drv_ok)
     {
         static const char *const kDriverPatterns[] = {
-            "^bool dispatch\\(const ffx12::FrameInput &in, ID3D11DeviceContext \\*ctx,$",
+            "^bool dispatch\\(const ffx::FrameInput &in, ID3D11DeviceContext \\*ctx,$",
             "^\\s+std::uint64_t instance_key\\)$",
             "^\\{$",
             "^\\}$",

@@ -1,13 +1,13 @@
 // FSR2 输入纹理转储 —— 实现（诊断，默认关闭）
-// 设计与安全约束见 Fsr2InputDump.h 顶部注释。
-#include "Fsr2InputDump.h"
+// 设计与安全约束见 FbInputDump.h 顶部注释。
+#include "FbInputDump.h"
 
-#if !defined(FSR2DUMP_NO_LOGGER)
+#if !defined(FBINPUTDUMP_NO_LOGGER)
 #include "BridgeLogger.h"
-// 单测（FSR2DUMP_NO_LOGGER）不链接 BridgeLogger；此时日志变成空操作。
-#define FSR2DUMP_LOG(lvl, msg) LOG_##lvl(::blog::cat::upscale, msg)
+// 单测（FBINPUTDUMP_NO_LOGGER）不链接 BridgeLogger；此时日志变成空操作。
+#define FBINPUTDUMP_LOG(lvl, msg) LOG_##lvl(::blog::cat::upscale, msg)
 #else
-#define FSR2DUMP_LOG(lvl, msg) ((void)0)
+#define FBINPUTDUMP_LOG(lvl, msg) ((void)0)
 #endif
 
 #include <d3d11.h>
@@ -21,7 +21,7 @@
 #include <mutex>
 #include <string>
 
-namespace fsr2dump
+namespace fb_input_dump
 {
 namespace
 {
@@ -136,7 +136,7 @@ bool decode_channels(DXGI_FORMAT fmt, const std::uint8_t *p, float out[4])
     case DXGI_FORMAT_R32G8X24_TYPELESS:
     case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
     case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
-        // 深度在前 4 字节（与 Ffx12Backend 的提取路径一致）
+        // 深度在前 4 字节（与 FfxBackend 的提取路径一致）
         out[0] = out[1] = out[2] = *reinterpret_cast<const float *>(p);
         out[3] = 1.0f;
         return true;
@@ -485,7 +485,7 @@ void dump_mapped_texture(const std::filesystem::path &dir, const Pending &p, con
                 mvd[1] = clamp_u8(0.5f + my * k);
                 mvd[2] = 128;
                 mvd[3] = 255;
-                // reactive 源 = motion 的 B 通道（Ffx12Backend.cpp CS 实证）
+                // reactive 源 = motion 的 B 通道（FfxBackend.cpp CS 实证）
                 std::uint8_t *rvd = reactive_rgba.data() + (static_cast<std::size_t>(oy) * ow + ox) * 4;
                 rvd[0] = rvd[1] = rvd[2] = clamp_u8(c[2]);
                 rvd[3] = 255;
@@ -858,7 +858,7 @@ void configure(const wchar_t *ini_path)
     else
     {
         std::error_code ec;
-        dir = std::filesystem::path(ini_path).parent_path() / L"fsr2dump";
+        dir = std::filesystem::path(ini_path).parent_path() / L"fb_input_dump";
     }
     s.dir = dir;
 
@@ -887,7 +887,7 @@ void configure(const wchar_t *ini_path)
 
     if (s.enabled)
     {
-        FSR2DUMP_LOG(INFO,
+        FBINPUTDUMP_LOG(INFO,
                  "fsr2_input_dump armed frames=" + std::to_string(s.frames_wanted) +
                      " interval_ms=" + std::to_string(s.trigger.interval_ms) +
                      " autostart_sec=" + std::to_string(s.trigger.autostart_sec) +
@@ -916,7 +916,7 @@ void on_dispatch(ID3D11DeviceContext *ctx, const FrameDesc &desc, bool allow_rea
         if (!s.refused_unsafe)
         {
             s.refused_unsafe = true;
-            FSR2DUMP_LOG(WARN,
+            FBINPUTDUMP_LOG(WARN,
                      "fsr2_input_dump refused: D3D11On12 shared-queue path (in-draw CPU readback "
                      "may hang the game). Set Dx11On12=0 to use the native-D3D11 path, or leave "
                      "Fsr2InputDump=0.");
@@ -929,7 +929,7 @@ void on_dispatch(ID3D11DeviceContext *ctx, const FrameDesc &desc, bool allow_rea
     if (!s.logged_ready)
     {
         s.logged_ready = true;
-        FSR2DUMP_LOG(INFO,
+        FBINPUTDUMP_LOG(INFO,
                  "fsr2_input_dump armed runtime frames=" + std::to_string(s.frames_wanted) +
                      " interval_ms=" + std::to_string(s.trigger.interval_ms) +
                      " autostart_sec=" + std::to_string(s.trigger.autostart_sec) +
@@ -954,14 +954,14 @@ void on_dispatch(ID3D11DeviceContext *ctx, const FrameDesc &desc, bool allow_rea
     const TriggerOut out = trigger_update(s.trigger, s.trigger_rt, GetTickCount64(), hotkey_edge);
     if (out.started)
     {
-        FSR2DUMP_LOG(INFO, std::string("fsr2_input_dump triggered source=") + out.source +
+        FBINPUTDUMP_LOG(INFO, std::string("fsr2_input_dump triggered source=") + out.source +
                      " session=" + std::to_string(s.trigger_rt.session_count) +
                      " frames=" + std::to_string(s.trigger.frames) +
                      " interval_ms=" + std::to_string(s.trigger.interval_ms));
     }
     if (out.finished)
     {
-        FSR2DUMP_LOG(INFO, "fsr2_input_dump session done frames=" +
+        FBINPUTDUMP_LOG(INFO, "fsr2_input_dump session done frames=" +
                      std::to_string(s.trigger_rt.frames_done) +
                      " total_frames=" + std::to_string(s.frames_done) +
                      " dir=" + s.dir.string());
@@ -984,7 +984,7 @@ void on_dispatch(ID3D11DeviceContext *ctx, const FrameDesc &desc, bool allow_rea
         }
         write_meta(s.dir, s.pending, written);
         ++s.frames_done;
-        FSR2DUMP_LOG(INFO,
+        FBINPUTDUMP_LOG(INFO,
                  "fsr2_input_dump frame=" + std::to_string(s.pending.frame_index) +
                      " render=" + std::to_string(s.pending.render_w) + "x" +
                      std::to_string(s.pending.render_h) +
@@ -1002,7 +1002,7 @@ void on_dispatch(ID3D11DeviceContext *ctx, const FrameDesc &desc, bool allow_rea
     ctx->GetDevice(&dev);
     if (!dev)
     {
-        FSR2DUMP_LOG(WARN, "fsr2_input_dump cannot get device; disabled");
+        FBINPUTDUMP_LOG(WARN, "fsr2_input_dump cannot get device; disabled");
         s.enabled = false;
         g_maybe_active.store(false, std::memory_order_relaxed);
         return;
@@ -1055,14 +1055,14 @@ void on_dispatch(ID3D11DeviceContext *ctx, const FrameDesc &desc, bool allow_rea
     r.clear();
     queue_texture(dev, ctx, p, "transparency", desc.transparency, r);
     add_reason(r);
-    // output 不在这里排队：它必须在 ffx12::dispatch 成功返回后补（见 on_dispatch_post）。
+    // output 不在这里排队：它必须在 ffx::dispatch 成功返回后补（见 on_dispatch_post）。
     // 本函数在 dispatch **之前**，此时 output_target 里还是上 1~2 帧的结果。
     dev->Release();
 
     if (!s.logged_ready)
     {
         s.logged_ready = true;
-        FSR2DUMP_LOG(INFO,
+        FBINPUTDUMP_LOG(INFO,
                  "fsr2_input_dump first capture raw=" + std::to_string(s.save_raw ? 1 : 0) +
                      " png=" + std::to_string(s.save_png ? 1 : 0) +
                      " max_dim=" + std::to_string(s.max_dim) +
@@ -1070,7 +1070,7 @@ void on_dispatch(ID3D11DeviceContext *ctx, const FrameDesc &desc, bool allow_rea
     }
     if (p.items.empty())
     {
-        FSR2DUMP_LOG(WARN, "fsr2_input_dump no input captured; disabled. reasons=" + reasons);
+        FBINPUTDUMP_LOG(WARN, "fsr2_input_dump no input captured; disabled. reasons=" + reasons);
         s.enabled = false;
         g_maybe_active.store(false, std::memory_order_relaxed);
         return;
@@ -1087,7 +1087,7 @@ void shutdown()
 
 // dispatch **成功返回后**补抓 output（同帧抓取的唯一入口）。
 //
-// 为什么必须在这里而不能在 pre（on_dispatch）里：pre 跑在 ffx12::dispatch **之前**，
+// 为什么必须在这里而不能在 pre（on_dispatch）里：pre 跑在 ffx::dispatch **之前**，
 // 那时 output_target 里还是上 1~2 帧的结果（实机 warp 扫描峰值 s=-2.0）。
 // NGX 后端在 dispatch 返回时已把本帧结果同步写进 output_target，
 // 五个 Release 之后紧跟 return true，这里是本 draw 内 output 的最后有效窗口。
@@ -1099,7 +1099,7 @@ void on_dispatch_post(ID3D11DeviceContext *ctx, ID3D11Texture2D *output,
     if (!ctx || !output) return;
     if (!allow_readback) return;                                   // 与 pre 的 if (!allow_readback) 同源
     if (frame_index == 0) return;                                  // K9
-    // 不判 instance == 0（K8）：Ffx12Backend.h 的默认参数就是 0，误判会让 post 永不执行且无日志
+    // 不判 instance == 0（K8）：FfxBackend.h 的默认参数就是 0，误判会让 post 永不执行且无日志
 
     std::string fail_reason;          // 声明在锁外 ⇒ 出块后可见（析构晚于 lock_guard）
     {
@@ -1132,7 +1132,7 @@ void on_dispatch_post(ID3D11DeviceContext *ctx, ID3D11Texture2D *output,
     }   // 锁在此释放（不是函数末尾）
 
     if (!fail_reason.empty())
-        FSR2DUMP_LOG(WARN, std::string("fsr2_input_dump post_skip=") + fail_reason);
+        FBINPUTDUMP_LOG(WARN, std::string("fsr2_input_dump post_skip=") + fail_reason);
 }
 
-} // namespace fsr2dump
+} // namespace fb_input_dump

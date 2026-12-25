@@ -13,7 +13,7 @@ ngxprobe::NgxEntries g_entries;
 std::wstring g_entry_module_path;
 
 // 2026-12-06（M-5a）：provider 一旦成功绑定 10 个导出入口即进程期缓存（与十个函数指针同寿，
-//   shutdown_all() 故意不清）。全部读写均在持 ffx12::g_mutex 的 dispatch 调用栈内发生（非 atomic）。
+//   shutdown_all() 故意不清）。全部读写均在持 ffx::g_mutex 的 dispatch 调用栈内发生（非 atomic）。
 //   设备重建再进 ensure_init_prepare() 时直接复用已绑定入口与 hit 元数据，避免重复调用
 //   LoadLibraryW（防引用计数泄漏）、读注册表、模块快照与 GetProcAddress。
 //   ★ 刻意不在 try_nvidia_registry / try_external 内前置 GetModuleHandleW 也不调 FreeLibrary：

@@ -1,7 +1,7 @@
-// Ffx12BackendTest.cpp — 后端模块测试：模拟游戏设备/纹理，走 ffx12::dispatch
+// FfxBackendTest.cpp — 后端模块测试：模拟游戏设备/纹理，走 ffx::dispatch
 // 全链路（懒初始化 → D3D11 拷贝 → 事件同步 → D3D12 ffxDispatch(2.3.4) → 输出拷贝 → 读回验证）。
 // ASCII-only source.
-#include "Ffx12Backend.h"
+#include "FfxBackend.h"
 
 #include <Windows.h>
 #include <d3d11.h>
@@ -138,8 +138,8 @@ void verify_output()
 // 换机器/换部署路线即失效）。
 //
 // 解析顺序：
-//   1) 命令行第一个参数（`Ffx12BackendTest.exe <dll-path>`）
-//   2) 环境变量 `FFX12_SDK_DLL`
+//   1) 命令行第一个参数（`FfxBackendTest.exe <dll-path>`）
+//   2) 环境变量 `FFX_SDK_DLL`
 //   3) 默认值 —— 仅作为本机便利，**不再是唯一来源**
 // 解析失败时打印明确指引后以非零退出，而不是静默地用错路径。
 std::wstring resolve_sdk_dll(int argc, char **argv)
@@ -156,7 +156,7 @@ std::wstring resolve_sdk_dll(int argc, char **argv)
         }
     }
     wchar_t env[32768] {};
-    const DWORD env_len = GetEnvironmentVariableW(L"FFX12_SDK_DLL", env,
+    const DWORD env_len = GetEnvironmentVariableW(L"FFX_SDK_DLL", env,
                                                   static_cast<DWORD>(std::size(env)));
     if (env_len > 0 && env_len < std::size(env))
         return std::wstring(env, env_len);
@@ -166,7 +166,7 @@ std::wstring resolve_sdk_dll(int argc, char **argv)
 
 // 崩溃时写 minidump（2026-09-19）：本测试会走到 FFX SDK 的 D3D12 路径，
 // 该路径内部可能抛 C++ 异常。没有转储时只能看到退出码 0xE06D7363，无法定位。
-// 转储写到测试 exe 同目录的 Ffx12BackendTest.dmp。
+// 转储写到测试 exe 同目录的 FfxBackendTest.dmp。
 #include <dbghelp.h>
 #pragma comment(lib, "dbghelp.lib")
 
@@ -174,7 +174,7 @@ LONG WINAPI crash_dump_filter(EXCEPTION_POINTERS *ep)
 {
     wchar_t path[MAX_PATH] {};
     const DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    std::wstring dump = (n > 0) ? std::wstring(path, n) : std::wstring(L"Ffx12BackendTest");
+    std::wstring dump = (n > 0) ? std::wstring(path, n) : std::wstring(L"FfxBackendTest");
     const std::size_t dot = dump.find_last_of(L'.');
     if (dot != std::wstring::npos)
         dump.resize(dot);
@@ -191,7 +191,7 @@ LONG WINAPI crash_dump_filter(EXCEPTION_POINTERS *ep)
         MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), file,
                           MiniDumpWithFullMemory, &info, nullptr, nullptr);
         CloseHandle(file);
-        std::printf("  crash dump written: (see Ffx12BackendTest.dmp next to the exe)\n");
+        std::printf("  crash dump written: (see FfxBackendTest.dmp next to the exe)\n");
         std::fflush(stdout);
     }
     return EXCEPTION_EXECUTE_HANDLER;
@@ -206,7 +206,7 @@ int run_test_body(int argc, char **argv);
 
 int main(int argc, char **argv)
 {
-    std::printf("Ffx12BackendTest\n");
+    std::printf("FfxBackendTest\n");
     install_crash_dump_handler();
     // C++ 异常必须在此捕获（2026-09-19）：否则 MSVC 走 std::terminate，
     // 只留下退出码 0xE06D7363，既无转储也无消息，无法定位。
@@ -240,21 +240,21 @@ int run_test_body(int argc, char **argv)
         if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0)
         {
             std::printf("FAIL: sdk dll not found.\n"
-                        "  Pass it as argv[1] or set FFX12_SDK_DLL.\n"
+                        "  Pass it as argv[1] or set FFX_SDK_DLL.\n"
                         "  Expected: path to amd_fidelityfx_upscaler_dx12.dll\n");
             return 2;
         }
     }
     // GPU 互操作必须显式启用（2026-09-19：接入 CMake 后实测发现本测试过时）。
     //
-    // 背景：`Ffx12Backend` 的 **CPU staging 回退路径已被移除**（见 `ensure_pool` 末尾
+    // 背景：`FfxBackend` 的 **CPU staging 回退路径已被移除**（见 `ensure_pool` 末尾
     // 注释："GPU 互操作未就绪时直接失败，由 dispatch 返回 false 让游戏走原有原生 FSR"）。
     // 而 `g_gpu_interop` 是**配置请求**，默认 `false` —— 不调用本函数则
     // `g_gpu_interop_ready` 恒为 false，`ensure_pool` 必然在
     // `sdk_note(L"gpu interop not ready stage=pool")` 处失败，dispatch 返回 0、输出全黑。
     //
     // 该测试此前未接入 CMake，所以"因后端演进而过时"这件事一直不可见。
-    ffx12::set_gpu_interop(true);
+    ffx::set_gpu_interop(true);
 
     D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, 2,
@@ -272,10 +272,10 @@ int run_test_body(int argc, char **argv)
     fill_gradient(g_motion, DXGI_FORMAT_R10G10B10A2_UNORM);
     g_ctx->Flush();
 
-    ffx12::set_sdk_dll_path(sdk_dll.c_str());
-    CHECK(!ffx12::active(), "backend inactive before dispatch");
+    ffx::set_sdk_dll_path(sdk_dll.c_str());
+    CHECK(!ffx::active(), "backend inactive before dispatch");
 
-    ffx12::FrameInput in {};
+    ffx::FrameInput in {};
     in.color = g_color.Get();
     in.depth = g_depth.Get();
     in.motion = g_motion.Get();
@@ -294,21 +294,21 @@ int run_test_body(int argc, char **argv)
     in.frame_time_delta_ms = 16.7f;
     in.reset = true;
 
-    const bool ok1 = ffx12::dispatch(in, g_ctx.Get());
-    std::printf("  dispatch#1=%d version=%s\n", ok1 ? 1 : 0, ffx12::selected_version_name());
+    const bool ok1 = ffx::dispatch(in, g_ctx.Get());
+    std::printf("  dispatch#1=%d version=%s\n", ok1 ? 1 : 0, ffx::selected_version_name());
     CHECK(ok1, "dispatch #1 (auto-init) ok");
-    CHECK(ffx12::active(), "backend active after dispatch");
+    CHECK(ffx::active(), "backend active after dispatch");
 
     // 第二帧（reset=false，验证连续派发）
     in.reset = false;
-    const bool ok2 = ffx12::dispatch(in, g_ctx.Get());
+    const bool ok2 = ffx::dispatch(in, g_ctx.Get());
     std::printf("  dispatch#2=%d\n", ok2 ? 1 : 0);
     CHECK(ok2, "dispatch #2 (steady frame) ok");
 
     verify_output();
 
-    ffx12::shutdown();
-    CHECK(!ffx12::active(), "backend inactive after shutdown");
+    ffx::shutdown();
+    CHECK(!ffx::active(), "backend inactive after shutdown");
     std::printf(g_failures == 0 ? "ALL PASS\n" : "FAILURES: %d\n", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

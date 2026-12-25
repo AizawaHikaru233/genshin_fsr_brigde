@@ -12,7 +12,7 @@
 把可疑区域直接指出来。
 
 用法：
-    python fsr2-dump-analyze.py <fsr2dump 目录> [--tiles 16] [--crops 4]
+    python fb-dump-analyze.py <fb_input_dump 目录> [--tiles 16] [--crops 4]
 
 输出：
     - 控制台报告（每帧：各纹理的异常分块排行 + 判读建议）
@@ -135,7 +135,7 @@ def decode_px(fmt, data, off):
 
 
 def decode_motion(r, g):
-    """与 Ffx12Backend.cpp 的 CS 一致：d = raw - 0.498039; mv = -sign(d) * 4 * d^2"""
+    """与 FfxBackend.cpp 的 CS 一致：d = raw - 0.498039; mv = -sign(d) * 4 * d^2"""
     def sq(d):
         m = -4.0 * d * d
         return m if d >= 0.0 else -m

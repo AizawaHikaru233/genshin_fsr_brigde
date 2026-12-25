@@ -88,7 +88,7 @@ void record_draw(ID3D11DeviceContext *context,
                  std::uint32_t start_loc,
                  std::int32_t base_vertex);
 
-// 在 try_fsr2_translation_draw 每次 dispatch 之前调用（与 fsr2dump::on_dispatch 紧邻）：
+// 在 try_fb_upscale_draw 每次 dispatch 之前调用（与 fb_input_dump::on_dispatch 紧邻）：
 // 1) 轮询热键上升沿（F7 启动单帧录制 / F8 切换 PS 跳过）；
 // 2) 若录制中且已跨过启动后的一次 dispatch，立即结束录制并按 color_tex 标记归属，
 //    落盘 `<output_dir>\nameplate_probe_frame_<N>.txt`；

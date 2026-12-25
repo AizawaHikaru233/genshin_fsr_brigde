@@ -17,7 +17,7 @@
 //     绝不「0 命中 ⇒ 通过」（AGENTS.md §三 #24）：
 //     L2-1 #include ⊆ 纯枚举/常量头白名单，且 == 本批期望 {<cstdint>}；
 //     L2-2 禁令词逐个 0 命中（log_ngx / L" / std::string / std::wstring / std::atomic / GetTickCount /
-//          qpc_us / Sleep( / ffx12:: / ID3D11 / IDXGI / new / malloc / throw）；
+//          qpc_us / Sleep( / ffx:: / ID3D11 / IDXGI / new / malloc / throw）；
 //     L2-3 零全局前缀标识符（g_ + 小写且词首 ⇒ cfg_hdr 不算）；L2-4 零 static 可变状态（const 不算）；
 //     L2-5 每个函数定义都显式写 inline（constexpr 的隐式内联不算）；
 //     L2-6 纯层函数清单：头文件定义数 == 清单条数，且 stripped 里 inline 关键字出现次数 ==
@@ -33,7 +33,7 @@
 //     为什么必须是「恰好等于」而不是「≥」：把 exchange 换成 store 会让日志从 1 条变 2 条，计数只少不多
 //     —— ≥ 反而更绿（计划 §C-4 已写明 2a 的 T-8 抓不到这一类）。
 //     A-1 起账本有真实条目（判据整块 + 来源串产出点，共 2 条；原第 3 条钉 g_hdr 回写，已随 2026-12-05 死状态清理删除）；
-//     A-3 再追加 3 条站点级条目钉住「两个 ffx12:: accessor 的读数不搬进纯层」（三个读取站点各 1 次、逐站点钉住）
+//     A-3 再追加 3 条站点级条目钉住「两个 ffx:: accessor 的读数不搬进纯层」（三个读取站点各 1 次、逐站点钉住）
 //     （这条硬边界此前零机械判据）；A-4 追加 10 条钉「失败记录 / 清锁重试两组动作不搬 + 两条日志标记 +
 //     两个纯函数的唯一调用点（后者连 if 使用点一起钉）+ 壳侧 key_equal 派生 / now_ms / 调用实参三处接线 +
 //     now_key 的读数条件整块」（否则「纯函数写成死代码」「壳还在用旧判据」「guard 被删/取反仍多读一次」都全绿）；
@@ -345,7 +345,7 @@ struct BanSpec
 const BanSpec kBans[] = {
     {"L2-2a", "log_ngx", false},      {"L2-2b", "L\"", false},          {"L2-2c", "std::string", false},
     {"L2-2d", "std::wstring", false}, {"L2-2e", "std::atomic", false},  {"L2-2f", "GetTickCount", false},
-    {"L2-2g", "qpc_us", false},       {"L2-2h", "Sleep(", false},       {"L2-2i", "ffx12::", false},
+    {"L2-2g", "qpc_us", false},       {"L2-2h", "Sleep(", false},       {"L2-2i", "ffx::", false},
     {"L2-2j", "ID3D11", false},       {"L2-2k", "IDXGI", false},        {"L2-2l", "new", true},
     {"L2-2m", "malloc", true},        {"L2-2n", "throw", true},
 };
@@ -590,7 +590,7 @@ void self_proof(Ctx &c)
     // 一次塞进全部禁令词 + 一个 g_ + 一个 static 变量；合并命中数必须正好等于禁令条数。
     const std::string poison =
         "log_ngx(L\"x\"); std::string a; std::wstring b; std::atomic<int> n; GetTickCount(); qpc_us(); "
-        "Sleep(1); ffx12::f(); ID3D11A p; IDXGIB q; p = new int; q = malloc(1); throw 1; g_hdr = 0; "
+        "Sleep(1); ffx::f(); ID3D11A p; IDXGIB q; p = new int; q = malloc(1); throw 1; g_hdr = 0; "
         "static int counter = 0;";
     size_t got = 0;
     for (const BanSpec &spec : kBans)
@@ -2384,13 +2384,13 @@ bool run_decision_selftest(const std::string &dir)
     {
         std::vector<std::string> fails;
         std::string err;
-        const bool only_one = run_ledger_mutation(dir, "cf.depth_inverted = ffx12::depth_inverted();",
+        const bool only_one = run_ledger_mutation(dir, "cf.depth_inverted = ffx::depth_inverted();",
                                                   "cf.depth_inverted = false;", fails, err);
         if (!err.empty())
             std::printf("  [A-3-M3] 变异载入失败：%s\n", err.c_str());
         std::printf("  [A-3-M3] 账本失败=%zu（期望恰好 1 条）\n", fails.size());
         expect_red(fails, "cand=A-3", "expected=1 actual=0",
-                   "cf.depth_inverted = ffx12::depth_inverted();", "A-3-M3 cf 读改成 false（删读）");
+                   "cf.depth_inverted = ffx::depth_inverted();", "A-3-M3 cf 读改成 false（删读）");
         if (!only_one && !fails.empty())
         {
             ++failures;
@@ -2402,16 +2402,16 @@ bool run_decision_selftest(const std::string &dir)
         std::string err;
         const bool only_one = run_ledger_mutation(
             dir,
-            "cf.depth_inverted = ffx12::depth_inverted();\n    cf.mv_jittered    = "
-            "ffx12::motion_vectors_jittered();",
-            "cf.mv_jittered    = ffx12::motion_vectors_jittered();\n    cf.depth_inverted = "
-            "ffx12::depth_inverted();",
+            "cf.depth_inverted = ffx::depth_inverted();\n    cf.mv_jittered    = "
+            "ffx::motion_vectors_jittered();",
+            "cf.mv_jittered    = ffx::motion_vectors_jittered();\n    cf.depth_inverted = "
+            "ffx::depth_inverted();",
             fails, err);
         if (!err.empty())
             std::printf("  [A-3-M4] 变异载入失败：%s\n", err.c_str());
         std::printf("  [A-3-M4] 账本失败=%zu（期望恰好 1 条）\n", fails.size());
         expect_red(fails, "cand=A-3", "expected=1 actual=0",
-                   "cf.mv_jittered    = ffx12::motion_vectors_jittered();", "A-3-M4 cf 两读顺序互换");
+                   "cf.mv_jittered    = ffx::motion_vectors_jittered();", "A-3-M4 cf 两读顺序互换");
         if (!only_one && !fails.empty())
         {
             ++failures;
@@ -3273,17 +3273,17 @@ const std::vector<SideEffectEntry> kSideEffects = {
     //     壳侧），整块钉住后三条合计才真正等于全文件的各 3 次（三站点各 1 次，逐站点由条目钉住）；
     //     登记次序按首次命中行号升序（2992 < 3059 < 3069），故本条插在 ev.bits 条之前。
     {"A-3", "flags_input_bits @ a8274c8:2994-2995（两条 if 各读一次；本批改为两个临时量后传参）",
-     "const bool depth_inv = ffx12::depth_inverted();\n    const bool mv_jit = "
-     "ffx12::motion_vectors_jittered();\n    return ngx_decide::flags_input_bits(is_hdr, depth_inv, mv_jit);",
+     "const bool depth_inv = ffx::depth_inverted();\n    const bool mv_jit = "
+     "ffx::motion_vectors_jittered();\n    return ngx_decide::flags_input_bits(is_hdr, depth_inv, mv_jit);",
      1, "E-2"},
     {"A-3", "build_create_flags @ a8274c8:3061-3062（第三站点：cf 两读是 map_create_flags 的输入，"
               "与 A-3 位图映射同批留在壳侧；整块钉住 ⇒ 删读 / 换序 / 条件读三类改动必红）",
-     "cf.depth_inverted = ffx12::depth_inverted();\n    cf.mv_jittered    = "
-     "ffx12::motion_vectors_jittered();",
+     "cf.depth_inverted = ffx::depth_inverted();\n    cf.mv_jittered    = "
+     "ffx::motion_vectors_jittered();",
       1, "E-2"},
     {"A-3", "build_create_flags @ a8274c8:3069-3070（ev.bits 两读；cf 两读见上一条，基线 :3061-3062）",
-     "const bool depth_inv = ffx12::depth_inverted();\n    const bool mv_jit = "
-     "ffx12::motion_vectors_jittered();\n    ev.bits = ngx_decide::flags_input_bits(ev.is_hdr, depth_inv, mv_jit);",
+     "const bool depth_inv = ffx::depth_inverted();\n    const bool mv_jit = "
+     "ffx::motion_vectors_jittered();\n    ev.bits = ngx_decide::flags_input_bits(ev.is_hdr, depth_inv, mv_jit);",
      1, "E-2"},
     // ★★ A-6 的十五条：本批搬的是**判定树**，8 个宽串、17 行 inst.zc_reason_* 赋值与三个 D3D 函数的
     //   调用/采集成序全部留壳。十四条各钉一件事：
@@ -3319,7 +3319,7 @@ const std::vector<SideEffectEntry> kSideEffects = {
     {"A-6", "zc_evaluate 闸门读取 @ 1f3c563:3879/3884/3887/3894（四个廉价读各恰好一次；纯层不读 g_*）",
      "    const bool zc_req         = zero_copy_requested();\n"
      "    const bool zc_sticky      = g_zero_copy_disabled.load(std::memory_order_relaxed);\n"
-     "    const bool backend_is_ngx = (ffx12::backend() == ffx12::BackendKind::Ngx);\n"
+     "    const bool backend_is_ngx = (ffx::backend() == ffx::BackendKind::Ngx);\n"
      "    const bool passthrough    = g_passthrough;",
      1, "E-2"},
     // ★ 2026-11-30（B-8c）+ 2026-12-06（M-6 拆分）：指定初始化器是「字段名 ↔ 取值来源」的唯一绑定文本。
@@ -4241,8 +4241,8 @@ void run_side_effect_ledger(const std::string &dir, Ctx &c)
     // A-3 的账本构成（为什么是「3 条」，且三条都不是映射本身）：
     //   ① 映射本身**不登记** —— 它零 g_ 写、零日志（机械证据是上面已跑完的 L2-2 log_ngx=0 / L2-3
     //      g_[a-z]=0）；给它编一条 count=0 的条目正是恒真的空断言（§五.1 明令禁止），故不编。
-    //   ② 真正登记的是**硬边界**：两个 ffx12:: accessor 的读数必须留在调用点。剥注释后
-    //      ffx12::depth_inverted() / ffx12::motion_vectors_jittered() 全文件各 3 次 = 三个读取站点各 1 次
+    //   ② 真正登记的是**硬边界**：两个 ffx:: accessor 的读数必须留在调用点。剥注释后
+    //      ffx::depth_inverted() / ffx::motion_vectors_jittered() 全文件各 3 次 = 三个读取站点各 1 次
     //      （① flags_input_bits 壳 ② build_create_flags 的 ev.bits 段 ③ 同函数的 cf 段，后者是
     //      map_create_flags 的输入）；三条站点级整块条目逐站点钉住，删读 / 换序 / 条件读任一改动
     //      都会让对应整块子串消失 ⇒ 红。此前只能靠人剥注释数（见 kSideEffects 上方长注释）。

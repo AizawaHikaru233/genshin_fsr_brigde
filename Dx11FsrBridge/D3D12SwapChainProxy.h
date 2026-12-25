@@ -36,7 +36,7 @@ namespace d3d12_proxy
     {
         ID3D12Resource *depth = nullptr;
         ID3D12Resource *motion_vectors = nullptr;
-        // 2026-12-23（FFX FG 重塑）：由 Ffx12Backend 在 UpscaleEnd 同一 D3D12 命令列表内捕获的
+        // 2026-12-23（FFX FG 重塑）：由 FfxBackend 在 UpscaleEnd 同一 D3D12 命令列表内捕获的
         // 翻转超分输出（HUDLess，pre-overlay）与原生深度/运动参数。
         ID3D12Resource *hudless = nullptr;
         DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;
@@ -162,7 +162,7 @@ namespace d3d12_proxy
     // 2026-12-20（Phase 2A）：查询原生 FFX FG 交换链/上下文是否成功启用。
     bool is_frame_gen_active();
 
-    // 2026-12-20（Phase 2A）：由 Ffx12Backend 在超分派发成功后导出共享 Depth/MV 与相机参数供本帧 FG 使用。
+    // 2026-12-20（Phase 2A）：由 FfxBackend 在超分派发成功后导出共享 Depth/MV 与相机参数供本帧 FG 使用。
     void submit_midframe_fg_data(const FgFrameData &data);
 
     // 2026-12-20（Stage B）：Streamline 同步呈现模式下读取 D3D12 完成围栏值。

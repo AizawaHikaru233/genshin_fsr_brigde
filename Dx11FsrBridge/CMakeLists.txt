@@ -16,7 +16,6 @@ configure_file(
     "${CMAKE_CURRENT_BINARY_DIR}/Version.h"
     @ONLY)
 
-option(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL "Build the standard FSR2 translation exports" ON)
 # ⚠️⚠️ 宏名**严重误导**（2026-09-27 复核确认）：`EXPERIMENTAL` 听起来像"实验开关、
 #      可以关掉"，但它包的**全是生产主干**：
 #        - `try_fsr2_translation_draw`（draw 翻译派发主链）
@@ -28,16 +27,16 @@ option(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL "Build the standard FS
 #      ⇒ **本开关不是诊断开关**：不要与 `DX11FSRBRIDGE_DIAGNOSTICS` 混淆，
 #        更不要在发布构建里关掉它。如需改名请当作"改构建接口"单独评审（本轮刻意不改名）。
 option(DX11FSRBRIDGE_RELEASE_RUNTIME "Build the release runtime" ON)
-option(DX11FSRBRIDGE_BUILD_FAMILY_TEST "Build the Fsr2FamilyTakeover state-machine test" OFF)
+option(DX11FSRBRIDGE_BUILD_FAMILY_TEST "Build the FbFamilyTakeover state-machine test" OFF)
 # 统一测试开关（2026-09-19）。
 #
-# 背景：仓库有 7 个 `*Test.cpp`，但此前**只有** `Fsr2FamilyTakeoverTest` 接了 CMake
+# 背景：仓库有 7 个 `*Test.cpp`，但此前**只有** `FbFamilyTakeoverTest` 接了 CMake
 # （且需单独开 `DX11FSRBRIDGE_BUILD_FAMILY_TEST`）。其余 6 个被 git 跟踪却**从不编译**
 # —— 会静默腐烂（改坏也没人知道），而它们恰是唯一能自动验证核心逻辑的东西。
 #
 # 这里接入**无需 FFX SDK 头**的两个：
 #   - `Il2CppCallSiteHookTest`  —— 只需 `Il2CppCallSiteHook.cpp`
-#   - `Ffx12BackendTest`        —— 只需 `Ffx12Backend.cpp`（其 `Ffx12Backend.h`
+#   - `FfxBackendTest`        —— 只需 `FfxBackend.cpp`（其 `FfxBackend.h`
 #     仅依赖 <cstdint>/<string>，不需要 ffx_api 头）
 #
 # **未接入**（原因已核实，非疏漏）：
@@ -49,13 +48,13 @@ option(DX11FSRBRIDGE_BUILD_TESTS "Build the SDK-free unit tests (il2cpp callsite
 #
 # 目的：把**所有诊断/探针代码**挡在**发布构建之外**：
 #   - `PerfProbe`（分段性能探针，`PerfProbe.h` 约 2000 行 + 散在 5 个文件里的埋点）
-#   - `Fsr2InputDump`（FSR2 输入纹理抓帧）
+#   - `FbInputDump`（FSR2 输入纹理抓帧）
 #   - 各类 `*Probe*` / `Trace*` / `Dump*`（HDR 探针、像素着色器追踪、纹理创建追踪、
 #     相似度探针、GPU timing、early-output 探针……）
 #
 # 语义：
 #   OFF（默认 = 发布构建）⇒ 诊断代码**完全不参与编译** ⇒ 产物里连诊断字符串都没有；
-#   ON （开发/排查构建）  ⇒ 诊断代码照旧编译，`PerfProbeTest` / `Fsr2InputDumpTest`
+#   ON （开发/排查构建）  ⇒ 诊断代码照旧编译，`PerfProbeTest` / `FbInputDumpTest`
 #                            这两个诊断专用 test target 也一起建出来。
 #
 # ⚠️ 源码树**一个文件都不删**：排除全靠本开关 +
@@ -67,7 +66,7 @@ option(DX11FSRBRIDGE_BUILD_TESTS "Build the SDK-free unit tests (il2cpp callsite
 #    多配置生成器（VS / Xcode）下 `CMAKE_BUILD_TYPE` 为空 ⇒ 请显式传
 #    `-DDX11FSRBRIDGE_DIAGNOSTICS=ON`。
 option(DX11FSRBRIDGE_DIAGNOSTICS
-    "Compile diagnostics/probes (PerfProbe, Fsr2InputDump, *Probe*, Trace*, Dump*) - keep OFF for release" OFF)
+    "Compile diagnostics/probes (PerfProbe, FbInputDump, *Probe*, Trace*, Dump*) - keep OFF for release" OFF)
 
 # ---- 诊断：强制 NGX 放手（仅实机取证；默认关，不进发布）----
 option(DX11FSRBRIDGE_FORCE_NGX_RELEASE "Force NGX global release after first successful init (diagnostic only, keep OFF for release)" OFF)
@@ -165,10 +164,10 @@ add_library(Dx11FsrBridge SHARED
     #    2026-11-23（审核 R7）：本 TU 改为**由 option 门控**，见下方 target_sources。
     Dx11FsrBridge.rc
     RenderScaleMenu.cpp
-    Fsr2FamilyTakeover.cpp
+    FbFamilyTakeover.cpp
     Il2CppCallSiteHook.cpp
     TransparentJitterHook.cpp
-    Ffx12Backend.cpp
+    FfxBackend.cpp
     NgxParamMap.cpp
     NgxProviderPick.cpp
     # 2026-12-18（NPC 名牌拖影根治）：超分前分流到透明 OverlayRT + 超分后合成（正式模块，含发布构型）。
@@ -185,12 +184,12 @@ add_library(Dx11FsrBridge SHARED
     AmdAntiLag2.cpp
 )
 
-# ⚠️ `Fsr2InputDump.cpp`（抓帧诊断）**只在诊断构建里**进源列表：
-# 发布构建 ⇒ 这个 .cpp 一行都不编译 ⇒ `Fsr2InputDump*` 9 个 ini 键名、
-# `fsr2_input_dump*` / `fsr2dump` 等字符串全部不会进产物。
+# ⚠️ `FbInputDump.cpp`（抓帧诊断）**只在诊断构建里**进源列表：
+# 发布构建 ⇒ 这个 .cpp 一行都不编译 ⇒ `FbInputDump*` 9 个 ini 键名、
+# `fsr2_input_dump*` / `fb_input_dump` 等字符串全部不会进产物。
 # 源码文件本身**保留在仓库里**（不删），靠本开关切换。
 if(DX11FSRBRIDGE_DIAGNOSTICS_ON)
-    target_sources(Dx11FsrBridge PRIVATE Fsr2InputDump.cpp)
+    target_sources(Dx11FsrBridge PRIVATE FbInputDump.cpp)
     # 2026-12-04（阶段 6-3a）：GPU 拷贝计时段（原 NgxBackend.cpp 的 S8 段，372 行）外移成独立 TU。
     #   与上一行同一开关：release 构型这个 .cpp 一行都不编译 ⇒ 产物里连 copy_gpu 字符串都没有。
     target_sources(Dx11FsrBridge PRIVATE NgxDiagCopyGpu.cpp)
@@ -199,7 +198,7 @@ if(DX11FSRBRIDGE_DIAGNOSTICS_ON)
 endif()
 
 # 侧车 trace 探针：**只在显式打开时**进源列表并定义宏（默认 OFF ⇒ 一行都不编译）。
-# 与 DX11FSRBRIDGE_DIAGNOSTICS 刻意解耦：那个开关带的是 PerfProbe/Fsr2InputDump 那一批，
+# 与 DX11FSRBRIDGE_DIAGNOSTICS 刻意解耦：那个开关带的是 PerfProbe/FbInputDump 那一批，
 # 本探针要能单独开关（它写的是进程退出期的落盘证据，与帧内诊断无关）。
 if(DX11FSRBRIDGE_TJ_TRACE_PROBE)
     target_sources(Dx11FsrBridge PRIVATE TjTraceProbe.cpp)
@@ -265,12 +264,8 @@ endif()
 #   - Fsr2TranslationMode 的 mode-2 按需识别路径
 #   - 一批 FSR2 内省/统计（format_bytes_per_pixel、translation dispatch 计数等）
 # 仓库里**没有任何构建脚本**传这个宏，此前它只存在于本机 build 目录的 CMakeCache
-# （DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL:BOOL=ON）。也就是说：
 # 任何全新 clone / CI / 换机构建都会拿到 OFF → 翻译层整块消失，而 ini 里
 # Fsr2FamilySkip=1 仍在声称"已跳过预处理"——配置与二进制不一致，且无任何报错。
-if(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
-    target_compile_definitions(Dx11FsrBridge PRIVATE DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL=1)
-endif()
 
 if(DX11FSRBRIDGE_RELEASE_RUNTIME)
     # Debug 配置（--config Debug）**不**定义正式版过滤宏 → 日志全量输出。
@@ -371,39 +366,39 @@ if(DX11FSRBRIDGE_BUILD_FAMILY_TEST)
     if(NOT DX11FSRBRIDGE_DIAGNOSTICS_ON)
         message(WARNING
             "DX11FSRBRIDGE_BUILD_FAMILY_TEST=ON 但 DX11FSRBRIDGE_DIAGNOSTICS=OFF："
-            "Fsr2FamilyTakeoverTest 的第 10/11/13 节被测符号由 DX11FSRBRIDGE_ENABLE_DIAGNOSTICS 门控，"
+            "FbFamilyTakeoverTest 的第 10/11/13 节被测符号由 DX11FSRBRIDGE_ENABLE_DIAGNOSTICS 门控，"
             "本配置下必然出现一片 C2065。请成对开启："
             "-DDX11FSRBRIDGE_BUILD_FAMILY_TEST=ON -DDX11FSRBRIDGE_DIAGNOSTICS=ON")
     endif()
-    add_executable(Fsr2FamilyTakeoverTest
-        Fsr2FamilyTakeoverTest.cpp
-        Fsr2FamilyTakeover.cpp
+    add_executable(FbFamilyTakeoverTest
+        FbFamilyTakeoverTest.cpp
+        FbFamilyTakeover.cpp
     )
-    target_compile_features(Fsr2FamilyTakeoverTest PRIVATE cxx_std_20)
+    target_compile_features(FbFamilyTakeoverTest PRIVATE cxx_std_20)
     if(MSVC)
-        target_compile_options(Fsr2FamilyTakeoverTest PRIVATE /utf-8 /W3)
+        target_compile_options(FbFamilyTakeoverTest PRIVATE /utf-8 /W3)
     endif()
-    target_compile_definitions(Fsr2FamilyTakeoverTest PRIVATE
+    target_compile_definitions(FbFamilyTakeoverTest PRIVATE
         WIN32_LEAN_AND_MEAN
         NOMINMAX
         UNICODE
         _UNICODE
     )
     # ⚠️ 本 test target 必须与主 target **用同一个诊断开关**（2026-10-01 收尾清理）：
-    #   `Fsr2FamilyTakeover.h/.cpp` 里那批"只喂日志"的纯函数（累积 draw 去向分类 / 输入别名
+    #   `FbFamilyTakeover.h/.cpp` 里那批"只喂日志"的纯函数（累积 draw 去向分类 / 输入别名
     #   分类 / 共享几何输入分类 / 抖动新鲜度）现由 `DX11FSRBRIDGE_ENABLE_DIAGNOSTICS` 门控，
     #   而它们**正是**本测试第 10 / 11 / 13 节的被测对象 ⇒ 不带上这个宏，诊断构建里这几节
     #   连编译都过不了。口径与 `fsrbridge_configure_test`（第 268 行附近）一致：
     #   测试 target 与 DLL 必须同开关。（发布构建 `DX11FSRBRIDGE_DIAGNOSTICS=OFF`
     #   ⇒ 本 target 根本不建 ⇒ 对发布产物零影响。）
     if(DX11FSRBRIDGE_DIAGNOSTICS_ON)
-        target_compile_definitions(Fsr2FamilyTakeoverTest PRIVATE DX11FSRBRIDGE_ENABLE_DIAGNOSTICS=1)
+        target_compile_definitions(FbFamilyTakeoverTest PRIVATE DX11FSRBRIDGE_ENABLE_DIAGNOSTICS=1)
     endif()
 endif()
 
 # ---- 单元测试接入（2026-09-19：此前被跟踪但从不编译）----
 #
-# 背景：仓库有 7 个 `*Test.cpp`，此前**只有** `Fsr2FamilyTakeoverTest` 接了 CMake
+# 背景：仓库有 7 个 `*Test.cpp`，此前**只有** `FbFamilyTakeoverTest` 接了 CMake
 # （且需单独开 `DX11FSRBRIDGE_BUILD_FAMILY_TEST`）。其余 6 个被 git 跟踪却**从不编译**
 # —— 会静默腐烂，而它们恰是唯一能自动验证核心逻辑的东西。
 #
@@ -411,10 +406,10 @@ endif()
 #   ✅ `Il2CppCallSiteHookTest` —— 可编译、**运行通过**（`ALL PASS`）。
 #      接入后立刻暴露一个真实缺陷：`shutdown()` 不清 per-instance 表，
 #      残留的**失效实例指针**会污染下一次 `install()`（已修）。
-#   ⚠️ `Ffx12BackendTest` —— 可编译，但**运行仍崩溃**（见下），故单独开关。
+#   ⚠️ `FfxBackendTest` —— 可编译，但**运行仍崩溃**（见下），故单独开关。
 option(DX11FSRBRIDGE_BUILD_TESTS "Build the runnable SDK-free unit tests (il2cpp callsite)" OFF)
 option(DX11FSRBRIDGE_BUILD_BACKEND_TEST
-    "Build Ffx12BackendTest (KNOWN ISSUE: crashes in ffxCreateContext under the isolated test harness)"
+    "Build FfxBackendTest (KNOWN ISSUE: crashes in ffxCreateContext under the isolated test harness)"
     OFF)
 
 # 共用设置函数：把主 target 用到的宏与警告级别统一施加到测试 target
@@ -437,7 +432,7 @@ function(fsrbridge_configure_test target)
     )
     # ⚠️ 测试 target 必须与主 target **用同一个诊断开关**：
     # 否则要么诊断 test 在没有诊断实现的构建里编译失败（PerfProbeTest /
-    # Fsr2InputDumpTest），要么 `Il2CppCallSiteHookTest` /
+    # FbInputDumpTest），要么 `Il2CppCallSiteHookTest` /
     # `TransparentJitterHookTest` 与 DLL 走不同的 `PerfProbe.h` 分支。
     if(DX11FSRBRIDGE_DIAGNOSTICS_ON)
         target_compile_definitions(${target} PRIVATE DX11FSRBRIDGE_ENABLE_DIAGNOSTICS=1)
@@ -663,7 +658,7 @@ if(DX11FSRBRIDGE_BUILD_TESTS)
     target_include_directories(TransparentJitterHookTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME TransparentJitterHookTest COMMAND TransparentJitterHookTest)
 
-    # Ffx12Backend=auto 的型号判据（GpuBackendPick.h，纯 header，零依赖）：
+    # FfxBackend=auto 的型号判据（GpuBackendPick.h，纯 header，零依赖）：
     # RTX -> ngx；GTX / MX / 非 NVIDIA -> native；名字认不出关键字时按 device id 兜底
     # （只认 Ampere / Ada / Blackwell，Turing 与 GTX 16 同段故不兜底）。
     # 不需要游戏、不需要 GPU、不链接任何库。
@@ -677,21 +672,21 @@ if(DX11FSRBRIDGE_BUILD_TESTS)
     # ---- 以下两个 test target 是**诊断专用**，随诊断开关一起排除 ----
     #
     # ⚠️ 必须一起排除，否则发布构建会挂：`PerfProbeTest` 要测 `perf_probe::read_*` /
-    # `reset_for_test` / 直方图；`Fsr2InputDumpTest` 要链 `Fsr2InputDump.cpp`——
+    # `reset_for_test` / 直方图；`FbInputDumpTest` 要链 `FbInputDump.cpp`——
     # 两者在发布构建里**根本不存在**（诊断核心被 `#if` 排除、诊断 .cpp 不在源列表里）。
     if(DX11FSRBRIDGE_DIAGNOSTICS_ON)
         # FSR2 输入纹理转储的纯函数单测：PNG 结构/CRC/zlib 回读、motion 平方解码、
         # 半精度转换、raw 头。**不需要 GPU、不需要游戏、不链接 BridgeLogger**
-        # （用 FSR2DUMP_NO_LOGGER 把日志裁剪为空操作）。
-        # 这些公式必须与 Ffx12Backend.cpp 的 CS 一致——不一致会让诊断图本身说谎。
-        add_executable(Fsr2InputDumpTest
-            Fsr2InputDumpTest.cpp
-            Fsr2InputDump.cpp
+        # （用 FBINPUTDUMP_NO_LOGGER 把日志裁剪为空操作）。
+        # 这些公式必须与 FfxBackend.cpp 的 CS 一致——不一致会让诊断图本身说谎。
+        add_executable(FbInputDumpTest
+            FbInputDumpTest.cpp
+            FbInputDump.cpp
         )
-        fsrbridge_configure_test(Fsr2InputDumpTest)
-        target_compile_definitions(Fsr2InputDumpTest PRIVATE FSR2DUMP_NO_LOGGER)
-        target_include_directories(Fsr2InputDumpTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-        add_test(NAME Fsr2InputDumpTest COMMAND Fsr2InputDumpTest)
+        fsrbridge_configure_test(FbInputDumpTest)
+        target_compile_definitions(FbInputDumpTest PRIVATE FBINPUTDUMP_NO_LOGGER)
+        target_include_directories(FbInputDumpTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        add_test(NAME FbInputDumpTest COMMAND FbInputDumpTest)
 
         # 分段性能探针（PerfProbe）：**header-only** ⇒ 本 target 只需这一个 .cpp。
         # 覆盖：关时零开销 / 段累计与 max / 抽样步长 / 计数器 / 帧计数 /
@@ -704,7 +699,7 @@ if(DX11FSRBRIDGE_BUILD_TESTS)
         add_test(NAME PerfProbeTest COMMAND PerfProbeTest)
     else()
         message(STATUS "Dx11FsrBridge: 跳过诊断专用 test target "
-            "(PerfProbeTest / Fsr2InputDumpTest) —— 发布构建不编译诊断代码")
+            "(PerfProbeTest / FbInputDumpTest) —— 发布构建不编译诊断代码")
     endif()
 endif()
 
@@ -724,11 +719,11 @@ if(DX11FSRBRIDGE_BUILD_BACKEND_TEST)
     #
     #    但由此**发现并修复了一处真实健壮性缺口**：`create_context` 对
     #    `g_runtime.create` **没有异常保护**，SDK 抛异常会崩掉整个游戏进程。
-    #    已加 fail-open 的 try/catch（见 Ffx12Backend.cpp）。
+    #    已加 fail-open 的 try/catch（见 FfxBackend.cpp）。
     #
     #    保持本开关默认 OFF，避免让"已知失败的测试"混进 CI 绿灯。
     # 2026-11-09（PR #12 审查次要项 6）：**本 test 只覆盖 native 路径**。
-    #   不定义 DX11FSRBRIDGE_ENABLE_NGX ⇒ Ffx12Backend.cpp 里的 ngx:: 分支
+    #   不定义 DX11FSRBRIDGE_ENABLE_NGX ⇒ FfxBackend.cpp 里的 ngx:: 分支
     #   （#if defined(DX11FSRBRIDGE_ENABLE_NGX) 内）不参与编译 ⇒ 测试不覆盖 NGX 路径。
     #   理由：本 test 在隔离 harness 下已知运行崩溃（见上方 message），扩展其覆盖面
     #   没有价值；NGX 路径的编译覆盖由 .github/workflows/compile-check.yml 的
@@ -746,19 +741,19 @@ if(DX11FSRBRIDGE_BUILD_BACKEND_TEST)
     #   ② 首版更正写「…其后 36 个提交未被编译 ⇒ 该时点的 NGX 编译覆盖仍为 NOT VERIFIED」
     #   亦不成立 —— d58b077 本身已被 run 46269829330 编译（NGX ON job success）。故本注释
     #   不再陈述任何「当前覆盖状态」，一律按运行记录判断。
-    add_executable(Ffx12BackendTest
-        Ffx12BackendTest.cpp
-        Ffx12Backend.cpp
+    add_executable(FfxBackendTest
+        FfxBackendTest.cpp
+        FfxBackend.cpp
     )
-    fsrbridge_configure_test(Ffx12BackendTest)
-    target_include_directories(Ffx12BackendTest PRIVATE
+    fsrbridge_configure_test(FfxBackendTest)
+    target_include_directories(FfxBackendTest PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}"
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
         "${FFX_API_INCLUDE_ROOT}"
         "${FFX_UPSCALER_INCLUDE_ROOT}"
     )
-    target_link_libraries(Ffx12BackendTest PRIVATE d3d11 d3d12 d3dcompiler dxgi)
+    target_link_libraries(FfxBackendTest PRIVATE d3d11 d3d12 d3dcompiler dxgi)
 
-    message(STATUS "Dx11FsrBridge: building Ffx12BackendTest "
+    message(STATUS "Dx11FsrBridge: building FfxBackendTest "
         "(KNOWN ISSUE: crashes in ffxCreateContext under the isolated test harness)")
 endif()

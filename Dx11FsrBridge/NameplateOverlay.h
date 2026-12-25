@@ -57,7 +57,7 @@ bool hires_enabled();
 // 仅停用标志，无阻塞锁、不释放 D3D COM（DLL_PROCESS_DETACH 安全）。
 void shutdown_on_detach();
 
-// 在 try_fsr2_translation_draw 识别到 color_tex 时登记（4 槽环形表，支持多机位/双缓冲）。
+// 在 try_fb_upscale_draw 识别到 color_tex 时登记（4 槽环形表，支持多机位/双缓冲）。
 void note_fsr_color_texture(ID3D11Texture2D *color_tex,
                             std::uint32_t render_w,
                             std::uint32_t render_h,
@@ -93,14 +93,14 @@ bool try_redirect_draw(ID3D11DeviceContext *context,
                        void (*execute_draw)(void *user),
                        void *user);
 
-// 在 try_fsr2_translation_draw 准备 dispatch 时调用：
+// 在 try_fb_upscale_draw 准备 dispatch 时调用：
 // 摘取当前 color_tex 对应的本帧待合成槽位 token（1..4；若本帧无名牌写入返回 0）。
 std::uint32_t take_pending_token(ID3D11Texture2D *color_tex);
 
 // dispatch 失败或走原生回退时把 token 放回，供原生回退路径合成使用。
 void put_back_token(ID3D11Texture2D *color_tex, std::uint32_t token);
 
-// 在 Ffx12Backend（同步/异步 finish_instance/NGX）写完 output_tex 后，或原生回退 draw 结束后调用：
+// 在 FfxBackend（同步/异步 finish_instance/NGX）写完 output_tex 后，或原生回退 draw 结束后调用：
 // 若 token != 0 且有效：完整保存并还原 D3D11 管线状态，把 OverlayRT 以 Premultiplied Alpha 合成到
 // output_tex，最后归还槽位（释放引用）。
 void composite_and_release(ID3D11DeviceContext *context, ID3D11Texture2D *output_tex, std::uint32_t token);

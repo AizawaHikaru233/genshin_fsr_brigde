@@ -156,7 +156,7 @@ inline const char *hdr_source_name(int hdr_mode, bool invalid_fallback)
 //   ⇒ 漂移的表现是「换配置后 feature 该重建却没重建 / 不该重建却每帧重建」，不是一条明确的错日志。
 //   本函数把映射收成一份，从源头消掉「两处写法互相漂移」这一整类问题。
 // ★ 硬边界（两个位来源各只许读一次，读数次数不随重构变化）：本函数**只**做映射。两个位来源的**取值**
-//   （ffx12::depth_inverted() / ffx12::motion_vectors_jittered()，都是跨 TU 的 ini 缓存读）仍留在壳的
+//   （ffx::depth_inverted() / ffx::motion_vectors_jittered()，都是跨 TU 的 ini 缓存读）仍留在壳的
 //   原位置各读一次 —— 并进来会让 build_create_flags 的读次数从 2 次变 1 次，直接破原代码
 //   （a8274c8:3067-3070）明文写的「读法与重构前逐字一致，不改读次数」。这条边界由宿主测试的 L1 账本
 //   两条站点级计数条目机械钉住（剥注释后按整块子串计数），不靠人眼。
@@ -356,7 +356,7 @@ struct ZcConfigFacts
 {
     bool zc_requested       = false;   // zero_copy_requested()（:3879）
     bool zc_sticky_disabled = false;   // g_zero_copy_disabled.load(relaxed)（:3884）
-    bool backend_is_ngx     = false;   // ffx12::backend() == Ngx（:3887）
+    bool backend_is_ngx     = false;   // ffx::backend() == Ngx（:3887）
     bool passthrough        = false;   // g_passthrough（:3894）
 };
 

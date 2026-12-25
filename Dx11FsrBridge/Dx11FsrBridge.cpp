@@ -11,12 +11,12 @@
 #include <dxgi1_6.h>
 #include <detours/detours.h>
 #include "RenderScaleMenu.h"
-#include "Fsr2FamilyTakeover.h"
+#include "FbFamilyTakeover.h"
 #include "Il2CppCallSiteHook.h"
 #include "TransparentJitterHook.h"
-#include "Ffx12Backend.h"
+#include "FfxBackend.h"
 #include "D3D12SwapChainProxy.h"
-#include "GpuBackendPick.h" // Ffx12Backend=auto 的型号判据（纯 header，零依赖）
+#include "GpuBackendPick.h" // FfxBackend=auto 的型号判据（纯 header，零依赖）
 #include "NgxBackend.h"   // ngx::set_*（D13 十键 + NgxCrossKeyReuse + NgxZeroCopy + NgxRefuseUnsupported
                           // = 十三个键）。都有消费者；本头不含 NGX SDK 头，故 OFF 构型包含它也安全（REQ-08），
                           // 但下面所有 ngx:: 调用点都被 DX11FSRBRIDGE_ENABLE_NGX 守卫。
@@ -36,7 +36,7 @@
 // 2026-12-20（Stage B，NGX DLSS-G Phase 1）：纯标准库头（零 D3D/Win32/NGX），4 构型均可包含；
 // 运行期 ngx_dlssg::* 调用点均在 DX11FSRBRIDGE_ENABLE_NGX && DX11FSRBRIDGE_ENABLE_DLSSG 内。
 #include "NgxDlssG.h"
-#include "Fsr2InputDump.h"
+#include "FbInputDump.h"
 #include "NameplateOverlay.h"
 // 2026-12-18（实验性角色描边倍率调节）：一次性 DXBC 修补器，仅依赖标准库。
 #include "OutlineWidthPatcher.h"
@@ -216,38 +216,37 @@ struct Config
     LoggingConfig logging;
     // 2026-12-20（Phase 1 DX11 帧生成前置）：用共享 BackBuffer 的 D3D12 Flip SwapChain 代理输出，
     // 默认 0；成功时游戏 D3D11 渲染零转译，失败自动 fail-open 回退原生交换链。
-    bool ffx12_d3d12_swapchain = false;
+    bool fb_d3d12_swapchain = false;
     // 2026-12-20（Phase 2A DX11 原生帧生成）：启用官方 amd_fidelityfx_framegeneration_dx12.dll
     // （隐含启用 D3D12 交换链代理），默认 0；缺少运行时 DLL 或创建失败时自动回退 Phase 1 直出。
-    bool ffx12_frame_gen = false;
+    bool ffx_frame_gen = false;
     // 2026-12-20（Stage B，NGX DLSS-G Phase 1）：opt-in 开关（默认 false/off）；仅 NGX 后端 +
     // NVIDIA RTX 且预检通过时启用 Streamline DLSS-G 与 D3D12 代理，失败 fail-open 回退原生。
     bool ngx_dlssg_on = false;
     // 2026-12-20（Phase 2B 真 4K HUD-less 抓帧）：仅在 Ffx12FrameGen=1 时生效，默认 1。
-    bool ffx12_frame_gen_hudless = true;
+    bool ffx_frame_gen_hudless = true;
     // 2026-12-25（Feat #1）：AMD Anti-Lag 2 低延迟（非 Streamline 且 native 后端生效，默认开）。
-    bool ffx12_antilag2 = true;
+    bool ffx_antilag2 = true;
     // 0 = 不限帧；> 0 为 Anti-Lag 2 帧率上限（钳制到 1000）。
-    std::uint32_t ffx12_antilag2_max_fps = 0u;
-#if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
-    bool fsr2_fast_state_tracking = false;
-    bool fsr2_motion_vectors_jittered = false;
-    bool fsr2_positive_motion_vector_scale = false;
-    bool fsr2_use_reactive_mask = false;
-    std::uint32_t fsr2_sharpness_percent = 0;
+    std::uint32_t ffx_antilag2_max_fps = 0u;
+    bool fb_fast_state_tracking = false;
+    bool fb_motion_vectors_jittered = false;
+    bool fb_positive_motion_vector_scale = false;
+    bool ffx_use_reactive_mask = false;
+    std::uint32_t ffx_sharpness_percent = 0;
     // Phase 1：FSR2 5-PS 合成族跳过（默认关闭）。开启后在"上一次累积 pass 被桥成功替换"
-    // 的前提下跳过 4 个 render-size 预处理 pass，消除双跑残余。见 Fsr2FamilyTakeover.h。
-    bool fsr2_family_skip = false;
-    std::uint32_t fsr2_family_expire_ms = 500;
+    // 的前提下跳过 4 个 render-size 预处理 pass，消除双跑残余。见 FbFamilyTakeover.h。
+    bool fb_family_skip = false;
+    std::uint32_t fb_family_expire_ms = 500;
     // Phase 1.5：il2cpp 调用点钩子（默认关闭）。FFX_FSR2::Render 的 inline patch。
     // observe 模式透传+计数（验证调用点/频率）；skip 模式实验性（切断 Mode 2 的
     // jitter/触发链，勿与 Fsr2TranslationMode=2 同开）。
-    bool fsr2_il2cpp_hook = false;
-    bool fsr2_il2cpp_skip_render = false;
-    std::uint32_t fsr2_il2cpp_render_rva = 0;
-    std::uint32_t fsr2_il2cpp_ucb_rva = 0;
-    std::uint32_t ffx12_camera_rva = 0;
-    std::uint32_t ffx12_projection_setter_rva = 0;
+    bool fb_il2cpp_hook = false;
+    bool fb_il2cpp_skip_render = false;
+    std::uint32_t fb_il2cpp_render_rva = 0;
+    std::uint32_t fb_il2cpp_ucb_rva = 0;
+    std::uint32_t fb_camera_rva = 0;
+    std::uint32_t fb_projection_setter_rva = 0;
     // 【正式功能】透明队列抖动修复（TransparentJitter，默认**开**）。
     // 强制 Camera.set_useJitteredProjectionMatrixForTransparentRendering 的实参为 true，
     // 让透明队列物件参与超分的时间重建（修复翅膀水晶羽片 / 月环边缘硬阶梯）。
@@ -279,9 +278,9 @@ struct Config
     std::uint32_t draw_entry_filter_canary = 64;
     // Phase 1：进程内 FSR2 2.3.4 后端（ffxApi → amd_fidelityfx_upscaler_dx12.dll）。
     // 桥直接驱动 AMD SDK（不经 OptiScaler）；Phase 2 的调用点接管会调用它的 dispatch。
-    bool ffx12 = false;
-    std::wstring ffx12_dll_path;
-    bool ffx12_fail_closed = false; // 禁止回退原生（测试/故障显式暴露）
+    bool fb_upscale = false;
+    std::wstring ffx_dll_path;
+    bool fb_fail_closed = false; // 禁止回退原生（测试/故障显式暴露）
     // 2026-12-18（NPC 名牌拖影根治）：超分前分流到透明 OverlayRT + 超分后合成（默认 1=开）。
     // 置 0 恢复原行为（所有半透明都直接画进 FSR 输入 color_tex），用于 A/B 与故障隔离。
     bool nameplate_overlay_split = true;
@@ -311,25 +310,25 @@ struct Config
     // 提交说明所谓"与发布 ini 对齐"不成立——改动前两处本来都是 0），2026-11-13 恢复 0。
     // ⚠️ NGX 后端例外：它的 feature/资源池是真全局单实例 ⇒ 无视本键，一律按 1 处理
     //   （见 single_instance_takeover_effective()）。
-    bool ffx12_single_instance = false;
+    bool fb_single_instance = false;
     // 接管哪一个（默认 0 = 自动）：0 = render 面积大者优先、面积相同取**最早出现**；
     // 1 = 强制最早出现；2 = 强制最新出现（与 1 互补：改一行 ini 即可换成"另一路"验证）。
-    std::uint32_t ffx12_single_instance_pick = 0;
+    std::uint32_t fb_single_instance_pick = 0;
     // ---- P2 追加：诊断 + 两个**默认关**的实验开关（默认值下行为与 P1 完全一致）----
     // diag：把裁决的输入/输出逐项落日志（候选集的年龄/次序/面积、每次交棒的原因、
     //   接管权进入/退出事件、匹配路径）。用户需要证据定位"≤5 秒一次闪烁"的成因。
-    bool ffx12_single_instance_diag = false;
+    bool fb_single_instance_diag = false;
     // sticky：粘滞裁决——只要上一任接管者仍在 hold_ms 内被匹配到就**不换人**。
     //   用途：判定"闪烁是否由交接棒本身引起"（A/B 实验）。代价见 ini 注释。
-    bool ffx12_single_instance_sticky = false;
-    std::uint32_t ffx12_single_instance_hold_ms = 10000;
+    bool fb_single_instance_sticky = false;
+    std::uint32_t fb_single_instance_hold_ms = 10000;
     // strict：严格匹配实验——接管者这一 draw 若**不是**由"输出关联"匹配上的
     //   （即只靠 token bootstrap 认领，而两路 render 尺寸相同 ⇒ 无法区分），
     //   则不接管、放行原生。用于判定"闪烁是否由 视图↔实例 归属错配引起"。
-    bool ffx12_single_instance_strict = false;
+    bool fb_single_instance_strict = false;
     // Present 参数/帧间隔诊断（默认关）。用于定位"焦点窗口下帧数降低"是否来自呈现限速。
-    bool ffx12_present_probe = false;
-    bool ffx12_feature_fallback = true; // 特征识别兜底：1=运行时特征优先+已有样本(硬编码)兜底；0=纯特征识别（验证用——关闭所有版本特定样本）
+    bool fb_present_probe = false;
+    bool fb_feature_fallback = true; // 特征识别兜底：1=运行时特征优先+已有样本(硬编码)兜底；0=纯特征识别（验证用——关闭所有版本特定样本）
     // 抖动生成模式。**默认 3**（2026-09-18 由 4 改为 3）：
     //   游戏 jitter 为 [0,1) 的 Halton 相位；FSR2 的 jitterOffset 期望**零中心**亚像素偏移。
     //   模式 4 = -(norm×width)      → 值域 [-1,0]，**恒定带 -0.5px 偏置**、从不跨零；
@@ -338,40 +337,39 @@ struct Config
     //   模式 4 下累积朝错误方向 → 规则网格状黑线；改模式 3 即恢复正常。
     //   其他上采样模型对半像素偏置较宽容，故长期未被发现 —— 但偏置是**普遍存在**的。
     // 0=+norm*width-0.5, 1=+norm*width(符号反→整体抖), 2=raw, 3=-norm*width+0.5(默认), 4=-norm*width, 5=零
-    std::uint32_t ffx12_jitter_mode = 3;
-    bool ffx12_depth_inverted = true; // 游戏深度逆方向（0=far）；FSR2 默认 0=near
-    bool ffx12_decode_motion = true;  // 游戏 motion 为 R10G10B10A2 平方编码 → 解码 R16G16_FLOAT
-    bool ffx12_hdr_input = true;      // 游戏 10-bit HDR 管线
-    bool ffx12_auto_exposure = true;  // 2026-08-25 用户确认：原神需要自动曝光
-    bool ffx12_non_linear = true;     // 非线性色彩空间（OptiScaler 实证）
-    float ffx12_velocity_factor = 0.5f; // FSR2 高亮稳定性（OptiScaler 用 0.5）
+    std::uint32_t fb_jitter_mode = 3;
+    bool fb_depth_inverted = true; // 游戏深度逆方向（0=far）；FSR2 默认 0=near
+    bool ffx_decode_motion = true;  // 游戏 motion 为 R10G10B10A2 平方编码 → 解码 R16G16_FLOAT
+    bool ffx_hdr_input = true;      // 游戏 10-bit HDR 管线
+    bool ffx_auto_exposure = true;  // 2026-08-25 用户确认：原神需要自动曝光
+    bool ffx_non_linear = true;     // 非线性色彩空间（OptiScaler 实证）
+    float ffx_velocity_factor = 0.5f; // FSR2 高亮稳定性（OptiScaler 用 0.5）
     // 运动矢量量级二分：保持已验证方向，只缩放送入 FSR2 的像素量级。
     // 1.0 为现有行为；0.5/2.0 用于隔离“解码量级错误”造成的历史重投影拖影。
-    float ffx12_motion_scale = 1.0f;
-    float ffx12_camera_near = 0.25f;
-    float ffx12_camera_far = 6000.0f;
+    float fb_motion_scale = 1.0f;
+    float fb_camera_near = 0.25f;
+    float fb_camera_far = 6000.0f;
     // 同一 Render generation 的双缓冲输出只复制首个 SDK 结果，绝不二次推进 FSR2 history。
-    bool ffx12_reuse_same_generation = true;
-    float ffx12_fov_scale = 1.0f;       // FOV 缩放（AA 重投影验证：1.0=45°）
+    bool fb_reuse_same_generation = true;
+    float fb_fov_scale = 1.0f;       // FOV 缩放（AA 重投影验证：1.0=45°）
     // 2026-11-10 实机复测推翻 2026-08-25 的结论：本版本游戏**不再**滞后一帧。
     // 设 1（用上一帧 jitter）会让整个画面变模糊，且不解决 K 预设拖影；设 0 才与 FFX 持平。
     // 四处统一为 0：结构体默认 / load_config fallback / package.ini / Deploy-Bridge.ps1。
-    bool ffx12_jitter_delay = false;
-    bool ffx12_force_reset = false;   // 诊断：每帧强制 FSR2 reset（与正常对比：相同=历史零贡献/单帧重建）
+    bool fb_jitter_delay = false;
+    bool fb_force_reset = false;   // 诊断：每帧强制 FSR2 reset（与正常对比：相同=历史零贡献/单帧重建）
     // 原生 D3D11 纯 GPU 传输（自建 D3D12 + NT 共享句柄 + D3D11.4 fence）。
     // 默认开：GpuInteropProbe 已在本机字节级验证；不劫持游戏设备为 On12（进场前冻结根因）。
-    bool ffx12_gpu_interop = true;
-#endif
+    bool ffx_gpu_interop = true;
     // 2026-11-28（L2 #24② Stage 1：输入颜色零拷贝）：opt-in，默认 0 = 与改动前逐字节一致。
     // 为什么字段放在 FSR2_TRANSLATION_EXPERIMENTAL 守卫**之外**：钩子谓词
     // need_create_texture_hook() 在任何构建里都要读得到这个字段。
     // 读取点（:4357-4359 的 GetPrivateProfileIntW + set_zero_copy）与 Ffx12AsyncUpscale 等键
     // 一样在 FSR2_TRANSLATION_EXPERIMENTAL 段内；该宏关闭时整条 native/ffx12 链本就不编译，
     // set_zero_copy 不会被调用、g_zero_copy 保持 false ⇒ 钩子不装，行为等同键=0。
-    bool ffx12_zero_copy = false;
+    bool ffx_zero_copy = false;
     // 输出零拷贝（2026-11-28，Stage 2）：同样放在守卫之外 —— 创建钩子的门禁块要读到它。
-    // 语义上依赖 ffx12_zero_copy=1：注入只在输入键的块里求值（见 hooked_create_texture_2d）。
-    bool ffx12_zero_copy_output = false;
+    // 语义上依赖 ffx_zero_copy=1：注入只在输入键的块里求值（见 hooked_create_texture_2d）。
+    bool ffx_zero_copy_output = false;
     // 2026-12-19（自适应负 MipLODBias 与强制各向异性过滤）：放在所有守卫之外，确保任意构型可读。
     sampler_mip_bias::Config sampler_mip_bias_cfg {};
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
@@ -456,7 +454,7 @@ std::filesystem::path g_log_path;
 std::mutex g_log_mutex;
 std::atomic_bool g_logging_enabled = false;
 // 当前日志等级（0=error 1=info 2=debug 3=trace）；load_config 同步 g_config.log_level。
-// Ffx12Backend 等跨模块引用（timing 独立落盘门控）。
+// FfxBackend 等跨模块引用（timing 独立落盘门控）。
 int g_bridge_log_level = 1;
 // 显卡路由摘要（initialize 早期产生、被 reset_log 清空）——存全局，active 后补打保证可见
 //
@@ -464,7 +462,7 @@ int g_bridge_log_level = 1;
 //   std::string（型号 / vendor 标签 / SDK 路径 / auto 落位摘要）配 2 个裸 bool：
 //   由**设备创建 hook**（record_adapter_info ->
 //   resolve_backend_auto）写入，由 **draw 派发路径**（log_focus_block，两个调用点都在
-//   try_fsr2_translation_draw 内）读取，而两者是否同线程**没有任何代码保证**。
+//   try_fb_upscale_draw 内）读取，而两者是否同线程**没有任何代码保证**。
 //   std::string 的读-写竞争不只是"读到旧值"：写入方重新分配缓冲后，读者可能拿到
 //   已释放的旧指针。逐字段加锁也不够 —— 焦点块要把型号与 vendor 打在同一行，
 //   跨字段混合值同样是错的。
@@ -485,7 +483,7 @@ struct RouteSnapshot
 //   若将来**需要重发布**（例如适配器信息要在运行期更新），**必须先改成带回收的方案**
 //   （引用计数 / hazard pointer / RCU 之类）再动手；否则每重发布一次就泄漏一份快照。
 static std::atomic<const RouteSnapshot *> g_route_snapshot { nullptr };
-// 只保护「判重 + 构造 + 发布」这一段。日志与 ffx12::set_backend() 一律放锁外
+// 只保护「判重 + 构造 + 发布」这一段。日志与 ffx::set_backend() 一律放锁外
 // （§二.4：不在持锁期间做 I/O）。
 static std::mutex g_route_publish_mutex;
 // 为什么这两个标志仍是独立原子、而不是塞进快照：
@@ -494,7 +492,7 @@ static std::mutex g_route_publish_mutex;
 //   · g_backend_auto_resolved 同理：resolve_backend_auto 要在**构造快照之前**落位后端。
 //   两者都只做一次 false->true 翻转，用 exchange/store 让"谁抢到发布权"成为单点事实。
 static std::atomic_bool g_route_applied { false }; // 路由已应用（防止设备补检重复应用）
-// Ffx12Backend=auto（按显卡型号自动落位后端）：
+// FfxBackend=auto（按显卡型号自动落位后端）：
 //   requested —— ini 里写了 auto，等首个非零 vendor 的适配器信息才判；
 //   resolved  —— 已落位。后端是进程级单值，只判一次：后续再看到别的适配器不改后端
 //                （多适配器机器上设备可能不止一个）。
@@ -616,14 +614,14 @@ static void route_from_d3d11_device(ID3D11Device *d3d11_device);
 // 两种都不可能两路同时正常出图 ⇒ 本键对 NGX 后端无效，一律只接管一个实例。
 static bool single_instance_takeover_effective()
 {
-    return g_config.ffx12_single_instance || ffx12::backend() == ffx12::BackendKind::Ngx;
+    return g_config.fb_single_instance || ffx::backend() == ffx::BackendKind::Ngx;
 }
 
 // 后端选择行（`ngx_core backend=…`）的单实例状态后缀：只在「ini 写 0 却被强制」时出现，
 // 让日志里的**配置值**与**生效值**能分开读（AGENTS.md §五.6 日志口径自洽）。
 static std::string single_instance_log_suffix()
 {
-    return (!g_config.ffx12_single_instance && ffx12::backend() == ffx12::BackendKind::Ngx)
+    return (!g_config.fb_single_instance && ffx::backend() == ffx::BackendKind::Ngx)
         ? " single_instance=forced"
         : "";
 }
@@ -640,7 +638,7 @@ std::atomic_uint64_t g_on_demand_ps_key = 0;
 // 停帧又可能把仍在画的实例误判失活；改用成功完成的 Present 推进量，逐帧区分"谁还在出画"。
 // 放在 FSR2 翻译实验门控之外：所有构型都要在 Present 回调与 P1 裁决处可见。
 std::atomic<std::uint64_t> g_p1_present_epoch { 0 };
-std::atomic_uint64_t g_fsr2_translation_candidate_count = 0;
+std::atomic_uint64_t g_fb_upscale_candidate_count = 0;
 std::mutex g_state_mutex;
 std::atomic_bool g_active { false };
 DispatchState g_state;
@@ -875,8 +873,8 @@ std::mutex g_swapchain_vtable_originals_mutex;
 std::unordered_map<void **, resize_buffers_fn> g_original_resize_buffers_by_vtable;
 std::unordered_map<void **, set_color_space1_fn> g_original_set_color_space1_by_vtable;
 #if defined(DX11FSRBRIDGE_COLOR_DIAGNOSTICS)
-std::mutex g_fsr2_color_diagnostics_mutex;
-std::string g_last_fsr2_color_diagnostics;
+std::mutex g_fb_color_diagnostics_mutex;
+std::string g_last_fb_color_diagnostics;
 #endif
 vs_set_constant_buffers_fn g_original_vs_set_constant_buffers = nullptr;
 vs_set_shader_fn g_original_vs_set_shader = nullptr;
@@ -1000,7 +998,7 @@ std::atomic_bool g_zc_gate_loser_seen { false };
 //   等同键=0（不注入）」；反过来则是 NVIDIA 上注入被挡、后端每帧空转。故结论只算一次、只写一次。
 // ⑤ 已知边界（以下都是 fail-closed＝最坏退回键=0，可接受）：
 //   · 先建 iGPU 设备的混合显卡机器上，门禁会按 iGPU 的 vendor 把 dGPU 上的零拷贝静默关掉；
-//     这与 Ffx12Backend=auto「只按首个 device 落位一次」的既有语义一致。
+//     这与 FfxBackend=auto「只按首个 device 落位一次」的既有语义一致。
 //   · 纹理钩子若经 ensure_context_device_texture_hook 迟到安装、路由从未跑过，vendor 恒 0
 //     ⇒ 键=1 也等同键=0。
 //   · route 的 IDXGIDevice / GetAdapter / GetDesc 任一失败 ⇒ 不落 vendor ⇒ 同样 fail-closed。
@@ -1415,7 +1413,7 @@ std::string hex64(std::uint64_t value)
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
 // ---- Stage 2 观测（2026-11-28）：FFX 的「输出目标」到底是谁 ----
 // 要回答的问题：后端 dispatch 的同步输出分支做 `context->CopyResource(input.output_target, 后端自建
-// 共享纹理)`（Ffx12Backend.cpp 的同步路径），等于每帧一次全分辨率拷贝。若 output_target 是**游戏
+// 共享纹理)`（FfxBackend.cpp 的同步路径），等于每帧一次全分辨率拷贝。若 output_target 是**游戏
 // 用 CreateTexture2D 自建**的离屏 RT ⇒ Stage 2（让后端直接写它、省掉这次拷贝）有机会成立；若它是
 // swapchain backbuffer（GetBuffer 来的），创建期无法注 BIND_UNORDERED_ACCESS / MISC_SHARED_NTHANDLE
 // ⇒ Stage 2 不可达，只需把结论记下来。
@@ -1590,7 +1588,7 @@ void zc_out_note_window(ID3D11Texture2D *output)
 // 仅诊断用（Ffx12Probe=1 时调用）；不做任何绑定/状态修改。
 // 诊断：把地址处内存按 float4 追加到日志（带 VirtualQuery 保护检查）。
 // 诊断：把地址处内存按 u64 指针追加（找 il2cpp 对象引用/非零指针字段）。
-// sdk234 输出防覆盖：sdk234 dispatch 写过的输出指针（try_fsr2_translation_draw 内共享，
+// sdk234 输出防覆盖：sdk234 dispatch 写过的输出指针（try_fb_upscale_draw 内共享，
 // 同输出后续 draw 跳过，防止转译层/原生覆盖 sdk234 的结果）。
 static std::uint64_t g_sdk234_output_ptr = 0;
 // sdk234 上次写输出的时间（cover-skip 过期保护：超过 300ms 未写则不再跳过同输出 draw，
@@ -1598,8 +1596,8 @@ static std::uint64_t g_sdk234_output_ptr = 0;
 // cover_skip count 飙到 6144 且输出不再更新）。
 static std::atomic_uint64_t g_sdk234_output_tick { 0 };
 
-// P1 单实例接管（见 g_config.ffx12_single_instance）：
-// ① "跳过预处理 pass"的**互锁**：置 1 ⇒ `fsr2_family_skip` 必须关闭。该跳过的前提是
+// P1 单实例接管（见 g_config.fb_single_instance）：
+// ① "跳过预处理 pass"的**互锁**：置 1 ⇒ `fb_family_skip` 必须关闭。该跳过的前提是
 //    "每次累积 pass 都被桥成功替换"；P1 只替换**一个**实例的累积 pass，放行给原生的
 //    那一路仍需要自己的预处理 pass（其输出被族内的原生累积 pass 消费）。
 //    ⚠️ 判据 = "**当前**确有多个活跃实例"（活性窗口 k_p1_live_ms 内被匹配到 ≥2 个实例）。
@@ -1841,8 +1839,8 @@ void log_focus_line(const std::string &line)
 // 空行 + 分隔线制造明显焦点区域（排版参考：[ffx] Upscaler Version 风格）。
 //
 // 2026-11-14（焦点块在 ngx 模式下撒谎）：本块只描述 FFX 直连路径，但它的两个调用点
-//   （try_fsr2_translation_draw 里"首次派发成功"与"首次失败"两处，用行号会随本文件增删
-//   漂移，故只写位置）在 **ngx 模式同样可达** —— ffx12::dispatch() 在 ngx 分支里把结果
+//   （try_fb_upscale_draw 里"首次派发成功"与"首次失败"两处，用行号会随本文件增删
+//   漂移，故只写位置）在 **ngx 模式同样可达** —— ffx::dispatch() 在 ngx 分支里把结果
 //   透传给 ngx::dispatch() 后照样返回 true。实测 backend=ngx 的会话打出：
 //     GPU : NVIDIA GeForce RTX 4070 SUPER (vendor=0x10DE)
 //     SDK : ...\payload\AMD\amd_fidelityfx_upscaler_dx12.dll
@@ -1868,11 +1866,11 @@ static void log_focus_block(const char *state)
     const std::string sdk =
         (route == nullptr || route->sdk_path.empty()) ? std::string("unknown") : route->sdk_path;
     const std::string vendor_label = route != nullptr ? route->vendor_label : std::string();
-    // 后端取 ffx12::backend() 的真值（实现在 Ffx12Backend.cpp 的 set_backend/backend 一对），
-    // 不按 ini 字面量判 —— Ffx12Backend=auto 时 ini 里写的是 auto，实际落位由型号决定。
+    // 后端取 ffx::backend() 的真值（实现在 FfxBackend.cpp 的 set_backend/backend 一对），
+    // 不按 ini 字面量判 —— FfxBackend=auto 时 ini 里写的是 auto，实际落位由型号决定。
     // backend_auto_note 只在"写了 auto 且已落位"时非空（由 record_adapter_info 随快照发布），
     // 直接附上即为 auto 的决策依据，不再造第二套摘要口径。
-    const bool ngx_backend = ffx12::backend() == ffx12::BackendKind::Ngx;
+    const bool ngx_backend = ffx::backend() == ffx::BackendKind::Ngx;
     std::string backend_text = ngx_backend ? "ngx" : "native";
     if (route != nullptr && !route->backend_auto_note.empty())
         backend_text += "  (" + route->backend_auto_note + ")";
@@ -1890,8 +1888,8 @@ static void log_focus_block(const char *state)
     else
     {
         log_focus_line("  FFX SDK : " + sdk);
-        log_focus_line("  FFX : FSR" + std::string(ffx12::matched_version_name()) +
-                       "  [" + state + "]  queue=" + ffx12::queue_type_name());
+        log_focus_line("  FFX : FSR" + std::string(ffx::matched_version_name()) +
+                       "  [" + state + "]  queue=" + ffx::queue_type_name());
     }
     log_focus_line("====================================================");
     log_focus_line("");
@@ -2009,7 +2007,7 @@ void load_config()
     g_logging_enabled.store(true, std::memory_order_relaxed);
     // FSR2 输入纹理转储（诊断，默认关）。放在无条件区，避免被下面的 #if 吞掉。
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    fsr2dump::configure(config_path.c_str());
+    fb_input_dump::configure(config_path.c_str());
     // 2026-12-18（NPC 名牌拖影取证）：注册诊断探针的回调（自己封装 lookup 表与日志）。
     nameplate_probe::configure(
         config_path.c_str(),
@@ -2075,28 +2073,27 @@ void load_config()
     g_config.ngx_mv_precision_upgrade =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxMvPrecisionUpgrade", 0, config_path.c_str()) != 0;
 #endif
-#if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
-    g_config.fsr2_motion_vectors_jittered =
+    g_config.fb_motion_vectors_jittered =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2MotionVectorsJittered", 0, config_path.c_str()) != 0;
-    g_config.fsr2_positive_motion_vector_scale =
+    g_config.fb_positive_motion_vector_scale =
         // 2026-08-25（AA 修复，依据游戏 accumulate 反汇编）：游戏原生重投影 = UV − mv_g
         // （mv_g=+sign·4d² 正向、UV 空间）；FSR2 期望 historyUV = UV + scale·mv_sample。
         // 我们的解码 mv_sample = −mv_g（反向），故 scale 必须为 +renderSize（cb scale=+1）
         // → 有效运动 = −mv_g ✓ 与游戏一致。旧默认 0（−renderSize）把运动再翻转回 +mv_g
         // → 历史重投影方向全反 → 运动中历史每帧被拒/错位 → AA 退化为单帧放大（锯齿）。
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2MotionVectorScaleMode", 1, config_path.c_str()) == 1;
-    g_config.fsr2_use_reactive_mask =
+    g_config.ffx_use_reactive_mask =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2UseReactiveMask", 1, config_path.c_str()) != 0;
-    g_config.fsr2_family_skip =
+    g_config.fb_family_skip =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2FamilySkip", 0, config_path.c_str()) != 0;
-    g_config.fsr2_family_expire_ms = std::clamp<std::uint32_t>(
+    g_config.fb_family_expire_ms = std::clamp<std::uint32_t>(
         static_cast<std::uint32_t>(GetPrivateProfileIntW(
             L"Dx11FsrBridge", L"Fsr2FamilyExpireMs", 500, config_path.c_str())),
         100u,
         5000u);
-    g_config.fsr2_il2cpp_hook =
+    g_config.fb_il2cpp_hook =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2Il2CppHook", 0, config_path.c_str()) != 0;
-    g_config.fsr2_il2cpp_skip_render =
+    g_config.fb_il2cpp_skip_render =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2Il2CppSkipRender", 0, config_path.c_str()) != 0;
     // 【正式功能】透明队列抖动修复（TransparentJitter，默认 **1 = 修复生效**）。
     // ⚠️ 键名/段位必须与发布 ini 一致：段必须是 `[Dx11FsrBridge]`（放错段读不到，
@@ -2129,10 +2126,10 @@ void load_config()
         }
     };
     // 2026-12-16（跨版本语义适配）：默认兜底 RVA 归零，仅保留作显式 ini 手工覆盖口。
-    g_config.fsr2_il2cpp_render_rva = read_hex_rva(L"Fsr2Il2CppRenderRva", 0);
-    g_config.fsr2_il2cpp_ucb_rva = read_hex_rva(L"Fsr2Il2CppUcbRva", 0);
-    g_config.ffx12_camera_rva = read_hex_rva(L"Ffx12CameraRva", 0);
-    g_config.ffx12_projection_setter_rva =
+    g_config.fb_il2cpp_render_rva = read_hex_rva(L"Fsr2Il2CppRenderRva", 0);
+    g_config.fb_il2cpp_ucb_rva = read_hex_rva(L"Fsr2Il2CppUcbRva", 0);
+    g_config.fb_camera_rva = read_hex_rva(L"Ffx12CameraRva", 0);
+    g_config.fb_projection_setter_rva =
         read_hex_rva(L"Ffx12ProjectionSetterRva", 0);
     {
         wchar_t exe_path[MAX_PATH] {};
@@ -2144,33 +2141,33 @@ void load_config()
             if (exe_name.find(L"genshinimpact") != std::wstring::npos ||
                 exe_name.find(L"global") != std::wstring::npos)
             {
-                g_config.fsr2_il2cpp_render_rva = read_hex_rva(L"Fsr2Il2CppRenderRvaGlobal", 0);
-                g_config.fsr2_il2cpp_ucb_rva = read_hex_rva(L"Fsr2Il2CppUcbRvaGlobal", 0);
-                g_config.ffx12_camera_rva = read_hex_rva(L"Ffx12CameraRvaGlobal", 0);
+                g_config.fb_il2cpp_render_rva = read_hex_rva(L"Fsr2Il2CppRenderRvaGlobal", 0);
+                g_config.fb_il2cpp_ucb_rva = read_hex_rva(L"Fsr2Il2CppUcbRvaGlobal", 0);
+                g_config.fb_camera_rva = read_hex_rva(L"Ffx12CameraRvaGlobal", 0);
             }
         }
     }
-    g_config.ffx12 =
+    g_config.fb_upscale =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12", 0, config_path.c_str()) != 0;
-    g_config.ffx12_jitter_mode = static_cast<std::uint32_t>(
+    g_config.fb_jitter_mode = static_cast<std::uint32_t>(
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12JitterMode", 3, config_path.c_str()));
-    g_config.ffx12_depth_inverted =
+    g_config.fb_depth_inverted =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12DepthInverted", 1, config_path.c_str()) != 0;
-    g_config.ffx12_decode_motion =
+    g_config.ffx_decode_motion =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12MotionDecode", 1, config_path.c_str()) != 0;
-    g_config.ffx12_jitter_delay =
+    g_config.fb_jitter_delay =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12JitterDelay", 0, config_path.c_str()) != 0;
-    g_config.ffx12_force_reset =
+    g_config.fb_force_reset =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12ForceReset", 0, config_path.c_str()) != 0;
-    g_config.ffx12_hdr_input =
+    g_config.ffx_hdr_input =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12Hdr", 1, config_path.c_str()) != 0;
-    g_config.ffx12_auto_exposure =
+    g_config.ffx_auto_exposure =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12AutoExposure", 1, config_path.c_str()) != 0;
-    g_config.ffx12_non_linear =
+    g_config.ffx_non_linear =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12NonLinear", 1, config_path.c_str()) != 0;
-    ffx12::set_use_pq_chain(
+    ffx::set_use_pq_chain(
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12PqChain", 1, config_path.c_str()) != 0);
-    g_config.ffx12_velocity_factor = std::clamp<float>(
+    g_config.ffx_velocity_factor = std::clamp<float>(
         static_cast<float>(GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12VelocityFactor", 50, config_path.c_str())) / 100.0f,
         0.0f, 1.0f);
     {
@@ -2178,17 +2175,17 @@ void load_config()
         GetPrivateProfileStringW(L"Dx11FsrBridge", L"Ffx12MotionScale", L"1.0",
                                  motion_scale_buf, static_cast<DWORD>(std::size(motion_scale_buf)),
                                  config_path.c_str());
-    g_config.ffx12_motion_scale = std::clamp<float>(
+    g_config.fb_motion_scale = std::clamp<float>(
             std::wcstof(motion_scale_buf, nullptr), 0.0f, 4.0f);
     }
-    g_config.ffx12_reuse_same_generation =
+    g_config.fb_reuse_same_generation =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12ReuseSameGeneration", 0,
                               config_path.c_str()) != 0;
     {
         wchar_t fov_buf[32] {};
         GetPrivateProfileStringW(L"Dx11FsrBridge", L"Ffx12FovScale", L"1.0", fov_buf,
                                  static_cast<DWORD>(std::size(fov_buf)), config_path.c_str());
-        g_config.ffx12_fov_scale = std::clamp<float>(std::wcstof(fov_buf, nullptr), 0.1f, 3.0f);
+        g_config.fb_fov_scale = std::clamp<float>(std::wcstof(fov_buf, nullptr), 0.1f, 3.0f);
     }
     {
         wchar_t near_buf[32] {}, far_buf[32] {};
@@ -2196,40 +2193,40 @@ void load_config()
                                  static_cast<DWORD>(std::size(near_buf)), config_path.c_str());
         GetPrivateProfileStringW(L"Dx11FsrBridge", L"Ffx12CameraFar", L"6000.0", far_buf,
                                  static_cast<DWORD>(std::size(far_buf)), config_path.c_str());
-        g_config.ffx12_camera_near = std::clamp<float>(std::wcstof(near_buf, nullptr), 0.001f, 100.0f);
-        g_config.ffx12_camera_far = std::clamp<float>(std::wcstof(far_buf, nullptr), 10.0f, 100000.0f);
+        g_config.fb_camera_near = std::clamp<float>(std::wcstof(near_buf, nullptr), 0.001f, 100.0f);
+        g_config.fb_camera_far = std::clamp<float>(std::wcstof(far_buf, nullptr), 10.0f, 100000.0f);
     }
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-    ffx12::set_debug_layer(
+    ffx::set_debug_layer(
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12DebugLayer", 0, config_path.c_str()) != 0);
 #endif
-    ffx12::set_depth_inverted(g_config.ffx12_depth_inverted);
-    ffx12::set_decode_motion(g_config.ffx12_decode_motion);
-    ffx12::set_motion_vectors_jittered(g_config.fsr2_motion_vectors_jittered);
-    g_config.ffx12_gpu_interop =
+    ffx::set_depth_inverted(g_config.fb_depth_inverted);
+    ffx::set_decode_motion(g_config.ffx_decode_motion);
+    ffx::set_motion_vectors_jittered(g_config.fb_motion_vectors_jittered);
+    g_config.ffx_gpu_interop =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12GpuInterop", 1, config_path.c_str()) != 0;
-    ffx12::set_gpu_interop(g_config.ffx12_gpu_interop);
+    ffx::set_gpu_interop(g_config.ffx_gpu_interop);
     // 异步交叠（async upscale）：默认开启——dispatch 只提交 FFX，Present 前
     // 完成交接，FFX 与游戏后续渲染并行（消除每帧硬停 → GPU 满载）。
     // 设 0 回退旧同步行为（dispatch 内等待+拷贝）。
-    ffx12::set_async_upscale(
+    ffx::set_async_upscale(
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12AsyncUpscale", 1, config_path.c_str()) != 0);
     // 2026-12-04（选项 B，Ffx12ComputeQueue，2026-12-19 默认 1）：1 = D3D12_COMMAND_LIST_TYPE_COMPUTE
     // 异步计算队列（创建失败或同步模式下自动回退 DIRECT）；0 = DIRECT。仅异步模式启用。
     // ★ 无条件读取（发布版生效），默认值 1 与 Dx11FsrBridge.package.ini 一致。
-    ffx12::set_compute_queue(
+    ffx::set_compute_queue(
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12ComputeQueue", 1, config_path.c_str()) != 0);
     // 2026-12-20（Phase 1 DX11 帧生成前置）：1 = 用共享 BackBuffer 的 D3D12 Flip SwapChain 代理输出，
     // 0（默认）= 原生 D3D11 SwapChain。按 §二.7 与 package.ini / Deploy-Bridge.ps1 同步。
-    g_config.ffx12_d3d12_swapchain =
+    g_config.fb_d3d12_swapchain =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12D3D12SwapChain", 0, config_path.c_str()) != 0;
     // 2026-12-20（Phase 2A DX11 原生帧生成）：1 = 原生接入 FidelityFX Frame Generation（隐含启用
     // D3D12 交换链代理），0（默认）= 关。按 §二.7 与 package.ini / Deploy-Bridge.ps1 同步。
-    g_config.ffx12_frame_gen =
+    g_config.ffx_frame_gen =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12FrameGen", 0, config_path.c_str()) != 0;
     // 2026-12-20（Phase 2B 真 4K HUD-less 抓帧）：仅在 Ffx12FrameGen=1 时生效；1（默认）= 开启，
     // 0 = 关闭（便于单变量 A/B 对比 UI 边缘清晰度与帧率）。
-    g_config.ffx12_frame_gen_hudless =
+    g_config.ffx_frame_gen_hudless =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12FrameGenHudless", 1, config_path.c_str()) != 0;
     // 2026-12-25（Feat #1）：AMD Anti-Lag 2（默认 1=开，支持 on/off/1/0/true/false/yes/no）。
     // 按 §二.7 与 package.ini / Deploy-Bridge.ps1 / 实机 ini 同步；Release 分支无条件读取。
@@ -2241,29 +2238,29 @@ void load_config()
         const amd_antilag2::EnabledParseResult al2_parsed =
             amd_antilag2::parse_enabled(al2_buf, static_cast<std::size_t>(al2_len),
                                         std::size(al2_buf));
-        g_config.ffx12_antilag2 = al2_parsed.enabled;
+        g_config.ffx_antilag2 = al2_parsed.enabled;
         if (al2_parsed.invalid)
         {
             LOG_WARN(blog::cat::core, "amd_antilag2 config_warn reason=invalid raw=" + narrow(al2_buf));
         }
         const int al2_max_fps =
             GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12AntiLag2MaxFps", 0, config_path.c_str());
-        g_config.ffx12_antilag2_max_fps = amd_antilag2::clamp_max_fps(al2_max_fps);
+        g_config.ffx_antilag2_max_fps = amd_antilag2::clamp_max_fps(al2_max_fps);
     }
     // 输入颜色零拷贝（2026-11-28，L2 #24② Stage 1）：1 = 游戏颜色纹理直接跨 API 共享、
     // 跳过输入 CopyResource；0（默认）= 完全走既有拷贝路径（与改动前逐字节一致）。
     // 默认值必须与发布 ini（Dx11FsrBridge.package.ini 的 Ffx12ZeroCopy=0）一致。
     // ★ 无条件读取（不放进 #if DIAGNOSTICS）：这是发布版也要生效的键。
-    g_config.ffx12_zero_copy =
+    g_config.ffx_zero_copy =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12ZeroCopy", 0, config_path.c_str()) != 0;
-    ffx12::set_zero_copy(g_config.ffx12_zero_copy);
+    ffx::set_zero_copy(g_config.ffx_zero_copy);
     // 输出零拷贝（2026-11-28，L2 Stage 2）：1 = 让 FFX 的 UAV 直接写游戏自己的输出 RT，
     // 跳过每帧一次 display 分辨率的 D3D11 CopyResource；0（默认）= 完全走既有拷贝路径。
     // 默认值必须与发布 ini（Dx11FsrBridge.package.ini 的 Ffx12ZeroCopyOutput=0）一致。
     // ★ 依赖 Ffx12ZeroCopy=1：厂商门禁与注入判据都只在输入键=1 的块里求值 —— 单开本键
     //   不会有任何注入（语义如此，不是故障；ini 注释同口径）。
     // ★ 无条件读取（不放进 #if DIAGNOSTICS）：这是发布版也要生效的键。
-    g_config.ffx12_zero_copy_output =
+    g_config.ffx_zero_copy_output =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12ZeroCopyOutput", 0, config_path.c_str()) != 0;
     // 2026-11-28（审核 P1-1）：请求位必须与「钩子会不会装」同源 —— 钩子安装谓词
     // need_create_texture_hook() 依赖输入键，单开输出键时本进程根本不会注入；若请求位仍为 1，
@@ -2271,20 +2268,20 @@ void load_config()
     // 非异步下 reason=not_shared ⇒ 白白打出 4 条 zc_out_fallback 并让累计计数一直涨，
     // 与「单开输出键=未请求，不是故障」的口径自相矛盾（§五.1 判据与动作同源）。
     // 故与输入键相与：输入键=0 ⇒ 输出请求位=0 ⇒ 后端 reason 恒 off。
-    ffx12::set_zero_copy_output(g_config.ffx12_zero_copy && g_config.ffx12_zero_copy_output);
-    ffx12::set_hdr_input(g_config.ffx12_hdr_input);
+    ffx::set_zero_copy_output(g_config.ffx_zero_copy && g_config.ffx_zero_copy_output);
+    ffx::set_hdr_input(g_config.ffx_hdr_input);
         // ---- D13 十键读取（SDS §3.13.1）+ 键 11 NgxCrossKeyReuse + 键 12 NgxZeroCopy + 键 13
     //      NgxRefuseUnsupported：紧邻 Ffx12Hdr 的读取点 ----
     // 此处 blog::init() 尚未执行 ⇒ 13 个 setter 只存值、一行日志都不打；
     // 唯一需要输出的是非法值告警，它先进 pending_warnings，由 initialize() 回放。
     //
-    // ⚠️ Ffx12Backend 只接受**精确小写**的 auto / native / ngx：不 tolower、不 trim。
+    // ⚠️ FfxBackend 只接受**精确小写**的 auto / native / ngx：不 tolower、不 trim。
     //    缺键（lpDefault=L"auto"，与发布模板一致，见 AGENTS.md §二.7）与显式 auto 等效：
     //    先按 native 落位，等首个适配器信息到手再按型号判（resolve_backend_auto）；
     //    显式 native ⇒ native 且不告警；
     //    显式空值 / NGX / Native / 拼错 ⇒ native + backend_invalid 告警。
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
-    // ---- 键 1：Ffx12Backend（唯一走 ffx12 命名空间的键——不存在 ngx::set_backend）----
+    // ---- 键 1：FfxBackend（唯一走 ffx12 命名空间的键——不存在 ngx::set_backend）----
     wchar_t backend_buf[64] {};
     GetPrivateProfileStringW(L"Dx11FsrBridge", L"Ffx12Backend", L"auto",
                              backend_buf, static_cast<DWORD>(std::size(backend_buf)),
@@ -2300,7 +2297,7 @@ void load_config()
     // 真正的判定发生在 route_from_d3d11_device -> resolve_backend_auto（设备创建 hook 内，
     // 早于 swapchain_hook_needed() 的求值）。
     g_backend_auto_requested = auto_mode;
-    ffx12::set_backend(ngx_mode ? ffx12::BackendKind::Ngx : ffx12::BackendKind::Native);
+    ffx::set_backend(ngx_mode ? ffx::BackendKind::Ngx : ffx::BackendKind::Native);
 
     // ---- 键 2：NgxApplicationId（uint64；0 → 1337，warn 位由 set_ 内部记）----
     wchar_t appid_buf[32] {};
@@ -2424,7 +2421,7 @@ void load_config()
     ngx12::set_passthrough(ngx_pt != 0);
 
     // ---- 键 10：NgxProvider（2026-11-10 增，B154；默认 auto）----
-    // 只接受**精确小写**的 auto / nvidia / external：与 Ffx12Backend 同风格（不 tolower、不 trim）。
+    // 只接受**精确小写**的 auto / nvidia / external：与 FfxBackend 同风格（不 tolower、不 trim）。
     // 其它取值（显式空值 / 拼错 / ngx / NVIDIA）⇒ auto + provider_invalid 告警（位由 setter 记），
     // 因为"拼错"与"故意用默认"在日志里必须能区分开。
     {
@@ -2458,8 +2455,8 @@ void load_config()
     //     省掉每帧两次整纹理 CopyResource（实机诊断构建实测中位合计 64.7 µs/帧 = 153 fps 下 0.99%，
     //     输入 13.3 µs @1080p / 输出 51.4 µs @4K）；
     // 0 = 与引入本键之前**逐字节同一条路径**（池纹理 + 两次拷贝）。
-    // ★ 只在 Ffx12Backend=ngx 且未 passthrough 时可能生效：判据读的是**解析后的**后端
-    //   （ffx12::backend()），不是本文件读到的 ini 原文 ⇒ 后端=native 时键=1 也一律退回拷贝。
+    // ★ 只在 FfxBackend=ngx 且未 passthrough 时可能生效：判据读的是**解析后的**后端
+    //   （ffx::backend()），不是本文件读到的 ini 原文 ⇒ 后端=native 时键=1 也一律退回拷贝。
     // ★ 2026-12-07 改默认值（用户裁决）：此前默认 0，理由是「游戏纹理能不能直接喂 NGX」
     //   （格式/绑定/尺寸/OM 状态全满足）这个前提**尚未实机验证**，而失败形态是静默错图、不是报错。
     //   改为默认 1 后，该前提仍**未经 A/B 验证**（三项未验：发布构建下的 PresentMon 键 0/1 A/B、
@@ -2566,7 +2563,7 @@ void load_config()
     }
 #else
     // ---- REQ-08：NGX 未编译进本产物 ----
-    // 十三个键里只有 Ffx12Backend 有消费者（后端选择器归 ffx12），其余 12 个 NGX 键在 OFF
+    // 十三个键里只有 FfxBackend 有消费者（后端选择器归 ffx12），其余 12 个 NGX 键在 OFF
     // 构型下没有任何消费者，故不读（键 13 NgxRefuseUnsupported 也不读：#if 分支里才有消费者）。缺键（lpDefault=L"auto"）/ 显式 auto ⇒ 交给
     // resolve_backend_auto 按型号判；显式 native ⇒ 静默 native（不告警）；
     // 精确 ngx 与非法值 ⇒ 强制 Native + 一条固定告警。
@@ -2582,18 +2579,18 @@ void load_config()
         if (backend_value != L"native" && !g_backend_auto_requested)
             g_config.logging.pending_warnings.emplace_back(
                 "ngx_core backend=native config_warn bits=ngx_not_compiled");
-        ffx12::set_backend(ffx12::BackendKind::Native);
+        ffx::set_backend(ffx::BackendKind::Native);
     }
 #endif
-    ffx12::set_auto_exposure(g_config.ffx12_auto_exposure);
-    ffx12::set_non_linear(g_config.ffx12_non_linear);
-    ffx12::set_velocity_factor(g_config.ffx12_velocity_factor);
+    ffx::set_auto_exposure(g_config.ffx_auto_exposure);
+    ffx::set_non_linear(g_config.ffx_non_linear);
+    ffx::set_velocity_factor(g_config.ffx_velocity_factor);
     // 【正式功能】P1 单实例接管（默认**关** = 全量接管）——段必须是 `[Dx11FsrBridge]`。
     // 它读在诊断守卫之外：这是**功能键**（消费者改变行为），发布构建必须保留。
     // 缺省 0 必须与发布模板一致（Dx11FsrBridge.package.ini）：FFX 后端的共享层已按实例隔离
     // （f9e52b3），全量接管才是分屏场景的正确值；NGX 后端无视本键、一律按 1 处理
     // （见 single_instance_takeover_effective()）。
-    g_config.ffx12_single_instance =
+    g_config.fb_single_instance =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12SingleInstance", 0, config_path.c_str()) != 0;
     // 2026-12-18（NPC 名牌拖影根治）：默认 1（开）；置 0 恢复原行为（用于 A/B 对比与故障隔离）。
     g_config.nameplate_overlay_split =
@@ -2698,32 +2695,32 @@ void load_config()
             }
         }
     }
-    g_config.ffx12_single_instance_pick = std::clamp<std::uint32_t>(
+    g_config.fb_single_instance_pick = std::clamp<std::uint32_t>(
         static_cast<std::uint32_t>(GetPrivateProfileIntW(
             L"Dx11FsrBridge", L"Ffx12SingleInstancePick", 0, config_path.c_str())),
         0u,
         2u);
     // P2 追加：诊断 + 两个默认关的实验开关（同样是**功能键**，读在诊断守卫之外）。
-    g_config.ffx12_single_instance_diag =
+    g_config.fb_single_instance_diag =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12SingleInstanceDiag", 0, config_path.c_str()) != 0;
-    g_config.ffx12_single_instance_sticky =
+    g_config.fb_single_instance_sticky =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12SingleInstanceSticky", 0, config_path.c_str()) != 0;
-    g_config.ffx12_single_instance_hold_ms = std::clamp<std::uint32_t>(
+    g_config.fb_single_instance_hold_ms = std::clamp<std::uint32_t>(
         static_cast<std::uint32_t>(GetPrivateProfileIntW(
             L"Dx11FsrBridge", L"Ffx12SingleInstanceHoldMs", 10000, config_path.c_str())),
         3000u,
         60000u);
-    g_config.ffx12_single_instance_strict =
+    g_config.fb_single_instance_strict =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12SingleInstanceStrictMatch", 0, config_path.c_str()) != 0;
-    // 后端侧同开关：池重建 / context 重建留痕（默认关；见 Ffx12Backend.h 的说明）
-    ffx12::set_instance_diag(g_config.ffx12_single_instance_diag);
+    // 后端侧同开关：池重建 / context 重建留痕（默认关；见 FfxBackend.h 的说明）
+    ffx::set_instance_diag(g_config.fb_single_instance_diag);
     {
         wchar_t ver_buf[32] {};
         // 默认请求最高版本前缀（4.x）——provider 的 GET_VERSIONS 按 GPU
         // 能力过滤，降级链 4→3→2 自动兜底；无需按显卡分类强制降级。
         GetPrivateProfileStringW(L"Dx11FsrBridge", L"Ffx12Version", L"ffx12-fsr4.x", ver_buf,
                                  static_cast<DWORD>(std::size(ver_buf)), config_path.c_str());
-        ffx12::set_sdk_version(narrow(ver_buf).c_str());
+        ffx::set_sdk_version(narrow(ver_buf).c_str());
     }
     // ⚠️ Fsr2FastStateTracking —— 生产构建下**必须读**，且默认开启（=1）。
     //
@@ -2740,34 +2737,34 @@ void load_config()
     //   - 渲染精度 0.2 与 0.5 帧数无差别（瓶颈不在像素吞吐）
     //   - 角色模型精度越高帧数越低（绑定调用数随 draw 数增长）
     // 默认值取 1：这是该开关的设计意图（学到目标后旁路），也是发布配置期望的行为。
-    g_config.fsr2_fast_state_tracking =
+    g_config.fb_fast_state_tracking =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2FastStateTracking", 1, config_path.c_str()) != 0;
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     // Present 参数/帧间隔诊断（默认关）。仅记录 sync_interval/flags/帧间隔/前台状态。
-    g_config.ffx12_present_probe =
+    g_config.fb_present_probe =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12PresentProbe", 0, config_path.c_str()) != 0;
 #endif
     // FSR2 锐化：**此前只在非 RELEASE 分支读取**，导致 sdk_in.enable_sharpening 那处
     // "日志撒谎修复"在生产里拿到的永远是默认 0 —— 等于该功能从未生效。
-    g_config.fsr2_sharpness_percent = static_cast<std::uint32_t>(std::clamp<INT>(
+    g_config.ffx_sharpness_percent = static_cast<std::uint32_t>(std::clamp<INT>(
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2SharpnessPercent", 0, config_path.c_str()), 0, 100));
     {
         wchar_t buf[520] {};
         GetPrivateProfileStringW(L"Dx11FsrBridge", L"Ffx12DllPath", L"", buf,
                                  static_cast<DWORD>(std::size(buf)), config_path.c_str());
-        g_config.ffx12_dll_path = buf;
-        if (g_config.ffx12_dll_path.empty())
+        g_config.ffx_dll_path = buf;
+        if (g_config.ffx_dll_path.empty())
             // 默认指向 Bridge 目录自身副本（不再依赖 OptiScaler 目录布局——
             // OptiScaler 更新后其 SDK DLL 移入子目录，外路径失配导致 LoadLibrary 失败 → 黑屏）。
             // 正式版 SDK 统一放上一级 payload\AMD（Bridge 目录只留桥本体）。
-            g_config.ffx12_dll_path = g_module_dir.parent_path() / L"AMD" / L"amd_fidelityfx_upscaler_dx12.dll";
-        ffx12::set_sdk_dll_path(g_config.ffx12_dll_path.c_str());
+            g_config.ffx_dll_path = g_module_dir.parent_path() / L"AMD" / L"amd_fidelityfx_upscaler_dx12.dll";
+        ffx::set_sdk_dll_path(g_config.ffx_dll_path.c_str());
     }
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     // 【诊断】`Ffx12FailClosed`：源码注释即"禁止回退原生（测试/故障显式暴露）"——
     // 它把 dispatch 失败从"回退原生"改成"直接失败"（=黑屏式故障注入）。
     // 审查文档也把它记为 fail-closed 诊断 ⇒ 归 B 组，发布构建不再读取。
-    g_config.ffx12_fail_closed =
+    g_config.fb_fail_closed =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12FailClosed", 0, config_path.c_str()) != 0;
 #endif
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
@@ -2775,7 +2772,7 @@ void load_config()
     // **代码级互斥**。AGENTS.md §二.7 要求评估「两个『关闭/接管』语义的开关同时开启
     // 是否互相吞掉」—— 这一对恰好是其中最坏的一种：
     //   ① NgxPassthrough=1 ⇒ ngx::dispatch 在第 0 步就 return false（不超分）；
-    //   ② 该 false 传回 ffx12::dispatch ⇒ 走到 draw 钩子的派发失败分支；
+    //   ② 该 false 传回 ffx::dispatch ⇒ 走到 draw 钩子的派发失败分支；
     //   ③ Ffx12FailClosed=1 ⇒ 该分支 return true = **吞掉这次 draw 且不产出任何图**。
     //   ⇒ 不超分 + 不回退 + draw 被吞 = **每帧黑屏**（不崩不冻，最难排查的一类）。
     //
@@ -2800,12 +2797,12 @@ void load_config()
     //
     // ⚠️ 适用范围（如实记录）：`Ffx12FailClosed` 的**读取点**本身在
     //   `#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)` 内 ⇒ 发布构建里
-    //   g_config.ffx12_fail_closed 恒为 false，本互斥在发布构建中**永不触发**。
+    //   g_config.fb_fail_closed 恒为 false，本互斥在发布构建中**永不触发**。
     //   也就是说这对组合只在诊断构建里能凑出来 —— 但它恰恰是诊断构建最容易踩的组合
     //   （排查黑屏时同时开「直通」与「失败关闭」来定位到底哪一段吞了图），必须挡住。
-    if (ngx::passthrough() && g_config.ffx12_fail_closed)
+    if (ngx::passthrough() && g_config.fb_fail_closed)
     {
-        g_config.ffx12_fail_closed = false;
+        g_config.fb_fail_closed = false;
         g_config.logging.pending_warnings.emplace_back(
             "config_mutex key=Ffx12FailClosed forced=0 reason=NgxPassthrough=1 "
             "why=passthrough_plus_failclosed_black_screen");
@@ -2982,8 +2979,7 @@ void load_config()
     // 只写一边会让该开关在正式版静默失效；历史上 trace 键正是这样失效过）。
     g_config.render_scale_menu =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"RenderScaleMenu", 1, config_path.c_str()) != 0;
-#endif
-    g_config.ffx12_feature_fallback =
+    g_config.fb_feature_fallback =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"Ffx12FeatureFallback", 1, config_path.c_str()) != 0;
     // ⚠️ 2026-09-27：ini 键 `AssumePhaseOrder` 的读取点与字段**已删除**，同时删除其
     //   唯一（死）消费者 `mode_name_for_phase()` —— 该函数全仓没有任何调用点，
@@ -3139,7 +3135,6 @@ bool safe_read_resource_info_counted(ID3D11View *view, const wchar_t *kind, Reso
     return safe_read_resource_info(view, kind, out_info);
 }
 
-#if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
 // ---- 遗留 OptiScaler 候选桥路径（frames.jsonl 记录，诊断；正式版不编译）----
 
 // IAT 打补丁过程中被跳过的次数（2026-09-22）。
@@ -3671,7 +3666,7 @@ VOID WINAPI hooked_exit_process(UINT exit_code)
             });
             // 以下为兜底：若活跃代理已被宿主提前释放（g_active_proxy == nullptr），
             // 仍保证清理 ffx12 / ngx12 / ngx_dlssg 侧资源并调用 slShutdown()；均已幂等。
-            ffx12::set_external_d3d12_device(nullptr);
+            ffx::set_external_d3d12_device(nullptr);
             ngx12::set_external_d3d12_device(nullptr);
             ngx12::detach_on_process_exit();
             ngx_dlssg::on_destroy();
@@ -3873,7 +3868,7 @@ static std::size_t cloned_vtable_capacity(void **source, std::size_t public_meth
 bool clone_and_patch_vtable(void *instance, std::size_t method_count,
     const std::vector<std::pair<std::size_t, void *>> &patches, const char *what)
 {
-    // 2026-11-22（消除取证盲区）：issue #19 报告者（Ffx12Backend=ngx）超分完全不生效，
+    // 2026-11-22（消除取证盲区）：issue #19 报告者（FfxBackend=ngx）超分完全不生效，
     // 且日志里 draw_indexed_hook_active 恒 0 命中；而 context / device 两条安装路径
     // **成功时没有任何日志，收到 nullptr 时静默 return**，于是「钩子没装上」与
     // 「钩子装上了但没走到」这两条根因分支无法区分。
@@ -4053,7 +4048,7 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_in
     // 【诊断】PerfProbe：Present 钩子整体 + 帧边界。
     // ⚠️ 本机 ffx12 直连模式下 `swapchain_present_hook_needed()` 默认**为假**
     // （见该函数：只有 hook_present / final_scene_* / hdr_composite_probe /
-    // ffx12_present_probe，或 2026-12-20 NGX Reflex Phase 1 的 NgxReflex=on/boost &&
+    // fb_present_probe，或 2026-12-20 NGX Reflex Phase 1 的 NgxReflex=on/boost &&
     // backend==Ngx 才需要 Present 钩子）⇒ 默认会话日志里会是 `present=0`，
     // 那本身就是一条结论："Present 路径上的每帧工作不可能是元凶"。
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
@@ -4102,7 +4097,7 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_in
     //   focused              —— 本进程窗口是否为前台窗口（对照用）
     // 全部按 500ms 限流，避免自身成为日志负担。
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    if (g_config.ffx12_present_probe)
+    if (g_config.fb_present_probe)
     {
         static std::atomic_uint64_t last_probe_tick { 0 };
         static std::uint64_t last_present_tick = 0;
@@ -4125,7 +4120,7 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_in
                 " flags=" + flags_buf +
                 " dt_ms=" + std::to_string(dt_ms) +
                 " focused=" + std::to_string(foreground_pid == GetCurrentProcessId() ? 1 : 0) +
-                " async=" + std::to_string(ffx12::async_upscale_enabled() ? 1 : 0));
+                " async=" + std::to_string(ffx::async_upscale_enabled() ? 1 : 0));
         }
         last_present_tick = probe_now;
     }
@@ -4133,8 +4128,8 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_in
     // 异步交叠（async upscale）：Present 前完成挂起的 FFX——等待输出就绪并
     // 拷贝回游戏目标。FFX 与游戏本帧后续渲染已在 GPU 上并行（消除每帧硬停）。
     // 无挂起时零开销（单锁内布尔检查）。
-    if (ffx12::async_upscale_enabled())
-        ffx12::finish_pending();
+    if (ffx::async_upscale_enabled())
+        ffx::finish_pending();
     // 2026-11-21（Refs #19，**遗留未修**）：本处仍是「按对象地址 → 全局」两级，顺序**有意未改**。
     //   风险：g_original_present_by_instance 只增不减，交换链销毁后对象地址被异类对象复用时，
     //   这里会取到旧类的函数体 ⇒ 用新类的 this 跑旧类的实现（即本提交修掉的那种跨类尾调）。
@@ -4164,7 +4159,7 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_in
     // 2026-12-20（NGX Reflex Phase 1）：必须在 original_present 判空之后、调用原 Present 之前；
     // 避免无原函数时留下未闭合帧。外源交换链早退已在本函数开头处理。
     // 仅在 NGX 后端调用：诊断 Present 探针也可能让非 NGX 构型装上本钩子，不能触发 Reflex 激活。
-    const bool reflex_backend = ffx12::backend() == ffx12::BackendKind::Ngx;
+    const bool reflex_backend = ffx::backend() == ffx::BackendKind::Ngx;
     if (reflex_backend)
         ngx_reflex::on_present_pre(swapchain);
 #endif
@@ -4179,11 +4174,11 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_in
     if ((flags & DXGI_PRESENT_TEST) == 0 && SUCCEEDED(present_hr))
         g_p1_present_epoch.fetch_add(1, std::memory_order_relaxed);
     // 2026-12-25（Feat #1）：纯 D3D11 回退路径 AMD Anti-Lag 2（Present 返回后由驱动插入同步延时）。
-    if (ffx12::backend() == ffx12::BackendKind::Native && g_config.ffx12_antilag2 &&
+    if (ffx::backend() == ffx::BackendKind::Native && g_config.ffx_antilag2 &&
         (flags & DXGI_PRESENT_TEST) == 0)
     {
         amd_antilag2::dx11_on_present_post(
-            true, g_config.ffx12_antilag2_max_fps, static_cast<std::int32_t>(present_hr),
+            true, g_config.ffx_antilag2_max_fps, static_cast<std::int32_t>(present_hr),
             [](const char *line) { LOG_INFO(blog::cat::core, std::string(line ? line : "")); });
     }
     return present_hr;
@@ -4368,7 +4363,7 @@ HRESULT STDMETHODCALLTYPE hooked_resize_buffers(
             if (SUCCEEDED(swapchain->GetDesc(&resized)))
             {
                 if (is_sdr_8bit_swapchain_format(resized.BufferDesc.Format))
-                    ffx12::set_swapchain_hdr(false);
+                    ffx::set_swapchain_hdr(false);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
                 if (is_sdr_8bit_swapchain_format(resized.BufferDesc.Format))
                 {
@@ -4497,7 +4492,7 @@ HRESULT STDMETHODCALLTYPE hooked_set_color_space1(
         return original != nullptr ? original(swapchain, color_space) : DXGI_ERROR_INVALID_CALL;
     }
     const bool hdr10 = is_hdr10_color_space(color_space);
-    ffx12::set_swapchain_hdr(hdr10);
+    ffx::set_swapchain_hdr(hdr10);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
     // T-8：把 swapchain 的 HDR 状态告诉 NGX（本游戏 HDR 由注册表在启动时决定，不运行时切换）
     ngx::set_swapchain_hdr(hdr10);
@@ -4528,7 +4523,7 @@ void STDMETHODCALLTYPE hooked_vs_set_constant_buffers(ID3D11DeviceContext *conte
 void STDMETHODCALLTYPE hooked_ps_set_shader(ID3D11DeviceContext *context, ID3D11PixelShader *shader, ID3D11ClassInstance *const *class_instances, UINT class_instances_count)
 {
     // 2026-12-04（CPU 热路径去锁）：无条件记录当前绑定的 PS 指针（1 次 relaxed store），
-    // 供 on-demand PS 门控与 fsr2_family_should_skip_draw 无锁快查共用（所有构建构型一致）。
+    // 供 on-demand PS 门控与 fb_family_should_skip_draw 无锁快查共用（所有构建构型一致）。
     // ⚠️ 已知局限（未验证）：这是全局影子，若多 immediate context 交替驱动，抓取可能读到
     //    另一 context 的 PS（与原 PS 门控同一权衡；本游戏实机未观测到多 immediate context）。
     g_on_demand_ps_key.store(reinterpret_cast<std::uint64_t>(shader), std::memory_order_relaxed);
@@ -4569,7 +4564,7 @@ void STDMETHODCALLTYPE hooked_cs_set_constant_buffers(ID3D11DeviceContext *conte
 // 谓词里必须包含这个发布版读得到的键。
 bool need_create_texture_hook()
 {
-    return g_config.ffx12_zero_copy
+    return g_config.ffx_zero_copy
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
         || g_config.ngx_mv_precision_upgrade
 #endif
@@ -4590,7 +4585,7 @@ bool need_mv_precision_view_hooks()
 // 2026-12-04（CPU 热路径精简）：cb0 快照链（CreateBuffer / Map / Unmap / UpdateSubresource +
 // register_cb0_for_jitter）安装的统一谓词。全仓审计证实 target_jitter_pixels 已为 0 调用者
 // （抖动统一走 Fsr2Il2CppHook），其余 g_buffer_info / g_buffer_snapshots 读者全部位于非 Release
-// 诊断转储或 g_config.ffx12_probe 下 ⇒ Release on-demand 默认模式无需 patch 这四个高频槽位。
+// 诊断转储或 g_config.fb_upscale_probe 下 ⇒ Release on-demand 默认模式无需 patch 这四个高频槽位。
 // 说明（诚实记录）：帧数收益尚未经无诊断构建 + PresentMon 实测。
 bool need_cb0_tracking_hooks()
 {
@@ -5171,7 +5166,6 @@ std::optional<TargetUpscalerDrawInfo> identify_target_upscaler_resources(
         static_cast<std::uint32_t>(output_slot)};
 }
 
-#if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
 // mode 2 的按需识别路径：不依赖 Set 钩子维护的 g_state 镜像，在候选 draw 现场直接查询
 // 状态并做完整签名校验。两段式：先用"双 RTV"预筛掉绝大多数 draw（TAAU 签名要求
 // 同时绑定 output_metadata 与 output_color 两个 RTV），再对剩余候选做全量内省。
@@ -5802,7 +5796,6 @@ std::optional<TargetUpscalerDrawInfo> inspect_target_upscaler_draw_on_demand(
 
     return identified;
 }
-#endif
 
 std::optional<TargetUpscalerDrawInfo> inspect_target_upscaler_draw(
     ID3D11DeviceContext *context,
@@ -5810,12 +5803,7 @@ std::optional<TargetUpscalerDrawInfo> inspect_target_upscaler_draw(
     const perf_probe::DrawShapeMarkArmed &draw_shape_mark = perf_probe::DrawShapeMarkArmed {},
     const perf_probe::DrawEntryAdmit *prechecked_entry_admit = nullptr)
 {
-#if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
     return inspect_target_upscaler_draw_on_demand(context, element_count, draw_shape_mark, prechecked_entry_admit);
-#else
-    (void)context; (void)element_count; (void)draw_shape_mark; (void)prechecked_entry_admit;
-    return std::nullopt;
-#endif
 }
 
 std::wstring lower_wstring(std::wstring value)
@@ -5939,7 +5927,7 @@ ngx_dlssg::PrecheckInput ngx_dlssg_conflict_probe()
 {
     ngx_dlssg::PrecheckInput in {};
     in.enabled = g_config.ngx_dlssg_on;
-    in.backend_is_ngx = (ffx12::backend() == ffx12::BackendKind::Ngx);
+    in.backend_is_ngx = (ffx::backend() == ffx::BackendKind::Ngx);
     in.vendor_nvidia =
         (g_adapter_vendor.load(std::memory_order_relaxed) == k_zc_vendor_nvidia);
 
@@ -6068,7 +6056,7 @@ static std::size_t read_game_floats_seh(std::uint64_t ptr, float *out, std::size
     }
 }
 
-// sdk234 未接管原因的低频诊断（2026-09-19：从 try_fsr2_translation_draw
+// sdk234 未接管原因的低频诊断（2026-09-19：从 try_fb_upscale_draw
 // 内抽出，该函数原约 1800 行）。
 //
 // **只读**：不修改任何状态机状态，只写自己的静态节流计数器 —— 因此可安全抽出，
@@ -6132,7 +6120,7 @@ void log_sdk234_skip_reason(
 
 // 一次性原生参数探测（诊断用，Ffx12Probe=1 时启用；正式版不编译）。
 //
-// 2026-09-19：从 try_fsr2_translation_draw 内抽出（该函数原约 1800 行）。
+// 2026-09-19：从 try_fb_upscale_draw 内抽出（该函数原约 1800 行）。
 // **纯诊断**：已逐项核实对 g_sdk234_output_ptr / g_sdk234_output_tick / st-> / g_config.
 // 的写入均为 **0 处** —— 只写自己的静态节流计数器与 dump 文件，不影响 dispatch 语义。
 // 整个函数体在 !RELEASE_RUNTIME 下才编译，故对发布版是**编译期无操作**。
@@ -6140,10 +6128,10 @@ void log_sdk234_skip_reason(
 // 外部依赖仅 5 个：context、call_params，以及 color/depth/motion 三张纹理（用于记录格式）。
 
 // 2026-12-17（多机位斜切分屏串台）：禁止做成模板函数——此前未使用的 DrawCall 模板参数
-// 让 hooked_draw_indexed 与 hooked_draw 各自实例化了一份 try_fsr2_translation_draw，
+// 让 hooked_draw_indexed 与 hooked_draw 各自实例化了一份 try_fb_upscale_draw，
 // 导致内部 sdk234_insts[8] 等 29 个 static 状态分裂成两套互不可见的副本，跨 Draw/DrawIndexed
 // 的多机位场景下不同机位画面被送进同一个 ffxContext。
-bool try_fsr2_translation_draw(
+bool try_fb_upscale_draw(
     ID3D11DeviceContext *context,
     UINT element_count,
     const std::optional<TargetUpscalerDrawInfo> &inspected_draw_info)
@@ -6157,13 +6145,13 @@ bool try_fsr2_translation_draw(
     if (!draw_info)
         return false;
     // 2026-12-19（超采样 1:1 AA）：移除 render > output 拒绝，改由 FFX12 后端按 render -> render (1.00x)
-    // Native AA 派发后 D3D11 下采样回 output；仅保留零尺寸保护（NGX 超采样暂在 ffx12::dispatch 拒绝并 fail-open）。
+    // Native AA 派发后 D3D11 下采样回 output；仅保留零尺寸保护（NGX 超采样暂在 ffx::dispatch 拒绝并 fail-open）。
     if (draw_info->render_width == 0 || draw_info->render_height == 0 ||
         draw_info->output_width == 0 || draw_info->output_height == 0)
         return false;
 
     const std::uint64_t candidate_index =
-        g_fsr2_translation_candidate_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        g_fb_upscale_candidate_count.fetch_add(1, std::memory_order_relaxed) + 1;
     const std::uint64_t packed_dims =
         (static_cast<std::uint64_t>(draw_info->render_width & 0xFFFFu) << 48) |
         (static_cast<std::uint64_t>(draw_info->render_height & 0xFFFFu) << 32) |
@@ -6185,9 +6173,9 @@ bool try_fsr2_translation_draw(
     //
     // 修复①(b)：本 draw 是"认得出是累积 draw、却认不出属于哪个实例"的那一类，且在
     // P1 多实例局面下 ⇒ 由函数末的收尾 gate 放行游戏原生（而不是吞掉它）。为什么需要
-    // 一个外层变量：收尾 gate 在下面这个大 if 之外（见 try_fsr2_translation_draw 末尾）。
+    // 一个外层变量：收尾 gate 在下面这个大 if 之外（见 try_fb_upscale_draw 末尾）。
     bool release_untagged_accumulate = false;
-    if (g_config.ffx12 && il2cpp_callsite::active())
+    if (g_config.fb_upscale && il2cpp_callsite::active())
     {
         // 2026-08-25（多实例修复）：状态按实例隔离。旧实现 = 全局代次门控 + 全局参数：
         // UI/次实例的 Render 会抬升全局代次并覆写全局参数 → 主 accumulate draw 偶发
@@ -6264,10 +6252,10 @@ bool try_fsr2_translation_draw(
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
             // ---- 【仅诊断 · B123】本实例的累积 draw"去向"分布（纯计数，不做任何决策）----
             // 为什么必须有：单实例接管下**被选中**那一路"没进 dispatch"的 draw 此前没有计数器
-            //   （`ffx12_single_instance_passthrough` 只统计**未选中**那一路；fail-closed 那一类
+            //   （`fb_single_instance_passthrough` 只统计**未选中**那一路；fail-closed 那一类
             //   完全不可见）⇒ 实机出现"被选中实例只派发 2 次 / 另一路 passthrough 6656 次"却
             //   答不出"那 6654 个 draw 去哪了"。
-            // 口径（与 `fsr2_family_takeover::classify_accumulate_destination` 逐条一致）：
+            // 口径（与 `fb_family_takeover::classify_accumulate_destination` 逐条一致）：
             //   acc_seen = 本实例被认领的累积 draw 总数；下面各桶之和应等于它（可对账）。
             std::uint64_t acc_seen = 0;
             std::uint64_t acc_dispatch = 0;            // ① 进了 dispatch
@@ -6431,7 +6419,7 @@ bool try_fsr2_translation_draw(
         std::uint32_t match_token_candidates = 0; // bootstrap 时"仍有未消费 token 且**当前活跃**"的实例数
         std::uint32_t match_token_ghosts = 0;     // 诊断：有未消费 token 但**已经不再画**的实例数
         // ---- P1 活性判据（**非粘性**）：某个实例**当前**是否真在画目标累积 draw ----
-        // 纯函数 `fsr2_family_takeover::p1_candidate_is_live`（输入 `P1LivenessInput`，可离线单测）定义口径；
+        // 纯函数 `fb_family_takeover::p1_candidate_is_live`（输入 `P1LivenessInput`，可离线单测）定义口径；
         // 下面建一张查询表，供本次匹配（token 候选计数）与后续所有"多实例/多义"判据（拒绝认领、
         // 放行无归属 draw）**共用同一个**活性语义 —— 避免出现"裁决说只有一个活跃实例、认领判据
         // 却认为有两个"的自相矛盾。
@@ -6474,7 +6462,7 @@ bool try_fsr2_translation_draw(
                 }
                 // 匹配前尚无本次认领实例的 self 上下文 ⇒ 不启用同帧次序交棒；
                 // 候选是否活跃只看它自己的帧计数/次序与当前 Present 快照。
-                fsr2_family_takeover::P1LivenessInput liveness {};
+                fb_family_takeover::P1LivenessInput liveness {};
                 liveness.now_ms = live_now;
                 liveness.live_ms = k_p1_live_ms;
                 liveness.stale_cap_ms = k_p1_stale_cap_ms;
@@ -6484,7 +6472,7 @@ bool try_fsr2_translation_draw(
                 liveness.cand_last_order = cand != nullptr ? cand->p1_last_frame_order : 0;
                 liveness.has_self_order = false;
                 liveness.cand_is_current_taker = false;
-                if (fsr2_family_takeover::p1_candidate_is_live(liveness))
+                if (fb_family_takeover::p1_candidate_is_live(liveness))
                 {
                     p1_liveness_inst[p1_liveness_n] = all_insts[k];
                     ++p1_liveness_n;
@@ -6526,10 +6514,10 @@ bool try_fsr2_translation_draw(
         };
         // 诊断：是否存在"画过但早已沉默"的幽灵实例（不参与任何裁决，只用于验收探针）。
         // 这里顺手把纯函数跑一遍（生产路径也覆盖它，避免实现漂移只在单测里被发现）。
-        // 2026-12-20：该计算唯一消费者是 ffx12_single_instance_diag 门控日志，仅开启该诊断键时执行，
+        // 2026-12-20：该计算唯一消费者是 fb_single_instance_diag 门控日志，仅开启该诊断键时执行，
         // 消除 Release 下每帧额外的 known_instances 加锁与 GetTickCount64。
         bool p1_ghost_instance_present = false;
-        if (g_config.ffx12_single_instance_diag)
+        if (g_config.fb_single_instance_diag)
         {
             std::uint64_t all_insts[8] {};
             std::size_t all_n = 0;
@@ -6687,7 +6675,7 @@ bool try_fsr2_translation_draw(
                                 pick_src_token = token;
                             }
                         }
-                        else if (!fsr2_family_takeover::p1_exclude_candidate_by_source(
+                        else if (!fb_family_takeover::p1_exclude_candidate_by_source(
                                      cand_color_known, cand_color_matches, cand_memory_fresh))
                         {
                             // 没有来源记忆 / 记忆可能过期 ⇒ 不排除（次选）
@@ -6786,12 +6774,12 @@ bool try_fsr2_translation_draw(
         // 位置：认领完成之后、本函数**任何** return 之前 ⇒ 本实例的每一个被认领的累积 draw 都
         //   计入 `acc_seen`，无论它最终①进 dispatch、②放行原生、③被 fail-closed 吞掉。
         //   这修掉的正是"被选中实例只派发 2 次、其余 draw 去向无处可查"的那个盲区
-        //   （`ffx12_single_instance_passthrough` 只统计**未选中**那一路）。
+        //   （`fb_single_instance_passthrough` 只统计**未选中**那一路）。
         // 只写日志、不改任何决策；`Ffx12SingleInstanceDiag=1` 才写（默认关，≤1 行/实例/2 秒）。
         if (st != nullptr)
         {
             ++st->acc_seen;
-            if (g_config.ffx12_single_instance_diag)
+            if (g_config.fb_single_instance_diag)
             {
                 constexpr std::uint64_t k_acc_log_interval_ms = 2000;
                 const std::uint64_t dest_now = GetTickCount64();
@@ -6815,8 +6803,8 @@ bool try_fsr2_translation_draw(
                     // color 相同的"同一路"不算）⇒ 该字段可以直接当"游戏是否把 depth/motion
                     // 绑给了两路"的机器可读证据，不必再从 `in=` 手工比对推断。
                     std::uint64_t sh_other = 0;
-                    fsr2_family_takeover::SharedGeometryKind sh_kind =
-                        fsr2_family_takeover::SharedGeometryKind::None;
+                    fb_family_takeover::SharedGeometryKind sh_kind =
+                        fb_family_takeover::SharedGeometryKind::None;
                     std::uint32_t same_out_other_live = 0;
                     for (std::size_t j = 0; j < sdk234_inst_count; ++j)
                     {
@@ -6839,7 +6827,7 @@ bool try_fsr2_translation_draw(
                         }
                         if (sh_other == 0)
                         {
-                            fsr2_family_takeover::SharedGeometryFacts sh_facts {};
+                            fb_family_takeover::SharedGeometryFacts sh_facts {};
                             sh_facts.self_color = st->acc_in_color;
                             sh_facts.self_depth = st->acc_in_depth;
                             sh_facts.self_motion = st->acc_in_motion;
@@ -6847,9 +6835,9 @@ bool try_fsr2_translation_draw(
                             sh_facts.other_depth = o.acc_in_depth;
                             sh_facts.other_motion = o.acc_in_motion;
                             sh_facts.other_currently_live = p1_instance_is_live(o.instance);
-                            const fsr2_family_takeover::SharedGeometryKind k =
-                                fsr2_family_takeover::classify_shared_geometry(sh_facts);
-                            if (k != fsr2_family_takeover::SharedGeometryKind::None)
+                            const fb_family_takeover::SharedGeometryKind k =
+                                fb_family_takeover::classify_shared_geometry(sh_facts);
+                            if (k != fb_family_takeover::SharedGeometryKind::None)
                             {
                                 sh_other = o.instance;
                                 sh_kind = k;
@@ -6905,7 +6893,7 @@ bool try_fsr2_translation_draw(
                         // 【本批 2026-09-29 · B125】"两路共用几何输入"的指认 + 分类
                         //   （none / depth_only / motion_only / depth_and_motion；见纯函数说明）
                         " sh_geom=" + std::string(
-                            fsr2_family_takeover::shared_geometry_kind_name(sh_kind)) +
+                            fb_family_takeover::shared_geometry_kind_name(sh_kind)) +
                         " sh_other=" + hex64(sh_other & 0xFFFFFFFFull) +
                         // 【本批 2026-09-29 · B125】本帧**实际喂进去**的抖动 + 连续冻结帧数
                         //   （判据：与上一帧逐位相同 ⇒ 冻结；抖动恒定 = 没有亚像素采样多样性）
@@ -6953,7 +6941,7 @@ bool try_fsr2_translation_draw(
                 // 2026-12-23（P1 活性改用 Present 帧级 + 同帧次序交棒）：
                 // 原有 200 ms 墙钟判据会把已停渲实例继续算作活跃；改用统一快照，
                 // 无 Present 计数/计数回退时仍回落同一墙钟窗口。
-                fsr2_family_takeover::P1LivenessInput liveness {};
+                fb_family_takeover::P1LivenessInput liveness {};
                 liveness.now_ms = p1_now;
                 liveness.live_ms = k_p1_live_ms;
                 liveness.stale_cap_ms = k_p1_stale_cap_ms;
@@ -6966,15 +6954,15 @@ bool try_fsr2_translation_draw(
                 liveness.has_self_order = true;
                 liveness.cand_is_current_taker =
                     c.p1_last_seen_present != 0 && c.instance == sdk234_take_cur;
-                if (!fsr2_family_takeover::p1_candidate_is_live(liveness))
+                if (!fb_family_takeover::p1_candidate_is_live(liveness))
                     continue;
                 ++p1_live;
                 bool better = take_inst == 0;
                 if (!better)
                 {
-                    if (g_config.ffx12_single_instance_pick == 1)
+                    if (g_config.fb_single_instance_pick == 1)
                         better = c.first_seen_seq < take_seq;
-                    else if (g_config.ffx12_single_instance_pick == 2)
+                    else if (g_config.fb_single_instance_pick == 2)
                         better = c.first_seen_seq > take_seq;
                     else
                         better = c.render_area > take_area ||
@@ -6993,7 +6981,7 @@ bool try_fsr2_translation_draw(
             // "闪烁是否由交棒本身引起"：把换人频率压下来看闪烁是否随之消失。
             // 注意 hold_ms 必须 > 候选窗 3000ms 才有意义（否则自然裁决本来就更粘）；
             // 代价是"接管者短暂静默"期间没人被超分（放行原生），最长多 hold_ms-3000ms。
-            if (g_config.ffx12_single_instance_sticky && sdk234_take_cur != 0 &&
+            if (g_config.fb_single_instance_sticky && sdk234_take_cur != 0 &&
                 sdk234_take_cur != take_inst)
             {
                 for (std::size_t j = 0; j < sdk234_inst_count; ++j)
@@ -7001,7 +6989,7 @@ bool try_fsr2_translation_draw(
                     const Sdk234InstState &c = sdk234_insts[j];
                     if (c.instance != sdk234_take_cur || c.p1_last_seen_tick == 0)
                         continue;
-                    if (p1_now - c.p1_last_seen_tick <= g_config.ffx12_single_instance_hold_ms)
+                    if (p1_now - c.p1_last_seen_tick <= g_config.fb_single_instance_hold_ms)
                     {
                         take_inst = c.instance; // 保持原接管者
                         take_area = c.render_area;
@@ -7025,7 +7013,7 @@ bool try_fsr2_translation_draw(
             // prev_age_ms > k_p1_live_ms ⇒ 交棒是"上一任静默掉出候选窗"导致的（活跃度）；
             // prev_present=0 ⇒ 它连状态槽都没了（槽位被复用/实例重建 = 键变化）；
             // 若 prev 仍然很新却交棒了 ⇒ 原因不是活跃度，而是裁决键本身变了（seq/area）。
-            if (g_config.ffx12_single_instance_diag && take_inst != 0 && take_inst != sdk234_take_cur)
+            if (g_config.fb_single_instance_diag && take_inst != 0 && take_inst != sdk234_take_cur)
             {
                 sdk234_flip_total.fetch_add(1, std::memory_order_relaxed);
                 std::uint64_t prev_age = 0;
@@ -7062,7 +7050,7 @@ bool try_fsr2_translation_draw(
                     " prev_seq=" + std::to_string(prev_seq) +
                     " now_seq=" + std::to_string(take_seq) +
                     " natural=" + hex64(p1_natural_take & 0xFFFFFFFFull) +
-                    " sticky=" + std::to_string(g_config.ffx12_single_instance_sticky ? 1 : 0) +
+                    " sticky=" + std::to_string(g_config.fb_single_instance_sticky ? 1 : 0) +
                     " live=" + std::to_string(p1_live) +
                     " match_path=" + std::to_string(match_path) +
                     " prev_pdiff=" + std::to_string(prev_pdiff) +
@@ -7098,7 +7086,7 @@ bool try_fsr2_translation_draw(
                         break;
                     }
                 }
-                fsr2_family_takeover::notify_takeover_leave(); // 功能：无条件解除跳过许可
+                fb_family_takeover::notify_takeover_leave(); // 功能：无条件解除跳过许可
                 std::uint64_t prev_dispatch_age = 0;
                 std::uint64_t prev_out_a = 0;
                 std::uint64_t prev_out_b = 0;
@@ -7111,7 +7099,7 @@ bool try_fsr2_translation_draw(
                     prev_state->native_until_tick = p1_now + k_p1_native_release_ms;
                     ++prev_state->takeover_leave_count;
                 }
-                if (g_config.ffx12_single_instance_diag)
+                if (g_config.fb_single_instance_diag)
                 {
                     LOG_INFO(blog::cat::upscale, "ffx12_takeover_leave inst=" +
                         hex64(p1_prev_take & 0xFFFFFFFFull) +
@@ -7124,7 +7112,7 @@ bool try_fsr2_translation_draw(
                         " family_skip_released=1" +
                         " native_window_ms=" + std::to_string(k_p1_native_release_ms) +
                         " leave_total=" + std::to_string(
-                            fsr2_family_takeover::takeover_leave_count()) +
+                            fb_family_takeover::takeover_leave_count()) +
                         " flips=" + std::to_string(
                             sdk234_flip_total.load(std::memory_order_relaxed)) +
                         " live=" + std::to_string(p1_live));
@@ -7132,7 +7120,7 @@ bool try_fsr2_translation_draw(
             }
             // ---- 诊断 D1：裁决输入全量倾倒（≤1Hz）----
             // 逐实例给出 age_ms / seq / area / 是否接管者 ⇒ 直接判定"活跃度抖动"是否成立。
-            if (g_config.ffx12_single_instance_diag)
+            if (g_config.fb_single_instance_diag)
             {
                 static std::uint64_t sdk234_election_log_tick = 0;
                 if (p1_now - sdk234_election_log_tick >= 1000)
@@ -7181,13 +7169,13 @@ bool try_fsr2_translation_draw(
                         " flips=" +
                         std::to_string(sdk234_flip_total.load(std::memory_order_relaxed)) +
                         " win=" + std::to_string(k_p1_live_ms) +
-                        " hold=" + std::to_string(g_config.ffx12_single_instance_hold_ms) +
-                        " pick=" + std::to_string(g_config.ffx12_single_instance_pick) +
+                        " hold=" + std::to_string(g_config.fb_single_instance_hold_ms) +
+                        " pick=" + std::to_string(g_config.fb_single_instance_pick) +
                         " cand=[" + dump + "]");
                 }
             }
             // ---- 诊断 D6：接管权进入/退出（每实例一次事件）----
-            if (g_config.ffx12_single_instance_diag)
+            if (g_config.fb_single_instance_diag)
             {
                 const bool now_taker = (take_inst != 0 && take_inst == match_inst);
                 if (now_taker != st->p1_was_taker)
@@ -7220,7 +7208,7 @@ bool try_fsr2_translation_draw(
                     // 2026-12-23（P1 活性改用 Present 帧级）：与上方选举使用同一上下文
                     // 与同一快照，保证 all= 与 live= 口径一致（cand_is_current_taker
                     // 对齐选举时的 sdk234_take_cur，即本块的 p1_prev_take）。
-                    fsr2_family_takeover::P1LivenessInput liveness {};
+                    fb_family_takeover::P1LivenessInput liveness {};
                     liveness.now_ms = p1_now;
                     liveness.live_ms = k_p1_live_ms;
                     liveness.stale_cap_ms = k_p1_stale_cap_ms;
@@ -7233,18 +7221,18 @@ bool try_fsr2_translation_draw(
                     liveness.has_self_order = true;
                     liveness.cand_is_current_taker =
                         c.p1_last_seen_present != 0 && c.instance == p1_prev_take;
-                    if (!fsr2_family_takeover::p1_candidate_is_live(liveness))
+                    if (!fb_family_takeover::p1_candidate_is_live(liveness))
                         continue;
                     if (!p1_all.empty())
                         p1_all += ",";
                     p1_all += hex64(c.instance & 0xFFFFFFFFull) +
                         (c.instance == take_inst ? "(take)" : "(pass)");
                 }
-                LOG_INFO(blog::cat::upscale, "ffx12_single_instance_take take=" +
+                LOG_INFO(blog::cat::upscale, "fb_single_instance_take take=" +
                     hex64(take_inst & 0xFFFFFFFFull) +
                     " area=" + std::to_string(take_area) +
                     " live=" + std::to_string(p1_live) +
-                    " pick=" + std::to_string(g_config.ffx12_single_instance_pick) +
+                    " pick=" + std::to_string(g_config.fb_single_instance_pick) +
                     " all=" + p1_all +
                     " passthrough_total=" +
                     std::to_string(g_sdk234_passthrough_count.load(std::memory_order_relaxed)));
@@ -7269,7 +7257,7 @@ bool try_fsr2_translation_draw(
                     g_sdk234_passthrough_count.fetch_add(1, std::memory_order_relaxed) + 1;
                 if (pc <= 8 || pc % 512 == 0)
                 {
-                    LOG_INFO(blog::cat::upscale, "ffx12_single_instance_passthrough count=" +
+                    LOG_INFO(blog::cat::upscale, "fb_single_instance_passthrough count=" +
                         std::to_string(pc) +
                         " inst=" + hex64(match_inst & 0xFFFFFFFFull) +
                         " take=" + hex64(take_inst & 0xFFFFFFFFull) +
@@ -7305,7 +7293,7 @@ bool try_fsr2_translation_draw(
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
             ++st->acc_pass_native_window; // 【仅诊断】② 交棒后的纯原生窗口 ⇒ 放行原生
 #endif
-            if (g_config.ffx12_single_instance_diag && (nw_count <= 8 || nw_count % 256 == 0))
+            if (g_config.fb_single_instance_diag && (nw_count <= 8 || nw_count % 256 == 0))
             {
                 LOG_INFO(blog::cat::upscale, "ffx12_native_window count=" +
                     std::to_string(nw_count) +
@@ -7369,12 +7357,12 @@ bool try_fsr2_translation_draw(
             const std::uint64_t released_total = release_now
                 ? sdk234_untagged_release_count.fetch_add(1, std::memory_order_relaxed) + 1
                 : sdk234_untagged_release_count.load(std::memory_order_relaxed);
-            if (g_config.ffx12_single_instance_diag && (ur <= 8 || ur % 256 == 0))
+            if (g_config.fb_single_instance_diag && (ur <= 8 || ur % 256 == 0))
             {
                 LOG_INFO(blog::cat::upscale, "ffx12_untagged_release count=" +
                     std::to_string(ur) +
                     " released=" + std::to_string(released_total) +
-                    " single_instance=" + std::to_string(g_config.ffx12_single_instance ? 1 : 0) +
+                    " single_instance=" + std::to_string(g_config.fb_single_instance ? 1 : 0) +
                     " multi=" + std::to_string(
                         g_sdk234_multi_instance.load(std::memory_order_relaxed)) +
                     " take=" + hex64(sdk234_take_cur & 0xFFFFFFFFull) +
@@ -7390,7 +7378,7 @@ bool try_fsr2_translation_draw(
             //   修复前 ⇒ 幽灵存在时这里 `release=1`、`ghost=1`；
             //   修复后 ⇒ `release=0`（幽灵不再算"当前活跃实例"），且 `ghost=1` 仍为 1
             //   ⇒ 两行一起看即可确认"放行确实只由活跃实例触发" ✓
-            if (g_config.ffx12_single_instance_diag && p1_ghost_instance_present &&
+            if (g_config.fb_single_instance_diag && p1_ghost_instance_present &&
                 (ur <= 8 || ur % 512 == 0))
             {
                 LOG_INFO(blog::cat::upscale, "ffx12_untagged_ghost count=" +
@@ -7485,7 +7473,7 @@ bool try_fsr2_translation_draw(
         // （match_path==2）**且**它的输出不属于该实例曾经写过的双缓冲，则这一帧
         // 有实打实的风险：把另一路视图的帧喂进本实例的 FSR 历史（跟随剪影的短暂
         // 覆盖层）。这里只**记录**，不改行为（要改行为用 Ffx12SingleInstanceStrictMatch）。
-        if (g_config.ffx12_single_instance_diag && st != nullptr && match_inst != 0 &&
+        if (g_config.fb_single_instance_diag && st != nullptr && match_inst != 0 &&
             match_path == 2 && !output_belongs_to_instance &&
             match_inst == sdk234_take_cur)
         {
@@ -7527,8 +7515,8 @@ bool try_fsr2_translation_draw(
         //   现在这样既保留了唯一的负面证据，又把最坏情况限制为"接管者最多 500ms 走原生"。
         //   更严的一格仍是 E2（`Ffx12SingleInstanceStrictMatch=1`：连唯一的 bootstrap 认领
         //   也拒绝，默认关，用于 A/B）。
-        //   判据本体已抽成纯函数 `fsr2_family_takeover::p1_refuse_token_only_claim`
-        //   （见 Fsr2FamilyTakeover.h/.cpp）：两条"不可饿死"不变式由离线单测钉住，
+        //   判据本体已抽成纯函数 `fb_family_takeover::p1_refuse_token_only_claim`
+        //   （见 FbFamilyTakeover.h/.cpp）：两条"不可饿死"不变式由离线单测钉住，
         //   这里只负责把"事实"填进去。
         // ---- P1（本批 2026-09-29）：输入归属 —— "本 draw 采样的 color 就是我们自己的" ----
         // （采样来源 `claim_color_ptr` 已在第 1b 步读到，这里只做判定，不再重复读 SRV。）
@@ -7540,7 +7528,7 @@ bool try_fsr2_translation_draw(
         const bool claim_input_owned = st != nullptr && match_path == 2 &&
             !output_belongs_to_instance && st->acc_in_color != 0 &&
             st->acc_in_color == claim_color_ptr;
-        fsr2_family_takeover::TokenOnlyClaimFacts p2_facts {};
+        fb_family_takeover::TokenOnlyClaimFacts p2_facts {};
         p2_facts.single_instance_takeover = single_instance_takeover_effective();
         // ⚠️ 必须用"**当前**确有另一个活跃实例"（非粘性），而不是"历史上出现过第二个实例"。
         // 实机回归（2026-09-28）：粘性版本 + `token_cands` 把幽灵实例也计入 ⇒ 接管者**每一个**
@@ -7559,7 +7547,7 @@ bool try_fsr2_translation_draw(
         p2_facts.claimer_recently_dispatched = st != nullptr && st->last_dispatch_tick != 0 &&
             sdk234_now - st->last_dispatch_tick <= k_p1_bootstrap_health_ms;
         if (match_inst != 0 && st != nullptr &&
-            fsr2_family_takeover::p1_refuse_token_only_claim(p2_facts))
+            fb_family_takeover::p1_refuse_token_only_claim(p2_facts))
         {
             // ★★ 本批（2026-09-29）关键改动：拒绝时**不再消费 token**。
             // 为什么（实机 86% 被拒的机制，代码 + 数据逐条对齐）：
@@ -7584,7 +7572,7 @@ bool try_fsr2_translation_draw(
             static std::atomic_uint64_t sdk234_ambiguous_count { 0 };
             const std::uint64_t ac =
                 sdk234_ambiguous_count.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (g_config.ffx12_single_instance_diag && (ac <= 8 || ac % 256 == 0))
+            if (g_config.fb_single_instance_diag && (ac <= 8 || ac % 256 == 0))
             {
                 // 【仅诊断 · B124】双方输入键：直接看出"这个 draw 采的是**别人**的 G-buffer"
                 //   （`token_kept=1` 是"拒绝不再消费认领者代次"的现场标识）。
@@ -7618,7 +7606,7 @@ bool try_fsr2_translation_draw(
         //   bootstrap 被拒 ⇒ 归属建立不起来 ⇒ 超分停止"的死锁（实机见过一次）。
         //   ⇒ 只用于 A/B 取证，不要长期打开；真要长期用它，请先看日志里
         //   `ffx12_strict_skip` 与 `ffx12_result` 是否同时在增长。
-        if (g_config.ffx12_single_instance_strict && single_instance_takeover_effective() &&
+        if (g_config.fb_single_instance_strict && single_instance_takeover_effective() &&
             st != nullptr && match_inst != 0 && match_path == 2 && !output_belongs_to_instance &&
             match_inst == sdk234_take_cur && call_gen != 0)
         {
@@ -7789,7 +7777,7 @@ bool try_fsr2_translation_draw(
                 // 旧逻辑在每输出超过 5ms 时再次 ffxDispatch，导致一套 color/depth/motion
                 // 连续推进同一 FSR2 history 两次，形成多帧叠影。这里将首个 SDK 结果复制到
                 // 第二输出，仍拦截原生 draw，但不再推进 temporal history。
-                if (!sdk234_gen_fresh && g_config.ffx12_reuse_same_generation &&
+                if (!sdk234_gen_fresh && g_config.fb_reuse_same_generation &&
                     st->last_sdk_output != nullptr && st->last_sdk_output_gen == call_gen)
                 {
                     D3D11_TEXTURE2D_DESC prior_desc {};
@@ -7912,19 +7900,19 @@ bool try_fsr2_translation_draw(
                         cur_dsv->Release();
                     }
                 }
-                ffx12::FrameInput sdk_in {};
+                ffx::FrameInput sdk_in {};
                 sdk_in.color = color_tex;
                 sdk_in.depth = depth_tex;
                 sdk_in.motion = motion_tex;
                 sdk_in.transparency = transparency_tex;
                 sdk_in.output_target = output_tex;
-                sdk_in.reset = g_config.ffx12_force_reset || st->reset_next;
-                sdk_in.use_reactive_mask = g_config.fsr2_use_reactive_mask;
+                sdk_in.reset = g_config.fb_force_reset || st->reset_next;
+                sdk_in.use_reactive_mask = g_config.ffx_use_reactive_mask;
                 // RCAS 锐化：此前 `Fsr2SharpnessPercent` 只被读取、**从不使用**（与
                 // mv_decode / transparency / 硬编码 flags 同类的"配置存在但从未接线"死键）。
                 // 默认 0 ⇒ enable_sharpening=false，行为与现状一致；设 >0 才真正打开。
-                sdk_in.enable_sharpening = g_config.fsr2_sharpness_percent > 0;
-                sdk_in.sharpness = static_cast<float>(g_config.fsr2_sharpness_percent) / 100.0f;
+                sdk_in.enable_sharpening = g_config.ffx_sharpness_percent > 0;
+                sdk_in.sharpness = static_cast<float>(g_config.ffx_sharpness_percent) / 100.0f;
                 // 接管空窗检测（2026-08-24 实证）：UI 全屏/场景切换由另一实例或原生接管，
                 // 距上次 dispatch 超 500ms（= 其他路径接管期）→ 恢复时强制 FSR2 reset，清历史残留。
                 {
@@ -8013,7 +8001,7 @@ bool try_fsr2_translation_draw(
                                         float cb[3][2] {};
                                         bool ok[3] = {false, false, false};
                                         int idx[3][2] = {{112, 113}, {110, 111}, {106, 107}};
-                                        if (!g_config.ffx12_feature_fallback)
+                                        if (!g_config.fb_feature_fallback)
                                         {
                                             int found = 0;
                                             for (int i = 0; i < 128 && found < 3; ++i)
@@ -8110,17 +8098,17 @@ bool try_fsr2_translation_draw(
                 //   对照 oracle（重构前 switch 另抄一份）在 NgxParamMapTest.cpp 第 [2][3][4] 节。
                 // ★ 传进去的 norm 是 jit_src_x（= 旧代码 use_jx 的来源），delay 由纯函数内部选；
                 //   旧代码的 use_jx/use_jy 三元表达式因此整条搬进了 map_jitter。
-                // ★ 单次读取模式：旧代码 switch 只读一次 g_config.ffx12_jitter_mode，
+                // ★ 单次读取模式：旧代码 switch 只读一次 g_config.fb_jitter_mode，
                 //   本段也必须只读一次；分两次读（填 ji.mode 一次 + !=2 判据一次）会在
                 //   配置热重载场景下出现“填模式”与“是否回写”读到不同值的窗口。
-                const std::uint32_t jit_mode = g_config.ffx12_jitter_mode;
+                const std::uint32_t jit_mode = g_config.fb_jitter_mode;
                 ngx_param_map::JitterInput ji {};
                 ji.norm_x = jit_src_x;
                 ji.norm_y = jit_src_y;
                 ji.render_w = sdk_in.render_w;
                 ji.render_h = sdk_in.render_h;
                 ji.mode = jit_mode;
-                ji.delay_one_frame = g_config.ffx12_jitter_delay;
+                ji.delay_one_frame = g_config.fb_jitter_delay;
                 ji.prev_norm_x = st->prev_jx;
                 ji.prev_norm_y = st->prev_jy;
                 const ngx_param_map::JitterOutput jit_out = ngx_param_map::map_jitter(ji);
@@ -8140,8 +8128,8 @@ bool try_fsr2_translation_draw(
                 // 判据本体是纯函数 `classify_jitter_freshness`（可离线单测），
                 // 这里只更新计数与两行日志字段，**不改任何决策**（抖动来源、模式、数值全不变）。
                 {
-                    const fsr2_family_takeover::JitterFreshness jitter_fresh =
-                        fsr2_family_takeover::classify_jitter_freshness(
+                    const fb_family_takeover::JitterFreshness jitter_fresh =
+                        fb_family_takeover::classify_jitter_freshness(
                             sdk_in.jitter_x, sdk_in.jitter_y,
                             st->jit_last_x, st->jit_last_y, st->jit_last_valid,
                             st->acc_in_jit_frozen);
@@ -8162,7 +8150,7 @@ bool try_fsr2_translation_draw(
                 // 静态 AA 生效）；motion 方向/缩放/depth 归一化均实测无效果（OptiScaler 的
                 // XeSS 输出链路内部限制）→ 全部回退默认。FSR 输出完全不读取此分支（参数隔离）。
                 //
-                // 回退默认值由**后端初值**承担（Ffx12Backend.cpp: g_motion_flip/g_depth_scale
+                // 回退默认值由**后端初值**承担（FfxBackend.cpp: g_motion_flip/g_depth_scale
                 // 均 = 1.0f，且全工程只有这里写过它们）。旧实现在此处每帧无条件调用
                 // set_motion_flip(1.0)/set_depth_scale(1.0)，是恒等于默认值的空转；
                 // 真正需要省的开销（b0 每帧 UpdateSubresource）已在后端按"值未变则跳过上传"处理。
@@ -8187,8 +8175,8 @@ bool try_fsr2_translation_draw(
                 // ★ motionScale 口径不变：FSR2/DLSS/XeSS 均按 render 尺寸
                 //   （输入分辨率像素；display 尺寸已试无变化）。
                 ngx_param_map::MvScaleInput mi {};
-                mi.positive_scale = g_config.fsr2_positive_motion_vector_scale;
-                mi.motion_scale = g_config.ffx12_motion_scale;
+                mi.positive_scale = g_config.fb_positive_motion_vector_scale;
+                mi.motion_scale = g_config.fb_motion_scale;
                 mi.render_w = sdk_in.render_w;
                 mi.render_h = sdk_in.render_h;
                 const ngx_param_map::MvScaleOutput mv_out = ngx_param_map::map_mv_scale(mi);
@@ -8196,10 +8184,10 @@ bool try_fsr2_translation_draw(
                 sdk_in.motion_scale_y = mv_out.y;
                 // 相机参数：先用 OptiScaler 路径已验证值（原生值待 PRE cb0 探测）。
                 // FovScale 配置：AA 重投影依赖 FOV，缩放可快速验证 FOV 是否为 AA 失效元凶。
-                sdk_in.camera_near = g_config.ffx12_camera_near;
-                sdk_in.camera_far = g_config.ffx12_camera_far;
+                sdk_in.camera_near = g_config.fb_camera_near;
+                sdk_in.camera_far = g_config.fb_camera_far;
                 sdk_in.camera_fov_vertical =
-                    0.7853981634f * g_config.ffx12_fov_scale;
+                    0.7853981634f * g_config.fb_fov_scale;
                 // 2026-12-21（FSR 4.0.2 MLFI 帧锁定位姿 + 真实 near/far）：优先消费主线程 RenderToken 快照的
                 // camera_pose，保证与本帧 jitter/depth/mv 严格同帧且无跨线程撕裂；并采用投影矩阵解析出的真实
                 // near/far（原神实测 0.25 / 6000.0，避免 INI 0.5 造成 MLFI invProj 深度 2 倍偏差）。
@@ -8215,7 +8203,7 @@ bool try_fsr2_translation_draw(
                         std::memcpy(sdk_in.camera_right, pose.right, sizeof(sdk_in.camera_right));
                         std::memcpy(sdk_in.camera_forward, pose.forward, sizeof(sdk_in.camera_forward));
                         sdk_in.camera_pose_valid = true;
-                        sdk_in.camera_fov_vertical = pose.fov_y * g_config.ffx12_fov_scale;
+                        sdk_in.camera_fov_vertical = pose.fov_y * g_config.fb_fov_scale;
                         if (pose.near_plane > 0.0f && pose.far_plane > pose.near_plane)
                         {
                             sdk_in.camera_near = pose.near_plane;
@@ -8248,7 +8236,7 @@ bool try_fsr2_translation_draw(
                         sdk_in.camera_near = call_params.camera.near_clip;
                         sdk_in.camera_far = call_params.camera.far_clip;
                         sdk_in.camera_fov_vertical =
-                            sdk_in.camera_pose.fov_v_rad * g_config.ffx12_fov_scale;
+                            sdk_in.camera_pose.fov_v_rad * g_config.fb_fov_scale;
                     }
                 }
                 // 帧时间：FSR 语义 = 游戏帧时长（运动矢量按帧归一化的时间步）。
@@ -8294,7 +8282,7 @@ bool try_fsr2_translation_draw(
                 // 一次性原生参数探测（诊断用）—— 已抽为独立函数，见上方
                 // probe_native_params_once；纯诊断、不改状态。
 
-                // FSR2 输入纹理转储（诊断，默认关；Fsr2InputDump=1 才启用）。
+                // FSR2 输入纹理转储（诊断，默认关；FbInputDump=1 才启用）。
                 // **必须无条件调用**：热键/延时触发要在里面轮询，若先判"已启用"再调用，
                 // 开关关闭时永远不会进入 ⇒ 热键永远武装不上。关闭时内部走一次原子读即返回。
                 // 只在这里喂参数与纹理，读回由模块跨帧延迟完成——不在本 draw 内做 CPU 同步。
@@ -8303,8 +8291,8 @@ bool try_fsr2_translation_draw(
                 // 谓词，而它不在本块的 { } 内。三个使用点（声明 / pre / post）全在同一诊断宏内。
                 bool dump_dx11on12 = false, dump_gpu_only = false;
                 {
-                    ffx12::interop_capabilities(dump_dx11on12, dump_gpu_only);
-                    fsr2dump::FrameDesc dump_desc;
+                    ffx::interop_capabilities(dump_dx11on12, dump_gpu_only);
+                    fb_input_dump::FrameDesc dump_desc;
                     dump_desc.color = color_tex;
                     dump_desc.depth = depth_tex;
                     dump_desc.motion = motion_tex;
@@ -8327,16 +8315,16 @@ bool try_fsr2_translation_draw(
                     dump_desc.instance = call_params.instance;
                     {
                         std::uint32_t dfc = 0, dfd = 0, dfm = 0, dfo = 0;
-                        ffx12::input_formats(dfc, dfd, dfm, dfo);
+                        ffx::input_formats(dfc, dfd, dfm, dfo);
                         dump_desc.fmt_color = dfc;
                         dump_desc.fmt_depth = dfd;
                         dump_desc.fmt_motion = dfm;
                         dump_desc.fmt_output = dfo;
                     }
-                    fsr2dump::on_dispatch(context, dump_desc, !dump_dx11on12);
+                    fb_input_dump::on_dispatch(context, dump_desc, !dump_dx11on12);
                 }
                 // 2026-12-18（NPC 名牌拖影取证）：单帧 ColorRT 写入抓录 + 热键轮询。
-                // 与 fsr2dump 同源：在 dispatch 前调用，收尾落盘使用同一对 color/depth/motion/output。
+                // 与 fb_input_dump 同源：在 dispatch 前调用，收尾落盘使用同一对 color/depth/motion/output。
                 nameplate_probe::on_fsr_dispatch(color_tex, depth_tex, motion_tex, output_tex,
                                                  sdk_in.render_w, sdk_in.render_h,
                                                  sdk_in.display_w, sdk_in.display_h,
@@ -8352,7 +8340,7 @@ bool try_fsr2_translation_draw(
                 // 本批：把命中分成"另一实例**仍在派发**"（真·并发共用）与"只是一条**陈旧记录**"
                 //   两类，并把两边的输入/输出指针、两条记录的时刻与归属路径一起打出来 ⇒
                 //   一次实机即可判定"同键是哪个决策点造成的"。仍然只记录、不改行为。
-                if (g_config.ffx12_single_instance_diag && st != nullptr)
+                if (g_config.fb_single_instance_diag && st != nullptr)
                 {
                     const std::uint64_t c_ptr = reinterpret_cast<std::uint64_t>(color_tex);
                     const std::uint64_t d_ptr = reinterpret_cast<std::uint64_t>(depth_tex);
@@ -8373,7 +8361,7 @@ bool try_fsr2_translation_draw(
                             const bool other_live = p1_instance_is_live(c.instance);
                             const std::uint64_t other_age = c.acc_in_tick != 0 && alias_now >= c.acc_in_tick
                                 ? alias_now - c.acc_in_tick : 0;
-                            fsr2_family_takeover::InputAliasFacts alias_facts {};
+                            fb_family_takeover::InputAliasFacts alias_facts {};
                             alias_facts.current_color = c_ptr;
                             alias_facts.current_depth = d_ptr;
                             alias_facts.other_color = c.dbg_color;
@@ -8382,8 +8370,8 @@ bool try_fsr2_translation_draw(
                             alias_facts.now_ms = alias_now;
                             alias_facts.recent_ms = k_input_alias_recent_ms;
                             alias_facts.other_currently_live = other_live;
-                            const fsr2_family_takeover::InputAliasKind kind =
-                                fsr2_family_takeover::classify_input_alias(alias_facts);
+                            const fb_family_takeover::InputAliasKind kind =
+                                fb_family_takeover::classify_input_alias(alias_facts);
 #endif // DX11FSRBRIDGE_ENABLE_DIAGNOSTICS（并发/陈旧分类 —— 只喂日志）
                             static std::atomic_uint64_t sdk234_alias_count { 0 };
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
@@ -8393,7 +8381,7 @@ bool try_fsr2_translation_draw(
                             const std::uint64_t ac =
                                 sdk234_alias_count.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-                            if (kind == fsr2_family_takeover::InputAliasKind::Concurrent)
+                            if (kind == fb_family_takeover::InputAliasKind::Concurrent)
                                 sdk234_alias_concurrent.fetch_add(1, std::memory_order_relaxed);
                             else
                                 sdk234_alias_stale.fetch_add(1, std::memory_order_relaxed);
@@ -8407,7 +8395,7 @@ bool try_fsr2_translation_draw(
                                 // ⚠️ `#if` 不能写在 LOG_INFO 的实参表里（C2121）⇒ 先在门控外拼串。
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                                 const std::string alias_kind_field = " kind=" + std::string(
-                                    kind == fsr2_family_takeover::InputAliasKind::Concurrent
+                                    kind == fb_family_takeover::InputAliasKind::Concurrent
                                         ? "concurrent" : "stale_record");
                                 const std::string alias_tail_fields =
                                     " other_age_ms=" + std::to_string(other_age) +
@@ -8497,14 +8485,14 @@ bool try_fsr2_translation_draw(
                 // Phase 1 尚无游戏 simulation 钩子，此处以 upscale 提交点近似 SIMULATION_START/END 与
                 // RENDERSUBMIT_START；未激活时 on_upscale_submit 仅一次原子读早退。
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
-                if (ffx12::backend() == ffx12::BackendKind::Ngx)
+                if (ffx::backend() == ffx::BackendKind::Ngx)
                     ngx_reflex::on_upscale_submit();
 #endif
-                // 2026-12-24（Perf #17）：将 m_bb_d11 的延迟 Wait(v2) 移至 ffx12::dispatch() 之后、后处理写后缓冲之前。
-                // 自 2026-12-23 起 D3D12 FG 已改用独立 4 槽 fg_ring，ffx12::dispatch 不读写 m_bb_d11；
+                // 2026-12-24（Perf #17）：将 m_bb_d11 的延迟 Wait(v2) 移至 ffx::dispatch() 之后、后处理写后缓冲之前。
+                // 自 2026-12-23 起 D3D12 FG 已改用独立 4 槽 fg_ring，ffx::dispatch 不读写 m_bb_d11；
                 // 此前在 dispatch 前等 v2 会连带卡住 d11_merged/cloth/color 与 Signal(v1)，推迟 FSR 4.1.2 启动并形成
                 // 「v2 晚到 → FSR 晚启 → finish_pending 晚完 → 下帧 v2 更晚」的自锁反馈（静态大世界 369 ↔ 343 FPS 落差）。
-                const bool ffx_dispatched = ffx12::dispatch(sdk_in, context, call_params.instance);
+                const bool ffx_dispatched = ffx::dispatch(sdk_in, context, call_params.instance);
                 d3d12_proxy::notify_midframe_before_backbuffer_write();
                 if (ffx_dispatched)
                 {
@@ -8530,7 +8518,7 @@ bool try_fsr2_translation_draw(
                     //   原子 RMW，而且「首帧未命中」时就把一次性闸门烧掉、之后真命中反而一条都不打。
                     // mark_of_input=0 表示输入纹理指针不在标记表里（异常：说明注入的那张不是实际被读
                     //   的那张，或表满/并发写丢了记录），需要查；正常应在 1..k_zc_max_textures。
-                    if (ffx12::zero_copy_last_in() &&
+                    if (ffx::zero_copy_last_in() &&
                         !g_zc_first_hit_logged.load(std::memory_order_relaxed))
                     {
                         if (!g_zc_first_hit_logged.exchange(true, std::memory_order_relaxed))
@@ -8569,7 +8557,7 @@ bool try_fsr2_translation_draw(
                     //   同时 `ffx12_accum_dest` 的 disp 应持续增长、pass_refuse 应 ≈0。
                     // ⚠️ 只门控**日志输出**：`claim_input_owned` 的判定与它的消费者（豁免判据）
                     //   是功能，留在门外。
-                    if (g_config.ffx12_single_instance_diag && claim_input_owned)
+                    if (g_config.fb_single_instance_diag && claim_input_owned)
                     {
                         static std::atomic_uint64_t sdk234_input_owned_count { 0 };
                         const std::uint64_t ioc =
@@ -8606,7 +8594,7 @@ bool try_fsr2_translation_draw(
                             " inst=" + hex64(match_inst & 0xFFFFFFFFull) +
                             " frame=" + std::to_string(call_params.frame_index) +
                             " reset=" + std::to_string(sdk_in.reset ? 1 : 0) +
-                            " ffx_rc=" + std::to_string(ffx12::last_ffx_dispatch_return_code()) +
+                            " ffx_rc=" + std::to_string(ffx::last_ffx_dispatch_return_code()) +
                             " in=" + hex64(reinterpret_cast<std::uint64_t>(color_tex)) + "/" +
                             hex64(reinterpret_cast<std::uint64_t>(depth_tex)) + "/" +
                             hex64(reinterpret_cast<std::uint64_t>(motion_tex)) +
@@ -8688,7 +8676,7 @@ bool try_fsr2_translation_draw(
                     if (dcount == 1)
                     {
                         std::uint64_t d11_luid = 0, d12_luid = 0;
-                        ffx12::adapter_luids(d11_luid, d12_luid);
+                        ffx::adapter_luids(d11_luid, d12_luid);
                         LOG_DEBUG(blog::cat::upscale, "ffx12_adapter d11_luid=" + hex64(d11_luid) +
                             " d12_luid=" + hex64(d12_luid) +
                             " match=" + std::to_string(d11_luid == d12_luid ? 1 : 0) +
@@ -8700,49 +8688,49 @@ bool try_fsr2_translation_draw(
                         static std::atomic_uint64_t last_audit_recreates { ~0ull };
                         bool dbg_reset_audit = false;
                         std::uint64_t dbg_recreates_audit = 0;
-                        ffx12::debug_state(dbg_reset_audit, dbg_recreates_audit);
+                        ffx::debug_state(dbg_reset_audit, dbg_recreates_audit);
                         if (dcount == 1 || last_audit_recreates.load(std::memory_order_relaxed) != dbg_recreates_audit)
                         {
                             last_audit_recreates.store(dbg_recreates_audit, std::memory_order_relaxed);
                             std::uint32_t f_color = 0, f_depth = 0, f_motion = 0, f_output = 0;
-                            ffx12::input_formats(f_color, f_depth, f_motion, f_output);
+                            ffx::input_formats(f_color, f_depth, f_motion, f_output);
                             std::uint32_t enc_color = 0, enc_output = 0;
-                            ffx12::encoded_formats(enc_color, enc_output);
-                            const std::uint32_t disp_flags = ffx12::last_dispatch_flags();
+                            ffx::encoded_formats(enc_color, enc_output);
+                            const std::uint32_t disp_flags = ffx::last_dispatch_flags();
                             std::wstring sdk_msgs;
-                            ffx12::get_sdk_messages(sdk_msgs);
+                            ffx::get_sdk_messages(sdk_msgs);
                             LOG_INFO(blog::cat::upscale, "ffx12_upscale_audit count=" + std::to_string(dcount) +
                                 " inst=" + hex64(match_inst & 0xFFFFFFFFull) +
                                 " recreates=" + std::to_string(dbg_recreates_audit) +
                                 " render=" + std::to_string(sdk_in.render_w) + "x" + std::to_string(sdk_in.render_h) +
                                 " display=" + std::to_string(sdk_in.display_w) + "x" + std::to_string(sdk_in.display_h) +
-                                " create_flags=" + ffx12::create_flags_hex() + "(" + ffx12::create_flags_text() + ")" +
+                                " create_flags=" + ffx::create_flags_hex() + "(" + ffx::create_flags_text() + ")" +
                                 " dispatch_flags=" + hex64(disp_flags) +
                                 " color_fmt=" + std::to_string(f_color) + "->" + std::to_string(enc_color) +
                                 " out_fmt=" + std::to_string(f_output) + "->" + std::to_string(enc_output) +
                                 " depth_fmt=" + std::to_string(f_depth) +
                                 " mv_fmt=" + std::to_string(f_motion) +
-                                " pq_active=" + std::to_string(ffx12::pq_chain_active() ? 1 : 0) +
-                                " nonlin_cfg=" + std::to_string(g_config.ffx12_non_linear ? 1 : 0) +
-                                " hdr_cfg=" + std::to_string(g_config.ffx12_hdr_input ? 1 : 0) +
-                                " autoexp_cfg=" + std::to_string(g_config.ffx12_auto_exposure ? 1 : 0) +
+                                " pq_active=" + std::to_string(ffx::pq_chain_active() ? 1 : 0) +
+                                " nonlin_cfg=" + std::to_string(g_config.ffx_non_linear ? 1 : 0) +
+                                " hdr_cfg=" + std::to_string(g_config.ffx_hdr_input ? 1 : 0) +
+                                " autoexp_cfg=" + std::to_string(g_config.ffx_auto_exposure ? 1 : 0) +
                                 " near=" + std::to_string(sdk_in.camera_near) +
                                 " far=" + std::to_string(sdk_in.camera_far) +
                                 " fov=" + std::to_string(sdk_in.camera_fov_vertical) +
                                 " mvscale=" + std::to_string(sdk_in.motion_scale_x) + "," + std::to_string(sdk_in.motion_scale_y) +
-                                " vf=" + std::to_string(g_config.ffx12_velocity_factor) +
+                                " vf=" + std::to_string(g_config.ffx_velocity_factor) +
                                 " reactive=" + std::to_string(sdk_in.use_reactive_mask ? 1 : 0) +
                                 " sdk_msgs=" + (sdk_msgs.empty() ? std::string("none") : narrow(sdk_msgs)));
                         }
                         // 2026-12-23（超分 P1）：首次观测到超分输入 MV 去量化激活时打印一行 INFO（零热路径开销）。
                         static std::atomic_bool upscale_mv_dequant_logged { false };
                         if (!upscale_mv_dequant_logged.load(std::memory_order_relaxed) &&
-                            ffx12::upscale_mv_dequant_active())
+                            ffx::upscale_mv_dequant_active())
                         {
                             upscale_mv_dequant_logged.store(true, std::memory_order_relaxed);
                             LOG_INFO(blog::cat::upscale, "ffx12_upscale_mv_dequant active=1 src=" +
-                                std::string(ffx12::upscale_mv_dequant_src()) +
-                                " mode=" + std::string(ffx12::upscale_mv_dequant_mode()) +
+                                std::string(ffx::upscale_mv_dequant_src()) +
+                                " mode=" + std::string(ffx::upscale_mv_dequant_mode()) +
                                 " count=" + std::to_string(dcount));
                         }
                     }
@@ -8755,7 +8743,7 @@ bool try_fsr2_translation_draw(
                             proj, std::size(proj), &proj_cam);
                         LOG_INFO(blog::cat::upscale, "ffx12_jitter_audit n=" + std::to_string(dcount) +
                             " frame=" + std::to_string(call_params.frame_index) +
-                            " jm=" + std::to_string(g_config.ffx12_jitter_mode) +
+                            " jm=" + std::to_string(g_config.fb_jitter_mode) +
                             " raw=" + std::to_string(jit_src_x) + "," + std::to_string(jit_src_y) +
                             " disp=" + std::to_string(sdk_in.jitter_x) + "," + std::to_string(sdk_in.jitter_y) +
                             " render=" + std::to_string(sdk_in.render_w) + "x" + std::to_string(sdk_in.render_h) +
@@ -8774,35 +8762,35 @@ bool try_fsr2_translation_draw(
                         BLOG_ENABLED(blog::Level::Debug, blog::cat::upscale))
                     {
                         std::wstring sdk_msgs;
-                        ffx12::get_sdk_messages(sdk_msgs);
+                        ffx::get_sdk_messages(sdk_msgs);
                         HMODULE amdxc = GetModuleHandleW(L"amdxc64.dll");
                         LOG_DEBUG(blog::cat::upscale, "ffx12_path count=" + std::to_string(dcount) +
-                            " version=" + ffx12::selected_version_name() +
-                            " chain=" + (ffx12::pq_chain_active() ? std::string("pq_decode->ffx_dispatch->pq_encode") : std::string("direct->ffx_dispatch")) +
+                            " version=" + ffx::selected_version_name() +
+                            " chain=" + (ffx::pq_chain_active() ? std::string("pq_decode->ffx_dispatch->pq_encode") : std::string("direct->ffx_dispatch")) +
                             " out=" + hex64(reinterpret_cast<std::uint64_t>(output_tex)) +
                             " render=" + std::to_string(sdk_in.render_w) + "x" +
                             std::to_string(sdk_in.render_h) +
                             " display=" + std::to_string(sdk_in.display_w) + "x" +
                             std::to_string(sdk_in.display_h) +
-                            " flags=" + ffx12::create_flags_hex() + "(" + ffx12::create_flags_text() + ")" +
+                            " flags=" + ffx::create_flags_hex() + "(" + ffx::create_flags_text() + ")" +
                             " amdxc64=" + (amdxc != nullptr ? std::string("loaded") : std::string("missing")) +
                             " sdk_msgs=" + (sdk_msgs.empty() ? std::string("none") : narrow(sdk_msgs)));
                     }
                     if (dcount == 1 || dcount % 1024 == 0)
                     {
                         bool on12 = false, gpu_only = false;
-                        ffx12::interop_capabilities(on12, gpu_only);
+                        ffx::interop_capabilities(on12, gpu_only);
                         LOG_DEBUG(blog::cat::upscale, "ffx12_transport count=" + std::to_string(dcount) +
                             " on12_device=" + std::to_string(on12 ? 1 : 0) +
                             " gpu_only=" + std::to_string(gpu_only ? 1 : 0) +
                             " gpu_interop_ready=" +
-                            std::to_string(ffx12::gpu_interop_ready() ? 1 : 0));
+                            std::to_string(ffx::gpu_interop_ready() ? 1 : 0));
                     }
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
                     if (dcount == 1 || dcount % 1024 == 0)
                     {
                         float dp[16] {};
-                        ffx12::debug_pixels(dp);
+                        ffx::debug_pixels(dp);
                         LOG_DEBUG(blog::cat::upscale, "ffx12_pipeline count=" + std::to_string(dcount) +
                             " pqdec=" + std::to_string(dp[0]) + "," + std::to_string(dp[1]) + "," + std::to_string(dp[2]) +
                             " ffxout=" + std::to_string(dp[4]) + "," + std::to_string(dp[5]) + "," + std::to_string(dp[6]) +
@@ -8820,9 +8808,9 @@ bool try_fsr2_translation_draw(
                         std::uint32_t os_raw[5] {};
                         std::uint32_t os_w = 0, os_h = 0;
                         bool os_valid = false;
-                        ffx12::get_output_samples(os_raw, os_w, os_h, os_valid);
-                        ffx12::ChainSampleData cs {};
-                        ffx12::get_chain_samples(cs);
+                        ffx::get_output_samples(os_raw, os_w, os_h, os_valid);
+                        ffx::ChainSampleData cs {};
+                        ffx::get_chain_samples(cs);
                         LOG_DEBUG(blog::cat::upscale, "ffx12_out_samples count=" + std::to_string(dcount) +
                             " enc_valid=" + std::to_string(os_valid ? 1 : 0) +
                             " dims=" + std::to_string(os_w) + "x" + std::to_string(os_h) +
@@ -8866,19 +8854,19 @@ bool try_fsr2_translation_draw(
                         BLOG_ENABLED(blog::Level::Debug, blog::cat::upscale))
                     {
                         std::uint32_t f_color = 0, f_depth = 0, f_motion = 0, f_output = 0;
-                        ffx12::input_formats(f_color, f_depth, f_motion, f_output);
+                        ffx::input_formats(f_color, f_depth, f_motion, f_output);
                         // 2026-12-04（§36）：backend=ngx 时这四个值恒为 g_input_*_fmt 的**初值镜像** —— 写点只有
-                        //   Ffx12Backend::ensure_pool() 与 dispatch_gpu_shared() 两处，而两者都在 ffx12::dispatch 的
+                        //   FfxBackend::ensure_pool() 与 dispatch_gpu_shared() 两处，而两者都在 ffx::dispatch 的
                         //   ngx 分流早退之后 ⇒ 直接打出来会被读成「游戏这一帧给的真实格式」，进而被当成扩深度格式
                         //   映射表的样本。这里改打 -/-/-/- 并标注 fmt_src=init_mirror；真实输入格式只看 ngx_in 的 fmt=（3 槽；output 无观测源）。
-                        const bool ngx_backend = ffx12::backend() == ffx12::BackendKind::Ngx;
+                        const bool ngx_backend = ffx::backend() == ffx::BackendKind::Ngx;
                         const std::string fmt_field =
                             ngx_backend ? " fmt=-/-/-/- fmt_src=init_mirror"
                                         : " fmt=" + std::to_string(f_color) + "/" + std::to_string(f_depth) + "/" +
                                               std::to_string(f_motion) + "/" + std::to_string(f_output);
                         bool dbg_reset = false;
                         std::uint64_t dbg_recreates = 0;
-                        ffx12::debug_state(dbg_reset, dbg_recreates);
+                        ffx::debug_state(dbg_reset, dbg_recreates);
                         LOG_DEBUG(blog::cat::upscale, "ffx12_dispatch count=" + std::to_string(dcount) +
                             " inst=" + hex64(call_params.instance & 0xFFFFFFFFull) +
                             " render=" + std::to_string(sdk_in.render_w) + "x" +
@@ -8887,32 +8875,32 @@ bool try_fsr2_translation_draw(
                             std::to_string(sdk_in.display_h) +
                             " jitter_px=" + std::to_string(sdk_in.jitter_x) + "," +
                             std::to_string(sdk_in.jitter_y) +
-                            " jm=" + std::to_string(g_config.ffx12_jitter_mode) +
-                            " jdelay=" + std::to_string(g_config.ffx12_jitter_delay ? 1 : 0) +
+                            " jm=" + std::to_string(g_config.fb_jitter_mode) +
+                            " jdelay=" + std::to_string(g_config.fb_jitter_delay ? 1 : 0) +
                             " jit_src=" + jit_src_name +
                             " frame=" + std::to_string(call_params.frame_index) +
                             " mvscale=" + std::to_string(sdk_in.motion_scale_x) + "," +
                             std::to_string(sdk_in.motion_scale_y) +
-                            " mvfactor=" + std::to_string(g_config.ffx12_motion_scale) +
+                            " mvfactor=" + std::to_string(g_config.fb_motion_scale) +
                             " slots=" + std::to_string(color_slot) + "/" +
                             std::to_string(depth_slot) + "/" + std::to_string(motion_slot) +
                             "/" + std::to_string(output_slot) +
                             fmt_field +
                             " reset=" + std::to_string(dbg_reset ? 1 : 0) +
                             " recreates=" + std::to_string(dbg_recreates) +
-                            " depth_inv=" + std::to_string(g_config.ffx12_depth_inverted ? 1 : 0) +
+                            " depth_inv=" + std::to_string(g_config.fb_depth_inverted ? 1 : 0) +
                             // mv_decode 区分"配置值"与"是否真正接线"：该开关此前是**空开关**
                             // （g_decode_motion 除赋值外无读取点，平方解码无条件执行），
                             // 日志只打 0/1，看起来像在生效。
-                            " mv_decode=" + std::to_string(g_config.ffx12_decode_motion ? 1 : 0) +
-                            " mv_decode_wired=" + std::to_string(ffx12::decode_motion_wired() ? 1 : 0) +
+                            " mv_decode=" + std::to_string(g_config.ffx_decode_motion ? 1 : 0) +
+                            " mv_decode_wired=" + std::to_string(ffx::decode_motion_wired() ? 1 : 0) +
                             " reactive=" + std::to_string(sdk_in.use_reactive_mask ? 1 : 0) +
-                            " hdr=" + std::to_string(g_config.ffx12_hdr_input ? 1 : 0) +
-                            " autoexp=" + std::to_string(g_config.ffx12_auto_exposure ? 1 : 0) +
-                            " nonlin=" + std::to_string(g_config.ffx12_non_linear ? 1 : 0) +
-                            " vf=" + std::to_string(g_config.ffx12_velocity_factor) +
-                            " cam=" + std::to_string(g_config.ffx12_camera_near) + "," +
-                            std::to_string(g_config.ffx12_camera_far) + "," +
+                            " hdr=" + std::to_string(g_config.ffx_hdr_input ? 1 : 0) +
+                            " autoexp=" + std::to_string(g_config.ffx_auto_exposure ? 1 : 0) +
+                            " nonlin=" + std::to_string(g_config.ffx_non_linear ? 1 : 0) +
+                            " vf=" + std::to_string(g_config.ffx_velocity_factor) +
+                            " cam=" + std::to_string(g_config.fb_camera_near) + "," +
+                            std::to_string(g_config.fb_camera_far) + "," +
                             std::to_string(sdk_in.camera_fov_vertical) +
                             " dt_ms=" + std::to_string(sdk_in.frame_time_delta_ms) +
                             // 输入颜色零拷贝结果（2026-11-28，Stage 1）：zc_in=本帧是否真的
@@ -8920,12 +8908,12 @@ bool try_fsr2_translation_draw(
                             // 共享句柄）；zc_mark=桥累计注入成功张数（到 k_zc_max_textures 封顶）；
                             // zc_reason=短原因串（ok/off/not_shared/format/size/srv/open）；
                             // off 也覆盖「键=0 / 厂商门禁关闭 / 后端非 native / 异步交叠」。
-                            " zc_in=" + std::to_string(ffx12::zero_copy_last_in() ? 1 : 0) +
-                            " zc_in_cache=" + std::to_string(ffx12::zero_copy_last_in_cached() ? 1 : 0) +
+                            " zc_in=" + std::to_string(ffx::zero_copy_last_in() ? 1 : 0) +
+                            " zc_in_cache=" + std::to_string(ffx::zero_copy_last_in_cached() ? 1 : 0) +
                             " zc_mark=" + std::to_string(g_zc_marked.load(std::memory_order_relaxed)) +
                             " zc_live=" + std::to_string(g_zc_reserved.load(std::memory_order_relaxed)) +
                             " zc_reclaimed=" + std::to_string(g_zc_reclaimed.load(std::memory_order_relaxed)) +
-                            " zc_reason=" + ffx12::zero_copy_reason() +
+                            " zc_reason=" + ffx::zero_copy_reason() +
                             // zc_mark_of_input=本帧真实输入纹理在标记表里的序号（0=不在表里）
                             " zc_mark_of_input=" + std::to_string(zc_mark_index_of(color_tex)) +
                             // 输出零拷贝结果（2026-11-28，Stage 2）：zc_out=本帧 FFX 是否直接写进
@@ -8933,11 +8921,11 @@ bool try_fsr2_translation_draw(
                             // （ok/off/async/not_shared/format/size/desc/open/uav）。
                             // off 也覆盖「键=0 / 门禁 deny / 本帧没有输出目标」。这两个字段在发布版
                             // 同样存在（只是没有 zc_out_mark 那类诊断留痕），便于用户侧直接判断是否生效。
-                            " zc_out=" + std::to_string(ffx12::zero_copy_last_out() ? 1 : 0) +
-                            " zc_out_reason=" + ffx12::zero_copy_reason_out() +
-                            " version=" + ffx12::selected_version_name());
+                            " zc_out=" + std::to_string(ffx::zero_copy_last_out() ? 1 : 0) +
+                            " zc_out_reason=" + ffx::zero_copy_reason_out() +
+                            " version=" + ffx::selected_version_name());
                     }
-                    fsr2_family_takeover::notify_accumulate_result(true, GetTickCount64());
+                    fb_family_takeover::notify_accumulate_result(true, GetTickCount64());
                     if (st->last_sdk_output != nullptr)
                         st->last_sdk_output->Release();
                     st->last_sdk_output = output_tex;
@@ -8956,7 +8944,7 @@ bool try_fsr2_translation_draw(
                     //   ⚠️ 只挂在**主派发**路径上：repair 路径要求输出已属于本实例（不可能新）；
                     //      reuse 路径可写新缓冲，但它的次数是配对 draw 量级，本批未插桩。
                     //   ⚠️ 只门控**日志输出**：把新输出记进 out_a/out_b（下面的功能代码）不变。
-                    if (g_config.ffx12_single_instance_diag && draw_out_ptr != 0 &&
+                    if (g_config.fb_single_instance_diag && draw_out_ptr != 0 &&
                         st->out_a != draw_out_ptr && st->out_b != draw_out_ptr)
                     {
                         static std::atomic_uint64_t sdk234_output_learn_count { 0 };
@@ -9000,7 +8988,7 @@ bool try_fsr2_translation_draw(
                     // 必须在下面五个 Release 之前——它们是本 draw 内 output 的最后有效窗口。
                     if (output_tex != nullptr)
                     {
-                        fsr2dump::on_dispatch_post(context, output_tex, !dump_dx11on12,
+                        fb_input_dump::on_dispatch_post(context, output_tex, !dump_dx11on12,
                                                    call_params.frame_index, call_params.instance);
                     }
 #endif // DX11FSRBRIDGE_ENABLE_DIAGNOSTICS
@@ -9010,7 +8998,7 @@ bool try_fsr2_translation_draw(
                     if (transparency_tex) transparency_tex->Release();
                     output_tex->Release();
                     return true;
-                } // if (ffx12::dispatch(...))
+                } // if (ffx::dispatch(...))
                 else
                 {
                     // sdk234 dispatch 失败：立即转储失败痕迹（P0-3：rc/阶段记在 sdk_msgs，
@@ -9022,14 +9010,14 @@ bool try_fsr2_translation_draw(
                     if (fc <= 8 || fc % 256 == 0)
                     {
                         std::wstring msgs;
-                        ffx12::get_sdk_messages(msgs);
+                        ffx::get_sdk_messages(msgs);
                         LOG_ERROR(blog::cat::upscale, "ffx12_failed count=" + std::to_string(fc) +
                             " inst=" + hex64(call_params.instance & 0xFFFFFFFFull) +
                             " gen=" + std::to_string(call_gen) +
                             " frame=" + std::to_string(call_params.frame_index) +
                             " render=" + std::to_string(call_params.render_w) + "x" +
                             std::to_string(call_params.render_h) +
-                            " ffx_rc=" + std::to_string(ffx12::last_ffx_dispatch_return_code()) +
+                            " ffx_rc=" + std::to_string(ffx::last_ffx_dispatch_return_code()) +
                             " sdk_msgs=" + (msgs.empty() ? std::string("none") : narrow(msgs)));
                     }
                     invalidate_direct_attempt("DISPATCH_FAILED");
@@ -9038,7 +9026,7 @@ bool try_fsr2_translation_draw(
                     //   - 默认 fail-open（返回 false 走原生回退）⇒ 把 token 放回以便原生回退合成路径叠回。
                     if (sdk_in.overlay_token != 0)
                     {
-                        if (g_config.ffx12_fail_closed)
+                        if (g_config.fb_fail_closed)
                             nameplate_overlay::discard_token(sdk_in.overlay_token);
                         else
                             nameplate_overlay::put_back_token(color_tex, sdk_in.overlay_token);
@@ -9049,7 +9037,7 @@ bool try_fsr2_translation_draw(
                     // fail_closed 桶。两者互斥，保证"每 draw 只落一个桶"（对账行不会重复计数）。
                     // ⚠️ 门控的只是两侧的**计数**；`Ffx12FailClosed` 的分支与 return 值（功能）
                     //   逐字不变。
-                if (g_config.ffx12_fail_closed)
+                if (g_config.fb_fail_closed)
                 {
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                     ++st->acc_fail_closed;
@@ -9119,10 +9107,10 @@ bool try_fsr2_translation_draw(
     // 修复①(b)：P1 单实例接管 + 本进程存在第二个实例时，这条 fail-closed 会连**我们没在
     // 接管的那一路**的累积 draw 一起吞掉（既不派发、也不放行）⇒ 那一路的输出永远没人
     // 产出 ⇒ 视图冻在最后一帧（实机定案："没有任何一步恢复它的原生路径"）。此时放行：
-    // 同一互锁（见 fsr2_family_should_skip_draw）已关闭"跳过预处理 pass"，游戏原生
+    // 同一互锁（见 fb_family_should_skip_draw）已关闭"跳过预处理 pass"，游戏原生
     // FSR2 的输入是完整的 ⇒ 放行产出的是正确原生帧。单实例/全量接管（Ffx12SingleInstance=0）
     // 判据都不成立 ⇒ 原有语义（切断原生 FSR2）逐字保留。
-    if (g_config.ffx12 && il2cpp_callsite::active())
+    if (g_config.fb_upscale && il2cpp_callsite::active())
     {
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
         // ★ T-6 第一道 fail-open gate（SDS §3.3.3 / D9）：NGX 全局放手时放行累积 draw，
@@ -9148,17 +9136,16 @@ bool try_fsr2_translation_draw(
     // 起就在 git 历史中，保留在源文件里只会让这个 1793 行的函数更难读。
     return false; // 旧翻译层停用后直接放行（新架构仅 ffx12 链路）
 }
-#endif
 
-bool fsr2_family_should_skip_draw(ID3D11DeviceContext *context)
+bool fb_family_should_skip_draw(ID3D11DeviceContext *context)
 {
-    if (!g_config.fsr2_family_skip)
+    if (!g_config.fb_family_skip)
         return false;
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
     // ★ T-6 第二道 fail-open gate（SDS §3.3.3 / D9，**主要放手点**）：
     //   NGX 全局放手时关闭「跳过原生 FSR2 3-draw 预处理 pass」的许可。
-    //   本门在 draw 钩子里**每 draw** 调用一次，且物理上取不到 ffx12::g_mutex
-    //   （它在 Ffx12Backend.cpp 的匿名命名空间内、Ffx12Backend.h 里查不到）。
+    //   本门在 draw 钩子里**每 draw** 调用一次，且物理上取不到 ffx::g_mutex
+    //   （它在 FfxBackend.cpp 的匿名命名空间内、FfxBackend.h 里查不到）。
     //   2026-12-20：经 ngx12::route_select_release_all 选路——外部 D3D12 设备已挂载时
     //   只采用 ngx12::should_release_all()，否则采用 ngx::should_release_all()（全局放手
     //   或参数袋不可用）。不碰容器、不取锁；因三个实参在选路前求值，每次最多 5 次原子读
@@ -9190,12 +9177,12 @@ bool fsr2_family_should_skip_draw(ID3D11DeviceContext *context)
     // 说明（诚实记录）：本次改为代码级可数开销消除，帧数收益尚未经无诊断构建 + PresentMon 实测。
     const std::uint64_t current_ps_key = g_on_demand_ps_key.load(std::memory_order_relaxed);
     bool pre_ps_overflow = false;
-    if (fsr2_family_takeover::match_pre_pass_ps(current_ps_key, pre_ps_overflow))
+    if (fb_family_takeover::match_pre_pass_ps(current_ps_key, pre_ps_overflow))
     {
-        return fsr2_family_takeover::should_skip_pre(
-            fsr2_family_takeover::k_pre_hash_1,
+        return fb_family_takeover::should_skip_pre(
+            fb_family_takeover::k_pre_hash_1,
             GetTickCount64(),
-            g_config.fsr2_family_expire_ms);
+            g_config.fb_family_expire_ms);
     }
     if (!pre_ps_overflow)
         return false;
@@ -9228,7 +9215,7 @@ bool fsr2_family_should_skip_draw(ID3D11DeviceContext *context)
         ps->Release();
 
     return hash != 0 &&
-        fsr2_family_takeover::should_skip_pre(hash, GetTickCount64(), g_config.fsr2_family_expire_ms);
+        fb_family_takeover::should_skip_pre(hash, GetTickCount64(), g_config.fb_family_expire_ms);
 }
 
 // FSR2 合成族：draw / draw_indexed 共用的两段逻辑（2026-09-19）
@@ -9245,23 +9232,16 @@ bool fsr2_family_should_skip_draw(ID3D11DeviceContext *context)
 // 原样保留其触发条件（仅 ffx12_probe 且非 release 构建）。
 // FSR2 合成族预处理 pass 跳过判定（仅当上一帧累积 pass 被桥成功替换且未超时）。
 // 返回 true 表示本次 draw 应被跳过。
-bool fsr2_family_skip_gate(ID3D11DeviceContext *context, UINT count, bool indexed)
+bool fb_family_skip_gate(ID3D11DeviceContext *context, UINT count, bool indexed)
 {
-#if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
-    if (count != 3 || !fsr2_family_should_skip_draw(context))
+    if (count != 3 || !fb_family_should_skip_draw(context))
         return false;
     static std::atomic_uint64_t family_skip_log_count { 0 };
     const std::uint64_t log_count = family_skip_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
     if (log_count == 1 || log_count % 1024 == 0)
-        LOG_DEBUG(blog::cat::upscale, "fsr2_family_skip_draw indexed=" + std::to_string(indexed ? 1 : 0) +
-            " total=" + std::to_string(fsr2_family_takeover::skipped_count()));
+        LOG_DEBUG(blog::cat::upscale, "fb_family_skip_draw indexed=" + std::to_string(indexed ? 1 : 0) +
+            " total=" + std::to_string(fb_family_takeover::skipped_count()));
     return true;
-#else
-    (void)context;
-    (void)count;
-    (void)indexed;
-    return false;
-#endif
 }
 
 // 把"本帧翻译层是否处理了该 draw"回报给合成族状态机，并输出前若干次诊断。
@@ -9272,23 +9252,18 @@ bool fsr2_family_skip_gate(ID3D11DeviceContext *context, UINT count, bool indexe
 //   此时记账也无从记起。故保持现状，不改代码。
 void note_family_notify(bool handled, const TargetUpscalerDrawInfo *target_draw_info)
 {
-#if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
-    if (!g_config.fsr2_family_skip || target_draw_info == nullptr)
+    if (!g_config.fb_family_skip || target_draw_info == nullptr)
         return;
     static std::atomic_uint64_t family_notify_count { 0 };
     const std::uint64_t notify_seq = family_notify_count.fetch_add(1, std::memory_order_relaxed);
     if (notify_seq < 16)
-        LOG_DEBUG(blog::cat::upscale, "fsr2_family_notify handled=" + std::to_string(handled ? 1 : 0) +
+        LOG_DEBUG(blog::cat::upscale, "fb_family_notify handled=" + std::to_string(handled ? 1 : 0) +
             " render=" + std::to_string(target_draw_info->render_width) + "x" +
             std::to_string(target_draw_info->render_height) +
             (il2cpp_callsite::active()
                 ? " il2cpp_render_calls=" + std::to_string(il2cpp_callsite::render_call_count())
                 : std::string()));
-    fsr2_family_takeover::notify_accumulate_result(handled, GetTickCount64());
-#else
-    (void)handled;
-    (void)target_draw_info;
-#endif
+    fb_family_takeover::notify_accumulate_result(handled, GetTickCount64());
 }
 
 
@@ -9373,7 +9348,7 @@ void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT in
         }
     }
 #if defined(DX11FSRBRIDGE_RELEASE_RUNTIME) && !defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS) && \
-    !defined(DX11FSRBRIDGE_FINAL_SCENE_PROBE) && defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
+    !defined(DX11FSRBRIDGE_FINAL_SCENE_PROBE)
     // 2026-12-04（CPU 热路径快出口）：无诊断 Release 模式下，全游戏 ~92% 非 3 顶点绘制在
     // draw_entry_filter_admit 拒绝后必然直通原函数（后续 7 处检查均对 count!=3 或 mode==2 为空操作）。
     // 提前尾调用直通，省去 std::optional 构造、多层分支与闭包准备；canary 放行时把结果透传下去，
@@ -9435,9 +9410,8 @@ void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT in
         (index_count == 3) && ngx_dlssg::is_sdr_ui_blit_armed() &&
         ngx_dlssg::on_sdr_blit_pre(context, d3d12_proxy::get_backbuffer_d11_raw());
 #endif
-#if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
     // Phase 1：FSR2 合成族预处理 pass 跳过（仅当上一帧累积 pass 被桥成功替换且未超时）
-    if (fsr2_family_skip_gate(context, index_count, true))
+    if (fb_family_skip_gate(context, index_count, true))
         return;
     // ⚠️ 内省窗口只包住这一次调用（B105）：`perf_inspect_scope` 在出口按情况记
     // "本次耗时"或"未内省 = 0"，两槽样本集合因此恒等。
@@ -9453,7 +9427,6 @@ void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT in
 #endif
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     perf_inspect_scope.stop();
-#endif
 #endif
     // 2026-12-18（NPC 名牌分流）：原生回退兜底合成。
     // 若本帧的 color_tex 上有待合成的 OverlayRT（超分失败/未接管走原生），在原生 draw 执行前
@@ -9496,12 +9469,10 @@ void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT in
             dsv->Release();
     };
 
-#if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
-    const bool fsr2_translation_handled = try_fsr2_translation_draw(context, index_count, target_draw_info);
+    const bool fsr2_translation_handled = try_fb_upscale_draw(context, index_count, target_draw_info);
     note_family_notify(fsr2_translation_handled, target_draw_info ? &*target_draw_info : nullptr);
     if (fsr2_translation_handled)
         return;
-#endif
 
     const bool hudless_capture_this_draw =
         (index_count == 3 &&
@@ -9533,9 +9504,7 @@ void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT in
             d3d12_proxy::capture_hudless_after_draw(context, true);
     }
     // 2026-12-18（NPC 名牌分流）：必须在原生 draw 之后合成，避免被原生 FSR2 输出覆写擦掉。
-#if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
     composite_fallback_if_pending(target_draw_info ? &*target_draw_info : nullptr);
-#endif
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
     if (sdr_blit)
         ngx_dlssg::on_sdr_blit_post(context, d3d12_proxy::get_backbuffer_d11_raw());
@@ -9583,7 +9552,7 @@ void STDMETHODCALLTYPE hooked_draw(ID3D11DeviceContext *context, UINT vertex_cou
         }
     }
 #if defined(DX11FSRBRIDGE_RELEASE_RUNTIME) && !defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS) && \
-    !defined(DX11FSRBRIDGE_FINAL_SCENE_PROBE) && defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
+    !defined(DX11FSRBRIDGE_FINAL_SCENE_PROBE)
     // 2026-12-04（CPU 热路径快出口）：与 hooked_draw_indexed 同构，非 3 顶点被入口过滤器拒绝时
     // 直接尾调用原函数返回；canary 放行时透传结果避免二次过滤。
     perf_probe::DrawEntryAdmit prechecked_admit {};
@@ -9624,9 +9593,8 @@ void STDMETHODCALLTYPE hooked_draw(ID3D11DeviceContext *context, UINT vertex_cou
     if (!hook_logged.load(std::memory_order_relaxed) &&
         !hook_logged.exchange(true, std::memory_order_relaxed))
         LOG_INFO(blog::cat::core, "draw_hook_active");
-#if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
     // Phase 1：FSR2 合成族预处理 pass 跳过（仅当上一帧累积 pass 被桥成功替换且未超时）
-    if (fsr2_family_skip_gate(context, vertex_count, false))
+    if (fb_family_skip_gate(context, vertex_count, false))
         return;
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     perf_inspect_scope.start();
@@ -9641,13 +9609,10 @@ void STDMETHODCALLTYPE hooked_draw(ID3D11DeviceContext *context, UINT vertex_cou
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     perf_inspect_scope.stop();
 #endif
-#endif
-#if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
-    const bool fsr2_translation_handled = try_fsr2_translation_draw(context, vertex_count, target_draw_info);
+    const bool fsr2_translation_handled = try_fb_upscale_draw(context, vertex_count, target_draw_info);
     note_family_notify(fsr2_translation_handled, target_draw_info ? &*target_draw_info : nullptr);
     if (fsr2_translation_handled)
         return;
-#endif
 
     const bool hudless_capture_this_draw =
         (vertex_count == 3 &&
@@ -9677,7 +9642,6 @@ void STDMETHODCALLTYPE hooked_draw(ID3D11DeviceContext *context, UINT vertex_cou
             d3d12_proxy::capture_hudless_after_draw(context, false);
     }
     // 2026-12-18（NPC 名牌分流）：必须在原生 draw 之后合成，避免被原生 FSR2 输出覆写擦掉。
-#if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
     if (g_config.nameplate_overlay_split && target_draw_info)
     {
         ID3D11Texture2D *pending_color = reinterpret_cast<ID3D11Texture2D *>(target_draw_info->color_resource_key);
@@ -9714,7 +9678,6 @@ void STDMETHODCALLTYPE hooked_draw(ID3D11DeviceContext *context, UINT vertex_cou
                 dsv->Release();
         }
     }
-#endif
 }
 
 HRESULT STDMETHODCALLTYPE hooked_map(ID3D11DeviceContext *context, ID3D11Resource *resource, UINT subresource, D3D11_MAP map_type, UINT map_flags, D3D11_MAPPED_SUBRESOURCE *mapped)
@@ -9923,8 +9886,8 @@ void install_context_hooks(ID3D11DeviceContext *context)
     // Release 恒为 on-demand 极简模式：不 patch PSSetShaderResources / PSSetConstantBuffers /
     // RSSetViewports / CopyResource 四个高频透传槽位。
     const bool need_hudless_rtv_hook =
-        g_config.ffx12_frame_gen && g_config.ffx12_frame_gen_hudless &&
-        ffx12::backend() == ffx12::BackendKind::Native;
+        g_config.ffx_frame_gen && g_config.ffx_frame_gen_hudless &&
+        ffx::backend() == ffx::BackendKind::Native;
     const bool need_dlssg_sdr_ui_hooks =
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
         g_config.ngx_dlssg_on;
@@ -9998,7 +9961,7 @@ void install_context_hooks(ID3D11DeviceContext *context)
         {
             LOG_INFO(blog::cat::core, line);
         });
-    ffx12::set_overlay_callbacks(&nameplate_overlay::composite_and_release,
+    ffx::set_overlay_callbacks(&nameplate_overlay::composite_and_release,
                                  &nameplate_overlay::discard_token);
     nameplate_overlay::set_hires_enabled(g_config.nameplate_overlay_hires);
 }
@@ -10038,7 +10001,7 @@ HRESULT STDMETHODCALLTYPE hooked_create_buffer(ID3D11Device *device, const D3D11
 // ---- 输入颜色零拷贝（2026-11-28，L2 #24② Stage 1，opt-in Ffx12ZeroCopy）----
 // 桥这一侧只做一件事：给**游戏自己创建**的颜色纹理注入
 // D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE(0x802)，让
-// Ffx12Backend 能直接 OpenSharedHandle 读取它，从而跳过输入 CopyResource。
+// FfxBackend 能直接 OpenSharedHandle 读取它，从而跳过输入 CopyResource。
 // 为什么不复用后端自己建的 tex_color：那张是后端新建的落地纹理，游戏每帧必须
 // CopyResource 写进去 —— 零拷贝要省掉的正是这次拷贝，所以必须在源头（游戏纹理）上动手。
 
@@ -10388,11 +10351,11 @@ HRESULT STDMETHODCALLTYPE hooked_create_texture_2d(ID3D11Device *device, const D
     const D3D11_TEXTURE2D_DESC *effective_desc = desc;
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
     // 2026-12-24（路线 A 生产化）：仅 NgxMvPrecisionUpgrade=1 且当前后端为 NGX 时，
-    // 将 motion/color 共享池升格为 R16G16B16A16_UNORM；native 后端严禁升格以免影响未改动的 Ffx12Backend。
+    // 将 motion/color 共享池升格为 R16G16B16A16_UNORM；native 后端严禁升格以免影响未改动的 FfxBackend。
     D3D11_TEXTURE2D_DESC mv16_texture_desc {};
     bool mv16_upgraded_attempt = false;
     if (g_config.ngx_mv_precision_upgrade &&
-        ffx12::backend() == ffx12::BackendKind::Ngx &&
+        ffx::backend() == ffx::BackendKind::Ngx &&
         effective_desc != nullptr)
     {
         const mv_precision::TextureCandidateDesc cand {
@@ -10429,10 +10392,10 @@ HRESULT STDMETHODCALLTYPE hooked_create_texture_2d(ID3D11Device *device, const D
     // 加预算上限反而会在 4K 下把每张 33 MB 的额度算进 256 MiB 的输入预算里（两套语义混在一起）。
     D3D11_TEXTURE2D_DESC zc_out_texture_desc {};
     bool zc_out_injected = false;
-    if (g_config.ffx12_zero_copy && effective_desc != nullptr)
+    if (g_config.ffx_zero_copy && effective_desc != nullptr)
     {
         // 注入门禁（2026-11-28）：把「该不该注入」收成一条判据 = 厂商放行 **且** 后端会真的用它。
-        // 为什么还要看后端/模式：后端 zero_copy_enabled() 要求 native + 同步（Ffx12Backend.cpp），
+        // 为什么还要看后端/模式：后端 zero_copy_enabled() 要求 native + 同步（FfxBackend.cpp），
         //   ngx 后端根本不建 D3D12、异步交叠又必须每帧拷回 ⇒ 这两种情况下注入的共享纹理会一直
         //   用不上，白占 VRAM 与共享句柄（日志表现为 zc_mark>0 但 zc_in=0 且原因不是 ok）。
         // 判定必须与「关后端请求位」同源：每进程只判一次、只打一行事件日志，结论落进**粘滞位**
@@ -10466,18 +10429,18 @@ HRESULT STDMETHODCALLTYPE hooked_create_texture_2d(ID3D11Device *device, const D
                 (gate_vendor == k_zc_vendor_nvidia || gate_vendor == k_zc_vendor_amd);
             bool backend_native = false;
             bool async_overlap = false;
-            const bool injectable = ffx12::zero_copy_injectable(backend_native, async_overlap);
+            const bool injectable = ffx::zero_copy_injectable(backend_native, async_overlap);
             const bool inject = vendor_allowed && injectable;
-            const bool req_before = ffx12::zero_copy_requested(); // 判定前的请求位快照（§五.6 口径）
+            const bool req_before = ffx::zero_copy_requested(); // 判定前的请求位快照（§五.6 口径）
             // 输出零拷贝的请求位快照（2026-11-28 Stage 2）：与 zc_req 同理，必须在清位之前读，
             // 否则日志恒 off、看不出「用户其实开了 Ffx12ZeroCopyOutput」。
-            const bool out_req_before = ffx12::zero_copy_output_requested();
+            const bool out_req_before = ffx::zero_copy_output_requested();
             if (!inject)
             {
-                ffx12::set_zero_copy(false);
+                ffx::set_zero_copy(false);
                 // 门禁 deny ⇒ 输出侧注入同样不能发生（它继承同一条厂商/后端/同步判据）：
                 // 一并清请求位，保证「后端请求位 = 桥是否真的会注入」始终同源（§五.1）。
-                ffx12::set_zero_copy_output(false);
+                ffx::set_zero_copy_output(false);
             }
             const char *reason = "ok";
             if (!vendor_allowed && !injectable)
@@ -10553,7 +10516,7 @@ HRESULT STDMETHODCALLTYPE hooked_create_texture_2d(ID3D11Device *device, const D
             // 当作输出 RT 注入」这种同一张纹理被两次改写 desc 的形态。
             // 为什么还要再问一次 zero_copy_output_requested()：门禁 deny 时刚刚（可能由别的线程）
             // 清了请求位，而「桥的注入动作」与「后端请求位」必须同源（§五.1）；门禁 allow 时它是真值。
-            else if (g_config.ffx12_zero_copy_output && ffx12::zero_copy_output_requested() &&
+            else if (g_config.ffx_zero_copy_output && ffx::zero_copy_output_requested() &&
                 zc_output_candidate(*effective_desc, backbuffer_width, backbuffer_height))
             {
                 // ★ 只补共享标志，**绝不动 BindFlags**：UAV 位本来就有（实测 bind=0xA8），
@@ -10789,7 +10752,7 @@ HRESULT STDMETHODCALLTYPE hooked_create_pixel_shader(ID3D11Device *device, const
             g_pixel_shader_info[key] = { bytecode_hash, static_cast<std::size_t>(bytecode_length) };
             // 2026-12-04（CPU 热路径去锁）：在既有锁内同步维护无锁预 pass PS 指针表
             // （命中 4 个预 pass 哈希即登记，同址换非预 pass 时立即清除防误判）。
-            fsr2_family_takeover::note_pixel_shader_created(key, bytecode_hash);
+            fb_family_takeover::note_pixel_shader_created(key, bytecode_hash);
         }
     }
     return hr;
@@ -11133,21 +11096,21 @@ void install_device_hooks(ID3D11Device *device)
 // 开销，异步交叠已在下帧 dispatch 内完成）；上述诊断功能（present_probe / fsr2_runtime_status /
 // tone_map_hdr_backbuffer_to_sdr / final_scene_probe）仅在诊断构建按需启用；发布构建仅由下方
 // NgxReflex（2026-12-23 起默认 on）按需启用。
-// 2026-12-20（NgxReflex Phase 1）：NgxReflex=on/boost 且 ffx12::backend()==Ngx 时也启用 Present
+// 2026-12-20（NgxReflex Phase 1）：NgxReflex=on/boost 且 ffx::backend()==Ngx 时也启用 Present
 // 钩子（发 Reflex 延迟标记与 NvAPI_D3D_Sleep）；off 或非 Ngx 后端仍为 false。
 bool swapchain_present_hook_needed()
 {
-    if (g_config.ffx12_present_probe)
+    if (g_config.fb_present_probe)
         return true;
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
-    if (ffx12::backend() == ffx12::BackendKind::Ngx && ngx_reflex::requested())
+    if (ffx::backend() == ffx::BackendKind::Ngx && ngx_reflex::requested())
         return true;
 #endif
     // 2026-12-25（Feat #1）：纯 D3D11 回退路径（未走 D3D12 代理/FG）且存在 AMD DX11 驱动扩展时，
     // 启用 Present 钩子在 Present 后驱动侧插入 Anti-Lag 2 同步延时。
-    if (g_config.ffx12_antilag2 &&
-        ffx12::backend() == ffx12::BackendKind::Native &&
-        !g_config.ffx12_frame_gen && !g_config.ffx12_d3d12_swapchain &&
+    if (g_config.ffx_antilag2 &&
+        ffx::backend() == ffx::BackendKind::Native &&
+        !g_config.ffx_frame_gen && !g_config.fb_d3d12_swapchain &&
         GetModuleHandleA("amdxx64.dll") != nullptr)
         return true;
     return false;
@@ -11157,13 +11120,13 @@ bool swapchain_control_hook_needed()
 {
     // Ngx 后端需要重读后缓冲格式（G10 判据依赖 BufferDesc.Format），FFX PQ 链也需要在
     // 8-bit SDR 后缓冲重建时清零 HDR10 门控。
-    return ffx12::pq_chain() || ffx12::backend() == ffx12::BackendKind::Ngx;
+    return ffx::pq_chain() || ffx::backend() == ffx::BackendKind::Ngx;
 }
 
 bool swapchain_color_hook_needed()
 {
     // Ngx 后端与 FFX PQ 链需要读 swapchain 的 color space 来判定真实 HDR10 状态。
-    return ffx12::backend() == ffx12::BackendKind::Ngx || ffx12::pq_chain();
+    return ffx::backend() == ffx::BackendKind::Ngx || ffx::pq_chain();
 }
 
 bool swapchain_hook_needed()
@@ -11272,7 +11235,7 @@ void install_swapchain_hooks(IDXGISwapChain *swapchain)
         if (SUCCEEDED(swapchain->GetDesc(&desc)))
         {
             if (is_sdr_8bit_swapchain_format(desc.BufferDesc.Format))
-                ffx12::set_swapchain_hdr(false);
+                ffx::set_swapchain_hdr(false);
             LOG_DEBUG(blog::cat::hook, "dxgi_color_hooks_active swapchain=" +
                 hex64(reinterpret_cast<std::uintptr_t>(hook_instance)) +
                 " format=" + describe_dxgi_format(desc.BufferDesc.Format) +
@@ -11793,7 +11756,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
     // 触发条件：Ffx12D3D12SwapChain=1、Ffx12FrameGen=1 或 NgxDlssg=on（即使 Ffx12D3D12SwapChain=0）。
     // 仅对 D3D11 游戏设备生效；失败按策略回退普通代理或原生 CreateSwapChainForHwnd（fail-open）。
     const bool want_proxy =
-        (g_config.ffx12_d3d12_swapchain || g_config.ffx12_frame_gen ||
+        (g_config.fb_d3d12_swapchain || g_config.ffx_frame_gen ||
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
          g_config.ngx_dlssg_on ||
 #endif
@@ -11810,7 +11773,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             d3d12_proxy::CreateCallbacks cb {};
             cb.log = [](const std::string &line) { LOG_INFO(blog::cat::core, line); };
             cb.on_hdr = [](bool hdr10) {
-                ffx12::set_swapchain_hdr(hdr10);
+                ffx::set_swapchain_hdr(hdr10);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
                 ngx::set_swapchain_hdr(hdr10);
                 ngx12::set_swapchain_hdr(hdr10);
@@ -11822,8 +11785,8 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             // 2026-12-21：代理销毁回调统一由 cb.on_destroy 负责（Streamline 与普通代理均触发），
             // 避免共享外部 D3D12 设备在代理销毁后仍指向已释放设备（含 FFX 与 NGX 两处引用）。
             cb.on_destroy = []() {
-                ffx12::set_fg_frame_export_callback(nullptr);
-                ffx12::set_external_d3d12_device(nullptr);
+                ffx::set_fg_frame_export_callback(nullptr);
+                ffx::set_external_d3d12_device(nullptr);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
                 ngx12::set_external_d3d12_device(nullptr);
 #endif
@@ -11832,7 +11795,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             // 回调均锁外调用，代理路径直接传入 D3D12 设备供 NVAPI/fakenvapi 绑定。
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
             cb.on_sync_present_pre = [](void *proxy, ID3D12Device *d12_dev) {
-                if (ffx12::backend() == ffx12::BackendKind::Ngx)
+                if (ffx::backend() == ffx::BackendKind::Ngx)
                     ngx_reflex::on_present_pre(proxy, d12_dev);
             };
 #endif
@@ -11844,7 +11807,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                 if (SUCCEEDED(static_cast<HRESULT>(present_hr)))
                     g_p1_present_epoch.fetch_add(1, std::memory_order_relaxed);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
-                if (ffx12::backend() == ffx12::BackendKind::Ngx)
+                if (ffx::backend() == ffx::BackendKind::Ngx)
                     ngx_reflex::on_present_post(proxy, present_hr);
 #else
                 (void)proxy;
@@ -11852,12 +11815,12 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             };
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
             cb.on_sync_resize = [](void *proxy) {
-                if (ffx12::backend() == ffx12::BackendKind::Ngx)
+                if (ffx::backend() == ffx::BackendKind::Ngx)
                     ngx_reflex::on_resize(proxy);
             };
 #endif
             bool dlssg_streamline_allowed = false;
-            // 2026-12-21：无条件幂等落位后端选择（Ffx12Backend=auto 时按适配器决定），
+            // 2026-12-21：无条件幂等落位后端选择（FfxBackend=auto 时按适配器决定），
             // 供下方后端专属帧生成路由（NGX=DLSS-G / native=FSRFG）判断。
             route_from_d3d11_device(d11_dev);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
@@ -11869,21 +11832,21 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             }
 #endif
             // 2026-12-21：默认情况下 NGX 后端帧生成只走 DLSS-G，FFX（native）超分后端只走 FSRFG。
-            const bool backend_is_native = (ffx12::backend() == ffx12::BackendKind::Native);
+            const bool backend_is_native = (ffx::backend() == ffx::BackendKind::Native);
             const bool reshade_present =
                 detect_reshade_for_factory_hook(original_create_swap_chain_for_hwnd);
             const bool want_fg =
-                g_config.ffx12_frame_gen && backend_is_native && !dlssg_streamline_allowed;
-            if (g_config.ffx12_frame_gen && !backend_is_native && !dlssg_streamline_allowed)
-                LOG_INFO(blog::cat::core, "ffx12_frame_gen skipped reason=ngx_backend");
+                g_config.ffx_frame_gen && backend_is_native && !dlssg_streamline_allowed;
+            if (g_config.ffx_frame_gen && !backend_is_native && !dlssg_streamline_allowed)
+                LOG_INFO(blog::cat::core, "ffx_frame_gen skipped reason=ngx_backend");
             const bool opti_fsrfg_input = want_fg && optiscaler_fg_input_is_fsrfg();
             cb.enable_frame_gen = want_fg;
-            cb.enable_hudless = want_fg && g_config.ffx12_frame_gen_hudless;
-            cb.enable_separate_ui = want_fg && g_config.ffx12_frame_gen_hudless && !opti_fsrfg_input;
+            cb.enable_hudless = want_fg && g_config.ffx_frame_gen_hudless;
+            cb.enable_separate_ui = want_fg && g_config.ffx_frame_gen_hudless && !opti_fsrfg_input;
             // 2026-12-25（Feat #1）：AMD Anti-Lag 2（仅 native 后端且非 Streamline 时启用；
             // 与 NgxReflex 互斥于后端，不会重复挂接）。
-            cb.enable_antilag2 = g_config.ffx12_antilag2 && backend_is_native && !dlssg_streamline_allowed;
-            cb.antilag2_max_fps = g_config.ffx12_antilag2_max_fps;
+            cb.enable_antilag2 = g_config.ffx_antilag2 && backend_is_native && !dlssg_streamline_allowed;
+            cb.antilag2_max_fps = g_config.ffx_antilag2_max_fps;
             cb.bypass_reshade_d3d12 = (!dlssg_streamline_allowed && reshade_present);
             if (opti_fsrfg_input)
                 LOG_INFO(blog::cat::core, "d3d12_proxy_fg optiscaler_fsrfg_input=1 ui_sep=0 mode=hudless_color");
@@ -11971,7 +11934,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                         static_cast<IDXGISwapChain1 *>(res.proxy_swapchain));
                     if (res.d12_device != nullptr)
                     {
-                        ffx12::set_external_d3d12_device(res.d12_device);
+                        ffx::set_external_d3d12_device(res.d12_device);
                         ngx12::set_external_d3d12_device(res.d12_device);
                         res.d12_device->Release();
                         res.d12_device = nullptr;
@@ -11996,7 +11959,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                              "d3d12_swapchain_proxy failed hr=" +
                                  hex64(static_cast<std::uint32_t>(proxy_hr)) +
                                  " streamline=1 fallback=" +
-                                 (g_config.ffx12_d3d12_swapchain ? "plain_proxy" : "native_d3d11"));
+                                 (g_config.fb_d3d12_swapchain ? "plain_proxy" : "native_d3d11"));
                     // Streamline 建链失败 fail-open：绝不调 on_swapchain_created/set_yielded；
                     // 清空 Streamline 钩子；若 Ffx12D3D12SwapChain=1 则走下方普通代理重试，
                     // 否则回落原生 D3D11 并关闭共享输入请求。
@@ -12005,7 +11968,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                 }
             }
 #endif
-            if (!handled_proxy && (g_config.ffx12_d3d12_swapchain || want_fg))
+            if (!handled_proxy && (g_config.fb_d3d12_swapchain || want_fg))
             {
                 // 普通非 Streamline 代理（既有路径，或 Streamline 失败/预检拒绝后的重试）。
                 d3d12_proxy::CreateResult res {};
@@ -12020,7 +11983,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                 {
                     if (res.d12_device != nullptr)
                     {
-                        ffx12::set_external_d3d12_device(res.d12_device);
+                        ffx::set_external_d3d12_device(res.d12_device);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
                         ngx12::set_external_d3d12_device(res.d12_device);
 #endif
@@ -12030,10 +11993,10 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                     if (want_fg && d3d12_proxy::is_frame_gen_active())
                     {
                         // 2026-12-24（Perf #8）：Perf #3 已移除每帧 4K HUDLess 采集，
-                        // Ffx12Backend 已恢复 pending_fg_export + target_fg_map 异步相位对齐与
+                        // FfxBackend 已恢复 pending_fg_export + target_fg_map 异步相位对齐与
                         // 8 槽 FG 环；不再强制同步超分，让实机 ini 的 Ffx12AsyncUpscale（默认 1）
                         // 与 Ffx12ComputeQueue（默认 1）生效（对齐 7645280 异步超分路径）。
-                        ffx12::set_fg_frame_export_callback([](const ffx12::FgSharedFrameExport &ex) {
+                        ffx::set_fg_frame_export_callback([](const ffx::FgSharedFrameExport &ex) {
                             d3d12_proxy::FgFrameData fd {};
                             fd.depth = ex.depth;
                             fd.motion_vectors = ex.motion_vectors;
@@ -12065,7 +12028,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                     }
                     else
                     {
-                        ffx12::set_fg_frame_export_callback(nullptr);
+                        ffx::set_fg_frame_export_callback(nullptr);
                     }
                     IDXGISwapChain1 *out_sc = res.proxy_swapchain;
                     if (reshade_present)
@@ -12138,9 +12101,7 @@ void on_module_activity(const char *source, HMODULE module)
 
     install_create_hooks_for_loaded_modules();
     install_loader_hooks_for_loaded_modules();
-#if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
     // 旧 FSR2 shim 查询日志已移除（旧 OptiScaler 接入）。
-#endif
 }
 
 HMODULE WINAPI hooked_load_library_a(LPCSTR file_name)
@@ -12250,8 +12211,8 @@ static void record_adapter_info(std::uint32_t vendor, std::uint32_t device_id, c
     std::snprintf(vendor_hex, sizeof(vendor_hex), "0x%04X", vendor);
     const std::string vendor_label = vendor_hex;
     const std::string gpu_name = narrow(desc.c_str());
-    const std::string sdk_path = narrow(g_config.ffx12_dll_path.c_str());
-    // Ffx12Backend=auto 的落位点：这里刚拿到 vendor / device id / 描述，且本函数由
+    const std::string sdk_path = narrow(g_config.ffx_dll_path.c_str());
+    // FfxBackend=auto 的落位点：这里刚拿到 vendor / device id / 描述，且本函数由
     // route_from_d3d11_device 在**设备创建 hook 内**调用，早于同一 hook 里
     // swapchain_hook_needed() 的求值（Dx11FsrBridge.cpp:14931 早于 :14937）——
     // 因此落位结果能被交换链钩子的谓词立刻看到。
@@ -12261,7 +12222,7 @@ static void record_adapter_info(std::uint32_t vendor, std::uint32_t device_id, c
     //   赶不上快照发布（发布时 note 还没算出来）。故本函数现在的顺序是：
     //     ① 抢发布权（g_route_applied 的 exchange **返回 false** 者才继续；返回 true 说明别人先到）
     //     ② 锁外做全部重活：narrow / snprintf / resolve_backend_auto（内含
-    //        ffx12::set_backend() 与日志）—— 都不持锁
+    //        ffx::set_backend() 与日志）—— 都不持锁
     //     ③ 锁内只做「判重 + 构造 + 发布」三件事
     //   g_route_applied 必须先于发布置位：否则两个线程会各自判重失败、各发布一份。
     //   抢输的线程直接返回（旧行为：第二个适配器不改后端、不覆盖摘要）。
@@ -12280,7 +12241,7 @@ static void record_adapter_info(std::uint32_t vendor, std::uint32_t device_id, c
         resolve_backend_auto(vendor, device_id, desc, vendor_label, auto_want_ngx, auto_resolved);
     bool published = false;
     {
-        // 锁内只做「判重 + 构造 + 发布」三件事：不含日志、不含 ffx12::set_backend()
+        // 锁内只做「判重 + 构造 + 发布」三件事：不含日志、不含 ffx::set_backend()
         // （§二.4：不在持锁期间做 I/O）。
         // ⚠️ 2026-11-14（专项审查：早退绕过副作用）：**本块内不得 return**。
         //   原实现在判重命中与分配失败两处直接 return，而副作用（set_backend + 日志）在锁外
@@ -12316,19 +12277,19 @@ static void record_adapter_info(std::uint32_t vendor, std::uint32_t device_id, c
     // ★ 2026-11-14（回归修复）：**只有真的落位了才执行副作用**。
     //   resolve_backend_auto 在「未写 auto」「vendor==0」「别人已落位」三种情况下直接返回，
     //   此时 auto_want_ngx 是初始的 false —— 无条件 set_backend(false) 会把 ini 里显式写的
-    //   Ffx12Backend=ngx 覆盖成 native（实测：日志里 2 秒内 ngx → native，DLSS 全程未启用）。
+    //   FfxBackend=ngx 覆盖成 native（实测：日志里 2 秒内 ngx → native，DLSS 全程未启用）。
     //   注意：只要 auto_resolved 为真就必须执行，**与 published 无关** —— 落位与摘要发布是
     //   两件事，摘要缺失（分配失败）不该连带丢掉落位。
     if (auto_resolved)
         apply_backend_auto_result(auto_want_ngx, backend_auto_note);
 }
 
-// Ffx12Backend=auto：按显卡型号落位后端（用户口径：RTX -> ngx，非 RTX -> native）。
+// FfxBackend=auto：按显卡型号落位后端（用户口径：RTX -> ngx，非 RTX -> native）。
 //
 // 为什么判据只看型号、不看 NGX 运行时是否就绪：
 //   · 判据的唯一来源是适配器（这里），而 NGX 可用性要等设备创建后才能问（ensure_init）；
 //   · 预判为 ngx 但 NGX 初始化失败时，dispatch 逐帧 fail-open 交回游戏原生路径
-//     （Ffx12Backend.cpp:2956 -> Dx11FsrBridge.cpp:13254），最坏只是没超分，不会崩、不会黑屏；
+//     （FfxBackend.cpp:2956 -> Dx11FsrBridge.cpp:13254），最坏只是没超分，不会崩、不会黑屏；
 //   · 反过来（预判 native 但机器其实能跑 NGX）只会少一条画质更好的路径，也一样安全。
 //   ⇒ 判错的两个方向都可恢复，故不在配置期引入"探测 NGX 运行时"的重复逻辑
 //     （那会与 ngx::ensure_init 形成两套口径，见 AGENTS.md §五.1 判据单一来源）。
@@ -12339,7 +12300,7 @@ static std::string resolve_backend_auto(std::uint32_t vendor, std::uint32_t devi
                                         bool &want_ngx_out, bool &resolved_out)
 {
     // 2026-11-14（回归：DLSS 全程未启用）：本函数有两条**提前返回**路径，而调用方会无条件
-    //   执行副作用（set_backend + 日志）。Ffx12Backend 显式写 ngx 时 g_backend_auto_requested
+    //   执行副作用（set_backend + 日志）。FfxBackend 显式写 ngx 时 g_backend_auto_requested
     //   为 false ⇒ 这里立即返回、want_ngx_out 保持 false ⇒ 调用方把 ngx 覆盖成 native。
     //   ⇒ 增加 resolved_out 明确告诉调用方「本次是否真的落位了」，未落位就不得执行副作用。
     want_ngx_out = false;
@@ -12380,8 +12341,8 @@ static std::string resolve_backend_auto(std::uint32_t vendor, std::uint32_t devi
 static void apply_backend_auto_result(bool want_ngx, const std::string &note)
 {
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
-    ffx12::set_backend(want_ngx ? ffx12::BackendKind::Ngx : ffx12::BackendKind::Native);
-    LOG_INFO(blog::cat::config, std::string(ffx12::backend() == ffx12::BackendKind::Ngx
+    ffx::set_backend(want_ngx ? ffx::BackendKind::Ngx : ffx::BackendKind::Native);
+    LOG_INFO(blog::cat::config, std::string(ffx::backend() == ffx::BackendKind::Ngx
                                                ? "ngx_core backend=ngx "
                                                : "ngx_core backend=native ") +
         note + single_instance_log_suffix());
@@ -12428,13 +12389,13 @@ static void route_from_d3d11_device(ID3D11Device *d3d11_device)
 // ---------------------------------------------------------------------------
 // il2cpp 特征识别结果缓存（每个进程只算一次）
 //
-// 为什么需要缓存：`detect_ffx12_method_rvas()` 要遍历 .rdata/.data（本机实测约 62 MB
+// 为什么需要缓存：`detect_fb_method_rvas()` 要遍历 .rdata/.data（本机实测约 62 MB
 // → 约 780 万个 u64）后再排序去重，一次性开销不可忽略；而现在有**两个**功能需要
 // 同一个相机锚点（il2cpp 调用点钩子、TransparentJitter 修复），各算一次等于把启动
 // 开销翻倍。
 //
 // 为什么两个功能**互不依赖**：只开 `TransparentJitter` 时也必须能工作 ——
-// 若把它塞进 `if (g_config.fsr2_il2cpp_hook)` 里，就会出现"ini 里设了没用"的
+// 若把它塞进 `if (g_config.fb_il2cpp_hook)` 里，就会出现"ini 里设了没用"的
 // 静默失效。
 // ---------------------------------------------------------------------------
 struct Il2CppRvaCache
@@ -12455,7 +12416,7 @@ Il2CppRvaCache il2cpp_rva_cache()
         return s_cache;
     const std::uint64_t base = reinterpret_cast<std::uint64_t>(GetModuleHandleW(nullptr));
     il2cpp_callsite::SemanticCallsite detected {};
-    if (il2cpp_callsite::detect_ffx12_callsite(base, detected))
+    if (il2cpp_callsite::detect_fb_callsite(base, detected))
     {
         s_cache.detected = true;
         s_cache.callsite = detected;
@@ -12463,12 +12424,12 @@ Il2CppRvaCache il2cpp_rva_cache()
     return s_cache;
 }
 
-std::uint32_t provide_fsr2_render_rva()
+std::uint32_t provide_fb_render_rva()
 {
     const Il2CppRvaCache cache = il2cpp_rva_cache();
     if (cache.detected && cache.callsite.render_rva != 0)
         return cache.callsite.render_rva;
-    return g_config.fsr2_il2cpp_render_rva;
+    return g_config.fb_il2cpp_render_rva;
 }
 
 // 主模块的 SizeOfImage（候选目标越界检查用）。失败返回 0（调用方据此拒绝安装）。
@@ -12605,7 +12566,7 @@ void perf_probe_log(const char *line)
 
 // 2026-12-19（1.0/超采样最小验证）：仅在 FFX_FSR2::Render 的尺寸四元组变化时记录一行，
 // 用于确认原生 1.0 与 1.1–1.5 下游戏是否仍调用 FFX_FSR2::Render 及传入的 render/display 尺寸。
-void on_il2cpp_fsr2_size_change(std::uint64_t instance,
+void on_il2cpp_upscale_size_change(std::uint64_t instance,
                                 std::uint32_t render_w, std::uint32_t render_h,
                                 std::uint32_t display_w, std::uint32_t display_h,
                                 std::uint64_t render_calls)
@@ -12942,7 +12903,7 @@ void initialize()
     // hook（LdrLoadDll 按名合并）拿到桥的模块 → 识别。
     // 本模块 attach 阶段 OptiScaler 尚未注入其 loader hook，此时 LoadLibrary 不被劫持。
     {
-        ffx12::preload(g_config.ffx12_dll_path.c_str()); // 唯一标准名 = 默认 provider
+        ffx::preload(g_config.ffx_dll_path.c_str()); // 唯一标准名 = 默认 provider
     }
 
     // 日志器初始化（替代旧的 reset_log 直接截断文件）：由日志器统一管理
@@ -12972,9 +12933,9 @@ void initialize()
             LOG_WARN(blog::cat::config, warning);
         g_config.logging.pending_warnings.clear();
         // 后端选择状态行（SDS §3.13.2 第 2 条）：在 logger 起来 + 告警回放之后，
-        // 按已生效的 ffx12::backend() **恰输出一条**，两种模式都可取证。
+        // 按已生效的 ffx::backend() **恰输出一条**，两种模式都可取证。
         // 走 blog::cat::config 并在日志器初始化之后，故不依赖 NGX 编译开关或 ensure_init。
-        // Ffx12Backend=auto 在这一行必然还是 pending（设备尚未创建 ⇒ 适配器信息未到），
+        // FfxBackend=auto 在这一行必然还是 pending（设备尚未创建 ⇒ 适配器信息未到），
         // 故追加 auto=pending；落位时 resolve_backend_auto() 会再打一条同格式行
         // （ngx_core backend=… auto=… vendor=… gpu="…"）——两条成对出现，可直接当验收判据。
         // 2026-11-14（见 RouteSnapshot 注释）：resolved 改原子后这里用 acquire 读，
@@ -12984,7 +12945,7 @@ void initialize()
                 ? " auto=pending"
                 : "";
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
-        LOG_INFO(blog::cat::config, std::string(ffx12::backend() == ffx12::BackendKind::Ngx
+        LOG_INFO(blog::cat::config, std::string(ffx::backend() == ffx::BackendKind::Ngx
                                                    ? "ngx_core backend=ngx"
                                                    : "ngx_core backend=native") +
             auto_suffix + single_instance_log_suffix());
@@ -13016,7 +12977,6 @@ void initialize()
         install_render_scale_cap_unlock(reinterpret_cast<std::uint64_t>(GetModuleHandleW(nullptr)));
     else
         LOG_INFO(blog::cat::hook, "render_scale_cap_unlock disabled_by_ini");
-#if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
     // 2026-12-22（安装顺序修复）：延迟 install_camera 到 transparent_jitter::install 之后，
     // 避免先改写 camera_rva 序言导致 camera_prologue_mismatch。
     bool deferred_cam_hook_ready = false;
@@ -13029,16 +12989,16 @@ void initialize()
     il2cpp_callsite::NativeCameraOffsets pre_cam_offsets {};
     bool pre_cam_extract_ok = false;
     // FSR2 GetProcAddress shim（旧 OptiScaler 接入）已移除。
-    if (g_config.fsr2_il2cpp_hook)
+    if (g_config.fb_il2cpp_hook)
     {
         il2cpp_callsite::Config hook_cfg;
-        hook_cfg.skip_render = g_config.fsr2_il2cpp_skip_render;
-        hook_cfg.render_rva = g_config.fsr2_il2cpp_render_rva;
-        hook_cfg.update_cmd_buffer_rva = g_config.fsr2_il2cpp_ucb_rva;
+        hook_cfg.skip_render = g_config.fb_il2cpp_skip_render;
+        hook_cfg.render_rva = g_config.fb_il2cpp_render_rva;
+        hook_cfg.update_cmd_buffer_rva = g_config.fb_il2cpp_ucb_rva;
         hook_cfg.capture_camera = false;
-        hook_cfg.camera_rva = g_config.ffx12_camera_rva;
+        hook_cfg.camera_rva = g_config.fb_camera_rva;
         hook_cfg.capture_projection = false;
-        hook_cfg.projection_setter_rva = g_config.ffx12_projection_setter_rva;
+        hook_cfg.projection_setter_rva = g_config.fb_projection_setter_rva;
         const std::uint64_t exe_base = reinterpret_cast<std::uint64_t>(GetModuleHandleW(nullptr));
         // 特征识别优先（不依赖硬编码 RVA——国服/国际服/版本更新通用）。
         // 结果走可重试缓存：TransparentJitter 与 RenderScaleMenu 共用同一锚点。
@@ -13061,13 +13021,13 @@ void initialize()
                 " display_size=" + hex64(detected.callsite.offsets.display_size));
         }
         const char *install_reason = nullptr;
-        il2cpp_callsite::set_size_change_callback(&on_il2cpp_fsr2_size_change);
+        il2cpp_callsite::set_size_change_callback(&on_il2cpp_upscale_size_change);
         if (il2cpp_callsite::install(exe_base, hook_cfg, &install_reason))
         {
             il2cpp_callsite::FieldOffsets active_off {};
             il2cpp_callsite::active_offsets(active_off);
-            LOG_INFO(blog::cat::hook, "fsr2_il2cpp_hook_installed mode=" +
-                (g_config.fsr2_il2cpp_skip_render ? std::string("skip") : std::string("observe")) +
+            LOG_INFO(blog::cat::hook, "fb_il2cpp_hook_installed mode=" +
+                (g_config.fb_il2cpp_skip_render ? std::string("skip") : std::string("observe")) +
                 " render_va=" + hex64(exe_base + hook_cfg.render_rva) +
                 " layout=semantic jitter=" + hex64(active_off.jitter) +
                 " frame_index=" + hex64(active_off.frame_index) +
@@ -13079,9 +13039,9 @@ void initialize()
             // ⚠️ 2026-09-23：如实带上**失败原因**。此前只有"失败了"，
             // 分不清 RVA 为 0（配置）/ 序言不匹配（游戏更新）/ 分配失败（资源）——
             // 三者处置完全不同，缺了这句就只能靠猜。
-            LOG_ERROR(blog::cat::hook, "fsr2_il2cpp_hook_failed render_rva=" + hex64(hook_cfg.render_rva) +
+            LOG_ERROR(blog::cat::hook, "fb_il2cpp_hook_failed render_rva=" + hex64(hook_cfg.render_rva) +
                 " reason=" + (install_reason != nullptr ? std::string(install_reason) : std::string("unknown")) +
-                " skip=" + std::to_string(g_config.fsr2_il2cpp_skip_render ? 1 : 0) +
+                " skip=" + std::to_string(g_config.fb_il2cpp_skip_render ? 1 : 0) +
                 " fallback=draw_family_skip");
             // RVA 自动识别诊断：扫描 render/ucb 序言配对候选（国际服/版本更新偏移对齐）
             const auto candidates = il2cpp_callsite::scan_render_candidates(
@@ -13099,8 +13059,8 @@ void initialize()
         deferred_cam_exe_base = exe_base;
         deferred_cam_hook_cfg = hook_cfg;
         // 2026-12-23（相机偏移提取顺序）：与下方 dlssg_camera_wanted 共用同一谓词，在任何跳板补丁安装前预提取原生相机偏移。
-        const bool dlssg_camera_wanted_pre = g_config.ffx12_frame_gen ||
-            (g_config.ffx12 && ffx12::backend() == ffx12::BackendKind::Native)
+        const bool dlssg_camera_wanted_pre = g_config.ffx_frame_gen ||
+            (g_config.fb_upscale && ffx::backend() == ffx::BackendKind::Native)
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
             || g_config.ngx_dlssg_on
 #endif
@@ -13111,9 +13071,9 @@ void initialize()
                 exe_base, hook_cfg.camera_rva, hook_cfg.projection_setter_rva, pre_cam_offsets);
         }
         // 2026-12-21：Ffx12FrameGen=1 隐含启用 D3D12 代理，不再要求同时设 Ffx12D3D12SwapChain=1；
-        // 显式 Ffx12Backend=ngx 时跳过 FSRFG 专用的 proj_setter 钩子。
+        // 显式 FfxBackend=ngx 时跳过 FSRFG 专用的 proj_setter 钩子。
         const bool want_proj_for_fg =
-            g_config.ffx12_frame_gen && (ffx12::backend() == ffx12::BackendKind::Native);
+            g_config.ffx_frame_gen && (ffx::backend() == ffx::BackendKind::Native);
         if (want_proj_for_fg)
         {
             if (il2cpp_callsite::install_projection_setter(exe_base, hook_cfg))
@@ -13147,7 +13107,6 @@ void initialize()
             }
         }
     }
-#endif
     // ---- 透明队列抖动修复（TransparentJitter，默认 1 = 修复生效）----
     //
     // ⚠️ 刻意放在 `DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL` **之外**：
@@ -13173,7 +13132,7 @@ void initialize()
         jitter_cfg.force = true;
         jitter_cfg.camera_rva = jitter_detected.detected
             ? jitter_detected.callsite.camera_rva
-            : g_config.ffx12_camera_rva;
+            : g_config.fb_camera_rva;
         jitter_cfg.image_size = main_module_image_size();
         jitter_cfg.anchor_source = jitter_detected.detected ? "feature" : "config";
         // 2026-11-23（诊断探针）：注册前后各一条 —— 把"注册动作执行过"与"注册之后 sink 确实非空"
@@ -13213,13 +13172,12 @@ void initialize()
         // 用户**明确**关掉了修复：说清楚回退到了游戏原行为，不留静默。
         LOG_INFO(blog::cat::hook, "transparent_jitter_disabled key=TransparentJitter=0 fallback=game_default");
     }
-#if defined(DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL)
-    if (deferred_cam_hook_ready && g_config.fsr2_il2cpp_hook)
+    if (deferred_cam_hook_ready && g_config.fb_il2cpp_hook)
     {
         // 2026-12-23（MLFI 4.0.2 相机去量化 / 超分 P1）：Ffx12FrameGen=1 及 native 纯超分路径均安装原生相机钩子，
         // 使超分器（`ffxDispatch` 前置 MV 去量化）与 FFX-FG 都能取得逐实例 NativeCameraSnapshot，避免退回到无精度旧位姿。
-        bool dlssg_camera_wanted = g_config.ffx12_frame_gen ||
-            (g_config.ffx12 && ffx12::backend() == ffx12::BackendKind::Native);
+        bool dlssg_camera_wanted = g_config.ffx_frame_gen ||
+            (g_config.fb_upscale && ffx::backend() == ffx::BackendKind::Native);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
         dlssg_camera_wanted = dlssg_camera_wanted || g_config.ngx_dlssg_on;
 #endif
@@ -13249,7 +13207,6 @@ void initialize()
                 " hook_ok=" + std::to_string(hook_ok ? 1 : 0));
         }
     }
-#endif
 
     // ---- 【诊断】分段性能探针（PerfProbe，默认 0 = 关）----
     // 关时 `enabled()` 为 false ⇒ 所有埋点只剩一次 relaxed 原子读（纳秒级、可忽略）。
@@ -13295,8 +13252,8 @@ void initialize_once()
 // ---------------------------------------------------------------------------
 // 进程退出时的最终停机（由 atexit 调用）
 //
-// ⚠️ **不要在这里调用 ffx12::shutdown()** —— 这是"游戏窗口关了、进程不退出"的根因，
-// 也是相对基线版本的回归（基线从不调用 ffx12::shutdown）。
+// ⚠️ **不要在这里调用 ffx::shutdown()** —— 这是"游戏窗口关了、进程不退出"的根因，
+// 也是相对基线版本的回归（基线从不调用 ffx::shutdown）。
 //
 // 逐步标记实测（2026-09-18）：
 //   [SHUTDOWN] final_shutdown_begin
@@ -13354,7 +13311,7 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         initialize_once();
         if (g_active)
             initialize_render_scale_menu(module, &log_line, g_config.render_scale_menu,
-                                         &provide_fsr2_render_rva, &g_config.render_scale_scales);
+                                         &provide_fb_render_rva, &g_config.render_scale_scales);
         // 注册到 CRT 退出流程：进程正常退出时在这里做真正的资源释放。
         // 注册失败不致命（退化为"交给 OS 回收"，与旧行为一致）。
         std::atexit(&final_shutdown);
@@ -13382,7 +13339,7 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         // 而渲染线程可能正持该锁卡在 GPU fence 等待上（dispatch 全程持锁）。
         if (reserved != nullptr)
         {
-            ffx12::set_process_exiting();
+            ffx::set_process_exiting();
             // 2026-12-24（Fix #10B）：退出期 Detach 名牌叠加全局 D3D11 ComPtr，避免 CRT 静态析构访问已销毁对象。
             nameplate_overlay::shutdown_on_detach();
             d3d12_proxy::detach_on_process_exit();

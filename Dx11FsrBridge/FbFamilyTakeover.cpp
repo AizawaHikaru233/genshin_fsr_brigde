@@ -1,10 +1,10 @@
-#include "Fsr2FamilyTakeover.h"
+#include "FbFamilyTakeover.h"
 
 #include <array>
 #include <atomic>
 #include <cstdint>
 
-namespace fsr2_family_takeover
+namespace fb_family_takeover
 {
 namespace
 {
@@ -427,4 +427,4 @@ JitterFreshness classify_jitter_freshness(float current_x, float current_y,
     return out;
 }
 #endif // DX11FSRBRIDGE_ENABLE_DIAGNOSTICS（只喂日志：共享几何输入分类 + 抖动新鲜度）
-} // namespace fsr2_family_takeover
+} // namespace fb_family_takeover
