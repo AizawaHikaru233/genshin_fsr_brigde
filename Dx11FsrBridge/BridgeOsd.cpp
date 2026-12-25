@@ -89,6 +89,8 @@ HWND g_hwnd = nullptr;
 HWND g_imgui_hwnd = nullptr;
 std::atomic<WNDPROC> g_orig_wndproc { nullptr };
 bool g_subclassed = false;
+std::atomic<HWND> g_subclassed_hwnd { nullptr };
+std::atomic<std::uint32_t> g_swapchain_closed_poll_div { 0u };
 
 ImGuiContext *g_imgui_ctx = nullptr;
 bool g_need_initial_place = true;
@@ -2237,15 +2239,22 @@ void on_hwnd_seen(HWND hwnd) noexcept
 {
     if (hwnd == nullptr || g_detached.load(std::memory_order_acquire))
         return;
+    // 2026-12-26（热路径零锁早退）：已挂接同一 HWND 时无锁直接返回，避免纯 D3D11 Present 每帧抢 g_mutex。
+    if (g_subclassed_hwnd.load(std::memory_order_acquire) == hwnd)
+        return;
     std::lock_guard lock(g_mutex);
     if (g_hwnd == hwnd && g_subclassed)
+    {
+        g_subclassed_hwnd.store(hwnd, std::memory_order_release);
         return;
+    }
     if (g_subclassed && g_hwnd != nullptr)
     {
         const WNDPROC prev = g_orig_wndproc.exchange(nullptr, std::memory_order_acq_rel);
         if (prev != nullptr)
             SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(prev));
         g_subclassed = false;
+        g_subclassed_hwnd.store(nullptr, std::memory_order_release);
     }
     g_hwnd = hwnd;
     // 先预置当前 WndProc，避免 SetWindowLongPtrW 生效瞬间窗口线程进入 osd_wndproc 读到空指针。
@@ -2258,6 +2267,7 @@ void on_hwnd_seen(HWND hwnd) noexcept
     {
         g_orig_wndproc.store(orig, std::memory_order_release);
         g_subclassed = true;
+        g_subclassed_hwnd.store(hwnd, std::memory_order_release);
         log_line("bridge_osd wndproc_installed");
     }
 }
@@ -2288,13 +2298,25 @@ void render_on_swapchain(IDXGISwapChain *swapchain, bool is_hdr10) noexcept
         swapchain == nullptr)
         return;
 
+    // 2026-12-26（纯 D3D11 关闭态 15/16 帧零锁早退，修复实测 FbOsd=1→0 +13.7 FPS 落差）：
+    // 菜单与 FPS 浮窗均关闭时，仅每 16 帧轮询一次热键兜底（WM_KEYDOWN 仍由 osd_wndproc 实时响应），
+    // 避免每帧取 g_mutex + GetForegroundWindow + GetAsyncKeyState 核态输入队列锁。
+    if (!should_render())
+    {
+        if ((g_swapchain_closed_poll_div.fetch_add(1u, std::memory_order_relaxed) & 15u) != 0u)
+            return;
+        std::lock_guard lock(g_mutex);
+        poll_hotkey_and_tick_locked();
+        if (!should_render())
+            return;
+    }
+    else
     {
         std::lock_guard lock(g_mutex);
         poll_hotkey_and_tick_locked();
+        if (!should_render())
+            return;
     }
-    // 关闭态零 GetBuffer / 零 D3D 调用早退
-    if (!should_render())
-        return;
 
     ComPtr<ID3D11Texture2D> bb;
     if (FAILED(swapchain->GetBuffer(0, __uuidof(ID3D11Texture2D),
@@ -2347,6 +2369,7 @@ void shutdown_on_detach(bool process_exiting) noexcept
         if (prev != nullptr)
             SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(prev));
         g_subclassed = false;
+        g_subclassed_hwnd.store(nullptr, std::memory_order_release);
     }
     release_d3d_resources();
     if (g_imgui_ctx != nullptr)
