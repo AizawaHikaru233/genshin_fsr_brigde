@@ -254,10 +254,10 @@ Windows 的 `curl.exe` 并不保证存在（本机 `System32` 里就没有）。
 - BetterGI：启动选项卡 - 同时启动原神 - 原神安装位置，同样选中 `unlockfps_nc.exe`（英文用本项目的译法）。
 - `state` 字段：`desktopShortcut` / `unlockerDir` / `shortcutName`。
 
-## 超分输入类型（FbBackend）
+## 超分输入类型（FbUpscaleBackend）
 
 主页「帧率上限」与「安装内容」之间的一行，镜像已安装那份 `payload\Bridge\Dx11FsrBridge.ini` 的
-`[Dx11FsrBridge] FbBackend`，改完立刻写盘（消息 `srInput`，只收 `auto` / `native` / `ngx`）。
+`[Dx11FsrBridge] FbUpscaleBackend`，改完立刻写盘（消息 `srInput`，只收 `auto` / `native` / `ngx`）。
 
 - **界面名 → 写入值**：`Auto` → `auto`、`FFX` → `native`、`NVNGX` → `ngx`。
   界面上不出现 `native` 这个词：它选的是「超分输入接口由谁提供」，不是选超分算法。

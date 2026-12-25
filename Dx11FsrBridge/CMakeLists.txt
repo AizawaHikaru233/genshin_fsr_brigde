@@ -320,7 +320,7 @@ if(EXISTS "${FFX_FG_INCLUDE_ROOT}/ffx_framegeneration.h" AND
     target_compile_definitions(Dx11FsrBridge PRIVATE DX11FSRBRIDGE_HAS_FFX_FRAMEGEN=1)
     message(STATUS "Dx11FsrBridge: FidelityFX Frame Generation headers found (DX11FSRBRIDGE_HAS_FFX_FRAMEGEN=1)")
 else()
-    message(STATUS "Dx11FsrBridge: FidelityFX Frame Generation headers absent; FfxFrameGen will fall back to Phase 1 pass-through")
+    message(STATUS "Dx11FsrBridge: FidelityFX Frame Generation headers absent; FbFrameGen(native) will fall back to Phase 1 pass-through")
 endif()
 # 生成头变化时重编 .rc，否则改版本号不会反映到产物。
 set_source_files_properties(Dx11FsrBridge.rc PROPERTIES
@@ -658,7 +658,7 @@ if(DX11FSRBRIDGE_BUILD_TESTS)
     target_include_directories(TransparentJitterHookTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME TransparentJitterHookTest COMMAND TransparentJitterHookTest)
 
-    # FbBackend=auto 的型号判据（GpuBackendPick.h，纯 header，零依赖）：
+    # FbUpscaleBackend=auto 的型号判据（GpuBackendPick.h，纯 header，零依赖）：
     # RTX -> ngx；GTX / MX / 非 NVIDIA -> native；名字认不出关键字时按 device id 兜底
     # （只认 Ampere / Ada / Blackwell，Turing 与 GTX 16 同段故不兜底）。
     # 不需要游戏、不需要 GPU、不链接任何库。

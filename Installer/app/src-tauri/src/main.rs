@@ -160,7 +160,7 @@ fn reapply(app: &AppHandle) -> String {
 
 /// DLSS 运行时的落点：桥和 OptiScaler 各自按自己的规则找文件，所以不止一处。
 /// - 桥：`NgxBackend::resolve_feature_dirs()` 在 `<payload>/Bridge/../NVIDIA/DLSS` 里找
-///   `nvngx_dlss.dll` —— 只装桥（`FbBackend=ngx`，或 RTX 上的 `auto`）时这条就是唯一来源；
+///   `nvngx_dlss.dll` —— 只装桥（`FbUpscaleBackend=ngx`，或 RTX 上的 `auto`）时这条就是唯一来源；
 ///   它同时也是「包内自带」的位置，所以排第一：先补齐它，后面的目标就能走「payload 里已有」。
 /// - OptiScaler：`NvngxDlssPath = auto` 相对**组件目录**解析（放版本根层在嵌套布局下找不到）。
 fn dlss_targets(s: &settings::Settings) -> Vec<PathBuf> {
@@ -774,7 +774,7 @@ fn on_switch_version(app: &AppHandle, msg: &Value) {
     );
 }
 
-/// 主页「超分输入类型」：只改**已安装那份** `Dx11FsrBridge.ini` 的 `FbBackend`。
+/// 主页「超分输入类型」：只改**已安装那份** `Dx11FsrBridge.ini` 的 `FbUpscaleBackend`。
 /// 规则跟随桥（只认精确小写的 auto / native / ngx），安装器不替它纠错；写成功后再补一次
 /// `nvngx_dlss.dll` —— 切到 ngx（或 RTX 上的 auto）时桥需要它，不能等下次安装。
 fn on_sr_input(app: &AppHandle, msg: &Value) {
@@ -787,7 +787,7 @@ fn on_sr_input(app: &AppHandle, msg: &Value) {
             ensure_dlss(app, &s);
         }
         Err(err) => {
-            log::write(&format!("[bridge] 写 FbBackend 失败: {err}"));
+            log::write(&format!("[bridge] 写 FbUpscaleBackend 失败: {err}"));
             send(app, json!({ "type": "error", "message": err }));
         }
     }

@@ -101,8 +101,8 @@ Bridge 只拦截一次游戏原生 FSR2 调用，然后在它后面接上两条�
 ```mermaid
 flowchart LR
     G["原神 DX11 客户端<br/>原生 FSR2 调用"] --> B["Dx11FsrBridge.dll<br/>DX11 Hook · FFX12 资源转接"]
-    B -->|"FbBackend=native，或 auto 判为非 RTX"| S["AMD FFX12 SDK<br/>FSR4 / FSR3 / FSR2"]
-    B -->|"FbBackend=ngx，或 auto 判为 RTX"| N["NVIDIA NGX<br/>DLSS"]
+    B -->|"FbUpscaleBackend=native，或 auto 判为非 RTX"| S["AMD FFX12 SDK<br/>FSR4 / FSR3 / FSR2"]
+    B -->|"FbUpscaleBackend=ngx，或 auto 判为 RTX"| N["NVIDIA NGX<br/>DLSS"]
     S --> P["游戏画面<br/>超分输出"]
     N --> P
 ```
@@ -132,7 +132,7 @@ flowchart LR
 
 ### N 卡不接 OptiScaler 也能开 DLSS（NGX 后端）
 
-Bridge 内置了一个 **NVIDIA NGX 后端**：在 N 卡上直接把游戏原生的 FSR2 调用转成 **DLSS**，**不需要 OptiScaler**。走哪条后端由 `payload\Bridge\Dx11FsrBridge.ini` 的 `[Dx11FsrBridge] FbBackend` 决定 —— 安装器主页的「超分输入类型」就是它的图形入口：
+Bridge 内置了一个 **NVIDIA NGX 后端**：在 N 卡上直接把游戏原生的 FSR2 调用转成 **DLSS**，**不需要 OptiScaler**。走哪条后端由 `payload\Bridge\Dx11FsrBridge.ini` 的 `[Dx11FsrBridge] FbUpscaleBackend` 决定 —— 安装器主页的「超分输入类型」就是它的图形入口：
 
 | 安装器选项 | 写入值 | 含义 |
 | --- | --- | --- |
@@ -169,7 +169,7 @@ ngx_core create_feature ok=1 preset=0 rc=0x1
 
 游戏内应能看到 NVIDIA 的 DLSS 调试叠加层（形如 `DLSS V310.9.16 (default) DX11 chain d3d`）。叠加层消失、日志停在 `create_feature ok=0 rc=…`，说明这次会话的 NGX 没建起来。
 
-**参数语义**：通用段的键（`FbTransparentJitter`、`FbDepthInverted`、`FbJitterMode`、`FbJitterDelay`、`FbMotionVectorsJittered`）两条后端都生效；FFX 专用段的键（`FfxNonLinear`、`FfxHdr`、`FbFovScale`、`FbCameraNear` 等）**只对 FFX 生效**，NGX 走自己的 `Ngx*` 段（`NgxHdr`、`NgxRenderPreset`、`NgxCrossKeyReuse`、`NgxLogLevel` 等）。
+**参数语义**：通用段的键（`FbTransparentJitter`、`FbDepthInverted`、`FbJitterMode`、`FbJitterDelay`、`FbMotionVectorsJittered`、`FbPqChain`、`FbHdr`、`FbUseReactiveMask`）两条后端都生效；FFX 专用段的键（`FfxNonLinear`、`FfxAsyncUpscale`、`FfxComputeQueue` 等）**只对 FFX 生效**；帧生成与低延迟分别由 `FbFrameGen`/`FbFrameGenBackend`、`FbLowLatency`/`FbLowLatencyBackend` 统一控制，NGX 专属参数走 `Ngx*` 段（`NgxRenderPreset`、`NgxDlssgMode`、`NgxCrossKeyReuse`、`NgxLogLevel` 等）。
 
 > [!WARNING]
 > **已知问题（2.5.0 及更早版本）**：游戏渲染精度高于 `0.7`（菜单里的 `0.8`–`0.999`）时，部分机器上 NGX 建 feature 会失败（`ngx_core create_feature ok=0 rc=0xBAD00010`，即 `UnsupportedParameter`），且**本次游戏会话内不会重试** —— 表现为 DLSS 调试叠加层消失、超分回到游戏原版 FSR2，必须重启游戏。原因是桥把这几档的显示/渲染比（≈1.0–1.3）一律映射成 DLSS 的 `UltraQuality` 档，而该档只接受固定比例。主分支已修复（建 feature 前把该档兜底为 `MaxQuality`，渲染精度 `0.9` 实测由失败转为正常），修复随下一版发布；在此之前渲染精度用 `0.7` 及以下可以避开（`0.7` 已实测正常，更低档未逐一验证）。

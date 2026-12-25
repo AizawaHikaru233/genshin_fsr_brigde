@@ -184,7 +184,7 @@ jobs:
           $bytes = [IO.File]::ReadAllBytes($dll)
           # 宽字符串必须按 UTF-16 查（AGENTS.md §四.A）
           $uni = [Text.Encoding]::Unicode.GetString($bytes)
-          foreach ($needle in @('FbBackend', 'NgxRenderPreset', 'NgxHdr', 'ngx_hdr_decision', 'NgxDlssg')) {
+          foreach ($needle in @('FbUpscaleBackend', 'NgxRenderPreset', 'FbHdr', 'ngx_hdr_decision', 'NgxDlssgMode')) {
               if (-not $uni.Contains($needle)) {
                   throw "NGX string '$needle' missing from the packaged bridge - this build downgraded to NGX OFF"
               }

@@ -341,7 +341,7 @@ struct NgxInstance
 
     // ---- 自建资源池（最多 5 张纹理，全部 MiscFlags=0，见 §3.12.4）----
     // ★ T-2 只声明字段、**不创建任何资源**（资源池是 T-4 的交付物）。
-    // 2026-12-20：默认 NgxUseReactiveMask=0 时跳过 reactive 纹理/UAV 预分配，仅在回退到写 reactive 的 CS 变体时
+    // 2026-12-20：默认 FbUseReactiveMask=0 时跳过 reactive 纹理/UAV 预分配，仅在回退到写 reactive 的 CS 变体时
     //   由 ensure_reactive_resource 按需懒建（省 rw×rh R8_UNORM 纹理与 UAV）。
     Microsoft::WRL::ComPtr<ID3D11Texture2D> color;     // render 尺寸；PQ 线性链激活时经 color_uav 由合并 PQ 变体(u3)/独立 PQ 解码(u0) 写入，其余消费者是 NGX 的 Color 参数
     Microsoft::WRL::ComPtr<ID3D11Texture2D> depth;     // render 尺寸，绑定 UAV（深度 CS 的输出）
@@ -356,7 +356,7 @@ struct NgxInstance
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> reactive_uav;
     // **没有 output_uav / depth_srv / motion_srv / reactive_srv**：v1 不用，不要加。
 
-    // ---- 2026-12-19：PQ ↔ FP16 线性 HDR 链（NgxPqChain=1 且真实 HDR10 + R10G10B10A2 时生效）----
+    // ---- 2026-12-19：PQ ↔ FP16 线性 HDR 链（FbPqChain=1 且真实 HDR10 + R10G10B10A2 时生效）----
     bool pq_linear_active = false;
     // 2026-12-20（照上游 a619fe2）：输入 SRV 改为非拥有借用裸指针，所有权归各自 *_src_srvs 4 槽数组；
     // 调用方只读不得 Release，入口处先置空以防早退残留上一帧指针。
@@ -672,7 +672,7 @@ std::atomic<bool>         g_cross_key_reuse { true };
 //   （渲染线程），与 g_cross_key_reuse 逐条同理（见该段的形态说明），不重复论证。
 std::atomic<bool>         g_zero_copy { false };
 
-// 2026-12-19：NgxPqChain（默认 true / ini 里 1）—— 真实 HDR10 交换链下启用 GPU ST.2084 PQ↔FP16
+// 2026-12-19：FbPqChain（默认 true / ini 里 1）—— 真实 HDR10 交换链下启用 GPU ST.2084 PQ↔FP16
 // scRGB（80 nit = 1.0）线性链，消除 HDR 下 DLSS 运动拖影；SDR 会话自动旁路。
 // 跨线程写（load_config）→ 读（dispatch_step_pool），按 g_zero_copy 同口径使用 std::atomic<bool>。
 std::atomic<bool>         g_pq_chain { true };

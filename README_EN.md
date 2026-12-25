@@ -103,8 +103,8 @@ The bridge intercepts the game's native FSR2 calls once and then attaches two ba
 ```mermaid
 flowchart LR
     G["Genshin DX11 client<br/>native FSR2 calls"] --> B["Dx11FsrBridge.dll<br/>DX11 hook · FFX12 resource bridge"]
-    B -->|"FbBackend=native, or auto on a non-RTX GPU"| S["AMD FFX12 SDK<br/>FSR4 / FSR3 / FSR2"]
-    B -->|"FbBackend=ngx, or auto on an RTX GPU"| N["NVIDIA NGX<br/>DLSS"]
+    B -->|"FbUpscaleBackend=native, or auto on a non-RTX GPU"| S["AMD FFX12 SDK<br/>FSR4 / FSR3 / FSR2"]
+    B -->|"FbUpscaleBackend=ngx, or auto on an RTX GPU"| N["NVIDIA NGX<br/>DLSS"]
     S --> P["Game frame<br/>upscaled output"]
     N --> P
 ```
@@ -134,7 +134,7 @@ flowchart LR
 
 ### DLSS on NVIDIA without OptiScaler (NGX backend)
 
-The bridge ships a **NVIDIA NGX backend**: on an NVIDIA card it turns the game's native FSR2 calls into **DLSS** directly, **without OptiScaler**. Which backend runs is decided by `FbBackend` in `payload\Bridge\Dx11FsrBridge.ini` (section `[Dx11FsrBridge]`) — the installer's **Super resolution input** row is its graphical entry point:
+The bridge ships a **NVIDIA NGX backend**: on an NVIDIA card it turns the game's native FSR2 calls into **DLSS** directly, **without OptiScaler**. Which backend runs is decided by `FbUpscaleBackend` in `payload\Bridge\Dx11FsrBridge.ini` (section `[Dx11FsrBridge]`) — the installer's **Super resolution input** row is its graphical entry point:
 
 | Installer option | Value written | Meaning |
 | --- | --- | --- |
@@ -171,7 +171,7 @@ ngx_core create_feature ok=1 preset=0 rc=0x1
 
 The NVIDIA DLSS debug overlay (something like `DLSS V310.9.16 (default) DX11 chain d3d`) should show up in game. If the overlay disappears and the log stops at `create_feature ok=0 rc=…`, NGX did not come up for that session.
 
-**Parameter semantics**: the keys in the common section (`FbTransparentJitter`, `FbDepthInverted`, `FbJitterMode`, `FbJitterDelay`, `FbMotionVectorsJittered`) apply to both backends; the FFX-only keys (`FfxNonLinear`, `FfxHdr`, `FbFovScale`, `FbCameraNear`, …) apply to **FFX only** — NGX reads its own `Ngx*` keys (`NgxHdr`, `NgxRenderPreset`, `NgxCrossKeyReuse`, `NgxLogLevel`, …).
+**Parameter semantics**: the keys in the common section (`FbTransparentJitter`, `FbDepthInverted`, `FbJitterMode`, `FbJitterDelay`, `FbMotionVectorsJittered`, `FbPqChain`, `FbHdr`, `FbUseReactiveMask`) apply to both backends; the FFX-only keys (`FfxNonLinear`, `FfxAsyncUpscale`, `FfxComputeQueue`, …) apply to **FFX only**; frame generation and low latency are unified via `FbFrameGen`/`FbFrameGenBackend` and `FbLowLatency`/`FbLowLatencyBackend`, while NGX-specific parameters live under `Ngx*` (`NgxRenderPreset`, `NgxDlssgMode`, `NgxCrossKeyReuse`, `NgxLogLevel`, …).
 
 > [!WARNING]
 > **Known issue (2.5.0 and earlier)**: with the in-game render scale above `0.7` (the menu's `0.8`–`0.999` slots), NGX fails to create the feature on some machines (`ngx_core create_feature ok=0 rc=0xBAD00010`, i.e. `UnsupportedParameter`) and **does not retry within that game session** — the DLSS debug overlay disappears and upscaling drops back to the game's own FSR2; restart the game. Cause: the bridge mapped the display/render ratio of those slots (≈1.0–1.3) to DLSS's `UltraQuality` level, which only accepts a fixed ratio. Fixed on the main branch (that level is now clamped to `MaxQuality` before the feature is created; render scale `0.9` was verified to go from failing to working); the fix ships with the next release. Until then, staying at `0.7` or below avoids it (`0.7` verified working; lower slots were not tested individually).

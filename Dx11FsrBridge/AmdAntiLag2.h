@@ -29,7 +29,7 @@
 namespace amd_antilag2
 {
 
-// ---- 配置解析（FfxAntiLag2 / FfxAntiLag2MaxFps）----
+// ---- 配置解析（FbLowLatency / FfxAntiLag2MaxFps）----
 struct EnabledParseResult
 {
     bool enabled = false;
@@ -76,7 +76,7 @@ inline bool trimmed_span(const wchar_t *buf, std::size_t count, std::size_t buf_
     return first < last;
 }
 
-// 解析 FfxAntiLag2：
+// 解析 FbLowLatency（经 parse_enabled 复用）：
 //   - 缺键由调用方用默认值 L"1" 传入；
 //   - 显式空串 / 全空白 / 非法 token / 超长截断（count >= buf_cap - 1）→ invalid=true + false；
 //   - 接受（trim + ASCII 大小写无关）：on/1/true/yes、off/0/false/no。

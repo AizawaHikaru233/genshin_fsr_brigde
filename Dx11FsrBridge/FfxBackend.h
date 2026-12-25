@@ -86,7 +86,7 @@ void set_motion_vectors_jittered(bool jittered);
 // 输入颜色为 HDR（10-bit 线性 HDR 管线）时置 true（FSR2 需按 HDR 处理颜色/曝光）。
 void set_hdr_input(bool hdr);
 // 后端选择（SDS §3.9A.3）：Native = 改造前行为（默认，REQ-04）；Ngx = 走 D3D11 NGX 后端。
-// 由桥的 ini 读取点（FbBackend 键）设置；NgxBackend.cpp 只读 backend()，不自己存一份。
+// 由桥的 ini 读取点（FbUpscaleBackend 键）设置；NgxBackend.cpp 只读 backend()，不自己存一份。
 enum class BackendKind { Native, Ngx };
 void set_backend(BackendKind k);
 BackendKind backend();
@@ -100,7 +100,7 @@ void set_auto_exposure(bool auto_exposure);
 void set_non_linear(bool non_linear);
 // 实际用于创建 FFX 上下文的 flags（FFX_UPSCALE_ENABLE_* 位组合）。
 // 存在的意义：日志此前把 flags **硬编码**成 "hdr,deptinv,autoexp" 字符串，与运行时
-// 实际值无关——出厂 ini（FfxHdr=0 / FfxNonLinear=0）下会让人误以为 HDR 已启用。
+// 实际值无关——出厂 ini（FbHdr=0 / FfxNonLinear=0）下会让人误以为 HDR 已启用。
 // 现在日志按这个真值逐位解码输出。
 std::uint32_t create_flags();
 // create_flags() 的可读解码（"hdr,deptinv,..."）与 "0xNNN" 十六进制串。

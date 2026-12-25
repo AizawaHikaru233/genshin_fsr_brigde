@@ -58,7 +58,7 @@ void main(uint3 id : SV_DispatchThreadID)
 // 合并变体（2026-11-27）：深度提取 + motion 默认平方解码在一次派发里完成。
 //   t0 = 游戏深度，t1 = 游戏 motion；u0 = 提取后的深度，u1 = 解码 motion，u2 = reactive（可选）。
 //   b0 只有一份 cbuffer（原 DepthParams / MotionParams 合并）：x=depth_scale，y=flip。
-//   2026-12-04：新增 FFX_MERGED_NO_REACTIVE 宏变体（默认 FfxUseReactiveMask=0 时由
+//   2026-12-04：新增 FFX_MERGED_NO_REACTIVE 宏变体（默认 FbUseReactiveMask=0 时由
 //   FfxBackend 选用），省略 u2 声明与整图写回，避免默认配置每帧白写一张 render 尺寸 UAV。
 //   2026-12-19（XeSS 拖影与角色边缘抖动兼顾）：新增 FFX_MERGED_STENCIL_REACTIVE 宏变体，
 //   额外绑定 t2 stencil（.g = stencil 字节）并改用双阈值速度门控：

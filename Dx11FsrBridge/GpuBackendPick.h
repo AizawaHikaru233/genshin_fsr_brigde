@@ -1,6 +1,6 @@
 #pragma once
 
-// 后端自动选择（FbBackend=auto）的**纯判定**函数。
+// 后端自动选择（FbUpscaleBackend=auto）的**纯判定**函数。
 //
 // 为什么单独成头文件（而不是塞进 Dx11FsrBridge.cpp）：
 //   1) 判据要能被单元测试直接调用（GpuBackendPickTest.cpp）——写进匿名命名空间的 .cpp 里就测不到；

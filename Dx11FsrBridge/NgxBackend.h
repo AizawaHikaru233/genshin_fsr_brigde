@@ -20,7 +20,7 @@ namespace ngx {
 //   理由：分流点在 ffx::dispatch() 体内，该 TU 没有 using ngx::…（第七轮 BLK-4）。
 void set_application_id(unsigned long long id);             // NgxApplicationId，默认 1337
 void set_feature_dirs(const std::vector<std::wstring> &d);  // NgxFeatureDirs；空 = 自动探测
-// NgxHdr 两态。mode: 1 = 强制 HDR / 0 = 强制 SDR（默认 0）。
+// FbHdr 两态。mode: 1 = 强制 HDR / 0 = 强制 SDR（默认 0）。
 // 2026-12-01（两态化）：原「auto 四级探测链」已整段删除 —— auto / 空 / 无法识别一律由解析层
 //   映射成 0 并置 config_warn 的 hdr_mode_invalid 位，原始串随配置快照打印。
 //   删除理由（实测证据）：auto 依赖的三级探测（swapchain color space / Windows 显示配置 API /
@@ -28,7 +28,7 @@ void set_feature_dirs(const std::vector<std::wstring> &d);  // NgxFeatureDirs；
 //   「同一场景有时 IsHDR=1 有时 =0」的抖动；两态化把选择权完全交回用户，默认 0 与发布 ini 一致。
 //   2026-12-19：set_swapchain_hdr 写入的 g_swapchain_hdr_state 现由 want_pq_linear_chain 读取
 //   以门控 HDR10（G2084）PQ 线性链；set_swapchain_format 写入点保留（契约 §1.2/§1.3，不得删）。
-void set_hdr_mode(int mode, const wchar_t *raw = nullptr, bool invalid = false);  // NgxHdr = 1 / 0；auto 等非法值回退 0
+void set_hdr_mode(int mode, const wchar_t *raw = nullptr, bool invalid = false);  // FbHdr = 1 / 0；auto 等非法值回退 0
 void set_swapchain_hdr(bool hdr);            // 由 Dx11FsrBridge 的 SetColorSpace1 hook 调用
 // T-8 M4-b：swapchain 后缓冲格式（DXGI_SWAP_CHAIN_DESC::BufferDesc.Format）。
 // ★ 为什么需要它：DXGI **没有** GetColorSpace（IDXGISwapChain3 只有
@@ -76,7 +76,7 @@ void set_cross_key_reuse(bool on);
 // 语义：让 NGX 的 Color 参数直接指向游戏的 in.color（render 尺寸、SRV 位）、Output 参数直接
 //   指向游戏的 in.output_target（display 尺寸、UAV 位），从而省掉每帧两次整纹理 CopyResource
 //   （实机实测中位合计 64.7 µs/帧 = 153 fps 下的 0.99%；输入 13.3 µs @1080p、输出 51.4 µs @4K）。
-// ★ 只在 FbBackend=ngx 且未 passthrough 时才可能生效：判据里读的是**解析后的**后端
+// ★ 只在 FbUpscaleBackend=ngx 且未 passthrough 时才可能生效：判据里读的是**解析后的**后端
 //   （ffx::backend()），不是 ini 原文；键=1 但后端=native 时一律退回拷贝。
 // ★ 默认 0 的理由：零拷贝把「游戏的纹理能不能直接喂 NGX」这个**未实机验证过**的前提
 //   （格式/绑定/尺寸/OM 状态全部满足才算）压进了每帧路径，而失败形态是静默错图而不是报错。
@@ -85,7 +85,7 @@ void set_cross_key_reuse(bool on);
 void set_zero_copy(bool on);
 bool zero_copy_requested();   // 返回判据读到的**同一个值**（口径单一，同 cross_key_reuse）
 
-// 2026-12-19：NgxPqChain（默认 true / ini 里 1）—— 真实 HDR10 交换链下启用 GPU ST.2084 PQ↔FP16
+// 2026-12-19：FbPqChain（默认 true / ini 里 1）—— 真实 HDR10 交换链下启用 GPU ST.2084 PQ↔FP16
 // scRGB（80 nit = 1.0）线性链，并为 DLSS 开启 IsHDR | AutoExposure；SDR 会话自动旁路。
 void set_pq_chain(bool on);
 bool pq_chain_requested();

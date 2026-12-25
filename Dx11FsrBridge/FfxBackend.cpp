@@ -366,7 +366,7 @@ struct InstanceRes
     bool fg_dequant_logged = false;
     std::array<SrcSrvSlot, 4> depth_src_srvs;
     std::uint64_t depth_src_tick = 0;
-    // ---- PQ ↔ FP16 线性 HDR 链（FfxPqChain=1 且 R10G10B10A2 生效时）----
+    // ---- PQ ↔ FP16 线性 HDR 链（FbPqChain=1 且 R10G10B10A2 生效时）----
     bool pq_linear_active = false;
     // 2026-12-19（超采样 1:1 AA）：FFX 上采样输出尺寸 = max(render, display)。
     // render > display（如 2K 1.5 的 3840x2160 -> 2560x1440）时超分器按 render -> render
@@ -610,7 +610,7 @@ ComPtr<ID3D11ComputeShader> g_depth_extract_cs;
 ComPtr<ID3D11ComputeShader> g_motion_decode_cs;   // D3D11 decode compute
 ComPtr<ID3D11ComputeShader> g_motion_raw_cs;       // 不解码变体（FfxMotionDecode=0 时选用）
 // 合并变体（2026-11-27）：深度提取 + motion 默认解码一次派发（省 1 次 Dispatch 与一半状态切换）。
-// 2026-12-04：新增无 reactive 的 2-UAV 变体（默认 FfxUseReactiveMask=0 时选用，省整图 UAV 写）。
+// 2026-12-04：新增无 reactive 的 2-UAV 变体（默认 FbUseReactiveMask=0 时选用，省整图 UAV 写）。
 // 两者均为空时每帧自动退回上面两条独立派发 —— 它们都是可选优化，不是必需资源。
 ComPtr<ID3D11ComputeShader> g_depth_motion_cs;
 ComPtr<ID3D11ComputeShader> g_depth_motion_no_reactive_cs;
@@ -624,7 +624,7 @@ ComPtr<ID3D11ComputeShader> g_cloth_apply_cs;
 // 2026-12-19（优化 A）：带 PQ 解码的合并变体（t3=in_pq / u3=out_lin，同尺寸时与 depth+motion 合并为一次派发）。
 ComPtr<ID3D11ComputeShader> g_depth_motion_no_reactive_pq_cs;
 ComPtr<ID3D11ComputeShader> g_depth_motion_stencil_reactive_pq_cs;
-// ST.2084 PQ ↔ 线性 HDR FP16 编解码 CS（FfxPqChain=1 且输入/输出为 R10G10B10A2 时使用）。
+// ST.2084 PQ ↔ 线性 HDR FP16 编解码 CS（FbPqChain=1 且输入/输出为 R10G10B10A2 时使用）。
 ComPtr<ID3D11ComputeShader> g_pq_decode_cs;
 ComPtr<ID3D11ComputeShader> g_pq_encode_cs;
 // 2026-12-19（超采样 1:1 AA）：Lanczos2 下采样 CS（SDR 通用与 HDR 线性+PQ 编码两变体）。
@@ -790,7 +790,7 @@ bool g_use_pq_chain = true;     // PQ 链开关（2026-12-19 默认开启：仅�
 // g_pq_chain_active 镜像最近一次 ensure_pool 的 pq_linear_active（运行态是否真走 PQ 链），供日志如实输出。
 std::atomic<bool> g_swapchain_hdr { false };
 std::atomic<bool> g_pq_chain_active { false };
-// 后端选择（SDS §3.9A.3(b)）：由桥的 ini 读取点（FbBackend 键）经 set_backend() 设置。
+// 后端选择（SDS §3.9A.3(b)）：由桥的 ini 读取点（FbUpscaleBackend 键）经 set_backend() 设置。
 BackendKind g_backend = BackendKind::Native;   // 初值 Native = 改造前行为（REQ-04）
 
 
@@ -2341,7 +2341,7 @@ bool ensure_pool(const FrameInput &input, SdkContext &sc)
         g_render_h = input.render_h;
         g_display_w = input.display_w;
         g_display_h = input.display_h;
-        // 是否启用 GPU PQ↔FP16 线性 HDR 链（FfxPqChain=1）：仅当真实 HDR10 交换链、
+        // 是否启用 GPU PQ↔FP16 线性 HDR 链（FbPqChain=1）：仅当真实 HDR10 交换链、
         // 输入/输出均为 R10G10B10A2 且编解码 CS 已就绪时启用。原神 SDR 会话的 pre-FSR2
         // 颜色缓冲同样为 R10G10B10A2_TYPELESS（2026-12-19 实机 fmt=23），若仅按格式触发
         // 会把 SDR 内容误做 ST.2084 PQ 解码并强制 HDR 标志，导致 XeSS 在 SDR 下全角色拖影。
@@ -4869,7 +4869,7 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
                     sdk_note(L"merged stencil pq cs ready: depth+mv+stencil-reactive+pq decode");
                 }
             }
-            // ST.2084 PQ ↔ 线性 HDR FP16 编解码 CS（FfxPqChain=1 时使用；失败不阻断建池，
+            // ST.2084 PQ ↔ 线性 HDR FP16 编解码 CS（FbPqChain=1 时使用；失败不阻断建池，
             // ensure_pool 会因 CS 为空而自动回落原有直拷路径）。
             {
                 ComPtr<ID3DBlob> blob_pqd, err_pqd;
@@ -5871,7 +5871,7 @@ bool decode_motion_wired()
 // flags 的可读解码。**为什么必须由后端提供**：FFX_UPSCALE_ENABLE_* 枚举在
 // ffx_upscale.h（后端私有 SDK 头）里，桥 TU 不引入它。
 // 存在的意义：日志曾把 flags 硬编码成 "hdr,deptinv,autoexp"，与运行时无关——
-// 出厂 ini（FfxHdr=0/FfxNonLinear=0）下会让人误以为 HDR 已启用。
+// 出厂 ini（FbHdr=0/FfxNonLinear=0）下会让人误以为 HDR 已启用。
 const char *create_flags_text()
 {
     // ⚠️ 必须 thread_local（2026-09-19）：此前是普通 `static std::string`，

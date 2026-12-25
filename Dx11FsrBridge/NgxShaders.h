@@ -68,7 +68,7 @@ bool dispatch_merged_pq_cs(ID3D11DeviceContext *ctx,
                            ID3D11UnorderedAccessView *out_depth_flip = nullptr,
                            ID3D11UnorderedAccessView *out_mv_flip = nullptr);
 
-// 2026-12-19：ST.2084 PQ ↔ 线性 HDR FP16（scRGB 80 nit = 1.0）编解码 CS（NgxPqChain=1 时使用）。
+// 2026-12-19：ST.2084 PQ ↔ 线性 HDR FP16（scRGB 80 nit = 1.0）编解码 CS（FbPqChain=1 时使用）。
 // 失败（空指针/无 CS/零尺寸）返回 false，供调用方限频记日志并中止本帧回落原生。
 bool dispatch_pq_decode_cs(ID3D11DeviceContext *ctx,
                            ID3D11ShaderResourceView *color_src_srv,

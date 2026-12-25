@@ -17,7 +17,7 @@ ComPtr<ID3D11ComputeShader> g_motion_cs;
 // 合并变体（2026-11-27）：深度提取 + motion 默认解码一次派发。
 // 为空（编译/建对象失败）时每帧自动退回上面两条独立 CS —— 它是可选优化，不是必需资源。
 ComPtr<ID3D11ComputeShader> g_merged_cs;
-// 2026-12-06：无 reactive 写回的可选变体（NgxUseReactiveMask=0 时选用）。
+// 2026-12-06：无 reactive 写回的可选变体（FbUseReactiveMask=0 时选用）。
 // 为空（编译/建对象失败）时退回上面写 reactive 的版本 —— 同样是可选优化，不是必需资源。
 ComPtr<ID3D11ComputeShader> g_merged_cs_no_reactive;
 ComPtr<ID3D11ComputeShader> g_motion_cs_no_reactive;

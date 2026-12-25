@@ -375,7 +375,7 @@ def frame_report(frame, metas, results, tiles, lines):
         if sat:
             emit("     ⚠️ reactive(motion 的 B 通道) 在 %d 个分块上饱和 >50%%：" % len(sat))
             emit("        这些区域会被判定为「变化区域」，历史被钳制。")
-            emit("        可试 FfxUseReactiveMask=0（默认已是 0）或核对该通道语义。")
+            emit("        可试 FbUseReactiveMask=0（默认已是 0）或核对该通道语义。")
         else:
             emit("     reactive(B 通道) 未出现饱和分块。")
     emit("")

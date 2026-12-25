@@ -28,7 +28,7 @@
 namespace ngx_dlssg
 {
 
-// ---- 配置模式（NgxDlssg=off/on/3x..6x/dynamic[/FPS]，兼容数字 0/1/2x）----
+// ---- 配置模式（NgxDlssgMode=2x/3x..6x/dynamic[/FPS]，兼容数字 0/1/2x/on）----
 enum class Mode : std::uint8_t
 {
     Off = 0,

@@ -45,7 +45,7 @@ $routes = @()
 #      本脚本写死 1 会与它的按显卡判定打架；缺键时代码缺省分别为 1 / 1，且同步模式下 FfxComputeQueue 自动走 DIRECT；
 #    · FfxDllPath     —— 路径键：留空即"随包 payload\AMD 的 SDK"，本脚本不覆盖
 #      用户自定义路径；
-#    · FbBackend     —— **部署脚本不得静默改写用户已选的后端**（auto / native / ngx 三种都算）。
+#    · FbUpscaleBackend —— **部署脚本不得静默改写用户已选的超分后端**（auto / native / ngx 三种都算）。
 #      本脚本每次部署都跑，若在这里写死任何一个值，都会把用户手改的选择清掉，
 #      而后端写错是**静默**的（回落到 native 只是性能/画质变化，不会崩、不会报错）。
 #      缺键时走代码内建缺省——与发布模板同为 auto（load_config 的 lpDefault=L"auto"），
@@ -57,10 +57,9 @@ $routes = @()
 #      掐断该功能的现场样本通道；键缺失时代码内建缺省 0，故不写也安全。
 #    · RenderScaleScales —— 9 档自定义渲染精度（可经 ini 或安装器修改）；绝不能每次部署写死默认值盖子用户自定义，
 #      仅当目标 ini 缺失该键时由 Set-IniValueIfMissing 补写默认 0.5,0.6,0.7,0.8,0.9,1.0,1.2,1.5,2.0。
-#    · NgxReflex / NgxDlssg / NgxMvPrecisionUpgrade —— NGX 侧开关键（NgxReflex 默认 on，NgxDlssg 默认 off，
-#      NgxMvPrecisionUpgrade 默认 0）：写死会抹掉用户手改的值；与 RenderScaleScales 相同改用 Set-IniValueIfMissing
-#      （沿用既有全文件扫键实现：目标 ini 已有该键即不动，缺键才补写默认值到 [Dx11FsrBridge] 段）；
-#      当前例外为 NgxReflex（默认 on）、NgxDlssg（默认 off）与 NgxMvPrecisionUpgrade（默认 0）三项。
+#    · FbFrameGen / FbFrameGenBackend / FbLowLatency / FbLowLatencyBackend / NgxDlssgMode / NgxMvPrecisionUpgrade
+#      —— 合并后的帧生成/低延迟/模式开关键：同样不覆写用户手改的值，仅缺键时由 Set-IniValueIfMissing 补默认
+#      （FbFrameGen=0，FbFrameGenBackend=auto，FbLowLatency=on，FbLowLatencyBackend=auto，NgxDlssgMode=2x，NgxMvPrecisionUpgrade=0）。
 $configValues = [ordered]@{
     # ---- 1. 核心功能 / Core features ----
     'Enabled'                   = '1'
@@ -79,10 +78,8 @@ $configValues = [ordered]@{
     'FbDrawEntryFilterCanary'     = '64'  # 保险抽样：每 64 个非 3 绘制放行 1 个（默认）
     # ---- 4. 传输与性能 / Transport & performance ----
     'FfxGpuInterop'           = '1'
-    'FbD3D12SwapChain'       = '0'   # 共享 BackBuffer D3D12 代理（默认 0）；开启会隐式将 ngx 切到 Ngx12Backend（NgxZeroCopy 无效）NgxReflex 经代理路径挂载
-    'FfxFrameGen'             = '0'   # 原生 FidelityFX 帧生成（默认 0；隐含 D3D12 代理交换链；与 NgxDlssg=on 互斥）
-    'FfxFrameGenHudless'      = '1'   # 2026-12-23：Phase 2B 后处理完成/UI 前真 4K HUD-less 抓帧（HDR10 srv1_yflip / SDR bb_copy，默认 1；仅 FfxFrameGen=1 时生效）
-    'FfxAntiLag2'             = '1'   # 2026-12-25（Feat #1）：AMD Anti-Lag 2 低延迟（DX12 + FFX 4.0.2 帧生成原生协同 + 纯 D3D11 回退，默认 1=开；非 AMD / NGX / Streamline 自动跳过）
+    'FbD3D12SwapChain'       = '0'   # 共享 BackBuffer D3D12 代理（默认 0）
+    'FfxFrameGenHudless'      = '1'   # 2026-12-23：Phase 2B 后处理完成/UI 前真 4K HUD-less 抓帧（HDR10 srv1_yflip / SDR bb_copy，默认 1；仅 native 帧生成生效）
     'FfxAntiLag2MaxFps'       = '0'   # 2026-12-25（Feat #1）：Anti-Lag 2 内置帧率上限（0=不限帧，上限 1000）
     'FbFastStateTracking'     = '1'   # 学到目标 PS hash 后旁路状态镜像钩子（必须为 1）
     # ---- 5. 画面参数（已按本游戏调优，勿改）/ Frame parameters ----
@@ -97,8 +94,8 @@ $configValues = [ordered]@{
     # 且闪烁仍在 ⇒ 变糊来源是这一项（"预录滞后一帧"的判断在本游戏不成立）。
     'FbJitterDelay'          = '0'
     'FfxNonLinear'            = '0'   # 色彩空间：保持 0（线性）；代码内建缺省是 1
-    'FfxPqChain'              = '1'   # HDR10 交换链自动启用 GPU PQ↔FP16 线性链（SDR 自动旁路）
-    'FfxHdr'                  = '0'   # 代码内建缺省是 1
+    'FbPqChain'               = '1'   # HDR10 交换链自动启用 GPU PQ↔FP16 线性链（SDR 自动旁路）
+    'FbHdr'                   = '0'   # 共用 HDR 标志（非 PQ 链路径生效）
     'FfxAutoExposure'         = '1'
     'FbMotionScale'          = '1.0'
     'FfxVelocityFactor'       = '50'
@@ -109,7 +106,7 @@ $configValues = [ordered]@{
     # ---- 6. FSR2 输入 / 蒙版 / 合成族 / FSR2 input, masks, compositing ----
     'FbMotionVectorScaleMode' = '1'
     'FbMotionVectorsJittered' = '0'
-    'FfxUseReactiveMask'       = '0'   # 代码内建缺省是 1
+    'FbUseReactiveMask'       = '0'   # 共用 reactive 蒙版（默认 0）
     'FbFamilySkip'            = '1'   # 代码内建缺省是 0 ⇒ 删行会失去该优化
     'FbIl2CppHook'            = '1'   # 代码内建缺省是 0 ⇒ 删行会让桥接失效
     'FbReuseSameGeneration'  = '0'   # 开启会产生残像
@@ -126,22 +123,19 @@ $configValues = [ordered]@{
     # 2026-12-19（自适应负 MipLODBias 与强制各向异性过滤）：默认双关（off / 0）
     'FbMipLodBias'                = 'off'
     'FbForceAnisotropy'           = '0'
-    # ---- 7. NGX(DLSS) 后端 / NGX backend（后端由 FbBackend=auto 按显卡型号选）----
+    # ---- 7. NGX(DLSS) 后端 / NGX backend（后端由 FbUpscaleBackend=auto 按显卡型号选）----
     # 默认值逐键与 Dx11FsrBridge.package.ini 的 [Dx11FsrBridge] 段、以及代码内建缺省一致
     # （load_config 的 NGX 键解析段）。改这里必须四处同步改（load_config + 本脚本 + package.ini + 提交信息）。
-    # ⚠️ FbBackend **故意不在本表里**：见文件顶部"故意不写"的例外清单（那里不再写数字，避免与条目数漂移）。
+    # ⚠️ FbUpscaleBackend **故意不在本表里**：见文件顶部"故意不写"的例外清单（那里不再写数字，避免与条目数漂移）。
     'NgxApplicationId'          = '1337'
     'NgxFeatureDirs'            = ''    # 空 = 自动探测含 nvngx_dlss.dll 的目录
-    'NgxHdr'                    = '0'    # 非 PQ 链路径手动两态：0 = 强制 SDR（默认）/ 1 = 强制 HDR；NgxPqChain=1 的 HDR10 会自动覆盖为 IsHDR|AutoExposure
     'NgxRenderPreset'           = '0'   # 0 = 六个 preset 参数都不设（默认，跟随 NGX）；5..15 可指定，5/6 废弃(E/F)、7~9/14/15 回退默认；越界回退 0 并告警
     'NgxSetFrameTimeDelta'      = '1'
-    'NgxUseReactiveMask'        = '0'
     'NgxDepthScale'             = '1.0' # 深度提取归一化倍数（b0.x）。1.0 = 不改行为（默认）；>0 且 <=64。是否要非 1.0 需实机 A/B
     'NgxLogLevel'               = '1'   # 0=全关 1=error（默认，取证行已可见）2=info 3=debug
     'NgxPassthrough'            = '0'   # 1 = 两个 NGX 后端均跳过初始化与建 feature（不做超分），并自动强制 FbFailClosed=0
     'NgxProvider'               = 'auto' # NGX 实现来源：auto（默认）/ nvidia / external（非 N 卡经 OptiScaler）
     'NgxCrossKeyReuse'          = '1'   # 1 = key 变化但尺寸/格式全等时复用实例（消除角色界面切换 ~500ms 卡顿）；0 = 每次切换都销毁重建
-    'NgxPqChain'                = '1'   # 1 = 真实 HDR10 交换链下启用 GPU PQ↔FP16 线性链（SDR 自动旁路；启用时为 DLSS 置 IsHDR|AutoExposure）
     # ---- 日志（[Log] 段）/ Logging ----
     # 必须在这里写：Add-LogSection 只在**没有** [Log] 段时才补整段，
     # 而已部署的 ini 都已有 [Log] 段 → 段内的新键永远不会被补上（实测 queue_capacity 缺失）。
@@ -321,8 +315,11 @@ foreach ($route in $routes) {
         Copy-Item -LiteralPath $ini -Destination (Join-Path $dir "Dx11FsrBridge.ini.bak-$stamp") -Force
         foreach ($k in $configValues.Keys) { Set-IniValue -Path $ini -Key $k -Value $configValues[$k] }
         Set-IniValueIfMissing -Path $ini -Key 'RenderScaleScales' -Value '0.5,0.6,0.7,0.8,0.9,1.0,1.2,1.5,2.0'
-        Set-IniValueIfMissing -Path $ini -Key 'NgxReflex' -Value 'on'
-        Set-IniValueIfMissing -Path $ini -Key 'NgxDlssg' -Value 'off'
+        Set-IniValueIfMissing -Path $ini -Key 'FbFrameGen' -Value '0'
+        Set-IniValueIfMissing -Path $ini -Key 'FbFrameGenBackend' -Value 'auto'
+        Set-IniValueIfMissing -Path $ini -Key 'FbLowLatency' -Value 'on'
+        Set-IniValueIfMissing -Path $ini -Key 'FbLowLatencyBackend' -Value 'auto'
+        Set-IniValueIfMissing -Path $ini -Key 'NgxDlssgMode' -Value '2x'
         Set-IniValueIfMissing -Path $ini -Key 'NgxMvPrecisionUpgrade' -Value '0'
         $added = Add-LogSection -Path $ini
         # 重置模板同步（防止升级后模板不同步）
@@ -330,8 +327,11 @@ foreach ($route in $routes) {
             Copy-Item -LiteralPath $defIni -Destination "$defIni.bak-$stamp" -Force
             foreach ($k in $configValues.Keys) { Set-IniValue -Path $defIni -Key $k -Value $configValues[$k] }
             Set-IniValueIfMissing -Path $defIni -Key 'RenderScaleScales' -Value '0.5,0.6,0.7,0.8,0.9,1.0,1.2,1.5,2.0'
-            Set-IniValueIfMissing -Path $defIni -Key 'NgxReflex' -Value 'on'
-            Set-IniValueIfMissing -Path $defIni -Key 'NgxDlssg' -Value 'off'
+            Set-IniValueIfMissing -Path $defIni -Key 'FbFrameGen' -Value '0'
+            Set-IniValueIfMissing -Path $defIni -Key 'FbFrameGenBackend' -Value 'auto'
+            Set-IniValueIfMissing -Path $defIni -Key 'FbLowLatency' -Value 'on'
+            Set-IniValueIfMissing -Path $defIni -Key 'FbLowLatencyBackend' -Value 'auto'
+            Set-IniValueIfMissing -Path $defIni -Key 'NgxDlssgMode' -Value '2x'
             Set-IniValueIfMissing -Path $defIni -Key 'NgxMvPrecisionUpgrade' -Value '0'
             [void](Add-LogSection -Path $defIni)
             $cfgNote = if ($added) { 'config 已改（含新增 [Log] 段）+ default_config 同步' } else { 'config 已改 + default_config 同步' }

@@ -165,6 +165,36 @@ constexpr std::size_t k_idx_set_color_space1 = 38;
 constexpr std::size_t k_idx_factory_create_swap_chain = 10;
 constexpr std::size_t k_idx_factory2_create_swap_chain_for_hwnd = 15;
 
+// 2026-12-25（配置键合并）：超分/帧生成/低延迟三组共用同一后端选择语法（精确小写 auto/native/ngx）。
+enum class BackendPref : std::uint8_t
+{
+    Auto = 0,
+    Native = 1,
+    Ngx = 2,
+};
+
+inline bool parse_backend_pref(const wchar_t *raw, BackendPref &out)
+{
+    if (raw == nullptr)
+        return false;
+    if (std::wcscmp(raw, L"auto") == 0)
+    {
+        out = BackendPref::Auto;
+        return true;
+    }
+    if (std::wcscmp(raw, L"native") == 0)
+    {
+        out = BackendPref::Native;
+        return true;
+    }
+    if (std::wcscmp(raw, L"ngx") == 0)
+    {
+        out = BackendPref::Ngx;
+        return true;
+    }
+    return false;
+}
+
 struct Config
 {
     bool enabled = true;
@@ -217,22 +247,19 @@ struct Config
     // 2026-12-20（Phase 1 DX11 帧生成前置）：用共享 BackBuffer 的 D3D12 Flip SwapChain 代理输出，
     // 默认 0；成功时游戏 D3D11 渲染零转译，失败自动 fail-open 回退原生交换链。
     bool fb_d3d12_swapchain = false;
-    // 2026-12-20（Phase 2A DX11 原生帧生成）：启用官方 amd_fidelityfx_framegeneration_dx12.dll
-    // （隐含启用 D3D12 交换链代理），默认 0；缺少运行时 DLL 或创建失败时自动回退 Phase 1 直出。
-    bool ffx_frame_gen = false;
-    // 2026-12-20（Stage B，NGX DLSS-G Phase 1）：opt-in 开关（默认 false/off）；仅 NGX 后端 +
-    // NVIDIA RTX 且预检通过时启用 Streamline DLSS-G 与 D3D12 代理，失败 fail-open 回退原生。
-    bool ngx_dlssg_on = false;
-    // 2026-12-20（Phase 2B 真 4K HUD-less 抓帧）：仅在 FfxFrameGen=1 时生效，默认 1。
+    // 2026-12-25（配置键合并）：FbFrameGen / FbFrameGenBackend / FbLowLatency / FbLowLatencyBackend。
+    bool fb_frame_gen = false;
+    BackendPref fb_frame_gen_backend = BackendPref::Auto;
+    ngx_reflex::Mode fb_low_latency = ngx_reflex::Mode::On;
+    BackendPref fb_low_latency_backend = BackendPref::Auto;
+    // 2026-12-20（Phase 2B 真 4K HUD-less 抓帧）：仅在 FbFrameGen=1 且走 native 帧生成时生效，默认 1。
     bool ffx_frame_gen_hudless = true;
-    // 2026-12-25（Feat #1）：AMD Anti-Lag 2 低延迟（非 Streamline 且 native 后端生效，默认开）。
-    bool ffx_antilag2 = true;
     // 0 = 不限帧；> 0 为 Anti-Lag 2 帧率上限（钳制到 1000）。
     std::uint32_t ffx_antilag2_max_fps = 0u;
     bool fb_fast_state_tracking = false;
     bool fb_motion_vectors_jittered = false;
     bool fb_positive_motion_vector_scale = false;
-    bool ffx_use_reactive_mask = false;
+    bool fb_use_reactive_mask = false;
     std::uint32_t ffx_sharpness_percent = 0;
     // Phase 1：FSR2 5-PS 合成族跳过（默认关闭）。开启后在"上一次累积 pass 被桥成功替换"
     // 的前提下跳过 4 个 render-size 预处理 pass，消除双跑残余。见 FbFamilyTakeover.h。
@@ -340,7 +367,7 @@ struct Config
     std::uint32_t fb_jitter_mode = 3;
     bool fb_depth_inverted = true; // 游戏深度逆方向（0=far）；FSR2 默认 0=near
     bool ffx_decode_motion = true;  // 游戏 motion 为 R10G10B10A2 平方编码 → 解码 R16G16_FLOAT
-    bool ffx_hdr_input = true;      // 游戏 10-bit HDR 管线
+    bool fb_hdr = false;            // FbHdr（共用 HDR 标志，默认 0，与发布模板/旧 FfxHdr 代码缺省 1 不同，已统一）
     bool ffx_auto_exposure = true;  // 2026-08-25 用户确认：原神需要自动曝光
     bool ffx_non_linear = true;     // 非线性色彩空间（OptiScaler 实证）
     float ffx_velocity_factor = 0.5f; // FSR2 高亮稳定性（OptiScaler 用 0.5）
@@ -974,6 +1001,59 @@ std::atomic_uint32_t g_zc_out_mark_count { 0 }; // 累计标记次数；槽号 =
 constexpr std::uint32_t k_zc_vendor_nvidia = 0x10DEu;
 constexpr std::uint32_t k_zc_vendor_amd = 0x1002u;
 std::atomic_uint32_t g_adapter_vendor { 0 };        // 首个成功路由的适配器厂商；0=未知(fail-closed)
+
+// 2026-12-25（配置键合并）：帧生成/低延迟统一谓词（全文件所有判断只调这四个谓词）。
+static bool fg_wants_native()
+{
+    return g_config.fb_frame_gen &&
+           (g_config.fb_frame_gen_backend == BackendPref::Native ||
+            (g_config.fb_frame_gen_backend == BackendPref::Auto &&
+             ffx::backend() == ffx::BackendKind::Native));
+}
+
+static bool fg_wants_ngx()
+{
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    return g_config.fb_frame_gen &&
+           (g_config.fb_frame_gen_backend == BackendPref::Ngx ||
+            (g_config.fb_frame_gen_backend == BackendPref::Auto &&
+             ffx::backend() == ffx::BackendKind::Ngx));
+#else
+    return false;
+#endif
+}
+
+static bool low_latency_uses_reflex()
+{
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    if (g_config.fb_low_latency == ngx_reflex::Mode::Off)
+        return false;
+    if (g_config.fb_low_latency_backend == BackendPref::Ngx)
+        return true;
+    if (g_config.fb_low_latency_backend == BackendPref::Native)
+        return false;
+    const std::uint32_t vendor = g_adapter_vendor.load(std::memory_order_relaxed);
+    if (vendor != 0u)
+        return vendor == k_zc_vendor_nvidia;
+    return ffx::backend() == ffx::BackendKind::Ngx;
+#else
+    return false;
+#endif
+}
+
+static bool low_latency_uses_antilag2()
+{
+    if (g_config.fb_low_latency == ngx_reflex::Mode::Off)
+        return false;
+    if (g_config.fb_low_latency_backend == BackendPref::Native)
+        return true;
+    if (g_config.fb_low_latency_backend == BackendPref::Ngx)
+        return false;
+    const std::uint32_t vendor = g_adapter_vendor.load(std::memory_order_relaxed);
+    if (vendor != 0u)
+        return vendor == k_zc_vendor_amd;
+    return ffx::backend() == ffx::BackendKind::Native;
+}
 std::atomic_bool g_zc_vendor_gate_logged { false }; // 门禁行每进程一次
 // 门禁的粘滞结论：三态而不是 bool —— k_zc_gate_undecided=未判定、k_zc_gate_allow=放行、
 // k_zc_gate_deny=不注入。取值用命名常量：状态位散落在门禁块与日志行里，字面量 `1`/`2` 读代码时
@@ -2082,8 +2162,12 @@ void load_config()
         // → 有效运动 = −mv_g ✓ 与游戏一致。旧默认 0（−renderSize）把运动再翻转回 +mv_g
         // → 历史重投影方向全反 → 运动中历史每帧被拒/错位 → AA 退化为单帧放大（锯齿）。
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbMotionVectorScaleMode", 1, config_path.c_str()) == 1;
-    g_config.ffx_use_reactive_mask =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"FfxUseReactiveMask", 1, config_path.c_str()) != 0;
+    g_config.fb_use_reactive_mask =
+        GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbUseReactiveMask", 0, config_path.c_str()) != 0;
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    ngx::set_use_reactive_mask(g_config.fb_use_reactive_mask);
+    ngx12::set_use_reactive_mask(g_config.fb_use_reactive_mask);
+#endif
     g_config.fb_family_skip =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbFamilySkip", 0, config_path.c_str()) != 0;
     g_config.fb_family_expire_ms = std::clamp<std::uint32_t>(
@@ -2159,14 +2243,46 @@ void load_config()
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbJitterDelay", 0, config_path.c_str()) != 0;
     g_config.fb_force_reset =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbForceReset", 0, config_path.c_str()) != 0;
-    g_config.ffx_hdr_input =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"FfxHdr", 1, config_path.c_str()) != 0;
+    {
+        wchar_t hdr_buf[32] {};
+        GetPrivateProfileStringW(L"Dx11FsrBridge", L"FbHdr", L"0",
+                                 hdr_buf, static_cast<DWORD>(std::size(hdr_buf)), config_path.c_str());
+        std::wstring hdr_s(hdr_buf);
+        const auto b = hdr_s.find_first_not_of(L" \t");
+        const auto e = hdr_s.find_last_not_of(L" \t");
+        hdr_s = (b == std::wstring::npos) ? std::wstring() : hdr_s.substr(b, e - b + 1);
+        for (auto &ch : hdr_s)
+            ch = static_cast<wchar_t>(towlower(ch));
+        int hdr_mode = 0;
+        bool hdr_invalid = false;
+        if (hdr_s == L"1" || hdr_s == L"true" || hdr_s == L"on")
+            hdr_mode = 1;
+        else if (hdr_s == L"0" || hdr_s == L"false" || hdr_s == L"off")
+            hdr_mode = 0;
+        else
+            hdr_invalid = true;
+        g_config.fb_hdr = (hdr_mode != 0);
+        if (hdr_invalid)
+            g_config.logging.pending_warnings.emplace_back(
+                "fb_hdr config_warn reason=hdr_mode_invalid raw=" + narrow(hdr_buf));
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+        ngx::set_hdr_mode(hdr_mode, hdr_s.c_str(), hdr_invalid);
+        ngx12::set_hdr_mode(hdr_mode, hdr_s.c_str(), hdr_invalid);
+#endif
+    }
     g_config.ffx_auto_exposure =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"FfxAutoExposure", 1, config_path.c_str()) != 0;
     g_config.ffx_non_linear =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"FfxNonLinear", 1, config_path.c_str()) != 0;
-    ffx::set_use_pq_chain(
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"FfxPqChain", 1, config_path.c_str()) != 0);
+    {
+        const int fb_pq_chain =
+            GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbPqChain", 1, config_path.c_str());
+        ffx::set_use_pq_chain(fb_pq_chain != 0);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+        ngx::set_pq_chain(fb_pq_chain != 0);
+        ngx12::set_pq_chain(fb_pq_chain != 0);
+#endif
+    }
     g_config.ffx_velocity_factor = std::clamp<float>(
         static_cast<float>(GetPrivateProfileIntW(L"Dx11FsrBridge", L"FfxVelocityFactor", 50, config_path.c_str())) / 100.0f,
         0.0f, 1.0f);
@@ -2220,29 +2336,73 @@ void load_config()
     // 0（默认）= 原生 D3D11 SwapChain。按 §二.7 与 package.ini / Deploy-Bridge.ps1 同步。
     g_config.fb_d3d12_swapchain =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbD3D12SwapChain", 0, config_path.c_str()) != 0;
-    // 2026-12-20（Phase 2A DX11 原生帧生成）：1 = 原生接入 FidelityFX Frame Generation（隐含启用
-    // D3D12 交换链代理），0（默认）= 关。按 §二.7 与 package.ini / Deploy-Bridge.ps1 同步。
-    g_config.ffx_frame_gen =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"FfxFrameGen", 0, config_path.c_str()) != 0;
-    // 2026-12-20（Phase 2B 真 4K HUD-less 抓帧）：仅在 FfxFrameGen=1 时生效；1（默认）= 开启，
-    // 0 = 关闭（便于单变量 A/B 对比 UI 边缘清晰度与帧率）。
+    // 2026-12-25（配置键合并）：FbFrameGen + FbFrameGenBackend（替代 FfxFrameGen / NgxDlssg）。
+    {
+        wchar_t fg_buf[64] {};
+        const DWORD fg_len = GetPrivateProfileStringW(
+            L"Dx11FsrBridge", L"FbFrameGen", L"0", fg_buf,
+            static_cast<DWORD>(std::size(fg_buf)), config_path.c_str());
+        const amd_antilag2::EnabledParseResult fg_parsed =
+            amd_antilag2::parse_enabled(fg_buf, static_cast<std::size_t>(fg_len),
+                                        std::size(fg_buf));
+        g_config.fb_frame_gen = fg_parsed.enabled;
+        if (fg_parsed.invalid)
+            g_config.logging.pending_warnings.emplace_back(
+                "framegen config_warn reason=invalid raw=" + narrow(fg_buf));
+        g_config.fb_frame_gen_backend = BackendPref::Auto;
+        {
+            wchar_t fgb_buf[64] {};
+            const DWORD fgb_len = GetPrivateProfileStringW(
+                L"Dx11FsrBridge", L"FbFrameGenBackend", L"auto", fgb_buf,
+                static_cast<DWORD>(std::size(fgb_buf)), config_path.c_str());
+            std::wstring fgb_s(fgb_buf);
+            const auto b = fgb_s.find_first_not_of(L" \t");
+            const auto e = fgb_s.find_last_not_of(L" \t");
+            fgb_s = (b == std::wstring::npos) ? std::wstring() : fgb_s.substr(b, e - b + 1);
+            BackendPref pref = BackendPref::Auto;
+            if (parse_backend_pref(fgb_s.c_str(), pref) && static_cast<std::size_t>(fgb_len) < std::size(fgb_buf) - 1)
+                g_config.fb_frame_gen_backend = pref;
+            else
+                g_config.logging.pending_warnings.emplace_back(
+                    "framegen_backend config_warn reason=invalid raw=" + narrow(fgb_buf) +
+                    " fallback=auto");
+        }
+    }
+    // 2026-12-20（Phase 2B 真 4K HUD-less 抓帧）：仅在 native 帧生成时生效；1（默认）= 开启，0 = 关闭。
     g_config.ffx_frame_gen_hudless =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"FfxFrameGenHudless", 1, config_path.c_str()) != 0;
-    // 2026-12-25（Feat #1）：AMD Anti-Lag 2（默认 1=开，支持 on/off/1/0/true/false/yes/no）。
-    // 按 §二.7 与 package.ini / Deploy-Bridge.ps1 / 实机 ini 同步；Release 分支无条件读取。
+    // 2026-12-25（配置键合并）：FbLowLatency + FbLowLatencyBackend（替代 FfxAntiLag2 / NgxReflex）。
     {
-        wchar_t al2_buf[64] {};
-        const DWORD al2_len = GetPrivateProfileStringW(
-            L"Dx11FsrBridge", L"FfxAntiLag2", L"1", al2_buf,
-            static_cast<DWORD>(std::size(al2_buf)), config_path.c_str());
-        const amd_antilag2::EnabledParseResult al2_parsed =
-            amd_antilag2::parse_enabled(al2_buf, static_cast<std::size_t>(al2_len),
-                                        std::size(al2_buf));
-        g_config.ffx_antilag2 = al2_parsed.enabled;
-        if (al2_parsed.invalid)
+        wchar_t ll_buf[64] {};
+        const DWORD ll_len = GetPrivateProfileStringW(
+            L"Dx11FsrBridge", L"FbLowLatency", L"on", ll_buf,
+            static_cast<DWORD>(std::size(ll_buf)), config_path.c_str());
+        const bool ll_truncated = static_cast<std::size_t>(ll_len) >= std::size(ll_buf) - 1;
+        const ngx_reflex::ModeParseResult ll_parsed = ngx_reflex::parse_mode(
+            ll_buf, static_cast<std::size_t>(ll_len), std::size(ll_buf));
+        g_config.fb_low_latency = ll_parsed.mode;
+        if (ll_parsed.invalid || ll_truncated)
+            g_config.logging.pending_warnings.emplace_back(
+                "low_latency config_warn reason=mode_invalid raw=" + narrow(ll_buf));
+        g_config.fb_low_latency_backend = BackendPref::Auto;
         {
-            LOG_WARN(blog::cat::core, "amd_antilag2 config_warn reason=invalid raw=" + narrow(al2_buf));
+            wchar_t llb_buf[64] {};
+            const DWORD llb_len = GetPrivateProfileStringW(
+                L"Dx11FsrBridge", L"FbLowLatencyBackend", L"auto", llb_buf,
+                static_cast<DWORD>(std::size(llb_buf)), config_path.c_str());
+            std::wstring llb_s(llb_buf);
+            const auto b = llb_s.find_first_not_of(L" \t");
+            const auto e = llb_s.find_last_not_of(L" \t");
+            llb_s = (b == std::wstring::npos) ? std::wstring() : llb_s.substr(b, e - b + 1);
+            BackendPref pref = BackendPref::Auto;
+            if (parse_backend_pref(llb_s.c_str(), pref) && static_cast<std::size_t>(llb_len) < std::size(llb_buf) - 1)
+                g_config.fb_low_latency_backend = pref;
+            else
+                g_config.logging.pending_warnings.emplace_back(
+                    "low_latency_backend config_warn reason=invalid raw=" + narrow(llb_buf) +
+                    " fallback=auto");
         }
+        // Anti-Lag 2 内置帧率上限（保留 FFX 段）。
         const int al2_max_fps =
             GetPrivateProfileIntW(L"Dx11FsrBridge", L"FfxAntiLag2MaxFps", 0, config_path.c_str());
         g_config.ffx_antilag2_max_fps = amd_antilag2::clamp_max_fps(al2_max_fps);
@@ -2269,7 +2429,7 @@ void load_config()
     // 与「单开输出键=未请求，不是故障」的口径自相矛盾（§五.1 判据与动作同源）。
     // 故与输入键相与：输入键=0 ⇒ 输出请求位=0 ⇒ 后端 reason 恒 off。
     ffx::set_zero_copy_output(g_config.ffx_zero_copy && g_config.ffx_zero_copy_output);
-    ffx::set_hdr_input(g_config.ffx_hdr_input);
+    ffx::set_hdr_input(g_config.fb_hdr);
         // ---- D13 十键读取（SDS §3.13.1）+ 键 11 NgxCrossKeyReuse + 键 12 NgxZeroCopy + 键 13
     //      NgxRefuseUnsupported：紧邻 FfxHdr 的读取点 ----
     // 此处 blog::init() 尚未执行 ⇒ 13 个 setter 只存值、一行日志都不打；
@@ -2281,9 +2441,9 @@ void load_config()
     //    显式 native ⇒ native 且不告警；
     //    显式空值 / NGX / Native / 拼错 ⇒ native + backend_invalid 告警。
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
-    // ---- 键 1：FfxBackend（唯一走 ffx12 命名空间的键——不存在 ngx::set_backend）----
+    // ---- 键 1：FbUpscaleBackend（唯一走 ffx 命名空间的键——不存在 ngx::set_backend）----
     wchar_t backend_buf[64] {};
-    GetPrivateProfileStringW(L"Dx11FsrBridge", L"FbBackend", L"auto",
+    GetPrivateProfileStringW(L"Dx11FsrBridge", L"FbUpscaleBackend", L"auto",
                              backend_buf, static_cast<DWORD>(std::size(backend_buf)),
                              config_path.c_str());
     const std::wstring backend_value(backend_buf);
@@ -2335,36 +2495,6 @@ void load_config()
         ngx_dlssg::add_extra_plugin_dir(d.c_str());
 #endif
 
-    // ---- 键 4：NgxHdr（非 PQ 链路径下的手动两态：1 = 强制 HDR / 0 = 强制 SDR；默认 0）----
-    // 2026-12-20（同步 5253d08 后的语义）：NgxPqChain=1（默认）在真实 HDR10 交换链（G2084 +
-    //   R10G10B10A2）下已自动把 PQ 解码为线性 FP16 并强制开启 IsHDR | AutoExposure（覆盖本键），
-    //   SDR 自动旁路。本键现仅在 pq_linear 未激活时生效（手动两态，不跟随游戏状态）；保持默认 0
-    //   可避免 SDR 误置 IsHDR（以及 NgxPqChain=0 直喂 PQ 码值时置 IsHDR 引发拖影）。
-    // 2026-12-01（两态化）：auto 四级探测链已整段删除；旧配置里的 auto / 空 / 无法识别
-    //   一律映射为 0（强制 SDR）并记 config_warn 位 hdr_mode_invalid，原始串随快照打印。
-    {
-        wchar_t hdr_buf[32] {};
-        GetPrivateProfileStringW(L"Dx11FsrBridge", L"NgxHdr", L"0",
-                                 hdr_buf, static_cast<DWORD>(std::size(hdr_buf)),
-                                 config_path.c_str());
-        std::wstring hdr_s(hdr_buf);
-        // trim 两侧空白
-        const auto b = hdr_s.find_first_not_of(L" \t");
-        const auto e = hdr_s.find_last_not_of(L" \t");
-        hdr_s = (b == std::wstring::npos) ? std::wstring() : hdr_s.substr(b, e - b + 1);
-        for (auto &ch : hdr_s) ch = static_cast<wchar_t>(towlower(ch));
-        int hdr_mode = 0;
-        bool hdr_invalid = false;
-        if (hdr_s == L"1" || hdr_s == L"true" || hdr_s == L"on")
-            hdr_mode = 1;
-        else if (hdr_s == L"0" || hdr_s == L"false" || hdr_s == L"off")
-            hdr_mode = 0;
-        else
-            hdr_invalid = true;
-        ngx::set_hdr_mode(hdr_mode, hdr_s.c_str(), hdr_invalid);
-        ngx12::set_hdr_mode(hdr_mode, hdr_s.c_str(), hdr_invalid);
-    }
-
     // ---- 键 5：NgxRenderPreset（P-11：默认 0 = 不设 preset，跟随 NGX 自身规则）----
     // 0 = 六个 preset 参数一个都不设，由 NGX 按性能档自行决定（与 OptiScaler 的
     // RenderPresetForAll=0 同义）。合法值 5..15 可显式指定档位。
@@ -2378,12 +2508,6 @@ void load_config()
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxSetFrameTimeDelta", 1, config_path.c_str());
     ngx::set_frame_time_delta(ngx_dt != 0);
     ngx12::set_frame_time_delta(ngx_dt != 0);
-
-    // ---- 键 7：NgxUseReactiveMask（默认 0）----
-    const int ngx_react =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxUseReactiveMask", 0, config_path.c_str());
-    ngx::set_use_reactive_mask(ngx_react != 0);
-    ngx12::set_use_reactive_mask(ngx_react != 0);
 
     // ---- 键 7b：NgxDepthScale（2026-11-17 增，PR A / A3；默认 1.0）----
     // 深度提取 CS 的值域归一化倍数（b0.x）。默认 1.0 = 与改动前**逐字节等价**。
@@ -2472,12 +2596,6 @@ void load_config()
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxZeroCopy", 1, config_path.c_str());
     ngx::set_zero_copy(ngx_zc != 0);
 
-    // 2026-12-19：NGX 后端的 HDR10 门控 GPU PQ↔FP16 线性链（默认 1，与 FfxPqChain 同口径；SDR 自动旁路）。
-    const int ngx_pq_chain =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxPqChain", 1, config_path.c_str());
-    ngx::set_pq_chain(ngx_pq_chain != 0);
-    ngx12::set_pq_chain(ngx_pq_chain != 0);
-
     // ---- 键 13：NgxRefuseUnsupported（2026-11-29 增；默认 0）----
     // 1 = NGX 初始化**之前**按 GetFeatureRequirements 的答案拒绝「架构不支持 / OS 版本过低」的能力：
     //     这一局不创建超分实例，按既有 fail-open 交回原生上采样（判定在 NgxFeatureGate.h）；
@@ -2493,51 +2611,35 @@ void load_config()
     ngx::set_refuse_unsupported(ngx_refuse != 0);
     ngx12::set_refuse_unsupported(ngx_refuse != 0);
 
-    // ---- NgxReflex（2026-12-20 增；2026-12-23 默认 on）：NVIDIA Reflex 低延迟（仅 NGX 后端）----
-    // 缺键走默认 L"on"（不告警）；显式空值/非法值/超长截断回退 off 并写入 pending_warnings。
-    {
-        wchar_t reflex_buf[64] {};
-        const DWORD reflex_len = GetPrivateProfileStringW(
-            L"Dx11FsrBridge", L"NgxReflex", L"on", reflex_buf,
-            static_cast<DWORD>(std::size(reflex_buf)), config_path.c_str());
-        const bool reflex_truncated =
-            static_cast<std::size_t>(reflex_len) >= std::size(reflex_buf) - 1;
-        const ngx_reflex::ModeParseResult reflex_parsed = ngx_reflex::parse_mode(
-            reflex_buf, static_cast<std::size_t>(reflex_len), std::size(reflex_buf));
-        ngx_reflex::set_mode(reflex_parsed.mode);
-        if (reflex_parsed.invalid || reflex_truncated)
-        {
-            // load_config() 跑在 blog::init() 之前，直接写日志会被丢弃，故写入 pending_warnings 延迟回放。
-            g_config.logging.pending_warnings.emplace_back(
-                "ngx_reflex config_warn reason=mode_invalid raw=" + narrow(reflex_buf));
-        }
-    }
+    // ---- FbLowLatencyBackend / FbLowLatency 已有的 Reflex 侧激活（2026-12-25 合并键）----
+    if (g_config.fb_low_latency_backend != BackendPref::Native)
+        ngx_reflex::set_mode(g_config.fb_low_latency);
+    else
+        ngx_reflex::set_mode(ngx_reflex::Mode::Off);
     ngx_reflex::set_conflict_probe(&optiscaler_reflex_conflict_probe);
 
-    // ---- NgxDlssg（2026-12-20 增；默认 off）：NVIDIA DLSS-G 帧生成（仅 NGX 后端 + NVIDIA RTX）----
-    // 2026-12-23：按 Streamline v2.14.16 官方规范放开 MFG（on/1/2x、3x..6x、dynamic、dynamic:<FPS>），
-    // 真 MFG 能力与动态倍率统一由运行期 slDLSSGGetState() 探测钳制/回退 2x。
-    // 缺键走默认 L"off"（不告警）；显式空值/非法值/超长截断回退 off 并写入 pending_warnings。
-    // parse_mode 为纯内联函数（4 构型均可编译）；运行期回调仅在 NGX && DLSSG 双宏下注册。
+    // ---- NgxDlssgMode（2026-12-25 合并键；仅 FbFrameGen=1 且非 native 帧生成后端时生效）----
     {
         wchar_t dlssg_buf[64] {};
         const DWORD dlssg_len = GetPrivateProfileStringW(
-            L"Dx11FsrBridge", L"NgxDlssg", L"off", dlssg_buf,
+            L"Dx11FsrBridge", L"NgxDlssgMode", L"2x", dlssg_buf,
             static_cast<DWORD>(std::size(dlssg_buf)), config_path.c_str());
         const bool dlssg_truncated =
             static_cast<std::size_t>(dlssg_len) >= std::size(dlssg_buf) - 1;
-        const ngx_dlssg::ModeParseResult dlssg_parsed = ngx_dlssg::parse_mode(
+        ngx_dlssg::ModeParseResult dlssg_parsed = ngx_dlssg::parse_mode(
             dlssg_buf, static_cast<std::size_t>(dlssg_len), std::size(dlssg_buf));
-        const bool dlssg_requested = (dlssg_parsed.mode != ngx_dlssg::Mode::Off);
-        if (dlssg_parsed.invalid || dlssg_truncated)
+        if (dlssg_parsed.invalid || dlssg_truncated || dlssg_parsed.mode == ngx_dlssg::Mode::Off)
         {
-            // load_config() 跑在 blog::init() 之前，直接写日志会被丢弃，故写入 pending_warnings 延迟回放。
             g_config.logging.pending_warnings.emplace_back(
                 "ngx_dlssg config_warn reason=mode_invalid raw=" + narrow(dlssg_buf));
+            dlssg_parsed.mode = ngx_dlssg::Mode::On;
+            dlssg_parsed.num_frames_to_generate = 1;
+            dlssg_parsed.dynamic_target_fps = 0;
         }
+        const bool read_dlssg_cb_active =
+            g_config.fb_frame_gen && g_config.fb_frame_gen_backend != BackendPref::Native;
 #if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
-        g_config.ngx_dlssg_on = dlssg_requested;
-        ngx::set_dlssg_shared_input(g_config.ngx_dlssg_on);
+        ngx::set_dlssg_shared_input(read_dlssg_cb_active);
         ngx_dlssg::MfgConfig mfg_cfg {};
         mfg_cfg.mode = dlssg_parsed.mode;
         mfg_cfg.num_frames_to_generate = dlssg_parsed.num_frames_to_generate;
@@ -2552,9 +2654,8 @@ void load_config()
 #else
         // 2026-12-20（Stage B，SDS §3.4）：NGX ON 但 DLSS-G 未编入：on 仅告警并保持关闭，
         // 不引用任何 ngx_dlssg:: 运行期符号（避免 LNK2019 与空转共享纹理）。
-        g_config.ngx_dlssg_on = false;
         ngx::set_dlssg_shared_input(false);
-        if (dlssg_requested)
+        if (g_config.fb_frame_gen && g_config.fb_frame_gen_backend == BackendPref::Ngx)
         {
             g_config.logging.pending_warnings.emplace_back(
                 "ngx_dlssg config_warn reason=dlssg_not_compiled");
@@ -2563,13 +2664,13 @@ void load_config()
     }
 #else
     // ---- REQ-08：NGX 未编译进本产物 ----
-    // 十三个键里只有 FfxBackend 有消费者（后端选择器归 ffx12），其余 12 个 NGX 键在 OFF
-    // 构型下没有任何消费者，故不读（键 13 NgxRefuseUnsupported 也不读：#if 分支里才有消费者）。缺键（lpDefault=L"auto"）/ 显式 auto ⇒ 交给
-    // resolve_backend_auto 按型号判；显式 native ⇒ 静默 native（不告警）；
-    // 精确 ngx 与非法值 ⇒ 强制 Native + 一条固定告警。
+    // 十三个键里只有 FbUpscaleBackend 有消费者（后端选择器归 ffx），其余 NGX 键在 OFF
+    // 构型下没有任何消费者，故不读（键 13 NgxRefuseUnsupported 也不读：#if 分支里才有消费者）。
+    // 缺键（lpDefault=L"auto"）/ 显式 auto ⇒ 交给 resolve_backend_auto 按型号判；
+    // 显式 native ⇒ 静默 native（不告警）；精确 ngx 与非法值 ⇒ 强制 Native + 一条固定告警。
     {
         wchar_t backend_buf[64] {};
-        GetPrivateProfileStringW(L"Dx11FsrBridge", L"FbBackend", L"auto",
+        GetPrivateProfileStringW(L"Dx11FsrBridge", L"FbUpscaleBackend", L"auto",
                                  backend_buf, static_cast<DWORD>(std::size(backend_buf)),
                                  config_path.c_str());
         // auto 在本构型下**合法**、不告警：型号判为 RTX 时才有必要提示"想走 ngx 但没编进来"，
@@ -2580,6 +2681,12 @@ void load_config()
             g_config.logging.pending_warnings.emplace_back(
                 "ngx_core backend=native config_warn bits=ngx_not_compiled");
         ffx::set_backend(ffx::BackendKind::Native);
+    }
+    if (g_config.fb_low_latency != ngx_reflex::Mode::Off &&
+        g_config.fb_low_latency_backend == BackendPref::Ngx)
+    {
+        g_config.logging.pending_warnings.emplace_back(
+            "low_latency config_warn reason=ngx_not_compiled");
     }
 #endif
     ffx::set_auto_exposure(g_config.ffx_auto_exposure);
@@ -3686,8 +3793,12 @@ void install_exit_process_hook()
 {
     if (g_exit_process_hook_installed.load(std::memory_order_acquire))
         return;
-    if (!g_config.ngx_dlssg_on)
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    if (!g_config.fb_frame_gen || g_config.fb_frame_gen_backend == BackendPref::Native)
         return;
+#else
+    return;
+#endif
     HMODULE main_mod = GetModuleHandleW(nullptr);
     if (main_mod == nullptr)
         return;
@@ -4158,8 +4269,8 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_in
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
     // 2026-12-20（NGX Reflex Phase 1）：必须在 original_present 判空之后、调用原 Present 之前；
     // 避免无原函数时留下未闭合帧。外源交换链早退已在本函数开头处理。
-    // 仅在 NGX 后端调用：诊断 Present 探针也可能让非 NGX 构型装上本钩子，不能触发 Reflex 激活。
-    const bool reflex_backend = ffx::backend() == ffx::BackendKind::Ngx;
+    // 2026-12-25（配置键合并）：由 FbLowLatencyBackend 选中 Reflex 且 FbLowLatency!=off 时调用。
+    const bool reflex_backend = low_latency_uses_reflex();
     if (reflex_backend)
         ngx_reflex::on_present_pre(swapchain);
 #endif
@@ -4174,7 +4285,7 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_in
     if ((flags & DXGI_PRESENT_TEST) == 0 && SUCCEEDED(present_hr))
         g_p1_present_epoch.fetch_add(1, std::memory_order_relaxed);
     // 2026-12-25（Feat #1）：纯 D3D11 回退路径 AMD Anti-Lag 2（Present 返回后由驱动插入同步延时）。
-    if (ffx::backend() == ffx::BackendKind::Native && g_config.ffx_antilag2 &&
+    if (low_latency_uses_antilag2() && !low_latency_uses_reflex() &&
         (flags & DXGI_PRESENT_TEST) == 0)
     {
         amd_antilag2::dx11_on_present_post(
@@ -4357,7 +4468,8 @@ HRESULT STDMETHODCALLTYPE hooked_resize_buffers(
             // 2026-12-20（NGX Reflex Phase 1）：成功 resize 后通知 Reflex 重绑设备并丢弃未闭合帧；
             // 放在 GetDesc 成功块之外，避免 GetDesc 失败时漏掉 Reflex 重绑。
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
-            ngx_reflex::on_resize(swapchain);
+            if (low_latency_uses_reflex())
+                ngx_reflex::on_resize(swapchain);
 #endif
             DXGI_SWAP_CHAIN_DESC resized {};
             if (SUCCEEDED(swapchain->GetDesc(&resized)))
@@ -4459,7 +4571,7 @@ bool is_hdr10_color_space(DXGI_COLOR_SPACE_TYPE color_space)
     //        唯一例外是 SetColorSpace1 那一刻后缓冲恰为 16F，而全部实机日志中
     //        从未出现过 10/9）。即目标游戏的 HDR 走 PQ，不走 G10。
     //      ⇒ 只有「16F 后缓冲 + G10 色空间」的程序才会走到 true（目标游戏不在其列）。
-    //      ⇒ 逃生舱：NgxHdr=1 强制 HDR（见 package.ini 的 NgxHdr 说明）。
+    //      ⇒ 逃生舱：FbHdr=1 强制 HDR（见 package.ini 的 FbHdr 说明）。
     //
     //   ⇒ 判据 = G10 色空间 **且** 后缓冲格式为 R16G16B16A16_FLOAT(_TYPELESS)。
     //   ★ G10 在 dxgicommon.h 的 DXGI_COLOR_SPACE_TYPE 里只有一个成员：
@@ -5926,7 +6038,7 @@ void dlssg_log_adapter(int level, const char *msg)
 ngx_dlssg::PrecheckInput ngx_dlssg_conflict_probe()
 {
     ngx_dlssg::PrecheckInput in {};
-    in.enabled = g_config.ngx_dlssg_on;
+    in.enabled = fg_wants_ngx();
     in.backend_is_ngx = (ffx::backend() == ffx::BackendKind::Ngx);
     in.vendor_nvidia =
         (g_adapter_vendor.load(std::memory_order_relaxed) == k_zc_vendor_nvidia);
@@ -7907,7 +8019,7 @@ bool try_fb_upscale_draw(
                 sdk_in.transparency = transparency_tex;
                 sdk_in.output_target = output_tex;
                 sdk_in.reset = g_config.fb_force_reset || st->reset_next;
-                sdk_in.use_reactive_mask = g_config.ffx_use_reactive_mask;
+                sdk_in.use_reactive_mask = g_config.fb_use_reactive_mask;
                 // RCAS 锐化：此前 `FfxSharpnessPercent` 只被读取、**从不使用**（与
                 // mv_decode / transparency / 硬编码 flags 同类的"配置存在但从未接线"死键）。
                 // 默认 0 ⇒ enable_sharpening=false，行为与现状一致；设 >0 才真正打开。
@@ -8485,7 +8597,7 @@ bool try_fb_upscale_draw(
                 // Phase 1 尚无游戏 simulation 钩子，此处以 upscale 提交点近似 SIMULATION_START/END 与
                 // RENDERSUBMIT_START；未激活时 on_upscale_submit 仅一次原子读早退。
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
-                if (ffx::backend() == ffx::BackendKind::Ngx)
+                if (low_latency_uses_reflex())
                     ngx_reflex::on_upscale_submit();
 #endif
                 // 2026-12-24（Perf #17）：将 m_bb_d11 的延迟 Wait(v2) 移至 ffx::dispatch() 之后、后处理写后缓冲之前。
@@ -8712,7 +8824,7 @@ bool try_fb_upscale_draw(
                                 " mv_fmt=" + std::to_string(f_motion) +
                                 " pq_active=" + std::to_string(ffx::pq_chain_active() ? 1 : 0) +
                                 " nonlin_cfg=" + std::to_string(g_config.ffx_non_linear ? 1 : 0) +
-                                " hdr_cfg=" + std::to_string(g_config.ffx_hdr_input ? 1 : 0) +
+                                " hdr_cfg=" + std::to_string(g_config.fb_hdr ? 1 : 0) +
                                 " autoexp_cfg=" + std::to_string(g_config.ffx_auto_exposure ? 1 : 0) +
                                 " near=" + std::to_string(sdk_in.camera_near) +
                                 " far=" + std::to_string(sdk_in.camera_far) +
@@ -8895,7 +9007,7 @@ bool try_fb_upscale_draw(
                             " mv_decode=" + std::to_string(g_config.ffx_decode_motion ? 1 : 0) +
                             " mv_decode_wired=" + std::to_string(ffx::decode_motion_wired() ? 1 : 0) +
                             " reactive=" + std::to_string(sdk_in.use_reactive_mask ? 1 : 0) +
-                            " hdr=" + std::to_string(g_config.ffx_hdr_input ? 1 : 0) +
+                            " hdr=" + std::to_string(g_config.fb_hdr ? 1 : 0) +
                             " autoexp=" + std::to_string(g_config.ffx_auto_exposure ? 1 : 0) +
                             " nonlin=" + std::to_string(g_config.ffx_non_linear ? 1 : 0) +
                             " vf=" + std::to_string(g_config.ffx_velocity_factor) +
@@ -9886,11 +9998,11 @@ void install_context_hooks(ID3D11DeviceContext *context)
     // Release 恒为 on-demand 极简模式：不 patch PSSetShaderResources / PSSetConstantBuffers /
     // RSSetViewports / CopyResource 四个高频透传槽位。
     const bool need_hudless_rtv_hook =
-        g_config.ffx_frame_gen && g_config.ffx_frame_gen_hudless &&
+        fg_wants_native() && g_config.ffx_frame_gen_hudless &&
         ffx::backend() == ffx::BackendKind::Native;
     const bool need_dlssg_sdr_ui_hooks =
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
-        g_config.ngx_dlssg_on;
+        fg_wants_ngx();
 #else
         false;
 #endif
@@ -9923,7 +10035,7 @@ void install_context_hooks(ID3D11DeviceContext *context)
         { k_idx_clear_dsv, reinterpret_cast<void *>(&hooked_clear_dsv) },
     });
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
-    if (g_config.ngx_dlssg_on)
+    if (fg_wants_ngx())
     {
         patches.emplace_back(k_idx_om_set_blend_state,
                              reinterpret_cast<void *>(&hooked_om_set_blend_state));
@@ -11106,14 +11218,13 @@ bool swapchain_present_hook_needed()
     if (g_config.fb_present_probe)
         return true;
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
-    if (ffx::backend() == ffx::BackendKind::Ngx && ngx_reflex::requested())
+    if (low_latency_uses_reflex() && ngx_reflex::requested())
         return true;
 #endif
     // 2026-12-25（Feat #1）：纯 D3D11 回退路径（未走 D3D12 代理/FG）且存在 AMD DX11 驱动扩展时，
     // 启用 Present 钩子在 Present 后驱动侧插入 Anti-Lag 2 同步延时。
-    if (g_config.ffx_antilag2 &&
-        ffx::backend() == ffx::BackendKind::Native &&
-        !g_config.ffx_frame_gen && !g_config.fb_d3d12_swapchain &&
+    if (low_latency_uses_antilag2() &&
+        !g_config.fb_frame_gen && !g_config.fb_d3d12_swapchain &&
         GetModuleHandleA("amdxx64.dll") != nullptr)
         return true;
     return false;
@@ -11145,7 +11256,8 @@ void install_swapchain_hooks(IDXGISwapChain *swapchain)
     // 2026-12-20（NGX Reflex Phase 1）：交换链重建/地址复用（ABA）时通知 Reflex 重绑设备并丢弃未闭合帧；
     // NgxReflex=off 时 on_resize 仅一次原子读早退，不写任何原子标志。
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
-    ngx_reflex::on_resize(swapchain);
+    if (low_latency_uses_reflex())
+        ngx_reflex::on_resize(swapchain);
 #endif
 
     // 2026-12-07（M-11）：登记游戏交换链至无锁白名单，使 Detours 回调可区分游戏交换链与外源交换链。
@@ -11756,14 +11868,10 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
     }
 
     // 2026-12-20（Phase 1 / 2A / Stage B：共享 BackBuffer D3D12 Flip SwapChain 代理）：
-    // 触发条件：FbD3D12SwapChain=1、FfxFrameGen=1 或 NgxDlssg=on（即使 FbD3D12SwapChain=0）。
+    // 触发条件：FbD3D12SwapChain=1 或 FbFrameGen=1（即使 FbD3D12SwapChain=0）。
     // 仅对 D3D11 游戏设备生效；失败按策略回退普通代理或原生 CreateSwapChainForHwnd（fail-open）。
     const bool want_proxy =
-        (g_config.fb_d3d12_swapchain || g_config.ffx_frame_gen ||
-#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
-         g_config.ngx_dlssg_on ||
-#endif
-         false) &&
+        (g_config.fb_d3d12_swapchain || g_config.fb_frame_gen) &&
         original_create_swap_chain_for_hwnd != nullptr &&
         device != nullptr && hwnd != nullptr && desc != nullptr && swapchain != nullptr;
     if (want_proxy)
@@ -11799,19 +11907,19 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             // 回调均锁外调用，代理路径直接传入 D3D12 设备供 NVAPI/fakenvapi 绑定。
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
             cb.on_sync_present_pre = [](void *proxy, ID3D12Device *d12_dev) {
-                if (ffx::backend() == ffx::BackendKind::Ngx)
+                if (low_latency_uses_reflex())
                     ngx_reflex::on_present_pre(proxy, d12_dev);
             };
 #endif
             // 2026-12-23（P1 多实例活性改用 Present 帧级）：代理路径的 Present 完成回调
             // 同样要推进帧计数，因此移到 NGX 门控之外（NGX OFF 构型也需要该计数）。
-            // Reflex 回调仍只在 NGX 构型且后端为 Ngx 时编译/调用；NGX OFF 下用 (void)
+            // Reflex 回调仍只在 NGX 构型且低延迟选到 Reflex 时编译/调用；NGX OFF 下用 (void)
             // 消掉未用参数告警（present_hr 已被上方 SUCCEEDED 判断使用）。
             cb.on_sync_present_post = [](void *proxy, std::int32_t present_hr) {
                 if (SUCCEEDED(static_cast<HRESULT>(present_hr)))
                     g_p1_present_epoch.fetch_add(1, std::memory_order_relaxed);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
-                if (ffx::backend() == ffx::BackendKind::Ngx)
+                if (low_latency_uses_reflex())
                     ngx_reflex::on_present_post(proxy, present_hr);
 #else
                 (void)proxy;
@@ -11819,29 +11927,34 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             };
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
             cb.on_sync_resize = [](void *proxy) {
-                if (ffx::backend() == ffx::BackendKind::Ngx)
+                if (low_latency_uses_reflex())
                     ngx_reflex::on_resize(proxy);
             };
 #endif
             bool dlssg_streamline_allowed = false;
-            // 2026-12-21：无条件幂等落位后端选择（FbBackend=auto 时按适配器决定），
-            // 供下方后端专属帧生成路由（NGX=DLSS-G / native=FSRFG）判断。
+            // 2026-12-21：无条件幂等落位后端选择（FbUpscaleBackend=auto 时按适配器决定），
+            // 供下方帧生成后端路由判断。
             route_from_d3d11_device(d11_dev);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
-            if (g_config.ngx_dlssg_on)
+            if (fg_wants_ngx())
             {
                 dlssg_streamline_allowed = ngx_dlssg::precheck_allow();
                 if (!dlssg_streamline_allowed)
                     ngx::set_dlssg_shared_input(false);
             }
+            else
+            {
+                ngx::set_dlssg_shared_input(false);
+            }
 #endif
-            // 2026-12-21：默认情况下 NGX 后端帧生成只走 DLSS-G，FFX（native）超分后端只走 FSRFG。
+            // 2026-12-25（配置键合并）：FbFrameGen=1 时帧生成后端按 FbFrameGenBackend 路由：
+            // auto 跟随当前超分后端（native→FSRFG，ngx→DLSS-G）；显式 native/ngx 可独立选择。
             const bool backend_is_native = (ffx::backend() == ffx::BackendKind::Native);
             const bool reshade_present =
                 detect_reshade_for_factory_hook(original_create_swap_chain_for_hwnd);
             const bool want_fg =
-                g_config.ffx_frame_gen && backend_is_native && !dlssg_streamline_allowed;
-            if (g_config.ffx_frame_gen && !backend_is_native && !dlssg_streamline_allowed)
+                fg_wants_native() && backend_is_native && !dlssg_streamline_allowed;
+            if (fg_wants_native() && !backend_is_native && !dlssg_streamline_allowed)
                 LOG_INFO(blog::cat::core, "ffx_frame_gen skipped reason=ngx_backend");
             const bool opti_fsrfg_input = want_fg && optiscaler_fg_input_is_fsrfg();
             cb.enable_frame_gen = want_fg;
@@ -11850,9 +11963,9 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             // 2026-12-25（FFX 帧生成独立 UI 通道）：把独立 UI RT 名牌合成/丢弃回调交给交换链代理。
             cb.composite_nameplate_to_ui = &nameplate_overlay::composite_to_ui_rtv_and_release;
             cb.discard_nameplate_token = &nameplate_overlay::discard_token;
-            // 2026-12-25（Feat #1）：AMD Anti-Lag 2（仅 native 后端且非 Streamline 时启用；
-            // 与 NgxReflex 互斥于后端，不会重复挂接）。
-            cb.enable_antilag2 = g_config.ffx_antilag2 && backend_is_native && !dlssg_streamline_allowed;
+            // 2026-12-25（配置键合并）：低延迟后端由 FbLowLatencyBackend 决定（与超分/帧生成后端解耦）；
+            // 若已由 Streamline DLSS-G 接管（dlssg_streamline_allowed）则不再启用 Anti-Lag 2。
+            cb.enable_antilag2 = low_latency_uses_antilag2() && !dlssg_streamline_allowed;
             cb.antilag2_max_fps = g_config.ffx_antilag2_max_fps;
             cb.bypass_reshade_d3d12 = (!dlssg_streamline_allowed && reshade_present);
             if (opti_fsrfg_input)
@@ -13066,10 +13179,10 @@ void initialize()
         deferred_cam_exe_base = exe_base;
         deferred_cam_hook_cfg = hook_cfg;
         // 2026-12-23（相机偏移提取顺序）：与下方 dlssg_camera_wanted 共用同一谓词，在任何跳板补丁安装前预提取原生相机偏移。
-        const bool dlssg_camera_wanted_pre = g_config.ffx_frame_gen ||
+        const bool dlssg_camera_wanted_pre = g_config.fb_frame_gen ||
             (g_config.fb_upscale && ffx::backend() == ffx::BackendKind::Native)
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
-            || g_config.ngx_dlssg_on
+            || fg_wants_ngx()
 #endif
             ;
         if (dlssg_camera_wanted_pre && hook_cfg.camera_rva != 0u && hook_cfg.projection_setter_rva != 0u)
@@ -13077,10 +13190,10 @@ void initialize()
             pre_cam_extract_ok = il2cpp_callsite::extract_native_camera_offsets(
                 exe_base, hook_cfg.camera_rva, hook_cfg.projection_setter_rva, pre_cam_offsets);
         }
-        // 2026-12-21：FfxFrameGen=1 隐含启用 D3D12 代理，不再要求同时设 FbD3D12SwapChain=1；
-        // 显式 FbBackend=ngx 时跳过 FSRFG 专用的 proj_setter 钩子。
+        // 2026-12-21：FbFrameGen=1 隐含启用 D3D12 代理，不再要求同时设 FbD3D12SwapChain=1；
+        // 显式 FbUpscaleBackend=ngx 时跳过 FSRFG 专用的 proj_setter 钩子。
         const bool want_proj_for_fg =
-            g_config.ffx_frame_gen && (ffx::backend() == ffx::BackendKind::Native);
+            fg_wants_native() && (ffx::backend() == ffx::BackendKind::Native);
         if (want_proj_for_fg)
         {
             if (il2cpp_callsite::install_projection_setter(exe_base, hook_cfg))
@@ -13183,10 +13296,10 @@ void initialize()
     {
         // 2026-12-23（MLFI 4.0.2 相机去量化 / 超分 P1）：FfxFrameGen=1 及 native 纯超分路径均安装原生相机钩子，
         // 使超分器（`ffxDispatch` 前置 MV 去量化）与 FFX-FG 都能取得逐实例 NativeCameraSnapshot，避免退回到无精度旧位姿。
-        bool dlssg_camera_wanted = g_config.ffx_frame_gen ||
+        bool dlssg_camera_wanted = g_config.fb_frame_gen ||
             (g_config.fb_upscale && ffx::backend() == ffx::BackendKind::Native);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
-        dlssg_camera_wanted = dlssg_camera_wanted || g_config.ngx_dlssg_on;
+        dlssg_camera_wanted = dlssg_camera_wanted || fg_wants_ngx();
 #endif
         if (dlssg_camera_wanted)
         {

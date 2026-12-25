@@ -278,7 +278,7 @@ jobs:
           # 宽字符串必须按 UTF-16 查（AGENTS.md §四.A）
           $bytes = [IO.File]::ReadAllBytes((Resolve-Path $dll).Path)
           $uni = [Text.Encoding]::Unicode.GetString($bytes)
-          foreach ($needle in @('NgxRenderPreset', 'NgxHdr', 'ngx_hdr_decision', 'NgxReflex', 'NgxDlssg')) {
+          foreach ($needle in @('NgxRenderPreset', 'FbHdr', 'ngx_hdr_decision', 'FbLowLatency', 'NgxDlssgMode')) {
             if (-not $uni.Contains($needle)) { throw "NGX config string '$needle' missing from $dll" }
           }
           Write-Host 'NGX config strings present in binary'

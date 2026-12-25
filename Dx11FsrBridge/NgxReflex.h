@@ -26,7 +26,7 @@
 namespace ngx_reflex
 {
 
-// ---- 配置模式（NgxReflex=off/on/boost，兼容数字 0/1/2）----
+// ---- 配置模式（FbLowLatency=off/on/boost，兼容数字 0/1/2）----
 enum class Mode : std::uint8_t
 {
     Off = 0,
