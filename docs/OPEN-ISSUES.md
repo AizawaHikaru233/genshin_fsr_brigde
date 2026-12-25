@@ -143,24 +143,28 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 ---
 
-## 19. `NgxReflex` Phase 1（NVIDIA Reflex 低延迟，默认 `on`）：`on` 已通过实机验收；其余分支与延迟/帧率 A/B 未验证
+## 19. `NgxReflex` Phase 1 / Phase 2（NVIDIA Reflex 低延迟，默认 `on`）：Render 线程精准边界与诊断遥测已落地，其余分支与外部 A/B 未验证
 
-**现状**：`Dx11FsrBridge.ini` 的 `[Dx11FsrBridge]` 段提供 `NgxReflex`（默认 `on`；接受 `off`/`on`/`boost` 与数字 `0`/`1`/`2`，大小写无关）。仅在 `FbBackend=ngx` 且 NVIDIA 显卡时生效（`native` 后端不挂载）：首次 Present 激活后每帧发 `NVIDIA Reflex` PCL 延迟标记 `0..5` 并在 `PRESENT_END` 后调用 `NvAPI_D3D_Sleep`。设备绑定改为通用 `IUnknown`（支持显式 D3D12 设备与 D3D11/D3D12 自动探测）；`nvapi64.dll` 不可用时借用已加载 `fakenvapi.dll`（不卸载借用模块），`GetSleepStatus` 改为可选，激活日志补充 `provider=` 与 `dev=`。冲突判定改为仅在 Streamline（`sl.dlss_g.dll` / `sl.reflex.dll`）存在时输出一次 `ngx_reflex yield reason=...` 并退让（不再因 `OptiScaler.ini` 帧生成/限帧配置主动退让，以便 OptiScaler 转 FSR 等模型识别 Reflex）。`D3D12SwapChainProxy` 非 Streamline 路径在锁外接入 Reflex 帧前/帧后/Resize 回调（RAII 保证异常早退闭合帧且不持锁 Sleep）。任一设备/NVAPI 失败锁存 disabled 并尝试 `SetSleepMode(disable)`，游戏按原路径继续（fail-open）。`NgxReflex=off` 时不安装 Present 钩子、不加载 NVAPI。
+**现状**：`Dx11FsrBridge.ini` 的 `[Dx11FsrBridge]` 段提供 `NgxReflex`（默认 `on`；接受 `off`/`on`/`boost` 与数字 `0`/`1`/`2`，大小写无关）。仅在 `FbBackend=ngx` 且 NVIDIA 显卡时生效（`native` 后端不挂载）：`Sleep` 完成后立即发 `SIMULATION_START(0)`，本帧首个 D3D11 RT/DSV/UAV 绑定（`hooked_om_set_render_targets*`，已排除 `D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL` 与 `D3D11_KEEP_UNORDERED_ACCESS_VIEWS`）在 Present 线程发 `SIMULATION_END(1) + RENDERSUBMIT_START(2)`（`try_fb_upscale_draw` 兜底），`Present` 前（已过滤 `DXGI_PRESENT_TEST`）发 `RENDERSUBMIT_END(3) + PRESENT_START(4)`，`Present` 后发 `PRESENT_END(5)` 并调用 `NvAPI_D3D_Sleep`。仅诊断构建（`DX11FSRBRIDGE_ENABLE_DIAGNOSTICS=1`）每 256 次 `Sleep` 在锁外调用 E1 实证 `NvAPI_D3D_GetLatency`（`15400 B`、`0x00013C28`）输出 `ngx_reflex latency_stats`，生产构建零遥测代码与静态缓冲。设备绑定改为通用 `IUnknown`（支持显式 D3D12 设备与 D3D11/D3D12 自动探测）；`nvapi64.dll` 不可用时借用已加载 `fakenvapi.dll`（不卸载借用模块），`GetSleepStatus` 改为可选，激活日志补充 `provider=` 与 `dev=`。冲突判定改为仅在 Streamline（`sl.dlss_g.dll` / `sl.reflex.dll`）存在时输出一次 `ngx_reflex yield reason=...` 并退让（不再因 `OptiScaler.ini` 帧生成/限帧配置主动退让，以便 OptiScaler 转 FSR 等模型识别 Reflex）。`D3D12SwapChainProxy` 非 Streamline 路径在锁外接入 Reflex 帧前/帧后/Resize 回调（RAII 保证异常早退闭合帧且不持锁 Sleep）。任一设备/NVAPI 失败锁存 disabled 并尝试 `SetSleepMode(disable)`，游戏按原路径继续（fail-open）。`NgxReflex=off` 时不安装 Present 钩子、不加载 NVAPI。
 
-**实机验收（2026-12-20，RTX 4070 SUPER，HDR10，发布构建，`NgxReflex=on`）**：用户目视确认「画面没问题」并正常退出。日志：`ngx_core backend=ngx`、`ngx_reflex armed mode=on set_sleep_rc=0 status_rc=0 low_lat=0 vrr=0 cpl_vsync=0`（仅 1 次，位于首个 Present 之前，故 `low_lat=0` 属预期时序）、`present frame=1→17408`、`DISPATCH_OK`×24（`gen=1→16384`）、`ngx_vt_guard armed wrappers=10`；0 `ngx_reflex yield` / 0 `ngx_reflex disabled` / 0 `DISPATCH_FAILED` / 0 `ngx_vt_guard trip|state` / 0 崩溃，`Call QuitApplication` → `OnApplicationQuit` 正常退出。
+**实机验收（Phase 1，2026-12-20，RTX 4070 SUPER，HDR10，发布构建，`NgxReflex=on`）**：用户目视确认「画面没问题」并正常退出。日志：`ngx_core backend=ngx`、`ngx_reflex armed mode=on set_sleep_rc=0 status_rc=0 low_lat=0 vrr=0 cpl_vsync=0`（仅 1 次，位于首个 Present 之前，故 `low_lat=0` 属预期时序）、`present frame=1→17408`、`DISPATCH_OK`×24（`gen=1→16384`）、`ngx_vt_guard armed wrappers=10`；0 `ngx_reflex yield` / 0 `ngx_reflex disabled` / 0 `DISPATCH_FAILED` / 0 `ngx_vt_guard trip|state` / 0 崩溃，`Call QuitApplication` → `OnApplicationQuit` 正常退出。
+
+**实机验收（Phase 2 Render 线程精准边界 + 诊断遥测，2026-12-25，`1763b8b`，RTX 4070 SUPER，4K HDR10，`NgxDlssg=off` + `NgxReflex=on`）**：
+- **诊断构建**：`ngx_reflex armed mode=on provider=nvapi64 dev=d3d11 set_sleep_rc=0 status_rc=0`，采集 `48/48` 条 `ngx_reflex latency_stats` 全部 `valid=64 pcl_n=64`，`present frame=12288`、`gen=10240 DISPATCH_OK`，0 错误/告警；常规 4K 3D 稳态 `sim_us ~91–158 µs`、`submit_us ~2.8–4.4 ms`、`present_us ~0.2 ms`、`gpu_active_us ~5.3–6.0 ms`、`osq_us - gpu_us ~16–58 µs`、`pcl_us ~6.6–8.0 ms`；较重 3D 段 `submit_us ~4.3–5.4 ms`、`gpu_active_us ~5.9–6.6 ms`、`osq_us - gpu_us ~0.25–2.0 ms`、`pcl_us ~7.3–9.4 ms`。
+- **生产无诊断构建**：`ngx_reflex armed mode=on provider=nvapi64 dev=d3d11 set_sleep_rc=0 status_rc=0`、`latency_stats` 0 行、`present frame=13312`、`gen=8192 DISPATCH_OK`、`camera_calls=5121 native_faults=0`，0 错误，用户目视确认「画面没问题」（未做外部 PresentMon A/B，不宣称额外 FPS 或延迟改善百分比）。
 
 **未验证 / 待办（NOT VERIFIED）**：
 
 1. **其余 E2 分支待做**：`NgxReflex=off` 回归（0 新增日志 / 不安装 Present 钩子）、`NgxReflex=boost`、非法值分支（`pending_warnings` 回放 `ngx_reflex config_warn reason=mode_invalid raw=...` 并回落 `off`）；默认 `on` 经 `D3D12SwapChainProxy` 代理路径（含 `NgxDlssg=on`）与 Streamline 冲突退让目前仅有构建/单测覆盖，尚缺单独实机日志对照。改完 ini 需重启游戏（配置只在启动时读一次）。
 2. **`GetSleepStatus` 的 `low_lat` 翻转未验证**：激活时在首个 `Present`/`Sleep` 之前查询一次，实测 `rc=0 low_lat=0`；首次 `Sleep` 后 `low_lat` 是否变为 1 尚无日志证据。
-3. **无外部 A/B 数据**：尚未用 PresentMon 等外部工具做 `off`/`on`/`boost` 同场景对照；Phase 1 不声明延迟或帧率改善百分比（禁用进程内热路径计时探针）。
+3. **无外部 A/B 数据**：尚未用 PresentMon 等外部工具做 `off`/`on`/`boost` 同场景对照；不声明延迟或帧率改善百分比（禁用进程内热路径计时探针）。
 4. **冲突检测仅首次激活一次**：首次 Present 之后才延迟加载 Streamline、或中途在 OptiScaler 菜单开启 FG/限帧时不会二次检测；遇到此类情况需重启或手动 `NgxReflex=off`。
-5. **合成标记时点近似**：Phase 1 无游戏 simulation 钩子，`SIMULATION_START(0)` / `SIMULATION_END(1)` / `RENDERSUBMIT_START(2)` 在 `try_fsr2_translation_draw` 调用 `ffx12::dispatch` 前统一发出，并非真实 simulation 帧边界；精确时点需后续接入 simulation 钩子。
-6. **可选符号不参与 Phase 1**：`NvAPI_Unload` 与 `NvAPI_D3D_GetLatency` 仅做可选解析，不调用；正常退出不调用 `SetSleepMode(disable)`（由 OS/驱动随进程回收）。
+5. **主线程模拟边界未接入（暂不推进）**：Phase 2（`1763b8b`）已将 Render 线程边界修正至 `Sleep` 后发 `SIMULATION_START`、首 D3D11 RT/DSV/UAV 绑定发 `SIMULATION_END + RENDERSUBMIT_START`（覆盖完整 D3D11 提交 `2.8–5.4 ms`）；实测常规 4K 稳态 `osq_us - gpu_us` 已仅 `~16–58 µs`，暂不挂接高风险主线程 `PeekMessageW` / `PlayerLoop` 钩子。
+6. **遥测与退出符号边界**：`NvAPI_D3D_GetLatency` 已在诊断构建（`DX11FSRBRIDGE_ENABLE_DIAGNOSTICS=1`）每 256 次 `Sleep` 采样（生产构建零开销/零静态缓冲）；`NvAPI_Unload` 仅做可选解析不调用，正常退出不调用 `SetSleepMode(disable)`（由 OS/驱动随进程回收）。
 
-**推进需要什么**：按上述剩余分支各跑一局并核对日志；若需量化收益，需提权后用外部工具做无诊断构建 A/B。真实 simulation 帧边界标记另立变更单。
+**推进需要什么**：按上述剩余分支各跑一局并核对日志；若需量化收益，需提权后用外部工具做无诊断构建 A/B。
 
-**相关代码位置**：`Dx11FsrBridge/NgxReflex.h`、`Dx11FsrBridge/NgxReflex.cpp`、`Dx11FsrBridge/NgxReflexTest.cpp`、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`load_config`、`optiscaler_reflex_conflict_probe`、`swapchain_present_hook_needed`、`hooked_present`、`try_fsr2_translation_draw`、`hooked_resize_buffers`、`install_swapchain_hooks`、`DllMain`）、`Dx11FsrBridge/Dx11FsrBridge.package.ini`、`scripts/Deploy-Bridge.ps1`。
+**相关代码位置**：`Dx11FsrBridge/NgxReflex.h`、`Dx11FsrBridge/NgxReflex.cpp`、`Dx11FsrBridge/NgxReflexTest.cpp`、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`load_config`、`optiscaler_reflex_conflict_probe`、`swapchain_present_hook_needed`、`hooked_present`、`hooked_om_set_render_targets`、`hooked_om_set_render_targets_and_uavs`、`install_context_hooks`、`try_fb_upscale_draw`、`hooked_resize_buffers`、`install_swapchain_hooks`、`DllMain`）、`Dx11FsrBridge/Dx11FsrBridge.package.ini`、`scripts/Deploy-Bridge.ps1`。
 
 ---
 
