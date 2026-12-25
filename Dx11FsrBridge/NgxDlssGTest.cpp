@@ -3200,6 +3200,19 @@ void test_dlssg_should_submit_frame()
     CHECK(!dlssg_should_submit_frame(true, false, false, true, true));
 }
 
+// 2026-12-25（OSD/FPS 浮窗 FG 呈现帧率检测）：clamp_presented_frames 边界校验。
+void test_clamp_presented_frames()
+{
+    using namespace ngx_dlssg;
+
+    CHECK_EQ(clamp_presented_frames(0u), 1u);
+    CHECK_EQ(clamp_presented_frames(1u), 1u);
+    CHECK_EQ(clamp_presented_frames(2u), 2u);
+    CHECK_EQ(clamp_presented_frames(6u), 6u);
+    CHECK_EQ(clamp_presented_frames(7u), 6u);
+    CHECK_EQ(clamp_presented_frames(std::numeric_limits<std::uint32_t>::max()), 6u);
+}
+
 } // namespace
 
 int main()
@@ -3228,6 +3241,7 @@ int main()
     test_p1_present_liveness();
     test_ui_expected_outputs();
     test_dlssg_should_submit_frame();
+    test_clamp_presented_frames();
 
     std::printf("NgxDlssGTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

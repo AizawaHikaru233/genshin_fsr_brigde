@@ -96,28 +96,49 @@ class FpsTracker
 {
 public:
     static constexpr std::size_t kGraphPoints = 120;
+    static constexpr std::uint32_t kMaxPresentedMult = 6u;
+
+    FpsTracker() noexcept
+    {
+        m_mults.fill(1u);
+    }
 
     void reset() noexcept
     {
         m_samples.fill(0.0f);
+        m_mults.fill(1u);
         m_write = 0;
         m_count = 0;
         m_latest_ms = 0.0;
+        m_latest_mult = 1u;
     }
 
-    void record_ms(double dt_ms) noexcept
+    void record_ms(double dt_ms, std::uint32_t presented_frames = 1u) noexcept
     {
         if (!(dt_ms > 0.05 && dt_ms < 2000.0))
             return;
+        const std::uint32_t mult =
+            std::clamp<std::uint32_t>(presented_frames, 1u, kMaxPresentedMult);
         m_latest_ms = dt_ms;
+        m_latest_mult = mult;
         m_samples[m_write] = static_cast<float>(dt_ms);
+        m_mults[m_write] = static_cast<std::uint8_t>(mult);
         m_write = (m_write + 1) % kGraphPoints;
         if (m_count < kGraphPoints)
             ++m_count;
     }
 
     std::size_t sample_count() const noexcept { return m_count; }
+    std::uint32_t last_presented_mult() const noexcept { return m_latest_mult; }
+    // 保持返回原始渲染帧间隔（供 io.DeltaTime 等逻辑使用）。
     double frame_ms_latest() const noexcept { return m_latest_ms; }
+    // FG 生效后的等效单帧耗时（ms）。
+    double frame_ms_effective_latest() const noexcept
+    {
+        return m_latest_ms > 0.0
+                   ? (m_latest_ms / static_cast<double>(std::max<std::uint32_t>(1u, m_latest_mult)))
+                   : 0.0;
+    }
 
     double frame_ms_avg() const noexcept
     {
@@ -129,43 +150,69 @@ public:
         return sum / static_cast<double>(m_count);
     }
 
-    // 近 8 帧平滑瞬时 FPS，避免单帧抖动导致数字闪烁难以阅读。
+    // 近 8 帧平滑瞬时呈现 FPS（含 FG 倍率）。
     double fps_instant() const noexcept
     {
         if (m_count == 0)
             return 0.0;
         const std::size_t n = std::min<std::size_t>(m_count, 8);
-        double sum = 0.0;
+        double sum_ms = 0.0;
+        double sum_mult = 0.0;
         for (std::size_t i = 0; i < n; ++i)
         {
             const std::size_t idx = (m_write + kGraphPoints - 1 - i) % kGraphPoints;
-            sum += static_cast<double>(m_samples[idx]);
+            sum_ms += static_cast<double>(m_samples[idx]);
+            sum_mult += static_cast<double>(std::max<std::uint8_t>(1u, m_mults[idx]));
         }
-        const double avg = sum / static_cast<double>(n);
-        return avg > 0.0 ? (1000.0 / avg) : 0.0;
+        return sum_ms > 0.0 ? (sum_mult * 1000.0 / sum_ms) : 0.0;
+    }
+
+    // 近 8 帧平滑瞬时原始渲染 FPS（不含 FG 倍率）。
+    double fps_base_instant() const noexcept
+    {
+        if (m_count == 0)
+            return 0.0;
+        const std::size_t n = std::min<std::size_t>(m_count, 8);
+        double sum_ms = 0.0;
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            const std::size_t idx = (m_write + kGraphPoints - 1 - i) % kGraphPoints;
+            sum_ms += static_cast<double>(m_samples[idx]);
+        }
+        return sum_ms > 0.0 ? (static_cast<double>(n) * 1000.0 / sum_ms) : 0.0;
     }
 
     double fps_avg() const noexcept
     {
-        const double avg = frame_ms_avg();
-        return avg > 0.0 ? (1000.0 / avg) : 0.0;
+        if (m_count == 0)
+            return 0.0;
+        double sum_ms = 0.0;
+        double sum_mult = 0.0;
+        for (std::size_t i = 0; i < m_count; ++i)
+        {
+            sum_ms += static_cast<double>(m_samples[i]);
+            sum_mult += static_cast<double>(std::max<std::uint8_t>(1u, m_mults[i]));
+        }
+        return sum_ms > 0.0 ? (sum_mult * 1000.0 / sum_ms) : 0.0;
     }
 
-    // 窗口内 99% 分位（最慢 1% 帧）换算的 1% Low FPS。
+    // 窗口内 99% 分位（最慢 1% 等效呈现帧）换算的 1% Low FPS。
     double fps_1pct_low() const noexcept
     {
         if (m_count == 0)
             return 0.0;
         std::array<float, kGraphPoints> sorted {};
         for (std::size_t i = 0; i < m_count; ++i)
-            sorted[i] = m_samples[i];
+        {
+            sorted[i] = m_samples[i] / static_cast<float>(std::max<std::uint8_t>(1u, m_mults[i]));
+        }
         std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(m_count));
         const std::size_t idx = std::min(m_count - 1, (m_count * 99) / 100);
         const double p99_ms = static_cast<double>(sorted[idx]);
         return p99_ms > 0.0 ? (1000.0 / p99_ms) : 0.0;
     }
 
-    // 按时间从旧到新输出 kGraphPoints 个帧时间（ms），未填满前部补 0。
+    // 按时间从旧到新输出 kGraphPoints 个等效单帧耗时（ms），未填满前部补 0。
     void graph_ms(float out[kGraphPoints]) const noexcept
     {
         for (std::size_t i = 0; i < kGraphPoints; ++i)
@@ -175,14 +222,20 @@ public:
         const std::size_t pad = kGraphPoints - m_count;
         const std::size_t start = (m_count == kGraphPoints) ? m_write : 0;
         for (std::size_t i = 0; i < m_count; ++i)
-            out[pad + i] = m_samples[(start + i) % kGraphPoints];
+        {
+            const std::size_t idx = (start + i) % kGraphPoints;
+            out[pad + i] = m_samples[idx] /
+                           static_cast<float>(std::max<std::uint8_t>(1u, m_mults[idx]));
+        }
     }
 
 private:
     std::array<float, kGraphPoints> m_samples {};
+    std::array<std::uint8_t, kGraphPoints> m_mults {};
     std::size_t m_write = 0;
     std::size_t m_count = 0;
     double m_latest_ms = 0.0;
+    std::uint32_t m_latest_mult = 1u;
 };
 
 // ---- 保留 UTF-8 注释的 INI 文本更新器 ----

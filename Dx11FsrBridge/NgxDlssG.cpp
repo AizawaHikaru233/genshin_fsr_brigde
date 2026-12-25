@@ -249,6 +249,9 @@ std::atomic<bool> g_pool_share_failed { false };
 // 热路径仅读原子，避免持锁判据。
 std::atomic<bool> g_user_fg_enabled { false };
 std::atomic<bool> g_upscaler_paused { false };
+// 2026-12-25（OSD/FPS 浮窗 FG 呈现帧率检测）：缓存最近一次有效 3D FG 呈现倍率（钳制到 [1, 6]），
+// 热路径仅做一次无锁原子读，不在 Present 上增加 slDLSSGGetState 调用。
+std::atomic<std::uint32_t> g_last_presented_frames { 1u };
 
 // 2026-12-20（Stage B，双锁无嵌套纪律）：
 //   - g_pre_overlay_mutex 是叶子锁：只保护纯内存 HUDLess 缓存，持有期间不调 PoolExportFn、
@@ -1031,6 +1034,9 @@ std::uint64_t g_opts_epoch = 0;
 UiAlphaFallbackLatch g_uialpha_preset_a_latch {};
 // 2026-12-21（P4）：slDLSSGGetState 采样门控（仅 g_control_mutex 保护）。
 StateSampleGate g_state_sample_gate;
+// 2026-12-25（OSD/FPS 浮窗 FG 呈现帧率检测）：仅在采样键变化首帧返回 <=1 时武装，
+// 随后最多额外复查 3 帧以捕捉驱动异步生效的呈现倍率；受 g_control_mutex 保护。
+std::uint8_t g_presented_warmup_probes = 0u;
 // 2026-12-22（官方状态跃迁单帧 reset 与能力日志）：仅受 g_control_mutex 保护，
 // 与 invalidate_dlssg_opts_locked 解耦，保证选项失效/UIAlpha 回退不误触发 reset。
 TemporalResetTracker g_temporal_reset;
@@ -1056,6 +1062,7 @@ std::atomic<bool> g_did_cloth_repair_this_frame { false };
 void reset_state_sample_gate_locked() noexcept
 {
     g_state_sample_gate.reset();
+    g_presented_warmup_probes = 0u;
 }
 
 // 调用前提：仅持 g_control_mutex；严禁在持有任何叶子锁时调用。
@@ -5538,9 +5545,18 @@ bool is_upscaler_paused() noexcept
     return g_upscaler_paused.load(std::memory_order_acquire);
 }
 
+std::uint32_t last_presented_frames() noexcept
+{
+    if (!dlssg_submission_allowed())
+        return 1u;
+    return clamp_presented_frames(g_last_presented_frames.load(std::memory_order_acquire));
+}
+
 void set_upscaler_paused(bool paused) noexcept
 {
     const bool prev = g_upscaler_paused.exchange(paused, std::memory_order_acq_rel);
+    if (paused)
+        g_last_presented_frames.store(1u, std::memory_order_release);
     if (prev != paused)
     {
         std::lock_guard<std::mutex> lock(g_control_mutex);
@@ -5663,6 +5679,11 @@ void set_mfg_config(const MfgConfig &cfg) noexcept
         want_on = (cfg.mode != Mode::Off);
         g_mfg_config = cfg;
         g_user_fg_enabled.store(want_on, std::memory_order_release);
+        if (!want_on)
+        {
+            g_last_presented_frames.store(1u, std::memory_order_release);
+            g_presented_warmup_probes = 0u;
+        }
         if (changed)
             invalidate_dlssg_opts_locked();
         if (prev_on != want_on)
@@ -6012,6 +6033,7 @@ void on_swapchain_created(void *d3d11_device, void *d3d12_native_dev,
             g_cur_token = nullptr;
             g_last_dims = FrameDimsCache {};
             // 2026-12-21（P5）：交换链重建 → 选项缓存与采样门控全量失效。
+            g_last_presented_frames.store(1u, std::memory_order_release);
             invalidate_dlssg_opts_locked();
             g_temporal_reset.reset_all();
             g_camera_history.clear();
@@ -7947,12 +7969,20 @@ void on_present_pre(void *proxy_swapchain) noexcept
     if (!g_active.load(std::memory_order_acquire) ||
         g_disabled.load(std::memory_order_acquire) ||
         g_exiting.load(std::memory_order_acquire))
+    {
+        g_last_presented_frames.store(1u, std::memory_order_release);
         return;
+    }
 
     PresentPreActions act {};
     sl::FrameToken *ft = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_control_mutex);
+        if (!dlssg_submission_allowed())
+        {
+            g_last_presented_frames.store(1u, std::memory_order_release);
+            g_presented_warmup_probes = 0u;
+        }
         if (g_disabled.load(std::memory_order_relaxed) ||
             g_exiting.load(std::memory_order_relaxed))
             return;
@@ -7960,6 +7990,8 @@ void on_present_pre(void *proxy_swapchain) noexcept
         // 非 3D 帧在此处立即标记中断，确保即使后续获取 token 失败也不漏标。
         if (act.acquire_token)
         {
+            g_last_presented_frames.store(1u, std::memory_order_release);
+            g_presented_warmup_probes = 0u;
             g_temporal_reset.mark_discontinuity();
             g_camera_history.clear();
         }
@@ -8600,9 +8632,12 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
         sl::DLSSGMode query_mode = was_3d ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
         std::uint32_t query_gen = 1u;
         std::uint32_t query_target_fps = 0u;
+        bool key_changed = false;
         bool need_query = false;
+        std::uint64_t opts_epoch = 0;
         {
             std::lock_guard<std::mutex> lock(g_control_mutex);
+            opts_epoch = g_opts_epoch;
             if (was_3d)
             {
                 const EffectiveMfgOptions eff =
@@ -8624,7 +8659,34 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
             cur_key.effective_mode = static_cast<std::uint32_t>(query_mode);
             cur_key.num_frames_to_generate = query_gen;
             cur_key.dynamic_target_fps = query_target_fps;
+            // 2026-12-25（OSD/FPS 浮窗 FG 呈现帧率检测）：必须在 begin() 覆写 prev_key 前判定键变化。
+            key_changed = !g_state_sample_gate.has_prev_key ||
+                          (cur_key != g_state_sample_gate.prev_key);
+            if (key_changed)
+                g_presented_warmup_probes = 0u;
             need_query = g_state_sample_gate.begin(cur_key);
+            const bool can_present_fg =
+                was_3d && query_mode != sl::DLSSGMode::eOff &&
+                dlssg_submission_allowed() && !g_frame_sm.suspended &&
+                !g_disabled.load(std::memory_order_relaxed);
+            if (!can_present_fg)
+            {
+                g_presented_warmup_probes = 0u;
+                g_last_presented_frames.store(1u, std::memory_order_release);
+            }
+            else if (g_presented_warmup_probes > 0u)
+            {
+                if (!need_query)
+                {
+                    --g_presented_warmup_probes;
+                    need_query = true;
+                }
+                else if (!key_changed)
+                {
+                    // 防止与 StateSampleGate 的 tick<=4u 首启连查重叠导致超过 3 次额外探测。
+                    --g_presented_warmup_probes;
+                }
+            }
         }
         if (need_query)
         {
@@ -8676,6 +8738,36 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
                     {
                         g_caps_logged_this_swapchain = true;
                         log_caps = true;
+                    }
+                }
+                // 2026-12-25（OSD/FPS 浮窗 FG 呈现帧率检测）：锁外查询返回后复核运行态与 g_opts_epoch，
+                // 若查询期间发生模式热切（如 2x->4x），跳过陈旧写回避免瞬时回退或误武装复查。
+                const bool still_valid =
+                    was_3d && query_mode != sl::DLSSGMode::eOff &&
+                    dlssg_submission_allowed() && !g_frame_sm.suspended &&
+                    !g_disabled.load(std::memory_order_relaxed);
+                if (!still_valid)
+                {
+                    g_last_presented_frames.store(1u, std::memory_order_release);
+                    g_presented_warmup_probes = 0u;
+                }
+                else if (g_opts_epoch == opts_epoch)
+                {
+                    if (st_res == sl::Result::eOk &&
+                        static_cast<std::uint32_t>(st.status) == 0u)
+                    {
+                        const std::uint32_t presented =
+                            clamp_presented_frames(st.numFramesActuallyPresented);
+                        g_last_presented_frames.store(presented, std::memory_order_release);
+                        if (presented >= 2u)
+                            g_presented_warmup_probes = 0u;
+                        else if (key_changed)
+                            g_presented_warmup_probes = 3u;
+                    }
+                    else
+                    {
+                        g_last_presented_frames.store(1u, std::memory_order_release);
+                        g_presented_warmup_probes = 0u;
                     }
                 }
             }
@@ -8764,6 +8856,7 @@ void on_suspend_pre(const char *reason) noexcept
         g_cur_token = nullptr;
         g_uialpha_tagged_prev = false;
         g_last_dims.uialpha_fmt = 0u;
+        g_last_presented_frames.store(1u, std::memory_order_release);
         invalidate_dlssg_opts_locked();
         g_temporal_reset.mark_discontinuity();
         g_camera_history.clear();
@@ -8912,6 +9005,7 @@ void on_destroy() noexcept
 {
     g_active.store(false, std::memory_order_release);
     g_upscaler_paused.store(false, std::memory_order_release);
+    g_last_presented_frames.store(1u, std::memory_order_release);
     g_did_cloth_repair_this_frame.store(false, std::memory_order_release);
 
     std::vector<ComPtr<ID3D12Resource>> to_destroy;
@@ -8968,6 +9062,7 @@ void detach_on_process_exit() noexcept
     g_exiting.store(true, std::memory_order_release);
     g_active.store(false, std::memory_order_release);
     g_upscaler_paused.store(false, std::memory_order_release);
+    g_last_presented_frames.store(1u, std::memory_order_release);
     g_did_cloth_repair_this_frame.store(false, std::memory_order_release);
 
     // 2026-12-20（loader-lock 纪律）：只 try_lock + Detach() 全部 ComPtr，不调 slShutdown /
@@ -8978,6 +9073,7 @@ void detach_on_process_exit() noexcept
         {
             g_cur_token = nullptr;
             g_proxy_swapchain = nullptr;
+            g_presented_warmup_probes = 0u;
             (void)g_d3d11_device.Detach();
             (void)g_native_d12.Detach();
             (void)g_d12_depth.resource.Detach();
@@ -9137,6 +9233,7 @@ void shutdown_streamline_before_exit() noexcept
     g_exiting.store(true, std::memory_order_release);
     g_active.store(false, std::memory_order_release);
     g_upscaler_paused.store(false, std::memory_order_release);
+    g_last_presented_frames.store(1u, std::memory_order_release);
     g_did_cloth_repair_this_frame.store(false, std::memory_order_release);
     g_ui_capture_armed.store(false, std::memory_order_release);
     g_sdr_ui_blit_armed.store(false, std::memory_order_release);

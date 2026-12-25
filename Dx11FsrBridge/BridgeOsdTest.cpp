@@ -67,6 +67,84 @@ static void test_fps_tracker()
 
     t.reset();
     CHECK(t.sample_count() == 0);
+    CHECK(t.last_presented_mult() == 1u);
+}
+
+static void test_fps_tracker_fg_multiplier()
+{
+    // mult=1 与旧接口一致
+    {
+        FpsTracker t;
+        for (int i = 0; i < 8; ++i)
+            t.record_ms(16.0, 1u);
+        CHECK(t.last_presented_mult() == 1u);
+        CHECK(std::fabs(t.frame_ms_latest() - 16.0) < 0.001);
+        CHECK(std::fabs(t.frame_ms_effective_latest() - 16.0) < 0.001);
+        CHECK(std::fabs(t.fps_instant() - 62.5) < 0.01);
+        CHECK(std::fabs(t.fps_base_instant() - 62.5) < 0.01);
+        CHECK(std::fabs(t.fps_avg() - 62.5) < 0.01);
+    }
+
+    // mult=2 与 mult=4
+    {
+        FpsTracker t;
+        for (int i = 0; i < 8; ++i)
+            t.record_ms(20.0, 2u);
+        CHECK(t.last_presented_mult() == 2u);
+        CHECK(std::fabs(t.frame_ms_latest() - 20.0) < 0.001);
+        CHECK(std::fabs(t.frame_ms_effective_latest() - 10.0) < 0.001);
+        CHECK(std::fabs(t.fps_instant() - 100.0) < 0.01);
+        CHECK(std::fabs(t.fps_base_instant() - 50.0) < 0.01);
+        CHECK(std::fabs(t.fps_avg() - 100.0) < 0.01);
+
+        t.reset();
+        CHECK(t.last_presented_mult() == 1u);
+        for (int i = 0; i < 8; ++i)
+            t.record_ms(20.0, 4u);
+        CHECK(t.last_presented_mult() == 4u);
+        CHECK(std::fabs(t.frame_ms_effective_latest() - 5.0) < 0.001);
+        CHECK(std::fabs(t.fps_instant() - 200.0) < 0.01);
+        CHECK(std::fabs(t.fps_base_instant() - 50.0) < 0.01);
+        CHECK(std::fabs(t.fps_avg() - 200.0) < 0.01);
+    }
+
+    // 钳制：0 -> 1，99 -> 6
+    {
+        FpsTracker t;
+        t.record_ms(10.0, 0u);
+        CHECK(t.last_presented_mult() == 1u);
+        CHECK(std::fabs(t.fps_instant() - 100.0) < 0.01);
+        t.record_ms(10.0, 99u);
+        CHECK(t.last_presented_mult() == 6u);
+        CHECK(std::fabs(t.frame_ms_effective_latest() - (10.0 / 6.0)) < 0.001);
+        CHECK(std::fabs(t.fps_avg() - 350.0) < 0.01);
+    }
+
+    // 混合 4x1 + 4x2：sum_mult = 12, sum_ms = 8*20 = 160 -> instant=75 FPS, base=50 FPS
+    // 1%L 基于等效帧时间 dt_ms/mult：4 帧 20ms 与 4 帧 10ms，最慢 1% 为 20ms -> 50 FPS
+    {
+        FpsTracker t;
+        for (int i = 0; i < 4; ++i)
+            t.record_ms(20.0, 1u);
+        for (int i = 0; i < 4; ++i)
+            t.record_ms(20.0, 2u);
+        CHECK(std::fabs(t.fps_instant() - 75.0) < 0.01);
+        CHECK(std::fabs(t.fps_base_instant() - 50.0) < 0.01);
+        CHECK(std::fabs(t.fps_avg() - 75.0) < 0.01);
+        CHECK(std::fabs(t.fps_1pct_low() - 50.0) < 0.01);
+
+        float graph[FpsTracker::kGraphPoints] {};
+        t.graph_ms(graph);
+        CHECK(std::fabs(graph[FpsTracker::kGraphPoints - 1] - 10.0f) < 0.01f);
+        CHECK(std::fabs(graph[FpsTracker::kGraphPoints - 4] - 10.0f) < 0.01f);
+        CHECK(std::fabs(graph[FpsTracker::kGraphPoints - 5] - 20.0f) < 0.01f);
+        CHECK(std::fabs(graph[FpsTracker::kGraphPoints - 8] - 20.0f) < 0.01f);
+        CHECK(graph[0] == 0.0f);
+
+        t.reset();
+        CHECK(t.sample_count() == 0);
+        CHECK(t.last_presented_mult() == 1u);
+    }
 }
 
 static void test_ini_diff_and_comment_preserve()
@@ -151,6 +229,7 @@ int main()
 {
     test_geometry_and_avoidance();
     test_fps_tracker();
+    test_fps_tracker_fg_multiplier();
     test_ini_diff_and_comment_preserve();
     test_fg_yield_no_auto_resume();
     std::printf("BridgeOsdTest: %d checks, %d failures\n", g_checks, g_failures);

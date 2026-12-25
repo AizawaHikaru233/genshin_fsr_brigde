@@ -2144,6 +2144,13 @@ inline constexpr bool dlssg_should_submit_frame(bool active, bool disabled, bool
     return active && !disabled && !exiting && user_fg_enabled && !upscaler_paused;
 }
 
+// 2026-12-25（OSD/FPS 浮窗 FG 呈现帧率检测）：
+// 将 Streamline 回报的 numFramesActuallyPresented 钳制到 [1, 6]，避免 0 或异常大值污染 FPS 统计。
+inline constexpr std::uint32_t clamp_presented_frames(std::uint32_t raw) noexcept
+{
+    return raw < 1u ? 1u : (raw > 6u ? 6u : raw);
+}
+
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
 
 using Microsoft::WRL::ComPtr;
@@ -2181,6 +2188,7 @@ void note_dispatch_fusion(bool did_flip, bool hudless_written,
 bool is_active() noexcept;
 bool is_runtime_active() noexcept;
 bool is_upscaler_paused() noexcept;
+std::uint32_t last_presented_frames() noexcept;
 void set_upscaler_paused(bool paused) noexcept;
 
 // ---- 运行期回调解耦（不依赖其他模块符号）----

@@ -139,9 +139,11 @@ ComPtr<ID3D11RenderTargetView> g_cached_rtv;
 double g_last_rt_query_ms = -1000.0;
 double g_last_fps_ui_ms = -1000.0;
 double g_ui_fps_now = 0.0;
+double g_ui_fps_base = 0.0;
 double g_ui_fps_avg = 0.0;
 double g_ui_fps_1pct = 0.0;
 double g_ui_ft_now = 0.0;
+std::uint32_t g_ui_fg_mult = 1u;
 
 struct VsConstBuffer
 {
@@ -962,7 +964,9 @@ void poll_hotkey_and_tick_locked()
         if (g_last_qpc != 0 && qpc_us > g_last_qpc)
         {
             const double dt_ms = static_cast<double>(qpc_us - g_last_qpc) / 1000.0;
-            g_fps.record_ms(dt_ms);
+            const std::uint32_t mult =
+                (g_cb.query_presented_mult != nullptr) ? g_cb.query_presented_mult() : 1u;
+            g_fps.record_ms(dt_ms, mult);
         }
         g_last_qpc = qpc_us;
     }
@@ -1222,9 +1226,20 @@ void draw_single_page_body()
         const double fps_now = g_fps.fps_instant();
         const double fps_avg = g_fps.fps_avg();
         const double fps_low = g_fps.fps_1pct_low();
-        const double ft_now = g_fps.frame_ms_latest();
-        ImGui::Text("FPS: %.1f  |  %s: %.1f  |  1%%L: %.1f  |  %.2f ms",
-                    fps_now, tr("均", "Avg"), fps_avg, fps_low, ft_now);
+        const std::uint32_t fg_mult = g_fps.last_presented_mult();
+        const double ft_now =
+            (fg_mult > 1u) ? g_fps.frame_ms_effective_latest() : g_fps.frame_ms_latest();
+        if (fg_mult > 1u)
+        {
+            ImGui::Text("FPS: %.1f (%s %.1fx%u)  |  %s: %.1f  |  1%%L: %.1f  |  %.2f ms",
+                        fps_now, tr("原", "Base"), g_fps.fps_base_instant(), fg_mult,
+                        tr("均", "Avg"), fps_avg, fps_low, ft_now);
+        }
+        else
+        {
+            ImGui::Text("FPS: %.1f  |  %s: %.1f  |  1%%L: %.1f  |  %.2f ms",
+                        fps_now, tr("均", "Avg"), fps_avg, fps_low, ft_now);
+        }
 
         float samples[FpsTracker::kGraphPoints] {};
         g_fps.graph_ms(samples);
@@ -1466,23 +1481,46 @@ void build_fps_window_locked(std::uint32_t width, std::uint32_t height)
     if (ImGui::Begin("##BridgeFpsOverlay", nullptr, flags))
     {
         const double now = now_ms();
-        if (now - g_last_fps_ui_ms >= 125.0 || g_ui_fps_now <= 0.0)
+        if (now - g_last_fps_ui_ms >= 125.0 || g_ui_fps_now <= 0.0 ||
+            g_fps.last_presented_mult() != g_ui_fg_mult)
         {
             g_last_fps_ui_ms = now;
             g_ui_fps_now = g_fps.fps_instant();
+            g_ui_fps_base = g_fps.fps_base_instant();
             g_ui_fps_avg = g_fps.fps_avg();
             g_ui_fps_1pct = g_fps.fps_1pct_low();
-            g_ui_ft_now = g_fps.frame_ms_latest();
+            g_ui_fg_mult = g_fps.last_presented_mult();
+            g_ui_ft_now = (g_ui_fg_mult > 1u)
+                              ? g_fps.frame_ms_effective_latest()
+                              : g_fps.frame_ms_latest();
         }
-        ImGui::Text("%.1f FPS  (%.2f ms)  %s%s",
-                    g_ui_fps_now, g_ui_ft_now,
-                    g_rt.backend_label.empty() ? "FFX" : g_rt.backend_label.c_str(),
-                    g_rt.fg_active ? " + FG" : "");
+        if (g_ui_fg_mult > 1u)
+        {
+            ImGui::Text("%.1f FPS  (%.1fx%u)  %s + FG",
+                        g_ui_fps_now, g_ui_fps_base, g_ui_fg_mult,
+                        g_rt.backend_label.empty() ? "FFX" : g_rt.backend_label.c_str());
+        }
+        else
+        {
+            ImGui::Text("%.1f FPS  (%.2f ms)  %s%s",
+                        g_ui_fps_now, g_ui_ft_now,
+                        g_rt.backend_label.empty() ? "FFX" : g_rt.backend_label.c_str(),
+                        g_rt.fg_active ? " + FG" : "");
+        }
         if (!g_fps_compact)
         {
-            ImGui::TextDisabled("%s: %.1f | 1%%L: %.1f | %ux%u -> %ux%u",
-                                tr("均", "Avg"), g_ui_fps_avg, g_ui_fps_1pct,
-                                g_rt.render_w, g_rt.render_h, g_rt.display_w, g_rt.display_h);
+            if (g_ui_fg_mult > 1u)
+            {
+                ImGui::TextDisabled("%s: %.1f | 1%%L: %.1f | %.2f ms | %ux%u -> %ux%u",
+                                    tr("均", "Avg"), g_ui_fps_avg, g_ui_fps_1pct, g_ui_ft_now,
+                                    g_rt.render_w, g_rt.render_h, g_rt.display_w, g_rt.display_h);
+            }
+            else
+            {
+                ImGui::TextDisabled("%s: %.1f | 1%%L: %.1f | %ux%u -> %ux%u",
+                                    tr("均", "Avg"), g_ui_fps_avg, g_ui_fps_1pct,
+                                    g_rt.render_w, g_rt.render_h, g_rt.display_w, g_rt.display_h);
+            }
             float samples[FpsTracker::kGraphPoints] {};
             g_fps.graph_ms(samples);
             float max_ms = 20.0f;

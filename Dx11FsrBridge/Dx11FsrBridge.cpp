@@ -10493,6 +10493,14 @@ void install_context_hooks(ID3D11DeviceContext *context)
     bridge_osd::Callbacks osd_cb {};
     osd_cb.orig_om_set_rt = g_original_om_set_render_targets;
     osd_cb.orig_draw_indexed = g_original_draw_indexed;
+    // 2026-12-25（OSD/FPS 浮窗 FG 呈现帧率检测）：Streamline 宏内查 ready 避免无宏构型 C4189。
+    osd_cb.query_presented_mult = []() noexcept -> std::uint32_t {
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+        if (d3d12_proxy::is_streamline_swapchain_ready())
+            return ngx_dlssg::last_presented_frames();
+#endif
+        return d3d12_proxy::fg_presented_multiplier();
+    };
     osd_cb.query_runtime = [](bridge_osd::RuntimeSnapshot &out) {
         out = bridge_osd::RuntimeSnapshot {};
         const RouteSnapshot *const route = g_route_snapshot.load(std::memory_order_acquire);

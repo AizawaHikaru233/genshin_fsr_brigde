@@ -54,6 +54,8 @@ struct Callbacks
     OriginalOmSetRenderTargetsFn orig_om_set_rt = nullptr;
     OriginalDrawIndexedFn orig_draw_indexed = nullptr;
     void (*query_runtime)(RuntimeSnapshot &out) = nullptr;
+    // 2026-12-25（OSD/FPS 浮窗 FG 呈现帧率检测）：热路径无锁查询当前帧真实呈现倍率（>=1）。
+    std::uint32_t (*query_presented_mult)() noexcept = nullptr;
     void (*apply_live_config)(const EditableConfig &cfg) = nullptr;
     void (*log_fn)(const std::string &line) = nullptr;
 };

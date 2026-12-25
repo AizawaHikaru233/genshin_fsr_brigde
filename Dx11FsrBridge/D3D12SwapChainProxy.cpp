@@ -2407,9 +2407,12 @@ MrtOut main(float4 pos : SV_Position)
                     }
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
                     m_fg_active.store(false, std::memory_order_release);
+                    m_fg_presenting_gen.store(false, std::memory_order_release);
                     refresh_fg_sep_ui_ready_locked();
                     destroy_fg_context_locked();
                     destroy_fg_swapchain_context_locked();
+#else
+                    m_fg_presenting_gen.store(false, std::memory_order_release);
 #endif
                     if (!g_exiting.load(std::memory_order_acquire))
                         discard_staged_nameplate_token();
@@ -2997,6 +3000,12 @@ MrtOut main(float4 pos : SV_Position)
                        m_streamline_mode && m_streamline_ready;
             }
 
+            bool is_fg_presenting_gen() const noexcept
+            {
+                return m_fg_active.load(std::memory_order_acquire) &&
+                       m_fg_presenting_gen.load(std::memory_order_acquire);
+            }
+
             // 2026-12-25（FFX 帧生成独立 UI 通道名牌）：暂存名牌 token，覆盖旧 token 时自动丢弃。
             void stage_fg_nameplate_token(std::uint32_t tok) noexcept
             {
@@ -3179,6 +3188,7 @@ MrtOut main(float4 pos : SV_Position)
                 if (rc != FFX_API_RETURN_OK || m_fg_ctx == nullptr)
                 {
                     m_fg_ctx = nullptr;
+                    m_fg_presenting_gen.store(false, std::memory_order_release);
                     m_fg_active.store(false, std::memory_order_release);
                     refresh_fg_sep_ui_ready_locked();
                     if (m_cb.log)
@@ -3192,6 +3202,7 @@ MrtOut main(float4 pos : SV_Position)
                 m_fg_ctx_hdr10 = hdr10;
                 m_fg_frame_id = 0;
                 m_fg_configured_enabled = false;
+                m_fg_presenting_gen.store(false, std::memory_order_release);
                 m_fg_last_dispatched_frame_id.store(0, std::memory_order_release);
                 m_fg_active.store(true, std::memory_order_release);
                 refresh_fg_sep_ui_ready_locked();
@@ -3241,6 +3252,7 @@ MrtOut main(float4 pos : SV_Position)
                 {
                     unregister_fg_ui_locked();
                     m_fg_configured_enabled = false;
+                    m_fg_presenting_gen.store(false, std::memory_order_release);
                     m_fg_last_dispatched_frame_id.store(0, std::memory_order_release);
                     return;
                 }
@@ -3263,6 +3275,7 @@ MrtOut main(float4 pos : SV_Position)
                 wait_fg_presents_locked();
                 (void)flush_present_queue_gpu_idle_locked();
                 m_fg_configured_enabled = false;
+                m_fg_presenting_gen.store(false, std::memory_order_release);
                 m_fg_last_dispatched_frame_id.store(0, std::memory_order_release);
                 if (m_fg_api.destroy != nullptr)
                     (void)m_fg_api.destroy(&m_fg_ctx, nullptr);
@@ -3302,6 +3315,8 @@ MrtOut main(float4 pos : SV_Position)
                 params->minMaxLuminance[1] = hdr10 ? 1000.0f : 1.0f;
                 params->reset = self->m_last_fg_reset.load(std::memory_order_acquire);
                 const ffxReturnCode_t rc = self->m_fg_api.dispatch(&self->m_fg_ctx, &params->header);
+                if (rc != FFX_API_RETURN_OK)
+                    self->m_fg_presenting_gen.store(false, std::memory_order_release);
                 const std::uint32_t n = self->m_fg_cb_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
                 if (self->m_cb.log && (n <= 3 || rc != FFX_API_RETURN_OK && n <= 8))
                 {
@@ -3900,6 +3915,8 @@ MrtOut main(float4 pos : SV_Position)
                 bool use_local_hudless = false;
                 bool use_separate_ui = false;
                 bool use_local_ui = false;
+                bool fg_cfg_attempted = false;
+                bool fg_submit_ok = false;
                 ID3D12Resource *bb_copy_src = m_bb_d12.Get();
                 UINT64 fg_frame_id = 0;
 
@@ -4005,8 +4022,11 @@ MrtOut main(float4 pos : SV_Position)
                                 static_cast<std::int32_t>(m_display_h)
                             };
                             fg_cfg.frameID = fg_frame_id;
-                            (void)m_fg_api.configure(&m_fg_ctx, &fg_cfg.header);
+                            const ffxReturnCode_t cfg_rc =
+                                m_fg_api.configure(&m_fg_ctx, &fg_cfg.header);
                             m_fg_configured_enabled = run_fg;
+                            fg_submit_ok = (run_fg && cfg_rc == FFX_API_RETURN_OK);
+                            fg_cfg_attempted = true;
                             if (use_separate_ui)
                             {
                                 DXGI_FORMAT ui_dxgi_fmt = (fg.ui_format != DXGI_FORMAT_UNKNOWN)
@@ -4228,12 +4248,15 @@ MrtOut main(float4 pos : SV_Position)
                             }
                             const ffxReturnCode_t prep_rc =
                                 m_fg_api.dispatch(&m_fg_ctx, &prep.header);
-                            if (prep_rc != FFX_API_RETURN_OK && m_cb.log &&
-                                m_fg_prep_err_logs < 3)
+                            if (prep_rc != FFX_API_RETURN_OK)
                             {
-                                ++m_fg_prep_err_logs;
-                                m_cb.log("d3d12_proxy_fg prepare_failed rc=" +
-                                         std::to_string(static_cast<int>(prep_rc)));
+                                fg_submit_ok = false;
+                                if (m_cb.log && m_fg_prep_err_logs < 3)
+                                {
+                                    ++m_fg_prep_err_logs;
+                                    m_cb.log("d3d12_proxy_fg prepare_failed rc=" +
+                                             std::to_string(static_cast<int>(prep_rc)));
+                                }
                             }
                         }
 #endif
@@ -4288,6 +4311,10 @@ MrtOut main(float4 pos : SV_Position)
                     (void)m_fence12_d12->Signal(job.v2);
                     signaled_v2 = true;
                 }
+                if (!fg_cfg_attempted || !signaled_v2)
+                    m_fg_presenting_gen.store(false, std::memory_order_release);
+                else
+                    m_fg_presenting_gen.store(fg_submit_ok, std::memory_order_release);
 
                 // 2026-12-25（Feat #1）：游戏主渲染命令列表已提交，在 FFX 交换链 Present（MLFI 插帧）前
                 // 标记 EndOfFrameRendering（ApiDataV2 signalEndOfFrameIdx=1）。
@@ -4361,6 +4388,7 @@ MrtOut main(float4 pos : SV_Position)
                         fg_cfg.frameID = ++m_fg_frame_id;
                         (void)m_fg_api.configure(&m_fg_ctx, &fg_cfg.header);
                         m_fg_configured_enabled = false;
+                        m_fg_presenting_gen.store(false, std::memory_order_release);
                     }
 #endif
                     hr = (job.use_present1 && job.has_params)
@@ -4571,6 +4599,7 @@ MrtOut main(float4 pos : SV_Position)
                         const UINT64 v1 = ++m_d11_fence_val;
                         if (FAILED(m_d11_ctx4->Signal(m_fence11_d11.Get(), v1)))
                         {
+                            m_fg_presenting_gen.store(false, std::memory_order_release);
                             hr = E_FAIL;
                         }
                         else
@@ -4582,6 +4611,7 @@ MrtOut main(float4 pos : SV_Position)
 #endif
                             if (FAILED(m_present_queue->Wait(m_fence12_d11.Get(), v1)))
                             {
+                                m_fg_presenting_gen.store(false, std::memory_order_release);
                                 hr = E_FAIL;
                             }
                             else
@@ -4589,6 +4619,8 @@ MrtOut main(float4 pos : SV_Position)
                                 const UINT64 v2 = ++m_d12_fence_val;
                                 CmdSlot &slot = m_slots[m_cursor++ % m_slots.size()];
                                 bool copy_ok = false;
+                                bool fg_cfg_attempted = false;
+                                bool fg_submit_ok = false;
                                 if (slot.allocator && slot.list)
                                 {
                                     bool slot_ok = true;
@@ -4752,8 +4784,11 @@ MrtOut main(float4 pos : SV_Position)
                                                     static_cast<std::int32_t>(m_display_h)
                                                 };
                                                 fg_cfg.frameID = fg_frame_id;
-                                                (void)m_fg_api.configure(&m_fg_ctx, &fg_cfg.header);
+                                                const ffxReturnCode_t cfg_rc =
+                                                    m_fg_api.configure(&m_fg_ctx, &fg_cfg.header);
                                                 m_fg_configured_enabled = run_fg;
+                                                fg_submit_ok = (run_fg && cfg_rc == FFX_API_RETURN_OK);
+                                                fg_cfg_attempted = true;
                                                 if (use_separate_ui)
                                                 {
                                                     DXGI_FORMAT ui_dxgi_fmt = (fg.ui_format != DXGI_FORMAT_UNKNOWN)
@@ -4965,12 +5000,15 @@ MrtOut main(float4 pos : SV_Position)
                                             }
                                             const ffxReturnCode_t prep_rc =
                                                 m_fg_api.dispatch(&m_fg_ctx, &prep.header);
-                                            if (prep_rc != FFX_API_RETURN_OK && m_cb.log &&
-                                                m_fg_prep_err_logs < 3)
+                                            if (prep_rc != FFX_API_RETURN_OK)
                                             {
-                                                ++m_fg_prep_err_logs;
-                                                m_cb.log("d3d12_proxy_fg prepare_failed rc=" +
-                                                         std::to_string(static_cast<int>(prep_rc)));
+                                                fg_submit_ok = false;
+                                                if (m_cb.log && m_fg_prep_err_logs < 3)
+                                                {
+                                                    ++m_fg_prep_err_logs;
+                                                    m_cb.log("d3d12_proxy_fg prepare_failed rc=" +
+                                                             std::to_string(static_cast<int>(prep_rc)));
+                                                }
                                             }
                                         }
 #endif
@@ -5023,6 +5061,10 @@ MrtOut main(float4 pos : SV_Position)
                                 }
                                 if (!copy_ok)
                                     (void)m_fence12_d12->Signal(v2);
+                                if (!fg_cfg_attempted || !copy_ok)
+                                    m_fg_presenting_gen.store(false, std::memory_order_release);
+                                else
+                                    m_fg_presenting_gen.store(fg_submit_ok, std::memory_order_release);
 
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                                 if (prof_sample)
@@ -5083,6 +5125,7 @@ MrtOut main(float4 pos : SV_Position)
                                         fg_cfg.frameID = ++m_fg_frame_id;
                                         (void)m_fg_api.configure(&m_fg_ctx, &fg_cfg.header);
                                         m_fg_configured_enabled = false;
+                                        m_fg_presenting_gen.store(false, std::memory_order_release);
                                     }
 #endif
                                     hr = use_present1
@@ -5314,6 +5357,7 @@ MrtOut main(float4 pos : SV_Position)
                     });
                     if (m_worker_stop.load(std::memory_order_acquire))
                     {
+                        m_fg_presenting_gen.store(false, std::memory_order_release);
                         hr = E_FAIL;
                         return hr;
                     }
@@ -5323,6 +5367,7 @@ MrtOut main(float4 pos : SV_Position)
                 const UINT64 v2 = ++m_d12_fence_val;
                 if (FAILED(m_d11_ctx4->Signal(m_fence11_d11.Get(), v1)))
                 {
+                    m_fg_presenting_gen.store(false, std::memory_order_release);
                     hr = E_FAIL;
                     return hr;
                 }
@@ -5508,9 +5553,12 @@ MrtOut main(float4 pos : SV_Position)
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
                     // 2026-12-20（AMD SDK 关停顺序）：先永久清零 m_fg_active → 再禁并销毁 FG 上下文 → 再销毁 FG 交换链上下文 → 最后释放交换链 COM 引用。
                     m_fg_active.store(false, std::memory_order_release);
+                    m_fg_presenting_gen.store(false, std::memory_order_release);
                     refresh_fg_sep_ui_ready_locked();
                     destroy_fg_context_locked();
                     destroy_fg_swapchain_context_locked();
+#else
+                    m_fg_presenting_gen.store(false, std::memory_order_release);
 #endif
                     if (!g_exiting.load(std::memory_order_acquire))
                         discard_staged_nameplate_token();
@@ -5607,6 +5655,7 @@ MrtOut main(float4 pos : SV_Position)
             {
                 // 2026-12-24（Perf #5，loader-lock 安全）：仅置停机标志，不 join / 不 CloseHandle / 不取锁。
                 m_worker_stop.store(true, std::memory_order_release);
+                m_fg_presenting_gen.store(false, std::memory_order_release);
                 m_hdr_overlay_hold_frames.store(0u, std::memory_order_release);
                 m_fg_sep_ui_ready_fast.store(false, std::memory_order_release);
                 m_staged_nameplate_token.store(0, std::memory_order_release);
@@ -5748,6 +5797,9 @@ MrtOut main(float4 pos : SV_Position)
             std::atomic<bool> m_fullscreen { false };
             std::atomic<bool> m_hdr10 { false };
             std::atomic<bool> m_fg_active { false };
+            // 2026-12-25（OSD/FPS 浮窗 FG 呈现帧率检测）：置于 HAS_FFX_FRAMEGEN 宏外，
+            // 与 m_fg_active 同步反映本帧 ffxConfigure 是否真正激活插帧呈现。
+            std::atomic<bool> m_fg_presenting_gen { false };
             UINT m_display_w = 0;
             UINT m_display_h = 0;
             DXGI_FORMAT m_real_format = DXGI_FORMAT_UNKNOWN;
@@ -6109,6 +6161,18 @@ MrtOut main(float4 pos : SV_Position)
     {
         SwapChainProxy *proxy = g_active_proxy.load(std::memory_order_acquire);
         return proxy != nullptr && proxy->is_streamline_ready();
+    }
+
+    std::uint32_t fg_presented_multiplier() noexcept
+    {
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+        if (!g_fg_runtime_enabled.load(std::memory_order_acquire))
+            return 1u;
+        SwapChainProxy *proxy = g_active_proxy.load(std::memory_order_acquire);
+        return (proxy != nullptr && proxy->is_fg_presenting_gen()) ? 2u : 1u;
+#else
+        return 1u;
+#endif
     }
 
     // 2026-12-25（FFX 帧生成独立 UI 通道名牌）：暂存名牌 token 供下一帧 HDR10 MRT / SDR 离屏 UI 消费。
