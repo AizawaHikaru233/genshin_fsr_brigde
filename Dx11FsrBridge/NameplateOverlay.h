@@ -105,6 +105,20 @@ void put_back_token(ID3D11Texture2D *color_tex, std::uint32_t token);
 // output_tex，最后归还槽位（释放引用）。
 void composite_and_release(ID3D11DeviceContext *context, ID3D11Texture2D *output_tex, std::uint32_t token);
 
+// FFX 帧生成独立 UI 模式（RegisterUiResourceDX12 / HDR10 MRT 独立 UI / SDR 离屏 UI 重定向）：
+// 把 OverlayRT 直接叠入代理的独立 UI RTV（正立布局：底向上的 OverlayRT 需 y_flip）。
+//   target_is_srgb：目标 RTV 为 *_SRGB 时做反预乘→srgb_to_linear→乘回，避免硬件二次提亮；
+//   dst_over：HDR10 目标已有 2D UI 预乘层时用 DstOver 垫在 2D UI 下方，否则用 SrcOver 写到空目标。
+// 完成后归还槽位（释放引用）。
+void composite_to_ui_rtv_and_release(ID3D11DeviceContext *context,
+                                     ID3D11RenderTargetView *ui_rtv,
+                                     std::uint32_t ui_width,
+                                     std::uint32_t ui_height,
+                                     bool target_is_srgb,
+                                     bool y_flip,
+                                     bool dst_over,
+                                     std::uint32_t token);
+
 // 异常/丢弃 pending 时归还槽位，不泄漏。
 void discard_token(std::uint32_t token);
 

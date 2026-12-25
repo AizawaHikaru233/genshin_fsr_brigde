@@ -207,6 +207,15 @@ using OverlayCompositeFn = void (*)(ID3D11DeviceContext *ctx, ID3D11Texture2D *o
 using OverlayDiscardFn = void (*)(std::uint32_t token);
 void set_overlay_callbacks(OverlayCompositeFn composite_fn, OverlayDiscardFn discard_fn);
 
+// 2026-12-25（FFX 帧生成独立 UI 通道）：在独立 UI 模式就绪且非超采样下采样时，
+// 将名牌 OverlayRT 延后到 SwapChainProxy 的独立 UI RT（m_ui_rtv）合成，不再叠入 output_tex。
+//   defer_fn() —— 无锁查询独立 UI 通道是否就绪（ready 时返回 true）；
+//   stage_fn(token) —— 把 token 暂存给下一帧 HDR10 MRT / SDR UI 重定向消费（旧 token 自动丢弃）。
+using OverlayDeferToFgUiFn = bool (*)();
+using OverlayStageFgUiFn = void (*)(std::uint32_t token);
+void set_overlay_fg_ui_callbacks(OverlayDeferToFgUiFn defer_fn,
+                                 OverlayStageFgUiFn stage_fn);
+
 // 异步交叠（async upscale）：dispatch 只提交 FFX（不等待），游戏继续渲染；
 // Present 前调用 finish_pending 等待 FFX 完成并拷贝输出——FFX 与游戏后续
 // GPU 工作并行，消除渲染线程每帧硬停（GPU 负载不满来源）。

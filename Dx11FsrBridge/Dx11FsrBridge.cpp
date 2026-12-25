@@ -9963,6 +9963,9 @@ void install_context_hooks(ID3D11DeviceContext *context)
         });
     ffx::set_overlay_callbacks(&nameplate_overlay::composite_and_release,
                                  &nameplate_overlay::discard_token);
+    // 2026-12-25（FFX 帧生成独立 UI 通道）：独立 UI 就绪时把世界空间名牌延后到独立 UI RT。
+    ffx::set_overlay_fg_ui_callbacks(&d3d12_proxy::is_fg_separate_ui_ready,
+                                     &d3d12_proxy::stage_fg_nameplate_token);
     nameplate_overlay::set_hires_enabled(g_config.nameplate_overlay_hires);
 }
 
@@ -11786,6 +11789,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             // 避免共享外部 D3D12 设备在代理销毁后仍指向已释放设备（含 FFX 与 NGX 两处引用）。
             cb.on_destroy = []() {
                 ffx::set_fg_frame_export_callback(nullptr);
+                ffx::set_overlay_fg_ui_callbacks(nullptr, nullptr);
                 ffx::set_external_d3d12_device(nullptr);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
                 ngx12::set_external_d3d12_device(nullptr);
@@ -11843,6 +11847,9 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             cb.enable_frame_gen = want_fg;
             cb.enable_hudless = want_fg && g_config.ffx_frame_gen_hudless;
             cb.enable_separate_ui = want_fg && g_config.ffx_frame_gen_hudless && !opti_fsrfg_input;
+            // 2026-12-25（FFX 帧生成独立 UI 通道）：把独立 UI RT 名牌合成/丢弃回调交给交换链代理。
+            cb.composite_nameplate_to_ui = &nameplate_overlay::composite_to_ui_rtv_and_release;
+            cb.discard_nameplate_token = &nameplate_overlay::discard_token;
             // 2026-12-25（Feat #1）：AMD Anti-Lag 2（仅 native 后端且非 Streamline 时启用；
             // 与 NgxReflex 互斥于后端，不会重复挂接）。
             cb.enable_antilag2 = g_config.ffx_antilag2 && backend_is_native && !dlssg_streamline_allowed;

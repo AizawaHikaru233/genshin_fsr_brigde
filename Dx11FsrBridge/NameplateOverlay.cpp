@@ -40,7 +40,8 @@ namespace
 {
 
 constexpr std::uint32_t k_fsr_color_table_capacity = 8;
-constexpr std::uint32_t k_overlay_slots = 4;
+// 2026-12-25（FFX 帧生成独立 UI 通道）：槽位扩至 8，容纳异步双缓冲 target_fg_map + pending + staged 并发占槽。
+constexpr std::uint32_t k_overlay_slots = 8;
 constexpr std::uint32_t k_rtv_cache_capacity = 64;
 constexpr std::uint32_t k_output_rtv_cache_capacity = 8;
 
@@ -161,10 +162,15 @@ std::uint32_t g_output_rtv_cursor = 0;
 bool g_pipe_compile_attempted = false;
 bool g_pipe_ready = false;
 ComPtr<ID3D11VertexShader> g_fullscreen_vs;
+ComPtr<ID3D11VertexShader> g_fullscreen_yflip_vs;
 ComPtr<ID3D11PixelShader> g_composite_ps;
+ComPtr<ID3D11PixelShader> g_composite_ps_srgb;
 ComPtr<ID3D11PixelShader> g_composite_hires_ps;
+ComPtr<ID3D11PixelShader> g_composite_hires_ps_srgb;
 ComPtr<ID3D11SamplerState> g_linear_clamp_sampler;
 ComPtr<ID3D11BlendState> g_premul_blend;
+ComPtr<ID3D11BlendState> g_premul_rgba_blend;
+ComPtr<ID3D11BlendState> g_dst_over_blend;
 ComPtr<ID3D11BlendState> g_accum_blend;
 ComPtr<ID3D11DepthStencilState> g_depth_disabled_dss;
 ComPtr<ID3D11RasterizerState> g_no_cull_rs;
@@ -172,6 +178,7 @@ ComPtr<ID3D11RasterizerState> g_no_cull_rs;
 // ---- 计数 / 日志节流 ----
 std::atomic<std::uint64_t> g_redirect_count { 0 };
 std::atomic<std::uint64_t> g_composite_count { 0 };
+std::atomic<std::uint64_t> g_fg_ui_composite_count { 0 };
 bool g_diag_hotkey_prev = false;
 bool g_diag_hires_hotkey_prev = false;
 
@@ -303,10 +310,15 @@ void reset_device_dependent_locked()
     g_pipe_compile_attempted = false;
     g_pipe_ready = false;
     g_fullscreen_vs.Reset();
+    g_fullscreen_yflip_vs.Reset();
     g_composite_ps.Reset();
+    g_composite_ps_srgb.Reset();
     g_composite_hires_ps.Reset();
+    g_composite_hires_ps_srgb.Reset();
     g_linear_clamp_sampler.Reset();
     g_premul_blend.Reset();
+    g_premul_rgba_blend.Reset();
+    g_dst_over_blend.Reset();
     g_accum_blend.Reset();
     g_depth_disabled_dss.Reset();
     g_no_cull_rs.Reset();
@@ -334,12 +346,45 @@ bool ensure_pipeline_locked(ID3D11Device *device)
         "    o.uv = uv;\n"
         "    return o;\n"
         "}\n";
+    // 2026-12-25（FFX 帧生成独立 UI）：目标独立 UI RT 为正立（顶向下），底向上的 OverlayRT 需垂直翻转采样。
+    static const char *k_vs_yflip =
+        "struct VSOut\n"
+        "{\n"
+        "    float4 pos : SV_Position;\n"
+        "    float2 uv  : TEXCOORD0;\n"
+        "};\n"
+        "VSOut main(uint id : SV_VertexID)\n"
+        "{\n"
+        "    VSOut o;\n"
+        "    float2 uv = float2((id << 1) & 2, id & 2);\n"
+        "    o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);\n"
+        "    o.uv = float2(uv.x, 1.0 - uv.y);\n"
+        "    return o;\n"
+        "}\n";
     static const char *k_ps =
         "Texture2D<float4> g_overlay : register(t0);\n"
         "SamplerState g_linear : register(s0);\n"
         "float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target\n"
         "{\n"
         "    return g_overlay.Sample(g_linear, uv);\n"
+        "}\n";
+    // 2026-12-25（FFX 帧生成独立 UI）：*_SRGB 目标反预乘 → sRGB 转线性 → 乘回覆盖度，
+    // 避免硬件 _SRGB 混合对已 sRGB 编码预乘色二次提亮。
+    static const char *k_ps_srgb =
+        "Texture2D<float4> g_overlay : register(t0);\n"
+        "SamplerState g_linear : register(s0);\n"
+        "float3 srgb_to_linear(float3 c)\n"
+        "{\n"
+        "    float3 lo = c / 12.92;\n"
+        "    float3 mid = pow(max((c + 0.055) / 1.055, 0.0), 2.4);\n"
+        "    return lerp(mid, lo, step(c, 0.04045));\n"
+        "}\n"
+        "float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target\n"
+        "{\n"
+        "    float4 o = g_overlay.Sample(g_linear, uv);\n"
+        "    float a = saturate(o.a);\n"
+        "    float3 c = (a > 1e-5) ? saturate(o.rgb / a) : float3(0.0, 0.0, 0.0);\n"
+        "    return float4(srgb_to_linear(c) * a, a);\n"
         "}\n";
     // 2026-12-18（4K 原生清晰渲染）：t0 = display-size 原生名牌，t1 = render-size 硬件遮挡掩膜（alpha=可视度）。
     // 用 GatherAlpha 取 2x2 邻域最大 alpha 再 smoothstep 得到亚像素级平滑/锐利边缘，
@@ -355,6 +400,27 @@ bool ensure_pipeline_locked(ID3D11Device *device)
         "    float m_max = max(max(ma.x, ma.y), max(ma.z, ma.w));\n"
         "    float vis = smoothstep(0.002, 0.04, m_max);\n"
         "    return hires * vis;\n"
+        "}\n";
+    static const char *k_ps_hires_srgb =
+        "Texture2D<float4> g_hires : register(t0);\n"
+        "Texture2D<float4> g_mask  : register(t1);\n"
+        "SamplerState g_linear : register(s0);\n"
+        "float3 srgb_to_linear(float3 c)\n"
+        "{\n"
+        "    float3 lo = c / 12.92;\n"
+        "    float3 mid = pow(max((c + 0.055) / 1.055, 0.0), 2.4);\n"
+        "    return lerp(mid, lo, step(c, 0.04045));\n"
+        "}\n"
+        "float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target\n"
+        "{\n"
+        "    float4 hires = g_hires.Sample(g_linear, uv);\n"
+        "    float4 ma = g_mask.GatherAlpha(g_linear, uv);\n"
+        "    float m_max = max(max(ma.x, ma.y), max(ma.z, ma.w));\n"
+        "    float vis = smoothstep(0.002, 0.04, m_max);\n"
+        "    float ha = saturate(hires.a);\n"
+        "    float a = ha * vis;\n"
+        "    float3 c = (ha > 1e-5) ? saturate(hires.rgb / ha) : float3(0.0, 0.0, 0.0);\n"
+        "    return float4(srgb_to_linear(c) * a, a);\n"
         "}\n";
 
     ComPtr<ID3DBlob> vs_blob;
@@ -391,6 +457,40 @@ bool ensure_pipeline_locked(ID3D11Device *device)
                  std::to_string(static_cast<long>(hr)));
         return false;
     }
+    ComPtr<ID3DBlob> vs_yflip_blob;
+    hr = D3DCompile(k_vs_yflip, std::strlen(k_vs_yflip), "nameplate_overlay_vs_yflip",
+                    nullptr, nullptr, "main", "vs_5_0", 0, 0, &vs_yflip_blob, nullptr);
+    if (FAILED(hr) || !vs_yflip_blob)
+    {
+        log_line("nameplate_overlay_pipeline_failed stage=vs_yflip hr=" +
+                 std::to_string(static_cast<long>(hr)));
+        return false;
+    }
+    hr = device->CreateVertexShader(vs_yflip_blob->GetBufferPointer(), vs_yflip_blob->GetBufferSize(),
+                                    nullptr, &g_fullscreen_yflip_vs);
+    if (FAILED(hr) || !g_fullscreen_yflip_vs)
+    {
+        log_line("nameplate_overlay_pipeline_failed stage=create_vs_yflip hr=" +
+                 std::to_string(static_cast<long>(hr)));
+        return false;
+    }
+    ComPtr<ID3DBlob> ps_srgb_blob;
+    hr = D3DCompile(k_ps_srgb, std::strlen(k_ps_srgb), "nameplate_overlay_ps_srgb",
+                    nullptr, nullptr, "main", "ps_5_0", 0, 0, &ps_srgb_blob, nullptr);
+    if (FAILED(hr) || !ps_srgb_blob)
+    {
+        log_line("nameplate_overlay_pipeline_failed stage=ps_srgb hr=" +
+                 std::to_string(static_cast<long>(hr)));
+        return false;
+    }
+    hr = device->CreatePixelShader(ps_srgb_blob->GetBufferPointer(), ps_srgb_blob->GetBufferSize(),
+                                   nullptr, &g_composite_ps_srgb);
+    if (FAILED(hr) || !g_composite_ps_srgb)
+    {
+        log_line("nameplate_overlay_pipeline_failed stage=create_ps_srgb hr=" +
+                 std::to_string(static_cast<long>(hr)));
+        return false;
+    }
     ComPtr<ID3DBlob> hires_ps_blob;
     hr = D3DCompile(k_ps_hires, std::strlen(k_ps_hires), "nameplate_overlay_hires_ps",
                     nullptr, nullptr, "main", "ps_5_0", 0, 0, &hires_ps_blob, nullptr);
@@ -405,6 +505,23 @@ bool ensure_pipeline_locked(ID3D11Device *device)
     if (FAILED(hr) || !g_composite_hires_ps)
     {
         log_line("nameplate_overlay_pipeline_failed stage=create_hires_ps hr=" +
+                 std::to_string(static_cast<long>(hr)));
+        return false;
+    }
+    ComPtr<ID3DBlob> hires_srgb_blob;
+    hr = D3DCompile(k_ps_hires_srgb, std::strlen(k_ps_hires_srgb), "nameplate_overlay_hires_ps_srgb",
+                    nullptr, nullptr, "main", "ps_5_0", 0, 0, &hires_srgb_blob, nullptr);
+    if (FAILED(hr) || !hires_srgb_blob)
+    {
+        log_line("nameplate_overlay_pipeline_failed stage=hires_ps_srgb hr=" +
+                 std::to_string(static_cast<long>(hr)));
+        return false;
+    }
+    hr = device->CreatePixelShader(hires_srgb_blob->GetBufferPointer(), hires_srgb_blob->GetBufferSize(),
+                                   nullptr, &g_composite_hires_ps_srgb);
+    if (FAILED(hr) || !g_composite_hires_ps_srgb)
+    {
+        log_line("nameplate_overlay_pipeline_failed stage=create_hires_ps_srgb hr=" +
                  std::to_string(static_cast<long>(hr)));
         return false;
     }
@@ -437,6 +554,38 @@ bool ensure_pipeline_locked(ID3D11Device *device)
     if (FAILED(device->CreateBlendState(&bd, &g_premul_blend)))
     {
         log_line("nameplate_overlay_pipeline_failed stage=premul_blend");
+        return false;
+    }
+
+    // 2026-12-25（FFX 帧生成独立 UI）：RGBA 同步预乘覆盖，用于写入空的 SDR 独立 UI RT（后续 2D UI over 覆盖）。
+    D3D11_BLEND_DESC pr {};
+    pr.RenderTarget[0].BlendEnable = TRUE;
+    pr.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+    pr.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    pr.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    pr.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    pr.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    pr.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    pr.RenderTarget[0].RenderTargetWriteMask = 0x0F;
+    if (FAILED(device->CreateBlendState(&pr, &g_premul_rgba_blend)))
+    {
+        log_line("nameplate_overlay_pipeline_failed stage=premul_rgba_blend");
+        return false;
+    }
+
+    // 2026-12-25（FFX 帧生成独立 UI）：DstOver 垫入已有 2D UI 预乘层的 HDR10 独立 UI RT（2D UI 压住名牌）。
+    D3D11_BLEND_DESC do_bs {};
+    do_bs.RenderTarget[0].BlendEnable = TRUE;
+    do_bs.RenderTarget[0].SrcBlend = D3D11_BLEND_INV_DEST_ALPHA;
+    do_bs.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
+    do_bs.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    do_bs.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_INV_DEST_ALPHA;
+    do_bs.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+    do_bs.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    do_bs.RenderTarget[0].RenderTargetWriteMask = 0x0F;
+    if (FAILED(device->CreateBlendState(&do_bs, &g_dst_over_blend)))
+    {
+        log_line("nameplate_overlay_pipeline_failed stage=dst_over_blend");
         return false;
     }
 
@@ -745,10 +894,15 @@ void shutdown_on_detach()
     for (OutputRtvEntry &e : g_output_rtvs)
         (void)e.rtv.Detach();
     (void)g_fullscreen_vs.Detach();
+    (void)g_fullscreen_yflip_vs.Detach();
     (void)g_composite_ps.Detach();
+    (void)g_composite_ps_srgb.Detach();
     (void)g_composite_hires_ps.Detach();
+    (void)g_composite_hires_ps_srgb.Detach();
     (void)g_linear_clamp_sampler.Detach();
     (void)g_premul_blend.Detach();
+    (void)g_premul_rgba_blend.Detach();
+    (void)g_dst_over_blend.Detach();
     (void)g_accum_blend.Detach();
     (void)g_depth_disabled_dss.Detach();
     (void)g_no_cull_rs.Detach();
@@ -1159,9 +1313,19 @@ void put_back_token(ID3D11Texture2D *color_tex, std::uint32_t token)
     }
 }
 
-void composite_and_release(ID3D11DeviceContext *context, ID3D11Texture2D *output_tex, std::uint32_t token)
+static void composite_to_rtv_impl(ID3D11DeviceContext *context,
+                                  ID3D11Texture2D *output_tex,
+                                  ID3D11RenderTargetView *explicit_rtv,
+                                  std::uint32_t target_w,
+                                  std::uint32_t target_h,
+                                  bool target_is_srgb,
+                                  bool y_flip,
+                                  bool dst_over,
+                                  std::uint32_t token)
 {
-    if (token == 0 || token > k_overlay_slots || context == nullptr || output_tex == nullptr)
+    if (token == 0 || token > k_overlay_slots || context == nullptr)
+        return;
+    if (output_tex == nullptr && explicit_rtv == nullptr)
         return;
 
     const std::uint32_t slot_index = token - 1;
@@ -1171,6 +1335,7 @@ void composite_and_release(ID3D11DeviceContext *context, ID3D11Texture2D *output
     std::uint32_t display_w = 0, display_h = 0;
     bool use_hires = false;
     ID3D11Device *device = nullptr;
+    ComPtr<ID3D11RenderTargetView> out_rtv;
 
     {
         std::lock_guard lock(g_ov_mutex);
@@ -1209,7 +1374,9 @@ void composite_and_release(ID3D11DeviceContext *context, ID3D11Texture2D *output
             reset_device_dependent_locked();
         g_device = device;
         const bool ready = ensure_pipeline_locked(device) && g_pipe_ready;
-        if (!ready || !overlay_srv || (use_hires && !g_composite_hires_ps))
+        if (!ready || !overlay_srv || (use_hires && !g_composite_hires_ps) ||
+            (target_is_srgb && !g_composite_ps_srgb) ||
+            (use_hires && target_is_srgb && !g_composite_hires_ps_srgb))
         {
             slot.active = false;
             slot.in_flight = false;
@@ -1227,15 +1394,13 @@ void composite_and_release(ID3D11DeviceContext *context, ID3D11Texture2D *output
         slot.hires_cleared_this_frame = false;
         slot.hires_used = false;
         slot.key_color = nullptr;
-    }
-
-    ComPtr<ID3D11RenderTargetView> out_rtv;
-    {
-        std::lock_guard lock(g_ov_mutex);
-        out_rtv = get_or_create_output_rtv_locked(device, output_tex);
+        if (output_tex != nullptr)
+            out_rtv = get_or_create_output_rtv_locked(device, output_tex);
     }
     device->Release();
-    if (!out_rtv)
+
+    ID3D11RenderTargetView *target_rtv = explicit_rtv != nullptr ? explicit_rtv : out_rtv.Get();
+    if (target_rtv == nullptr)
         return;
 
     // 保存完整 D3D11 管线状态
@@ -1279,15 +1444,22 @@ void composite_and_release(ID3D11DeviceContext *context, ID3D11Texture2D *output
     D3D11_PRIMITIVE_TOPOLOGY saved_topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
     context->IAGetPrimitiveTopology(&saved_topology);
 
-    D3D11_TEXTURE2D_DESC out_desc {};
-    output_tex->GetDesc(&out_desc);
     D3D11_VIEWPORT out_vp {};
-    out_vp.Width = static_cast<FLOAT>(out_desc.Width);
-    out_vp.Height = static_cast<FLOAT>(out_desc.Height);
+    if (explicit_rtv != nullptr && target_w > 0 && target_h > 0)
+    {
+        out_vp.Width = static_cast<FLOAT>(target_w);
+        out_vp.Height = static_cast<FLOAT>(target_h);
+    }
+    else
+    {
+        D3D11_TEXTURE2D_DESC out_desc {};
+        output_tex->GetDesc(&out_desc);
+        out_vp.Width = static_cast<FLOAT>(out_desc.Width);
+        out_vp.Height = static_cast<FLOAT>(out_desc.Height);
+    }
     out_vp.MinDepth = 0.0f;
     out_vp.MaxDepth = 1.0f;
 
-    ID3D11RenderTargetView *target_rtv = out_rtv.Get();
     ID3D11ShaderResourceView *overlay_view = overlay_srv.Get();
     ID3D11ShaderResourceView *hires_view = hires_srv.Get();
     ID3D11SamplerState *sampler = g_linear_clamp_sampler.Get();
@@ -1295,22 +1467,31 @@ void composite_and_release(ID3D11DeviceContext *context, ID3D11Texture2D *output
     context->RSSetViewports(1, &out_vp);
     context->RSSetState(g_no_cull_rs.Get());
     context->OMSetDepthStencilState(g_depth_disabled_dss.Get(), 0);
-    context->OMSetBlendState(g_premul_blend.Get(), nullptr, 0xFFFFFFFFu);
+    ID3D11BlendState *blend = nullptr;
+    if (explicit_rtv != nullptr)
+        blend = dst_over ? g_dst_over_blend.Get() : g_premul_rgba_blend.Get();
+    else
+        blend = g_premul_blend.Get();
+    context->OMSetBlendState(blend, nullptr, 0xFFFFFFFFu);
     context->IASetInputLayout(nullptr);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context->GSSetShader(nullptr, nullptr, 0);
     context->HSSetShader(nullptr, nullptr, 0);
     context->DSSetShader(nullptr, nullptr, 0);
-    context->VSSetShader(g_fullscreen_vs.Get(), nullptr, 0);
+    context->VSSetShader((y_flip ? g_fullscreen_yflip_vs.Get() : g_fullscreen_vs.Get()), nullptr, 0);
     if (use_hires)
     {
         ID3D11ShaderResourceView *bound_srvs[2] = { hires_view, overlay_view };
-        context->PSSetShader(g_composite_hires_ps.Get(), nullptr, 0);
+        context->PSSetShader(
+            (target_is_srgb ? g_composite_hires_ps_srgb.Get() : g_composite_hires_ps.Get()),
+            nullptr, 0);
         context->PSSetShaderResources(0, 2, bound_srvs);
     }
     else
     {
-        context->PSSetShader(g_composite_ps.Get(), nullptr, 0);
+        context->PSSetShader(
+            (target_is_srgb ? g_composite_ps_srgb.Get() : g_composite_ps.Get()),
+            nullptr, 0);
         context->PSSetShaderResources(0, 1, &overlay_view);
     }
     context->PSSetSamplers(0, 1, &sampler);
@@ -1350,16 +1531,56 @@ void composite_and_release(ID3D11DeviceContext *context, ID3D11Texture2D *output
     }
     if (saved_dsv) saved_dsv->Release();
 
-    const std::uint64_t count = g_composite_count.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (count <= 8 || (count % 1024) == 0)
+    if (explicit_rtv != nullptr)
     {
-        log_line("nameplate_overlay_active count=" + std::to_string(count) +
-                 " output=" + hex_u64(reinterpret_cast<std::uint64_t>(output_tex)) +
-                 " render=" + std::to_string(render_w) + "x" + std::to_string(render_h) +
-                 " display=" + std::to_string(display_w) + "x" + std::to_string(display_h) +
-                 " hires=" + (use_hires ? "1" : "0") +
-                 " token=" + std::to_string(token));
+        const std::uint64_t count = g_fg_ui_composite_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (count <= 8 || (count % 1024) == 0)
+        {
+            log_line("nameplate_overlay_fg_ui count=" + std::to_string(count) +
+                     " hires=" + (use_hires ? "1" : "0") +
+                     " dst_over=" + (dst_over ? "1" : "0") +
+                     " srgb=" + (target_is_srgb ? "1" : "0") +
+                     " yflip=" + (y_flip ? "1" : "0") +
+                     " size=" + std::to_string(target_w > 0 ? target_w : static_cast<std::uint32_t>(out_vp.Width)) +
+                     "x" + std::to_string(target_h > 0 ? target_h : static_cast<std::uint32_t>(out_vp.Height)) +
+                     " token=" + std::to_string(token));
+        }
     }
+    else
+    {
+        const std::uint64_t count = g_composite_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (count <= 8 || (count % 1024) == 0)
+        {
+            log_line("nameplate_overlay_active count=" + std::to_string(count) +
+                     " output=" + hex_u64(reinterpret_cast<std::uint64_t>(output_tex)) +
+                     " render=" + std::to_string(render_w) + "x" + std::to_string(render_h) +
+                     " display=" + std::to_string(display_w) + "x" + std::to_string(display_h) +
+                     " hires=" + (use_hires ? "1" : "0") +
+                     " token=" + std::to_string(token));
+        }
+    }
+}
+
+void composite_and_release(ID3D11DeviceContext *context, ID3D11Texture2D *output_tex, std::uint32_t token)
+{
+    if (token == 0 || token > k_overlay_slots || context == nullptr || output_tex == nullptr)
+        return;
+    composite_to_rtv_impl(context, output_tex, nullptr, 0, 0, false, false, false, token);
+}
+
+void composite_to_ui_rtv_and_release(ID3D11DeviceContext *context,
+                                     ID3D11RenderTargetView *ui_rtv,
+                                     std::uint32_t ui_width,
+                                     std::uint32_t ui_height,
+                                     bool target_is_srgb,
+                                     bool y_flip,
+                                     bool dst_over,
+                                     std::uint32_t token)
+{
+    if (token == 0 || token > k_overlay_slots || context == nullptr || ui_rtv == nullptr)
+        return;
+    composite_to_rtv_impl(context, nullptr, ui_rtv, ui_width, ui_height,
+                          target_is_srgb, y_flip, dst_over, token);
 }
 
 void discard_token(std::uint32_t token)

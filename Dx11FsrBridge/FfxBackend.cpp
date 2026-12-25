@@ -101,6 +101,9 @@ std::atomic_uint32_t g_pending_count { 0 };
 // 2026-12-18（NPC 名牌分流）：超分输出写完后的 OverlayRT 合成/归还回调（桥注册）。
 OverlayCompositeFn g_overlay_composite_fn = nullptr;
 OverlayDiscardFn g_overlay_discard_fn = nullptr;
+// 2026-12-25（FFX 帧生成独立 UI 通道）：名牌延后到独立 UI RT 合成的就绪查询/暂存回调（桥注册）。
+OverlayDeferToFgUiFn g_overlay_defer_to_fg_ui_fn = nullptr;
+OverlayStageFgUiFn g_overlay_stage_fg_ui_fn = nullptr;
 // 2026-12-04（FfxComputeQueue，2026-12-19 默认开启）：请求使用 D3D12_COMMAND_LIST_TYPE_COMPUTE。
 // 仅在异步交叠（g_async_upscale）下启用（同步模式无交叠且 COMPUTE 单次略慢 ~70 us ⇒ 自动退回 DIRECT）；
 // 安装器/启动器按显卡写入 ini（RDNA2=0、其余=1）；实际落位类型写入 g_queue_type_name（失败自动回退 "direct"）。
@@ -333,6 +336,8 @@ struct InstanceRes
     {
         ID3D11Texture2D *target = nullptr;
         FgSavedExport fg {};
+        // 2026-12-25（FFX 帧生成独立 UI 通道）：该输出纹理待下一帧 dispatch 时延后送往独立 UI RT 的名牌 token。
+        std::uint32_t overlay_token = 0;
     };
     std::array<D12FgSlot, k_d12_fg_ring> fg_ring {};
     ID3D12Resource *fg_ring_depth_src = nullptr;
@@ -1550,6 +1555,28 @@ static bool ensure_d12_upscale_mv_dequant(InstanceRes &r, bool need_standalone_h
     return true;
 }
 
+static void discard_target_fg_map_overlays(InstanceRes &r)
+{
+    for (InstanceRes::FgTargetEntry &entry : r.target_fg_map)
+    {
+        if (entry.overlay_token != 0)
+        {
+            if (g_overlay_discard_fn != nullptr)
+                g_overlay_discard_fn(entry.overlay_token);
+            entry.overlay_token = 0;
+        }
+    }
+}
+
+// 2026-12-25（FFX 帧生成独立 UI 通道）：仅当非超采样下采样且独立 UI 通道就绪时，才把名牌 token 延后到独立 UI RT。
+static bool can_defer_overlay_to_fg_ui(const InstanceRes &r)
+{
+    return !r.downsample_needed &&
+           g_overlay_defer_to_fg_ui_fn != nullptr &&
+           g_overlay_stage_fg_ui_fn != nullptr &&
+           g_overlay_defer_to_fg_ui_fn();
+}
+
 // 为实例懒建 8 槽纯 D3D12 FG 环与 48 槽描述符堆；失败返回 false（fail-open）。
 static bool ensure_d12_fg_ring(InstanceRes &r, bool use_inplace_mv)
 {
@@ -1613,6 +1640,7 @@ static bool ensure_d12_fg_ring(InstanceRes &r, bool use_inplace_mv)
     r.fg_has_prev_cam = false;
     r.fg_dequant_logged = false;
     r.pending_fg_export = {};
+    discard_target_fg_map_overlays(r);
     r.target_fg_map = {};
     r.target_fg_cursor = 0;
 
@@ -1713,6 +1741,7 @@ static void clear_d12_fg_ring(InstanceRes &r)
     r.fg_has_prev_cam = false;
     r.fg_dequant_logged = false;
     r.pending_fg_export = {};
+    discard_target_fg_map_overlays(r);
     r.target_fg_map = {};
     r.target_fg_cursor = 0;
 }
@@ -1724,6 +1753,9 @@ static void detach_d12_fg_ring_on_exit(InstanceRes &r)
         (void)s.depth.Detach();
         (void)s.mv.Detach();
     }
+    // 2026-12-25（FFX 帧生成独立 UI 通道）：loader-lock 安全，仅清零不发回调/不取锁。
+    for (InstanceRes::FgTargetEntry &entry : r.target_fg_map)
+        entry.overlay_token = 0;
     (void)r.fg_desc_heap.Detach();
     r.fg_desc_inc_size = 0;
     r.fg_ring_depth_src = nullptr;
@@ -3823,12 +3855,30 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
             r.pending_fg_export = cur_fg;
             if (input.output_target != nullptr)
             {
-                for (const InstanceRes::FgTargetEntry &entry : r.target_fg_map)
+                for (InstanceRes::FgTargetEntry &entry : r.target_fg_map)
                 {
                     if (entry.target == input.output_target && entry.fg.valid)
                     {
                         matched_fg = entry.fg;
                         export_src = &matched_fg;
+                        // 2026-12-25（FFX 帧生成独立 UI 通道）：摘出与该输出纹理配对的延后名牌 token。
+                        const std::uint32_t matched_ov = entry.overlay_token;
+                        entry.overlay_token = 0;
+                        if (matched_ov != 0)
+                        {
+                            if (can_defer_overlay_to_fg_ui(r))
+                            {
+                                g_overlay_stage_fg_ui_fn(matched_ov);
+                            }
+                            else if (g_overlay_composite_fn != nullptr)
+                            {
+                                g_overlay_composite_fn(game_context, input.output_target, matched_ov);
+                            }
+                            else if (g_overlay_discard_fn != nullptr)
+                            {
+                                g_overlay_discard_fn(matched_ov);
+                            }
+                        }
                         break;
                     }
                 }
@@ -3872,6 +3922,23 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
             fg_export_cb(ex);
         }
     }
+    else if (g_async_upscale && input.output_target != nullptr)
+    {
+        // 2026-12-25（FFX 帧生成独立 UI 通道）：FG 中途停用/本帧未导出 FG 时，兜底处理该输出纹理残留 token，防止泄漏或丢名牌。
+        for (InstanceRes::FgTargetEntry &entry : r.target_fg_map)
+        {
+            if (entry.target == input.output_target && entry.overlay_token != 0)
+            {
+                const std::uint32_t tok = entry.overlay_token;
+                entry.overlay_token = 0;
+                if (g_overlay_composite_fn != nullptr)
+                    g_overlay_composite_fn(game_context, input.output_target, tok);
+                else if (g_overlay_discard_fn != nullptr)
+                    g_overlay_discard_fn(tok);
+                break;
+            }
+        }
+    }
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     const std::uint64_t t_submit_dt = qpc_us() - t_submit_start;
     g_timing.submit_us.fetch_add(t_submit_dt, std::memory_order_relaxed);
@@ -3900,10 +3967,13 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
                 game_context->CopyResource(input.output_target, r.tex_output.d11.Get());
         }
         // 2026-12-18（NPC 名牌分流）：同步模式下超分输出已落盘，立即叠回本帧 OverlayRT（若有）。
+        // 2026-12-25（FFX 帧生成独立 UI 通道）：独立 UI 就绪时改为暂存 token，到下一帧独立 UI 合成点叠入 m_ui_rtv。
         if (rc == FFX_API_RETURN_OK && input.output_target != nullptr &&
             input.overlay_token != 0)
         {
-            if (g_overlay_composite_fn != nullptr)
+            if (can_defer_overlay_to_fg_ui(r))
+                g_overlay_stage_fg_ui_fn(input.overlay_token);
+            else if (g_overlay_composite_fn != nullptr)
                 g_overlay_composite_fn(game_context, input.output_target, input.overlay_token);
         }
         // 所有权约定：返回 false（rc != OK）时**不**丢弃 input.overlay_token，
@@ -3999,34 +4069,53 @@ bool finish_instance(SdkContext &sc, bool preserve_cs_state)
             game_context->CopyResource(output, r.tex_output.d11.Get());
     }
     // 2026-12-24（Perf #8）：异步超分结果刚落盘到 output，记录该输出纹理对应的 FG 元数据槽位。
-    if (r.pending_fg_export.valid && output != nullptr)
+    const bool fg_export_valid = r.pending_fg_export.valid;
+    // 2026-12-18（NPC 名牌分流）：先在 drop_instance_pending 之前取走 token，避免被 drop 当未完成丢弃。
+    const std::uint32_t tok = r.pending_overlay_token;
+    r.pending_overlay_token = 0;
+    InstanceRes::FgTargetEntry *matched_entry = nullptr;
+    if (fg_export_valid && output != nullptr)
     {
-        bool updated = false;
         for (InstanceRes::FgTargetEntry &entry : r.target_fg_map)
         {
             if (entry.target == output)
             {
-                entry.fg = r.pending_fg_export;
-                updated = true;
+                matched_entry = &entry;
                 break;
             }
         }
-        if (!updated)
+        if (matched_entry == nullptr)
         {
-            InstanceRes::FgTargetEntry &entry = r.target_fg_map[r.target_fg_cursor++ % r.target_fg_map.size()];
-            entry.target = output;
-            entry.fg = r.pending_fg_export;
+            matched_entry = &r.target_fg_map[r.target_fg_cursor++ % r.target_fg_map.size()];
+            matched_entry->target = output;
         }
+        // 覆写槽位时丢弃其尚未消费的旧名牌 token，防止槽位泄漏。
+        if (matched_entry->overlay_token != 0)
+        {
+            if (g_overlay_discard_fn != nullptr)
+                g_overlay_discard_fn(matched_entry->overlay_token);
+            matched_entry->overlay_token = 0;
+        }
+        matched_entry->fg = r.pending_fg_export;
         r.pending_fg_export.valid = false;
     }
-    // 2026-12-18（NPC 名牌分流）：超分结果已写入 output 输出纹理，叠回本帧 OverlayRT（若有）。
-    // 必须在 drop_instance_pending 之前消费 token，否则 drop 会把它当作未完成而丢弃。
-    if (r.pending_overlay_token != 0)
+    // 2026-12-18（NPC 名牌分流）：若走独立 UI 通道则把 token 暂存到该输出纹理条目，下一帧 dispatch 时交给独立 UI RT；
+    // 否则（非独立 UI / 下采样 / 无 FG）按原路径叠回 output_tex。
+    if (tok != 0)
     {
-        const std::uint32_t tok = r.pending_overlay_token;
-        r.pending_overlay_token = 0;
-        if (output != nullptr && g_overlay_composite_fn != nullptr)
+        if (fg_export_valid && output != nullptr && matched_entry != nullptr &&
+            can_defer_overlay_to_fg_ui(r))
+        {
+            matched_entry->overlay_token = tok;
+        }
+        else if (output != nullptr && g_overlay_composite_fn != nullptr)
+        {
             g_overlay_composite_fn(game_context, output, tok);
+        }
+        else if (g_overlay_discard_fn != nullptr)
+        {
+            g_overlay_discard_fn(tok);
+        }
     }
     // 不显式 Flush：拷贝命令留在 D3D11 队列，由游戏随后的 Present（或下一批
     // 提交）自然带走——省一次显式提交的驱动往返（copy 196us 大头之一）。
@@ -5565,6 +5654,7 @@ void set_async_upscale(bool enable)
         {
             if (sc.res.pending)
                 drop_instance_pending(sc.res);
+            discard_target_fg_map_overlays(sc.res);
         }
     }
     g_async_upscale = enable;
@@ -5576,6 +5666,14 @@ void set_overlay_callbacks(OverlayCompositeFn composite_fn, OverlayDiscardFn dis
     // 启动期配置（load_config 调用一次）；运行期只读，无需加锁。
     g_overlay_composite_fn = composite_fn;
     g_overlay_discard_fn = discard_fn;
+}
+
+void set_overlay_fg_ui_callbacks(OverlayDeferToFgUiFn defer_fn,
+                                 OverlayStageFgUiFn stage_fn)
+{
+    // 启动期注册（与 set_overlay_callbacks 同构）；运行期只读，无需加锁。
+    g_overlay_defer_to_fg_ui_fn = defer_fn;
+    g_overlay_stage_fg_ui_fn = stage_fn;
 }
 
 void set_instance_diag(bool enable)

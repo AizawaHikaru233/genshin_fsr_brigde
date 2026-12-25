@@ -1197,6 +1197,7 @@ MrtOut main(float4 pos : SV_Position)
                 }
                 m_sdr_ui_ring_ready = true;
                 m_ui_ring_format = game_fmt;
+                refresh_fg_sep_ui_ready_locked();
                 return true;
             }
 
@@ -1305,6 +1306,7 @@ MrtOut main(float4 pos : SV_Position)
                 }
                 m_ui_ring_ready = true;
                 m_ui_ring_format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                refresh_fg_sep_ui_ready_locked();
                 return true;
             }
 
@@ -1580,6 +1582,21 @@ MrtOut main(float4 pos : SV_Position)
                     if (srv1 != nullptr)
                         srv1->Release();
 
+                    // 2026-12-25（FFX 帧生成独立 UI 通道名牌）：把本帧暂存名牌用 DstOver 垫入独立 UI RT（2D UI 下方）。
+                    {
+                        const std::uint32_t np_tok =
+                            m_staged_nameplate_token.exchange(0, std::memory_order_acq_rel);
+                        if (np_tok != 0)
+                        {
+                            if (m_cb.composite_nameplate_to_ui != nullptr && m_ui_rtv[slot])
+                                m_cb.composite_nameplate_to_ui(context, m_ui_rtv[slot].Get(),
+                                                              m_display_w, m_display_h,
+                                                              false, true, true, np_tok);
+                            else if (m_cb.discard_nameplate_token != nullptr)
+                                m_cb.discard_nameplate_token(np_tok);
+                        }
+                    }
+
                     {
                         std::lock_guard<std::mutex> fg_lock(m_fg_stage_mutex);
                         m_staged_fg.hudless = m_hudless_d12[slot];
@@ -1655,6 +1672,22 @@ MrtOut main(float4 pos : SV_Position)
                         srv0->Release();
                     if (srv1 != nullptr)
                         srv1->Release();
+
+                    // 2026-12-25（FFX 帧生成独立 UI 通道名牌）：本路径将纯 3D 写至 m_hudless_rtv（无独立 UI RT），
+                    // 兜底把暂存名牌直接以 SrcOver 叠入 m_hudless_rtv，避免名牌丢失或槽位泄漏。
+                    {
+                        const std::uint32_t np_tok =
+                            m_staged_nameplate_token.exchange(0, std::memory_order_acq_rel);
+                        if (np_tok != 0)
+                        {
+                            if (m_cb.composite_nameplate_to_ui != nullptr && m_hudless_rtv[slot])
+                                m_cb.composite_nameplate_to_ui(context, m_hudless_rtv[slot].Get(),
+                                                              m_display_w, m_display_h,
+                                                              false, true, false, np_tok);
+                            else if (m_cb.discard_nameplate_token != nullptr)
+                                m_cb.discard_nameplate_token(np_tok);
+                        }
+                    }
 
                     {
                         std::lock_guard<std::mutex> fg_lock(m_fg_stage_mutex);
@@ -1740,6 +1773,29 @@ MrtOut main(float4 pos : SV_Position)
                     {
                         const FLOAT clear_zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
                         context->ClearRenderTargetView(m_ui_rtv[slot].Get(), clear_zero);
+
+                        // 2026-12-25（FFX 帧生成独立 UI 通道名牌）：清零后、2D UI 重定向前把暂存名牌叠入独立 UI RT；
+                        // 此时 m_sdr_ui_redirect_active 尚未置位，不触发 SDR 影子混合钩子。
+                        {
+                            const std::uint32_t np_tok =
+                                m_staged_nameplate_token.exchange(0, std::memory_order_acq_rel);
+                            if (np_tok != 0)
+                            {
+                                if (m_cb.composite_nameplate_to_ui != nullptr)
+                                {
+                                    const bool ui_is_srgb =
+                                        (m_ui_ring_format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+                                         m_ui_ring_format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+                                    m_cb.composite_nameplate_to_ui(context, m_ui_rtv[slot].Get(),
+                                                                  m_display_w, m_display_h,
+                                                                  ui_is_srgb, true, false, np_tok);
+                                }
+                                else if (m_cb.discard_nameplate_token != nullptr)
+                                {
+                                    m_cb.discard_nameplate_token(np_tok);
+                                }
+                            }
+                        }
 
                         ID3D11RenderTargetView *cur_rtv0 = nullptr;
                         ID3D11DepthStencilView *cur_dsv = nullptr;
@@ -2140,6 +2196,7 @@ MrtOut main(float4 pos : SV_Position)
                 // m_ffx_fg_mode 仅标识 FFX FG 交换链模式，与 FfxBackend 同步超分保证输入/输出同帧对齐。
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
                 m_ffx_fg_mode = (!m_streamline_mode && m_fg_sc_active);
+                refresh_fg_sep_ui_ready_locked();
                 // 2026-12-24（Perf #7，对齐 7645280/2e7c0b9）：FFX FG 模式恢复默认异步 Present 线程；
                 // Perf #6 主线程 CPU 等 v1 实测仅约 280 FPS（已证伪），异步路径已移除 Flush() 与 Present 后 v_post。
                 if (m_ffx_fg_mode)
@@ -2287,9 +2344,12 @@ MrtOut main(float4 pos : SV_Position)
                     }
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
                     m_fg_active.store(false, std::memory_order_release);
+                    refresh_fg_sep_ui_ready_locked();
                     destroy_fg_context_locked();
                     destroy_fg_swapchain_context_locked();
 #endif
+                    if (!g_exiting.load(std::memory_order_acquire))
+                        discard_staged_nameplate_token();
                     destroy_release_all();
                 }
             }
@@ -2517,6 +2577,7 @@ MrtOut main(float4 pos : SV_Position)
                                     // 保持 m_fg_active 与交换链存活状态一致，避免丢弃重建前首帧已导出的 m_staged_fg。
                                     m_fg_ctx_failed = false;
                                     m_fg_active.store(m_fg_sc_active, std::memory_order_release);
+                                    refresh_fg_sep_ui_ready_locked();
 #endif
                                     if (m_cb.on_size)
                                         m_cb.on_size(real1.Width, real1.Height);
@@ -2724,6 +2785,7 @@ MrtOut main(float4 pos : SV_Position)
                                     destroy_fg_context_locked();
                                 m_fg_ctx_failed = false;
                                 m_fg_active.store(true, std::memory_order_release);
+                                refresh_fg_sep_ui_ready_locked();
                             }
 #endif
                         }
@@ -2831,6 +2893,52 @@ MrtOut main(float4 pos : SV_Position)
             bool is_hdr_post_capture_watching() const noexcept
             {
                 return m_hdr_post_capture_watch.load(std::memory_order_relaxed);
+            }
+
+            // 2026-12-25（FFX 帧生成独立 UI 通道名牌）：刷新无锁就绪快标志（所有相关状态变化点调用）。
+            void refresh_fg_sep_ui_ready_locked() noexcept
+            {
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                const bool hdr10 = m_hdr10.load(std::memory_order_acquire);
+                const bool ready =
+                    m_ffx_fg_mode &&
+                    m_cb.enable_separate_ui &&
+                    m_cb.composite_nameplate_to_ui != nullptr &&
+                    m_fg_active.load(std::memory_order_acquire) &&
+                    !m_fg_ctx_failed &&
+                    m_fg_ctx != nullptr &&
+                    (hdr10 ? m_ui_ring_ready : m_sdr_ui_ring_ready);
+                m_fg_sep_ui_ready_fast.store(ready, std::memory_order_release);
+#else
+                m_fg_sep_ui_ready_fast.store(false, std::memory_order_release);
+#endif
+            }
+
+            // 2026-12-25（FFX 帧生成独立 UI 通道名牌）：无锁查询独立 UI 通道是否就绪。
+            bool is_fg_separate_ui_ready() const noexcept
+            {
+                return !m_torn_down.load(std::memory_order_acquire) &&
+                       m_fg_sep_ui_ready_fast.load(std::memory_order_acquire) &&
+                       (!m_hdr10.load(std::memory_order_acquire) ||
+                        m_hdr_overlay_hold_frames.load(std::memory_order_acquire) == 0u);
+            }
+
+            // 2026-12-25（FFX 帧生成独立 UI 通道名牌）：暂存名牌 token，覆盖旧 token 时自动丢弃。
+            void stage_fg_nameplate_token(std::uint32_t tok) noexcept
+            {
+                const std::uint32_t old =
+                    m_staged_nameplate_token.exchange(tok, std::memory_order_acq_rel);
+                if (old != 0 && m_cb.discard_nameplate_token != nullptr)
+                    m_cb.discard_nameplate_token(old);
+            }
+
+            // 2026-12-25（FFX 帧生成独立 UI 通道名牌）：离开独立 UI 绘制点时兜底丢弃未消费的暂存 token。
+            void discard_staged_nameplate_token() noexcept
+            {
+                const std::uint32_t old =
+                    m_staged_nameplate_token.exchange(0, std::memory_order_acq_rel);
+                if (old != 0 && m_cb.discard_nameplate_token != nullptr)
+                    m_cb.discard_nameplate_token(old);
             }
 
             void on_real_d11_om_set_render_targets(
@@ -2984,6 +3092,7 @@ MrtOut main(float4 pos : SV_Position)
                 {
                     m_fg_ctx = nullptr;
                     m_fg_active.store(false, std::memory_order_release);
+                    refresh_fg_sep_ui_ready_locked();
                     if (m_cb.log)
                     {
                         m_cb.log("d3d12_proxy_fg context_create_failed rc=" +
@@ -2997,6 +3106,7 @@ MrtOut main(float4 pos : SV_Position)
                 m_fg_configured_enabled = false;
                 m_fg_last_dispatched_frame_id.store(0, std::memory_order_release);
                 m_fg_active.store(true, std::memory_order_release);
+                refresh_fg_sep_ui_ready_locked();
                 if (m_cb.log)
                 {
                     m_cb.log("d3d12_proxy_fg context_ready=1 size=" +
@@ -3069,6 +3179,7 @@ MrtOut main(float4 pos : SV_Position)
                 if (m_fg_api.destroy != nullptr)
                     (void)m_fg_api.destroy(&m_fg_ctx, nullptr);
                 m_fg_ctx = nullptr;
+                refresh_fg_sep_ui_ready_locked();
             }
 
             void destroy_fg_swapchain_context_locked()
@@ -3077,6 +3188,7 @@ MrtOut main(float4 pos : SV_Position)
                     (void)m_fg_api.destroy(&m_fg_sc_ctx, nullptr);
                 m_fg_sc_ctx = nullptr;
                 m_fg_sc_active = false;
+                refresh_fg_sep_ui_ready_locked();
             }
 
             static ffxReturnCode_t fg_dispatch_callback(
@@ -3287,6 +3399,7 @@ MrtOut main(float4 pos : SV_Position)
 
             void release_backbuffers_locked()
             {
+                discard_staged_nameplate_token();
                 end_sdr_ui_redirect_locked(m_d11_ctx.Get());
                 {
                     std::lock_guard<std::mutex> fg_lock(m_fg_stage_mutex);
@@ -3356,6 +3469,7 @@ MrtOut main(float4 pos : SV_Position)
                     g_active_bb_d11.load(std::memory_order_relaxed) == bb_raw)
                     g_active_bb_d11.store(nullptr, std::memory_order_release);
                 m_bb_d11.Reset();
+                refresh_fg_sep_ui_ready_locked();
             }
 
             bool create_shared_backbuffer_locked(DXGI_FORMAT game_fmt, UINT width, UINT height)
@@ -3482,10 +3596,12 @@ MrtOut main(float4 pos : SV_Position)
                         m_ui_ring_ready = false;
                         m_sdr_ui_ring_ready = false;
                         m_hudless_enabled.store(false, std::memory_order_release);
+                        refresh_fg_sep_ui_ready_locked();
                     }
                 }
 #endif
 
+                refresh_fg_sep_ui_ready_locked();
                 return true;
             }
 
@@ -4270,6 +4386,7 @@ MrtOut main(float4 pos : SV_Position)
                     std::lock_guard<std::mutex> fg_lock(m_fg_stage_mutex);
                     fg = std::move(m_staged_fg);
                     m_staged_fg = {};
+                    discard_staged_nameplate_token();
                     if (hdr_reshade_bb_dirty && fg.ui_scene_in_hudless)
                     {
                         fg.ui_scene_in_hudless = false;
@@ -4321,7 +4438,10 @@ MrtOut main(float4 pos : SV_Position)
                         {
                             if (!create_fg_context_locked(m_display_w, m_display_h, m_real_format,
                                                           m_hdr10.load(std::memory_order_acquire)))
+                            {
                                 m_fg_ctx_failed = true;
+                                refresh_fg_sep_ui_ready_locked();
+                            }
                         }
                         const bool run_fg = m_ffx_fg_mode && m_fg_ctx != nullptr &&
                             m_fg_api.configure != nullptr && m_fg_api.dispatch != nullptr &&
@@ -5061,7 +5181,10 @@ MrtOut main(float4 pos : SV_Position)
                     drain_present_thread_locked();
                     if (!create_fg_context_locked(m_display_w, m_display_h, m_real_format,
                                                   m_hdr10.load(std::memory_order_acquire)))
+                    {
                         m_fg_ctx_failed = true;
+                        refresh_fg_sep_ui_ready_locked();
+                    }
                 }
 #endif
 
@@ -5149,6 +5272,7 @@ MrtOut main(float4 pos : SV_Position)
                     std::lock_guard<std::mutex> fg_lock(m_fg_stage_mutex);
                     job.fg = std::move(m_staged_fg);
                     m_staged_fg = {};
+                    discard_staged_nameplate_token();
                     m_hudless_armed.store(false, std::memory_order_release);
                     if (hdr_reshade_bb_dirty && job.fg.ui_scene_in_hudless)
                     {
@@ -5287,9 +5411,12 @@ MrtOut main(float4 pos : SV_Position)
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
                     // 2026-12-20（AMD SDK 关停顺序）：先永久清零 m_fg_active → 再禁并销毁 FG 上下文 → 再销毁 FG 交换链上下文 → 最后释放交换链 COM 引用。
                     m_fg_active.store(false, std::memory_order_release);
+                    refresh_fg_sep_ui_ready_locked();
                     destroy_fg_context_locked();
                     destroy_fg_swapchain_context_locked();
 #endif
+                    if (!g_exiting.load(std::memory_order_acquire))
+                        discard_staged_nameplate_token();
                     destroy_release_all();
                 }
             }
@@ -5384,6 +5511,8 @@ MrtOut main(float4 pos : SV_Position)
                 // 2026-12-24（Perf #5，loader-lock 安全）：仅置停机标志，不 join / 不 CloseHandle / 不取锁。
                 m_worker_stop.store(true, std::memory_order_release);
                 m_hdr_overlay_hold_frames.store(0u, std::memory_order_release);
+                m_fg_sep_ui_ready_fast.store(false, std::memory_order_release);
+                m_staged_nameplate_token.store(0, std::memory_order_release);
                 clear_hdr_mrt_caches();
                 m_async_present_active = false;
                 // 2026-12-25（Feat #1）：loader-lock 安全，仅清 AMD Anti-Lag 2 指针/标志（零 COM Release）。
@@ -5605,6 +5734,9 @@ MrtOut main(float4 pos : SV_Position)
             int m_ui_cb_flags = -1;
             bool m_ui_ring_ready = false;
             bool m_sdr_ui_ring_ready = false;
+            // 2026-12-25（FFX 帧生成独立 UI 通道名牌）：无锁就绪快标志 + 暂存名牌 token（0=无）。
+            std::atomic<bool> m_fg_sep_ui_ready_fast { false };
+            std::atomic<std::uint32_t> m_staged_nameplate_token { 0 };
             DXGI_FORMAT m_ui_ring_format = DXGI_FORMAT_UNKNOWN;
             std::atomic<bool> m_sdr_ui_redirect_active { false };
             bool m_sdr_ui_bb_bound = false;
@@ -5845,6 +5977,21 @@ MrtOut main(float4 pos : SV_Position)
             return active->end_reshade_sc_capture();
         }
         return nullptr;
+    }
+
+    // 2026-12-25（FFX 帧生成独立 UI 通道名牌）：无锁查询 FFX 帧生成独立 UI 通道是否就绪。
+    bool is_fg_separate_ui_ready() noexcept
+    {
+        SwapChainProxy *proxy = g_active_proxy.load(std::memory_order_acquire);
+        return proxy != nullptr && proxy->is_fg_separate_ui_ready();
+    }
+
+    // 2026-12-25（FFX 帧生成独立 UI 通道名牌）：暂存名牌 token 供下一帧 HDR10 MRT / SDR 离屏 UI 消费。
+    void stage_fg_nameplate_token(std::uint32_t token) noexcept
+    {
+        SwapChainProxy *proxy = g_active_proxy.load(std::memory_order_acquire);
+        if (proxy != nullptr)
+            proxy->stage_fg_nameplate_token(token);
     }
 
     void shutdown_before_process_exit(void (*before_d3d12_release)()) noexcept

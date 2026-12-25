@@ -114,6 +114,17 @@ namespace d3d12_proxy
         // 2026-12-23（独立 UI 合成）：启用 RegisterUiResourceDX12（SDR 离屏 UI 重定向 / HDR10 Phase 2C）。
         // OptiScaler FGInput=FSRFG 或建环失败时自动回退 Phase 2B HUDLessColor。
         bool enable_separate_ui = false;
+        // 2026-12-25（FFX 帧生成独立 UI 通道名牌）：把世界空间名牌 OverlayRT 叠入独立 UI RTV 的回调
+        // 与丢弃回调；仅在 enable_separate_ui 且 FFX 帧生成独立 UI 就绪时由 FfxBackend 延后调用。
+        using NameplateUiCompositeFn = void (*)(
+            ID3D11DeviceContext *ctx,
+            ID3D11RenderTargetView *ui_rtv,
+            std::uint32_t ui_w, std::uint32_t ui_h,
+            bool target_is_srgb, bool y_flip, bool dst_over,
+            std::uint32_t token);
+        using NameplateDiscardFn = void (*)(std::uint32_t token);
+        NameplateUiCompositeFn composite_nameplate_to_ui = nullptr;
+        NameplateDiscardFn discard_nameplate_token = nullptr;
         // 2026-12-24（Perf #25）：检测到 ReShade 时（非 Streamline 路径）改用 ID3D12DeviceFactory
         // 绕过 ReShade D3D12 包装，消除 D3D12 队列锁争用与 RootSignature 改写开销。
         bool bypass_reshade_d3d12 = false;
@@ -240,4 +251,10 @@ namespace d3d12_proxy
     // 供外层在检测到第三方重复包装时剥离多余外层，避免双交换链并发冲突。
     void begin_reshade_swapchain_capture(IDXGISwapChain1 *proxy_sc) noexcept;
     IDXGISwapChain1 *end_reshade_swapchain_capture(IDXGISwapChain1 *proxy_sc) noexcept;
+
+    // 2026-12-25（FFX 帧生成独立 UI 通道名牌）：
+    //   is_fg_separate_ui_ready —— 无锁查询 FFX 帧生成独立 UI 通道是否就绪（HDR10 MRT / SDR 离屏 UI）；
+    //   stage_fg_nameplate_token —— 暂存名牌 token 给下一帧独立 UI 绘制点消费（覆盖旧 token 时自动丢弃）。
+    bool is_fg_separate_ui_ready() noexcept;
+    void stage_fg_nameplate_token(std::uint32_t token) noexcept;
 }
