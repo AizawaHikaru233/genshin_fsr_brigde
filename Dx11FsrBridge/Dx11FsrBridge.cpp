@@ -10564,7 +10564,8 @@ void install_context_hooks(ID3D11DeviceContext *context)
         const bool sl_fg_paused = false;
 #endif
         const bool ffx_fg_paused = ffx_fg_ready && (bk != ffx::BackendKind::Native);
-        out.fg_active = d3d12_proxy::is_frame_gen_active() || sl_fg_active;
+        // 2026-12-25：以真实插帧回调倍率（>1）判断 FFX FG 激活状态，防止 OptiScaler 接管 FG 且未勾选 Active 时误显 +FG。
+        out.fg_active = (d3d12_proxy::fg_presented_multiplier() > 1u) || sl_fg_active;
         out.fg_paused_by_backend = sl_fg_paused || ffx_fg_paused;
         out.fg_hot_toggleable = ffx_fg_ready || sl_fg_ready;
         out.fg_is_streamline = sl_fg_ready;

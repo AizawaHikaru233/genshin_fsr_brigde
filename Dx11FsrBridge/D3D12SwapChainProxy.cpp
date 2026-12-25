@@ -3000,10 +3000,26 @@ MrtOut main(float4 pos : SV_Position)
                        m_streamline_mode && m_streamline_ready;
             }
 
+            std::uint32_t fg_presented_mult() const noexcept
+            {
+                if (!m_fg_active.load(std::memory_order_acquire) ||
+                    !m_fg_presenting_gen.load(std::memory_order_acquire))
+                    return 1u;
+                // 2026-12-25（OptiScaler FG 接管真实活性检测）：
+                // OptiScaler 接管 FGInput=FSRFG 且未勾选 Active 时，ffxConfigure 仍返回 OK，
+                // 但不会触发 fg_dispatch_callback（frame_id 连续不推进）；
+                // 仅当最近 4 帧内实际触发过成功回调且 numGeneratedFrames > 0 时才按 1+numGeneratedFrames 计倍。
+                const UINT64 cur_fid = m_fg_submitted_frame_id.load(std::memory_order_acquire);
+                const UINT64 cb_fid = m_fg_last_ok_cb_frame_id.load(std::memory_order_acquire);
+                const std::uint32_t num_gen = m_fg_last_ok_cb_num_gen.load(std::memory_order_acquire);
+                if (cb_fid == 0u || num_gen == 0u || cur_fid < cb_fid || (cur_fid - cb_fid) > 4u)
+                    return 1u;
+                return 1u + std::min<std::uint32_t>(num_gen, 7u);
+            }
+
             bool is_fg_presenting_gen() const noexcept
             {
-                return m_fg_active.load(std::memory_order_acquire) &&
-                       m_fg_presenting_gen.load(std::memory_order_acquire);
+                return fg_presented_mult() > 1u;
             }
 
             // 2026-12-25（FFX 帧生成独立 UI 通道名牌）：暂存名牌 token，覆盖旧 token 时自动丢弃。
@@ -3203,6 +3219,9 @@ MrtOut main(float4 pos : SV_Position)
                 m_fg_frame_id = 0;
                 m_fg_configured_enabled = false;
                 m_fg_presenting_gen.store(false, std::memory_order_release);
+                m_fg_submitted_frame_id.store(0u, std::memory_order_release);
+                m_fg_last_ok_cb_frame_id.store(0u, std::memory_order_release);
+                m_fg_last_ok_cb_num_gen.store(0u, std::memory_order_release);
                 m_fg_last_dispatched_frame_id.store(0, std::memory_order_release);
                 m_fg_active.store(true, std::memory_order_release);
                 refresh_fg_sep_ui_ready_locked();
@@ -3276,6 +3295,9 @@ MrtOut main(float4 pos : SV_Position)
                 (void)flush_present_queue_gpu_idle_locked();
                 m_fg_configured_enabled = false;
                 m_fg_presenting_gen.store(false, std::memory_order_release);
+                m_fg_submitted_frame_id.store(0u, std::memory_order_release);
+                m_fg_last_ok_cb_frame_id.store(0u, std::memory_order_release);
+                m_fg_last_ok_cb_num_gen.store(0u, std::memory_order_release);
                 m_fg_last_dispatched_frame_id.store(0, std::memory_order_release);
                 if (m_fg_api.destroy != nullptr)
                     (void)m_fg_api.destroy(&m_fg_ctx, nullptr);
@@ -3316,7 +3338,18 @@ MrtOut main(float4 pos : SV_Position)
                 params->reset = self->m_last_fg_reset.load(std::memory_order_acquire);
                 const ffxReturnCode_t rc = self->m_fg_api.dispatch(&self->m_fg_ctx, &params->header);
                 if (rc != FFX_API_RETURN_OK)
+                {
                     self->m_fg_presenting_gen.store(false, std::memory_order_release);
+                    self->m_fg_last_ok_cb_num_gen.store(0u, std::memory_order_release);
+                }
+                else
+                {
+                    self->m_fg_last_ok_cb_num_gen.store(
+                        static_cast<std::uint32_t>(params->numGeneratedFrames),
+                        std::memory_order_release);
+                    if (params->numGeneratedFrames > 0)
+                        self->m_fg_last_ok_cb_frame_id.store(params->frameID, std::memory_order_release);
+                }
                 const std::uint32_t n = self->m_fg_cb_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
                 if (self->m_cb.log && (n <= 3 || rc != FFX_API_RETURN_OK && n <= 8))
                 {
@@ -3957,6 +3990,7 @@ MrtOut main(float4 pos : SV_Position)
                             (run_fg || m_fg_configured_enabled))
                         {
                             fg_frame_id = ++m_fg_frame_id;
+                            m_fg_submitted_frame_id.store(fg_frame_id, std::memory_order_release);
                             m_last_fg_reset.store(fg.reset, std::memory_order_release);
                             use_separate_ui = run_fg && m_cb.enable_separate_ui &&
                                 fg.ui != nullptr && m_fg_sc_ctx != nullptr &&
@@ -4717,6 +4751,7 @@ MrtOut main(float4 pos : SV_Position)
                                                 (run_fg || m_fg_configured_enabled))
                                             {
                                                 fg_frame_id = ++m_fg_frame_id;
+                                                m_fg_submitted_frame_id.store(fg_frame_id, std::memory_order_release);
                                                 m_last_fg_reset.store(fg.reset, std::memory_order_release);
                                                 use_separate_ui = run_fg && m_cb.enable_separate_ui &&
                                                     fg.ui != nullptr && m_fg_sc_ctx != nullptr &&
@@ -5800,6 +5835,9 @@ MrtOut main(float4 pos : SV_Position)
             // 2026-12-25（OSD/FPS 浮窗 FG 呈现帧率检测）：置于 HAS_FFX_FRAMEGEN 宏外，
             // 与 m_fg_active 同步反映本帧 ffxConfigure 是否真正激活插帧呈现。
             std::atomic<bool> m_fg_presenting_gen { false };
+            std::atomic<UINT64> m_fg_submitted_frame_id { 0 };
+            std::atomic<UINT64> m_fg_last_ok_cb_frame_id { 0 };
+            std::atomic<std::uint32_t> m_fg_last_ok_cb_num_gen { 0 };
             UINT m_display_w = 0;
             UINT m_display_h = 0;
             DXGI_FORMAT m_real_format = DXGI_FORMAT_UNKNOWN;
@@ -6169,7 +6207,7 @@ MrtOut main(float4 pos : SV_Position)
         if (!g_fg_runtime_enabled.load(std::memory_order_acquire))
             return 1u;
         SwapChainProxy *proxy = g_active_proxy.load(std::memory_order_acquire);
-        return (proxy != nullptr && proxy->is_fg_presenting_gen()) ? 2u : 1u;
+        return proxy != nullptr ? proxy->fg_presented_mult() : 1u;
 #else
         return 1u;
 #endif
