@@ -6679,8 +6679,13 @@ ngx_dlssg::PrecheckInput ngx_dlssg_conflict_probe()
     // OptiScaler 菜单无法识别而无法切回（死锁）。保留 FGInput=dlssg|nukems 检测用于
     // 非 NVIDIA 显卡经 OptiScaler StreamlineSpoofing 透传；用户若改用 OptiScaler 自有
     // OptiFG 或手动启用 FGOutput=DLSSG（双 Streamline 嵌套），自行将 NgxDlssg 设为 off。
+    // 2026-12-26（OptiScaler 转接兼容）：当 OptiScaler.dll 已加载且用户请求 NGX 帧生成时，
+    // 除 OptiScaler.ini 显式写 FGInput=NoFG / FSRFG 外（含默认 FGInput=Auto / 缺省 / DLSSG / Nukems），
+    // 一律放行非 NVIDIA 显卡加载 Streamline 供 OptiScaler 识别并转接至 FSR FG / OptiFG。
     if (GetModuleHandleW(L"OptiScaler.dll") != nullptr)
     {
+        bool explicit_non_dlssg = false;
+        bool explicit_dlssg = false;
         wchar_t buf[64] {};
         for (const std::filesystem::path &ini_path : optiscaler_ini_candidates())
         {
@@ -6688,17 +6693,39 @@ ngx_dlssg::PrecheckInput ngx_dlssg_conflict_probe()
             if (!std::filesystem::exists(ini_path, error))
                 continue;
 
-            DWORD len = GetPrivateProfileStringW(
+            const DWORD len = GetPrivateProfileStringW(
                 L"FrameGen", L"FGInput", L"", buf, static_cast<DWORD>(std::size(buf)),
                 ini_path.c_str());
             if (ngx_dlssg::parse_optiscaler_fg_input_dlssg(
                     buf, static_cast<std::size_t>(len), std::size(buf)))
-                in.optiscaler_fg_input_dlssg = true;
+            {
+                explicit_dlssg = true;
+            }
+            else if (len > 0)
+            {
+                std::wstring v(buf, len);
+                while (!v.empty() && (v.front() == L' ' || v.front() == L'\t'))
+                    v.erase(v.begin());
+                while (!v.empty() && (v.back() == L' ' || v.back() == L'\t'))
+                    v.pop_back();
+                if (_wcsicmp(v.c_str(), L"nofg") == 0 ||
+                    _wcsicmp(v.c_str(), L"fsrfg") == 0 ||
+                    _wcsicmp(v.c_str(), L"xefg") == 0)
+                {
+                    explicit_non_dlssg = true;
+                }
+            }
+        }
+        if (explicit_dlssg || (!explicit_non_dlssg && in.enabled))
+        {
+            in.optiscaler_fg_input_dlssg = true;
+            if (g_config.fb_frame_gen_backend == BackendPref::Ngx)
+                in.backend_is_ngx = true;
         }
     }
     if (in.optiscaler_fg_input_dlssg)
     {
-        LOG_INFO(blog::cat::fg, "ngx_dlssg optiscaler_input_passthrough fg_input=dlssg_or_nukems");
+        LOG_INFO(blog::cat::fg, "ngx_dlssg optiscaler_input_passthrough fg_input=auto_or_dlssg");
     }
     return in;
 }
@@ -10551,9 +10578,10 @@ void install_context_hooks(ID3D11DeviceContext *context)
 #if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
     // Release 恒为 on-demand 极简模式：不 patch PSSetShaderResources / PSSetConstantBuffers /
     // RSSetViewports / CopyResource 四个高频透传槽位。
+    // 2026-12-26（跨后端 NGX+FSR FG 与 DLSS-G 失败回退 FFX FG）：
+    // 只要开启 FbFrameGen 且允许 HUDLess，即挂接 HUDLess RTV 钩子，不再限制仅 native 超分。
     const bool need_hudless_rtv_hook =
-        fg_wants_native() && g_config.ffx_frame_gen_hudless &&
-        ffx::backend() == ffx::BackendKind::Native;
+        g_config.fb_frame_gen && g_config.ffx_frame_gen_hudless;
     const bool need_dlssg_sdr_ui_hooks =
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
         fg_wants_ngx();
@@ -10738,7 +10766,9 @@ void install_context_hooks(ID3D11DeviceContext *context)
         const bool sl_fg_active = false;
         const bool sl_fg_paused = false;
 #endif
-        const bool ffx_fg_paused = ffx_fg_ready && (bk != ffx::BackendKind::Native);
+        // 2026-12-26（NGX 超分 + FFX FSR 帧生成协同）：FfxBackend 已支持从 Ngx12Backend 零额外 Pass
+        // 导出顶向下 depth/mv 给 D3D12SwapChainProxy，因此 FFX FG 不再因当前超分是 NGX 而暂停退让。
+        const bool ffx_fg_paused = false;
         // 2026-12-25：以真实插帧回调倍率（>1）判断 FFX FG 激活状态，防止 OptiScaler 接管 FG 且未勾选 Active 时误显 +FG。
         out.fg_active = (d3d12_proxy::fg_presented_multiplier() > 1u) || sl_fg_active;
         out.fg_paused_by_backend = sl_fg_paused || ffx_fg_paused;
@@ -10867,8 +10897,8 @@ void install_context_hooks(ID3D11DeviceContext *context)
                 LOG_INFO(blog::cat::core, "bridge_osd live_ffx_fg_version_switch ver=" +
                                               c.ffx_fg_version_name + " ok=" + std::to_string(ok ? 1 : 0));
             }
-            const bool ffx_mismatch = (ffx::backend() != ffx::BackendKind::Native);
-            const bool eff_ffx_fg = c.fb_frame_gen && !ffx_mismatch;
+            // 2026-12-26：FFX FG 现已支持与 FFX / NGX 双超分后端协同工作，热切超分时无需暂停 FFX FG。
+            const bool eff_ffx_fg = c.fb_frame_gen;
             const bool prev_fg = d3d12_proxy::is_frame_gen_runtime_enabled();
             if (prev_fg != eff_ffx_fg)
             {
@@ -10876,8 +10906,7 @@ void install_context_hooks(ID3D11DeviceContext *context)
                 // 同步停/启 FFX FG 帧导出回调：关闭时连同 5-pass JFA 布料深度修补与 MV 反量化 CS 一并关闭。
                 ffx::set_fg_frame_export_callback(eff_ffx_fg ? &fg_frame_export_adapter : nullptr);
                 LOG_INFO(blog::cat::core, "bridge_osd live_ffx_fg enabled=" +
-                                              std::to_string(eff_ffx_fg ? 1 : 0) +
-                                              " yield=" + std::to_string(ffx_mismatch ? 1 : 0));
+                                              std::to_string(eff_ffx_fg ? 1 : 0));
             }
         }
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
@@ -12849,15 +12878,17 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                 ngx::set_dlssg_shared_input(false);
             }
 #endif
-            // 2026-12-25（配置键合并）：FbFrameGen=1 时帧生成后端按 FbFrameGenBackend 路由：
-            // auto 跟随当前超分后端（native→FSRFG，ngx→DLSS-G）；显式 native/ngx 可独立选择。
-            const bool backend_is_native = (ffx::backend() == ffx::BackendKind::Native);
+            // 2026-12-26（NGX 超分 + FFX FSR 帧生成 & 不支持 DLSS-G 显卡自动回退 FFX FG）：
+            //   1) 显式 FbFrameGenBackend=native 时不再限制超分必须是 FFX（NGX+FSR FG 直接放行）；
+            //   2) 请求 NGX 帧生成但预检未放行（如无 OptiScaler 的 AMD/Intel/RTX 20-30 系）时，
+            //      自动回退到 FFX FSR FG，避免帧生成静默失效。
             const bool reshade_present =
                 detect_reshade_for_factory_hook(original_create_swap_chain_for_hwnd);
-            const bool want_fg =
-                fg_wants_native() && backend_is_native && !dlssg_streamline_allowed;
-            if (fg_wants_native() && !backend_is_native && !dlssg_streamline_allowed)
-                LOG_INFO(blog::cat::core, "ffx_frame_gen skipped reason=ngx_backend");
+            bool want_fg =
+                g_config.fb_frame_gen && !dlssg_streamline_allowed &&
+                (fg_wants_native() || fg_wants_ngx());
+            if (fg_wants_ngx() && !dlssg_streamline_allowed)
+                LOG_INFO(blog::cat::core, "ngx_dlssg fallback=ffx_fg reason=precheck_denied");
             const bool opti_fsrfg_input = want_fg && optiscaler_fg_input_is_fsrfg();
             cb.enable_frame_gen = want_fg;
             cb.enable_hudless = want_fg && g_config.ffx_frame_gen_hudless;
@@ -12988,13 +13019,21 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                     LOG_WARN(blog::cat::core,
                              "d3d12_swapchain_proxy failed hr=" +
                                  hex64(static_cast<std::uint32_t>(proxy_hr)) +
-                                 " streamline=1 fallback=" +
-                                 (g_config.fb_d3d12_swapchain ? "plain_proxy" : "native_d3d11"));
-                    // Streamline 建链失败 fail-open：绝不调 on_swapchain_created/set_yielded；
-                    // 清空 Streamline 钩子；若 FbD3D12SwapChain=1 则走下方普通代理重试，
-                    // 否则回落原生 D3D11 并关闭共享输入请求。
+                                 " streamline=1 fallback=ffx_fg");
+                    // 2026-12-26（不支持 DLSS-G 显卡回退）：Streamline 建链失败（如 RTX 20/30 系
+                    // slIsFeatureSupported 拒载或 OptiScaler 未拦截）时，清空 Streamline 钩子并自动回退 FFX FSR FG。
                     cb.streamline = d3d12_proxy::StreamlineHooks {};
                     ngx::set_dlssg_shared_input(false);
+                    if (g_config.fb_frame_gen)
+                    {
+                        want_fg = true;
+                        const bool fb_opti_fsrfg = optiscaler_fg_input_is_fsrfg();
+                        cb.enable_frame_gen = true;
+                        cb.enable_hudless = g_config.ffx_frame_gen_hudless;
+                        cb.enable_separate_ui = g_config.ffx_frame_gen_hudless && !fb_opti_fsrfg;
+                        cb.enable_antilag2 = low_latency_uses_antilag2();
+                        cb.bypass_reshade_d3d12 = reshade_present;
+                    }
                 }
             }
 #endif
@@ -14076,9 +14115,9 @@ void initialize()
                 exe_base, hook_cfg.camera_rva, hook_cfg.projection_setter_rva, pre_cam_offsets);
         }
         // 2026-12-21：FbFrameGen=1 隐含启用 D3D12 代理，不再要求同时设 FbD3D12SwapChain=1；
-        // 显式 FbUpscaleBackend=ngx 时跳过 FSRFG 专用的 proj_setter 钩子。
-        const bool want_proj_for_fg =
-            fg_wants_native() && (ffx::backend() == ffx::BackendKind::Native);
+        // 2026-12-26（跨后端 NGX+FSR FG 与 DLSS-G 回退 FFX FG）：
+        // 只要启用 FbFrameGen 即安装 proj_setter 钩子，确保 FFX FG 随时拥有原生相机姿态。
+        const bool want_proj_for_fg = g_config.fb_frame_gen;
         if (want_proj_for_fg)
         {
             if (il2cpp_callsite::install_projection_setter(exe_base, hook_cfg))

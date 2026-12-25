@@ -1636,7 +1636,9 @@ bool check_runtime_files(std::wstring &out_dir)
         }
         if (!all_streamline)
             continue;
-        if (!has_dlssg_runtime(cand, optiscaler_dir))
+        // 2026-12-26（OptiScaler 转接兼容）：当 OptiScaler.dll 已加载时，非 DLSS-G 显卡可能仅携带
+        // Streamline 运行时并由 OptiScaler 拦截转接至 FSR FG / OptiFG，无需强求 nvngx_dlssg.dll 存在。
+        if (optiscaler_dir.empty() && !has_dlssg_runtime(cand, optiscaler_dir))
             continue;
         out_dir = cand;
         return true;

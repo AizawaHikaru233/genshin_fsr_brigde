@@ -80,6 +80,119 @@ ComPtr<ID3D12Device> g_d12dev;
 ComPtr<ID3D12Device> g_external_d12dev;
 // 2026-12-20（Phase 2A）：可选的 FG 共享帧导出回调（无回调时零额外开销）。
 std::atomic<FgFrameExportFn> g_fg_frame_export_cb { nullptr };
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+// 2026-12-26（NGX 超分 + FFX FSR 帧生成协同）：4 槽 NT 共享 D3D11/D3D12 环，
+// 复用 Ngx12Backend 既有融合翻转 CS（flip_targets）零额外 Pass 产出顶向下 depth/mv 给 D3D12SwapChainProxy。
+struct NgxToFfxFgSlot
+{
+    ComPtr<ID3D11Texture2D> depth_d11;
+    ComPtr<ID3D11UnorderedAccessView> depth_uav;
+    ComPtr<ID3D12Resource> depth_d12;
+    ComPtr<ID3D11Texture2D> mv_d11;
+    ComPtr<ID3D11UnorderedAccessView> mv_uav;
+    ComPtr<ID3D12Resource> mv_d12;
+};
+struct NgxToFfxFgRing
+{
+    ID3D11Device *d11_dev = nullptr;
+    ID3D12Device *d12_dev = nullptr;
+    UINT w = 0;
+    UINT h = 0;
+    std::uint32_t cursor = 0;
+    std::array<NgxToFfxFgSlot, 4> slots {};
+};
+NgxToFfxFgRing g_ngx_to_ffx_fg_ring {};
+
+void reset_ngx_to_ffx_fg_ring(bool detach_only) noexcept
+{
+    for (NgxToFfxFgSlot &s : g_ngx_to_ffx_fg_ring.slots)
+    {
+        if (detach_only)
+        {
+            (void)s.depth_d11.Detach();
+            (void)s.depth_uav.Detach();
+            (void)s.depth_d12.Detach();
+            (void)s.mv_d11.Detach();
+            (void)s.mv_uav.Detach();
+            (void)s.mv_d12.Detach();
+        }
+        else
+        {
+            s.depth_uav.Reset();
+            s.depth_d11.Reset();
+            s.depth_d12.Reset();
+            s.mv_uav.Reset();
+            s.mv_d11.Reset();
+            s.mv_d12.Reset();
+        }
+    }
+    g_ngx_to_ffx_fg_ring.d11_dev = nullptr;
+    g_ngx_to_ffx_fg_ring.d12_dev = nullptr;
+    g_ngx_to_ffx_fg_ring.w = 0;
+    g_ngx_to_ffx_fg_ring.h = 0;
+    g_ngx_to_ffx_fg_ring.cursor = 0;
+}
+
+bool ensure_ngx_to_ffx_fg_ring(ID3D11Device *d11_dev, ID3D12Device *d12_dev, UINT w, UINT h)
+{
+    if (d11_dev == nullptr || d12_dev == nullptr || w == 0u || h == 0u)
+        return false;
+    if (g_ngx_to_ffx_fg_ring.d11_dev == d11_dev && g_ngx_to_ffx_fg_ring.d12_dev == d12_dev &&
+        g_ngx_to_ffx_fg_ring.w == w && g_ngx_to_ffx_fg_ring.h == h &&
+        g_ngx_to_ffx_fg_ring.slots[0].depth_d12 && g_ngx_to_ffx_fg_ring.slots[0].mv_d12)
+        return true;
+
+    reset_ngx_to_ffx_fg_ring(false);
+    auto make_shared_pair = [&](DXGI_FORMAT fmt,
+                                ComPtr<ID3D11Texture2D> &out_d11,
+                                ComPtr<ID3D11UnorderedAccessView> &out_uav,
+                                ComPtr<ID3D12Resource> &out_d12) -> bool
+    {
+        D3D11_TEXTURE2D_DESC td {};
+        td.Width = w;
+        td.Height = h;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = fmt;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+        td.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+        if (FAILED(d11_dev->CreateTexture2D(&td, nullptr, &out_d11)) || !out_d11)
+            return false;
+        D3D11_UNORDERED_ACCESS_VIEW_DESC ud {};
+        ud.Format = fmt;
+        ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+        if (FAILED(d11_dev->CreateUnorderedAccessView(out_d11.Get(), &ud, &out_uav)) || !out_uav)
+            return false;
+        ComPtr<IDXGIResource1> res1;
+        if (FAILED(out_d11.As(&res1)) || !res1)
+            return false;
+        HANDLE h_nt = nullptr;
+        if (FAILED(res1->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &h_nt)) || h_nt == nullptr)
+            return false;
+        const HRESULT hr = d12_dev->OpenSharedHandle(h_nt, IID_PPV_ARGS(&out_d12));
+        CloseHandle(h_nt);
+        return SUCCEEDED(hr) && out_d12 != nullptr;
+    };
+
+    for (NgxToFfxFgSlot &s : g_ngx_to_ffx_fg_ring.slots)
+    {
+        if (!make_shared_pair(DXGI_FORMAT_R32_FLOAT, s.depth_d11, s.depth_uav, s.depth_d12) ||
+            !make_shared_pair(DXGI_FORMAT_R16G16_FLOAT, s.mv_d11, s.mv_uav, s.mv_d12))
+        {
+            reset_ngx_to_ffx_fg_ring(false);
+            return false;
+        }
+    }
+    g_ngx_to_ffx_fg_ring.d11_dev = d11_dev;
+    g_ngx_to_ffx_fg_ring.d12_dev = d12_dev;
+    g_ngx_to_ffx_fg_ring.w = w;
+    g_ngx_to_ffx_fg_ring.h = h;
+    g_ngx_to_ffx_fg_ring.cursor = 0;
+    return true;
+}
+#endif
 ComPtr<ID3D12CommandQueue> g_queue;
 HANDLE g_fence_event = nullptr;
 bool g_dx11on12_available = false;
@@ -4495,6 +4608,9 @@ void cleanup_partial_init_locked()
     g_queue.Reset();
     g_queue_type_name.store("direct", std::memory_order_relaxed);
     g_d12dev.Reset();
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    reset_ngx_to_ffx_fg_ring(false);
+#endif
     g_external_d12dev.Reset();
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
     g_info_queue.Reset();
@@ -4575,6 +4691,9 @@ void set_process_exiting()
     g_upscale_ts_freq = 0;
     g_upscale_ts_init_attempted = false;
     (void)g_queue.Detach();
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    reset_ngx_to_ffx_fg_ring(true);
+#endif
     (void)g_external_d12dev.Detach();
     (void)g_d12dev.Detach();
     (void)g_d11dev.Detach();
@@ -5399,6 +5518,9 @@ void shutdown()
     g_queue.Reset();
     g_queue_type_name.store("direct", std::memory_order_relaxed);
     g_d12dev.Reset();
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    reset_ngx_to_ffx_fg_ring(false);
+#endif
     g_external_d12dev.Reset();
     // active provider 与 preload 缓存分开释放：仅 owned fallback 句柄随 active 释放，
     // g_preloaded 条目只在 !process_exiting 时整表去重释放，避免 stale/double FreeLibrary。
@@ -5618,13 +5740,117 @@ bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::u
             ngx_dlssg::DlssgHudlessTarget hudless_target;
             ngx_dlssg::prepare_flip_depth_mv_uavs(flip_targets);
             ngx_dlssg::prepare_hudless_uav(hudless_target);
+
+            // 2026-12-26（NGX 超分 + FFX FSR 帧生成协同）：当 Streamline DLSS-G 未占用 flip_targets
+            // 且外部注册了 FFX FG 导出回调时，用 4 槽 NT 共享环接管 flip_targets，零额外 Pass 导出给 FFX FG。
+            const FgFrameExportFn fg_export_cb =
+                g_fg_frame_export_cb.load(std::memory_order_acquire);
+            bool ffx_fg_ring_used = false;
+            NgxToFfxFgSlot *ffx_fg_slot = nullptr;
+            if (!flip_targets.valid && fg_export_cb != nullptr && g_external_d12dev)
+            {
+                std::uint64_t pool_epoch = 0;
+                std::uint32_t pool_rw = 0;
+                std::uint32_t pool_rh = 0;
+                if (ngx12::copy_dlssg_pool_meta(pool_epoch, pool_rw, pool_rh) &&
+                    pool_rw == input.render_w && pool_rh == input.render_h)
+                {
+                    ComPtr<ID3D11Device> game_dev;
+                    game_context->GetDevice(&game_dev);
+                    if (game_dev && ensure_ngx_to_ffx_fg_ring(
+                                        game_dev.Get(), g_external_d12dev.Get(),
+                                        input.render_w, input.render_h))
+                    {
+                        ffx_fg_slot = &g_ngx_to_ffx_fg_ring.slots[
+                            g_ngx_to_ffx_fg_ring.cursor++ % g_ngx_to_ffx_fg_ring.slots.size()];
+                        flip_targets.valid = true;
+                        flip_targets.dev = game_dev.Get();
+                        flip_targets.epoch = pool_epoch;
+                        flip_targets.w = pool_rw;
+                        flip_targets.h = pool_rh;
+                        flip_targets.depth_uav = ffx_fg_slot->depth_uav;
+                        flip_targets.mv_uav = ffx_fg_slot->mv_uav;
+                        ffx_fg_ring_used = true;
+                    }
+                }
+            }
+
             bool did_flip = false;
             bool hudless_written = false;
             bool did_cloth_repair = false;
             ok = ngx12::dispatch(input, game_context, instance_key, &flip_targets, &did_flip,
                                  &hudless_target, &hudless_written, &did_cloth_repair);
-            ngx_dlssg::note_dispatch_fusion(ok && did_flip, ok && hudless_written,
-                                            ok && did_cloth_repair);
+            if (ffx_fg_ring_used)
+            {
+                ngx_dlssg::note_dispatch_fusion(false, false, false);
+                if (ok && did_flip && ffx_fg_slot != nullptr && fg_export_cb != nullptr)
+                {
+                    FgSharedFrameExport ex {};
+                    ex.depth = ffx_fg_slot->depth_d12.Get();
+                    ex.motion_vectors = ffx_fg_slot->mv_d12.Get();
+                    ex.depth_format = static_cast<std::uint32_t>(DXGI_FORMAT_R32_FLOAT);
+                    ex.mv_format = static_cast<std::uint32_t>(DXGI_FORMAT_R16G16_FLOAT);
+                    ex.render_w = input.render_w;
+                    ex.render_h = input.render_h;
+                    ex.display_w = input.display_w;
+                    ex.display_h = input.display_h;
+                    ex.jitter_x = input.jitter_x;
+                    ex.jitter_y = -input.jitter_y;
+                    ex.motion_scale_x = input.motion_scale_x;
+                    ex.motion_scale_y = input.motion_scale_y;
+                    ex.frame_time_delta_ms = input.frame_time_delta_ms;
+                    ex.reset = input.reset;
+
+                    ngx_dlssg::CameraBasis cb_basis {};
+                    if (input.camera_pose.valid && !input.camera_pose.orthographic &&
+                        input.camera_pose.camera_id != 0u)
+                    {
+                        ngx_dlssg::CameraPoseInput cam_in {};
+                        cam_in.valid = true;
+                        cam_in.orthographic = false;
+                        cam_in.camera_id = input.camera_pose.camera_id;
+                        std::memcpy(cam_in.w2c, input.camera_pose.w2c, sizeof(cam_in.w2c));
+                        cam_in.fov_v_rad = input.camera_pose.fov_v_rad;
+                        cam_in.aspect = static_cast<float>(input.render_w) /
+                                        static_cast<float>(std::max(1u, input.render_h));
+                        cam_in.near_z = input.camera_pose.near_z;
+                        cam_in.far_z = input.camera_pose.far_z;
+                        if (ngx_dlssg::decode_unity_camera_basis(cam_in, cb_basis) && cb_basis.valid)
+                        {
+                            ex.camera_near = static_cast<float>(cb_basis.near_z);
+                            ex.camera_far = static_cast<float>(cb_basis.far_z);
+                            ex.camera_fov_vertical = static_cast<float>(cb_basis.fov_v_rad);
+                            for (int i = 0; i < 3; ++i)
+                            {
+                                ex.camera_position[i] = static_cast<float>(cb_basis.pos[i]);
+                                ex.camera_up[i] = static_cast<float>(cb_basis.up[i]);
+                                ex.camera_right[i] = static_cast<float>(cb_basis.right[i]);
+                                ex.camera_forward[i] = static_cast<float>(cb_basis.fwd[i]);
+                            }
+                            ex.camera_pose_valid = true;
+                            ex.camera_src = "native_cam";
+                        }
+                    }
+                    if (!ex.camera_pose_valid)
+                    {
+                        ex.camera_near = input.camera_near;
+                        ex.camera_far = input.camera_far;
+                        ex.camera_fov_vertical = input.camera_fov_vertical;
+                        std::memcpy(ex.camera_position, input.camera_position, sizeof(ex.camera_position));
+                        std::memcpy(ex.camera_up, input.camera_up, sizeof(ex.camera_up));
+                        std::memcpy(ex.camera_right, input.camera_right, sizeof(ex.camera_right));
+                        std::memcpy(ex.camera_forward, input.camera_forward, sizeof(ex.camera_forward));
+                        ex.camera_pose_valid = input.camera_pose_valid;
+                        ex.camera_src = input.camera_pose_valid ? "fallback_pose" : "none";
+                    }
+                    fg_export_cb(ex);
+                }
+            }
+            else
+            {
+                ngx_dlssg::note_dispatch_fusion(ok && did_flip, ok && hudless_written,
+                                                ok && did_cloth_repair);
+            }
         }
         else
         {
