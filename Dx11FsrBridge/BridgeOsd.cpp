@@ -1707,6 +1707,25 @@ void render_on_target_impl(ID3D11DeviceContext *ctx,
         g_detached.load(std::memory_order_acquire))
         return;
 
+    // 2026-12-25（热路径归零）：OSD 与 FPS 浮窗均关闭时，15/16 帧零锁零系统调用直接返回；
+    // 每 16 帧仅在未持锁下做 1 次 GetAsyncKeyState 兜底（WM_KEYDOWN 仍 0ms 响应），
+    // 消除每帧 g_mutex + GetForegroundWindow + GetAsyncKeyState 开销。
+    if (!g_menu_visible.load(std::memory_order_acquire) &&
+        !g_show_fps.load(std::memory_order_acquire))
+    {
+        if (already_polled)
+            return;
+        static std::atomic<std::uint32_t> s_closed_poll_tick { 0 };
+        if ((s_closed_poll_tick.fetch_add(1u, std::memory_order_relaxed) & 15u) != 0u)
+            return;
+        const bool down = (GetAsyncKeyState(k_hotkey_vk) & 0x8000) != 0;
+        if (!down)
+        {
+            g_hotkey_prev = false;
+            return;
+        }
+    }
+
     std::lock_guard lock(g_mutex);
     if (!already_polled)
         poll_hotkey_and_tick_locked();

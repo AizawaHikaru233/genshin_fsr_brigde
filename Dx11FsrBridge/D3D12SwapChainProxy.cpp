@@ -842,6 +842,14 @@ MrtOut main(float4 pos : SV_Position)
                     m_display_w == 0 || m_display_h == 0)
                     return;
 
+                // 2026-12-25（热路径归零）：OSD 与 FPS 浮窗均关闭时不取 m_fg_stage_mutex，
+                // 直接交给 render_osd 的 1/16 帧零锁快判早退。
+                if (m_cb.should_render_osd != nullptr && !m_cb.should_render_osd())
+                {
+                    m_cb.render_osd(nullptr, nullptr, nullptr, 0, 0, false, false, false);
+                    return;
+                }
+
                 const bool hdr10 = m_hdr10.load(std::memory_order_acquire);
                 ID3D11RenderTargetView *ui_rtv = nullptr;
                 bool use_sep_ui = false;

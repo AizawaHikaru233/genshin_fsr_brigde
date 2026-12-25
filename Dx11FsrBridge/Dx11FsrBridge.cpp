@@ -1024,6 +1024,39 @@ static void update_osd_hdr_state(bool hdr10) noexcept
     g_osd_swapchain_hdr10.store(hdr10, std::memory_order_release);
 }
 
+// 2026-12-25（热关帧生成省去 FG 预处理）：抽出具名适配器，供代理创建与 OSD 热启停共用；
+// 热关 FFX FG 时将回调置空，FfxBackend 立即跳过 5-pass JFA 布料深度修补与 1080p MV 反量化 CS。
+static void fg_frame_export_adapter(const ffx::FgSharedFrameExport &ex)
+{
+    d3d12_proxy::FgFrameData fd {};
+    fd.depth = ex.depth;
+    fd.motion_vectors = ex.motion_vectors;
+    fd.depth_format = static_cast<DXGI_FORMAT>(ex.depth_format);
+    fd.mv_format = static_cast<DXGI_FORMAT>(ex.mv_format);
+    fd.upscale_fence = ex.fence;
+    fd.upscale_fence_value = ex.fence_value;
+    fd.render_width = ex.render_w;
+    fd.render_height = ex.render_h;
+    fd.jitter_x = ex.jitter_x;
+    fd.jitter_y = ex.jitter_y;
+    fd.mv_scale_x = ex.motion_scale_x;
+    fd.mv_scale_y = ex.motion_scale_y;
+    fd.frame_time_delta_ms = ex.frame_time_delta_ms;
+    fd.camera_near = ex.camera_near;
+    fd.camera_far = ex.camera_far;
+    fd.camera_fov_vertical = ex.camera_fov_vertical;
+    std::memcpy(fd.camera_position, ex.camera_position, sizeof(fd.camera_position));
+    std::memcpy(fd.camera_up, ex.camera_up, sizeof(fd.camera_up));
+    std::memcpy(fd.camera_right, ex.camera_right, sizeof(fd.camera_right));
+    std::memcpy(fd.camera_forward, ex.camera_forward, sizeof(fd.camera_forward));
+    fd.camera_pose_valid = ex.camera_pose_valid;
+    fd.mv_dequant_active = ex.mv_dequant_active;
+    fd.camera_src = ex.camera_src;
+    fd.reset = ex.reset;
+    fd.valid = true;
+    d3d12_proxy::submit_midframe_fg_data(fd);
+}
+
 static std::string wide_path_to_utf8(const std::wstring &w)
 {
     if (w.empty())
@@ -10387,7 +10420,16 @@ void install_context_hooks(ID3D11DeviceContext *context)
         out.optiscaler_present = GetModuleHandleW(L"OptiScaler.dll") != nullptr;
         out.reshade_present = GetModuleHandleW(L"ReShade64.dll") != nullptr ||
                               GetModuleHandleW(L"ReShade32.dll") != nullptr;
-        out.ffx_versions = ffx::available_versions();
+        // 缓存 FFX 版本列表，仅在空或选中版本/SDK 变化时查询，避免菜单打开期每帧锁 FfxBackend::g_mutex。
+        static std::vector<std::string> s_cached_versions;
+        static std::string s_cached_ver_tag;
+        const std::string cur_ver_tag = out.version_label;
+        if (s_cached_versions.empty() || s_cached_ver_tag != cur_ver_tag)
+        {
+            s_cached_versions = ffx::available_versions();
+            s_cached_ver_tag = cur_ver_tag;
+        }
+        out.ffx_versions = s_cached_versions;
         // 静态缓存 SDK 扫描列表（首次打开时扫描一次，避免每帧触碰文件系统）
         static std::vector<bridge_osd_logic::SdkSourceEntry> s_cached_sources;
         static bool s_sources_scanned = false;
@@ -10482,6 +10524,8 @@ void install_context_hooks(ID3D11DeviceContext *context)
             if (prev_fg != c.fb_frame_gen)
             {
                 d3d12_proxy::set_frame_gen_runtime_enabled(c.fb_frame_gen);
+                // 同步停/启 FFX FG 帧导出回调：关闭时连同 5-pass JFA 布料深度修补与 MV 反量化 CS 一并关闭。
+                ffx::set_fg_frame_export_callback(c.fb_frame_gen ? &fg_frame_export_adapter : nullptr);
                 LOG_INFO(blog::cat::core, "bridge_osd live_ffx_fg enabled=" + std::to_string(c.fb_frame_gen ? 1 : 0));
             }
         }
@@ -12451,6 +12495,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             cb.fg_dll_path = g_config.ffx_fg_dll_path;
             // 2026-12-25（Feat OSD v2）：Present 前 v1 Signal 前合成内置 OSD。
             cb.render_osd = g_config.fb_osd ? &bridge_osd::render_on_target : nullptr;
+            cb.should_render_osd = g_config.fb_osd ? &bridge_osd::should_render : nullptr;
             bool handled_proxy = false;
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
             if (dlssg_streamline_allowed)
@@ -12596,35 +12641,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                         // FfxBackend 已恢复 pending_fg_export + target_fg_map 异步相位对齐与
                         // 8 槽 FG 环；不再强制同步超分，让实机 ini 的 FfxAsyncUpscale（默认 1）
                         // 与 FfxComputeQueue（默认 1）生效（对齐 7645280 异步超分路径）。
-                        ffx::set_fg_frame_export_callback([](const ffx::FgSharedFrameExport &ex) {
-                            d3d12_proxy::FgFrameData fd {};
-                            fd.depth = ex.depth;
-                            fd.motion_vectors = ex.motion_vectors;
-                            fd.depth_format = static_cast<DXGI_FORMAT>(ex.depth_format);
-                            fd.mv_format = static_cast<DXGI_FORMAT>(ex.mv_format);
-                            fd.upscale_fence = ex.fence;
-                            fd.upscale_fence_value = ex.fence_value;
-                            fd.render_width = ex.render_w;
-                            fd.render_height = ex.render_h;
-                            fd.jitter_x = ex.jitter_x;
-                            fd.jitter_y = ex.jitter_y;
-                            fd.mv_scale_x = ex.motion_scale_x;
-                            fd.mv_scale_y = ex.motion_scale_y;
-                            fd.frame_time_delta_ms = ex.frame_time_delta_ms;
-                            fd.camera_near = ex.camera_near;
-                            fd.camera_far = ex.camera_far;
-                            fd.camera_fov_vertical = ex.camera_fov_vertical;
-                            std::memcpy(fd.camera_position, ex.camera_position, sizeof(fd.camera_position));
-                            std::memcpy(fd.camera_up, ex.camera_up, sizeof(fd.camera_up));
-                            std::memcpy(fd.camera_right, ex.camera_right, sizeof(fd.camera_right));
-                            std::memcpy(fd.camera_forward, ex.camera_forward, sizeof(fd.camera_forward));
-                            fd.camera_pose_valid = ex.camera_pose_valid;
-                            fd.mv_dequant_active = ex.mv_dequant_active;
-                            fd.camera_src = ex.camera_src;
-                            fd.reset = ex.reset;
-                            fd.valid = true;
-                            d3d12_proxy::submit_midframe_fg_data(fd);
-                        });
+                        ffx::set_fg_frame_export_callback(&fg_frame_export_adapter);
                     }
                     else
                     {
