@@ -3691,7 +3691,8 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
     }
     else
     {
-        g_slot_ts_recorded[slot] = false;
+        for (int i = 0; i < 3; ++i)
+            g_slot_ts_recorded[i] = false;
     }
 
     const ngx_param_map::ResetInput rin { in.reset, g_inst.first_frame };

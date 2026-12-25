@@ -672,7 +672,7 @@ bool               g_upscale_ts_ready = false;
 std::uint32_t      g_upscale_ts_write = 0;
 std::uint32_t      g_upscale_ts_seq = 0;
 
-static void reset_upscale_ts_11() noexcept
+static void reset_upscale_ts_11(bool clear_init_attempted = true) noexcept
 {
     for (UpscaleTsSlot11 &s : g_upscale_ts_slots)
     {
@@ -681,7 +681,8 @@ static void reset_upscale_ts_11() noexcept
         s.end.Reset();
         s.in_flight = false;
     }
-    g_upscale_ts_init_attempted = false;
+    if (clear_init_attempted)
+        g_upscale_ts_init_attempted = false;
     g_upscale_ts_ready = false;
     g_upscale_ts_write = 0;
     g_upscale_ts_seq = 0;
@@ -7212,9 +7213,9 @@ static StepResult dispatch_step_eval(DispatchContext &c)
             bool all_ok = true;
             for (UpscaleTsSlot11 &s : g_upscale_ts_slots)
             {
-                if (FAILED(g_device->CreateQuery(&dq, &s.disjoint)) || !s.disjoint ||
-                    FAILED(g_device->CreateQuery(&tq, &s.start)) || !s.start ||
-                    FAILED(g_device->CreateQuery(&tq, &s.end)) || !s.end)
+                if (FAILED(g_device->CreateQuery(&dq, s.disjoint.ReleaseAndGetAddressOf())) || !s.disjoint ||
+                    FAILED(g_device->CreateQuery(&tq, s.start.ReleaseAndGetAddressOf())) || !s.start ||
+                    FAILED(g_device->CreateQuery(&tq, s.end.ReleaseAndGetAddressOf())) || !s.end)
                 {
                     all_ok = false;
                     break;
@@ -7223,9 +7224,7 @@ static StepResult dispatch_step_eval(DispatchContext &c)
             if (all_ok)
                 g_upscale_ts_ready = true;
             else
-                reset_upscale_ts_11();
-            // 仅尝试一次，避免不支持时间戳查询的设备每帧重试创建。
-            g_upscale_ts_init_attempted = true;
+                reset_upscale_ts_11(false);
         }
         if (g_upscale_ts_ready)
         {
