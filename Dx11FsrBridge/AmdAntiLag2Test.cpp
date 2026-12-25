@@ -151,6 +151,67 @@ int main()
         CHECK(latch.latched);
     }
 
+    // ---- DX11 IAmdDxExtAntiLagApi 虚表布局与回归（[2]=虚析构, [3]=UpdateAntiLagStateDx11）----
+    {
+        struct MockDx11AntiLagApi : public IAmdDxExtAntiLagApi
+        {
+            unsigned int addref_calls = 0;
+            unsigned int release_calls = 0;
+            unsigned int update_calls = 0;
+            bool dtor_called = false;
+            ApiDataV1 last_data {};
+
+            unsigned int AddRef() override
+            {
+                ++addref_calls;
+                return addref_calls;
+            }
+            unsigned int Release() override
+            {
+                ++release_calls;
+                return release_calls;
+            }
+            long UpdateAntiLagStateDx11(ApiDataV1 *pApiCallbackData) override
+            {
+                ++update_calls;
+                if (pApiCallbackData != nullptr)
+                    last_data = *pApiCallbackData;
+                return 0; // S_OK
+            }
+
+            ~MockDx11AntiLagApi() override
+            {
+                dtor_called = true;
+            }
+        };
+
+        MockDx11AntiLagApi mock;
+        IAmdDxExtAntiLagApi *iface = &mock;
+        ApiDataV1 payload {};
+        payload.uiSize = sizeof(payload);
+        payload.uiVersion = 1u;
+        payload.eMode = 1u;
+        payload.maxFPS = 120u;
+
+        // 1) 经接口指针调用命中 UpdateAntiLagStateDx11，绝不触发虚析构
+        CHECK(iface->UpdateAntiLagStateDx11(&payload) == 0);
+        CHECK(mock.update_calls == 1u);
+        CHECK(mock.last_data.eMode == 1u && mock.last_data.maxFPS == 120u);
+        CHECK(!mock.dtor_called);
+
+        // 2) 裸虚表槽验证：[0]=AddRef、[1]=Release、[2]=虚析构、[3]=UpdateAntiLagStateDx11
+        void **vtbl = *reinterpret_cast<void ***>(iface);
+        CHECK(vtbl != nullptr);
+        using UpdateRawFn = long(__stdcall *)(void *, ApiDataV1 *);
+        using ReleaseRawFn = unsigned int(__stdcall *)(void *);
+        using AddRefRawFn = unsigned int(__stdcall *)(void *);
+        CHECK(reinterpret_cast<AddRefRawFn>(vtbl[0])(iface) == 1u);
+        CHECK(reinterpret_cast<ReleaseRawFn>(vtbl[1])(iface) == 1u);
+        CHECK(reinterpret_cast<UpdateRawFn>(vtbl[3])(iface, &payload) == 0);
+        CHECK(mock.addref_calls == 1u && mock.release_calls == 1u && mock.update_calls == 2u);
+        CHECK(!mock.dtor_called);
+    }
+
     std::printf("AmdAntiLag2Test: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

@@ -14,7 +14,9 @@
 //   - FrameInterpolationSwapchainDX12.cpp：私有数据 IID_IFfxAntiLag2Data
 //     {5083ae5b-8070-4fca-8ee5-3582dd367d13} = { Context*, bool enabled }（16 B）；
 //   - ffx_antilag2_dx11.h：APIData_v1 32 B、Context 16 B、控制串
-//     "delag_next_osd_supported_in_dxxp = 1"（36 B）、请求魔数 0xbf380ebc5ab4d0a6。
+//     "delag_next_osd_supported_in_dxxp = 1"（36 B）、请求魔数 0xbf380ebc5ab4d0a6；
+//     IAmdDxExtInterface 虚表布局为 [0]=AddRef、[1]=Release、[2]=虚析构函数、
+//     IAmdDxExtAntiLagApi::UpdateAntiLagStateDx11 位于 [3]（不得手写 vtbl[2]）。
 //
 // 为什么不 include <Windows.h> / <d3d11.h>：本头被 Dx11FsrBridge.cpp 无条件包含（含
 // NGX OFF 构型），且 AmdAntiLag2Test 不链接 D3D/Win32；运行期用不透明 void * 传递设备/
@@ -186,6 +188,29 @@ struct Dx11Context
 };
 static_assert(sizeof(Dx11Context) == 16, "Dx11Context must match AMD DX11 Context (16 B)");
 static_assert(offsetof(Dx11Context, m_pAntiLagAPI) == 0, "m_pAntiLagAPI must be at offset 0");
+
+// AMD 官方 ffx_antilag2_dx11.h 的 DX11 扩展接口 ABI（零 D3D / Win32 依赖复刻）。
+// 2026-12-25（修复 DX11 启动崩溃）：官方基类在 AddRef/Release 后声明了 protected 虚析构函数
+// （占 MSVC 虚表槽 [2]），派生接口 UpdateAntiLagStateDx11 位于槽 [3]；此前手写 vtbl[2]
+// 误调虚析构并触发 amdxx64.dll __fastfail (0xc0000409)。改用接口指针调用后由编译器按真实布局分派。
+static_assert(sizeof(long) == 4, "Win32 HRESULT ABI expects 32-bit long");
+
+class IAmdDxExtInterface
+{
+public:
+    virtual unsigned int AddRef() = 0;
+    virtual unsigned int Release() = 0;
+
+protected:
+    IAmdDxExtInterface() {}
+    virtual ~IAmdDxExtInterface() = 0 {}
+};
+
+class IAmdDxExtAntiLagApi : public IAmdDxExtInterface
+{
+public:
+    virtual long UpdateAntiLagStateDx11(ApiDataV1 *pApiCallbackData) = 0;
+};
 
 // ---- 失败锁存状态机 ----
 struct FailureLatch

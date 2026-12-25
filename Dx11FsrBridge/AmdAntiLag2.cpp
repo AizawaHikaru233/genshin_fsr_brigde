@@ -141,7 +141,8 @@ namespace amd_antilag2
             return ret;
         }
 
-        // DX11 IAmdDxExtAntiLagApi: vtable 0=AddRef, 1=Release, 2=UpdateAntiLagStateDx11
+        // DX11 IAmdDxExtAntiLagApi：官方虚表为 [0]=AddRef, [1]=Release, [2]=虚析构, [3]=UpdateAntiLagStateDx11。
+        // 通过接口指针调用，避免手算虚表槽位错位误调虚析构导致驱动 __fastfail（0xc0000409）。
         unsigned int seh_antilag_dx11_update(void *api, ApiDataV1 *data, bool *out_seh) noexcept
         {
             unsigned int hr = static_cast<unsigned int>(E_FAIL);
@@ -150,13 +151,8 @@ namespace amd_antilag2
                 return static_cast<unsigned int>(E_NOINTERFACE);
             __try
             {
-                typedef unsigned int(__stdcall *UpdateDx11Fn)(void *self, ApiDataV1 *pData);
-                void **vtbl = *reinterpret_cast<void ***>(api);
-                if (vtbl != nullptr && vtbl[2] != nullptr)
-                {
-                    UpdateDx11Fn fn = reinterpret_cast<UpdateDx11Fn>(vtbl[2]);
-                    hr = fn(api, data);
-                }
+                const HRESULT call_hr = reinterpret_cast<IAmdDxExtAntiLagApi *>(api)->UpdateAntiLagStateDx11(data);
+                hr = static_cast<unsigned int>(call_hr);
             }
             __except (EXCEPTION_EXECUTE_HANDLER)
             {
@@ -174,13 +170,7 @@ namespace amd_antilag2
                 return 0;
             __try
             {
-                typedef unsigned int(__stdcall *ReleaseDx11Fn)(void *self);
-                void **vtbl = *reinterpret_cast<void ***>(api);
-                if (vtbl != nullptr && vtbl[1] != nullptr)
-                {
-                    ReleaseDx11Fn fn = reinterpret_cast<ReleaseDx11Fn>(vtbl[1]);
-                    refs = fn(api);
-                }
+                refs = reinterpret_cast<IAmdDxExtAntiLagApi *>(api)->Release();
             }
             __except (EXCEPTION_EXECUTE_HANDLER)
             {
@@ -450,7 +440,9 @@ namespace amd_antilag2
                             if (!g_dx11_logged && log_fn != nullptr)
                             {
                                 g_dx11_logged = true;
-                                log_fn("amd_antilag2 active=1 api=dx11 max_fps=0");
+                                char buf[128] {};
+                                std::snprintf(buf, sizeof(buf), "amd_antilag2 active=1 api=dx11 max_fps=%u", max_fps);
+                                log_fn(buf);
                             }
                         }
                     }
