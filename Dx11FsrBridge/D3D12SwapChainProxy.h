@@ -139,6 +139,8 @@ namespace d3d12_proxy
         // 绕过 ReShade D3D12 包装，消除 D3D12 队列锁争用与 RootSignature 改写开销。
         bool bypass_reshade_d3d12 = false;
         std::wstring fg_dll_dir;
+        // 2026-12-25（OSD FFX FG SDK 来源选择）：显式指定的 FG DLL 路径（非空时优先加载）。
+        std::wstring fg_dll_path;
         StreamlineHooks streamline {};
         // 2026-12-23（NgxReflex 默认挂载）：非 Streamline 路径的锁外 Reflex 回调；
         // 默认全空 ⇒ 未启用 Reflex 时与既有路径零差异。
@@ -267,4 +269,13 @@ namespace d3d12_proxy
     //   stage_fg_nameplate_token —— 暂存名牌 token 给下一帧独立 UI 绘制点消费（覆盖旧 token 时自动丢弃）。
     bool is_fg_separate_ui_ready() noexcept;
     void stage_fg_nameplate_token(std::uint32_t token) noexcept;
+
+    // 2026-12-25（OSD 帧生成热启停与状态查询）：
+    //   set_frame_gen_runtime_enabled —— FFX FG 交换链已就绪时运行期动态启停插帧（经 ffxConfigure）；
+    //   is_ffx_fg_swapchain_ready     —— 当前代理是否已建 FFX FG 交换链（可热启停）；
+    //   is_streamline_swapchain_ready —— 当前代理是否已建 Streamline DLSS-G 交换链（可热启停）。
+    void set_frame_gen_runtime_enabled(bool enabled) noexcept;
+    bool is_frame_gen_runtime_enabled() noexcept;
+    bool is_ffx_fg_swapchain_ready() noexcept;
+    bool is_streamline_swapchain_ready() noexcept;
 }

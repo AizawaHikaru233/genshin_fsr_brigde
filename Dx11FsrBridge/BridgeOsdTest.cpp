@@ -113,9 +113,21 @@ static void test_ini_diff_and_comment_preserve()
     CHECK(out.find("FbOsdShowFps=1\r\n") != std::string::npos);
     CHECK(out.find("level=debug\r\n") != std::string::npos);
 
-    // 改启动项应触发 has_restart_changes
+    // 改启动项（未就绪热切时）应触发 has_restart_changes；就绪热切时则不触发
     cur.fb_frame_gen = true;
-    CHECK(has_restart_changes(base, cur));
+    CHECK(has_restart_changes(base, cur, true, false, false));
+    CHECK(!has_restart_changes(base, cur, true, true, false));
+    // FFX 模型与 DLL 路径差异输出
+    cur.ffx_version_name = "4.1.2";
+    cur.ffx_dll_path = "D:\\AMD\\amd_fidelityfx_upscaler_dx12.dll";
+    const auto edits2 = build_ini_edits(cur, &base);
+    bool saw_ver = false, saw_dll = false;
+    for (const IniEdit &e : edits2)
+    {
+        if (e.key == "FfxVersion" && e.value == "4.1.2") saw_ver = true;
+        if (e.key == "FfxDllPath" && e.value == cur.ffx_dll_path) saw_dll = true;
+    }
+    CHECK(saw_ver && saw_dll);
 
     // 缺键追加到 [Dx11FsrBridge] 段尾（在 [Log] 之前）
     const std::size_t p_fps = out.find("FbOsdShowFps=1");

@@ -369,11 +369,28 @@ enum class Language : std::uint8_t
     En = 1,
 };
 
+struct SdkSourceEntry
+{
+    std::string label_zh;
+    std::string label_en;
+    std::string upscaler_path; // UTF-8 路径；空=默认自动
+    std::string fg_path;       // UTF-8 路径；空=默认自动
+    bool has_upscaler = false;
+    bool has_fg = false;
+};
+
 struct EditableConfig
 {
-    // --- Live（实时生效，无需重启）---
+    // --- 核心与实时项（点击「应用」热生效；部分跨代理项需保存重启）---
+    bool fb_upscale = true;
     int fb_upscale_backend = 0; // 0=auto, 1=native(FFX), 2=ngx(DLSS) — 支持热切换
+    std::string ffx_version_name; // 空=自动，否则精确版本如 "4.1.2" / "3.1.5"
+    std::string ffx_dll_path;     // 空=默认，否则指定来源的超分 SDK 路径（UTF-8）
+    std::string ffx_fg_dll_path;  // 空=默认，否则指定来源的帧生成 SDK 路径（UTF-8）
     int ngx_render_preset = 0;  // 0=Default, 5=E, 6=F, 10=J, 11=K, 12=L, 13=M — NGX 热切换
+    bool fb_frame_gen = false;
+    int fb_frame_gen_backend = 0; // 0=auto, 1=native, 2=ngx
+    int ngx_dlssg_mode = 0; // 0=2x, 1=3x, 2=4x, 3=5x, 4=6x, 5=dynamic
     bool fb_nameplate_split = true;
     bool fb_nameplate_hires = true;
     bool ffx_non_linear = false;
@@ -384,11 +401,7 @@ struct EditableConfig
     int fb_osd_fps_corner = 0; // 0=auto, 1=TL, 2=TR, 3=BL, 4=BR
     int log_level = 2; // 0=off, 1=error, 2=info, 3=debug, 4=trace
 
-    // --- Startup（核心启动项，需保存并重启生效）---
-    bool fb_upscale = true;
-    bool fb_frame_gen = false;
-    int fb_frame_gen_backend = 0; // 0=auto, 1=native, 2=ngx
-    int ngx_dlssg_mode = 0; // 0=2x, 1=3x, 2=4x, 3=5x, 4=6x, 5=dynamic
+    // --- 其余启动项（需保存并重启生效）---
     bool ffx_frame_gen_hudless = true;
     int fb_low_latency = 1; // 0=off, 1=on, 2=boost
     int fb_low_latency_backend = 0; // 0=auto, 1=native, 2=ngx
@@ -401,12 +414,19 @@ inline bool float_near(float a, float b) noexcept
     return std::fabs(a - b) < 0.005f;
 }
 
-inline bool has_restart_changes(const EditableConfig &saved, const EditableConfig &cur) noexcept
+inline bool has_restart_changes(const EditableConfig &saved, const EditableConfig &cur,
+                                bool upscale_hot_ok = true,
+                                bool fg_hot_ok = false,
+                                bool fg_is_streamline = false) noexcept
 {
-    return saved.fb_upscale != cur.fb_upscale ||
-           saved.fb_frame_gen != cur.fb_frame_gen ||
+    const bool upscale_needs_restart = (!upscale_hot_ok) && (saved.fb_upscale != cur.fb_upscale);
+    const bool fg_toggle_needs_restart = (!fg_hot_ok) && (saved.fb_frame_gen != cur.fb_frame_gen);
+    const bool dlssg_needs_restart = (!fg_is_streamline) && (saved.ngx_dlssg_mode != cur.ngx_dlssg_mode);
+    return upscale_needs_restart ||
+           fg_toggle_needs_restart ||
+           dlssg_needs_restart ||
            saved.fb_frame_gen_backend != cur.fb_frame_gen_backend ||
-           saved.ngx_dlssg_mode != cur.ngx_dlssg_mode ||
+           saved.ffx_fg_dll_path != cur.ffx_fg_dll_path ||
            saved.ffx_frame_gen_hudless != cur.ffx_frame_gen_hudless ||
            saved.fb_low_latency != cur.fb_low_latency ||
            saved.fb_low_latency_backend != cur.fb_low_latency_backend ||
@@ -416,9 +436,20 @@ inline bool has_restart_changes(const EditableConfig &saved, const EditableConfi
 
 inline bool has_any_changes(const EditableConfig &saved, const EditableConfig &cur) noexcept
 {
-    return has_restart_changes(saved, cur) ||
+    return saved.fb_upscale != cur.fb_upscale ||
            saved.fb_upscale_backend != cur.fb_upscale_backend ||
+           saved.ffx_version_name != cur.ffx_version_name ||
+           saved.ffx_dll_path != cur.ffx_dll_path ||
+           saved.ffx_fg_dll_path != cur.ffx_fg_dll_path ||
            saved.ngx_render_preset != cur.ngx_render_preset ||
+           saved.fb_frame_gen != cur.fb_frame_gen ||
+           saved.fb_frame_gen_backend != cur.fb_frame_gen_backend ||
+           saved.ngx_dlssg_mode != cur.ngx_dlssg_mode ||
+           saved.ffx_frame_gen_hudless != cur.ffx_frame_gen_hudless ||
+           saved.fb_low_latency != cur.fb_low_latency ||
+           saved.fb_low_latency_backend != cur.fb_low_latency_backend ||
+           saved.fb_pq_chain != cur.fb_pq_chain ||
+           saved.fb_transparent_jitter != cur.fb_transparent_jitter ||
            saved.fb_nameplate_split != cur.fb_nameplate_split ||
            saved.fb_nameplate_hires != cur.fb_nameplate_hires ||
            saved.ffx_non_linear != cur.ffx_non_linear ||
@@ -448,8 +479,13 @@ struct RuntimeSnapshot
     bool pq_active = false;
     bool fg_active = false;
     bool separate_ui_active = false;
+    bool upscale_hot_toggleable = true;
+    bool fg_hot_toggleable = false;
+    bool fg_is_streamline = false;
     bool optiscaler_present = false;
     bool reshade_present = false;
+    std::vector<std::string> ffx_versions;
+    std::vector<SdkSourceEntry> ffx_sources;
 };
 
 // 生成 INI 编辑列表：
@@ -473,6 +509,15 @@ inline std::vector<IniEdit> build_ini_edits(const EditableConfig &c,
         add(S, "FbUpscale", c.fb_upscale ? "1" : "0");
     if (baseline == nullptr || baseline->fb_upscale_backend != c.fb_upscale_backend)
         add(S, "FbUpscaleBackend", kBackendStr[std::clamp(c.fb_upscale_backend, 0, 2)]);
+    if (baseline == nullptr || baseline->ffx_version_name != c.ffx_version_name)
+    {
+        if (!c.ffx_version_name.empty())
+            add(S, "FfxVersion", c.ffx_version_name);
+    }
+    if (baseline == nullptr || baseline->ffx_dll_path != c.ffx_dll_path)
+        add(S, "FfxDllPath", c.ffx_dll_path);
+    if (baseline == nullptr || baseline->ffx_fg_dll_path != c.ffx_fg_dll_path)
+        add(S, "FfxFgDllPath", c.ffx_fg_dll_path);
     if (baseline == nullptr || baseline->ngx_render_preset != c.ngx_render_preset)
     {
         const int pv = (c.ngx_render_preset == 0 ||

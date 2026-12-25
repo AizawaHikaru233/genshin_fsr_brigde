@@ -195,6 +195,8 @@ struct RuntimeFns
 };
 RuntimeFns g_runtime {};
 std::uint64_t g_sdk_version_id = 0;
+// 2026-12-25（OSD FFX 模型热切换）：缓存当前 SDK 通过 GET_VERSIONS 枚举出的全部 (id, name)。
+std::vector<std::pair<std::uint64_t, std::string>> g_available_versions;
 
 // 共享纹理（D3D11 侧 NT 共享句柄；D3D12 侧 OpenSharedHandle）。
 // P2 起**每实例一份**（原先三张全局单份 + 深度/运动/reactive 单份）。
@@ -4310,6 +4312,7 @@ void release_active_sdk_module(bool allow_free_library)
     g_sdk_module_owned = false;
     g_sdk_loaded_path.clear();
     g_runtime = {};
+    g_available_versions.clear();
     g_sdk_version_id = 0;
 }
 
@@ -5074,6 +5077,12 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
         sdk_note(L"ffx-api version enumerate failed stage=runtime");
         release_active_sdk_module(true);
         return false;
+    }
+    g_available_versions.clear();
+    for (std::uint64_t i = 0; i < version_capacity; ++i)
+    {
+        if (version_names[i] != nullptr && version_names[i][0] != '\0')
+            g_available_versions.emplace_back(version_ids[i], std::string(version_names[i]));
     }
     g_sdk_version_id = 0;
     // （N 卡降级）：大版本前缀匹配，无匹配时自动降级 4→3→2。
@@ -5986,6 +5995,246 @@ void set_sdk_version(const char *name)
         g_version_name = "ffx/FSR2";
     else
         g_version_name = "ffx";
+}
+
+namespace
+{
+void wait_d12_queue_idle_for_switch() noexcept
+{
+    if (!g_queue || !g_shared_fence || g_fence_event == nullptr)
+        return;
+    const UINT64 v = ++g_shared_fence_value;
+    if (SUCCEEDED(g_queue->Signal(g_shared_fence.Get(), v)) && g_shared_fence->GetCompletedValue() < v)
+    {
+        if (SUCCEEDED(g_shared_fence->SetEventOnCompletion(v, g_fence_event)))
+            WaitForSingleObject(g_fence_event, 2000);
+    }
+}
+
+void update_version_display_name(const std::string &matched_name)
+{
+    if (matched_name.empty())
+        return;
+    g_sdk_matched_name = matched_name;
+    const char major = matched_name[0];
+    if (major == '4')
+        g_version_name = "ffx/FSR4";
+    else if (major == '3')
+        g_version_name = "ffx/FSR3";
+    else if (major == '2')
+        g_version_name = "ffx/FSR2";
+    else
+        g_version_name = "ffx";
+}
+} // namespace
+
+std::vector<std::string> available_versions()
+{
+    std::vector<std::string> out;
+    std::unique_lock<std::timed_mutex> lock(g_mutex, std::chrono::milliseconds(15));
+    if (!lock.owns_lock())
+        return out;
+    out.reserve(g_available_versions.size());
+    for (const auto &kv : g_available_versions)
+        out.push_back(kv.second);
+    return out;
+}
+
+std::wstring loaded_sdk_path()
+{
+    std::unique_lock<std::timed_mutex> lock(g_mutex, std::chrono::milliseconds(15));
+    if (!lock.owns_lock())
+        return {};
+    return g_sdk_loaded_path;
+}
+
+bool switch_sdk_version(const char *version_name)
+{
+    if (version_name == nullptr || version_name[0] == '\0')
+        return false;
+    std::lock_guard<std::timed_mutex> lock(g_mutex);
+    if (g_available_versions.empty())
+    {
+        set_sdk_version(version_name);
+        return true;
+    }
+    std::uint64_t new_id = 0;
+    std::string new_name;
+    // 1) 精确匹配
+    for (const auto &kv : g_available_versions)
+    {
+        if (kv.second == version_name)
+        {
+            new_id = kv.first;
+            new_name = kv.second;
+            break;
+        }
+    }
+    // 2) 前缀匹配回退（如 "4." / "3."）
+    if (new_id == 0)
+    {
+        const std::size_t plen = std::strlen(version_name);
+        for (const auto &kv : g_available_versions)
+        {
+            if (kv.second.size() >= plen && kv.second.compare(0, plen, version_name) == 0)
+            {
+                new_id = kv.first;
+                new_name = kv.second;
+                break;
+            }
+        }
+    }
+    if (new_id == 0)
+        return false;
+    if (new_id == g_sdk_version_id)
+        return true;
+
+    wait_d12_queue_idle_for_switch();
+    for (SdkContext &sc : g_sdk_ctxs)
+    {
+        drop_instance_pending(sc.res);
+        if (sc.created)
+            destroy_context(sc);
+    }
+    g_sdk_version_id = new_id;
+    update_version_display_name(new_name);
+    sdk_note(L"ffx-api hot_switch_version name=%hs id=0x%llX",
+             new_name.c_str(), static_cast<unsigned long long>(new_id));
+    return true;
+}
+
+bool switch_sdk_dll(const wchar_t *dll_path, const char *preferred_version)
+{
+    if (dll_path == nullptr || dll_path[0] == '\0')
+        return false;
+    std::lock_guard<std::timed_mutex> lock(g_mutex);
+    if (!g_d12dev || !g_active.load(std::memory_order_acquire))
+    {
+        if (preferred_version != nullptr && preferred_version[0] != '\0')
+            set_sdk_version(preferred_version);
+        return true;
+    }
+    if (g_sdk_loaded_path == dll_path)
+    {
+        if (preferred_version != nullptr && preferred_version[0] != '\0')
+            return switch_sdk_version(preferred_version);
+        return true;
+    }
+
+    // 先加载并校验新 DLL 的 5 个导出与 GET_VERSIONS，失败时完全不动当前已工作的 SDK。
+    HMODULE mod = LoadLibraryW(dll_path);
+    if (mod == nullptr)
+        return false;
+    RuntimeFns fns {};
+    fns.create = reinterpret_cast<PfnFfxCreateContext>(GetProcAddress(mod, "ffxCreateContext"));
+    fns.destroy = reinterpret_cast<PfnFfxDestroyContext>(GetProcAddress(mod, "ffxDestroyContext"));
+    fns.dispatch = reinterpret_cast<PfnFfxDispatch>(GetProcAddress(mod, "ffxDispatch"));
+    fns.query = reinterpret_cast<PfnFfxQuery>(GetProcAddress(mod, "ffxQuery"));
+    fns.configure = reinterpret_cast<PfnFfxConfigure>(GetProcAddress(mod, "ffxConfigure"));
+    if (!fns.create || !fns.destroy || !fns.dispatch || !fns.query || !fns.configure)
+    {
+        FreeLibrary(mod);
+        return false;
+    }
+
+    std::uint64_t count = 0;
+    ffxQueryDescGetVersions q {};
+    q.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
+    q.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+    q.device = g_d12dev.Get();
+    q.outputCount = &count;
+    if (fns.query(nullptr, reinterpret_cast<ffxQueryDescHeader *>(&q)) != FFX_API_RETURN_OK ||
+        count == 0 || count > 64)
+    {
+        FreeLibrary(mod);
+        return false;
+    }
+    std::vector<std::uint64_t> ids(static_cast<std::size_t>(count));
+    std::vector<const char *> names(static_cast<std::size_t>(count));
+    std::uint64_t cap = count;
+    q.outputCount = &cap;
+    q.versionIds = ids.data();
+    q.versionNames = names.data();
+    if (fns.query(nullptr, reinterpret_cast<ffxQueryDescHeader *>(&q)) != FFX_API_RETURN_OK || cap == 0)
+    {
+        FreeLibrary(mod);
+        return false;
+    }
+
+    std::vector<std::pair<std::uint64_t, std::string>> new_vers;
+    for (std::uint64_t i = 0; i < cap; ++i)
+        if (names[i] != nullptr && names[i][0] != '\0')
+            new_vers.emplace_back(ids[i], std::string(names[i]));
+    if (new_vers.empty())
+    {
+        FreeLibrary(mod);
+        return false;
+    }
+
+    // 匹配目标版本：优先 preferred_version，其次 4. -> 3. -> 2. -> 首项
+    std::uint64_t pick_id = 0;
+    std::string pick_name;
+    if (preferred_version != nullptr && preferred_version[0] != '\0')
+    {
+        for (const auto &kv : new_vers)
+        {
+            if (kv.second == preferred_version)
+            {
+                pick_id = kv.first;
+                pick_name = kv.second;
+                break;
+            }
+        }
+    }
+    if (pick_id == 0)
+    {
+        for (const char *pfx : { "4.", "3.", "2." })
+        {
+            for (const auto &kv : new_vers)
+            {
+                if (kv.second.rfind(pfx, 0) == 0)
+                {
+                    pick_id = kv.first;
+                    pick_name = kv.second;
+                    break;
+                }
+            }
+            if (pick_id != 0)
+                break;
+        }
+    }
+    if (pick_id == 0)
+    {
+        pick_id = new_vers.front().first;
+        pick_name = new_vers.front().second;
+    }
+
+    // 排空 GPU 并销毁旧上下文，再切换活跃 DLL
+    wait_d12_queue_idle_for_switch();
+    for (SdkContext &sc : g_sdk_ctxs)
+    {
+        drop_instance_pending(sc.res);
+        if (sc.created)
+            destroy_context(sc);
+    }
+    const bool same_handle = (mod == g_sdk_module);
+    if (!same_handle)
+    {
+        release_active_sdk_module(true);
+        g_sdk_module = mod;
+        g_sdk_module_owned = true;
+    }
+    else
+    {
+        FreeLibrary(mod); // 同 HMODULE 归还本次新增的引用计数
+    }
+    g_sdk_loaded_path = dll_path;
+    g_runtime = fns;
+    g_available_versions = std::move(new_vers);
+    g_sdk_version_id = pick_id;
+    update_version_display_name(pick_name);
+    sdk_note(L"ffx-api hot_switch_dll path=%ls version=%hs", dll_path, pick_name.c_str());
+    return true;
 }
 
 void adapter_luids(std::uint64_t &d11_luid, std::uint64_t &d12_luid)

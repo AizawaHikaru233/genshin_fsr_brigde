@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 struct ID3D11Device;
 struct ID3D11DeviceContext;
@@ -131,6 +132,15 @@ void set_swapchain_hdr(bool hdr10);
 void set_velocity_factor(float factor);
 // 选择 ffxApi 版本（"2.3.4"/"3.1.5"/"4.1.1"，默认 "2.3.4"）。桥 load_config 时调用。
 void set_sdk_version(const char *name);
+// 2026-12-25（OSD FFX 模型/SDK 热切换）：
+//   available_versions —— 当前已加载 FFX SDK 通过 GET_VERSIONS 枚举出的全部模型版本名；
+//   loaded_sdk_path    —— 当前实际加载的 FFX SDK DLL 路径；
+//   switch_sdk_version —— 运行期在同一 SDK 内热切换模型版本（销毁旧上下文，下帧自动重建）；
+//   switch_sdk_dll     —— 运行期热切换 FFX SDK DLL（先校验导出与 GET_VERSIONS，失败自动保底旧 SDK）。
+std::vector<std::string> available_versions();
+std::wstring loaded_sdk_path();
+bool switch_sdk_version(const char *version_name);
+bool switch_sdk_dll(const wchar_t *dll_path, const char *preferred_version = nullptr);
 // 适配器 LUID（诊断：验证 D3D11/D3D12 同适配器）。
 void adapter_luids(std::uint64_t &d11_luid, std::uint64_t &d12_luid);
 // OptiScaler-style DX11-on-12 capability probe result (does not imply that

@@ -220,6 +220,8 @@ namespace d3d12_proxy
         std::atomic<ID3D11Texture2D *> g_active_bb_d11 { nullptr };
         // 2026-12-20（Stage B）：进程退出期标志（DllMain DETACH 置位后析构/线程只 Detach 不 Release）。
         std::atomic<bool> g_exiting { false };
+        // 2026-12-25（OSD 帧生成热启停）：FFX FG 运行期插帧开关（默认 true，与启动配置一致）。
+        std::atomic<bool> g_fg_runtime_enabled { true };
         // 2026-12-23（SDR 独立 UI 重定向）：零重入原始 D3D11 OM 虚函数指针。
         std::atomic<OrigOmSetRenderTargetsFn> g_orig_om_set_rt { nullptr };
         std::atomic<OrigOmSetRenderTargetsAndUavsFn> g_orig_om_set_rt_uavs { nullptr };
@@ -841,7 +843,8 @@ MrtOut main(float4 pos : SV_Position)
                 const bool hdr10 = m_hdr10.load(std::memory_order_acquire);
                 ID3D11RenderTargetView *ui_rtv = nullptr;
                 bool use_sep_ui = false;
-                if (m_ffx_fg_mode && m_cb.enable_separate_ui)
+                if (m_ffx_fg_mode && m_cb.enable_separate_ui &&
+                    g_fg_runtime_enabled.load(std::memory_order_acquire))
                 {
                     std::size_t ui_slot = 0xFFFFFFFFu;
                     bool has_ui = false;
@@ -2973,6 +2976,17 @@ MrtOut main(float4 pos : SV_Position)
                         m_hdr_overlay_hold_frames.load(std::memory_order_acquire) == 0u);
             }
 
+            bool is_ffx_fg_ready() const noexcept
+            {
+                return !m_torn_down.load(std::memory_order_acquire) && m_ffx_fg_mode;
+            }
+
+            bool is_streamline_ready() const noexcept
+            {
+                return !m_torn_down.load(std::memory_order_acquire) &&
+                       m_streamline_mode && m_streamline_ready;
+            }
+
             // 2026-12-25（FFX 帧生成独立 UI 通道名牌）：暂存名牌 token，覆盖旧 token 时自动丢弃。
             void stage_fg_nameplate_token(std::uint32_t tok) noexcept
             {
@@ -3053,6 +3067,20 @@ MrtOut main(float4 pos : SV_Position)
                     return true;
 
                 std::vector<std::filesystem::path> candidates;
+                // 2026-12-25（OSD FFX FG SDK 来源选择）：显式路径优先，其次当前启用的 OptiScaler 目录与 payload/AMD。
+                if (!m_cb.fg_dll_path.empty())
+                    candidates.emplace_back(m_cb.fg_dll_path);
+                if (HMODULE opti_mod = GetModuleHandleW(L"OptiScaler.dll"))
+                {
+                    wchar_t opti_buf[MAX_PATH] {};
+                    const DWORD olen = GetModuleFileNameW(opti_mod, opti_buf, MAX_PATH);
+                    if (olen > 0 && olen < MAX_PATH)
+                    {
+                        const std::filesystem::path opti_dir = std::filesystem::path(opti_buf).parent_path();
+                        candidates.push_back(opti_dir / L"OptiScaler" / L"amd_fidelityfx_framegeneration_dx12.dll");
+                        candidates.push_back(opti_dir / L"amd_fidelityfx_framegeneration_dx12.dll");
+                    }
+                }
                 if (!m_cb.fg_dll_dir.empty())
                 {
                     const std::filesystem::path base(m_cb.fg_dll_dir);
@@ -3845,7 +3873,9 @@ MrtOut main(float4 pos : SV_Position)
 
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
                 const RetainedFgFrame &fg = job.fg;
-                const bool run_fg = m_ffx_fg_mode && m_fg_ctx != nullptr &&
+                const bool run_fg = m_ffx_fg_mode &&
+                    g_fg_runtime_enabled.load(std::memory_order_acquire) &&
+                    m_fg_ctx != nullptr &&
                     m_fg_api.configure != nullptr && m_fg_api.dispatch != nullptr &&
                     fg.valid && fg.depth && fg.motion_vectors &&
                     fg.render_width > 0 && fg.render_height > 0 &&
@@ -4493,7 +4523,9 @@ MrtOut main(float4 pos : SV_Position)
                                 refresh_fg_sep_ui_ready_locked();
                             }
                         }
-                        const bool run_fg = m_ffx_fg_mode && m_fg_ctx != nullptr &&
+                        const bool run_fg = m_ffx_fg_mode &&
+                            g_fg_runtime_enabled.load(std::memory_order_acquire) &&
+                            m_fg_ctx != nullptr &&
                             m_fg_api.configure != nullptr && m_fg_api.dispatch != nullptr &&
                             fg.valid && fg.depth && fg.motion_vectors &&
                             fg.render_width > 0 && fg.render_height > 0 &&
@@ -5856,7 +5888,11 @@ MrtOut main(float4 pos : SV_Position)
     bool is_frame_gen_active()
     {
         SwapChainProxy *proxy = g_active_proxy.load(std::memory_order_acquire);
-        return proxy != nullptr && proxy->is_fg_active();
+        if (proxy == nullptr)
+            return false;
+        if (proxy->is_ffx_fg_ready() && !g_fg_runtime_enabled.load(std::memory_order_acquire))
+            return false;
+        return proxy->is_fg_active();
     }
 
     void submit_midframe_fg_data(const FgFrameData &data)
@@ -6034,8 +6070,32 @@ MrtOut main(float4 pos : SV_Position)
     // 2026-12-25（FFX 帧生成独立 UI 通道名牌）：无锁查询 FFX 帧生成独立 UI 通道是否就绪。
     bool is_fg_separate_ui_ready() noexcept
     {
+        if (!g_fg_runtime_enabled.load(std::memory_order_acquire))
+            return false;
         SwapChainProxy *proxy = g_active_proxy.load(std::memory_order_acquire);
         return proxy != nullptr && proxy->is_fg_separate_ui_ready();
+    }
+
+    void set_frame_gen_runtime_enabled(bool enabled) noexcept
+    {
+        g_fg_runtime_enabled.store(enabled, std::memory_order_release);
+    }
+
+    bool is_frame_gen_runtime_enabled() noexcept
+    {
+        return g_fg_runtime_enabled.load(std::memory_order_acquire);
+    }
+
+    bool is_ffx_fg_swapchain_ready() noexcept
+    {
+        SwapChainProxy *proxy = g_active_proxy.load(std::memory_order_acquire);
+        return proxy != nullptr && proxy->is_ffx_fg_ready();
+    }
+
+    bool is_streamline_swapchain_ready() noexcept
+    {
+        SwapChainProxy *proxy = g_active_proxy.load(std::memory_order_acquire);
+        return proxy != nullptr && proxy->is_streamline_ready();
     }
 
     // 2026-12-25（FFX 帧生成独立 UI 通道名牌）：暂存名牌 token 供下一帧 HDR10 MRT / SDR 离屏 UI 消费。

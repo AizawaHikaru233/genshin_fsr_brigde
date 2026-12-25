@@ -316,6 +316,8 @@ struct Config
     // 桥直接驱动 AMD SDK（不经 OptiScaler）；Phase 2 的调用点接管会调用它的 dispatch。
     bool fb_upscale = false;
     std::wstring ffx_dll_path;
+    std::wstring ffx_dll_path_raw;
+    std::wstring ffx_fg_dll_path;
     bool fb_fail_closed = false; // 禁止回退原生（测试/故障显式暴露）
     // 2026-12-18（NPC 名牌拖影根治）：超分前分流到透明 OverlayRT + 超分后合成（默认 1=开）。
     // 置 0 恢复原行为（所有半透明都直接画进 FSR 输入 color_tex），用于 A/B 与故障隔离。
@@ -1011,14 +1013,177 @@ constexpr std::uint32_t k_zc_vendor_nvidia = 0x10DEu;
 constexpr std::uint32_t k_zc_vendor_amd = 0x1002u;
 std::atomic_uint32_t g_adapter_vendor { 0 };        // 首个成功路由的适配器厂商；0=未知(fail-closed)
 
-// 2026-12-25（Feat OSD v2）：记录最近超分渲染分辨率与当前交换链 HDR10 状态，供 OSD 实时展示与着色。
+// 2026-12-25（Feat OSD v2）：记录最近超分渲染分辨率、当前交换链 HDR10 状态与运行期超分开关。
 static std::atomic<std::uint32_t> g_osd_render_w { 0 };
 static std::atomic<std::uint32_t> g_osd_render_h { 0 };
 static std::atomic<bool> g_osd_swapchain_hdr10 { false };
+static std::atomic<bool> g_live_fb_upscale { true };
 
 static void update_osd_hdr_state(bool hdr10) noexcept
 {
     g_osd_swapchain_hdr10.store(hdr10, std::memory_order_release);
+}
+
+static std::string wide_path_to_utf8(const std::wstring &w)
+{
+    if (w.empty())
+        return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()),
+                                      nullptr, 0, nullptr, nullptr);
+    if (n <= 0)
+        return {};
+    std::string out(static_cast<std::size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()),
+                        out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+static std::wstring utf8_path_to_wide(const std::string &s)
+{
+    if (s.empty())
+        return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0)
+        return {};
+    std::wstring out(static_cast<std::size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
+
+static bool file_exists_w(const std::filesystem::path &p) noexcept
+{
+    if (p.empty())
+        return false;
+    const DWORD attr = GetFileAttributesW(p.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+// 2026-12-25（OSD FFX SDK 三来源智能识别）：
+//   扫描 ① AMD 驱动内置（amdxcffx64.dll + amd_fidelityfx_loader_dx12.dll）、
+//   ② payload/AMD、③ 当前启用的 OptiScaler 目录中的 FFX 超分与帧生成 SDK。
+static std::vector<bridge_osd_logic::SdkSourceEntry> scan_ffx_sdk_sources()
+{
+    std::vector<bridge_osd_logic::SdkSourceEntry> out;
+    {
+        bridge_osd_logic::SdkSourceEntry def {};
+        def.label_zh = "默认 (payload/AMD)";
+        def.label_en = "Default (payload/AMD)";
+        def.has_upscaler = true;
+        def.has_fg = true;
+        out.push_back(std::move(def));
+    }
+
+    // 定位当前启用的 OptiScaler 目录（优先运行期已加载模块，回退 payload\OptiScaler）
+    std::filesystem::path opti_root;
+    bool opti_loaded = false;
+    if (HMODULE opti_mod = GetModuleHandleW(L"OptiScaler.dll"))
+    {
+        wchar_t buf[MAX_PATH] {};
+        const DWORD len = GetModuleFileNameW(opti_mod, buf, MAX_PATH);
+        if (len > 0 && len < MAX_PATH)
+        {
+            opti_root = std::filesystem::path(buf).parent_path();
+            opti_loaded = true;
+        }
+    }
+    if (opti_root.empty() && !g_module_dir.empty())
+        opti_root = g_module_dir.parent_path() / L"OptiScaler";
+
+    auto pick_first = [](const std::initializer_list<std::filesystem::path> &cands) -> std::filesystem::path
+    {
+        for (const auto &p : cands)
+            if (file_exists_w(p))
+                return p;
+        return {};
+    };
+
+    const std::filesystem::path payload_amd =
+        g_module_dir.empty() ? std::filesystem::path() : (g_module_dir.parent_path() / L"AMD");
+
+    // 1) AMD 驱动内置（经 amd_fidelityfx_loader_dx12.dll 接入 amdxcffx64.dll 驱动提供者）
+    {
+        const bool amd_drv_present =
+            (GetModuleHandleW(L"amdxcffx64.dll") != nullptr) ||
+            (GetModuleHandleA("amdxx64.dll") != nullptr) ||
+            (g_adapter_vendor.load(std::memory_order_relaxed) == 0x1002u);
+        wchar_t sys_dir[MAX_PATH] {};
+        const UINT slen = GetSystemDirectoryW(sys_dir, MAX_PATH);
+        const std::filesystem::path sys_p = (slen > 0 && slen < MAX_PATH)
+                                                ? std::filesystem::path(sys_dir, sys_dir + slen)
+                                                : std::filesystem::path();
+        const std::filesystem::path loader = pick_first({
+            opti_root.empty() ? std::filesystem::path() : (opti_root / L"OptiScaler" / L"amd_fidelityfx_loader_dx12.dll"),
+            opti_root.empty() ? std::filesystem::path() : (opti_root / L"amd_fidelityfx_loader_dx12.dll"),
+            payload_amd.empty() ? std::filesystem::path() : (payload_amd / L"amd_fidelityfx_loader_dx12.dll"),
+            g_module_dir.empty() ? std::filesystem::path() : (g_module_dir / L"amd_fidelityfx_loader_dx12.dll"),
+            sys_p.empty() ? std::filesystem::path() : (sys_p / L"amd_fidelityfx_loader_dx12.dll"),
+        });
+        if (amd_drv_present && !loader.empty())
+        {
+            bridge_osd_logic::SdkSourceEntry drv {};
+            drv.label_zh = "AMD 驱动内置 (Loader)";
+            drv.label_en = "AMD Driver (Loader)";
+            drv.upscaler_path = wide_path_to_utf8(loader.wstring());
+            drv.fg_path = drv.upscaler_path;
+            drv.has_upscaler = true;
+            drv.has_fg = true;
+            out.push_back(std::move(drv));
+        }
+    }
+
+    // 2) payload/AMD 目录
+    if (!payload_amd.empty())
+    {
+        const std::filesystem::path up = pick_first({
+            payload_amd / L"amd_fidelityfx_upscaler_dx12.dll",
+            payload_amd / L"amd_fidelityfx_dx12.dll",
+        });
+        const std::filesystem::path fg = pick_first({
+            payload_amd / L"amd_fidelityfx_framegeneration_dx12.dll",
+            payload_amd / L"amd_fidelityfx_dx12.dll",
+        });
+        if (!up.empty() || !fg.empty())
+        {
+            bridge_osd_logic::SdkSourceEntry e {};
+            e.label_zh = "插件包 payload/AMD";
+            e.label_en = "Bundled payload/AMD";
+            e.upscaler_path = wide_path_to_utf8(up.wstring());
+            e.fg_path = wide_path_to_utf8(fg.wstring());
+            e.has_upscaler = !up.empty();
+            e.has_fg = !fg.empty();
+            out.push_back(std::move(e));
+        }
+    }
+
+    // 3) 当前启用的 OptiScaler 目录
+    if (!opti_root.empty())
+    {
+        const std::filesystem::path up = pick_first({
+            opti_root / L"OptiScaler" / L"amd_fidelityfx_upscaler_dx12.dll",
+            opti_root / L"amd_fidelityfx_upscaler_dx12.dll",
+            opti_root / L"OptiScaler" / L"amd_fidelityfx_dx12.dll",
+            opti_root / L"amd_fidelityfx_dx12.dll",
+        });
+        const std::filesystem::path fg = pick_first({
+            opti_root / L"OptiScaler" / L"amd_fidelityfx_framegeneration_dx12.dll",
+            opti_root / L"amd_fidelityfx_framegeneration_dx12.dll",
+            opti_root / L"OptiScaler" / L"amd_fidelityfx_dx12.dll",
+            opti_root / L"amd_fidelityfx_dx12.dll",
+        });
+        if (!up.empty() || !fg.empty())
+        {
+            bridge_osd_logic::SdkSourceEntry e {};
+            e.label_zh = opti_loaded ? "当前 OptiScaler 目录（运行中）" : "OptiScaler 目录";
+            e.label_en = opti_loaded ? "Active OptiScaler Dir" : "OptiScaler Dir";
+            e.upscaler_path = wide_path_to_utf8(up.wstring());
+            e.fg_path = wide_path_to_utf8(fg.wstring());
+            e.has_upscaler = !up.empty();
+            e.has_fg = !fg.empty();
+            out.push_back(std::move(e));
+        }
+    }
+
+    return out;
 }
 
 // 2026-12-25（配置键合并）：帧生成/低延迟统一谓词（全文件所有判断只调这四个谓词）。
@@ -2252,6 +2417,7 @@ void load_config()
     }
     g_config.fb_upscale =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbUpscale", 0, config_path.c_str()) != 0;
+    g_live_fb_upscale.store(g_config.fb_upscale, std::memory_order_release);
     g_config.fb_jitter_mode = static_cast<std::uint32_t>(
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbJitterMode", 3, config_path.c_str()));
     g_config.fb_depth_inverted =
@@ -2906,13 +3072,16 @@ void load_config()
         wchar_t buf[520] {};
         GetPrivateProfileStringW(L"Dx11FsrBridge", L"FfxDllPath", L"", buf,
                                  static_cast<DWORD>(std::size(buf)), config_path.c_str());
+        g_config.ffx_dll_path_raw = buf;
         g_config.ffx_dll_path = buf;
         if (g_config.ffx_dll_path.empty())
-            // 默认指向 Bridge 目录自身副本（不再依赖 OptiScaler 目录布局——
-            // OptiScaler 更新后其 SDK DLL 移入子目录，外路径失配导致 LoadLibrary 失败 → 黑屏）。
-            // 正式版 SDK 统一放上一级 payload\AMD（Bridge 目录只留桥本体）。
             g_config.ffx_dll_path = g_module_dir.parent_path() / L"AMD" / L"amd_fidelityfx_upscaler_dx12.dll";
         ffx::set_sdk_dll_path(g_config.ffx_dll_path.c_str());
+
+        wchar_t fg_buf[520] {};
+        GetPrivateProfileStringW(L"Dx11FsrBridge", L"FfxFgDllPath", L"", fg_buf,
+                                 static_cast<DWORD>(std::size(fg_buf)), config_path.c_str());
+        g_config.ffx_fg_dll_path = fg_buf;
     }
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     // 【诊断】`FbFailClosed`：源码注释即"禁止回退原生（测试/故障显式暴露）"——
@@ -6346,7 +6515,7 @@ bool try_fb_upscale_draw(
     // P1 多实例局面下 ⇒ 由函数末的收尾 gate 放行游戏原生（而不是吞掉它）。为什么需要
     // 一个外层变量：收尾 gate 在下面这个大 if 之外（见 try_fb_upscale_draw 末尾）。
     bool release_untagged_accumulate = false;
-    if (g_config.fb_upscale && il2cpp_callsite::active())
+    if (g_live_fb_upscale.load(std::memory_order_relaxed) && il2cpp_callsite::active())
     {
         // 2026-08-25（多实例修复）：状态按实例隔离。旧实现 = 全局代次门控 + 全局参数：
         // UI/次实例的 Render 会抬升全局代次并覆写全局参数 → 主 accumulate draw 偶发
@@ -9283,7 +9452,7 @@ bool try_fb_upscale_draw(
     // 同一互锁（见 fb_family_should_skip_draw）已关闭"跳过预处理 pass"，游戏原生
     // FSR2 的输入是完整的 ⇒ 放行产出的是正确原生帧。单实例/全量接管（FbSingleInstance=0）
     // 判据都不成立 ⇒ 原有语义（切断原生 FSR2）逐字保留。
-    if (g_config.fb_upscale && il2cpp_callsite::active())
+    if (g_live_fb_upscale.load(std::memory_order_relaxed) && il2cpp_callsite::active())
     {
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
         // ★ T-6 第一道 fail-open gate（SDS §3.3.3 / D9）：NGX 全局放手时放行累积 draw，
@@ -10165,6 +10334,8 @@ void install_context_hooks(ID3D11DeviceContext *context)
     osd_cfg.fb_upscale_backend = g_backend_auto_requested
         ? 0
         : ((ffx::backend() == ffx::BackendKind::Ngx) ? 2 : 1);
+    osd_cfg.ffx_dll_path = wide_path_to_utf8(g_config.ffx_dll_path_raw);
+    osd_cfg.ffx_fg_dll_path = wide_path_to_utf8(g_config.ffx_fg_dll_path);
     osd_cfg.ngx_render_preset = g_config.ngx_render_preset;
     osd_cfg.fb_frame_gen = g_config.fb_frame_gen;
     osd_cfg.fb_frame_gen_backend = static_cast<int>(g_config.fb_frame_gen_backend);
@@ -10204,16 +10375,45 @@ void install_context_hooks(ID3D11DeviceContext *context)
         out.pq_active = ffx::pq_chain_active();
         out.fg_active = d3d12_proxy::is_frame_gen_active();
         out.separate_ui_active = d3d12_proxy::is_fg_separate_ui_ready();
-        out.fg_label = (bk == ffx::BackendKind::Ngx) ? "DLSS-G" : "FSR-FG";
+        out.upscale_hot_toggleable = g_config.fb_upscale; // 启动期开启时已安装上下文钩子，可运行期热启停
+        const bool ffx_fg_ready = d3d12_proxy::is_ffx_fg_swapchain_ready();
+        const bool sl_fg_ready = d3d12_proxy::is_streamline_swapchain_ready();
+        out.fg_hot_toggleable = ffx_fg_ready || sl_fg_ready;
+        out.fg_is_streamline = sl_fg_ready;
+        out.fg_label = sl_fg_ready ? "DLSS-G" : (ffx_fg_ready ? "FSR-FG" : ((bk == ffx::BackendKind::Ngx) ? "DLSS-G" : "FSR-FG"));
         out.low_latency_label = low_latency_uses_reflex()
                                     ? "NVIDIA Reflex"
                                     : (low_latency_uses_antilag2() ? "AMD Anti-Lag 2" : "off");
         out.optiscaler_present = GetModuleHandleW(L"OptiScaler.dll") != nullptr;
         out.reshade_present = GetModuleHandleW(L"ReShade64.dll") != nullptr ||
                               GetModuleHandleW(L"ReShade32.dll") != nullptr;
+        out.ffx_versions = ffx::available_versions();
+        // 静态缓存 SDK 扫描列表（首次打开时扫描一次，避免每帧触碰文件系统）
+        static std::vector<bridge_osd_logic::SdkSourceEntry> s_cached_sources;
+        static bool s_sources_scanned = false;
+        if (!s_sources_scanned)
+        {
+            s_cached_sources = scan_ffx_sdk_sources();
+            s_sources_scanned = true;
+        }
+        out.ffx_sources = s_cached_sources;
     };
     osd_cb.apply_live_config = [](const bridge_osd::EditableConfig &c) {
-        // 2026-12-25（OSD 超分后端热切换）：支持 auto / native(FFX) / ngx(DLSS) 运行期即时切换。
+        // 1) 超分运行期热启停（启动时 FbUpscale=1 已装钩子即可热切；停用时立即解除 family skip 防冻帧）
+        if (g_config.fb_upscale)
+        {
+            const bool prev_up = g_live_fb_upscale.exchange(c.fb_upscale, std::memory_order_acq_rel);
+            if (prev_up && !c.fb_upscale)
+            {
+                fb_family_takeover::notify_accumulate_result(false, GetTickCount64());
+                LOG_INFO(blog::cat::core, "bridge_osd live_upscale enabled=0");
+            }
+            else if (!prev_up && c.fb_upscale)
+            {
+                LOG_INFO(blog::cat::core, "bridge_osd live_upscale enabled=1");
+            }
+        }
+        // 2) 超分后端热切换（auto / native / ngx）
         if (c.fb_upscale_backend == 1)
         {
             g_backend_auto_requested = false;
@@ -10253,8 +10453,64 @@ void install_context_hooks(ID3D11DeviceContext *context)
             ffx::set_backend(ffx::BackendKind::Native);
 #endif
         }
+        // 3) FFX SDK 来源与内部模型版本热切换
+        if (ffx::backend() == ffx::BackendKind::Native)
+        {
+            const std::wstring target_dll = c.ffx_dll_path.empty()
+                ? (g_module_dir.parent_path() / L"AMD" / L"amd_fidelityfx_upscaler_dx12.dll").wstring()
+                : utf8_path_to_wide(c.ffx_dll_path);
+            const std::wstring cur_dll = ffx::loaded_sdk_path();
+            if (!target_dll.empty() && target_dll != cur_dll)
+            {
+                const bool ok = ffx::switch_sdk_dll(
+                    target_dll.c_str(),
+                    c.ffx_version_name.empty() ? nullptr : c.ffx_version_name.c_str());
+                LOG_INFO(blog::cat::core, "bridge_osd live_ffx_sdk_switch ok=" + std::to_string(ok ? 1 : 0));
+            }
+            else if (!c.ffx_version_name.empty() &&
+                     c.ffx_version_name != ffx::selected_version_name())
+            {
+                const bool ok = ffx::switch_sdk_version(c.ffx_version_name.c_str());
+                LOG_INFO(blog::cat::core, "bridge_osd live_ffx_version_switch ver=" +
+                                              c.ffx_version_name + " ok=" + std::to_string(ok ? 1 : 0));
+            }
+        }
+        // 4) 帧生成运行期热启停（FFX FG 交换链或 Streamline DLSS-G 交换链已就绪时）
+        if (d3d12_proxy::is_ffx_fg_swapchain_ready())
+        {
+            const bool prev_fg = d3d12_proxy::is_frame_gen_runtime_enabled();
+            if (prev_fg != c.fb_frame_gen)
+            {
+                d3d12_proxy::set_frame_gen_runtime_enabled(c.fb_frame_gen);
+                LOG_INFO(blog::cat::core, "bridge_osd live_ffx_fg enabled=" + std::to_string(c.fb_frame_gen ? 1 : 0));
+            }
+        }
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+        if (d3d12_proxy::is_streamline_swapchain_ready())
+        {
+            ngx_dlssg::MfgConfig mfg {};
+            if (!c.fb_frame_gen)
+            {
+                mfg.mode = ngx_dlssg::Mode::Off;
+                mfg.num_frames_to_generate = 1u;
+            }
+            else if (c.ngx_dlssg_mode == 5)
+            {
+                mfg.mode = ngx_dlssg::Mode::Dynamic;
+                mfg.num_frames_to_generate = 1u;
+            }
+            else
+            {
+                mfg.mode = ngx_dlssg::Mode::On;
+                mfg.num_frames_to_generate = static_cast<std::uint32_t>(std::clamp(c.ngx_dlssg_mode, 0, 4) + 1);
+            }
+            ngx_dlssg::set_mfg_config(mfg);
+            LOG_INFO(blog::cat::core, "bridge_osd live_dlssg enabled=" + std::to_string(c.fb_frame_gen ? 1 : 0) +
+                                          " mode_idx=" + std::to_string(c.ngx_dlssg_mode));
+        }
+#endif
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
-        // 2026-12-25（OSD DLSS 预设热切换）：写入新预设，NGX/NGX12 下一帧自动热重建 feature。
+        // 5) DLSS 预设热切换（NGX/NGX12 下帧自动重建 feature）
         const int clamped_preset = (c.ngx_render_preset == 0 ||
                                     (c.ngx_render_preset >= 5 && c.ngx_render_preset <= 15))
                                        ? c.ngx_render_preset
@@ -12192,6 +12448,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             if (opti_fsrfg_input)
                 LOG_INFO(blog::cat::core, "d3d12_proxy_fg optiscaler_fsrfg_input=1 ui_sep=0 mode=hudless_color");
             cb.fg_dll_dir = g_module_dir.wstring();
+            cb.fg_dll_path = g_config.ffx_fg_dll_path;
             // 2026-12-25（Feat OSD v2）：Present 前 v1 Signal 前合成内置 OSD。
             cb.render_osd = g_config.fb_osd ? &bridge_osd::render_on_target : nullptr;
             bool handled_proxy = false;

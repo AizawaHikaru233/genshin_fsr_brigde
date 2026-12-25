@@ -43,7 +43,7 @@ $routes = @()
 # ⚠️ 以下**故意不写进 `$configValues`** 的例外：
 #    · FfxAsyncUpscale / FfxComputeQueue —— 由安装器按显卡自动写入（RDNA2→0、其他→1），
 #      本脚本写死 1 会与它的按显卡判定打架；缺键时代码缺省分别为 1 / 1，且同步模式下 FfxComputeQueue 自动走 DIRECT；
-#    · FfxDllPath     —— 路径键：留空即"随包 payload\AMD 的 SDK"，本脚本不覆盖
+#    · FfxDllPath / FfxFgDllPath —— 路径键：留空即自动探测随包 payload\AMD 或 OptiScaler 目录，本脚本不覆盖
 #      用户自定义路径；
 #    · FbUpscaleBackend —— **部署脚本不得静默改写用户已选的超分后端**（auto / native / ngx 三种都算）。
 #      本脚本每次部署都跑，若在这里写死任何一个值，都会把用户手改的选择清掉，
