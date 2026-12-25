@@ -136,6 +136,7 @@ namespace d3d12_proxy
                                      bool premul_out) noexcept;
         OsdRenderFn render_osd = nullptr;
         bool (*should_render_osd)() noexcept = nullptr;
+        void (*on_osd_resize)() noexcept = nullptr;
         // 2026-12-24（Perf #25）：检测到 ReShade 时（非 Streamline 路径）改用 ID3D12DeviceFactory
         // 绕过 ReShade D3D12 包装，消除 D3D12 队列锁争用与 RootSignature 改写开销。
         bool bypass_reshade_d3d12 = false;

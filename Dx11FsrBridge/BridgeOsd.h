@@ -87,6 +87,9 @@ void render_on_target(ID3D11DeviceContext *ctx,
 // 关闭态零 GetBuffer / 零 D3D 调用早退。
 void render_on_swapchain(IDXGISwapChain *swapchain, bool is_hdr10) noexcept;
 
+// 交换链 ResizeBuffers 前释放缓存的后缓冲 RTV，避免阻塞 ResizeBuffers。
+void on_swapchain_resize() noexcept;
+
 // 进程退出/卸载：process_exiting=true 时 loader-lock 安全（仅置标志 + Detach 全局 ComPtr）；
 // false 时为正常卸载（还原 WndProc 并释放资源）。
 void shutdown_on_detach(bool process_exiting) noexcept;

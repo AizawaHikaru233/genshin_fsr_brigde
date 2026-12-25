@@ -4777,6 +4777,7 @@ HRESULT STDMETHODCALLTYPE hooked_resize_buffers(
     // 为什么 ② 仍然保留（不删）：它是 key 拿不到时唯一的按实例兜底 —— 见
     //   current_original_vtable_key 的返回 nullptr 分支（已克隆却查不到原表，不应出现）。
     const resize_buffers_fn original_resize = original_resize_buffers_for(swapchain);
+    bridge_osd::on_swapchain_resize();
 
     const HRESULT result = original_resize != nullptr
         ? original_resize(swapchain, buffer_count, width, height, format, flags)
@@ -12563,6 +12564,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             // 2026-12-25（Feat OSD v2）：Present 前 v1 Signal 前合成内置 OSD。
             cb.render_osd = g_config.fb_osd ? &bridge_osd::render_on_target : nullptr;
             cb.should_render_osd = g_config.fb_osd ? &bridge_osd::should_render : nullptr;
+            cb.on_osd_resize = g_config.fb_osd ? &bridge_osd::on_swapchain_resize : nullptr;
             bool handled_proxy = false;
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
             if (dlssg_streamline_allowed)

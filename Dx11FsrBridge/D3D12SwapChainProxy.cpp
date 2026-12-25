@@ -3556,6 +3556,8 @@ MrtOut main(float4 pos : SV_Position)
                 if (bb_raw != nullptr &&
                     g_active_bb_d11.load(std::memory_order_relaxed) == bb_raw)
                     g_active_bb_d11.store(nullptr, std::memory_order_release);
+                if (m_cb.on_osd_resize != nullptr)
+                    m_cb.on_osd_resize();
                 m_bb_d11.Reset();
                 refresh_fg_sep_ui_ready_locked();
             }

@@ -130,6 +130,18 @@ ComPtr<ID3D11DepthStencilState> g_dss;
 ComPtr<ID3D11SamplerState> g_font_sampler;
 ComPtr<ID3D11Texture2D> g_font_tex;
 ComPtr<ID3D11ShaderResourceView> g_font_srv;
+// 2026-12-25（Perf）：缓存后缓冲 RTV，避免 FPS 浮窗开启时每帧 CreateRenderTargetView/Release；
+// 交换链 ResizeBuffers 前经 on_swapchain_resize() 释放，不阻塞 Resize。
+ID3D11Texture2D *g_cached_rtv_tex = nullptr;
+bool g_cached_rtv_srgb = false;
+ComPtr<ID3D11RenderTargetView> g_cached_rtv;
+
+double g_last_rt_query_ms = -1000.0;
+double g_last_fps_ui_ms = -1000.0;
+double g_ui_fps_now = 0.0;
+double g_ui_fps_avg = 0.0;
+double g_ui_fps_1pct = 0.0;
+double g_ui_ft_now = 0.0;
 
 struct VsConstBuffer
 {
@@ -327,6 +339,8 @@ void detach_d3d_on_exit() noexcept
     (void)g_font_sampler.Detach();
     (void)g_font_tex.Detach();
     (void)g_font_srv.Detach();
+    (void)g_cached_rtv.Detach();
+    g_cached_rtv_tex = nullptr;
     g_vb_cap = 0;
     g_ib_cap = 0;
     g_device = nullptr;
@@ -350,6 +364,8 @@ void release_d3d_resources() noexcept
     g_font_sampler.Reset();
     g_font_tex.Reset();
     g_font_srv.Reset();
+    g_cached_rtv.Reset();
+    g_cached_rtv_tex = nullptr;
     g_vb_cap = 0;
     g_ib_cap = 0;
     g_device = nullptr;
@@ -1410,14 +1426,23 @@ void build_fps_window_locked(std::uint32_t width, std::uint32_t height)
 
     if (ImGui::Begin("##BridgeFpsOverlay", nullptr, flags))
     {
+        const double now = now_ms();
+        if (now - g_last_fps_ui_ms >= 125.0 || g_ui_fps_now <= 0.0)
+        {
+            g_last_fps_ui_ms = now;
+            g_ui_fps_now = g_fps.fps_instant();
+            g_ui_fps_avg = g_fps.fps_avg();
+            g_ui_fps_1pct = g_fps.fps_1pct_low();
+            g_ui_ft_now = g_fps.frame_ms_latest();
+        }
         ImGui::Text("%.1f FPS  (%.2f ms)  %s%s",
-                    g_fps.fps_instant(), g_fps.frame_ms_latest(),
+                    g_ui_fps_now, g_ui_ft_now,
                     g_rt.backend_label.empty() ? "FFX" : g_rt.backend_label.c_str(),
                     g_rt.fg_active ? " + FG" : "");
         if (!g_fps_compact)
         {
             ImGui::TextDisabled("%s: %.1f | 1%%L: %.1f | %ux%u -> %ux%u",
-                                tr("均", "Avg"), g_fps.fps_avg(), g_fps.fps_1pct_low(),
+                                tr("均", "Avg"), g_ui_fps_avg, g_ui_fps_1pct,
                                 g_rt.render_w, g_rt.render_h, g_rt.display_w, g_rt.display_h);
             float samples[FpsTracker::kGraphPoints] {};
             g_fps.graph_ms(samples);
@@ -1765,51 +1790,76 @@ void render_on_target_impl(ID3D11DeviceContext *ctx,
         return;
     }
 
-    // 准备目标 RTV（若未传 explicit_rtv，则为后缓冲临时建 RTV，用完即释放）
-    ComPtr<ID3D11RenderTargetView> temp_rtv;
+    // 准备目标 RTV（若未传 explicit_rtv，复用缓存 RTV，仅纹理或 sRGB 标志变化时重建，ResizeBuffers 前释放）
     ID3D11RenderTargetView *rtv = explicit_rtv;
     if (rtv == nullptr && target_tex != nullptr)
     {
-        D3D11_TEXTURE2D_DESC td {};
-        target_tex->GetDesc(&td);
-        D3D11_RENDER_TARGET_VIEW_DESC rtd {};
-        rtd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-        switch (td.Format)
+        if (g_cached_rtv && g_cached_rtv_tex == target_tex && g_cached_rtv_srgb == target_is_srgb)
         {
-        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-            rtd.Format = target_is_srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
-            break;
-        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-            rtd.Format = target_is_srgb ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_B8G8R8A8_UNORM;
-            break;
-        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
-            rtd.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
-            break;
-        default:
-            rtd.Format = td.Format;
-            break;
+            rtv = g_cached_rtv.Get();
         }
-        if (SUCCEEDED(device->CreateRenderTargetView(target_tex, &rtd, &temp_rtv)) && temp_rtv)
-            rtv = temp_rtv.Get();
+        else
+        {
+            g_cached_rtv.Reset();
+            g_cached_rtv_tex = nullptr;
+            D3D11_TEXTURE2D_DESC td {};
+            target_tex->GetDesc(&td);
+            D3D11_RENDER_TARGET_VIEW_DESC rtd {};
+            rtd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+            switch (td.Format)
+            {
+            case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+                rtd.Format = target_is_srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
+                break;
+            case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+                rtd.Format = target_is_srgb ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_B8G8R8A8_UNORM;
+                break;
+            case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+                rtd.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+                break;
+            default:
+                rtd.Format = td.Format;
+                break;
+            }
+            if (SUCCEEDED(device->CreateRenderTargetView(target_tex, &rtd, &g_cached_rtv)) && g_cached_rtv)
+            {
+                g_cached_rtv_tex = target_tex;
+                g_cached_rtv_srgb = target_is_srgb;
+                rtv = g_cached_rtv.Get();
+            }
+        }
     }
     device->Release();
     if (rtv == nullptr)
         return;
 
-    // 刷新运行期快照与 OptiScaler 状态
-    if (g_cb.query_runtime != nullptr)
+    // 2026-12-25（Perf）：按 4 Hz（每 250 ms）刷新运行期快照，消除 FPS 浮窗开启时每帧
+    // 3 次 GetModuleHandleW + g_state_mutex + vector/string 堆分配开销。
+    const double now_rt = now_ms();
+    if (g_cb.query_runtime != nullptr && (now_rt - g_last_rt_query_ms >= 250.0 || g_rt.display_w == 0))
+    {
+        g_last_rt_query_ms = now_rt;
         g_cb.query_runtime(g_rt);
-    const bool opti = g_rt.optiscaler_present || (GetModuleHandleW(L"OptiScaler.dll") != nullptr);
-    g_optiscaler_present.store(opti, std::memory_order_release);
+        const bool opti_now = g_rt.optiscaler_present || (GetModuleHandleW(L"OptiScaler.dll") != nullptr);
+        g_optiscaler_present.store(opti_now, std::memory_order_release);
+    }
+    const bool opti = g_optiscaler_present.load(std::memory_order_acquire);
 
     // 未注入 OptiScaler 且菜单打开时持续解除 ClipCursor（防止游戏每帧重新锁死光标）
     if (menu_open && !opti)
         ClipCursor(nullptr);
 
-    if (g_imgui_hwnd != nullptr)
-        ImGui_ImplWin32_NewFrame();
-
     ImGuiIO &io = ImGui::GetIO();
+    // 仅菜单打开时需要 Win32 键鼠轮询；仅 FPS 浮窗可见时跳过 ImGui_ImplWin32_NewFrame 系统调用。
+    if (menu_open && g_imgui_hwnd != nullptr)
+    {
+        ImGui_ImplWin32_NewFrame();
+    }
+    else
+    {
+        const double dt = g_fps.frame_ms_latest();
+        io.DeltaTime = (dt > 0.1 && dt < 1000.0) ? static_cast<float>(dt / 1000.0) : (1.0f / 60.0f);
+    }
     io.DisplaySize = ImVec2(static_cast<float>(width), static_cast<float>(height));
     io.MouseDrawCursor = (menu_open && !opti);
 
@@ -1983,6 +2033,15 @@ void render_on_swapchain(IDXGISwapChain *swapchain, bool is_hdr10) noexcept
                                     td.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
     render_on_target_impl(ctx.Get(), nullptr, bb.Get(), td.Width, td.Height,
                           is_hdr10, srgb, false, true);
+}
+
+void on_swapchain_resize() noexcept
+{
+    if (g_detached.load(std::memory_order_acquire))
+        return;
+    std::lock_guard lock(g_mutex);
+    g_cached_rtv.Reset();
+    g_cached_rtv_tex = nullptr;
 }
 
 void shutdown_on_detach(bool process_exiting) noexcept
