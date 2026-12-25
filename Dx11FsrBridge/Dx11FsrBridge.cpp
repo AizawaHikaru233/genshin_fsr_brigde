@@ -323,6 +323,7 @@ struct Config
     std::wstring ffx_dll_path;
     std::wstring ffx_dll_path_raw;
     std::wstring ffx_fg_dll_path;
+    bool ffx_fg_direct_dispatch = false;
     bool fb_fail_closed = false; // 禁止回退原生（测试/故障显式暴露）
     // 2026-12-18（NPC 名牌拖影根治）：超分前分流到透明 OverlayRT + 超分后合成（默认 1=开）。
     // 置 0 恢复原行为（所有半透明都直接画进 FSR 输入 color_tex），用于 A/B 与故障隔离。
@@ -3378,6 +3379,9 @@ void load_config()
                 "ffx_fg_dll_path config_warn reason=missing_fallback_auto");
             g_config.ffx_fg_dll_path.clear();
         }
+        // 2026-12-25（方案 2）：NO_SWAPCHAIN_CONTEXT_NOTIFY 直派发帧生成开关（默认 0=官方 FFX 交换链）。
+        g_config.ffx_fg_direct_dispatch =
+            GetPrivateProfileIntW(L"Dx11FsrBridge", L"FfxFgDirectDispatch", 0, config_path.c_str()) != 0;
     }
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     // 【诊断】`FbFailClosed`：源码注释即"禁止回退原生（测试/故障显式暴露）"——
@@ -10673,6 +10677,7 @@ void install_context_hooks(ID3D11DeviceContext *context)
         : ((ffx::backend() == ffx::BackendKind::Ngx) ? 2 : 1);
     osd_cfg.ffx_dll_path = wide_path_to_utf8(g_config.ffx_dll_path_raw);
     osd_cfg.ffx_fg_dll_path = wide_path_to_utf8(g_config.ffx_fg_dll_path);
+    osd_cfg.ffx_fg_direct_dispatch = g_config.ffx_fg_direct_dispatch;
     osd_cfg.ngx_render_preset = g_config.ngx_render_preset;
     osd_cfg.fb_frame_gen = g_config.fb_frame_gen;
     osd_cfg.fb_frame_gen_backend = static_cast<int>(g_config.fb_frame_gen_backend);
@@ -12861,6 +12866,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                 LOG_INFO(blog::cat::core, "d3d12_proxy_fg optiscaler_fsrfg_input=1 ui_sep=0 mode=hudless_color");
             cb.fg_dll_dir = g_module_dir.wstring();
             cb.fg_dll_path = g_config.ffx_fg_dll_path;
+            cb.fg_direct_dispatch = g_config.ffx_fg_direct_dispatch;
             // 2026-12-25（Feat OSD v2）：Present 前 v1 Signal 前合成内置 OSD。
             cb.render_osd = g_config.fb_osd ? &bridge_osd::render_on_target : nullptr;
             cb.should_render_osd = g_config.fb_osd ? &bridge_osd::should_render : nullptr;

@@ -94,6 +94,9 @@ namespace d3d12_proxy
             UINT fg_local_ui_w = 0;
             UINT fg_local_ui_h = 0;
             DXGI_FORMAT fg_local_ui_fmt = DXGI_FORMAT_UNKNOWN;
+            // 2026-12-25（方案 2 直派发 FG）：第二段真实帧呈现命令列表（与首段插帧呈现分开提交，互不阻塞）。
+            ComPtr<ID3D12CommandAllocator> direct_real_allocator;
+            ComPtr<ID3D12GraphicsCommandList> direct_real_list;
 #endif
         };
 
@@ -2088,6 +2091,21 @@ MrtOut main(float4 pos : SV_Position)
                     // 与 Streamline 互斥：Streamline 模式走上方 m_streamline_mode 分支，不进入本块。
                     if (!m_streamline_mode && m_cb.enable_frame_gen && load_fg_runtime_locked())
                     {
+                        if (m_cb.fg_direct_dispatch)
+                        {
+                            // 2026-12-25（方案 2，NO_SWAPCHAIN_CONTEXT_NOTIFY 直派发帧生成）：
+                            // 不创建 FFX FG SwapChain，交由下方原生 DXGI Flip SwapChain 建链，
+                            // 运行期在异步 Present 线程直接派发 PrepareV2 + Dispatch 并按半帧节拍呈现。
+                            m_fg_sc_ctx = nullptr;
+                            m_fg_sc_active = false;
+                            m_fg_direct_dispatch = true;
+                            m_fg_ctx_failed = false;
+                            m_fg_active.store(true, std::memory_order_release);
+                            if (m_cb.log)
+                                m_cb.log("d3d12_proxy_fg direct_dispatch_ready=1");
+                        }
+                        else
+                        {
                         IDXGISwapChain4 *raw_fg_sc = nullptr;
                         ffxCreateContextDescFrameGenerationSwapChainVersionDX12 sc_ver {};
                         sc_ver.header.type =
@@ -2156,6 +2174,7 @@ MrtOut main(float4 pos : SV_Position)
                                          " seh=" + std::to_string(seh_fault ? 1 : 0) +
                                          " fallback=phase1_passthrough");
                             }
+                        }
                         }
                     }
 #endif
@@ -2259,7 +2278,7 @@ MrtOut main(float4 pos : SV_Position)
                 // 2026-12-23（同步 Present）：非 Streamline 路径统一走主线程同步 Present，
                 // m_ffx_fg_mode 仅标识 FFX FG 交换链模式，与 FfxBackend 同步超分保证输入/输出同帧对齐。
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
-                m_ffx_fg_mode = (!m_streamline_mode && m_fg_sc_active);
+                m_ffx_fg_mode = (!m_streamline_mode && (m_fg_sc_active || m_fg_direct_dispatch));
                 refresh_fg_sep_ui_ready_locked();
                 // 2026-12-24（Perf #7，对齐 7645280/2e7c0b9）：FFX FG 模式恢复默认异步 Present 线程；
                 // Perf #6 主线程 CPU 等 v1 实测仅约 280 FPS（已证伪），异步路径已移除 Flush() 与 Present 后 v_post。
@@ -2317,8 +2336,11 @@ MrtOut main(float4 pos : SV_Position)
                              std::to_string(static_cast<unsigned>(d12_desc.Format)) +
                              " buffers=" + std::to_string(d12_desc.BufferCount) +
                              " mode=" + (m_streamline_mode ? "streamline" :
-                                         (m_ffx_fg_mode ? (m_async_present_active ? "ffx_fg_async" : "ffx_fg")
-                                                        : "sync")) +
+                                         (m_ffx_fg_mode
+                                              ? (m_fg_direct_dispatch
+                                                     ? "ffx_fg_direct"
+                                                     : (m_async_present_active ? "ffx_fg_async" : "ffx_fg"))
+                                              : "sync")) +
                              " tearing=" + std::to_string(allow_tearing ? 1 : 0) +
                              " fs=" + std::to_string(m_fullscreen.load(std::memory_order_acquire) ? 1 : 0) +
                              " req_se=" + std::to_string(static_cast<unsigned>(req_desc->SwapEffect)) +
@@ -2643,7 +2665,7 @@ MrtOut main(float4 pos : SV_Position)
                                     // 2026-12-20（Phase 2A 延迟建上下文）：Resize 后不立即重建，交由下次真实 Present 触发一次创建；
                                     // 保持 m_fg_active 与交换链存活状态一致，避免丢弃重建前首帧已导出的 m_staged_fg。
                                     m_fg_ctx_failed = false;
-                                    m_fg_active.store(m_fg_sc_active, std::memory_order_release);
+                                    m_fg_active.store(m_fg_sc_active || m_fg_direct_dispatch, std::memory_order_release);
                                     refresh_fg_sep_ui_ready_locked();
 #endif
                                     if (m_cb.on_size)
@@ -2843,7 +2865,7 @@ MrtOut main(float4 pos : SV_Position)
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
                             // 2026-12-20（Phase 2A 延迟建上下文）：HDR10/SDR 切换时仅销毁旧上下文并清除失败标记，
                             // 由下次真实 Present 按新 HDR 状态重建一次，避免启动期重复建/毁。
-                            if (m_fg_sc_active)
+                            if (m_fg_sc_active || m_fg_direct_dispatch)
                             {
                                 // 2026-12-24（Perf #5）：HDR 切换可能销毁/重建 FG 上下文，先排空异步 Present 队列。
                                 drain_present_thread_locked();
@@ -3143,7 +3165,7 @@ MrtOut main(float4 pos : SV_Position)
 
             bool create_fg_context_locked(UINT width, UINT height, DXGI_FORMAT real_fmt, bool hdr10)
             {
-                if (!m_fg_sc_active || !m_d12_dev || !m_fg_api.create || !m_fg_api.configure ||
+                if ((!m_fg_sc_active && !m_fg_direct_dispatch) || !m_d12_dev || !m_fg_api.create || !m_fg_api.configure ||
                     width == 0 || height == 0)
                     return false;
                 destroy_fg_context_locked();
@@ -3197,8 +3219,9 @@ MrtOut main(float4 pos : SV_Position)
                 // 2026-12-23（Phase 2B 恢复）：HUDLess 纹理格式与交换链 backBufferFormat 完全一致，
                 // 无需额外 B8G8R8A8->R8G8B8A8 格式重映射。
                 m_fg_hudless_expected_fmt = real_fmt;
-                // 2026-12-24（Perf #4，对齐 7645280）：恢复 FG 异步计算支持标志，由 allowAsyncWorkloads 控制运行期开关。
-                fg_desc.flags = FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT |
+                // 2026-12-24（Perf #4，对齐 7645280）：官方交换链路径开启异步计算支持；
+                // 2026-12-25（方案 2）：直派发模式直接记录在 m_present_queue 命令列表上，关闭异步计算标志。
+                fg_desc.flags = (m_fg_direct_dispatch ? 0u : FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT) |
                                 FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED |
                                 (hdr10 ? FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE : 0u);
 
@@ -3235,7 +3258,8 @@ MrtOut main(float4 pos : SV_Position)
                              std::to_string(width) + "x" + std::to_string(height) +
                              " fmt=" + std::to_string(static_cast<unsigned>(real_fmt)) +
                              " hdr10=" + std::to_string(hdr10 ? 1 : 0) +
-                             " async=1");
+                             " async=" + std::to_string(m_fg_direct_dispatch ? 0 : 1) +
+                             " direct=" + std::to_string(m_fg_direct_dispatch ? 1 : 0));
                 }
                 return true;
             }
@@ -3281,19 +3305,27 @@ MrtOut main(float4 pos : SV_Position)
                 }
                 // 2026-12-24（Fix #10A）：按 AMD SDK 关停顺序，先等在途呈现排空，再 Configure(enabled=false)
                 // 停用插帧，再注销 UI 资源并再次排空 FFX 呈现与 m_present_queue GPU，最后销毁 FG 上下文。
-                if (m_fg_configured_enabled && m_fg_api.configure != nullptr && m_real_sc)
+                if (m_fg_configured_enabled && m_fg_api.configure != nullptr && (m_real_sc || m_fg_direct_dispatch))
                 {
                     ffxConfigureDescFrameGeneration cfg {};
                     cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
-                    cfg.swapChain = m_real_sc.Get();
+                    cfg.swapChain = m_fg_direct_dispatch ? nullptr : m_real_sc.Get();
                     cfg.presentCallback = nullptr;
                     cfg.frameGenerationCallback = nullptr;
                     cfg.frameGenerationCallbackUserContext = nullptr;
                     cfg.frameGenerationEnabled = false;
+                    cfg.flags = m_fg_direct_dispatch
+                        ? FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY
+                        : 0u;
                     cfg.HUDLessColor = FfxApiResource {};
                     cfg.frameID = ++m_fg_frame_id;
                     (void)m_fg_api.configure(&m_fg_ctx, &cfg.header);
                 }
+                m_fg_interp_out.Reset();
+                m_fg_interp_out_w = 0;
+                m_fg_interp_out_h = 0;
+                m_fg_interp_out_fmt = DXGI_FORMAT_UNKNOWN;
+                m_direct_pacing_prev_qpc = 0;
                 unregister_fg_ui_locked();
                 wait_fg_presents_locked();
                 (void)flush_present_queue_gpu_idle_locked();
@@ -3601,6 +3633,11 @@ MrtOut main(float4 pos : SV_Position)
                 m_fg_ui_sep_logged = false;
                 m_fg_upscale_end_logged = false;
                 m_fg_world_pose_logged = false;
+                m_fg_interp_out.Reset();
+                m_fg_interp_out_w = 0;
+                m_fg_interp_out_h = 0;
+                m_fg_interp_out_fmt = DXGI_FORMAT_UNKNOWN;
+                m_direct_pacing_prev_qpc = 0;
 #endif
                 m_real_bbs.clear();
                 m_bb_d12.Reset();
@@ -3680,13 +3717,14 @@ MrtOut main(float4 pos : SV_Position)
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
                 // 2026-12-24（Perf #21）：SDR 独立 UI 模式按需懒建 HUD-less 环（不分配 132 MB m_hudless_*），
                 // 仅 HDR10 / 非独立 UI / SDR UI 环失败时才分配 m_hudless_*。
-                if (m_fg_sc_active && m_cb.enable_hudless)
+                if ((m_fg_sc_active || m_fg_direct_dispatch) && m_cb.enable_hudless)
                 {
                     const DXGI_FORMAT real_fmt = sanitize_swapchain_format(game_fmt);
                     const bool sdr_rgba8_bb =
                         (game_fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
                          game_fmt == DXGI_FORMAT_R8G8B8A8_UNORM);
-                    const bool prefer_sdr_ui_only = m_cb.enable_separate_ui && sdr_rgba8_bb;
+                    const bool allow_sep_ui = m_cb.enable_separate_ui && !m_fg_direct_dispatch;
+                    const bool prefer_sdr_ui_only = allow_sep_ui && sdr_rgba8_bb;
                     bool ready = false;
                     if (prefer_sdr_ui_only)
                     {
@@ -3697,7 +3735,7 @@ MrtOut main(float4 pos : SV_Position)
                     else
                     {
                         ready = ensure_hudless_ring_locked(width, height, real_fmt);
-                        if (ready && m_cb.enable_separate_ui && !sdr_rgba8_bb)
+                        if (ready && allow_sep_ui && !sdr_rgba8_bb)
                             (void)ensure_hdr_ui_ring_locked(width, height);
                     }
                     if (ready)
@@ -3841,6 +3879,667 @@ MrtOut main(float4 pos : SV_Position)
                 slot.fg_local_ui_fmt = fmt;
                 return true;
             }
+
+            // 2026-12-25（方案 2，NO_SWAPCHAIN_CONTEXT_NOTIFY 直派发帧生成）：
+            // 为直接派发 ffxDispatch(FRAMEGENERATION) 分配带 ALLOW_UNORDERED_ACCESS 的插帧输出纹理。
+            bool ensure_fg_interp_output_locked(UINT width, UINT height, DXGI_FORMAT fmt)
+            {
+                if (!m_d12_dev || width == 0 || height == 0 || fmt == DXGI_FORMAT_UNKNOWN)
+                    return false;
+                if (m_fg_interp_out && m_fg_interp_out_w == width &&
+                    m_fg_interp_out_h == height && m_fg_interp_out_fmt == fmt)
+                    return true;
+                m_fg_interp_out.Reset();
+                m_fg_interp_out_w = 0;
+                m_fg_interp_out_h = 0;
+                m_fg_interp_out_fmt = DXGI_FORMAT_UNKNOWN;
+
+                D3D12_HEAP_PROPERTIES hp {};
+                hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+                D3D12_RESOURCE_DESC rd {};
+                rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                rd.Width = width;
+                rd.Height = height;
+                rd.DepthOrArraySize = 1;
+                rd.MipLevels = 1;
+                rd.Format = fmt;
+                rd.SampleDesc.Count = 1;
+                rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+                rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                if (FAILED(m_d12_dev->CreateCommittedResource(
+                        &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                        D3D12_RESOURCE_STATE_COMMON, nullptr,
+                        IID_PPV_ARGS(&m_fg_interp_out))) ||
+                    !m_fg_interp_out)
+                {
+                    m_fg_interp_out.Reset();
+                    return false;
+                }
+                m_fg_interp_out_w = width;
+                m_fg_interp_out_h = height;
+                m_fg_interp_out_fmt = fmt;
+                return true;
+            }
+
+            bool ensure_direct_real_cmd_locked(CmdSlot &slot)
+            {
+                if (slot.direct_real_allocator && slot.direct_real_list)
+                    return true;
+                if (!m_d12_dev)
+                    return false;
+                if (FAILED(m_d12_dev->CreateCommandAllocator(
+                        D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        IID_PPV_ARGS(&slot.direct_real_allocator))) ||
+                    !slot.direct_real_allocator)
+                {
+                    slot.direct_real_allocator.Reset();
+                    return false;
+                }
+                if (FAILED(m_d12_dev->CreateCommandList(
+                        0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        slot.direct_real_allocator.Get(), nullptr,
+                        IID_PPV_ARGS(&slot.direct_real_list))) ||
+                    !slot.direct_real_list)
+                {
+                    slot.direct_real_list.Reset();
+                    slot.direct_real_allocator.Reset();
+                    return false;
+                }
+                (void)slot.direct_real_list->Close();
+                return true;
+            }
+
+            // 2026-12-25（方案 2 半帧节拍）：在插帧 Present 与真实帧 Present 之间等待半帧间隔，
+            // 仅运行在独立异步 Present 线程，不阻塞游戏 D3D11 渲染线程。
+            void direct_pacing_wait_half_frame() noexcept
+            {
+                if (m_direct_pacing_qpc_freq == 0)
+                {
+                    LARGE_INTEGER f {};
+                    if (QueryPerformanceFrequency(&f) && f.QuadPart > 0)
+                        m_direct_pacing_qpc_freq = static_cast<UINT64>(f.QuadPart);
+                    else
+                        return;
+                }
+                LARGE_INTEGER now_li {};
+                QueryPerformanceCounter(&now_li);
+                const UINT64 now_qpc = static_cast<UINT64>(now_li.QuadPart);
+                if (m_direct_pacing_prev_qpc != 0 && now_qpc > m_direct_pacing_prev_qpc)
+                {
+                    const double dt_ms =
+                        static_cast<double>(now_qpc - m_direct_pacing_prev_qpc) * 1000.0 /
+                        static_cast<double>(m_direct_pacing_qpc_freq);
+                    if (dt_ms >= 1.5 && dt_ms <= 60.0)
+                        m_direct_pacing_avg_ms = m_direct_pacing_avg_ms * 0.85 + dt_ms * 0.15;
+                }
+                const double half_ms = std::clamp(m_direct_pacing_avg_ms * 0.5 - 0.25, 0.0, 20.0);
+                if (half_ms <= 0.1)
+                    return;
+                const UINT64 target_qpc = now_qpc + static_cast<UINT64>(
+                    half_ms * static_cast<double>(m_direct_pacing_qpc_freq) / 1000.0);
+                for (;;)
+                {
+                    if (m_worker_stop.load(std::memory_order_acquire) ||
+                        g_exiting.load(std::memory_order_acquire))
+                        break;
+                    QueryPerformanceCounter(&now_li);
+                    const UINT64 cur = static_cast<UINT64>(now_li.QuadPart);
+                    if (cur >= target_qpc)
+                        break;
+                    const double rem_ms =
+                        static_cast<double>(target_qpc - cur) * 1000.0 /
+                        static_cast<double>(m_direct_pacing_qpc_freq);
+                    if (rem_ms > 2.0)
+                        Sleep(1);
+                    else
+                        YieldProcessor();
+                }
+            }
+
+            void execute_ffx_fg_direct_dispatch_locked(
+                const PresentJob &job,
+                bool queue_ready,
+                bool slot_ok,
+                CmdSlot *active_slot,
+                bool &signaled_v2)
+            {
+                const RetainedFgFrame &fg = job.fg;
+                const bool run_fg = m_ffx_fg_mode &&
+                    g_fg_runtime_enabled.load(std::memory_order_acquire) &&
+                    m_fg_ctx != nullptr &&
+                    m_fg_api.configure != nullptr && m_fg_api.dispatch != nullptr &&
+                    fg.valid && fg.depth && fg.motion_vectors &&
+                    fg.render_width > 0 && fg.render_height > 0 &&
+                    fg.render_width <= m_display_w && fg.render_height <= m_display_h;
+
+                UINT eff_flags = job.flags;
+                bool auto_added_tearing = false;
+                const bool fullscreen = m_fullscreen.load(std::memory_order_acquire);
+                if (m_allow_tearing && job.sync_interval == 0 && !fullscreen &&
+                    (eff_flags & (DXGI_PRESENT_TEST | DXGI_PRESENT_RESTART)) == 0)
+                {
+                    if ((eff_flags & DXGI_PRESENT_ALLOW_TEARING) == 0)
+                    {
+                        eff_flags |= DXGI_PRESENT_ALLOW_TEARING;
+                        auto_added_tearing = true;
+                    }
+                }
+                else if ((eff_flags & DXGI_PRESENT_ALLOW_TEARING) != 0)
+                {
+                    eff_flags &= ~DXGI_PRESENT_ALLOW_TEARING;
+                }
+                // 插帧呈现不走 VSync（sync=0），避免一帧两次 VSync 锁定在半刷新率。
+                UINT gen_eff_flags = eff_flags;
+                if (m_allow_tearing && !fullscreen &&
+                    (gen_eff_flags & (DXGI_PRESENT_TEST | DXGI_PRESENT_RESTART)) == 0)
+                    gen_eff_flags |= DXGI_PRESENT_ALLOW_TEARING;
+
+                auto do_present = [&](UINT sync, UINT pflags, bool allow_params) -> HRESULT
+                {
+                    DXGI_PRESENT_PARAMETERS local_params {};
+                    const DXGI_PRESENT_PARAMETERS *use_params = nullptr;
+                    RECT local_scroll_rect {};
+                    POINT local_scroll_offset {};
+                    if (allow_params && job.use_present1 && job.has_params)
+                    {
+                        local_params.DirtyRectsCount = static_cast<UINT>(job.dirty_rects.size());
+                        local_params.pDirtyRects = job.dirty_rects.empty()
+                            ? nullptr
+                            : const_cast<RECT *>(job.dirty_rects.data());
+                        if (job.has_scroll_rect)
+                        {
+                            local_scroll_rect = job.scroll_rect;
+                            local_params.pScrollRect = &local_scroll_rect;
+                        }
+                        if (job.has_scroll_offset)
+                        {
+                            local_scroll_offset = job.scroll_offset;
+                            local_params.pScrollOffset = &local_scroll_offset;
+                        }
+                        use_params = &local_params;
+                    }
+                    HRESULT hr = (allow_params && job.use_present1 && job.has_params)
+                        ? m_real_sc->Present1(sync, pflags, use_params)
+                        : (job.use_present1
+                            ? m_real_sc->Present1(sync, pflags, nullptr)
+                            : m_real_sc->Present(sync, pflags));
+                    if (hr == DXGI_ERROR_INVALID_CALL && (pflags & DXGI_PRESENT_ALLOW_TEARING) != 0 &&
+                        (auto_added_tearing || !allow_params))
+                    {
+                        BOOL real_fs = FALSE;
+                        if (SUCCEEDED(m_real_sc->GetFullscreenState(&real_fs, nullptr)))
+                            m_fullscreen.store(real_fs != FALSE, std::memory_order_release);
+                        pflags &= ~DXGI_PRESENT_ALLOW_TEARING;
+                        hr = (allow_params && job.use_present1 && job.has_params)
+                            ? m_real_sc->Present1(sync, pflags, use_params)
+                            : (job.use_present1
+                                ? m_real_sc->Present1(sync, pflags, nullptr)
+                                : m_real_sc->Present(sync, pflags));
+                    }
+                    return hr;
+                };
+
+                bool presented_gen = false;
+                HRESULT final_hr = S_OK;
+
+                if (queue_ready && slot_ok && active_slot != nullptr)
+                {
+                    CmdSlot &slot = *active_slot;
+                    if (run_fg && fg.upscale_fence && fg.upscale_fence_value != 0 &&
+                        fg.upscale_fence->GetCompletedValue() < fg.upscale_fence_value)
+                    {
+                        (void)m_present_queue->Wait(fg.upscale_fence.Get(), fg.upscale_fence_value);
+                    }
+                    if (run_fg && fg.mv_dequant_active && !m_fg_dequant_logged && m_cb.log)
+                    {
+                        m_fg_dequant_logged = true;
+                        m_cb.log(std::string("d3d12_proxy_fg_dequant active=1 src=") +
+                                 (fg.camera_src ? fg.camera_src : "none"));
+                    }
+
+                    const bool direct_ready = run_fg &&
+                        ensure_fg_interp_output_locked(m_display_w, m_display_h, m_real_format) &&
+                        ensure_direct_real_cmd_locked(slot);
+
+                    if (direct_ready)
+                    {
+                        slot.retained_fg_depth = fg.depth;
+                        slot.retained_fg_mv = fg.motion_vectors;
+                        slot.retained_fg_hudless = fg.hudless;
+                        slot.retained_fg_ui.Reset();
+
+                        const bool attach_hudless = m_cb.enable_hudless &&
+                            fg.hudless && fg.display_width == m_display_w &&
+                            fg.display_height == m_display_h &&
+                            fg.hudless_format == m_fg_hudless_expected_fmt;
+                        const bool use_local_hudless = attach_hudless &&
+                            ensure_fg_local_hudless_slot(slot, fg.hudless.Get());
+
+                        const UINT64 fg_frame_id = ++m_fg_frame_id;
+                        m_fg_submitted_frame_id.store(fg_frame_id, std::memory_order_release);
+                        m_last_fg_reset.store(fg.reset, std::memory_order_release);
+
+                        ffxConfigureDescFrameGeneration fg_cfg {};
+                        fg_cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
+                        fg_cfg.swapChain = nullptr;
+                        fg_cfg.presentCallback = nullptr;
+                        fg_cfg.frameGenerationCallback = nullptr;
+                        fg_cfg.frameGenerationCallbackUserContext = nullptr;
+                        fg_cfg.frameGenerationEnabled = true;
+                        fg_cfg.allowAsyncWorkloads = false;
+                        if (attach_hudless)
+                        {
+                            ID3D12Resource *const hudless_res = use_local_hudless
+                                ? slot.fg_local_hudless.Get()
+                                : fg.hudless.Get();
+                            fg_cfg.HUDLessColor = ffxApiGetResourceDX12(
+                                hudless_res, FFX_API_RESOURCE_STATE_COMMON);
+                            fg_cfg.HUDLessColor.description.format =
+                                ffxApiGetSurfaceFormatDX12(fg.hudless_format);
+                        }
+                        else
+                        {
+                            fg_cfg.HUDLessColor = FfxApiResource {};
+                        }
+                        fg_cfg.flags = FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY;
+                        fg_cfg.onlyPresentGenerated = false;
+                        fg_cfg.generationRect = {
+                            0, 0,
+                            static_cast<std::int32_t>(m_display_w),
+                            static_cast<std::int32_t>(m_display_h)
+                        };
+                        fg_cfg.frameID = fg_frame_id;
+                        const ffxReturnCode_t cfg_rc =
+                            m_fg_api.configure(&m_fg_ctx, &fg_cfg.header);
+                        m_fg_configured_enabled = (cfg_rc == FFX_API_RETURN_OK);
+
+                        if (cfg_rc == FFX_API_RETURN_OK &&
+                            SUCCEEDED(slot.allocator->Reset()) &&
+                            SUCCEEDED(slot.list->Reset(slot.allocator.Get(), nullptr)))
+                        {
+                            ID3D12GraphicsCommandList *cmd = slot.list.Get();
+                            D3D12_RESOURCE_BARRIER pre[6] {};
+                            UINT pre_n = 4;
+                            pre[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                            pre[0].Transition.pResource = m_bb_d12.Get();
+                            pre[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                            pre[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                            pre[0].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                            pre[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                            pre[1].Transition.pResource = fg.depth.Get();
+                            pre[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                            pre[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                            pre[1].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                            pre[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                            pre[2].Transition.pResource = fg.motion_vectors.Get();
+                            pre[2].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                            pre[2].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                            pre[2].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                            pre[3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                            pre[3].Transition.pResource = m_fg_interp_out.Get();
+                            pre[3].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                            pre[3].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                            pre[3].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                            if (attach_hudless && use_local_hudless)
+                            {
+                                pre[4].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                pre[4].Transition.pResource = fg.hudless.Get();
+                                pre[4].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                pre[4].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                                pre[4].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                                pre[5].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                pre[5].Transition.pResource = slot.fg_local_hudless.Get();
+                                pre[5].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                pre[5].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                                pre[5].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+                                pre_n = 6;
+                            }
+                            cmd->ResourceBarrier(pre_n, pre);
+                            if (attach_hudless && use_local_hudless)
+                            {
+                                cmd->CopyResource(slot.fg_local_hudless.Get(), fg.hudless.Get());
+                                D3D12_RESOURCE_BARRIER hud_back[2] {};
+                                hud_back[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                hud_back[0].Transition.pResource = fg.hudless.Get();
+                                hud_back[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                hud_back[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                                hud_back[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                                hud_back[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                hud_back[1].Transition.pResource = slot.fg_local_hudless.Get();
+                                hud_back[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                hud_back[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                                hud_back[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                                cmd->ResourceBarrier(2, hud_back);
+                            }
+
+                            ffxDispatchDescFrameGenerationPrepareV2 prep {};
+                            prep.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
+                            prep.frameID = fg_frame_id;
+                            prep.flags = FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY;
+                            prep.commandList = cmd;
+                            prep.renderSize = { fg.render_width, fg.render_height };
+                            prep.jitterOffset = { fg.jitter_x, fg.jitter_y };
+                            prep.motionVectorScale = { fg.mv_scale_x, fg.mv_scale_y };
+                            prep.frameTimeDelta = std::clamp(fg.frame_time_delta_ms, 0.1f, 250.0f);
+                            prep.reset = fg.reset;
+                            prep.cameraNear = fg.camera_near;
+                            prep.cameraFar = fg.camera_far;
+                            prep.cameraFovAngleVertical = fg.camera_fov_vertical;
+                            prep.viewSpaceToMetersFactor = 1.0f;
+                            prep.depth = ffxApiGetResourceDX12(
+                                fg.depth.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                            prep.depth.description.format = ffxApiGetSurfaceFormatDX12(fg.depth_format);
+                            prep.motionVectors = ffxApiGetResourceDX12(
+                                fg.motion_vectors.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                            prep.motionVectors.description.format = ffxApiGetSurfaceFormatDX12(fg.mv_format);
+                            prep.cameraPosition[0] = fg.camera_pose_valid ? fg.camera_position[0] : 0.0f;
+                            prep.cameraPosition[1] = fg.camera_pose_valid ? fg.camera_position[1] : 0.0f;
+                            prep.cameraPosition[2] = fg.camera_pose_valid ? fg.camera_position[2] : 0.0f;
+                            prep.cameraUp[0] = fg.camera_pose_valid ? fg.camera_up[0] : 0.0f;
+                            prep.cameraUp[1] = fg.camera_pose_valid ? fg.camera_up[1] : 1.0f;
+                            prep.cameraUp[2] = fg.camera_pose_valid ? fg.camera_up[2] : 0.0f;
+                            prep.cameraRight[0] = fg.camera_pose_valid ? fg.camera_right[0] : 1.0f;
+                            prep.cameraRight[1] = fg.camera_pose_valid ? fg.camera_right[1] : 0.0f;
+                            prep.cameraRight[2] = fg.camera_pose_valid ? fg.camera_right[2] : 0.0f;
+                            prep.cameraForward[0] = fg.camera_pose_valid ? fg.camera_forward[0] : 0.0f;
+                            prep.cameraForward[1] = fg.camera_pose_valid ? fg.camera_forward[1] : 0.0f;
+                            prep.cameraForward[2] = fg.camera_pose_valid ? fg.camera_forward[2] : 1.0f;
+                            const ffxReturnCode_t prep_rc = m_fg_api.dispatch(&m_fg_ctx, &prep.header);
+
+                            ffxReturnCode_t disp_rc = FFX_API_RETURN_ERROR;
+                            if (prep_rc == FFX_API_RETURN_OK)
+                            {
+                                const bool hdr10 = m_hdr10.load(std::memory_order_acquire);
+                                ffxDispatchDescFrameGeneration disp {};
+                                disp.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION;
+                                disp.commandList = cmd;
+                                disp.presentColor = ffxApiGetResourceDX12(
+                                    m_bb_d12.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                                disp.presentColor.description.format =
+                                    ffxApiGetSurfaceFormatDX12(m_real_format);
+                                disp.outputs[0] = ffxApiGetResourceDX12(
+                                    m_fg_interp_out.Get(), FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+                                disp.outputs[0].description.format =
+                                    ffxApiGetSurfaceFormatDX12(m_real_format);
+                                disp.numGeneratedFrames = 1u;
+                                disp.reset = fg.reset;
+                                disp.backbufferTransferFunction = hdr10
+                                    ? FFX_API_BACKBUFFER_TRANSFER_FUNCTION_PQ
+                                    : FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
+                                disp.minMaxLuminance[0] = 0.0001f;
+                                disp.minMaxLuminance[1] = hdr10 ? 1000.0f : 1.0f;
+                                disp.generationRect = {
+                                    0, 0,
+                                    static_cast<std::int32_t>(m_display_w),
+                                    static_cast<std::int32_t>(m_display_h)
+                                };
+                                disp.frameID = fg_frame_id;
+                                disp_rc = m_fg_api.dispatch(&m_fg_ctx, &disp.header);
+                            }
+
+                            if (prep_rc == FFX_API_RETURN_OK && disp_rc == FFX_API_RETURN_OK)
+                            {
+                                const UINT gen_idx =
+                                    m_real_sc->GetCurrentBackBufferIndex() % m_real_bbs.size();
+                                ID3D12Resource *real_bb_gen = m_real_bbs[gen_idx].Get();
+                                D3D12_RESOURCE_BARRIER copy_pre[2] {};
+                                copy_pre[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                copy_pre[0].Transition.pResource = m_fg_interp_out.Get();
+                                copy_pre[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                copy_pre[0].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                                copy_pre[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                                copy_pre[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                copy_pre[1].Transition.pResource = real_bb_gen;
+                                copy_pre[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                copy_pre[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+                                copy_pre[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+                                cmd->ResourceBarrier(2, copy_pre);
+                                cmd->CopyResource(real_bb_gen, m_fg_interp_out.Get());
+
+                                D3D12_RESOURCE_BARRIER post[5] {};
+                                post[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                post[0].Transition.pResource = m_fg_interp_out.Get();
+                                post[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                post[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                                post[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                                post[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                post[1].Transition.pResource = real_bb_gen;
+                                post[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                post[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                                post[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+                                post[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                post[2].Transition.pResource = m_bb_d12.Get();
+                                post[2].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                post[2].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                                post[2].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                                post[3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                post[3].Transition.pResource = fg.depth.Get();
+                                post[3].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                post[3].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                                post[3].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                                post[4].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                post[4].Transition.pResource = fg.motion_vectors.Get();
+                                post[4].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                post[4].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                                post[4].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                                cmd->ResourceBarrier(5, post);
+                                if (SUCCEEDED(slot.list->Close()))
+                                {
+                                    ID3D12CommandList *lists[] = { cmd };
+                                    m_present_queue->ExecuteCommandLists(1, lists);
+                                    const HRESULT gen_hr = do_present(0, gen_eff_flags, false);
+                                    if (SUCCEEDED(gen_hr))
+                                    {
+                                        presented_gen = true;
+                                        m_fg_presenting_gen.store(true, std::memory_order_release);
+                                        m_fg_last_ok_cb_frame_id.store(fg_frame_id, std::memory_order_release);
+                                        m_fg_last_ok_cb_num_gen.store(1u, std::memory_order_release);
+                                        if (!m_fg_upscale_end_logged && m_cb.log)
+                                        {
+                                            m_fg_upscale_end_logged = true;
+                                            m_cb.log("d3d12_proxy_fg direct_dispatch active=1 hudless=" +
+                                                     std::to_string(attach_hudless ? 1 : 0) +
+                                                     " size=" + std::to_string(m_display_w) + "x" +
+                                                     std::to_string(m_display_h) +
+                                                     " fmt=" + std::to_string(static_cast<unsigned>(m_real_format)));
+                                        }
+                                        // 半帧节拍等待后呈现真实帧。
+                                        direct_pacing_wait_half_frame();
+                                        if (SUCCEEDED(slot.direct_real_allocator->Reset()) &&
+                                            SUCCEEDED(slot.direct_real_list->Reset(
+                                                slot.direct_real_allocator.Get(), nullptr)))
+                                        {
+                                            ID3D12GraphicsCommandList *rcmd = slot.direct_real_list.Get();
+                                            const UINT real_idx =
+                                                m_real_sc->GetCurrentBackBufferIndex() % m_real_bbs.size();
+                                            ID3D12Resource *real_bb = m_real_bbs[real_idx].Get();
+                                            D3D12_RESOURCE_BARRIER rb[2] {};
+                                            rb[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                            rb[0].Transition.pResource = m_bb_d12.Get();
+                                            rb[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                            rb[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                                            rb[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                                            rb[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                            rb[1].Transition.pResource = real_bb;
+                                            rb[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                            rb[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+                                            rb[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+                                            rcmd->ResourceBarrier(2, rb);
+                                            rcmd->CopyResource(real_bb, m_bb_d12.Get());
+                                            rb[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                                            rb[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                                            rb[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                                            rb[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+                                            rcmd->ResourceBarrier(2, rb);
+                                            if (SUCCEEDED(slot.direct_real_list->Close()))
+                                            {
+                                                ID3D12CommandList *rlists[] = { rcmd };
+                                                m_present_queue->ExecuteCommandLists(1, rlists);
+                                                if (SUCCEEDED(m_present_queue->Signal(m_fence12_d12.Get(), job.v2)))
+                                                {
+                                                    slot.fence_value = job.v2;
+                                                    signaled_v2 = true;
+                                                }
+                                            }
+                                        }
+                                        amd_antilag2::dx12_mark_end_of_frame(m_al2_dx12);
+                                        final_hr = do_present(job.sync_interval, eff_flags, true);
+                                        LARGE_INTEGER t_now {};
+                                        QueryPerformanceCounter(&t_now);
+                                        m_direct_pacing_prev_qpc = static_cast<UINT64>(t_now.QuadPart);
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                // 插帧失败回退：将已转换资源恢复到 COMMON，并直通拷贝真实帧避免黑屏/状态错位。
+                                if (m_cb.log && m_fg_direct_err_logs < 3)
+                                {
+                                    ++m_fg_direct_err_logs;
+                                    m_cb.log("d3d12_proxy_fg direct_dispatch_failed prep_rc=" +
+                                             std::to_string(static_cast<int>(prep_rc)) +
+                                             " disp_rc=" + std::to_string(static_cast<int>(disp_rc)));
+                                }
+                                const UINT idx = m_real_sc->GetCurrentBackBufferIndex() % m_real_bbs.size();
+                                ID3D12Resource *real_bb = m_real_bbs[idx].Get();
+                                D3D12_RESOURCE_BARRIER fb[5] {};
+                                fb[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                fb[0].Transition.pResource = m_fg_interp_out.Get();
+                                fb[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                fb[0].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                                fb[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                                fb[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                fb[1].Transition.pResource = fg.depth.Get();
+                                fb[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                fb[1].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                                fb[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                                fb[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                fb[2].Transition.pResource = fg.motion_vectors.Get();
+                                fb[2].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                fb[2].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                                fb[2].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                                fb[3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                fb[3].Transition.pResource = m_bb_d12.Get();
+                                fb[3].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                fb[3].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                                fb[3].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                                fb[4].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                fb[4].Transition.pResource = real_bb;
+                                fb[4].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                fb[4].Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+                                fb[4].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+                                cmd->ResourceBarrier(5, fb);
+                                cmd->CopyResource(real_bb, m_bb_d12.Get());
+                                D3D12_RESOURCE_BARRIER fb2[2] {};
+                                fb2[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                fb2[0].Transition.pResource = m_bb_d12.Get();
+                                fb2[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                fb2[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                                fb2[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                                fb2[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                fb2[1].Transition.pResource = real_bb;
+                                fb2[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                fb2[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                                fb2[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+                                cmd->ResourceBarrier(2, fb2);
+                                if (SUCCEEDED(slot.list->Close()))
+                                {
+                                    ID3D12CommandList *lists[] = { cmd };
+                                    m_present_queue->ExecuteCommandLists(1, lists);
+                                    if (SUCCEEDED(m_present_queue->Signal(m_fence12_d12.Get(), job.v2)))
+                                    {
+                                        slot.fence_value = job.v2;
+                                        signaled_v2 = true;
+                                    }
+                                }
+                                m_fg_presenting_gen.store(false, std::memory_order_release);
+                                m_fg_last_ok_cb_num_gen.store(0u, std::memory_order_release);
+                                m_direct_pacing_prev_qpc = 0;
+                                amd_antilag2::dx12_mark_end_of_frame(m_al2_dx12);
+                                final_hr = do_present(job.sync_interval, eff_flags, true);
+                                presented_gen = true; // 已完成兜底呈现
+                            }
+                        }
+                    }
+
+                    if (!presented_gen)
+                    {
+                        // 零残留直通：FG 关闭或不可用时仅执行单次 CopyResource + 单次原生 DXGI Present。
+                        slot.retained_fg_depth.Reset();
+                        slot.retained_fg_mv.Reset();
+                        slot.retained_fg_hudless.Reset();
+                        slot.retained_fg_ui.Reset();
+                        m_fg_presenting_gen.store(false, std::memory_order_release);
+                        m_fg_last_ok_cb_num_gen.store(0u, std::memory_order_release);
+                        m_direct_pacing_prev_qpc = 0;
+                        if (SUCCEEDED(slot.allocator->Reset()) &&
+                            SUCCEEDED(slot.list->Reset(slot.allocator.Get(), nullptr)))
+                        {
+                            ID3D12GraphicsCommandList *cmd = slot.list.Get();
+                            const UINT idx = m_real_sc->GetCurrentBackBufferIndex() % m_real_bbs.size();
+                            ID3D12Resource *real_bb = m_real_bbs[idx].Get();
+                            D3D12_RESOURCE_BARRIER b[2] {};
+                            b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                            b[0].Transition.pResource = m_bb_d12.Get();
+                            b[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                            b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                            b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                            b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                            b[1].Transition.pResource = real_bb;
+                            b[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                            b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+                            b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+                            cmd->ResourceBarrier(2, b);
+                            cmd->CopyResource(real_bb, m_bb_d12.Get());
+                            b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                            b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                            b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                            b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+                            cmd->ResourceBarrier(2, b);
+                            if (SUCCEEDED(slot.list->Close()))
+                            {
+                                ID3D12CommandList *lists[] = { cmd };
+                                m_present_queue->ExecuteCommandLists(1, lists);
+                                if (SUCCEEDED(m_present_queue->Signal(m_fence12_d12.Get(), job.v2)))
+                                {
+                                    slot.fence_value = job.v2;
+                                    signaled_v2 = true;
+                                }
+                            }
+                        }
+                        if (!signaled_v2 && m_fence12_d12)
+                        {
+                            (void)m_fence12_d12->Signal(job.v2);
+                            signaled_v2 = true;
+                        }
+                        amd_antilag2::dx12_mark_end_of_frame(m_al2_dx12);
+                        final_hr = do_present(job.sync_interval, eff_flags, true);
+                    }
+                }
+                else
+                {
+                    if (!signaled_v2 && m_fence12_d12)
+                    {
+                        (void)m_fence12_d12->Signal(job.v2);
+                        signaled_v2 = true;
+                    }
+                    final_hr = do_present(job.sync_interval, eff_flags, true);
+                }
+
+                if (m_cb.log && m_present_log_count < 3)
+                {
+                    ++m_present_log_count;
+                    m_cb.log("d3d12_proxy_present n=" + std::to_string(m_present_log_count) +
+                             " sync=" + std::to_string(job.sync_interval) +
+                             " in_flags=" + std::to_string(job.flags) +
+                             " eff_flags=" + std::to_string(eff_flags) +
+                             " fs=" + std::to_string(fullscreen ? 1 : 0) +
+                             " mode=ffx_fg_direct" +
+                             " hr=" + std::to_string(static_cast<long>(final_hr)));
+                }
+                if (FAILED(final_hr))
+                    m_last_present_hr.store(final_hr, std::memory_order_release);
+            }
 #endif
 
             // 2026-12-24（Perf #5，对齐 2e7c0b9）：FFX FG 异步工作线程体。
@@ -3936,6 +4635,12 @@ MrtOut main(float4 pos : SV_Position)
                 }
 
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                if (m_fg_direct_dispatch)
+                {
+                    execute_ffx_fg_direct_dispatch_locked(
+                        job, queue_ready, slot_ok, active_slot, signaled_v2);
+                    return;
+                }
                 const RetainedFgFrame &fg = job.fg;
                 const bool run_fg = m_ffx_fg_mode &&
                     g_fg_runtime_enabled.load(std::memory_order_acquire) &&
@@ -5626,6 +6331,8 @@ MrtOut main(float4 pos : SV_Position)
                     slot.retained_fg_ui.Reset();
                     slot.fg_local_hudless.Reset();
                     slot.fg_local_ui.Reset();
+                    slot.direct_real_list.Reset();
+                    slot.direct_real_allocator.Reset();
 #endif
                     if (slot.event != nullptr)
                     {
@@ -5723,6 +6430,9 @@ MrtOut main(float4 pos : SV_Position)
                 (void)m_present_queue.Detach();
                 (void)m_proxy_factory.Detach();
                 (void)m_real_sc.Detach();
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                (void)m_fg_interp_out.Detach();
+#endif
                 for (ComPtr<ID3D12Resource> &bb : m_real_bbs)
                     (void)bb.Detach();
                 m_real_bbs.clear();
@@ -5767,6 +6477,8 @@ MrtOut main(float4 pos : SV_Position)
                     (void)slot.retained_fg_ui.Detach();
                     (void)slot.fg_local_hudless.Detach();
                     (void)slot.fg_local_ui.Detach();
+                    (void)slot.direct_real_list.Detach();
+                    (void)slot.direct_real_allocator.Detach();
 #endif
                     slot.event = nullptr;
                     slot.fence_value = 0;
@@ -5952,6 +6664,15 @@ MrtOut main(float4 pos : SV_Position)
             ffxContext m_fg_sc_ctx = nullptr;
             ffxContext m_fg_ctx = nullptr;
             bool m_fg_sc_active = false;
+            bool m_fg_direct_dispatch = false;
+            ComPtr<ID3D12Resource> m_fg_interp_out;
+            UINT m_fg_interp_out_w = 0;
+            UINT m_fg_interp_out_h = 0;
+            DXGI_FORMAT m_fg_interp_out_fmt = DXGI_FORMAT_UNKNOWN;
+            UINT64 m_direct_pacing_prev_qpc = 0;
+            UINT64 m_direct_pacing_qpc_freq = 0;
+            double m_direct_pacing_avg_ms = 8.33;
+            std::uint32_t m_fg_direct_err_logs = 0;
             bool m_fg_ctx_hdr10 = false;
             bool m_fg_ctx_failed = false;
             bool m_fg_configured_enabled = false;

@@ -82,6 +82,7 @@ $configValues = [ordered]@{
     'FfxGpuInterop'           = '1'
     'FbD3D12SwapChain'       = '0'   # 共享 BackBuffer D3D12 代理（默认 0）
     'FfxFrameGenHudless'      = '1'   # 2026-12-23：Phase 2B 后处理完成/UI 前真 4K HUD-less 抓帧（HDR10 srv1_yflip / SDR bb_copy，默认 1；仅 native 帧生成生效）
+    'FfxFgDirectDispatch'     = '0'   # 2026-12-25：方案 2 NO_SWAPCHAIN_CONTEXT_NOTIFY 直派发帧生成（0=官方 FFX 交换链，1=直派发+半帧节拍，关闭 FG 时零残留直通）
     'FfxAntiLag2MaxFps'       = '0'   # 2026-12-25（Feat #1）：Anti-Lag 2 内置帧率上限（0=不限帧，上限 1000）
     'FbFastStateTracking'     = '1'   # 学到目标 PS hash 后旁路状态镜像钩子（必须为 1）
     # ---- 5. 画面参数（已按本游戏调优，勿改）/ Frame parameters ----

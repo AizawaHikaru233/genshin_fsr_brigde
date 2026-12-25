@@ -509,6 +509,7 @@ struct EditableConfig
 
     // --- 其余启动项（需保存并重启生效）---
     bool ffx_frame_gen_hudless = true;
+    bool ffx_fg_direct_dispatch = false; // 0=官方 FFX 交换链, 1=NO_SWAPCHAIN_CONTEXT_NOTIFY 直派发+半帧节拍
     int fb_low_latency = 1; // 0=off, 1=on, 2=boost
     int fb_low_latency_backend = 0; // 0=auto, 1=native, 2=ngx
     bool fb_pq_chain = true;
@@ -535,6 +536,7 @@ inline bool has_restart_changes(const EditableConfig &saved, const EditableConfi
            saved.ffx_fg_dll_path != cur.ffx_fg_dll_path ||
            saved.ngx_feature_dir != cur.ngx_feature_dir ||
            saved.ffx_frame_gen_hudless != cur.ffx_frame_gen_hudless ||
+           saved.ffx_fg_direct_dispatch != cur.ffx_fg_direct_dispatch ||
            saved.fb_low_latency != cur.fb_low_latency ||
            saved.fb_low_latency_backend != cur.fb_low_latency_backend ||
            saved.fb_pq_chain != cur.fb_pq_chain ||
@@ -554,6 +556,7 @@ inline bool has_any_changes(const EditableConfig &saved, const EditableConfig &c
            saved.fb_frame_gen_backend != cur.fb_frame_gen_backend ||
            saved.ngx_dlssg_mode != cur.ngx_dlssg_mode ||
            saved.ffx_frame_gen_hudless != cur.ffx_frame_gen_hudless ||
+           saved.ffx_fg_direct_dispatch != cur.ffx_fg_direct_dispatch ||
            saved.fb_low_latency != cur.fb_low_latency ||
            saved.fb_low_latency_backend != cur.fb_low_latency_backend ||
            saved.fb_pq_chain != cur.fb_pq_chain ||
@@ -662,6 +665,8 @@ inline std::vector<IniEdit> build_ini_edits(const EditableConfig &c,
         add(S, "NgxDlssgMode", kNgxDlssg[std::clamp(c.ngx_dlssg_mode, 0, 5)]);
     if (baseline == nullptr || baseline->ffx_frame_gen_hudless != c.ffx_frame_gen_hudless)
         add(S, "FfxFrameGenHudless", c.ffx_frame_gen_hudless ? "1" : "0");
+    if (baseline == nullptr || baseline->ffx_fg_direct_dispatch != c.ffx_fg_direct_dispatch)
+        add(S, "FfxFgDirectDispatch", c.ffx_fg_direct_dispatch ? "1" : "0");
     if (baseline == nullptr || baseline->fb_low_latency != c.fb_low_latency)
         add(S, "FbLowLatency", kLlStr[std::clamp(c.fb_low_latency, 0, 2)]);
     if (baseline == nullptr || baseline->fb_low_latency_backend != c.fb_low_latency_backend)

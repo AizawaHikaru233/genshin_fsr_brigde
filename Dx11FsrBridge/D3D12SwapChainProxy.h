@@ -143,6 +143,10 @@ namespace d3d12_proxy
         std::wstring fg_dll_dir;
         // 2026-12-25（OSD FFX FG SDK 来源选择）：显式指定的 FG DLL 路径（非空时优先加载）。
         std::wstring fg_dll_path;
+        // 2026-12-25（方案 2，NO_SWAPCHAIN_CONTEXT_NOTIFY 直派发帧生成）：
+        // true 时绕过 FFX FG SwapChain，直接在普通 DXGI 交换链上以 NO_SWAPCHAIN_CONTEXT_NOTIFY 派发插帧并做半帧节拍呈现；
+        // 关闭 FG 时零残留直通。默认 false（保持官方 FFX FG SwapChain 链路）。
+        bool fg_direct_dispatch = false;
         StreamlineHooks streamline {};
         // 2026-12-23（NgxReflex 默认挂载）：非 Streamline 路径的锁外 Reflex 回调；
         // 默认全空 ⇒ 未启用 Reflex 时与既有路径零差异。

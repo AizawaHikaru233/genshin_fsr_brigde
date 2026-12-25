@@ -407,7 +407,8 @@ bool upload_font_atlas_locked(ID3D11Device *device, float scale)
         "启用停用应用保存到配置文件路径无法读取失败被占用已生效部分需重启游戏"
         "未检测到居中右侧避让共存环境信息显卡色彩管线呼出未应用待确认改动锁"
         "均帧时间其他设置独立通道倍率热切换立即"
-        "暂退让匹配手重切跨换挂链归属并仍更需改保上采样紧凑单行锁定不透明度更新间隔毫秒复位");
+        "暂退让匹配手重切跨换挂链归属并仍更需改保上采样紧凑单行锁定不透明度更新间隔毫秒复位"
+        "直派发绕过半节拍零残留通");
     builder.BuildRanges(&ranges);
 
     wchar_t win_dir[MAX_PATH] {};
@@ -1257,6 +1258,10 @@ void draw_single_page_body()
 
         ImGui::Checkbox(tr("FFX 非线性输入 (FfxNonLinear)", "FFX Non-Linear (FfxNonLinear)"),
                         &g_cfg.ffx_non_linear);
+        ImGui::Checkbox(tr("直派发帧生成 (重启)", "Direct-Dispatch FG (Restart)"),
+                        &g_cfg.ffx_fg_direct_dispatch);
+        help_tooltip("绕过 FFX 交换链，以 NO_SWAPCHAIN_CONTEXT_NOTIFY 直接派发插帧并做半帧节拍；关闭 FG 时零残留直通。",
+                     "Bypass FFX SwapChain with NO_SWAPCHAIN_CONTEXT_NOTIFY direct dispatch + half-frame pacing; zero-residue FG off.");
         ImGui::SetNextItemWidth(combo_w);
         ImGui::SliderInt(tr("Anti-Lag 2 限帧", "Anti-Lag 2 Max FPS"),
                          &g_cfg.ffx_antilag2_max_fps, 0, 360,
