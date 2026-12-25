@@ -3187,6 +3187,19 @@ void test_upscale_camera_tracker()
     CHECK_EQ(tr.last_rh, 0u);
 }
 
+// 2026-12-25（OSD 超分后端与 DLSS-G 热切换协同）：统一提交门控真值表校验。
+void test_dlssg_should_submit_frame()
+{
+    using namespace ngx_dlssg;
+
+    CHECK(dlssg_should_submit_frame(true, false, false, true, false));
+    CHECK(!dlssg_should_submit_frame(false, false, false, true, false));
+    CHECK(!dlssg_should_submit_frame(true, true, false, true, false));
+    CHECK(!dlssg_should_submit_frame(true, false, true, true, false));
+    CHECK(!dlssg_should_submit_frame(true, false, false, false, false));
+    CHECK(!dlssg_should_submit_frame(true, false, false, true, true));
+}
+
 } // namespace
 
 int main()
@@ -3214,6 +3227,7 @@ int main()
     test_cloth_depth_repair_pure_logic();
     test_p1_present_liveness();
     test_ui_expected_outputs();
+    test_dlssg_should_submit_frame();
 
     std::printf("NgxDlssGTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

@@ -2135,6 +2135,15 @@ struct UiExpectedOutputs
     }
 };
 
+// 2026-12-25（OSD 超分后端与 DLSS-G 热切换协同）：
+// 统一提交门控纯谓词，供运行期各入口与单测共用。
+inline constexpr bool dlssg_should_submit_frame(bool active, bool disabled, bool exiting,
+                                                bool user_fg_enabled,
+                                                bool upscaler_paused) noexcept
+{
+    return active && !disabled && !exiting && user_fg_enabled && !upscaler_paused;
+}
+
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
 
 using Microsoft::WRL::ComPtr;
@@ -2170,6 +2179,9 @@ bool prepare_hudless_uav(DlssgHudlessTarget &out) noexcept;
 void note_dispatch_fusion(bool did_flip, bool hudless_written,
                           bool did_cloth_repair = false) noexcept;
 bool is_active() noexcept;
+bool is_runtime_active() noexcept;
+bool is_upscaler_paused() noexcept;
+void set_upscaler_paused(bool paused) noexcept;
 
 // ---- 运行期回调解耦（不依赖其他模块符号）----
 using PoolExportFn = bool (*)(void *user, void *snapshot_out);

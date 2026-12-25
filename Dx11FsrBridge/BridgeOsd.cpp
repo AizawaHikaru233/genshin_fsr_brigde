@@ -399,7 +399,8 @@ bool upload_font_atlas_locked(ID3D11Device *device, float scale)
         "左上右上左下右下低延迟模式开启关闭透明抖动修复日志等级错误调试追踪"
         "启用停用应用保存到配置文件路径无法读取失败被占用已生效部分需重启游戏"
         "未检测到居中右侧避让共存环境信息显卡色彩管线呼出未应用待确认改动锁"
-        "均帧时间其他设置独立通道倍率热切换立即");
+        "均帧时间其他设置独立通道倍率热切换立即"
+        "暂退让匹配手重切跨换挂链归属并仍更需改保");
     builder.BuildRanges(&ranges);
 
     wchar_t win_dir[MAX_PATH] {};
@@ -993,21 +994,32 @@ void draw_single_page_body()
 
     // 1) 紧凑状态摘要
     {
-        char line1[160] {};
+        std::string fg_str;
+        if (g_rt.fg_active)
+        {
+            fg_str = std::string("FG: ") + (g_rt.fg_label.empty() ? "ON" : g_rt.fg_label) +
+                     (g_rt.separate_ui_active ? " + UI" : "");
+        }
+        else if (g_rt.fg_paused_by_backend)
+        {
+            fg_str = tr("FG: 已退让 (超分不匹配)", "FG: Yielded (Backend mismatch)");
+        }
+        else
+        {
+            fg_str = "FG: Off";
+        }
+        char line1[192] {};
         if (g_rt.render_w > 0 && g_rt.display_w > 0)
         {
             const float ratio = static_cast<float>(g_rt.display_w) / static_cast<float>(g_rt.render_w);
             std::snprintf(line1, sizeof(line1), "%ux%u -> %ux%u (%.2fx) | %s",
                           g_rt.render_w, g_rt.render_h, g_rt.display_w, g_rt.display_h, ratio,
-                          g_rt.fg_active
-                              ? (std::string("FG: ") + (g_rt.fg_label.empty() ? "ON" : g_rt.fg_label) +
-                                 (g_rt.separate_ui_active ? " + UI" : "")).c_str()
-                              : "FG: Off");
+                          fg_str.c_str());
         }
         else
         {
-            std::snprintf(line1, sizeof(line1), "%ux%u | FG: %s",
-                          g_rt.display_w, g_rt.display_h, g_rt.fg_active ? "ON" : "Off");
+            std::snprintf(line1, sizeof(line1), "%ux%u | %s",
+                          g_rt.display_w, g_rt.display_h, fg_str.c_str());
         }
         ImGui::TextUnformatted(line1);
         ImGui::TextDisabled("%s: %s | %s",
@@ -1031,6 +1043,8 @@ void draw_single_page_body()
                         ? tr("启用帧生成 (FbFrameGen)", "Enable FG (FbFrameGen)")
                         : tr("启用帧生成 (需重启)", "Enable FG (Restart)"),
                     &g_cfg.fb_frame_gen);
+    help_tooltip("启动期已挂载帧生成交换链时可点击「应用」热启停。",
+                 "Hot-toggle FG on Apply when FG swapchain was initialized at startup.");
 
     // 超分后端热切换（NGX=OFF 构型仅显示 auto / native）
     {
@@ -1174,6 +1188,16 @@ void draw_single_page_body()
         ImGui::SetNextItemWidth(combo_w);
         ImGui::Combo(tr("帧生成后端 (重启)", "FG Backend (Restart)"), &g_cfg.fb_frame_gen_backend,
                      (g_lang == Language::Zh) ? fg_bk_zh : fg_bk_en, 3);
+        help_tooltip("DLSS-G 与 FFX FG 跨后端切换受交换链归属限制需保存重启；切换到不匹配的超分后端时会自动退让关闭帧生成。",
+                     "Switching DLSS-G <-> FFX FG requires restart; switching to a mismatched upscaler yields FG off.");
+        if (g_rt.fg_paused_by_backend)
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.78f, 0.24f, 1.00f));
+            ImGui::TextWrapped("%s",
+                               tr("超分与帧生成后端不匹配，帧生成已退让关闭；切回原超分后需手动重开。",
+                                  "Upscaler/FG mismatch; FG yielded off. Re-enable manually after switching back."));
+            ImGui::PopStyleColor();
+        }
     }
 
     // 共用实时画面项（紧凑同行排版）
@@ -1366,10 +1390,25 @@ void build_menu_window_locked(std::uint32_t width, std::uint32_t height)
                 g_applied_cfg, g_cfg,
                 g_rt.upscale_hot_toggleable, g_rt.fg_hot_toggleable, g_rt.fg_is_streamline);
             apply_live_cb_locked();
-            g_applied_cfg = g_cfg;
-            g_save_msg = need_restart_part
-                             ? tr("热切项已生效（部分需保存重启）", "Applied (some need restart)")
-                             : tr("已应用生效", "Applied");
+            // 2026-12-25：立即刷新运行态，若超分/FG 不匹配导致退让，则自动取消勾选并同步 g_applied_cfg
+            // （不改动 g_saved_cfg），避免切回原超分后自动恢复帧生成。
+            if (g_cb.query_runtime != nullptr)
+                g_cb.query_runtime(g_rt);
+            if (bridge_osd_logic::should_auto_disable_fg_on_yield(g_cfg.fb_frame_gen,
+                                                                  g_rt.fg_paused_by_backend))
+            {
+                g_cfg.fb_frame_gen = false;
+                g_applied_cfg = g_cfg;
+                g_save_msg = tr("已切换超分并退让关闭帧生成（切回需手动重开）",
+                                "Switched upscaler; FG yielded off");
+            }
+            else
+            {
+                g_applied_cfg = g_cfg;
+                g_save_msg = need_restart_part
+                                 ? tr("热切项已生效（部分需保存重启）", "Applied (some need restart)")
+                                 : tr("已应用生效", "Applied");
+            }
             g_save_msg_ok = true;
             g_save_msg_until = now_ms() + 2600.0;
         }

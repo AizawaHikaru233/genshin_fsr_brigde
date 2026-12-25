@@ -461,6 +461,14 @@ inline bool has_any_changes(const EditableConfig &saved, const EditableConfig &c
            saved.log_level != cur.log_level;
 }
 
+// 2026-12-25（OSD 超分/FG 退让不自恢复）：超分后端与 FG 交换链不匹配导致退让时，
+// 自动取消勾选界面上的 FbFrameGen，切回原超分后需用户手动重新开启。
+inline constexpr bool should_auto_disable_fg_on_yield(bool fg_enabled,
+                                                      bool fg_paused_by_backend) noexcept
+{
+    return fg_enabled && fg_paused_by_backend;
+}
+
 struct RuntimeSnapshot
 {
     std::string gpu_name;
@@ -478,6 +486,7 @@ struct RuntimeSnapshot
     bool hdr10 = false;
     bool pq_active = false;
     bool fg_active = false;
+    bool fg_paused_by_backend = false;
     bool separate_ui_active = false;
     bool upscale_hot_toggleable = true;
     bool fg_hot_toggleable = false;

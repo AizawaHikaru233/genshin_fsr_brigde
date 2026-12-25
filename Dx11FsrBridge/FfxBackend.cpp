@@ -5,6 +5,7 @@
 // 2026-12-23（MLFI 4.0.2 静态世界 MV 去量化）：使用 NgxDlssG.h 纯逻辑层（双精度相机基 + 重投影矩阵），
 // 该段零 D3D/Streamline/NGX 依赖，四构型均需启用。
 #include "NgxDlssG.h"
+#include "MvPrecisionUpgrade.h"
 #include "OptiScalerTimeBridge.h"
 #include "PerfProbe.h"
 
@@ -2260,8 +2261,10 @@ bool ensure_pool(const FrameInput &input, SdkContext &sc)
     const std::uint32_t uw = (input.render_w > input.display_w) ? input.render_w : input.display_w;
     const std::uint32_t uh = (input.render_h > input.display_h) ? input.render_h : input.display_h;
     const bool want_downsample = (uw != input.display_w || uh != input.display_h);
+    // 2026-12-25：兼容 16-bit 升格颜色池（R16G16B16A16_UNORM），output_fmt 仍按 R10 判据。
     const bool want_pq_active_pool = want_pq_hdr &&
-        is_r10_color_format(r.in_color_fmt) && is_r10_color_format(r.in_output_fmt);
+        mv_precision::is_pq_input_color_format(static_cast<std::uint32_t>(r.in_color_fmt)) &&
+        is_r10_color_format(r.in_output_fmt);
     const bool want_output_post = want_pq_active_pool || want_downsample;
     const bool gpu_ready = !g_gpu_interop_ready ||
         (r.tex_color.d12 != nullptr && r.tex_depth_share.d12 != nullptr &&
@@ -2348,8 +2351,10 @@ bool ensure_pool(const FrameInput &input, SdkContext &sc)
         // 输入/输出均为 R10G10B10A2 且编解码 CS 已就绪时启用。原神 SDR 会话的 pre-FSR2
         // 颜色缓冲同样为 R10G10B10A2_TYPELESS（2026-12-19 实机 fmt=23），若仅按格式触发
         // 会把 SDR 内容误做 ST.2084 PQ 解码并强制 HDR 标志，导致 XeSS 在 SDR 下全角色拖影。
+        // 2026-12-25：颜色池可能已升格为 R16G16B16A16_UNORM，使用纯逻辑判据兼容 23/24/11。
         const bool want_pq_linear = want_pq_hdr &&
-            is_r10_color_format(color_fmt) && is_r10_color_format(output_fmt);
+            mv_precision::is_pq_input_color_format(static_cast<std::uint32_t>(color_fmt)) &&
+            is_r10_color_format(output_fmt);
         r.pq_linear_active = want_pq_linear;
         if (g_use_pq_chain)
         {
@@ -2961,7 +2966,9 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
             D3D11_TEXTURE2D_DESC md {};
             input.motion->GetDesc(&md);
             D3D11_SHADER_RESOURCE_VIEW_DESC srv {};
-            srv.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+            // 2026-12-25：升格后的 R16G16B16A16_UNORM 运动矢量纹理不能再以 R10G10B10A2_UNORM 建 SRV。
+            srv.Format = static_cast<DXGI_FORMAT>(
+                mv_precision::resolved_r10_or_r16_srv_format(static_cast<std::uint32_t>(md.Format)));
             srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
             srv.Texture2D.MipLevels = 1;
             if (FAILED(g_d11dev->CreateShaderResourceView(input.motion, &srv, &motion_slot->srv)))
@@ -3002,7 +3009,9 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
             D3D11_TEXTURE2D_DESC cdesc {};
             input.color->GetDesc(&cdesc);
             D3D11_SHADER_RESOURCE_VIEW_DESC srv {};
-            srv.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+            // 2026-12-25：升格后的 R16G16B16A16_UNORM 颜色纹理不能再以 R10G10B10A2_UNORM 建 SRV。
+            srv.Format = static_cast<DXGI_FORMAT>(
+                mv_precision::resolved_r10_or_r16_srv_format(static_cast<std::uint32_t>(cdesc.Format)));
             srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
             srv.Texture2D.MipLevels = 1;
             if (FAILED(g_d11dev->CreateShaderResourceView(input.color, &srv, &color_slot->srv)))

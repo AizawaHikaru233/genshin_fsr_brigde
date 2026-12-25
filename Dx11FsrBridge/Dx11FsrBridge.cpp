@@ -8968,7 +8968,9 @@ bool try_fb_upscale_draw(
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
                     // 2026-12-20（Stage B，NGX DLSS-G Phase 1）：超分提交成功后锁外通知 NgxDlssG
                     // （Task 2 内部同帧去重；未激活时仅一次原子读早退）。
-                    ngx_dlssg::on_upscale_submit(&sdk_in, context);
+                    // 2026-12-25：热切到非 NGX 超分时禁止继续向 DLSS-G 提交帧。
+                    if (ffx::backend() == ffx::BackendKind::Ngx)
+                        ngx_dlssg::on_upscale_submit(&sdk_in, context);
 #endif
                     // ---- 【功能 · B124】① 记下本路**自己的** color 采样来源 ----
                     // ⚠️ 这一行**不是诊断**：它是 B124 归属修法的"输入归属证据"
@@ -10515,11 +10517,20 @@ void install_context_hooks(ID3D11DeviceContext *context)
         }
         out.hdr10 = g_osd_swapchain_hdr10.load(std::memory_order_acquire);
         out.pq_active = ffx::pq_chain_active();
-        out.fg_active = d3d12_proxy::is_frame_gen_active();
         out.separate_ui_active = d3d12_proxy::is_fg_separate_ui_ready();
         out.upscale_hot_toggleable = g_config.fb_upscale; // 启动期开启时已安装上下文钩子，可运行期热启停
         const bool ffx_fg_ready = d3d12_proxy::is_ffx_fg_swapchain_ready();
         const bool sl_fg_ready = d3d12_proxy::is_streamline_swapchain_ready();
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+        const bool sl_fg_active = sl_fg_ready && ngx_dlssg::is_runtime_active();
+        const bool sl_fg_paused = sl_fg_ready && ngx_dlssg::is_upscaler_paused();
+#else
+        const bool sl_fg_active = false;
+        const bool sl_fg_paused = false;
+#endif
+        const bool ffx_fg_paused = ffx_fg_ready && (bk != ffx::BackendKind::Native);
+        out.fg_active = d3d12_proxy::is_frame_gen_active() || sl_fg_active;
+        out.fg_paused_by_backend = sl_fg_paused || ffx_fg_paused;
         out.fg_hot_toggleable = ffx_fg_ready || sl_fg_ready;
         out.fg_is_streamline = sl_fg_ready;
         out.fg_label = sl_fg_ready ? "DLSS-G" : (ffx_fg_ready ? "FSR-FG" : ((bk == ffx::BackendKind::Ngx) ? "DLSS-G" : "FSR-FG"));
@@ -10580,6 +10591,9 @@ void install_context_hooks(ID3D11DeviceContext *context)
             g_backend_auto_requested = false;
             if (ffx::backend() != ffx::BackendKind::Ngx)
             {
+                // 2026-12-25：从 Native 热切到 NGX 前先落定在途异步超分，避免跨后端状态撕裂。
+                if (ffx::async_upscale_enabled())
+                    ffx::finish_pending();
                 ffx::set_backend(ffx::BackendKind::Ngx);
                 LOG_INFO(blog::cat::core, "bridge_osd live_backend_switch target=ngx");
             }
@@ -10596,6 +10610,10 @@ void install_context_hooks(ID3D11DeviceContext *context)
                 want_ngx ? ffx::BackendKind::Ngx : ffx::BackendKind::Native;
             if (ffx::backend() != auto_bk)
             {
+                if (ffx::backend() == ffx::BackendKind::Native &&
+                    auto_bk == ffx::BackendKind::Ngx &&
+                    ffx::async_upscale_enabled())
+                    ffx::finish_pending();
                 ffx::set_backend(auto_bk);
                 LOG_INFO(blog::cat::core, std::string("bridge_osd live_backend_switch target=auto(") +
                                               (want_ngx ? "ngx)" : "native)"));
@@ -10629,37 +10647,67 @@ void install_context_hooks(ID3D11DeviceContext *context)
         // 4) 帧生成运行期热启停（FFX FG 交换链或 Streamline DLSS-G 交换链已就绪时）
         if (d3d12_proxy::is_ffx_fg_swapchain_ready())
         {
+            const bool ffx_mismatch = (ffx::backend() != ffx::BackendKind::Native);
+            const bool eff_ffx_fg = c.fb_frame_gen && !ffx_mismatch;
             const bool prev_fg = d3d12_proxy::is_frame_gen_runtime_enabled();
-            if (prev_fg != c.fb_frame_gen)
+            if (prev_fg != eff_ffx_fg)
             {
-                d3d12_proxy::set_frame_gen_runtime_enabled(c.fb_frame_gen);
+                d3d12_proxy::set_frame_gen_runtime_enabled(eff_ffx_fg);
                 // 同步停/启 FFX FG 帧导出回调：关闭时连同 5-pass JFA 布料深度修补与 MV 反量化 CS 一并关闭。
-                ffx::set_fg_frame_export_callback(c.fb_frame_gen ? &fg_frame_export_adapter : nullptr);
-                LOG_INFO(blog::cat::core, "bridge_osd live_ffx_fg enabled=" + std::to_string(c.fb_frame_gen ? 1 : 0));
+                ffx::set_fg_frame_export_callback(eff_ffx_fg ? &fg_frame_export_adapter : nullptr);
+                LOG_INFO(blog::cat::core, "bridge_osd live_ffx_fg enabled=" +
+                                              std::to_string(eff_ffx_fg ? 1 : 0) +
+                                              " yield=" + std::to_string(ffx_mismatch ? 1 : 0));
             }
         }
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
         if (d3d12_proxy::is_streamline_swapchain_ready())
         {
-            ngx_dlssg::MfgConfig mfg {};
-            if (!c.fb_frame_gen)
+            const bool sl_mismatch = (ffx::backend() != ffx::BackendKind::Ngx);
+            if (sl_mismatch != ngx_dlssg::is_upscaler_paused())
             {
-                mfg.mode = ngx_dlssg::Mode::Off;
-                mfg.num_frames_to_generate = 1u;
+                ngx_dlssg::set_upscaler_paused(sl_mismatch);
+                LOG_INFO(blog::cat::core, "bridge_osd live_dlssg_yield paused=" +
+                                              std::to_string(sl_mismatch ? 1 : 0));
             }
-            else if (c.ngx_dlssg_mode == 5)
+            const bool want_dlssg_en = c.fb_frame_gen && !sl_mismatch;
+            static bool s_dlssg_inited = false;
+            static bool s_last_dlssg_en = false;
+            static int s_last_dlssg_mode = -1;
+            if (!s_dlssg_inited)
             {
-                mfg.mode = ngx_dlssg::Mode::Dynamic;
-                mfg.num_frames_to_generate = 1u;
+                s_dlssg_inited = true;
+                s_last_dlssg_en = g_config.fb_frame_gen;
+                s_last_dlssg_mode = g_config.ngx_dlssg_mode_idx;
             }
-            else
+            // 仅在启停状态或启用态下的倍率发生变化时下发，避免切回原超分时误触发自恢复。
+            if (want_dlssg_en != s_last_dlssg_en ||
+                (want_dlssg_en && c.ngx_dlssg_mode != s_last_dlssg_mode))
             {
-                mfg.mode = ngx_dlssg::Mode::On;
-                mfg.num_frames_to_generate = static_cast<std::uint32_t>(std::clamp(c.ngx_dlssg_mode, 0, 4) + 1);
+                s_last_dlssg_en = want_dlssg_en;
+                s_last_dlssg_mode = c.ngx_dlssg_mode;
+                ngx_dlssg::MfgConfig mfg {};
+                if (!want_dlssg_en)
+                {
+                    mfg.mode = ngx_dlssg::Mode::Off;
+                    mfg.num_frames_to_generate = 1u;
+                }
+                else if (c.ngx_dlssg_mode == 5)
+                {
+                    mfg.mode = ngx_dlssg::Mode::Dynamic;
+                    mfg.num_frames_to_generate = 1u;
+                }
+                else
+                {
+                    mfg.mode = ngx_dlssg::Mode::On;
+                    mfg.num_frames_to_generate =
+                        static_cast<std::uint32_t>(std::clamp(c.ngx_dlssg_mode, 0, 4) + 1);
+                }
+                ngx_dlssg::set_mfg_config(mfg);
+                LOG_INFO(blog::cat::core, "bridge_osd live_dlssg enabled=" +
+                                              std::to_string(want_dlssg_en ? 1 : 0) +
+                                              " mode_idx=" + std::to_string(c.ngx_dlssg_mode));
             }
-            ngx_dlssg::set_mfg_config(mfg);
-            LOG_INFO(blog::cat::core, "bridge_osd live_dlssg enabled=" + std::to_string(c.fb_frame_gen ? 1 : 0) +
-                                          " mode_idx=" + std::to_string(c.ngx_dlssg_mode));
         }
 #endif
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
@@ -12687,6 +12735,8 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                     ngx_dlssg::on_swapchain_created(
                         d11_dev, res.d12_device,
                         static_cast<IDXGISwapChain1 *>(res.proxy_swapchain));
+                    // 2026-12-25：建链时按当前超分后端同步暂停态，避免启动即错配时误提交 DLSS-G。
+                    ngx_dlssg::set_upscaler_paused(ffx::backend() != ffx::BackendKind::Ngx);
                     if (res.d12_device != nullptr)
                     {
                         ffx::set_external_d3d12_device(res.d12_device);

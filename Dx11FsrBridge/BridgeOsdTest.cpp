@@ -135,11 +135,24 @@ static void test_ini_diff_and_comment_preserve()
     CHECK(p_fps != std::string::npos && p_log != std::string::npos && p_fps < p_log);
 }
 
+static void test_fg_yield_no_auto_resume()
+{
+    RuntimeSnapshot rt {};
+    CHECK(!rt.fg_paused_by_backend);
+
+    // 仅在 FG 开启且因超分不匹配退让时才自动取消勾选。
+    CHECK(!should_auto_disable_fg_on_yield(false, false));
+    CHECK(!should_auto_disable_fg_on_yield(false, true));
+    CHECK(!should_auto_disable_fg_on_yield(true, false));
+    CHECK(should_auto_disable_fg_on_yield(true, true));
+}
+
 int main()
 {
     test_geometry_and_avoidance();
     test_fps_tracker();
     test_ini_diff_and_comment_preserve();
+    test_fg_yield_no_auto_resume();
     std::printf("BridgeOsdTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

@@ -244,6 +244,11 @@ std::atomic<bool> g_active { false };
 std::atomic<bool> g_disabled { false };
 std::atomic<bool> g_exiting { false };
 std::atomic<bool> g_pool_share_failed { false };
+// 2026-12-25（OSD 超分后端热切协同）：
+// g_user_fg_enabled 与 g_mfg_config.mode != Off 同步，g_upscaler_paused 表示当前超分后端非 NGX；
+// 热路径仅读原子，避免持锁判据。
+std::atomic<bool> g_user_fg_enabled { false };
+std::atomic<bool> g_upscaler_paused { false };
 
 // 2026-12-20（Stage B，双锁无嵌套纪律）：
 //   - g_pre_overlay_mutex 是叶子锁：只保护纯内存 HUDLess 缓存，持有期间不调 PoolExportFn、
@@ -5461,6 +5466,34 @@ void latch_disabled(const char *reason, int res) noexcept
     best_effort_options_off();
 }
 
+// 2026-12-25（OSD 超分后端热切协同）：热路径无锁统一提交门控。
+bool dlssg_submission_allowed() noexcept
+{
+    return dlssg_should_submit_frame(
+        g_active.load(std::memory_order_acquire),
+        g_disabled.load(std::memory_order_acquire),
+        g_exiting.load(std::memory_order_acquire),
+        g_user_fg_enabled.load(std::memory_order_acquire),
+        g_upscaler_paused.load(std::memory_order_acquire));
+}
+
+// 2026-12-25（OSD 超分后端热切协同）：停用或退让时清理跨帧瞬态捕获状态。
+// 调用前提：严禁持有 g_control_mutex（reset_sdr_uialpha_state 内部会短暂锁 g_control_mutex）。
+void clear_dlssg_transient_frame_state_unlocked() noexcept
+{
+    g_ui_capture_armed.store(false, std::memory_order_release);
+    g_sdr_ui_blit_armed.store(false, std::memory_order_release);
+    g_did_flip_this_frame.store(false, std::memory_order_release);
+    g_hudless_written_this_frame.store(false, std::memory_order_release);
+    g_did_cloth_repair_this_frame.store(false, std::memory_order_release);
+    reset_sdr_uialpha_state(false);
+    {
+        std::lock_guard<std::mutex> lock(g_uialpha_mutex);
+        clear_uialpha_expected_outputs_locked();
+        g_uialpha_frame_ready = false;
+    }
+}
+
 } // namespace
 
 // ============================================================================
@@ -5495,14 +5528,36 @@ bool is_active() noexcept
     return g_active.load(std::memory_order_acquire);
 }
 
+bool is_runtime_active() noexcept
+{
+    return dlssg_submission_allowed();
+}
+
+bool is_upscaler_paused() noexcept
+{
+    return g_upscaler_paused.load(std::memory_order_acquire);
+}
+
+void set_upscaler_paused(bool paused) noexcept
+{
+    const bool prev = g_upscaler_paused.exchange(paused, std::memory_order_acq_rel);
+    if (prev != paused)
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        invalidate_dlssg_opts_locked();
+        g_temporal_reset.mark_discontinuity();
+        g_camera_history.clear();
+    }
+    // 2026-12-25：暂停时在锁外清空已武装捕获与残留 UIAlpha 期望输出，防止跨后端期误消费。
+    if (paused)
+        clear_dlssg_transient_frame_state_unlocked();
+}
+
 // 2026-12-24（重叠期 passthrough 输出备选）：无锁早退；仅活跃期持叶子锁记录同帧备选输出纹理。
 // 不检查 g_ui_capture_armed/g_sdr_ui_blit_armed：同帧绘制顺序可能 passthrough 先于 on_upscale_submit 武装。
 void note_passthrough_output(const void *output_tex) noexcept
 {
-    if (output_tex == nullptr ||
-        !g_active.load(std::memory_order_acquire) ||
-        g_disabled.load(std::memory_order_acquire) ||
-        g_exiting.load(std::memory_order_acquire))
+    if (output_tex == nullptr || !dlssg_submission_allowed())
         return;
     std::lock_guard<std::mutex> lock(g_uialpha_mutex);
     g_uialpha_expected_outputs.add_alt(output_tex);
@@ -5514,7 +5569,7 @@ bool prepare_flip_depth_mv_uavs(DlssgFlipTargets &out) noexcept
     std::uint64_t epoch = 0;
     std::uint32_t rw = 0;
     std::uint32_t rh = 0;
-    if (g_exiting.load(std::memory_order_acquire) ||
+    if (!dlssg_submission_allowed() ||
         !ngx12::copy_dlssg_pool_meta(epoch, rw, rh) || rw == 0u || rh == 0u)
         return false;
     ComPtr<ID3D11Device> dev;
@@ -5552,7 +5607,7 @@ bool prepare_flip_depth_mv_uavs(DlssgFlipTargets &out) noexcept
 // 调用方在 Ngx12Backend::g_mutex 之外调用，仅叶子锁读缓存。
 bool prepare_hudless_uav(DlssgHudlessTarget &out) noexcept
 {
-    if (g_exiting.load(std::memory_order_acquire))
+    if (!dlssg_submission_allowed())
         return false;
     std::lock_guard<std::mutex> lock(g_pre_overlay_mutex);
     if (!g_hudless_valid || !g_hudless_uav || g_hudless_device == nullptr ||
@@ -5597,9 +5652,28 @@ void set_log_callback(void (*fn)(int level, const char *msg)) noexcept
 
 void set_mfg_config(const MfgConfig &cfg) noexcept
 {
-    std::lock_guard<std::mutex> lock(g_control_mutex);
-    g_mfg_config = cfg;
-    invalidate_dlssg_opts_locked();
+    bool want_on = false;
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        const bool changed =
+            (g_mfg_config.mode != cfg.mode ||
+             g_mfg_config.num_frames_to_generate != cfg.num_frames_to_generate ||
+             g_mfg_config.dynamic_target_fps != cfg.dynamic_target_fps);
+        const bool prev_on = (g_mfg_config.mode != Mode::Off);
+        want_on = (cfg.mode != Mode::Off);
+        g_mfg_config = cfg;
+        g_user_fg_enabled.store(want_on, std::memory_order_release);
+        if (changed)
+            invalidate_dlssg_opts_locked();
+        if (prev_on != want_on)
+        {
+            g_temporal_reset.mark_discontinuity();
+            g_camera_history.clear();
+        }
+    }
+    // 2026-12-25：必须在释放 g_control_mutex 后清理瞬态帧状态，避免与 reset_sdr_uialpha_state 内部取锁死锁。
+    if (!want_on)
+        clear_dlssg_transient_frame_state_unlocked();
 }
 
 void add_extra_plugin_dir(const wchar_t *dir)
@@ -5977,10 +6051,14 @@ void on_swapchain_created(void *d3d11_device, void *d3d12_native_dev,
 
 void on_upscale_submit(const void *input, void *context) noexcept
 {
-    if (!g_active.load(std::memory_order_acquire) ||
-        g_disabled.load(std::memory_order_acquire) ||
-        g_exiting.load(std::memory_order_acquire))
+    if (!dlssg_submission_allowed())
+    {
+        g_did_flip_this_frame.store(false, std::memory_order_release);
+        g_did_cloth_repair_this_frame.store(false, std::memory_order_release);
+        g_ui_capture_armed.store(false, std::memory_order_release);
+        g_sdr_ui_blit_armed.store(false, std::memory_order_release);
         return;
+    }
 
     // 1) 2026-12-21（P6）：优先消费同帧 on_post_dispatch_pre_overlay 暂存的池快照；
     //    只有未命中或 epoch/exporter_user 错配时才回退调用 exporter。
@@ -6557,9 +6635,12 @@ void on_upscale_submit(const void *input, void *context) noexcept
 
 void on_post_dispatch_pre_overlay(void *context, void *output_target) noexcept
 {
-    if (g_disabled.load(std::memory_order_acquire) ||
-        g_exiting.load(std::memory_order_acquire) || !g_active.load(std::memory_order_acquire) ||
-        context == nullptr || output_target == nullptr)
+    if (!dlssg_submission_allowed())
+    {
+        g_hudless_written_this_frame.store(false, std::memory_order_release);
+        return;
+    }
+    if (context == nullptr || output_target == nullptr)
         return;
 
     // 2026-12-21（P2-2B）：消费本帧 ngx12 finalize 的 HUDLess 融合结果（每帧只消费一次）。
@@ -7575,6 +7656,11 @@ void on_sdr_om_set_render_targets(void *context, std::uint32_t count, void *cons
 
 void on_sdr_ui_extract_pre_present(void *backbuffer_tex) noexcept
 {
+    if (!dlssg_submission_allowed())
+    {
+        g_sdr_ui_blit_armed.store(false, std::memory_order_release);
+        return;
+    }
     g_sdr_ui_blit_armed.store(false, std::memory_order_release);
     const bool was_phase_active = g_sdr_ui_phase_active.exchange(false, std::memory_order_acq_rel);
     g_sdr_ui_bb_bound.store(false, std::memory_order_release);
@@ -8825,6 +8911,7 @@ void on_state_post(bool ok, std::uint32_t w, std::uint32_t h,
 void on_destroy() noexcept
 {
     g_active.store(false, std::memory_order_release);
+    g_upscaler_paused.store(false, std::memory_order_release);
     g_did_cloth_repair_this_frame.store(false, std::memory_order_release);
 
     std::vector<ComPtr<ID3D12Resource>> to_destroy;
@@ -8880,6 +8967,7 @@ void detach_on_process_exit() noexcept
 {
     g_exiting.store(true, std::memory_order_release);
     g_active.store(false, std::memory_order_release);
+    g_upscaler_paused.store(false, std::memory_order_release);
     g_did_cloth_repair_this_frame.store(false, std::memory_order_release);
 
     // 2026-12-20（loader-lock 纪律）：只 try_lock + Detach() 全部 ComPtr，不调 slShutdown /
@@ -9048,6 +9136,7 @@ void shutdown_streamline_before_exit() noexcept
     // NVSDK_NGX_D3D12_ReleaseFeature 访问已销毁的 NGXDLSSGContext 单例（AV=0x48）并卡死退出。
     g_exiting.store(true, std::memory_order_release);
     g_active.store(false, std::memory_order_release);
+    g_upscaler_paused.store(false, std::memory_order_release);
     g_did_cloth_repair_this_frame.store(false, std::memory_order_release);
     g_ui_capture_armed.store(false, std::memory_order_release);
     g_sdr_ui_blit_armed.store(false, std::memory_order_release);
