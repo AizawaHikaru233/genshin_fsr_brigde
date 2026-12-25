@@ -1,10 +1,10 @@
 #pragma once
 // ============================================================================
-// NameplateProbe — 诊断探针：单帧 FSR 输入 ColorRT 写入抓录 + 可选 PS 跳过验证
+// FbNameplateProbe — 诊断探针：单帧 FSR 输入 ColorRT 写入抓录 + 可选 PS 跳过验证
 //
 // 背景（2026-12-18）：
 //   NPC 名字（UGUI UI.Text 世界空间名牌）在雪地等高对比背景下有长拖影；
-//   FSR4 可用 Ffx12NonLinear=1 部分缓解（收紧钳制盒），DLSS 无解。
+//   FSR4 可用 FfxNonLinear=1 部分缓解（收紧钳制盒），DLSS 无解。
 //   根本原因是名牌在超分输入 ColorRT 内、自身无 MV 且不写深度，解遮挡检测把
 //   残影烙进背景历史。物理级全后端根治方案是：
 //     ① 超分前：拦截往 ColorRT 画世界空间名牌的 DrawCall，保持 DSV 不变（保留硬件 ZTest），
@@ -26,9 +26,9 @@
 //
 // ini 键（全部可选，不写默认即可用 F7）：
 //   [Dx11FsrBridge]
-//   NameplateProbeHotkey     = 118（VK_F7；0=禁用热键）
-//   NameplateProbeSkipHotkey = 119（VK_F8；0=禁用热键）
-//   NameplateProbeSkipPsHash = 0（十六进制 PS Hash，如 0x1234；0=禁用跳过开关）
+//   FbNameplateProbeHotkey     = 118（VK_F7；0=禁用热键）
+//   FbNameplateProbeSkipHotkey = 119（VK_F8；0=禁用热键）
+//   FbNameplateProbeSkipPsHash = 0（十六进制 PS Hash，如 0x1234；0=禁用跳过开关）
 // ============================================================================
 
 #include <cstddef>
@@ -77,7 +77,7 @@ void shutdown();
 bool is_capturing();
 bool is_skip_active();
 
-// 当前绑定 PS 是否命中 NameplateProbeSkipPsHash（仅在 is_skip_active() 为真时由调用方询问）。
+// 当前绑定 PS 是否命中 FbNameplateProbeSkipPsHash（仅在 is_skip_active() 为真时由调用方询问）。
 bool should_skip_draw(ID3D11DeviceContext *context);
 
 // 在 Draw* 执行之前调用（仅 is_capturing() 为真时进入）。

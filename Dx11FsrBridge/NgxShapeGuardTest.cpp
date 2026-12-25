@@ -3639,7 +3639,7 @@ bool check_t16(const Sources &src, Ctx &c)
 
     // i 回读覆盖（2026-12-05）：写入点必须「已被 diag_check_create_params 回读」或在
     //   kReadBackExempt 里写明为什么不回读 —— 回读是 Set 被 NGX 静默丢弃时**唯一**的发现手段
-    //   （Ffx12CameraNear：名字看着合理、NGX 未定义、Set 被直接丢弃），漏一个写入点就等于那一格
+    //   （FbCameraNear：名字看着合理、NGX 未定义、Set 被直接丢弃），漏一个写入点就等于那一格
     //   永远没人查。
     //   两侧名字空间不同，判定口径**写死**（照字面拿 token 去比回读集合会把 8 条豁免全判成未覆盖）：
     //     · typed: / tex: 取**裸表项名**（kParamXxx）与回读集合比；

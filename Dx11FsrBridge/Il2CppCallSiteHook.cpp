@@ -223,7 +223,7 @@ static bool try_read_native_camera_snapshot(std::uint64_t managed_cam,
 // m_RenderSize Vector2Int@0x58, m_DisplaySize Vector2Int@0x68。
 __declspec(noinline) void on_render_enter(void *this_ptr, void *context_ptr)
 {
-    // 【诊断】PerfProbe：il2cpp render 入口观察者整体（每帧级，2×QPC 可忽略）。
+    // 【诊断】FbPerfProbe：il2cpp render 入口观察者整体（每帧级，2×QPC 可忽略）。
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     perf_probe::Scope perf_scope(perf_probe::Segment::il2cpp_observer);
 #endif

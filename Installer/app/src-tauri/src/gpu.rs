@@ -161,7 +161,7 @@ fn amd(device: u16, name: &str) -> (Mode, &'static str, Platform) {
     if AMD_INT8.contains(&device) {
         return (Mode::Int8, "AMD RDNA3/3.5", Platform::Rdna3);
     }
-    // RDNA2 核显：只用来判 Ffx12AsyncUpscale，不启用 FSR4
+    // RDNA2 核显：只用来判 FfxAsyncUpscale，不启用 FSR4
     if AMD_RDNA2.contains(&device) {
         return (Mode::Auto, "AMD RDNA2 核显", Platform::Rdna2Igpu);
     }
@@ -293,7 +293,7 @@ pub fn needs_fsr4_driver_notice() -> bool {
     info().platform.needs_fsr4_driver_notice()
 }
 
-/// RDNA2 需要同步模式（`Dx11FsrBridge.ini` 的 Ffx12AsyncUpscale=0）。
+/// RDNA2 需要同步模式（`Dx11FsrBridge.ini` 的 FfxAsyncUpscale=0）。
 pub fn has_rdna2() -> bool {
     for controller in controllers() {
         let amd = controller.vendor == 0x1002

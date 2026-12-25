@@ -90,7 +90,7 @@ bool g_gpu_only_transport_available = false;
 //   false        = dispatch 内提交+等待+拷贝（同步，输出目标始终与 Present 一致）
 // 注意：异步要求输出目标在 dispatch 与 Present 之间不变。AMD RDNA2（RX 6000 系）
 // 在游戏 HDR 渲染下输出目标逐帧双缓冲交替，会与单槽 pending 错位（黑屏与正常
-// 画面交替）——安装器按显卡写入 ini Ffx12AsyncUpscale=0（RDNA2）或
+// 画面交替）——安装器按显卡写入 ini FfxAsyncUpscale=0（RDNA2）或
 // =1（其他显卡）；此处缺省值为非 RDNA2 的默认。
 bool g_async_upscale = true;
 // 2026-12-20：无锁镜像供 async_upscale_enabled()（Present 路径）无锁读取，
@@ -101,13 +101,13 @@ std::atomic_uint32_t g_pending_count { 0 };
 // 2026-12-18（NPC 名牌分流）：超分输出写完后的 OverlayRT 合成/归还回调（桥注册）。
 OverlayCompositeFn g_overlay_composite_fn = nullptr;
 OverlayDiscardFn g_overlay_discard_fn = nullptr;
-// 2026-12-04（Ffx12ComputeQueue，2026-12-19 默认开启）：请求使用 D3D12_COMMAND_LIST_TYPE_COMPUTE。
+// 2026-12-04（FfxComputeQueue，2026-12-19 默认开启）：请求使用 D3D12_COMMAND_LIST_TYPE_COMPUTE。
 // 仅在异步交叠（g_async_upscale）下启用（同步模式无交叠且 COMPUTE 单次略慢 ~70 us ⇒ 自动退回 DIRECT）；
 // 安装器/启动器按显卡写入 ini（RDNA2=0、其余=1）；实际落位类型写入 g_queue_type_name（失败自动回退 "direct"）。
 std::atomic_bool g_compute_queue { true };
 std::atomic<const char *> g_queue_type_name { "direct" };
 
-// ---- 输入颜色零拷贝（Ffx12ZeroCopy，opt-in，默认 0）----
+// ---- 输入颜色零拷贝（FfxZeroCopy，opt-in，默认 0）----
 // 2026-11-28（Stage 1）：桥在 CreateTexture2D 钩子里给游戏颜色纹理注入
 // SHARED|SHARED_NTHANDLE(0x802)，这里在 dispatch 时直接打开、跳过输入 CopyResource。
 // g_zero_copy 只是"配置请求位"；能否用还要看后端/模式/设备（见 zero_copy_enabled()）。
@@ -117,7 +117,7 @@ std::atomic_bool g_zero_copy { false };
 std::atomic_bool g_zc_last_in { false };
 std::atomic_bool g_zc_last_in_cached { false };
 std::atomic<const char *> g_zc_reason { "off" };
-// ---- 输出零拷贝（Ffx12ZeroCopyOutput，opt-in，默认 0；依赖 Ffx12ZeroCopy=1）----
+// ---- 输出零拷贝（FfxZeroCopyOutput，opt-in，默认 0；依赖 FfxZeroCopy=1）----
 // 2026-11-28（Stage 2）：桥给游戏自己的输出 RT（23/TYPELESS display 尺寸）注入
 // SHARED|SHARED_NTHANDLE(0x802)，这里在 dispatch 时打开并让 FFX 的 UAV 直接写它，
 // 跳过每帧一次 display 分辨率的 D3D11 CopyResource。g_zero_copy_output 只是配置请求位，
@@ -361,7 +361,7 @@ struct InstanceRes
     bool fg_dequant_logged = false;
     std::array<SrcSrvSlot, 4> depth_src_srvs;
     std::uint64_t depth_src_tick = 0;
-    // ---- PQ ↔ FP16 线性 HDR 链（Ffx12PqChain=1 且 R10G10B10A2 生效时）----
+    // ---- PQ ↔ FP16 线性 HDR 链（FfxPqChain=1 且 R10G10B10A2 生效时）----
     bool pq_linear_active = false;
     // 2026-12-19（超采样 1:1 AA）：FFX 上采样输出尺寸 = max(render, display)。
     // render > display（如 2K 1.5 的 3840x2160 -> 2560x1440）时超分器按 render -> render
@@ -486,7 +486,7 @@ void release_zc_inputs(InstanceRes &r);
 void release_zc_outputs(InstanceRes &r);
 bool finish_instance(SdkContext &sc, bool preserve_cs_state = true);
 std::uint64_t g_ctx_lru_tick = 0;
-std::string g_version_name = "ffx12";
+std::string g_version_name = "ffx";
 // 实际匹配到的 provider 版本名（如 "4.1.1"/"4.0.2c"/"3.1.5"）——日志如实上报。
 std::string g_sdk_matched_name = "?";
 // 版本判定简化为大版本前缀（"2."/"3."/"4."），SDK 更新（4.1.1→4.2.x 等）免适配。
@@ -603,9 +603,9 @@ std::uint64_t g_shared_fence_value = 0;   // 单调（D3D11/D3D12 共用）
 ComPtr<ID3D11ComputeShader> g_depth_extract_cs;
 // D3D11 侧 motion 解码（金丝雀证实原 D3D12 decode pass 从不写 cvt）
 ComPtr<ID3D11ComputeShader> g_motion_decode_cs;   // D3D11 decode compute
-ComPtr<ID3D11ComputeShader> g_motion_raw_cs;       // 不解码变体（Ffx12MotionDecode=0 时选用）
+ComPtr<ID3D11ComputeShader> g_motion_raw_cs;       // 不解码变体（FfxMotionDecode=0 时选用）
 // 合并变体（2026-11-27）：深度提取 + motion 默认解码一次派发（省 1 次 Dispatch 与一半状态切换）。
-// 2026-12-04：新增无 reactive 的 2-UAV 变体（默认 Fsr2UseReactiveMask=0 时选用，省整图 UAV 写）。
+// 2026-12-04：新增无 reactive 的 2-UAV 变体（默认 FfxUseReactiveMask=0 时选用，省整图 UAV 写）。
 // 两者均为空时每帧自动退回上面两条独立派发 —— 它们都是可选优化，不是必需资源。
 ComPtr<ID3D11ComputeShader> g_depth_motion_cs;
 ComPtr<ID3D11ComputeShader> g_depth_motion_no_reactive_cs;
@@ -619,7 +619,7 @@ ComPtr<ID3D11ComputeShader> g_cloth_apply_cs;
 // 2026-12-19（优化 A）：带 PQ 解码的合并变体（t3=in_pq / u3=out_lin，同尺寸时与 depth+motion 合并为一次派发）。
 ComPtr<ID3D11ComputeShader> g_depth_motion_no_reactive_pq_cs;
 ComPtr<ID3D11ComputeShader> g_depth_motion_stencil_reactive_pq_cs;
-// ST.2084 PQ ↔ 线性 HDR FP16 编解码 CS（Ffx12PqChain=1 且输入/输出为 R10G10B10A2 时使用）。
+// ST.2084 PQ ↔ 线性 HDR FP16 编解码 CS（FfxPqChain=1 且输入/输出为 R10G10B10A2 时使用）。
 ComPtr<ID3D11ComputeShader> g_pq_decode_cs;
 ComPtr<ID3D11ComputeShader> g_pq_encode_cs;
 // 2026-12-19（超采样 1:1 AA）：Lanczos2 下采样 CS（SDR 通用与 HDR 线性+PQ 编码两变体）。
@@ -754,7 +754,7 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
 }
 )";
-// P2 诊断（**默认关**，由桥的 Ffx12SingleInstanceDiag 打开）：池重建 / context 重建留痕。
+// P2 诊断（**默认关**，由桥的 FbSingleInstanceDiag 打开）：池重建 / context 重建留痕。
 // 上限 32 条：g_sdk_messages 是 8192 字符的累积缓冲，不设上限会把其它消息挤掉。
 bool g_instance_diag = false;
 std::atomic_uint32_t g_instance_diag_notes { 0 };
@@ -785,7 +785,7 @@ bool g_use_pq_chain = true;     // PQ 链开关（2026-12-19 默认开启：仅�
 // g_pq_chain_active 镜像最近一次 ensure_pool 的 pq_linear_active（运行态是否真走 PQ 链），供日志如实输出。
 std::atomic<bool> g_swapchain_hdr { false };
 std::atomic<bool> g_pq_chain_active { false };
-// 后端选择（SDS §3.9A.3(b)）：由桥的 ini 读取点（FfxBackend 键）经 set_backend() 设置。
+// 后端选择（SDS §3.9A.3(b)）：由桥的 ini 读取点（FbBackend 键）经 set_backend() 设置。
 BackendKind g_backend = BackendKind::Native;   // 初值 Native = 改造前行为（REQ-04）
 
 
@@ -2309,7 +2309,7 @@ bool ensure_pool(const FrameInput &input, SdkContext &sc)
         g_render_h = input.render_h;
         g_display_w = input.display_w;
         g_display_h = input.display_h;
-        // 是否启用 GPU PQ↔FP16 线性 HDR 链（Ffx12PqChain=1）：仅当真实 HDR10 交换链、
+        // 是否启用 GPU PQ↔FP16 线性 HDR 链（FfxPqChain=1）：仅当真实 HDR10 交换链、
         // 输入/输出均为 R10G10B10A2 且编解码 CS 已就绪时启用。原神 SDR 会话的 pre-FSR2
         // 颜色缓冲同样为 R10G10B10A2_TYPELESS（2026-12-19 实机 fmt=23），若仅按格式触发
         // 会把 SDR 内容误做 ST.2084 PQ 解码并强制 HDR 标志，导致 XeSS 在 SDR 下全角色拖影。
@@ -2841,7 +2841,7 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
     //     · 两条输入都在，且三个 UAV + 合并用 b0 齐备；
     //     · motion 当前选中的是**默认平方解码**变体（RAW 是诊断开关，行为保持不变）；
     //     · 两张输入纹理同尺寸（合并后共用同一套 id.xy，尺寸不同就不再等价）。
-    // 变体选择（让 Ffx12MotionDecode 真正生效）：
+    // 变体选择（让 FfxMotionDecode 真正生效）：
     //   decode_motion=false → raw 变体（不解码）；否则 decode
     ID3D11ComputeShader *motion_cs = nullptr;
     if (!g_decode_motion && g_motion_raw_cs)
@@ -2985,7 +2985,7 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
     }
 
     // ---- ①-a 合并派发（默认解码 + 同尺寸 → 一次写完 2~4 张 UAV）----
-    // 2026-12-04：出厂默认 Fsr2UseReactiveMask=0 时改走 2-UAV 变体（仅写 u0 深度 + u1 motion），
+    // 2026-12-04：出厂默认 FfxUseReactiveMask=0 时改走 2-UAV 变体（仅写 u0 深度 + u1 motion），
     // 省去每帧整图 reactive UAV 写带宽；未编出 2-UAV 变体或开启 reactive 时走原 3-UAV 变体。
     // 2026-12-19（优化 A）：PQ 链且颜色/深度/motion 同尺寸时，优先选带 PQ 解码的合并变体
     // （t3=color / u3=color_share_uav），一次 Dispatch 完成，省去后续独立 pq_decode 派发。
@@ -3140,7 +3140,7 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
     }
     // 2026-12-23（FFX FG 重塑）：D3D11 侧不再做任何 FG 翻转/抓帧；所有 FG 捕获已迁到下方
     // 同一 D3D12 命令列表内 ffxDispatch 完成后的原生 UpscaleEnd 捕获（ensure_d12_fg_ring/CS）。
-    // ---- 输入颜色零拷贝（2026-11-28，Stage 1，opt-in Ffx12ZeroCopy）----
+    // ---- 输入颜色零拷贝（2026-11-28，Stage 1，opt-in FfxZeroCopy）----
     // 命中时**跳过**下面这行 CopyResource：D3D12 直接读游戏自己创建的颜色纹理。
     // 同步性依据（不改 fence 协议）：游戏写这张纹理的命令与本段 D3D11 命令在同一条
     // immediate context 命令流里，步骤①末尾的 Signal(v1) 排在它们之后 ⇒ D3D12
@@ -3274,7 +3274,7 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
         }
     }
 
-    // ---- 输出零拷贝（2026-11-28，Stage 2，opt-in Ffx12ZeroCopyOutput）----
+    // ---- 输出零拷贝（2026-11-28，Stage 2，opt-in FfxZeroCopyOutput）----
     // 命中时 FFX 的 UAV 直接写游戏自己创建的输出 RT，**跳过**下面同步分支里的
     // `CopyResource(output_target, r.tex_output.d11)`（每帧一次 display 分辨率的拷贝）。
     // 同步性依据（与输入侧同源，故只允许同步模式）：游戏在这张纹理上的读取排在本帧 dispatch
@@ -3293,7 +3293,7 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
         g_zc_out_reason.store(zc_out_reason, std::memory_order_relaxed);
         // 一次性失败归因（§五.6：count= 是**累计**次数，不是窗口）：前 4 条 + 之后每 1024 条一条。
         // 没有这一行时，桥的低频日志只会显示 zc_out=0，看不出是「没注入」还是「注入了但打不开」。
-        // 本行只会在**请求位=1**（= Ffx12ZeroCopy 与 Ffx12ZeroCopyOutput 同时为 1）时产生；
+        // 本行只会在**请求位=1**（= FfxZeroCopy 与 FfxZeroCopyOutput 同时为 1）时产生；
         // 输入键关闭时桥把请求位按 0 传出 ⇒ 整段不进、不会出现本行（不是「漏了日志」）。
         if (zc_out == nullptr && std::strcmp(zc_out_reason, "off") != 0)
         {
@@ -3875,7 +3875,7 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     const std::uint64_t t_submit_dt = qpc_us() - t_submit_start;
     g_timing.submit_us.fetch_add(t_submit_dt, std::memory_order_relaxed);
-    // 【诊断】PerfProbe：submit 段**包含 ring 槽位阻塞等待**（见下方
+    // 【诊断】FbPerfProbe：submit 段**包含 ring 槽位阻塞等待**（见下方
     // `wait_single_object_counted`）⇒ 若它偏大且 waitobj 计数 > 0，就是"每帧在等"。
     perf_probe::add_span_us(perf_probe::Segment::interop_submit, t_submit_dt);
 #endif
@@ -4589,7 +4589,7 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
                              &g_motion_decode_cs)))
                 setup_ok = false;
         }
-        // 不解码变体（Ffx12MotionDecode=0 时启用；让该开关真正生效）
+        // 不解码变体（FfxMotionDecode=0 时启用；让该开关真正生效）
         if (setup_ok)
         {
             ComPtr<ID3DBlob> blob, err;
@@ -4635,7 +4635,7 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
             {
                 sdk_note(L"merged cs ready: depth+mv 单次派发");
             }
-            // 2026-12-04：2-UAV 合并变体（默认 Fsr2UseReactiveMask=0 时省整图 reactive UAV 写）。
+            // 2026-12-04：2-UAV 合并变体（默认 FfxUseReactiveMask=0 时省整图 reactive UAV 写）。
             // 同样可选：失败不置 setup_ok=false，退回上面的 3-UAV 合并变体或两次派发。
             ComPtr<ID3DBlob> blob2, err2;
             const D3D_SHADER_MACRO defs2[] = {{"FFX_MERGED_NO_REACTIVE", "1"}, {nullptr, nullptr}};
@@ -4780,7 +4780,7 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
                     sdk_note(L"merged stencil pq cs ready: depth+mv+stencil-reactive+pq decode");
                 }
             }
-            // ST.2084 PQ ↔ 线性 HDR FP16 编解码 CS（Ffx12PqChain=1 时使用；失败不阻断建池，
+            // ST.2084 PQ ↔ 线性 HDR FP16 编解码 CS（FfxPqChain=1 时使用；失败不阻断建池，
             // ensure_pool 会因 CS 为空而自动回落原有直拷路径）。
             {
                 ComPtr<ID3DBlob> blob_pqd, err_pqd;
@@ -5034,11 +5034,11 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
         g_sdk_matched_name = matched_name;
         const char major = matched_name[0];
         if (major == '4')
-            g_version_name = "ffx12/FSR4";
+            g_version_name = "ffx/FSR4";
         else if (major == '3')
-            g_version_name = "ffx12/FSR3";
+            g_version_name = "ffx/FSR3";
         else if (major == '2')
-            g_version_name = "ffx12/FSR2";
+            g_version_name = "ffx/FSR2";
     }
 
 
@@ -5301,7 +5301,7 @@ bool check_device_removed_locked(const wchar_t *stage)
 
 bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::uint64_t instance_key)
 {
-    // 【诊断】PerfProbe：本函数 = 每游戏帧一次的 upscale 调用 ⇒ 它就是**帧边界**
+    // 【诊断】FbPerfProbe：本函数 = 每游戏帧一次的 upscale 调用 ⇒ 它就是**帧边界**
     // （Present 钩子在本机直连模式下默认不装，见 swapchain_present_hook_needed()）。
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     perf_probe::Scope perf_scope(perf_probe::Segment::upscale_dispatch);
@@ -5629,7 +5629,7 @@ bool zero_copy_requested()
     return g_zero_copy.load(std::memory_order_relaxed);
 }
 
-// ---- 输出零拷贝（Ffx12ZeroCopyOutput，2026-11-28，Stage 2）----
+// ---- 输出零拷贝（FfxZeroCopyOutput，2026-11-28，Stage 2）----
 void set_zero_copy_output(bool enable)
 {
     // 与 set_zero_copy 完全同构：不加锁（桥在 load_config 调一次；厂商门禁判 deny 时再调一次
@@ -5773,7 +5773,7 @@ bool decode_motion_wired()
 // flags 的可读解码。**为什么必须由后端提供**：FFX_UPSCALE_ENABLE_* 枚举在
 // ffx_upscale.h（后端私有 SDK 头）里，桥 TU 不引入它。
 // 存在的意义：日志曾把 flags 硬编码成 "hdr,deptinv,autoexp"，与运行时无关——
-// 出厂 ini（Ffx12Hdr=0/Ffx12NonLinear=0）下会让人误以为 HDR 已启用。
+// 出厂 ini（FfxHdr=0/FfxNonLinear=0）下会让人误以为 HDR 已启用。
 const char *create_flags_text()
 {
     // ⚠️ 必须 thread_local（2026-09-19）：此前是普通 `static std::string`，
@@ -5858,17 +5858,17 @@ void set_velocity_factor(float factor)
     g_velocity_factor = factor;
 }
 
-// 版本命名规范——对外统一 ffx12 品牌（ffx12-fsr4.1.1 / ffx12-fsr3.1.5 /
-// ffx12-fsr2.3.4），内部映射回 ffx-api 枚举名（4.1.1/3.1.5/2.3.4）做版本匹配。
-// 版本判定简化为大版本（ffx12-fsr4.x / ffx12-fsr3.x / ffx12-fsr2.x）——
+// 版本命名规范——对外统一 ffx12 品牌（ffx-fsr4.1.1 / ffx-fsr3.1.5 /
+// ffx-fsr2.3.4），内部映射回 ffx-api 枚举名（4.1.1/3.1.5/2.3.4）做版本匹配。
+// 版本判定简化为大版本（ffx-fsr4.x / ffx-fsr3.x / ffx-fsr2.x）——
 // 按前缀匹配 provider 支持的版本列表（4.x 命中 4.0.2c/4.1.1/未来 4.2.x），SDK 更新免适配。
 void set_sdk_version(const char *name)
 {
     if (name == nullptr || name[0] == '\0')
         return;
     std::string input = name;
-    // 兼容旧值（2.3.4/3.1.5/4.1.1 直接可用；新规范带 ffx12-fsr 前缀）
-    const char *prefix = "ffx12-";
+    // 兼容旧值（2.3.4/3.1.5/4.1.1 直接可用；新规范带 ffx-fsr 前缀）
+    const char *prefix = "ffx-";
     if (input.rfind(prefix, 0) == 0)
         input = input.substr(std::strlen(prefix));
     if (input.rfind("fsr", 0) == 0)
@@ -5880,13 +5880,13 @@ void set_sdk_version(const char *name)
         g_sdk_version_prefix.clear();
     // 显示名统一为 ffx12 品牌（4.0.2c 为 RDNA2 专用 FSR4 模型）
     if (g_sdk_version_prefix == "4.")
-        g_version_name = "ffx12/FSR4";
+        g_version_name = "ffx/FSR4";
     else if (g_sdk_version_prefix == "3.")
-        g_version_name = "ffx12/FSR3";
+        g_version_name = "ffx/FSR3";
     else if (g_sdk_version_prefix == "2.")
-        g_version_name = "ffx12/FSR2";
+        g_version_name = "ffx/FSR2";
     else
-        g_version_name = "ffx12";
+        g_version_name = "ffx";
 }
 
 void adapter_luids(std::uint64_t &d11_luid, std::uint64_t &d12_luid)

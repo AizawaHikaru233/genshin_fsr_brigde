@@ -152,7 +152,7 @@ int parse_callsite_imm(const std::uint8_t *code, std::size_t call_offset)
 // 任何逐次输出都会把日志淹掉。这里只更新计数/最近值；一行汇总由 shutdown() 给出。
 __declspec(noinline) std::uint64_t on_flag_setter_enter(void *camera_ptr, std::uint64_t value_raw)
 {
-    // 【诊断】PerfProbe：本 observer 的单次成本 × 调用频率 = 钩子机制的总开销。
+    // 【诊断】FbPerfProbe：本 observer 的单次成本 × 调用频率 = 钩子机制的总开销。
     // 这一段就是"用数据回答'钩子每调用开销是否可忽略'"，不再靠推算。
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     perf_probe::Scope perf_scope(perf_probe::Segment::jitter_observer);
@@ -452,7 +452,7 @@ bool install(std::uint64_t exe_base, const Config &cfg, const char **out_reason)
     perf_probe::flush_instruction_cache_counted(GetCurrentProcess(), target, k_patch_len);
 
     g_target = target;
-    // 修复本体：初值来自 ini（TransparentJitter）。stub 每次调用都重读这个原子量。
+    // 修复本体：初值来自 ini（FbTransparentJitter）。stub 每次调用都重读这个原子量。
     g_force.store(cfg.force ? 1 : 0, std::memory_order_relaxed);
     g_callsite_imm.store(callsite_imm, std::memory_order_relaxed);
     g_active.store(true, std::memory_order_release);

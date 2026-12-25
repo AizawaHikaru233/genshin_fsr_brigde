@@ -454,14 +454,14 @@ void configure(const wchar_t *ini_path,
     g_skip_ps_hash = 0;
     if (ini_path != nullptr)
     {
-        const int probe_vk = GetPrivateProfileIntW(L"Dx11FsrBridge", L"NameplateProbeHotkey",
+        const int probe_vk = GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbNameplateProbeHotkey",
                                                    static_cast<int>(k_default_probe_hotkey), ini_path);
-        const int skip_vk = GetPrivateProfileIntW(L"Dx11FsrBridge", L"NameplateProbeSkipHotkey",
+        const int skip_vk = GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbNameplateProbeSkipHotkey",
                                                   static_cast<int>(k_default_skip_hotkey), ini_path);
         g_probe_hotkey = static_cast<DWORD>(std::clamp(probe_vk, 0, 255));
         g_skip_hotkey = static_cast<DWORD>(std::clamp(skip_vk, 0, 255));
         wchar_t hash_buf[64] {};
-        GetPrivateProfileStringW(L"Dx11FsrBridge", L"NameplateProbeSkipPsHash", L"",
+        GetPrivateProfileStringW(L"Dx11FsrBridge", L"FbNameplateProbeSkipPsHash", L"",
                                  hash_buf, static_cast<DWORD>(std::size(hash_buf)), ini_path);
         std::uint64_t parsed = 0;
         if (parse_hex_u64(hash_buf, parsed))

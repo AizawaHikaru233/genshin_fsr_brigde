@@ -41,7 +41,7 @@ void main(uint3 id : SV_DispatchThreadID)
     #if defined(FFX_MOTION_RAW)
     // 不解码变体：把通道按 R16G16 归一化运动矢量直接读出（只做方向翻转）。
     // 用途：验证/绕开"游戏 motion 是 R10G10B10A2 signed-in-unorm 平方编码"这一前提。
-    // 历史缺陷：Ffx12MotionDecode 曾是**空开关**（g_decode_motion 除赋值外无任何读取点，
+    // 历史缺陷：FfxMotionDecode 曾是**空开关**（g_decode_motion 除赋值外无任何读取点，
     // 平方解码无条件执行），日志却打 mv_decode=1，看起来像在生效。
     float2 mv = (c.rg * 2.0 - 1.0) * g_flip;
     #else
@@ -58,15 +58,15 @@ void main(uint3 id : SV_DispatchThreadID)
 // 合并变体（2026-11-27）：深度提取 + motion 默认平方解码在一次派发里完成。
 //   t0 = 游戏深度，t1 = 游戏 motion；u0 = 提取后的深度，u1 = 解码 motion，u2 = reactive（可选）。
 //   b0 只有一份 cbuffer（原 DepthParams / MotionParams 合并）：x=depth_scale，y=flip。
-//   2026-12-04：新增 FFX_MERGED_NO_REACTIVE 宏变体（默认 Fsr2UseReactiveMask=0 时由
+//   2026-12-04：新增 FFX_MERGED_NO_REACTIVE 宏变体（默认 FfxUseReactiveMask=0 时由
 //   FfxBackend 选用），省略 u2 声明与整图写回，避免默认配置每帧白写一张 render 尺寸 UAV。
 //   2026-12-19（XeSS 拖影与角色边缘抖动兼顾）：新增 FFX_MERGED_STENCIL_REACTIVE 宏变体，
 //   额外绑定 t2 stencil（.g = stencil 字节）并改用双阈值速度门控：
 //     · 无深度半透明羽翼/披风（(st & 4)==0）：smoothstep(0.0008, 0.0025, length(mv))；
 //     · 不透明角色（(st & 4)!=0）：smoothstep(0.0045, 0.0120, length(mv))；
 //   两者作为 out_reactive = c.b * mv_gate 输出，静止/待机保留完整时间抗锯齿，高速转动抑制拖影。
-//   不定义该宏时产物与改动前逐字一致（NgxBackend 与开启 reactive 的 Ffx12 非过滤变体共用）。
-// 为什么只合并"默认解码"这一种：Ffx12MotionDecode=0（RAW）与 Ffx12MotionDeadzone=1
+//   不定义该宏时产物与改动前逐字一致（NgxBackend 与开启 reactive 的 FbUpscale 非过滤变体共用）。
+// 为什么只合并"默认解码"这一种：FfxMotionDecode=0（RAW）与 FfxMotionDeadzone=1
 //   是诊断开关，命中时仍走上面两份字符串的两次派发 —— 合并变体只服务于生产默认路径，
 //   这样诊断开关的行为与合并前逐位相同，不会被"顺手"改掉。
 // ★ 公式同源（三处）：本字符串的 depth_scale 乘法、平方解码 `-sign(d)*(4.0*d*d)*g_flip`

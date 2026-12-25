@@ -86,7 +86,7 @@ void set_motion_vectors_jittered(bool jittered);
 // 输入颜色为 HDR（10-bit 线性 HDR 管线）时置 true（FSR2 需按 HDR 处理颜色/曝光）。
 void set_hdr_input(bool hdr);
 // 后端选择（SDS §3.9A.3）：Native = 改造前行为（默认，REQ-04）；Ngx = 走 D3D11 NGX 后端。
-// 由桥的 ini 读取点（FfxBackend 键）设置；NgxBackend.cpp 只读 backend()，不自己存一份。
+// 由桥的 ini 读取点（FbBackend 键）设置；NgxBackend.cpp 只读 backend()，不自己存一份。
 enum class BackendKind { Native, Ngx };
 void set_backend(BackendKind k);
 BackendKind backend();
@@ -100,7 +100,7 @@ void set_auto_exposure(bool auto_exposure);
 void set_non_linear(bool non_linear);
 // 实际用于创建 FFX 上下文的 flags（FFX_UPSCALE_ENABLE_* 位组合）。
 // 存在的意义：日志此前把 flags **硬编码**成 "hdr,deptinv,autoexp" 字符串，与运行时
-// 实际值无关——出厂 ini（Ffx12Hdr=0 / Ffx12NonLinear=0）下会让人误以为 HDR 已启用。
+// 实际值无关——出厂 ini（FfxHdr=0 / FfxNonLinear=0）下会让人误以为 HDR 已启用。
 // 现在日志按这个真值逐位解码输出。
 std::uint32_t create_flags();
 // create_flags() 的可读解码（"hdr,deptinv,..."）与 "0xNNN" 十六进制串。
@@ -116,11 +116,11 @@ bool pq_chain();
 // SDR 旁路时为 false），供日志如实区分 pq_decode->ffx_dispatch->pq_encode 与 direct->ffx_dispatch。
 bool pq_chain_active();
 // 该开关是否**真正接线**（存在对应的 CS 变体），供日志如实标注。
-// 背景：Ffx12MotionDecode 曾经是空开关（g_decode_motion 除赋值外无任何读取点），
+// 背景：FfxMotionDecode 曾经是空开关（g_decode_motion 除赋值外无任何读取点），
 // 日志却只打 0/1，看起来像在生效。
 bool decode_motion_wired();
 // PQ 链开关：默认 true 且仅在真实 HDR10 交换链下启用 GPU ST.2084 PQ↔FP16 线性链；
-// SDR 自动旁路并保持直喂（HDR|NON_LINEAR|AUTO_EXPOSURE 由 Ffx12NonLinear 等独立控制）。
+// SDR 自动旁路并保持直喂（HDR|NON_LINEAR|AUTO_EXPOSURE 由 FfxNonLinear 等独立控制）。
 void set_use_pq_chain(bool use_chain);
 // 交换链 HDR10 状态（2026-12-19）：原神 SDR 与 HDR10 的 pre-FSR2 颜色缓冲同为
 // R10G10B10A2_TYPELESS，不能单凭输入格式触发 PQ↔FP16 链；改由 SetColorSpace1(G2084)
@@ -215,21 +215,21 @@ void set_overlay_callbacks(OverlayCompositeFn composite_fn, OverlayDiscardFn dis
 void set_async_upscale(bool enable);
 bool async_upscale_enabled();
 
-// 2026-12-04（选项 B，Ffx12ComputeQueue，2026-12-19 默认 1）：
+// 2026-12-04（选项 B，FfxComputeQueue，2026-12-19 默认 1）：
 // true = 使用 D3D12_COMMAND_LIST_TYPE_COMPUTE 队列执行 FFX12（创建失败或同步模式下自动回退 DIRECT）；
 // false = 使用 D3D12_COMMAND_LIST_TYPE_DIRECT。
 // RX 9070 XT E1 实测：4.1.2/3.1.6/2.3.4 在 COMPUTE 队列均 diff_pixels=0 且 D3D12 校验 0 错；
-// 异步交叠（Ffx12AsyncUpscale=1）下与 D3D11 ROP/UI 负载并行有硬件 ACE 交叠收益（-0.13 ms/帧），
-// 同步模式（Ffx12AsyncUpscale=0，含 RDNA2）由 init_locked 强制走 DIRECT。
+// 异步交叠（FfxAsyncUpscale=1）下与 D3D11 ROP/UI 负载并行有硬件 ACE 交叠收益（-0.13 ms/帧），
+// 同步模式（FfxAsyncUpscale=0，含 RDNA2）由 init_locked 强制走 DIRECT。
 void set_compute_queue(bool enable);
 // 实际已建队列类型名（"compute" / "direct"），无锁只读（供启动横幅与日志上报）。
 const char *queue_type_name();
-// 2026-12-20（Phase 1：Ffx12D3D12SwapChain 交换链代理）：外部 D3D12 交换链代理在同适配器
+// 2026-12-20（Phase 1：FbD3D12SwapChain 交换链代理）：外部 D3D12 交换链代理在同适配器
 // 创建的 ID3D12Device，供 FfxBackend 直接复用（必须与游戏 D3D11 设备同一 LUID）；
 // 传入 nullptr 取消外部设备。仅保存 AddRef 引用；实际采用在 init_locked 里按 LUID 校验。
 void set_external_d3d12_device(ID3D12Device *device);
 
-// ---- 输入颜色零拷贝（Ffx12ZeroCopy，opt-in，默认 0）----
+// ---- 输入颜色零拷贝（FfxZeroCopy，opt-in，默认 0）----
 // 2026-11-28（Stage 1）：桥在 `ID3D11Device::CreateTexture2D` 钩子里给游戏自己创建的颜色
 // 纹理注入 SHARED|SHARED_NTHANDLE(0x802)；后端在 dispatch 时用同一套 `open_shared_nt`
 // 直接打开它给 D3D12 用，**跳过输入 CopyResource**。只做输入颜色这一条，输出照旧拷贝
@@ -259,17 +259,17 @@ const char *zero_copy_reason();
 // `zc_vendor_gate … inject=off reason=backend|async` 与后续 `ffx12_dispatch` 全程 `zc_in=0 zc_reason=off`；
 // 修复前同一配置会打出一串 `zc_mark`（注入发生）却 `zc_in` 恒 0。
 bool zero_copy_injectable(bool &backend_native, bool &async_overlap);
-// 零拷贝请求位的当前真值（= ini 的 Ffx12ZeroCopy，可能已被门禁关闭）。无锁。
+// 零拷贝请求位的当前真值（= ini 的 FfxZeroCopy，可能已被门禁关闭）。无锁。
 bool zero_copy_requested();
-// ---- 输出零拷贝（Ffx12ZeroCopyOutput，opt-in，默认 0；**依赖 Ffx12ZeroCopy=1**）----
+// ---- 输出零拷贝（FfxZeroCopyOutput，opt-in，默认 0；**依赖 FfxZeroCopy=1**）----
 // 2026-11-28（Stage 2）：桥在创建钩子里给**游戏自己的输出 RT**（23/TYPELESS、display 尺寸、
 // bind 含 RT|SRV，实测 0xA8）注入 SHARED|SHARED_NTHANDLE(0x802)；**不改 BindFlags**（UAV 本来就有），
 // 后端在 dispatch 时打开它、让 FFX 的 UAV 直接写进这张纹理，跳过每帧一次全分辨率 D3D11 CopyResource。
 // 门禁继承输入侧：只有厂商门禁判 allow（NVIDIA/AMD + native + 同步）时桥才注入；判 deny 时桥会把
-// set_zero_copy_output(false) 一并清掉 ⇒ 语义上本键只在 Ffx12ZeroCopy=1 时才有意义。
+// set_zero_copy_output(false) 一并清掉 ⇒ 语义上本键只在 FfxZeroCopy=1 时才有意义。
 // ⚠️ 后端侧实现**绝不取 g_mutex**：dispatch_gpu_shared 已持有它（std::timed_mutex 非递归，再取即自锁）。
 void set_zero_copy_output(bool enable);
-// 请求位当前真值（= ini 的 Ffx12ZeroCopyOutput，可能已被门禁关闭）。无锁。
+// 请求位当前真值（= ini 的 FfxZeroCopyOutput，可能已被门禁关闭）。无锁。
 bool zero_copy_output_requested();
 // 最近一次 dispatch 的输出零拷贝结果（供桥侧低频 ffx12_dispatch 行如实上报）：
 //   last_out 1 = 本帧 FFX 的 UAV 直接写游戏输出纹理（未发输出 CopyResource）

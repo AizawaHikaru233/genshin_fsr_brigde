@@ -85,7 +85,7 @@ namespace d3d12_proxy
         IDXGISwapChain1 **out_real_sc,
         HRESULT *out_hr);
 
-    // 2026-12-20（Stage B）：默认全空 ⇒ 既有 Ffx12D3D12SwapChain=1 路径零变化。
+    // 2026-12-20（Stage B）：默认全空 ⇒ 既有 FbD3D12SwapChain=1 路径零变化。
     struct StreamlineHooks
     {
         void *user = nullptr;

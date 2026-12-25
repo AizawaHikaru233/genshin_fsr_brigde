@@ -76,7 +76,7 @@ void set_cross_key_reuse(bool on);
 // 语义：让 NGX 的 Color 参数直接指向游戏的 in.color（render 尺寸、SRV 位）、Output 参数直接
 //   指向游戏的 in.output_target（display 尺寸、UAV 位），从而省掉每帧两次整纹理 CopyResource
 //   （实机实测中位合计 64.7 µs/帧 = 153 fps 下的 0.99%；输入 13.3 µs @1080p、输出 51.4 µs @4K）。
-// ★ 只在 FfxBackend=ngx 且未 passthrough 时才可能生效：判据里读的是**解析后的**后端
+// ★ 只在 FbBackend=ngx 且未 passthrough 时才可能生效：判据里读的是**解析后的**后端
 //   （ffx::backend()），不是 ini 原文；键=1 但后端=native 时一律退回拷贝。
 // ★ 默认 0 的理由：零拷贝把「游戏的纹理能不能直接喂 NGX」这个**未实机验证过**的前提
 //   （格式/绑定/尺寸/OM 状态全部满足才算）压进了每帧路径，而失败形态是静默错图而不是报错。

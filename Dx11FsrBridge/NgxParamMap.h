@@ -87,7 +87,7 @@ CreateFlagsOutput map_create_flags(const CreateFlagsInput &in);
 // b) Jitter 后处理（归一化 → 像素）
 // ===========================================================================
 // 与重构前 `Dx11FsrBridge.cpp` 里 `try_fb_upscale_draw()` 的 jitter switch **逐字等价**。
-// 模式语义（对应 ini 的 Ffx12JitterMode，默认 3）：
+// 模式语义（对应 ini 的 FbJitterMode，默认 3）：
 //   mode 0: +n·W − 0.5   （旧默认，A/B 保留；= switch 的 default 分支）
 //   mode 1: +n·W         （无 −0.5）
 //   mode 2: raw          （不乘 W；旧实现是 `case 2: break;`，见下）

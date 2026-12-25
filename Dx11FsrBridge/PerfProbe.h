@@ -35,11 +35,11 @@
 //     每帧此类段 ≤ 10 个 ⇒ **< 1 µs/帧**。
 //   - **draw 钩子绝不逐次计时**（每 draw 2×QPC + 4 原子在
 //     80k draw/s 时吃掉 7~8% 帧数 ⇒ 那测的是探针不是代码）。
-//     改为**按 `PerfProbeDrawSample` 抽样**（默认每 32 次测 1 次），并用
+//     改为**按 `FbPerfProbeDrawSample` 抽样**（默认每 32 次测 1 次），并用
 //     `抽到的总时长 × (实际次数 / 抽样次数)` 外推 ⇒ 开销降到 1/32，且 max 仍保留。
 //   - `upscale_dispatch` 与 `interop_*` **不额外取时间**：直接复用 FfxBackend
 //     已有的 `qpc_us()` 分段测量（`add_span_us`）⇒ 这些段零附加开销。
-//   - 日志：**每 `PerfProbeIntervalMs`（默认 1000 ms）两行**，不刷屏：
+//   - 日志：**每 `FbPerfProbeIntervalMs`（默认 1000 ms）两行**，不刷屏：
 //     ① `perf_probe …` 汇总行；② `perf_probe_hist_draw …` **单次调用成本直方图**
 //     （见 `detail::DrawCostHistogram`）。②回答的是①**结构上**回答不了的问题：
 //     "均值是不是被少数巨贵调用带偏的"（B104 实测：逐 draw 的 COM 调用都是纳秒级，
@@ -68,7 +68,7 @@
 //        一旦出现任何一次非 3 的识别成功 ⇒ **一次性单向**停用过滤器并打一行
 //        `draw_entry_filter_disabled reason=non3_identified element_count=N entry=ix|dr`，
 //        之后一律走原路径（**fail-open：只会退回慢路径，不会漏目标**）；
-//     ② **canary（抽样放行）**：过滤器生效时按 `DrawEntryFilterCanary` 抽样放行
+//     ② **canary（抽样放行）**：过滤器生效时按 `FbDrawEntryFilterCanary` 抽样放行
 //        非 3 绘制（默认每 64 个放 1 个）⇒ 保险**可观测**（否则它永远不会被触发，
 //        因为没有非 3 绘制能走到识别成功处 —— 那是"假的安全感"）。
 //   - 状态与区间计数打进两行：汇总行末尾 `entry_filter=on|off|disabled`，
@@ -92,13 +92,13 @@
 //      `n draw_pf=`"的对比，不能直接拿 `drawhook` 当桥的成本。
 //
 // 【ini 键（段位 `[Dx11FsrBridge]`）】
-//   PerfProbe=0              总开关，**默认 0**（关）。非 0 = 开。
-//   PerfProbeIntervalMs=1000 汇总行间隔（毫秒）。0 视为默认。
-//   PerfProbeDrawSample=32   draw/dispatch 钩子的抽样步长（1 = 每次都测）。
-//   ---- 以下两个键属于**正式功能**（`DrawEntryFilter`），与 `PerfProbe` **无关**：
-//        即使 `PerfProbe=0`，入口过滤器照样生效（保险也照样会打告警行）----
-//   DrawEntryFilter=1        入口级过滤开关：1 = 启用（默认）；0 = 关闭，走原路径。
-//   DrawEntryFilterCanary=64 canary 抽样步长：N = 每 N 个非 3 绘制放行 1 个进内省
+//   FbPerfProbe=0              总开关，**默认 0**（关）。非 0 = 开。
+//   FbPerfProbeIntervalMs=1000 汇总行间隔（毫秒）。0 视为默认。
+//   FbPerfProbeDrawSample=32   draw/dispatch 钩子的抽样步长（1 = 每次都测）。
+//   ---- 以下两个键属于**正式功能**（`FbDrawEntryFilter`），与 `FbPerfProbe` **无关**：
+//        即使 `FbPerfProbe=0`，入口过滤器照样生效（保险也照样会打告警行）----
+//   FbDrawEntryFilter=1        入口级过滤开关：1 = 启用（默认）；0 = 关闭，走原路径。
+//   FbDrawEntryFilterCanary=64 canary 抽样步长：N = 每 N 个非 3 绘制放行 1 个进内省
 //                            （保险要能看到非 3 的识别才可能触发）；
 //                            0 = 不放行（完全信任判据）；1 = 全部放行（等价于不过滤）。
 //
@@ -188,8 +188,8 @@ enum class Counter : std::uint32_t
 //   每个阶段计的是"满足前 k 条**纯谓词**的 draw 数"（谓词无副作用、彼此无依赖）
 //   ⇒ 重排判定不改变任何一个阶段的集合 ⇒ 新顺序的漏斗同时就是旧顺序的漏斗。
 //
-// 【口径】纯诊断：不参与 acct、不参与 draw_all/draw_inspect 直方图；跟 `PerfProbe`
-//   总开关（默认关），抽样步长复用 `PerfProbeDrawSample`（**不新增 ini 键**）。
+// 【口径】纯诊断：不参与 acct、不参与 draw_all/draw_inspect 直方图；跟 `FbPerfProbe`
+//   总开关（默认关），抽样步长复用 `FbPerfProbeDrawSample`（**不新增 ini 键**）。
 enum class FunnelStage : std::uint32_t
 {
     entry = 0,        // 进入内省函数（= 被抽样到的调用数）
@@ -234,7 +234,7 @@ enum class FunnelStage : std::uint32_t
 //
 // 【口径 / 纪律】
 //   - 纯诊断：不参与 `acct`、不参与 draw_all/draw_inspect 直方图、**不改变识别集合**；
-//   - 跟 `PerfProbe` 总开关（默认关），**不新增 ini 键**；
+//   - 跟 `FbPerfProbe` 总开关（默认关），**不新增 ini 键**；
 //   - **不抽样**（与漏斗不同）：调用次数本身就是要回答的问题，抽样会把它算错；
 //     每桶只加 2 次 relaxed 原子；探针关时 `DrawShapeMark` 只有一次 relaxed 读；
 //   - 桶**不复位**：形状数量天然有限（实测量级 8~30 且长期稳定），一旦占满就
@@ -426,7 +426,7 @@ struct DrawShapeSlot
 //   ⚠️ 打包值里的元素数在 0xFFFF 处**饱和**（见 `pack_draw_shape`）⇒ 最后一桶
 //   标成 `32768+` 而不是"32768-65535"，不假装知道饱和以上到底是多少。
 //
-// 【口径】与形状表一样：**非抽样**、跟 `PerfProbe` 总开关、不新增 ini 键、
+// 【口径】与形状表一样：**非抽样**、跟 `FbPerfProbe` 总开关、不新增 ini 键、
 //   不参与任何判定（纯计数）。每调用 1 次 relaxed 原子加。
 struct DrawElementHistogram
 {
@@ -1809,8 +1809,8 @@ public:
 //   - 过滤器关闭（ini 关 / 已被自我证伪）：再加 1 次 relaxed 读，**零原子操作**；
 //   - 非 3 且过滤器生效：1 次 relaxed `fetch_add`（canary 序号）。
 //
-// 【与 `PerfProbe` 总开关的关系】
-//   本模块是**正式功能**（默认开），**不跟** `PerfProbe` 开关：即使 `PerfProbe=0`，
+// 【与 `FbPerfProbe` 总开关的关系】
+//   本模块是**正式功能**（默认开），**不跟** `FbPerfProbe` 开关：即使 `FbPerfProbe=0`，
 //   过滤器照样生效、保险照样会打告警行。探针只负责把它的状态与计数**打印出来**。
 // ===========================================================================
 
@@ -1857,7 +1857,7 @@ struct DrawEntryAdmit
 
 namespace detail
 {
-// 过滤器状态。`configured` 来自 ini（`DrawEntryFilter`）；`disabled` 是**自我证伪**的
+// 过滤器状态。`configured` 来自 ini（`FbDrawEntryFilter`）；`disabled` 是**自我证伪**的
 // 一次性闩锁（只由 `note_draw_identified_element_count` 置位，**永不复位**）。
 inline std::atomic_bool g_entry_filter_configured { false };
 inline std::atomic_bool g_entry_filter_disabled { false };
@@ -1905,7 +1905,7 @@ inline std::uint32_t draw_entry_filter_canary_stride()
 
 // 三个状态名（写进日志，让人一眼看出是"关掉"还是"被自我证伪"）：
 //   "on"       = ini 开着且未被证伪（判据在生效）
-//   "off"      = ini 关着（`DrawEntryFilter=0`）
+//   "off"      = ini 关着（`FbDrawEntryFilter=0`）
 //   "disabled" = **被自我证伪**（出现过非 3 的识别成功 ⇒ 已 fail-open 回原路径）
 inline const char *draw_entry_filter_state_name()
 {
@@ -1996,7 +1996,7 @@ inline std::string format_draw_entry_filter_disabled(std::uint32_t element_count
 //   - `element_count == 3`（正常情形）⇒ 立即返回，**零原子操作**；
 //   - `element_count != 3` ⇒ ① 记一笔 `non3_identified`（无论过滤器是否在生效：这是
 //     "判据被证伪"的证据）；② 若过滤器正在生效 ⇒ **一次性**停用它（CAS 单向闩锁）
-//     并立刻经注入的 `sink` 打一行醒目告警（**不依赖 `PerfProbe` 开关**）。
+//     并立刻经注入的 `sink` 打一行醒目告警（**不依赖 `FbPerfProbe` 开关**）。
 inline void note_draw_identified_element_count(std::uint32_t element_count, DrawEntryKind entry,
                                                bool canary = false)
 {

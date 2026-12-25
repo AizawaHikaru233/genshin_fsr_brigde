@@ -13,12 +13,12 @@
 //   2) 调用方传入 allow_readback；为 false（On12 路径）时**直接拒绝并记一次日志**。
 //
 // 全部键都在 [Dx11FsrBridge] 段：
-//   Fsr2InputDump      = 0/1   总开关（默认 0）
-//   Fsr2InputDumpFrames= N     落盘帧数（默认 3）
-//   Fsr2InputDumpDir   = path  输出目录（默认 <模块目录>\fb_input_dump）
-//   Fsr2InputDumpRaw   = 0/1   写 .raw（精确原始数据，供离线统计，默认 1）
-//   Fsr2InputDumpPng   = 0/1   写 .png（可视化，默认 1）
-//   Fsr2InputDumpMaxDim= N     最长边超过 N 时整数抽稀（0=不抽稀，默认 0）
+//   FbInputDump      = 0/1   总开关（默认 0）
+//   FbInputDumpFrames= N     落盘帧数（默认 3）
+//   FbInputDumpDir   = path  输出目录（默认 <模块目录>\fb_input_dump）
+//   FbInputDumpRaw   = 0/1   写 .raw（精确原始数据，供离线统计，默认 1）
+//   FbInputDumpPng   = 0/1   写 .png（可视化，默认 1）
+//   FbInputDumpMaxDim= N     最长边超过 N 时整数抽稀（0=不抽稀，默认 0）
 //
 // 依赖约定：仅 D3D11；不修改任何绑定/状态（只 CopySubresourceRegion 到自己的 staging）。
 #pragma once
@@ -86,9 +86,9 @@ void on_dispatch(ID3D11DeviceContext *ctx, const FrameDesc &desc, bool allow_rea
 //   与 AGENTS.md §二.6「外层调用点与内层必须共用同一谓词」一致。
 //
 // 关闭态：一次 relaxed 原子读即返回（热路径红线）。
-// 实现必须放在 Fsr2InputDump.cpp 的匿名 namespace **之后**
+// 实现必须放在 FbInputDump.cpp 的匿名 namespace **之后**
 //   （要用 namespace 内的 queue_texture / state() / state_mutex() / g_maybe_active，
-//     这些在 .h 里均无声明 —— 符号锚点：grep -n -F 'namespace' Dx11FsrBridge/Fsr2InputDump.cpp）
+//     这些在 .h 里均无声明 —— 符号锚点：grep -n -F 'namespace' Dx11FsrBridge/FbInputDump.cpp）
 void on_dispatch_post(ID3D11DeviceContext *ctx, ID3D11Texture2D *output,
                       bool allow_readback,
                       std::uint64_t frame_index, std::uint64_t instance);

@@ -1963,7 +1963,7 @@ MrtOut main(float4 pos : SV_Position)
 
                     HRESULT hr = E_FAIL;
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
-                    // 2026-12-20（Phase 2A）：若启用 Ffx12FrameGen 且运行时就绪，优先创建官方 FFX FG SwapChain；
+                    // 2026-12-20（Phase 2A）：若启用 FfxFrameGen 且运行时就绪，优先创建官方 FFX FG SwapChain；
                     // 任何失败均 fail-open 回落到 Phase 1 普通 D3D12 Flip SwapChain。
                     // 与 Streamline 互斥：Streamline 模式走上方 m_streamline_mode 分支，不进入本块。
                     if (!m_streamline_mode && m_cb.enable_frame_gen && load_fg_runtime_locked())

@@ -519,7 +519,7 @@ void test_mv_scale()
     }
     std::printf("    compared %d (size,factor,sign) cases\n", compared);
 
-    // 本机默认配置（Ffx12MotionScale=1.0、Fsr2PositiveMotionVectorScale=0、2556x1438）
+    // 本机默认配置（FbMotionScale=1.0、Fsr2PositiveMotionVectorScale=0、2556x1438）
     // 的具体值，人眼可核：(-2556, -1438)。
     {
         MvScaleInput in {};

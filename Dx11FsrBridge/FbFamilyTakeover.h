@@ -85,7 +85,7 @@ std::uint64_t accumulate_cleared_count();
 // 单测（FbFamilyTakeoverTest）逐条钉住这两条 ⇒ 回归不可能再次悄悄发生。
 struct TokenOnlyClaimFacts
 {
-    bool single_instance_takeover = false;  // 单实例接管**生效**（Ffx12SingleInstance=1 或 NGX 后端强制）
+    bool single_instance_takeover = false;  // 单实例接管**生效**（FbSingleInstance=1 或 NGX 后端强制）
     bool second_instance_present = false;   // 当前确有多个**活跃**实例（非粘性，见下）
     // ⚠️ 实机回归（2026-09-28）：`second_instance_present` 早先被实现为**粘性**（"本进程出现过
     // 第二个实例"）。状态槽只增不减、场景/视图切换也不回收 ⇒ 一次为真终生为真 ⇒ 单视图场景下
@@ -238,7 +238,7 @@ inline bool p1_candidate_is_live(const P1LivenessInput &in) noexcept
 // ---------------------------------------------------------------------------
 // 【本批新增 · 问题 A】被选中实例的累积 draw"去向"分类（纯函数 ⇒ 可离线单测）。
 //
-// 为什么需要它：单实例接管（Ffx12SingleInstance=1）下，
+// 为什么需要它：单实例接管（FbSingleInstance=1）下，
 //   · **未选中**那一路的累积 draw 有计数器（`fb_single_instance_passthrough`）；
 //   · 而**被选中**那一路"没进 dispatch"的那些 draw 此前**没有任何计数器**：
 //     · 修复②的多义拒绝（`ffx12_ambiguous_bootstrap`）有计数但口径是"拒绝"；
@@ -324,7 +324,7 @@ InputAliasKind classify_input_alias(const InputAliasFacts &facts);
 // ---------------------------------------------------------------------------
 // 【本批 2026-09-29 · B125】"两路共用同一份 depth/motion"的**分类**（纯函数 ⇒ 可离线单测）。
 //
-// 背景（实机定案 · 左右 1:1 分屏 · `Ffx12SingleInstance=0` · 诊断 DLL 743,936 B）：
+// 背景（实机定案 · 左右 1:1 分屏 · `FbSingleInstance=0` · 诊断 DLL 743,936 B）：
 //   两路各自的累积 draw 现场读数（`ffx12_accum_dest` 的 `in=`）为
 //     甲路 inst=0x293A1B00：color=0xCE9C5AE9B0 depth=0xCE9C5E86F0 motion=0xCE9C5B2D30 out=…
 //     乙路 inst=0x1301EF40：color=0xCE9C5E57F0 depth=0xCE9C5E86F0 motion=0xCE9C5B2D30 out=…

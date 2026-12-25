@@ -460,7 +460,7 @@ void test_synthetic_shader_patch()
     outline_patcher::compute_dxbc_checksum(patched.data(), patched.size(), recomputed);
     CHECK(std::memcmp(patched.data() + 4u, recomputed, 16u) == 0);
 
-    // 仅开启 OutlineZOffsetScale=3.0f（OutlineWidthScale=1.0f）
+    // 仅开启 FbOutlineZOffsetScale=3.0f（FbOutlineWidthScale=1.0f）
     std::vector<std::uint8_t> z_only_patched;
     const auto z_only_res =
         outline_patcher::try_patch_vertex_shader(orig.data(), orig.size(), 1.0f, z_only_patched, z_scale);

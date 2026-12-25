@@ -265,7 +265,7 @@ bool same_feature_input_key(const CreateFeatureInputKey &a, const CreateFeatureI
 // ===========================================================================
 // ---- 以下注释块自 NgxBackend.cpp 原样搬来（2026-12-01），只改三处必假/失实的措辞 ----
 
-// 3.8.3 六档映射。一律返回 PerfQuality 枚举名，不写整数字面量（防 Ffx12CameraNear 式静默失效）。
+// 3.8.3 六档映射。一律返回 PerfQuality 枚举名，不写整数字面量（防 FbCameraNear 式静默失效）。
 // 本机 3840/1920 = 2.0 => 落 MaxPerf。
 // ★ 比较方向**全部**是左开右闭（如 ratio > 1.3f && ratio <= 1.5f）：改任一方向都会让
 //   边界上的分辨率落到相邻档，而这类差异在 4K 下看不出来、在 1080p 下会明显变糊。

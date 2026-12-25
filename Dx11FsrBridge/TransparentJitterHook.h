@@ -22,7 +22,7 @@
 //   本模块原名 `JitterFlagProbe`（"只读观测探针"），但它承担的其实是**修复**：
 //   用户为了关掉诊断而写 `JitterFlagProbe=0` 时，修复会**静默失效**。
 //   ⇒ 现在拆成两层，互不牵连：
-//       ini 键 `TransparentJitter`（默认 **1** = 修复生效；0 = 回到原行为）
+//       ini 键 `FbTransparentJitter`（默认 **1** = 修复生效；0 = 回到原行为）
 //       ⇒ `Config.hook`（是否安装钩子）与 `Config.force`（是否改写真参）
 //   只有测试/诊断才需要"装上钩子但一个字节都不改"（hook=1, force=0）；
 //   生产路径永远是 (hook=1, force=1)，**没有任何诊断键能让修复失效**。
@@ -79,7 +79,7 @@ constexpr std::uint32_t k_scan_window = 0x1000;
 
 struct Config
 {
-    // 是否安装钩子。`TransparentJitter=1` ⇒ true。
+    // 是否安装钩子。`FbTransparentJitter=1` ⇒ true。
     bool hook = false;
     // 是否把实参强制成 true —— **这就是修复本体**。
     //   (hook=1, force=1) = 修复；（hook=1, force=0）= 纯观测（一个字节都不改，仅测试/诊断用）；

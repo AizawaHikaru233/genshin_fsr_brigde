@@ -371,7 +371,7 @@ void run_force_tests()
     CHECK(decide_forwarded_value(true, 0xDEADBEEFCAFEF00Dull) == 1,
           "forward: force=1 时**无论**原值是什么都变成 1");
 
-    // 安装：这就是 `TransparentJitter=1` 走的生产路径（hook=1, force=1）
+    // 安装：这就是 `FbTransparentJitter=1` 走的生产路径（hook=1, force=1）
     reset_lines();
     Config cfg;
     cfg.hook = true;

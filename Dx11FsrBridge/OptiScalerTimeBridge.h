@@ -492,7 +492,7 @@ __declspec(noinline) inline HMODULE module_from_code_address_seh(const void *cod
     return result;
 }
 
-// 查找 OptiScaler 模块：先按标准名；改名代理时从 Ffx12 dispatch 入口地址反查所在模块。
+// 查找 OptiScaler 模块：先按标准名；改名代理时从 FbUpscale dispatch 入口地址反查所在模块。
 inline HMODULE find_optiscaler_module(const void *dispatch_entry, HMODULE sdk_module)
 {
     HMODULE mod = GetModuleHandleW(L"OptiScaler.dll");

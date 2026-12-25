@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """FSR2 输入纹理转储分析（纯标准库，不需要 numpy / PIL）
 
-配套 Dx11FsrBridge 的 `Fsr2InputDump` 诊断开关。用来回答：
+配套 Dx11FsrBridge 的 `FbInputDump` 诊断开关。用来回答：
 
     为什么画面上某一小块区域拿不到时间抗锯齿？
 
@@ -33,7 +33,7 @@ import sys
 RAW_MAGIC = b"FDMP"
 RAW_HEADER_SIZE = 64
 
-# DXGI_FORMAT 子集（与 Fsr2InputDump.cpp 的 bytes_per_pixel / decode_channels 对齐）
+# DXGI_FORMAT 子集（与 FbInputDump.cpp 的 bytes_per_pixel / decode_channels 对齐）
 BPP = {
     2: 16,   # R32G32B32A32_FLOAT
     10: 8,   # R16G16B16A16_FLOAT
@@ -90,7 +90,7 @@ def read_raw(path):
         blob = f.read()
     if len(blob) < RAW_HEADER_SIZE or blob[:4] != RAW_MAGIC:
         raise ValueError("不是 FDMP 转储文件: %s" % path)
-    # 布局（与 Fsr2InputDump.cpp 的 make_raw_header 对齐，已被 C++ 单测固定）：
+    # 布局（与 FbInputDump.cpp 的 make_raw_header 对齐，已被 C++ 单测固定）：
     #   magic(4) version(u32) width(u32) height(u32) dxgi_format(u32) row_pitch(u32) frame(u64)
     _ver, w, h, fmt, pitch, frame = struct.unpack_from("<IIIIIQ", blob, 4)
     return w, h, fmt, pitch, frame, blob[RAW_HEADER_SIZE:]
@@ -375,7 +375,7 @@ def frame_report(frame, metas, results, tiles, lines):
         if sat:
             emit("     ⚠️ reactive(motion 的 B 通道) 在 %d 个分块上饱和 >50%%：" % len(sat))
             emit("        这些区域会被判定为「变化区域」，历史被钳制。")
-            emit("        可试 Fsr2UseReactiveMask=0（默认已是 0）或核对该通道语义。")
+            emit("        可试 FfxUseReactiveMask=0（默认已是 0）或核对该通道语义。")
         else:
             emit("     reactive(B 通道) 未出现饱和分块。")
     emit("")
@@ -421,7 +421,7 @@ def main(argv):
             except ValueError:
                 pass
     if not frames:
-        print("在 %s 里没找到 f*_meta.txt —— 先开启 Fsr2InputDump=1 跑一次游戏。" % dump_dir)
+        print("在 %s 里没找到 f*_meta.txt —— 先开启 FbInputDump=1 跑一次游戏。" % dump_dir)
         return 2
 
     lines = []

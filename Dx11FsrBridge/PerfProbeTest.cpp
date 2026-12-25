@@ -1,4 +1,4 @@
-// PerfProbeTest.cpp — PerfProbe (header-only segmented frame-time probe) unit test.
+// PerfProbeTest.cpp — FbPerfProbe (header-only segmented frame-time probe) unit test.
 //
 // `B1xx` below = the project's internal change-batch numbers (B103..B109); each
 // number's substance is the paragraph that immediately follows it in this file.
@@ -1367,7 +1367,7 @@ void test_draw_shape_mark_is_free_when_disabled()
 // B109: the entry filter's criterion. It reads ONE call argument and nothing else, so it
 // must admit exactly one element count (3 -- the only bucket with hits in the in-game
 // element-count histogram) and reject every other one without any COM call. While the
-// filter is off (ini `DrawEntryFilter=0`) every draw must take the original path and the
+// filter is off (ini `FbDrawEntryFilter=0`) every draw must take the original path and the
 // filter must not touch a single atomic.
 void test_draw_entry_filter_admits_only_three()
 {
@@ -1413,7 +1413,7 @@ void test_draw_entry_filter_admits_only_three()
     }
 
     // Off: the original path, and provably zero bookkeeping (the shipped fallback after the
-    // insurance fires, and the `DrawEntryFilter=0` setting).
+    // insurance fires, and the `FbDrawEntryFilter=0` setting).
     perf_probe::configure_draw_entry_filter(false, 0);
     CHECK(!perf_probe::draw_entry_filter_active(), "entry filter: configured off => not active");
     CHECK(std::strcmp(perf_probe::draw_entry_filter_state_name(), "off") == 0,

@@ -1,6 +1,6 @@
 // GpuBackendPickTest.cpp - unit test for GpuBackendPick.h (no GPU, no game, no D3D).
 //
-// Covers the FfxBackend=auto decision (RTX -> ngx, everything else -> native):
+// Covers the FbBackend=auto decision (RTX -> ngx, everything else -> native):
 //   (1) NVIDIA RTX product names (desktop / laptop / workstation) => true;
 //   (2) NVIDIA non-Tensor lines (GTX / MX) => false, even when the id range overlaps Turing;
 //   (3) non-NVIDIA vendors => false regardless of the description;

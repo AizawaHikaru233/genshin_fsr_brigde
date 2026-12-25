@@ -19,10 +19,10 @@ configure_file(
 # ⚠️⚠️ 宏名**严重误导**（2026-09-27 复核确认）：`EXPERIMENTAL` 听起来像"实验开关、
 #      可以关掉"，但它包的**全是生产主干**：
 #        - `try_fsr2_translation_draw`（draw 翻译派发主链）
-#        - `fsr2_family_skip`（合成族预处理跳过，ini 里 Fsr2FamilySkip 默认 =1）
+#        - `fsr2_family_skip`（合成族预处理跳过，ini 里 FbFamilySkip 默认 =1）
 #        - `Fsr2TranslationMode` 的 mode-2 按需识别路径
-#        - **`TransparentJitter` 的 ini 读取点物理上位于该宏块内（3864…4327 行）**
-#        - 以及整个 FSR2 键组（Ffx12*/Fsr2*/TransparentJitter/DrawEntryFilter/Il2Cpp 钩子…）
+#        - **`FbTransparentJitter` 的 ini 读取点物理上位于该宏块内（3864…4327 行）**
+#        - 以及整个 FSR2 键组（FbUpscale*/Fsr2*/FbTransparentJitter/FbDrawEntryFilter/Il2Cpp 钩子…）
 #      ⇒ **在 Release 里把它置 OFF 会让上面整片静默失效、且没有任何报错** ✗
 #      ⇒ **本开关不是诊断开关**：不要与 `DX11FSRBRIDGE_DIAGNOSTICS` 混淆，
 #        更不要在发布构建里关掉它。如需改名请当作"改构建接口"单独评审（本轮刻意不改名）。
@@ -47,7 +47,7 @@ option(DX11FSRBRIDGE_BUILD_TESTS "Build the SDK-free unit tests (il2cpp callsite
 # ---- 诊断/探针代码开关（2026-09-27）----
 #
 # 目的：把**所有诊断/探针代码**挡在**发布构建之外**：
-#   - `PerfProbe`（分段性能探针，`PerfProbe.h` 约 2000 行 + 散在 5 个文件里的埋点）
+#   - `FbPerfProbe`（分段性能探针，`PerfProbe.h` 约 2000 行 + 散在 5 个文件里的埋点）
 #   - `FbInputDump`（FSR2 输入纹理抓帧）
 #   - 各类 `*Probe*` / `Trace*` / `Dump*`（HDR 探针、像素着色器追踪、纹理创建追踪、
 #     相似度探针、GPU timing、early-output 探针……）
@@ -66,7 +66,7 @@ option(DX11FSRBRIDGE_BUILD_TESTS "Build the SDK-free unit tests (il2cpp callsite
 #    多配置生成器（VS / Xcode）下 `CMAKE_BUILD_TYPE` 为空 ⇒ 请显式传
 #    `-DDX11FSRBRIDGE_DIAGNOSTICS=ON`。
 option(DX11FSRBRIDGE_DIAGNOSTICS
-    "Compile diagnostics/probes (PerfProbe, FbInputDump, *Probe*, Trace*, Dump*) - keep OFF for release" OFF)
+    "Compile diagnostics/probes (FbPerfProbe, FbInputDump, *Probe*, Trace*, Dump*) - keep OFF for release" OFF)
 
 # ---- 诊断：强制 NGX 放手（仅实机取证；默认关，不进发布）----
 option(DX11FSRBRIDGE_FORCE_NGX_RELEASE "Force NGX global release after first successful init (diagnostic only, keep OFF for release)" OFF)
@@ -198,7 +198,7 @@ if(DX11FSRBRIDGE_DIAGNOSTICS_ON)
 endif()
 
 # 侧车 trace 探针：**只在显式打开时**进源列表并定义宏（默认 OFF ⇒ 一行都不编译）。
-# 与 DX11FSRBRIDGE_DIAGNOSTICS 刻意解耦：那个开关带的是 PerfProbe/FbInputDump 那一批，
+# 与 DX11FSRBRIDGE_DIAGNOSTICS 刻意解耦：那个开关带的是 FbPerfProbe/FbInputDump 那一批，
 # 本探针要能单独开关（它写的是进程退出期的落盘证据，与帧内诊断无关）。
 if(DX11FSRBRIDGE_TJ_TRACE_PROBE)
     target_sources(Dx11FsrBridge PRIVATE TjTraceProbe.cpp)
@@ -260,12 +260,12 @@ endif()
 # ⚠️ 默认值必须是 ON（曾经是 OFF，是个静默失效陷阱）：
 # 宏名里的 "EXPERIMENTAL" 已名不副实——它现在包住的是**在用的生产路径**：
 #   - try_fsr2_translation_draw（draw 翻译派发主链）
-#   - fsr2_family_skip（合成族预处理跳过，ini 里 Fsr2FamilySkip 默认 =1）
+#   - fsr2_family_skip（合成族预处理跳过，ini 里 FbFamilySkip 默认 =1）
 #   - Fsr2TranslationMode 的 mode-2 按需识别路径
 #   - 一批 FSR2 内省/统计（format_bytes_per_pixel、translation dispatch 计数等）
 # 仓库里**没有任何构建脚本**传这个宏，此前它只存在于本机 build 目录的 CMakeCache
 # 任何全新 clone / CI / 换机构建都会拿到 OFF → 翻译层整块消失，而 ini 里
-# Fsr2FamilySkip=1 仍在声称"已跳过预处理"——配置与二进制不一致，且无任何报错。
+# FbFamilySkip=1 仍在声称"已跳过预处理"——配置与二进制不一致，且无任何报错。
 
 if(DX11FSRBRIDGE_RELEASE_RUNTIME)
     # Debug 配置（--config Debug）**不**定义正式版过滤宏 → 日志全量输出。
@@ -320,7 +320,7 @@ if(EXISTS "${FFX_FG_INCLUDE_ROOT}/ffx_framegeneration.h" AND
     target_compile_definitions(Dx11FsrBridge PRIVATE DX11FSRBRIDGE_HAS_FFX_FRAMEGEN=1)
     message(STATUS "Dx11FsrBridge: FidelityFX Frame Generation headers found (DX11FSRBRIDGE_HAS_FFX_FRAMEGEN=1)")
 else()
-    message(STATUS "Dx11FsrBridge: FidelityFX Frame Generation headers absent; Ffx12FrameGen will fall back to Phase 1 pass-through")
+    message(STATUS "Dx11FsrBridge: FidelityFX Frame Generation headers absent; FfxFrameGen will fall back to Phase 1 pass-through")
 endif()
 # 生成头变化时重编 .rc，否则改版本号不会反映到产物。
 set_source_files_properties(Dx11FsrBridge.rc PROPERTIES
@@ -615,7 +615,7 @@ fsrbridge_configure_test(OptiScalerTimeBridgeTest)
 target_include_directories(OptiScalerTimeBridgeTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME OptiScalerTimeBridgeTest COMMAND OptiScalerTimeBridgeTest)
 
-# ---- SamplerMipBiasTest：采样器 MipLodBias / ForceAnisotropy 纯函数与运行期 mock COM 回归单测 ----
+# ---- SamplerMipBiasTest：采样器 FbMipLodBias / FbForceAnisotropy 纯函数与运行期 mock COM 回归单测 ----
 # 零 GPU / 零 d3d11.lib / 零 Detours 依赖：用内存 mock ID3D11Device / ID3D11SamplerState 验证完整运行期路径，
 # 在任意构型（含 Release 发布构建）默认编译运行。
 add_executable(SamplerMipBiasTest
@@ -647,7 +647,7 @@ if(DX11FSRBRIDGE_BUILD_TESTS)
     enable_testing()
     add_test(NAME Il2CppCallSiteHookTest COMMAND Il2CppCallSiteHookTest)
 
-    # 透明队列抖动修复（TransparentJitter）：签名定位 + 只读/强制的透传 + 还原纪律
+    # 透明队列抖动修复（FbTransparentJitter）：签名定位 + 只读/强制的透传 + 还原纪律
     # + 日志纪律（钩子逐次调用不打日志）。不需要游戏、不需要 GPU、不链接
     # BridgeLogger（日志走注入的 sink）。
     add_executable(TransparentJitterHookTest
@@ -658,7 +658,7 @@ if(DX11FSRBRIDGE_BUILD_TESTS)
     target_include_directories(TransparentJitterHookTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME TransparentJitterHookTest COMMAND TransparentJitterHookTest)
 
-    # FfxBackend=auto 的型号判据（GpuBackendPick.h，纯 header，零依赖）：
+    # FbBackend=auto 的型号判据（GpuBackendPick.h，纯 header，零依赖）：
     # RTX -> ngx；GTX / MX / 非 NVIDIA -> native；名字认不出关键字时按 device id 兜底
     # （只认 Ampere / Ada / Blackwell，Turing 与 GTX 16 同段故不兜底）。
     # 不需要游戏、不需要 GPU、不链接任何库。
@@ -688,7 +688,7 @@ if(DX11FSRBRIDGE_BUILD_TESTS)
         target_include_directories(FbInputDumpTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
         add_test(NAME FbInputDumpTest COMMAND FbInputDumpTest)
 
-        # 分段性能探针（PerfProbe）：**header-only** ⇒ 本 target 只需这一个 .cpp。
+        # 分段性能探针（FbPerfProbe）：**header-only** ⇒ 本 target 只需这一个 .cpp。
         # 覆盖：关时零开销 / 段累计与 max / 抽样步长 / 计数器 / 帧计数 /
         # 汇总行只打一行且复位 / 汇总不可重入 / 间隔语义。
         add_executable(PerfProbeTest

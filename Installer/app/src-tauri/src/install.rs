@@ -217,7 +217,7 @@ pub fn write_mods_dir(value: &str) -> Result<String, String> {
 /// · `fps_config.json` —— `GamePath` / `DllList`
 ///
 /// 刻意不做的：创建缺失的 ini、复制 ini 模板、写 `ReShadePreset.ini`、
-/// 改 `Ffx12DllPath`（留空=随包默认，属用户语义）与 `mods_dir`（用户选的目录）。
+/// 改 `FfxDllPath`（留空=随包默认，属用户语义）与 `mods_dir`（用户选的目录）。
 /// 返回值是真正被改动的文件（值没变的文件不落盘，也不进这个列表）。
 pub fn repair_paths(
     selected: &[String],
@@ -354,9 +354,9 @@ fn prepare_bridge(settings: &Settings) -> Result<(), String> {
         return Ok(());
     }
     let value = if gpu::has_rdna2() { "0" } else { "1" };
-    ini::set(&path, "Dx11FsrBridge", "Ffx12AsyncUpscale", value)
+    ini::set(&path, "Dx11FsrBridge", "FfxAsyncUpscale", value)
         .map_err(|e| format!("无法写入 Dx11FsrBridge.ini：{e}"))?;
-    ini::set(&path, "Dx11FsrBridge", "Ffx12ComputeQueue", value)
+    ini::set(&path, "Dx11FsrBridge", "FfxComputeQueue", value)
         .map_err(|e| format!("无法写入 Dx11FsrBridge.ini：{e}"))
 }
 
@@ -752,18 +752,18 @@ mod tests {
         let payload = sandbox.root.join("payload");
         let bridge = payload.join("Bridge_v2.4.0").join("Dx11FsrBridge.ini");
         let opti = payload.join("OptiScaler_v0.9.4").join("OptiScaler.ini");
-        fs::write(&bridge, "[Dx11FsrBridge]\nFfx12AsyncUpscale=3\nFfx12ComputeQueue=3\n").unwrap();
+        fs::write(&bridge, "[Dx11FsrBridge]\nFfxAsyncUpscale=3\nFfxComputeQueue=3\n").unwrap();
         fs::write(&opti, "[FSR]\nFsr4Update=false\n[Log]\nLogLevel=7\n").unwrap();
 
         prepare_component_ini("opti", &Settings::default()).unwrap();
 
         assert_eq!(
-            ini::get(&bridge, "Dx11FsrBridge", "Ffx12AsyncUpscale").as_deref(),
+            ini::get(&bridge, "Dx11FsrBridge", "FfxAsyncUpscale").as_deref(),
             Some("3"),
             "只切 OptiScaler ⇒ Bridge 的 ini 不许动"
         );
         assert_eq!(
-            ini::get(&bridge, "Dx11FsrBridge", "Ffx12ComputeQueue").as_deref(),
+            ini::get(&bridge, "Dx11FsrBridge", "FfxComputeQueue").as_deref(),
             Some("3"),
             "只切 OptiScaler ⇒ Bridge 的 ini 不许动"
         );
@@ -782,13 +782,13 @@ mod tests {
             "只切 Bridge ⇒ OptiScaler 的 ini 不许动"
         );
         assert_ne!(
-            ini::get(&bridge, "Dx11FsrBridge", "Ffx12AsyncUpscale").as_deref(),
+            ini::get(&bridge, "Dx11FsrBridge", "FfxAsyncUpscale").as_deref(),
             Some("3")
         );
         assert_eq!(
-            ini::get(&bridge, "Dx11FsrBridge", "Ffx12ComputeQueue").as_deref(),
-            ini::get(&bridge, "Dx11FsrBridge", "Ffx12AsyncUpscale").as_deref(),
-            "切 Bridge 后 Ffx12ComputeQueue 与 Ffx12AsyncUpscale 按同一显卡策略写入"
+            ini::get(&bridge, "Dx11FsrBridge", "FfxComputeQueue").as_deref(),
+            ini::get(&bridge, "Dx11FsrBridge", "FfxAsyncUpscale").as_deref(),
+            "切 Bridge 后 FfxComputeQueue 与 FfxAsyncUpscale 按同一显卡策略写入"
         );
     }
 

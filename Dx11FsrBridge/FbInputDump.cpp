@@ -839,16 +839,16 @@ void configure(const wchar_t *ini_path)
     std::lock_guard<std::mutex> lock(state_mutex());
     State &s = state();
     s.configured = true;
-    s.enabled = GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2InputDump", 0, ini_path) != 0;
+    s.enabled = GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbInputDump", 0, ini_path) != 0;
     s.frames_wanted = static_cast<std::uint32_t>(
-        std::max<UINT>(1u, GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2InputDumpFrames", 3, ini_path)));
+        std::max<UINT>(1u, GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbInputDumpFrames", 3, ini_path)));
     s.max_dim = static_cast<std::uint32_t>(
-        std::max<UINT>(0u, GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2InputDumpMaxDim", 0, ini_path)));
-    s.save_raw = GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2InputDumpRaw", 1, ini_path) != 0;
-    s.save_png = GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2InputDumpPng", 1, ini_path) != 0;
+        std::max<UINT>(0u, GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbInputDumpMaxDim", 0, ini_path)));
+    s.save_raw = GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbInputDumpRaw", 1, ini_path) != 0;
+    s.save_png = GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbInputDumpPng", 1, ini_path) != 0;
 
     wchar_t dir_buf[1024] = {};
-    GetPrivateProfileStringW(L"Dx11FsrBridge", L"Fsr2InputDumpDir", L"", dir_buf,
+    GetPrivateProfileStringW(L"Dx11FsrBridge", L"FbInputDumpDir", L"", dir_buf,
                              static_cast<DWORD>(std::size(dir_buf)), ini_path);
     std::filesystem::path dir;
     if (dir_buf[0] != L'\0')
@@ -867,13 +867,13 @@ void configure(const wchar_t *ini_path)
     // 但那段代码在发布构建里被 #if 编译掉，故这里自成一套。
     s.trigger.frames = s.frames_wanted;
     s.trigger.interval_ms = static_cast<std::uint32_t>(
-        std::max<UINT>(0u, GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2InputDumpIntervalMs", 0,
+        std::max<UINT>(0u, GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbInputDumpIntervalMs", 0,
                                                  ini_path)));
     s.trigger.autostart_sec = static_cast<std::uint32_t>(
-        std::max<UINT>(0u, GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2InputDumpAutoStartSec", 0,
+        std::max<UINT>(0u, GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbInputDumpAutoStartSec", 0,
                                                  ini_path)));
     s.trigger.hotkey = static_cast<std::uint32_t>(
-        std::max<UINT>(0u, GetPrivateProfileIntW(L"Dx11FsrBridge", L"Fsr2InputDumpHotkey", 0,
+        std::max<UINT>(0u, GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbInputDumpHotkey", 0,
                                                  ini_path)));
     // 两个触发都没配 ⇒ 立刻开抓（保持既有行为，避免"配了开关却什么都不抓"）
     s.trigger.require_trigger = (s.trigger.autostart_sec > 0) || (s.trigger.hotkey > 0);
@@ -919,7 +919,7 @@ void on_dispatch(ID3D11DeviceContext *ctx, const FrameDesc &desc, bool allow_rea
             FBINPUTDUMP_LOG(WARN,
                      "fsr2_input_dump refused: D3D11On12 shared-queue path (in-draw CPU readback "
                      "may hang the game). Set Dx11On12=0 to use the native-D3D11 path, or leave "
-                     "Fsr2InputDump=0.");
+                     "FbInputDump=0.");
         }
         return;
     }
@@ -940,7 +940,7 @@ void on_dispatch(ID3D11DeviceContext *ctx, const FrameDesc &desc, bool allow_rea
                      " dir=" + s.dir.string());
     }
 
-    // 轮询热键（对齐 NameplateOverlay / NameplateProbe 的 0x8000 上升沿）：
+    // 轮询热键（对齐 NameplateOverlay / FbNameplateProbe 的 0x8000 上升沿）：
     // GetAsyncKeyState 的 bit0 (& 1) 会被同进程其它轮询调用方（Unity/ReShade/OptiScaler）清空，
     // 导致 F6 按下无响应；改用高位 0x8000 自行维护上一帧按下状态检测上升沿。
     bool hotkey_edge = false;

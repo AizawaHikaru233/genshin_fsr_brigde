@@ -142,7 +142,7 @@ GenshinFSRBridge\
 > 只按本机实际位置校正 OptiScaler 的 `OptiDllPath`、ReShade 的 `AddonPath` / `EffectSearchPaths` /
 > `TextureSearchPaths`（`PresetPath` / `SavePath` 仅在为空时补），以及 `fps_config.json` 的
 > `GamePath` / `DllList`，顺手把已经不存在的条目清掉。
-> **功能键一律不动**：`Ffx12AsyncUpscale`、`Fsr4Update` / `UpscalerIndex` / `Fsr4ForceEnableInt8`
+> **功能键一律不动**：`FfxAsyncUpscale`、`Fsr4Update` / `UpscalerIndex` / `Fsr4ForceEnableInt8`
 > （安装时固定写 `auto`，见下文「FSR4 由谁决定」）/ `FsrNonLinearColorSpace` / `Spoofing.Dxgi` /
 > `Log.*` / `FrameGen.*`、`FPSTarget` / `UseHDR`、
 > 解帧工具的各个开关都保持现状 —— 那些是「安装 / 保存」与「恢复默认设置」的事。
@@ -182,7 +182,7 @@ Windows 的 `curl.exe` 并不保证存在（本机 `System32` 里就没有）。
 - 版本目录名跟模板名不一致时（`Bridge` 目录 vs `Dx11FsrBridge.ini`）打包脚本会另存一份
   `default_config\Bridge.ini`；用户自己加的版本目录（如 `OptiScaler_v0.10.0`）在**第一次切到它时**
   自动留一份 `default_config\<目录名>.ini`，已存在就不动，避免把用户改过的内容当成默认值。
-- 恢复只覆盖 ini，随后立刻重跑一次写入（托管键 `OptiDllPath` / `Ffx12AsyncUpscale` /
+- 恢复只覆盖 ini，随后立刻重跑一次写入（托管键 `OptiDllPath` / `FfxAsyncUpscale` /
   ReShade 的三个搜索路径按当前环境重算）并重写注入链——基线里的路径是打包时的相对布局，
   不能直接留在用户机器上。
 - **`ReShadePreset.ini` 只有这里会覆盖**：安装 / 保存 / 打开安装器 / 切版本 / 包自更新都不碰它
@@ -254,10 +254,10 @@ Windows 的 `curl.exe` 并不保证存在（本机 `System32` 里就没有）。
 - BetterGI：启动选项卡 - 同时启动原神 - 原神安装位置，同样选中 `unlockfps_nc.exe`（英文用本项目的译法）。
 - `state` 字段：`desktopShortcut` / `unlockerDir` / `shortcutName`。
 
-## 超分输入类型（Ffx12Backend）
+## 超分输入类型（FbBackend）
 
 主页「帧率上限」与「安装内容」之间的一行，镜像已安装那份 `payload\Bridge\Dx11FsrBridge.ini` 的
-`[Dx11FsrBridge] Ffx12Backend`，改完立刻写盘（消息 `srInput`，只收 `auto` / `native` / `ngx`）。
+`[Dx11FsrBridge] FbBackend`，改完立刻写盘（消息 `srInput`，只收 `auto` / `native` / `ngx`）。
 
 - **界面名 → 写入值**：`Auto` → `auto`、`FFX` → `native`、`NVNGX` → `ngx`。
   界面上不出现 `native` 这个词：它选的是「超分输入接口由谁提供」，不是选超分算法。

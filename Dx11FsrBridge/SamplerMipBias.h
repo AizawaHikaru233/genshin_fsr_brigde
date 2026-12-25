@@ -1,6 +1,6 @@
 #pragma once
 
-// SamplerMipBias.h —— 自适应负 MipLODBias 与强制各向异性过滤（默认双关：MipLodBias=off / ForceAnisotropy=0）。
+// SamplerMipBias.h —— 自适应负 MipLODBias 与强制各向异性过滤（默认双关：FbMipLodBias=off / FbForceAnisotropy=0）。
 //
 // 为什么需要独立模块：
 //   - 超分（<1.0）下游戏按低渲染分辨率选择贴图 Mip 层，导致地面/服饰/草地偏软；
@@ -61,12 +61,12 @@ struct ClassifyRewriteResult
     D3D11_SAMPLER_DESC desc;
 };
 
-// 解析 MipLodBias 字符串（接受 off / 0 / 0.0 / +0.0 / -0.0 / auto / 严格十进制负浮点数 [-3.0, 0.0)）。
+// 解析 FbMipLodBias 字符串（接受 off / 0 / 0.0 / +0.0 / -0.0 / auto / 严格十进制负浮点数 [-3.0, 0.0)）。
 // 缓冲截断（count >= buf_cap - 1）、空串、正数、超范围、科学计数法、NaN/Inf、尾随垃圾一律返回 ok=false。
 BiasParseResult parse_mip_lod_bias(
     const wchar_t *buf, std::size_t count, std::size_t buf_cap) noexcept;
 
-// 解析 ForceAnisotropy 字符串（严格纯十进制无符号整数：0/1 关闭，2..16 开启）。
+// 解析 FbForceAnisotropy 字符串（严格纯十进制无符号整数：0/1 关闭，2..16 开启）。
 // 不用 GetPrivateProfileIntW，防止 0x/0b/负数回绕与尾随垃圾静默通过。
 AnisoParseResult parse_force_anisotropy(
     const wchar_t *buf, std::size_t count, std::size_t buf_cap) noexcept;

@@ -417,7 +417,7 @@ struct NgxInstance
     //   depth 提取（约 :2312）与独立 motion（约 :2338）**共用**，两者各有独立缓存判据；
     //   于是「写方按自己的缓存跳过上传、读方拿到对方刚写的值」这一同型隐患在那边依然存在
     //   （当前不可达：ffx::set_depth_scale 无调用者 ⇒ 其 g_depth_scale 恒 1.0、与 flip 同值）。
-    //   本条只在 NGX 侧修，Ffx12 侧另记 OPEN-ISSUES。
+    //   本条只在 NGX 侧修，FbUpscale 侧另记 OPEN-ISSUES。
     Microsoft::WRL::ComPtr<ID3D11Buffer> motion_cb;
     float motion_cb_uploaded_flip = std::numeric_limits<float>::quiet_NaN();
 
@@ -2373,7 +2373,7 @@ static bool ensure_init_prepare(InitContext &ctx)
         const ngx_provider_pick::PickOutcome outcome = ngx_provider_pick::pick(pick_mode, probes);
 
         // 决策取证行：把「要什么来源 / 注册表走到哪一档 / 外部有没有命中 / 最终怎么裁决」放在一行。
-        // 为什么值得单独一行：`FfxBackend=ngx` 只说用户要 ngx，provider resolved= 只说最终用了谁，
+        // 为什么值得单独一行：`FbBackend=ngx` 只说用户要 ngx，provider resolved= 只说最终用了谁，
         //   而"为什么没用上外部实现"恰恰要靠**中间这一档**才能回答 —— 那正是这套纯函数抽出来的目的。
         // ★ 频次：每次 ensure_init 一条（首初始化 + 5 秒退避后的重试），不在每帧路径上。
         //   ⚠️ soft_fail 的 12 次重试会各打一条 —— 与既有的 soft_fail 行同频，不额外刷屏。
@@ -2412,7 +2412,7 @@ static bool ensure_init_prepare(InitContext &ctx)
     //   ⇒ 与改动前一样，下面一行 provider resolved= 一定打得出真实的 kind/path。
 
     // ---- 第 3 步收尾：来源取证（Error 级 ⇒ 默认 NgxLogLevel=1 就可见）----
-    // 为什么要单独一行：`FfxBackend=ngx` 只说明"用户要 ngx"，这一行才说明"实际用的是谁"。
+    // 为什么要单独一行：`FbBackend=ngx` 只说明"用户要 ngx"，这一行才说明"实际用的是谁"。
     log_ngx_error(L"ngx_core provider resolved=%s module=%s",
                   ctx.hit.kind, ctx.hit.path.empty() ? L"(unknown)" : ctx.hit.path.c_str());
     // 2026-11-14：同一份事实**另存一份到全局**，供第 10 步的 init 行打印 provider= 字段。
@@ -2984,7 +2984,7 @@ static bool ensure_init(ID3D11Device *dev)
 // ============================================================================
 
 // 3.9.6 唯一的资源参数写法：传 SRV/UAV 会在这里编译失败（无隐式转换），
-// 而不是悄悄落到 void* 重载上（Ffx12CameraNear 那类教训：NGX 参数表里根本没有
+// 而不是悄悄落到 void* 重载上（FbCameraNear 那类教训：NGX 参数表里根本没有
 // FFX12 时代的那些名字，Set 时被静默丢弃，而 Set 返回 void，无从检测）。
 //
 // 2026-11-24（T2a，SDS §2.4）：签名加出参 NgxGuardResult *gr。
@@ -3030,7 +3030,7 @@ static bool resolve_is_hdr(const char **src)
 //   NgxDecisions.h（宿主单测 8 格穷举）。本文件只引用，不再定义 —— 原先那套 enum 已删除
 //   （两份并存 = 两处漂移，正是本次搬家要消除的东西）。
 //   bit0 = IsHDR（resolve_is_hdr 的决策；T-8）/ bit1 = DepthInverted（T-9 接线：不纳入判据则
-//   换 Ffx12DepthInverted 后不会重建 feature）/ bit2 = MVJittered。
+//   换 FbDepthInverted 后不会重建 feature）/ bit2 = MVJittered。
 //
 // M4-a 的热路径取值器：**只算位图，不打日志、不碰 NGX 参数袋**。
 // ★ 为什么不能直接调用 build_create_flags() 来比较：那个函数会打 ngx_hdr_decision（Error 级），
@@ -3751,14 +3751,14 @@ static CreateFeatureInputKey make_feature_input_key(const NgxInstance &inst,
 //   而缓存会带来「指针没变但绑定变了」的静默误判 —— 用 ns 换一个不可复现的错误不划算。
 //   计划原文的缓存优化针对的是**输出保护**，该处已按修订改为每帧无条件执行。
 //
-// ★ 关于 MiscFlags 允许 0x802（计划修订，与 Ffx12ZeroCopy 的交互）：Ffx12ZeroCopy=1 时
+// ★ 关于 MiscFlags 允许 0x802（计划修订，与 FfxZeroCopy 的交互）：FfxZeroCopy=1 时
 //   桥在**创建期**给游戏纹理注入 D3D11_RESOURCE_MISC_SHARED | SHARED_NTHANDLE(= 0x802)，
 //   见 Dx11FsrBridge.cpp 的 zc 注入分支。原判据写「MiscFlags==0」会让「两个键同开」这个
 //   组合一律以 desc 理由拒绝零拷贝。注入只加共享标志、不改 BindFlags、不改内容，而 NGX 作为
 //   **同设备 D3D11 消费者**不需要关心纹理是否 NT 共享 ⇒ 允许 0 或恰好 0x802，其余任何位仍拒绝。
 // ============================================================================
 
-// MiscFlags 判据：只允许 0 或恰好 0x802（理由见上段「与 Ffx12ZeroCopy 的交互」）。
+// MiscFlags 判据：只允许 0 或恰好 0x802（理由见上段「与 FfxZeroCopy 的交互」）。
 // 用「等于」而不是「是子集」：其它任何 MiscFlags（GENERATE_MIPS / TEXTURECUBE / BUFFER …）
 //   都意味着这张纹理不是「普通 2D 单采样 RT」，语义上已经越界，放行只会把问题推到 NGX 内部。
 static bool zc_misc_flags_ok(UINT misc)
@@ -5856,7 +5856,7 @@ static bool sample_1x1_zero(ID3D11DeviceContext *ctx, ID3D11Texture2D *src,
 
 // 第 19 行：Set() 返回 void（nvsdk_ngx_params.h:55-62，物理上无法检测），
 // 所以只能 Get 回读抽检五个可回读项。任一不等（含 Get 本身失败）⇒ 说明 Set 被静默丢弃，
-// 正是 Ffx12CameraNear 教训在 NGX 参数袋上的形态：那些名字在 NGX 参数表里不存在，
+// 正是 FbCameraNear 教训在 NGX 参数袋上的形态：那些名字在 NGX 参数表里不存在，
 // Set 时被静默丢弃（不是拼写错误 —— 名字看起来完全合理，但 NGX 未定义它）
 // ⇒ 打 set_mismatch 并置 g_release_all。
 static void diag_check_create_params(const NgxInstance &inst)

@@ -12,9 +12,9 @@
 
 ---
 
-## 13. `Ffx12ZeroCopy` / `Ffx12ZeroCopyOutput`（输入/输出零拷贝，实验键）只在 NVIDIA / AMD + native 同步路径生效
+## 13. `FfxZeroCopy` / `FfxZeroCopyOutput`（输入/输出零拷贝，实验键）只在 NVIDIA / AMD + native 同步路径生效
 
-**现状**：`Dx11FsrBridge.ini` 的 `[Dx11FsrBridge]` 段提供 `Ffx12ZeroCopy`（输入颜色零拷贝，默认 `0`）与 `Ffx12ZeroCopyOutput`（输出 RT 零拷贝，默认 `0`，依赖 `Ffx12ZeroCopy=1`）。开启且 `Ffx12Backend=native`、`Ffx12AsyncUpscale=0` 时，桥在 `ID3D11Device::CreateTexture2D` 里给候选颜色/输出纹理加 `D3D11_RESOURCE_MISC_SHARED | SHARED_NTHANDLE`（不改 BindFlags），D3D12 侧直接打开共享纹理供 FFX 读输入 / 写输出，跳过每帧对应的 `CopyResource`；深度/运动、NGX 后端、异步模式一律走原路径。输入侧预算为进程生命期最多 16 张 / 256 MiB（张数上限 2026-11-28 由 8 抬到 16，依据见下「已知缺陷」段的 E2 观测）。
+**现状**：`Dx11FsrBridge.ini` 的 `[Dx11FsrBridge]` 段提供 `FfxZeroCopy`（输入颜色零拷贝，默认 `0`）与 `FfxZeroCopyOutput`（输出 RT 零拷贝，默认 `0`，依赖 `FfxZeroCopy=1`）。开启且 `FbBackend=native`、`FfxAsyncUpscale=0` 时，桥在 `ID3D11Device::CreateTexture2D` 里给候选颜色/输出纹理加 `D3D11_RESOURCE_MISC_SHARED | SHARED_NTHANDLE`（不改 BindFlags），D3D12 侧直接打开共享纹理供 FFX 读输入 / 写输出，跳过每帧对应的 `CopyResource`；深度/运动、NGX 后端、异步模式一律走原路径。输入侧预算为进程生命期最多 16 张 / 256 MiB（张数上限 2026-11-28 由 8 抬到 16，依据见下「已知缺陷」段的 E2 观测）。
 
 **厂商门禁（2026-11-28 建立；2026-12-04 扩展至 AMD）**：该键**只在 NVIDIA（`0x10DE`）与 AMD（`0x1002`）上生效**。桥在**首次**纹理创建时按「首个成功路由的适配器厂商」判一次（每进程一次，结论粘滞），其余厂商（含 Intel 与厂商未识别=0）时：不注入共享标志、不下调候选/预算，并同时关掉后端的输入/输出零拷贝请求位 ⇒ 渲染与后端口径都与键=0 相同；日志只留一条 `zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE|0x1002 action=allow|deny zc_req=on|off out_req=on|off backend=native|ngx async=0|1 inject=on|off inject_out=on|off reason=…`。
 
@@ -24,14 +24,14 @@
 
 - **AMD（2026-12-04，AMD Radeon RX 9070 XT，`0x1002` / `0x7550`）**：
   - **E1 离线探针**：输入 `1920×1080` `fmt23` `bind=0x28` `misc=0x802` → D3D12 `OpenSharedHandle` + typed SRV 读 `d11_srv=1 open=1 d12_flags=0x21 diff_bytes=0`（8,294,400 B 全字节一致）；输出 `3840×2160` `fmt23` `bind=0xA8` `misc=0x802` → D3D12 typed UAV 写 → D3D11 读回 `open=1 allow_uav=1 d12_flags=0x25 diff_bytes=0`（33,177,600 B 全字节一致）；同卡 GPU 时间戳测得两路 `CopyResource` 中位数 `8.64 + 25.52 = 34.16 µs/帧`。
-  - **E2 实机**（发布构建 + `Ffx12AsyncUpscale=0` + `Ffx12ZeroCopy=1` + `Ffx12ZeroCopyOutput=1` + `upscale=debug`，约 1.5 分钟 / `19,456` 帧，覆盖 3 个实例、多次场景切换及游戏内渲染精度 `0.5 → 0.2 → 0.5` 切换）：
+  - **E2 实机**（发布构建 + `FfxAsyncUpscale=0` + `FfxZeroCopy=1` + `FfxZeroCopyOutput=1` + `upscale=debug`，约 1.5 分钟 / `19,456` 帧，覆盖 3 个实例、多次场景切换及游戏内渲染精度 `0.5 → 0.2 → 0.5` 切换）：
     - `zc_vendor_gate vendor=0x1002 supported=1 need=0x10DE|0x1002 action=allow zc_req=on out_req=on backend=native async=0 inject=on inject_out=on reason=ok`；
     - 输出零拷贝：27/27（100%）采样行 `zc_out=1 zc_out_reason=ok`，`zc_out_fallback=0`；
     - 输入零拷贝：24/24（100%）`1920×1080` 采样行 `zc_in=1 zc_reason=ok`（首帧 `zc_in_cache=0`，后续 23/23 `zc_in_cache=1`；`zc_mark_of_input` 2→5→6→10→13）；切至 `0.2`（`768×432`，低于 `1280×720` 候选下限）时 3/3 正常回退 `zc_in=0 zc_reason=not_shared` 且 `zc_out=1` 仍生效，切回 `0.5`（`recreates=2`）后立刻恢复 `zc_in=1 zc_in_cache=1 zc_mark_of_input=13`；
     - 全程 0 `[ERROR]`，用户确认画面全程正常、无黑屏/花屏/闪烁；本局 `zc_mark` 累计至 `14 / 16`（未触发耗尽，但也印证频繁切场景/精度会推进静态预算）。
 - **NVIDIA（2026-11-28，RTX 4070 SUPER）**：
 
-- Stage 1（门禁前，3840x2160 全屏）：正向 `zc_mark` 命中 6 张、全部采样派发行 `zc_in=1`（首帧 `zc_in_cache=0`，之后 `=1`）；键 `0` 时纹理创建钩子根本不安装、行为与改动前一致；`async=1` 与 `Ffx12Backend=ngx` 两个负例均 `zc_in=0` 并回退原拷贝。四轮均无错误日志、画面正常。
+- Stage 1（门禁前，3840x2160 全屏）：正向 `zc_mark` 命中 6 张、全部采样派发行 `zc_in=1`（首帧 `zc_in_cache=0`，之后 `=1`）；键 `0` 时纹理创建钩子根本不安装、行为与改动前一致；`async=1` 与 `FbBackend=ngx` 两个负例均 `zc_in=0` 并回退原拷贝。四轮均无错误日志、画面正常。
 - 厂商门禁（2026-11-28，native + 同步 + `upscale=debug`，该轮构建；**旧格式** —— 当前构建的这一行已追加 `backend=`/`async=`/`inject=`/`reason=`）：NVIDIA 正向 `zc_vendor_gate vendor=0x10DE supported=1 need=0x10DE action=allow zc_req=on`（每进程 1 条）、`patches=3`、`zc_mark=8`、19/19 条 `zc_in=1 zc_reason=ok`（首帧 `zc_in_cache=0`）、153 FPS、画面正常；同构建键 `0` 对照：0 条 `zc_vendor_gate`、`patches=2`、`zc_mark=0`、35/35 条 `zc_in=0 zc_reason=off`、0 错误。
 - 门禁的「非 NVIDIA」分支：把厂商常量临时改成 `0x1002` 的一次性试验构建（不入库）在 NVIDIA 机器上跑出 `zc_vendor_gate vendor=0x10DE supported=0 need=0x1002 action=deny zc_req=off`、`patches=3`、`zc_mark=0`、`zc_budget_exhausted=0`、18/18 条 `zc_in=0 zc_reason=off`、0 错误、画面正常 ⇒ 该分支的**行为**已实机证明；但「真实 AMD 驱动上建共享纹理/共享句柄会不会失败」仍未验证（本机无 A 卡）。
 
@@ -54,7 +54,7 @@ zc_budget_exhausted marked=8 reserved=8 reserved_bytes=66355200 skipped=1 limit_
 
 **处置（已实施）**：① **抬上限**：`k_zc_max_textures` 8 → **16**（字节上限保持 256 MiB：1080p 每张 8.29 MB ⇒ 16 张 132.7 MB 由张数先触顶；1440p 渲染 14.06 MB/张时 256 MiB 允许 18 张）。② **不收紧候选**（`BindFlags` 精确相等会冒漏真实输入的风险，后端本就不读 `BindFlags`）；③ 记录真实输入是第几号 mark，`zc_budget_exhausted` 带 `limit=` 四态；④ **弱引用生命周期自动回收（2026-12-04 已实施）**：注入成功后通过 `ID3D11Texture2D::SetPrivateDataInterface` 挂载无锁 `ZcBudgetToken`（不增加纹理强引用；挂接失败时 `disarm()` 安全退回静态占额），当游戏与后端 `release_zc_inputs()` 释放旧纹理、D3D11 销毁纹理对象时自动归还 `g_zc_reserved` / `g_zc_reserved_bytes` 并递增 `g_zc_reclaimed`，使 16 张 / 256 MiB 从「进程静态配额」变为**活跃在位预算**；同时 `zc_register_mark` 改为 32 槽环形覆写，`zc_mark` 改用单调 `g_zc_marked` 保持前 16 条 INFO / 后续 DEBUG 计数闸门。
   - **E1 实证（RX 9070 XT，D3D11+D3D12）**：连续 30 批 × 3 张 = 90 张 1080p `0x802` 共享纹理 + 30 次 D3D12 `OpenSharedHandle` 全部成功，释放后 `reserved=0 bytes=0 reclaimed=90`；同时存活 16 张时第 17 张仍被拦截，释放 1 张后立刻放行。
-  - **E2 实机（2026-12-04，RX 9070 XT，`Ffx12AsyncUpscale=0` + `Ffx12ComputeQueue=1` + `Ffx12ZeroCopy=1` + `Ffx12ZeroCopyOutput=1` + `upscale=debug`）**：经历登录→大世界与 `0.5 → 0.3 → 0.2 → 0.5` 精度切换，观测到活跃预算实时回收且恒等式 `zc_live + zc_reclaimed == zc_mark` 全程成立（`3+0=3` → 切场景 `5+1=6` → 切低精度 `2+4=6` 释放 3 张 → 切回 `0.5` 后 `5+4=9`）；25/25 条 1080p 采样行 `zc_in=1 zc_reason=ok`、30/30 条 `zc_out=1 zc_out_reason=ok`、0 条 `zc_budget_exhausted`、0 `[ERROR]`、画面无异常。
+  - **E2 实机（2026-12-04，RX 9070 XT，`FfxAsyncUpscale=0` + `FfxComputeQueue=1` + `FfxZeroCopy=1` + `FfxZeroCopyOutput=1` + `upscale=debug`）**：经历登录→大世界与 `0.5 → 0.3 → 0.2 → 0.5` 精度切换，观测到活跃预算实时回收且恒等式 `zc_live + zc_reclaimed == zc_mark` 全程成立（`3+0=3` → 切场景 `5+1=6` → 切低精度 `2+4=6` 释放 3 张 → 切回 `0.5` 后 `5+4=9`）；25/25 条 1080p 采样行 `zc_in=1 zc_reason=ok`、30/30 条 `zc_out=1 zc_out_reason=ok`、0 条 `zc_budget_exhausted`、0 `[ERROR]`、画面无异常。
 
 > 原可选修法（备查，已不采用）：① 收紧候选（`BindFlags` 精确等于 `RT|SRV`、排除已知中间 RT）；② dispatch 首次命中时记录“真实输入是第几号 mark”，据此判断 8 张够不够；③ 保留现判据，但把 `zc_budget_exhausted` 提升为可见告警，并在低频行里区分「候选已满」与「非候选」。
 
@@ -68,16 +68,16 @@ zc_budget_exhausted marked=8 reserved=8 reserved_bytes=66355200 skipped=1 limit_
 
 **推进需要什么**：
 
-1. **AMD 长跑与 RDNA2 实测**：在 RDNA2（默认同步模式）或 RDNA4 上以 `Ffx12ZeroCopy=1`、`Ffx12ZeroCopyOutput=1`、`Ffx12AsyncUpscale=0` 跑 10 分钟以上长会话，确认无画面异常与内存/句柄问题；若需放行 Intel（`0x8086`），须先完成 E1 探针 + E2 实机。
+1. **AMD 长跑与 RDNA2 实测**：在 RDNA2（默认同步模式）或 RDNA4 上以 `FfxZeroCopy=1`、`FfxZeroCopyOutput=1`、`FfxAsyncUpscale=0` 跑 10 分钟以上长会话，确认无画面异常与内存/句柄问题；若需放行 Intel（`0x8086`），须先完成 E1 探针 + E2 实机。
    - 失败/回退记录：2026-11-28 12:09 首次以门禁构建进入世界时游戏在 `ReShade64.dll`（RenoDX）崩溃一次（0xC0000005 @0x1311ce，Windows 事件日志 Application Error 12:09:30），随后同构建重跑 3 次均正常（正向 20 条 dispatch / 键=0 17 条 / 0x1002 与最终回归见下），判定为 ReShade/RenoDX 侧偶发、与门禁无因果证据；如再复现需按同样方式记录。
 2. **性能**：用 `DX11FSRBRIDGE_DIAGNOSTICS=OFF` 发布构建（且关闭 `upscale=debug`）+ PresentMon 做键 `0`/`1` 三段 A/B，改善 <1% 就按规范写“未测出收益”。注意 PresentMon 需要管理员权限（非提权运行会以 `failed to start trace session: access denied` 退出）。
 3. **默认开启决策**：活跃预算回收已落地，但跨厂商/长跑与 PresentMon A/B 仍待补齐；若后续决定默认开启，需同时将两键加进 `scripts/Deploy-Bridge.ps1` 的 `$configValues`（当前有意不加：该脚本每次部署都会覆盖 ini，会抹掉用户手改的 opt-in）。
 
 **已修复（2026-11-28）：注入判据现在也看「后端会不会真的用它」**
 
-原先的缺口：键=1 且 `Ffx12Backend=ngx` 或 `Ffx12AsyncUpscale=1` 时，桥仍会给候选纹理加 `0x802`，而后端永远不会用上它（`zero_copy_enabled()` 要求 native + 同步）⇒ 白占 VRAM 与共享句柄。
+原先的缺口：键=1 且 `FbBackend=ngx` 或 `FfxAsyncUpscale=1` 时，桥仍会给候选纹理加 `0x802`，而后端永远不会用上它（`zero_copy_enabled()` 要求 native + 同步）⇒ 白占 VRAM 与共享句柄。
 
-现在的做法：厂商门禁同一处再判一次「后端可注入」（`Ffx12Backend.h` 的 `zero_copy_injectable()`，只读启动期常量、**不取锁**，也不要求 D3D12 设备/队列就绪 —— 纹理创建远早于后端 init，要求就绪会恒 false），注入条件 = **厂商放行 && 后端可注入**（native 且 `Ffx12AsyncUpscale=0`）；只要综合结论是「不注入」，就同时 `set_zero_copy(false)` 关掉后端请求位，桥与后端口径一致。日志行扩展为：
+现在的做法：厂商门禁同一处再判一次「后端可注入」（`FfxBackend.h` 的 `zero_copy_injectable()`，只读启动期常量、**不取锁**，也不要求 D3D12 设备/队列就绪 —— 纹理创建远早于后端 init，要求就绪会恒 false），注入条件 = **厂商放行 && 后端可注入**（native 且 `FfxAsyncUpscale=0`）；只要综合结论是「不注入」，就同时 `set_zero_copy(false)` 关掉后端请求位，桥与后端口径一致。日志行扩展为：
 
 ```
 zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=on|off \
@@ -87,12 +87,12 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 读法：
 
 - `action=` 只表示**厂商门禁**；`inject=` 是「门禁这一层会不会注入」的综合结论 ——**放行 ≠ 一定注入**：放行之后还要过尺寸/格式候选与预算闸门，那两步不进这一行；`reason=` 给不注入的**第一个**原因（优先级 vendor > backend > async，两个条件同时不满足时打 `multiple`）。
-- `zc_req=` 是**门禁判定之前**的请求位快照（= ini 的 `Ffx12ZeroCopy`）。门禁关闭后会调 `set_zero_copy(false)`，若在关之后再读就永远打 `off`、看不出用户其实开了键；要看「现在真的生效吗」请看 `inject=` 与后续 `ffx12_dispatch` 的 `zc_in=` / `zc_reason=`。
-- `Ffx12AsyncUpscale` **默认为 1**（部署脚本只给 RDNA2 写 0）⇒ NVIDIA + 键=1 + 默认配置下会打出 `inject=off reason=async`，**这是设计行为**：要实测零拷贝必须显式设 `Ffx12AsyncUpscale=0`。`Ffx12Backend=ngx` 同理（`reason=backend`）。
+- `zc_req=` 是**门禁判定之前**的请求位快照（= ini 的 `FfxZeroCopy`）。门禁关闭后会调 `set_zero_copy(false)`，若在关之后再读就永远打 `off`、看不出用户其实开了键；要看「现在真的生效吗」请看 `inject=` 与后续 `ffx12_dispatch` 的 `zc_in=` / `zc_reason=`。
+- `FfxAsyncUpscale` **默认为 1**（部署脚本只给 RDNA2 写 0）⇒ NVIDIA + 键=1 + 默认配置下会打出 `inject=off reason=async`，**这是设计行为**：要实测零拷贝必须显式设 `FfxAsyncUpscale=0`。`FbBackend=ngx` 同理（`reason=backend`）。
 - 并发边界：门禁在**首个**键=1 的纹理创建时才判定（此时后端类型/异步模式已定，但同刻可能有别的线程也在建纹理）。判据是**在注入闸门处重新读一次结论**：读到「放行」才注入；读到「未判定」⇒ 按 fail-closed 跳过，并留一行 `zc_gate_loser_skip count=1 note=skipped-before-gate-decided`（每进程最多一行）；读到「拒绝」⇒ 静默跳过（每张纹理都如此，不记录）。该标记与「本次读到未判定、且因此没有注入」严格同源（结论已发布但本次读尚未可见也算此列）。`count=1` 只证明「出现过一次输家」，是字面标记**不是累计计数**（没有累加器，其它输家不再单独记录）。该判定点与候选/预算判定互斥（未定案时根本不进那段，小纹理也会被计入），所以「出现过输家」不代表漏掉一张颜色输入。
 - **实测（2026-11-28 实机，RTX 4070 SUPER，同一构建四轮）**：native + 同步 + 键=1 ⇒ `action=allow zc_req=on backend=native async=0 inject=on reason=ok`、`zc_mark` 6 张、`zc_in=1` 17/17；ngx + 同步 + 键=1 ⇒ `backend=ngx async=0 inject=off reason=backend`、`zc_mark` **0 张**、`zc_in=0 zc_reason=off` 22/22；native + 异步 + 键=1 ⇒ `async=1 inject=off reason=async`、`zc_mark` **0 张**、`zc_in=0 reason=off` 20/20；键=0 ⇒ 门禁行 **0 条**、`patches=2`、`zc_mark` 0 张、`zc_in=0` 22/22。四轮均无本插件 ERROR（ngx 轮另有 25 条 `[ERROR] [upscale] ngx_*`，是该后端既有的日志口径 `log_ngx_error`，与本改动无关）。
 
-**相关代码位置**：`Dx11FsrBridge/Dx11FsrBridge.cpp` 的 `Config::ffx12_zero_copy`、`need_create_texture_hook()`、`zc_input_candidate()`、`hooked_create_texture_2d()`、注入门禁的 `k_zc_vendor_nvidia`/`g_adapter_vendor`/`g_zc_gate_state`（三态常量 `k_zc_gate_undecided`/`k_zc_gate_allow`/`k_zc_gate_deny`）/`g_zc_gate_loser_seen`/`zc_vendor_gate`/`zc_gate_loser_skip` 与 `record_adapter_info()`；`Dx11FsrBridge/Ffx12Backend.h` 的 `zero_copy_injectable()`/`zero_copy_requested()`；`Dx11FsrBridge/Ffx12Backend.cpp` 的 `ZcInput`、`set_zero_copy()`、`zero_copy_enabled()`、dispatch 决策块、`release_zc_inputs()`；`Dx11FsrBridge/Dx11FsrBridge.package.ini` 的 `Ffx12ZeroCopy`。
+**相关代码位置**：`Dx11FsrBridge/Dx11FsrBridge.cpp` 的 `Config::ffx12_zero_copy`、`need_create_texture_hook()`、`zc_input_candidate()`、`hooked_create_texture_2d()`、注入门禁的 `k_zc_vendor_nvidia`/`g_adapter_vendor`/`g_zc_gate_state`（三态常量 `k_zc_gate_undecided`/`k_zc_gate_allow`/`k_zc_gate_deny`）/`g_zc_gate_loser_seen`/`zc_vendor_gate`/`zc_gate_loser_skip` 与 `record_adapter_info()`；`Dx11FsrBridge/FfxBackend.h` 的 `zero_copy_injectable()`/`zero_copy_requested()`；`Dx11FsrBridge/FfxBackend.cpp` 的 `ZcInput`、`set_zero_copy()`、`zero_copy_enabled()`、dispatch 决策块、`release_zc_inputs()`；`Dx11FsrBridge/Dx11FsrBridge.package.ini` 的 `FfxZeroCopy`。
 
 ### 厂商门禁的扩展步骤（面向后续接手者，2026-11-28 补；2026-12-04 更新）
 
@@ -105,7 +105,7 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 3. 不要改 `zero_copy_injectable()`：它判的是「后端类型 + 异步交叠」，与厂商正交。
 4. 不要为放行而放宽 `zc_input_candidate()` / `zc_output_candidate()` 的尺寸/格式判据与张数/字节预算：那些决定「哪些纹理值得共享」，不是「本厂商能否共享」。
 
-**放行后仍然可能不生效**：注入还要求 `Ffx12Backend=native` 且 `Ffx12AsyncUpscale=0`，否则日志给出 `reason=backend` / `reason=async`、`inject=off`。
+**放行后仍然可能不生效**：注入还要求 `FbBackend=native` 且 `FfxAsyncUpscale=0`，否则日志给出 `reason=backend` / `reason=async`、`inject=off`。
 
 **改代码之前必须先拿到目标厂商的证据链**（顺序不可颠倒）：
 
@@ -118,34 +118,34 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 **刻意不做的事**：目前**不**提供 ini 键或环境变量来关闭厂商门禁。理由：该路径的失败形态是黑屏，把开关暴露给用户等于把未验证组合的风险直接下放；实验者要验证，请改上面这一处谓词并自行构建（产物不随包分发）。
 ---
 
-## 18. `Ffx12ComputeQueue`（D3D12 异步计算队列，默认 `1`，RDNA2 与同步模式为 `0`）：RX 9070 XT 实测有效，跨厂商逐代实测仍待补充
+## 18. `FfxComputeQueue`（D3D12 异步计算队列，默认 `1`，RDNA2 与同步模式为 `0`）：RX 9070 XT 实测有效，跨厂商逐代实测仍待补充
 
-**现状**：`Dx11FsrBridge.ini` 的 `[Dx11FsrBridge]` 段提供 `Ffx12ComputeQueue`（2026-12-19 起默认 `1`；RDNA2 及同步模式（`Ffx12AsyncUpscale=0`）为 `0`）。
+**现状**：`Dx11FsrBridge.ini` 的 `[Dx11FsrBridge]` 段提供 `FfxComputeQueue`（2026-12-19 起默认 `1`；RDNA2 及同步模式（`FfxAsyncUpscale=0`）为 `0`）。
 
-- 键=`1`（默认）：在 `Ffx12Backend.cpp` 的 `init_locked()` 中以 `D3D12_COMMAND_LIST_TYPE_COMPUTE` 创建队列与 3 槽命令环（创建失败时自动回退 `DIRECT`）；仅当 `g_async_upscale` 为真时启用（同步模式下自动走 `DIRECT`）。启动横幅打印 `queue=compute`（回退时为 `queue=direct`）。`dispatch_gpu_shared` 内的资源屏障全部为 `COMMON <-> NON_PIXEL_SHADER_RESOURCE / UNORDERED_ACCESS`，与 `COMPUTE` 队列契约兼容。
+- 键=`1`（默认）：在 `FfxBackend.cpp` 的 `init_locked()` 中以 `D3D12_COMMAND_LIST_TYPE_COMPUTE` 创建队列与 3 槽命令环（创建失败时自动回退 `DIRECT`）；仅当 `g_async_upscale` 为真时启用（同步模式下自动走 `DIRECT`）。启动横幅打印 `queue=compute`（回退时为 `queue=direct`）。`dispatch_gpu_shared` 内的资源屏障全部为 `COMMON <-> NON_PIXEL_SHADER_RESOURCE / UNORDERED_ACCESS`，与 `COMPUTE` 队列契约兼容。
 - 键=`0`（RDNA2 / 同步模式 / 手动关闭）：使用 `D3D12_COMMAND_LIST_TYPE_DIRECT`；启动横幅打印 `queue=direct`。
-- **部署与磁盘策略**：`scripts/Deploy-Bridge.ps1` 的 `$configValues` **有意不包含**本键（与 `Ffx12AsyncUpscale` 同理，由安装器按显卡写入：RDNA2→`0`、其余→`1`，避免部署覆盖用户手改）；缺键时代码内部缺省为 `1` 且同步模式自动退回 `DIRECT`。
+- **部署与磁盘策略**：`scripts/Deploy-Bridge.ps1` 的 `$configValues` **有意不包含**本键（与 `FfxAsyncUpscale` 同理，由安装器按显卡写入：RDNA2→`0`、其余→`1`，避免部署覆盖用户手改）；缺键时代码内部缺省为 `1` 且同步模式自动退回 `DIRECT`。
 
 **已实测（2026-12-04，AMD Radeon RX 9070 XT，`0x1002` / `0x7550`）**：
 
 - **E1 离线探针**（实包 `amd_fidelityfx_upscaler_dx12.dll`）：
   - D3D12 Debug Layer 校验：`4.1.2` / `3.1.6` / `2.3.4` 三版本在 `COMPUTE` 队列上均 `init=1 rc=0`、`errors=0 warnings=0`；FSR 4.1.2 4K 输出与 `DIRECT` 逐像素完全一致（`diff_pixels=0`、`max_ch_diff=0`）。
-  - 交叠基准（`/O2`，无 Debug Layer，A/B/B/A）：同步无交叠时 `COMPUTE` 略慢约 70–80 µs（GPU `1264.2 µs` vs `1186.1 µs`）⇒ **仅建议配合 `Ffx12AsyncUpscale=1` 使用**；异步模式下与 `0.733 ms` D3D11 4K alpha-blend ROP/UI 负载并行时，`DIRECT` 几乎串行（`2.010–2.026 ms`），`COMPUTE` 经硬件 ACE 并行降至 `1.874–1.884 ms`（`−0.136 ms/帧`，`−6.8%`）；与 100% 占满 CU/TMU 的重度像素着色器并行时两者持平（差 0.4–0.7%）。
-- **E2 实机**（发布构建 + `Ffx12AsyncUpscale=1` + `Ffx12ComputeQueue=1` + `level=INFO`）：启动横幅命中 `FFX : FSR4.1.2  [OK]  queue=compute`，连续运行 `17,408` 帧（2 个实例、登录→大世界切换）、`ffx_rc=0`、0 `[ERROR]`，用户确认画面全程正常、无异常。
-- **E2 实机 A/B（2026-12-19，RX 9070 XT + OptiScaler v0.9.5 + `OptiScalerTimeBridge`，4K 0.5 HDR10 同点位，无诊断构建）**：`Ffx12ComputeQueue=0` 为 `220 FPS / Upscaler Time 1.28 ms`；`=1`（保持 `Ffx12AsyncUpscale=1`）为 `226 FPS / 1.57 ms`（整帧 `-0.13 ms/帧`，约 +6 FPS；单项变长系 ACE 与 D3D11 渲染争抢资源所致，与离线 E1 `-0.136 ms/帧` 吻合）。
+  - 交叠基准（`/O2`，无 Debug Layer，A/B/B/A）：同步无交叠时 `COMPUTE` 略慢约 70–80 µs（GPU `1264.2 µs` vs `1186.1 µs`）⇒ **仅建议配合 `FfxAsyncUpscale=1` 使用**；异步模式下与 `0.733 ms` D3D11 4K alpha-blend ROP/UI 负载并行时，`DIRECT` 几乎串行（`2.010–2.026 ms`），`COMPUTE` 经硬件 ACE 并行降至 `1.874–1.884 ms`（`−0.136 ms/帧`，`−6.8%`）；与 100% 占满 CU/TMU 的重度像素着色器并行时两者持平（差 0.4–0.7%）。
+- **E2 实机**（发布构建 + `FfxAsyncUpscale=1` + `FfxComputeQueue=1` + `level=INFO`）：启动横幅命中 `FFX : FSR4.1.2  [OK]  queue=compute`，连续运行 `17,408` 帧（2 个实例、登录→大世界切换）、`ffx_rc=0`、0 `[ERROR]`，用户确认画面全程正常、无异常。
+- **E2 实机 A/B（2026-12-19，RX 9070 XT + OptiScaler v0.9.5 + `OptiScalerTimeBridge`，4K 0.5 HDR10 同点位，无诊断构建）**：`FfxComputeQueue=0` 为 `220 FPS / Upscaler Time 1.28 ms`；`=1`（保持 `FfxAsyncUpscale=1`）为 `226 FPS / 1.57 ms`（整帧 `-0.13 ms/帧`，约 +6 FPS；单项变长系 ACE 与 D3D11 渲染争抢资源所致，与离线 E1 `-0.136 ms/帧` 吻合）。
 
 **未验证 / 待办**：
 
 1. **跨厂商与多代 GPU 兼容性**：NVIDIA、Intel Arc 及 AMD RDNA2/RDNA3 尚未逐代实测 `COMPUTE` 队列上的 FFX 派发稳定性与驱动开销（RDNA2 已由安装器/启动器写入 `0` 并在同步模式下自动走 `DIRECT`）。
-2. **与 OptiFG 共存**：尚未在加载 OptiFG 帧生成的组合下实测 `Ffx12ComputeQueue=1`。
+2. **与 OptiFG 共存**：尚未在加载 OptiFG 帧生成的组合下实测 `FfxComputeQueue=1`。
 
-**相关代码位置**：`Dx11FsrBridge/Ffx12Backend.h`（`set_compute_queue` / `queue_type_name`）、`Dx11FsrBridge/Ffx12Backend.cpp`（`g_compute_queue`、`g_queue_type_name`、`init_locked` 队列与命令环创建、`shutdown` / `recover_device_removed_locked` 复位）、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`load_config` 读取点与 `log_focus_block` 横幅）、`Dx11FsrBridge/Dx11FsrBridge.package.ini`。
+**相关代码位置**：`Dx11FsrBridge/FfxBackend.h`（`set_compute_queue` / `queue_type_name`）、`Dx11FsrBridge/FfxBackend.cpp`（`g_compute_queue`、`g_queue_type_name`、`init_locked` 队列与命令环创建、`shutdown` / `recover_device_removed_locked` 复位）、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`load_config` 读取点与 `log_focus_block` 横幅）、`Dx11FsrBridge/Dx11FsrBridge.package.ini`。
 
 ---
 
 ## 19. `NgxReflex` Phase 1（NVIDIA Reflex 低延迟，默认 `on`）：`on` 已通过实机验收；其余分支与延迟/帧率 A/B 未验证
 
-**现状**：`Dx11FsrBridge.ini` 的 `[Dx11FsrBridge]` 段提供 `NgxReflex`（默认 `on`；接受 `off`/`on`/`boost` 与数字 `0`/`1`/`2`，大小写无关）。仅在 `Ffx12Backend=ngx` 且 NVIDIA 显卡时生效（`native` 后端不挂载）：首次 Present 激活后每帧发 `NVIDIA Reflex` PCL 延迟标记 `0..5` 并在 `PRESENT_END` 后调用 `NvAPI_D3D_Sleep`。设备绑定改为通用 `IUnknown`（支持显式 D3D12 设备与 D3D11/D3D12 自动探测）；`nvapi64.dll` 不可用时借用已加载 `fakenvapi.dll`（不卸载借用模块），`GetSleepStatus` 改为可选，激活日志补充 `provider=` 与 `dev=`。冲突判定改为仅在 Streamline（`sl.dlss_g.dll` / `sl.reflex.dll`）存在时输出一次 `ngx_reflex yield reason=...` 并退让（不再因 `OptiScaler.ini` 帧生成/限帧配置主动退让，以便 OptiScaler 转 FSR 等模型识别 Reflex）。`D3D12SwapChainProxy` 非 Streamline 路径在锁外接入 Reflex 帧前/帧后/Resize 回调（RAII 保证异常早退闭合帧且不持锁 Sleep）。任一设备/NVAPI 失败锁存 disabled 并尝试 `SetSleepMode(disable)`，游戏按原路径继续（fail-open）。`NgxReflex=off` 时不安装 Present 钩子、不加载 NVAPI。
+**现状**：`Dx11FsrBridge.ini` 的 `[Dx11FsrBridge]` 段提供 `NgxReflex`（默认 `on`；接受 `off`/`on`/`boost` 与数字 `0`/`1`/`2`，大小写无关）。仅在 `FbBackend=ngx` 且 NVIDIA 显卡时生效（`native` 后端不挂载）：首次 Present 激活后每帧发 `NVIDIA Reflex` PCL 延迟标记 `0..5` 并在 `PRESENT_END` 后调用 `NvAPI_D3D_Sleep`。设备绑定改为通用 `IUnknown`（支持显式 D3D12 设备与 D3D11/D3D12 自动探测）；`nvapi64.dll` 不可用时借用已加载 `fakenvapi.dll`（不卸载借用模块），`GetSleepStatus` 改为可选，激活日志补充 `provider=` 与 `dev=`。冲突判定改为仅在 Streamline（`sl.dlss_g.dll` / `sl.reflex.dll`）存在时输出一次 `ngx_reflex yield reason=...` 并退让（不再因 `OptiScaler.ini` 帧生成/限帧配置主动退让，以便 OptiScaler 转 FSR 等模型识别 Reflex）。`D3D12SwapChainProxy` 非 Streamline 路径在锁外接入 Reflex 帧前/帧后/Resize 回调（RAII 保证异常早退闭合帧且不持锁 Sleep）。任一设备/NVAPI 失败锁存 disabled 并尝试 `SetSleepMode(disable)`，游戏按原路径继续（fail-open）。`NgxReflex=off` 时不安装 Present 钩子、不加载 NVAPI。
 
 **实机验收（2026-12-20，RTX 4070 SUPER，HDR10，发布构建，`NgxReflex=on`）**：用户目视确认「画面没问题」并正常退出。日志：`ngx_core backend=ngx`、`ngx_reflex armed mode=on set_sleep_rc=0 status_rc=0 low_lat=0 vrr=0 cpl_vsync=0`（仅 1 次，位于首个 Present 之前，故 `low_lat=0` 属预期时序）、`present frame=1→17408`、`DISPATCH_OK`×24（`gen=1→16384`）、`ngx_vt_guard armed wrappers=10`；0 `ngx_reflex yield` / 0 `ngx_reflex disabled` / 0 `DISPATCH_FAILED` / 0 `ngx_vt_guard trip|state` / 0 崩溃，`Call QuitApplication` → `OnApplicationQuit` 正常退出。
 
@@ -166,7 +166,7 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 ## 20. `NgxDlssg` Phase 1（NVIDIA DLSS-G 帧生成，opt-in 默认 `off`）：`Ngx12Backend` / Y 翻转 / Preset B / 状态跃迁单帧 `reset` / 真实相机矩阵 / 静态世界运动矢量去量化已落地，剩余评估待办
 
-**现状**：`Dx11FsrBridge.ini` 的 `[Dx11FsrBridge]` 段新增 `NgxDlssg`（默认 `off`；接受 `off`/`0`、`on`/`1`/`2x`、`3x`..`6x`、`dynamic`、`dynamic:<FPS>`（`30..1000`），大小写无关；非法值回退 `off` 并记录 `ngx_dlssg config_warn reason=mode_invalid raw=...`）。仅在 `Ffx12Backend=ngx` 且 NVIDIA RTX 显卡上生效：启动期预检（NGX 后端 / NVIDIA 厂商 / 外部 Streamline 冲突 / 本地 `<BridgeDir>\..\NVIDIA\Streamline\` 下 6 个 DLL 与 `sl.interposer.dll` 版本 `2.14.16.`）通过后，交换链创建改用 D3D12 代理与 Streamline 升级设备/队列/工厂/交换链，超分经 `Ngx12Backend` 共享同一 `ID3D12Device`（绝不回落 D3D11 `NgxBackend`），同步 Present 驱动 DLSS-G（`on`/`1`/`2x` 为 2x 固定倍率，`3x`..`6x` 为固定多帧生成，`dynamic`/`dynamic:<FPS>` 为官方动态多帧生成，均按 `slDLSSGGetState()` 返回的 `numFramesToGenerateMax` / `bIsDynamicMFGSupported` 运行期钳制或回退 2x，设置失败时先安全回退 2x）并让 `NgxReflex` 自动退让（`ngx_reflex yield reason=ngx_dlssg`，由 Streamline `sl.reflex` 接管为固定 `eLowLatency`）。已支持 Depth/MV/HUDLess 垂直翻转（与 `Ngx12Backend` dispatch 融合）、HDR10 与 SDR 交换链的 2D `UIAlpha` 捕获（启用 Preset B / UIR，缺失时自动回退 Preset A）、官方状态跃迁单帧 `reset` 补发与 `DLSSGState` 能力日志、通过语义解析原生相机并向 Streamline 填充真实 `cameraViewToClip` / `clipToCameraView` / `clipToPrevClip` / `prevClipToClip` 与正交归一基向量（含 `Camera-Centred` 双精度重投影、与 `TemporalResetTracker` 同锁同 epoch 的历史守卫及失败 fail-open 回退单位阵）、以及 `ExitProcess` 前按 Streamline 契约执行 `slShutdown`；并对喂给 DLSS-G 的已翻转运动矢量原地派发去量化 CS，用无量化 `R32_FLOAT` 深度经 `clip_to_prev_clip` 重投影得到解析相机运动矢量，仅在差值落在 10-bit 量化误差带内时替换静态世界 MV（动态物体与失败路径 fail-open 保留原值），消除 4K 转动镜头时天空/山体/石板地的等距斜向条纹拉丝。不再读取 `OptiScaler.ini` 做冲突退让（仅按自身 `NgxDlssg` 开关与客观硬件/外部 Streamline 门禁决定挂载，与原生 DLSS-G 游戏行为一致）；若需使用 OptiScaler 自有 OptiFG 或避免 `FGOutput=DLSSG` 双 Streamline 嵌套，由用户手动设为 `NgxDlssg=off`。与上游 `Ffx12FrameGen` 互斥（DLSS-G 优先），任一阶段失败 fail-open 回退原生 D3D11。
+**现状**：`Dx11FsrBridge.ini` 的 `[Dx11FsrBridge]` 段新增 `NgxDlssg`（默认 `off`；接受 `off`/`0`、`on`/`1`/`2x`、`3x`..`6x`、`dynamic`、`dynamic:<FPS>`（`30..1000`），大小写无关；非法值回退 `off` 并记录 `ngx_dlssg config_warn reason=mode_invalid raw=...`）。仅在 `FbBackend=ngx` 且 NVIDIA RTX 显卡上生效：启动期预检（NGX 后端 / NVIDIA 厂商 / 外部 Streamline 冲突 / 本地 `<BridgeDir>\..\NVIDIA\Streamline\` 下 6 个 DLL 与 `sl.interposer.dll` 版本 `2.14.16.`）通过后，交换链创建改用 D3D12 代理与 Streamline 升级设备/队列/工厂/交换链，超分经 `Ngx12Backend` 共享同一 `ID3D12Device`（绝不回落 D3D11 `NgxBackend`），同步 Present 驱动 DLSS-G（`on`/`1`/`2x` 为 2x 固定倍率，`3x`..`6x` 为固定多帧生成，`dynamic`/`dynamic:<FPS>` 为官方动态多帧生成，均按 `slDLSSGGetState()` 返回的 `numFramesToGenerateMax` / `bIsDynamicMFGSupported` 运行期钳制或回退 2x，设置失败时先安全回退 2x）并让 `NgxReflex` 自动退让（`ngx_reflex yield reason=ngx_dlssg`，由 Streamline `sl.reflex` 接管为固定 `eLowLatency`）。已支持 Depth/MV/HUDLess 垂直翻转（与 `Ngx12Backend` dispatch 融合）、HDR10 与 SDR 交换链的 2D `UIAlpha` 捕获（启用 Preset B / UIR，缺失时自动回退 Preset A）、官方状态跃迁单帧 `reset` 补发与 `DLSSGState` 能力日志、通过语义解析原生相机并向 Streamline 填充真实 `cameraViewToClip` / `clipToCameraView` / `clipToPrevClip` / `prevClipToClip` 与正交归一基向量（含 `Camera-Centred` 双精度重投影、与 `TemporalResetTracker` 同锁同 epoch 的历史守卫及失败 fail-open 回退单位阵）、以及 `ExitProcess` 前按 Streamline 契约执行 `slShutdown`；并对喂给 DLSS-G 的已翻转运动矢量原地派发去量化 CS，用无量化 `R32_FLOAT` 深度经 `clip_to_prev_clip` 重投影得到解析相机运动矢量，仅在差值落在 10-bit 量化误差带内时替换静态世界 MV（动态物体与失败路径 fail-open 保留原值），消除 4K 转动镜头时天空/山体/石板地的等距斜向条纹拉丝。不再读取 `OptiScaler.ini` 做冲突退让（仅按自身 `NgxDlssg` 开关与客观硬件/外部 Streamline 门禁决定挂载，与原生 DLSS-G 游戏行为一致）；若需使用 OptiScaler 自有 OptiFG 或避免 `FGOutput=DLSSG` 双 Streamline 嵌套，由用户手动设为 `NgxDlssg=off`。与上游 `FfxFrameGen` 互斥（DLSS-G 优先），任一阶段失败 fail-open 回退原生 D3D11。
 
 **已实机验证（E2，2026-12-20 ~ 2026-12-24，4K 3840x2160）**：
 
@@ -190,7 +190,7 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 **推进需要什么**：1) 单变量评估 `eEnableFullscreenMenuDetection`；2) 如需面向普通用户默认启用，补齐 Streamline 运行时获取分发与外部工具性能 A/B 评估；3) 按需推进上列第 4 项的三项后续优化。
 
-**相关代码位置**：`Dx11FsrBridge/NgxDlssG.h`、`Dx11FsrBridge/NgxDlssG.cpp`、`Dx11FsrBridge/NgxDlssGTest.cpp`、`Dx11FsrBridge/Il2CppCallSiteHook.h`、`Dx11FsrBridge/Il2CppCallSiteHook.cpp`、`Dx11FsrBridge/Il2CppCallSiteHookTest.cpp`、`Dx11FsrBridge/Ffx12Backend.h`、`Dx11FsrBridge/D3D12SwapChainProxy.h`、`Dx11FsrBridge/D3D12SwapChainProxy.cpp`、`Dx11FsrBridge/Ngx12Backend.cpp`、`Dx11FsrBridge/NgxBackend.h`、`Dx11FsrBridge/NgxBackend.cpp`、`Dx11FsrBridge/Ffx12Backend.cpp`、`Dx11FsrBridge/NgxReflex.h`、`Dx11FsrBridge/NgxReflex.cpp`、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`load_config`、`ngx_dlssg_conflict_probe`、`hooked_factory2_create_swap_chain_for_hwnd`、`hooked_draw_indexed`、`hooked_om_set_blend_state`、`hooked_om_set_render_targets*`、`DllMain`）、`Dx11FsrBridge/Dx11FsrBridge.package.ini`、`scripts/Deploy-Bridge.ps1`、`.github/workflows/compile-check.yml`、`.github/workflows/build-release.yml`。
+**相关代码位置**：`Dx11FsrBridge/NgxDlssG.h`、`Dx11FsrBridge/NgxDlssG.cpp`、`Dx11FsrBridge/NgxDlssGTest.cpp`、`Dx11FsrBridge/Il2CppCallSiteHook.h`、`Dx11FsrBridge/Il2CppCallSiteHook.cpp`、`Dx11FsrBridge/Il2CppCallSiteHookTest.cpp`、`Dx11FsrBridge/FfxBackend.h`、`Dx11FsrBridge/D3D12SwapChainProxy.h`、`Dx11FsrBridge/D3D12SwapChainProxy.cpp`、`Dx11FsrBridge/Ngx12Backend.cpp`、`Dx11FsrBridge/NgxBackend.h`、`Dx11FsrBridge/NgxBackend.cpp`、`Dx11FsrBridge/FfxBackend.cpp`、`Dx11FsrBridge/NgxReflex.h`、`Dx11FsrBridge/NgxReflex.cpp`、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`load_config`、`ngx_dlssg_conflict_probe`、`hooked_factory2_create_swap_chain_for_hwnd`、`hooked_draw_indexed`、`hooked_om_set_blend_state`、`hooked_om_set_render_targets*`、`DllMain`）、`Dx11FsrBridge/Dx11FsrBridge.package.ini`、`scripts/Deploy-Bridge.ps1`、`.github/workflows/compile-check.yml`、`.github/workflows/build-release.yml`。
 
 ---
 
@@ -202,7 +202,7 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 **推进需要什么**：B 类方案2 的 UIAlpha 降本已实测并合入；仍缺其它改动各自的 E3 证据（`slDLSSGGetState` 门控、`slDLSSGSetOptions` 脏检查、同帧池快照复用、CS 状态 RAII、P3/P2 融合的单独 GPU 收益）、4K 无诊断长期稳定性与 D3D11 Debug Layer 全程、Nsight Systems 时间线（本机未安装）。
 
-**相关代码位置**：`Dx11FsrBridge/D3D12SwapChainProxy.cpp`、`Dx11FsrBridge/NgxDlssG.cpp`、`Dx11FsrBridge/NgxDlssG.h`、`Dx11FsrBridge/Ngx12Backend.cpp`、`Dx11FsrBridge/NgxShaders.cpp`、`Dx11FsrBridge/Ffx12ShaderSource.h`、`Dx11FsrBridge/Ffx12Backend.cpp`。
+**相关代码位置**：`Dx11FsrBridge/D3D12SwapChainProxy.cpp`、`Dx11FsrBridge/NgxDlssG.cpp`、`Dx11FsrBridge/NgxDlssG.h`、`Dx11FsrBridge/Ngx12Backend.cpp`、`Dx11FsrBridge/NgxShaders.cpp`、`Dx11FsrBridge/FbShaderSource.h`、`Dx11FsrBridge/FfxBackend.cpp`。
 
 ---
 
@@ -226,7 +226,7 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 ## 23. `NgxMvPrecisionUpgrade`（NGX 专用 16-bit MV/RT 池精度升格，opt-in 默认 `0`）：HDR10 + `Ngx12Backend` + DLSS-G 路径已通过 E2，SDR / D3D11 NGX / 关闭分支仍待实机覆盖
 
-**现状**：2026-12-24 落地 NGX 专用 opt-in 配置键 `NgxMvPrecisionUpgrade`（默认 `0` = 关；`[Dx11FsrBridge]` 段内读取；`Dx11FsrBridge/Dx11FsrBridge.package.ini` 第四节 NGX 专用；`scripts/Deploy-Bridge.ps1` 走 `Set-IniValueIfMissing` 在 live ini 与 default_config 双侧补默认 `0`，不覆盖用户手改）。仅在 `DX11FSRBRIDGE_ENABLE_NGX` 编译守卫内生效，且运行期要求 `ffx12::backend() == ffx12::BackendKind::Ngx`（`Ffx12Backend=native` 或非 RTX `auto` 永不升格；`Dx11FsrBridge/Ffx12Backend.cpp` 零改动）。开启时在 `ID3D11Device::CreateTexture2D` 将原神 motion/color 共享池（`DXGI_FORMAT_R10G10B10A2_TYPELESS`、`bind=0x28(SRV|RT)`、`misc=0`、默认 usage、`cpu=0`、1 mip / 1 array / 1 sample、`w>=640 && h>=360`）升格为 `DXGI_FORMAT_R16G16B16A16_UNORM (11)`，通过 `CreateSRV/UAV/RTV` 钩子（vtable 槽位 7/8/9）把 `23/24` 视图重映射为 `11`；`Mv16TrackToken`（`SetPrivateDataInterface` 无锁令牌）随纹理销毁回收 256 槽登记表，满表（`insert` 失败）与创建失败均按原始 `desc` 重建 fail-open。`NgxDlssG` 检测到 `fmt=11` motion 时跳过 10-bit `kDequantMvHlsl`（`ngx_dlssg mv_dequant_skipped reason=mv16_unorm`）。`Ngx12Backend` / `NgxBackend` / `NgxDlssG` 均已适配 `fmt=11`。
+**现状**：2026-12-24 落地 NGX 专用 opt-in 配置键 `NgxMvPrecisionUpgrade`（默认 `0` = 关；`[Dx11FsrBridge]` 段内读取；`Dx11FsrBridge/Dx11FsrBridge.package.ini` 第四节 NGX 专用；`scripts/Deploy-Bridge.ps1` 走 `Set-IniValueIfMissing` 在 live ini 与 default_config 双侧补默认 `0`，不覆盖用户手改）。仅在 `DX11FSRBRIDGE_ENABLE_NGX` 编译守卫内生效，且运行期要求 `ffx12::backend() == ffx12::BackendKind::Ngx`（`FbBackend=native` 或非 RTX `auto` 永不升格；`Dx11FsrBridge/FfxBackend.cpp` 零改动）。开启时在 `ID3D11Device::CreateTexture2D` 将原神 motion/color 共享池（`DXGI_FORMAT_R10G10B10A2_TYPELESS`、`bind=0x28(SRV|RT)`、`misc=0`、默认 usage、`cpu=0`、1 mip / 1 array / 1 sample、`w>=640 && h>=360`）升格为 `DXGI_FORMAT_R16G16B16A16_UNORM (11)`，通过 `CreateSRV/UAV/RTV` 钩子（vtable 槽位 7/8/9）把 `23/24` 视图重映射为 `11`；`Mv16TrackToken`（`SetPrivateDataInterface` 无锁令牌）随纹理销毁回收 256 槽登记表，满表（`insert` 失败）与创建失败均按原始 `desc` 重建 fail-open。`NgxDlssG` 检测到 `fmt=11` motion 时跳过 10-bit `kDequantMvHlsl`（`ngx_dlssg mv_dequant_skipped reason=mv16_unorm`）。`Ngx12Backend` / `NgxBackend` / `NgxDlssG` 均已适配 `fmt=11`。
 
 **已实测（E1 / E2）**：
 - **E1**：六道离线门禁 G1–G6 全绿；`DX11FSRBRIDGE_ENABLE_NGX=OFF` 独立构建 0 错误 / 0 未引用符号告警；`MvPrecisionUpgradeTest` 与 `Ngx12BackendTest` 通过；独立前置审核与独立代码审核均为 `PASS_WITH_NOTES`（`§3.6` 九项全 `PASS`）。
@@ -237,12 +237,12 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 1. **SDR 会话与 D3D11 `NgxBackend` / 纯 DLSS SR 路径未做 E2**：当前 E2 仅覆盖 4K HDR10 + `Ngx12Backend` + DLSS-G 路径；SDR（`NgxPqChain` 自动旁路）与 `NgxDlssg=off`（含 D3D11 `NgxBackend`）仅有 E1 单测/审核覆盖，缺实机 E2。
 2. **`NgxMvPrecisionUpgrade=0` 默认关闭分支回归局未单独跑**：E1 已验证 `=0` 时不挂槽位 `7/8/9`、不进入升格分支；本轮部署测试只跑了 `=1`，缺一局 `=0` 实机回归确认零异常。
 3. **显存成本与长跑稳定性未量化**：4K 下 `fmt=23` (4 B/px) → `fmt=11` (8 B/px) 约增加 ~200 MB 显存（估算，非实测）；未做长会话显存曲线观测，也未做 PresentMon A/B（不得声称帧率收益）。
-4. **已知 MINOR（不阻塞放行）**：三类视图钩子共用 `g_mv16_view_fail_logged` / `g_mv16_unexpected_view_logged` 前 8 条配额；`NgxDlssG` 在 `dispatch_dequant_mv` 门控内每帧调 1 次 `fi->motion->GetDesc(&md)`；诊断构建下极罕见 `tracker_full` 分支未复位 `effective_desc = desc`；`SetPrivateDataInterface` 失败保持 `tracked=1` 时若释放地址被非 `CreateTexture2D` 资源复用并请求 `R10G10B10A2` 视图存在理论误重映射风险；未改动 `Ffx12Backend.cpp` 的 `g_backend` 为非原子既有变量（依赖 `route_from_d3d11_device` 先于 RT 池创建的时序）；`NgxMvPrecisionUpgrade=1` 且 `Ffx12Backend=native` 时仍挂空转钩子（运行期严格拒绝升格）。
+4. **已知 MINOR（不阻塞放行）**：三类视图钩子共用 `g_mv16_view_fail_logged` / `g_mv16_unexpected_view_logged` 前 8 条配额；`NgxDlssG` 在 `dispatch_dequant_mv` 门控内每帧调 1 次 `fi->motion->GetDesc(&md)`；诊断构建下极罕见 `tracker_full` 分支未复位 `effective_desc = desc`；`SetPrivateDataInterface` 失败保持 `tracked=1` 时若释放地址被非 `CreateTexture2D` 资源复用并请求 `R10G10B10A2` 视图存在理论误重映射风险；未改动 `FfxBackend.cpp` 的 `g_backend` 为非原子既有变量（依赖 `route_from_d3d11_device` 先于 RT 池创建的时序）；`NgxMvPrecisionUpgrade=1` 且 `FbBackend=native` 时仍挂空转钩子（运行期严格拒绝升格）。
 
 **推进需要什么**：
 1. 补跑 SDR 会话、纯 DLSS SR（`NgxDlssg=off`，含 D3D11 `NgxBackend`）实机 E2，以及 `NgxMvPrecisionUpgrade=0` 回归局。
 2. 视上述 E2 结果再评估是否将默认值由 `0` 调整为 `1`（需先有 SDR / D3D11 NGX / 长跑与显存观测数据）。
-3. 若后续处理 MINOR，可在不改动 `Ffx12Backend.cpp` 的前提下拆分三类视图的限频日志计数、缓存 motion 格式、诊断分支 `tracker_full` 复位 `effective_desc = desc`。
+3. 若后续处理 MINOR，可在不改动 `FfxBackend.cpp` 的前提下拆分三类视图的限频日志计数、缓存 motion 格式、诊断分支 `tracker_full` 复位 `effective_desc = desc`。
 
 **相关代码位置**：`Dx11FsrBridge/MvPrecisionUpgrade.h`、`Dx11FsrBridge/MvPrecisionUpgradeTest.cpp`、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`mv_precision_tracker`、`Mv16TrackToken`、`hooked_create_texture_2d`、`hooked_create_srv`/`hooked_create_uav`/`hooked_create_rtv`、`need_mv_precision_view_hooks`、`load_config`）、`Dx11FsrBridge/Ngx12Backend.h`、`Dx11FsrBridge/Ngx12Backend.cpp`、`Dx11FsrBridge/Ngx12BackendTest.cpp`、`Dx11FsrBridge/NgxDlssG.cpp`、`Dx11FsrBridge/NgxBackend.cpp`、`Dx11FsrBridge/Dx11FsrBridge.package.ini`、`scripts/Deploy-Bridge.ps1`。
 
@@ -360,15 +360,15 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 - **修两处遗留缺口**：
   1. `Dx11FsrBridge/TransparentJitterHook.cpp`：`frame_provider` 返回 `0`（发布构建 `g_state.frame_index` 恒 0）时与 `provider == nullptr` 同样回退至 `g_calls` 调用计数，消除 `last_frame` 恒为假 `0`；`TransparentJitterHookTest.cpp` 补单测锁定该语义（71/71 通过）。
   2. `Dx11FsrBridge/Dx11FsrBridge.cpp`（`hooked_present`）：`present frame=` 补计数闸门（`frame_index <= 4 || (frame_index % 1024u) == 0`），消除诊断构建开启 Present 钩子时每帧构造字符串并写 INFO 日志（曾 4 分钟产出 35,102 条 / 2.78 MB）。
-- **验证**：三套构型零错误重编并通过全量单测（`ctest` 3/3 + 8/8 + `TransparentJitterHookTest` 71/71 + `Fsr2FamilyTakeoverTest`）。
+- **验证**：三套构型零错误重编并通过全量单测（`ctest` 3/3 + 8/8 + `TransparentJitterHookTest` 71/71 + `FbFamilyTakeoverTest`）。
 
 ### 长期未定案路线问题归档关闭（原 §1，2026-12-04）
 
 **关闭提交**：《docs(open-issues): 归档关闭原 §1 长期未定案路线问题》（`git log --oneline --grep=归档关闭原` 可定位）
 
 **结论**：用户裁决直接关闭，不再投入：
-- **DX11 FSR2 导出层路线**：现行 `Ffx12Backend`（native/ngx）主路线已稳定，不再推进 DX11 FSR2 导出层。
-- **OptiScaler `Dx11wDx12` 帧生成闪退**：已知现象对应 `Ffx12Backend=native` + FFX FG 输入路径；`Ffx12Backend=ngx` + `FGInput=Upscaler` + `FGOutput=DLSSG` + HDR10 已于 2026-11-12 实测数万帧无崩溃，原 FFX 路径闪退不再跟进。
+- **DX11 FSR2 导出层路线**：现行 `FbBackend`（native/ngx）主路线已稳定，不再推进 DX11 FSR2 导出层。
+- **OptiScaler `Dx11wDx12` 帧生成闪退**：已知现象对应 `FbBackend=native` + FFX FG 输入路径；`FbBackend=ngx` + `FGInput=Upscaler` + `FGOutput=DLSSG` + HDR10 已于 2026-11-12 实测数万帧无崩溃，原 FFX 路径闪退不再跟进。
 
 
 ### 代码注释悬空编号清理与 `NgxBackend.cpp` 行号自引用锚点化（原 §2，2026-11-14 / 2026-12-04）
@@ -377,16 +377,16 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 **结论**：
 - **悬空编号清理（2026-11-14/15）**：清理 `NgxBackend.cpp` / `Dx11FsrBridge.cpp` / `NgxBackend.h` 共 27 处旧版 AGENTS 章节引用与未定义审查编号，并在 `NgxBackend.cpp` 文件头为 `SDS` / `T-n` / `E0`–`E3` / `D-n` 补全就地图例（`docs/SDS_NgxBackend.md` 留归档分支不入库，就地图例为永久解法）。
-- **本文件行号自引用锚点化（2026-12-04）**：将 `Dx11FsrBridge/NgxBackend.cpp` 中全部指向本文件自身的 16 处行号自引用（13 处裸 `:NNNN` + 2 处 `NgxInstance:269*` + 1 处 `655-659 行`）统一改为「函数名 + 常量名 / 字段名」稳定锚点（保留上游头与跨文件引用如 `nvsdk_ngx_defs.h:169`、`d3d11.h:8523`、`Ffx12Backend.cpp:*`、`SDS :231`）。
+- **本文件行号自引用锚点化（2026-12-04）**：将 `Dx11FsrBridge/NgxBackend.cpp` 中全部指向本文件自身的 16 处行号自引用（13 处裸 `:NNNN` + 2 处 `NgxInstance:269*` + 1 处 `655-659 行`）统一改为「函数名 + 常量名 / 字段名」稳定锚点（保留上游头与跨文件引用如 `nvsdk_ngx_defs.h:169`、`d3d11.h:8523`、`FfxBackend.cpp:*`、`SDS :231`）。
 - **验证**：纯注释零逻辑改动 —— 剥掉全部注释后逐行比对 `NgxBackend.cpp` 非注释代码行与改前 100% 一致（`3,482 / 3,482` 行、`NON_COMMENT_DIFFS=0`）；三套构型零错误重编并通过全部单测，三套产物 DLL 大小与改前逐字节一致（`748,032 B` / `920,576 B` / `670,720 B`）。
 
-### Ffx12 后端独立 depth 提取与 motion 解码拆分常数缓冲（原 §16，2026-12-04）
+### FbUpscale 后端独立 depth 提取与 motion 解码拆分常数缓冲（原 §16，2026-12-04）
 
 **解决提交**：《fix(ffx12): 独立 depth 提取拆出专属 depth_cb，消除与 motion_cb 共用 b0 隐患》（`git log --oneline --grep=depth_cb` 可定位）
 
-**结论**：在 `Dx11FsrBridge/Ffx12Backend.cpp` 的 `InstanceRes` 中新增独立 16 B 常数缓冲 `depth_cb`（由 `ensure_pool` 创建、`release_instance_res` 释放），退回两次派发的 depth 提取段（`!merged_done && depth_ready`）改写并绑定 `r.depth_cb`（缓存 `cb_uploaded_depth`），`r.motion_cb` 专供独立 motion 解码（缓存 `cb_uploaded_flip`），与 `r.merged_cb` 三者彻底隔离。
+**结论**：在 `Dx11FsrBridge/FfxBackend.cpp` 的 `InstanceRes` 中新增独立 16 B 常数缓冲 `depth_cb`（由 `ensure_pool` 创建、`release_instance_res` 释放），退回两次派发的 depth 提取段（`!merged_done && depth_ready`）改写并绑定 `r.depth_cb`（缓存 `cb_uploaded_depth`），`r.motion_cb` 专供独立 motion 解码（缓存 `cb_uploaded_flip`），与 `r.merged_cb` 三者彻底隔离。
 
-- **E1 离线实测**（真卡 AMD Radeon RX 9070 XT `0x1002`，D3D11 硬件设备，直接 `#include "Ffx12ShaderSource.h"`）：
+- **E1 离线实测**（真卡 AMD Radeon RX 9070 XT `0x1002`，D3D11 硬件设备，直接 `#include "FbShaderSource.h"`）：
   - `D3DReflect` 确认 `DepthParams: g_depth_scale@0`、`MotionParams: g_flip@0`、`MergedParams: g_depth_scale@0 g_flip@4`；
   - 旧单缓冲语义（6 组参数 × 3 帧）：`PASS=8 FAIL=10`，全部 `depth_scale != flip` 用例在第 2/3 帧深度 100% 像素错值；
   - 新双缓冲语义：**`PASS=18 FAIL=0`**，全部 6 组（含 `1/-1`、`2/1`、`0.5/-1`、`1/0`、`3/-1` 及 `1×1`/`17×13`/`33×19`）× 3 帧的 depth / mv / reactive 与合并派发逐位一致。
@@ -528,7 +528,7 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 - **缺陷原状比条目描述的更严重**：不是「缺摘要」，是「有摘要，但内容是错的」。`backend=ngx` 的会话里焦点块照常打印三行，报的却是 AMD 的 FFX SDK 与 `FSR?` —— `ffx12::dispatch()` 在 ngx 模式下同样返回 true（分流后走 `ngx::dispatch`），而块里取的 SDK 路径与 `matched_version_name()` 在 ngx 下从未被赋值 ⇒ 两行都是默认值。读日志的人会据此认定「这局在跑 FSR」，方向正好相反。
 - **四处改动**：
-  ① 焦点块加 `BACKEND :` 行（`native` / `ngx`；`Ffx12Backend=auto` 时带 `auto=… vendor=…` 落位摘要），排在 `GPU :` 之后；取 `ffx12::backend()` 的真值而非 ini 字面量 —— `auto` 时 ini 里写的是 `auto`，实际落位由型号决定。
+  ① 焦点块加 `BACKEND :` 行（`native` / `ngx`；`FbBackend=auto` 时带 `auto=… vendor=…` 落位摘要），排在 `GPU :` 之后；取 `ffx12::backend()` 的真值而非 ini 字面量 —— `auto` 时 ini 里写的是 `auto`，实际落位由型号决定。
   ② `SDK :` → `FFX SDK :`、`FSR :` → `FFX :`；ngx 模式下两行标注 `(unused, backend=ngx)`，不再把未使用的 AMD SDK 与 `FSR?` 当成「这局在用什么」。两处改名与 `BACKEND :` 行**无条件生效**，故 native 也从三行变四行。
   ③ `ngx_core init ok=1` 行追加 `dlss=` / `source=` / `provider=` / `entry=`：`source` 取 `loaded` / `file` / `none`，用来区分「本进程已装载的模块」与「特征目录里的候选文件」；`dlss=` 取**已加载模块**的 FileVersion，模块未加载才退回特征目录里的文件，取不到打 `dlss=?` 而不省略字段（行格式要稳定，便于脚本比对）；`entry=` 是真正被绑上十个 `NVSDK_NGX_D3D11_*` 导出的模块路径，与「从哪条路找来的」`provider=` 是两个不同事实 —— 装外部实现时 `provider=` 常指向它自己，而真正提供入口的是另一份模块。版本与 entry 只在首次初始化成功时读一次、写一次。
   ④ `Dx11FsrBridge/CMakeLists.txt` 链 `version` 库；用直接链接而非 `GetProcAddress`（少一条运行期失败路径，依赖在加载期暴露）。
@@ -539,7 +539,7 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 **实机验证**
 
 - **2026-11-14，两次真实 ngx 会话（注册表 NGX）**：焦点块四行一致 —— `GPU : …` / `BACKEND : ngx` / `FFX SDK : (unused, backend=ngx)` / `FFX : (unused, backend=ngx)`；`ngx_core init ok=1 available=1 rc=0x1 dlss=310.9.16 source=loaded provider=nvidia_registry`。零回归：`create_feature ok=1` 各一次、`DISPATCH_FAILED` 零次。`source=loaded` 有独立价值：它证明版本取自本进程**已装载**的模块，而不是特征目录里的候选文件 —— 两条路可能给出同一版本号，只看数值无法区分。
-- **2026-11-29，native 模式（本条原先唯一未验证项）**：`Ffx12Backend=native` 一局，块输出四行、无 `(unused…)` 标注：
+- **2026-11-29，native 模式（本条原先唯一未验证项）**：`FbBackend=native` 一局，块输出四行、无 `(unused…)` 标注：
 
   ```
     GPU : NVIDIA GeForce RTX 4070 SUPER (vendor=0x10DE)
@@ -689,7 +689,7 @@ create_feature ok=1 preset=0 rc=0x1
 - 画质契约：对方是 OptiScaler 自带的 FSR 2.2.1（D3D11 静态 FFX），**不读** `MV_Scale_X/Y`（按 UV 单位处理运动矢量），`IsHDR` 直接决定它走不走 HDR 分支。注意 `40a6d8e` 的提交说明写过「OptiScaler 会把 IsHDR 改回 1」⇒ 桥把 `NgxHdr` 默认改成 `0` 只覆盖**绕过** OptiScaler 的路径，外部实现路径上的 HDR 判定仍归 OptiScaler 的 ini。
 - 取证行：`ngx_core provider_mode=…`（配置要什么）与 `ngx_core provider resolved=… module=…`（实际用了谁，kind ∈ `nvidia_registry` / `nvngx_load` / `loaded_module`）。
 
-### `Ffx12SingleInstance` 缺省 0 + NGX 后端强制单实例（2026-11-13 复核）
+### `FbSingleInstance` 缺省 0 + NGX 后端强制单实例（2026-11-13 复核）
 
 **~~旧结论（已证伪）~~**：曾记为「`d76a437` 把缺省由 0 改为 1 是有意修正，保留缺省 1，多实例场景无回归」。
 
@@ -701,17 +701,17 @@ create_feature ok=1 preset=0 rc=0x1
 
 **未验证**：NGX 后端多机位场景未实机复测（结论来自代码审计：全局唯一实例 + 逐 key 重建/复位两条路径都不可并发）；FFX 全量接管沿用 `68ed170` 的分屏实测，本次只改缺省值，未重跑。
 
-### `Ffx12Backend=auto` 与 DLSS 运行时（2026-11-13）
+### `FbBackend=auto` 与 DLSS 运行时（2026-11-13）
 
-**解决提交**：`af3f9ad`《feat(ngx): Ffx12Backend 支持 auto，按显卡型号选择后端》、`42020f2`《feat(installer): 新增「超分输入类型」，只装桥时也补 DLSS 运行时》。
+**解决提交**：`af3f9ad`《feat(ngx): FbBackend 支持 auto，按显卡型号选择后端》、`42020f2`《feat(installer): 新增「超分输入类型」，只装桥时也补 DLSS 运行时》。
 
 **结论**：安装路径上「auto 在 RTX 上选中 ngx 却没有运行时」已不存在，auto 正向路径实测通过，随 2.5.0 发版。
 
 - 安装器与桥共用一条判据（`srinput::uses_ngx()`：`ngx`，或 `auto` 且判为 RTX），补文件与选后端不再两套口径；落点两处（桥的特征目录 `payload\Bridge\ngx\` 与 OptiScaler 的组件目录），只下一次网。
 - 主页新增「超分输入类型」行（界面 Auto / FFX / NVNGX ↔ ini `auto` / `native` / `ngx`），选完立刻写回**已安装**的 `Dx11FsrBridge.ini`；`scripts/Deploy-Bridge.ps1` 仍故意不写该键，保留用户原值。
-- 非 RTX 想借外部实现呈现 DLSS 接口时，仍须显式选 NVNGX（写 `Ffx12Backend=ngx`）。
+- 非 RTX 想借外部实现呈现 DLSS 接口时，仍须显式选 NVNGX（写 `FbBackend=ngx`）。
 - 仍然成立的一条（**刻意保留，不算缺陷**）：运行时被手工删掉时，ngx 会 `init ok=0` 并逐帧 fail-open 到游戏原生 FSR2，不会自动改走 native —— 避免出现第二套可用性判据（`AGENTS.md` §五.1）。
-- 已核对 2.5.0 两个归档（`dist\原神解帧FSR插件包_v2.5.0.7z` 与 `dist\github-release\GenshinFSRBridge_v2.5.0.7z`）里的 `payload/Bridge/Dx11FsrBridge.ini`：`Ffx12Backend=auto`、`NgxHdr=0`、`Ffx12SingleInstance=1`。末项是 2.5.0 自带的缺省回归（见本文《`Ffx12SingleInstance` 缺省 0 + NGX 后端强制单实例》一节）：两处当时确实同为 1，但值本身是错的，本轮已恢复 0。
+- 已核对 2.5.0 两个归档（`dist\原神解帧FSR插件包_v2.5.0.7z` 与 `dist\github-release\GenshinFSRBridge_v2.5.0.7z`）里的 `payload/Bridge/Dx11FsrBridge.ini`：`FbBackend=auto`、`NgxHdr=0`、`FbSingleInstance=1`。末项是 2.5.0 自带的缺省回归（见本文《`FbSingleInstance` 缺省 0 + NGX 后端强制单实例》一节）：两处当时确实同为 1，但值本身是错的，本轮已恢复 0。
 
 ### `create_feature` 参数性失败按输入 key 重试（2026-11-13）
 
@@ -889,7 +889,7 @@ create_feature ok=1 preset=0 rc=0x1
 
 - `Dx11FsrBridge/third_party/ngx/` 现有固定 commit（`a291cc7` / DLSS 310.7.0）的 `nvsdk_ngx_defs.h`、`nvsdk_ngx_params.h`、许可原文 `NVIDIA-SDK-LICENSE.txt` 与 `NOTICE.md`（含字节数与 SHA-256 表）。
 - `tools/Fetch-NgxHeaders.ps1` 由「下载器」变成「下载/校验/升级三用」：`-Verify` 只读本地按固定哈希校验（CI 用它，手改头文件会直接失败），`-Update` 只打印新哈希。
-- `build-release.yml` 新增正向断言：打包后按 UTF-16 查 `payload\Bridge\Dx11FsrBridge.dll` 里的 `Ffx12Backend` / `NgxRenderPreset` / `NgxHdr` / `ngx_hdr_decision`，缺任一即让构建失败 —— 以后不可能再静默降级成 NGX OFF。
+- `build-release.yml` 新增正向断言：打包后按 UTF-16 查 `payload\Bridge\Dx11FsrBridge.dll` 里的 `FbBackend` / `NgxRenderPreset` / `NgxHdr` / `ngx_hdr_decision`，缺任一即让构建失败 —— 以后不可能再静默降级成 NGX OFF。
 - 许可文本随包分发：`payload\Bridge\NVIDIA-NGX-SDK-LICENSE.txt`（打包时从 `third_party/ngx/` 复制，缺失即打包失败）。
 
 **残余风险（务必知悉）**：这不是许可合规，只是「先例多、执行风险低」。NVIDIA RTX SDKs License §4.e 禁止使 SDK 受开源许可约束，§2.c 要求以同等保护条款分发，RTX Supplement §1 把授权限定在 NVIDIA GPU 系统；本仓库以 GPL-3.0-or-later 分发含 NGX 代码的二进制因此仍与之冲突，风险落点是编译并分发该二进制的人。
@@ -1060,13 +1060,13 @@ create_feature ok=1 preset=0 rc=0x1
 
 ### 深度格式映射表的两份表差异与未覆盖格式族：决定维持现状（原 §32，2026-12-04）
 
-**解决提交**：无单独提交（决策条目；`NgxDepthSrvFmt.h` 的 9 行表与 `Ffx12Backend.cpp` 的 6 case 均保持原样）。
+**解决提交**：无单独提交（决策条目；`NgxDepthSrvFmt.h` 的 9 行表与 `FfxBackend.cpp` 的 6 case 均保持原样）。
 
 **结论：不扩表、不新开批次、不对齐两份表。** 三条依据：
 
 1. 两份独立实机会话（1006 + 1080 行）里 `47` / `46` / `39` / `56` / `22` 命中**全为 0**；`19` 出现 105 次（全部在 `ngx_in` 的深度槽）、`41` 出现 104 次（全部在 `ffx12_dispatch` 的深度槽 —— 那是静态默认值镜像，不是真实游戏格式）。`47` 的「实测可达」来自 11×3 宿主探针矩阵，不是游戏样本 ⇒ 扩 `47 → 46` 仍缺「真实游戏出现过该格式」这一层证据。
 2. 本条自定的规则是「每一扩一行都要独立取证（探针 + 实机），不许凭族表推测扩」⇒ 拿到游戏侧样本之前不扩。
-3. 两份表**结构本就不同**（`Ffx12Backend.cpp` 的 `GetDesc` 在重建判据内、且该 TU 没有限频日志基建），不能共用一张表 ⇒「不一致」不是缺陷，不需要对齐。
+3. 两份表**结构本就不同**（`FfxBackend.cpp` 的 `GetDesc` 在重建判据内、且该 TU 没有限频日志基建），不能共用一张表 ⇒「不一致」不是缺陷，不需要对齐。
 
 **已写清的关键事实（避免后来人重新推导）**：`X24_TYPELESS_G8_UINT`(47) 是 `SRV`-only 可达资源（`DS` / `DS|SRV` 都 FAILED、纯 `SRV` OK），当前落 `default` 得到 `R32_FLOAT` 视图 ⇒ 实测 `E_INVALIDARG`（异族）⇒ 必失败；它的正确映射是 **`47 → R24_UNORM_X8_TYPELESS`(46)**。`R32_TYPELESS`(39) 落 `default` 得 `R32_FLOAT` 与 39 同族 ⇒ 碰巧正确，无需登记。`R32_FLOAT`(41) / `R16_UNORM`(56) / `X32_TYPELESS_G8X24_UINT`(22) 未取证（41 保底同族 = 正确；56 / 22 保底异族 = 必失败）。
 
@@ -1081,7 +1081,7 @@ create_feature ok=1 preset=0 rc=0x1
 **为什么不选选项 ①（把整条日志搬进 ffx12 路径）**：那会改变 ngx 会话的日志行序列，需要重采全部基线，收益（少一行日志）远小于风险；选项 ② 只改一行内容，行数与出现时机都不变。
 
 **原文两处事实需更正**：
-1. 原文写「`g_input_*_fmt` 的全部写点都在 `Ffx12Backend::ensure_pool()` 里」—— 实际是**两处**：`ensure_pool()` 内一处与 `dispatch_gpu_shared()` 内一处；两处都在 `ffx12::dispatch` 的 ngx 分流早退之后，故「ngx 下是初值镜像」的结论不变。
+1. 原文写「`g_input_*_fmt` 的全部写点都在 `FbBackend::ensure_pool()` 里」—— 实际是**两处**：`ensure_pool()` 内一处与 `dispatch_gpu_shared()` 内一处；两处都在 `ffx12::dispatch` 的 ngx 分流早退之后，故「ngx 下是初值镜像」的结论不变。
 2. 原文写「唯一可信的格式观测源是 `ngx_in` 行的 `fmt=`」—— 该行只有 color / depth / motion **三个**槽位，**output 格式没有观测源**（真要看输出格式只能另加日志，本批不做）。
 
 **验证（E2 实机，冷启动会话）**：
@@ -1099,12 +1099,12 @@ create_feature ok=1 preset=0 rc=0x1
 
 **解决提交**：《refactor(ngx): 深度 t0 视图的 desc 改为身份变化时才取》（`git log --oneline --grep="深度 t0 视图的 desc"` 可定位）
 
-**结论**：`ensure_depth_src_srv` 原先每帧无条件 `GetDesc`（一次虚调用 + 一整份 `D3D11_TEXTURE2D_DESC` 拷贝），而 `ensure_motion_src_srv` 与 `Ffx12Backend` 的同类实现都只在纹理身份变化时取。本次对齐：`GetDesc`、尺寸缓存、格式映射与 unmapped 日志整体移入重建分支；重建分支入口先把 `depth_src_w/h` 置 0（照 `Ffx12Backend` 的既有写法）。缓存命中路径不再有任何 D3D 调用。
+**结论**：`ensure_depth_src_srv` 原先每帧无条件 `GetDesc`（一次虚调用 + 一整份 `D3D11_TEXTURE2D_DESC` 拷贝），而 `ensure_motion_src_srv` 与 `FbBackend` 的同类实现都只在纹理身份变化时取。本次对齐：`GetDesc`、尺寸缓存、格式映射与 unmapped 日志整体移入重建分支；重建分支入口先把 `depth_src_w/h` 置 0（照 `FbBackend` 的既有写法）。缓存命中路径不再有任何 D3D 调用。
 
 **判据前提**：同一 `ID3D11Texture2D` 对象 ⇒ 同一份 desc —— 依据 D3D11 API 契约（资源创建后 `Width/Height/Format` 不可变，无 resize 接口；`ResizeBuffers` 只作用于 swapchain 后备缓冲且会重建资源对象）。
 
 **验证（E1）**：六道门全绿；diff 逐行核对缓存命中路径无 `GetDesc` / `CreateShaderResourceView`。
 
-**验证（E2，实机）**：`Ffx12Backend=ngx`、发布构建、`NgxLogLevel=1` 单局。`ngx_core create_feature ok=1`；深度相关失败行为 0 条（`depth_srv_fail` / `depth_srv_fmt_unmapped` / `depth_srv_skip` 均未出现）；NGX 标记的种类与条数与改动前同一配置的对照运行**完全一致**（`ngx_core`×24、`ngx_hdr_decision`×1、`ngx_inst`×1、`ngx_vt_guard`×1、`ngx_zero_copy`×3）；无崩溃标记，画面正常渲染。
+**验证（E2，实机）**：`FbBackend=ngx`、发布构建、`NgxLogLevel=1` 单局。`ngx_core create_feature ok=1`；深度相关失败行为 0 条（`depth_srv_fail` / `depth_srv_fmt_unmapped` / `depth_srv_skip` 均未出现）；NGX 标记的种类与条数与改动前同一配置的对照运行**完全一致**（`ngx_core`×24、`ngx_hdr_decision`×1、`ngx_inst`×1、`ngx_vt_guard`×1、`ngx_zero_copy`×3）；无崩溃标记，画面正常渲染。
 
-**已知未验证 / 遗留**：① 帧成本收益**无法测量**（本机 PresentMon 非管理员运行直接 exit=1、ETW 采集需管理员权限，且 §二.5 禁止在每帧路径加计时探针）——本改动只声称「每帧少一次虚调用与一次结构拷贝」这一代码层面可数的事实。② `depth_srv_fmt_unmapped` 日志节奏由「每帧（限流后）」变为「每次重建一次」；格式是纹理属性而非每帧事实，每次重建记一次足够定位。③ 地址复用（游戏释放纹理、新纹理落在同一地址、裸指针比对假命中）为**既有风险**，与 `ensure_motion_src_srv` / `Ffx12Backend` 暴露面一致，根治需引用计数或代次计数，另立项。
+**已知未验证 / 遗留**：① 帧成本收益**无法测量**（本机 PresentMon 非管理员运行直接 exit=1、ETW 采集需管理员权限，且 §二.5 禁止在每帧路径加计时探针）——本改动只声称「每帧少一次虚调用与一次结构拷贝」这一代码层面可数的事实。② `depth_srv_fmt_unmapped` 日志节奏由「每帧（限流后）」变为「每次重建一次」；格式是纹理属性而非每帧事实，每次重建记一次足够定位。③ 地址复用（游戏释放纹理、新纹理落在同一地址、裸指针比对假命中）为**既有风险**，与 `ensure_motion_src_srv` / `FbBackend` 暴露面一致，根治需引用计数或代次计数，另立项。

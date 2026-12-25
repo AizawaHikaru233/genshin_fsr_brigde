@@ -162,7 +162,7 @@ int main()
             TokenOnlyClaimFacts f = baseline();
             f.single_instance_takeover = false;
             expect(!p1_refuse_token_only_claim(f),
-                   "full takeover (Ffx12SingleInstance=0) never refuses");
+                   "full takeover (FbSingleInstance=0) never refuses");
             f = baseline();
             f.second_instance_present = false;
             expect(!p1_refuse_token_only_claim(f), "single instance never refuses");
@@ -510,7 +510,7 @@ int main()
     }
 
     // ---- 13. 【本批 2026-09-29 · B125】分屏：**depth/motion 共用**与**抖动冻结**的判定 ----
-    // 实机形态（`Ffx12SingleInstance=0` · 两路都在派发 · 32 秒 16 行 × 2 实例）：
+    // 实机形态（`FbSingleInstance=0` · 两路都在派发 · 32 秒 16 行 × 2 实例）：
     //   甲 in=0xCE9C5AE9B0/0xCE9C5E86F0/0xCE9C5B2D30/…  乙 in=0xCE9C5E57F0/0xCE9C5E86F0/0xCE9C5B2D30/…
     //   ⇒ color / out 各不同；**depth 与 motion 是同一份**。
     // 本节钉住两件事（**只钉判据，不改任何决策**）：

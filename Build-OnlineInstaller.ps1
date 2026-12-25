@@ -815,7 +815,7 @@ function Prepare-FpsStage {
     # OptiScaler 自带的 FFX 运行时不再覆盖：自 0.9.5 起上游随包的副本与 payload\AMD 的 AMD 官方基线
     # 逐字节相同（4.1.2.4555），保留上游原件即可；两者一旦不同源，Assert-ManifestMatchesStagedFiles
     # 对 payload\OptiScaler 的 SHA-256 断言会失败关闭。
-    # 桥默认 FSR SDK 路径（Ffx12DllPath 留空时使用 payload\AMD\）。
+    # 桥默认 FSR SDK 路径（FfxDllPath 留空时使用 payload\AMD\）。
     Copy-Item -LiteralPath $ffxDll -Destination (Join-Path $stageAmd 'amd_fidelityfx_upscaler_dx12.dll') -Force
     # AMD FFX12 SDK license（FSR4 = FFX API 2.x，从 OptiScaler\Licenses 复制）。
     Copy-Item -LiteralPath (Join-Path $optiRuntime 'Licenses\FidelityFX_v2_LICENSE.md') -Destination (Join-Path $stageAmd 'FidelityFX_v2_LICENSE.md') -Force

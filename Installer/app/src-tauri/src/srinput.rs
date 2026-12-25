@@ -1,6 +1,6 @@
-//! 主页「超分输入类型」：只镜像已安装那份 `Dx11FsrBridge.ini` 的 `Ffx12Backend`。
+//! 主页「超分输入类型」：只镜像已安装那份 `Dx11FsrBridge.ini` 的 `FbBackend`。
 //!
-//! 判据完全跟随桥（`Dx11FsrBridge.cpp` 里 Ffx12Backend 的读取点）：只认精确小写的
+//! 判据完全跟随桥（`Dx11FsrBridge.cpp` 里 FbBackend 的读取点）：只认精确小写的
 //! `auto` / `native` / `ngx`；缺键 = `auto`；其它任何值（空、大写、拼错）桥会回退
 //! `native` 并告警 `backend_invalid`。界面只做「读现值 / 写合法值」，不替桥判定，
 //! 也不改桥的行为。显示名与后端值的对应：Auto -> auto、FFX -> native、NVNGX -> ngx。
@@ -13,7 +13,7 @@ use crate::pkg;
 use crate::settings::Settings;
 
 const SECTION: &str = "Dx11FsrBridge";
-const KEY: &str = "Ffx12Backend";
+const KEY: &str = "FbBackend";
 
 /// 桥认识的后端值，顺序即界面顺序。
 pub const VALUES: [&str; 3] = ["auto", "native", "ngx"];

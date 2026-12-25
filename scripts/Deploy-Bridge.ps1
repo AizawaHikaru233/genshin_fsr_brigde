@@ -33,7 +33,7 @@ $routes = @()
 # [Dx11FsrBridge] 段逐键一致**（改模板时同步改这里）。
 #
 # 为什么"全量写"而不是只挑几个关键键：本项目踩过多次"键不存在 ⇒ 依赖代码内建
-# 缺省 ⇒ 缺省值一变无人察觉"的坑（RenderScaleMenu 曾整段消失、TransparentJitter
+# 缺省 ⇒ 缺省值一变无人察觉"的坑（RenderScaleMenu 曾整段消失、FbTransparentJitter
 # 的旧键曾让修复静默失效）。逐键显式写入后，部署结果与发布模板逐字对齐。
 #
 # ⚠️ 诊断键（性能探针 / FSR2 输入纹理转储 / 逐 draw 与纹理追踪 / 着色器 dump 等）
@@ -41,16 +41,16 @@ $routes = @()
 #    Diagnostic keys are excluded from the release build - do not add them back here.
 #
 # ⚠️ 以下**故意不写进 `$configValues`** 的例外：
-#    · Ffx12AsyncUpscale / Ffx12ComputeQueue —— 由安装器按显卡自动写入（RDNA2→0、其他→1），
-#      本脚本写死 1 会与它的按显卡判定打架；缺键时代码缺省分别为 1 / 1，且同步模式下 Ffx12ComputeQueue 自动走 DIRECT；
-#    · Ffx12DllPath     —— 路径键：留空即"随包 payload\AMD 的 SDK"，本脚本不覆盖
+#    · FfxAsyncUpscale / FfxComputeQueue —— 由安装器按显卡自动写入（RDNA2→0、其他→1），
+#      本脚本写死 1 会与它的按显卡判定打架；缺键时代码缺省分别为 1 / 1，且同步模式下 FfxComputeQueue 自动走 DIRECT；
+#    · FfxDllPath     —— 路径键：留空即"随包 payload\AMD 的 SDK"，本脚本不覆盖
 #      用户自定义路径；
-#    · Ffx12Backend     —— **部署脚本不得静默改写用户已选的后端**（auto / native / ngx 三种都算）。
+#    · FbBackend     —— **部署脚本不得静默改写用户已选的后端**（auto / native / ngx 三种都算）。
 #      本脚本每次部署都跑，若在这里写死任何一个值，都会把用户手改的选择清掉，
 #      而后端写错是**静默**的（回落到 native 只是性能/画质变化，不会崩、不会报错）。
 #      缺键时走代码内建缺省——与发布模板同为 auto（load_config 的 lpDefault=L"auto"），
 #      所以不写这个键也天然安全，用户手改的值也就保得住。
-#    · Ffx12SingleInstance —— 发布模板缺省 0=全部接管（FFX 后端多机位/分屏场景的正确值），
+#    · FbSingleInstance —— 发布模板缺省 0=全部接管（FFX 后端多机位/分屏场景的正确值），
 #      NGX 后端在代码里无视该键、一律按 1 处理。本脚本每次部署都跑，写死任一个值都会盖掉
 #      用户的手改；缺键时走代码内建缺省（同为 0，load_config 的 lpDefault=0），故不写也安全。
 #    · NgxRefuseUnsupported —— 实验 opt-in 键：写死 0 会在每次部署时把用户手改的 1 重置，
@@ -64,74 +64,72 @@ $routes = @()
 $configValues = [ordered]@{
     # ---- 1. 核心功能 / Core features ----
     'Enabled'                   = '1'
-    'Ffx12'                     = '1'   # 代码内建缺省是 0 ⇒ 必须显式写 1（删掉 = 静默关闭）
-    'Ffx12Version'              = 'ffx12-fsr4.x'
+    'FbUpscale'                     = '1'   # 代码内建缺省是 0 ⇒ 必须显式写 1（删掉 = 静默关闭）
+    'FfxVersion'              = 'ffx-fsr4.x'
     'RenderScaleMenu'           = '1'   # 渲染精度 hook 总开关；显式写入避免"键不存在→依赖缺省"
     'RenderScaleCapUnlock'      = '1'   # 解除 >2560x1440 显示器强制锁 1.0 渲染精度的上限（默认 1=开）
-    # ---- 2. 透明队列抖动修复（正式功能，默认开）/ TransparentJitter ----
+    # ---- 2. 透明队列抖动修复（正式功能，默认开）/ FbTransparentJitter ----
     # 旧键 JitterFlag* 系列（Probe / Force / ProbeFrames / Hotkey）**已从源码移除**：
     # 正式版 DLL 里连键名都不存在，写进 ini **没有任何效果**，也不会再打印迁移告警。
     # 移除原因：命名像"只读诊断探针"，实际承担修复（用户为了关诊断写 Probe=0 会让修复
-    # **静默失效**），且其热键在游戏里被吃掉。迁移目标就是下面的 TransparentJitter。
-    'TransparentJitter'         = '1'   # 1 = 修复生效（默认，实机已验证）；0 = 回退游戏原行为
+    # **静默失效**），且其热键在游戏里被吃掉。迁移目标就是下面的 FbTransparentJitter。
+    'FbTransparentJitter'         = '1'   # 1 = 修复生效（默认，实机已验证）；0 = 回退游戏原行为
     # ---- 3. 绘制入口过滤（正式功能，默认开）/ Draw-entry filter ----
-    'DrawEntryFilter'           = '1'   # 1 = 用 element_count==3 在调用入口早退（默认）
-    'DrawEntryFilterCanary'     = '64'  # 保险抽样：每 64 个非 3 绘制放行 1 个（默认）
+    'FbDrawEntryFilter'           = '1'   # 1 = 用 element_count==3 在调用入口早退（默认）
+    'FbDrawEntryFilterCanary'     = '64'  # 保险抽样：每 64 个非 3 绘制放行 1 个（默认）
     # ---- 4. 传输与性能 / Transport & performance ----
-    'Ffx12GpuInterop'           = '1'
-    'Ffx12D3D12SwapChain'       = '0'   # 共享 BackBuffer D3D12 代理（默认 0）；开启会隐式将 ngx 切到 Ngx12Backend（NgxZeroCopy 无效）NgxReflex 经代理路径挂载
-    'Ffx12FrameGen'             = '0'   # 原生 FidelityFX 帧生成（默认 0；隐含 D3D12 代理交换链；与 NgxDlssg=on 互斥）
-    'Ffx12FrameGenHudless'      = '1'   # 2026-12-23：Phase 2B 后处理完成/UI 前真 4K HUD-less 抓帧（HDR10 srv1_yflip / SDR bb_copy，默认 1；仅 Ffx12FrameGen=1 时生效）
-    'Ffx12AntiLag2'             = '1'   # 2026-12-25（Feat #1）：AMD Anti-Lag 2 低延迟（DX12 + FFX 4.0.2 帧生成原生协同 + 纯 D3D11 回退，默认 1=开；非 AMD / NGX / Streamline 自动跳过）
-    'Ffx12AntiLag2MaxFps'       = '0'   # 2026-12-25（Feat #1）：Anti-Lag 2 内置帧率上限（0=不限帧，上限 1000）
-    'Fsr2FastStateTracking'     = '1'   # 学到目标 PS hash 后旁路状态镜像钩子（必须为 1）
+    'FfxGpuInterop'           = '1'
+    'FbD3D12SwapChain'       = '0'   # 共享 BackBuffer D3D12 代理（默认 0）；开启会隐式将 ngx 切到 Ngx12Backend（NgxZeroCopy 无效）NgxReflex 经代理路径挂载
+    'FfxFrameGen'             = '0'   # 原生 FidelityFX 帧生成（默认 0；隐含 D3D12 代理交换链；与 NgxDlssg=on 互斥）
+    'FfxFrameGenHudless'      = '1'   # 2026-12-23：Phase 2B 后处理完成/UI 前真 4K HUD-less 抓帧（HDR10 srv1_yflip / SDR bb_copy，默认 1；仅 FfxFrameGen=1 时生效）
+    'FfxAntiLag2'             = '1'   # 2026-12-25（Feat #1）：AMD Anti-Lag 2 低延迟（DX12 + FFX 4.0.2 帧生成原生协同 + 纯 D3D11 回退，默认 1=开；非 AMD / NGX / Streamline 自动跳过）
+    'FfxAntiLag2MaxFps'       = '0'   # 2026-12-25（Feat #1）：Anti-Lag 2 内置帧率上限（0=不限帧，上限 1000）
+    'FbFastStateTracking'     = '1'   # 学到目标 PS hash 后旁路状态镜像钩子（必须为 1）
     # ---- 5. 画面参数（已按本游戏调优，勿改）/ Frame parameters ----
-    # 运动解码：**必须为 1**。2026-09-18 实测 Ffx12MotionDecode=0（raw 变体）会**大幅加剧闪烁**
+    # 运动解码：**必须为 1**。2026-09-18 实测 FfxMotionDecode=0（raw 变体）会**大幅加剧闪烁**
     # （所有切线明显的线条都闪）——游戏 motion 确为 R10G10B10A2 平方编码，raw 变体量纲错误。
-    'Ffx12MotionDecode'         = '1'
+    'FfxMotionDecode'         = '1'
     # 抖动模式 3 = 零中心（-(norm*width)+0.5）。模式 4 的值域是 [-1,0]、恒定带 -0.5px
     # 偏置 → 时域历史朝错误方向累积（DLSS M/L 上表现为网格黑线，其他模型上表现为
     # 高对比边缘闪烁）。这是 v2.0.0 起的已知缺陷，勿改回 4。
-    'Ffx12JitterMode'           = '3'
+    'FbJitterMode'           = '3'
     # 抖动延迟：**退回 0（当前帧 jitter）**。2026-09-18 改为 1 后用户实测"画面整体变糊"
     # 且闪烁仍在 ⇒ 变糊来源是这一项（"预录滞后一帧"的判断在本游戏不成立）。
-    'Ffx12JitterDelay'          = '0'
-    'Ffx12NonLinear'            = '0'   # 色彩空间：保持 0（线性）；代码内建缺省是 1
-    'Ffx12PqChain'              = '1'   # HDR10 交换链自动启用 GPU PQ↔FP16 线性链（SDR 自动旁路）
-    'Ffx12Hdr'                  = '0'   # 代码内建缺省是 1
-    'Ffx12AutoExposure'         = '1'
-    'Ffx12MotionScale'          = '1.0'
-    'Ffx12VelocityFactor'       = '50'
-    'Ffx12DepthInverted'        = '1'
-    'Ffx12FovScale'             = '1.0'
-    'Ffx12CameraNear'           = '0.5' # 代码内建缺省是 0.25 —— 两者不同，勿删行
-    'Ffx12CameraFar'            = '6000.0'
+    'FbJitterDelay'          = '0'
+    'FfxNonLinear'            = '0'   # 色彩空间：保持 0（线性）；代码内建缺省是 1
+    'FfxPqChain'              = '1'   # HDR10 交换链自动启用 GPU PQ↔FP16 线性链（SDR 自动旁路）
+    'FfxHdr'                  = '0'   # 代码内建缺省是 1
+    'FfxAutoExposure'         = '1'
+    'FbMotionScale'          = '1.0'
+    'FfxVelocityFactor'       = '50'
+    'FbDepthInverted'        = '1'
+    'FbFovScale'             = '1.0'
+    'FbCameraNear'           = '0.5' # 代码内建缺省是 0.25 —— 两者不同，勿删行
+    'FbCameraFar'            = '6000.0'
     # ---- 6. FSR2 输入 / 蒙版 / 合成族 / FSR2 input, masks, compositing ----
-    'Fsr2MotionVectorScaleMode' = '1'
-    'Fsr2MotionVectorsJittered' = '0'
-    'Fsr2JitterMode'            = '3'
-    'Fsr2UseReactiveMask'       = '0'   # 代码内建缺省是 1
-    'Fsr2UseTransparencyMask'   = '0'
-    'Fsr2FamilySkip'            = '1'   # 代码内建缺省是 0 ⇒ 删行会失去该优化
-    'Fsr2Il2CppHook'            = '1'   # 代码内建缺省是 0 ⇒ 删行会让桥接失效
-    'Ffx12ReuseSameGeneration'  = '0'   # 开启会产生残像
-    'Ffx12FeatureFallback'      = '1'
+    'FbMotionVectorScaleMode' = '1'
+    'FbMotionVectorsJittered' = '0'
+    'FfxUseReactiveMask'       = '0'   # 代码内建缺省是 1
+    'FbFamilySkip'            = '1'   # 代码内建缺省是 0 ⇒ 删行会失去该优化
+    'FbIl2CppHook'            = '1'   # 代码内建缺省是 0 ⇒ 删行会让桥接失效
+    'FbReuseSameGeneration'  = '0'   # 开启会产生残像
+    'FbFeatureFallback'      = '1'
     # 2026-12-18（NPC 名牌拖影根治）：世界空间名牌超分前分流 + display 原生清晰渲染（均默认 1=开）
-    'NameplateOverlaySplit'     = '1'
-    'NameplateOverlayHiRes'     = '1'
+    'FbNameplateOverlaySplit'     = '1'
+    'FbNameplateOverlayHiRes'     = '1'
     # 2026-12-18（实验性角色描边倍率调节）：1.0 = 原样透传（默认）；"auto" = 按显示高度/1080自适应；手动范围 0.25..4.0（启动时生效）
-    'OutlineWidthScale'         = '1.0'
+    'FbOutlineWidthScale'         = '1.0'
     # 2026-12-18（配套角色描边 Z 偏移倍率）："auto" = 跟随宽度倍率自动补偿（默认）；手动范围 0.25..8.0（启动时生效）
-    'OutlineZOffsetScale'       = 'auto'
+    'FbOutlineZOffsetScale'       = 'auto'
     # 2026-12-18（PS5 体积云解锁）：放行 PC 被 m_PS5Only 锁住的体积云海（默认 1=开）
     'VolumetricCloudUnlock'     = '1'
     # 2026-12-19（自适应负 MipLODBias 与强制各向异性过滤）：默认双关（off / 0）
-    'MipLodBias'                = 'off'
-    'ForceAnisotropy'           = '0'
-    # ---- 7. NGX(DLSS) 后端 / NGX backend（后端由 Ffx12Backend=auto 按显卡型号选）----
+    'FbMipLodBias'                = 'off'
+    'FbForceAnisotropy'           = '0'
+    # ---- 7. NGX(DLSS) 后端 / NGX backend（后端由 FbBackend=auto 按显卡型号选）----
     # 默认值逐键与 Dx11FsrBridge.package.ini 的 [Dx11FsrBridge] 段、以及代码内建缺省一致
     # （load_config 的 NGX 键解析段）。改这里必须四处同步改（load_config + 本脚本 + package.ini + 提交信息）。
-    # ⚠️ Ffx12Backend **故意不在本表里**：见文件顶部"故意不写"的例外清单（那里不再写数字，避免与条目数漂移）。
+    # ⚠️ FbBackend **故意不在本表里**：见文件顶部"故意不写"的例外清单（那里不再写数字，避免与条目数漂移）。
     'NgxApplicationId'          = '1337'
     'NgxFeatureDirs'            = ''    # 空 = 自动探测含 nvngx_dlss.dll 的目录
     'NgxHdr'                    = '0'    # 非 PQ 链路径手动两态：0 = 强制 SDR（默认）/ 1 = 强制 HDR；NgxPqChain=1 的 HDR10 会自动覆盖为 IsHDR|AutoExposure
@@ -140,7 +138,7 @@ $configValues = [ordered]@{
     'NgxUseReactiveMask'        = '0'
     'NgxDepthScale'             = '1.0' # 深度提取归一化倍数（b0.x）。1.0 = 不改行为（默认）；>0 且 <=64。是否要非 1.0 需实机 A/B
     'NgxLogLevel'               = '1'   # 0=全关 1=error（默认，取证行已可见）2=info 3=debug
-    'NgxPassthrough'            = '0'   # 1 = 两个 NGX 后端均跳过初始化与建 feature（不做超分），并自动强制 Ffx12FailClosed=0
+    'NgxPassthrough'            = '0'   # 1 = 两个 NGX 后端均跳过初始化与建 feature（不做超分），并自动强制 FbFailClosed=0
     'NgxProvider'               = 'auto' # NGX 实现来源：auto（默认）/ nvidia / external（非 N 卡经 OptiScaler）
     'NgxCrossKeyReuse'          = '1'   # 1 = key 变化但尺寸/格式全等时复用实例（消除角色界面切换 ~500ms 卡顿）；0 = 每次切换都销毁重建
     'NgxPqChain'                = '1'   # 1 = 真实 HDR10 交换链下启用 GPU PQ↔FP16 线性链（SDR 自动旁路；启用时为 DLSS 置 IsHDR|AutoExposure）
@@ -189,8 +187,8 @@ function Set-IniValue {
         # ⚠️ 新键必须写进它所属的段，不能无脑追加到文件末尾。
         # 旧实现直接 Add 到末尾：而 Add-LogSection 会把 [Log] / [Log.Categories] 追加到
         # 文件最后 → 之后所有新键都落进 [Log.Categories] 段，被当成"分类名=等级"。
-        # 实测后果：queue_capacity / Ffx12PresentProbe 落进 [Log.Categories]，
-        # 日志里出现 `categories=...,Ffx12PresentProbe=ERROR`，而桥**从未读到这两个键**。
+        # 实测后果：queue_capacity / FbPresentProbe 落进 [Log.Categories]，
+        # 日志里出现 `categories=...,FbPresentProbe=ERROR`，而桥**从未读到这两个键**。
         $logKeys = @('level','to_file','to_debugger','truncate_on_start','max_file_kb','rotate_keep',
                      'queue_capacity','flush_interval_ms','compat_prefix','debugger_max_per_sec')
         $section = if ($Key -in $logKeys) { '[Log]' } else { '[Dx11FsrBridge]' }

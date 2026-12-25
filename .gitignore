@@ -72,7 +72,7 @@ vendor/
 hutao*.disasm.txt
 tools/*
 !tools/Update-UpstreamComponents.ps1
-!tools/fsr2-dump-analyze.py
+!tools/fb-dump-analyze.py
 !tools/Fetch-NgxHeaders.ps1
 Dx11FsrBridge/Dx11FsrBridge.server-debug.ini
 Build-Package.ps1
