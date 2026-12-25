@@ -3213,6 +3213,110 @@ void test_clamp_presented_frames()
     CHECK_EQ(clamp_presented_frames(std::numeric_limits<std::uint32_t>::max()), 6u);
 }
 
+// 2026-12-26（SDR RTV 16 槽指针缓存）：覆盖空态、nullptr 防御、双后缓冲共存、
+// 16 槽非后缓冲淘汰、重复 record 不推进游标、互斥覆写、后缓冲指针变化整表失效、clear()。
+void test_sdr_rtv_bb_cache()
+{
+    using ngx_dlssg::SdrRtvBbCache;
+    using Lookup = SdrRtvBbCache::Lookup;
+
+    const auto fake_ptr = [](std::uintptr_t v) -> const void * {
+        return reinterpret_cast<const void *>(v);
+    };
+    const void *bb_a = fake_ptr(0x1000u);
+    const void *bb_b = fake_ptr(0x2000u);
+    const void *bb_rtv0 = fake_ptr(0x3000u);
+    const void *bb_rtv1 = fake_ptr(0x3010u);
+    const void *bb_rtv2 = fake_ptr(0x3020u);
+
+    // 1) 空态与 nullptr 防御。
+    SdrRtvBbCache cache {};
+    CHECK(cache.lookup(bb_a, bb_rtv0) == Lookup::Miss);
+    CHECK(cache.lookup(bb_a, nullptr) == Lookup::Miss);
+    CHECK(cache.lookup(nullptr, bb_rtv0) == Lookup::Miss);
+    cache.record(nullptr, bb_rtv0, true);
+    cache.record(bb_a, nullptr, true);
+    CHECK(cache.lookup(bb_a, bb_rtv0) == Lookup::Miss);
+
+    // 2) 双后缓冲 RTV 视图共存（如 UNORM/SRGB），且 rtv0 == nullptr 不清空已有缓存。
+    cache.record(bb_a, bb_rtv0, true);
+    cache.record(bb_a, bb_rtv1, true);
+    CHECK(cache.lookup(bb_a, bb_rtv0) == Lookup::HitBb);
+    CHECK(cache.lookup(bb_a, bb_rtv1) == Lookup::HitBb);
+    CHECK(cache.lookup(bb_a, nullptr) == Lookup::Miss);
+    CHECK(cache.lookup(bb_a, bb_rtv0) == Lookup::HitBb);
+    CHECK(cache.lookup(bb_a, bb_rtv1) == Lookup::HitBb);
+
+    // 3) 重复 record 同一后缓冲 RTV 不推进游标、不挤占另一槽位。
+    cache.record(bb_a, bb_rtv0, true);
+    cache.record(bb_a, bb_rtv0, true);
+    CHECK(cache.lookup(bb_a, bb_rtv0) == Lookup::HitBb);
+    CHECK(cache.lookup(bb_a, bb_rtv1) == Lookup::HitBb);
+    // 写入第 3 个后缓冲 RTV 时应淘汰最早的 bb_rtv0，保留 bb_rtv1。
+    cache.record(bb_a, bb_rtv2, true);
+    CHECK(cache.lookup(bb_a, bb_rtv0) == Lookup::Miss);
+    CHECK(cache.lookup(bb_a, bb_rtv1) == Lookup::HitBb);
+    CHECK(cache.lookup(bb_a, bb_rtv2) == Lookup::HitBb);
+
+    // 4) cur_bb_tex == nullptr 清空整表。
+    CHECK(cache.lookup(nullptr, bb_rtv1) == Lookup::Miss);
+    CHECK(cache.lookup(bb_a, bb_rtv1) == Lookup::Miss);
+    CHECK(cache.lookup(bb_a, bb_rtv2) == Lookup::Miss);
+
+    // 5) 16 槽非后缓冲填满与第 17 槽环形淘汰最早项（第 0 项 Miss，第 1..16 项全 HitNonBb）。
+    for (std::size_t i = 0; i < SdrRtvBbCache::kNonBbSlots; ++i)
+        cache.record(bb_a, fake_ptr(0x4000u + i * 0x10u), false);
+    for (std::size_t i = 0; i < SdrRtvBbCache::kNonBbSlots; ++i)
+        CHECK(cache.lookup(bb_a, fake_ptr(0x4000u + i * 0x10u)) == Lookup::HitNonBb);
+
+    // 重复 record 第 0 项不推进游标；随后再插入第 17 项应淘汰第 0 项而非第 1 项。
+    cache.record(bb_a, fake_ptr(0x4000u), false);
+    cache.record(bb_a, fake_ptr(0x4000u), false);
+    CHECK(cache.lookup(bb_a, fake_ptr(0x4000u)) == Lookup::HitNonBb);
+    CHECK(cache.lookup(bb_a, fake_ptr(0x4010u)) == Lookup::HitNonBb);
+
+    cache.record(bb_a, fake_ptr(0x4000u + SdrRtvBbCache::kNonBbSlots * 0x10u), false);
+    CHECK(cache.lookup(bb_a, fake_ptr(0x4000u)) == Lookup::Miss);
+    for (std::size_t i = 1; i <= SdrRtvBbCache::kNonBbSlots; ++i)
+        CHECK(cache.lookup(bb_a, fake_ptr(0x4000u + i * 0x10u)) == Lookup::HitNonBb);
+
+    // 6) 同指针 non_bb -> bb 与 bb -> non_bb 互斥覆写（直接检查对侧槽位确保无残留）。
+    const void *shared_rtv = fake_ptr(0x4010u);
+    CHECK(cache.lookup(bb_a, shared_rtv) == Lookup::HitNonBb);
+    cache.record(bb_a, shared_rtv, true);
+    CHECK(cache.lookup(bb_a, shared_rtv) == Lookup::HitBb);
+    for (std::size_t i = 0; i < SdrRtvBbCache::kNonBbSlots; ++i)
+        CHECK(cache.non_bb_rtvs[i] != shared_rtv);
+    cache.record(bb_a, shared_rtv, false);
+    CHECK(cache.lookup(bb_a, shared_rtv) == Lookup::HitNonBb);
+    for (std::size_t i = 0; i < SdrRtvBbCache::kBbSlots; ++i)
+        CHECK(cache.bb_rtvs[i] != shared_rtv);
+
+    // 7) 后缓冲纹理指针变化自动整表失效。
+    cache.record(bb_a, bb_rtv0, true);
+    CHECK(cache.lookup(bb_a, bb_rtv0) == Lookup::HitBb);
+    CHECK(cache.lookup(bb_b, bb_rtv0) == Lookup::Miss);
+    CHECK(cache.lookup(bb_a, bb_rtv0) == Lookup::Miss);
+    CHECK(cache.lookup(bb_b, shared_rtv) == Lookup::Miss);
+
+    // 8) record 时后缓冲变化同样整表失效。
+    cache.record(bb_b, bb_rtv0, true);
+    cache.record(bb_a, bb_rtv1, true);
+    CHECK(cache.lookup(bb_a, bb_rtv0) == Lookup::Miss);
+    CHECK(cache.lookup(bb_a, bb_rtv1) == Lookup::HitBb);
+
+    // 9) clear() 完整复位（直查数组避免被 lookup() 内部 clear 掩盖）。
+    cache.clear();
+    CHECK(cache.bb_tex == nullptr);
+    CHECK_EQ(cache.bb_cursor, 0u);
+    CHECK_EQ(cache.non_bb_cursor, 0u);
+    for (std::size_t i = 0; i < SdrRtvBbCache::kBbSlots; ++i)
+        CHECK(cache.bb_rtvs[i] == nullptr);
+    for (std::size_t i = 0; i < SdrRtvBbCache::kNonBbSlots; ++i)
+        CHECK(cache.non_bb_rtvs[i] == nullptr);
+    CHECK(cache.lookup(bb_a, bb_rtv1) == Lookup::Miss);
+}
+
 } // namespace
 
 int main()
@@ -3242,6 +3346,7 @@ int main()
     test_ui_expected_outputs();
     test_dlssg_should_submit_frame();
     test_clamp_presented_frames();
+    test_sdr_rtv_bb_cache();
 
     std::printf("NgxDlssGTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

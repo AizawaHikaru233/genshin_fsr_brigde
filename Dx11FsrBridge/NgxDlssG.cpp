@@ -414,6 +414,13 @@ std::atomic<bool> g_sdr_ui_phase_active { false };
 std::atomic<bool> g_sdr_ui_bb_bound { false };
 std::atomic<bool> g_sdr_ui_extract_skip { false };
 
+// 2026-12-26（SDR RTV 16 槽指针缓存，对齐 D3D12SwapChainProxy）：
+// 仅单渲染线程 immediate context 访问 g_sdr_rtv_bb_cache（多设备风险同 g_sdr_ui_bb_bound）；
+// 残余 ABA 边界：若非 BB RTV 复用为同一 backbuffer_tex 的新 BB RTV（假阴性）或相反（假阳性），
+// 会短暂失配直至后缓冲指针变化或下次生命周期重置。
+SdrRtvBbCache g_sdr_rtv_bb_cache {};
+std::atomic<bool> g_sdr_rtv_cache_clear_req { false };
+
 // SDR 独立提取 CS 与清 Alpha 管线状态（均由叶子锁 g_uialpha_mutex 保护）。
 ComPtr<ID3D11ComputeShader> g_sdr_uialpha_cs;
 bool g_sdr_uialpha_hlsl_compile_failed = false;
@@ -538,6 +545,8 @@ void reset_uialpha_device_locked(ID3D11Device *new_dev, SdrDetachedResources &de
     g_uialpha_frame_ready = false;
     ++g_uialpha_generation;
     ++g_sdr_shadow_gen;
+    // 2026-12-26：勿在锁内直接调 clear()，由渲染线程消费清空请求以保持单线程访问前提。
+    g_sdr_rtv_cache_clear_req.store(true, std::memory_order_release);
 }
 
 bool sdr_blend_desc_equal(const D3D11_BLEND_DESC &a, const D3D11_BLEND_DESC &b) noexcept
@@ -5047,6 +5056,9 @@ bool get_or_create_sdr_shadow_blend(ID3D11Device *dev, const D3D11_BLEND_DESC &o
 void reset_sdr_uialpha_state(bool reset_shader = false, bool clear_bb_srv = true) noexcept
 {
     g_sdr_ui_blit_armed.store(false, std::memory_order_release);
+    // 2026-12-26：仅在 clear_bb_srv=true（生命周期/重置边界）清空，保留 on_upscale_submit(false,false) 跨帧命中。
+    if (clear_bb_srv)
+        g_sdr_rtv_cache_clear_req.store(true, std::memory_order_release);
     g_sdr_ui_phase_active.store(false, std::memory_order_release);
     g_sdr_ui_bb_bound.store(false, std::memory_order_release);
     g_sdr_ui_extract_skip.store(false, std::memory_order_release);
@@ -7627,13 +7639,34 @@ void on_sdr_om_set_render_targets(void *context, std::uint32_t count, void *cons
         context == nullptr || backbuffer_tex == nullptr)
         return;
 
+    // 2026-12-26：在早退守卫后、rtv0 判空前消费异步清空请求，避免退出/非 UI 阶段误触缓存。
+    if (g_sdr_rtv_cache_clear_req.load(std::memory_order_acquire) &&
+        g_sdr_rtv_cache_clear_req.exchange(false, std::memory_order_acq_rel))
+        g_sdr_rtv_bb_cache.clear();
+
     bool is_bb = false;
     if (count > 0u && rtvs != nullptr && rtvs[0] != nullptr)
     {
-        ID3D11RenderTargetView *rtv0 = static_cast<ID3D11RenderTargetView *>(rtvs[0]);
-        ComPtr<ID3D11Resource> res;
-        rtv0->GetResource(res.GetAddressOf());
-        is_bb = (res && res.Get() == backbuffer_tex);
+        const SdrRtvBbCache::Lookup hit = g_sdr_rtv_bb_cache.lookup(backbuffer_tex, rtvs[0]);
+        if (hit == SdrRtvBbCache::Lookup::HitBb)
+        {
+            is_bb = true;
+        }
+        else if (hit == SdrRtvBbCache::Lookup::HitNonBb)
+        {
+            is_bb = false;
+        }
+        else
+        {
+            ID3D11RenderTargetView *rtv0 = static_cast<ID3D11RenderTargetView *>(rtvs[0]);
+            ComPtr<ID3D11Resource> res;
+            rtv0->GetResource(res.GetAddressOf());
+            if (res)
+            {
+                is_bb = (res.Get() == backbuffer_tex);
+                g_sdr_rtv_bb_cache.record(backbuffer_tex, rtvs[0], is_bb);
+            }
+        }
     }
 
     const bool prev_bb = g_sdr_ui_bb_bound.exchange(is_bb, std::memory_order_acq_rel);
@@ -9214,6 +9247,8 @@ void detach_on_process_exit() noexcept
 #endif
     g_ui_capture_armed.store(false, std::memory_order_release);
     g_sdr_ui_blit_armed.store(false, std::memory_order_release);
+    // 2026-12-26：置于 try_to_lock 块外且早于 g_sdr_ui_phase_active 清零。
+    g_sdr_rtv_cache_clear_req.store(true, std::memory_order_release);
     g_sdr_ui_phase_active.store(false, std::memory_order_release);
     g_sdr_ui_bb_bound.store(false, std::memory_order_release);
     g_sdr_ui_extract_skip.store(false, std::memory_order_release);
@@ -9282,6 +9317,8 @@ void shutdown_streamline_before_exit() noexcept
     g_did_cloth_repair_this_frame.store(false, std::memory_order_release);
     g_ui_capture_armed.store(false, std::memory_order_release);
     g_sdr_ui_blit_armed.store(false, std::memory_order_release);
+    // 2026-12-26：Streamline 关停边界同步置位缓存清空请求，早于 g_sdr_ui_phase_active 清零。
+    g_sdr_rtv_cache_clear_req.store(true, std::memory_order_release);
     g_sdr_ui_phase_active.store(false, std::memory_order_release);
     g_sdr_ui_bb_bound.store(false, std::memory_order_release);
     g_sdr_ui_extract_skip.store(false, std::memory_order_release);
