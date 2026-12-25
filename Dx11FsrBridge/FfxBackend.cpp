@@ -6792,10 +6792,24 @@ bool switch_sdk_dll(const wchar_t *dll_path, const char *preferred_version)
 void set_upscale_timing_enabled(bool enabled) noexcept
 {
     g_upscale_timing_enabled.store(enabled, std::memory_order_relaxed);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    ngx12::set_upscale_timing_enabled(enabled);
+    ngx::set_upscale_timing_enabled(enabled);
+#endif
 }
 
 void get_upscale_time_ms(float &latest_ms, float &avg_ms) noexcept
 {
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    if (g_backend.load(std::memory_order_acquire) == BackendKind::Ngx)
+    {
+        if (ngx12::is_routed())
+            ngx12::get_upscale_time_ms(latest_ms, avg_ms);
+        else
+            ngx::get_upscale_time_ms(latest_ms, avg_ms);
+        return;
+    }
+#endif
     latest_ms = g_upscale_latest_ms.load(std::memory_order_relaxed);
     avg_ms = g_upscale_avg_ms.load(std::memory_order_relaxed);
 }

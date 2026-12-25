@@ -653,6 +653,56 @@ bool                      g_preset_ever_written = false;
 bool                      g_dt_enabled    = true;
 bool                      g_use_reactive  = false;
 static std::atomic<bool>  g_cloth_depth_repair { false };
+
+// 2026-12-26（OSD/FPS 浮窗 NGX D3D11 超分 GPU 耗时）：1/32 帧降采样 + 3 槽 DONOTFLUSH 非阻塞查询；
+// 关闭 OSD/FPS 浮窗时仅 1 次 relaxed 读、零 D3D11 调用。
+struct UpscaleTsSlot11
+{
+    ComPtr<ID3D11Query> disjoint;
+    ComPtr<ID3D11Query> start;
+    ComPtr<ID3D11Query> end;
+    bool in_flight = false;
+};
+std::atomic<bool>  g_upscale_timing_enabled { false };
+std::atomic<float> g_upscale_latest_ms { 0.0f };
+std::atomic<float> g_upscale_avg_ms { 0.0f };
+UpscaleTsSlot11    g_upscale_ts_slots[3] {};
+bool               g_upscale_ts_init_attempted = false;
+bool               g_upscale_ts_ready = false;
+std::uint32_t      g_upscale_ts_write = 0;
+std::uint32_t      g_upscale_ts_seq = 0;
+
+static void reset_upscale_ts_11() noexcept
+{
+    for (UpscaleTsSlot11 &s : g_upscale_ts_slots)
+    {
+        s.disjoint.Reset();
+        s.start.Reset();
+        s.end.Reset();
+        s.in_flight = false;
+    }
+    g_upscale_ts_init_attempted = false;
+    g_upscale_ts_ready = false;
+    g_upscale_ts_write = 0;
+    g_upscale_ts_seq = 0;
+    g_upscale_latest_ms.store(0.0f, std::memory_order_relaxed);
+    g_upscale_avg_ms.store(0.0f, std::memory_order_relaxed);
+}
+
+static void detach_upscale_ts_11_on_exit() noexcept
+{
+    for (UpscaleTsSlot11 &s : g_upscale_ts_slots)
+    {
+        (void)s.disjoint.Detach();
+        (void)s.start.Detach();
+        (void)s.end.Detach();
+        s.in_flight = false;
+    }
+    g_upscale_ts_init_attempted = false;
+    g_upscale_ts_ready = false;
+    g_upscale_ts_write = 0;
+    g_upscale_ts_seq = 0;
+}
 // §3.6.5 深度值域归一化倍数（b0.x）。默认 1.0 = 与改动前逐字节等价（见 set_depth_scale 注释）。
 float                     g_depth_scale = 1.0f;
 int                       g_log_level     = 1;
@@ -6144,6 +6194,8 @@ void shutdown_all()
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     ngxdiag::copy_gpu_on_device_lost();
 #endif
+    // 2026-12-26：D3D11 上采样耗时 query 同样归设备所有，须在 g_device.Reset() 前释放。
+    reset_upscale_ts_11();
     // 2026-12-20：设备关停/切换时同步清空 ctx 缓存，避免下次 dispatch 持有旧设备归属。
     g_cached_ctx.Reset();
     g_device.Reset();
@@ -6255,6 +6307,17 @@ void set_use_reactive_mask(bool on)
 void set_cloth_depth_repair(bool on)
 {
     g_cloth_depth_repair.store(on, std::memory_order_release);
+}
+
+void set_upscale_timing_enabled(bool enabled) noexcept
+{
+    g_upscale_timing_enabled.store(enabled, std::memory_order_relaxed);
+}
+
+void get_upscale_time_ms(float &latest_ms, float &avg_ms) noexcept
+{
+    latest_ms = g_upscale_latest_ms.load(std::memory_order_relaxed);
+    avg_ms = g_upscale_avg_ms.load(std::memory_order_relaxed);
 }
 
 void set_depth_scale(float scale)
@@ -7134,10 +7197,109 @@ static StepResult dispatch_step_eval(DispatchContext &c)
     const bool gate_eval_ok = log_gate_every1024(frame_count);
     const bool want_eval_ok_log = gate_eval_ok && ngx_log_enabled(blog::Level::Info);
     const std::uint64_t eval_t0 = want_eval_ok_log ? qpc_us() : 0;
+    // 2026-12-26（OSD/FPS 浮窗 NGX D3D11 超分 GPU 耗时）：1/32 帧降采样 + 3 槽 DONOTFLUSH 非阻塞轮询。
+    // 关闭 OSD 时仅 1 次 relaxed 读、零 D3D11 调用。
+    UpscaleTsSlot11 *ts_slot = nullptr;
+    if (g_upscale_timing_enabled.load(std::memory_order_relaxed))
+    {
+        if (!g_upscale_ts_init_attempted && g_device)
+        {
+            g_upscale_ts_init_attempted = true;
+            D3D11_QUERY_DESC dq {};
+            dq.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
+            D3D11_QUERY_DESC tq {};
+            tq.Query = D3D11_QUERY_TIMESTAMP;
+            bool all_ok = true;
+            for (UpscaleTsSlot11 &s : g_upscale_ts_slots)
+            {
+                if (FAILED(g_device->CreateQuery(&dq, &s.disjoint)) || !s.disjoint ||
+                    FAILED(g_device->CreateQuery(&tq, &s.start)) || !s.start ||
+                    FAILED(g_device->CreateQuery(&tq, &s.end)) || !s.end)
+                {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if (all_ok)
+                g_upscale_ts_ready = true;
+            else
+                reset_upscale_ts_11();
+            // 仅尝试一次，避免不支持时间戳查询的设备每帧重试创建。
+            g_upscale_ts_init_attempted = true;
+        }
+        if (g_upscale_ts_ready)
+        {
+            for (UpscaleTsSlot11 &s : g_upscale_ts_slots)
+            {
+                if (!s.in_flight)
+                    continue;
+                D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disj {};
+                const HRESULT hd = ctx->GetData(s.disjoint.Get(), &disj, sizeof(disj),
+                                                D3D11_ASYNC_GETDATA_DONOTFLUSH);
+                if (FAILED(hd))
+                {
+                    s.in_flight = false;
+                    continue;
+                }
+                if (hd != S_OK)
+                    continue;
+                UINT64 t0 = 0;
+                UINT64 t1 = 0;
+                const HRESULT h0 = ctx->GetData(s.start.Get(), &t0, sizeof(t0),
+                                                D3D11_ASYNC_GETDATA_DONOTFLUSH);
+                const HRESULT h1 = ctx->GetData(s.end.Get(), &t1, sizeof(t1),
+                                                D3D11_ASYNC_GETDATA_DONOTFLUSH);
+                if (FAILED(h0) || FAILED(h1))
+                {
+                    s.in_flight = false;
+                    continue;
+                }
+                if (h0 == S_OK && h1 == S_OK)
+                {
+                    s.in_flight = false;
+                    if (!disj.Disjoint && disj.Frequency > 0 && t1 > t0)
+                    {
+                        const float ms = static_cast<float>(
+                            static_cast<double>(t1 - t0) * 1000.0 /
+                            static_cast<double>(disj.Frequency));
+                        if (ms > 0.01f && ms < 200.0f)
+                        {
+                            g_upscale_latest_ms.store(ms, std::memory_order_relaxed);
+                            const float prev_avg = g_upscale_avg_ms.load(std::memory_order_relaxed);
+                            const float next_avg =
+                                (prev_avg <= 0.0f) ? ms : (prev_avg * 0.85f + ms * 0.15f);
+                            g_upscale_avg_ms.store(next_avg, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            }
+            if ((g_upscale_ts_seq++ & 31u) == 0u)
+            {
+                UpscaleTsSlot11 &cand = g_upscale_ts_slots[g_upscale_ts_write % 3u];
+                if (!cand.in_flight)
+                {
+                    ctx->Begin(cand.disjoint.Get());
+                    ctx->End(cand.start.Get());
+                    ts_slot = &cand;
+                }
+            }
+        }
+    }
+
     // 2026-11-17：改走 SEH 守卫（§3.4.0）。g_eval 是厂商 DLL 实现，AV 会带走整进程；
     // 接住后返回 Fail，走下方既有的失败计数/设备丢失判定路径，不改正常语义。
     unsigned long eval_crash = 0;
     const NVSDK_NGX_Result rr = guarded_eval(ctx, inst.feature, g_params, nullptr, &eval_crash);
+    if (ts_slot != nullptr)
+    {
+        ctx->End(ts_slot->end.Get());
+        ctx->End(ts_slot->disjoint.Get());
+        if (rr == NVSDK_NGX_Result_Success)
+        {
+            ts_slot->in_flight = true;
+            ++g_upscale_ts_write;
+        }
+    }
     const std::uint64_t eval_us = want_eval_ok_log ? (qpc_us() - eval_t0) : 0;
 
     // eval 一返回就恢复 OM：成功/失败/异常三条路径都经过这里，恢复不依赖任何分支判断。
@@ -7612,6 +7774,7 @@ void detach_on_process_exit() noexcept
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     ngxdiag::copy_gpu_detach_on_process_exit();
 #endif
+    detach_upscale_ts_11_on_exit();
 
     // 4) 设备 ComPtr 与裸参数指针（不做任何 NGX/COM 释放调用）
     // 2026-12-20：ctx 缓存随退出仅 Detach（Loader Lock 下零 COM Release）

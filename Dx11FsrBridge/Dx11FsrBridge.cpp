@@ -9206,6 +9206,17 @@ bool try_fb_upscale_draw(
                 // 自 2026-12-23 起 D3D12 FG 已改用独立 4 槽 fg_ring，ffx::dispatch 不读写 m_bb_d11；
                 // 此前在 dispatch 前等 v2 会连带卡住 d11_merged/cloth/color 与 Signal(v1)，推迟 FSR 4.1.2 启动并形成
                 // 「v2 晚到 → FSR 晚启 → finish_pending 晚完 → 下帧 v2 更晚」的自锁反馈（静态大世界 369 ↔ 343 FPS 落差）。
+                // 2026-12-26（OSD/FPS 浮窗上采样耗时）：关闭 OSD/FPS 浮窗后 query_runtime 不再触发，
+                // 在此按状态变化同步开关，防止 g_upscale_timing_enabled 残留 true 继续采样。
+                {
+                    static bool s_last_timing_on = false;
+                    const bool want_timing = bridge_osd::should_render();
+                    if (want_timing != s_last_timing_on)
+                    {
+                        s_last_timing_on = want_timing;
+                        ffx::set_upscale_timing_enabled(want_timing);
+                    }
+                }
                 const bool ffx_dispatched = ffx::dispatch(sdk_in, context, call_params.instance);
                 d3d12_proxy::notify_midframe_before_backbuffer_write();
                 if (ffx_dispatched)

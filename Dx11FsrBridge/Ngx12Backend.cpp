@@ -787,6 +787,18 @@ std::uint64_t g_d12_to_d11_val = 0;
 std::uint64_t g_internal_val = 0;
 std::uint64_t g_slot_fence_val[3] = { 0, 0, 0 };
 
+// 2026-12-26（OSD/FPS 浮窗 NGX12 超分 GPU 耗时）：1/32 帧降采样时间戳，复用 3 槽命令环在
+// wait_fence_value 后零等待回读；关闭 OSD/FPS 浮窗时仅 1 次 relaxed 读、零查询。
+std::atomic<bool> g_upscale_timing_enabled { false };
+std::atomic<float> g_upscale_latest_ms { 0.0f };
+std::atomic<float> g_upscale_avg_ms { 0.0f };
+ComPtr<ID3D12QueryHeap> g_upscale_ts_heap;
+ComPtr<ID3D12Resource> g_upscale_ts_readback;
+UINT64 g_upscale_ts_freq = 0;
+bool g_upscale_ts_init_attempted = false;
+bool g_slot_ts_recorded[3] = { false, false, false };
+std::uint32_t g_upscale_ts_seq = 0;
+
 NVSDK_NGX_Parameter *g_caps_params = nullptr;
 NVSDK_NGX_Parameter *g_params = nullptr;
 bool g_params_owned = false;
@@ -1490,7 +1502,15 @@ void release_device_objects_locked()
     {
         g_cmd_alloc[i].Reset();
         g_slot_fence_val[i] = 0;
+        g_slot_ts_recorded[i] = false;
     }
+    g_upscale_ts_heap.Reset();
+    g_upscale_ts_readback.Reset();
+    g_upscale_ts_freq = 0;
+    g_upscale_ts_init_attempted = false;
+    g_upscale_ts_seq = 0;
+    g_upscale_latest_ms.store(0.0f, std::memory_order_relaxed);
+    g_upscale_avg_ms.store(0.0f, std::memory_order_relaxed);
     g_d12_queue.Reset();
     g_internal_fence.Reset();
     g_fence_d11_to_d12_d12.Reset();
@@ -2945,6 +2965,17 @@ void set_log_level(int lv)
     g_log_level = lv;
 }
 
+void set_upscale_timing_enabled(bool enabled) noexcept
+{
+    g_upscale_timing_enabled.store(enabled, std::memory_order_relaxed);
+}
+
+void get_upscale_time_ms(float &latest_ms, float &avg_ms) noexcept
+{
+    latest_ms = g_upscale_latest_ms.load(std::memory_order_relaxed);
+    avg_ms = g_upscale_avg_ms.load(std::memory_order_relaxed);
+}
+
 void set_passthrough(bool on)
 {
     g_passthrough = on;
@@ -3082,8 +3113,16 @@ void detach_on_process_exit() noexcept
             g_cached_d11_ctx = nullptr;
             g_d12_queue.Detach();
             for (int i = 0; i < 3; ++i)
+            {
                 g_cmd_alloc[i].Detach();
+                g_slot_ts_recorded[i] = false;
+            }
             g_cmd_list.Detach();
+            g_upscale_ts_heap.Detach();
+            g_upscale_ts_readback.Detach();
+            g_upscale_ts_freq = 0;
+            g_upscale_ts_init_attempted = false;
+            g_upscale_ts_seq = 0;
             g_internal_fence.Detach();
             g_fence_d11_to_d12_d12.Detach();
             g_fence_d11_to_d12_d11.Detach();
@@ -3579,6 +3618,82 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
         return false;
     }
 
+    // 2026-12-26（OSD/FPS 浮窗 NGX12 超分 GPU 耗时）：slot 已由上方 wait_fence_value 确认完成，
+    // 在此零等待回读上一轮时间戳；关闭 OSD 时仅 1 次 relaxed 读并清标记。
+    const bool timing_on = g_upscale_timing_enabled.load(std::memory_order_relaxed);
+    if (timing_on)
+    {
+        if (!g_upscale_ts_init_attempted && g_external_d12 && g_d12_queue)
+        {
+            g_upscale_ts_init_attempted = true;
+            UINT64 freq = 0;
+            if (SUCCEEDED(g_d12_queue->GetTimestampFrequency(&freq)) && freq > 0)
+            {
+                D3D12_QUERY_HEAP_DESC qhd {};
+                qhd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+                qhd.Count = 6u;
+                D3D12_HEAP_PROPERTIES hp {};
+                hp.Type = D3D12_HEAP_TYPE_READBACK;
+                D3D12_RESOURCE_DESC rd {};
+                rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                rd.Width = 6ull * sizeof(UINT64);
+                rd.Height = 1;
+                rd.DepthOrArraySize = 1;
+                rd.MipLevels = 1;
+                rd.SampleDesc.Count = 1;
+                rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                if (SUCCEEDED(g_external_d12->CreateQueryHeap(&qhd, IID_PPV_ARGS(&g_upscale_ts_heap))) &&
+                    SUCCEEDED(g_external_d12->CreateCommittedResource(
+                        &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
+                        nullptr, IID_PPV_ARGS(&g_upscale_ts_readback))))
+                {
+                    g_upscale_ts_freq = freq;
+                }
+                else
+                {
+                    g_upscale_ts_heap.Reset();
+                    g_upscale_ts_readback.Reset();
+                }
+            }
+        }
+        if (g_slot_ts_recorded[slot] && g_upscale_ts_heap && g_upscale_ts_readback &&
+            g_upscale_ts_freq > 0)
+        {
+            const std::size_t base_idx = static_cast<std::size_t>(slot) * 2u;
+            D3D12_RANGE rr {
+                base_idx * sizeof(UINT64),
+                (base_idx + 2u) * sizeof(UINT64)
+            };
+            void *mapped = nullptr;
+            if (SUCCEEDED(g_upscale_ts_readback->Map(0, &rr, &mapped)) && mapped != nullptr)
+            {
+                const auto *ts = reinterpret_cast<const UINT64 *>(mapped);
+                const UINT64 t0 = ts[base_idx];
+                const UINT64 t1 = ts[base_idx + 1u];
+                D3D12_RANGE wr { 0, 0 };
+                g_upscale_ts_readback->Unmap(0, &wr);
+                if (t1 > t0)
+                {
+                    const float ms = static_cast<float>(
+                        static_cast<double>(t1 - t0) * 1000.0 /
+                        static_cast<double>(g_upscale_ts_freq));
+                    if (ms > 0.01f && ms < 200.0f)
+                    {
+                        g_upscale_latest_ms.store(ms, std::memory_order_relaxed);
+                        const float prev_avg = g_upscale_avg_ms.load(std::memory_order_relaxed);
+                        const float next_avg = (prev_avg <= 0.0f) ? ms : (prev_avg * 0.85f + ms * 0.15f);
+                        g_upscale_avg_ms.store(next_avg, std::memory_order_relaxed);
+                    }
+                }
+            }
+        }
+        g_slot_ts_recorded[slot] = false;
+    }
+    else
+    {
+        g_slot_ts_recorded[slot] = false;
+    }
+
     const ngx_param_map::ResetInput rin { in.reset, g_inst.first_frame };
     const int reset_val = ngx_param_map::map_reset(rin) ? 1 : 0;
     const bool use_reactive_param =
@@ -3683,6 +3798,14 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
     if (pre_count > 0)
         g_cmd_list->ResourceBarrier(pre_count, pre_bars);
 
+    bool record_ts = false;
+    if (timing_on && g_upscale_ts_heap && g_upscale_ts_readback && g_upscale_ts_freq > 0 &&
+        ((g_upscale_ts_seq++ & 31u) == 0u))
+    {
+        g_cmd_list->EndQuery(g_upscale_ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2u);
+        record_ts = true;
+    }
+
     unsigned long eval_ex = 0;
     const NVSDK_NGX_Result eval_rc = guarded_eval_feature(
         g_entries.eval, g_cmd_list.Get(), g_inst.feature, g_params, nullptr, &eval_ex);
@@ -3730,6 +3853,13 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
     };
 
     // 批量提交 EvaluateFeature 后的状态转换（转回 COMMON）。
+    if (record_ts && eval_rc == NVSDK_NGX_Result_Success)
+    {
+        g_cmd_list->EndQuery(g_upscale_ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2u + 1u);
+        g_cmd_list->ResolveQueryData(g_upscale_ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+                                     slot * 2u, 2u, g_upscale_ts_readback.Get(),
+                                     static_cast<UINT64>(slot * 2u) * sizeof(UINT64));
+    }
     D3D12_RESOURCE_BARRIER post_bars[5] {};
     UINT post_count = 0;
     append_transition(post_bars, post_count, g_inst.color_d12.Get(),
@@ -3786,6 +3916,8 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
     g_d12_to_d11_val = v_out;
     // 不变式 1：槽位完成值必须在 D3D11 Wait 之前落位，即使 Wait 失败，下帧复用同槽仍会等 v_out。
     g_slot_fence_val[slot] = v_out;
+    if (record_ts && eval_rc == NVSDK_NGX_Result_Success)
+        g_slot_ts_recorded[slot] = true;
 
     // 只要 ExecuteCommandLists 已提交且 D3D12->D3D11 共享围栏 Signal 成功，就必须无条件 Wait
     // 回 D3D11（包括 eval_rc 失败路径），防止 D3D11 下一帧覆写仍在执行的共享纹理。

@@ -255,6 +255,8 @@ void set_refuse_unsupported(bool on);
 void set_cross_key_reuse(bool on);
 void set_pq_chain(bool on);
 void set_provider_mode(int mode);
+void set_upscale_timing_enabled(bool enabled) noexcept;
+void get_upscale_time_ms(float &latest_ms, float &avg_ms) noexcept;
 
 // ---- 共享 D3D12 设备与生命周期 ----
 // 由 Dx11FsrBridge.cpp 在 D3D12 代理交换链创建成功后注入共享 native_d12；

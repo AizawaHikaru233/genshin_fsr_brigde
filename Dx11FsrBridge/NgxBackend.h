@@ -45,6 +45,8 @@ void set_swapchain_format(DXGI_FORMAT f);    // 由 install_swapchain_hooks() �
 // 返回 0 = 未知（DXGI_FORMAT_UNKNOWN），否则是当前 swapchain 后缓冲格式。
 DXGI_FORMAT swapchain_format();
 void set_render_preset(int v);                              // NgxRenderPreset，默认 0（跟随 NGX）
+void set_upscale_timing_enabled(bool enabled) noexcept;     // OSD/FPS 浮窗超分 GPU 耗时开关
+void get_upscale_time_ms(float &latest_ms, float &avg_ms) noexcept;
 void set_frame_time_delta(bool on);                         // NgxSetFrameTimeDelta，默认 true
 void set_use_reactive_mask(bool on);                        // NgxUseReactiveMask，默认 false
 void set_cloth_depth_repair(bool on);                       // NgxClothDepthRepair，默认 false
