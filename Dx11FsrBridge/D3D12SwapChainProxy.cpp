@@ -609,6 +609,7 @@ MrtOut main(float4 pos : SV_Position)
                      data.render_width <= m_display_w && data.render_height <= m_display_h);
                 const bool can_arm_hudless =
                     m_hudless_enabled.load(std::memory_order_acquire) &&
+                    g_fg_runtime_enabled.load(std::memory_order_acquire) &&
                     fg_size_eligible
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
                     && (!m_ffx_fg_mode ||
@@ -678,7 +679,8 @@ MrtOut main(float4 pos : SV_Position)
 
             bool should_capture_hudless_now() const
             {
-                return m_hudless_armed.load(std::memory_order_relaxed) &&
+                return g_fg_runtime_enabled.load(std::memory_order_acquire) &&
+                       m_hudless_armed.load(std::memory_order_relaxed) &&
                        m_bb_rtv_bound.load(std::memory_order_relaxed);
             }
 

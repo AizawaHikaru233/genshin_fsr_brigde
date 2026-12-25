@@ -369,11 +369,21 @@ bool upload_font_atlas_locked(ID3D11Device *device, float scale)
     fc.OversampleV = 2;
     fc.PixelSnapH = true;
 
-    // 简体常用汉字 + ASCII + UI 特殊符号（→、×、·、—），体积极小且完整覆盖全部中英标签。
+    // 简体常用汉字 + CJK/全角标点 + 本面板全部 UI 用字（补齐 Common 缺失的 帧/叠/拖/牌/蒙/避/浮/「」等），
+    // 确保零 '?' 缺字同时保持 <20ms 构建与极小显存占用。
     ImVector<ImWchar> ranges;
     ImFontGlyphRangesBuilder builder;
     builder.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
-    builder.AddText("\xE2\x86\x92\xC3\x97\xC2\xB7\xE2\x80\x94\xEF\xBC\x88\xEF\xBC\x89"); // → × · — （ ）
+    static constexpr ImWchar k_cjk_punct[] = { 0x3000, 0x303F, 0xFF00, 0xFFEF, 0 };
+    builder.AddRanges(k_cjk_punct);
+    builder.AddText(
+        "→×·—（）「」『』【】"
+        "超分帧生成后端自动默认跟随推荐旧版驱动内置插件包当前运行中目录来源模型版本"
+        "非线性输入限帧不限名牌防拖影分流原生高清蒙版运动矢量强度性能曲线常驻浮窗精简"
+        "左上右上左下右下低延迟模式开启关闭透明抖动修复日志等级错误调试追踪"
+        "启用停用应用保存到配置文件路径无法读取失败被占用已生效部分需重启游戏"
+        "未检测到居中右侧避让共存环境信息显卡色彩管线呼出未应用待确认改动锁"
+        "均帧时间其他设置独立通道倍率热切换立即");
     builder.BuildRanges(&ranges);
 
     wchar_t win_dir[MAX_PATH] {};
@@ -1784,19 +1794,39 @@ void render_on_target_impl(ID3D11DeviceContext *ctx,
     io.DisplaySize = ImVec2(static_cast<float>(width), static_cast<float>(height));
     io.MouseDrawCursor = (menu_open && !opti);
 
-    // DPI / 客户区尺寸与渲染目标尺寸不一致时映射鼠标坐标，保证点击精准
-    if (g_hwnd != nullptr && io.MousePos.x >= 0.0f && io.MousePos.y >= 0.0f)
+    // 2026-12-25（Fix OptiScaler 共存无法点击）：
+    // OptiScaler 在首次 Present 后安装顶层 WndProc，打开菜单时会吞掉所有 WM_LBUTTONDOWN/UP/MOUSEMOVE，
+    // 导致下层的 osd_wndproc 收不到鼠标点击。改由每帧直接通过 GetCursorPos + GetAsyncKeyState
+    // 同步坐标与面板内鼠标按键给 ImGui，彻底绕过顶层 WndProc 吞消息，同时不干扰 OptiScaler 面板操作。
+    if (menu_open && g_hwnd != nullptr)
     {
+        POINT pt {};
         RECT cr {};
-        if (GetClientRect(g_hwnd, &cr))
+        if (GetCursorPos(&pt) && ScreenToClient(g_hwnd, &pt) && GetClientRect(g_hwnd, &cr))
         {
             const float cw = static_cast<float>(std::max<LONG>(1, cr.right - cr.left));
             const float ch = static_cast<float>(std::max<LONG>(1, cr.bottom - cr.top));
-            if (std::fabs(cw - static_cast<float>(width)) > 1.0f ||
-                std::fabs(ch - static_cast<float>(height)) > 1.0f)
+            const float mx = static_cast<float>(pt.x) * (static_cast<float>(width) / cw);
+            const float my = static_cast<float>(pt.y) * (static_cast<float>(height) / ch);
+            io.AddMousePosEvent(mx, my);
+
+            if (opti)
             {
-                io.MousePos.x *= static_cast<float>(width) / cw;
-                io.MousePos.y *= static_cast<float>(height) / ch;
+                static bool s_opti_drag_active = false;
+                const bool ldown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+                const bool rdown = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+                const bool mdown = (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
+                const bool popup_open = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
+                const bool in_our_rect = g_last_panel_rect.contains(mx, my);
+                if (!ldown)
+                    s_opti_drag_active = false;
+                else if (in_our_rect || popup_open)
+                    s_opti_drag_active = true;
+
+                const bool allow_input = in_our_rect || popup_open || s_opti_drag_active;
+                io.AddMouseButtonEvent(0, allow_input && ldown);
+                io.AddMouseButtonEvent(1, allow_input && rdown);
+                io.AddMouseButtonEvent(2, allow_input && mdown);
             }
         }
     }
