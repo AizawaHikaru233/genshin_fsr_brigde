@@ -145,7 +145,7 @@ inline constexpr bool is_retry_eligible_rc(std::uint32_t rc) noexcept
     return rc == 0xBAD00010u;
 }
 
-// 渲染预设合法值：0（关闭/默认）或 DLSS 预设字母编号 5..15（5=A 最新，15=旧档）；其余回退 0。
+// 渲染预设合法值：0（关闭/默认）或 NGX 预设枚举 5..15（常用：11=K 一代 Transformer，13=M / 12=L 二代 Transformer）；其余回退 0。
 inline constexpr int clamp_render_preset(int v) noexcept
 {
     return (v == 0 || (v >= 5 && v <= 15)) ? v : 0;

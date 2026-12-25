@@ -490,7 +490,7 @@ struct EditableConfig
     std::string ffx_fg_dll_path;  // 空=默认，否则对应版本所在的帧生成 SDK 路径（UTF-8）
     std::string ffx_fg_version_name; // 空=自动最高，否则精确版本如 "4.0.2" / "3.1.6"（同 DLL 内热切换）
     std::string ngx_feature_dir;  // 空=自动，否则选中 DLSS 版本所在目录（写入 NgxFeatureDirs）
-    int ngx_render_preset = 0;  // 0=Default, 5=E, 6=F, 10=J, 11=K, 12=L, 13=M — NGX 热切换
+    int ngx_render_preset = 0;  // 0=Default, 11=K(Transformer v1), 13=M/12=L(Transformer v2); INI 仍兼容 5..15 — NGX 热切换
     bool fb_frame_gen = false;
     int fb_frame_gen_backend = 0; // 0=auto, 1=native, 2=ngx
     int ngx_dlssg_mode = 0; // 0=2x, 1=3x, 2=4x, 3=5x, 4=6x, 5=dynamic

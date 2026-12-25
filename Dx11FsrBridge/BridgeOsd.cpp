@@ -1128,34 +1128,28 @@ void draw_single_page_body()
             }
         }
 
-        static constexpr int kPresetVals[7] = { 0, 10, 11, 12, 13, 5, 6 };
-        const char *preset_zh[7] = {
+        static constexpr int kPresetVals[4] = { 0, 11, 13, 12 };
+        const char *preset_zh[4] = {
             "默认 (0 · 跟随 NGX)",
-            "Preset J (10 · Transformer)",
-            "Preset K (11 · Transformer 推荐)",
-            "Preset L (12 · Ultra Perf)",
-            "Preset M (13 · Perf)",
-            "Preset E (5 · 旧版 CNN)",
-            "Preset F (6 · 旧版 CNN)",
+            "Preset K (11 · 一代 Transformer · 通用推荐)",
+            "Preset M (13 · 二代 Transformer · 性能档默认)",
+            "Preset L (12 · 二代 Transformer · 超级性能默认)",
         };
-        const char *preset_en[7] = {
+        const char *preset_en[4] = {
             "Default (0 · NGX Auto)",
-            "Preset J (10 · Transformer)",
-            "Preset K (11 · Transformer Best)",
-            "Preset L (12 · Ultra Perf)",
-            "Preset M (13 · Perf)",
-            "Preset E (5 · Legacy CNN)",
-            "Preset F (6 · Legacy CNN)",
+            "Preset K (11 · Transformer v1 · Quality/DLAA)",
+            "Preset M (13 · Transformer v2 · Perf)",
+            "Preset L (12 · Transformer v2 · Ultra Perf)",
         };
         int cur_idx = 0;
-        for (int i = 0; i < 7; ++i)
+        for (int i = 0; i < 4; ++i)
             if (kPresetVals[i] == g_cfg.ngx_render_preset) cur_idx = i;
         ImGui::SetNextItemWidth(combo_w);
         if (ImGui::Combo(tr("DLSS 预设", "DLSS Preset"), &cur_idx,
-                         (g_lang == Language::Zh) ? preset_zh : preset_en, 7))
+                         (g_lang == Language::Zh) ? preset_zh : preset_en, 4))
             g_cfg.ngx_render_preset = kPresetVals[cur_idx];
-        help_tooltip("点击「应用」后热重建 DLSS Feature 生效；Transformer 推荐 K 或 J。",
-                     "Click Apply to hot-rebuild DLSS feature. K or J recommended.");
+        help_tooltip("点击「应用」后热重建 DLSS Feature 生效；K 为一代 Transformer（质量/平衡/DLAA 默认），M/L 为 DLSS 4.5 二代 Transformer（性能/超级性能默认）。",
+                     "Click Apply to hot-rebuild DLSS feature. K: Transformer v1 (Quality/Balanced/DLAA); M/L: DLSS 4.5 Transformer v2 (Perf/Ultra Perf).");
 
         const char *dlssg_items[] = { "2x", "3x", "4x", "5x", "6x", "dynamic" };
         ImGui::SetNextItemWidth(combo_w);
