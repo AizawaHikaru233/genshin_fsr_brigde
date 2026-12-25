@@ -141,6 +141,9 @@ std::vector<std::string> available_versions();
 std::wstring loaded_sdk_path();
 bool switch_sdk_version(const char *version_name);
 bool switch_sdk_dll(const wchar_t *dll_path, const char *preferred_version = nullptr);
+// 2026-12-25（OSD 上采样耗时）：仅在 OSD/FPS 浮窗开启时启用 D3D12 时间戳查询，关闭态零开销。
+void set_upscale_timing_enabled(bool enabled) noexcept;
+void get_upscale_time_ms(float &latest_ms, float &avg_ms) noexcept;
 // 适配器 LUID（诊断：验证 D3D11/D3D12 同适配器）。
 void adapter_luids(std::uint64_t &d11_luid, std::uint64_t &d12_luid);
 // OptiScaler-style DX11-on-12 capability probe result (does not imply that

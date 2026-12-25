@@ -146,10 +146,20 @@ struct On12CommandSlot
     ComPtr<ID3D12GraphicsCommandList> list;
     HANDLE fence_event = nullptr;
     UINT64 fence_value = 0;
+    bool ts_recorded = false;
 };
 std::array<On12CommandSlot, 4> g_on12_command_slots {};
 std::uint32_t g_on12_command_slot_cursor = 0;
 std::atomic_uint64_t g_on12_direct_dispatch_count { 0 };
+
+// 2026-12-25（OSD 上采样 GPU 耗时）：4 槽 × 2 时间戳（64 B Readback），仅 OSD/FPS 浮窗开启时写入。
+std::atomic<bool> g_upscale_timing_enabled { false };
+std::atomic<float> g_upscale_latest_ms { 0.0f };
+std::atomic<float> g_upscale_avg_ms { 0.0f };
+ComPtr<ID3D12QueryHeap> g_upscale_ts_heap;
+ComPtr<ID3D12Resource> g_upscale_ts_readback;
+UINT64 g_upscale_ts_freq = 0;
+bool g_upscale_ts_init_attempted = false;
 
 // 每帧耗时统计（2026-12-04：仅诊断构建编译，发布构建消除每帧 ~13 次 QPC 与 10 次原子累加）
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
@@ -3421,8 +3431,9 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     const std::uint64_t t_submit_start = qpc_us();
 #endif
-    On12CommandSlot &slot = g_on12_command_slots[
-        g_on12_command_slot_cursor++ % static_cast<std::uint32_t>(g_on12_command_slots.size())];
+    const std::uint32_t slot_idx =
+        g_on12_command_slot_cursor++ % static_cast<std::uint32_t>(g_on12_command_slots.size());
+    On12CommandSlot &slot = g_on12_command_slots[slot_idx];
     if (!slot.allocator || !slot.list)
         return false;
     if (slot.fence_value != 0 && completed < slot.fence_value)
@@ -3705,8 +3716,95 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
     dispatch.cameraFar = input.camera_far;
     dispatch.cameraFovAngleVertical = input.camera_fov_vertical;
     dispatch.viewSpaceToMetersFactor = 1.0f;
+
+    // 2026-12-25（OSD 上采样 GPU 耗时）：先回读当前已完成槽位的时间戳（无锁无等待），
+    // 再在 g_runtime.dispatch 前后写入本槽位起止时间戳；关闭 OSD 时仅 1 次 relaxed 读跳过。
+    bool record_ts = false;
+    if (g_upscale_timing_enabled.load(std::memory_order_relaxed))
+    {
+        if (!g_upscale_ts_init_attempted && g_d12dev && g_queue)
+        {
+            g_upscale_ts_init_attempted = true;
+            UINT64 freq = 0;
+            if (SUCCEEDED(g_queue->GetTimestampFrequency(&freq)) && freq > 0)
+            {
+                D3D12_QUERY_HEAP_DESC qhd {};
+                qhd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+                qhd.Count = static_cast<UINT>(g_on12_command_slots.size() * 2);
+                D3D12_HEAP_PROPERTIES hp {};
+                hp.Type = D3D12_HEAP_TYPE_READBACK;
+                D3D12_RESOURCE_DESC rd {};
+                rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                rd.Width = static_cast<UINT64>(qhd.Count) * sizeof(UINT64);
+                rd.Height = 1;
+                rd.DepthOrArraySize = 1;
+                rd.MipLevels = 1;
+                rd.SampleDesc.Count = 1;
+                rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                if (SUCCEEDED(g_d12dev->CreateQueryHeap(&qhd, IID_PPV_ARGS(&g_upscale_ts_heap))) &&
+                    SUCCEEDED(g_d12dev->CreateCommittedResource(
+                        &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
+                        nullptr, IID_PPV_ARGS(&g_upscale_ts_readback))))
+                {
+                    g_upscale_ts_freq = freq;
+                }
+                else
+                {
+                    g_upscale_ts_heap.Reset();
+                    g_upscale_ts_readback.Reset();
+                }
+            }
+        }
+        if (g_upscale_ts_heap && g_upscale_ts_readback && g_upscale_ts_freq > 0)
+        {
+            if (slot.ts_recorded)
+            {
+                D3D12_RANGE rr {
+                    static_cast<SIZE_T>(slot_idx * 2) * sizeof(UINT64),
+                    static_cast<SIZE_T>(slot_idx * 2 + 2) * sizeof(UINT64)
+                };
+                void *mapped = nullptr;
+                if (SUCCEEDED(g_upscale_ts_readback->Map(0, &rr, &mapped)) && mapped != nullptr)
+                {
+                    const auto *ts = reinterpret_cast<const UINT64 *>(mapped);
+                    const UINT64 t0 = ts[slot_idx * 2];
+                    const UINT64 t1 = ts[slot_idx * 2 + 1];
+                    D3D12_RANGE wr { 0, 0 };
+                    g_upscale_ts_readback->Unmap(0, &wr);
+                    if (t1 > t0)
+                    {
+                        const float ms = static_cast<float>(
+                            static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(g_upscale_ts_freq));
+                        if (ms > 0.01f && ms < 200.0f)
+                        {
+                            g_upscale_latest_ms.store(ms, std::memory_order_relaxed);
+                            const float prev_avg = g_upscale_avg_ms.load(std::memory_order_relaxed);
+                            const float next_avg = (prev_avg <= 0.0f) ? ms : (prev_avg * 0.92f + ms * 0.08f);
+                            g_upscale_avg_ms.store(next_avg, std::memory_order_relaxed);
+                        }
+                    }
+                }
+                slot.ts_recorded = false;
+            }
+            cmd->EndQuery(g_upscale_ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot_idx * 2);
+            record_ts = true;
+        }
+    }
+    else
+    {
+        slot.ts_recorded = false;
+    }
+
     const ffxReturnCode_t rc = g_runtime.dispatch(
         &sc.ctx, reinterpret_cast<const ffxDispatchDescHeader *>(&dispatch));
+    if (record_ts && rc == FFX_API_RETURN_OK)
+    {
+        cmd->EndQuery(g_upscale_ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot_idx * 2 + 1);
+        cmd->ResolveQueryData(g_upscale_ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+                              slot_idx * 2, 2, g_upscale_ts_readback.Get(),
+                              static_cast<UINT64>(slot_idx * 2) * sizeof(UINT64));
+        slot.ts_recorded = true;
+    }
     g_last_ffx_dispatch_rc.store(static_cast<int>(rc), std::memory_order_relaxed);
     if (rc != FFX_API_RETURN_OK)
     {
@@ -4330,6 +4428,18 @@ void release_active_sdk_module(bool allow_free_library)
 void cleanup_partial_init_locked()
 {
     g_pq_chain_active.store(false, std::memory_order_relaxed);
+    if (g_process_exiting.load(std::memory_order_acquire))
+    {
+        (void)g_upscale_ts_heap.Detach();
+        (void)g_upscale_ts_readback.Detach();
+    }
+    else
+    {
+        g_upscale_ts_heap.Reset();
+        g_upscale_ts_readback.Reset();
+    }
+    g_upscale_ts_freq = 0;
+    g_upscale_ts_init_attempted = false;
     g_shared_fence.Reset();
     g_shared_fence11.Reset();
     if (g_shared_fence_handle)
@@ -4455,6 +4565,10 @@ void set_process_exiting()
         (void)slot.allocator.Detach();
         slot.fence_event = nullptr;
     }
+    (void)g_upscale_ts_heap.Detach();
+    (void)g_upscale_ts_readback.Detach();
+    g_upscale_ts_freq = 0;
+    g_upscale_ts_init_attempted = false;
     (void)g_queue.Detach();
     (void)g_external_d12dev.Detach();
     (void)g_d12dev.Detach();
@@ -4974,7 +5088,19 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
         {
             g_gpu_interop_ready = false;
             sdk_note(L"gpu interop unavailable stage=init");
-            g_shared_fence.Reset();
+            if (g_process_exiting.load(std::memory_order_acquire))
+    {
+        (void)g_upscale_ts_heap.Detach();
+        (void)g_upscale_ts_readback.Detach();
+    }
+    else
+    {
+        g_upscale_ts_heap.Reset();
+        g_upscale_ts_readback.Reset();
+    }
+    g_upscale_ts_freq = 0;
+    g_upscale_ts_init_attempted = false;
+    g_shared_fence.Reset();
             g_shared_fence11.Reset();
             g_d11_5.Reset();
             g_depth_extract_cs.Reset();
@@ -5226,6 +5352,18 @@ void shutdown()
         detach_d12_fg_pipelines_on_exit();
     else
         reset_d12_fg_pipelines();
+    if (g_process_exiting.load(std::memory_order_acquire))
+    {
+        (void)g_upscale_ts_heap.Detach();
+        (void)g_upscale_ts_readback.Detach();
+    }
+    else
+    {
+        g_upscale_ts_heap.Reset();
+        g_upscale_ts_readback.Reset();
+    }
+    g_upscale_ts_freq = 0;
+    g_upscale_ts_init_attempted = false;
     g_shared_fence.Reset();
     g_shared_fence11.Reset();
     g_d11_5.Reset();
@@ -5319,6 +5457,18 @@ void recover_device_removed_locked()
     g_sdk_ctxs.clear();
     g_mirror_color_tex.Reset();
     g_mirror_output_tex.Reset();
+    if (g_process_exiting.load(std::memory_order_acquire))
+    {
+        (void)g_upscale_ts_heap.Detach();
+        (void)g_upscale_ts_readback.Detach();
+    }
+    else
+    {
+        g_upscale_ts_heap.Reset();
+        g_upscale_ts_readback.Reset();
+    }
+    g_upscale_ts_freq = 0;
+    g_upscale_ts_init_attempted = false;
     g_shared_fence.Reset();
     g_shared_fence11.Reset();
     if (g_shared_fence_handle)
@@ -6246,6 +6396,17 @@ bool switch_sdk_dll(const wchar_t *dll_path, const char *preferred_version)
     update_version_display_name(pick_name);
     sdk_note(L"ffx-api hot_switch_dll path=%ls version=%hs", dll_path, pick_name.c_str());
     return true;
+}
+
+void set_upscale_timing_enabled(bool enabled) noexcept
+{
+    g_upscale_timing_enabled.store(enabled, std::memory_order_relaxed);
+}
+
+void get_upscale_time_ms(float &latest_ms, float &avg_ms) noexcept
+{
+    latest_ms = g_upscale_latest_ms.load(std::memory_order_relaxed);
+    avg_ms = g_upscale_avg_ms.load(std::memory_order_relaxed);
 }
 
 void adapter_luids(std::uint64_t &d11_luid, std::uint64_t &d12_luid)

@@ -143,6 +143,9 @@ double g_ui_fps_base = 0.0;
 double g_ui_fps_avg = 0.0;
 double g_ui_fps_1pct = 0.0;
 double g_ui_ft_now = 0.0;
+double g_ui_ft_avg = 0.0;
+float g_ui_up_now = 0.0f;
+float g_ui_up_avg = 0.0f;
 std::uint32_t g_ui_fg_mult = 1u;
 
 struct VsConstBuffer
@@ -402,7 +405,7 @@ bool upload_font_atlas_locked(ID3D11Device *device, float scale)
         "启用停用应用保存到配置文件路径无法读取失败被占用已生效部分需重启游戏"
         "未检测到居中右侧避让共存环境信息显卡色彩管线呼出未应用待确认改动锁"
         "均帧时间其他设置独立通道倍率热切换立即"
-        "暂退让匹配手重切跨换挂链归属并仍更需改保");
+        "暂退让匹配手重切跨换挂链归属并仍更需改保上采样");
     builder.BuildRanges(&ranges);
 
     wchar_t win_dir[MAX_PATH] {};
@@ -495,19 +498,20 @@ void apply_optiscaler_v10_style(float scale) noexcept
     style.ItemInnerSpacing = ImVec2(6.0f, 4.0f);
     style.ScrollbarSize = 11.0f;
 
+    // 2026-12-25：OSD 面板全部改为透明底；控件保留轻半透明便于交互识别，文字清晰高对比。
     ImVec4 *c = style.Colors;
-    c[ImGuiCol_Text]                 = ImVec4(0.95f, 0.96f, 0.98f, 1.00f);
-    c[ImGuiCol_TextDisabled]         = ImVec4(0.58f, 0.62f, 0.68f, 1.00f);
-    c[ImGuiCol_WindowBg]             = ImVec4(0.00f, 0.00f, 0.00f, 0.93f); // OptiScaler v10 默认黑底 0.93
-    c[ImGuiCol_ChildBg]              = ImVec4(0.06f, 0.07f, 0.09f, 0.86f);
-    c[ImGuiCol_PopupBg]              = ImVec4(0.04f, 0.05f, 0.07f, 0.96f);
-    c[ImGuiCol_Border]               = ImVec4(1.00f, 1.00f, 1.00f, 0.14f);
-    c[ImGuiCol_FrameBg]              = ImVec4(0.12f, 0.14f, 0.18f, 0.92f);
-    c[ImGuiCol_FrameBgHovered]       = ImVec4(0.18f, 0.22f, 0.28f, 0.96f);
-    c[ImGuiCol_FrameBgActive]        = ImVec4(0.00f, 0.40f, 0.77f, 0.95f); // OptiScaler 强调蓝 #0066C4
-    c[ImGuiCol_TitleBg]              = ImVec4(0.04f, 0.05f, 0.07f, 0.98f);
-    c[ImGuiCol_TitleBgActive]        = ImVec4(0.06f, 0.08f, 0.11f, 0.98f);
-    c[ImGuiCol_TitleBgCollapsed]     = ImVec4(0.04f, 0.05f, 0.07f, 0.85f);
+    c[ImGuiCol_Text]                 = ImVec4(0.97f, 0.98f, 1.00f, 1.00f);
+    c[ImGuiCol_TextDisabled]         = ImVec4(0.80f, 0.84f, 0.90f, 0.95f);
+    c[ImGuiCol_WindowBg]             = ImVec4(0.00f, 0.00f, 0.00f, 0.00f);
+    c[ImGuiCol_ChildBg]              = ImVec4(0.00f, 0.00f, 0.00f, 0.00f);
+    c[ImGuiCol_PopupBg]              = ImVec4(0.04f, 0.05f, 0.07f, 0.86f);
+    c[ImGuiCol_Border]               = ImVec4(1.00f, 1.00f, 1.00f, 0.18f);
+    c[ImGuiCol_FrameBg]              = ImVec4(0.08f, 0.10f, 0.14f, 0.52f);
+    c[ImGuiCol_FrameBgHovered]       = ImVec4(0.14f, 0.18f, 0.24f, 0.72f);
+    c[ImGuiCol_FrameBgActive]        = ImVec4(0.00f, 0.40f, 0.77f, 0.85f); // OptiScaler 强调蓝 #0066C4
+    c[ImGuiCol_TitleBg]              = ImVec4(0.00f, 0.00f, 0.00f, 0.00f);
+    c[ImGuiCol_TitleBgActive]        = ImVec4(0.00f, 0.00f, 0.00f, 0.00f);
+    c[ImGuiCol_TitleBgCollapsed]     = ImVec4(0.00f, 0.00f, 0.00f, 0.00f);
     c[ImGuiCol_ScrollbarBg]          = ImVec4(0.03f, 0.04f, 0.05f, 0.65f);
     c[ImGuiCol_ScrollbarGrab]        = ImVec4(0.24f, 0.28f, 0.34f, 0.90f);
     c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.00f, 0.40f, 0.77f, 0.85f);
@@ -1221,24 +1225,48 @@ void draw_single_page_body()
 
     ImGui::Separator();
 
-    // 3) 性能曲线与常驻 FPS 小浮窗
+    // 3) 性能曲线与常驻 FPS 小浮窗（数据按 500ms 刷新，每类单独换行，透明底）
     {
-        const double fps_now = g_fps.fps_instant();
-        const double fps_avg = g_fps.fps_avg();
-        const double fps_low = g_fps.fps_1pct_low();
-        const std::uint32_t fg_mult = g_fps.last_presented_mult();
-        const double ft_now =
-            (fg_mult > 1u) ? g_fps.frame_ms_effective_latest() : g_fps.frame_ms_latest();
-        if (fg_mult > 1u)
+        const double now = now_ms();
+        if (now - g_last_fps_ui_ms >= 500.0 || g_ui_fps_now <= 0.0 ||
+            g_fps.last_presented_mult() != g_ui_fg_mult)
         {
-            ImGui::Text("FPS: %.1f (%s %.1fx%u)  |  %s: %.1f  |  1%%L: %.1f  |  %.2f ms",
-                        fps_now, tr("原", "Base"), g_fps.fps_base_instant(), fg_mult,
-                        tr("均", "Avg"), fps_avg, fps_low, ft_now);
+            g_last_fps_ui_ms = now;
+            g_ui_fps_now = g_fps.fps_instant();
+            g_ui_fps_base = g_fps.fps_base_instant();
+            g_ui_fps_avg = g_fps.fps_avg();
+            g_ui_fps_1pct = g_fps.fps_1pct_low();
+            g_ui_fg_mult = g_fps.last_presented_mult();
+            g_ui_ft_now = (g_ui_fg_mult > 1u)
+                              ? g_fps.frame_ms_effective_latest()
+                              : g_fps.frame_ms_latest();
+            g_ui_ft_avg = (g_ui_fg_mult > 1u)
+                              ? g_fps.frame_ms_effective_avg()
+                              : g_fps.frame_ms_avg();
+            g_ui_up_now = g_rt.upscale_ms_latest;
+            g_ui_up_avg = g_rt.upscale_ms_avg;
+        }
+        if (g_ui_fg_mult > 1u)
+        {
+            ImGui::Text("FPS: %.1f (%.1fx%u)  |  %s: %.1f  |  1%%L: %.1f",
+                        g_ui_fps_now, g_ui_fps_base, g_ui_fg_mult,
+                        tr("均", "Avg"), g_ui_fps_avg, g_ui_fps_1pct);
         }
         else
         {
-            ImGui::Text("FPS: %.1f  |  %s: %.1f  |  1%%L: %.1f  |  %.2f ms",
-                        fps_now, tr("均", "Avg"), fps_avg, fps_low, ft_now);
+            ImGui::Text("FPS: %.1f  |  %s: %.1f  |  1%%L: %.1f",
+                        g_ui_fps_now, tr("均", "Avg"), g_ui_fps_avg, g_ui_fps_1pct);
+        }
+        ImGui::Text("%s: %.2f ms  |  %s: %.2f ms",
+                    tr("帧时间", "Frame"), g_ui_ft_now, tr("均", "Avg"), g_ui_ft_avg);
+        if (g_ui_up_now > 0.0f)
+        {
+            ImGui::Text("%s: %.2f ms  |  %s: %.2f ms",
+                        tr("上采样", "Upscaler"), g_ui_up_now, tr("均", "Avg"), g_ui_up_avg);
+        }
+        else
+        {
+            ImGui::Text("%s: -", tr("上采样", "Upscaler"));
         }
 
         float samples[FpsTracker::kGraphPoints] {};
@@ -1247,8 +1275,10 @@ void draw_single_page_body()
         for (float v : samples)
             if (v > max_ms) max_ms = v;
         max_ms = std::min(max_ms * 1.15f, 80.0f);
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
         ImGui::PlotLines("##ft_plot", samples, static_cast<int>(FpsTracker::kGraphPoints), 0,
                          nullptr, 0.0f, max_ms, ImVec2(-1.0f, 40.0f * g_panel_scale));
+        ImGui::PopStyleColor();
 
         ImGui::Checkbox(tr("常驻 FPS 浮窗", "FPS Overlay"), &g_cfg.fb_osd_show_fps);
         ImGui::SameLine();
@@ -1471,17 +1501,24 @@ void build_fps_window_locked(std::uint32_t width, std::uint32_t height)
         break;
     }
 
+    // 透明底固定宽度（避免数字位数变化导致窗口抖动），每类指标单独换行 + 1px 黑色阴影提升可读性。
+    const float fixed_w = 320.0f * g_panel_scale;
+    const float fixed_h = g_fps_compact ? (98.0f * g_panel_scale) : (144.0f * g_panel_scale);
     ImGui::SetNextWindowPos(pos, ImGuiCond_Always, pivot);
-    ImGui::SetNextWindowBgAlpha(0.50f);
+    ImGui::SetNextWindowSize(ImVec2(fixed_w, fixed_h), ImGuiCond_Always);
+    ImGui::SetNextWindowBgAlpha(0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
     const ImGuiWindowFlags flags =
-        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoResize |
         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
-        ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoMove;
+        ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
 
     if (ImGui::Begin("##BridgeFpsOverlay", nullptr, flags))
     {
         const double now = now_ms();
-        if (now - g_last_fps_ui_ms >= 125.0 || g_ui_fps_now <= 0.0 ||
+        if (now - g_last_fps_ui_ms >= 500.0 || g_ui_fps_now <= 0.0 ||
             g_fps.last_presented_mult() != g_ui_fg_mult)
         {
             g_last_fps_ui_ms = now;
@@ -1493,34 +1530,64 @@ void build_fps_window_locked(std::uint32_t width, std::uint32_t height)
             g_ui_ft_now = (g_ui_fg_mult > 1u)
                               ? g_fps.frame_ms_effective_latest()
                               : g_fps.frame_ms_latest();
+            g_ui_ft_avg = (g_ui_fg_mult > 1u)
+                              ? g_fps.frame_ms_effective_avg()
+                              : g_fps.frame_ms_avg();
+            g_ui_up_now = g_rt.upscale_ms_latest;
+            g_ui_up_avg = g_rt.upscale_ms_avg;
         }
+
+        auto shadow_line = [](const char *txt, ImVec4 col = ImVec4(1.0f, 1.0f, 1.0f, 1.0f))
+        {
+            const ImVec2 p = ImGui::GetCursorPos();
+            ImGui::SetCursorPos(ImVec2(p.x + 1.0f, p.y + 1.0f));
+            ImGui::TextColored(ImVec4(0.0f, 0.0f, 0.0f, 0.88f), "%s", txt);
+            ImGui::SetCursorPos(p);
+            ImGui::TextColored(col, "%s", txt);
+        };
+
+        char line[160] {};
+        // 1) 后端 + 分辨率
+        std::snprintf(line, sizeof(line), "%s%s  |  %ux%u -> %ux%u",
+                      g_rt.backend_label.empty() ? "FFX" : g_rt.backend_label.c_str(),
+                      g_rt.fg_active ? " + FG" : "",
+                      g_rt.render_w, g_rt.render_h, g_rt.display_w, g_rt.display_h);
+        shadow_line(line, ImVec4(0.92f, 0.96f, 1.00f, 1.00f));
+
+        // 2) 帧率（实时 / 平均 / 1% Low）
         if (g_ui_fg_mult > 1u)
         {
-            ImGui::Text("%.1f FPS  (%.1fx%u)  %s + FG",
-                        g_ui_fps_now, g_ui_fps_base, g_ui_fg_mult,
-                        g_rt.backend_label.empty() ? "FFX" : g_rt.backend_label.c_str());
+            std::snprintf(line, sizeof(line), "FPS: %.1f (%.1fx%u)  |  %s: %.1f  |  1%%L: %.1f",
+                          g_ui_fps_now, g_ui_fps_base, g_ui_fg_mult,
+                          tr("均", "Avg"), g_ui_fps_avg, g_ui_fps_1pct);
         }
         else
         {
-            ImGui::Text("%.1f FPS  (%.2f ms)  %s%s",
-                        g_ui_fps_now, g_ui_ft_now,
-                        g_rt.backend_label.empty() ? "FFX" : g_rt.backend_label.c_str(),
-                        g_rt.fg_active ? " + FG" : "");
+            std::snprintf(line, sizeof(line), "FPS: %.1f  |  %s: %.1f  |  1%%L: %.1f",
+                          g_ui_fps_now, tr("均", "Avg"), g_ui_fps_avg, g_ui_fps_1pct);
         }
+        shadow_line(line, ImVec4(1.00f, 1.00f, 1.00f, 1.00f));
+
+        // 3) 帧时间（实时 / 平均）
+        std::snprintf(line, sizeof(line), "%s: %.2f ms  |  %s: %.2f ms",
+                      tr("帧时间", "Frame"), g_ui_ft_now, tr("均", "Avg"), g_ui_ft_avg);
+        shadow_line(line, ImVec4(0.92f, 0.94f, 0.98f, 1.00f));
+
+        // 4) 上采样时间（实时 / 平均）
+        if (g_ui_up_now > 0.0f)
+        {
+            std::snprintf(line, sizeof(line), "%s: %.2f ms  |  %s: %.2f ms",
+                          tr("上采样", "Upscaler"), g_ui_up_now, tr("均", "Avg"), g_ui_up_avg);
+        }
+        else
+        {
+            std::snprintf(line, sizeof(line), "%s: -", tr("上采样", "Upscaler"));
+        }
+        shadow_line(line, ImVec4(0.86f, 0.94f, 1.00f, 1.00f));
+
+        // 5) 帧时间曲线（精简模式隐藏）
         if (!g_fps_compact)
         {
-            if (g_ui_fg_mult > 1u)
-            {
-                ImGui::TextDisabled("%s: %.1f | 1%%L: %.1f | %.2f ms | %ux%u -> %ux%u",
-                                    tr("均", "Avg"), g_ui_fps_avg, g_ui_fps_1pct, g_ui_ft_now,
-                                    g_rt.render_w, g_rt.render_h, g_rt.display_w, g_rt.display_h);
-            }
-            else
-            {
-                ImGui::TextDisabled("%s: %.1f | 1%%L: %.1f | %ux%u -> %ux%u",
-                                    tr("均", "Avg"), g_ui_fps_avg, g_ui_fps_1pct,
-                                    g_rt.render_w, g_rt.render_h, g_rt.display_w, g_rt.display_h);
-            }
             float samples[FpsTracker::kGraphPoints] {};
             g_fps.graph_ms(samples);
             float max_ms = 20.0f;
@@ -1528,10 +1595,12 @@ void build_fps_window_locked(std::uint32_t width, std::uint32_t height)
                 if (v > max_ms) max_ms = v;
             ImGui::PlotLines("##fps_mini_plot", samples, static_cast<int>(FpsTracker::kGraphPoints),
                              0, nullptr, 0.0f, std::min(max_ms * 1.15f, 80.0f),
-                             ImVec2(220.0f * g_panel_scale, 34.0f * g_panel_scale));
+                             ImVec2(-1.0f, 36.0f * g_panel_scale));
         }
     }
     ImGui::End();
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar();
 }
 
 // ---- 定制 DX11 DrawData 渲染（保存/恢复完整 D3D11 状态）----

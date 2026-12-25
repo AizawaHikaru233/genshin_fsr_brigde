@@ -10518,6 +10518,8 @@ void install_context_hooks(ID3D11DeviceContext *context)
         out.version_label = ffx::selected_version_name();
         out.render_w = g_osd_render_w.load(std::memory_order_relaxed);
         out.render_h = g_osd_render_h.load(std::memory_order_relaxed);
+        ffx::set_upscale_timing_enabled(bridge_osd::should_render());
+        ffx::get_upscale_time_ms(out.upscale_ms_latest, out.upscale_ms_avg);
         {
             std::lock_guard lock(g_state_mutex);
             out.display_w = g_state.backbuffer_width;

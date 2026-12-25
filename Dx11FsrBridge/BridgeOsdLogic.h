@@ -150,6 +150,21 @@ public:
         return sum / static_cast<double>(m_count);
     }
 
+    // 窗口内平均等效呈现帧时间（含 FG 倍率）。
+    double frame_ms_effective_avg() const noexcept
+    {
+        if (m_count == 0)
+            return 0.0;
+        double sum_ms = 0.0;
+        double sum_mult = 0.0;
+        for (std::size_t i = 0; i < m_count; ++i)
+        {
+            sum_ms += static_cast<double>(m_samples[i]);
+            sum_mult += static_cast<double>(std::max<std::uint8_t>(1u, m_mults[i]));
+        }
+        return sum_mult > 0.0 ? (sum_ms / sum_mult) : 0.0;
+    }
+
     // 近 8 帧平滑瞬时呈现 FPS（含 FG 倍率）。
     double fps_instant() const noexcept
     {
@@ -534,6 +549,8 @@ struct RuntimeSnapshot
     std::uint32_t render_h = 0;
     std::uint32_t display_w = 0;
     std::uint32_t display_h = 0;
+    float upscale_ms_latest = 0.0f;
+    float upscale_ms_avg = 0.0f;
     bool backend_is_native = true;
     bool ngx_compiled = false;
     bool hdr10 = false;
