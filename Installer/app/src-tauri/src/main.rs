@@ -114,6 +114,10 @@ fn post_state(app: &AppHandle) {
                 "value": srinput::effective(&s),
                 "available": srinput::ini_path(&s).is_some(),
             },
+            "fgInput": {
+                "value": srinput::effective_fg(&s),
+                "available": srinput::ini_path(&s).is_some(),
+            },
             "renderScale": renderscale::read(&s),
             "modsDir": s.mods_dir,
             "modsDefault": paths::to_display(&paths::payload_dir().join("TextureLoader\\Mods")),
@@ -774,9 +778,8 @@ fn on_switch_version(app: &AppHandle, msg: &Value) {
     );
 }
 
-/// 主页「超分输入类型」：只改**已安装那份** `Dx11FsrBridge.ini` 的 `FbUpscaleBackend`。
-/// 规则跟随桥（只认精确小写的 auto / native / ngx），安装器不替它纠错；写成功后再补一次
-/// `nvngx_dlss.dll` —— 切到 ngx（或 RTX 上的 auto）时桥需要它，不能等下次安装。
+/// 主页「超分输入类型」：改**已安装那份** `Dx11FsrBridge.ini` 的 `FbUpscale` / `FbUpscaleBackend`。
+/// 规则跟随桥（off / auto / native / ngx），写成功后再补一次 `nvngx_dlss.dll`。
 fn on_sr_input(app: &AppHandle, msg: &Value) {
     let value = msg["value"].as_str().unwrap_or_default().to_string();
     let s = snapshot(app);
@@ -787,7 +790,25 @@ fn on_sr_input(app: &AppHandle, msg: &Value) {
             ensure_dlss(app, &s);
         }
         Err(err) => {
-            log::write(&format!("[bridge] 写 FbUpscaleBackend 失败: {err}"));
+            log::write(&format!("[bridge] 写 FbUpscale/FbUpscaleBackend 失败: {err}"));
+            send(app, json!({ "type": "error", "message": err }));
+        }
+    }
+}
+
+/// 主页「帧生成」：改**已安装那份** `Dx11FsrBridge.ini` 的 `FbFrameGen` / `FbFrameGenBackend`。
+/// 规则跟随桥（off / auto / native / ngx），默认 off。
+fn on_fg_input(app: &AppHandle, msg: &Value) {
+    let value = msg["value"].as_str().unwrap_or_default().to_string();
+    let s = snapshot(app);
+    match srinput::write_fg(&s, &value) {
+        Ok(()) => {
+            log::write(&format!("[bridge] 帧生成输入类型 -> {value}"));
+            post_state(app);
+            ensure_dlss(app, &s);
+        }
+        Err(err) => {
+            log::write(&format!("[bridge] 写 FbFrameGen/FbFrameGenBackend 失败: {err}"));
             send(app, json!({ "type": "error", "message": err }));
         }
     }
@@ -1335,6 +1356,7 @@ fn bridge(window: WebviewWindow, app: AppHandle, msg: Value) {
         "switchVersion" => on_switch_version(&app, &msg),
         "unlockerConfig" => on_unlocker_config(&app, &msg),
         "srInput" => on_sr_input(&app, &msg),
+        "fgInput" => on_fg_input(&app, &msg),
         "renderScale" => on_render_scale(&app, &msg),
         "modsDir" => on_mods_dir(&app, msg["dir"].as_str().map(str::to_string)),
         "pickMods" => {

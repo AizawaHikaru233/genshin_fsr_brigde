@@ -546,7 +546,7 @@
           </div>
         </div>
 
-        <!-- 超分输入类型：只镜像 Dx11FsrBridge.ini 的 FbUpscaleBackend，选完立刻写回那份 ini -->
+        <!-- 超分输入类型：镜像 Dx11FsrBridge.ini 的 FbUpscale + FbUpscaleBackend，选完立刻写回那份 ini -->
         <div class="row intro" style="animation-delay:120ms">
           <div class="ico">
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
@@ -560,7 +560,29 @@
           </div>
           <div class="seg" id="srseg" role="group" aria-label="超分输入类型">
             <span class="segthumb"></span>
+            <button type="button" data-v="off" aria-pressed="false">Off</button>
             <button type="button" data-v="auto" aria-pressed="true">Auto</button>
+            <button type="button" data-v="native" aria-pressed="false">FFX</button>
+            <button type="button" data-v="ngx" aria-pressed="false">NVNGX</button>
+          </div>
+        </div>
+
+        <!-- 帧生成开关与输入类型：镜像 Dx11FsrBridge.ini 的 FbFrameGen + FbFrameGenBackend，默认 Off -->
+        <div class="row intro" style="animation-delay:140ms">
+          <div class="ico">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="5" width="11" height="14" rx="2"/><path d="M14 8h4a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-4"/>
+              <path d="M7.5 12h3M9 10.5v3"/>
+            </svg>
+          </div>
+          <div style="min-width:0">
+            <div class="rlabel">帧生成</div>
+            <div class="rvalue srnote">控制帧生成开关与输入接口，默认关闭；Auto 跟随超分后端，不支持时自动回落 FFX</div>
+          </div>
+          <div class="seg" id="fgseg" role="group" aria-label="帧生成">
+            <span class="segthumb"></span>
+            <button type="button" data-v="off" aria-pressed="true">Off</button>
+            <button type="button" data-v="auto" aria-pressed="false">Auto</button>
             <button type="button" data-v="native" aria-pressed="false">FFX</button>
             <button type="button" data-v="ngx" aria-pressed="false">NVNGX</button>
           </div>
@@ -1070,8 +1092,10 @@
     uiLang: 'system',    // 界面语言：system | zh | en
     theme: 'system',     // 明暗主题：system | light | dark
     shortcutOn: true,    // 安装时创建桌面快捷方式
-    srInput: 'auto',     // 超分输入类型：auto | native | ngx（= Dx11FsrBridge.ini 的 FbUpscaleBackend）
+    srInput: 'auto',     // 超分输入类型：off | auto | native | ngx（= FbUpscale + FbUpscaleBackend）
     srAvailable: false,  // 桥装好了、那份 ini 在，才允许改
+    fgInput: 'off',      // 帧生成：off | auto | native | ngx（= FbFrameGen + FbFrameGenBackend，默认 off）
+    fgAvailable: false,  // 桥装好了、那份 ini 在，才允许改
     renderScale: {
       available: false,
       menuEnabled: true,
@@ -1745,6 +1769,7 @@
   function placeAllThumbs(){
     fpsControls.forEach(function(c){ placeThumb(c, false); });
     if (srSeg) syncSegThumb(srSeg, false);
+    if (fgSeg) syncSegThumb(fgSeg, false);
   }
 
   function syncFpsUI(){
@@ -1811,6 +1836,27 @@
         state.srInput = b.dataset.v;
         syncSrInput();
         host.send({type:'srInput', value: b.dataset.v});
+      });
+    });
+  }
+
+  // ── 帧生成开关与输入类型 ──
+  var fgSeg = $('#fgseg');
+  function syncFgInput(){
+    if (!fgSeg) return;
+    [].forEach.call(fgSeg.querySelectorAll('button'), function(b){
+      b.setAttribute('aria-pressed', b.dataset.v === state.fgInput ? 'true' : 'false');
+      b.disabled = !state.fgAvailable;
+    });
+    syncSegThumb(fgSeg, true);
+  }
+  if (fgSeg){
+    [].forEach.call(fgSeg.querySelectorAll('button'), function(b){
+      b.addEventListener('click', function(){
+        if (b.disabled || b.getAttribute('aria-pressed') === 'true') return;
+        state.fgInput = b.dataset.v;
+        syncFgInput();
+        host.send({type:'fgInput', value: b.dataset.v});
       });
     });
   }
@@ -2864,10 +2910,13 @@ $('#warnscrim').addEventListener('click', function(){ closeWarn(false, false); }
       applyAppearance();
       state.srInput = (msg.srInput && msg.srInput.value) || 'auto';
       state.srAvailable = !!(msg.srInput && msg.srInput.available);
+      state.fgInput = (msg.fgInput && msg.fgInput.value) || 'off';
+      state.fgAvailable = !!(msg.fgInput && msg.fgInput.available);
       if (msg.renderScale) state.renderScale = msg.renderScale;
       if (rsNote) rsNote.dataset.touched = '';
       syncFpsUI();
       syncSrInput();
+      syncFgInput();
       syncRenderScale();
       buildRows();
       updateSummary();
@@ -3075,6 +3124,8 @@ $('#warnscrim').addEventListener('click', function(){ closeWarn(false, false); }
     '帧率上限':'Frame rate cap', '安装内容':'Injection list', '保存':'Save',
     '超分输入类型':'Super resolution input',
     '这是超分输入接口，不是超分选择，Auto 为 N 卡使用 NVNGX，A 卡使用 FFX 更稳定':'This picks the super resolution input interface, not the upscaler. Auto uses NVNGX on NVIDIA and FFX on AMD, which is more stable.',
+    '帧生成':'Frame generation',
+    '控制帧生成开关与输入接口，默认关闭；Auto 跟随超分后端，不支持时自动回落 FFX':'Controls frame generation and its input interface (off by default). Auto follows the upscaler backend and falls back to FFX if unsupported.',
     '渲染精度档位':'Render scale tiers',
     '写进 Dx11FsrBridge.ini，重启游戏生效（9 档依次对应游戏菜单，范围 0.2 – 2.0）':'Written to Dx11FsrBridge.ini; restart the game to apply (9 tiers map to the in-game menu, 0.2–2.0).',
     '恢复默认':'Restore defaults', '保存档位':'Save tiers',
