@@ -10806,6 +10806,7 @@ void install_context_hooks(ID3D11DeviceContext *context)
         out.fg_active = (d3d12_proxy::fg_presented_multiplier() > 1u) || sl_fg_active;
         out.fg_paused_by_backend = sl_fg_paused || ffx_fg_paused;
         out.fg_hot_toggleable = ffx_fg_ready || sl_fg_ready;
+        out.fg_startup_failed = g_config.fb_frame_gen && !ffx_fg_ready && !sl_fg_ready;
         out.fg_is_streamline = sl_fg_ready;
         out.fg_label = sl_fg_ready ? "DLSS-G" : (ffx_fg_ready ? "FSR-FG" : ((bk == ffx::BackendKind::Ngx) ? "DLSS-G" : "FSR-FG"));
         out.reflex_boost_hot_toggleable = false;
@@ -12966,17 +12967,15 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                 ngx::set_dlssg_shared_input(false);
             }
 #endif
-            // 2026-12-26（NGX 超分 + FFX FSR 帧生成 & 不支持 DLSS-G 显卡自动回退 FFX FG）：
-            //   1) 显式 FbFrameGenBackend=native 时不再限制超分必须是 FFX（NGX+FSR FG 直接放行）；
-            //   2) 请求 NGX 帧生成但预检未放行（如无 OptiScaler 的 AMD/Intel/RTX 20-30 系）时，
-            //      自动回退到 FFX FSR FG，避免帧生成静默失效。
+            // 2026-12-26（不支持所选帧生成后端时不静默回退 FSR FG，而是直接失效并在 OSD 提示未生效）：
+            //   1) 显式/自动选 native 时放行 FFX FG（兼容 FFX 与 NGX 超分后端）；
+            //   2) 请求 NGX 帧生成但预检未放行（如无 OptiScaler 的非 DLSS-G 显卡）时不再回退 FFX FG，
+            //      保持无帧生成并由 OSD 明确提示「帧生成未生效」。
             const bool reshade_present =
                 detect_reshade_for_factory_hook(original_create_swap_chain_for_hwnd);
-            bool want_fg =
-                g_config.fb_frame_gen && !dlssg_streamline_allowed &&
-                (fg_wants_native() || fg_wants_ngx());
+            const bool want_fg = fg_wants_native() && !dlssg_streamline_allowed;
             if (fg_wants_ngx() && !dlssg_streamline_allowed)
-                LOG_INFO(blog::cat::core, "ngx_dlssg fallback=ffx_fg reason=precheck_denied");
+                LOG_WARN(blog::cat::core, "ngx_dlssg inactive reason=precheck_denied no_fallback=1");
             const bool opti_fsrfg_input = want_fg && optiscaler_fg_input_is_fsrfg();
             cb.enable_frame_gen = want_fg;
             cb.enable_hudless = want_fg && g_config.ffx_frame_gen_hudless;
@@ -13107,21 +13106,12 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                     LOG_WARN(blog::cat::core,
                              "d3d12_swapchain_proxy failed hr=" +
                                  hex64(static_cast<std::uint32_t>(proxy_hr)) +
-                                 " streamline=1 fallback=ffx_fg");
-                    // 2026-12-26（不支持 DLSS-G 显卡回退）：Streamline 建链失败（如 RTX 20/30 系
-                    // slIsFeatureSupported 拒载或 OptiScaler 未拦截）时，清空 Streamline 钩子并自动回退 FFX FSR FG。
+                                 " streamline=1 fg_inactive=1 fallback=" +
+                                 (g_config.fb_d3d12_swapchain ? "plain_proxy" : "native_d3d11"));
+                    // 2026-12-26：Streamline 建链失败时不静默回退 FFX FG，清空 Streamline 钩子回落无 FG 路径，
+                    // 由 OSD 明确提示「帧生成未生效」。
                     cb.streamline = d3d12_proxy::StreamlineHooks {};
                     ngx::set_dlssg_shared_input(false);
-                    if (g_config.fb_frame_gen)
-                    {
-                        want_fg = true;
-                        const bool fb_opti_fsrfg = optiscaler_fg_input_is_fsrfg();
-                        cb.enable_frame_gen = true;
-                        cb.enable_hudless = g_config.ffx_frame_gen_hudless;
-                        cb.enable_separate_ui = g_config.ffx_frame_gen_hudless && !fb_opti_fsrfg;
-                        cb.enable_antilag2 = low_latency_uses_antilag2();
-                        cb.bypass_reshade_d3d12 = reshade_present;
-                    }
                 }
             }
 #endif

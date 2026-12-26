@@ -622,6 +622,7 @@ struct RuntimeSnapshot
     bool pq_active = false;
     bool fg_active = false;
     bool fg_paused_by_backend = false;
+    bool fg_startup_failed = false; // 启动期请求了帧生成但当前显卡不支持或后端初始化失败（未生效）
     bool separate_ui_active = false;
     bool upscale_hot_toggleable = true;
     bool fg_hot_toggleable = false;

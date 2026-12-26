@@ -410,7 +410,7 @@ bool upload_font_atlas_locked(ID3D11Device *device, float scale)
         "未检测到居中右侧避让共存环境信息显卡色彩管线呼出未应用待确认改动锁"
         "均帧时间其他设置独立通道倍率热切换立即"
         "暂退让匹配手重切跨换挂链归属并仍更需改保上采样紧凑单行锁定不透明度更新间隔毫秒复位"
-        "直派发绕过半节拍零残留通");
+        "直派发绕过半节拍零残留通接管调整请内细项下卡支持所选或初始化生效");
     builder.BuildRanges(&ranges);
 
     wchar_t win_dir[MAX_PATH] {};
@@ -1016,6 +1016,10 @@ void draw_single_page_body()
             fg_str = std::string("FG: ") + (g_rt.fg_label.empty() ? "ON" : g_rt.fg_label) +
                      (g_rt.separate_ui_active ? " + UI" : "");
         }
+        else if (g_rt.fg_startup_failed)
+        {
+            fg_str = tr("FG: 未生效 (不支持/初始化失败)", "FG: Inactive (Unsupported/Init failed)");
+        }
         else if (g_rt.fg_paused_by_backend)
         {
             fg_str = tr("FG: 已退让 (超分不匹配)", "FG: Yielded (Backend mismatch)");
@@ -1074,6 +1078,46 @@ void draw_single_page_body()
                      (g_lang == Language::Zh) ? bk_zh : bk_en, bk_count);
         help_tooltip("可热切换 FFX (FSR) / NGX (DLSS)，点击「应用」生效。",
                      "Hot-switch FFX (FSR) / NGX (DLSS). Click Apply to confirm.");
+    }
+
+    // 帧生成后端（跨后端需保存重启；即使接入 OptiScaler 仍保留可选）
+    {
+        const char *fg_bk_zh[] = { "跟随超分 (auto)", "FFX FG (native)", "DLSS-G (ngx)" };
+        const char *fg_bk_en[] = { "Follow (auto)", "FFX FG (native)", "DLSS-G (ngx)" };
+        ImGui::SetNextItemWidth(combo_w);
+        ImGui::Combo(tr("帧生成后端 (重启)", "FG Backend (Restart)"), &g_cfg.fb_frame_gen_backend,
+                     (g_lang == Language::Zh) ? fg_bk_zh : fg_bk_en, 3);
+        help_tooltip("选择 FFX FG 或 DLSS-G 后端（需保存重启）；若当前显卡不支持所选后端且无转接层，帧生成将不生效。",
+                     "Select FFX FG or DLSS-G backend (restart required). Inactive if unsupported on this GPU.");
+        if (g_rt.fg_startup_failed)
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.00f, 0.45f, 0.35f, 1.00f));
+            ImGui::TextWrapped("%s",
+                               tr("帧生成未生效：当前显卡不支持所选帧生成后端，或运行时初始化失败。",
+                                  "Frame Gen inactive: selected FG backend is unsupported on this GPU or failed to initialize."));
+            ImGui::PopStyleColor();
+        }
+        else if (g_rt.fg_paused_by_backend)
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.78f, 0.24f, 1.00f));
+            ImGui::TextWrapped("%s",
+                               tr("超分与帧生成后端不匹配，帧生成已退让关闭；切回原超分后需手动重开。",
+                                  "Upscaler/FG mismatch; FG yielded off. Re-enable manually after switching back."));
+            ImGui::PopStyleColor();
+        }
+    }
+
+    // 2026-12-26（OptiScaler 接管提示）：检测到 OptiScaler 时，SDK/模型版本/预设/帧生成细项
+    // 均由 OptiScaler 接管，Bridge 仅保留上方开关与后端切换可选，其余置灰禁用并明确提示。
+    const bool opti_takeover = g_rt.optiscaler_present;
+    if (opti_takeover)
+    {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.78f, 0.24f, 1.00f));
+        ImGui::TextWrapped("%s",
+                           tr("已检测到 OptiScaler：以下模型版本、预设与帧生成细项已由 OptiScaler 接管（已禁止切换），请在 OptiScaler 菜单内调整。",
+                              "OptiScaler detected: model/FG versions, presets, and FG options below are managed by OptiScaler (locked)."));
+        ImGui::PopStyleColor();
+        ImGui::BeginDisabled(true);
     }
 
     // 仅 NGX (DLSS) 激活时显示：DLSS 版本（Bridge/NVIDIA/OptiScaler/驱动枚举）+ DLSS 预设 + DLSS-G 倍率
@@ -1280,24 +1324,8 @@ void draw_single_page_body()
                          g_cfg.ffx_antilag2_max_fps == 0 ? tr("不限 (0)", "Off (0)") : "%d FPS");
     }
 
-    // 帧生成后端（跨后端需保存重启）
-    {
-        const char *fg_bk_zh[] = { "跟随超分 (auto)", "FFX FG (native)", "DLSS-G (ngx)" };
-        const char *fg_bk_en[] = { "Follow (auto)", "FFX FG (native)", "DLSS-G (ngx)" };
-        ImGui::SetNextItemWidth(combo_w);
-        ImGui::Combo(tr("帧生成后端 (重启)", "FG Backend (Restart)"), &g_cfg.fb_frame_gen_backend,
-                     (g_lang == Language::Zh) ? fg_bk_zh : fg_bk_en, 3);
-        help_tooltip("DLSS-G 与 FFX FG 跨后端切换受交换链归属限制需保存重启；切换到不匹配的超分后端时会自动退让关闭帧生成。",
-                     "Switching DLSS-G <-> FFX FG requires restart; switching to a mismatched upscaler yields FG off.");
-        if (g_rt.fg_paused_by_backend)
-        {
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.78f, 0.24f, 1.00f));
-            ImGui::TextWrapped("%s",
-                               tr("超分与帧生成后端不匹配，帧生成已退让关闭；切回原超分后需手动重开。",
-                                  "Upscaler/FG mismatch; FG yielded off. Re-enable manually after switching back."));
-            ImGui::PopStyleColor();
-        }
-    }
+    if (opti_takeover)
+        ImGui::EndDisabled();
 
     // 共用实时画面项（紧凑同行排版）
     ImGui::Checkbox(tr("名牌防拖影分流", "Nameplate Split"), &g_cfg.fb_nameplate_split);
