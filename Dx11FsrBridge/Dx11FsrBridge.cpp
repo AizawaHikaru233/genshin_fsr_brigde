@@ -6703,54 +6703,19 @@ ngx_dlssg::PrecheckInput ngx_dlssg_conflict_probe()
     // OptiScaler 菜单无法识别而无法切回（死锁）。保留 FGInput=dlssg|nukems 检测用于
     // 非 NVIDIA 显卡经 OptiScaler StreamlineSpoofing 透传；用户若改用 OptiScaler 自有
     // OptiFG 或手动启用 FGOutput=DLSSG（双 Streamline 嵌套），自行将 NgxDlssg 设为 off。
-    // 2026-12-26（OptiScaler 转接兼容）：当 OptiScaler.dll 已加载且用户请求 NGX 帧生成时，
-    // 除 OptiScaler.ini 显式写 FGInput=NoFG / FSRFG 外（含默认 FGInput=Auto / 缺省 / DLSSG / Nukems），
-    // 一律放行非 NVIDIA 显卡加载 Streamline 供 OptiScaler 识别并转接至 FSR FG / OptiFG。
-    if (GetModuleHandleW(L"OptiScaler.dll") != nullptr)
+    // 2026-12-26（解除 OptiScaler FGInput=None/FSRFG 死锁）：
+    // 只要检测到 OptiScaler.dll 已加载且用户请求了 NGX 帧生成（fg_wants_ngx），一律放行 Streamline 建链，
+    // 不再因 OptiScaler.ini 当前停留在 NoFG/None/FSRFG 而拒载 Streamline（否则 OptiScaler 菜单永远
+    // 探测不到 DLSS-G 输入、无法切到 DLSSG/Nukems/NvngxFG）。
+    if (GetModuleHandleW(L"OptiScaler.dll") != nullptr && in.enabled)
     {
-        bool explicit_non_dlssg = false;
-        bool explicit_dlssg = false;
-        wchar_t buf[64] {};
-        for (const std::filesystem::path &ini_path : optiscaler_ini_candidates())
-        {
-            std::error_code error;
-            if (!std::filesystem::exists(ini_path, error))
-                continue;
-
-            const DWORD len = GetPrivateProfileStringW(
-                L"FrameGen", L"FGInput", L"", buf, static_cast<DWORD>(std::size(buf)),
-                ini_path.c_str());
-            if (ngx_dlssg::parse_optiscaler_fg_input_dlssg(
-                    buf, static_cast<std::size_t>(len), std::size(buf)))
-            {
-                explicit_dlssg = true;
-            }
-            else if (len > 0)
-            {
-                std::wstring v(buf, len);
-                while (!v.empty() && (v.front() == L' ' || v.front() == L'\t'))
-                    v.erase(v.begin());
-                while (!v.empty() && (v.back() == L' ' || v.back() == L'\t'))
-                    v.pop_back();
-                if (_wcsicmp(v.c_str(), L"nofg") == 0 ||
-                    _wcsicmp(v.c_str(), L"fsrfg") == 0 ||
-                    _wcsicmp(v.c_str(), L"xefg") == 0 ||
-                    _wcsicmp(v.c_str(), L"upscaler") == 0)
-                {
-                    explicit_non_dlssg = true;
-                }
-            }
-        }
-        if (explicit_dlssg || (!explicit_non_dlssg && in.enabled))
-        {
-            in.optiscaler_fg_input_dlssg = true;
-            if (g_config.fb_frame_gen_backend == BackendPref::Ngx)
-                in.backend_is_ngx = true;
-        }
+        in.optiscaler_fg_input_dlssg = true;
+        if (g_config.fb_frame_gen_backend == BackendPref::Ngx)
+            in.backend_is_ngx = true;
     }
     if (in.optiscaler_fg_input_dlssg)
     {
-        LOG_INFO(blog::cat::fg, "ngx_dlssg optiscaler_input_passthrough fg_input=auto_or_dlssg");
+        LOG_INFO(blog::cat::fg, "ngx_dlssg optiscaler_input_passthrough enabled=1");
     }
     return in;
 }
@@ -12967,15 +12932,17 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                 ngx::set_dlssg_shared_input(false);
             }
 #endif
-            // 2026-12-26（不支持所选帧生成后端时不静默回退 FSR FG，而是直接失效并在 OSD 提示未生效）：
-            //   1) 显式/自动选 native 时放行 FFX FG（兼容 FFX 与 NGX 超分后端）；
-            //   2) 请求 NGX 帧生成但预检未放行（如无 OptiScaler 的非 DLSS-G 显卡）时不再回退 FFX FG，
-            //      保持无帧生成并由 OSD 明确提示「帧生成未生效」。
+            // 2026-12-26（恢复不支持后端自动回落 FFX FSR FG）：
+            //   1) 显式/自动选 native 时走 FFX FG（兼容 FFX 与 NGX 超分后端）；
+            //   2) 请求 NGX 帧生成但预检未放行（如无 OptiScaler 的非 DLSS-G 显卡或缺少 Streamline 运行时）时，
+            //      自动回落到 FFX FSR FG，确保帧生成始终可用且 OptiScaler 可识别后端。
             const bool reshade_present =
                 detect_reshade_for_factory_hook(original_create_swap_chain_for_hwnd);
-            const bool want_fg = fg_wants_native() && !dlssg_streamline_allowed;
+            bool want_fg =
+                g_config.fb_frame_gen && !dlssg_streamline_allowed &&
+                (fg_wants_native() || fg_wants_ngx());
             if (fg_wants_ngx() && !dlssg_streamline_allowed)
-                LOG_WARN(blog::cat::core, "ngx_dlssg inactive reason=precheck_denied no_fallback=1");
+                LOG_INFO(blog::cat::core, "ngx_dlssg fallback=ffx_fg reason=precheck_denied");
             const bool opti_fsrfg_input = want_fg && optiscaler_fg_input_is_fsrfg();
             cb.enable_frame_gen = want_fg;
             cb.enable_hudless = want_fg && g_config.ffx_frame_gen_hudless;
@@ -13106,12 +13073,21 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                     LOG_WARN(blog::cat::core,
                              "d3d12_swapchain_proxy failed hr=" +
                                  hex64(static_cast<std::uint32_t>(proxy_hr)) +
-                                 " streamline=1 fg_inactive=1 fallback=" +
-                                 (g_config.fb_d3d12_swapchain ? "plain_proxy" : "native_d3d11"));
-                    // 2026-12-26：Streamline 建链失败时不静默回退 FFX FG，清空 Streamline 钩子回落无 FG 路径，
-                    // 由 OSD 明确提示「帧生成未生效」。
+                                 " streamline=1 fallback=ffx_fg");
+                    // 2026-12-26：Streamline 建链失败时清空 Streamline 钩子并自动回落 FFX FSR FG，
+                    // 确保帧生成可用且 OptiScaler 仍能识别帧生成后端。
                     cb.streamline = d3d12_proxy::StreamlineHooks {};
                     ngx::set_dlssg_shared_input(false);
+                    if (g_config.fb_frame_gen)
+                    {
+                        want_fg = true;
+                        const bool fb_opti_fsrfg = optiscaler_fg_input_is_fsrfg();
+                        cb.enable_frame_gen = true;
+                        cb.enable_hudless = g_config.ffx_frame_gen_hudless;
+                        cb.enable_separate_ui = g_config.ffx_frame_gen_hudless && !fb_opti_fsrfg;
+                        cb.enable_antilag2 = low_latency_uses_antilag2();
+                        cb.bypass_reshade_d3d12 = reshade_present;
+                    }
                 }
             }
 #endif
