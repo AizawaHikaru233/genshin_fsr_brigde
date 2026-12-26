@@ -715,11 +715,6 @@ function Prepare-FpsStage {
     # GUI 安装器 + 包根 README（单一事实来源）
     Copy-Item -LiteralPath $guiInstallerExe -Destination (Join-Path $Stage 'GenshinFSRBridgeInstaller.exe') -Force
     Copy-Item -LiteralPath (Join-Path $root 'README.md') -Destination (Join-Path $Stage 'README.md') -Force
-    # 主 README 里引用了 assets/readme 的演示图，一起带上，包内看图不会 404
-    $readmeAssets = Join-Path $root 'assets\readme'
-    if (Test-Path -LiteralPath $readmeAssets -PathType Container) {
-        Copy-Item -LiteralPath $readmeAssets -Destination (Join-Path $Stage 'assets\readme') -Recurse -Force
-    }
     Copy-Item -LiteralPath (Join-Path $packageAssets 'Feedback.txt') -Destination $Stage -Force
     [IO.File]::WriteAllText((Join-Path $Stage 'Package-Version.txt'), "$Version`r`n", [Text.UTF8Encoding]::new($false))
     # 上游版本基线（GUI 安装器按此下载缺失组件，保持构建基线一致）。
