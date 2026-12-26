@@ -515,6 +515,10 @@ struct EditableConfig
     int fb_low_latency_backend = 0; // 0=auto, 1=native, 2=ngx
     bool fb_pq_chain = true;
     bool fb_transparent_jitter = true;
+    bool fb_outline_width_auto = false;
+    float fb_outline_width_scale = 1.0f;
+    bool fb_outline_z_offset_auto = true;
+    float fb_outline_z_offset_scale = 1.0f;
 };
 
 inline bool float_near(float a, float b) noexcept
@@ -555,7 +559,11 @@ inline bool has_restart_changes(const EditableConfig &saved, const EditableConfi
            low_latency_change_needs_restart(saved.fb_low_latency, cur.fb_low_latency, reflex_hot_ok) ||
            saved.fb_low_latency_backend != cur.fb_low_latency_backend ||
            saved.fb_pq_chain != cur.fb_pq_chain ||
-           saved.fb_transparent_jitter != cur.fb_transparent_jitter;
+           saved.fb_transparent_jitter != cur.fb_transparent_jitter ||
+           saved.fb_outline_width_auto != cur.fb_outline_width_auto ||
+           (!cur.fb_outline_width_auto && !float_near(saved.fb_outline_width_scale, cur.fb_outline_width_scale)) ||
+           saved.fb_outline_z_offset_auto != cur.fb_outline_z_offset_auto ||
+           (!cur.fb_outline_z_offset_auto && !float_near(saved.fb_outline_z_offset_scale, cur.fb_outline_z_offset_scale));
 }
 
 inline bool has_any_changes(const EditableConfig &saved, const EditableConfig &cur) noexcept
@@ -577,6 +585,10 @@ inline bool has_any_changes(const EditableConfig &saved, const EditableConfig &c
            saved.fb_low_latency_backend != cur.fb_low_latency_backend ||
            saved.fb_pq_chain != cur.fb_pq_chain ||
            saved.fb_transparent_jitter != cur.fb_transparent_jitter ||
+           saved.fb_outline_width_auto != cur.fb_outline_width_auto ||
+           (!cur.fb_outline_width_auto && !float_near(saved.fb_outline_width_scale, cur.fb_outline_width_scale)) ||
+           saved.fb_outline_z_offset_auto != cur.fb_outline_z_offset_auto ||
+           (!cur.fb_outline_z_offset_auto && !float_near(saved.fb_outline_z_offset_scale, cur.fb_outline_z_offset_scale)) ||
            saved.fb_nameplate_split != cur.fb_nameplate_split ||
            saved.fb_nameplate_hires != cur.fb_nameplate_hires ||
            saved.ffx_non_linear != cur.ffx_non_linear ||
@@ -694,6 +706,36 @@ inline std::vector<IniEdit> build_ini_edits(const EditableConfig &c,
         add(S, "FbPqChain", c.fb_pq_chain ? "1" : "0");
     if (baseline == nullptr || baseline->fb_transparent_jitter != c.fb_transparent_jitter)
         add(S, "FbTransparentJitter", c.fb_transparent_jitter ? "1" : "0");
+    if (baseline == nullptr ||
+        baseline->fb_outline_width_auto != c.fb_outline_width_auto ||
+        (!c.fb_outline_width_auto && !float_near(baseline->fb_outline_width_scale, c.fb_outline_width_scale)))
+    {
+        if (c.fb_outline_width_auto)
+        {
+            add(S, "FbOutlineWidthScale", "auto");
+        }
+        else
+        {
+            char obuf[32] {};
+            std::snprintf(obuf, sizeof(obuf), "%.2f", std::clamp(c.fb_outline_width_scale, 0.25f, 4.0f));
+            add(S, "FbOutlineWidthScale", obuf);
+        }
+    }
+    if (baseline == nullptr ||
+        baseline->fb_outline_z_offset_auto != c.fb_outline_z_offset_auto ||
+        (!c.fb_outline_z_offset_auto && !float_near(baseline->fb_outline_z_offset_scale, c.fb_outline_z_offset_scale)))
+    {
+        if (c.fb_outline_z_offset_auto)
+        {
+            add(S, "FbOutlineZOffsetScale", "auto");
+        }
+        else
+        {
+            char zbuf[32] {};
+            std::snprintf(zbuf, sizeof(zbuf), "%.2f", std::clamp(c.fb_outline_z_offset_scale, 0.25f, 8.0f));
+            add(S, "FbOutlineZOffsetScale", zbuf);
+        }
+    }
 
     if (baseline == nullptr || baseline->fb_nameplate_split != c.fb_nameplate_split)
         add(S, "FbNameplateOverlaySplit", c.fb_nameplate_split ? "1" : "0");

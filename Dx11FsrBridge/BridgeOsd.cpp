@@ -1464,8 +1464,8 @@ void draw_single_page_body()
     ImGui::Spacing();
 
     // 4) 其他启动配置（可折叠，默认收起）
-    if (ImGui::CollapsingHeader(tr("其他配置（低延迟 / HDR / 日志）###MoreSec",
-                                   "More Settings (Low Latency / HDR / Log)###MoreSec")))
+    if (ImGui::CollapsingHeader(tr("其他配置（低延迟 / 描边 / HDR / 日志）###MoreSec",
+                                   "More Settings (Low Latency / Outline / HDR / Log)###MoreSec")))
     {
         const char *ll_zh[] = { "关闭 (off)", "开启 (on)", "Boost (boost)" };
         const char *ll_en[] = { "Off", "On", "Boost" };
@@ -1492,6 +1492,34 @@ void draw_single_page_body()
         ImGui::Checkbox(tr("HDR10 PQ 链 (重启)", "HDR10 PQ (Restart)"), &g_cfg.fb_pq_chain);
         ImGui::SameLine();
         ImGui::Checkbox(tr("透明抖动修复 (重启)", "Transparent Jitter"), &g_cfg.fb_transparent_jitter);
+
+        // 2026-12-26：暴露角色描边宽度与 Z 偏移倍率（一次性 VS 修补，需保存到 INI 并重启游戏生效）。
+        ImGui::Checkbox(tr("角色描边自适应 (auto · 重启)", "Outline Width Auto (Restart)"),
+                        &g_cfg.fb_outline_width_auto);
+        help_tooltip("高分辨率下按显示高度/1080 自动补偿角色描边粗细（4K=2.0）；取消勾选可手动调节，需保存到 INI 并重启。",
+                     "Auto-scale character outline width by display_height/1080 (2.0 at 4K). Save to INI and restart.");
+        if (!g_cfg.fb_outline_width_auto)
+        {
+            ImGui::SetNextItemWidth(combo_w);
+            ImGui::SliderFloat(tr("角色描边宽度 (重启)", "Outline Width (Restart)"),
+                               &g_cfg.fb_outline_width_scale, 0.25f, 4.0f, "%.2f");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("1.0##ow"))
+                g_cfg.fb_outline_width_scale = 1.0f;
+        }
+        ImGui::Checkbox(tr("描边 Z 偏移自适应 (auto · 重启)", "Outline Z-Offset Auto (Restart)"),
+                        &g_cfg.fb_outline_z_offset_auto);
+        help_tooltip("跟随描边宽度自动补偿 Z 偏移，防止加粗后穿模；取消勾选可手动调节（0.25~8.0），需保存重启。",
+                     "Auto-compensate outline Z-offset to prevent clipping when thickened. Save to INI and restart.");
+        if (!g_cfg.fb_outline_z_offset_auto)
+        {
+            ImGui::SetNextItemWidth(combo_w);
+            ImGui::SliderFloat(tr("描边 Z 偏移 (重启)", "Outline Z-Offset (Restart)"),
+                               &g_cfg.fb_outline_z_offset_scale, 0.25f, 8.0f, "%.2f");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("1.0##oz"))
+                g_cfg.fb_outline_z_offset_scale = 1.0f;
+        }
 
         ImGui::SetNextItemWidth(combo_w);
         ImGui::Combo(tr("日志等级", "Log Level"), &g_cfg.log_level,

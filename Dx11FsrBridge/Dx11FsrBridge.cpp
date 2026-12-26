@@ -10729,6 +10729,10 @@ void install_context_hooks(ID3D11DeviceContext *context)
     osd_cfg.fb_low_latency_backend = static_cast<int>(g_config.fb_low_latency_backend);
     osd_cfg.fb_pq_chain = ffx::pq_chain();
     osd_cfg.fb_transparent_jitter = g_config.transparent_jitter;
+    osd_cfg.fb_outline_width_auto = g_config.outline_width_auto;
+    osd_cfg.fb_outline_width_scale = g_config.outline_width_scale;
+    osd_cfg.fb_outline_z_offset_auto = g_config.outline_z_offset_auto;
+    osd_cfg.fb_outline_z_offset_scale = g_config.outline_z_offset_scale;
 
     bridge_osd::Callbacks osd_cb {};
     osd_cb.orig_om_set_rt = g_original_om_set_render_targets;
