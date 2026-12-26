@@ -10793,8 +10793,9 @@ void install_context_hooks(ID3D11DeviceContext *context)
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
         if (sl_fg_ready)
         {
-            // 2026-12-25（复审修复）：与 apply_live_config 守卫一致，启动期 Off(0) 时不标记可热切。
-            out.reflex_boost_hot_toggleable = (g_config.fb_low_latency != ngx_reflex::Mode::Off);
+            // 2026-12-26：NGX 帧生成（Streamline DLSS-G）启动时自动启用 Reflex，支持运行期 On/Boost 热切；
+            // FFX 帧生成不自动启动低延迟，仍由 FbLowLatency 开关独立控制。
+            out.reflex_boost_hot_toggleable = true;
             out.low_latency_label = ngx_dlssg::is_reflex_boost()
                                         ? "NVIDIA Reflex (Boost)"
                                         : "NVIDIA Reflex (On)";
@@ -11008,8 +11009,15 @@ void install_context_hooks(ID3D11DeviceContext *context)
             ngx12::set_render_preset(clamped_preset);
             LOG_INFO(blog::cat::core, "bridge_osd live_dlss_preset preset=" + std::to_string(clamped_preset));
         }
-        // 2026-12-25（Reflex Boost 热切）：仅允许 On(1) ↔ Boost(2) 热切换，涉及 Off(0) 需重启。
-        if (g_config.fb_low_latency != ngx_reflex::Mode::Off &&
+        // 2026-12-25（Reflex Boost 热切）：仅允许 On(1) ↔ Boost(2) 热切换，涉及 Off(0) 需重启；
+        // 2026-12-26：NGX 帧生成（Streamline DLSS-G）启动时自动启动 Reflex，允许直接热切 On/Boost。
+        const bool sl_reflex_ready =
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+            d3d12_proxy::is_streamline_swapchain_ready();
+#else
+            false;
+#endif
+        if ((g_config.fb_low_latency != ngx_reflex::Mode::Off || sl_reflex_ready) &&
             (c.fb_low_latency == 1 || c.fb_low_latency == 2))
         {
             const auto target_ll = static_cast<ngx_reflex::Mode>(c.fb_low_latency);
