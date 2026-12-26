@@ -498,10 +498,12 @@ function Assert-RequiredFiles {
 
 function Assert-CleanPackage {
     param([string]$Path)
+    # 2026-12-26：OptiScaler 裁切已放行 DX12 帧生成组件（amd_fidelityfx_framegeneration_dx12.dll、
+    # dlssg_to_fsr3_amd_is_better.dll、fakenvapi.dll/ini、libxess_fg.dll），此处仅禁止 Vulkan 大文件、
+    # nvngx_dlssd.dll 以及非白名单路径的 nvngx_dlssg.dll。
     $forbiddenNames = @(
-        'amd_fidelityfx_framegeneration_dx12.dll', 'amd_fidelityfx_vk.dll',
+        'amd_fidelityfx_vk.dll',
         'amd_fidelityfx_upscaler_vk.dll', 'amd_fidelityfx_framegeneration_vk.dll',
-        'dlssg_to_fsr3_amd_is_better.dll', 'fakenvapi.dll', 'fakenvapi.ini', 'libxess_fg.dll',
         'nvngx_dlssg.dll', 'nvngx_dlssd.dll'
     )
     $rootFull = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
