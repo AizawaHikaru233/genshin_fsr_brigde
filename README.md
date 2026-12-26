@@ -18,7 +18,7 @@
   <img src="assets/readme/hero.svg" alt="原神原生 FSR2 调用经 Dx11FsrBridge 分叉到 AMD FFX12 SDK（FSR4/FSR3/FSR2）与 NVIDIA NGX（DLSS）两条后端" width="100%">
 </div>
 
-面向原神 Windows DX11 客户端的图形插件。它独立 hook 游戏原生 FSR2 调用，并转接到 AMD FFX12 官方 SDK 实现超分：在支持的显卡上直接提供 FSR4/FSR3/FSR2，不依赖 OptiScaler 等外部插件；NVIDIA 显卡上还可以切到内置 NGX 后端直接输出 DLSS（同样不需要 OptiScaler），接入 OptiScaler 后可以进一步扩展 XeSS/FSR4 INT8 等超分类型。
+面向原神 Windows DX11 客户端的图形插件套件。核心组件 `Dx11FsrBridge` 独立 hook 游戏原生 FSR2 调用并转接到 AMD FFX12 官方 SDK 与 NVIDIA NGX：在支持的显卡上直接提供 **FSR4 / FSR3 / FSR2** 与 **DLSS** 超分、**FFX FSR 帧生成 / NVIDIA DLSS-G** 帧生成、**AMD Anti-Lag 2 / NVIDIA Reflex** 低延迟与内置 OSD 叠加层，不依赖 OptiScaler 等外部插件；接入 OptiScaler 后还可进一步扩展 XeSS、FSR4 INT8 及自定义帧生成等能力。
 
 本仓库同时包含 `AntiPlayerMosaic/` 与 `TextureLoader/` 两个子项目：前者是独立构建的原神马赛克修复与 UID 隐藏插件；后者是 3DMigoto 兼容的纹理替换 / Mod 加载器（支持 DDS 与 DirectStorage GPU 解压的 GDDS）。用法分别见对应目录的 README 与 NOTICE。
 
@@ -58,7 +58,7 @@
     <td width="50%" align="center" valign="top">
       <a href="assets/超分档位切换.jpg"><img src="assets/超分档位切换.jpg" alt="超分档位切换" width="100%"></a>
       <br>
-      <sub><b>渲染精度扩展</b> · 画质菜单可选 <code>0.2–0.999</code></sub>
+      <sub><b>渲染精度扩展</b> · 画质菜单支持 9 档自定义（<code>0.2–2.0</code>，含 1.0 原生与超采样）</sub>
     </td>
   </tr>
 </table>
@@ -68,7 +68,7 @@
     <td width="50%" align="center" valign="top">
       <a href="assets/readme/installer-home.jpg"><img src="assets/readme/installer-home.jpg" alt="安装器 · 主页" width="100%"></a>
       <br>
-      <sub><b>安装器 · 主页</b> · 游戏目录、帧率上限、超分输入类型（Auto / FFX / NVNGX）、安装内容，一屏改完</sub>
+      <sub><b>安装器 · 主页</b> · 游戏目录、帧率上限、超分 / 帧生成开关（Off / Auto / FFX / NVNGX）、安装内容，一屏改完</sub>
     </td>
     <td width="50%" align="center" valign="top">
       <a href="assets/readme/installer-plugins.jpg"><img src="assets/readme/installer-plugins.jpg" alt="安装器 · 插件配置" width="100%"></a>
@@ -84,7 +84,7 @@
 
 包由构建脚本直接组装，安装器为 `Installer/` 里的图形安装器（详见 `Installer/README.md`），旧的 PowerShell 脚本安装器已移除。反馈与组件清单位于 `assets/FpsUnlockPackage/`，运行资源和默认配置位于 `SharedResources/`。包根 `README.md` 就是本文件，`assets/readme/` 里的演示图会一起带上。
 
-GitHub 发布包不会内置 ReShade 二进制与 NVIDIA DLSS 运行时：勾了 ReShade 才从 reshade.me 取；RTX 显卡上勾了 Dx11FsrBridge（超分输入类型为 Auto 或 NVNGX）或者勾了 OptiScaler 时，从 NVIDIA 官方 Streamline 取 `nvngx_dlss.dll` —— 前者放进 `payload\NVIDIA\DLSS\`（Bridge 的 NGX 后端从这里读），后者另外再放一份到 OptiScaler 的组件目录（GTX 16 只吃 FSR4 INT8，不部署 DLSS）。本地分发包里哪些组件需要自行补齐，按包内实际内容处理。
+GitHub 发布包不会内置 ReShade 二进制与 NVIDIA DLSS / Streamline 运行时：勾了 ReShade 才从 reshade.me 获取；RTX 显卡启用 DLSS（超分选 Auto / NVNGX 或勾选 OptiScaler）时自动从 NVIDIA 官方 Streamline 获取 `nvngx_dlss.dll`；开启帧生成时若缺少 NVNGX + Streamline（`nvngx_dlssg.dll` 与 `sl.*.dll`），安装器也会自动下载验签并补齐到 `payload\NVIDIA\Streamline\`，勾选了 OptiScaler 时同步放置到 OptiScaler 对应目录。关于页还提供 FPS Unlocker、OptiScaler（正式版与每夜版独立存放、互不覆盖）与 ReShade 的一键单独更新按钮。本地分发包里哪些组件需要自行补齐，按包内实际内容处理。
 
 要生成 GitHub 发布包，请在 Windows 上运行：
 
@@ -113,7 +113,9 @@ flowchart LR
 | 🧩 | **FFX12 资源转接** | 为 FFX12 SDK 准备颜色、深度、运动向量、抖动和历史资源，并转接超分 dispatch。 |
 | ⚡ | **自动档位匹配** | 按显卡能力自动匹配 FSR 系列（FSR4/FSR3/FSR2），支持显卡上无需外部插件即可超分。 |
 | 🟩 | **NGX 后端（DLSS）** | RTX 20 系起可把同一个 FSR2 调用改走 NVIDIA NGX 输出 DLSS，同样不需要 OptiScaler；判据、前置条件与获取方式见下方「[N 卡不接 OptiScaler 也能开 DLSS](#n-卡不接-optiscaler-也能开-dlssngx-后端)」。 |
-| 🎚 | **渲染精度扩展** | 将游戏渲染精度菜单扩展为 `0.2–0.999`。 |
+| 🎞 | **帧生成与低延迟** | 内置 D3D12 代理交换链，支持 **FFX FSR 帧生成（含 4.0.2 / 3.1.6 热切换与直派发模式）** 与 **NVIDIA DLSS-G**（支持跨后端组合，不支持的后端自动回落 FFX FG）；低延迟支持 **AMD Anti-Lag 2** 与 **NVIDIA Reflex**（NGX 帧生成自动启用 Reflex，FFX 帧生成由 `FbLowLatency` 独立控制）。 |
+| 🖥 | **内置 OSD 叠加层** | 按 `Insert` 呼出/关闭，支持实时启停超分/帧生成、热切超分后端、切换模型版本、常驻 FPS 浮窗与一键保存 INI，并与 OptiScaler 菜单共存互不遮挡。 |
+| 🎚 | **画质与渲染扩展** | 渲染精度菜单支持 9 档自定义（`0.2–2.0`，自动解除高分辨率 1.0 上限）、HDR10 ST.2084 PQ 链、世界空间名牌防拖影分流与 PS5 体积云海解锁。 |
 | 📝 | **运行日志** | 运行时日志默认写入 DLL 同目录的 `Dx11FsrBridge.log`，用于排查加载与 Hook 状态。 |
 | 🖼 | **TextureLoader**（纹理/Mod 加载器） | 3DMigoto 兼容的 `[TextureOverride]` Mod 加载（DDS 替换 + GDDS DirectStorage GPU 解压），默认从插件包内 `Mods` 目录加载。**当前只支持纯纹理贴图类 Mod，不支持模型类 Mod**，见下方「[TextureLoader 支持范围](#textureloader-支持范围)」。**该组件在 N 卡上不推荐**（极大概率出现替换贴图 Mod 加载丢失，但不是完全不可用，仍可手动开启），见下方「[GPU 支持与 N 卡注意事项](#gpu-支持与-n-卡注意事项)」。 |
 
@@ -136,9 +138,12 @@ Bridge 内置了一个 **NVIDIA NGX 后端**：在 N 卡上直接把游戏原生
 
 | 安装器选项 | 写入值 | 含义 |
 | --- | --- | --- |
-| **Auto**（默认） | `auto` | 按显卡型号自动落位：RTX 走 NGX（DLSS），其余走 FFX（FSR4/FSR3/FSR2） |
-| **FFX** | `native` | 强制走自带的 FFX12 SDK，只出 FSR4/FSR3/FSR2 |
-| **NVNGX** | `ngx` | 强制走 NVIDIA NGX，只出 DLSS；非 N 卡 / 非 RTX 会失败并回退游戏原版 FSR2 |
+| **Off** | `FbUpscale=0` | 关闭桥接超分，直通游戏原生画面 |
+| **Auto**（默认） | `FbUpscale=1` + `auto` | 按显卡型号自动落位：RTX 走 NGX（DLSS），其余走 FFX（FSR4/FSR3/FSR2） |
+| **FFX** | `FbUpscale=1` + `native` | 强制走自带的 FFX12 SDK，只出 FSR4/FSR3/FSR2 |
+| **NVNGX** | `FbUpscale=1` + `ngx` | 强制走 NVIDIA NGX，只出 DLSS；非 N 卡 / 非 RTX 会失败并回退游戏原版 FSR2 |
+
+主页同时提供**帧生成**四档开关（`Off` / `Auto` / `FFX` / `NVNGX`，默认 `Off`），对应写入 `FbFrameGen` 与 `FbFrameGenBackend`；不支持所选后端时自动回落 FFX FSR 帧生成。
 
 > [!NOTE]
 > 这是**超分输入接口**（把游戏的超分调用接到哪条后端），**不是**超分档位或超分类型的选择。
@@ -171,9 +176,6 @@ ngx_core create_feature ok=1 preset=0 rc=0x1
 
 **参数语义**：通用段的键（`FbTransparentJitter`、`FbDepthInverted`、`FbJitterMode`、`FbJitterDelay`、`FbMotionVectorsJittered`、`FbPqChain`、`FbHdr`、`FbUseReactiveMask`）两条后端都生效；FFX 专用段的键（`FfxNonLinear`、`FfxAsyncUpscale`、`FfxComputeQueue` 等）**只对 FFX 生效**；帧生成与低延迟分别由 `FbFrameGen`/`FbFrameGenBackend`、`FbLowLatency`/`FbLowLatencyBackend` 统一控制，NGX 专属参数走 `Ngx*` 段（`NgxRenderPreset`、`NgxDlssgMode`、`NgxCrossKeyReuse`、`NgxLogLevel` 等）。
 
-> [!WARNING]
-> **已知问题（2.5.0 及更早版本）**：游戏渲染精度高于 `0.7`（菜单里的 `0.8`–`0.999`）时，部分机器上 NGX 建 feature 会失败（`ngx_core create_feature ok=0 rc=0xBAD00010`，即 `UnsupportedParameter`），且**本次游戏会话内不会重试** —— 表现为 DLSS 调试叠加层消失、超分回到游戏原版 FSR2，必须重启游戏。原因是桥把这几档的显示/渲染比（≈1.0–1.3）一律映射成 DLSS 的 `UltraQuality` 档，而该档只接受固定比例。主分支已修复（建 feature 前把该档兜底为 `MaxQuality`，渲染精度 `0.9` 实测由失败转为正常），修复随下一版发布；在此之前渲染精度用 `0.7` 及以下可以避开（`0.7` 已实测正常，更低档未逐一验证）。
-
 ### N 卡上 OptiScaler 与 ReShade 同时启用可能不稳定
 
 > [!WARNING]
@@ -202,13 +204,13 @@ ngx_core create_feature ok=1 preset=0 rc=0x1
 
 因此发布包一律按下列方式处理：
 
-- **TextureLoader 的配置项与安装项始终可见、可手动开启**：GitHub 发布包与本地发布包不再按显卡隐藏或强制停用该组件；在 N 卡上选择/打开它时会给出「不推荐」的提示，仅此而已。
-- **在 N 卡上所有自动路径都不会主动开启它**：N 卡的「一键安装全部模块」不含 TextureLoader（必须手动输入 5 才会装上）、恢复出厂设置、还原配置 / 应用配置模板、配置缺失或配置损坏时的默认值都不会开启它——你没手动启用过时它保持**关闭**，已手动启用的也不会被这些路径替你关掉。只有你显式启用（安装时手动选择模块 5、在插件配置界面打开开关，或命令行传入 `-EnableTextureLoader`）才会加载该 DLL。
+- **TextureLoader 的安装项始终可见、可手动开启**：GitHub 发布包与本地发布包不再按显卡隐藏或强制停用该组件；在 N 卡上勾选它时会弹出「不推荐」提示，确认后仍可启用。
+- **在 N 卡上默认不自动勾选**：首次启动、恢复默认设置或配置缺失时均保持**关闭**，不会替 N 卡用户自动开启；已手动启用的也不会被自动关闭。
 - **想彻底修复的 N 卡用户**：欢迎自行拉取本仓库源码修复，然后提交合并请求（Pull Request）。
 - **也可以赞助作者一张 NVIDIA 显卡**，作者会尝试定位并修复该问题。
 
 > [!NOTE]
-> A 卡用户不受影响：交互式安装仍会询问是否启用（默认否），之后可在插件配置界面随时开关。「一键安装全部模块」会自动包含它（N 卡除外——N 卡上需手动选择模块 5）。
+> A 卡用户可在图形安装器主页随时勾选或取消勾选 TextureLoader，不受上述限制。
 
 ### TextureLoader 支持范围
 
@@ -268,7 +270,7 @@ ngx_core create_feature ok=1 preset=0 rc=0x1
    之后直接双击桌面快捷方式（安装时可选）或从启动器启动即可。
 
 > [!IMPORTANT]
-> **游戏内设置（必须）**：启用 `FSR2` 抗锯齿，且渲染精度需**低于 `1`**。
+> **游戏内设置（必须）**：抗锯齿选择 `FSR2`（渲染精度可选 `0.5–2.0` 任意档位，含 `1.0` 原生抗锯齿）。
 
 GitHub 发布包内置 FPS Unlocker 与 OptiScaler；缺组件时安装器会在「插件配置」里给出「下载」按钮，
 当场从官方上游补齐（ReShade 来自 reshade.me，其余来自本仓库 Releases），不需要重下整包。
@@ -332,7 +334,7 @@ ReShade 的着色器 / 纹理 / Preset / 截图路径均使用**相对路径**�
 
 还要 Rust 工具链（`cargo`）来编图形安装器：先跑一次 `Installer\app\build-app.ps1` 生成 `Installer\app\GenshinFSRBridgeInstaller.exe`，打包脚本会直接取它；没有这个 exe 时会报错提示。
 
-脚本固定 OptiScaler v0.9.5，
+先运行上游组件拉取脚本（固定 OptiScaler v0.9.5 与 Streamline v2.14.16，拉取最新 FPS Unlocker / ReShade / FFX SDK 并写入 `SharedResources/upstream-versions.json`）：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\tools\Update-UpstreamComponents.ps1 -WorkspaceRoot .

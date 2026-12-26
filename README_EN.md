@@ -18,7 +18,7 @@
   <img src="assets/readme/hero-en.svg" alt="Genshin native FSR2 calls hooked by Dx11FsrBridge and split into two backends: AMD FFX12 SDK (FSR4/FSR3/FSR2) and NVIDIA NGX (DLSS)" width="100%">
 </div>
 
-A graphics plugin for the Genshin Impact Windows DX11 client. It independently hooks the game's native FSR2 calls and forwards them to the AMD FFX12 official SDK for upscaling: FSR4/FSR3/FSR2 are provided directly on supported GPUs without any external plugin such as OptiScaler. On NVIDIA GPUs it can also switch to the built-in NGX backend and output DLSS directly (also without OptiScaler); OptiScaler can additionally be connected to extend the upscaler types (XeSS, FSR4 INT8, etc.).
+A graphics plugin suite for the Genshin Impact Windows DX11 client. Its core `Dx11FsrBridge` independently hooks the game's native FSR2 calls and forwards them to the AMD FFX12 official SDK and NVIDIA NGX: providing **FSR4 / FSR3 / FSR2** and **DLSS** upscaling, **FFX FSR Frame Generation / NVIDIA DLSS-G**, **AMD Anti-Lag 2 / NVIDIA Reflex** low latency, and a built-in OSD overlay directly on supported GPUs without external plugins; OptiScaler can additionally be connected for XeSS, FSR4 INT8, and custom frame generation.
 
 This repository also includes the `AntiPlayerMosaic/` and `TextureLoader/` subprojects: the former is an independently built plugin for fixing Genshin Impact's mosaic effects and hiding the UID; the latter is a 3DMigoto-compatible texture replacement / Mod loader (DDS replacement plus GDDS DirectStorage GPU decompression). See the README and NOTICE in each directory for details.
 
@@ -62,7 +62,7 @@ For the Chinese documentation, see [README.md](README.md).
     <td width="50%" align="center" valign="top">
       <a href="assets/超分档位切换.jpg"><img src="assets/超分档位切换.jpg" alt="Upscaling preset selection" width="100%"></a>
       <br>
-      <sub><b>Render scale extended</b> · the quality menu offers <code>0.2–0.999</code></sub>
+      <sub><b>Render scale extended</b> · 9 customizable tiers (<code>0.2–2.0</code>, including 1.0 native &amp; supersampling)</sub>
     </td>
   </tr>
 </table>
@@ -72,7 +72,7 @@ For the Chinese documentation, see [README.md](README.md).
     <td width="50%" align="center" valign="top">
       <a href="assets/readme/installer-home.jpg"><img src="assets/readme/installer-home.jpg" alt="Installer · Home" width="100%"></a>
       <br>
-      <sub><b>Installer · Home</b> · game directory, frame-rate cap, super-resolution input (Auto / FFX / NVNGX), and installed content in one screen</sub>
+      <sub><b>Installer · Home</b> · game directory, frame-rate cap, upscaling &amp; frame-gen switches (Off / Auto / FFX / NVNGX), and installed content in one screen</sub>
     </td>
     <td width="50%" align="center" valign="top">
       <a href="assets/readme/installer-plugins.jpg"><img src="assets/readme/installer-plugins.jpg" alt="Installer · Plugins" width="100%"></a>
@@ -86,7 +86,7 @@ For the Chinese documentation, see [README.md](README.md).
 
 ## Release Packages
 
-Packages are assembled directly by the build script, and the installer is the graphical installer in `Installer/` (details in `Installer/README.md`); the old PowerShell script installer has been removed. Package feedback and component metadata live in `assets/FpsUnlockPackage/`, and runtime resources and default configuration live in `SharedResources/`. The package-root `README.md` is this file, and the demo images in `assets/readme/` are shipped with it. GitHub release packages do not bundle the NVIDIA DLSS runtime or ReShade binaries: ReShade is fetched from reshade.me only when it is ticked; on an RTX card the installer fetches `nvngx_dlss.dll` from NVIDIA Streamline when **Dx11FsrBridge** is ticked (super-resolution input Auto or NVNGX) **or** OptiScaler is ticked — the former lands in `payload\NVIDIA\DLSS\` (where the bridge's NGX backend reads it), and with OptiScaler ticked the same file is also copied into the OptiScaler component directory (GTX 16 only gets FSR4 INT8, DLSS is not deployed). Local distributions must complete those components on their own.
+Packages are assembled directly by the build script, and the installer is the graphical installer in `Installer/` (details in `Installer/README.md`); the old PowerShell script installer has been removed. Package feedback and component metadata live in `assets/FpsUnlockPackage/`, and runtime resources and default configuration live in `SharedResources/`. The package-root `README.md` is this file, and the demo images in `assets/readme/` are shipped with it. GitHub release packages do not bundle ReShade binaries or NVIDIA DLSS / Streamline runtimes: ReShade is fetched from reshade.me when ticked; on RTX GPUs `nvngx_dlss.dll` is fetched from NVIDIA Streamline when DLSS is enabled (Auto / NVNGX) or OptiScaler is ticked; when Frame Generation is enabled and NVNGX + Streamline (`nvngx_dlssg.dll` and `sl.*.dll`) are missing, the installer automatically downloads, verifies, and installs them into `payload\NVIDIA\Streamline\` (and syncs them into the OptiScaler directory when OptiScaler is ticked). The About page also provides one-click individual updaters for FPS Unlocker, OptiScaler (Stable and Nightly stored independently without overwriting each other), and ReShade. Local distributions must complete any missing components on their own.
 
 To generate the GitHub release package, run the following command on Windows:
 
@@ -115,7 +115,9 @@ flowchart LR
 | 🧩 | **FFX12 resource bridge** | Prepares color, depth, motion-vector, jitter, and history resources for the FFX12 SDK and forwards the upscaling dispatch. |
 | ⚡ | **Automatic tier matching** | Auto-matches the FSR series by GPU capability (FSR4/FSR3/FSR2); upscaling works on supported GPUs without external plugins. |
 | 🟩 | **NGX backend (DLSS)** | On RTX 20 series and newer the same FSR2 call can be routed to NVIDIA NGX and output DLSS, also without OptiScaler; see "[DLSS on NVIDIA without OptiScaler](#dlss-on-nvidia-without-optiscaler-ngx-backend)" for the GPU test, prerequisites, and how to obtain the runtime. |
-| 🎚 | **Extended render scale** | Extends the in-game render-scale menu to `0.2–0.999`. |
+| 🎞 | **Frame Generation & Low Latency** | Built-in D3D12 proxy swapchain supporting **FFX FSR Frame Generation** (with live 4.0.2 / 3.1.6 switching and direct-dispatch mode) and **NVIDIA DLSS-G** (cross-backend supported; unsupported FG backends auto-fall back to FFX FG), plus **AMD Anti-Lag 2** and **NVIDIA Reflex** (NGX FG auto-enables Reflex; FFX FG follows `FbLowLatency`). |
+| 🖥 | **Built-in OSD Overlay** | Press `Insert` to toggle live upscaling/FG switches, hot-switch upscaler backends, pick model versions, show an FPS mini-overlay, and save INI settings; coexists cleanly with OptiScaler's menu. |
+| 🎚 | **Extended Render & Visuals** | 9 customizable render-scale tiers (`0.2–2.0`, unlocking the high-res 1.0 cap), HDR10 ST.2084 PQ chain, world-space nameplate anti-ghosting split, and PS5 volumetric cloud unlock. |
 | 📝 | **Runtime logs** | Writes runtime logs to `Dx11FsrBridge.log` beside the DLL by default for load and hook diagnostics. |
 | 🖼 | **TextureLoader** (texture/Mod loader) | 3DMigoto-compatible `[TextureOverride]` Mod loading (DDS replacement + GDDS DirectStorage GPU decompression), loading from the package `Mods` directory by default. **Currently it supports pure texture mods only — model mods are not supported** (see "[TextureLoader Scope](#textureloader-scope)" below). **On NVIDIA GPUs this component is not recommended** (replaced texture mods will very likely fail to load; it is not completely unusable, and it can still be enabled manually) — see "[GPU Support and NVIDIA Caveats](#gpu-support-and-nvidia-caveats)" below. |
 
@@ -138,9 +140,12 @@ The bridge ships a **NVIDIA NGX backend**: on an NVIDIA card it turns the game's
 
 | Installer option | Value written | Meaning |
 | --- | --- | --- |
-| **Auto** (default) | `auto` | Picked by GPU model: RTX goes NGX (DLSS), everything else goes FFX (FSR4/FSR3/FSR2) |
-| **FFX** | `native` | Force the bundled FFX12 SDK: FSR4/FSR3/FSR2 only |
-| **NVNGX** | `ngx` | Force NVIDIA NGX: DLSS only; a non-NVIDIA / non-RTX card fails and falls back to the game's own FSR2 |
+| **Off** | `FbUpscale=0` | Disable bridge upscaling and pass through native rendering |
+| **Auto** (default) | `FbUpscale=1` + `auto` | Picked by GPU model: RTX goes NGX (DLSS), everything else goes FFX (FSR4/FSR3/FSR2) |
+| **FFX** | `FbUpscale=1` + `native` | Force the bundled FFX12 SDK: FSR4/FSR3/FSR2 only |
+| **NVNGX** | `FbUpscale=1` + `ngx` | Force NVIDIA NGX: DLSS only; a non-NVIDIA / non-RTX card fails and falls back to the game's own FSR2 |
+
+The Home page also provides a four-state **Frame generation** switch (`Off` / `Auto` / `FFX` / `NVNGX`, default `Off`) mapped to `FbFrameGen` and `FbFrameGenBackend`, automatically falling back to FFX FSR FG on unsupported hardware.
 
 > [!NOTE]
 > This is the **super-resolution input interface** (which backend the game's upscaling call is wired to), **not** an upscaling-quality or upscaling-type choice.
@@ -173,9 +178,6 @@ The NVIDIA DLSS debug overlay (something like `DLSS V310.9.16 (default) DX11 cha
 
 **Parameter semantics**: the keys in the common section (`FbTransparentJitter`, `FbDepthInverted`, `FbJitterMode`, `FbJitterDelay`, `FbMotionVectorsJittered`, `FbPqChain`, `FbHdr`, `FbUseReactiveMask`) apply to both backends; the FFX-only keys (`FfxNonLinear`, `FfxAsyncUpscale`, `FfxComputeQueue`, …) apply to **FFX only**; frame generation and low latency are unified via `FbFrameGen`/`FbFrameGenBackend` and `FbLowLatency`/`FbLowLatencyBackend`, while NGX-specific parameters live under `Ngx*` (`NgxRenderPreset`, `NgxDlssgMode`, `NgxCrossKeyReuse`, `NgxLogLevel`, …).
 
-> [!WARNING]
-> **Known issue (2.5.0 and earlier)**: with the in-game render scale above `0.7` (the menu's `0.8`–`0.999` slots), NGX fails to create the feature on some machines (`ngx_core create_feature ok=0 rc=0xBAD00010`, i.e. `UnsupportedParameter`) and **does not retry within that game session** — the DLSS debug overlay disappears and upscaling drops back to the game's own FSR2; restart the game. Cause: the bridge mapped the display/render ratio of those slots (≈1.0–1.3) to DLSS's `UltraQuality` level, which only accepts a fixed ratio. Fixed on the main branch (that level is now clamped to `MaxQuality` before the feature is created; render scale `0.9` was verified to go from failing to working); the fix ships with the next release. Until then, staying at `0.7` or below avoids it (`0.7` verified working; lower slots were not tested individually).
-
 ### Enabling OptiScaler and ReShade together may be unstable on NVIDIA
 
 > [!WARNING]
@@ -204,13 +206,13 @@ The author does not own an NVIDIA card and could only rely on repeated testing b
 
 Every distribution channel therefore behaves as follows:
 
-- **TextureLoader's configuration and installation entries are always visible and can be enabled manually**: the **GitHub release package** and local release package no longer hide or force-disable this component per GPU vendor. On NVIDIA cards it only prints a "not recommended" note when you select/switch it on.
-- **On NVIDIA cards no automatic path ever enables it**: on NVIDIA, "install all modules at once" excludes TextureLoader (you must select module 5 by hand to get it); restoring factory settings, restoring/applying configuration templates, and the defaults used when the configuration is missing or corrupt never turn it on either — it stays **off** unless you enabled it yourself, and these paths will not switch off an enablement you made. It is loaded only when you explicitly enable it (manually selecting module 5 during installation, switching it on in the plugin configuration screen, or passing `-EnableTextureLoader` on the command line).
+- **TextureLoader is always visible and can be enabled manually**: release packages no longer hide or force-disable this component per GPU vendor. On NVIDIA cards the installer shows a "not recommended" notice when you tick it, and still lets you enable it.
+- **Off by default on NVIDIA**: first launch, restoring defaults, or missing settings keep it **off** on NVIDIA GPUs without turning off an enablement you made yourself.
 - **NVIDIA users who want this fixed properly** are welcome to fork the repository, fix it, and submit a Pull Request.
 - **You can also sponsor an NVIDIA GPU for the author**, who will then attempt to locate and fix the issue.
 
 > [!NOTE]
-> AMD users are unaffected: interactive installation still asks whether to enable it (default No), and it can be toggled at any time from the plugin configuration screen. On AMD, "Install all modules" includes it automatically (on NVIDIA cards you must select module 5 by hand).
+> AMD users can toggle TextureLoader freely on the graphical installer's Home page without restrictions.
 
 ### TextureLoader Scope
 
@@ -268,7 +270,7 @@ The hashing algorithm is a verbatim port of 3DMigoto, so **pre-generated `hash=`
    and launches the game. Afterwards just use the desktop shortcut (optional during install) or your own launcher.
 
 > [!IMPORTANT]
-> **In-game settings (required)**: enable `FSR2` anti-aliasing and set the render scale **below `1`**.
+> **In-game settings (required)**: select `FSR2` anti-aliasing (any render scale from `0.5` to `2.0`, including `1.0` native AA, is supported).
 
 GitHub release packages include FPS Unlocker and OptiScaler; when a component is missing, the Plugins page offers a
 **Download** button that fetches it from its official upstream on the spot (ReShade from reshade.me, the rest from this
@@ -339,7 +341,7 @@ Visual Studio with the Desktop development with C++ workload, the Windows SDK, a
 
 A Rust toolchain (`cargo`) is also required to build the graphical installer: run `Installer\app\build-app.ps1` once to produce `Installer\app\GenshinFSRBridgeInstaller.exe`; the packaging script takes that file directly and fails with a hint when it is missing.
 
-the script pins OptiScaler to v0.9.5 and
+Fetch the upstream components first (pins OptiScaler v0.9.5 and Streamline v2.14.16, fetches latest FPS Unlocker / ReShade / FFX SDK, and writes `SharedResources/upstream-versions.json`):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\tools\Update-UpstreamComponents.ps1 -WorkspaceRoot .
