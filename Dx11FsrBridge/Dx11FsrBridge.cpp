@@ -6510,6 +6510,21 @@ std::vector<std::filesystem::path> optiscaler_ini_candidates()
             paths.push_back(path);
     };
 
+    // 2026-12-26（OptiScaler 多版本目录兼容）：优先从当前已加载的 OptiScaler.dll 所在目录读取
+    // OptiScaler.ini，避免 payload 下存在多个 OptiScaler 版本目录时误读旧目录的残留 ini。
+    if (HMODULE opti_mod = GetModuleHandleW(L"OptiScaler.dll"); opti_mod != nullptr)
+    {
+        wchar_t opti_path[MAX_PATH * 4] {};
+        const DWORD opti_len = GetModuleFileNameW(
+            opti_mod, opti_path, static_cast<DWORD>(std::size(opti_path)));
+        if (opti_len > 0 && opti_len < std::size(opti_path))
+        {
+            const std::filesystem::path opti_dir =
+                std::filesystem::path(std::wstring(opti_path, opti_path + opti_len)).parent_path();
+            add_path(opti_dir / L"OptiScaler.ini");
+        }
+    }
+
     wchar_t process_path[MAX_PATH] {};
     const DWORD length = GetModuleFileNameW(nullptr, process_path, static_cast<DWORD>(std::size(process_path)));
     if (length != 0)
@@ -6525,8 +6540,9 @@ std::vector<std::filesystem::path> optiscaler_ini_candidates()
     return paths;
 }
 
-// 2026-12-23（独立 UI 合成）：OptiScaler 启用 FGInput=FSRFG 接管 FFX FG 时不消费
-// RegisterUiResourceDX12；此时回退 Phase 2B（完整后缓冲 + 纯 3D HUDLessColor）。
+// 2026-12-23（独立 UI 合成）：OptiScaler 启用 FGInput=FSRFG/Upscaler 接管 FFX FG 时不消费
+// RegisterUiResourceDX12；此时回退 Phase 2B（完整后缓冲 + 纯 3D HUDLessColor），防止 UI 丢失。
+// 2026-12-26：优先命中当前已加载 OptiScaler.dll 同目录的 ini 后立即返回，避免落到旧目录残留 ini。
 bool optiscaler_fg_input_is_fsrfg()
 {
     if (GetModuleHandleW(L"OptiScaler.dll") == nullptr)
@@ -6541,15 +6557,14 @@ bool optiscaler_fg_input_is_fsrfg()
             L"FrameGen", L"FGInput", L"", buf,
             static_cast<DWORD>(std::size(buf)), ini_path.c_str());
         if (len == 0 || len >= std::size(buf))
-            continue;
+            return false;
         std::wstring val(buf, buf + len);
         const std::size_t first = val.find_first_not_of(L" \t\r\n");
         if (first == std::wstring::npos)
-            continue;
+            return false;
         const std::size_t last = val.find_last_not_of(L" \t\r\n");
         val = lower_wstring(val.substr(first, last - first + 1));
-        if (val == L"fsrfg" || val == L"fsr")
-            return true;
+        return (val == L"fsrfg" || val == L"fsr" || val == L"fsrfg30" || val == L"upscaler");
     }
     return false;
 }
