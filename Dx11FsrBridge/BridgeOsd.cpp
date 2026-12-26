@@ -300,6 +300,43 @@ bool is_game_foreground(HWND hwnd) noexcept
     return fg_pid == GetCurrentProcessId();
 }
 
+// 2026-12-26（OptiScaler v10.0.1 OptiInput 共存点击修复）：
+// OptiScaler 打开菜单时通过 Detours Hook user32!GetAsyncKeyState 与 user32!GetCursorPos
+// 屏蔽游戏输入，误将同进程的 BridgeOsd 轮询一并拦死（导致 OptiScaler 窗口存在时整个 Bridge OSD
+// 无法点击，仅单独关闭 OptiScaler 后才恢复）。优先走 win32u!NtUserGetAsyncKeyState 与
+// GetCursorInfo（不经过 user32 Detours）读取真实键鼠状态，仅用于本 OSD 面板交互。
+SHORT read_async_key_state_raw(int vk) noexcept
+{
+    using PfnNtUserGetAsyncKeyState = SHORT(WINAPI *)(int);
+    static const PfnNtUserGetAsyncKeyState pfn = []() -> PfnNtUserGetAsyncKeyState
+    {
+        HMODULE mod = GetModuleHandleW(L"win32u.dll");
+        if (mod == nullptr)
+            mod = LoadLibraryW(L"win32u.dll");
+        return mod != nullptr
+                   ? reinterpret_cast<PfnNtUserGetAsyncKeyState>(
+                         GetProcAddress(mod, "NtUserGetAsyncKeyState"))
+                   : nullptr;
+    }();
+    if (pfn != nullptr)
+        return pfn(vk);
+    return GetAsyncKeyState(vk);
+}
+
+bool read_cursor_pos_raw(POINT *pt) noexcept
+{
+    if (pt == nullptr)
+        return false;
+    CURSORINFO ci {};
+    ci.cbSize = sizeof(ci);
+    if (GetCursorInfo(&ci) != FALSE)
+    {
+        *pt = ci.ptScreenPos;
+        return true;
+    }
+    return GetCursorPos(pt) != FALSE;
+}
+
 std::string wide_to_utf8(const std::wstring &w)
 {
     if (w.empty())
@@ -957,8 +994,8 @@ void poll_hotkey_and_tick_locked()
         return;
     }
 
-    // 轮询兜底：即便某些输入管线未走 WM_KEYDOWN，Insert 仍可稳定呼出/关闭
-    const bool down = (GetAsyncKeyState(k_hotkey_vk) & 0x8000) != 0;
+    // 轮询兜底：即便某些输入管线未走 WM_KEYDOWN 或被 OptiScaler OptiInput 拦截 user32，Insert 仍可稳定呼出/关闭
+    const bool down = (read_async_key_state_raw(k_hotkey_vk) & 0x8000) != 0;
     if (down && !g_hotkey_prev)
     {
         const double now = now_ms();
@@ -2193,7 +2230,7 @@ void render_on_target_impl(ID3D11DeviceContext *ctx,
     {
         POINT pt {};
         RECT cr {};
-        if (GetCursorPos(&pt) && ScreenToClient(g_hwnd, &pt) && GetClientRect(g_hwnd, &cr))
+        if (read_cursor_pos_raw(&pt) && ScreenToClient(g_hwnd, &pt) && GetClientRect(g_hwnd, &cr))
         {
             const float cw = static_cast<float>(std::max<LONG>(1, cr.right - cr.left));
             const float ch = static_cast<float>(std::max<LONG>(1, cr.bottom - cr.top));
@@ -2204,9 +2241,9 @@ void render_on_target_impl(ID3D11DeviceContext *ctx,
             if (opti)
             {
                 static bool s_opti_drag_active = false;
-                const bool ldown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-                const bool rdown = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
-                const bool mdown = (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
+                const bool ldown = (read_async_key_state_raw(VK_LBUTTON) & 0x8000) != 0;
+                const bool rdown = (read_async_key_state_raw(VK_RBUTTON) & 0x8000) != 0;
+                const bool mdown = (read_async_key_state_raw(VK_MBUTTON) & 0x8000) != 0;
                 const bool popup_open = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
                 const bool in_fps_rect = fps_open && !g_cfg.fb_osd_fps_locked &&
                                          g_last_fps_rect.contains(mx, my);
