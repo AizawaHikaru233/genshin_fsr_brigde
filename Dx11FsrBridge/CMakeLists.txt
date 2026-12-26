@@ -302,10 +302,33 @@ if(MSVC)
     # 无 /EHsc 时异常直接 terminate（fail-fast），与旧版 762KB 行为一致）。
     target_compile_options(Dx11FsrBridge PRIVATE /utf-8 $<$<CONFIG:Debug>:/EHsc>)
     if(DX11FSRBRIDGE_RELEASE_RUNTIME)
-        # 链接映射文件（模块大小分析用；仅构建产物，不部署）
-        target_compile_options(Dx11FsrBridge PRIVATE $<$<CONFIG:Release>:/GL>)
-        target_link_options(Dx11FsrBridge PRIVATE $<$<CONFIG:Release>:/LTCG>)
+        # 2026-12-26（体积精简）：Release 开启函数/数据级 COMDAT 裁剪（/Gy /Gw + /OPT:REF /OPT:ICF）
+        # 与 /GR-（全库无 dynamic_cast/typeid，移除 RTTI 表）；热路径业务 TU 保持全速 /O2。
+        target_compile_options(Dx11FsrBridge PRIVATE $<$<CONFIG:Release>:/GL /Gy /Gw /GR->)
+        target_link_options(Dx11FsrBridge PRIVATE $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>)
         target_link_options(Dx11FsrBridge PRIVATE $<$<CONFIG:Release>:/MAP:$<TARGET_FILE_DIR:Dx11FsrBridge>/Dx11FsrBridge.map>)
+        # 冷路径/启动期一次性模块与 Dear ImGui 按体积优化（/O1），避免 /O2 /Ob2 过度内联膨胀 .text；
+        # 帧内热路径（Dx11FsrBridge/FfxBackend/NgxBackend/Ngx12Backend/D3D12SwapChainProxy/NgxDlssG/
+        # NameplateOverlay/AmdAntiLag2/NgxReflex/FbFamilyTakeover/TransparentJitterHook）全部维持 /O2。
+        set_source_files_properties(
+            third_party/imgui/imgui.cpp
+            third_party/imgui/imgui_draw.cpp
+            third_party/imgui/imgui_tables.cpp
+            third_party/imgui/imgui_widgets.cpp
+            third_party/imgui/imgui_impl_win32.cpp
+            BridgeOsd.cpp
+            BridgeLogger.cpp
+            RenderScaleMenu.cpp
+            Il2CppCallSiteHook.cpp
+            OutlineWidthPatcher.cpp
+            VolumetricCloudUnlock.cpp
+            SamplerMipBias.cpp
+            NgxProviderProbe.cpp
+            NgxProviderPick.cpp
+            NgxParamMap.cpp
+            AmdFfxDriverUpgrade.cpp
+            PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:/O1>"
+        )
     endif()
 endif()
 target_compile_definitions(Dx11FsrBridge PRIVATE
