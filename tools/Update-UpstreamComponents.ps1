@@ -470,7 +470,7 @@ if ($Component -in @('All', 'FfxSdk')) { $ffx = Update-FfxSdk }
 # RenoDX：闭源，作者书面授权随包分发（NOTICE-RenoDX-genshin.txt + permission.png 归档于
 # SharedResources\ReShade\runtime\reshade-shaders\），不自动获取。
 $renodx = [pscustomobject]@{
-    Version = '0.2026.1012.0135'
+    Version = '0.2026.1222.1735'
     Source  = 'authorized-redistribution'
 }
 

@@ -1,8 +1,8 @@
 RenoDX Genshin Add-on
 
 File: renodx-genshin.addon64
-Version: upstream build with Genshin Impact 7.0 support (2026-08-13)
-SHA-256: F4A1ECC739213A4DE34F26F38A5B22EA5F7C114276B6F6D0425F632ED603B760
+Version: 0.2026.1222.1735 (upstream build, 2026-12-22)
+SHA-256: 1AE044357AED79DC77AA148FFC58C686293274A5A2D6F0C98BCD3ED038C5CCDC
 Author identity: Bilibili UID 3461582765951639
 Display name shown when permission was granted: 卡文迪许爱吃香蕉
 Previously referenced display name: 剪刀妹丽丽

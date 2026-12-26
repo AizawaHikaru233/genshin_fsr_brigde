@@ -1,5 +1,5 @@
 {
-    "generatedAt":  "2026-12-20T08:54:00.4926302Z",
+    "generatedAt":  "2026-12-26T10:13:08.3893316Z",
     "optiscaler":  {
                        "Tag":  "v0.9.5",
                        "Asset":  "Optiscaler_0.9.5-final.20261116.7z",
@@ -70,16 +70,16 @@
                                 }
              },
     "fpsunlock":  {
-                      "Tag":  "v3.6.2",
+                      "Tag":  "v3.6.3",
                       "Asset":  "unlockfps_nc.exe",
-                      "Sha256":  "4E4E744597B90976447B5E6F313D75BDD6697AFD1943E8AF22395500EA55C177"
+                      "Sha256":  "C8DD8BF9DD7008CD7B5C895BE5BC8AE5355FA8677DFF615BFB9AF73B34C14CDF"
                   },
     "reshade":  {
-                    "Version":  "6.8.0",
-                    "SetupUrl":  "https://reshade.me/downloads/ReShade_Setup_6.8.0_Addon.exe",
-                    "SetupSha256":  "AFE4C8F13048306307983B8B3D41D5BF00A86820440B0E57DEA10950E1176445",
-                    "DllSha256":  "0CEE63F9C9F13F3AC909C5B4903F4DBB4B719A7AB3B4F13B0DEAF83C814B94F7",
-                    "DllVersion":  "6.8.0.2155"
+                    "Version":  "6.9.1",
+                    "SetupUrl":  "https://reshade.me/downloads/ReShade_Setup_6.9.1_Addon.exe",
+                    "SetupSha256":  "BBC176D567B1C4F68B91F1362FB24F3F607104A494F431D99427C2D819551F5A",
+                    "DllSha256":  "DF86E94E6ED75C8CC19866A33064CA6467E6122F8BCDB595F8D234241540852B",
+                    "DllVersion":  "6.9.1.2251"
                 },
     "ffx":  {
                 "Tag":  "v2.4.0",
@@ -87,7 +87,7 @@
                 "DllSha256":  "AAD4FCCCCB29084A655F9A4F9F613BD22C8C03FB4A0F8840148CC6543B4CCACE"
             },
     "renodx":  {
-                   "Version":  "0.2026.1012.0135",
+                   "Version":  "0.2026.1222.1735",
                    "Source":  "authorized-redistribution"
                }
 }
