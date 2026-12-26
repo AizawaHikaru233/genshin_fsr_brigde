@@ -48,12 +48,23 @@ namespace optiscaler_time
 {
 
 using ReadUpscalingTimeFn = void (*)(ID3D12CommandQueue *);
+// 2026-12-26（OptiScaler v10.0.1-dev 7c163702 适配）：
+// 新版将 UpscalerTimeDx12 重构为三参入口 (ID3D12CommandQueue*, ID3D11DeviceContext*, const std::optional<Stage>*)；
+// 第三参数仅在 offset +0x30 字节非 0 时读取 optional 内容，传全 0 缓冲区即等价于 std::nullopt。
+using ReadUpscalingTimeV10_1Fn = void (*)(ID3D12CommandQueue *, void *, const void *);
+
+enum class AbiKind : std::uint8_t
+{
+    LegacySingleArg = 0,
+    V10_1_ThreeArg = 1,
+};
 
 struct ResolveResult
 {
     const std::uint8_t *func = nullptr;
     std::uint32_t begin_rva = 0;
     std::uint32_t end_rva = 0;
+    AbiKind abi = AbiKind::LegacySingleArg;
     const char *reason = "unprobed";
 };
 
@@ -256,6 +267,213 @@ inline bool lookup_root_function_bounds(const std::uint8_t *image_base,
 }
 
 inline constexpr const char *k_target_symbol = "UpscalerTimeDx12::ReadUpscalingTime";
+inline constexpr const char *k_v10_1_local_present_anchor = "LocalPresent Original present result:";
+
+inline bool contains_bytes(const std::uint8_t *buf, std::size_t len,
+                           const std::uint8_t *pat, std::size_t pat_len)
+{
+    if (buf == nullptr || pat == nullptr || pat_len == 0 || len < pat_len)
+        return false;
+    for (std::size_t i = 0; i + pat_len <= len; ++i)
+    {
+        if (buf[i] == pat[0] && std::memcmp(buf + i, pat, pat_len) == 0)
+            return true;
+    }
+    return false;
+}
+
+// 2026-12-26（OptiScaler v10.0.1-dev 7c163702 兜底定位）：
+// 新版移除了 "UpscalerTimeDx12::ReadUpscalingTime" 字符串，改由 LocalPresent 直接调用
+// 三参包装函数 (ID3D12CommandQueue*, ID3D11DeviceContext*, std::optional<Stage>*)：
+//   1) 在只读节找唯一 "LocalPresent Original present result:"；
+//   2) 在可执行节中找所有指向该字符串的 RIP-relative LEA 并经 .pdata 追到宿主函数；
+//   3) 在宿主函数所有直接 CALL 目标中筛选：大小 0x50..0x180、含 [r8+30h]==0 判空与
+//      xor r8d, r8d; call inner，且 inner 含 IFeature::ReadUpscalingTime(+0x28) 与
+//      ReadUpscalingTimeBreakdown(+0x30) 虚表调用特征；仅唯一命中时采信。
+inline ResolveResult resolve_v10_1_from_mapped_image(const std::uint8_t *image_base,
+                                                     std::size_t image_size,
+                                                     std::uint32_t size_of_image,
+                                                     const std::uint8_t *sec_base,
+                                                     std::uint16_t number_of_sections,
+                                                     std::uint32_t exception_rva,
+                                                     std::uint32_t exception_size)
+{
+    ResolveResult result {};
+    result.reason = "str_not_found";
+    if (exception_rva == 0 || exception_size < 12)
+        return result;
+
+    const std::size_t anchor_len = std::strlen(k_v10_1_local_present_anchor);
+    std::uint32_t anchor_rva = 0;
+    std::uint32_t anchor_hits = 0;
+    for (std::uint16_t i = 0; i < number_of_sections; ++i)
+    {
+        const std::uint8_t *sh = sec_base + static_cast<std::size_t>(i) * 40u;
+        const std::uint32_t sec_va = read_u32(sh + 12);
+        const std::uint32_t raw_size = read_u32(sh + 16);
+        const std::uint32_t virt_size = read_u32(sh + 8);
+        const std::uint32_t characteristics = read_u32(sh + 36);
+        const bool executable = (characteristics & 0x20000000u) != 0;
+        const bool readable = (characteristics & 0x40000000u) != 0;
+        if (executable || !readable)
+            continue;
+        std::uint32_t len = virt_size != 0 ? virt_size : raw_size;
+        if (static_cast<std::uint64_t>(sec_va) + len > size_of_image)
+            len = size_of_image - sec_va;
+        if (len <= anchor_len)
+            continue;
+        const std::uint8_t *data = image_base + sec_va;
+        for (std::size_t j = 0; j + anchor_len <= len; ++j)
+        {
+            if (data[j] != 'L')
+                continue;
+            if (std::memcmp(data + j, k_v10_1_local_present_anchor, anchor_len) != 0)
+                continue;
+            if (j != 0 && data[j - 1] != 0)
+                continue;
+            ++anchor_hits;
+            if (anchor_hits == 1)
+                anchor_rva = sec_va + static_cast<std::uint32_t>(j);
+        }
+    }
+    if (anchor_hits != 1)
+        return result;
+
+    // 收集指向 anchor_rva 的所有宿主函数（去重，最多 16 个）。
+    std::uint32_t host_begins[16] {};
+    std::uint32_t host_ends[16] {};
+    std::uint32_t host_count = 0;
+    for (std::uint16_t i = 0; i < number_of_sections; ++i)
+    {
+        const std::uint8_t *sh = sec_base + static_cast<std::size_t>(i) * 40u;
+        const std::uint32_t sec_va = read_u32(sh + 12);
+        const std::uint32_t raw_size = read_u32(sh + 16);
+        const std::uint32_t virt_size = read_u32(sh + 8);
+        const std::uint32_t characteristics = read_u32(sh + 36);
+        if ((characteristics & 0x20000000u) == 0)
+            continue;
+        std::uint32_t len = virt_size != 0 ? virt_size : raw_size;
+        if (static_cast<std::uint64_t>(sec_va) + len > size_of_image)
+            len = size_of_image - sec_va;
+        const std::uint8_t *code = image_base + sec_va;
+        for (std::size_t j = 0; j + 7 <= len; ++j)
+        {
+            const std::uint8_t b0 = code[j];
+            if ((b0 != 0x48u && b0 != 0x4Cu) || code[j + 1] != 0x8Du ||
+                (code[j + 2] & 0xC7u) != 0x05u)
+                continue;
+            const std::int32_t disp = static_cast<std::int32_t>(read_u32(code + j + 3));
+            const std::uint32_t insn_rva = sec_va + static_cast<std::uint32_t>(j);
+            const std::uint32_t next_rva = insn_rva + 7u;
+            if (static_cast<std::uint32_t>(static_cast<std::int64_t>(next_rva) + disp) != anchor_rva)
+                continue;
+            std::uint32_t hb = 0;
+            std::uint32_t he = 0;
+            if (!lookup_root_function_bounds(image_base, image_size, exception_rva, exception_size,
+                                             insn_rva, hb, he))
+                continue;
+            bool dup = false;
+            for (std::uint32_t h = 0; h < host_count; ++h)
+            {
+                if (host_begins[h] == hb)
+                {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup && host_count < 16u)
+            {
+                host_begins[host_count] = hb;
+                host_ends[host_count] = he;
+                ++host_count;
+            }
+        }
+    }
+
+    static constexpr std::uint8_t k_wrap_opt_check[5] = { 0x41, 0x80, 0x78, 0x30, 0x00 };
+    static constexpr std::uint8_t k_wrap_inner_call[4] = { 0x45, 0x33, 0xC0, 0xE8 };
+    static constexpr std::uint8_t k_inner_vtbl_28[3] = { 0xFF, 0x50, 0x28 };
+    static constexpr std::uint8_t k_inner_vtbl_30[3] = { 0xFF, 0x50, 0x30 };
+
+    std::uint32_t match_begin = 0;
+    std::uint32_t match_end = 0;
+    std::uint32_t match_count = 0;
+    for (std::uint32_t h = 0; h < host_count; ++h)
+    {
+        const std::uint32_t hb = host_begins[h];
+        const std::uint32_t he = host_ends[h];
+        const std::size_t hlen = static_cast<std::size_t>(he - hb);
+        const std::uint8_t *hcode = image_base + hb;
+        for (std::size_t k = 0; k + 5 <= hlen; ++k)
+        {
+            if (hcode[k] != 0xE8u)
+                continue;
+            const std::int32_t cdisp = static_cast<std::int32_t>(read_u32(hcode + k + 1));
+            const std::uint32_t dst = static_cast<std::uint32_t>(
+                static_cast<std::int64_t>(hb + static_cast<std::uint32_t>(k) + 5u) + cdisp);
+            if (dst == match_begin && match_count > 0)
+                continue;
+            std::uint32_t wb = 0;
+            std::uint32_t we = 0;
+            if (!lookup_root_function_bounds(image_base, image_size, exception_rva, exception_size,
+                                             dst, wb, we) || wb != dst)
+                continue;
+            const std::size_t wlen = static_cast<std::size_t>(we - wb);
+            if (wlen < 0x50 || wlen > 0x180)
+                continue;
+            const std::uint8_t *wcode = image_base + wb;
+            if (!contains_bytes(wcode, wlen, k_wrap_opt_check, sizeof(k_wrap_opt_check)) ||
+                !contains_bytes(wcode, wlen, k_wrap_inner_call, sizeof(k_wrap_inner_call)))
+                continue;
+            bool inner_ok = false;
+            for (std::size_t j = 0; j + 8 <= wlen; ++j)
+            {
+                if (std::memcmp(wcode + j, k_wrap_inner_call, sizeof(k_wrap_inner_call)) != 0)
+                    continue;
+                const std::int32_t idisp = static_cast<std::int32_t>(read_u32(wcode + j + 4));
+                const std::uint32_t inner = static_cast<std::uint32_t>(
+                    static_cast<std::int64_t>(wb + static_cast<std::uint32_t>(j) + 8u) + idisp);
+                std::uint32_t ib = 0;
+                std::uint32_t ie = 0;
+                if (!lookup_root_function_bounds(image_base, image_size, exception_rva, exception_size,
+                                                 inner, ib, ie) || ib != inner)
+                    continue;
+                const std::size_t ilen = static_cast<std::size_t>(ie - ib);
+                if (ilen < 0x100 || ilen > 0x2000)
+                    continue;
+                if (contains_bytes(image_base + ib, ilen, k_inner_vtbl_28, sizeof(k_inner_vtbl_28)) &&
+                    contains_bytes(image_base + ib, ilen, k_inner_vtbl_30, sizeof(k_inner_vtbl_30)))
+                {
+                    inner_ok = true;
+                    break;
+                }
+            }
+            if (inner_ok)
+            {
+                ++match_count;
+                if (match_count == 1)
+                {
+                    match_begin = wb;
+                    match_end = we;
+                }
+            }
+        }
+    }
+
+    if (match_count == 1)
+    {
+        result.func = image_base + match_begin;
+        result.begin_rva = match_begin;
+        result.end_rva = match_end;
+        result.abi = AbiKind::V10_1_ThreeArg;
+        result.reason = "ok_v10_1";
+    }
+    else if (match_count > 1)
+    {
+        result.reason = "v10_1_ambiguous";
+    }
+    return result;
+}
 
 // 在已映射到内存的 PE 映像（ImageBase 处、长度 >= SizeOfImage）中定位函数。
 inline ResolveResult resolve_from_mapped_image(const std::uint8_t *image_base, std::size_t image_size)
@@ -361,6 +579,12 @@ inline ResolveResult resolve_from_mapped_image(const std::uint8_t *image_base, s
     }
     if (str_hits == 0)
     {
+        // 2026-12-26：旧版字符串未命中时，兜底尝试 OptiScaler v10.0.1+ 三参入口定位。
+        const ResolveResult v10_1 = resolve_v10_1_from_mapped_image(
+            image_base, image_size, size_of_image, sec_base, number_of_sections,
+            exception_rva, exception_size);
+        if (v10_1.func != nullptr)
+            return v10_1;
         result.reason = "str_not_found";
         return result;
     }
@@ -549,6 +773,24 @@ __declspec(noinline) inline bool invoke_read_upscaling_time_seh(ReadUpscalingTim
     __try
     {
         fn(queue);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+// POD-only SEH：调用 OptiScaler v10.0.1+ 三参 ReadUpscalingTime(queue, nullptr, &empty_opt)。
+__declspec(noinline) inline bool invoke_read_upscaling_time_v10_1_seh(ReadUpscalingTimeV10_1Fn fn,
+                                                                      ID3D12CommandQueue *queue)
+{
+    if (fn == nullptr)
+        return false;
+    alignas(16) std::uint8_t empty_opt[64] {};
+    __try
+    {
+        fn(queue, nullptr, empty_opt);
         return true;
     }
     __except (EXCEPTION_EXECUTE_HANDLER)

@@ -719,6 +719,7 @@ std::atomic_int g_last_ffx_dispatch_rc { kFfxDispatchNotReached };
 // 以下状态均在 g_mutex 内读写，无额外锁；探测失败/无 OptiScaler 时为 nullptr 空转。
 bool g_optiscaler_time_probed = false;
 optiscaler_time::ReadUpscalingTimeFn g_optiscaler_read_time = nullptr;
+optiscaler_time::AbiKind g_optiscaler_read_time_abi = optiscaler_time::AbiKind::LegacySingleArg;
 bool g_optiscaler_time_seh_tripped = false;
 UINT64 g_optiscaler_time_submitted_fence = 0;
 UINT64 g_optiscaler_time_read_fence = 0;
@@ -727,6 +728,7 @@ void reset_optiscaler_time_state()
 {
     g_optiscaler_time_probed = false;
     g_optiscaler_read_time = nullptr;
+    g_optiscaler_read_time_abi = optiscaler_time::AbiKind::LegacySingleArg;
     g_optiscaler_time_seh_tripped = false;
     g_optiscaler_time_submitted_fence = 0;
     g_optiscaler_time_read_fence = 0;
@@ -1026,9 +1028,11 @@ void ensure_optiscaler_time_probed()
     {
         g_optiscaler_read_time =
             reinterpret_cast<optiscaler_time::ReadUpscalingTimeFn>(res.func);
-        sdk_note(L"optiscaler_upscaler_time bound rva=0x%X..0x%X",
+        g_optiscaler_read_time_abi = res.abi;
+        sdk_note(L"optiscaler_upscaler_time bound rva=0x%X..0x%X abi=%S",
                  static_cast<unsigned>(res.begin_rva),
-                 static_cast<unsigned>(res.end_rva));
+                 static_cast<unsigned>(res.end_rva),
+                 res.abi == optiscaler_time::AbiKind::V10_1_ThreeArg ? "v10_1" : "legacy");
     }
     else
     {
@@ -3561,8 +3565,15 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
         if (optiscaler_time::should_read_upscaling_time(
                 completed_d12, g_optiscaler_time_submitted_fence, g_optiscaler_time_read_fence))
         {
-            if (optiscaler_time::invoke_read_upscaling_time_seh(
-                    g_optiscaler_read_time, g_queue.Get()))
+            const bool read_ok =
+                (g_optiscaler_read_time_abi == optiscaler_time::AbiKind::V10_1_ThreeArg)
+                    ? optiscaler_time::invoke_read_upscaling_time_v10_1_seh(
+                          reinterpret_cast<optiscaler_time::ReadUpscalingTimeV10_1Fn>(
+                              g_optiscaler_read_time),
+                          g_queue.Get())
+                    : optiscaler_time::invoke_read_upscaling_time_seh(
+                          g_optiscaler_read_time, g_queue.Get());
+            if (read_ok)
             {
                 g_optiscaler_time_read_fence = completed_d12;
             }
