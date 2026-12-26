@@ -1124,8 +1124,8 @@ void draw_single_page_body()
         ImGui::SetNextItemWidth(combo_w);
         ImGui::Combo(tr("帧生成后端 (重启)", "FG Backend (Restart)"), &g_cfg.fb_frame_gen_backend,
                      (g_lang == Language::Zh) ? fg_bk_zh : fg_bk_en, 3);
-        help_tooltip("选择 FFX FG 或 DLSS-G 后端（需保存重启）；若当前显卡不支持所选后端且无转接层，帧生成将不生效。",
-                     "Select FFX FG or DLSS-G backend (restart required). Inactive if unsupported on this GPU.");
+        help_tooltip("选择 FFX FG 或 DLSS-G 后端（需保存重启）；若当前显卡不支持所选后端，将自动回落到 FFX FSR 帧生成。",
+                     "Select FFX FG or DLSS-G backend (restart required). Auto-falls back to FFX FSR FG if unsupported on this GPU.");
         if (g_rt.fg_startup_failed)
         {
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.00f, 0.45f, 0.35f, 1.00f));

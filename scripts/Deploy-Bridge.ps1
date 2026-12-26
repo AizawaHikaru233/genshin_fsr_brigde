@@ -96,7 +96,7 @@ $configValues = [ordered]@{
     # 抖动延迟：**退回 0（当前帧 jitter）**。2026-09-18 改为 1 后用户实测"画面整体变糊"
     # 且闪烁仍在 ⇒ 变糊来源是这一项（"预录滞后一帧"的判断在本游戏不成立）。
     'FbJitterDelay'          = '0'
-    'FfxNonLinear'            = '0'   # 色彩空间：保持 0（线性）；代码内建缺省是 1
+    'FfxNonLinear'            = '1'   # 色彩空间：1（非线性，匹配原神 SDR 后处理 sRGB 空间，与代码内建缺省一致）
     'FbPqChain'               = '1'   # HDR10 交换链自动启用 GPU PQ↔FP16 线性链（SDR 自动旁路）
     'FbHdr'                   = '0'   # 共用 HDR 标志（非 PQ 链路径生效）
     'FfxAutoExposure'         = '1'
