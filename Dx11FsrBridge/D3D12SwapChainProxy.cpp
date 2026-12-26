@@ -40,6 +40,12 @@ namespace d3d12_proxy
     {
         using Microsoft::WRL::ComPtr;
 
+        // 2026-12-27（FrameLatency 所有权守卫）：编译期锚定纯逻辑常量与 DXGI SDK 枚举一致。
+        static_assert(
+            d3d12_proxy::kFrameLatencyWaitableFlag ==
+                static_cast<std::uint32_t>(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT),
+            "waitable flag mismatch");
+
         DXGI_FORMAT sanitize_swapchain_format(DXGI_FORMAT fmt)
         {
             switch (fmt)
@@ -2028,6 +2034,9 @@ MrtOut main(float4 pos : SV_Position)
 
                 // 按游戏请求参数构建真实 D3D12 Flip SwapChain 描述（保留 _SRGB 映射）。
                 m_game_desc1 = *req_desc;
+                // 2026-12-27（FrameLatency 所有权守卫）：建链期快照仅写一次，绝不被 ResizeBuffers 覆写。
+                m_game_req_flags = req_desc->Flags;
+                m_game_requested_waitable = has_waitable_flag(req_desc->Flags);
                 DXGI_SWAP_CHAIN_DESC1 d12_desc = *req_desc;
                 d12_desc.Format = sanitize_swapchain_format(req_desc->Format);
                 d12_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
@@ -2747,10 +2756,20 @@ MrtOut main(float4 pos : SV_Position)
             {
                 if (desc == nullptr)
                     return E_POINTER;
-                if (!m_real_sc || FAILED(m_real_sc->GetDesc1(desc)))
+                ComPtr<IDXGISwapChain4> sc;
+                DXGI_SWAP_CHAIN_DESC1 game_desc_snap {};
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    if (!m_torn_down.load(std::memory_order_acquire))
+                        sc = m_real_sc;
+                    game_desc_snap = m_game_desc1;
+                }
+                // 2026-12-27（FrameLatency 所有权守卫）：锁外调用 DXGI，并屏蔽游戏建链未请求的 0x40 位。
+                if (!sc || FAILED(sc->GetDesc1(desc)))
                     return E_FAIL;
-                desc->Format = m_game_desc1.Format;
-                desc->BufferCount = m_game_desc1.BufferCount;
+                desc->Format = game_desc_snap.Format;
+                desc->BufferCount = game_desc_snap.BufferCount;
+                desc->Flags = sanitize_exposed_swapchain_flags(desc->Flags, m_game_requested_waitable);
                 return S_OK;
             }
             HRESULT STDMETHODCALLTYPE GetFullscreenDesc(DXGI_SWAP_CHAIN_FULLSCREEN_DESC *desc) override
@@ -2814,15 +2833,82 @@ MrtOut main(float4 pos : SV_Position)
             }
             HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT max_latency) override
             {
-                return m_real_sc ? m_real_sc->SetMaximumFrameLatency(max_latency) : E_FAIL;
+                // 2026-12-27（FrameLatency 所有权守卫）：游戏未请求 WAITABLE_OBJECT(0x40) 时拒绝透传，
+                // 防止外部调用覆写 Streamline / FG 底层 pacer 内部队列深度；先无锁快判，省去无谓锁与 ComPtr 引用计数开销。
+                if (!m_game_requested_waitable)
+                {
+                    log_frame_latency_blocked_once(m_fl_set_logged, "set", max_latency);
+                    return DXGI_ERROR_INVALID_CALL;
+                }
+                ComPtr<IDXGISwapChain4> sc;
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    if (!m_torn_down.load(std::memory_order_acquire))
+                        sc = m_real_sc;
+                }
+                switch (decide_frame_latency_action(m_game_requested_waitable, sc != nullptr))
+                {
+                    case FrameLatencyAction::DenyInvalidCall:
+                        log_frame_latency_blocked_once(m_fl_set_logged, "set", max_latency);
+                        return DXGI_ERROR_INVALID_CALL;
+                    case FrameLatencyAction::MissingChain:
+                        return E_FAIL;
+                    case FrameLatencyAction::ForwardReal:
+                        return sc->SetMaximumFrameLatency(max_latency);
+                }
+                return E_FAIL;
             }
             HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT *max_latency) override
             {
-                return m_real_sc ? m_real_sc->GetMaximumFrameLatency(max_latency) : E_FAIL;
+                // 2026-12-27（FrameLatency 所有权守卫）：未请求 0x40 时绝不解引用 max_latency 或触碰真实交换链。
+                if (!m_game_requested_waitable)
+                {
+                    log_frame_latency_blocked_once(m_fl_get_logged, "get", 0u);
+                    return DXGI_ERROR_INVALID_CALL;
+                }
+                ComPtr<IDXGISwapChain4> sc;
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    if (!m_torn_down.load(std::memory_order_acquire))
+                        sc = m_real_sc;
+                }
+                switch (decide_frame_latency_action(m_game_requested_waitable, sc != nullptr))
+                {
+                    case FrameLatencyAction::DenyInvalidCall:
+                        log_frame_latency_blocked_once(m_fl_get_logged, "get", 0u);
+                        return DXGI_ERROR_INVALID_CALL;
+                    case FrameLatencyAction::MissingChain:
+                        return E_FAIL;
+                    case FrameLatencyAction::ForwardReal:
+                        return sc->GetMaximumFrameLatency(max_latency);
+                }
+                return E_FAIL;
             }
             HANDLE STDMETHODCALLTYPE GetFrameLatencyWaitableObject() override
             {
-                return m_real_sc ? m_real_sc->GetFrameLatencyWaitableObject() : nullptr;
+                // 2026-12-27（FrameLatency 所有权守卫）：未请求 0x40 时返回 nullptr，不向调用方泄漏等待句柄。
+                if (!m_game_requested_waitable)
+                {
+                    log_frame_latency_blocked_once(m_fl_waitable_logged, "waitable", 0u);
+                    return nullptr;
+                }
+                ComPtr<IDXGISwapChain4> sc;
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    if (!m_torn_down.load(std::memory_order_acquire))
+                        sc = m_real_sc;
+                }
+                switch (decide_frame_latency_action(m_game_requested_waitable, sc != nullptr))
+                {
+                    case FrameLatencyAction::DenyInvalidCall:
+                        log_frame_latency_blocked_once(m_fl_waitable_logged, "waitable", 0u);
+                        return nullptr;
+                    case FrameLatencyAction::MissingChain:
+                        return nullptr;
+                    case FrameLatencyAction::ForwardReal:
+                        return sc->GetFrameLatencyWaitableObject();
+                }
+                return nullptr;
             }
             HRESULT STDMETHODCALLTYPE SetMatrixTransform(const DXGI_MATRIX_3X2_F *matrix) override
             {
@@ -6727,8 +6813,36 @@ MrtOut main(float4 pos : SV_Position)
                 m_idle_event = nullptr;
             }
 
+            // 2026-12-27（FrameLatency 所有权守卫）：单次限频日志（无锁调用）。
+            // mode= 口径：streamline / ffx_fg / proxy（对应 init() 非 FG 同步路径）。
+            // 加 try/catch 保护 noexcept 边界，避免 std::string 分配或日志回调异常触发 std::terminate()。
+            void log_frame_latency_blocked_once(std::atomic<bool> &flag, const char *api, UINT val) noexcept
+            {
+                if (!m_cb.log || g_exiting.load(std::memory_order_acquire))
+                    return;
+                if (flag.exchange(true, std::memory_order_relaxed))
+                    return;
+                try
+                {
+                    m_cb.log(
+                        std::string("d3d12_proxy frame_latency_blocked api=") + api +
+                        " val=" + std::to_string(val) +
+                        " mode=" + (m_streamline_mode ? "streamline" : (m_ffx_fg_mode ? "ffx_fg" : "proxy")) +
+                        " req_flags=" + std::to_string(m_game_req_flags));
+                }
+                catch (...)
+                {
+                }
+            }
+
             std::atomic<ULONG> m_ref { 1 };
             std::atomic<bool> m_torn_down { false };
+            // 2026-12-27（FrameLatency 所有权守卫）：建链期不可变标志与三路独立单次日志开关。
+            bool m_game_requested_waitable = false;
+            UINT m_game_req_flags = 0;
+            std::atomic<bool> m_fl_set_logged { false };
+            std::atomic<bool> m_fl_get_logged { false };
+            std::atomic<bool> m_fl_waitable_logged { false };
             std::mutex m_mutex;
             ComPtr<ID3D11Device> m_d11_dev;
             ComPtr<ID3D11Device5> m_d11_dev5;

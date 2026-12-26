@@ -676,6 +676,15 @@ fsrbridge_configure_test(MvPrecisionUpgradeTest)
 target_include_directories(MvPrecisionUpgradeTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME MvPrecisionUpgradeTest COMMAND MvPrecisionUpgradeTest)
 
+# ---- D3D12ProxyFrameLatencyTest：D3D12SwapChainProxy FrameLatency 所有权守卫单测 ----
+# 零 GPU / 零 D3D .lib / 零 Detours 依赖，在任意构型（含 Release 发布构建）默认编译运行。
+add_executable(D3D12ProxyFrameLatencyTest
+    D3D12ProxyFrameLatencyTest.cpp
+)
+fsrbridge_configure_test(D3D12ProxyFrameLatencyTest)
+target_include_directories(D3D12ProxyFrameLatencyTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME D3D12ProxyFrameLatencyTest COMMAND D3D12ProxyFrameLatencyTest)
+
 if(DX11FSRBRIDGE_BUILD_TESTS)
     # il2cpp callsite hook：观察/跳过/还原模式 + per-instance 隔离 + 相机 hook。
     # 需链 Il2CppCallSiteHook.cpp。**此测试已实测通过**。

@@ -16,6 +16,38 @@ Licensed under the AGPL-3.0 License.
 
 namespace d3d12_proxy
 {
+    // 2026-12-27（FrameLatency 所有权守卫）：纯逻辑策略层，零运行期依赖。
+    // 当游戏建链未请求 WAITABLE_OBJECT(0x40) 时，阻止外部调用覆写 Streamline / FG 底层 pacer 队列深度。
+    inline constexpr std::uint32_t kFrameLatencyWaitableFlag = 0x40u;
+
+    enum class FrameLatencyAction : std::uint8_t
+    {
+        DenyInvalidCall = 0,
+        ForwardReal = 1,
+        MissingChain = 2,
+    };
+
+    inline constexpr bool has_waitable_flag(std::uint32_t swapchain_flags) noexcept
+    {
+        return (swapchain_flags & kFrameLatencyWaitableFlag) != 0u;
+    }
+
+    inline constexpr FrameLatencyAction decide_frame_latency_action(
+        bool game_requested_waitable,
+        bool has_real_swapchain) noexcept
+    {
+        if (!game_requested_waitable)
+            return FrameLatencyAction::DenyInvalidCall;
+        return has_real_swapchain ? FrameLatencyAction::ForwardReal : FrameLatencyAction::MissingChain;
+    }
+
+    inline constexpr std::uint32_t sanitize_exposed_swapchain_flags(
+        std::uint32_t real_flags,
+        bool game_requested_waitable) noexcept
+    {
+        return game_requested_waitable ? real_flags : (real_flags & ~kFrameLatencyWaitableFlag);
+    }
+
     using LogFn = void (*)(const std::string &line);
     using HdrStateFn = void (*)(bool hdr10);
     using OutputSizeFn = void (*)(std::uint32_t width, std::uint32_t height);
