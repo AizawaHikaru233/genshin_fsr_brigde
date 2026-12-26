@@ -1733,6 +1733,80 @@ T get_proc(HMODULE mod, const char *name)
     return reinterpret_cast<T>(GetProcAddress(mod, name));
 }
 
+bool path_is_pure_ascii(const std::wstring &s) noexcept
+{
+    for (const wchar_t ch : s)
+    {
+        if (ch >= 0x80)
+            return false;
+    }
+    return !s.empty();
+}
+
+// 2026-12-26（OptiScaler v10.0.1 StreamlineHooks 中文路径兼容）：
+// OptiScaler 的 StreamlineHooks::hookInterposer 使用 GetModuleFileNameA 读取 sl.interposer.dll
+// 路径后按 CP_UTF8 转宽字符再调 GetFileVersionInfoW；当路径含中文（GBK 字节）时转换失败，
+// 导致其把 Streamline 版本误判为 0.0.0（< 2），进而跳过全部 SL v2 Hook（含 slGetFeatureFunction /
+// dummy_slDLSSGSetOptions），使 OptiScaler 的 DLSSG via Streamline 无法感知 Bridge 的帧生成开关。
+// sl.interposer.dll 仅依赖系统 DLL 与 VC++ 运行库，插件目录仍由 sl::Preferences::pathsToPlugins
+// 宽字符传入，故在检测到 OptiScaler.dll 且路径含非 ASCII 时，将 sl.interposer.dll 暂存到纯 ASCII
+// 路径加载（同大小+同时间戳直接复用，失败则静默回落原路径）。
+bool stage_ascii_interposer_for_optiscaler(const std::wstring &src_path,
+                                           std::wstring &out_path)
+{
+    if (GetModuleHandleW(L"OptiScaler.dll") == nullptr || path_is_pure_ascii(src_path))
+        return false;
+
+    std::vector<std::wstring> roots;
+    wchar_t temp_buf[MAX_PATH * 2] {};
+    const DWORD temp_len = GetTempPathW(static_cast<DWORD>(std::size(temp_buf)), temp_buf);
+    if (temp_len > 0 && temp_len < std::size(temp_buf))
+    {
+        std::wstring t(temp_buf, temp_len);
+        while (t.size() > 3u && (t.back() == L'\\' || t.back() == L'/'))
+            t.pop_back();
+        if (path_is_pure_ascii(t))
+            roots.push_back(std::move(t));
+    }
+    roots.emplace_back(L"C:\\Users\\Public");
+
+    WIN32_FILE_ATTRIBUTE_DATA src_attr {};
+    const bool has_src_attr =
+        (GetFileAttributesExW(src_path.c_str(), GetFileExInfoStandard, &src_attr) != FALSE);
+
+    for (const std::wstring &root : roots)
+    {
+        const std::wstring stage_dir = root + L"\\Dx11FsrBridge_sl";
+        if (CreateDirectoryW(stage_dir.c_str(), nullptr) == FALSE &&
+            GetLastError() != ERROR_ALREADY_EXISTS)
+        {
+            continue;
+        }
+        const std::wstring dst = stage_dir + L"\\sl.interposer.dll";
+        bool up_to_date = false;
+        if (has_src_attr)
+        {
+            WIN32_FILE_ATTRIBUTE_DATA dst_attr {};
+            if (GetFileAttributesExW(dst.c_str(), GetFileExInfoStandard, &dst_attr) != FALSE &&
+                dst_attr.nFileSizeHigh == src_attr.nFileSizeHigh &&
+                dst_attr.nFileSizeLow == src_attr.nFileSizeLow &&
+                dst_attr.ftLastWriteTime.dwHighDateTime ==
+                    src_attr.ftLastWriteTime.dwHighDateTime &&
+                dst_attr.ftLastWriteTime.dwLowDateTime ==
+                    src_attr.ftLastWriteTime.dwLowDateTime)
+            {
+                up_to_date = true;
+            }
+        }
+        if (up_to_date || CopyFileW(src_path.c_str(), dst.c_str(), FALSE) != FALSE)
+        {
+            out_path = dst;
+            return true;
+        }
+    }
+    return false;
+}
+
 void init_streamline_once()
 {
     std::wstring dir;
@@ -1752,7 +1826,17 @@ void init_streamline_once()
     }(dir);
     log_msg(3, "ngx_dlssg streamline_dir=" + dir_ascii);
 
-    const std::wstring interposer = dir + L"sl.interposer.dll";
+    std::wstring interposer = dir + L"sl.interposer.dll";
+    std::wstring staged_interposer;
+    if (stage_ascii_interposer_for_optiscaler(interposer, staged_interposer))
+    {
+        interposer = staged_interposer;
+        std::string staged_ascii;
+        staged_ascii.reserve(interposer.size());
+        for (const wchar_t ch : interposer)
+            staged_ascii.push_back(ch < 0x80 ? static_cast<char>(ch) : '?');
+        log_msg(3, "ngx_dlssg interposer_ascii_stage path=" + staged_ascii);
+    }
     HMODULE mod = LoadLibraryExW(interposer.c_str(), nullptr,
                                  LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
                                      LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
