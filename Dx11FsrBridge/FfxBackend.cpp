@@ -4260,6 +4260,13 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
             else
                 game_context->CopyResource(input.output_target, r.tex_output.d11.Get());
         }
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+        // 2026-12-26（FFX 超分 + NGX/OptiScaler DLSS-G UI 防拖影）：
+        // 在同步模式输出落盘后、名牌叠加与游戏 2D HUD 绘制前通知 NgxDlssG 捕获 HUDLess 并布防 SDR UIAlpha，
+        // 解决 NvngxFG + Nukems 模式下角色列表/HUD 拖影问题（未启用 DLSS-G 时内部 1 次原子读早退）。
+        if (rc == FFX_API_RETURN_OK && input.output_target != nullptr)
+            ngx::notify_post_dispatch_pre_overlay(game_context, input.output_target);
+#endif
         // 2026-12-18（NPC 名牌分流）：同步模式下超分输出已落盘，立即叠回本帧 OverlayRT（若有）。
         // 2026-12-25（FFX 帧生成独立 UI 通道）：独立 UI 就绪时改为暂存 token，到下一帧独立 UI 合成点叠入 m_ui_rtv。
         if (rc == FFX_API_RETURN_OK && input.output_target != nullptr &&
@@ -4286,6 +4293,13 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
         r.pending_context = game_context;              // AddRef（Present 前使用）
         if (rc == FFX_API_RETURN_OK && input.output_target != nullptr && input.overlay_token != 0)
             r.pending_overlay_token = input.overlay_token;
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+        // 2026-12-26（FFX 异步超分 + NGX/OptiScaler DLSS-G UI 防拖影）：
+        // 异步模式下 input.output_target 此时已承载上一轮落盘的超分图，正要进入游戏后处理 Blit 与 2D HUD 绘制；
+        // 在此处通知 NgxDlssG 捕获 HUDLess 并布防 SDR UIAlpha，彻底消除 NvngxFG + Nukems 下的 UI 拖影。
+        if (rc == FFX_API_RETURN_OK && input.output_target != nullptr)
+            ngx::notify_post_dispatch_pre_overlay(game_context, input.output_target);
+#endif
     }
 
     if (rc == FFX_API_RETURN_OK)
