@@ -21,6 +21,46 @@ use std::fs;
 
 const RELEASE_API: &str =
     "https://api.github.com/repos/AizawaHikaru233/genshin_fsr_brigde/releases/latest";
+const FPSUN_RELEASE_API: &str =
+    "https://api.github.com/repos/AizawaHikaru233/genshin-fps-unlock/releases/latest";
+const OPTI_STABLE_API: &str =
+    "https://api.github.com/repos/optiscaler/OptiScaler/releases/latest";
+const OPTI_NIGHTLY_API: &str =
+    "https://api.github.com/repos/optiscaler/OptiScaler-nightly/releases?per_page=5";
+const DEFAULT_STREAMLINE_TAG: &str = "v2.14.16";
+const DEFAULT_STREAMLINE_ASSET: &str = "streamline-sdk-v2.14.16.zip";
+const DEFAULT_STREAMLINE_SHA256: &str =
+    "32041E51DB0CAB709A271B72A352281B690C2ABBD669A827809401A5DD23956B";
+
+/// Streamline 帧生成核心运行时（含 nvngx_dlssg.dll，6 个 DLL 均需 NVIDIA Authenticode 验签）。
+pub const STREAMLINE_FG_DLLS: &[&str] = &[
+    "sl.interposer.dll",
+    "sl.common.dll",
+    "sl.dlss_g.dll",
+    "sl.reflex.dll",
+    "sl.pcl.dll",
+    "nvngx_dlssg.dll",
+];
+/// OptiScaler 的 streamline 子目录只需 5 个 sl.*.dll（nvngx_dlssg.dll 放 OptiScaler 组件根目录）。
+const OPTI_STREAMLINE_DLLS: &[&str] = &[
+    "sl.interposer.dll",
+    "sl.common.dll",
+    "sl.dlss_g.dll",
+    "sl.reflex.dll",
+    "sl.pcl.dll",
+];
+
+/// OptiScaler 解压裁切排除名单（2026-12-26：放行全部 DX12 帧生成组件，
+/// 仅排除 Windows DX11/DX12 不需要的 Vulkan 运行时大文件、nvngx_dlssd.dll 与安装脚本）。
+const OPTI_EXCLUDE_FILES: &[&str] = &[
+    "amd_fidelityfx_vk.dll",
+    "amd_fidelityfx_upscaler_vk.dll",
+    "amd_fidelityfx_framegeneration_vk.dll",
+    "nvngx_dlssd.dll",
+    "setup_linux.sh",
+    "setup_windows.bat",
+    "!! readme_extract all files to game folder !!.txt",
+];
 /// 与旧脚本 Configure.ps1 相同的候选线路：直连 + 三个 GitHub 加速前缀。
 const MIRRORS: &[&str] = &["", "https://ghfast.top/", "https://gh-proxy.com/", "https://ghproxy.net/"];
 const UA: &str = "GenshinFSRBridgeInstaller";
@@ -694,6 +734,402 @@ pub fn fetch_dlss(dest: &Path, report: Report) -> Result<String, String> {
     Ok(format!("Streamline {tag}"))
 }
 
+/* ── 帧生成运行时（NVNGX + Streamline）自动补全与 OptiScaler 目录同步 ── */
+
+fn streamline_payload_dir() -> PathBuf {
+    paths::payload_dir().join("NVIDIA").join("Streamline")
+}
+
+fn dlss_payload_path() -> PathBuf {
+    paths::payload_dir()
+        .join("NVIDIA")
+        .join("DLSS")
+        .join("nvngx_dlss.dll")
+}
+
+fn find_streamline_bin_x64(root: &Path, file_name: &str) -> Option<PathBuf> {
+    fn walk(dir: &Path, target: &str, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let name = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                if name == "development" || name == "_artifacts" || name == "develop_x64" {
+                    continue;
+                }
+                walk(&path, target, out);
+            } else if path
+                .file_name()
+                .map(|s| s.to_string_lossy().eq_ignore_ascii_case(target))
+                .unwrap_or(false)
+            {
+                out.push(path);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(root, file_name, &mut found);
+    found.sort_by_key(|p| {
+        let lower = p.to_string_lossy().to_lowercase().replace('/', "\\");
+        let suffix = format!("\\bin\\x64\\{}", file_name.to_lowercase());
+        (!lower.ends_with(&suffix), lower)
+    });
+    found.into_iter().next()
+}
+
+/// 检查帧生成所需的 NVNGX + Streamline 文件是否缺失（含已勾选 OptiScaler 时的目标目录）。
+pub fn fg_runtime_missing(opti_component_dir: Option<&Path>) -> bool {
+    let sl_dir = streamline_payload_dir();
+    if !dlss_payload_path().is_file() {
+        return true;
+    }
+    for name in STREAMLINE_FG_DLLS {
+        if !sl_dir.join(name).is_file() {
+            return true;
+        }
+    }
+    if let Some(opti_dir) = opti_component_dir {
+        if !opti_dir.join("nvngx_dlssg.dll").is_file() {
+            return true;
+        }
+        let opti_sl = opti_dir.join("streamline");
+        for name in OPTI_STREAMLINE_DLLS {
+            if !opti_sl.join(name).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 把 `payload\NVIDIA\Streamline\` 与 `payload\NVIDIA\DLSS\` 中的帧生成组件同步到 OptiScaler 组件目录。
+pub fn sync_fg_to_opti(opti_component_dir: &Path) -> Result<(), String> {
+    let sl_dir = streamline_payload_dir();
+    let opti_sl = opti_component_dir.join("streamline");
+    fs::create_dir_all(&opti_sl).map_err(|e| format!("无法创建 OptiScaler streamline 目录：{e}"))?;
+    for name in OPTI_STREAMLINE_DLLS {
+        let src = sl_dir.join(name);
+        let dst = opti_sl.join(name);
+        if src.is_file() && !dst.is_file() {
+            fs::copy(&src, &dst).map_err(|e| format!("复制 {name} 到 OptiScaler 失败：{e}"))?;
+        }
+    }
+    let src_dlssg = sl_dir.join("nvngx_dlssg.dll");
+    let dst_dlssg = opti_component_dir.join("nvngx_dlssg.dll");
+    if src_dlssg.is_file() && !dst_dlssg.is_file() {
+        fs::copy(&src_dlssg, &dst_dlssg)
+            .map_err(|e| format!("复制 nvngx_dlssg.dll 到 OptiScaler 失败：{e}"))?;
+    }
+    let src_dlss = dlss_payload_path();
+    let dst_dlss = opti_component_dir.join("nvngx_dlss.dll");
+    if src_dlss.is_file() && !dst_dlss.is_file() {
+        copy_dlss(&src_dlss, &dst_dlss)?;
+    }
+    let src_ffx_fg = paths::payload_dir()
+        .join("AMD")
+        .join("amd_fidelityfx_framegeneration_dx12.dll");
+    let dst_ffx_fg = opti_component_dir.join("amd_fidelityfx_framegeneration_dx12.dll");
+    if src_ffx_fg.is_file() && !dst_ffx_fg.is_file() {
+        let _ = fs::copy(&src_ffx_fg, &dst_ffx_fg);
+    }
+    Ok(())
+}
+
+/// 开启帧生成时自动补全 NVNGX + Streamline 运行时；若勾选了 OptiScaler，同时放置到 OptiScaler 对应目录。
+pub fn fetch_fg_runtime(opti_component_dir: Option<&Path>, report: Report) -> Result<String, String> {
+    let sl_dir = streamline_payload_dir();
+    let dlss_dst = dlss_payload_path();
+    let need_download = !dlss_dst.is_file()
+        || STREAMLINE_FG_DLLS.iter().any(|name| !sl_dir.join(name).is_file());
+
+    let mut source = String::from("payload 已有");
+    if need_download {
+        let (tag, asset, archive_sha) = match crate::manifest::dlss_expectation() {
+            Ok((t, a, sha, _)) => (t, a, sha),
+            Err(_) => (
+                DEFAULT_STREAMLINE_TAG.to_string(),
+                DEFAULT_STREAMLINE_ASSET.to_string(),
+                DEFAULT_STREAMLINE_SHA256.to_string(),
+            ),
+        };
+        let url = format!(
+            "https://github.com/NVIDIA-RTX/Streamline/releases/download/{tag}/{asset}"
+        );
+        let dir = temp_dir("fg-streamline")?;
+        let archive = dir.join(&asset);
+        download_mirrored(&url, &archive, &format!(" NVIDIA Streamline（{tag}）"), report)?;
+        crate::verify::check_sha256(&archive, &archive_sha, "NVIDIA Streamline 压缩包")?;
+        report("正在解压 NVIDIA Streamline 帧生成组件…");
+        let unpacked = dir.join("unpacked");
+        extract_archive(&archive, &unpacked)?;
+
+        fs::create_dir_all(&sl_dir).map_err(|e| format!("无法创建 Streamline 目录：{e}"))?;
+        if let Some(dlss_dll) = find_nvngx_dlss(&unpacked) {
+            crate::verify::require_authenticode(&dlss_dll, "nvngx_dlss.dll")?;
+            copy_dlss(&dlss_dll, &dlss_dst)?;
+        }
+        for name in STREAMLINE_FG_DLLS {
+            let dll = find_streamline_bin_x64(&unpacked, name)
+                .ok_or_else(|| format!("Streamline 官方包中未找到生产版 {name}"))?;
+            crate::verify::require_authenticode(&dll, name)?;
+            fs::copy(&dll, sl_dir.join(name))
+                .map_err(|e| format!("写入 {name} 失败：{e}"))?;
+        }
+        let _ = fs::remove_dir_all(&dir);
+        source = format!("Streamline {tag}");
+    }
+
+    if let Some(opti_dir) = opti_component_dir {
+        report("正在同步帧生成组件到 OptiScaler 目录…");
+        sync_fg_to_opti(opti_dir)?;
+    }
+    Ok(source)
+}
+
+/* ── 关于页：单独更新上游组件（FPS Unlocker / OptiScaler 正式版 & 每夜版 / ReShade）── */
+
+fn latest_release_from_list(api: &str, score: &dyn Fn(&str) -> u8) -> Result<Release, String> {
+    let mut last = String::from("没有可用的线路");
+    let mut body = String::new();
+    for prefix in MIRRORS {
+        match http_text(&format!("{prefix}{api}")) {
+            Ok(text) if !text.trim().is_empty() => {
+                body = text;
+                break;
+            }
+            Ok(_) => last = format!("{prefix}{api}: 返回空内容"),
+            Err(err) => last = format!("{prefix}{api}: {err}"),
+        }
+    }
+    if body.is_empty() {
+        return Err(format!("查询 GitHub Releases 失败（{last}）"));
+    }
+    let list: Vec<Value> =
+        serde_json::from_str(&body).map_err(|e| format!("解析 Releases 列表失败：{e}"))?;
+    for rel in list {
+        let tag = rel["tag_name"]
+            .as_str()
+            .or_else(|| rel["name"].as_str())
+            .unwrap_or_default()
+            .to_string();
+        let Some(assets) = rel["assets"].as_array() else {
+            continue;
+        };
+        let mut best: Option<(u8, String, String, Option<String>)> = None;
+        for asset in assets {
+            let (Some(name), Some(url)) = (
+                asset["name"].as_str(),
+                asset["browser_download_url"].as_str(),
+            ) else {
+                continue;
+            };
+            let asset_score = score(name);
+            if asset_score == 0 {
+                continue;
+            }
+            let digest = asset["digest"]
+                .as_str()
+                .map(|v| v.trim().trim_start_matches("sha256:").to_uppercase())
+                .filter(|v| v.len() == 64);
+            if best.as_ref().map(|b| asset_score > b.0).unwrap_or(true) {
+                best = Some((asset_score, name.to_string(), url.to_string(), digest));
+            }
+        }
+        if let Some((_, name, url, sha256)) = best {
+            return Ok(Release {
+                tag,
+                name,
+                url,
+                sha256,
+            });
+        }
+    }
+    Err("未找到可用的每夜版发布附件".to_string())
+}
+
+fn is_opti_excluded(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    OPTI_EXCLUDE_FILES.iter().any(|&ex| lower == ex)
+}
+
+fn copy_opti_tree_filtered(src: &Path, dst: &Path) -> Result<usize, String> {
+    fs::create_dir_all(dst).map_err(|e| format!("无法创建目录 {}：{e}", dst.display()))?;
+    let mut count = 0usize;
+    for entry in fs::read_dir(src).map_err(|e| format!("读取 {} 失败：{e}", src.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if is_opti_excluded(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let target = dst.join(&name);
+        if path.is_dir() {
+            count += copy_opti_tree_filtered(&path, &target)?;
+        } else if path.is_file() {
+            // 保留已有的 OptiScaler.ini（首次安装时才复制上游默认 ini）
+            if name.eq_ignore_ascii_case("OptiScaler.ini") && target.is_file() {
+                continue;
+            }
+            if name.eq_ignore_ascii_case("OptiScaler-UpscalingFiles.json") && target.is_file() {
+                continue;
+            }
+            fs::copy(&path, &target).map_err(|e| format!("写入 {} 失败：{e}", target.display()))?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn find_file_recursive(root: &Path, file_name: &str) -> Option<PathBuf> {
+    for entry in fs::read_dir(root).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .file_name()
+                .map(|s| s.to_string_lossy().eq_ignore_ascii_case(file_name))
+                .unwrap_or(false)
+        {
+            return Some(path);
+        }
+        if path.is_dir() {
+            if let Some(hit) = find_file_recursive(&path, file_name) {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+/// 独立更新 FPS Unlocker 到最新正式版并替换 `payload\FpsUnlocker\unlockfps_nc.exe`。
+pub fn update_fps_unlocker(report: Report) -> Result<String, String> {
+    report("正在查询 FPS Unlocker 最新版本…");
+    let rel = latest_release_matching(FPSUN_RELEASE_API, &|name| {
+        if name.eq_ignore_ascii_case("unlockfps_nc.exe") {
+            2
+        } else {
+            0
+        }
+    })?;
+    let dir = temp_dir("upd-fpsun")?;
+    let downloaded = dir.join(&rel.name);
+    download_mirrored(
+        &rel.url,
+        &downloaded,
+        &format!(" FPS Unlocker ({})", rel.tag),
+        report,
+    )?;
+    if let Some(sha) = rel.sha256.as_deref() {
+        crate::verify::check_sha256(&downloaded, sha, "FPS Unlocker")?;
+    }
+    let dst = paths::payload_dir()
+        .join("FpsUnlocker")
+        .join("unlockfps_nc.exe");
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("无法创建 FpsUnlocker 目录：{e}"))?;
+    }
+    fs::copy(&downloaded, &dst).map_err(|e| {
+        format!("替换 unlockfps_nc.exe 失败（请先关闭正在运行的解帧工具或游戏）：{e}")
+    })?;
+    let _ = fs::remove_dir_all(&dir);
+    Ok(rel.tag)
+}
+
+/// 独立更新 OptiScaler（正式版写 `payload\OptiScaler`，每夜版写 `payload\OptiScaler_Nightly`，互不覆盖）。
+/// 裁切规则放行全部 DX12 帧生成组件，并保留目标目录中已有的 `OptiScaler.ini`。
+pub fn update_optiscaler(nightly: bool, report: Report) -> Result<(String, String), String> {
+    let channel = if nightly { "每夜版" } else { "正式版" };
+    report(&format!("正在查询 OptiScaler 最新{channel}…"));
+    let score = |name: &str| -> u8 {
+        let lower = name.to_lowercase();
+        if !lower.contains("optiscaler") {
+            return 0;
+        }
+        if lower.ends_with(".7z") {
+            2
+        } else if lower.ends_with(".zip") {
+            1
+        } else {
+            0
+        }
+    };
+    let rel = if nightly {
+        latest_release_from_list(OPTI_NIGHTLY_API, &score)?
+    } else {
+        latest_release_matching(OPTI_STABLE_API, &score)?
+    };
+
+    let dir = temp_dir(if nightly { "upd-opti-nightly" } else { "upd-opti-stable" })?;
+    let archive = dir.join(&rel.name);
+    download_mirrored(
+        &rel.url,
+        &archive,
+        &format!(" OptiScaler {channel} ({})", rel.tag),
+        report,
+    )?;
+    if let Some(sha) = rel.sha256.as_deref() {
+        crate::verify::check_sha256(&archive, sha, "OptiScaler 压缩包")?;
+    }
+    report("正在解压 OptiScaler…");
+    let unpacked = dir.join("unpacked");
+    extract_archive(&archive, &unpacked)?;
+    let main_dll = find_file_recursive(&unpacked, "OptiScaler.dll")
+        .ok_or_else(|| "压缩包中未找到 OptiScaler.dll".to_string())?;
+    let src_root = main_dll
+        .parent()
+        .ok_or_else(|| "无法定位 OptiScaler 根目录".to_string())?;
+
+    let target_dir_name = if nightly {
+        "OptiScaler_Nightly"
+    } else {
+        "OptiScaler"
+    };
+    let dst = paths::payload_dir().join(target_dir_name);
+    report(&format!("正在写入 payload\\{target_dir_name}…"));
+    copy_opti_tree_filtered(src_root, &dst)?;
+    let _ = fs::remove_dir_all(&dir);
+    Ok((rel.tag, target_dir_name.to_string()))
+}
+
+fn parse_latest_reshade_version(html: &str) -> Option<String> {
+    // 优先匹配 ReShade_Setup_X.Y.Z_Addon.exe
+    let marker = "ReShade_Setup_";
+    let mut rest = html;
+    while let Some(pos) = rest.find(marker) {
+        rest = &rest[pos + marker.len()..];
+        let ver: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        let after = &rest[ver.len()..];
+        if ver.split('.').count() == 3 && after.starts_with("_Addon.exe") {
+            return Some(ver);
+        }
+    }
+    None
+}
+
+/// 独立更新 ReShade 到官网最新 Addon 正式版并替换 `payload\ReShade\ReShade64.dll`。
+pub fn update_reshade_latest(report: Report) -> Result<String, String> {
+    report("正在查询 ReShade 官网最新版本…");
+    let html = http_text("https://reshade.me")?;
+    let version = parse_latest_reshade_version(&html)
+        .ok_or_else(|| "无法从 reshade.me 解析最新 ReShade 版本号".to_string())?;
+    let url = format!("https://reshade.me/downloads/ReShade_Setup_{version}_Addon.exe");
+    let dir = temp_dir("upd-reshade")?;
+    let setup = dir.join(format!("ReShade_Setup_{version}_Addon.exe"));
+    download_direct(&url, &setup, &format!(" ReShade {version}"), report)?;
+    report("正在提取 ReShade64.dll…");
+    let dst = paths::payload_dir().join("ReShade").join("ReShade64.dll");
+    extract_reshade_dll(&setup, &dst)?;
+    let _ = fs::remove_dir_all(&dir);
+    Ok(version)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -711,6 +1147,25 @@ mod tests {
             }
         }
         total
+    }
+
+    #[test]
+    fn opti_filter_allows_fg_and_blocks_vk() {
+        assert!(!is_opti_excluded("amd_fidelityfx_framegeneration_dx12.dll"));
+        assert!(!is_opti_excluded("dlssg_to_fsr3_amd_is_better.dll"));
+        assert!(!is_opti_excluded("fakenvapi.dll"));
+        assert!(!is_opti_excluded("libxess_fg.dll"));
+        assert!(!is_opti_excluded("nvngx_dlssg.dll"));
+        assert!(is_opti_excluded("amd_fidelityfx_upscaler_vk.dll"));
+        assert!(is_opti_excluded("amd_fidelityfx_framegeneration_vk.dll"));
+        assert!(is_opti_excluded("setup_windows.bat"));
+    }
+
+    #[test]
+    fn parse_reshade_version_from_html() {
+        let html = r#"<a href="/downloads/ReShade_Setup_6.4.1_Addon.exe">Download</a>"#;
+        assert_eq!(parse_latest_reshade_version(html).as_deref(), Some("6.4.1"));
+        assert_eq!(parse_latest_reshade_version("no link"), None);
     }
 
     #[test]

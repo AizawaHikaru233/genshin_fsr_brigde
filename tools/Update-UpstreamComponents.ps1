@@ -151,14 +151,15 @@ function Update-OptiScaler {
         # 覆盖二进制/许可与官方第一手 OptiScaler.ini（default_config 模板来源，随上游版本同步；
         # 关键键由 Configure.ps1 / bootstrap 的托管设置覆写）。仅保留定制的 OptiScaler-UpscalingFiles.json
         # （curated 组件清单，Configure.ps1 读取，不随上游覆盖）。
-        # 排除官方包中的帧生成/代理/其他后端组件与安装脚本——这些不进入发布包（与打包禁止名单一致）。
+        # 2026-12-26：放行 DX12 帧生成相关组件（amd_fidelityfx_framegeneration_dx12.dll、
+        # dlssg_to_fsr3_amd_is_better.dll、fakenvapi.dll/ini、libxess_fg.dll），
+        # 仅排除 Vulkan 大文件、nvngx_dlssd.dll 与安装脚本。
         $preserve = @('OptiScaler-UpscalingFiles.json')
         $exclude = @(
-            'amd_fidelityfx_framegeneration_dx12.dll', 'amd_fidelityfx_vk.dll',
-            # 0.9.5 把 Vulkan 版 FFX 运行时拆成两个大文件（合计约 73 MB），Windows DX11 发布包用不到。
+            'amd_fidelityfx_vk.dll',
+            # 0.9.5+ 的 Vulkan 版 FFX 运行时（合计约 73 MB），Windows DX11/DX12 发布包用不到。
             'amd_fidelityfx_upscaler_vk.dll', 'amd_fidelityfx_framegeneration_vk.dll',
-            'dlssg_to_fsr3_amd_is_better.dll', 'fakenvapi.dll', 'fakenvapi.ini',
-            'libxess_fg.dll', 'nvngx_dlssg.dll', 'nvngx_dlssd.dll',
+            'nvngx_dlssd.dll',
             'setup_linux.sh', 'setup_windows.bat', '!! README_EXTRACT ALL FILES TO GAME FOLDER !!.txt'
         )
         foreach ($item in Get-ChildItem -LiteralPath $source -Force) {

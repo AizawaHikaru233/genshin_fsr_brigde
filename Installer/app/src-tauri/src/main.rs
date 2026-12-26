@@ -207,6 +207,52 @@ fn report_dlss_error(app: &AppHandle, target: &Path, reason: &str) {
     );
 }
 
+/// 开启帧生成时自动补全 NVNGX + Streamline 运行时；勾选了 OptiScaler 时同步放置到 OptiScaler 对应目录。
+fn ensure_fg_runtime(app: &AppHandle, s: &settings::Settings) {
+    if srinput::effective_fg(s) == "off" {
+        return;
+    }
+    let opti_dir = if s.selected.iter().any(|id| id == "opti") {
+        pkg::resolve("opti", s).map(|v| v.component_dir)
+    } else {
+        None
+    };
+    if !fetch::fg_runtime_missing(opti_dir.as_deref()) {
+        return;
+    }
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        let reporter = app_handle.clone();
+        let report = move |text: &str| {
+            send(
+                &reporter,
+                json!({"type": "fetch", "id": "fg", "status": "working", "message": text}),
+            );
+        };
+        match fetch::fetch_fg_runtime(opti_dir.as_deref(), &report) {
+            Ok(source) => {
+                log::write(&format!("[fg] 已补齐帧生成运行时（{source}）"));
+                let message = if i18n::current() == "zh" {
+                    format!("已补齐帧生成组件（{source}）")
+                } else {
+                    format!("Frame gen runtime installed ({source})")
+                };
+                send(
+                    &app_handle,
+                    json!({"type": "fetch", "id": "fg", "status": "done", "message": message}),
+                );
+            }
+            Err(err) => {
+                log::write(&format!("[fg] 补齐帧生成运行时失败: {err}"));
+                send(
+                    &app_handle,
+                    json!({"type": "fetch", "id": "fg", "status": "error", "message": err}),
+                );
+            }
+        }
+    });
+}
+
 /// 已存在即跳过、payload 有就同步复制、都没有才联网补；多个落点逐个处理（下载只下一次）。
 ///
 /// 五个时机共用这一个入口：**启动 / 保存 / 安装成功 / 切换 OptiScaler 版本 / 改超分输入类型**。
@@ -561,6 +607,7 @@ fn on_install(app: &AppHandle, msg: &Value) {
         if outcome.ok && !outcome.cancelled {
             ensure_shortcut(&settings_for_thread);
             ensure_dlss(&app_handle, &settings_for_thread);
+            ensure_fg_runtime(&app_handle, &settings_for_thread);
             // 提示放最后：先把「已安装」推给界面，弹窗再来。
             maybe_notice_fsr4_driver(&app_handle, &selected);
         }
@@ -761,8 +808,9 @@ fn on_switch_version(app: &AppHandle, msg: &Value) {
         }
     }
     if error.is_empty() {
-        // 换到新版本目录后，那个目录可能还没有 DLSS 运行时。
+        // 换到新版本目录后，那个目录可能还没有 DLSS / 帧生成运行时。
         ensure_dlss(app, &settings_now);
+        ensure_fg_runtime(app, &settings_now);
     }
 
     post_state(app);
@@ -806,6 +854,7 @@ fn on_fg_input(app: &AppHandle, msg: &Value) {
             log::write(&format!("[bridge] 帧生成输入类型 -> {value}"));
             post_state(app);
             ensure_dlss(app, &s);
+            ensure_fg_runtime(app, &s);
         }
         Err(err) => {
             log::write(&format!("[bridge] 写 FbFrameGen/FbFrameGenBackend 失败: {err}"));
@@ -1213,6 +1262,85 @@ fn on_appearance(window: &WebviewWindow, app: &AppHandle, msg: &Value) {
     );
 }
 
+/// 关于页：单独更新上游组件（FPS Unlocker / OptiScaler 正式版 & 每夜版 / ReShade）。
+fn on_update_component(app: &AppHandle, msg: &Value) {
+    let id = msg["id"].as_str().unwrap_or_default().to_string();
+    if !matches!(
+        id.as_str(),
+        "fpsun" | "opti_stable" | "opti_nightly" | "reshade"
+    ) {
+        return;
+    }
+    let st = app.state::<AppState>();
+    if st.busy.swap(true, Ordering::SeqCst) {
+        send(
+            app,
+            json!({ "type": "compUpdate", "id": id, "phase": "error", "message": "正在执行其他更新或写入任务，请稍后再试" }),
+        );
+        return;
+    }
+    send(
+        app,
+        json!({ "type": "compUpdate", "id": id, "phase": "working", "message": "正在查询最新版本…" }),
+    );
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let report = |text: &str| {
+            send(
+                &handle,
+                json!({ "type": "compUpdate", "id": id, "phase": "working", "message": text }),
+            );
+        };
+        let s = snapshot(&handle);
+        let result: Result<(String, Option<String>), String> = match id.as_str() {
+            "fpsun" => fetch::update_fps_unlocker(&report).map(|v| (v, None)),
+            "opti_stable" => fetch::update_optiscaler(false, &report).map(|(v, d)| (v, Some(d))),
+            "opti_nightly" => fetch::update_optiscaler(true, &report).map(|(v, d)| (v, Some(d))),
+            "reshade" => fetch::update_reshade_latest(&report).map(|v| (v, None)),
+            _ => Err("不支持的组件".to_string()),
+        };
+        match result {
+            Ok((version, opti_dir_name)) => {
+                if let Some(dir_name) = opti_dir_name.as_deref() {
+                    // 若开启了帧生成，顺手把已有的帧生成组件同步到新更新的 OptiScaler 目录。
+                    if srinput::effective_fg(&s) != "off" {
+                        if let Some(ver_info) = pkg::versions_of("opti")
+                            .into_iter()
+                            .find(|v| v.dir.eq_ignore_ascii_case(dir_name))
+                        {
+                            let _ = fetch::sync_fg_to_opti(&ver_info.component_dir);
+                        }
+                    }
+                    // 若当前正启用这个 OptiScaler 目录，刷新其托管 ini。
+                    if pkg::chosen_dir("opti", &s).eq_ignore_ascii_case(dir_name) {
+                        let _ = install::prepare_component_ini("opti", &s);
+                    }
+                }
+                log::write(&format!("[update-component] {id} 已更新到 {version}"));
+                post_state(&handle);
+                send(
+                    &handle,
+                    json!({
+                        "type": "compUpdate",
+                        "id": id,
+                        "phase": "done",
+                        "version": version,
+                        "dir": opti_dir_name.unwrap_or_default(),
+                    }),
+                );
+            }
+            Err(err) => {
+                log::write(&format!("[update-component] {id} 更新失败: {err}"));
+                send(
+                    &handle,
+                    json!({ "type": "compUpdate", "id": id, "phase": "error", "message": err }),
+                );
+            }
+        }
+        handle.state::<AppState>().busy.store(false, Ordering::SeqCst);
+    });
+}
+
 /// 查 GitHub 最新版本（走系统代理与加速线路，见 fetch 模块）。
 fn on_check_update(app: &AppHandle) {
     send(
@@ -1375,6 +1503,7 @@ fn bridge(window: WebviewWindow, app: AppHandle, msg: Value) {
         "fetchComponent" => on_fetch_component(&app, &msg),
         "checkUpdate" => on_check_update(&app),
         "applyUpdate" => on_apply_update(&app),
+        "updateComponent" => on_update_component(&app, &msg),
         "openUrl" => on_open_url(msg["url"].as_str().unwrap_or_default()),
         "prefs" => on_prefs(&window, &app, &msg),
         "suppressWarn" => on_suppress_warn(&app, &msg),
