@@ -5817,8 +5817,10 @@ bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::u
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
         // 2026-12-21（P3/P2）：在 Ngx12Backend::g_mutex 之前预取翻转融合目标，
         // dispatch 返回的 did_flip / hudless_written 写回 NgxDlssG 供同帧后续回调消费。
-        if (ngx12::is_routed())
+        // 2026-12-27：统一 ngx12::is_routed() 与 D3D11 NgxBackend 两条路由，非 OptiScaler
+        // 场景留在 D3D11 同队列执行同时完整保留三项融合 CS。
         {
+            const bool route_ngx12 = ngx12::is_routed();
             ngx_dlssg::DlssgFlipTargets flip_targets;
             ngx_dlssg::DlssgHudlessTarget hudless_target;
             ngx_dlssg::prepare_flip_depth_mv_uavs(flip_targets);
@@ -5835,8 +5837,10 @@ bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::u
                 std::uint64_t pool_epoch = 0;
                 std::uint32_t pool_rw = 0;
                 std::uint32_t pool_rh = 0;
-                if (ngx12::copy_dlssg_pool_meta(pool_epoch, pool_rw, pool_rh) &&
-                    pool_rw == input.render_w && pool_rh == input.render_h)
+                const bool got_pool_meta =
+                    route_ngx12 ? ngx12::copy_dlssg_pool_meta(pool_epoch, pool_rw, pool_rh)
+                                : ngx::copy_dlssg_pool_meta(pool_epoch, pool_rw, pool_rh);
+                if (got_pool_meta && pool_rw == input.render_w && pool_rh == input.render_h)
                 {
                     ComPtr<ID3D11Device> game_dev;
                     game_context->GetDevice(&game_dev);
@@ -5861,8 +5865,30 @@ bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::u
             bool did_flip = false;
             bool hudless_written = false;
             bool did_cloth_repair = false;
-            ok = ngx12::dispatch(input, game_context, instance_key, &flip_targets, &did_flip,
-                                 &hudless_target, &hudless_written, &did_cloth_repair);
+            if (route_ngx12)
+            {
+                ok = ngx12::dispatch(input, game_context, instance_key, &flip_targets, &did_flip,
+                                     &hudless_target, &hudless_written, &did_cloth_repair);
+            }
+            else
+            {
+                ngx::DispatchFusionArgs fusion {};
+                fusion.flip_dev = flip_targets.dev;
+                fusion.flip_epoch = flip_targets.epoch;
+                fusion.flip_w = flip_targets.w;
+                fusion.flip_h = flip_targets.h;
+                fusion.flip_depth_uav = flip_targets.depth_uav.Get();
+                fusion.flip_mv_uav = flip_targets.mv_uav.Get();
+                fusion.hudless_dev = hudless_target.dev;
+                fusion.hudless_epoch = hudless_target.epoch;
+                fusion.hudless_w = hudless_target.w;
+                fusion.hudless_h = hudless_target.h;
+                fusion.hudless_uav = hudless_target.hudless_uav.Get();
+                ok = ngx::dispatch_fused(input, game_context, instance_key, &fusion);
+                did_flip = fusion.did_flip;
+                hudless_written = fusion.hudless_written;
+                did_cloth_repair = fusion.did_cloth_repair;
+            }
             if (ffx_fg_ring_used)
             {
                 ngx_dlssg::note_dispatch_fusion(false, false, false);
@@ -5934,11 +5960,6 @@ bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::u
                 ngx_dlssg::note_dispatch_fusion(ok && did_flip, ok && hudless_written,
                                                 ok && did_cloth_repair);
             }
-        }
-        else
-        {
-            ok = ngx::dispatch(input, game_context, instance_key);
-            ngx_dlssg::note_dispatch_fusion(false, false, false);
         }
 #else
         ok = ngx12::is_routed() ? ngx12::dispatch(input, game_context, instance_key)

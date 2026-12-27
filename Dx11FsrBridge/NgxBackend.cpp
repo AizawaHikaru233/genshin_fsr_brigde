@@ -5710,6 +5710,10 @@ static bool ensure_output_pq_fallback(NgxInstance &inst)
     return true;
 }
 
+// 2026-12-27（消除非 OptiScaler 场景的中帧 Q0<->Q1 拆分）：
+// 仅在 dispatch_fused() 同步调用期间非空（T-19 扫描区间之外，不改 DispatchContext）。
+static thread_local DispatchFusionArgs *t_active_fusion = nullptr;
+
 // 2026-12-20（优化 A，照上游 962a11f）：输出后处理（ST.2084 PQ 编码 / Lanczos2 超采样下采样 / 二者合一）。
 // 优先直写游戏 output_target 的 typed UAV（临时解绑 OM RTV/DSV 避冲突，OmBindGuard RAII 兜底恢复）；
 // 无 UAV 标志或建视图失败时回退懒建 output_pq + CopyResource。任一分支失败均限频记日志并返 false，
@@ -5740,23 +5744,52 @@ static bool finalize_output_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *outpu
     if (direct_uav != nullptr)
         om_guard.save_and_unbind(ctx);
     ID3D11UnorderedAccessView *target_uav = direct_uav;
-    if (direct_uav == nullptr)
+    if (target_uav == nullptr)
     {
         if (!ensure_output_pq_fallback(inst))
             return false;
         target_uav = inst.output_pq_uav.Get();
     }
+    // 2026-12-27（D3D11 路径 HUDLess 双 UAV 融合，与 Ngx12Backend 同口径）：
+    // 仅直接输出 UAV 路径且目标全匹配时启用；失配/失败回退原单 UAV 派发。
+    ID3D11UnorderedAccessView *hudless_flip_uav = nullptr;
+    if (direct_uav != nullptr && t_active_fusion != nullptr &&
+        t_active_fusion->hudless_uav != nullptr &&
+        t_active_fusion->hudless_dev == g_device.Get() &&
+        t_active_fusion->hudless_epoch == inst.pool_epoch &&
+        t_active_fusion->hudless_w == inst.dw &&
+        t_active_fusion->hudless_h == inst.dh)
+    {
+        hudless_flip_uav = t_active_fusion->hudless_uav;
+    }
     // CS 派发失败时严禁继续 CopyResource（否则会把陈旧或未初始化的输出覆盖到游戏输出）。
     bool dispatched = false;
-    if (use_pq && use_ds)
-        dispatched = ngxshaders::dispatch_downsample_pq_encode_cs(
-            ctx, inst.output_srv.Get(), target_uav, inst.dw, inst.dh);
-    else if (use_pq)
-        dispatched = ngxshaders::dispatch_pq_encode_cs(
-            ctx, inst.output_srv.Get(), target_uav, inst.dw, inst.dh);
-    else if (use_ds)
-        dispatched = ngxshaders::dispatch_downsample_cs(
-            ctx, inst.output_srv.Get(), target_uav, inst.dw, inst.dh);
+    bool hudless_fused = false;
+    if (hudless_flip_uav != nullptr)
+    {
+        if (use_pq && use_ds)
+            dispatched = ngxshaders::dispatch_downsample_pq_encode_cs(
+                ctx, inst.output_srv.Get(), target_uav, inst.dw, inst.dh, hudless_flip_uav);
+        else if (use_pq)
+            dispatched = ngxshaders::dispatch_pq_encode_cs(
+                ctx, inst.output_srv.Get(), target_uav, inst.dw, inst.dh, hudless_flip_uav);
+        else if (use_ds)
+            dispatched = ngxshaders::dispatch_downsample_cs(
+                ctx, inst.output_srv.Get(), target_uav, inst.dw, inst.dh, hudless_flip_uav);
+        hudless_fused = dispatched;
+    }
+    if (!dispatched)
+    {
+        if (use_pq && use_ds)
+            dispatched = ngxshaders::dispatch_downsample_pq_encode_cs(
+                ctx, inst.output_srv.Get(), target_uav, inst.dw, inst.dh);
+        else if (use_pq)
+            dispatched = ngxshaders::dispatch_pq_encode_cs(
+                ctx, inst.output_srv.Get(), target_uav, inst.dw, inst.dh);
+        else if (use_ds)
+            dispatched = ngxshaders::dispatch_downsample_cs(
+                ctx, inst.output_srv.Get(), target_uav, inst.dw, inst.dh);
+    }
     if (!dispatched)
     {
         // 直写分支的 OM 恢复由 OmBindGuard 析构兜底；绝不 CopyResource。
@@ -5765,6 +5798,8 @@ static bool finalize_output_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *outpu
             inst.dw, inst.dh, use_pq ? 1 : 0, use_ds ? 1 : 0);
         return false;
     }
+    if (hudless_fused && t_active_fusion != nullptr)
+        t_active_fusion->hudless_written = true;
     if (direct_uav != nullptr)
     {
         om_guard.restore();
@@ -5821,16 +5856,28 @@ static void maybe_repair_sr_cloth_depth(ID3D11DeviceContext *ctx, const ffx::Fra
     ID3D11ShaderResourceView *stencil_srv = ensure_depth_stencil_src_srv(in.depth, inst);
     if (stencil_srv == nullptr)
         return;
+    ID3D11UnorderedAccessView *flip_depth_uav = nullptr;
+    if (t_active_fusion != nullptr && t_active_fusion->did_flip &&
+        t_active_fusion->flip_depth_uav != nullptr)
+    {
+        flip_depth_uav = t_active_fusion->flip_depth_uav;
+    }
+    bool wrote_flip = false;
     if (ngxshaders::dispatch_cloth_depth_repair_cs(
             ctx, g_device.Get(), inst.depth_srv.Get(), stencil_srv, inst.motion_src_srv,
-            inst.depth_uav.Get(), inst.rw, inst.rh, nullptr, nullptr, &log_ngx_error))
+            inst.depth_uav.Get(), inst.rw, inst.rh, flip_depth_uav, &wrote_flip, &log_ngx_error))
     {
+        const bool did_flip = (t_active_fusion != nullptr && t_active_fusion->did_flip);
+        const bool shared =
+            ngx_dlssg::should_skip_dlssg_cloth_repair(true, did_flip, wrote_flip);
+        if (t_active_fusion != nullptr)
+            t_active_fusion->did_cloth_repair = shared;
         if (!inst.sr_cloth_repair_logged)
         {
             inst.sr_cloth_repair_logged = true;
             log_ngx_core(blog::Level::Info,
-                         L"ngx_core sr_cloth_depth_repair_active w=%u h=%u",
-                         inst.rw, inst.rh);
+                         L"ngx_core sr_cloth_depth_repair_active w=%u h=%u flip_shared=%d",
+                         inst.rw, inst.rh, shared ? 1 : 0);
         }
     }
 }
@@ -5884,6 +5931,14 @@ static bool dispatch_depth_motion_and_opt_pq(ID3D11DeviceContext *ctx, const ffx
 {
     const bool same_dm = inst.depth_src_w != 0 && inst.depth_src_w == inst.motion_src_w &&
                          inst.depth_src_h == inst.motion_src_h;
+    const bool flip_fusion =
+        t_active_fusion != nullptr &&
+        t_active_fusion->flip_depth_uav != nullptr &&
+        t_active_fusion->flip_mv_uav != nullptr &&
+        t_active_fusion->flip_dev == g_device.Get() &&
+        t_active_fusion->flip_epoch == inst.pool_epoch &&
+        t_active_fusion->flip_w == inst.rw &&
+        t_active_fusion->flip_h == inst.rh;
     bool decoded_in_merged = false;
 
     // 2026-12-20（优化 B）：合并 PQ 变体命中判据 —— PQ 链激活、非零拷贝输入、color UAV / cb 就绪、
@@ -5903,19 +5958,40 @@ static bool dispatch_depth_motion_and_opt_pq(ID3D11DeviceContext *ctx, const ffx
             // 2026-12-20：2-UAV 合并 PQ 变体不写 reactive，无需确保 reactive 资源；仅 3-UAV 变体按需懒建。
             const bool reactive_ok_pq =
                 ngxshaders::merged_pq_is_2uav() || ensure_reactive_resource(g_device.Get(), inst);
-            if (reactive_ok_pq &&
-                ngxshaders::dispatch_merged_pq_cs(ctx, inst.depth_src_srv, inst.motion_src_srv,
-                                                  inst.color_src_srv, inst.cb.Get(),
-                                                  inst.depth_uav.Get(), inst.motion_uav.Get(),
-                                                  inst.reactive_uav.Get(), inst.color_uav.Get(),
-                                                  inst.rw, inst.rh))
+            if (reactive_ok_pq)
             {
-                decoded_in_merged = true;
-                if (!inst.merged_pq_logged)
+                bool flip_dispatched = false;
+                if (flip_fusion)
                 {
-                    inst.merged_pq_logged = true;
-                    log_ngx_error(L"ngx_core pq_merged_input active=1 variant=%d",
-                                  ngxshaders::merged_pq_is_2uav() ? 2 : 3);
+                    flip_dispatched = ngxshaders::dispatch_merged_pq_cs(
+                        ctx, inst.depth_src_srv, inst.motion_src_srv,
+                        inst.color_src_srv, inst.cb.Get(),
+                        inst.depth_uav.Get(), inst.motion_uav.Get(),
+                        inst.reactive_uav.Get(), inst.color_uav.Get(),
+                        inst.rw, inst.rh,
+                        t_active_fusion->flip_depth_uav, t_active_fusion->flip_mv_uav);
+                }
+                bool merged_dispatched = flip_dispatched;
+                if (!flip_dispatched)
+                {
+                    merged_dispatched = ngxshaders::dispatch_merged_pq_cs(
+                        ctx, inst.depth_src_srv, inst.motion_src_srv,
+                        inst.color_src_srv, inst.cb.Get(),
+                        inst.depth_uav.Get(), inst.motion_uav.Get(),
+                        inst.reactive_uav.Get(), inst.color_uav.Get(),
+                        inst.rw, inst.rh);
+                }
+                if (merged_dispatched)
+                {
+                    decoded_in_merged = true;
+                    if (flip_dispatched)
+                        t_active_fusion->did_flip = true;
+                    if (!inst.merged_pq_logged)
+                    {
+                        inst.merged_pq_logged = true;
+                        log_ngx_error(L"ngx_core pq_merged_input active=1 variant=%d",
+                                      ngxshaders::merged_pq_is_2uav() ? 2 : 3);
+                    }
                 }
             }
         }
@@ -5937,9 +6013,21 @@ static bool dispatch_depth_motion_and_opt_pq(ID3D11DeviceContext *ctx, const ffx
         // （冷路径，未实机验证）。
         if (!ngxshaders::merged_is_2uav())
             (void)ensure_reactive_resource(g_device.Get(), inst);
-        ngxshaders::dispatch_merged_cs(ctx, inst.depth_src_srv, inst.motion_src_srv,
-                                       inst.cb.Get(), inst.depth_uav.Get(), inst.motion_uav.Get(),
-                                       inst.reactive_uav.Get(), inst.rw, inst.rh);
+        bool flip_dispatched = false;
+        if (flip_fusion)
+        {
+            flip_dispatched = ngxshaders::dispatch_merged_cs(
+                ctx, inst.depth_src_srv, inst.motion_src_srv,
+                inst.cb.Get(), inst.depth_uav.Get(), inst.motion_uav.Get(),
+                inst.reactive_uav.Get(), inst.rw, inst.rh,
+                t_active_fusion->flip_depth_uav, t_active_fusion->flip_mv_uav);
+        }
+        if (flip_dispatched)
+            t_active_fusion->did_flip = true;
+        else
+            ngxshaders::dispatch_merged_cs(ctx, inst.depth_src_srv, inst.motion_src_srv,
+                                           inst.cb.Get(), inst.depth_uav.Get(), inst.motion_uav.Get(),
+                                           inst.reactive_uav.Get(), inst.rw, inst.rh);
     }
     else
     {
@@ -7642,6 +7730,43 @@ bool export_pool_snapshot(DlssgPoolSnapshot &out)
         valid = out.pool_valid;
     }
     return valid;
+}
+
+bool copy_dlssg_pool_meta(std::uint64_t &out_epoch, std::uint32_t &out_rw,
+                          std::uint32_t &out_rh) noexcept
+{
+    std::lock_guard<std::mutex> lock(g_dlssg_snap_mutex);
+    if (!g_dlssg_snap.pool_valid)
+        return false;
+    out_epoch = g_dlssg_snap.pool_epoch;
+    out_rw = g_dlssg_snap.render_w;
+    out_rh = g_dlssg_snap.render_h;
+    return true;
+}
+
+bool dispatch_fused(const ffx::FrameInput &in, ID3D11DeviceContext *ctx,
+                    std::uint64_t instance_key, DispatchFusionArgs *fusion)
+{
+    if (fusion != nullptr)
+    {
+        fusion->did_flip = false;
+        fusion->hudless_written = false;
+        fusion->did_cloth_repair = false;
+    }
+    struct FusionScope
+    {
+        DispatchFusionArgs *prev = nullptr;
+        explicit FusionScope(DispatchFusionArgs *cur) noexcept
+            : prev(t_active_fusion)
+        {
+            t_active_fusion = cur;
+        }
+        ~FusionScope() noexcept
+        {
+            t_active_fusion = prev;
+        }
+    } scope(fusion);
+    return ngx::dispatch(in, ctx, instance_key);
 }
 
 void notify_post_dispatch_pre_overlay(ID3D11DeviceContext *context,

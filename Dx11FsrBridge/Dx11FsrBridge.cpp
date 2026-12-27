@@ -13293,10 +13293,12 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                         static_cast<IDXGISwapChain1 *>(res.proxy_swapchain));
                     // 2026-12-26：FFX / NGX 双超分后端均支持喂给 Streamline DLSS-G，不再因 FFX 超分而暂停。
                     ngx_dlssg::set_upscaler_paused(false);
+                    const bool route_ngx12 = ngx12::should_route_ngx_to_d3d12(
+                        GetModuleHandleW(L"OptiScaler.dll") != nullptr);
                     if (res.d12_device != nullptr)
                     {
                         ffx::set_external_d3d12_device(res.d12_device);
-                        ngx12::set_external_d3d12_device(res.d12_device);
+                        ngx12::set_external_d3d12_device(route_ngx12 ? res.d12_device : nullptr);
                         res.d12_device->Release();
                         res.d12_device = nullptr;
                     }
@@ -13304,8 +13306,9 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                     set_output_size(desc->Width, desc->Height,
                                     "CreateSwapChainForHwnd(D3D12Proxy)");
                     LOG_INFO(blog::cat::core,
-                             "hooked CreateSwapChainForHwnd d3d12_proxy=1 streamline=1 size=" +
-                                 std::to_string(desc->Width) + "x" +
+                             "hooked CreateSwapChainForHwnd d3d12_proxy=1 streamline=1 ngx12_route=" +
+                                 std::string(route_ngx12 ? "d12_opti" : "d11_direct") +
+                                 " size=" + std::to_string(desc->Width) + "x" +
                                  std::to_string(desc->Height));
                     handled_proxy = true;
                 }
@@ -13350,11 +13353,15 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                 }
                 if (SUCCEEDED(proxy_hr) && res.proxy_swapchain != nullptr)
                 {
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+                    const bool route_ngx12 = ngx12::should_route_ngx_to_d3d12(
+                        GetModuleHandleW(L"OptiScaler.dll") != nullptr);
+#endif
                     if (res.d12_device != nullptr)
                     {
                         ffx::set_external_d3d12_device(res.d12_device);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
-                        ngx12::set_external_d3d12_device(res.d12_device);
+                        ngx12::set_external_d3d12_device(route_ngx12 ? res.d12_device : nullptr);
 #endif
                         res.d12_device->Release();
                         res.d12_device = nullptr;
@@ -13390,10 +13397,16 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                     *swapchain = out_sc;
                     set_output_size(desc->Width, desc->Height,
                                     "CreateSwapChainForHwnd(D3D12Proxy)");
-                    LOG_INFO(blog::cat::core, "hooked CreateSwapChainForHwnd d3d12_proxy=1 fg=" +
-                        std::to_string(d3d12_proxy::is_frame_gen_active() ? 1 : 0) +
-                        " size=" + std::to_string(desc->Width) + "x" +
-                        std::to_string(desc->Height));
+                    std::string proxy_log =
+                        "hooked CreateSwapChainForHwnd d3d12_proxy=1 fg=" +
+                        std::to_string(d3d12_proxy::is_frame_gen_active() ? 1 : 0);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+                    proxy_log += " ngx12_route=" +
+                        std::string(route_ngx12 ? "d12_opti" : "d11_direct");
+#endif
+                    proxy_log += " size=" + std::to_string(desc->Width) + "x" +
+                        std::to_string(desc->Height);
+                    LOG_INFO(blog::cat::core, proxy_log);
                     handled_proxy = true;
                 }
                 else

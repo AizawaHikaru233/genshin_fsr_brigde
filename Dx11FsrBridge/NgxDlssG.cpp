@@ -45,6 +45,7 @@
 #include "BridgeLogger.h"
 #include "MvPrecisionUpgrade.h"
 #include "Ngx12Backend.h"
+#include "NgxBackend.h"
 // 2026-12-20（Stage B）：on_upscale_submit(const void *input, ...) 由桥主文件传入
 // &sdk_in（类型为 ffx::FrameInput）。FfxBackend.h 是既有头，仅用于读取 POD 字段
 // （jitter / 尺寸 / motion scale / 相机参数 / reset）。
@@ -6908,8 +6909,10 @@ bool prepare_flip_depth_mv_uavs(DlssgFlipTargets &out) noexcept
     std::uint64_t epoch = 0;
     std::uint32_t rw = 0;
     std::uint32_t rh = 0;
-    if (!dlssg_submission_allowed() ||
-        !ngx12::copy_dlssg_pool_meta(epoch, rw, rh) || rw == 0u || rh == 0u)
+    const bool got_meta = ngx12::is_routed()
+                              ? ngx12::copy_dlssg_pool_meta(epoch, rw, rh)
+                              : ngx::copy_dlssg_pool_meta(epoch, rw, rh);
+    if (!dlssg_submission_allowed() || !got_meta || rw == 0u || rh == 0u)
         return false;
     ComPtr<ID3D11Device> dev;
     {

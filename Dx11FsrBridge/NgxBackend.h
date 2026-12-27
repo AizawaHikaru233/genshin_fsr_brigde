@@ -167,4 +167,28 @@ struct DlssgPoolSnapshot
 };
 bool export_pool_snapshot(DlssgPoolSnapshot &out);
 
+// 2026-12-27（消除非 OptiScaler 场景的中帧 Q0<->Q1 拆分）：
+// 仅在同步 dispatch_fused() 调用栈期间借用的裸指针，不持有引用、不跨帧保存。
+struct DispatchFusionArgs
+{
+    ID3D11Device *flip_dev = nullptr;
+    std::uint64_t flip_epoch = 0;
+    std::uint32_t flip_w = 0;
+    std::uint32_t flip_h = 0;
+    ID3D11UnorderedAccessView *flip_depth_uav = nullptr;
+    ID3D11UnorderedAccessView *flip_mv_uav = nullptr;
+    ID3D11Device *hudless_dev = nullptr;
+    std::uint64_t hudless_epoch = 0;
+    std::uint32_t hudless_w = 0;
+    std::uint32_t hudless_h = 0;
+    ID3D11UnorderedAccessView *hudless_uav = nullptr;
+    bool did_flip = false;
+    bool hudless_written = false;
+    bool did_cloth_repair = false;
+};
+bool dispatch_fused(const ffx::FrameInput &in, ID3D11DeviceContext *ctx,
+                    std::uint64_t instance_key, DispatchFusionArgs *fusion);
+bool copy_dlssg_pool_meta(std::uint64_t &out_epoch, std::uint32_t &out_rw,
+                          std::uint32_t &out_rh) noexcept;
+
 } // namespace ngx

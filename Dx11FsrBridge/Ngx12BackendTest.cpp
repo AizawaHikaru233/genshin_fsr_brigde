@@ -350,6 +350,13 @@ static void test_route_select_release_all()
     CHECK(!route_select_release_all(false, true, false));
 }
 
+// ---- should_route_ngx_to_d3d12：仅 OptiScaler 加载时路由至 Ngx12Backend ----
+static void test_should_route_ngx_to_d3d12()
+{
+    CHECK(should_route_ngx_to_d3d12(true));
+    CHECK(!should_route_ngx_to_d3d12(false));
+}
+
 // ---- is_fence_device_removed / is_fence_value_reached：UINT64_MAX 视为设备移除失败 ----
 static void test_fence_wait_predicates()
 {
@@ -383,6 +390,7 @@ int main()
     test_should_retry_create();
     test_provider_retry_exhausted();
     test_route_select_release_all();
+    test_should_route_ngx_to_d3d12();
     test_fence_wait_predicates();
 
     std::printf("Ngx12BackendTest: %d checks, %d failures\n", g_checks, g_failures);

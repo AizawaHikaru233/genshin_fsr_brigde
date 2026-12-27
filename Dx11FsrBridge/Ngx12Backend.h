@@ -191,6 +191,15 @@ inline constexpr bool route_select_release_all(bool external_d12_present,
     return external_d12_present ? ngx12_release_all : ngx11_release_all;
 }
 
+// 2026-12-27（消除非 OptiScaler 场景的中帧 Q0<->Q1 拆分）：
+// 仅当 OptiScaler.dll 已加载时将 D3D12 代理设备注入 Ngx12Backend（避免 OptiScaler 的
+// GpuTime_Dx11 跨 API 队列崩溃）；未加载 OptiScaler 时 DLSS SR 留在 D3D11 NgxBackend
+// 同队列执行并保留三项融合 CS，省去每帧中帧 D3D11<->D3D12 切换开销。
+inline constexpr bool should_route_ngx_to_d3d12(bool optiscaler_present) noexcept
+{
+    return optiscaler_present;
+}
+
 // 2026-12-25（Ngx12 P0）：D3D12 设备移除时 GetCompletedValue() 返回 UINT64_MAX，
 // 须识别为失败而非已完成，避免掩盖设备移除恢复路径。
 inline constexpr bool is_fence_device_removed(std::uint64_t completed) noexcept
