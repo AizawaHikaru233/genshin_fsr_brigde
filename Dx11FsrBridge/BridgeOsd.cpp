@@ -744,11 +744,40 @@ void apply_live_cb_locked()
         g_cb.apply_live_config(g_cfg);
 }
 
-void save_config_to_ini_locked()
+// 2026-12-27：抽出待生效热切应用逻辑，供「应用」与「保存到 INI」共用，避免仅保存未应用。
+void apply_pending_live_changes_locked(bool &out_yielded, bool &out_need_restart_part)
+{
+    out_need_restart_part = has_restart_changes(
+        g_applied_cfg, g_cfg,
+        g_rt.upscale_hot_toggleable, g_rt.fg_hot_toggleable, g_rt.fg_is_streamline,
+        g_rt.reflex_boost_hot_toggleable);
+    apply_live_cb_locked();
+    // 2026-12-25：立即刷新运行态，若超分/FG 不匹配导致退让，则自动取消勾选并同步 g_applied_cfg
+    // （不改动 g_saved_cfg），避免切回原超分后自动恢复帧生成。
+    if (g_cb.query_runtime != nullptr)
+        g_cb.query_runtime(g_rt);
+    if (bridge_osd_logic::should_auto_disable_fg_on_yield(g_cfg.fb_frame_gen,
+                                                          g_rt.fg_paused_by_backend))
+    {
+        g_cfg.fb_frame_gen = false;
+        out_yielded = true;
+    }
+    else
+    {
+        out_yielded = false;
+    }
+    g_applied_cfg = g_cfg;
+}
+
+void save_config_to_ini_locked(bool did_apply = false, bool yielded = false,
+                               bool need_restart_apply = false)
 {
     if (g_ini_path.empty())
     {
-        g_save_msg = tr("未找到配置文件路径", "INI path missing");
+        g_save_msg = did_apply
+                         ? tr("热切项已生效，但未找到配置文件路径",
+                              "Live changes applied, but INI path missing")
+                         : tr("未找到配置文件路径", "INI path missing");
         g_save_msg_ok = false;
         g_save_msg_until = now_ms() + 3000.0;
         return;
@@ -757,9 +786,26 @@ void save_config_to_ini_locked()
     const std::vector<IniEdit> edits = build_ini_edits(g_cfg, &g_saved_cfg);
     if (edits.empty())
     {
-        g_save_msg = tr("当前无未保存改动", "No unsaved changes");
+        if (!did_apply)
+        {
+            g_save_msg = tr("当前无未保存改动", "No unsaved changes");
+        }
+        else if (yielded)
+        {
+            g_save_msg = tr("已切换超分并退让关闭帧生成（INI 无需更新）",
+                            "Switched upscaler; FG yielded off (INI unchanged)");
+        }
+        else if (need_restart_apply)
+        {
+            g_save_msg = tr("热切项已生效（部分需重启，INI 无需更新）",
+                            "Live changes applied (some need restart; INI unchanged)");
+        }
+        else
+        {
+            g_save_msg = tr("已应用生效（INI 无需更新）", "Applied (INI unchanged)");
+        }
         g_save_msg_ok = true;
-        g_save_msg_until = now_ms() + 2000.0;
+        g_save_msg_until = now_ms() + (did_apply ? 2600.0 : 2000.0);
         return;
     }
 
@@ -767,7 +813,10 @@ void save_config_to_ini_locked()
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE)
     {
-        g_save_msg = tr("无法读取 Dx11FsrBridge.ini", "Failed to read INI");
+        g_save_msg = did_apply
+                         ? tr("热切项已生效，但无法读取 Dx11FsrBridge.ini",
+                              "Live changes applied, but failed to read INI")
+                         : tr("无法读取 Dx11FsrBridge.ini", "Failed to read INI");
         g_save_msg_ok = false;
         g_save_msg_until = now_ms() + 3000.0;
         return;
@@ -798,9 +847,30 @@ void save_config_to_ini_locked()
             g_rt.reflex_boost_hot_toggleable);
         g_saved_cfg = g_cfg;
         ++g_save_count;
-        g_save_msg = had_restart
-                         ? tr("已保存（部分配置需重启游戏生效）", "Saved (restart required for Config tab)")
-                         : tr("已保存到 Dx11FsrBridge.ini", "Saved to Dx11FsrBridge.ini");
+        if (did_apply)
+        {
+            if (yielded)
+            {
+                g_save_msg = tr("已切换并退让关闭帧生成，且已保存到 Dx11FsrBridge.ini",
+                                "Switched, FG yielded off, and saved to Dx11FsrBridge.ini");
+            }
+            else if (had_restart)
+            {
+                g_save_msg = tr("热切项已生效并保存（部分配置需重启游戏生效）",
+                                "Live changes applied & saved (restart required for some)");
+            }
+            else
+            {
+                g_save_msg = tr("已应用并保存到 Dx11FsrBridge.ini",
+                                "Applied and saved to Dx11FsrBridge.ini");
+            }
+        }
+        else
+        {
+            g_save_msg = had_restart
+                             ? tr("已保存（部分配置需重启游戏生效）", "Saved (restart required for Config tab)")
+                             : tr("已保存到 Dx11FsrBridge.ini", "Saved to Dx11FsrBridge.ini");
+        }
         g_save_msg_ok = true;
         g_save_msg_until = now_ms() + 3200.0;
         log_line("bridge_osd saved count=" + std::to_string(g_save_count) +
@@ -808,7 +878,10 @@ void save_config_to_ini_locked()
     }
     else
     {
-        g_save_msg = tr("保存失败（文件被占用）", "Save failed (file locked)");
+        g_save_msg = did_apply
+                         ? tr("热切项已生效，但保存失败（文件被占用）",
+                              "Live changes applied, but save failed (file locked)")
+                         : tr("保存失败（文件被占用）", "Save failed (file locked)");
         g_save_msg_ok = false;
         g_save_msg_until = now_ms() + 3200.0;
     }
@@ -1162,20 +1235,55 @@ void draw_single_page_body()
         }
     }
 
-    // 2026-12-26（OptiScaler 接管提示）：检测到 OptiScaler 时，SDK/模型版本/预设/帧生成细项
-    // 均由 OptiScaler 接管，Bridge 仅保留上方开关与后端切换可选，其余置灰禁用并明确提示。
+    // 2026-12-27：Streamline DLSS-G 激活时即便超分回落到 FFX 也应保留倍率下拉框可调；
+    // 仅当 OptiScaler 确实接管 FG/DLSS-G 倍率时才置灰锁定该控件。
+    if (is_ngx || g_rt.fg_is_streamline)
+    {
+        const bool lock_dlssg_mode = g_rt.optiscaler_present && g_rt.optiscaler_fg_takeover;
+        if (lock_dlssg_mode)
+            ImGui::BeginDisabled(true);
+        const char *dlssg_items[] = { "2x", "3x", "4x", "5x", "6x", "dynamic" };
+        ImGui::SetNextItemWidth(combo_w);
+        ImGui::Combo(g_rt.fg_is_streamline ? tr("DLSS-G 倍率", "DLSS-G Mode")
+                                           : tr("DLSS-G 倍率 (重启)", "DLSS-G Mode (Restart)"),
+                     &g_cfg.ngx_dlssg_mode, dlssg_items, 6);
+        help_tooltip("Streamline DLSS-G 激活时可热切；回落 FFX FSR-FG 时固定 2x。",
+                     "Hot-switchable while Streamline DLSS-G is active; fixed 2x on FFX FSR-FG fallback.");
+        if (lock_dlssg_mode)
+            ImGui::EndDisabled();
+        if (g_cfg.ngx_dlssg_mode == 5 &&
+            g_cfg.ngx_dlssg_dynamic_target_fps >= 30 &&
+            g_cfg.ngx_dlssg_dynamic_target_fps <= 1000)
+        {
+            ImGui::TextDisabled(
+                g_lang == Language::Zh ? "当前动态目标帧率：%d FPS（来自 INI）"
+                                       : "Active dynamic target: %d FPS (from INI)",
+                g_cfg.ngx_dlssg_dynamic_target_fps);
+        }
+    }
+
+    // 2026-12-26（OptiScaler 接管提示）+ 2026-12-27：按实际是否接管 FG 区分文案与上方倍率锁态。
     const bool opti_takeover = g_rt.optiscaler_present;
     if (opti_takeover)
     {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.78f, 0.24f, 1.00f));
-        ImGui::TextWrapped("%s",
-                           tr("已检测到 OptiScaler：以下模型版本、预设与帧生成细项已由 OptiScaler 接管（已禁止切换），请在 OptiScaler 菜单内调整。",
-                              "OptiScaler detected: model/FG versions, presets, and FG options below are managed by OptiScaler (locked)."));
+        if (g_rt.optiscaler_fg_takeover)
+        {
+            ImGui::TextWrapped("%s",
+                               tr("已检测到 OptiScaler：以下模型版本/预设与上方 DLSS-G 倍率已由 OptiScaler 接管（已禁止切换），请在 OptiScaler 菜单内调整。",
+                                  "OptiScaler detected: model versions/presets below and DLSS-G mode above are managed by OptiScaler (locked)."));
+        }
+        else
+        {
+            ImGui::TextWrapped("%s",
+                               tr("已检测到 OptiScaler：以下模型版本与预设已由 OptiScaler 接管（上方 DLSS-G 倍率仍可在本面板调整）。",
+                                  "OptiScaler detected: model versions and presets below are managed by OptiScaler (DLSS-G mode above remains editable)."));
+        }
         ImGui::PopStyleColor();
         ImGui::BeginDisabled(true);
     }
 
-    // 仅 NGX (DLSS) 激活时显示：DLSS 版本（Bridge/NVIDIA/OptiScaler/驱动枚举）+ DLSS 预设 + DLSS-G 倍率
+    // 仅 NGX (DLSS) 激活时显示：DLSS 版本（Bridge/NVIDIA/OptiScaler/驱动枚举）+ DLSS 预设
     if (is_ngx)
     {
         if (!g_rt.ngx_sr_options.empty())
@@ -1249,12 +1357,6 @@ void draw_single_page_body()
             g_cfg.ngx_render_preset = kPresetVals[cur_idx];
         help_tooltip("点击「应用」后热重建 DLSS Feature 生效；K 为一代 Transformer（质量/平衡/DLAA 默认），M/L 为 DLSS 4.5 二代 Transformer（性能/超级性能默认）。",
                      "Click Apply to hot-rebuild DLSS feature. K: Transformer v1 (Quality/Balanced/DLAA); M/L: DLSS 4.5 Transformer v2 (Perf/Ultra Perf).");
-
-        const char *dlssg_items[] = { "2x", "3x", "4x", "5x", "6x", "dynamic" };
-        ImGui::SetNextItemWidth(combo_w);
-        ImGui::Combo(g_rt.fg_is_streamline ? tr("DLSS-G 倍率", "DLSS-G Mode")
-                                           : tr("DLSS-G 倍率 (重启)", "DLSS-G Mode (Restart)"),
-                     &g_cfg.ngx_dlssg_mode, dlssg_items, 6);
     }
 
     // 仅 FFX (FSR) 激活时显示：统一枚举去重后的超分模型版本 & 帧生成版本（悬停显示短来源路径）
@@ -1651,26 +1753,16 @@ void build_menu_window_locked(std::uint32_t width, std::uint32_t height)
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.00f, 0.40f, 0.77f, 1.00f));
         if (ImGui::Button(tr("应用", "Apply"), ImVec2(apply_w, 0.0f)))
         {
-            const bool need_restart_part = has_restart_changes(
-                g_applied_cfg, g_cfg,
-                g_rt.upscale_hot_toggleable, g_rt.fg_hot_toggleable, g_rt.fg_is_streamline,
-                g_rt.reflex_boost_hot_toggleable);
-            apply_live_cb_locked();
-            // 2026-12-25：立即刷新运行态，若超分/FG 不匹配导致退让，则自动取消勾选并同步 g_applied_cfg
-            // （不改动 g_saved_cfg），避免切回原超分后自动恢复帧生成。
-            if (g_cb.query_runtime != nullptr)
-                g_cb.query_runtime(g_rt);
-            if (bridge_osd_logic::should_auto_disable_fg_on_yield(g_cfg.fb_frame_gen,
-                                                                  g_rt.fg_paused_by_backend))
+            bool yielded = false;
+            bool need_restart_part = false;
+            apply_pending_live_changes_locked(yielded, need_restart_part);
+            if (yielded)
             {
-                g_cfg.fb_frame_gen = false;
-                g_applied_cfg = g_cfg;
                 g_save_msg = tr("已切换超分并退让关闭帧生成（切回需手动重开）",
                                 "Switched upscaler; FG yielded off");
             }
             else
             {
-                g_applied_cfg = g_cfg;
                 g_save_msg = need_restart_part
                                  ? tr("热切项已生效（部分需保存重启）", "Applied (some need restart)")
                                  : tr("已应用生效", "Applied");
@@ -1685,7 +1777,14 @@ void build_menu_window_locked(std::uint32_t width, std::uint32_t height)
         if (dirty_save && !pending_apply)
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.00f, 0.40f, 0.77f, 1.00f));
         if (ImGui::Button(tr("保存到 INI", "Save INI"), ImVec2(save_w, 0.0f)))
-            save_config_to_ini_locked();
+        {
+            const bool had_pending_apply = has_any_changes(g_applied_cfg, g_cfg);
+            bool yielded = false;
+            bool need_restart_apply = false;
+            if (had_pending_apply)
+                apply_pending_live_changes_locked(yielded, need_restart_apply);
+            save_config_to_ini_locked(had_pending_apply, yielded, need_restart_apply);
+        }
         if (dirty_save && !pending_apply)
             ImGui::PopStyleColor();
     }

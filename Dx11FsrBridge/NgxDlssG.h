@@ -1576,11 +1576,13 @@ struct StateSampleGate
     }
 
     // 每个 query_state 帧推进一次 tick；返回 true 表示本帧应真正调用 slDLSSGGetState。
-    bool begin(const StateSampleKey &cur_key) noexcept
+    // 2026-12-27：增加可选 poll_interval（0u 安全回退 180u），供 eDynamic 加密查询但不改日志周期。
+    bool begin(const StateSampleKey &cur_key, std::uint32_t poll_interval = 180u) noexcept
     {
         ++tick;
+        const std::uint32_t interval = (poll_interval == 0u) ? 180u : poll_interval;
         const bool need_query =
-            (!has_prev_key || tick <= 4u || (tick % 180u) == 0u ||
+            (!has_prev_key || tick <= 4u || (tick % interval) == 0u ||
              (cur_key != prev_key) || (last_failed && (tick % 30u) == 0u));
         if (need_query)
         {
@@ -2385,6 +2387,24 @@ inline constexpr bool dlssg_should_submit_frame(bool active, bool disabled, bool
 inline constexpr std::uint32_t clamp_presented_frames(std::uint32_t raw) noexcept
 {
     return raw < 1u ? 1u : (raw > 6u ? 6u : raw);
+}
+
+// 2026-12-27（MFG 倍率切换追踪）：返回模式对应的目标呈现倍率。
+// Off->1u，Dynamic->2u（只需确认已进入 FG），On->gen+1（越界回落 2u），非法枚举保守返回 1u。
+inline constexpr std::uint32_t expected_presented_for_mode(
+    Mode mode, std::uint32_t num_frames_to_generate) noexcept
+{
+    if (mode == Mode::Off)
+        return 1u;
+    if (mode == Mode::Dynamic)
+        return 2u;
+    if (mode == Mode::On)
+    {
+        return (num_frames_to_generate >= 1u && num_frames_to_generate <= 5u)
+                   ? (num_frames_to_generate + 1u)
+                   : 2u;
+    }
+    return 1u;
 }
 
 // 2026-12-27（DLSS-G PCL Ping 握手）：Windows RegisterWindowMessageW 合法消息号范围 [0xC000, 0xFFFF]。

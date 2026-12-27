@@ -267,6 +267,125 @@ static void test_low_latency_hot_switch()
     CHECK(!rt.reflex_boost_hot_toggleable);
 }
 
+static void test_optiscaler_manages_dlssg_mode()
+{
+    // 全默认/关闭/空值：不应锁定 DLSS-G 倍率
+    CHECK(!optiscaler_manages_dlssg_mode("", "", "", ""));
+    CHECK(!optiscaler_manages_dlssg_mode("auto", "auto", "auto", "auto"));
+    CHECK(!optiscaler_manages_dlssg_mode("nofg", "nofg", "false", "false"));
+    CHECK(!optiscaler_manages_dlssg_mode("none", "none", "0", "0"));
+    CHECK(!optiscaler_manages_dlssg_mode("auto", "none", "000", "off"));
+    CHECK(!optiscaler_manages_dlssg_mode("auto", "none", "no", "no"));
+    CHECK(!optiscaler_manages_dlssg_mode("auto", "none", "none", "none"));
+    CHECK(!optiscaler_manages_dlssg_mode("auto", "none", "off", "false"));
+    // OverrideInterpolationCount 非纯数字异常串（除 true/on/yes 外）应排除
+    CHECK(!optiscaler_manages_dlssg_mode("auto", "auto", "1abc", "false"));
+    CHECK(!optiscaler_manages_dlssg_mode("auto", "auto", "-1", "false"));
+    CHECK(!optiscaler_manages_dlssg_mode("auto", "auto", "2.5", "false"));
+
+    // FGInput / FGOutput 激活
+    CHECK(optiscaler_manages_dlssg_mode("dlssg", "auto", "auto", "auto"));
+    CHECK(optiscaler_manages_dlssg_mode("fsrfg", "auto", "auto", "auto"));
+    CHECK(optiscaler_manages_dlssg_mode("xefg", "auto", "auto", "auto"));
+    CHECK(optiscaler_manages_dlssg_mode("auto", "dlssg", "auto", "auto"));
+    CHECK(optiscaler_manages_dlssg_mode("auto", "fsrfg", "auto", "auto"));
+    CHECK(optiscaler_manages_dlssg_mode("auto", "xefg", "auto", "auto"));
+
+    // OverrideInterpolationCount：true/on/yes 或正整数（含超长数字串防溢出）
+    CHECK(optiscaler_manages_dlssg_mode("auto", "auto", "true", "false"));
+    CHECK(optiscaler_manages_dlssg_mode("auto", "auto", "on", "false"));
+    CHECK(optiscaler_manages_dlssg_mode("auto", "auto", "yes", "false"));
+    CHECK(optiscaler_manages_dlssg_mode("auto", "auto", "1", "false"));
+    CHECK(optiscaler_manages_dlssg_mode("auto", "auto", "2", "false"));
+    CHECK(optiscaler_manages_dlssg_mode("auto", "auto", "5", "false"));
+    CHECK(optiscaler_manages_dlssg_mode("auto", "auto", "01", "false"));
+    CHECK(optiscaler_manages_dlssg_mode("auto", "auto", "18446744073709551616", "false"));
+    CHECK(optiscaler_manages_dlssg_mode("auto", "auto", "999999999999999999999999999999", "false"));
+
+    // OverrideForceDMFG：true/1/on/yes
+    CHECK(optiscaler_manages_dlssg_mode("auto", "auto", "auto", "true"));
+    CHECK(optiscaler_manages_dlssg_mode("auto", "auto", "auto", "1"));
+    CHECK(optiscaler_manages_dlssg_mode("auto", "auto", "auto", "on"));
+    CHECK(optiscaler_manages_dlssg_mode("auto", "auto", "auto", "yes"));
+}
+
+static void test_ngx_dlssg_dynamic_fps_preservation()
+{
+    // effective_ngx_dlssg_dynamic_fps
+    CHECK(effective_ngx_dlssg_dynamic_fps(5, 120) == 120);
+    CHECK(effective_ngx_dlssg_dynamic_fps(5, 30) == 30);
+    CHECK(effective_ngx_dlssg_dynamic_fps(5, 1000) == 1000);
+    CHECK(effective_ngx_dlssg_dynamic_fps(5, 29) == 0);
+    CHECK(effective_ngx_dlssg_dynamic_fps(5, 1001) == 0);
+    CHECK(effective_ngx_dlssg_dynamic_fps(5, 0) == 0);
+    CHECK(effective_ngx_dlssg_dynamic_fps(2, 120) == 0);
+
+    // format_ngx_dlssg_mode
+    CHECK(format_ngx_dlssg_mode(0, 0) == "2x");
+    CHECK(format_ngx_dlssg_mode(1, 0) == "3x");
+    CHECK(format_ngx_dlssg_mode(2, 0) == "4x");
+    CHECK(format_ngx_dlssg_mode(3, 0) == "5x");
+    CHECK(format_ngx_dlssg_mode(4, 0) == "6x");
+    CHECK(format_ngx_dlssg_mode(5, 0) == "dynamic");
+    CHECK(format_ngx_dlssg_mode(5, 120) == "dynamic:120");
+    CHECK(format_ngx_dlssg_mode(5, 29) == "dynamic");
+    CHECK(format_ngx_dlssg_mode(5, 1001) == "dynamic");
+    CHECK(format_ngx_dlssg_mode(2, 120) == "4x");
+
+    // dynamic:120 -> 4x -> dynamic 保留旧 dyn_fps 字段时不应产生伪脏态或额外 INI 编辑
+    EditableConfig base {};
+    base.ngx_dlssg_mode = 5;
+    base.ngx_dlssg_dynamic_target_fps = 120;
+    EditableConfig cur = base;
+    CHECK(!has_any_changes(base, cur));
+    CHECK(!has_restart_changes(base, cur, true, true, false));
+    CHECK(build_ini_edits(cur, &base).empty());
+
+    // 切到 4x（dyn_fps 字段残留 120）：只有 1 条编辑且写 "4x"
+    cur.ngx_dlssg_mode = 2;
+    CHECK(has_any_changes(base, cur));
+    CHECK(has_restart_changes(base, cur, true, true, false));
+    CHECK(!has_restart_changes(base, cur, true, true, true));
+    const auto edits_4x = build_ini_edits(cur, &base);
+    CHECK(edits_4x.size() == 1);
+    CHECK(edits_4x[0].key == "NgxDlssgMode" && edits_4x[0].value == "4x");
+
+    // 再切回 dynamic（仍带 120）：相对 base 恢复干净
+    cur.ngx_dlssg_mode = 5;
+    CHECK(!has_any_changes(base, cur));
+    CHECK(!has_restart_changes(base, cur, true, true, false));
+    CHECK(build_ini_edits(cur, &base).empty());
+
+    // 修改 dyn_fps（120 -> 144）：触发脏态与编辑 "dynamic:144"
+    cur.ngx_dlssg_dynamic_target_fps = 144;
+    CHECK(has_any_changes(base, cur));
+    CHECK(has_restart_changes(base, cur, true, true, false));
+    CHECK(!has_restart_changes(base, cur, true, true, true));
+    const auto edits_144 = build_ini_edits(cur, &base);
+    CHECK(edits_144.size() == 1);
+    CHECK(edits_144[0].key == "NgxDlssgMode" && edits_144[0].value == "dynamic:144");
+
+    // 非 dynamic 模式下改无效/残留 dyn_fps 不应产生伪脏态
+    EditableConfig fixed_a {};
+    fixed_a.ngx_dlssg_mode = 2;
+    fixed_a.ngx_dlssg_dynamic_target_fps = 0;
+    EditableConfig fixed_b = fixed_a;
+    fixed_b.ngx_dlssg_dynamic_target_fps = 120;
+    CHECK(!has_any_changes(fixed_a, fixed_b));
+    CHECK(!has_restart_changes(fixed_a, fixed_b, true, true, false));
+    CHECK(build_ini_edits(fixed_b, &fixed_a).empty());
+
+    // 越界值 29 / 1001 视作 0（auto）
+    EditableConfig dyn_auto {};
+    dyn_auto.ngx_dlssg_mode = 5;
+    dyn_auto.ngx_dlssg_dynamic_target_fps = 0;
+    EditableConfig dyn_oob = dyn_auto;
+    dyn_oob.ngx_dlssg_dynamic_target_fps = 29;
+    CHECK(!has_any_changes(dyn_auto, dyn_oob));
+    dyn_oob.ngx_dlssg_dynamic_target_fps = 1001;
+    CHECK(!has_any_changes(dyn_auto, dyn_oob));
+}
+
 int main()
 {
     test_geometry_and_avoidance();
@@ -276,6 +395,8 @@ int main()
     test_fg_yield_no_auto_resume();
     test_model_version_dedup();
     test_low_latency_hot_switch();
+    test_optiscaler_manages_dlssg_mode();
+    test_ngx_dlssg_dynamic_fps_preservation();
     std::printf("BridgeOsdTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

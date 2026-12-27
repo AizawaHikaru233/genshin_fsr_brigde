@@ -494,6 +494,7 @@ struct EditableConfig
     bool fb_frame_gen = false;
     int fb_frame_gen_backend = 0; // 0=auto, 1=native, 2=ngx
     int ngx_dlssg_mode = 0; // 0=2x, 1=3x, 2=4x, 3=5x, 4=6x, 5=dynamic
+    int ngx_dlssg_dynamic_target_fps = 0; // 0=自动；30..1000 仅 mode==5 时有效（经 OSD 保存不丢失）
     bool fb_nameplate_split = true;
     bool fb_nameplate_hires = true;
     bool ffx_non_linear = false;
@@ -521,6 +522,68 @@ struct EditableConfig
     float fb_outline_z_offset_scale = 1.0f;
 };
 
+inline constexpr int effective_ngx_dlssg_dynamic_fps(int mode_idx, int dyn_fps) noexcept
+{
+    return (mode_idx == 5 && dyn_fps >= 30 && dyn_fps <= 1000) ? dyn_fps : 0;
+}
+
+inline std::string format_ngx_dlssg_mode(int mode_idx, int dynamic_target_fps)
+{
+    static const char *kNgxDlssg[6] = { "2x", "3x", "4x", "5x", "6x", "dynamic" };
+    const int eff_fps = effective_ngx_dlssg_dynamic_fps(mode_idx, dynamic_target_fps);
+    if (eff_fps != 0)
+        return "dynamic:" + std::to_string(eff_fps);
+    return kNgxDlssg[std::clamp(mode_idx, 0, 5)];
+}
+
+// 2026-12-27：判定 OptiScaler 是否实际接管 FG/DLSS-G 倍率；
+// 仅当 OptiScaler 配置了非 auto/nofg/none 的 FG 输入/输出，或显式覆写插帧数/DMFG 时返回 true。
+inline bool optiscaler_manages_dlssg_mode(const std::string &fg_input_lower,
+                                           const std::string &fg_output_lower,
+                                           const std::string &override_interp_lower,
+                                           const std::string &override_dmfg_lower) noexcept
+{
+    auto is_fg_active = [](const std::string &v) noexcept -> bool
+    {
+        return !v.empty() && v != "auto" && v != "nofg" && v != "none";
+    };
+    if (is_fg_active(fg_input_lower) || is_fg_active(fg_output_lower))
+        return true;
+
+    if (override_interp_lower == "true" || override_interp_lower == "on" ||
+        override_interp_lower == "yes")
+        return true;
+
+    // 2026-12-27：OverrideInterpolationCount 真实覆盖值为正整数（如 1..5）；
+    // 严格全 ASCII 数字并饱和防溢出，避免超长串无符号回绕或抛异常。
+    if (!override_interp_lower.empty())
+    {
+        bool all_digits = true;
+        std::uint64_t parsed = 0;
+        for (char ch : override_interp_lower)
+        {
+            if (ch < '0' || ch > '9')
+            {
+                all_digits = false;
+                break;
+            }
+            const std::uint64_t d = static_cast<std::uint64_t>(ch - '0');
+            if (parsed < 1000000ull)
+                parsed = parsed * 10u + d;
+            else
+                parsed = 1000000ull;
+        }
+        if (all_digits && parsed >= 1u)
+            return true;
+    }
+
+    if (override_dmfg_lower == "true" || override_dmfg_lower == "1" ||
+        override_dmfg_lower == "on" || override_dmfg_lower == "yes")
+        return true;
+
+    return false;
+}
+
 inline bool float_near(float a, float b) noexcept
 {
     return std::fabs(a - b) < 0.005f;
@@ -547,7 +610,11 @@ inline bool has_restart_changes(const EditableConfig &saved, const EditableConfi
 {
     const bool upscale_needs_restart = (!upscale_hot_ok) && (saved.fb_upscale != cur.fb_upscale);
     const bool fg_toggle_needs_restart = (!fg_hot_ok) && (saved.fb_frame_gen != cur.fb_frame_gen);
-    const bool dlssg_needs_restart = (!fg_is_streamline) && (saved.ngx_dlssg_mode != cur.ngx_dlssg_mode);
+    const bool dlssg_needs_restart =
+        (!fg_is_streamline) &&
+        (saved.ngx_dlssg_mode != cur.ngx_dlssg_mode ||
+         effective_ngx_dlssg_dynamic_fps(saved.ngx_dlssg_mode, saved.ngx_dlssg_dynamic_target_fps) !=
+             effective_ngx_dlssg_dynamic_fps(cur.ngx_dlssg_mode, cur.ngx_dlssg_dynamic_target_fps));
     return upscale_needs_restart ||
            fg_toggle_needs_restart ||
            dlssg_needs_restart ||
@@ -579,6 +646,8 @@ inline bool has_any_changes(const EditableConfig &saved, const EditableConfig &c
            saved.fb_frame_gen != cur.fb_frame_gen ||
            saved.fb_frame_gen_backend != cur.fb_frame_gen_backend ||
            saved.ngx_dlssg_mode != cur.ngx_dlssg_mode ||
+           effective_ngx_dlssg_dynamic_fps(saved.ngx_dlssg_mode, saved.ngx_dlssg_dynamic_target_fps) !=
+               effective_ngx_dlssg_dynamic_fps(cur.ngx_dlssg_mode, cur.ngx_dlssg_dynamic_target_fps) ||
            saved.ffx_frame_gen_hudless != cur.ffx_frame_gen_hudless ||
            saved.ffx_fg_direct_dispatch != cur.ffx_fg_direct_dispatch ||
            saved.fb_low_latency != cur.fb_low_latency ||
@@ -641,6 +710,7 @@ struct RuntimeSnapshot
     bool fg_is_streamline = false;
     bool reflex_boost_hot_toggleable = false;
     bool optiscaler_present = false;
+    bool optiscaler_fg_takeover = false;
     bool reshade_present = false;
     std::vector<ModelVersionOption> ffx_sr_options;
     std::vector<ModelVersionOption> ffx_fg_options;
@@ -655,7 +725,6 @@ inline std::vector<IniEdit> build_ini_edits(const EditableConfig &c,
 {
     static const char *kBackendStr[3] = { "auto", "native", "ngx" };
     static const char *kLlStr[3] = { "off", "on", "boost" };
-    static const char *kNgxDlssg[6] = { "2x", "3x", "4x", "5x", "6x", "dynamic" };
     static const char *kLogLv[5] = { "off", "error", "info", "debug", "trace" };
 
     std::vector<IniEdit> edits;
@@ -692,8 +761,11 @@ inline std::vector<IniEdit> build_ini_edits(const EditableConfig &c,
         add(S, "FbFrameGen", c.fb_frame_gen ? "1" : "0");
     if (baseline == nullptr || baseline->fb_frame_gen_backend != c.fb_frame_gen_backend)
         add(S, "FbFrameGenBackend", kBackendStr[std::clamp(c.fb_frame_gen_backend, 0, 2)]);
-    if (baseline == nullptr || baseline->ngx_dlssg_mode != c.ngx_dlssg_mode)
-        add(S, "NgxDlssgMode", kNgxDlssg[std::clamp(c.ngx_dlssg_mode, 0, 5)]);
+    if (baseline == nullptr ||
+        baseline->ngx_dlssg_mode != c.ngx_dlssg_mode ||
+        effective_ngx_dlssg_dynamic_fps(baseline->ngx_dlssg_mode, baseline->ngx_dlssg_dynamic_target_fps) !=
+            effective_ngx_dlssg_dynamic_fps(c.ngx_dlssg_mode, c.ngx_dlssg_dynamic_target_fps))
+        add(S, "NgxDlssgMode", format_ngx_dlssg_mode(c.ngx_dlssg_mode, c.ngx_dlssg_dynamic_target_fps));
     if (baseline == nullptr || baseline->ffx_frame_gen_hudless != c.ffx_frame_gen_hudless)
         add(S, "FfxFrameGenHudless", c.ffx_frame_gen_hudless ? "1" : "0");
     if (baseline == nullptr || baseline->ffx_fg_direct_dispatch != c.ffx_fg_direct_dispatch)

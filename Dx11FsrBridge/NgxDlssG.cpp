@@ -1089,8 +1089,9 @@ std::uint64_t g_opts_epoch = 0;
 UiAlphaFallbackLatch g_uialpha_preset_a_latch {};
 // 2026-12-21（P4）：slDLSSGGetState 采样门控（仅 g_control_mutex 保护）。
 StateSampleGate g_state_sample_gate;
-// 2026-12-25（OSD/FPS 浮窗 FG 呈现帧率检测）：仅在采样键变化首帧返回 <=1 时武装，
-// 随后最多额外复查 3 帧以捕捉驱动异步生效的呈现倍率；受 g_control_mutex 保护。
+// 2026-12-25（OSD/FPS 浮窗 FG 呈现帧率检测）：仅在采样键变化首帧未达目标倍率时武装，
+// 随后最多额外复查 6 帧以捕捉驱动异步生效的呈现倍率；受 g_control_mutex 保护。
+// 2026-12-27：固定倍率 2x->4x 等切换后可能先回报旧倍率，故上限与注释统一为 6 帧。
 std::uint8_t g_presented_warmup_probes = 0u;
 // 2026-12-22（官方状态跃迁单帧 reset 与能力日志）：仅受 g_control_mutex 保护，
 // 与 invalidate_dlssg_opts_locked 解耦，保证选项失效/UIAlpha 回退不误触发 reset。
@@ -6834,7 +6835,15 @@ void set_mfg_config(const MfgConfig &cfg) noexcept
             g_presented_warmup_probes = 0u;
         }
         if (changed)
+        {
+            // 2026-12-27：热切倍率/模式时解除旧失败锁存与调整日志去重；
+            // 未探测成功过则允许重新探测硬件能力，防止旧失败态阻断新模式。
+            g_mfg_caps.fallback_2x_latched = false;
+            g_mfg_adjust_logged_this_swapchain = false;
+            if (!g_mfg_caps.probed)
+                g_mfg_probe_attempted_this_swapchain = false;
             invalidate_dlssg_opts_locked();
+        }
         if (prev_on != want_on)
         {
             g_temporal_reset.mark_discontinuity();
@@ -9441,6 +9450,7 @@ void on_present_pre(void *proxy_swapchain) noexcept
         SwapchainDescSnapshot sc_desc {};
         FrameDimsCache dims {};
         bool probe_attempted = false;
+        std::uint64_t req_opts_epoch = 0;
         {
             std::lock_guard<std::mutex> lock(g_control_mutex);
             if (g_disabled.load(std::memory_order_relaxed) ||
@@ -9451,6 +9461,8 @@ void on_present_pre(void *proxy_swapchain) noexcept
             probe_attempted = g_mfg_probe_attempted_this_swapchain;
             sc_desc = g_swapchain_desc;
             dims = g_last_dims;
+            // 2026-12-27：捕获请求时的 opts epoch，用于拦截锁外失败分支被热切抢占后的陈旧反写。
+            req_opts_epoch = g_opts_epoch;
         }
         bool probe_log_caps = false;
         bool probe_failed = false;
@@ -9649,7 +9661,11 @@ void on_present_pre(void *proxy_swapchain) noexcept
                 dims.display_w, dims.display_h, dims.hudless_fmt, effective_ua_fmt,
                 eff_gen, eff_target_fps);
             sl::Result rr = submit_dlssg_options_cached(key, dopt);
+            const bool is_mfg_request =
+                (active_sl_mode == sl::DLSSGMode::eDynamic || eff_gen > 1u);
+            bool stale_opts_epoch = false;
             bool preset_a_attempted = false;
+            std::uint64_t fallback_epoch = 0;
             if (rr == sl::Result::eOk)
             {
                 if (uialpha_ok && effective_ua_fmt != 0u)
@@ -9666,129 +9682,187 @@ void on_present_pre(void *proxy_swapchain) noexcept
             }
             else if (uialpha_ok && effective_ua_fmt != 0u)
             {
-                preset_a_attempted = true;
+                // 2026-12-27：保留首次失败码；锁外设参期间若发生热切/失效，跳过重试与失败记账。
+                const sl::Result initial_rr = rr;
                 static std::atomic<std::uint32_t> s_ua_opt_fail { 0 };
-                const std::uint32_t n = s_ua_opt_fail.fetch_add(1, std::memory_order_relaxed) + 1;
-                if (n <= 4u || (n % 256u) == 0u)
+                auto log_ua_opt_fail = [&]()
                 {
-                    log_msg(2, std::string("ngx_dlssg uialpha_set_options_failed res=") +
-                                   std::to_string(static_cast<int>(rr)));
+                    const std::uint32_t n =
+                        s_ua_opt_fail.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (n <= 4u || (n % 256u) == 0u)
+                    {
+                        log_msg(2, std::string("ngx_dlssg uialpha_set_options_failed res=") +
+                                       std::to_string(static_cast<int>(initial_rr)));
+                    }
+                };
+                {
+                    std::lock_guard<std::mutex> lock(g_control_mutex);
+                    if (!dlssg_opts_epoch_still_valid(req_opts_epoch, g_opts_epoch))
+                        stale_opts_epoch = true;
                 }
-                const std::uint32_t streak =
-                    g_uialpha_opt_fail_streak.fetch_add(1, std::memory_order_relaxed) + 1;
-                if (streak >= 3u && !g_uialpha_sticky_disabled.exchange(true, std::memory_order_acq_rel))
+                if (!stale_opts_epoch)
                 {
-                    log_msg(2, "ngx_dlssg uialpha_sticky_disabled streak=3");
-                }
-                sl::ResourceTag clear_ua(nullptr, sl::kBufferTypeUIAlpha,
-                                         sl::ResourceLifecycle::eValidUntilPresent, nullptr);
-                (void)se_sl_set_tag_for_frame(g_core.set_tag_for_frame, ft, &vp, &clear_ua, 1u);
-                {
+                    sl::ResourceTag clear_ua(nullptr, sl::kBufferTypeUIAlpha,
+                                             sl::ResourceLifecycle::eValidUntilPresent, nullptr);
+                    (void)se_sl_set_tag_for_frame(g_core.set_tag_for_frame, ft, &vp, &clear_ua, 1u);
+                    // 2026-12-21（P5）+ 2026-12-27：已清 tag 后短锁复核 epoch；
+                    // 无论是否陈旧都必须清 UIAlpha tag 追踪态，仅有效时失效缓存并捕获 fallback_epoch。
                     std::lock_guard<std::mutex> lock(g_control_mutex);
                     g_uialpha_tagged_prev = false;
                     g_last_dims.uialpha_fmt = 0u;
-                }
-                // 2026-12-21（P5）：失败态不缓存 → 失效并重新捕获 fallback_epoch，锁外回退。
-                std::uint64_t fallback_epoch = 0;
-                {
-                    std::lock_guard<std::mutex> lock(g_control_mutex);
-                    invalidate_dlssg_opts_locked();
-                    fallback_epoch = g_opts_epoch;
-                }
-                // 回退一次 Preset A（无 UIAlpha / 无 UIR），不直接锁存关闭。
-                const DlssgOptionsKey fallback_key = make_dlssg_options_key(
-                    active_sl_mode, sc_desc, dims.render_w, dims.render_h,
-                    dims.display_w, dims.display_h, dims.hudless_fmt, 0u,
-                    eff_gen, eff_target_fps);
-                sl::DLSSGOptions fallback_opt = build_dlssg_options(
-                    active_sl_mode, sc_desc, dims.render_w, dims.render_h,
-                    dims.display_w, dims.display_h, dims.hudless_fmt, 0u,
-                    eff_gen, eff_target_fps);
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-                const std::uint64_t prof_set_t0 = diag_qpc_now();
-#endif
-                rr = se_sl_dlssg_set_options(g_feature_fns.dlssg_set_options, &vp, &fallback_opt);
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-                record_dlssg_prof_set_options(
-                    diag_qpc_delta_us(prof_set_t0, diag_qpc_now()));
-#endif
-                if (rr == sl::Result::eOk)
-                {
-                    std::lock_guard<std::mutex> lock(g_control_mutex);
-                    if (dlssg_opts_epoch_still_valid(fallback_epoch, g_opts_epoch))
+                    if (!dlssg_opts_epoch_still_valid(req_opts_epoch, g_opts_epoch))
                     {
-                        g_last_submitted_opts = fallback_key;
-                        g_uialpha_preset_a_latch.active = true;
-                        g_uialpha_preset_a_latch.mode = fallback_key.mode;
-                        g_uialpha_preset_a_latch.num_frames_to_generate =
-                            fallback_key.num_frames_to_generate;
-                        g_uialpha_preset_a_latch.dynamic_target_fps =
-                            fallback_key.dynamic_target_fps;
-                        g_uialpha_preset_a_latch.render_w = fallback_key.render_w;
-                        g_uialpha_preset_a_latch.render_h = fallback_key.render_h;
-                        g_uialpha_preset_a_latch.color_w = fallback_key.color_w;
-                        g_uialpha_preset_a_latch.color_h = fallback_key.color_h;
-                        g_uialpha_preset_a_latch.sc_format = fallback_key.color_format;
-                        g_uialpha_preset_a_latch.hudless_fmt = fallback_key.hudless_fmt;
-                        g_uialpha_preset_a_latch.uialpha_fmt = ua_fmt_opt;
+                        stale_opts_epoch = true;
                     }
-                    // Preset A 回退成功时实际生效态无 UIAlpha/UIR。
-                    if (!g_disabled.load(std::memory_order_relaxed) &&
-                        !g_exiting.load(std::memory_order_relaxed))
+                    else
                     {
-                        (void)g_temporal_reset.note_3d_uir_if_epoch(false, reset_epoch);
+                        invalidate_dlssg_opts_locked();
+                        fallback_epoch = g_opts_epoch;
+                    }
+                }
+                if (!stale_opts_epoch)
+                {
+                    preset_a_attempted = true;
+                    // 回退一次 Preset A（无 UIAlpha / 无 UIR），保持原 mode/gen，不直接锁存关闭。
+                    const DlssgOptionsKey fallback_key = make_dlssg_options_key(
+                        active_sl_mode, sc_desc, dims.render_w, dims.render_h,
+                        dims.display_w, dims.display_h, dims.hudless_fmt, 0u,
+                        eff_gen, eff_target_fps);
+                    sl::DLSSGOptions fallback_opt = build_dlssg_options(
+                        active_sl_mode, sc_desc, dims.render_w, dims.render_h,
+                        dims.display_w, dims.display_h, dims.hudless_fmt, 0u,
+                        eff_gen, eff_target_fps);
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                    const std::uint64_t prof_set_t0 = diag_qpc_now();
+#endif
+                    rr = se_sl_dlssg_set_options(g_feature_fns.dlssg_set_options, &vp, &fallback_opt);
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                    record_dlssg_prof_set_options(
+                        diag_qpc_delta_us(prof_set_t0, diag_qpc_now()));
+#endif
+                    if (rr == sl::Result::eOk)
+                    {
+                        bool commit_uialpha_fail = false;
+                        {
+                            std::lock_guard<std::mutex> lock(g_control_mutex);
+                            if (dlssg_opts_epoch_still_valid(fallback_epoch, g_opts_epoch))
+                            {
+                                commit_uialpha_fail = true;
+                                g_last_submitted_opts = fallback_key;
+                                g_uialpha_preset_a_latch.active = true;
+                                g_uialpha_preset_a_latch.mode = fallback_key.mode;
+                                g_uialpha_preset_a_latch.num_frames_to_generate =
+                                    fallback_key.num_frames_to_generate;
+                                g_uialpha_preset_a_latch.dynamic_target_fps =
+                                    fallback_key.dynamic_target_fps;
+                                g_uialpha_preset_a_latch.render_w = fallback_key.render_w;
+                                g_uialpha_preset_a_latch.render_h = fallback_key.render_h;
+                                g_uialpha_preset_a_latch.color_w = fallback_key.color_w;
+                                g_uialpha_preset_a_latch.color_h = fallback_key.color_h;
+                                g_uialpha_preset_a_latch.sc_format = fallback_key.color_format;
+                                g_uialpha_preset_a_latch.hudless_fmt = fallback_key.hudless_fmt;
+                                g_uialpha_preset_a_latch.uialpha_fmt = ua_fmt_opt;
+                                // Preset A 回退成功时实际生效态无 UIAlpha/UIR。
+                                if (!g_disabled.load(std::memory_order_relaxed) &&
+                                    !g_exiting.load(std::memory_order_relaxed))
+                                {
+                                    (void)g_temporal_reset.note_3d_uir_if_epoch(false, reset_epoch);
+                                }
+                            }
+                        }
+                        if (commit_uialpha_fail)
+                        {
+                            log_ua_opt_fail();
+                            const std::uint32_t streak =
+                                g_uialpha_opt_fail_streak.fetch_add(1, std::memory_order_relaxed) + 1;
+                            if (streak >= 3u &&
+                                !g_uialpha_sticky_disabled.exchange(true, std::memory_order_acq_rel))
+                            {
+                                log_msg(2, "ngx_dlssg uialpha_sticky_disabled streak=3");
+                            }
+                        }
+                    }
+                    else if (!is_mfg_request)
+                    {
+                        // 非 MFG（2x）连 Preset A 也失败时保留原告警；MFG 失败不误报 UIAlpha 故障。
+                        log_ua_opt_fail();
                     }
                 }
             }
-            if (rr != sl::Result::eOk &&
-                (active_sl_mode == sl::DLSSGMode::eDynamic || eff_gen > 1u))
+            bool mfg_fb_attempted = false;
+            std::uint64_t mfg_fb_epoch = 0;
+            if (!stale_opts_epoch && rr != sl::Result::eOk && is_mfg_request)
             {
-                // 2026-12-23（官方 MFG fail-open）：MFG/Dynamic 设置失败时先安全回退 2x，
-                // 仅当 2x 仍失败才锁存 disabled。
-                std::uint64_t mfg_fb_epoch = 0;
+                // 2026-12-23（官方 MFG fail-open）+ 2026-12-27：
+                // 锁存回退前先复核 epoch，防止并发热切的新模式被陈旧失败帧反写锁回 2x。
+                const std::uint64_t expected_opts_epoch =
+                    preset_a_attempted ? fallback_epoch : req_opts_epoch;
                 {
                     std::lock_guard<std::mutex> lock(g_control_mutex);
-                    invalidate_dlssg_opts_locked();
-                    g_mfg_caps.fallback_2x_latched = true;
-                    mfg_fb_epoch = g_opts_epoch;
-                }
-                const std::uint32_t fb_ua_fmt =
-                    preset_a_attempted ? 0u : effective_ua_fmt;
-                const DlssgOptionsKey fb2x_key = make_dlssg_options_key(
-                    sl::DLSSGMode::eOn, sc_desc, dims.render_w, dims.render_h,
-                    dims.display_w, dims.display_h, dims.hudless_fmt, fb_ua_fmt, 1u, 0u);
-                sl::DLSSGOptions fb2x_opt = build_dlssg_options(
-                    sl::DLSSGMode::eOn, sc_desc, dims.render_w, dims.render_h,
-                    dims.display_w, dims.display_h, dims.hudless_fmt, fb_ua_fmt, 1u, 0u);
-                const sl::Result old_rr = rr;
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-                const std::uint64_t prof_mfg_fb_t0 = diag_qpc_now();
-#endif
-                rr = se_sl_dlssg_set_options(g_feature_fns.dlssg_set_options, &vp, &fb2x_opt);
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-                record_dlssg_prof_set_options(
-                    diag_qpc_delta_us(prof_mfg_fb_t0, diag_qpc_now()));
-#endif
-                log_msg(rr == sl::Result::eOk ? 2 : 1,
-                        std::string("ngx_dlssg mfg_set_options_fallback res=") +
-                            std::to_string(static_cast<int>(old_rr)) +
-                            " retry2x_res=" + std::to_string(static_cast<int>(rr)));
-                if (rr == sl::Result::eOk)
-                {
-                    std::lock_guard<std::mutex> lock(g_control_mutex);
-                    if (dlssg_opts_epoch_still_valid(mfg_fb_epoch, g_opts_epoch))
+                    if (!dlssg_opts_epoch_still_valid(expected_opts_epoch, g_opts_epoch))
                     {
-                        g_last_submitted_opts = fb2x_key;
-                        if (!g_disabled.load(std::memory_order_relaxed) &&
-                            !g_exiting.load(std::memory_order_relaxed))
+                        stale_opts_epoch = true;
+                    }
+                    else
+                    {
+                        invalidate_dlssg_opts_locked();
+                        g_mfg_caps.fallback_2x_latched = true;
+                        mfg_fb_epoch = g_opts_epoch;
+                    }
+                }
+                if (!stale_opts_epoch)
+                {
+                    mfg_fb_attempted = true;
+                    const std::uint32_t fb_ua_fmt =
+                        preset_a_attempted ? 0u : effective_ua_fmt;
+                    const DlssgOptionsKey fb2x_key = make_dlssg_options_key(
+                        sl::DLSSGMode::eOn, sc_desc, dims.render_w, dims.render_h,
+                        dims.display_w, dims.display_h, dims.hudless_fmt, fb_ua_fmt, 1u, 0u);
+                    sl::DLSSGOptions fb2x_opt = build_dlssg_options(
+                        sl::DLSSGMode::eOn, sc_desc, dims.render_w, dims.render_h,
+                        dims.display_w, dims.display_h, dims.hudless_fmt, fb_ua_fmt, 1u, 0u);
+                    const sl::Result old_rr = rr;
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                    const std::uint64_t prof_mfg_fb_t0 = diag_qpc_now();
+#endif
+                    rr = se_sl_dlssg_set_options(g_feature_fns.dlssg_set_options, &vp, &fb2x_opt);
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                    record_dlssg_prof_set_options(
+                        diag_qpc_delta_us(prof_mfg_fb_t0, diag_qpc_now()));
+#endif
+                    log_msg(rr == sl::Result::eOk ? 2 : 1,
+                            std::string("ngx_dlssg mfg_set_options_fallback res=") +
+                                std::to_string(static_cast<int>(old_rr)) +
+                                " retry2x_res=" + std::to_string(static_cast<int>(rr)));
+                    if (rr == sl::Result::eOk)
+                    {
+                        std::lock_guard<std::mutex> lock(g_control_mutex);
+                        if (dlssg_opts_epoch_still_valid(mfg_fb_epoch, g_opts_epoch))
                         {
-                            (void)g_temporal_reset.note_3d_uir_if_epoch(
-                                dims.hudless_fmt != 0u && fb_ua_fmt != 0u, reset_epoch);
+                            g_last_submitted_opts = fb2x_key;
+                            if (!g_disabled.load(std::memory_order_relaxed) &&
+                                !g_exiting.load(std::memory_order_relaxed))
+                            {
+                                (void)g_temporal_reset.note_3d_uir_if_epoch(
+                                    dims.hudless_fmt != 0u && fb_ua_fmt != 0u, reset_epoch);
+                            }
                         }
                     }
                 }
             }
-            if (rr != sl::Result::eOk)
+            if (!stale_opts_epoch && rr != sl::Result::eOk)
+            {
+                // 2026-12-27：锁外 set_options 失败后、latch_disabled 前再复核一次最新预期 epoch，
+                // 避免非 MFG 或 2x 回退失败遇并发热切时误关停 DLSS-G 或跳过 ePresentStart。
+                const std::uint64_t latest_expected_epoch =
+                    mfg_fb_attempted ? mfg_fb_epoch
+                                     : (preset_a_attempted ? fallback_epoch : req_opts_epoch);
+                std::lock_guard<std::mutex> lock(g_control_mutex);
+                if (!dlssg_opts_epoch_still_valid(latest_expected_epoch, g_opts_epoch))
+                    stale_opts_epoch = true;
+            }
+            // 2026-12-27：stale_opts_epoch 时不得提前 return，需继续发射 ePresentStart 以与 PresentEnd 配对。
+            if (!stale_opts_epoch && rr != sl::Result::eOk)
             {
                 latch_disabled("set_options_on_failed", static_cast<int>(rr));
                 return;
@@ -9902,6 +9976,7 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
         cur_key.hudless_fmt = was_3d ? dims.hudless_fmt : 0u;
         std::uint32_t ua_fmt_for_query = was_3d ? dims.uialpha_fmt : 0u;
         sl::DLSSGMode query_mode = was_3d ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
+        Mode query_eff_mode = Mode::Off;
         std::uint32_t query_gen = 1u;
         std::uint32_t query_target_fps = 0u;
         bool key_changed = false;
@@ -9914,6 +9989,7 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
             {
                 const EffectiveMfgOptions eff =
                     resolve_effective_mfg(g_mfg_config, g_mfg_caps);
+                query_eff_mode = eff.mode;
                 query_mode = to_sl_dlssg_mode(eff.mode);
                 query_gen = eff.num_frames_to_generate;
                 query_target_fps = eff.dynamic_target_fps;
@@ -9936,7 +10012,9 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
                           (cur_key != g_state_sample_gate.prev_key);
             if (key_changed)
                 g_presented_warmup_probes = 0u;
-            need_query = g_state_sample_gate.begin(cur_key);
+            // 2026-12-27：eDynamic 下每 30 帧刷新呈现倍率，is_periodic() 日志周期仍保持 180 帧。
+            need_query = g_state_sample_gate.begin(
+                cur_key, query_mode == sl::DLSSGMode::eDynamic ? 30u : 180u);
             const bool can_present_fg =
                 was_3d && query_mode != sl::DLSSGMode::eOff &&
                 dlssg_submission_allowed() && !g_frame_sm.suspended &&
@@ -9955,7 +10033,7 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
                 }
                 else if (!key_changed)
                 {
-                    // 防止与 StateSampleGate 的 tick<=4u 首启连查重叠导致超过 3 次额外探测。
+                    // 防止与 StateSampleGate 的 tick<=4u 首启连查重叠导致超过 6 次额外探测。
                     --g_presented_warmup_probes;
                 }
             }
@@ -10031,10 +10109,27 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
                         const std::uint32_t presented =
                             clamp_presented_frames(st.numFramesActuallyPresented);
                         g_last_presented_frames.store(presented, std::memory_order_release);
-                        if (presented >= 2u)
+                        // 2026-12-27：固定倍率追踪至目标 query_gen+1，动态模式确认 >=2，避免切换卡旧倍率。
+                        const std::uint32_t target_mult =
+                            expected_presented_for_mode(query_eff_mode, query_gen);
+                        if (query_eff_mode == Mode::On)
+                        {
+                            if (presented == target_mult)
+                                g_presented_warmup_probes = 0u;
+                            else if (key_changed)
+                                g_presented_warmup_probes = 6u;
+                        }
+                        else if (query_eff_mode == Mode::Dynamic)
+                        {
+                            if (presented >= 2u)
+                                g_presented_warmup_probes = 0u;
+                            else if (key_changed)
+                                g_presented_warmup_probes = 6u;
+                        }
+                        else
+                        {
                             g_presented_warmup_probes = 0u;
-                        else if (key_changed)
-                            g_presented_warmup_probes = 3u;
+                        }
                     }
                     else
                     {

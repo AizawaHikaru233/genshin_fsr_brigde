@@ -1387,6 +1387,28 @@ void test_state_sample_gate()
     CHECK(!gate.last_failed);
     CHECK(!gate.err_logged);
     CHECK(gate.begin(k));
+
+    // 2026-12-27：poll_interval=30u 下每 30 帧查询一次，但 is_periodic() 仍仅在 tick<=4 或 180 倍数为真。
+    gate.reset();
+    int dyn_q = 0;
+    int dyn_periodic = 0;
+    for (int i = 0; i < 180; ++i)
+    {
+        if (gate.begin(k, 30u))
+            ++dyn_q;
+        if (gate.is_periodic())
+            ++dyn_periodic;
+    }
+    CHECK_EQ(dyn_q, 10); // tick 1..4 + 30/60/90/120/150/180
+    CHECK_EQ(dyn_periodic, 5); // tick 1..4 + 180
+
+    // poll_interval=0u 安全回退到 180u（不触发除零）。
+    gate.reset();
+    int zero_q = 0;
+    for (int i = 0; i < 180; ++i)
+        if (gate.begin(k, 0u))
+            ++zero_q;
+    CHECK_EQ(zero_q, 5); // tick 1..4 + 180
 }
 
 // 2026-12-21（P5 复审）：UiAlphaFallbackLatch 锁存命中/指纹失配 + fallback_epoch 并发防回写判据。
@@ -3485,6 +3507,26 @@ void test_clamp_presented_frames()
     CHECK_EQ(clamp_presented_frames(std::numeric_limits<std::uint32_t>::max()), 6u);
 }
 
+// 2026-12-27（MFG 倍率切换追踪）：expected_presented_for_mode 全模式与边界校验。
+void test_expected_presented_for_mode()
+{
+    using namespace ngx_dlssg;
+
+    CHECK_EQ(expected_presented_for_mode(Mode::Off, 1u), 1u);
+    CHECK_EQ(expected_presented_for_mode(Mode::Off, 5u), 1u);
+    CHECK_EQ(expected_presented_for_mode(Mode::Dynamic, 1u), 2u);
+    CHECK_EQ(expected_presented_for_mode(Mode::Dynamic, 5u), 2u);
+    CHECK_EQ(expected_presented_for_mode(Mode::On, 1u), 2u);
+    CHECK_EQ(expected_presented_for_mode(Mode::On, 2u), 3u);
+    CHECK_EQ(expected_presented_for_mode(Mode::On, 3u), 4u);
+    CHECK_EQ(expected_presented_for_mode(Mode::On, 4u), 5u);
+    CHECK_EQ(expected_presented_for_mode(Mode::On, 5u), 6u);
+    CHECK_EQ(expected_presented_for_mode(Mode::On, 0u), 2u);
+    CHECK_EQ(expected_presented_for_mode(Mode::On, 6u), 2u);
+    CHECK_EQ(expected_presented_for_mode(Mode::On, std::numeric_limits<std::uint32_t>::max()), 2u);
+    CHECK_EQ(expected_presented_for_mode(static_cast<Mode>(99), 3u), 1u);
+}
+
 // 2026-12-26（SDR RTV 16 槽指针缓存）：覆盖空态、nullptr 防御、双后缓冲共存、
 // 16 槽非后缓冲淘汰、重复 record 不推进游标、互斥覆写、后缓冲指针变化整表失效、clear()。
 void test_sdr_rtv_bb_cache()
@@ -3639,6 +3681,7 @@ int main()
     test_ui_expected_outputs();
     test_dlssg_should_submit_frame();
     test_clamp_presented_frames();
+    test_expected_presented_for_mode();
     test_sdr_rtv_bb_cache();
     test_pcl_ping_message_validation();
 

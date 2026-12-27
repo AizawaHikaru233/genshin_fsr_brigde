@@ -265,6 +265,7 @@ struct Config
     float fb_osd_fps_alpha = 0.45f;
     int fb_osd_update_ms = 500;
     int ngx_dlssg_mode_idx = 0; // 0=2x, 1=3x, 2=4x, 3=5x, 4=6x, 5=dynamic（供 OSD 初始同步）
+    std::uint32_t ngx_dlssg_dynamic_target_fps = 0u; // 0=自动；30..1000 仅 mode==5 时有效
     int ngx_render_preset = 0;  // 0=Default, 5..15（供 OSD 初始同步与热切换）
     // 2026-12-20（Phase 2B 真 4K HUD-less 抓帧）：仅在 FbFrameGen=1 且走 native 帧生成时生效，默认 1。
     bool ffx_frame_gen_hudless = true;
@@ -2795,18 +2796,28 @@ void load_config()
     g_config.fb_d3d12_swapchain =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbD3D12SwapChain", 0, config_path.c_str()) != 0;
     // 2026-12-25（配置键合并）：FbFrameGen + FbFrameGenBackend（替代 FfxFrameGen / NgxDlssg）。
+    // 2026-12-27：哨兵探测缺键，供旧键 NgxDlssg 仅在缺键时安全迁移；[[maybe_unused]] 防无宏构型 C4189。
+    [[maybe_unused]] bool fb_frame_gen_key_missing = false;
     {
         wchar_t fg_buf[64] {};
         const DWORD fg_len = GetPrivateProfileStringW(
-            L"Dx11FsrBridge", L"FbFrameGen", L"0", fg_buf,
+            L"Dx11FsrBridge", L"FbFrameGen", L"__MISSING__", fg_buf,
             static_cast<DWORD>(std::size(fg_buf)), config_path.c_str());
-        const amd_antilag2::EnabledParseResult fg_parsed =
-            amd_antilag2::parse_enabled(fg_buf, static_cast<std::size_t>(fg_len),
-                                        std::size(fg_buf));
-        g_config.fb_frame_gen = fg_parsed.enabled;
-        if (fg_parsed.invalid)
-            g_config.logging.pending_warnings.emplace_back(
-                "framegen config_warn reason=invalid raw=" + narrow(fg_buf));
+        if (std::wstring_view(fg_buf, static_cast<std::size_t>(fg_len)) == L"__MISSING__")
+        {
+            g_config.fb_frame_gen = false;
+            fb_frame_gen_key_missing = true;
+        }
+        else
+        {
+            const amd_antilag2::EnabledParseResult fg_parsed =
+                amd_antilag2::parse_enabled(fg_buf, static_cast<std::size_t>(fg_len),
+                                            std::size(fg_buf));
+            g_config.fb_frame_gen = fg_parsed.enabled;
+            if (fg_parsed.invalid)
+                g_config.logging.pending_warnings.emplace_back(
+                    "framegen config_warn reason=invalid raw=" + narrow(fg_buf));
+        }
         g_config.fb_frame_gen_backend = BackendPref::Auto;
         {
             wchar_t fgb_buf[64] {};
@@ -3117,36 +3128,101 @@ void load_config()
     {
         wchar_t dlssg_buf[64] {};
         const DWORD dlssg_len = GetPrivateProfileStringW(
-            L"Dx11FsrBridge", L"NgxDlssgMode", L"2x", dlssg_buf,
+            L"Dx11FsrBridge", L"NgxDlssgMode", L"__MISSING__", dlssg_buf,
             static_cast<DWORD>(std::size(dlssg_buf)), config_path.c_str());
-        const bool dlssg_truncated =
-            static_cast<std::size_t>(dlssg_len) >= std::size(dlssg_buf) - 1;
-        ngx_dlssg::ModeParseResult dlssg_parsed = ngx_dlssg::parse_mode(
-            dlssg_buf, static_cast<std::size_t>(dlssg_len), std::size(dlssg_buf));
-        if (dlssg_parsed.invalid || dlssg_truncated || dlssg_parsed.mode == ngx_dlssg::Mode::Off)
+        const bool dlssg_key_missing =
+            (std::wstring_view(dlssg_buf, static_cast<std::size_t>(dlssg_len)) == L"__MISSING__");
+        ngx_dlssg::ModeParseResult dlssg_parsed {};
+        dlssg_parsed.mode = ngx_dlssg::Mode::On;
+        dlssg_parsed.num_frames_to_generate = 1u;
+        dlssg_parsed.dynamic_target_fps = 0u;
+        if (!dlssg_key_missing)
         {
-            g_config.logging.pending_warnings.emplace_back(
-                "ngx_dlssg config_warn reason=mode_invalid raw=" + narrow(dlssg_buf));
-            dlssg_parsed.mode = ngx_dlssg::Mode::On;
-            dlssg_parsed.num_frames_to_generate = 1;
-            dlssg_parsed.dynamic_target_fps = 0;
+            const bool dlssg_truncated =
+                static_cast<std::size_t>(dlssg_len) >= std::size(dlssg_buf) - 1;
+            dlssg_parsed = ngx_dlssg::parse_mode(
+                dlssg_buf, static_cast<std::size_t>(dlssg_len), std::size(dlssg_buf));
+            if (dlssg_parsed.invalid || dlssg_truncated || dlssg_parsed.mode == ngx_dlssg::Mode::Off)
+            {
+                g_config.logging.pending_warnings.emplace_back(
+                    "ngx_dlssg config_warn reason=mode_invalid raw=" + narrow(dlssg_buf));
+                dlssg_parsed.mode = ngx_dlssg::Mode::On;
+                dlssg_parsed.num_frames_to_generate = 1u;
+                dlssg_parsed.dynamic_target_fps = 0u;
+            }
         }
-        // 2026-12-25（Feat OSD v2）：同步 NgxDlssgMode 索引（0=2x..4=6x, 5=dynamic）。
+        else
+        {
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+            // 2026-12-27：仅当新键 NgxDlssgMode 缺失且编入 DLSS-G 时兼容迁移旧键 NgxDlssg，
+            // 避免 DLSSG OFF 构型静默误启 FFX FG；绝不覆盖显式 FbFrameGen=0。
+            wchar_t legacy_buf[64] {};
+            const DWORD legacy_len = GetPrivateProfileStringW(
+                L"Dx11FsrBridge", L"NgxDlssg", L"__MISSING__", legacy_buf,
+                static_cast<DWORD>(std::size(legacy_buf)), config_path.c_str());
+            const bool legacy_missing =
+                (std::wstring_view(legacy_buf, static_cast<std::size_t>(legacy_len)) == L"__MISSING__");
+            if (!legacy_missing)
+            {
+                const bool legacy_truncated =
+                    static_cast<std::size_t>(legacy_len) >= std::size(legacy_buf) - 1;
+                const ngx_dlssg::ModeParseResult legacy_parsed = ngx_dlssg::parse_mode(
+                    legacy_buf, static_cast<std::size_t>(legacy_len), std::size(legacy_buf));
+                if (legacy_parsed.invalid || legacy_truncated)
+                {
+                    g_config.logging.pending_warnings.emplace_back(
+                        "ngx_dlssg config_warn reason=legacy_invalid raw=" + narrow(legacy_buf));
+                }
+                else if (legacy_parsed.mode != ngx_dlssg::Mode::Off)
+                {
+                    dlssg_parsed = legacy_parsed;
+                    bool fb_fg_adopted = false;
+                    if (fb_frame_gen_key_missing &&
+                        g_config.fb_frame_gen_backend != BackendPref::Native)
+                    {
+                        g_config.fb_frame_gen = true;
+                        if (g_config.fb_frame_gen_backend == BackendPref::Auto)
+                            g_config.fb_frame_gen_backend = BackendPref::Ngx;
+                        fb_fg_adopted = true;
+                    }
+                    g_config.logging.pending_warnings.emplace_back(
+                        std::string("ngx_dlssg config_migrated legacy=NgxDlssg raw=") +
+                        narrow(legacy_buf) +
+                        " fb_fg_adopted=" + (fb_fg_adopted ? "1" : "0"));
+                }
+            }
+#endif
+        }
+        // 2026-12-25（Feat OSD v2）：同步 NgxDlssgMode 索引（0=2x..4=6x, 5=dynamic）与动态目标帧率。
         if (dlssg_parsed.mode == ngx_dlssg::Mode::Dynamic)
+        {
             g_config.ngx_dlssg_mode_idx = 5;
+            g_config.ngx_dlssg_dynamic_target_fps = dlssg_parsed.dynamic_target_fps;
+        }
         else
         {
             const std::uint32_t n = dlssg_parsed.num_frames_to_generate;
             g_config.ngx_dlssg_mode_idx = (n >= 1u && n <= 5u) ? static_cast<int>(n - 1u) : 0;
+            g_config.ngx_dlssg_dynamic_target_fps = 0u;
         }
+        // 必须在旧键迁移之后计算，确保迁移生效时同步开启共享输入与 DLSS-G 初始模式。
         const bool read_dlssg_cb_active =
             g_config.fb_frame_gen && g_config.fb_frame_gen_backend != BackendPref::Native;
 #if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
         ngx::set_dlssg_shared_input(read_dlssg_cb_active);
         ngx_dlssg::MfgConfig mfg_cfg {};
-        mfg_cfg.mode = dlssg_parsed.mode;
-        mfg_cfg.num_frames_to_generate = dlssg_parsed.num_frames_to_generate;
-        mfg_cfg.dynamic_target_fps = dlssg_parsed.dynamic_target_fps;
+        if (!read_dlssg_cb_active)
+        {
+            mfg_cfg.mode = ngx_dlssg::Mode::Off;
+            mfg_cfg.num_frames_to_generate = 1u;
+            mfg_cfg.dynamic_target_fps = 0u;
+        }
+        else
+        {
+            mfg_cfg.mode = dlssg_parsed.mode;
+            mfg_cfg.num_frames_to_generate = dlssg_parsed.num_frames_to_generate;
+            mfg_cfg.dynamic_target_fps = dlssg_parsed.dynamic_target_fps;
+        }
         ngx_dlssg::set_mfg_config(mfg_cfg);
         ngx_dlssg::set_reflex_boost(g_config.fb_low_latency == ngx_reflex::Mode::Boost);
         // 2026-12-26（DLSS-G 专属深度+运动矢量同步膨胀）：RELEASE 分支读取 NgxDlssgDilateMv，
@@ -6581,6 +6657,82 @@ bool optiscaler_fg_input_is_fsrfg()
     return false;
 }
 
+// 2026-12-27（OptiScaler FG 接管探测，2000 ms TTL 缓存）：
+// query_runtime 在常驻 FPS 浮窗开启时约 4 Hz 执行，缓存结果避免渲染线程高频读盘；
+// 使用纯 ASCII 小写转换（不依赖 locale 敏感的 std::towlower）。
+bool optiscaler_fg_takeover_active()
+{
+    if (GetModuleHandleW(L"OptiScaler.dll") == nullptr)
+        return false;
+
+    static std::mutex s_cache_mutex;
+    static bool s_cache_valid = false;
+    static std::uint64_t s_last_check_ms = 0;
+    static bool s_cached_takeover = false;
+
+    const std::uint64_t now = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> lock(s_cache_mutex);
+        if (s_cache_valid && (now - s_last_check_ms) < 2000u)
+            return s_cached_takeover;
+    }
+
+    auto read_ini_ascii_lower = [](const std::filesystem::path &ini_path,
+                                   const wchar_t *section,
+                                   const wchar_t *key) -> std::string
+    {
+        wchar_t buf[128] {};
+        const DWORD len = GetPrivateProfileStringW(
+            section, key, L"", buf, static_cast<DWORD>(std::size(buf)), ini_path.c_str());
+        if (len == 0 || len >= std::size(buf) - 1)
+            return {};
+        std::wstring_view sv(buf, static_cast<std::size_t>(len));
+        while (!sv.empty() && (sv.front() == L' ' || sv.front() == L'\t' ||
+                               sv.front() == L'\r' || sv.front() == L'\n'))
+            sv.remove_prefix(1);
+        while (!sv.empty() && (sv.back() == L' ' || sv.back() == L'\t' ||
+                               sv.back() == L'\r' || sv.back() == L'\n'))
+            sv.remove_suffix(1);
+        std::string out;
+        out.reserve(sv.size());
+        for (wchar_t ch : sv)
+        {
+            if (ch >= L'A' && ch <= L'Z')
+                out.push_back(static_cast<char>(ch - L'A' + L'a'));
+            else if (ch >= 0 && ch <= 127)
+                out.push_back(static_cast<char>(ch));
+            else
+                out.push_back('?');
+        }
+        return out;
+    };
+
+    bool takeover = false;
+    for (const std::filesystem::path &ini_path : optiscaler_ini_candidates())
+    {
+        std::error_code error;
+        if (!std::filesystem::exists(ini_path, error))
+            continue;
+        const std::string fg_input = read_ini_ascii_lower(ini_path, L"FrameGen", L"FGInput");
+        const std::string fg_output = read_ini_ascii_lower(ini_path, L"FrameGen", L"FGOutput");
+        const std::string override_interp =
+            read_ini_ascii_lower(ini_path, L"DLSSG", L"OverrideInterpolationCount");
+        const std::string override_dmfg =
+            read_ini_ascii_lower(ini_path, L"DLSSG", L"OverrideForceDMFG");
+        takeover = bridge_osd_logic::optiscaler_manages_dlssg_mode(
+            fg_input, fg_output, override_interp, override_dmfg);
+        break;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(s_cache_mutex);
+        s_cache_valid = true;
+        s_last_check_ms = now;
+        s_cached_takeover = takeover;
+    }
+    return takeover;
+}
+
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
 // 2026-12-20（NGX Reflex Phase 1）：仅首次激活时由 NgxReflex 运行时调用一次，不在每帧热路径
 // 做文件 I/O。2026-12-23（NgxReflex 默认挂载）：仅 Streamline 存在时退让；
@@ -6739,11 +6891,13 @@ ngx_dlssg::PrecheckInput ngx_dlssg_conflict_probe()
     // 只要检测到 OptiScaler.dll 已加载且用户请求了 NGX 帧生成（fg_wants_ngx），一律放行 Streamline 建链，
     // 不再因 OptiScaler.ini 当前停留在 NoFG/None/FSRFG 而拒载 Streamline（否则 OptiScaler 菜单永远
     // 探测不到 DLSS-G 输入、无法切到 DLSSG/Nukems/NvngxFG）。
+    // 2026-12-27：无 OptiScaler 时若显式指定 FbFrameGenBackend=ngx，同样放行 backend_is_ngx
+    // （如 FbUpscaleBackend=native + FbFrameGenBackend=ngx）；非 NVIDIA 仍由预检拒绝并回落 FFX FG。
+    if (in.enabled && g_config.fb_frame_gen_backend == BackendPref::Ngx)
+        in.backend_is_ngx = true;
     if (GetModuleHandleW(L"OptiScaler.dll") != nullptr && in.enabled)
     {
         in.optiscaler_fg_input_dlssg = true;
-        if (g_config.fb_frame_gen_backend == BackendPref::Ngx)
-            in.backend_is_ngx = true;
     }
     if (in.optiscaler_fg_input_dlssg)
     {
@@ -10741,6 +10895,7 @@ void install_context_hooks(ID3D11DeviceContext *context)
     osd_cfg.fb_frame_gen = g_config.fb_frame_gen;
     osd_cfg.fb_frame_gen_backend = static_cast<int>(g_config.fb_frame_gen_backend);
     osd_cfg.ngx_dlssg_mode = g_config.ngx_dlssg_mode_idx;
+    osd_cfg.ngx_dlssg_dynamic_target_fps = static_cast<int>(g_config.ngx_dlssg_dynamic_target_fps);
     osd_cfg.ffx_frame_gen_hudless = g_config.ffx_frame_gen_hudless;
     osd_cfg.fb_low_latency = static_cast<int>(g_config.fb_low_latency);
     osd_cfg.fb_low_latency_backend = static_cast<int>(g_config.fb_low_latency_backend);
@@ -10841,6 +10996,7 @@ void install_context_hooks(ID3D11DeviceContext *context)
             out.low_latency_label = low_latency_uses_antilag2() ? "AMD Anti-Lag 2" : "off";
         }
         out.optiscaler_present = GetModuleHandleW(L"OptiScaler.dll") != nullptr;
+        out.optiscaler_fg_takeover = out.optiscaler_present && optiscaler_fg_takeover_active();
         out.reshade_present = GetModuleHandleW(L"ReShade64.dll") != nullptr ||
                               GetModuleHandleW(L"ReShade32.dll") != nullptr;
         // 缓存四目录统一版本目录：首帧与运行时已加载 SDK / 可用版本数变化时自动刷新，
@@ -10981,39 +11137,50 @@ void install_context_hooks(ID3D11DeviceContext *context)
             static bool s_dlssg_inited = false;
             static bool s_last_dlssg_en = false;
             static int s_last_dlssg_mode = -1;
+            static int s_last_dlssg_dyn_fps = 0;
             if (!s_dlssg_inited)
             {
                 s_dlssg_inited = true;
                 s_last_dlssg_en = g_config.fb_frame_gen;
                 s_last_dlssg_mode = g_config.ngx_dlssg_mode_idx;
+                s_last_dlssg_dyn_fps = static_cast<int>(g_config.ngx_dlssg_dynamic_target_fps);
             }
-            // 仅在启停状态或启用态下的倍率发生变化时下发，避免切回原超分时误触发自恢复。
+            // 仅在启停状态、倍率或 dynamic 目标帧率发生变化时下发，避免切回原超分时误触发自恢复。
             if (want_dlssg_en != s_last_dlssg_en ||
-                (want_dlssg_en && c.ngx_dlssg_mode != s_last_dlssg_mode))
+                (want_dlssg_en && c.ngx_dlssg_mode != s_last_dlssg_mode) ||
+                (want_dlssg_en && c.ngx_dlssg_mode == 5 &&
+                 c.ngx_dlssg_dynamic_target_fps != s_last_dlssg_dyn_fps))
             {
                 s_last_dlssg_en = want_dlssg_en;
                 s_last_dlssg_mode = c.ngx_dlssg_mode;
+                s_last_dlssg_dyn_fps = c.ngx_dlssg_dynamic_target_fps;
                 ngx_dlssg::MfgConfig mfg {};
                 if (!want_dlssg_en)
                 {
                     mfg.mode = ngx_dlssg::Mode::Off;
                     mfg.num_frames_to_generate = 1u;
+                    mfg.dynamic_target_fps = 0u;
                 }
                 else if (c.ngx_dlssg_mode == 5)
                 {
                     mfg.mode = ngx_dlssg::Mode::Dynamic;
                     mfg.num_frames_to_generate = 1u;
+                    mfg.dynamic_target_fps = static_cast<std::uint32_t>(
+                        bridge_osd_logic::effective_ngx_dlssg_dynamic_fps(
+                            c.ngx_dlssg_mode, c.ngx_dlssg_dynamic_target_fps));
                 }
                 else
                 {
                     mfg.mode = ngx_dlssg::Mode::On;
                     mfg.num_frames_to_generate =
                         static_cast<std::uint32_t>(std::clamp(c.ngx_dlssg_mode, 0, 4) + 1);
+                    mfg.dynamic_target_fps = 0u;
                 }
                 ngx_dlssg::set_mfg_config(mfg);
                 LOG_INFO(blog::cat::core, "bridge_osd live_dlssg enabled=" +
                                               std::to_string(want_dlssg_en ? 1 : 0) +
-                                              " mode_idx=" + std::to_string(c.ngx_dlssg_mode));
+                                              " mode_idx=" + std::to_string(c.ngx_dlssg_mode) +
+                                              " dyn_fps=" + std::to_string(mfg.dynamic_target_fps));
             }
         }
 #endif
