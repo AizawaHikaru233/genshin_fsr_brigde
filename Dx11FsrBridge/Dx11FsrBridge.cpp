@@ -4296,6 +4296,10 @@ VOID WINAPI hooked_exit_process(UINT exit_code)
         // 多线程同时调 ExitProcess 时，非首个线程必须等清理完成后再进入系统停机，
         // 防止与 DllMain(DETACH) 的 detach_on_process_exit 并发竞态。
         std::lock_guard<std::mutex> lock(g_exit_process_cleanup_mutex);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+        // 2026-12-27（DLSS-G PCL Ping 握手）：退出清理期无条件解除 observer，即使 Streamline 未加载也幂等无害。
+        bridge_osd::set_pcl_ping_observer(0u, nullptr);
+#endif
         if (!g_exit_process_cleanup_done.load(std::memory_order_acquire) &&
             ngx_dlssg::is_streamline_loaded())
         {
@@ -6616,6 +6620,11 @@ bool dlssg_completed_fence_adapter(void *user, std::uint64_t &out)
 void dlssg_on_activated_adapter()
 {
     ngx_reflex::set_yielded();
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    // 2026-12-27（DLSS-G PCL Ping 握手）：激活后把 statsWindowMessage 注册到 OSD WndProc 观测点。
+    bridge_osd::set_pcl_ping_observer(ngx_dlssg::pcl_ping_message(),
+                                      &ngx_dlssg::on_pcl_ping_message);
+#endif
 }
 
 void dlssg_log_adapter(int level, const char *msg)
@@ -12916,6 +12925,11 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             // 2026-12-21：代理销毁回调统一由 cb.on_destroy 负责（Streamline 与普通代理均触发），
             // 避免共享外部 D3D12 设备在代理销毁后仍指向已释放设备（含 FFX 与 NGX 两处引用）。
             cb.on_destroy = []() {
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+                // 2026-12-27（DLSS-G PCL Ping 握手）：销毁代理交换链时清零 observer；
+                // NgxDlssG::on_destroy() 保留 g_pcl_ping_msg 以便同设备重建交换链后恢复。
+                bridge_osd::set_pcl_ping_observer(0u, nullptr);
+#endif
                 ffx::set_fg_frame_export_callback(nullptr);
                 ffx::set_overlay_fg_ui_callbacks(nullptr, nullptr);
                 ffx::set_external_d3d12_device(nullptr);

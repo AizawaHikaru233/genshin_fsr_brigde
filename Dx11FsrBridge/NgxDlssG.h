@@ -2387,6 +2387,12 @@ inline constexpr std::uint32_t clamp_presented_frames(std::uint32_t raw) noexcep
     return raw < 1u ? 1u : (raw > 6u ? 6u : raw);
 }
 
+// 2026-12-27（DLSS-G PCL Ping 握手）：Windows RegisterWindowMessageW 合法消息号范围 [0xC000, 0xFFFF]。
+inline constexpr bool is_valid_pcl_ping_message(std::uint32_t msg) noexcept
+{
+    return msg >= 0xC000u && msg <= 0xFFFFu;
+}
+
 // 2026-12-26（SDR RTV 16 槽指针缓存，对齐 D3D12SwapChainProxy）：
 // 纯逻辑、零 <array>/Win32/D3D 依赖，供运行期（NgxDlssG.cpp）与单测（NgxDlssGTest.cpp）共用。
 // 命中时跳过 on_sdr_om_set_render_targets() 中每帧的 ID3D11RenderTargetView::GetResource 调用。
@@ -2524,6 +2530,8 @@ bool is_active() noexcept;
 bool is_runtime_active() noexcept;
 bool is_upscaler_paused() noexcept;
 std::uint32_t last_presented_frames() noexcept;
+std::uint32_t pcl_ping_message() noexcept;
+void on_pcl_ping_message() noexcept;
 void set_upscaler_paused(bool paused) noexcept;
 // 2026-12-25（Reflex Boost 热切）：记录目标 Boost 模式并置脏，由建链或下一帧 Present 前安全下发。
 void set_reflex_boost(bool boost) noexcept;

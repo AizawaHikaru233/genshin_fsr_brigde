@@ -71,6 +71,11 @@ std::atomic_bool g_optiscaler_present { false };
 std::atomic_bool g_want_capture_mouse { false };
 std::atomic_bool g_cursor_unclipped { false };
 
+// 2026-12-27（DLSS-G PCL Ping 握手）：由 NgxDlssG 注入 statsWindowMessage 与无锁回调；
+// 仅在 WndProc 中做原子读并直调，零锁、零分配、零 Streamline 调用。
+std::atomic<UINT> g_pcl_ping_msg { 0u };
+std::atomic<void (*)() noexcept> g_pcl_ping_cb { nullptr };
+
 // ---- 受 g_mutex 保护的状态 ----
 // 2026-12-25（Fix 0xC000041D）：必须用 recursive_mutex。
 // ImGui_ImplWin32_WndProcHandler 在鼠标按下/松开时会调 ::SetCapture / ::ReleaseCapture，
@@ -859,6 +864,19 @@ LRESULT CALLBACK osd_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return orig_wp != nullptr ? CallWindowProcW(orig_wp, hwnd, msg, wp, lp)
                                   : DefWindowProcW(hwnd, msg, wp, lp);
     };
+
+    // 2026-12-27（DLSS-G PCL Ping 握手）：必须早于 g_enabled_fast 与重入深度早退，
+    // 保证 OSD 关闭或同步重入时仍能捕获 NVIDIA 延迟检测消息；检测后无条件透传。
+    if (!g_detached.load(std::memory_order_acquire))
+    {
+        const UINT ping_msg = g_pcl_ping_msg.load(std::memory_order_acquire);
+        if (ping_msg != 0u && msg == ping_msg)
+        {
+            const auto fn = g_pcl_ping_cb.load(std::memory_order_acquire);
+            if (fn != nullptr)
+                fn();
+        }
+    }
 
     if (!g_enabled_fast.load(std::memory_order_acquire) ||
         g_detached.load(std::memory_order_acquire))
@@ -2380,6 +2398,21 @@ void on_hwnd_seen(HWND hwnd) noexcept
     }
 }
 
+void set_pcl_ping_observer(UINT msg, void (*cb)() noexcept) noexcept
+{
+    // 2026-12-27（DLSS-G PCL Ping 握手）：发布顺序保证 WndProc 在看到非零 msg 时不会读到旧 cb；
+    // 清零时先清 msg 再清 cb，避免与窗口线程并发时调用正在失效的观察者。
+    if (msg == 0u || cb == nullptr)
+    {
+        g_pcl_ping_msg.store(0u, std::memory_order_release);
+        g_pcl_ping_cb.store(nullptr, std::memory_order_release);
+        return;
+    }
+    g_pcl_ping_msg.store(0u, std::memory_order_release);
+    g_pcl_ping_cb.store(cb, std::memory_order_release);
+    g_pcl_ping_msg.store(msg, std::memory_order_release);
+}
+
 void render_on_target(ID3D11DeviceContext *ctx,
                       ID3D11RenderTargetView *explicit_rtv,
                       ID3D11Texture2D *target_tex,
@@ -2458,6 +2491,9 @@ void on_swapchain_resize() noexcept
 
 void shutdown_on_detach(bool process_exiting) noexcept
 {
+    // 2026-12-27（DLSS-G PCL Ping 握手）：退出/卸载顶部无条件清零（纯原子操作，loader-lock 安全）。
+    g_pcl_ping_msg.store(0u, std::memory_order_release);
+    g_pcl_ping_cb.store(nullptr, std::memory_order_release);
     g_detached.store(true, std::memory_order_release);
     g_enabled_fast.store(false, std::memory_order_release);
     g_menu_visible.store(false, std::memory_order_release);

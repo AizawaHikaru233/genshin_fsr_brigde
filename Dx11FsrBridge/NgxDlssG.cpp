@@ -228,12 +228,17 @@ struct SlFeatureFns
     using PfnReflexSetOptions = sl::Result (*)(const sl::ReflexOptions &);
     using PfnReflexSleep = sl::Result (*)(const sl::FrameToken &);
     using PfnPCLSetMarker = sl::Result (*)(sl::PCLMarker, const sl::FrameToken &);
+    // 2026-12-27（DLSS-G PCL Ping 握手）：sl_pcl.h 中二者均非线程安全，仅在初始化路径调用。
+    using PfnPCLGetState = sl::Result (*)(sl::PCLState &);
+    using PfnPCLSetOptions = sl::Result (*)(const sl::PCLOptions &);
 
     PfnDLSSGSetOptions dlssg_set_options = nullptr;
     PfnDLSSGGetState dlssg_get_state = nullptr;
     PfnReflexSetOptions reflex_set_options = nullptr;
     PfnReflexSleep reflex_sleep = nullptr;
     PfnPCLSetMarker pcl_set_marker = nullptr;
+    PfnPCLGetState pcl_get_state = nullptr;
+    PfnPCLSetOptions pcl_set_options = nullptr;
 };
 
 // ============================================================================
@@ -260,6 +265,11 @@ std::atomic<std::uint32_t> g_dilate_mv_packed { kDilateMvAutoPacked };
 // 2026-12-25（OSD/FPS 浮窗 FG 呈现帧率检测）：缓存最近一次有效 3D FG 呈现倍率（钳制到 [1, 6]），
 // 热路径仅做一次无锁原子读，不在 Present 上增加 slDLSSGGetState 调用。
 std::atomic<std::uint32_t> g_last_presented_frames { 1u };
+// 2026-12-27（DLSS-G PCL Ping 握手）：WndProc 收到 statsWindowMessage 后仅置 pending 原子位，
+// 由持有 g_pcl_mutex（且不持 g_control_mutex）的渲染/呈现线程安全发射 ePCLatencyPing。
+std::atomic<std::uint32_t> g_pcl_ping_msg { 0u };
+std::atomic<bool> g_pcl_ping_pending { false };
+std::atomic<std::uint64_t> g_pcl_ping_rx_count { 0u };
 
 // 2026-12-20（Stage B，双锁无嵌套纪律）：
 //   - g_pre_overlay_mutex 是叶子锁：只保护纯内存 HUDLess 缓存，持有期间不调 PoolExportFn、
@@ -1116,6 +1126,7 @@ void clear_primed_state_locked() noexcept
     ++g_prime_epoch;
     g_primed_token = nullptr;
     g_render_submit_pending.store(false, std::memory_order_release);
+    g_pcl_ping_pending.store(false, std::memory_order_release);
     g_frame_sm.clear_primed_flags();
 }
 
@@ -1486,6 +1497,87 @@ __declspec(noinline) static sl::Result se_sl_pcl_set_marker(
     {
         return sl::Result::eErrorExceptionHandler;
     }
+}
+
+__declspec(noinline) static sl::Result se_sl_pcl_get_state(
+    SlFeatureFns::PfnPCLGetState fn, sl::PCLState *state) noexcept
+{
+    if (fn == nullptr || state == nullptr)
+        return sl::Result::eErrorMissingInputParameter;
+    __try
+    {
+        return fn(*state);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return sl::Result::eErrorExceptionHandler;
+    }
+}
+
+__declspec(noinline) static sl::Result se_sl_pcl_set_options(
+    SlFeatureFns::PfnPCLSetOptions fn, const sl::PCLOptions *opts) noexcept
+{
+    if (fn == nullptr || opts == nullptr)
+        return sl::Result::eErrorMissingInputParameter;
+    __try
+    {
+        return fn(*opts);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return sl::Result::eErrorExceptionHandler;
+    }
+}
+
+// 2026-12-27（DLSS-G PCL Ping 握手）：slPCLSetOptions / slPCLGetState 非线程安全，
+// 仅在 init_streamline_swapchain() 初始化路径调用；低频路径不用 LOG_ONCE 以反映换设备重绑变化。
+void configure_sl_pcl_ping() noexcept
+{
+    g_pcl_ping_msg.store(0u, std::memory_order_release);
+    g_pcl_ping_pending.store(false, std::memory_order_release);
+    if (g_feature_fns.pcl_set_options == nullptr || g_feature_fns.pcl_get_state == nullptr)
+    {
+        log_msg(2, "ngx_dlssg pcl_ping_unavailable reason=fn_missing");
+        return;
+    }
+    sl::PCLOptions opt {};
+    opt.virtualKey = sl::PCLHotKey::eUsePingMessage;
+    opt.idThread = 0u;
+    const sl::Result r_opt = se_sl_pcl_set_options(g_feature_fns.pcl_set_options, &opt);
+    if (r_opt != sl::Result::eOk)
+    {
+        log_msg(2, "ngx_dlssg pcl_ping_unavailable step=set_options res=" +
+                       std::to_string(static_cast<int>(r_opt)) + " msg=0");
+        return;
+    }
+    sl::PCLState state {};
+    state.statsWindowMessage = 0u;
+    const sl::Result r_st = se_sl_pcl_get_state(g_feature_fns.pcl_get_state, &state);
+    if (r_st != sl::Result::eOk || !is_valid_pcl_ping_message(state.statsWindowMessage))
+    {
+        log_msg(2, "ngx_dlssg pcl_ping_unavailable step=get_state res=" +
+                       std::to_string(static_cast<int>(r_st)) +
+                       " msg=" + std::to_string(state.statsWindowMessage));
+        return;
+    }
+    g_pcl_ping_msg.store(state.statsWindowMessage, std::memory_order_release);
+    log_msg(3, "ngx_dlssg pcl_ping_ready msg=" + std::to_string(state.statsWindowMessage));
+}
+
+// 2026-12-27（DLSS-G PCL Ping 握手）：调用前提为已持有 g_pcl_mutex 且未持有 g_control_mutex。
+void emit_pending_pcl_ping_under_pcl_mutex(sl::FrameToken *ft) noexcept
+{
+    if (ft == nullptr || g_feature_fns.pcl_set_marker == nullptr)
+        return;
+    if (!g_pcl_ping_pending.exchange(false, std::memory_order_acq_rel))
+        return;
+    const sl::Result r = se_sl_pcl_set_marker(
+        g_feature_fns.pcl_set_marker, sl::PCLMarker::ePCLatencyPing, ft);
+    const std::uint64_t rx = g_pcl_ping_rx_count.load(std::memory_order_relaxed);
+    NGX_DLSSG_LOG_ONCE(r == sl::Result::eOk ? 3 : 2, dlssg_pcl_ping_emitted,
+                       std::string("ngx_dlssg pcl_ping_emitted res=") +
+                           std::to_string(static_cast<int>(r)) +
+                           " rx=" + std::to_string(rx));
 }
 
 // 升级后的 D3D12 代理设备/工厂属于 Streamline 外部代码，COM 调用同样做 SEH 保护。
@@ -2047,6 +2139,24 @@ bool resolve_feature_functions()
     if (!lookup(sl::kFeaturePCL, "slPCLSetMarker", &fn))
         return false;
     g_feature_fns.pcl_set_marker = reinterpret_cast<SlFeatureFns::PfnPCLSetMarker>(fn);
+    // 2026-12-27（DLSS-G PCL Ping 握手）：可选查找 slPCLGetState / slPCLSetOptions；
+    // 缺失时不导致 resolve_feature_functions() 失败，避免旧版 sl.pcl.dll 退化。
+    g_feature_fns.pcl_get_state = nullptr;
+    g_feature_fns.pcl_set_options = nullptr;
+    fn = nullptr;
+    if (se_sl_get_feature_function(g_core.get_feature_function, sl::kFeaturePCL,
+                                   "slPCLGetState", &fn) == sl::Result::eOk &&
+        fn != nullptr)
+    {
+        g_feature_fns.pcl_get_state = reinterpret_cast<SlFeatureFns::PfnPCLGetState>(fn);
+    }
+    fn = nullptr;
+    if (se_sl_get_feature_function(g_core.get_feature_function, sl::kFeaturePCL,
+                                   "slPCLSetOptions", &fn) == sl::Result::eOk &&
+        fn != nullptr)
+    {
+        g_feature_fns.pcl_set_options = reinterpret_cast<SlFeatureFns::PfnPCLSetOptions>(fn);
+    }
     return true;
 }
 
@@ -6432,6 +6542,8 @@ void best_effort_options_off() noexcept
 
 void latch_disabled(const char *reason, int res) noexcept
 {
+    g_pcl_ping_msg.store(0u, std::memory_order_release);
+    g_pcl_ping_pending.store(false, std::memory_order_release);
     g_ui_capture_armed.store(false, std::memory_order_release);
     reset_sdr_uialpha_state(false);
     bool newly = false;
@@ -6533,6 +6645,22 @@ std::uint32_t last_presented_frames() noexcept
     if (!dlssg_submission_allowed())
         return 1u;
     return clamp_presented_frames(g_last_presented_frames.load(std::memory_order_acquire));
+}
+
+std::uint32_t pcl_ping_message() noexcept
+{
+    return g_pcl_ping_msg.load(std::memory_order_acquire);
+}
+
+void on_pcl_ping_message() noexcept
+{
+    // 2026-12-27（DLSS-G PCL Ping 握手）：WndProc 热路径仅做无锁原子写，零锁、零日志、零 Streamline 调用。
+    if (!g_active.load(std::memory_order_acquire) ||
+        g_disabled.load(std::memory_order_acquire) ||
+        g_exiting.load(std::memory_order_acquire))
+        return;
+    g_pcl_ping_pending.store(true, std::memory_order_release);
+    g_pcl_ping_rx_count.fetch_add(1u, std::memory_order_relaxed);
 }
 
 void set_upscaler_paused(bool paused) noexcept
@@ -6842,6 +6970,8 @@ bool init_streamline_swapchain(void *native_factory, void *native_d12, const voi
         g_sl_d3d_device.store(native_d12, std::memory_order_release);
         g_sl_features_ready.store(false, std::memory_order_release);
         g_applied_reflex_boost.store(false, std::memory_order_release);
+        g_pcl_ping_msg.store(0u, std::memory_order_release);
+        g_pcl_ping_pending.store(false, std::memory_order_release);
         // 2026-12-21（P5）：D3D 设备重绑 → 选项缓存与采样门控全量失效（不持叶子锁）。
         {
             std::lock_guard<std::mutex> lock(g_control_mutex);
@@ -6859,6 +6989,7 @@ bool init_streamline_swapchain(void *native_factory, void *native_d12, const voi
         (void)g_reflex_opts_dirty.exchange(false, std::memory_order_acq_rel);
         const bool boost = g_reflex_boost.load(std::memory_order_acquire);
         (void)apply_sl_reflex_options(boost, "reflex_opts");
+        configure_sl_pcl_ping();
         g_sl_features_ready.store(true, std::memory_order_release);
     }
 
@@ -7694,7 +7825,9 @@ void on_upscale_submit(const void *input, void *context) noexcept
 
     // slPCLSetMarker：仅发射状态机要求的 markers（预热且已由 RT 绑定发过 1,2 时 pcl_count==0）。
     // 2026-12-27（R2 MINOR #3）：持 g_pcl_mutex -> g_control_mutex 复核仍为同一活跃帧后，仅持 g_pcl_mutex 发射。
-    if (submit_act.pcl_count > 0u && g_feature_fns.pcl_set_marker != nullptr)
+    if ((submit_act.pcl_count > 0u ||
+         g_pcl_ping_pending.load(std::memory_order_acquire)) &&
+        ft != nullptr && g_feature_fns.pcl_set_marker != nullptr)
     {
         std::lock_guard<std::mutex> pcl_lock(g_pcl_mutex);
         bool ok_to_emit = false;
@@ -7723,6 +7856,8 @@ void on_upscale_submit(const void *input, void *context) noexcept
                                    std::string("ngx_dlssg pcl_submit_failed res=") +
                                        std::to_string(static_cast<int>(first_bad)));
             }
+            // 2026-12-27（DLSS-G PCL Ping 握手）：置于循环之后，避免未预热 [0,1,2] 产生 8->0 反序。
+            emit_pending_pcl_ping_under_pcl_mutex(ft);
         }
     }
 }
@@ -9237,7 +9372,9 @@ void on_present_pre(void *proxy_swapchain) noexcept
             }
         }
 
-        if (act.pcl_count > 0u && ft != nullptr && g_feature_fns.pcl_set_marker != nullptr)
+        if ((act.pcl_count > 0u ||
+             g_pcl_ping_pending.load(std::memory_order_acquire)) &&
+            ft != nullptr && g_feature_fns.pcl_set_marker != nullptr)
         {
             std::lock_guard<std::mutex> pcl_lock(g_pcl_mutex);
             bool ok_to_emit = false;
@@ -9250,11 +9387,21 @@ void on_present_pre(void *proxy_swapchain) noexcept
             }
             if (ok_to_emit)
             {
+                // 2026-12-27（DLSS-G PCL Ping 握手）：在 ePresentStart 之前发射 pending ping；
+                // 若循环内不含 ePresentStart，则在循环后兜底发射一次。
+                bool ping_emitted_in_loop = false;
                 for (std::size_t i = 0; i < act.pcl_count; ++i)
                 {
-                    (void)se_sl_pcl_set_marker(g_feature_fns.pcl_set_marker,
-                                               static_cast<sl::PCLMarker>(act.pcl_markers[i]), ft);
+                    const auto mk = static_cast<sl::PCLMarker>(act.pcl_markers[i]);
+                    if (!ping_emitted_in_loop && mk == sl::PCLMarker::ePresentStart)
+                    {
+                        emit_pending_pcl_ping_under_pcl_mutex(ft);
+                        ping_emitted_in_loop = true;
+                    }
+                    (void)se_sl_pcl_set_marker(g_feature_fns.pcl_set_marker, mk, ft);
                 }
+                if (!ping_emitted_in_loop)
+                    emit_pending_pcl_ping_under_pcl_mutex(ft);
             }
         }
     }
@@ -9661,6 +9808,8 @@ void on_present_pre(void *proxy_swapchain) noexcept
             }
             if (ok_to_emit)
             {
+                // 2026-12-27（DLSS-G PCL Ping 握手）：3D 帧在 ePresentStart 之前发射 pending ping。
+                emit_pending_pcl_ping_under_pcl_mutex(ft);
                 for (std::size_t i = 0; i < act.pcl_count; ++i)
                 {
                     (void)se_sl_pcl_set_marker(g_feature_fns.pcl_set_marker,
@@ -10006,6 +10155,7 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
                     }
                     // 2026-12-27（R1 MAJOR #1）：二次 epoch 复核，防止发 eSimulationStart 期间
                     // 并发 suspend/destroy/swapchain 重建引起 ABA 污染。
+                    bool committed = false;
                     {
                         std::lock_guard<std::mutex> lock(g_control_mutex);
                         if (can_commit_prime())
@@ -10018,9 +10168,14 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
                                                           std::memory_order_release);
                                 g_render_submit_pending.store(true,
                                                               std::memory_order_release);
+                                committed = true;
                             }
                         }
                     }
+                    // 2026-12-27（DLSS-G PCL Ping 握手）：仅在 sim_ok && committed 后发射，
+                    // 避免把 pending ping 消耗在失败或废弃的 next_ft 上。
+                    if (sim_ok && committed)
+                        emit_pending_pcl_ping_under_pcl_mutex(next_ft);
                 }
             }
             else
@@ -10129,23 +10284,29 @@ void on_render_submit_start() noexcept
         act = g_frame_sm.on_render_submit_start();
         ft = g_primed_token;
     }
-    if (!act.emit || act.pcl_count == 0u || ft == nullptr || g_feature_fns.pcl_set_marker == nullptr)
+    if (ft == nullptr || g_feature_fns.pcl_set_marker == nullptr)
         return;
-    sl::Result first_bad = sl::Result::eOk;
-    for (std::size_t i = 0; i < act.pcl_count; ++i)
+    if (act.emit && act.pcl_count > 0u)
     {
-        const sl::Result m = se_sl_pcl_set_marker(
-            g_feature_fns.pcl_set_marker,
-            static_cast<sl::PCLMarker>(act.pcl_markers[i]), ft);
-        if (m != sl::Result::eOk && first_bad == sl::Result::eOk)
-            first_bad = m;
+        sl::Result first_bad = sl::Result::eOk;
+        for (std::size_t i = 0; i < act.pcl_count; ++i)
+        {
+            const sl::Result m = se_sl_pcl_set_marker(
+                g_feature_fns.pcl_set_marker,
+                static_cast<sl::PCLMarker>(act.pcl_markers[i]), ft);
+            if (m != sl::Result::eOk && first_bad == sl::Result::eOk)
+                first_bad = m;
+        }
+        if (first_bad != sl::Result::eOk)
+        {
+            NGX_DLSSG_LOG_ONCE(2, dlssg_pcl_render_submit_failed,
+                               std::string("ngx_dlssg pcl_submit_failed res=") +
+                                   std::to_string(static_cast<int>(first_bad)));
+        }
     }
-    if (first_bad != sl::Result::eOk)
-    {
-        NGX_DLSSG_LOG_ONCE(2, dlssg_pcl_render_submit_failed,
-                           std::string("ngx_dlssg pcl_submit_failed res=") +
-                               std::to_string(static_cast<int>(first_bad)));
-    }
+    // 2026-12-27（DLSS-G PCL Ping 握手）：置于循环之后避免 8->0 反序；
+    // 即使 !act.emit 或 pcl_count==0，只要 token 有效也消费 pending ping。
+    emit_pending_pcl_ping_under_pcl_mutex(ft);
 }
 
 void on_suspend_pre(const char *reason) noexcept
@@ -10383,6 +10544,8 @@ void detach_on_process_exit() noexcept
     g_did_cloth_repair_this_frame.store(false, std::memory_order_release);
     g_render_submit_pending.store(false, std::memory_order_release);
     g_present_thread_id.store(0u, std::memory_order_release);
+    g_pcl_ping_msg.store(0u, std::memory_order_release);
+    g_pcl_ping_pending.store(false, std::memory_order_release);
 
     // 2026-12-20（loader-lock 纪律）：只 try_lock + Detach() 全部 ComPtr，不调 slShutdown /
     // FreeLibrary / 不阻塞等待任何锁；2026-12-27：绝不触碰 g_pcl_mutex。
@@ -10581,6 +10744,8 @@ void shutdown_streamline_before_exit() noexcept
     g_sdr_ui_extract_skip.store(false, std::memory_order_release);
     g_sl_features_ready.store(false, std::memory_order_release);
     g_sl_d3d_device.store(nullptr, std::memory_order_release);
+    g_pcl_ping_msg.store(0u, std::memory_order_release);
+    g_pcl_ping_pending.store(false, std::memory_order_release);
     // 2026-12-21（P5）：Streamline 关停等价于 slFreeResources / slSetFeatureLoaded(false)，
     // 缓存与采样门控一并失效（此刻已无叶子锁持有）。
     {

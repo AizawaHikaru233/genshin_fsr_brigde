@@ -3589,6 +3589,24 @@ void test_sdr_rtv_bb_cache()
     CHECK(cache.lookup(bb_a, bb_rtv1) == Lookup::Miss);
 }
 
+// 2026-12-27（DLSS-G PCL Ping 握手）：Windows RegisterWindowMessageW 合法消息号边界校验。
+void test_pcl_ping_message_validation()
+{
+    using namespace ngx_dlssg;
+
+    CHECK(!is_valid_pcl_ping_message(0u));
+    CHECK(!is_valid_pcl_ping_message(0x000Fu));
+    CHECK(!is_valid_pcl_ping_message(0x0400u));
+    CHECK(!is_valid_pcl_ping_message(0x7FFFu));
+    CHECK(!is_valid_pcl_ping_message(0x8000u));
+    CHECK(!is_valid_pcl_ping_message(0xBFFFu));
+    CHECK(is_valid_pcl_ping_message(0xC000u));
+    CHECK(is_valid_pcl_ping_message(0xC123u));
+    CHECK(is_valid_pcl_ping_message(0xFFFFu));
+    CHECK(!is_valid_pcl_ping_message(0x10000u));
+    CHECK(!is_valid_pcl_ping_message(0xFFFFFFFFu));
+}
+
 } // namespace
 
 int main()
@@ -3622,6 +3640,7 @@ int main()
     test_dlssg_should_submit_frame();
     test_clamp_presented_frames();
     test_sdr_rtv_bb_cache();
+    test_pcl_ping_message_validation();
 
     std::printf("NgxDlssGTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
