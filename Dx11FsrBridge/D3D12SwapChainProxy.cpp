@@ -2016,6 +2016,10 @@ MrtOut main(float4 pos : SV_Position)
                 m_cb = callbacks;
                 m_streamline_mode = (callbacks.streamline.create_swapchain != nullptr);
                 m_ffx_fg_mode = false;
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                // 2026-12-27（修复 FFX FG 版本保存后重启回退 4.0.2）：启动期继承 INI 中的目标版本。
+                m_fg_target_version = callbacks.fg_target_version;
+#endif
 
                 // 2026-12-20（Stage B，SDS §3.2）：Phase 1 锁外完成 D3D11/D3D12 设备准备与
                 // Streamline 升级建链（回调可能重入 DXGI 工厂钩子或做文件/模块初始化，不能持 m_mutex）。
