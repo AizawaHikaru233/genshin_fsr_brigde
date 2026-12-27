@@ -18,6 +18,7 @@
 #include <dxgi1_4.h>
 #include <dxgi1_5.h>
 #include <wrl/client.h>
+#include <detours.h>
 
 // 2026-12-20（Stage B）：Streamline 头仅由本 TU（且仅 NGX+DLSSG=ON 构型）引入；
 // 不链接任何 Streamline .lib，全部 API 在运行期动态绑定。
@@ -253,6 +254,22 @@ std::atomic<bool> g_pool_share_failed { false };
 // 并按帧记录本帧 DLSS-G 是否实际处于激活提交态，供 Present 侧按需钳制 sync_interval=0。
 std::atomic<bool> g_vsync_unsupported_for_fg { false };
 std::atomic<bool> g_cur_frame_fg_active { false };
+
+// 2026-12-27（DLSS-G 帧生成渲染预设）：默认 0 不挂载任何 NVAPI 钩子；
+// 非 0（1=A / 2=B / 3=C）时在 slInit 前挂载 nvapi64.dll!nvapi_QueryInterface，
+// 拦截 NvAPI_DRS_GetSetting(0x73BF8338) 覆写 0x10E41DF1。
+std::atomic<int> g_dlssg_render_preset { 0 };
+std::mutex g_nvapi_drs_hook_mutex;
+using PfnNvApiQueryInterface = void *(__cdecl *)(unsigned int id);
+using PfnNvApiDrsGetSetting = int(__cdecl *)(void *hSession, void *hProfile,
+                                             std::uint32_t setting_id, void *pSetting);
+constexpr int kNvApiOk = 0;
+constexpr int kNvApiSettingNotFound = -160;
+PfnNvApiQueryInterface g_orig_nvapi_qi = nullptr;
+bool g_nvapi_drs_hook_attached = false;
+std::atomic<PfnNvApiDrsGetSetting> g_orig_nvapi_drs_get_setting { nullptr };
+std::atomic<bool> g_nvapi_drs_hook_active { false };
+std::atomic<bool> g_nvapi_drs_override_logged { false };
 // 2026-12-25（OSD 超分后端热切协同）：
 // g_user_fg_enabled 与 g_mfg_config.mode != Off 同步，g_upscaler_paused 表示当前超分后端非 NGX；
 // 热路径仅读原子，避免持锁判据。
@@ -1924,6 +1941,153 @@ bool stage_ascii_interposer_for_optiscaler(const std::wstring &src_path,
     return false;
 }
 
+// 2026-12-27（DLSS-G 帧生成渲染预设）：SEH 保护 NVAPI DRS 结构体覆写，避免跨 DLL 异常崩溃。
+__declspec(noinline) static bool se_apply_drs_preset_override(
+    std::uint32_t setting_id, void *pSetting, int desired_preset) noexcept
+{
+    __try
+    {
+        return apply_drs_dlssg_preset_override(
+            setting_id, static_cast<NvDrsSettingV1 *>(pSetting), desired_preset);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+int __cdecl hooked_nvapi_drs_get_setting(void *hSession, void *hProfile,
+                                         std::uint32_t setting_id, void *pSetting)
+{
+    const PfnNvApiDrsGetSetting orig =
+        g_orig_nvapi_drs_get_setting.load(std::memory_order_acquire);
+    if (orig == nullptr)
+        return -1;
+    const int orig_res = orig(hSession, hProfile, setting_id, pSetting);
+    if (!g_nvapi_drs_hook_active.load(std::memory_order_acquire))
+        return orig_res;
+    if (orig_res != kNvApiOk && orig_res != kNvApiSettingNotFound)
+        return orig_res;
+    const int preset = g_dlssg_render_preset.load(std::memory_order_acquire);
+    if (setting_id == kDrsIdDlssFgRenderPreset && preset >= 1 && preset <= kDlssgRenderPresetMax &&
+        pSetting != nullptr)
+    {
+        if (se_apply_drs_preset_override(setting_id, pSetting, preset))
+        {
+            if (!g_nvapi_drs_override_logged.exchange(true, std::memory_order_acq_rel))
+            {
+                log_msg(2, std::string("ngx_dlssg drs_preset_override id=0x10E41DF1 preset=") +
+                               std::to_string(preset) + "(" + render_preset_label(preset) +
+                               ") orig_res=" + std::to_string(orig_res));
+            }
+            return kNvApiOk;
+        }
+    }
+    return orig_res;
+}
+
+void *__cdecl hooked_nvapi_qi(unsigned int id)
+{
+    const PfnNvApiQueryInterface orig = g_orig_nvapi_qi;
+    void *ret = (orig != nullptr) ? orig(id) : nullptr;
+    if (id == kNvApiIdDrsGetSetting && ret != nullptr &&
+        g_nvapi_drs_hook_active.load(std::memory_order_acquire))
+    {
+        if (ret != reinterpret_cast<void *>(&hooked_nvapi_drs_get_setting))
+            g_orig_nvapi_drs_get_setting.store(reinterpret_cast<PfnNvApiDrsGetSetting>(ret),
+                                               std::memory_order_release);
+        return reinterpret_cast<void *>(&hooked_nvapi_drs_get_setting);
+    }
+    return ret;
+}
+
+void install_nvapi_drs_preset_hook() noexcept
+{
+    const int preset = g_dlssg_render_preset.load(std::memory_order_acquire);
+    if (preset == 0)
+        return;
+    std::lock_guard<std::mutex> lock(g_nvapi_drs_hook_mutex);
+    if (g_nvapi_drs_hook_attached)
+        return;
+    bool owned_mod = false;
+    HMODULE mod = GetModuleHandleW(L"nvapi64.dll");
+    if (mod == nullptr)
+    {
+        mod = LoadLibraryW(L"nvapi64.dll");
+        owned_mod = (mod != nullptr);
+    }
+    if (mod == nullptr)
+    {
+        log_msg(2, "ngx_dlssg drs_preset_hook skipped reason=nvapi64_missing");
+        return;
+    }
+    FARPROC proc = GetProcAddress(mod, "nvapi_QueryInterface");
+    if (proc == nullptr)
+    {
+        if (owned_mod)
+            FreeLibrary(mod);
+        log_msg(2, "ngx_dlssg drs_preset_hook skipped reason=qi_missing");
+        return;
+    }
+    // 2026-12-27（复审修复 MAJOR-1）：必须在 DetourTransactionBegin() 前赋值 g_orig_nvapi_qi
+    // 并直接传其地址给 DetourAttach，避免提交后写回前其它线程进钩子读到 nullptr。
+    g_orig_nvapi_qi = reinterpret_cast<PfnNvApiQueryInterface>(proc);
+    LONG status = DetourTransactionBegin();
+    if (status == NO_ERROR)
+        status = DetourUpdateThread(GetCurrentThread());
+    if (status == NO_ERROR)
+    {
+        status = DetourAttach(reinterpret_cast<PVOID *>(&g_orig_nvapi_qi),
+                              reinterpret_cast<PVOID>(&hooked_nvapi_qi));
+    }
+    if (status == NO_ERROR)
+        status = DetourTransactionCommit();
+    else
+        (void)DetourTransactionAbort();
+
+    if (status == NO_ERROR)
+    {
+        g_nvapi_drs_hook_attached = true;
+        g_nvapi_drs_hook_active.store(true, std::memory_order_release);
+        log_msg(2, std::string("ngx_dlssg drs_preset_hook installed=1 preset=") +
+                       std::to_string(preset) + "(" + render_preset_label(preset) + ")");
+    }
+    else
+    {
+        g_orig_nvapi_qi = nullptr;
+        if (owned_mod)
+            FreeLibrary(mod);
+        log_msg(2, "ngx_dlssg drs_preset_hook install_failed status=" + std::to_string(status));
+    }
+}
+
+void uninstall_nvapi_drs_preset_hook(bool process_exiting) noexcept
+{
+    g_nvapi_drs_hook_active.store(false, std::memory_order_release);
+    if (process_exiting)
+        return;
+    std::unique_lock<std::mutex> lock(g_nvapi_drs_hook_mutex, std::try_to_lock);
+    if (!lock.owns_lock() || !g_nvapi_drs_hook_attached || g_orig_nvapi_qi == nullptr)
+        return;
+    LONG status = DetourTransactionBegin();
+    if (status == NO_ERROR)
+        status = DetourUpdateThread(GetCurrentThread());
+    if (status == NO_ERROR)
+    {
+        status = DetourDetach(reinterpret_cast<PVOID *>(&g_orig_nvapi_qi),
+                              reinterpret_cast<PVOID>(&hooked_nvapi_qi));
+    }
+    if (status == NO_ERROR)
+        status = DetourTransactionCommit();
+    else
+        (void)DetourTransactionAbort();
+    if (status == NO_ERROR)
+    {
+        g_nvapi_drs_hook_attached = false;
+        g_orig_nvapi_qi = nullptr;
+    }
+}
+
 void init_streamline_once()
 {
     std::wstring dir;
@@ -2081,9 +2245,14 @@ void init_streamline_once()
     prefs.applicationId = kDefaultNgxAppId;
     prefs.renderAPI = sl::RenderAPI::eD3D12;
 
+    // 2026-12-27（DLSS-G 帧生成渲染预设）：若用户显式选择 A/B/C，必须在 slInit 加载 nvngx_dlssg.dll 前
+    // 挂好 NVAPI DRS 钩子（nvngx_dlssg.dll 仅在加载后首次读 DRS 键 0x10E41DF1）。
+    install_nvapi_drs_preset_hook();
+
     const sl::Result res = se_sl_init(g_core.init, &prefs, sl::kSDKVersion);
     if (res != sl::Result::eOk)
     {
+        uninstall_nvapi_drs_preset_hook(false);
         log_msg(1, "ngx_dlssg init_failed step=slInit res=" +
                        std::to_string(static_cast<int>(res)));
         FreeLibrary(mod);
@@ -10662,6 +10831,7 @@ void on_destroy() noexcept
 
 void detach_on_process_exit() noexcept
 {
+    uninstall_nvapi_drs_preset_hook(true);
     g_exiting.store(true, std::memory_order_release);
     g_active.store(false, std::memory_order_release);
     g_cur_frame_fg_active.store(false, std::memory_order_release);
@@ -10842,8 +11012,19 @@ void detach_on_process_exit() noexcept
     }
 }
 
+void set_render_preset(int preset) noexcept
+{
+    g_dlssg_render_preset.store(sanitize_render_preset(preset), std::memory_order_release);
+}
+
+int render_preset() noexcept
+{
+    return g_dlssg_render_preset.load(std::memory_order_acquire);
+}
+
 void shutdown() noexcept
 {
+    uninstall_nvapi_drs_preset_hook(false);
     detach_on_process_exit();
 }
 
@@ -10892,6 +11073,7 @@ void shutdown_streamline_before_exit() noexcept
     if (g_core.shutdown == nullptr)
         return;
     const sl::Result r = se_sl_shutdown(g_core.shutdown);
+    g_nvapi_drs_hook_active.store(false, std::memory_order_release);
     log_msg(r == sl::Result::eOk ? 3 : 2,
             "ngx_dlssg sl_shutdown_before_exit res=" +
                 std::to_string(static_cast<int>(r)));

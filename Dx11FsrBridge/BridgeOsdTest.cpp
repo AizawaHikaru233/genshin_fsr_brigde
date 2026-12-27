@@ -397,6 +397,32 @@ int main()
     test_low_latency_hot_switch();
     test_optiscaler_manages_dlssg_mode();
     test_ngx_dlssg_dynamic_fps_preservation();
+
+    // 2026-12-27（DLSS-G 帧生成渲染预设）：OSD 脏态、重启提示、钳制与 INI 往返测试。
+    {
+        EditableConfig base {};
+        EditableConfig cur = base;
+        CHECK(!has_any_changes(base, cur));
+        CHECK(!has_restart_changes(base, cur, true, true, true));
+
+        cur.ngx_dlssg_render_preset = 2;
+        CHECK(has_any_changes(base, cur));
+        CHECK(has_restart_changes(base, cur, true, true, true));
+        const auto edits_b = build_ini_edits(cur, &base);
+        CHECK(edits_b.size() == 1);
+        CHECK(edits_b[0].section == "Dx11FsrBridge" &&
+              edits_b[0].key == "NgxDlssgRenderPreset" &&
+              edits_b[0].value == "2");
+
+        const std::string ini_in = "[Dx11FsrBridge]\r\nNgxDlssgMode=2x\r\nNgxDlssgRenderPreset=0\r\n";
+        const std::string ini_out = update_ini_text(ini_in, edits_b);
+        CHECK(ini_out.find("NgxDlssgRenderPreset=2\r\n") != std::string::npos);
+
+        cur.ngx_dlssg_render_preset = 99;
+        const auto edits_oob = build_ini_edits(cur, &base);
+        CHECK(edits_oob.size() == 1 && edits_oob[0].value == "3");
+    }
+
     std::printf("BridgeOsdTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

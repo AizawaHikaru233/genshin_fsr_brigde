@@ -199,6 +199,131 @@ inline ModeParseResult parse_mode(const wchar_t *buf, std::size_t count, std::si
     return result;
 }
 
+// ---- 2026-12-27（DLSS-G 帧生成渲染预设）：纯逻辑解析与 NVAPI DRS 覆写 ----
+// 实机 nvngx_dlssg.dll 310.9.16.0 反汇编证据：
+//   - DLSSGDRSKeys::ReadValuesFromDRSImpl 一次性经 NvAPI_DRS_GetSetting(0x73BF8338)
+//     读取 DRS 键 0x10E41DF1（NVDRS_SETTING_V1，sizeof=0x3020，version=0x00013020，
+//     settingLocation=+0x100C，u32CurrentValue=+0x201C）；
+//   - EndpointConfiguration::ApplyRenderPreset 支持 0=跟随驱动 / 1=A(关 UI 重组) /
+//     2=B(开 UI 重组) / 3=C(FG Lite 高性能轻量模式)。
+inline constexpr std::uint32_t kNvApiIdDrsGetSetting = 0x73BF8338u;
+inline constexpr std::uint32_t kDrsIdDlssFgRenderPreset = 0x10E41DF1u;
+inline constexpr std::uint32_t kNvDrsSettingV1Version = 0x00013020u;
+inline constexpr int kDlssgRenderPresetMin = 0;
+inline constexpr int kDlssgRenderPresetMax = 3;
+
+struct RenderPresetParseResult
+{
+    int preset = 0;
+    bool invalid = false;
+};
+
+inline constexpr int sanitize_render_preset(int v) noexcept
+{
+    return (v >= kDlssgRenderPresetMin && v <= kDlssgRenderPresetMax) ? v : 0;
+}
+
+inline constexpr const char *render_preset_label(int preset) noexcept
+{
+    switch (preset)
+    {
+    case 1: return "A";
+    case 2: return "B";
+    case 3: return "C";
+    default: return "default";
+    }
+}
+
+inline RenderPresetParseResult parse_render_preset(const wchar_t *buf, std::size_t count,
+                                                   std::size_t buf_cap) noexcept
+{
+    RenderPresetParseResult result {};
+    if (buf == nullptr || (buf_cap > 0 && count >= buf_cap - 1))
+    {
+        result.invalid = true;
+        return result;
+    }
+    std::size_t begin = 0;
+    std::size_t end = count;
+    while (begin < end && (buf[begin] == L' ' || buf[begin] == L'\t'))
+        ++begin;
+    while (end > begin && (buf[end - 1] == L' ' || buf[end - 1] == L'\t'))
+        --end;
+    const std::size_t len = end - begin;
+    if (len == 0)
+    {
+        result.invalid = true;
+        return result;
+    }
+
+    auto ieq = [&](const char *lit) noexcept -> bool
+    {
+        std::size_t i = 0;
+        while (lit[i] != '\0')
+        {
+            if (i >= len)
+                return false;
+            wchar_t ch = buf[begin + i];
+            if (ch >= L'A' && ch <= L'Z')
+                ch = static_cast<wchar_t>(ch - L'A' + L'a');
+            if (ch != static_cast<wchar_t>(static_cast<unsigned char>(lit[i])))
+                return false;
+            ++i;
+        }
+        return i == len;
+    };
+
+    if (ieq("0") || ieq("default") || ieq("off"))
+        return { 0, false };
+    if (ieq("1") || ieq("a") || ieq("preset_a") || ieq("preseta"))
+        return { 1, false };
+    if (ieq("2") || ieq("b") || ieq("preset_b") || ieq("presetb"))
+        return { 2, false };
+    if (ieq("3") || ieq("c") || ieq("preset_c") || ieq("presetc"))
+        return { 3, false };
+
+    result.invalid = true;
+    return result;
+}
+
+struct NvDrsSettingV1
+{
+    std::uint32_t version = 0u;
+    std::uint16_t setting_name[2048] {};
+    std::uint32_t setting_id = 0u;
+    std::uint32_t setting_type = 0u;
+    std::uint32_t setting_location = 0u;
+    std::uint32_t is_current_predefined = 0u;
+    std::uint32_t is_predefined_valid = 0u;
+    std::uint8_t predefined_raw[0x1004] {};
+    std::uint32_t u32_current_value = 0u;
+    std::uint8_t current_tail[0x1000] {};
+};
+
+static_assert(sizeof(NvDrsSettingV1) == 0x3020u, "NVDRS_SETTING_V1 size mismatch");
+static_assert(offsetof(NvDrsSettingV1, setting_location) == 0x100Cu,
+              "NVDRS_SETTING_V1::settingLocation offset mismatch");
+static_assert(offsetof(NvDrsSettingV1, u32_current_value) == 0x201Cu,
+              "NVDRS_SETTING_V1::u32CurrentValue offset mismatch");
+
+inline bool apply_drs_dlssg_preset_override(std::uint32_t setting_id,
+                                            NvDrsSettingV1 *setting,
+                                            int desired_preset) noexcept
+{
+    if (setting_id != kDrsIdDlssFgRenderPreset || setting == nullptr)
+        return false;
+    if (setting->version != kNvDrsSettingV1Version)
+        return false;
+    if (desired_preset < 1 || desired_preset > kDlssgRenderPresetMax)
+        return false;
+    setting->setting_id = kDrsIdDlssFgRenderPreset;
+    setting->setting_type = 0u;     // NVDRS_DWORD_TYPE
+    setting->setting_location = 0u; // NVDRS_CURRENT_PROFILE_LOCATION
+    setting->is_current_predefined = 0u;
+    setting->u32_current_value = static_cast<std::uint32_t>(desired_preset);
+    return true;
+}
+
 // ---- 2026-12-23（官方 MFG 3x..6x 与 Dynamic MFG）：纯逻辑解析 ----
 struct MfgConfig
 {
@@ -2567,6 +2692,9 @@ void set_on_activated_callback(void (*fn)()) noexcept;
 void set_conflict_probe(PrecheckInput (*fn)()) noexcept;
 void set_log_callback(void (*fn)(int level, const char *msg)) noexcept;
 void set_mfg_config(const MfgConfig &cfg) noexcept;
+// 2026-12-27（DLSS-G 帧生成渲染预设）：启动期在 slInit 前设定（0=默认不挂钩，1=A，2=B，3=C）。
+void set_render_preset(int preset) noexcept;
+int render_preset() noexcept;
 // 2026-12-26（DLSS-G 专属深度+运动矢量同步膨胀）：配置 NgxDlssgDilateMv（Off/Auto/Manual）。
 void set_dilate_mv_config(const DilateMvConfig &cfg) noexcept;
 DilateMvConfig dilate_mv_config() noexcept;

@@ -3685,6 +3685,59 @@ int main()
     test_sdr_rtv_bb_cache();
     test_pcl_ping_message_validation();
 
+    // 2026-12-27（DLSS-G 帧生成渲染预设）：纯逻辑解析与 NVDRS_SETTING_V1 覆写测试。
+    {
+        auto parse_str = [](const wchar_t *s) {
+            return ngx_dlssg::parse_render_preset(s, std::wcslen(s), 32);
+        };
+        CHECK(parse_str(L"0").preset == 0 && !parse_str(L"0").invalid);
+        CHECK(parse_str(L"default").preset == 0 && !parse_str(L"default").invalid);
+        CHECK(parse_str(L"OFF").preset == 0 && !parse_str(L"OFF").invalid);
+        CHECK(parse_str(L"1").preset == 1 && !parse_str(L"1").invalid);
+        CHECK(parse_str(L" A ").preset == 1 && !parse_str(L" A ").invalid);
+        CHECK(parse_str(L"preset_a").preset == 1 && !parse_str(L"preset_a").invalid);
+        CHECK(parse_str(L"PresetA").preset == 1 && !parse_str(L"PresetA").invalid);
+        CHECK(parse_str(L"2").preset == 2 && !parse_str(L"2").invalid);
+        CHECK(parse_str(L"b").preset == 2 && !parse_str(L"b").invalid);
+        CHECK(parse_str(L"PRESET_B").preset == 2 && !parse_str(L"PRESET_B").invalid);
+        CHECK(parse_str(L"3").preset == 3 && !parse_str(L"3").invalid);
+        CHECK(parse_str(L"C").preset == 3 && !parse_str(L"C").invalid);
+        CHECK(parse_str(L"preset_c").preset == 3 && !parse_str(L"preset_c").invalid);
+        CHECK(parse_str(L"").invalid && parse_str(L"").preset == 0);
+        CHECK(parse_str(L"4").invalid && parse_str(L"4").preset == 0);
+        CHECK(parse_str(L"D").invalid && parse_str(L"D").preset == 0);
+        CHECK(ngx_dlssg::parse_render_preset(L"2", 31, 32).invalid);
+
+        CHECK(ngx_dlssg::sanitize_render_preset(-1) == 0);
+        CHECK(ngx_dlssg::sanitize_render_preset(0) == 0);
+        CHECK(ngx_dlssg::sanitize_render_preset(3) == 3);
+        CHECK(ngx_dlssg::sanitize_render_preset(4) == 0);
+        CHECK(std::strcmp(ngx_dlssg::render_preset_label(0), "default") == 0);
+        CHECK(std::strcmp(ngx_dlssg::render_preset_label(1), "A") == 0);
+        CHECK(std::strcmp(ngx_dlssg::render_preset_label(2), "B") == 0);
+        CHECK(std::strcmp(ngx_dlssg::render_preset_label(3), "C") == 0);
+        CHECK(std::strcmp(ngx_dlssg::render_preset_label(99), "default") == 0);
+
+        ngx_dlssg::NvDrsSettingV1 st {};
+        st.version = ngx_dlssg::kNvDrsSettingV1Version;
+        st.setting_location = 2u;
+        st.is_current_predefined = 1u;
+        st.u32_current_value = 9u;
+        CHECK(!ngx_dlssg::apply_drs_dlssg_preset_override(0x10E41DF1u, nullptr, 2));
+        CHECK(!ngx_dlssg::apply_drs_dlssg_preset_override(0x12345678u, &st, 2));
+        CHECK(!ngx_dlssg::apply_drs_dlssg_preset_override(0x10E41DF1u, &st, 0));
+        CHECK(!ngx_dlssg::apply_drs_dlssg_preset_override(0x10E41DF1u, &st, 4));
+        st.version = 0x10000u;
+        CHECK(!ngx_dlssg::apply_drs_dlssg_preset_override(0x10E41DF1u, &st, 2));
+        st.version = ngx_dlssg::kNvDrsSettingV1Version;
+        CHECK(ngx_dlssg::apply_drs_dlssg_preset_override(ngx_dlssg::kDrsIdDlssFgRenderPreset, &st, 3));
+        CHECK(st.setting_id == ngx_dlssg::kDrsIdDlssFgRenderPreset);
+        CHECK(st.setting_type == 0u);
+        CHECK(st.setting_location == 0u);
+        CHECK(st.is_current_predefined == 0u);
+        CHECK(st.u32_current_value == 3u);
+    }
+
     std::printf("NgxDlssGTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

@@ -452,7 +452,8 @@ bool upload_font_atlas_locked(ID3D11Device *device, float scale)
         "未检测到居中右侧避让共存环境信息显卡色彩管线呼出未应用待确认改动锁"
         "均帧时间其他设置独立通道倍率热切换立即"
         "暂退让匹配手重切跨换挂链归属并仍更需改保上采样紧凑单行锁定不透明度更新间隔毫秒复位"
-        "直派发绕过半节拍零残留通接管调整请内细项下卡支持所选或初始化生效");
+        "直派发绕过半节拍零残留通接管调整请内细项下卡支持所选或初始化生效"
+        "预设覆盖渲染重组标准质量轻量高性能开销通过为");
     builder.BuildRanges(&ranges);
 
     wchar_t win_dir[MAX_PATH] {};
@@ -1249,6 +1250,33 @@ void draw_single_page_body()
                      &g_cfg.ngx_dlssg_mode, dlssg_items, 6);
         help_tooltip("Streamline DLSS-G 激活时可热切；回落 FFX FSR-FG 时固定 2x。",
                      "Hot-switchable while Streamline DLSS-G is active; fixed 2x on FFX FSR-FG fallback.");
+        static constexpr int kDlssgPresetVals[4] = { 0, 1, 2, 3 };
+        const char *dlssg_preset_zh[4] = {
+            "默认 (0 · 跟随驱动)",
+            "Preset A (1 · 关闭 UI 重组 · 标准)",
+            "Preset B (2 · 开启 UI 重组 · 高质量推荐)",
+            "Preset C (3 · FG Lite · 高性能低开销)",
+        };
+        const char *dlssg_preset_en[4] = {
+            "Default (0 · Driver Auto)",
+            "Preset A (1 · No UI Recomp · Standard)",
+            "Preset B (2 · UI Recomp · Quality)",
+            "Preset C (3 · FG Lite · Performance)",
+        };
+        int dlssg_preset_idx = 0;
+        for (int i = 0; i < 4; ++i)
+        {
+            if (kDlssgPresetVals[i] == g_cfg.ngx_dlssg_render_preset)
+                dlssg_preset_idx = i;
+        }
+        ImGui::SetNextItemWidth(combo_w);
+        if (ImGui::Combo(tr("DLSS-G 预设 (重启)", "DLSS-G Preset (Restart)"), &dlssg_preset_idx,
+                         (g_lang == Language::Zh) ? dlssg_preset_zh : dlssg_preset_en, 4))
+        {
+            g_cfg.ngx_dlssg_render_preset = kDlssgPresetVals[dlssg_preset_idx];
+        }
+        help_tooltip("通过 NVAPI DRS 覆盖 DLSS-G (310.9+) 帧生成渲染预设，需保存到 INI 并重启游戏生效。B 为标准高质量（开启 UI 重组），C 为 FG Lite 高性能轻量模式。",
+                     "Overrides DLSS-G (310.9+) frame-gen render preset via NVAPI DRS. Save INI and restart game to apply. B: Quality (UI Recomp); C: FG Lite performance.");
         if (lock_dlssg_mode)
             ImGui::EndDisabled();
         if (g_cfg.ngx_dlssg_mode == 5 &&
@@ -1270,14 +1298,14 @@ void draw_single_page_body()
         if (g_rt.optiscaler_fg_takeover)
         {
             ImGui::TextWrapped("%s",
-                               tr("已检测到 OptiScaler：以下模型版本/预设与上方 DLSS-G 倍率已由 OptiScaler 接管（已禁止切换），请在 OptiScaler 菜单内调整。",
-                                  "OptiScaler detected: model versions/presets below and DLSS-G mode above are managed by OptiScaler (locked)."));
+                               tr("已检测到 OptiScaler：以下模型版本/预设与上方 DLSS-G 倍率/预设已由 OptiScaler 接管（已禁止切换），请在 OptiScaler 菜单内调整。",
+                                  "OptiScaler detected: model versions/presets below and DLSS-G mode/preset above are managed by OptiScaler (locked)."));
         }
         else
         {
             ImGui::TextWrapped("%s",
-                               tr("已检测到 OptiScaler：以下模型版本与预设已由 OptiScaler 接管（上方 DLSS-G 倍率仍可在本面板调整）。",
-                                  "OptiScaler detected: model versions and presets below are managed by OptiScaler (DLSS-G mode above remains editable)."));
+                               tr("已检测到 OptiScaler：以下模型版本与预设已由 OptiScaler 接管（上方 DLSS-G 倍率/预设仍可在本面板调整）。",
+                                  "OptiScaler detected: model versions and presets below are managed by OptiScaler (DLSS-G mode/preset above remains editable)."));
         }
         ImGui::PopStyleColor();
         ImGui::BeginDisabled(true);

@@ -266,6 +266,7 @@ struct Config
     int fb_osd_update_ms = 500;
     int ngx_dlssg_mode_idx = 0; // 0=2x, 1=3x, 2=4x, 3=5x, 4=6x, 5=dynamic（供 OSD 初始同步）
     std::uint32_t ngx_dlssg_dynamic_target_fps = 0u; // 0=自动；30..1000 仅 mode==5 时有效
+    int ngx_dlssg_render_preset = 0; // 0=Default, 1=A, 2=B, 3=C（重启生效，经 NVAPI DRS 覆盖）
     int ngx_render_preset = 0;  // 0=Default, 5..15（供 OSD 初始同步与热切换）
     // 2026-12-20（Phase 2B 真 4K HUD-less 抓帧）：仅在 FbFrameGen=1 且走 native 帧生成时生效，默认 1。
     bool ffx_frame_gen_hudless = true;
@@ -3204,6 +3205,31 @@ void load_config()
             const std::uint32_t n = dlssg_parsed.num_frames_to_generate;
             g_config.ngx_dlssg_mode_idx = (n >= 1u && n <= 5u) ? static_cast<int>(n - 1u) : 0;
             g_config.ngx_dlssg_dynamic_target_fps = 0u;
+        }
+        // ---- NgxDlssgRenderPreset（2026-12-27：0=默认跟随驱动 / 1=A / 2=B / 3=C，重启生效）----
+        {
+            wchar_t fg_preset_buf[32] {};
+            const DWORD fg_preset_len = GetPrivateProfileStringW(
+                L"Dx11FsrBridge", L"NgxDlssgRenderPreset", L"0", fg_preset_buf,
+                static_cast<DWORD>(std::size(fg_preset_buf)), config_path.c_str());
+            const ngx_dlssg::RenderPresetParseResult fg_preset_parsed =
+                ngx_dlssg::parse_render_preset(
+                    fg_preset_buf, static_cast<std::size_t>(fg_preset_len),
+                    std::size(fg_preset_buf));
+            if (fg_preset_parsed.invalid)
+            {
+                g_config.logging.pending_warnings.emplace_back(
+                    "ngx_dlssg config_warn reason=render_preset_invalid raw=" +
+                    narrow(fg_preset_buf));
+                g_config.ngx_dlssg_render_preset = 0;
+            }
+            else
+            {
+                g_config.ngx_dlssg_render_preset = fg_preset_parsed.preset;
+            }
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+            ngx_dlssg::set_render_preset(g_config.ngx_dlssg_render_preset);
+#endif
         }
         // 必须在旧键迁移之后计算，确保迁移生效时同步开启共享输入与 DLSS-G 初始模式。
         const bool read_dlssg_cb_active =
@@ -10896,6 +10922,7 @@ void install_context_hooks(ID3D11DeviceContext *context)
     osd_cfg.fb_frame_gen_backend = static_cast<int>(g_config.fb_frame_gen_backend);
     osd_cfg.ngx_dlssg_mode = g_config.ngx_dlssg_mode_idx;
     osd_cfg.ngx_dlssg_dynamic_target_fps = static_cast<int>(g_config.ngx_dlssg_dynamic_target_fps);
+    osd_cfg.ngx_dlssg_render_preset = g_config.ngx_dlssg_render_preset;
     osd_cfg.ffx_frame_gen_hudless = g_config.ffx_frame_gen_hudless;
     osd_cfg.fb_low_latency = static_cast<int>(g_config.fb_low_latency);
     osd_cfg.fb_low_latency_backend = static_cast<int>(g_config.fb_low_latency_backend);

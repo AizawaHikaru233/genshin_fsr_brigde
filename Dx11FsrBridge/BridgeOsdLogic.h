@@ -495,6 +495,7 @@ struct EditableConfig
     int fb_frame_gen_backend = 0; // 0=auto, 1=native, 2=ngx
     int ngx_dlssg_mode = 0; // 0=2x, 1=3x, 2=4x, 3=5x, 4=6x, 5=dynamic
     int ngx_dlssg_dynamic_target_fps = 0; // 0=自动；30..1000 仅 mode==5 时有效（经 OSD 保存不丢失）
+    int ngx_dlssg_render_preset = 0; // 0=Default, 1=A, 2=B, 3=C（重启生效，经 NVAPI DRS 覆盖）
     bool fb_nameplate_split = true;
     bool fb_nameplate_hires = true;
     bool ffx_non_linear = false;
@@ -618,6 +619,7 @@ inline bool has_restart_changes(const EditableConfig &saved, const EditableConfi
     return upscale_needs_restart ||
            fg_toggle_needs_restart ||
            dlssg_needs_restart ||
+           saved.ngx_dlssg_render_preset != cur.ngx_dlssg_render_preset ||
            saved.fb_frame_gen_backend != cur.fb_frame_gen_backend ||
            saved.ffx_fg_dll_path != cur.ffx_fg_dll_path ||
            saved.ngx_feature_dir != cur.ngx_feature_dir ||
@@ -646,6 +648,7 @@ inline bool has_any_changes(const EditableConfig &saved, const EditableConfig &c
            saved.fb_frame_gen != cur.fb_frame_gen ||
            saved.fb_frame_gen_backend != cur.fb_frame_gen_backend ||
            saved.ngx_dlssg_mode != cur.ngx_dlssg_mode ||
+           saved.ngx_dlssg_render_preset != cur.ngx_dlssg_render_preset ||
            effective_ngx_dlssg_dynamic_fps(saved.ngx_dlssg_mode, saved.ngx_dlssg_dynamic_target_fps) !=
                effective_ngx_dlssg_dynamic_fps(cur.ngx_dlssg_mode, cur.ngx_dlssg_dynamic_target_fps) ||
            saved.ffx_frame_gen_hudless != cur.ffx_frame_gen_hudless ||
@@ -766,6 +769,8 @@ inline std::vector<IniEdit> build_ini_edits(const EditableConfig &c,
         effective_ngx_dlssg_dynamic_fps(baseline->ngx_dlssg_mode, baseline->ngx_dlssg_dynamic_target_fps) !=
             effective_ngx_dlssg_dynamic_fps(c.ngx_dlssg_mode, c.ngx_dlssg_dynamic_target_fps))
         add(S, "NgxDlssgMode", format_ngx_dlssg_mode(c.ngx_dlssg_mode, c.ngx_dlssg_dynamic_target_fps));
+    if (baseline == nullptr || baseline->ngx_dlssg_render_preset != c.ngx_dlssg_render_preset)
+        add(S, "NgxDlssgRenderPreset", std::to_string(std::clamp(c.ngx_dlssg_render_preset, 0, 3)));
     if (baseline == nullptr || baseline->ffx_frame_gen_hudless != c.ffx_frame_gen_hudless)
         add(S, "FfxFrameGenHudless", c.ffx_frame_gen_hudless ? "1" : "0");
     if (baseline == nullptr || baseline->ffx_fg_direct_dispatch != c.ffx_fg_direct_dispatch)
