@@ -226,6 +226,11 @@ namespace d3d12_proxy
         // 2026-12-27（DLSS-G Phase 0）：当 DLSS-G 当帧激活且报告不支持 VSync 时返回 true，
         // 驱动 Present 侧将 sync_interval 钳制为 0（联动 ALLOW_TEARING）。
         bool (*should_disable_vsync)(void *user, void *proxy) = nullptr;
+        // 2026-12-27（DLSS-G 审计 Batch C）：Present 后、v_post Signal 前查询 Streamline
+        // DLSSGState::inputsProcessingCompletionFence 及围栏值，供呈现队列按需插入 GPU Wait。
+        bool (*query_inputs_completion_fence)(void *user, void *proxy,
+                                              void *&out_fence,
+                                              std::uint64_t &out_value) = nullptr;
     };
 
     struct CreateCallbacks

@@ -255,6 +255,9 @@ std::atomic<bool> g_pool_share_failed { false };
 // 并按帧记录本帧 DLSS-G 是否实际处于激活提交态，供 Present 侧按需钳制 sync_interval=0。
 std::atomic<bool> g_vsync_unsupported_for_fg { false };
 std::atomic<bool> g_cur_frame_fg_active { false };
+// 2026-12-27（DLSS-G 审计 Batch C）：记录 Present 后查询输入完成围栏时读到的
+// numFramesActuallyPresented，避免同帧 on_present_post 二次 slDLSSGGetState 读到 0。
+std::atomic<std::uint32_t> g_frame_queried_presented { 0u };
 
 // 2026-12-27（DLSS-G 帧生成渲染预设；审计 Batch B 加固）：默认 0 不挂载任何 NVAPI 钩子；
 // 非 0（1=A / 2=B / 3=C）时在 slInit 前直接 Detour 挂钩 NvAPI_DRS_GetSetting(0x73BF8338)
@@ -7288,6 +7291,8 @@ bool init_streamline_swapchain(void *native_factory, void *native_d12, const voi
     }
 
     // 1) 升级 D3D12 设备 → 代理设备；同指针时 slUpgradeInterface 不新增引用，需 AddRef 取得所有权。
+    // 2026-12-27（审计 Batch C 探针实测，RTX 4070 SUPER / SL v2.14.16）：
+    // same_ptr=0 时返回独立代理 rc=1 并对原生对象 +1，Release()->0 精确归还原生引用，所有权配平。
     void *upg_d12 = native_d12;
     sl::Result r = se_sl_upgrade_interface(g_core.upgrade_interface, &upg_d12);
     if (r != sl::Result::eOk || upg_d12 == nullptr)
@@ -7323,6 +7328,8 @@ bool init_streamline_swapchain(void *native_factory, void *native_d12, const voi
     local_queue.Attach(raw_queue);
 
     // 3) 升级 DXGI 工厂。
+    // 2026-12-27（审计 Batch C 探针实测，RTX 4070 SUPER / SL v2.14.16）：
+    // same_ptr=0 时返回独立代理 rc=1 并对原生对象 +1，Release()->0 精确归还原生引用，所有权配平。
     void *upg_factory = native_factory;
     r = se_sl_upgrade_interface(g_core.upgrade_interface, &upg_factory);
     if (r != sl::Result::eOk || upg_factory == nullptr)
@@ -7495,6 +7502,7 @@ void on_swapchain_created(void *d3d11_device, void *d3d12_native_dev,
     g_active.store(true, std::memory_order_release);
     clear_all_fusion_flags();
     g_frame_3d_accepted.store(false, std::memory_order_release);
+    g_frame_queried_presented.store(0u, std::memory_order_release);
     // 在 g_control_mutex 之外清理 HUDLess / UIAlpha 缓存（叶子锁，无嵌套）。
     invalidate_hudless_cache();
     invalidate_uialpha_cache();
@@ -9512,6 +9520,7 @@ void on_present_pre(void *proxy_swapchain) noexcept
     g_ui_capture_armed.store(false, std::memory_order_release);
     clear_all_fusion_flags();
     g_frame_3d_accepted.store(false, std::memory_order_release);
+    g_frame_queried_presented.store(0u, std::memory_order_release);
     clear_staged_snap(false);
     if (!g_active.load(std::memory_order_acquire) ||
         g_disabled.load(std::memory_order_acquire) ||
@@ -10218,6 +10227,8 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
 {
     (void)proxy_swapchain;
     g_cur_frame_fg_active.store(false, std::memory_order_release);
+    const std::uint32_t frame_queried_presented =
+        g_frame_queried_presented.exchange(0u, std::memory_order_acq_rel);
     if (!g_active.load(std::memory_order_acquire) ||
         g_exiting.load(std::memory_order_acquire))
         return;
@@ -10430,8 +10441,9 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
                     if (st_res == sl::Result::eOk &&
                         static_cast<std::uint32_t>(st.status) == 0u)
                     {
-                        const std::uint32_t presented =
-                            clamp_presented_frames(st.numFramesActuallyPresented);
+                        const std::uint32_t presented = clamp_presented_frames(
+                            resolve_presented_frames_after_inputs_query(
+                                st.numFramesActuallyPresented, frame_queried_presented));
                         g_last_presented_frames.store(presented, std::memory_order_release);
                         // 2026-12-27：固定倍率追踪至目标 query_gen+1，动态模式确认 >=2，避免切换卡旧倍率。
                         const std::uint32_t target_mult =
@@ -10735,11 +10747,47 @@ bool should_disable_vsync_for_present() noexcept
            g_vsync_unsupported_for_fg.load(std::memory_order_acquire);
 }
 
+// 2026-12-27（DLSS-G 审计 Batch C）：严格无锁（调用方持有 D3D12SwapChainProxy::m_mutex）。
+// 在 Present 返回后、v_post Signal 前读取 Streamline inputsProcessingCompletionFence；
+// 探针实测 slDLSSGGetState(vp, st, nullptr) 耗时 0.2~0.3 us，围栏不可 CreateSharedHandle，
+// 故由呈现队列 Wait 后自然串联入既有 v_post（Q3->Q0）围栏。
+bool query_inputs_completion_fence(void *&out_fence, std::uint64_t &out_value) noexcept
+{
+    out_fence = nullptr;
+    out_value = 0u;
+    if (!g_cur_frame_fg_active.load(std::memory_order_acquire) ||
+        !dlssg_submission_allowed() ||
+        !g_sl_features_ready.load(std::memory_order_acquire))
+        return false;
+    const auto get_state_fn = g_feature_fns.dlssg_get_state;
+    if (get_state_fn == nullptr)
+        return false;
+    sl::DLSSGState st {};
+    const sl::ViewportHandle vp(0);
+    const sl::Result r = se_sl_dlssg_get_state(get_state_fn, &vp, &st, nullptr);
+    if (r != sl::Result::eOk)
+        return false;
+    if (static_cast<std::uint32_t>(st.status) == 0u && st.numFramesActuallyPresented > 0u)
+    {
+        g_frame_queried_presented.store(st.numFramesActuallyPresented,
+                                        std::memory_order_release);
+    }
+    if (st.inputsProcessingCompletionFence != nullptr &&
+        st.lastPresentInputsProcessingCompletionFenceValue != 0u)
+    {
+        out_fence = st.inputsProcessingCompletionFence;
+        out_value = st.lastPresentInputsProcessingCompletionFenceValue;
+        return true;
+    }
+    return false;
+}
+
 void on_suspend_pre(const char *reason) noexcept
 {
     g_cur_frame_fg_active.store(false, std::memory_order_release);
     clear_all_fusion_flags();
     g_frame_3d_accepted.store(false, std::memory_order_release);
+    g_frame_queried_presented.store(0u, std::memory_order_release);
     if (!g_active.load(std::memory_order_acquire) ||
         g_exiting.load(std::memory_order_acquire))
         return;
@@ -10912,6 +10960,7 @@ void on_destroy() noexcept
     g_last_presented_frames.store(1u, std::memory_order_release);
     clear_all_fusion_flags();
     g_frame_3d_accepted.store(false, std::memory_order_release);
+    g_frame_queried_presented.store(0u, std::memory_order_release);
     g_render_submit_pending.store(false, std::memory_order_release);
     g_present_thread_id.store(0u, std::memory_order_release);
 
@@ -10978,6 +11027,7 @@ void detach_on_process_exit() noexcept
     g_last_presented_frames.store(1u, std::memory_order_release);
     clear_all_fusion_flags();
     g_frame_3d_accepted.store(false, std::memory_order_release);
+    g_frame_queried_presented.store(0u, std::memory_order_release);
     g_render_submit_pending.store(false, std::memory_order_release);
     g_present_thread_id.store(0u, std::memory_order_release);
     g_pcl_ping_msg.store(0u, std::memory_order_release);
@@ -11183,6 +11233,7 @@ void shutdown_streamline_before_exit() noexcept
     g_last_presented_frames.store(1u, std::memory_order_release);
     clear_all_fusion_flags();
     g_frame_3d_accepted.store(false, std::memory_order_release);
+    g_frame_queried_presented.store(0u, std::memory_order_release);
     g_ui_capture_armed.store(false, std::memory_order_release);
     g_sdr_ui_blit_armed.store(false, std::memory_order_release);
     // 2026-12-26：Streamline 关停边界同步置位缓存清空请求，早于 g_sdr_ui_phase_active 清零。

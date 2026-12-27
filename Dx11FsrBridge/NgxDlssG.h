@@ -2541,6 +2541,28 @@ inline constexpr std::uint64_t compute_retire_fence_val(std::uint64_t last_v_pos
     return (last_v_post == kMaxU64) ? kMaxU64 : (last_v_post + 1u);
 }
 
+// 2026-12-27（DLSS-G 审计 Batch C）：slDLSSGGetState 的 numFramesActuallyPresented
+// 定义为「自上次 slDLSSGGetState 以来呈现的帧数」。当 Present 后立即查询输入完成围栏时，
+// 若同帧 on_present_post 再次调用 slDLSSGGetState 读到 0，优先回退到本次查询记录的帧数。
+inline constexpr std::uint32_t resolve_presented_frames_after_inputs_query(
+    std::uint32_t post_presented,
+    std::uint32_t inputs_query_presented) noexcept
+{
+    return post_presented > 0u ? post_presented : inputs_query_presented;
+}
+
+// 2026-12-27（DLSS-G 审计 Batch C）：判定是否需要对 DLSSGState::inputsProcessingCompletionFence
+// 在呈现队列插入 GPU Wait（设备移除哨兵 UINT64_MAX、非激活帧、0 值或已完成均跳过）。
+inline constexpr bool should_wait_dlssg_inputs_fence(
+    bool fg_active,
+    std::uint64_t fence_val,
+    std::uint64_t completed_val) noexcept
+{
+    constexpr std::uint64_t kMaxU64 = ~static_cast<std::uint64_t>(0u);
+    return fg_active && fence_val != 0u && completed_val != kMaxU64 &&
+           completed_val < fence_val;
+}
+
 // 2026-12-27（DLSS-G PCL Ping 握手）：Windows RegisterWindowMessageW 合法消息号范围 [0xC000, 0xFFFF]。
 inline constexpr bool is_valid_pcl_ping_message(std::uint32_t msg) noexcept
 {
@@ -2754,6 +2776,7 @@ void on_sdr_ui_extract_pre_present(void *backbuffer_tex) noexcept;
 void on_present_pre(void *proxy_swapchain) noexcept;
 void on_present_post(void *proxy_swapchain, std::int32_t present_hr, std::uint64_t v_post) noexcept;
 bool should_disable_vsync_for_present() noexcept;
+bool query_inputs_completion_fence(void *&out_fence, std::uint64_t &out_value) noexcept;
 void on_suspend_pre(const char *reason) noexcept;
 void on_state_post(bool ok, std::uint32_t w, std::uint32_t h, std::uint32_t fmt) noexcept;
 void on_destroy() noexcept;

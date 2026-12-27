@@ -3748,6 +3748,22 @@ int main()
         CHECK_EQ(ngx_dlssg::compute_retire_fence_val(kMaxU64), kMaxU64);
     }
 
+    // 2026-12-27（DLSS-G 审计 Batch C）：输入完成围栏判定与帧数回退纯逻辑测试。
+    {
+        constexpr std::uint64_t kMaxU64 = ~static_cast<std::uint64_t>(0u);
+        CHECK_EQ(ngx_dlssg::resolve_presented_frames_after_inputs_query(2u, 0u), 2u);
+        CHECK_EQ(ngx_dlssg::resolve_presented_frames_after_inputs_query(0u, 2u), 2u);
+        CHECK_EQ(ngx_dlssg::resolve_presented_frames_after_inputs_query(3u, 2u), 3u);
+        CHECK_EQ(ngx_dlssg::resolve_presented_frames_after_inputs_query(0u, 0u), 0u);
+
+        CHECK(!ngx_dlssg::should_wait_dlssg_inputs_fence(false, 5u, 4u));
+        CHECK(!ngx_dlssg::should_wait_dlssg_inputs_fence(true, 0u, 0u));
+        CHECK(!ngx_dlssg::should_wait_dlssg_inputs_fence(true, 5u, kMaxU64));
+        CHECK(!ngx_dlssg::should_wait_dlssg_inputs_fence(true, 5u, 5u));
+        CHECK(!ngx_dlssg::should_wait_dlssg_inputs_fence(true, 5u, 6u));
+        CHECK(ngx_dlssg::should_wait_dlssg_inputs_fence(true, 5u, 4u));
+    }
+
     std::printf("NgxDlssGTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

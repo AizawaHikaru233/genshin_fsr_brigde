@@ -46,6 +46,25 @@ namespace d3d12_proxy
                 static_cast<std::uint32_t>(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT),
             "waitable flag mismatch");
 
+        // 2026-12-27（DLSS-G 审计 Batch C）：SEH 保护对 Streamline 内部围栏指针的 QueryInterface。
+        __declspec(noinline) static HRESULT se_qi_d3d12_fence(
+            void *raw_iface, ID3D12Fence **out_fence) noexcept
+        {
+            if (raw_iface == nullptr || out_fence == nullptr)
+                return E_INVALIDARG;
+            *out_fence = nullptr;
+            __try
+            {
+                return reinterpret_cast<IUnknown *>(raw_iface)->QueryInterface(
+                    IID_PPV_ARGS(out_fence));
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+                *out_fence = nullptr;
+                return E_FAIL;
+            }
+        }
+
         DXGI_FORMAT sanitize_swapchain_format(DXGI_FORMAT fmt)
         {
             switch (fmt)
@@ -6688,6 +6707,64 @@ MrtOut main(float4 pos : SV_Position)
                                     prof_has_present = true;
                                 }
 #endif
+
+                                // 2026-12-27（DLSS-G 审计 Batch C）：对齐 sl_dlss_g.h 非呈现队列输入修改契约。
+                                // 在 v_post Signal 前按需对 Streamline inputsProcessingCompletionFence 插 GPU Wait，
+                                // 通过既有 v_post（Q3->Q0）围栏把输入读取完成依赖自然传递给 D3D11（零 CPU 停顿）。
+                                if (m_streamline_mode && SUCCEEDED(hr) &&
+                                    m_cb.streamline.query_inputs_completion_fence != nullptr)
+                                {
+                                    void *raw_inputs_fence = nullptr;
+                                    std::uint64_t inputs_fence_val = 0u;
+                                    if (m_cb.streamline.query_inputs_completion_fence(
+                                            m_cb.streamline.user, this, raw_inputs_fence,
+                                            inputs_fence_val) &&
+                                        raw_inputs_fence != nullptr && inputs_fence_val != 0u)
+                                    {
+                                        ComPtr<ID3D12Fence> inputs_fence;
+                                        if (SUCCEEDED(se_qi_d3d12_fence(
+                                                raw_inputs_fence, &inputs_fence)) &&
+                                            inputs_fence)
+                                        {
+                                            const UINT64 comp = inputs_fence->GetCompletedValue();
+                                            if (is_fence_wait_needed(comp, inputs_fence_val))
+                                            {
+                                                const HRESULT w_hr = m_present_queue->Wait(
+                                                    inputs_fence.Get(), inputs_fence_val);
+                                                static std::atomic<bool> s_inputs_wait_logged { false };
+                                                if (!s_inputs_wait_logged.exchange(
+                                                        true, std::memory_order_relaxed) &&
+                                                    m_cb.log)
+                                                {
+                                                    m_cb.log(
+                                                        "d3d12_proxy dlssg_inputs_fence_wait val=" +
+                                                        std::to_string(inputs_fence_val) +
+                                                        " comp=" + std::to_string(comp) +
+                                                        " hr=" + std::to_string(
+                                                            static_cast<long>(w_hr)));
+                                                }
+                                                if (FAILED(w_hr) && m_cb.log)
+                                                {
+                                                    static std::atomic<std::uint32_t>
+                                                        s_inputs_wait_fail { 0u };
+                                                    const std::uint32_t n =
+                                                        s_inputs_wait_fail.fetch_add(
+                                                            1u, std::memory_order_relaxed) +
+                                                        1u;
+                                                    if (n <= 4u || (n % 256u) == 0u)
+                                                    {
+                                                        m_cb.log(
+                                                            "d3d12_proxy dlssg_inputs_fence_wait_failed n=" +
+                                                            std::to_string(n) + " hr=" +
+                                                            std::to_string(
+                                                                static_cast<long>(w_hr)));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        // inputs_fence 在本作用域末尾立即 Release，不跨帧持有 Streamline 内部围栏引用。
+                                    }
+                                }
 
                                 // Present 返回后（仍持锁，均为非阻塞提交）：v_post 信号保证 CopyResource 完成前
                                 // D3D11 不会覆写共享 m_bb_d11；FFX FG 激活帧延迟至下一帧 on_midframe_before_backbuffer_write() 等 v2。
