@@ -267,6 +267,12 @@ std::atomic<std::uint32_t> g_last_presented_frames { 1u };
 //   - g_control_mutex 保护状态机 / g_cur_token / 句柄缓存 / g_retired；不持锁调 slReflexSleep，
 //     不持锁释放 to_destroy。
 std::mutex g_pre_overlay_mutex;
+// 2026-12-27（精准 Render 线程 PCL/Reflex 边界）：g_pcl_mutex 为专用 PCL 叶子锁，
+// 唯一允许锁序：g_pcl_mutex -> g_control_mutex。绝不持 g_pcl_mutex 调
+// slGetNewFrameToken / slReflexSleep / slDLSSGGetState / slSetConstants /
+// slSetTagForFrame / slDLSSGSetOptions 或获取 g_uialpha_mutex；
+// detach_on_process_exit() 绝不触碰 g_pcl_mutex（loader-lock 安全）。
+std::mutex g_pcl_mutex;
 std::mutex g_control_mutex;
 // 2026-12-20（DLSS-G Y 轴翻转）：g_flip_mutex 也是叶子锁（保护翻转 CS / 翻转后共享纹理 UAV / 源 SRV
 // 以及 2026-12-22 新增的去量化 CS / 常量缓冲 / 翻转深度 SRV 缓存），
@@ -1048,6 +1054,11 @@ void log_dlssg_prof_window() noexcept
 // 控制状态（仅由 g_control_mutex 保护）
 FrameStateMachine g_frame_sm;
 sl::FrameToken *g_cur_token = nullptr;
+// 2026-12-27（下一帧 token 预热）：受 g_control_mutex 保护的单调 ABA epoch 与预热 token。
+std::uint64_t g_prime_epoch = 0;
+sl::FrameToken *g_primed_token = nullptr;
+std::atomic<bool> g_render_submit_pending { false };
+std::atomic<DWORD> g_present_thread_id { 0 };
 ComPtr<ID3D11Device> g_d3d11_device;
 ComPtr<ID3D12Device> g_native_d12;
 void *g_proxy_swapchain = nullptr;
@@ -1097,6 +1108,15 @@ void reset_state_sample_gate_locked() noexcept
 {
     g_state_sample_gate.reset();
     g_presented_warmup_probes = 0u;
+}
+
+// 2026-12-27：调用方必须持有 g_control_mutex；递增 epoch 以使跨锁预热（ABA）失效。
+void clear_primed_state_locked() noexcept
+{
+    ++g_prime_epoch;
+    g_primed_token = nullptr;
+    g_render_submit_pending.store(false, std::memory_order_release);
+    g_frame_sm.clear_primed_flags();
 }
 
 // 调用前提：仅持 g_control_mutex；严禁在持有任何叶子锁时调用。
@@ -6260,6 +6280,9 @@ const char *sl_dlssg_mode_name(sl::DLSSGMode m) noexcept
     }
 }
 
+static_assert(static_cast<std::uint32_t>(sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue) == 0u,
+              "queueParallelismMode mismatch");
+
 sl::DLSSGOptions build_dlssg_options(sl::DLSSGMode mode, const SwapchainDescSnapshot &sc,
                                      std::uint32_t render_w, std::uint32_t render_h,
                                      std::uint32_t display_w, std::uint32_t display_h,
@@ -6297,6 +6320,7 @@ sl::DLSSGOptions build_dlssg_options(sl::DLSSGMode mode, const SwapchainDescSnap
             : sl::Boolean::eFalse;
     opts.dynamicTargetFrameRate =
         (mode == sl::DLSSGMode::eDynamic) ? static_cast<float>(dynamic_target_fps) : 0.0f;
+    opts.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue;
     opts.onErrorCallback = &sl_api_error_callback;
     return opts;
 }
@@ -6328,6 +6352,8 @@ DlssgOptionsKey make_dlssg_options_key(sl::DLSSGMode mode, const SwapchainDescSn
     k.color_format = sc.format;
     k.hudless_fmt = hudless_fmt;
     k.uialpha_fmt = uialpha_fmt;
+    k.queue_parallelism_mode =
+        static_cast<std::uint32_t>(sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue);
     return k;
 }
 
@@ -6415,6 +6441,7 @@ void latch_disabled(const char *reason, int res) noexcept
         {
             g_frame_sm.on_fatal_error();
             g_cur_token = nullptr;
+            clear_primed_state_locked();
             newly = !g_disabled.exchange(true, std::memory_order_acq_rel);
         }
         invalidate_dlssg_opts_locked();
@@ -7017,6 +7044,7 @@ void on_swapchain_created(void *d3d11_device, void *d3d12_native_dev,
             g_pool_share_failed.store(false, std::memory_order_release);
             g_last_v_post = 0;
             g_cur_token = nullptr;
+            clear_primed_state_locked();
             g_last_dims = FrameDimsCache {};
             // 2026-12-21（P5）：交换链重建 → 选项缓存与采样门控全量失效。
             g_last_presented_frames.store(1u, std::memory_order_release);
@@ -7270,18 +7298,25 @@ void on_upscale_submit(const void *input, void *context) noexcept
     TemporalResetDecision reset_dec {};
     bool has_prev_cam = false;
     CameraBasis prev_cam_copy {};
+    SubmitActions submit_act {};
+    sl::FrameToken *promoted_ft = nullptr;
     {
+        // 2026-12-27（R2 MINOR #3）：严格遵循 g_pcl_mutex -> g_control_mutex 锁序。
+        std::lock_guard<std::mutex> pcl_lock(g_pcl_mutex);
         std::lock_guard<std::mutex> lock(g_control_mutex);
         if (g_disabled.load(std::memory_order_relaxed) ||
             g_exiting.load(std::memory_order_relaxed))
             return;
         sc_fmt = g_swapchain_desc.format;
 
+        const FrameStateMachine prev_sm = g_frame_sm;
+        sl::FrameToken *const snap_primed_ft = g_primed_token;
         const SubmitActions act = g_frame_sm.on_upscale_submit(pool_valid, pool_share_failed);
         if (act.fatal)
         {
             g_disabled.store(true, std::memory_order_release);
             g_cur_token = nullptr;
+            clear_primed_state_locked();
             fatal = true;
         }
         else if (act.accepted)
@@ -7321,13 +7356,23 @@ void on_upscale_submit(const void *input, void *context) noexcept
             }
             if (!opened_ok)
             {
-                g_frame_sm.on_token_acquire_failed();
+                // 2026-12-27（R1 MAJOR #2 方案 A）：回滚状态机并保留 g_primed_token /
+                // g_render_submit_pending 原样，使后续非 3D on_present_pre() 无缝复用同一 token。
+                g_frame_sm = prev_sm;
                 g_cur_token = nullptr;
                 accepted = false;
             }
             else
             {
                 accepted = true;
+                submit_act = act;
+                g_render_submit_pending.store(false, std::memory_order_release);
+                if (!act.acquire_token && snap_primed_ft != nullptr)
+                {
+                    g_primed_token = nullptr;
+                    g_cur_token = snap_primed_ft;
+                    promoted_ft = snap_primed_ft;
+                }
                 snap_rw = snap.render_w != 0u ? snap.render_w
                                               : static_cast<std::uint32_t>(ci.render_w);
                 snap_rh = snap.render_h != 0u ? snap.render_h
@@ -7397,34 +7442,40 @@ void on_upscale_submit(const void *input, void *context) noexcept
                                " far=" + std::to_string(fi->camera_pose.far_z));
     }
 
-    // 5) 锁外获取帧 token。
-    sl::FrameToken *ft = nullptr;
-    sl::Result r = se_sl_get_new_frame_token(g_core.get_new_frame_token, &ft, nullptr);
-    if (r != sl::Result::eOk || ft == nullptr)
+    // 5) 若未从预热态晋升 token，则锁外获取帧 token；已晋升则直接复用 promoted_ft。
+    sl::FrameToken *ft = promoted_ft;
+    sl::Result r = sl::Result::eOk;
+    if (ft == nullptr)
     {
+        r = se_sl_get_new_frame_token(g_core.get_new_frame_token, &ft, nullptr);
+        if (r != sl::Result::eOk || ft == nullptr)
         {
-            std::lock_guard<std::mutex> lock(g_control_mutex);
-            g_frame_sm.on_token_acquire_failed();
-            g_cur_token = nullptr;
-        }
-        NGX_DLSSG_LOG_ONCE(2, dlssg_get_token_failed,
-                           std::string("ngx_dlssg get_token_failed res=") +
-                               std::to_string(static_cast<int>(r)));
-        return;
-    }
-
-    // 2026-12-20（Stage B）：锁外取 token 后重新加锁复查，防止与并发 suspend/destroy 竞态。
-    {
-        std::lock_guard<std::mutex> lock(g_control_mutex);
-        if (g_disabled.load(std::memory_order_relaxed) ||
-            g_exiting.load(std::memory_order_relaxed) || !g_frame_sm.in_frame ||
-            !g_frame_sm.token_acquired || !g_frame_sm.is_3d_frame)
-        {
-            g_frame_sm.on_token_acquire_failed();
-            g_cur_token = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(g_control_mutex);
+                g_frame_sm.on_token_acquire_failed();
+                g_cur_token = nullptr;
+                clear_primed_state_locked();
+            }
+            NGX_DLSSG_LOG_ONCE(2, dlssg_get_token_failed,
+                               std::string("ngx_dlssg get_token_failed res=") +
+                                   std::to_string(static_cast<int>(r)));
             return;
         }
-        g_cur_token = ft;
+
+        // 2026-12-20（Stage B）：锁外取 token 后重新加锁复查，防止与并发 suspend/destroy 竞态。
+        {
+            std::lock_guard<std::mutex> lock(g_control_mutex);
+            if (g_disabled.load(std::memory_order_relaxed) ||
+                g_exiting.load(std::memory_order_relaxed) || !g_frame_sm.in_frame ||
+                !g_frame_sm.token_acquired || !g_frame_sm.is_3d_frame)
+            {
+                g_frame_sm.on_token_acquire_failed();
+                g_cur_token = nullptr;
+                clear_primed_state_locked();
+                return;
+            }
+            g_cur_token = ft;
+        }
     }
 
     const sl::ViewportHandle vp(0);
@@ -7641,22 +7692,37 @@ void on_upscale_submit(const void *input, void *context) noexcept
         g_sdr_ui_blit_armed.store(false, std::memory_order_release);
     }
 
-    // slPCLSetMarker(0,1,2)：PCL 标记为诊断性质，非 eOk 仅限频记录，不锁存关闭。
-    if (g_feature_fns.pcl_set_marker != nullptr)
+    // slPCLSetMarker：仅发射状态机要求的 markers（预热且已由 RT 绑定发过 1,2 时 pcl_count==0）。
+    // 2026-12-27（R2 MINOR #3）：持 g_pcl_mutex -> g_control_mutex 复核仍为同一活跃帧后，仅持 g_pcl_mutex 发射。
+    if (submit_act.pcl_count > 0u && g_feature_fns.pcl_set_marker != nullptr)
     {
-        const sl::Result m0 =
-            se_sl_pcl_set_marker(g_feature_fns.pcl_set_marker, sl::PCLMarker::eSimulationStart, ft);
-        const sl::Result m1 =
-            se_sl_pcl_set_marker(g_feature_fns.pcl_set_marker, sl::PCLMarker::eSimulationEnd, ft);
-        const sl::Result m2 =
-            se_sl_pcl_set_marker(g_feature_fns.pcl_set_marker, sl::PCLMarker::eRenderSubmitStart, ft);
-        if (m0 != sl::Result::eOk || m1 != sl::Result::eOk || m2 != sl::Result::eOk)
+        std::lock_guard<std::mutex> pcl_lock(g_pcl_mutex);
+        bool ok_to_emit = false;
         {
-            const sl::Result first_bad =
-                m0 != sl::Result::eOk ? m0 : (m1 != sl::Result::eOk ? m1 : m2);
-            NGX_DLSSG_LOG_ONCE(2, dlssg_pcl_submit_failed,
-                               std::string("ngx_dlssg pcl_submit_failed res=") +
-                                   std::to_string(static_cast<int>(first_bad)));
+            std::lock_guard<std::mutex> lock(g_control_mutex);
+            ok_to_emit = !g_disabled.load(std::memory_order_relaxed) &&
+                         !g_exiting.load(std::memory_order_relaxed) &&
+                         !g_frame_sm.suspended &&
+                         !g_frame_sm.present_pre_done &&
+                         g_cur_token == ft;
+        }
+        if (ok_to_emit)
+        {
+            sl::Result first_bad = sl::Result::eOk;
+            for (std::size_t i = 0; i < submit_act.pcl_count; ++i)
+            {
+                const sl::Result m = se_sl_pcl_set_marker(
+                    g_feature_fns.pcl_set_marker,
+                    static_cast<sl::PCLMarker>(submit_act.pcl_markers[i]), ft);
+                if (m != sl::Result::eOk && first_bad == sl::Result::eOk)
+                    first_bad = m;
+            }
+            if (first_bad != sl::Result::eOk)
+            {
+                NGX_DLSSG_LOG_ONCE(2, dlssg_pcl_submit_failed,
+                                   std::string("ngx_dlssg pcl_submit_failed res=") +
+                                       std::to_string(static_cast<int>(first_bad)));
+            }
         }
     }
 }
@@ -9014,7 +9080,10 @@ void on_present_pre(void *proxy_swapchain) noexcept
 
     PresentPreActions act {};
     sl::FrameToken *ft = nullptr;
+    sl::FrameToken *promoted_ft = nullptr;
     {
+        // 2026-12-27：持 g_pcl_mutex -> g_control_mutex 保证与 on_render_submit_start() 的 1,2 严格串行。
+        std::lock_guard<std::mutex> pcl_lock(g_pcl_mutex);
         std::lock_guard<std::mutex> lock(g_control_mutex);
         if (!dlssg_submission_allowed())
         {
@@ -9024,61 +9093,84 @@ void on_present_pre(void *proxy_swapchain) noexcept
         if (g_disabled.load(std::memory_order_relaxed) ||
             g_exiting.load(std::memory_order_relaxed))
             return;
+        if (!g_frame_sm.suspended)
+        {
+            g_present_thread_id.store(GetCurrentThreadId(), std::memory_order_release);
+            g_render_submit_pending.store(false, std::memory_order_release);
+        }
         act = g_frame_sm.on_present_pre();
         // 非 3D 帧在此处立即标记中断，确保即使后续获取 token 失败也不漏标。
-        if (act.acquire_token)
+        if (act.is_non_3d)
         {
             g_last_presented_frames.store(1u, std::memory_order_release);
             g_presented_warmup_probes = 0u;
             g_temporal_reset.mark_discontinuity();
             g_camera_history.clear();
+            if (!act.acquire_token)
+                promoted_ft = g_primed_token;
+            g_primed_token = nullptr;
+            if (promoted_ft != nullptr)
+                g_cur_token = promoted_ft;
+        }
+        else if (act.pcl_count > 0u)
+        {
+            g_primed_token = nullptr;
         }
         ft = g_cur_token;
     }
-    if (!act.acquire_token && act.pcl_count == 0u)
+    if (!act.is_non_3d && act.pcl_count == 0u)
         return;
 
     const sl::ViewportHandle vp(0);
 
-    if (act.acquire_token)
+    if (act.is_non_3d)
     {
-        // 非 3D 帧：锁外取 token。
-        sl::FrameToken *new_ft = nullptr;
-        sl::Result r = se_sl_get_new_frame_token(g_core.get_new_frame_token, &new_ft, nullptr);
-        if (r != sl::Result::eOk || new_ft == nullptr)
+        if (act.acquire_token || promoted_ft == nullptr)
         {
+            // 非 3D 帧（未预热）：锁外取 token。
+            sl::FrameToken *new_ft = nullptr;
+            sl::Result r = se_sl_get_new_frame_token(g_core.get_new_frame_token, &new_ft, nullptr);
+            if (r != sl::Result::eOk || new_ft == nullptr)
+            {
+                {
+                    std::lock_guard<std::mutex> lock(g_control_mutex);
+                    g_frame_sm.on_token_acquire_failed();
+                    g_cur_token = nullptr;
+                    clear_primed_state_locked();
+                }
+                NGX_DLSSG_LOG_ONCE(2, dlssg_present_pre_token_failed,
+                                   std::string("ngx_dlssg present_pre_token_failed res=") +
+                                       std::to_string(static_cast<int>(r)));
+                return;
+            }
+
+            // 2026-12-20（Stage B）：重新加锁复查后写入 g_cur_token；非 3D 分支额外检查
+            // !is_3d_frame && present_pre_done，防止与并发 suspend/destroy 竞态。
+            bool valid_frame = false;
             {
                 std::lock_guard<std::mutex> lock(g_control_mutex);
-                g_frame_sm.on_token_acquire_failed();
-                g_cur_token = nullptr;
+                if (!g_disabled.load(std::memory_order_relaxed) &&
+                    !g_exiting.load(std::memory_order_relaxed) && g_frame_sm.in_frame &&
+                    !g_frame_sm.is_3d_frame && g_frame_sm.present_pre_done)
+                {
+                    g_cur_token = new_ft;
+                    valid_frame = true;
+                }
+                else
+                {
+                    g_frame_sm.on_token_acquire_failed();
+                    g_cur_token = nullptr;
+                    clear_primed_state_locked();
+                }
             }
-            NGX_DLSSG_LOG_ONCE(2, dlssg_present_pre_token_failed,
-                               std::string("ngx_dlssg present_pre_token_failed res=") +
-                                   std::to_string(static_cast<int>(r)));
-            return;
+            if (!valid_frame)
+                return;
+            ft = new_ft;
         }
-
-        // 2026-12-20（Stage B）：重新加锁复查后写入 g_cur_token；非 3D 分支额外检查
-        // !is_3d_frame && present_pre_done，防止与并发 suspend/destroy 竞态。
-        bool valid_frame = false;
+        else
         {
-            std::lock_guard<std::mutex> lock(g_control_mutex);
-            if (!g_disabled.load(std::memory_order_relaxed) &&
-                !g_exiting.load(std::memory_order_relaxed) && g_frame_sm.in_frame &&
-                !g_frame_sm.is_3d_frame && g_frame_sm.present_pre_done)
-            {
-                g_cur_token = new_ft;
-                valid_frame = true;
-            }
-            else
-            {
-                g_frame_sm.on_token_acquire_failed();
-                g_cur_token = nullptr;
-            }
+            ft = promoted_ft;
         }
-        if (!valid_frame)
-            return;
-        ft = new_ft;
 
         {
             std::lock_guard<std::mutex> lock(g_uialpha_mutex);
@@ -9145,12 +9237,24 @@ void on_present_pre(void *proxy_swapchain) noexcept
             }
         }
 
-        if (g_feature_fns.pcl_set_marker != nullptr)
+        if (act.pcl_count > 0u && ft != nullptr && g_feature_fns.pcl_set_marker != nullptr)
         {
-            for (std::size_t i = 0; i < act.pcl_count; ++i)
+            std::lock_guard<std::mutex> pcl_lock(g_pcl_mutex);
+            bool ok_to_emit = false;
             {
-                (void)se_sl_pcl_set_marker(g_feature_fns.pcl_set_marker,
-                                           static_cast<sl::PCLMarker>(act.pcl_markers[i]), ft);
+                std::lock_guard<std::mutex> lock(g_control_mutex);
+                ok_to_emit = !g_disabled.load(std::memory_order_relaxed) &&
+                             !g_exiting.load(std::memory_order_relaxed) &&
+                             !g_frame_sm.suspended &&
+                             g_cur_token == ft;
+            }
+            if (ok_to_emit)
+            {
+                for (std::size_t i = 0; i < act.pcl_count; ++i)
+                {
+                    (void)se_sl_pcl_set_marker(g_feature_fns.pcl_set_marker,
+                                               static_cast<sl::PCLMarker>(act.pcl_markers[i]), ft);
+                }
             }
         }
     }
@@ -9544,12 +9648,24 @@ void on_present_pre(void *proxy_swapchain) noexcept
             }
         }
 
-        if (ft != nullptr && g_feature_fns.pcl_set_marker != nullptr)
+        if (act.pcl_count > 0u && ft != nullptr && g_feature_fns.pcl_set_marker != nullptr)
         {
-            for (std::size_t i = 0; i < act.pcl_count; ++i)
+            std::lock_guard<std::mutex> pcl_lock(g_pcl_mutex);
+            bool ok_to_emit = false;
             {
-                (void)se_sl_pcl_set_marker(g_feature_fns.pcl_set_marker,
-                                           static_cast<sl::PCLMarker>(act.pcl_markers[i]), ft);
+                std::lock_guard<std::mutex> lock(g_control_mutex);
+                ok_to_emit = !g_disabled.load(std::memory_order_relaxed) &&
+                             !g_exiting.load(std::memory_order_relaxed) &&
+                             !g_frame_sm.suspended &&
+                             g_cur_token == ft;
+            }
+            if (ok_to_emit)
+            {
+                for (std::size_t i = 0; i < act.pcl_count; ++i)
+                {
+                    (void)se_sl_pcl_set_marker(g_feature_fns.pcl_set_marker,
+                                               static_cast<sl::PCLMarker>(act.pcl_markers[i]), ft);
+                }
             }
         }
     }
@@ -9566,6 +9682,8 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
     PresentPostActions act {};
     sl::FrameToken *ft = nullptr;
     bool was_3d = false;
+    bool allow_prime = false;
+    std::uint64_t captured_epoch = 0;
     SwapchainDescSnapshot sc_desc {};
     FrameDimsCache dims {};
     std::vector<ComPtr<ID3D12Resource>> to_destroy;
@@ -9578,6 +9696,22 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
         was_3d = g_frame_sm.is_3d_frame;
         act = g_frame_sm.on_present_post(present_hr);
         ft = g_cur_token;
+        if (act.emit_present_end)
+        {
+            // 2026-12-27（R1 MINOR #5）：立即清零 g_cur_token，早于后续锁外查询与预热。
+            g_cur_token = nullptr;
+            g_render_submit_pending.store(false, std::memory_order_release);
+            g_primed_token = nullptr;
+        }
+        if (!g_disabled.load(std::memory_order_relaxed) && !g_frame_sm.suspended)
+            g_present_thread_id.store(GetCurrentThreadId(), std::memory_order_release);
+        captured_epoch = g_prime_epoch;
+        allow_prime = act.should_sleep &&
+                      g_active.load(std::memory_order_relaxed) &&
+                      !g_disabled.load(std::memory_order_relaxed) &&
+                      !g_exiting.load(std::memory_order_relaxed) &&
+                      !g_frame_sm.suspended &&
+                      dlssg_submission_allowed();
         sc_desc = g_swapchain_desc;
         dims = g_last_dims;
         sweep_retired_locked(to_destroy);
@@ -9588,6 +9722,7 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
     // 1) PresentEnd(5)：只要本帧 present_pre 已执行，先无条件发（即使 present_hr < 0）。
     if (act.emit_present_end && ft != nullptr && g_feature_fns.pcl_set_marker != nullptr)
     {
+        std::lock_guard<std::mutex> pcl_lock(g_pcl_mutex);
         const sl::Result end_res =
             se_sl_pcl_set_marker(g_feature_fns.pcl_set_marker, sl::PCLMarker::ePresentEnd, ft);
         if (end_res != sl::Result::eOk)
@@ -9603,57 +9738,7 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
         }
     }
 
-    // 2) 仅 present_hr >= 0 才锁外调用 SEH 包装的 slReflexSleep(*ft)；失败达阈锁存关闭。
-    bool latch_sleep_failed = false;
-    if (act.should_sleep && ft != nullptr)
-    {
-        const sl::Result sleep_res = (g_feature_fns.reflex_sleep != nullptr)
-                                         ? se_sl_reflex_sleep(g_feature_fns.reflex_sleep, ft)
-                                         : sl::Result::eErrorMissingProxy;
-        if (sleep_res == sl::Result::eOk)
-        {
-            std::lock_guard<std::mutex> lock(g_control_mutex);
-            if (!g_exiting.load(std::memory_order_relaxed))
-                (void)g_frame_sm.on_sleep_result(true);
-        }
-        else
-        {
-            bool reached = false;
-            {
-                std::lock_guard<std::mutex> lock(g_control_mutex);
-                if (!g_exiting.load(std::memory_order_relaxed))
-                {
-                    if (g_frame_sm.on_sleep_result(false))
-                    {
-                        g_disabled.store(true, std::memory_order_release);
-                        reached = true;
-                    }
-                }
-            }
-            if (reached)
-            {
-                latch_sleep_failed = true;
-                NGX_DLSSG_LOG_ONCE(1, dlssg_sleep_failed_threshold,
-                                   std::string("ngx_dlssg disabled reason=sleep_failed_threshold res=") +
-                                       std::to_string(static_cast<int>(sleep_res)));
-            }
-            else
-            {
-                static std::atomic<std::uint32_t> s_sleep_fail_count { 0 };
-                const std::uint32_t n =
-                    s_sleep_fail_count.fetch_add(1, std::memory_order_relaxed) + 1;
-                if (n <= 4u || (n % 256u) == 0u)
-                {
-                    log_msg(2, "ngx_dlssg sleep_failed res=" +
-                                   std::to_string(static_cast<int>(sleep_res)));
-                }
-            }
-        }
-    }
-    if (latch_sleep_failed)
-        best_effort_options_off();
-
-    // 3) 状态查询：P4 StateSampleGate 采样门控（健康态 180 帧 1 次；失败每 30 帧重试；
+    // 2) 2026-12-27：将状态查询前移至下一帧预热之前，避免 slDLSSGGetState 污染下一帧 Simulation 区间。
     //    key 变化 / 恢复 eOk / 生命周期重置后首帧立即采样）。查询参数按 P5 当前生效的
     //    Preset A 锁存态（已锁存则 effective_uialpha_fmt = 0）构造，确保与实际下发一致。
     if (act.query_state)
@@ -9854,14 +9939,150 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
         }
     }
 
-    // 4) 清 g_cur_token 并再扫一轮退休资源，锁外释放。
+    // 再扫一轮退休资源（锁外释放）。
     {
         std::lock_guard<std::mutex> lock(g_control_mutex);
-        if (act.emit_present_end && g_cur_token == ft)
-            g_cur_token = nullptr;
         sweep_retired_locked(to_destroy);
     }
     to_destroy.clear();
+
+    // 3) 2026-12-27（下一帧 token 预热）：先取新 next_ft → 无锁 slReflexSleep(*next_ft) →
+    //    持 g_pcl_mutex 两次 epoch 复核并立即发 eSimulationStart(0, next_ft)，武装 pending；
+    //    SimulationEnd(1)+RenderSubmitStart(2) 延后至下一帧首个 RT/DSV/UAV 绑定。
+    bool latch_sleep_failed = false;
+    if (allow_prime)
+    {
+        sl::FrameToken *next_ft = nullptr;
+        const sl::Result tok_res =
+            se_sl_get_new_frame_token(g_core.get_new_frame_token, &next_ft, nullptr);
+        if (tok_res != sl::Result::eOk || next_ft == nullptr)
+        {
+            NGX_DLSSG_LOG_ONCE(2, dlssg_post_prime_token_failed,
+                               std::string("ngx_dlssg post_prime_token_failed res=") +
+                                   std::to_string(static_cast<int>(tok_res)));
+        }
+        else
+        {
+            const sl::Result sleep_res =
+                (g_feature_fns.reflex_sleep != nullptr)
+                    ? se_sl_reflex_sleep(g_feature_fns.reflex_sleep, next_ft)
+                    : sl::Result::eErrorMissingProxy;
+            if (sleep_res == sl::Result::eOk)
+            {
+                const auto can_commit_prime = [captured_epoch]() noexcept -> bool
+                {
+                    return g_active.load(std::memory_order_relaxed) &&
+                           !g_disabled.load(std::memory_order_relaxed) &&
+                           !g_exiting.load(std::memory_order_relaxed) &&
+                           !g_frame_sm.suspended &&
+                           !g_frame_sm.in_frame &&
+                           !g_frame_sm.present_pre_done &&
+                           !g_frame_sm.primed &&
+                           g_prime_epoch == captured_epoch &&
+                           dlssg_submission_allowed();
+                };
+                std::lock_guard<std::mutex> pcl_lock(g_pcl_mutex);
+                bool proceed = false;
+                {
+                    std::lock_guard<std::mutex> lock(g_control_mutex);
+                    proceed = can_commit_prime();
+                }
+                if (proceed)
+                {
+                    bool sim_ok = false;
+                    if (g_feature_fns.pcl_set_marker != nullptr)
+                    {
+                        const sl::Result m0 = se_sl_pcl_set_marker(
+                            g_feature_fns.pcl_set_marker,
+                            sl::PCLMarker::eSimulationStart, next_ft);
+                        sim_ok = (m0 == sl::Result::eOk);
+                        if (!sim_ok)
+                        {
+                            NGX_DLSSG_LOG_ONCE(
+                                2, dlssg_pcl_sim_start_failed,
+                                std::string("ngx_dlssg pcl_submit_failed res=") +
+                                    std::to_string(static_cast<int>(m0)));
+                        }
+                    }
+                    // 2026-12-27（R1 MAJOR #1）：二次 epoch 复核，防止发 eSimulationStart 期间
+                    // 并发 suspend/destroy/swapchain 重建引起 ABA 污染。
+                    {
+                        std::lock_guard<std::mutex> lock(g_control_mutex);
+                        if (can_commit_prime())
+                        {
+                            (void)g_frame_sm.on_sleep_result(true);
+                            if (g_frame_sm.on_next_frame_primed(sim_ok))
+                            {
+                                g_primed_token = next_ft;
+                                g_present_thread_id.store(GetCurrentThreadId(),
+                                                          std::memory_order_release);
+                                g_render_submit_pending.store(true,
+                                                              std::memory_order_release);
+                            }
+                        }
+                    }
+                }
+            }
+            else
+            {
+                bool reached = false;
+                {
+                    std::lock_guard<std::mutex> lock(g_control_mutex);
+                    if (!g_exiting.load(std::memory_order_relaxed) &&
+                        !g_disabled.load(std::memory_order_relaxed) &&
+                        !g_frame_sm.suspended &&
+                        g_prime_epoch == captured_epoch)
+                    {
+                        if (g_frame_sm.on_sleep_result(false))
+                        {
+                            g_disabled.store(true, std::memory_order_release);
+                            g_last_presented_frames.store(1u, std::memory_order_release);
+                            clear_primed_state_locked();
+                            reached = true;
+                        }
+                        else if (g_active.load(std::memory_order_relaxed) &&
+                                 !g_frame_sm.in_frame &&
+                                 !g_frame_sm.present_pre_done &&
+                                 !g_frame_sm.primed &&
+                                 dlssg_submission_allowed())
+                        {
+                            // 2026-12-27（R2 MINOR #2）：Sleep 失败未达阈时仍保留预热 next_ft，
+                            // 标志 sim_start_emitted=false，下一帧首 RT 或 submit 补发 0,1,2。
+                            if (g_frame_sm.on_next_frame_primed(false))
+                            {
+                                g_primed_token = next_ft;
+                                g_present_thread_id.store(GetCurrentThreadId(),
+                                                          std::memory_order_release);
+                                g_render_submit_pending.store(true,
+                                                              std::memory_order_release);
+                            }
+                        }
+                    }
+                }
+                if (reached)
+                {
+                    latch_sleep_failed = true;
+                    NGX_DLSSG_LOG_ONCE(
+                        1, dlssg_sleep_failed_threshold,
+                        std::string("ngx_dlssg disabled reason=sleep_failed_threshold res=") +
+                            std::to_string(static_cast<int>(sleep_res)));
+                }
+                else
+                {
+                    static std::atomic<std::uint32_t> s_sleep_fail_count { 0 };
+                    const std::uint32_t n =
+                        s_sleep_fail_count.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (n <= 4u || (n % 256u) == 0u)
+                    {
+                        log_msg(2, "ngx_dlssg sleep_failed res=" +
+                                       std::to_string(static_cast<int>(sleep_res)));
+                    }
+                }
+            }
+        }
+    }
+    if (latch_sleep_failed)
+        best_effort_options_off();
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     // 2026-12-21（P0）：1/256 帧输出一条 ngx_dlssg_prof 窗口汇总（翻转 CS GPU µs +
     // slDLSSGSetOptions / slDLSSGGetState CPU µs），窗口计数取完即清零。
@@ -9877,6 +10098,56 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
 #endif
 }
 
+// 2026-12-27（精准 Render 线程 PCL/Reflex 边界）：
+// 以本帧首个 D3D11 RT/DSV/UAV 绑定作为 SimulationEnd(1)+RenderSubmitStart(2) 边界；
+// 跨线程过滤绝不清 pending，避免后台线程误吞主线程信号。
+void on_render_submit_start() noexcept
+{
+    if (!g_render_submit_pending.load(std::memory_order_acquire))
+        return;
+    const DWORD ptid = g_present_thread_id.load(std::memory_order_acquire);
+    if (ptid == 0u || GetCurrentThreadId() != ptid)
+        return;
+    if (!g_active.load(std::memory_order_acquire) ||
+        g_disabled.load(std::memory_order_acquire) ||
+        g_exiting.load(std::memory_order_acquire))
+        return;
+
+    std::lock_guard<std::mutex> pcl_lock(g_pcl_mutex);
+    RenderSubmitActions act {};
+    sl::FrameToken *ft = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        if (!g_active.load(std::memory_order_relaxed) ||
+            g_disabled.load(std::memory_order_relaxed) ||
+            g_exiting.load(std::memory_order_relaxed) ||
+            g_frame_sm.suspended ||
+            !g_render_submit_pending.load(std::memory_order_relaxed) ||
+            g_primed_token == nullptr)
+            return;
+        g_render_submit_pending.store(false, std::memory_order_release);
+        act = g_frame_sm.on_render_submit_start();
+        ft = g_primed_token;
+    }
+    if (!act.emit || act.pcl_count == 0u || ft == nullptr || g_feature_fns.pcl_set_marker == nullptr)
+        return;
+    sl::Result first_bad = sl::Result::eOk;
+    for (std::size_t i = 0; i < act.pcl_count; ++i)
+    {
+        const sl::Result m = se_sl_pcl_set_marker(
+            g_feature_fns.pcl_set_marker,
+            static_cast<sl::PCLMarker>(act.pcl_markers[i]), ft);
+        if (m != sl::Result::eOk && first_bad == sl::Result::eOk)
+            first_bad = m;
+    }
+    if (first_bad != sl::Result::eOk)
+    {
+        NGX_DLSSG_LOG_ONCE(2, dlssg_pcl_render_submit_failed,
+                           std::string("ngx_dlssg pcl_submit_failed res=") +
+                               std::to_string(static_cast<int>(first_bad)));
+    }
+}
+
 void on_suspend_pre(const char *reason) noexcept
 {
     if (!g_active.load(std::memory_order_acquire) ||
@@ -9886,12 +10157,15 @@ void on_suspend_pre(const char *reason) noexcept
     SuspendActions act {};
     sl::FrameToken *ft = nullptr;
     {
+        // 2026-12-27：先取 g_pcl_mutex 再取 g_control_mutex，与在途 PCL 发射互斥；不补发 ePresentEnd。
+        std::lock_guard<std::mutex> pcl_lock(g_pcl_mutex);
         std::lock_guard<std::mutex> lock(g_control_mutex);
         if (g_exiting.load(std::memory_order_relaxed))
             return;
         act = g_frame_sm.on_suspend_pre();
         ft = g_cur_token;
         g_cur_token = nullptr;
+        clear_primed_state_locked();
         g_uialpha_tagged_prev = false;
         g_last_dims.uialpha_fmt = 0u;
         g_last_presented_frames.store(1u, std::memory_order_release);
@@ -10045,6 +10319,8 @@ void on_destroy() noexcept
     g_upscaler_paused.store(false, std::memory_order_release);
     g_last_presented_frames.store(1u, std::memory_order_release);
     g_did_cloth_repair_this_frame.store(false, std::memory_order_release);
+    g_render_submit_pending.store(false, std::memory_order_release);
+    g_present_thread_id.store(0u, std::memory_order_release);
 
     std::vector<ComPtr<ID3D12Resource>> to_destroy;
     ComPtr<ID3D11Device> old_d11;
@@ -10052,6 +10328,7 @@ void on_destroy() noexcept
     {
         std::lock_guard<std::mutex> lock(g_control_mutex);
         g_cur_token = nullptr;
+        clear_primed_state_locked();
         g_proxy_swapchain = nullptr;
         g_frame_sm = FrameStateMachine {};
         if (g_disabled.load(std::memory_order_relaxed))
@@ -10104,14 +10381,17 @@ void detach_on_process_exit() noexcept
     g_applied_reflex_boost.store(false, std::memory_order_release);
     g_last_presented_frames.store(1u, std::memory_order_release);
     g_did_cloth_repair_this_frame.store(false, std::memory_order_release);
+    g_render_submit_pending.store(false, std::memory_order_release);
+    g_present_thread_id.store(0u, std::memory_order_release);
 
     // 2026-12-20（loader-lock 纪律）：只 try_lock + Detach() 全部 ComPtr，不调 slShutdown /
-    // FreeLibrary / 不阻塞等待任何锁。进程即将结束，未取得锁的资源交由 OS/驱动回收。
+    // FreeLibrary / 不阻塞等待任何锁；2026-12-27：绝不触碰 g_pcl_mutex。
     {
         std::unique_lock<std::mutex> lock(g_control_mutex, std::try_to_lock);
         if (lock.owns_lock())
         {
             g_cur_token = nullptr;
+            clear_primed_state_locked();
             g_proxy_swapchain = nullptr;
             g_presented_warmup_probes = 0u;
             (void)g_d3d11_device.Detach();

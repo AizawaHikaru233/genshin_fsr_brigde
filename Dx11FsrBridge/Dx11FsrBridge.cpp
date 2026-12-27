@@ -5360,7 +5360,12 @@ void STDMETHODCALLTYPE hooked_om_set_render_targets(ID3D11DeviceContext *context
     // 2026-12-25（NGX Reflex Phase 2）：以本帧首个 D3D11 RT/DSV 绑定作为提交起点；
     // 刻意不扫描 rtvs[] 元素以避免热路径解引用（即便遇到全空解绑，最多多触发一次待发帧起点）。
     if ((count > 0 && rtvs != nullptr) || dsv != nullptr)
+    {
         ngx_reflex::on_render_submit_start();
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+        ngx_dlssg::on_render_submit_start();
+#endif
+    }
 #endif
     if (d3d12_proxy::is_sdr_ui_redirect_active())
     {
@@ -5407,6 +5412,9 @@ void STDMETHODCALLTYPE hooked_om_set_render_targets_and_uavs(
          unordered_access_views != nullptr))
     {
         ngx_reflex::on_render_submit_start();
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+        ngx_dlssg::on_render_submit_start();
+#endif
     }
 #endif
     if (d3d12_proxy::is_sdr_ui_redirect_active())

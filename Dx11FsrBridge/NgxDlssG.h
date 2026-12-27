@@ -1156,8 +1156,16 @@ struct SubmitActions
     std::size_t pcl_count = 0;
 };
 
+struct RenderSubmitActions
+{
+    bool emit = false;
+    std::uint8_t pcl_markers[3] {};
+    std::size_t pcl_count = 0;
+};
+
 struct PresentPreActions
 {
+    bool is_non_3d = false;
     bool acquire_token = false;
     bool send_constants = false;
     bool reset = false;
@@ -1189,6 +1197,9 @@ struct FrameStateMachine
     bool present_pre_done = false;
     bool tags_set = false;
     bool is_3d_frame = false;
+    bool primed = false;
+    bool sim_start_emitted = false;
+    bool render_submit_started = false;
     bool suspended = false;
     bool disabled = false;
     std::uint32_t sleep_fail_streak = 0;
@@ -1202,6 +1213,50 @@ struct FrameStateMachine
         is_3d_frame = false;
     }
 
+    inline void clear_primed_flags() noexcept
+    {
+        primed = false;
+        sim_start_emitted = false;
+        render_submit_started = false;
+    }
+
+    // 2026-12-27（精准 Render 线程 PCL/Reflex 边界）：记录下一帧 token 已在 on_present_post 预热。
+    inline bool on_next_frame_primed(bool sleep_ok) noexcept
+    {
+        if (disabled || suspended || in_frame || primed)
+            return false;
+        primed = true;
+        sim_start_emitted = sleep_ok;
+        render_submit_started = false;
+        return true;
+    }
+
+    // 2026-12-27：在下一帧首个 D3D11 RT/DSV/UAV 绑定处补发 SimulationEnd(1)+RenderSubmitStart(2)
+    //（若此前 Sleep/SimulationStart 未成功，则一并补发 SimulationStart(0)）。
+    inline RenderSubmitActions on_render_submit_start() noexcept
+    {
+        RenderSubmitActions out {};
+        if (disabled || suspended || !primed || in_frame || render_submit_started)
+            return out;
+        render_submit_started = true;
+        out.emit = true;
+        if (sim_start_emitted)
+        {
+            out.pcl_markers[0] = 1;
+            out.pcl_markers[1] = 2;
+            out.pcl_count = 2;
+        }
+        else
+        {
+            out.pcl_markers[0] = 0;
+            out.pcl_markers[1] = 1;
+            out.pcl_markers[2] = 2;
+            out.pcl_count = 3;
+            sim_start_emitted = true;
+        }
+        return out;
+    }
+
     inline SubmitActions on_upscale_submit(bool pool_ready, bool pool_share_failed) noexcept
     {
         SubmitActions out {};
@@ -1209,6 +1264,7 @@ struct FrameStateMachine
         {
             disabled = true;
             clear_frame_flags();
+            clear_primed_flags();
             out.fatal = true;
             return out;
         }
@@ -1224,21 +1280,48 @@ struct FrameStateMachine
         is_3d_frame = true;
         tags_set = true;
         out.accepted = true;
-        out.acquire_token = true;
         out.send_constants = true;
         out.set_tags = true;
         out.options_mode = Mode::On;
         out.num_frames_to_generate = 1;
-        out.pcl_markers[0] = 0;
-        out.pcl_markers[1] = 1;
-        out.pcl_markers[2] = 2;
-        out.pcl_count = 3;
+        if (!primed)
+        {
+            out.acquire_token = true;
+            out.pcl_markers[0] = 0;
+            out.pcl_markers[1] = 1;
+            out.pcl_markers[2] = 2;
+            out.pcl_count = 3;
+            return out;
+        }
+        primed = false;
+        out.acquire_token = false;
+        if (render_submit_started)
+        {
+            out.pcl_count = 0;
+        }
+        else if (sim_start_emitted)
+        {
+            out.pcl_markers[0] = 1;
+            out.pcl_markers[1] = 2;
+            out.pcl_count = 2;
+            render_submit_started = true;
+        }
+        else
+        {
+            out.pcl_markers[0] = 0;
+            out.pcl_markers[1] = 1;
+            out.pcl_markers[2] = 2;
+            out.pcl_count = 3;
+            sim_start_emitted = true;
+            render_submit_started = true;
+        }
         return out;
     }
 
     inline void on_token_acquire_failed() noexcept
     {
         clear_frame_flags();
+        clear_primed_flags();
     }
 
     inline PresentPreActions on_present_pre() noexcept
@@ -1255,23 +1338,60 @@ struct FrameStateMachine
             return out;
         }
         const bool clear = tags_set;
+        const bool was_primed = primed;
+        const bool had_sim_start = sim_start_emitted;
+        const bool had_render_submit = render_submit_started;
         in_frame = true;
         token_acquired = true;
         present_pre_done = true;
         is_3d_frame = false;
         tags_set = false;
-        out.acquire_token = true;
+        out.is_non_3d = true;
         out.send_constants = true;
         out.reset = true;
         out.clear_tags = clear;
         out.options_mode = Mode::Off;
         out.num_frames_to_generate = 1;
-        out.pcl_markers[0] = 0;
-        out.pcl_markers[1] = 1;
-        out.pcl_markers[2] = 2;
-        out.pcl_markers[3] = 3;
-        out.pcl_markers[4] = 4;
-        out.pcl_count = 5;
+        if (!was_primed)
+        {
+            out.acquire_token = true;
+            out.pcl_markers[0] = 0;
+            out.pcl_markers[1] = 1;
+            out.pcl_markers[2] = 2;
+            out.pcl_markers[3] = 3;
+            out.pcl_markers[4] = 4;
+            out.pcl_count = 5;
+        }
+        else
+        {
+            out.acquire_token = false;
+            primed = false;
+            if (had_render_submit)
+            {
+                out.pcl_markers[0] = 3;
+                out.pcl_markers[1] = 4;
+                out.pcl_count = 2;
+            }
+            else if (had_sim_start)
+            {
+                out.pcl_markers[0] = 1;
+                out.pcl_markers[1] = 2;
+                out.pcl_markers[2] = 3;
+                out.pcl_markers[3] = 4;
+                out.pcl_count = 4;
+            }
+            else
+            {
+                out.pcl_markers[0] = 0;
+                out.pcl_markers[1] = 1;
+                out.pcl_markers[2] = 2;
+                out.pcl_markers[3] = 3;
+                out.pcl_markers[4] = 4;
+                out.pcl_count = 5;
+            }
+            sim_start_emitted = true;
+            render_submit_started = true;
+        }
         return out;
     }
 
@@ -1284,6 +1404,7 @@ struct FrameStateMachine
         out.should_sleep = present_hr >= 0;
         out.query_state = true;
         clear_frame_flags();
+        clear_primed_flags();
         return out;
     }
 
@@ -1293,6 +1414,7 @@ struct FrameStateMachine
         suspended = true;
         const bool clear = tags_set;
         clear_frame_flags();
+        clear_primed_flags();
         out.send_options_off = true;
         out.num_frames_to_generate = 1;
         out.clear_tags = clear;
@@ -1327,6 +1449,7 @@ struct FrameStateMachine
     {
         disabled = true;
         clear_frame_flags();
+        clear_primed_flags();
         return true;
     }
 };
@@ -1349,6 +1472,7 @@ struct DlssgOptionsKey
     std::uint32_t color_format = 0;
     std::uint32_t hudless_fmt = 0;
     std::uint32_t uialpha_fmt = 0;
+    std::uint32_t queue_parallelism_mode = 0u;
 
     bool operator==(const DlssgOptionsKey &o) const noexcept
     {
@@ -1358,7 +1482,8 @@ struct DlssgOptionsKey
                num_back_buffers == o.num_back_buffers && render_w == o.render_w &&
                render_h == o.render_h && color_w == o.color_w && color_h == o.color_h &&
                color_format == o.color_format && hudless_fmt == o.hudless_fmt &&
-               uialpha_fmt == o.uialpha_fmt;
+               uialpha_fmt == o.uialpha_fmt &&
+               queue_parallelism_mode == o.queue_parallelism_mode;
     }
     bool operator!=(const DlssgOptionsKey &o) const noexcept
     {
@@ -1368,6 +1493,7 @@ struct DlssgOptionsKey
 
 
 // 2026-12-21（P5）：UIAlpha Preset A 回退锁存（指纹）与 epoch 提交判据（纯逻辑，单测覆盖）。
+// 2026-12-27：queue_parallelism_mode 当前固定为 0u（eBlockPresentingClientQueue），暂不纳入指纹字段。
 struct UiAlphaFallbackLatch
 {
     bool active = false;
@@ -2429,6 +2555,7 @@ bool init_streamline_swapchain(void *native_factory, void *native_d12, const voi
                                std::int32_t *out_hr) noexcept;
 
 void on_swapchain_created(void *d3d11_device, void *d3d12_native_dev, void *proxy_swapchain) noexcept;
+void on_render_submit_start() noexcept;
 void on_upscale_submit(const void *input, void *context) noexcept;
 void on_post_dispatch_pre_overlay(void *context, void *output_target) noexcept;
 bool is_ui_capture_armed() noexcept;

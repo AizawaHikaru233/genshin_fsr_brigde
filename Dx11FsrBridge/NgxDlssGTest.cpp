@@ -1167,9 +1167,171 @@ void test_dlssg_options_key()
     { auto c = a; c.color_format = 28; CHECK(a != c); }
     { auto c = a; c.hudless_fmt = 0; CHECK(a != c); }
     { auto c = a; c.uialpha_fmt = 0; CHECK(a != c); }
+    { auto c = a; c.queue_parallelism_mode = 1u; CHECK(a != c); }
     DlssgOptionsKey d1 {};
     DlssgOptionsKey d2 {};
     CHECK(d1 == d2);
+}
+
+// 2026-12-27（精准 Render 线程 PCL/Reflex 边界）：primed 3D 路径、RT 绑定边界、Sleep 失败回退、
+// opened_ok==false 回滚保留 primed。
+void test_state_machine_primed_3d_and_fallbacks()
+{
+    using namespace ngx_dlssg;
+
+    const std::uint8_t p012[] = {0, 1, 2};
+    const std::uint8_t p12[] = {1, 2};
+    const std::uint8_t p34[] = {3, 4};
+
+    // 正常 primed 3D：Sleep ok → RT 绑定 {1,2} → submit pcl_count=0 → present_pre {3,4} → post。
+    {
+        FrameStateMachine sm {};
+        CHECK(sm.on_next_frame_primed(true));
+        CHECK(sm.primed && sm.sim_start_emitted && !sm.render_submit_started);
+        CHECK(!sm.on_next_frame_primed(true)); // 重复预热被拒
+
+        RenderSubmitActions rs = sm.on_render_submit_start();
+        CHECK(rs.emit && pcl_eq(rs.pcl_markers, rs.pcl_count, p12, 2));
+        CHECK(sm.render_submit_started);
+
+        RenderSubmitActions rs2 = sm.on_render_submit_start();
+        CHECK(!rs2.emit && rs2.pcl_count == 0u);
+
+        SubmitActions s = sm.on_upscale_submit(true, false);
+        CHECK(s.accepted && !s.acquire_token && s.send_constants && s.set_tags);
+        CHECK(s.options_mode == Mode::On && s.num_frames_to_generate == 1u);
+        CHECK_EQ(s.pcl_count, 0u);
+        CHECK(!sm.primed && sm.in_frame && sm.is_3d_frame);
+
+        PresentPreActions pre = sm.on_present_pre();
+        CHECK(!pre.is_non_3d && !pre.acquire_token && pcl_eq(pre.pcl_markers, pre.pcl_count, p34, 2));
+
+        PresentPostActions post = sm.on_present_post(0);
+        CHECK(post.emit_present_end && post.should_sleep && post.query_state);
+        CHECK(!sm.primed && !sm.sim_start_emitted && !sm.render_submit_started);
+    }
+
+    // primed 3D 无 RT 绑定：submit 直接补 {1,2}。
+    {
+        FrameStateMachine sm {};
+        CHECK(sm.on_next_frame_primed(true));
+        SubmitActions s = sm.on_upscale_submit(true, false);
+        CHECK(s.accepted && !s.acquire_token && pcl_eq(s.pcl_markers, s.pcl_count, p12, 2));
+        PresentPreActions pre = sm.on_present_pre();
+        CHECK(!pre.is_non_3d && pcl_eq(pre.pcl_markers, pre.pcl_count, p34, 2));
+    }
+
+    // Sleep 失败（on_next_frame_primed(false)）：RT 绑定补 {0,1,2}，submit 不再发。
+    {
+        FrameStateMachine sm {};
+        CHECK(sm.on_next_frame_primed(false));
+        RenderSubmitActions rs = sm.on_render_submit_start();
+        CHECK(rs.emit && pcl_eq(rs.pcl_markers, rs.pcl_count, p012, 3));
+        CHECK(sm.sim_start_emitted && sm.render_submit_started);
+        SubmitActions s = sm.on_upscale_submit(true, false);
+        CHECK(s.accepted && !s.acquire_token && s.pcl_count == 0u);
+    }
+
+    // Sleep 失败且无 RT 绑定：submit 补 {0,1,2}。
+    {
+        FrameStateMachine sm {};
+        CHECK(sm.on_next_frame_primed(false));
+        SubmitActions s = sm.on_upscale_submit(true, false);
+        CHECK(s.accepted && !s.acquire_token && pcl_eq(s.pcl_markers, s.pcl_count, p012, 3));
+    }
+
+    // opened_ok == false 回滚保留 primed 后，非 3D on_present_pre() 复用同一 token。
+    {
+        FrameStateMachine sm {};
+        CHECK(sm.on_next_frame_primed(true));
+        RenderSubmitActions rs = sm.on_render_submit_start();
+        CHECK(rs.emit && pcl_eq(rs.pcl_markers, rs.pcl_count, p12, 2));
+
+        const FrameStateMachine prev_sm = sm;
+        SubmitActions s = sm.on_upscale_submit(true, false);
+        CHECK(s.accepted && !s.acquire_token);
+        sm = prev_sm; // 模拟 opened_ok == false 回滚
+        CHECK(sm.primed && sm.sim_start_emitted && sm.render_submit_started && !sm.in_frame);
+
+        PresentPreActions pre = sm.on_present_pre();
+        CHECK(pre.is_non_3d && !pre.acquire_token && pcl_eq(pre.pcl_markers, pre.pcl_count, p34, 2));
+        CHECK(!sm.primed && sm.in_frame && !sm.is_3d_frame && sm.present_pre_done);
+    }
+
+    // disabled / suspended / in_frame 均拒绝 on_next_frame_primed。
+    {
+        FrameStateMachine sm {};
+        sm.suspended = true;
+        CHECK(!sm.on_next_frame_primed(true));
+        sm.suspended = false;
+        sm.disabled = true;
+        CHECK(!sm.on_next_frame_primed(true));
+        sm.disabled = false;
+        CHECK(sm.on_upscale_submit(true, false).accepted);
+        CHECK(!sm.on_next_frame_primed(true));
+    }
+}
+
+// 2026-12-27：primed 非 3D 路径及 suspend / fatal / token_acquire_failed 清理 primed 状态。
+void test_state_machine_primed_non3d_and_clear()
+{
+    using namespace ngx_dlssg;
+
+    const std::uint8_t p12[] = {1, 2};
+    const std::uint8_t p34[] = {3, 4};
+    const std::uint8_t p1234[] = {1, 2, 3, 4};
+    const std::uint8_t p01234[] = {0, 1, 2, 3, 4};
+
+    // 非 3D 无 RT（Sleep ok）→ {1,2,3,4}。
+    {
+        FrameStateMachine sm {};
+        CHECK(sm.on_next_frame_primed(true));
+        PresentPreActions pre = sm.on_present_pre();
+        CHECK(pre.is_non_3d && !pre.acquire_token && pre.send_constants && pre.reset);
+        CHECK(pre.options_mode == Mode::Off && pre.num_frames_to_generate == 1u);
+        CHECK(pcl_eq(pre.pcl_markers, pre.pcl_count, p1234, 4));
+        CHECK(!sm.primed);
+    }
+
+    // 非 3D 有 RT（Sleep ok）→ RT {1,2}，present_pre {3,4}。
+    {
+        FrameStateMachine sm {};
+        CHECK(sm.on_next_frame_primed(true));
+        RenderSubmitActions rs = sm.on_render_submit_start();
+        CHECK(rs.emit && pcl_eq(rs.pcl_markers, rs.pcl_count, p12, 2));
+        PresentPreActions pre = sm.on_present_pre();
+        CHECK(pre.is_non_3d && !pre.acquire_token && pcl_eq(pre.pcl_markers, pre.pcl_count, p34, 2));
+        CHECK(!sm.primed);
+    }
+
+    // 非 3D 无 RT（Sleep 失败）→ {0,1,2,3,4}。
+    {
+        FrameStateMachine sm {};
+        CHECK(sm.on_next_frame_primed(false));
+        PresentPreActions pre = sm.on_present_pre();
+        CHECK(pre.is_non_3d && !pre.acquire_token && pcl_eq(pre.pcl_markers, pre.pcl_count, p01234, 5));
+        CHECK(!sm.primed);
+    }
+
+    // suspend / fatal / token_acquire_failed 清空 primed 状态。
+    {
+        FrameStateMachine sm {};
+        CHECK(sm.on_next_frame_primed(true));
+        (void)sm.on_suspend_pre();
+        CHECK(!sm.primed && !sm.sim_start_emitted && !sm.render_submit_started);
+    }
+    {
+        FrameStateMachine sm {};
+        CHECK(sm.on_next_frame_primed(true));
+        CHECK(sm.on_fatal_error());
+        CHECK(!sm.primed && !sm.sim_start_emitted && !sm.render_submit_started);
+    }
+    {
+        FrameStateMachine sm {};
+        CHECK(sm.on_next_frame_primed(true));
+        sm.on_token_acquire_failed();
+        CHECK(!sm.primed && !sm.sim_start_emitted && !sm.render_submit_started);
+    }
 }
 
 // 2026-12-21（P4）：StateSampleGate 采样门控（健康 180 帧 1 次 / 失败 30 帧重试 / 恢复立即）。
@@ -3442,6 +3604,8 @@ int main()
     test_state_machine_rollback_and_non3d();
     test_state_machine_latch_suspend_fatal();
     test_dlssg_options_key();
+    test_state_machine_primed_3d_and_fallbacks();
+    test_state_machine_primed_non3d_and_clear();
     test_state_sample_gate();
     test_ui_alpha_fallback_latch();
     test_sdr_uialpha_pure_logic();
