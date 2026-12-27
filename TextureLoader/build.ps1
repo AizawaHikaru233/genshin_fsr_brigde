@@ -98,9 +98,10 @@ function Assert-BuildDirCodePageConsistent
         throw ('构建目录的代码页认证无法进行：找不到 ' + $cmakeFiles +
             '（configure 未真正完成，或生成器不是 Ninja）。')
     }
-    # <版本> 目录：CMakeFiles 下唯一匹配 ^\d+(\.\d+)+$ 的目录；0 个或多个都抛错，不猜。
+    # <版本> 目录：CMakeFiles 下唯一匹配 ^\d+(\.\d+)+(-[A-Za-z0-9._-]+)?$ 的目录（兼容 VS 18 内置
+    # CMake 的 4.3.1-msvc1 等厂商后缀）；0 个或多个都抛错，不猜。
     $versionDirs = @(Get-ChildItem -LiteralPath $cmakeFiles -Directory -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '^\d+(\.\d+)+$' })
+        Where-Object { $_.Name -match '^\d+(\.\d+)+(-[A-Za-z0-9._-]+)?$' })
     if ($versionDirs.Count -ne 1)
     {
         throw ('构建目录的代码页认证无法进行：' + $cmakeFiles + ' 下匹配版本号形态的目录有 ' +
