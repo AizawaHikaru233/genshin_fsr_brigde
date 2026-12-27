@@ -530,6 +530,26 @@ MrtOut main(float4 pos : SV_Position)
 }
 )";
 
+        // 2026-12-27（帧生成启动崩溃）：同线程重入保护。
+        // ResizeTarget / SetFullscreenState 在持 m_mutex 调用真实 DXGI 时会同步派发窗口消息；
+        // 游戏的 WM_ACTIVATE 处理可能再次进入本代理并调用 SetFullscreenState。std::mutex 不可重入，
+        // 旧路径会在 msvcp140 的 _Mtx_lock 处抛 C++ 异常，最终以 0xC000041D 结束进程。
+        // 这里只放行“同一线程、同一代理、真实 DXGI 调用期间”的嵌套状态调用：跳过重复的
+        // drain_present_thread_locked / wait_fg_presents_locked 与 Streamline suspend/resume 回调，
+        // 直接转发真实交换链。锁本身仍由最外层调用持有，其他线程仍被 m_mutex 挡住。
+        thread_local const void *g_state_call_lock_owner = nullptr;
+        struct StateCallLockOwnerScope
+        {
+            const void *previous = nullptr;
+            explicit StateCallLockOwnerScope(const void *owner) : previous(g_state_call_lock_owner)
+            {
+                g_state_call_lock_owner = owner;
+            }
+            ~StateCallLockOwnerScope() { g_state_call_lock_owner = previous; }
+            StateCallLockOwnerScope(const StateCallLockOwnerScope &) = delete;
+            StateCallLockOwnerScope &operator=(const StateCallLockOwnerScope &) = delete;
+        };
+
         class SwapChainProxy final : public IDXGISwapChain4
         {
         public:
@@ -2553,6 +2573,21 @@ MrtOut main(float4 pos : SV_Position)
 
             HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL fullscreen, IDXGIOutput *target) override
             {
+                // 同线程重入：外层 ResizeTarget/SetFullscreenState 正持有 m_mutex 且正在真实 DXGI
+                // 调用中派发窗口消息。这里不能再碰 m_mutex，只转发真实状态变更；外层的
+                // on_state_post 负责恢复 Streamline/帧生成状态。
+                if (g_state_call_lock_owner == static_cast<const void *>(this))
+                {
+                    if (!m_real_sc)
+                        return E_FAIL;
+                    if (m_cb.log)
+                        m_cb.log("d3d12_proxy_reentrant_set_fullscreen_state");
+                    const HRESULT reentrant_hr = m_real_sc->SetFullscreenState(fullscreen, target);
+                    if (SUCCEEDED(reentrant_hr))
+                        m_fullscreen.store(fullscreen != FALSE, std::memory_order_release);
+                    return reentrant_hr;
+                }
+
                 const bool sl = m_streamline_mode;
                 if (sl && m_cb.streamline.on_suspend_pre != nullptr)
                     m_cb.streamline.on_suspend_pre(m_cb.streamline.user, this, "set_fullscreen_state");
@@ -2565,6 +2600,7 @@ MrtOut main(float4 pos : SV_Position)
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
                         wait_fg_presents_locked();
 #endif
+                        StateCallLockOwnerScope state_call_owner(this);
                         hr = m_real_sc->SetFullscreenState(fullscreen, target);
                         if (SUCCEEDED(hr))
                             m_fullscreen.store(fullscreen != FALSE, std::memory_order_release);
@@ -2719,6 +2755,15 @@ MrtOut main(float4 pos : SV_Position)
 
             HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC *new_target) override
             {
+                if (g_state_call_lock_owner == static_cast<const void *>(this))
+                {
+                    if (!m_real_sc)
+                        return E_FAIL;
+                    if (m_cb.log)
+                        m_cb.log("d3d12_proxy_reentrant_resize_target");
+                    return m_real_sc->ResizeTarget(new_target);
+                }
+
                 const bool sl = m_streamline_mode;
                 if (sl && m_cb.streamline.on_suspend_pre != nullptr)
                     m_cb.streamline.on_suspend_pre(m_cb.streamline.user, this, "resize_target");
@@ -2731,6 +2776,7 @@ MrtOut main(float4 pos : SV_Position)
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
                         wait_fg_presents_locked();
 #endif
+                        StateCallLockOwnerScope state_call_owner(this);
                         hr = m_real_sc->ResizeTarget(new_target);
                     }
                 }
