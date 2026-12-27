@@ -124,6 +124,23 @@ namespace d3d12_proxy
         return force_disable_vsync ? 0u : requested_sync_interval;
     }
 
+    // 2026-12-27（稳定性硬化）：统一设备移除围栏哨兵（UINT64_MAX）与停机解卡哨兵判定。
+    // D3D12 规定设备移除时 GetCompletedValue() 返回 UINT64_MAX；停机解卡使用 UINT64_MAX >> 1，
+    // 避免与设备移除哨兵混淆的同时覆盖全部正常单调围栏值。
+    inline constexpr std::uint64_t k_shutdown_fence_sentinel = (UINT64_MAX >> 1);
+
+    inline constexpr bool is_device_removed_fence_value(std::uint64_t completed) noexcept
+    {
+        return completed == UINT64_MAX;
+    }
+
+    inline constexpr bool is_fence_wait_needed(
+        std::uint64_t completed,
+        std::uint64_t target) noexcept
+    {
+        return target != 0u && !is_device_removed_fence_value(completed) && completed < target;
+    }
+
     using LogFn = void (*)(const std::string &line);
     using HdrStateFn = void (*)(bool hdr10);
     using OutputSizeFn = void (*)(std::uint32_t width, std::uint32_t height);

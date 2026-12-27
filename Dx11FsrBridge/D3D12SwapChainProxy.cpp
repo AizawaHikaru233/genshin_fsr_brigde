@@ -2298,9 +2298,11 @@ MrtOut main(float4 pos : SV_Position)
                 m_allow_tearing = allow_tearing;
 
                 // 拉取真实 BackBuffer 并创建共享位图。
-                if (FAILED(create_shared_backbuffer_locked(req_desc->Format,
-                                                           d12_desc.Width,
-                                                           d12_desc.Height)))
+                // 2026-12-27（稳定性硬化）：create_shared_backbuffer_locked 返回 bool，
+                // 旧写法 FAILED(false) 恒为 FALSE 会静默吞掉初始化共享后缓冲失败。
+                if (!create_shared_backbuffer_locked(req_desc->Format,
+                                                     d12_desc.Width,
+                                                     d12_desc.Height))
                     return E_FAIL;
                 m_display_w = d12_desc.Width;
                 m_display_h = d12_desc.Height;
@@ -4014,7 +4016,36 @@ MrtOut main(float4 pos : SV_Position)
                     SetEvent(m_stop_event);
                 if (h != nullptr)
                 {
-                    WaitForSingleObject(h, 2000);
+                    if (WaitForSingleObject(h, 2000) == WAIT_TIMEOUT)
+                    {
+                        // 2026-12-27（稳定性硬化）：仅在停机等待超时时由 CPU 侧推进围栏至解卡哨兵，
+                        // 同步钳制本地围栏计数器防止后续 wait_idle_locked() 发出更低值的非单调 Signal。
+                        if (m_fence12_d11 &&
+                            is_fence_wait_needed(m_fence12_d11->GetCompletedValue(),
+                                                 k_shutdown_fence_sentinel))
+                        {
+                            if (SUCCEEDED(m_fence12_d11->Signal(k_shutdown_fence_sentinel)) &&
+                                m_d11_fence_val < k_shutdown_fence_sentinel)
+                            {
+                                m_d11_fence_val = k_shutdown_fence_sentinel;
+                            }
+                        }
+                        if (m_fence12_d12 &&
+                            is_fence_wait_needed(m_fence12_d12->GetCompletedValue(),
+                                                 k_shutdown_fence_sentinel))
+                        {
+                            if (SUCCEEDED(m_fence12_d12->Signal(k_shutdown_fence_sentinel)) &&
+                                m_d12_fence_val < k_shutdown_fence_sentinel)
+                            {
+                                m_d12_fence_val = k_shutdown_fence_sentinel;
+                            }
+                        }
+                        if (m_stop_event != nullptr)
+                            SetEvent(m_stop_event);
+                        if (m_cb.log)
+                            m_cb.log("d3d12_proxy stop_present_thread timeout_sentinel_signaled=1");
+                        (void)WaitForSingleObject(h, 500);
+                    }
                     CloseHandle(h);
                 }
                 m_async_present_active = false;
@@ -4030,10 +4061,18 @@ MrtOut main(float4 pos : SV_Position)
             {
                 if (!m_present_queue || !m_fence12_d12)
                     return true;
+                // 2026-12-27（稳定性硬化）：设备已移除或停机哨兵已生效时立即返回 false，
+                // 避免无效/非单调低值 Signal 与 2s 空等。
+                const UINT64 pre_done = m_fence12_d12->GetCompletedValue();
+                if (is_device_removed_fence_value(pre_done) || pre_done >= k_shutdown_fence_sentinel)
+                    return false;
                 const UINT64 flush_v2 = ++m_d12_fence_val;
                 if (FAILED(m_present_queue->Signal(m_fence12_d12.Get(), flush_v2)))
                     return false;
-                if (m_fence12_d12->GetCompletedValue() < flush_v2)
+                const UINT64 post_done = m_fence12_d12->GetCompletedValue();
+                if (is_device_removed_fence_value(post_done))
+                    return false;
+                if (is_fence_wait_needed(post_done, flush_v2))
                 {
                     if (m_idle_event == nullptr ||
                         FAILED(m_fence12_d12->SetEventOnCompletion(flush_v2, m_idle_event)) ||
@@ -4056,7 +4095,10 @@ MrtOut main(float4 pos : SV_Position)
                     m_d11_ctx->Flush();
                 if (!m_present_queue || !m_fence12_d11 || !m_fence12_d12)
                     return true;
-                if (m_fence12_d11->GetCompletedValue() < m_d11_fence_val)
+                const UINT64 d11_done = m_fence12_d11->GetCompletedValue();
+                if (is_device_removed_fence_value(d11_done) || d11_done >= k_shutdown_fence_sentinel)
+                    return false;
+                if (is_fence_wait_needed(d11_done, m_d11_fence_val))
                 {
                     if (m_idle_event == nullptr ||
                         FAILED(m_fence12_d11->SetEventOnCompletion(m_d11_fence_val, m_idle_event)) ||
@@ -5237,14 +5279,27 @@ MrtOut main(float4 pos : SV_Position)
                     if (active_slot->allocator && active_slot->list)
                     {
                         slot_ok = true;
-                        if (active_slot->fence_value != 0 &&
-                            m_fence12_d12->GetCompletedValue() < active_slot->fence_value)
+                        UINT64 slot_done = m_fence12_d12->GetCompletedValue();
+                        // 2026-12-27（稳定性硬化）：与 present_sync 对齐，设备移除/停机时 fail-closed，
+                        // 防止被解卡哨兵唤醒后继续对未完成槽位 Reset/提交命令。
+                        if (m_worker_stop.load(std::memory_order_acquire) ||
+                            g_exiting.load(std::memory_order_acquire))
+                        {
+                            if (slot_done >= k_shutdown_fence_sentinel)
+                                signaled_v2 = true;
+                            return;
+                        }
+                        if (is_device_removed_fence_value(slot_done))
+                        {
+                            slot_ok = false;
+                        }
+                        else if (is_fence_wait_needed(slot_done, active_slot->fence_value))
                         {
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                             m_prof_wait_slot_hits.fetch_add(1, std::memory_order_relaxed);
 #endif
                             const ULONGLONG deadline = GetTickCount64() + 1000;
-                            while (m_fence12_d12->GetCompletedValue() < active_slot->fence_value)
+                            while (is_fence_wait_needed(slot_done, active_slot->fence_value))
                             {
                                 if (GetTickCount64() >= deadline)
                                 {
@@ -5259,6 +5314,19 @@ MrtOut main(float4 pos : SV_Position)
                                     break;
                                 }
                                 if (WaitForSingleObject(active_slot->event, 1000) != WAIT_OBJECT_0)
+                                {
+                                    slot_ok = false;
+                                    break;
+                                }
+                                slot_done = m_fence12_d12->GetCompletedValue();
+                                if (m_worker_stop.load(std::memory_order_acquire) ||
+                                    g_exiting.load(std::memory_order_acquire))
+                                {
+                                    if (slot_done >= k_shutdown_fence_sentinel)
+                                        signaled_v2 = true;
+                                    return;
+                                }
+                                if (is_device_removed_fence_value(slot_done))
                                 {
                                     slot_ok = false;
                                     break;
@@ -6002,14 +6070,19 @@ MrtOut main(float4 pos : SV_Position)
                                 if (slot.allocator && slot.list)
                                 {
                                     bool slot_ok = true;
-                                    if (slot.fence_value != 0 &&
-                                        m_fence12_d12->GetCompletedValue() < slot.fence_value)
+                                    UINT64 slot_done = m_fence12_d12->GetCompletedValue();
+                                    if (is_device_removed_fence_value(slot_done))
+                                    {
+                                        // 2026-12-27（稳定性硬化）：设备已移除时 fail-closed，避免向失效设备 Reset/提交命令列表。
+                                        slot_ok = false;
+                                    }
+                                    else if (is_fence_wait_needed(slot_done, slot.fence_value))
                                     {
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                                         m_prof_wait_slot_hits.fetch_add(1, std::memory_order_relaxed);
 #endif
                                         const ULONGLONG deadline = GetTickCount64() + 1000;
-                                        while (m_fence12_d12->GetCompletedValue() < slot.fence_value)
+                                        while (is_fence_wait_needed(slot_done, slot.fence_value))
                                         {
                                             if (GetTickCount64() >= deadline)
                                             {
@@ -6024,6 +6097,12 @@ MrtOut main(float4 pos : SV_Position)
                                                 break;
                                             }
                                             if (WaitForSingleObject(slot.event, 1000) != WAIT_OBJECT_0)
+                                            {
+                                                slot_ok = false;
+                                                break;
+                                            }
+                                            slot_done = m_fence12_d12->GetCompletedValue();
+                                            if (is_device_removed_fence_value(slot_done))
                                             {
                                                 slot_ok = false;
                                                 break;
@@ -7028,6 +7107,15 @@ MrtOut main(float4 pos : SV_Position)
 
             void destroy_release_all()
             {
+                // 2026-12-27（稳定性硬化）：若 wait_idle_locked() 未排空且围栏仍落后，
+                // 释放资源前由 CPU 侧推进 m_fence12_d12 解开可能残留的 D3D11 GPU Wait。
+                if (m_fence12_d12 &&
+                    is_fence_wait_needed(m_fence12_d12->GetCompletedValue(), m_d12_fence_val))
+                {
+                    const UINT64 target = (std::min)(
+                        UINT64_MAX - 1u, (std::max)(m_d12_fence_val, k_shutdown_fence_sentinel));
+                    (void)m_fence12_d12->Signal(target);
+                }
                 // 2026-12-21（子资源先于设备释放）：先释放依赖 m_d12_dev 的子对象（命令槽、
                 // 围栏），再释放 m_real_sc / m_present_queue / m_proxy_factory /
                 // m_d12_dev_proxy / m_d12_dev，避免 D3D12 设备先归零导致子对象析构访问失效设备。

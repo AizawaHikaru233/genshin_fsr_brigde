@@ -14,9 +14,12 @@ using d3d12_proxy::ResizeSkipQuery;
 using d3d12_proxy::can_skip_idempotent_resize;
 using d3d12_proxy::decide_frame_latency_action;
 using d3d12_proxy::has_waitable_flag;
+using d3d12_proxy::is_device_removed_fence_value;
+using d3d12_proxy::is_fence_wait_needed;
 using d3d12_proxy::is_hdr10_capable_format;
 using d3d12_proxy::is_hdr10_pq_color_space;
 using d3d12_proxy::kFrameLatencyWaitableFlag;
+using d3d12_proxy::k_shutdown_fence_sentinel;
 using d3d12_proxy::resolve_present_sync_interval;
 using d3d12_proxy::sanitize_exposed_swapchain_flags;
 using d3d12_proxy::should_reapply_color_space_after_resize;
@@ -353,6 +356,32 @@ static void test_resolve_present_sync_interval()
     CHECK_EQ(resolve_present_sync_interval(2u, true), 0u);
 }
 
+static void test_fence_wait_helpers()
+{
+    CHECK_EQ(k_shutdown_fence_sentinel, (UINT64_MAX >> 1));
+    CHECK(k_shutdown_fence_sentinel > 0u);
+    CHECK(k_shutdown_fence_sentinel < UINT64_MAX);
+
+    CHECK(!is_device_removed_fence_value(0u));
+    CHECK(!is_device_removed_fence_value(k_shutdown_fence_sentinel));
+    CHECK(!is_device_removed_fence_value(UINT64_MAX - 1u));
+    CHECK(is_device_removed_fence_value(UINT64_MAX));
+
+    CHECK(!is_fence_wait_needed(0u, 0u));
+    CHECK(!is_fence_wait_needed(5u, 0u));
+    CHECK(is_fence_wait_needed(0u, 1u));
+    CHECK(is_fence_wait_needed(4u, 5u));
+    CHECK(!is_fence_wait_needed(5u, 5u));
+    CHECK(!is_fence_wait_needed(6u, 5u));
+    CHECK(is_fence_wait_needed(k_shutdown_fence_sentinel - 1u, k_shutdown_fence_sentinel));
+    CHECK(!is_fence_wait_needed(k_shutdown_fence_sentinel, k_shutdown_fence_sentinel));
+    CHECK(is_fence_wait_needed(0u, UINT64_MAX));
+    CHECK(is_fence_wait_needed(UINT64_MAX - 1u, UINT64_MAX));
+    CHECK(!is_fence_wait_needed(UINT64_MAX, 1u));
+    CHECK(!is_fence_wait_needed(UINT64_MAX, k_shutdown_fence_sentinel));
+    CHECK(!is_fence_wait_needed(UINT64_MAX, UINT64_MAX));
+}
+
 int main()
 {
     test_has_waitable_flag();
@@ -362,6 +391,7 @@ int main()
     test_can_skip_idempotent_resize();
     test_color_space_reapply_after_resize();
     test_resolve_present_sync_interval();
+    test_fence_wait_helpers();
     std::printf("D3D12ProxyFrameLatencyTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
