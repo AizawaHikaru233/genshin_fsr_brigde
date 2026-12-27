@@ -325,6 +325,8 @@ struct Config
     std::wstring ffx_dll_path;
     std::wstring ffx_dll_path_raw;
     std::wstring ffx_fg_dll_path;
+    // 2026-12-27（修复 FFX FG 版本保存后重启回退 4.0.2）：空=自动选最高可用版本，否则精确匹配如 "3.1.6" / "4.0.2"。
+    std::string ffx_fg_version_name;
     bool ffx_fg_direct_dispatch = false;
     bool fb_fail_closed = false; // 禁止回退原生（测试/故障显式暴露）
     // 2026-12-18（NPC 名牌拖影根治）：超分前分流到透明 OverlayRT + 超分后合成（默认 1=开）。
@@ -3501,6 +3503,24 @@ void load_config()
             g_config.logging.pending_warnings.emplace_back(
                 "ffx_fg_dll_path config_warn reason=missing_fallback_auto");
             g_config.ffx_fg_dll_path.clear();
+        }
+        // 2026-12-27（修复 FFX FG 版本保存后重启回退 4.0.2）：读取持久化 FFX 帧生成版本（空/auto=自动最高）。
+        {
+            wchar_t fg_ver_buf[32] {};
+            GetPrivateProfileStringW(L"Dx11FsrBridge", L"FfxFgVersion", L"", fg_ver_buf,
+                                     static_cast<DWORD>(std::size(fg_ver_buf)), config_path.c_str());
+            std::string fg_ver = narrow(fg_ver_buf);
+            while (!fg_ver.empty() && (fg_ver.back() == ' ' || fg_ver.back() == '\t' || fg_ver.back() == '\r' || fg_ver.back() == '\n'))
+                fg_ver.pop_back();
+            std::size_t fg_lead = 0;
+            while (fg_lead < fg_ver.size() && (fg_ver[fg_lead] == ' ' || fg_ver[fg_lead] == '\t'))
+                ++fg_lead;
+            if (fg_lead > 0)
+                fg_ver.erase(0, fg_lead);
+            std::string fg_ver_lower = fg_ver;
+            for (char &ch : fg_ver_lower)
+                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            g_config.ffx_fg_version_name = (fg_ver_lower == "auto") ? std::string() : fg_ver;
         }
         // 2026-12-25（方案 2）：NO_SWAPCHAIN_CONTEXT_NOTIFY 直派发帧生成开关（默认 0=官方 FFX 交换链）。
         g_config.ffx_fg_direct_dispatch =
@@ -10916,6 +10936,7 @@ void install_context_hooks(ID3D11DeviceContext *context)
         : ((ffx::backend() == ffx::BackendKind::Ngx) ? 2 : 1);
     osd_cfg.ffx_dll_path = wide_path_to_utf8(g_config.ffx_dll_path_raw);
     osd_cfg.ffx_fg_dll_path = wide_path_to_utf8(g_config.ffx_fg_dll_path);
+    osd_cfg.ffx_fg_version_name = g_config.ffx_fg_version_name;
     osd_cfg.ffx_fg_direct_dispatch = g_config.ffx_fg_direct_dispatch;
     osd_cfg.ngx_render_preset = g_config.ngx_render_preset;
     osd_cfg.fb_frame_gen = g_config.fb_frame_gen;
@@ -13202,6 +13223,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                 LOG_INFO(blog::cat::core, "d3d12_proxy_fg optiscaler_fsrfg_input=1 ui_sep=0 mode=hudless_color");
             cb.fg_dll_dir = g_module_dir.wstring();
             cb.fg_dll_path = g_config.ffx_fg_dll_path;
+            cb.fg_target_version = g_config.ffx_fg_version_name;
             cb.fg_direct_dispatch = g_config.ffx_fg_direct_dispatch;
             // 2026-12-25（Feat OSD v2）：Present 前 v1 Signal 前合成内置 OSD。
             cb.render_osd = g_config.fb_osd ? &bridge_osd::render_on_target : nullptr;

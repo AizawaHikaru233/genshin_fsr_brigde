@@ -746,6 +746,12 @@ inline std::vector<IniEdit> build_ini_edits(const EditableConfig &c,
         if (!c.ffx_version_name.empty())
             add(S, "FfxVersion", c.ffx_version_name);
     }
+    // 2026-12-27（修复 FFX FG 版本保存后重启回退 4.0.2）：持久化用户选择的 FFX 帧生成版本。
+    if (baseline == nullptr || baseline->ffx_fg_version_name != c.ffx_fg_version_name)
+    {
+        if (!c.ffx_fg_version_name.empty())
+            add(S, "FfxFgVersion", c.ffx_fg_version_name);
+    }
     if (baseline == nullptr || baseline->ffx_dll_path != c.ffx_dll_path)
         add(S, "FfxDllPath", c.ffx_dll_path);
     if (baseline == nullptr || baseline->ffx_fg_dll_path != c.ffx_fg_dll_path)

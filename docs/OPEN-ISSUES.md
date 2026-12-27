@@ -6,7 +6,7 @@
 > 条目关闭后直接删除；要留结论就移入文末「已解决」，并注明解决它的提交。
 > **章节号一经分配不再复用** —— 条目删除后编号留空（例如 13 之后直接是 16），因为代码注释按编号引用，重编号会让旧注释指向错误条目。
 
-最后更新：2026-12-26
+最后更新：2026-12-27
 
 > 本文用 E0–E3 标注证据强度：E0 静态阅读 / E1 离线可复现实验 / E2 实机运行日志 / E3 玩家侧反馈。
 
@@ -251,6 +251,20 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 3. 若后续处理 MINOR，可在不改动 `FfxBackend.cpp` 的前提下拆分三类视图的限频日志计数、缓存 motion 格式、诊断分支 `tracker_full` 复位 `effective_desc = desc`。
 
 **相关代码位置**：`Dx11FsrBridge/MvPrecisionUpgrade.h`、`Dx11FsrBridge/MvPrecisionUpgradeTest.cpp`、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`mv_precision_tracker`、`Mv16TrackToken`、`hooked_create_texture_2d`、`hooked_create_srv`/`hooked_create_uav`/`hooked_create_rtv`、`need_mv_precision_view_hooks`、`load_config`）、`Dx11FsrBridge/Ngx12Backend.h`、`Dx11FsrBridge/Ngx12Backend.cpp`、`Dx11FsrBridge/Ngx12BackendTest.cpp`、`Dx11FsrBridge/NgxDlssG.cpp`、`Dx11FsrBridge/NgxBackend.cpp`、`Dx11FsrBridge/Dx11FsrBridge.package.ini`、`scripts/Deploy-Bridge.ps1`。
+
+---
+
+## 24. RX 7900 XT（RDNA3）开启 FFX FG `3.1.6` 异步交换链时，传送后偶发总帧率锁死 60 Hz（`59.7 FPS = 29.8×2`）
+
+**现状（E2 / E3，2026-12-27）**：RX 7900 XT（RDNA3，驱动 `32.0.32031.5009`，`2560×1440` SDR，`mode=ffx_fg_async`，`FFX FG 3.1.6`）在传送读图后，插帧输出帧时间阶跃并死平在 `16.69 ms`（总帧率 `59.7 FPS`，原始帧率被压半至 `29.8 FPS`，而上采样耗时仅 `2.54 ms`、GPU 未满载）。
+- **已验证现象**：① `Alt+Tab` 切焦点仅缓解；② 关闭 Anti-Lag 2 仅缓解；③ 启用 **直派发帧生成（`FfxFgDirectDispatch=1`）** 绕过 `FrameGenerationSwapChainDX12` 后彻底解决；④ 同系统版本下 RX 9070 XT（RDNA4）手动切至 FG `3.1.6` 未复现。
+- **已证伪尝试**：在 `execute_ffx_fg_present_job` 的 `run_fg` 切态（`true → false → true`）前后补充 `wait_fg_presents_locked()`、恢复首帧重下发 `FramePacingTuning`（`pacing_rc=0`）并强制 `prep.reset=true`；RX 7900 XT 实测恢复首帧参数全部正常（`sync=0 eff_flags=512 [ALLOW_TEARING] fs=0 pacing_rc=0 hr=0`），但随后 6.15 s 仍被 `FrameGenerationSwapChainDX12` 锁在 `29.6 × 2 = 59.2 FPS`（该试验改动已撤回）。
+
+**影响**：仅影响在 RDNA3 / 部分显示环境下走 `ffx_fg_async`（`FfxFgDirectDispatch=0`）且使用 FFX FG `3.1.6` 的用户；开启 OSD 中的「直派发帧生成」并保存 INI 可稳定规避（代价为不走交换链独立 UI 通道，回落 HUDLess 合成）。
+
+**推进需要什么**：若需在不切直派发的情况下根治，需在可稳定复现的 RDNA3 环境定位 `FrameGenerationSwapChainDX12`（v3.1.6）丢失 Tearing / 触发 60 Hz 同步的具体触发条件（如独立 UI 注销/重注册、`allowWaitForSingleObjectOnFence`、或上游新版 `amd_fidelityfx_framegeneration_dx12.dll` 是否修复）；或者评估更多 RDNA3 样本后再决定是否针对仅支持 3.1.x 的设备调整默认模式。
+
+**相关代码位置**：`Dx11FsrBridge/D3D12SwapChainProxy.cpp`（`execute_ffx_fg_present_job`、`execute_ffx_fg_direct_dispatch_locked`、`FfxApiSwapchainFramePacingTuning`、`wait_fg_presents_locked`）。
 
 ---
 
