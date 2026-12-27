@@ -2848,6 +2848,9 @@ bool finalize_output_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *output_targe
     if (direct_uav != nullptr && hudless_target != nullptr && hudless_target->valid &&
         hudless_target->dev == g_d11_device.Get() && hudless_target->epoch == g_inst.pool_epoch &&
         hudless_target->w == g_inst.key.dw && hudless_target->h == g_inst.key.dh &&
+        hudless_target->fmt != 0u &&
+        hudless_target->fmt ==
+            ngx_dlssg::hudless_typed_format(static_cast<std::uint32_t>(g_inst.key.output_fmt)) &&
         hudless_target->hudless_uav)
         hudless_flip_uav = hudless_target->hudless_uav.Get();
 #endif

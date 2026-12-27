@@ -256,9 +256,9 @@ std::atomic<bool> g_pool_share_failed { false };
 std::atomic<bool> g_vsync_unsupported_for_fg { false };
 std::atomic<bool> g_cur_frame_fg_active { false };
 
-// 2026-12-27（DLSS-G 帧生成渲染预设）：默认 0 不挂载任何 NVAPI 钩子；
-// 非 0（1=A / 2=B / 3=C）时在 slInit 前挂载 nvapi64.dll!nvapi_QueryInterface，
-// 拦截 NvAPI_DRS_GetSetting(0x73BF8338) 覆写 0x10E41DF1。
+// 2026-12-27（DLSS-G 帧生成渲染预设；审计 Batch B 加固）：默认 0 不挂载任何 NVAPI 钩子；
+// 非 0（1=A / 2=B / 3=C）时在 slInit 前直接 Detour 挂钩 NvAPI_DRS_GetSetting(0x73BF8338)
+// 覆写 0x10E41DF1，不再挂钩 nvapi_QueryInterface 或向外派发本 DLL 函数指针。
 std::atomic<int> g_dlssg_render_preset { 0 };
 std::mutex g_nvapi_drs_hook_mutex;
 using PfnNvApiQueryInterface = void *(__cdecl *)(unsigned int id);
@@ -266,9 +266,10 @@ using PfnNvApiDrsGetSetting = int(__cdecl *)(void *hSession, void *hProfile,
                                              std::uint32_t setting_id, void *pSetting);
 constexpr int kNvApiOk = 0;
 constexpr int kNvApiSettingNotFound = -160;
-PfnNvApiQueryInterface g_orig_nvapi_qi = nullptr;
 bool g_nvapi_drs_hook_attached = false;
-std::atomic<PfnNvApiDrsGetSetting> g_orig_nvapi_drs_get_setting { nullptr };
+PfnNvApiDrsGetSetting g_orig_nvapi_drs_get_setting = nullptr;
+HMODULE g_nvapi_mod = nullptr;
+std::atomic<std::uint32_t> g_nvapi_drs_in_flight { 0u };
 std::atomic<bool> g_nvapi_drs_hook_active { false };
 std::atomic<bool> g_nvapi_drs_override_logged { false };
 // 2026-12-25（OSD 超分后端热切协同）：
@@ -637,6 +638,7 @@ ComPtr<ID3D11Texture2D> g_flipped_motion_d11;
 ComPtr<ID3D11UnorderedAccessView> g_flipped_depth_uav;
 ComPtr<ID3D11UnorderedAccessView> g_flipped_motion_uav;
 std::uint64_t g_flipped_epoch = 0;
+std::uint64_t g_flipped_generation = 0;
 std::uint32_t g_flipped_w = 0;
 std::uint32_t g_flipped_h = 0;
 ComPtr<ID3D11ShaderResourceView> g_src_depth_srv;
@@ -1136,6 +1138,16 @@ std::atomic<bool> g_did_flip_this_frame { false };
 std::atomic<bool> g_hudless_written_this_frame { false };
 // 2026-12-25（DLSS SR 共享深度 1/4 JFA 前景布料深度补全）：本帧 SR 已共享修补且覆盖 DLSS-G 所需视图时置 true。
 std::atomic<bool> g_did_cloth_repair_this_frame { false };
+// 2026-12-27（DLSS-G 审计 Batch B）：与 g_frame_sm.in_frame && g_frame_sm.is_3d_frame 同步，
+// 供热路径无锁阻断同帧二次 ffx::dispatch() 覆写已打 eValidUntilPresent tag 的共享 UAV。
+std::atomic<bool> g_frame_3d_accepted { false };
+
+void clear_all_fusion_flags() noexcept
+{
+    g_did_flip_this_frame.store(false, std::memory_order_release);
+    g_hudless_written_this_frame.store(false, std::memory_order_release);
+    g_did_cloth_repair_this_frame.store(false, std::memory_order_release);
+}
 
 void reset_state_sample_gate_locked() noexcept
 {
@@ -1957,11 +1969,38 @@ __declspec(noinline) static bool se_apply_drs_preset_override(
     }
 }
 
+// 2026-12-27（DLSS-G 审计 Batch B）：SEH 保护 nvapi_QueryInterface 调用，防止异常穿透 DLL 边界。
+__declspec(noinline) static void *se_nvapi_query_interface(
+    PfnNvApiQueryInterface qi, unsigned int id) noexcept
+{
+    if (qi == nullptr)
+        return nullptr;
+    __try
+    {
+        return qi(id);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return nullptr;
+    }
+}
+
 int __cdecl hooked_nvapi_drs_get_setting(void *hSession, void *hProfile,
                                          std::uint32_t setting_id, void *pSetting)
 {
-    const PfnNvApiDrsGetSetting orig =
-        g_orig_nvapi_drs_get_setting.load(std::memory_order_acquire);
+    struct InFlightGuard
+    {
+        InFlightGuard() noexcept
+        {
+            g_nvapi_drs_in_flight.fetch_add(1u, std::memory_order_acq_rel);
+        }
+        ~InFlightGuard() noexcept
+        {
+            g_nvapi_drs_in_flight.fetch_sub(1u, std::memory_order_release);
+        }
+    } guard;
+
+    const PfnNvApiDrsGetSetting orig = g_orig_nvapi_drs_get_setting;
     if (orig == nullptr)
         return -1;
     const int orig_res = orig(hSession, hProfile, setting_id, pSetting);
@@ -1987,78 +2026,95 @@ int __cdecl hooked_nvapi_drs_get_setting(void *hSession, void *hProfile,
     return orig_res;
 }
 
-void *__cdecl hooked_nvapi_qi(unsigned int id)
-{
-    const PfnNvApiQueryInterface orig = g_orig_nvapi_qi;
-    void *ret = (orig != nullptr) ? orig(id) : nullptr;
-    if (id == kNvApiIdDrsGetSetting && ret != nullptr &&
-        g_nvapi_drs_hook_active.load(std::memory_order_acquire))
-    {
-        if (ret != reinterpret_cast<void *>(&hooked_nvapi_drs_get_setting))
-            g_orig_nvapi_drs_get_setting.store(reinterpret_cast<PfnNvApiDrsGetSetting>(ret),
-                                               std::memory_order_release);
-        return reinterpret_cast<void *>(&hooked_nvapi_drs_get_setting);
-    }
-    return ret;
-}
-
 void install_nvapi_drs_preset_hook() noexcept
 {
     const int preset = g_dlssg_render_preset.load(std::memory_order_acquire);
     if (preset == 0)
         return;
-    std::lock_guard<std::mutex> lock(g_nvapi_drs_hook_mutex);
-    if (g_nvapi_drs_hook_attached)
-        return;
-    bool owned_mod = false;
-    HMODULE mod = GetModuleHandleW(L"nvapi64.dll");
-    if (mod == nullptr)
+    HMODULE mod_to_free = nullptr;
+    const char *skip_reason = nullptr;
+    LONG fail_status = NO_ERROR;
+    bool installed_ok = false;
     {
-        mod = LoadLibraryW(L"nvapi64.dll");
-        owned_mod = (mod != nullptr);
-    }
-    if (mod == nullptr)
-    {
-        log_msg(2, "ngx_dlssg drs_preset_hook skipped reason=nvapi64_missing");
-        return;
-    }
-    FARPROC proc = GetProcAddress(mod, "nvapi_QueryInterface");
-    if (proc == nullptr)
-    {
-        if (owned_mod)
-            FreeLibrary(mod);
-        log_msg(2, "ngx_dlssg drs_preset_hook skipped reason=qi_missing");
-        return;
-    }
-    // 2026-12-27（复审修复 MAJOR-1）：必须在 DetourTransactionBegin() 前赋值 g_orig_nvapi_qi
-    // 并直接传其地址给 DetourAttach，避免提交后写回前其它线程进钩子读到 nullptr。
-    g_orig_nvapi_qi = reinterpret_cast<PfnNvApiQueryInterface>(proc);
-    LONG status = DetourTransactionBegin();
-    if (status == NO_ERROR)
-        status = DetourUpdateThread(GetCurrentThread());
-    if (status == NO_ERROR)
-    {
-        status = DetourAttach(reinterpret_cast<PVOID *>(&g_orig_nvapi_qi),
-                              reinterpret_cast<PVOID>(&hooked_nvapi_qi));
-    }
-    if (status == NO_ERROR)
-        status = DetourTransactionCommit();
-    else
-        (void)DetourTransactionAbort();
+        std::lock_guard<std::mutex> lock(g_nvapi_drs_hook_mutex);
+        if (g_nvapi_drs_hook_attached)
+            return;
+        // 统一持有 nvapi64.dll 的 1 个自有引用计数，防止挂钩期间模块被卸载。
+        HMODULE mod = nullptr;
+        if (!GetModuleHandleExW(0, L"nvapi64.dll", &mod) || mod == nullptr)
+            mod = LoadLibraryW(L"nvapi64.dll");
+        if (mod == nullptr)
+        {
+            skip_reason = "nvapi64_missing";
+        }
+        else
+        {
+            FARPROC proc = GetProcAddress(mod, "nvapi_QueryInterface");
+            if (proc == nullptr)
+            {
+                mod_to_free = mod;
+                skip_reason = "qi_missing";
+            }
+            else
+            {
+                void *drs_fn = se_nvapi_query_interface(
+                    reinterpret_cast<PfnNvApiQueryInterface>(proc), kNvApiIdDrsGetSetting);
+                if (drs_fn == nullptr)
+                {
+                    mod_to_free = mod;
+                    skip_reason = "drs_get_setting_missing";
+                }
+                else
+                {
+                    // 2026-12-27（审计 Batch B）：直接 Detour NvAPI_DRS_GetSetting，
+                    // 必须在 DetourTransactionBegin() 前赋值 g_orig_nvapi_drs_get_setting。
+                    g_orig_nvapi_drs_get_setting = reinterpret_cast<PfnNvApiDrsGetSetting>(drs_fn);
+                    LONG status = DetourTransactionBegin();
+                    if (status == NO_ERROR)
+                        status = DetourUpdateThread(GetCurrentThread());
+                    if (status == NO_ERROR)
+                    {
+                        status = DetourAttach(
+                            reinterpret_cast<PVOID *>(&g_orig_nvapi_drs_get_setting),
+                            reinterpret_cast<PVOID>(&hooked_nvapi_drs_get_setting));
+                    }
+                    if (status == NO_ERROR)
+                        status = DetourTransactionCommit();
+                    else
+                        (void)DetourTransactionAbort();
 
-    if (status == NO_ERROR)
+                    if (status == NO_ERROR)
+                    {
+                        g_nvapi_mod = mod;
+                        g_nvapi_drs_hook_attached = true;
+                        g_nvapi_drs_hook_active.store(true, std::memory_order_release);
+                        installed_ok = true;
+                    }
+                    else
+                    {
+                        g_orig_nvapi_drs_get_setting = nullptr;
+                        mod_to_free = mod;
+                        fail_status = status;
+                    }
+                }
+            }
+        }
+    }
+    if (mod_to_free != nullptr)
+        FreeLibrary(mod_to_free);
+    if (installed_ok)
     {
-        g_nvapi_drs_hook_attached = true;
-        g_nvapi_drs_hook_active.store(true, std::memory_order_release);
         log_msg(2, std::string("ngx_dlssg drs_preset_hook installed=1 preset=") +
                        std::to_string(preset) + "(" + render_preset_label(preset) + ")");
     }
+    else if (skip_reason != nullptr)
+    {
+        log_msg(2, std::string("ngx_dlssg drs_preset_hook skipped reason=") + skip_reason);
+    }
     else
     {
-        g_orig_nvapi_qi = nullptr;
-        if (owned_mod)
-            FreeLibrary(mod);
-        log_msg(2, "ngx_dlssg drs_preset_hook install_failed status=" + std::to_string(status));
+        log_msg(2, "ngx_dlssg drs_preset_hook install_failed status=" +
+                       std::to_string(fail_status));
     }
 }
 
@@ -2067,25 +2123,65 @@ void uninstall_nvapi_drs_preset_hook(bool process_exiting) noexcept
     g_nvapi_drs_hook_active.store(false, std::memory_order_release);
     if (process_exiting)
         return;
-    std::unique_lock<std::mutex> lock(g_nvapi_drs_hook_mutex, std::try_to_lock);
-    if (!lock.owns_lock() || !g_nvapi_drs_hook_attached || g_orig_nvapi_qi == nullptr)
-        return;
-    LONG status = DetourTransactionBegin();
-    if (status == NO_ERROR)
-        status = DetourUpdateThread(GetCurrentThread());
-    if (status == NO_ERROR)
+    HMODULE mod_to_free = nullptr;
+    bool need_pin_self = false;
     {
-        status = DetourDetach(reinterpret_cast<PVOID *>(&g_orig_nvapi_qi),
-                              reinterpret_cast<PVOID>(&hooked_nvapi_qi));
+        // 2026-12-27（审计 Batch B）：阻塞加锁，避免 try_to_lock 静默跳过 DetourDetach。
+        std::lock_guard<std::mutex> lock(g_nvapi_drs_hook_mutex);
+        if (!g_nvapi_drs_hook_attached || g_orig_nvapi_drs_get_setting == nullptr)
+            return;
+        LONG status = DetourTransactionBegin();
+        if (status == NO_ERROR)
+            status = DetourUpdateThread(GetCurrentThread());
+        if (status == NO_ERROR)
+        {
+            status = DetourDetach(reinterpret_cast<PVOID *>(&g_orig_nvapi_drs_get_setting),
+                                  reinterpret_cast<PVOID>(&hooked_nvapi_drs_get_setting));
+        }
+        if (status == NO_ERROR)
+            status = DetourTransactionCommit();
+        else
+            (void)DetourTransactionAbort();
+        if (status == NO_ERROR)
+        {
+            // DetourDetach 已把 g_orig_nvapi_drs_get_setting 恢复为真实目标地址，绝不清零。
+            g_nvapi_drs_hook_attached = false;
+            mod_to_free = g_nvapi_mod;
+            g_nvapi_mod = nullptr;
+        }
+        else
+        {
+            need_pin_self = true;
+        }
     }
-    if (status == NO_ERROR)
-        status = DetourTransactionCommit();
-    else
-        (void)DetourTransactionAbort();
-    if (status == NO_ERROR)
+    if (mod_to_free != nullptr)
     {
-        g_nvapi_drs_hook_attached = false;
-        g_orig_nvapi_qi = nullptr;
+        bool drained = false;
+        for (int i = 0; i < 20; ++i)
+        {
+            if (g_nvapi_drs_in_flight.load(std::memory_order_acquire) == 0u)
+            {
+                drained = true;
+                break;
+            }
+            Sleep(1);
+        }
+        if (drained)
+        {
+            FreeLibrary(mod_to_free);
+        }
+        else
+        {
+            // 有界等待后仍有在途调用：放弃释放 nvapi64.dll 并钉住本 DLL 防卸载后跳入未映射代码。
+            need_pin_self = true;
+        }
+    }
+    if (need_pin_self)
+    {
+        HMODULE self_pin = nullptr;
+        (void)GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            reinterpret_cast<LPCWSTR>(&hooked_nvapi_drs_get_setting), &self_pin);
     }
 }
 
@@ -5405,6 +5501,7 @@ bool ensure_flip_device_bound(ID3D11Device *dev) noexcept
             g_src_srv_w = 0;
             g_src_srv_h = 0;
             g_flipped_epoch = 0;
+            ++g_flipped_generation;
             g_flipped_w = 0;
             g_flipped_h = 0;
         }
@@ -5513,6 +5610,7 @@ bool ensure_flip_shaders(ID3D11Device *dev, ComPtr<ID3D11ComputeShader> *out_dm,
             g_src_srv_w = 0;
             g_src_srv_h = 0;
             g_flipped_epoch = 0;
+            ++g_flipped_generation;
             g_flipped_w = 0;
             g_flipped_h = 0;
         }
@@ -5619,6 +5717,7 @@ void invalidate_flip_cache()
         g_src_srv_w = 0;
         g_src_srv_h = 0;
         g_flipped_epoch = 0;
+        ++g_flipped_generation;
         g_flipped_w = 0;
         g_flipped_h = 0;
     }
@@ -5635,7 +5734,8 @@ bool ensure_flipped_depth_mv_textures(ID3D11Device *dev, const PoolSnapshotLocal
                                       ComPtr<ID3D11Texture2D> &out_depth,
                                       ComPtr<ID3D11Texture2D> &out_motion,
                                       ComPtr<ID3D11UnorderedAccessView> &out_depth_uav,
-                                      ComPtr<ID3D11UnorderedAccessView> &out_motion_uav)
+                                      ComPtr<ID3D11UnorderedAccessView> &out_motion_uav,
+                                      std::uint64_t *out_gen = nullptr)
 {
     if (dev == nullptr || snap.render_w == 0u || snap.render_h == 0u)
         return false;
@@ -5652,6 +5752,7 @@ bool ensure_flipped_depth_mv_textures(ID3D11Device *dev, const PoolSnapshotLocal
     ComPtr<ID3D11ShaderResourceView> old_motion_srv;
     ComPtr<ID3D11Texture2D> old_motion_srv_tex;
     bool tex_hit = false;
+    std::uint64_t gen = 0;
     {
         std::lock_guard<std::mutex> lock(g_flip_mutex);
         if (g_flip_device == dev && g_flipped_depth_d11 && g_flipped_motion_d11 &&
@@ -5663,6 +5764,7 @@ bool ensure_flipped_depth_mv_textures(ID3D11Device *dev, const PoolSnapshotLocal
             dst_motion = g_flipped_motion_d11;
             dst_depth_uav = g_flipped_depth_uav;
             dst_motion_uav = g_flipped_motion_uav;
+            gen = g_flipped_generation;
             tex_hit = true;
         }
     }
@@ -5733,6 +5835,8 @@ bool ensure_flipped_depth_mv_textures(ID3D11Device *dev, const PoolSnapshotLocal
                 g_flipped_depth_uav.Attach(new_fdu.Detach());
                 g_flipped_motion_uav.Attach(new_fmu.Detach());
                 g_flipped_epoch = snap.pool_epoch;
+                ++g_flipped_generation;
+                gen = g_flipped_generation;
                 g_flipped_w = snap.render_w;
                 g_flipped_h = snap.render_h;
                 committed = true;
@@ -5745,6 +5849,8 @@ bool ensure_flipped_depth_mv_textures(ID3D11Device *dev, const PoolSnapshotLocal
     out_motion = dst_motion;
     out_depth_uav = dst_depth_uav;
     out_motion_uav = dst_motion_uav;
+    if (out_gen != nullptr)
+        *out_gen = gen;
     return true;
 }
 
@@ -5753,7 +5859,8 @@ bool ensure_and_dispatch_flip_depth_mv(ID3D11DeviceContext *ctx, ID3D11Device *d
                                        ComPtr<ID3D11Texture2D> &out_depth_d11,
                                        ComPtr<ID3D11Texture2D> &out_motion_d11,
                                        ComPtr<ID3D11UnorderedAccessView> *out_motion_uav = nullptr,
-                                       ComPtr<ID3D11UnorderedAccessView> *out_depth_uav = nullptr)
+                                       ComPtr<ID3D11UnorderedAccessView> *out_depth_uav = nullptr,
+                                       std::uint64_t *out_gen = nullptr)
 {
     if (ctx == nullptr || dev == nullptr || !snap.depth || !snap.motion ||
         snap.render_w == 0u || snap.render_h == 0u)
@@ -5844,7 +5951,7 @@ bool ensure_and_dispatch_flip_depth_mv(ID3D11DeviceContext *ctx, ID3D11Device *d
     ComPtr<ID3D11UnorderedAccessView> dst_depth_uav;
     ComPtr<ID3D11UnorderedAccessView> dst_motion_uav;
     if (!ensure_flipped_depth_mv_textures(dev, snap, dst_depth, dst_motion,
-                                         dst_depth_uav, dst_motion_uav))
+                                         dst_depth_uav, dst_motion_uav, out_gen))
         return false;
 
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
@@ -6460,12 +6567,12 @@ bool open_shared_d3d12_locked(SharedD12CacheEntry &entry, ID3D11Texture2D *src_d
     if (FAILED(hr) || !opened)
         return false;
 
-    // 旧资源绝不直接释放：带当前 v_post 进 g_retired，等 D3D12 围栏完成后统一释放。
+    // 旧资源绝不直接释放：带饱和 +1 后的安全围栏值进 g_retired，至少等下一帧 Present 围栏完成后释放。
     if (entry.resource)
     {
         RetiredResource rr;
         rr.resource.Attach(entry.resource.Detach());
-        rr.retire_fence_val = g_last_v_post;
+        rr.retire_fence_val = compute_retire_fence_val(g_last_v_post);
         g_retired.push_back(std::move(rr));
     }
     entry.resource = std::move(opened);
@@ -6760,9 +6867,7 @@ void clear_dlssg_transient_frame_state_unlocked() noexcept
 {
     g_ui_capture_armed.store(false, std::memory_order_release);
     g_sdr_ui_blit_armed.store(false, std::memory_order_release);
-    g_did_flip_this_frame.store(false, std::memory_order_release);
-    g_hudless_written_this_frame.store(false, std::memory_order_release);
-    g_did_cloth_repair_this_frame.store(false, std::memory_order_release);
+    clear_all_fusion_flags();
     reset_sdr_uialpha_state(false);
     {
         std::lock_guard<std::mutex> lock(g_uialpha_mutex);
@@ -6906,13 +7011,16 @@ void note_passthrough_output(const void *output_tex) noexcept
 // 2026-12-21（P3）：调用方在获取 Ngx12Backend::g_mutex 之前调用；只读池元信息 + 叶子锁内取缓存。
 bool prepare_flip_depth_mv_uavs(DlssgFlipTargets &out) noexcept
 {
+    // 2026-12-27（审计 Batch B）：先判提交门控与同帧已接受标记，再取池元信息锁与 g_control_mutex。
+    if (!dlssg_submission_allowed() || g_frame_3d_accepted.load(std::memory_order_acquire))
+        return false;
     std::uint64_t epoch = 0;
     std::uint32_t rw = 0;
     std::uint32_t rh = 0;
     const bool got_meta = ngx12::is_routed()
                               ? ngx12::copy_dlssg_pool_meta(epoch, rw, rh)
                               : ngx::copy_dlssg_pool_meta(epoch, rw, rh);
-    if (!dlssg_submission_allowed() || !got_meta || rw == 0u || rh == 0u)
+    if (!got_meta || rw == 0u || rh == 0u)
         return false;
     ComPtr<ID3D11Device> dev;
     {
@@ -6949,17 +7057,18 @@ bool prepare_flip_depth_mv_uavs(DlssgFlipTargets &out) noexcept
 // 调用方在 Ngx12Backend::g_mutex 之外调用，仅叶子锁读缓存。
 bool prepare_hudless_uav(DlssgHudlessTarget &out) noexcept
 {
-    if (!dlssg_submission_allowed())
+    if (!dlssg_submission_allowed() || g_frame_3d_accepted.load(std::memory_order_acquire))
         return false;
     std::lock_guard<std::mutex> lock(g_pre_overlay_mutex);
     if (!g_hudless_valid || !g_hudless_uav || g_hudless_device == nullptr ||
-        g_hudless_w == 0u || g_hudless_h == 0u)
+        g_hudless_w == 0u || g_hudless_h == 0u || g_hudless_fmt == 0u)
         return false;
     out.valid = true;
     out.dev = g_hudless_device;
     out.epoch = g_hudless_epoch;
     out.w = g_hudless_w;
     out.h = g_hudless_h;
+    out.fmt = g_hudless_fmt;
     out.hudless_uav = g_hudless_uav;
     return true;
 }
@@ -7305,27 +7414,28 @@ void on_swapchain_created(void *d3d11_device, void *d3d12_native_dev,
     {
         ComPtr<ID3D11Device> old_d11;
         ComPtr<ID3D12Device> old_d12;
+        std::vector<ComPtr<ID3D12Resource>> to_destroy;
         {
             std::lock_guard<std::mutex> lock(g_control_mutex);
             if (g_exiting.load(std::memory_order_relaxed))
                 return;
 
-            // 若此前仍有缓存资源，先带旧 v_post 进 retired（不直接释放）。
-            auto retire_entry = [](SharedD12CacheEntry &entry)
+            // 2026-12-27（审计 Batch B）：调用方重建交换链前已销毁/排空旧交换链；
+            // 旧资源不再带旧时间线 v_post 入 g_retired（重置 g_last_v_post=0 后会跨时间线错配滞留），
+            // 统一移入 to_destroy 并在锁外先于 old_d12 析构释放。
+            auto collect_entry = [&to_destroy](SharedD12CacheEntry &entry)
             {
                 if (entry.resource)
-                {
-                    RetiredResource rr;
-                    rr.resource.Attach(entry.resource.Detach());
-                    rr.retire_fence_val = g_last_v_post;
-                    g_retired.push_back(std::move(rr));
-                }
+                    to_destroy.push_back(std::move(entry.resource));
                 entry = SharedD12CacheEntry {};
             };
-            retire_entry(g_d12_depth);
-            retire_entry(g_d12_motion);
-            retire_entry(g_d12_hudless);
-            retire_entry(g_d12_uialpha);
+            collect_entry(g_d12_depth);
+            collect_entry(g_d12_motion);
+            collect_entry(g_d12_hudless);
+            collect_entry(g_d12_uialpha);
+            for (auto &rr : g_retired)
+                to_destroy.push_back(std::move(rr.resource));
+            g_retired.clear();
             g_uialpha_tagged_prev = false;
             g_uialpha_opt_fail_streak.store(0, std::memory_order_relaxed);
             g_uialpha_sticky_disabled.store(false, std::memory_order_release);
@@ -7383,6 +7493,8 @@ void on_swapchain_created(void *d3d11_device, void *d3d12_native_dev,
     }
 
     g_active.store(true, std::memory_order_release);
+    clear_all_fusion_flags();
+    g_frame_3d_accepted.store(false, std::memory_order_release);
     // 在 g_control_mutex 之外清理 HUDLess / UIAlpha 缓存（叶子锁，无嵌套）。
     invalidate_hudless_cache();
     invalidate_uialpha_cache();
@@ -7407,10 +7519,17 @@ void on_upscale_submit(const void *input, void *context) noexcept
 {
     if (!dlssg_submission_allowed())
     {
-        g_did_flip_this_frame.store(false, std::memory_order_release);
-        g_did_cloth_repair_this_frame.store(false, std::memory_order_release);
+        clear_all_fusion_flags();
         g_ui_capture_armed.store(false, std::memory_order_release);
         g_sdr_ui_blit_armed.store(false, std::memory_order_release);
+        return;
+    }
+    // 2026-12-27（审计 Batch B）：同帧已接受一次 3D 提交时立即早退，
+    // 防止二次派发走兜底翻转 CS 覆写已打 eValidUntilPresent tag 的共享纹理。
+    if (g_frame_3d_accepted.load(std::memory_order_acquire))
+    {
+        g_did_flip_this_frame.store(false, std::memory_order_release);
+        g_did_cloth_repair_this_frame.store(false, std::memory_order_release);
         return;
     }
 
@@ -7543,6 +7662,7 @@ void on_upscale_submit(const void *input, void *context) noexcept
     ComPtr<ID3D11Device> flip_d3d11_device;
     ComPtr<ID3D11UnorderedAccessView> local_flipped_motion_uav;
     ComPtr<ID3D11UnorderedAccessView> local_flipped_depth_uav;
+    std::uint64_t local_flipped_gen = 0;
     bool flip_ok = false;
     // 2026-12-21（P3）：ngx12 的 merged CS 本帧已融合翻转时跳过 kFlipDepthMvHlsl，
     // 仅从 g_flipped_* 缓存取回纹理；失配则自动回退原翻转 CS。
@@ -7576,6 +7696,7 @@ void on_upscale_submit(const void *input, void *context) noexcept
                 local_flipped_motion_d11 = g_flipped_motion_d11;
                 local_flipped_motion_uav = g_flipped_motion_uav;
                 local_flipped_depth_uav = g_flipped_depth_uav;
+                local_flipped_gen = g_flipped_generation;
                 flip_ok = true;
             }
         }
@@ -7584,7 +7705,7 @@ void on_upscale_submit(const void *input, void *context) noexcept
             flip_ok = flip_d3d11_device && ensure_and_dispatch_flip_depth_mv(
                 ctx, flip_d3d11_device.Get(), snap, local_flipped_depth_d11,
                 local_flipped_motion_d11, std::addressof(local_flipped_motion_uav),
-                std::addressof(local_flipped_depth_uav));
+                std::addressof(local_flipped_depth_uav), std::addressof(local_flipped_gen));
         }
         if (!flip_ok)
         {
@@ -7645,10 +7766,10 @@ void on_upscale_submit(const void *input, void *context) noexcept
             {
                 const bool depth_ok = open_shared_d3d12_locked(
                     g_d12_depth, local_flipped_depth_d11.Get(), snap.pool_epoch, snap.render_w,
-                    snap.render_h, kDxgiFormatR32Float, local_depth);
+                    snap.render_h, kDxgiFormatR32Float, local_depth, local_flipped_gen);
                 const bool motion_ok = depth_ok && open_shared_d3d12_locked(
                     g_d12_motion, local_flipped_motion_d11.Get(), snap.pool_epoch, snap.render_w,
-                    snap.render_h, kDxgiFormatR16G16Float, local_motion);
+                    snap.render_h, kDxgiFormatR16G16Float, local_motion, local_flipped_gen);
                 opened_ok = depth_ok && motion_ok;
             }
             if (opened_ok && hudless_valid && hudless_d11)
@@ -7683,6 +7804,7 @@ void on_upscale_submit(const void *input, void *context) noexcept
             else
             {
                 accepted = true;
+                g_frame_3d_accepted.store(true, std::memory_order_release);
                 submit_act = act;
                 g_render_submit_pending.store(false, std::memory_order_release);
                 if (!act.acquire_token && snap_primed_ft != nullptr)
@@ -7771,6 +7893,7 @@ void on_upscale_submit(const void *input, void *context) noexcept
             {
                 std::lock_guard<std::mutex> lock(g_control_mutex);
                 g_frame_sm.on_token_acquire_failed();
+                g_frame_3d_accepted.store(false, std::memory_order_release);
                 g_cur_token = nullptr;
                 clear_primed_state_locked();
             }
@@ -7788,6 +7911,7 @@ void on_upscale_submit(const void *input, void *context) noexcept
                 !g_frame_sm.token_acquired || !g_frame_sm.is_3d_frame)
             {
                 g_frame_sm.on_token_acquire_failed();
+                g_frame_3d_accepted.store(false, std::memory_order_release);
                 g_cur_token = nullptr;
                 clear_primed_state_locked();
                 return;
@@ -8053,11 +8177,15 @@ void on_post_dispatch_pre_overlay(void *context, void *output_target) noexcept
 {
     if (!dlssg_submission_allowed())
     {
+        clear_all_fusion_flags();
+        return;
+    }
+    if (context == nullptr || output_target == nullptr ||
+        g_frame_3d_accepted.load(std::memory_order_acquire))
+    {
         g_hudless_written_this_frame.store(false, std::memory_order_release);
         return;
     }
-    if (context == nullptr || output_target == nullptr)
-        return;
 
     // 2026-12-21（P2-2B）：消费本帧 ngx12 finalize 的 HUDLess 融合结果（每帧只消费一次）。
     const bool hudless_written_this_frame =
@@ -9382,6 +9510,8 @@ void on_present_pre(void *proxy_swapchain) noexcept
     // 2026-12-27（DLSS-G Phase 0）：入口先清零，兜住全部早退/非 3D/eOff/失败分支。
     g_cur_frame_fg_active.store(false, std::memory_order_release);
     g_ui_capture_armed.store(false, std::memory_order_release);
+    clear_all_fusion_flags();
+    g_frame_3d_accepted.store(false, std::memory_order_release);
     clear_staged_snap(false);
     if (!g_active.load(std::memory_order_acquire) ||
         g_disabled.load(std::memory_order_acquire) ||
@@ -10608,6 +10738,8 @@ bool should_disable_vsync_for_present() noexcept
 void on_suspend_pre(const char *reason) noexcept
 {
     g_cur_frame_fg_active.store(false, std::memory_order_release);
+    clear_all_fusion_flags();
+    g_frame_3d_accepted.store(false, std::memory_order_release);
     if (!g_active.load(std::memory_order_acquire) ||
         g_exiting.load(std::memory_order_acquire))
         return;
@@ -10778,7 +10910,8 @@ void on_destroy() noexcept
     g_vsync_unsupported_for_fg.store(false, std::memory_order_release);
     g_upscaler_paused.store(false, std::memory_order_release);
     g_last_presented_frames.store(1u, std::memory_order_release);
-    g_did_cloth_repair_this_frame.store(false, std::memory_order_release);
+    clear_all_fusion_flags();
+    g_frame_3d_accepted.store(false, std::memory_order_release);
     g_render_submit_pending.store(false, std::memory_order_release);
     g_present_thread_id.store(0u, std::memory_order_release);
 
@@ -10843,7 +10976,8 @@ void detach_on_process_exit() noexcept
     g_reflex_opts_dirty.store(false, std::memory_order_release);
     g_applied_reflex_boost.store(false, std::memory_order_release);
     g_last_presented_frames.store(1u, std::memory_order_release);
-    g_did_cloth_repair_this_frame.store(false, std::memory_order_release);
+    clear_all_fusion_flags();
+    g_frame_3d_accepted.store(false, std::memory_order_release);
     g_render_submit_pending.store(false, std::memory_order_release);
     g_present_thread_id.store(0u, std::memory_order_release);
     g_pcl_ping_msg.store(0u, std::memory_order_release);
@@ -11047,7 +11181,8 @@ void shutdown_streamline_before_exit() noexcept
     g_reflex_opts_dirty.store(false, std::memory_order_release);
     g_applied_reflex_boost.store(false, std::memory_order_release);
     g_last_presented_frames.store(1u, std::memory_order_release);
-    g_did_cloth_repair_this_frame.store(false, std::memory_order_release);
+    clear_all_fusion_flags();
+    g_frame_3d_accepted.store(false, std::memory_order_release);
     g_ui_capture_armed.store(false, std::memory_order_release);
     g_sdr_ui_blit_armed.store(false, std::memory_order_release);
     // 2026-12-26：Streamline 关停边界同步置位缓存清空请求，早于 g_sdr_ui_phase_active 清零。

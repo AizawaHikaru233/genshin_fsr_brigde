@@ -181,6 +181,7 @@ struct DispatchFusionArgs
     std::uint64_t hudless_epoch = 0;
     std::uint32_t hudless_w = 0;
     std::uint32_t hudless_h = 0;
+    std::uint32_t hudless_fmt = 0;
     ID3D11UnorderedAccessView *hudless_uav = nullptr;
     bool did_flip = false;
     bool hudless_written = false;

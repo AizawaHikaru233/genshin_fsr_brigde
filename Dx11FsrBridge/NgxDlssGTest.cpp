@@ -3738,6 +3738,16 @@ int main()
         CHECK(st.u32_current_value == 3u);
     }
 
+    // 2026-12-27（DLSS-G 审计 Batch B）：淘汰围栏值饱和 +1 纯逻辑测试。
+    {
+        constexpr std::uint64_t kMaxU64 = ~static_cast<std::uint64_t>(0u);
+        CHECK_EQ(ngx_dlssg::compute_retire_fence_val(0u), 1u);
+        CHECK_EQ(ngx_dlssg::compute_retire_fence_val(1u), 2u);
+        CHECK_EQ(ngx_dlssg::compute_retire_fence_val(42u), 43u);
+        CHECK_EQ(ngx_dlssg::compute_retire_fence_val(kMaxU64 - 1u), kMaxU64);
+        CHECK_EQ(ngx_dlssg::compute_retire_fence_val(kMaxU64), kMaxU64);
+    }
+
     std::printf("NgxDlssGTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

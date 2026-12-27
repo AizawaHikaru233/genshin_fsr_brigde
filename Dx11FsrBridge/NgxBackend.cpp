@@ -5758,7 +5758,10 @@ static bool finalize_output_d11(ID3D11DeviceContext *ctx, ID3D11Texture2D *outpu
         t_active_fusion->hudless_dev == g_device.Get() &&
         t_active_fusion->hudless_epoch == inst.pool_epoch &&
         t_active_fusion->hudless_w == inst.dw &&
-        t_active_fusion->hudless_h == inst.dh)
+        t_active_fusion->hudless_h == inst.dh &&
+        t_active_fusion->hudless_fmt != 0u &&
+        t_active_fusion->hudless_fmt ==
+            ngx_dlssg::hudless_typed_format(static_cast<std::uint32_t>(inst.output_fmt)))
     {
         hudless_flip_uav = t_active_fusion->hudless_uav;
     }

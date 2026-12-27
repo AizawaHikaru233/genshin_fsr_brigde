@@ -2532,6 +2532,15 @@ inline constexpr std::uint32_t expected_presented_for_mode(
     return 1u;
 }
 
+// 2026-12-27（DLSS-G 审计 Batch B）：计算旧共享资源的安全淘汰围栏值。
+// g_last_v_post 可能为 0（首帧/交换链重建后/v_post 失败）或已被 GPU 提前完成；
+// 饱和加 1 确保至少等待下一帧 Present 围栏完成后才释放。
+inline constexpr std::uint64_t compute_retire_fence_val(std::uint64_t last_v_post) noexcept
+{
+    constexpr std::uint64_t kMaxU64 = ~static_cast<std::uint64_t>(0u);
+    return (last_v_post == kMaxU64) ? kMaxU64 : (last_v_post + 1u);
+}
+
 // 2026-12-27（DLSS-G PCL Ping 握手）：Windows RegisterWindowMessageW 合法消息号范围 [0xC000, 0xFFFF]。
 inline constexpr bool is_valid_pcl_ping_message(std::uint32_t msg) noexcept
 {
@@ -2663,6 +2672,7 @@ struct DlssgHudlessTarget
     std::uint64_t epoch = 0;
     std::uint32_t w = 0;
     std::uint32_t h = 0;
+    std::uint32_t fmt = 0;
     ComPtr<ID3D11UnorderedAccessView> hudless_uav;
     ~DlssgHudlessTarget() noexcept;
 };

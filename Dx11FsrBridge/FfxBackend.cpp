@@ -5883,6 +5883,7 @@ bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::u
                 fusion.hudless_epoch = hudless_target.epoch;
                 fusion.hudless_w = hudless_target.w;
                 fusion.hudless_h = hudless_target.h;
+                fusion.hudless_fmt = hudless_target.fmt;
                 fusion.hudless_uav = hudless_target.hudless_uav.Get();
                 ok = ngx::dispatch_fused(input, game_context, instance_key, &fusion);
                 did_flip = fusion.did_flip;
