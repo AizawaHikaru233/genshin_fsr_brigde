@@ -249,6 +249,10 @@ std::atomic<bool> g_active { false };
 std::atomic<bool> g_disabled { false };
 std::atomic<bool> g_exiting { false };
 std::atomic<bool> g_pool_share_failed { false };
+// 2026-12-27（DLSS-G Phase 0）：缓存 slDLSSGGetState().bIsVsyncSupportAvailable == eFalse，
+// 并按帧记录本帧 DLSS-G 是否实际处于激活提交态，供 Present 侧按需钳制 sync_interval=0。
+std::atomic<bool> g_vsync_unsupported_for_fg { false };
+std::atomic<bool> g_cur_frame_fg_active { false };
 // 2026-12-25（OSD 超分后端热切协同）：
 // g_user_fg_enabled 与 g_mfg_config.mode != Off 同步，g_upscaler_paused 表示当前超分后端非 NGX；
 // 热路径仅读原子，避免持锁判据。
@@ -7117,6 +7121,8 @@ bool init_streamline_swapchain(void *native_factory, void *native_d12, const voi
 void on_swapchain_created(void *d3d11_device, void *d3d12_native_dev,
                           void *proxy_swapchain) noexcept
 {
+    g_cur_frame_fg_active.store(false, std::memory_order_release);
+    g_vsync_unsupported_for_fg.store(false, std::memory_order_release);
     if (g_exiting.load(std::memory_order_acquire))
         return;
 
@@ -9201,6 +9207,8 @@ void on_sdr_ui_extract_pre_present(void *backbuffer_tex) noexcept
 void on_present_pre(void *proxy_swapchain) noexcept
 {
     (void)proxy_swapchain;
+    // 2026-12-27（DLSS-G Phase 0）：入口先清零，兜住全部早退/非 3D/eOff/失败分支。
+    g_cur_frame_fg_active.store(false, std::memory_order_release);
     g_ui_capture_armed.store(false, std::memory_order_release);
     clear_staged_snap(false);
     if (!g_active.load(std::memory_order_acquire) ||
@@ -9487,6 +9495,9 @@ void on_present_pre(void *proxy_swapchain) noexcept
                     g_mfg_probe_attempted_this_swapchain = true;
                     if (probe_res == sl::Result::eOk)
                     {
+                        g_vsync_unsupported_for_fg.store(
+                            probe_st.bIsVsyncSupportAvailable == sl::Boolean::eFalse,
+                            std::memory_order_release);
                         g_mfg_caps.probed = true;
                         g_mfg_caps.max_frames_to_generate =
                             probe_st.numFramesToGenerateMax >= 1u
@@ -9867,6 +9878,12 @@ void on_present_pre(void *proxy_swapchain) noexcept
                 latch_disabled("set_options_on_failed", static_cast<int>(rr));
                 return;
             }
+            // 2026-12-27（DLSS-G Phase 0）：统一在 3D 分支尾部记录当帧 DLSS-G 是否真实激活
+            // （覆盖缓存命中返回 eOk、Preset A 回退成功、以及 MFG 回退 2x 成功三条路径）。
+            const bool fg_active_this_frame =
+                !stale_opts_epoch && rr == sl::Result::eOk &&
+                (mfg_fb_attempted || active_sl_mode != sl::DLSSGMode::eOff);
+            g_cur_frame_fg_active.store(fg_active_this_frame, std::memory_order_release);
         }
 
         if (act.pcl_count > 0u && ft != nullptr && g_feature_fns.pcl_set_marker != nullptr)
@@ -9898,6 +9915,7 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
                      std::uint64_t v_post) noexcept
 {
     (void)proxy_swapchain;
+    g_cur_frame_fg_active.store(false, std::memory_order_release);
     if (!g_active.load(std::memory_order_acquire) ||
         g_exiting.load(std::memory_order_acquire))
         return;
@@ -10079,6 +10097,10 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
                     // 2026-12-23（官方 MFG）：状态查询成功后同步刷新硬件能力，
                     // 不覆盖已锁存的 MFG 失败回退位；实测非 3D 的 eOff 查询同样返回完整硬件能力，
                     // 因此加载页即可提前就绪并记录首次 ngx_dlssg caps 日志。
+                    // 2026-12-27（DLSS-G Phase 0）：显式与 eFalse 比较，避免 eInvalid(2) 误判。
+                    g_vsync_unsupported_for_fg.store(
+                        st.bIsVsyncSupportAvailable == sl::Boolean::eFalse,
+                        std::memory_order_release);
                     g_mfg_caps.probed = true;
                     g_mfg_caps.max_frames_to_generate =
                         st.numFramesToGenerateMax >= 1u ? st.numFramesToGenerateMax : 1u;
@@ -10404,8 +10426,16 @@ void on_render_submit_start() noexcept
     emit_pending_pcl_ping_under_pcl_mutex(ft);
 }
 
+bool should_disable_vsync_for_present() noexcept
+{
+    return dlssg_submission_allowed() &&
+           g_cur_frame_fg_active.load(std::memory_order_acquire) &&
+           g_vsync_unsupported_for_fg.load(std::memory_order_acquire);
+}
+
 void on_suspend_pre(const char *reason) noexcept
 {
+    g_cur_frame_fg_active.store(false, std::memory_order_release);
     if (!g_active.load(std::memory_order_acquire) ||
         g_exiting.load(std::memory_order_acquire))
         return;
@@ -10572,6 +10602,8 @@ void on_state_post(bool ok, std::uint32_t w, std::uint32_t h,
 void on_destroy() noexcept
 {
     g_active.store(false, std::memory_order_release);
+    g_cur_frame_fg_active.store(false, std::memory_order_release);
+    g_vsync_unsupported_for_fg.store(false, std::memory_order_release);
     g_upscaler_paused.store(false, std::memory_order_release);
     g_last_presented_frames.store(1u, std::memory_order_release);
     g_did_cloth_repair_this_frame.store(false, std::memory_order_release);
@@ -10632,6 +10664,8 @@ void detach_on_process_exit() noexcept
 {
     g_exiting.store(true, std::memory_order_release);
     g_active.store(false, std::memory_order_release);
+    g_cur_frame_fg_active.store(false, std::memory_order_release);
+    g_vsync_unsupported_for_fg.store(false, std::memory_order_release);
     g_upscaler_paused.store(false, std::memory_order_release);
     g_reflex_opts_dirty.store(false, std::memory_order_release);
     g_applied_reflex_boost.store(false, std::memory_order_release);

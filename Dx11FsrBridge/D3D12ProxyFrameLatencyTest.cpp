@@ -10,10 +10,16 @@
 #include <cstdio>
 
 using d3d12_proxy::FrameLatencyAction;
+using d3d12_proxy::ResizeSkipQuery;
+using d3d12_proxy::can_skip_idempotent_resize;
 using d3d12_proxy::decide_frame_latency_action;
 using d3d12_proxy::has_waitable_flag;
+using d3d12_proxy::is_hdr10_capable_format;
+using d3d12_proxy::is_hdr10_pq_color_space;
 using d3d12_proxy::kFrameLatencyWaitableFlag;
+using d3d12_proxy::resolve_present_sync_interval;
 using d3d12_proxy::sanitize_exposed_swapchain_flags;
+using d3d12_proxy::should_reapply_color_space_after_resize;
 
 // 2026-12-27（FrameLatency 所有权守卫）：编译期锚定纯逻辑常量与 DXGI SDK 枚举一致。
 static_assert(
@@ -200,12 +206,162 @@ static void test_mock_forwarding()
     }
 }
 
+static ResizeSkipQuery make_matching_resize_query()
+{
+    ResizeSkipQuery q {};
+    q.has_live_buffers = true;
+    q.fs_query_ok = true;
+    q.has_last_resized_fullscreen = true;
+    q.current_fullscreen = false;
+    q.last_resized_fullscreen = false;
+    q.game_requested_waitable = false;
+    q.eff_width = 1920u;
+    q.eff_height = 1080u;
+    q.real_width = 1920u;
+    q.real_height = 1080u;
+    q.req_real_count = 3u;
+    q.cur_real_count = 3u;
+    q.req_real_fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+    q.cur_real_fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+    q.req_game_fmt = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    q.cur_game_fmt = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    q.req_game_flags = 0u;
+    q.cur_game_flags = 0u;
+    q.req_real_flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    q.cur_real_flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    return q;
+}
+
+static void test_can_skip_idempotent_resize()
+{
+    // 完全匹配 -> 跳过
+    CHECK(can_skip_idempotent_resize(make_matching_resize_query()));
+
+    // 后缓冲缺失 / 全屏查询失败 / 尚未记录上次 resize 全屏态 -> 绝不跳过
+    {
+        auto q = make_matching_resize_query();
+        q.has_live_buffers = false;
+        CHECK(!can_skip_idempotent_resize(q));
+    }
+    {
+        auto q = make_matching_resize_query();
+        q.fs_query_ok = false;
+        CHECK(!can_skip_idempotent_resize(q));
+    }
+    {
+        auto q = make_matching_resize_query();
+        q.has_last_resized_fullscreen = false;
+        CHECK(!can_skip_idempotent_resize(q));
+    }
+
+    // 全屏状态跳变 -> 绝不跳过
+    {
+        auto q = make_matching_resize_query();
+        q.current_fullscreen = true;
+        q.last_resized_fullscreen = false;
+        CHECK(!can_skip_idempotent_resize(q));
+    }
+
+    // 尺寸 / 0x0 / 缓冲数 / 真实格式 / 游戏格式(_SRGB) / 游戏标志变化 -> 绝不跳过
+    {
+        auto q = make_matching_resize_query();
+        q.eff_width = 0u;
+        CHECK(!can_skip_idempotent_resize(q));
+    }
+    {
+        auto q = make_matching_resize_query();
+        q.eff_height = 0u;
+        CHECK(!can_skip_idempotent_resize(q));
+    }
+    {
+        auto q = make_matching_resize_query();
+        q.eff_width = 2560u;
+        CHECK(!can_skip_idempotent_resize(q));
+    }
+    {
+        auto q = make_matching_resize_query();
+        q.eff_height = 1440u;
+        CHECK(!can_skip_idempotent_resize(q));
+    }
+    {
+        auto q = make_matching_resize_query();
+        q.req_real_count = 4u;
+        CHECK(!can_skip_idempotent_resize(q));
+    }
+    {
+        auto q = make_matching_resize_query();
+        q.req_real_fmt = DXGI_FORMAT_R10G10B10A2_UNORM;
+        CHECK(!can_skip_idempotent_resize(q));
+    }
+    {
+        auto q = make_matching_resize_query();
+        q.req_game_fmt = DXGI_FORMAT_R8G8B8A8_UNORM; // real_fmt 相同但 game_fmt 从 _SRGB 变 UNORM
+        CHECK(!can_skip_idempotent_resize(q));
+    }
+    {
+        auto q = make_matching_resize_query();
+        q.req_game_flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        CHECK(!can_skip_idempotent_resize(q));
+    }
+    {
+        auto q = make_matching_resize_query();
+        q.req_real_flags = 0u; // 非 0x40 真实标志不一致（如 ALLOW_TEARING）-> 绝不跳过
+        CHECK(!can_skip_idempotent_resize(q));
+    }
+
+    // Streamline 注入 0x40：游戏未请求 0x40 时忽略 0x40 差异；游戏请求 0x40 时严格比对
+    {
+        auto q = make_matching_resize_query();
+        q.cur_real_flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        CHECK(can_skip_idempotent_resize(q));
+        q.game_requested_waitable = true;
+        CHECK(!can_skip_idempotent_resize(q));
+        q.req_real_flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        CHECK(can_skip_idempotent_resize(q));
+    }
+}
+
+static void test_color_space_reapply_after_resize()
+{
+    CHECK(is_hdr10_pq_color_space(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020));
+    CHECK(is_hdr10_pq_color_space(DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020));
+    CHECK(!is_hdr10_pq_color_space(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709));
+
+    CHECK(is_hdr10_capable_format(DXGI_FORMAT_R10G10B10A2_UNORM));
+    CHECK(is_hdr10_capable_format(DXGI_FORMAT_R16G16B16A16_FLOAT));
+    CHECK(!is_hdr10_capable_format(DXGI_FORMAT_R8G8B8A8_UNORM));
+
+    CHECK(!should_reapply_color_space_after_resize(
+        false, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT_R10G10B10A2_UNORM));
+    CHECK(should_reapply_color_space_after_resize(
+        true, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT_R10G10B10A2_UNORM));
+    CHECK(should_reapply_color_space_after_resize(
+        true, DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020, DXGI_FORMAT_R16G16B16A16_FLOAT));
+    CHECK(!should_reapply_color_space_after_resize(
+        true, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT_R8G8B8A8_UNORM));
+    CHECK(should_reapply_color_space_after_resize(
+        true, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_FORMAT_R8G8B8A8_UNORM));
+}
+
+static void test_resolve_present_sync_interval()
+{
+    CHECK_EQ(resolve_present_sync_interval(0u, false), 0u);
+    CHECK_EQ(resolve_present_sync_interval(1u, false), 1u);
+    CHECK_EQ(resolve_present_sync_interval(2u, false), 2u);
+    CHECK_EQ(resolve_present_sync_interval(0u, true), 0u);
+    CHECK_EQ(resolve_present_sync_interval(1u, true), 0u);
+    CHECK_EQ(resolve_present_sync_interval(2u, true), 0u);
+}
+
 int main()
 {
     test_has_waitable_flag();
     test_decide_frame_latency_action();
     test_sanitize_exposed_swapchain_flags();
     test_mock_forwarding();
+    test_can_skip_idempotent_resize();
+    test_color_space_reapply_after_resize();
+    test_resolve_present_sync_interval();
     std::printf("D3D12ProxyFrameLatencyTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

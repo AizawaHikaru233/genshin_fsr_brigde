@@ -13246,6 +13246,9 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                                                            std::uint64_t &out) -> bool {
                     return d3d12_proxy::get_d12_completed_value(out);
                 };
+                cb.streamline.should_disable_vsync = [](void * /*user*/, void * /*proxy*/) -> bool {
+                    return ngx_dlssg::should_disable_vsync_for_present();
+                };
 
                 d3d12_proxy::CreateResult res {};
                 HRESULT proxy_hr = E_FAIL;

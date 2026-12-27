@@ -2249,12 +2249,18 @@ MrtOut main(float4 pos : SV_Position)
                 std::lock_guard<std::mutex> lock(m_mutex);
 
                 // 2026-12-20：初始化全屏状态，供窗口化 tearing 判据使用。
+                // 2026-12-27（DLSS-G Phase 0）：仅在真实 GetFullscreenState 成功时记录 m_last_resized_fullscreen，
+                // 供后续 ResizeBuffers 幂等跳过校验；SetFullscreenState 不得更新它。
                 m_fullscreen.store(fullscreen_desc != nullptr && fullscreen_desc->Windowed == FALSE,
                                    std::memory_order_release);
                 {
                     BOOL real_fs = FALSE;
                     if (SUCCEEDED(m_real_sc->GetFullscreenState(&real_fs, nullptr)))
+                    {
                         m_fullscreen.store(real_fs != FALSE, std::memory_order_release);
+                        m_last_resized_fullscreen = (real_fs != FALSE);
+                        m_has_last_resized_fullscreen = true;
+                    }
                 }
 
                 // 双独立共享围栏（D3D11.4 ↔ D3D12）：
@@ -2661,6 +2667,141 @@ MrtOut main(float4 pos : SV_Position)
                 UINT buffer_count, UINT width, UINT height,
                 DXGI_FORMAT new_format, UINT swap_chain_flags) override
             {
+                // 2026-12-27（DLSS-G Phase 0）：先拦截已销毁态与同线程重入态，避免重复加锁 m_mutex 触发 0xC000041D。
+                if (m_torn_down.load(std::memory_order_acquire))
+                    return E_FAIL;
+
+                const bool is_reentrant = (g_state_call_lock_owner == static_cast<const void *>(this));
+                if (is_reentrant)
+                {
+                    if (!m_real_sc)
+                        return E_FAIL;
+                    // 2026-12-27（DLSS-G Phase 0 复审）：同线程重入防死锁透传（不二次加锁 m_mutex）；
+                    // 若透传成功，保守清除 m_has_last_resized_fullscreen 以防后续误跳过。
+                    if (m_cb.log)
+                    {
+                        static std::atomic<std::uint32_t> s_reentrant_resize_logs { 0u };
+                        const std::uint32_t n =
+                            s_reentrant_resize_logs.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                        if (n <= 8u || (n % 120u) == 0u)
+                        {
+                            m_cb.log("d3d12_proxy_reentrant_resize_buffers count=" +
+                                     std::to_string(n));
+                        }
+                    }
+                    const DXGI_FORMAT game_fmt = (new_format == DXGI_FORMAT_UNKNOWN)
+                        ? m_game_desc1.Format
+                        : new_format;
+                    const DXGI_FORMAT real_fmt = sanitize_swapchain_format(game_fmt);
+                    const UINT req_bc = (buffer_count == 0) ? m_game_desc1.BufferCount : buffer_count;
+                    const UINT real_count = std::clamp(std::max<UINT>(req_bc, 3u), 3u, 16u);
+                    UINT real_flags = swap_chain_flags;
+                    if (m_allow_tearing)
+                        real_flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+                    const HRESULT reentrant_hr = m_real_sc->ResizeBuffers(
+                        real_count, width, height, real_fmt, real_flags);
+                    if (SUCCEEDED(reentrant_hr))
+                        m_has_last_resized_fullscreen = false;
+                    return reentrant_hr;
+                }
+
+                // 2026-12-27（DLSS-G Phase 0）：幂等 ResizeBuffers 快速跳过（在 on_suspend_pre 之前）。
+                // 仅当实时全屏态、客户端解析后尺寸、真实/游戏格式、缓冲数与标志完全一致且后缓冲存活时跳过。
+                bool skipped = false;
+                UINT skip_w = 0u;
+                UINT skip_h = 0u;
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    if (m_torn_down.load(std::memory_order_acquire))
+                        return E_FAIL;
+                    if (m_real_sc && m_bb_d11 && m_bb_d12 && !m_real_bbs.empty())
+                    {
+                        UINT eff_w = width;
+                        UINT eff_h = height;
+                        bool size_ok = true;
+                        if (eff_w == 0u || eff_h == 0u)
+                        {
+                            RECT rc {};
+                            if (m_hwnd == nullptr || IsIconic(m_hwnd) ||
+                                !GetClientRect(m_hwnd, &rc) ||
+                                rc.right <= rc.left || rc.bottom <= rc.top)
+                            {
+                                size_ok = false;
+                            }
+                            else
+                            {
+                                if (eff_w == 0u)
+                                    eff_w = static_cast<UINT>(rc.right - rc.left);
+                                if (eff_h == 0u)
+                                    eff_h = static_cast<UINT>(rc.bottom - rc.top);
+                            }
+                        }
+                        DXGI_SWAP_CHAIN_DESC1 real1 {};
+                        BOOL cur_fs = FALSE;
+                        if (size_ok && SUCCEEDED(m_real_sc->GetDesc1(&real1)) &&
+                            m_real_bbs.size() == real1.BufferCount)
+                        {
+                            const bool fs_ok =
+                                SUCCEEDED(m_real_sc->GetFullscreenState(&cur_fs, nullptr));
+                            const DXGI_FORMAT game_fmt = (new_format == DXGI_FORMAT_UNKNOWN)
+                                ? m_game_desc1.Format
+                                : new_format;
+                            const DXGI_FORMAT real_fmt = sanitize_swapchain_format(game_fmt);
+                            const UINT req_bc =
+                                (buffer_count == 0u) ? m_game_desc1.BufferCount : buffer_count;
+                            const UINT real_count =
+                                std::clamp(std::max<UINT>(req_bc, 3u), 3u, 16u);
+                            UINT real_flags = swap_chain_flags;
+                            if (m_allow_tearing)
+                                real_flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+
+                            ResizeSkipQuery q {};
+                            q.has_live_buffers = true;
+                            q.fs_query_ok = fs_ok;
+                            q.has_last_resized_fullscreen = m_has_last_resized_fullscreen;
+                            q.current_fullscreen = (cur_fs != FALSE);
+                            q.last_resized_fullscreen = m_last_resized_fullscreen;
+                            q.game_requested_waitable = m_game_requested_waitable;
+                            q.eff_width = eff_w;
+                            q.eff_height = eff_h;
+                            q.real_width = real1.Width;
+                            q.real_height = real1.Height;
+                            q.req_real_count = real_count;
+                            q.cur_real_count = real1.BufferCount;
+                            q.req_real_fmt = real_fmt;
+                            q.cur_real_fmt = real1.Format;
+                            q.req_game_fmt = game_fmt;
+                            q.cur_game_fmt = m_game_desc1.Format;
+                            q.req_game_flags = swap_chain_flags;
+                            q.cur_game_flags = m_game_desc1.Flags;
+                            q.req_real_flags = real_flags;
+                            q.cur_real_flags = real1.Flags;
+                            if (m_real_format == real1.Format && can_skip_idempotent_resize(q))
+                            {
+                                skipped = true;
+                                skip_w = real1.Width;
+                                skip_h = real1.Height;
+                            }
+                        }
+                    }
+                }
+                if (skipped)
+                {
+                    if (m_cb.log)
+                    {
+                        static std::atomic<std::uint32_t> s_skip_logs { 0u };
+                        const std::uint32_t n =
+                            s_skip_logs.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                        if (n <= 8u || (n % 120u) == 0u)
+                        {
+                            m_cb.log("d3d12_proxy_resize skipped=1 size=" +
+                                     std::to_string(skip_w) + "x" + std::to_string(skip_h) +
+                                     " count=" + std::to_string(n));
+                        }
+                    }
+                    return S_OK;
+                }
+
                 const bool sl = m_streamline_mode;
                 if (sl && m_cb.streamline.on_suspend_pre != nullptr)
                     m_cb.streamline.on_suspend_pre(m_cb.streamline.user, this, "resize_buffers");
@@ -2668,8 +2809,11 @@ MrtOut main(float4 pos : SV_Position)
                 std::uint32_t post_w = 0;
                 std::uint32_t post_h = 0;
                 std::uint32_t post_fmt = 0;
+                bool notify_hdr_off = false;
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
+                    if (m_torn_down.load(std::memory_order_acquire))
+                        return E_FAIL;
                     if (!m_real_sc)
                     {
                         hr = E_FAIL;
@@ -2680,6 +2824,9 @@ MrtOut main(float4 pos : SV_Position)
                     }
                     else
                     {
+                        const DXGI_FORMAT prev_game_fmt = m_game_desc1.Format;
+                        const UINT prev_w = m_game_desc1.Width;
+                        const UINT prev_h = m_game_desc1.Height;
                         const DXGI_FORMAT game_fmt = (new_format == DXGI_FORMAT_UNKNOWN)
                             ? m_game_desc1.Format
                             : new_format;
@@ -2695,17 +2842,86 @@ MrtOut main(float4 pos : SV_Position)
                         destroy_fg_context_locked();
 #endif
                         release_backbuffers_locked();
-                        hr = m_real_sc->ResizeBuffers(
-                            real_count, width, height, real_fmt, real_flags);
+                        DXGI_SWAP_CHAIN_DESC1 real1 {};
+                        HRESULT real_desc_hr = E_FAIL;
+                        BOOL post_fs = FALSE;
+                        HRESULT post_fs_hr = E_FAIL;
+                        HRESULT cs_hr = S_OK;
+                        bool cs_attempted = false;
+                        DXGI_COLOR_SPACE_TYPE saved_cs = m_game_color_space;
+                        {
+                            // 2026-12-27（DLSS-G Phase 0 复审）：收窄重入守卫仅包裹可派发窗口消息的 DXGI 调用。
+                            StateCallLockOwnerScope reentrancy_guard(this);
+                            hr = m_real_sc->ResizeBuffers(
+                                real_count, width, height, real_fmt, real_flags);
+                            if (SUCCEEDED(hr))
+                            {
+                                real_desc_hr = m_real_sc->GetDesc1(&real1);
+                                if (SUCCEEDED(real_desc_hr))
+                                {
+                                    post_fs_hr = m_real_sc->GetFullscreenState(&post_fs, nullptr);
+                                    if (should_reapply_color_space_after_resize(
+                                            m_has_game_color_space, m_game_color_space, real1.Format))
+                                    {
+                                        cs_attempted = true;
+                                        saved_cs = m_game_color_space;
+                                        cs_hr = m_real_sc->SetColorSpace1(m_game_color_space);
+                                    }
+                                }
+                            }
+                        }
                         if (SUCCEEDED(hr))
                         {
-                            DXGI_SWAP_CHAIN_DESC1 real1 {};
-                            if (FAILED(m_real_sc->GetDesc1(&real1)))
+                            if (FAILED(real_desc_hr))
                             {
+                                m_has_last_resized_fullscreen = false;
                                 hr = E_FAIL;
                             }
                             else
                             {
+                                if (SUCCEEDED(post_fs_hr))
+                                {
+                                    m_fullscreen.store(post_fs != FALSE, std::memory_order_release);
+                                    m_last_resized_fullscreen = (post_fs != FALSE);
+                                    m_has_last_resized_fullscreen = true;
+                                }
+                                else
+                                {
+                                    m_has_last_resized_fullscreen = false;
+                                }
+
+                                // 2026-12-27（DLSS-G Phase 0）：Resize 后自动重施已保存的色彩空间，
+                                // 防止 DXGI 静默复位 HDR10；重施失败（含非 PQ）或降级为不支持 PQ 的格式时清理脏态。
+                                if (cs_attempted && FAILED(cs_hr))
+                                {
+                                    if (m_cb.log)
+                                    {
+                                        m_cb.log("d3d12_proxy_resize reapply_colorspace_failed cs=" +
+                                                 std::to_string(static_cast<int>(saved_cs)) +
+                                                 " hr=" + std::to_string(static_cast<long>(cs_hr)));
+                                    }
+                                    m_has_game_color_space = false;
+                                    m_last_logged_color_space = -1;
+                                    if (is_hdr10_pq_color_space(saved_cs) &&
+                                        m_hdr10.exchange(false, std::memory_order_acq_rel))
+                                    {
+                                        notify_hdr_off = true;
+                                    }
+                                }
+                                else if (!cs_attempted &&
+                                         ((m_has_game_color_space &&
+                                           is_hdr10_pq_color_space(m_game_color_space) &&
+                                           !is_hdr10_capable_format(real1.Format)) ||
+                                          (!is_hdr10_capable_format(real1.Format) &&
+                                           m_hdr10.load(std::memory_order_acquire))))
+                                {
+                                    m_has_game_color_space = false;
+                                    m_last_logged_color_space = -1;
+                                    if (m_hdr10.exchange(false, std::memory_order_acq_rel))
+                                        notify_hdr_off = true;
+                                }
+
+                                // 字段先行与 real1 同步；若后续共享后缓冲创建失败，Streamline 经 on_state_post(false) 进入粘滞暂停。
                                 m_game_desc1.Width = real1.Width;
                                 m_game_desc1.Height = real1.Height;
                                 m_game_desc1.Format = game_format_from_real(real1.Format, game_fmt);
@@ -2714,8 +2930,8 @@ MrtOut main(float4 pos : SV_Position)
                                 m_display_w = real1.Width;
                                 m_display_h = real1.Height;
                                 m_real_format = real1.Format;
-                                if (FAILED(create_shared_backbuffer_locked(
-                                        m_game_desc1.Format, real1.Width, real1.Height)))
+                                if (!create_shared_backbuffer_locked(
+                                        m_game_desc1.Format, real1.Width, real1.Height))
                                 {
                                     hr = E_FAIL;
                                 }
@@ -2737,6 +2953,59 @@ MrtOut main(float4 pos : SV_Position)
                                 }
                             }
                         }
+                        else if (hr != DXGI_ERROR_DEVICE_REMOVED &&
+                                 hr != DXGI_ERROR_DEVICE_RESET &&
+                                 hr != DXGI_ERROR_DEVICE_HUNG)
+                        {
+                            // 2026-12-27（DLSS-G Phase 0）：非设备丢失类 Resize 失败时尽力恢复共享后缓冲，
+                            // 防止 m_bb_d11 保持为空导致后续帧持续失败。
+                            m_has_last_resized_fullscreen = false;
+                            DXGI_SWAP_CHAIN_DESC1 cur1 {};
+                            HRESULT cur_desc_hr = E_FAIL;
+                            {
+                                StateCallLockOwnerScope reentrancy_guard(this);
+                                cur_desc_hr = m_real_sc->GetDesc1(&cur1);
+                            }
+                            bool recovered = false;
+                            if (SUCCEEDED(cur_desc_hr))
+                            {
+                                const DXGI_FORMAT restore_hint =
+                                    (sanitize_swapchain_format(prev_game_fmt) == cur1.Format)
+                                        ? prev_game_fmt
+                                        : DXGI_FORMAT_UNKNOWN;
+                                const DXGI_FORMAT restore_game_fmt =
+                                    game_format_from_real(cur1.Format, restore_hint);
+                                if (create_shared_backbuffer_locked(
+                                        restore_game_fmt, cur1.Width, cur1.Height))
+                                {
+                                    recovered = true;
+                                    m_game_desc1.Width = cur1.Width;
+                                    m_game_desc1.Height = cur1.Height;
+                                    m_game_desc1.Format = restore_game_fmt;
+                                    m_game_desc1.BufferCount = cur1.BufferCount;
+                                    m_display_w = cur1.Width;
+                                    m_display_h = cur1.Height;
+                                    m_real_format = cur1.Format;
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                                    m_fg_ctx_failed = false;
+                                    m_fg_active.store(m_fg_sc_active || m_fg_direct_dispatch,
+                                                      std::memory_order_release);
+                                    refresh_fg_sep_ui_ready_locked();
+#endif
+                                    if ((cur1.Width != prev_w || cur1.Height != prev_h) &&
+                                        m_cb.on_size)
+                                    {
+                                        m_cb.on_size(cur1.Width, cur1.Height);
+                                    }
+                                }
+                            }
+                            if (m_cb.log)
+                            {
+                                m_cb.log("d3d12_proxy_resize recover_bb ok=" +
+                                         std::to_string(recovered ? 1 : 0) +
+                                         " orig_hr=" + std::to_string(static_cast<long>(hr)));
+                            }
+                        }
                         if (m_cb.log)
                         {
                             m_cb.log("d3d12_proxy_resize req=" +
@@ -2748,6 +3017,8 @@ MrtOut main(float4 pos : SV_Position)
                         }
                     }
                 }
+                if (notify_hdr_off && m_cb.on_hdr)
+                    m_cb.on_hdr(false);
                 if (sl && m_cb.streamline.on_state_post != nullptr)
                     m_cb.streamline.on_state_post(m_cb.streamline.user, this, SUCCEEDED(hr),
                                                   post_w, post_h, post_fmt);
@@ -3005,9 +3276,10 @@ MrtOut main(float4 pos : SV_Position)
                         hr = m_real_sc->SetColorSpace1(color_space);
                         if (SUCCEEDED(hr))
                         {
-                            const bool hdr10 =
-                                (color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
-                                 color_space == DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020);
+                            // 2026-12-27（DLSS-G Phase 0）：缓存游戏最后一次成功设置的色彩空间，供 ResizeBuffers 后自动重施。
+                            m_has_game_color_space = true;
+                            m_game_color_space = color_space;
+                            const bool hdr10 = is_hdr10_pq_color_space(color_space);
                             m_hdr10.store(hdr10, std::memory_order_release);
                             if (m_cb.log && m_last_logged_color_space != static_cast<int>(color_space))
                             {
@@ -6181,12 +6453,30 @@ MrtOut main(float4 pos : SV_Position)
                                 }
 #endif
 
+                                // 2026-12-27（DLSS-G Phase 0）：Streamline DLSS-G 激活且报告不支持 VSync 时，
+                                // 将 sync_interval 钳制为 0（联动下方 ALLOW_TEARING 计算与 retry 分支）。
+                                const bool force_no_vsync =
+                                    m_streamline_mode &&
+                                    m_cb.streamline.should_disable_vsync != nullptr &&
+                                    m_cb.streamline.should_disable_vsync(
+                                        m_cb.streamline.user, this);
+                                const UINT eff_sync_interval =
+                                    resolve_present_sync_interval(sync_interval, force_no_vsync);
+                                if (eff_sync_interval != sync_interval &&
+                                    !m_vsync_clamp_logged.exchange(true, std::memory_order_relaxed) &&
+                                    m_cb.log)
+                                {
+                                    m_cb.log("d3d12_proxy_present vsync_clamped req=" +
+                                             std::to_string(sync_interval) +
+                                             " eff=0 reason=dlssg_vsync_unsupported");
+                                }
+
                                 // 沿用现行 tearing 标志与重试逻辑（:936-995）。
                                 UINT eff_flags = flags;
                                 bool auto_added_tearing = false;
                                 const bool fullscreen =
                                     m_fullscreen.load(std::memory_order_acquire);
-                                if (m_allow_tearing && sync_interval == 0 && !fullscreen &&
+                                if (m_allow_tearing && eff_sync_interval == 0 && !fullscreen &&
                                     (eff_flags & (DXGI_PRESENT_TEST | DXGI_PRESENT_RESTART)) == 0)
                                 {
                                     if ((eff_flags & DXGI_PRESENT_ALLOW_TEARING) == 0)
@@ -6207,8 +6497,8 @@ MrtOut main(float4 pos : SV_Position)
                                 // 2026-12-25（Feat #1）：同步 Present 路径在 Present 前先发 EndOfFrameRendering。
                                 amd_antilag2::dx12_mark_end_of_frame(m_al2_dx12);
                                 hr = use_present1
-                                    ? m_real_sc->Present1(sync_interval, eff_flags, params)
-                                    : m_real_sc->Present(sync_interval, eff_flags);
+                                    ? m_real_sc->Present1(eff_sync_interval, eff_flags, params)
+                                    : m_real_sc->Present(eff_sync_interval, eff_flags);
                                 if (hr == DXGI_ERROR_INVALID_CALL && auto_added_tearing)
                                 {
                                     BOOL real_fs = FALSE;
@@ -6236,8 +6526,8 @@ MrtOut main(float4 pos : SV_Position)
                                     }
 #endif
                                     hr = use_present1
-                                        ? m_real_sc->Present1(sync_interval, eff_flags, params)
-                                        : m_real_sc->Present(sync_interval, eff_flags);
+                                        ? m_real_sc->Present1(eff_sync_interval, eff_flags, params)
+                                        : m_real_sc->Present(eff_sync_interval, eff_flags);
                                 }
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                                 if (prof_sample)
@@ -6290,7 +6580,7 @@ MrtOut main(float4 pos : SV_Position)
                                     ++m_present_log_count;
                                     m_cb.log("d3d12_proxy_present n=" +
                                              std::to_string(m_present_log_count) +
-                                             " sync=" + std::to_string(sync_interval) +
+                                             " sync=" + std::to_string(eff_sync_interval) +
                                              " in_flags=" + std::to_string(flags) +
                                              " eff_flags=" + std::to_string(eff_flags) +
                                              " fs=" + std::to_string(
@@ -6363,6 +6653,34 @@ MrtOut main(float4 pos : SV_Position)
             // 2026-12-24（Perf #7，对齐 7645280）：FFX FG 专用异步 Present 主线程路径。
             // 主线程仅做 end_sdr_ui_redirect + Signal(v1) + 入队（不再立即 Flush）；等待 v1 与 D3D12 拷贝/PrepareV2/Present
             // 全部交给工作线程，消除已结束帧的 Dxgkrnl Present 3-10 ms 抖动尖峰。
+            // 2026-12-27（DLSS-G Phase 0）：异步呈现队列背压等待移出 m_mutex（仅持 m_queue_mutex）。
+            // 谓词同时覆盖 g_exiting / m_torn_down，防止退出期 worker 直接返回导致永久阻塞。
+            // 注：DXGI Present 按规范为单线程调用；即便极端情况下多线程并发等待，4 槽命令环与 HUDLess 环亦可兜底。
+            enum class QueueSlotWaitResult : std::uint8_t
+            {
+                Ready = 0,
+                Stopped = 1,
+                ExitingOrTornDown = 2,
+            };
+
+            QueueSlotWaitResult wait_for_present_queue_slot_unlocked()
+            {
+                std::unique_lock<std::mutex> qlock(m_queue_mutex);
+                m_space_cv.wait(qlock, [this]() {
+                    const std::size_t pending = m_present_jobs.size() + (m_worker_busy ? 1u : 0u);
+                    return m_worker_stop.load(std::memory_order_acquire) ||
+                           m_torn_down.load(std::memory_order_acquire) ||
+                           g_exiting.load(std::memory_order_acquire) ||
+                           pending < k_max_pending_presents;
+                });
+                if (m_torn_down.load(std::memory_order_acquire) ||
+                    g_exiting.load(std::memory_order_acquire))
+                    return QueueSlotWaitResult::ExitingOrTornDown;
+                if (m_worker_stop.load(std::memory_order_acquire))
+                    return QueueSlotWaitResult::Stopped;
+                return QueueSlotWaitResult::Ready;
+            }
+
             HRESULT present_ffx_fg_async(
                 UINT sync_interval, UINT flags,
                 const DXGI_PRESENT_PARAMETERS *params, bool use_present1)
@@ -6381,6 +6699,17 @@ MrtOut main(float4 pos : SV_Position)
                         : m_real_sc->Present(0, DXGI_PRESENT_TEST);
                 }
 
+                // 2026-12-27（DLSS-G Phase 0）：背压等待置于 on_sync_present_pre 与 SyncPostGuard 之前，
+                // 避免退出/销毁返回 S_OK 时误触发未配对 Reflex post 回调与 Anti-Lag 2 更新，也不污染 Present 计时。
+                const QueueSlotWaitResult slot_wait = wait_for_present_queue_slot_unlocked();
+                if (slot_wait == QueueSlotWaitResult::ExitingOrTornDown)
+                    return S_OK;
+                if (slot_wait == QueueSlotWaitResult::Stopped)
+                {
+                    m_fg_presenting_gen.store(false, std::memory_order_release);
+                    return E_FAIL;
+                }
+
                 // 2026-12-23（NgxReflex 默认挂载）：非 Streamline 路径在锁外预先激活/发送 Reflex 帧起始标记。
                 if (!m_streamline_mode && m_cb.on_sync_present_pre != nullptr && m_d12_dev)
                     m_cb.on_sync_present_pre(this, m_d12_dev.Get());
@@ -6397,13 +6726,29 @@ MrtOut main(float4 pos : SV_Position)
                             self, static_cast<std::int32_t>(*hr_value));
                     // 2026-12-25（Feat #1）：主线程已释放 m_mutex 且 Present 已返回，
                     // 插入 AMD Anti-Lag 2 低延迟同步延时（稳态仅传 nullptr）。
-                    if (!self->m_streamline_mode && SUCCEEDED(*hr_value))
+                    if (!self->m_streamline_mode && SUCCEEDED(*hr_value) &&
+                        !self->m_torn_down.load(std::memory_order_acquire) &&
+                        !g_exiting.load(std::memory_order_acquire))
+                    {
                         amd_antilag2::dx12_update(
                             self->m_al2_dx12, true, self->m_cb.antilag2_max_fps);
+                    }
                 }
             } sync_post_guard { this, &hr };
 
                 std::lock_guard<std::mutex> lock(m_mutex);
+                if (m_torn_down.load(std::memory_order_acquire) ||
+                    g_exiting.load(std::memory_order_acquire))
+                {
+                    hr = S_OK;
+                    return hr;
+                }
+                if (m_worker_stop.load(std::memory_order_acquire) || !m_async_present_active)
+                {
+                    m_fg_presenting_gen.store(false, std::memory_order_release);
+                    hr = E_FAIL;
+                    return hr;
+                }
                 if (!m_real_sc || !m_present_queue || !m_fence12_d11 || !m_fence11_d11 ||
                     !m_fence12_d12 || !m_fence11_d12 || !m_d11_ctx || !m_d11_ctx4 ||
                     !m_bb_d11 || !m_bb_d12 || m_real_bbs.empty())
@@ -6468,20 +6813,13 @@ MrtOut main(float4 pos : SV_Position)
                 end_sdr_ui_redirect_locked(m_d11_ctx.Get());
                 render_osd_before_signal_v1_locked(nullptr);
 
-                // 2026-12-24（Perf #7，对齐 7645280）：恢复背压上限 k_max_pending_presents=2，
-                // 配合移除 Present 后 v_post 触碰 m_present_queue，保持异步 Present 流水。
+                // 2026-12-24（Perf #7）：背压等待已于加锁前在 wait_for_present_queue_slot_unlocked() 完成，
+                // 此处仅保留停止态快检，避免持 m_mutex 阻塞等待 m_space_cv。
+                if (m_worker_stop.load(std::memory_order_acquire))
                 {
-                    std::unique_lock<std::mutex> qlock(m_queue_mutex);
-                    m_space_cv.wait(qlock, [this]() {
-                        const std::size_t pending = m_present_jobs.size() + (m_worker_busy ? 1u : 0u);
-                        return m_worker_stop.load(std::memory_order_acquire) || pending < k_max_pending_presents;
-                    });
-                    if (m_worker_stop.load(std::memory_order_acquire))
-                    {
-                        m_fg_presenting_gen.store(false, std::memory_order_release);
-                        hr = E_FAIL;
-                        return hr;
-                    }
+                    m_fg_presenting_gen.store(false, std::memory_order_release);
+                    hr = E_FAIL;
+                    return hr;
                 }
 
                 const UINT64 v1 = ++m_d11_fence_val;
@@ -6571,6 +6909,7 @@ MrtOut main(float4 pos : SV_Position)
                     std::lock_guard<std::mutex> qlock(m_queue_mutex);
                     if (m_worker_stop.load(std::memory_order_acquire))
                     {
+                        m_fg_presenting_gen.store(false, std::memory_order_release);
                         hr = E_FAIL;
                         return hr;
                     }
@@ -6960,6 +7299,11 @@ MrtOut main(float4 pos : SV_Position)
             HWND m_hwnd = nullptr;
             bool m_allow_tearing = false;
             std::atomic<bool> m_fullscreen { false };
+            bool m_has_last_resized_fullscreen = false;
+            bool m_last_resized_fullscreen = false;
+            bool m_has_game_color_space = false;
+            DXGI_COLOR_SPACE_TYPE m_game_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+            std::atomic<bool> m_vsync_clamp_logged { false };
             std::atomic<bool> m_hdr10 { false };
             std::atomic<bool> m_fg_active { false };
             // 2026-12-25（OSD/FPS 浮窗 FG 呈现帧率检测）：置于 HAS_FFX_FRAMEGEN 宏外，

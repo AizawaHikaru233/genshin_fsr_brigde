@@ -48,6 +48,82 @@ namespace d3d12_proxy
         return game_requested_waitable ? real_flags : (real_flags & ~kFrameLatencyWaitableFlag);
     }
 
+    // 2026-12-27（DLSS-G Phase 0）：ResizeBuffers 幂等跳过、HDR10 色彩空间重施与 VSync 降级纯逻辑。
+    struct ResizeSkipQuery
+    {
+        bool has_live_buffers = false;
+        bool fs_query_ok = false;
+        bool has_last_resized_fullscreen = false;
+        bool current_fullscreen = false;
+        bool last_resized_fullscreen = false;
+        bool game_requested_waitable = false;
+        UINT eff_width = 0;
+        UINT eff_height = 0;
+        UINT real_width = 0;
+        UINT real_height = 0;
+        UINT req_real_count = 0;
+        UINT cur_real_count = 0;
+        DXGI_FORMAT req_real_fmt = DXGI_FORMAT_UNKNOWN;
+        DXGI_FORMAT cur_real_fmt = DXGI_FORMAT_UNKNOWN;
+        DXGI_FORMAT req_game_fmt = DXGI_FORMAT_UNKNOWN;
+        DXGI_FORMAT cur_game_fmt = DXGI_FORMAT_UNKNOWN;
+        UINT req_game_flags = 0;
+        UINT cur_game_flags = 0;
+        UINT req_real_flags = 0;
+        UINT cur_real_flags = 0;
+    };
+
+    inline constexpr bool can_skip_idempotent_resize(const ResizeSkipQuery &q) noexcept
+    {
+        if (!q.has_live_buffers || !q.fs_query_ok || !q.has_last_resized_fullscreen)
+            return false;
+        if (q.current_fullscreen != q.last_resized_fullscreen)
+            return false;
+        if (q.eff_width == 0u || q.eff_height == 0u)
+            return false;
+        if (q.eff_width != q.real_width || q.eff_height != q.real_height)
+            return false;
+        if (q.req_real_count != q.cur_real_count)
+            return false;
+        if (q.req_real_fmt != q.cur_real_fmt || q.req_game_fmt != q.cur_game_fmt)
+            return false;
+        if (q.req_game_flags != q.cur_game_flags)
+            return false;
+        return sanitize_exposed_swapchain_flags(q.req_real_flags, q.game_requested_waitable) ==
+               sanitize_exposed_swapchain_flags(q.cur_real_flags, q.game_requested_waitable);
+    }
+
+    inline constexpr bool is_hdr10_pq_color_space(DXGI_COLOR_SPACE_TYPE cs) noexcept
+    {
+        return cs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
+               cs == DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020;
+    }
+
+    inline constexpr bool is_hdr10_capable_format(DXGI_FORMAT fmt) noexcept
+    {
+        return fmt == DXGI_FORMAT_R10G10B10A2_UNORM ||
+               fmt == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    }
+
+    inline constexpr bool should_reapply_color_space_after_resize(
+        bool has_saved_cs,
+        DXGI_COLOR_SPACE_TYPE saved_cs,
+        DXGI_FORMAT new_real_fmt) noexcept
+    {
+        if (!has_saved_cs)
+            return false;
+        if (is_hdr10_pq_color_space(saved_cs) && !is_hdr10_capable_format(new_real_fmt))
+            return false;
+        return true;
+    }
+
+    inline constexpr UINT resolve_present_sync_interval(
+        UINT requested_sync_interval,
+        bool force_disable_vsync) noexcept
+    {
+        return force_disable_vsync ? 0u : requested_sync_interval;
+    }
+
     using LogFn = void (*)(const std::string &line);
     using HdrStateFn = void (*)(bool hdr10);
     using OutputSizeFn = void (*)(std::uint32_t width, std::uint32_t height);
@@ -130,6 +206,9 @@ namespace d3d12_proxy
                               std::uint32_t h, std::uint32_t fmt) = nullptr;
         void (*on_destroy)(void *user, void *proxy) = nullptr;
         bool (*get_d12_completed_value)(void *user, std::uint64_t &out) = nullptr;
+        // 2026-12-27（DLSS-G Phase 0）：当 DLSS-G 当帧激活且报告不支持 VSync 时返回 true，
+        // 驱动 Present 侧将 sync_interval 钳制为 0（联动 ALLOW_TEARING）。
+        bool (*should_disable_vsync)(void *user, void *proxy) = nullptr;
     };
 
     struct CreateCallbacks

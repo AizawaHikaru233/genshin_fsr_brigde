@@ -2615,6 +2615,7 @@ void on_sdr_ui_extract_pre_present(void *backbuffer_tex) noexcept;
 
 void on_present_pre(void *proxy_swapchain) noexcept;
 void on_present_post(void *proxy_swapchain, std::int32_t present_hr, std::uint64_t v_post) noexcept;
+bool should_disable_vsync_for_present() noexcept;
 void on_suspend_pre(const char *reason) noexcept;
 void on_state_post(bool ok, std::uint32_t w, std::uint32_t h, std::uint32_t fmt) noexcept;
 void on_destroy() noexcept;
