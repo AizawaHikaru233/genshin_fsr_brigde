@@ -541,11 +541,15 @@ MrtOut main(float4 pos : SV_Position)
         struct StateCallLockOwnerScope
         {
             const void *previous = nullptr;
-            explicit StateCallLockOwnerScope(const void *owner) : previous(g_state_call_lock_owner)
+            explicit StateCallLockOwnerScope(const void *owner) noexcept
+                : previous(g_state_call_lock_owner)
             {
                 g_state_call_lock_owner = owner;
             }
-            ~StateCallLockOwnerScope() { g_state_call_lock_owner = previous; }
+            ~StateCallLockOwnerScope() noexcept
+            {
+                g_state_call_lock_owner = previous;
+            }
             StateCallLockOwnerScope(const StateCallLockOwnerScope &) = delete;
             StateCallLockOwnerScope &operator=(const StateCallLockOwnerScope &) = delete;
         };
@@ -2804,6 +2808,15 @@ MrtOut main(float4 pos : SV_Position)
                     return E_POINTER;
                 ComPtr<IDXGISwapChain4> sc;
                 DXGI_SWAP_CHAIN_DESC1 game_desc_snap {};
+                // 2026-12-27（同线程重入保护）：外层 ResizeTarget/SetFullscreenState 已持有本代理
+                // m_mutex 并在真实 DXGI 调用中派发窗口消息；此时重入不可二次加锁，直接快照。
+                if (g_state_call_lock_owner == static_cast<const void *>(this))
+                {
+                    if (!m_torn_down.load(std::memory_order_acquire))
+                        sc = m_real_sc;
+                    game_desc_snap = m_game_desc1;
+                }
+                else
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
                     if (!m_torn_down.load(std::memory_order_acquire))
