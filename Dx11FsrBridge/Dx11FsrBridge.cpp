@@ -15,6 +15,7 @@
 #include "Il2CppCallSiteHook.h"
 #include "TransparentJitterHook.h"
 #include "FfxBackend.h"
+#include "OptiScalerTimeBridge.h"
 #include "D3D12SwapChainProxy.h"
 #include "GpuBackendPick.h" // FbBackend=auto 的型号判据（纯 header，零依赖）
 #include "NgxBackend.h"   // ngx::set_*（D13 十键 + NgxCrossKeyReuse + NgxZeroCopy + NgxRefuseUnsupported
@@ -4406,6 +4407,9 @@ VOID WINAPI hooked_exit_process(UINT exit_code)
             ngx_dlssg::is_streamline_loaded())
         {
             LOG_INFO(blog::cat::fg, "ngx_dlssg pre_exit_shutdown begin code=" + std::to_string(exit_code));
+            // 2026-12-27（退出期静默）：先阻止新的 ffx::dispatch() 并在有界超时内等待渲染线程退出
+            // ngx::dispatch_fused() / ngx12::dispatch()，避免与 slShutdown() 并发访问 _nvngx.dll。
+            ffx::begin_exit_quiesce(250u);
             // 2026-12-21（Streamline 关停顺序）：先完成 on_suspend_pre / wait_idle / on_destroy /
             // cb.on_destroy（清空外部 D3D12 设备引用并释放 ngx12 feature），再在 D3D12 设备与
             // 交换链仍存活时调用 ngx12::detach_on_process_exit() 与 slShutdown()，最后释放代理
@@ -13207,6 +13211,37 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             cb.render_osd = g_config.fb_osd ? &bridge_osd::render_on_target : nullptr;
             cb.should_render_osd = g_config.fb_osd ? &bridge_osd::should_render : nullptr;
             cb.on_osd_resize = g_config.fb_osd ? &bridge_osd::on_swapchain_resize : nullptr;
+            // 2026-12-27（安全审查修复）：改名代理 OptiScaler 识别（dxgi/nvngx/winmm 等）。
+            // 仅命中非系统目录下、且通过 OptiScalerTimeBridge SEH PE 特征验证的模块，
+            // 防止改名用户误入 d11_direct 触发 GpuTime_Dx11 跨 API 崩溃。
+            auto detect_optiscaler_loaded = []() -> bool {
+                if (GetModuleHandleW(L"OptiScaler.dll") != nullptr)
+                    return true;
+                wchar_t sys_dir[MAX_PATH] {};
+                const UINT sys_len = GetSystemDirectoryW(sys_dir, MAX_PATH);
+                static const wchar_t *const kProxyNames[] = {
+                    L"dxgi.dll", L"nvngx.dll", L"winmm.dll", L"version.dll",
+                    L"d3d12.dll", L"dbghelp.dll", L"d3d11.dll",
+                };
+                for (const wchar_t *name : kProxyNames)
+                {
+                    HMODULE mod = GetModuleHandleW(name);
+                    if (mod == nullptr)
+                        continue;
+                    wchar_t mod_path[MAX_PATH] {};
+                    const DWORD plen = GetModuleFileNameW(mod, mod_path, MAX_PATH);
+                    if (plen == 0u || plen >= MAX_PATH)
+                        continue;
+                    if (sys_len > 0u && sys_len < MAX_PATH &&
+                        _wcsnicmp(mod_path, sys_dir, sys_len) == 0 &&
+                        (mod_path[sys_len] == L'\\' || mod_path[sys_len] == L'/'))
+                        continue;
+                    if (ffx::optiscaler_time::resolve_in_module_seh(mod).func != nullptr)
+                        return true;
+                }
+                return false;
+            };
+            const bool opti_loaded_for_route = detect_optiscaler_loaded();
             bool handled_proxy = false;
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
             if (dlssg_streamline_allowed)
@@ -13293,8 +13328,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                         static_cast<IDXGISwapChain1 *>(res.proxy_swapchain));
                     // 2026-12-26：FFX / NGX 双超分后端均支持喂给 Streamline DLSS-G，不再因 FFX 超分而暂停。
                     ngx_dlssg::set_upscaler_paused(false);
-                    const bool route_ngx12 = ngx12::should_route_ngx_to_d3d12(
-                        GetModuleHandleW(L"OptiScaler.dll") != nullptr);
+                    const bool route_ngx12 = ngx12::should_route_ngx_to_d3d12(opti_loaded_for_route);
                     if (res.d12_device != nullptr)
                     {
                         ffx::set_external_d3d12_device(res.d12_device);
@@ -13354,8 +13388,7 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                 if (SUCCEEDED(proxy_hr) && res.proxy_swapchain != nullptr)
                 {
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
-                    const bool route_ngx12 = ngx12::should_route_ngx_to_d3d12(
-                        GetModuleHandleW(L"OptiScaler.dll") != nullptr);
+                    const bool route_ngx12 = ngx12::should_route_ngx_to_d3d12(opti_loaded_for_route);
 #endif
                     if (res.d12_device != nullptr)
                     {

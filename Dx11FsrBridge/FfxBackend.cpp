@@ -6278,22 +6278,50 @@ const char *queue_type_name()
     return g_queue_type_name.load(std::memory_order_relaxed);
 }
 
+// 2026-12-27（退出期静默）：ExitProcess 进入 slShutdown() 前阻断新 dispatch 并有界排空在途渲染线程。
+void begin_exit_quiesce(std::uint32_t timeout_ms) noexcept
+{
+    g_shutting_down.store(true, std::memory_order_release);
+    std::unique_lock<std::timed_mutex> lock(g_mutex, std::defer_lock);
+    if (!lock.try_lock_for(std::chrono::milliseconds(timeout_ms)))
+        return;
+    ComPtr<ID3D12Device> old_ext;
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    reset_ngx_to_ffx_fg_ring(false);
+#endif
+    old_ext = std::move(g_external_d12dev);
+    lock.unlock();
+    // old_ext 在锁外自然析构释放。
+}
+
 // 2026-12-20（Phase 1：共享 D3D12 设备）：记录外部交换链代理创建的 D3D12 设备。
 // 若当前尚未 init，仅缓存引用；init_locked 时校验 LUID 后复用。若已 init 则忽略（启动期一次性语义）。
 void set_external_d3d12_device(ID3D12Device *device)
 {
     // 2026-12-21（退出期清理）：允许在 FFX 激活时清空外部设备引用（device == nullptr），
     // 避免代理销毁后仍持有一份已释放 D3D12 设备的 AddRef；仅在激活期拒绝替换为新设备。
-    if (g_active.load(std::memory_order_relaxed) && device != nullptr)
-        return;
-    ComPtr<ID3D12Device> ref;
-    if (device != nullptr)
-        ref = device;
-    // 打印一次共享设备摘要，便于实机核对是否走了复用路径。
-    if (ref)
+    // 2026-12-27（安全审查修复）：持 g_mutex 读写 g_external_d12dev 并同步清理 FG 共享环，
+    // 旧设备 ComPtr 移出锁外释放，消除与渲染线程 dispatch() 的数据竞争与设备引用泄漏。
+    ComPtr<ID3D12Device> old_dev;
+    bool log_registered = false;
+    {
+        std::lock_guard<std::timed_mutex> lock(g_mutex);
+        if (device == nullptr)
+        {
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+            reset_ngx_to_ffx_fg_ring(false);
+#endif
+            old_dev = std::move(g_external_d12dev);
+        }
+        else if (!g_active.load(std::memory_order_acquire))
+        {
+            old_dev = std::move(g_external_d12dev);
+            g_external_d12dev = device;
+            log_registered = true;
+        }
+    }
+    if (log_registered)
         sdk_note(L"external d3d12 device registered ptr=%p", static_cast<void *>(device));
-    // 不取 g_mutex：交换链创建发生在首个 dispatch 的 lazy init 之前，单线程 D3D 初始化路径。
-    g_external_d12dev = ref;
 }
 
 // 2026-12-20（Phase 2A）：注册 FG 共享帧导出回调（无锁原子写，启动期或关闭期设置）。

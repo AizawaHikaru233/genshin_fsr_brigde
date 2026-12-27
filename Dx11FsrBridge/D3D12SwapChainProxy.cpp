@@ -2461,6 +2461,9 @@ MrtOut main(float4 pos : SV_Position)
                     std::lock_guard<std::mutex> lock(m_mutex);
                     stop_present_thread_locked();
                     (void)wait_idle_locked();
+                    // 2026-12-27（安全审查修复）：必须在 slShutdown() 之前、持重入守卫退出独占全屏，
+                    // 避免在 slShutdown 之后调用代理交换链或触发同线程递归锁 0xC000041D。
+                    exit_fullscreen_if_needed_locked();
                 }
                 if (m_streamline_mode && m_streamline_ready &&
                     m_cb.streamline.on_destroy != nullptr)
@@ -2606,12 +2609,19 @@ MrtOut main(float4 pos : SV_Position)
                 HRESULT hr = E_FAIL;
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
-                    if (m_real_sc)
+                    if (m_torn_down.load(std::memory_order_acquire) ||
+                        g_exiting.load(std::memory_order_acquire))
+                    {
+                        hr = E_FAIL;
+                    }
+                    else if (m_real_sc)
                     {
                         drain_present_thread_locked();
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
                         wait_fg_presents_locked();
 #endif
+                        if (m_streamline_mode)
+                            (void)wait_idle_locked();
                         StateCallLockOwnerScope state_call_owner(this);
                         hr = m_real_sc->SetFullscreenState(fullscreen, target);
                         if (SUCCEEDED(hr))
@@ -2674,44 +2684,15 @@ MrtOut main(float4 pos : SV_Position)
                     return E_FAIL;
 
                 const bool is_reentrant = (g_state_call_lock_owner == static_cast<const void *>(this));
-                if (is_reentrant)
-                {
-                    if (!m_real_sc)
-                        return E_FAIL;
-                    // 2026-12-27（DLSS-G Phase 0 复审）：同线程重入防死锁透传（不二次加锁 m_mutex）；
-                    // 若透传成功，保守清除 m_has_last_resized_fullscreen 以防后续误跳过。
-                    if (m_cb.log)
-                    {
-                        static std::atomic<std::uint32_t> s_reentrant_resize_logs { 0u };
-                        const std::uint32_t n =
-                            s_reentrant_resize_logs.fetch_add(1u, std::memory_order_relaxed) + 1u;
-                        if (n <= 8u || (n % 120u) == 0u)
-                        {
-                            m_cb.log("d3d12_proxy_reentrant_resize_buffers count=" +
-                                     std::to_string(n));
-                        }
-                    }
-                    const DXGI_FORMAT game_fmt = (new_format == DXGI_FORMAT_UNKNOWN)
-                        ? m_game_desc1.Format
-                        : new_format;
-                    const DXGI_FORMAT real_fmt = sanitize_swapchain_format(game_fmt);
-                    const UINT req_bc = (buffer_count == 0) ? m_game_desc1.BufferCount : buffer_count;
-                    const UINT real_count = std::clamp(std::max<UINT>(req_bc, 3u), 3u, 16u);
-                    UINT real_flags = swap_chain_flags;
-                    if (m_allow_tearing)
-                        real_flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
-                    const HRESULT reentrant_hr = m_real_sc->ResizeBuffers(
-                        real_count, width, height, real_fmt, real_flags);
-                    if (SUCCEEDED(reentrant_hr))
-                        m_has_last_resized_fullscreen = false;
-                    return reentrant_hr;
-                }
+                if (is_reentrant && m_in_resize_buffers)
+                    return S_OK;
 
                 // 2026-12-27（DLSS-G Phase 0）：幂等 ResizeBuffers 快速跳过（在 on_suspend_pre 之前）。
                 // 仅当实时全屏态、客户端解析后尺寸、真实/游戏格式、缓冲数与标志完全一致且后缓冲存活时跳过。
                 bool skipped = false;
                 UINT skip_w = 0u;
                 UINT skip_h = 0u;
+                if (!is_reentrant)
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
                     if (m_torn_down.load(std::memory_order_acquire))
@@ -2805,7 +2786,7 @@ MrtOut main(float4 pos : SV_Position)
                 }
 
                 const bool sl = m_streamline_mode;
-                if (sl && m_cb.streamline.on_suspend_pre != nullptr)
+                if (!is_reentrant && sl && m_cb.streamline.on_suspend_pre != nullptr)
                     m_cb.streamline.on_suspend_pre(m_cb.streamline.user, this, "resize_buffers");
                 HRESULT hr = E_FAIL;
                 std::uint32_t post_w = 0;
@@ -2813,7 +2794,16 @@ MrtOut main(float4 pos : SV_Position)
                 std::uint32_t post_fmt = 0;
                 bool notify_hdr_off = false;
                 {
-                    std::lock_guard<std::mutex> lock(m_mutex);
+                    std::unique_lock<std::mutex> lock(m_mutex, std::defer_lock);
+                    if (!is_reentrant)
+                        lock.lock();
+                    struct ResizeScope
+                    {
+                        bool *flag;
+                        bool prev;
+                        explicit ResizeScope(bool *f) noexcept : flag(f), prev(*f) { *flag = true; }
+                        ~ResizeScope() noexcept { *flag = prev; }
+                    } resize_scope(&m_in_resize_buffers);
                     if (m_torn_down.load(std::memory_order_acquire))
                         return E_FAIL;
                     if (!m_real_sc)
@@ -3019,13 +3009,13 @@ MrtOut main(float4 pos : SV_Position)
                         }
                     }
                 }
-                if (notify_hdr_off && m_cb.on_hdr)
+                if (!is_reentrant && notify_hdr_off && m_cb.on_hdr)
                     m_cb.on_hdr(false);
-                if (sl && m_cb.streamline.on_state_post != nullptr)
+                if (!is_reentrant && sl && m_cb.streamline.on_state_post != nullptr)
                     m_cb.streamline.on_state_post(m_cb.streamline.user, this, SUCCEEDED(hr),
                                                   post_w, post_h, post_fmt);
                 // 2026-12-23（NgxReflex 默认挂载）：非 Streamline 代理交换链重建后通知 Reflex 重绑设备。
-                if (!sl && m_cb.on_sync_resize != nullptr)
+                if (!is_reentrant && !sl && m_cb.on_sync_resize != nullptr)
                     m_cb.on_sync_resize(this);
                 return hr;
             }
@@ -3047,12 +3037,19 @@ MrtOut main(float4 pos : SV_Position)
                 HRESULT hr = E_FAIL;
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
-                    if (m_real_sc)
+                    if (m_torn_down.load(std::memory_order_acquire) ||
+                        g_exiting.load(std::memory_order_acquire))
+                    {
+                        hr = E_FAIL;
+                    }
+                    else if (m_real_sc)
                     {
                         drain_present_thread_locked();
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
                         wait_fg_presents_locked();
 #endif
+                        if (m_streamline_mode)
+                            (void)wait_idle_locked();
                         StateCallLockOwnerScope state_call_owner(this);
                         hr = m_real_sc->ResizeTarget(new_target);
                     }
@@ -3263,19 +3260,42 @@ MrtOut main(float4 pos : SV_Position)
             }
             HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE color_space) override
             {
+                if (g_state_call_lock_owner == static_cast<const void *>(this))
+                {
+                    if (!m_real_sc)
+                        return E_FAIL;
+                    const HRESULT reentrant_hr = m_real_sc->SetColorSpace1(color_space);
+                    if (SUCCEEDED(reentrant_hr))
+                    {
+                        m_has_game_color_space = true;
+                        m_game_color_space = color_space;
+                        m_hdr10.store(is_hdr10_pq_color_space(color_space), std::memory_order_release);
+                    }
+                    return reentrant_hr;
+                }
                 const bool sl = m_streamline_mode;
                 if (sl && m_cb.streamline.on_suspend_pre != nullptr)
                     m_cb.streamline.on_suspend_pre(m_cb.streamline.user, this, "set_color_space1");
                 HRESULT hr = E_FAIL;
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
-                    if (m_real_sc)
+                    if (m_torn_down.load(std::memory_order_acquire) ||
+                        g_exiting.load(std::memory_order_acquire))
+                    {
+                        hr = E_FAIL;
+                    }
+                    else if (m_real_sc)
                     {
                         drain_present_thread_locked();
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
                         wait_fg_presents_locked();
 #endif
-                        hr = m_real_sc->SetColorSpace1(color_space);
+                        if (m_streamline_mode)
+                            (void)wait_idle_locked();
+                        {
+                            StateCallLockOwnerScope state_call_owner(this);
+                            hr = m_real_sc->SetColorSpace1(color_space);
+                        }
                         if (SUCCEEDED(hr))
                         {
                             // 2026-12-27（DLSS-G Phase 0）：缓存游戏最后一次成功设置的色彩空间，供 ResizeBuffers 后自动重施。
@@ -3330,18 +3350,28 @@ MrtOut main(float4 pos : SV_Position)
             HRESULT STDMETHODCALLTYPE SetHDRMetaData(
                 DXGI_HDR_METADATA_TYPE type, UINT size, void *metadata) override
             {
+                if (g_state_call_lock_owner == static_cast<const void *>(this))
+                    return m_real_sc ? m_real_sc->SetHDRMetaData(type, size, metadata) : E_FAIL;
                 const bool sl = m_streamline_mode;
                 if (sl && m_cb.streamline.on_suspend_pre != nullptr)
                     m_cb.streamline.on_suspend_pre(m_cb.streamline.user, this, "set_hdr_metadata");
                 HRESULT hr = E_FAIL;
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
-                    if (m_real_sc)
+                    if (m_torn_down.load(std::memory_order_acquire) ||
+                        g_exiting.load(std::memory_order_acquire))
+                    {
+                        hr = E_FAIL;
+                    }
+                    else if (m_real_sc)
                     {
                         drain_present_thread_locked();
 #if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
                         wait_fg_presents_locked();
 #endif
+                        if (m_streamline_mode)
+                            (void)wait_idle_locked();
+                        StateCallLockOwnerScope state_call_owner(this);
                         hr = m_real_sc->SetHDRMetaData(type, size, metadata);
                     }
                 }
@@ -3357,9 +3387,14 @@ MrtOut main(float4 pos : SV_Position)
 
             bool get_d12_completed_value(std::uint64_t &out) noexcept
             {
-                if (!m_streamline_mode || !m_fence12_d12)
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (m_torn_down.load(std::memory_order_acquire) ||
+                    !m_streamline_mode || !m_fence12_d12)
                     return false;
-                out = m_fence12_d12->GetCompletedValue();
+                const UINT64 val = m_fence12_d12->GetCompletedValue();
+                if (is_device_removed_fence_value(val))
+                    return false;
+                out = val;
                 return true;
             }
 
@@ -4695,23 +4730,36 @@ MrtOut main(float4 pos : SV_Position)
                 {
                     CmdSlot &slot = *active_slot;
                     // 若该槽上一轮直派发第二段命令尚未完成，先等待其独立围栏，保证 direct_real_allocator / direct_local_real 安全复用。
-                    if (m_direct_slot_fence && slot.direct_slot_fence_val != 0 &&
-                        m_direct_slot_fence->GetCompletedValue() < slot.direct_slot_fence_val)
+                    if (m_direct_slot_fence && slot.direct_slot_fence_val != 0)
                     {
-                        const ULONGLONG deadline = GetTickCount64() + 1000;
-                        while (m_direct_slot_fence->GetCompletedValue() < slot.direct_slot_fence_val)
+                        UINT64 ddone = m_direct_slot_fence->GetCompletedValue();
+                        if (is_device_removed_fence_value(ddone))
                         {
-                            if (GetTickCount64() >= deadline)
-                                break;
-                            if (slot.event != nullptr &&
-                                SUCCEEDED(m_direct_slot_fence->SetEventOnCompletion(
-                                    slot.direct_slot_fence_val, slot.event)))
+                            slot_ok = false;
+                        }
+                        else if (is_fence_wait_needed(ddone, slot.direct_slot_fence_val))
+                        {
+                            const ULONGLONG deadline = GetTickCount64() + 1000;
+                            while (is_fence_wait_needed(ddone, slot.direct_slot_fence_val))
                             {
-                                (void)WaitForSingleObject(slot.event, 1000);
-                            }
-                            else
-                            {
-                                YieldProcessor();
+                                if (GetTickCount64() >= deadline)
+                                    break;
+                                if (slot.event != nullptr &&
+                                    SUCCEEDED(m_direct_slot_fence->SetEventOnCompletion(
+                                        slot.direct_slot_fence_val, slot.event)))
+                                {
+                                    (void)WaitForSingleObject(slot.event, 1000);
+                                }
+                                else
+                                {
+                                    YieldProcessor();
+                                }
+                                ddone = m_direct_slot_fence->GetCompletedValue();
+                                if (is_device_removed_fence_value(ddone))
+                                {
+                                    slot_ok = false;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -5256,7 +5304,10 @@ MrtOut main(float4 pos : SV_Position)
                 // 2026-12-24（Perf #5，对齐 2e7c0b9）：先在工作线程 CPU 等待 D3D11 v1 完成，
                 // 再向 m_present_queue 提交 CopyResource + PrepareV2 + Present，
                 // 避免 m_present_queue 带未就绪跨设备围栏进 Present 导致 Dxgkrnl 3-10 ms 抖动尖峰。
-                bool v1_ready_on_cpu = (m_fence12_d11->GetCompletedValue() >= job.v1);
+                const UINT64 v1_done_initial = m_fence12_d11->GetCompletedValue();
+                if (is_device_removed_fence_value(v1_done_initial))
+                    return;
+                bool v1_ready_on_cpu = !is_fence_wait_needed(v1_done_initial, job.v1);
                 if (!v1_ready_on_cpu && m_v1_event != nullptr && m_stop_event != nullptr)
                 {
                     if (SUCCEEDED(m_fence12_d11->SetEventOnCompletion(job.v1, m_v1_event)))
@@ -5265,7 +5316,10 @@ MrtOut main(float4 pos : SV_Position)
                         const DWORD wr = WaitForMultipleObjects(2, waits, FALSE, 1000);
                         if (wr == WAIT_OBJECT_0 + 1 || m_worker_stop.load(std::memory_order_acquire))
                             return;
-                        v1_ready_on_cpu = (m_fence12_d11->GetCompletedValue() >= job.v1);
+                        const UINT64 v1_done_after = m_fence12_d11->GetCompletedValue();
+                        if (is_device_removed_fence_value(v1_done_after))
+                            return;
+                        v1_ready_on_cpu = !is_fence_wait_needed(v1_done_after, job.v1);
                     }
                 }
                 const bool queue_ready = v1_ready_on_cpu ||
@@ -5990,7 +6044,12 @@ MrtOut main(float4 pos : SV_Position)
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                     note_present_prof_mode(m_streamline_mode ? 2 : 1);
 #endif
-                    if (!m_real_sc || !m_present_queue || !m_fence12_d11 || !m_fence11_d11 ||
+                    if (m_torn_down.load(std::memory_order_acquire) ||
+                        g_exiting.load(std::memory_order_acquire))
+                    {
+                        hr = S_OK;
+                    }
+                    else if (!m_real_sc || !m_present_queue || !m_fence12_d11 || !m_fence11_d11 ||
                         !m_fence12_d12 || !m_fence11_d12 || !m_d11_ctx || !m_d11_ctx4 ||
                         !m_bb_d11 || !m_bb_d12 || m_real_bbs.empty())
                     {
@@ -6518,7 +6577,17 @@ MrtOut main(float4 pos : SV_Position)
                                     }
                                 }
                                 if (!copy_ok)
-                                    (void)m_fence12_d12->Signal(v2);
+                                {
+                                    bool queued_v2 = false;
+                                    if (m_present_queue && m_fence12_d12 &&
+                                        !is_device_removed_fence_value(m_fence12_d12->GetCompletedValue()))
+                                    {
+                                        queued_v2 = SUCCEEDED(
+                                            m_present_queue->Signal(m_fence12_d12.Get(), v2));
+                                    }
+                                    if (!queued_v2 && m_fence12_d12)
+                                        (void)m_fence12_d12->Signal(v2);
+                                }
                                 if (!fg_cfg_attempted || !copy_ok)
                                     m_fg_presenting_gen.store(false, std::memory_order_release);
                                 else
@@ -6635,6 +6704,8 @@ MrtOut main(float4 pos : SV_Position)
                                     }
                                     else
                                     {
+                                        if (wait_idle_locked())
+                                            v_post = next_v_post;
                                         static std::atomic<std::uint32_t> s_wait_vpost_fail { 0 };
                                         const std::uint32_t n =
                                             s_wait_vpost_fail.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -6647,6 +6718,8 @@ MrtOut main(float4 pos : SV_Position)
                                 {
                                     if (m_ffx_fg_mode && run_fg)
                                         m_pending_bb_wait_v2.store(v2, std::memory_order_release);
+                                    else
+                                        (void)wait_idle_locked();
                                     static std::atomic<std::uint32_t> s_sig_vpost_fail { 0 };
                                     const std::uint32_t n =
                                         s_sig_vpost_fail.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -7069,6 +7142,7 @@ MrtOut main(float4 pos : SV_Position)
                     std::lock_guard<std::mutex> lock(m_mutex);
                     stop_present_thread_locked();
                     (void)wait_idle_locked();
+                    exit_fullscreen_if_needed_locked();
                 }
                 if (m_streamline_mode && m_streamline_ready &&
                     m_cb.streamline.on_destroy != nullptr)
@@ -7102,6 +7176,15 @@ MrtOut main(float4 pos : SV_Position)
                     if (!g_exiting.load(std::memory_order_acquire))
                         discard_staged_nameplate_token();
                     destroy_release_all();
+                }
+            }
+
+            void exit_fullscreen_if_needed_locked()
+            {
+                if (m_real_sc && m_fullscreen.exchange(false, std::memory_order_acq_rel))
+                {
+                    StateCallLockOwnerScope state_call_owner(this);
+                    (void)m_real_sc->SetFullscreenState(FALSE, nullptr);
                 }
             }
 
@@ -7169,10 +7252,10 @@ MrtOut main(float4 pos : SV_Position)
                 amd_antilag2::dx12_deinit(m_al2_dx12, m_real_sc.Get());
                 if (m_real_sc)
                 {
-                    // 2026-12-21（退出期窗口安全）：仅在全屏状态下调用 SetFullscreenState(FALSE)，
-                    // 避免窗口关闭或已销毁时对失效 HWND 发起模式切换。
-                    if (m_fullscreen.load(std::memory_order_acquire))
-                        m_real_sc->SetFullscreenState(FALSE, nullptr);
+                    // 2026-12-27（安全审查修复）：Streamline 模式下退出全屏已前移至 slShutdown() 之前；
+                    // 非 Streamline 模式仍在此持重入守卫兜底退出独占全屏。
+                    if (!m_streamline_mode)
+                        exit_fullscreen_if_needed_locked();
                     m_real_sc.Reset();
                 }
                 m_present_queue.Reset();
@@ -7349,6 +7432,7 @@ MrtOut main(float4 pos : SV_Position)
             bool m_streamline_ready = false;
             bool m_init_ok = false;
             bool m_on_destroy_called = false;
+            bool m_in_resize_buffers = false;
             std::uint32_t m_present_log_count = 0;
             int m_last_logged_color_space = -1;
             ComPtr<ID3D12Fence> m_fence12_d11;

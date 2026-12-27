@@ -71,6 +71,10 @@ bool init(ID3D11Device *game_device, const wchar_t *sdk_dll_path);
 void shutdown();
 // 由 DllMain(DLL_PROCESS_DETACH, lpReserved != nullptr) 调用：进程终止时禁止 FreeLibrary。
 void set_process_exiting();
+// 2026-12-27（退出期静默）：在 ExitProcess 调用 slShutdown() 之前阻止新的 dispatch 进入
+// 并有界等待当前渲染线程退出 ffx::dispatch()（含 ngx::dispatch_fused / ngx12::dispatch），
+// 同步清理 g_ngx_to_ffx_fg_ring 与 g_external_d12dev，避免与 slShutdown 并发访问。
+void begin_exit_quiesce(std::uint32_t timeout_ms = 250u) noexcept;
 bool active();
 // 设置 ffx-api runtime DLL 路径。
 void set_sdk_dll_path(const wchar_t *path);
