@@ -516,7 +516,7 @@ struct EditableConfig
     int xefg_backend = 0; // 0=auto, 1=wmma, 2=dp4a, 3=cuda, 4=stock（重启生效）
     int xefg_model = 0; // 0=default(18), 1=18, 2=17, 3=16, 4=15（重启生效）
     bool xefg_clean_ui = false;
-    bool xefg_sharp = false;
+    bool xefg_sharp = true;
     bool xefg_async_compute = true;
     bool fb_nameplate_split = true;
     bool fb_nameplate_hires = true;

@@ -20,7 +20,8 @@ namespace xefg_native
 
 using NgxResult = std::uint32_t;
 inline constexpr NgxResult kNgxResultSuccess = 0x1u;
-inline constexpr NgxResult kNgxResultFail = 0xBAD00001u;
+inline constexpr NgxResult kNgxResultFail = 0xBAD00000u;
+inline constexpr NgxResult kNgxResultFeatureNotSupported = 0xBAD00001u;
 inline constexpr NgxResult kNgxResultInvalidParam = 0xBAD00005u;
 
 enum NgxFeature : std::uint32_t
@@ -449,7 +450,7 @@ private:
     std::uint64_t m_used_hi = 0;
     std::uint32_t m_gen = 1u;
     std::uint32_t m_occupied_count = 0u;
-    Entry m_entries[kTableSize] {};
+    alignas(64) Entry m_entries[kTableSize] {};
 };
 
 #define XEFG_NGX_SET_FAST(params, key_lit, val)                                                \
@@ -460,12 +461,14 @@ private:
         (params).SetFast<::xefg_native::SimpleNgxParameter::hash_key_ct(key_lit)>((key_lit), (val)); \
     } while (0)
 
+// 与标准 NGX C ABI（参考 Ngx12Backend.cpp PFN_NGX12_Init_Ext）严格一致：
+// 第 4 参为 InSDKVersion，第 5 参为 InFeatureInfo。
 using PFN_NgxD3D12InitExt = NgxResult (*)(
     unsigned long long InApplicationId,
     const wchar_t *InApplicationDataPath,
     ID3D12Device *InDevice,
-    const NgxFeatureCommonInfo *InFeatureInfo,
-    std::uint32_t InSDKVersion);
+    std::uint32_t InSDKVersion,
+    const NgxFeatureCommonInfo *InFeatureInfo);
 
 using PFN_NgxD3D12Shutdown1 = NgxResult (*)(ID3D12Device *InDevice);
 using PFN_NgxD3D12CreateFeature = NgxResult (*)(

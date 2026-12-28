@@ -17,7 +17,6 @@
 #include <cstdio>
 #include <mutex>
 #include <string>
-#include <thread>
 
 #include <sl.h>
 #include <sl_consts.h>
@@ -68,6 +67,32 @@ struct TaggedResource
     sl::Extent extent {};
     bool valid = false;
 };
+
+inline ID3D12Resource *swap_tagged_resource_locked(
+    TaggedResource &dst, ID3D12Resource *new_res,
+    std::uint32_t new_state, const sl::Extent &new_extent) noexcept
+{
+    if (new_res)
+        new_res->AddRef();
+    ID3D12Resource *old_res = dst.resource;
+    dst.resource = new_res;
+    dst.state = new_state;
+    dst.extent = new_extent;
+    dst.valid = (new_res != nullptr);
+    return old_res;
+}
+
+inline void release_tagged_resource(TaggedResource &dst) noexcept
+{
+    if (dst.resource)
+    {
+        dst.resource->Release();
+        dst.resource = nullptr;
+    }
+    dst.state = D3D12_RESOURCE_STATE_COMMON;
+    dst.extent = {};
+    dst.valid = false;
+}
 
 struct CompactConstants
 {
@@ -136,12 +161,16 @@ struct SharedNativeState
     std::atomic<std::uint32_t> active_multiplier { 1u };
     std::atomic<bool> fg_active { false };
     std::atomic<bool> shutting_down { false };
+    std::atomic<bool> process_detaching { false };
     std::atomic<bool> reflex_enabled { false };
     std::atomic<bool> reflex_boost { false };
     std::atomic<bool> reflex_use_markers { false };
     std::atomic<std::uint32_t> reflex_frame_limit_us { 0u };
 
     void (*unregister_proxy_fn)(void *) = nullptr;
+    // 持久 AddRef 持有最新有效 inputs_completion_fence（m_d2c_fence 与 m_eval_fence），
+    // 直至 sl_shutdown()/设备切换时统一释放，确保 D3D12SwapChainProxy 并发 QI 绝不发生 UAF。
+    ID3D12Fence *inputs_fence_refs[2] {};
     std::atomic<ID3D12Fence *> inputs_completion_fence { nullptr };
     std::atomic<std::uint64_t> last_inputs_fence_value { 0u };
 };
@@ -229,6 +258,11 @@ private:
         ID3D12CommandAllocator *alloc[kMaxGeneratedFrames] {};
         ID3D12GraphicsCommandList *list[kMaxGeneratedFrames] {};
         ID3D12Resource *interp_out[kMaxGeneratedFrames] {};
+        ID3D12Resource *input_depth = nullptr;   // Async Compute 每槽独立输入快照（消除单缓冲 WAR/RAW 竞态且保留并行度）
+        ID3D12Resource *input_mvecs = nullptr;
+        ID3D12Resource *input_hudless = nullptr;
+        ID3D12Resource *retained_inputs[3] {};   // 持有源 Depth / MVecs / HUDLess 引用直至拷贝/评估围栏完成
+        std::uint64_t input_copy_fence_val = 0u;
         std::uint64_t last_fence_val = 0u;
         std::uint64_t copy_fence_val = 0u;
         bool busy = false;
@@ -251,9 +285,12 @@ private:
 
     HRESULT PresentImpl(UINT SyncInterval, UINT Flags);
     HRESULT CopyAndPresentSync(ID3D12Resource *src_bb, std::uint32_t cur_bb_idx, UINT SyncInterval, UINT Flags);
+    HRESULT PresentPacketSyncInline(const PresentPacket &pkt);
     void WaitVirtualBackBufferFence(std::uint64_t copy_fv);
     void WaitVirtualBackBufferReady(std::uint32_t bb_idx);
     void ClearSharedInputs() noexcept;
+    void RefreshFullscreenState() noexcept;
+    void ReleaseSlotRetainedInputs(EvalSlot &slot) noexcept;
     HRESULT CopyResourceToRealBB(
         ID3D12Resource *src_res,
         UINT cmd_ring_idx,
@@ -267,15 +304,21 @@ private:
     void CacheRealBackBuffers();
     void ReleaseRealBackBuffers();
     bool EnsureEvalSlotResources(std::uint32_t slot_idx, std::uint32_t count);
+    bool EnsureSlotInputSnapshot(
+        EvalSlot &slot,
+        const D3D12_RESOURCE_DESC &depth_desc,
+        const D3D12_RESOURCE_DESC &mvecs_desc,
+        const D3D12_RESOURCE_DESC *hudless_desc);
     void DestroyEvalSlots();
-    bool EnsureNgxFeature(const FrameInputSnapshot &snap);
+    bool EnsureNgxFeature(const FrameInputSnapshot &snap, bool has_hudless);
     void DestroyNgxFeature();
     bool FallbackEvalQueueToDirect(const char *reason);
 
-    void EnsurePresentThread();
+    bool EnsurePresentThread();
     void StopPresentThread();
     void DrainPresentThread();
     void WaitGpuIdle();
+    static unsigned __stdcall PresentThreadEntry(void *arg) noexcept;
     void PresentThreadMain();
 
     std::uint32_t ResolveFrameGenCount(const DlssgRuntimeOptions &opts);
@@ -332,7 +375,6 @@ private:
     HANDLE m_eval_fence_event = nullptr;
     HANDLE m_worker_eval_event = nullptr;
     std::uint64_t m_eval_fence_val = 0u;
-    std::uint64_t m_prev_inputs_fence_val = 0u; // 1 帧流水线化上报给 D3D12SwapChainProxy
 
     ID3D12CommandAllocator *m_present_alloc[kPresentCmdCount] {};
     ID3D12GraphicsCommandList *m_present_list[kPresentCmdCount] {};
@@ -349,6 +391,7 @@ private:
     std::uint32_t m_ngx_width = 0u;
     std::uint32_t m_ngx_height = 0u;
     DXGI_FORMAT m_ngx_format = DXGI_FORMAT_UNKNOWN;
+    bool m_ngx_has_hudless = false;
     std::uint64_t m_frames_evaluated = 0u;
     bool m_reset_next_frame = true;
 
@@ -369,6 +412,8 @@ private:
     std::uint32_t m_dynamic_stable_frames = 0u;
     float m_cached_refresh_hz = 0.0f;
 
+    std::mutex m_eval_mtx;
+    std::mutex m_stop_mtx;
     std::mutex m_queue_mtx;
     std::mutex m_present_queue_mtx;
     std::mutex m_pkt_mtx;
@@ -383,12 +428,12 @@ private:
     std::atomic<bool> m_worker_drain_atomic { false };
     HANDLE m_pkt_wake_event = nullptr;
     HANDLE m_pace_timer = nullptr;
-    std::atomic<bool> m_fence_evt_dirty { false };
+    bool m_pace_timer_high_res = false;
     bool m_worker_running = false;
     bool m_worker_stop = false;
     bool m_worker_busy = false;
     std::uint32_t m_done_waiters = 0u;
-    std::thread m_worker_thread;
+    HANDLE m_worker_handle = nullptr;
 };
 
 } // namespace xefg_native

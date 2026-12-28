@@ -103,6 +103,8 @@ public:
             {
                 m_api = api;
                 m_max_fps.store(max_fps, std::memory_order_relaxed);
+                m_applied_enabled.store(true, std::memory_order_relaxed);
+                m_applied_max_fps.store(max_fps, std::memory_order_relaxed);
                 m_fail_streak.store(0u, std::memory_order_relaxed);
                 m_api_active.store(true, std::memory_order_seq_cst);
                 activated = true;
@@ -140,13 +142,31 @@ public:
         }
 
         IAmdExtAntiLagApi *api = m_api;
+        const std::uint32_t eff_fps =
+            max_fps_override ? max_fps_override : m_max_fps.load(std::memory_order_relaxed);
+        const bool need_reconfig =
+            (enabled != m_applied_enabled.load(std::memory_order_relaxed)) ||
+            (eff_fps != m_applied_max_fps.load(std::memory_order_relaxed));
+
         AmdAntiLag2UpdateData d {};
-        d.uiSize = 0x20u;
-        d.uiVersion = 1u;
-        d.uiMode = enabled ? 1u : 2u;
-        d.maxFPS = max_fps_override ? max_fps_override : m_max_fps.load(std::memory_order_relaxed);
+        AmdAntiLag2UpdateData *p_data = nullptr;
+        if (need_reconfig)
+        {
+            d.uiSize = 0x20u;
+            d.uiVersion = 1u;
+            d.uiMode = enabled ? 1u : 2u;
+            d.maxFPS = eff_fps;
+            p_data = &d;
+        }
+        // 遵循 AMD Anti-Lag 2 SDK 稳态契约（与 AmdAntiLag2.cpp 一致）：
+        // 参数未变时传 nullptr 仅插入驱动低延迟节拍，避免每帧重设状态。
         bool faulted = false;
-        const HRESULT hr = api ? update_safe(api, &d, &faulted) : E_FAIL;
+        const HRESULT hr = api ? update_safe(api, p_data, &faulted) : E_FAIL;
+        if (!faulted && SUCCEEDED(hr) && need_reconfig)
+        {
+            m_applied_enabled.store(enabled, std::memory_order_relaxed);
+            m_applied_max_fps.store(eff_fps, std::memory_order_relaxed);
+        }
         m_in_flight.fetch_sub(1u, std::memory_order_release);
 
         if (faulted || FAILED(hr))
@@ -162,13 +182,14 @@ public:
 
     void shutdown() noexcept
     {
+        // 先关门控并在锁外等待在途调用归零，避免持 m_mtx 期间 Sleep(1)。
+        m_api_active.store(false, std::memory_order_seq_cst);
+        const bool drained = drain_in_flight();
+
         IAmdExtAntiLagApi *api_to_release = nullptr;
-        bool drained = false;
         {
             std::lock_guard<std::mutex> lk(m_mtx);
-            m_api_active.store(false, std::memory_order_seq_cst);
-            drained = drain_in_flight();
-            if (drained && m_api)
+            if (drained && m_in_flight.load(std::memory_order_seq_cst) == 0u && m_api)
             {
                 api_to_release = m_api;
                 m_api = nullptr;
@@ -207,8 +228,8 @@ private:
         return m_in_flight.load(std::memory_order_seq_cst) == 0u;
     }
 
-    static HRESULT create_safe(PFN_AmdExtD3DCreateInterface fn, ID3D12Device *dev,
-                               IAmdExtAntiLagApi **out, bool *faulted) noexcept
+    __declspec(noinline) static HRESULT create_safe(PFN_AmdExtD3DCreateInterface fn, ID3D12Device *dev,
+                                                    IAmdExtAntiLagApi **out, bool *faulted) noexcept
     {
         __try
         {
@@ -223,7 +244,7 @@ private:
         }
     }
 
-    static HRESULT update_safe(IAmdExtAntiLagApi *api, AmdAntiLag2UpdateData *data, bool *faulted) noexcept
+    __declspec(noinline) static HRESULT update_safe(IAmdExtAntiLagApi *api, AmdAntiLag2UpdateData *data, bool *faulted) noexcept
     {
         __try
         {
@@ -237,7 +258,7 @@ private:
         }
     }
 
-    static void release_safe(IAmdExtAntiLagApi *api) noexcept
+    __declspec(noinline) static void release_safe(IAmdExtAntiLagApi *api) noexcept
     {
         __try
         {
@@ -253,6 +274,8 @@ private:
     std::atomic<bool> m_api_active { false };
     std::atomic<std::uint32_t> m_in_flight { 0u };
     std::atomic<std::uint32_t> m_max_fps { 0u };
+    std::atomic<bool> m_applied_enabled { false };
+    std::atomic<std::uint32_t> m_applied_max_fps { 0u };
     std::atomic<std::uint32_t> m_fail_streak { 0u };
 };
 
@@ -406,34 +429,58 @@ public:
 
     void set_sleep_mode(bool enabled, bool boost, std::uint32_t min_interval_us, bool use_markers) noexcept
     {
-        bool need_shutdown = false;
+        if (!m_active_atomic.load(std::memory_order_acquire))
+            return;
+        m_in_flight.fetch_add(1u, std::memory_order_seq_cst);
+        if (!m_active_atomic.load(std::memory_order_seq_cst))
+        {
+            m_in_flight.fetch_sub(1u, std::memory_order_release);
+            return;
+        }
+
+        PFN_NvApiD3DSetSleepMode fn_set = nullptr;
+        IUnknown *dev = nullptr;
         {
             std::lock_guard<std::mutex> lk(m_mtx);
             if (!m_active || !m_device || !m_fn_set)
+            {
+                m_in_flight.fetch_sub(1u, std::memory_order_release);
                 return;
+            }
             if (m_has_last && m_last_enabled == enabled && m_last_boost == boost &&
                 m_last_min_us == min_interval_us && m_last_markers == use_markers)
+            {
+                m_in_flight.fetch_sub(1u, std::memory_order_release);
                 return;
-
-            NvSetSleepModeParamsV1 params {};
-            params.version = kNvSetSleepModeVer1;
-            params.bLowLatencyMode = enabled ? 1u : 0u;
-            params.bLowLatencyBoost = (enabled && boost) ? 1u : 0u;
-            params.minimumIntervalUs = min_interval_us;
-            params.bUseMarkersToOptimize = use_markers ? 1u : 0u;
-
-            bool faulted = false;
-            const int st = call_set_safe(m_fn_set, m_device, &params, &faulted);
-            if (faulted || st != 0)
-            {
-                if (m_fail_streak.fetch_add(1u, std::memory_order_relaxed) + 1u >= 4u)
-                    need_shutdown = true;
-                else
-                    return;
             }
-            else
+            fn_set = m_fn_set;
+            dev = m_device;
+        }
+
+        // 在锁外执行驱动 NvAPI_D3D_SetSleepMode，由 m_in_flight Dekker 握手保护模块与设备存活。
+        NvSetSleepModeParamsV1 params {};
+        params.version = kNvSetSleepModeVer1;
+        params.bLowLatencyMode = enabled ? 1u : 0u;
+        params.bLowLatencyBoost = (enabled && boost) ? 1u : 0u;
+        params.minimumIntervalUs = min_interval_us;
+        params.bUseMarkersToOptimize = use_markers ? 1u : 0u;
+
+        bool faulted = false;
+        const int st = call_set_safe(fn_set, dev, &params, &faulted);
+        m_in_flight.fetch_sub(1u, std::memory_order_release);
+
+        if (faulted || st != 0)
+        {
+            if (m_fail_streak.fetch_add(1u, std::memory_order_relaxed) + 1u >= 4u)
+                shutdown();
+            return;
+        }
+
+        m_fail_streak.store(0u, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            if (m_active)
             {
-                m_fail_streak.store(0u, std::memory_order_relaxed);
                 m_last_enabled = enabled;
                 m_last_boost = boost;
                 m_last_min_us = min_interval_us;
@@ -443,8 +490,6 @@ public:
                 m_boost_atomic.store(enabled && boost, std::memory_order_release);
             }
         }
-        if (need_shutdown)
-            shutdown();
     }
 
     void sleep() noexcept
@@ -509,22 +554,23 @@ public:
 
     void shutdown() noexcept
     {
+        // 先关闭全部原子门控并在锁外排空在途调用，避免持 m_mtx 期间 Sleep(1)。
+        m_active_atomic.store(false, std::memory_order_seq_cst);
+        m_sleep_enabled_atomic.store(false, std::memory_order_release);
+        m_boost_atomic.store(false, std::memory_order_release);
+        m_marker_fn_atomic.store(nullptr, std::memory_order_release);
+        const bool drained = drain_in_flight();
+
         IUnknown *dev_to_release = nullptr;
         PFN_NvApiD3DSetSleepMode fn_set = nullptr;
         PFN_NvApiUnload fn_unload = nullptr;
         HMODULE mod_to_free = nullptr;
         bool was_active = false;
         bool was_inited = false;
-        bool drained = false;
 
         {
             std::lock_guard<std::mutex> lk(m_mtx);
-            m_active_atomic.store(false, std::memory_order_seq_cst);
-            m_sleep_enabled_atomic.store(false, std::memory_order_release);
-            m_boost_atomic.store(false, std::memory_order_release);
-            m_marker_fn_atomic.store(nullptr, std::memory_order_release);
-            drained = drain_in_flight();
-            if (!drained)
+            if (!drained || m_in_flight.load(std::memory_order_seq_cst) != 0u)
             {
                 // 若有在途线程未归零（如进程退出被 OS 终止），跳过卸载/释放以免跳入已解除映射内存。
                 m_active = false;
@@ -600,7 +646,7 @@ private:
         return m_in_flight.load(std::memory_order_seq_cst) == 0u;
     }
 
-    static void *query_safe(PFN_NvApiQueryInterface fn, std::uint32_t id) noexcept
+    __declspec(noinline) static void *query_safe(PFN_NvApiQueryInterface fn, std::uint32_t id) noexcept
     {
         __try
         {
@@ -611,7 +657,7 @@ private:
             return nullptr;
         }
     }
-    static int call_init_safe(PFN_NvApiInitialize fn, bool *faulted) noexcept
+    __declspec(noinline) static int call_init_safe(PFN_NvApiInitialize fn, bool *faulted) noexcept
     {
         __try
         {
@@ -624,7 +670,7 @@ private:
             return -1;
         }
     }
-    static void call_unload_safe(PFN_NvApiUnload fn) noexcept
+    __declspec(noinline) static void call_unload_safe(PFN_NvApiUnload fn) noexcept
     {
         __try
         {
@@ -634,7 +680,7 @@ private:
         {
         }
     }
-    static int call_set_safe(PFN_NvApiD3DSetSleepMode fn, IUnknown *dev, NvSetSleepModeParamsV1 *p, bool *faulted) noexcept
+    __declspec(noinline) static int call_set_safe(PFN_NvApiD3DSetSleepMode fn, IUnknown *dev, NvSetSleepModeParamsV1 *p, bool *faulted) noexcept
     {
         __try
         {
@@ -647,7 +693,7 @@ private:
             return -1;
         }
     }
-    static int call_sleep_safe(PFN_NvApiD3DSleep fn, IUnknown *dev, bool *faulted) noexcept
+    __declspec(noinline) static int call_sleep_safe(PFN_NvApiD3DSleep fn, IUnknown *dev, bool *faulted) noexcept
     {
         __try
         {
@@ -660,7 +706,7 @@ private:
             return -1;
         }
     }
-    static int call_marker_safe(PFN_NvApiD3DSetLatencyMarker fn, IUnknown *dev, NvLatencyMarkerParamsV1 *p, bool *faulted) noexcept
+    __declspec(noinline) static int call_marker_safe(PFN_NvApiD3DSetLatencyMarker fn, IUnknown *dev, NvLatencyMarkerParamsV1 *p, bool *faulted) noexcept
     {
         __try
         {

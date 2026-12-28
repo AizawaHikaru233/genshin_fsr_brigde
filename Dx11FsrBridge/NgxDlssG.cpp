@@ -7201,8 +7201,26 @@ bool xefg_is_reflex_boost_active() noexcept
 
 void reset_xefg_on_fallback() noexcept
 {
-    if (g_xefg_native_mode.load(std::memory_order_acquire))
-        xefg_native::sl_shutdown();
+    const bool was_xefg = g_xefg_native_mode.exchange(false, std::memory_order_acq_rel);
+    if (!was_xefg)
+        return;
+    xefg_native::sl_shutdown();
+    g_sl_loaded.store(false, std::memory_order_release);
+    g_sl_shutdown_done.store(false, std::memory_order_release);
+    g_sl_features_ready.store(false, std::memory_order_release);
+    g_sl_d3d_device.store(nullptr, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        g_precheck_allow.store(false, std::memory_order_release);
+        g_precheck_done.store(true, std::memory_order_release);
+        g_core = SlCoreFns {};
+        g_feature_fns = SlFeatureFns {};
+        invalidate_dlssg_opts_locked();
+        g_caps_logged_this_swapchain = false;
+        g_mfg_caps = MfgCapabilities {};
+        g_mfg_adjust_logged_this_swapchain = false;
+        g_mfg_probe_attempted_this_swapchain = false;
+    }
 }
 
 void set_mfg_config(const MfgConfig &cfg) noexcept

@@ -3,6 +3,7 @@
 
 #include "XeFgNative.h"
 #include "XeFgSwapChain.h"
+#include "../AmdAntiLag2.h"
 
 #include <algorithm>
 #include <atomic>
@@ -54,11 +55,121 @@ struct NativeFrameToken final : public sl::FrameToken
 };
 
 SharedNativeState g_state {};
+std::mutex g_lifecycle_mtx;
 std::mutex g_cfg_mtx;
 std::mutex g_proxy_mtx;
 std::unordered_map<void *, void *> g_proxy_to_native;
 NativeFrameToken g_token_ring[16] {};
 std::atomic<std::uint32_t> g_token_counter { 0u };
+
+struct SavedEnvSlot
+{
+    const char *name = nullptr;
+    bool had_value = false;
+    std::string value;
+};
+
+constexpr const char *kXeFgEnvNames[] = {
+    "DLSSG_TO_XEFG_PORT",
+    "DLSSG_TO_XEFG_WMMA",
+    "DLSSG_TO_XEFG_WMMA_LAYOUT",
+    "DLSSG_TO_XEFG_CUDA",
+    "DLSSG_TO_XEFG_DOT",
+    "DLSSG_TO_XEFG_MODEL",
+    "DLSSG_TO_XEFG_CLEAN_UI",
+    "DLSSG_TO_XEFG_SHARP",
+    "DLSSG_TO_XEFG_TWEAKS",
+};
+
+struct SavedEnvState
+{
+    bool saved = false;
+    SavedEnvSlot slots[sizeof(kXeFgEnvNames) / sizeof(kXeFgEnvNames[0])] {};
+};
+SavedEnvState g_saved_env {};
+
+void save_xefg_env_vars_once()
+{
+    if (g_saved_env.saved)
+        return;
+    constexpr std::size_t kCount = sizeof(kXeFgEnvNames) / sizeof(kXeFgEnvNames[0]);
+    for (std::size_t i = 0; i < kCount; ++i)
+    {
+        g_saved_env.slots[i].name = kXeFgEnvNames[i];
+        char buf[512] {};
+        SetLastError(0);
+        const DWORD n = GetEnvironmentVariableA(kXeFgEnvNames[i], buf, static_cast<DWORD>(sizeof(buf)));
+        if (n > 0u && n < static_cast<DWORD>(sizeof(buf)))
+        {
+            g_saved_env.slots[i].had_value = true;
+            g_saved_env.slots[i].value.assign(buf, n);
+        }
+        else if (n == 0u && GetLastError() == ERROR_ENVVAR_NOT_FOUND)
+        {
+            g_saved_env.slots[i].had_value = false;
+            g_saved_env.slots[i].value.clear();
+        }
+        else if (n >= static_cast<DWORD>(sizeof(buf)))
+        {
+            std::string big(static_cast<std::size_t>(n), '\0');
+            const DWORD n2 = GetEnvironmentVariableA(kXeFgEnvNames[i], big.data(), n);
+            g_saved_env.slots[i].had_value = (n2 > 0u);
+            g_saved_env.slots[i].value.assign(big.data(), n2);
+        }
+        else
+        {
+            g_saved_env.slots[i].had_value = true;
+            g_saved_env.slots[i].value.clear();
+        }
+    }
+    g_saved_env.saved = true;
+}
+
+void restore_xefg_env_vars() noexcept
+{
+    if (!g_saved_env.saved)
+        return;
+    constexpr std::size_t kCount = sizeof(kXeFgEnvNames) / sizeof(kXeFgEnvNames[0]);
+    for (std::size_t i = 0; i < kCount; ++i)
+    {
+        const SavedEnvSlot &s = g_saved_env.slots[i];
+        if (s.name)
+            SetEnvironmentVariableA(s.name, s.had_value ? s.value.c_str() : nullptr);
+    }
+    g_saved_env.saved = false;
+}
+
+void release_shared_inputs_and_fence() noexcept
+{
+    ID3D12Resource *old_res[3] {};
+    ID3D12Fence *old_fences[2] {};
+    {
+        std::lock_guard<std::mutex> lk(g_state.state_mtx);
+        old_res[0] = g_state.current_inputs.depth.resource;
+        old_res[1] = g_state.current_inputs.mvecs.resource;
+        old_res[2] = g_state.current_inputs.hudless.resource;
+        g_state.current_inputs.depth = {};
+        g_state.current_inputs.mvecs = {};
+        g_state.current_inputs.hudless = {};
+        for (int i = 0; i < 2; ++i)
+        {
+            old_fences[i] = g_state.inputs_fence_refs[i];
+            g_state.inputs_fence_refs[i] = nullptr;
+        }
+        g_state.inputs_completion_fence.store(nullptr, std::memory_order_release);
+        g_state.last_inputs_fence_value.store(0u, std::memory_order_release);
+    }
+    for (ID3D12Resource *r : old_res)
+    {
+        if (r)
+            r->Release();
+    }
+    for (ID3D12Fence *f : old_fences)
+    {
+        if (f)
+            f->Release();
+    }
+}
 
 bool file_exists_w(const std::wstring &p) noexcept
 {
@@ -120,13 +231,13 @@ std::wstring canonicalize_dir_w(const std::wstring &raw, const std::wstring &bas
     return combined;
 }
 
-NgxResult ngx_init_ext_safe(PFN_NgxD3D12InitExt fn, unsigned long long app_id,
-                            const wchar_t *data_path, ID3D12Device *dev,
-                            std::uint32_t sdk_ver, bool *faulted) noexcept
+__declspec(noinline) NgxResult ngx_init_ext_safe(PFN_NgxD3D12InitExt fn, unsigned long long app_id,
+                                                 const wchar_t *data_path, ID3D12Device *dev,
+                                                 std::uint32_t sdk_ver, bool *faulted) noexcept
 {
     __try
     {
-        return fn(app_id, data_path, dev, nullptr, sdk_ver);
+        return fn(app_id, data_path, dev, sdk_ver, nullptr);
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -136,7 +247,7 @@ NgxResult ngx_init_ext_safe(PFN_NgxD3D12InitExt fn, unsigned long long app_id,
     }
 }
 
-void ngx_shutdown1_safe(PFN_NgxD3D12Shutdown1 fn, ID3D12Device *dev) noexcept
+__declspec(noinline) void ngx_shutdown1_safe(PFN_NgxD3D12Shutdown1 fn, ID3D12Device *dev) noexcept
 {
     __try
     {
@@ -181,6 +292,8 @@ void shutdown_ngx_and_low_latency()
 
 void unregister_proxy(void *proxy)
 {
+    if (g_state.shutting_down.load(std::memory_order_acquire))
+        return;
     std::lock_guard<std::mutex> lk(g_proxy_mtx);
     g_proxy_to_native.erase(proxy);
 }
@@ -270,9 +383,8 @@ void apply_xefg_env_vars(const GpuInfo &gpu, const Config &cfg)
 
     set_env("DLSSG_TO_XEFG_MODEL", !cfg.model.empty() ? cfg.model.c_str() : nullptr);
     set_env("DLSSG_TO_XEFG_CLEAN_UI", cfg.clean_ui ? "1" : "0");
-    // dlssg-to-xefg 未设置 DLSSG_TO_XEFG_SHARP 时默认启用 Sharp blend（运动图 warp，更清晰且更快）；
-    // 显式写 "0" 会强制关闭 Sharp blend 退回较慢的 XeFG 原生混合，因此默认仅清理父进程残留(nullptr)。
-    set_env("DLSSG_TO_XEFG_SHARP", cfg.sharp ? "1" : nullptr);
+    // XeFgSharp 默认 1（与 dlssg-to-xefg 内置 Sharp blend 默认一致）；0 显式写 "0" 关闭。
+    set_env("DLSSG_TO_XEFG_SHARP", cfg.sharp ? "1" : "0");
     set_env("DLSSG_TO_XEFG_TWEAKS", !cfg.tweaks.empty() ? cfg.tweaks.c_str() : nullptr);
 
     xefg_logf(g_state.log_fn, 3,
@@ -288,15 +400,7 @@ bool init_xefg_ngx(ID3D12Device *device)
     if (g_state.ngx.initialized)
         return true;
 
-    const Config cfg = get_config();
-    const GpuInfo gpu = detect_gpu_from_d3d12_device(device, cfg.backend);
-    {
-        std::lock_guard<std::mutex> lk(g_cfg_mtx);
-        g_state.gpu = gpu;
-    }
-    g_state.gpu_vendor_id.store(gpu.vendor_id, std::memory_order_release);
-    apply_xefg_env_vars(gpu, cfg);
-
+    // 先校验运行库文件再修改进程环境变量，避免缺文件回落 FFX FG 时污染进程环境。
     std::wstring dll_dir;
     std::wstring xess_path;
     if (!check_runtime_files(dll_dir, xess_path))
@@ -304,6 +408,17 @@ bool init_xefg_ngx(ID3D12Device *device)
         xefg_logf(g_state.log_fn, 1, "xefg init_failed step=runtime_files_missing");
         return false;
     }
+
+    const Config cfg = get_config();
+    const GpuInfo gpu = detect_gpu_from_d3d12_device(device, cfg.backend);
+    {
+        std::lock_guard<std::mutex> lk(g_cfg_mtx);
+        g_state.gpu = gpu;
+    }
+    g_state.gpu_vendor_id.store(gpu.vendor_id, std::memory_order_release);
+
+    save_xefg_env_vars_once();
+    apply_xefg_env_vars(gpu, cfg);
     g_state.dll_dir = dll_dir;
     g_state.xess_path = xess_path;
 
@@ -315,6 +430,7 @@ bool init_xefg_ngx(ID3D12Device *device)
         {
             xefg_logf(g_state.log_fn, 1, "xefg init_failed step=load_libxess_fg gle=%lu path=%s",
                       GetLastError(), wide_to_utf8(xess_path).c_str());
+            restore_xefg_env_vars();
             return false;
         }
     }
@@ -328,6 +444,7 @@ bool init_xefg_ngx(ID3D12Device *device)
             xefg_logf(g_state.log_fn, 1, "xefg init_failed step=load_dlssg_to_xefg gle=%lu path=%s",
                       GetLastError(), wide_to_utf8(xefg_path).c_str());
             reset_ngx_api_handles();
+            restore_xefg_env_vars();
             return false;
         }
     }
@@ -344,6 +461,7 @@ bool init_xefg_ngx(ID3D12Device *device)
     {
         xefg_logf(g_state.log_fn, 1, "xefg init_failed step=missing_ngx_exports");
         reset_ngx_api_handles();
+        restore_xefg_env_vars();
         return false;
     }
 
@@ -355,6 +473,7 @@ bool init_xefg_ngx(ID3D12Device *device)
         xefg_logf(g_state.log_fn, 1, "xefg init_failed step=ngx_init_ext faulted=%d res=0x%08X",
                   init_faulted ? 1 : 0, res);
         reset_ngx_api_handles();
+        restore_xefg_env_vars();
         return false;
     }
     g_state.ngx.initialized = true;
@@ -375,7 +494,8 @@ bool init_xefg_ngx(ID3D12Device *device)
         }
         else if (want_amd && gpu.vendor_id == 0x1002u)
         {
-            g_state.antilag2.init(device, cfg.antilag2_max_fps, log_cb);
+            if (g_state.antilag2.init(device, cfg.antilag2_max_fps, log_cb))
+                amd_antilag2::dx11_yield_to_dx12();
         }
     }
     return true;
@@ -636,11 +756,16 @@ sl::Result impl_dlssg_get_state(const sl::ViewportHandle &, sl::DLSSGState &stat
     if (state.structVersion >= sl::kStructVersion2)
     {
         state.numFramesToGenerateMax = kMaxGeneratedFrames;
-        state.bIsVsyncSupportAvailable = sl::Boolean::eTrue;
-        state.inputsProcessingCompletionFence =
-            g_state.inputs_completion_fence.load(std::memory_order_acquire);
-        state.lastPresentInputsProcessingCompletionFenceValue =
-            g_state.last_inputs_fence_value.load(std::memory_order_acquire);
+        // 报告 eFalse 使 NgxDlssG 在帧生成激活期间按约定钳制 sync_interval=0，
+        // 避免生成帧 Present(0) 与末拍 Present(1) 混用造成 VSync 节拍错乱。
+        state.bIsVsyncSupportAvailable = sl::Boolean::eFalse;
+        {
+            std::lock_guard<std::mutex> lk(g_state.state_mtx);
+            state.inputsProcessingCompletionFence =
+                g_state.inputs_completion_fence.load(std::memory_order_acquire);
+            state.lastPresentInputsProcessingCompletionFenceValue =
+                g_state.last_inputs_fence_value.load(std::memory_order_acquire);
+        }
     }
     if (state.structVersion >= sl::kStructVersion4)
     {
@@ -794,6 +919,7 @@ void set_low_latency_boost(bool boost) noexcept
 void detach_on_process_exit() noexcept
 {
     // Loader-Lock 安全：进程卸载阶段只置位原子退出标志，绝不持锁、阻塞或释放 COM/DLL。
+    g_state.process_detaching.store(true, std::memory_order_release);
     g_state.shutting_down.store(true, std::memory_order_release);
     g_state.log_fn.store(nullptr, std::memory_order_release);
     g_state.antilag2.detach_on_process_exit();
@@ -877,6 +1003,8 @@ bool is_reflex_boost_active() noexcept
 // ============================================================================
 sl::Result sl_init(const sl::Preferences &, std::uint64_t sdk_version)
 {
+    std::lock_guard<std::mutex> llk(g_lifecycle_mtx);
+    g_state.process_detaching.store(false, std::memory_order_release);
     g_state.shutting_down.store(false, std::memory_order_release);
     g_state.unregister_proxy_fn = &unregister_proxy;
     Config cfg = get_config();
@@ -893,6 +1021,7 @@ sl::Result sl_init(const sl::Preferences &, std::uint64_t sdk_version)
 
 sl::Result sl_shutdown()
 {
+    std::lock_guard<std::mutex> llk(g_lifecycle_mtx);
     g_state.shutting_down.store(true, std::memory_order_release);
     XeFgSwapChainProxy *sc = nullptr;
     {
@@ -908,6 +1037,9 @@ sl::Result sl_shutdown()
     }
 
     shutdown_ngx_and_low_latency();
+    reset_ngx_api_handles();
+    restore_xefg_env_vars();
+    release_shared_inputs_and_fence();
 
     if (g_state.device)
     {
@@ -918,8 +1050,6 @@ sl::Result sl_shutdown()
         std::lock_guard<std::mutex> lk(g_proxy_mtx);
         g_proxy_to_native.clear();
     }
-    g_state.inputs_completion_fence.store(nullptr, std::memory_order_release);
-    g_state.last_inputs_fence_value.store(0u, std::memory_order_release);
     g_state.active_multiplier.store(1u, std::memory_order_relaxed);
     g_state.fg_active.store(false, std::memory_order_relaxed);
     xefg_logf(g_state.log_fn, 3, "xefg native sl_shutdown complete");
@@ -966,6 +1096,13 @@ sl::Result sl_set_d3d_device(void *d3d_device)
     if (FAILED(reinterpret_cast<IUnknown *>(d3d_device)->QueryInterface(IID_PPV_ARGS(&dev))) || !dev)
         return sl::Result::eErrorDeviceNotCreated;
 
+    std::lock_guard<std::mutex> llk(g_lifecycle_mtx);
+    if (g_state.shutting_down.load(std::memory_order_acquire))
+    {
+        dev->Release();
+        return sl::Result::eErrorNotInitialized;
+    }
+
     if (g_state.device && g_state.device != dev)
     {
         // 设备重建：先停旧交换链、低延迟与 NGX 实例，再释放旧设备，避免悬垂设备指针。
@@ -982,6 +1119,8 @@ sl::Result sl_set_d3d_device(void *d3d_device)
             sc->Release();
         }
         shutdown_ngx_and_low_latency();
+        reset_ngx_api_handles();
+        release_shared_inputs_and_fence();
         g_state.device->Release();
         g_state.device = nullptr;
     }
@@ -1065,32 +1204,49 @@ sl::Result sl_set_tag_for_frame(const sl::FrameToken &frame, const sl::ViewportH
                                 const sl::ResourceTag *resources, std::uint32_t num_resources,
                                 sl::CommandBuffer *)
 {
-    if (!resources || num_resources == 0u)
+    if (!resources || num_resources == 0u || g_state.shutting_down.load(std::memory_order_acquire))
         return sl::Result::eOk;
 
     const std::uint32_t frame_idx = static_cast<std::uint32_t>(frame);
-    std::lock_guard<std::mutex> lk(g_state.state_mtx);
-    g_state.current_inputs.frame_index = frame_idx;
-
-    for (std::uint32_t i = 0; i < num_resources; ++i)
+    ID3D12Resource *to_release[8] {};
+    std::uint32_t release_count = 0u;
     {
-        const sl::ResourceTag &tag = resources[i];
-        TaggedResource tr {};
-        if (tag.resource && tag.resource->native)
+        std::lock_guard<std::mutex> lk(g_state.state_mtx);
+        g_state.current_inputs.frame_index = frame_idx;
+
+        for (std::uint32_t i = 0; i < num_resources; ++i)
         {
-            tr.resource = reinterpret_cast<ID3D12Resource *>(tag.resource->native);
-            tr.state = tag.resource->state;
-            tr.extent = tag.extent;
-            tr.valid = true;
-        }
-        switch (tag.type)
-        {
-        case sl::kBufferTypeDepth:         g_state.current_inputs.depth = tr; break;
-        case sl::kBufferTypeMotionVectors: g_state.current_inputs.mvecs = tr; break;
-        case sl::kBufferTypeHUDLessColor:  g_state.current_inputs.hudless = tr; break;
-        default: break;
+            const sl::ResourceTag &tag = resources[i];
+            ID3D12Resource *res = (tag.resource && tag.resource->native)
+                                      ? reinterpret_cast<ID3D12Resource *>(tag.resource->native)
+                                      : nullptr;
+            const std::uint32_t st = tag.resource ? tag.resource->state : D3D12_RESOURCE_STATE_COMMON;
+            ID3D12Resource *old_r = nullptr;
+            switch (tag.type)
+            {
+            case sl::kBufferTypeDepth:
+                old_r = swap_tagged_resource_locked(g_state.current_inputs.depth, res, st, tag.extent);
+                break;
+            case sl::kBufferTypeMotionVectors:
+                old_r = swap_tagged_resource_locked(g_state.current_inputs.mvecs, res, st, tag.extent);
+                break;
+            case sl::kBufferTypeHUDLessColor:
+                old_r = swap_tagged_resource_locked(g_state.current_inputs.hudless, res, st, tag.extent);
+                break;
+            default:
+                break;
+            }
+            if (old_r)
+            {
+                if (release_count < 8u)
+                    to_release[release_count++] = old_r;
+                else
+                    old_r->Release();
+            }
         }
     }
+    for (std::uint32_t i = 0; i < release_count; ++i)
+        to_release[i]->Release();
     return sl::Result::eOk;
 }
 
@@ -1131,6 +1287,7 @@ sl::Result sl_free_resources(sl::Feature feature, const sl::ViewportHandle &)
 {
     if (feature == sl::kFeatureDLSS_G)
     {
+        std::lock_guard<std::mutex> llk(g_lifecycle_mtx);
         XeFgSwapChainProxy *sc = nullptr;
         {
             std::lock_guard<std::mutex> lk(g_state.state_mtx);

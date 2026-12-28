@@ -455,7 +455,8 @@ bool upload_font_atlas_locked(ID3D11Device *device, float scale)
         "暂退让匹配手重切跨换挂链归属并仍更需改保上采样紧凑单行锁定不透明度更新间隔毫秒复位"
         "直派发绕过半节拍零残留通接管调整请内细项下卡支持所选或初始化生效"
         "预设覆盖渲染重组标准质量轻量高性能开销通过为"
-        "异步计算队列原版目标动态锐化最高兼容稳定探测回退显刷率");
+        "异步计算队列原版目标动态锐化最高兼容稳定探测回退显刷率"
+        "减轻区域重影画面清晰且佳取消勾选将显式混合");
     builder.BuildRanges(&ranges);
 
     wchar_t win_dir[MAX_PATH] {};
@@ -1232,11 +1233,15 @@ void draw_single_page_body()
         const char *bk_zh[] = { "自动 (auto)", "FFX / FSR (native)", "NVIDIA DLSS (ngx)" };
         const char *bk_en[] = { "Auto", "FFX / FSR (native)", "NVIDIA DLSS (ngx)" };
         const int bk_count = g_rt.ngx_compiled ? 3 : 2;
-        if (g_cfg.fb_upscale_backend >= bk_count)
-            g_cfg.fb_upscale_backend = 0;
+        int bk_idx = (g_cfg.fb_upscale_backend >= 0 && g_cfg.fb_upscale_backend < bk_count)
+                         ? g_cfg.fb_upscale_backend
+                         : 0;
         ImGui::SetNextItemWidth(combo_w);
-        ImGui::Combo(tr("超分后端", "Upscaler Backend"), &g_cfg.fb_upscale_backend,
-                     (g_lang == Language::Zh) ? bk_zh : bk_en, bk_count);
+        if (ImGui::Combo(tr("超分后端", "Upscaler Backend"), &bk_idx,
+                         (g_lang == Language::Zh) ? bk_zh : bk_en, bk_count))
+        {
+            g_cfg.fb_upscale_backend = bk_idx;
+        }
         help_tooltip("可热切换 FFX (FSR) / NGX (DLSS)，点击「应用」生效。",
                      "Hot-switch FFX (FSR) / NGX (DLSS). Click Apply to confirm.");
     }
@@ -1246,11 +1251,15 @@ void draw_single_page_body()
         const char *fg_bk_zh[] = { "跟随超分 (auto)", "FFX FG (native)", "DLSS-G (ngx)", "XeFG (dlssg-to-xefg)" };
         const char *fg_bk_en[] = { "Follow (auto)", "FFX FG (native)", "DLSS-G (ngx)", "XeFG (dlssg-to-xefg)" };
         const int fg_bk_count = g_rt.dlssg_compiled ? 4 : 2;
-        if (g_cfg.fb_frame_gen_backend >= fg_bk_count)
-            g_cfg.fb_frame_gen_backend = 0;
+        int fg_bk_idx = (g_cfg.fb_frame_gen_backend >= 0 && g_cfg.fb_frame_gen_backend < fg_bk_count)
+                            ? g_cfg.fb_frame_gen_backend
+                            : 0;
         ImGui::SetNextItemWidth(combo_w);
-        ImGui::Combo(tr("帧生成后端 (重启)", "FG Backend (Restart)"), &g_cfg.fb_frame_gen_backend,
-                     (g_lang == Language::Zh) ? fg_bk_zh : fg_bk_en, fg_bk_count);
+        if (ImGui::Combo(tr("帧生成后端 (重启)", "FG Backend (Restart)"), &fg_bk_idx,
+                         (g_lang == Language::Zh) ? fg_bk_zh : fg_bk_en, fg_bk_count))
+        {
+            g_cfg.fb_frame_gen_backend = fg_bk_idx;
+        }
         help_tooltip("选择 FFX FG、DLSS-G 或原生内置 XeFG 后端（需保存重启）；若当前显卡不支持或缺少运行库，将自动回落到 FFX FSR 帧生成。",
                      "Select FFX FG, DLSS-G, or native XeFG backend (restart required). Auto-falls back to FFX FSR FG if unsupported or DLLs missing.");
         if (g_rt.fg_startup_failed)
@@ -1274,8 +1283,7 @@ void draw_single_page_body()
     // 2026-12-28（原生 XeFG 后端）：原生 XeFG 专属控制区与 DLSS-G / FFX FG 控制区互斥显示，避免出现重复倍率下拉框。
     const bool show_xefg_ui =
         g_rt.dlssg_compiled &&
-        (g_cfg.fb_frame_gen_backend == bridge_osd_logic::k_frame_gen_backend_xefg ||
-         (g_cfg.fb_frame_gen_backend == bridge_osd_logic::k_frame_gen_backend_auto && g_rt.fg_is_xefg));
+        (g_cfg.fb_frame_gen_backend == bridge_osd_logic::k_frame_gen_backend_xefg);
     if (show_xefg_ui)
     {
         if (g_rt.fg_is_xefg)
@@ -1302,10 +1310,10 @@ void draw_single_page_body()
         {
             ImGui::SetNextItemWidth(combo_w);
             ImGui::SliderInt(tr("动态目标帧率", "Dynamic Target FPS"),
-                             &g_cfg.xefg_dynamic_target_fps, 0, 360,
+                             &g_cfg.xefg_dynamic_target_fps, 0, 1000,
                              g_cfg.xefg_dynamic_target_fps < 30 ? tr("自动 (显示器刷新率)", "Auto (Display Hz)") : "%d FPS");
-            help_tooltip("仅 dynamic 模式下生效；设为 0 自动匹配当前显示器刷新率（30~360 FPS 可热切）。",
-                         "Active in dynamic mode only; 0 auto-matches display refresh rate (30-360 FPS hot-switchable).");
+            help_tooltip("仅 dynamic 模式下生效；设为 0 自动匹配当前显示器刷新率（30~1000 FPS 可热切）。",
+                         "Active in dynamic mode only; 0 auto-matches display refresh rate (30-1000 FPS hot-switchable).");
         }
         const char *xefg_bk_zh[] = {
             "自动 (推荐)",
@@ -1350,8 +1358,12 @@ void draw_single_page_body()
                      "Run XeFG on a dedicated Async Compute queue (HIGH on AMD/Intel, NORMAL on NVIDIA; auto-falls back to DIRECT if unsupported).");
         ImGui::SameLine();
         ImGui::Checkbox(tr("CleanUI (重启)", "CleanUI (Restart)"), &g_cfg.xefg_clean_ui);
+        help_tooltip("开启 dlssg-to-xefg CleanUI 模式，减轻 UI 区域重影（需保存重启）。",
+                     "Enable dlssg-to-xefg CleanUI mode to reduce UI ghosting (restart required).");
         ImGui::SameLine();
         ImGui::Checkbox(tr("锐化 (重启)", "Sharp (Restart)"), &g_cfg.xefg_sharp);
+        help_tooltip("开启 Sharp blend 混合（默认开启，画面更清晰且性能更佳；取消勾选将显式关闭，需保存重启）。",
+                     "Enable Sharp blend (on by default for clarity and performance; uncheck to force off, restart required).");
     }
 
     // 2026-12-28（显示条件改用纯函数）：原版 `is_ngx || fg_is_streamline` 在超分为 FFX 且 DLSS-G
@@ -1395,9 +1407,10 @@ void draw_single_page_body()
         int dlssg_idx = bridge_osd_logic::dlssg_mode_combo_index_of(dlssg_combo, g_cfg.ngx_dlssg_mode);
         if (dlssg_idx < 0)
             dlssg_idx = std::clamp(g_cfg.ngx_dlssg_mode, 0, dlssg_combo.count - 1);
+        const bool dlssg_mode_hot = g_rt.fg_is_streamline && !g_rt.fg_is_xefg;
         ImGui::SetNextItemWidth(combo_w);
-        if (ImGui::Combo(g_rt.fg_is_streamline ? tr("DLSS-G 倍率", "DLSS-G Mode")
-                                               : tr("DLSS-G 倍率 (重启)", "DLSS-G Mode (Restart)"),
+        if (ImGui::Combo(dlssg_mode_hot ? tr("DLSS-G 倍率", "DLSS-G Mode")
+                                        : tr("DLSS-G 倍率 (重启)", "DLSS-G Mode (Restart)"),
                          &dlssg_idx, dlssg_label_ptrs, dlssg_combo.count) &&
             dlssg_idx >= 0 && dlssg_idx < dlssg_combo.count)
         {

@@ -27,7 +27,7 @@ struct Config
     std::string wmma_layout;          // 空=自动（RDNA3->rdna3, RDNA4->rdna4），或显式 rdna3/rdna4
     std::string model;                // 空=默认(18)，或 18/17/16/15
     bool clean_ui = false;
-    bool sharp = false;
+    bool sharp = true;                // 默认 1（与 dlssg-to-xefg 内置 Sharp blend 默认行为一致）；0 显式关闭
     std::string tweaks;               // 空=默认，或 0/1
     bool async_compute = true;        // 独立异步计算队列（AMD/Intel=HIGH，NVIDIA=NORMAL，失败自动静默回退 DIRECT）
     bool low_latency_enabled = true;  // 跟随 Bridge FbLowLatency != Off
@@ -186,28 +186,50 @@ inline GpuInfo classify_gpu(std::uint32_t vendor_id, std::uint32_t device_id,
 
     if (vendor_id == 0x10DEu)
     {
-        info.detected_arch = "NVIDIA";
-        info.selected_mode = BackendMode::CudaNvidia;
-        info.mode_label = "Cuda (Nvidia)";
+        // 仅对含 Tensor Core 的 RTX / 数据中心卡默认启用 CUDA + WMMA；
+        // GTX 10/16 与 MX/GT 等无 Tensor Core 显卡回落 Auto，避免注入不兼容的 Tensor Core 路径。
+        const bool is_non_tensor_nv = contains_any_ascii(dl, { "gtx", " mx", "geforce mx", "gt " });
+        const bool is_rtx_tensor_nv =
+            !is_non_tensor_nv &&
+            (contains_any_ascii(dl, { "rtx", "titan rtx", "quadro rtx", "ada", "blackwell",
+                                      "a100", "h100", "h200", "b100", "b200", "l40", "l4",
+                                      "a40", "a10", "a6000", "a5000", "a4000", "a2000" }) ||
+             (dl.empty() && ((device_id >= 0x1E00u && device_id <= 0x1F7Fu) || device_id >= 0x2200u)));
+        if (is_rtx_tensor_nv)
+        {
+            info.detected_arch = "NVIDIA RTX";
+            info.selected_mode = BackendMode::CudaNvidia;
+            info.mode_label = "Cuda (Nvidia)";
+        }
+        else
+        {
+            info.detected_arch = "NVIDIA Non-RTX";
+            info.selected_mode = BackendMode::Auto;
+            info.mode_label = "Auto (Nvidia)";
+        }
     }
     else if (vendor_id == 0x1002u)
     {
         // RDNA4 (RX 9000 / Navi 4x): PCI 0x7550..0x759F
         const bool is_rdna4 = (device_id >= 0x7550u && device_id <= 0x759Fu) ||
                               contains_any_ascii(dl, { "rx 9", "9070", "9060", "9080", "9090", "rdna 4", "rdna4" });
-        // RDNA3 / RDNA3.5 (RX 7000 / Navi 3x / Phoenix / Strix)；避免裸 "7900"/"7800" 误匹配老款 HD 7000
+        // RDNA3 / RDNA3.5 (RX 7000 / Navi 3x / Phoenix / Strix / Krackan)；避免裸 "7900"/"7800" 误匹配老款 HD 7000
         const bool is_rdna3 = (device_id >= 0x7440u && device_id <= 0x749Fu) ||
                               device_id == 0x15BFu || device_id == 0x15C8u ||
-                              device_id == 0x150Eu || device_id == 0x1586u || device_id == 0x1900u ||
+                              device_id == 0x150Eu || device_id == 0x1586u ||
+                              device_id == 0x1900u || device_id == 0x1114u ||
                               contains_any_ascii(dl, { "rx 7", "7900 xt", "7900 gre", "7800 xt", "7700 xt",
-                                                       "7600 xt", "7600m", "7700s", "780m", "760m", "880m",
-                                                       "890m", "8060s", "8050s", "rdna 3", "rdna3" });
-        // RDNA2 (RX 6000 / Navi 2x / Rembrandt / Raphael / VanGogh)
+                                                       "7600 xt", "7600m", "7700s", "780m", "760m", "740m",
+                                                       "890m", "880m", "860m", "840m", "820m",
+                                                       "8060s", "8050s", "rdna 3", "rdna3" });
+        // RDNA2 (RX 6000 / Navi 2x / Rembrandt / Raphael / VanGogh / Mendocino)；避免裸 "6950".."6400" 误匹配老款 HD 6000
         const bool is_rdna2 = (device_id >= 0x73A0u && device_id <= 0x73FFu) ||
                               (device_id >= 0x7420u && device_id <= 0x743Fu) ||
-                              device_id == 0x1681u || device_id == 0x164Eu || device_id == 0x163Fu ||
-                              contains_any_ascii(dl, { "rx 6", "6950", "6900", "6800", "6750", "6700",
-                                                       "6650", "6600", "6500", "6400", "680m", "660m" });
+                              device_id == 0x1681u || device_id == 0x164Eu ||
+                              device_id == 0x163Fu || device_id == 0x1506u ||
+                              contains_any_ascii(dl, { "rx 6", "6950 xt", "6900 xt", "6800 xt",
+                                                       "6750 xt", "6700 xt", "6650 xt", "6600 xt",
+                                                       "680m", "660m", "610m", "rdna 2", "rdna2" });
 
         if (is_rdna4)
         {

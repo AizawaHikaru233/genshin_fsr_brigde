@@ -8,10 +8,12 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
 #include <string>
+#include <type_traits>
 
 namespace
 {
@@ -65,6 +67,12 @@ void test_config_parsing()
     CHECK(parse_model_string(L"15", model) && model == "15");
     CHECK(!parse_model_string(L"19", model));
     CHECK(!parse_model_string(L"abc", model));
+
+    // XeFgSharp 默认开启（1），与 dlssg-to-xefg 内置 Sharp blend 一致
+    const Config default_cfg {};
+    CHECK(default_cfg.sharp == true);
+    CHECK(default_cfg.async_compute == true);
+    CHECK(default_cfg.clean_ui == false);
 }
 
 void test_gpu_classification()
@@ -100,11 +108,24 @@ void test_gpu_classification()
         const GpuInfo g = classify_gpu(0x1002u, 0x67DFu, "Radeon RX 580 Series", BackendMode::Auto);
         CHECK(g.selected_mode == BackendMode::Auto);
     }
-    // 老款 GCN 1.0 Radeon HD 7900 不得误识别为 RDNA3 WMMA
+    // 老款 GCN 1.0 Radeon HD 7900 / TeraScale HD 6950 不得误识别为 RDNA3 WMMA 或 RDNA2 DP4a
     {
         const GpuInfo g = classify_gpu(0x1002u, 0x6798u, "AMD Radeon HD 7900 Series", BackendMode::Auto);
         CHECK(g.selected_mode == BackendMode::Auto);
         CHECK(g.auto_wmma_layout.empty());
+        const GpuInfo g_hd6 = classify_gpu(0x1002u, 0x6718u, "AMD Radeon HD 6950", BackendMode::Auto);
+        CHECK(g_hd6.selected_mode == BackendMode::Auto);
+        const GpuInfo g_hd6_noid = classify_gpu(0x1002u, 0u, "AMD Radeon HD 6950", BackendMode::Auto);
+        CHECK(g_hd6_noid.selected_mode == BackendMode::Auto);
+    }
+    // RDNA2 Mendocino / RDNA3.5 860M, 840M, Krackan Point
+    {
+        const GpuInfo g_mend = classify_gpu(0x1002u, 0x1506u, "AMD Radeon 610M Graphics", BackendMode::Auto);
+        CHECK(g_mend.selected_mode == BackendMode::Dp4aAmd && g_mend.auto_wmma_layout.empty());
+        const GpuInfo g_860m = classify_gpu(0x1002u, 0u, "AMD Radeon 860M Graphics", BackendMode::Auto);
+        CHECK(g_860m.selected_mode == BackendMode::WmmaAmd && g_860m.auto_wmma_layout == "rdna3");
+        const GpuInfo g_840m = classify_gpu(0x1002u, 0x1114u, "AMD Radeon 840M Graphics", BackendMode::Auto);
+        CHECK(g_840m.selected_mode == BackendMode::WmmaAmd && g_840m.auto_wmma_layout == "rdna3");
     }
     // device_id=0 时按名称兜底识别
     {
@@ -115,10 +136,22 @@ void test_gpu_classification()
         const GpuInfo g_r2 = classify_gpu(0x1002u, 0u, "AMD Radeon RX 6700 XT", BackendMode::Auto);
         CHECK(g_r2.selected_mode == BackendMode::Dp4aAmd && g_r2.auto_wmma_layout.empty());
     }
-    // NVIDIA RTX 4060 -> Cuda
+    // NVIDIA RTX 4060 -> Cuda; 无 Tensor Core 的 GTX / MX / GT 系列 -> Auto（不强制 CUDA+WMMA）
     {
         const GpuInfo g = classify_gpu(0x10DEu, 0x28E0u, "NVIDIA GeForce RTX 4060 Laptop GPU", BackendMode::Auto);
         CHECK(g.selected_mode == BackendMode::CudaNvidia);
+        const GpuInfo g_turing_noid = classify_gpu(0x10DEu, 0x1E04u, "", BackendMode::Auto);
+        CHECK(g_turing_noid.selected_mode == BackendMode::CudaNvidia);
+        const GpuInfo g_ampere_noid = classify_gpu(0x10DEu, 0x2204u, "", BackendMode::Auto);
+        CHECK(g_ampere_noid.selected_mode == BackendMode::CudaNvidia);
+        const GpuInfo g_gtx16 = classify_gpu(0x10DEu, 0x2182u, "NVIDIA GeForce GTX 1660 Ti", BackendMode::Auto);
+        CHECK(g_gtx16.selected_mode == BackendMode::Auto);
+        const GpuInfo g_gtx10 = classify_gpu(0x10DEu, 0x1B06u, "NVIDIA GeForce GTX 1080 Ti", BackendMode::Auto);
+        CHECK(g_gtx10.selected_mode == BackendMode::Auto);
+        const GpuInfo g_mx = classify_gpu(0x10DEu, 0x1F97u, "NVIDIA GeForce MX450", BackendMode::Auto);
+        CHECK(g_mx.selected_mode == BackendMode::Auto);
+        const GpuInfo g_gt = classify_gpu(0x10DEu, 0x1D01u, "NVIDIA GeForce GT 1030", BackendMode::Auto);
+        CHECK(g_gt.selected_mode == BackendMode::Auto);
     }
     // Intel Arc -> Auto
     {
@@ -142,7 +175,17 @@ void test_ngx_parameter_table()
 {
     using namespace xefg_native;
 
+    // 校验标准 NGX C ABI 与结果码常量（防止参数错位与缓存行跨界回归）
+    static_assert(std::is_same_v<PFN_NgxD3D12InitExt,
+                                 NgxResult (*)(unsigned long long, const wchar_t *, ID3D12Device *,
+                                               std::uint32_t, const NgxFeatureCommonInfo *)>,
+                  "NVSDK_NGX_D3D12_Init_Ext ABI mismatch");
+    CHECK(kNgxResultFail == 0xBAD00000u);
+    CHECK(kNgxResultFeatureNotSupported == 0xBAD00001u);
+    CHECK(alignof(SimpleNgxParameter) >= 64u);
+
     SimpleNgxParameter storage;
+    CHECK((reinterpret_cast<std::uintptr_t>(&storage) % 64u) == 0u);
     NgxParameter *p = &storage;
 
     int dummy_d11 = 1;
@@ -306,11 +349,12 @@ void test_osd_logic_xefg_integration()
     CHECK(edits.size() == 1u && edits[0].key == "XeFgMode" && edits[0].value == "dynamic:165");
 
     // Restart-only XeFG fields emit exact INI keys
+    CHECK(saved.xefg_sharp == true);
     cur = saved;
     cur.xefg_backend = 1;       // wmma
     cur.xefg_model = 1;         // "18"
     cur.xefg_clean_ui = true;   // "1"
-    cur.xefg_sharp = true;      // "1"
+    cur.xefg_sharp = false;     // "0"
     cur.xefg_async_compute = false; // "0"
     CHECK(has_restart_changes(saved, cur, true, true, true, false, true));
     edits = build_ini_edits(cur, &saved);
@@ -323,7 +367,7 @@ void test_osd_logic_xefg_integration()
     CHECK(find_edit("XeFgBackend") == "wmma");
     CHECK(find_edit("XeFgModel") == "18");
     CHECK(find_edit("XeFgCleanUi") == "1");
-    CHECK(find_edit("XeFgSharp") == "1");
+    CHECK(find_edit("XeFgSharp") == "0");
     CHECK(find_edit("XeFgAsyncCompute") == "0");
 
     // Model helper round-trip

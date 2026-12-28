@@ -302,7 +302,7 @@ struct Config
     std::string xefg_wmma_layout;
     std::string xefg_model; // "" / "18" / "17" / "16" / "15"
     bool xefg_clean_ui = false;
-    bool xefg_sharp = false;
+    bool xefg_sharp = true;
     std::string xefg_tweaks;
     bool xefg_async_compute = true;
     ngx_dlssg::DilateMvConfig xefg_dilate_mv { ngx_dlssg::DilateMvMode::Off, 0u };
@@ -1511,14 +1511,6 @@ static ScannedModelCatalog scan_all_model_versions()
 }
 
 // 2026-12-25（配置键合并）：帧生成/低延迟统一谓词（全文件所有判断只调这组谓词）。
-static bool fg_wants_native()
-{
-    return g_config.fb_frame_gen &&
-           (g_config.fb_frame_gen_backend == FgBackendPref::Native ||
-            (g_config.fb_frame_gen_backend == FgBackendPref::Auto &&
-             ffx::backend() == ffx::BackendKind::Native));
-}
-
 static bool fg_wants_ngx()
 {
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
@@ -1541,10 +1533,12 @@ static bool fg_wants_xefg()
 #endif
 }
 
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
 static bool fg_wants_dlssg_or_xefg()
 {
     return fg_wants_ngx() || fg_wants_xefg();
 }
+#endif
 
 static bool low_latency_uses_reflex()
 {
@@ -3002,7 +2996,7 @@ void load_config()
             g_config.xefg_clean_ui =
                 GetPrivateProfileIntW(L"Dx11FsrBridge", L"XeFgCleanUi", 0, config_path.c_str()) != 0;
             g_config.xefg_sharp =
-                GetPrivateProfileIntW(L"Dx11FsrBridge", L"XeFgSharp", 0, config_path.c_str()) != 0;
+                GetPrivateProfileIntW(L"Dx11FsrBridge", L"XeFgSharp", 1, config_path.c_str()) != 0;
 
             wchar_t xtwk_buf[256] {};
             const DWORD xtwk_len = GetPrivateProfileStringW(
@@ -7063,6 +7057,10 @@ ngx_reflex::ConflictProbe optiscaler_reflex_conflict_probe()
     probe.streamline_present =
         GetModuleHandleW(L"sl.dlss_g.dll") != nullptr ||
         GetModuleHandleW(L"sl.reflex.dll") != nullptr;
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    if (ngx_dlssg::is_xefg_mode())
+        probe.streamline_present = true;
+#endif
     return probe;
 }
 #endif
@@ -11313,7 +11311,6 @@ void install_context_hooks(ID3D11DeviceContext *context)
             out.fg_label = sl_fg_ready ? "DLSS-G" : (ffx_fg_ready ? "FSR-FG" : ((bk == ffx::BackendKind::Ngx) ? "DLSS-G" : "FSR-FG"));
         }
 #else
-        const bool sl_fg_is_xefg = false;
         out.fg_is_xefg = false;
         out.fg_label = sl_fg_ready ? "DLSS-G" : (ffx_fg_ready ? "FSR-FG" : ((bk == ffx::BackendKind::Ngx) ? "DLSS-G" : "FSR-FG"));
 #endif
@@ -13536,7 +13533,11 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             {
                 dlssg_streamline_allowed = ngx_dlssg::precheck_allow();
                 if (!dlssg_streamline_allowed)
+                {
                     ngx::set_dlssg_shared_input(false);
+                    if (fg_wants_xefg())
+                        ngx_dlssg::set_xefg_mode(false);
+                }
             }
             else
             {
@@ -13685,6 +13686,11 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                        std::uint64_t &out_value) -> bool {
                     return ngx_dlssg::query_inputs_completion_fence(out_fence, out_value);
                 };
+
+                // 2026-12-29（Reflex 退让时序修复）：在 sl_set_d3d_device() -> nv_reflex.init() 激活前
+                // 先通知桥侧 NgxReflex 退让，避免后续 on_swapchain_created 下发 enable=0 覆盖新低延迟态。
+                if (fg_wants_xefg())
+                    ngx_reflex::set_yielded();
 
                 d3d12_proxy::CreateResult res {};
                 HRESULT proxy_hr = E_FAIL;
