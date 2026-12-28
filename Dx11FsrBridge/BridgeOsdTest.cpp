@@ -3,6 +3,7 @@
 #include "BridgeOsdLogic.h"
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 
@@ -388,7 +389,36 @@ static void test_ngx_dlssg_dynamic_fps_preservation()
     CHECK(!has_any_changes(dyn_auto, dyn_oob));
 }
 
-// 2026-12-28（OSD 子选项按后端解耦）：帧生成后端判定 / DLSS-G 倍率块显示条件 / 项数 真值表。
+static void test_closed_hotkey_poll_gate()
+{
+    CHECK(k_closed_hotkey_poll_interval_ms == 30u);
+
+    // 首次采样（last == 0）放行
+    CHECK(should_poll_closed_hotkey(0u, 0u));
+    CHECK(should_poll_closed_hotkey(10u, 0u));
+
+    // now == last 与未满 30 ms 抑制
+    CHECK(!should_poll_closed_hotkey(100u, 100u));
+    CHECK(!should_poll_closed_hotkey(129u, 100u));
+
+    // 恰好 30 ms 与超出 30 ms 放行
+    CHECK(should_poll_closed_hotkey(130u, 100u));
+    CHECK(should_poll_closed_hotkey(150u, 100u));
+
+    // 自定义间隔
+    CHECK(!should_poll_closed_hotkey(149u, 100u, 50u));
+    CHECK(should_poll_closed_hotkey(150u, 100u, 50u));
+
+    // 时钟回绕 fail-open
+    CHECK(should_poll_closed_hotkey(50u, 100u));
+    CHECK(should_poll_closed_hotkey(0u, UINT64_MAX));
+
+    // interval == 0 始终放行
+    CHECK(should_poll_closed_hotkey(100u, 100u, 0u));
+    CHECK(should_poll_closed_hotkey(101u, 100u, 0u));
+}
+
+// 2026-12-28（OSD 子选项按后端解耦）：帧生成后端判定 / DLSS-G 倍率块显示条件 真值表。
 static void test_frame_gen_backend_predicates()
 {
     // fb_frame_gen_backend：0=auto（跟随实际超分后端）、1=native、2=ngx
@@ -432,20 +462,80 @@ static void test_frame_gen_backend_predicates()
     CHECK(dlssg_mode_combo_visible(true, k_frame_gen_backend_auto, false));
     // 显式 FFX FG 时即使 fg_is_streamline 为真，fg_backend_dlssg 必为 false（与 is_dlssg 谓词一致）
     CHECK(!frame_gen_backend_is_dlssg(k_frame_gen_backend_native, false));
+}
 
-    // 项数：未探测 → 固定档位数+1（原版 6 项）；探测到 max_gen → 2x..(max_gen+1)x，支持动态时 +1
-    CHECK(dlssg_mode_combo_count(0, false) == k_dlssg_fixed_mode_count + 1);
-    CHECK(dlssg_mode_combo_count(0, true) == k_dlssg_fixed_mode_count + 1);
-    CHECK(dlssg_mode_combo_count(-1, false) == k_dlssg_fixed_mode_count + 1);
-    CHECK(dlssg_mode_combo_count(1, false) == 1);
-    CHECK(dlssg_mode_combo_count(1, true) == 2);
-    // max_gen=3 → 2x/3x/4x 三档（变更单「目标 3」），支持动态时再加 dynamic 一项。
-    CHECK(dlssg_mode_combo_count(3, false) == 3);
-    CHECK(dlssg_mode_combo_count(3, true) == 4);
-    CHECK(dlssg_mode_combo_count(k_dlssg_fixed_mode_count, false) == k_dlssg_fixed_mode_count);
-    CHECK(dlssg_mode_combo_count(k_dlssg_fixed_mode_count, true) == k_dlssg_fixed_mode_count + 1);
-    CHECK(dlssg_mode_combo_count(k_dlssg_fixed_mode_count + 3, false) == k_dlssg_fixed_mode_count);
-    CHECK(dlssg_mode_combo_count(k_dlssg_fixed_mode_count + 3, true) == k_dlssg_fixed_mode_count + 1);
+// 2026-12-28（倍率下拉错位修复）：显示索引 → NgxDlssgMode 配置值的映射。
+// 关键不变式：「动态」永远映射到配置值 5，不随 max_gen 改变其在列表中的位置。
+static void test_dlssg_mode_combo_mapping()
+{
+    const auto check_combo = [](const DlssgModeCombo &c, const int *expect_vals, int expect_count,
+                                int line) {
+        if (c.count != expect_count)
+        {
+            ++g_failures;
+            std::printf("FAIL line %d: count=%d expect=%d\n", line, c.count, expect_count);
+            return;
+        }
+        for (int i = 0; i < expect_count; ++i)
+        {
+            if (c.vals[static_cast<std::size_t>(i)] != expect_vals[i])
+            {
+                ++g_failures;
+                std::printf("FAIL line %d: vals[%d]=%d expect=%d\n", line, i,
+                            c.vals[static_cast<std::size_t>(i)], expect_vals[i]);
+                return;
+            }
+        }
+        ++g_checks;
+    };
+
+    // max_gen=3 + 动态 → 2x/3x/4x/动态（4 项，动态的配置值仍为 5）
+    {
+        const int expect[] = { 0, 1, 2, k_dlssg_dynamic_mode_value };
+        check_combo(build_dlssg_mode_combo(3, true), expect, 4, __LINE__);
+    }
+    // max_gen=1 + 动态 → 2x/动态
+    {
+        const int expect[] = { 0, k_dlssg_dynamic_mode_value };
+        check_combo(build_dlssg_mode_combo(1, true), expect, 2, __LINE__);
+    }
+    // max_gen=3 不支持动态 → 2x/3x/4x
+    {
+        const int expect[] = { 0, 1, 2 };
+        check_combo(build_dlssg_mode_combo(3, false), expect, 3, __LINE__);
+    }
+    // 未探测（max_gen<=0）→ 原版 6 项，含动态
+    {
+        const int expect[] = { 0, 1, 2, 3, 4, k_dlssg_dynamic_mode_value };
+        check_combo(build_dlssg_mode_combo(0, false), expect, k_dlssg_mode_combo_max_count, __LINE__);
+        check_combo(build_dlssg_mode_combo(0, true), expect, k_dlssg_mode_combo_max_count, __LINE__);
+        check_combo(build_dlssg_mode_combo(-1, false), expect, k_dlssg_mode_combo_max_count, __LINE__);
+    }
+    // max_gen=5 + 动态 → 2x/3x/4x/5x/6x/动态
+    {
+        const int expect[] = { 0, 1, 2, 3, 4, k_dlssg_dynamic_mode_value };
+        check_combo(build_dlssg_mode_combo(5, true), expect, k_dlssg_mode_combo_max_count, __LINE__);
+    }
+    // max_gen 越界（8）→ 钳制为 5 档
+    {
+        const int expect[] = { 0, 1, 2, 3, 4 };
+        check_combo(build_dlssg_mode_combo(8, false), expect, k_dlssg_fixed_mode_count, __LINE__);
+    }
+
+    // 索引 → 配置值：max_gen=3+动态 时选「动态」（索引 3）写回 5，而不是 3（5x）
+    {
+        const DlssgModeCombo c = build_dlssg_mode_combo(3, true);
+        CHECK(c.vals[3] == k_dlssg_dynamic_mode_value);
+    }
+    // 配置值 → 索引：g_cfg.mode=5 时能在 vals 中找到 index 3；未列出的值（如 6x=4）返回 -1
+    {
+        const DlssgModeCombo c = build_dlssg_mode_combo(3, true);
+        CHECK(dlssg_mode_combo_index_of(c, k_dlssg_dynamic_mode_value) == 3);
+        CHECK(dlssg_mode_combo_index_of(c, 0) == 0);
+        CHECK(dlssg_mode_combo_index_of(c, 2) == 2);
+        CHECK(dlssg_mode_combo_index_of(c, 4) == -1);
+        CHECK(dlssg_mode_combo_index_of(c, 99) == -1);
+    }
 }
 
 int main()
@@ -459,7 +549,9 @@ int main()
     test_low_latency_hot_switch();
     test_optiscaler_manages_dlssg_mode();
     test_ngx_dlssg_dynamic_fps_preservation();
+    test_closed_hotkey_poll_gate();
     test_frame_gen_backend_predicates();
+    test_dlssg_mode_combo_mapping();
 
     // 2026-12-27（DLSS-G 帧生成渲染预设）：OSD 脏态、重启提示、钳制与 INI 往返测试。
     {

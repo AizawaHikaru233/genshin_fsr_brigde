@@ -90,6 +90,20 @@ inline FpsCorner resolve_fps_corner(int cfg_corner, bool optiscaler_present) noe
     return optiscaler_present ? FpsCorner::TopRight : FpsCorner::TopLeft;
 }
 
+constexpr std::uint64_t k_closed_hotkey_poll_interval_ms = 30u;
+
+// 2026-12-28（OSD 关闭态热键轮询节流）：按时间间隔而非固定帧数门控轮询，
+// 避免 60 FPS/限帧下 16 帧 ≈ 267 ms 漏掉短按；时钟回绕、首次调用或间隔为 0 时放行。
+inline constexpr bool should_poll_closed_hotkey(
+    std::uint64_t now_ms,
+    std::uint64_t last_poll_ms,
+    std::uint64_t interval_ms = k_closed_hotkey_poll_interval_ms) noexcept
+{
+    if (interval_ms == 0u || last_poll_ms == 0u || now_ms < last_poll_ms)
+        return true;
+    return (now_ms - last_poll_ms) >= interval_ms;
+}
+
 // ---- 120 帧环形 FPS / 帧时间 / 1% Low 统计 ----
 
 class FpsTracker
@@ -762,18 +776,61 @@ inline constexpr bool dlssg_mode_combo_visible(bool fg_backend_dlssg,
     return fg_backend_dlssg || (fb_frame_gen_backend == k_frame_gen_backend_auto && fg_is_streamline);
 }
 
-// DLSS-G 固定倍率档位数（2x/3x/4x/5x/6x），与 BridgeOsd.cpp 里 dlssg_items 的固定档位一一对应；
-// 单一来源是为了 dlssg_items 增减档位时下方 clamp 不至于静默腐烂。
+// DLSS-G 固定倍率档位数（2x/3x/4x/5x/6x），与 NgxDlssgMode 的 0..4 一一对应；
+// 单一来源是为了档位增减时下方 clamp 不至于静默腐烂。
 inline constexpr int k_dlssg_fixed_mode_count = 5;
+// NgxDlssgMode 的「动态」取值（0=2x,1=3x,2=4x,3=5x,4=6x,5=dynamic），与 EditableConfig::ngx_dlssg_mode 注释一致。
+inline constexpr int k_dlssg_dynamic_mode_value = 5;
+// 下拉框最大项数：全部固定档位 + 动态。
+inline constexpr int k_dlssg_mode_combo_max_count = k_dlssg_fixed_mode_count + 1;
 
+// DLSS-G 倍率下拉框的「显示索引 → 配置值」映射。
+//
 // 2026-12-28（按真实能力展示倍率）：只列出运行期探测到的档位，避免用户选到硬件不支持的倍率后被
 // resolve_effective_mfg 静默钳制。未探测（max_gen<=0）时保持原版 6 项，不改变现网行为。
-inline constexpr int dlssg_mode_combo_count(int dlssg_max_gen, bool dlssg_dynamic_supported) noexcept
+//
+// 为什么用并行的 vals[] 而不是直接把显示索引写回配置：当 max_gen<5 且支持动态时，列表是
+// 「2x..(max_gen+1)x + 动态」，动态项的显示索引（如 max_gen=3 时为 3）不等于其配置值 5；
+// 若把索引直接写回 NgxDlssgMode，「动态」会被存成 5x。所以显示索引必须经 vals[] 转译。
+struct DlssgModeCombo
 {
-    if (dlssg_max_gen <= 0)
-        return k_dlssg_fixed_mode_count + 1;
-    // 项数 = 固定倍率数（2x..(max_gen+1)x，最多 k_dlssg_fixed_mode_count 个）+ 可选 dynamic。
-    return std::clamp(dlssg_max_gen, 1, k_dlssg_fixed_mode_count) + (dlssg_dynamic_supported ? 1 : 0);
+    int count = 0;                                      // 有效项数
+    std::array<int, k_dlssg_mode_combo_max_count> vals {}; // 显示索引 → 配置值（NgxDlssgMode）
+};
+
+// 构造映射：
+//   固定档位数 fixed_count：max_gen<=0 视为未探测 → 全部 k_dlssg_fixed_mode_count 档；否则 clamp(max_gen,1,5)
+//   依次追加 val=0..fixed_count-1（label 由调用方按 val 生成 "2x".."(fixed_count+1)x"）
+//   若未探测或支持动态，再追加 val=k_dlssg_dynamic_mode_value（label 为「动态」/「Dynamic」）
+inline constexpr DlssgModeCombo build_dlssg_mode_combo(int dlssg_max_gen,
+                                                       bool dlssg_dynamic_supported) noexcept
+{
+    DlssgModeCombo out {};
+    const int fixed_count = (dlssg_max_gen <= 0)
+                                ? k_dlssg_fixed_mode_count
+                                : std::clamp(dlssg_max_gen, 1, k_dlssg_fixed_mode_count);
+    for (int i = 0; i < fixed_count; ++i)
+    {
+        out.vals[static_cast<std::size_t>(i)] = i;
+        ++out.count;
+    }
+    if (dlssg_max_gen <= 0 || dlssg_dynamic_supported)
+    {
+        out.vals[static_cast<std::size_t>(out.count)] = k_dlssg_dynamic_mode_value;
+        ++out.count;
+    }
+    return out;
+}
+
+// 在映射中查找配置值对应的显示索引；未命中返回 -1（调用方只钳制局部显示下标，严禁改 g_cfg）。
+inline constexpr int dlssg_mode_combo_index_of(const DlssgModeCombo &combo, int mode_value) noexcept
+{
+    for (int i = 0; i < combo.count; ++i)
+    {
+        if (combo.vals[static_cast<std::size_t>(i)] == mode_value)
+            return i;
+    }
+    return -1;
 }
 
 // 生成 INI 编辑列表：

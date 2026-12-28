@@ -53,6 +53,7 @@ using bridge_osd_logic::compute_initial_panel_rect;
 using bridge_osd_logic::has_any_changes;
 using bridge_osd_logic::has_restart_changes;
 using bridge_osd_logic::resolve_fps_corner;
+using bridge_osd_logic::should_poll_closed_hotkey;
 using bridge_osd_logic::update_ini_text;
 using Microsoft::WRL::ComPtr;
 
@@ -95,7 +96,7 @@ HWND g_imgui_hwnd = nullptr;
 std::atomic<WNDPROC> g_orig_wndproc { nullptr };
 bool g_subclassed = false;
 std::atomic<HWND> g_subclassed_hwnd { nullptr };
-std::atomic<std::uint32_t> g_swapchain_closed_poll_div { 0u };
+std::atomic<std::uint64_t> g_closed_hotkey_last_poll_ms { 0u };
 
 ImGuiContext *g_imgui_ctx = nullptr;
 bool g_need_initial_place = true;
@@ -108,7 +109,7 @@ std::uint32_t g_last_dh = 0;
 Rect g_last_panel_rect {};
 Rect g_last_fps_rect {};
 
-bool g_hotkey_prev = false;
+std::atomic_bool g_hotkey_prev { false };
 double g_last_toggle_ms = -1000.0;
 std::uint64_t g_qpc_freq = 0;
 std::uint64_t g_last_qpc = 0;
@@ -970,6 +971,8 @@ LRESULT CALLBACK osd_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         {
             {
                 std::lock_guard lock(g_mutex);
+                // 2026-12-28：无论防抖是否放行都同步记录按下态，避免按住越过防抖期后被轮询延迟触发。
+                g_hotkey_prev.store(true, std::memory_order_release);
                 const double now = now_ms();
                 if (now - g_last_toggle_ms >= k_toggle_debounce_ms)
                     set_menu_visible_locked(!g_menu_visible.load(std::memory_order_acquire));
@@ -1071,7 +1074,27 @@ LRESULT CALLBACK osd_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 // ---- 帧计时与热键兜底轮询 ----
 
-void poll_hotkey_and_tick_locked()
+// 2026-12-28（OSD 关闭态热键轮询修复）：统一 D3D11/D3D12 关闭态的无锁预检，
+// 以 GetTickCount64() + 单次 CAS 按约 30 ms 采样 win32u!NtUserGetAsyncKeyState；
+// 稳态（down == prev）零锁零原子写，仅在边沿变化时返回 true 交由持锁路径处理。
+bool closed_state_hotkey_needs_lock(bool &out_down) noexcept
+{
+    const std::uint64_t now = GetTickCount64();
+    std::uint64_t last = g_closed_hotkey_last_poll_ms.load(std::memory_order_relaxed);
+    if (!should_poll_closed_hotkey(now, last))
+        return false;
+    if (!g_closed_hotkey_last_poll_ms.compare_exchange_strong(
+            last, now, std::memory_order_acq_rel, std::memory_order_relaxed))
+        return false;
+    const bool down = (read_async_key_state_raw(k_hotkey_vk) & 0x8000) != 0;
+    const bool prev = g_hotkey_prev.load(std::memory_order_acquire);
+    if (down == prev)
+        return false;
+    out_down = down;
+    return true;
+}
+
+void poll_hotkey_and_tick_locked(bool prechecked_down = false)
 {
     if (!g_enabled_fast.load(std::memory_order_acquire))
         return;
@@ -1081,20 +1104,20 @@ void poll_hotkey_and_tick_locked()
     {
         if (g_menu_visible.load(std::memory_order_acquire))
             set_menu_visible_locked(false);
-        g_hotkey_prev = false;
+        g_hotkey_prev.store(false, std::memory_order_release);
         g_last_qpc = 0;
         return;
     }
 
     // 轮询兜底：即便某些输入管线未走 WM_KEYDOWN 或被 OptiScaler OptiInput 拦截 user32，Insert 仍可稳定呼出/关闭
-    const bool down = (read_async_key_state_raw(k_hotkey_vk) & 0x8000) != 0;
-    if (down && !g_hotkey_prev)
+    const bool down = prechecked_down || ((read_async_key_state_raw(k_hotkey_vk) & 0x8000) != 0);
+    if (down && !g_hotkey_prev.load(std::memory_order_acquire))
     {
         const double now = now_ms();
         if (now - g_last_toggle_ms >= k_toggle_debounce_ms)
             set_menu_visible_locked(!g_menu_visible.load(std::memory_order_acquire));
     }
-    g_hotkey_prev = down;
+    g_hotkey_prev.store(down, std::memory_order_release);
 
     // 帧时间采样（仅菜单或 FPS 浮窗可见时记录，避免后台无用计算）
     if (g_menu_visible.load(std::memory_order_acquire) ||
@@ -1256,24 +1279,41 @@ void draw_single_page_body()
         const bool lock_dlssg_mode = g_rt.optiscaler_present && g_rt.optiscaler_fg_takeover;
         if (lock_dlssg_mode)
             ImGui::BeginDisabled(true);
-        // 2026-12-28：只列出运行期探测到的档位；未探测时保持 6 项。"dynamic" 走 tr() 以便英文界面显示 Dynamic。
-        const int dlssg_item_count =
-            bridge_osd_logic::dlssg_mode_combo_count(g_rt.dlssg_max_gen, g_rt.dlssg_dynamic_supported);
-        const char *dlssg_items[] = { "2x", "3x", "4x", "5x", "6x", tr("动态", "Dynamic") };
-        static_assert(sizeof(dlssg_items) / sizeof(dlssg_items[0]) ==
-                          bridge_osd_logic::k_dlssg_fixed_mode_count + 1,
-                      "dlssg_items must have k_dlssg_fixed_mode_count fixed entries plus dynamic");
-        // 若当前配置值 >= 项数（如 INI 写 6x 但硬件仅探测到 4x），绘制期不得改写 g_cfg，
-        // 改为钳制局部 idx 仅用于显示；写回只以 Combo 返回 true（用户交互）为唯一门，
-        // 不能用「局部 idx != g_cfg」判断——否则首帧 clamp 就会把 5(dynamic) 静默改成 0(2x)。
-        int dlssg_idx = std::clamp(g_cfg.ngx_dlssg_mode, 0, dlssg_item_count - 1);
+        // 2026-12-28（倍率下拉错位修复）：只列出运行期探测到的档位；未探测时保持原版 6 项。
+        // 用并行的 labels[]/vals[] 而不是单个 items[]：max_gen<5 且支持动态时列表是「2x..(max_gen+1)x + 动态」，
+        // 动态项的显示索引不等于其配置值 5，写回必须经 vals[] 转译（见 build_dlssg_mode_combo 注释）。
+        const bridge_osd_logic::DlssgModeCombo dlssg_combo =
+            bridge_osd_logic::build_dlssg_mode_combo(g_rt.dlssg_max_gen, g_rt.dlssg_dynamic_supported);
+        static_assert(bridge_osd_logic::k_dlssg_mode_combo_max_count == 6,
+                      "labels buffer must hold every combo entry");
+        char dlssg_labels[bridge_osd_logic::k_dlssg_mode_combo_max_count][8] {};
+        const char *dlssg_label_ptrs[bridge_osd_logic::k_dlssg_mode_combo_max_count] = {};
+        for (int i = 0; i < dlssg_combo.count; ++i)
+        {
+            const int val = dlssg_combo.vals[static_cast<std::size_t>(i)];
+            if (val == bridge_osd_logic::k_dlssg_dynamic_mode_value)
+            {
+                // 「动态」走 tr() 以便英文界面显示 Dynamic；固定档位 label 为纯 ASCII 无需翻译。
+                std::snprintf(dlssg_labels[i], sizeof(dlssg_labels[i]), "%s", tr("动态", "Dynamic"));
+            }
+            else
+            {
+                std::snprintf(dlssg_labels[i], sizeof(dlssg_labels[i]), "%dx", val + 2);
+            }
+            dlssg_label_ptrs[i] = dlssg_labels[i];
+        }
+        // 显示期：按 vals[] 找当前配置值；未命中（如 INI 写 6x 但硬件仅探测到 4x）只钳制局部显示下标，
+        // 严禁改 g_cfg；写回只以 Combo 返回 true（用户交互）为唯一门。
+        int dlssg_idx = bridge_osd_logic::dlssg_mode_combo_index_of(dlssg_combo, g_cfg.ngx_dlssg_mode);
+        if (dlssg_idx < 0)
+            dlssg_idx = std::clamp(g_cfg.ngx_dlssg_mode, 0, dlssg_combo.count - 1);
         ImGui::SetNextItemWidth(combo_w);
         if (ImGui::Combo(g_rt.fg_is_streamline ? tr("DLSS-G 倍率", "DLSS-G Mode")
                                                : tr("DLSS-G 倍率 (重启)", "DLSS-G Mode (Restart)"),
-                         &dlssg_idx, dlssg_items, dlssg_item_count) &&
-            dlssg_idx >= 0 && dlssg_idx < dlssg_item_count)
+                         &dlssg_idx, dlssg_label_ptrs, dlssg_combo.count) &&
+            dlssg_idx >= 0 && dlssg_idx < dlssg_combo.count)
         {
-            g_cfg.ngx_dlssg_mode = dlssg_idx;
+            g_cfg.ngx_dlssg_mode = dlssg_combo.vals[static_cast<std::size_t>(dlssg_idx)];
         }
         help_tooltip("Streamline DLSS-G 激活时可热切；回落 FFX FSR-FG 时固定 2x。",
                      "Hot-switchable while Streamline DLSS-G is active; fixed 2x on FFX FSR-FG fallback.");
@@ -1538,6 +1578,12 @@ void draw_single_page_body()
                         &g_cfg.ffx_fg_direct_dispatch);
         help_tooltip("绕过 FFX 交换链，以 NO_SWAPCHAIN_CONTEXT_NOTIFY 直接派发插帧并做半帧节拍；关闭 FG 时零残留直通。",
                      "Bypass FFX SwapChain with NO_SWAPCHAIN_CONTEXT_NOTIFY direct dispatch + half-frame pacing; zero-residue FG off.");
+    }
+
+    // 2026-12-28：Anti-Lag 2 限帧作用于 FFX 交换链整体（超分为 FFX 时即便帧生成走 DLSS-G 也要能调），
+    // 故按「超分为 FFX 或帧生成后端为 FFX FG」显示；仍在 opti_takeover 禁用区间内。
+    if (is_native || fg_backend_native)
+    {
         ImGui::SetNextItemWidth(combo_w);
         ImGui::SliderInt(tr("Anti-Lag 2 限帧", "Anti-Lag 2 Max FPS"),
                          &g_cfg.ffx_antilag2_max_fps, 0, 360,
@@ -2298,28 +2344,22 @@ void render_on_target_impl(ID3D11DeviceContext *ctx,
         g_detached.load(std::memory_order_acquire))
         return;
 
-    // 2026-12-25（热路径归零）：OSD 与 FPS 浮窗均关闭时，15/16 帧零锁零系统调用直接返回；
-    // 每 16 帧仅在未持锁下做 1 次 GetAsyncKeyState 兜底（WM_KEYDOWN 仍 0ms 响应），
-    // 消除每帧 g_mutex + GetForegroundWindow + GetAsyncKeyState 开销。
+    // 2026-12-28（热路径关闭态时间节流）：OSD 与 FPS 浮窗均关闭时，大多数帧仅读 GetTickCount64() + 原子值早退；
+    // 约每 30 ms 无锁采样一次 NtUserGetAsyncKeyState（绕过 OptiScaler 钩子），仅边沿变化时加锁
+    // （WM_KEYDOWN 仍 0 ms 响应），消除每帧 g_mutex + GetForegroundWindow + 系统调用开销。
+    bool prechecked_down = false;
     if (!g_menu_visible.load(std::memory_order_acquire) &&
         !g_show_fps.load(std::memory_order_acquire))
     {
         if (already_polled)
             return;
-        static std::atomic<std::uint32_t> s_closed_poll_tick { 0 };
-        if ((s_closed_poll_tick.fetch_add(1u, std::memory_order_relaxed) & 15u) != 0u)
+        if (!closed_state_hotkey_needs_lock(prechecked_down))
             return;
-        const bool down = (GetAsyncKeyState(k_hotkey_vk) & 0x8000) != 0;
-        if (!down)
-        {
-            g_hotkey_prev = false;
-            return;
-        }
     }
 
     std::lock_guard lock(g_mutex);
     if (!already_polled)
-        poll_hotkey_and_tick_locked();
+        poll_hotkey_and_tick_locked(prechecked_down);
 
     const bool menu_open = g_menu_visible.load(std::memory_order_acquire);
     const bool fps_open = g_show_fps.load(std::memory_order_acquire);
@@ -2601,15 +2641,16 @@ void render_on_swapchain(IDXGISwapChain *swapchain, bool is_hdr10) noexcept
         swapchain == nullptr)
         return;
 
-    // 2026-12-26（纯 D3D11 关闭态 15/16 帧零锁早退，修复实测 FbOsd=1→0 +13.7 FPS 落差）：
-    // 菜单与 FPS 浮窗均关闭时，仅每 16 帧轮询一次热键兜底（WM_KEYDOWN 仍由 osd_wndproc 实时响应），
-    // 避免每帧取 g_mutex + GetForegroundWindow + GetAsyncKeyState 核态输入队列锁。
+    // 2026-12-28（纯 D3D11 关闭态约 30 ms 无锁预检）：菜单与 FPS 浮窗均关闭时，
+    // 按时间门控采样 NtUserGetAsyncKeyState（绕过 OptiScaler 钩子，WM_KEYDOWN 仍实时响应）；
+    // 稳态零锁零原子写，仅在按键边沿变化时取 g_mutex 交由 poll_hotkey_and_tick_locked 处理。
     if (!should_render())
     {
-        if ((g_swapchain_closed_poll_div.fetch_add(1u, std::memory_order_relaxed) & 15u) != 0u)
+        bool prechecked_down = false;
+        if (!closed_state_hotkey_needs_lock(prechecked_down))
             return;
         std::lock_guard lock(g_mutex);
-        poll_hotkey_and_tick_locked();
+        poll_hotkey_and_tick_locked(prechecked_down);
         if (!should_render())
             return;
     }
