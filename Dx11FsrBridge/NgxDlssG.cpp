@@ -31,6 +31,7 @@
 #include "sl_result.h"
 
 #include <atomic>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -46,6 +47,7 @@
 #include "MvPrecisionUpgrade.h"
 #include "Ngx12Backend.h"
 #include "NgxBackend.h"
+#include "midpoint_fix.h"
 // 2026-12-20（Stage B）：on_upscale_submit(const void *input, ...) 由桥主文件传入
 // &sdk_in（类型为 ffx::FrameInput）。FfxBackend.h 是既有头，仅用于读取 POD 字段
 // （jitter / 尺寸 / motion scale / 相机参数 / reset）。
@@ -1213,6 +1215,198 @@ void log_msg(int level, const std::string &msg) noexcept
         LOG_INFO(blog::cat::fg, msg);
 }
 
+std::atomic<bool> g_mfg_unlock_enabled { false };
+
+// ============================================================================
+// 2026-12-21：RTX 40 DLSS-G 多帧门闸补丁（移植自 dashdogy/MFG-Unlocker，MIT）
+//   DLSS-G 310.7+ 的 provider（nvngx_dlssg.dll）里有一段 count/index gate：
+//   numFramesToGenerate > 1 会被拒绝（报 DLSS-G supported numFramesToGenerateMax (1)）。
+//   MFG-Unlocker 的 ngx_mfg_gate.h 用 2 字节补丁把 0F 84 (je) 改成 EB 04 (jmp +4)，
+//   跳过失败分支直接落到 mov esi,5（即上限 5 → 6X）。
+//   只对已加载的 nvngx_dlssg.dll 做；全镜像必须恰好 1 个命中。
+// ============================================================================
+namespace mfg_gate
+{
+inline constexpr std::array<std::uint8_t, 13> kPattern{
+    0x84, 0xd2, 0x0f, 0x84, 0x03, 0x01, 0x00, 0x00, 0xbe, 0x05, 0x00, 0x00, 0x00};
+inline constexpr std::uint8_t kOriginal[2]{0x0f, 0x84};
+inline constexpr std::uint8_t kReplacement[2]{0xeb, 0x04};
+
+inline std::uint8_t *find_site(HMODULE module) noexcept
+{
+    if (module == nullptr)
+        return nullptr;
+    const auto *base = reinterpret_cast<const std::uint8_t *>(module);
+    const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x100000)
+        return nullptr;
+    const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+        nt->FileHeader.NumberOfSections > 96)
+        return nullptr;
+    const std::size_t image_bytes = nt->OptionalHeader.SizeOfImage;
+    auto valid = [image_bytes](std::size_t rva, std::size_t size) {
+        return rva < image_bytes && size <= image_bytes - rva;
+    };
+    std::uint8_t *found = nullptr;
+    std::size_t matches = 0;
+    const auto *section = IMAGE_FIRST_SECTION(nt);
+    for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section)
+    {
+        if (!(section->Characteristics & IMAGE_SCN_MEM_EXECUTE) ||
+            section->VirtualAddress >= image_bytes)
+            continue;
+        const std::size_t size = (std::min)(
+            image_bytes - section->VirtualAddress,
+            std::size_t((std::max)(section->Misc.VirtualSize, section->SizeOfRawData)));
+        const auto *begin = base + section->VirtualAddress;
+        for (std::size_t off = 0; off + kPattern.size() <= size; ++off)
+        {
+            if (memcmp(begin + off, kPattern.data(), kPattern.size()) != 0)
+                continue;
+            if (++matches != 1)
+                return nullptr; // 歧义：一个都不打
+            auto *p = const_cast<std::uint8_t *>(begin + off);
+            const std::size_t rva = static_cast<std::size_t>(p - base);
+            std::int32_t disp = 0;
+            memcpy(&disp, p + 4, sizeof(disp));
+            const std::size_t target = rva + 8u + static_cast<std::size_t>(disp);
+            constexpr std::uint8_t kCountOne[]{0x41, 0x83, 0xf8, 0x01};
+            DWORD64 image_base = 0;
+            const auto *fn = RtlLookupFunctionEntry(
+                reinterpret_cast<DWORD64>(p), &image_base, nullptr);
+            if ((reinterpret_cast<std::uintptr_t>(p + 2) & 1u) != 0 ||
+                !valid(target, sizeof(kCountOne)) ||
+                memcmp(base + target, kCountOne, sizeof(kCountOne)) != 0 ||
+                fn == nullptr || image_base != reinterpret_cast<DWORD64>(module) ||
+                fn->BeginAddress > rva || fn->EndAddress <= target + sizeof(kCountOne) ||
+                !valid(fn->BeginAddress, fn->EndAddress - fn->BeginAddress))
+                return nullptr;
+            found = p;
+        }
+    }
+    return matches == 1 ? found : nullptr;
+}
+
+inline bool patch(HMODULE module) noexcept
+{
+    std::uint8_t *site = find_site(module);
+    if (site == nullptr)
+        return false;
+    if (memcmp(site + 2, kReplacement, 2) == 0)
+        return true; // 已打过
+    if (memcmp(site + 2, kOriginal, 2) != 0)
+        return false;
+    DWORD old_protect = 0;
+    if (!VirtualProtect(site + 2, 2, PAGE_EXECUTE_READWRITE, &old_protect))
+        return false;
+    memcpy(site + 2, kReplacement, 2);
+    FlushInstructionCache(GetCurrentProcess(), site + 2, 2);
+    DWORD ignored = 0;
+    VirtualProtect(site + 2, 2, old_protect, &ignored);
+    return memcmp(site + 2, kReplacement, 2) == 0;
+}
+
+// 2026-12-21：sl.dlss_g.dll（Streamline DLSS-G wrapper）的“1/3/5 编制上限” clamp。
+// MFG-Unlocker universal_wrapper_profile.h：BA <max> 3B CA 0F 42 D1（cmovb，把请求值钳到
+// compiled maximum）——Ada 上改成 90 90 90（NOP）。不 NOP 时 slSetData 仍会报
+// "numFramesToGenerate (3) greater than DLSS-G supported numFramesToGenerateMax (1)"。
+inline bool wrapper_matches(const std::uint8_t *c, std::size_t avail) noexcept
+{
+    if (c == nullptr || avail < 10 || c[0] != 0xBA)
+        return false;
+    std::uint32_t maximum = 0;
+    memcpy(&maximum, c + 1, 4);
+    if (maximum != 1u && maximum != 3u && maximum != 5u)
+        return false;
+    if (c[5] != 0x3B || c[6] != 0xCA)
+        return false;
+    return (c[7] == 0x0F && c[8] == 0x42 && c[9] == 0xD1) ||
+           (c[7] == 0x90 && c[8] == 0x90 && c[9] == 0x90);
+}
+
+inline int patch_wrapper_max(HMODULE module) noexcept // 0=fail,1=patched,2=already
+{
+    if (module == nullptr)
+        return 0;
+    const auto *base = reinterpret_cast<const std::uint8_t *>(module);
+    const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x100000)
+        return 0;
+    const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+        return 0;
+    std::uint8_t *match = nullptr;
+    std::size_t count = 0;
+    const auto *section = IMAGE_FIRST_SECTION(nt);
+    for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section)
+    {
+        if ((section->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0 ||
+            section->VirtualAddress >= nt->OptionalHeader.SizeOfImage)
+            continue;
+        auto *begin = const_cast<std::uint8_t *>(base + section->VirtualAddress);
+        const std::size_t size = (std::min)(
+            std::size_t(nt->OptionalHeader.SizeOfImage - section->VirtualAddress),
+            std::size_t((std::max)(section->Misc.VirtualSize, section->SizeOfRawData)));
+        for (std::size_t off = 0; off + 10u <= size; ++off)
+        {
+            if (!wrapper_matches(begin + off, size - off))
+                continue;
+            match = begin + off;
+            ++count;
+        }
+    }
+    if (count != 1 || match == nullptr)
+        return 0;
+    if (match[7] == 0x90 && match[8] == 0x90 && match[9] == 0x90)
+        return 2;
+    DWORD old_protect = 0;
+    if (!VirtualProtect(match + 7, 3, PAGE_EXECUTE_READWRITE, &old_protect))
+        return 0;
+    match[7] = 0x90; match[8] = 0x90; match[9] = 0x90;
+    FlushInstructionCache(GetCurrentProcess(), match + 7, 3);
+    DWORD ignored = 0;
+    VirtualProtect(match + 7, 3, old_protect, &ignored);
+    return 1;
+}
+} // namespace mfg_gate
+
+// 每帧入口可反复调用：未成功前重试（模块可能还没被 Streamline 加载）。
+void maybe_patch_dlssg_mfg_gate() noexcept
+{
+    if (!g_mfg_unlock_enabled.load(std::memory_order_acquire))
+        return;
+    static std::atomic<int> s_state{0}; // 0=未处理 1=已成功 2=已放弃
+    if (s_state.load(std::memory_order_acquire) != 0)
+        return;
+    // 2026-12-27：MFGUnlock 打开就立即解锁，不再要求当前配置已 >2x。
+    // （否则 2x 配置下 gate 不打 → 能力探测 max_gen=1 → 倍率行永远不出现，死锁。）
+    HMODULE mod = GetModuleHandleW(L"nvngx_dlssg.dll");
+    if (mod == nullptr)
+        return;
+    if (mfg_gate::patch(mod))
+    {
+        s_state.store(1, std::memory_order_release);
+        log_msg(3, "ngx_dlssg mfg_gate patched (RTX40 MFG unlock)");
+    }
+    else if (mfg_gate::find_site(mod) == nullptr)
+    {
+        // 找不到门闸：可能是 RTX50 原生支持或不支持的 provider 版本 → 只记一次。
+        s_state.store(2, std::memory_order_release);
+        log_msg(2, "ngx_dlssg mfg_gate site_not_found");
+    }
+    // sl.dlss_g.dll 的 wrapper 上限 clamp：与 provider gate 配套，必须都打。
+    if (HMODULE wrapper = GetModuleHandleW(L"sl.dlss_g.dll"))
+    {
+        const int w = mfg_gate::patch_wrapper_max(wrapper);
+        if (w == 1)
+            log_msg(3, "ngx_dlssg mfg_wrapper patched (Streamline maximum -> 5)");
+        else if (w == 0)
+            log_msg(2, "ngx_dlssg mfg_wrapper site_not_found");
+    }
+}
+
 #define NGX_DLSSG_LOG_ONCE(lvl, tag, expr) \
     do \
     { \
@@ -2366,6 +2560,9 @@ void init_streamline_once()
     g_sl_loaded.store(true, std::memory_order_release);
     log_msg(2, "ngx_dlssg sl_init ok app_id=" + std::to_string(kDefaultNgxAppId) +
                  " plugin_dirs=" + std::to_string(g_plugin_dir_ptrs.size()));
+    // 2026-12-23：slInit 返回时 sl.dlss_g.dll / nvngx_dlssg.dll 已加载 —— 立刻打 MFG 门闸/wrapper
+    // 上限补丁（必须在首次 slDLSSGGetState 能力探测之前，否则 max_gen 会先被缓存成 1）。
+    maybe_patch_dlssg_mfg_gate();
 }
 
 bool ensure_streamline_loaded()
@@ -6881,6 +7078,39 @@ void clear_dlssg_transient_frame_state_unlocked() noexcept
 
 } // namespace
 
+// 2026-12-27（3.0 GUI）：MFGUnlock 开关。关闭时还原 3.0 原版行为（2x 上限），
+// 打开时启用 RTX 40 的 count/index gate + Ada temporal correction（midpoint fix），
+// 并清掉之前按 2x 探测到的能力缓存，下一帧重新探测 max_gen。
+void set_mfg_unlock_enabled(bool enabled) noexcept
+{
+    const bool prev = g_mfg_unlock_enabled.exchange(enabled, std::memory_order_acq_rel);
+    if (prev == enabled)
+        return;
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        g_mfg_caps = MfgCapabilities {};
+        g_mfg_probe_attempted_this_swapchain = false;
+        g_mfg_adjust_logged_this_swapchain = false;
+        g_caps_logged_this_swapchain = false;
+        invalidate_dlssg_opts_locked();
+    }
+    if (enabled)
+        maybe_patch_dlssg_mfg_gate();
+}
+
+std::uint32_t mfg_max_frames_to_generate() noexcept
+{
+    std::lock_guard<std::mutex> lock(g_control_mutex);
+    return g_mfg_caps.probed ? g_mfg_caps.max_frames_to_generate : 0u;
+}
+
+bool mfg_dynamic_supported() noexcept
+{
+    std::lock_guard<std::mutex> lock(g_control_mutex);
+    return g_mfg_caps.probed && g_mfg_caps.dynamic_mfg_supported;
+}
+
+
 // ============================================================================
 // 运行期公开接口
 // ============================================================================
@@ -7269,6 +7499,9 @@ bool init_streamline_swapchain(void *native_factory, void *native_d12, const voi
         g_applied_reflex_boost.store(false, std::memory_order_release);
         g_pcl_ping_msg.store(0u, std::memory_order_release);
         g_pcl_ping_pending.store(false, std::memory_order_release);
+        // 2026-12-24：Ada temporal correction（MFG-Unlocker midpoint fix）。
+        // RTX 40 上要真出 3x-6x 除了 count/index gate 还需要重写 provider 的 slot-9 temporal program。
+        (void)midpoint_fix::ObserveD3D12Device(native_d12);
         // 2026-12-21（P5）：D3D 设备重绑 → 选项缓存与采样门控全量失效（不持叶子锁）。
         {
             std::lock_guard<std::mutex> lock(g_control_mutex);
@@ -7288,6 +7521,13 @@ bool init_streamline_swapchain(void *native_factory, void *native_d12, const voi
         (void)apply_sl_reflex_options(boost, "reflex_opts");
         configure_sl_pcl_ping();
         g_sl_features_ready.store(true, std::memory_order_release);
+        if (HMODULE mfd = GetModuleHandleW(L"nvngx_dlssg.dll"))
+        {
+            const bool mf_ok = midpoint_fix::PatchProvider(mfd, nullptr);
+            log_msg(mf_ok ? 3 : 2,
+                    std::string("ngx_dlssg midpoint_fix ") + (mf_ok ? "ready" : "not_ready") +
+                        " code=" + std::to_string(midpoint_fix::FailureCode()));
+        }
     }
 
     // 1) 升级 D3D12 设备 → 代理设备；同指针时 slUpgradeInterface 不新增引用，需 AddRef 取得所有权。
@@ -7540,6 +7780,8 @@ void on_upscale_submit(const void *input, void *context) noexcept
         g_did_cloth_repair_this_frame.store(false, std::memory_order_release);
         return;
     }
+
+    maybe_patch_dlssg_mfg_gate();
 
     // 1) 2026-12-21（P6）：优先消费同帧 on_post_dispatch_pre_overlay 暂存的池快照；
     //    只有未命中或 epoch/exporter_user 错配时才回退调用 exporter。
@@ -9786,7 +10028,9 @@ void on_present_pre(void *proxy_swapchain) noexcept
         bool probe_log_caps = false;
         bool probe_failed = false;
         sl::Result probe_fail_res = sl::Result::eOk;
-        if (!mfg_caps_snap.probed && !probe_attempted && mfg_needs_capability_probe(mfg_cfg) &&
+        // 2026-12-27：GUI 的 DLSS-G 倍率选项要按运行期真实能力（numFramesToGenerateMax /
+        // bIsDynamicMFGSupported）显示，不再跟随 MFGUnlock 开关 → 每交换链固定探一次。
+        if (!mfg_caps_snap.probed && !probe_attempted &&
             g_feature_fns.dlssg_get_state != nullptr)
         {
             sl::DLSSGState probe_st {};

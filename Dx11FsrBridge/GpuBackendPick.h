@@ -67,4 +67,18 @@ inline bool supports_dlss(std::uint32_t vendor_id, std::uint32_t device_id, cons
     return false;
 }
 
+
+// 2026-12-27：DLSS-G 官方只支持 RTX 40（Ada）与 RTX 50（Blackwell）。
+// RTX 20/30 等不支持 DLSS-G 的卡应在 UI 隐藏 DLSS-G、只保留 FFX FSR FG。
+inline bool supports_dlssg(std::uint32_t vendor_id, std::uint32_t device_id) noexcept
+{
+    if (vendor_id != 0x10DEu)
+        return false;
+    if (device_id >= 0x2600u && device_id <= 0x28FFu) // Ada (RTX 40)
+        return true;
+    if (device_id >= 0x2B00u && device_id <= 0x2FFFu) // Blackwell (RTX 50)
+        return true;
+    return false;
+}
+
 } // namespace gpu_pick

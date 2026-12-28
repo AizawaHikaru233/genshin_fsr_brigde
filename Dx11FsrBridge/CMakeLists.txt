@@ -250,7 +250,7 @@ endif()
 # 编译 NgxDlssG.cpp（动态 LoadLibrary 绑定，不链接任何 Streamline .lib）；头缺失只 STATUS 降级。
 if(DX11FSRBRIDGE_ENABLE_NGX AND DX11FSRBRIDGE_ENABLE_DLSSG)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/streamline/sl.h")
-        target_sources(Dx11FsrBridge PRIVATE NgxDlssG.cpp)
+        target_sources(Dx11FsrBridge PRIVATE NgxDlssG.cpp midpoint_fix.cpp dlssg_provider_policy.cpp)
         target_include_directories(Dx11FsrBridge PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/third_party/streamline")
         target_compile_definitions(Dx11FsrBridge PRIVATE DX11FSRBRIDGE_ENABLE_DLSSG=1)
@@ -387,6 +387,7 @@ target_link_libraries(Dx11FsrBridge PRIVATE
     #   D3DCOMPILER_47 / d3d12 —— 它们同样按搜索顺序解析。
     #   代价只是一条静态 import 表项（三个函数），用于读取模块自身的 .rc 版本资源。
     version
+    bcrypt
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/detours/detours.lib"
 )
 

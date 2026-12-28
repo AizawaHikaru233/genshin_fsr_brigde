@@ -500,6 +500,7 @@ struct EditableConfig
     bool fb_nameplate_hires = true;
     bool ffx_non_linear = false;
     bool fb_use_reactive_mask = false;
+    bool fb_mfg_unlock = false; // 2026-12-27：DLSS-G MFGUnlock（RTX 40 多帧解锁总开关）
     float fb_motion_scale = 1.0f;
     int ffx_antilag2_max_fps = 0;
     bool fb_osd_show_fps = false;
@@ -665,6 +666,7 @@ inline bool has_any_changes(const EditableConfig &saved, const EditableConfig &c
            saved.fb_nameplate_hires != cur.fb_nameplate_hires ||
            saved.ffx_non_linear != cur.ffx_non_linear ||
            saved.fb_use_reactive_mask != cur.fb_use_reactive_mask ||
+           saved.fb_mfg_unlock != cur.fb_mfg_unlock ||
            !float_near(saved.fb_motion_scale, cur.fb_motion_scale) ||
            saved.ffx_antilag2_max_fps != cur.ffx_antilag2_max_fps ||
            saved.fb_osd_show_fps != cur.fb_osd_show_fps ||
@@ -711,6 +713,15 @@ struct RuntimeSnapshot
     bool upscale_hot_toggleable = true;
     bool fg_hot_toggleable = false;
     bool fg_is_streamline = false;
+    std::uint32_t dlssg_max_gen = 0; // 0=未探测；slDLSSGGetState().numFramesToGenerateMax（1=仅 2x）
+    bool dlssg_dynamic_supported = false; // slDLSSGGetState().bIsDynamicMFGSupported
+    bool dlssg_gpu_supported = true; // 2026-12-27：显卡代际是否支持 DLSS-G（RTX 40/50）
+    bool dlss_upscale_supported = true; // 2026-12-27：是否支持 DLSS 超分（GTX 等不支持）
+    bool dlssg_native_mfg = false; // 2026-12-27：RTX 50 (Blackwell) 原生支持多帧生成 → 隐藏 MFGUnlock
+    bool antilag2_gpu_supported = false; // 2026-12-28：AMD RDNA1+/RX 5000 系起才支持 Anti-Lag 2
+    bool mfg_unlock_series_supported = false; // 2026-12-28：RTX 20/30/40 才显示解锁DLSS多帧生成
+    bool mfg_unlock_includes_dlssg = false; // 2026-12-28：RTX 20/30 文案用「解锁DLSSG以及多帧生成」
+    bool reflex_gpu_supported = false; // 2026-12-28：NVIDIA 显卡才支持 Reflex
     bool reflex_boost_hot_toggleable = false;
     bool optiscaler_present = false;
     bool optiscaler_fg_takeover = false;
@@ -828,6 +839,8 @@ inline std::vector<IniEdit> build_ini_edits(const EditableConfig &c,
         add(S, "FfxNonLinear", c.ffx_non_linear ? "1" : "0");
     if (baseline == nullptr || baseline->fb_use_reactive_mask != c.fb_use_reactive_mask)
         add(S, "FbUseReactiveMask", c.fb_use_reactive_mask ? "1" : "0");
+    if (baseline == nullptr || baseline->fb_mfg_unlock != c.fb_mfg_unlock)
+        add(S, "FbMfgUnlock", c.fb_mfg_unlock ? "1" : "0");
     if (baseline == nullptr || !float_near(baseline->fb_motion_scale, c.fb_motion_scale))
     {
         char fbuf[32] {};

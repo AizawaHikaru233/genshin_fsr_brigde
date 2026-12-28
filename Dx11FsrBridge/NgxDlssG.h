@@ -486,6 +486,7 @@ struct PrecheckInput
     bool enabled = false;
     bool backend_is_ngx = false;
     bool vendor_nvidia = false;
+    bool gpu_dlssg_supported = true; // 2026-12-27：显卡代际是否支持 DLSS-G（RTX 40/50）
     bool external_streamline = false;
     bool optiscaler_fg_enabled = false;
     bool optiscaler_fg_output_active = false;
@@ -507,6 +508,7 @@ enum class PrecheckReason : std::uint8_t
     OptiscalerFramerateLimit = 7,
     RuntimeMissing = 8,
     RuntimeVersionMismatch = 9,
+    GpuUnsupported = 10,
 };
 
 struct PrecheckDecision
@@ -534,6 +536,8 @@ inline PrecheckDecision decide_precheck(const PrecheckInput &in) noexcept
         return {false, PrecheckReason::NotNgxBackend};
     if (!in.vendor_nvidia && !in.optiscaler_fg_input_dlssg)
         return {false, PrecheckReason::NonNvidiaVendor};
+    if (in.vendor_nvidia && !in.gpu_dlssg_supported && !in.optiscaler_fg_input_dlssg)
+        return {false, PrecheckReason::GpuUnsupported};
     if (in.external_streamline)
         return {false, PrecheckReason::ExternalStreamline};
     if (!in.runtime_files_present)
@@ -567,6 +571,8 @@ inline const char *precheck_reason_token(PrecheckReason reason) noexcept
             return "runtime_missing";
         case PrecheckReason::RuntimeVersionMismatch:
             return "runtime_version_mismatch";
+        case PrecheckReason::GpuUnsupported:
+            return "gpu_unsupported";
         default:
             return "off";
     }
@@ -2727,6 +2733,11 @@ void set_mfg_config(const MfgConfig &cfg) noexcept;
 // 2026-12-27（DLSS-G 帧生成渲染预设）：启动期在 slInit 前设定（0=默认不挂钩，1=A，2=B，3=C）。
 void set_render_preset(int preset) noexcept;
 int render_preset() noexcept;
+// 2026-12-27（3.0 GUI MFGUnlock）：RTX 40 MFG 解锁总开关（gate + midpoint fix）。
+void set_mfg_unlock_enabled(bool enabled) noexcept;
+// 2026-12-27：GUI 判断用 —— 真实 DLSS-G 能力（未探测时 max=0；1=仅 2x）。
+std::uint32_t mfg_max_frames_to_generate() noexcept;
+bool mfg_dynamic_supported() noexcept;
 // 2026-12-26（DLSS-G 专属深度+运动矢量同步膨胀）：配置 NgxDlssgDilateMv（Off/Auto/Manual）。
 void set_dilate_mv_config(const DilateMvConfig &cfg) noexcept;
 DilateMvConfig dilate_mv_config() noexcept;

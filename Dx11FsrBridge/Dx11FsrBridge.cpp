@@ -277,6 +277,8 @@ struct Config
     bool fb_motion_vectors_jittered = false;
     bool fb_positive_motion_vector_scale = false;
     bool fb_use_reactive_mask = false;
+    // 2026-12-27（3.0 GUI）：DLSS-G MFGUnlock 总开关（RTX 40 多帧解锁）。
+    bool fb_mfg_unlock = false;
     std::uint32_t ffx_sharpness_percent = 0;
     // Phase 1：FSR2 5-PS 合成族跳过（默认关闭）。开启后在"上一次累积 pass 被桥成功替换"
     // 的前提下跳过 4 个 render-size 预处理 pass，消除双跑残余。见 FbFamilyTakeover.h。
@@ -1025,6 +1027,7 @@ std::atomic_uint32_t g_zc_out_mark_count { 0 }; // 累计标记次数；槽号 =
 constexpr std::uint32_t k_zc_vendor_nvidia = 0x10DEu;
 constexpr std::uint32_t k_zc_vendor_amd = 0x1002u;
 std::atomic_uint32_t g_adapter_vendor { 0 };        // 首个成功路由的适配器厂商；0=未知(fail-closed)
+std::atomic_uint32_t g_adapter_device_id { 0 };     // 2026-12-27：DLSS-G 代际判断（RTX 40/50）
 
 // 2026-12-25（Feat OSD v2）：记录最近超分渲染分辨率、当前交换链 HDR10 状态与运行期超分开关。
 static std::atomic<std::uint32_t> g_osd_render_w { 0 };
@@ -1480,10 +1483,137 @@ static bool fg_wants_ngx()
 #endif
 }
 
+static bool dlss_upscale_supported_now() noexcept; // defines below
+
+// 2026-12-27：DLSS-G 只支持 RTX 40/50（Ada/Blackwell）。
+// 2026-12-27：MFGUnlock 只给 RTX 卡（有 Tensor 的 RTX 产品）用；GTX 16/10 等非 RTX 一律不允许
+// 走 DLSS-G（UI 的 MFGUnlock 开关也隐藏）→ 回退 FFX FG。
+// 2026-12-27：RTX 50（Blackwell）原生有多帧生成，不需要也不显示 MFGUnlock。
+static bool dlssg_native_mfg_supported_now() noexcept
+{
+    return g_adapter_vendor.load(std::memory_order_relaxed) == 0x10DEu &&
+           g_adapter_device_id.load(std::memory_order_relaxed) >= 0x2B00u &&
+           g_adapter_device_id.load(std::memory_order_relaxed) <= 0x2FFFu;
+}
+
+static bool dlssg_gpu_supported_now() noexcept
+{
+    if (!dlss_upscale_supported_now())
+        return false;
+    // MFGUnlock 只给 RTX 卡用；RTX 上打开时允许尝试 DLSS-G（含 RTX 30 的解锁测试）。
+    // RTX 50 原生多帧，不走 MFGUnlock。
+    if (!dlssg_native_mfg_supported_now() && g_config.fb_mfg_unlock)
+        return true;
+    return gpu_pick::supports_dlssg(g_adapter_vendor.load(std::memory_order_relaxed),
+                                    g_adapter_device_id.load(std::memory_order_relaxed));
+}
+
+// 2026-12-28：MFGUnlock 选项的显卡系列范围 = RTX 20/30/40（20/30 无原生 DLSS-G，要靠解锁）。
+static bool mfg_unlock_series_supported_now() noexcept
+{
+    if (g_adapter_vendor.load(std::memory_order_relaxed) != 0x10DEu)
+        return false;
+    const std::uint32_t id = g_adapter_device_id.load(std::memory_order_relaxed);
+    return (id >= 0x1E00u && id <= 0x1FFFu) || // Turing RTX 20
+           (id >= 0x2180u && id <= 0x21FFu) || // Turing RTX 20 (TU116/117)
+           (id >= 0x2200u && id <= 0x25FFu) || // Ampere RTX 30
+           (id >= 0x2600u && id <= 0x28FFu);   // Ada RTX 40
+}
+
+// 2026-12-28：RTX 20/30 没有原生 DLSS-G，MFGUnlock 文案要写成「解锁DLSSG以及多帧生成」。
+static bool mfg_unlock_includes_dlssg_now() noexcept
+{
+    if (g_adapter_vendor.load(std::memory_order_relaxed) != 0x10DEu)
+        return false;
+    const std::uint32_t id = g_adapter_device_id.load(std::memory_order_relaxed);
+    return (id >= 0x1E00u && id <= 0x1FFFu) || // Turing RTX 20
+           (id >= 0x2180u && id <= 0x21FFu) || // Turing RTX 20 (TU116/117)
+           (id >= 0x2200u && id <= 0x25FFu);   // Ampere RTX 30
+}
+
+// 2026-12-27：DLSS 超分（NGX）能力判断（GTX 等不支持 DLSS 超分的卡为 false）。
+static bool dlss_upscale_supported_now() noexcept
+{
+    const RouteSnapshot *const route = g_route_snapshot.load(std::memory_order_acquire);
+    std::wstring wide_name;
+    if (route != nullptr)
+    {
+        wide_name.reserve(route->gpu_name.size());
+        for (const unsigned char c : route->gpu_name)
+            wide_name.push_back(static_cast<wchar_t>(c));
+    }
+    return gpu_pick::supports_dlss(g_adapter_vendor.load(std::memory_order_relaxed),
+                                   g_adapter_device_id.load(std::memory_order_relaxed),
+                                   wide_name.c_str());
+}
+
+// 2026-12-28：AMD Anti-Lag 2 官方硬件范围 = RDNA1 及以后（Radeon RX 5000 系起）。
+// 2026-12-28：NVIDIA Reflex 官方硬件范围 = GeForce GTX 900 系及以上（RTX 全系 + GTX 16/10/900）。
+static bool reflex_gpu_supported_now() noexcept
+{
+    if (g_adapter_vendor.load(std::memory_order_relaxed) != 0x10DEu)
+        return false;
+    const RouteSnapshot *const route = g_route_snapshot.load(std::memory_order_acquire);
+    if (route == nullptr)
+        return false;
+    const std::string &name = route->gpu_name;
+    if (name.find("RTX") != std::string::npos || name.find("rtx") != std::string::npos)
+        return true;
+    for (std::size_t i = 0; i + 3 < name.size(); ++i)
+    {
+        if ((name[i] == 'G' || name[i] == 'g') && (name[i + 1] == 'T' || name[i + 1] == 't') &&
+            (name[i + 2] == 'X' || name[i + 2] == 'x'))
+        {
+            std::size_t j = i + 3;
+            while (j < name.size() && name[j] == ' ') ++j;
+            unsigned long model = 0;
+            std::size_t digits = 0;
+            while (j < name.size() && name[j] >= '0' && name[j] <= '9' && digits < 4)
+            {
+                model = model * 10ul + static_cast<unsigned long>(name[j] - '0');
+                ++j; ++digits;
+            }
+            if (digits >= 3 && model >= 900ul)
+                return true;
+        }
+    }
+    return false;
+}
+
+static bool amd_antilag2_gpu_supported_now() noexcept
+{
+    if (g_adapter_vendor.load(std::memory_order_relaxed) != k_zc_vendor_amd)
+        return false;
+    const RouteSnapshot *const route = g_route_snapshot.load(std::memory_order_acquire);
+    if (route == nullptr)
+        return false;
+    const std::string &name = route->gpu_name;
+    for (std::size_t i = 0; i + 2 < name.size(); ++i)
+    {
+        if ((name[i] == 'R' || name[i] == 'r') && (name[i + 1] == 'X' || name[i + 1] == 'x'))
+        {
+            std::size_t j = i + 2;
+            while (j < name.size() && name[j] == ' ') ++j;
+            unsigned long model = 0;
+            std::size_t digits = 0;
+            while (j < name.size() && name[j] >= '0' && name[j] <= '9' && digits < 5)
+            {
+                model = model * 10ul + static_cast<unsigned long>(name[j] - '0');
+                ++j; ++digits;
+            }
+            if (digits >= 3 && model >= 5000ul)
+                return true;
+        }
+    }
+    return false;
+}
+
 static bool low_latency_uses_reflex()
 {
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
     if (g_config.fb_low_latency == ngx_reflex::Mode::Off)
+        return false;
+    if (!reflex_gpu_supported_now())
         return false;
     if (g_config.fb_low_latency_backend == BackendPref::Ngx)
         return true;
@@ -1501,6 +1631,8 @@ static bool low_latency_uses_reflex()
 static bool low_latency_uses_antilag2()
 {
     if (g_config.fb_low_latency == ngx_reflex::Mode::Off)
+        return false;
+    if (!amd_antilag2_gpu_supported_now())
         return false;
     if (g_config.fb_low_latency_backend == BackendPref::Native)
         return true;
@@ -2626,6 +2758,8 @@ void load_config()
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbMotionVectorScaleMode", 1, config_path.c_str()) == 1;
     g_config.fb_use_reactive_mask =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbUseReactiveMask", 0, config_path.c_str()) != 0;
+    g_config.fb_mfg_unlock =
+        GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbMfgUnlock", 0, config_path.c_str()) != 0;
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
     ngx::set_use_reactive_mask(g_config.fb_use_reactive_mask);
     ngx12::set_use_reactive_mask(g_config.fb_use_reactive_mask);
@@ -3253,6 +3387,8 @@ void load_config()
             mfg_cfg.dynamic_target_fps = dlssg_parsed.dynamic_target_fps;
         }
         ngx_dlssg::set_mfg_config(mfg_cfg);
+        ngx_dlssg::set_mfg_unlock_enabled(g_config.fb_mfg_unlock && dlss_upscale_supported_now() &&
+                                          !dlssg_native_mfg_supported_now());
         ngx_dlssg::set_reflex_boost(g_config.fb_low_latency == ngx_reflex::Mode::Boost);
         // 2026-12-26（DLSS-G 专属深度+运动矢量同步膨胀）：RELEASE 分支读取 NgxDlssgDilateMv，
         // auto=按 render_h/360 自适应（默认，4K->6），0/off=关，1..16=手动像素半径；非法回退 auto 并告警。
@@ -6851,6 +6987,7 @@ ngx_dlssg::PrecheckInput ngx_dlssg_conflict_probe()
     in.backend_is_ngx = (ffx::backend() == ffx::BackendKind::Ngx);
     in.vendor_nvidia =
         (g_adapter_vendor.load(std::memory_order_relaxed) == k_zc_vendor_nvidia);
+    in.gpu_dlssg_supported = dlssg_gpu_supported_now();
 
     // 探测外部 Streamline：排除自身随包候选目录下的模块（与 NgxDlssG.cpp 候选目录同源），
     // 避免把随包 payload\OptiScaler\Streamline 误判为外部 Streamline。
@@ -10916,6 +11053,7 @@ void install_context_hooks(ID3D11DeviceContext *context)
     osd_cfg.fb_nameplate_hires = g_config.nameplate_overlay_hires;
     osd_cfg.ffx_non_linear = g_config.ffx_non_linear;
     osd_cfg.fb_use_reactive_mask = g_config.fb_use_reactive_mask;
+    osd_cfg.fb_mfg_unlock = g_config.fb_mfg_unlock;
     osd_cfg.fb_motion_scale = g_config.fb_motion_scale;
     osd_cfg.ffx_antilag2_max_fps = static_cast<int>(g_config.ffx_antilag2_max_fps);
     osd_cfg.fb_osd_show_fps = g_config.fb_osd_show_fps;
@@ -11016,6 +11154,17 @@ void install_context_hooks(ID3D11DeviceContext *context)
         out.fg_hot_toggleable = ffx_fg_ready || sl_fg_ready;
         out.fg_startup_failed = g_config.fb_frame_gen && !ffx_fg_ready && !sl_fg_ready;
         out.fg_is_streamline = sl_fg_ready;
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+        out.dlssg_max_gen = ngx_dlssg::mfg_max_frames_to_generate();
+        out.dlssg_dynamic_supported = ngx_dlssg::mfg_dynamic_supported();
+        out.dlssg_gpu_supported = dlssg_gpu_supported_now();
+        out.dlss_upscale_supported = dlss_upscale_supported_now();
+        out.dlssg_native_mfg = dlssg_native_mfg_supported_now();
+        out.antilag2_gpu_supported = amd_antilag2_gpu_supported_now();
+        out.mfg_unlock_series_supported = mfg_unlock_series_supported_now();
+        out.mfg_unlock_includes_dlssg = mfg_unlock_includes_dlssg_now();
+        out.reflex_gpu_supported = reflex_gpu_supported_now();
+#endif
         out.fg_label = sl_fg_ready ? "DLSS-G" : (ffx_fg_ready ? "FSR-FG" : ((bk == ffx::BackendKind::Ngx) ? "DLSS-G" : "FSR-FG"));
         out.reflex_boost_hot_toggleable = false;
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
@@ -11045,7 +11194,7 @@ void install_context_hooks(ID3D11DeviceContext *context)
         }
         else
         {
-            out.low_latency_label = low_latency_uses_antilag2() ? "AMD Anti-Lag 2" : "off";
+            out.low_latency_label = (low_latency_uses_antilag2() && amd_antilag2_gpu_supported_now()) ? "AMD Anti-Lag 2" : "off";
         }
         out.optiscaler_present = GetModuleHandleW(L"OptiScaler.dll") != nullptr;
         out.optiscaler_fg_takeover = out.optiscaler_present && optiscaler_fg_takeover_active();
@@ -11306,6 +11455,11 @@ void install_context_hooks(ID3D11DeviceContext *context)
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
         ngx::set_use_reactive_mask(c.fb_use_reactive_mask);
         ngx12::set_use_reactive_mask(c.fb_use_reactive_mask);
+#endif
+        g_config.fb_mfg_unlock = c.fb_mfg_unlock && dlss_upscale_supported_now() &&
+                                 !dlssg_native_mfg_supported_now();
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+        ngx_dlssg::set_mfg_unlock_enabled(g_config.fb_mfg_unlock);
 #endif
         g_config.fb_motion_scale = std::clamp(c.fb_motion_scale, 0.0f, 4.0f);
         g_config.ffx_antilag2_max_fps = amd_antilag2::clamp_max_fps(c.ffx_antilag2_max_fps);
@@ -13651,6 +13805,13 @@ static void record_adapter_info(std::uint32_t vendor, std::uint32_t device_id, c
     // 位置：vendor==0 已早退、发布权已抢到、且早于下面的快照发布 ⇒ 摘要里的 vendor 标签与
     // 门禁读到的 vendor 出自同一次路由的同一个参数。
     g_adapter_vendor.store(vendor, std::memory_order_relaxed);
+    g_adapter_device_id.store(device_id, std::memory_order_relaxed);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    // 2026-12-27：load_config 阶段还没有适配器信息，dlss_upscale_supported_now() 恒 false，
+    // 所以 MFGUnlock 必须等适配器确定后（这里）再按真实显卡重算。
+    ngx_dlssg::set_mfg_unlock_enabled(g_config.fb_mfg_unlock && dlss_upscale_supported_now() &&
+                                      !dlssg_native_mfg_supported_now());
+#endif
     bool auto_want_ngx = false;
     bool auto_resolved = false;
     const std::string backend_auto_note =

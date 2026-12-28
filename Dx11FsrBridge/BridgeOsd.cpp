@@ -453,7 +453,8 @@ bool upload_font_atlas_locked(ID3D11Device *device, float scale)
         "均帧时间其他设置独立通道倍率热切换立即"
         "暂退让匹配手重切跨换挂链归属并仍更需改保上采样紧凑单行锁定不透明度更新间隔毫秒复位"
         "直派发绕过半节拍零残留通接管调整请内细项下卡支持所选或初始化生效"
-        "预设覆盖渲染重组标准质量轻量高性能开销通过为");
+        "预设覆盖渲染重组标准质量轻量高性能开销通过为"
+        "动态帧率自动显示器刷新率解锁多帧生成");
     builder.BuildRanges(&ranges);
 
     wchar_t win_dir[MAX_PATH] {};
@@ -1135,7 +1136,12 @@ void draw_single_page_body()
 {
     const bool is_native = g_rt.backend_is_native;
     const bool is_ngx = !is_native;
-    const float combo_w = 192.0f * g_panel_scale;
+    // 2026-12-28：帧生成后端是否 FFX FG（与超分后端解耦；auto 才跟随超分）。
+    const bool fg_backend_native = (g_cfg.fb_frame_gen_backend == 1) ||
+                                   (g_cfg.fb_frame_gen_backend == 0 && is_native);
+    const bool fg_backend_dlssg = (g_cfg.fb_frame_gen_backend == 2) ||
+                                  (g_cfg.fb_frame_gen_backend == 0 && is_ngx);
+    const float combo_w = 278.4f * g_panel_scale; // 2026-12-28：全部选项框统一加宽（原 192）
 
     // 1) 紧凑状态摘要
     {
@@ -1179,9 +1185,9 @@ void draw_single_page_body()
 
     ImGui::Separator();
 
-    // 2) 超分与帧生成核心控制（修改后点击底部「应用」生效）
+    // 2) 超分与帧生成核心控制（改动即时生效）
     ImGui::TextColored(ImVec4(0.32f, 0.72f, 1.00f, 1.00f), "%s",
-                       tr("超分与帧生成（点「应用」生效）", "Upscaling & Frame Gen (Click Apply)"));
+                       tr("超分与帧生成", "Upscaling & Frame Gen"));
 
     ImGui::Checkbox(g_rt.upscale_hot_toggleable
                         ? tr("启用超分 (FbUpscale)", "Enable Upscale (FbUpscale)")
@@ -1192,30 +1198,43 @@ void draw_single_page_body()
                         ? tr("启用帧生成 (FbFrameGen)", "Enable FG (FbFrameGen)")
                         : tr("启用帧生成 (需重启)", "Enable FG (Restart)"),
                     &g_cfg.fb_frame_gen);
-    help_tooltip("启动期已挂载帧生成交换链时可点击「应用」热启停。",
-                 "Hot-toggle FG on Apply when FG swapchain was initialized at startup.");
+    help_tooltip("启动期已挂载帧生成交换链时可随时热启停。",
+                 "Hot-toggle FG when FG swapchain was initialized at startup.");
 
     // 超分后端热切换（NGX=OFF 构型仅显示 auto / native）
     {
         const char *bk_zh[] = { "自动 (auto)", "FFX / FSR (native)", "NVIDIA DLSS (ngx)" };
         const char *bk_en[] = { "Auto", "FFX / FSR (native)", "NVIDIA DLSS (ngx)" };
-        const int bk_count = g_rt.ngx_compiled ? 3 : 2;
+        const int bk_count = (g_rt.ngx_compiled && g_rt.dlss_upscale_supported) ? 3 : 2;
         if (g_cfg.fb_upscale_backend >= bk_count)
             g_cfg.fb_upscale_backend = 0;
         ImGui::SetNextItemWidth(combo_w);
         ImGui::Combo(tr("超分后端", "Upscaler Backend"), &g_cfg.fb_upscale_backend,
                      (g_lang == Language::Zh) ? bk_zh : bk_en, bk_count);
-        help_tooltip("可热切换 FFX (FSR) / NGX (DLSS)，点击「应用」生效。",
-                     "Hot-switch FFX (FSR) / NGX (DLSS). Click Apply to confirm.");
+        help_tooltip("可热切换 FFX (FSR) / NGX (DLSS)，立即生效。",
+                     "Hot-switch FFX (FSR) / NGX (DLSS). Applies immediately.");
     }
 
     // 帧生成后端（跨后端需保存重启；即使接入 OptiScaler 仍保留可选）
     {
-        const char *fg_bk_zh[] = { "跟随超分 (auto)", "FFX FG (native)", "DLSS-G (ngx)" };
-        const char *fg_bk_en[] = { "Follow (auto)", "FFX FG (native)", "DLSS-G (ngx)" };
-        ImGui::SetNextItemWidth(combo_w);
-        ImGui::Combo(tr("帧生成后端 (重启)", "FG Backend (Restart)"), &g_cfg.fb_frame_gen_backend,
-                     (g_lang == Language::Zh) ? fg_bk_zh : fg_bk_en, 3);
+        if (!g_rt.dlssg_gpu_supported)
+        {
+            // 2026-12-27：非 RTX 40/50（DLSS-G 不支持）→ 帧生成后端只保留 FFX FG。
+            g_cfg.fb_frame_gen_backend = 1;
+            const char *fg_bk_only[] = { "FFX FG (native)" };
+            int fg_bk_only_idx = 0;
+            ImGui::SetNextItemWidth(combo_w);
+            ImGui::Combo(tr("帧生成后端 (重启)", "FG Backend (Restart)"), &fg_bk_only_idx,
+                         fg_bk_only, 1);
+        }
+        else
+        {
+            const char *fg_bk_zh[] = { "跟随超分 (auto)", "FFX FG (native)", "DLSS-G (ngx)" };
+            const char *fg_bk_en[] = { "Follow (auto)", "FFX FG (native)", "DLSS-G (ngx)" };
+            ImGui::SetNextItemWidth(combo_w);
+            ImGui::Combo(tr("帧生成后端 (重启)", "FG Backend (Restart)"), &g_cfg.fb_frame_gen_backend,
+                         (g_lang == Language::Zh) ? fg_bk_zh : fg_bk_en, 3);
+        }
         help_tooltip("选择 FFX FG 或 DLSS-G 后端（需保存重启）；若当前显卡不支持所选后端，将自动回落到 FFX FSR 帧生成。",
                      "Select FFX FG or DLSS-G backend (restart required). Auto-falls back to FFX FSR FG if unsupported on this GPU.");
         if (g_rt.fg_startup_failed)
@@ -1238,18 +1257,67 @@ void draw_single_page_body()
 
     // 2026-12-27：Streamline DLSS-G 激活时即便超分回落到 FFX 也应保留倍率下拉框可调；
     // 仅当 OptiScaler 确实接管 FG/DLSS-G 倍率时才置灰锁定该控件。
-    if (is_ngx || g_rt.fg_is_streamline)
+    if (fg_backend_dlssg)
     {
         const bool lock_dlssg_mode = g_rt.optiscaler_present && g_rt.optiscaler_fg_takeover;
         if (lock_dlssg_mode)
             ImGui::BeginDisabled(true);
-        const char *dlssg_items[] = { "2x", "3x", "4x", "5x", "6x", "dynamic" };
-        ImGui::SetNextItemWidth(combo_w);
-        ImGui::Combo(g_rt.fg_is_streamline ? tr("DLSS-G 倍率", "DLSS-G Mode")
-                                           : tr("DLSS-G 倍率 (重启)", "DLSS-G Mode (Restart)"),
-                     &g_cfg.ngx_dlssg_mode, dlssg_items, 6);
-        help_tooltip("Streamline DLSS-G 激活时可热切；回落 FFX FSR-FG 时固定 2x。",
-                     "Hot-switchable while Streamline DLSS-G is active; fixed 2x on FFX FSR-FG fallback.");
+        // 2026-12-27：倍率选项按 DLSS-G 运行期真实能力显示（与 MFGUnlock 开关无关）：
+        //   dlssg_max_gen = slDLSSGGetState().numFramesToGenerateMax（0=尚未探到）
+        //   dlssg_dynamic_supported = bIsDynamicMFGSupported
+        // 这样自己解锁（MFGUnlock）或别的工具解锁，都按实际能力给选项。
+        const int dlssg_cap = static_cast<int>(g_rt.dlssg_max_gen);
+        const bool dlssg_caps_known = dlssg_cap > 0;
+        if (dlssg_caps_known)
+        {
+            const int max_opt = std::clamp(dlssg_cap, 1, 5);
+            if (g_cfg.ngx_dlssg_mode == 5)
+            {
+                if (!g_rt.dlssg_dynamic_supported)
+                    g_cfg.ngx_dlssg_mode = 0;
+            }
+            else if (g_cfg.ngx_dlssg_mode >= max_opt)
+            {
+                g_cfg.ngx_dlssg_mode = 0;
+            }
+        }
+        // 2026-12-27：DLSS-G 实际能力只有 2x（未解锁）时，整行「DLSS-G 倍率」直接不显示。
+        if (!g_rt.dlssg_gpu_supported)
+            g_cfg.ngx_dlssg_mode = 0;
+        const bool dlssg_multi_ok = g_rt.dlssg_gpu_supported &&
+            (!dlssg_caps_known || dlssg_cap > 1 || g_rt.dlssg_dynamic_supported);
+        if (dlssg_multi_ok)
+        {
+            const char *dlssg_items[] = { "2x", "3x", "4x", "5x", "6x", "动态" };
+            ImGui::SetNextItemWidth(combo_w);
+            const char *dlssg_label = g_rt.fg_is_streamline
+                                          ? tr("DLSS-G 倍率", "DLSS-G Mode")
+                                          : tr("DLSS-G 倍率 (重启)", "DLSS-G Mode (Restart)");
+            if (ImGui::BeginCombo(dlssg_label, dlssg_items[g_cfg.ngx_dlssg_mode]))
+            {
+                const int max_opt = dlssg_caps_known ? std::clamp(dlssg_cap, 1, 5) : 5;
+                for (int i = 0; i < max_opt; ++i)
+                {
+                    if (ImGui::Selectable(dlssg_items[i], g_cfg.ngx_dlssg_mode == i))
+                        g_cfg.ngx_dlssg_mode = i;
+                }
+                if ((!dlssg_caps_known || g_rt.dlssg_dynamic_supported) &&
+                    ImGui::Selectable(dlssg_items[5], g_cfg.ngx_dlssg_mode == 5))
+                    g_cfg.ngx_dlssg_mode = 5;
+                ImGui::EndCombo();
+            }
+            help_tooltip("Streamline DLSS-G 激活时可热切；回落 FFX FSR-FG 时固定 2x。",
+                         "Hot-switchable while Streamline DLSS-G is active; fixed 2x on FFX FSR-FG fallback.");
+            if (g_cfg.ngx_dlssg_mode == 5)
+            {
+                ImGui::SetNextItemWidth(combo_w);
+                ImGui::InputInt(tr("动态帧率", "Dynamic FPS"), &g_cfg.ngx_dlssg_dynamic_target_fps, 10, 100);
+                if (g_cfg.ngx_dlssg_dynamic_target_fps < 0) g_cfg.ngx_dlssg_dynamic_target_fps = 0;
+                if (g_cfg.ngx_dlssg_dynamic_target_fps > 1000) g_cfg.ngx_dlssg_dynamic_target_fps = 1000;
+                help_tooltip("动态多帧生成的目标帧率（30..1000）；0 = 自动（按显示器刷新率）。",
+                             "Dynamic MFG target FPS (30..1000); 0 = auto (display refresh rate).");
+            }
+        }
         static constexpr int kDlssgPresetVals[4] = { 0, 1, 2, 3 };
         const char *dlssg_preset_zh[4] = {
             "默认 (0 · 跟随驱动)",
@@ -1383,14 +1451,14 @@ void draw_single_page_body()
         if (ImGui::Combo(tr("DLSS 预设", "DLSS Preset"), &cur_idx,
                          (g_lang == Language::Zh) ? preset_zh : preset_en, 4))
             g_cfg.ngx_render_preset = kPresetVals[cur_idx];
-        help_tooltip("点击「应用」后热重建 DLSS Feature 生效；K 为一代 Transformer（质量/平衡/DLAA 默认），M/L 为 DLSS 4.5 二代 Transformer（性能/超级性能默认）。",
-                     "Click Apply to hot-rebuild DLSS feature. K: Transformer v1 (Quality/Balanced/DLAA); M/L: DLSS 4.5 Transformer v2 (Perf/Ultra Perf).");
+        help_tooltip("修改后即时热重建 DLSS Feature 生效；K 为一代 Transformer（质量/平衡/DLAA 默认），M/L 为 DLSS 4.5 二代 Transformer（性能/超级性能默认）。",
+                     "Hot-rebuilds DLSS feature immediately. K: Transformer v1 (Quality/Balanced/DLAA); M/L: DLSS 4.5 Transformer v2 (Perf/Ultra Perf).");
     }
 
     // 仅 FFX (FSR) 激活时显示：统一枚举去重后的超分模型版本 & 帧生成版本（悬停显示短来源路径）
-    if (is_native)
+    if (is_native || fg_backend_native)
     {
-        if (!g_rt.ffx_sr_options.empty())
+        if (is_native && !g_rt.ffx_sr_options.empty())
         {
             const std::string fallback_ver =
                 (!g_rt.ffx_matched_version.empty() && g_rt.ffx_matched_version != "?")
@@ -1441,7 +1509,7 @@ void draw_single_page_body()
             }
         }
 
-        if (!g_rt.ffx_fg_options.empty())
+        if (fg_backend_native && !g_rt.ffx_fg_options.empty())
         {
             const std::string fg_ver_cur = !g_cfg.ffx_fg_version_name.empty()
                                                ? g_cfg.ffx_fg_version_name
@@ -1497,16 +1565,25 @@ void draw_single_page_body()
             }
         }
 
-        ImGui::Checkbox(tr("FFX 非线性输入 (FfxNonLinear)", "FFX Non-Linear (FfxNonLinear)"),
-                        &g_cfg.ffx_non_linear);
-        ImGui::Checkbox(tr("直派发帧生成 (重启)", "Direct-Dispatch FG (Restart)"),
-                        &g_cfg.ffx_fg_direct_dispatch);
-        help_tooltip("绕过 FFX 交换链，以 NO_SWAPCHAIN_CONTEXT_NOTIFY 直接派发插帧并做半帧节拍；关闭 FG 时零残留直通。",
-                     "Bypass FFX SwapChain with NO_SWAPCHAIN_CONTEXT_NOTIFY direct dispatch + half-frame pacing; zero-residue FG off.");
-        ImGui::SetNextItemWidth(combo_w);
-        ImGui::SliderInt(tr("Anti-Lag 2 限帧", "Anti-Lag 2 Max FPS"),
-                         &g_cfg.ffx_antilag2_max_fps, 0, 360,
-                         g_cfg.ffx_antilag2_max_fps == 0 ? tr("不限 (0)", "Off (0)") : "%d FPS");
+        if (is_native)
+        {
+            ImGui::Checkbox(tr("FFX 非线性输入 (FfxNonLinear)", "FFX Non-Linear (FfxNonLinear)"),
+                            &g_cfg.ffx_non_linear);
+        }
+        if (fg_backend_native)
+        {
+            ImGui::Checkbox(tr("直派发帧生成 (重启)", "Direct-Dispatch FG (Restart)"),
+                            &g_cfg.ffx_fg_direct_dispatch);
+            help_tooltip("绕过 FFX 交换链，以 NO_SWAPCHAIN_CONTEXT_NOTIFY 直接派发插帧并做半帧节拍；关闭 FG 时零残留直通。",
+                         "Bypass FFX SwapChain with NO_SWAPCHAIN_CONTEXT_NOTIFY direct dispatch + half-frame pacing; zero-residue FG off.");
+        }
+        if (g_rt.antilag2_gpu_supported)
+        {
+            ImGui::SetNextItemWidth(combo_w);
+            ImGui::SliderInt(tr("Anti-Lag 2 限帧", "Anti-Lag 2 Max FPS"),
+                             &g_cfg.ffx_antilag2_max_fps, 0, 360,
+                             g_cfg.ffx_antilag2_max_fps == 0 ? tr("不限 (0)", "Off (0)") : "%d FPS");
+        }
     }
 
     if (opti_takeover)
@@ -1520,6 +1597,21 @@ void draw_single_page_body()
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::Checkbox(tr("Reactive 蒙版", "Reactive"), &g_cfg.fb_use_reactive_mask);
+    // 2026-12-27：只有 DLSS-G（Streamline）帧生成实际就绪时才显示；FFX/FSR 后端（fg_is_streamline=false）不显示。
+    const bool mfg_unlock_visible = g_rt.mfg_unlock_series_supported && g_rt.dlss_upscale_supported &&
+                                    !g_rt.dlssg_native_mfg;
+    if (mfg_unlock_visible)
+    {
+        ImGui::SameLine();
+        const char *mfg_unlock_label =
+            g_rt.mfg_unlock_includes_dlssg
+                ? tr("解锁DLSSG以及多帧生成 (重启)", "Unlock DLSSG & MFG (Restart)")
+                : tr("解锁DLSS多帧生成 (重启)", "Unlock DLSS MFG (Restart)");
+        ImGui::Checkbox(mfg_unlock_label, &g_cfg.fb_mfg_unlock);
+    }
+    // 非 RTX（GTX 16/10 等）与 RTX 50（原生多帧）强制关掉，避免残留
+    if (!g_rt.dlss_upscale_supported || g_rt.dlssg_native_mfg)
+        g_cfg.fb_mfg_unlock = false;
 
     ImGui::SetNextItemWidth(combo_w);
     ImGui::SliderFloat(tr("运动矢量强度", "Motion Scale"), &g_cfg.fb_motion_scale, 0.0f, 2.0f, "%.2f");
@@ -1617,25 +1709,46 @@ void draw_single_page_body()
     {
         const char *ll_zh[] = { "关闭 (off)", "开启 (on)", "Boost (boost)" };
         const char *ll_en[] = { "Off", "On", "Boost" };
-        const char *ll_bk_zh[] = { "按显卡自动", "Anti-Lag 2", "Reflex" };
-        const char *ll_bk_en[] = { "Auto", "Anti-Lag 2", "Reflex" };
         const char *log_zh[] = { "关闭", "Error", "Info", "Debug", "Trace" };
         const char *log_en[] = { "Off", "Error", "Info", "Debug", "Trace" };
 
-        if (is_native)
+        if (fg_backend_native)
             ImGui::Checkbox(tr("FFX 独立 UI 通道 (FfxFrameGenHudless · 重启)",
                                "FFX Separate UI (Restart)"),
                             &g_cfg.ffx_frame_gen_hudless);
 
-        ImGui::SetNextItemWidth(combo_w);
-        ImGui::Combo(g_rt.reflex_boost_hot_toggleable
-                         ? tr("低延迟模式 (On/Boost 热切)", "Low Latency (On/Boost Live)")
-                         : tr("低延迟模式 (重启)", "Low Latency (Restart)"),
-                     &g_cfg.fb_low_latency,
-                     (g_lang == Language::Zh) ? ll_zh : ll_en, 3);
-        ImGui::SetNextItemWidth(combo_w);
-        ImGui::Combo(tr("低延迟后端 (重启)", "LL Backend (Restart)"), &g_cfg.fb_low_latency_backend,
-                     (g_lang == Language::Zh) ? ll_bk_zh : ll_bk_en, 3);
+        // 2026-12-28：白名单不支持的卡（如 GTX 800）整行隐藏低延迟 UI。
+        if (g_rt.reflex_gpu_supported || g_rt.antilag2_gpu_supported)
+        {
+            ImGui::SetNextItemWidth(combo_w);
+            ImGui::Combo(g_rt.reflex_boost_hot_toggleable
+                             ? tr("低延迟模式 (On/Boost 热切)", "Low Latency (On/Boost Live)")
+                             : tr("低延迟模式 (重启)", "Low Latency (Restart)"),
+                         &g_cfg.fb_low_latency,
+                         (g_lang == Language::Zh) ? ll_zh : ll_en, 3);
+        }
+        // 2026-12-28：一张 GPU 不可能有两种低延迟方式 —— 不再提供「按显卡自动」，
+        // 只按真实显卡显示其唯一支持的低延迟后端（NVIDIA→Reflex，AMD RDNA1+→Anti-Lag 2）。
+        if (g_rt.reflex_gpu_supported)
+        {
+            g_cfg.fb_low_latency_backend = 2;
+            const char *ll_bk_only[] = { "Reflex" };
+            int ll_bk_idx = 0;
+            ImGui::SetNextItemWidth(combo_w);
+            ImGui::Combo(tr("低延迟后端 (重启)", "LL Backend (Restart)"), &ll_bk_idx, ll_bk_only, 1);
+        }
+        else if (g_rt.antilag2_gpu_supported)
+        {
+            g_cfg.fb_low_latency_backend = 1;
+            const char *ll_bk_only[] = { "Anti-Lag 2" };
+            int ll_bk_idx = 0;
+            ImGui::SetNextItemWidth(combo_w);
+            ImGui::Combo(tr("低延迟后端 (重启)", "LL Backend (Restart)"), &ll_bk_idx, ll_bk_only, 1);
+        }
+        else
+        {
+            g_cfg.fb_low_latency_backend = 0; // 无可用低延迟后端：不显示该行
+        }
 
         ImGui::Checkbox(tr("HDR10 PQ 链 (重启)", "HDR10 PQ (Restart)"), &g_cfg.fb_pq_chain);
         ImGui::SameLine();
@@ -1679,10 +1792,11 @@ void build_menu_window_locked(std::uint32_t width, std::uint32_t height)
 {
     if (g_need_initial_place)
     {
+        // 2026-12-27：默认初始尺寸 682x682 @1440p（g_panel_scale=1.333）→ 逻辑 511.5x511.5。
         const Rect init_r = compute_initial_panel_rect(
             width, height, g_panel_scale,
             g_optiscaler_present.load(std::memory_order_acquire),
-            450.0f, 520.0f);
+            511.5f, 511.5f);
         ImGui::SetNextWindowPos(ImVec2(init_r.x, init_r.y), ImGuiCond_Always);
         ImGui::SetNextWindowSize(ImVec2(init_r.w, init_r.h), ImGuiCond_Always);
         g_need_initial_place = false;
@@ -1733,53 +1847,12 @@ void build_menu_window_locked(std::uint32_t width, std::uint32_t height)
         }
         ImGui::EndChild();
 
-        // 底部固定操作栏：「应用」确认生效 + 「保存到 INI」落盘
+        // 底部：「选项改动即时生效」，只保留「保存到 INI」按钮
         ImGui::Separator();
         const double now = now_ms();
-        const bool pending_apply = has_any_changes(g_applied_cfg, g_cfg);
-        const bool dirty_save = has_any_changes(g_saved_cfg, g_cfg);
-        const bool dirty_restart = has_restart_changes(
-            g_saved_cfg, g_cfg,
-            g_rt.upscale_hot_toggleable, g_rt.fg_hot_toggleable, g_rt.fg_is_streamline,
-            g_rt.reflex_boost_hot_toggleable);
 
-        if (now < g_save_msg_until && !g_save_msg.empty())
-        {
-            ImGui::TextColored(g_save_msg_ok ? ImVec4(0.30f, 0.90f, 0.52f, 1.0f)
-                                             : ImVec4(1.00f, 0.42f, 0.42f, 1.0f),
-                               "%s", g_save_msg.c_str());
-        }
-        else if (pending_apply)
-        {
-            ImGui::TextColored(ImVec4(0.55f, 0.82f, 1.00f, 1.00f), "%s",
-                               tr("请点击「应用」使修改生效", "Click Apply to take effect"));
-        }
-        else if (dirty_restart)
-        {
-            ImGui::TextColored(ImVec4(0.98f, 0.78f, 0.24f, 1.00f), "%s",
-                               tr("含需重启生效项（请保存）", "Restart required (Save)"));
-        }
-        else if (dirty_save)
-        {
-            ImGui::TextColored(ImVec4(0.55f, 0.82f, 1.00f, 1.00f), "%s",
-                               tr("已生效，尚未保存到 INI", "Applied (not saved)"));
-        }
-        else
-        {
-            ImGui::TextDisabled("%s", tr("Insert 呼出/关闭", "Insert to toggle"));
-        }
-
-        const float apply_w = 72.0f * g_panel_scale;
-        const float save_w = 96.0f * g_panel_scale;
-        const float btns_w = apply_w + save_w + ImGui::GetStyle().ItemSpacing.x;
-        ImGui::SameLine();
-        const float rem = ImGui::GetContentRegionAvail().x;
-        if (rem > btns_w)
-            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + rem - btns_w);
-
-        if (pending_apply)
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.00f, 0.40f, 0.77f, 1.00f));
-        if (ImGui::Button(tr("应用", "Apply"), ImVec2(apply_w, 0.0f)))
+        // 2026-12-28：选项一改就自动热应用，不再需要「应用」按钮。
+        if (has_any_changes(g_applied_cfg, g_cfg))
         {
             bool yielded = false;
             bool need_restart_part = false;
@@ -1798,22 +1871,51 @@ void build_menu_window_locked(std::uint32_t width, std::uint32_t height)
             g_save_msg_ok = true;
             g_save_msg_until = now_ms() + 2600.0;
         }
-        if (pending_apply)
-            ImGui::PopStyleColor();
 
+        const bool dirty_save = has_any_changes(g_saved_cfg, g_cfg);
+        const bool dirty_restart = has_restart_changes(
+            g_saved_cfg, g_cfg,
+            g_rt.upscale_hot_toggleable, g_rt.fg_hot_toggleable, g_rt.fg_is_streamline,
+            g_rt.reflex_boost_hot_toggleable);
+
+        if (now < g_save_msg_until && !g_save_msg.empty())
+        {
+            ImGui::TextColored(g_save_msg_ok ? ImVec4(0.30f, 0.90f, 0.52f, 1.0f)
+                                             : ImVec4(1.00f, 0.42f, 0.42f, 1.0f),
+                               "%s", g_save_msg.c_str());
+        }
+        else if (dirty_restart)
+        {
+            ImGui::TextColored(ImVec4(0.98f, 0.78f, 0.24f, 1.00f), "%s",
+                               tr("含需重启生效项（请保存）", "Restart required (Save)"));
+        }
+        else if (dirty_save)
+        {
+            ImGui::TextColored(ImVec4(0.55f, 0.82f, 1.00f, 1.00f), "%s",
+                               tr("已生效，尚未保存到 INI", "Applied (not saved)"));
+        }
+        else
+        {
+            ImGui::TextDisabled("%s", tr("Insert 呼出/关闭", "Insert to toggle"));
+        }
+
+        const float save_w = 96.0f * g_panel_scale;
         ImGui::SameLine();
-        if (dirty_save && !pending_apply)
+        const float rem = ImGui::GetContentRegionAvail().x;
+        if (rem > save_w)
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + rem - save_w);
+
+        if (dirty_save)
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.00f, 0.40f, 0.77f, 1.00f));
         if (ImGui::Button(tr("保存到 INI", "Save INI"), ImVec2(save_w, 0.0f)))
         {
-            const bool had_pending_apply = has_any_changes(g_applied_cfg, g_cfg);
             bool yielded = false;
             bool need_restart_apply = false;
-            if (had_pending_apply)
+            if (has_any_changes(g_applied_cfg, g_cfg))
                 apply_pending_live_changes_locked(yielded, need_restart_apply);
-            save_config_to_ini_locked(had_pending_apply, yielded, need_restart_apply);
+            save_config_to_ini_locked(false, yielded, need_restart_apply);
         }
-        if (dirty_save && !pending_apply)
+        if (dirty_save)
             ImGui::PopStyleColor();
     }
     ImGui::End();
