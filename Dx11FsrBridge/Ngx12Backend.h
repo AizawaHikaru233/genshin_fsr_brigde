@@ -213,6 +213,135 @@ inline constexpr bool is_fence_value_reached(std::uint64_t completed,
     return !is_fence_device_removed(completed) && completed >= target;
 }
 
+// 2026-12-28（Issue #36）：外部 NGX 代理（OptiScaler 或改名代理）路径过滤纯逻辑。
+// 当 LoadLibraryW("<DriverStore>\\_nvngx.dll") 在特定进程环境未命中 OptiScaler 劫持钩子时，
+// Bridge 需要直接绑定进程内已加载的外部代理模块，同时排除驱动本体 _nvngx.dll、
+// System32 目录模块以及同样导出 Init_Ext 的特征 snippet（nvngx_dlss*.dll）。
+inline constexpr wchar_t ascii_tolower_w(wchar_t c) noexcept
+{
+    return (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c + (L'a' - L'A')) : c;
+}
+
+inline constexpr const wchar_t *path_basename_w(const wchar_t *path) noexcept
+{
+    if (path == nullptr)
+        return L"";
+    const wchar_t *base = path;
+    for (const wchar_t *p = path; *p != L'\0'; ++p)
+    {
+        if (*p == L'\\' || *p == L'/')
+            base = p + 1;
+    }
+    return base;
+}
+
+inline constexpr bool is_real_nvngx_basename(const wchar_t *module_path) noexcept
+{
+    if (module_path == nullptr || module_path[0] == L'\0')
+        return false;
+    const wchar_t *base = path_basename_w(module_path);
+    constexpr const wchar_t kReal[] = L"_nvngx.dll";
+    std::size_t i = 0;
+    for (; kReal[i] != L'\0'; ++i)
+    {
+        if (ascii_tolower_w(base[i]) != kReal[i])
+            return false;
+    }
+    return base[i] == L'\0';
+}
+
+inline constexpr bool is_external_ngx_proxy_candidate_path(const wchar_t *module_path,
+                                                           const wchar_t *system_dir) noexcept
+{
+    if (module_path == nullptr || module_path[0] == L'\0')
+        return false;
+    const wchar_t *base = path_basename_w(module_path);
+    if (base[0] == L'\0')
+        return false;
+    if (is_real_nvngx_basename(base))
+        return false;
+
+    // 实测（dumpbin /exports）：nvngx_dlss.dll / nvngx_dlssg.dll 等特征 snippet 也导出
+    // NVSDK_NGX_D3D11/12_Init_Ext，但缺少 Core 入口；预先过滤可避免误探测与 missing_entry 噪声。
+    constexpr const wchar_t kSnippetPrefix[] = L"nvngx_dlss";
+    bool is_snippet = true;
+    for (std::size_t i = 0; kSnippetPrefix[i] != L'\0'; ++i)
+    {
+        if (ascii_tolower_w(base[i]) != kSnippetPrefix[i])
+        {
+            is_snippet = false;
+            break;
+        }
+    }
+    if (is_snippet)
+        return false;
+
+    if (system_dir != nullptr && system_dir[0] != L'\0')
+    {
+        std::size_t sys_len = 0;
+        while (system_dir[sys_len] != L'\0')
+            ++sys_len;
+        while (sys_len > 0u && (system_dir[sys_len - 1u] == L'\\' || system_dir[sys_len - 1u] == L'/'))
+            --sys_len;
+        if (sys_len > 0u)
+        {
+            bool prefix_match = true;
+            for (std::size_t i = 0; i < sys_len; ++i)
+            {
+                wchar_t a = ascii_tolower_w(module_path[i]);
+                wchar_t b = ascii_tolower_w(system_dir[i]);
+                if (a == L'\0')
+                {
+                    prefix_match = false;
+                    break;
+                }
+                if (a == L'/')
+                    a = L'\\';
+                if (b == L'/')
+                    b = L'\\';
+                if (a != b)
+                {
+                    prefix_match = false;
+                    break;
+                }
+            }
+            if (prefix_match && (module_path[sys_len] == L'\\' || module_path[sys_len] == L'/'))
+                return false;
+        }
+    }
+    return true;
+}
+
+// 2026-12-28（Issue #36 审查修复）：判定 OptiScaler.ini 的 [Inputs] EnableDlssInputs
+// 是否被显式关闭（"0" 或 ASCII 大小写不敏感 "false"，允许首尾空白）；
+// 缺失/auto/true/1 或其他值一律返回 false（视为允许外部代理接管）。
+inline constexpr bool is_optiscaler_dlss_inputs_disabled_value(const wchar_t *raw) noexcept
+{
+    if (raw == nullptr)
+        return false;
+    std::size_t start = 0;
+    while (raw[start] == L' ' || raw[start] == L'\t' || raw[start] == L'\r' || raw[start] == L'\n')
+        ++start;
+    std::size_t end = start;
+    while (raw[end] != L'\0')
+        ++end;
+    while (end > start && (raw[end - 1u] == L' ' || raw[end - 1u] == L'\t' ||
+                           raw[end - 1u] == L'\r' || raw[end - 1u] == L'\n'))
+        --end;
+    const std::size_t len = end - start;
+    if (len == 1u)
+        return raw[start] == L'0';
+    if (len == 5u)
+    {
+        return ascii_tolower_w(raw[start + 0u]) == L'f' &&
+               ascii_tolower_w(raw[start + 1u]) == L'a' &&
+               ascii_tolower_w(raw[start + 2u]) == L'l' &&
+               ascii_tolower_w(raw[start + 3u]) == L's' &&
+               ascii_tolower_w(raw[start + 4u]) == L'e';
+    }
+    return false;
+}
+
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
 
 } // namespace ngx12

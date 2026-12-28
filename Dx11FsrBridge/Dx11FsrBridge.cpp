@@ -4322,6 +4322,23 @@ void install_create_hooks_for_loaded_modules()
 
 void install_loader_hooks_for_loaded_modules()
 {
+    // 2026-12-28（Issue #36）：优先从 KERNEL32.dll 真实导出初始化原始函数指针，
+    // 避免首个被扫描模块（如受保护主程序）IAT 已被改写为非标准桩时，Bridge 自身
+    // 的 LoadLibraryW 等调用被导入该桩而绕过 OptiScaler 等第三方加载器钩子。
+    if (HMODULE k32 = GetModuleHandleW(L"KERNEL32.dll"); k32 != nullptr)
+    {
+        if (g_original_load_library_a == nullptr)
+            g_original_load_library_a = reinterpret_cast<load_library_a_fn>(GetProcAddress(k32, "LoadLibraryA"));
+        if (g_original_load_library_w == nullptr)
+            g_original_load_library_w = reinterpret_cast<load_library_w_fn>(GetProcAddress(k32, "LoadLibraryW"));
+        if (g_original_load_library_ex_a == nullptr)
+            g_original_load_library_ex_a = reinterpret_cast<load_library_ex_a_fn>(GetProcAddress(k32, "LoadLibraryExA"));
+        if (g_original_load_library_ex_w == nullptr)
+            g_original_load_library_ex_w = reinterpret_cast<load_library_ex_w_fn>(GetProcAddress(k32, "LoadLibraryExW"));
+        if (g_original_get_proc_address == nullptr)
+            g_original_get_proc_address = reinterpret_cast<get_proc_address_fn>(GetProcAddress(k32, "GetProcAddress"));
+    }
+
     std::size_t load_library_a_hooks = 0;
     std::size_t load_library_w_hooks = 0;
     std::size_t load_library_ex_a_hooks = 0;

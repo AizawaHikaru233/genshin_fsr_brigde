@@ -84,6 +84,7 @@ const ProviderHit &cached_hit() noexcept;
 void mark_bound(const ProviderHit &hit);
 
 ngx_provider_pick::RegistryStage try_nvidia_registry(ProviderHit *hit, unsigned *rc, LogErrorFn log_err);
+bool try_loaded_external_proxy(ProviderHit *hit, LogErrorFn log_err);
 bool try_external(ProviderHit *hit, std::wstring *detail, LogErrorFn log_err);
 
 } // namespace ngxprobe

@@ -992,9 +992,7 @@ int derive_proxy_from_entry_path(const std::wstring &path) noexcept
 {
     if (path.empty())
         return -1;
-    const std::size_t slash = path.find_last_of(L"\\/");
-    const wchar_t *base = (slash == std::wstring::npos) ? path.c_str() : path.c_str() + slash + 1;
-    return _wcsicmp(base, L"_nvngx.dll") == 0 ? 0 : 1;
+    return is_real_nvngx_basename(path.c_str()) ? 0 : 1;
 }
 
 ngx_provider_pick::RegistryStage try_registry_d12(std::wstring &hit_path)
@@ -1016,14 +1014,44 @@ ngx_provider_pick::RegistryStage try_registry_d12(std::wstring &hit_path)
     return ngx_provider_pick::RegistryStage::Ok;
 }
 
-bool try_external_d12(std::wstring &hit_path)
+// 2026-12-28（Issue #36 审查修复）：若目标模块同目录存在 OptiScaler.ini 且显式关闭了
+// [Inputs] EnableDlssInputs=false/0，则跳过直绑，交回后续路径（尊重用户配置）。
+bool optiscaler_dlss_inputs_disabled_for_module(const std::wstring &mod_path)
 {
-    const HMODULE mod = LoadLibraryW(L"_nvngx.dll");
-    if (mod != nullptr && bind_entries_d12(mod, nullptr))
+    const std::size_t slash = mod_path.find_last_of(L"\\/");
+    if (slash == std::wstring::npos)
+        return false;
+    const std::wstring ini_path = mod_path.substr(0, slash + 1u) + L"OptiScaler.ini";
+    if (GetFileAttributesW(ini_path.c_str()) == INVALID_FILE_ATTRIBUTES)
+        return false;
+    wchar_t buf[32] {};
+    GetPrivateProfileStringW(L"Inputs", L"EnableDlssInputs", L"auto",
+                             buf, static_cast<DWORD>(std::size(buf)), ini_path.c_str());
+    return is_optiscaler_dlss_inputs_disabled_value(buf);
+}
+
+// 2026-12-28（Issue #36）：优先直绑进程内已加载的外部 NGX 代理（OptiScaler.dll 或非系统目录改名代理），
+// 排除驱动本体 _nvngx.dll、System32、nvngx_dlss*.dll snippet 以及显式关闭 EnableDlssInputs 的 OptiScaler。
+bool try_loaded_external_proxy_d12(std::wstring &hit_path)
+{
+    wchar_t sys_dir[MAX_PATH] {};
+    GetSystemDirectoryW(sys_dir, MAX_PATH);
+
+    HMODULE opti = GetModuleHandleW(L"OptiScaler.dll");
+    if (opti != nullptr)
     {
-        hit_path = L"_nvngx.dll";
-        return true;
+        const std::wstring path = module_path_w(opti);
+        if (is_external_ngx_proxy_candidate_path(path.c_str(), sys_dir) &&
+            !optiscaler_dlss_inputs_disabled_for_module(path) &&
+            GetProcAddress(opti, "NVSDK_NGX_D3D12_Init_Ext") != nullptr &&
+            GetProcAddress(opti, "NVSDK_NGX_D3D12_GetCapabilityParameters") != nullptr &&
+            bind_entries_d12(opti, nullptr))
+        {
+            hit_path = path;
+            return true;
+        }
     }
+
     const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32,
                                                  GetCurrentProcessId());
     if (snap == INVALID_HANDLE_VALUE)
@@ -1033,9 +1061,14 @@ bool try_external_d12(std::wstring &hit_path)
     me.dwSize = sizeof(me);
     for (BOOL ok = Module32FirstW(snap, &me); ok != FALSE; ok = Module32NextW(snap, &me))
     {
-        if (me.hModule == nullptr)
+        if (me.hModule == nullptr || me.hModule == opti)
             continue;
-        if (GetProcAddress(me.hModule, "NVSDK_NGX_D3D12_Init_Ext") == nullptr)
+        if (!is_external_ngx_proxy_candidate_path(me.szExePath, sys_dir))
+            continue;
+        if (optiscaler_dlss_inputs_disabled_for_module(me.szExePath))
+            continue;
+        if (GetProcAddress(me.hModule, "NVSDK_NGX_D3D12_Init_Ext") == nullptr ||
+            GetProcAddress(me.hModule, "NVSDK_NGX_D3D12_GetCapabilityParameters") == nullptr)
             continue;
         if (!bind_entries_d12(me.hModule, nullptr))
             continue;
@@ -1047,6 +1080,29 @@ bool try_external_d12(std::wstring &hit_path)
     return found;
 }
 
+bool try_external_d12(std::wstring &hit_path)
+{
+    if (try_loaded_external_proxy_d12(hit_path))
+        return true;
+
+    wchar_t sys_dir[MAX_PATH] {};
+    GetSystemDirectoryW(sys_dir, MAX_PATH);
+    const HMODULE mod = LoadLibraryW(L"_nvngx.dll");
+    if (mod != nullptr)
+    {
+        const std::wstring mod_path = module_path_w(mod);
+        // 拒绝已加载的驱动本体 _nvngx.dll 或显式关闭 EnableDlssInputs 的模块；遵循不 FreeLibrary 约定
+        if (is_external_ngx_proxy_candidate_path(mod_path.c_str(), sys_dir) &&
+            !optiscaler_dlss_inputs_disabled_for_module(mod_path) &&
+            bind_entries_d12(mod, nullptr))
+        {
+            hit_path = L"_nvngx.dll";
+            return true;
+        }
+    }
+    return false;
+}
+
 bool ensure_provider_bound()
 {
     if (g_provider_bound && g_entries.init_ext != nullptr)
@@ -1055,6 +1111,19 @@ bool ensure_provider_bound()
     const std::uint64_t now = GetTickCount64();
     if (g_init_retry_after_ms != 0 && now < g_init_retry_after_ms)
         return false;
+
+    if (g_provider_mode == ngx_provider_pick::Mode::Auto)
+    {
+        std::wstring ext_path;
+        if (try_loaded_external_proxy_d12(ext_path))
+        {
+            g_provider_kind = "external";
+            g_provider_proxy = derive_proxy_from_entry_path(g_entry_module_path);
+            g_provider_bound = true;
+            g_init_retry_after_ms = 0;
+            return true;
+        }
+    }
 
     std::wstring reg_path;
     ngx_provider_pick::ProbeResults probes {};

@@ -2365,7 +2365,8 @@ static bool ensure_init_prepare(InitContext &ctx)
     const std::uint64_t t0 = qpc_us();
 #endif
     // ---- 第 1..3 步：解析 provider 并绑定 10 个入口（2026-11-10 起有两条来源，B154）----
-    // 来源由 NgxProvider 决定（g_provider_mode）：nvidia / external / auto（默认：先 nvidia 再 external）。
+    // 来源由 NgxProvider 决定（g_provider_mode）：nvidia / external / auto（2026-12-28 Issue #36 起：
+    //   auto 若进程内已加载外部 NGX 代理且未显式关闭 EnableDlssInputs 则优先直绑，否则先 nvidia 再 external）。
     // ★ 绑定之后的第 4..10 步与 v1 **逐字相同** —— 本改动只换「谁是 NGX 实现」，不换流程。
     // ---- 2026-11-17：选择顺序抽成纯函数，探测调用留在原地 ----
     //
@@ -2382,15 +2383,10 @@ static bool ensure_init_prepare(InitContext &ctx)
     //    只交回一个 bool ⇒ external_scan_ok 同样恒为 false。现合并成 external_found。）
     //   现在把探测结果回填后**再问一次**，由第二轮 decision 决定「用外部 / 软失败」。
     //
-    // ★★★ 逐组输入的结局与改动前**逐字节等价**（这是本次接线的验收前提）：
-    //   第一轮跑在外部探测之前，外部两个输入恒为 false ⇒ 它只可能给出三种结局；
-    //   每种结局下第二轮的输入与结局分别为 ——
-    //     · UseRegistry        ⇒ 不探外部，第二轮仍 UseRegistry（改动前也是用它）
-    //     · HardFailRegistry   ⇒ 上面已 fail_init 早退，到不了第二轮
-    //     · SoftFailNoProvider ⇒ 才探外部，回填真实结局后：捕中 ⇒ UseExternal
-    //                           （改动前由调用方置位，同一结局）；未捕中 ⇒ SoftFailNoProvider
-    //                           （改动前 soft_fail_init，同一结局）
-    //   ⇒ 生产行为不变，变的是"外部半边现在真的会参与决策"。
+    // ★★★ 2026-12-28（Issue #36）接线说明：
+    //   auto 模式会先尝试直绑已加载外部代理，若命中则第一轮 probes.external_found 已为 true，
+    //   pick(Auto, probes) 直接返回 UseExternal 并跳过注册表与二次 try_external()；
+    //   否则仍按既有顺序（注册表 → 第一轮 pick → 必要时 try_external → 第二轮 pick）裁决。
     if (ngxprobe::is_bound())
     {
         // 2026-12-06（M-5a）：设备重建（shutdown_all 后再调 ensure_init）时十个函数指针与入口模块
@@ -2404,15 +2400,31 @@ static bool ensure_init_prepare(InitContext &ctx)
         ngx_provider_pick::ProbeResults probes {};
         unsigned nvidia_rc = 0;
         std::wstring ext_detail;
+        bool tried_registry = false;
 
-        if (g_provider_mode != ngx_provider_pick::Mode::External)
+        // 2026-12-28（Issue #36）：auto 模式下若进程内已加载外部 NGX 代理（OptiScaler 或改名代理），
+        // 优先直接绑定该模块，避免依赖 LoadLibraryW("<DriverStore>\\_nvngx.dll") 劫持。
+        if (g_provider_mode == ngx_provider_pick::Mode::Auto)
         {
+            if (ngxprobe::try_loaded_external_proxy(&ctx.hit, &log_ngx_error))
+            {
+                probes.external_found = true;
+            }
+            else
+            {
+                tried_registry = true;
+                probes.registry = ngxprobe::try_nvidia_registry(&ctx.hit, &nvidia_rc, &log_ngx_error);
+            }
+        }
+        else if (g_provider_mode == ngx_provider_pick::Mode::Nvidia)
+        {
+            tried_registry = true;
             probes.registry = ngxprobe::try_nvidia_registry(&ctx.hit, &nvidia_rc, &log_ngx_error);
         }
 
         const ngx_provider_pick::Mode pick_mode = g_provider_mode;
 
-        // 第一轮：外部探测**还没跑**，所以它只可能回答「注册表命中 / 硬失败 / 继续找外部」。
+        // 第一轮：外部探测**还没跑**（或 auto 已直绑外部代理），回答「注册表命中 / 硬失败 / 继续或用外部」。
         const ngx_provider_pick::PickOutcome first = ngx_provider_pick::pick(pick_mode, probes);
 
         // 判据走 is_failure / is_soft_failure，而不是直接比枚举：这两个谓词就是为
@@ -2423,7 +2435,7 @@ static bool ensure_init_prepare(InitContext &ctx)
             return fail_init(provider_stage_reason(probes.registry), nvidia_rc);
         }
 
-        if (first.record_registry_detail)
+        if (tried_registry && first.record_registry_detail)
         {
             // 与重构前同一条格式：reason(0xRC)
             wchar_t buf[64] {};
@@ -2432,10 +2444,10 @@ static bool ensure_init_prepare(InitContext &ctx)
             fallback_detail = buf;
         }
 
-        // ---- 外部探测：只在注册表那条路**没**命中时才跑（与改动前的条件逐字对应）----
+        // ---- 外部探测：只在注册表那条路**没**命中且尚未直绑外部代理时才跑 ----
         // 回填的是 try_external() 的真实结局，它同时是"load 与 scan 的先后顺序"的唯一出处
         // （见该函数内部）；决策层只关心"命中 / 未命中"，不复制它的优先级。
-        if (first.decision != ngx_provider_pick::Decision::UseRegistry)
+        if (first.decision != ngx_provider_pick::Decision::UseRegistry && !probes.external_found)
             probes.external_found = ngxprobe::try_external(&ctx.hit, &ext_detail, &log_ngx_error);
 
         // 第二轮：带外部结果重新裁决 —— **这一轮才是最终结局**。
@@ -2446,10 +2458,9 @@ static bool ensure_init_prepare(InitContext &ctx)
         //   而"为什么没用上外部实现"恰恰要靠**中间这一档**才能回答 —— 那正是这套纯函数抽出来的目的。
         // ★ 频次：每次 ensure_init 一条（首初始化 + 5 秒退避后的重试），不在每帧路径上。
         //   ⚠️ soft_fail 的 12 次重试会各打一条 —— 与既有的 soft_fail 行同频，不额外刷屏。
-        // ★ registry= 必须区分「探过但没命中」与「压根没探」：Mode::External 不探注册表，
-        //   此时 ProbeResults::registry 仍是默认值，照直打会读出"探过、结果是 no_registry"这个假事实
-        //   （§五.6 日志口径自洽）。所以没探就写 "-"。
-        const char *const reg_field = (g_provider_mode != ngx_provider_pick::Mode::External)
+        // ★ registry= 必须区分「探过但没命中」与「压根没探」：Mode::External 或 auto 直绑外部代理时
+        //   不探注册表，此时 ProbeResults::registry 仍是默认值，照直打会读出假事实，所以没探就写 "-"。
+        const char *const reg_field = tried_registry
                                           ? ngx_provider_pick::stage_reason(probes.registry)
                                           : "-";
         log_ngx_core(blog::Level::Error, L"ngx_core provider pick mode=%hs registry=%hs external=%d decision=%hs",
@@ -2476,8 +2487,9 @@ static bool ensure_init_prepare(InitContext &ctx)
 
         ngxprobe::mark_bound(ctx.hit);
     }
-    // 走到这里 ⇒ 第二轮裁决为 UseRegistry 或 UseExternal，两条都意味着"来源已经绑定好"：
-    //   UseRegistry 时 hit 由 try_nvidia_registry() 填好；UseExternal 时由 try_external() 填好。
+    // 走到这里 ⇒ 最终裁决为 UseRegistry 或 UseExternal，两条都意味着"来源已经绑定好"：
+    //   UseRegistry 时 hit 由 try_nvidia_registry() 填好；
+    //   UseExternal 时由 try_loaded_external_proxy() 或 try_external() 填好。
     //   ⇒ 与改动前一样，下面一行 provider resolved= 一定打得出真实的 kind/path。
 
     // ---- 第 3 步收尾：来源取证（Error 级 ⇒ 默认 NgxLogLevel=1 就可见）----

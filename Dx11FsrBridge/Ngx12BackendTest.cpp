@@ -378,6 +378,85 @@ static void test_fence_wait_predicates()
     CHECK(!is_fence_value_reached(UINT64_MAX, UINT64_MAX));
 }
 
+// ---- is_real_nvngx_basename / is_external_ngx_proxy_candidate_path：Issue #36 外部代理过滤 ----
+static void test_external_ngx_proxy_candidate_path()
+{
+    CHECK(is_real_nvngx_basename(L"_nvngx.dll"));
+    CHECK(is_real_nvngx_basename(L"_NVNGX.DLL"));
+    CHECK(is_real_nvngx_basename(L"C:\\Windows\\System32\\DriverStore\\FileRepository\\nv_dispi.inf\\_nvngx.dll"));
+    CHECK(is_real_nvngx_basename(L"C:/Game/Dir/_NvNgX.DlL"));
+    CHECK(!is_real_nvngx_basename(nullptr));
+    CHECK(!is_real_nvngx_basename(L""));
+    CHECK(!is_real_nvngx_basename(L"nvngx.dll"));
+    CHECK(!is_real_nvngx_basename(L"_nvngx.dll.bak"));
+    CHECK(!is_real_nvngx_basename(L"_nvngx.dl"));
+    CHECK(!is_real_nvngx_basename(L"x_nvngx.dll"));
+    CHECK(!is_real_nvngx_basename(L"C:\\Dir\\"));
+    CHECK(!is_real_nvngx_basename(L"C:\\Opti\\OptiScaler.dll"));
+    CHECK(!is_real_nvngx_basename(L"C:\\Opti\\nvngx_dlss.dll"));
+
+    const wchar_t *sys = L"C:\\Windows\\System32";
+    const wchar_t *sys_slash = L"C:\\Windows\\System32\\";
+    const wchar_t *sys_fwd = L"C:/Windows/System32";
+
+    // 允许：OptiScaler 嵌套/平铺及非系统目录改名代理
+    CHECK(is_external_ngx_proxy_candidate_path(L"C:\\Games\\payload\\OptiScaler\\OptiScaler.dll", sys));
+    CHECK(is_external_ngx_proxy_candidate_path(
+        L"C:\\Games\\payload\\OptiScaler_Nightly\\OptiScaler\\OptiScaler.dll", sys));
+    CHECK(is_external_ngx_proxy_candidate_path(L"C:\\Games\\GenshinImpact\\dxgi.dll", sys));
+    CHECK(is_external_ngx_proxy_candidate_path(L"C:\\Games\\GenshinImpact\\nvngx.dll", sys));
+    CHECK(is_external_ngx_proxy_candidate_path(L"C:\\Games\\GenshinImpact\\version.dll", sys));
+    CHECK(is_external_ngx_proxy_candidate_path(L"C:\\Games\\GenshinImpact\\winmm.dll", sys));
+    CHECK(is_external_ngx_proxy_candidate_path(L"C:\\Games\\GenshinImpact\\d3d12.dll", sys));
+    CHECK(is_external_ngx_proxy_candidate_path(L"C:\\Games\\GenshinImpact\\OptiScaler.asi", sys));
+    CHECK(is_external_ngx_proxy_candidate_path(L"C:\\Games\\nvngx_dls.dll", sys));
+
+    // 边界：同前缀兄弟目录、短路径、system_dir 为空/null/反斜杠
+    CHECK(is_external_ngx_proxy_candidate_path(L"C:\\Windows\\System32Extra\\OptiScaler.dll", sys));
+    CHECK(is_external_ngx_proxy_candidate_path(L"C:\\Windows\\System32Extra\\OptiScaler.dll", sys_slash));
+    CHECK(is_external_ngx_proxy_candidate_path(L"C:\\Win\\a.dll", sys));
+    CHECK(is_external_ngx_proxy_candidate_path(L"C:\\Windows\\System32", sys));
+    CHECK(is_external_ngx_proxy_candidate_path(L"C:\\Games\\OptiScaler.dll", nullptr));
+    CHECK(is_external_ngx_proxy_candidate_path(L"C:\\Games\\OptiScaler.dll", L""));
+    CHECK(is_external_ngx_proxy_candidate_path(L"C:\\Games\\OptiScaler.dll", L"\\"));
+
+    // 拒绝：空/null、驱动本体 _nvngx.dll（任意位置）、特征 snippet nvngx_dlss*.dll（任意大小写/位置）
+    CHECK(!is_external_ngx_proxy_candidate_path(nullptr, sys));
+    CHECK(!is_external_ngx_proxy_candidate_path(L"", sys));
+    CHECK(!is_external_ngx_proxy_candidate_path(L"C:\\Games\\Dir\\", sys));
+    CHECK(!is_external_ngx_proxy_candidate_path(L"_nvngx.dll", sys));
+    CHECK(!is_external_ngx_proxy_candidate_path(L"C:\\Games\\_NVNGX.DLL", sys));
+    CHECK(!is_external_ngx_proxy_candidate_path(
+        L"C:\\Windows\\System32\\DriverStore\\FileRepository\\nv\\_nvngx.dll", sys));
+    CHECK(!is_external_ngx_proxy_candidate_path(L"C:\\Games\\nvngx_dlss.dll", sys));
+    CHECK(!is_external_ngx_proxy_candidate_path(L"C:\\Games\\NVNGX_DLSSG.DLL", sys));
+    CHECK(!is_external_ngx_proxy_candidate_path(L"C:\\Games\\NvNgx_DlSsD.dll", sys));
+
+    // 拒绝：System32 下任意模块（含斜杠方向、大小写与尾部反斜杠）
+    CHECK(!is_external_ngx_proxy_candidate_path(L"C:\\Windows\\System32\\dxgi.dll", sys));
+    CHECK(!is_external_ngx_proxy_candidate_path(L"C:\\WINDOWS\\System32\\nvngx.dll", sys));
+    CHECK(!is_external_ngx_proxy_candidate_path(L"C:\\Windows\\System32\\DriverStore\\foo\\bar.dll", sys_slash));
+    CHECK(!is_external_ngx_proxy_candidate_path(L"c:/windows/system32/DriverStore/foo/bar.dll", sys));
+    CHECK(!is_external_ngx_proxy_candidate_path(L"C:\\Windows\\System32\\dxgi.dll", sys_fwd));
+
+    // OptiScaler.ini [Inputs] EnableDlssInputs 显式关闭判定
+    CHECK(is_optiscaler_dlss_inputs_disabled_value(L"false"));
+    CHECK(is_optiscaler_dlss_inputs_disabled_value(L"FALSE"));
+    CHECK(is_optiscaler_dlss_inputs_disabled_value(L"False"));
+    CHECK(is_optiscaler_dlss_inputs_disabled_value(L"  false \t\r\n"));
+    CHECK(is_optiscaler_dlss_inputs_disabled_value(L"0"));
+    CHECK(is_optiscaler_dlss_inputs_disabled_value(L" 0 "));
+    CHECK(!is_optiscaler_dlss_inputs_disabled_value(nullptr));
+    CHECK(!is_optiscaler_dlss_inputs_disabled_value(L""));
+    CHECK(!is_optiscaler_dlss_inputs_disabled_value(L"   "));
+    CHECK(!is_optiscaler_dlss_inputs_disabled_value(L"auto"));
+    CHECK(!is_optiscaler_dlss_inputs_disabled_value(L"true"));
+    CHECK(!is_optiscaler_dlss_inputs_disabled_value(L"1"));
+    CHECK(!is_optiscaler_dlss_inputs_disabled_value(L"falsehood"));
+    CHECK(!is_optiscaler_dlss_inputs_disabled_value(L"00"));
+    CHECK(!is_optiscaler_dlss_inputs_disabled_value(L"01"));
+}
+
 int main()
 {
     test_typed_d12_color_format();
@@ -392,6 +471,7 @@ int main()
     test_route_select_release_all();
     test_should_route_ngx_to_d3d12();
     test_fence_wait_predicates();
+    test_external_ngx_proxy_candidate_path();
 
     std::printf("Ngx12BackendTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
