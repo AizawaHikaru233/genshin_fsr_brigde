@@ -713,13 +713,15 @@ void main(uint3 id : SV_DispatchThreadID)
 
 // 2026-12-25（DLSS SR 静态世界 FP32 运动矢量去量化）：
 // [32,8,1] 每线程沿 x 隔 32 列处理 4 像素（tile 128×8），行常量外提，
-// 仅在静止镜头门控 cam_gate > 0 且权重 w_cam > 0 时原地写回共享 MV 纹理。
+// 仅在 NgxSrMvDequant=1、非角色掩码像素（t1 raw_src.b <= 0.5）、10-bit 真实量化步长门控
+// q1_cam_px 驱动的 cam_gate > 0 且权重 w_cam > 0 时原地写回共享 MV 纹理。
 inline constexpr char g_dequant_upscale_mv_hlsl[] = R"HLSL(
 cbuffer DequantUpscaleMvParams : register(b0)
 {
     float4 clip_to_prev_clip[4];
 };
 Texture2D<float> in_depth : register(t0);
+Texture2D<float4> in_motion_raw : register(t1);
 RWTexture2D<float2> io_mv : register(u0);
 
 [numthreads(32, 8, 1)]
@@ -729,7 +731,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     io_mv.GetDimensions(w, h);
     uint dw = 0u, dh = 0u;
     in_depth.GetDimensions(dw, dh);
-    if (w == 0u || h == 0u || dw != w || dh != h)
+    uint mw = 0u, mh = 0u;
+    in_motion_raw.GetDimensions(mw, mh);
+    if (w == 0u || h == 0u || dw != w || dh != h || mw != w || mh != h)
         return;
 
     uint y = gid.y * 8u + gtid.y;
@@ -754,6 +758,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float2 raw_mv = io_mv[dst];
         if (isnan(z_ndc) || isinf(z_ndc) || any(isnan(raw_mv)) || any(isinf(raw_mv)))
             continue;
+        // 2026-12-28（Issue #38）：跳过原神角色/动态掩码（b > 0.5）及 NaN，避免把人物面部/发丝钳回背景。
+        float4 raw_src = in_motion_raw.Load(int3(dst, 0));
+        if (!(raw_src.b <= 0.5f))
+            continue;
 
         float uv_x = (float(px) + 0.5) / wf;
         float cur_ndc_x = uv_x * 2.0 - 1.0;
@@ -769,8 +777,12 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         if (any(isnan(cam_mv)) || any(isinf(cam_mv)))
             continue;
 
-        float2 cam_px = abs(cam_mv) * float2(wf, hf);
-        float cam_gate = smoothstep(0.05, 0.50, max(cam_px.x, cam_px.y));
+        // 2026-12-28（Issue #38）：仅由 cam_mv 派生的 10-bit 平方编码 1 LSB 像素步长门控，
+        // 严禁混入 abs(game_mv)，防止低速镜头或静止镜头下的高速动态物体误触发。
+        float2 d_cam = 0.5 * sqrt(abs(cam_mv));
+        float2 q1_cam = 8.0 * max(d_cam, float2(1.0 / 1023.0, 1.0 / 1023.0)) / 1023.0;
+        float2 q1_cam_px = q1_cam * float2(wf, hf);
+        float cam_gate = smoothstep(0.45, 0.90, max(q1_cam_px.x, q1_cam_px.y));
         if (!(cam_gate > 0.0))
             continue;
 

@@ -386,6 +386,7 @@ void set_render_preset(int v);
 void set_frame_time_delta(bool on);
 void set_use_reactive_mask(bool on);
 void set_cloth_depth_repair(bool on);
+void set_sr_mv_dequant(bool on);
 void set_depth_scale(float scale);
 void set_log_level(int lv);
 void set_passthrough(bool on);

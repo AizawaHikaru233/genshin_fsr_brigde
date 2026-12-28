@@ -736,6 +736,7 @@ bool g_preset_ever_written = false;
 bool g_set_frame_time_delta = true;
 bool g_use_reactive = false;
 std::atomic<bool> g_cloth_depth_repair { false };
+std::atomic<bool> g_sr_mv_dequant { false };
 float g_depth_scale = 1.0f;
 bool g_passthrough = false;
 bool g_refuse_unsupported = false;
@@ -3027,6 +3028,11 @@ void set_cloth_depth_repair(bool on)
     g_cloth_depth_repair.store(on, std::memory_order_release);
 }
 
+void set_sr_mv_dequant(bool on)
+{
+    g_sr_mv_dequant.store(on, std::memory_order_release);
+}
+
 void set_depth_scale(float scale)
 {
     g_depth_scale = (scale > 0.0f && scale <= 64.0f) ? scale : 1.0f;
@@ -3629,8 +3635,13 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
     // 2026-12-25（DLSS SR 静态世界 FP32 运动矢量去量化）：
     // 仅在非升格 10-bit MV、depth_scale==1 且相机有效运动时原地去量化共享 motion_d11；
     // flip_fusion == false 时，NgxDlssG 会读取已去量化的 motion_d11 并执行近似幂等的二次去量化。
-    if (!mv_precision::is_upgraded_motion_format(static_cast<std::uint32_t>(motion_slot->fmt)) &&
-        std::fabs(g_depth_scale - 1.0f) < 1e-6f && g_inst.depth_srv && g_inst.motion_uav)
+    if (g_sr_mv_dequant.load(std::memory_order_relaxed) &&
+        motion_slot != nullptr && motion_slot->srv && depth_slot != nullptr &&
+        ngx_dlssg::is_cloth_supported_motion_format(static_cast<std::uint32_t>(motion_slot->fmt)) &&
+        !mv_precision::is_upgraded_motion_format(static_cast<std::uint32_t>(motion_slot->fmt)) &&
+        std::fabs(g_depth_scale - 1.0f) < 1e-6f && g_inst.depth_srv && g_inst.motion_uav &&
+        depth_slot->w == key.rw && depth_slot->h == key.rh &&
+        motion_slot->w == key.rw && motion_slot->h == key.rh)
     {
         ngx_dlssg::CameraPoseInput cam_in {};
         cam_in.valid = in.camera_pose.valid;
@@ -3645,8 +3656,8 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
         if (g_inst.cam_tracker.step(cam_in, key.rw, key.rh, instance_key,
                                     in.reset || g_inst.first_frame, clip_to_prev) &&
             ngxshaders::dispatch_dequant_upscale_mv_cs(
-                ctx, g_d11_device.Get(), g_inst.depth_srv.Get(), g_inst.motion_uav.Get(),
-                clip_to_prev, key.rw, key.rh, &ngx12_shader_log_cb))
+                ctx, g_d11_device.Get(), g_inst.depth_srv.Get(), motion_slot->srv.Get(),
+                g_inst.motion_uav.Get(), clip_to_prev, key.rw, key.rh, &ngx12_shader_log_cb))
         {
             if (!g_inst.sr_mv_dequant_logged)
             {

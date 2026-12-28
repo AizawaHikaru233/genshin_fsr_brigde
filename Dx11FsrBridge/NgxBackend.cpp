@@ -653,6 +653,7 @@ bool                      g_preset_ever_written = false;
 bool                      g_dt_enabled    = true;
 bool                      g_use_reactive  = false;
 static std::atomic<bool>  g_cloth_depth_repair { false };
+static std::atomic<bool>  g_sr_mv_dequant { false };
 
 // 2026-12-26（OSD/FPS 浮窗 NGX D3D11 超分 GPU 耗时）：1/32 帧降采样 + 3 槽 DONOTFLUSH 非阻塞查询；
 // 关闭 OSD/FPS 浮窗时仅 1 次 relaxed 读、零 D3D11 调用。
@@ -5903,8 +5904,13 @@ static void maybe_repair_sr_cloth_depth(ID3D11DeviceContext *ctx, const ffx::Fra
 static void maybe_dequant_sr_mv(ID3D11DeviceContext *ctx, const ffx::FrameInput &in,
                                 NgxInstance &inst)
 {
-    if (!mv_precision::is_upgraded_motion_format(static_cast<std::uint32_t>(inst.motion_src_fmt)) &&
-        std::fabs(g_depth_scale - 1.0f) < 1e-6f && inst.depth_srv && inst.motion_uav && g_device)
+    if (g_sr_mv_dequant.load(std::memory_order_relaxed) &&
+        ngx_dlssg::is_cloth_supported_motion_format(static_cast<std::uint32_t>(inst.motion_src_fmt)) &&
+        !mv_precision::is_upgraded_motion_format(static_cast<std::uint32_t>(inst.motion_src_fmt)) &&
+        std::fabs(g_depth_scale - 1.0f) < 1e-6f &&
+        inst.depth_srv && inst.motion_uav && inst.motion_src_srv != nullptr && g_device &&
+        inst.depth_src_w == inst.rw && inst.depth_src_h == inst.rh &&
+        inst.motion_src_w == inst.rw && inst.motion_src_h == inst.rh)
     {
         ngx_dlssg::CameraPoseInput cam_in {};
         cam_in.valid = in.camera_pose.valid;
@@ -5919,8 +5925,8 @@ static void maybe_dequant_sr_mv(ID3D11DeviceContext *ctx, const ffx::FrameInput 
         if (inst.cam_tracker.step(cam_in, inst.rw, inst.rh, inst.key,
                                   in.reset || inst.first, clip_to_prev) &&
             ngxshaders::dispatch_dequant_upscale_mv_cs(
-                ctx, g_device.Get(), inst.depth_srv.Get(), inst.motion_uav.Get(),
-                clip_to_prev, inst.rw, inst.rh, &log_ngx_error))
+                ctx, g_device.Get(), inst.depth_srv.Get(), inst.motion_src_srv,
+                inst.motion_uav.Get(), clip_to_prev, inst.rw, inst.rh, &log_ngx_error))
         {
             if (!inst.sr_mv_dequant_logged)
             {
@@ -6411,6 +6417,11 @@ void set_use_reactive_mask(bool on)
 void set_cloth_depth_repair(bool on)
 {
     g_cloth_depth_repair.store(on, std::memory_order_release);
+}
+
+void set_sr_mv_dequant(bool on)
+{
+    g_sr_mv_dequant.store(on, std::memory_order_release);
 }
 
 void set_upscale_timing_enabled(bool enabled) noexcept

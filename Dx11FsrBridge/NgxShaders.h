@@ -20,6 +20,7 @@ bool ensure_dequant_mv_shader(ID3D11Device *dev, LogErrorFn log_err);
 bool dispatch_dequant_upscale_mv_cs(ID3D11DeviceContext *ctx,
                                     ID3D11Device *dev,
                                     ID3D11ShaderResourceView *depth_srv,
+                                    ID3D11ShaderResourceView *motion_raw_srv,
                                     ID3D11UnorderedAccessView *motion_uav,
                                     const float clip_to_prev_clip[16],
                                     std::uint32_t rw, std::uint32_t rh,

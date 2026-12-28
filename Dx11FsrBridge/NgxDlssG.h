@@ -2106,13 +2106,19 @@ inline bool is_identity_reprojection(const float clip_to_prev_clip[16],
 
 // 2026-12-25（DLSS SR 静态世界 FP32 运动矢量去量化）：
 // 底向上像素坐标 (pixel_x, pixel_y_bottom) 的 CPU oracle，精确复现 g_dequant_upscale_mv_hlsl。
-// 内部直接实现静止镜头门控 cam_gate 与 w_cam，避免与无门控的 dequantize_static_mv_pixel 混用。
+// 内部直接实现基于 10-bit 真实量化步长 q1_cam_px 的门控 cam_gate 与 w_cam，避免与无门控的
+// dequantize_static_mv_pixel 混用。
+// 2026-12-28（Issue #38）：新增 motion_raw_b 角色/动态掩码排除（!(b <= 0.5f) 跳过，含 NaN），
+// 并将 cam_gate 改为仅由 cam_mv 派生的 q1_cam_px ∈ [0.45, 0.90] px。
 inline MvDequantOut dequantize_static_upscale_mv_pixel(float pixel_x, float pixel_y_bottom,
                                                        float z_ndc, float raw_mv_x, float raw_mv_y,
                                                        const float clip_to_prev_clip[16],
-                                                       float render_w, float render_h) noexcept
+                                                       float render_w, float render_h,
+                                                       float motion_raw_b = 0.0f) noexcept
 {
     const MvDequantOut fail_open { raw_mv_x, raw_mv_y, false };
+    if (!(motion_raw_b <= 0.5f))
+        return fail_open;
     const double w = static_cast<double>(render_w);
     const double h = static_cast<double>(render_h);
     if (!(w > 0.0) || !(h > 0.0) || clip_to_prev_clip == nullptr)
@@ -2164,11 +2170,15 @@ inline MvDequantOut dequantize_static_upscale_mv_pixel(float pixel_x, float pixe
         !std::isfinite(static_cast<float>(cam_mv_y)))
         return fail_open;
 
-    // 静止镜头门控：像素级位移在 [0.05, 0.50] 之间平滑开启，避免微动时误吞动态微运动。
-    const double cam_px_x = std::fabs(cam_mv_x) * w;
-    const double cam_px_y = std::fabs(cam_mv_y) * h;
-    const double cam_px_max = std::fmax(cam_px_x, cam_px_y);
-    double s = (cam_px_max - 0.05) / (0.50 - 0.05);
+    // 2026-12-28（Issue #38）：仅由 cam_mv 派生的 10-bit 平方编码 1 LSB 像素步长门控，
+    // 严禁混入 abs(game_mv)，防止低速镜头或静止镜头下的高速动态物体误触发。
+    const double d_cam_x = 0.5 * std::sqrt(std::fabs(cam_mv_x));
+    const double d_cam_y = 0.5 * std::sqrt(std::fabs(cam_mv_y));
+    const double min_d = 1.0 / 1023.0;
+    const double q1_cam_x = 8.0 * std::fmax(d_cam_x, min_d) / 1023.0;
+    const double q1_cam_y = 8.0 * std::fmax(d_cam_y, min_d) / 1023.0;
+    const double q1_cam_px_max = std::fmax(q1_cam_x * w, q1_cam_y * h);
+    double s = (q1_cam_px_max - 0.45) / (0.90 - 0.45);
     if (s < 0.0)
         s = 0.0;
     else if (s > 1.0)
@@ -2180,7 +2190,6 @@ inline MvDequantOut dequantize_static_upscale_mv_pixel(float pixel_x, float pixe
     // SR 共享缓冲为顶向下/Y 翻转约定：计算前翻到顶左坐标系，写回前再翻回。
     const double game_mv_x = static_cast<double>(raw_mv_x);
     const double game_mv_y = -static_cast<double>(raw_mv_y);
-    const double min_d = 1.0 / 1023.0;
     const double d_est_x =
         0.5 * std::sqrt(std::fmax(std::fabs(cam_mv_x), std::fabs(game_mv_x)));
     const double d_est_y =

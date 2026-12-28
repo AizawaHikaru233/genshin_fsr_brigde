@@ -426,6 +426,8 @@ struct Config
     bool ngx_mv_precision_upgrade = false;
     // 2026-12-25（DLSS SR 共享深度 1/4 JFA 前景布料深度补全）：默认 0（关）。
     bool ngx_cloth_depth_repair = false;
+    // 2026-12-28（Issue #38）：DLSS SR 静态世界 FP32 运动矢量去量化开关（NgxSrMvDequant，默认 0=关）。
+    bool ngx_sr_mv_dequant = false;
 #endif
     std::wstring run_label;
 };
@@ -2614,6 +2616,11 @@ void load_config()
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxClothDepthRepair", 0, config_path.c_str()) != 0;
     ngx::set_cloth_depth_repair(g_config.ngx_cloth_depth_repair);
     ngx12::set_cloth_depth_repair(g_config.ngx_cloth_depth_repair);
+    // 2026-12-28（Issue #38）：仅在非升格 10-bit MV 下按 q1_cam_px 门控介入，默认 0（关）。
+    g_config.ngx_sr_mv_dequant =
+        GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxSrMvDequant", 0, config_path.c_str()) != 0;
+    ngx::set_sr_mv_dequant(g_config.ngx_sr_mv_dequant);
+    ngx12::set_sr_mv_dequant(g_config.ngx_sr_mv_dequant);
 #endif
     g_config.fb_motion_vectors_jittered =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbMotionVectorsJittered", 0, config_path.c_str()) != 0;

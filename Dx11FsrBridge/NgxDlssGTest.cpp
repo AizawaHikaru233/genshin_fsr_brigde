@@ -3403,6 +3403,136 @@ void test_dequantize_static_upscale_mv_pixel()
         r = dequantize_static_upscale_mv_pixel(10.0f, 20.0f, kZ, rx, ry, m_small_w, kW, kH);
         CHECK(!r.replaced && r.x == rx && r.y == ry);
     }
+
+    // 6) Issue #38 回归：1080p 低/中速镜头（0.5 / 1.0 / 4.0 / 6.0 px）及 4K（2.0 / 3.0 px）下
+    //    真实 10-bit 量化步长 q1_cam_px <= 0.45，cam_gate 必须为 0，即使 raw_mv == cam_mv 也不替换。
+    {
+        auto q1_cam_px_of = [](float cam_px, float dim) -> double
+        {
+            const double cmv = static_cast<double>(cam_px) / static_cast<double>(dim);
+            const double d_cam = 0.5 * std::sqrt(std::fabs(cmv));
+            const double min_d = 1.0 / 1023.0;
+            const double q1 = 8.0 * std::fmax(d_cam, min_d) / 1023.0;
+            return q1 * static_cast<double>(dim);
+        };
+
+        const float speeds_1080p[] = { 0.5f, 1.0f, 4.0f, 6.0f };
+        for (float cpx : speeds_1080p)
+        {
+            CHECK(q1_cam_px_of(cpx, 1920.0f) <= 0.45);
+            float m[16] {};
+            const float cmv = cpx / 1920.0f;
+            make_clip_to_prev(cmv, 0.0f, m);
+            const float raw_x = cmv + 0.0001f;
+            const float raw_y = 0.0f;
+            const MvDequantOut r =
+                dequantize_static_upscale_mv_pixel(500.0f, 300.0f, kZ, raw_x, raw_y, m, 1920.0f, 1080.0f);
+            CHECK(!r.replaced && r.x == raw_x && r.y == raw_y);
+        }
+
+        const float speeds_4k[] = { 2.0f, 3.0f };
+        for (float cpx : speeds_4k)
+        {
+            CHECK(q1_cam_px_of(cpx, 3840.0f) <= 0.45);
+            float m[16] {};
+            const float cmv = cpx / 3840.0f;
+            make_clip_to_prev(cmv, 0.0f, m);
+            const float raw_x = cmv + 0.00005f;
+            const float raw_y = 0.0f;
+            const MvDequantOut r =
+                dequantize_static_upscale_mv_pixel(1000.0f, 600.0f, kZ, raw_x, raw_y, m, 3840.0f, 2160.0f);
+            CHECK(!r.replaced && r.x == raw_x && r.y == raw_y);
+        }
+    }
+
+    // 7) 全分辨率（720p / 1080p / 1440p / 4K / 8K）零 MV 随镜角色不变式：
+    //    任一轴 q1_cam_px > 0.45 时，raw_mv = (0, 0) 必须原样保留（!r.replaced）。
+    {
+        struct Res
+        {
+            float w;
+            float h;
+        };
+        const Res resolutions[] = {
+            { 1280.0f, 720.0f },
+            { 1920.0f, 1080.0f },
+            { 2560.0f, 1440.0f },
+            { 3840.0f, 2160.0f },
+            { 7680.0f, 4320.0f },
+        };
+        auto q1_px = [](float cmv, float dim) -> double
+        {
+            const double d_cam = 0.5 * std::sqrt(std::fabs(static_cast<double>(cmv)));
+            const double min_d = 1.0 / 1023.0;
+            return (8.0 * std::fmax(d_cam, min_d) / 1023.0) * static_cast<double>(dim);
+        };
+        for (const Res &res : resolutions)
+        {
+            // X 轴刚过 0.45 阈值及更高速度；Y 轴同理。
+            const float c_min_x = static_cast<float>(((0.45 * 1023.0 / 4.0) * (0.45 * 1023.0 / 4.0)) / res.w);
+            const float c_min_y = static_cast<float>(((0.45 * 1023.0 / 4.0) * (0.45 * 1023.0 / 4.0)) / res.h);
+            const float x_cases[] = { c_min_x * 1.02f, c_min_x * 4.0f, 0.04f * res.w };
+            for (float cpx : x_cases)
+            {
+                const float cmvx = cpx / res.w;
+                CHECK(q1_px(cmvx, res.w) > 0.45);
+                float m[16] {};
+                make_clip_to_prev(cmvx, 0.0f, m);
+                const MvDequantOut r =
+                    dequantize_static_upscale_mv_pixel(res.w * 0.5f, res.h * 0.5f, kZ, 0.0f, 0.0f, m, res.w, res.h);
+                CHECK(!r.replaced && r.x == 0.0f && r.y == 0.0f);
+            }
+            const float y_cases[] = { c_min_y * 1.02f, c_min_y * 4.0f, 0.04f * res.h };
+            for (float cpy : y_cases)
+            {
+                const float cmvy = cpy / res.h;
+                CHECK(q1_px(cmvy, res.h) > 0.45);
+                float m[16] {};
+                make_clip_to_prev(0.0f, cmvy, m);
+                const MvDequantOut r =
+                    dequantize_static_upscale_mv_pixel(res.w * 0.5f, res.h * 0.5f, kZ, 0.0f, 0.0f, m, res.w, res.h);
+                CHECK(!r.replaced && r.x == 0.0f && r.y == 0.0f);
+            }
+        }
+    }
+
+    // 8) 静止镜头高速动态物体防误开：cam_px = 0.02 px、大幅 raw_mv 不得把 cam_gate 拉起。
+    {
+        float m[16] {};
+        make_clip_to_prev(0.02f / kW, 0.0f, m);
+        const float raw_x = 0.08f;
+        const float raw_y = -0.05f;
+        const MvDequantOut r =
+            dequantize_static_upscale_mv_pixel(500.0f, 300.0f, kZ, raw_x, raw_y, m, kW, kH);
+        CHECK(!r.replaced && r.x == raw_x && r.y == raw_y);
+    }
+
+    // 9) 角色掩码排除：高速扫视下 b > 0.5 或 NaN 跳过；b = 0.0 / 0.5 正常替换。
+    {
+        float m[16] {};
+        make_clip_to_prev(0.04f, 0.02f, m);
+        const float q1 = 4.0f * std::sqrt(0.04f) / 1023.0f;
+        const float raw_x = 0.04f + 0.5f * q1;
+        const float raw_y = -(0.02f + 0.5f * q1);
+
+        const float skip_masks[] = { 0.51f, 1.0f, qnan };
+        for (float mask_b : skip_masks)
+        {
+            const MvDequantOut r =
+                dequantize_static_upscale_mv_pixel(500.0f, 300.0f, kZ, raw_x, raw_y, m, kW, kH, mask_b);
+            CHECK(!r.replaced && r.x == raw_x && r.y == raw_y);
+        }
+
+        const float allow_masks[] = { 0.0f, 0.5f };
+        for (float mask_b : allow_masks)
+        {
+            const MvDequantOut r =
+                dequantize_static_upscale_mv_pixel(500.0f, 300.0f, kZ, raw_x, raw_y, m, kW, kH, mask_b);
+            CHECK(r.replaced);
+            CHECK(std::fabs(r.x - 0.04f) < 1e-5f);
+            CHECK(std::fabs(r.y - (-0.02f)) < 1e-5f);
+        }
+    }
 }
 
 void test_upscale_camera_tracker()

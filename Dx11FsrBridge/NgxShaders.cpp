@@ -61,6 +61,7 @@ bool g_downsample_pq_attempted = false;
 // 2026-12-25（DLSS SR 静态世界 FP32 运动矢量去量化）：独立 CS/CB 与熔断标志，绝不污染主链状态。
 ComPtr<ID3D11ComputeShader> g_dequant_mv_cs;
 ComPtr<ID3D11Buffer> g_dequant_mv_cb;
+ID3D11Device *g_dequant_mv_device = nullptr;
 bool g_dequant_mv_compile_failed = false;
 bool g_dequant_mv_attempted = false;
 // 2026-12-25（DLSS SR 共享深度 1/4 JFA 前景布料深度补全）：独立状态与熔断标志，绝不污染主链。
@@ -626,11 +627,47 @@ bool ensure_downsample_shaders(ID3D11Device *dev, bool pq_linear, LogErrorFn log
 
 bool ensure_dequant_mv_shader(ID3D11Device *dev, LogErrorFn log_err)
 {
-    if (g_dequant_mv_cs != nullptr && g_dequant_mv_cb != nullptr)
+    if (dev == nullptr)
+        return false;
+    // 2026-12-28（Issue #38）：跟踪所属设备，设备切换时先清理旧资源与 attempted，
+    // 避免新设备被旧设备的 attempted=true 永久挡住。
+    if (g_dequant_mv_device != nullptr && g_dequant_mv_device != dev)
+    {
+        g_dequant_mv_cs.Reset();
+        g_dequant_mv_cb.Reset();
+        g_dequant_mv_attempted = false;
+        g_dequant_mv_device = nullptr;
+    }
+    if (g_dequant_mv_device == dev && g_dequant_mv_cs != nullptr && g_dequant_mv_cb != nullptr)
         return true;
-    if (g_dequant_mv_compile_failed || g_dequant_mv_attempted || dev == nullptr)
+    if (g_dequant_mv_compile_failed || g_dequant_mv_attempted)
         return false;
     g_dequant_mv_attempted = true;
+    g_dequant_mv_device = dev;
+
+    // 2026-12-28（Issue #38）：RWTexture2D<float2> 原地读写需设备支持 TypedUAVLoadAdditionalFormats
+    // 且 DXGI_FORMAT_R16G16_FLOAT 支持 UAV_TYPED_LOAD；属于设备能力探测，失败绝不置进程级 compile_failed。
+    D3D11_FEATURE_DATA_D3D11_OPTIONS2 opt2 {};
+    const HRESULT opt_hr =
+        dev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS2, &opt2, sizeof(opt2));
+    if (FAILED(opt_hr) || opt2.TypedUAVLoadAdditionalFormats == FALSE)
+    {
+        if (log_err != nullptr)
+            log_err(L"ngx_core dequant_upscale_mv_unsupported step=options2 hr=0x%08X typed_uav_load=%d (跳过 SR MV 去量化)",
+                    static_cast<unsigned>(opt_hr), opt2.TypedUAVLoadAdditionalFormats ? 1 : 0);
+        return false;
+    }
+    D3D11_FEATURE_DATA_FORMAT_SUPPORT2 fmt2 {};
+    fmt2.InFormat = DXGI_FORMAT_R16G16_FLOAT;
+    const HRESULT fmt_hr =
+        dev->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2, &fmt2, sizeof(fmt2));
+    if (FAILED(fmt_hr) || (fmt2.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD) == 0u)
+    {
+        if (log_err != nullptr)
+            log_err(L"ngx_core dequant_upscale_mv_unsupported step=format_support2 hr=0x%08X out=0x%08X (跳过 SR MV 去量化)",
+                    static_cast<unsigned>(fmt_hr), static_cast<unsigned>(fmt2.OutFormatSupport2));
+        return false;
+    }
 
     const CsBuildResult rc = compile_cs(
         dev, log_err,
@@ -667,21 +704,22 @@ bool ensure_dequant_mv_shader(ID3D11Device *dev, LogErrorFn log_err)
 bool dispatch_dequant_upscale_mv_cs(ID3D11DeviceContext *ctx,
                                     ID3D11Device *dev,
                                     ID3D11ShaderResourceView *depth_srv,
+                                    ID3D11ShaderResourceView *motion_raw_srv,
                                     ID3D11UnorderedAccessView *motion_uav,
                                     const float clip_to_prev_clip[16],
                                     std::uint32_t rw, std::uint32_t rh,
                                     LogErrorFn log_err)
 {
-    if (ctx == nullptr || dev == nullptr || depth_srv == nullptr || motion_uav == nullptr ||
-        clip_to_prev_clip == nullptr || rw == 0u || rh == 0u)
+    if (ctx == nullptr || dev == nullptr || depth_srv == nullptr || motion_raw_srv == nullptr ||
+        motion_uav == nullptr || clip_to_prev_clip == nullptr || rw == 0u || rh == 0u)
         return false;
     if (!ensure_dequant_mv_shader(dev, log_err))
         return false;
 
     ctx->UpdateSubresource(g_dequant_mv_cb.Get(), 0u, nullptr, clip_to_prev_clip, 0u, 0u);
     ctx->CSSetShader(g_dequant_mv_cs.Get(), nullptr, 0u);
-    ID3D11ShaderResourceView *srvs[1] = { depth_srv };
-    ctx->CSSetShaderResources(0u, 1u, srvs);
+    ID3D11ShaderResourceView *srvs[2] = { depth_srv, motion_raw_srv };
+    ctx->CSSetShaderResources(0u, 2u, srvs);
     ID3D11Buffer *cbs[1] = { g_dequant_mv_cb.Get() };
     ctx->CSSetConstantBuffers(0u, 1u, cbs);
     ID3D11UnorderedAccessView *uavs[1] = { motion_uav };
@@ -689,11 +727,11 @@ bool dispatch_dequant_upscale_mv_cs(ID3D11DeviceContext *ctx,
 
     ctx->Dispatch(((rw - 1u) / 128u) + 1u, ((rh - 1u) / 8u) + 1u, 1u);
 
-    // 对称解绑顺序：u0 -> t0 -> b0 -> CS。
+    // 对称解绑顺序：u0 -> t0..t1 -> b0 -> CS。
     ID3D11UnorderedAccessView *null_uavs[1] = { nullptr };
     ctx->CSSetUnorderedAccessViews(0u, 1u, null_uavs, nullptr);
-    ID3D11ShaderResourceView *null_srvs[1] = { nullptr };
-    ctx->CSSetShaderResources(0u, 1u, null_srvs);
+    ID3D11ShaderResourceView *null_srvs[2] = { nullptr, nullptr };
+    ctx->CSSetShaderResources(0u, 2u, null_srvs);
     ID3D11Buffer *null_cbs[1] = { nullptr };
     ctx->CSSetConstantBuffers(0u, 1u, null_cbs);
     ctx->CSSetShader(nullptr, nullptr, 0u);
@@ -981,6 +1019,7 @@ void on_device_lost() noexcept
     g_downsample_pq_encode_cs.Reset();
     g_dequant_mv_cs.Reset();
     g_dequant_mv_cb.Reset();
+    g_dequant_mv_device = nullptr;
     g_merged_2uav = false;
     g_merged_pq_2uav = false;
     g_motion_1uav = false;
@@ -1015,6 +1054,7 @@ void detach_on_process_exit() noexcept
     (void)g_downsample_pq_encode_cs.Detach();
     (void)g_dequant_mv_cs.Detach();
     (void)g_dequant_mv_cb.Detach();
+    g_dequant_mv_device = nullptr;
     (void)g_cloth_seed_cs.Detach();
     (void)g_cloth_jfa_cs.Detach();
     (void)g_cloth_apply_cs.Detach();
