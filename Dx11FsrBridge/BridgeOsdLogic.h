@@ -90,20 +90,6 @@ inline FpsCorner resolve_fps_corner(int cfg_corner, bool optiscaler_present) noe
     return optiscaler_present ? FpsCorner::TopRight : FpsCorner::TopLeft;
 }
 
-constexpr std::uint64_t k_closed_hotkey_poll_interval_ms = 30u;
-
-// 2026-12-28（OSD 关闭态热键轮询节流）：按时间间隔而非固定帧数门控轮询，
-// 避免 60 FPS/限帧下 16 帧 ≈ 267 ms 漏掉短按；时钟回绕、首次调用或间隔为 0 时放行。
-inline constexpr bool should_poll_closed_hotkey(
-    std::uint64_t now_ms,
-    std::uint64_t last_poll_ms,
-    std::uint64_t interval_ms = k_closed_hotkey_poll_interval_ms) noexcept
-{
-    if (interval_ms == 0u || last_poll_ms == 0u || now_ms < last_poll_ms)
-        return true;
-    return (now_ms - last_poll_ms) >= interval_ms;
-}
-
 // ---- 120 帧环形 FPS / 帧时间 / 1% Low 统计 ----
 
 class FpsTracker
@@ -725,6 +711,8 @@ struct RuntimeSnapshot
     bool upscale_hot_toggleable = true;
     bool fg_hot_toggleable = false;
     bool fg_is_streamline = false;
+    int dlssg_max_gen = 0; // slDLSSGGetState 探测到的 max_frames_to_generate；0=未探测（UI 退化为原版 6 项）
+    bool dlssg_dynamic_supported = false; // slDLSSGGetState 探测到支持 Dynamic MFG
     bool reflex_boost_hot_toggleable = false;
     bool optiscaler_present = false;
     bool optiscaler_fg_takeover = false;
@@ -734,6 +722,59 @@ struct RuntimeSnapshot
     std::vector<ModelVersionOption> ngx_sr_options;
     std::vector<ModelVersionOption> ngx_fg_options;
 };
+
+// FbFrameGenBackend 取值（与 Dx11FsrBridge.cpp 的 BackendPref 枚举一致；该枚举不对外暴露，故此处本地定义）。
+inline constexpr int k_frame_gen_backend_auto = 0;
+inline constexpr int k_frame_gen_backend_native = 1;
+inline constexpr int k_frame_gen_backend_ngx = 2;
+
+// 2026-12-28（OSD 子选项按后端解耦）：帧生成后端判定改为纯函数，供 OSD 显示与单测共用。
+// 原版用「超分为 NGX」推断帧生成后端，超分切到 DLSS 后 FFX FG 子选项会一并消失；
+// fb_frame_gen_backend 语义 0=auto / 1=native / 2=ngx 不变，auto 时跟随实际超分后端。
+inline constexpr bool frame_gen_backend_is_dlssg(int fb_frame_gen_backend,
+                                                 bool backend_is_native) noexcept
+{
+    if (fb_frame_gen_backend == k_frame_gen_backend_ngx)
+        return true;
+    if (fb_frame_gen_backend == k_frame_gen_backend_auto)
+        return !backend_is_native;
+    return false;
+}
+
+inline constexpr bool frame_gen_backend_is_native(int fb_frame_gen_backend,
+                                                  bool backend_is_native) noexcept
+{
+    if (fb_frame_gen_backend == k_frame_gen_backend_native)
+        return true;
+    if (fb_frame_gen_backend == k_frame_gen_backend_auto)
+        return backend_is_native;
+    return false;
+}
+
+// 2026-12-28（E2 回归修复）：原版 `fg_backend_dlssg || fg_is_streamline` 在用户显式选择 FFX FG
+// （fb_frame_gen_backend==1）且未重启时，运行态 fg_is_streamline 仍为 true（Streamline 交换链未重建），
+// 导致 DLSS-G 倍率块与 FFX FG 子选项同时显示。fg_is_streamline 兜底只应服务于 auto（0）：
+// 即超分热切回落 FFX、帧生成后端仍跟随 auto 时，倍率项保持可调（原版 2026-12-27 注释的场景）。
+inline constexpr bool dlssg_mode_combo_visible(bool fg_backend_dlssg,
+                                               int fb_frame_gen_backend,
+                                               bool fg_is_streamline) noexcept
+{
+    return fg_backend_dlssg || (fb_frame_gen_backend == k_frame_gen_backend_auto && fg_is_streamline);
+}
+
+// DLSS-G 固定倍率档位数（2x/3x/4x/5x/6x），与 BridgeOsd.cpp 里 dlssg_items 的固定档位一一对应；
+// 单一来源是为了 dlssg_items 增减档位时下方 clamp 不至于静默腐烂。
+inline constexpr int k_dlssg_fixed_mode_count = 5;
+
+// 2026-12-28（按真实能力展示倍率）：只列出运行期探测到的档位，避免用户选到硬件不支持的倍率后被
+// resolve_effective_mfg 静默钳制。未探测（max_gen<=0）时保持原版 6 项，不改变现网行为。
+inline constexpr int dlssg_mode_combo_count(int dlssg_max_gen, bool dlssg_dynamic_supported) noexcept
+{
+    if (dlssg_max_gen <= 0)
+        return k_dlssg_fixed_mode_count + 1;
+    // 项数 = 固定倍率数（2x..(max_gen+1)x，最多 k_dlssg_fixed_mode_count 个）+ 可选 dynamic。
+    return std::clamp(dlssg_max_gen, 1, k_dlssg_fixed_mode_count) + (dlssg_dynamic_supported ? 1 : 0);
+}
 
 // 生成 INI 编辑列表：
 //   当 baseline != nullptr 时，仅输出相对 baseline 发生变化的键，绝不误改用户其他手动配置。

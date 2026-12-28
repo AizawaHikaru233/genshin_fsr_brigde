@@ -3,7 +3,6 @@
 #include "BridgeOsdLogic.h"
 
 #include <cmath>
-#include <cstdint>
 #include <cstdio>
 #include <string>
 
@@ -389,33 +388,64 @@ static void test_ngx_dlssg_dynamic_fps_preservation()
     CHECK(!has_any_changes(dyn_auto, dyn_oob));
 }
 
-static void test_closed_hotkey_poll_gate()
+// 2026-12-28（OSD 子选项按后端解耦）：帧生成后端判定 / DLSS-G 倍率块显示条件 / 项数 真值表。
+static void test_frame_gen_backend_predicates()
 {
-    CHECK(k_closed_hotkey_poll_interval_ms == 30u);
+    // fb_frame_gen_backend：0=auto（跟随实际超分后端）、1=native、2=ngx
+    CHECK(frame_gen_backend_is_dlssg(2, true));
+    CHECK(frame_gen_backend_is_dlssg(2, false));
+    CHECK(frame_gen_backend_is_dlssg(0, false));
+    CHECK(!frame_gen_backend_is_dlssg(0, true));
+    CHECK(!frame_gen_backend_is_dlssg(1, true));
+    CHECK(!frame_gen_backend_is_dlssg(1, false));
+    CHECK(!frame_gen_backend_is_dlssg(99, false));
 
-    // 首次采样（last == 0）放行
-    CHECK(should_poll_closed_hotkey(0u, 0u));
-    CHECK(should_poll_closed_hotkey(10u, 0u));
+    CHECK(frame_gen_backend_is_native(1, false));
+    CHECK(frame_gen_backend_is_native(1, true));
+    CHECK(frame_gen_backend_is_native(0, true));
+    CHECK(!frame_gen_backend_is_native(0, false));
+    CHECK(!frame_gen_backend_is_native(2, true));
+    CHECK(!frame_gen_backend_is_native(2, false));
+    CHECK(!frame_gen_backend_is_native(99, true));
 
-    // now == last 与未满 30 ms 抑制
-    CHECK(!should_poll_closed_hotkey(100u, 100u));
-    CHECK(!should_poll_closed_hotkey(129u, 100u));
+    // 两谓词互斥（合法取值下不得同时为真）
+    for (int bk = 0; bk <= 2; ++bk)
+    {
+        for (int native = 0; native <= 1; ++native)
+        {
+            const bool is_native = (native == 1);
+            CHECK(!(frame_gen_backend_is_dlssg(bk, is_native) &&
+                    frame_gen_backend_is_native(bk, is_native)));
+        }
+    }
 
-    // 恰好 30 ms 与超出 30 ms 放行
-    CHECK(should_poll_closed_hotkey(130u, 100u));
-    CHECK(should_poll_closed_hotkey(150u, 100u));
+    // dlssg_mode_combo_visible：(fg_backend_dlssg, fb_frame_gen_backend, fg_is_streamline)
+    // E2 回归：显式 FFX FG(1) + 未重启 Streamline 仍就绪 → 必须隐藏（原 || 写法会误显示）
+    CHECK(!dlssg_mode_combo_visible(false, k_frame_gen_backend_native, true));
+    CHECK(!dlssg_mode_combo_visible(false, k_frame_gen_backend_native, false));
+    // 评审要求的 auto 兜底：auto(0) + 超分回落 FFX 但 Streamline 仍就绪 → 显示
+    CHECK(dlssg_mode_combo_visible(false, k_frame_gen_backend_auto, true));
+    CHECK(!dlssg_mode_combo_visible(false, k_frame_gen_backend_auto, false));
+    // 帧生成后端为 DLSS-G 时无论 Streamline 状态与 auto 均显示
+    CHECK(dlssg_mode_combo_visible(true, k_frame_gen_backend_ngx, true));
+    CHECK(dlssg_mode_combo_visible(true, k_frame_gen_backend_ngx, false));
+    CHECK(dlssg_mode_combo_visible(true, k_frame_gen_backend_auto, false));
+    // 显式 FFX FG 时即使 fg_is_streamline 为真，fg_backend_dlssg 必为 false（与 is_dlssg 谓词一致）
+    CHECK(!frame_gen_backend_is_dlssg(k_frame_gen_backend_native, false));
 
-    // 自定义间隔
-    CHECK(!should_poll_closed_hotkey(149u, 100u, 50u));
-    CHECK(should_poll_closed_hotkey(150u, 100u, 50u));
-
-    // 时钟回绕 fail-open
-    CHECK(should_poll_closed_hotkey(50u, 100u));
-    CHECK(should_poll_closed_hotkey(0u, UINT64_MAX));
-
-    // interval == 0 始终放行
-    CHECK(should_poll_closed_hotkey(100u, 100u, 0u));
-    CHECK(should_poll_closed_hotkey(101u, 100u, 0u));
+    // 项数：未探测 → 固定档位数+1（原版 6 项）；探测到 max_gen → 2x..(max_gen+1)x，支持动态时 +1
+    CHECK(dlssg_mode_combo_count(0, false) == k_dlssg_fixed_mode_count + 1);
+    CHECK(dlssg_mode_combo_count(0, true) == k_dlssg_fixed_mode_count + 1);
+    CHECK(dlssg_mode_combo_count(-1, false) == k_dlssg_fixed_mode_count + 1);
+    CHECK(dlssg_mode_combo_count(1, false) == 1);
+    CHECK(dlssg_mode_combo_count(1, true) == 2);
+    // max_gen=3 → 2x/3x/4x 三档（变更单「目标 3」），支持动态时再加 dynamic 一项。
+    CHECK(dlssg_mode_combo_count(3, false) == 3);
+    CHECK(dlssg_mode_combo_count(3, true) == 4);
+    CHECK(dlssg_mode_combo_count(k_dlssg_fixed_mode_count, false) == k_dlssg_fixed_mode_count);
+    CHECK(dlssg_mode_combo_count(k_dlssg_fixed_mode_count, true) == k_dlssg_fixed_mode_count + 1);
+    CHECK(dlssg_mode_combo_count(k_dlssg_fixed_mode_count + 3, false) == k_dlssg_fixed_mode_count);
+    CHECK(dlssg_mode_combo_count(k_dlssg_fixed_mode_count + 3, true) == k_dlssg_fixed_mode_count + 1);
 }
 
 int main()
@@ -429,7 +459,7 @@ int main()
     test_low_latency_hot_switch();
     test_optiscaler_manages_dlssg_mode();
     test_ngx_dlssg_dynamic_fps_preservation();
-    test_closed_hotkey_poll_gate();
+    test_frame_gen_backend_predicates();
 
     // 2026-12-27（DLSS-G 帧生成渲染预设）：OSD 脏态、重启提示、钳制与 INI 往返测试。
     {

@@ -2713,6 +2713,9 @@ void set_upscaler_paused(bool paused) noexcept;
 // 2026-12-25（Reflex Boost 热切）：记录目标 Boost 模式并置脏，由建链或下一帧 Present 前安全下发。
 void set_reflex_boost(bool boost) noexcept;
 bool is_reflex_boost() noexcept;
+// 2026-12-28（OSD 按真实能力展示 DLSS-G 倍率）：返回 slDLSSGGetState 探测到的 MFG 能力拷贝。
+// g_mfg_caps 为文件局部且受 g_control_mutex 保护，这里在锁内拷贝后返回，调用方不得持该锁调用。
+MfgCapabilities mfg_capabilities() noexcept;
 
 // ---- 运行期回调解耦（不依赖其他模块符号）----
 using PoolExportFn = bool (*)(void *user, void *snapshot_out);
