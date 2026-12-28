@@ -2057,7 +2057,9 @@ MrtOut main(float4 pos : SV_Position)
                     return E_FAIL;
 
                 bool used_d12_bypass = false;
-                const bool want_d12_bypass = (!m_streamline_mode && callbacks.bypass_reshade_d3d12);
+                // 2026-12-28（原生 XeFG 后端）：是否绕过 ReShade D3D12 由调用方 callbacks.bypass_reshade_d3d12 统一决定
+                // （原生 XeFG 绕过 ReShade D3D12，避免 RenoDX 对 D3D12 Compute PSO 报错刷屏，改由外层 D3D11 包装 ReShade）。
+                const bool want_d12_bypass = callbacks.bypass_reshade_d3d12;
                 if (FAILED(create_d3d12_device_maybe_bypass_reshade(
                         adapter.Get(), want_d12_bypass, &m_d12_dev, used_d12_bypass)) ||
                     !m_d12_dev)
@@ -8030,7 +8032,7 @@ MrtOut main(float4 pos : SV_Position)
         out.d12_device = d12;
         out.proxy_swapchain = static_cast<IDXGISwapChain1 *>(proxy);
         out.raw_dxgi_create_sc_for_hwnd =
-            (callbacks.streamline.create_swapchain == nullptr && callbacks.bypass_reshade_d3d12)
+            callbacks.bypass_reshade_d3d12
                 ? proxy->query_raw_dxgi_create_sc_for_hwnd()
                 : nullptr;
         return S_OK;

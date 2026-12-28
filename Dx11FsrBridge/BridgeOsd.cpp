@@ -454,7 +454,8 @@ bool upload_font_atlas_locked(ID3D11Device *device, float scale)
         "均帧时间其他设置独立通道倍率热切换立即"
         "暂退让匹配手重切跨换挂链归属并仍更需改保上采样紧凑单行锁定不透明度更新间隔毫秒复位"
         "直派发绕过半节拍零残留通接管调整请内细项下卡支持所选或初始化生效"
-        "预设覆盖渲染重组标准质量轻量高性能开销通过为");
+        "预设覆盖渲染重组标准质量轻量高性能开销通过为"
+        "异步计算队列原版目标动态锐化最高兼容稳定探测回退显刷率");
     builder.BuildRanges(&ranges);
 
     wchar_t win_dir[MAX_PATH] {};
@@ -752,7 +753,7 @@ void apply_pending_live_changes_locked(bool &out_yielded, bool &out_need_restart
     out_need_restart_part = has_restart_changes(
         g_applied_cfg, g_cfg,
         g_rt.upscale_hot_toggleable, g_rt.fg_hot_toggleable, g_rt.fg_is_streamline,
-        g_rt.reflex_boost_hot_toggleable);
+        g_rt.reflex_boost_hot_toggleable, g_rt.fg_is_xefg);
     apply_live_cb_locked();
     // 2026-12-25：立即刷新运行态，若超分/FG 不匹配导致退让，则自动取消勾选并同步 g_applied_cfg
     // （不改动 g_saved_cfg），避免切回原超分后自动恢复帧生成。
@@ -846,7 +847,7 @@ void save_config_to_ini_locked(bool did_apply = false, bool yielded = false,
         const bool had_restart = has_restart_changes(
             g_saved_cfg, g_cfg,
             g_rt.upscale_hot_toggleable, g_rt.fg_hot_toggleable, g_rt.fg_is_streamline,
-            g_rt.reflex_boost_hot_toggleable);
+            g_rt.reflex_boost_hot_toggleable, g_rt.fg_is_xefg);
         g_saved_cfg = g_cfg;
         ++g_save_count;
         if (did_apply)
@@ -1242,13 +1243,16 @@ void draw_single_page_body()
 
     // 帧生成后端（跨后端需保存重启；即使接入 OptiScaler 仍保留可选）
     {
-        const char *fg_bk_zh[] = { "跟随超分 (auto)", "FFX FG (native)", "DLSS-G (ngx)" };
-        const char *fg_bk_en[] = { "Follow (auto)", "FFX FG (native)", "DLSS-G (ngx)" };
+        const char *fg_bk_zh[] = { "跟随超分 (auto)", "FFX FG (native)", "DLSS-G (ngx)", "XeFG (dlssg-to-xefg)" };
+        const char *fg_bk_en[] = { "Follow (auto)", "FFX FG (native)", "DLSS-G (ngx)", "XeFG (dlssg-to-xefg)" };
+        const int fg_bk_count = g_rt.dlssg_compiled ? 4 : 2;
+        if (g_cfg.fb_frame_gen_backend >= fg_bk_count)
+            g_cfg.fb_frame_gen_backend = 0;
         ImGui::SetNextItemWidth(combo_w);
         ImGui::Combo(tr("帧生成后端 (重启)", "FG Backend (Restart)"), &g_cfg.fb_frame_gen_backend,
-                     (g_lang == Language::Zh) ? fg_bk_zh : fg_bk_en, 3);
-        help_tooltip("选择 FFX FG 或 DLSS-G 后端（需保存重启）；若当前显卡不支持所选后端，将自动回落到 FFX FSR 帧生成。",
-                     "Select FFX FG or DLSS-G backend (restart required). Auto-falls back to FFX FSR FG if unsupported on this GPU.");
+                     (g_lang == Language::Zh) ? fg_bk_zh : fg_bk_en, fg_bk_count);
+        help_tooltip("选择 FFX FG、DLSS-G 或原生内置 XeFG 后端（需保存重启）；若当前显卡不支持或缺少运行库，将自动回落到 FFX FSR 帧生成。",
+                     "Select FFX FG, DLSS-G, or native XeFG backend (restart required). Auto-falls back to FFX FSR FG if unsupported or DLLs missing.");
         if (g_rt.fg_startup_failed)
         {
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.00f, 0.45f, 0.35f, 1.00f));
@@ -1267,14 +1271,98 @@ void draw_single_page_body()
         }
     }
 
+    // 2026-12-28（原生 XeFG 后端）：原生 XeFG 专属控制区与 DLSS-G / FFX FG 控制区互斥显示，避免出现重复倍率下拉框。
+    const bool show_xefg_ui =
+        g_rt.dlssg_compiled &&
+        (g_cfg.fb_frame_gen_backend == bridge_osd_logic::k_frame_gen_backend_xefg ||
+         (g_cfg.fb_frame_gen_backend == bridge_osd_logic::k_frame_gen_backend_auto && g_rt.fg_is_xefg));
+    if (show_xefg_ui)
+    {
+        if (g_rt.fg_is_xefg)
+        {
+            const std::string hdr = g_rt.xefg_mode_label.empty()
+                                        ? std::string(tr("XeFG 帧生成 · 运行中", "XeFG Frame Gen · Active"))
+                                        : (std::string(tr("XeFG 帧生成 (", "XeFG Frame Gen (")) +
+                                           g_rt.xefg_mode_label + ")");
+            ImGui::TextColored(ImVec4(0.45f, 0.78f, 1.00f, 1.00f), "%s", hdr.c_str());
+        }
+        else
+        {
+            ImGui::TextColored(ImVec4(0.45f, 0.78f, 1.00f, 1.00f), "%s",
+                               tr("XeFG 帧生成（保存并重启生效）", "XeFG Frame Gen (Save & Restart)"));
+        }
+        const char *xefg_mode_items[] = { "2x", "3x", "4x", "5x", "6x", "dynamic" };
+        ImGui::SetNextItemWidth(combo_w);
+        ImGui::Combo(g_rt.fg_is_xefg ? tr("XeFG 倍率", "XeFG Mode")
+                                     : tr("XeFG 倍率 (重启)", "XeFG Mode (Restart)"),
+                     &g_cfg.xefg_mode, xefg_mode_items, 6);
+        help_tooltip("原生 XeFG 激活时点击「应用」立即热切换 2x~6x 与动态倍率。",
+                     "Hot-switchable 2x-6x & Dynamic MFG on Apply while native XeFG is active.");
+        if (g_cfg.xefg_mode == 5)
+        {
+            ImGui::SetNextItemWidth(combo_w);
+            ImGui::SliderInt(tr("动态目标帧率", "Dynamic Target FPS"),
+                             &g_cfg.xefg_dynamic_target_fps, 0, 360,
+                             g_cfg.xefg_dynamic_target_fps < 30 ? tr("自动 (显示器刷新率)", "Auto (Display Hz)") : "%d FPS");
+            help_tooltip("仅 dynamic 模式下生效；设为 0 自动匹配当前显示器刷新率（30~360 FPS 可热切）。",
+                         "Active in dynamic mode only; 0 auto-matches display refresh rate (30-360 FPS hot-switchable).");
+        }
+        const char *xefg_bk_zh[] = {
+            "自动 (推荐)",
+            "WMMA (AMD 7000/9000)",
+            "DP4a (AMD 6000)",
+            "Cuda (Nvidia)",
+            "原版 XeFG (Stock)",
+        };
+        const char *xefg_bk_en[] = {
+            "Auto (Recommended)",
+            "WMMA (AMD 7000/9000)",
+            "DP4a (AMD 6000)",
+            "Cuda (Nvidia)",
+            "Stock XeFG",
+        };
+        ImGui::SetNextItemWidth(combo_w);
+        ImGui::Combo(tr("XeFG 后端 (重启)", "XeFG Backend (Restart)"),
+                     &g_cfg.xefg_backend,
+                     (g_lang == Language::Zh) ? xefg_bk_zh : xefg_bk_en, 5);
+        help_tooltip("按显卡架构自动选择最优后端：AMD 7000/9000 走 WMMA，AMD 6000 走 DP4a，NVIDIA 走 Cuda（需保存重启）。",
+                     "Auto-picks optimal backend: WMMA for AMD RDNA3/4, DP4a for RDNA2, Cuda for NVIDIA (restart required).");
+        const char *xefg_model_zh[] = {
+            "默认 (18 · 最高质量)",
+            "Model 18",
+            "Model 17",
+            "Model 16",
+            "Model 15",
+        };
+        const char *xefg_model_en[] = {
+            "Default (18 · Best Quality)",
+            "Model 18",
+            "Model 17",
+            "Model 16",
+            "Model 15",
+        };
+        ImGui::SetNextItemWidth(combo_w);
+        ImGui::Combo(tr("XeFG 模型 (重启)", "XeFG Model (Restart)"),
+                     &g_cfg.xefg_model,
+                     (g_lang == Language::Zh) ? xefg_model_zh : xefg_model_en, 5);
+        ImGui::Checkbox(tr("异步计算 (重启)", "Async Compute (Restart)"), &g_cfg.xefg_async_compute);
+        help_tooltip("在独立异步计算队列上执行 XeFG（AMD/Intel 用 HIGH、NVIDIA 用 NORMAL，默认开启，不兼容时自动静默回退 DIRECT 队列）。",
+                     "Run XeFG on a dedicated Async Compute queue (HIGH on AMD/Intel, NORMAL on NVIDIA; auto-falls back to DIRECT if unsupported).");
+        ImGui::SameLine();
+        ImGui::Checkbox(tr("CleanUI (重启)", "CleanUI (Restart)"), &g_cfg.xefg_clean_ui);
+        ImGui::SameLine();
+        ImGui::Checkbox(tr("锐化 (重启)", "Sharp (Restart)"), &g_cfg.xefg_sharp);
+    }
+
     // 2026-12-28（显示条件改用纯函数）：原版 `is_ngx || fg_is_streamline` 在超分为 FFX 且 DLSS-G
     // 未运行时仍显示倍率项，与实际帧生成后端不符；现按「帧生成后端为 DLSS-G，或 auto + Streamline 已就绪」判定。
     // 2026-12-28（E2 回归）：显式选 FFX FG 后未重启时 fg_is_streamline 仍为 true，不能再单独作为显示条件，
     // 否则会与下方 FFX FG 子选项同时出现；兜底只对 auto 生效（见 dlssg_mode_combo_visible 注释）。
     // 2026-12-27：Streamline DLSS-G 激活时即便超分回落到 FFX 也应保留倍率下拉框可调；
     // 仅当 OptiScaler 确实接管 FG/DLSS-G 倍率时才置灰锁定该控件。
-    if (bridge_osd_logic::dlssg_mode_combo_visible(fg_backend_dlssg, g_cfg.fb_frame_gen_backend,
-                                                   g_rt.fg_is_streamline))
+    if (!show_xefg_ui &&
+        bridge_osd_logic::dlssg_mode_combo_visible(fg_backend_dlssg, g_cfg.fb_frame_gen_backend,
+                                                   g_rt.fg_is_streamline && !g_rt.fg_is_xefg))
     {
         const bool lock_dlssg_mode = g_rt.optiscaler_present && g_rt.optiscaler_fg_takeover;
         if (lock_dlssg_mode)
@@ -1822,7 +1910,7 @@ void build_menu_window_locked(std::uint32_t width, std::uint32_t height)
         const bool dirty_restart = has_restart_changes(
             g_saved_cfg, g_cfg,
             g_rt.upscale_hot_toggleable, g_rt.fg_hot_toggleable, g_rt.fg_is_streamline,
-            g_rt.reflex_boost_hot_toggleable);
+            g_rt.reflex_boost_hot_toggleable, g_rt.fg_is_xefg);
 
         if (now < g_save_msg_until && !g_save_msg.empty())
         {

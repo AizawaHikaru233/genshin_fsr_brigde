@@ -506,10 +506,18 @@ struct EditableConfig
     std::string ngx_feature_dir;  // 空=自动，否则选中 DLSS 版本所在目录（写入 NgxFeatureDirs）
     int ngx_render_preset = 0;  // 0=Default, 11=K(Transformer v1), 13=M/12=L(Transformer v2); INI 仍兼容 5..15 — NGX 热切换
     bool fb_frame_gen = false;
-    int fb_frame_gen_backend = 0; // 0=auto, 1=native, 2=ngx
+    int fb_frame_gen_backend = 0; // 0=auto, 1=native, 2=ngx, 3=xefg
     int ngx_dlssg_mode = 0; // 0=2x, 1=3x, 2=4x, 3=5x, 4=6x, 5=dynamic
     int ngx_dlssg_dynamic_target_fps = 0; // 0=自动；30..1000 仅 mode==5 时有效（经 OSD 保存不丢失）
     int ngx_dlssg_render_preset = 0; // 0=Default, 1=A, 2=B, 3=C（重启生效，经 NVAPI DRS 覆盖）
+    // 2026-12-28（原生 XeFG 后端）：原生 XeFG 专属配置项
+    int xefg_mode = 0; // 0=2x, 1=3x, 2=4x, 3=5x, 4=6x, 5=dynamic（XeFG 运行时热切换）
+    int xefg_dynamic_target_fps = 0; // 0=自动显示器刷新率；30..1000 仅 xefg_mode==5 时有效
+    int xefg_backend = 0; // 0=auto, 1=wmma, 2=dp4a, 3=cuda, 4=stock（重启生效）
+    int xefg_model = 0; // 0=default(18), 1=18, 2=17, 3=16, 4=15（重启生效）
+    bool xefg_clean_ui = false;
+    bool xefg_sharp = false;
+    bool xefg_async_compute = true;
     bool fb_nameplate_split = true;
     bool fb_nameplate_hires = true;
     bool ffx_non_linear = false;
@@ -549,6 +557,27 @@ inline std::string format_ngx_dlssg_mode(int mode_idx, int dynamic_target_fps)
     if (eff_fps != 0)
         return "dynamic:" + std::to_string(eff_fps);
     return kNgxDlssg[std::clamp(mode_idx, 0, 5)];
+}
+
+inline int xefg_model_str_to_idx(const std::string &s) noexcept
+{
+    if (s == "18") return 1;
+    if (s == "17") return 2;
+    if (s == "16") return 3;
+    if (s == "15") return 4;
+    return 0;
+}
+
+inline const char *xefg_model_idx_to_str(int idx) noexcept
+{
+    switch (idx)
+    {
+    case 1: return "18";
+    case 2: return "17";
+    case 3: return "16";
+    case 4: return "15";
+    default: return "";
+    }
 }
 
 // 2026-12-27：判定 OptiScaler 是否实际接管 FG/DLSS-G 倍率；
@@ -621,18 +650,30 @@ inline bool has_restart_changes(const EditableConfig &saved, const EditableConfi
                                 bool upscale_hot_ok = true,
                                 bool fg_hot_ok = false,
                                 bool fg_is_streamline = false,
-                                bool reflex_hot_ok = false) noexcept
+                                bool reflex_hot_ok = false,
+                                bool fg_is_xefg = false) noexcept
 {
     const bool upscale_needs_restart = (!upscale_hot_ok) && (saved.fb_upscale != cur.fb_upscale);
     const bool fg_toggle_needs_restart = (!fg_hot_ok) && (saved.fb_frame_gen != cur.fb_frame_gen);
     const bool dlssg_needs_restart =
-        (!fg_is_streamline) &&
+        (!fg_is_streamline || fg_is_xefg) &&
         (saved.ngx_dlssg_mode != cur.ngx_dlssg_mode ||
          effective_ngx_dlssg_dynamic_fps(saved.ngx_dlssg_mode, saved.ngx_dlssg_dynamic_target_fps) !=
              effective_ngx_dlssg_dynamic_fps(cur.ngx_dlssg_mode, cur.ngx_dlssg_dynamic_target_fps));
+    const bool xefg_mode_needs_restart =
+        (!fg_is_xefg) &&
+        (saved.xefg_mode != cur.xefg_mode ||
+         effective_ngx_dlssg_dynamic_fps(saved.xefg_mode, saved.xefg_dynamic_target_fps) !=
+             effective_ngx_dlssg_dynamic_fps(cur.xefg_mode, cur.xefg_dynamic_target_fps));
     return upscale_needs_restart ||
            fg_toggle_needs_restart ||
            dlssg_needs_restart ||
+           xefg_mode_needs_restart ||
+           saved.xefg_backend != cur.xefg_backend ||
+           saved.xefg_model != cur.xefg_model ||
+           saved.xefg_clean_ui != cur.xefg_clean_ui ||
+           saved.xefg_sharp != cur.xefg_sharp ||
+           saved.xefg_async_compute != cur.xefg_async_compute ||
            saved.ngx_dlssg_render_preset != cur.ngx_dlssg_render_preset ||
            saved.fb_frame_gen_backend != cur.fb_frame_gen_backend ||
            saved.ffx_fg_dll_path != cur.ffx_fg_dll_path ||
@@ -665,6 +706,14 @@ inline bool has_any_changes(const EditableConfig &saved, const EditableConfig &c
            saved.ngx_dlssg_render_preset != cur.ngx_dlssg_render_preset ||
            effective_ngx_dlssg_dynamic_fps(saved.ngx_dlssg_mode, saved.ngx_dlssg_dynamic_target_fps) !=
                effective_ngx_dlssg_dynamic_fps(cur.ngx_dlssg_mode, cur.ngx_dlssg_dynamic_target_fps) ||
+           saved.xefg_mode != cur.xefg_mode ||
+           effective_ngx_dlssg_dynamic_fps(saved.xefg_mode, saved.xefg_dynamic_target_fps) !=
+               effective_ngx_dlssg_dynamic_fps(cur.xefg_mode, cur.xefg_dynamic_target_fps) ||
+           saved.xefg_backend != cur.xefg_backend ||
+           saved.xefg_model != cur.xefg_model ||
+           saved.xefg_clean_ui != cur.xefg_clean_ui ||
+           saved.xefg_sharp != cur.xefg_sharp ||
+           saved.xefg_async_compute != cur.xefg_async_compute ||
            saved.ffx_frame_gen_hudless != cur.ffx_frame_gen_hudless ||
            saved.ffx_fg_direct_dispatch != cur.ffx_fg_direct_dispatch ||
            saved.fb_low_latency != cur.fb_low_latency ||
@@ -716,6 +765,7 @@ struct RuntimeSnapshot
     float upscale_ms_avg = 0.0f;
     bool backend_is_native = true;
     bool ngx_compiled = false;
+    bool dlssg_compiled = false;
     bool hdr10 = false;
     bool pq_active = false;
     bool fg_active = false;
@@ -727,6 +777,8 @@ struct RuntimeSnapshot
     bool fg_is_streamline = false;
     int dlssg_max_gen = 0; // slDLSSGGetState 探测到的 max_frames_to_generate；0=未探测（UI 退化为原版 6 项）
     bool dlssg_dynamic_supported = false; // slDLSSGGetState 探测到支持 Dynamic MFG
+    bool fg_is_xefg = false;
+    std::string xefg_mode_label;
     bool reflex_boost_hot_toggleable = false;
     bool optiscaler_present = false;
     bool optiscaler_fg_takeover = false;
@@ -741,6 +793,7 @@ struct RuntimeSnapshot
 inline constexpr int k_frame_gen_backend_auto = 0;
 inline constexpr int k_frame_gen_backend_native = 1;
 inline constexpr int k_frame_gen_backend_ngx = 2;
+inline constexpr int k_frame_gen_backend_xefg = 3;
 
 // 2026-12-28（OSD 子选项按后端解耦）：帧生成后端判定改为纯函数，供 OSD 显示与单测共用。
 // 原版用「超分为 NGX」推断帧生成后端，超分切到 DLSS 后 FFX FG 子选项会一并消失；
@@ -839,6 +892,8 @@ inline std::vector<IniEdit> build_ini_edits(const EditableConfig &c,
                                             const EditableConfig *baseline = nullptr)
 {
     static const char *kBackendStr[3] = { "auto", "native", "ngx" };
+    static const char *kFgBackendStr[4] = { "auto", "native", "ngx", "xefg" };
+    static const char *kXeFgBackendStr[5] = { "auto", "wmma", "dp4a", "cuda", "stock" };
     static const char *kLlStr[3] = { "off", "on", "boost" };
     static const char *kLogLv[5] = { "off", "error", "info", "debug", "trace" };
 
@@ -881,7 +936,7 @@ inline std::vector<IniEdit> build_ini_edits(const EditableConfig &c,
     if (baseline == nullptr || baseline->fb_frame_gen != c.fb_frame_gen)
         add(S, "FbFrameGen", c.fb_frame_gen ? "1" : "0");
     if (baseline == nullptr || baseline->fb_frame_gen_backend != c.fb_frame_gen_backend)
-        add(S, "FbFrameGenBackend", kBackendStr[std::clamp(c.fb_frame_gen_backend, 0, 2)]);
+        add(S, "FbFrameGenBackend", kFgBackendStr[std::clamp(c.fb_frame_gen_backend, 0, 3)]);
     if (baseline == nullptr ||
         baseline->ngx_dlssg_mode != c.ngx_dlssg_mode ||
         effective_ngx_dlssg_dynamic_fps(baseline->ngx_dlssg_mode, baseline->ngx_dlssg_dynamic_target_fps) !=
@@ -889,6 +944,21 @@ inline std::vector<IniEdit> build_ini_edits(const EditableConfig &c,
         add(S, "NgxDlssgMode", format_ngx_dlssg_mode(c.ngx_dlssg_mode, c.ngx_dlssg_dynamic_target_fps));
     if (baseline == nullptr || baseline->ngx_dlssg_render_preset != c.ngx_dlssg_render_preset)
         add(S, "NgxDlssgRenderPreset", std::to_string(std::clamp(c.ngx_dlssg_render_preset, 0, 3)));
+    if (baseline == nullptr ||
+        baseline->xefg_mode != c.xefg_mode ||
+        effective_ngx_dlssg_dynamic_fps(baseline->xefg_mode, baseline->xefg_dynamic_target_fps) !=
+            effective_ngx_dlssg_dynamic_fps(c.xefg_mode, c.xefg_dynamic_target_fps))
+        add(S, "XeFgMode", format_ngx_dlssg_mode(c.xefg_mode, c.xefg_dynamic_target_fps));
+    if (baseline == nullptr || baseline->xefg_backend != c.xefg_backend)
+        add(S, "XeFgBackend", kXeFgBackendStr[std::clamp(c.xefg_backend, 0, 4)]);
+    if (baseline == nullptr || baseline->xefg_model != c.xefg_model)
+        add(S, "XeFgModel", xefg_model_idx_to_str(std::clamp(c.xefg_model, 0, 4)));
+    if (baseline == nullptr || baseline->xefg_clean_ui != c.xefg_clean_ui)
+        add(S, "XeFgCleanUi", c.xefg_clean_ui ? "1" : "0");
+    if (baseline == nullptr || baseline->xefg_sharp != c.xefg_sharp)
+        add(S, "XeFgSharp", c.xefg_sharp ? "1" : "0");
+    if (baseline == nullptr || baseline->xefg_async_compute != c.xefg_async_compute)
+        add(S, "XeFgAsyncCompute", c.xefg_async_compute ? "1" : "0");
     if (baseline == nullptr || baseline->ffx_frame_gen_hudless != c.ffx_frame_gen_hudless)
         add(S, "FfxFrameGenHudless", c.ffx_frame_gen_hudless ? "1" : "0");
     if (baseline == nullptr || baseline->ffx_fg_direct_dispatch != c.ffx_fg_direct_dispatch)

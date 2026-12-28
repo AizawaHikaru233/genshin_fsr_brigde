@@ -19,10 +19,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cwchar>
+#include <string>
 
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
 #include <d3d11.h>
 #include <wrl/client.h>
+#include "XeFg/XeFgConfig.h"
 #endif
 
 namespace ngx_dlssg
@@ -2744,6 +2746,16 @@ void set_dilate_mv_config(const DilateMvConfig &cfg) noexcept;
 DilateMvConfig dilate_mv_config() noexcept;
 // 2026-12-20：追加 Streamline 插件搜索目录（由 load_config 注入 NgxFeatureDirs）。
 void add_extra_plugin_dir(const wchar_t *dir);
+
+// 2026-12-28（原生内置 XeFG 进程内提供者）
+void set_xefg_mode(bool enabled) noexcept;
+bool is_xefg_mode() noexcept;
+void set_xefg_config(const xefg_native::Config &cfg) noexcept;
+void set_xefg_antilag2_max_fps(std::uint32_t max_fps) noexcept;
+std::string xefg_active_mode_label();
+int xefg_active_low_latency_kind() noexcept;
+bool xefg_is_reflex_boost_active() noexcept;
+void reset_xefg_on_fallback() noexcept;
 
 bool evaluate_precheck() noexcept;
 bool precheck_allow() noexcept;

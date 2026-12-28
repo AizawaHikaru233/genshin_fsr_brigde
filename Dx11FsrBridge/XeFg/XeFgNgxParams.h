@@ -1,0 +1,495 @@
+#pragma once
+
+// XeFgNgxParams.h —— 与 dlssg_to_xefg_intel_is_better.dll 精确对齐的 NGX ABI 与零堆分配参数表。
+// 独立封装在 xefg_native 命名空间内，避免与 third_party/ngx 头文件符号冲突。
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
+#include <d3d12.h>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+
+struct ID3D11Resource;
+
+namespace xefg_native
+{
+
+using NgxResult = std::uint32_t;
+inline constexpr NgxResult kNgxResultSuccess = 0x1u;
+inline constexpr NgxResult kNgxResultFail = 0xBAD00001u;
+inline constexpr NgxResult kNgxResultInvalidParam = 0xBAD00005u;
+
+enum NgxFeature : std::uint32_t
+{
+    kNgxFeatureFrameGeneration = 11u,
+};
+
+struct NgxHandle
+{
+    unsigned int Id;
+};
+
+struct NgxFeatureCommonInfo;
+
+// MSVC x64 重载虚函数组按声明逆序排放 vtable 槽位（17 槽精确对齐 dlssg_to_xefg_intel_is_better.dll）：
+//   Set 组 [0..7]: void*, ID3D12Resource*, ID3D11Resource*, int, unsigned int, double, float, unsigned long long
+//   Get 组 [8..15]: 同顺序输出指针重载
+//   槽 16 (+0x80): Reset()
+struct NgxParameter
+{
+    virtual void Set(const char *InName, unsigned long long InValue) = 0;
+    virtual void Set(const char *InName, float InValue) = 0;
+    virtual void Set(const char *InName, double InValue) = 0;
+    virtual void Set(const char *InName, unsigned int InValue) = 0;
+    virtual void Set(const char *InName, int InValue) = 0;
+    virtual void Set(const char *InName, ID3D11Resource *InValue) = 0;
+    virtual void Set(const char *InName, ID3D12Resource *InValue) = 0;
+    virtual void Set(const char *InName, void *InValue) = 0;
+
+    virtual NgxResult Get(const char *InName, unsigned long long *OutValue) const = 0;
+    virtual NgxResult Get(const char *InName, float *OutValue) const = 0;
+    virtual NgxResult Get(const char *InName, double *OutValue) const = 0;
+    virtual NgxResult Get(const char *InName, unsigned int *OutValue) const = 0;
+    virtual NgxResult Get(const char *InName, int *OutValue) const = 0;
+    virtual NgxResult Get(const char *InName, ID3D11Resource **OutValue) const = 0;
+    virtual NgxResult Get(const char *InName, ID3D12Resource **OutValue) const = 0;
+    virtual NgxResult Get(const char *InName, void **OutValue) const = 0;
+
+    virtual void Reset() = 0;
+};
+
+// 128 槽单缓存行(64B)对齐开放寻址零堆分配哈希表：
+// - 代际号(m_gen) O(1) Reset，固定 key 首帧建槽后百万帧零字符串拷贝；
+// - 提供编译期 constexpr 预哈希 SetFast 热路径，同时 100% 维持外部 17 槽 NgxParameter vtable ABI。
+class SimpleNgxParameter final : public NgxParameter
+{
+public:
+    enum class Kind : std::uint8_t
+    {
+        None, U64, F32, F64, U32, I32, D11, D12, Ptr
+    };
+
+    struct Entry
+    {
+        std::uint32_t hash = 0;
+        std::uint32_t active_gen = 0;
+        const char *name_ptr = nullptr;
+        union
+        {
+            unsigned long long u64;
+            float f32;
+            double f64;
+            unsigned int u32;
+            int i32;
+            ID3D11Resource *d11;
+            ID3D12Resource *d12;
+            void *ptr;
+        } v {};
+        Kind kind = Kind::None;
+        char key_buf[39] {};
+    };
+    static_assert(sizeof(Entry) == 64u, "SimpleNgxParameter::Entry should fit in one 64B cache line");
+
+    static constexpr std::uint32_t kTableSize = 128u;
+    static constexpr std::uint32_t kTableMask = kTableSize - 1u;
+
+    static constexpr std::uint32_t hash_key_ct(const char *s) noexcept
+    {
+        std::uint32_t h = 2166136261u;
+        for (std::size_t i = 0; s[i] != '\0'; ++i)
+        {
+            h ^= static_cast<unsigned char>(s[i]);
+            h *= 16777619u;
+        }
+        return h ? h : 1u;
+    }
+
+    SimpleNgxParameter() { HardClear(); }
+
+    // 编译期预哈希非虚热路径（供 XeFgSwapChain 每帧写入固定键，零运行时哈希与字符串拷贝）
+    template <std::uint32_t Hash>
+    inline void SetFast(const char *InName, unsigned int InValue) noexcept
+    {
+        if (!InName)
+            return;
+        if (Entry *e = find_or_insert_hashed(InName, Hash, true))
+        {
+            e->kind = Kind::U32;
+            e->v.u32 = InValue;
+        }
+    }
+    template <std::uint32_t Hash>
+    inline void SetFast(const char *InName, float InValue) noexcept
+    {
+        if (!InName)
+            return;
+        if (Entry *e = find_or_insert_hashed(InName, Hash, true))
+        {
+            e->kind = Kind::F32;
+            e->v.f32 = InValue;
+        }
+    }
+    template <std::uint32_t Hash>
+    inline void SetFast(const char *InName, ID3D12Resource *InValue) noexcept
+    {
+        if (!InName)
+            return;
+        if (Entry *e = find_or_insert_hashed(InName, Hash, true))
+        {
+            e->kind = Kind::D12;
+            e->v.d12 = InValue;
+        }
+    }
+    template <std::uint32_t Hash>
+    inline void SetFast(const char *InName, void *InValue) noexcept
+    {
+        if (!InName)
+            return;
+        if (Entry *e = find_or_insert_hashed(InName, Hash, true))
+        {
+            e->kind = Kind::Ptr;
+            e->v.ptr = InValue;
+        }
+    }
+
+    void Set(const char *InName, unsigned long long InValue) override
+    {
+        if (!InName) return;
+        if (Entry *e = find_or_insert(InName)) { e->kind = Kind::U64; e->v.u64 = InValue; }
+    }
+    void Set(const char *InName, float InValue) override
+    {
+        if (!InName) return;
+        if (Entry *e = find_or_insert(InName)) { e->kind = Kind::F32; e->v.f32 = InValue; }
+    }
+    void Set(const char *InName, double InValue) override
+    {
+        if (!InName) return;
+        if (Entry *e = find_or_insert(InName)) { e->kind = Kind::F64; e->v.f64 = InValue; }
+    }
+    void Set(const char *InName, unsigned int InValue) override
+    {
+        if (!InName) return;
+        if (Entry *e = find_or_insert(InName)) { e->kind = Kind::U32; e->v.u32 = InValue; }
+    }
+    void Set(const char *InName, int InValue) override
+    {
+        if (!InName) return;
+        if (Entry *e = find_or_insert(InName)) { e->kind = Kind::I32; e->v.i32 = InValue; }
+    }
+    void Set(const char *InName, ID3D11Resource *InValue) override
+    {
+        if (!InName) return;
+        if (Entry *e = find_or_insert(InName)) { e->kind = Kind::D11; e->v.d11 = InValue; }
+    }
+    void Set(const char *InName, ID3D12Resource *InValue) override
+    {
+        if (!InName) return;
+        if (Entry *e = find_or_insert(InName)) { e->kind = Kind::D12; e->v.d12 = InValue; }
+    }
+    void Set(const char *InName, void *InValue) override
+    {
+        if (!InName) return;
+        if (Entry *e = find_or_insert(InName)) { e->kind = Kind::Ptr; e->v.ptr = InValue; }
+    }
+
+    NgxResult Get(const char *InName, unsigned long long *OutValue) const override
+    {
+        if (!InName || !OutValue) return kNgxResultInvalidParam;
+        const Entry *e = find(InName);
+        if (!e) return kNgxResultFail;
+        switch (e->kind)
+        {
+        case Kind::U64: *OutValue = e->v.u64; return kNgxResultSuccess;
+        case Kind::U32: *OutValue = e->v.u32; return kNgxResultSuccess;
+        case Kind::I32: *OutValue = static_cast<unsigned long long>(e->v.i32); return kNgxResultSuccess;
+        case Kind::F32: *OutValue = double_to_u64_safe(static_cast<double>(e->v.f32)); return kNgxResultSuccess;
+        case Kind::F64: *OutValue = double_to_u64_safe(e->v.f64); return kNgxResultSuccess;
+        default: return kNgxResultFail;
+        }
+    }
+
+    NgxResult Get(const char *InName, float *OutValue) const override
+    {
+        if (!InName || !OutValue) return kNgxResultInvalidParam;
+        const Entry *e = find(InName);
+        if (!e) return kNgxResultFail;
+        switch (e->kind)
+        {
+        case Kind::F32: *OutValue = e->v.f32; return kNgxResultSuccess;
+        case Kind::F64: *OutValue = static_cast<float>(e->v.f64); return kNgxResultSuccess;
+        case Kind::I32: *OutValue = static_cast<float>(e->v.i32); return kNgxResultSuccess;
+        case Kind::U32: *OutValue = static_cast<float>(e->v.u32); return kNgxResultSuccess;
+        case Kind::U64: *OutValue = static_cast<float>(e->v.u64); return kNgxResultSuccess;
+        default: return kNgxResultFail;
+        }
+    }
+
+    NgxResult Get(const char *InName, double *OutValue) const override
+    {
+        if (!InName || !OutValue) return kNgxResultInvalidParam;
+        const Entry *e = find(InName);
+        if (!e) return kNgxResultFail;
+        switch (e->kind)
+        {
+        case Kind::F64: *OutValue = e->v.f64; return kNgxResultSuccess;
+        case Kind::F32: *OutValue = static_cast<double>(e->v.f32); return kNgxResultSuccess;
+        case Kind::I32: *OutValue = static_cast<double>(e->v.i32); return kNgxResultSuccess;
+        case Kind::U32: *OutValue = static_cast<double>(e->v.u32); return kNgxResultSuccess;
+        case Kind::U64: *OutValue = static_cast<double>(e->v.u64); return kNgxResultSuccess;
+        default: return kNgxResultFail;
+        }
+    }
+
+    NgxResult Get(const char *InName, unsigned int *OutValue) const override
+    {
+        if (!InName || !OutValue) return kNgxResultInvalidParam;
+        const Entry *e = find(InName);
+        if (!e) return kNgxResultFail;
+        switch (e->kind)
+        {
+        case Kind::U32: *OutValue = e->v.u32; return kNgxResultSuccess;
+        case Kind::I32: *OutValue = static_cast<unsigned int>(e->v.i32); return kNgxResultSuccess;
+        case Kind::U64: *OutValue = static_cast<unsigned int>(e->v.u64); return kNgxResultSuccess;
+        case Kind::F32: *OutValue = double_to_u32_safe(static_cast<double>(e->v.f32)); return kNgxResultSuccess;
+        case Kind::F64: *OutValue = double_to_u32_safe(e->v.f64); return kNgxResultSuccess;
+        default: return kNgxResultFail;
+        }
+    }
+
+    NgxResult Get(const char *InName, int *OutValue) const override
+    {
+        if (!InName || !OutValue) return kNgxResultInvalidParam;
+        const Entry *e = find(InName);
+        if (!e) return kNgxResultFail;
+        switch (e->kind)
+        {
+        case Kind::I32: *OutValue = e->v.i32; return kNgxResultSuccess;
+        case Kind::U32: *OutValue = static_cast<int>(e->v.u32); return kNgxResultSuccess;
+        case Kind::U64: *OutValue = static_cast<int>(e->v.u64); return kNgxResultSuccess;
+        case Kind::F32: *OutValue = double_to_i32_safe(static_cast<double>(e->v.f32)); return kNgxResultSuccess;
+        case Kind::F64: *OutValue = double_to_i32_safe(e->v.f64); return kNgxResultSuccess;
+        default: return kNgxResultFail;
+        }
+    }
+
+    NgxResult Get(const char *InName, ID3D11Resource **OutValue) const override
+    {
+        if (!InName || !OutValue) return kNgxResultInvalidParam;
+        const Entry *e = find(InName);
+        if (!e) return kNgxResultFail;
+        if (e->kind == Kind::D11) { *OutValue = e->v.d11; return kNgxResultSuccess; }
+        if (e->kind == Kind::Ptr) { *OutValue = static_cast<ID3D11Resource *>(e->v.ptr); return kNgxResultSuccess; }
+        return kNgxResultFail;
+    }
+
+    NgxResult Get(const char *InName, ID3D12Resource **OutValue) const override
+    {
+        if (!InName || !OutValue) return kNgxResultInvalidParam;
+        const Entry *e = find(InName);
+        if (!e) return kNgxResultFail;
+        if (e->kind == Kind::D12) { *OutValue = e->v.d12; return kNgxResultSuccess; }
+        if (e->kind == Kind::Ptr) { *OutValue = static_cast<ID3D12Resource *>(e->v.ptr); return kNgxResultSuccess; }
+        return kNgxResultFail;
+    }
+
+    NgxResult Get(const char *InName, void **OutValue) const override
+    {
+        if (!InName || !OutValue) return kNgxResultInvalidParam;
+        const Entry *e = find(InName);
+        if (!e) return kNgxResultFail;
+        switch (e->kind)
+        {
+        case Kind::Ptr: *OutValue = e->v.ptr; return kNgxResultSuccess;
+        case Kind::D12: *OutValue = static_cast<void *>(e->v.d12); return kNgxResultSuccess;
+        case Kind::D11: *OutValue = static_cast<void *>(e->v.d11); return kNgxResultSuccess;
+        default: return kNgxResultFail;
+        }
+    }
+
+    void Reset() override
+    {
+        if (++m_gen == 0u || m_occupied_count >= 80u)
+            HardClear();
+    }
+
+private:
+    void HardClear() noexcept
+    {
+        m_used_lo = 0u;
+        m_used_hi = 0u;
+        m_occupied_count = 0u;
+        m_gen = 1u;
+    }
+
+    static inline std::uint32_t hash_key(const char *s) noexcept
+    {
+        std::uint32_t h = 2166136261u;
+        for (const unsigned char *p = reinterpret_cast<const unsigned char *>(s); *p; ++p)
+        {
+            h ^= *p;
+            h *= 16777619u;
+        }
+        return h ? h : 1u;
+    }
+
+    inline bool is_used(std::uint32_t idx) const noexcept
+    {
+        return (idx < 64u) ? ((m_used_lo & (1ull << idx)) != 0u)
+                           : ((m_used_hi & (1ull << (idx - 64u))) != 0u);
+    }
+
+    inline void mark_used(std::uint32_t idx) noexcept
+    {
+        if (idx < 64u)
+            m_used_lo |= (1ull << idx);
+        else
+            m_used_hi |= (1ull << (idx - 64u));
+        ++m_occupied_count;
+    }
+
+    static inline unsigned long long double_to_u64_safe(double d) noexcept
+    {
+        if (!std::isfinite(d) || d <= 0.0)
+            return 0ull;
+        if (d >= 18446744073709551616.0)
+            return (std::numeric_limits<unsigned long long>::max)();
+        return static_cast<unsigned long long>(d);
+    }
+
+    static inline unsigned int double_to_u32_safe(double d) noexcept
+    {
+        if (!std::isfinite(d) || d <= 0.0)
+            return 0u;
+        if (d >= static_cast<double>((std::numeric_limits<unsigned int>::max)()))
+            return (std::numeric_limits<unsigned int>::max)();
+        return static_cast<unsigned int>(d);
+    }
+
+    static inline int double_to_i32_safe(double d) noexcept
+    {
+        if (!std::isfinite(d))
+            return 0;
+        if (d >= static_cast<double>((std::numeric_limits<int>::max)()))
+            return (std::numeric_limits<int>::max)();
+        if (d <= static_cast<double>((std::numeric_limits<int>::min)()))
+            return (std::numeric_limits<int>::min)();
+        return static_cast<int>(d);
+    }
+
+    inline bool key_match(const Entry &e, std::uint32_t h, const char *name) const noexcept
+    {
+        if (e.hash != h)
+            return false;
+        if (e.name_ptr != nullptr && e.name_ptr == name)
+            return true;
+        // 完整 32 位 FNV-1a 哈希已匹配；对长度 < 39 的键精确匹配至 '\0'，对超长键匹配 38 字节前缀 + 完整哈希。
+        return std::strncmp(e.key_buf, name, sizeof(e.key_buf) - 1u) == 0;
+    }
+
+    Entry *find_or_insert_hashed(const char *name, std::uint32_t h, bool is_literal) noexcept
+    {
+        std::uint32_t idx = h & kTableMask;
+        for (std::uint32_t probe = 0; probe < kTableSize; ++probe)
+        {
+            Entry &e = m_entries[idx];
+            if (!is_used(idx))
+            {
+                mark_used(idx);
+                e.hash = h;
+                e.active_gen = m_gen;
+                e.name_ptr = is_literal ? name : nullptr;
+                std::size_t n = 0;
+                while (n + 1 < sizeof(e.key_buf) && name[n] != '\0')
+                {
+                    e.key_buf[n] = name[n];
+                    ++n;
+                }
+                e.key_buf[n] = '\0';
+                e.kind = Kind::None;
+                return &e;
+            }
+            if (key_match(e, h, name))
+            {
+                e.active_gen = m_gen;
+                if (is_literal && e.name_ptr == nullptr)
+                    e.name_ptr = name;
+                return &e;
+            }
+            idx = (idx + 1u) & kTableMask;
+        }
+        return nullptr;
+    }
+
+    Entry *find_or_insert(const char *name) noexcept
+    {
+        return find_or_insert_hashed(name, hash_key(name), false);
+    }
+
+    const Entry *find(const char *name) const noexcept
+    {
+        const std::uint32_t h = hash_key(name);
+        std::uint32_t idx = h & kTableMask;
+        for (std::uint32_t probe = 0; probe < kTableSize; ++probe)
+        {
+            if (!is_used(idx)) return nullptr;
+            const Entry &e = m_entries[idx];
+            if (key_match(e, h, name))
+                return (e.active_gen == m_gen) ? &e : nullptr;
+            idx = (idx + 1u) & kTableMask;
+        }
+        return nullptr;
+    }
+
+    std::uint64_t m_used_lo = 0;
+    std::uint64_t m_used_hi = 0;
+    std::uint32_t m_gen = 1u;
+    std::uint32_t m_occupied_count = 0u;
+    Entry m_entries[kTableSize] {};
+};
+
+#define XEFG_NGX_SET_FAST(params, key_lit, val)                                                \
+    do                                                                                         \
+    {                                                                                          \
+        static_assert(sizeof(key_lit) <= sizeof(::xefg_native::SimpleNgxParameter::Entry::key_buf), \
+                      "XEFG_NGX_SET_FAST key_lit exceeds Entry::key_buf");                     \
+        (params).SetFast<::xefg_native::SimpleNgxParameter::hash_key_ct(key_lit)>((key_lit), (val)); \
+    } while (0)
+
+using PFN_NgxD3D12InitExt = NgxResult (*)(
+    unsigned long long InApplicationId,
+    const wchar_t *InApplicationDataPath,
+    ID3D12Device *InDevice,
+    const NgxFeatureCommonInfo *InFeatureInfo,
+    std::uint32_t InSDKVersion);
+
+using PFN_NgxD3D12Shutdown1 = NgxResult (*)(ID3D12Device *InDevice);
+using PFN_NgxD3D12CreateFeature = NgxResult (*)(
+    ID3D12GraphicsCommandList *InCmdList,
+    NgxFeature InFeatureID,
+    NgxParameter *InParameters,
+    NgxHandle **OutHandle);
+using PFN_NgxD3D12ReleaseFeature = NgxResult (*)(NgxHandle *InHandle);
+using PFN_NgxD3D12EvaluateFeature = NgxResult (*)(
+    ID3D12GraphicsCommandList *InCmdList,
+    const NgxHandle *InFeatureHandle,
+    const NgxParameter *InParameters,
+    void *InCallback);
+
+struct XeFgNgxApi
+{
+    HMODULE xess_module = nullptr;
+    HMODULE module = nullptr;
+    PFN_NgxD3D12InitExt Init_Ext = nullptr;
+    PFN_NgxD3D12Shutdown1 Shutdown1 = nullptr;
+    PFN_NgxD3D12CreateFeature CreateFeature = nullptr;
+    PFN_NgxD3D12ReleaseFeature ReleaseFeature = nullptr;
+    PFN_NgxD3D12EvaluateFeature EvaluateFeature = nullptr;
+    bool initialized = false;
+};
+
+} // namespace xefg_native
