@@ -1158,7 +1158,15 @@ void draw_single_page_body()
 {
     const bool is_native = g_rt.backend_is_native;
     const bool is_ngx = !is_native;
-    const float combo_w = 192.0f * g_panel_scale;
+    // 2026-12-28（下拉框截断）：原版 192 逻辑像素下「Preset B (2 · 开启 UI 重组 · 高质量推荐)」等
+    // 长选项被截断，加宽到 278.4（1.45 倍）以容纳最长中文/英文选项。
+    const float combo_w = 278.4f * g_panel_scale;
+    // 2026-12-28（OSD 子选项按后端解耦）：帧生成后端不再由「超分是否为 NGX」推断，
+    // 而是按 FbFrameGenBackend + 实际超分后端判定，DLSS 超分 + FFX FG 组合下仍能调整 FFX FG 子项。
+    const bool fg_backend_native =
+        bridge_osd_logic::frame_gen_backend_is_native(g_cfg.fb_frame_gen_backend, is_native);
+    const bool fg_backend_dlssg =
+        bridge_osd_logic::frame_gen_backend_is_dlssg(g_cfg.fb_frame_gen_backend, is_native);
 
     // 1) 紧凑状态摘要
     {
@@ -1259,18 +1267,54 @@ void draw_single_page_body()
         }
     }
 
+    // 2026-12-28（显示条件改用纯函数）：原版 `is_ngx || fg_is_streamline` 在超分为 FFX 且 DLSS-G
+    // 未运行时仍显示倍率项，与实际帧生成后端不符；现按「帧生成后端为 DLSS-G，或 auto + Streamline 已就绪」判定。
+    // 2026-12-28（E2 回归）：显式选 FFX FG 后未重启时 fg_is_streamline 仍为 true，不能再单独作为显示条件，
+    // 否则会与下方 FFX FG 子选项同时出现；兜底只对 auto 生效（见 dlssg_mode_combo_visible 注释）。
     // 2026-12-27：Streamline DLSS-G 激活时即便超分回落到 FFX 也应保留倍率下拉框可调；
     // 仅当 OptiScaler 确实接管 FG/DLSS-G 倍率时才置灰锁定该控件。
-    if (is_ngx || g_rt.fg_is_streamline)
+    if (bridge_osd_logic::dlssg_mode_combo_visible(fg_backend_dlssg, g_cfg.fb_frame_gen_backend,
+                                                   g_rt.fg_is_streamline))
     {
         const bool lock_dlssg_mode = g_rt.optiscaler_present && g_rt.optiscaler_fg_takeover;
         if (lock_dlssg_mode)
             ImGui::BeginDisabled(true);
-        const char *dlssg_items[] = { "2x", "3x", "4x", "5x", "6x", "dynamic" };
+        // 2026-12-28（倍率下拉错位修复）：只列出运行期探测到的档位；未探测时保持原版 6 项。
+        // 用并行的 labels[]/vals[] 而不是单个 items[]：max_gen<5 且支持动态时列表是「2x..(max_gen+1)x + 动态」，
+        // 动态项的显示索引不等于其配置值 5，写回必须经 vals[] 转译（见 build_dlssg_mode_combo 注释）。
+        const bridge_osd_logic::DlssgModeCombo dlssg_combo =
+            bridge_osd_logic::build_dlssg_mode_combo(g_rt.dlssg_max_gen, g_rt.dlssg_dynamic_supported);
+        static_assert(bridge_osd_logic::k_dlssg_mode_combo_max_count == 6,
+                      "labels buffer must hold every combo entry");
+        char dlssg_labels[bridge_osd_logic::k_dlssg_mode_combo_max_count][8] {};
+        const char *dlssg_label_ptrs[bridge_osd_logic::k_dlssg_mode_combo_max_count] = {};
+        for (int i = 0; i < dlssg_combo.count; ++i)
+        {
+            const int val = dlssg_combo.vals[static_cast<std::size_t>(i)];
+            if (val == bridge_osd_logic::k_dlssg_dynamic_mode_value)
+            {
+                // 「动态」走 tr() 以便英文界面显示 Dynamic；固定档位 label 为纯 ASCII 无需翻译。
+                std::snprintf(dlssg_labels[i], sizeof(dlssg_labels[i]), "%s", tr("动态", "Dynamic"));
+            }
+            else
+            {
+                std::snprintf(dlssg_labels[i], sizeof(dlssg_labels[i]), "%dx", val + 2);
+            }
+            dlssg_label_ptrs[i] = dlssg_labels[i];
+        }
+        // 显示期：按 vals[] 找当前配置值；未命中（如 INI 写 6x 但硬件仅探测到 4x）只钳制局部显示下标，
+        // 严禁改 g_cfg；写回只以 Combo 返回 true（用户交互）为唯一门。
+        int dlssg_idx = bridge_osd_logic::dlssg_mode_combo_index_of(dlssg_combo, g_cfg.ngx_dlssg_mode);
+        if (dlssg_idx < 0)
+            dlssg_idx = std::clamp(g_cfg.ngx_dlssg_mode, 0, dlssg_combo.count - 1);
         ImGui::SetNextItemWidth(combo_w);
-        ImGui::Combo(g_rt.fg_is_streamline ? tr("DLSS-G 倍率", "DLSS-G Mode")
-                                           : tr("DLSS-G 倍率 (重启)", "DLSS-G Mode (Restart)"),
-                     &g_cfg.ngx_dlssg_mode, dlssg_items, 6);
+        if (ImGui::Combo(g_rt.fg_is_streamline ? tr("DLSS-G 倍率", "DLSS-G Mode")
+                                               : tr("DLSS-G 倍率 (重启)", "DLSS-G Mode (Restart)"),
+                         &dlssg_idx, dlssg_label_ptrs, dlssg_combo.count) &&
+            dlssg_idx >= 0 && dlssg_idx < dlssg_combo.count)
+        {
+            g_cfg.ngx_dlssg_mode = dlssg_combo.vals[static_cast<std::size_t>(dlssg_idx)];
+        }
         help_tooltip("Streamline DLSS-G 激活时可热切；回落 FFX FSR-FG 时固定 2x。",
                      "Hot-switchable while Streamline DLSS-G is active; fixed 2x on FFX FSR-FG fallback.");
         static constexpr int kDlssgPresetVals[4] = { 0, 1, 2, 3 };
@@ -1410,7 +1454,10 @@ void draw_single_page_body()
                      "Click Apply to hot-rebuild DLSS feature. K: Transformer v1 (Quality/Balanced/DLAA); M/L: DLSS 4.5 Transformer v2 (Perf/Ultra Perf).");
     }
 
-    // 仅 FFX (FSR) 激活时显示：统一枚举去重后的超分模型版本 & 帧生成版本（悬停显示短来源路径）
+    // 2026-12-28（OSD 子选项按后端解耦）：原版把 FFX 帧生成版本/直派发/Anti-Lag 2 限帧挂在 is_native 下，
+    // 超分切到 DLSS 后这三项一并消失，用户无法在 DLSS 超分 + FFX FG 组合下调整。
+    // 现拆为两段：本段仍按「超分为 FFX」显示超分模型版本；下一段按「帧生成后端为 FFX FG」显示。
+    // 两段都位于上方 opti_takeover 的 BeginDisabled/EndDisabled 区间内（OptiScaler 接管时保持禁用）。
     if (is_native)
     {
         if (!g_rt.ffx_sr_options.empty())
@@ -1464,6 +1511,13 @@ void draw_single_page_body()
             }
         }
 
+        // 2026-12-28：FFX 非线性输入描述的是超分输入格式，按「超分为 FFX」显示，与其余 FFX FG 子项解耦。
+        ImGui::Checkbox(tr("FFX 非线性输入 (FfxNonLinear)", "FFX Non-Linear (FfxNonLinear)"),
+                        &g_cfg.ffx_non_linear);
+    }
+
+    if (fg_backend_native)
+    {
         if (!g_rt.ffx_fg_options.empty())
         {
             const std::string fg_ver_cur = !g_cfg.ffx_fg_version_name.empty()
@@ -1520,12 +1574,16 @@ void draw_single_page_body()
             }
         }
 
-        ImGui::Checkbox(tr("FFX 非线性输入 (FfxNonLinear)", "FFX Non-Linear (FfxNonLinear)"),
-                        &g_cfg.ffx_non_linear);
         ImGui::Checkbox(tr("直派发帧生成 (重启)", "Direct-Dispatch FG (Restart)"),
                         &g_cfg.ffx_fg_direct_dispatch);
         help_tooltip("绕过 FFX 交换链，以 NO_SWAPCHAIN_CONTEXT_NOTIFY 直接派发插帧并做半帧节拍；关闭 FG 时零残留直通。",
                      "Bypass FFX SwapChain with NO_SWAPCHAIN_CONTEXT_NOTIFY direct dispatch + half-frame pacing; zero-residue FG off.");
+    }
+
+    // 2026-12-28：Anti-Lag 2 限帧作用于 FFX 交换链整体（超分为 FFX 时即便帧生成走 DLSS-G 也要能调），
+    // 故按「超分为 FFX 或帧生成后端为 FFX FG」显示；仍在 opti_takeover 禁用区间内。
+    if (is_native || fg_backend_native)
+    {
         ImGui::SetNextItemWidth(combo_w);
         ImGui::SliderInt(tr("Anti-Lag 2 限帧", "Anti-Lag 2 Max FPS"),
                          &g_cfg.ffx_antilag2_max_fps, 0, 360,

@@ -11043,6 +11043,13 @@ void install_context_hooks(ID3D11DeviceContext *context)
         out.fg_label = sl_fg_ready ? "DLSS-G" : (ffx_fg_ready ? "FSR-FG" : ((bk == ffx::BackendKind::Ngx) ? "DLSS-G" : "FSR-FG"));
         out.reflex_boost_hot_toggleable = false;
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+        // 2026-12-28（OSD 按真实能力展示 DLSS-G 倍率）：拷贝 slDLSSGGetState 探测结果；
+        // 未探测（probed=false）时两字段为 0/false，OSD 退化为原版 6 项。
+        {
+            const ngx_dlssg::MfgCapabilities mfg_caps = ngx_dlssg::mfg_capabilities();
+            out.dlssg_max_gen = mfg_caps.probed ? static_cast<int>(mfg_caps.max_frames_to_generate) : 0;
+            out.dlssg_dynamic_supported = mfg_caps.probed && mfg_caps.dynamic_mfg_supported;
+        }
         if (sl_fg_ready)
         {
             // 2026-12-26：NGX 帧生成（Streamline DLSS-G）启动时自动启用 Reflex，支持运行期 On/Boost 热切；

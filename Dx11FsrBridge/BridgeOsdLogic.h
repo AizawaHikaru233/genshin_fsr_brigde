@@ -725,6 +725,8 @@ struct RuntimeSnapshot
     bool upscale_hot_toggleable = true;
     bool fg_hot_toggleable = false;
     bool fg_is_streamline = false;
+    int dlssg_max_gen = 0; // slDLSSGGetState 探测到的 max_frames_to_generate；0=未探测（UI 退化为原版 6 项）
+    bool dlssg_dynamic_supported = false; // slDLSSGGetState 探测到支持 Dynamic MFG
     bool reflex_boost_hot_toggleable = false;
     bool optiscaler_present = false;
     bool optiscaler_fg_takeover = false;
@@ -734,6 +736,102 @@ struct RuntimeSnapshot
     std::vector<ModelVersionOption> ngx_sr_options;
     std::vector<ModelVersionOption> ngx_fg_options;
 };
+
+// FbFrameGenBackend 取值（与 Dx11FsrBridge.cpp 的 BackendPref 枚举一致；该枚举不对外暴露，故此处本地定义）。
+inline constexpr int k_frame_gen_backend_auto = 0;
+inline constexpr int k_frame_gen_backend_native = 1;
+inline constexpr int k_frame_gen_backend_ngx = 2;
+
+// 2026-12-28（OSD 子选项按后端解耦）：帧生成后端判定改为纯函数，供 OSD 显示与单测共用。
+// 原版用「超分为 NGX」推断帧生成后端，超分切到 DLSS 后 FFX FG 子选项会一并消失；
+// fb_frame_gen_backend 语义 0=auto / 1=native / 2=ngx 不变，auto 时跟随实际超分后端。
+inline constexpr bool frame_gen_backend_is_dlssg(int fb_frame_gen_backend,
+                                                 bool backend_is_native) noexcept
+{
+    if (fb_frame_gen_backend == k_frame_gen_backend_ngx)
+        return true;
+    if (fb_frame_gen_backend == k_frame_gen_backend_auto)
+        return !backend_is_native;
+    return false;
+}
+
+inline constexpr bool frame_gen_backend_is_native(int fb_frame_gen_backend,
+                                                  bool backend_is_native) noexcept
+{
+    if (fb_frame_gen_backend == k_frame_gen_backend_native)
+        return true;
+    if (fb_frame_gen_backend == k_frame_gen_backend_auto)
+        return backend_is_native;
+    return false;
+}
+
+// 2026-12-28（E2 回归修复）：原版 `fg_backend_dlssg || fg_is_streamline` 在用户显式选择 FFX FG
+// （fb_frame_gen_backend==1）且未重启时，运行态 fg_is_streamline 仍为 true（Streamline 交换链未重建），
+// 导致 DLSS-G 倍率块与 FFX FG 子选项同时显示。fg_is_streamline 兜底只应服务于 auto（0）：
+// 即超分热切回落 FFX、帧生成后端仍跟随 auto 时，倍率项保持可调（原版 2026-12-27 注释的场景）。
+inline constexpr bool dlssg_mode_combo_visible(bool fg_backend_dlssg,
+                                               int fb_frame_gen_backend,
+                                               bool fg_is_streamline) noexcept
+{
+    return fg_backend_dlssg || (fb_frame_gen_backend == k_frame_gen_backend_auto && fg_is_streamline);
+}
+
+// DLSS-G 固定倍率档位数（2x/3x/4x/5x/6x），与 NgxDlssgMode 的 0..4 一一对应；
+// 单一来源是为了档位增减时下方 clamp 不至于静默腐烂。
+inline constexpr int k_dlssg_fixed_mode_count = 5;
+// NgxDlssgMode 的「动态」取值（0=2x,1=3x,2=4x,3=5x,4=6x,5=dynamic），与 EditableConfig::ngx_dlssg_mode 注释一致。
+inline constexpr int k_dlssg_dynamic_mode_value = 5;
+// 下拉框最大项数：全部固定档位 + 动态。
+inline constexpr int k_dlssg_mode_combo_max_count = k_dlssg_fixed_mode_count + 1;
+
+// DLSS-G 倍率下拉框的「显示索引 → 配置值」映射。
+//
+// 2026-12-28（按真实能力展示倍率）：只列出运行期探测到的档位，避免用户选到硬件不支持的倍率后被
+// resolve_effective_mfg 静默钳制。未探测（max_gen<=0）时保持原版 6 项，不改变现网行为。
+//
+// 为什么用并行的 vals[] 而不是直接把显示索引写回配置：当 max_gen<5 且支持动态时，列表是
+// 「2x..(max_gen+1)x + 动态」，动态项的显示索引（如 max_gen=3 时为 3）不等于其配置值 5；
+// 若把索引直接写回 NgxDlssgMode，「动态」会被存成 5x。所以显示索引必须经 vals[] 转译。
+struct DlssgModeCombo
+{
+    int count = 0;                                      // 有效项数
+    std::array<int, k_dlssg_mode_combo_max_count> vals {}; // 显示索引 → 配置值（NgxDlssgMode）
+};
+
+// 构造映射：
+//   固定档位数 fixed_count：max_gen<=0 视为未探测 → 全部 k_dlssg_fixed_mode_count 档；否则 clamp(max_gen,1,5)
+//   依次追加 val=0..fixed_count-1（label 由调用方按 val 生成 "2x".."(fixed_count+1)x"）
+//   若未探测或支持动态，再追加 val=k_dlssg_dynamic_mode_value（label 为「动态」/「Dynamic」）
+inline constexpr DlssgModeCombo build_dlssg_mode_combo(int dlssg_max_gen,
+                                                       bool dlssg_dynamic_supported) noexcept
+{
+    DlssgModeCombo out {};
+    const int fixed_count = (dlssg_max_gen <= 0)
+                                ? k_dlssg_fixed_mode_count
+                                : std::clamp(dlssg_max_gen, 1, k_dlssg_fixed_mode_count);
+    for (int i = 0; i < fixed_count; ++i)
+    {
+        out.vals[static_cast<std::size_t>(i)] = i;
+        ++out.count;
+    }
+    if (dlssg_max_gen <= 0 || dlssg_dynamic_supported)
+    {
+        out.vals[static_cast<std::size_t>(out.count)] = k_dlssg_dynamic_mode_value;
+        ++out.count;
+    }
+    return out;
+}
+
+// 在映射中查找配置值对应的显示索引；未命中返回 -1（调用方只钳制局部显示下标，严禁改 g_cfg）。
+inline constexpr int dlssg_mode_combo_index_of(const DlssgModeCombo &combo, int mode_value) noexcept
+{
+    for (int i = 0; i < combo.count; ++i)
+    {
+        if (combo.vals[static_cast<std::size_t>(i)] == mode_value)
+            return i;
+    }
+    return -1;
+}
 
 // 生成 INI 编辑列表：
 //   当 baseline != nullptr 时，仅输出相对 baseline 发生变化的键，绝不误改用户其他手动配置。

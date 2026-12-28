@@ -6976,6 +6976,12 @@ bool is_reflex_boost() noexcept
                : g_reflex_boost.load(std::memory_order_acquire);
 }
 
+MfgCapabilities mfg_capabilities() noexcept
+{
+    std::lock_guard<std::mutex> lock(g_control_mutex);
+    return g_mfg_caps;
+}
+
 void set_dilate_mv_config(const DilateMvConfig &cfg) noexcept
 {
     std::uint32_t packed = 0u;
