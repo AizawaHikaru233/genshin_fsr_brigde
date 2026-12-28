@@ -90,6 +90,20 @@ inline FpsCorner resolve_fps_corner(int cfg_corner, bool optiscaler_present) noe
     return optiscaler_present ? FpsCorner::TopRight : FpsCorner::TopLeft;
 }
 
+constexpr std::uint64_t k_closed_hotkey_poll_interval_ms = 30u;
+
+// 2026-12-28（OSD 关闭态热键轮询节流）：按时间间隔而非固定帧数门控轮询，
+// 避免 60 FPS/限帧下 16 帧 ≈ 267 ms 漏掉短按；时钟回绕、首次调用或间隔为 0 时放行。
+inline constexpr bool should_poll_closed_hotkey(
+    std::uint64_t now_ms,
+    std::uint64_t last_poll_ms,
+    std::uint64_t interval_ms = k_closed_hotkey_poll_interval_ms) noexcept
+{
+    if (interval_ms == 0u || last_poll_ms == 0u || now_ms < last_poll_ms)
+        return true;
+    return (now_ms - last_poll_ms) >= interval_ms;
+}
+
 // ---- 120 帧环形 FPS / 帧时间 / 1% Low 统计 ----
 
 class FpsTracker

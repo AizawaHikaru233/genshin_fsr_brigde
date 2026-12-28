@@ -3,6 +3,7 @@
 #include "BridgeOsdLogic.h"
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 
@@ -388,6 +389,35 @@ static void test_ngx_dlssg_dynamic_fps_preservation()
     CHECK(!has_any_changes(dyn_auto, dyn_oob));
 }
 
+static void test_closed_hotkey_poll_gate()
+{
+    CHECK(k_closed_hotkey_poll_interval_ms == 30u);
+
+    // 首次采样（last == 0）放行
+    CHECK(should_poll_closed_hotkey(0u, 0u));
+    CHECK(should_poll_closed_hotkey(10u, 0u));
+
+    // now == last 与未满 30 ms 抑制
+    CHECK(!should_poll_closed_hotkey(100u, 100u));
+    CHECK(!should_poll_closed_hotkey(129u, 100u));
+
+    // 恰好 30 ms 与超出 30 ms 放行
+    CHECK(should_poll_closed_hotkey(130u, 100u));
+    CHECK(should_poll_closed_hotkey(150u, 100u));
+
+    // 自定义间隔
+    CHECK(!should_poll_closed_hotkey(149u, 100u, 50u));
+    CHECK(should_poll_closed_hotkey(150u, 100u, 50u));
+
+    // 时钟回绕 fail-open
+    CHECK(should_poll_closed_hotkey(50u, 100u));
+    CHECK(should_poll_closed_hotkey(0u, UINT64_MAX));
+
+    // interval == 0 始终放行
+    CHECK(should_poll_closed_hotkey(100u, 100u, 0u));
+    CHECK(should_poll_closed_hotkey(101u, 100u, 0u));
+}
+
 int main()
 {
     test_geometry_and_avoidance();
@@ -399,6 +429,7 @@ int main()
     test_low_latency_hot_switch();
     test_optiscaler_manages_dlssg_mode();
     test_ngx_dlssg_dynamic_fps_preservation();
+    test_closed_hotkey_poll_gate();
 
     // 2026-12-27（DLSS-G 帧生成渲染预设）：OSD 脏态、重启提示、钳制与 INI 往返测试。
     {
