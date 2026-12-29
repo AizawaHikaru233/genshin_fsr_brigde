@@ -1311,6 +1311,8 @@ bool XeFgSwapChainProxy::DrainPresentThread()
         std::unique_lock<std::mutex> lk(m_pkt_mtx);
         if (m_worker_running)
         {
+            if (m_first_gate.cancel())
+                m_done_cv.notify_all();
             m_worker_drain_atomic.store(true, std::memory_order_release);
             if (m_pkt_wake_event)
                 SetEvent(m_pkt_wake_event);
@@ -1362,6 +1364,8 @@ bool XeFgSwapChainProxy::StopPresentThread()
         if (!m_worker_running && !m_worker_handle)
             return true;
         m_worker_stop = true;
+        if (m_first_gate.cancel())
+            m_done_cv.notify_all();
         m_worker_stop_atomic.store(true, std::memory_order_release);
         m_worker_drain_atomic.store(true, std::memory_order_release);
         if (m_worker_thread_id != 0u && GetCurrentThreadId() == m_worker_thread_id)
@@ -1685,6 +1689,23 @@ HRESULT XeFgSwapChainProxy::PresentPacketSyncInline(const PresentPacket &pkt)
     return S_OK;
 }
 
+// 只等首图，不等整组呈现。预算从入队起算，包含驱动 Sleep，超时仅取消本次节流。
+void XeFgSwapChainProxy::WaitForFirstGenerated() noexcept
+{
+    std::unique_lock<std::mutex> lk(m_pkt_mtx);
+    const auto ticket = m_first_gate.take(GetCurrentThreadId());
+    if (!ticket.fence)
+        return;
+    (void)m_done_cv.wait_until(lk, ticket.deadline, [&]()
+    {
+        return m_first_gate.pending.fence != ticket.fence || !m_worker_running || m_worker_stop ||
+               m_worker_stop_atomic.load(std::memory_order_acquire) ||
+               m_worker_drain_atomic.load(std::memory_order_acquire) ||
+               m_shutting_down_proxy.load(std::memory_order_acquire);
+    });
+    m_first_gate.finish(ticket.fence);
+}
+
 void XeFgSwapChainProxy::PresentThreadMain()
 {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
@@ -1725,12 +1746,15 @@ void XeFgSwapChainProxy::PresentThreadMain()
     {
         PresentPacket pkt {};
         bool notify_after_pop = false;
+        bool watch_first = false;
         {
             std::unique_lock<std::mutex> lk(m_pkt_mtx);
             m_pkt_cv.wait(lk, [&]() { return m_worker_stop || m_pkt_count > 0u; });
             if (m_worker_stop && m_pkt_count == 0u)
                 break;
             pkt = m_pkt_ring[m_pkt_head];
+            watch_first = pkt.fixed_four && pkt.gen_fence_val[0] != 0u &&
+                          m_first_gate.pending.fence == pkt.gen_fence_val[0];
             m_pkt_head = (m_pkt_head + 1u) % kPktRingCap;
             --m_pkt_count;
             const std::uint64_t next_gen0 =
@@ -1747,7 +1771,7 @@ void XeFgSwapChainProxy::PresentThreadMain()
         const std::uint32_t total_presents =
             pkt.num_generated + (pkt.only_interpolated && pkt.num_generated > 0u ? 0u : 1u);
 
-        // 0) 以 gen[0] 真实 GPU 完成时刻作为节拍锚点（后台线程等待，零主线程阻塞）
+        // 0) 后台线程等待 gen[0]，在开始排帧前唤醒可能正在等待的 Reflex 生产线程。
         bool waited_for_gen0 = false;
         bool fence_ok = true;
         if (pkt.num_generated > 0u && pkt.gen_fence_val[0] > 0u && m_eval_fence)
@@ -1764,6 +1788,17 @@ void XeFgSwapChainProxy::PresentThreadMain()
         }
 
         const double ready_us = NowUs();
+        if (watch_first)
+        {
+            // 等待期间可能已有新组入队。失败时也结束节流，保留原有设备错误处理。
+            bool wake = false;
+            {
+                std::lock_guard<std::mutex> lk(m_pkt_mtx);
+                wake = m_first_gate.finish(pkt.gen_fence_val[0]);
+            }
+            if (wake)
+                m_done_cv.notify_all();
+        }
         if (stat_window_start_us == 0.0)
             stat_window_start_us = ready_us;
 
@@ -3166,6 +3201,15 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
         m_virtual_busy[cur_bb_idx] = true;
         const bool was_empty = (m_pkt_count == 0u);
         const std::uint32_t tail = (m_pkt_head + m_pkt_count) % kPktRingCap;
+        const bool limit_queue = pkt.fixed_four && pkt.gen_fence_val[0] != 0u && m_shared &&
+            m_shared->reflex_enabled.load(std::memory_order_acquire) &&
+            m_shared->cfg_low_latency_enabled.load(std::memory_order_acquire) &&
+            m_shared->nv_reflex.is_active();
+        const bool wake = limit_queue
+            ? m_first_gate.replace(pkt.gen_fence_val[0], GetCurrentThreadId(), FirstGeneratedGate::Clock::now())
+            : m_first_gate.cancel();
+        if (wake)
+            m_done_cv.notify_all();
         m_pkt_ring[tail] = pkt;
         ++m_pkt_count;
         if (was_empty)

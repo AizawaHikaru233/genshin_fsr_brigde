@@ -927,6 +927,27 @@ sl::Result impl_reflex_sleep(const sl::FrameToken &)
     if (g_state.nv_reflex.is_active())
     {
         g_state.nv_reflex.sleep();
+        // 2026-12-30（低帧率预排队）：仅在 4× 原生 Reflex 路径领取交换链的等待目标。
+        // 此处已离开代理 Present 的资源锁，持临时引用等待，禁止持有 state_mtx 等待。
+        if (en && g_state.nv_reflex.is_active() &&
+            g_state.active_multiplier.load(std::memory_order_acquire) == 4u &&
+            !g_state.shutting_down.load(std::memory_order_acquire) &&
+            !g_state.process_detaching.load(std::memory_order_acquire))
+        {
+            XeFgSwapChainProxy *sc = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(g_state.state_mtx);
+                if (!g_state.shutting_down.load(std::memory_order_acquire) &&
+                    !g_state.process_detaching.load(std::memory_order_acquire) &&
+                    g_state.active_swapchain && g_state.active_swapchain->TryAddRef())
+                    sc = g_state.active_swapchain;
+            }
+            if (sc)
+            {
+                sc->WaitForFirstGenerated();
+                sc->Release();
+            }
+        }
     }
     else if (g_state.antilag2.is_active())
     {

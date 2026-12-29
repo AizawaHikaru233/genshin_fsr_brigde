@@ -200,6 +200,7 @@ public:
     bool ShutdownAndDrain();
     void ReleaseNgxResources();
     bool TryAddRef() noexcept;
+    void WaitForFirstGenerated() noexcept;
 
     IDXGISwapChain3 *GetNativeSwapChain() const noexcept { return m_real_swapchain; }
     ID3D12CommandQueue *GetCommandQueue() const noexcept { return m_cmd_queue; }
@@ -448,6 +449,8 @@ private:
     bool m_worker_stop = false;
     bool m_worker_busy = false;
     std::uint32_t m_done_waiters = 0u;
+
+    FirstGeneratedGate m_first_gate {};
     HANDLE m_worker_handle = nullptr;
     std::uint32_t m_worker_thread_id = 0u;
 };

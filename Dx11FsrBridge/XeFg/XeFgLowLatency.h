@@ -9,6 +9,7 @@
 #include <Windows.h>
 #include <d3d12.h>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -19,6 +20,51 @@ namespace xefg_native
 {
 
 using LogCallbackFn = void (*)(int level, const char *msg);
+
+// 2026-12-30（固定 4× 预排队）：约 20 个源帧/秒时，多排一组就会提前约 50 ms 采样输入。
+// 由交换链的 m_pkt_mtx 保护，只给提交该组的线程一次等待机会。栅栏值仅用于区分组，
+// 不能用节流结束来判断 GPU 资源可复用。覆盖已被领取的等待目标时必须唤醒旧线程。
+struct FirstGeneratedGate
+{
+    using Clock = std::chrono::steady_clock;
+    struct Ticket
+    {
+        std::uint64_t fence = 0u;
+        Clock::time_point deadline {};
+    };
+
+    Ticket pending {};
+    std::uint32_t producer = 0u;
+
+    bool replace(std::uint64_t fence, std::uint32_t thread, Clock::time_point queued) noexcept
+    {
+        const bool wake = pending.fence != 0u && producer == 0u;
+        pending = {fence, queued + std::chrono::milliseconds(65)};
+        producer = thread;
+        return wake;
+    }
+
+    Ticket take(std::uint32_t thread) noexcept
+    {
+        if (!producer || producer != thread)
+            return {};
+        producer = 0u;
+        return pending;
+    }
+
+    bool cancel() noexcept
+    {
+        const bool wake = pending.fence != 0u && producer == 0u;
+        pending = {};
+        producer = 0u;
+        return wake;
+    }
+
+    bool finish(std::uint64_t fence) noexcept
+    {
+        return pending.fence == fence && cancel();
+    }
+};
 
 // ---- AMD Anti-Lag 2 (amdxc64.dll IAmdExtAntiLagApi, 精确 0x20 字节布局) ----
 inline constexpr GUID kIidAmdExtAntiLagApi = {
