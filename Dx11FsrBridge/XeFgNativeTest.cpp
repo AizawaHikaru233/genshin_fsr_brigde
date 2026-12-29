@@ -479,6 +479,35 @@ void test_four_pace()
     tick(100000.0, 80000.0, true);
 }
 
+void test_first_generated_gate()
+{
+    using xefg_native::FirstGeneratedGate;
+    FirstGeneratedGate gate;
+    const auto queued = FirstGeneratedGate::Clock::time_point {};
+    CHECK(!gate.take(7u).fence);
+    CHECK(!gate.replace(101u, 7u, queued));
+    CHECK(!gate.take(8u).fence);
+    const auto first = gate.take(7u);
+    CHECK(first.fence == 101u && first.deadline == queued + std::chrono::milliseconds(65));
+    CHECK(!gate.take(7u).fence);
+
+    // 第二个生产线程替换等待目标时，必须唤醒第一个线程。旧组迟到不能清除新组。
+    CHECK(gate.replace(102u, 8u, queued));
+    CHECK(!gate.finish(first.fence));
+    CHECK(gate.take(8u).fence == 102u);
+    CHECK(gate.finish(102u));
+    CHECK(!gate.pending.fence);
+
+    // 首图在 Sleep 返回前已完成，无人等待，也不再发放旧组。
+    CHECK(!gate.replace(103u, 7u, queued));
+    CHECK(!gate.finish(103u));
+    CHECK(!gate.take(7u).fence);
+    CHECK(!gate.replace(104u, 7u, queued));
+    CHECK(gate.take(7u).fence == 104u);
+    CHECK(gate.cancel());
+    CHECK(!gate.pending.fence && !gate.cancel());
+}
+
 void test_low_latency_abi_layout()
 {
     using namespace xefg_native;
@@ -578,6 +607,7 @@ int main()
     test_ngx_parameter_table();
     test_motion_params();
     test_four_pace();
+    test_first_generated_gate();
     test_low_latency_abi_layout();
     test_osd_logic_xefg_integration();
     if (g_failures > 0)
