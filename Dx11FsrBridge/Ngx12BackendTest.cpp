@@ -568,6 +568,493 @@ static void test_external_ngx_proxy_candidate_path()
     CHECK(!is_optiscaler_dlss_inputs_disabled_value(L"01"));
 }
 
+// ---- §44 / TODO-NGX 5.1：可控假队列 / 假围栏 / 假资源替身测试 ----
+namespace
+{
+struct FakeFence
+{
+    std::uint64_t id = 0;
+    std::uint64_t completed = 0;
+    bool removed = false;
+    bool fail_signal = false;
+
+    std::uint64_t get_completed_value() const noexcept
+    {
+        return removed ? UINT64_MAX : completed;
+    }
+};
+
+struct FakeResourceCounters
+{
+    int resource_releases = 0;
+    int device_obj_releases = 0;
+    int handle_closes = 0;
+    int detach_calls = 0;
+    int drain_waits = 0;
+};
+
+struct FakePoolBundle
+{
+    int tag = 0;
+    bool has_pool = false;
+    bool has_device_objs = false;
+    int event_handle_count = 0;
+    std::uint64_t bound_fence_id = 0;
+    bool device_removed = false;
+
+    bool has_resources() const noexcept
+    {
+        return has_pool || has_device_objs || event_handle_count > 0;
+    }
+};
+
+void release_fake_bundle(FakePoolBundle &b, FakeResourceCounters &c) noexcept
+{
+    if (b.has_pool)
+        ++c.resource_releases;
+    if (b.has_device_objs)
+        ++c.device_obj_releases;
+    c.handle_closes += b.event_handle_count;
+    b = FakePoolBundle {};
+}
+
+void detach_fake_bundle(FakePoolBundle &b, FakeResourceCounters &c) noexcept
+{
+    ++c.detach_calls;
+    b = FakePoolBundle {};
+}
+
+FencePollResult poll_fake_bundle(const FakePoolBundle &b, const FakeFence *fences,
+                                 std::size_t fence_count, std::uint64_t fence_id,
+                                 std::uint64_t wait_value, bool has_valid_fence) noexcept
+{
+    if (b.device_removed)
+        return FencePollResult::DeviceRemoved;
+    if (!has_valid_fence || fence_id == 0u)
+        return FencePollResult::Pending;
+    for (std::size_t i = 0u; i < fence_count; ++i)
+    {
+        if (fences[i].id == fence_id)
+        {
+            const std::uint64_t completed = fences[i].get_completed_value();
+            if (is_fence_device_removed(completed))
+                return FencePollResult::DeviceRemoved;
+            return is_fence_value_reached(completed, wait_value)
+                       ? FencePollResult::Completed
+                       : FencePollResult::Pending;
+        }
+    }
+    return FencePollResult::Pending;
+}
+} // namespace
+
+static void test_decide_retire_action_matrix()
+{
+    // Exiting 优先级高于一切状态与 has_valid_fence 组合
+    static const QueueDrainStatus kAllStatuses[] = {
+        QueueDrainStatus::Idle,
+        QueueDrainStatus::TimedOut,
+        QueueDrainStatus::SignalFailed,
+        QueueDrainStatus::DeviceRemoved,
+    };
+    for (QueueDrainStatus st : kAllStatuses)
+    {
+        CHECK_EQ(decide_retire_action(QueueDrainOutcome { st, 0u, false }, true),
+                 RetireAction::DetachForExit);
+        CHECK_EQ(decide_retire_action(QueueDrainOutcome { st, 42u, true }, true),
+                 RetireAction::DetachForExit);
+    }
+
+    // 非退出路径
+    CHECK_EQ(decide_retire_action(QueueDrainOutcome { QueueDrainStatus::Idle, 0u, false }, false),
+             RetireAction::ReleaseNow);
+    CHECK_EQ(decide_retire_action(QueueDrainOutcome { QueueDrainStatus::Idle, 5u, true }, false),
+             RetireAction::ReleaseNow);
+    CHECK_EQ(
+        decide_retire_action(QueueDrainOutcome { QueueDrainStatus::DeviceRemoved, 0u, false }, false),
+        RetireAction::ReleaseNow);
+    CHECK_EQ(
+        decide_retire_action(QueueDrainOutcome { QueueDrainStatus::DeviceRemoved, 5u, true }, false),
+        RetireAction::ReleaseNow);
+    CHECK_EQ(
+        decide_retire_action(QueueDrainOutcome { QueueDrainStatus::TimedOut, 10u, true }, false),
+        RetireAction::DeferWithFence);
+    CHECK_EQ(
+        decide_retire_action(QueueDrainOutcome { QueueDrainStatus::TimedOut, 0u, false }, false),
+        RetireAction::DeferUntilDeviceLost);
+    CHECK_EQ(
+        decide_retire_action(QueueDrainOutcome { QueueDrainStatus::SignalFailed, 7u, true }, false),
+        RetireAction::DeferWithFence);
+    CHECK_EQ(
+        decide_retire_action(QueueDrainOutcome { QueueDrainStatus::SignalFailed, 0u, false }, false),
+        RetireAction::DeferUntilDeviceLost);
+}
+
+static void test_retired_queue_idle_and_timeout_isolation()
+{
+    // 场景 1：Idle 立即单次释放，不入退休队列
+    {
+        FakeResourceCounters counters {};
+        RetiredGenerationQueue<FakePoolBundle, 4u> rq;
+        FakePoolBundle active {};
+        active.tag = 1;
+        active.has_pool = true;
+        active.event_handle_count = 4;
+        const QueueDrainOutcome out { QueueDrainStatus::Idle, 1u, true };
+        CHECK_EQ(decide_retire_action(out, false), RetireAction::ReleaseNow);
+        release_fake_bundle(active, counters);
+        CHECK_EQ(counters.resource_releases, 1);
+        CHECK_EQ(counters.handle_closes, 4);
+        CHECK(rq.empty());
+        CHECK(!rq.blocks_new_creation(1u));
+    }
+
+    // 场景 2：TimedOut 后异 fence_id 不误回收；非 pinned 阻塞同 queue_id、不阻塞异 queue_id；
+    // 同 fence_id 达标后精确单次回收并验证重入时槽位已先清零
+    {
+        FakeFence fences[2] {};
+        fences[0] = FakeFence { 101u, 9u, false, false };
+        fences[1] = FakeFence { 202u, 999u, false, false };
+        FakeResourceCounters counters {};
+        RetiredGenerationQueue<FakePoolBundle, 4u> rq;
+
+        FakePoolBundle b {};
+        b.tag = 10;
+        b.has_pool = true;
+        b.bound_fence_id = 101u;
+        const QueueDrainOutcome out { QueueDrainStatus::TimedOut, 10u, true };
+        CHECK_EQ(decide_retire_action(out, false), RetireAction::DeferWithFence);
+        CHECK(rq.enqueue(std::move(b), 1u, 101u, 10u, true));
+        CHECK_EQ(rq.size(), 1u);
+        CHECK(!rq.has_untracked_pinned());
+        CHECK(rq.has_pending_for_queue(1u));
+        CHECK(!rq.has_pending_for_queue(2u));
+        CHECK(rq.blocks_new_creation(1u));
+        CHECK(!rq.blocks_new_creation(2u));
+        CHECK(!rq.blocks_new_creation(0u));
+
+        // 异 fence_id=202 已到 999，但本槽绑定 101 仍为 9 -> 不回收
+        std::size_t n = rq.reclaim(
+            [&](const FakePoolBundle &item, std::uint64_t fid, std::uint64_t val, bool valid) {
+                return poll_fake_bundle(item, fences, 2u, fid, val, valid);
+            },
+            [&](FakePoolBundle &item) { release_fake_bundle(item, counters); });
+        CHECK_EQ(n, 0u);
+        CHECK_EQ(counters.resource_releases, 0);
+        CHECK_EQ(rq.size(), 1u);
+
+        // 同 fence_id=101 达到 10 -> 精确单次回收；回调执行瞬间槽位必须已清零且 count 已递减
+        fences[0].completed = 10u;
+        bool slot_already_cleared_in_cb = false;
+        n = rq.reclaim(
+            [&](const FakePoolBundle &item, std::uint64_t fid, std::uint64_t val, bool valid) {
+                return poll_fake_bundle(item, fences, 2u, fid, val, valid);
+            },
+            [&](FakePoolBundle &item) {
+                slot_already_cleared_in_cb = (rq.size() == 0u && rq.empty());
+                release_fake_bundle(item, counters);
+            });
+        CHECK_EQ(n, 1u);
+        CHECK(slot_already_cleared_in_cb);
+        CHECK_EQ(counters.resource_releases, 1);
+        CHECK(rq.empty());
+        CHECK(!rq.blocks_new_creation(1u));
+    }
+}
+
+static void test_retired_queue_signal_failed_and_pinned()
+{
+    // 场景 3A：Signal 失败但存在上一有效围栏 -> 不推进 internal_val，回退 DeferWithFence 并在达标后回收
+    {
+        std::uint64_t fake_internal_val = 5u;
+        FakeFence fallback_fence { 301u, 6u, false, false };
+        const bool sig_ok = false;
+        if (sig_ok)
+            fake_internal_val = fake_internal_val + 1u;
+        CHECK_EQ(fake_internal_val, 5u); // Signal 失败绝不推进
+
+        const QueueDrainOutcome out { QueueDrainStatus::SignalFailed, 7u, true };
+        CHECK_EQ(decide_retire_action(out, false), RetireAction::DeferWithFence);
+        RetiredGenerationQueue<FakePoolBundle, 4u> rq;
+        FakeResourceCounters counters {};
+        FakePoolBundle b {};
+        b.tag = 21;
+        b.has_pool = true;
+        CHECK(rq.enqueue(std::move(b), 1u, 301u, 7u, true));
+        CHECK_EQ(rq.reclaim(
+                     [&](const FakePoolBundle &item, std::uint64_t fid, std::uint64_t val,
+                         bool valid) {
+                         return poll_fake_bundle(item, &fallback_fence, 1u, fid, val, valid);
+                     },
+                     [&](FakePoolBundle &item) { release_fake_bundle(item, counters); }),
+                 0u);
+        fallback_fence.completed = 7u;
+        CHECK_EQ(rq.reclaim(
+                     [&](const FakePoolBundle &item, std::uint64_t fid, std::uint64_t val,
+                         bool valid) {
+                         return poll_fake_bundle(item, &fallback_fence, 1u, fid, val, valid);
+                     },
+                     [&](FakePoolBundle &item) { release_fake_bundle(item, counters); }),
+                 1u);
+        CHECK_EQ(counters.resource_releases, 1);
+    }
+
+    // 场景 3B：Signal 失败且无有效围栏 -> DeferUntilDeviceLost 钉住阻塞所有队列新建，直至设备移除
+    {
+        FakeFence high_fence { 401u, 100000u, false, false };
+        const QueueDrainOutcome out { QueueDrainStatus::SignalFailed, 0u, false };
+        CHECK_EQ(decide_retire_action(out, false), RetireAction::DeferUntilDeviceLost);
+        RetiredGenerationQueue<FakePoolBundle, 4u> rq;
+        FakeResourceCounters counters {};
+        FakePoolBundle b {};
+        b.tag = 22;
+        b.has_pool = true;
+        CHECK(rq.enqueue(std::move(b), 1u, 0u, 0u, false));
+        CHECK(rq.has_untracked_pinned());
+        CHECK(rq.blocks_new_creation(1u));
+        CHECK(rq.blocks_new_creation(99u));
+        CHECK_EQ(rq.reclaim(
+                     [&](const FakePoolBundle &item, std::uint64_t fid, std::uint64_t val,
+                         bool valid) {
+                         return poll_fake_bundle(item, &high_fence, 1u, fid, val, valid);
+                     },
+                     [&](FakePoolBundle &item) { release_fake_bundle(item, counters); }),
+                 0u);
+        CHECK_EQ(counters.resource_releases, 0);
+
+        // 模拟设备移除后精确单次释放
+        FakePoolBundle *slot = rq.find_pending_for_queue(1u);
+        CHECK(slot != nullptr);
+        slot->device_removed = true;
+        CHECK_EQ(rq.reclaim(
+                     [&](const FakePoolBundle &item, std::uint64_t fid, std::uint64_t val,
+                         bool valid) {
+                         return poll_fake_bundle(item, &high_fence, 1u, fid, val, valid);
+                     },
+                     [&](FakePoolBundle &item) { release_fake_bundle(item, counters); }),
+                 1u);
+        CHECK_EQ(counters.resource_releases, 1);
+        CHECK(!rq.has_untracked_pinned());
+        CHECK(!rq.blocks_new_creation(1u));
+    }
+}
+
+static void test_retired_queue_device_removed_and_device_obj_handoff()
+{
+    // 场景 4A：围栏返回 UINT64_MAX -> DeviceRemoved 精确单次回收
+    {
+        FakeFence removed_fence { 501u, 0u, true, false };
+        CHECK(is_fence_device_removed(removed_fence.get_completed_value()));
+        RetiredGenerationQueue<FakePoolBundle, 4u> rq;
+        FakeResourceCounters counters {};
+        FakePoolBundle b {};
+        b.tag = 31;
+        b.has_pool = true;
+        CHECK(rq.enqueue(std::move(b), 1u, 501u, 100u, true));
+        CHECK_EQ(rq.reclaim(
+                     [&](const FakePoolBundle &item, std::uint64_t fid, std::uint64_t val,
+                         bool valid) {
+                         return poll_fake_bundle(item, &removed_fence, 1u, fid, val, valid);
+                     },
+                     [&](FakePoolBundle &item) { release_fake_bundle(item, counters); }),
+                 1u);
+        CHECK_EQ(counters.resource_releases, 1);
+        CHECK(rq.empty());
+    }
+
+    // 场景 4B：find_pending_for_queue 优先级（pinned > 最新 seq）与设备级对象 + 4 事件句柄随包回收
+    {
+        RetiredGenerationQueue<FakePoolBundle, 4u> rq;
+        FakeFence fence_q1 { 601u, 0u, false, false };
+        FakeResourceCounters counters {};
+
+        FakePoolBundle b1 {};
+        b1.tag = 1;
+        b1.has_pool = true;
+        FakePoolBundle b2 {};
+        b2.tag = 2;
+        b2.has_pool = true;
+        FakePoolBundle b3 {};
+        b3.tag = 3;
+        b3.has_pool = true;
+        CHECK(rq.enqueue(std::move(b1), 1u, 601u, 5u, true));  // seq=1 valid fence
+        CHECK(rq.enqueue(std::move(b2), 1u, 0u, 0u, false));    // seq=2 pinned
+        CHECK(rq.enqueue(std::move(b3), 1u, 601u, 9u, true));  // seq=3 newer valid fence
+
+        CHECK(rq.find_pending_for_queue(0u) == nullptr);
+        CHECK(rq.find_pending_for_queue(2u) == nullptr);
+        FakePoolBundle *pinned_hit = rq.find_pending_for_queue(1u);
+        CHECK(pinned_hit != nullptr);
+        CHECK_EQ(pinned_hit->tag, 2); // 优先命中 pinned 槽
+
+        // 模拟 release_device_objects_locked 把设备级 GPU 对象与 4 个围栏事件句柄挂入命中槽
+        pinned_hit->has_device_objs = true;
+        pinned_hit->event_handle_count = 4;
+
+        // 即使 fence_q1 完成到 99，tag=1/3 可先回收，tag=2（pinned 含设备级对象与事件句柄）仍保活
+        fence_q1.completed = 99u;
+        CHECK_EQ(rq.reclaim(
+                     [&](const FakePoolBundle &item, std::uint64_t fid, std::uint64_t val,
+                         bool valid) {
+                         return poll_fake_bundle(item, &fence_q1, 1u, fid, val, valid);
+                     },
+                     [&](FakePoolBundle &item) { release_fake_bundle(item, counters); }),
+                 2u);
+        CHECK_EQ(counters.resource_releases, 2);
+        CHECK_EQ(counters.device_obj_releases, 0);
+        CHECK_EQ(counters.handle_closes, 0);
+        CHECK_EQ(rq.size(), 1u);
+
+        // 移除设备后 tag=2 随设备级对象与 4 事件句柄精确单次回收/关闭
+        FakePoolBundle *still = rq.find_pending_for_queue(1u);
+        CHECK(still != nullptr);
+        CHECK_EQ(still->tag, 2);
+        still->device_removed = true;
+        CHECK_EQ(rq.reclaim(
+                     [&](const FakePoolBundle &item, std::uint64_t fid, std::uint64_t val,
+                         bool valid) {
+                         return poll_fake_bundle(item, &fence_q1, 1u, fid, val, valid);
+                     },
+                     [&](FakePoolBundle &item) { release_fake_bundle(item, counters); }),
+                 1u);
+        CHECK_EQ(counters.resource_releases, 3);
+        CHECK_EQ(counters.device_obj_releases, 1);
+        CHECK_EQ(counters.handle_closes, 4);
+        CHECK(rq.empty());
+    }
+
+    // 场景 4C：无 pinned 槽时 find_pending_for_queue 返回同 queue_id 中 seq 最大的最新未完成槽
+    {
+        RetiredGenerationQueue<FakePoolBundle, 4u> rq;
+        FakePoolBundle a {};
+        a.tag = 11;
+        FakePoolBundle b {};
+        b.tag = 22;
+        CHECK(rq.enqueue(std::move(a), 7u, 701u, 1u, true));
+        CHECK(rq.enqueue(std::move(b), 7u, 701u, 2u, true));
+        FakePoolBundle *hit = rq.find_pending_for_queue(7u);
+        CHECK(hit != nullptr);
+        CHECK_EQ(hit->tag, 22);
+    }
+}
+
+static void test_retired_queue_idempotent_cleanup()
+{
+    // 场景 5：重复清理 5 连调幂等（零多余等待、零双释放、零重复入队）
+    FakeFence f { 801u, 1u, false, false };
+    FakeResourceCounters counters {};
+    RetiredGenerationQueue<FakePoolBundle, 4u> rq;
+    FakePoolBundle active {};
+    active.tag = 50;
+    active.has_pool = true;
+    bool gpu_submitted = true;
+
+    auto release_active = [&](bool drain_times_out) {
+        FakePoolBundle extracted = std::move(active);
+        active = FakePoolBundle {};
+        const bool was_submitted = gpu_submitted;
+        gpu_submitted = false;
+        if (!extracted.has_resources())
+            return;
+        if (was_submitted)
+        {
+            ++counters.drain_waits;
+            if (drain_times_out)
+            {
+                (void)rq.enqueue(std::move(extracted), 1u, 801u, 2u, true);
+                return;
+            }
+        }
+        release_fake_bundle(extracted, counters);
+    };
+
+    for (int i = 0; i < 5; ++i)
+        release_active(true);
+    CHECK_EQ(counters.drain_waits, 1);
+    CHECK_EQ(rq.size(), 1u);
+    CHECK_EQ(counters.resource_releases, 0);
+
+    // 达标后连续 reclaim 5 次仅释放一次
+    f.completed = 2u;
+    for (int i = 0; i < 5; ++i)
+    {
+        (void)rq.reclaim(
+            [&](const FakePoolBundle &item, std::uint64_t fid, std::uint64_t val, bool valid) {
+                return poll_fake_bundle(item, &f, 1u, fid, val, valid);
+            },
+            [&](FakePoolBundle &item) { release_fake_bundle(item, counters); });
+    }
+    CHECK_EQ(counters.resource_releases, 1);
+    CHECK(rq.empty());
+}
+
+static void test_retired_queue_full_cap_and_exit_detach()
+{
+    // 场景 6A：满槽上限（第 5 个入队返回 false，不破坏已有 4 槽与第 5 个待入队对象，回收后恢复）
+    RetiredGenerationQueue<FakePoolBundle, 4u> rq;
+    FakeFence fences[5] {};
+    FakeResourceCounters counters {};
+    for (int i = 0; i < 5; ++i)
+        fences[i] = FakeFence { static_cast<std::uint64_t>(901 + i), 0u, false, false };
+
+    CHECK_EQ(rq.capacity(), 4u);
+    for (int i = 0; i < 4; ++i)
+    {
+        FakePoolBundle b {};
+        b.tag = 100 + i;
+        b.has_pool = true;
+        b.event_handle_count = 1;
+        CHECK(rq.enqueue(std::move(b), static_cast<std::uint64_t>(1 + i), fences[i].id, 10u, true));
+    }
+    CHECK(rq.full());
+    CHECK_EQ(rq.size(), 4u);
+    CHECK(rq.blocks_new_creation(999u)); // 满槽时即使不同 queue_id 也阻塞
+
+    FakePoolBundle fifth {};
+    fifth.tag = 104;
+    fifth.has_pool = true;
+    fifth.event_handle_count = 2;
+    CHECK(!rq.enqueue(std::move(fifth), 5u, fences[4].id, 10u, true));
+    // 失败时第 5 个对象未被破坏/清空，已有 4 槽保持原样
+    CHECK_EQ(fifth.tag, 104);
+    CHECK(fifth.has_pool);
+    CHECK_EQ(rq.size(), 4u);
+    for (int i = 0; i < 4; ++i)
+    {
+        FakePoolBundle *p = rq.find_pending_for_queue(static_cast<std::uint64_t>(1 + i));
+        CHECK(p != nullptr);
+        CHECK_EQ(p->tag, 100 + i);
+    }
+
+    // 回收第 1 槽后满槽解除，第 5 个入队恢复成功
+    fences[0].completed = 10u;
+    CHECK_EQ(rq.reclaim(
+                 [&](const FakePoolBundle &item, std::uint64_t fid, std::uint64_t val, bool valid) {
+                     return poll_fake_bundle(item, fences, 5u, fid, val, valid);
+                 },
+                 [&](FakePoolBundle &item) { release_fake_bundle(item, counters); }),
+             1u);
+    CHECK(!rq.full());
+    CHECK_EQ(rq.size(), 3u);
+    CHECK_EQ(counters.resource_releases, 1);
+    CHECK_EQ(counters.handle_closes, 1);
+    CHECK(rq.enqueue(std::move(fifth), 5u, fences[4].id, 10u, true));
+    CHECK(rq.full());
+
+    // 场景 6B：退出 detach_all 零 Release / 零 CloseHandle / 零阻塞
+    const int releases_before_exit = counters.resource_releases;
+    const int closes_before_exit = counters.handle_closes;
+    rq.detach_all([&](FakePoolBundle &item) { detach_fake_bundle(item, counters); });
+    CHECK_EQ(counters.detach_calls, 4);
+    CHECK_EQ(counters.resource_releases, releases_before_exit);
+    CHECK_EQ(counters.handle_closes, closes_before_exit);
+    CHECK(rq.empty());
+    CHECK(!rq.full());
+    CHECK(!rq.has_untracked_pinned());
+    CHECK(!rq.has_pending_for_queue(2u));
+    CHECK(!rq.has_pending_for_queue(5u));
+}
+
 int main()
 {
     test_typed_d12_color_format();
@@ -584,6 +1071,12 @@ int main()
     test_should_route_ngx_to_d3d12();
     test_fence_wait_predicates();
     test_external_ngx_proxy_candidate_path();
+    test_decide_retire_action_matrix();
+    test_retired_queue_idle_and_timeout_isolation();
+    test_retired_queue_signal_failed_and_pinned();
+    test_retired_queue_device_removed_and_device_obj_handoff();
+    test_retired_queue_idempotent_cleanup();
+    test_retired_queue_full_cap_and_exit_detach();
 
     std::printf("Ngx12BackendTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

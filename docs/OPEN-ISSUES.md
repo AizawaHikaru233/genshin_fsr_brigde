@@ -268,16 +268,6 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 ---
 
-## 44. NGX D3D12 队列未确认排空时的资源释放
-
-**现状与影响**　`wait_queue_idle()` 返回失败后，清理路径仍会释放 Feature 和池。超时无法证明 GPU 已使用完这些资源。尚无真实驱动故障复现。
-
-**推进需要什么**　用可控队列和围栏覆盖超时后完成、Signal 失败、设备移除、重复清理与退出。区分暂未完成和设备已移除，保证资源在可靠完成信号前不被复用或提前释放，确认后只回收一次。防止无界积压、持锁等待或退出卡死。保持正常 Present 同步策略。
-
-**相关代码位置**　`Dx11FsrBridge/Ngx12Backend.cpp` 的 `wait_queue_idle`、`release_feature_and_pool_locked` 及创建、重建和退出调用点。
-
----
-
 ## 已解决
 
 ### `g_hdr` / `set_hdr` 死状态清理（原 §38 第一组，2026-12-05）
@@ -1190,3 +1180,13 @@ create_feature ok=1 preset=0 rc=0x1
 **验证（E1）**：独立前置审核与代码审核均为 `PASS_WITH_NOTES`；MSVC Release 构建 `Dx11FsrBridge` 与 `Ngx12BackendTest` 通过（`DllMain` 归属 `Dx11FsrBridge.cpp.obj`，`2037760 B`）；`Ngx12BackendTest` `482/0`（覆盖可重试仅改预设退避前后、非可重试阻塞、非法预设钳制等价、时钟回退、成功清锁与单快照生命周期仿真）；六道离线门禁全绿（`ctest` `29/29`）。
 
 **已知未覆盖（NOT VERIFIED）**：本机当前运行 `d11_direct` 路径，缺少 `d12_opti` 实机 E2 验证；`g_preset_ever_written` 为文件内静态状态，未直接做纯逻辑单测。
+
+### NGX D3D12 队列排空失败时的资源延后与单次回收（原 §44，2026-12-29）
+
+**解决提交**：《fix(ngx12): 队列排空失败时延后并单次回收 D3D12 资源池与 Feature》（`git log --oneline --grep="队列排空失败时延后并单次回收"` 可定位）
+
+**结论**：在 `Ngx12Backend.h` 新增零依赖排空结果分类（`QueueDrainStatus` / `RetireAction` / `FencePollResult` / `QueueDrainOutcome` / `decide_retire_action`）与固定容量（`kCap = 4`）受限退休队列 `RetiredGenerationQueue`。`Ngx12Backend.cpp` 以 `drain_queue_for_retire_locked` 严格区分已完成、超时、Signal 失败、设备移除与进程退出（`<=100ms` 切片检查 `g_exiting`），未确证排空时将整代池/Feature/直写缓存与所属 `ID3D12Device`/目标 `ID3D12Fence`/单调 `fence_id`/`queue_id` 移入受限退休队列，仅在同一围栏确认达标或设备移除后先清槽再单次回收；`release_device_objects_locked` 通过 `find_pending_for_queue` 一并移交设备级在途 GPU 对象与 4 个围栏事件句柄，避免 `SetEventOnCompletion` 未触发前提前 `CloseHandle`；`create_pool_and_feature` 在入口退旧非 `Idle`、同队列积压或创建前排空失败时中止并严禁重置 `g_cmd_alloc[0]`，提交后失败统一移交 `feat` 退休且不短路 `check_and_handle_device_removed_locked()`；退出路径严格执行 `DetachForExit` 零 `Release`/零 `CloseHandle`/零 `destroy_params`/零 `on_device_lost`。正常 `Present` / `dispatch` 同步顺序不变。
+
+**验证（E1）**：独立前置审核 3 轮最终 `PASS`，独立代码审核 2 轮最终 `PASS_WITH_NOTES`；MSVC Release 构建 `Dx11FsrBridge` 与 `Ngx12BackendTest` 通过（`DllMain` 归属 `Dx11FsrBridge.cpp.obj`，`2060288 B`）；`Ngx12BackendTest` `606/0`（覆盖已完成、超时后异/同围栏隔离、Signal 失败回退与 pinned 阻塞、设备移除与设备级对象/事件句柄随包回收、5 连调幂等、满槽上限与退出 `Detach`）；六道离线门禁全绿（`ctest` `29/29`）。
+
+**已知未覆盖（NOT VERIFIED）**：本机当前运行 `d11_direct` 路径，缺少 `d12_opti` 实机 E2 验证与真实驱动 TDR/排空超时复现条件；`Ngx12BackendTest` 场景 3A/5 验证的是纯逻辑契约模型，非依赖 D3D12 类型的生产函数直链。

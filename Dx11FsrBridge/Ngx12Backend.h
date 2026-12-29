@@ -20,6 +20,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
 namespace ngx12
 {
@@ -261,6 +262,224 @@ inline constexpr bool is_fence_value_reached(std::uint64_t completed,
 {
     return !is_fence_device_removed(completed) && completed >= target;
 }
+
+// 2026-12-29（§44 / TODO-NGX 5.1）：D3D12 队列排空失败时的资源延后与单次回收纯逻辑契约。
+enum class QueueDrainStatus
+{
+    Idle,
+    TimedOut,
+    SignalFailed,
+    DeviceRemoved
+};
+
+enum class RetireAction
+{
+    ReleaseNow,
+    DeferWithFence,
+    DeferUntilDeviceLost,
+    DetachForExit
+};
+
+enum class FencePollResult
+{
+    Pending,
+    Completed,
+    DeviceRemoved
+};
+
+struct QueueDrainOutcome
+{
+    QueueDrainStatus status = QueueDrainStatus::Idle;
+    std::uint64_t wait_value = 0;
+    bool has_valid_fence = false;
+};
+
+inline constexpr RetireAction decide_retire_action(const QueueDrainOutcome &outcome,
+                                                   bool exiting) noexcept
+{
+    if (exiting)
+        return RetireAction::DetachForExit;
+    switch (outcome.status)
+    {
+    case QueueDrainStatus::Idle:
+    case QueueDrainStatus::DeviceRemoved:
+        return RetireAction::ReleaseNow;
+    case QueueDrainStatus::TimedOut:
+    case QueueDrainStatus::SignalFailed:
+        return outcome.has_valid_fence ? RetireAction::DeferWithFence
+                                       : RetireAction::DeferUntilDeviceLost;
+    default:
+        return RetireAction::DeferUntilDeviceLost;
+    }
+}
+
+// 固定容量受限退休队列（零堆分配、零异常），记录 queue_id 与 fence_id 防止跨队列/跨围栏误回收。
+template <typename ResourceT, std::size_t kCapacity = 4u>
+class RetiredGenerationQueue
+{
+public:
+    struct Slot
+    {
+        bool occupied = false;
+        std::uint64_t seq = 0;
+        std::uint64_t queue_id = 0;
+        std::uint64_t fence_id = 0;
+        std::uint64_t wait_value = 0;
+        bool has_valid_fence = false;
+        ResourceT resource {};
+    };
+
+    static constexpr std::size_t capacity() noexcept
+    {
+        return kCapacity;
+    }
+
+    std::size_t size() const noexcept
+    {
+        return count_;
+    }
+
+    bool empty() const noexcept
+    {
+        return count_ == 0u;
+    }
+
+    bool full() const noexcept
+    {
+        return count_ >= kCapacity;
+    }
+
+    bool has_untracked_pinned() const noexcept
+    {
+        for (std::size_t i = 0u; i < kCapacity; ++i)
+        {
+            if (slots_[i].occupied && !slots_[i].has_valid_fence)
+                return true;
+        }
+        return false;
+    }
+
+    bool has_pending_for_queue(std::uint64_t queue_id) const noexcept
+    {
+        if (queue_id == 0u)
+            return false;
+        for (std::size_t i = 0u; i < kCapacity; ++i)
+        {
+            if (slots_[i].occupied && slots_[i].queue_id == queue_id)
+                return true;
+        }
+        return false;
+    }
+
+    bool blocks_new_creation(std::uint64_t cur_queue_id) const noexcept
+    {
+        return full() || has_untracked_pinned() ||
+               (cur_queue_id != 0u && has_pending_for_queue(cur_queue_id));
+    }
+
+    // 优先命中该 queue_id 的 !has_valid_fence pinned 槽；否则命中该 queue_id 中 seq 最大的最新未完成槽。
+    ResourceT *find_pending_for_queue(std::uint64_t queue_id) noexcept
+    {
+        if (queue_id == 0u)
+            return nullptr;
+        Slot *best_pinned = nullptr;
+        Slot *best_any = nullptr;
+        for (std::size_t i = 0u; i < kCapacity; ++i)
+        {
+            Slot &s = slots_[i];
+            if (!s.occupied || s.queue_id != queue_id)
+                continue;
+            if (!s.has_valid_fence)
+            {
+                if (best_pinned == nullptr || s.seq > best_pinned->seq)
+                    best_pinned = &s;
+            }
+            if (best_any == nullptr || s.seq > best_any->seq)
+                best_any = &s;
+        }
+        Slot *hit = (best_pinned != nullptr) ? best_pinned : best_any;
+        return (hit != nullptr) ? &hit->resource : nullptr;
+    }
+
+    // 满槽返回 false，不覆写也不释放已有槽位，且不转移 res。
+    bool enqueue(ResourceT &&res, std::uint64_t queue_id, std::uint64_t fence_id,
+                 std::uint64_t wait_value, bool has_valid_fence) noexcept
+    {
+        for (std::size_t i = 0u; i < kCapacity; ++i)
+        {
+            Slot &s = slots_[i];
+            if (!s.occupied)
+            {
+                s.occupied = true;
+                s.seq = ++next_seq_;
+                s.queue_id = queue_id;
+                s.fence_id = fence_id;
+                s.wait_value = wait_value;
+                s.has_valid_fence = has_valid_fence;
+                s.resource = std::move(res);
+                ++count_;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 先清槽位并递减计数，再调用 release_fn(tmp)，确保重入场景下仍精确单次释放。
+    template <typename PollFn, typename ReleaseFn>
+    std::size_t reclaim(PollFn &&poll_fn, ReleaseFn &&release_fn)
+    {
+        std::size_t reclaimed = 0u;
+        for (std::size_t i = 0u; i < kCapacity; ++i)
+        {
+            Slot &s = slots_[i];
+            if (!s.occupied)
+                continue;
+            const FencePollResult r =
+                poll_fn(s.resource, s.fence_id, s.wait_value, s.has_valid_fence);
+            if (r == FencePollResult::Completed || r == FencePollResult::DeviceRemoved)
+            {
+                ResourceT tmp = std::move(s.resource);
+                s.resource = ResourceT {};
+                s.occupied = false;
+                s.seq = 0u;
+                s.queue_id = 0u;
+                s.fence_id = 0u;
+                s.wait_value = 0u;
+                s.has_valid_fence = false;
+                --count_;
+                release_fn(tmp);
+                ++reclaimed;
+            }
+        }
+        return reclaimed;
+    }
+
+    template <typename DetachFn>
+    void detach_all(DetachFn &&detach_fn) noexcept
+    {
+        for (std::size_t i = 0u; i < kCapacity; ++i)
+        {
+            Slot &s = slots_[i];
+            if (s.occupied)
+            {
+                detach_fn(s.resource);
+                s.resource = ResourceT {};
+                s.occupied = false;
+                s.seq = 0u;
+                s.queue_id = 0u;
+                s.fence_id = 0u;
+                s.wait_value = 0u;
+                s.has_valid_fence = false;
+            }
+        }
+        count_ = 0u;
+    }
+
+private:
+    Slot slots_[kCapacity] {};
+    std::size_t count_ = 0u;
+    std::uint64_t next_seq_ = 0u;
+};
 
 // 2026-12-28（Issue #36）：外部 NGX 代理（OptiScaler 或改名代理）路径过滤纯逻辑。
 // 当 LoadLibraryW("<DriverStore>\\_nvngx.dll") 在特定进程环境未命中 OptiScaler 劫持钩子时，

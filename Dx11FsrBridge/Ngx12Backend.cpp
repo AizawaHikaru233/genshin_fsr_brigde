@@ -46,6 +46,7 @@
 #include <mutex>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #pragma comment(lib, "advapi32.lib")
@@ -379,7 +380,7 @@ __declspec(noinline) NVSDK_NGX_Result guarded_get_feature_req(
 std::atomic<bool> g_release_all { false };
 std::atomic<bool> g_let_go_released { false };
 std::atomic<bool> g_param_guard_tripped { false };
-void release_feature_and_pool_locked();
+RetireAction release_feature_and_pool_locked();
 
 void note_param_guard(unsigned long crash_ex, const char *failed_key = nullptr) noexcept
 {
@@ -396,7 +397,7 @@ void note_param_guard(unsigned long crash_ex, const char *failed_key = nullptr) 
         }
         log_line(blog::Level::Error, msg);
         log_line(blog::Level::Error, "ngx12_core release_all reason=param_guard");
-        release_feature_and_pool_locked();
+        (void)release_feature_and_pool_locked();
     }
 }
 
@@ -782,11 +783,18 @@ std::uint64_t g_d11_to_d12_val = 0;
 ComPtr<ID3D12Fence> g_fence_d12_to_d11_d12;
 ComPtr<ID3D11Fence> g_fence_d12_to_d11_d11;
 std::uint64_t g_d12_to_d11_val = 0;
-// 2026-12-23（每帧双 Signal 合并为单 Signal）：g_internal_fence 仅用于低频 wait_queue_idle()
-// 排空（CreateFeature / 释放 / 失败兜底），热路径不再每帧单独 Signal；g_slot_fence_val[3]
-// 改为记录 g_fence_d12_to_d11_d12 的值（前置审核 INFO-4），用于 3 槽命令环槽位复用等待。
+// 2026-12-23（每帧双 Signal 合并为单 Signal）：g_internal_fence 仅用于低频
+// drain_queue_for_retire_locked() 排空（CreateFeature / 释放 / 失败兜底），热路径不再每帧单独
+// Signal；g_slot_fence_val[3] 改为记录 g_fence_d12_to_d11_d12 的值（前置审核 INFO-4），
+// 用于 3 槽命令环槽位复用等待。
 std::uint64_t g_internal_val = 0;
 std::uint64_t g_slot_fence_val[3] = { 0, 0, 0 };
+// 2026-12-29（§44 / TODO-NGX 5.1）：单调队列/围栏 ID（受 g_mutex 保护），防止跨队列或异围栏误回收。
+std::uint64_t g_fence_id_seq = 0;
+std::uint64_t g_internal_fence_id = 0;
+std::uint64_t g_d12_to_d11_fence_id = 0;
+std::uint64_t g_queue_id_seq = 0;
+std::uint64_t g_d12_queue_id = 0;
 
 // 2026-12-26（OSD/FPS 浮窗 NGX12 超分 GPU 耗时）：1/32 帧降采样时间戳，复用 3 槽命令环在
 // wait_fence_value 后零等待回读；关闭 OSD/FPS 浮窗时仅 1 次 relaxed 读、零查询。
@@ -898,9 +906,85 @@ struct Ngx12Instance
     DirectOutUav direct_out_uavs[4];
     std::uint64_t direct_out_tick = 0;
     bool direct_out_logged = false;
+
+    // 2026-12-29（§44 / TODO-NGX 5.1）：追踪活跃代是否曾向队列提交、是否存在未覆盖围栏的提交，
+    // 以及最近一次已成功 Signal 的 D3D12->D3D11 围栏值（供 SignalFailed 时回退隔离判据）。
+    bool gpu_submitted = false;
+    bool has_untracked_submit = false;
+    std::uint64_t last_submit_d12_to_d11_val = 0;
 };
 
 Ngx12Instance g_inst;
+
+// 2026-12-29（§44 / TODO-NGX 5.1）：排空失败或退出前暂存的一整代资源包（含可选设备级在途 GPU 对象
+// 与围栏事件句柄）；由 g_mutex 保护，容量固定为 4 槽。
+struct RetiredPoolBundle
+{
+    NVSDK_NGX_Handle *feature = nullptr;
+    PFN_NGX12_ReleaseFeature release_fn = nullptr;
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12Fence> fence;
+
+    ComPtr<ID3D12Resource> color_d12;
+    ComPtr<ID3D12Resource> depth_d12;
+    ComPtr<ID3D12Resource> motion_d12;
+    ComPtr<ID3D12Resource> reactive_d12;
+    ComPtr<ID3D12Resource> output_d12;
+
+    ComPtr<ID3D11Texture2D> color_d11;
+    ComPtr<ID3D11Texture2D> depth_d11;
+    ComPtr<ID3D11Texture2D> motion_d11;
+    ComPtr<ID3D11Texture2D> reactive_d11;
+    ComPtr<ID3D11Texture2D> output_d11;
+    ComPtr<ID3D11Texture2D> output_pq_fallback;
+
+    ComPtr<ID3D11UnorderedAccessView> color_uav;
+    ComPtr<ID3D11UnorderedAccessView> depth_uav;
+    ComPtr<ID3D11UnorderedAccessView> motion_uav;
+    ComPtr<ID3D11UnorderedAccessView> reactive_uav;
+    ComPtr<ID3D11UnorderedAccessView> output_pq_fallback_uav;
+    ComPtr<ID3D11ShaderResourceView> output_srv;
+    ComPtr<ID3D11ShaderResourceView> depth_srv;
+
+    DirectOutUav direct_out_uavs[4];
+
+    // 可选设备级在途 GPU 对象与围栏事件句柄（仅 release_device_objects_locked 且设备未移除且非退出时挂槽）。
+    ComPtr<ID3D12CommandQueue> d12_queue;
+    ComPtr<ID3D12GraphicsCommandList> cmd_list;
+    ComPtr<ID3D12CommandAllocator> cmd_alloc[3];
+    ComPtr<ID3D12QueryHeap> upscale_ts_heap;
+    ComPtr<ID3D12Resource> upscale_ts_readback;
+    ComPtr<ID3D12Fence> internal_fence;
+    ComPtr<ID3D12Fence> fence_d11_to_d12_d12;
+    ComPtr<ID3D12Fence> fence_d12_to_d11_d12;
+    HANDLE internal_fence_event = nullptr;
+    HANDLE slot_fence_events[3] {};
+
+    bool has_resources() const noexcept
+    {
+        if (feature != nullptr ||
+            color_d12 || depth_d12 || motion_d12 || reactive_d12 || output_d12 ||
+            color_d11 || depth_d11 || motion_d11 || reactive_d11 || output_d11 ||
+            output_pq_fallback ||
+            color_uav || depth_uav || motion_uav || reactive_uav ||
+            output_pq_fallback_uav || output_srv || depth_srv ||
+            d12_queue || cmd_list || cmd_alloc[0] || cmd_alloc[1] || cmd_alloc[2] ||
+            upscale_ts_heap || upscale_ts_readback ||
+            internal_fence || fence_d11_to_d12_d12 || fence_d12_to_d11_d12 ||
+            internal_fence_event != nullptr ||
+            slot_fence_events[0] != nullptr || slot_fence_events[1] != nullptr ||
+            slot_fence_events[2] != nullptr)
+            return true;
+        for (const DirectOutUav &entry : direct_out_uavs)
+        {
+            if (entry.src || entry.uav)
+                return true;
+        }
+        return false;
+    }
+};
+
+RetiredGenerationQueue<RetiredPoolBundle, 4u> g_retired_pools;
 
 // ---- DLSS-G 共享池快照（叶子锁保护）----
 std::mutex g_snap_mutex;
@@ -1158,7 +1242,7 @@ bool ensure_provider_bound()
         g_let_go_released.store(true, std::memory_order_release);
         if (!already)
             log_line(blog::Level::Error, "ngx12_core init_failed reason=provider_nvidia_missing");
-        release_feature_and_pool_locked();
+        (void)release_feature_and_pool_locked();
         return false;
     }
 
@@ -1174,7 +1258,7 @@ bool ensure_provider_bound()
         if (!already)
             log_line(blog::Level::Error,
                      "ngx12_core init_failed reason=provider_retry_exhausted attempts=12");
-        release_feature_and_pool_locked();
+        (void)release_feature_and_pool_locked();
         return false;
     }
     if (n <= 4u)
@@ -1290,57 +1374,150 @@ std::wstring resolve_appdata_path()
 // ============================================================================
 // D3D12 同步、状态转换与工具
 // ============================================================================
-bool wait_fence_value(ID3D12Fence *fence, std::uint64_t val, HANDLE ev) noexcept
+enum class FenceWaitStatus
 {
-    if (fence == nullptr || is_fence_device_removed(val))
-        return false;
+    Reached,
+    TimedOut,
+    DeviceRemoved,
+    Exiting,
+    Failed
+};
+
+bool is_device_removed_locked() noexcept
+{
+    if (g_d11_device && FAILED(g_d11_device->GetDeviceRemovedReason()))
+        return true;
+    if (g_external_d12 && FAILED(g_external_d12->GetDeviceRemovedReason()))
+        return true;
+    return false;
+}
+
+FenceWaitStatus wait_fence_value_status(ID3D12Fence *fence, std::uint64_t val, HANDLE ev) noexcept
+{
+    if (g_exiting.load(std::memory_order_acquire))
+        return FenceWaitStatus::Exiting;
+    if (fence == nullptr)
+        return FenceWaitStatus::Failed;
+    if (is_fence_device_removed(val))
+        return FenceWaitStatus::DeviceRemoved;
     std::uint64_t completed = fence->GetCompletedValue();
     if (is_fence_device_removed(completed))
-        return false;
+        return FenceWaitStatus::DeviceRemoved;
     if (is_fence_value_reached(completed, val))
-        return true;
+        return FenceWaitStatus::Reached;
     if (ev == nullptr)
-        return false;
+        return FenceWaitStatus::Failed;
     // 2026-12-25（Ngx12 P0）：循环外清零并注册完成事件，配合总截止时间与复核循环，
     // 防止旧信号迟到或虚假唤醒时误判已完成，也避免设备移除返回的 UINT64_MAX 被当成成功。
+    // 2026-12-29（§44）：改为 <=100ms 切片循环，进程退出标志置位时及时返回 Exiting。
     (void)ResetEvent(ev);
     if (FAILED(fence->SetEventOnCompletion(val, ev)))
-        return false;
+    {
+        completed = fence->GetCompletedValue();
+        if (is_fence_device_removed(completed))
+            return FenceWaitStatus::DeviceRemoved;
+        return is_fence_value_reached(completed, val) ? FenceWaitStatus::Reached
+                                                      : FenceWaitStatus::Failed;
+    }
     const std::uint64_t deadline = GetTickCount64() + 5000ull;
     for (;;)
     {
+        if (g_exiting.load(std::memory_order_acquire))
+            return FenceWaitStatus::Exiting;
         const std::uint64_t now = GetTickCount64();
         if (now >= deadline)
         {
             completed = fence->GetCompletedValue();
-            return is_fence_value_reached(completed, val);
+            if (is_fence_device_removed(completed))
+                return FenceWaitStatus::DeviceRemoved;
+            return is_fence_value_reached(completed, val) ? FenceWaitStatus::Reached
+                                                          : FenceWaitStatus::TimedOut;
         }
         const std::uint64_t rem64 = deadline - now;
-        const DWORD timeout_ms = (rem64 > 5000ull) ? 5000u : static_cast<DWORD>(rem64);
-        const DWORD wait_rc = WaitForSingleObject(ev, timeout_ms);
+        const DWORD slice_ms = (rem64 > 100ull) ? 100u : static_cast<DWORD>(rem64);
+        const DWORD wait_rc = WaitForSingleObject(ev, slice_ms);
+        if (g_exiting.load(std::memory_order_acquire))
+            return FenceWaitStatus::Exiting;
         completed = fence->GetCompletedValue();
         if (is_fence_device_removed(completed))
-            return false;
+            return FenceWaitStatus::DeviceRemoved;
         if (is_fence_value_reached(completed, val))
-            return true;
-        if (wait_rc != WAIT_OBJECT_0)
-            return false;
+            return FenceWaitStatus::Reached;
+        if (wait_rc == WAIT_TIMEOUT || wait_rc == WAIT_OBJECT_0)
+            continue;
+        return FenceWaitStatus::Failed;
     }
 }
 
-bool wait_queue_idle()
+bool wait_fence_value(ID3D12Fence *fence, std::uint64_t val, HANDLE ev) noexcept
 {
+    return wait_fence_value_status(fence, val, ev) == FenceWaitStatus::Reached;
+}
+
+QueueDrainOutcome drain_queue_for_retire_locked(ComPtr<ID3D12Fence> *out_fence = nullptr,
+                                                std::uint64_t *out_fence_id = nullptr)
+{
+    if (out_fence != nullptr)
+        out_fence->Reset();
+    if (out_fence_id != nullptr)
+        *out_fence_id = 0u;
+    if (g_exiting.load(std::memory_order_acquire))
+        return QueueDrainOutcome { QueueDrainStatus::Idle, 0u, false };
+    if (is_device_removed_locked())
+        return QueueDrainOutcome { QueueDrainStatus::DeviceRemoved, 0u, false };
     if (!g_d12_queue || !g_internal_fence)
-        return true;
+        return QueueDrainOutcome { QueueDrainStatus::Idle, 0u, false };
     // 2026-12-25（Ngx12 P0）：移除热路径 Signal 后立即 Flush 后，冷路径排空前必须仅在
     // 渲染线程本线程显式冲刷 D3D11 immediate context，避免队列前挂 Wait(v_in) 尚未提交导致死锁。
     if (g_d11_ctx4 && g_d11_ctx_tid.load(std::memory_order_acquire) == GetCurrentThreadId())
         g_d11_ctx4->Flush();
-    ++g_internal_val;
-    if (FAILED(g_d12_queue->Signal(g_internal_fence.Get(), g_internal_val)))
-        return false;
-    return wait_fence_value(g_internal_fence.Get(), g_internal_val,
-                            g_internal_fence_event.load(std::memory_order_acquire));
+    const std::uint64_t next_val = g_internal_val + 1u;
+    if (FAILED(g_d12_queue->Signal(g_internal_fence.Get(), next_val)))
+    {
+        // Signal 失败时严禁推进 g_internal_val，避免未提交的目标值污染后续围栏比较。
+        if (is_device_removed_locked())
+            return QueueDrainOutcome { QueueDrainStatus::DeviceRemoved, 0u, false };
+        if (is_fence_device_removed(g_internal_fence->GetCompletedValue()))
+            return QueueDrainOutcome { QueueDrainStatus::DeviceRemoved, 0u, false };
+        if (!g_inst.has_untracked_submit && g_fence_d12_to_d11_d12 &&
+            g_inst.last_submit_d12_to_d11_val > 0u)
+        {
+            const std::uint64_t fc = g_fence_d12_to_d11_d12->GetCompletedValue();
+            if (is_fence_device_removed(fc))
+                return QueueDrainOutcome { QueueDrainStatus::DeviceRemoved, 0u, false };
+            if (is_fence_value_reached(fc, g_inst.last_submit_d12_to_d11_val))
+                return QueueDrainOutcome { QueueDrainStatus::Idle, 0u, false };
+            if (out_fence != nullptr)
+                *out_fence = g_fence_d12_to_d11_d12;
+            if (out_fence_id != nullptr)
+                *out_fence_id = g_d12_to_d11_fence_id;
+            return QueueDrainOutcome { QueueDrainStatus::SignalFailed,
+                                       g_inst.last_submit_d12_to_d11_val,
+                                       g_d12_to_d11_fence_id != 0u };
+        }
+        return QueueDrainOutcome { QueueDrainStatus::SignalFailed, 0u, false };
+    }
+    g_internal_val = next_val;
+    const FenceWaitStatus ws = wait_fence_value_status(
+        g_internal_fence.Get(), next_val,
+        g_internal_fence_event.load(std::memory_order_acquire));
+    if (ws == FenceWaitStatus::Reached)
+        return QueueDrainOutcome { QueueDrainStatus::Idle, next_val, true };
+    if (ws == FenceWaitStatus::DeviceRemoved)
+        return QueueDrainOutcome { QueueDrainStatus::DeviceRemoved, 0u, false };
+    if (ws == FenceWaitStatus::Exiting)
+        return QueueDrainOutcome { QueueDrainStatus::TimedOut, next_val, true };
+    if (is_device_removed_locked())
+        return QueueDrainOutcome { QueueDrainStatus::DeviceRemoved, 0u, false };
+    const bool has_valid = (g_internal_fence && g_internal_fence_id != 0u);
+    if (has_valid)
+    {
+        if (out_fence != nullptr)
+            *out_fence = g_internal_fence;
+        if (out_fence_id != nullptr)
+            *out_fence_id = g_internal_fence_id;
+    }
+    return QueueDrainOutcome { QueueDrainStatus::TimedOut, next_val, has_valid };
 }
 
 // 资源池 / 共享句柄 / CreateFeature 失败日志闸门（首 4 条 + 每 1024 条），避免重试时刷屏。
@@ -1450,79 +1627,409 @@ void update_dlssg_snapshot(bool valid, bool share_failed)
 }
 
 // ============================================================================
-// 实例释放与重建
+// 实例释放与重建（§44 / TODO-NGX 5.1：排空失败延后与单次回收）
 // ============================================================================
-void release_feature_and_pool_locked()
+void release_retired_pool_bundle(RetiredPoolBundle &bundle) noexcept
 {
-    // 释放/重建 feature 或共享纹理前必须先等 D3D12 队列空闲，避免 GPU 仍读取已释放的
-    // OpenSharedHandle 资源。
-    if (!wait_queue_idle())
-    {
-        static std::atomic<std::uint32_t> s_idle_fail_count { 0 };
-        const std::uint32_t n = s_idle_fail_count.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (n <= 4u || (n % 256u) == 0u)
-            log_line(blog::Level::Warn, "ngx12_core wait_queue_idle_fail n=" + std::to_string(n));
-    }
-    if (g_inst.feature != nullptr)
+    if (bundle.feature != nullptr)
     {
         unsigned long ex = 0;
-        const NVSDK_NGX_Result rc = guarded_release_feature(g_entries.release, g_inst.feature, &ex);
+        const NVSDK_NGX_Result rc =
+            guarded_release_feature(bundle.release_fn, bundle.feature, &ex);
         if (ex != 0)
             log_line(blog::Level::Warn,
                      "ngx12_core release_crash ex=" + hex32(static_cast<std::uint32_t>(ex)));
         else if (rc != NVSDK_NGX_Result_Success)
             log_line(blog::Level::Warn,
                      "ngx12_core release_fail rc=" + hex32(static_cast<std::uint32_t>(rc)));
-        g_inst.feature = nullptr;
+        bundle.feature = nullptr;
     }
-    update_dlssg_snapshot(false, g_inst.pool_share_failed);
+    bundle.release_fn = nullptr;
 
-    g_inst.color_d12.Reset();
-    g_inst.depth_d12.Reset();
-    g_inst.motion_d12.Reset();
-    g_inst.reactive_d12.Reset();
-    g_inst.output_d12.Reset();
+    bundle.color_d12.Reset();
+    bundle.depth_d12.Reset();
+    bundle.motion_d12.Reset();
+    bundle.reactive_d12.Reset();
+    bundle.output_d12.Reset();
 
-    g_inst.color_d11.Reset();
-    g_inst.depth_d11.Reset();
-    g_inst.motion_d11.Reset();
-    g_inst.reactive_d11.Reset();
-    g_inst.output_d11.Reset();
-    g_inst.output_pq_fallback.Reset();
+    bundle.color_d11.Reset();
+    bundle.depth_d11.Reset();
+    bundle.motion_d11.Reset();
+    bundle.reactive_d11.Reset();
+    bundle.output_d11.Reset();
+    bundle.output_pq_fallback.Reset();
 
-    g_inst.color_uav.Reset();
-    g_inst.depth_uav.Reset();
-    g_inst.motion_uav.Reset();
-    g_inst.reactive_uav.Reset();
-    g_inst.output_pq_fallback_uav.Reset();
-    g_inst.output_srv.Reset();
-    g_inst.depth_srv.Reset();
-    // 2026-12-25：池释放时同步清空 depth_src_srvs / motion_src_srvs 格式与槽，防止复用旧格式标记或悬空历史。
-    for (SrcSrvSlot &slot : g_inst.depth_src_srvs)
-        slot = SrcSrvSlot {};
-    for (SrcSrvSlot &slot : g_inst.motion_src_srvs)
-        slot = SrcSrvSlot {};
-    g_inst.cam_tracker.reset();
-    g_inst.sr_mv_dequant_logged = false;
-    g_inst.sr_cloth_repair_logged = false;
-    for (DirectOutUav &entry : g_inst.direct_out_uavs)
+    bundle.color_uav.Reset();
+    bundle.depth_uav.Reset();
+    bundle.motion_uav.Reset();
+    bundle.reactive_uav.Reset();
+    bundle.output_pq_fallback_uav.Reset();
+    bundle.output_srv.Reset();
+    bundle.depth_srv.Reset();
+
+    for (DirectOutUav &entry : bundle.direct_out_uavs)
     {
         entry.src.Reset();
         entry.uav.Reset();
         entry.valid = false;
         entry.tick = 0;
     }
+
+    bundle.cmd_list.Reset();
+    for (int i = 0; i < 3; ++i)
+        bundle.cmd_alloc[i].Reset();
+    bundle.upscale_ts_heap.Reset();
+    bundle.upscale_ts_readback.Reset();
+    bundle.d12_queue.Reset();
+    bundle.internal_fence.Reset();
+    bundle.fence_d11_to_d12_d12.Reset();
+    bundle.fence_d12_to_d11_d12.Reset();
+
+    if (bundle.internal_fence_event != nullptr)
+    {
+        CloseHandle(bundle.internal_fence_event);
+        bundle.internal_fence_event = nullptr;
+    }
+    for (int i = 0; i < 3; ++i)
+    {
+        if (bundle.slot_fence_events[i] != nullptr)
+        {
+            CloseHandle(bundle.slot_fence_events[i]);
+            bundle.slot_fence_events[i] = nullptr;
+        }
+    }
+
+    bundle.fence.Reset();
+    bundle.device.Reset();
+}
+
+void detach_retired_pool_bundle(RetiredPoolBundle &bundle) noexcept
+{
+    bundle.feature = nullptr;
+    bundle.release_fn = nullptr;
+    bundle.device.Detach();
+    bundle.fence.Detach();
+
+    bundle.color_d12.Detach();
+    bundle.depth_d12.Detach();
+    bundle.motion_d12.Detach();
+    bundle.reactive_d12.Detach();
+    bundle.output_d12.Detach();
+
+    bundle.color_d11.Detach();
+    bundle.depth_d11.Detach();
+    bundle.motion_d11.Detach();
+    bundle.reactive_d11.Detach();
+    bundle.output_d11.Detach();
+    bundle.output_pq_fallback.Detach();
+
+    bundle.color_uav.Detach();
+    bundle.depth_uav.Detach();
+    bundle.motion_uav.Detach();
+    bundle.reactive_uav.Detach();
+    bundle.output_pq_fallback_uav.Detach();
+    bundle.output_srv.Detach();
+    bundle.depth_srv.Detach();
+
+    for (DirectOutUav &entry : bundle.direct_out_uavs)
+    {
+        entry.src.Detach();
+        entry.uav.Detach();
+        entry.valid = false;
+        entry.tick = 0;
+    }
+
+    bundle.d12_queue.Detach();
+    bundle.cmd_list.Detach();
+    for (int i = 0; i < 3; ++i)
+        bundle.cmd_alloc[i].Detach();
+    bundle.upscale_ts_heap.Detach();
+    bundle.upscale_ts_readback.Detach();
+    bundle.internal_fence.Detach();
+    bundle.fence_d11_to_d12_d12.Detach();
+    bundle.fence_d12_to_d11_d12.Detach();
+    bundle.internal_fence_event = nullptr;
+    for (int i = 0; i < 3; ++i)
+        bundle.slot_fence_events[i] = nullptr;
+}
+
+void reclaim_retired_generations_locked() noexcept
+{
+    if (g_exiting.load(std::memory_order_acquire) || g_retired_pools.empty())
+        return;
+    const std::size_t reclaimed = g_retired_pools.reclaim(
+        [](const RetiredPoolBundle &bundle, std::uint64_t /*fence_id*/,
+           std::uint64_t wait_value, bool has_valid_fence) -> FencePollResult
+        {
+            if (bundle.device && FAILED(bundle.device->GetDeviceRemovedReason()))
+                return FencePollResult::DeviceRemoved;
+            if (!has_valid_fence || !bundle.fence)
+                return FencePollResult::Pending;
+            const std::uint64_t completed = bundle.fence->GetCompletedValue();
+            if (is_fence_device_removed(completed))
+                return FencePollResult::DeviceRemoved;
+            return is_fence_value_reached(completed, wait_value)
+                       ? FencePollResult::Completed
+                       : FencePollResult::Pending;
+        },
+        [](RetiredPoolBundle &bundle)
+        {
+            release_retired_pool_bundle(bundle);
+        });
+    if (reclaimed > 0u)
+    {
+        static std::atomic<std::uint32_t> s_reclaim_log { 0 };
+        if (allow_throttled_log(s_reclaim_log))
+            log_line(blog::Level::Info,
+                     "ngx12_core retired_pool_reclaimed count=" + std::to_string(reclaimed) +
+                         " remaining=" + std::to_string(g_retired_pools.size()));
+    }
+}
+
+void detach_src_srv_slots(SrcSrvSlot slots[4]) noexcept
+{
+    for (int i = 0; i < 4; ++i)
+    {
+        slots[i].src.Detach();
+        slots[i].srv.Detach();
+        slots[i].stencil_srv.Detach();
+        slots[i].stencil_tried = false;
+        slots[i].w = 0;
+        slots[i].h = 0;
+        slots[i].fmt = DXGI_FORMAT_UNKNOWN;
+        slots[i].tick = 0;
+    }
+}
+
+RetireAction retire_active_generation_locked(const QueueDrainOutcome *known_outcome,
+                                             ComPtr<ID3D12Fence> known_fence = {},
+                                             std::uint64_t known_fence_id = 0u)
+{
+    const bool was_gpu_submitted = g_inst.gpu_submitted;
+    const bool had_feature = (g_inst.feature != nullptr);
+    const bool was_pool_valid = g_inst.pool_valid;
+    const std::uint64_t queue_id = g_d12_queue_id;
+
+    RetiredPoolBundle bundle {};
+    bundle.feature = g_inst.feature;
+    g_inst.feature = nullptr;
+    bundle.release_fn = g_entries.release;
+
+    bundle.color_d12 = std::move(g_inst.color_d12);
+    bundle.depth_d12 = std::move(g_inst.depth_d12);
+    bundle.motion_d12 = std::move(g_inst.motion_d12);
+    bundle.reactive_d12 = std::move(g_inst.reactive_d12);
+    bundle.output_d12 = std::move(g_inst.output_d12);
+
+    bundle.color_d11 = std::move(g_inst.color_d11);
+    bundle.depth_d11 = std::move(g_inst.depth_d11);
+    bundle.motion_d11 = std::move(g_inst.motion_d11);
+    bundle.reactive_d11 = std::move(g_inst.reactive_d11);
+    bundle.output_d11 = std::move(g_inst.output_d11);
+    bundle.output_pq_fallback = std::move(g_inst.output_pq_fallback);
+
+    bundle.color_uav = std::move(g_inst.color_uav);
+    bundle.depth_uav = std::move(g_inst.depth_uav);
+    bundle.motion_uav = std::move(g_inst.motion_uav);
+    bundle.reactive_uav = std::move(g_inst.reactive_uav);
+    bundle.output_pq_fallback_uav = std::move(g_inst.output_pq_fallback_uav);
+    bundle.output_srv = std::move(g_inst.output_srv);
+    bundle.depth_srv = std::move(g_inst.depth_srv);
+
+    for (int i = 0; i < 4; ++i)
+    {
+        bundle.direct_out_uavs[i].src = std::move(g_inst.direct_out_uavs[i].src);
+        bundle.direct_out_uavs[i].uav = std::move(g_inst.direct_out_uavs[i].uav);
+        g_inst.direct_out_uavs[i].valid = false;
+        g_inst.direct_out_uavs[i].tick = 0;
+    }
+
+    g_inst.cam_tracker.reset();
+    g_inst.sr_mv_dequant_logged = false;
+    g_inst.sr_cloth_repair_logged = false;
     g_inst.direct_out_tick = 0;
     g_inst.direct_out_logged = false;
     g_inst.pool_valid = false;
     // 2026-12-20（重建清零）：资源池/feature 释放后清零连续评估失败计数，避免重建后首帧沿用旧失败计数。
     g_inst.eval_fail_streak = 0;
+    g_inst.gpu_submitted = false;
+    g_inst.has_untracked_submit = false;
+    g_inst.last_submit_d12_to_d11_val = 0;
     ++g_inst.pool_epoch;
+
+    auto finish_detach = [&]() -> RetireAction
+    {
+        detach_src_srv_slots(g_inst.depth_src_srvs);
+        detach_src_srv_slots(g_inst.motion_src_srvs);
+        detach_retired_pool_bundle(bundle);
+        return RetireAction::DetachForExit;
+    };
+
+    if (g_exiting.load(std::memory_order_acquire))
+        return finish_detach();
+
+    const bool has_res = bundle.has_resources();
+    if (!has_res)
+    {
+        // 2026-12-25：池释放时同步清空 depth_src_srvs / motion_src_srvs 格式与槽，防止复用旧格式标记或悬空历史。
+        for (SrcSrvSlot &slot : g_inst.depth_src_srvs)
+            slot = SrcSrvSlot {};
+        for (SrcSrvSlot &slot : g_inst.motion_src_srvs)
+            slot = SrcSrvSlot {};
+        if (was_pool_valid)
+            update_dlssg_snapshot(false, g_inst.pool_share_failed);
+        return RetireAction::ReleaseNow;
+    }
+
+    const bool needs_drain = was_gpu_submitted || had_feature;
+    QueueDrainOutcome outcome {};
+    ComPtr<ID3D12Fence> drain_fence;
+    std::uint64_t drain_fence_id = 0u;
+    if (needs_drain)
+    {
+        if (known_outcome != nullptr)
+        {
+            outcome = *known_outcome;
+            drain_fence = std::move(known_fence);
+            drain_fence_id = known_fence_id;
+        }
+        else
+        {
+            outcome = drain_queue_for_retire_locked(&drain_fence, &drain_fence_id);
+        }
+    }
+
+    const RetireAction action =
+        decide_retire_action(outcome, g_exiting.load(std::memory_order_acquire));
+    if (action == RetireAction::DetachForExit)
+        return finish_detach();
+
+    for (SrcSrvSlot &slot : g_inst.depth_src_srvs)
+        slot = SrcSrvSlot {};
+    for (SrcSrvSlot &slot : g_inst.motion_src_srvs)
+        slot = SrcSrvSlot {};
+    update_dlssg_snapshot(false, g_inst.pool_share_failed);
+
+    if (action == RetireAction::ReleaseNow)
+    {
+        release_retired_pool_bundle(bundle);
+        return RetireAction::ReleaseNow;
+    }
+
+    // 排空未确证且设备未移除：严禁提前释放，挂入受限退休队列等待同围栏达标或设备移除。
+    bundle.device = g_external_d12;
+    const bool has_valid_fence =
+        (action == RetireAction::DeferWithFence && drain_fence && drain_fence_id != 0u);
+    if (has_valid_fence)
+        bundle.fence = std::move(drain_fence);
+    else
+        bundle.fence.Reset();
+    const std::uint64_t rec_fence_id = has_valid_fence ? drain_fence_id : 0u;
+    const std::uint64_t rec_wait_val = has_valid_fence ? outcome.wait_value : 0u;
+    const bool enqueued = g_retired_pools.enqueue(
+        std::move(bundle), queue_id, rec_fence_id, rec_wait_val, has_valid_fence);
+    static std::atomic<std::uint32_t> s_idle_fail_count { 0 };
+    const std::uint32_t n = s_idle_fail_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 4u || (n % 256u) == 0u)
+        log_line(blog::Level::Warn,
+                 "ngx12_core wait_queue_idle_fail n=" + std::to_string(n) +
+                     " status=" + std::to_string(static_cast<int>(outcome.status)) +
+                     " valid_fence=" + std::to_string(has_valid_fence ? 1 : 0) +
+                     " queue_id=" + std::to_string(queue_id) +
+                     " fence_id=" + std::to_string(rec_fence_id) +
+                     " wait_val=" + std::to_string(rec_wait_val) +
+                     " retired=" + std::to_string(g_retired_pools.size()));
+    if (!enqueued)
+    {
+        // 极端情况下退休队列已满：宁可泄漏也不释放仍在途的 GPU 资源，避免 UAF 崩溃。
+        log_line(blog::Level::Error,
+                 "ngx12_core retired_pool_full_detach queue_id=" + std::to_string(queue_id));
+        detach_retired_pool_bundle(bundle);
+    }
+    return action;
+}
+
+RetireAction release_feature_and_pool_locked()
+{
+    return retire_active_generation_locked(nullptr);
 }
 
 void release_device_objects_locked()
 {
-    release_feature_and_pool_locked();
+    const RetireAction last_action = release_feature_and_pool_locked();
+    if (last_action == RetireAction::DetachForExit || g_exiting.load(std::memory_order_acquire))
+    {
+        g_retired_pools.detach_all(detach_retired_pool_bundle);
+        g_params = nullptr;
+        g_params_owned = false;
+        g_caps_params = nullptr;
+        g_inited = false;
+
+        g_inst.cb.Detach();
+        g_inst.motion_cb.Detach();
+        g_inst.cb_uploaded_depth = std::numeric_limits<float>::quiet_NaN();
+        g_inst.cb_uploaded_flip = std::numeric_limits<float>::quiet_NaN();
+        g_inst.motion_cb_uploaded_flip = std::numeric_limits<float>::quiet_NaN();
+        detach_src_srv_slots(g_inst.depth_src_srvs);
+        detach_src_srv_slots(g_inst.motion_src_srvs);
+        detach_src_srv_slots(g_inst.color_src_srvs);
+        g_inst.first_frame = true;
+        g_inst.create_fail_latch.reset();
+        g_inst.feature_flags_valid = false;
+        g_inst.created_render_preset = 0;
+        g_inst.eval_fail_streak = 0;
+        g_inst.frame_count = 0;
+        g_inst.last_instance_key = 0;
+        g_inst.gpu_submitted = false;
+        g_inst.has_untracked_submit = false;
+        g_inst.last_submit_d12_to_d11_val = 0;
+
+        g_cmd_list.Detach();
+        for (int i = 0; i < 3; ++i)
+        {
+            g_cmd_alloc[i].Detach();
+            g_slot_fence_val[i] = 0;
+            g_slot_ts_recorded[i] = false;
+        }
+        g_upscale_ts_heap.Detach();
+        g_upscale_ts_readback.Detach();
+        g_upscale_ts_freq = 0;
+        g_upscale_ts_init_attempted = false;
+        g_upscale_ts_seq = 0;
+        g_upscale_latest_ms.store(0.0f, std::memory_order_relaxed);
+        g_upscale_avg_ms.store(0.0f, std::memory_order_relaxed);
+        g_d12_queue.Detach();
+        g_internal_fence.Detach();
+        g_fence_d11_to_d12_d12.Detach();
+        g_fence_d11_to_d12_d11.Detach();
+        g_fence_d12_to_d11_d12.Detach();
+        g_fence_d12_to_d11_d11.Detach();
+        (void)g_internal_fence_event.exchange(nullptr, std::memory_order_acq_rel);
+        for (int i = 0; i < 3; ++i)
+            (void)g_slot_fence_events[i].exchange(nullptr, std::memory_order_acq_rel);
+        g_internal_val = 0;
+        g_d11_to_d12_val = 0;
+        g_d12_to_d11_val = 0;
+        g_d12_queue_id = 0;
+        g_internal_fence_id = 0;
+        g_d12_to_d11_fence_id = 0;
+
+        g_d11_ctx4.Detach();
+        g_d11_device5.Detach();
+        g_d11_device.Detach();
+        g_cached_d11_ctx = nullptr;
+        g_d11_ctx_tid.store(0, std::memory_order_release);
+        g_range_cache = OptimalRangeCache {};
+        return;
+    }
+
+    // 先非阻塞回收已达标旧槽，避免把当前设备级对象无谓延后挂载到已完成槽位。
+    const bool had_pending_before_reclaim =
+        (g_d12_queue_id != 0u && g_retired_pools.has_pending_for_queue(g_d12_queue_id));
+    reclaim_retired_generations_locked();
+    const bool reclaimed_last_pending =
+        had_pending_before_reclaim && !g_retired_pools.has_pending_for_queue(g_d12_queue_id);
+
     if (g_params != nullptr && g_params_owned && g_entries.destroy != nullptr)
     {
         unsigned long ex = 0;
@@ -1561,33 +2068,88 @@ void release_device_objects_locked()
     g_inst.frame_count = 0;
     g_inst.last_instance_key = 0;
 
-    g_cmd_list.Reset();
+    // 设备未移除且该队列仍存在未完成退休槽时，将设备级在途 GPU 对象与 4 个围栏事件句柄
+    // 一并挂入该槽延迟释放/关闭，防止命令队列/分配器或事件句柄在 GPU 仍在使用时被销毁。
+    const bool dev_removed = is_device_removed_locked();
+    RetiredPoolBundle *target_slot = nullptr;
+    if (!dev_removed && g_d12_queue_id != 0u)
+        target_slot = g_retired_pools.find_pending_for_queue(g_d12_queue_id);
+    if (target_slot != nullptr)
+    {
+        target_slot->d12_queue = std::move(g_d12_queue);
+        target_slot->cmd_list = std::move(g_cmd_list);
+        for (int i = 0; i < 3; ++i)
+            target_slot->cmd_alloc[i] = std::move(g_cmd_alloc[i]);
+        target_slot->upscale_ts_heap = std::move(g_upscale_ts_heap);
+        target_slot->upscale_ts_readback = std::move(g_upscale_ts_readback);
+        target_slot->internal_fence = std::move(g_internal_fence);
+        target_slot->fence_d11_to_d12_d12 = std::move(g_fence_d11_to_d12_d12);
+        target_slot->fence_d12_to_d11_d12 = std::move(g_fence_d12_to_d11_d12);
+        target_slot->internal_fence_event =
+            g_internal_fence_event.exchange(nullptr, std::memory_order_acq_rel);
+        for (int i = 0; i < 3; ++i)
+            target_slot->slot_fence_events[i] =
+                g_slot_fence_events[i].exchange(nullptr, std::memory_order_acq_rel);
+        if (!target_slot->device)
+            target_slot->device = g_external_d12;
+        g_d12_queue_id = 0u;
+        g_internal_fence_id = 0u;
+        g_d12_to_d11_fence_id = 0u;
+    }
+    else if (last_action == RetireAction::ReleaseNow || dev_removed || reclaimed_last_pending)
+    {
+        g_cmd_list.Reset();
+        for (int i = 0; i < 3; ++i)
+            g_cmd_alloc[i].Reset();
+        g_upscale_ts_heap.Reset();
+        g_upscale_ts_readback.Reset();
+        g_d12_queue.Reset();
+        g_internal_fence.Reset();
+        g_fence_d11_to_d12_d12.Reset();
+        g_fence_d12_to_d11_d12.Reset();
+        if (HANDLE ev = g_internal_fence_event.exchange(nullptr, std::memory_order_acq_rel))
+            CloseHandle(ev);
+        for (int i = 0; i < 3; ++i)
+        {
+            if (HANDLE ev = g_slot_fence_events[i].exchange(nullptr, std::memory_order_acq_rel))
+                CloseHandle(ev);
+        }
+        g_d12_queue_id = 0u;
+        g_internal_fence_id = 0u;
+        g_d12_to_d11_fence_id = 0u;
+    }
+    else
+    {
+        // 极端退避：enqueue 失败导致未命中 pending 槽且排空未确证，仅 Detach 避免释放/关闭在途对象。
+        g_cmd_list.Detach();
+        for (int i = 0; i < 3; ++i)
+            g_cmd_alloc[i].Detach();
+        g_upscale_ts_heap.Detach();
+        g_upscale_ts_readback.Detach();
+        g_d12_queue.Detach();
+        g_internal_fence.Detach();
+        g_fence_d11_to_d12_d12.Detach();
+        g_fence_d12_to_d11_d12.Detach();
+        (void)g_internal_fence_event.exchange(nullptr, std::memory_order_acq_rel);
+        for (int i = 0; i < 3; ++i)
+            (void)g_slot_fence_events[i].exchange(nullptr, std::memory_order_acq_rel);
+        g_d12_queue_id = 0u;
+        g_internal_fence_id = 0u;
+        g_d12_to_d11_fence_id = 0u;
+    }
+
     for (int i = 0; i < 3; ++i)
     {
-        g_cmd_alloc[i].Reset();
         g_slot_fence_val[i] = 0;
         g_slot_ts_recorded[i] = false;
     }
-    g_upscale_ts_heap.Reset();
-    g_upscale_ts_readback.Reset();
     g_upscale_ts_freq = 0;
     g_upscale_ts_init_attempted = false;
     g_upscale_ts_seq = 0;
     g_upscale_latest_ms.store(0.0f, std::memory_order_relaxed);
     g_upscale_avg_ms.store(0.0f, std::memory_order_relaxed);
-    g_d12_queue.Reset();
-    g_internal_fence.Reset();
-    g_fence_d11_to_d12_d12.Reset();
     g_fence_d11_to_d12_d11.Reset();
-    g_fence_d12_to_d11_d12.Reset();
     g_fence_d12_to_d11_d11.Reset();
-    if (HANDLE ev = g_internal_fence_event.exchange(nullptr, std::memory_order_acq_rel))
-        CloseHandle(ev);
-    for (int i = 0; i < 3; ++i)
-    {
-        if (HANDLE ev = g_slot_fence_events[i].exchange(nullptr, std::memory_order_acq_rel))
-            CloseHandle(ev);
-    }
     g_internal_val = 0;
     g_d11_to_d12_val = 0;
     g_d12_to_d11_val = 0;
@@ -1608,6 +2170,8 @@ void release_device_objects_locked()
 // 并复位一次性放手闸门，不锁存 g_release_all，让上层可在设备重建后自动恢复。
 bool check_and_handle_device_removed_locked()
 {
+    if (!g_exiting.load(std::memory_order_acquire))
+        reclaim_retired_generations_locked();
     HRESULT drr11 = S_OK;
     HRESULT drr12 = S_OK;
     bool removed = false;
@@ -1725,6 +2289,7 @@ bool ensure_init_locked()
             return false;
         return fail_init("ngx12_core init_failed step=create_queue");
     }
+    g_d12_queue_id = ++g_queue_id_seq;
     for (int i = 0; i < 3; ++i)
     {
         if (FAILED(g_external_d12->CreateCommandAllocator(
@@ -1764,6 +2329,7 @@ bool ensure_init_locked()
             return false;
         return fail_init("ngx12_core init_failed step=create_fence");
     }
+    g_internal_fence_id = ++g_fence_id_seq;
     const HANDLE internal_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (internal_ev == nullptr)
     {
@@ -1829,6 +2395,7 @@ bool ensure_init_locked()
     if (!make_shared_fence("create_shared_fence_d12_to_d11", g_fence_d12_to_d11_d12,
                            g_fence_d12_to_d11_d11))
         return false;
+    g_d12_to_d11_fence_id = ++g_fence_id_seq;
 
     // 3) 组装 FeatureCommonInfo：PathListInfo 需同时含 NVIDIA\DLSS 与 NVIDIA\Streamline 目录
     //    （先 slSetD3DDevice 再 Init_Ext 时缺 Streamline 目录会导致 CreateFeature 返回
@@ -2318,7 +2885,19 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
     // 2026-12-29（§45 / TODO-NGX 5.2）：入口一次性归一化入参预设快照，后续 NGX Hint 写入、
     // 失败锁存记录与成功记录共用同一值，避免与 dispatch 二次原子读取产生 TOCTOU 分裂。
     const int cur_preset = clamp_render_preset(render_preset);
-    release_feature_and_pool_locked();
+    const RetireAction pre_retire = release_feature_and_pool_locked();
+    if (pre_retire != RetireAction::ReleaseNow)
+        return false;
+    if (g_retired_pools.blocks_new_creation(g_d12_queue_id))
+    {
+        static std::atomic<std::uint32_t> s_backlog_log { 0 };
+        if (allow_throttled_log(s_backlog_log))
+            log_line(blog::Level::Warn,
+                     "ngx12_core create_blocked_by_retired_backlog queue_id=" +
+                         std::to_string(g_d12_queue_id) +
+                         " retired=" + std::to_string(g_retired_pools.size()));
+        return false;
+    }
     g_inst.key = key;
     g_inst.pq_linear_active = pq_linear;
     g_inst.pool_share_failed = false;
@@ -2330,7 +2909,7 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
             return "ngx12_core pool_fmt_unsupported color=" + std::to_string(key.color_fmt) +
                    " output=" + std::to_string(key.output_fmt);
         });
-        release_feature_and_pool_locked();
+        (void)release_feature_and_pool_locked();
         record_feature_fail(key, flags, cur_preset, false);
         return false;
     }
@@ -2338,7 +2917,7 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
     if (!ensure_constant_buffers(dev))
     {
         log_pool_error([]() { return std::string("ngx12_core pool_cb_fail"); });
-        release_feature_and_pool_locked();
+        (void)release_feature_and_pool_locked();
         record_feature_fail(key, flags, cur_preset, false);
         return false;
     }
@@ -2392,7 +2971,7 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
     if (!ok)
     {
         g_inst.pool_share_failed = share_failed;
-        release_feature_and_pool_locked();
+        (void)release_feature_and_pool_locked();
         record_feature_fail(key, flags, cur_preset, false);
         return false;
     }
@@ -2453,7 +3032,7 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
     if (!ok)
     {
         log_pool_error([]() { return std::string("ngx12_core pool_view_fail"); });
-        release_feature_and_pool_locked();
+        (void)release_feature_and_pool_locked();
         record_feature_fail(key, flags, cur_preset, false);
         return false;
     }
@@ -2462,14 +3041,14 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
     const int pq = resolve_create_quality(key.rw, key.rh, key.dw, key.dh);
     if (g_param_guard_tripped.load(std::memory_order_relaxed))
     {
-        release_feature_and_pool_locked();
+        (void)release_feature_and_pool_locked();
         record_feature_fail(key, flags, cur_preset, false);
         return false;
     }
     if (g_params == nullptr)
     {
         log_pool_error([]() { return std::string("ngx12_core pool_params_null"); });
-        release_feature_and_pool_locked();
+        (void)release_feature_and_pool_locked();
         record_feature_fail(key, flags, cur_preset, false);
         return false;
     }
@@ -2513,16 +3092,27 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
     }
     if (!params_ok || g_param_guard_tripped.load(std::memory_order_relaxed))
     {
-        release_feature_and_pool_locked();
+        (void)release_feature_and_pool_locked();
         record_feature_fail(key, flags, cur_preset, false);
         return false;
     }
 
-    if (!wait_queue_idle())
+    ComPtr<ID3D12Fence> pre_fence;
+    std::uint64_t pre_fence_id = 0u;
+    const QueueDrainOutcome pre_drain =
+        drain_queue_for_retire_locked(&pre_fence, &pre_fence_id);
+    if (g_exiting.load(std::memory_order_acquire))
+    {
+        (void)release_feature_and_pool_locked();
+        return false;
+    }
+    if (pre_drain.status != QueueDrainStatus::Idle)
     {
         log_pool_error([]() { return std::string("ngx12_core create_feature_queue_idle_fail"); });
-        release_feature_and_pool_locked();
-        if (check_and_handle_device_removed_locked())
+        // 本批新池尚未提交且 feature 仍为空，释放新池免等待且严禁继续 Reset g_cmd_alloc[0]。
+        (void)release_feature_and_pool_locked();
+        const bool dev_removed_handled = check_and_handle_device_removed_locked();
+        if (dev_removed_handled)
             return false;
         record_feature_fail(key, flags, cur_preset, false);
         return false;
@@ -2534,7 +3124,7 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
             return "ngx12_core create_feature_alloc_reset_fail hr=" +
                    hex32(static_cast<std::uint32_t>(ar_hr));
         });
-        release_feature_and_pool_locked();
+        (void)release_feature_and_pool_locked();
         if (check_and_handle_device_removed_locked())
             return false;
         record_feature_fail(key, flags, cur_preset, false);
@@ -2547,7 +3137,7 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
             return "ngx12_core create_feature_list_reset_fail hr=" +
                    hex32(static_cast<std::uint32_t>(lr_hr));
         });
-        release_feature_and_pool_locked();
+        (void)release_feature_and_pool_locked();
         if (check_and_handle_device_removed_locked())
             return false;
         record_feature_fail(key, flags, cur_preset, false);
@@ -2578,7 +3168,7 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
                    hex32(static_cast<std::uint32_t>(cl_hr));
         });
         release_orphan_feature(feat);
-        release_feature_and_pool_locked();
+        (void)release_feature_and_pool_locked();
         if (cex != 0)
         {
             // 2026-12-20：CreateFeature 内发生 SEH 异常（cex != 0）时即使 Close 失败也必须
@@ -2602,18 +3192,35 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
     }
     if (cex == 0)
     {
+        g_inst.gpu_submitted = true;
+        g_inst.has_untracked_submit = true;
         ID3D12CommandList *lists[] = { g_cmd_list.Get() };
         g_d12_queue->ExecuteCommandLists(1, lists);
-        if (!wait_queue_idle())
+        ComPtr<ID3D12Fence> post_fence;
+        std::uint64_t post_fence_id = 0u;
+        const QueueDrainOutcome post_drain =
+            drain_queue_for_retire_locked(&post_fence, &post_fence_id);
+        if (post_drain.status != QueueDrainStatus::Idle ||
+            g_exiting.load(std::memory_order_acquire))
         {
-            log_pool_error([]() { return std::string("ngx12_core create_feature_post_idle_fail"); });
-            release_orphan_feature(feat);
-            release_feature_and_pool_locked();
-            if (check_and_handle_device_removed_locked())
+            if (!g_exiting.load(std::memory_order_acquire))
+                log_pool_error([]() { return std::string("ngx12_core create_feature_post_idle_fail"); });
+            // 将在途 feat 移交活跃槽后统一退休，不二次等待、不提前调用 release_orphan_feature。
+            g_inst.feature = feat;
+            feat = nullptr;
+            const RetireAction post_action = retire_active_generation_locked(
+                &post_drain, std::move(post_fence), post_fence_id);
+            if (post_action == RetireAction::DetachForExit ||
+                g_exiting.load(std::memory_order_acquire))
+                return false;
+            const bool dev_removed_handled = check_and_handle_device_removed_locked();
+            if (dev_removed_handled)
                 return false;
             record_feature_fail(key, flags, cur_preset, false);
             return false;
         }
+        g_inst.gpu_submitted = false;
+        g_inst.has_untracked_submit = false;
     }
 
     if (cex != 0 || crc != NVSDK_NGX_Result_Success || feat == nullptr)
@@ -2631,7 +3238,7 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
         const bool retry_eligible =
             (cex == 0) && is_retry_eligible_rc(static_cast<std::uint32_t>(crc));
         release_orphan_feature(feat);
-        release_feature_and_pool_locked();
+        (void)release_feature_and_pool_locked();
         if (!retry_eligible)
         {
             log_line(blog::Level::Error, make_err_msg());
@@ -3081,10 +3688,16 @@ void set_external_d3d12_device(ID3D12Device *device)
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_exiting.load(std::memory_order_acquire))
         return;
+    reclaim_retired_generations_locked();
     const bool same = (g_external_d12.Get() == device);
     if (same)
         return;
     release_device_objects_locked();
+    if (g_exiting.load(std::memory_order_acquire))
+    {
+        g_external_d12.Detach();
+        return;
+    }
     g_let_go_released.store(false, std::memory_order_release);
     g_external_d12.Reset();
     if (device != nullptr)
@@ -3176,6 +3789,10 @@ void detach_on_process_exit() noexcept
         std::unique_lock<std::mutex> lock(g_mutex, std::try_to_lock);
         if (lock.owns_lock())
         {
+            g_retired_pools.detach_all(detach_retired_pool_bundle);
+            g_d12_queue_id = 0u;
+            g_internal_fence_id = 0u;
+            g_d12_to_d11_fence_id = 0u;
             g_external_d12.Detach();
             g_d11_device.Detach();
             g_d11_device5.Detach();
@@ -3287,6 +3904,7 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_exiting.load(std::memory_order_acquire) || !g_external_d12)
         return false;
+    reclaim_retired_generations_locked();
 
     // 全局放手（g_release_all 或参数袋守卫粘滞位）：一次性释放 feature 与资源池，
     // 返回 false 让上层 fail-open 到原生 FSR2；绝不回落 D3D11 ngx::dispatch。
@@ -3295,7 +3913,7 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
         if (!g_let_go_released.load(std::memory_order_acquire))
         {
             g_let_go_released.store(true, std::memory_order_release);
-            release_feature_and_pool_locked();
+            (void)release_feature_and_pool_locked();
         }
         return false;
     }
@@ -3412,6 +4030,16 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
             g_inst.create_fail_latch.allow_retry(key, want_flags, want_preset, GetTickCount64());
         if (!retry_ok)
             return false;
+        if (g_retired_pools.blocks_new_creation(g_d12_queue_id))
+        {
+            static std::atomic<std::uint32_t> s_dispatch_backlog_log { 0 };
+            if (allow_throttled_log(s_dispatch_backlog_log))
+                log_line(blog::Level::Warn,
+                         "ngx12_core dispatch_blocked_by_retired_backlog queue_id=" +
+                             std::to_string(g_d12_queue_id) +
+                             " retired=" + std::to_string(g_retired_pools.size()));
+            return false;
+        }
         if (!create_pool_and_feature(g_d11_device.Get(), key, pq_linear, cdesc.Format,
                                      odesc.Format, want_flags, want_preset))
             return false;
@@ -3425,7 +4053,7 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
         g_let_go_released.store(true, std::memory_order_release);
         log_line(blog::Level::Error, "ngx12_core shaders_fail");
         log_line(blog::Level::Error, "ngx12_core release_all reason=shaders_fail");
-        release_feature_and_pool_locked();
+        (void)release_feature_and_pool_locked();
         return false;
     }
 
@@ -3677,7 +4305,7 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
     }
     g_d11_to_d12_val = v_in;
     // 2026-12-25（Ngx12 P0）：已与 FfxBackend.cpp 对齐移除此处冗余 Flush；正常路径由后续
-    // D3D12 Wait / D3D11 Wait 同步，冷路径（wait_queue_idle）与早退路径显式 Flush 防悬空。
+    // D3D12 Wait / D3D11 Wait 同步，冷路径（drain_queue_for_retire_locked）与早退路径显式 Flush 防悬空。
 
     // 5) 3 槽命令环：仅在该槽上轮任务尚未完成时等待（异步 GPU 流水）。
     // 2026-12-23：槽位完成围栏复用 g_fence_d12_to_d11_d12，与 D3D12->D3D11 交接共用单次 Signal。
@@ -3902,7 +4530,10 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
         g_release_all.store(true, std::memory_order_release);
         g_let_go_released.store(true, std::memory_order_release);
         log_line(blog::Level::Error, "ngx12_core release_all reason=eval_crash");
-        release_feature_and_pool_locked();
+        // 前序已入队 g_d12_queue->Wait(v_in)，退出前非移除态补 Flush 防 Wait(v_in) 悬空。
+        if (!g_exiting.load(std::memory_order_acquire) && !is_device_removed_locked())
+            ctx->Flush();
+        (void)release_feature_and_pool_locked();
         return false;
     }
 
@@ -3923,7 +4554,7 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
             g_release_all.store(true, std::memory_order_release);
             g_let_go_released.store(true, std::memory_order_release);
             log_line(blog::Level::Error, "ngx12_core release_all reason=eval_fail_streak");
-            release_feature_and_pool_locked();
+            (void)release_feature_and_pool_locked();
         }
         return false;
     };
@@ -3969,6 +4600,8 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
         return false;
     }
 
+    g_inst.gpu_submitted = true;
+    g_inst.has_untracked_submit = true;
     ID3D12CommandList *lists[] = { g_cmd_list.Get() };
     g_d12_queue->ExecuteCommandLists(1, lists);
 
@@ -3984,12 +4617,14 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
             log_line(blog::Level::Error, "ngx12_core signal_d12_to_d11_fail hr=" +
                                              hex32(static_cast<std::uint32_t>(sig_out_hr)));
         // 2026-12-20：跨设备围栏信号失败无法建立 D3D12->D3D11 顺序保证；先判设备移除，
-        // 设备仍在则等待队列排空后返回 false。
+        // 设备仍在则隔离退休当前活跃代（排空失败则挂入退休队列防下帧覆写）。
         if (!check_and_handle_device_removed_locked())
-            (void)wait_queue_idle();
+            (void)release_feature_and_pool_locked();
         return false;
     }
     g_d12_to_d11_val = v_out;
+    g_inst.last_submit_d12_to_d11_val = v_out;
+    g_inst.has_untracked_submit = false;
     // 不变式 1：槽位完成值必须在 D3D11 Wait 之前落位，即使 Wait 失败，下帧复用同槽仍会等 v_out。
     g_slot_fence_val[slot] = v_out;
     if (record_ts && eval_rc == NVSDK_NGX_Result_Success)
