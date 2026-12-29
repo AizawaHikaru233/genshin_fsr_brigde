@@ -268,16 +268,6 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 ---
 
-## 42. HDR10 下 NGX 的 PQ 转换与零拷贝成本尚未分离
-
-**现状与影响**　D3D11 的 `FbPqChain=1` 使用 FP16 线性中间纹理，同时阻止输入和输出零拷贝。关闭该链路还可能改变 HDR 和自动曝光标志。仅凭两组 FPS 差值无法推断中间纹理带宽成本。
-
-**推进需要什么**　固定精度升级、分辨率、SR 与 FG 预设，在无诊断构建下分别对照 `(FbPqChain, NgxZeroCopy)` 的 `(1,1)↔(0,1)`、`(0,1)↔(0,0)`。前者报告整条路径差异，后者需验证零拷贝实际命中方向。记录格式、创建标志、帧时间和暗部、亮部、拖影。只有实测有稳定改善空间时才在 PQ 开启下单独评估 `R11G11B10_FLOAT`，先验证 Alpha 需求、精度、SRV/UAV 与两后端兼容性。失败保留 FP16。
-
-**相关代码位置**　`Dx11FsrBridge/NgxBackend.cpp` 的 `want_pq_linear_chain`、`zc_evaluate`、`finalize_output_d11`，`Ngx12Backend.cpp` 的 `create_pool_and_feature` 和 `FbShaderSource.h` 的 PQ 转换。
-
----
-
 ## 43. DLSS-G 膨胀在低速背景扭曲与高速黑环之间的取舍
 
 **现状与影响**　`NgxDlssgDilateMv=auto` 按输入高度扩大反向 Z 深度和运动矢量，能减轻快速转镜头时的角色黑环，但慢速下可能让周围背景跟随角色扭曲。仅清理 HUDLess 外圈 1 像素的实机对照仍有明显黑环。
@@ -1178,3 +1168,16 @@ create_feature ok=1 preset=0 rc=0x1
 **验证（E1）**：新增 `NgxReactiveHotToggleTest`（未修复前 197 项 46 失败 → 修复后 199 项 0 失败，覆盖硬件与 WARP、旧池按需懒建、反复切换、独立派发回退、强制 R8 分配失败降级与边沿重试、设备重建、SEH 守卫）；六道门禁全绿（`ctest` 25/25）。
 
 **验证（E2，实机）**：RTX 4070 SUPER / HDR10 PQ 链 / `1920x1080->3840x2160` / `preset=12` 下同实例经 OSD 完成冷关→热开→热关→再热开，日志按序切出 `merged_2uav/motion_2uav` `1→0→1→0` 与 `pq_merged_input variant=2→3→2→3`，零池重建、零 feature 重建、零错误；玩家目视画面正常。非 PQ 普通合并与独立派发回退路径的实机热切未单独复测（已由 E1 覆盖）。
+
+### HDR10 下 NGX 的 PQ 转换与零拷贝成本分离：保留 FP16（原 §42，2026-12-29）
+
+**解决提交**：无代码改动（实测决策关闭；见本条目记录）。
+
+**结论**：在 RTX 4070 SUPER / HDR10 / 4K DLAA（`3840x2160->3840x2160`、`NgxRenderPreset=0`、`NgxDlssgMode=2x`、`NgxMvPrecisionUpgrade=1`、`color_fmt=11 out_fmt=23`、无诊断构建）下完成两组配对实测（`A–B–B–A` 与 `B–C–C–B`，共 8 局）：
+- **A**（`FbPqChain=1, NgxZeroCopy=1`，`flags=0x4B`，`pq_merged_input variant=2`，`pq_direct_uav_output=1`，`used_in/out=0`）：均 `134.30 FPS`（`134.3 / 134.3`）、均显示帧时间 `7.445 ms`、均上采样 `2.190 ms`；
+- **B**（`FbPqChain=0, NgxZeroCopy=1`，`flags=0xA`，`used_in=1, used_out=1` 双向零拷贝）：A–B–B–A 均 `138.35 FPS`（`138.3 / 138.4`）、`7.230 ms`、`2.080 ms`；B–C–C–B 均 `138.25 FPS`（`138.1 / 138.4`）、`7.235 ms`、`2.065 ms`；
+- **C**（`FbPqChain=0, NgxZeroCopy=0`，`flags=0xA`，无零拷贝）：均 `134.20 FPS`（`134.1 / 134.3`）、`7.450 ms`、`2.195 ms`。
+
+**归因与决策**：`B − A`（`+4.05 FPS` / `-0.215 ms`）与 `B − C`（`+4.05 FPS` / `-0.215 ms`）完全吻合，`A − C` 仅 `+0.10 FPS` / `-0.005 ms`（落在重复波动内）。A 组相对 B 组的帧率差来自 PQ 链阻断双向零拷贝，而非 FP16 中间纹理或融合 PQ 编解码本身拖慢。结合 K 预设依赖 PQ 线性链修复拖影的实际画质需求，决定**保留 FP16、不再试验 `R11G11B10_FLOAT`**。
+
+**已知未覆盖（NOT VERIFIED）**：本次 8 局仅覆盖 4K DLAA 档位，未测 `1920x1080->3840x2160`；帧率数据来自内置 OSD 浮窗，缺少管理员 PresentMon 的独立 P99 与 GPU Busy。
