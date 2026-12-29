@@ -2,6 +2,7 @@
 // 零 C++ 异常依赖（兼容无 /EHsc Release），无独立日志文件（全部统一写入 Dx11FsrBridge.log）。
 
 #include "XeFgSwapChain.h"
+#include "XeFgFourPace.h"
 
 #include <algorithm>
 #include <chrono>
@@ -1702,6 +1703,7 @@ void XeFgSwapChainProxy::PresentThreadMain()
     double stat_window_start_us = 0.0;
     double stat_min_gap_us = 1e9;
     double stat_max_gap_us = 0.0;
+    FourPace four;
     double gen1_late_ema_us = 0.0;
     std::uint32_t last_phase_mult = 0u;
 
@@ -1747,12 +1749,13 @@ void XeFgSwapChainProxy::PresentThreadMain()
 
         // 0) 以 gen[0] 真实 GPU 完成时刻作为节拍锚点（后台线程等待，零主线程阻塞）
         bool waited_for_gen0 = false;
+        bool fence_ok = true;
         if (pkt.num_generated > 0u && pkt.gen_fence_val[0] > 0u && m_eval_fence)
         {
             if (m_eval_fence->GetCompletedValue() < pkt.gen_fence_val[0])
             {
                 waited_for_gen0 = true;
-                WaitForFence(m_eval_fence, m_worker_eval_event, pkt.gen_fence_val[0]);
+                fence_ok = WaitForFence(m_eval_fence, m_worker_eval_event, pkt.gen_fence_val[0]);
             }
             else
             {
@@ -1797,9 +1800,25 @@ void XeFgSwapChainProxy::PresentThreadMain()
         if (!waited_for_gen0 && pkt.num_generated > 0u)
             base_period_us = std::min(base_period_us, pkt.dt_real_us) * 0.94;
 
-        const double step_us = (total_presents > 1u)
+        double step_us = (total_presents > 1u)
             ? std::clamp((base_period_us * 0.98) / static_cast<double>(total_presents), 350.0, 20000.0)
             : 0.0;
+
+        // 2026-12-30（4× 跨组长短帧）：使用入队时的模式，避免切档后用新倍率处理旧组。
+        const bool pace_four = pkt.fixed_four && fence_ok &&
+            !m_worker_drain_atomic.load(std::memory_order_acquire) && !IsTrueBacklog();
+        FourPace::Plan plan {};
+        if (pace_four)
+        {
+            plan = four.begin(ready_us, m_last_real_present_us, pkt.dt_real_us, waited_for_gen0);
+            base_period_us = four.period; // 日志记录实际采用的周期，step 另含相位纠偏。
+            step_us = plan.step;
+        }
+        else
+            four.reset();
+        bool pacing_aborted = false;
+        bool failed_packet = false;
+        double planned_real = 0.0;
 
         std::uint64_t last_gen_copy_fv = 0u;
         double anchor_us = ready_us;
@@ -1809,6 +1828,8 @@ void XeFgSwapChainProxy::PresentThreadMain()
 
         auto report_present_result = [&](HRESULT hr)
         {
+            if (FAILED(hr))
+                failed_packet = true;
             UpdateLastPresentHr(hr);
             if (FAILED(hr) && m_shared)
             {
@@ -1854,7 +1875,18 @@ void XeFgSwapChainProxy::PresentThreadMain()
             double target_g_us = 0.0;
             if (g == 0u)
             {
-                if (!waited_for_gen0 && m_last_real_present_us > 0.0 && step_us > 0.0)
+                if (pace_four)
+                {
+                    if (plan.first > NowUs() && PreciseSleepOrWake(plan.first, true))
+                    {
+                        pacing_aborted = true;
+                        ++stat_wake_aborts;
+                    }
+                    // 睡眠超调只在超过一拍的 15% 时重置，正常的唤醒误差不累计。
+                    anchor_us = std::max(plan.first, NowUs() - 0.15 * step_us);
+                    target_g_us = anchor_us;
+                }
+                else if (!waited_for_gen0 && m_last_real_present_us > 0.0 && step_us > 0.0)
                 {
                     const double target = m_last_real_present_us + step_us;
                     const double now = NowUs();
@@ -1890,9 +1922,8 @@ void XeFgSwapChainProxy::PresentThreadMain()
             else if (step_us > 0.0)
             {
                 double target = anchor_us + step_us * static_cast<double>(g);
-                // 仅当本包前一拍确实发生了 GPU 晚点(had_late_gen)且无真积压时，保底最小帧间隔防 5x/6x 尾拍连发；
-                // 不再用旧 anchor 做过严 max_target 截断（PreciseSleepOrWake 已自带 IsTrueBacklog 立即唤醒保护）。
-                if (had_late_gen && last_pkt_present_us > 0.0 && !IsTrueBacklog())
+                // 4× 纠偏时也要防止相邻两拍连发，其他档仍只在 GPU 晚到后限制最短间隔。
+                if ((pace_four || had_late_gen) && last_pkt_present_us > 0.0 && !IsTrueBacklog())
                 {
                     const double min_target = last_pkt_present_us + step_us * 0.78;
                     if (min_target > target)
@@ -1900,10 +1931,11 @@ void XeFgSwapChainProxy::PresentThreadMain()
                 }
                 target_g_us = target;
                 const double now = NowUs();
-                if (target > now && (target - now) <= step_us * 2.0)
+                if (!pacing_aborted && target > now && target - now <= step_us * 2.0 &&
+                    PreciseSleepOrWake(target, true))
                 {
-                    if (PreciseSleepOrWake(target, true))
-                        ++stat_wake_aborts;
+                    pacing_aborted = pace_four;
+                    ++stat_wake_aborts;
                 }
             }
 
@@ -1920,7 +1952,8 @@ void XeFgSwapChainProxy::PresentThreadMain()
                 if (g >= 1u && !m_worker_drain_atomic.load(std::memory_order_acquire) &&
                     !m_worker_stop_atomic.load(std::memory_order_relaxed))
                 {
-                    WaitForFence(m_eval_fence, m_worker_eval_event, pkt.gen_fence_val[g]);
+                    if (!WaitForFence(m_eval_fence, m_worker_eval_event, pkt.gen_fence_val[g]))
+                        fence_ok = false;
                     had_late_gen = true;
                     const double actual_us = NowUs();
                     if (target_g_us > 0.0 && actual_us > target_g_us && step_us > 0.0)
@@ -1980,17 +2013,19 @@ void XeFgSwapChainProxy::PresentThreadMain()
             if (pkt.num_generated > 0u && step_us > 0.0)
             {
                 double target = anchor_us + step_us * static_cast<double>(pkt.num_generated);
-                if (had_late_gen && last_pkt_present_us > 0.0 && !IsTrueBacklog())
+                planned_real = target;
+                if ((pace_four || had_late_gen) && last_pkt_present_us > 0.0 && !IsTrueBacklog())
                 {
                     const double min_target = last_pkt_present_us + step_us * 0.78;
                     if (min_target > target)
                         target = min_target;
                 }
                 const double now = NowUs();
-                if (target > now && (target - now) <= step_us * 2.0)
+                if (!pacing_aborted && target > now && target - now <= step_us * 2.0 &&
+                    PreciseSleepOrWake(target, true))
                 {
-                    if (PreciseSleepOrWake(target, true))
-                        ++stat_wake_aborts;
+                    pacing_aborted = pace_four;
+                    ++stat_wake_aborts;
                 }
             }
 
@@ -2017,6 +2052,15 @@ void XeFgSwapChainProxy::PresentThreadMain()
                 real_bb_wait_ok = false;
                 report_present_result(DXGI_ERROR_DEVICE_HUNG);
             }
+        }
+
+        if (pace_four)
+        {
+            if (pacing_aborted || !fence_ok || failed_packet || !real_bb_wait_ok || planned_real <= 0.0 ||
+                m_worker_drain_atomic.load(std::memory_order_acquire) || IsTrueBacklog())
+                four.reset();
+            else
+                four.finish(planned_real, m_last_real_present_us, step_us);
         }
 
         if (++stat_base_frames >= 300u)
@@ -3031,6 +3075,7 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
     slot.last_fence_val = final_fv;
     pkt.final_fence_val = final_fv;
     pkt.num_generated = (eval_all_ok && final_fv > 0u && m_frames_evaluated > 0u && !is_reset) ? N : 0u;
+    pkt.fixed_four = opts.mode == sl::DLSSGMode::eOn && pkt.num_generated == 3u && !pkt.only_interpolated;
 
     // 只要 eval 队列或 m_cmd_queue（快照拷贝/状态桥接）已提交对源输入纹理的引用，就移交给 slot 持留，
     // 直至下次槽复用等完 last_fence_val 与 input_copy_fence_val 后才统一 Release。

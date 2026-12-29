@@ -4,6 +4,7 @@
 #include "XeFg/XeFgConfig.h"
 #include "XeFg/XeFgLowLatency.h"
 #include "XeFg/XeFgNgxParams.h"
+#include "XeFg/XeFgFourPace.h"
 #include "BridgeOsdLogic.h"
 
 #include <cmath>
@@ -411,6 +412,73 @@ void test_motion_params()
     CHECK(params.Get("DLSSG.MvecScaleY", &y) == kNgxResultSuccess && y == 1.0f);
 }
 
+void test_four_pace()
+{
+    using namespace xefg_native;
+
+    // 模拟单个呈现线程，时间单位为微秒。每组最后一次提交是第 4 拍。
+    FourPace pace;
+    double ready = 100000000.0;
+    double last = 0.0;
+    auto tick = [&](double delta, double fallback, bool waited)
+    {
+        ready += delta;
+        const auto plan = pace.begin(ready, last, fallback, waited);
+        CHECK(plan.step >= 350.0 && plan.step <= 20000.0);
+        CHECK(plan.first >= ready && plan.first >= last);
+        CHECK(plan.first - ready <= (waited ? 4400.0 : plan.step) + 0.001);
+        last = plan.first + 3.0 * plan.step;
+        pace.finish(last, last, plan.step);
+        return plan;
+    };
+
+    // 稳定后不应每组重复累加首拍储备。
+    for (int i = 0; i < 24; ++i)
+        tick(44000.0, 44000.0, true);
+    const double start = last;
+    for (int i = 0; i < 128; ++i)
+        CHECK(std::abs(tick(44000.0, 44000.0, true).step - 11000.0) < 0.01);
+    CHECK(std::abs((last - start) - 128.0 * 44000.0) < 0.01);
+
+    // CPU 估计仍停在 44 ms 时，连续的 56 ms 首帧间隔也应被采纳。
+    for (int i = 0; i < 48; ++i)
+        tick(56000.0, 44000.0, true);
+    CHECK(std::abs(tick(56000.0, 44000.0, true).step - 14000.0) < 0.01);
+
+    // 长停后用本包的估计重新起拍，不继承旧周期和相位。
+    const auto after_pause = tick(180000.0, 32000.0, true);
+    CHECK(after_pause.first == ready);
+    CHECK(std::abs(after_pause.step - 8000.0) < 0.01);
+
+    // 切回 4× 时首帧已就绪，仍与上一组的真实帧保持一拍，避免连发。
+    pace.reset();
+    ready = last;
+    const double before_switch = last;
+    const auto early = tick(500.0, 40000.0, false);
+    CHECK(std::abs(early.first - before_switch - 10000.0) < 0.01);
+
+    // 交替早到和等待，始终没有两次连续可靠的就绪时间，仍须跟上源帧变化。
+    pace.reset();
+    tick(44000.0, 44000.0, true);
+    for (int i = 0; i < 160; ++i)
+        tick(48000.0, 48000.0, (i & 1) != 0);
+    CHECK(std::abs(tick(48000.0, 48000.0, false).step - 12000.0) < 1.0);
+
+    // 在最短有效周期下模拟末拍晚到，检查纠偏后的步长下限。
+    pace.reset();
+    ready += 44000.0;
+    const auto fast = pace.begin(ready, last, 1500.0, true);
+    last = ready + 1387.5;
+    pace.finish(fast.first + 3.0 * fast.step, last, fast.step);
+    tick(1500.0, 1500.0, true);
+
+    // 20 ms 上限同时约束正常相位调整和来不及追上目标时的补偿。
+    pace.reset();
+    tick(80000.0, 80000.0, true);
+    tick(80000.0, 80000.0, true);
+    tick(100000.0, 80000.0, true);
+}
+
 void test_low_latency_abi_layout()
 {
     using namespace xefg_native;
@@ -509,6 +577,7 @@ int main()
     test_gpu_classification();
     test_ngx_parameter_table();
     test_motion_params();
+    test_four_pace();
     test_low_latency_abi_layout();
     test_osd_logic_xefg_integration();
     if (g_failures > 0)
