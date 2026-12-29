@@ -290,6 +290,7 @@ private:
         UINT flags = 0u;
         double dt_real_us = 16666.0;
         bool only_interpolated = false;
+        bool fixed_four = false;
     };
 
     HRESULT PresentImpl(UINT SyncInterval, UINT Flags);
