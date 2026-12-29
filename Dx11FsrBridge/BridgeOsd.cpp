@@ -1821,7 +1821,7 @@ void draw_single_page_body()
 
         ImGui::Checkbox(tr("HDR10 PQ 链 (重启)", "HDR10 PQ (Restart)"), &g_cfg.fb_pq_chain);
         ImGui::SameLine();
-        ImGui::Checkbox(tr("透明抖动修复 (重启)", "Transparent Jitter"), &g_cfg.fb_transparent_jitter);
+        ImGui::Checkbox(tr("透明抖动修复 (重启)", "Transparent Jitter (Restart)"), &g_cfg.fb_transparent_jitter);
 
         // 2026-12-26：暴露角色描边宽度与 Z 偏移倍率（一次性 VS 修补，需保存到 INI 并重启游戏生效）。
         ImGui::Checkbox(tr("角色描边自适应 (auto · 重启)", "Outline Width Auto (Restart)"),
