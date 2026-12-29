@@ -18,6 +18,7 @@
 #include "OptiScalerTimeBridge.h"
 #include "D3D12SwapChainProxy.h"
 #include "GpuBackendPick.h" // FbBackend=auto 的型号判据（纯 header，零依赖）
+#include "VtableCloneCache.h" // Issue #42：vtable 克隆缓存与地址复用判定（纯标准库头，零依赖）
 #include "NgxBackend.h"   // ngx::set_*（D13 十键 + NgxCrossKeyReuse + NgxZeroCopy + NgxRefuseUnsupported
                           // = 十三个键）。都有消费者；本头不含 NGX SDK 头，故 OFF 构型包含它也安全（REQ-08），
                           // 但下面所有 ngx:: 调用点都被 DX11FSRBRIDGE_ENABLE_NGX 守卫。
@@ -1011,10 +1012,10 @@ clear_rtv_fn g_original_clear_rtv = nullptr;
 clear_dsv_fn g_original_clear_dsv = nullptr;
 
 std::mutex g_vtable_mutex;
-std::unordered_map<void *, void **> g_cloned_vtables;
-std::unordered_map<void *, void **> g_original_vtables;
+vtable_clone_cache::VtableCloneCache g_vtable_cache;
 std::mutex g_context_device_hook_mutex;
-std::unordered_set<std::uint64_t> g_context_device_hook_attempts;
+// 记录上次尝试挂钩设备时的原始 vptr，避免永久失败设备在多 context 间反复触发重试。
+std::unordered_map<std::uint64_t, void **> g_context_device_hook_attempts;
 // 2026-12-04（CPU 热路径去锁）：缓存最近已完成设备纹理钩子检查的 context 指针。
 // 开启 FfxZeroCopy=1 后，need_create_texture_hook() 为真，原先每次 OMSetRenderTargets
 // 都要走 GetDevice + g_context_device_hook_mutex + unordered_set::insert + Release；
@@ -1650,6 +1651,7 @@ HRESULT STDMETHODCALLTYPE hooked_create_rtv(ID3D11Device *device, ID3D11Resource
 HRESULT STDMETHODCALLTYPE hooked_create_vertex_shader(ID3D11Device *device, const void *shader_bytecode, SIZE_T bytecode_length, ID3D11ClassLinkage *class_linkage, ID3D11VertexShader **vertex_shader);
 HRESULT STDMETHODCALLTYPE hooked_create_pixel_shader(ID3D11Device *device, const void *shader_bytecode, SIZE_T bytecode_length, ID3D11ClassLinkage *class_linkage, ID3D11PixelShader **pixel_shader);
 void install_device_hooks(ID3D11Device *device);
+void **original_vtable_of_instance(void *instance);
 bool is_sdr_8bit_swapchain_format(DXGI_FORMAT format);
 HRESULT STDMETHODCALLTYPE hooked_create_compute_shader(ID3D11Device *device, const void *shader_bytecode, SIZE_T bytecode_length, ID3D11ClassLinkage *class_linkage, ID3D11ComputeShader **compute_shader);
 
@@ -4918,7 +4920,8 @@ bool clone_and_patch_vtable(void *instance, std::size_t method_count,
     // **成功时没有任何日志，收到 nullptr 时静默 return**，于是「钩子没装上」与
     // 「钩子装上了但没走到」这两条根因分支无法区分。
     // 下面这条 vtable_clone_result 是**统一对账出口**：每次调用恰好产出 1 条（含全部
-    // 提前返回路径），字段顺序固定且全部出现，据此可对账每个实例的每条安装路径。
+    // 提前返回路径），常态字段顺序固定且全部出现（含 skip_null_vtable）；仅当发生对象地址
+    // 复用重建（addr_reused=1）时在 installed 行尾追加可选字段，据此可对账每个实例的每条安装路径。
     // ⚠ 这里在日志等级闸门之前求值 instance_text：本函数只在设备/交换链创建期被调用
     // （每进程个位数次），不在每帧/每 draw 热路径上，故不触发 AGENTS.md §三 #9 的热路径代价。
     const char *what_text = what != nullptr ? what : "unknown";
@@ -4939,7 +4942,19 @@ bool clone_and_patch_vtable(void *instance, std::size_t method_count,
     }
 
     std::lock_guard lock(g_vtable_mutex);
-    if (g_cloned_vtables.contains(instance))
+    void ***object = reinterpret_cast<void ***>(instance);
+    void **source = *object;
+    const vtable_clone_cache::CloneAttempt attempt =
+        g_vtable_cache.classify_clone_attempt(instance, source);
+    if (attempt == vtable_clone_cache::CloneAttempt::InvalidInput)
+    {
+        LOG_WARN(blog::cat::hook, std::string("vtable_clone_result what=") + what_text +
+            " instance=" + instance_text +
+            " requested_slots=" + std::to_string(requested_slots) +
+            " detected_slots=0 patches=0 action=skip_null_vtable");
+        return false;
+    }
+    if (attempt == vtable_clone_cache::CloneAttempt::SkipAlreadyCloned)
     {
         LOG_INFO(blog::cat::hook, std::string("vtable_clone_result what=") + what_text +
             " instance=" + instance_text +
@@ -4947,9 +4962,24 @@ bool clone_and_patch_vtable(void *instance, std::size_t method_count,
             " detected_slots=0 patches=0 action=skip_already_cloned");
         return true;
     }
-
-    void ***object = reinterpret_cast<void ***>(instance);
-    void **source = *object;
+    const bool reused = (attempt == vtable_clone_cache::CloneAttempt::NeedCloneReused);
+    if (reused)
+    {
+        // 2026-12-29（Issue #42）：对象地址复用时先清陈旧映射（owned_clones 仍保留旧克隆表），
+        // 再使 fast_ctx 缓存失效，确保后续安装失败也不会留下指向旧原表的陈旧记录。
+        g_vtable_cache.erase_instance(instance);
+        if (std::strcmp(what_text, "device") == 0 ||
+            std::strcmp(what_text, "device_extended") == 0)
+        {
+            g_context_device_hook_fast_ctx.store(0, std::memory_order_release);
+        }
+        else if (std::strcmp(what_text, "context") == 0)
+        {
+            std::uintptr_t expected = reinterpret_cast<std::uintptr_t>(instance);
+            g_context_device_hook_fast_ctx.compare_exchange_strong(
+                expected, 0, std::memory_order_release, std::memory_order_relaxed);
+        }
+    }
     // 按**原 vtable 实际长度**克隆，而不是按公开接口项数 —— 见 cloned_vtable_capacity 注释。
     method_count = cloned_vtable_capacity(source, method_count, what);
     detected_slots = method_count;
@@ -5021,14 +5051,14 @@ bool clone_and_patch_vtable(void *instance, std::size_t method_count,
         clone[index] = value;
 
     *object = clone;
-    g_cloned_vtables[instance] = clone;
-    g_original_vtables[instance] = source;
+    g_vtable_cache.record_installed(instance, source, clone);
     LOG_INFO(blog::cat::hook, std::string("vtable_clone_result what=") + what_text +
         " instance=" + instance_text +
         " requested_slots=" + std::to_string(requested_slots) +
         " detected_slots=" + std::to_string(detected_slots) +
         " patches=" + std::to_string(patch_count) +
-        " action=installed");
+        " action=installed" +
+        (reused ? " addr_reused=1" : ""));
     return true;
 }
 
@@ -5281,15 +5311,12 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_in
 // 类键的限定条件（2026-11-21 补记，**本次不改逻辑**，写清楚是为了不被当成无条件结论读）：
 //   · 「vtable 为键」的稳定性来自「键指向模块 .rdata 里按类归并的表」这一**前提**，
 //     而不是「键是 vtable」这个形式本身。
-//   · 缺口（已知、未修）：键是由 original_vtable_of_instance 按**对象地址**从
-//     g_original_vtables 查出来的，而该表**只增不减**（对象销毁后条目保留）。
-//     交换链 A 销毁、其地址被 B 复用时，只要 A 的条目还在，这里返回的就是 **A 的陈旧记录**，
-//     键从一开始就不是「B 的类」。配套后果：clone_and_patch_vtable 会因
-//     g_cloned_vtables.contains(B) 为真而直接 return true、**静默不克隆**
-//     ⇒ 该交换链一条钩子都不装，且没有任何告警。
-//     要修需要：给 g_original_vtables / g_cloned_vtables 加**对象销毁时的移除**
-//     （目前没有可用的 DXGI 销毁回调能可靠触发移除），或改用不依赖对象地址的类标识
-//     （如从 vtable 内容反查模块与槽位指纹）。两者都不是本提交的范围。
+//   · 地址复用处理（2026-12-29，Issue #42 已修）：键由 original_vtable_of_instance 经
+//     g_vtable_cache（VtableCloneCache.h）按 (instance, current_vptr) 解析。对象销毁并被
+//     同地址新对象复用时，current_vptr 与旧克隆表不一致且不在 owned_clones 中，会直接返回
+//     新对象当前原表；clone_and_patch_vtable 也会识别 NeedCloneReused、清除陈旧映射并重新克隆
+//     （日志行尾附 addr_reused=1）。仍保留进程期不释放旧克隆表的不变式，以维持 owned_clones
+//     指针唯一性并避免跨线程 UAF。
 //   · 另一个限定：上面前提「表按类归并在模块 .rdata」只对**模块内的类**成立。
 //     包装类若为**每个实例**各 VirtualAlloc 一张 vtable（构造这种包装类是很容易的，验收
 //     跨类尾调时用的就是这一形态），则每实例各占一条记录，键的稳定性退化为**堆分配的
@@ -5687,15 +5714,17 @@ bool need_device_extra_hooks()
     return need_create_texture_hook() || need_create_sampler_hook();
 }
 
-void ensure_context_device_texture_hook(ID3D11DeviceContext *context)
+void ensure_context_device_texture_hook(ID3D11DeviceContext *context, bool bypass_fast_ctx = false)
 {
     if (!need_device_extra_hooks() || context == nullptr)
         return;
 
     // 2026-12-04（CPU 热路径去锁）：同一 context 已装过设备纹理钩子时直接返回，
     // 消除 FfxZeroCopy=1 下每次 OMSetRenderTargets 的 GetDevice + 锁 + 哈希集合查找。
+    // 2026-12-29（Issue #42）：install_context_hooks 冷路径传 bypass_fast_ctx=true，
+    // 防止新 context 复用旧地址时被残留 fast_ctx 误跳过。
     const std::uintptr_t context_bits = reinterpret_cast<std::uintptr_t>(context);
-    if (g_context_device_hook_fast_ctx.load(std::memory_order_acquire) == context_bits)
+    if (!bypass_fast_ctx && g_context_device_hook_fast_ctx.load(std::memory_order_acquire) == context_bits)
         return;
 
     ID3D11Device *device = nullptr;
@@ -5704,16 +5733,49 @@ void ensure_context_device_texture_hook(ID3D11DeviceContext *context)
         return;
 
     const std::uint64_t device_key = reinterpret_cast<std::uint64_t>(device);
-    bool first_attempt = false;
+    void **device_vptr = *reinterpret_cast<void ***>(device);
+
+    // 锁序约束：g_vtable_mutex 与 g_context_device_hook_mutex 严格先后独立获取/释放，零嵌套。
+    vtable_clone_cache::CloneAttempt attempt = vtable_clone_cache::CloneAttempt::InvalidInput;
+    {
+        std::lock_guard lock(g_vtable_mutex);
+        attempt = g_vtable_cache.classify_clone_attempt(device, device_vptr);
+    }
+    if (attempt == vtable_clone_cache::CloneAttempt::SkipAlreadyCloned)
+    {
+        g_context_device_hook_fast_ctx.store(context_bits, std::memory_order_release);
+        device->Release();
+        return;
+    }
+    if (attempt == vtable_clone_cache::CloneAttempt::InvalidInput)
+    {
+        device->Release();
+        return;
+    }
+
+    bool should_install = false;
     {
         std::lock_guard lock(g_context_device_hook_mutex);
-        first_attempt = g_context_device_hook_attempts.insert(device_key).second;
+        if (attempt == vtable_clone_cache::CloneAttempt::NeedCloneReused)
+        {
+            // 地址复用必须重试；同时记下新原 vptr，防止重装失败后在多 context 间反复重试。
+            g_context_device_hook_attempts[device_key] = device_vptr;
+            should_install = true;
+        }
+        else
+        {
+            const auto it = g_context_device_hook_attempts.find(device_key);
+            if (it == g_context_device_hook_attempts.end() || it->second != device_vptr)
+            {
+                g_context_device_hook_attempts[device_key] = device_vptr;
+                should_install = true;
+            }
+        }
     }
-    if (first_attempt)
+    if (should_install)
     {
-        void **device_vtable = *reinterpret_cast<void ***>(device);
         LOG_INFO(blog::cat::core, "device_create_texture_entry device=" + hex64(device_key) +
-            " entry=" + hex64(reinterpret_cast<std::uintptr_t>(device_vtable[k_idx_device_create_texture_2d])) +
+            " entry=" + hex64(reinterpret_cast<std::uintptr_t>(device_vptr[k_idx_device_create_texture_2d])) +
             " expected=" + hex64(reinterpret_cast<std::uintptr_t>(&hooked_create_texture_2d)));
         install_device_hooks(device);
         LOG_DEBUG(blog::cat::hook, "context_device_texture_hook device=" + hex64(device_key));
@@ -11000,7 +11062,14 @@ void install_context_hooks(ID3D11DeviceContext *context)
         return;
     }
 
-    void **vtable = *reinterpret_cast<void ***>(context);
+    void **vtable = original_vtable_of_instance(context);
+    if (vtable == nullptr)
+    {
+        LOG_WARN(blog::cat::hook, "hook_install_skipped what=context instance=" +
+            hex64(reinterpret_cast<std::uintptr_t>(context)) +
+            " reason=original_vtable_unavailable");
+        return;
+    }
     if (g_original_vs_set_constant_buffers == nullptr)
         g_original_vs_set_constant_buffers = reinterpret_cast<vs_set_constant_buffers_fn>(vtable[k_idx_vs_set_constant_buffers]);
     if (g_original_vs_set_shader == nullptr)
@@ -11064,7 +11133,8 @@ void install_context_hooks(ID3D11DeviceContext *context)
     // 2026-12-04（CPU 热路径精简）：在安装 context 钩子时一次性确保其所属设备的
     // CreateTexture2D 钩子就位（D3D11 context 与 device 终生一对一绑定），不再依赖
     // 每次 OMSetRenderTargets 调用来兜底。
-    ensure_context_device_texture_hook(context);
+    // 2026-12-29（Issue #42）：冷路径传 bypass_fast_ctx=true，避免复用地址被旧 fast_ctx 跳过。
+    ensure_context_device_texture_hook(context, true);
 
     std::vector<std::pair<std::size_t, void *>> patches {
         { k_idx_ps_set_shader, reinterpret_cast<void *>(&hooked_ps_set_shader) },
@@ -12697,7 +12767,14 @@ void install_device_hooks(ID3D11Device *device)
         return;
     }
 
-    void **vtable = *reinterpret_cast<void ***>(device);
+    void **vtable = original_vtable_of_instance(device);
+    if (vtable == nullptr)
+    {
+        LOG_WARN(blog::cat::hook, "hook_install_skipped what=device instance=" +
+            hex64(reinterpret_cast<std::uintptr_t>(device)) +
+            " reason=original_vtable_unavailable");
+        return;
+    }
     if (g_original_create_buffer == nullptr)
         g_original_create_buffer = reinterpret_cast<create_buffer_fn>(vtable[k_idx_device_create_buffer]);
     if (g_original_create_texture_2d == nullptr)
@@ -12774,7 +12851,8 @@ void install_device_hooks(ID3D11Device *device)
             const auto interface_key = reinterpret_cast<std::uint64_t>(extended);
             // 2026-11-21：这里传 "device_extended" 而不是 "device" —— 它是 ID3D11Device1..5
             // 的**扩展 QI 路径**，与上面主 device 路径是两条独立安装路径（同一实例的 vtable
-            // 若已被主路径克隆过，本函数会因 g_cloned_vtables 命中而直接返回，但两者归因必须分开：
+            // 若仍指向已克隆表或桥自有克隆表，本函数会因 g_vtable_cache 命中而直接返回
+            // （地址复用场景会重建），但两者归因必须分开：
             // 克隆下限收窄 / 补丁越界这些 WARN 只打 what=，名字一样就分不出是哪条路径触发的）。
             clone_and_patch_vtable(extended, k_device_vtable_size, extended_patches, "device_extended");
             LOG_DEBUG(blog::cat::hook, std::string("texture_device_interface_hook interface=") + interface_name +
@@ -13181,25 +13259,20 @@ void set_output_size(UINT width, UINT height, const char *source)
 //   所以一旦该实例被克隆过，*reinterpret_cast<void ***>(instance) 已经是克隆体，槽 10 上是
 //   hooked_factory_create_swap_chain —— 把它当「原函数」缓存下来，钩子里的原函数调用就会跳回
 //   自己（无限递归）。实测：调用槽 10 抛 0xC00000FD（栈溢出）。
-// 取值顺序（先查表、后解引用）：
-//   ① g_original_vtables 命中 ⇒ 用克隆时记录下的那张表（唯一可信来源）；
-//   ② 否则仅当该实例从未被克隆（g_cloned_vtables 未命中）才解引用当前 vptr；
-//   ③ 已克隆但表里没有记录（不应出现）⇒ 返回 nullptr，由调用点跳过缓存并留 WARN ——
-//      宁可留空也不要再缓存一个可能是钩子的地址。
-// 与 clone_and_patch_vtable / set_cloned_vtable_enabled 共用 g_vtable_mutex：两张表会在安装钩子
-//   的线程上被写，不加锁读是数据竞争。
+// 取值顺序（由 VtableCloneCache::resolve_original_vtable 统一判定）：
+//   ① (instance, current_vptr) 命中且当前仍为该克隆表 ⇒ 返回克隆时记录的原始表；
+//   ② 否则若 current_vptr 属于 owned_clones（未知/别名携带桥克隆表）⇒ 返回 nullptr，
+//      由调用点跳过安装/缓存并留 WARN，绝不把克隆表当原表造成自递归；
+//   ③ 否则（从未克隆或对象地址已复用）⇒ 返回 current_vptr（新对象真实原表）。
+// 与 clone_and_patch_vtable 共用 g_vtable_mutex：内部表会在安装钩子的线程上被写，不加锁读是数据竞争。
 void **original_vtable_of_instance(void *instance)
 {
     if (instance == nullptr)
         return nullptr;
 
     std::lock_guard lock(g_vtable_mutex);
-    const auto original = g_original_vtables.find(instance);
-    if (original != g_original_vtables.end())
-        return original->second;
-    if (g_cloned_vtables.contains(instance))
-        return nullptr; // 已被克隆却查不到原表：克隆体不能当原表用
-    return *reinterpret_cast<void ***>(instance);
+    void **current_vptr = *reinterpret_cast<void ***>(instance);
+    return g_vtable_cache.resolve_original_vtable(instance, current_vptr);
 }
 
 // 2026-11-21（自递归修复）：缓存动作**必须发生在任何克隆之前**，且来源是原始表。

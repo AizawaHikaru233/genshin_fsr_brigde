@@ -522,6 +522,15 @@ fsrbridge_configure_test(BridgeOsdTest)
 target_include_directories(BridgeOsdTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME BridgeOsdTest COMMAND BridgeOsdTest)
 
+# ---- VtableCloneCacheTest：Issue #42 vtable 克隆缓存纯逻辑层单测（2026-12-29）----
+# 零 Win32 / 零 D3D / 零 NGX / 零全局依赖，无条件参与构建与 ctest。
+add_executable(VtableCloneCacheTest
+    VtableCloneCacheTest.cpp
+)
+fsrbridge_configure_test(VtableCloneCacheTest)
+target_include_directories(VtableCloneCacheTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME VtableCloneCacheTest COMMAND VtableCloneCacheTest)
+
 # ---- NgxDlssGTest：NGX DLSS-G Phase 1 纯逻辑层单测（2026-12-20）----
 # 与 NgxReflexTest 同性质：NgxDlssG.h 纯逻辑层只依赖标准 C++ 头（零 D3D / Win32 / Streamline /
 # 全局），不需要任何开关（NGX OFF / DLSSG OFF 构型同样构建并通过）、不需要 GPU / 游戏 / DLL。
