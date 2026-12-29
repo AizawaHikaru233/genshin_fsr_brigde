@@ -370,6 +370,47 @@ void test_ngx_parameter_table()
     }
 }
 
+void test_motion_params()
+{
+    using namespace xefg_native;
+    struct Rect
+    {
+        unsigned left, top, width, height;
+    };
+    SimpleNgxParameter params;
+    D3D12_RESOURCE_DESC desc {};
+    desc.Width = 2560u;
+    desc.Height = 1440u;
+    float x = 0.0f, y = 0.0f;
+    unsigned value = 0u;
+
+    set_motion_params(params, Rect {}, desc, true, 1.0f / 2560.0f, -1.0f / 1440.0f);
+    CHECK(params.Get("DLSSG.MvecScaleX", &x) == kNgxResultSuccess && std::abs(x - 1.0f) < 1e-6f);
+    CHECK(params.Get("DLSSG.MvecScaleY", &y) == kNgxResultSuccess && std::abs(y + 1.0f) < 1e-6f);
+
+    params.Reset();
+    const Rect crop { 64u, 32u, 2304u, 1296u };
+    set_motion_params(params, crop, desc, true, -2.0f / 2304.0f, 0.5f / 1296.0f);
+    CHECK(params.Get("DLSSG.MvecScaleX", &x) == kNgxResultSuccess && std::abs(x + 2.0f) < 1e-6f);
+    CHECK(params.Get("DLSSG.MvecScaleY", &y) == kNgxResultSuccess && std::abs(y - 0.5f) < 1e-6f);
+    CHECK(params.Get("DLSSG.MVecsSubrectBaseX", &value) == kNgxResultSuccess && value == crop.left);
+    CHECK(params.Get("DLSSG.MVecsSubrectBaseY", &value) == kNgxResultSuccess && value == crop.top);
+    CHECK(params.Get("DLSSG.MVecsSubrectWidth", &value) == kNgxResultSuccess && value == crop.width);
+    CHECK(params.Get("DLSSG.MVecsSubrectHeight", &value) == kNgxResultSuccess && value == crop.height);
+
+    params.Reset();
+    set_motion_params(params, Rect { 1u, 0u, 2560u, 720u }, desc, true,
+                      std::numeric_limits<float>::infinity(), 1.0f);
+    CHECK(params.Get("DLSSG.MVecsSubrectWidth", &value) != kNgxResultSuccess);
+    CHECK(params.Get("DLSSG.MvecScaleX", &x) == kNgxResultSuccess && x == 1.0f);
+    CHECK(params.Get("DLSSG.MvecScaleY", &y) == kNgxResultSuccess && y == 1440.0f);
+
+    params.Reset();
+    set_motion_params(params, crop, desc, false, 1.0f, 1.0f);
+    CHECK(params.Get("DLSSG.MvecScaleX", &x) == kNgxResultSuccess && x == 1.0f);
+    CHECK(params.Get("DLSSG.MvecScaleY", &y) == kNgxResultSuccess && y == 1.0f);
+}
+
 void test_low_latency_abi_layout()
 {
     using namespace xefg_native;
@@ -467,6 +508,7 @@ int main()
     test_config_parsing();
     test_gpu_classification();
     test_ngx_parameter_table();
+    test_motion_params();
     test_low_latency_abi_layout();
     test_osd_logic_xefg_integration();
     if (g_failures > 0)

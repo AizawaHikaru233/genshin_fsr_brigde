@@ -112,14 +112,6 @@ __declspec(noinline) void ngx_release_feature_safe(
     }
 }
 
-inline bool is_valid_subrect(const sl::Extent &ext, std::uint64_t tex_w, std::uint32_t tex_h) noexcept
-{
-    if (ext.width == 0u || ext.height == 0u)
-        return false;
-    return static_cast<std::uint64_t>(ext.left) + static_cast<std::uint64_t>(ext.width) <= tex_w &&
-           static_cast<std::uint64_t>(ext.top) + static_cast<std::uint64_t>(ext.height) <= static_cast<std::uint64_t>(tex_h);
-}
-
 inline bool is_compute_legal_state(std::uint32_t state) noexcept
 {
     if (state == UINT_MAX || state == D3D12_RESOURCE_STATE_COMMON)
@@ -2779,8 +2771,6 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
         XEFG_NGX_SET_FAST(m_eval_params, "DLSSG.MvecJittered", c.mvec_jittered ? 1u : 0u);
         XEFG_NGX_SET_FAST(m_eval_params, "DLSSG.OrthoProjection", c.ortho_projection ? 1u : 0u);
 
-        XEFG_NGX_SET_FAST(m_eval_params, "DLSSG.MvecScaleX", c.mvec_scale_x);
-        XEFG_NGX_SET_FAST(m_eval_params, "DLSSG.MvecScaleY", c.mvec_scale_y);
         XEFG_NGX_SET_FAST(m_eval_params, "DLSSG.JitterOffsetX", c.jitter_x);
         XEFG_NGX_SET_FAST(m_eval_params, "DLSSG.JitterOffsetY", c.jitter_y);
 
@@ -2797,8 +2787,6 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
     {
         XEFG_NGX_SET_FAST(m_eval_params, "DLSSG.DepthInverted", 1u);
         XEFG_NGX_SET_FAST(m_eval_params, "DLSSG.CameraMotionIncluded", 1u);
-        XEFG_NGX_SET_FAST(m_eval_params, "DLSSG.MvecScaleX", 1.0f);
-        XEFG_NGX_SET_FAST(m_eval_params, "DLSSG.MvecScaleY", 1.0f);
     }
 
     if (is_valid_subrect(snap.depth.extent, depth_desc.Width, depth_desc.Height))
@@ -2808,13 +2796,8 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
         XEFG_NGX_SET_FAST(m_eval_params, "DLSSG.DepthSubrectWidth", snap.depth.extent.width);
         XEFG_NGX_SET_FAST(m_eval_params, "DLSSG.DepthSubrectHeight", snap.depth.extent.height);
     }
-    if (is_valid_subrect(snap.mvecs.extent, mvecs_desc.Width, mvecs_desc.Height))
-    {
-        XEFG_NGX_SET_FAST(m_eval_params, "DLSSG.MvecSubrectBaseX", snap.mvecs.extent.left);
-        XEFG_NGX_SET_FAST(m_eval_params, "DLSSG.MvecSubrectBaseY", snap.mvecs.extent.top);
-        XEFG_NGX_SET_FAST(m_eval_params, "DLSSG.MvecSubrectWidth", snap.mvecs.extent.width);
-        XEFG_NGX_SET_FAST(m_eval_params, "DLSSG.MvecSubrectHeight", snap.mvecs.extent.height);
-    }
+    set_motion_params(m_eval_params, snap.mvecs.extent, mvecs_desc, snap.has_constants,
+                      c.mvec_scale_x, c.mvec_scale_y);
     if (hudless_res && is_valid_subrect(snap.hudless.extent, hudless_desc.Width, hudless_desc.Height))
     {
         XEFG_NGX_SET_FAST(m_eval_params, "DLSSG.HUDLessSubrectBaseX", snap.hudless.extent.left);

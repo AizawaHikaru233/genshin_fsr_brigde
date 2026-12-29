@@ -461,6 +461,45 @@ private:
         (params).SetFast<::xefg_native::SimpleNgxParameter::hash_key_ct(key_lit)>((key_lit), (val)); \
     } while (0)
 
+inline bool is_valid_float_const(float v) noexcept
+{
+    return std::isfinite(v) && v > -1e30f && v < 1e30f;
+}
+
+template <typename Extent>
+inline bool is_valid_subrect(const Extent &ext, std::uint64_t tex_w, std::uint32_t tex_h) noexcept
+{
+    if (ext.width == 0u || ext.height == 0u)
+        return false;
+    return static_cast<std::uint64_t>(ext.left) + static_cast<std::uint64_t>(ext.width) <= tex_w &&
+           static_cast<std::uint64_t>(ext.top) + static_cast<std::uint64_t>(ext.height) <= static_cast<std::uint64_t>(tex_h);
+}
+
+// 2026-12-30（横移时生成帧位移不足）：Streamline 的比例把原始运动转换为 UV，
+// dlssg-to-xefg 的 FrameGenerator.cpp（build-34）按运动图像素读取 MvecScale。
+// 例如 2560×1440 输入的 1/2560 应还原为 1，即使输出宽度是 3840。抖动已是像素。
+// 延至此处再检查常量，让缺省的 1 保持像素单位，避免误乘宽高。
+template <typename Extent>
+inline void set_motion_params(SimpleNgxParameter &params, const Extent &ext,
+                              const D3D12_RESOURCE_DESC &desc, bool has_constants,
+                              float scale_x, float scale_y) noexcept
+{
+    const bool valid = is_valid_subrect(ext, desc.Width, desc.Height);
+    const float width = static_cast<float>(valid ? ext.width : desc.Width);
+    const float height = static_cast<float>(valid ? ext.height : desc.Height);
+    const float x = has_constants && is_valid_float_const(scale_x) ? scale_x * width : 1.0f;
+    const float y = has_constants && is_valid_float_const(scale_y) ? scale_y * height : 1.0f;
+    XEFG_NGX_SET_FAST(params, "DLSSG.MvecScaleX", x);
+    XEFG_NGX_SET_FAST(params, "DLSSG.MvecScaleY", y);
+    if (valid)
+    {
+        XEFG_NGX_SET_FAST(params, "DLSSG.MVecsSubrectBaseX", ext.left);
+        XEFG_NGX_SET_FAST(params, "DLSSG.MVecsSubrectBaseY", ext.top);
+        XEFG_NGX_SET_FAST(params, "DLSSG.MVecsSubrectWidth", ext.width);
+        XEFG_NGX_SET_FAST(params, "DLSSG.MVecsSubrectHeight", ext.height);
+    }
+}
+
 // 与标准 NGX C ABI（参考 Ngx12Backend.cpp PFN_NGX12_Init_Ext）严格一致：
 // 第 4 参为 InSDKVersion，第 5 参为 InFeatureInfo。
 using PFN_NgxD3D12InitExt = NgxResult (*)(
