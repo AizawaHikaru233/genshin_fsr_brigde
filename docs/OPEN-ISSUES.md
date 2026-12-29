@@ -6,7 +6,7 @@
 > 条目关闭后直接删除；要留结论就移入文末「已解决」，并注明解决它的提交。
 > **章节号一经分配不再复用** —— 条目删除后编号留空（例如 13 之后直接是 16），因为代码注释按编号引用，重编号会让旧注释指向错误条目。
 
-最后更新：2026-12-27
+最后更新：2026-12-29
 
 > 本文用 E0–E3 标注证据强度：E0 静态阅读 / E1 离线可复现实验 / E2 实机运行日志 / E3 玩家侧反馈。
 
@@ -265,6 +265,56 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 **推进需要什么**：若需在不切直派发的情况下根治，需在可稳定复现的 RDNA3 环境定位 `FrameGenerationSwapChainDX12`（v3.1.6）丢失 Tearing / 触发 60 Hz 同步的具体触发条件（如独立 UI 注销/重注册、`allowWaitForSingleObjectOnFence`、或上游新版 `amd_fidelityfx_framegeneration_dx12.dll` 是否修复）；或者评估更多 RDNA3 样本后再决定是否针对仅支持 3.1.x 的设备调整默认模式。
 
 **相关代码位置**：`Dx11FsrBridge/D3D12SwapChainProxy.cpp`（`execute_ffx_fg_present_job`、`execute_ffx_fg_direct_dispatch_locked`、`FfxApiSwapchainFramePacingTuning`、`wait_fg_presents_locked`）。
+
+---
+
+## 41. NGX 在同一实例内切换 Reactive Mask 后的蒙版与绑定一致性
+
+**现状与影响**　OSD 可动态应用 `FbUseReactiveMask`。D3D11 普通与 PQ 合并路径在 16×16 离线测试中，冷关后热开仍有 256 个像素保持预填值，冷开后热关仍写满 256 个像素。复用的模拟参数接收端在关闭后保留原指针。实机是否出现画面异常待验证。
+
+**推进需要什么**　让同一帧的着色器选择、旧池按需建蒙版及参数绑定一致。关闭或本帧无有效资源时清除旧绑定。覆盖同尺寸反复切换、旧池无蒙版、分配失败、独立派发回退、设备重建与 OSD 实机热切。保持默认关闭路径正常。
+
+**相关代码位置**　`Dx11FsrBridge/Dx11FsrBridge.cpp` 的 OSD 配置应用、`NgxShaders.cpp` 的 `ensure_shaders` 与 `ensure_pq_shaders`、`NgxBackend.cpp` 的 `ensure_reactive_resource`、`NgxParamGuard.h` 的 `set_frame_params_batch`。
+
+---
+
+## 42. HDR10 下 NGX 的 PQ 转换与零拷贝成本尚未分离
+
+**现状与影响**　D3D11 的 `FbPqChain=1` 使用 FP16 线性中间纹理，同时阻止输入和输出零拷贝。关闭该链路还可能改变 HDR 和自动曝光标志。仅凭两组 FPS 差值无法推断中间纹理带宽成本。
+
+**推进需要什么**　固定精度升级、分辨率、SR 与 FG 预设，在无诊断构建下分别对照 `(FbPqChain, NgxZeroCopy)` 的 `(1,1)↔(0,1)`、`(0,1)↔(0,0)`。前者报告整条路径差异，后者需验证零拷贝实际命中方向。记录格式、创建标志、帧时间和暗部、亮部、拖影。只有实测有稳定改善空间时才在 PQ 开启下单独评估 `R11G11B10_FLOAT`，先验证 Alpha 需求、精度、SRV/UAV 与两后端兼容性。失败保留 FP16。
+
+**相关代码位置**　`Dx11FsrBridge/NgxBackend.cpp` 的 `want_pq_linear_chain`、`zc_evaluate`、`finalize_output_d11`，`Ngx12Backend.cpp` 的 `create_pool_and_feature` 和 `FbShaderSource.h` 的 PQ 转换。
+
+---
+
+## 43. DLSS-G 膨胀在低速背景扭曲与高速黑环之间的取舍
+
+**现状与影响**　`NgxDlssgDilateMv=auto` 按输入高度扩大反向 Z 深度和运动矢量，能减轻快速转镜头时的角色黑环，但慢速下可能让周围背景跟随角色扭曲。仅清理 HUDLess 外圈 1 像素的实机对照仍有明显黑环。
+
+**推进需要什么**　先验证原始运动纹理蓝通道能否筛出角色前景来源，再分轮试验按前景与背景相对速度调整半径、沿运动方向扩张。统一显示像素与输入像素换算，保持深度与运动矢量成对、SR 输入不变。用 1080p 到 4K 和 4K 原生分别验证静止、慢走、快速转向和急停，确认未增加黑环、扭曲或闪烁。另用独立测试处理合成 NaN 深度造成的 CPU 与 GPU 结果差异，游戏内此类输入尚未证实。
+
+**相关代码位置**　`Dx11FsrBridge/NgxDlssG.cpp` 的 `dispatch_dilate_mv`、`on_upscale_submit` 和横纵两遍着色器，`NgxDlssG.h` 的 `resolve_dilate_mv_radius`、`NgxDlssGTest.cpp` 的 `test_dilate_mv_pure_logic`。
+
+---
+
+## 44. NGX D3D12 队列未确认排空时的资源释放
+
+**现状与影响**　`wait_queue_idle()` 返回失败后，清理路径仍会释放 Feature 和池。超时无法证明 GPU 已使用完这些资源。尚无真实驱动故障复现。
+
+**推进需要什么**　用可控队列和围栏覆盖超时后完成、Signal 失败、设备移除、重复清理与退出。区分暂未完成和设备已移除，保证资源在可靠完成信号前不被复用或提前释放，确认后只回收一次。防止无界积压、持锁等待或退出卡死。保持正常 Present 同步策略。
+
+**相关代码位置**　`Dx11FsrBridge/Ngx12Backend.cpp` 的 `wait_queue_idle`、`release_feature_and_pool_locked` 及创建、重建和退出调用点。
+
+---
+
+## 45. NGX D3D12 创建失败后仅切换超分预设可能无法重试
+
+**现状与影响**　创建因 `UnsupportedParameter` 失败后，`should_retry_create` 仅比较池键和创建标志。即使已过退避期，仅调整 `NgxRenderPreset` 也可能继续拒绝创建。
+
+**推进需要什么**　用同一份实际创建预设快照串联判定、创建及失败记录。覆盖仅改预设、仅改标志、仅改池、输入不变、时钟回退和成功复位。保持现有退避、其他错误策略及帧生成预设语义。先用离线测试验证，再单独检查 D3D12 路径。
+
+**相关代码位置**　`Dx11FsrBridge/Ngx12Backend.h` 的 `should_retry_create`、`Ngx12Backend.cpp` 的 `create_pool_and_feature` 和 `last_fail_key` 使用点、`Ngx12BackendTest.cpp`。
 
 ---
 
