@@ -57,9 +57,9 @@ $routes = @()
 #      掐断该功能的现场样本通道；键缺失时代码内建缺省 0，故不写也安全。
 #    · RenderScaleScales —— 9 档自定义渲染精度（可经 ini 或安装器修改）；绝不能每次部署写死默认值盖子用户自定义，
 #      仅当目标 ini 缺失该键时由 Set-IniValueIfMissing 补写默认 0.5,0.6,0.7,0.8,0.9,1.0,1.2,1.5,2.0。
-#    · FbFrameGen / FbFrameGenBackend / FbLowLatency / FbLowLatencyBackend / NgxDlssgMode / NgxDlssgRenderPreset / NgxDlssgDilateMv / NgxMvPrecisionUpgrade / NgxClothDepthRepair / NgxSrMvDequant
+#    · FbFrameGen / FbFrameGenBackend / FbLowLatency / FbLowLatencyBackend / NgxDlssgMode / NgxDlssgRenderPreset / NgxDlssgDilateMv / NgxMvPrecisionUpgrade / NgxClothDepthRepair / NgxSrMvDequant / XeFg*
 #      —— 合并后的帧生成/低延迟/模式开关键：同样不覆写用户手改的值，仅缺键时由 Set-IniValueIfMissing 补默认
-#      （FbFrameGen=0，FbFrameGenBackend=auto，FbLowLatency=on，FbLowLatencyBackend=auto，NgxDlssgMode=2x，NgxDlssgRenderPreset=0，NgxDlssgDilateMv=auto，NgxMvPrecisionUpgrade=0，NgxClothDepthRepair=0，NgxSrMvDequant=0）。
+#      （FbFrameGen=0，FbFrameGenBackend=auto，FbLowLatency=on，FbLowLatencyBackend=auto，NgxDlssgMode=2x，NgxDlssgRenderPreset=0，NgxDlssgDilateMv=auto，NgxMvPrecisionUpgrade=0，NgxClothDepthRepair=0，NgxSrMvDequant=0，XeFgDllDir=''，XeFgMode=2x，XeFgBackend=auto，XeFgWmmaLayout=''，XeFgModel=''，XeFgCleanUi=0，XeFgSharp=1，XeFgTweaks=''，XeFgAsyncCompute=1，XeFgDilateMv=0）。
 #    · FbOsd / FbOsdShowFps / FbOsdFpsCorner / FbOsdFpsCompact / FbOsdFpsLocked / FbOsdFpsAlpha / FbOsdUpdateMs
 #      —— 内置 OSD 叠加层 / FPS 浮窗键：仅缺键时由 Set-IniValueIfMissing 补默认，不覆写用户手改。
 $configValues = [ordered]@{
@@ -329,6 +329,16 @@ foreach ($route in $routes) {
         Set-IniValueIfMissing -Path $ini -Key 'NgxMvPrecisionUpgrade' -Value '0'
         Set-IniValueIfMissing -Path $ini -Key 'NgxClothDepthRepair' -Value '0'
         Set-IniValueIfMissing -Path $ini -Key 'NgxSrMvDequant' -Value '0'
+        Set-IniValueIfMissing -Path $ini -Key 'XeFgDllDir' -Value ''
+        Set-IniValueIfMissing -Path $ini -Key 'XeFgMode' -Value '2x'
+        Set-IniValueIfMissing -Path $ini -Key 'XeFgBackend' -Value 'auto'
+        Set-IniValueIfMissing -Path $ini -Key 'XeFgWmmaLayout' -Value ''
+        Set-IniValueIfMissing -Path $ini -Key 'XeFgModel' -Value ''
+        Set-IniValueIfMissing -Path $ini -Key 'XeFgCleanUi' -Value '0'
+        Set-IniValueIfMissing -Path $ini -Key 'XeFgSharp' -Value '1'
+        Set-IniValueIfMissing -Path $ini -Key 'XeFgTweaks' -Value ''
+        Set-IniValueIfMissing -Path $ini -Key 'XeFgAsyncCompute' -Value '1'
+        Set-IniValueIfMissing -Path $ini -Key 'XeFgDilateMv' -Value '0'
         Set-IniValueIfMissing -Path $ini -Key 'FbOsd' -Value '1'
         Set-IniValueIfMissing -Path $ini -Key 'FbOsdShowFps' -Value '0'
         Set-IniValueIfMissing -Path $ini -Key 'FbOsdFpsCorner' -Value 'auto'
@@ -352,6 +362,16 @@ foreach ($route in $routes) {
             Set-IniValueIfMissing -Path $defIni -Key 'NgxMvPrecisionUpgrade' -Value '0'
             Set-IniValueIfMissing -Path $defIni -Key 'NgxClothDepthRepair' -Value '0'
             Set-IniValueIfMissing -Path $defIni -Key 'NgxSrMvDequant' -Value '0'
+            Set-IniValueIfMissing -Path $defIni -Key 'XeFgDllDir' -Value ''
+            Set-IniValueIfMissing -Path $defIni -Key 'XeFgMode' -Value '2x'
+            Set-IniValueIfMissing -Path $defIni -Key 'XeFgBackend' -Value 'auto'
+            Set-IniValueIfMissing -Path $defIni -Key 'XeFgWmmaLayout' -Value ''
+            Set-IniValueIfMissing -Path $defIni -Key 'XeFgModel' -Value ''
+            Set-IniValueIfMissing -Path $defIni -Key 'XeFgCleanUi' -Value '0'
+            Set-IniValueIfMissing -Path $defIni -Key 'XeFgSharp' -Value '1'
+            Set-IniValueIfMissing -Path $defIni -Key 'XeFgTweaks' -Value ''
+            Set-IniValueIfMissing -Path $defIni -Key 'XeFgAsyncCompute' -Value '1'
+            Set-IniValueIfMissing -Path $defIni -Key 'XeFgDilateMv' -Value '0'
             Set-IniValueIfMissing -Path $defIni -Key 'FbOsd' -Value '1'
             Set-IniValueIfMissing -Path $defIni -Key 'FbOsdShowFps' -Value '0'
             Set-IniValueIfMissing -Path $defIni -Key 'FbOsdFpsCorner' -Value 'auto'

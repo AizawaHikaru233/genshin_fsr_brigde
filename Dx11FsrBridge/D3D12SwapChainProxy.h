@@ -270,8 +270,9 @@ namespace d3d12_proxy
         OsdRenderFn render_osd = nullptr;
         bool (*should_render_osd)() noexcept = nullptr;
         void (*on_osd_resize)() noexcept = nullptr;
-        // 2026-12-24（Perf #25）：检测到 ReShade 时（非 Streamline 路径）改用 ID3D12DeviceFactory
-        // 绕过 ReShade D3D12 包装，消除 D3D12 队列锁争用与 RootSignature 改写开销。
+        // 2026-12-24（Perf #25）+ 2026-12-28（原生 XeFG）：检测到 ReShade 时（非外部 Streamline 路径，
+        // 含 FFX FG 与原生内置 XeFG）改用 ID3D12DeviceFactory 绕过 ReShade D3D12 包装，消除 D3D12 队列
+        // 锁争用与 RootSignature/PSO 改写开销，并由外层 D3D11 包装 ReShade/RenoDX。
         bool bypass_reshade_d3d12 = false;
         std::wstring fg_dll_dir;
         // 2026-12-25（OSD FFX FG SDK 来源选择）：显式指定的 FG DLL 路径（非空时优先加载）。

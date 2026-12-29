@@ -43,6 +43,7 @@
 #include <vector>
 
 #include "BridgeLogger.h"
+#include "XeFg/XeFgNative.h"
 #include "MvPrecisionUpgrade.h"
 #include "Ngx12Backend.h"
 #include "NgxBackend.h"
@@ -1185,6 +1186,7 @@ std::atomic<bool> g_sl_loaded { false };
 std::atomic<bool> g_sl_shutdown_done { false };
 std::atomic<bool> g_sl_features_ready { false };
 std::atomic<void *> g_sl_d3d_device { nullptr };
+std::atomic<bool> g_xefg_native_mode { false };
 std::wstring g_streamline_dir;
 // 2026-12-20：额外 Streamline 插件搜索目录（load_config 注入）。
 // g_plugin_dir_storage / g_plugin_dir_ptrs 在 init_streamline_once 内构造并持久保留（slInit 期间有效）。
@@ -2190,6 +2192,55 @@ void uninstall_nvapi_drs_preset_hook(bool process_exiting) noexcept
 
 void init_streamline_once()
 {
+    if (g_xefg_native_mode.load(std::memory_order_acquire))
+    {
+        std::wstring xefg_dir;
+        std::wstring xefg_xess;
+        if (!xefg_native::check_runtime_files(xefg_dir, xefg_xess))
+        {
+            log_msg(1, "ngx_dlssg xefg_init_failed step=runtime_files");
+            return;
+        }
+        g_core = SlCoreFns {};
+        g_core.module = nullptr;
+        g_core.init = &xefg_native::sl_init;
+        g_core.shutdown = &xefg_native::sl_shutdown;
+        g_core.is_feature_supported = &xefg_native::sl_is_feature_supported;
+        g_core.get_feature_function = &xefg_native::sl_get_feature_function;
+        g_core.set_d3d_device = &xefg_native::sl_set_d3d_device;
+        g_core.upgrade_interface = &xefg_native::sl_upgrade_interface;
+        g_core.get_native_interface = &xefg_native::sl_get_native_interface;
+        g_core.get_new_frame_token = &xefg_native::sl_get_new_frame_token;
+        g_core.set_tag_for_frame = &xefg_native::sl_set_tag_for_frame;
+        g_core.set_constants = &xefg_native::sl_set_constants;
+        g_core.free_resources = &xefg_native::sl_free_resources;
+
+        static constexpr sl::Feature kXeFeats[3] = {
+            sl::kFeatureDLSS_G,
+            sl::kFeatureReflex,
+            sl::kFeaturePCL,
+        };
+        sl::Preferences prefs {};
+        prefs.showConsole = false;
+        prefs.logLevel = sl::LogLevel::eDefault;
+        prefs.featuresToLoad = kXeFeats;
+        prefs.numFeaturesToLoad = 3;
+        prefs.applicationId = kDefaultNgxAppId;
+        prefs.renderAPI = sl::RenderAPI::eD3D12;
+
+        const sl::Result res = se_sl_init(g_core.init, &prefs, sl::kSDKVersion);
+        if (res != sl::Result::eOk)
+        {
+            log_msg(1, "ngx_dlssg xefg_init_failed step=slInit res=" +
+                           std::to_string(static_cast<int>(res)));
+            g_core = SlCoreFns {};
+            return;
+        }
+        g_sl_loaded.store(true, std::memory_order_release);
+        log_msg(3, "ngx_dlssg xefg_native_init ok");
+        return;
+    }
+
     std::wstring dir;
     if (!check_runtime_files(dir))
     {
@@ -6965,6 +7016,8 @@ void set_upscaler_paused(bool paused) noexcept
 
 void set_reflex_boost(bool boost) noexcept
 {
+    if (g_xefg_native_mode.load(std::memory_order_relaxed))
+        xefg_native::set_low_latency_boost(boost);
     if (g_reflex_boost.exchange(boost, std::memory_order_acq_rel) != boost)
         g_reflex_opts_dirty.store(true, std::memory_order_release);
 }
@@ -7108,6 +7161,66 @@ void set_conflict_probe(PrecheckInput (*fn)()) noexcept
 void set_log_callback(void (*fn)(int level, const char *msg)) noexcept
 {
     g_log_callback.store(fn, std::memory_order_release);
+    xefg_native::set_log_callback(fn);
+}
+
+void set_xefg_mode(bool enabled) noexcept
+{
+    g_xefg_native_mode.store(enabled, std::memory_order_release);
+}
+
+bool is_xefg_mode() noexcept
+{
+    return g_xefg_native_mode.load(std::memory_order_acquire);
+}
+
+void set_xefg_config(const xefg_native::Config &cfg) noexcept
+{
+    xefg_native::set_config(cfg);
+}
+
+void set_xefg_antilag2_max_fps(std::uint32_t max_fps) noexcept
+{
+    xefg_native::set_antilag2_max_fps(max_fps);
+}
+
+std::string xefg_active_mode_label()
+{
+    return xefg_native::active_mode_label();
+}
+
+int xefg_active_low_latency_kind() noexcept
+{
+    return xefg_native::active_low_latency_kind();
+}
+
+bool xefg_is_reflex_boost_active() noexcept
+{
+    return xefg_native::is_reflex_boost_active();
+}
+
+void reset_xefg_on_fallback() noexcept
+{
+    const bool was_xefg = g_xefg_native_mode.exchange(false, std::memory_order_acq_rel);
+    if (!was_xefg)
+        return;
+    xefg_native::sl_shutdown();
+    g_sl_loaded.store(false, std::memory_order_release);
+    g_sl_shutdown_done.store(false, std::memory_order_release);
+    g_sl_features_ready.store(false, std::memory_order_release);
+    g_sl_d3d_device.store(nullptr, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        g_precheck_allow.store(false, std::memory_order_release);
+        g_precheck_done.store(true, std::memory_order_release);
+        g_core = SlCoreFns {};
+        g_feature_fns = SlFeatureFns {};
+        invalidate_dlssg_opts_locked();
+        g_caps_logged_this_swapchain = false;
+        g_mfg_caps = MfgCapabilities {};
+        g_mfg_adjust_logged_this_swapchain = false;
+        g_mfg_probe_attempted_this_swapchain = false;
+    }
 }
 
 void set_mfg_config(const MfgConfig &cfg) noexcept
@@ -7175,6 +7288,31 @@ bool evaluate_precheck() noexcept
 {
     if (g_precheck_done.load(std::memory_order_acquire))
         return g_precheck_allow.load(std::memory_order_acquire);
+
+    if (g_xefg_native_mode.load(std::memory_order_acquire))
+    {
+        std::wstring xefg_dir;
+        std::wstring xefg_xess;
+        const bool xefg_ok = xefg_native::check_runtime_files(xefg_dir, xefg_xess);
+        bool newly_evaluated = false;
+        {
+            std::lock_guard<std::mutex> lock(g_control_mutex);
+            if (!g_precheck_done.load(std::memory_order_relaxed))
+            {
+                g_precheck_allow.store(xefg_ok, std::memory_order_release);
+                g_precheck_done.store(true, std::memory_order_release);
+                newly_evaluated = true;
+            }
+        }
+        if (newly_evaluated && !g_exiting.load(std::memory_order_acquire))
+        {
+            if (xefg_ok)
+                log_msg(3, "xefg_native precheck allow=1");
+            else
+                log_msg(2, "xefg_native precheck allow=0 reason=runtime_files_missing");
+        }
+        return g_precheck_allow.load(std::memory_order_acquire);
+    }
 
     // 锁外完成探针与本地 DLL 校验（均含文件 I/O，不持控制锁）。
     PrecheckInput in {};
@@ -8100,52 +8238,56 @@ void on_upscale_submit(const void *input, void *context) noexcept
 
     // slDLSSGSetOptions 移至 on_present_pre 的 3D 分支调用：需要等本帧最终合成 Draw(3)
     // 捕获 UIAlpha 之后才能确定 uiBufferFormat / enableUserInterfaceRecomposition。
-    // SDR(27/28/29/87/90/91) 与 HDR10 互斥武装：
-    //   SDR 下置 g_ui_capture_armed=false 并武装 g_sdr_ui_blit_armed（避免 Draw(3) 误用 kFlipUiAlphaHlsl）；
-    //   非 SDR（HDR10 等）下置 g_sdr_ui_blit_armed=false 并保持原有 g_ui_capture_armed。
-    const bool can_arm_ui_capture = !g_uialpha_sticky_disabled.load(std::memory_order_acquire) &&
-                                    !g_exiting.load(std::memory_order_acquire) &&
-                                    hudless_valid && local_hudless && snap_typed_fmt != 0u &&
-                                    hudless_src_output_ptr != nullptr &&
-                                    snap.display_w != 0u && snap.display_h != 0u;
-    const bool is_sdr_sc = is_sdr_bb_uialpha_format(sc_fmt);
-    if (can_arm_ui_capture && is_sdr_sc)
-        reset_sdr_uialpha_state(false, false);
+    // 原生 XeFG 不消费 UIAlpha，直接跳过 g_uialpha_mutex 加锁与状态重置。
+    if (!g_xefg_native_mode.load(std::memory_order_relaxed))
     {
-        std::lock_guard<std::mutex> lock(g_uialpha_mutex);
-        g_uialpha_frame_ready = false;
+        // SDR(27/28/29/87/90/91) 与 HDR10 互斥武装：
+        //   SDR 下置 g_ui_capture_armed=false 并武装 g_sdr_ui_blit_armed（避免 Draw(3) 误用 kFlipUiAlphaHlsl）；
+        //   非 SDR（HDR10 等）下置 g_sdr_ui_blit_armed=false 并保持原有 g_ui_capture_armed。
+        const bool can_arm_ui_capture = !g_uialpha_sticky_disabled.load(std::memory_order_acquire) &&
+                                        !g_exiting.load(std::memory_order_acquire) &&
+                                        hudless_valid && local_hudless && snap_typed_fmt != 0u &&
+                                        hudless_src_output_ptr != nullptr &&
+                                        snap.display_w != 0u && snap.display_h != 0u;
+        const bool is_sdr_sc = is_sdr_bb_uialpha_format(sc_fmt);
+        if (can_arm_ui_capture && is_sdr_sc)
+            reset_sdr_uialpha_state(false, false);
+        {
+            std::lock_guard<std::mutex> lock(g_uialpha_mutex);
+            g_uialpha_frame_ready = false;
+            if (can_arm_ui_capture)
+            {
+                // 2026-12-24（重叠期 passthrough 输出备选）：只更新主指针并保留同帧备选，
+                // 支持同帧 passthrough draw 先于本帧 submit 的绘制顺序。
+                g_uialpha_expected_outputs.set_primary(hudless_src_output_ptr);
+                g_uialpha_expected_epoch = snap.pool_epoch;
+                g_uialpha_expected_w = snap.display_w;
+                g_uialpha_expected_h = snap.display_h;
+            }
+            else
+            {
+                clear_uialpha_expected_outputs_locked();
+            }
+        }
         if (can_arm_ui_capture)
         {
-            // 2026-12-24（重叠期 passthrough 输出备选）：只更新主指针并保留同帧备选，
-            // 支持同帧 passthrough draw 先于本帧 submit 的绘制顺序。
-            g_uialpha_expected_outputs.set_primary(hudless_src_output_ptr);
-            g_uialpha_expected_epoch = snap.pool_epoch;
-            g_uialpha_expected_w = snap.display_w;
-            g_uialpha_expected_h = snap.display_h;
+            if (is_sdr_sc)
+            {
+                g_ui_capture_armed.store(false, std::memory_order_release);
+                g_sdr_ui_extract_skip.store(false, std::memory_order_release);
+                g_sdr_ui_blit_armed.store(true, std::memory_order_release);
+            }
+            else
+            {
+                g_sdr_ui_blit_armed.store(false, std::memory_order_release);
+                g_ui_capture_armed.store(true, std::memory_order_release);
+            }
         }
         else
-        {
-            clear_uialpha_expected_outputs_locked();
-        }
-    }
-    if (can_arm_ui_capture)
-    {
-        if (is_sdr_sc)
         {
             g_ui_capture_armed.store(false, std::memory_order_release);
-            g_sdr_ui_extract_skip.store(false, std::memory_order_release);
-            g_sdr_ui_blit_armed.store(true, std::memory_order_release);
-        }
-        else
-        {
             g_sdr_ui_blit_armed.store(false, std::memory_order_release);
-            g_ui_capture_armed.store(true, std::memory_order_release);
         }
-    }
-    else
-    {
-        g_ui_capture_armed.store(false, std::memory_order_release);
-        g_sdr_ui_blit_armed.store(false, std::memory_order_release);
     }
 
     // slPCLSetMarker：仅发射状态机要求的 markers（预热且已由 RT 绑定发过 1,2 时 pcl_count==0）。
@@ -8578,6 +8720,8 @@ void on_post_dispatch_pre_overlay(void *context, void *output_target) noexcept
 
 bool is_ui_capture_armed() noexcept
 {
+    if (g_xefg_native_mode.load(std::memory_order_relaxed))
+        return false;
     return g_ui_capture_armed.load(std::memory_order_relaxed);
 }
 
@@ -8837,6 +8981,8 @@ void set_d3d11_orig_fns(OrigDrawFn orig_draw, OrigOmSetBlendStateFn orig_om_set_
 
 bool is_sdr_ui_blit_armed() noexcept
 {
+    if (g_xefg_native_mode.load(std::memory_order_relaxed))
+        return false;
     return g_sdr_ui_blit_armed.load(std::memory_order_acquire);
 }
 
@@ -11023,6 +11169,7 @@ void on_destroy() noexcept
 void detach_on_process_exit() noexcept
 {
     uninstall_nvapi_drs_preset_hook(true);
+    xefg_native::detach_on_process_exit();
     g_exiting.store(true, std::memory_order_release);
     g_active.store(false, std::memory_order_release);
     g_cur_frame_fg_active.store(false, std::memory_order_release);

@@ -1,0 +1,479 @@
+// XeFgNativeTest.cpp —— 原生 XeFG（dlssg-to-xefg）纯逻辑、NGX 参数表与 OSD 差量单测。
+// 零 GPU / 零外部 DLL 依赖，在 NGX=ON 与 NGX=OFF 构型下均可编译并运行。
+
+#include "XeFg/XeFgConfig.h"
+#include "XeFg/XeFgLowLatency.h"
+#include "XeFg/XeFgNgxParams.h"
+#include "BridgeOsdLogic.h"
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <type_traits>
+
+namespace
+{
+
+int g_failures = 0;
+
+void check(bool cond, const char *expr, int line)
+{
+    if (!cond)
+    {
+        std::fprintf(stderr, "[FAIL] line %d: %s\n", line, expr);
+        ++g_failures;
+    }
+}
+
+#define CHECK(expr) check((expr), #expr, __LINE__)
+
+void test_config_parsing()
+{
+    using namespace xefg_native;
+
+    BackendMode m = BackendMode::Stock;
+    CHECK(parse_backend_mode(L"auto", m) && m == BackendMode::Auto);
+    CHECK(parse_backend_mode(L"  ", m) && m == BackendMode::Auto);
+    CHECK(parse_backend_mode(L"WMMA", m) && m == BackendMode::WmmaAmd);
+    CHECK(parse_backend_mode(L"  dp4a\t", m) && m == BackendMode::Dp4aAmd);
+    CHECK(parse_backend_mode(L"Cuda", m) && m == BackendMode::CudaNvidia);
+    CHECK(parse_backend_mode(L"stock", m) && m == BackendMode::Stock);
+    CHECK(!parse_backend_mode(L"vulkan", m));
+    CHECK(m == BackendMode::Stock); // 失败时保持原值不变
+    CHECK(!parse_backend_mode(nullptr, m));
+    CHECK(m == BackendMode::Stock);
+
+    CHECK(std::strcmp(backend_mode_to_key(BackendMode::Auto), "auto") == 0);
+    CHECK(std::strcmp(backend_mode_to_key(BackendMode::WmmaAmd), "wmma") == 0);
+    CHECK(std::strcmp(backend_mode_to_key(BackendMode::Dp4aAmd), "dp4a") == 0);
+    CHECK(std::strcmp(backend_mode_to_key(BackendMode::CudaNvidia), "cuda") == 0);
+    CHECK(std::strcmp(backend_mode_to_key(BackendMode::Stock), "stock") == 0);
+
+    std::string model = "bad";
+    CHECK(parse_model_string(L"", model) && model.empty());
+    CHECK(parse_model_string(nullptr, model) && model.empty());
+    CHECK(parse_model_string(L"default", model) && model.empty());
+    CHECK(parse_model_string(L"Default", model) && model.empty());
+    CHECK(parse_model_string(L"auto", model) && model.empty());
+    CHECK(parse_model_string(L"  AUTO ", model) && model.empty());
+    CHECK(parse_model_string(L"0", model) && model.empty());
+    CHECK(parse_model_string(L" 18 ", model) && model == "18");
+    CHECK(parse_model_string(L"17", model) && model == "17");
+    CHECK(parse_model_string(L"16", model) && model == "16");
+    CHECK(parse_model_string(L"15", model) && model == "15");
+    CHECK(!parse_model_string(L"19", model) && model == "15");  // 非法输入不得破坏原 out 值
+    CHECK(!parse_model_string(L"abc", model) && model == "15");
+
+    // XeFgSharp 默认开启（1），与 dlssg-to-xefg 内置 Sharp blend 一致
+    const Config default_cfg {};
+    CHECK(default_cfg.sharp == true);
+    CHECK(default_cfg.async_compute == true);
+    CHECK(default_cfg.clean_ui == false);
+}
+
+void test_gpu_classification()
+{
+    using namespace xefg_native;
+
+    // RDNA4 (RX 9070 XT) -> WMMA + rdna4 layout
+    {
+        const GpuInfo g = classify_gpu(0x1002u, 0x7550u, "AMD Radeon RX 9070 XT", BackendMode::Auto);
+        CHECK(g.selected_mode == BackendMode::WmmaAmd);
+        CHECK(g.auto_wmma_layout == "rdna4");
+    }
+    // RDNA3 (RX 7900 XTX) -> WMMA + rdna3 layout
+    {
+        const GpuInfo g = classify_gpu(0x1002u, 0x744Cu, "AMD Radeon RX 7900 XTX", BackendMode::Auto);
+        CHECK(g.selected_mode == BackendMode::WmmaAmd);
+        CHECK(g.auto_wmma_layout == "rdna3");
+    }
+    // RDNA3.5 (890M iGPU) -> WMMA + rdna3 layout
+    {
+        const GpuInfo g = classify_gpu(0x1002u, 0x150Eu, "AMD Radeon 890M Graphics", BackendMode::Auto);
+        CHECK(g.selected_mode == BackendMode::WmmaAmd);
+        CHECK(g.auto_wmma_layout == "rdna3");
+    }
+    // RDNA2 (RX 6800 XT) -> DP4a
+    {
+        const GpuInfo g = classify_gpu(0x1002u, 0x73BFu, "AMD Radeon RX 6800 XT", BackendMode::Auto);
+        CHECK(g.selected_mode == BackendMode::Dp4aAmd);
+        CHECK(g.auto_wmma_layout.empty());
+    }
+    // Older AMD (Polaris RX 580) -> Auto
+    {
+        const GpuInfo g = classify_gpu(0x1002u, 0x67DFu, "Radeon RX 580 Series", BackendMode::Auto);
+        CHECK(g.selected_mode == BackendMode::Auto);
+    }
+    // 老款 GCN 1.0 Radeon HD 7900 / HD 7600M / TeraScale HD 6950 / Polaris RX 640 不得误识别为 RDNA3/RDNA2
+    {
+        const GpuInfo g = classify_gpu(0x1002u, 0x6798u, "AMD Radeon HD 7900 Series", BackendMode::Auto);
+        CHECK(g.selected_mode == BackendMode::Auto);
+        CHECK(g.auto_wmma_layout.empty());
+        const GpuInfo g_hd6 = classify_gpu(0x1002u, 0x6718u, "AMD Radeon HD 6950", BackendMode::Auto);
+        CHECK(g_hd6.selected_mode == BackendMode::Auto);
+        const GpuInfo g_hd6_noid = classify_gpu(0x1002u, 0u, "AMD Radeon HD 6950", BackendMode::Auto);
+        CHECK(g_hd6_noid.selected_mode == BackendMode::Auto);
+        const GpuInfo g_hd7600m = classify_gpu(0x1002u, 0x6840u, "AMD Radeon HD 7600M Series", BackendMode::Auto);
+        CHECK(g_hd7600m.selected_mode == BackendMode::Auto && g_hd7600m.auto_wmma_layout.empty());
+        const GpuInfo g_hd7600m_noid = classify_gpu(0x1002u, 0u, "AMD Radeon HD 7600M Series", BackendMode::Auto);
+        CHECK(g_hd7600m_noid.selected_mode == BackendMode::Auto && g_hd7600m_noid.auto_wmma_layout.empty());
+        const GpuInfo g_rx640 = classify_gpu(0x1002u, 0x6987u, "AMD Radeon RX 640", BackendMode::Auto);
+        CHECK(g_rx640.selected_mode == BackendMode::Auto);
+        const GpuInfo g_rx640_noid = classify_gpu(0x1002u, 0u, "AMD Radeon RX 640", BackendMode::Auto);
+        CHECK(g_rx640_noid.selected_mode == BackendMode::Auto);
+    }
+    // RDNA2 Granite Ridge (0x13C0) / Steam Deck OLED Sephiroth (0x1435) / RDNA3 RX 7600M XT (0x7480)
+    {
+        const GpuInfo g_granite = classify_gpu(0x1002u, 0x13C0u, "AMD Radeon(TM) Graphics", BackendMode::Auto);
+        CHECK(g_granite.selected_mode == BackendMode::Dp4aAmd && g_granite.auto_wmma_layout.empty());
+        const GpuInfo g_deck_oled = classify_gpu(0x1002u, 0x1435u, "AMD Custom GPU 0932", BackendMode::Auto);
+        CHECK(g_deck_oled.selected_mode == BackendMode::Dp4aAmd && g_deck_oled.auto_wmma_layout.empty());
+        const GpuInfo g_7600m_xt = classify_gpu(0x1002u, 0x7480u, "AMD Radeon RX 7600M XT", BackendMode::Auto);
+        CHECK(g_7600m_xt.selected_mode == BackendMode::WmmaAmd && g_7600m_xt.auto_wmma_layout == "rdna3");
+    }
+    // RDNA2 Mendocino / RDNA3.5 860M, 840M, Krackan Point
+    {
+        const GpuInfo g_mend = classify_gpu(0x1002u, 0x1506u, "AMD Radeon 610M Graphics", BackendMode::Auto);
+        CHECK(g_mend.selected_mode == BackendMode::Dp4aAmd && g_mend.auto_wmma_layout.empty());
+        const GpuInfo g_860m = classify_gpu(0x1002u, 0u, "AMD Radeon 860M Graphics", BackendMode::Auto);
+        CHECK(g_860m.selected_mode == BackendMode::WmmaAmd && g_860m.auto_wmma_layout == "rdna3");
+        const GpuInfo g_840m = classify_gpu(0x1002u, 0x1114u, "AMD Radeon 840M Graphics", BackendMode::Auto);
+        CHECK(g_840m.selected_mode == BackendMode::WmmaAmd && g_840m.auto_wmma_layout == "rdna3");
+    }
+    // device_id=0 时按名称兜底识别
+    {
+        const GpuInfo g_r4 = classify_gpu(0x1002u, 0u, "AMD Radeon RX 9070 XT", BackendMode::Auto);
+        CHECK(g_r4.selected_mode == BackendMode::WmmaAmd && g_r4.auto_wmma_layout == "rdna4");
+        const GpuInfo g_r3 = classify_gpu(0x1002u, 0u, "AMD Radeon RX 7900 XTX", BackendMode::Auto);
+        CHECK(g_r3.selected_mode == BackendMode::WmmaAmd && g_r3.auto_wmma_layout == "rdna3");
+        const GpuInfo g_r2 = classify_gpu(0x1002u, 0u, "AMD Radeon RX 6700 XT", BackendMode::Auto);
+        CHECK(g_r2.selected_mode == BackendMode::Dp4aAmd && g_r2.auto_wmma_layout.empty());
+    }
+    // NVIDIA RTX 4060 -> Cuda; 无 Tensor Core 的 GTX / MX / GT 系列 -> Auto（不强制 CUDA+WMMA）
+    {
+        const GpuInfo g = classify_gpu(0x10DEu, 0x28E0u, "NVIDIA GeForce RTX 4060 Laptop GPU", BackendMode::Auto);
+        CHECK(g.selected_mode == BackendMode::CudaNvidia);
+        const GpuInfo g_turing_noid = classify_gpu(0x10DEu, 0x1E04u, "", BackendMode::Auto);
+        CHECK(g_turing_noid.selected_mode == BackendMode::CudaNvidia);
+        const GpuInfo g_ampere_noid = classify_gpu(0x10DEu, 0x2204u, "", BackendMode::Auto);
+        CHECK(g_ampere_noid.selected_mode == BackendMode::CudaNvidia);
+        const GpuInfo g_gtx16 = classify_gpu(0x10DEu, 0x2182u, "NVIDIA GeForce GTX 1660 Ti", BackendMode::Auto);
+        CHECK(g_gtx16.selected_mode == BackendMode::Auto);
+        const GpuInfo g_gtx10 = classify_gpu(0x10DEu, 0x1B06u, "NVIDIA GeForce GTX 1080 Ti", BackendMode::Auto);
+        CHECK(g_gtx10.selected_mode == BackendMode::Auto);
+        const GpuInfo g_mx = classify_gpu(0x10DEu, 0x1F97u, "NVIDIA GeForce MX450", BackendMode::Auto);
+        CHECK(g_mx.selected_mode == BackendMode::Auto);
+        const GpuInfo g_gt = classify_gpu(0x10DEu, 0x1D01u, "NVIDIA GeForce GT 1030", BackendMode::Auto);
+        CHECK(g_gt.selected_mode == BackendMode::Auto);
+        // "Adapter" 不得因历史 "ada" 子串误判为 Ada 架构；明确 "Ada Generation" 应命中 CudaNvidia
+        const GpuInfo g_grid_adapter =
+            classify_gpu(0x10DEu, 0x1234u, "NVIDIA GRID Virtual Display Adapter", BackendMode::Auto);
+        CHECK(g_grid_adapter.selected_mode == BackendMode::Auto);
+        const GpuInfo g_rtx6000_ada =
+            classify_gpu(0x10DEu, 0x26B1u, "NVIDIA RTX 6000 Ada Generation", BackendMode::Auto);
+        CHECK(g_rtx6000_ada.selected_mode == BackendMode::CudaNvidia);
+    }
+    // Intel Arc -> Auto
+    {
+        const GpuInfo g = classify_gpu(0x8086u, 0xE20Bu, "Intel(R) Arc(TM) B580 Graphics", BackendMode::Auto);
+        CHECK(g.selected_mode == BackendMode::Auto);
+    }
+    // Overrides
+    {
+        const GpuInfo g1 = classify_gpu(0x10DEu, 0x28E0u, "RTX 4060", BackendMode::Stock);
+        CHECK(g1.selected_mode == BackendMode::Stock);
+        const GpuInfo g2 = classify_gpu(0x1002u, 0x744Cu, "RX 7900 XTX", BackendMode::Dp4aAmd);
+        CHECK(g2.selected_mode == BackendMode::Dp4aAmd);
+        const GpuInfo g3 = classify_gpu(0x1002u, 0x73BFu, "RX 6800 XT", BackendMode::WmmaAmd);
+        CHECK(g3.selected_mode == BackendMode::WmmaAmd);
+        const GpuInfo g4 = classify_gpu(0x1002u, 0x744Cu, "RX 7900 XTX", BackendMode::CudaNvidia);
+        CHECK(g4.selected_mode == BackendMode::CudaNvidia);
+    }
+}
+
+void test_ngx_parameter_table()
+{
+    using namespace xefg_native;
+
+    // 校验标准 NGX C ABI 与结果码常量（防止参数错位与缓存行跨界回归）
+    static_assert(std::is_same_v<PFN_NgxD3D12InitExt,
+                                 NgxResult (*)(unsigned long long, const wchar_t *, ID3D12Device *,
+                                               std::uint32_t, const NgxFeatureCommonInfo *)>,
+                  "NVSDK_NGX_D3D12_Init_Ext ABI mismatch");
+    CHECK(kNgxResultFail == 0xBAD00000u);
+    CHECK(kNgxResultFeatureNotSupported == 0xBAD00001u);
+    CHECK(alignof(SimpleNgxParameter) >= 64u);
+
+    SimpleNgxParameter storage;
+    CHECK((reinterpret_cast<std::uintptr_t>(&storage) % 64u) == 0u);
+    NgxParameter *p = &storage;
+
+    int dummy_d11 = 1;
+    int dummy_d12 = 2;
+    int dummy_ptr = 3;
+    auto *r11 = reinterpret_cast<ID3D11Resource *>(&dummy_d11);
+    auto *r12 = reinterpret_cast<ID3D12Resource *>(&dummy_d12);
+    void *raw = &dummy_ptr;
+
+    p->Set("DLSSG.Width", 3840u);
+    p->Set("DLSSG.Height", 2160u);
+    p->Set("DLSSG.MultiFrameCount", 3u);
+    p->Set("DLSSG.MultiFrameIndex", 2u);
+    p->Set("FrameInterpolation.InterpolationTime", 0.5f);
+    p->Set("Test.Double", 1.25);
+    p->Set("Test.U64", 0x1122334455667788ull);
+    p->Set("Test.Int", -42);
+    p->Set("Test.D11", r11);
+    p->Set("DLSSG.Backbuffer", r12);
+    p->Set("DLSSG.CameraViewToClip", raw);
+
+    unsigned int u32 = 0u;
+    int i32 = 0;
+    float f32 = 0.0f;
+    double f64 = 0.0;
+    unsigned long long u64 = 0ull;
+    ID3D11Resource *out11 = nullptr;
+    ID3D12Resource *out12 = nullptr;
+    void *out_ptr = nullptr;
+
+    CHECK(p->Get("DLSSG.Width", &u32) == kNgxResultSuccess && u32 == 3840u);
+    CHECK(p->Get("DLSSG.Height", &i32) == kNgxResultSuccess && i32 == 2160);
+    CHECK(p->Get("FrameInterpolation.InterpolationTime", &f32) == kNgxResultSuccess && std::fabs(f32 - 0.5f) < 1e-6f);
+    CHECK(p->Get("Test.Double", &f64) == kNgxResultSuccess && std::fabs(f64 - 1.25) < 1e-9);
+    CHECK(p->Get("Test.U64", &u64) == kNgxResultSuccess && u64 == 0x1122334455667788ull);
+    CHECK(p->Get("Test.Int", &i32) == kNgxResultSuccess && i32 == -42);
+    CHECK(p->Get("Test.D11", &out11) == kNgxResultSuccess && out11 == r11);
+    CHECK(p->Get("DLSSG.Backbuffer", &out12) == kNgxResultSuccess && out12 == r12);
+    CHECK(p->Get("DLSSG.CameraViewToClip", &out_ptr) == kNgxResultSuccess && out_ptr == raw);
+
+    // 覆写已有键 + 验证 F64 -> int/uint 转换与负浮点/NaN 安全钳制
+    p->Set("DLSSG.MultiFrameIndex", 3u);
+    CHECK(p->Get("DLSSG.MultiFrameIndex", &u32) == kNgxResultSuccess && u32 == 3u);
+    p->Set("Test.DoubleInt", 42.0);
+    CHECK(p->Get("Test.DoubleInt", &u32) == kNgxResultSuccess && u32 == 42u);
+    CHECK(p->Get("Test.DoubleInt", &i32) == kNgxResultSuccess && i32 == 42);
+    p->Set("Test.NegFloat", -5.5f);
+    CHECK(p->Get("Test.NegFloat", &u32) == kNgxResultSuccess && u32 == 0u);
+    CHECK(p->Get("Test.NegFloat", &u64) == kNgxResultSuccess && u64 == 0ull);
+    CHECK(p->Get("Test.NegFloat", &i32) == kNgxResultSuccess && i32 == -5);
+    p->Set("Test.NanDouble", std::numeric_limits<double>::quiet_NaN());
+    CHECK(p->Get("Test.NanDouble", &u32) == kNgxResultSuccess && u32 == 0u);
+    CHECK(p->Get("Test.NanDouble", &i32) == kNgxResultSuccess && i32 == 0);
+
+    // 验证 >= 39 字符超长键跨独立缓冲区 Set/Get 正常命中（无静默截断失效）
+    {
+        const char long_key_a[] = "DLSSG.VeryLongParameterNameBeyond39Chars.Alpha";
+        const char long_key_b[] = "DLSSG.VeryLongParameterNameBeyond39Chars.Beta";
+        char lookup_a[64] {};
+        std::memcpy(lookup_a, long_key_a, sizeof(long_key_a));
+        p->Set(long_key_a, 777u);
+        p->Set(long_key_b, 888u);
+        CHECK(p->Get(lookup_a, &u32) == kNgxResultSuccess && u32 == 777u);
+        CHECK(p->Get(long_key_b, &u32) == kNgxResultSuccess && u32 == 888u);
+    }
+
+    // 验证编译期预哈希 XEFG_NGX_SET_FAST 与运行时 Get 100% 一致
+    XEFG_NGX_SET_FAST(storage, "DLSSG.EnableInterp", 1u);
+    XEFG_NGX_SET_FAST(storage, "FrameInterpolation.InterpolationTime", 0.25f);
+    XEFG_NGX_SET_FAST(storage, "DLSSG.Backbuffer", r12);
+    XEFG_NGX_SET_FAST(storage, "DLSSG.CameraViewToClip", raw);
+    CHECK(p->Get("DLSSG.EnableInterp", &u32) == kNgxResultSuccess && u32 == 1u);
+    CHECK(p->Get("FrameInterpolation.InterpolationTime", &f32) == kNgxResultSuccess && std::fabs(f32 - 0.25f) < 1e-6f);
+    CHECK(p->Get("DLSSG.Backbuffer", &out12) == kNgxResultSuccess && out12 == r12);
+    CHECK(p->Get("DLSSG.CameraViewToClip", &out_ptr) == kNgxResultSuccess && out_ptr == raw);
+
+    // 缺失 / 非法参数
+    CHECK(p->Get("NonExistent.Key", &u32) == kNgxResultFail);
+    CHECK(p->Get(nullptr, &u32) == kNgxResultInvalidParam);
+    CHECK(p->Get("DLSSG.Width", static_cast<unsigned int *>(nullptr)) == kNgxResultInvalidParam);
+
+    // Reset + 触发 occupied >= 80 HardClear 路径回归
+    p->Reset();
+    CHECK(p->Get("DLSSG.Width", &u32) == kNgxResultFail);
+    for (unsigned int i = 0; i < 90u; ++i)
+    {
+        char key[32] {};
+        std::snprintf(key, sizeof(key), "Key.%u", i);
+        p->Set(key, i * 10u);
+    }
+    for (unsigned int i = 0; i < 90u; ++i)
+    {
+        char key[32] {};
+        std::snprintf(key, sizeof(key), "Key.%u", i);
+        CHECK(p->Get(key, &u32) == kNgxResultSuccess && u32 == i * 10u);
+    }
+    p->Reset(); // occupied >= 80 触发 HardClear
+    CHECK(p->Get("Key.0", &u32) == kNgxResultFail);
+    p->Set("Key.AfterHardClear", 1234u);
+    CHECK(p->Get("Key.AfterHardClear", &u32) == kNgxResultSuccess && u32 == 1234u);
+
+    // >128 键满表安全不崩溃 + 已存在键可覆写 + Reset() 恢复可用 + 低负载代标号递增隔离
+    {
+        SimpleNgxParameter full_table;
+        NgxParameter *fp = &full_table;
+        for (unsigned int i = 0; i < 160u; ++i)
+        {
+            char key[32] {};
+            std::snprintf(key, sizeof(key), "FullKey.%u", i);
+            fp->Set(key, 1000u + i);
+        }
+        // 前 128 槽全部可安全读出，超限键 [128..159] 不崩溃且返回 Fail
+        for (unsigned int i = 0; i < SimpleNgxParameter::kTableSize; ++i)
+        {
+            char key[32] {};
+            std::snprintf(key, sizeof(key), "FullKey.%u", i);
+            CHECK(fp->Get(key, &u32) == kNgxResultSuccess && u32 == 1000u + i);
+        }
+        for (unsigned int i = SimpleNgxParameter::kTableSize; i < 160u; ++i)
+        {
+            char key[32] {};
+            std::snprintf(key, sizeof(key), "FullKey.%u", i);
+            CHECK(fp->Get(key, &u32) == kNgxResultFail);
+        }
+        // 满表状态下覆写已有键仍成功
+        fp->Set("FullKey.0", 9999u);
+        CHECK(fp->Get("FullKey.0", &u32) == kNgxResultSuccess && u32 == 9999u);
+
+        // Reset() 触发 HardClear 后满表恢复可用，原先溢出键可正常写入并读出
+        fp->Reset();
+        CHECK(fp->Get("FullKey.0", &u32) == kNgxResultFail);
+        CHECK(fp->Get("FullKey.127", &u32) == kNgxResultFail);
+        fp->Set("FullKey.128", 4242u);
+        fp->Set("FullKey.159", 5353u);
+        CHECK(fp->Get("FullKey.128", &u32) == kNgxResultSuccess && u32 == 4242u);
+        CHECK(fp->Get("FullKey.159", &u32) == kNgxResultSuccess && u32 == 5353u);
+
+        // 低负载（occupied < 80）连续多代 Reset()：代标号递增隔离旧代键，且同键可跨代原地复用
+        fp->Reset();
+        for (unsigned int gen = 1u; gen <= 5u; ++gen)
+        {
+            char prev_only_key[32] {};
+            std::snprintf(prev_only_key, sizeof(prev_only_key), "GenOnly.%u", gen - 1u);
+            if (gen > 1u)
+                CHECK(fp->Get(prev_only_key, &u32) == kNgxResultFail);
+
+            char cur_only_key[32] {};
+            std::snprintf(cur_only_key, sizeof(cur_only_key), "GenOnly.%u", gen);
+            fp->Set("GenShared", gen * 100u);
+            fp->Set(cur_only_key, gen * 10u);
+            CHECK(fp->Get("GenShared", &u32) == kNgxResultSuccess && u32 == gen * 100u);
+            CHECK(fp->Get(cur_only_key, &u32) == kNgxResultSuccess && u32 == gen * 10u);
+
+            fp->Reset();
+            CHECK(fp->Get("GenShared", &u32) == kNgxResultFail);
+            CHECK(fp->Get(cur_only_key, &u32) == kNgxResultFail);
+        }
+    }
+}
+
+void test_low_latency_abi_layout()
+{
+    using namespace xefg_native;
+
+    // 钉住 AMD Anti-Lag 2 与 NVIDIA NVAPI Reflex 结构体尺寸/偏移/版本字（与驱动二进制契约逐字节对齐）
+    CHECK(sizeof(AmdAntiLag2UpdateData) == 0x20u);
+    CHECK(offsetof(AmdAntiLag2UpdateData, uiSize) == 0x00u);
+    CHECK(offsetof(AmdAntiLag2UpdateData, uiVersion) == 0x04u);
+    CHECK(offsetof(AmdAntiLag2UpdateData, uiMode) == 0x08u);
+    CHECK(offsetof(AmdAntiLag2UpdateData, maxFPS) == 0x1Cu);
+
+    CHECK(sizeof(NvSetSleepModeParamsV1) == 0x2Cu);
+    CHECK(kNvSetSleepModeVer1 == 0x0001002Cu);
+    CHECK(offsetof(NvSetSleepModeParamsV1, bLowLatencyMode) == 0x04u);
+    CHECK(offsetof(NvSetSleepModeParamsV1, bLowLatencyBoost) == 0x05u);
+    CHECK(offsetof(NvSetSleepModeParamsV1, minimumIntervalUs) == 0x08u);
+    CHECK(offsetof(NvSetSleepModeParamsV1, bUseMarkersToOptimize) == 0x0Cu);
+
+    CHECK(sizeof(NvLatencyMarkerParamsV1) == 0x58u);
+    CHECK(kNvLatencyMarkerVer1 == 0x00010058u);
+    CHECK(offsetof(NvLatencyMarkerParamsV1, frameID) == 0x08u);
+    CHECK(offsetof(NvLatencyMarkerParamsV1, markerType) == 0x10u);
+}
+
+void test_osd_logic_xefg_integration()
+{
+    using namespace bridge_osd_logic;
+
+    EditableConfig saved {};
+    EditableConfig cur = saved;
+    CHECK(!has_any_changes(saved, cur));
+    CHECK(!has_restart_changes(saved, cur, true, true, true, false, true));
+
+    // Selecting FbFrameGenBackend=xefg (3) requires restart and writes "xefg"
+    cur.fb_frame_gen_backend = 3;
+    CHECK(has_any_changes(saved, cur));
+    CHECK(has_restart_changes(saved, cur, true, true, true, false, true));
+    auto edits = build_ini_edits(cur, &saved);
+    CHECK(edits.size() == 1u);
+    if (edits.size() == 1u)
+    {
+        CHECK(edits[0].key == "FbFrameGenBackend");
+        CHECK(edits[0].value == "xefg");
+    }
+
+    // Clamp out-of-range fb_frame_gen_backend -> "xefg"
+    cur.fb_frame_gen_backend = 99;
+    edits = build_ini_edits(cur, &saved);
+    CHECK(edits.size() == 1u && edits[0].value == "xefg");
+
+    // XeFgMode hot-switch when fg_is_xefg == true, restart when fg_is_xefg == false
+    cur = saved;
+    cur.xefg_mode = 5;
+    cur.xefg_dynamic_target_fps = 165;
+    CHECK(has_any_changes(saved, cur));
+    CHECK(!has_restart_changes(saved, cur, true, true, true, false, true));
+    CHECK(has_restart_changes(saved, cur, true, true, true, false, false));
+    edits = build_ini_edits(cur, &saved);
+    CHECK(edits.size() == 1u && edits[0].key == "XeFgMode" && edits[0].value == "dynamic:165");
+
+    // Restart-only XeFG fields emit exact INI keys
+    CHECK(saved.xefg_sharp == true);
+    cur = saved;
+    cur.xefg_backend = 1;       // wmma
+    cur.xefg_model = 1;         // "18"
+    cur.xefg_clean_ui = true;   // "1"
+    cur.xefg_sharp = false;     // "0"
+    cur.xefg_async_compute = false; // "0"
+    CHECK(has_restart_changes(saved, cur, true, true, true, false, true));
+    edits = build_ini_edits(cur, &saved);
+    CHECK(edits.size() == 5u);
+    auto find_edit = [&](const char *k) -> std::string {
+        for (const auto &e : edits)
+            if (e.key == k) return e.value;
+        return "<MISSING>";
+    };
+    CHECK(find_edit("XeFgBackend") == "wmma");
+    CHECK(find_edit("XeFgModel") == "18");
+    CHECK(find_edit("XeFgCleanUi") == "1");
+    CHECK(find_edit("XeFgSharp") == "0");
+    CHECK(find_edit("XeFgAsyncCompute") == "0");
+
+    // Model helper round-trip
+    CHECK(xefg_model_str_to_idx("") == 0 && std::strcmp(xefg_model_idx_to_str(0), "") == 0);
+    CHECK(xefg_model_str_to_idx("18") == 1 && std::strcmp(xefg_model_idx_to_str(1), "18") == 0);
+    CHECK(xefg_model_str_to_idx("17") == 2 && std::strcmp(xefg_model_idx_to_str(2), "17") == 0);
+    CHECK(xefg_model_str_to_idx("16") == 3 && std::strcmp(xefg_model_idx_to_str(3), "16") == 0);
+    CHECK(xefg_model_str_to_idx("15") == 4 && std::strcmp(xefg_model_idx_to_str(4), "15") == 0);
+}
+
+} // namespace
+
+int main()
+{
+    test_config_parsing();
+    test_gpu_classification();
+    test_ngx_parameter_table();
+    test_low_latency_abi_layout();
+    test_osd_logic_xefg_integration();
+    if (g_failures > 0)
+    {
+        std::fprintf(stderr, "XeFgNativeTest FAILED (%d failure(s))\n", g_failures);
+        return 1;
+    }
+    std::printf("XeFgNativeTest PASSED\n");
+    return 0;
+}

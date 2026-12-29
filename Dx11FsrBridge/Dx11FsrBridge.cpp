@@ -38,6 +38,10 @@
 // 2026-12-20（Stage B，NGX DLSS-G Phase 1）：纯标准库头（零 D3D/Win32/NGX），4 构型均可包含；
 // 运行期 ngx_dlssg::* 调用点均在 DX11FSRBRIDGE_ENABLE_NGX && DX11FSRBRIDGE_ENABLE_DLSSG 内。
 #include "NgxDlssG.h"
+#include "XeFg/XeFgConfig.h"
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+#include "XeFg/XeFgNative.h"
+#endif
 #include "FbInputDump.h"
 #include "NameplateOverlay.h"
 // 2026-12-25（Feat OSD v2）：基于 Dear ImGui 的轻量化内置 OSD 叠加层与 FPS 浮窗。
@@ -200,6 +204,42 @@ inline bool parse_backend_pref(const wchar_t *raw, BackendPref &out)
     return false;
 }
 
+// 2026-12-28（原生 XeFG 后端）：帧生成后端独立 4 态枚举（auto / native / ngx / xefg），不影响超分与低延迟。
+enum class FgBackendPref : std::uint8_t
+{
+    Auto = 0,
+    Native = 1,
+    Ngx = 2,
+    XeFg = 3,
+};
+
+inline bool parse_fg_backend_pref(const wchar_t *raw, FgBackendPref &out)
+{
+    if (raw == nullptr)
+        return false;
+    if (std::wcscmp(raw, L"auto") == 0)
+    {
+        out = FgBackendPref::Auto;
+        return true;
+    }
+    if (std::wcscmp(raw, L"native") == 0)
+    {
+        out = FgBackendPref::Native;
+        return true;
+    }
+    if (std::wcscmp(raw, L"ngx") == 0)
+    {
+        out = FgBackendPref::Ngx;
+        return true;
+    }
+    if (std::wcscmp(raw, L"xefg") == 0)
+    {
+        out = FgBackendPref::XeFg;
+        return true;
+    }
+    return false;
+}
+
 struct Config
 {
     bool enabled = true;
@@ -254,9 +294,21 @@ struct Config
     bool fb_d3d12_swapchain = false;
     // 2026-12-25（配置键合并）：FbFrameGen / FbFrameGenBackend / FbLowLatency / FbLowLatencyBackend。
     bool fb_frame_gen = false;
-    BackendPref fb_frame_gen_backend = BackendPref::Auto;
+    FgBackendPref fb_frame_gen_backend = FgBackendPref::Auto;
     ngx_reflex::Mode fb_low_latency = ngx_reflex::Mode::On;
     BackendPref fb_low_latency_backend = BackendPref::Auto;
+    // 2026-12-28（原生 XeFG 后端）：原生内置 XeFG（dlssg-to-xefg）后端配置。
+    std::wstring xefg_dll_dir;
+    int xefg_mode_idx = 0; // 0=2x, 1=3x, 2=4x, 3=5x, 4=6x, 5=dynamic
+    std::uint32_t xefg_dynamic_target_fps = 0u;
+    int xefg_backend_idx = 0; // 0=auto, 1=wmma, 2=dp4a, 3=cuda, 4=stock
+    std::string xefg_wmma_layout;
+    std::string xefg_model; // "" / "18" / "17" / "16" / "15"
+    bool xefg_clean_ui = false;
+    bool xefg_sharp = true;
+    std::string xefg_tweaks;
+    bool xefg_async_compute = true;
+    ngx_dlssg::DilateMvConfig xefg_dilate_mv { ngx_dlssg::DilateMvMode::Off, 0u };
     // 2026-12-25（Feat OSD v2）：内置 OSD 叠加层与常驻 FPS 小浮窗配置。
     bool fb_osd = true;
     bool fb_osd_show_fps = false;
@@ -1461,26 +1513,35 @@ static ScannedModelCatalog scan_all_model_versions()
     return cat;
 }
 
-// 2026-12-25（配置键合并）：帧生成/低延迟统一谓词（全文件所有判断只调这四个谓词）。
-static bool fg_wants_native()
-{
-    return g_config.fb_frame_gen &&
-           (g_config.fb_frame_gen_backend == BackendPref::Native ||
-            (g_config.fb_frame_gen_backend == BackendPref::Auto &&
-             ffx::backend() == ffx::BackendKind::Native));
-}
-
+// 2026-12-25（配置键合并）：帧生成/低延迟统一谓词（全文件所有判断只调这组谓词）。
 static bool fg_wants_ngx()
 {
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
     return g_config.fb_frame_gen &&
-           (g_config.fb_frame_gen_backend == BackendPref::Ngx ||
-            (g_config.fb_frame_gen_backend == BackendPref::Auto &&
+           (g_config.fb_frame_gen_backend == FgBackendPref::Ngx ||
+            (g_config.fb_frame_gen_backend == FgBackendPref::Auto &&
              ffx::backend() == ffx::BackendKind::Ngx));
 #else
     return false;
 #endif
 }
+
+static bool fg_wants_xefg()
+{
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    return g_config.fb_frame_gen &&
+           g_config.fb_frame_gen_backend == FgBackendPref::XeFg;
+#else
+    return false;
+#endif
+}
+
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+static bool fg_wants_dlssg_or_xefg()
+{
+    return fg_wants_ngx() || fg_wants_xefg();
+}
+#endif
 
 static bool low_latency_uses_reflex()
 {
@@ -2829,7 +2890,7 @@ void load_config()
                 g_config.logging.pending_warnings.emplace_back(
                     "framegen config_warn reason=invalid raw=" + narrow(fg_buf));
         }
-        g_config.fb_frame_gen_backend = BackendPref::Auto;
+        g_config.fb_frame_gen_backend = FgBackendPref::Auto;
         {
             wchar_t fgb_buf[64] {};
             const DWORD fgb_len = GetPrivateProfileStringW(
@@ -2839,13 +2900,142 @@ void load_config()
             const auto b = fgb_s.find_first_not_of(L" \t");
             const auto e = fgb_s.find_last_not_of(L" \t");
             fgb_s = (b == std::wstring::npos) ? std::wstring() : fgb_s.substr(b, e - b + 1);
-            BackendPref pref = BackendPref::Auto;
-            if (parse_backend_pref(fgb_s.c_str(), pref) && static_cast<std::size_t>(fgb_len) < std::size(fgb_buf) - 1)
+            FgBackendPref pref = FgBackendPref::Auto;
+            if (parse_fg_backend_pref(fgb_s.c_str(), pref) && static_cast<std::size_t>(fgb_len) < std::size(fgb_buf) - 1)
                 g_config.fb_frame_gen_backend = pref;
             else
                 g_config.logging.pending_warnings.emplace_back(
                     "framegen_backend config_warn reason=invalid raw=" + narrow(fgb_buf) +
                     " fallback=auto");
+        }
+        // ---- XeFg* 原生 XeFG 后端配置（仅 FbFrameGenBackend=xefg 时生效；始终加载以便 OSD 同步）----
+        {
+            wchar_t xdir_buf[MAX_PATH * 4] {};
+            const DWORD xdir_len = GetPrivateProfileStringW(
+                L"Dx11FsrBridge", L"XeFgDllDir", L"", xdir_buf,
+                static_cast<DWORD>(std::size(xdir_buf)), config_path.c_str());
+            if (static_cast<std::size_t>(xdir_len) >= std::size(xdir_buf) - 1u)
+            {
+                g_config.logging.pending_warnings.emplace_back(
+                    "xefg config_warn reason=dll_dir_truncated fallback=auto");
+                g_config.xefg_dll_dir.clear();
+            }
+            else
+            {
+                g_config.xefg_dll_dir = xdir_buf;
+            }
+
+            wchar_t xmode_buf[64] {};
+            const DWORD xmode_len = GetPrivateProfileStringW(
+                L"Dx11FsrBridge", L"XeFgMode", L"2x", xmode_buf,
+                static_cast<DWORD>(std::size(xmode_buf)), config_path.c_str());
+            ngx_dlssg::ModeParseResult xmode_parsed = ngx_dlssg::parse_mode(
+                xmode_buf, static_cast<std::size_t>(xmode_len), std::size(xmode_buf));
+            if (xmode_parsed.invalid || xmode_parsed.mode == ngx_dlssg::Mode::Off)
+            {
+                g_config.logging.pending_warnings.emplace_back(
+                    "xefg config_warn reason=mode_invalid raw=" + narrow(xmode_buf));
+                g_config.xefg_mode_idx = 0;
+                g_config.xefg_dynamic_target_fps = 0u;
+            }
+            else if (xmode_parsed.mode == ngx_dlssg::Mode::Dynamic)
+            {
+                g_config.xefg_mode_idx = 5;
+                g_config.xefg_dynamic_target_fps = xmode_parsed.dynamic_target_fps;
+            }
+            else
+            {
+                const std::uint32_t xn = xmode_parsed.num_frames_to_generate;
+                g_config.xefg_mode_idx = (xn >= 1u && xn <= 5u) ? static_cast<int>(xn - 1u) : 0;
+                g_config.xefg_dynamic_target_fps = 0u;
+            }
+
+            wchar_t xbk_buf[64] {};
+            const DWORD xbk_len = GetPrivateProfileStringW(
+                L"Dx11FsrBridge", L"XeFgBackend", L"auto", xbk_buf,
+                static_cast<DWORD>(std::size(xbk_buf)), config_path.c_str());
+            xefg_native::BackendMode xbk = xefg_native::BackendMode::Auto;
+            if (static_cast<std::size_t>(xbk_len) >= std::size(xbk_buf) - 1u ||
+                !xefg_native::parse_backend_mode(xbk_buf, xbk))
+            {
+                g_config.logging.pending_warnings.emplace_back(
+                    "xefg config_warn reason=backend_invalid raw=" + narrow(xbk_buf) + " fallback=auto");
+                xbk = xefg_native::BackendMode::Auto;
+            }
+            g_config.xefg_backend_idx = static_cast<int>(xbk);
+
+            wchar_t xlay_buf[32] {};
+            const DWORD xlay_len = GetPrivateProfileStringW(
+                L"Dx11FsrBridge", L"XeFgWmmaLayout", L"", xlay_buf,
+                static_cast<DWORD>(std::size(xlay_buf)), config_path.c_str());
+            const bool xlay_trunc = static_cast<std::size_t>(xlay_len) >= std::size(xlay_buf) - 1u;
+            std::string xlay = xefg_native::to_lower_ascii(narrow(xlay_buf));
+            const auto lb = xlay.find_first_not_of(" \t\r\n");
+            const auto le = xlay.find_last_not_of(" \t\r\n");
+            xlay = (lb == std::string::npos) ? std::string() : xlay.substr(lb, le - lb + 1u);
+            if (xlay_trunc || (!xlay.empty() && xlay != "rdna3" && xlay != "rdna4"))
+            {
+                g_config.logging.pending_warnings.emplace_back(
+                    "xefg config_warn reason=wmma_layout_invalid raw=" + narrow(xlay_buf) + " fallback=auto");
+                g_config.xefg_wmma_layout.clear();
+            }
+            else
+            {
+                g_config.xefg_wmma_layout = xlay;
+            }
+
+            wchar_t xmod_buf[32] {};
+            const DWORD xmod_len = GetPrivateProfileStringW(
+                L"Dx11FsrBridge", L"XeFgModel", L"", xmod_buf,
+                static_cast<DWORD>(std::size(xmod_buf)), config_path.c_str());
+            if (static_cast<std::size_t>(xmod_len) >= std::size(xmod_buf) - 1u ||
+                !xefg_native::parse_model_string(xmod_buf, g_config.xefg_model))
+            {
+                g_config.logging.pending_warnings.emplace_back(
+                    "xefg config_warn reason=model_invalid raw=" + narrow(xmod_buf) + " fallback=default");
+                g_config.xefg_model.clear();
+            }
+
+            g_config.xefg_clean_ui =
+                GetPrivateProfileIntW(L"Dx11FsrBridge", L"XeFgCleanUi", 0, config_path.c_str()) != 0;
+            g_config.xefg_sharp =
+                GetPrivateProfileIntW(L"Dx11FsrBridge", L"XeFgSharp", 1, config_path.c_str()) != 0;
+
+            wchar_t xtwk_buf[256] {};
+            const DWORD xtwk_len = GetPrivateProfileStringW(
+                L"Dx11FsrBridge", L"XeFgTweaks", L"", xtwk_buf,
+                static_cast<DWORD>(std::size(xtwk_buf)), config_path.c_str());
+            if (static_cast<std::size_t>(xtwk_len) >= std::size(xtwk_buf) - 1u)
+            {
+                g_config.logging.pending_warnings.emplace_back(
+                    "xefg config_warn reason=tweaks_truncated fallback=default");
+                g_config.xefg_tweaks.clear();
+            }
+            else
+            {
+                g_config.xefg_tweaks = narrow(xtwk_buf);
+            }
+
+            g_config.xefg_async_compute =
+                GetPrivateProfileIntW(L"Dx11FsrBridge", L"XeFgAsyncCompute", 1, config_path.c_str()) != 0;
+
+            wchar_t xdil_buf[32] {};
+            const DWORD xdil_len = GetPrivateProfileStringW(
+                L"Dx11FsrBridge", L"XeFgDilateMv", L"0", xdil_buf,
+                static_cast<DWORD>(std::size(xdil_buf)), config_path.c_str());
+            const bool xdil_trunc = static_cast<std::size_t>(xdil_len) >= std::size(xdil_buf) - 1u;
+            const ngx_dlssg::DilateMvParseResult xdil_parsed = ngx_dlssg::parse_dilate_mv(
+                xdil_buf, static_cast<std::size_t>(xdil_len), std::size(xdil_buf));
+            if (xdil_trunc || xdil_parsed.invalid)
+            {
+                g_config.logging.pending_warnings.emplace_back(
+                    "xefg config_warn reason=dilate_mv_invalid raw=" + narrow(xdil_buf) + " fallback=0");
+                g_config.xefg_dilate_mv = { ngx_dlssg::DilateMvMode::Off, 0u };
+            }
+            else
+            {
+                g_config.xefg_dilate_mv = { xdil_parsed.mode, xdil_parsed.manual_radius };
+            }
         }
     }
     // 2026-12-20（Phase 2B 真 4K HUD-less 抓帧）：仅在 native 帧生成时生效；1（默认）= 开启，0 = 关闭。
@@ -3189,11 +3379,12 @@ void load_config()
                     dlssg_parsed = legacy_parsed;
                     bool fb_fg_adopted = false;
                     if (fb_frame_gen_key_missing &&
-                        g_config.fb_frame_gen_backend != BackendPref::Native)
+                        g_config.fb_frame_gen_backend != FgBackendPref::Native &&
+                        g_config.fb_frame_gen_backend != FgBackendPref::XeFg)
                     {
                         g_config.fb_frame_gen = true;
-                        if (g_config.fb_frame_gen_backend == BackendPref::Auto)
-                            g_config.fb_frame_gen_backend = BackendPref::Ngx;
+                        if (g_config.fb_frame_gen_backend == FgBackendPref::Auto)
+                            g_config.fb_frame_gen_backend = FgBackendPref::Ngx;
                         fb_fg_adopted = true;
                     }
                     g_config.logging.pending_warnings.emplace_back(
@@ -3241,10 +3432,31 @@ void load_config()
             ngx_dlssg::set_render_preset(g_config.ngx_dlssg_render_preset);
 #endif
         }
-        // 必须在旧键迁移之后计算，确保迁移生效时同步开启共享输入与 DLSS-G 初始模式。
+        // 必须在旧键迁移之后计算，确保迁移生效时同步开启共享输入与 DLSS-G / XeFG 初始模式。
         const bool read_dlssg_cb_active =
-            g_config.fb_frame_gen && g_config.fb_frame_gen_backend != BackendPref::Native;
+            g_config.fb_frame_gen && g_config.fb_frame_gen_backend != FgBackendPref::Native;
 #if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+        const bool use_xefg = g_config.fb_frame_gen &&
+                              g_config.fb_frame_gen_backend == FgBackendPref::XeFg;
+        ngx_dlssg::set_xefg_mode(use_xefg);
+        if (use_xefg)
+        {
+            xefg_native::Config xcfg {};
+            xcfg.dll_dir = g_config.xefg_dll_dir;
+            xcfg.backend = static_cast<xefg_native::BackendMode>(std::clamp(g_config.xefg_backend_idx, 0, 4));
+            xcfg.wmma_layout = g_config.xefg_wmma_layout;
+            xcfg.model = g_config.xefg_model;
+            xcfg.clean_ui = g_config.xefg_clean_ui;
+            xcfg.sharp = g_config.xefg_sharp;
+            xcfg.tweaks = g_config.xefg_tweaks;
+            xcfg.async_compute = g_config.xefg_async_compute;
+            xcfg.low_latency_enabled = (g_config.fb_low_latency != ngx_reflex::Mode::Off);
+            xcfg.low_latency_boost = (g_config.fb_low_latency == ngx_reflex::Mode::Boost);
+            xcfg.low_latency_backend = static_cast<int>(g_config.fb_low_latency_backend);
+            xcfg.antilag2_max_fps = g_config.ffx_antilag2_max_fps;
+            xcfg.dynamic_target_fps = g_config.xefg_dynamic_target_fps;
+            ngx_dlssg::set_xefg_config(xcfg);
+        }
         ngx::set_dlssg_shared_input(read_dlssg_cb_active);
         ngx_dlssg::MfgConfig mfg_cfg {};
         if (!read_dlssg_cb_active)
@@ -3252,6 +3464,22 @@ void load_config()
             mfg_cfg.mode = ngx_dlssg::Mode::Off;
             mfg_cfg.num_frames_to_generate = 1u;
             mfg_cfg.dynamic_target_fps = 0u;
+        }
+        else if (use_xefg)
+        {
+            if (g_config.xefg_mode_idx == 5)
+            {
+                mfg_cfg.mode = ngx_dlssg::Mode::Dynamic;
+                mfg_cfg.num_frames_to_generate = 1u;
+                mfg_cfg.dynamic_target_fps = g_config.xefg_dynamic_target_fps;
+            }
+            else
+            {
+                mfg_cfg.mode = ngx_dlssg::Mode::On;
+                mfg_cfg.num_frames_to_generate =
+                    static_cast<std::uint32_t>(std::clamp(g_config.xefg_mode_idx, 0, 4) + 1);
+                mfg_cfg.dynamic_target_fps = 0u;
+            }
         }
         else
         {
@@ -3263,6 +3491,12 @@ void load_config()
         ngx_dlssg::set_reflex_boost(g_config.fb_low_latency == ngx_reflex::Mode::Boost);
         // 2026-12-26（DLSS-G 专属深度+运动矢量同步膨胀）：RELEASE 分支读取 NgxDlssgDilateMv，
         // auto=按 render_h/360 自适应（默认，4K->6），0/off=关，1..16=手动像素半径；非法回退 auto 并告警。
+        // 2026-12-28（原生 XeFG 后端）：XeFG 模式改由 XeFgDilateMv 控制（默认 0 关，省去 2~3 FPS 膨胀开销）。
+        if (use_xefg)
+        {
+            ngx_dlssg::set_dilate_mv_config(g_config.xefg_dilate_mv);
+        }
+        else
         {
             wchar_t dilate_buf[32] {};
             const DWORD dilate_len = GetPrivateProfileStringW(
@@ -3291,7 +3525,9 @@ void load_config()
         // 2026-12-20（Stage B，SDS §3.4）：NGX ON 但 DLSS-G 未编入：on 仅告警并保持关闭，
         // 不引用任何 ngx_dlssg:: 运行期符号（避免 LNK2019 与空转共享纹理）。
         ngx::set_dlssg_shared_input(false);
-        if (g_config.fb_frame_gen && g_config.fb_frame_gen_backend == BackendPref::Ngx)
+        if (g_config.fb_frame_gen &&
+            (g_config.fb_frame_gen_backend == FgBackendPref::Ngx ||
+             g_config.fb_frame_gen_backend == FgBackendPref::XeFg))
         {
             g_config.logging.pending_warnings.emplace_back(
                 "ngx_dlssg config_warn reason=dlssg_not_compiled");
@@ -3323,6 +3559,13 @@ void load_config()
     {
         g_config.logging.pending_warnings.emplace_back(
             "low_latency config_warn reason=ngx_not_compiled");
+    }
+    if (g_config.fb_frame_gen &&
+        (g_config.fb_frame_gen_backend == FgBackendPref::Ngx ||
+         g_config.fb_frame_gen_backend == FgBackendPref::XeFg))
+    {
+        g_config.logging.pending_warnings.emplace_back(
+            "framegen config_warn reason=ngx_not_compiled fallback=ffx_fg");
     }
 #endif
     ffx::set_auto_exposure(g_config.ffx_auto_exposure);
@@ -4485,7 +4728,7 @@ void install_exit_process_hook()
     if (g_exit_process_hook_installed.load(std::memory_order_acquire))
         return;
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
-    if (!g_config.fb_frame_gen || g_config.fb_frame_gen_backend == BackendPref::Native)
+    if (!g_config.fb_frame_gen || g_config.fb_frame_gen_backend == FgBackendPref::Native)
         return;
 #else
     return;
@@ -6817,6 +7060,12 @@ ngx_reflex::ConflictProbe optiscaler_reflex_conflict_probe()
     probe.streamline_present =
         GetModuleHandleW(L"sl.dlss_g.dll") != nullptr ||
         GetModuleHandleW(L"sl.reflex.dll") != nullptr;
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    // 仅在原生 XeFG 实际建链并存在存活交换链代理时才阻断 NgxReflex 武装，
+    // 避免 XeFG 建链失败回落 FFX FG 时并发线程误锁存 g_yielded。
+    if (ngx_dlssg::is_xefg_mode() && xefg_native::is_swapchain_active())
+        probe.streamline_present = true;
+#endif
     return probe;
 }
 #endif
@@ -6967,7 +7216,7 @@ ngx_dlssg::PrecheckInput ngx_dlssg_conflict_probe()
     // 探测不到 DLSS-G 输入、无法切到 DLSSG/Nukems/NvngxFG）。
     // 2026-12-27：无 OptiScaler 时若显式指定 FbFrameGenBackend=ngx，同样放行 backend_is_ngx
     // （如 FbUpscaleBackend=native + FbFrameGenBackend=ngx）；非 NVIDIA 仍由预检拒绝并回落 FFX FG。
-    if (in.enabled && g_config.fb_frame_gen_backend == BackendPref::Ngx)
+    if (in.enabled && g_config.fb_frame_gen_backend == FgBackendPref::Ngx)
         in.backend_is_ngx = true;
     if (GetModuleHandleW(L"OptiScaler.dll") != nullptr && in.enabled)
     {
@@ -10972,6 +11221,13 @@ void install_context_hooks(ID3D11DeviceContext *context)
     osd_cfg.ngx_dlssg_mode = g_config.ngx_dlssg_mode_idx;
     osd_cfg.ngx_dlssg_dynamic_target_fps = static_cast<int>(g_config.ngx_dlssg_dynamic_target_fps);
     osd_cfg.ngx_dlssg_render_preset = g_config.ngx_dlssg_render_preset;
+    osd_cfg.xefg_mode = g_config.xefg_mode_idx;
+    osd_cfg.xefg_dynamic_target_fps = static_cast<int>(g_config.xefg_dynamic_target_fps);
+    osd_cfg.xefg_backend = g_config.xefg_backend_idx;
+    osd_cfg.xefg_model = bridge_osd_logic::xefg_model_str_to_idx(g_config.xefg_model);
+    osd_cfg.xefg_clean_ui = g_config.xefg_clean_ui;
+    osd_cfg.xefg_sharp = g_config.xefg_sharp;
+    osd_cfg.xefg_async_compute = g_config.xefg_async_compute;
     osd_cfg.ffx_frame_gen_hudless = g_config.ffx_frame_gen_hudless;
     osd_cfg.fb_low_latency = static_cast<int>(g_config.fb_low_latency);
     osd_cfg.fb_low_latency_backend = static_cast<int>(g_config.fb_low_latency_backend);
@@ -11005,6 +11261,11 @@ void install_context_hooks(ID3D11DeviceContext *context)
         out.ngx_compiled = true;
 #else
         out.ngx_compiled = false;
+#endif
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+        out.dlssg_compiled = true;
+#else
+        out.dlssg_compiled = false;
 #endif
         out.backend_label = (bk == ffx::BackendKind::Ngx) ? "NGX (DLSS)" : "FFX (FSR)";
         out.version_label = ffx::selected_version_name();
@@ -11040,7 +11301,24 @@ void install_context_hooks(ID3D11DeviceContext *context)
         out.fg_hot_toggleable = ffx_fg_ready || sl_fg_ready;
         out.fg_startup_failed = g_config.fb_frame_gen && !ffx_fg_ready && !sl_fg_ready;
         out.fg_is_streamline = sl_fg_ready;
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+        const bool sl_fg_is_xefg = sl_fg_ready && ngx_dlssg::is_xefg_mode();
+        out.fg_is_xefg = sl_fg_is_xefg;
+        if (sl_fg_is_xefg)
+        {
+            out.xefg_mode_label = ngx_dlssg::xefg_active_mode_label();
+            out.fg_label = out.xefg_mode_label.empty()
+                               ? "XeFG"
+                               : ("XeFG (" + out.xefg_mode_label + ")");
+        }
+        else
+        {
+            out.fg_label = sl_fg_ready ? "DLSS-G" : (ffx_fg_ready ? "FSR-FG" : ((bk == ffx::BackendKind::Ngx) ? "DLSS-G" : "FSR-FG"));
+        }
+#else
+        out.fg_is_xefg = false;
         out.fg_label = sl_fg_ready ? "DLSS-G" : (ffx_fg_ready ? "FSR-FG" : ((bk == ffx::BackendKind::Ngx) ? "DLSS-G" : "FSR-FG"));
+#endif
         out.reflex_boost_hot_toggleable = false;
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
         // 2026-12-28（OSD 按真实能力展示 DLSS-G 倍率）：拷贝 slDLSSGGetState 探测结果；
@@ -11050,7 +11328,26 @@ void install_context_hooks(ID3D11DeviceContext *context)
             out.dlssg_max_gen = mfg_caps.probed ? static_cast<int>(mfg_caps.max_frames_to_generate) : 0;
             out.dlssg_dynamic_supported = mfg_caps.probed && mfg_caps.dynamic_mfg_supported;
         }
-        if (sl_fg_ready)
+        if (sl_fg_is_xefg)
+        {
+            const int xefg_ll = ngx_dlssg::xefg_active_low_latency_kind();
+            if (xefg_ll == 2)
+            {
+                out.reflex_boost_hot_toggleable = true;
+                out.low_latency_label = ngx_dlssg::xefg_is_reflex_boost_active()
+                                            ? "NVIDIA Reflex (Boost)"
+                                            : "NVIDIA Reflex (On)";
+            }
+            else if (xefg_ll == 1)
+            {
+                out.low_latency_label = "AMD Anti-Lag 2";
+            }
+            else
+            {
+                out.low_latency_label = "off";
+            }
+        }
+        else if (sl_fg_ready)
         {
             // 2026-12-26：NGX 帧生成（Streamline DLSS-G）启动时自动启用 Reflex，支持运行期 On/Boost 热切；
             // FFX 帧生成不自动启动低延迟，仍由 FbLowLatency 开关独立控制。
@@ -11213,9 +11510,13 @@ void install_context_hooks(ID3D11DeviceContext *context)
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
         if (d3d12_proxy::is_streamline_swapchain_ready())
         {
-            // 2026-12-26：FFX / NGX 双超分后端均已接入 DLSS-G 池快照，不再因超分后端不同而暂停 DLSS-G。
+            // 2026-12-26：FFX / NGX 双超分后端均已接入 DLSS-G / XeFG 池快照，不再因超分后端不同而暂停。
             if (ngx_dlssg::is_upscaler_paused())
                 ngx_dlssg::set_upscaler_paused(false);
+            const bool is_xefg = ngx_dlssg::is_xefg_mode();
+            const int cur_mode_idx = is_xefg ? c.xefg_mode : c.ngx_dlssg_mode;
+            const int cur_dyn_fps = bridge_osd_logic::effective_ngx_dlssg_dynamic_fps(
+                cur_mode_idx, is_xefg ? c.xefg_dynamic_target_fps : c.ngx_dlssg_dynamic_target_fps);
             const bool want_dlssg_en = c.fb_frame_gen;
             static bool s_dlssg_inited = false;
             static bool s_last_dlssg_en = false;
@@ -11225,18 +11526,19 @@ void install_context_hooks(ID3D11DeviceContext *context)
             {
                 s_dlssg_inited = true;
                 s_last_dlssg_en = g_config.fb_frame_gen;
-                s_last_dlssg_mode = g_config.ngx_dlssg_mode_idx;
-                s_last_dlssg_dyn_fps = static_cast<int>(g_config.ngx_dlssg_dynamic_target_fps);
+                s_last_dlssg_mode = is_xefg ? g_config.xefg_mode_idx : g_config.ngx_dlssg_mode_idx;
+                s_last_dlssg_dyn_fps = static_cast<int>(
+                    is_xefg ? g_config.xefg_dynamic_target_fps : g_config.ngx_dlssg_dynamic_target_fps);
             }
             // 仅在启停状态、倍率或 dynamic 目标帧率发生变化时下发，避免切回原超分时误触发自恢复。
             if (want_dlssg_en != s_last_dlssg_en ||
-                (want_dlssg_en && c.ngx_dlssg_mode != s_last_dlssg_mode) ||
-                (want_dlssg_en && c.ngx_dlssg_mode == 5 &&
-                 c.ngx_dlssg_dynamic_target_fps != s_last_dlssg_dyn_fps))
+                (want_dlssg_en && cur_mode_idx != s_last_dlssg_mode) ||
+                (want_dlssg_en && cur_mode_idx == 5 &&
+                 cur_dyn_fps != s_last_dlssg_dyn_fps))
             {
                 s_last_dlssg_en = want_dlssg_en;
-                s_last_dlssg_mode = c.ngx_dlssg_mode;
-                s_last_dlssg_dyn_fps = c.ngx_dlssg_dynamic_target_fps;
+                s_last_dlssg_mode = cur_mode_idx;
+                s_last_dlssg_dyn_fps = cur_dyn_fps;
                 ngx_dlssg::MfgConfig mfg {};
                 if (!want_dlssg_en)
                 {
@@ -11244,25 +11546,25 @@ void install_context_hooks(ID3D11DeviceContext *context)
                     mfg.num_frames_to_generate = 1u;
                     mfg.dynamic_target_fps = 0u;
                 }
-                else if (c.ngx_dlssg_mode == 5)
+                else if (cur_mode_idx == 5)
                 {
                     mfg.mode = ngx_dlssg::Mode::Dynamic;
                     mfg.num_frames_to_generate = 1u;
                     mfg.dynamic_target_fps = static_cast<std::uint32_t>(
                         bridge_osd_logic::effective_ngx_dlssg_dynamic_fps(
-                            c.ngx_dlssg_mode, c.ngx_dlssg_dynamic_target_fps));
+                            cur_mode_idx, cur_dyn_fps));
                 }
                 else
                 {
                     mfg.mode = ngx_dlssg::Mode::On;
                     mfg.num_frames_to_generate =
-                        static_cast<std::uint32_t>(std::clamp(c.ngx_dlssg_mode, 0, 4) + 1);
+                        static_cast<std::uint32_t>(std::clamp(cur_mode_idx, 0, 4) + 1);
                     mfg.dynamic_target_fps = 0u;
                 }
                 ngx_dlssg::set_mfg_config(mfg);
-                LOG_INFO(blog::cat::core, "bridge_osd live_dlssg enabled=" +
+                LOG_INFO(blog::cat::core, std::string(is_xefg ? "bridge_osd live_xefg enabled=" : "bridge_osd live_dlssg enabled=") +
                                               std::to_string(want_dlssg_en ? 1 : 0) +
-                                              " mode_idx=" + std::to_string(c.ngx_dlssg_mode) +
+                                              " mode_idx=" + std::to_string(cur_mode_idx) +
                                               " dyn_fps=" + std::to_string(mfg.dynamic_target_fps));
             }
         }
@@ -11281,10 +11583,18 @@ void install_context_hooks(ID3D11DeviceContext *context)
             LOG_INFO(blog::cat::core, "bridge_osd live_dlss_preset preset=" + std::to_string(clamped_preset));
         }
         // 2026-12-25（Reflex Boost 热切）：仅允许 On(1) ↔ Boost(2) 热切换，涉及 Off(0) 需重启；
-        // 2026-12-26：NGX 帧生成（Streamline DLSS-G）启动时自动启动 Reflex，允许直接热切 On/Boost。
-        const bool sl_reflex_ready =
+        // 2026-12-26：NGX 帧生成（Streamline DLSS-G）启动时自动启动 Reflex，允许直接热切 On/Boost；
+        // 原生 XeFG 仅在实际激活 NVIDIA Reflex（kind == 2）时允许热切，AMD Anti-Lag 2 / Off 不误触发。
+        const bool sl_sc_ready =
 #if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
             d3d12_proxy::is_streamline_swapchain_ready();
+#else
+            false;
+#endif
+        const bool sl_reflex_ready =
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+            sl_sc_ready &&
+            (!ngx_dlssg::is_xefg_mode() || ngx_dlssg::xefg_active_low_latency_kind() == 2);
 #else
             false;
 #endif
@@ -11295,7 +11605,7 @@ void install_context_hooks(ID3D11DeviceContext *context)
             const bool want_boost = (target_ll == ngx_reflex::Mode::Boost);
             const bool changed = (target_ll != g_config.fb_low_latency);
 #if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
-            if (d3d12_proxy::is_streamline_swapchain_ready())
+            if (sl_reflex_ready)
             {
                 if (changed)
                 {
@@ -11305,7 +11615,7 @@ void install_context_hooks(ID3D11DeviceContext *context)
                                                   std::to_string(want_boost ? 1 : 0));
                 }
             }
-            else
+            else if (!sl_sc_ready)
 #endif
             {
                 // 2026-12-25（复审修复）：若此前 SetSleepMode 失败回滚，真实生效态与目标不一致时也允许再次应用重试。
@@ -11340,6 +11650,10 @@ void install_context_hooks(ID3D11DeviceContext *context)
 #endif
         g_config.fb_motion_scale = std::clamp(c.fb_motion_scale, 0.0f, 4.0f);
         g_config.ffx_antilag2_max_fps = amd_antilag2::clamp_max_fps(c.ffx_antilag2_max_fps);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+        if (ngx_dlssg::is_xefg_mode())
+            ngx_dlssg::set_xefg_antilag2_max_fps(g_config.ffx_antilag2_max_fps);
+#endif
         g_config.log_level = c.log_level;
         const blog::Level lv = (c.log_level <= 0) ? blog::Level::Off
                              : (c.log_level == 1 ? blog::Level::Error
@@ -13220,11 +13534,15 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             // 供下方帧生成后端路由判断。
             route_from_d3d11_device(d11_dev);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
-            if (fg_wants_ngx())
+            if (fg_wants_dlssg_or_xefg())
             {
                 dlssg_streamline_allowed = ngx_dlssg::precheck_allow();
                 if (!dlssg_streamline_allowed)
+                {
                     ngx::set_dlssg_shared_input(false);
+                    if (fg_wants_xefg())
+                        ngx_dlssg::set_xefg_mode(false);
+                }
             }
             else
             {
@@ -13233,15 +13551,17 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
 #endif
             // 2026-12-26（恢复不支持后端自动回落 FFX FSR FG）：
             //   1) 显式/自动选 native 时走 FFX FG（兼容 FFX 与 NGX 超分后端）；
-            //   2) 请求 NGX 帧生成但预检未放行（如无 OptiScaler 的非 DLSS-G 显卡或缺少 Streamline 运行时）时，
+            //   2) 请求 NGX 或 XeFG 帧生成但预检未放行（如不支持或缺少运行时 DLL）时，
             //      自动回落到 FFX FSR FG，确保帧生成始终可用且 OptiScaler 可识别后端。
             const bool reshade_present =
                 detect_reshade_for_factory_hook(original_create_swap_chain_for_hwnd);
-            bool want_fg =
-                g_config.fb_frame_gen && !dlssg_streamline_allowed &&
-                (fg_wants_native() || fg_wants_ngx());
-            if (fg_wants_ngx() && !dlssg_streamline_allowed)
-                LOG_INFO(blog::cat::core, "ngx_dlssg fallback=ffx_fg reason=precheck_denied");
+            bool want_fg = g_config.fb_frame_gen && !dlssg_streamline_allowed;
+            if (want_fg && g_config.fb_frame_gen_backend == FgBackendPref::XeFg)
+                LOG_INFO(blog::cat::core, "xefg_fg fallback=ffx_fg reason=" +
+                                              std::string(fg_wants_xefg() ? "precheck_denied" : "not_compiled"));
+            else if (want_fg && (g_config.fb_frame_gen_backend == FgBackendPref::Ngx || fg_wants_ngx()))
+                LOG_INFO(blog::cat::core, "ngx_dlssg fallback=ffx_fg reason=" +
+                                              std::string(fg_wants_ngx() ? "precheck_denied" : "not_compiled"));
             const bool opti_fsrfg_input = want_fg && optiscaler_fg_input_is_fsrfg();
             cb.enable_frame_gen = want_fg;
             cb.enable_hudless = want_fg && g_config.ffx_frame_gen_hudless;
@@ -13253,7 +13573,9 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             // 若已由 Streamline DLSS-G 接管（dlssg_streamline_allowed）则不再启用 Anti-Lag 2。
             cb.enable_antilag2 = low_latency_uses_antilag2() && !dlssg_streamline_allowed;
             cb.antilag2_max_fps = g_config.ffx_antilag2_max_fps;
-            cb.bypass_reshade_d3d12 = (!dlssg_streamline_allowed && reshade_present);
+            // 2026-12-28（原生 XeFG 后端）：原生内置 XeFG 同样绕过 ReShade D3D12（改由外层 D3D11 包装 ReShade），
+            // 彻底消除 RenoDX 对 XeFG/FSR4 D3D12 Compute PSO 报错刷屏并完整恢复 RenoDX HDR。
+            cb.bypass_reshade_d3d12 = ((!dlssg_streamline_allowed || fg_wants_xefg()) && reshade_present);
             if (opti_fsrfg_input)
                 LOG_INFO(blog::cat::core, "d3d12_proxy_fg optiscaler_fsrfg_input=1 ui_sep=0 mode=hudless_color");
             cb.fg_dll_dir = g_module_dir.wstring();
@@ -13370,6 +13692,12 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                     return ngx_dlssg::query_inputs_completion_fence(out_fence, out_value);
                 };
 
+                // 2026-12-29（Reflex 退让时序修复）：仅当桥侧 NgxReflex 已在先前交换链上武装时提前退让，
+                // 避免覆盖后续 nv_reflex.init() 激活的低延迟态；未武装时由 optiscaler_reflex_conflict_probe()
+                // 阻断武装，从而在 XeFG 建链失败回落 FFX FG 时不误伤回落后的 Reflex。
+                if (fg_wants_xefg() && ngx_reflex::is_armed())
+                    ngx_reflex::set_yielded();
+
                 d3d12_proxy::CreateResult res {};
                 HRESULT proxy_hr = E_FAIL;
                 {
@@ -13394,11 +13722,29 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                         res.d12_device->Release();
                         res.d12_device = nullptr;
                     }
-                    *swapchain = res.proxy_swapchain;
+                    IDXGISwapChain1 *out_sc = res.proxy_swapchain;
+                    if (reshade_present && fg_wants_xefg())
+                    {
+                        IDXGISwapChain1 *wrapped_sc = try_wrap_proxy_with_reshade(
+                            factory,
+                            original_create_swap_chain_for_hwnd,
+                            res.raw_dxgi_create_sc_for_hwnd,
+                            device,
+                            hwnd,
+                            desc,
+                            fullscreen_desc,
+                            restrict_to_output,
+                            res.proxy_swapchain);
+                        if (wrapped_sc != nullptr)
+                            out_sc = wrapped_sc;
+                    }
+                    *swapchain = out_sc;
                     set_output_size(desc->Width, desc->Height,
                                     "CreateSwapChainForHwnd(D3D12Proxy)");
                     LOG_INFO(blog::cat::core,
-                             "hooked CreateSwapChainForHwnd d3d12_proxy=1 streamline=1 ngx12_route=" +
+                             "hooked CreateSwapChainForHwnd d3d12_proxy=1 streamline=1 xefg=" +
+                                 std::string(fg_wants_xefg() ? "1" : "0") +
+                                 " ngx12_route=" +
                                  std::string(route_ngx12 ? "d12_opti" : "d11_direct") +
                                  " size=" + std::to_string(desc->Width) + "x" +
                                  std::to_string(desc->Height));
@@ -13411,6 +13757,8 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                         res.d12_device->Release();
                         res.d12_device = nullptr;
                     }
+                    if (fg_wants_xefg())
+                        ngx_dlssg::reset_xefg_on_fallback();
                     LOG_WARN(blog::cat::core,
                              "d3d12_swapchain_proxy failed hr=" +
                                  hex64(static_cast<std::uint32_t>(proxy_hr)) +
@@ -14510,7 +14858,7 @@ void initialize()
         const bool dlssg_camera_wanted_pre = g_config.fb_frame_gen ||
             g_config.fb_upscale
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
-            || fg_wants_ngx()
+            || fg_wants_dlssg_or_xefg()
 #endif
             ;
         if (dlssg_camera_wanted_pre && hook_cfg.camera_rva != 0u && hook_cfg.projection_setter_rva != 0u)
@@ -14627,7 +14975,7 @@ void initialize()
         bool dlssg_camera_wanted = g_config.fb_frame_gen ||
             g_config.fb_upscale;
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
-        dlssg_camera_wanted = dlssg_camera_wanted || fg_wants_ngx();
+        dlssg_camera_wanted = dlssg_camera_wanted || fg_wants_dlssg_or_xefg();
 #endif
         if (dlssg_camera_wanted)
         {
@@ -14820,6 +15168,7 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
             ngx12::detach_on_process_exit();
 #endif
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+            xefg_native::detach_on_process_exit();
             ngx_dlssg::shutdown();
 #endif
             volumetric_cloud_unlock::uninstall();

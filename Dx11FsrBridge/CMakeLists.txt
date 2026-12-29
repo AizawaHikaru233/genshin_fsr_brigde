@@ -250,11 +250,14 @@ endif()
 # 编译 NgxDlssG.cpp（动态 LoadLibrary 绑定，不链接任何 Streamline .lib）；头缺失只 STATUS 降级。
 if(DX11FSRBRIDGE_ENABLE_NGX AND DX11FSRBRIDGE_ENABLE_DLSSG)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/streamline/sl.h")
-        target_sources(Dx11FsrBridge PRIVATE NgxDlssG.cpp)
+        target_sources(Dx11FsrBridge PRIVATE
+            NgxDlssG.cpp
+            XeFg/XeFgNative.cpp
+            XeFg/XeFgSwapChain.cpp)
         target_include_directories(Dx11FsrBridge PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/third_party/streamline")
         target_compile_definitions(Dx11FsrBridge PRIVATE DX11FSRBRIDGE_ENABLE_DLSSG=1)
-        message(STATUS "Dx11FsrBridge: NGX DLSS-G 运行期参与编译（DX11FSRBRIDGE_ENABLE_DLSSG=1）")
+        message(STATUS "Dx11FsrBridge: NGX DLSS-G + 原生 XeFG 运行期参与编译（DX11FSRBRIDGE_ENABLE_DLSSG=1）")
     else()
         message(STATUS "Streamline headers not found (Dx11FsrBridge/third_party/streamline/sl.h); "
                        "building without NGX DLSS-G runtime. Restore them with "
@@ -528,6 +531,14 @@ add_executable(NgxDlssGTest
 fsrbridge_configure_test(NgxDlssGTest)
 target_include_directories(NgxDlssGTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME NgxDlssGTest COMMAND NgxDlssGTest)
+
+# ---- XeFgNativeTest：原生内置 XeFG 配置解析、显卡架构分类、NGX 参数表与 OSD 差量单测 ----
+add_executable(XeFgNativeTest
+    XeFgNativeTest.cpp
+)
+fsrbridge_configure_test(XeFgNativeTest)
+target_include_directories(XeFgNativeTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME XeFgNativeTest COMMAND XeFgNativeTest)
 
 # ---- Ngx12BackendTest：D3D12 NGX 超分后端纯逻辑层单测（2026-12-20）----
 # 与 NgxDlssGTest 同性质：Ngx12Backend.h 纯逻辑段只依赖标准 C++ 头（零 D3D / Win32 / NGX /
