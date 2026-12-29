@@ -202,6 +202,9 @@ public:
         IAmdExtAntiLagApi *api_to_release = nullptr;
         {
             std::lock_guard<std::mutex> lk(m_mtx);
+            // 锁外排空期间若有另一线程已完成新会话 init()，当前旧 shutdown() 不得误拆新会话状态。
+            if (m_api_active.load(std::memory_order_acquire))
+                return;
             // Dekker 协议下 m_api_active=false (seq_cst) 后 drain_in_flight()==true 已保证无线程处于驱动调用体中，
             // 不再二次读 m_in_flight 以免瞬态试探加减误判跳过 Release()。
             if (drained && m_api)
@@ -598,11 +601,9 @@ public:
 
     void shutdown() noexcept
     {
-        // 先关闭全部原子门控并在锁外排空在途调用，避免持 m_mtx 期间 Sleep(1)。
+        // 先关闭主原子门控并在锁外排空在途调用，避免持 m_mtx 期间 Sleep(1)；
+        // 其余原子状态统一在 m_mtx 锁内复查后清理，防锁外被抢占后覆盖新 init() 会话状态。
         m_active_atomic.store(false, std::memory_order_seq_cst);
-        m_sleep_enabled_atomic.store(false, std::memory_order_release);
-        m_boost_atomic.store(false, std::memory_order_release);
-        m_marker_fn_atomic.store(nullptr, std::memory_order_release);
         const bool drained = drain_in_flight();
 
         IUnknown *dev_to_release = nullptr;
@@ -614,6 +615,9 @@ public:
 
         {
             std::lock_guard<std::mutex> lk(m_mtx);
+            // 锁外排空期间若有另一线程已完成新会话 init()，当前旧 shutdown() 不得误清/卸载新会话状态。
+            if (m_active_atomic.load(std::memory_order_acquire))
+                return;
             // Dekker 协议下 m_active_atomic=false (seq_cst) 后 drain_in_flight()==true 已保证无线程处于驱动调用体中，
             // 不再二次读 m_in_flight 以免瞬态试探加减误判跳过释放/卸载。
             if (!drained)
@@ -675,7 +679,8 @@ public:
     }
     bool is_boost() const noexcept
     {
-        return m_boost_atomic.load(std::memory_order_acquire);
+        return m_active_atomic.load(std::memory_order_acquire) &&
+               m_boost_atomic.load(std::memory_order_acquire);
     }
 
 private:

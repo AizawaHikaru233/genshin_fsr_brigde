@@ -364,15 +364,16 @@ XeFgSwapChainProxy::~XeFgSwapChainProxy()
         return;
     }
 
-    // 此时 m_alive_count 已归零（后台线程已彻底退出 PresentThreadMain），安全收尾 GPU 与 COM 资源。
-    ShutdownAndDrain();
+    // 此时 m_alive_count 已归零（后台线程已彻底退出 PresentThreadMain 并置 m_worker_running = false）。
+    // 若由 worker 线程自身触发 delete this，先关闭并清零自身线程句柄，确保随后 ShutdownAndDrain() 中
+    // StopPresentThread() 见到 !m_worker_running && !m_worker_handle 返回 true，正常执行 WaitGpuIdle()。
     if (m_worker_handle && m_worker_thread_id != 0u && GetCurrentThreadId() == m_worker_thread_id)
     {
-        // worker 线程自身触发 delete this 时 StopPresentThread 拒绝自等，此处安全关闭自身线程句柄防泄漏。
         CloseHandle(m_worker_handle);
         m_worker_handle = nullptr;
         m_worker_thread_id = 0u;
     }
+    ShutdownAndDrain();
 
     {
         std::lock_guard<std::mutex> elk(m_eval_mtx);
@@ -975,15 +976,24 @@ bool XeFgSwapChainProxy::EnsureNgxFeature(const FrameInputSnapshot &snap, bool h
         NgxHandle *handle = nullptr;
         NgxResult res = kNgxResultFail;
         bool create_faulted = false;
+        bool can_create = false;
         std::uint64_t created_epoch = 0u;
         {
             std::lock_guard<std::mutex> nlk(m_shared->ngx_api_mtx);
-            if (!m_shared->ngx_ready.load(std::memory_order_acquire) ||
-                !m_shared->ngx.initialized || !m_shared->ngx.CreateFeature)
-                return false;
-            created_epoch = m_shared->ngx_epoch.load(std::memory_order_acquire);
-            res = ngx_create_feature_safe(
-                m_shared->ngx.CreateFeature, cl, kNgxFeatureFrameGeneration, &m_eval_params, &handle, &create_faulted);
+            can_create = m_shared->ngx_ready.load(std::memory_order_acquire) &&
+                         m_shared->ngx.initialized && (m_shared->ngx.CreateFeature != nullptr);
+            if (can_create)
+            {
+                created_epoch = m_shared->ngx_epoch.load(std::memory_order_acquire);
+                res = ngx_create_feature_safe(
+                    m_shared->ngx.CreateFeature, cl, kNgxFeatureFrameGeneration, &m_eval_params, &handle, &create_faulted);
+            }
+        }
+        if (!can_create)
+        {
+            // 在释放 ngx_api_mtx 后关闭已 Reset 的命令列表，防止 m_slots[0].list[0] 残留为 open 状态。
+            cl->Close();
+            return false;
         }
         if (create_faulted)
             res = kNgxResultFail;
@@ -3081,6 +3091,14 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
         return hr;
     }
 
+    // 非独立 Present 队列回退路径需在发布本帧外部围栏前先排空后台线程，
+    // 避免 DrainPresentThread() 清零刚发布的 last_inputs_fence_value。
+    if (!use_worker_thread)
+    {
+        if (!DrainPresentThread())
+            return DXGI_ERROR_DEVICE_HUNG;
+    }
+
     if (m_shared)
     {
         // Async Compute 快照拷贝路径上报 (m_d2c_fence, input_snapshot_d2c_fv)，D3D11 仅等待
@@ -3108,8 +3126,6 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
 
     if (!use_worker_thread)
     {
-        if (!DrainPresentThread())
-            return DXGI_ERROR_DEVICE_HUNG;
         const HRESULT hr = PresentPacketSyncInline(pkt);
         m_virtual_idx = (m_virtual_idx + 1u) % m_virtual_count;
         WaitVirtualBackBufferReady(m_virtual_idx);
