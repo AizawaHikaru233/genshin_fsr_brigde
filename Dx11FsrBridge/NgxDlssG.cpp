@@ -47,6 +47,7 @@
 #include "MvPrecisionUpgrade.h"
 #include "Ngx12Backend.h"
 #include "NgxBackend.h"
+#include "NgxDlssGDilateHlsl.h"
 // 2026-12-20（Stage B）：on_upscale_submit(const void *input, ...) 由桥主文件传入
 // &sdk_in（类型为 ffx::FrameInput）。FfxBackend.h 是既有头，仅用于读取 POD 字段
 // （jitter / 尺寸 / motion scale / 相机参数 / reset）。
@@ -679,6 +680,21 @@ std::uint32_t g_dilate_scratch_w = 0;
 std::uint32_t g_dilate_scratch_h = 0;
 bool g_dilate_hlsl_compile_failed = false;
 bool g_dilate_dev_failed = false;
+
+// 2026-12-29（§43 3a）：角色边缘自适应膨胀独立状态（与旧两遍及布料补深度完全隔离）。
+struct DilateRawSrvSlot
+{
+    ComPtr<ID3D11Texture2D> tex;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    DXGI_FORMAT srv_fmt = DXGI_FORMAT_UNKNOWN;
+    std::uint64_t tick = 0;
+};
+ComPtr<ID3D11ComputeShader> g_dilate_mv_3a_cs;
+ComPtr<ID3D11Buffer> g_dilate_mv_3a_cb;
+DilateRawSrvSlot g_dilate_raw_motion_srvs[4];
+std::uint64_t g_dilate_raw_tick = 0;
+bool g_dilate_3a_hlsl_compile_failed = false; // 进程级，不因设备切换复位
+bool g_dilate_3a_dev_failed = false;          // 设备级，随设备切换/缓存失效复位
 
 // 2026-12-23（DLSS-G 无深度半透明布料/丝带前景深度补全，方向 A）：
 // 复用的既有 g_flip_mutex 保护（不新增锁，锁纪律同上）。
@@ -3522,6 +3538,10 @@ struct DilateMvCacheDetached
     ComPtr<ID3D11Texture2D> scratch_tex;
     ComPtr<ID3D11ShaderResourceView> scratch_srv;
     ComPtr<ID3D11UnorderedAccessView> scratch_uav;
+    ComPtr<ID3D11ComputeShader> cs_3a;
+    ComPtr<ID3D11Buffer> cb_3a;
+    ComPtr<ID3D11Texture2D> raw_motion_tex[4];
+    ComPtr<ID3D11ShaderResourceView> raw_motion_srv[4];
 
     void detach_all() noexcept
     {
@@ -3536,6 +3556,13 @@ struct DilateMvCacheDetached
         (void)scratch_tex.Detach();
         (void)scratch_srv.Detach();
         (void)scratch_uav.Detach();
+        (void)cs_3a.Detach();
+        (void)cb_3a.Detach();
+        for (int i = 0; i < 4; ++i)
+        {
+            (void)raw_motion_tex[i].Detach();
+            (void)raw_motion_srv[i].Detach();
+        }
     }
 };
 
@@ -3554,6 +3581,16 @@ void detach_dilate_mv_cache_locked(DilateMvCacheDetached &out) noexcept
     out.scratch_uav.Attach(g_dilate_scratch_uav.Detach());
     g_dilate_scratch_w = 0;
     g_dilate_scratch_h = 0;
+    out.cs_3a.Attach(g_dilate_mv_3a_cs.Detach());
+    out.cb_3a.Attach(g_dilate_mv_3a_cb.Detach());
+    for (int i = 0; i < 4; ++i)
+    {
+        out.raw_motion_tex[i].Attach(g_dilate_raw_motion_srvs[i].tex.Detach());
+        out.raw_motion_srv[i].Attach(g_dilate_raw_motion_srvs[i].srv.Detach());
+        g_dilate_raw_motion_srvs[i].srv_fmt = DXGI_FORMAT_UNKNOWN;
+        g_dilate_raw_motion_srvs[i].tick = 0;
+    }
+    g_dilate_raw_tick = 0;
 }
 
 // 2026-12-23（DLSS-G 无深度半透明布料/丝带前景深度补全，方向 A）：公共清理容器。
@@ -3971,7 +4008,8 @@ bool dispatch_dequant_mv(ID3D11DeviceContext *ctx, ID3D11Device *dev,
     return true;
 }
 
-// 2026-12-26（DLSS-G 专属深度+运动矢量同步膨胀）：RAII 保存/恢复 t0..t1 / u0..u1 / b0 / CS。
+// 2026-12-26（DLSS-G 专属深度+运动矢量同步膨胀）：RAII 保存/恢复 t0..t2 / u0..u1 / b0 / CS。
+// 2026-12-29（§43 3a）：扩展至 3 个 SRV 槽（t2 为原始未翻转 motion），UAV 维持 2 槽。
 class DilateMvCsStateGuard
 {
 public:
@@ -3989,7 +4027,7 @@ public:
         ctx_ = ctx;
         prev_inst_count_ = D3D11_SHADER_MAX_INTERFACES;
         ctx_->CSGetShader(orig_cs_.GetAddressOf(), prev_inst_, &prev_inst_count_);
-        ctx_->CSGetShaderResources(0u, 2u, orig_srvs_);
+        ctx_->CSGetShaderResources(0u, 3u, orig_srvs_);
         ctx_->CSGetUnorderedAccessViews(0u, 2u, orig_uavs_);
         ctx_->CSGetConstantBuffers(0u, 1u, orig_cb_.GetAddressOf());
         if (prev_inst_count_ > D3D11_SHADER_MAX_INTERFACES)
@@ -3997,11 +4035,10 @@ public:
             if (g_exiting.load(std::memory_order_acquire))
             {
                 (void)orig_cs_.Detach();
-                for (UINT i = 0; i < 2u; ++i)
-                {
+                for (UINT i = 0; i < 3u; ++i)
                     orig_srvs_[i] = nullptr;
+                for (UINT i = 0; i < 2u; ++i)
                     orig_uavs_[i] = nullptr;
-                }
                 (void)orig_cb_.Detach();
                 for (UINT i = 0; i < D3D11_SHADER_MAX_INTERFACES; ++i)
                     prev_inst_[i] = nullptr;
@@ -4016,13 +4053,16 @@ public:
                         prev_inst_[i] = nullptr;
                     }
                 }
-                for (UINT i = 0; i < 2u; ++i)
+                for (UINT i = 0; i < 3u; ++i)
                 {
                     if (orig_srvs_[i] != nullptr)
                     {
                         orig_srvs_[i]->Release();
                         orig_srvs_[i] = nullptr;
                     }
+                }
+                for (UINT i = 0; i < 2u; ++i)
+                {
                     if (orig_uavs_[i] != nullptr)
                     {
                         orig_uavs_[i]->Release();
@@ -4046,11 +4086,10 @@ public:
         if (g_exiting.load(std::memory_order_acquire))
         {
             (void)orig_cs_.Detach();
-            for (UINT i = 0; i < 2u; ++i)
-            {
+            for (UINT i = 0; i < 3u; ++i)
                 orig_srvs_[i] = nullptr;
+            for (UINT i = 0; i < 2u; ++i)
                 orig_uavs_[i] = nullptr;
-            }
             (void)orig_cb_.Detach();
             for (UINT i = 0; i < prev_inst_count_ && i < D3D11_SHADER_MAX_INTERFACES; ++i)
                 prev_inst_[i] = nullptr;
@@ -4060,23 +4099,26 @@ public:
         }
         ID3D11UnorderedAccessView *null_uavs[2] = { nullptr, nullptr };
         ctx_->CSSetUnorderedAccessViews(0u, 2u, null_uavs, nullptr);
-        ID3D11ShaderResourceView *null_srvs[2] = { nullptr, nullptr };
-        ctx_->CSSetShaderResources(0u, 2u, null_srvs);
+        ID3D11ShaderResourceView *null_srvs[3] = { nullptr, nullptr, nullptr };
+        ctx_->CSSetShaderResources(0u, 3u, null_srvs);
         ID3D11Buffer *null_cb = nullptr;
         ctx_->CSSetConstantBuffers(0u, 1u, &null_cb);
         UINT keep[2] = { static_cast<UINT>(-1), static_cast<UINT>(-1) };
         ID3D11Buffer *cb0 = orig_cb_.Get();
         ctx_->CSSetConstantBuffers(0u, 1u, &cb0);
-        ctx_->CSSetShaderResources(0u, 2u, orig_srvs_);
+        ctx_->CSSetShaderResources(0u, 3u, orig_srvs_);
         ctx_->CSSetUnorderedAccessViews(0u, 2u, orig_uavs_, keep);
         ctx_->CSSetShader(orig_cs_.Get(), prev_inst_, prev_inst_count_);
-        for (UINT i = 0; i < 2u; ++i)
+        for (UINT i = 0; i < 3u; ++i)
         {
             if (orig_srvs_[i] != nullptr)
             {
                 orig_srvs_[i]->Release();
                 orig_srvs_[i] = nullptr;
             }
+        }
+        for (UINT i = 0; i < 2u; ++i)
+        {
             if (orig_uavs_[i] != nullptr)
             {
                 orig_uavs_[i]->Release();
@@ -4102,7 +4144,7 @@ private:
     ComPtr<ID3D11ComputeShader> orig_cs_;
     ID3D11ClassInstance *prev_inst_[D3D11_SHADER_MAX_INTERFACES] {};
     UINT prev_inst_count_ = 0;
-    ID3D11ShaderResourceView *orig_srvs_[2] {};
+    ID3D11ShaderResourceView *orig_srvs_[3] {};
     ID3D11UnorderedAccessView *orig_uavs_[2] {};
     ComPtr<ID3D11Buffer> orig_cb_;
 };
@@ -4115,6 +4157,14 @@ void log_dilate_failure_limited() noexcept
         log_msg(2, "ngx_dlssg mv_dilate_failed");
 }
 
+void log_dilate_3a_failure_limited() noexcept
+{
+    static std::atomic<std::uint32_t> s_dilate_3a_fail_count { 0 };
+    const std::uint32_t n = s_dilate_3a_fail_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 4u || (n % 256u) == 0u)
+        log_msg(2, "ngx_dlssg mv_dilate_3a_failed");
+}
+
 void latch_dilate_dev_failed(ID3D11Device *dev) noexcept
 {
     std::lock_guard<std::mutex> lock(g_flip_mutex);
@@ -4122,38 +4172,69 @@ void latch_dilate_dev_failed(ID3D11Device *dev) noexcept
         g_dilate_dev_failed = true;
 }
 
-bool dispatch_dilate_mv(ID3D11DeviceContext *ctx, ID3D11Device *dev,
-                        ID3D11Texture2D *flipped_depth,
-                        ID3D11Texture2D *flipped_motion,
-                        ID3D11UnorderedAccessView *flipped_depth_uav,
-                        ID3D11UnorderedAccessView *flipped_motion_uav,
-                        std::uint32_t w, std::uint32_t h,
-                        std::uint64_t epoch, std::uint32_t radius,
-                        DilateMvMode mode) noexcept
+void latch_dilate_3a_dev_failed(ID3D11Device *dev) noexcept
 {
-    if (radius == 0u || radius > kMaxDilateMvRadius || ctx == nullptr || dev == nullptr ||
-        flipped_depth == nullptr || flipped_motion == nullptr ||
-        flipped_depth_uav == nullptr || flipped_motion_uav == nullptr ||
-        w == 0u || h == 0u)
-        return false;
-    if (g_exiting.load(std::memory_order_acquire))
-        return false;
+    std::lock_guard<std::mutex> lock(g_flip_mutex);
+    if (g_flip_device == dev)
+        g_dilate_3a_dev_failed = true;
+}
 
-    // 退出期遵循 loader-lock 纪律：所有本函数拥有的 ComPtr 统一由 RAII 守卫在退出期仅 Detach 不 Release。
-    struct DilateDispatchLocals
+// 2026-12-29（§43 3a）：3a 与旧两遍共用的输入 SRV / scratch 纹理集合，熔断完全隔离。
+struct DilateSharedResources
+{
+    ComPtr<ID3D11ShaderResourceView> depth_srv;
+    ComPtr<ID3D11ShaderResourceView> motion_srv;
+    ComPtr<ID3D11Texture2D> depth_scratch;
+    ComPtr<ID3D11ShaderResourceView> depth_scratch_srv;
+    ComPtr<ID3D11UnorderedAccessView> depth_scratch_uav;
+    ComPtr<ID3D11Texture2D> scratch;
+    ComPtr<ID3D11ShaderResourceView> scratch_srv;
+    ComPtr<ID3D11UnorderedAccessView> scratch_uav;
+
+    ~DilateSharedResources() noexcept
     {
-        ComPtr<ID3D11ComputeShader> local_h_cs;
-        ComPtr<ID3D11ComputeShader> local_v_cs;
-        ComPtr<ID3D11Buffer> local_cb;
-        ComPtr<ID3D11ShaderResourceView> local_depth_srv;
-        ComPtr<ID3D11ShaderResourceView> local_motion_srv;
-        ComPtr<ID3D11Texture2D> local_depth_scratch;
-        ComPtr<ID3D11ShaderResourceView> local_depth_scratch_srv;
-        ComPtr<ID3D11UnorderedAccessView> local_depth_scratch_uav;
-        ComPtr<ID3D11Texture2D> local_scratch;
-        ComPtr<ID3D11ShaderResourceView> local_scratch_srv;
-        ComPtr<ID3D11UnorderedAccessView> local_scratch_uav;
-        ComPtr<ID3D11Buffer> new_cb;
+        if (g_exiting.load(std::memory_order_acquire))
+        {
+            (void)depth_srv.Detach();
+            (void)motion_srv.Detach();
+            (void)depth_scratch.Detach();
+            (void)depth_scratch_srv.Detach();
+            (void)depth_scratch_uav.Detach();
+            (void)scratch.Detach();
+            (void)scratch_srv.Detach();
+            (void)scratch_uav.Detach();
+        }
+    }
+};
+
+bool ensure_dilate_shared_inputs_and_scratch(ID3D11Device *dev,
+                                             ID3D11Texture2D *flipped_depth,
+                                             ID3D11Texture2D *flipped_motion,
+                                             std::uint32_t w, std::uint32_t h,
+                                             bool is_3a,
+                                             DilateSharedResources &out) noexcept
+{
+    auto can_commit_locked = [is_3a]() noexcept -> bool
+    {
+        return is_3a ? (!g_dilate_3a_hlsl_compile_failed && !g_dilate_3a_dev_failed)
+                     : (!g_dilate_hlsl_compile_failed && !g_dilate_dev_failed);
+    };
+    auto latch_fail = [dev, is_3a]() noexcept
+    {
+        if (is_3a)
+        {
+            latch_dilate_3a_dev_failed(dev);
+            log_dilate_3a_failure_limited();
+        }
+        else
+        {
+            latch_dilate_dev_failed(dev);
+            log_dilate_failure_limited();
+        }
+    };
+
+    struct SharedCreateLocals
+    {
         ComPtr<ID3D11ShaderResourceView> old_depth_srv;
         ComPtr<ID3D11Texture2D> old_depth_srv_tex;
         ComPtr<ID3D11ShaderResourceView> new_depth_srv;
@@ -4173,22 +4254,10 @@ bool dispatch_dilate_mv(ID3D11DeviceContext *ctx, ID3D11Device *dev,
         ComPtr<ID3D11ShaderResourceView> new_m_srv;
         ComPtr<ID3D11UnorderedAccessView> new_m_uav;
 
-        ~DilateDispatchLocals() noexcept
+        ~SharedCreateLocals() noexcept
         {
             if (g_exiting.load(std::memory_order_acquire))
             {
-                (void)local_h_cs.Detach();
-                (void)local_v_cs.Detach();
-                (void)local_cb.Detach();
-                (void)local_depth_srv.Detach();
-                (void)local_motion_srv.Detach();
-                (void)local_depth_scratch.Detach();
-                (void)local_depth_scratch_srv.Detach();
-                (void)local_depth_scratch_uav.Detach();
-                (void)local_scratch.Detach();
-                (void)local_scratch_srv.Detach();
-                (void)local_scratch_uav.Detach();
-                (void)new_cb.Detach();
                 (void)old_depth_srv.Detach();
                 (void)old_depth_srv_tex.Detach();
                 (void)new_depth_srv.Detach();
@@ -4210,6 +4279,644 @@ bool dispatch_dilate_mv(ID3D11DeviceContext *ctx, ID3D11Device *dev,
             }
         }
     } locals;
+
+    {
+        std::lock_guard<std::mutex> lock(g_flip_mutex);
+        if (g_exiting.load(std::memory_order_acquire) || g_flip_device != dev ||
+            !can_commit_locked())
+            return false;
+        if (g_flipped_depth_srv && g_flipped_depth_srv_tex.Get() == flipped_depth)
+            out.depth_srv = g_flipped_depth_srv;
+        if (g_flipped_motion_srv && g_flipped_motion_srv_tex.Get() == flipped_motion)
+            out.motion_srv = g_flipped_motion_srv;
+        if (g_dilate_depth_scratch_d11 && g_dilate_depth_scratch_srv &&
+            g_dilate_depth_scratch_uav && g_dilate_scratch_d11 &&
+            g_dilate_scratch_srv && g_dilate_scratch_uav &&
+            g_dilate_scratch_w == w && g_dilate_scratch_h == h)
+        {
+            out.depth_scratch = g_dilate_depth_scratch_d11;
+            out.depth_scratch_srv = g_dilate_depth_scratch_srv;
+            out.depth_scratch_uav = g_dilate_depth_scratch_uav;
+            out.scratch = g_dilate_scratch_d11;
+            out.scratch_srv = g_dilate_scratch_srv;
+            out.scratch_uav = g_dilate_scratch_uav;
+        }
+    }
+
+    if (!out.depth_srv)
+    {
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd {};
+        sd.Format = DXGI_FORMAT_R32_FLOAT;
+        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sd.Texture2D.MostDetailedMip = 0;
+        sd.Texture2D.MipLevels = 1;
+        if (FAILED(dev->CreateShaderResourceView(flipped_depth, &sd,
+                                                 locals.new_depth_srv.GetAddressOf())) ||
+            !locals.new_depth_srv)
+        {
+            latch_fail();
+            return false;
+        }
+        bool committed = false;
+        {
+            std::lock_guard<std::mutex> lock(g_flip_mutex);
+            if (g_flip_device == dev && !g_exiting.load(std::memory_order_acquire) &&
+                g_flipped_depth_d11.Get() == flipped_depth && can_commit_locked())
+            {
+                if (g_flipped_depth_srv && g_flipped_depth_srv_tex.Get() == flipped_depth)
+                {
+                    out.depth_srv = g_flipped_depth_srv;
+                }
+                else
+                {
+                    locals.old_depth_srv.Attach(g_flipped_depth_srv.Detach());
+                    locals.old_depth_srv_tex.Attach(g_flipped_depth_srv_tex.Detach());
+                    g_flipped_depth_srv.Attach(locals.new_depth_srv.Detach());
+                    g_flipped_depth_srv_tex = flipped_depth;
+                    out.depth_srv = g_flipped_depth_srv;
+                }
+                committed = static_cast<bool>(out.depth_srv);
+            }
+        }
+        if (!committed)
+            return false;
+    }
+
+    if (!out.motion_srv)
+    {
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd {};
+        sd.Format = DXGI_FORMAT_R16G16_FLOAT;
+        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sd.Texture2D.MostDetailedMip = 0;
+        sd.Texture2D.MipLevels = 1;
+        if (FAILED(dev->CreateShaderResourceView(flipped_motion, &sd,
+                                                 locals.new_motion_srv.GetAddressOf())) ||
+            !locals.new_motion_srv)
+        {
+            latch_fail();
+            return false;
+        }
+        bool committed = false;
+        {
+            std::lock_guard<std::mutex> lock(g_flip_mutex);
+            if (g_flip_device == dev && !g_exiting.load(std::memory_order_acquire) &&
+                g_flipped_motion_d11.Get() == flipped_motion && can_commit_locked())
+            {
+                if (g_flipped_motion_srv && g_flipped_motion_srv_tex.Get() == flipped_motion)
+                {
+                    out.motion_srv = g_flipped_motion_srv;
+                }
+                else
+                {
+                    locals.old_motion_srv.Attach(g_flipped_motion_srv.Detach());
+                    locals.old_motion_srv_tex.Attach(g_flipped_motion_srv_tex.Detach());
+                    g_flipped_motion_srv.Attach(locals.new_motion_srv.Detach());
+                    g_flipped_motion_srv_tex = flipped_motion;
+                    out.motion_srv = g_flipped_motion_srv;
+                }
+                committed = static_cast<bool>(out.motion_srv);
+            }
+        }
+        if (!committed)
+            return false;
+    }
+
+    if (!out.depth_scratch || !out.depth_scratch_srv || !out.depth_scratch_uav ||
+        !out.scratch || !out.scratch_srv || !out.scratch_uav)
+    {
+        auto create_scratch = [dev, w, h](DXGI_FORMAT fmt,
+                                          ComPtr<ID3D11Texture2D> &out_tex,
+                                          ComPtr<ID3D11ShaderResourceView> &out_srv,
+                                          ComPtr<ID3D11UnorderedAccessView> &out_uav) -> bool
+        {
+            D3D11_TEXTURE2D_DESC td {};
+            td.Width = w;
+            td.Height = h;
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = fmt;
+            td.SampleDesc.Count = 1;
+            td.SampleDesc.Quality = 0;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+            if (FAILED(dev->CreateTexture2D(&td, nullptr, out_tex.GetAddressOf())) || !out_tex)
+                return false;
+            D3D11_SHADER_RESOURCE_VIEW_DESC sd {};
+            sd.Format = fmt;
+            sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            sd.Texture2D.MostDetailedMip = 0;
+            sd.Texture2D.MipLevels = 1;
+            if (FAILED(dev->CreateShaderResourceView(out_tex.Get(), &sd, out_srv.GetAddressOf())) ||
+                !out_srv)
+                return false;
+            D3D11_UNORDERED_ACCESS_VIEW_DESC ud {};
+            ud.Format = fmt;
+            ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+            return SUCCEEDED(dev->CreateUnorderedAccessView(out_tex.Get(), &ud,
+                                                            out_uav.GetAddressOf())) &&
+                   static_cast<bool>(out_uav);
+        };
+
+        if (!create_scratch(DXGI_FORMAT_R32_FLOAT, locals.new_d_tex,
+                            locals.new_d_srv, locals.new_d_uav) ||
+            !create_scratch(DXGI_FORMAT_R16G16_FLOAT, locals.new_m_tex,
+                            locals.new_m_srv, locals.new_m_uav))
+        {
+            latch_fail();
+            return false;
+        }
+        bool committed = false;
+        {
+            std::lock_guard<std::mutex> lock(g_flip_mutex);
+            if (g_flip_device == dev && !g_exiting.load(std::memory_order_acquire) &&
+                can_commit_locked())
+            {
+                if (g_dilate_depth_scratch_d11 && g_dilate_depth_scratch_srv &&
+                    g_dilate_depth_scratch_uav && g_dilate_scratch_d11 &&
+                    g_dilate_scratch_srv && g_dilate_scratch_uav &&
+                    g_dilate_scratch_w == w && g_dilate_scratch_h == h)
+                {
+                    out.depth_scratch = g_dilate_depth_scratch_d11;
+                    out.depth_scratch_srv = g_dilate_depth_scratch_srv;
+                    out.depth_scratch_uav = g_dilate_depth_scratch_uav;
+                    out.scratch = g_dilate_scratch_d11;
+                    out.scratch_srv = g_dilate_scratch_srv;
+                    out.scratch_uav = g_dilate_scratch_uav;
+                }
+                else
+                {
+                    locals.old_depth_scratch.Attach(g_dilate_depth_scratch_d11.Detach());
+                    locals.old_depth_scratch_srv.Attach(g_dilate_depth_scratch_srv.Detach());
+                    locals.old_depth_scratch_uav.Attach(g_dilate_depth_scratch_uav.Detach());
+                    locals.old_scratch.Attach(g_dilate_scratch_d11.Detach());
+                    locals.old_scratch_srv.Attach(g_dilate_scratch_srv.Detach());
+                    locals.old_scratch_uav.Attach(g_dilate_scratch_uav.Detach());
+                    g_dilate_depth_scratch_d11.Attach(locals.new_d_tex.Detach());
+                    g_dilate_depth_scratch_srv.Attach(locals.new_d_srv.Detach());
+                    g_dilate_depth_scratch_uav.Attach(locals.new_d_uav.Detach());
+                    g_dilate_scratch_d11.Attach(locals.new_m_tex.Detach());
+                    g_dilate_scratch_srv.Attach(locals.new_m_srv.Detach());
+                    g_dilate_scratch_uav.Attach(locals.new_m_uav.Detach());
+                    g_dilate_scratch_w = w;
+                    g_dilate_scratch_h = h;
+                    out.depth_scratch = g_dilate_depth_scratch_d11;
+                    out.depth_scratch_srv = g_dilate_depth_scratch_srv;
+                    out.depth_scratch_uav = g_dilate_depth_scratch_uav;
+                    out.scratch = g_dilate_scratch_d11;
+                    out.scratch_srv = g_dilate_scratch_srv;
+                    out.scratch_uav = g_dilate_scratch_uav;
+                }
+                committed = static_cast<bool>(out.depth_scratch && out.depth_scratch_srv &&
+                                              out.depth_scratch_uav && out.scratch &&
+                                              out.scratch_srv && out.scratch_uav);
+            }
+        }
+        if (!committed)
+            return false;
+    }
+
+    return true;
+}
+
+// 2026-12-29（§43 3a）：独立 raw_motion SRV 4 槽 LRU 缓存。
+// 为什么不复用 ensure_cloth_raw_srv：彻底避免与布料补深度共享缓存及 g_cloth_dev_failed。
+// 为什么先校验完整描述符且不使用兜底格式转换：单帧异常仅回退旧两遍，绝不锁存 3a 设备级熔断。
+bool ensure_dilate_raw_motion_srv(ID3D11Device *dev, ID3D11Texture2D *raw_motion,
+                                  std::uint32_t w, std::uint32_t h,
+                                  ComPtr<ID3D11ShaderResourceView> &out_srv) noexcept
+{
+    if (dev == nullptr || raw_motion == nullptr || w == 0u || h == 0u)
+        return false;
+    if (g_exiting.load(std::memory_order_acquire))
+        return false;
+
+    D3D11_TEXTURE2D_DESC md {};
+    raw_motion->GetDesc(&md);
+    const std::uint32_t srv_fmt_u32 =
+        dilate_raw_motion_srv_format(static_cast<std::uint32_t>(md.Format));
+    if (md.Width != w || md.Height != h || md.MipLevels != 1u || md.ArraySize != 1u ||
+        md.SampleDesc.Count != 1u || (md.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0u ||
+        srv_fmt_u32 == 0u)
+        return false;
+
+    const DXGI_FORMAT srv_fmt = static_cast<DXGI_FORMAT>(srv_fmt_u32);
+    {
+        std::lock_guard<std::mutex> lock(g_flip_mutex);
+        if (g_exiting.load(std::memory_order_acquire) || g_flip_device != dev ||
+            g_dilate_3a_hlsl_compile_failed || g_dilate_3a_dev_failed)
+            return false;
+        for (int i = 0; i < 4; ++i)
+        {
+            if (g_dilate_raw_motion_srvs[i].tex.Get() == raw_motion &&
+                g_dilate_raw_motion_srvs[i].srv_fmt == srv_fmt &&
+                g_dilate_raw_motion_srvs[i].srv)
+            {
+                g_dilate_raw_motion_srvs[i].tick = ++g_dilate_raw_tick;
+                out_srv = g_dilate_raw_motion_srvs[i].srv;
+                return true;
+            }
+        }
+    }
+
+    struct RawSrvLocals
+    {
+        ComPtr<ID3D11ShaderResourceView> new_srv;
+        ComPtr<ID3D11Texture2D> old_tex;
+        ComPtr<ID3D11ShaderResourceView> old_srv;
+
+        ~RawSrvLocals() noexcept
+        {
+            if (g_exiting.load(std::memory_order_acquire))
+            {
+                (void)new_srv.Detach();
+                (void)old_tex.Detach();
+                (void)old_srv.Detach();
+            }
+        }
+    } locals;
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd {};
+    sd.Format = srv_fmt;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D.MostDetailedMip = 0;
+    sd.Texture2D.MipLevels = 1;
+    if (FAILED(dev->CreateShaderResourceView(raw_motion, &sd, locals.new_srv.GetAddressOf())) ||
+        !locals.new_srv)
+    {
+        if (!g_exiting.load(std::memory_order_acquire))
+        {
+            latch_dilate_3a_dev_failed(dev);
+            log_dilate_3a_failure_limited();
+        }
+        return false;
+    }
+
+    bool committed = false;
+    {
+        std::lock_guard<std::mutex> lock(g_flip_mutex);
+        if (g_flip_device == dev && !g_exiting.load(std::memory_order_acquire) &&
+            !g_dilate_3a_hlsl_compile_failed && !g_dilate_3a_dev_failed)
+        {
+            DilateRawSrvSlot *evict = &g_dilate_raw_motion_srvs[0];
+            for (int i = 0; i < 4; ++i)
+            {
+                if (g_dilate_raw_motion_srvs[i].tex.Get() == raw_motion &&
+                    g_dilate_raw_motion_srvs[i].srv_fmt == srv_fmt)
+                {
+                    evict = &g_dilate_raw_motion_srvs[i];
+                    break;
+                }
+                if (!g_dilate_raw_motion_srvs[i].tex)
+                {
+                    evict = &g_dilate_raw_motion_srvs[i];
+                    break;
+                }
+                if (g_dilate_raw_motion_srvs[i].tick < evict->tick)
+                    evict = &g_dilate_raw_motion_srvs[i];
+            }
+            locals.old_tex.Attach(evict->tex.Detach());
+            locals.old_srv.Attach(evict->srv.Detach());
+            evict->tex = raw_motion;
+            evict->srv.Attach(locals.new_srv.Detach());
+            evict->srv_fmt = srv_fmt;
+            evict->tick = ++g_dilate_raw_tick;
+            out_srv = evict->srv;
+            committed = static_cast<bool>(out_srv);
+        }
+    }
+    if (g_exiting.load(std::memory_order_acquire))
+    {
+        (void)out_srv.Detach();
+        return false;
+    }
+    return committed;
+}
+
+// 2026-12-29（§43 3c）：固定 3b-rev2 选点与遮挡阻断逻辑，仅新增选点后相对显示像素速度各向同性宽度门控。
+// 继续复用 g_dilate_mv_3a_* 既有槽位名以最小化 diff，保留全部熔断隔离、3-SRV 状态守卫、
+// 解绑后再检查 g_exiting 再 CopyResource 回写、退出期仅 Detach 与失败回退旧两遍 auto 不变式。
+bool dispatch_dilate_mv_vel_3c(ID3D11DeviceContext *ctx, ID3D11Device *dev,
+                               ID3D11Texture2D *flipped_depth,
+                               ID3D11Texture2D *flipped_motion,
+                               ID3D11Texture2D *raw_motion,
+                               std::uint32_t w, std::uint32_t h,
+                               std::uint64_t epoch, std::uint32_t radius,
+                               std::uint32_t display_w, std::uint32_t display_h,
+                               float mvec_scale_x, float mvec_scale_y) noexcept
+{
+    if (radius == 0u || radius > kMaxDilateMvRadius || ctx == nullptr || dev == nullptr ||
+        flipped_depth == nullptr || flipped_motion == nullptr || raw_motion == nullptr ||
+        w == 0u || h == 0u)
+        return false;
+    if (g_exiting.load(std::memory_order_acquire))
+        return false;
+
+    struct Dilate3aLocals
+    {
+        ComPtr<ID3D11ComputeShader> local_cs;
+        ComPtr<ID3D11Buffer> local_cb;
+        ComPtr<ID3D11ShaderResourceView> local_raw_motion_srv;
+        ComPtr<ID3D11ComputeShader> new_cs;
+        ComPtr<ID3D11Buffer> new_cb;
+        DilateSharedResources shared;
+
+        ~Dilate3aLocals() noexcept
+        {
+            if (g_exiting.load(std::memory_order_acquire))
+            {
+                (void)local_cs.Detach();
+                (void)local_cb.Detach();
+                (void)local_raw_motion_srv.Detach();
+                (void)new_cs.Detach();
+                (void)new_cb.Detach();
+            }
+        }
+    } locals;
+
+    {
+        std::lock_guard<std::mutex> lock(g_flip_mutex);
+        if (g_exiting.load(std::memory_order_acquire))
+            return false;
+        if (g_flip_device != dev || g_flipped_depth_d11.Get() != flipped_depth ||
+            g_flipped_motion_d11.Get() != flipped_motion ||
+            g_flipped_epoch != epoch || g_flipped_w != w || g_flipped_h != h)
+            return false;
+        if (g_dilate_3a_hlsl_compile_failed || g_dilate_3a_dev_failed)
+            return false;
+        locals.local_cs = g_dilate_mv_3a_cs;
+        locals.local_cb = g_dilate_mv_3a_cb;
+    }
+
+    if (!ensure_dilate_raw_motion_srv(dev, raw_motion, w, h, locals.local_raw_motion_srv))
+        return false;
+
+    if (!locals.local_cs)
+    {
+        const CsCompileResult rc =
+            compile_cs_hlsl(dev, kDilateMvVel3cHlsl, sizeof(kDilateMvVel3cHlsl) - 1,
+                            "ngx_dlssg_dilate_mv_3c", locals.new_cs);
+        if (rc != CsCompileResult::Ok || !locals.new_cs)
+        {
+            if (rc == CsCompileResult::CompileFailed)
+            {
+                {
+                    std::lock_guard<std::mutex> lock(g_flip_mutex);
+                    if (g_flip_device == dev)
+                        g_dilate_3a_hlsl_compile_failed = true;
+                }
+                NGX_DLSSG_LOG_ONCE(1, dlssg_dilate_mv_3c_shader_failed,
+                                   std::string("ngx_dlssg dilate_mv_3c_shader_failed rc=") +
+                                       std::to_string(static_cast<int>(rc)));
+            }
+            else if (!g_exiting.load(std::memory_order_acquire))
+            {
+                latch_dilate_3a_dev_failed(dev);
+                log_dilate_3a_failure_limited();
+            }
+            return false;
+        }
+        bool committed = false;
+        {
+            std::lock_guard<std::mutex> lock(g_flip_mutex);
+            if (g_flip_device == dev && !g_exiting.load(std::memory_order_acquire) &&
+                !g_dilate_3a_hlsl_compile_failed && !g_dilate_3a_dev_failed)
+            {
+                if (!g_dilate_mv_3a_cs)
+                    g_dilate_mv_3a_cs.Attach(locals.new_cs.Detach());
+                locals.local_cs = g_dilate_mv_3a_cs;
+                committed = static_cast<bool>(locals.local_cs);
+            }
+        }
+        if (!committed)
+            return false;
+    }
+
+    // 2026-12-29（§43 3c）：严格 48 B（3 × 16 B 寄存器），与 kDilateMvVel3cHlsl 对齐。
+    struct Dilate3cCbData
+    {
+        int radius;
+        float min_rel_jump;
+        float slope_margin;
+        std::uint32_t dist_wx2;
+        std::uint32_t dist_wy2;
+        float static_rel_jump;
+        float mv_to_disp_x;
+        float mv_to_disp_y;
+        std::uint32_t display_w;
+        std::uint32_t display_h;
+        float vel_deadzone_px;
+        float vel_half_scale;
+    };
+    static_assert(sizeof(Dilate3cCbData) == 48u, "Dilate3cCbData must be 48 bytes");
+    static_assert(offsetof(Dilate3cCbData, radius) == 0u, "Dilate3cCbData::radius offset");
+    static_assert(offsetof(Dilate3cCbData, min_rel_jump) == 4u,
+                  "Dilate3cCbData::min_rel_jump offset");
+    static_assert(offsetof(Dilate3cCbData, slope_margin) == 8u,
+                  "Dilate3cCbData::slope_margin offset");
+    static_assert(offsetof(Dilate3cCbData, dist_wx2) == 12u, "Dilate3cCbData::dist_wx2 offset");
+    static_assert(offsetof(Dilate3cCbData, dist_wy2) == 16u, "Dilate3cCbData::dist_wy2 offset");
+    static_assert(offsetof(Dilate3cCbData, static_rel_jump) == 20u,
+                  "Dilate3cCbData::static_rel_jump offset");
+    static_assert(offsetof(Dilate3cCbData, mv_to_disp_x) == 24u,
+                  "Dilate3cCbData::mv_to_disp_x offset");
+    static_assert(offsetof(Dilate3cCbData, mv_to_disp_y) == 28u,
+                  "Dilate3cCbData::mv_to_disp_y offset");
+    static_assert(offsetof(Dilate3cCbData, display_w) == 32u, "Dilate3cCbData::display_w offset");
+    static_assert(offsetof(Dilate3cCbData, display_h) == 36u, "Dilate3cCbData::display_h offset");
+    static_assert(offsetof(Dilate3cCbData, vel_deadzone_px) == 40u,
+                  "Dilate3cCbData::vel_deadzone_px offset");
+    static_assert(offsetof(Dilate3cCbData, vel_half_scale) == 44u,
+                  "Dilate3cCbData::vel_half_scale offset");
+
+    const DilateDisplayDistWeights weights =
+        compute_dilate_display_dist_weights(w, h, display_w, display_h);
+    const float mv_to_disp_x = mvec_scale_x * static_cast<float>(display_w);
+    const float mv_to_disp_y = mvec_scale_y * static_cast<float>(display_h);
+    const Dilate3cCbData cb_data {
+        static_cast<int>(radius),
+        kDilate3aDefaultMinRelJump,
+        kDilate3aDefaultSlopeMargin,
+        weights.wx2,
+        weights.wy2,
+        kDilate3bDefaultStaticRelJump,
+        mv_to_disp_x,
+        mv_to_disp_y,
+        display_w,
+        display_h,
+        kDilate3cDefaultVelDeadzonePx,
+        kDilate3cDefaultVelHalfScale
+    };
+
+    if (!locals.local_cb)
+    {
+        D3D11_BUFFER_DESC bd {};
+        bd.ByteWidth = static_cast<UINT>(sizeof(Dilate3cCbData));
+        bd.Usage = D3D11_USAGE_DEFAULT;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        D3D11_SUBRESOURCE_DATA init {};
+        init.pSysMem = &cb_data;
+        if (FAILED(dev->CreateBuffer(&bd, &init, locals.new_cb.GetAddressOf())) || !locals.new_cb)
+        {
+            if (!g_exiting.load(std::memory_order_acquire))
+            {
+                latch_dilate_3a_dev_failed(dev);
+                log_dilate_3a_failure_limited();
+            }
+            return false;
+        }
+        bool committed = false;
+        {
+            std::lock_guard<std::mutex> lock(g_flip_mutex);
+            if (g_flip_device == dev && !g_exiting.load(std::memory_order_acquire) &&
+                !g_dilate_3a_hlsl_compile_failed && !g_dilate_3a_dev_failed)
+            {
+                if (!g_dilate_mv_3a_cb)
+                    g_dilate_mv_3a_cb.Attach(locals.new_cb.Detach());
+                locals.local_cb = g_dilate_mv_3a_cb;
+                committed = static_cast<bool>(locals.local_cb);
+            }
+        }
+        if (!committed)
+            return false;
+    }
+
+    if (!ensure_dilate_shared_inputs_and_scratch(dev, flipped_depth, flipped_motion,
+                                                 w, h, true, locals.shared))
+        return false;
+
+    if (g_exiting.load(std::memory_order_acquire))
+        return false;
+
+    ctx->UpdateSubresource(locals.local_cb.Get(), 0u, nullptr, &cb_data, 0u, 0u);
+
+    DilateMvCsStateGuard guard;
+    if (!guard.save(ctx))
+    {
+        if (g_exiting.load(std::memory_order_acquire))
+            return false;
+        latch_dilate_3a_dev_failed(dev);
+        log_dilate_3a_failure_limited();
+        return false;
+    }
+
+    const UINT gx = (w + 7u) / 8u;
+    const UINT gy = (h + 7u) / 8u;
+    ID3D11Buffer *cb0 = locals.local_cb.Get();
+    UINT keep[2] = { static_cast<UINT>(-1), static_cast<UINT>(-1) };
+    ID3D11ShaderResourceView *srvs[3] = {
+        locals.shared.depth_srv.Get(),
+        locals.shared.motion_srv.Get(),
+        locals.local_raw_motion_srv.Get()
+    };
+    ID3D11UnorderedAccessView *uavs[2] = {
+        locals.shared.scratch_uav.Get(),
+        locals.shared.depth_scratch_uav.Get()
+    };
+
+    ctx->CSSetShader(locals.local_cs.Get(), nullptr, 0);
+    ctx->CSSetConstantBuffers(0u, 1u, &cb0);
+    ctx->CSSetShaderResources(0u, 3u, srvs);
+    ctx->CSSetUnorderedAccessViews(0u, 2u, uavs, keep);
+    ctx->Dispatch(gx, gy, 1u);
+
+    // 显式解绑全部 UAV(2)/SRV(3)/CB(1)，再执行 CopyResource 回写同一对共享纹理。
+    ID3D11UnorderedAccessView *null_uavs[2] = { nullptr, nullptr };
+    ctx->CSSetUnorderedAccessViews(0u, 2u, null_uavs, nullptr);
+    ID3D11ShaderResourceView *null_srvs[3] = { nullptr, nullptr, nullptr };
+    ctx->CSSetShaderResources(0u, 3u, null_srvs);
+    ID3D11Buffer *null_cb = nullptr;
+    ctx->CSSetConstantBuffers(0u, 1u, &null_cb);
+
+    if (g_exiting.load(std::memory_order_acquire))
+        return false;
+
+    ctx->CopyResource(flipped_depth, locals.shared.depth_scratch.Get());
+    ctx->CopyResource(flipped_motion, locals.shared.scratch.Get());
+    guard.restore();
+
+    // 2026-12-29（§43 3c）：移入 LOG_ONCE 表达式内，避免每帧无条件执行 snprintf 格式化（AGENTS.md §三 #9）。
+    NGX_DLSSG_LOG_ONCE(3, dlssg_mv_dilate_active_3c, [&]() -> std::string
+    {
+        char mvscale_buf[64] {};
+        std::snprintf(mvscale_buf, sizeof(mvscale_buf), "%.4g,%.4g",
+                      static_cast<double>(mvec_scale_x), static_cast<double>(mvec_scale_y));
+        return std::string("ngx_dlssg mv_dilate_active mode=auto radius=") +
+               std::to_string(radius) +
+               " sl_dilated=1 w=" + std::to_string(w) + " h=" + std::to_string(h) +
+               " dw=" + std::to_string(display_w) +
+               " dh=" + std::to_string(display_h) +
+               " mvscale=" + mvscale_buf +
+               " algo=vel3c";
+    }());
+    return true;
+}
+
+bool dispatch_dilate_mv(ID3D11DeviceContext *ctx, ID3D11Device *dev,
+                        ID3D11Texture2D *flipped_depth,
+                        ID3D11Texture2D *flipped_motion,
+                        ID3D11UnorderedAccessView *flipped_depth_uav,
+                        ID3D11UnorderedAccessView *flipped_motion_uav,
+                        std::uint32_t w, std::uint32_t h,
+                        std::uint64_t epoch, std::uint32_t radius,
+                        DilateMvMode mode,
+                        ID3D11Texture2D *raw_motion = nullptr,
+                        std::uint32_t display_w = 0u,
+                        std::uint32_t display_h = 0u,
+                        float mvec_scale_x = 0.0f,
+                        float mvec_scale_y = 0.0f) noexcept
+{
+    if (radius == 0u || radius > kMaxDilateMvRadius || ctx == nullptr || dev == nullptr ||
+        flipped_depth == nullptr || flipped_motion == nullptr ||
+        flipped_depth_uav == nullptr || flipped_motion_uav == nullptr ||
+        w == 0u || h == 0u)
+        return false;
+    if (g_exiting.load(std::memory_order_acquire))
+        return false;
+
+    // 2026-12-29（§43 3c）：身份校验通过后、检查旧两遍熔断之前，Auto 优先尝试 3c 速度自适应膨胀。
+    {
+        std::lock_guard<std::mutex> lock(g_flip_mutex);
+        if (g_exiting.load(std::memory_order_acquire))
+            return false;
+        if (g_flip_device != dev || g_flipped_depth_d11.Get() != flipped_depth ||
+            g_flipped_motion_d11.Get() != flipped_motion ||
+            g_flipped_depth_uav.Get() != flipped_depth_uav ||
+            g_flipped_motion_uav.Get() != flipped_motion_uav ||
+            g_flipped_epoch != epoch || g_flipped_w != w || g_flipped_h != h)
+            return false;
+    }
+
+    if (mode == DilateMvMode::Auto && raw_motion != nullptr)
+    {
+        if (dispatch_dilate_mv_vel_3c(ctx, dev, flipped_depth, flipped_motion,
+                                      raw_motion, w, h, epoch, radius,
+                                      display_w, display_h,
+                                      mvec_scale_x, mvec_scale_y))
+            return true;
+        if (g_exiting.load(std::memory_order_acquire))
+            return false;
+    }
+
+    // 退出期遵循 loader-lock 纪律：所有本函数拥有的 ComPtr 统一由 RAII 守卫在退出期仅 Detach 不 Release。
+    struct DilateDispatchLocals
+    {
+        ComPtr<ID3D11ComputeShader> local_h_cs;
+        ComPtr<ID3D11ComputeShader> local_v_cs;
+        ComPtr<ID3D11Buffer> local_cb;
+        ComPtr<ID3D11Buffer> new_cb;
+        DilateSharedResources shared;
+
+        ~DilateDispatchLocals() noexcept
+        {
+            if (g_exiting.load(std::memory_order_acquire))
+            {
+                (void)local_h_cs.Detach();
+                (void)local_v_cs.Detach();
+                (void)local_cb.Detach();
+                (void)new_cb.Detach();
+            }
+        }
+    } locals;
     {
         std::lock_guard<std::mutex> lock(g_flip_mutex);
         if (g_exiting.load(std::memory_order_acquire))
@@ -4225,22 +4932,6 @@ bool dispatch_dilate_mv(ID3D11DeviceContext *ctx, ID3D11Device *dev,
         locals.local_h_cs = g_dilate_mv_h_cs;
         locals.local_v_cs = g_dilate_mv_v_cs;
         locals.local_cb = g_dilate_mv_cb;
-        if (g_flipped_depth_srv && g_flipped_depth_srv_tex.Get() == flipped_depth)
-            locals.local_depth_srv = g_flipped_depth_srv;
-        if (g_flipped_motion_srv && g_flipped_motion_srv_tex.Get() == flipped_motion)
-            locals.local_motion_srv = g_flipped_motion_srv;
-        if (g_dilate_depth_scratch_d11 && g_dilate_depth_scratch_srv &&
-            g_dilate_depth_scratch_uav && g_dilate_scratch_d11 &&
-            g_dilate_scratch_srv && g_dilate_scratch_uav &&
-            g_dilate_scratch_w == w && g_dilate_scratch_h == h)
-        {
-            locals.local_depth_scratch = g_dilate_depth_scratch_d11;
-            locals.local_depth_scratch_srv = g_dilate_depth_scratch_srv;
-            locals.local_depth_scratch_uav = g_dilate_depth_scratch_uav;
-            locals.local_scratch = g_dilate_scratch_d11;
-            locals.local_scratch_srv = g_dilate_scratch_srv;
-            locals.local_scratch_uav = g_dilate_scratch_uav;
-        }
     }
 
     auto ensure_cs = [dev](const char *src, std::size_t src_len, const char *name,
@@ -4339,186 +5030,9 @@ bool dispatch_dilate_mv(ID3D11DeviceContext *ctx, ID3D11Device *dev,
             return false;
     }
 
-    if (!locals.local_depth_srv)
-    {
-        D3D11_SHADER_RESOURCE_VIEW_DESC sd {};
-        sd.Format = DXGI_FORMAT_R32_FLOAT;
-        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        sd.Texture2D.MostDetailedMip = 0;
-        sd.Texture2D.MipLevels = 1;
-        if (FAILED(dev->CreateShaderResourceView(flipped_depth, &sd,
-                                                 locals.new_depth_srv.GetAddressOf())) ||
-            !locals.new_depth_srv)
-        {
-            latch_dilate_dev_failed(dev);
-            log_dilate_failure_limited();
-            return false;
-        }
-        bool committed = false;
-        {
-            std::lock_guard<std::mutex> lock(g_flip_mutex);
-            if (g_flip_device == dev && !g_exiting.load(std::memory_order_acquire) &&
-                g_flipped_depth_d11.Get() == flipped_depth &&
-                !g_dilate_hlsl_compile_failed && !g_dilate_dev_failed)
-            {
-                if (g_flipped_depth_srv && g_flipped_depth_srv_tex.Get() == flipped_depth)
-                {
-                    locals.local_depth_srv = g_flipped_depth_srv;
-                }
-                else
-                {
-                    locals.old_depth_srv.Attach(g_flipped_depth_srv.Detach());
-                    locals.old_depth_srv_tex.Attach(g_flipped_depth_srv_tex.Detach());
-                    g_flipped_depth_srv.Attach(locals.new_depth_srv.Detach());
-                    g_flipped_depth_srv_tex = flipped_depth;
-                    locals.local_depth_srv = g_flipped_depth_srv;
-                }
-                committed = static_cast<bool>(locals.local_depth_srv);
-            }
-        }
-        if (!committed)
-            return false;
-    }
-
-    if (!locals.local_motion_srv)
-    {
-        D3D11_SHADER_RESOURCE_VIEW_DESC sd {};
-        sd.Format = DXGI_FORMAT_R16G16_FLOAT;
-        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        sd.Texture2D.MostDetailedMip = 0;
-        sd.Texture2D.MipLevels = 1;
-        if (FAILED(dev->CreateShaderResourceView(flipped_motion, &sd,
-                                                 locals.new_motion_srv.GetAddressOf())) ||
-            !locals.new_motion_srv)
-        {
-            latch_dilate_dev_failed(dev);
-            log_dilate_failure_limited();
-            return false;
-        }
-        bool committed = false;
-        {
-            std::lock_guard<std::mutex> lock(g_flip_mutex);
-            if (g_flip_device == dev && !g_exiting.load(std::memory_order_acquire) &&
-                g_flipped_motion_d11.Get() == flipped_motion &&
-                !g_dilate_hlsl_compile_failed && !g_dilate_dev_failed)
-            {
-                if (g_flipped_motion_srv && g_flipped_motion_srv_tex.Get() == flipped_motion)
-                {
-                    locals.local_motion_srv = g_flipped_motion_srv;
-                }
-                else
-                {
-                    locals.old_motion_srv.Attach(g_flipped_motion_srv.Detach());
-                    locals.old_motion_srv_tex.Attach(g_flipped_motion_srv_tex.Detach());
-                    g_flipped_motion_srv.Attach(locals.new_motion_srv.Detach());
-                    g_flipped_motion_srv_tex = flipped_motion;
-                    locals.local_motion_srv = g_flipped_motion_srv;
-                }
-                committed = static_cast<bool>(locals.local_motion_srv);
-            }
-        }
-        if (!committed)
-            return false;
-    }
-
-    if (!locals.local_depth_scratch || !locals.local_depth_scratch_srv ||
-        !locals.local_depth_scratch_uav || !locals.local_scratch ||
-        !locals.local_scratch_srv || !locals.local_scratch_uav)
-    {
-        auto create_scratch = [dev, w, h](DXGI_FORMAT fmt,
-                                          ComPtr<ID3D11Texture2D> &out_tex,
-                                          ComPtr<ID3D11ShaderResourceView> &out_srv,
-                                          ComPtr<ID3D11UnorderedAccessView> &out_uav) -> bool
-        {
-            D3D11_TEXTURE2D_DESC td {};
-            td.Width = w;
-            td.Height = h;
-            td.MipLevels = 1;
-            td.ArraySize = 1;
-            td.Format = fmt;
-            td.SampleDesc.Count = 1;
-            td.SampleDesc.Quality = 0;
-            td.Usage = D3D11_USAGE_DEFAULT;
-            td.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
-            if (FAILED(dev->CreateTexture2D(&td, nullptr, out_tex.GetAddressOf())) || !out_tex)
-                return false;
-            D3D11_SHADER_RESOURCE_VIEW_DESC sd {};
-            sd.Format = fmt;
-            sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-            sd.Texture2D.MostDetailedMip = 0;
-            sd.Texture2D.MipLevels = 1;
-            if (FAILED(dev->CreateShaderResourceView(out_tex.Get(), &sd, out_srv.GetAddressOf())) ||
-                !out_srv)
-                return false;
-            D3D11_UNORDERED_ACCESS_VIEW_DESC ud {};
-            ud.Format = fmt;
-            ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
-            return SUCCEEDED(dev->CreateUnorderedAccessView(out_tex.Get(), &ud,
-                                                            out_uav.GetAddressOf())) &&
-                   static_cast<bool>(out_uav);
-        };
-
-        if (!create_scratch(DXGI_FORMAT_R32_FLOAT, locals.new_d_tex,
-                            locals.new_d_srv, locals.new_d_uav) ||
-            !create_scratch(DXGI_FORMAT_R16G16_FLOAT, locals.new_m_tex,
-                            locals.new_m_srv, locals.new_m_uav))
-        {
-            latch_dilate_dev_failed(dev);
-            log_dilate_failure_limited();
-            return false;
-        }
-        bool committed = false;
-        {
-            std::lock_guard<std::mutex> lock(g_flip_mutex);
-            if (g_flip_device == dev && !g_exiting.load(std::memory_order_acquire) &&
-                !g_dilate_hlsl_compile_failed && !g_dilate_dev_failed)
-            {
-                if (g_dilate_depth_scratch_d11 && g_dilate_depth_scratch_srv &&
-                    g_dilate_depth_scratch_uav && g_dilate_scratch_d11 &&
-                    g_dilate_scratch_srv && g_dilate_scratch_uav &&
-                    g_dilate_scratch_w == w && g_dilate_scratch_h == h)
-                {
-                    locals.local_depth_scratch = g_dilate_depth_scratch_d11;
-                    locals.local_depth_scratch_srv = g_dilate_depth_scratch_srv;
-                    locals.local_depth_scratch_uav = g_dilate_depth_scratch_uav;
-                    locals.local_scratch = g_dilate_scratch_d11;
-                    locals.local_scratch_srv = g_dilate_scratch_srv;
-                    locals.local_scratch_uav = g_dilate_scratch_uav;
-                }
-                else
-                {
-                    locals.old_depth_scratch.Attach(g_dilate_depth_scratch_d11.Detach());
-                    locals.old_depth_scratch_srv.Attach(g_dilate_depth_scratch_srv.Detach());
-                    locals.old_depth_scratch_uav.Attach(g_dilate_depth_scratch_uav.Detach());
-                    locals.old_scratch.Attach(g_dilate_scratch_d11.Detach());
-                    locals.old_scratch_srv.Attach(g_dilate_scratch_srv.Detach());
-                    locals.old_scratch_uav.Attach(g_dilate_scratch_uav.Detach());
-                    g_dilate_depth_scratch_d11.Attach(locals.new_d_tex.Detach());
-                    g_dilate_depth_scratch_srv.Attach(locals.new_d_srv.Detach());
-                    g_dilate_depth_scratch_uav.Attach(locals.new_d_uav.Detach());
-                    g_dilate_scratch_d11.Attach(locals.new_m_tex.Detach());
-                    g_dilate_scratch_srv.Attach(locals.new_m_srv.Detach());
-                    g_dilate_scratch_uav.Attach(locals.new_m_uav.Detach());
-                    g_dilate_scratch_w = w;
-                    g_dilate_scratch_h = h;
-                    locals.local_depth_scratch = g_dilate_depth_scratch_d11;
-                    locals.local_depth_scratch_srv = g_dilate_depth_scratch_srv;
-                    locals.local_depth_scratch_uav = g_dilate_depth_scratch_uav;
-                    locals.local_scratch = g_dilate_scratch_d11;
-                    locals.local_scratch_srv = g_dilate_scratch_srv;
-                    locals.local_scratch_uav = g_dilate_scratch_uav;
-                }
-                committed = static_cast<bool>(locals.local_depth_scratch &&
-                                              locals.local_depth_scratch_srv &&
-                                              locals.local_depth_scratch_uav &&
-                                              locals.local_scratch &&
-                                              locals.local_scratch_srv &&
-                                              locals.local_scratch_uav);
-            }
-        }
-        if (!committed)
-            return false;
-    }
+    if (!ensure_dilate_shared_inputs_and_scratch(dev, flipped_depth, flipped_motion,
+                                                 w, h, false, locals.shared))
+        return false;
 
     if (g_exiting.load(std::memory_order_acquire))
         return false;
@@ -4542,12 +5056,12 @@ bool dispatch_dilate_mv(ID3D11DeviceContext *ctx, ID3D11Device *dev,
 
     // Pass 1：水平膨胀 (flipped_depth, flipped_motion) -> (mv_scratch, depth_scratch)
     ID3D11ShaderResourceView *srvs_h[2] = {
-        locals.local_depth_srv.Get(),
-        locals.local_motion_srv.Get()
+        locals.shared.depth_srv.Get(),
+        locals.shared.motion_srv.Get()
     };
     ID3D11UnorderedAccessView *uavs_h[2] = {
-        locals.local_scratch_uav.Get(),
-        locals.local_depth_scratch_uav.Get()
+        locals.shared.scratch_uav.Get(),
+        locals.shared.depth_scratch_uav.Get()
     };
     ctx->CSSetShader(locals.local_h_cs.Get(), nullptr, 0);
     ctx->CSSetConstantBuffers(0u, 1u, &cb0);
@@ -4563,8 +5077,8 @@ bool dispatch_dilate_mv(ID3D11DeviceContext *ctx, ID3D11Device *dev,
 
     // Pass 2：垂直膨胀 (depth_scratch, mv_scratch) -> (flipped_motion_uav, flipped_depth_uav)
     ID3D11ShaderResourceView *srvs_v[2] = {
-        locals.local_depth_scratch_srv.Get(),
-        locals.local_scratch_srv.Get()
+        locals.shared.depth_scratch_srv.Get(),
+        locals.shared.scratch_srv.Get()
     };
     ID3D11UnorderedAccessView *uavs_v[2] = {
         flipped_motion_uav,
@@ -4575,11 +5089,12 @@ bool dispatch_dilate_mv(ID3D11DeviceContext *ctx, ID3D11Device *dev,
     ctx->CSSetUnorderedAccessViews(0u, 2u, uavs_v, keep);
     ctx->Dispatch(gx, gy, 1u);
 
-    NGX_DLSSG_LOG_ONCE(3, dlssg_mv_dilate_active,
+    NGX_DLSSG_LOG_ONCE(3, dlssg_mv_dilate_active_legacy,
                        std::string("ngx_dlssg mv_dilate_active mode=") +
                            (mode == DilateMvMode::Auto ? "auto" : "manual") +
                            " radius=" + std::to_string(radius) +
-                           " sl_dilated=1 w=" + std::to_string(w) + " h=" + std::to_string(h));
+                           " sl_dilated=1 w=" + std::to_string(w) + " h=" + std::to_string(h) +
+                           " algo=legacy");
     return true;
 }
 
@@ -5547,6 +6062,7 @@ bool ensure_flip_device_bound(ID3D11Device *dev) noexcept
             g_flip_cs_dev_failed = false;
             g_dequant_dev_failed = false;
             g_dilate_dev_failed = false;
+            g_dilate_3a_dev_failed = false;
             g_cloth_dev_failed = false;
             g_cloth_apply_dequant_dev_failed = false;
             g_src_depth_ptr = nullptr;
@@ -5656,6 +6172,7 @@ bool ensure_flip_shaders(ID3D11Device *dev, ComPtr<ID3D11ComputeShader> *out_dm,
             g_flip_cs_dev_failed = false;
             g_dequant_dev_failed = false;
             g_dilate_dev_failed = false;
+            g_dilate_3a_dev_failed = false;
             g_cloth_dev_failed = false;
             g_cloth_apply_dequant_dev_failed = false;
             g_src_depth_ptr = nullptr;
@@ -5763,6 +6280,7 @@ void invalidate_flip_cache()
         g_flip_cs_dev_failed = false;
         g_dequant_dev_failed = false;
         g_dilate_dev_failed = false;
+        g_dilate_3a_dev_failed = false;
         g_cloth_dev_failed = false;
         g_cloth_apply_dequant_dev_failed = false;
         g_src_depth_ptr = nullptr;
@@ -8158,7 +8676,10 @@ void on_upscale_submit(const void *input, void *context) noexcept
                                         local_flipped_motion_d11.Get(),
                                         local_flipped_depth_uav.Get(),
                                         local_flipped_motion_uav.Get(), snap_rw, snap_rh,
-                                        snap.pool_epoch, run_dilate_r, dilate_cfg.mode);
+                                        snap.pool_epoch, run_dilate_r, dilate_cfg.mode,
+                                        fi != nullptr ? fi->motion : nullptr,
+                                        snap_dw, snap_dh,
+                                        cd.mvec_scale[0], cd.mvec_scale[1]);
     }
 
     // slSetConstants（ViewportHandle(0)）。
@@ -11258,6 +11779,16 @@ void detach_on_process_exit() noexcept
             (void)g_dilate_scratch_uav.Detach();
             g_dilate_scratch_w = 0;
             g_dilate_scratch_h = 0;
+            (void)g_dilate_mv_3a_cs.Detach();
+            (void)g_dilate_mv_3a_cb.Detach();
+            for (int di = 0; di < 4; ++di)
+            {
+                (void)g_dilate_raw_motion_srvs[di].tex.Detach();
+                (void)g_dilate_raw_motion_srvs[di].srv.Detach();
+                g_dilate_raw_motion_srvs[di].srv_fmt = DXGI_FORMAT_UNKNOWN;
+                g_dilate_raw_motion_srvs[di].tick = 0;
+            }
+            g_dilate_raw_tick = 0;
             (void)g_cloth_seed_cs.Detach();
             (void)g_cloth_jfa_cs.Detach();
             (void)g_cloth_apply_cs.Detach();

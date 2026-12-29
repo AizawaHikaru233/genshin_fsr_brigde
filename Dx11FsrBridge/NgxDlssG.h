@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <cwchar>
 #include <string>
 
@@ -1199,6 +1200,1070 @@ inline std::uint32_t resolve_dilate_mv_radius(const DilateMvConfig &cfg,
         return kMaxDilateMvRadius;
     const std::uint32_t rounded = (render_h + 180u) / 360u;
     return rounded < 1u ? 1u : (rounded > kMaxDilateMvRadius ? kMaxDilateMvRadius : rounded);
+}
+
+// 2026-12-29（§43 3a）：角色边缘自适应膨胀纯逻辑层（与 NgxDlssGDilateHlsl.h 逐位一致）。
+// 为什么不复用 mv_precision::resolved_r10_or_r16_srv_format：该函数会把未知格式兜底成 24，
+// 本路径必须对不支持的原始 MV 格式严格返回 0 以回退旧两遍，避免误创建 SRV 触发设备级熔断。
+inline constexpr float kDilate3aDefaultMinRelJump = 0.02f;
+inline constexpr float kDilate3aDefaultSlopeMargin = 2.0f;
+
+inline std::uint32_t dilate_raw_motion_srv_format(std::uint32_t tex_fmt) noexcept
+{
+    switch (tex_fmt)
+    {
+    case 23u: // DXGI_FORMAT_R10G10B10A2_TYPELESS
+    case 24u: // DXGI_FORMAT_R10G10B10A2_UNORM
+        return 24u;
+    case 11u: // DXGI_FORMAT_R16G16B16A16_UNORM
+        return 11u;
+    default:
+        return 0u;
+    }
+}
+
+inline bool is_dilate_raw_motion_format(std::uint32_t tex_fmt) noexcept
+{
+    return dilate_raw_motion_srv_format(tex_fmt) != 0u;
+}
+
+inline bool is_finite_f32_bits(float v) noexcept
+{
+    std::uint32_t bits = 0u;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return (bits & 0x7F800000u) != 0x7F800000u;
+}
+
+struct DilateBoundary3aStats
+{
+    std::uint64_t fg_pixels = 0;
+    std::uint64_t fg_boundary_pixels = 0;
+    std::uint64_t bg_modified_pixels = 0;
+    std::uint64_t bg_preserved_pixels = 0;
+    std::uint64_t fg_preserved_pixels = 0;
+};
+
+inline DilateBoundary3aStats dilate_mv_boundary_3a_cpu(
+    const float *in_depth,
+    const float *in_mv_x,
+    const float *in_mv_y,
+    const float *in_raw_b,
+    std::uint32_t w,
+    std::uint32_t h,
+    std::uint32_t radius,
+    float *out_depth,
+    float *out_mv_x,
+    float *out_mv_y,
+    float min_rel_jump = kDilate3aDefaultMinRelJump,
+    float slope_margin = kDilate3aDefaultSlopeMargin) noexcept
+{
+    DilateBoundary3aStats stats {};
+    if (in_depth == nullptr || in_mv_x == nullptr || in_mv_y == nullptr ||
+        in_raw_b == nullptr || out_depth == nullptr || out_mv_x == nullptr ||
+        out_mv_y == nullptr || w == 0u || h == 0u)
+        return stats;
+
+    const int iw = static_cast<int>(w);
+    const int ih = static_cast<int>(h);
+    const int r = (radius == 0u)
+                      ? 0
+                      : static_cast<int>(radius > kMaxDilateMvRadius ? kMaxDilateMvRadius : radius);
+
+    auto is_fg = [in_raw_b, w, h](int x, int y) noexcept -> bool
+    {
+        return in_raw_b[static_cast<std::size_t>(h - 1u - static_cast<std::uint32_t>(y)) * w +
+                        static_cast<std::uint32_t>(x)] > 0.5f;
+    };
+
+    auto is_fg_boundary = [&](int x, int y) noexcept -> bool
+    {
+        for (int ny = -1; ny <= 1; ++ny)
+        {
+            const int nby = y + ny;
+            if (nby < 0 || nby >= ih)
+                continue;
+            for (int nx = -1; nx <= 1; ++nx)
+            {
+                if (nx == 0 && ny == 0)
+                    continue;
+                const int nbx = x + nx;
+                if (nbx < 0 || nbx >= iw)
+                    continue;
+                if (!is_fg(nbx, nby))
+                    return true;
+            }
+        }
+        return false;
+    };
+
+    for (int py = 0; py < ih; ++py)
+    {
+        for (int px = 0; px < iw; ++px)
+        {
+            const std::size_t idx =
+                static_cast<std::size_t>(py) * w + static_cast<std::uint32_t>(px);
+            const float d_p = in_depth[idx];
+
+            if (is_fg(px, py))
+            {
+                ++stats.fg_pixels;
+                if (is_fg_boundary(px, py))
+                    ++stats.fg_boundary_pixels;
+                out_depth[idx] = d_p;
+                out_mv_x[idx] = in_mv_x[idx];
+                out_mv_y[idx] = in_mv_y[idx];
+                ++stats.fg_preserved_pixels;
+                continue;
+            }
+
+            if (r == 0)
+            {
+                out_depth[idx] = d_p;
+                out_mv_x[idx] = in_mv_x[idx];
+                out_mv_y[idx] = in_mv_y[idx];
+                ++stats.bg_preserved_pixels;
+                continue;
+            }
+
+            const bool p_valid = is_finite_f32_bits(d_p);
+            float bg_step_p = 0.0f;
+            if (p_valid)
+            {
+                constexpr int kDx[4] = { -1, 1, 0, 0 };
+                constexpr int kDy[4] = { 0, 0, -1, 1 };
+                for (int oi = 0; oi < 4; ++oi)
+                {
+                    const int nbx = px + kDx[oi];
+                    const int nby = py + kDy[oi];
+                    if (nbx < 0 || nbx >= iw || nby < 0 || nby >= ih)
+                        continue;
+                    if (is_fg(nbx, nby))
+                        continue;
+                    const std::size_t nb_idx =
+                        static_cast<std::size_t>(nby) * w + static_cast<std::uint32_t>(nbx);
+                    const float d_nb = in_depth[nb_idx];
+                    if (!is_finite_f32_bits(d_nb))
+                        continue;
+                    const float step = std::fabs(d_nb - d_p);
+                    if (step > bg_step_p)
+                        bg_step_p = step;
+                }
+            }
+
+            bool found = false;
+            float best_d = 0.0f;
+            int best_qx = px;
+            int best_qy = py;
+
+            for (int dy = -r; dy <= r; ++dy)
+            {
+                const int qy = py + dy;
+                if (qy < 0 || qy >= ih)
+                    continue;
+                for (int dx = -r; dx <= r; ++dx)
+                {
+                    if (dx == 0 && dy == 0)
+                        continue;
+                    const int qx = px + dx;
+                    if (qx < 0 || qx >= iw)
+                        continue;
+                    if (!is_fg(qx, qy))
+                        continue;
+                    const std::size_t q_idx =
+                        static_cast<std::size_t>(qy) * w + static_cast<std::uint32_t>(qx);
+                    const float d_q = in_depth[q_idx];
+                    if (!is_finite_f32_bits(d_q) || d_q <= 0.0f)
+                        continue;
+                    if (p_valid)
+                    {
+                        const float jump = d_q - d_p;
+                        const float dist = std::sqrt(static_cast<float>(dx * dx + dy * dy));
+                        const float max_dq = d_q > 1e-6f ? d_q : 1e-6f;
+                        const float rel_thresh = max_dq * min_rel_jump;
+                        const float slope_thresh = bg_step_p * dist * slope_margin;
+                        const float thresh = rel_thresh > slope_thresh ? rel_thresh : slope_thresh;
+                        if (!(jump > thresh))
+                            continue;
+                    }
+                    if (!is_fg_boundary(qx, qy))
+                        continue;
+                    if (!found || d_q > best_d)
+                    {
+                        found = true;
+                        best_d = d_q;
+                        best_qx = qx;
+                        best_qy = qy;
+                    }
+                }
+            }
+
+            if (found)
+            {
+                const std::size_t best_idx =
+                    static_cast<std::size_t>(best_qy) * w + static_cast<std::uint32_t>(best_qx);
+                out_depth[idx] = best_d;
+                out_mv_x[idx] = in_mv_x[best_idx];
+                out_mv_y[idx] = in_mv_y[best_idx];
+                ++stats.bg_modified_pixels;
+            }
+            else
+            {
+                out_depth[idx] = d_p;
+                out_mv_x[idx] = in_mv_x[idx];
+                out_mv_y[idx] = in_mv_y[idx];
+                ++stats.bg_preserved_pixels;
+            }
+        }
+    }
+    return stats;
+}
+
+// 2026-12-29（§43 3b）：显示像素平方距离的精确整数权重（零浮点误差，防 uint32 溢出）。
+// 为什么不引入 <numeric>：保持本纯逻辑头文件最小标准库依赖，使用内联欧几里得 GCD 约分。
+struct DilateDisplayDistWeights
+{
+    std::uint32_t wx2 = 1u;
+    std::uint32_t wy2 = 1u;
+};
+
+inline constexpr std::uint32_t kDilateMaxDistWeightSq = 4194304u; // 2048^2
+
+inline DilateDisplayDistWeights compute_dilate_display_dist_weights(
+    std::uint32_t render_w, std::uint32_t render_h,
+    std::uint32_t display_w, std::uint32_t display_h) noexcept
+{
+    if (render_w == 0u || render_h == 0u || display_w == 0u || display_h == 0u)
+        return { 1u, 1u };
+    const std::uint64_t num_x =
+        static_cast<std::uint64_t>(display_w) * static_cast<std::uint64_t>(render_h);
+    const std::uint64_t num_y =
+        static_cast<std::uint64_t>(display_h) * static_cast<std::uint64_t>(render_w);
+    if (num_x == num_y)
+        return { 1u, 1u };
+
+    std::uint64_t a = num_x;
+    std::uint64_t b = num_y;
+    while (b != 0u)
+    {
+        const std::uint64_t t = a % b;
+        a = b;
+        b = t;
+    }
+    std::uint64_t ux = num_x / a;
+    std::uint64_t uy = num_y / a;
+
+    constexpr std::uint64_t kMaxAxis = 2048u;
+    const std::uint64_t max_u = ux > uy ? ux : uy;
+    if (max_u > kMaxAxis)
+    {
+        const double scale = static_cast<double>(kMaxAxis) / static_cast<double>(max_u);
+        long long sx = std::llround(static_cast<double>(ux) * scale);
+        long long sy = std::llround(static_cast<double>(uy) * scale);
+        if (sx < 1)
+            sx = 1;
+        else if (sx > static_cast<long long>(kMaxAxis))
+            sx = static_cast<long long>(kMaxAxis);
+        if (sy < 1)
+            sy = 1;
+        else if (sy > static_cast<long long>(kMaxAxis))
+            sy = static_cast<long long>(kMaxAxis);
+        ux = static_cast<std::uint64_t>(sx);
+        uy = static_cast<std::uint64_t>(sy);
+    }
+    return { static_cast<std::uint32_t>(ux * ux), static_cast<std::uint32_t>(uy * uy) };
+}
+
+// 2026-12-29（§43 3b）：对称整数取整，供 CPU/HLSL 多层遮挡中间采样点共用同一公式。
+// 1) 半整数向远离零取整满足奇对称，但在精确半整数点不满足端点互换对称；
+// 2) 8 连通步进射线在极端情况下可能穿过 1px 斜向薄墙缝隙。
+inline constexpr int dilate_sym_round_div(int k, int d, int steps) noexcept
+{
+    if (steps <= 0)
+        return 0;
+    const int abs_d = d >= 0 ? d : -d;
+    const int mag = (2 * k * abs_d + steps) / (2 * steps);
+    return d >= 0 ? mag : -mag;
+}
+
+// 2026-12-29（§43 3b-rev2）：静态强深度断层轮廓默认相对跳变阈值（15%）。
+// 为什么定 0.15f：覆盖静态拱形栏杆/梁柱/屋檐对远景与天空，同时过滤光滑地面、砖缝与细小凹凸。
+// 注：传入 0.0f 不禁用分支 B，而是将静态相对跳变阈值设为 0%；仅非有限或负值回退 0.15f。
+inline constexpr float kDilate3bDefaultStaticRelJump = 0.15f;
+
+// 2026-12-29（§43 3b）：最近显示像素距离前景边界点 + 多层遮挡阻断参考实现。
+// 2026-12-29（§43 3b-rev2）：扩展为双来源轮廓边界（动态前景 B>0.5 ∪ 静态强深度断层）与
+// 抗断崖单侧背景梯度 bg_step_p，与 kDilateMvNearest3bHlsl 保持严格一致。
+// 候选排序为「显示平方距离最小 → 等距反向 Z 最大 → 行优先先到者胜出」。
+inline DilateBoundary3aStats dilate_mv_nearest_3b_cpu(
+    const float *in_depth,
+    const float *in_mv_x,
+    const float *in_mv_y,
+    const float *in_raw_b,
+    std::uint32_t w,
+    std::uint32_t h,
+    std::uint32_t radius,
+    float *out_depth,
+    float *out_mv_x,
+    float *out_mv_y,
+    float min_rel_jump = kDilate3aDefaultMinRelJump,
+    float slope_margin = kDilate3aDefaultSlopeMargin,
+    std::uint32_t dist_wx2 = 1u,
+    std::uint32_t dist_wy2 = 1u,
+    float static_rel_jump = kDilate3bDefaultStaticRelJump) noexcept
+{
+    DilateBoundary3aStats stats {};
+    if (in_depth == nullptr || in_mv_x == nullptr || in_mv_y == nullptr ||
+        in_raw_b == nullptr || out_depth == nullptr || out_mv_x == nullptr ||
+        out_mv_y == nullptr || w == 0u || h == 0u)
+        return stats;
+
+    const int iw = static_cast<int>(w);
+    const int ih = static_cast<int>(h);
+    const int r = (radius == 0u)
+                      ? 0
+                      : static_cast<int>(radius > kMaxDilateMvRadius ? kMaxDilateMvRadius : radius);
+    const std::uint32_t wx2 =
+        (dist_wx2 == 0u)
+            ? 1u
+            : (dist_wx2 > kDilateMaxDistWeightSq ? kDilateMaxDistWeightSq : dist_wx2);
+    const std::uint32_t wy2 =
+        (dist_wy2 == 0u)
+            ? 1u
+            : (dist_wy2 > kDilateMaxDistWeightSq ? kDilateMaxDistWeightSq : dist_wy2);
+    // 传入 0.0f 不禁用分支 B，而是将静态相对跳变阈值设为 0%；仅非有限或负值回退 0.15f。
+    const float eff_static_rel_jump =
+        (is_finite_f32_bits(static_rel_jump) && static_rel_jump >= 0.0f)
+            ? static_rel_jump
+            : kDilate3bDefaultStaticRelJump;
+
+    auto is_fg = [in_raw_b, w, h](int x, int y) noexcept -> bool
+    {
+        return in_raw_b[static_cast<std::size_t>(h - 1u - static_cast<std::uint32_t>(y)) * w +
+                        static_cast<std::uint32_t>(x)] > 0.5f;
+    };
+
+    auto is_fg_boundary = [&](int x, int y) noexcept -> bool
+    {
+        for (int ny = -1; ny <= 1; ++ny)
+        {
+            const int nby = y + ny;
+            if (nby < 0 || nby >= ih)
+                continue;
+            for (int nx = -1; nx <= 1; ++nx)
+            {
+                if (nx == 0 && ny == 0)
+                    continue;
+                const int nbx = x + nx;
+                if (nbx < 0 || nbx >= iw)
+                    continue;
+                if (!is_fg(nbx, nby))
+                    return true;
+            }
+        }
+        return false;
+    };
+
+    auto is_static_boundary = [&](int x, int y, float d_q) noexcept -> bool
+    {
+        const float max_dq = d_q > 1e-6f ? d_q : 1e-6f;
+        const float static_thresh_q = max_dq * eff_static_rel_jump;
+        for (int ny = -1; ny <= 1; ++ny)
+        {
+            const int nby = y + ny;
+            if (nby < 0 || nby >= ih)
+                continue;
+            for (int nx = -1; nx <= 1; ++nx)
+            {
+                if (nx == 0 && ny == 0)
+                    continue;
+                const int nbx = x + nx;
+                if (nbx < 0 || nbx >= iw)
+                    continue;
+                const float d_nb = in_depth[static_cast<std::size_t>(nby) * w +
+                                            static_cast<std::uint32_t>(nbx)];
+                if (is_finite_f32_bits(d_nb) && (d_q - d_nb) > static_thresh_q)
+                    return true;
+            }
+        }
+        return false;
+    };
+
+    auto eval_bg_axis = [&](int px, int py, float d_p, int ox, int oy) noexcept -> float
+    {
+        bool valid_a = false;
+        float step_a = 0.0f;
+        const int ax = px - ox;
+        const int ay = py - oy;
+        if (ax >= 0 && ax < iw && ay >= 0 && ay < ih && !is_fg(ax, ay))
+        {
+            const float d_nb =
+                in_depth[static_cast<std::size_t>(ay) * w + static_cast<std::uint32_t>(ax)];
+            if (is_finite_f32_bits(d_nb))
+            {
+                const float max_dnb = d_nb > 1e-6f ? d_nb : 1e-6f;
+                if (!((d_nb - d_p) > max_dnb * eff_static_rel_jump))
+                {
+                    valid_a = true;
+                    step_a = std::fabs(d_nb - d_p);
+                }
+            }
+        }
+
+        bool valid_b = false;
+        float step_b = 0.0f;
+        const int bx = px + ox;
+        const int by = py + oy;
+        if (bx >= 0 && bx < iw && by >= 0 && by < ih && !is_fg(bx, by))
+        {
+            const float d_nb =
+                in_depth[static_cast<std::size_t>(by) * w + static_cast<std::uint32_t>(bx)];
+            if (is_finite_f32_bits(d_nb))
+            {
+                const float max_dnb = d_nb > 1e-6f ? d_nb : 1e-6f;
+                if (!((d_nb - d_p) > max_dnb * eff_static_rel_jump))
+                {
+                    valid_b = true;
+                    step_b = std::fabs(d_nb - d_p);
+                }
+            }
+        }
+
+        if (valid_a && valid_b)
+            return step_a < step_b ? step_a : step_b;
+        if (valid_a)
+            return step_a;
+        if (valid_b)
+            return step_b;
+        return 0.0f;
+    };
+
+    for (int py = 0; py < ih; ++py)
+    {
+        for (int px = 0; px < iw; ++px)
+        {
+            const std::size_t idx =
+                static_cast<std::size_t>(py) * w + static_cast<std::uint32_t>(px);
+            const float d_p = in_depth[idx];
+
+            if (is_fg(px, py))
+            {
+                ++stats.fg_pixels;
+                if (is_fg_boundary(px, py))
+                    ++stats.fg_boundary_pixels;
+                out_depth[idx] = d_p;
+                out_mv_x[idx] = in_mv_x[idx];
+                out_mv_y[idx] = in_mv_y[idx];
+                ++stats.fg_preserved_pixels;
+                continue;
+            }
+
+            if (r == 0)
+            {
+                out_depth[idx] = d_p;
+                out_mv_x[idx] = in_mv_x[idx];
+                out_mv_y[idx] = in_mv_y[idx];
+                ++stats.bg_preserved_pixels;
+                continue;
+            }
+
+            const bool p_valid = is_finite_f32_bits(d_p);
+            float bg_step_p = 0.0f;
+            if (p_valid)
+            {
+                const float step_x = eval_bg_axis(px, py, d_p, 1, 0);
+                const float step_y = eval_bg_axis(px, py, d_p, 0, 1);
+                bg_step_p = step_x > step_y ? step_x : step_y;
+            }
+
+            bool found = false;
+            std::uint32_t best_dist2 = 0u;
+            float best_d = 0.0f;
+            int best_qx = px;
+            int best_qy = py;
+
+            for (int dy = -r; dy <= r; ++dy)
+            {
+                const int qy = py + dy;
+                if (qy < 0 || qy >= ih)
+                    continue;
+                for (int dx = -r; dx <= r; ++dx)
+                {
+                    if (dx == 0 && dy == 0)
+                        continue;
+                    const int qx = px + dx;
+                    if (qx < 0 || qx >= iw)
+                        continue;
+                    const std::uint32_t cand_dist2 =
+                        static_cast<std::uint32_t>(dx * dx) * wx2 +
+                        static_cast<std::uint32_t>(dy * dy) * wy2;
+                    if (found && cand_dist2 > best_dist2)
+                        continue;
+                    const std::size_t q_idx =
+                        static_cast<std::size_t>(qy) * w + static_cast<std::uint32_t>(qx);
+                    const float d_q = in_depth[q_idx];
+                    if (!is_finite_f32_bits(d_q) || d_q <= 0.0f)
+                        continue;
+                    if (found && cand_dist2 == best_dist2 && !(d_q > best_d))
+                        continue;
+
+                    const bool q_is_fg = is_fg(qx, qy);
+                    const float cand_rel_jump = q_is_fg ? min_rel_jump : eff_static_rel_jump;
+                    if (p_valid)
+                    {
+                        const float jump = d_q - d_p;
+                        const float dist = std::sqrt(static_cast<float>(dx * dx + dy * dy));
+                        const float max_dq = d_q > 1e-6f ? d_q : 1e-6f;
+                        const float rel_thresh = max_dq * cand_rel_jump;
+                        const float slope_thresh = bg_step_p * dist * slope_margin;
+                        const float thresh = rel_thresh > slope_thresh ? rel_thresh : slope_thresh;
+                        if (!(jump > thresh))
+                            continue;
+                    }
+                    const bool is_boundary =
+                        q_is_fg ? is_fg_boundary(qx, qy) : is_static_boundary(qx, qy, d_q);
+                    if (!is_boundary)
+                        continue;
+
+                    bool occluded = false;
+                    const int adx = dx >= 0 ? dx : -dx;
+                    const int ady = dy >= 0 ? dy : -dy;
+                    const int steps = adx > ady ? adx : ady;
+                    if (steps > 1)
+                    {
+                        for (int k = 1; k < steps; ++k)
+                        {
+                            const int ox = dilate_sym_round_div(k, dx, steps);
+                            const int oy = dilate_sym_round_div(k, dy, steps);
+                            const std::size_t m_idx =
+                                static_cast<std::size_t>(py + oy) * w +
+                                static_cast<std::uint32_t>(px + ox);
+                            const float d_m = in_depth[m_idx];
+                            if (is_finite_f32_bits(d_m))
+                            {
+                                const float max_dm = d_m > 1e-6f ? d_m : 1e-6f;
+                                if ((d_m - d_q) > max_dm * min_rel_jump)
+                                {
+                                    occluded = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (occluded)
+                        continue;
+
+                    found = true;
+                    best_dist2 = cand_dist2;
+                    best_d = d_q;
+                    best_qx = qx;
+                    best_qy = qy;
+                }
+            }
+
+            if (found)
+            {
+                const std::size_t best_idx =
+                    static_cast<std::size_t>(best_qy) * w + static_cast<std::uint32_t>(best_qx);
+                out_depth[idx] = best_d;
+                out_mv_x[idx] = in_mv_x[best_idx];
+                out_mv_y[idx] = in_mv_y[best_idx];
+                ++stats.bg_modified_pixels;
+            }
+            else
+            {
+                out_depth[idx] = d_p;
+                out_mv_x[idx] = in_mv_x[idx];
+                out_mv_y[idx] = in_mv_y[idx];
+                ++stats.bg_preserved_pixels;
+            }
+        }
+    }
+    return stats;
+}
+
+// 2026-12-29（§43 3c）：相对显示像素速度各向同性自适应宽度默认值。
+// 为什么选 2.0f 与 0.5f：对齐交接书 §4 表（v<2 零膨胀、v=4->2px、v=8->4px、4K v>=12->6px 满半径）。
+// 注：vel_deadzone_px == 0.0f 表示关闭死区（v == 0.0f 仍经 max(1, ceil(0)) 保留最小 1 显示像素）。
+inline constexpr float kDilate3cDefaultVelDeadzonePx = 2.0f;
+inline constexpr float kDilate3cDefaultVelHalfScale = 0.5f;
+
+// 2026-12-29（§43 3c）：将显示像素保护宽度换算为单轴输入像素半径。
+// 入参口径：调用方通常传入 <=0 或 >=1 的整数显示像素宽度（max(1, ceil(eff_half_scale * v))）；
+// 若传入 (0, 1) 或小数宽度，按最小 1 显示像素 / std::ceil 向上取整兜底。
+// 为什么在 max_r<=16 && render_dim<=65535 && display_dim<=65535 时走整数快路径：
+// 消除 1440p->4K 等非 2 的幂比例上的 +1 ULP 浮点 ceil 误抬升，且上界远低于 uint32 上限。
+inline std::uint32_t compute_dilate_3c_axis_radius(float width_disp_f,
+                                                   std::uint32_t max_r,
+                                                   std::uint32_t render_dim,
+                                                   std::uint32_t display_dim) noexcept
+{
+    if (max_r == 0u)
+        return 0u;
+    if (render_dim == 0u || display_dim == 0u || !is_finite_f32_bits(width_disp_f))
+        return max_r;
+    if (width_disp_f <= 0.0f)
+        return 0u;
+    if (!(width_disp_f < 4294967296.0f))
+        return max_r;
+
+    if (max_r <= 16u && render_dim <= 65535u && display_dim <= 65535u)
+    {
+        const std::uint32_t max_disp_needed =
+            (max_r * display_dim + render_dim - 1u) / render_dim;
+        if (!(width_disp_f < static_cast<float>(max_disp_needed)))
+            return max_r;
+        const std::uint32_t w_px =
+            (width_disp_f < 1.0f) ? 1u : static_cast<std::uint32_t>(std::ceil(width_disp_f));
+        const std::uint32_t r_axis =
+            (w_px * render_dim + display_dim - 1u) / display_dim;
+        if (r_axis < 1u)
+            return 1u;
+        return r_axis > max_r ? max_r : r_axis;
+    }
+
+    const float max_disp_needed_f = std::ceil(
+        static_cast<float>(max_r) * static_cast<float>(display_dim) /
+        static_cast<float>(render_dim));
+    if (!is_finite_f32_bits(max_disp_needed_f) || !(width_disp_f < max_disp_needed_f))
+        return max_r;
+    const float w_px_f = (width_disp_f < 1.0f) ? 1.0f : std::ceil(width_disp_f);
+    const float r_axis_f = std::ceil(
+        w_px_f * static_cast<float>(render_dim) / static_cast<float>(display_dim));
+    if (!is_finite_f32_bits(r_axis_f) || r_axis_f <= 1.0f)
+        return 1u;
+    if (!(r_axis_f < 4294967296.0f) || !(r_axis_f < static_cast<float>(max_r)))
+        return max_r;
+    const std::uint32_t r_axis = static_cast<std::uint32_t>(r_axis_f);
+    if (r_axis < 1u)
+        return 1u;
+    return r_axis > max_r ? max_r : r_axis;
+}
+
+// 2026-12-29（§43 3c）：固定 3b-rev2 全部候选来源、断层/斜率判定、选点与多层遮挡阻断，
+// 仅在选定 best_q 后按相对显示像素速度大小各向同性门控采用宽度 (rx, ry)。
+// 为什么缺元数据/非有限值一律 fail-open 保留满半径：避免异常 mvec_scale 或 NaN MV 撤掉轮廓保护。
+inline DilateBoundary3aStats dilate_mv_vel_3c_cpu(
+    const float *in_depth,
+    const float *in_mv_x,
+    const float *in_mv_y,
+    const float *in_raw_b,
+    std::uint32_t w,
+    std::uint32_t h,
+    std::uint32_t radius,
+    float *out_depth,
+    float *out_mv_x,
+    float *out_mv_y,
+    float min_rel_jump = kDilate3aDefaultMinRelJump,
+    float slope_margin = kDilate3aDefaultSlopeMargin,
+    std::uint32_t dist_wx2 = 1u,
+    std::uint32_t dist_wy2 = 1u,
+    float static_rel_jump = kDilate3bDefaultStaticRelJump,
+    float mv_to_disp_x = 0.0f,
+    float mv_to_disp_y = 0.0f,
+    std::uint32_t display_w = 0u,
+    std::uint32_t display_h = 0u,
+    float vel_deadzone_px = kDilate3cDefaultVelDeadzonePx,
+    float vel_half_scale = kDilate3cDefaultVelHalfScale) noexcept
+{
+    DilateBoundary3aStats stats {};
+    if (in_depth == nullptr || in_mv_x == nullptr || in_mv_y == nullptr ||
+        in_raw_b == nullptr || out_depth == nullptr || out_mv_x == nullptr ||
+        out_mv_y == nullptr || w == 0u || h == 0u)
+        return stats;
+
+    const int iw = static_cast<int>(w);
+    const int ih = static_cast<int>(h);
+    const int r = (radius == 0u)
+                      ? 0
+                      : static_cast<int>(radius > kMaxDilateMvRadius ? kMaxDilateMvRadius : radius);
+    const std::uint32_t wx2 =
+        (dist_wx2 == 0u)
+            ? 1u
+            : (dist_wx2 > kDilateMaxDistWeightSq ? kDilateMaxDistWeightSq : dist_wx2);
+    const std::uint32_t wy2 =
+        (dist_wy2 == 0u)
+            ? 1u
+            : (dist_wy2 > kDilateMaxDistWeightSq ? kDilateMaxDistWeightSq : dist_wy2);
+    const float eff_static_rel_jump =
+        (is_finite_f32_bits(static_rel_jump) && static_rel_jump >= 0.0f)
+            ? static_rel_jump
+            : kDilate3bDefaultStaticRelJump;
+    // vel_deadzone_px == 0.0f 表示关闭死区（v == 0 仍保留最小 1 显示像素）；仅非有限或负值回退 2.0f。
+    const float eff_deadzone =
+        (is_finite_f32_bits(vel_deadzone_px) && vel_deadzone_px >= 0.0f)
+            ? vel_deadzone_px
+            : kDilate3cDefaultVelDeadzonePx;
+    const float eff_half_scale =
+        (is_finite_f32_bits(vel_half_scale) && vel_half_scale > 0.0f)
+            ? vel_half_scale
+            : kDilate3cDefaultVelHalfScale;
+
+    auto is_fg = [in_raw_b, w, h](int x, int y) noexcept -> bool
+    {
+        return in_raw_b[static_cast<std::size_t>(h - 1u - static_cast<std::uint32_t>(y)) * w +
+                        static_cast<std::uint32_t>(x)] > 0.5f;
+    };
+
+    auto is_fg_boundary = [&](int x, int y) noexcept -> bool
+    {
+        for (int ny = -1; ny <= 1; ++ny)
+        {
+            const int nby = y + ny;
+            if (nby < 0 || nby >= ih)
+                continue;
+            for (int nx = -1; nx <= 1; ++nx)
+            {
+                if (nx == 0 && ny == 0)
+                    continue;
+                const int nbx = x + nx;
+                if (nbx < 0 || nbx >= iw)
+                    continue;
+                if (!is_fg(nbx, nby))
+                    return true;
+            }
+        }
+        return false;
+    };
+
+    auto is_static_boundary = [&](int x, int y, float d_q) noexcept -> bool
+    {
+        const float max_dq = d_q > 1e-6f ? d_q : 1e-6f;
+        const float static_thresh_q = max_dq * eff_static_rel_jump;
+        for (int ny = -1; ny <= 1; ++ny)
+        {
+            const int nby = y + ny;
+            if (nby < 0 || nby >= ih)
+                continue;
+            for (int nx = -1; nx <= 1; ++nx)
+            {
+                if (nx == 0 && ny == 0)
+                    continue;
+                const int nbx = x + nx;
+                if (nbx < 0 || nbx >= iw)
+                    continue;
+                const float d_nb = in_depth[static_cast<std::size_t>(nby) * w +
+                                            static_cast<std::uint32_t>(nbx)];
+                if (is_finite_f32_bits(d_nb) && (d_q - d_nb) > static_thresh_q)
+                    return true;
+            }
+        }
+        return false;
+    };
+
+    auto eval_bg_axis = [&](int px, int py, float d_p, int ox, int oy) noexcept -> float
+    {
+        bool valid_a = false;
+        float step_a = 0.0f;
+        const int ax = px - ox;
+        const int ay = py - oy;
+        if (ax >= 0 && ax < iw && ay >= 0 && ay < ih && !is_fg(ax, ay))
+        {
+            const float d_nb =
+                in_depth[static_cast<std::size_t>(ay) * w + static_cast<std::uint32_t>(ax)];
+            if (is_finite_f32_bits(d_nb))
+            {
+                const float max_dnb = d_nb > 1e-6f ? d_nb : 1e-6f;
+                if (!((d_nb - d_p) > max_dnb * eff_static_rel_jump))
+                {
+                    valid_a = true;
+                    step_a = std::fabs(d_nb - d_p);
+                }
+            }
+        }
+
+        bool valid_b = false;
+        float step_b = 0.0f;
+        const int bx = px + ox;
+        const int by = py + oy;
+        if (bx >= 0 && bx < iw && by >= 0 && by < ih && !is_fg(bx, by))
+        {
+            const float d_nb =
+                in_depth[static_cast<std::size_t>(by) * w + static_cast<std::uint32_t>(bx)];
+            if (is_finite_f32_bits(d_nb))
+            {
+                const float max_dnb = d_nb > 1e-6f ? d_nb : 1e-6f;
+                if (!((d_nb - d_p) > max_dnb * eff_static_rel_jump))
+                {
+                    valid_b = true;
+                    step_b = std::fabs(d_nb - d_p);
+                }
+            }
+        }
+
+        if (valid_a && valid_b)
+            return step_a < step_b ? step_a : step_b;
+        if (valid_a)
+            return step_a;
+        if (valid_b)
+            return step_b;
+        return 0.0f;
+    };
+
+    const bool scale_valid =
+        is_finite_f32_bits(mv_to_disp_x) && is_finite_f32_bits(mv_to_disp_y) &&
+        std::fabs(mv_to_disp_x) > 0.0f && std::fabs(mv_to_disp_y) > 0.0f;
+
+    for (int py = 0; py < ih; ++py)
+    {
+        for (int px = 0; px < iw; ++px)
+        {
+            const std::size_t idx =
+                static_cast<std::size_t>(py) * w + static_cast<std::uint32_t>(px);
+            const float d_p = in_depth[idx];
+
+            if (is_fg(px, py))
+            {
+                ++stats.fg_pixels;
+                if (is_fg_boundary(px, py))
+                    ++stats.fg_boundary_pixels;
+                out_depth[idx] = d_p;
+                out_mv_x[idx] = in_mv_x[idx];
+                out_mv_y[idx] = in_mv_y[idx];
+                ++stats.fg_preserved_pixels;
+                continue;
+            }
+
+            if (r == 0)
+            {
+                out_depth[idx] = d_p;
+                out_mv_x[idx] = in_mv_x[idx];
+                out_mv_y[idx] = in_mv_y[idx];
+                ++stats.bg_preserved_pixels;
+                continue;
+            }
+
+            const bool p_valid = is_finite_f32_bits(d_p);
+            float bg_step_p = 0.0f;
+            if (p_valid)
+            {
+                const float step_x = eval_bg_axis(px, py, d_p, 1, 0);
+                const float step_y = eval_bg_axis(px, py, d_p, 0, 1);
+                bg_step_p = step_x > step_y ? step_x : step_y;
+            }
+
+            bool found = false;
+            std::uint32_t best_dist2 = 0u;
+            float best_d = 0.0f;
+            int best_qx = px;
+            int best_qy = py;
+
+            for (int dy = -r; dy <= r; ++dy)
+            {
+                const int qy = py + dy;
+                if (qy < 0 || qy >= ih)
+                    continue;
+                for (int dx = -r; dx <= r; ++dx)
+                {
+                    if (dx == 0 && dy == 0)
+                        continue;
+                    const int qx = px + dx;
+                    if (qx < 0 || qx >= iw)
+                        continue;
+                    const std::uint32_t cand_dist2 =
+                        static_cast<std::uint32_t>(dx * dx) * wx2 +
+                        static_cast<std::uint32_t>(dy * dy) * wy2;
+                    if (found && cand_dist2 > best_dist2)
+                        continue;
+                    const std::size_t q_idx =
+                        static_cast<std::size_t>(qy) * w + static_cast<std::uint32_t>(qx);
+                    const float d_q = in_depth[q_idx];
+                    if (!is_finite_f32_bits(d_q) || d_q <= 0.0f)
+                        continue;
+                    if (found && cand_dist2 == best_dist2 && !(d_q > best_d))
+                        continue;
+
+                    const bool q_is_fg = is_fg(qx, qy);
+                    const float cand_rel_jump = q_is_fg ? min_rel_jump : eff_static_rel_jump;
+                    if (p_valid)
+                    {
+                        const float jump = d_q - d_p;
+                        const float dist = std::sqrt(static_cast<float>(dx * dx + dy * dy));
+                        const float max_dq = d_q > 1e-6f ? d_q : 1e-6f;
+                        const float rel_thresh = max_dq * cand_rel_jump;
+                        const float slope_thresh = bg_step_p * dist * slope_margin;
+                        const float thresh = rel_thresh > slope_thresh ? rel_thresh : slope_thresh;
+                        if (!(jump > thresh))
+                            continue;
+                    }
+                    const bool is_boundary =
+                        q_is_fg ? is_fg_boundary(qx, qy) : is_static_boundary(qx, qy, d_q);
+                    if (!is_boundary)
+                        continue;
+
+                    bool occluded = false;
+                    const int adx = dx >= 0 ? dx : -dx;
+                    const int ady = dy >= 0 ? dy : -dy;
+                    const int steps = adx > ady ? adx : ady;
+                    if (steps > 1)
+                    {
+                        for (int k = 1; k < steps; ++k)
+                        {
+                            const int ox = dilate_sym_round_div(k, dx, steps);
+                            const int oy = dilate_sym_round_div(k, dy, steps);
+                            const std::size_t m_idx =
+                                static_cast<std::size_t>(py + oy) * w +
+                                static_cast<std::uint32_t>(px + ox);
+                            const float d_m = in_depth[m_idx];
+                            if (is_finite_f32_bits(d_m))
+                            {
+                                const float max_dm = d_m > 1e-6f ? d_m : 1e-6f;
+                                if ((d_m - d_q) > max_dm * min_rel_jump)
+                                {
+                                    occluded = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (occluded)
+                        continue;
+
+                    found = true;
+                    best_dist2 = cand_dist2;
+                    best_d = d_q;
+                    best_qx = qx;
+                    best_qy = qy;
+                }
+            }
+
+            if (found)
+            {
+                const std::size_t best_idx =
+                    static_cast<std::size_t>(best_qy) * w + static_cast<std::uint32_t>(best_qx);
+                const float mv_px = in_mv_x[idx];
+                const float mv_py = in_mv_y[idx];
+                const float mv_qx = in_mv_x[best_idx];
+                const float mv_qy = in_mv_y[best_idx];
+
+                bool mv_valid = false;
+                float v_sq = 0.0f;
+                if (scale_valid)
+                {
+                    const float dvx = (mv_qx - mv_px) * mv_to_disp_x;
+                    const float dvy = (mv_qy - mv_py) * mv_to_disp_y;
+                    v_sq = dvx * dvx + dvy * dvy;
+                    mv_valid = is_finite_f32_bits(mv_px) && is_finite_f32_bits(mv_py) &&
+                               is_finite_f32_bits(mv_qx) && is_finite_f32_bits(mv_qy) &&
+                               is_finite_f32_bits(dvx) && is_finite_f32_bits(dvy) &&
+                               is_finite_f32_bits(v_sq);
+                }
+
+                bool adopt = false;
+                if (!mv_valid)
+                {
+                    adopt = true;
+                }
+                else
+                {
+                    const float v = std::sqrt(v_sq);
+                    if (v < eff_deadzone)
+                    {
+                        adopt = false;
+                    }
+                    else
+                    {
+                        const float scaled_ceil = std::ceil(eff_half_scale * v);
+                        const float width_disp_f = scaled_ceil > 1.0f ? scaled_ceil : 1.0f;
+                        const std::uint32_t max_r = static_cast<std::uint32_t>(r);
+                        const std::uint32_t rx =
+                            compute_dilate_3c_axis_radius(width_disp_f, max_r, w, display_w);
+                        const std::uint32_t ry =
+                            compute_dilate_3c_axis_radius(width_disp_f, max_r, h, display_h);
+                        const std::uint32_t adx_q = static_cast<std::uint32_t>(
+                            best_qx >= px ? (best_qx - px) : (px - best_qx));
+                        const std::uint32_t ady_q = static_cast<std::uint32_t>(
+                            best_qy >= py ? (best_qy - py) : (py - best_qy));
+                        adopt = (adx_q <= rx && ady_q <= ry);
+                    }
+                }
+
+                if (adopt)
+                {
+                    out_depth[idx] = best_d;
+                    out_mv_x[idx] = mv_qx;
+                    out_mv_y[idx] = mv_qy;
+                    ++stats.bg_modified_pixels;
+                }
+                else
+                {
+                    out_depth[idx] = d_p;
+                    out_mv_x[idx] = mv_px;
+                    out_mv_y[idx] = mv_py;
+                    ++stats.bg_preserved_pixels;
+                }
+            }
+            else
+            {
+                out_depth[idx] = d_p;
+                out_mv_x[idx] = in_mv_x[idx];
+                out_mv_y[idx] = in_mv_y[idx];
+                ++stats.bg_preserved_pixels;
+            }
+        }
+    }
+    return stats;
+}
+
+// 2026-12-29（§43 3a）：模拟旧全屏方形两遍最大反向 Z 膨胀，返回改写的非前景背景像素数。
+// 零动态分配，供纯逻辑单测与离线汇总报告与 3a 做同场景对照。
+inline std::uint64_t dilate_mv_legacy_cpu(const float *in_depth,
+                                          const float *in_raw_b,
+                                          std::uint32_t w,
+                                          std::uint32_t h,
+                                          std::uint32_t radius) noexcept
+{
+    if (in_depth == nullptr || in_raw_b == nullptr || w == 0u || h == 0u || radius == 0u)
+        return 0u;
+    const int iw = static_cast<int>(w);
+    const int ih = static_cast<int>(h);
+    const int r = static_cast<int>(radius > kMaxDilateMvRadius ? kMaxDilateMvRadius : radius);
+    std::uint64_t bg_modified = 0u;
+
+    for (int py = 0; py < ih; ++py)
+    {
+        for (int px = 0; px < iw; ++px)
+        {
+            const bool fg = in_raw_b[static_cast<std::size_t>(h - 1u -
+                                                              static_cast<std::uint32_t>(py)) *
+                                         w +
+                                     static_cast<std::uint32_t>(px)] > 0.5f;
+            if (fg)
+                continue;
+
+            const std::size_t idx =
+                static_cast<std::size_t>(py) * w + static_cast<std::uint32_t>(px);
+            const float d_p = in_depth[idx];
+            const bool p_valid = is_finite_f32_bits(d_p);
+            bool modified = false;
+
+            const int y0 = py - r > 0 ? py - r : 0;
+            const int y1 = py + r < ih - 1 ? py + r : ih - 1;
+            const int x0 = px - r > 0 ? px - r : 0;
+            const int x1 = px + r < iw - 1 ? px + r : iw - 1;
+
+            for (int qy = y0; qy <= y1 && !modified; ++qy)
+            {
+                for (int qx = x0; qx <= x1; ++qx)
+                {
+                    if (qx == px && qy == py)
+                        continue;
+                    const std::size_t q_idx =
+                        static_cast<std::size_t>(qy) * w + static_cast<std::uint32_t>(qx);
+                    const float d_q = in_depth[q_idx];
+                    if (!is_finite_f32_bits(d_q))
+                        continue;
+                    if (!p_valid || d_q > d_p)
+                    {
+                        modified = true;
+                        break;
+                    }
+                }
+            }
+            if (modified)
+                ++bg_modified;
+        }
+    }
+    return bg_modified;
 }
 
 inline float sanitize_finite(float v, float fallback = 0.0f) noexcept

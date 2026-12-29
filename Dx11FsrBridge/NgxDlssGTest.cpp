@@ -16,6 +16,7 @@
 #include <cstring>
 #include <cwchar>
 #include <limits>
+#include <vector>
 
 namespace
 {
@@ -841,6 +842,857 @@ void test_dilate_mv_pure_logic()
         in.motion_vectors_dilated = true;
         const ConstantsData cd = build_constants(in);
         CHECK(cd.motion_vectors_dilated);
+    }
+}
+
+// 2026-12-29（§43 3a）：边界受限 2D 膨胀纯逻辑层测试。
+void test_dilate_mv_boundary_3a_pure_logic()
+{
+    using ngx_dlssg::DilateBoundary3aStats;
+    using ngx_dlssg::dilate_mv_boundary_3a_cpu;
+    using ngx_dlssg::dilate_mv_legacy_cpu;
+    using ngx_dlssg::dilate_raw_motion_srv_format;
+    using ngx_dlssg::is_dilate_raw_motion_format;
+
+    auto fbits = [](float v) noexcept -> std::uint32_t
+    {
+        std::uint32_t b = 0u;
+        std::memcpy(&b, &v, sizeof(b));
+        return b;
+    };
+
+    // 格式映射正负例（绝不允许把未知格式兜底成 24）
+    CHECK_EQ(dilate_raw_motion_srv_format(23u), 24u);
+    CHECK_EQ(dilate_raw_motion_srv_format(24u), 24u);
+    CHECK_EQ(dilate_raw_motion_srv_format(11u), 11u);
+    CHECK(is_dilate_raw_motion_format(23u));
+    CHECK(is_dilate_raw_motion_format(24u));
+    CHECK(is_dilate_raw_motion_format(11u));
+    for (const std::uint32_t bad_fmt : { 0u, 27u, 28u, 41u, 45u, 10u })
+    {
+        CHECK_EQ(dilate_raw_motion_srv_format(bad_fmt), 0u);
+        CHECK(!is_dilate_raw_motion_format(bad_fmt));
+    }
+
+    struct Buffers
+    {
+        std::uint32_t w = 0;
+        std::uint32_t h = 0;
+        std::vector<float> in_d;
+        std::vector<float> in_mx;
+        std::vector<float> in_my;
+        std::vector<float> in_raw_b;
+        std::vector<float> out_d;
+        std::vector<float> out_mx;
+        std::vector<float> out_my;
+
+        Buffers(std::uint32_t width, std::uint32_t height, float bg_d = 0.1f)
+            : w(width), h(height),
+              in_d(static_cast<std::size_t>(width) * height, bg_d),
+              in_mx(static_cast<std::size_t>(width) * height, 0.0f),
+              in_my(static_cast<std::size_t>(width) * height, 0.0f),
+              in_raw_b(static_cast<std::size_t>(width) * height, 0.0f),
+              out_d(static_cast<std::size_t>(width) * height, 0.0f),
+              out_mx(static_cast<std::size_t>(width) * height, 0.0f),
+              out_my(static_cast<std::size_t>(width) * height, 0.0f)
+        {
+        }
+
+        void set_fg(std::uint32_t x, std::uint32_t y, float d, float mx, float my,
+                    float raw_b = 1.0f)
+        {
+            const std::size_t idx = static_cast<std::size_t>(y) * w + x;
+            const std::size_t raw_idx = static_cast<std::size_t>(h - 1u - y) * w + x;
+            in_d[idx] = d;
+            in_mx[idx] = mx;
+            in_my[idx] = my;
+            in_raw_b[raw_idx] = raw_b;
+        }
+
+        DilateBoundary3aStats run(std::uint32_t r)
+        {
+            return dilate_mv_boundary_3a_cpu(in_d.data(), in_mx.data(), in_my.data(),
+                                             in_raw_b.data(), w, h, r, out_d.data(),
+                                             out_mx.data(), out_my.data());
+        }
+    };
+
+    // 1. 240x240 内含 80x140 矩形（r=6）：旧算法与 3a 均覆盖外缘 2,784，前景内部 0 改写
+    {
+        Buffers b(240u, 240u, 0.1f);
+        for (std::uint32_t y = 50u; y < 190u; ++y)
+        {
+            for (std::uint32_t x = 80u; x < 160u; ++x)
+            {
+                const bool edge = (x == 80u || x == 159u || y == 50u || y == 189u);
+                const float d = edge ? 0.6f : 0.9f; // 内部故意放更大深度，验证不会被当来源扩散
+                b.set_fg(x, y, d, edge ? 1.5f : -3.0f, edge ? -0.5f : 2.0f);
+            }
+        }
+        const std::uint64_t legacy_mod =
+            dilate_mv_legacy_cpu(b.in_d.data(), b.in_raw_b.data(), b.w, b.h, 6u);
+        const DilateBoundary3aStats st = b.run(6u);
+        CHECK_EQ(legacy_mod, 2784u);
+        CHECK_EQ(st.fg_pixels, 80u * 140u);
+        CHECK_EQ(st.fg_boundary_pixels, 2u * 80u + 2u * (140u - 2u));
+        CHECK_EQ(st.bg_modified_pixels, 2784u);
+        CHECK_EQ(st.fg_preserved_pixels, 80u * 140u);
+
+        bool fg_untouched = true;
+        bool paired_ok = true;
+        for (std::uint32_t y = 0u; y < b.h; ++y)
+        {
+            for (std::uint32_t x = 0u; x < b.w; ++x)
+            {
+                const std::size_t idx = static_cast<std::size_t>(y) * b.w + x;
+                const bool fg = (x >= 80u && x < 160u && y >= 50u && y < 190u);
+                if (fg)
+                {
+                    if (fbits(b.out_d[idx]) != fbits(b.in_d[idx]) ||
+                        fbits(b.out_mx[idx]) != fbits(b.in_mx[idx]) ||
+                        fbits(b.out_my[idx]) != fbits(b.in_my[idx]))
+                        fg_untouched = false;
+                }
+                else if (fbits(b.out_d[idx]) != fbits(b.in_d[idx]))
+                {
+                    // 所有外缘被改写的像素必须取自边界（d=0.6, mv=(1.5, -0.5)），而非内部（0.9）
+                    if (fbits(b.out_d[idx]) != fbits(0.6f) ||
+                        fbits(b.out_mx[idx]) != fbits(1.5f) ||
+                        fbits(b.out_my[idx]) != fbits(-0.5f))
+                        paired_ok = false;
+                }
+            }
+        }
+        CHECK(fg_untouched);
+        CHECK(paired_ok);
+    }
+
+    // 2. 连续斜面（无高 B 与含局部高 B 两种）：0 像素误改
+    {
+        Buffers b(64u, 64u, 0.2f);
+        for (std::uint32_t y = 0u; y < 64u; ++y)
+        {
+            for (std::uint32_t x = 0u; x < 64u; ++x)
+            {
+                const std::size_t idx = static_cast<std::size_t>(y) * 64u + x;
+                b.in_d[idx] = 0.2f + 0.002f * static_cast<float>(x);
+            }
+        }
+        const std::uint64_t legacy_mod =
+            dilate_mv_legacy_cpu(b.in_d.data(), b.in_raw_b.data(), b.w, b.h, 6u);
+        const DilateBoundary3aStats st_no_fg = b.run(6u);
+        CHECK(legacy_mod > 0u);
+        CHECK_EQ(st_no_fg.bg_modified_pixels, 0u);
+
+        // 局部高 B 贴合斜面本身：不应突破 bg_step_p * dist * slope_margin
+        for (std::uint32_t y = 28u; y < 36u; ++y)
+        {
+            for (std::uint32_t x = 28u; x < 36u; ++x)
+            {
+                const float d = 0.2f + 0.002f * static_cast<float>(x);
+                b.set_fg(x, y, d, 1.0f, 0.0f);
+            }
+        }
+        const DilateBoundary3aStats st_with_fg = b.run(6u);
+        CHECK_EQ(st_with_fg.bg_modified_pixels, 0u);
+    }
+
+    // 3. 近处柱子遮挡（d_p > d_q）：近物 0 像素被远处角色覆盖
+    {
+        Buffers b(64u, 64u, 0.1f);
+        for (std::uint32_t y = 20u; y < 44u; ++y)
+            for (std::uint32_t x = 16u; x < 26u; ++x)
+                b.in_d[static_cast<std::size_t>(y) * 64u + x] = 0.85f; // 近景非角色柱子
+        for (std::uint32_t y = 20u; y < 44u; ++y)
+            for (std::uint32_t x = 26u; x < 42u; ++x)
+                b.set_fg(x, y, 0.55f, 2.0f, -1.0f); // 角色更远
+        (void)b.run(6u);
+        bool occluder_safe = true;
+        for (std::uint32_t y = 20u; y < 44u; ++y)
+        {
+            for (std::uint32_t x = 16u; x < 26u; ++x)
+            {
+                const std::size_t idx = static_cast<std::size_t>(y) * 64u + x;
+                if (fbits(b.out_d[idx]) != fbits(0.85f) ||
+                    fbits(b.out_mx[idx]) != fbits(0.0f) ||
+                    fbits(b.out_my[idx]) != fbits(0.0f))
+                    occluder_safe = false;
+            }
+        }
+        CHECK(occluder_safe);
+    }
+
+    // 4. 1px 细发丝与 3x3 小精灵：完整外缘覆盖无漏选
+    {
+        Buffers hair(48u, 48u, 0.1f);
+        for (std::uint32_t y = 12u; y < 36u; ++y)
+            hair.set_fg(24u, y, 0.7f, -1.0f, 0.5f);
+        const DilateBoundary3aStats st_h = hair.run(3u);
+        CHECK_EQ(st_h.fg_pixels, 24u);
+        CHECK_EQ(st_h.fg_boundary_pixels, 24u);
+        CHECK_EQ(st_h.bg_modified_pixels, 7u * 30u - 24u);
+
+        Buffers sprite(48u, 48u, 0.1f);
+        for (std::uint32_t y = 20u; y < 23u; ++y)
+            for (std::uint32_t x = 20u; x < 23u; ++x)
+                sprite.set_fg(x, y, 0.75f, 0.5f, -0.25f);
+        const DilateBoundary3aStats st_s = sprite.run(3u);
+        CHECK_EQ(st_s.fg_pixels, 9u);
+        CHECK_EQ(st_s.fg_boundary_pixels, 8u);
+        CHECK_EQ(st_s.bg_modified_pixels, 9u * 9u - 9u);
+    }
+
+    // 5. 四角贴边前景（验证越界不视为背景：2x2 角块最外角不应变成边界）
+    {
+        Buffers b(32u, 32u, 0.1f);
+        auto place_corner = [&](std::uint32_t x0, std::uint32_t y0,
+                                std::uint32_t outer_x, std::uint32_t outer_y)
+        {
+            for (std::uint32_t dy = 0u; dy < 2u; ++dy)
+            {
+                for (std::uint32_t dx = 0u; dx < 2u; ++dx)
+                {
+                    const std::uint32_t x = x0 + dx;
+                    const std::uint32_t y = y0 + dy;
+                    const bool is_outer = (x == outer_x && y == outer_y);
+                    b.set_fg(x, y, is_outer ? 0.95f : 0.6f,
+                             is_outer ? 4.0f : 1.0f, 0.0f);
+                }
+            }
+        };
+        place_corner(0u, 0u, 0u, 0u);
+        place_corner(30u, 0u, 31u, 0u);
+        place_corner(0u, 30u, 0u, 31u);
+        place_corner(30u, 30u, 31u, 31u);
+        const DilateBoundary3aStats st = b.run(3u);
+        CHECK_EQ(st.fg_pixels, 16u);
+        CHECK_EQ(st.fg_boundary_pixels, 12u); // 四个最外角必须不是边界
+        bool no_outer_leak = true;
+        for (std::size_t i = 0; i < b.out_d.size(); ++i)
+        {
+            const bool is_fg_px = (b.in_d[i] > 0.5f);
+            if (!is_fg_px && fbits(b.out_d[i]) == fbits(0.95f))
+                no_outer_leak = false;
+        }
+        CHECK(no_outer_leak);
+    }
+
+    // 6. 奇数尺寸 137x103、并列深度确定性、NaN/+Inf/-Inf 深度与 Y 翻转不对称
+    {
+        Buffers b(137u, 103u, 0.1f);
+        // 顶部前景（两像素同深度 0.7，不同 MV，验证行优先先出现者胜出）
+        b.set_fg(20u, 5u, 0.7f, 1.0f, 0.25f);
+        b.set_fg(22u, 5u, 0.7f, -2.0f, 0.75f);
+        // 背景放入 NaN / +Inf / -Inf
+        b.in_d[static_cast<std::size_t>(5u) * 137u + 21u] =
+            std::numeric_limits<float>::quiet_NaN();
+        b.in_d[static_cast<std::size_t>(6u) * 137u + 21u] =
+            std::numeric_limits<float>::infinity();
+        b.in_d[static_cast<std::size_t>(7u) * 137u + 21u] =
+            -std::numeric_limits<float>::infinity();
+        // 前景放入 NaN / +Inf / -Inf，不应被选中
+        b.set_fg(21u, 4u, std::numeric_limits<float>::quiet_NaN(), 9.0f, 9.0f);
+        b.set_fg(23u, 4u, std::numeric_limits<float>::infinity(), 8.0f, 8.0f);
+        b.set_fg(24u, 4u, -std::numeric_limits<float>::infinity(), 7.0f, 7.0f);
+
+        (void)b.run(4u);
+        for (const std::uint32_t ty : { 5u, 6u, 7u })
+        {
+            const std::size_t idx = static_cast<std::size_t>(ty) * 137u + 21u;
+            CHECK_EQ(fbits(b.out_d[idx]), fbits(0.7f));
+            CHECK_EQ(fbits(b.out_mx[idx]), fbits(1.0f));
+            CHECK_EQ(fbits(b.out_my[idx]), fbits(0.25f));
+        }
+        // Y 翻转不对称：底部镜像位置 (20, 97) 必须保持原始背景值未被改写
+        const std::size_t mirror_idx = static_cast<std::size_t>(97u) * 137u + 20u;
+        CHECK_EQ(fbits(b.out_d[mirror_idx]), fbits(0.1f));
+        CHECK_EQ(fbits(b.out_mx[mirror_idx]), fbits(0.0f));
+    }
+}
+
+// 2026-12-29（§43 3b）：最近显示像素距离前景边界点 + 多层遮挡阻断纯逻辑层测试。
+void test_dilate_mv_nearest_3b_pure_logic()
+{
+    using ngx_dlssg::compute_dilate_display_dist_weights;
+    using ngx_dlssg::DilateBoundary3aStats;
+    using ngx_dlssg::DilateDisplayDistWeights;
+    using ngx_dlssg::dilate_mv_boundary_3a_cpu;
+    using ngx_dlssg::dilate_mv_nearest_3b_cpu;
+    using ngx_dlssg::dilate_sym_round_div;
+    using ngx_dlssg::kDilateMaxDistWeightSq;
+
+    auto fbits = [](float v) noexcept -> std::uint32_t
+    {
+        std::uint32_t b = 0u;
+        std::memcpy(&b, &v, sizeof(b));
+        return b;
+    };
+
+    // 1. 显示距离权重：零尺寸、等比、非等比、大素数防溢出钳位
+    {
+        const DilateDisplayDistWeights z0 = compute_dilate_display_dist_weights(0u, 1080u, 1920u, 1080u);
+        CHECK_EQ(z0.wx2, 1u);
+        CHECK_EQ(z0.wy2, 1u);
+        const DilateDisplayDistWeights z1 = compute_dilate_display_dist_weights(1920u, 1080u, 0u, 1080u);
+        CHECK_EQ(z1.wx2, 1u);
+        CHECK_EQ(z1.wy2, 1u);
+
+        const DilateDisplayDistWeights eq4k = compute_dilate_display_dist_weights(3840u, 2160u, 3840u, 2160u);
+        CHECK_EQ(eq4k.wx2, 1u);
+        CHECK_EQ(eq4k.wy2, 1u);
+        const DilateDisplayDistWeights eq2x = compute_dilate_display_dist_weights(1920u, 1080u, 3840u, 2160u);
+        CHECK_EQ(eq2x.wx2, 1u);
+        CHECK_EQ(eq2x.wy2, 1u);
+        const DilateDisplayDistWeights eq_dn = compute_dilate_display_dist_weights(1920u, 1080u, 1280u, 720u);
+        CHECK_EQ(eq_dn.wx2, 1u);
+        CHECK_EQ(eq_dn.wy2, 1u);
+
+        const DilateDisplayDistWeights aniso = compute_dilate_display_dist_weights(1920u, 1080u, 2560u, 1080u);
+        CHECK_EQ(aniso.wx2, 16u);
+        CHECK_EQ(aniso.wy2, 9u);
+
+        // 大互质尺寸：必须被钳位到 [1, 2048^2]，保证 r<=16 时 dist2 不溢出 uint32
+        const DilateDisplayDistWeights prime = compute_dilate_display_dist_weights(1999u, 997u, 2557u, 1277u);
+        CHECK(prime.wx2 >= 1u && prime.wx2 <= kDilateMaxDistWeightSq);
+        CHECK(prime.wy2 >= 1u && prime.wy2 <= kDilateMaxDistWeightSq);
+        const std::uint64_t worst =
+            static_cast<std::uint64_t>(256u) * prime.wx2 +
+            static_cast<std::uint64_t>(256u) * prime.wy2;
+        CHECK(worst <= 0xFFFFFFFFull);
+    }
+
+    // 2. dilate_sym_round_div：steps<=0 防御、奇对称、严格界内
+    {
+        CHECK_EQ(dilate_sym_round_div(1, 3, 0), 0);
+        CHECK_EQ(dilate_sym_round_div(1, -3, -2), 0);
+        for (int steps = 2; steps <= 16; ++steps)
+        {
+            for (int d = -steps; d <= steps; ++d)
+            {
+                const int ad = d >= 0 ? d : -d;
+                for (int k = 1; k < steps; ++k)
+                {
+                    const int vp = dilate_sym_round_div(k, d, steps);
+                    const int vn = dilate_sym_round_div(k, -d, steps);
+                    CHECK_EQ(vp, -vn);
+                    const int av = vp >= 0 ? vp : -vp;
+                    CHECK(av <= ad);
+                    if (ad == steps)
+                        CHECK(av >= 1 && av <= steps - 1);
+                }
+            }
+        }
+    }
+
+    struct Buffers
+    {
+        std::uint32_t w = 0;
+        std::uint32_t h = 0;
+        std::vector<float> in_d;
+        std::vector<float> in_mx;
+        std::vector<float> in_my;
+        std::vector<float> in_raw_b;
+        std::vector<float> out_d;
+        std::vector<float> out_mx;
+        std::vector<float> out_my;
+
+        Buffers(std::uint32_t width, std::uint32_t height, float bg_d = 0.1f)
+            : w(width), h(height),
+              in_d(static_cast<std::size_t>(width) * height, bg_d),
+              in_mx(static_cast<std::size_t>(width) * height, 0.0f),
+              in_my(static_cast<std::size_t>(width) * height, 0.0f),
+              in_raw_b(static_cast<std::size_t>(width) * height, 0.0f),
+              out_d(static_cast<std::size_t>(width) * height, 0.0f),
+              out_mx(static_cast<std::size_t>(width) * height, 0.0f),
+              out_my(static_cast<std::size_t>(width) * height, 0.0f)
+        {
+        }
+
+        void set_px(std::uint32_t x, std::uint32_t y, float d, float mx, float my, float b = 0.0f)
+        {
+            const std::size_t idx = static_cast<std::size_t>(y) * w + x;
+            const std::size_t raw_idx = static_cast<std::size_t>(h - 1u - y) * w + x;
+            in_d[idx] = d;
+            in_mx[idx] = mx;
+            in_my[idx] = my;
+            in_raw_b[raw_idx] = b;
+        }
+
+        void set_fg(std::uint32_t x, std::uint32_t y, float d, float mx, float my)
+        {
+            set_px(x, y, d, mx, my, 1.0f);
+        }
+
+        DilateBoundary3aStats run_3a(std::uint32_t r)
+        {
+            return dilate_mv_boundary_3a_cpu(in_d.data(), in_mx.data(), in_my.data(),
+                                             in_raw_b.data(), w, h, r, out_d.data(),
+                                             out_mx.data(), out_my.data());
+        }
+
+        DilateBoundary3aStats run_3b(std::uint32_t r, std::uint32_t wx2 = 1u, std::uint32_t wy2 = 1u,
+                                     float static_rel_jump = ngx_dlssg::kDilate3bDefaultStaticRelJump)
+        {
+            return dilate_mv_nearest_3b_cpu(in_d.data(), in_mx.data(), in_my.data(),
+                                            in_raw_b.data(), w, h, r, out_d.data(),
+                                            out_mx.data(), out_my.data(),
+                                            ngx_dlssg::kDilate3aDefaultMinRelJump,
+                                            ngx_dlssg::kDilate3aDefaultSlopeMargin,
+                                            wx2, wy2, static_rel_jump);
+        }
+    };
+
+    // 3. 最近距离优先（vs 3a 选远处高 Z）
+    {
+        Buffers b(32u, 32u, 0.1f);
+        b.set_fg(17u, 16u, 0.5f, 1.0f, 0.0f);  // 距 (16,16) dist=1
+        b.set_fg(20u, 16u, 0.9f, -4.0f, 2.0f); // 距 (16,16) dist=4，Z 更高
+        const std::size_t idx = 16u * 32u + 16u;
+        (void)b.run_3a(6u);
+        CHECK_EQ(fbits(b.out_d[idx]), fbits(0.9f));
+        (void)b.run_3b(6u);
+        CHECK_EQ(fbits(b.out_d[idx]), fbits(0.5f));
+        CHECK_EQ(fbits(b.out_mx[idx]), fbits(1.0f));
+        CHECK_EQ(fbits(b.out_my[idx]), fbits(0.0f));
+    }
+
+    // 4. 毕达哥拉斯等距 (3, 4) vs (5, 0)：精确 dist2=25，按最大反向 Z 破平局
+    {
+        Buffers b(32u, 32u, 0.1f);
+        b.set_fg(19u, 20u, 0.6f, 2.0f, 1.0f);  // (+3, +4) dist2=25
+        b.set_fg(21u, 16u, 0.85f, -3.0f, 0.5f); // (+5, 0) dist2=25，Z 更高
+        (void)b.run_3b(6u);
+        const std::size_t idx = 16u * 32u + 16u;
+        CHECK_EQ(fbits(b.out_d[idx]), fbits(0.85f));
+        CHECK_EQ(fbits(b.out_mx[idx]), fbits(-3.0f));
+        CHECK_EQ(fbits(b.out_my[idx]), fbits(0.5f));
+    }
+
+    // 5. 同距同深行优先破平局：(0, -2) 早于 (-2, 0) / (+2, 0) / (0, +2)
+    {
+        Buffers b(32u, 32u, 0.1f);
+        b.set_fg(16u, 14u, 0.7f, 1.0f, 0.0f); // dy=-2 最先扫到
+        b.set_fg(14u, 16u, 0.7f, 2.0f, 0.0f);
+        b.set_fg(18u, 16u, 0.7f, 3.0f, 0.0f);
+        b.set_fg(16u, 18u, 0.7f, 4.0f, 0.0f);
+        (void)b.run_3b(4u);
+        const std::size_t idx = 16u * 32u + 16u;
+        CHECK_EQ(fbits(b.out_d[idx]), fbits(0.7f));
+        CHECK_EQ(fbits(b.out_mx[idx]), fbits(1.0f));
+    }
+
+    // 6. 多层近柱遮挡阻断（vs 3a 穿透借用后方角色 MV；3b-rev2 柱外侧采用柱自身 MV，不穿透）
+    {
+        Buffers b(32u, 32u, 0.1f);
+        b.set_px(18u, 16u, 0.9f, -0.25f, 0.5f, 0.0f); // 静物近柱（给非零 MV 以便正面验证）
+        b.set_fg(20u, 16u, 0.6f, 5.0f, -1.0f);        // 柱后角色
+        const std::size_t idx = 16u * 32u + 16u;
+        (void)b.run_3a(6u);
+        CHECK_EQ(fbits(b.out_d[idx]), fbits(0.6f));
+        (void)b.run_3b(6u);
+        CHECK_EQ(fbits(b.out_d[idx]), fbits(0.9f));
+        CHECK_EQ(fbits(b.out_mx[idx]), fbits(-0.25f));
+        CHECK_EQ(fbits(b.out_my[idx]), fbits(0.5f));
+    }
+
+    // 7. 同表面 1% 深度抖动不误拒；NaN 中间像素不误拒；Y 翻转不对称；权重异常归一化
+    {
+        // 背景设为 0.55f 使同表面静态像素 0.605f 相对差 (9.1% < 15%) 不构成静态断崖，
+        // 单独验证 0.605f-0.6f 的 0.8% 抖动不触发遮挡误拒。
+        Buffers b(32u, 32u, 0.55f);
+        b.set_px(18u, 16u, 0.605f, 0.0f, 0.0f, 0.0f);
+        b.set_fg(20u, 16u, 0.6f, 2.5f, -0.5f);
+        const std::size_t idx = 16u * 32u + 16u;
+        (void)b.run_3b(6u);
+        CHECK_EQ(fbits(b.out_d[idx]), fbits(0.6f));
+        CHECK_EQ(fbits(b.out_mx[idx]), fbits(2.5f));
+
+        Buffers bn(32u, 32u, 0.1f);
+        bn.set_px(18u, 16u, std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f, 0.0f);
+        bn.set_fg(20u, 16u, 0.6f, 3.0f, 1.0f);
+        (void)bn.run_3b(6u);
+        CHECK_EQ(fbits(bn.out_d[idx]), fbits(0.6f));
+        CHECK_EQ(fbits(bn.out_mx[idx]), fbits(3.0f));
+
+        // Y 翻转不对称：顶部 (16, 4) 邻近前景，底部镜像 (16, 27) 保持背景
+        Buffers by(32u, 32u, 0.1f);
+        by.set_fg(17u, 4u, 0.7f, 1.25f, 0.0f);
+        (void)by.run_3b(4u, 0u, 999999999u); // 同时覆盖 0->1 与超上限钳位归一化
+        CHECK_EQ(fbits(by.out_d[4u * 32u + 16u]), fbits(0.7f));
+        CHECK_EQ(fbits(by.out_d[27u * 32u + 16u]), fbits(0.1f));
+    }
+
+    // 8. 2026-12-29（§43 3b-rev2）：静态拱形/梁体对天空轮廓保护（含 1px 紧贴外环与双梁 1px 窄缝）
+    {
+        Buffers b(40u, 24u, 0.001f);
+        for (std::uint32_t x = 10u; x < 30u; ++x)
+        {
+            b.set_px(x, 8u, 0.15f, -1.0f, 0.25f, 0.0f);  // 上梁
+            b.set_px(x, 10u, 0.15f, 1.0f, -0.25f, 0.0f); // 下梁，中间 y=9 为 1px 天空窄缝
+        }
+        const DilateBoundary3aStats st_a = b.run_3a(6u);
+        CHECK_EQ(st_a.bg_modified_pixels, 0ull);
+        const DilateBoundary3aStats st_b = b.run_3b(6u);
+        CHECK(st_b.bg_modified_pixels > 0ull);
+        // 1px 紧贴外环（y=7）与双梁 1px 窄缝（y=9）不得被 bg_step_p 毒化，全部受保护
+        for (std::uint32_t x = 10u; x < 30u; ++x)
+        {
+            const std::size_t top1 = 7u * 40u + x;
+            const std::size_t gap = 9u * 40u + x;
+            const std::size_t bot1 = 11u * 40u + x;
+            CHECK_EQ(fbits(b.out_d[top1]), fbits(0.15f));
+            CHECK_EQ(fbits(b.out_mx[top1]), fbits(-1.0f));
+            CHECK_EQ(fbits(b.out_d[gap]), fbits(0.15f));
+            CHECK_EQ(fbits(b.out_d[bot1]), fbits(0.15f));
+            CHECK_EQ(fbits(b.out_mx[bot1]), fbits(1.0f));
+            // 梁体内部原样保留
+            CHECK_EQ(fbits(b.out_d[8u * 40u + x]), fbits(0.15f));
+            CHECK_EQ(fbits(b.out_mx[8u * 40u + x]), fbits(-1.0f));
+            CHECK_EQ(fbits(b.out_d[10u * 40u + x]), fbits(0.15f));
+            CHECK_EQ(fbits(b.out_mx[10u * 40u + x]), fbits(1.0f));
+        }
+    }
+
+    // 9. 静态 5% 细小台阶：0 误膨胀（4.76% < 15%）
+    {
+        Buffers b(32u, 32u, 0.20f);
+        for (std::uint32_t y = 8u; y < 24u; ++y)
+            for (std::uint32_t x = 12u; x < 20u; ++x)
+                b.set_px(x, y, 0.21f, 2.0f, 0.0f, 0.0f);
+        const DilateBoundary3aStats st = b.run_3b(6u);
+        CHECK_EQ(st.bg_modified_pixels, 0ull);
+    }
+
+    // 10. 连续斜坡（含 >15%/px 陡坡顺坡侧）：0 误膨胀
+    // 注：单侧抗断崖 bg_step_p 在视口最左列 x=0 缺少下坡邻域时无法测得陡坡梯度，故陡坡仅断言
+    // 内区 x>=1 全部零误膨胀；缓坡全图（含 x=0）零误膨胀。
+    {
+        Buffers b_mild(48u, 16u, 0.2f);
+        Buffers b_steep(48u, 16u, 0.2f);
+        for (std::uint32_t y = 0u; y < 16u; ++y)
+        {
+            for (std::uint32_t x = 0u; x < 48u; ++x)
+            {
+                b_mild.in_d[y * 48u + x] = 0.2f + 0.004f * static_cast<float>(x);
+                b_steep.in_d[y * 48u + x] = 0.1f + 0.05f * static_cast<float>(x);
+            }
+        }
+        CHECK_EQ(b_mild.run_3b(6u).bg_modified_pixels, 0ull);
+        (void)b_steep.run_3b(6u);
+        std::uint64_t steep_interior_mod = 0ull;
+        for (std::uint32_t y = 0u; y < 16u; ++y)
+        {
+            for (std::uint32_t x = 1u; x < 48u; ++x)
+            {
+                const std::size_t idx = y * 48u + x;
+                if (fbits(b_steep.out_d[idx]) != fbits(b_steep.in_d[idx]))
+                    ++steep_interior_mod;
+            }
+        }
+        CHECK_EQ(steep_interior_mod, 0ull);
+    }
+
+    // 11. 动态前景 vs 静态阈值分层（0.02 vs 0.15）与 static_rel_jump 异常归一化/0.0f 语义
+    {
+        Buffers b_dyn(24u, 24u, 0.10f);
+        b_dyn.set_fg(12u, 12u, 0.105f, 1.5f, 0.0f); // 4.76% > 2%
+        CHECK(b_dyn.run_3b(3u).bg_modified_pixels > 0ull);
+
+        Buffers b_sta(24u, 24u, 0.10f);
+        b_sta.set_px(12u, 12u, 0.105f, 1.5f, 0.0f, 0.0f); // 4.76% < 15%
+        CHECK_EQ(b_sta.run_3b(3u).bg_modified_pixels, 0ull);
+
+        // NaN / +Inf / -Inf / 负值全部回退 0.15f，故 4.76% 静态台阶仍不膨胀
+        const float bad_vals[] = {
+            std::numeric_limits<float>::quiet_NaN(),
+            std::numeric_limits<float>::infinity(),
+            -std::numeric_limits<float>::infinity(),
+            -0.5f,
+        };
+        for (const float bv : bad_vals)
+            CHECK_EQ(b_sta.run_3b(3u, 1u, 1u, bv).bg_modified_pixels, 0ull);
+
+        // 0.0f 不禁用分支 B，而是将静态相对跳变阈值设为 0%，故 4.76% 静态台阶会膨胀
+        CHECK(b_sta.run_3b(3u, 1u, 1u, 0.0f).bg_modified_pixels > 0ull);
+    }
+}
+
+// 2026-12-29（§43 3c）：选点后相对显示像素速度各向同性自适应宽度纯逻辑单测。
+void test_dilate_mv_vel_3c_pure_logic()
+{
+    using ngx_dlssg::compute_dilate_3c_axis_radius;
+    using ngx_dlssg::compute_dilate_display_dist_weights;
+    using ngx_dlssg::DilateBoundary3aStats;
+    using ngx_dlssg::DilateDisplayDistWeights;
+    using ngx_dlssg::dilate_mv_boundary_3a_cpu;
+    using ngx_dlssg::dilate_mv_nearest_3b_cpu;
+    using ngx_dlssg::dilate_mv_vel_3c_cpu;
+    using ngx_dlssg::kDilate3aDefaultMinRelJump;
+    using ngx_dlssg::kDilate3aDefaultSlopeMargin;
+    using ngx_dlssg::kDilate3bDefaultStaticRelJump;
+    using ngx_dlssg::kDilate3cDefaultVelDeadzonePx;
+    using ngx_dlssg::kDilate3cDefaultVelHalfScale;
+
+    auto fbits = [](float v) noexcept -> std::uint32_t
+    {
+        std::uint32_t b = 0u;
+        std::memcpy(&b, &v, sizeof(b));
+        return b;
+    };
+
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+
+    // 1. 单轴显示宽度 -> 输入半径换算（整数快路径 + 回退路径 + 边界防溢出）
+    {
+        CHECK_EQ(compute_dilate_3c_axis_radius(4.0f, 0u, 3840u, 3840u), 0u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(4.0f, 6u, 0u, 3840u), 6u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(4.0f, 6u, 3840u, 0u), 6u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(qnan, 6u, 3840u, 3840u), 6u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(inf, 6u, 3840u, 3840u), 6u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(-inf, 6u, 3840u, 3840u), 6u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(1e20f, 6u, 3840u, 3840u), 6u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(4294967296.0f, 6u, 3840u, 3840u), 6u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(0.0f, 6u, 3840u, 3840u), 0u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(-0.0f, 6u, 3840u, 3840u), 0u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(-3.0f, 6u, 3840u, 3840u), 0u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(0.25f, 6u, 3840u, 3840u), 1u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(1.5f, 6u, 3840u, 3840u), 2u);
+
+        // 4K -> 4K (r=6)
+        CHECK_EQ(compute_dilate_3c_axis_radius(1.0f, 6u, 3840u, 3840u), 1u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(2.0f, 6u, 3840u, 3840u), 2u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(4.0f, 6u, 3840u, 3840u), 4u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(6.0f, 6u, 3840u, 3840u), 6u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(49.0f, 6u, 3840u, 3840u), 6u);
+
+        // 1080p -> 4K (r=3)
+        CHECK_EQ(compute_dilate_3c_axis_radius(1.0f, 3u, 1920u, 3840u), 1u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(2.0f, 3u, 1920u, 3840u), 1u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(4.0f, 3u, 1920u, 3840u), 2u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(6.0f, 3u, 1920u, 3840u), 3u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(1.0f, 3u, 1080u, 2160u), 1u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(2.0f, 3u, 1080u, 2160u), 1u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(4.0f, 3u, 1080u, 2160u), 2u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(6.0f, 3u, 1080u, 2160u), 3u);
+
+        // 1440p -> 4K (r=4): v=6 -> width=3 -> 2（验证整数快路径无 +1 ULP 浮点误抬升）
+        CHECK_EQ(compute_dilate_3c_axis_radius(3.0f, 4u, 2560u, 3840u), 2u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(3.0f, 4u, 1440u, 2160u), 2u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(6.0f, 4u, 2560u, 3840u), 4u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(6.0f, 4u, 1440u, 2160u), 4u);
+
+        // 回退路径：大尺寸 > 65535 与 max_r > 16
+        CHECK_EQ(compute_dilate_3c_axis_radius(3.0f, 6u, 70000u, 70000u), 3u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(10.0f, 6u, 70000u, 70000u), 6u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(3.0f, 20u, 1440u, 2160u), 2u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(30.0f, 20u, 1440u, 2160u), 20u);
+        CHECK_EQ(compute_dilate_3c_axis_radius(1e12f, 0xFFFFFFFFu, 1920u, 3840u), 0xFFFFFFFFu);
+    }
+
+    struct Buffers3c
+    {
+        std::uint32_t w = 0;
+        std::uint32_t h = 0;
+        std::vector<float> in_d;
+        std::vector<float> in_mx;
+        std::vector<float> in_my;
+        std::vector<float> in_raw_b;
+        std::vector<float> out_d;
+        std::vector<float> out_mx;
+        std::vector<float> out_my;
+
+        Buffers3c(std::uint32_t width, std::uint32_t height, float bg_d = 0.1f)
+            : w(width), h(height),
+              in_d(static_cast<std::size_t>(width) * height, bg_d),
+              in_mx(static_cast<std::size_t>(width) * height, 0.0f),
+              in_my(static_cast<std::size_t>(width) * height, 0.0f),
+              in_raw_b(static_cast<std::size_t>(width) * height, 0.0f),
+              out_d(static_cast<std::size_t>(width) * height, 0.0f),
+              out_mx(static_cast<std::size_t>(width) * height, 0.0f),
+              out_my(static_cast<std::size_t>(width) * height, 0.0f)
+        {
+        }
+
+        void set_px(std::uint32_t x, std::uint32_t y, float d, float mx, float my, float b = 0.0f)
+        {
+            const std::size_t idx = static_cast<std::size_t>(y) * w + x;
+            const std::size_t raw_idx = static_cast<std::size_t>(h - 1u - y) * w + x;
+            in_d[idx] = d;
+            in_mx[idx] = mx;
+            in_my[idx] = my;
+            in_raw_b[raw_idx] = b;
+        }
+
+        void set_fg(std::uint32_t x, std::uint32_t y, float d, float mx, float my)
+        {
+            set_px(x, y, d, mx, my, 1.0f);
+        }
+
+        DilateBoundary3aStats run_3c(std::uint32_t r,
+                                     float mv_to_disp_x,
+                                     float mv_to_disp_y,
+                                     std::uint32_t dw,
+                                     std::uint32_t dh,
+                                     std::uint32_t wx2 = 1u,
+                                     std::uint32_t wy2 = 1u,
+                                     float deadzone = kDilate3cDefaultVelDeadzonePx,
+                                     float half_scale = kDilate3cDefaultVelHalfScale)
+        {
+            return dilate_mv_vel_3c_cpu(in_d.data(), in_mx.data(), in_my.data(),
+                                        in_raw_b.data(), w, h, r,
+                                        out_d.data(), out_mx.data(), out_my.data(),
+                                        kDilate3aDefaultMinRelJump, kDilate3aDefaultSlopeMargin,
+                                        wx2, wy2, kDilate3bDefaultStaticRelJump,
+                                        mv_to_disp_x, mv_to_disp_y, dw, dh,
+                                        deadzone, half_scale);
+        }
+    };
+
+    // 2. 交接书 §4 速度曲线全表（4K->4K r=6，单个前景像素）
+    {
+        struct CurveCase
+        {
+            float vx;
+            std::uint32_t want_r;
+        };
+        const CurveCase cases[] = {
+            { 0.0f, 0u },
+            { 1.99f, 0u },
+            { 2.0f, 1u },
+            { 4.0f, 2u },
+            { 8.0f, 4u },
+            { 12.0f, 6u },
+            { 97.9f, 6u },
+        };
+        for (const CurveCase &c : cases)
+        {
+            Buffers3c b(32u, 32u, 0.1f);
+            b.set_fg(16u, 16u, 0.6f, c.vx, 0.0f);
+            const DilateBoundary3aStats st = b.run_3c(6u, 1.0f, 1.0f, 32u, 32u);
+            const std::uint64_t side = 2ull * c.want_r + 1ull;
+            const std::uint64_t want_mod = (c.want_r == 0u) ? 0ull : (side * side - 1ull);
+            CHECK_EQ(st.bg_modified_pixels, want_mod);
+        }
+    }
+
+    // 3. 同向同速平移（100 px/帧 -> 相对速度 0 -> 零膨胀）
+    {
+        Buffers3c b(32u, 32u, 0.1f);
+        for (std::size_t i = 0; i < b.in_mx.size(); ++i)
+            b.in_mx[i] = 100.0f;
+        for (std::uint32_t y = 12u; y < 20u; ++y)
+            for (std::uint32_t x = 12u; x < 20u; ++x)
+                b.set_fg(x, y, 0.7f, 100.0f, 0.0f);
+        const DilateBoundary3aStats st = b.run_3c(6u, 1.0f, 1.0f, 32u, 32u);
+        CHECK_EQ(st.bg_modified_pixels, 0ull);
+    }
+
+    // 4. 非等比 1920x1080 -> 2560x1080 (wx2=16, wy2=9)：v=8 -> width_disp=4 -> rx=3, ry=4
+    {
+        const DilateDisplayDistWeights wts =
+            compute_dilate_display_dist_weights(1920u, 1080u, 2560u, 1080u);
+        CHECK(wts.wx2 == 16u && wts.wy2 == 9u);
+        // 用 48x48 纹理搭配 display=(64, 48)，保持 48/64 = 1920/2560 = 3/4, 48/48 = 1/1。
+        Buffers3c b(48u, 48u, 0.1f);
+        b.set_fg(24u, 24u, 0.6f, 8.0f, 0.0f);
+        const DilateBoundary3aStats st = b.run_3c(6u, 1.0f, 1.0f, 64u, 48u, wts.wx2, wts.wy2);
+        // 矩形 (2*rx+1)*(2*ry+1)-1 = 7*9 - 1 = 62
+        CHECK_EQ(st.bg_modified_pixels, 62ull);
+        CHECK_EQ(fbits(b.out_d[24u * 48u + 27u]), fbits(0.6f));  // dx=3 == rx
+        CHECK_EQ(fbits(b.out_d[24u * 48u + 28u]), fbits(0.1f));  // dx=4 > rx
+        CHECK_EQ(fbits(b.out_d[28u * 48u + 24u]), fbits(0.6f));  // dy=4 == ry
+        CHECK_EQ(fbits(b.out_d[29u * 48u + 24u]), fbits(0.1f));  // dy=5 > ry
+    }
+
+    // 5. 负 mvec_scale 符号无关性
+    {
+        Buffers3c bp(32u, 32u, 0.1f);
+        Buffers3c bn(32u, 32u, 0.1f);
+        bp.set_fg(16u, 16u, 0.6f, 0.25f, -0.125f);
+        bn.set_fg(16u, 16u, 0.6f, 0.25f, -0.125f);
+        const DilateBoundary3aStats sp = bp.run_3c(6u, 32.0f, 32.0f, 32u, 32u);
+        const DilateBoundary3aStats sn = bn.run_3c(6u, -32.0f, -32.0f, 32u, 32u);
+        CHECK_EQ(sp.bg_modified_pixels, sn.bg_modified_pixels);
+        CHECK(sp.bg_modified_pixels > 0ull);
+        for (std::size_t i = 0; i < bp.out_d.size(); ++i)
+            CHECK_EQ(fbits(bp.out_d[i]), fbits(bn.out_d[i]));
+    }
+
+    // 6. Fail-open：mvec_scale==0 / NaN 与 NaN MV 均回退至 3b-rev2 满半径
+    {
+        Buffers3c b(32u, 32u, 0.1f);
+        b.set_fg(16u, 16u, 0.6f, 0.0f, 0.0f); // v=0，若未 fail-open 则改写 0
+        std::vector<float> ref_d(32u * 32u), ref_mx(32u * 32u), ref_my(32u * 32u);
+        const DilateBoundary3aStats st_ref = dilate_mv_nearest_3b_cpu(
+            b.in_d.data(), b.in_mx.data(), b.in_my.data(), b.in_raw_b.data(),
+            32u, 32u, 6u, ref_d.data(), ref_mx.data(), ref_my.data());
+        CHECK(st_ref.bg_modified_pixels == 168ull);
+
+        CHECK_EQ(b.run_3c(6u, 0.0f, 1.0f, 32u, 32u).bg_modified_pixels, st_ref.bg_modified_pixels);
+        CHECK_EQ(b.run_3c(6u, 1.0f, 0.0f, 32u, 32u).bg_modified_pixels, st_ref.bg_modified_pixels);
+        CHECK_EQ(b.run_3c(6u, qnan, 1.0f, 32u, 32u).bg_modified_pixels, st_ref.bg_modified_pixels);
+        CHECK_EQ(b.run_3c(6u, 1.0f, inf, 32u, 32u).bg_modified_pixels, st_ref.bg_modified_pixels);
+
+        Buffers3c b_nan_mv(32u, 32u, 0.1f);
+        b_nan_mv.set_fg(16u, 16u, 0.6f, qnan, 0.0f);
+        CHECK_EQ(b_nan_mv.run_3c(6u, 1.0f, 1.0f, 32u, 32u).bg_modified_pixels,
+                 st_ref.bg_modified_pixels);
+    }
+
+    // 7. 异常 deadzone / half_scale 归一化，以及 deadzone == 0.0f 保留最小 1 显示像素
+    {
+        Buffers3c b(32u, 32u, 0.1f);
+        b.set_fg(16u, 16u, 0.6f, 0.0f, 0.0f);
+        // deadzone == 0.0f：关闭死区，v=0 仍保留最小 1 显示像素 (3x3 - 1 = 8)
+        CHECK_EQ(b.run_3c(6u, 1.0f, 1.0f, 32u, 32u, 1u, 1u, 0.0f, 0.5f).bg_modified_pixels, 8ull);
+        // 负/非有限 deadzone 回退 2.0f -> v=0 仍为 0 膨胀
+        CHECK_EQ(b.run_3c(6u, 1.0f, 1.0f, 32u, 32u, 1u, 1u, -1.0f, 0.5f).bg_modified_pixels, 0ull);
+        CHECK_EQ(b.run_3c(6u, 1.0f, 1.0f, 32u, 32u, 1u, 1u, qnan, 0.5f).bg_modified_pixels, 0ull);
+        // 0/负/非有限 half_scale 回退 0.5f -> v=4 -> r=2 -> 5x5-1 = 24
+        b.set_fg(16u, 16u, 0.6f, 4.0f, 0.0f);
+        CHECK_EQ(b.run_3c(6u, 1.0f, 1.0f, 32u, 32u, 1u, 1u, 2.0f, 0.0f).bg_modified_pixels, 24ull);
+        CHECK_EQ(b.run_3c(6u, 1.0f, 1.0f, 32u, 32u, 1u, 1u, 2.0f, -0.5f).bg_modified_pixels, 24ull);
+        CHECK_EQ(b.run_3c(6u, 1.0f, 1.0f, 32u, 32u, 1u, 1u, 2.0f, inf).bg_modified_pixels, 24ull);
+    }
+
+    // 8. 多层柱遮挡 0 穿透（即便高速 dv=16）与静态栏杆高速保护
+    {
+        Buffers3c b_occ(48u, 48u, 0.1f);
+        for (std::uint32_t y = 10u; y < 38u; ++y)
+            for (std::uint32_t x = 22u; x < 24u; ++x)
+                b_occ.set_px(x, y, 0.92f, 0.0f, 0.0f, 0.0f);
+        for (std::uint32_t y = 12u; y < 36u; ++y)
+            for (std::uint32_t x = 25u; x < 36u; ++x)
+                b_occ.set_fg(x, y, 0.62f, 16.0f, 0.0f);
+        std::vector<float> ad(48u * 48u), amx(48u * 48u), amy(48u * 48u);
+        (void)dilate_mv_boundary_3a_cpu(b_occ.in_d.data(), b_occ.in_mx.data(), b_occ.in_my.data(),
+                                        b_occ.in_raw_b.data(), 48u, 48u, 6u,
+                                        ad.data(), amx.data(), amy.data());
+        (void)b_occ.run_3c(6u, 1.0f, 1.0f, 48u, 48u);
+        std::uint64_t pen_3a = 0ull;
+        std::uint64_t pen_3c = 0ull;
+        for (std::uint32_t y = 14u; y < 34u; ++y)
+        {
+            for (std::uint32_t x = 19u; x < 22u; ++x)
+            {
+                const std::size_t idx = static_cast<std::size_t>(y) * 48u + x;
+                if (fbits(ad[idx]) == fbits(0.62f))
+                    ++pen_3a;
+                if (fbits(b_occ.out_d[idx]) == fbits(0.62f))
+                    ++pen_3c;
+            }
+        }
+        CHECK(pen_3a > 0ull);
+        CHECK_EQ(pen_3c, 0ull);
+
+        Buffers3c b_rail(48u, 32u, 0.001f);
+        for (std::uint32_t x = 12u; x < 36u; ++x)
+            b_rail.set_px(x, 16u, 0.15f, 0.0f, 0.0f, 0.0f);
+        CHECK_EQ(b_rail.run_3c(6u, 1.0f, 1.0f, 48u, 32u).bg_modified_pixels, 0ull);
+        for (std::uint32_t x = 12u; x < 36u; ++x)
+            b_rail.set_px(x, 16u, 0.15f, 12.0f, 0.0f, 0.0f);
+        CHECK(b_rail.run_3c(6u, 1.0f, 1.0f, 48u, 32u).bg_modified_pixels > 0ull);
     }
 }
 
@@ -3790,6 +4642,9 @@ int main()
     test_ui_src_srv_format();
     test_build_constants();
     test_dilate_mv_pure_logic();
+    test_dilate_mv_boundary_3a_pure_logic();
+    test_dilate_mv_nearest_3b_pure_logic();
+    test_dilate_mv_vel_3c_pure_logic();
     test_state_machine_3d();
     test_state_machine_rollback_and_non3d();
     test_state_machine_latch_suspend_fatal();

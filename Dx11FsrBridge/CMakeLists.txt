@@ -577,6 +577,36 @@ fsrbridge_configure_test(XeFgNativeTest)
 target_include_directories(XeFgNativeTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME XeFgNativeTest COMMAND XeFgNativeTest)
 
+# ---- NgxDlssGDilate3aTest：DLSS-G §43 3a 边界膨胀 GPU/CPU 逐像素对照（2026-12-29）----
+# 不依赖 DX11FSRBRIDGE_ENABLE_NGX / DLSSG 宏；硬件 D3D11 优先，失败回退 WARP。
+add_executable(NgxDlssGDilate3aTest
+    NgxDlssGDilate3aTest.cpp
+)
+fsrbridge_configure_test(NgxDlssGDilate3aTest)
+target_include_directories(NgxDlssGDilate3aTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(NgxDlssGDilate3aTest PRIVATE d3d11 d3dcompiler dxgi)
+add_test(NAME NgxDlssGDilate3aTest COMMAND NgxDlssGDilate3aTest)
+
+# ---- NgxDlssGDilate3bTest：DLSS-G §43 3b 最近边界+遮挡阻断 GPU/CPU 逐像素对照（2026-12-29）----
+# 不依赖 DX11FSRBRIDGE_ENABLE_NGX / DLSSG 宏；硬件 D3D11 优先，失败回退 WARP。
+add_executable(NgxDlssGDilate3bTest
+    NgxDlssGDilate3bTest.cpp
+)
+fsrbridge_configure_test(NgxDlssGDilate3bTest)
+target_include_directories(NgxDlssGDilate3bTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(NgxDlssGDilate3bTest PRIVATE d3d11 d3dcompiler dxgi)
+add_test(NAME NgxDlssGDilate3bTest COMMAND NgxDlssGDilate3bTest)
+
+# ---- NgxDlssGDilate3cTest：DLSS-G §43 3c 相对速度自适应宽度 GPU/CPU 逐像素对照（2026-12-29）----
+# 不依赖 DX11FSRBRIDGE_ENABLE_NGX / DLSSG 宏；硬件 D3D11 优先，失败回退 WARP。
+add_executable(NgxDlssGDilate3cTest
+    NgxDlssGDilate3cTest.cpp
+)
+fsrbridge_configure_test(NgxDlssGDilate3cTest)
+target_include_directories(NgxDlssGDilate3cTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(NgxDlssGDilate3cTest PRIVATE d3d11 d3dcompiler dxgi)
+add_test(NAME NgxDlssGDilate3cTest COMMAND NgxDlssGDilate3cTest)
+
 # ---- Ngx12BackendTest：D3D12 NGX 超分后端纯逻辑层单测（2026-12-20）----
 # 与 NgxDlssGTest 同性质：Ngx12Backend.h 纯逻辑段只依赖标准 C++ 头（零 D3D / Win32 / NGX /
 # 全局），不需要任何开关（NGX OFF 构型同样构建并通过）、不需要 GPU / 游戏 / DLL。
