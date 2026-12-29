@@ -278,16 +278,6 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 ---
 
-## 45. NGX D3D12 创建失败后仅切换超分预设可能无法重试
-
-**现状与影响**　创建因 `UnsupportedParameter` 失败后，`should_retry_create` 仅比较池键和创建标志。即使已过退避期，仅调整 `NgxRenderPreset` 也可能继续拒绝创建。
-
-**推进需要什么**　用同一份实际创建预设快照串联判定、创建及失败记录。覆盖仅改预设、仅改标志、仅改池、输入不变、时钟回退和成功复位。保持现有退避、其他错误策略及帧生成预设语义。先用离线测试验证，再单独检查 D3D12 路径。
-
-**相关代码位置**　`Dx11FsrBridge/Ngx12Backend.h` 的 `should_retry_create`、`Ngx12Backend.cpp` 的 `create_pool_and_feature` 和 `last_fail_key` 使用点、`Ngx12BackendTest.cpp`。
-
----
-
 ## 已解决
 
 ### `g_hdr` / `set_hdr` 死状态清理（原 §38 第一组，2026-12-05）
@@ -1190,3 +1180,13 @@ create_feature ok=1 preset=0 rc=0x1
 - **E2**：4K HDR10 实机 `algo=vel3c`、`mvscale=1,1`、`sl_dilated=1`（`legacy=0`、`fail=0`、`sl_err=0`），静态拱形栏杆无虚黑线，人物、黑飘带与地砖斜缝干净锐利，无旧 `auto` 大块糊晕；同版本切换至 `1920x1080 -> 3840x2160` 运行并正常退出，无回退或报错。
 
 **已知未覆盖（NOT VERIFIED）**：性能开销未作管理员 PresentMon 外部 A/B 对照（不声称帧率收益）；同进程内由 4K 切至 `1080p -> 4K` 后因 `dlssg_mv_dilate_active_3c` 为进程级单次日志未重复打印 `radius=3` 行；旧两遍回退路径的合成 NaN 深度未单独修改（本轮新 `3c` 着色器已改用按位有限值检查）。
+
+### NGX D3D12 创建失败后仅切换超分预设无法重试（原 §45，2026-12-29）
+
+**解决提交**：《fix(ngx12): 将实际创建超分预设纳入 D3D12 可重试失败快照》（`git log --oneline --grep="实际创建超分预设纳入 D3D12 可重试失败快照"` 可定位）
+
+**结论**：扩展 `Ngx12Backend.h::should_retry_create`（尾随默认参数兼容原 8/9 参调用）并新增纯逻辑 `CreateFailLatch`，统一收口失败锁存字段。`Ngx12Backend.cpp::dispatch` 单次原子读取并归一化 `want_preset`，串联变化判定、`create_fail_latch.allow_retry` 与 `create_pool_and_feature`，删除创建函数内部的第二次原子读取，全部 `record_feature_fail` 与 3 处 `create_feature ok=` 日志统一记录同一实际预设快照；创建成功与 `release_device_objects_locked` 清零锁存及 `created_render_preset`，`release_feature_and_pool_locked` 保留锁存。非可重试失败仍不因仅改预设重试，`NgxDlssgRenderPreset` 未写入 SR 重试键。
+
+**验证（E1）**：独立前置审核与代码审核均为 `PASS_WITH_NOTES`；MSVC Release 构建 `Dx11FsrBridge` 与 `Ngx12BackendTest` 通过（`DllMain` 归属 `Dx11FsrBridge.cpp.obj`，`2037760 B`）；`Ngx12BackendTest` `482/0`（覆盖可重试仅改预设退避前后、非可重试阻塞、非法预设钳制等价、时钟回退、成功清锁与单快照生命周期仿真）；六道离线门禁全绿（`ctest` `29/29`）。
+
+**已知未覆盖（NOT VERIFIED）**：本机当前运行 `d11_direct` 路径，缺少 `d12_opti` 实机 E2 验证；`g_preset_ever_written` 为文件内静态状态，未直接做纯逻辑单测。

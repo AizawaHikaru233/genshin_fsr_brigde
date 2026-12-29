@@ -154,27 +154,76 @@ inline constexpr int clamp_render_preset(int v) noexcept
 // CreateFeature 失败后的重试判据（创建失败锁存）：
 //   - 从未失败：允许创建；
 //   - 非可重试失败（池/格式/共享句柄失败或非白名单 rc）：仅当池 key 或 flags 变化时才放行，
-//     避免相同输入每帧重复建池 + 阻塞 + 刷屏；
-//   - 可重试失败（UnsupportedParameter 0xBAD00010）：除 key/flags 变化外，还须距上次失败
-//     至少 min_interval_ms（默认 2000ms），防止瞬态参数失败导致每帧阻塞重试；
+//     不因仅修改 SR 渲染预设而重试，避免相同输入每帧重复建池 + 阻塞 + 刷屏；
+//   - 可重试失败（UnsupportedParameter 0xBAD00010）：池 key、flags 或 SR 渲染预设任一变化
+//     （非法预设经 clamp_render_preset 归一化为 0 后比较），且距上次失败至少 min_interval_ms
+//     （默认 2000ms）才放行，防止瞬态参数失败导致每帧阻塞重试；
 //   - now_ms < fail_tick_ms 视为时钟回绕/异常，返回 false。
 inline constexpr bool should_retry_create(bool prev_failed, bool prev_retryable,
                                          const PoolKey &prev_key, std::uint32_t prev_flags,
                                          const PoolKey &cur_key, std::uint32_t cur_flags,
                                          std::uint64_t fail_tick_ms, std::uint64_t now_ms,
-                                         std::uint64_t min_interval_ms = 2000u) noexcept
+                                         std::uint64_t min_interval_ms = 2000u,
+                                         int prev_render_preset = 0,
+                                         int cur_render_preset = 0) noexcept
 {
     if (!prev_failed)
         return true;
-    const bool changed = !same_pool_key(prev_key, cur_key) || prev_flags != cur_flags;
-    if (!changed)
-        return false;
+    const bool key_or_flags_changed =
+        !same_pool_key(prev_key, cur_key) || prev_flags != cur_flags;
     if (!prev_retryable)
-        return true;
+        return key_or_flags_changed;
+    const bool preset_changed =
+        clamp_render_preset(prev_render_preset) != clamp_render_preset(cur_render_preset);
+    if (!key_or_flags_changed && !preset_changed)
+        return false;
     if (now_ms < fail_tick_ms)
         return false;
     return (now_ms - fail_tick_ms) >= min_interval_ms;
 }
+
+// CreateFeature 失败锁存：把池 key、flags、归一化后的 SR 渲染预设与退避时间戳
+// 统一收口，防止散落字段遗漏清零或重试判据与记录值口径分裂。
+struct CreateFailLatch
+{
+    bool failed = false;
+    bool retryable = true;
+    PoolKey key {};
+    std::uint32_t flags = 0;
+    int render_preset = 0;
+    std::uint64_t fail_tick_ms = 0;
+
+    constexpr void reset() noexcept
+    {
+        failed = false;
+        retryable = true;
+        key = PoolKey {};
+        flags = 0;
+        render_preset = 0;
+        fail_tick_ms = 0;
+    }
+
+    constexpr void record(const PoolKey &fail_key, std::uint32_t fail_flags,
+                          int fail_render_preset, bool is_retryable,
+                          std::uint64_t now_ms) noexcept
+    {
+        failed = true;
+        retryable = is_retryable;
+        key = fail_key;
+        flags = fail_flags;
+        render_preset = clamp_render_preset(fail_render_preset);
+        fail_tick_ms = now_ms;
+    }
+
+    constexpr bool allow_retry(const PoolKey &cur_key, std::uint32_t cur_flags,
+                               int cur_render_preset, std::uint64_t now_ms,
+                               std::uint64_t min_interval_ms = 2000u) const noexcept
+    {
+        return should_retry_create(failed, retryable, key, flags, cur_key, cur_flags,
+                                   fail_tick_ms, now_ms, min_interval_ms,
+                                   render_preset, cur_render_preset);
+    }
+};
 
 // Provider 软失败重试预算：默认 12 次 × 5s = 60s，耗尽后置 g_release_all 避免无限退避等待。
 inline constexpr bool provider_retry_exhausted(std::uint32_t attempts,

@@ -882,12 +882,9 @@ struct Ngx12Instance
     NVSDK_NGX_Handle *feature = nullptr;
     bool first_frame = true;
     // 创建失败锁存（独立于资源池，release_feature_and_pool_locked 不清除；仅在创建成功或
-    // release_device_objects_locked 时重置）：避免相同输入每帧重复建池/阻塞/刷屏。
-    bool feature_failed = false;
-    bool feature_fail_retryable = true;
-    PoolKey last_fail_key {};
-    std::uint32_t last_fail_flags = 0;
-    std::uint64_t last_fail_tick_ms = 0;
+    // release_device_objects_locked 时重置）：统一保存 key/flags/归一化 SR 预设/时间戳，
+    // 避免相同输入每帧重复建池/阻塞/刷屏。
+    CreateFailLatch create_fail_latch;
     std::uint32_t feature_flags = 0;
     bool feature_flags_valid = false;
     int created_render_preset = 0;
@@ -1557,12 +1554,9 @@ void release_device_objects_locked()
         g_inst.color_src_srvs[i] = SrcSrvSlot {};
     }
     g_inst.first_frame = true;
-    g_inst.feature_failed = false;
-    g_inst.feature_fail_retryable = true;
-    g_inst.last_fail_key = PoolKey {};
-    g_inst.last_fail_flags = 0;
-    g_inst.last_fail_tick_ms = 0;
+    g_inst.create_fail_latch.reset();
     g_inst.feature_flags_valid = false;
+    g_inst.created_render_preset = 0;
     g_inst.eval_fail_streak = 0;
     g_inst.frame_count = 0;
     g_inst.last_instance_key = 0;
@@ -2311,19 +2305,19 @@ bool ensure_output_pq_fallback(ID3D11Device *dev, DXGI_FORMAT fmt)
     return true;
 }
 
-void record_feature_fail(const PoolKey &key, std::uint32_t flags, bool retryable)
+void record_feature_fail(const PoolKey &key, std::uint32_t flags, int render_preset,
+                         bool retryable)
 {
-    g_inst.feature_failed = true;
-    g_inst.feature_fail_retryable = retryable;
-    g_inst.last_fail_key = key;
-    g_inst.last_fail_flags = flags;
-    g_inst.last_fail_tick_ms = GetTickCount64();
+    g_inst.create_fail_latch.record(key, flags, render_preset, retryable, GetTickCount64());
 }
 
 bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_linear,
                              DXGI_FORMAT raw_color_fmt, DXGI_FORMAT raw_output_fmt,
-                             std::uint32_t flags)
+                             std::uint32_t flags, int render_preset)
 {
+    // 2026-12-29（§45 / TODO-NGX 5.2）：入口一次性归一化入参预设快照，后续 NGX Hint 写入、
+    // 失败锁存记录与成功记录共用同一值，避免与 dispatch 二次原子读取产生 TOCTOU 分裂。
+    const int cur_preset = clamp_render_preset(render_preset);
     release_feature_and_pool_locked();
     g_inst.key = key;
     g_inst.pq_linear_active = pq_linear;
@@ -2337,7 +2331,7 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
                    " output=" + std::to_string(key.output_fmt);
         });
         release_feature_and_pool_locked();
-        record_feature_fail(key, flags, false);
+        record_feature_fail(key, flags, cur_preset, false);
         return false;
     }
 
@@ -2345,7 +2339,7 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
     {
         log_pool_error([]() { return std::string("ngx12_core pool_cb_fail"); });
         release_feature_and_pool_locked();
-        record_feature_fail(key, flags, false);
+        record_feature_fail(key, flags, cur_preset, false);
         return false;
     }
 
@@ -2399,7 +2393,7 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
     {
         g_inst.pool_share_failed = share_failed;
         release_feature_and_pool_locked();
-        record_feature_fail(key, flags, false);
+        record_feature_fail(key, flags, cur_preset, false);
         return false;
     }
 
@@ -2460,7 +2454,7 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
     {
         log_pool_error([]() { return std::string("ngx12_core pool_view_fail"); });
         release_feature_and_pool_locked();
-        record_feature_fail(key, flags, false);
+        record_feature_fail(key, flags, cur_preset, false);
         return false;
     }
 
@@ -2469,14 +2463,14 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
     if (g_param_guard_tripped.load(std::memory_order_relaxed))
     {
         release_feature_and_pool_locked();
-        record_feature_fail(key, flags, false);
+        record_feature_fail(key, flags, cur_preset, false);
         return false;
     }
     if (g_params == nullptr)
     {
         log_pool_error([]() { return std::string("ngx12_core pool_params_null"); });
         release_feature_and_pool_locked();
-        record_feature_fail(key, flags, false);
+        record_feature_fail(key, flags, cur_preset, false);
         return false;
     }
 
@@ -2506,7 +2500,6 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
     // 2026-12-20（DLSS 超分指示器垂直翻转）：原神离屏 RT 相对 SwapChain BackBuffer 上下镜像，
     // 不设此键时 DLSS 超分调试指示器倒立在屏幕左上角（实机截图证据）。
     params_ok &= set_i32(g_params, NVSDK_NGX_Parameter_DLSS_Indicator_Invert_Y_Axis, 1);
-    const int cur_preset = g_render_preset.load(std::memory_order_acquire);
     if (cur_preset > 0 || g_preset_ever_written)
     {
         g_preset_ever_written = true;
@@ -2521,7 +2514,7 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
     if (!params_ok || g_param_guard_tripped.load(std::memory_order_relaxed))
     {
         release_feature_and_pool_locked();
-        record_feature_fail(key, flags, false);
+        record_feature_fail(key, flags, cur_preset, false);
         return false;
     }
 
@@ -2531,7 +2524,7 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
         release_feature_and_pool_locked();
         if (check_and_handle_device_removed_locked())
             return false;
-        record_feature_fail(key, flags, false);
+        record_feature_fail(key, flags, cur_preset, false);
         return false;
     }
     const HRESULT ar_hr = g_cmd_alloc[0]->Reset();
@@ -2544,7 +2537,7 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
         release_feature_and_pool_locked();
         if (check_and_handle_device_removed_locked())
             return false;
-        record_feature_fail(key, flags, false);
+        record_feature_fail(key, flags, cur_preset, false);
         return false;
     }
     const HRESULT lr_hr = g_cmd_list->Reset(g_cmd_alloc[0].Get(), nullptr);
@@ -2557,7 +2550,7 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
         release_feature_and_pool_locked();
         if (check_and_handle_device_removed_locked())
             return false;
-        record_feature_fail(key, flags, false);
+        record_feature_fail(key, flags, cur_preset, false);
         return false;
     }
     NVSDK_NGX_Handle *feat = nullptr;
@@ -2593,17 +2586,18 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
             log_line(blog::Level::Error,
                      "ngx12_core create_feature ok=0 rc=" +
                          hex32(static_cast<std::uint32_t>(crc)) +
-                         " ex=" + hex32(static_cast<std::uint32_t>(cex)));
+                         " ex=" + hex32(static_cast<std::uint32_t>(cex)) +
+                         " preset=" + std::to_string(cur_preset));
             const bool already = g_release_all.exchange(true, std::memory_order_acq_rel);
             g_let_go_released.store(true, std::memory_order_release);
-            record_feature_fail(key, flags, false);
+            record_feature_fail(key, flags, cur_preset, false);
             if (!already)
                 log_line(blog::Level::Error, "ngx12_core release_all reason=create_feature");
             return false;
         }
         if (check_and_handle_device_removed_locked())
             return false;
-        record_feature_fail(key, flags, false);
+        record_feature_fail(key, flags, cur_preset, false);
         return false;
     }
     if (cex == 0)
@@ -2617,7 +2611,7 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
             release_feature_and_pool_locked();
             if (check_and_handle_device_removed_locked())
                 return false;
-            record_feature_fail(key, flags, false);
+            record_feature_fail(key, flags, cur_preset, false);
             return false;
         }
     }
@@ -2630,6 +2624,7 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
                    " rw=" + std::to_string(key.rw) + " rh=" + std::to_string(key.rh) +
                    " uw=" + std::to_string(key.uw) + " uh=" + std::to_string(key.uh) +
                    " flags=" + hex32(flags) + " pq=" + std::to_string(pq) +
+                   " preset=" + std::to_string(cur_preset) +
                    " color_fmt=" + std::to_string(static_cast<int>(raw_color_fmt)) +
                    " output_fmt=" + std::to_string(static_cast<int>(raw_output_fmt));
         };
@@ -2642,23 +2637,19 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
             log_line(blog::Level::Error, make_err_msg());
             const bool already = g_release_all.exchange(true, std::memory_order_acq_rel);
             g_let_go_released.store(true, std::memory_order_release);
-            record_feature_fail(key, flags, false);
+            record_feature_fail(key, flags, cur_preset, false);
             if (!already)
                 log_line(blog::Level::Error, "ngx12_core release_all reason=create_feature");
             return false;
         }
         log_pool_error(make_err_msg);
-        record_feature_fail(key, flags, true);
+        record_feature_fail(key, flags, cur_preset, true);
         return false;
     }
 
     g_inst.feature = feat;
     g_inst.first_frame = true;
-    g_inst.feature_failed = false;
-    g_inst.feature_fail_retryable = true;
-    g_inst.last_fail_key = PoolKey {};
-    g_inst.last_fail_flags = 0;
-    g_inst.last_fail_tick_ms = 0;
+    g_inst.create_fail_latch.reset();
     g_inst.feature_flags = flags;
     g_inst.feature_flags_valid = true;
     g_inst.created_render_preset = cur_preset;
@@ -2669,6 +2660,7 @@ bool create_pool_and_feature(ID3D11Device *dev, const PoolKey &key, bool pq_line
                   " rw=" + std::to_string(key.rw) + " rh=" + std::to_string(key.rh) +
                   " uw=" + std::to_string(key.uw) + " uh=" + std::to_string(key.uh) +
                   " flags=" + hex32(flags) + " pq=" + std::to_string(pq) +
+                  " preset=" + std::to_string(cur_preset) +
                   " pq_linear=" + std::to_string(pq_linear ? 1 : 0));
     return true;
 }
@@ -3407,21 +3399,21 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
     const bool key_rebuild_needed =
         !g_cross_key_reuse && g_inst.feature != nullptr &&
         g_inst.last_instance_key != instance_key;
+    // 2026-12-29（§45 / TODO-NGX 5.2）：单次快照并归一化 SR 渲染预设，贯穿变化判定、
+    // 重试判定与 create_pool_and_feature，杜绝并发改预设时的快照分裂。
+    const int want_preset =
+        clamp_render_preset(g_render_preset.load(std::memory_order_acquire));
     const bool preset_changed =
-        g_inst.feature != nullptr &&
-        g_inst.created_render_preset != g_render_preset.load(std::memory_order_acquire);
+        g_inst.feature != nullptr && g_inst.created_render_preset != want_preset;
 
     if (g_inst.feature == nullptr || pool_changed || flags_changed || key_rebuild_needed || preset_changed)
     {
-        const bool retry_ok = should_retry_create(
-            g_inst.feature_failed, g_inst.feature_fail_retryable,
-            g_inst.last_fail_key, g_inst.last_fail_flags,
-            key, want_flags,
-            g_inst.last_fail_tick_ms, GetTickCount64());
+        const bool retry_ok =
+            g_inst.create_fail_latch.allow_retry(key, want_flags, want_preset, GetTickCount64());
         if (!retry_ok)
             return false;
         if (!create_pool_and_feature(g_d11_device.Get(), key, pq_linear, cdesc.Format,
-                                     odesc.Format, want_flags))
+                                     odesc.Format, want_flags, want_preset))
             return false;
     }
     g_inst.last_instance_key = instance_key;

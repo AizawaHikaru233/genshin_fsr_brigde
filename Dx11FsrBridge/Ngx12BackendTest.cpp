@@ -312,6 +312,117 @@ static void test_should_retry_create()
     CHECK(should_retry_create(true, true, base, 0x10u, key_changed, 0x10u, 1000u, 6000u, 5000u));
     CHECK(should_retry_create(true, true, base, 0x10u, key_changed, 0x10u, 1000u, 1000u, 0u));
     CHECK(!should_retry_create(true, true, base, 0x10u, key_changed, 0x10u, 1000u, 999u, 0u));
+
+    // ---- 11 参调用：SR 渲染预设纳入重试键（§45 / TODO-NGX 5.2） ----
+    // 可重试失败：仅改 SR 预设（0->11 / 11->13 / 12->0）在 1999ms 阻塞，2000ms 及以后放行
+    CHECK(!should_retry_create(true, true, base, 0x10u, base, 0x10u, 1000u, 1000u, 2000u, 0, 11));
+    CHECK(!should_retry_create(true, true, base, 0x10u, base, 0x10u, 1000u, 2999u, 2000u, 0, 11));
+    CHECK(should_retry_create(true, true, base, 0x10u, base, 0x10u, 1000u, 3000u, 2000u, 0, 11));
+    CHECK(should_retry_create(true, true, base, 0x10u, base, 0x10u, 1000u, 5000u, 2000u, 0, 11));
+    CHECK(!should_retry_create(true, true, base, 0x10u, base, 0x10u, 1000u, 2999u, 2000u, 11, 13));
+    CHECK(should_retry_create(true, true, base, 0x10u, base, 0x10u, 1000u, 3000u, 2000u, 11, 13));
+    CHECK(!should_retry_create(true, true, base, 0x10u, base, 0x10u, 1000u, 2999u, 2000u, 12, 0));
+    CHECK(should_retry_create(true, true, base, 0x10u, base, 0x10u, 1000u, 3000u, 2000u, 12, 0));
+
+    // 非可重试失败：仅改预设在 60000ms 后仍阻塞；改 key 或 flags 仍立即放行
+    CHECK(!should_retry_create(true, false, base, 0x10u, base, 0x10u, 1000u, 61000u, 2000u, 0, 11));
+    CHECK(!should_retry_create(true, false, base, 0x10u, base, 0x10u, 1000u, 61000u, 2000u, 11, 13));
+    CHECK(should_retry_create(true, false, base, 0x10u, key_changed, 0x10u, 1000u, 1000u, 2000u, 11, 11));
+    CHECK(should_retry_create(true, false, base, 0x10u, base, 0x11u, 1000u, 1000u, 2000u, 11, 11));
+
+    // 三者均不变（含非法值 99/-1/4/16 与 0 钳制等价）长期阻塞
+    CHECK(!should_retry_create(true, true, base, 0x10u, base, 0x10u, 1000u, 100000u, 2000u, 11, 11));
+    CHECK(!should_retry_create(true, true, base, 0x10u, base, 0x10u, 1000u, 100000u, 2000u, 0, 99));
+    CHECK(!should_retry_create(true, true, base, 0x10u, base, 0x10u, 1000u, 100000u, 2000u, 99, -1));
+    CHECK(!should_retry_create(true, true, base, 0x10u, base, 0x10u, 1000u, 100000u, 2000u, 4, 16));
+    CHECK(!should_retry_create(true, true, base, 0x10u, base, 0x10u, 1000u, 100000u, 2000u, 16, 0));
+
+    // 仅改预设 + 时钟回退（now_ms < fail_tick_ms）阻塞
+    CHECK(!should_retry_create(true, true, base, 0x10u, base, 0x10u, 5000u, 100u, 2000u, 0, 11));
+    CHECK(!should_retry_create(true, true, base, 0x10u, base, 0x10u, 5000u, 4999u, 2000u, 11, 13));
+
+    // 仅改预设 + 自定义 min_interval_ms（5000 / 0 与回退边界）
+    CHECK(!should_retry_create(true, true, base, 0x10u, base, 0x10u, 1000u, 5999u, 5000u, 11, 13));
+    CHECK(should_retry_create(true, true, base, 0x10u, base, 0x10u, 1000u, 6000u, 5000u, 11, 13));
+    CHECK(should_retry_create(true, true, base, 0x10u, base, 0x10u, 1000u, 1000u, 0u, 11, 13));
+    CHECK(!should_retry_create(true, true, base, 0x10u, base, 0x10u, 1000u, 999u, 0u, 11, 13));
+}
+
+// ---- CreateFailLatch：封装锁存、归一化存储、单快照生命周期与 reset ----
+static void test_create_fail_latch_and_preset_snapshot()
+{
+    PoolKey base {};
+    base.rw = 960u;
+    base.rh = 540u;
+    base.uw = 1920u;
+    base.uh = 1080u;
+    base.dw = 1920u;
+    base.dh = 1080u;
+    base.color_fmt = 24u;
+    base.output_fmt = 24u;
+    base.pq_linear = false;
+    base.use_reactive = false;
+    base.downsample_needed = false;
+
+    PoolKey key_changed = base;
+    key_changed.rw = 961u;
+
+    // 初始默认态允许创建
+    CreateFailLatch latch {};
+    CHECK(!latch.failed);
+    CHECK(latch.retryable);
+    CHECK_EQ(latch.render_preset, 0);
+    CHECK(latch.allow_retry(base, 0x10u, 0, 1000u));
+    CHECK(latch.allow_retry(base, 0x10u, 15, 0u));
+
+    // record 规范化存储非法预设，并与 0/-1/4/16 等价阻塞
+    latch.record(base, 0x10u, 99, true, 1000u);
+    CHECK(latch.failed);
+    CHECK(latch.retryable);
+    CHECK_EQ(latch.render_preset, 0);
+    CHECK(!latch.allow_retry(base, 0x10u, 0, 100000u));
+    CHECK(!latch.allow_retry(base, 0x10u, -1, 100000u));
+    CHECK(!latch.allow_retry(base, 0x10u, 4, 100000u));
+    CHECK(!latch.allow_retry(base, 0x10u, 16, 100000u));
+    CHECK(latch.allow_retry(base, 0x10u, 11, 3000u));
+
+    // 单快照生命周期仿真：预设 15 可重试失败 -> 同预设阻塞 -> 切 11 过退避放行 ->
+    // 创建成功 reset() 清零全部字段 -> 再次在 11 失败记录 11 而非旧 15
+    latch.reset();
+    CHECK(!latch.failed);
+    CHECK(latch.retryable);
+    CHECK_EQ(latch.render_preset, 0);
+    CHECK_EQ(latch.flags, 0u);
+    CHECK_EQ(latch.fail_tick_ms, 0u);
+
+    latch.record(base, 0x10u, 15, true, 1000u);
+    CHECK_EQ(latch.render_preset, 15);
+    CHECK(!latch.allow_retry(base, 0x10u, 15, 100000u));
+    CHECK(!latch.allow_retry(base, 0x10u, 11, 2999u));
+    CHECK(latch.allow_retry(base, 0x10u, 11, 3000u));
+
+    latch.reset();
+    CHECK(!latch.failed);
+    CHECK(latch.retryable);
+    CHECK(same_pool_key(latch.key, PoolKey {}));
+    CHECK_EQ(latch.flags, 0u);
+    CHECK_EQ(latch.render_preset, 0);
+    CHECK_EQ(latch.fail_tick_ms, 0u);
+
+    latch.record(base, 0x10u, 11, true, 4000u);
+    CHECK_EQ(latch.render_preset, 11);
+    CHECK(!latch.allow_retry(base, 0x10u, 11, 100000u));
+    CHECK(!latch.allow_retry(base, 0x10u, 15, 5999u));
+    CHECK(latch.allow_retry(base, 0x10u, 15, 6000u));
+
+    // 非可重试失败：仅切预设在 +60000ms 仍阻塞，改 flags/key 立即放行，reset 恢复允许创建
+    latch.record(base, 0x10u, 12, false, 1000u);
+    CHECK_EQ(latch.render_preset, 12);
+    CHECK(!latch.allow_retry(base, 0x10u, 13, 61000u));
+    CHECK(latch.allow_retry(base, 0x11u, 12, 1000u));
+    CHECK(latch.allow_retry(key_changed, 0x10u, 12, 1000u));
+    latch.reset();
+    CHECK(latch.allow_retry(base, 0x10u, 12, 1000u));
 }
 
 // ---- provider_retry_exhausted：默认 12 次预算与自定义上限 ----
@@ -467,6 +578,7 @@ int main()
     test_is_retry_eligible_rc();
     test_clamp_render_preset();
     test_should_retry_create();
+    test_create_fail_latch_and_preset_snapshot();
     test_provider_retry_exhausted();
     test_route_select_release_all();
     test_should_route_ngx_to_d3d12();
