@@ -22,11 +22,6 @@ namespace xefg_native
 namespace
 {
 
-inline bool is_valid_float_const(float v) noexcept
-{
-    return std::isfinite(v) && v > -1e30f && v < 1e30f;
-}
-
 inline bool is_valid_matrix_const(const sl::float4x4 &m) noexcept
 {
     bool any_non_zero = false;
@@ -1410,8 +1405,8 @@ sl::Result sl_set_constants(const sl::Constants &values, const sl::FrameToken &f
     cc.camera_motion_included = (values.cameraMotionIncluded == sl::Boolean::eTrue);
     cc.mvec_jittered = (values.motionVectorsJittered == sl::Boolean::eTrue);
     cc.ortho_projection = (values.orthographicProjection == sl::Boolean::eTrue);
-    cc.mvec_scale_x = is_valid_float_const(values.mvecScale.x) ? values.mvecScale.x : 1.0f;
-    cc.mvec_scale_y = is_valid_float_const(values.mvecScale.y) ? values.mvecScale.y : 1.0f;
+    cc.mvec_scale_x = values.mvecScale.x;
+    cc.mvec_scale_y = values.mvecScale.y;
     cc.jitter_x = is_valid_float_const(values.jitterOffset.x) ? values.jitterOffset.x : 0.0f;
     cc.jitter_y = is_valid_float_const(values.jitterOffset.y) ? values.jitterOffset.y : 0.0f;
     cc.has_near = is_valid_float_const(values.cameraNear);
