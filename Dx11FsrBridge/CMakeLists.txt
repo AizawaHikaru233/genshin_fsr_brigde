@@ -492,6 +492,34 @@ target_include_directories(NgxParamMapTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
 enable_testing()
 add_test(NAME NgxParamMapTest COMMAND NgxParamMapTest)
 
+# ---- NgxReactiveHotToggleTest：D3D11 Reactive Mask 热切回归测试（L2-Maint / §41）----
+# 独立开在 enable_testing() 之后，不触碰主 target 区块与 VtableCloneCacheTest 区块。
+if(DX11FSRBRIDGE_ENABLE_NGX)
+    add_executable(NgxReactiveHotToggleTest
+        NgxReactiveHotToggleTest.cpp
+        NgxShaders.cpp
+        NgxParamMap.cpp
+        NgxProviderPick.cpp
+        NgxProviderProbe.cpp
+    )
+    fsrbridge_configure_test(NgxReactiveHotToggleTest)
+    target_include_directories(NgxReactiveHotToggleTest PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ngx"
+    )
+    target_compile_definitions(NgxReactiveHotToggleTest PRIVATE
+        DX11FSRBRIDGE_ENABLE_NGX=1
+        $<$<NOT:$<CONFIG:Debug>>:DX11FSRBRIDGE_RELEASE_RUNTIME=1>
+    )
+    if(DX11FSRBRIDGE_ENABLE_DLSSG)
+        target_compile_definitions(NgxReactiveHotToggleTest PRIVATE DX11FSRBRIDGE_ENABLE_DLSSG=1)
+    endif()
+    target_link_libraries(NgxReactiveHotToggleTest PRIVATE
+        d3d11 d3dcompiler dxgi version shell32 ole32
+    )
+    add_test(NAME NgxReactiveHotToggleTest COMMAND NgxReactiveHotToggleTest)
+endif()
+
 # ---- NgxReflexTest：NVIDIA Reflex Phase 1 纯逻辑层单测（2026-12-20）----
 # 与 NgxParamMapTest 同性质：NgxReflex.h 只依赖标准 C++ 头（零 D3D / Win32 / NGX / 全局），
 # 不需要任何开关（NGX OFF 构型同样构建并通过）、不需要 GPU / 游戏 / NVAPI。

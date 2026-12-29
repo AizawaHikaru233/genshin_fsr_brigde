@@ -746,11 +746,9 @@ inline __declspec(noinline) void set_frame_params_batch(NVSDK_NGX_Parameter *par
             cur_key = kParamFrameTimeDeltaInMsec.name;
             set_raw_checked<kParamFrameTimeDeltaInMsec>(param, batch->frame_time_delta_in_msec);
         }
-        if (batch->has_bias_current_color_mask)
-        {
-            cur_key = kParamBiasCurrentColorMask.name;
-            set_raw_checked<kParamBiasCurrentColorMask>(param, batch->bias_current_color_mask);
-        }
+        // 2026-12-29（§41）：D3D11 复用全局 g_params，关闭 reactive 时必须显式写入 nullptr 清除旧指针。
+        cur_key = kParamBiasCurrentColorMask.name;
+        set_raw_checked<kParamBiasCurrentColorMask>(param, batch->has_bias_current_color_mask ? batch->bias_current_color_mask : nullptr);
         return;
     }
     __except (EXCEPTION_EXECUTE_HANDLER)

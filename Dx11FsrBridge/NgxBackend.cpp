@@ -390,7 +390,8 @@ struct NgxInstance
     std::uint64_t direct_out_tick = 0;
     bool direct_out_logged = false;      // active=0 失败行只打一次
     bool direct_out_ok_logged = false;   // active=1 成功行只打一次（失败行不掩盖后续成功）
-    bool merged_pq_logged = false;
+    bool last_reactive_requested = false;
+    int merged_pq_logged_variant = 0;
     UINT color_src_w = 0, color_src_h = 0;
 
     // 2026-12-20：输入 color / 输出纹理描述 4 槽 LRU 缓存（dispatch_step_instance 复用）。
@@ -651,7 +652,16 @@ std::wstring              g_hdr_raw;                    // NgxHdr 原始串（�
 std::atomic<int>          g_render_preset { 0 };        // P-11：默认 0 = 不设 preset，跟随 NGX 自身规则
 bool                      g_preset_ever_written = false;
 bool                      g_dt_enabled    = true;
-bool                      g_use_reactive  = false;
+// 2026-12-29（§41）：改为 atomic 支持 OSD 运行期热切；t_frame_use_reactive 为帧内三态快照（-1=帧外，0=关，1=开）。
+std::atomic<bool>         g_use_reactive { false };
+static thread_local std::int8_t t_frame_use_reactive = -1;
+
+static inline bool current_use_reactive() noexcept
+{
+    return t_frame_use_reactive >= 0
+        ? (t_frame_use_reactive != 0)
+        : g_use_reactive.load(std::memory_order_acquire);
+}
 static std::atomic<bool>  g_cloth_depth_repair { false };
 static std::atomic<bool>  g_sr_mv_dequant { false };
 
@@ -1679,7 +1689,8 @@ static void log_config_snapshot()
 
     // 第 5 行：FrameTimeDelta、reactive 与 depth_scale（%.6g 输出生效值，供调参正向取证）。
     log_ngx_error(L"ngx_core dt_flag=%d reactive=%d depth_scale=%.6g",
-                  g_dt_enabled ? 1 : 0, g_use_reactive ? 1 : 0, static_cast<double>(g_depth_scale));
+                  g_dt_enabled ? 1 : 0, g_use_reactive.load(std::memory_order_relaxed) ? 1 : 0,
+                  static_cast<double>(g_depth_scale));
 
     // 2026-11-10（B154）：provider 来源（NgxProvider）。与成功时的 "provider resolved=" 分开命名：
     //   这一行说"配置要什么"，那一行说"实际用了谁" —— 两行一起才能区分"配置没生效"与"来源没找到"。
@@ -3145,7 +3156,7 @@ static bool want_pq_linear_chain(ID3D11Device *dev, DXGI_FORMAT color_fmt, DXGI_
            g_swapchain_hdr_state.load(std::memory_order_acquire) == 2u &&
            (is_r10_color_format(color_fmt) || color_fmt == DXGI_FORMAT_R16G16B16A16_UNORM) &&
            is_r10_color_format(output_fmt) &&
-           ngxshaders::ensure_pq_shaders(dev, g_use_reactive, &log_ngx_error);
+           ngxshaders::ensure_pq_shaders(dev, current_use_reactive(), &log_ngx_error);
 }
 
 static unsigned flags_input_bits(bool pq_linear = false)
@@ -4647,7 +4658,8 @@ static void release_pool_resources(NgxInstance &inst)
     inst.direct_out_tick = 0;
     inst.direct_out_logged = false;
     inst.direct_out_ok_logged = false;
-    inst.merged_pq_logged = false;
+    inst.last_reactive_requested = false;
+    inst.merged_pq_logged_variant = 0;
 
     // 2026-12-20：输入/输出纹理描述 4 槽 LRU 缓存随池同生共死。
     for (TexDescSlot &slot : inst.color_desc_cache)
@@ -4758,6 +4770,7 @@ static bool create_pool(ID3D11Device *dev, NgxInstance &inst,
     const DXGI_FORMAT color_fmt  = inst.color_fmt;    // = in.color 的 desc.Format
     const DXGI_FORMAT output_fmt = inst.output_fmt;   // = in.output_target 的 desc.Format
     const bool use_pq = want_pq_linear_chain(dev, color_fmt, output_fmt);
+    const bool use_reactive = current_use_reactive();
     const std::uint32_t uw = (rw > dw) ? rw : dw;
     const std::uint32_t uh = (rh > dh) ? rh : dh;
     const bool want_downsample = (uw != dw || uh != dh);
@@ -4802,7 +4815,7 @@ static bool create_pool(ID3D11Device *dev, NgxInstance &inst,
     {
         // 2026-12-20：默认 NgxUseReactiveMask=0 且无 reactive 变体可用时不预分配 reactive 纹理/UAV，
         // 仅当回退到写 reactive 的 CS 变体时由 ensure_reactive_resource 按需懒建。
-        if (k == 3 && !g_use_reactive)
+        if (k == 3 && !use_reactive)
             continue;
         const bool render_size = (k == 0 || k == 1 || k == 2 || k == 3);
         const UINT w = render_size ? rw : uw;
@@ -4829,7 +4842,7 @@ static bool create_pool(ID3D11Device *dev, NgxInstance &inst,
     const DXGI_FORMAT uav_fmt[3] = { DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R8_UNORM };
     for (int k = 0; k < 3; ++k)
     {
-        if (k == 2 && !g_use_reactive)
+        if (k == 2 && !use_reactive)
             continue;
         D3D11_UNORDERED_ACCESS_VIEW_DESC ud {};
         ud.Format        = uav_fmt[k];
@@ -5948,8 +5961,17 @@ static void maybe_dequant_sr_mv(ID3D11DeviceContext *ctx, const ffx::FrameInput 
 //   落进 12 个步骤函数区间会让 T-19 g 腿的 log_ngx_error( 计数 14→15 变红。
 // ★ 局部名用 decoded_in_merged；代码里不得再出现与该局部名组合相同的独立 if 判断（A-6-M19 要求对应字面量全文件唯一）。
 static bool dispatch_depth_motion_and_opt_pq(ID3D11DeviceContext *ctx, const ffx::FrameInput &in,
-                                             const D3D11_TEXTURE2D_DESC &cdesc, NgxInstance &inst)
+                                             const D3D11_TEXTURE2D_DESC &cdesc, NgxInstance &inst,
+                                             bool use_reactive, bool *out_wrote_reactive = nullptr)
 {
+    if (out_wrote_reactive != nullptr)
+        *out_wrote_reactive = false;
+    bool wrote_reactive = false;
+    // 2026-12-29（§41）：关→开热切边沿清失败锁存，允许重新尝试一次懒建；稳态开启仍锁存防重试风暴。
+    if (use_reactive && !inst.last_reactive_requested)
+        inst.reactive_fallback_failed = false;
+    inst.last_reactive_requested = use_reactive;
+
     const bool same_dm = inst.depth_src_w != 0 && inst.depth_src_w == inst.motion_src_w &&
                          inst.depth_src_h == inst.motion_src_h;
     const bool flip_fusion =
@@ -5977,8 +5999,9 @@ static bool dispatch_depth_motion_and_opt_pq(ID3D11DeviceContext *ctx, const ffx
         if (same_color)
         {
             // 2026-12-20：2-UAV 合并 PQ 变体不写 reactive，无需确保 reactive 资源；仅 3-UAV 变体按需懒建。
+            const bool merged_pq_writes_reactive = !ngxshaders::merged_pq_is_2uav();
             const bool reactive_ok_pq =
-                ngxshaders::merged_pq_is_2uav() || ensure_reactive_resource(g_device.Get(), inst);
+                !merged_pq_writes_reactive || ensure_reactive_resource(g_device.Get(), inst);
             if (reactive_ok_pq)
             {
                 bool flip_dispatched = false;
@@ -6005,13 +6028,14 @@ static bool dispatch_depth_motion_and_opt_pq(ID3D11DeviceContext *ctx, const ffx
                 if (merged_dispatched)
                 {
                     decoded_in_merged = true;
+                    wrote_reactive = merged_pq_writes_reactive && inst.reactive && inst.reactive_uav;
                     if (flip_dispatched)
                         t_active_fusion->did_flip = true;
-                    if (!inst.merged_pq_logged)
+                    const int pq_variant = merged_pq_writes_reactive ? 3 : 2;
+                    if (inst.merged_pq_logged_variant != pq_variant)
                     {
-                        inst.merged_pq_logged = true;
-                        log_ngx_error(L"ngx_core pq_merged_input active=1 variant=%d",
-                                      ngxshaders::merged_pq_is_2uav() ? 2 : 3);
+                        inst.merged_pq_logged_variant = pq_variant;
+                        log_ngx_error(L"ngx_core pq_merged_input active=1 variant=%d", pq_variant);
                     }
                 }
             }
@@ -6022,17 +6046,20 @@ static bool dispatch_depth_motion_and_opt_pq(ID3D11DeviceContext *ctx, const ffx
     {
         maybe_repair_sr_cloth_depth(ctx, in, inst);
         maybe_dequant_sr_mv(ctx, in, inst);
+        if (out_wrote_reactive != nullptr)
+            *out_wrote_reactive = wrote_reactive;
         return true;
     }
 
     // 未命中或派发失败：回退原 dispatch_merged_cs / 独立 depth + motion 派发。
+    bool merged_ok = false;
     if (ngxshaders::merged_available() && inst.cb && same_dm)
     {
         // 2026-12-20：仅当选中写 reactive 的合并变体时确保 reactive 资源就绪；2-UAV 变体不读不写 inst.reactive。
-        // 若此处懒建失败（仅 !g_use_reactive 且无可选 2-UAV 变体时可达），reactive_uav 为空：
-        // D3D11 对未绑定 UAV 的写入直接丢弃，depth/motion 仍正常输出，且默认关 reactive 不消费该资源
-        // （冷路径，未实机验证）。
-        if (!ngxshaders::merged_is_2uav())
+        // 若此处懒建失败，reactive_uav 为空：D3D11 对未绑定 UAV 的写入直接丢弃，depth/motion 仍正常输出，
+        // 且 wrote_reactive=false 使本帧 BiasCurrentColorMask 显式写 nullptr。
+        const bool merged_writes_reactive = !ngxshaders::merged_is_2uav();
+        if (merged_writes_reactive)
             (void)ensure_reactive_resource(g_device.Get(), inst);
         bool flip_dispatched = false;
         if (flip_fusion)
@@ -6044,27 +6071,38 @@ static bool dispatch_depth_motion_and_opt_pq(ID3D11DeviceContext *ctx, const ffx
                 t_active_fusion->flip_depth_uav, t_active_fusion->flip_mv_uav);
         }
         if (flip_dispatched)
+        {
             t_active_fusion->did_flip = true;
+            merged_ok = true;
+        }
         else
-            ngxshaders::dispatch_merged_cs(ctx, inst.depth_src_srv, inst.motion_src_srv,
-                                           inst.cb.Get(), inst.depth_uav.Get(), inst.motion_uav.Get(),
-                                           inst.reactive_uav.Get(), inst.rw, inst.rh);
+        {
+            merged_ok = ngxshaders::dispatch_merged_cs(
+                ctx, inst.depth_src_srv, inst.motion_src_srv,
+                inst.cb.Get(), inst.depth_uav.Get(), inst.motion_uav.Get(),
+                inst.reactive_uav.Get(), inst.rw, inst.rh);
+        }
+        if (merged_ok)
+            wrote_reactive = merged_writes_reactive && inst.reactive && inst.reactive_uav;
     }
-    else
+    if (!merged_ok && inst.cb && inst.motion_cb)
     {
         ngxshaders::dispatch_depth_cs(ctx, inst.depth_src_srv, inst.cb.Get(),
                                       inst.depth_uav.Get(), inst.rw, inst.rh);
         ngxshaders::upload_motion_cb(ctx, inst.motion_cb.Get(), inst.motion_cb_uploaded_flip, 1.0f);
         // 2026-12-20：1-UAV motion 变体不读写 inst.reactive；回退到 2-UAV 时按需懒建。
-        // 懒建失败时 reactive_uav 为空，D3D11 丢弃未绑定 UAV 写入，motion 仍正常输出（冷路径，未实机验证）。
-        if (!ngxshaders::motion_is_1uav())
+        const bool motion_writes_reactive = !ngxshaders::motion_is_1uav();
+        if (motion_writes_reactive)
             (void)ensure_reactive_resource(g_device.Get(), inst);
         ngxshaders::dispatch_motion_cs(ctx, inst.motion_src_srv, inst.motion_cb.Get(),
                                        inst.motion_uav.Get(), inst.reactive_uav.Get(),
                                        inst.rw, inst.rh);
+        wrote_reactive = motion_writes_reactive && inst.reactive && inst.reactive_uav;
     }
     maybe_repair_sr_cloth_depth(ctx, in, inst);
     maybe_dequant_sr_mv(ctx, in, inst);
+    if (out_wrote_reactive != nullptr)
+        *out_wrote_reactive = wrote_reactive;
     return false;
 }
 
@@ -6411,7 +6449,7 @@ void set_frame_time_delta(bool on)
 
 void set_use_reactive_mask(bool on)
 {
-    g_use_reactive = on;
+    g_use_reactive.store(on, std::memory_order_release);
 }
 
 void set_cloth_depth_repair(bool on)
@@ -6559,6 +6597,16 @@ enum class StepResult { Proceed, Stop };
 // dispatch 的跨步状态。★ in 是引用成员（结构体因此不可赋值，只就地构造一次）；
 //   dev 由 ComPtr RAII 托管并在第 4 步末尾显式 c.dev.Reset() 早释（命中缓存时为空、Reset 为空操作）；
 //   dev_ptr 为非拥有设备指针（命中 g_cached_ctx 时指向 g_device，未命中时指向 c.dev），inst 指向进程级唯一实例。
+// 2026-12-29（§41）：RAII 恢复 t_frame_use_reactive；不声明拷贝/移动构造以保持 DispatchContext 的 aggregate 属性。
+struct FrameReactiveScope
+{
+    std::int8_t prev = t_frame_use_reactive;
+    ~FrameReactiveScope() noexcept
+    {
+        t_frame_use_reactive = prev;
+    }
+};
+
 struct DispatchContext
 {
     const ffx::FrameInput &in;
@@ -6572,6 +6620,9 @@ struct DispatchContext
     NgxInstance *inst = nullptr;
     std::int64_t in_copy_us = -1;   // 第 7 步写（仅诊断构型），第 10 步读
     bool gate_win8_jitter = false;   // 第 7 步求值，第 7 步（诊断）与第 10 步共用
+    bool frame_use_reactive = false;
+    bool frame_reactive_written = false;
+    FrameReactiveScope reactive_scope {};
 };
 
 using DispatchStepFn = StepResult (*)(DispatchContext &c);
@@ -6647,6 +6698,9 @@ static StepResult dispatch_step_prologue(DispatchContext &c)
     // 帧计数（§3.10.1 三条逐帧日志的闸门输入）。放在第 1 步之后：passthrough / 判空失败的
     // 调用不构成"一帧"，不能挤占前 8 帧的全量日志额度。
     c.frame_count = ++g_ngx_frame_count;
+    // 2026-12-29（§41）：采集单帧一致的 reactive 开关快照，确保本帧选型/建池/派发/绑定同源。
+    c.frame_use_reactive = g_use_reactive.load(std::memory_order_acquire);
+    t_frame_use_reactive = c.frame_use_reactive ? 1 : 0;
     return StepResult::Proceed;
 }
 
@@ -7075,7 +7129,7 @@ static StepResult dispatch_step_shaders(DispatchContext &c)
     //   `release_all reason=%s inst=0x%llX fail_streak=%d`），因此
     //   `grep "release_all reason="` 得到的每一行形状统一、可直接横向比较。
     //   fail_streak 在本路径上通常为 0 —— 那正是它应有的含义：「本次放手不是 eval 失败引起的」。
-    if (!ngxshaders::ensure_shaders(g_device.Get(), g_use_reactive, &log_ngx_error))
+    if (!ngxshaders::ensure_shaders(g_device.Get(), c.frame_use_reactive, &log_ngx_error))
     {
         const bool already_released = g_release_all.exchange(true, std::memory_order_relaxed);
         if (!already_released)
@@ -7143,7 +7197,8 @@ static StepResult dispatch_step_inputs(DispatchContext &c)
                           g_depth_scale, 1.0f);
     if (!ensure_motion_src_srv(in, inst))
         return StepResult::Stop;
-    const bool pq_decoded_in_merged = dispatch_depth_motion_and_opt_pq(ctx, in, c.cdesc, inst);
+    const bool pq_decoded_in_merged = dispatch_depth_motion_and_opt_pq(
+        ctx, in, c.cdesc, inst, c.frame_use_reactive, &c.frame_reactive_written);
     bool pq_decode_ok = true;
     // ---- 第 7 步：color 用游戏原格式 TYPELESS 原样拷（§4.2 第 17 行）----
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
@@ -7251,7 +7306,8 @@ static StepResult dispatch_step_params(DispatchContext &c)
     NgxGuardResult gr {};
     const char *failed_key = nullptr;
     const bool use_reactive_param =
-        g_use_reactive && ngx_param_map::reactive_size_ok(inst.rw, inst.rh, in.render_w, in.render_h);
+        c.frame_use_reactive && c.frame_reactive_written && inst.reactive &&
+        ngx_param_map::reactive_size_ok(inst.rw, inst.rh, in.render_w, in.render_h);
     const ngxguard::FrameParamBatch batch {
         static_cast<ID3D11Resource *>(zc_color_tex(inst, in)),
         static_cast<ID3D11Resource *>(inst.depth.Get()),
@@ -7909,7 +7965,8 @@ void detach_on_process_exit() noexcept
     g_inst.direct_out_tick = 0;
     g_inst.direct_out_logged = false;
     g_inst.direct_out_ok_logged = false;
-    g_inst.merged_pq_logged = false;
+    g_inst.last_reactive_requested = false;
+    g_inst.merged_pq_logged_variant = 0;
     g_inst.uw                = 0;
     g_inst.uh                = 0;
     g_inst.downsample_needed = false;

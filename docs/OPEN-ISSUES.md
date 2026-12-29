@@ -268,16 +268,6 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 ---
 
-## 41. NGX 在同一实例内切换 Reactive Mask 后的蒙版与绑定一致性
-
-**现状与影响**　OSD 可动态应用 `FbUseReactiveMask`。D3D11 普通与 PQ 合并路径在 16×16 离线测试中，冷关后热开仍有 256 个像素保持预填值，冷开后热关仍写满 256 个像素。复用的模拟参数接收端在关闭后保留原指针。实机是否出现画面异常待验证。
-
-**推进需要什么**　让同一帧的着色器选择、旧池按需建蒙版及参数绑定一致。关闭或本帧无有效资源时清除旧绑定。覆盖同尺寸反复切换、旧池无蒙版、分配失败、独立派发回退、设备重建与 OSD 实机热切。保持默认关闭路径正常。
-
-**相关代码位置**　`Dx11FsrBridge/Dx11FsrBridge.cpp` 的 OSD 配置应用、`NgxShaders.cpp` 的 `ensure_shaders` 与 `ensure_pq_shaders`、`NgxBackend.cpp` 的 `ensure_reactive_resource`、`NgxParamGuard.h` 的 `set_frame_params_batch`。
-
----
-
 ## 42. HDR10 下 NGX 的 PQ 转换与零拷贝成本尚未分离
 
 **现状与影响**　D3D11 的 `FbPqChain=1` 使用 FP16 线性中间纹理，同时阻止输入和输出零拷贝。关闭该链路还可能改变 HDR 和自动曝光标志。仅凭两组 FPS 差值无法推断中间纹理带宽成本。
@@ -1178,3 +1168,13 @@ create_feature ok=1 preset=0 rc=0x1
 **验证（E2，实机）**：`FbBackend=ngx`、发布构建、`NgxLogLevel=1` 单局。`ngx_core create_feature ok=1`；深度相关失败行为 0 条（`depth_srv_fail` / `depth_srv_fmt_unmapped` / `depth_srv_skip` 均未出现）；NGX 标记的种类与条数与改动前同一配置的对照运行**完全一致**（`ngx_core`×24、`ngx_hdr_decision`×1、`ngx_inst`×1、`ngx_vt_guard`×1、`ngx_zero_copy`×3）；无崩溃标记，画面正常渲染。
 
 **已知未验证 / 遗留**：① 帧成本收益**无法测量**（本机 PresentMon 非管理员运行直接 exit=1、ETW 采集需管理员权限，且 §二.5 禁止在每帧路径加计时探针）——本改动只声称「每帧少一次虚调用与一次结构拷贝」这一代码层面可数的事实。② `depth_srv_fmt_unmapped` 日志节奏由「每帧（限流后）」变为「每次重建一次」；格式是纹理属性而非每帧事实，每次重建记一次足够定位。③ 地址复用（游戏释放纹理、新纹理落在同一地址、裸指针比对假命中）为**既有风险**，与 `ensure_motion_src_srv` / `FbBackend` 暴露面一致，根治需引用计数或代次计数，另立项。
+
+### D3D11 Reactive Mask 同实例热切一致性（原 §41，2026-12-29）
+
+**解决提交**：《fix(ngx): 修复 D3D11 Reactive Mask 同实例热切的着色器选型与参数解绑》（`git log --oneline --grep="修复 D3D11 Reactive Mask 同实例热切"` 可定位）
+
+**结论**：`NgxShaders.cpp` 改为按需懒编无蒙版/合并 PQ 双侧变体并同步选型（失败仅置设备级 attempted，不锁存主链）；`NgxParamGuard.h::set_frame_params_batch` 改为每帧无条件写 `BiasCurrentColorMask`（未启用或本帧未产出有效蒙版时显式写 `nullptr`）；`NgxBackend.cpp` 将 `g_use_reactive` 原子化并引入帧内快照与 `FrameReactiveScope`、关→开边沿复位 `reactive_fallback_failed`、区分 2/3 UAV `pq_merged_input` 日志，且仅在当帧实际写出有效蒙版时绑定纹理。
+
+**验证（E1）**：新增 `NgxReactiveHotToggleTest`（未修复前 197 项 46 失败 → 修复后 199 项 0 失败，覆盖硬件与 WARP、旧池按需懒建、反复切换、独立派发回退、强制 R8 分配失败降级与边沿重试、设备重建、SEH 守卫）；六道门禁全绿（`ctest` 25/25）。
+
+**验证（E2，实机）**：RTX 4070 SUPER / HDR10 PQ 链 / `1920x1080->3840x2160` / `preset=12` 下同实例经 OSD 完成冷关→热开→热关→再热开，日志按序切出 `merged_2uav/motion_2uav` `1→0→1→0` 与 `pq_merged_input variant=2→3→2→3`，零池重建、零 feature 重建、零错误；玩家目视画面正常。非 PQ 普通合并与独立派发回退路径的实机热切未单独复测（已由 E1 覆盖）。

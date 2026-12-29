@@ -58,6 +58,10 @@ bool g_downsample_compile_failed = false;
 bool g_downsample_attempted = false;
 bool g_downsample_pq_compile_failed = false;
 bool g_downsample_pq_attempted = false;
+// 2026-12-29（§41）：可选变体设备级“已尝试”标志；失败仅锁存自身，绝不置 g_shader_*_failed / g_pq_compile_failed。
+bool g_no_reactive_attempted = false;
+bool g_merged_pq_2uav_attempted = false;
+bool g_merged_pq_3uav_attempted = false;
 // 2026-12-25（DLSS SR 静态世界 FP32 运动矢量去量化）：独立 CS/CB 与熔断标志，绝不污染主链状态。
 ComPtr<ID3D11ComputeShader> g_dequant_mv_cs;
 ComPtr<ID3D11Buffer> g_dequant_mv_cb;
@@ -354,6 +358,97 @@ bool dispatch_1srv_2uav_cs(ID3D11DeviceContext *ctx, ID3D11ComputeShader *cs,
     return true;
 }
 
+// 2026-12-29（§41）：按需懒编无 reactive 的可选变体；失败仅置设备级已尝试标志，绝不污染主链。
+void ensure_no_reactive_variants(ID3D11Device *dev, ngxshaders::LogErrorFn log_err)
+{
+    if (g_no_reactive_attempted || dev == nullptr)
+        return;
+    g_no_reactive_attempted = true;
+
+    const D3D_SHADER_MACRO merged_2uav_macros[] = { { "FFX_MERGED_NO_REACTIVE", "1" }, { nullptr, nullptr } };
+    (void)compile_cs(
+        dev, log_err,
+        ffx::g_depth_motion_merged_hlsl, sizeof(ffx::g_depth_motion_merged_hlsl) - 1,
+        "ngx_depth_motion_merged_2uav", merged_2uav_macros, L"merged_2uav",
+        L" (保留写 reactive 版本)", L"", g_merged_cs_no_reactive);
+
+    const D3D_SHADER_MACRO motion_1uav_macros[] = { { "FFX_MOTION_NO_REACTIVE", "1" }, { nullptr, nullptr } };
+    (void)compile_cs(
+        dev, log_err,
+        ffx::g_motion_decode_d11_hlsl, sizeof(ffx::g_motion_decode_d11_hlsl) - 1,
+        "ngx_motion_decode_1uav", motion_1uav_macros, L"motion_1uav",
+        L" (保留写 reactive 版本)", L"", g_motion_cs_no_reactive);
+
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    const D3D_SHADER_MACRO merged_2uav_flip_macros[] = {
+        { "FFX_MERGED_NO_REACTIVE", "1" }, { "WITH_DLSSG_FLIP", "1" }, { nullptr, nullptr }
+    };
+    (void)compile_cs(dev, log_err, ffx::g_depth_motion_merged_hlsl,
+                     sizeof(ffx::g_depth_motion_merged_hlsl) - 1,
+                     "ngx_depth_motion_merged_2uav_flip", merged_2uav_flip_macros,
+                     L"merged_2uav_flip", L" (保留原变体)", L"",
+                     g_merged_cs_no_reactive_flip);
+#endif
+}
+
+// 2026-12-29（§41）：按 use_reactive 懒编对应 2-UAV 或 3-UAV 合并 PQ 变体；失败绝不置 g_pq_compile_failed。
+void ensure_merged_pq_variant(ID3D11Device *dev, bool use_reactive, ngxshaders::LogErrorFn log_err)
+{
+    if (dev == nullptr)
+        return;
+    if (!use_reactive)
+    {
+        if (!g_merged_pq_2uav_attempted)
+        {
+            g_merged_pq_2uav_attempted = true;
+            const D3D_SHADER_MACRO merged_pq_2uav_macros[] = {
+                { "FFX_MERGED_NO_REACTIVE", "1" }, { "FFX_MERGED_PQ_DECODE", "1" }, { nullptr, nullptr }
+            };
+            (void)compile_cs(
+                dev, log_err,
+                ffx::g_depth_motion_merged_hlsl, sizeof(ffx::g_depth_motion_merged_hlsl) - 1,
+                "ngx_depth_motion_merged_2uav_pq", merged_pq_2uav_macros, L"merged_2uav_pq",
+                L" (退回独立 pq_decode)", L"", g_merged_pq_cs_no_reactive);
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+            const D3D_SHADER_MACRO merged_pq_2uav_flip_macros[] = {
+                { "FFX_MERGED_NO_REACTIVE", "1" }, { "FFX_MERGED_PQ_DECODE", "1" },
+                { "WITH_DLSSG_FLIP", "1" }, { nullptr, nullptr }
+            };
+            (void)compile_cs(dev, log_err, ffx::g_depth_motion_merged_hlsl,
+                             sizeof(ffx::g_depth_motion_merged_hlsl) - 1,
+                             "ngx_depth_motion_merged_2uav_pq_flip", merged_pq_2uav_flip_macros,
+                             L"merged_2uav_pq_flip", L" (保留原变体)", L"",
+                             g_merged_pq_cs_no_reactive_flip);
+#endif
+        }
+    }
+    else
+    {
+        if (!g_merged_pq_3uav_attempted)
+        {
+            g_merged_pq_3uav_attempted = true;
+            const D3D_SHADER_MACRO merged_pq_3uav_macros[] = {
+                { "FFX_MERGED_PQ_DECODE", "1" }, { nullptr, nullptr }
+            };
+            (void)compile_cs(
+                dev, log_err,
+                ffx::g_depth_motion_merged_hlsl, sizeof(ffx::g_depth_motion_merged_hlsl) - 1,
+                "ngx_depth_motion_merged_3uav_pq", merged_pq_3uav_macros, L"merged_3uav_pq",
+                L" (退回独立 pq_decode)", L"", g_merged_pq_cs);
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+            const D3D_SHADER_MACRO merged_pq_3uav_flip_macros[] = {
+                { "FFX_MERGED_PQ_DECODE", "1" }, { "WITH_DLSSG_FLIP", "1" }, { nullptr, nullptr }
+            };
+            (void)compile_cs(dev, log_err, ffx::g_depth_motion_merged_hlsl,
+                             sizeof(ffx::g_depth_motion_merged_hlsl) - 1,
+                             "ngx_depth_motion_merged_3uav_pq_flip", merged_pq_3uav_flip_macros,
+                             L"merged_3uav_pq_flip", L" (保留原变体)", L"", g_merged_pq_cs_flip);
+#endif
+        }
+    }
+    g_merged_pq_2uav = (!use_reactive) && (g_merged_pq_cs_no_reactive.Get() != nullptr);
+}
+
 } // namespace
 
 namespace ngxshaders
@@ -362,7 +457,24 @@ namespace ngxshaders
 bool ensure_shaders(ID3D11Device *dev, bool use_reactive, LogErrorFn log_err)
 {
     if (g_shaders_ready)
+    {
+        // 2026-12-29（§41）：支持运行期热切 —— 仅在首次热关时懒编无 reactive 变体，选型变化时才打日志。
+        if (!use_reactive)
+            ensure_no_reactive_variants(dev, log_err);
+        const bool next_merged_2uav = (!use_reactive) && (g_merged_cs_no_reactive.Get() != nullptr);
+        const bool next_motion_1uav = (!use_reactive) && (g_motion_cs_no_reactive.Get() != nullptr);
+        if (next_merged_2uav != g_merged_2uav || next_motion_1uav != g_motion_1uav)
+        {
+            g_merged_2uav = next_merged_2uav;
+            g_motion_1uav = next_motion_1uav;
+            if (log_err != nullptr)
+            {
+                log_err(L"ngx_core reactive_variant merged_2uav=%d motion_2uav=%d use_reactive=%d",
+                        g_merged_2uav ? 1 : 0, g_motion_1uav ? 1 : 0, use_reactive ? 1 : 0);
+            }
+        }
         return true;
+    }
     if (g_shader_compile_failed || g_shader_object_failed)
         return false;
 
@@ -408,27 +520,8 @@ bool ensure_shaders(ID3D11Device *dev, bool use_reactive, LogErrorFn log_err)
         "ngx_depth_motion_merged", nullptr, L"merged",
         L" (退回两次派发)", L" (退回两次派发)", g_merged_cs);
 
-    // 4/5) 可选变体（2026-12-06）：无 reactive 写回。
+    // 4/5) 可选变体（2026-12-06；2026-12-29 §41 改为可热切懒编）：无 reactive 写回。
     // ★ 失败不锁存、不返回 false：与上面合并 CS 同属可选优化。
-    // ★ use_reactive 在 load_config() 之后全程只读不变；启用 reactive 时
-    //   g_merged_2uav / g_motion_1uav 恒为 false，跳过编译这两条不会被派发的死 shader。
-    if (!use_reactive)
-    {
-        const D3D_SHADER_MACRO merged_2uav_macros[] = { { "FFX_MERGED_NO_REACTIVE", "1" }, { nullptr, nullptr } };
-        (void)compile_cs(
-            dev, log_err,
-            ffx::g_depth_motion_merged_hlsl, sizeof(ffx::g_depth_motion_merged_hlsl) - 1,
-            "ngx_depth_motion_merged_2uav", merged_2uav_macros, L"merged_2uav",
-            L" (保留写 reactive 版本)", L"", g_merged_cs_no_reactive);
-
-        const D3D_SHADER_MACRO motion_1uav_macros[] = { { "FFX_MOTION_NO_REACTIVE", "1" }, { nullptr, nullptr } };
-        (void)compile_cs(
-            dev, log_err,
-            ffx::g_motion_decode_d11_hlsl, sizeof(ffx::g_motion_decode_d11_hlsl) - 1,
-            "ngx_motion_decode_1uav", motion_1uav_macros, L"motion_1uav",
-            L" (保留写 reactive 版本)", L"", g_motion_cs_no_reactive);
-    }
-
 #if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
     // 2026-12-21（P3）：WITH_DLSSG_FLIP 融合变体（depth/motion + 翻转，u4/u5）。可选，失败不锁存。
     {
@@ -437,19 +530,10 @@ bool ensure_shaders(ID3D11Device *dev, bool use_reactive, LogErrorFn log_err)
                          sizeof(ffx::g_depth_motion_merged_hlsl) - 1,
                          "ngx_depth_motion_merged_flip", merged_flip_macros, L"merged_flip",
                          L" (保留原变体)", L"", g_merged_cs_flip);
-        if (!use_reactive)
-        {
-            const D3D_SHADER_MACRO merged_2uav_flip_macros[] = {
-                { "FFX_MERGED_NO_REACTIVE", "1" }, { "WITH_DLSSG_FLIP", "1" }, { nullptr, nullptr }
-            };
-            (void)compile_cs(dev, log_err, ffx::g_depth_motion_merged_hlsl,
-                             sizeof(ffx::g_depth_motion_merged_hlsl) - 1,
-                             "ngx_depth_motion_merged_2uav_flip", merged_2uav_flip_macros,
-                             L"merged_2uav_flip", L" (保留原变体)", L"",
-                             g_merged_cs_no_reactive_flip);
-        }
     }
 #endif
+    if (!use_reactive)
+        ensure_no_reactive_variants(dev, log_err);
 
     // ★ 选型：打的是**实际生效**值（编译失败则 false ⇒ 走写 reactive 的版本）。
     g_merged_2uav = (!use_reactive) && (g_merged_cs_no_reactive.Get() != nullptr);
@@ -471,7 +555,11 @@ bool ensure_shaders(ID3D11Device *dev, bool use_reactive, LogErrorFn log_err)
 bool ensure_pq_shaders(ID3D11Device *dev, bool use_reactive, LogErrorFn log_err)
 {
     if (pq_available())
+    {
+        // 2026-12-29（§41）：支持运行期热切时按需懒编另一侧（2-UAV / 3-UAV）合并 PQ 变体。
+        ensure_merged_pq_variant(dev, use_reactive, log_err);
         return true;
+    }
     if (g_pq_compile_failed || g_pq_attempted)
         return false;
     if (dev == nullptr)
@@ -509,58 +597,9 @@ bool ensure_pq_shaders(ID3D11Device *dev, bool use_reactive, LogErrorFn log_err)
         return false;
     }
 
-    // 2026-12-20（优化 B）：可选合并 PQ 解码变体（照上游 962a11f）。
-    // ★ 失败不锁存、不返回 false、不置 g_pq_compile_failed：独立 pq_decode/pq_encode 仍在，
-    //   缺它只是退回独立派发 + 独立 pq_decode。
-    // ★ 与 ensure_shaders 同一假设：use_reactive 在 load_config() 后全程只读；
-    //   首次成功编译后 pq_available() 早退不再重试，设备重建（on_device_lost 清 g_pq_attempted）才重编。
-    if (!use_reactive)
-    {
-        const D3D_SHADER_MACRO merged_pq_2uav_macros[] = {
-            { "FFX_MERGED_NO_REACTIVE", "1" }, { "FFX_MERGED_PQ_DECODE", "1" }, { nullptr, nullptr }
-        };
-        (void)compile_cs(
-            dev, log_err,
-            ffx::g_depth_motion_merged_hlsl, sizeof(ffx::g_depth_motion_merged_hlsl) - 1,
-            "ngx_depth_motion_merged_2uav_pq", merged_pq_2uav_macros, L"merged_2uav_pq",
-            L" (退回独立 pq_decode)", L"", g_merged_pq_cs_no_reactive);
-    }
-    else
-    {
-        const D3D_SHADER_MACRO merged_pq_3uav_macros[] = {
-            { "FFX_MERGED_PQ_DECODE", "1" }, { nullptr, nullptr }
-        };
-        (void)compile_cs(
-            dev, log_err,
-            ffx::g_depth_motion_merged_hlsl, sizeof(ffx::g_depth_motion_merged_hlsl) - 1,
-            "ngx_depth_motion_merged_3uav_pq", merged_pq_3uav_macros, L"merged_3uav_pq",
-            L" (退回独立 pq_decode)", L"", g_merged_pq_cs);
-    }
+    // 2026-12-20（优化 B）：可选合并 PQ 解码变体（2026-12-29 §41 改为可热切懒编，失败不置 g_pq_compile_failed）。
 #if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
-    // 2026-12-21（P3）：WITH_DLSSG_FLIP 的 merged_pq 融合变体（可选，失败不锁存）。
-    if (!use_reactive)
-    {
-        const D3D_SHADER_MACRO merged_pq_2uav_flip_macros[] = {
-            { "FFX_MERGED_NO_REACTIVE", "1" }, { "FFX_MERGED_PQ_DECODE", "1" },
-            { "WITH_DLSSG_FLIP", "1" }, { nullptr, nullptr }
-        };
-        (void)compile_cs(dev, log_err, ffx::g_depth_motion_merged_hlsl,
-                         sizeof(ffx::g_depth_motion_merged_hlsl) - 1,
-                         "ngx_depth_motion_merged_2uav_pq_flip", merged_pq_2uav_flip_macros,
-                         L"merged_2uav_pq_flip", L" (保留原变体)", L"",
-                         g_merged_pq_cs_no_reactive_flip);
-    }
-    else
-    {
-        const D3D_SHADER_MACRO merged_pq_3uav_flip_macros[] = {
-            { "FFX_MERGED_PQ_DECODE", "1" }, { "WITH_DLSSG_FLIP", "1" }, { nullptr, nullptr }
-        };
-        (void)compile_cs(dev, log_err, ffx::g_depth_motion_merged_hlsl,
-                         sizeof(ffx::g_depth_motion_merged_hlsl) - 1,
-                         "ngx_depth_motion_merged_3uav_pq_flip", merged_pq_3uav_flip_macros,
-                         L"merged_3uav_pq_flip", L" (保留原变体)", L"", g_merged_pq_cs_flip);
-    }
-    // 2026-12-21（P2-2B）：PQ 编码 CS 的 HUDLess 双 UAV 变体。
+    // 2026-12-21（P2-2B）：PQ 编码 CS 的 HUDLess 双 UAV 变体（与 use_reactive 无关，保持原位）。
     {
         const D3D_SHADER_MACRO pq_enc_flip_macros[] = {
             { "WITH_DLSSG_HUDLESS_FLIP", "1" }, { nullptr, nullptr }
@@ -571,7 +610,7 @@ bool ensure_pq_shaders(ID3D11Device *dev, bool use_reactive, LogErrorFn log_err)
                          L" (保留原变体)", L"", g_pq_encode_cs_flip);
     }
 #endif
-    g_merged_pq_2uav = (!use_reactive) && (g_merged_pq_cs_no_reactive.Get() != nullptr);
+    ensure_merged_pq_variant(dev, use_reactive, log_err);
     return true;
 }
 
@@ -955,7 +994,7 @@ bool dispatch_cloth_depth_repair_cs(ID3D11DeviceContext *ctx,
 
 bool merged_available() noexcept
 {
-    return g_merged_cs != nullptr;
+    return g_merged_2uav ? (g_merged_cs_no_reactive != nullptr) : (g_merged_cs != nullptr);
 }
 
 bool merged_pq_available() noexcept
@@ -1026,6 +1065,9 @@ void on_device_lost() noexcept
     g_shaders_ready = false;
     g_shader_object_failed = false;
     g_pq_attempted = false;               // 保留 g_pq_compile_failed（编译输入进程级不变）
+    g_no_reactive_attempted = false;
+    g_merged_pq_2uav_attempted = false;
+    g_merged_pq_3uav_attempted = false;
     g_downsample_attempted = false;       // 保留 g_downsample_compile_failed
     g_downsample_pq_attempted = false;    // 保留 g_downsample_pq_compile_failed
     g_dequant_mv_attempted = false;       // 保留 g_dequant_mv_compile_failed
@@ -1079,6 +1121,9 @@ void detach_on_process_exit() noexcept
     g_motion_1uav = false;
     g_shaders_ready = false;
     g_pq_attempted = false;
+    g_no_reactive_attempted = false;
+    g_merged_pq_2uav_attempted = false;
+    g_merged_pq_3uav_attempted = false;
     g_downsample_attempted = false;
     g_downsample_pq_attempted = false;
     g_dequant_mv_attempted = false;
@@ -1238,6 +1283,8 @@ bool dispatch_merged_cs(ID3D11DeviceContext *ctx,
     else
     {
         cs = g_merged_2uav ? g_merged_cs_no_reactive.Get() : g_merged_cs.Get();
+        if (cs == nullptr)
+            return false;
     }
     ctx->CSSetShader(cs, nullptr, 0);
     // ★ 槽序不可换：t0 = 游戏深度（格式三分支），t1 = 游戏 motion（固定 R10G10B10A2_UNORM）
