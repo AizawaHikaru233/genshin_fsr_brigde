@@ -66,6 +66,7 @@ struct SavedEnvSlot
 {
     const char *name = nullptr;
     bool had_value = false;
+    bool skip_restore = false;
     std::string value;
 };
 
@@ -96,6 +97,7 @@ void save_xefg_env_vars_once()
     for (std::size_t i = 0; i < kCount; ++i)
     {
         g_saved_env.slots[i].name = kXeFgEnvNames[i];
+        g_saved_env.slots[i].skip_restore = false;
         char buf[512] {};
         SetLastError(0);
         const DWORD n = GetEnvironmentVariableA(kXeFgEnvNames[i], buf, static_cast<DWORD>(sizeof(buf)));
@@ -111,10 +113,41 @@ void save_xefg_env_vars_once()
         }
         else if (n >= static_cast<DWORD>(sizeof(buf)))
         {
-            std::string big(static_cast<std::size_t>(n), '\0');
-            const DWORD n2 = GetEnvironmentVariableA(kXeFgEnvNames[i], big.data(), n);
-            g_saved_env.slots[i].had_value = (n2 > 0u);
-            g_saved_env.slots[i].value.assign(big.data(), n2);
+            DWORD cap = n;
+            bool read_ok = false;
+            for (int retry = 0; retry < 3; ++retry)
+            {
+                std::string big(static_cast<std::size_t>(cap), '\0');
+                SetLastError(0);
+                const DWORD n2 = GetEnvironmentVariableA(kXeFgEnvNames[i], big.data(), cap);
+                if (n2 > 0u && n2 < cap)
+                {
+                    g_saved_env.slots[i].had_value = true;
+                    g_saved_env.slots[i].value.assign(big.data(), n2);
+                    read_ok = true;
+                    break;
+                }
+                if (n2 == 0u && GetLastError() == ERROR_ENVVAR_NOT_FOUND)
+                {
+                    g_saved_env.slots[i].had_value = false;
+                    g_saved_env.slots[i].value.clear();
+                    read_ok = true;
+                    break;
+                }
+                if (n2 >= cap)
+                {
+                    cap = n2;
+                    continue;
+                }
+                break;
+            }
+            if (!read_ok)
+            {
+                // 动态扩容重试仍失败时跳过恢复，绝不置 had_value=false 误删用户原环境变量。
+                g_saved_env.slots[i].had_value = false;
+                g_saved_env.slots[i].value.clear();
+                g_saved_env.slots[i].skip_restore = true;
+            }
         }
         else
         {
@@ -133,7 +166,7 @@ void restore_xefg_env_vars() noexcept
     for (std::size_t i = 0; i < kCount; ++i)
     {
         const SavedEnvSlot &s = g_saved_env.slots[i];
-        if (s.name)
+        if (s.name && !s.skip_restore)
             SetEnvironmentVariableA(s.name, s.had_value ? s.value.c_str() : nullptr);
     }
     g_saved_env.saved = false;
@@ -142,7 +175,6 @@ void restore_xefg_env_vars() noexcept
 void release_shared_inputs_and_fence() noexcept
 {
     ID3D12Resource *old_res[3] {};
-    ID3D12Fence *old_fences[2] {};
     {
         std::lock_guard<std::mutex> lk(g_state.state_mtx);
         old_res[0] = g_state.current_inputs.depth.resource;
@@ -151,24 +183,59 @@ void release_shared_inputs_and_fence() noexcept
         g_state.current_inputs.depth = {};
         g_state.current_inputs.mvecs = {};
         g_state.current_inputs.hudless = {};
-        for (int i = 0; i < 2; ++i)
-        {
-            old_fences[i] = g_state.inputs_fence_refs[i];
-            g_state.inputs_fence_refs[i] = nullptr;
-        }
-        g_state.inputs_completion_fence.store(nullptr, std::memory_order_release);
-        g_state.last_inputs_fence_value.store(0u, std::memory_order_release);
+        g_state.inputs_completion_fence.store(nullptr, std::memory_order_seq_cst);
+        g_state.last_inputs_fence_value.store(0u, std::memory_order_seq_cst);
     }
     for (ID3D12Resource *r : old_res)
     {
         if (r)
             r->Release();
     }
-    for (ID3D12Fence *f : old_fences)
+
+    // 仅在无存活代理且并发 impl_dlssg_get_state 读者全部排空后才统一释放围栏引用，
+    // 消除 D3D12SwapChainProxy 并发读到旧裸指针后的 UAF 窗口。
+    if (g_state.live_proxy_count.load(std::memory_order_seq_cst) != 0u)
+        return;
+
+    for (std::uint32_t i = 0; i < 50u; ++i)
     {
-        if (f)
-            f->Release();
+        if (g_state.get_state_in_flight.load(std::memory_order_seq_cst) == 0u)
+            break;
+        Sleep(1);
     }
+    if (g_state.live_proxy_count.load(std::memory_order_seq_cst) != 0u ||
+        g_state.get_state_in_flight.load(std::memory_order_seq_cst) != 0u)
+        return;
+
+    constexpr std::uint32_t kMaxFences = 2u + SharedNativeState::kMaxRetiredFenceRefs;
+    ID3D12Fence *old_fences[kMaxFences] {};
+    std::uint32_t old_fence_count = 0u;
+    {
+        std::lock_guard<std::mutex> lk(g_state.state_mtx);
+        if (g_state.live_proxy_count.load(std::memory_order_acquire) == 0u &&
+            g_state.inputs_completion_fence.load(std::memory_order_acquire) == nullptr)
+        {
+            for (int i = 0; i < 2; ++i)
+            {
+                if (g_state.inputs_fence_refs[i])
+                {
+                    old_fences[old_fence_count++] = g_state.inputs_fence_refs[i];
+                    g_state.inputs_fence_refs[i] = nullptr;
+                }
+            }
+            for (std::uint32_t i = 0; i < g_state.retired_fence_count && i < SharedNativeState::kMaxRetiredFenceRefs; ++i)
+            {
+                if (g_state.retired_fence_refs[i])
+                {
+                    old_fences[old_fence_count++] = g_state.retired_fence_refs[i];
+                    g_state.retired_fence_refs[i] = nullptr;
+                }
+            }
+            g_state.retired_fence_count = 0u;
+        }
+    }
+    for (std::uint32_t i = 0; i < old_fence_count; ++i)
+        old_fences[i]->Release();
 }
 
 bool file_exists_w(const std::wstring &p) noexcept
@@ -211,7 +278,7 @@ std::string wide_to_utf8(const std::wstring &ws)
 
 bool is_abs_path_w(const std::wstring &p) noexcept
 {
-    if (p.size() >= 2u && p[1] == L':')
+    if (p.size() >= 3u && p[1] == L':' && (p[2] == L'\\' || p[2] == L'/'))
         return true;
     if (p.size() >= 2u && (p[0] == L'\\' || p[0] == L'/') && (p[1] == L'\\' || p[1] == L'/'))
         return true;
@@ -258,41 +325,61 @@ __declspec(noinline) void ngx_shutdown1_safe(PFN_NgxD3D12Shutdown1 fn, ID3D12Dev
     }
 }
 
-void reset_ngx_api_handles() noexcept
+void wait_proxies_destroyed_bounded(std::uint32_t max_ms) noexcept
 {
-    g_state.ngx.Init_Ext = nullptr;
-    g_state.ngx.Shutdown1 = nullptr;
-    g_state.ngx.CreateFeature = nullptr;
-    g_state.ngx.ReleaseFeature = nullptr;
-    g_state.ngx.EvaluateFeature = nullptr;
-    g_state.ngx.initialized = false;
-    if (g_state.ngx.module)
+    for (std::uint32_t i = 0; i < max_ms; ++i)
     {
-        FreeLibrary(g_state.ngx.module);
-        g_state.ngx.module = nullptr;
+        if (g_state.live_proxy_count.load(std::memory_order_acquire) == 0u)
+            return;
+        Sleep(1);
     }
-    if (g_state.ngx.xess_module)
+}
+
+void reset_ngx_api_handles(bool allow_free_library) noexcept
+{
+    HMODULE mod_to_free = nullptr;
+    HMODULE xess_to_free = nullptr;
     {
-        FreeLibrary(g_state.ngx.xess_module);
-        g_state.ngx.xess_module = nullptr;
+        std::lock_guard<std::mutex> nlk(g_state.ngx_api_mtx);
+        g_state.ngx_ready.store(false, std::memory_order_release);
+        g_state.ngx.initialized = false;
+        g_state.ngx.Init_Ext = nullptr;
+        g_state.ngx.Shutdown1 = nullptr;
+        g_state.ngx.CreateFeature = nullptr;
+        g_state.ngx.ReleaseFeature = nullptr;
+        g_state.ngx.EvaluateFeature = nullptr;
+        if (allow_free_library && g_state.live_proxy_count.load(std::memory_order_acquire) == 0u)
+        {
+            mod_to_free = g_state.ngx.module;
+            xess_to_free = g_state.ngx.xess_module;
+            g_state.ngx.module = nullptr;
+            g_state.ngx.xess_module = nullptr;
+        }
     }
+    if (mod_to_free)
+        FreeLibrary(mod_to_free);
+    if (xess_to_free)
+        FreeLibrary(xess_to_free);
 }
 
 void shutdown_ngx_and_low_latency()
 {
+    g_state.ngx_ready.store(false, std::memory_order_release);
     g_state.antilag2.shutdown();
     g_state.nv_reflex.shutdown();
+    std::lock_guard<std::mutex> nlk(g_state.ngx_api_mtx);
     if (g_state.ngx.initialized)
     {
         if (g_state.ngx.Shutdown1)
             ngx_shutdown1_safe(g_state.ngx.Shutdown1, g_state.device);
         g_state.ngx.initialized = false;
     }
+    g_state.ngx_epoch.fetch_add(1u, std::memory_order_acq_rel);
 }
 
 void unregister_proxy(void *proxy)
 {
-    if (g_state.shutting_down.load(std::memory_order_acquire))
+    if (g_state.process_detaching.load(std::memory_order_acquire))
         return;
     std::lock_guard<std::mutex> lk(g_proxy_mtx);
     g_proxy_to_native.erase(proxy);
@@ -443,24 +530,27 @@ bool init_xefg_ngx(ID3D12Device *device)
         {
             xefg_logf(g_state.log_fn, 1, "xefg init_failed step=load_dlssg_to_xefg gle=%lu path=%s",
                       GetLastError(), wide_to_utf8(xefg_path).c_str());
-            reset_ngx_api_handles();
+            reset_ngx_api_handles(true);
             restore_xefg_env_vars();
             return false;
         }
     }
 
     HMODULE m = g_state.ngx.module;
-    g_state.ngx.Init_Ext = reinterpret_cast<PFN_NgxD3D12InitExt>(GetProcAddress(m, "NVSDK_NGX_D3D12_Init_Ext"));
-    g_state.ngx.Shutdown1 = reinterpret_cast<PFN_NgxD3D12Shutdown1>(GetProcAddress(m, "NVSDK_NGX_D3D12_Shutdown1"));
-    g_state.ngx.CreateFeature = reinterpret_cast<PFN_NgxD3D12CreateFeature>(GetProcAddress(m, "NVSDK_NGX_D3D12_CreateFeature"));
-    g_state.ngx.ReleaseFeature = reinterpret_cast<PFN_NgxD3D12ReleaseFeature>(GetProcAddress(m, "NVSDK_NGX_D3D12_ReleaseFeature"));
-    g_state.ngx.EvaluateFeature = reinterpret_cast<PFN_NgxD3D12EvaluateFeature>(GetProcAddress(m, "NVSDK_NGX_D3D12_EvaluateFeature"));
+    {
+        std::lock_guard<std::mutex> nlk(g_state.ngx_api_mtx);
+        g_state.ngx.Init_Ext = reinterpret_cast<PFN_NgxD3D12InitExt>(GetProcAddress(m, "NVSDK_NGX_D3D12_Init_Ext"));
+        g_state.ngx.Shutdown1 = reinterpret_cast<PFN_NgxD3D12Shutdown1>(GetProcAddress(m, "NVSDK_NGX_D3D12_Shutdown1"));
+        g_state.ngx.CreateFeature = reinterpret_cast<PFN_NgxD3D12CreateFeature>(GetProcAddress(m, "NVSDK_NGX_D3D12_CreateFeature"));
+        g_state.ngx.ReleaseFeature = reinterpret_cast<PFN_NgxD3D12ReleaseFeature>(GetProcAddress(m, "NVSDK_NGX_D3D12_ReleaseFeature"));
+        g_state.ngx.EvaluateFeature = reinterpret_cast<PFN_NgxD3D12EvaluateFeature>(GetProcAddress(m, "NVSDK_NGX_D3D12_EvaluateFeature"));
+    }
 
     if (!g_state.ngx.Init_Ext || !g_state.ngx.CreateFeature ||
         !g_state.ngx.ReleaseFeature || !g_state.ngx.EvaluateFeature)
     {
         xefg_logf(g_state.log_fn, 1, "xefg init_failed step=missing_ngx_exports");
-        reset_ngx_api_handles();
+        reset_ngx_api_handles(true);
         restore_xefg_env_vars();
         return false;
     }
@@ -472,11 +562,16 @@ bool init_xefg_ngx(ID3D12Device *device)
     {
         xefg_logf(g_state.log_fn, 1, "xefg init_failed step=ngx_init_ext faulted=%d res=0x%08X",
                   init_faulted ? 1 : 0, res);
-        reset_ngx_api_handles();
+        reset_ngx_api_handles(true);
         restore_xefg_env_vars();
         return false;
     }
-    g_state.ngx.initialized = true;
+    {
+        std::lock_guard<std::mutex> nlk(g_state.ngx_api_mtx);
+        g_state.ngx.initialized = true;
+        g_state.ngx_epoch.fetch_add(1u, std::memory_order_acq_rel);
+    }
+    g_state.ngx_ready.store(true, std::memory_order_release);
     xefg_logf(g_state.log_fn, 3, "xefg dlssg_to_xefg initialized ok dir=%s",
               wide_to_utf8(dll_dir).c_str());
 
@@ -534,6 +629,7 @@ public:
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override
     {
         if (!ppv) return E_POINTER;
+        *ppv = nullptr;
         if (riid == __uuidof(IUnknown) || riid == __uuidof(IDXGIObject) ||
             riid == __uuidof(IDXGIFactory) || riid == __uuidof(IDXGIFactory1) ||
             riid == __uuidof(IDXGIFactory2) ||
@@ -547,7 +643,7 @@ public:
             *ppv = static_cast<IDXGIFactory7 *>(this);
             return S_OK;
         }
-        return m_f2 ? m_f2->QueryInterface(riid, ppv) : E_NOINTERFACE;
+        return E_NOINTERFACE;
     }
 
     ULONG STDMETHODCALLTYPE AddRef() override
@@ -719,32 +815,55 @@ private:
 // ============================================================================
 sl::Result impl_dlssg_set_options(const sl::ViewportHandle &, const sl::DLSSGOptions &options)
 {
-    std::lock_guard<std::mutex> lk(g_state.state_mtx);
-    const auto prev_mode = g_state.dlssg_opts.mode;
-    const auto prev_n = g_state.dlssg_opts.num_frames_to_generate;
-    const std::uint32_t clamped_n = std::clamp<std::uint32_t>(options.numFramesToGenerate, 1u, kMaxGeneratedFrames);
-    const float dyn_fps = (options.structVersion >= sl::kStructVersion5) ? options.dynamicTargetFrameRate : 0.0f;
+    bool changed = false;
+    sl::DLSSGMode new_mode = sl::DLSSGMode::eOff;
+    std::uint32_t new_n = 1u;
+    float new_dyn_fps = 0.0f;
+    {
+        std::lock_guard<std::mutex> lk(g_state.state_mtx);
+        const auto prev_mode = g_state.dlssg_opts.mode;
+        const auto prev_n = g_state.dlssg_opts.num_frames_to_generate;
+        const std::uint32_t clamped_n = std::clamp<std::uint32_t>(options.numFramesToGenerate, 1u, kMaxGeneratedFrames);
+        const float dyn_fps = (options.structVersion >= sl::kStructVersion5) ? options.dynamicTargetFrameRate : 0.0f;
 
-    g_state.dlssg_opts.mode = options.mode;
-    g_state.dlssg_opts.num_frames_to_generate = clamped_n;
-    g_state.dlssg_opts.flags = options.flags;
-    g_state.dlssg_opts.on_error_callback = options.onErrorCallback;
-    g_state.dlssg_opts.dynamic_target_fps = dyn_fps;
+        g_state.dlssg_opts.mode = options.mode;
+        g_state.dlssg_opts.num_frames_to_generate = clamped_n;
+        g_state.dlssg_opts.flags = options.flags;
+        g_state.dlssg_opts.on_error_callback = options.onErrorCallback;
+        g_state.dlssg_opts.dynamic_target_fps = dyn_fps;
 
-    if (prev_mode != g_state.dlssg_opts.mode || prev_n != g_state.dlssg_opts.num_frames_to_generate)
+        changed = (prev_mode != g_state.dlssg_opts.mode || prev_n != g_state.dlssg_opts.num_frames_to_generate);
+        new_mode = g_state.dlssg_opts.mode;
+        new_n = g_state.dlssg_opts.num_frames_to_generate;
+        new_dyn_fps = g_state.dlssg_opts.dynamic_target_fps;
+    }
+    if (changed)
     {
         xefg_logf(g_state.log_fn, 3, "xefg set_options mode=%u num_gen=%u (%ux) dyn_target=%.1f",
-                  static_cast<unsigned>(g_state.dlssg_opts.mode),
-                  g_state.dlssg_opts.num_frames_to_generate,
-                  g_state.dlssg_opts.num_frames_to_generate + 1u,
-                  g_state.dlssg_opts.dynamic_target_fps);
+                  static_cast<unsigned>(new_mode),
+                  new_n,
+                  new_n + 1u,
+                  new_dyn_fps);
     }
     return sl::Result::eOk;
 }
 
 sl::Result impl_dlssg_get_state(const sl::ViewportHandle &, sl::DLSSGState &state, const sl::DLSSGOptions *)
 {
-    if (g_state.shutting_down.load(std::memory_order_acquire))
+    struct ScopedGetStateInFlight
+    {
+        std::atomic<std::uint32_t> &counter;
+        explicit ScopedGetStateInFlight(std::atomic<std::uint32_t> &c) noexcept : counter(c)
+        {
+            counter.fetch_add(1u, std::memory_order_seq_cst);
+        }
+        ~ScopedGetStateInFlight()
+        {
+            counter.fetch_sub(1u, std::memory_order_seq_cst);
+        }
+    } in_flight_guard { g_state.get_state_in_flight };
+
+    if (g_state.shutting_down.load(std::memory_order_seq_cst))
         return sl::Result::eErrorNotInitialized;
 
     state.estimatedVRAMUsageInBytes = 256ull * 1024ull * 1024ull;
@@ -998,6 +1117,11 @@ bool is_reflex_boost_active() noexcept
     return g_state.nv_reflex.is_active() && g_state.nv_reflex.is_boost();
 }
 
+bool is_swapchain_active() noexcept
+{
+    return g_state.live_proxy_count.load(std::memory_order_acquire) > 0u;
+}
+
 // ============================================================================
 // 进程内 11 Streamline Core 接口实现
 // ============================================================================
@@ -1021,23 +1145,40 @@ sl::Result sl_init(const sl::Preferences &, std::uint64_t sdk_version)
 
 sl::Result sl_shutdown()
 {
+    if (g_state.process_detaching.load(std::memory_order_acquire))
+    {
+        g_state.shutting_down.store(true, std::memory_order_release);
+        g_state.ngx_ready.store(false, std::memory_order_release);
+        return sl::Result::eOk;
+    }
+
     std::lock_guard<std::mutex> llk(g_lifecycle_mtx);
     g_state.shutting_down.store(true, std::memory_order_release);
+    g_state.ngx_ready.store(false, std::memory_order_release);
     XeFgSwapChainProxy *sc = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_state.state_mtx);
         if (g_state.active_swapchain && g_state.active_swapchain->TryAddRef())
             sc = g_state.active_swapchain;
+        g_state.active_swapchain = nullptr;
+        g_state.current_inputs.has_constants = false;
+        g_state.current_inputs.constants = {};
+        g_state.dlssg_opts = {};
     }
+    bool all_stopped = true;
     if (sc)
     {
-        sc->ShutdownAndDrain();
+        all_stopped = sc->ShutdownAndDrain();
         sc->ReleaseNgxResources();
         sc->Release();
     }
 
+    // 等待正在析构中的代理离开 ~XeFgSwapChainProxy()（最多 500ms），避免并发 ReleaseFeature 撞上 FreeLibrary。
+    wait_proxies_destroyed_bounded(500u);
+    const bool safe_to_unload = all_stopped && (g_state.live_proxy_count.load(std::memory_order_acquire) == 0u);
+
     shutdown_ngx_and_low_latency();
-    reset_ngx_api_handles();
+    reset_ngx_api_handles(safe_to_unload);
     restore_xefg_env_vars();
     release_shared_inputs_and_fence();
 
@@ -1105,21 +1246,27 @@ sl::Result sl_set_d3d_device(void *d3d_device)
 
     if (g_state.device && g_state.device != dev)
     {
-        // 设备重建：先停旧交换链、低延迟与 NGX 实例，再释放旧设备，避免悬垂设备指针。
+        // 设备重建：先关闭 ngx_ready 门控并摘除 active_swapchain 阻断并发 PresentImpl 重建 feature，
+        // 再停旧交换链、低延迟与 NGX 实例。
+        g_state.ngx_ready.store(false, std::memory_order_release);
         XeFgSwapChainProxy *sc = nullptr;
         {
             std::lock_guard<std::mutex> lk(g_state.state_mtx);
             if (g_state.active_swapchain && g_state.active_swapchain->TryAddRef())
                 sc = g_state.active_swapchain;
+            g_state.active_swapchain = nullptr;
         }
+        bool all_stopped = true;
         if (sc)
         {
-            sc->ShutdownAndDrain();
+            all_stopped = sc->ShutdownAndDrain();
             sc->ReleaseNgxResources();
             sc->Release();
         }
+        wait_proxies_destroyed_bounded(200u);
+        const bool safe_to_unload = all_stopped && (g_state.live_proxy_count.load(std::memory_order_acquire) == 0u);
         shutdown_ngx_and_low_latency();
-        reset_ngx_api_handles();
+        reset_ngx_api_handles(safe_to_unload);
         release_shared_inputs_and_fence();
         g_state.device->Release();
         g_state.device = nullptr;
@@ -1208,45 +1355,48 @@ sl::Result sl_set_tag_for_frame(const sl::FrameToken &frame, const sl::ViewportH
         return sl::Result::eOk;
 
     const std::uint32_t frame_idx = static_cast<std::uint32_t>(frame);
-    ID3D12Resource *to_release[8] {};
-    std::uint32_t release_count = 0u;
+    constexpr std::uint32_t kBatchCap = 16u;
+    std::uint32_t cursor = 0u;
+    while (cursor < num_resources)
     {
-        std::lock_guard<std::mutex> lk(g_state.state_mtx);
-        g_state.current_inputs.frame_index = frame_idx;
-
-        for (std::uint32_t i = 0; i < num_resources; ++i)
+        ID3D12Resource *to_release[kBatchCap] {};
+        std::uint32_t release_count = 0u;
         {
-            const sl::ResourceTag &tag = resources[i];
-            ID3D12Resource *res = (tag.resource && tag.resource->native)
-                                      ? reinterpret_cast<ID3D12Resource *>(tag.resource->native)
-                                      : nullptr;
-            const std::uint32_t st = tag.resource ? tag.resource->state : D3D12_RESOURCE_STATE_COMMON;
-            ID3D12Resource *old_r = nullptr;
-            switch (tag.type)
+            std::lock_guard<std::mutex> lk(g_state.state_mtx);
+            // 持锁后复检 shutting_down，防止与 sl_shutdown() 并发交错泄漏 1~3 个纹理引用。
+            if (g_state.shutting_down.load(std::memory_order_acquire))
+                return sl::Result::eOk;
+            g_state.current_inputs.frame_index = frame_idx;
+
+            while (cursor < num_resources && release_count < kBatchCap)
             {
-            case sl::kBufferTypeDepth:
-                old_r = swap_tagged_resource_locked(g_state.current_inputs.depth, res, st, tag.extent);
-                break;
-            case sl::kBufferTypeMotionVectors:
-                old_r = swap_tagged_resource_locked(g_state.current_inputs.mvecs, res, st, tag.extent);
-                break;
-            case sl::kBufferTypeHUDLessColor:
-                old_r = swap_tagged_resource_locked(g_state.current_inputs.hudless, res, st, tag.extent);
-                break;
-            default:
-                break;
-            }
-            if (old_r)
-            {
-                if (release_count < 8u)
+                const sl::ResourceTag &tag = resources[cursor++];
+                ID3D12Resource *res = (tag.resource && tag.resource->native)
+                                          ? reinterpret_cast<ID3D12Resource *>(tag.resource->native)
+                                          : nullptr;
+                const std::uint32_t st = tag.resource ? tag.resource->state : D3D12_RESOURCE_STATE_COMMON;
+                ID3D12Resource *old_r = nullptr;
+                switch (tag.type)
+                {
+                case sl::kBufferTypeDepth:
+                    old_r = swap_tagged_resource_locked(g_state.current_inputs.depth, res, st, tag.extent);
+                    break;
+                case sl::kBufferTypeMotionVectors:
+                    old_r = swap_tagged_resource_locked(g_state.current_inputs.mvecs, res, st, tag.extent);
+                    break;
+                case sl::kBufferTypeHUDLessColor:
+                    old_r = swap_tagged_resource_locked(g_state.current_inputs.hudless, res, st, tag.extent);
+                    break;
+                default:
+                    break;
+                }
+                if (old_r)
                     to_release[release_count++] = old_r;
-                else
-                    old_r->Release();
             }
         }
+        for (std::uint32_t i = 0; i < release_count; ++i)
+            to_release[i]->Release();
     }
-    for (std::uint32_t i = 0; i < release_count; ++i)
-        to_release[i]->Release();
     return sl::Result::eOk;
 }
 
@@ -1285,6 +1435,8 @@ sl::Result sl_set_constants(const sl::Constants &values, const sl::FrameToken &f
 
 sl::Result sl_free_resources(sl::Feature feature, const sl::ViewportHandle &)
 {
+    if (g_state.process_detaching.load(std::memory_order_acquire))
+        return sl::Result::eOk;
     if (feature == sl::kFeatureDLSS_G)
     {
         std::lock_guard<std::mutex> llk(g_lifecycle_mtx);
@@ -1296,7 +1448,7 @@ sl::Result sl_free_resources(sl::Feature feature, const sl::ViewportHandle &)
         }
         if (sc)
         {
-            sc->ShutdownAndDrain();
+            sc->DrainAndStop(false);
             sc->ReleaseNgxResources();
             sc->Release();
         }

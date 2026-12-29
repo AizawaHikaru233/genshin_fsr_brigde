@@ -141,33 +141,46 @@ public:
             return;
         }
 
-        IAmdExtAntiLagApi *api = m_api;
-        const std::uint32_t eff_fps =
-            max_fps_override ? max_fps_override : m_max_fps.load(std::memory_order_relaxed);
-        const bool need_reconfig =
-            (enabled != m_applied_enabled.load(std::memory_order_relaxed)) ||
-            (eff_fps != m_applied_max_fps.load(std::memory_order_relaxed));
-
-        AmdAntiLag2UpdateData d {};
-        AmdAntiLag2UpdateData *p_data = nullptr;
-        if (need_reconfig)
-        {
-            d.uiSize = 0x20u;
-            d.uiVersion = 1u;
-            d.uiMode = enabled ? 1u : 2u;
-            d.maxFPS = eff_fps;
-            p_data = &d;
-        }
-        // 遵循 AMD Anti-Lag 2 SDK 稳态契约（与 AmdAntiLag2.cpp 一致）：
-        // 参数未变时传 nullptr 仅插入驱动低延迟节拍，避免每帧重设状态。
+        bool called = false;
         bool faulted = false;
-        const HRESULT hr = api ? update_safe(api, p_data, &faulted) : E_FAIL;
-        if (!faulted && SUCCEEDED(hr) && need_reconfig)
+        HRESULT hr = S_OK;
         {
-            m_applied_enabled.store(enabled, std::memory_order_relaxed);
-            m_applied_max_fps.store(eff_fps, std::memory_order_relaxed);
+            // 2026-12-29（并发串行化）：m_update_mtx 在 in_flight 门控内串行化驱动调用与已生效状态更新，
+            // shutdown() 等待 drain_in_flight() 时绝不持有该锁，避免跨线程乱序写且无死锁风险。
+            std::lock_guard<std::mutex> update_lk(m_update_mtx);
+            if (m_api_active.load(std::memory_order_acquire))
+            {
+                IAmdExtAntiLagApi *api = m_api;
+                const std::uint32_t eff_fps =
+                    max_fps_override ? max_fps_override : m_max_fps.load(std::memory_order_relaxed);
+                const bool need_reconfig =
+                    (enabled != m_applied_enabled.load(std::memory_order_relaxed)) ||
+                    (eff_fps != m_applied_max_fps.load(std::memory_order_relaxed));
+
+                AmdAntiLag2UpdateData d {};
+                AmdAntiLag2UpdateData *p_data = nullptr;
+                if (need_reconfig)
+                {
+                    d.uiSize = 0x20u;
+                    d.uiVersion = 1u;
+                    d.uiMode = enabled ? 1u : 2u;
+                    d.maxFPS = eff_fps;
+                    p_data = &d;
+                }
+                // 遵循 AMD Anti-Lag 2 SDK 稳态契约（与 AmdAntiLag2.cpp 一致）：
+                // 参数未变时传 nullptr 仅插入驱动低延迟节拍，避免每帧重设状态。
+                hr = api ? update_safe(api, p_data, &faulted) : E_FAIL;
+                called = true;
+                if (!faulted && SUCCEEDED(hr) && need_reconfig)
+                {
+                    m_applied_enabled.store(enabled, std::memory_order_relaxed);
+                    m_applied_max_fps.store(eff_fps, std::memory_order_relaxed);
+                }
+            }
         }
         m_in_flight.fetch_sub(1u, std::memory_order_release);
+        if (!called)
+            return;
 
         if (faulted || FAILED(hr))
         {
@@ -189,7 +202,9 @@ public:
         IAmdExtAntiLagApi *api_to_release = nullptr;
         {
             std::lock_guard<std::mutex> lk(m_mtx);
-            if (drained && m_in_flight.load(std::memory_order_seq_cst) == 0u && m_api)
+            // Dekker 协议下 m_api_active=false (seq_cst) 后 drain_in_flight()==true 已保证无线程处于驱动调用体中，
+            // 不再二次读 m_in_flight 以免瞬态试探加减误判跳过 Release()。
+            if (drained && m_api)
             {
                 api_to_release = m_api;
                 m_api = nullptr;
@@ -270,6 +285,7 @@ private:
     }
 
     std::mutex m_mtx;
+    std::mutex m_update_mtx;
     IAmdExtAntiLagApi *m_api = nullptr;
     std::atomic<bool> m_api_active { false };
     std::atomic<std::uint32_t> m_in_flight { 0u };
@@ -333,10 +349,16 @@ public:
         if (m_active_atomic.load(std::memory_order_acquire))
             return true;
 
-        // 先用 GetModuleHandleExW 钉住已加载模块引用计数（兼容 fakenvapi），未加载时限定 System32 加载。
+        // 先用 GetModuleHandleExW 钉住已加载的 nvapi64.dll，未加载时限定 System32 加载；
+        // 仍失败时回退钉住进程内已加载的 fakenvapi.dll（与 NgxReflex.cpp 对齐），GetModuleHandleExW(0u) 增引用计数由 FreeLibrary 配对释放。
         HMODULE h_nv = nullptr;
         if (!GetModuleHandleExW(0u, L"nvapi64.dll", &h_nv))
             h_nv = LoadLibraryExW(L"nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!h_nv)
+        {
+            if (!GetModuleHandleExW(0u, L"fakenvapi.dll", &h_nv))
+                h_nv = nullptr;
+        }
         if (!h_nv)
             return false;
 
@@ -438,57 +460,72 @@ public:
             return;
         }
 
-        PFN_NvApiD3DSetSleepMode fn_set = nullptr;
-        IUnknown *dev = nullptr;
-        {
-            std::lock_guard<std::mutex> lk(m_mtx);
-            if (!m_active || !m_device || !m_fn_set)
-            {
-                m_in_flight.fetch_sub(1u, std::memory_order_release);
-                return;
-            }
-            if (m_has_last && m_last_enabled == enabled && m_last_boost == boost &&
-                m_last_min_us == min_interval_us && m_last_markers == use_markers)
-            {
-                m_in_flight.fetch_sub(1u, std::memory_order_release);
-                return;
-            }
-            fn_set = m_fn_set;
-            dev = m_device;
-        }
-
-        // 在锁外执行驱动 NvAPI_D3D_SetSleepMode，由 m_in_flight Dekker 握手保护模块与设备存活。
-        NvSetSleepModeParamsV1 params {};
-        params.version = kNvSetSleepModeVer1;
-        params.bLowLatencyMode = enabled ? 1u : 0u;
-        params.bLowLatencyBoost = (enabled && boost) ? 1u : 0u;
-        params.minimumIntervalUs = min_interval_us;
-        params.bUseMarkersToOptimize = use_markers ? 1u : 0u;
-
+        bool called = false;
         bool faulted = false;
-        const int st = call_set_safe(fn_set, dev, &params, &faulted);
+        int st = 0;
+        {
+            // 2026-12-29（并发串行化）：固定锁序 m_set_mode_mtx（外层）-> m_mtx（内层），保证同一时刻
+            // 只有一个线程调用 NvAPI_D3D_SetSleepMode 且缓存回写严格保序；
+            // shutdown() 等待 drain_in_flight() 期间绝不持有 m_set_mode_mtx，无死锁可能。
+            std::lock_guard<std::mutex> mode_lk(m_set_mode_mtx);
+            if (m_active_atomic.load(std::memory_order_acquire))
+            {
+                PFN_NvApiD3DSetSleepMode fn_set = nullptr;
+                IUnknown *dev = nullptr;
+                bool eff_markers = false;
+                bool need_call = false;
+                {
+                    std::lock_guard<std::mutex> lk(m_mtx);
+                    if (m_active && m_device && m_fn_set)
+                    {
+                        eff_markers = use_markers && (m_fn_marker != nullptr);
+                        if (!m_has_last || m_last_enabled != enabled || m_last_boost != boost ||
+                            m_last_min_us != min_interval_us || m_last_markers != eff_markers)
+                        {
+                            fn_set = m_fn_set;
+                            dev = m_device;
+                            need_call = true;
+                        }
+                    }
+                }
+
+                if (need_call)
+                {
+                    // 在 m_mtx 锁外执行驱动 NvAPI_D3D_SetSleepMode，由 m_in_flight Dekker 握手保护模块与设备存活，
+                    // 由 m_set_mode_mtx 串行化驱动调用与后续缓存回写。
+                    NvSetSleepModeParamsV1 params {};
+                    params.version = kNvSetSleepModeVer1;
+                    params.bLowLatencyMode = enabled ? 1u : 0u;
+                    params.bLowLatencyBoost = (enabled && boost) ? 1u : 0u;
+                    params.minimumIntervalUs = min_interval_us;
+                    params.bUseMarkersToOptimize = eff_markers ? 1u : 0u;
+
+                    st = call_set_safe(fn_set, dev, &params, &faulted);
+                    called = true;
+                    if (!faulted && st == 0)
+                    {
+                        m_fail_streak.store(0u, std::memory_order_relaxed);
+                        std::lock_guard<std::mutex> lk(m_mtx);
+                        if (m_active && m_active_atomic.load(std::memory_order_acquire))
+                        {
+                            m_last_enabled = enabled;
+                            m_last_boost = boost;
+                            m_last_min_us = min_interval_us;
+                            m_last_markers = eff_markers;
+                            m_has_last = true;
+                            m_sleep_enabled_atomic.store(enabled || (min_interval_us > 0u), std::memory_order_release);
+                            m_boost_atomic.store(enabled && boost, std::memory_order_release);
+                        }
+                    }
+                }
+            }
+        }
         m_in_flight.fetch_sub(1u, std::memory_order_release);
 
-        if (faulted || st != 0)
+        if (called && (faulted || st != 0))
         {
             if (m_fail_streak.fetch_add(1u, std::memory_order_relaxed) + 1u >= 4u)
                 shutdown();
-            return;
-        }
-
-        m_fail_streak.store(0u, std::memory_order_relaxed);
-        {
-            std::lock_guard<std::mutex> lk(m_mtx);
-            if (m_active)
-            {
-                m_last_enabled = enabled;
-                m_last_boost = boost;
-                m_last_min_us = min_interval_us;
-                m_last_markers = use_markers;
-                m_has_last = true;
-                m_sleep_enabled_atomic.store(enabled || (min_interval_us > 0u), std::memory_order_release);
-                m_boost_atomic.store(enabled && boost, std::memory_order_release);
-            }
         }
     }
 
@@ -543,13 +580,20 @@ public:
             params.markerType = marker_type;
             call_marker_safe(fn_marker, dev, &params, &faulted);
         }
-        m_in_flight.fetch_sub(1u, std::memory_order_release);
         if (faulted)
         {
-            m_marker_fn_atomic.store(nullptr, std::memory_order_release);
+            // 2026-12-29：在释放 m_in_flight 之前清理缓存并失效 m_has_last（shutdown 排空期不持 m_mtx，无死锁），
+            // 防止跨会话重入误清下一会话状态，并确保后续 set_sleep_mode 同步下发 bUseMarkersToOptimize=0。
             std::lock_guard<std::mutex> lk(m_mtx);
-            m_fn_marker = nullptr;
+            if (m_active && m_active_atomic.load(std::memory_order_acquire))
+            {
+                m_marker_fn_atomic.store(nullptr, std::memory_order_release);
+                m_fn_marker = nullptr;
+                m_last_markers = false;
+                m_has_last = false;
+            }
         }
+        m_in_flight.fetch_sub(1u, std::memory_order_release);
     }
 
     void shutdown() noexcept
@@ -570,7 +614,9 @@ public:
 
         {
             std::lock_guard<std::mutex> lk(m_mtx);
-            if (!drained || m_in_flight.load(std::memory_order_seq_cst) != 0u)
+            // Dekker 协议下 m_active_atomic=false (seq_cst) 后 drain_in_flight()==true 已保证无线程处于驱动调用体中，
+            // 不再二次读 m_in_flight 以免瞬态试探加减误判跳过释放/卸载。
+            if (!drained)
             {
                 // 若有在途线程未归零（如进程退出被 OS 终止），跳过卸载/释放以免跳入已解除映射内存。
                 m_active = false;
@@ -593,6 +639,10 @@ public:
             m_fn_unload = nullptr;
             m_module = nullptr;
             m_has_last = false;
+            m_last_markers = false;
+            m_sleep_enabled_atomic.store(false, std::memory_order_release);
+            m_boost_atomic.store(false, std::memory_order_release);
+            m_marker_fn_atomic.store(nullptr, std::memory_order_release);
         }
 
         if (was_active && dev_to_release && fn_set)
@@ -721,6 +771,7 @@ private:
     }
 
     std::mutex m_mtx;
+    std::mutex m_set_mode_mtx;
     std::atomic<bool> m_active_atomic { false };
     std::atomic<bool> m_sleep_enabled_atomic { false };
     std::atomic<bool> m_boost_atomic { false };

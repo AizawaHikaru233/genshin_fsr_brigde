@@ -44,6 +44,74 @@ inline bool formats_compatible(DXGI_FORMAT a, DXGI_FORMAT b) noexcept
     return strip_srgb(a) == strip_srgb(b);
 }
 
+inline bool is_depth_stencil_format(DXGI_FORMAT fmt) noexcept
+{
+    return fmt == DXGI_FORMAT_D32_FLOAT ||
+           fmt == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+           fmt == DXGI_FORMAT_D16_UNORM ||
+           fmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+}
+
+inline bool is_dual_plane_depth_format(DXGI_FORMAT fmt) noexcept
+{
+    return fmt == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+           fmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
+           fmt == DXGI_FORMAT_R24G8_TYPELESS ||
+           fmt == DXGI_FORMAT_R32G8X24_TYPELESS;
+}
+
+__declspec(noinline) NgxResult ngx_evaluate_feature_safe(
+    PFN_NgxD3D12EvaluateFeature fn,
+    ID3D12GraphicsCommandList *cl,
+    NgxHandle *handle,
+    NgxParameter *params,
+    bool *faulted) noexcept
+{
+    __try
+    {
+        return fn(cl, handle, params, nullptr);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        if (faulted)
+            *faulted = true;
+        return kNgxResultFail;
+    }
+}
+
+__declspec(noinline) NgxResult ngx_create_feature_safe(
+    PFN_NgxD3D12CreateFeature fn,
+    ID3D12GraphicsCommandList *cl,
+    NgxFeature feat,
+    NgxParameter *params,
+    NgxHandle **out_handle,
+    bool *faulted) noexcept
+{
+    __try
+    {
+        return fn(cl, feat, params, out_handle);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        if (faulted)
+            *faulted = true;
+        return kNgxResultFail;
+    }
+}
+
+__declspec(noinline) void ngx_release_feature_safe(
+    PFN_NgxD3D12ReleaseFeature fn,
+    NgxHandle *handle) noexcept
+{
+    __try
+    {
+        fn(handle);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+}
+
 inline bool is_valid_subrect(const sl::Extent &ext, std::uint64_t tex_w, std::uint32_t tex_h) noexcept
 {
     if (ext.width == 0u || ext.height == 0u)
@@ -173,7 +241,8 @@ bool XeFgSwapChainProxy::PreciseSleepOrWake(double target_us, bool allow_backlog
                 continue;
             }
         }
-        if (rem > 2000.0)
+        const double coarse_sleep_threshold_us = m_pace_timer_high_res ? 2000.0 : 16500.0;
+        if (rem > coarse_sleep_threshold_us)
         {
             if (m_pkt_wake_event)
             {
@@ -253,6 +322,7 @@ XeFgSwapChainProxy::XeFgSwapChainProxy(
     }
     if (m_shared)
     {
+        m_shared->live_proxy_count.fetch_add(1u, std::memory_order_acq_rel);
         std::lock_guard<std::mutex> lk(m_shared->state_mtx);
         m_shared->active_swapchain = this;
     }
@@ -264,10 +334,11 @@ XeFgSwapChainProxy::XeFgSwapChainProxy(
 
 XeFgSwapChainProxy::~XeFgSwapChainProxy()
 {
+    m_shutting_down_proxy.store(true, std::memory_order_release);
     const bool detaching = m_shared && m_shared->process_detaching.load(std::memory_order_acquire);
 
     // 析构入口先归零外部输入围栏值并摘除全局指针；
-    // inputs_fence_ref 保持 AddRef 由 sl_shutdown()/设备重建统一释放，杜绝 D3D12SwapChainProxy 并发 QI UAF。
+    // inputs_fence_refs 保持 AddRef 由 sl_shutdown()/设备重建统一释放，杜绝 D3D12SwapChainProxy 并发 QI UAF。
     if (m_shared)
     {
         m_shared->last_inputs_fence_value.store(0u, std::memory_order_release);
@@ -288,10 +359,20 @@ XeFgSwapChainProxy::~XeFgSwapChainProxy()
         m_worker_drain_atomic.store(true, std::memory_order_release);
         if (m_pkt_wake_event)
             SetEvent(m_pkt_wake_event);
+        if (m_shared)
+            m_shared->live_proxy_count.fetch_sub(1u, std::memory_order_acq_rel);
         return;
     }
 
+    // 此时 m_alive_count 已归零（后台线程已彻底退出 PresentThreadMain），安全收尾 GPU 与 COM 资源。
     ShutdownAndDrain();
+    if (m_worker_handle && m_worker_thread_id != 0u && GetCurrentThreadId() == m_worker_thread_id)
+    {
+        // worker 线程自身触发 delete this 时 StopPresentThread 拒绝自等，此处安全关闭自身线程句柄防泄漏。
+        CloseHandle(m_worker_handle);
+        m_worker_handle = nullptr;
+        m_worker_thread_id = 0u;
+    }
 
     {
         std::lock_guard<std::mutex> elk(m_eval_mtx);
@@ -330,6 +411,8 @@ XeFgSwapChainProxy::~XeFgSwapChainProxy()
     if (m_cmd_queue) { m_cmd_queue->Release(); m_cmd_queue = nullptr; }
     if (m_device) { m_device->Release(); m_device = nullptr; }
     XEFG_LOG_INFO("xefg swapchain_proxy destroyed");
+    if (m_shared)
+        m_shared->live_proxy_count.fetch_sub(1u, std::memory_order_acq_rel);
 }
 
 bool XeFgSwapChainProxy::TryAddRef() noexcept
@@ -420,26 +503,74 @@ bool XeFgSwapChainProxy::InitializeResources()
 
     if (m_shared && (m_d2c_fence || m_eval_fence))
     {
-        ID3D12Fence *old_refs[2] {};
+        ID3D12Fence *dup_refs[2] {};
+        std::uint32_t dup_count = 0u;
+        ID3D12Fence *evicted_refs[2] {};
+        std::uint32_t evicted_count = 0u;
         if (m_d2c_fence)
             m_d2c_fence->AddRef();
         if (m_eval_fence)
             m_eval_fence->AddRef();
         {
             std::lock_guard<std::mutex> lk(m_shared->state_mtx);
-            old_refs[0] = m_shared->inputs_fence_refs[0];
-            old_refs[1] = m_shared->inputs_fence_refs[1];
+            ID3D12Fence *prev_refs[2] = { m_shared->inputs_fence_refs[0], m_shared->inputs_fence_refs[1] };
             m_shared->inputs_fence_refs[0] = m_d2c_fence;
             m_shared->inputs_fence_refs[1] = m_eval_fence;
             m_shared->inputs_completion_fence.store(
                 m_use_async_compute && m_d2c_fence ? m_d2c_fence : m_eval_fence,
                 std::memory_order_release);
             m_shared->last_inputs_fence_value.store(0u, std::memory_order_release);
+
+            // 旧围栏绝不立即 Release：去重移入 retired_fence_refs 保活至全部代理销毁且读者排空，消除 UAF。
+            for (ID3D12Fence *old_f : prev_refs)
+            {
+                if (!old_f)
+                    continue;
+                bool already_kept = (old_f == m_d2c_fence || old_f == m_eval_fence);
+                if (!already_kept)
+                {
+                    for (std::uint32_t r = 0; r < m_shared->retired_fence_count; ++r)
+                    {
+                        if (m_shared->retired_fence_refs[r] == old_f)
+                        {
+                            already_kept = true;
+                            break;
+                        }
+                    }
+                }
+                if (already_kept)
+                {
+                    dup_refs[dup_count++] = old_f;
+                }
+                else if (m_shared->retired_fence_count < SharedNativeState::kMaxRetiredFenceRefs)
+                {
+                    m_shared->retired_fence_refs[m_shared->retired_fence_count++] = old_f;
+                }
+                else
+                {
+                    // 极端情况（>64 次交换链重建未 sl_shutdown）：淘汰最早退役项并在锁外确认无读者后再释放。
+                    evicted_refs[evicted_count++] = m_shared->retired_fence_refs[0];
+                    for (std::uint32_t r = 1u; r < SharedNativeState::kMaxRetiredFenceRefs; ++r)
+                        m_shared->retired_fence_refs[r - 1u] = m_shared->retired_fence_refs[r];
+                    m_shared->retired_fence_refs[SharedNativeState::kMaxRetiredFenceRefs - 1u] = old_f;
+                }
+            }
         }
-        for (ID3D12Fence *f : old_refs)
+        for (std::uint32_t i = 0; i < dup_count; ++i)
+            dup_refs[i]->Release();
+        if (evicted_count > 0u)
         {
-            if (f)
-                f->Release();
+            for (std::uint32_t ms = 0; ms < 50u; ++ms)
+            {
+                if (m_shared->get_state_in_flight.load(std::memory_order_seq_cst) == 0u)
+                    break;
+                Sleep(1);
+            }
+            if (m_shared->get_state_in_flight.load(std::memory_order_seq_cst) == 0u)
+            {
+                for (std::uint32_t i = 0; i < evicted_count; ++i)
+                    evicted_refs[i]->Release();
+            }
         }
     }
 
@@ -642,6 +773,12 @@ bool XeFgSwapChainProxy::EnsureEvalSlotResources(std::uint32_t slot_idx, std::ui
             const D3D12_RESOURCE_DESC existing = slot.interp_out[i]->GetDesc();
             if (existing.Width != m_width || existing.Height != m_height || existing.Format != m_format)
             {
+                if (slot.copy_fence_val > 0u && m_present_fence)
+                {
+                    if (!WaitForFence(m_present_fence, m_main_present_fence_event, slot.copy_fence_val))
+                        return false;
+                    slot.copy_fence_val = 0u;
+                }
                 slot.interp_out[i]->Release();
                 slot.interp_out[i] = nullptr;
             }
@@ -692,11 +829,7 @@ bool XeFgSwapChainProxy::EnsureSlotInputSnapshot(
         rd.Format = src_desc.Format;
         rd.SampleDesc.Count = 1;
         rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-        const bool is_ds_fmt =
-            src_desc.Format == DXGI_FORMAT_D32_FLOAT ||
-            src_desc.Format == DXGI_FORMAT_D24_UNORM_S8_UINT ||
-            src_desc.Format == DXGI_FORMAT_D16_UNORM ||
-            src_desc.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        const bool is_ds_fmt = is_depth_stencil_format(src_desc.Format);
         rd.Flags = is_ds_fmt ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_NONE;
         const HRESULT hr = m_device->CreateCommittedResource(
             &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON,
@@ -755,8 +888,10 @@ bool XeFgSwapChainProxy::FallbackEvalQueueToDirect(const char *reason)
         return false;
     XEFG_LOG_WARN("xefg async_compute auto fallback -> DIRECT (reason=%s)", reason ? reason : "unknown");
 
-    DrainPresentThread();
-    WaitGpuIdle();
+    if (!DrainPresentThread())
+        return false;
+    if (!WaitGpuIdle())
+        return false;
     DestroyNgxFeature();
     DestroyEvalSlots();
 
@@ -774,17 +909,21 @@ bool XeFgSwapChainProxy::FallbackEvalQueueToDirect(const char *reason)
 
 bool XeFgSwapChainProxy::EnsureNgxFeature(const FrameInputSnapshot &snap, bool has_hudless)
 {
-    if (!m_shared || !m_shared->ngx.initialized || !m_shared->ngx.CreateFeature)
+    if (!m_shared || !m_shared->ngx_ready.load(std::memory_order_acquire))
         return false;
 
-    if (m_ngx_handle && m_ngx_width == m_width && m_ngx_height == m_height &&
+    const std::uint64_t cur_epoch = m_shared->ngx_epoch.load(std::memory_order_acquire);
+    if (m_ngx_handle && m_ngx_handle_epoch == cur_epoch &&
+        m_ngx_width == m_width && m_ngx_height == m_height &&
         m_ngx_format == m_format && m_ngx_has_hudless == has_hudless)
         return true;
 
     if (m_ngx_handle)
     {
-        DrainPresentThread();
-        WaitGpuIdle();
+        if (!DrainPresentThread())
+            return false;
+        if (!WaitGpuIdle())
+            return false;
         DestroyNgxFeature();
     }
 
@@ -797,8 +936,14 @@ bool XeFgSwapChainProxy::EnsureNgxFeature(const FrameInputSnapshot &snap, bool h
         {
             if (!WaitForFence(m_eval_fence, m_eval_fence_event, m_slots[0].last_fence_val))
                 return false;
-            ReleaseSlotRetainedInputs(m_slots[0]);
         }
+        if (m_slots[0].input_copy_fence_val > 0u && m_d2c_fence)
+        {
+            if (!WaitForFence(m_d2c_fence, m_d2c_fence_event, m_slots[0].input_copy_fence_val))
+                return false;
+            m_slots[0].input_copy_fence_val = 0u;
+        }
+        ReleaseSlotRetainedInputs(m_slots[0]);
 
         ID3D12CommandAllocator *alloc = m_slots[0].alloc[0];
         ID3D12GraphicsCommandList *cl = m_slots[0].list[0];
@@ -828,12 +973,28 @@ bool XeFgSwapChainProxy::EnsureNgxFeature(const FrameInputSnapshot &snap, bool h
         m_eval_params.Set("DLSSG.EnableAutoDynamicRes", 0u);
 
         NgxHandle *handle = nullptr;
-        const NgxResult res = m_shared->ngx.CreateFeature(cl, kNgxFeatureFrameGeneration, &m_eval_params, &handle);
+        NgxResult res = kNgxResultFail;
+        bool create_faulted = false;
+        std::uint64_t created_epoch = 0u;
+        {
+            std::lock_guard<std::mutex> nlk(m_shared->ngx_api_mtx);
+            if (!m_shared->ngx_ready.load(std::memory_order_acquire) ||
+                !m_shared->ngx.initialized || !m_shared->ngx.CreateFeature)
+                return false;
+            created_epoch = m_shared->ngx_epoch.load(std::memory_order_acquire);
+            res = ngx_create_feature_safe(
+                m_shared->ngx.CreateFeature, cl, kNgxFeatureFrameGeneration, &m_eval_params, &handle, &create_faulted);
+        }
+        if (create_faulted)
+            res = kNgxResultFail;
         auto release_temp_handle = [&]()
         {
-            if (handle && m_shared->ngx.ReleaseFeature)
+            if (handle && m_shared)
             {
-                m_shared->ngx.ReleaseFeature(handle);
+                std::lock_guard<std::mutex> nlk(m_shared->ngx_api_mtx);
+                if (m_shared->ngx_epoch.load(std::memory_order_acquire) == created_epoch &&
+                    m_shared->ngx.initialized && m_shared->ngx.ReleaseFeature && m_shared->ngx.module)
+                    ngx_release_feature_safe(m_shared->ngx.ReleaseFeature, handle);
                 handle = nullptr;
             }
         };
@@ -878,7 +1039,14 @@ bool XeFgSwapChainProxy::EnsureNgxFeature(const FrameInputSnapshot &snap, bool h
 
         if (res == kNgxResultSuccess && handle)
         {
+            if (!m_shared->ngx_ready.load(std::memory_order_acquire) ||
+                m_shared->ngx_epoch.load(std::memory_order_acquire) != created_epoch)
+            {
+                release_temp_handle();
+                return false;
+            }
             m_ngx_handle = handle;
+            m_ngx_handle_epoch = created_epoch;
             m_ngx_width = m_width;
             m_ngx_height = m_height;
             m_ngx_format = m_format;
@@ -909,12 +1077,23 @@ bool XeFgSwapChainProxy::EnsureNgxFeature(const FrameInputSnapshot &snap, bool h
 
 void XeFgSwapChainProxy::DestroyNgxFeature()
 {
-    if (m_ngx_handle && m_shared && m_shared->ngx.ReleaseFeature)
+    NgxHandle *released_handle = nullptr;
+    if (m_ngx_handle && m_shared)
     {
-        XEFG_LOG_INFO("xefg releasing ngx feature handle=%p", static_cast<void *>(m_ngx_handle));
-        m_shared->ngx.ReleaseFeature(m_ngx_handle);
+        std::lock_guard<std::mutex> nlk(m_shared->ngx_api_mtx);
+        const std::uint64_t cur_epoch = m_shared->ngx_epoch.load(std::memory_order_acquire);
+        if (m_ngx_handle_epoch == cur_epoch &&
+            m_shared->ngx.initialized &&
+            m_shared->ngx.ReleaseFeature && m_shared->ngx.module)
+        {
+            released_handle = m_ngx_handle;
+            ngx_release_feature_safe(m_shared->ngx.ReleaseFeature, m_ngx_handle);
+        }
     }
+    if (released_handle)
+        XEFG_LOG_INFO("xefg releasing ngx feature handle=%p", static_cast<void *>(released_handle));
     m_ngx_handle = nullptr;
+    m_ngx_handle_epoch = 0u;
     m_ngx_width = 0u;
     m_ngx_height = 0u;
     m_ngx_format = DXGI_FORMAT_UNKNOWN;
@@ -925,10 +1104,11 @@ void XeFgSwapChainProxy::DestroyNgxFeature()
 
 void XeFgSwapChainProxy::ReleaseNgxResources()
 {
-    DrainPresentThread();
     std::lock_guard<std::mutex> elk(m_eval_mtx);
-    DrainPresentThread();
-    WaitGpuIdle();
+    if (!DrainPresentThread())
+        return;
+    if (!WaitGpuIdle())
+        return;
     DestroyNgxFeature();
 }
 
@@ -1013,57 +1193,70 @@ bool XeFgSwapChainProxy::EnsureStateBridgeResources()
     return true;
 }
 
-void XeFgSwapChainProxy::WaitGpuIdle()
+bool XeFgSwapChainProxy::WaitGpuIdle()
 {
+    bool all_ok = true;
     if (m_cmd_queue && m_d2c_fence)
     {
         std::uint64_t dv = 0u;
+        HRESULT hr = E_FAIL;
         {
             std::lock_guard<std::mutex> qlk(m_queue_mtx);
             const std::uint64_t next_dv = m_d2c_fence_val + 1u;
-            if (SUCCEEDED(m_cmd_queue->Signal(m_d2c_fence, next_dv)))
+            hr = m_cmd_queue->Signal(m_d2c_fence, next_dv);
+            if (SUCCEEDED(hr))
                 dv = m_d2c_fence_val = next_dv;
         }
-        if (dv > 0u)
-            WaitForFence(m_d2c_fence, m_d2c_fence_event, dv);
+        if (FAILED(hr) || dv == 0u || !WaitForFence(m_d2c_fence, m_d2c_fence_event, dv))
+            all_ok = false;
     }
     if (m_eval_queue && m_eval_fence)
     {
         std::uint64_t fv = 0u;
+        HRESULT hr = E_FAIL;
         if (m_use_async_compute)
         {
             const std::uint64_t next_fv = m_eval_fence_val + 1u;
-            if (SUCCEEDED(m_eval_queue->Signal(m_eval_fence, next_fv)))
+            hr = m_eval_queue->Signal(m_eval_fence, next_fv);
+            if (SUCCEEDED(hr))
                 fv = m_eval_fence_val = next_fv;
         }
         else
         {
             std::lock_guard<std::mutex> qlk(m_queue_mtx);
             const std::uint64_t next_fv = m_eval_fence_val + 1u;
-            if (SUCCEEDED(m_cmd_queue->Signal(m_eval_fence, next_fv)))
+            hr = m_cmd_queue->Signal(m_eval_fence, next_fv);
+            if (SUCCEEDED(hr))
                 fv = m_eval_fence_val = next_fv;
         }
-        if (fv > 0u)
-            WaitForFence(m_eval_fence, m_eval_fence_event, fv);
+        if (FAILED(hr) || fv == 0u || !WaitForFence(m_eval_fence, m_eval_fence_event, fv))
+            all_ok = false;
     }
     if (m_present_queue && m_present_fence)
     {
         std::uint64_t pv = 0u;
+        HRESULT hr = E_FAIL;
         {
             std::lock_guard<std::mutex> plk(m_dedicated_present_queue ? m_present_queue_mtx : m_queue_mtx);
             const std::uint64_t next_pv = m_present_fence_val + 1u;
-            if (SUCCEEDED(m_present_queue->Signal(m_present_fence, next_pv)))
+            hr = m_present_queue->Signal(m_present_fence, next_pv);
+            if (SUCCEEDED(hr))
                 pv = m_present_fence_val = next_pv;
         }
-        if (pv > 0u)
-            WaitForFence(m_present_fence, m_main_present_fence_event, pv);
+        if (FAILED(hr) || pv == 0u || !WaitForFence(m_present_fence, m_main_present_fence_event, pv))
+            all_ok = false;
     }
+    return all_ok;
 }
 
 unsigned __stdcall XeFgSwapChainProxy::PresentThreadEntry(void *arg) noexcept
 {
     if (auto *self = static_cast<XeFgSwapChainProxy *>(arg))
+    {
         self->PresentThreadMain();
+        if (self->m_alive_count.fetch_sub(1u, std::memory_order_acq_rel) == 1u)
+            delete self;
+    }
     return 0u;
 }
 
@@ -1071,55 +1264,81 @@ bool XeFgSwapChainProxy::EnsurePresentThread()
 {
     std::lock_guard<std::mutex> slk(m_stop_mtx);
     std::lock_guard<std::mutex> lk(m_pkt_mtx);
+    if (m_shutting_down_proxy.load(std::memory_order_acquire) ||
+        (m_shared && (m_shared->shutting_down.load(std::memory_order_acquire) ||
+                      m_shared->process_detaching.load(std::memory_order_acquire))))
+        return false;
     if (m_worker_running)
-        return true;
+        return !m_worker_stop;
+    if (m_worker_handle)
+    {
+        if (WaitForSingleObject(m_worker_handle, 0) != WAIT_OBJECT_0)
+            return false;
+        CloseHandle(m_worker_handle);
+        m_worker_handle = nullptr;
+        m_worker_thread_id = 0u;
+    }
     m_worker_stop = false;
     m_worker_stop_atomic.store(false, std::memory_order_release);
     m_worker_drain_atomic.store(false, std::memory_order_release);
+    // 后台线程启动前递增 m_alive_count 保活，确保离开 PresentThreadMain 前 this 不会被析构。
+    m_alive_count.fetch_add(1u, std::memory_order_acq_rel);
     // 使用 Win32 _beginthreadex 而非 std::thread，满足仓库无 C++ 异常约束（AGENTS.md §二.3）。
-    const uintptr_t h = _beginthreadex(nullptr, 0u, &XeFgSwapChainProxy::PresentThreadEntry, this, 0u, nullptr);
+    unsigned tid = 0u;
+    const uintptr_t h = _beginthreadex(nullptr, 0u, &XeFgSwapChainProxy::PresentThreadEntry, this, 0u, &tid);
     if (h == 0u)
     {
+        m_alive_count.fetch_sub(1u, std::memory_order_acq_rel);
         XEFG_LOG_ERR("xefg _beginthreadex(present_worker) failed");
         return false;
     }
     m_worker_handle = reinterpret_cast<HANDLE>(h);
+    m_worker_thread_id = static_cast<std::uint32_t>(tid);
     m_worker_running = true;
     return true;
 }
 
-void XeFgSwapChainProxy::DrainPresentThread()
+bool XeFgSwapChainProxy::DrainPresentThread()
 {
     if (m_shared && m_shared->process_detaching.load(std::memory_order_acquire))
-        return;
+        return false;
 
+    bool drained = true;
     {
         std::unique_lock<std::mutex> lk(m_pkt_mtx);
-        if (!m_worker_running)
-            return;
-        m_worker_drain_atomic.store(true, std::memory_order_release);
-        if (m_pkt_wake_event)
-            SetEvent(m_pkt_wake_event);
-        if (m_pkt_count > 0u || m_worker_busy)
+        if (m_worker_running)
         {
-            ++m_done_waiters;
-            // 有上限等待（500ms）：防止模式切换时主线程与后台 Present() 经 HWND SendMessage 交叉死锁。
-            const bool done = m_done_cv.wait_for(
-                lk, std::chrono::milliseconds(500),
-                [&]() { return (m_pkt_count == 0u && !m_worker_busy) || !m_worker_running; });
-            --m_done_waiters;
-            if (!done)
-                XEFG_LOG_WARN("xefg DrainPresentThread timed out (500ms); proceeding safely");
+            m_worker_drain_atomic.store(true, std::memory_order_release);
+            if (m_pkt_wake_event)
+                SetEvent(m_pkt_wake_event);
+            if (m_pkt_count > 0u || m_worker_busy)
+            {
+                ++m_done_waiters;
+                // 有上限等待（500ms）：防止模式切换时主线程与后台 Present() 经 HWND SendMessage 交叉死锁。
+                drained = m_done_cv.wait_for(
+                    lk, std::chrono::milliseconds(500),
+                    [&]() { return (m_pkt_count == 0u && !m_worker_busy) || !m_worker_running; });
+                --m_done_waiters;
+                if (!drained)
+                    XEFG_LOG_WARN("xefg DrainPresentThread timed out (500ms); refusing unsafe buffer release");
+            }
+            if (drained)
+            {
+                m_worker_drain_atomic.store(false, std::memory_order_release);
+                if (m_pkt_wake_event)
+                    ResetEvent(m_pkt_wake_event);
+            }
         }
-        m_worker_drain_atomic.store(false, std::memory_order_release);
-        if (m_pkt_wake_event)
-            ResetEvent(m_pkt_wake_event);
     }
-    if (m_shared)
+    if (drained && m_shared)
+    {
+        std::lock_guard<std::mutex> slk(m_shared->state_mtx);
         m_shared->last_inputs_fence_value.store(0u, std::memory_order_release);
+    }
+    return drained;
 }
 
-void XeFgSwapChainProxy::StopPresentThread()
+bool XeFgSwapChainProxy::StopPresentThread()
 {
     if (m_shared && m_shared->process_detaching.load(std::memory_order_acquire))
     {
@@ -1127,34 +1346,55 @@ void XeFgSwapChainProxy::StopPresentThread()
         m_worker_drain_atomic.store(true, std::memory_order_release);
         if (m_pkt_wake_event)
             SetEvent(m_pkt_wake_event);
-        return;
+        return false;
     }
 
-    // 串行化停机状态机：防止 sl_shutdown / sl_free_resources / 析构并发双重等待同一线程句柄。
+    // 串行化停机状态机：防止 sl_shutdown / sl_free_resources / Release 并发双重等待同一线程句柄。
     std::lock_guard<std::mutex> slk(m_stop_mtx);
     HANDLE h_worker = nullptr;
+    bool self_thread = false;
+    bool missing_handle_while_running = false;
     {
         std::lock_guard<std::mutex> lk(m_pkt_mtx);
         if (!m_worker_running && !m_worker_handle)
-            return;
+            return true;
         m_worker_stop = true;
         m_worker_stop_atomic.store(true, std::memory_order_release);
         m_worker_drain_atomic.store(true, std::memory_order_release);
-        h_worker = m_worker_handle;
-        m_worker_handle = nullptr;
+        if (m_worker_thread_id != 0u && GetCurrentThreadId() == m_worker_thread_id)
+        {
+            self_thread = true;
+        }
+        else if (!m_worker_handle && m_worker_running)
+        {
+            missing_handle_while_running = true;
+        }
+        else
+        {
+            h_worker = m_worker_handle;
+            m_worker_handle = nullptr;
+        }
     }
     if (m_pkt_wake_event)
         SetEvent(m_pkt_wake_event);
     m_pkt_cv.notify_all();
-    if (h_worker)
+    if (self_thread || missing_handle_while_running || !h_worker)
+        return false;
+
+    const DWORD wr = WaitForSingleObject(h_worker, 2000);
+    if (wr != WAIT_OBJECT_0)
     {
-        const DWORD wr = WaitForSingleObject(h_worker, 2000);
-        if (wr != WAIT_OBJECT_0)
-            XEFG_LOG_WARN("xefg StopPresentThread wait returned %lu", static_cast<unsigned long>(wr));
-        CloseHandle(h_worker);
+        XEFG_LOG_WARN("xefg StopPresentThread wait returned %lu; keeping handle pinned until worker exits",
+                      static_cast<unsigned long>(wr));
+        std::lock_guard<std::mutex> lk(m_pkt_mtx);
+        m_worker_handle = h_worker;
+        return false;
     }
+    CloseHandle(h_worker);
     {
         std::lock_guard<std::mutex> lk(m_pkt_mtx);
+        m_worker_handle = nullptr;
+        m_worker_thread_id = 0u;
         m_worker_running = false;
         m_worker_stop = false;
         m_worker_stop_atomic.store(false, std::memory_order_relaxed);
@@ -1171,19 +1411,32 @@ void XeFgSwapChainProxy::StopPresentThread()
             ResetEvent(m_pkt_wake_event);
     }
     m_done_cv.notify_all();
+    return true;
 }
 
-void XeFgSwapChainProxy::ShutdownAndDrain()
+bool XeFgSwapChainProxy::DrainAndStop(bool permanent_shutdown)
 {
+    if (permanent_shutdown)
+        m_shutting_down_proxy.store(true, std::memory_order_release);
     if (m_shared && m_shared->process_detaching.load(std::memory_order_acquire))
     {
         StopPresentThread();
-        return;
+        return false;
     }
-    DrainPresentThread();
-    StopPresentThread();
+    // 先持 m_eval_mtx 再停线程（遵循 m_eval_mtx -> m_stop_mtx -> m_pkt_mtx 锁序），
+    // 与 PresentImpl 彻底串行，防止提前停线程导致 PresentImpl 抢入 PresentPacketSyncInline 或丢包。
     std::lock_guard<std::mutex> elk(m_eval_mtx);
-    WaitGpuIdle();
+    const bool drained = DrainPresentThread();
+    const bool stopped = StopPresentThread();
+    bool gpu_idle = false;
+    if (drained && stopped)
+        gpu_idle = WaitGpuIdle();
+    return drained && stopped && gpu_idle;
+}
+
+bool XeFgSwapChainProxy::ShutdownAndDrain()
+{
+    return DrainAndStop(true);
 }
 
 HRESULT XeFgSwapChainProxy::CopyResourceToRealBB(
@@ -1307,6 +1560,43 @@ void XeFgSwapChainProxy::WaitVirtualBackBufferReady(std::uint32_t bb_idx)
     WaitVirtualBackBufferFence(copy_fv);
 }
 
+HRESULT XeFgSwapChainProxy::PresentRealWithTearingFallback(
+    UINT sync_interval, UINT flags, bool auto_attach_tearing) noexcept
+{
+    UINT p_flags = flags;
+    const bool is_fs = m_is_fullscreen.load(std::memory_order_acquire);
+    if (sync_interval > 0u || is_fs || !m_allow_tearing || (p_flags & DXGI_PRESENT_RESTART) != 0u)
+    {
+        p_flags &= ~DXGI_PRESENT_ALLOW_TEARING;
+    }
+    else if (auto_attach_tearing)
+    {
+        p_flags |= DXGI_PRESENT_ALLOW_TEARING;
+    }
+
+    HRESULT hr = m_real_swapchain->Present(sync_interval, p_flags);
+    if (hr == DXGI_ERROR_INVALID_CALL && (p_flags & DXGI_PRESENT_ALLOW_TEARING) != 0u)
+    {
+        RefreshFullscreenState();
+        p_flags &= ~DXGI_PRESENT_ALLOW_TEARING;
+        hr = m_real_swapchain->Present(sync_interval, p_flags);
+    }
+    return hr;
+}
+
+void XeFgSwapChainProxy::UpdateLastPresentHr(HRESULT hr) noexcept
+{
+    if (!FAILED(hr) && hr != DXGI_STATUS_OCCLUDED)
+        return;
+    HRESULT cur = m_last_present_hr.load(std::memory_order_acquire);
+    while (!FAILED(cur) || FAILED(hr))
+    {
+        if (m_last_present_hr.compare_exchange_weak(
+                cur, hr, std::memory_order_acq_rel, std::memory_order_acquire))
+            return;
+    }
+}
+
 HRESULT XeFgSwapChainProxy::CopyAndPresentSync(
     ID3D12Resource *src_bb, std::uint32_t cur_bb_idx, UINT SyncInterval, UINT Flags)
 {
@@ -1330,10 +1620,7 @@ HRESULT XeFgSwapChainProxy::CopyAndPresentSync(
         m_virtual_copy_fence[cur_bb_idx] = copy_fv;
     }
 
-    UINT p_flags = Flags;
-    if (SyncInterval > 0u || m_is_fullscreen.load(std::memory_order_acquire) || !m_allow_tearing)
-        p_flags &= ~DXGI_PRESENT_ALLOW_TEARING;
-    hr = m_real_swapchain->Present(SyncInterval, p_flags);
+    hr = PresentRealWithTearingFallback(SyncInterval, Flags, false);
     m_last_real_present_us = NowUs();
     return hr;
 }
@@ -1342,8 +1629,6 @@ HRESULT XeFgSwapChainProxy::PresentPacketSyncInline(const PresentPacket &pkt)
 {
     // 非独立 Present 队列回退路径（m_dedicated_present_queue == false）：
     // 在主线程同步完成生成帧与真实帧的拷贝与 Present，避免后台线程与主线程交错写入同一 m_cmd_queue。
-    const bool is_fs_now = m_is_fullscreen.load(std::memory_order_acquire);
-    const UINT gen_flags = (m_allow_tearing && !is_fs_now) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
     std::uint64_t last_gen_copy_fv = 0u;
 
     for (std::uint32_t g = 0; g < pkt.num_generated; ++g)
@@ -1352,11 +1637,22 @@ HRESULT XeFgSwapChainProxy::PresentPacketSyncInline(const PresentPacket &pkt)
         std::uint64_t copy_fv = 0u;
         const HRESULT copy_hr = CopyResourceToRealBB(pkt.gen_res[g], ring_idx, pkt.gen_fence_val[g], 0u, &copy_fv);
         if (FAILED(copy_hr))
+        {
+            if (last_gen_copy_fv > 0u)
+                m_slots[pkt.slot_idx].copy_fence_val = last_gen_copy_fv;
+            if (pkt.final_fence_val > 0u)
+                WaitForFence(m_eval_fence, m_eval_fence_event, pkt.final_fence_val);
             return copy_hr;
+        }
         last_gen_copy_fv = copy_fv;
-        const HRESULT p_hr = m_real_swapchain->Present(0, gen_flags);
+        m_slots[pkt.slot_idx].copy_fence_val = last_gen_copy_fv;
+        const HRESULT p_hr = PresentRealWithTearingFallback(0u, 0u, true);
         if (FAILED(p_hr))
+        {
+            if (pkt.final_fence_val > 0u)
+                WaitForFence(m_eval_fence, m_eval_fence_event, pkt.final_fence_val);
             return p_hr;
+        }
     }
     m_slots[pkt.slot_idx].copy_fence_val = last_gen_copy_fv;
 
@@ -1367,18 +1663,21 @@ HRESULT XeFgSwapChainProxy::PresentPacketSyncInline(const PresentPacket &pkt)
         const UINT ring_idx = (m_present_cmd_cursor++) % kPresentCmdCount;
         const HRESULT copy_hr = CopyResourceToRealBB(pkt.real_bb, ring_idx, pkt.final_fence_val, 0u, &real_copy_fv);
         if (FAILED(copy_hr))
+        {
+            if (pkt.final_fence_val > 0u)
+                WaitForFence(m_eval_fence, m_eval_fence_event, pkt.final_fence_val);
             return copy_hr;
-        UINT real_flags = pkt.flags;
-        if (pkt.sync_interval > 0u || is_fs_now || !m_allow_tearing)
-            real_flags &= ~DXGI_PRESENT_ALLOW_TEARING;
-        else if (m_allow_tearing && !is_fs_now)
-            real_flags |= DXGI_PRESENT_ALLOW_TEARING;
-        const HRESULT p_hr = m_real_swapchain->Present(pkt.sync_interval, real_flags);
-        m_last_real_present_us = NowUs();
+        }
         m_virtual_copy_fence[pkt.virtual_bb_idx] = real_copy_fv;
+        const HRESULT p_hr = PresentRealWithTearingFallback(pkt.sync_interval, pkt.flags, true);
+        m_last_real_present_us = NowUs();
         return p_hr;
     }
-    WaitForFence(m_eval_fence, m_eval_fence_event, pkt.final_fence_val);
+    if (!WaitForFence(m_eval_fence, m_eval_fence_event, pkt.final_fence_val))
+    {
+        UpdateLastPresentHr(DXGI_ERROR_DEVICE_HUNG);
+        return DXGI_ERROR_DEVICE_HUNG;
+    }
     m_virtual_copy_fence[pkt.virtual_bb_idx] = 0u;
     return S_OK;
 }
@@ -1500,8 +1799,6 @@ void XeFgSwapChainProxy::PresentThreadMain()
             ? std::clamp((base_period_us * 0.98) / static_cast<double>(total_presents), 350.0, 20000.0)
             : 0.0;
 
-        const bool is_fs_now = m_is_fullscreen.load(std::memory_order_acquire);
-        const UINT gen_flags = (m_allow_tearing && !is_fs_now) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
         std::uint64_t last_gen_copy_fv = 0u;
         double anchor_us = ready_us;
         double last_pkt_present_us = 0.0;
@@ -1510,8 +1807,7 @@ void XeFgSwapChainProxy::PresentThreadMain()
 
         auto report_present_result = [&](HRESULT hr)
         {
-            if (FAILED(hr) || hr == DXGI_STATUS_OCCLUDED)
-                m_last_present_hr.store(hr, std::memory_order_release);
+            UpdateLastPresentHr(hr);
             if (FAILED(hr) && m_shared)
             {
                 sl::PFunOnAPIErrorCallback *cb = nullptr;
@@ -1647,7 +1943,7 @@ void XeFgSwapChainProxy::PresentThreadMain()
 
             if (copy_ok)
             {
-                const HRESULT hr = m_real_swapchain->Present(0, gen_flags);
+                const HRESULT hr = PresentRealWithTearingFallback(0u, 0u, true);
                 report_present_result(hr);
                 const double presented_us = NowUs();
                 last_pkt_present_us = presented_us;
@@ -1668,6 +1964,7 @@ void XeFgSwapChainProxy::PresentThreadMain()
 
         // 2) 在锁相末拍 anchor + N * step 呈递真实帧（同样睡前预提交 4K CopyResource，醒后直达 Present）
         std::uint64_t real_copy_fv = 0u;
+        bool real_bb_wait_ok = true;
         const bool skip_real = (pkt.only_interpolated && pkt.num_generated > 0u);
         if (!skip_real && (!m_shared || !m_shared->shutting_down.load(std::memory_order_relaxed)))
         {
@@ -1697,26 +1994,27 @@ void XeFgSwapChainProxy::PresentThreadMain()
 
             if (real_copy_ok && (!m_shared || !m_shared->shutting_down.load(std::memory_order_relaxed)))
             {
-                const UINT real_sync = pkt.sync_interval;
-                UINT real_flags = pkt.flags;
-                if (real_sync > 0u || is_fs_now || !m_allow_tearing)
-                    real_flags &= ~DXGI_PRESENT_ALLOW_TEARING;
-                else if (m_allow_tearing && !is_fs_now)
-                    real_flags |= DXGI_PRESENT_ALLOW_TEARING;
-
-                const HRESULT hr = m_real_swapchain->Present(real_sync, real_flags);
+                const HRESULT hr = PresentRealWithTearingFallback(pkt.sync_interval, pkt.flags, true);
                 report_present_result(hr);
                 record_present_gap(NowUs());
             }
             else if (!real_copy_ok)
             {
                 // 拷贝失败时 real_copy_fv == 0，先等待 m_eval_fence 确保 EvaluateFeature 已读完 virtual_bb。
-                WaitForFence(m_eval_fence, m_worker_eval_event, pkt.final_fence_val);
+                if (!WaitForFence(m_eval_fence, m_worker_eval_event, pkt.final_fence_val))
+                {
+                    real_bb_wait_ok = false;
+                    report_present_result(DXGI_ERROR_DEVICE_HUNG);
+                }
             }
         }
         else
         {
-            WaitForFence(m_eval_fence, m_worker_eval_event, pkt.final_fence_val);
+            if (!WaitForFence(m_eval_fence, m_worker_eval_event, pkt.final_fence_val))
+            {
+                real_bb_wait_ok = false;
+                report_present_result(DXGI_ERROR_DEVICE_HUNG);
+            }
         }
 
         if (++stat_base_frames >= 300u)
@@ -1752,15 +2050,38 @@ void XeFgSwapChainProxy::PresentThreadMain()
         bool notify_after_bb = false;
         {
             std::lock_guard<std::mutex> lk(m_pkt_mtx);
-            m_virtual_copy_fence[pkt.virtual_bb_idx] = real_copy_fv;
+            if (real_bb_wait_ok)
+                m_virtual_copy_fence[pkt.virtual_bb_idx] = real_copy_fv;
             m_virtual_busy[pkt.virtual_bb_idx] = false;
             m_worker_busy = false;
+            // 若此前 DrainPresentThread 超时残留了 drain 标志，在队列彻底排空且无等待者时自动复位，防永久劣化节拍器；
+            // 仅在确实处于 drain 态时触发，稳态零内核 ResetEvent 调用。
+            if (m_pkt_count == 0u && m_done_waiters == 0u && !m_worker_stop &&
+                m_worker_drain_atomic.load(std::memory_order_relaxed))
+            {
+                m_worker_drain_atomic.store(false, std::memory_order_release);
+                if (m_pkt_wake_event)
+                    ResetEvent(m_pkt_wake_event);
+            }
             notify_after_bb = (m_done_waiters > 0u);
         }
         if (notify_after_bb)
             m_done_cv.notify_all();
     }
 
+    {
+        std::lock_guard<std::mutex> lk(m_pkt_mtx);
+        m_worker_running = false;
+        m_worker_busy = false;
+        m_pkt_head = 0u;
+        m_pkt_count = 0u;
+        for (std::uint32_t s = 0; s < kEvalSlotCount; ++s)
+            m_slots[s].busy = false;
+        for (std::uint32_t i = 0; i < kMaxVirtualBuffers; ++i)
+            m_virtual_busy[i] = false;
+        m_head_queued_gen0_fv.store(0u, std::memory_order_relaxed);
+    }
+    m_done_cv.notify_all();
     XEFG_LOG_INFO("xefg present_worker stopped");
 }
 
@@ -1828,7 +2149,8 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
 
     if (Flags & DXGI_PRESENT_TEST)
     {
-        DrainPresentThread();
+        if (!DrainPresentThread())
+            return DXGI_ERROR_DEVICE_HUNG;
         return m_real_swapchain->Present(SyncInterval, Flags);
     }
     if (!m_virtual_initialized || !m_virtual_bb[m_virtual_idx])
@@ -1849,10 +2171,7 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
                 m_present_queue->Wait(m_d2c_fence, d2c_val);
             }
         }
-        UINT p_flags = Flags;
-        if (SyncInterval > 0u || m_is_fullscreen.load(std::memory_order_acquire) || !m_allow_tearing)
-            p_flags &= ~DXGI_PRESENT_ALLOW_TEARING;
-        return m_real_swapchain->Present(SyncInterval, p_flags);
+        return PresentRealWithTearingFallback(SyncInterval, Flags, false);
     }
 
     if (m_last_present_hr.load(std::memory_order_relaxed) != S_OK)
@@ -1871,7 +2190,8 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
         }
         if (prev_hr == DXGI_STATUS_OCCLUDED)
         {
-            DrainPresentThread();
+            if (!DrainPresentThread())
+                return DXGI_ERROR_DEVICE_HUNG;
             return m_real_swapchain->Present(SyncInterval, DXGI_PRESENT_TEST);
         }
     }
@@ -1945,8 +2265,9 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
 
     const bool want_fg = m_shared &&
                          (opts.mode != sl::DLSSGMode::eOff) &&
-                         m_shared->ngx.initialized &&
+                         m_shared->ngx_ready.load(std::memory_order_acquire) &&
                          !m_shared->shutting_down.load(std::memory_order_relaxed) &&
+                         !m_shutting_down_proxy.load(std::memory_order_relaxed) &&
                          (m_width >= 64u && m_height >= 64u);
 
     D3D12_RESOURCE_DESC depth_desc {};
@@ -1959,8 +2280,10 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
         mvecs_desc = snap.mvecs.resource->GetDesc();
         has_inputs = (depth_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
                       depth_desc.Width > 0u && depth_desc.Height > 0u &&
+                      depth_desc.SampleDesc.Count == 1u &&
                       mvecs_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-                      mvecs_desc.Width > 0u && mvecs_desc.Height > 0u);
+                      mvecs_desc.Width > 0u && mvecs_desc.Height > 0u &&
+                      mvecs_desc.SampleDesc.Count == 1u);
     }
 
     ID3D12Resource *hudless_res = nullptr;
@@ -1970,6 +2293,7 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
         hudless_desc = snap.hudless.resource->GetDesc();
         if (hudless_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
             hudless_desc.Width == m_width && hudless_desc.Height == m_height &&
+            hudless_desc.SampleDesc.Count == 1u &&
             formats_compatible(hudless_desc.Format, m_format))
             hudless_res = snap.hudless.resource;
     }
@@ -1979,11 +2303,12 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
 
     if (!want_fg || !has_inputs)
     {
-        DrainPresentThread();
+        if (!DrainPresentThread())
+            return DXGI_ERROR_DEVICE_HUNG;
         if (!want_fg && m_ngx_handle && !(opts.flags & sl::DLSSGFlags::eRetainResourcesWhenOff))
         {
-            WaitGpuIdle();
-            DestroyNgxFeature();
+            if (WaitGpuIdle())
+                DestroyNgxFeature();
         }
         if (m_shared)
         {
@@ -2008,7 +2333,8 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
 
     if (!EnsureNgxFeature(snap, hudless_res != nullptr))
     {
-        DrainPresentThread();
+        if (!DrainPresentThread())
+            return DXGI_ERROR_DEVICE_HUNG;
         if (m_shared)
         {
             m_shared->fg_active.store(false, std::memory_order_relaxed);
@@ -2031,12 +2357,22 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
         if (m_slots[slot_idx].busy)
         {
             ++m_done_waiters;
-            m_done_cv.wait(lk, [&]() { return !m_slots[slot_idx].busy || !m_worker_running || m_worker_stop; });
+            const bool slot_ready = m_done_cv.wait_for(
+                lk, std::chrono::milliseconds(2000),
+                [&]() {
+                    return !m_slots[slot_idx].busy || !m_worker_running || m_worker_stop ||
+                           m_shutting_down_proxy.load(std::memory_order_acquire);
+                });
             --m_done_waiters;
+            if (!slot_ready || m_slots[slot_idx].busy)
+            {
+                XEFG_LOG_WARN("xefg PresentImpl wait slot %u timed out or shutting down", slot_idx);
+                return m_shutting_down_proxy.load(std::memory_order_acquire) ? S_OK : DXGI_ERROR_DEVICE_HUNG;
+            }
         }
         slot_copy_fv = m_slots[slot_idx].copy_fence_val;
     }
-    // 仅在 CPU 等 m_eval_fence 以安全 Reset 命令分配器并释放上一轮保留的输入纹理引用；
+    // 仅在 CPU 等完本槽的 m_eval_fence 与 m_d2c_fence 后，才安全 Reset 命令分配器并释放上一轮保留的源输入纹理引用；
     // interp_out 的拷贝保护(slot_copy_fv) 改由 GPU 队列级 Wait 完成，消除主线程 CPU 气泡。
     if (m_slots[slot_idx].last_fence_val > 0u)
     {
@@ -2045,7 +2381,6 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
             DrainPresentThread();
             return DXGI_ERROR_DEVICE_REMOVED;
         }
-        ReleaseSlotRetainedInputs(m_slots[slot_idx]);
     }
     if (m_slots[slot_idx].input_copy_fence_val > 0u && m_d2c_fence)
     {
@@ -2056,10 +2391,12 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
         }
         m_slots[slot_idx].input_copy_fence_val = 0u;
     }
+    ReleaseSlotRetainedInputs(m_slots[slot_idx]);
 
     if (!EnsureEvalSlotResources(slot_idx, N))
     {
-        DrainPresentThread();
+        if (!DrainPresentThread())
+            return DXGI_ERROR_DEVICE_HUNG;
         const HRESULT hr = CopyAndPresentSync(cur_bb, cur_bb_idx, SyncInterval, Flags);
         m_virtual_idx = (m_virtual_idx + 1u) % m_virtual_count;
         WaitVirtualBackBufferReady(m_virtual_idx);
@@ -2118,27 +2455,66 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
                 ID3D12GraphicsCommandList *p_cl = m_bridge_list[bridge_pre_idx];
                 if (SUCCEEDED(p_alloc->Reset()) && SUCCEEDED(p_cl->Reset(p_alloc, nullptr)))
                 {
-                    // slot.input_* 与 COMMON 态源资源遵循 D3D12 Common State Promotion & Decay：
-                    // 隐式提升至 COPY_DEST/COPY_SOURCE 并在 ExecuteCommandLists 结束衰落回 COMMON，
-                    // 省去冗余 barrier 以避免 95 MB 全屏 L2 缓存双冲刷；仅对非 COMMON/非 COPY_SOURCE 源显式转换。
-                    D3D12_RESOURCE_BARRIER pre[4] {};
-                    UINT pre_cnt = 0u;
-                    for (std::uint32_t b = 0; b < tagged_barrier_count; ++b)
+                    // 按 D3D12 Common state decay 规范：DIRECT 队列上无 ALLOW_SIMULTANEOUS_ACCESS 的写状态（COPY_DEST）
+                    // 不会自动衰落回 COMMON，且 ALLOW_DEPTH_STENCIL 禁止隐式提升；直接复用已获取的 D3D12_RESOURCE_DESC
+                    // 对本帧 3 路源纹理去重收集（不过滤 COMMON），零重复 GetDesc() 虚调用。
+                    struct SnapSrcEntry
                     {
-                        if (tagged_barriers[b].orig_state != D3D12_RESOURCE_STATE_COMMON &&
-                            tagged_barriers[b].orig_state != D3D12_RESOURCE_STATE_COPY_SOURCE)
+                        ID3D12Resource *res = nullptr;
+                        D3D12_RESOURCE_STATES orig_state = D3D12_RESOURCE_STATE_COMMON;
+                        bool is_ds = false;
+                    };
+                    SnapSrcEntry snap_srcs[3] {};
+                    std::uint32_t snap_src_count = 0u;
+                    auto add_snap_src = [&](ID3D12Resource *res, std::uint32_t st, const D3D12_RESOURCE_DESC &desc) noexcept
+                    {
+                        if (!res || st == UINT_MAX || snap_src_count >= 3u)
+                            return;
+                        for (std::uint32_t k = 0; k < snap_src_count; ++k)
                         {
+                            if (snap_srcs[k].res == res)
+                                return;
+                        }
+                        const bool is_ds = ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0) ||
+                                           is_depth_stencil_format(desc.Format);
+                        snap_srcs[snap_src_count++] = { res, static_cast<D3D12_RESOURCE_STATES>(st), is_ds };
+                    };
+                    add_snap_src(snap.depth.resource, snap.depth.state, depth_desc);
+                    add_snap_src(snap.mvecs.resource, snap.mvecs.state, mvecs_desc);
+                    if (hudless_res)
+                        add_snap_src(hudless_res, snap.hudless.state, hudless_desc);
+
+                    D3D12_RESOURCE_BARRIER pre[7] {};
+                    UINT pre_cnt = 0u;
+                    bool src_needs_transition[3] {};
+                    for (std::uint32_t b = 0; b < snap_src_count; ++b)
+                    {
+                        if (snap_srcs[b].orig_state != D3D12_RESOURCE_STATE_COPY_SOURCE &&
+                            (snap_srcs[b].orig_state != D3D12_RESOURCE_STATE_COMMON || snap_srcs[b].is_ds))
+                        {
+                            src_needs_transition[b] = true;
                             pre[pre_cnt++] = make_transition(
-                                tagged_barriers[b].res, tagged_barriers[b].orig_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                                snap_srcs[b].res, snap_srcs[b].orig_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
                         }
                     }
-                    if (pre_cnt > 0u)
-                        p_cl->ResourceBarrier(pre_cnt, pre);
+                    pre[pre_cnt++] = make_transition(slot.input_depth, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                    pre[pre_cnt++] = make_transition(slot.input_mvecs, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                    if (hudless_res && slot.input_hudless)
+                        pre[pre_cnt++] = make_transition(slot.input_hudless, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                    p_cl->ResourceBarrier(pre_cnt, pre);
 
                     auto record_copy = [&](ID3D12Resource *dst, ID3D12Resource *src,
                                            const D3D12_RESOURCE_DESC &desc, const sl::Extent &ext)
                     {
+                        // D3D12 规范禁止对 ALLOW_DEPTH_STENCIL 纹理或 MSAA 纹理使用局部 CopyTextureRegion；
+                        // 仅单子资源（MipLevels==1 && DepthOrArraySize==1 && SampleDesc.Count==1）走 CopyResource。
+                        const bool disallow_subrect =
+                            ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0) ||
+                            is_depth_stencil_format(desc.Format) ||
+                            is_dual_plane_depth_format(desc.Format) ||
+                            desc.SampleDesc.Count != 1u;
                         const bool use_subrect =
+                            !disallow_subrect &&
                             is_valid_subrect(ext, desc.Width, desc.Height) &&
                             (ext.left > 0u || ext.top > 0u || ext.width < desc.Width || ext.height < desc.Height);
                         if (use_subrect)
@@ -2160,9 +2536,28 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
                             box.back = 1u;
                             p_cl->CopyTextureRegion(&dst_loc, ext.left, ext.top, 0u, &src_loc, &box);
                         }
-                        else
+                        else if (desc.MipLevels == 1u && desc.DepthOrArraySize == 1u && desc.SampleDesc.Count == 1u)
                         {
                             p_cl->CopyResource(dst, src);
+                        }
+                        else
+                        {
+                            D3D12_TEXTURE_COPY_LOCATION dst_loc {};
+                            dst_loc.pResource = dst;
+                            dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                            dst_loc.SubresourceIndex = 0u;
+                            D3D12_TEXTURE_COPY_LOCATION src_loc {};
+                            src_loc.pResource = src;
+                            src_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                            src_loc.SubresourceIndex = 0u;
+                            p_cl->CopyTextureRegion(&dst_loc, 0u, 0u, 0u, &src_loc, nullptr);
+                            if (is_dual_plane_depth_format(desc.Format))
+                            {
+                                dst_loc.SubresourceIndex = 1u;
+                                src_loc.SubresourceIndex =
+                                    static_cast<UINT>(desc.MipLevels) * static_cast<UINT>(desc.DepthOrArraySize);
+                                p_cl->CopyTextureRegion(&dst_loc, 0u, 0u, 0u, &src_loc, nullptr);
+                            }
                         }
                     };
                     record_copy(slot.input_depth, snap.depth.resource, depth_desc, snap.depth.extent);
@@ -2170,19 +2565,21 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
                     if (hudless_res && slot.input_hudless)
                         record_copy(slot.input_hudless, hudless_res, hudless_desc, snap.hudless.extent);
 
-                    D3D12_RESOURCE_BARRIER post[4] {};
+                    D3D12_RESOURCE_BARRIER post[7] {};
                     UINT post_cnt = 0u;
-                    for (std::uint32_t b = 0; b < tagged_barrier_count; ++b)
+                    for (std::uint32_t b = 0; b < snap_src_count; ++b)
                     {
-                        if (tagged_barriers[b].orig_state != D3D12_RESOURCE_STATE_COMMON &&
-                            tagged_barriers[b].orig_state != D3D12_RESOURCE_STATE_COPY_SOURCE)
+                        if (src_needs_transition[b])
                         {
                             post[post_cnt++] = make_transition(
-                                tagged_barriers[b].res, D3D12_RESOURCE_STATE_COPY_SOURCE, tagged_barriers[b].orig_state);
+                                snap_srcs[b].res, D3D12_RESOURCE_STATE_COPY_SOURCE, snap_srcs[b].orig_state);
                         }
                     }
-                    if (post_cnt > 0u)
-                        p_cl->ResourceBarrier(post_cnt, post);
+                    post[post_cnt++] = make_transition(slot.input_depth, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+                    post[post_cnt++] = make_transition(slot.input_mvecs, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+                    if (hudless_res && slot.input_hudless)
+                        post[post_cnt++] = make_transition(slot.input_hudless, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+                    p_cl->ResourceBarrier(post_cnt, post);
 
                     if (SUCCEEDED(p_cl->Close()))
                     {
@@ -2226,6 +2623,28 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
             }
         }
 
+        // 若需跨队列状态桥接但前置桥接命令列表未能准备就绪，绝不允许 Compute 队列在非法状态资源上执行 EvaluateFeature。
+        if (need_direct_state_bridge && !bridge_pre_cl)
+        {
+            XEFG_LOG_WARN("xefg direct_state_bridge pre-transition unavailable; skipping FG eval for this frame");
+            if (!DrainPresentThread())
+                return DXGI_ERROR_DEVICE_HUNG;
+            if (m_shared)
+            {
+                {
+                    std::lock_guard<std::mutex> slk(m_shared->state_mtx);
+                    m_shared->last_inputs_fence_value.store(0u, std::memory_order_release);
+                }
+                m_shared->fg_active.store(false, std::memory_order_relaxed);
+                m_shared->active_multiplier.store(1u, std::memory_order_relaxed);
+            }
+            const HRESULT hr = CopyAndPresentSync(cur_bb, cur_bb_idx, SyncInterval, Flags);
+            m_virtual_idx = (m_virtual_idx + 1u) % m_virtual_count;
+            WaitVirtualBackBufferReady(m_virtual_idx);
+            return hr;
+        }
+
+        HRESULT bridge_sig_hr = S_OK;
         {
             std::lock_guard<std::mutex> qlk(m_queue_mtx);
             if (bridge_pre_cl)
@@ -2236,15 +2655,48 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
                     direct_bridge_pre_ok = true;
             }
             const std::uint64_t next_dv = m_d2c_fence_val + 1u;
-            if (SUCCEEDED(m_cmd_queue->Signal(m_d2c_fence, next_dv)))
+            bridge_sig_hr = m_cmd_queue->Signal(m_d2c_fence, next_dv);
+            if (SUCCEEDED(bridge_sig_hr))
                 d2c_val = m_d2c_fence_val = next_dv;
         }
+        if (bridge_pre_cl && d2c_val == 0u)
+        {
+            // bridge_pre_cl 已提交执行但 Signal(m_d2c_fence) 失败：持留输入纹理并立即中止本帧评估。
+            slot.retained_inputs[0] = snap.depth.resource;
+            slot.retained_inputs[1] = snap.mvecs.resource;
+            slot.retained_inputs[2] = snap.hudless.resource;
+            snap_guard.owned = false;
+            XEFG_LOG_ERR("xefg bridge_pre Signal(d2c) failed hr=0x%08lX; aborting frame eval",
+                         static_cast<unsigned long>(bridge_sig_hr));
+            return FAILED(bridge_sig_hr) ? bridge_sig_hr : DXGI_ERROR_DEVICE_REMOVED;
+        }
+        if (need_direct_state_bridge && !direct_bridge_pre_ok)
+        {
+            XEFG_LOG_WARN("xefg direct_state_bridge pre-transition failed; skipping FG eval for this frame");
+            if (!DrainPresentThread())
+                return DXGI_ERROR_DEVICE_HUNG;
+            if (m_shared)
+            {
+                {
+                    std::lock_guard<std::mutex> slk(m_shared->state_mtx);
+                    m_shared->last_inputs_fence_value.store(0u, std::memory_order_release);
+                }
+                m_shared->fg_active.store(false, std::memory_order_relaxed);
+                m_shared->active_multiplier.store(1u, std::memory_order_relaxed);
+            }
+            const HRESULT hr = CopyAndPresentSync(cur_bb, cur_bb_idx, SyncInterval, Flags);
+            m_virtual_idx = (m_virtual_idx + 1u) % m_virtual_count;
+            WaitVirtualBackBufferReady(m_virtual_idx);
+            return hr;
+        }
         if (bridge_pre_cl && d2c_val > 0u)
+        {
             m_bridge_alloc_fence[bridge_pre_idx] = d2c_val;
+            slot.input_copy_fence_val = d2c_val;
+        }
         if (input_snapshot_copied && d2c_val > 0u)
         {
             input_snapshot_d2c_fv = d2c_val;
-            slot.input_copy_fence_val = d2c_val;
             eval_depth_res = slot.input_depth;
             eval_mvecs_res = slot.input_mvecs;
             eval_hudless_res = hudless_res ? slot.input_hudless : nullptr;
@@ -2256,6 +2708,12 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
         }
         if (d2c_val > 0u)
             m_compute_queue->Wait(m_d2c_fence, d2c_val);
+        else if (FAILED(bridge_sig_hr))
+        {
+            XEFG_LOG_ERR("xefg d2c Signal failed hr=0x%08lX; aborting frame eval",
+                         static_cast<unsigned long>(bridge_sig_hr));
+            return bridge_sig_hr;
+        }
     }
 
     // GPU 队列级等待上一轮 interp_out 拷贝完成（零主线程 CPU 停顿）
@@ -2289,6 +2747,8 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
     bool eval_all_ok = true;
     bool eval_pre_transitioned = false;
     bool eval_post_transitioned = false;
+    bool any_eval_exec_untracked = false;
+    HRESULT eval_sig_err = S_OK;
     std::uint64_t final_fv = 0u;
 
     m_eval_params.Reset();
@@ -2378,7 +2838,26 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
         XEFG_NGX_SET_FAST(m_eval_params, "FrameInterpolation.InterpolationTime",
                           static_cast<float>(i) / static_cast<float>(N + 1u));
 
-        const NgxResult res = m_shared->ngx.EvaluateFeature(cl, m_ngx_handle, &m_eval_params, nullptr);
+        NgxResult res = kNgxResultFail;
+        bool eval_faulted = false;
+        {
+            std::lock_guard<std::mutex> nlk(m_shared->ngx_api_mtx);
+            if (m_shared->ngx_ready.load(std::memory_order_acquire) &&
+                m_shared->ngx.initialized &&
+                m_shared->ngx.EvaluateFeature &&
+                m_ngx_handle &&
+                m_ngx_handle_epoch == m_shared->ngx_epoch.load(std::memory_order_acquire))
+            {
+                res = ngx_evaluate_feature_safe(
+                    m_shared->ngx.EvaluateFeature, cl, m_ngx_handle, &m_eval_params, &eval_faulted);
+            }
+        }
+        if (eval_faulted)
+        {
+            res = kNgxResultFail;
+            XEFG_LOG_ERR("xefg EvaluateFeature SEH faulted frame=%llu idx=%u/%u",
+                         static_cast<unsigned long long>(m_frames_evaluated), i, N);
+        }
         if (m_frames_evaluated == 0u && i == 1u && m_device)
         {
             const HRESULT rem = m_device->GetDeviceRemovedReason();
@@ -2438,6 +2917,8 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
 
         if (FAILED(sig_hr))
         {
+            any_eval_exec_untracked = true;
+            eval_sig_err = sig_hr;
             eval_all_ok = false;
             break;
         }
@@ -2447,10 +2928,25 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
         final_fv = fv;
     }
 
-    // 异常分支屏障成对兜底：若已将调用方资源转入 COMMON 但未完成配对恢复，立刻补发恢复屏障。
+    if (any_eval_exec_untracked)
+    {
+        // ExecuteCommandLists 已提交但 Signal 失败：严禁 Reset 在飞分配器，保留输入引用并直接返回设备异常。
+        slot.last_fence_val = final_fv;
+        slot.retained_inputs[0] = snap.depth.resource;
+        slot.retained_inputs[1] = snap.mvecs.resource;
+        slot.retained_inputs[2] = snap.hudless.resource;
+        snap_guard.owned = false;
+        XEFG_LOG_ERR("xefg eval Signal failed hr=0x%08lX after ExecuteCommandLists; skipping unsafe allocator reset",
+                     static_cast<unsigned long>(eval_sig_err));
+        return FAILED(eval_sig_err) ? eval_sig_err : DXGI_ERROR_DEVICE_REMOVED;
+    }
+
+    // 异常分支屏障成对兜底：若已将调用方资源转入 COMMON 但未完成配对恢复，
+    // 仅在 final_fv 有效且 GPU 已完成时才复用 slot.alloc[0] 补发恢复屏障。
     if (eval_pre_transitioned && !eval_post_transitioned && tagged_barrier_count > 0u)
     {
-        if (final_fv == 0u || WaitForFence(m_eval_fence, m_eval_fence_event, final_fv))
+        if (!any_eval_exec_untracked && final_fv > 0u &&
+            WaitForFence(m_eval_fence, m_eval_fence_event, final_fv))
         {
             ID3D12CommandAllocator *r_alloc = slot.alloc[0];
             ID3D12GraphicsCommandList *r_cl = slot.list[0];
@@ -2483,36 +2979,58 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
         }
     }
 
-    if (direct_bridge_pre_ok && tagged_barrier_count > 0u && EnsureStateBridgeResources())
+    if (direct_bridge_pre_ok && tagged_barrier_count > 0u)
     {
-        const UINT b_idx = (m_bridge_cmd_cursor++) % kBridgeCmdCount;
-        const bool bridge_ready =
-            (m_bridge_alloc_fence[b_idx] == 0u) ||
-            WaitForFence(m_d2c_fence, m_d2c_fence_event, m_bridge_alloc_fence[b_idx]);
-        if (bridge_ready)
+        bool post_bridge_ok = false;
+        HRESULT post_sig_hr = S_OK;
+        if (EnsureStateBridgeResources())
         {
-            ID3D12CommandAllocator *p_alloc = m_bridge_alloc[b_idx];
-            ID3D12GraphicsCommandList *p_cl = m_bridge_list[b_idx];
-            if (SUCCEEDED(p_alloc->Reset()) && SUCCEEDED(p_cl->Reset(p_alloc, nullptr)))
+            const UINT b_idx = (m_bridge_cmd_cursor++) % kBridgeCmdCount;
+            const bool bridge_ready =
+                (m_bridge_alloc_fence[b_idx] == 0u) ||
+                WaitForFence(m_d2c_fence, m_d2c_fence_event, m_bridge_alloc_fence[b_idx]);
+            if (bridge_ready)
             {
-                D3D12_RESOURCE_BARRIER post[4] {};
-                for (std::uint32_t b = 0; b < tagged_barrier_count; ++b)
-                    post[b] = make_transition(tagged_barriers[b].res, D3D12_RESOURCE_STATE_COMMON, tagged_barriers[b].orig_state);
-                p_cl->ResourceBarrier(tagged_barrier_count, post);
-                if (SUCCEEDED(p_cl->Close()))
+                ID3D12CommandAllocator *p_alloc = m_bridge_alloc[b_idx];
+                ID3D12GraphicsCommandList *p_cl = m_bridge_list[b_idx];
+                if (SUCCEEDED(p_alloc->Reset()) && SUCCEEDED(p_cl->Reset(p_alloc, nullptr)))
                 {
-                    std::lock_guard<std::mutex> qlk(m_queue_mtx);
-                    if (final_fv > 0u)
-                        m_cmd_queue->Wait(m_eval_fence, final_fv);
-                    ID3D12CommandList *pl[] = { p_cl };
-                    m_cmd_queue->ExecuteCommandLists(1, pl);
-                    const std::uint64_t next_dv = m_d2c_fence_val + 1u;
-                    if (SUCCEEDED(m_cmd_queue->Signal(m_d2c_fence, next_dv)))
+                    D3D12_RESOURCE_BARRIER post[4] {};
+                    for (std::uint32_t b = 0; b < tagged_barrier_count; ++b)
+                        post[b] = make_transition(tagged_barriers[b].res, D3D12_RESOURCE_STATE_COMMON, tagged_barriers[b].orig_state);
+                    p_cl->ResourceBarrier(tagged_barrier_count, post);
+                    if (SUCCEEDED(p_cl->Close()))
                     {
-                        m_d2c_fence_val = next_dv;
-                        m_bridge_alloc_fence[b_idx] = next_dv;
+                        std::lock_guard<std::mutex> qlk(m_queue_mtx);
+                        if (final_fv > 0u)
+                            m_cmd_queue->Wait(m_eval_fence, final_fv);
+                        ID3D12CommandList *pl[] = { p_cl };
+                        m_cmd_queue->ExecuteCommandLists(1, pl);
+                        const std::uint64_t next_dv = m_d2c_fence_val + 1u;
+                        post_sig_hr = m_cmd_queue->Signal(m_d2c_fence, next_dv);
+                        if (SUCCEEDED(post_sig_hr))
+                        {
+                            m_d2c_fence_val = next_dv;
+                            m_bridge_alloc_fence[b_idx] = next_dv;
+                            slot.input_copy_fence_val = next_dv;
+                            post_bridge_ok = true;
+                        }
                     }
                 }
+            }
+        }
+        if (!post_bridge_ok)
+        {
+            XEFG_LOG_WARN("xefg direct_state_bridge post-restore barrier failed sig_hr=0x%08lX",
+                          static_cast<unsigned long>(post_sig_hr));
+            if (FAILED(post_sig_hr))
+            {
+                slot.last_fence_val = final_fv;
+                slot.retained_inputs[0] = snap.depth.resource;
+                slot.retained_inputs[1] = snap.mvecs.resource;
+                slot.retained_inputs[2] = snap.hudless.resource;
+                snap_guard.owned = false;
+                return post_sig_hr;
             }
         }
     }
@@ -2521,8 +3039,9 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
     pkt.final_fence_val = final_fv;
     pkt.num_generated = (eval_all_ok && final_fv > 0u && m_frames_evaluated > 0u && !is_reset) ? N : 0u;
 
-    // 将当帧已 AddRef 的输入资源移交给 slot 持有，直至该槽下次复用且 eval fence 完成后才 Release。
-    if (final_fv > 0u)
+    // 只要 eval 队列或 m_cmd_queue（快照拷贝/状态桥接）已提交对源输入纹理的引用，就移交给 slot 持留，
+    // 直至下次槽复用等完 last_fence_val 与 input_copy_fence_val 后才统一 Release。
+    if (final_fv > 0u || slot.input_copy_fence_val > 0u)
     {
         slot.retained_inputs[0] = snap.depth.resource;
         slot.retained_inputs[1] = snap.mvecs.resource;
@@ -2533,7 +3052,8 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
     if (!eval_all_ok && m_frames_evaluated == 0u && m_use_async_compute &&
         (!m_device || SUCCEEDED(m_device->GetDeviceRemovedReason())))
     {
-        FallbackEvalQueueToDirect("first_EvaluateFeature_failed");
+        if (!FallbackEvalQueueToDirect("first_EvaluateFeature_failed"))
+            return DXGI_ERROR_DEVICE_HUNG;
         const HRESULT hr = CopyAndPresentSync(cur_bb, cur_bb_idx, SyncInterval, Flags);
         m_virtual_idx = (m_virtual_idx + 1u) % m_virtual_count;
         WaitVirtualBackBufferReady(m_virtual_idx);
@@ -2544,10 +3064,14 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
     // 直接走带 d2c 同步的同步回退路径呈递真实帧。
     if (final_fv == 0u)
     {
-        DrainPresentThread();
+        if (!DrainPresentThread())
+            return DXGI_ERROR_DEVICE_HUNG;
         if (m_shared)
         {
-            m_shared->last_inputs_fence_value.store(0u, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> slk(m_shared->state_mtx);
+                m_shared->last_inputs_fence_value.store(0u, std::memory_order_release);
+            }
             m_shared->fg_active.store(false, std::memory_order_relaxed);
             m_shared->active_multiplier.store(1u, std::memory_order_relaxed);
         }
@@ -2584,6 +3108,8 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
 
     if (!use_worker_thread)
     {
+        if (!DrainPresentThread())
+            return DXGI_ERROR_DEVICE_HUNG;
         const HRESULT hr = PresentPacketSyncInline(pkt);
         m_virtual_idx = (m_virtual_idx + 1u) % m_virtual_count;
         WaitVirtualBackBufferReady(m_virtual_idx);
@@ -2610,11 +3136,19 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
         if (m_virtual_busy[m_virtual_idx] || m_pkt_count > 1u)
         {
             ++m_done_waiters;
-            m_done_cv.wait(lk, [&]() {
-                return (!m_virtual_busy[m_virtual_idx] && m_pkt_count <= 1u) ||
-                       !m_worker_running || m_worker_stop;
-            });
+            const bool bb_ready = m_done_cv.wait_for(
+                lk, std::chrono::milliseconds(2000),
+                [&]() {
+                    return (!m_virtual_busy[m_virtual_idx] && m_pkt_count <= 1u) ||
+                           !m_worker_running || m_worker_stop ||
+                           m_shutting_down_proxy.load(std::memory_order_acquire);
+                });
             --m_done_waiters;
+            if (!bb_ready || m_virtual_busy[m_virtual_idx])
+            {
+                XEFG_LOG_WARN("xefg PresentImpl wait virtual_bb %u timed out or shutting down", m_virtual_idx);
+                return m_shutting_down_proxy.load(std::memory_order_acquire) ? S_OK : DXGI_ERROR_DEVICE_HUNG;
+            }
         }
         next_virt_copy_fv = m_virtual_copy_fence[m_virtual_idx];
     }
@@ -2657,7 +3191,31 @@ ULONG STDMETHODCALLTYPE XeFgSwapChainProxy::Release()
 {
     const ULONG r = m_ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (r == 0)
-        delete this;
+    {
+        m_shutting_down_proxy.store(true, std::memory_order_release);
+        const bool detaching = m_shared && m_shared->process_detaching.load(std::memory_order_acquire);
+        if (m_shared)
+        {
+            if (!detaching)
+            {
+                if (m_shared->unregister_proxy_fn)
+                    m_shared->unregister_proxy_fn(static_cast<IDXGISwapChain4 *>(this));
+                std::lock_guard<std::mutex> lk(m_shared->state_mtx);
+                if (m_shared->active_swapchain == this)
+                    m_shared->active_swapchain = nullptr;
+                m_shared->last_inputs_fence_value.store(0u, std::memory_order_release);
+            }
+            else
+            {
+                m_shared->last_inputs_fence_value.store(0u, std::memory_order_release);
+            }
+        }
+        // 先尝试停机后台线程；只有 m_alive_count 归零（外部引用与后台线程保活均已释放）才 delete this，
+        // 即使 StopPresentThread(2000ms) 超时也绝不让后台线程访问已析构对象。
+        StopPresentThread();
+        if (m_alive_count.fetch_sub(1u, std::memory_order_acq_rel) == 1u)
+            delete this;
+    }
     return r;
 }
 
@@ -2692,8 +3250,8 @@ HRESULT STDMETHODCALLTYPE XeFgSwapChainProxy::GetBuffer(UINT Buffer, REFIID riid
 HRESULT STDMETHODCALLTYPE XeFgSwapChainProxy::SetFullscreenState(BOOL Fullscreen, IDXGIOutput *pTarget)
 {
     std::lock_guard<std::mutex> elk(m_eval_mtx);
-    DrainPresentThread();
-    WaitGpuIdle();
+    if (!DrainPresentThread() || !WaitGpuIdle())
+        return DXGI_ERROR_DEVICE_HUNG;
     ClearSharedInputs();
     const HRESULT hr = m_real_swapchain->SetFullscreenState(Fullscreen, pTarget);
     if (SUCCEEDED(hr))
@@ -2706,7 +3264,13 @@ HRESULT STDMETHODCALLTYPE XeFgSwapChainProxy::SetFullscreenState(BOOL Fullscreen
     return hr;
 }
 
-HRESULT STDMETHODCALLTYPE XeFgSwapChainProxy::GetFullscreenState(BOOL *pFullscreen, IDXGIOutput **ppTarget) { return m_real_swapchain->GetFullscreenState(pFullscreen, ppTarget); }
+HRESULT STDMETHODCALLTYPE XeFgSwapChainProxy::GetFullscreenState(BOOL *pFullscreen, IDXGIOutput **ppTarget)
+{
+    const HRESULT hr = m_real_swapchain->GetFullscreenState(pFullscreen, ppTarget);
+    if (SUCCEEDED(hr) && pFullscreen)
+        m_is_fullscreen.store(*pFullscreen != FALSE, std::memory_order_release);
+    return hr;
+}
 
 HRESULT STDMETHODCALLTYPE XeFgSwapChainProxy::GetDesc(DXGI_SWAP_CHAIN_DESC *pDesc)
 {
@@ -2722,8 +3286,8 @@ HRESULT STDMETHODCALLTYPE XeFgSwapChainProxy::ResizeBuffers(
     std::lock_guard<std::mutex> elk(m_eval_mtx);
     XEFG_LOG_INFO("xefg ResizeBuffers req bufs=%u %ux%u fmt=%u flags=0x%X",
                   BufferCount, Width, Height, static_cast<std::uint32_t>(NewFormat), SwapChainFlags);
-    DrainPresentThread();
-    WaitGpuIdle();
+    if (!DrainPresentThread() || !WaitGpuIdle())
+        return DXGI_ERROR_DEVICE_HUNG;
     ClearSharedInputs();
     DestroyNgxFeature();
     DestroyEvalSlots();
@@ -2769,7 +3333,18 @@ HRESULT STDMETHODCALLTYPE XeFgSwapChainProxy::ResizeBuffers(
     }
     else
     {
-        XEFG_LOG_ERR("xefg ResizeBuffers failed hr=0x%08lX", static_cast<unsigned long>(hr));
+        XEFG_LOG_ERR("xefg ResizeBuffers failed hr=0x%08lX; attempting buffer recovery",
+                     static_cast<unsigned long>(hr));
+        if (SUCCEEDED(m_real_swapchain->GetDesc1(&m_desc)))
+        {
+            m_width = m_desc.Width;
+            m_height = m_desc.Height;
+            m_format = strip_srgb(m_desc.Format);
+            m_allow_tearing = (m_desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0;
+            RefreshFullscreenState();
+            CacheRealBackBuffers();
+            m_virtual_initialized = CreateVirtualBackBuffers();
+        }
     }
     return hr;
 }
@@ -2827,8 +3402,8 @@ HRESULT STDMETHODCALLTYPE XeFgSwapChainProxy::SetColorSpace1(DXGI_COLOR_SPACE_TY
 {
     std::lock_guard<std::mutex> elk(m_eval_mtx);
     XEFG_LOG_INFO("xefg SetColorSpace1 cs=%u", static_cast<std::uint32_t>(ColorSpace));
-    DrainPresentThread();
-    WaitGpuIdle();
+    if (!DrainPresentThread() || !WaitGpuIdle())
+        return DXGI_ERROR_DEVICE_HUNG;
     const HRESULT hr = m_real_swapchain->SetColorSpace1(ColorSpace);
     if (SUCCEEDED(hr))
         m_reset_next_frame = true;
@@ -2842,8 +3417,8 @@ HRESULT STDMETHODCALLTYPE XeFgSwapChainProxy::ResizeBuffers1(
     std::lock_guard<std::mutex> elk(m_eval_mtx);
     XEFG_LOG_INFO("xefg ResizeBuffers1 req bufs=%u %ux%u fmt=%u flags=0x%X",
                   BufferCount, Width, Height, static_cast<std::uint32_t>(Format), SwapChainFlags);
-    DrainPresentThread();
-    WaitGpuIdle();
+    if (!DrainPresentThread() || !WaitGpuIdle())
+        return DXGI_ERROR_DEVICE_HUNG;
     ClearSharedInputs();
     DestroyNgxFeature();
     DestroyEvalSlots();
@@ -2917,7 +3492,18 @@ HRESULT STDMETHODCALLTYPE XeFgSwapChainProxy::ResizeBuffers1(
     }
     else
     {
-        XEFG_LOG_ERR("xefg ResizeBuffers1 failed hr=0x%08lX", static_cast<unsigned long>(hr));
+        XEFG_LOG_ERR("xefg ResizeBuffers1 failed hr=0x%08lX; attempting buffer recovery",
+                     static_cast<unsigned long>(hr));
+        if (SUCCEEDED(m_real_swapchain->GetDesc1(&m_desc)))
+        {
+            m_width = m_desc.Width;
+            m_height = m_desc.Height;
+            m_format = strip_srgb(m_desc.Format);
+            m_allow_tearing = (m_desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0;
+            RefreshFullscreenState();
+            CacheRealBackBuffers();
+            m_virtual_initialized = CreateVirtualBackBuffers();
+        }
     }
     return hr;
 }
@@ -2930,8 +3516,8 @@ HRESULT STDMETHODCALLTYPE XeFgSwapChainProxy::SetHDRMetaData(DXGI_HDR_METADATA_T
     if (m_real_swapchain4)
     {
         std::lock_guard<std::mutex> elk(m_eval_mtx);
-        DrainPresentThread();
-        WaitGpuIdle();
+        if (!DrainPresentThread() || !WaitGpuIdle())
+            return DXGI_ERROR_DEVICE_HUNG;
         return m_real_swapchain4->SetHDRMetaData(Type, Size, pMetaData);
     }
     return E_NOINTERFACE;

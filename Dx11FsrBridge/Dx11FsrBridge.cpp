@@ -39,6 +39,9 @@
 // 运行期 ngx_dlssg::* 调用点均在 DX11FSRBRIDGE_ENABLE_NGX && DX11FSRBRIDGE_ENABLE_DLSSG 内。
 #include "NgxDlssG.h"
 #include "XeFg/XeFgConfig.h"
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+#include "XeFg/XeFgNative.h"
+#endif
 #include "FbInputDump.h"
 #include "NameplateOverlay.h"
 // 2026-12-25（Feat OSD v2）：基于 Dear ImGui 的轻量化内置 OSD 叠加层与 FPS 浮窗。
@@ -7058,7 +7061,9 @@ ngx_reflex::ConflictProbe optiscaler_reflex_conflict_probe()
         GetModuleHandleW(L"sl.dlss_g.dll") != nullptr ||
         GetModuleHandleW(L"sl.reflex.dll") != nullptr;
 #if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
-    if (ngx_dlssg::is_xefg_mode())
+    // 仅在原生 XeFG 实际建链并存在存活交换链代理时才阻断 NgxReflex 武装，
+    // 避免 XeFG 建链失败回落 FFX FG 时并发线程误锁存 g_yielded。
+    if (ngx_dlssg::is_xefg_mode() && xefg_native::is_swapchain_active())
         probe.streamline_present = true;
 #endif
     return probe;
@@ -13687,9 +13692,10 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                     return ngx_dlssg::query_inputs_completion_fence(out_fence, out_value);
                 };
 
-                // 2026-12-29（Reflex 退让时序修复）：在 sl_set_d3d_device() -> nv_reflex.init() 激活前
-                // 先通知桥侧 NgxReflex 退让，避免后续 on_swapchain_created 下发 enable=0 覆盖新低延迟态。
-                if (fg_wants_xefg())
+                // 2026-12-29（Reflex 退让时序修复）：仅当桥侧 NgxReflex 已在先前交换链上武装时提前退让，
+                // 避免覆盖后续 nv_reflex.init() 激活的低延迟态；未武装时由 optiscaler_reflex_conflict_probe()
+                // 阻断武装，从而在 XeFG 建链失败回落 FFX FG 时不误伤回落后的 Reflex。
+                if (fg_wants_xefg() && ngx_reflex::is_armed())
                     ngx_reflex::set_yielded();
 
                 d3d12_proxy::CreateResult res {};
@@ -15162,6 +15168,7 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
             ngx12::detach_on_process_exit();
 #endif
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+            xefg_native::detach_on_process_exit();
             ngx_dlssg::shutdown();
 #endif
             volumetric_cloud_unlock::uninstall();

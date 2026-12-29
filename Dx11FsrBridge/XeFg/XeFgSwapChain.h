@@ -154,10 +154,15 @@ struct SharedNativeState
     std::atomic<std::uint32_t> gpu_vendor_id { 0u };
 
     std::mutex state_mtx;
+    std::mutex ngx_api_mtx; // 保护 CreateFeature / ReleaseFeature / Shutdown1 / 模块句柄并发访问
     DlssgRuntimeOptions dlssg_opts {};
     FrameInputSnapshot current_inputs {};
     XeFgSwapChainProxy *active_swapchain = nullptr;
 
+    std::atomic<bool> ngx_ready { false };           // 设备切换/关停前先关闭此门控阻断并发重建 feature
+    std::atomic<std::uint64_t> ngx_epoch { 0u };     // NGX 初始化/关停代次，防止跨设备误调 EvaluateFeature/ReleaseFeature
+    std::atomic<std::uint32_t> live_proxy_count { 0u }; // 含析构阶段在内的存活代理计数，防并发 FreeLibrary AV
+    std::atomic<std::uint32_t> get_state_in_flight { 0u }; // impl_dlssg_get_state 活跃读者计数（Dekker seq_cst）
     std::atomic<std::uint32_t> active_multiplier { 1u };
     std::atomic<bool> fg_active { false };
     std::atomic<bool> shutting_down { false };
@@ -168,9 +173,12 @@ struct SharedNativeState
     std::atomic<std::uint32_t> reflex_frame_limit_us { 0u };
 
     void (*unregister_proxy_fn)(void *) = nullptr;
-    // 持久 AddRef 持有最新有效 inputs_completion_fence（m_d2c_fence 与 m_eval_fence），
-    // 直至 sl_shutdown()/设备切换时统一释放，确保 D3D12SwapChainProxy 并发 QI 绝不发生 UAF。
+    // 持久 AddRef 持有最新有效 inputs_completion_fence（m_d2c_fence 与 m_eval_fence）及已换下的旧围栏，
+    // 直至全部代理销毁且 get_state_in_flight 排空后统一释放，杜绝并发读取裸指针 UAF。
+    static constexpr std::uint32_t kMaxRetiredFenceRefs = 64u;
     ID3D12Fence *inputs_fence_refs[2] {};
+    ID3D12Fence *retired_fence_refs[kMaxRetiredFenceRefs] {};
+    std::uint32_t retired_fence_count = 0u;
     std::atomic<ID3D12Fence *> inputs_completion_fence { nullptr };
     std::atomic<std::uint64_t> last_inputs_fence_value { 0u };
 };
@@ -188,7 +196,8 @@ public:
     ~XeFgSwapChainProxy();
 
     bool InitializeResources();
-    void ShutdownAndDrain();
+    bool DrainAndStop(bool permanent_shutdown);
+    bool ShutdownAndDrain();
     void ReleaseNgxResources();
     bool TryAddRef() noexcept;
 
@@ -284,6 +293,8 @@ private:
     };
 
     HRESULT PresentImpl(UINT SyncInterval, UINT Flags);
+    HRESULT PresentRealWithTearingFallback(UINT sync_interval, UINT flags, bool auto_attach_tearing) noexcept;
+    void UpdateLastPresentHr(HRESULT hr) noexcept;
     HRESULT CopyAndPresentSync(ID3D12Resource *src_bb, std::uint32_t cur_bb_idx, UINT SyncInterval, UINT Flags);
     HRESULT PresentPacketSyncInline(const PresentPacket &pkt);
     void WaitVirtualBackBufferFence(std::uint64_t copy_fv);
@@ -315,9 +326,9 @@ private:
     bool FallbackEvalQueueToDirect(const char *reason);
 
     bool EnsurePresentThread();
-    void StopPresentThread();
-    void DrainPresentThread();
-    void WaitGpuIdle();
+    bool StopPresentThread();
+    bool DrainPresentThread();
+    bool WaitGpuIdle();
     static unsigned __stdcall PresentThreadEntry(void *arg) noexcept;
     void PresentThreadMain();
 
@@ -329,6 +340,8 @@ private:
     bool WaitForFence(ID3D12Fence *fence, HANDLE evt, std::uint64_t value);
 
     std::atomic<ULONG> m_ref_count { 1 };
+    std::atomic<std::uint32_t> m_alive_count { 1u }; // COM 外侧 + 后台线程联合保活计数，确保离开 PresentThreadMain 前不析构 this
+    std::atomic<bool> m_shutting_down_proxy { false };
     SharedNativeState *m_shared = nullptr;
     IDXGISwapChain3 *m_real_swapchain = nullptr;
     IDXGISwapChain4 *m_real_swapchain4 = nullptr;
@@ -388,6 +401,7 @@ private:
     SimpleNgxParameter m_eval_params;
 
     NgxHandle *m_ngx_handle = nullptr;
+    std::uint64_t m_ngx_handle_epoch = 0u;
     std::uint32_t m_ngx_width = 0u;
     std::uint32_t m_ngx_height = 0u;
     DXGI_FORMAT m_ngx_format = DXGI_FORMAT_UNKNOWN;
@@ -434,6 +448,7 @@ private:
     bool m_worker_busy = false;
     std::uint32_t m_done_waiters = 0u;
     HANDLE m_worker_handle = nullptr;
+    std::uint32_t m_worker_thread_id = 0u;
 };
 
 } // namespace xefg_native

@@ -65,8 +65,8 @@ void test_config_parsing()
     CHECK(parse_model_string(L"17", model) && model == "17");
     CHECK(parse_model_string(L"16", model) && model == "16");
     CHECK(parse_model_string(L"15", model) && model == "15");
-    CHECK(!parse_model_string(L"19", model));
-    CHECK(!parse_model_string(L"abc", model));
+    CHECK(!parse_model_string(L"19", model) && model == "15");  // 非法输入不得破坏原 out 值
+    CHECK(!parse_model_string(L"abc", model) && model == "15");
 
     // XeFgSharp 默认开启（1），与 dlssg-to-xefg 内置 Sharp blend 一致
     const Config default_cfg {};
@@ -108,7 +108,7 @@ void test_gpu_classification()
         const GpuInfo g = classify_gpu(0x1002u, 0x67DFu, "Radeon RX 580 Series", BackendMode::Auto);
         CHECK(g.selected_mode == BackendMode::Auto);
     }
-    // 老款 GCN 1.0 Radeon HD 7900 / TeraScale HD 6950 不得误识别为 RDNA3 WMMA 或 RDNA2 DP4a
+    // 老款 GCN 1.0 Radeon HD 7900 / HD 7600M / TeraScale HD 6950 / Polaris RX 640 不得误识别为 RDNA3/RDNA2
     {
         const GpuInfo g = classify_gpu(0x1002u, 0x6798u, "AMD Radeon HD 7900 Series", BackendMode::Auto);
         CHECK(g.selected_mode == BackendMode::Auto);
@@ -117,6 +117,23 @@ void test_gpu_classification()
         CHECK(g_hd6.selected_mode == BackendMode::Auto);
         const GpuInfo g_hd6_noid = classify_gpu(0x1002u, 0u, "AMD Radeon HD 6950", BackendMode::Auto);
         CHECK(g_hd6_noid.selected_mode == BackendMode::Auto);
+        const GpuInfo g_hd7600m = classify_gpu(0x1002u, 0x6840u, "AMD Radeon HD 7600M Series", BackendMode::Auto);
+        CHECK(g_hd7600m.selected_mode == BackendMode::Auto && g_hd7600m.auto_wmma_layout.empty());
+        const GpuInfo g_hd7600m_noid = classify_gpu(0x1002u, 0u, "AMD Radeon HD 7600M Series", BackendMode::Auto);
+        CHECK(g_hd7600m_noid.selected_mode == BackendMode::Auto && g_hd7600m_noid.auto_wmma_layout.empty());
+        const GpuInfo g_rx640 = classify_gpu(0x1002u, 0x6987u, "AMD Radeon RX 640", BackendMode::Auto);
+        CHECK(g_rx640.selected_mode == BackendMode::Auto);
+        const GpuInfo g_rx640_noid = classify_gpu(0x1002u, 0u, "AMD Radeon RX 640", BackendMode::Auto);
+        CHECK(g_rx640_noid.selected_mode == BackendMode::Auto);
+    }
+    // RDNA2 Granite Ridge (0x13C0) / Steam Deck OLED Sephiroth (0x1435) / RDNA3 RX 7600M XT (0x7480)
+    {
+        const GpuInfo g_granite = classify_gpu(0x1002u, 0x13C0u, "AMD Radeon(TM) Graphics", BackendMode::Auto);
+        CHECK(g_granite.selected_mode == BackendMode::Dp4aAmd && g_granite.auto_wmma_layout.empty());
+        const GpuInfo g_deck_oled = classify_gpu(0x1002u, 0x1435u, "AMD Custom GPU 0932", BackendMode::Auto);
+        CHECK(g_deck_oled.selected_mode == BackendMode::Dp4aAmd && g_deck_oled.auto_wmma_layout.empty());
+        const GpuInfo g_7600m_xt = classify_gpu(0x1002u, 0x7480u, "AMD Radeon RX 7600M XT", BackendMode::Auto);
+        CHECK(g_7600m_xt.selected_mode == BackendMode::WmmaAmd && g_7600m_xt.auto_wmma_layout == "rdna3");
     }
     // RDNA2 Mendocino / RDNA3.5 860M, 840M, Krackan Point
     {
@@ -152,6 +169,13 @@ void test_gpu_classification()
         CHECK(g_mx.selected_mode == BackendMode::Auto);
         const GpuInfo g_gt = classify_gpu(0x10DEu, 0x1D01u, "NVIDIA GeForce GT 1030", BackendMode::Auto);
         CHECK(g_gt.selected_mode == BackendMode::Auto);
+        // "Adapter" 不得因历史 "ada" 子串误判为 Ada 架构；明确 "Ada Generation" 应命中 CudaNvidia
+        const GpuInfo g_grid_adapter =
+            classify_gpu(0x10DEu, 0x1234u, "NVIDIA GRID Virtual Display Adapter", BackendMode::Auto);
+        CHECK(g_grid_adapter.selected_mode == BackendMode::Auto);
+        const GpuInfo g_rtx6000_ada =
+            classify_gpu(0x10DEu, 0x26B1u, "NVIDIA RTX 6000 Ada Generation", BackendMode::Auto);
+        CHECK(g_rtx6000_ada.selected_mode == BackendMode::CudaNvidia);
     }
     // Intel Arc -> Auto
     {
@@ -286,6 +310,64 @@ void test_ngx_parameter_table()
     CHECK(p->Get("Key.0", &u32) == kNgxResultFail);
     p->Set("Key.AfterHardClear", 1234u);
     CHECK(p->Get("Key.AfterHardClear", &u32) == kNgxResultSuccess && u32 == 1234u);
+
+    // >128 键满表安全不崩溃 + 已存在键可覆写 + Reset() 恢复可用 + 低负载代标号递增隔离
+    {
+        SimpleNgxParameter full_table;
+        NgxParameter *fp = &full_table;
+        for (unsigned int i = 0; i < 160u; ++i)
+        {
+            char key[32] {};
+            std::snprintf(key, sizeof(key), "FullKey.%u", i);
+            fp->Set(key, 1000u + i);
+        }
+        // 前 128 槽全部可安全读出，超限键 [128..159] 不崩溃且返回 Fail
+        for (unsigned int i = 0; i < SimpleNgxParameter::kTableSize; ++i)
+        {
+            char key[32] {};
+            std::snprintf(key, sizeof(key), "FullKey.%u", i);
+            CHECK(fp->Get(key, &u32) == kNgxResultSuccess && u32 == 1000u + i);
+        }
+        for (unsigned int i = SimpleNgxParameter::kTableSize; i < 160u; ++i)
+        {
+            char key[32] {};
+            std::snprintf(key, sizeof(key), "FullKey.%u", i);
+            CHECK(fp->Get(key, &u32) == kNgxResultFail);
+        }
+        // 满表状态下覆写已有键仍成功
+        fp->Set("FullKey.0", 9999u);
+        CHECK(fp->Get("FullKey.0", &u32) == kNgxResultSuccess && u32 == 9999u);
+
+        // Reset() 触发 HardClear 后满表恢复可用，原先溢出键可正常写入并读出
+        fp->Reset();
+        CHECK(fp->Get("FullKey.0", &u32) == kNgxResultFail);
+        CHECK(fp->Get("FullKey.127", &u32) == kNgxResultFail);
+        fp->Set("FullKey.128", 4242u);
+        fp->Set("FullKey.159", 5353u);
+        CHECK(fp->Get("FullKey.128", &u32) == kNgxResultSuccess && u32 == 4242u);
+        CHECK(fp->Get("FullKey.159", &u32) == kNgxResultSuccess && u32 == 5353u);
+
+        // 低负载（occupied < 80）连续多代 Reset()：代标号递增隔离旧代键，且同键可跨代原地复用
+        fp->Reset();
+        for (unsigned int gen = 1u; gen <= 5u; ++gen)
+        {
+            char prev_only_key[32] {};
+            std::snprintf(prev_only_key, sizeof(prev_only_key), "GenOnly.%u", gen - 1u);
+            if (gen > 1u)
+                CHECK(fp->Get(prev_only_key, &u32) == kNgxResultFail);
+
+            char cur_only_key[32] {};
+            std::snprintf(cur_only_key, sizeof(cur_only_key), "GenOnly.%u", gen);
+            fp->Set("GenShared", gen * 100u);
+            fp->Set(cur_only_key, gen * 10u);
+            CHECK(fp->Get("GenShared", &u32) == kNgxResultSuccess && u32 == gen * 100u);
+            CHECK(fp->Get(cur_only_key, &u32) == kNgxResultSuccess && u32 == gen * 10u);
+
+            fp->Reset();
+            CHECK(fp->Get("GenShared", &u32) == kNgxResultFail);
+            CHECK(fp->Get(cur_only_key, &u32) == kNgxResultFail);
+        }
+    }
 }
 
 void test_low_latency_abi_layout()
