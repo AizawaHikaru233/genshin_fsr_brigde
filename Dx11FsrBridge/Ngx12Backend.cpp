@@ -923,6 +923,8 @@ struct RetiredPoolBundle
     NVSDK_NGX_Handle *feature = nullptr;
     PFN_NGX12_ReleaseFeature release_fn = nullptr;
     ComPtr<ID3D12Device> device;
+    // 对称缓存 D3D11 设备引用，供退休队列与 is_device_removed_locked() 保持一致的移除判定。
+    ComPtr<ID3D11Device> d11_device;
     ComPtr<ID3D12Fence> fence;
 
     ComPtr<ID3D12Resource> color_d12;
@@ -1701,6 +1703,7 @@ void release_retired_pool_bundle(RetiredPoolBundle &bundle) noexcept
 
     bundle.fence.Reset();
     bundle.device.Reset();
+    bundle.d11_device.Reset();
 }
 
 void detach_retired_pool_bundle(RetiredPoolBundle &bundle) noexcept
@@ -1708,6 +1711,7 @@ void detach_retired_pool_bundle(RetiredPoolBundle &bundle) noexcept
     bundle.feature = nullptr;
     bundle.release_fn = nullptr;
     bundle.device.Detach();
+    bundle.d11_device.Detach();
     bundle.fence.Detach();
 
     bundle.color_d12.Detach();
@@ -1761,7 +1765,8 @@ void reclaim_retired_generations_locked() noexcept
         [](const RetiredPoolBundle &bundle, std::uint64_t /*fence_id*/,
            std::uint64_t wait_value, bool has_valid_fence) -> FencePollResult
         {
-            if (bundle.device && FAILED(bundle.device->GetDeviceRemovedReason()))
+            if ((bundle.device && FAILED(bundle.device->GetDeviceRemovedReason())) ||
+                (bundle.d11_device && FAILED(bundle.d11_device->GetDeviceRemovedReason())))
                 return FencePollResult::DeviceRemoved;
             if (!has_valid_fence || !bundle.fence)
                 return FencePollResult::Pending;
@@ -1918,6 +1923,7 @@ RetireAction retire_active_generation_locked(const QueueDrainOutcome *known_outc
 
     // 排空未确证且设备未移除：严禁提前释放，挂入受限退休队列等待同围栏达标或设备移除。
     bundle.device = g_external_d12;
+    bundle.d11_device = g_d11_device;
     const bool has_valid_fence =
         (action == RetireAction::DeferWithFence && drain_fence && drain_fence_id != 0u);
     if (has_valid_fence)
@@ -2092,6 +2098,8 @@ void release_device_objects_locked()
                 g_slot_fence_events[i].exchange(nullptr, std::memory_order_acq_rel);
         if (!target_slot->device)
             target_slot->device = g_external_d12;
+        if (!target_slot->d11_device)
+            target_slot->d11_device = g_d11_device;
         g_d12_queue_id = 0u;
         g_internal_fence_id = 0u;
         g_d12_to_d11_fence_id = 0u;
@@ -3930,6 +3938,9 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
             // 设备切换：旧设备上的 D3D12 队列/围栏/共享池与 CS 对象全部失效，先整体释放。
             raw_dev->Release();
             release_device_objects_locked();
+            // 退出路径已触发 detach，避免继续调用 ctx->GetDevice()。
+            if (g_exiting.load(std::memory_order_acquire))
+                return false;
             raw_dev = nullptr;
             ctx->GetDevice(&raw_dev);
             if (raw_dev == nullptr)
@@ -4345,10 +4356,11 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
                 rd.MipLevels = 1;
                 rd.SampleDesc.Count = 1;
                 rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-                if (SUCCEEDED(g_external_d12->CreateQueryHeap(&qhd, IID_PPV_ARGS(&g_upscale_ts_heap))) &&
+                if (SUCCEEDED(g_external_d12->CreateQueryHeap(
+                        &qhd, IID_PPV_ARGS(g_upscale_ts_heap.ReleaseAndGetAddressOf()))) &&
                     SUCCEEDED(g_external_d12->CreateCommittedResource(
                         &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
-                        nullptr, IID_PPV_ARGS(&g_upscale_ts_readback))))
+                        nullptr, IID_PPV_ARGS(g_upscale_ts_readback.ReleaseAndGetAddressOf()))))
                 {
                     g_upscale_ts_freq = freq;
                 }

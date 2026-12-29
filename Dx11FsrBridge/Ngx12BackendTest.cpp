@@ -599,14 +599,22 @@ struct FakePoolBundle
     bool has_pool = false;
     bool has_device_objs = false;
     int event_handle_count = 0;
-    std::uint64_t bound_fence_id = 0;
     bool device_removed = false;
+    bool d11_device_removed = false;
 
     bool has_resources() const noexcept
     {
         return has_pool || has_device_objs || event_handle_count > 0;
     }
 };
+
+bool try_signal_fake_fence(FakeFence &f, std::uint64_t &val) noexcept
+{
+    if (f.fail_signal || f.removed)
+        return false;
+    ++val;
+    return true;
+}
 
 void release_fake_bundle(FakePoolBundle &b, FakeResourceCounters &c) noexcept
 {
@@ -628,7 +636,7 @@ FencePollResult poll_fake_bundle(const FakePoolBundle &b, const FakeFence *fence
                                  std::size_t fence_count, std::uint64_t fence_id,
                                  std::uint64_t wait_value, bool has_valid_fence) noexcept
 {
-    if (b.device_removed)
+    if (b.device_removed || b.d11_device_removed)
         return FencePollResult::DeviceRemoved;
     if (!has_valid_fence || fence_id == 0u)
         return FencePollResult::Pending;
@@ -721,7 +729,6 @@ static void test_retired_queue_idle_and_timeout_isolation()
         FakePoolBundle b {};
         b.tag = 10;
         b.has_pool = true;
-        b.bound_fence_id = 101u;
         const QueueDrainOutcome out { QueueDrainStatus::TimedOut, 10u, true };
         CHECK_EQ(decide_retire_action(out, false), RetireAction::DeferWithFence);
         CHECK(rq.enqueue(std::move(b), 1u, 101u, 10u, true));
@@ -767,11 +774,14 @@ static void test_retired_queue_signal_failed_and_pinned()
     // 场景 3A：Signal 失败但存在上一有效围栏 -> 不推进 internal_val，回退 DeferWithFence 并在达标后回收
     {
         std::uint64_t fake_internal_val = 5u;
+        FakeFence internal_fence { 300u, 5u, false, true };
         FakeFence fallback_fence { 301u, 6u, false, false };
-        const bool sig_ok = false;
-        if (sig_ok)
-            fake_internal_val = fake_internal_val + 1u;
+        CHECK(!try_signal_fake_fence(internal_fence, fake_internal_val));
         CHECK_EQ(fake_internal_val, 5u); // Signal 失败绝不推进
+
+        internal_fence.fail_signal = false;
+        CHECK(try_signal_fake_fence(internal_fence, fake_internal_val));
+        CHECK_EQ(fake_internal_val, 6u);
 
         const QueueDrainOutcome out { QueueDrainStatus::SignalFailed, 7u, true };
         CHECK_EQ(decide_retire_action(out, false), RetireAction::DeferWithFence);
@@ -801,6 +811,10 @@ static void test_retired_queue_signal_failed_and_pinned()
 
     // 场景 3B：Signal 失败且无有效围栏 -> DeferUntilDeviceLost 钉住阻塞所有队列新建，直至设备移除
     {
+        std::uint64_t fake_internal_val = 0u;
+        FakeFence internal_fence { 400u, 0u, false, true };
+        CHECK(!try_signal_fake_fence(internal_fence, fake_internal_val));
+        CHECK_EQ(fake_internal_val, 0u);
         FakeFence high_fence { 401u, 100000u, false, false };
         const QueueDrainOutcome out { QueueDrainStatus::SignalFailed, 0u, false };
         CHECK_EQ(decide_retire_action(out, false), RetireAction::DeferUntilDeviceLost);
@@ -935,6 +949,75 @@ static void test_retired_queue_device_removed_and_device_obj_handoff()
         FakePoolBundle *hit = rq.find_pending_for_queue(7u);
         CHECK(hit != nullptr);
         CHECK_EQ(hit->tag, 22);
+    }
+
+    // 场景 4D：仅 D3D11 设备移除（device_removed=false && d11_device_removed=true）时对称回收
+    {
+        // pending 槽：有效围栏未达标时保持 Pending，仅置 d11_device_removed 后精确单次回收
+        RetiredGenerationQueue<FakePoolBundle, 4u> rq_pending;
+        FakeFence pending_fence { 751u, 3u, false, false };
+        FakeResourceCounters c_pending {};
+        FakePoolBundle pending_bundle {};
+        pending_bundle.tag = 41;
+        pending_bundle.has_pool = true;
+        CHECK(rq_pending.enqueue(std::move(pending_bundle), 3u, 751u, 10u, true));
+        CHECK_EQ(rq_pending.reclaim(
+                     [&](const FakePoolBundle &item, std::uint64_t fid, std::uint64_t val,
+                         bool valid) {
+                         return poll_fake_bundle(item, &pending_fence, 1u, fid, val, valid);
+                     },
+                     [&](FakePoolBundle &item) { release_fake_bundle(item, c_pending); }),
+                 0u);
+        CHECK_EQ(c_pending.resource_releases, 0);
+        FakePoolBundle *p_slot = rq_pending.find_pending_for_queue(3u);
+        CHECK(p_slot != nullptr);
+        CHECK(!p_slot->device_removed);
+        p_slot->d11_device_removed = true;
+        CHECK_EQ(rq_pending.reclaim(
+                     [&](const FakePoolBundle &item, std::uint64_t fid, std::uint64_t val,
+                         bool valid) {
+                         return poll_fake_bundle(item, &pending_fence, 1u, fid, val, valid);
+                     },
+                     [&](FakePoolBundle &item) { release_fake_bundle(item, c_pending); }),
+                 1u);
+        CHECK_EQ(c_pending.resource_releases, 1);
+        CHECK(rq_pending.empty());
+
+        // pinned 槽：无有效围栏、挂有设备级对象与 4 个事件句柄，仅 D3D11 移除后精确单次回收
+        RetiredGenerationQueue<FakePoolBundle, 4u> rq_pinned;
+        FakeFence unused_fence { 752u, 9999u, false, false };
+        FakeResourceCounters c_pinned {};
+        FakePoolBundle pinned_bundle {};
+        pinned_bundle.tag = 42;
+        pinned_bundle.has_pool = true;
+        pinned_bundle.has_device_objs = true;
+        pinned_bundle.event_handle_count = 4;
+        CHECK(rq_pinned.enqueue(std::move(pinned_bundle), 4u, 0u, 0u, false));
+        CHECK_EQ(rq_pinned.reclaim(
+                     [&](const FakePoolBundle &item, std::uint64_t fid, std::uint64_t val,
+                         bool valid) {
+                         return poll_fake_bundle(item, &unused_fence, 1u, fid, val, valid);
+                     },
+                     [&](FakePoolBundle &item) { release_fake_bundle(item, c_pinned); }),
+                 0u);
+        CHECK_EQ(c_pinned.resource_releases, 0);
+        CHECK_EQ(c_pinned.device_obj_releases, 0);
+        CHECK_EQ(c_pinned.handle_closes, 0);
+        FakePoolBundle *pin_slot = rq_pinned.find_pending_for_queue(4u);
+        CHECK(pin_slot != nullptr);
+        CHECK(!pin_slot->device_removed);
+        pin_slot->d11_device_removed = true;
+        CHECK_EQ(rq_pinned.reclaim(
+                     [&](const FakePoolBundle &item, std::uint64_t fid, std::uint64_t val,
+                         bool valid) {
+                         return poll_fake_bundle(item, &unused_fence, 1u, fid, val, valid);
+                     },
+                     [&](FakePoolBundle &item) { release_fake_bundle(item, c_pinned); }),
+                 1u);
+        CHECK_EQ(c_pinned.resource_releases, 1);
+        CHECK_EQ(c_pinned.device_obj_releases, 1);
+        CHECK_EQ(c_pinned.handle_closes, 4);
+        CHECK(rq_pinned.empty());
     }
 }
 
