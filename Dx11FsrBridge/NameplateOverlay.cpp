@@ -90,6 +90,7 @@ struct OverlaySlot
     bool hires_cleared_this_frame = false;
     bool hires_used = false;    // 本帧 Pass2 是否实际写入 hires_texture
     // 2026-12-30（Issue #45）：本帧配对的像素 jitter 与对应 render 尺寸（分母始终用 render 尺寸）。
+    bool jitter_valid = false;
     float jitter_x = 0.0f;
     float jitter_y = 0.0f;
     std::uint32_t jitter_render_w = 0;
@@ -105,6 +106,7 @@ void reset_slot_state_locked(OverlaySlot &slot)
     slot.hires_cleared_this_frame = false;
     slot.hires_used = false;
     slot.key_color = nullptr;
+    slot.jitter_valid = false;
     slot.jitter_x = 0.0f;
     slot.jitter_y = 0.0f;
     slot.jitter_render_w = 0;
@@ -879,6 +881,7 @@ SlotAcquire acquire_slot_locked(ID3D11Device *device,
     if (out.need_clear)
     {
         // 2026-12-30（Issue #45）：新帧首次占用槽位时清除残留 jitter；put_back 复用时不进此分支。
+        slot.jitter_valid = false;
         slot.jitter_x = 0.0f;
         slot.jitter_y = 0.0f;
         slot.jitter_render_w = 0;
@@ -1363,7 +1366,7 @@ void put_back_token(ID3D11Texture2D *color_tex, std::uint32_t token)
         slot.in_flight = false;
         slot.cleared_this_frame = true; // 已经画过，不再清零
         slot.hires_cleared_this_frame = true;
-        // 2026-12-30（Issue #45）：刻意保留 jitter_x/y 与 jitter_render_w/h，供回退路径合成复用。
+        // 2026-12-31（Issue #45）：刻意保留 jitter_valid、jitter_x/y 与 jitter_render_w/h，供回退路径合成复用。
     }
 }
 
@@ -1383,6 +1386,7 @@ void set_token_jitter(std::uint32_t token,
     slot.jitter_y = jitter_y;
     slot.jitter_render_w = render_w;
     slot.jitter_render_h = render_h;
+    slot.jitter_valid = true;
 }
 
 static void composite_to_rtv_impl(ID3D11DeviceContext *context,
@@ -1405,6 +1409,7 @@ static void composite_to_rtv_impl(ID3D11DeviceContext *context,
     ComPtr<ID3D11ShaderResourceView> hires_srv;
     std::uint32_t render_w = 0, render_h = 0;
     std::uint32_t display_w = 0, display_h = 0;
+    bool slot_jitter_valid = false;
     float slot_jx = 0.0f;
     float slot_jy = 0.0f;
     std::uint32_t slot_jrw = 0;
@@ -1429,6 +1434,7 @@ static void composite_to_rtv_impl(ID3D11DeviceContext *context,
         render_h = slot.render_h;
         display_w = slot.display_w;
         display_h = slot.display_h;
+        slot_jitter_valid = slot.jitter_valid;
         slot_jx = slot.jitter_x;
         slot_jy = slot.jitter_y;
         slot_jrw = slot.jitter_render_w;
@@ -1472,7 +1478,9 @@ static void composite_to_rtv_impl(ID3D11DeviceContext *context,
     float dv = 0.0f;
     bool unjit_applied = false;
     // 2026-12-30（Issue #45）：实机 E2（4K 2x + HiRes，5 态符号对照）确认 +jitter/render_size 唯一完全静止。
-    if (jrw > 0 && jrh > 0 && std::isfinite(slot_jx) && std::isfinite(slot_jy))
+    // 2026-12-31（Issue #45）：仅当本槽位已通过 set_token_jitter 绑定有效 jitter 时才施加反偏移。
+    if (slot_jitter_valid && jrw > 0 && jrh > 0 &&
+        std::isfinite(slot_jx) && std::isfinite(slot_jy))
     {
         du = slot_jx / static_cast<float>(jrw);
         dv = slot_jy / static_cast<float>(jrh);

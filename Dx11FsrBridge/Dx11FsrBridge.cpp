@@ -9731,8 +9731,12 @@ bool try_fb_upscale_draw(
                     nameplate_overlay::poll_diag_toggle_hotkey();
 #endif
                     sdk_in.overlay_token = nameplate_overlay::take_pending_token(color_tex);
-                    // 2026-12-30（Issue #45）：把当前帧已映射的 render 像素 jitter 绑定到名牌分流槽位，供合成阶段反抖动。
-                    if (sdk_in.overlay_token != 0)
+                    // 2026-12-31（Issue #45）：仅当 TransparentJitterHook 实际强制透明队列抖动时才反偏移名牌；
+                    // 原版游戏默认 useJitteredProjectionMatrixForTransparentRendering=false（FbTransparentJitter=0 或装钩失败），
+                    // 此时名牌本身无抖动，若强行反偏移会反向注入抖动（上游 Issue #45 Test 2 实测证实）。
+                    if (sdk_in.overlay_token != 0 &&
+                        transparent_jitter::active() &&
+                        transparent_jitter::force_enabled())
                     {
                         nameplate_overlay::set_token_jitter(sdk_in.overlay_token,
                                                             sdk_in.jitter_x, sdk_in.jitter_y,
