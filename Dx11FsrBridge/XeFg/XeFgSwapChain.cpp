@@ -680,6 +680,7 @@ void XeFgSwapChainProxy::DestroyVirtualBackBuffers()
 
 void XeFgSwapChainProxy::ClearSharedInputs() noexcept
 {
+    m_input_banks.reset();
     if (!m_shared)
         return;
     ID3D12Resource *old_res[3] {};
@@ -697,6 +698,39 @@ void XeFgSwapChainProxy::ClearSharedInputs() noexcept
         if (r)
             r->Release();
     }
+}
+
+bool XeFgSwapChainProxy::FlushZeroCopyEvalFence() noexcept
+{
+    if (!m_input_banks.has_pending_zero_copy() || !m_eval_fence)
+    {
+        m_input_banks.reset();
+        return true;
+    }
+    const bool detaching = m_shared && m_shared->process_detaching.load(std::memory_order_acquire);
+    if (detaching)
+    {
+        m_input_banks.reset();
+        return false;
+    }
+    // 主线程（持 m_eval_mtx）专用 m_eval_fence_event 等待上一轮在飞零拷贝 eval 完成，
+    // 确保随后退化、排空或归零 last_inputs_fence_value 时外部覆写共享纹理绝无 WAR/RAW 竞态。
+    const std::uint64_t wait_fv = m_input_banks.last_submitted_eval_fv;
+    const bool ok = WaitForFence(m_eval_fence, m_eval_fence_event, wait_fv);
+    if (!ok)
+    {
+        const std::uint64_t comp = m_eval_fence->GetCompletedValue();
+        const HRESULT rem = m_device ? m_device->GetDeviceRemovedReason() : S_OK;
+        XEFG_LOG_WARN("xefg FlushZeroCopyEvalFence timed out wait_fv=%llu comp=%llu dev_removed=0x%08lX",
+                      static_cast<unsigned long long>(wait_fv),
+                      static_cast<unsigned long long>(comp),
+                      static_cast<unsigned long>(rem));
+        if (FAILED(rem) || comp == UINT64_MAX)
+            m_input_banks.reset();
+        return false;
+    }
+    m_input_banks.reset();
+    return true;
 }
 
 void XeFgSwapChainProxy::RefreshFullscreenState() noexcept
@@ -874,6 +908,7 @@ void XeFgSwapChainProxy::DestroyEvalSlots()
         m_slots[s].copy_fence_val = 0u;
         m_slots[s].busy = false;
     }
+    m_input_banks.reset();
 }
 
 bool XeFgSwapChainProxy::FallbackEvalQueueToDirect(const char *reason)
@@ -1335,10 +1370,15 @@ bool XeFgSwapChainProxy::DrainPresentThread()
             }
         }
     }
-    if (drained && m_shared)
+    if (drained)
     {
-        std::lock_guard<std::mutex> slk(m_shared->state_mtx);
-        m_shared->last_inputs_fence_value.store(0u, std::memory_order_release);
+        if (!FlushZeroCopyEvalFence())
+            return false;
+        if (m_shared)
+        {
+            std::lock_guard<std::mutex> slk(m_shared->state_mtx);
+            m_shared->last_inputs_fence_value.store(0u, std::memory_order_release);
+        }
     }
     return drained;
 }
@@ -2236,6 +2276,13 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
     }
     if (!m_virtual_initialized || !m_virtual_bb[m_virtual_idx])
     {
+        if (!FlushZeroCopyEvalFence())
+            return DXGI_ERROR_DEVICE_HUNG;
+        if (m_shared)
+        {
+            std::lock_guard<std::mutex> slk(m_shared->state_mtx);
+            m_shared->last_inputs_fence_value.store(0u, std::memory_order_release);
+        }
         // 虚拟后缓冲未就绪直通路径：若真实交换链挂在私有 m_present_queue，必须插入跨队列 Fence 同步。
         if (m_dedicated_present_queue && m_cmd_queue && m_d2c_fence && m_present_queue)
         {
@@ -2497,15 +2544,37 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
             m_use_async_compute ? "COMPUTE" : "DIRECT");
     }
 
-    // Async Compute 路径下将单缓冲共享输入（Depth/MVecs/HUDLess）在 m_cmd_queue 上快照拷贝至本槽独立纹理，
-    // 并以 m_d2c_fence 上报 inputsProcessingCompletionFence：
-    //   1) 拷贝完成后 D3D11 即可立即开始渲染下一帧（零 WAR/RAW 竞态，100% 保留 Async Compute 并行度）；
-    //   2) m_compute_queue 全程只读本槽处于 COMMON 的快照纹理，无需跨队列状态桥接。
+    // Async Compute 输入处理双路径：
+    //   1) 双缓冲零拷贝：上游交替提交两套互异且处于 COMMON 的非 DS 纹理时，跳过快照 CopyResource，
+    //      直接以 m_compute_queue 读取源纹理并上报上一轮另一套 bank 的 eval 围栏；
+    //   2) 快照拷贝回退：单缓冲/别名/非 COMMON/DS 纹理时，在 m_cmd_queue 上快照拷贝至本槽独立纹理，
+    //      并以 m_d2c_fence 上报 inputsProcessingCompletionFence（零 WAR/RAW 竞态）。
     ID3D12Resource *eval_depth_res = snap.depth.resource;
     ID3D12Resource *eval_mvecs_res = snap.mvecs.resource;
     ID3D12Resource *eval_hudless_res = hudless_res;
     bool input_snapshot_copied = false;
     std::uint64_t input_snapshot_d2c_fv = 0u;
+    const InputBankKey cur_bank_key { snap.depth.resource, snap.mvecs.resource, hudless_res };
+    const bool depth_is_ds = ((depth_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0) ||
+                             is_depth_stencil_format(depth_desc.Format);
+    const bool mvecs_is_ds = ((mvecs_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0) ||
+                             is_depth_stencil_format(mvecs_desc.Format);
+    const bool hud_is_ds = hudless_res &&
+                           (((hudless_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0) ||
+                            is_depth_stencil_format(hudless_desc.Format));
+    const bool all_common =
+        (snap.depth.state == D3D12_RESOURCE_STATE_COMMON) &&
+        (snap.mvecs.state == D3D12_RESOURCE_STATE_COMMON) &&
+        (!hudless_res || snap.hudless.state == D3D12_RESOURCE_STATE_COMMON);
+    const bool hw_zero_copy_ok =
+        m_use_async_compute && !depth_is_ds && !mvecs_is_ds && !hud_is_ds && all_common;
+    const InputBankDecision bank_dec = m_input_banks.evaluate(cur_bank_key, hw_zero_copy_ok);
+    if (bank_dec.need_flush_prev_eval)
+    {
+        if (!FlushZeroCopyEvalFence())
+            return DXGI_ERROR_DEVICE_HUNG;
+    }
+    const bool use_zero_copy = bank_dec.allow_zero_copy;
 
     BarrierEntry tagged_barriers[4] {};
     std::uint32_t tagged_barrier_count = 0u;
@@ -2523,7 +2592,8 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
         UINT bridge_pre_idx = 0u;
 
         const D3D12_RESOURCE_DESC *hud_desc_ptr = hudless_res ? &hudless_desc : nullptr;
-        if (EnsureStateBridgeResources() &&
+        if (!use_zero_copy &&
+            EnsureStateBridgeResources() &&
             EnsureSlotInputSnapshot(slot, depth_desc, mvecs_desc, hud_desc_ptr))
         {
             bridge_pre_idx = (m_bridge_cmd_cursor++) % kBridgeCmdCount;
@@ -2671,7 +2741,7 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
             }
         }
 
-        if (!input_snapshot_copied && tagged_barrier_count > 0u)
+        if (!use_zero_copy && !input_snapshot_copied && tagged_barrier_count > 0u)
         {
             for (std::uint32_t b = 0; b < tagged_barrier_count; ++b)
             {
@@ -2743,6 +2813,7 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
         if (bridge_pre_cl && d2c_val == 0u)
         {
             // bridge_pre_cl 已提交执行但 Signal(m_d2c_fence) 失败：持留输入纹理并立即中止本帧评估。
+            m_input_banks.reset();
             slot.retained_inputs[0] = snap.depth.resource;
             slot.retained_inputs[1] = snap.mvecs.resource;
             slot.retained_inputs[2] = snap.hudless.resource;
@@ -2791,6 +2862,7 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
             m_compute_queue->Wait(m_d2c_fence, d2c_val);
         else if (FAILED(bridge_sig_hr))
         {
+            m_input_banks.reset();
             XEFG_LOG_ERR("xefg d2c Signal failed hr=0x%08lX; aborting frame eval",
                          static_cast<unsigned long>(bridge_sig_hr));
             return bridge_sig_hr;
@@ -3003,6 +3075,7 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
     if (any_eval_exec_untracked)
     {
         // ExecuteCommandLists 已提交但 Signal 失败：严禁 Reset 在飞分配器，保留输入引用并直接返回设备异常。
+        m_input_banks.reset();
         slot.last_fence_val = final_fv;
         slot.retained_inputs[0] = snap.depth.resource;
         slot.retained_inputs[1] = snap.mvecs.resource;
@@ -3097,6 +3170,7 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
                           static_cast<unsigned long>(post_sig_hr));
             if (FAILED(post_sig_hr))
             {
+                m_input_banks.reset();
                 slot.last_fence_val = final_fv;
                 slot.retained_inputs[0] = snap.depth.resource;
                 slot.retained_inputs[1] = snap.mvecs.resource;
@@ -3162,26 +3236,50 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
             return DXGI_ERROR_DEVICE_HUNG;
     }
 
+    bool log_zero_copy_active = false;
+    std::uint64_t published_zero_copy_fv = 0u;
     if (m_shared)
     {
-        // Async Compute 快照拷贝路径上报 (m_d2c_fence, input_snapshot_d2c_fv)，D3D11 仅等待
-        // 共享输入拷贝完成即可开始渲染下一帧（零 WAR/RAW 竞态 + 100% 保留 Async Compute 并行度）；
-        // 非快照/DIRECT 路径则如实上报 (m_eval_fence, final_fv)。
+        // 围栏发布策略：
+        //   1) Async Compute 快照拷贝路径上报 (m_d2c_fence, input_snapshot_d2c_fv)，拷贝完成即可渲染下一帧；
+        //   2) 双缓冲零拷贝路径经 InputBankTracker::commit_zero_copy() 上报 (m_eval_fence, bank_eval_fv[prev])，
+        //      冷启动或排空后自动安全回报 final_fv；
+        //   3) 非快照/DIRECT 路径如实上报 (m_eval_fence, final_fv)。
         {
             std::lock_guard<std::mutex> slk(m_shared->state_mtx);
             if (input_snapshot_copied && m_d2c_fence && input_snapshot_d2c_fv > 0u)
             {
+                m_input_banks.commit_snapshot();
                 m_shared->inputs_completion_fence.store(m_d2c_fence, std::memory_order_release);
                 m_shared->last_inputs_fence_value.store(input_snapshot_d2c_fv, std::memory_order_release);
             }
+            else if (use_zero_copy)
+            {
+                const std::uint64_t publish_fv =
+                    m_input_banks.commit_zero_copy(bank_dec, cur_bank_key, final_fv);
+                m_shared->inputs_completion_fence.store(m_eval_fence, std::memory_order_release);
+                m_shared->last_inputs_fence_value.store(publish_fv, std::memory_order_release);
+                if (m_input_banks.has_two_banks && !m_logged_zero_copy_active)
+                {
+                    m_logged_zero_copy_active = true;
+                    log_zero_copy_active = true;
+                    published_zero_copy_fv = publish_fv;
+                }
+            }
             else
             {
+                m_input_banks.commit_snapshot();
                 m_shared->inputs_completion_fence.store(m_eval_fence, std::memory_order_release);
                 m_shared->last_inputs_fence_value.store(final_fv, std::memory_order_release);
             }
         }
         m_shared->fg_active.store(pkt.num_generated > 0u, std::memory_order_relaxed);
         m_shared->active_multiplier.store(pkt.num_generated + 1u, std::memory_order_relaxed);
+    }
+    if (log_zero_copy_active)
+    {
+        XEFG_LOG_INFO("xefg double_buffer_zero_copy active (0 MB snapshot copy, bank_eval_fv=%llu)",
+                      static_cast<unsigned long long>(published_zero_copy_fv));
     }
 
     m_reset_next_frame = false;

@@ -3744,6 +3744,66 @@ struct SdrRtvBbCache
     }
 };
 
+// 2026-12-30（XeFG 双缓冲共享输入 Ping-Pong）：
+// 仅 XeFG 原生模式启用 [2] 槽 Ping-Pong 共享输入，避免下一帧 D3D11 CS 覆写上一帧 XeFG
+// 尚未读完的 Depth/MV/HUDLess；上游原生 DLSS-G 严格固定槽 0，永不分配槽 1。
+inline constexpr std::uint32_t kInputBankCount = 2u;
+
+inline constexpr std::uint32_t select_input_bank(bool xefg_mode, std::uint32_t raw_idx) noexcept
+{
+    return xefg_mode ? (raw_idx & 1u) : 0u;
+}
+
+inline constexpr std::uint32_t next_input_bank_after_present(
+    bool xefg_mode, bool was_3d_submitted, std::int32_t present_hr,
+    std::uint32_t cur_idx) noexcept
+{
+    if (!xefg_mode)
+        return 0u;
+    return (was_3d_submitted && present_hr >= 0) ? ((cur_idx ^ 1u) & 1u) : (cur_idx & 1u);
+}
+
+struct InputBankFlipper
+{
+    std::uint32_t active_bank = 0u;
+    bool hudless_ready_this_frame = false;
+
+    void reset() noexcept
+    {
+        active_bank = 0u;
+        hudless_ready_this_frame = false;
+    }
+
+    std::uint32_t current(bool xefg_mode) const noexcept
+    {
+        return select_input_bank(xefg_mode, active_bank);
+    }
+
+    void on_frame_begin() noexcept
+    {
+        hudless_ready_this_frame = false;
+    }
+
+    void on_hudless_written() noexcept
+    {
+        hudless_ready_this_frame = true;
+    }
+
+    bool can_use_hudless(bool xefg_mode, bool cache_valid) const noexcept
+    {
+        return cache_valid && (!xefg_mode || hudless_ready_this_frame);
+    }
+
+    std::uint32_t on_present_post(bool xefg_mode, bool was_3d_submitted,
+                                  std::int32_t present_hr = 0) noexcept
+    {
+        active_bank = next_input_bank_after_present(
+            xefg_mode, was_3d_submitted, present_hr, active_bank);
+        hudless_ready_this_frame = false;
+        return active_bank;
+    }
+};
+
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
 
 using Microsoft::WRL::ComPtr;

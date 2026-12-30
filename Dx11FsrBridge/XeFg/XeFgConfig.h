@@ -314,4 +314,177 @@ inline GpuInfo classify_gpu(std::uint32_t vendor_id, std::uint32_t device_id,
     return info;
 }
 
+// 2026-12-30（双缓冲输入零拷贝）：
+// 当上游交替提供两套完全互异的 Depth / MVecs / HUDLess 共享纹理（ping-pong bank 0/1）时，
+// 可跳过每帧 m_cmd_queue 快照拷贝，并改为向调用方回报上一轮另一套 bank 的 eval 围栏，
+// 让下一帧 D3D11 渲染与当前帧 Async Compute 评估真并行且零 WAR/RAW 竞态；
+// 任意时刻检测到单缓冲、同帧指针别名、硬件状态不满足或第 3 套未知纹理时，自动触发 flush 并安全退化。
+struct InputBankKey
+{
+    const void *depth = nullptr;
+    const void *mvecs = nullptr;
+    const void *hudless = nullptr;
+
+    bool valid() const noexcept
+    {
+        return depth != nullptr && mvecs != nullptr;
+    }
+
+    bool has_internal_alias() const noexcept
+    {
+        if (depth != nullptr && depth == mvecs)
+            return true;
+        if (hudless != nullptr && (hudless == depth || hudless == mvecs))
+            return true;
+        return false;
+    }
+
+    bool equals(const InputBankKey &other) const noexcept
+    {
+        return depth == other.depth && mvecs == other.mvecs && hudless == other.hudless;
+    }
+};
+
+inline bool input_keys_disjoint(const InputBankKey &a, const InputBankKey &b) noexcept
+{
+    if (!a.valid() || !b.valid() || a.has_internal_alias() || b.has_internal_alias())
+        return false;
+    const void *pa[3] = { a.depth, a.mvecs, a.hudless };
+    const void *pb[3] = { b.depth, b.mvecs, b.hudless };
+    for (const void *x : pa)
+    {
+        if (!x)
+            continue;
+        for (const void *y : pb)
+        {
+            if (y && x == y)
+                return false;
+        }
+    }
+    return true;
+}
+
+struct InputBankDecision
+{
+    bool allow_zero_copy = false;
+    bool need_flush_prev_eval = false;
+    std::uint32_t bank_idx = 0u;
+    std::uint64_t report_eval_fv = 0u;
+};
+
+struct InputBankTracker
+{
+    InputBankKey bank_keys[2] {};
+    std::uint64_t bank_eval_fv[2] {};
+    std::uint64_t last_submitted_eval_fv = 0u;
+    int last_bank = -1;
+    bool has_two_banks = false;
+    bool prev_was_zero_copy = false;
+
+    void reset() noexcept
+    {
+        bank_keys[0] = {};
+        bank_keys[1] = {};
+        bank_eval_fv[0] = 0u;
+        bank_eval_fv[1] = 0u;
+        last_submitted_eval_fv = 0u;
+        last_bank = -1;
+        has_two_banks = false;
+        prev_was_zero_copy = false;
+    }
+
+    bool has_pending_zero_copy() const noexcept
+    {
+        return prev_was_zero_copy && last_submitted_eval_fv > 0u;
+    }
+
+    InputBankDecision evaluate(const InputBankKey &cur, bool hw_eligible) const noexcept
+    {
+        InputBankDecision d {};
+        if (!hw_eligible || !cur.valid() || cur.has_internal_alias())
+        {
+            d.allow_zero_copy = false;
+            d.need_flush_prev_eval = has_pending_zero_copy();
+            return d;
+        }
+
+        if (last_bank < 0)
+        {
+            // 冷启动第 0 帧：允许零拷贝占位 bank 0，commit 仍回报 cur_final_fv，确保下一帧即便为单缓冲也零竞态。
+            d.allow_zero_copy = true;
+            d.need_flush_prev_eval = false;
+            d.bank_idx = 0u;
+            d.report_eval_fv = 0u;
+            return d;
+        }
+
+        const std::uint32_t prev = static_cast<std::uint32_t>(last_bank);
+        const std::uint32_t next = prev ^ 1u;
+        if (!input_keys_disjoint(cur, bank_keys[prev]))
+        {
+            // 与上帧存在指针重叠（单缓冲或部分别名）：退化快照拷贝并先等待上帧在飞零拷贝完成。
+            d.allow_zero_copy = false;
+            d.need_flush_prev_eval = has_pending_zero_copy();
+            return d;
+        }
+
+        if (has_two_banks &&
+            (cur.depth != bank_keys[next].depth || cur.mvecs != bank_keys[next].mvecs))
+        {
+            // 出现第 3 套未知纹理：先 flush 旧在飞零拷贝，再按冷启动重新配对两套 bank。
+            d.allow_zero_copy = true;
+            d.need_flush_prev_eval = has_pending_zero_copy();
+            d.bank_idx = 0u;
+            d.report_eval_fv = 0u;
+            return d;
+        }
+
+        // 第 1 帧确认 bank 1，或第 2+ 帧匹配 bank next（允许 hudless 动态出现/消失，前提与 prev 全异）。
+        d.allow_zero_copy = true;
+        d.need_flush_prev_eval = false;
+        d.bank_idx = next;
+        d.report_eval_fv = bank_eval_fv[prev];
+        return d;
+    }
+
+    std::uint64_t commit_zero_copy(
+        const InputBankDecision &d,
+        const InputBankKey &cur,
+        std::uint64_t cur_final_fv) noexcept
+    {
+        if (d.need_flush_prev_eval || (has_two_banks && d.report_eval_fv == 0u && d.bank_idx == 0u))
+            reset();
+
+        if (last_bank < 0)
+        {
+            bank_keys[0] = cur;
+            bank_eval_fv[0] = cur_final_fv;
+            last_submitted_eval_fv = cur_final_fv;
+            last_bank = 0;
+            has_two_banks = false;
+            prev_was_zero_copy = (cur_final_fv > 0u);
+            return cur_final_fv;
+        }
+
+        const std::uint32_t b = d.bank_idx & 1u;
+        const bool was_probing_second = (!has_two_banks && static_cast<int>(b) != last_bank);
+        bank_keys[b] = cur;
+        bank_eval_fv[b] = cur_final_fv;
+        last_submitted_eval_fv = cur_final_fv;
+        prev_was_zero_copy = (cur_final_fv > 0u);
+        if (was_probing_second)
+            has_two_banks = true;
+        last_bank = static_cast<int>(b);
+
+        if (!has_two_banks)
+            return cur_final_fv;
+        return (d.report_eval_fv > 0u) ? d.report_eval_fv : cur_final_fv;
+    }
+
+    void commit_snapshot() noexcept
+    {
+        reset();
+    }
+};
+
 } // namespace xefg_native
