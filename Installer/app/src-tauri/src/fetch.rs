@@ -7,6 +7,7 @@
 
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -49,6 +50,18 @@ const OPTI_STREAMLINE_DLLS: &[&str] = &[
     "sl.reflex.dll",
     "sl.pcl.dll",
 ];
+/// XeFG 帧生成转换层 DLL（未签名社区组件，仅走清单双 SHA-256 校验）。
+pub const XEFG_DLL_NAME: &str = "dlssg_to_xefg_intel_is_better.dll";
+/// Intel XeSS-FG 运行时 DLL（优先从本地 OptiScaler 目录零流量复用）。
+pub const XESS_FG_DLL_NAME: &str = "libxess_fg.dll";
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 /// OptiScaler 解压裁切排除名单（2026-12-26：放行全部 DX12 帧生成组件，
 /// 仅排除 Windows DX11/DX12 不需要的 Vulkan 运行时大文件、nvngx_dlssd.dll 与安装脚本）。
@@ -578,8 +591,46 @@ fn copy_component_from(
     Ok(())
 }
 
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 原子复制文件：先写入目标同目录隐藏临时文件并 `sync_all`，再 `rename` 落盘，
+/// 失败时清理临时文件，防止断电或中途出错残留半截 DLL 导致后续 `.is_file()` 误跳过。
+fn copy_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+    let parent = dst
+        .parent()
+        .ok_or_else(|| format!("目标路径缺少父目录：{}", dst.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("无法创建目录 {}：{e}", parent.display()))?;
+    let fname = dst
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
+    let write_res: std::io::Result<()> = (|| {
+        let mut reader = fs::File::open(src)?;
+        let mut writer = fs::File::create(&tmp)?;
+        std::io::copy(&mut reader, &mut writer)?;
+        writer.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("写入临时文件 {} 失败：{e}", tmp.display()));
+    }
+    if let Err(e) = fs::rename(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("替换目标文件 {} 失败：{e}", dst.display()));
+    }
+    Ok(())
+}
+
 pub fn temp_dir(tag: &str) -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join(format!("gfsr-fetch-{tag}-{}", std::process::id()));
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "gfsr-fetch-{tag}-{}-{seq}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|e| format!("无法创建临时目录：{e}"))?;
     Ok(dir)
@@ -595,6 +646,7 @@ pub fn fetch_component(id: &str, settings: &Settings, report: Report) -> Result<
         let (setup_url, setup_sha, dll_sha) = crate::manifest::reshade_expectation()?;
         report("正在从 ReShade 官网下载官方安装器…");
         let dir = temp_dir("reshade")?;
+        let _guard = TempDirGuard(dir.clone());
         let setup = dir.join("ReShade_Setup.exe");
         download_direct(&setup_url, &setup, " ReShade 官方安装器", report)?;
         crate::verify::check_sha256(&setup, &setup_sha, "ReShade 官方安装器")?;
@@ -605,7 +657,6 @@ pub fn fetch_component(id: &str, settings: &Settings, report: Report) -> Result<
         }
         // ReShade 官方二进制本身不带 Authenticode 签名，这里只认清单里的 SHA-256。
         copied.push(reshade_dll.display().to_string());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     // 还缺的其它文件（以及 ReShade 的 shaders 之类）从本项目的 GitHub 整包补
@@ -620,6 +671,7 @@ pub fn fetch_component(id: &str, settings: &Settings, report: Report) -> Result<
     report("正在查询 GitHub Releases 里的最新整包…");
     let rel = release_asset()?;
     let dir = temp_dir("release")?;
+    let _guard = TempDirGuard(dir.clone());
     let archive = dir.join(&rel.name);
     download_mirrored(&rel.url, &archive, &format!(" {}", rel.name), report)?;
     verify_release_archive(&rel, &archive)?;
@@ -630,7 +682,6 @@ pub fn fetch_component(id: &str, settings: &Settings, report: Report) -> Result<
         find_payload_root(&unpacked).ok_or_else(|| "整包里没有找到 payload 目录".to_string())?;
     report("正在补进管理器目录…");
     copy_component_from(&root, id, &mut copied)?;
-    let _ = fs::remove_dir_all(&dir);
     Ok(copied)
 }
 
@@ -717,6 +768,7 @@ pub fn fetch_dlss(dest: &Path, report: Report) -> Result<String, String> {
         "https://github.com/NVIDIA-RTX/Streamline/releases/download/{tag}/{asset}"
     );
     let dir = temp_dir("dlss")?;
+    let _guard = TempDirGuard(dir.clone());
     let archive = dir.join(&asset);
     download_mirrored(&url, &archive, &format!(" NVIDIA DLSS（{tag}）"), report)?;
     crate::verify::check_sha256(&archive, &archive_sha, "NVIDIA Streamline 压缩包")?;
@@ -730,7 +782,6 @@ pub fn fetch_dlss(dest: &Path, report: Report) -> Result<String, String> {
     }
     crate::verify::require_authenticode(&dll, "nvngx_dlss.dll")?;
     copy_dlss(&dll, dest)?;
-    let _ = fs::remove_dir_all(&dir);
     Ok(format!("Streamline {tag}"))
 }
 
@@ -861,6 +912,7 @@ pub fn fetch_fg_runtime(opti_component_dir: Option<&Path>, report: Report) -> Re
             "https://github.com/NVIDIA-RTX/Streamline/releases/download/{tag}/{asset}"
         );
         let dir = temp_dir("fg-streamline")?;
+        let _guard = TempDirGuard(dir.clone());
         let archive = dir.join(&asset);
         download_mirrored(&url, &archive, &format!(" NVIDIA Streamline（{tag}）"), report)?;
         crate::verify::check_sha256(&archive, &archive_sha, "NVIDIA Streamline 压缩包")?;
@@ -880,13 +932,196 @@ pub fn fetch_fg_runtime(opti_component_dir: Option<&Path>, report: Report) -> Re
             fs::copy(&dll, sl_dir.join(name))
                 .map_err(|e| format!("写入 {name} 失败：{e}"))?;
         }
-        let _ = fs::remove_dir_all(&dir);
         source = format!("Streamline {tag}");
     }
 
     if let Some(opti_dir) = opti_component_dir {
         report("正在同步帧生成组件到 OptiScaler 目录…");
         sync_fg_to_opti(opti_dir)?;
+    }
+    Ok(source)
+}
+
+/* ── XeFG 帧生成运行时（dlssg-to-xefg + libxess_fg.dll） ── */
+
+/// 桥默认 XeFG 运行时目录：`<bridge_dir>\XeFG`。
+pub fn xefg_dir(bridge_dir: &Path) -> PathBuf {
+    bridge_dir.join("XeFG")
+}
+
+/// 按字典序稳定递归查找目标文件（大小写无关），兼容压缩包中多层目录。
+fn find_file_case_insensitive(root: &Path, target: &str) -> Option<PathBuf> {
+    fn walk(dir: &Path, target: &str, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, target, out);
+            } else if path.is_file()
+                && path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().eq_ignore_ascii_case(target))
+                    .unwrap_or(false)
+            {
+                out.push(path);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(root, target, &mut found);
+    found.sort_by(|a, b| {
+        a.to_string_lossy()
+            .to_ascii_lowercase()
+            .cmp(&b.to_string_lossy().to_ascii_lowercase())
+    });
+    found.into_iter().next()
+}
+
+/// 解析用户在 `<bridge_dir>\Dx11FsrBridge.ini` 中显式配置的 `XeFgDllDir`（与 `Dx11FsrBridge.cpp` /
+/// `XeFgNative.cpp` 保持一致：不做环境变量展开，相对路径基于 `bridge_dir` 拼接）。
+fn custom_xefg_dir(bridge_dir: &Path) -> Option<PathBuf> {
+    let bridge_ini = bridge_dir.join("Dx11FsrBridge.ini");
+    let raw_dir = crate::ini::get(&bridge_ini, "Dx11FsrBridge", "XeFgDllDir")?;
+    let trimmed = raw_dir.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = PathBuf::from(trimmed);
+    Some(if candidate.is_relative() {
+        bridge_dir.join(candidate)
+    } else {
+        candidate
+    })
+}
+
+/// 返回 XeFG 当前实际生效目录：若 INI 指定了非空 `XeFgDllDir` 则优先使用，否则返回 `<bridge_dir>\XeFG`。
+pub fn xefg_active_dir(bridge_dir: &Path) -> PathBuf {
+    custom_xefg_dir(bridge_dir).unwrap_or_else(|| xefg_dir(bridge_dir))
+}
+
+/// 检查 XeFG 运行时是否缺失：
+/// 1. 若 `<bridge_dir>\Dx11FsrBridge.ini` 配置了非空 `[Dx11FsrBridge] XeFgDllDir`，
+///    按 `XeFgNative.cpp` 规则解析（相对路径基于 `bridge_dir`），若该目录已有
+///    `dlssg_to_xefg_intel_is_better.dll` 且（同目录或 `<bridge_dir>\..\OptiScaler\` 存在
+///    `libxess_fg.dll`），则视为完整（尊重用户自定义路径）；
+/// 2. 否则检查 `<bridge_dir>\XeFG\` 是否同时存在两个必需 DLL，缺任一即返回 `true`。
+pub fn xefg_runtime_missing(bridge_dir: &Path) -> bool {
+    if let Some(custom_dir) = custom_xefg_dir(bridge_dir) {
+        let has_xefg = custom_dir.join(XEFG_DLL_NAME).is_file();
+        let has_xess = custom_dir.join(XESS_FG_DLL_NAME).is_file()
+            || bridge_dir
+                .parent()
+                .map(|p| p.join("OptiScaler").join(XESS_FG_DLL_NAME).is_file())
+                .unwrap_or(false);
+        if has_xefg && has_xess {
+            return false;
+        }
+    }
+    let dir = xefg_dir(bridge_dir);
+    !(dir.join(XEFG_DLL_NAME).is_file() && dir.join(XESS_FG_DLL_NAME).is_file())
+}
+
+/// 补齐 XeFG 帧生成运行时（落盘到 `xefg_active_dir`，与报错弹窗、打开目录及日志扫描口径一致）：
+/// - `libxess_fg.dll` 优先从本地 OptiScaler 目录零流量复用；
+/// - `dlssg_to_xefg_intel_is_better.dll` 优先复用 `payload\XeFG\`，缺失时按 `upstream-versions.json`
+///   从上游 GitHub Releases 下载并通过压缩包 + DLL 双 SHA-256 校验（未签名组件，不验 Authenticode）。
+pub fn fetch_xefg_runtime(
+    bridge_dir: &Path,
+    opti_dirs: &[PathBuf],
+    report: Report,
+) -> Result<String, String> {
+    if !xefg_runtime_missing(bridge_dir) {
+        return Ok("本地已有".to_string());
+    }
+    let dst_dir = xefg_active_dir(bridge_dir);
+    fs::create_dir_all(&dst_dir).map_err(|e| format!("无法创建 XeFG 目录：{e}"))?;
+
+    // 步骤 1：libxess_fg.dll 零流量优先复用本地 OptiScaler。
+    let dst_xess = dst_dir.join(XESS_FG_DLL_NAME);
+    let mut missing_xess = false;
+    if !dst_xess.is_file() {
+        let mut xess_candidates: Vec<PathBuf> = Vec::new();
+        for d in opti_dirs {
+            xess_candidates.push(d.join(XESS_FG_DLL_NAME));
+            xess_candidates.push(d.join("OptiScaler").join(XESS_FG_DLL_NAME));
+        }
+        xess_candidates.push(
+            paths::payload_dir()
+                .join("OptiScaler")
+                .join(XESS_FG_DLL_NAME),
+        );
+        if let Some(parent) = bridge_dir.parent() {
+            xess_candidates.push(parent.join("OptiScaler").join(XESS_FG_DLL_NAME));
+        }
+        if let Some(src_xess) = xess_candidates.into_iter().find(|p| p.is_file()) {
+            report("正在从本地 OptiScaler 复用 libxess_fg.dll…");
+            copy_file_atomic(&src_xess, &dst_xess)
+                .map_err(|e| format!("复制 {XESS_FG_DLL_NAME} 失败：{e}"))?;
+        } else {
+            missing_xess = true;
+        }
+    }
+
+    // 步骤 2：dlssg_to_xefg_intel_is_better.dll（不覆盖已存在文件）。
+    let dst_xefg = dst_dir.join(XEFG_DLL_NAME);
+    let mut source = String::from("本地已有");
+    if !dst_xefg.is_file() {
+        let bundled_dir = paths::payload_dir().join("XeFG");
+        let bundled_dll = bundled_dir.join(XEFG_DLL_NAME);
+        if bundled_dll.is_file() {
+            report("正在安装本地 XeFG 运行时…");
+            // 严格失败关闭：清单缺失或损坏时拒绝安装未校验的本地预置 DLL。
+            let (_, _, _, expected_sha) = crate::manifest::xefg_expectation()?;
+            crate::verify::check_sha256(&bundled_dll, &expected_sha, XEFG_DLL_NAME)?;
+            copy_file_atomic(&bundled_dll, &dst_xefg)
+                .map_err(|e| format!("复制 {XEFG_DLL_NAME} 失败：{e}"))?;
+            let dst_license = dst_dir.join("XeFG-LICENSE.txt");
+            if !dst_license.is_file() {
+                for lic_name in ["XeFG-LICENSE.txt", "LICENSE"] {
+                    let lic = bundled_dir.join(lic_name);
+                    if lic.is_file() {
+                        let _ = copy_file_atomic(&lic, &dst_license);
+                        break;
+                    }
+                }
+            }
+            source = "payload 已有".to_string();
+        } else {
+            let (tag, asset, archive_sha, dll_sha) = crate::manifest::xefg_expectation()?;
+            let url = format!(
+                "https://github.com/FakeMichau/dlssg-to-xefg/releases/download/{tag}/{asset}"
+            );
+            let dir = temp_dir("xefg")?;
+            let _guard = TempDirGuard(dir.clone());
+            let archive = dir.join(&asset);
+            download_mirrored(&url, &archive, &format!(" XeFG（{tag}）"), report)?;
+            crate::verify::check_sha256(&archive, &archive_sha, "dlssg-to-xefg 压缩包")?;
+            report("正在解压 dlssg-to-xefg 运行时…");
+            let unpacked = dir.join("unpacked");
+            extract_archive(&archive, &unpacked)?;
+            let dll = find_file_case_insensitive(&unpacked, XEFG_DLL_NAME)
+                .ok_or_else(|| format!("dlssg-to-xefg 压缩包中未找到 {XEFG_DLL_NAME}"))?;
+            // 未签名社区组件：严禁调用 require_authenticode，仅依赖清单双 SHA-256 失败关闭校验。
+            crate::verify::check_sha256(&dll, &dll_sha, XEFG_DLL_NAME)?;
+            copy_file_atomic(&dll, &dst_xefg)
+                .map_err(|e| format!("写入 {XEFG_DLL_NAME} 失败：{e}"))?;
+            let dst_license = dst_dir.join("XeFG-LICENSE.txt");
+            if !dst_license.is_file() {
+                if let Some(license) = find_file_case_insensitive(&unpacked, "LICENSE") {
+                    let _ = copy_file_atomic(&license, &dst_license);
+                }
+            }
+            source = format!("dlssg-to-xefg {tag}");
+        }
+    }
+
+    if missing_xess {
+        return Err(format!(
+            "缺少 {XESS_FG_DLL_NAME}：请先补齐或保留 OptiScaler 目录，或手动放入 {}",
+            paths::to_display(&dst_dir)
+        ));
     }
     Ok(source)
 }
@@ -1159,6 +1394,110 @@ mod tests {
         assert!(is_opti_excluded("amd_fidelityfx_upscaler_vk.dll"));
         assert!(is_opti_excluded("amd_fidelityfx_framegeneration_vk.dll"));
         assert!(is_opti_excluded("setup_windows.bat"));
+    }
+
+    #[test]
+    fn find_file_case_insensitive_nested_and_sorted() {
+        let root = std::env::temp_dir()
+            .join(format!("gfsr-xefg-find-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dll_dir = root.join("custom").join("dlssg-to-xefg").join("dlssg");
+        let lic_dir = root.join("custom").join("dlssg-to-xefg");
+        let alt_dir = root.join("zz_alt");
+        fs::create_dir_all(&dll_dir).unwrap();
+        fs::create_dir_all(&alt_dir).unwrap();
+        let expected_dll = dll_dir.join("dlssg_to_xefg_intel_is_better.dll");
+        let expected_lic = lic_dir.join("LICENSE");
+        fs::write(&expected_dll, b"dll").unwrap();
+        fs::write(&expected_lic, b"mit").unwrap();
+        fs::write(alt_dir.join("DLSSG_TO_XEFG_INTEL_IS_BETTER.DLL"), b"alt").unwrap();
+
+        assert_eq!(
+            find_file_case_insensitive(&root, XEFG_DLL_NAME),
+            Some(expected_dll)
+        );
+        assert_eq!(
+            find_file_case_insensitive(&root, "license"),
+            Some(expected_lic)
+        );
+        assert_eq!(find_file_case_insensitive(&root, "missing.dll"), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn xefg_runtime_missing_default_and_custom_dir() {
+        let root = std::env::temp_dir()
+            .join(format!("gfsr-xefg-missing-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let bridge_dir = root.join("Bridge");
+        let opti_dir = root.join("OptiScaler");
+        let default_xefg = xefg_dir(&bridge_dir);
+        fs::create_dir_all(&default_xefg).unwrap();
+
+        // 默认 XeFG 目录缺任一文件均判缺失
+        assert!(xefg_runtime_missing(&bridge_dir));
+        fs::write(default_xefg.join(XEFG_DLL_NAME), b"xefg").unwrap();
+        assert!(xefg_runtime_missing(&bridge_dir));
+        fs::write(default_xefg.join(XESS_FG_DLL_NAME), b"xess").unwrap();
+        assert!(!xefg_runtime_missing(&bridge_dir));
+
+        // 删掉默认目录文件，测试自定义相对 XeFgDllDir + 复用父级 OptiScaler\libxess_fg.dll
+        let _ = fs::remove_dir_all(&default_xefg);
+        let custom_dir = bridge_dir.join("MyXeFG");
+        fs::create_dir_all(&custom_dir).unwrap();
+        fs::write(
+            bridge_dir.join("Dx11FsrBridge.ini"),
+            "[Dx11FsrBridge]\nXeFgDllDir = MyXeFG\n",
+        )
+        .unwrap();
+        fs::write(custom_dir.join(XEFG_DLL_NAME), b"xefg").unwrap();
+        assert!(xefg_runtime_missing(&bridge_dir));
+
+        fs::create_dir_all(&opti_dir).unwrap();
+        fs::write(opti_dir.join(XESS_FG_DLL_NAME), b"xess").unwrap();
+        assert!(!xefg_runtime_missing(&bridge_dir));
+
+        // 删掉 OptiScaler 下的 libxess_fg.dll，改为自定义目录同目录放置
+        let _ = fs::remove_file(opti_dir.join(XESS_FG_DLL_NAME));
+        assert!(xefg_runtime_missing(&bridge_dir));
+        fs::write(custom_dir.join(XESS_FG_DLL_NAME), b"xess").unwrap();
+        assert!(!xefg_runtime_missing(&bridge_dir));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_file_atomic_and_unique_temp_dir() {
+        let d1 = temp_dir("uniq").unwrap();
+        let d2 = temp_dir("uniq").unwrap();
+        assert_ne!(d1, d2, "同进程连续 temp_dir 必须返回唯一路径");
+        assert!(d1.is_dir() && d2.is_dir());
+
+        let src = d1.join("sample.dll");
+        let dst = d2.join("nested").join("sample.dll");
+        fs::write(&src, b"payload-v1").unwrap();
+        copy_file_atomic(&src, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"payload-v1");
+
+        // 覆盖已有目标且不残留 .tmp 文件
+        fs::write(&src, b"payload-v2-longer").unwrap();
+        copy_file_atomic(&src, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"payload-v2-longer");
+
+        // 源文件缺失时返回 Err 且不污染目标、不残留临时文件
+        let missing = d1.join("does_not_exist.dll");
+        assert!(copy_file_atomic(&missing, &dst).is_err());
+        assert_eq!(fs::read(&dst).unwrap(), b"payload-v2-longer");
+
+        let entries: Vec<_> = fs::read_dir(dst.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["sample.dll".to_string()]);
+
+        let _ = fs::remove_dir_all(&d1);
+        let _ = fs::remove_dir_all(&d2);
     }
 
     #[test]

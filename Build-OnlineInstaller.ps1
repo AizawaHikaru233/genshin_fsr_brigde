@@ -498,7 +498,7 @@ function Assert-RequiredFiles {
 }
 
 function Assert-CleanPackage {
-    param([string]$Path)
+    param([string]$Path, [switch]$GithubOnly)
     # 2026-12-26：OptiScaler 裁切已放行 DX12 帧生成组件（amd_fidelityfx_framegeneration_dx12.dll、
     # dlssg_to_fsr3_amd_is_better.dll、fakenvapi.dll/ini、libxess_fg.dll），此处仅禁止 Vulkan 大文件、
     # nvngx_dlssd.dll 以及非白名单路径的 nvngx_dlssg.dll。
@@ -509,6 +509,9 @@ function Assert-CleanPackage {
     )
     $rootFull = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
     foreach ($file in Get-ChildItem -LiteralPath $Path -Recurse -File -Force) {
+        if ($GithubOnly -and $file.Name -ieq 'dlssg_to_xefg_intel_is_better.dll') {
+            throw "GitHub 发布包不得包含 dlssg_to_xefg_intel_is_better.dll: $($file.FullName)"
+        }
         if ($file.Name -in $forbiddenNames) {
             $fileFull = [IO.Path]::GetFullPath($file.FullName)
             $rel = if ($fileFull.StartsWith($rootFull + '\', [StringComparison]::OrdinalIgnoreCase)) {
@@ -597,6 +600,30 @@ function Assert-ManifestMatchesStagedFiles {
                 throw "清单 dlss.Streamline.Files 缺少必需文件名: $expectedName"
             }
         }
+    }
+
+    # XeFG（dlssg-to-xefg）：不随包内置，由安装器在用户端按清单双 SHA-256 校验获取；
+    # 若清单含 xefg 段则强制校验四项完整且双哈希为 64 位十六进制。
+    $xefgProp = $manifest.PSObject.Properties['xefg']
+    if ($null -ne $xefgProp -and $null -ne $xefgProp.Value) {
+        $xefg = $xefgProp.Value
+        $xefgTag = if ($null -ne $xefg.PSObject.Properties['Tag']) { [string]$xefg.Tag } else { '' }
+        $xefgAsset = if ($null -ne $xefg.PSObject.Properties['Asset']) { [string]$xefg.Asset } else { '' }
+        $xefgArchiveSha = if ($null -ne $xefg.PSObject.Properties['ArchiveSha256']) { [string]$xefg.ArchiveSha256 } else { '' }
+        $xefgDllSha = if ($null -ne $xefg.PSObject.Properties['DllSha256']) { [string]$xefg.DllSha256 } else { '' }
+        if ([string]::IsNullOrWhiteSpace($xefgTag) -or
+            [string]::IsNullOrWhiteSpace($xefgAsset) -or
+            [string]::IsNullOrWhiteSpace($xefgArchiveSha) -or
+            [string]::IsNullOrWhiteSpace($xefgDllSha)) {
+            throw '清单 xefg.Tag / Asset / ArchiveSha256 / DllSha256 不全：GUI 无法锁定并校验 XeFG 下载'
+        }
+        if ($xefgArchiveSha -notmatch '^[0-9A-Fa-f]{64}$') {
+            throw "清单 xefg.ArchiveSha256 不是有效的 64 位十六进制 SHA-256: $xefgArchiveSha"
+        }
+        if ($xefgDllSha -notmatch '^[0-9A-Fa-f]{64}$') {
+            throw "清单 xefg.DllSha256 不是有效的 64 位十六进制 SHA-256: $xefgDllSha"
+        }
+        Write-Host "  清单一致: XeFG ($xefgTag / $xefgAsset)" -ForegroundColor DarkGray
     }
 
     $checks = @(
@@ -909,7 +936,8 @@ function Build-FpsPackage {
             'payload\OptiScaler\OptiScaler.dll',
             'payload\OptiScaler\amd_fidelityfx_dx12.dll', 'payload\OptiScaler\amd_fidelityfx_upscaler_dx12.dll',
             'payload\OptiScaler\libxell.dll', 'payload\OptiScaler\libxess.dll',
-            'payload\OptiScaler\libxess_dx11.dll', 'payload\OptiScaler\D3D12_Optiscaler\D3D12Core.dll',
+            'payload\OptiScaler\libxess_dx11.dll', 'payload\OptiScaler\libxess_fg.dll',
+            'payload\OptiScaler\D3D12_Optiscaler\D3D12Core.dll',
             'payload\AMD\amd_fidelityfx_upscaler_dx12.dll', 'payload\AMD\FidelityFX_v2_LICENSE.md'
         )
         if ($LocalFull) {
@@ -930,7 +958,7 @@ function Build-FpsPackage {
         }
         Assert-RequiredFiles -Path $stage -RelativePaths $required
         Assert-ManifestMatchesStagedFiles -Stage $stage -ManifestPath (Join-Path $root 'SharedResources\upstream-versions.json') -RequireStreamline:$LocalFull
-        Assert-CleanPackage -Path $stage
+        Assert-CleanPackage -Path $stage -GithubOnly:(-not $LocalFull)
         $extension = if ($ArchiveFormat -eq 'SevenZip') { '7z' } else { 'zip' }
         $name = if ($LocalFull) { "原神解帧FSR插件包_v$Version.$extension" } else { "GenshinFSRBridge_v$Version.$extension" }
         $archive = Join-Path $dist $name

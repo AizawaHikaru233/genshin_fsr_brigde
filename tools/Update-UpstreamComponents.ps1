@@ -479,11 +479,13 @@ $existing = $null
 if (Test-Path -LiteralPath $versionsPath -PathType Leaf) {
     try { $existing = Get-Content -LiteralPath $versionsPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $existing = $null }
 }
+$xefg = $null
 if ($null -eq $opti -and $null -ne $existing) { $opti = $existing.optiscaler }
 if ($null -eq $dlss -and $null -ne $existing) { $dlss = $existing.dlss }
 if ($null -eq $fps -and $null -ne $existing) { $fps = $existing.fpsunlock }
 if ($null -eq $reshade -and $null -ne $existing -and $null -ne $existing.reshade) { $reshade = $existing.reshade }
 if ($null -eq $ffx -and $null -ne $existing -and $null -ne $existing.ffx) { $ffx = $existing.ffx }
+if ($null -ne $existing -and $null -ne $existing.PSObject.Properties['xefg'] -and $null -ne $existing.xefg) { $xefg = $existing.xefg }
 
 $versions = [ordered]@{
     generatedAt = [DateTime]::UtcNow.ToString('o')
@@ -494,6 +496,7 @@ $versions = [ordered]@{
     ffx         = $ffx
     renodx      = $renodx
 }
+if ($null -ne $xefg) { $versions['xefg'] = $xefg }
 # 2026-11-26（清单 BOM 事故）：`Set-Content -Encoding UTF8` 在 PowerShell 5.1 下写出的是「UTF-8 带 BOM」，
 # 而图形安装器用 serde_json 解析清单、不接受 BOM（报 expected value at line 1 column 1）⇒ 整份清单读不出来
 # ⇒ DLSS/ReShade 的联网下载永远失败关闭。故显式按「无 BOM 的 UTF-8」落盘，PS 5.1 与 pwsh 7 行为一致。
@@ -553,3 +556,10 @@ if ($null -ne $opti) { Write-Host "  OptiScaler : $($opti.Tag) (FileVersion $($o
 if ($null -ne $dlss) { Write-Host "  DLSS       : Streamline $($dlss.Tag)" }
 if ($null -ne $reshade) { Write-Host "  ReShade    : $($reshade.Version) (FileVersion $($reshade.DllVersion))" }
 if ($null -ne $fps) { Write-Host "  FPS Unlock : $($fps.Tag)" }
+if ($null -ne $xefg) {
+    $xefgTagProp = $xefg.PSObject.Properties['Tag']
+    $xefgAssetProp = $xefg.PSObject.Properties['Asset']
+    $xefgTag = if ($null -ne $xefgTagProp) { [string]$xefgTagProp.Value } else { '' }
+    $xefgAsset = if ($null -ne $xefgAssetProp) { [string]$xefgAssetProp.Value } else { '' }
+    Write-Host "  XeFG       : dlssg-to-xefg $xefgTag ($xefgAsset)"
+}

@@ -89,5 +89,11 @@
     "renodx":  {
                    "Version":  "0.2026.1222.1735",
                    "Source":  "authorized-redistribution"
-               }
+               },
+    "xefg":  {
+                 "Tag":  "build-29",
+                 "Asset":  "dlssg-to-xefg-29.zip",
+                 "ArchiveSha256":  "CBAE703B373336B965EB2C1CE423F59B61D831D3CF1428D9B209FC7F39720A84",
+                 "DllSha256":  "D1672CD3AA17FFDB65BC509E76637538C6041204AE87545130E344343E6F6FC2"
+             }
 }
