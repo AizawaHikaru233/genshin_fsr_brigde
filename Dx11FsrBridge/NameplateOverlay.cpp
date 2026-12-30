@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -88,8 +89,27 @@ struct OverlaySlot
     bool cleared_this_frame = false;
     bool hires_cleared_this_frame = false;
     bool hires_used = false;    // 本帧 Pass2 是否实际写入 hires_texture
+    // 2026-12-30（Issue #45）：本帧配对的像素 jitter 与对应 render 尺寸（分母始终用 render 尺寸）。
+    float jitter_x = 0.0f;
+    float jitter_y = 0.0f;
+    std::uint32_t jitter_render_w = 0;
+    std::uint32_t jitter_render_h = 0;
     std::uint64_t frame_tag = 0;
 };
+
+void reset_slot_state_locked(OverlaySlot &slot)
+{
+    slot.active = false;
+    slot.in_flight = false;
+    slot.cleared_this_frame = false;
+    slot.hires_cleared_this_frame = false;
+    slot.hires_used = false;
+    slot.key_color = nullptr;
+    slot.jitter_x = 0.0f;
+    slot.jitter_y = 0.0f;
+    slot.jitter_render_w = 0;
+    slot.jitter_render_h = 0;
+}
 
 // ---- 开关/回调（启动期配置）----
 std::atomic<bool> g_enabled { false };
@@ -174,6 +194,7 @@ ComPtr<ID3D11BlendState> g_dst_over_blend;
 ComPtr<ID3D11BlendState> g_accum_blend;
 ComPtr<ID3D11DepthStencilState> g_depth_disabled_dss;
 ComPtr<ID3D11RasterizerState> g_no_cull_rs;
+ComPtr<ID3D11Buffer> g_jitter_cb;
 
 // ---- 计数 / 日志节流 ----
 std::atomic<std::uint64_t> g_redirect_count { 0 };
@@ -322,6 +343,7 @@ void reset_device_dependent_locked()
     g_accum_blend.Reset();
     g_depth_disabled_dss.Reset();
     g_no_cull_rs.Reset();
+    g_jitter_cb.Reset();
 }
 
 bool ensure_pipeline_locked(ID3D11Device *device)
@@ -333,6 +355,11 @@ bool ensure_pipeline_locked(ID3D11Device *device)
         return false;
 
     static const char *k_vs =
+        "cbuffer JitterCB : register(b0)\n"
+        "{\n"
+        "    float2 g_jitter_uv;\n"
+        "    float2 g_jitter_pad;\n"
+        "};\n"
         "struct VSOut\n"
         "{\n"
         "    float4 pos : SV_Position;\n"
@@ -343,11 +370,17 @@ bool ensure_pipeline_locked(ID3D11Device *device)
         "    VSOut o;\n"
         "    float2 uv = float2((id << 1) & 2, id & 2);\n"
         "    o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);\n"
-        "    o.uv = uv;\n"
+        "    o.uv = uv + g_jitter_uv;\n"
         "    return o;\n"
         "}\n";
     // 2026-12-25（FFX 帧生成独立 UI）：目标独立 UI RT 为正立（顶向下），底向上的 OverlayRT 需垂直翻转采样。
+    // 2026-12-30（Issue #45）：先垂直翻到倒立 OverlayRT，再加同号 g_jitter_uv 偏移。
     static const char *k_vs_yflip =
+        "cbuffer JitterCB : register(b0)\n"
+        "{\n"
+        "    float2 g_jitter_uv;\n"
+        "    float2 g_jitter_pad;\n"
+        "};\n"
         "struct VSOut\n"
         "{\n"
         "    float4 pos : SV_Position;\n"
@@ -358,7 +391,7 @@ bool ensure_pipeline_locked(ID3D11Device *device)
         "    VSOut o;\n"
         "    float2 uv = float2((id << 1) & 2, id & 2);\n"
         "    o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);\n"
-        "    o.uv = float2(uv.x, 1.0 - uv.y);\n"
+        "    o.uv = float2(uv.x, 1.0 - uv.y) + g_jitter_uv;\n"
         "    return o;\n"
         "}\n";
     static const char *k_ps =
@@ -627,6 +660,17 @@ bool ensure_pipeline_locked(ID3D11Device *device)
         return false;
     }
 
+    D3D11_BUFFER_DESC cbd {};
+    cbd.ByteWidth = 16;
+    cbd.Usage = D3D11_USAGE_DEFAULT;
+    cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    cbd.CPUAccessFlags = 0;
+    if (FAILED(device->CreateBuffer(&cbd, nullptr, g_jitter_cb.GetAddressOf())) || !g_jitter_cb)
+    {
+        log_line("nameplate_overlay_pipeline_failed stage=jitter_cb");
+        return false;
+    }
+
     g_pipe_ready = true;
     return true;
 }
@@ -832,6 +876,14 @@ SlotAcquire acquire_slot_locked(ID3D11Device *device,
     out.hires_rtv = want_hires ? slot.hires_rtv.Get() : nullptr;
     out.hires_srv = want_hires ? slot.hires_srv.Get() : nullptr;
     out.need_clear = !slot.cleared_this_frame;
+    if (out.need_clear)
+    {
+        // 2026-12-30（Issue #45）：新帧首次占用槽位时清除残留 jitter；put_back 复用时不进此分支。
+        slot.jitter_x = 0.0f;
+        slot.jitter_y = 0.0f;
+        slot.jitter_render_w = 0;
+        slot.jitter_render_h = 0;
+    }
     slot.cleared_this_frame = true;
     out.hires_need_clear = (out.hires_rtv != nullptr) && !slot.hires_cleared_this_frame;
     if (out.hires_rtv != nullptr)
@@ -906,6 +958,7 @@ void shutdown_on_detach()
     (void)g_accum_blend.Detach();
     (void)g_depth_disabled_dss.Detach();
     (void)g_no_cull_rs.Detach();
+    (void)g_jitter_cb.Detach();
 }
 
 void note_fsr_color_texture(ID3D11Texture2D *color_tex,
@@ -1310,7 +1363,26 @@ void put_back_token(ID3D11Texture2D *color_tex, std::uint32_t token)
         slot.in_flight = false;
         slot.cleared_this_frame = true; // 已经画过，不再清零
         slot.hires_cleared_this_frame = true;
+        // 2026-12-30（Issue #45）：刻意保留 jitter_x/y 与 jitter_render_w/h，供回退路径合成复用。
     }
+}
+
+void set_token_jitter(std::uint32_t token,
+                      float jitter_x,
+                      float jitter_y,
+                      std::uint32_t render_w,
+                      std::uint32_t render_h)
+{
+    if (token == 0 || token > k_overlay_slots)
+        return;
+    std::lock_guard lock(g_ov_mutex);
+    OverlaySlot &slot = g_slots[token - 1];
+    if (!slot.in_flight)
+        return;
+    slot.jitter_x = jitter_x;
+    slot.jitter_y = jitter_y;
+    slot.jitter_render_w = render_w;
+    slot.jitter_render_h = render_h;
 }
 
 static void composite_to_rtv_impl(ID3D11DeviceContext *context,
@@ -1333,6 +1405,11 @@ static void composite_to_rtv_impl(ID3D11DeviceContext *context,
     ComPtr<ID3D11ShaderResourceView> hires_srv;
     std::uint32_t render_w = 0, render_h = 0;
     std::uint32_t display_w = 0, display_h = 0;
+    float slot_jx = 0.0f;
+    float slot_jy = 0.0f;
+    std::uint32_t slot_jrw = 0;
+    std::uint32_t slot_jrh = 0;
+    ComPtr<ID3D11Buffer> jitter_cb;
     bool use_hires = false;
     ID3D11Device *device = nullptr;
     ComPtr<ID3D11RenderTargetView> out_rtv;
@@ -1341,13 +1418,7 @@ static void composite_to_rtv_impl(ID3D11DeviceContext *context,
         std::lock_guard lock(g_ov_mutex);
         if (!is_enabled_fast())
         {
-            OverlaySlot &s = g_slots[slot_index];
-            s.active = false;
-            s.in_flight = false;
-            s.cleared_this_frame = false;
-            s.hires_cleared_this_frame = false;
-            s.hires_used = false;
-            s.key_color = nullptr;
+            reset_slot_state_locked(g_slots[slot_index]);
             return;
         }
         OverlaySlot &slot = g_slots[slot_index];
@@ -1358,42 +1429,33 @@ static void composite_to_rtv_impl(ID3D11DeviceContext *context,
         render_h = slot.render_h;
         display_w = slot.display_w;
         display_h = slot.display_h;
+        slot_jx = slot.jitter_x;
+        slot_jy = slot.jitter_y;
+        slot_jrw = slot.jitter_render_w;
+        slot_jrh = slot.jitter_render_h;
         // 先检查设备一致性再归还槽位
         context->GetDevice(&device);
         if (device == nullptr)
         {
-            slot.active = false;
-            slot.in_flight = false;
-            slot.cleared_this_frame = false;
-            slot.hires_cleared_this_frame = false;
-            slot.hires_used = false;
-            slot.key_color = nullptr;
+            reset_slot_state_locked(slot);
             return;
         }
         if (g_device != nullptr && g_device != device)
             reset_device_dependent_locked();
         g_device = device;
         const bool ready = ensure_pipeline_locked(device) && g_pipe_ready;
-        if (!ready || !overlay_srv || (use_hires && !g_composite_hires_ps) ||
+        if (ready)
+            jitter_cb = g_jitter_cb;
+        if (!ready || !overlay_srv || !jitter_cb || (use_hires && !g_composite_hires_ps) ||
             (target_is_srgb && !g_composite_ps_srgb) ||
             (use_hires && target_is_srgb && !g_composite_hires_ps_srgb))
         {
-            slot.active = false;
-            slot.in_flight = false;
-            slot.cleared_this_frame = false;
-            slot.hires_cleared_this_frame = false;
-            slot.hires_used = false;
-            slot.key_color = nullptr;
+            reset_slot_state_locked(slot);
             device->Release();
             return;
         }
         // 只复位状态字段，保留已分配的 texture/rtv/srv/hires 供下帧零分配复用。
-        slot.active = false;
-        slot.in_flight = false;
-        slot.cleared_this_frame = false;
-        slot.hires_cleared_this_frame = false;
-        slot.hires_used = false;
-        slot.key_color = nullptr;
+        reset_slot_state_locked(slot);
         if (output_tex != nullptr)
             out_rtv = get_or_create_output_rtv_locked(device, output_tex);
     }
@@ -1402,6 +1464,21 @@ static void composite_to_rtv_impl(ID3D11DeviceContext *context,
     ID3D11RenderTargetView *target_rtv = explicit_rtv != nullptr ? explicit_rtv : out_rtv.Get();
     if (target_rtv == nullptr)
         return;
+
+    // 2026-12-30（Issue #45）：仅在 VS cbuffer b0 施加反抖动 UV 偏移。
+    const std::uint32_t jrw = (slot_jrw > 0) ? slot_jrw : render_w;
+    const std::uint32_t jrh = (slot_jrh > 0) ? slot_jrh : render_h;
+    float du = 0.0f;
+    float dv = 0.0f;
+    bool unjit_applied = false;
+    // 2026-12-30（Issue #45）：实机 E2（4K 2x + HiRes，5 态符号对照）确认 +jitter/render_size 唯一完全静止。
+    if (jrw > 0 && jrh > 0 && std::isfinite(slot_jx) && std::isfinite(slot_jy))
+    {
+        du = slot_jx / static_cast<float>(jrw);
+        dv = slot_jy / static_cast<float>(jrh);
+        unjit_applied = true;
+    }
+    const float cb_data[4] = { du, dv, 0.0f, 0.0f };
 
     // 保存完整 D3D11 管线状态
     ID3D11RenderTargetView *saved_rtvs[4] = { nullptr, nullptr, nullptr, nullptr };
@@ -1426,6 +1503,8 @@ static void composite_to_rtv_impl(ID3D11DeviceContext *context,
 
     ID3D11VertexShader *saved_vs = nullptr;
     context->VSGetShader(&saved_vs, nullptr, nullptr);
+    ID3D11Buffer *saved_vs_cb0 = nullptr;
+    context->VSGetConstantBuffers(0, 1, &saved_vs_cb0);
     ID3D11PixelShader *saved_ps = nullptr;
     context->PSGetShader(&saved_ps, nullptr, nullptr);
     ID3D11GeometryShader *saved_gs = nullptr;
@@ -1479,6 +1558,9 @@ static void composite_to_rtv_impl(ID3D11DeviceContext *context,
     context->HSSetShader(nullptr, nullptr, 0);
     context->DSSetShader(nullptr, nullptr, 0);
     context->VSSetShader((y_flip ? g_fullscreen_yflip_vs.Get() : g_fullscreen_vs.Get()), nullptr, 0);
+    context->UpdateSubresource(jitter_cb.Get(), 0, nullptr, cb_data, 0, 0);
+    ID3D11Buffer *vs_cb0 = jitter_cb.Get();
+    context->VSSetConstantBuffers(0, 1, &vs_cb0);
     if (use_hires)
     {
         ID3D11ShaderResourceView *bound_srvs[2] = { hires_view, overlay_view };
@@ -1501,6 +1583,7 @@ static void composite_to_rtv_impl(ID3D11DeviceContext *context,
     context->PSSetSamplers(0, 1, &saved_samp0);
     context->PSSetShaderResources(0, 2, saved_srvs);
     context->PSSetShader(saved_ps, nullptr, 0);
+    context->VSSetConstantBuffers(0, 1, &saved_vs_cb0);
     context->VSSetShader(saved_vs, nullptr, 0);
     context->DSSetShader(saved_ds, nullptr, 0);
     context->HSSetShader(saved_hs, nullptr, 0);
@@ -1521,6 +1604,7 @@ static void composite_to_rtv_impl(ID3D11DeviceContext *context,
     if (saved_hs) saved_hs->Release();
     if (saved_gs) saved_gs->Release();
     if (saved_ps) saved_ps->Release();
+    if (saved_vs_cb0) saved_vs_cb0->Release();
     if (saved_vs) saved_vs->Release();
     if (saved_rs) saved_rs->Release();
     if (saved_dss) saved_dss->Release();
@@ -1543,7 +1627,8 @@ static void composite_to_rtv_impl(ID3D11DeviceContext *context,
                      " yflip=" + (y_flip ? "1" : "0") +
                      " size=" + std::to_string(target_w > 0 ? target_w : static_cast<std::uint32_t>(out_vp.Width)) +
                      "x" + std::to_string(target_h > 0 ? target_h : static_cast<std::uint32_t>(out_vp.Height)) +
-                     " token=" + std::to_string(token));
+                     " token=" + std::to_string(token) +
+                     " unjit=" + std::string(unjit_applied ? "1" : "0"));
         }
     }
     else
@@ -1556,7 +1641,8 @@ static void composite_to_rtv_impl(ID3D11DeviceContext *context,
                      " render=" + std::to_string(render_w) + "x" + std::to_string(render_h) +
                      " display=" + std::to_string(display_w) + "x" + std::to_string(display_h) +
                      " hires=" + (use_hires ? "1" : "0") +
-                     " token=" + std::to_string(token));
+                     " token=" + std::to_string(token) +
+                     " unjit=" + std::string(unjit_applied ? "1" : "0"));
         }
     }
 }
@@ -1588,14 +1674,8 @@ void discard_token(std::uint32_t token)
     if (token == 0 || token > k_overlay_slots)
         return;
     std::lock_guard lock(g_ov_mutex);
-    OverlaySlot &slot = g_slots[token - 1];
     // 只复位状态字段，保留已分配的 texture/rtv/srv/hires 供下帧零分配复用。
-    slot.active = false;
-    slot.in_flight = false;
-    slot.cleared_this_frame = false;
-    slot.hires_cleared_this_frame = false;
-    slot.hires_used = false;
-    slot.key_color = nullptr;
+    reset_slot_state_locked(g_slots[token - 1]);
 }
 
 void poll_diag_toggle_hotkey()

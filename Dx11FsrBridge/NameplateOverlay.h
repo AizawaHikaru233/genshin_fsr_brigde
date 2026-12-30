@@ -100,6 +100,13 @@ std::uint32_t take_pending_token(ID3D11Texture2D *color_tex);
 // dispatch 失败或走原生回退时把 token 放回，供原生回退路径合成使用。
 void put_back_token(ID3D11Texture2D *color_tex, std::uint32_t token);
 
+// 2026-12-30（Issue #45）：绑定本帧 render-size 像素 jitter 到已摘取的 in_flight 槽位。
+void set_token_jitter(std::uint32_t token,
+                      float jitter_x,
+                      float jitter_y,
+                      std::uint32_t render_w,
+                      std::uint32_t render_h);
+
 // 在 FfxBackend（同步/异步 finish_instance/NGX）写完 output_tex 后，或原生回退 draw 结束后调用：
 // 若 token != 0 且有效：完整保存并还原 D3D11 管线状态，把 OverlayRT 以 Premultiplied Alpha 合成到
 // output_tex，最后归还槽位（释放引用）。

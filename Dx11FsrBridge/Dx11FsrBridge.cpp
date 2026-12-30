@@ -9731,6 +9731,13 @@ bool try_fb_upscale_draw(
                     nameplate_overlay::poll_diag_toggle_hotkey();
 #endif
                     sdk_in.overlay_token = nameplate_overlay::take_pending_token(color_tex);
+                    // 2026-12-30（Issue #45）：把当前帧已映射的 render 像素 jitter 绑定到名牌分流槽位，供合成阶段反抖动。
+                    if (sdk_in.overlay_token != 0)
+                    {
+                        nameplate_overlay::set_token_jitter(sdk_in.overlay_token,
+                                                            sdk_in.jitter_x, sdk_in.jitter_y,
+                                                            sdk_in.render_w, sdk_in.render_h);
+                    }
                 }
                 // 2026-12-25（NGX Reflex Phase 2）：主起点已移至本帧首个 OMSetRenderTargets* 绑定；
                 // 此处保留 on_upscale_submit()（内部委托 on_render_submit_start）作为跳过 RT 绑定帧的兜底。
