@@ -3846,6 +3846,10 @@ std::uint32_t last_presented_frames() noexcept;
 std::uint32_t pcl_ping_message() noexcept;
 void on_pcl_ping_message() noexcept;
 void set_upscaler_paused(bool paused) noexcept;
+// 2026-12-31（N 卡 DLSS-G 后台/失焦挂起）：代理在窗口失焦/最小化时挂起 DLSS-G 提交，回前台恢复。
+// XeFG 模式下直接早退（行为不变）；挂起只清 token/primed/选项缓存并下发 eOff，仅门控提交，
+// 不改 FrameStateMachine::suspended（避免清掉窗口操作失败留下的粘滞暂停态）。
+void set_background_suspended(bool background) noexcept;
 // 2026-12-25（Reflex Boost 热切）：记录目标 Boost 模式并置脏，由建链或下一帧 Present 前安全下发。
 void set_reflex_boost(bool boost) noexcept;
 bool is_reflex_boost() noexcept;

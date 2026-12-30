@@ -286,6 +286,9 @@ std::atomic<bool> g_upscaler_paused { false };
 std::atomic<bool> g_reflex_boost { false };
 std::atomic<bool> g_applied_reflex_boost { false };
 std::atomic<bool> g_reflex_opts_dirty { false };
+// 2026-12-31（N 卡 DLSS-G 后台/失焦挂起）：窗口失焦/最小化期间门控 DLSS-G 提交的唯一原子状态；
+// 由代理回调设置，on_swapchain_created 在 g_control_mutex 内复位，on_destroy 不改。
+std::atomic<bool> g_background_suspend { false };
 // 2026-12-26（DLSS-G 专属深度+运动矢量同步膨胀）：单原子打包状态
 // 0 = Off；0x80000000u = Auto（默认）；1..16 = Manual 像素半径。
 constexpr std::uint32_t kDilateMvAutoPacked = 0x80000000u;
@@ -7485,7 +7488,8 @@ bool dlssg_submission_allowed() noexcept
         g_disabled.load(std::memory_order_acquire),
         g_exiting.load(std::memory_order_acquire),
         g_user_fg_enabled.load(std::memory_order_acquire),
-        g_upscaler_paused.load(std::memory_order_acquire));
+        g_upscaler_paused.load(std::memory_order_acquire)) &&
+        !g_background_suspend.load(std::memory_order_acquire);
 }
 
 // 2026-12-25（OSD 超分后端热切协同）：停用或退让时清理跨帧瞬态捕获状态。
@@ -8214,6 +8218,9 @@ void on_swapchain_created(void *d3d11_device, void *d3d12_native_dev,
             const bool keep_disabled = g_disabled.load(std::memory_order_relaxed);
             g_frame_sm = FrameStateMachine {};
             g_frame_sm.disabled = keep_disabled;
+            // 2026-12-31（N 卡 DLSS-G 后台/失焦挂起）：新交换链复位后台标志（静默，不打印 active=0）；
+            // 新代理首帧会强制回调重新同步；同一代理 ResizeBuffers 不走本函数，保留原标志。
+            g_background_suspend.store(false, std::memory_order_release);
             g_pool_share_failed.store(false, std::memory_order_release);
             g_last_v_post = 0;
             g_cur_token = nullptr;
@@ -10320,6 +10327,14 @@ void on_present_pre(void *proxy_swapchain) noexcept
         return;
     }
 
+    // 2026-12-31（N 卡 DLSS-G 后台/失焦挂起）：后台期间门控提交；顶部清理已执行，
+    // 并把 presented 倍率重置为 1，避免 OSD 读到后台前的旧值。
+    if (g_background_suspend.load(std::memory_order_acquire))
+    {
+        g_last_presented_frames.store(1u, std::memory_order_release);
+        return;
+    }
+
     // 2026-12-25（Reflex Boost 热切）：未热切时仅 1 次 acquire 读；
     // 置于无 token 早退之前，确保非 3D 帧/菜单界面同样即时生效，且不持 g_control_mutex 调 Streamline。
     if (g_reflex_opts_dirty.load(std::memory_order_acquire) &&
@@ -11020,6 +11035,9 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
     g_hudless_ready_this_frame.store(false, std::memory_order_release);
     const std::uint32_t frame_queried_presented =
         g_frame_queried_presented.exchange(0u, std::memory_order_acq_rel);
+    // 2026-12-31（N 卡 DLSS-G 后台/失焦挂起）：后台期间不推进状态机/不查询状态，顶部已清本帧标志。
+    if (g_background_suspend.load(std::memory_order_acquire))
+        return;
     if (!g_active.load(std::memory_order_acquire) ||
         g_exiting.load(std::memory_order_acquire))
         return;
@@ -11490,6 +11508,10 @@ void on_render_submit_start() noexcept
 {
     if (!g_render_submit_pending.load(std::memory_order_acquire))
         return;
+    // 2026-12-31（N 卡 DLSS-G 后台/失焦挂起）：后台期间不发射 SimulationEnd/RenderSubmitStart 标记，
+    // 与既有跨线程早退一致，保留 pending 不清。
+    if (g_background_suspend.load(std::memory_order_acquire))
+        return;
     const DWORD ptid = g_present_thread_id.load(std::memory_order_acquire);
     if (ptid == 0u || GetCurrentThreadId() != ptid)
         return;
@@ -11581,7 +11603,10 @@ bool query_inputs_completion_fence(void *&out_fence, std::uint64_t &out_value) n
     return false;
 }
 
-void on_suspend_pre(const char *reason) noexcept
+// 2026-12-31（N 卡 DLSS-G 后台/失焦挂起）：公开 on_suspend_pre 与后台挂起共用本实现；
+// mark_sm=false 时保存并恢复 FrameStateMachine::suspended，避免后台挂起清掉窗口操作失败
+// 留下的粘滞暂停态，同时仍复用原挂起逻辑（清 token/primed/选项缓存/tags/eOff）。
+static void suspend_common(const char *reason, bool mark_sm) noexcept
 {
     g_cur_frame_fg_active.store(false, std::memory_order_release);
     clear_all_fusion_flags();
@@ -11599,7 +11624,11 @@ void on_suspend_pre(const char *reason) noexcept
         std::lock_guard<std::mutex> lock(g_control_mutex);
         if (g_exiting.load(std::memory_order_relaxed))
             return;
+        // 2026-12-31（N 卡 DLSS-G 后台/失焦挂起）：仅后台挂起需要恢复 suspended 原值。
+        const bool prev_suspended = g_frame_sm.suspended;
         act = g_frame_sm.on_suspend_pre();
+        if (!mark_sm)
+            g_frame_sm.suspended = prev_suspended;
         ft = g_cur_token;
         g_cur_token = nullptr;
         clear_primed_state_locked();
@@ -11660,6 +11689,37 @@ void on_suspend_pre(const char *reason) noexcept
         log_msg(3, std::string("ngx_dlssg suspend reason=") +
                        (reason != nullptr ? reason : "unknown"));
     }
+}
+
+void on_suspend_pre(const char *reason) noexcept
+{
+    suspend_common(reason, true);
+}
+
+// 2026-12-31（N 卡 DLSS-G 后台/失焦挂起）：XeFG 模式直接早退，行为不变；其余仅门控 DLSS-G 提交，
+// 首次置真且已激活时执行一次不置 suspended 的挂起（eOff/清 token/primed/tags），恢复只清标志。
+void set_background_suspended(bool background) noexcept
+{
+    if (g_xefg_native_mode.load(std::memory_order_acquire))
+        return;
+    if (background)
+    {
+        if (g_background_suspend.exchange(true, std::memory_order_acq_rel))
+            return;
+        // 未激活时标志会被 on_swapchain_created 复位，随后由新代理首帧回调重新同步；已激活才实际下发挂起。
+        if (g_active.load(std::memory_order_acquire) &&
+            !g_exiting.load(std::memory_order_acquire) &&
+            !g_disabled.load(std::memory_order_acquire))
+        {
+            suspend_common("background", false);
+            log_msg(2, "ngx_dlssg background_suspend active=1");
+        }
+        return;
+    }
+    if (!g_background_suspend.exchange(false, std::memory_order_acq_rel))
+        return;
+    // 不调用 on_state_post：仅门控提交，窗口操作失败留下的粘滞 suspended 保持不变。
+    log_msg(2, "ngx_dlssg background_suspend active=0");
 }
 
 void on_state_post(bool ok, std::uint32_t w, std::uint32_t h,
@@ -11828,6 +11888,8 @@ void detach_on_process_exit() noexcept
     g_vsync_unsupported_for_fg.store(false, std::memory_order_release);
     g_upscaler_paused.store(false, std::memory_order_release);
     g_reflex_opts_dirty.store(false, std::memory_order_release);
+    // 2026-12-31（N 卡 DLSS-G 后台/失焦挂起）：退出时清后台门控标志。
+    g_background_suspend.store(false, std::memory_order_release);
     g_applied_reflex_boost.store(false, std::memory_order_release);
     g_last_presented_frames.store(1u, std::memory_order_release);
     g_input_bank_idx.store(0u, std::memory_order_release);
@@ -12040,6 +12102,8 @@ void shutdown() noexcept
 {
     uninstall_nvapi_drs_preset_hook(false);
     detach_on_process_exit();
+    // 2026-12-31（N 卡 DLSS-G 后台/失焦挂起）：detach_on_process_exit 已清标志，这里显式兜底。
+    g_background_suspend.store(false, std::memory_order_release);
 }
 
 bool is_streamline_loaded() noexcept

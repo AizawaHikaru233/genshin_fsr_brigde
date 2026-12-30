@@ -6007,6 +6007,43 @@ MrtOut main(float4 pos : SV_Position)
                 LogFn prof_log_fn = nullptr;
 #endif
 
+                // 2026-12-31（N 卡 DLSS-G 后台/失焦挂起）：仅在活跃代理的 Streamline 非 TEST Present 上检测
+                // 窗口失焦/最小化并通知 DLSS-G 门控；长 Present 间隔（>=1s，如后台停止 Present 后回前台）
+                // 用一次 true→false 重置清除旧帧生成状态。前台正常节奏（<1s）只读窗口状态，不回调不写日志。
+                if (m_streamline_mode && g_active_proxy.load(std::memory_order_acquire) == this)
+                {
+                    if (!m_torn_down.load(std::memory_order_acquire) &&
+                        !g_exiting.load(std::memory_order_acquire))
+                    {
+                        const ULONGLONG now = GetTickCount64();
+                        const bool bg = m_hwnd != nullptr &&
+                                        (IsIconic(m_hwnd) != FALSE || GetForegroundWindow() != m_hwnd);
+                        const int bg_i = bg ? 1 : 0;
+                        const int prev = m_streamline_bg.exchange(bg_i, std::memory_order_acq_rel);
+                        if (prev != bg_i)
+                        {
+                            if (m_cb.streamline.on_background != nullptr)
+                                m_cb.streamline.on_background(m_cb.streamline.user, this, bg);
+                            if (m_cb.log != nullptr)
+                                m_cb.log(std::string("d3d12_proxy streamline_bg active=") +
+                                         (bg ? "1" : "0"));
+                        }
+                        const ULONGLONG last =
+                            m_last_streamline_present_ms.load(std::memory_order_acquire);
+                        if (!bg && last != 0 && now > last && (now - last) >= 1000)
+                        {
+                            if (m_cb.streamline.on_background != nullptr)
+                            {
+                                m_cb.streamline.on_background(m_cb.streamline.user, this, true);
+                                m_cb.streamline.on_background(m_cb.streamline.user, this, false);
+                            }
+                            if (m_cb.log != nullptr)
+                                m_cb.log("d3d12_proxy streamline_gap_reset gap_ms=" +
+                                         std::to_string(now - last));
+                        }
+                        m_last_streamline_present_ms.store(now, std::memory_order_release);
+                    }
+                }
                 if (m_streamline_mode && m_cb.streamline.on_present_pre != nullptr)
                     m_cb.streamline.on_present_pre(m_cb.streamline.user, this);
                 // 2026-12-23（NgxReflex 默认挂载）：非 Streamline 路径在锁外预先激活/发送 Reflex 帧起始标记。
@@ -7216,7 +7253,9 @@ MrtOut main(float4 pos : SV_Position)
                 // 2026-12-20：正常析构顺序：
                 // CAS g_active_proxy=nullptr → 锁外 on_suspend_pre("destroy") → 持锁等 GPU 空闲 →
                 // 锁外 on_destroy → 释放全部资源。
-                if (m_streamline_mode && m_streamline_ready &&
+                // 2026-12-31（N 卡 DLSS-G 后台/失焦挂起）：Streamline 回调同样按 was_active 守卫，
+                // 旧代理延迟析构不得拆掉新活跃代理的 DLSS-G 状态（后台门控依赖活跃代理归属）。
+                if (was_active && m_streamline_mode && m_streamline_ready &&
                     m_cb.streamline.on_suspend_pre != nullptr)
                 {
                     m_cb.streamline.on_suspend_pre(m_cb.streamline.user, this, "destroy");
@@ -7227,7 +7266,7 @@ MrtOut main(float4 pos : SV_Position)
                     (void)wait_idle_locked();
                     exit_fullscreen_if_needed_locked();
                 }
-                if (m_streamline_mode && m_streamline_ready &&
+                if (was_active && m_streamline_mode && m_streamline_ready &&
                     m_cb.streamline.on_destroy != nullptr)
                 {
                     m_cb.streamline.on_destroy(m_cb.streamline.user, this);
@@ -7552,6 +7591,11 @@ MrtOut main(float4 pos : SV_Position)
             std::uint32_t m_cursor = 0;
             DXGI_SWAP_CHAIN_DESC1 m_game_desc1 {};
             HWND m_hwnd = nullptr;
+            // 2026-12-31（N 卡 DLSS-G 后台/失焦挂起）：-1=未判定，0=前台，1=后台；仅活跃代理的
+            // present_sync 读写，只在状态变化时回调上层并写代理日志，前台稳态不产生日志。
+            std::atomic<int> m_streamline_bg { -1 };
+            // 2026-12-31：上一次 Streamline 非 TEST Present 的 GetTickCount64()，用于检测长间隔重置。
+            std::atomic<ULONGLONG> m_last_streamline_present_ms { 0 };
             bool m_allow_tearing = false;
             std::atomic<bool> m_fullscreen { false };
             bool m_has_last_resized_fullscreen = false;

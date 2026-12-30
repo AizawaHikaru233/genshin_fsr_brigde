@@ -280,6 +280,18 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 ---
 
+## 47. N 卡 DLSS-G 后台/失焦后帧率与 GPU 占用异常（后台挂起待验证）
+
+**现状（E0，2026-12-31）**　用户报告唯一一次在长时间切到后台后切回游戏，传送一次后出现掉帧、GPU 占用偏低，重启游戏后恢复。仓库历史日志里的 `ngx_dlssg suspend reason=` 只出现过 `resize_target` / `set_color_space1` / `set_fullscreen_state` / `process_exit`，没有最小化或失焦挂起记录。Streamline 的 DLSS-G 编程指南要求窗口操作（含最小化/最大化）前先把 DLSS-G 置为 `eOff`，否则可能不稳定。为此新增两条处理：① Present 路径检测窗口失焦或最小化时通知 DLSS-G 暂停提交（清 token、primed 状态与选项缓存并下发 `eOff`，但不改写状态机的粘滞暂停位），回前台后恢复；② 前台且与上次 Present 间隔达到 1 秒时执行一次「挂起→恢复」重置，清理后台停止 Present 期间残留的帧生成状态。另有一次 `NgxReflexSleep=0` 测试开关造成的可复现掉帧已被证伪并撤回，不作为本问题依据。**原问题尚未复现，也未验证上述处理是否修复。**
+
+**影响**　N 卡开启 DLSS-G 的用户在长时间后台或失焦后切回并传送，可能遇到帧率偏低、GPU 占用偏低，重启游戏才能恢复；后台期间桥不再向 DLSS-G 提交帧，前台正常节奏（Present 间隔小于 1 秒）行为不变。后台门控只作用于 DLSS-G，XeFG 模式直接跳过，FFX FG 与非 Streamline 路径不受影响。
+
+**推进需要什么**　需实机验证三种场景：①正常前台：4K 开启 DLSS-G 进世界，记录改前与改后的实际基线（基础帧与总帧），确认 `status=0 presented=2 mode=eOn` 且没有 `background_suspend active=1`，菜单或传送加载若出现 `streamline_gap_reset` 需记录评估；②后台/最小化：Alt-Tab 或最小化 30 秒以上再切回，后台仍持续 Present 时应看到 `streamline_bg active=1` 与 `ngx_dlssg background_suspend active=1`，后台停止 Present 时应在回前台首帧看到 `streamline_gap_reset gap_ms=...`，恢复后 `status=0 presented=2 mode=eOn`，再传送观察基础帧与 GPU 占用，且不得出现崩溃、`disabled` 或 status 非 0；③XeFG 回归：`FbFrameGenBackend=xefg` 跑一局，确认没有 `ngx_dlssg background_suspend`（代理 `streamline_bg` 日志可保留）、XeFG 状态与行为不变。只有原问题能稳定复现，才能确认这些处理是否有效；若出现黑屏、卡死、status 非 0 或正常前台误触发，应立即回退并记录。
+
+**相关代码位置**　`Dx11FsrBridge/D3D12SwapChainProxy.h`（`StreamlineHooks::on_background`）、`Dx11FsrBridge/D3D12SwapChainProxy.cpp`（`SwapChainProxy::m_streamline_bg`、`m_last_streamline_present_ms`、`present_sync`、`destroy`）、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`cb.streamline.on_background`）、`Dx11FsrBridge/NgxDlssG.h` / `Dx11FsrBridge/NgxDlssG.cpp`（`set_background_suspended`、`suspend_common`、`dlssg_submission_allowed`、`on_swapchain_created`、`on_present_pre`、`on_present_post`、`on_render_submit_start`、`detach_on_process_exit`、`shutdown`）。
+
+---
+
 ## 已解决
 
 ### `g_hdr` / `set_hdr` 死状态清理（原 §38 第一组，2026-12-05）
