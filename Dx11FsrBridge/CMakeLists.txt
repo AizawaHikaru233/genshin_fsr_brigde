@@ -503,6 +503,9 @@ if(DX11FSRBRIDGE_ENABLE_NGX)
         NgxProviderProbe.cpp
     )
     fsrbridge_configure_test(NgxReactiveHotToggleTest)
+    if(DX11FSRBRIDGE_DIAGNOSTICS_ON)
+        target_sources(NgxReactiveHotToggleTest PRIVATE NgxDiagCopyGpu.cpp)
+    endif()
     target_include_directories(NgxReactiveHotToggleTest PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}"
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ngx"

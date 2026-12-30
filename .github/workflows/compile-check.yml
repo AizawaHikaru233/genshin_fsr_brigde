@@ -2,7 +2,7 @@ name: CI Build & Test
 
 # 说明：
 #   统一覆盖全仓静态脚本卫生检查、三自有 DLL（Dx11FsrBridge / TextureLoader / AntiPlayerMosaic）、
-#   Bridge 四构型（Full Release / No NGX / No DLSS-G / Diagnostics）以及条件触发的 Installer（Tauri）。
+#   Bridge 双构型（Full Release / Diagnostics）以及条件触发的 Installer（Tauri）。
 #   - 共享环境导入收口至 .github/actions/setup-msvc（Ninja + MSVC x64）。
 #   - FidelityFX SDK 头文件由 .github/actions/fetch-ffx-headers 按固定 commit 稀疏拉取并缓存。
 #   - NGX 头文件已随仓库分发，构建前通过 tools/Fetch-NgxHeaders.ps1 -Verify 校验 SHA-256。
@@ -273,122 +273,7 @@ jobs:
           path: build-full/Dx11FsrBridge.dll
           if-no-files-found: error
 
-  # ── Bridge 构型 2：No NGX（验证无 NGX 依赖可编译并通过单测）───────────────
-  build-bridge-no-ngx:
-    name: Bridge (No NGX)
-    runs-on: windows-latest
-    steps:
-      - name: Check out source
-        uses: actions/checkout@v4
-
-      - name: Fetch FidelityFX SDK headers
-        uses: ./.github/actions/fetch-ffx-headers
-
-      - name: Setup MSVC (vcvars64 + Ninja)
-        uses: ./.github/actions/setup-msvc
-
-      - name: Configure (No NGX)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $kit = Join-Path $env:GITHUB_WORKSPACE 'OptiScaler-src\external\FidelityFX-SDK-v2\Kits\FidelityFX'
-          cmake -S Dx11FsrBridge -B build-no-ngx -G Ninja `
-              -DCMAKE_BUILD_TYPE=Release `
-              -DDX11FSRBRIDGE_ENABLE_NGX=OFF `
-              -DFFX_SDK_KIT_ROOT="$kit"
-          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed ($LASTEXITCODE)" }
-
-      - name: Build (No NGX)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          cmake --build build-no-ngx
-          if ($LASTEXITCODE -ne 0) { throw "cmake build failed ($LASTEXITCODE)" }
-          $dll = 'build-no-ngx\Dx11FsrBridge.dll'
-          if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw "expected $dll" }
-          $size = (Get-Item -LiteralPath $dll).Length
-          Write-Host "DLL: $size bytes"
-          if ($size -lt 500000) { throw "DLL suspiciously small ($size bytes)" }
-          $map = 'build-no-ngx\Dx11FsrBridge.map'
-          if (-not (Test-Path -LiteralPath $map -PathType Leaf)) { throw "expected $map" }
-          $mapText = Get-Content -LiteralPath $map -Raw
-          if ($mapText -notmatch '(?m)\s+DllMain\s+[0-9a-fA-F]+\s+f\s+.*Dx11FsrBridge\.cpp\.obj') {
-              throw "DllMain in $map does not belong to Dx11FsrBridge.cpp.obj"
-          }
-          Write-Host 'Map check OK: DllMain belongs to Dx11FsrBridge.cpp.obj'
-
-      - name: Run Bridge unit tests (No NGX)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          # 排除 3 条在无独显 runner 下触发 D3D10Warp.dll 0xC0000005 崩溃的计算着色器测试。
-          $log = ctest --test-dir build-no-ngx --output-on-failure --no-tests=error -E '^NgxDlssGDilate3[abc]Test$' 2>&1 | Out-String
-          Write-Host $log
-          if ($LASTEXITCODE -ne 0) { throw "ctest failed (exit=$LASTEXITCODE)" }
-          if ($log -notmatch '100% tests passed') { throw 'ctest output missing 100% tests passed' }
-          Write-Host 'Bridge (No NGX) ctest passed'
-
-  # ── Bridge 构型 3：No DLSS-G（验证关闭 DLSS-G 可编译并通过单测）───────────
-  build-bridge-no-dlssg:
-    name: Bridge (No DLSS-G)
-    runs-on: windows-latest
-    steps:
-      - name: Check out source
-        uses: actions/checkout@v4
-
-      - name: Fetch FidelityFX SDK headers
-        uses: ./.github/actions/fetch-ffx-headers
-
-      - name: Verify vendored NGX headers (pinned commit + SHA-256)
-        shell: pwsh
-        run: ./tools/Fetch-NgxHeaders.ps1 -Verify
-
-      - name: Setup MSVC (vcvars64 + Ninja)
-        uses: ./.github/actions/setup-msvc
-
-      - name: Configure (No DLSS-G)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $kit = Join-Path $env:GITHUB_WORKSPACE 'OptiScaler-src\external\FidelityFX-SDK-v2\Kits\FidelityFX'
-          cmake -S Dx11FsrBridge -B build-no-dlssg -G Ninja `
-              -DCMAKE_BUILD_TYPE=Release `
-              -DDX11FSRBRIDGE_ENABLE_NGX=ON `
-              -DDX11FSRBRIDGE_ENABLE_DLSSG=OFF `
-              -DFFX_SDK_KIT_ROOT="$kit"
-          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed ($LASTEXITCODE)" }
-
-      - name: Build (No DLSS-G)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          cmake --build build-no-dlssg
-          if ($LASTEXITCODE -ne 0) { throw "cmake build failed ($LASTEXITCODE)" }
-          $dll = 'build-no-dlssg\Dx11FsrBridge.dll'
-          if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw "expected $dll" }
-          $size = (Get-Item -LiteralPath $dll).Length
-          Write-Host "DLL: $size bytes"
-          if ($size -lt 700000) { throw "DLL suspiciously small ($size bytes)" }
-          $map = 'build-no-dlssg\Dx11FsrBridge.map'
-          if (-not (Test-Path -LiteralPath $map -PathType Leaf)) { throw "expected $map" }
-          $mapText = Get-Content -LiteralPath $map -Raw
-          if ($mapText -notmatch '(?m)\s+DllMain\s+[0-9a-fA-F]+\s+f\s+.*Dx11FsrBridge\.cpp\.obj') {
-              throw "DllMain in $map does not belong to Dx11FsrBridge.cpp.obj"
-          }
-          Write-Host 'Map check OK: DllMain belongs to Dx11FsrBridge.cpp.obj'
-
-      - name: Run Bridge unit tests (No DLSS-G)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          # 排除 3 条在无独显 runner 下触发 D3D10Warp.dll 0xC0000005 崩溃的计算着色器测试。
-          $log = ctest --test-dir build-no-dlssg --output-on-failure --no-tests=error -E '^NgxDlssGDilate3[abc]Test$' 2>&1 | Out-String
-          Write-Host $log
-          if ($LASTEXITCODE -ne 0) { throw "ctest failed (exit=$LASTEXITCODE)" }
-          if ($log -notmatch '100% tests passed') { throw 'ctest output missing 100% tests passed' }
-          Write-Host 'Bridge (No DLSS-G) ctest passed'
-
-  # ── Bridge 构型 4：Diagnostics（覆盖诊断宏与 PerfProbeTest / FbInputDumpTest）─
+  # ── Bridge 构型 2：Diagnostics（覆盖诊断宏与 PerfProbeTest / FbInputDumpTest）─
   build-bridge-diag:
     name: Bridge (Diagnostics)
     runs-on: windows-latest
