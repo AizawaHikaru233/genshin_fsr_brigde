@@ -1,0 +1,59 @@
+name: Setup MSVC (vcvars64 + Ninja)
+description: Import MSVC x64 developer environment into GITHUB_ENV and verify cl.exe, link.exe, and ninja.exe.
+
+runs:
+  using: composite
+  steps:
+    - name: Import MSVC environment (vcvars64)
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+        if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
+            throw "vswhere.exe not found at $vswhere"
+        }
+        $vsPath = & $vswhere -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath
+        if (-not $vsPath) { throw 'Visual Studio with C++ tools not found' }
+        Write-Host "VS: $vsPath"
+
+        $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
+        if (-not (Test-Path -LiteralPath $vcvars -PathType Leaf)) {
+            throw "vcvars64.bat not found at $vcvars"
+        }
+
+        # 必须用 cmd /c 跑 bat 再 set 导出：直接 . $vcvars 在 pwsh 里不生效。
+        $snapshot = & cmd.exe /c "`"$vcvars`" >nul 2>&1 && set"
+        if ($LASTEXITCODE -ne 0) { throw "vcvars64.bat failed (exit=$LASTEXITCODE)" }
+
+        # GitHub Actions 的每个 run 都在独立进程里执行，必须写进 GITHUB_ENV。
+        $lines = [System.Collections.Generic.List[string]]::new()
+        foreach ($line in $snapshot) {
+            if ($line -match '^([A-Za-z_][A-Za-z0-9_.()]*)=(.*)$') {
+                $name = $matches[1]
+                $value = $matches[2]
+                if ($value.Contains("`n") -or $value.Contains("`r")) { continue }
+                $lines.Add("$name=$value")
+            }
+        }
+        if ($lines.Count -eq 0) { throw 'vcvars64.bat produced no environment variables' }
+        # UTF-8 无 BOM：带 BOM 会让 runner 把首个变量名读成 \uFEFFPATH，PATH 静默丢失。
+        [IO.File]::AppendAllText($env:GITHUB_ENV, (($lines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+        Write-Host "Exported $($lines.Count) environment variables to GITHUB_ENV"
+
+        # 同时应用到本进程，让下方自检反映真实状态。
+        foreach ($entry in $lines) {
+            $i = $entry.IndexOf('=')
+            if ($i -gt 0) {
+                try { Set-Item -Path "Env:$($entry.Substring(0, $i))" -Value $entry.Substring($i + 1) } catch { }
+            }
+        }
+
+        foreach ($tool in @('cl.exe', 'link.exe', 'ninja.exe')) {
+            $cmd = Get-Command $tool -ErrorAction SilentlyContinue
+            if (-not $cmd) { throw "$tool not found on PATH after vcvars import" }
+            Write-Host "  $tool -> $($cmd.Source)"
+        }
+        if (-not $env:INCLUDE) { throw 'INCLUDE is not set after vcvars import' }
+        if (-not $env:LIB)     { throw 'LIB is not set after vcvars import' }

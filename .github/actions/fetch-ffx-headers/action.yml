@@ -1,0 +1,57 @@
+name: Fetch FidelityFX SDK Headers
+description: Sparse-checkout and cache pinned AMD FidelityFX SDK headers matching Dx11FsrBridge default kit path.
+
+inputs:
+  commit:
+    description: Pinned commit SHA in GPUOpen-LibrariesAndSDKs/FidelityFX-SDK
+    required: false
+    default: '7539ae8b6568ad29ed78a753404351daf3b5cca7'
+
+runs:
+  using: composite
+  steps:
+    - name: Cache FidelityFX SDK headers
+      id: cache-ffx
+      uses: actions/cache@v4
+      with:
+        path: OptiScaler-src/external/FidelityFX-SDK-v2/Kits/FidelityFX
+        key: ffx-sdk-headers-${{ inputs.commit }}
+
+    - name: Sparse-checkout FidelityFX SDK headers
+      if: steps.cache-ffx.outputs.cache-hit != 'true'
+      shell: pwsh
+      env:
+        FFX_COMMIT: ${{ inputs.commit }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $dest = Join-Path $env:GITHUB_WORKSPACE 'OptiScaler-src\external\FidelityFX-SDK-v2'
+        if (Test-Path -LiteralPath $dest) {
+            Remove-Item -LiteralPath $dest -Recurse -Force
+        }
+        New-Item -ItemType Directory -Path $dest -Force | Out-Null
+
+        git -C $dest init -q
+        if ($LASTEXITCODE -ne 0) { throw "git init failed ($LASTEXITCODE)" }
+        git -C $dest remote add origin https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git
+        if ($LASTEXITCODE -ne 0) { throw "git remote add failed ($LASTEXITCODE)" }
+        git -C $dest sparse-checkout init --cone
+        if ($LASTEXITCODE -ne 0) { throw "git sparse-checkout init failed ($LASTEXITCODE)" }
+        git -C $dest sparse-checkout set Kits/FidelityFX
+        if ($LASTEXITCODE -ne 0) { throw "git sparse-checkout set failed ($LASTEXITCODE)" }
+        git -C $dest fetch --depth 1 origin "$env:FFX_COMMIT"
+        if ($LASTEXITCODE -ne 0) { throw "git fetch failed ($LASTEXITCODE)" }
+        git -C $dest checkout -q FETCH_HEAD
+        if ($LASTEXITCODE -ne 0) { throw "git checkout failed ($LASTEXITCODE)" }
+
+    - name: Verify FidelityFX SDK headers
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $kit = Join-Path $env:GITHUB_WORKSPACE 'OptiScaler-src\external\FidelityFX-SDK-v2\Kits\FidelityFX'
+        foreach ($rel in @('api\include\ffx_api.h', 'upscalers\include\ffx_upscale.h')) {
+            $path = Join-Path $kit $rel
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+                throw "FidelityFX SDK header missing: $path"
+            }
+        }
+        Write-Host "FidelityFX SDK headers ready: $kit"
