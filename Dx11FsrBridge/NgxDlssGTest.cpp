@@ -4631,6 +4631,136 @@ void test_pcl_ping_message_validation()
     CHECK(!is_valid_pcl_ping_message(0xFFFFFFFFu));
 }
 
+// 2026-12-30（XeFG 双缓冲共享输入 Ping-Pong）：纯逻辑翻槽与防两帧前旧 HUDLess 回归单测。
+void test_input_bank_flipper()
+{
+    using namespace ngx_dlssg;
+
+    CHECK_EQ(kInputBankCount, 2u);
+
+    // 1) 非 XeFG（上游原生 DLSS-G）恒返回 0u、不翻槽，且 cache_valid=true 直接放行 HUDLess。
+    CHECK_EQ(select_input_bank(false, 0u), 0u);
+    CHECK_EQ(select_input_bank(false, 1u), 0u);
+    CHECK_EQ(select_input_bank(false, 3u), 0u);
+    CHECK_EQ(select_input_bank(false, 0xFFFFFFFFu), 0u);
+    CHECK_EQ(next_input_bank_after_present(false, false, 0, 0u), 0u);
+    CHECK_EQ(next_input_bank_after_present(false, true, 0, 0u), 0u);
+    CHECK_EQ(next_input_bank_after_present(false, true, -1, 0u), 0u);
+    CHECK_EQ(next_input_bank_after_present(false, false, 0, 1u), 0u);
+    CHECK_EQ(next_input_bank_after_present(false, true, 0, 1u), 0u);
+
+    // XeFG 位掩码归一化校验。
+    CHECK_EQ(select_input_bank(true, 0u), 0u);
+    CHECK_EQ(select_input_bank(true, 1u), 1u);
+    CHECK_EQ(select_input_bank(true, 2u), 0u);
+    CHECK_EQ(select_input_bank(true, 3u), 1u);
+    CHECK_EQ(select_input_bank(true, 0xFFFFFFFFu), 1u);
+    CHECK_EQ(next_input_bank_after_present(true, true, 0, 2u), 1u);
+    CHECK_EQ(next_input_bank_after_present(true, true, 0, 3u), 0u);
+    CHECK_EQ(next_input_bank_after_present(true, false, 0, 3u), 1u);
+    CHECK_EQ(next_input_bank_after_present(true, true, -2005270518, 0u), 0u);
+    CHECK_EQ(next_input_bank_after_present(true, true, -2147467259, 1u), 1u);
+    CHECK_EQ(next_input_bank_after_present(true, true, 0x087A0001, 0u), 1u);
+
+    {
+        InputBankFlipper f {};
+        CHECK_EQ(f.current(false), 0u);
+        CHECK(!f.hudless_ready_this_frame);
+        CHECK(f.can_use_hudless(false, true));
+        CHECK(!f.can_use_hudless(false, false));
+        f.on_frame_begin();
+        CHECK(f.can_use_hudless(false, true));
+        CHECK_EQ(f.on_present_post(false, true), 0u);
+        CHECK_EQ(f.current(false), 0u);
+        CHECK_EQ(f.on_present_post(false, false), 0u);
+        CHECK_EQ(f.current(false), 0u);
+    }
+
+    // 2) XeFG 3D 帧连续翻转 0 -> 1 -> 0 -> 1。
+    {
+        InputBankFlipper f {};
+        CHECK_EQ(f.current(true), 0u);
+        CHECK_EQ(f.on_present_post(true, true), 1u);
+        CHECK_EQ(f.current(true), 1u);
+        CHECK_EQ(f.on_present_post(true, true), 0u);
+        CHECK_EQ(f.current(true), 0u);
+        CHECK_EQ(f.on_present_post(true, true), 1u);
+        CHECK_EQ(f.current(true), 1u);
+    }
+
+    // 3) 非 3D 帧不翻转，并重置 hudless_ready_this_frame。
+    {
+        InputBankFlipper f {};
+        CHECK_EQ(f.on_present_post(true, true), 1u);
+        f.on_hudless_written();
+        CHECK(f.hudless_ready_this_frame);
+        CHECK(f.can_use_hudless(true, true));
+        CHECK_EQ(f.on_present_post(true, false), 1u);
+        CHECK_EQ(f.current(true), 1u);
+        CHECK(!f.hudless_ready_this_frame);
+        CHECK(!f.can_use_hudless(true, true));
+    }
+
+    // 3b) Present 失败（present_hr < 0）不翻槽，防止跳过 inputs_fence Wait 后覆写仍在飞的另一 bank。
+    {
+        InputBankFlipper f {};
+        f.on_hudless_written();
+        CHECK_EQ(f.current(true), 0u);
+        CHECK_EQ(f.on_present_post(true, true, static_cast<std::int32_t>(0x887A000Au)), 0u);
+        CHECK_EQ(f.current(true), 0u);
+        CHECK(!f.hudless_ready_this_frame);
+        // 正常 Present 成功后再翻到 bank 1；bank 1 下若 Present 失败则留在 bank 1。
+        CHECK_EQ(f.on_present_post(true, true, 0), 1u);
+        f.on_hudless_written();
+        CHECK_EQ(f.on_present_post(true, true, -1), 1u);
+        CHECK_EQ(f.current(true), 1u);
+        CHECK(!f.hudless_ready_this_frame);
+    }
+
+    // 4) 两帧前旧 HUDLess 残留拦截回归：
+    //    帧 0 写 bank 0 -> 帧 1 写 bank 1 -> 帧 2 回到 bank 0 但跳过写入（cache_valid=true）。
+    {
+        InputBankFlipper f {};
+        // 帧 0（bank 0）
+        f.on_frame_begin();
+        CHECK_EQ(f.current(true), 0u);
+        CHECK(!f.can_use_hudless(true, true));
+        f.on_hudless_written();
+        CHECK(f.can_use_hudless(true, true));
+        CHECK(!f.can_use_hudless(true, false));
+        CHECK_EQ(f.on_present_post(true, true), 1u);
+
+        // 帧 1（bank 1）
+        f.on_frame_begin();
+        CHECK_EQ(f.current(true), 1u);
+        f.on_hudless_written();
+        CHECK(f.can_use_hudless(true, true));
+        CHECK_EQ(f.on_present_post(true, true), 0u);
+
+        // 帧 2（回到 bank 0，跳过写 HUDLess，但 bank 0 缓存仍标 cache_valid=true）
+        f.on_frame_begin();
+        CHECK_EQ(f.current(true), 0u);
+        CHECK(!f.hudless_ready_this_frame);
+        CHECK(!f.can_use_hudless(true, true));
+        // 同状态下非 XeFG 仍保持上游语义放行。
+        CHECK(f.can_use_hudless(false, true));
+    }
+
+    // 5) reset() 完整复位。
+    {
+        InputBankFlipper f {};
+        CHECK_EQ(f.on_present_post(true, true), 1u);
+        f.on_hudless_written();
+        CHECK_EQ(f.active_bank, 1u);
+        CHECK(f.hudless_ready_this_frame);
+        f.reset();
+        CHECK_EQ(f.active_bank, 0u);
+        CHECK_EQ(f.current(true), 0u);
+        CHECK(!f.hudless_ready_this_frame);
+        CHECK(!f.can_use_hudless(true, true));
+    }
+}
+
 } // namespace
 
 int main()
@@ -4669,6 +4799,7 @@ int main()
     test_expected_presented_for_mode();
     test_sdr_rtv_bb_cache();
     test_pcl_ping_message_validation();
+    test_input_bank_flipper();
 
     // 2026-12-27（DLSS-G 帧生成渲染预设）：纯逻辑解析与 NVDRS_SETTING_V1 覆写测试。
     {

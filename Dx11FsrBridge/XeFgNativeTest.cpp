@@ -598,6 +598,187 @@ void test_osd_logic_xefg_integration()
     CHECK(xefg_model_str_to_idx("15") == 4 && std::strcmp(xefg_model_idx_to_str(4), "15") == 0);
 }
 
+void test_input_bank_tracker()
+{
+    using namespace xefg_native;
+
+    int d0 = 0, m0 = 0, h0 = 0;
+    int d1 = 0, m1 = 0, h1 = 0;
+    int d2 = 0, m2 = 0, h2 = 0;
+    int d3 = 0, m3 = 0, h3 = 0;
+    const InputBankKey k0 { &d0, &m0, &h0 };
+    const InputBankKey k1 { &d1, &m1, &h1 };
+    const InputBankKey k2 { &d2, &m2, &h2 };
+    const InputBankKey k3 { &d3, &m3, &h3 };
+
+    CHECK(k0.valid() && !k0.has_internal_alias() && k0.equals(k0) && !k0.equals(k1));
+    CHECK(input_keys_disjoint(k0, k1));
+    CHECK(!input_keys_disjoint(k0, k0));
+
+    // 1) 冷启动 F0 -> F1 -> F2 -> F3 稳态 ping-pong 围栏序列 [10, 10, 20, 30]
+    {
+        InputBankTracker tr {};
+        CHECK(!tr.has_pending_zero_copy());
+
+        const InputBankDecision dec0 = tr.evaluate(k0, true);
+        CHECK(dec0.allow_zero_copy && !dec0.need_flush_prev_eval && dec0.bank_idx == 0u && dec0.report_eval_fv == 0u);
+        const std::uint64_t pub0 = tr.commit_zero_copy(dec0, k0, 10u);
+        CHECK(pub0 == 10u && !tr.has_two_banks && tr.last_bank == 0 && tr.has_pending_zero_copy());
+
+        const InputBankDecision dec1 = tr.evaluate(k1, true);
+        CHECK(dec1.allow_zero_copy && !dec1.need_flush_prev_eval && dec1.bank_idx == 1u && dec1.report_eval_fv == 10u);
+        const std::uint64_t pub1 = tr.commit_zero_copy(dec1, k1, 20u);
+        CHECK(pub1 == 10u && tr.has_two_banks && tr.last_bank == 1 && tr.last_submitted_eval_fv == 20u);
+
+        const InputBankDecision dec2 = tr.evaluate(k0, true);
+        CHECK(dec2.allow_zero_copy && !dec2.need_flush_prev_eval && dec2.bank_idx == 0u && dec2.report_eval_fv == 20u);
+        const std::uint64_t pub2 = tr.commit_zero_copy(dec2, k0, 30u);
+        CHECK(pub2 == 20u && tr.has_two_banks && tr.last_bank == 0 && tr.bank_eval_fv[0] == 30u);
+
+        const InputBankDecision dec3 = tr.evaluate(k1, true);
+        CHECK(dec3.allow_zero_copy && !dec3.need_flush_prev_eval && dec3.bank_idx == 1u && dec3.report_eval_fv == 30u);
+        const std::uint64_t pub3 = tr.commit_zero_copy(dec3, k1, 40u);
+        CHECK(pub3 == 30u && tr.has_two_banks && tr.last_bank == 1 && tr.bank_eval_fv[1] == 40u);
+    }
+
+    // 2) 单缓冲 / 指针重叠退化 + commit_snapshot()
+    {
+        InputBankTracker tr {};
+        const InputBankDecision dec0 = tr.evaluate(k0, true);
+        CHECK(tr.commit_zero_copy(dec0, k0, 10u) == 10u);
+
+        // 完全同指针（单缓冲）
+        const InputBankDecision dec_same = tr.evaluate(k0, true);
+        CHECK(!dec_same.allow_zero_copy && dec_same.need_flush_prev_eval);
+        tr.commit_snapshot();
+        CHECK(!tr.has_pending_zero_copy() && tr.last_bank == -1 && !tr.has_two_banks);
+
+        // 部分指针重叠（depth 独立、mvecs 复用）
+        const InputBankDecision dec_re0 = tr.evaluate(k0, true);
+        CHECK(tr.commit_zero_copy(dec_re0, k0, 15u) == 15u);
+        const InputBankKey partial_overlap { &d1, &m0, &h1 };
+        const InputBankDecision dec_ov = tr.evaluate(partial_overlap, true);
+        CHECK(!dec_ov.allow_zero_copy && dec_ov.need_flush_prev_eval);
+        tr.commit_snapshot();
+        CHECK(!tr.has_pending_zero_copy());
+    }
+
+    // 3) 同帧内部别名防御与无效空指针
+    {
+        const InputBankKey alias_dm { &d0, &d0, &h0 };
+        const InputBankKey alias_dh { &d0, &m0, &d0 };
+        const InputBankKey alias_mh { &d0, &m0, &m0 };
+        const InputBankKey missing_m { &d0, nullptr, &h0 };
+        CHECK(alias_dm.has_internal_alias());
+        CHECK(alias_dh.has_internal_alias());
+        CHECK(alias_mh.has_internal_alias());
+        CHECK(!missing_m.valid());
+
+        InputBankTracker tr {};
+        const InputBankDecision dec0 = tr.evaluate(k0, true);
+        CHECK(tr.commit_zero_copy(dec0, k0, 10u) == 10u);
+
+        const InputBankDecision d_dm = tr.evaluate(alias_dm, true);
+        CHECK(!d_dm.allow_zero_copy && d_dm.need_flush_prev_eval);
+        const InputBankDecision d_dh = tr.evaluate(alias_dh, true);
+        CHECK(!d_dh.allow_zero_copy && d_dh.need_flush_prev_eval);
+        const InputBankDecision d_mh = tr.evaluate(alias_mh, true);
+        CHECK(!d_mh.allow_zero_copy && d_mh.need_flush_prev_eval);
+        const InputBankDecision d_inv = tr.evaluate(missing_m, true);
+        CHECK(!d_inv.allow_zero_copy && d_inv.need_flush_prev_eval);
+    }
+
+    // 4) hudless 动态从 nullptr 出现 / 消失（互异保持 zero-copy；与 prev 重叠则退化）
+    {
+        const InputBankKey k0_nohud { &d0, &m0, nullptr };
+        const InputBankKey k1_nohud { &d1, &m1, nullptr };
+        InputBankTracker tr {};
+
+        const InputBankDecision d0_dec = tr.evaluate(k0_nohud, true);
+        CHECK(d0_dec.allow_zero_copy && tr.commit_zero_copy(d0_dec, k0_nohud, 10u) == 10u);
+        const InputBankDecision d1_dec = tr.evaluate(k1_nohud, true);
+        CHECK(d1_dec.allow_zero_copy && tr.commit_zero_copy(d1_dec, k1_nohud, 20u) == 10u);
+
+        // bank 0 动态出现互异 hudless (h0) -> 保持 zero-copy
+        const InputBankDecision d2_dec = tr.evaluate(k0, true);
+        CHECK(d2_dec.allow_zero_copy && !d2_dec.need_flush_prev_eval && d2_dec.bank_idx == 0u);
+        CHECK(tr.commit_zero_copy(d2_dec, k0, 30u) == 20u);
+
+        // bank 1 若复用 prev(bank 0) 的 h0 -> 重叠强制退化并 flush
+        const InputBankKey k1_shared_hud { &d1, &m1, &h0 };
+        const InputBankDecision d_bad = tr.evaluate(k1_shared_hud, true);
+        CHECK(!d_bad.allow_zero_copy && d_bad.need_flush_prev_eval);
+
+        // bank 1 使用独立 h1 -> 保持 zero-copy；下帧 bank 0 hudless 消失 -> 仍保持 zero-copy
+        const InputBankDecision d3_dec = tr.evaluate(k1, true);
+        CHECK(d3_dec.allow_zero_copy && !d3_dec.need_flush_prev_eval && d3_dec.bank_idx == 1u);
+        CHECK(tr.commit_zero_copy(d3_dec, k1, 40u) == 30u);
+
+        const InputBankDecision d4_dec = tr.evaluate(k0_nohud, true);
+        CHECK(d4_dec.allow_zero_copy && !d4_dec.need_flush_prev_eval && d4_dec.bank_idx == 0u);
+        CHECK(tr.commit_zero_copy(d4_dec, k0_nohud, 50u) == 40u);
+    }
+
+    // 5) hw_eligible = false（非 COMMON / is_ds / 非 async_compute）强制退化并要求 flush
+    {
+        InputBankTracker tr {};
+        const InputBankDecision cold_inelig = tr.evaluate(k0, false);
+        CHECK(!cold_inelig.allow_zero_copy && !cold_inelig.need_flush_prev_eval);
+
+        const InputBankDecision d0_dec = tr.evaluate(k0, true);
+        CHECK(tr.commit_zero_copy(d0_dec, k0, 10u) == 10u);
+        const InputBankDecision hot_inelig = tr.evaluate(k1, false);
+        CHECK(!hot_inelig.allow_zero_copy && hot_inelig.need_flush_prev_eval);
+    }
+
+    // 6) 出现第 3 套纹理 (D2, M2, H2) -> need_flush_prev_eval=true, bank_idx=0 并按冷启动重新配对
+    {
+        InputBankTracker tr {};
+        CHECK(tr.commit_zero_copy(tr.evaluate(k0, true), k0, 10u) == 10u);
+        CHECK(tr.commit_zero_copy(tr.evaluate(k1, true), k1, 20u) == 10u);
+        CHECK(tr.has_two_banks);
+
+        const InputBankDecision d_third = tr.evaluate(k2, true);
+        CHECK(d_third.allow_zero_copy && d_third.need_flush_prev_eval &&
+              d_third.bank_idx == 0u && d_third.report_eval_fv == 0u);
+        // 镜像 PresentImpl 真实流程：need_flush_prev_eval 触发 FlushZeroCopyEvalFence() -> reset()
+        tr.reset();
+        const std::uint64_t pub_third = tr.commit_zero_copy(d_third, k2, 30u);
+        CHECK(pub_third == 30u && !tr.has_two_banks && tr.last_bank == 0 && tr.bank_eval_fv[0] == 30u);
+
+        // 随后新双缓冲 (k2, k3) 重新配对并进入稳态
+        const InputBankDecision d_fourth = tr.evaluate(k3, true);
+        CHECK(d_fourth.allow_zero_copy && !d_fourth.need_flush_prev_eval &&
+              d_fourth.bank_idx == 1u && d_fourth.report_eval_fv == 30u);
+        CHECK(tr.commit_zero_copy(d_fourth, k3, 40u) == 30u);
+        CHECK(tr.has_two_banks && tr.last_bank == 1);
+    }
+
+    // 7) reset() 清空待等状态；模拟排空后 commit_zero_copy 自动安全回报 cur_final_fv；cur_final_fv == 0u 防御断言
+    {
+        InputBankTracker tr {};
+        CHECK(tr.commit_zero_copy(tr.evaluate(k0, true), k0, 10u) == 10u);
+        CHECK(tr.commit_zero_copy(tr.evaluate(k1, true), k1, 20u) == 10u);
+        const InputBankDecision d_before_drain = tr.evaluate(k0, true);
+        CHECK(d_before_drain.report_eval_fv == 20u);
+
+        tr.reset();
+        CHECK(!tr.has_pending_zero_copy() && !tr.has_two_banks && tr.last_bank == -1 &&
+              tr.last_submitted_eval_fv == 0u && tr.bank_eval_fv[0] == 0u && tr.bank_eval_fv[1] == 0u);
+
+        // 即使拿着排空前的旧 decision 调 commit_zero_copy，也因 last_bank == -1 安全回报 cur_final_fv
+        CHECK(tr.commit_zero_copy(d_before_drain, k0, 30u) == 30u);
+        CHECK(!tr.has_two_banks && tr.last_bank == 0 && tr.bank_eval_fv[0] == 30u);
+
+        // cur_final_fv == 0u 防御：冷启动或后续提交 0 围栏后，has_pending_zero_copy() 必为 false
+        InputBankTracker tr_zero {};
+        CHECK(tr_zero.commit_zero_copy(tr_zero.evaluate(k0, true), k0, 0u) == 0u);
+        CHECK(!tr_zero.has_pending_zero_copy() && !tr_zero.prev_was_zero_copy);
+        CHECK(tr_zero.commit_zero_copy(tr_zero.evaluate(k1, true), k1, 0u) == 0u);
+        CHECK(!tr_zero.has_pending_zero_copy() && !tr_zero.prev_was_zero_copy);
+    }
+}
+
 } // namespace
 
 int main()
@@ -610,6 +791,7 @@ int main()
     test_first_generated_gate();
     test_low_latency_abi_layout();
     test_osd_logic_xefg_integration();
+    test_input_bank_tracker();
     if (g_failures > 0)
     {
         std::fprintf(stderr, "XeFgNativeTest FAILED (%d failure(s))\n", g_failures);

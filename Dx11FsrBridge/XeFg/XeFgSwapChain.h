@@ -302,6 +302,7 @@ private:
     void WaitVirtualBackBufferFence(std::uint64_t copy_fv);
     void WaitVirtualBackBufferReady(std::uint32_t bb_idx);
     void ClearSharedInputs() noexcept;
+    bool FlushZeroCopyEvalFence() noexcept;
     void RefreshFullscreenState() noexcept;
     void ReleaseSlotRetainedInputs(EvalSlot &slot) noexcept;
     HRESULT CopyResourceToRealBB(
@@ -375,6 +376,8 @@ private:
 
     EvalSlot m_slots[kEvalSlotCount] {};
     std::uint32_t m_eval_slot_cursor = 0u;
+    InputBankTracker m_input_banks {};
+    bool m_logged_zero_copy_active = false;
 
     ID3D12Fence *m_d2c_fence = nullptr;
     HANDLE m_d2c_fence_event = nullptr;
