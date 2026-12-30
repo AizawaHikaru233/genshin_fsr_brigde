@@ -6,7 +6,7 @@
 > 条目关闭后直接删除；要留结论就移入文末「已解决」，并注明解决它的提交。
 > **章节号一经分配不再复用** —— 条目删除后编号留空（例如 13 之后直接是 16），因为代码注释按编号引用，重编号会让旧注释指向错误条目。
 
-最后更新：2026-12-29
+最后更新：2026-12-30
 
 > 本文用 E0–E3 标注证据强度：E0 静态阅读 / E1 离线可复现实验 / E2 实机运行日志 / E3 玩家侧反馈。
 
@@ -265,6 +265,18 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 **推进需要什么**：若需在不切直派发的情况下根治，需在可稳定复现的 RDNA3 环境定位 `FrameGenerationSwapChainDX12`（v3.1.6）丢失 Tearing / 触发 60 Hz 同步的具体触发条件（如独立 UI 注销/重注册、`allowWaitForSingleObjectOnFence`、或上游新版 `amd_fidelityfx_framegeneration_dx12.dll` 是否修复）；或者评估更多 RDNA3 样本后再决定是否针对仅支持 3.1.x 的设备调整默认模式。
 
 **相关代码位置**：`Dx11FsrBridge/D3D12SwapChainProxy.cpp`（`execute_ffx_fg_present_job`、`execute_ffx_fg_direct_dispatch_locked`、`FfxApiSwapchainFramePacingTuning`、`wait_fg_presents_locked`）。
+
+---
+
+## 46. DLSS-G 与 XeFG 在运动轮廓处的黑线差异待同条件验证（暂缓）
+
+**现状与影响**　玩家反馈 XeFG 转镜时看不到黑线。现有两组记录的输入分辨率和插帧倍率不同，无法区分后端差异、输入差异与深度及运动矢量膨胀的影响。直接缩窄保护范围可能让角色或静态栏杆的黑线复现。
+
+**恢复条件**　当前保留 DLSS-G 的 `auto`。运动时角色附近的背景直线仍可能弯曲。暂缓继续调整膨胀和开发半分辨率深度与运动矢量原型。若上游模型或接口发生相关变化、出现可复现的画质回退，或取得能确认生成帧身份和实际输入尺寸的同条件样本，再评估。
+
+**恢复后如何验证**　固定超分、输入输出尺寸、真实帧率、2× 插帧和镜头路线，先在两端关闭桥接层膨胀，对比能够确认身份的生成帧。再单独恢复 DLSS-G 的 `auto`，同时检查轮廓暗影与背景直线弯曲。记录实际后端、资源尺寸、运动单位及 `motionVectorsDilated` 的传递情况。区分整条路径的表现与具体融合阶段的因果证据。
+
+**相关代码**　`Dx11FsrBridge/NgxDlssG.cpp` 的 `on_upscale_submit`、`dispatch_dilate_mv`，`Dx11FsrBridge/XeFg/XeFgNgxParams.h` 的 `set_motion_params` 和 `Dx11FsrBridge/XeFg/XeFgSwapChain.cpp` 的 `DLSSG.MVecs` 等输入绑定。
 
 ---
 
