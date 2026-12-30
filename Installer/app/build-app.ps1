@@ -1,4 +1,4 @@
-# 构建 Tauri 版安装器
+﻿# 构建 Tauri 版安装器
 #   产物：app\src-tauri\target\release\gfsr-installer.exe
 #   再复制到 app\GenshinFSRBridgeInstaller.exe；打包脚本从这里取（payload 在包根同级）
 

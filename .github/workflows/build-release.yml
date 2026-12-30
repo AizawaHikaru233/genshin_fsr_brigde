@@ -54,27 +54,12 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
-      # 取得 OptiScaler 源码树（提供 Dx11FsrBridge 需要的 FidelityFX SDK 头文件）。
-      # 只初始化 FidelityFX-SDK-v2 一个子模块：其余子模块（vulkan/spdlog/xess 等）
-      # 本构建不需要，全量递归会显著拖慢 CI。
-      #
-      # 注意：这里必须做**正常检出**（不能加 --no-checkout）——子模块更新依赖工作树。
-      # 用 --depth 1 控制体积。
-      - name: Fetch OptiScaler source tree (FidelityFX SDK headers)
+      - name: Fetch FidelityFX SDK headers
+        uses: ./.github/actions/fetch-ffx-headers
+
+      - name: Verify vendored NGX headers (pinned commit + SHA-256)
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $dest = Join-Path $env:GITHUB_WORKSPACE 'OptiScaler-src'
-          git clone --depth 1 https://github.com/optiscaler/OptiScaler.git $dest
-          git -C $dest submodule update --init --depth 1 -- external/FidelityFX-SDK-v2
-          $kit = Join-Path $dest 'external\FidelityFX-SDK-v2\Kits\FidelityFX'
-          if (-not (Test-Path (Join-Path $kit 'api\include\ffx_api.h'))) {
-            throw "FidelityFX SDK headers missing under $kit"
-          }
-          if (-not (Test-Path (Join-Path $kit 'upscalers\include\ffx_upscale.h'))) {
-            throw "FidelityFX upscaler headers missing under $kit"
-          }
-          Write-Host "FidelityFX SDK headers ready: $kit"
+        run: ./tools/Fetch-NgxHeaders.ps1 -Verify
 
       # 不再使用 ilammy/msvc-dev-cmd：Build-OnlineInstaller.ps1 自身会通过 vswhere
       # 定位 VS 并导入 vcvars64.bat（脚本第 58-76 行），双重初始化是冗余。
@@ -153,7 +138,12 @@ jobs:
 
       - name: Run Bridge CTest suite
         shell: pwsh
-        run: ctest --test-dir build-package-bridge --output-on-failure
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $log = ctest --test-dir build-package-bridge --output-on-failure --no-tests=error 2>&1 | Out-String
+          Write-Host $log
+          if ($LASTEXITCODE -ne 0) { throw "ctest failed (exit=$LASTEXITCODE)" }
+          if ($log -notmatch '100% tests passed') { throw 'ctest output missing 100% tests passed' }
 
       # 正向断言：发布包必须真的带 NGX 后端。
       # 判据取**已生成的发布包**（dist\github-release\*.7z）里的 Bridge DLL —— 构建目录里有 NGX
@@ -191,9 +181,13 @@ jobs:
           }
           Write-Host "NGX backend present in $($archive.Name) (bridge $($bytes.Length) bytes)"
 
-          # 版本一致性门禁：包名版本 == Package-Version.txt == Bridge DLL FileVersion 前缀 == release_tag（如发布）
-          & $sevenZip x $archive.FullName 'Package-Version.txt' "-o$out" -y | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "7z extraction failed for Package-Version.txt in $($archive.Name)" }
+          # 版本一致性门禁：包名版本 == Package-Version.txt == 三自有组件 DLL FileVersion 前缀 == release_tag（如发布）
+          & $sevenZip x $archive.FullName `
+              'Package-Version.txt' `
+              'payload\AntiPlayerMosaic\AntiPlayerMosaic.dll' `
+              'payload\TextureLoader\TextureLoader.dll' `
+              "-o$out" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "7z extraction failed for version check files in $($archive.Name)" }
           $pkgVersionPath = Join-Path $out 'Package-Version.txt'
           if (-not (Test-Path -LiteralPath $pkgVersionPath -PathType Leaf)) {
               throw "missing Package-Version.txt inside $($archive.Name)"
@@ -203,9 +197,21 @@ jobs:
           if ($archive.BaseName -ne "GenshinFSRBridge_v$pkgVersion") {
               throw "package filename/version mismatch: archive=$($archive.BaseName), Package-Version.txt=$pkgVersion"
           }
-          $dllVersion = [string](Get-Item -LiteralPath $dll).VersionInfo.FileVersion
-          if ($dllVersion -notlike "$pkgVersion.*") {
-              throw "Bridge DLL FileVersion mismatch: Package-Version.txt=$pkgVersion, DLL=$dllVersion"
+          $ownComponents = @(
+              @{ Name = 'Dx11FsrBridge.dll'; Path = $dll },
+              @{ Name = 'AntiPlayerMosaic.dll'; Path = (Join-Path $out 'payload\AntiPlayerMosaic\AntiPlayerMosaic.dll') },
+              @{ Name = 'TextureLoader.dll'; Path = (Join-Path $out 'payload\TextureLoader\TextureLoader.dll') }
+          )
+          $verSummary = @()
+          foreach ($comp in $ownComponents) {
+              if (-not (Test-Path -LiteralPath $comp.Path -PathType Leaf)) {
+                  throw "missing $($comp.Name) inside $($archive.Name)"
+              }
+              $compVer = [string](Get-Item -LiteralPath $comp.Path).VersionInfo.FileVersion
+              if ($compVer -notlike "$pkgVersion.*") {
+                  throw "$($comp.Name) FileVersion mismatch: Package-Version.txt=$pkgVersion, DLL=$compVer"
+              }
+              $verSummary += "$($comp.Name)=$compVer"
           }
           if ('${{ inputs.publish_release }}' -eq 'true') {
               $tagVer = '${{ inputs.release_tag }}'.TrimStart('v')
@@ -213,7 +219,7 @@ jobs:
                   throw "release_tag/package version mismatch: tag=$tagVer, package=$pkgVersion"
               }
           }
-          Write-Host "Version gates OK: package=$pkgVersion dll=$dllVersion tag='${{ inputs.release_tag }}'"
+          Write-Host "Version gates OK: package=$pkgVersion $($verSummary -join ' ') tag='${{ inputs.release_tag }}'"
 
       - name: Upload package artifact
         uses: actions/upload-artifact@v4

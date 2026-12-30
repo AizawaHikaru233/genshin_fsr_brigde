@@ -1,137 +1,125 @@
 name: Compile Check (NGX on / off)
 
 # 说明：
-#   2026-11-09（PR #12 审查 B 项）：本 workflow 解决「新增的 NgxBackend.cpp 与桥侧
-#   ~200 行 #if 分支从未被任何自动化编译过」的问题。
-#
-#   两个构型都要过：
-#     - NGX OFF：显式 -DDX11FSRBRIDGE_ENABLE_NGX=OFF，验证「关掉后端仍能构建」与无 LNK2019。
-#     - NGX ON ：默认构型（与发布包同一条路径），验证真编译且产物里确实有 NGX 字符串。
-#
-#   2026-11-10：NVIDIA NGX 头已随仓库分发（Dx11FsrBridge/third_party/ngx/，许可与来源见
-#   该目录 NOTICE.md）⇒ ON 构型不再联网取头。改为先跑 Fetch-NgxHeaders.ps1 -Verify：
-#   按固定 commit a291cc7 的 SHA-256 校验入库的两个头（不跟分支，避免上游一改就红）；
-#   任何人手改入库头文件都会在这里失败，而不是悄悄编出一个与发布包不同的 DLL。
+#   统一覆盖仓库的静态脚本卫生检查、三自有 DLL（Dx11FsrBridge / TextureLoader / AntiPlayerMosaic）
+#   以及 Bridge 的三构型编译（NGX ON / NGX OFF / DLSSG OFF）与单测。
+#   - 共享环境导入收口至 .github/actions/setup-msvc（Ninja + MSVC x64）。
+#   - FidelityFX SDK 头文件由 .github/actions/fetch-ffx-headers 按固定 commit 稀疏拉取并缓存。
+#   - NGX 头文件已随仓库分发，构建前通过 tools/Fetch-NgxHeaders.ps1 -Verify 校验 SHA-256。
 
 on:
-  # 2026-11-10（用户要求）：取消 push 触发 —— 原配置在 main 与 feat/** 上每次提交都跑
-  # 两套 NGX 构型（各需克隆 OptiScaler 源码树 + 拉取 NGX 头文件），代价与收益不成比例。
-  # 合并后不复跑：PR 上的那一次编译已覆盖同一份内容，发布包由手动 workflow 构建。
-  # 文档类改动不触发（改不动编译结果），避免纯文档提交白跑一次 CI。
   pull_request:
     paths-ignore:
       - '**/*.md'
       - 'docs/**'
   workflow_dispatch:
 
+concurrency:
+  group: compile-check-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
-  # ── 构型 1：NGX OFF（不依赖任何外部专有头文件）──────────────────────────
-  build-ngx-off:
-    name: NGX OFF
+  # ── 静态检查：NGX 头校验 / 脚本编码与 PS 5.1 解析 / 文案合规 ─────────────
+  static-checks:
+    name: Static & Script Hygiene
     runs-on: windows-latest
     steps:
       - name: Check out source
         uses: actions/checkout@v4
 
-      - name: Fetch OptiScaler source tree (FidelityFX SDK headers)
+      - name: Verify vendored NGX headers (pinned commit + SHA-256)
+        shell: pwsh
+        run: ./tools/Fetch-NgxHeaders.ps1 -Verify
+
+      - name: Verify PowerShell scripts (UTF-8 BOM + Windows PowerShell 5.1 parse)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $dest = Join-Path $env:GITHUB_WORKSPACE 'OptiScaler-src'
-          git clone --depth 1 https://github.com/optiscaler/OptiScaler.git $dest
-          git -C $dest submodule update --init --depth 1 -- external/FidelityFX-SDK-v2
-          $kit = Join-Path $dest 'external\FidelityFX-SDK-v2\Kits\FidelityFX'
-          if (-not (Test-Path (Join-Path $kit 'api\include\ffx_api.h'))) {
-            throw "FidelityFX SDK headers missing under $kit"
-          }
-          Write-Host "FidelityFX SDK headers ready: $kit"
+          $ps1s = @(git ls-files '*.ps1')
+          if ($LASTEXITCODE -ne 0) { throw "git ls-files '*.ps1' failed ($LASTEXITCODE)" }
+          if ($ps1s.Count -eq 0) { throw 'no tracked .ps1 files found' }
 
-      - name: Import MSVC environment (vcvars64)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
-          if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
-              throw "vswhere.exe not found at $vswhere"
-          }
-          $vsPath = & $vswhere -latest -products * `
-              -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
-              -property installationPath
-          if (-not $vsPath) { throw 'Visual Studio with C++ tools not found' }
-          Write-Host "VS: $vsPath"
-
-          $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
-          if (-not (Test-Path -LiteralPath $vcvars -PathType Leaf)) {
-              throw "vcvars64.bat not found at $vcvars"
-          }
-
-          # 必须用 cmd /c 跑 bat 再 set 导出：直接 . $vcvars 在 pwsh 里不生效。
-          $snapshot = & cmd.exe /c "`"$vcvars`" >nul 2>&1 && set"
-
-          # ⚠️ 关键（审核 C-1 修复）：GitHub Actions 的每个 run: 都在**独立进程**里执行，
-          # 在本 step 内 Set-Item Env: 只改本进程，**下一个 step 完全看不到**（实测：
-          # 导入 step 里 nmake 可解析，下一 step 里 INCLUDE 为空、nmake 不在 PATH）。
-          # 因此必须写进 $GITHUB_ENV —— runner 会在后续每个 step 启动前重新注入。
-          $lines = [System.Collections.Generic.List[string]]::new()
-          foreach ($line in $snapshot) {
-              if ($line -match '^([A-Za-z_][A-Za-z0-9_.()]*)=(.*)$') {
-                  $name = $matches[1]
-                  $value = $matches[2]
-                  # 多行值无法用 NAME=VALUE 表示；vcvars 实际不会产生，出现则跳过。
-                  if ($value.Contains("`n") -or $value.Contains("`r")) { continue }
-                  $lines.Add("$name=$value")
+          $noBom = [System.Collections.Generic.List[string]]::new()
+          foreach ($f in $ps1s) {
+              $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $f).Path)
+              $hasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+              if (-not $hasBom) {
+                  $noBom.Add($f)
               }
           }
-          if ($lines.Count -eq 0) { throw 'vcvars64.bat produced no environment variables' }
-          # UTF-8 **无 BOM**：带 BOM 会让 runner 把首个变量名读成 \uFEFFPATH，PATH 静默丢失。
-          [IO.File]::AppendAllText($env:GITHUB_ENV, (($lines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
-          Write-Host "Exported $($lines.Count) environment variables to GITHUB_ENV"
+          if ($noBom.Count -gt 0) {
+              throw ("Tracked .ps1 missing UTF-8 BOM:`n  " + ($noBom -join "`n  "))
+          }
 
-          # 同时应用到本进程，好让下面的自检反映**真实**状态（而不是靠猜 GITHUB_ENV 写对了）。
-          foreach ($entry in $lines) {
-              $i = $entry.IndexOf('=')
-              if ($i -gt 0) {
-                  try { Set-Item -Path "Env:$($entry.Substring(0, $i))" -Value $entry.Substring($i + 1) } catch { }
+          $winPs = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+          if (-not (Test-Path -LiteralPath $winPs -PathType Leaf)) {
+              throw "Windows PowerShell 5.1 not found at $winPs"
+          }
+          $parseScript = @'
+          $ErrorActionPreference = 'Stop'
+          $files = @(git ls-files '*.ps1')
+          $bad = @()
+          foreach ($f in $files) {
+              $tokens = $null
+              $errs = $null
+              [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath $f).Path, [ref]$tokens, [ref]$errs)
+              if ($errs -and $errs.Count -gt 0) {
+                  foreach ($e in $errs) {
+                      $bad += "${f}:$($e.Extent.StartLineNumber): $($e.Message)"
+                  }
               }
           }
-
-          # 验证关键工具已就位（失败关闭）：本 step 装不好，后续 step 也不会好。
-          foreach ($tool in @('cl.exe', 'nmake.exe', 'link.exe')) {
-              $cmd = Get-Command $tool -ErrorAction SilentlyContinue
-              if (-not $cmd) { throw "$tool not found on PATH after vcvars import" }
-              Write-Host "  $tool -> $($cmd.Source)"
+          if ($bad.Count -gt 0) {
+              Write-Error ("PS 5.1 parse errors:`n" + ($bad -join "`n"))
+              exit 1
           }
-          if (-not $env:INCLUDE) { throw 'INCLUDE is not set after vcvars import' }
-          if (-not $env:LIB)     { throw 'LIB is not set after vcvars import' }
+          Write-Host "PS 5.1 parse OK: $($files.Count) file(s)"
+          '@
+          & $winPs -NoProfile -NonInteractive -Command $parseScript
+          if ($LASTEXITCODE -ne 0) { throw "Windows PowerShell 5.1 parse check failed ($LASTEXITCODE)" }
+          Write-Host "UTF-8 BOM + PS 5.1 parse OK: $($ps1s.Count) file(s)"
 
-      - name: Configure (NGX OFF)
+      - name: Verify batch scripts (no BOM + pure ASCII)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $kit = Join-Path $env:GITHUB_WORKSPACE 'OptiScaler-src\external\FidelityFX-SDK-v2\Kits\FidelityFX'
-          cmake -S Dx11FsrBridge -B build-off -G "NMake Makefiles" `
-              -DCMAKE_BUILD_TYPE=Release `
-              -DDX11FSRBRIDGE_ENABLE_NGX=OFF `
-              -DFFX_SDK_KIT_ROOT="$kit"
+          $bats = @(git ls-files '*.bat')
+          if ($LASTEXITCODE -ne 0) { throw "git ls-files '*.bat' failed ($LASTEXITCODE)" }
+          $bad = [System.Collections.Generic.List[string]]::new()
+          foreach ($f in $bats) {
+              $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $f).Path)
+              $hasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+              $nonAscii = @($bytes | Where-Object { $_ -gt 127 }).Count
+              if ($hasBom -or $nonAscii -gt 0) {
+                  $bad.Add("${f}: bom=$hasBom nonAscii=$nonAscii")
+              }
+          }
+          if ($bad.Count -gt 0) {
+              throw ("Invalid .bat encoding:`n  " + ($bad -join "`n  "))
+          }
+          Write-Host "Batch ASCII/no-BOM OK: $($bats.Count) file(s)"
 
-      - name: Build (NGX OFF)
+      - name: Verify no forbidden packaging labels (AGENTS.md 4.G)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          cmake --build build-off
-          $dll = 'build-off\Dx11FsrBridge.dll'
-          if (-not (Test-Path $dll)) { throw "expected $dll" }
-          $size = (Get-Item $dll).Length
-          Write-Host "DLL: $size bytes"
-          # 2026-11-09（审核 C-6）：阈值由 100000 收紧。实测 NGX OFF = 598528 B；
-          # 500000 仍留约 16% 余量，但能抓住「DllMain 落进匿名命名空间」那类
-          # 静默缩水（AGENTS.md §三 #1 记录 575488→76800 B）。
-          if ($size -lt 500000) { throw "DLL suspiciously small ($size bytes)" }
+          # 使用 \u 转义在运行期构造正则，避免 workflow 文件本身包含受限词面。
+          $pattern = [regex]::Unescape('\u5408\u89c4\u5305|\u56fd\u5185\u5305|\u5b8c\u6574\u5305')
+          $hits = git grep -n -I -E $pattern -- . ':(exclude)AGENTS.md' ':(exclude).github/workflows/build-release.yml'
+          $rc = $LASTEXITCODE
+          if ($rc -eq 0) {
+              Write-Host ($hits -join "`n")
+              throw 'Forbidden packaging label found in tracked files'
+          }
+          if ($rc -ne 1) {
+              throw "git grep failed unexpectedly (exit=$rc)"
+          }
+          Write-Host 'No forbidden packaging labels found'
 
-  # ── 构型 2：NGX ON（头已入库，先按固定 commit 的 SHA-256 校验再编）────────
+  # ── 构型 1：NGX ON（默认发布构型 + 全部 29 条单测）───────────────────────
   build-ngx-on:
     name: NGX ON
     runs-on: windows-latest
@@ -139,136 +127,103 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
-      - name: Fetch OptiScaler source tree (FidelityFX SDK headers)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $dest = Join-Path $env:GITHUB_WORKSPACE 'OptiScaler-src'
-          git clone --depth 1 https://github.com/optiscaler/OptiScaler.git $dest
-          git -C $dest submodule update --init --depth 1 -- external/FidelityFX-SDK-v2
-          $kit = Join-Path $dest 'external\FidelityFX-SDK-v2\Kits\FidelityFX'
-          if (-not (Test-Path (Join-Path $kit 'api\include\ffx_api.h'))) {
-            throw "FidelityFX SDK headers missing under $kit"
-          }
-          Write-Host "FidelityFX SDK headers ready: $kit"
+      - name: Fetch FidelityFX SDK headers
+        uses: ./.github/actions/fetch-ffx-headers
 
       - name: Verify vendored NGX headers (pinned commit + SHA-256)
         shell: pwsh
         run: ./tools/Fetch-NgxHeaders.ps1 -Verify
 
-      - name: Import MSVC environment (vcvars64)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
-          if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
-              throw "vswhere.exe not found at $vswhere"
-          }
-          $vsPath = & $vswhere -latest -products * `
-              -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
-              -property installationPath
-          if (-not $vsPath) { throw 'Visual Studio with C++ tools not found' }
-          Write-Host "VS: $vsPath"
-
-          $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
-          if (-not (Test-Path -LiteralPath $vcvars -PathType Leaf)) {
-              throw "vcvars64.bat not found at $vcvars"
-          }
-
-          # 必须用 cmd /c 跑 bat 再 set 导出：直接 . $vcvars 在 pwsh 里不生效。
-          $snapshot = & cmd.exe /c "`"$vcvars`" >nul 2>&1 && set"
-
-          # ⚠️ 关键（审核 C-1 修复）：GitHub Actions 的每个 run: 都在**独立进程**里执行，
-          # 在本 step 内 Set-Item Env: 只改本进程，**下一个 step 完全看不到**（实测：
-          # 导入 step 里 nmake 可解析，下一 step 里 INCLUDE 为空、nmake 不在 PATH）。
-          # 因此必须写进 $GITHUB_ENV —— runner 会在后续每个 step 启动前重新注入。
-          $lines = [System.Collections.Generic.List[string]]::new()
-          foreach ($line in $snapshot) {
-              if ($line -match '^([A-Za-z_][A-Za-z0-9_.()]*)=(.*)$') {
-                  $name = $matches[1]
-                  $value = $matches[2]
-                  # 多行值无法用 NAME=VALUE 表示；vcvars 实际不会产生，出现则跳过。
-                  if ($value.Contains("`n") -or $value.Contains("`r")) { continue }
-                  $lines.Add("$name=$value")
-              }
-          }
-          if ($lines.Count -eq 0) { throw 'vcvars64.bat produced no environment variables' }
-          # UTF-8 **无 BOM**：带 BOM 会让 runner 把首个变量名读成 \uFEFFPATH，PATH 静默丢失。
-          [IO.File]::AppendAllText($env:GITHUB_ENV, (($lines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
-          Write-Host "Exported $($lines.Count) environment variables to GITHUB_ENV"
-
-          # 同时应用到本进程，好让下面的自检反映**真实**状态（而不是靠猜 GITHUB_ENV 写对了）。
-          foreach ($entry in $lines) {
-              $i = $entry.IndexOf('=')
-              if ($i -gt 0) {
-                  try { Set-Item -Path "Env:$($entry.Substring(0, $i))" -Value $entry.Substring($i + 1) } catch { }
-              }
-          }
-
-          # 验证关键工具已就位（失败关闭）：本 step 装不好，后续 step 也不会好。
-          foreach ($tool in @('cl.exe', 'nmake.exe', 'link.exe')) {
-              $cmd = Get-Command $tool -ErrorAction SilentlyContinue
-              if (-not $cmd) { throw "$tool not found on PATH after vcvars import" }
-              Write-Host "  $tool -> $($cmd.Source)"
-          }
-          if (-not $env:INCLUDE) { throw 'INCLUDE is not set after vcvars import' }
-          if (-not $env:LIB)     { throw 'LIB is not set after vcvars import' }
+      - name: Setup MSVC (vcvars64 + Ninja)
+        uses: ./.github/actions/setup-msvc
 
       - name: Configure (NGX ON)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $kit = Join-Path $env:GITHUB_WORKSPACE 'OptiScaler-src\external\FidelityFX-SDK-v2\Kits\FidelityFX'
-          cmake -S Dx11FsrBridge -B build-on -G "NMake Makefiles" `
+          cmake -S Dx11FsrBridge -B build-on -G Ninja `
               -DCMAKE_BUILD_TYPE=Release `
               -DDX11FSRBRIDGE_ENABLE_NGX=ON `
+              -DDX11FSRBRIDGE_ENABLE_DLSSG=ON `
+              -DDX11FSRBRIDGE_BUILD_TESTS=ON `
               -DFFX_SDK_KIT_ROOT="$kit"
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed ($LASTEXITCODE)" }
 
       - name: Build (NGX ON)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           cmake --build build-on
+          if ($LASTEXITCODE -ne 0) { throw "cmake build failed ($LASTEXITCODE)" }
           $dll = 'build-on\Dx11FsrBridge.dll'
-          if (-not (Test-Path $dll)) { throw "expected $dll" }
-          $size = (Get-Item $dll).Length
+          if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw "expected $dll" }
+          $size = (Get-Item -LiteralPath $dll).Length
           Write-Host "DLL: $size bytes"
-          # 2026-11-09（审核 C-6）：实测 NGX ON = 640512 B（NMake Release），
-          # 550000 留约 14% 余量；NGX ON 比 OFF 多出 NgxBackend 一整块，故下界更高。
-          if ($size -lt 550000) { throw "DLL suspiciously small ($size bytes)" }
+          if ($size -lt 1000000) { throw "DLL suspiciously small ($size bytes)" }
+          $map = 'build-on\Dx11FsrBridge.map'
+          if (-not (Test-Path -LiteralPath $map -PathType Leaf)) { throw "expected $map" }
+          $mapText = Get-Content -LiteralPath $map -Raw
+          if ($mapText -notmatch '(?m)\s+DllMain\s+[0-9a-fA-F]+\s+f\s+.*Dx11FsrBridge\.cpp\.obj') {
+              throw "DllMain in $map does not belong to Dx11FsrBridge.cpp.obj"
+          }
+          Write-Host 'Map check OK: DllMain belongs to Dx11FsrBridge.cpp.obj'
 
       - name: Run NGX unit tests (ctest)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          # NGX 单测由 add_test 无条件注册（add_test 位于 if(DX11FSRBRIDGE_BUILD_TESTS) 之外），
-          # 且 add_executable 未用 EXCLUDE_FROM_ALL ⇒ `cmake --build build-on` 已把它们编出来，
-          # 因此本 step 不需要任何额外 CMake 开关。
-          $expected = @('NgxParamMapTest', 'NgxProviderPickTest', 'NgxFeatureGateTest',
-                        'NgxDepthSrvFmtTest', 'NgxConfigParseTest', 'NgxShapeGuardTest',
-                        'NgxShapeGuardTestSelfCheck', 'NgxDecisionsTest',
-                        'NgxDecisionsLedgerSelftest', 'NgxReflexTest', 'NgxDlssGTest',
-                        'Ngx12BackendTest')
-          # 闸门 1：这些测试**确实被注册**。--no-tests=error 只能拦「一个都没有」，
-          # 拦不住「少了一个」（实测：少一个时 ctest 仍退出 0）⇒ 必须逐名查注册表。
+          $expected = @(
+              'NgxParamMapTest',
+              'NgxReactiveHotToggleTest',
+              'NgxReflexTest',
+              'AmdAntiLag2Test',
+              'BridgeOsdTest',
+              'VtableCloneCacheTest',
+              'NgxDlssGTest',
+              'XeFgNativeTest',
+              'NgxDlssGDilate3aTest',
+              'NgxDlssGDilate3bTest',
+              'NgxDlssGDilate3cTest',
+              'Ngx12BackendTest',
+              'NgxProviderPickTest',
+              'NgxFeatureGateTest',
+              'NgxDepthSrvFmtTest',
+              'NgxConfigParseTest',
+              'OutlineWidthPatcherTest',
+              'NgxShapeGuardTest',
+              'NgxShapeGuardTestSelfCheck',
+              'NgxDecisionsTest',
+              'NgxDecisionsLedgerSelftest',
+              'VolumetricCloudUnlockTest',
+              'OptiScalerTimeBridgeTest',
+              'SamplerMipBiasTest',
+              'MvPrecisionUpgradeTest',
+              'D3D12ProxyFrameLatencyTest',
+              'Il2CppCallSiteHookTest',
+              'TransparentJitterHookTest',
+              'GpuBackendPickTest'
+          )
+          # 闸门 1：逐名确认已注册（兼容 ctest 对序号右对齐输出的多空格）。
           $listed = ctest --test-dir build-on -N 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "ctest -N failed (exit=$LASTEXITCODE)" }
           foreach ($n in $expected) {
-              if ($listed -notmatch ('(?m)^\s*Test #\d+: ' + [regex]::Escape($n))) {
+              if ($listed -notmatch ('(?m)^\s*Test\s+#\d+:\s+' + [regex]::Escape($n) + '\s*$')) {
                   throw "test '$n' is not registered (ctest -N)"
               }
           }
-          # 闸门 2：真正执行，0 个测试也算失败。
+          # 闸门 2：真实执行，禁止 0 测试假绿。
           $log = ctest --test-dir build-on --output-on-failure --no-tests=error 2>&1 | Out-String
           Write-Host $log
-          # PowerShell 对原生命令的非零退出码默认不抛异常，必须显式检查。
           if ($LASTEXITCODE -ne 0) { throw "ctest failed (exit=$LASTEXITCODE)" }
-          # 闸门 3：对着内容查，每个测试名必须各自出现一行 Passed。
+          if ($log -notmatch '100% tests passed') { throw 'ctest output missing 100% tests passed' }
+          # 闸门 3：逐名确认报告 Passed。
           foreach ($n in $expected) {
-              if ($log -notmatch ('(?m)^\s*\d+/\d+ Test #\d+: ' + [regex]::Escape($n) + '\s[^\r\n]*Passed')) {
+              if ($log -notmatch ('(?m)^\s*\d+/\d+\s+Test\s+#\d+:\s+' + [regex]::Escape($n) + '\s[^\r\n]*Passed')) {
                   throw "test '$n' did not report Passed"
               }
           }
-          Write-Host "$($expected.Count)/$($expected.Count) NGX unit tests passed"
+          Write-Host "$($expected.Count)/$($expected.Count) unit tests passed"
 
       - name: Verify NGX symbols present
         shell: pwsh
@@ -276,10 +231,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $dll = 'build-on\Dx11FsrBridge.dll'
           # 宽字符串必须按 UTF-16 查（AGENTS.md §四.A）
-          $bytes = [IO.File]::ReadAllBytes((Resolve-Path $dll).Path)
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $dll).Path)
           $uni = [Text.Encoding]::Unicode.GetString($bytes)
-          foreach ($needle in @('NgxRenderPreset', 'FbHdr', 'ngx_hdr_decision', 'FbLowLatency', 'NgxDlssgMode')) {
-            if (-not $uni.Contains($needle)) { throw "NGX config string '$needle' missing from $dll" }
+          foreach ($needle in @('FbUpscaleBackend', 'NgxRenderPreset', 'FbHdr', 'ngx_hdr_decision', 'FbLowLatency', 'NgxDlssgMode')) {
+              if (-not $uni.Contains($needle)) { throw "NGX config string '$needle' missing from $dll" }
           }
           Write-Host 'NGX config strings present in binary'
 
@@ -290,17 +245,150 @@ jobs:
           path: build-on/Dx11FsrBridge.dll
           if-no-files-found: error
 
+  # ── 构型 2：NGX OFF（验证无 NGX 依赖可编译并通过单测）────────────────────
+  build-ngx-off:
+    name: NGX OFF
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Fetch FidelityFX SDK headers
+        uses: ./.github/actions/fetch-ffx-headers
+
+      - name: Setup MSVC (vcvars64 + Ninja)
+        uses: ./.github/actions/setup-msvc
+
+      - name: Configure (NGX OFF)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $kit = Join-Path $env:GITHUB_WORKSPACE 'OptiScaler-src\external\FidelityFX-SDK-v2\Kits\FidelityFX'
+          cmake -S Dx11FsrBridge -B build-off -G Ninja `
+              -DCMAKE_BUILD_TYPE=Release `
+              -DDX11FSRBRIDGE_ENABLE_NGX=OFF `
+              -DFFX_SDK_KIT_ROOT="$kit"
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed ($LASTEXITCODE)" }
+
+      - name: Build (NGX OFF)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake --build build-off
+          if ($LASTEXITCODE -ne 0) { throw "cmake build failed ($LASTEXITCODE)" }
+          $dll = 'build-off\Dx11FsrBridge.dll'
+          if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw "expected $dll" }
+          $size = (Get-Item -LiteralPath $dll).Length
+          Write-Host "DLL: $size bytes"
+          if ($size -lt 500000) { throw "DLL suspiciously small ($size bytes)" }
+          $map = 'build-off\Dx11FsrBridge.map'
+          if (-not (Test-Path -LiteralPath $map -PathType Leaf)) { throw "expected $map" }
+          $mapText = Get-Content -LiteralPath $map -Raw
+          if ($mapText -notmatch '(?m)\s+DllMain\s+[0-9a-fA-F]+\s+f\s+.*Dx11FsrBridge\.cpp\.obj') {
+              throw "DllMain in $map does not belong to Dx11FsrBridge.cpp.obj"
+          }
+          Write-Host 'Map check OK: DllMain belongs to Dx11FsrBridge.cpp.obj'
+
+      - name: Run unit tests (NGX OFF)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $log = ctest --test-dir build-off --output-on-failure --no-tests=error 2>&1 | Out-String
+          Write-Host $log
+          if ($LASTEXITCODE -ne 0) { throw "ctest failed (exit=$LASTEXITCODE)" }
+          if ($log -notmatch '100% tests passed') { throw 'ctest output missing 100% tests passed' }
+          Write-Host 'NGX OFF ctest passed'
+
+  # ── 构型 3：DLSSG OFF（验证 NGX ON + 关闭 DLSS-G 可编译并通过单测）────────
+  build-dlssg-off:
+    name: DLSSG OFF
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Fetch FidelityFX SDK headers
+        uses: ./.github/actions/fetch-ffx-headers
+
+      - name: Verify vendored NGX headers (pinned commit + SHA-256)
+        shell: pwsh
+        run: ./tools/Fetch-NgxHeaders.ps1 -Verify
+
+      - name: Setup MSVC (vcvars64 + Ninja)
+        uses: ./.github/actions/setup-msvc
+
+      - name: Configure (DLSSG OFF)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $kit = Join-Path $env:GITHUB_WORKSPACE 'OptiScaler-src\external\FidelityFX-SDK-v2\Kits\FidelityFX'
+          cmake -S Dx11FsrBridge -B build-dlssg-off -G Ninja `
+              -DCMAKE_BUILD_TYPE=Release `
+              -DDX11FSRBRIDGE_ENABLE_NGX=ON `
+              -DDX11FSRBRIDGE_ENABLE_DLSSG=OFF `
+              -DFFX_SDK_KIT_ROOT="$kit"
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed ($LASTEXITCODE)" }
+
+      - name: Build (DLSSG OFF)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake --build build-dlssg-off
+          if ($LASTEXITCODE -ne 0) { throw "cmake build failed ($LASTEXITCODE)" }
+          $dll = 'build-dlssg-off\Dx11FsrBridge.dll'
+          if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw "expected $dll" }
+          $size = (Get-Item -LiteralPath $dll).Length
+          Write-Host "DLL: $size bytes"
+          if ($size -lt 700000) { throw "DLL suspiciously small ($size bytes)" }
+          $map = 'build-dlssg-off\Dx11FsrBridge.map'
+          if (-not (Test-Path -LiteralPath $map -PathType Leaf)) { throw "expected $map" }
+          $mapText = Get-Content -LiteralPath $map -Raw
+          if ($mapText -notmatch '(?m)\s+DllMain\s+[0-9a-fA-F]+\s+f\s+.*Dx11FsrBridge\.cpp\.obj') {
+              throw "DllMain in $map does not belong to Dx11FsrBridge.cpp.obj"
+          }
+          Write-Host 'Map check OK: DllMain belongs to Dx11FsrBridge.cpp.obj'
+
+      - name: Run unit tests (DLSSG OFF)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $log = ctest --test-dir build-dlssg-off --output-on-failure --no-tests=error 2>&1 | Out-String
+          Write-Host $log
+          if ($LASTEXITCODE -ne 0) { throw "ctest failed (exit=$LASTEXITCODE)" }
+          if ($log -notmatch '100% tests passed') { throw 'ctest output missing 100% tests passed' }
+          Write-Host 'DLSSG OFF ctest passed'
+
+  # ── TextureLoader ─────────────────────────────────────────────────────────
+  build-textureloader:
+    name: TextureLoader
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC (vcvars64 + Ninja)
+        uses: ./.github/actions/setup-msvc
+
+      - name: Configure (Release)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S TextureLoader -B build-tl -G Ninja -DCMAKE_BUILD_TYPE=Release
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed ($LASTEXITCODE)" }
+
+      - name: Build (Release)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake --build build-tl
+          if ($LASTEXITCODE -ne 0) { throw "cmake build failed ($LASTEXITCODE)" }
+          $dll = 'build-tl\TextureLoader.dll'
+          if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw "expected $dll" }
+          $size = (Get-Item -LiteralPath $dll).Length
+          Write-Host "DLL: $size bytes"
+          if ($size -lt 100000) { throw "DLL suspiciously small ($size bytes)" }
+
   # ── AntiPlayerMosaic（反虚化 / 隐藏 UID）──────────────────────────────────
-  # 设计说明：
-  #   * 使用 RelWithDebInfo 而非 Debug：MSVC 的 Debug 配置会链接 Debug CRT
-  #     （VCRUNTIME140D.dll / ucrtbased.dll），未安装 VS 的机器无法加载该 DLL；
-  #     RelWithDebInfo 仍使用 Release CRT（/MD），可安全分发。
-  #   * AntiPlayerMosaic/CMakeLists.txt 仅在 $<CONFIG:Release> 定义
-  #     ANTIPLAYER_RELEASE_RUNTIME，所以 RelWithDebInfo 不定义该宏 ⇒
-  #     Debug 级日志生效（log_line(Debug) 不被编译掉、启动不清空日志）。
-  #   * 附带上传 .pdb，便于用 WinDbg 等工具定位崩溃 / 补丁点。
-  #   * 开启 ANTIPLAYER_BUILD_PATTERN_TEST 并跑 ctest：确保 5 条签名与
-  #     discriminator 均能被 parse_pattern 完整解析（拼接漏空格会立刻失败）。
   build-antiplayermosaic:
     name: AntiPlayerMosaic (RelWithDebInfo)
     runs-on: windows-latest
@@ -308,78 +396,41 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
-      - name: Import MSVC environment (vcvars64)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
-          if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
-              throw "vswhere.exe not found at $vswhere"
-          }
-          $vsPath = & $vswhere -latest -products * `
-              -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
-              -property installationPath
-          if (-not $vsPath) { throw 'Visual Studio with C++ tools not found' }
-          Write-Host "VS: $vsPath"
-          $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
-          if (-not (Test-Path -LiteralPath $vcvars -PathType Leaf)) {
-              throw "vcvars64.bat not found at $vcvars"
-          }
-          $snapshot = & cmd.exe /c "`"$vcvars`" >nul 2>&1 && set"
-          $lines = [System.Collections.Generic.List[string]]::new()
-          foreach ($line in $snapshot) {
-              if ($line -match '^([A-Za-z_][A-Za-z0-9_.()]*)=(.*)$') {
-                  $name = $matches[1]
-                  $value = $matches[2]
-                  if ($value.Contains("`n") -or $value.Contains("`r")) { continue }
-                  $lines.Add("$name=$value")
-              }
-          }
-          if ($lines.Count -eq 0) { throw 'vcvars64.bat produced no environment variables' }
-          [IO.File]::AppendAllText($env:GITHUB_ENV, (($lines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
-          foreach ($entry in $lines) {
-              $i = $entry.IndexOf('=')
-              if ($i -gt 0) {
-                  try { Set-Item -Path "Env:$($entry.Substring(0, $i))" -Value $entry.Substring($i + 1) } catch { }
-              }
-          }
-          foreach ($tool in @('cl.exe', 'nmake.exe', 'link.exe')) {
-              $cmd = Get-Command $tool -ErrorAction SilentlyContinue
-              if (-not $cmd) { throw "$tool not found on PATH after vcvars import" }
-              Write-Host "  $tool -> $($cmd.Source)"
-          }
-          if (-not $env:INCLUDE) { throw 'INCLUDE is not set after vcvars import' }
-          if (-not $env:LIB)     { throw 'LIB is not set after vcvars import' }
+      - name: Setup MSVC (vcvars64 + Ninja)
+        uses: ./.github/actions/setup-msvc
 
       - name: Configure (RelWithDebInfo)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          cmake -S AntiPlayerMosaic -B build-apm -G "NMake Makefiles" `
+          cmake -S AntiPlayerMosaic -B build-apm -G Ninja `
               -DCMAKE_BUILD_TYPE=RelWithDebInfo `
               -DANTIPLAYER_BUILD_PATTERN_TEST=ON `
               -DANTIPLAYER_BUILD_RESOLVE_TEST=OFF
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed ($LASTEXITCODE)" }
 
       - name: Build (RelWithDebInfo)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           cmake --build build-apm
+          if ($LASTEXITCODE -ne 0) { throw "cmake build failed ($LASTEXITCODE)" }
           $dll = 'build-apm\AntiPlayerMosaic.dll'
-          if (-not (Test-Path $dll)) { throw "expected $dll" }
-          $size = (Get-Item $dll).Length
+          if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw "expected $dll" }
+          $size = (Get-Item -LiteralPath $dll).Length
           Write-Host "DLL: $size bytes"
           if ($size -lt 60000) { throw "DLL suspiciously small ($size bytes)" }
 
-      - name: Verify debug log strings present
+      - name: Verify runtime marker string present
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $bytes = [IO.File]::ReadAllBytes((Resolve-Path 'build-apm\AntiPlayerMosaic.dll').Path)
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath 'build-apm\AntiPlayerMosaic.dll').Path)
           $ascii = [Text.Encoding]::ASCII.GetString($bytes)
-          # RelWithDebInfo 未定义 ANTIPLAYER_RELEASE_RUNTIME ⇒ 启动清空日志的代码不应生效；
-          # 用产物大小与 PatternParseTest 一起验证编译路径正确。
-          Write-Host "size=$($bytes.Length)"
+          if (-not $ascii.Contains('AntiPlayerMosaic loaded (dynamic scan)')) {
+              throw 'Expected runtime marker string missing from AntiPlayerMosaic.dll'
+          }
+          Write-Host "Marker string verified (size=$($bytes.Length) bytes)"
 
       - name: Run PatternParseTest (ctest)
         shell: pwsh
@@ -389,7 +440,7 @@ jobs:
           Write-Host $log
           if ($LASTEXITCODE -ne 0) { throw "ctest failed (exit=$LASTEXITCODE)" }
           if ($log -notmatch 'PatternParseTest\s[^\r\n]*Passed') {
-              throw "PatternParseTest did not report Passed"
+              throw 'PatternParseTest did not report Passed'
           }
           Write-Host 'PatternParseTest passed'
 
