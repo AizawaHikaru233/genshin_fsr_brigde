@@ -11,8 +11,11 @@
 
 using d3d12_proxy::FrameLatencyAction;
 using d3d12_proxy::ResizeSkipQuery;
+using d3d12_proxy::SyncPostWaitAction;
+using d3d12_proxy::SyncPostWaitDecision;
 using d3d12_proxy::can_skip_idempotent_resize;
 using d3d12_proxy::decide_frame_latency_action;
+using d3d12_proxy::decide_sync_post_wait;
 using d3d12_proxy::has_waitable_flag;
 using d3d12_proxy::is_device_removed_fence_value;
 using d3d12_proxy::is_fence_wait_needed;
@@ -382,6 +385,100 @@ static void test_fence_wait_helpers()
     CHECK(!is_fence_wait_needed(UINT64_MAX, UINT64_MAX));
 }
 
+static void test_decide_sync_post_wait()
+{
+    constexpr std::uint64_t kV2 = 100u;
+    constexpr std::uint64_t kVPost = 101u;
+
+    // 1. mode=sync + saw_midframe=true + completed < v2 -> DeferToMidframe, v2
+    {
+        const SyncPostWaitDecision d =
+            decide_sync_post_wait(false, false, true, true, kV2, kVPost, 99u);
+        CHECK_EQ(d.action, SyncPostWaitAction::DeferToMidframe);
+        CHECK_EQ(d.target_fence, kV2);
+    }
+    // 2. mode=sync + saw_midframe=true + completed >= v2（即使 < next_v_post）-> None, 0
+    {
+        const SyncPostWaitDecision d =
+            decide_sync_post_wait(false, false, true, true, kV2, kVPost, kV2);
+        CHECK_EQ(d.action, SyncPostWaitAction::None);
+        CHECK_EQ(d.target_fence, 0u);
+    }
+    // 3. mode=sync + saw_midframe=false（纯 UI）+ completed < v2 -> WaitImmediate, v2
+    {
+        const SyncPostWaitDecision d =
+            decide_sync_post_wait(false, false, false, true, kV2, kVPost, 99u);
+        CHECK_EQ(d.action, SyncPostWaitAction::WaitImmediate);
+        CHECK_EQ(d.target_fence, kV2);
+    }
+    // 4. mode=sync + v_post_signaled=false -> WaitIdleFallback, 0
+    {
+        const SyncPostWaitDecision d =
+            decide_sync_post_wait(false, false, true, false, kV2, kVPost, 99u);
+        CHECK_EQ(d.action, SyncPostWaitAction::WaitIdleFallback);
+        CHECK_EQ(d.target_fence, 0u);
+    }
+    // 5. mode=streamline + saw_midframe=true + completed == v2（< next_v_post）-> DeferToMidframe, next_v_post
+    {
+        const SyncPostWaitDecision d =
+            decide_sync_post_wait(false, true, true, true, kV2, kVPost, kV2);
+        CHECK_EQ(d.action, SyncPostWaitAction::DeferToMidframe);
+        CHECK_EQ(d.target_fence, kVPost);
+    }
+    // 6. mode=streamline + saw_midframe=true + completed >= next_v_post -> None, 0
+    {
+        const SyncPostWaitDecision d =
+            decide_sync_post_wait(false, true, true, true, kV2, kVPost, kVPost);
+        CHECK_EQ(d.action, SyncPostWaitAction::None);
+        CHECK_EQ(d.target_fence, 0u);
+    }
+    // 7. mode=streamline + saw_midframe=false（纯 UI）+ completed < next_v_post -> WaitImmediate, next_v_post
+    {
+        const SyncPostWaitDecision d =
+            decide_sync_post_wait(false, true, false, true, kV2, kVPost, kV2);
+        CHECK_EQ(d.action, SyncPostWaitAction::WaitImmediate);
+        CHECK_EQ(d.target_fence, kVPost);
+    }
+    // 8. mode=streamline + v_post_signaled=false -> WaitIdleFallback, 0
+    {
+        const SyncPostWaitDecision d =
+            decide_sync_post_wait(false, true, true, false, kV2, kVPost, kV2);
+        CHECK_EQ(d.action, SyncPostWaitAction::WaitIdleFallback);
+        CHECK_EQ(d.target_fence, 0u);
+    }
+    // 9. ffx_fg_run=true + v_post_signaled=true + completed < v2（即使 saw_midframe=false）-> DeferToMidframe, v2
+    {
+        const SyncPostWaitDecision d =
+            decide_sync_post_wait(true, false, false, true, kV2, kVPost, 99u);
+        CHECK_EQ(d.action, SyncPostWaitAction::DeferToMidframe);
+        CHECK_EQ(d.target_fence, kV2);
+    }
+    // 10. ffx_fg_run=true + v_post_signaled=false -> WaitIdleFallback, 0
+    {
+        const SyncPostWaitDecision d =
+            decide_sync_post_wait(true, false, true, false, kV2, kVPost, 99u);
+        CHECK_EQ(d.action, SyncPostWaitAction::WaitIdleFallback);
+        CHECK_EQ(d.target_fence, 0u);
+    }
+    // 11. device-removed（completed == UINT64_MAX）在三种模式下均返回 None, 0
+    {
+        const SyncPostWaitDecision d_sync =
+            decide_sync_post_wait(false, false, false, true, kV2, kVPost, UINT64_MAX);
+        CHECK_EQ(d_sync.action, SyncPostWaitAction::None);
+        CHECK_EQ(d_sync.target_fence, 0u);
+
+        const SyncPostWaitDecision d_sl =
+            decide_sync_post_wait(false, true, false, true, kV2, kVPost, UINT64_MAX);
+        CHECK_EQ(d_sl.action, SyncPostWaitAction::None);
+        CHECK_EQ(d_sl.target_fence, 0u);
+
+        const SyncPostWaitDecision d_fg =
+            decide_sync_post_wait(true, false, false, true, kV2, kVPost, UINT64_MAX);
+        CHECK_EQ(d_fg.action, SyncPostWaitAction::None);
+        CHECK_EQ(d_fg.target_fence, 0u);
+    }
+}
+
 int main()
 {
     test_has_waitable_flag();
@@ -392,6 +489,7 @@ int main()
     test_color_space_reapply_after_resize();
     test_resolve_present_sync_interval();
     test_fence_wait_helpers();
+    test_decide_sync_post_wait();
     std::printf("D3D12ProxyFrameLatencyTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

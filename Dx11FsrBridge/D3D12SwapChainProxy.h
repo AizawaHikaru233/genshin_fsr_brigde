@@ -141,6 +141,48 @@ namespace d3d12_proxy
         return target != 0u && !is_device_removed_fence_value(completed) && completed < target;
     }
 
+    // 2026-12-31（延迟同步 Present 跨 API 围栏等待）：纯逻辑策略层，消除 D3D11 队首 Wait(next_v_post)
+    // 对下一帧前段 3D 渲染批次的串行阻塞。
+    enum class SyncPostWaitAction : std::uint8_t
+    {
+        None = 0,
+        DeferToMidframe = 1,
+        WaitImmediate = 2,
+        WaitIdleFallback = 3,
+    };
+
+    struct SyncPostWaitDecision
+    {
+        SyncPostWaitAction action = SyncPostWaitAction::None;
+        std::uint64_t target_fence = 0u;
+    };
+
+    inline constexpr SyncPostWaitDecision decide_sync_post_wait(
+        bool ffx_fg_run,
+        bool streamline_mode,
+        bool saw_midframe,
+        bool v_post_signaled,
+        std::uint64_t v2,
+        std::uint64_t next_v_post,
+        std::uint64_t completed_d12) noexcept
+    {
+        // Signal(next_v_post) 失败时统一 fail-closed 走 WaitIdleFallback（含 ffx_fg_run）。
+        if (!v_post_signaled)
+            return { SyncPostWaitAction::WaitIdleFallback, 0u };
+        if (ffx_fg_run)
+        {
+            return is_fence_wait_needed(completed_d12, v2)
+                ? SyncPostWaitDecision { SyncPostWaitAction::DeferToMidframe, v2 }
+                : SyncPostWaitDecision { SyncPostWaitAction::None, 0u };
+        }
+        const std::uint64_t target = streamline_mode ? next_v_post : v2;
+        if (!is_fence_wait_needed(completed_d12, target))
+            return { SyncPostWaitAction::None, 0u };
+        if (saw_midframe)
+            return { SyncPostWaitAction::DeferToMidframe, target };
+        return { SyncPostWaitAction::WaitImmediate, target };
+    }
+
     using LogFn = void (*)(const std::string &line);
     using HdrStateFn = void (*)(bool hdr10);
     using OutputSizeFn = void (*)(std::uint32_t width, std::uint32_t height);
@@ -317,6 +359,11 @@ namespace d3d12_proxy
         IDXGIOutput *restrict_to_output,
         const CreateCallbacks &callbacks,
         CreateResult &out);
+
+    // 2026-12-31（延迟同步 Present 跨 API 围栏等待）：Streamline 模式下在 ffx::dispatch() 前
+    // 消费上一帧延迟的 next_v_post 等待，避免前段 3D 渲染与 Map 被堵在 D3D11 队首，
+    // 同时保证共享 depth/motion/hudless 写入严格排在 next_v_post 之后。
+    void notify_midframe_before_upscale_dispatch();
 
     // 2026-12-20（1-Copy 延迟等待）：每帧 3D 超分派发后、最终合成/UI 写入后缓冲前调用，
     // 若上一帧的 D3D12 CopyResource 尚未完成则在此插入 D3D11 Wait(v2)（通常早已完成，零停顿）。

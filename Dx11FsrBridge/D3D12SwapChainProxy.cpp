@@ -579,6 +579,57 @@ MrtOut main(float4 pos : SV_Position)
             SwapChainProxy() = default;
             ~SwapChainProxy() { destroy(); }
 
+        private:
+            // 2026-12-31（延迟同步 Present 跨 API 围栏等待）：共用延迟 D3D11 Wait 消费路径。
+            // 正常帧零额外开销；Wait 失败冷路径用局部事件做有界 CPU 兜底并限频记录 Release 日志。
+            void consume_deferred_d11_wait_unlocked(UINT64 need_v)
+            {
+                if (need_v == 0 || !m_fence12_d12 || !m_fence11_d12 || !m_d11_ctx4)
+                    return;
+                if (!is_fence_wait_needed(m_fence12_d12->GetCompletedValue(), need_v))
+                    return;
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                m_prof_wait_v2_hits.fetch_add(1, std::memory_order_relaxed);
+#endif
+                const HRESULT wait_hr = m_d11_ctx4->Wait(m_fence11_d12.Get(), need_v);
+                if (FAILED(wait_hr))
+                {
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                    m_prof_wait_fail_hits.fetch_add(1, std::memory_order_relaxed);
+#endif
+                    if (is_fence_wait_needed(m_fence12_d12->GetCompletedValue(), need_v))
+                    {
+                        HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                        if (ev != nullptr)
+                        {
+                            if (SUCCEEDED(m_fence12_d12->SetEventOnCompletion(need_v, ev)))
+                                (void)WaitForSingleObject(ev, 500);
+                            CloseHandle(ev);
+                        }
+                    }
+                    static std::atomic<std::uint32_t> s_wait_def_fail { 0u };
+                    const std::uint32_t n =
+                        s_wait_def_fail.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                    if (m_cb.log != nullptr && (n <= 4u || (n % 256u) == 0u))
+                    {
+                        m_cb.log("d3d12_proxy wait_deferred_failed n=" + std::to_string(n) +
+                                 " hr=" + std::to_string(static_cast<long>(wait_hr)));
+                    }
+                }
+            }
+
+        public:
+            // 2026-12-31（延迟同步 Present 跨 API 围栏等待）：Streamline 模式在 ffx::dispatch() 前
+            // 消费上一帧 next_v_post，非 Streamline 模式必须先早退，避免误耗 mode=sync 延后的 v2。
+            void on_midframe_before_upscale_dispatch()
+            {
+                if (m_torn_down.load(std::memory_order_acquire) || !m_streamline_mode)
+                    return;
+                m_midframe_seen_this_frame.store(true, std::memory_order_release);
+                const UINT64 need_v = m_pending_bb_wait_v2.exchange(0, std::memory_order_acq_rel);
+                consume_deferred_d11_wait_unlocked(need_v);
+            }
+
             // 2026-12-24（Perf #4，对齐 7645280）：FFX FG 激活帧的共享后缓冲/UI 拷贝在 Present 前 v2 即完成，
             // 将 D3D11 Wait(v2) 延迟至下一帧 ffx::dispatch（写后缓冲）前，解除 MLFI 4.0.2 对下一帧 3D 渲染的串行阻塞。
             void on_midframe_before_backbuffer_write()
@@ -588,21 +639,7 @@ MrtOut main(float4 pos : SV_Position)
                 // 2026-12-24（Perf #5）：本帧进入过 3D 写后缓冲路径，供主线程决定是否延后 v2 等待。
                 m_midframe_seen_this_frame.store(true, std::memory_order_release);
                 const UINT64 need_v2 = m_pending_bb_wait_v2.exchange(0, std::memory_order_acq_rel);
-                if (need_v2 == 0)
-                    return;
-                if (m_fence12_d12 && m_fence11_d12 && m_d11_ctx4 &&
-                    m_fence12_d12->GetCompletedValue() < need_v2)
-                {
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-                    m_prof_wait_v2_hits.fetch_add(1, std::memory_order_relaxed);
-#endif
-                    if (FAILED(m_d11_ctx4->Wait(m_fence11_d12.Get(), need_v2)))
-                    {
-#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-                        m_prof_wait_fail_hits.fetch_add(1, std::memory_order_relaxed);
-#endif
-                    }
-                }
+                consume_deferred_d11_wait_unlocked(need_v2);
             }
 
             // 2026-12-20（Phase 2A）：记录本帧 FfxBackend 导出的共享 Depth/MV 与相机参数。
@@ -6152,12 +6189,25 @@ MrtOut main(float4 pos : SV_Position)
                         // 2026-12-24（Perf #4）：兜底消费残留的延迟 v2（3D 帧切入纯 UI 帧跳过 ffx::dispatch 时），
                         // 在 Signal(v1)/Flush 前保证上一帧共享后缓冲拷贝已完成。
                         const UINT64 leftover_v2 = m_pending_bb_wait_v2.exchange(0, std::memory_order_acq_rel);
-                        if (leftover_v2 != 0 && m_fence12_d12->GetCompletedValue() < leftover_v2)
+                        if (leftover_v2 != 0 &&
+                            is_fence_wait_needed(m_fence12_d12->GetCompletedValue(), leftover_v2))
                         {
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                             m_prof_entry_fallback_wait_hits.fetch_add(1, std::memory_order_relaxed);
 #endif
-                            (void)m_d11_ctx4->Wait(m_fence11_d12.Get(), leftover_v2);
+                            const HRESULT wait_hr = m_d11_ctx4->Wait(m_fence11_d12.Get(), leftover_v2);
+                            if (FAILED(wait_hr))
+                            {
+                                (void)wait_idle_locked();
+                                static std::atomic<std::uint32_t> s_wait_leftover_fail { 0u };
+                                const std::uint32_t n =
+                                    s_wait_leftover_fail.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                                if (m_cb.log != nullptr && (n <= 4u || (n % 256u) == 0u))
+                                {
+                                    m_cb.log("d3d12_proxy wait_leftover_failed n=" + std::to_string(n) +
+                                             " hr=" + std::to_string(static_cast<long>(wait_hr)));
+                                }
+                            }
                         }
                         // 2026-12-23（SDR 独立 UI 重定向）：Signal(v1)/Flush 前收尾离屏 UI RT 并恢复 BlendState，
                         // 确保 D3D11 对 m_ui_d11[slot] 的写入在 v1 围栏前全部落盘。
@@ -6805,47 +6855,76 @@ MrtOut main(float4 pos : SV_Position)
                                     }
                                 }
 
-                                // Present 返回后（仍持锁，均为非阻塞提交）：v_post 信号保证 CopyResource 完成前
-                                // D3D11 不会覆写共享 m_bb_d11；FFX FG 激活帧延迟至下一帧 on_midframe_before_backbuffer_write() 等 v2。
+                                // Present 返回后（仍持锁，均为非阻塞提交）：先无条件消费本帧 saw_midframe，
+                                // 避免单次 3D 帧标志粘滞到纯 UI 帧，再由纯逻辑策略决定延迟等待或立即等待。
+                                const bool saw_midframe =
+                                    m_midframe_seen_this_frame.exchange(false, std::memory_order_acq_rel);
                                 const UINT64 next_v_post = ++m_d12_fence_val;
-                                if (SUCCEEDED(m_present_queue->Signal(m_fence12_d12.Get(), next_v_post)))
+                                const bool v_post_signaled =
+                                    SUCCEEDED(m_present_queue->Signal(m_fence12_d12.Get(), next_v_post));
+                                if (v_post_signaled)
                                 {
                                     slot.fence_value = next_v_post;
-                                    if (m_ffx_fg_mode && run_fg)
-                                    {
-                                        // 2026-12-24（Perf #4，对齐 7645280）：v2 已在 Present/MLFI 提交前完成拷贝，
-                                        // 延迟到下一帧 ffx::dispatch 前等待 v2，避免拖住 D3D11 下一帧渲染。
-                                        m_pending_bb_wait_v2.store(v2, std::memory_order_release);
-                                        v_post = next_v_post;
-                                    }
-                                    else if (SUCCEEDED(m_d11_ctx4->Wait(m_fence11_d12.Get(), next_v_post)))
-                                    {
-                                        v_post = next_v_post;
-                                    }
-                                    else
-                                    {
-                                        if (wait_idle_locked())
-                                            v_post = next_v_post;
-                                        static std::atomic<std::uint32_t> s_wait_vpost_fail { 0 };
-                                        const std::uint32_t n =
-                                            s_wait_vpost_fail.fetch_add(1, std::memory_order_relaxed) + 1;
-                                        if (m_cb.log && (n <= 4u || (n % 256u) == 0u))
-                                            m_cb.log("d3d12_proxy wait_vpost_failed n=" +
-                                                     std::to_string(n));
-                                    }
                                 }
                                 else
                                 {
-                                    if (m_ffx_fg_mode && run_fg)
-                                        m_pending_bb_wait_v2.store(v2, std::memory_order_release);
-                                    else
-                                        (void)wait_idle_locked();
                                     static std::atomic<std::uint32_t> s_sig_vpost_fail { 0 };
                                     const std::uint32_t n =
                                         s_sig_vpost_fail.fetch_add(1, std::memory_order_relaxed) + 1;
                                     if (m_cb.log && (n <= 4u || (n % 256u) == 0u))
                                         m_cb.log("d3d12_proxy signal_vpost_failed n=" +
                                                  std::to_string(n));
+                                }
+                                const UINT64 completed_d12 = m_fence12_d12->GetCompletedValue();
+                                const SyncPostWaitDecision wait_dec = decide_sync_post_wait(
+                                    m_ffx_fg_mode && run_fg,
+                                    m_streamline_mode,
+                                    saw_midframe,
+                                    v_post_signaled,
+                                    v2,
+                                    next_v_post,
+                                    completed_d12);
+                                switch (wait_dec.action)
+                                {
+                                    case SyncPostWaitAction::None:
+                                        m_pending_bb_wait_v2.store(0, std::memory_order_release);
+                                        if (v_post_signaled)
+                                            v_post = next_v_post;
+                                        break;
+                                    case SyncPostWaitAction::DeferToMidframe:
+                                        // 2026-12-31（延迟同步 Present 跨 API 围栏等待）：
+                                        // FFX FG 与 mode=sync 延迟等 v2 至 ffx::dispatch() 后；
+                                        // mode=streamline 延迟等 next_v_post 至 ffx::dispatch() 前。
+                                        m_pending_bb_wait_v2.store(
+                                            wait_dec.target_fence, std::memory_order_release);
+                                        if (v_post_signaled)
+                                            v_post = next_v_post;
+                                        break;
+                                    case SyncPostWaitAction::WaitImmediate:
+                                        m_pending_bb_wait_v2.store(0, std::memory_order_release);
+                                        if (SUCCEEDED(m_d11_ctx4->Wait(
+                                                m_fence11_d12.Get(), wait_dec.target_fence)))
+                                        {
+                                            if (v_post_signaled)
+                                                v_post = next_v_post;
+                                        }
+                                        else
+                                        {
+                                            if (wait_idle_locked() && v_post_signaled)
+                                                v_post = next_v_post;
+                                            static std::atomic<std::uint32_t> s_wait_vpost_fail { 0 };
+                                            const std::uint32_t n =
+                                                s_wait_vpost_fail.fetch_add(
+                                                    1, std::memory_order_relaxed) + 1;
+                                            if (m_cb.log && (n <= 4u || (n % 256u) == 0u))
+                                                m_cb.log("d3d12_proxy wait_vpost_failed n=" +
+                                                         std::to_string(n));
+                                        }
+                                        break;
+                                    case SyncPostWaitAction::WaitIdleFallback:
+                                        m_pending_bb_wait_v2.store(0, std::memory_order_release);
+                                        (void)wait_idle_locked();
+                                        break;
                                 }
                                 if (m_cb.log && m_present_log_count < 3)
                                 {
@@ -7763,6 +7842,13 @@ MrtOut main(float4 pos : SV_Position)
             std::uint32_t m_prof_mode = 0; // 0=未采样 1=sync 2=streamline（m_mutex 保护）
 #endif
         };
+    }
+
+    void notify_midframe_before_upscale_dispatch()
+    {
+        SwapChainProxy *proxy = g_active_proxy.load(std::memory_order_acquire);
+        if (proxy != nullptr)
+            proxy->on_midframe_before_upscale_dispatch();
     }
 
     void notify_midframe_before_backbuffer_write()

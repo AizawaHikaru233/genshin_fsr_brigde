@@ -9764,6 +9764,9 @@ bool try_fb_upscale_draw(
                         ffx::set_upscale_timing_enabled(want_timing);
                     }
                 }
+                // 2026-12-31（延迟同步 Present 跨 API 围栏等待）：Streamline 模式下在超分派发写入共享
+                // depth/motion/hudless 前等待上一帧 next_v_post；非 Streamline 模式内部立即早退。
+                d3d12_proxy::notify_midframe_before_upscale_dispatch();
                 const bool ffx_dispatched = ffx::dispatch(sdk_in, context, call_params.instance);
                 d3d12_proxy::notify_midframe_before_backbuffer_write();
                 if (ffx_dispatched)
