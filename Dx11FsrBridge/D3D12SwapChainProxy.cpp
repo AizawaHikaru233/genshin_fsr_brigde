@@ -6263,7 +6263,8 @@ MrtOut main(float4 pos : SV_Position)
                         }
                         else
                         {
-                            // 2026-12-31（D3D11 帧边界 Present）：mode=sync 与 mode=streamline 下补发 D3D11 1x1 占位 Present 帧边界，
+                            // 2026-12-31（D3D11 帧边界 Present）：mode=sync 与 mode=streamline 下调用占位 Present 钩点
+                            // （受 DX11FSRBRIDGE_D11_BOUNDARY_CREATE_ONLY 控制，默认 1 时只建链、跳过全部占位 Present()），
                             // 且保持随后的 Flush() 确保 Signal(v1) 必落盘。
                             present_d11_frame_boundary_locked();
                             m_d11_ctx->Flush();
@@ -7436,6 +7437,11 @@ MrtOut main(float4 pos : SV_Position)
                 }
             }
 
+            // 2026-12-31（浮窗实验第 1 步）：编译期切换 1x1 占位交换链 Present 策略（1=只建链不 Present，0=逐帧 Present）。
+#ifndef DX11FSRBRIDGE_D11_BOUNDARY_CREATE_ONLY
+#define DX11FSRBRIDGE_D11_BOUNDARY_CREATE_ONLY 1
+#endif
+
             // 2026-12-31（D3D11 帧边界 Present）：在 init() Phase 1 锁外创建 1x1 离屏 D3D11 占位交换链，
             // 为 nvwgf2umx.dll 动态 VB/IB 重命名池提供缺失的 D3D11 Present() 帧边界。
             // 本函数禁止访问 m_mutex；经 System32 dxgi.dll 取 CreateDXGIFactory2 以绕开本桥克隆钩子。
@@ -7534,15 +7540,25 @@ MrtOut main(float4 pos : SV_Position)
                 if (m_cb.log)
                 {
                     const bool reshade_wrap = is_reshade_com_object(out_sc.Get());
-                    m_cb.log(std::string("d3d12_proxy_d11_boundary_sc ok=1 mode=discard_1x1 streamline=") +
+#if DX11FSRBRIDGE_D11_BOUNDARY_CREATE_ONLY
+                    m_cb.log(std::string("d3d12_proxy_d11_boundary_sc ok=1 mode=discard_1x1 policy=create_only streamline=") +
                              (m_streamline_mode ? "1" : "0") +
                              " reshade_wrap=" + (reshade_wrap ? "1" : "0"));
+#else
+                    m_cb.log(std::string("d3d12_proxy_d11_boundary_sc ok=1 mode=discard_1x1 policy=every_frame streamline=") +
+                             (m_streamline_mode ? "1" : "0") +
+                             " reshade_wrap=" + (reshade_wrap ? "1" : "0"));
+#endif
                 }
             }
 
-            // 2026-12-31（D3D11 帧边界 Present）：mode=sync 与 mode=streamline 下每帧调用一次非阻塞 1x1 占位 Present。
+            // 2026-12-31（D3D11 帧边界 Present）：mode=sync 与 mode=streamline 下的非阻塞 1x1 占位 Present 钩点；
+            // 受 DX11FSRBRIDGE_D11_BOUNDARY_CREATE_ONLY 控制（默认 1 时只建链、直接返回并跳过全部占位 Present()）。
             void present_d11_frame_boundary_locked()
             {
+#if DX11FSRBRIDGE_D11_BOUNDARY_CREATE_ONLY
+                return;
+#else
                 if (m_ffx_fg_mode || !m_d11_frame_boundary_sc)
                     return;
                 const HRESULT phr = m_d11_frame_boundary_sc->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
@@ -7571,6 +7587,7 @@ MrtOut main(float4 pos : SV_Position)
                     m_cb.log("d3d12_proxy_d11_boundary_sc disabled hr=" +
                              std::to_string(static_cast<long>(phr)));
                 }
+#endif
             }
 
             void exit_fullscreen_if_needed_locked()
@@ -7826,8 +7843,8 @@ MrtOut main(float4 pos : SV_Position)
             ComPtr<ID3D11DeviceContext> m_d11_ctx;
             ComPtr<ID3D11DeviceContext4> m_d11_ctx4;
             // 2026-12-31（D3D11 帧边界 Present：1x1 离屏占位交换链）：
-            // 在 mode=sync 与 mode=streamline（!m_ffx_fg_mode）创建并每帧调用一次，
-            // 为 nvwgf2umx.dll 动态 VB/IB 重命名池提供缺失的 D3D11 Present() 帧边界。
+            // 在 mode=sync 与 mode=streamline（!m_ffx_fg_mode）创建；是否每帧 Present() 受
+            // DX11FSRBRIDGE_D11_BOUNDARY_CREATE_ONLY 控制（默认 1 时只建链、跳过全部占位 Present()）。
             ComPtr<IDXGISwapChain1> m_d11_frame_boundary_sc;
             HWND m_d11_frame_boundary_hwnd = nullptr;
             DWORD m_d11_frame_boundary_hwnd_tid = 0;
