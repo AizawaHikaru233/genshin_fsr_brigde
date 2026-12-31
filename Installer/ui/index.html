@@ -1186,6 +1186,13 @@
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
   }
+  // 统一版本号展示前缀，避免重复拼出 vv3.0.1 或把“未知”误拼成 v未知
+  function fmtVer(v){
+    var s = String(v == null ? '' : v).trim();
+    if (!s) return '';
+    var stripped = s.replace(/^[vV]+/, '');
+    return /^\d/.test(stripped) ? 'v' + stripped : s;
+  }
   var compsEl = $('#comps');
   var cfgEl = $('#cfg'), slotHome = $('#slot-home');
   var btnLog = $('#btnlog'), btnSave = $('#btnsave');
@@ -2639,10 +2646,10 @@
         return;
       }
       if (info.newer){
-        upState.innerHTML = T('发现新版本 ', 'New version ') + '<b>v' + info.remote + '</b>' + T('（当前 v', ' (current v') + info.local + T('）', ')');
+        upState.innerHTML = T('发现新版本 ', 'New version ') + '<b>' + esc(fmtVer(info.remote)) + '</b>' + T('（当前 ', ' (current ') + esc(fmtVer(info.local)) + T('）', ')');
         btnUpdateNow.disabled = false;
       } else {
-        upState.innerHTML = '<b>' + T('已是最新版本', 'Up to date') + '</b> · v' + info.local;
+        upState.innerHTML = '<b>' + T('已是最新版本', 'Up to date') + '</b> · ' + esc(fmtVer(info.local));
         btnUpdateNow.disabled = true;
       }
       return;
@@ -2661,7 +2668,7 @@
       upProgress.className = 'upprogress on';
       upBar.style.transform = 'scaleX(1)';
       upState.className = 'upstate';
-      upState.innerHTML = T('已更新到 ', 'Updated to ') + '<b>v' + ver + '</b>';
+      upState.innerHTML = T('已更新到 ', 'Updated to ') + '<b>' + esc(fmtVer(ver)) + '</b>';
       var tail = info2.switched && info2.switched.length ? T(' · 版本切到 ', ' · switched to ') + info2.switched.join(' / ') : '';
       var iniCount = info2.inis && info2.inis.length ? info2.inis.length : 0;
       upMsg.textContent = T('覆盖 ', 'Overwrote ') + (info2.files || 0) + T(' 个文件', ' file(s)') + (iniCount ? T('，回填 ', ', restored ') + iniCount + T(' 个 ini', ' ini file(s)') : '') + tail;
@@ -3002,9 +3009,10 @@ $('#warnscrim').addEventListener('click', function(){ closeWarn(false, false); }
       buildLogs(msg.logs);
       state.payload = !!msg.payloadAvailable;
       $('#payloadpath').textContent = msg.payloadDir || '—';
-      var pkgVer = msg.packageVersion || msg.version || '';
-      $('#pkgversion').textContent = pkgVer ? 'v' + pkgVer : '未知版本';
-      $('#installerversion').textContent = pkgVer ? 'v' + pkgVer + '（跟随插件包）' : '未知版本';
+      var rawPkgVer = msg.packageVersion || (msg.version && msg.version !== '未知' ? msg.version : '');
+      var pkgVer = fmtVer(rawPkgVer);
+      $('#pkgversion').textContent = pkgVer || '未知版本';
+      $('#installerversion').textContent = pkgVer ? pkgVer + '（跟随插件包）' : '未知版本';
       buildVersions(msg);
       buildUnlocker(msg.unlocker);
       state.modsDir = msg.modsDir || '';

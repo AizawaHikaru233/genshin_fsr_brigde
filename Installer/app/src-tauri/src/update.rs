@@ -19,9 +19,31 @@ use crate::fetch::{self, Report};
 use crate::settings::Settings;
 use crate::{gamepath, install, paths, pkg};
 
+/// 去掉数字型版本号前多余的 `v`/`V` 前缀，避免前端拼装或日志输出出现 `vv3.0.1`；
+/// 非数字占位符（如 `未知`、`vNext`）保持原样，避免误剥字符。
+fn normalize_version(raw: &str) -> String {
+    let s = raw.trim();
+    let stripped = s.trim_start_matches(['v', 'V']);
+    if stripped.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        stripped.to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+/// 生成带单个小写 `v` 前缀的展示用版本号；非数字占位符原样返回，避免出现 `v未知`。
+fn display_version(raw: &str) -> String {
+    let norm = normalize_version(raw);
+    if norm.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        format!("v{norm}")
+    } else {
+        norm
+    }
+}
+
 /// 本地包版本（包根 `Package-Version.txt`）。
 pub fn local_version() -> String {
-    let v = paths::package_version();
+    let v = normalize_version(&paths::package_version());
     if v.is_empty() {
         "未知".to_string()
     } else {
@@ -68,13 +90,21 @@ pub fn newer(remote: &str, local: &str) -> bool {
 pub fn check() -> Value {
     let local = local_version();
     match fetch::latest_release() {
-        Ok(rel) => json!({
-            "ok": true,
-            "local": local,
-            "remote": rel.tag,
-            "newer": newer(&rel.tag, &local),
-            "asset": rel.name,
-        }),
+        Ok(rel) => {
+            let norm = normalize_version(&rel.tag);
+            let remote = if norm.is_empty() {
+                rel.tag.trim().to_string()
+            } else {
+                norm
+            };
+            json!({
+                "ok": true,
+                "local": local,
+                "remote": remote,
+                "newer": newer(&rel.tag, &local),
+                "asset": rel.name,
+            })
+        }
         Err(error) => json!({ "ok": false, "local": local, "error": error }),
     }
 }
@@ -85,9 +115,13 @@ pub fn apply(s: &mut Settings, report: Report) -> Result<Value, String> {
     report("正在查询最新版本…");
     let rel = fetch::latest_release()?;
     if !newer(&rel.tag, &local) {
-        return Err(format!("已经是最新版本（{local}）"));
+        return Err(format!("已经是最新版本（{}）", display_version(&local)));
     }
-    report(&format!("发现新版本 {}（当前 {local}），开始下载", rel.tag));
+    report(&format!(
+        "发现新版本 {}（当前 {}），开始下载",
+        display_version(&rel.tag),
+        display_version(&local)
+    ));
 
     let tmp = fetch::temp_dir("update")?;
     let _cleanup = TempDir(tmp.clone());
@@ -234,16 +268,21 @@ pub fn apply(s: &mut Settings, report: Report) -> Result<Value, String> {
         return Err(format!("更新收尾失败，已回滚：{err}"));
     }
 
-    let version = paths::package_version();
+    let norm_pkg = normalize_version(&paths::package_version());
+    let resolved_version = if norm_pkg.is_empty() {
+        normalize_version(rel.tag.trim())
+    } else {
+        norm_pkg
+    };
     crate::log::write(&format!(
         "插件包已更新: {} → {}（覆盖 {} 个文件，回填 {} 个 ini）",
         local,
-        version,
+        resolved_version,
         files,
         restored.len()
     ));
     Ok(json!({
-        "version": if version.is_empty() { rel.tag.clone() } else { version },
+        "version": resolved_version,
         "files": files,
         "inis": restored,
         "switched": switched,
@@ -397,7 +436,46 @@ impl RollbackJournal {
 
 #[cfg(test)]
 mod tests {
-    use super::RollbackJournal;
+    use super::{display_version, newer, normalize_version, RollbackJournal};
+
+    #[test]
+    fn version_helpers_normalize_and_display_prefixes() {
+        let cases = [
+            ("v3.0.1", "3.0.1", "v3.0.1"),
+            ("V3.0.1", "3.0.1", "v3.0.1"),
+            ("vv3.0.1", "3.0.1", "v3.0.1"),
+            (" 3.0.1 ", "3.0.1", "v3.0.1"),
+            ("3.0.1-rc1", "3.0.1-rc1", "v3.0.1-rc1"),
+            ("v3.0.1-rc1", "3.0.1-rc1", "v3.0.1-rc1"),
+            ("v", "v", "v"),
+            ("VV", "VV", "VV"),
+            ("未知", "未知", "未知"),
+            ("vNext", "vNext", "vNext"),
+            ("", "", ""),
+            ("   ", "", ""),
+        ];
+        for (raw, expected_norm, expected_disp) in cases {
+            assert_eq!(normalize_version(raw), expected_norm, "normalize({raw:?})");
+            assert_eq!(display_version(raw), expected_disp, "display({raw:?})");
+        }
+    }
+
+    #[test]
+    fn newer_remains_compatible_with_prefixed_and_placeholder_versions() {
+        assert!(newer("v3.0.1", "3.0.0"));
+        assert!(newer("V3.0.1", "v3.0.0"));
+        assert!(newer("vv3.0.1", "未知"));
+        assert!(!newer("v3.0.1", "3.0.1"));
+        // 既有 numbers() 会把 rc1 提取为第 4 段数字 [3,0,1,1]，因此与规范化后的同版本相等（不做行为改动）
+        assert!(!newer("v3.0.1-rc1", "3.0.1-rc1"));
+        assert!(newer("v3.0.1-rc1", "3.0.1"));
+        assert!(!newer("v", "3.0.0"));
+        assert!(!newer("VV", "3.0.0"));
+        assert!(!newer("vNext", "3.0.0"));
+        assert!(!newer("未知", "3.0.0"));
+        assert!(!newer("", "3.0.0"));
+        assert!(!newer("   ", "3.0.0"));
+    }
 
     fn temp_tree(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir()
