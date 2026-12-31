@@ -13,6 +13,19 @@ use crate::paths;
 pub struct Manifest {
     pub dlss: Option<Dlss>,
     pub reshade: Option<Reshade>,
+    pub xefg: Option<Xefg>,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct Xefg {
+    #[serde(rename = "Tag", default)]
+    pub tag: Option<String>,
+    #[serde(rename = "Asset", default)]
+    pub asset: Option<String>,
+    #[serde(rename = "ArchiveSha256", default)]
+    pub archive_sha256: Option<String>,
+    #[serde(rename = "DllSha256", default)]
+    pub dll_sha256: Option<String>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -121,6 +134,36 @@ pub fn reshade_expectation() -> Result<(String, String, Option<String>), String>
     Ok((url, sha, reshade.dll_sha256))
 }
 
+fn extract_xefg_expectation(manifest: Manifest) -> Result<(String, String, String, String), String> {
+    let xefg = manifest
+        .xefg
+        .ok_or_else(|| "upstream-versions.json 里没有 xefg 段".to_string())?;
+    let tag = xefg
+        .tag
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| "清单里没有 xefg.Tag".to_string())?;
+    let asset = xefg
+        .asset
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| "清单里没有 xefg.Asset".to_string())?;
+    let archive = xefg
+        .archive_sha256
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| "清单里没有 xefg.ArchiveSha256".to_string())?;
+    let dll = xefg
+        .dll_sha256
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| "清单里没有 xefg.DllSha256".to_string())?;
+    Ok((tag, asset, archive, dll))
+}
+
+/// XeFG（dlssg-to-xefg）的期望值；缺任何一项都当作“不可校验”（失败关闭）。
+pub fn xefg_expectation() -> Result<(String, String, String, String), String> {
+    let manifest =
+        load().ok_or_else(|| "包里缺少 upstream-versions.json，无法校验下载内容".to_string())?;
+    extract_xefg_expectation(manifest)
+}
+
 /// 清单实际路径（日志/自检用）。
 pub fn manifest_path() -> Option<PathBuf> {
     candidates().into_iter().find(|p| p.is_file())
@@ -133,7 +176,8 @@ mod tests {
     // 与真实清单同形（键名 PascalCase），只留判定需要的字段。
     const MANIFEST: &str = r#"{
         "dlss": { "Tag": "v2.14.16", "Asset": "streamline.zip", "ArchiveSha256": "AA" },
-        "reshade": { "SetupUrl": "https://reshade.me/Setup.exe", "SetupSha256": "BB" }
+        "reshade": { "SetupUrl": "https://reshade.me/Setup.exe", "SetupSha256": "BB" },
+        "xefg": { "Tag": "build-29", "Asset": "dlssg-to-xefg-29.zip", "ArchiveSha256": "CC", "DllSha256": "DD" }
     }"#;
 
     #[test]
@@ -141,14 +185,49 @@ mod tests {
         let manifest = parse(MANIFEST).expect("无 BOM 的清单必须能解析");
         assert!(manifest.dlss.is_some());
         assert!(manifest.reshade.is_some());
+        assert!(manifest.xefg.is_some());
     }
 
     #[test]
     fn parse_accepts_bom_prefixed_manifest() {
         // 回归用例：带 BOM 时 serde_json 直接报错 ⇒ 下载永远失败关闭（本次事故）。
         let manifest = parse(&format!("\u{feff}{MANIFEST}")).expect("带 BOM 的清单必须能解析");
-        assert_eq!(manifest.dlss.unwrap().tag.as_deref(), Some("v2.14.16"));
-        assert_eq!(manifest.reshade.unwrap().setup_sha256.as_deref(), Some("BB"));
+        assert_eq!(manifest.dlss.as_ref().unwrap().tag.as_deref(), Some("v2.14.16"));
+        assert_eq!(manifest.reshade.as_ref().unwrap().setup_sha256.as_deref(), Some("BB"));
+        assert_eq!(manifest.xefg.as_ref().unwrap().tag.as_deref(), Some("build-29"));
+        assert_eq!(manifest.xefg.as_ref().unwrap().dll_sha256.as_deref(), Some("DD"));
+    }
+
+    #[test]
+    fn xefg_expectation_valid_and_fail_closed() {
+        let ok = parse(MANIFEST).unwrap();
+        assert_eq!(
+            extract_xefg_expectation(ok).unwrap(),
+            (
+                "build-29".to_string(),
+                "dlssg-to-xefg-29.zip".to_string(),
+                "CC".to_string(),
+                "DD".to_string()
+            )
+        );
+
+        let no_xefg = parse(r#"{ "dlss": {} }"#).unwrap();
+        assert!(extract_xefg_expectation(no_xefg).is_err());
+
+        for bad in [
+            r#"{ "xefg": { "Asset": "a.zip", "ArchiveSha256": "CC", "DllSha256": "DD" } }"#,
+            r#"{ "xefg": { "Tag": "  ", "Asset": "a.zip", "ArchiveSha256": "CC", "DllSha256": "DD" } }"#,
+            r#"{ "xefg": { "Tag": "build-29", "ArchiveSha256": "CC", "DllSha256": "DD" } }"#,
+            r#"{ "xefg": { "Tag": "build-29", "Asset": "a.zip", "DllSha256": "DD" } }"#,
+            r#"{ "xefg": { "Tag": "build-29", "Asset": "a.zip", "ArchiveSha256": "CC" } }"#,
+            r#"{ "xefg": { "Tag": "build-29", "Asset": "a.zip", "ArchiveSha256": "CC", "DllSha256": "" } }"#,
+        ] {
+            let m = parse(bad).unwrap();
+            assert!(
+                extract_xefg_expectation(m).is_err(),
+                "缺失或空白字段必须失败关闭: {bad}"
+            );
+        }
     }
 
     #[test]

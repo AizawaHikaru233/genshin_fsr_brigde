@@ -97,9 +97,11 @@
   .seg button{
     position:relative;z-index:1;border:0;background:none;color:#3C3C43;
     font-size:13px;font-weight:500;padding:4px 11px;border-radius:7px;
-    letter-spacing:0;font-variant-numeric:tabular-nums;
+    letter-spacing:0;font-variant-numeric:tabular-nums;white-space:nowrap;
     transition:color .18s,transform .12s var(--ease);
   }
+  #fgseg{flex:none}
+  #fgseg button{padding:4px 9px}
   .seg button:active:not([disabled]){transform:scale(.95)}
   .seg button[aria-pressed="true"]{color:var(--ink);font-weight:600}
 
@@ -377,6 +379,7 @@
 
   /* ── 显卡兼容性提醒弹窗 ── */
   .warnbody{padding:16px 22px 4px;font-size:13px;line-height:1.7;color:var(--ink2)}
+  .warnbody code{font-family:var(--mono);font-size:12px;color:var(--ink);word-break:break-all}
   .warnfoot{display:flex;justify-content:flex-end;gap:10px;padding:16px 20px 18px}
   .warnfoot .ghost{color:var(--ink2)}
   /* ── 首次出场 ── */
@@ -577,7 +580,7 @@
           </div>
           <div style="min-width:0">
             <div class="rlabel">帧生成</div>
-            <div class="rvalue srnote">控制帧生成开关与输入接口，默认关闭；Auto 跟随超分后端，不支持时自动回落 FFX</div>
+            <div class="rvalue srnote">控制帧生成开关与输入接口，默认关闭；Auto 跟随超分后端，XeFG 需运行库，不支持或缺少运行库时自动回落 FFX</div>
           </div>
           <div class="seg" id="fgseg" role="group" aria-label="帧生成">
             <span class="segthumb"></span>
@@ -585,6 +588,7 @@
             <button type="button" data-v="auto" aria-pressed="false">Auto</button>
             <button type="button" data-v="native" aria-pressed="false">FFX</button>
             <button type="button" data-v="ngx" aria-pressed="false">NVNGX</button>
+            <button type="button" data-v="xefg" aria-pressed="false">XeFG</button>
           </div>
         </div>
 
@@ -845,7 +849,7 @@
             </div>
             <div>
               <div class="rlabel">组件日志</div>
-              <div class="rvalue">安装器、Bridge、OptiScaler、TextureLoader 各写一份，出错时先看它们</div>
+              <div class="rvalue">安装器、Bridge、XeFG、OptiScaler、TextureLoader 各写一份，出错时先看它们</div>
             </div>
             <button class="ghost" id="btn-bundle-logs">打包全部…</button>
           </div>
@@ -1158,7 +1162,7 @@
     shortcutOn: true,    // 安装时创建桌面快捷方式
     srInput: 'auto',     // 超分输入类型：off | auto | native | ngx（= FbUpscale + FbUpscaleBackend）
     srAvailable: false,  // 桥装好了、那份 ini 在，才允许改
-    fgInput: 'off',      // 帧生成：off | auto | native | ngx（= FbFrameGen + FbFrameGenBackend，默认 off）
+    fgInput: 'off',      // 帧生成：off | auto | native | ngx | xefg（= FbFrameGen + FbFrameGenBackend，默认 off）
     fgAvailable: false,  // 桥装好了、那份 ini 在，才允许改
     renderScale: {
       available: false,
@@ -1175,6 +1179,13 @@
   };
 
   var $ = function(s){ return document.querySelector(s); };
+  function esc(s){
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
   var compsEl = $('#comps');
   var cfgEl = $('#cfg'), slotHome = $('#slot-home');
   var btnLog = $('#btnlog'), btnSave = $('#btnsave');
@@ -2231,17 +2242,38 @@
     $('#drvmodal').hidden = true;
   }
 
-  // DLSS 运行时补不齐：弹窗（给出目标路径 + 一键打开目录，用户可手放）
+  // DLSS / XeFG 运行库补不齐：复用 #dlssmodal（给出目标路径 + 一键打开目录，用户可手放）
   var dlssTargetDir = '';
+  var dlssModalOpenWhat = 'opti';
   function showDlssError(msg){
-    dlssTargetDir = msg.target || '';
+    dlssTargetDir = (msg && msg.target) || '';
+    dlssModalOpenWhat = 'opti';
+    $('#dlsstitle').textContent = 'NVIDIA DLSS 组件缺失';
     $('#dlssbody').textContent = T(
-      'OptiScaler 需要 NVIDIA DLSS 运行时（nvngx_dlss.dll），但自动补齐失败：' + (msg.message || '未知原因') +
-        '。目标位置：' + (msg.target || '未知') +
+      'OptiScaler 需要 NVIDIA DLSS 运行时（nvngx_dlss.dll），但自动补齐失败：' + ((msg && msg.message) || '未知原因') +
+        '。目标位置：' + ((msg && msg.target) || '未知') +
         '。可点「打开目录」后手动放入该文件，或稍后重试。',
-      'OptiScaler needs the NVIDIA DLSS runtime (nvngx_dlss.dll) but it could not be installed: ' + (msg.message || 'unknown error') +
-        '. Target: ' + (msg.target || 'unknown') +
+      'OptiScaler needs the NVIDIA DLSS runtime (nvngx_dlss.dll) but it could not be installed: ' + ((msg && msg.message) || 'unknown error') +
+        '. Target: ' + ((msg && msg.target) || 'unknown') +
         '. Use "Open folder" to place the file manually, or try again later.'
+    );
+    $('#dlssmodal').hidden = false;
+  }
+
+  function showXeFgError(msg){
+    if (state.fgInput !== 'xefg') return;
+    dlssTargetDir = (msg && msg.target) || '';
+    dlssModalOpenWhat = 'xefg';
+    var reason = esc((msg && msg.message) || T('未知原因', 'unknown error'));
+    var target = esc((msg && msg.target) || T('未知', 'unknown'));
+    $('#dlsstitle').textContent = 'XeFG 运行库缺失';
+    $('#dlssbody').innerHTML = T(
+      'XeFG 帧生成需要运行库（<code>dlssg_to_xefg_intel_is_better.dll</code> 与 <code>libxess_fg.dll</code>），但自动获取失败：' + reason +
+        '<br>目标目录：<code>' + target + '</code>' +
+        '<br>可点击「打开目录」将上述两个 DLL 手动放入该目录，启动游戏即可生效。',
+      'XeFG frame generation requires its runtime libraries (<code>dlssg_to_xefg_intel_is_better.dll</code> and <code>libxess_fg.dll</code>), but automatic download failed: ' + reason +
+        '<br>Target folder: <code>' + target + '</code>' +
+        '<br>Click "Open folder" to place both DLLs there manually, then launch the game.'
     );
     $('#dlssmodal').hidden = false;
   }
@@ -2700,7 +2732,7 @@ $('#warnscrim').addEventListener('click', function(){ closeWarn(false, false); }
   $('#dlssok').addEventListener('click', closeDlssError);
   $('#dlssclose').addEventListener('click', closeDlssError);
   $('#dlssscrim').addEventListener('click', closeDlssError);
-  $('#dlssopen').addEventListener('click', function(){ host.send({type:'openPath', what:'opti'}); });
+  $('#dlssopen').addEventListener('click', function(){ host.send({type:'openPath', what: dlssModalOpenWhat}); });
   $('#drvok').addEventListener('click', closeDrvNotice);
   $('#drvclose').addEventListener('click', closeDrvNotice);
   $('#drvscrim').addEventListener('click', closeDrvNotice);
@@ -3045,6 +3077,7 @@ $('#warnscrim').addEventListener('click', function(){ closeWarn(false, false); }
     else if (msg.type === 'installed'){ onInstalled(msg); }
     else if (msg.type === 'fsr4DriverNotice'){ showDrvNotice(msg); }
     else if (msg.type === 'dlssError'){ showDlssError(msg); }
+    else if (msg.type === 'xefgError'){ showXeFgError(msg); }
     else if (msg.type === 'unlock'){ onUnlock(msg); }
     else if (msg.type === 'windowstate'){
       state.maximized = !!msg.maximized;
@@ -3121,19 +3154,31 @@ $('#warnscrim').addEventListener('click', function(){ closeWarn(false, false); }
       onCompUpdate(msg);
     }
     else if (msg.type === 'fetch'){
+      if (msg.id === 'xefg' && state.fgInput !== 'xefg'){
+        delete state.fetching[msg.id];
+        return;
+      }
+      if (msg.id === 'fg' && state.fgInput !== 'ngx' && state.fgInput !== 'auto'){
+        delete state.fetching[msg.id];
+        return;
+      }
       if (msg.status === 'start' || msg.status === 'working'){
         env.className = 'env';
-        env.innerHTML = msg.message || '正在下载…';
+        env.innerHTML = esc(msg.message || '正在下载…');
         markFetching(msg.id, true);
       } else if (msg.status === 'done'){
         delete state.fetching[msg.id];
         env.className = 'env';
-        env.innerHTML = '<b>已补齐 ' + (msg.count || 0) + ' 个文件</b><span class="sep">·</span>可以继续勾选安装了';
-        host.send({type:'init'});
+        if (msg.message && typeof msg.count !== 'number'){
+          env.innerHTML = '<b>' + esc(msg.message) + '</b>';
+        } else {
+          env.innerHTML = '<b>已补齐 ' + (msg.count || 0) + ' 个文件</b><span class="sep">·</span>可以继续勾选安装了';
+          host.send({type:'init'});
+        }
       } else {
         delete state.fetching[msg.id];
         env.className = 'env bad';
-        env.innerHTML = '<b>下载失败</b><span class="sep">·</span>' + (msg.message || '');
+        env.innerHTML = '<b>下载失败</b><span class="sep">·</span>' + esc(msg.message || '');
         markFetching(msg.id, false);
       }
     }
@@ -3218,7 +3263,10 @@ $('#warnscrim').addEventListener('click', function(){ closeWarn(false, false); }
 
   /* 英文词表：键是中文原文，动态拼出来的句子走下面的模式表 */
   var EN_EXACT = {
-    '显卡兼容性提示':'Graphics compatibility', '显卡驱动提示':'Graphics driver notice', 'NVIDIA DLSS 组件缺失':'NVIDIA DLSS runtime missing', '不再提醒':'Don’t remind again', '确认':'OK',
+    '显卡兼容性提示':'Graphics compatibility', '显卡驱动提示':'Graphics driver notice', 'NVIDIA DLSS 组件缺失':'NVIDIA DLSS runtime missing', 'XeFG 运行库缺失':'XeFG runtime missing', '打开目录':'Open folder', '不再提醒':'Don’t remind again', '确认':'OK',
+    '正在从本地 OptiScaler 复用 libxess_fg.dll…':'Reusing local libxess_fg.dll from OptiScaler…',
+    '正在安装本地 XeFG 运行时…':'Installing local XeFG runtime…',
+    '正在解压 dlssg-to-xefg 运行时…':'Extracting dlssg-to-xefg runtime…',
     'NVIDIA 显卡在使用 TextureLoader 加载纹理贴图时，极大概率会导致贴图渲染丢失；也有小概率完全正常、与 AMD 显卡表现一致，原因未知。':'On NVIDIA GPUs, loading textures through TextureLoader very often makes textures disappear; occasionally it works fine, just like on AMD. The cause is unknown.',
     'NVIDIA 显卡上 ReShade 与 OptiScaler 同时启用，可能存在不稳定现象。':'On NVIDIA GPUs, running ReShade and OptiScaler at the same time may be unstable.',    '主页':'Home', '插件配置':'Plugins', '设置':'Settings', '关于':'About',
     '已配置':'Configured', '未配置':'Not configured',
@@ -3227,7 +3275,7 @@ $('#warnscrim').addEventListener('click', function(){ closeWarn(false, false); }
     '超分输入类型':'Super resolution input',
     '这是超分输入接口，不是超分选择，Auto 为 N 卡使用 NVNGX，A 卡使用 FFX 更稳定':'This picks the super resolution input interface, not the upscaler. Auto uses NVNGX on NVIDIA and FFX on AMD, which is more stable.',
     '帧生成':'Frame generation',
-    '控制帧生成开关与输入接口，默认关闭；Auto 跟随超分后端，不支持时自动回落 FFX':'Controls frame generation and its input interface (off by default). Auto follows the upscaler backend and falls back to FFX if unsupported.',
+    '控制帧生成开关与输入接口，默认关闭；Auto 跟随超分后端，XeFG 需运行库，不支持或缺少运行库时自动回落 FFX':'Controls frame generation and its input interface (off by default). Auto follows the upscaler backend; XeFG requires runtime libraries and falls back to FFX if unsupported or missing.',
     '渲染精度档位':'Render scale tiers',
     '写进 Dx11FsrBridge.ini，重启游戏生效（9 档依次对应游戏菜单，范围 0.2 – 2.0）':'Written to Dx11FsrBridge.ini; restart the game to apply (9 tiers map to the in-game menu, 0.2–2.0).',
     '恢复默认':'Restore defaults', '保存档位':'Save tiers',
@@ -3290,7 +3338,7 @@ $('#warnscrim').addEventListener('click', function(){ closeWarn(false, false); }
     '本地安装器：把解帧工具和插件写进原神目录，只在你点恢复或检查更新时联网。':'Local installer — it writes the unlocker and plugins into the Genshin folder and only goes online when you restore defaults or check for updates.',
     '配置目录':'Config folder', '许可':'Licenses', '检查更新':'Check for updates',
     '各组件版权归原作者，许可证随组件文件一起留在管理器目录':'Each component belongs to its author; licenses stay in the manager folder.',
-    '安装器、Bridge、OptiScaler、TextureLoader 各写一份，出错时先看它们':'One log each for the installer, Bridge, OptiScaler and TextureLoader.',
+    '安装器、Bridge、XeFG、OptiScaler、TextureLoader 各写一份，出错时先看它们':'One log each for the installer, Bridge, XeFG, OptiScaler and TextureLoader.',
     '打包全部…':'Bundle all…', '打开':'Open', '查看日志':'View log',
     '还没有生成日志，启动一次游戏再看':'No log yet — launch the game once.',
     'TextureLoader Mods 目录':'TextureLoader mods folder', '用默认':'Use default', '选择…':'Choose…',

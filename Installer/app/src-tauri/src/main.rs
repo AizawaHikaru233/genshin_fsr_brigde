@@ -194,6 +194,17 @@ fn dlss_applicable(s: &settings::Settings) -> bool {
             || s.selected.iter().any(|id| id == "bridge") && srinput::uses_ngx(s))
 }
 
+static XEFG_FETCHING: AtomicBool = AtomicBool::new(false);
+static FG_FETCHING: AtomicBool = AtomicBool::new(false);
+
+struct AtomicFlagGuard(&'static AtomicBool);
+
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// 补齐失败时**弹窗**（不再只是一条 toast）：把目标路径一起给界面，用户能直接打开目录手放。
 fn report_dlss_error(app: &AppHandle, target: &Path, reason: &str) {
     log::write(&format!("[dlss] 补齐失败: {reason}"));
@@ -207,9 +218,108 @@ fn report_dlss_error(app: &AppHandle, target: &Path, reason: &str) {
     );
 }
 
-/// 开启帧生成时自动补全 NVNGX + Streamline 运行时；勾选了 OptiScaler 时同步放置到 OptiScaler 对应目录。
+/// XeFG 补齐失败时弹窗，把 `Bridge\XeFG` 目标目录一起传给界面以便用户手动放置。
+fn report_xefg_error(app: &AppHandle, target_dir: &Path, reason: &str) {
+    log::write(&format!("[xefg] 补齐失败: {reason}"));
+    send(
+        app,
+        json!({
+            "type": "xefgError",
+            "message": reason,
+            "target": paths::to_display(target_dir),
+        }),
+    );
+}
+
+/// 帧生成选择 `xefg` 时自动补齐 `Bridge\XeFG` 所需的 `libxess_fg.dll` 与 `dlssg_to_xefg_intel_is_better.dll`。
+fn ensure_xefg_runtime(app: &AppHandle, s: &settings::Settings) {
+    if !srinput::uses_xefg(s) {
+        return;
+    }
+    let Some(bridge) = pkg::resolve("bridge", s) else {
+        return;
+    };
+    if !fetch::xefg_runtime_missing(&bridge.path) {
+        return;
+    }
+    if XEFG_FETCHING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let guard = AtomicFlagGuard(&XEFG_FETCHING);
+
+    let mut opti_dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !opti_dirs.iter().any(|existing| existing == &p) {
+            opti_dirs.push(p);
+        }
+    };
+    if let Some(cur) = pkg::resolve("opti", s) {
+        push_unique(cur.component_dir);
+        push_unique(cur.path);
+    }
+    for ver in pkg::versions_of("opti") {
+        push_unique(ver.component_dir);
+        push_unique(ver.path);
+    }
+
+    let bridge_path = bridge.path;
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        let _guard = guard;
+        let reporter = app_handle.clone();
+        let report = move |text: &str| {
+            if !srinput::uses_xefg(&snapshot(&reporter)) {
+                return;
+            }
+            send(
+                &reporter,
+                json!({"type": "fetch", "id": "xefg", "status": "working", "message": text}),
+            );
+        };
+        match fetch::fetch_xefg_runtime(&bridge_path, &opti_dirs, &report) {
+            Ok(source) => {
+                log::write(&format!("[xefg] 已补齐 XeFG 运行时（{source}）"));
+                if !srinput::uses_xefg(&snapshot(&app_handle)) {
+                    return;
+                }
+                let message = if i18n::current() == "zh" {
+                    format!("已补齐 XeFG 帧生成组件（{source}）")
+                } else {
+                    format!("XeFG frame gen runtime installed ({source})")
+                };
+                send(
+                    &app_handle,
+                    json!({"type": "fetch", "id": "xefg", "status": "done", "message": message}),
+                );
+            }
+            Err(err) => {
+                if !srinput::uses_xefg(&snapshot(&app_handle)) {
+                    log::write(&format!("[xefg] 补齐失败（当前已切离 XeFG，忽略弹窗）: {err}"));
+                    return;
+                }
+                send(
+                    &app_handle,
+                    json!({"type": "fetch", "id": "xefg", "status": "error", "message": err.clone()}),
+                );
+                report_xefg_error(&app_handle, &fetch::xefg_active_dir(&bridge_path), &err);
+            }
+        }
+    });
+}
+
+/// 开启帧生成时按实际后端自动补全运行时：
+/// - `xefg`：补齐 `Bridge\XeFG` 运行时；
+/// - `ngx` 或 RTX 上的 `auto`：补齐 NVNGX + Streamline（勾选 OptiScaler 时同步放置到其目录）；
+/// - 其余（`off` / `native` / 非 RTX 的 `auto`）：无需下载外部帧生成运行时。
 fn ensure_fg_runtime(app: &AppHandle, s: &settings::Settings) {
-    if srinput::effective_fg(s) == "off" {
+    if srinput::uses_xefg(s) {
+        ensure_xefg_runtime(app, s);
+        return;
+    }
+    if !srinput::needs_streamline_fg(s) {
         return;
     }
     let opti_dir = if s.selected.iter().any(|id| id == "opti") {
@@ -220,10 +330,21 @@ fn ensure_fg_runtime(app: &AppHandle, s: &settings::Settings) {
     if !fetch::fg_runtime_missing(opti_dir.as_deref()) {
         return;
     }
+    if FG_FETCHING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let guard = AtomicFlagGuard(&FG_FETCHING);
     let app_handle = app.clone();
     std::thread::spawn(move || {
+        let _guard = guard;
         let reporter = app_handle.clone();
         let report = move |text: &str| {
+            if !srinput::needs_streamline_fg(&snapshot(&reporter)) {
+                return;
+            }
             send(
                 &reporter,
                 json!({"type": "fetch", "id": "fg", "status": "working", "message": text}),
@@ -232,6 +353,9 @@ fn ensure_fg_runtime(app: &AppHandle, s: &settings::Settings) {
         match fetch::fetch_fg_runtime(opti_dir.as_deref(), &report) {
             Ok(source) => {
                 log::write(&format!("[fg] 已补齐帧生成运行时（{source}）"));
+                if !srinput::needs_streamline_fg(&snapshot(&app_handle)) {
+                    return;
+                }
                 let message = if i18n::current() == "zh" {
                     format!("已补齐帧生成组件（{source}）")
                 } else {
@@ -244,6 +368,9 @@ fn ensure_fg_runtime(app: &AppHandle, s: &settings::Settings) {
             }
             Err(err) => {
                 log::write(&format!("[fg] 补齐帧生成运行时失败: {err}"));
+                if !srinput::needs_streamline_fg(&snapshot(&app_handle)) {
+                    return;
+                }
                 send(
                     &app_handle,
                     json!({"type": "fetch", "id": "fg", "status": "error", "message": err}),
@@ -428,8 +555,9 @@ fn on_save(app: &AppHandle, msg: &Value) {
     }
 
 
-    // 勾了 OptiScaler + RTX 卡：把 nvngx_dlss.dll 补进组件目录（后台线程，不挡界面）。
+    // 勾了 OptiScaler + RTX 卡：把 nvngx_dlss.dll 补进组件目录；帧生成开启时同步补齐对应运行时（后台线程，不挡界面）。
     ensure_dlss(app, &settings_now);
+    ensure_fg_runtime(app, &settings_now);
 
     // 先刷新状态（行里的「已安装 / 未选择」跟着变），再发 saved，底栏提示才不会被覆盖。
     post_state(app);
@@ -498,6 +626,12 @@ fn on_restore_defaults(app: &AppHandle) {
         app,
         json!({ "type": "restored", "ok": error.is_empty(), "files": files, "error": error }),
     );
+    if error.is_empty() {
+        // 先让前端同步恢复后的最新后端状态，再按最新配置补齐 DLSS / 帧生成运行时。
+        let refreshed = snapshot(app);
+        ensure_dlss(app, &refreshed);
+        ensure_fg_runtime(app, &refreshed);
+    }
 }
 
 fn on_install(app: &AppHandle, msg: &Value) {
@@ -827,7 +961,7 @@ fn on_switch_version(app: &AppHandle, msg: &Value) {
 }
 
 /// 主页「超分输入类型」：改**已安装那份** `Dx11FsrBridge.ini` 的 `FbUpscale` / `FbUpscaleBackend`。
-/// 规则跟随桥（off / auto / native / ngx），写成功后再补一次 `nvngx_dlss.dll`。
+/// 规则跟随桥（off / auto / native / ngx），写成功后再补一次 DLSS 与（`FG=auto` 联动的）帧生成运行时。
 fn on_sr_input(app: &AppHandle, msg: &Value) {
     let value = msg["value"].as_str().unwrap_or_default().to_string();
     let s = snapshot(app);
@@ -836,16 +970,18 @@ fn on_sr_input(app: &AppHandle, msg: &Value) {
             log::write(&format!("[bridge] 超分输入类型 -> {value}"));
             post_state(app);
             ensure_dlss(app, &s);
+            ensure_fg_runtime(app, &s);
         }
         Err(err) => {
             log::write(&format!("[bridge] 写 FbUpscale/FbUpscaleBackend 失败: {err}"));
+            post_state(app);
             send(app, json!({ "type": "error", "message": err }));
         }
     }
 }
 
 /// 主页「帧生成」：改**已安装那份** `Dx11FsrBridge.ini` 的 `FbFrameGen` / `FbFrameGenBackend`。
-/// 规则跟随桥（off / auto / native / ngx），默认 off。
+/// 规则跟随桥（off / auto / native / ngx / xefg），默认 off。
 fn on_fg_input(app: &AppHandle, msg: &Value) {
     let value = msg["value"].as_str().unwrap_or_default().to_string();
     let s = snapshot(app);
@@ -858,6 +994,7 @@ fn on_fg_input(app: &AppHandle, msg: &Value) {
         }
         Err(err) => {
             log::write(&format!("[bridge] 写 FbFrameGen/FbFrameGenBackend 失败: {err}"));
+            post_state(app);
             send(app, json!({ "type": "error", "message": err }));
         }
     }
@@ -1159,6 +1296,14 @@ fn on_open_path(app: &AppHandle, what: &str) {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| paths::payload_dir()),
+        "xefg" => {
+            let bridge_dir = pkg::resolve("bridge", &s)
+                .map(|v| v.path)
+                .unwrap_or_else(|| paths::payload_dir().join("Bridge"));
+            let dir = fetch::xefg_active_dir(&bridge_dir);
+            let _ = std::fs::create_dir_all(&dir);
+            dir
+        }
         "config" => paths::config_dir(),
         _ => return,
     };
@@ -1186,7 +1331,7 @@ fn on_open_log(app: &AppHandle, id: &str) {
     }
 }
 
-/// 把四个来源的日志打成一个 zip；没给路径就弹保存对话框让用户选。
+/// 把五个来源的日志打成一个 zip；没给路径就弹保存对话框让用户选。
 fn on_bundle_logs(app: &AppHandle, msg: &Value) {
     let s = snapshot(app);
     let mut dest = match msg["path"].as_str() {
@@ -1302,8 +1447,8 @@ fn on_update_component(app: &AppHandle, msg: &Value) {
         match result {
             Ok((version, opti_dir_name)) => {
                 if let Some(dir_name) = opti_dir_name.as_deref() {
-                    // 若开启了帧生成，顺手把已有的帧生成组件同步到新更新的 OptiScaler 目录。
-                    if srinput::effective_fg(&s) != "off" {
+                    // 若当前启用 Streamline DLSS-G，顺手把已有的帧生成组件同步到新更新的 OptiScaler 目录。
+                    if srinput::needs_streamline_fg(&s) {
                         if let Some(ver_info) = pkg::versions_of("opti")
                             .into_iter()
                             .find(|v| v.dir.eq_ignore_ascii_case(dir_name))
@@ -1687,9 +1832,10 @@ fn main() {
                     )),
                     Err(err) => log::write(&format!("[startup] 路径修正失败: {err}")),
                 }
-                // 与路径修正同一批次：N 卡 + 勾了 OptiScaler 时把 DLSS 运行时校验/补齐一次
-                // （缺且补不上会发 dlssError 弹窗）。
+                // 与路径修正同一批次：校验/补齐 DLSS 与帧生成运行时
+                // （缺且补不上会发 dlssError / xefgError 弹窗）。
                 ensure_dlss(&heal, &s);
+                ensure_fg_runtime(&heal, &s);
                 // 下载校验只认包内清单：启动时把"用的是哪份清单"记一行，便于排查。
                 match manifest::manifest_path() {
                     Some(path) => log::write(&format!(

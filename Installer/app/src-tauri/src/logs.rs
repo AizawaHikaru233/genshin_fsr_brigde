@@ -1,13 +1,15 @@
 //! 组件日志的定位与打包。
 //!
-//! 四个来源（都在管理器自己的目录树里，不需要进游戏目录找）：
+//! 五个来源（都在管理器自己的目录树里，不需要进游戏目录找）：
 //! - 安装器    %LOCALAPPDATA%\GenshinFsrBridge\installer.log（含 .old.log 轮转）
 //! - Bridge    当前启用版本目录里的 Dx11FsrBridge.log（含 .1/.2 轮转）
+//! - XeFG      当前 Bridge 目录下的 XeFG\dlssg_to_xefg_intel_is_better.log（或自定义 XeFgDllDir）
 //! - OptiScaler 当前启用版本目录里的 OptiScaler.log（SingleFile 关闭时会是 OptiScaler_<ticks>.log）
 //! - TextureLoader payload\TextureLoader\TextureLoader.log 与 TextureLoader.crash.log
 //!
 //! 日志文件名与目录取自各组件的实现：
 //! - `Dx11FsrBridge.cpp` 里 `log_cfg.directory_w = g_module_dir`，
+//! - `dlssg_to_xefg_intel_is_better.dll` 在其所在目录（默认 `<BridgeDir>\XeFG\`）写 `dlssg_to_xefg_intel_is_better.log`，
 //! - `TextureLoader\log.cpp``log_init(dll_dir)` 写 `<dll_dir>\TextureLoader.log`，
 //! - OptiScaler `Config.cpp` 里相对路径的 LogFileName 落在 `DllPath().parent_path()`。
 
@@ -18,6 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
+use crate::fetch;
 use crate::paths;
 use crate::pkg;
 use crate::settings::Settings;
@@ -29,7 +32,7 @@ pub struct Source {
     pub prefix: &'static str,
 }
 
-/// 四个日志来源；版本化组件取当前启用的那个目录。
+/// 五个日志来源；版本化组件取当前启用的那个目录。
 pub fn sources(s: &Settings) -> Vec<Source> {
     let mut out = vec![Source {
         id: "installer",
@@ -38,11 +41,18 @@ pub fn sources(s: &Settings) -> Vec<Source> {
         prefix: "installer",
     }];
     if let Some(v) = pkg::resolve("bridge", s) {
+        let xefg_dir = fetch::xefg_active_dir(&v.path);
         out.push(Source {
             id: "bridge",
             name: "Dx11FsrBridge",
             dir: v.path,
             prefix: "Dx11FsrBridge",
+        });
+        out.push(Source {
+            id: "xefg",
+            name: "XeFG (dlssg-to-xefg)",
+            dir: xefg_dir,
+            prefix: "dlssg_to_xefg_intel_is_better",
         });
     }
     if let Some(v) = pkg::resolve("opti", s) {
@@ -165,7 +175,7 @@ pub fn bundle(dest: &Path, s: &Settings) -> Result<(usize, Vec<String>), String>
     zip.finish().map_err(|e| format!("收尾压缩包失败：{}", e))?;
     if count == 0 {
         let _ = fs::remove_file(dest);
-        return Err("这四个组件都还没有生成日志".to_string());
+        return Err("这些组件都还没有生成日志".to_string());
     }
     Ok((count, names))
 }
@@ -222,4 +232,34 @@ fn civil_from_days(days: i64) -> (i64, i64) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let _ = y;
     (m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xefg_source_matches_primary_log_first() {
+        let dir = std::env::temp_dir().join(format!("gfsr_logs_xefg_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let old_log = dir.join("dlssg_to_xefg_intel_is_better.old.log");
+        let main_log = dir.join("dlssg_to_xefg_intel_is_better.log");
+        let unrelated = dir.join("other.log");
+        fs::write(&old_log, "old").unwrap();
+        fs::write(&main_log, "main").unwrap();
+        fs::write(&unrelated, "ignore").unwrap();
+
+        let src = Source {
+            id: "xefg",
+            name: "XeFG (dlssg-to-xefg)",
+            dir: dir.clone(),
+            prefix: "dlssg_to_xefg_intel_is_better",
+        };
+        let found = files_of(&src);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0], main_log);
+        assert_eq!(found[1], old_log);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

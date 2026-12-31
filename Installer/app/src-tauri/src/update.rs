@@ -128,6 +128,7 @@ pub fn apply(s: &mut Settings, report: Report) -> Result<Value, String> {
     report(&format!("已备份 {} 个在用的 ini", saved.len()));
 
     let prev_bridge_dir = s.bridge_dir.clone();
+    let prev_bridge_actual = pkg::chosen_dir("bridge", s);
     let prev_opti_dir = s.opti_dir.clone();
     let mut rollback = RollbackJournal::new(tmp.join("rollback"));
 
@@ -166,9 +167,14 @@ pub fn apply(s: &mut Settings, report: Report) -> Result<Value, String> {
 
     // 版本化组件：切到最新的版本目录，否则更新完跑的还是旧 DLL
     let mut switched = Vec::new();
+    let old_bridge_dir = prev_bridge_actual.clone();
+    let mut bridge_migrated: Option<(String, String)> = None;
     if let Some(best) = newest_dir("bridge") {
         if best != s.bridge_dir {
             switched.push(format!("Bridge → {best}"));
+            if !old_bridge_dir.is_empty() && !best.eq_ignore_ascii_case(&old_bridge_dir) {
+                bridge_migrated = Some((old_bridge_dir.clone(), best.clone()));
+            }
             s.bridge_dir = best;
         }
     }
@@ -182,6 +188,18 @@ pub fn apply(s: &mut Settings, report: Report) -> Result<Value, String> {
     report("正在回填 ini 配置…");
     let mut restored: Vec<String> = Vec::new();
     let finish_result: Result<(), String> = (|| {
+        if let Some((ref old_dir, ref new_dir)) = bridge_migrated {
+            let old_xefg = paths::payload_dir().join(old_dir).join("XeFG");
+            if old_xefg.is_dir() {
+                let new_xefg = paths::payload_dir().join(new_dir).join("XeFG");
+                let copied = rollback.copy_tree_missing_tracked(&old_xefg, &new_xefg)?;
+                if copied > 0 {
+                    crate::log::write(&format!(
+                        "[update] 已迁移 XeFG 运行时: {old_dir}\\XeFG → {new_dir}\\XeFG（{copied} 个文件）"
+                    ));
+                }
+            }
+        }
         for kind in &saved {
             let src = backup.join(backup_name(kind));
             if let Some(dst) = live_path(kind, s) {
@@ -323,12 +341,48 @@ impl RollbackJournal {
         Ok(count)
     }
 
+    /// 仅复制目标不存在的文件（不覆盖新包已有文件），并记入回滚账本的 `created`。
+    fn copy_tree_missing_tracked(&mut self, src: &Path, dst: &Path) -> Result<usize, String> {
+        if src.is_file() {
+            if dst.exists() {
+                return Ok(0);
+            }
+            self.copy_file_tracked(src, dst)?;
+            return Ok(1);
+        }
+        if !src.is_dir() {
+            return Ok(0);
+        }
+        fs::create_dir_all(dst).map_err(|e| format!("无法创建目录：{e}"))?;
+        let mut count = 0;
+        let entries = fs::read_dir(src).map_err(|e| format!("读取 {} 失败：{e}", src.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("读取目录项 {} 失败：{e}", src.display()))?;
+            count += self.copy_tree_missing_tracked(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        Ok(count)
+    }
+
     fn rollback(&self) -> Vec<String> {
         let mut issues = Vec::new();
         for path in self.created.iter().rev() {
             if let Err(e) = fs::remove_file(path) {
                 if e.kind() != std::io::ErrorKind::NotFound {
-                    issues.push(format!("删除新建文件 {} 失败：{e}", path.display()));
+                    let retry_ok = fs::metadata(path)
+                        .ok()
+                        .and_then(|meta| {
+                            let mut perms = meta.permissions();
+                            if perms.readonly() {
+                                perms.set_readonly(false);
+                                fs::set_permissions(path, perms).ok()?;
+                                return Some(fs::remove_file(path).is_ok());
+                            }
+                            None
+                        })
+                        .unwrap_or(false);
+                    if !retry_ok {
+                        issues.push(format!("删除新建文件 {} 失败：{e}", path.display()));
+                    }
                 }
             }
         }
@@ -404,6 +458,74 @@ mod tests {
         assert!(issues.is_empty(), "unexpected rollback issues: {issues:?}");
         assert_eq!(std::fs::read(dst.join("sub/a.txt")).unwrap(), b"old-a");
         assert!(!dst.join("sub/b.txt").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_tree_missing_tracked_preserves_existing_and_rolls_back() {
+        let root = temp_tree("xefg_migrate");
+        let old_xefg = root.join("Bridge_old").join("XeFG");
+        let new_xefg = root.join("Bridge_new").join("XeFG");
+        std::fs::create_dir_all(&old_xefg).unwrap();
+        std::fs::create_dir_all(&new_xefg).unwrap();
+        std::fs::write(old_xefg.join("dlssg_to_xefg_intel_is_better.dll"), b"old-xefg").unwrap();
+        std::fs::write(old_xefg.join("libxess_fg.dll"), b"old-xess").unwrap();
+        std::fs::write(new_xefg.join("libxess_fg.dll"), b"new-xess").unwrap();
+
+        let mut journal = RollbackJournal::new(root.join("bak"));
+        let copied = journal
+            .copy_tree_missing_tracked(&old_xefg, &new_xefg)
+            .unwrap();
+        assert_eq!(copied, 1);
+        assert_eq!(
+            std::fs::read(new_xefg.join("dlssg_to_xefg_intel_is_better.dll")).unwrap(),
+            b"old-xefg"
+        );
+        assert_eq!(
+            std::fs::read(new_xefg.join("libxess_fg.dll")).unwrap(),
+            b"new-xess"
+        );
+
+        let issues = journal.rollback();
+        assert!(issues.is_empty(), "unexpected rollback issues: {issues:?}");
+        assert!(!new_xefg.join("dlssg_to_xefg_intel_is_better.dll").exists());
+        assert_eq!(
+            std::fs::read(new_xefg.join("libxess_fg.dll")).unwrap(),
+            b"new-xess"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_removes_readonly_created_file() {
+        let root = temp_tree("xefg_readonly_rollback");
+        let old_xefg = root.join("Bridge_old").join("XeFG");
+        let new_xefg = root.join("Bridge_new").join("XeFG");
+        std::fs::create_dir_all(&old_xefg).unwrap();
+        let src_dll = old_xefg.join("dlssg_to_xefg_intel_is_better.dll");
+        std::fs::write(&src_dll, b"readonly-xefg").unwrap();
+        let mut perms = std::fs::metadata(&src_dll).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&src_dll, perms).unwrap();
+
+        let mut journal = RollbackJournal::new(root.join("bak"));
+        let copied = journal
+            .copy_tree_missing_tracked(&old_xefg, &new_xefg)
+            .unwrap();
+        assert_eq!(copied, 1);
+        let dst_dll = new_xefg.join("dlssg_to_xefg_intel_is_better.dll");
+        assert!(dst_dll.is_file());
+
+        let issues = journal.rollback();
+        assert!(issues.is_empty(), "unexpected rollback issues: {issues:?}");
+        assert!(!dst_dll.exists(), "只读新建文件回滚时必须被清理");
+
+        // 清理测试源目录前恢复只读位
+        if let Ok(meta) = std::fs::metadata(&src_dll) {
+            let mut p = meta.permissions();
+            p.set_readonly(false);
+            let _ = std::fs::set_permissions(&src_dll, p);
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }
