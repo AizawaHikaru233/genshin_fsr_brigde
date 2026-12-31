@@ -25,7 +25,7 @@ struct Config
     std::wstring dll_dir;             // 空=自动探测（<BridgeDir>/XeFG -> <BridgeDir>/Streamline -> <BridgeDir>）
     BackendMode backend = BackendMode::Auto;
     std::string wmma_layout;          // 空=自动（RDNA3->rdna3, RDNA4->rdna4），或显式 rdna3/rdna4
-    std::string model;                // 空=默认(18)，或 18/17/16/15
+    std::string model;                // 空=默认(18)，或 18/17（build-37 已移除 16/15）
     bool clean_ui = false;
     bool sharp = true;                // 默认 1（与 dlssg-to-xefg 内置 Sharp blend 默认行为一致）；0 显式关闭
     std::string tweaks;               // 空=默认，或 0/1
@@ -176,8 +176,6 @@ inline bool parse_model_string(const wchar_t *raw, std::string &out)
     }
     if (span_equals_ascii_ci(b, e, "18")) parsed = "18";
     else if (span_equals_ascii_ci(b, e, "17")) parsed = "17";
-    else if (span_equals_ascii_ci(b, e, "16")) parsed = "16";
-    else if (span_equals_ascii_ci(b, e, "15")) parsed = "15";
     else return false;
     out = parsed;
     return true;
@@ -205,7 +203,9 @@ inline GpuInfo classify_gpu(std::uint32_t vendor_id, std::uint32_t device_id,
             (contains_any_ascii(dl, { "rtx", "titan rtx", "quadro rtx", "ada generation", "ada lovelace", "blackwell",
                                       "a100", "h100", "h200", "b100", "b200", "l40", "l4",
                                       "a40", "a10", "a6000", "a5000", "a4000", "a2000" }) ||
-             (dl.empty() && ((device_id >= 0x1E00u && device_id <= 0x1F7Fu) || device_id >= 0x2200u)));
+             (dl.empty() && (((device_id >= 0x1E00u && device_id <= 0x1F7Fu) &&
+                              device_id != 0x1F09u && device_id != 0x1F0Au && device_id != 0x1F0Bu) ||
+                             device_id >= 0x2200u)));
         if (is_rtx_tensor_nv)
         {
             info.detected_arch = "NVIDIA RTX";
@@ -233,18 +233,23 @@ inline GpuInfo classify_gpu(std::uint32_t vendor_id, std::uint32_t device_id,
                               (!is_known_legacy_amd_id &&
                                contains_any_ascii(dl, { "rx 9", "9070", "9060", "9080", "9090", "rdna 4", "rdna4" }));
         // RDNA3 / RDNA3.5 (RX 7000 / Navi 3x / Phoenix / Strix / Krackan)；避免裸 "7900"/"7800"/"7600m" 误匹配老款 HD 7000
+        // 2026-12-31（对齐上游 dlssg-to-xefg WaveMatrix/NetworkPort）：0x73F0 为 Navi 33 (RDNA3)，补齐 0x1901/0x1902。
         const bool is_rdna3 = (device_id >= 0x7440u && device_id <= 0x749Fu) ||
+                              device_id == 0x73F0u ||
                               device_id == 0x15BFu || device_id == 0x15C8u ||
                               device_id == 0x150Eu || device_id == 0x1586u ||
-                              device_id == 0x1900u || device_id == 0x1114u ||
+                              device_id == 0x1900u || device_id == 0x1901u ||
+                              device_id == 0x1902u || device_id == 0x1114u ||
                               (!is_known_legacy_amd_id &&
                                contains_any_ascii(dl, { "rx 7", "7900 xt", "7900 gre", "7800 xt", "7700 xt",
                                                         "7600 xt", "rx 7600m", "7700s", "780m", "760m", "740m",
                                                         "890m", "880m", "860m", "840m", "820m",
                                                         "8060s", "8050s", "rdna 3", "rdna3" }));
         // RDNA2 (RX 6000 / Navi 2x / Rembrandt / Raphael / Granite Ridge / VanGogh / Sephiroth / Mendocino)；
-        // 避免裸 "6950".."6400" 误匹配老款 HD 6000，并将 "rx 6" 收窄为 4 位前缀以排除 Polaris RX 640/630/620
-        const bool is_rdna2 = (device_id >= 0x73A0u && device_id <= 0x73FFu) ||
+        // 避免裸 "6950".."6400" 误匹配老款 HD 6000，并将 "rx 6" 收窄为 4 位前缀以排除 Polaris RX 640/630/620；
+        // 0x73A0..0x73EF 与 0x73FF 属于 RDNA2（排除 Navi 33 0x73F0）。
+        const bool is_rdna2 = (device_id >= 0x73A0u && device_id <= 0x73EFu) ||
+                              device_id == 0x73FFu ||
                               (device_id >= 0x7420u && device_id <= 0x743Fu) ||
                               device_id == 0x1681u || device_id == 0x164Eu ||
                               device_id == 0x13C0u || device_id == 0x163Fu ||

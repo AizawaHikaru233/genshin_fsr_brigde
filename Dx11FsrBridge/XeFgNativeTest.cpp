@@ -64,12 +64,13 @@ void test_config_parsing()
     CHECK(parse_model_string(L"0", model) && model.empty());
     CHECK(parse_model_string(L" 18 ", model) && model == "18");
     CHECK(parse_model_string(L"17", model) && model == "17");
-    CHECK(parse_model_string(L"16", model) && model == "16");
-    CHECK(parse_model_string(L"15", model) && model == "15");
-    CHECK(!parse_model_string(L"19", model) && model == "15");  // 非法输入不得破坏原 out 值
-    CHECK(!parse_model_string(L"abc", model) && model == "15");
+    // build-37 已移除 Model 16/15：旧值需返回 false（由配置加载层平滑回退默认）且不得破坏原 out 值
+    CHECK(!parse_model_string(L"16", model) && model == "17");
+    CHECK(!parse_model_string(L"15", model) && model == "17");
+    CHECK(!parse_model_string(L"19", model) && model == "17");
+    CHECK(!parse_model_string(L"abc", model) && model == "17");
 
-    // XeFgSharp 默认开启（1），与 dlssg-to-xefg 内置 Sharp blend 一致
+    // XeFgSharp 默认开启（1），与 dlssg-to-xefg 内置 Sharp blend 一致；XeFgCleanUi 默认关闭（0）
     const Config default_cfg {};
     CHECK(default_cfg.sharp == true);
     CHECK(default_cfg.async_compute == true);
@@ -91,6 +92,27 @@ void test_gpu_classification()
         const GpuInfo g = classify_gpu(0x1002u, 0x744Cu, "AMD Radeon RX 7900 XTX", BackendMode::Auto);
         CHECK(g.selected_mode == BackendMode::WmmaAmd);
         CHECK(g.auto_wmma_layout == "rdna3");
+    }
+    // Navi 33 (0x73F0) 及 RDNA3.5 (0x1901/0x1902) 必须识别为 RDNA3 (WMMA)，不得落入 RDNA2
+    {
+        const GpuInfo g_n33 = classify_gpu(0x1002u, 0x73F0u, "", BackendMode::Auto);
+        CHECK(g_n33.selected_mode == BackendMode::WmmaAmd);
+        CHECK(g_n33.auto_wmma_layout == "rdna3");
+        const GpuInfo g_1901 = classify_gpu(0x1002u, 0x1901u, "", BackendMode::Auto);
+        CHECK(g_1901.selected_mode == BackendMode::WmmaAmd);
+        CHECK(g_1901.auto_wmma_layout == "rdna3");
+        const GpuInfo g_1902 = classify_gpu(0x1002u, 0x1902u, "", BackendMode::Auto);
+        CHECK(g_1902.selected_mode == BackendMode::WmmaAmd);
+        CHECK(g_1902.auto_wmma_layout == "rdna3");
+        // 0x73EF / 0x73FF 仍归属 RDNA2 (DP4a)
+        const GpuInfo g_73ef = classify_gpu(0x1002u, 0x73EFu, "", BackendMode::Auto);
+        CHECK(g_73ef.selected_mode == BackendMode::Dp4aAmd);
+        const GpuInfo g_73ff = classify_gpu(0x1002u, 0x73FFu, "", BackendMode::Auto);
+        CHECK(g_73ff.selected_mode == BackendMode::Dp4aAmd);
+        // NVIDIA 无 Tensor Core 的 TU106 GTX 变种（0x1F09/0x1F0A/0x1F0B）在空描述兜底分支不得误判 CUDA
+        CHECK(classify_gpu(0x10DEu, 0x1F09u, "", BackendMode::Auto).selected_mode == BackendMode::Auto);
+        CHECK(classify_gpu(0x10DEu, 0x1F0Au, "", BackendMode::Auto).selected_mode == BackendMode::Auto);
+        CHECK(classify_gpu(0x10DEu, 0x1F0Bu, "", BackendMode::Auto).selected_mode == BackendMode::Auto);
     }
     // RDNA3.5 (890M iGPU) -> WMMA + rdna3 layout
     {
@@ -570,6 +592,7 @@ void test_osd_logic_xefg_integration()
 
     // Restart-only XeFG fields emit exact INI keys
     CHECK(saved.xefg_sharp == true);
+    CHECK(saved.xefg_clean_ui == false);
     cur = saved;
     cur.xefg_backend = 1;       // wmma
     cur.xefg_model = 1;         // "18"
@@ -590,12 +613,12 @@ void test_osd_logic_xefg_integration()
     CHECK(find_edit("XeFgSharp") == "0");
     CHECK(find_edit("XeFgAsyncCompute") == "0");
 
-    // Model helper round-trip
+    // Model helper round-trip（build-37 仅保留 18 / 17，移除的 16 / 15 与越界索引均回退默认 ""）
     CHECK(xefg_model_str_to_idx("") == 0 && std::strcmp(xefg_model_idx_to_str(0), "") == 0);
     CHECK(xefg_model_str_to_idx("18") == 1 && std::strcmp(xefg_model_idx_to_str(1), "18") == 0);
     CHECK(xefg_model_str_to_idx("17") == 2 && std::strcmp(xefg_model_idx_to_str(2), "17") == 0);
-    CHECK(xefg_model_str_to_idx("16") == 3 && std::strcmp(xefg_model_idx_to_str(3), "16") == 0);
-    CHECK(xefg_model_str_to_idx("15") == 4 && std::strcmp(xefg_model_idx_to_str(4), "15") == 0);
+    CHECK(xefg_model_str_to_idx("16") == 0 && std::strcmp(xefg_model_idx_to_str(3), "") == 0);
+    CHECK(xefg_model_str_to_idx("15") == 0 && std::strcmp(xefg_model_idx_to_str(4), "") == 0);
 }
 
 void test_input_bank_tracker()
@@ -779,6 +802,59 @@ void test_input_bank_tracker()
     }
 }
 
+void test_camera_pose_params()
+{
+    using namespace xefg_native;
+
+    SimpleNgxParameter p;
+    const float pos[3] = { 10.5f, 20.25f, -30.75f };
+    const float right[3] = { 1.0f, 0.0f, 0.0f };
+    const float up[3] = { 0.0f, 1.0f, 0.0f };
+    const float fwd[3] = { 0.0f, 0.0f, 1.0f };
+    CHECK(set_camera_pose_params(p, pos, right, up, fwd));
+
+    auto get_f = [&](const char *k) -> float
+    {
+        float out = -999.0f;
+        CHECK(p.Get(k, &out) == kNgxResultSuccess);
+        return out;
+    };
+    CHECK(get_f("DLSSG.CameraPosX") == 10.5f);
+    CHECK(get_f("DLSSG.CameraPosY") == 20.25f);
+    CHECK(get_f("DLSSG.CameraPosZ") == -30.75f);
+    CHECK(get_f("DLSSG.CameraRightX") == 1.0f);
+    CHECK(get_f("DLSSG.CameraRightY") == 0.0f);
+    CHECK(get_f("DLSSG.CameraRightZ") == 0.0f);
+    CHECK(get_f("DLSSG.CameraUpX") == 0.0f);
+    CHECK(get_f("DLSSG.CameraUpY") == 1.0f);
+    CHECK(get_f("DLSSG.CameraUpZ") == 0.0f);
+    CHECK(get_f("DLSSG.CameraFwdX") == 0.0f);
+    CHECK(get_f("DLSSG.CameraFwdY") == 0.0f);
+    CHECK(get_f("DLSSG.CameraFwdZ") == 1.0f);
+
+    // 相机位于原点 (0,0,0) 合法，只要正交基非零且有限
+    const float zero[3] = { 0.0f, 0.0f, 0.0f };
+    SimpleNgxParameter p_origin;
+    CHECK(set_camera_pose_params(p_origin, zero, right, up, fwd));
+    float ox = -1.0f;
+    CHECK(p_origin.Get("DLSSG.CameraPosX", &ox) == kNgxResultSuccess && ox == 0.0f);
+
+    // 零前向/右/上向量或含 NaN / Inf / 超界值时拒传且不写入任何键
+    SimpleNgxParameter p_bad;
+    const float nan_pos[3] = { std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f };
+    const float inf_pos[3] = { std::numeric_limits<float>::infinity(), 0.0f, 0.0f };
+    const float huge_pos[3] = { 1e30f, 0.0f, 0.0f };
+    CHECK(!set_camera_pose_params(p_bad, pos, right, up, zero));
+    CHECK(!set_camera_pose_params(p_bad, pos, zero, up, fwd));
+    CHECK(!set_camera_pose_params(p_bad, pos, right, zero, fwd));
+    CHECK(!set_camera_pose_params(p_bad, nan_pos, right, up, fwd));
+    CHECK(!set_camera_pose_params(p_bad, inf_pos, right, up, fwd));
+    CHECK(!set_camera_pose_params(p_bad, huge_pos, right, up, fwd));
+    float dummy = 0.0f;
+    CHECK(p_bad.Get("DLSSG.CameraPosX", &dummy) != kNgxResultSuccess);
+    CHECK(p_bad.Get("DLSSG.CameraFwdZ", &dummy) != kNgxResultSuccess);
+}
+
 } // namespace
 
 int main()
@@ -787,6 +863,7 @@ int main()
     test_gpu_classification();
     test_ngx_parameter_table();
     test_motion_params();
+    test_camera_pose_params();
     test_four_pace();
     test_first_generated_gate();
     test_low_latency_abi_layout();

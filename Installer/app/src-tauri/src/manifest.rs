@@ -177,7 +177,7 @@ mod tests {
     const MANIFEST: &str = r#"{
         "dlss": { "Tag": "v2.14.16", "Asset": "streamline.zip", "ArchiveSha256": "AA" },
         "reshade": { "SetupUrl": "https://reshade.me/Setup.exe", "SetupSha256": "BB" },
-        "xefg": { "Tag": "build-29", "Asset": "dlssg-to-xefg-29.zip", "ArchiveSha256": "CC", "DllSha256": "DD" }
+        "xefg": { "Tag": "build-37", "Asset": "dlssg-to-xefg-37.zip", "ArchiveSha256": "CC", "DllSha256": "DD" }
     }"#;
 
     #[test]
@@ -194,7 +194,7 @@ mod tests {
         let manifest = parse(&format!("\u{feff}{MANIFEST}")).expect("带 BOM 的清单必须能解析");
         assert_eq!(manifest.dlss.as_ref().unwrap().tag.as_deref(), Some("v2.14.16"));
         assert_eq!(manifest.reshade.as_ref().unwrap().setup_sha256.as_deref(), Some("BB"));
-        assert_eq!(manifest.xefg.as_ref().unwrap().tag.as_deref(), Some("build-29"));
+        assert_eq!(manifest.xefg.as_ref().unwrap().tag.as_deref(), Some("build-37"));
         assert_eq!(manifest.xefg.as_ref().unwrap().dll_sha256.as_deref(), Some("DD"));
     }
 
@@ -204,8 +204,8 @@ mod tests {
         assert_eq!(
             extract_xefg_expectation(ok).unwrap(),
             (
-                "build-29".to_string(),
-                "dlssg-to-xefg-29.zip".to_string(),
+                "build-37".to_string(),
+                "dlssg-to-xefg-37.zip".to_string(),
                 "CC".to_string(),
                 "DD".to_string()
             )
@@ -217,10 +217,10 @@ mod tests {
         for bad in [
             r#"{ "xefg": { "Asset": "a.zip", "ArchiveSha256": "CC", "DllSha256": "DD" } }"#,
             r#"{ "xefg": { "Tag": "  ", "Asset": "a.zip", "ArchiveSha256": "CC", "DllSha256": "DD" } }"#,
-            r#"{ "xefg": { "Tag": "build-29", "ArchiveSha256": "CC", "DllSha256": "DD" } }"#,
-            r#"{ "xefg": { "Tag": "build-29", "Asset": "a.zip", "DllSha256": "DD" } }"#,
-            r#"{ "xefg": { "Tag": "build-29", "Asset": "a.zip", "ArchiveSha256": "CC" } }"#,
-            r#"{ "xefg": { "Tag": "build-29", "Asset": "a.zip", "ArchiveSha256": "CC", "DllSha256": "" } }"#,
+            r#"{ "xefg": { "Tag": "build-37", "ArchiveSha256": "CC", "DllSha256": "DD" } }"#,
+            r#"{ "xefg": { "Tag": "build-37", "Asset": "a.zip", "DllSha256": "DD" } }"#,
+            r#"{ "xefg": { "Tag": "build-37", "Asset": "a.zip", "ArchiveSha256": "CC" } }"#,
+            r#"{ "xefg": { "Tag": "build-37", "Asset": "a.zip", "ArchiveSha256": "CC", "DllSha256": "" } }"#,
         ] {
             let m = parse(bad).unwrap();
             assert!(
