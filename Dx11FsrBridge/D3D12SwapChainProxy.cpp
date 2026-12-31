@@ -26,6 +26,7 @@ Licensed under the AGPL-3.0 License.
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -2306,6 +2307,42 @@ MrtOut main(float4 pos : SV_Position)
                         return FAILED(hr) ? hr : E_FAIL;
                 }
 
+                // 2026-12-31（D3D11 帧边界 Present）：Phase 1 锁外为 mode=sync 与 mode=streamline
+                // （排除 ffx_fg）创建 1x1 离屏 D3D11 占位交换链；
+                // 守卫必须声明在 std::lock_guard<std::mutex> 之前，确保 Phase 2 任意提前返回时
+                // 按逆序先解锁 m_mutex 再在锁外 DestroyWindow。
+                ComPtr<IDXGISwapChain1> local_boundary_sc;
+                HWND local_boundary_hwnd = nullptr;
+                DWORD local_boundary_tid = 0;
+                struct BoundaryScGuard
+                {
+                    ComPtr<IDXGISwapChain1> *sc;
+                    HWND *hwnd;
+                    DWORD *tid;
+                    ~BoundaryScGuard()
+                    {
+                        if (sc != nullptr)
+                            sc->Reset();
+                        if (hwnd != nullptr && *hwnd != nullptr &&
+                            tid != nullptr && GetCurrentThreadId() == *tid)
+                        {
+                            (void)DestroyWindow(*hwnd);
+                            *hwnd = nullptr;
+                            *tid = 0;
+                        }
+                    }
+                } boundary_guard { std::addressof(local_boundary_sc), &local_boundary_hwnd, &local_boundary_tid };
+#if defined(DX11FSRBRIDGE_HAS_FFX_FRAMEGEN)
+                const bool want_d11_boundary_sc = !m_fg_sc_active && !m_fg_direct_dispatch;
+#else
+                const bool want_d11_boundary_sc = true;
+#endif
+                if (want_d11_boundary_sc)
+                {
+                    create_d11_frame_boundary_swapchain_unlocked(
+                        local_boundary_sc, local_boundary_hwnd, local_boundary_tid);
+                }
+
                 // 2026-12-20（Stage B，SDS §3.2）：Phase 2 持 m_mutex 建共享围栏/事件/命令环
                 // （均在原生 m_d12_dev 上）与共享 BackBuffer（GetBuffer/GetCurrentBackBufferIndex 均在 m_real_sc 上）。
                 std::lock_guard<std::mutex> lock(m_mutex);
@@ -2484,6 +2521,11 @@ MrtOut main(float4 pos : SV_Position)
                                  " max_fps=" + std::to_string(m_cb.antilag2_max_fps));
                     }
                 }
+                m_d11_frame_boundary_sc = std::move(local_boundary_sc);
+                m_d11_frame_boundary_hwnd = local_boundary_hwnd;
+                m_d11_frame_boundary_hwnd_tid = local_boundary_tid;
+                local_boundary_hwnd = nullptr;
+                local_boundary_tid = 0;
                 m_init_ok = true;
                 {
                     std::lock_guard<std::mutex> lc(g_active_proxy_lifecycle_mutex);
@@ -6221,6 +6263,9 @@ MrtOut main(float4 pos : SV_Position)
                         }
                         else
                         {
+                            // 2026-12-31（D3D11 帧边界 Present）：mode=sync 与 mode=streamline 下补发 D3D11 1x1 占位 Present 帧边界，
+                            // 且保持随后的 Flush() 确保 Signal(v1) 必落盘。
+                            present_d11_frame_boundary_locked();
                             m_d11_ctx->Flush();
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                             if (prof_sample)
@@ -7358,6 +7403,8 @@ MrtOut main(float4 pos : SV_Position)
                     m_on_destroy_called = true;
                     m_cb.on_destroy();
                 }
+                HWND pending_boundary_hwnd = nullptr;
+                DWORD pending_boundary_tid = 0;
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
                     {
@@ -7376,7 +7423,153 @@ MrtOut main(float4 pos : SV_Position)
 #endif
                     if (!g_exiting.load(std::memory_order_acquire))
                         discard_staged_nameplate_token();
-                    destroy_release_all();
+                    destroy_release_all(&pending_boundary_hwnd, &pending_boundary_tid);
+                }
+                // 2026-12-31（D3D11 帧边界 Present）：在释放 m_mutex 后销毁占位 HWND，
+                // 防止 DestroyWindow 派发同步窗口消息触发 m_mutex 重入。
+                if (pending_boundary_hwnd != nullptr)
+                {
+                    if (GetCurrentThreadId() == pending_boundary_tid)
+                        (void)DestroyWindow(pending_boundary_hwnd);
+                    else if (m_cb.log != nullptr)
+                        m_cb.log("d3d12_proxy_d11_boundary_sc destroy_hwnd_skipped cross_thread=1");
+                }
+            }
+
+            // 2026-12-31（D3D11 帧边界 Present）：在 init() Phase 1 锁外创建 1x1 离屏 D3D11 占位交换链，
+            // 为 nvwgf2umx.dll 动态 VB/IB 重命名池提供缺失的 D3D11 Present() 帧边界。
+            // 本函数禁止访问 m_mutex；经 System32 dxgi.dll 取 CreateDXGIFactory2 以绕开本桥克隆钩子。
+            void create_d11_frame_boundary_swapchain_unlocked(
+                ComPtr<IDXGISwapChain1> &out_sc,
+                HWND &out_hwnd,
+                DWORD &out_tid) const
+            {
+                if (!m_d11_dev)
+                    return;
+
+                HMODULE dxgi_mod = nullptr;
+                wchar_t sys_dir[MAX_PATH] {};
+                const UINT sys_len = GetSystemDirectoryW(sys_dir, MAX_PATH);
+                if (sys_len > 0 && sys_len < MAX_PATH)
+                {
+                    std::wstring sys_dxgi_path(sys_dir, sys_len);
+                    if (!sys_dxgi_path.empty() && sys_dxgi_path.back() != L'\\')
+                        sys_dxgi_path.push_back(L'\\');
+                    sys_dxgi_path += L"dxgi.dll";
+                    dxgi_mod = GetModuleHandleW(sys_dxgi_path.c_str());
+                }
+                if (dxgi_mod == nullptr)
+                    dxgi_mod = GetModuleHandleW(L"dxgi.dll");
+
+                using CreateDXGIFactory2Fn = HRESULT (WINAPI *)(UINT, REFIID, void **);
+                const auto create_f2 = (dxgi_mod != nullptr)
+                    ? reinterpret_cast<CreateDXGIFactory2Fn>(
+                          GetProcAddress(dxgi_mod, "CreateDXGIFactory2"))
+                    : nullptr;
+                if (create_f2 == nullptr)
+                {
+                    if (m_cb.log)
+                        m_cb.log("d3d12_proxy_d11_boundary_sc ok=0 hr=0 stage=get_proc");
+                    return;
+                }
+
+                ComPtr<IDXGIFactory2> fresh_factory;
+                const HRESULT fhr = create_f2(0, IID_PPV_ARGS(&fresh_factory));
+                if (FAILED(fhr) || !fresh_factory)
+                {
+                    if (m_cb.log)
+                    {
+                        m_cb.log("d3d12_proxy_d11_boundary_sc ok=0 stage=factory hr=" +
+                                 std::to_string(static_cast<long>(FAILED(fhr) ? fhr : E_FAIL)));
+                    }
+                    return;
+                }
+
+                // 永不调用 ShowWindow，避免抢焦点、入任务栏或影响主窗口全屏/DWM 合成。
+                HWND hw = CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"", WS_POPUP,
+                    0, 0, 1, 1, nullptr, nullptr, nullptr, nullptr);
+                if (hw == nullptr)
+                {
+                    if (m_cb.log)
+                    {
+                        m_cb.log("d3d12_proxy_d11_boundary_sc ok=0 stage=hwnd err=" +
+                                 std::to_string(GetLastError()));
+                    }
+                    return;
+                }
+
+                DXGI_SWAP_CHAIN_DESC1 bd {};
+                bd.Width = 1;
+                bd.Height = 1;
+                bd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                bd.Stereo = FALSE;
+                bd.SampleDesc = { 1, 0 };
+                bd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+                bd.BufferCount = 1;
+                bd.Scaling = DXGI_SCALING_STRETCH;
+                bd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+                bd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+                bd.Flags = 0;
+
+                ComPtr<IDXGISwapChain1> sc;
+                const HRESULT schr = fresh_factory->CreateSwapChainForHwnd(
+                    m_d11_dev.Get(), hw, &bd, nullptr, nullptr, &sc);
+                if (FAILED(schr) || !sc)
+                {
+                    (void)DestroyWindow(hw);
+                    if (m_cb.log)
+                    {
+                        m_cb.log("d3d12_proxy_d11_boundary_sc ok=0 hr=" +
+                                 std::to_string(static_cast<long>(FAILED(schr) ? schr : E_FAIL)));
+                    }
+                    return;
+                }
+
+                (void)fresh_factory->MakeWindowAssociation(
+                    hw, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_PRINT_SCREEN);
+                out_sc = std::move(sc);
+                out_hwnd = hw;
+                out_tid = GetCurrentThreadId();
+                if (m_cb.log)
+                {
+                    const bool reshade_wrap = is_reshade_com_object(out_sc.Get());
+                    m_cb.log(std::string("d3d12_proxy_d11_boundary_sc ok=1 mode=discard_1x1 streamline=") +
+                             (m_streamline_mode ? "1" : "0") +
+                             " reshade_wrap=" + (reshade_wrap ? "1" : "0"));
+                }
+            }
+
+            // 2026-12-31（D3D11 帧边界 Present）：mode=sync 与 mode=streamline 下每帧调用一次非阻塞 1x1 占位 Present。
+            void present_d11_frame_boundary_locked()
+            {
+                if (m_ffx_fg_mode || !m_d11_frame_boundary_sc)
+                    return;
+                const HRESULT phr = m_d11_frame_boundary_sc->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+                if (SUCCEEDED(phr) || phr == DXGI_ERROR_WAS_STILL_DRAWING)
+                {
+                    if (!m_d11_frame_boundary_first_present_logged && m_cb.log)
+                    {
+                        m_d11_frame_boundary_first_present_logged = true;
+                        m_cb.log("d3d12_proxy_d11_boundary_sc first_present hr=" +
+                                 std::to_string(static_cast<long>(phr)));
+                    }
+                    if (phr == DXGI_STATUS_OCCLUDED &&
+                        !m_d11_frame_boundary_occluded_logged && m_cb.log)
+                    {
+                        m_d11_frame_boundary_occluded_logged = true;
+                        m_cb.log("d3d12_proxy_d11_boundary_sc occluded=1 hr=" +
+                                 std::to_string(static_cast<long>(phr)));
+                    }
+                    return;
+                }
+                // 失败（含 DEVICE_REMOVED / DEVICE_RESET / DEVICE_HUNG）立即停用并保留 hwnd 供 destroy() 锁外销毁。
+                m_d11_frame_boundary_sc.Reset();
+                if (!m_d11_frame_boundary_disabled_logged && m_cb.log)
+                {
+                    m_d11_frame_boundary_disabled_logged = true;
+                    m_cb.log("d3d12_proxy_d11_boundary_sc disabled hr=" +
+                             std::to_string(static_cast<long>(phr)));
                 }
             }
 
@@ -7389,7 +7582,7 @@ MrtOut main(float4 pos : SV_Position)
                 }
             }
 
-            void destroy_release_all()
+            void destroy_release_all(HWND *out_boundary_hwnd = nullptr, DWORD *out_boundary_tid = nullptr)
             {
                 // 2026-12-27（稳定性硬化）：若 wait_idle_locked() 未排空且围栏仍落后，
                 // 释放资源前由 CPU 侧推进 m_fence12_d12 解开可能残留的 D3D11 GPU Wait。
@@ -7463,6 +7656,16 @@ MrtOut main(float4 pos : SV_Position)
                 m_proxy_factory.Reset();
                 m_d12_dev_proxy.Reset();
                 m_d12_dev.Reset();
+                // 2026-12-31（D3D11 帧边界 Present）：在释放 m_d11_ctx4 / m_d11_dev 之前释放占位交换链；
+                // hwnd/tid 经出参交给 destroy() 在释放 m_mutex 后销毁。shutdown_before_process_exit_member()
+                // 在 g_exiting 为 true 时直接无参调用本函数（刻意跳过 DestroyWindow，由 OS 进程回收）。
+                m_d11_frame_boundary_sc.Reset();
+                if (out_boundary_hwnd != nullptr)
+                    *out_boundary_hwnd = m_d11_frame_boundary_hwnd;
+                if (out_boundary_tid != nullptr)
+                    *out_boundary_tid = m_d11_frame_boundary_hwnd_tid;
+                m_d11_frame_boundary_hwnd = nullptr;
+                m_d11_frame_boundary_hwnd_tid = 0;
                 m_d11_ctx4.Reset();
                 m_d11_ctx.Reset();
                 m_d11_dev5.Reset();
@@ -7519,6 +7722,10 @@ MrtOut main(float4 pos : SV_Position)
                 (void)m_d11_dev5.Detach();
                 (void)m_d11_ctx.Detach();
                 (void)m_d11_ctx4.Detach();
+                // 2026-12-31（D3D11 帧边界 Present）：loader-lock 安全，仅 Detach 并清零（零 Release、零 DestroyWindow）。
+                (void)m_d11_frame_boundary_sc.Detach();
+                m_d11_frame_boundary_hwnd = nullptr;
+                m_d11_frame_boundary_hwnd_tid = 0;
                 (void)m_d12_dev.Detach();
                 (void)m_d12_dev_proxy.Detach();
                 (void)m_present_queue.Detach();
@@ -7618,6 +7825,15 @@ MrtOut main(float4 pos : SV_Position)
             ComPtr<ID3D11Device5> m_d11_dev5;
             ComPtr<ID3D11DeviceContext> m_d11_ctx;
             ComPtr<ID3D11DeviceContext4> m_d11_ctx4;
+            // 2026-12-31（D3D11 帧边界 Present：1x1 离屏占位交换链）：
+            // 在 mode=sync 与 mode=streamline（!m_ffx_fg_mode）创建并每帧调用一次，
+            // 为 nvwgf2umx.dll 动态 VB/IB 重命名池提供缺失的 D3D11 Present() 帧边界。
+            ComPtr<IDXGISwapChain1> m_d11_frame_boundary_sc;
+            HWND m_d11_frame_boundary_hwnd = nullptr;
+            DWORD m_d11_frame_boundary_hwnd_tid = 0;
+            bool m_d11_frame_boundary_first_present_logged = false;
+            bool m_d11_frame_boundary_occluded_logged = false;
+            bool m_d11_frame_boundary_disabled_logged = false;
             ComPtr<ID3D12Device> m_d12_dev;
             ComPtr<ID3D12Device> m_d12_dev_proxy;
             ComPtr<ID3D12CommandQueue> m_present_queue;
