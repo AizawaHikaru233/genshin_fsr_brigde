@@ -1439,7 +1439,8 @@ sl::Result sl_set_constants(const sl::Constants &values, const sl::FrameToken &f
     cc.camera_fov = cc.has_fov ? values.cameraFOV : 0.0f;
     cc.has_aspect = is_valid_float_const(values.cameraAspectRatio);
     cc.camera_aspect = cc.has_aspect ? values.cameraAspectRatio : 0.0f;
-    cc.has_view_to_clip = is_valid_matrix_const(values.cameraViewToClip);
+    const bool proj_is_identity = is_identity_matrix_4x4(values.cameraViewToClip);
+    cc.has_view_to_clip = is_valid_matrix_const(values.cameraViewToClip) && !proj_is_identity;
     if (cc.has_view_to_clip)
         cc.camera_view_to_clip = values.cameraViewToClip;
 
@@ -1447,7 +1448,12 @@ sl::Result sl_set_constants(const sl::Constants &values, const sl::FrameToken &f
     const float right[3] = { values.cameraRight.x, values.cameraRight.y, values.cameraRight.z };
     const float up[3] = { values.cameraUp.x, values.cameraUp.y, values.cameraUp.z };
     const float fwd[3] = { values.cameraFwd.x, values.cameraFwd.y, values.cameraFwd.z };
-    if (is_valid_vec3_const(pos, false) &&
+    // 当上游相机提取失败时 NgxDlssG::build_constants 保留默认单位投影阵与原点单位正交基；
+    // 此回退态不应作为真实位姿下发，避免 dlssg-to-xefg GetViewMatrix() 误判相机瞬移到原点。
+    const bool is_fallback_pose =
+        proj_is_identity && is_default_identity_camera_pose(pos, right, up, fwd);
+    if (!is_fallback_pose &&
+        is_valid_vec3_const(pos, false) &&
         is_valid_vec3_const(right, true) &&
         is_valid_vec3_const(up, true) &&
         is_valid_vec3_const(fwd, true))

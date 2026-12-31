@@ -499,6 +499,58 @@ void test_four_pace()
     tick(80000.0, 80000.0, true);
     tick(80000.0, 80000.0, true);
     tick(100000.0, 80000.0, true);
+
+    // 3× 模式（total_frames = 3，每组 G0/G1/R 共 3 拍）：验证稳态零漂移、负载变化与 3×->4× 切档重置。
+    pace.reset();
+    ready = last;
+    auto tick3 = [&](double delta, double fallback, bool waited)
+    {
+        ready += delta;
+        const auto plan = pace.begin(ready, last, fallback, waited, 3u);
+        CHECK(plan.step >= 350.0 && plan.step <= 20000.0);
+        CHECK(plan.first >= ready && plan.first >= last);
+        CHECK(plan.first - ready <= (waited ? 4400.0 : plan.step) + 0.001);
+        last = plan.first + 2.0 * plan.step;
+        pace.finish(last, last, plan.step);
+        return plan;
+    };
+    for (int i = 0; i < 24; ++i)
+        tick3(9900.0, 9900.0, true);
+    const double start3 = last;
+    for (int i = 0; i < 128; ++i)
+        CHECK(std::abs(tick3(9900.0, 9900.0, true).step - 3300.0) < 0.01);
+    CHECK(std::abs((last - start3) - 128.0 * 9900.0) < 0.01);
+
+    for (int i = 0; i < 48; ++i)
+        tick3(15000.0, 9900.0, true);
+    CHECK(std::abs(tick3(15000.0, 9900.0, true).step - 5000.0) < 0.01);
+
+    // 切回 3× 且首图早到时，仍与上一组末帧错开一拍（1/3 周期），避免连发。
+    pace.reset();
+    ready = last;
+    const double before_switch3 = last;
+    const auto early3 = tick3(500.0, 9900.0, false);
+    CHECK(std::abs(early3.first - before_switch3 - 3300.0) < 0.01);
+
+    // 3× 切回 4× 时 total_frames 变化必须重置旧相位与周期，首拍直接落在 ready 且步长按 1/4 计算。
+    ready = last + 12000.0;
+    const auto switched = pace.begin(ready, last, 12000.0, true, 4u);
+    CHECK(switched.first == ready);
+    CHECK(std::abs(switched.step - 3000.0) < 0.01);
+    last = switched.first + 3.0 * switched.step;
+    pace.finish(last, last, switched.step);
+
+    // 4× 切回 3× 时同样重置旧相位与周期，步长按 1/3 计算。
+    ready = last + 9000.0;
+    const auto back_to_3x = pace.begin(ready, last, 9000.0, true, 3u);
+    CHECK(back_to_3x.first == ready);
+    CHECK(std::abs(back_to_3x.step - 3000.0) < 0.01);
+
+    // 非法小倍率 total_frames=0 夹紧至 2（防除零），NaN fallback 回退安全周期不传播 NaN。
+    ready += 10000.0;
+    const auto clamped = pace.begin(ready, last, std::numeric_limits<double>::quiet_NaN(), true, 0u);
+    CHECK(std::isfinite(clamped.first) && std::isfinite(clamped.step));
+    CHECK(clamped.step >= 350.0 && clamped.step <= 20000.0);
 }
 
 void test_first_generated_gate()
@@ -853,6 +905,110 @@ void test_camera_pose_params()
     float dummy = 0.0f;
     CHECK(p_bad.Get("DLSSG.CameraPosX", &dummy) != kNgxResultSuccess);
     CHECK(p_bad.Get("DLSSG.CameraFwdZ", &dummy) != kNgxResultSuccess);
+
+    // 单位矩阵与 NgxDlssG 默认无效相机回退态识别
+    struct DummyVec4 { float x, y, z, w; };
+    struct DummyMat4 { DummyVec4 row[4]; };
+    DummyMat4 id_mat { { { 1.0f, 0.0f, 0.0f, 0.0f },
+                         { 0.0f, 1.0f, 0.0f, 0.0f },
+                         { 0.0f, 0.0f, 1.0f, 0.0f },
+                         { 0.0f, 0.0f, 0.0f, 1.0f } } };
+    DummyMat4 proj_mat { { { 1.35f, 0.0f, 0.0f, 0.0f },
+                           { 0.0f, 2.41f, 0.0f, 0.0f },
+                           { 0.0f, 0.0f, -0.0004f, 1.0f },
+                           { 0.0f, 0.0f, 0.25f, 0.0f } } };
+    DummyMat4 neg_zero_id = id_mat;
+    neg_zero_id.row[0].y = -0.0f;
+    CHECK(is_identity_matrix_4x4(neg_zero_id));
+    DummyMat4 nan_mat = id_mat;
+    nan_mat.row[0].x = std::numeric_limits<float>::quiet_NaN();
+    CHECK(!is_identity_matrix_4x4(nan_mat));
+    CHECK(is_identity_matrix_4x4(id_mat));
+    CHECK(!is_identity_matrix_4x4(proj_mat));
+    CHECK(is_default_identity_camera_pose(zero, right, up, fwd));
+    CHECK(!is_default_identity_camera_pose(pos, right, up, fwd));
+    const float rot_fwd[3] = { 0.0f, 0.0f, -1.0f };
+    CHECK(!is_default_identity_camera_pose(zero, right, up, rot_fwd));
+}
+
+void test_eval_barrier_plan()
+{
+    using namespace xefg_native;
+
+    auto *const bb = reinterpret_cast<ID3D12Resource *>(static_cast<std::uintptr_t>(0x1000u));
+    auto *const out = reinterpret_cast<ID3D12Resource *>(static_cast<std::uintptr_t>(0x2000u));
+    auto *const depth = reinterpret_cast<ID3D12Resource *>(static_cast<std::uintptr_t>(0x3000u));
+    auto *const mvecs = reinterpret_cast<ID3D12Resource *>(static_cast<std::uintptr_t>(0x4000u));
+    auto *const hud = reinterpret_cast<ID3D12Resource *>(static_cast<std::uintptr_t>(0x5000u));
+
+    // 1) 首子帧且全部处于 COMMON（零拷贝/快照拷贝/状态桥接标准路径）-> 5 条屏障
+    {
+        const EvalBarrierPlan p = build_eval_barriers(
+            true, bb, out,
+            depth, D3D12_RESOURCE_STATE_COMMON,
+            mvecs, D3D12_RESOURCE_STATE_COMMON,
+            hud, D3D12_RESOURCE_STATE_COMMON);
+        CHECK(p.count == 5u);
+        CHECK(p.items[0].res == bb && p.items[0].before == D3D12_RESOURCE_STATE_COMMON &&
+              p.items[0].after == kXeFgEvalBackbufferState);
+        CHECK(p.items[1].res == out && p.items[1].before == D3D12_RESOURCE_STATE_COMMON &&
+              p.items[1].after == kXeFgEvalOutputState);
+        CHECK(p.items[2].res == depth && p.items[2].before == D3D12_RESOURCE_STATE_COMMON &&
+              p.items[2].after == kXeFgEvalInputState);
+        CHECK(p.items[3].res == mvecs && p.items[3].before == D3D12_RESOURCE_STATE_COMMON &&
+              p.items[3].after == kXeFgEvalInputState);
+        CHECK(p.items[4].res == hud && p.items[4].before == D3D12_RESOURCE_STATE_COMMON &&
+              p.items[4].after == kXeFgEvalInputState);
+    }
+
+    // 2) 首子帧无 HUDLess -> 4 条屏障
+    {
+        const EvalBarrierPlan p = build_eval_barriers(
+            true, bb, out,
+            depth, D3D12_RESOURCE_STATE_COMMON,
+            mvecs, D3D12_RESOURCE_STATE_COMMON,
+            nullptr, D3D12_RESOURCE_STATE_COMMON);
+        CHECK(p.count == 4u);
+    }
+
+    // 3) 后续子帧（MultiFrameIndex >= 2）仅转 backbuffer 与 output，不碰 Depth/MVecs/HUDLess
+    {
+        const EvalBarrierPlan p = build_eval_barriers(
+            false, bb, out,
+            depth, D3D12_RESOURCE_STATE_COMMON,
+            mvecs, D3D12_RESOURCE_STATE_COMMON,
+            hud, D3D12_RESOURCE_STATE_COMMON);
+        CHECK(p.count == 2u);
+        CHECK(p.items[0].res == bb && p.items[0].after == kXeFgEvalBackbufferState);
+        CHECK(p.items[1].res == out && p.items[1].after == kXeFgEvalOutputState);
+    }
+
+    // 4) 输入已处于 COPY_DEST 时跳过冗余屏障，非 COMMON 输入直转至 COPY_DEST
+    {
+        const EvalBarrierPlan p = build_eval_barriers(
+            true, bb, out,
+            depth, D3D12_RESOURCE_STATE_COPY_DEST,
+            mvecs, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            hud, D3D12_RESOURCE_STATE_COPY_DEST);
+        CHECK(p.count == 3u);
+        CHECK(p.items[2].res == mvecs &&
+              p.items[2].before == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE &&
+              p.items[2].after == D3D12_RESOURCE_STATE_COPY_DEST);
+    }
+
+    // 5) 指针别名去重（mvecs==depth 且 hud==bb）不产生重复冲突屏障
+    {
+        const EvalBarrierPlan p = build_eval_barriers(
+            true, bb, out,
+            depth, D3D12_RESOURCE_STATE_COMMON,
+            depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            bb, D3D12_RESOURCE_STATE_COMMON);
+        CHECK(p.count == 3u);
+        CHECK(p.items[0].res == bb && p.items[0].after == kXeFgEvalBackbufferState);
+        CHECK(p.items[1].res == out && p.items[1].after == kXeFgEvalOutputState);
+        CHECK(p.items[2].res == depth && p.items[2].before == D3D12_RESOURCE_STATE_COMMON &&
+              p.items[2].after == kXeFgEvalInputState);
+    }
 }
 
 } // namespace
@@ -864,6 +1020,7 @@ int main()
     test_ngx_parameter_table();
     test_motion_params();
     test_camera_pose_params();
+    test_eval_barrier_plan();
     test_four_pace();
     test_first_generated_gate();
     test_low_latency_abi_layout();

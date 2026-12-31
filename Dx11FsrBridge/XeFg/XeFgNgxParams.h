@@ -509,6 +509,96 @@ inline bool is_valid_vec3_const(const float v[3], bool require_non_zero) noexcep
     return true;
 }
 
+template <typename Mat4x4>
+inline bool is_identity_matrix_4x4(const Mat4x4 &m) noexcept
+{
+    for (int r = 0; r < 4; ++r)
+    {
+        const float vals[4] = { m.row[r].x, m.row[r].y, m.row[r].z, m.row[r].w };
+        for (int c = 0; c < 4; ++c)
+        {
+            const float expected = (r == c) ? 1.0f : 0.0f;
+            if (vals[c] != expected)
+                return false;
+        }
+    }
+    return true;
+}
+
+// NgxDlssG::build_constants 在 cur_cam.valid==false 时填入原点 + 单位正交基；
+// 配合 cameraViewToClip==I_4 可精确识别无效相机回退，避免给上游 GetViewMatrix() 传入假单位视图矩阵。
+inline bool is_default_identity_camera_pose(const float pos[3], const float right[3],
+                                            const float up[3], const float fwd[3]) noexcept
+{
+    return pos[0] == 0.0f && pos[1] == 0.0f && pos[2] == 0.0f &&
+           right[0] == 1.0f && right[1] == 0.0f && right[2] == 0.0f &&
+           up[0] == 0.0f && up[1] == 1.0f && up[2] == 0.0f &&
+           fwd[0] == 0.0f && fwd[1] == 0.0f && fwd[2] == 1.0f;
+}
+
+// 与上游 dlssg-to-xefg FrameGenerator.cpp 保持一致的资源状态契约：
+// EvaluateFeature 调用前 Backbuffer=NON_PIXEL_SHADER_RESOURCE、Depth/MVecs/HUDLess=COPY_DEST、
+// OutputInterpolated=UNORDERED_ACCESS，且上游调用结束后显式恢复至这三组状态。
+inline constexpr D3D12_RESOURCE_STATES kXeFgEvalBackbufferState =
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+inline constexpr D3D12_RESOURCE_STATES kXeFgEvalInputState =
+    D3D12_RESOURCE_STATE_COPY_DEST;
+inline constexpr D3D12_RESOURCE_STATES kXeFgEvalOutputState =
+    D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+
+struct EvalBarrierPair
+{
+    ID3D12Resource *res = nullptr;
+    D3D12_RESOURCE_STATES before = D3D12_RESOURCE_STATE_COMMON;
+    D3D12_RESOURCE_STATES after = D3D12_RESOURCE_STATE_COMMON;
+};
+
+struct EvalBarrierPlan
+{
+    EvalBarrierPair items[5] {};
+    std::uint32_t count = 0u;
+};
+
+// 规划单次 EvaluateFeature 命令列表内成对的进入/退出状态屏障（自动指针去重、跳过 before==after）。
+// 仅首子帧（is_first_subframe==true，即 MultiFrameIndex==1）会由上游读取 Depth/MVecs/HUDLess。
+inline EvalBarrierPlan build_eval_barriers(
+    bool is_first_subframe,
+    ID3D12Resource *backbuffer,
+    ID3D12Resource *output,
+    ID3D12Resource *depth, D3D12_RESOURCE_STATES depth_state,
+    ID3D12Resource *mvecs, D3D12_RESOURCE_STATES mvecs_state,
+    ID3D12Resource *hudless, D3D12_RESOURCE_STATES hudless_state) noexcept
+{
+    EvalBarrierPlan plan {};
+    ID3D12Resource *seen[5] {};
+    std::uint32_t seen_count = 0u;
+
+    auto add = [&](ID3D12Resource *res, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) noexcept
+    {
+        if (!res)
+            return;
+        for (std::uint32_t k = 0; k < seen_count; ++k)
+        {
+            if (seen[k] == res)
+                return;
+        }
+        if (seen_count < 5u)
+            seen[seen_count++] = res;
+        if (before != after && plan.count < 5u)
+            plan.items[plan.count++] = { res, before, after };
+    };
+
+    add(backbuffer, D3D12_RESOURCE_STATE_COMMON, kXeFgEvalBackbufferState);
+    add(output, D3D12_RESOURCE_STATE_COMMON, kXeFgEvalOutputState);
+    if (is_first_subframe)
+    {
+        add(depth, depth_state, kXeFgEvalInputState);
+        add(mvecs, mvecs_state, kXeFgEvalInputState);
+        add(hudless, hudless_state, kXeFgEvalInputState);
+    }
+    return plan;
+}
+
 // 2026-12-31（恢复 XeFG 场景切换检测）：dlssg-to-xefg 的 GetViewMatrix() 读取
 // DLSSG.CameraPos/Right/Up/Fwd (X/Y/Z)，若 CameraFwd 全零则直接禁用 XeFG 的场景切换检测。
 inline bool set_camera_pose_params(SimpleNgxParameter &params,

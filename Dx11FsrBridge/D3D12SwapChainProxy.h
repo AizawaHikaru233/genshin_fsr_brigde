@@ -164,7 +164,8 @@ namespace d3d12_proxy
         bool v_post_signaled,
         std::uint64_t v2,
         std::uint64_t next_v_post,
-        std::uint64_t completed_d12) noexcept
+        std::uint64_t completed_d12,
+        bool allow_streamline_defer = true) noexcept
     {
         // Signal(next_v_post) 失败时统一 fail-closed 走 WaitIdleFallback（含 ffx_fg_run）。
         if (!v_post_signaled)
@@ -178,7 +179,7 @@ namespace d3d12_proxy
         const std::uint64_t target = streamline_mode ? next_v_post : v2;
         if (!is_fence_wait_needed(completed_d12, target))
             return { SyncPostWaitAction::None, 0u };
-        if (saw_midframe)
+        if (saw_midframe && (!streamline_mode || allow_streamline_defer))
             return { SyncPostWaitAction::DeferToMidframe, target };
         return { SyncPostWaitAction::WaitImmediate, target };
     }
@@ -276,6 +277,10 @@ namespace d3d12_proxy
         bool (*query_inputs_completion_fence)(void *user, void *proxy,
                                               void *&out_fence,
                                               std::uint64_t &out_value) = nullptr;
+        // 2027-01-01（XeFG 节拍稳定）：Streamline 模式是否允许把 Present 后跨 API 围栏等待
+        // 延后至下一帧 ffx::dispatch() 前；原生 DLSS-G 保持默认 true，XeFG 双缓冲零拷贝置 false
+        // 以免主线程跑快半拍与 XeFgSwapChain 背压队列 (m_pkt_count > 1) 形成 2 拍锯齿震荡。
+        bool allow_defer_post_wait = true;
     };
 
     struct CreateCallbacks

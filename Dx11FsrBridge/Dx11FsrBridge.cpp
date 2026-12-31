@@ -13735,6 +13735,9 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             if (dlssg_streamline_allowed)
             {
                 cb.streamline.user = nullptr;
+                // XeFG 已有双缓冲零拷贝与独立后台 Present 队列，豁免 8d45d02 延迟围栏等待以免 2 拍锯齿共振；
+                // 原生 DLSS-G 保持 allow_defer_post_wait = true 不变。
+                cb.streamline.allow_defer_post_wait = !fg_wants_xefg();
                 cb.streamline.create_swapchain = [](void * /*user*/,
                                                     IDXGIFactory2 *native_factory,
                                                     ID3D12Device *native_d12,
