@@ -304,7 +304,7 @@ struct Config
     std::uint32_t xefg_dynamic_target_fps = 0u;
     int xefg_backend_idx = 0; // 0=auto, 1=wmma, 2=dp4a, 3=cuda, 4=stock
     std::string xefg_wmma_layout;
-    std::string xefg_model; // "" / "18" / "17" / "16" / "15"
+    std::string xefg_model; // "" / "18" / "17"
     bool xefg_clean_ui = false;
     bool xefg_sharp = true;
     std::string xefg_tweaks;

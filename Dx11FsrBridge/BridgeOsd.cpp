@@ -1339,20 +1339,16 @@ void draw_single_page_body()
             "默认 (18 · 最高质量)",
             "Model 18",
             "Model 17",
-            "Model 16",
-            "Model 15",
         };
         const char *xefg_model_en[] = {
             "Default (18 · Best Quality)",
             "Model 18",
             "Model 17",
-            "Model 16",
-            "Model 15",
         };
         ImGui::SetNextItemWidth(combo_w);
         ImGui::Combo(tr("XeFG 模型 (重启)", "XeFG Model (Restart)"),
                      &g_cfg.xefg_model,
-                     (g_lang == Language::Zh) ? xefg_model_zh : xefg_model_en, 5);
+                     (g_lang == Language::Zh) ? xefg_model_zh : xefg_model_en, 3);
         ImGui::Checkbox(tr("异步计算 (重启)", "Async Compute (Restart)"), &g_cfg.xefg_async_compute);
         help_tooltip("在独立异步计算队列上执行 XeFG（AMD/Intel 用 HIGH、NVIDIA 用 NORMAL，默认开启，不兼容时自动静默回退 DIRECT 队列）。",
                      "Run XeFG on a dedicated Async Compute queue (HIGH on AMD/Intel, NORMAL on NVIDIA; auto-falls back to DIRECT if unsupported).");

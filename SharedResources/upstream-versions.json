@@ -91,9 +91,9 @@
                    "Source":  "authorized-redistribution"
                },
     "xefg":  {
-                 "Tag":  "build-29",
-                 "Asset":  "dlssg-to-xefg-29.zip",
-                 "ArchiveSha256":  "CBAE703B373336B965EB2C1CE423F59B61D831D3CF1428D9B209FC7F39720A84",
-                 "DllSha256":  "D1672CD3AA17FFDB65BC509E76637538C6041204AE87545130E344343E6F6FC2"
+                 "Tag":  "build-37",
+                 "Asset":  "dlssg-to-xefg-37.zip",
+                 "ArchiveSha256":  "58E57BA6F5ED555ABAFCE7F237EB562F3A48371AD4C786391931E78240BDBC04",
+                 "DllSha256":  "B33753405D17FE92963AD09E829C07E47D9420DA353DEF267921C20160F20064"
              }
 }

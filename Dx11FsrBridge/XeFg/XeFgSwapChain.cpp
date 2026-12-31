@@ -942,9 +942,11 @@ bool XeFgSwapChainProxy::EnsureNgxFeature(const FrameInputSnapshot &snap, bool h
         return false;
 
     const std::uint64_t cur_epoch = m_shared->ngx_epoch.load(std::memory_order_acquire);
+    // dlssg-to-xefg 的 CreateFeature 仅分配句柄，真实 XeFG 上下文按每帧 Evaluate 参数惰性建/切，
+    // 不必因 has_hudless 瞬时切换（如加载画面→大世界）排空三队列并重建 Feature 句柄。
     if (m_ngx_handle && m_ngx_handle_epoch == cur_epoch &&
         m_ngx_width == m_width && m_ngx_height == m_height &&
-        m_ngx_format == m_format && m_ngx_has_hudless == has_hudless)
+        m_ngx_format == m_format)
         return true;
 
     if (m_ngx_handle)
@@ -1088,7 +1090,6 @@ bool XeFgSwapChainProxy::EnsureNgxFeature(const FrameInputSnapshot &snap, bool h
             m_ngx_width = m_width;
             m_ngx_height = m_height;
             m_ngx_format = m_format;
-            m_ngx_has_hudless = has_hudless;
             m_frames_evaluated = 0u;
             m_reset_next_frame = true;
             XEFG_LOG_INFO("xefg ngx feature created handle=%p %ux%u fmt=%u hudless=%d queue=%s",
@@ -1135,7 +1136,6 @@ void XeFgSwapChainProxy::DestroyNgxFeature()
     m_ngx_width = 0u;
     m_ngx_height = 0u;
     m_ngx_format = DXGI_FORMAT_UNKNOWN;
-    m_ngx_has_hudless = false;
     m_frames_evaluated = 0u;
     m_reset_next_frame = true;
 }
@@ -2933,6 +2933,8 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
         if (c.has_view_to_clip)
             XEFG_NGX_SET_FAST(m_eval_params, "DLSSG.CameraViewToClip",
                               const_cast<void *>(static_cast<const void *>(&c.camera_view_to_clip)));
+        if (c.has_camera_pose)
+            (void)set_camera_pose_params(m_eval_params, c.camera_pos, c.camera_right, c.camera_up, c.camera_fwd);
     }
     else
     {
@@ -2979,8 +2981,8 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
 
         XEFG_NGX_SET_FAST(m_eval_params, "DLSSG.OutputInterpolated", slot.interp_out[i - 1u]);
         XEFG_NGX_SET_FAST(m_eval_params, "DLSSG.MultiFrameIndex", i);
-        XEFG_NGX_SET_FAST(m_eval_params, "FrameInterpolation.InterpolationTime",
-                          static_cast<float>(i) / static_cast<float>(N + 1u));
+        // 不传递均匀插值的 FrameInterpolation.InterpolationTime：上游默认按 MultiFrameIndex / (MultiFrameCount + 1)
+        // 均匀插值并在 3x..6x 自动共享光流网，避免 2x 下触发 libxess_fg.dll 的运行时 .text PatchTime()。
 
         NgxResult res = kNgxResultFail;
         bool eval_faulted = false;

@@ -500,6 +500,42 @@ inline void set_motion_params(SimpleNgxParameter &params, const Extent &ext,
     }
 }
 
+inline bool is_valid_vec3_const(const float v[3], bool require_non_zero) noexcept
+{
+    if (!is_valid_float_const(v[0]) || !is_valid_float_const(v[1]) || !is_valid_float_const(v[2]))
+        return false;
+    if (require_non_zero && v[0] == 0.0f && v[1] == 0.0f && v[2] == 0.0f)
+        return false;
+    return true;
+}
+
+// 2026-12-31（恢复 XeFG 场景切换检测）：dlssg-to-xefg 的 GetViewMatrix() 读取
+// DLSSG.CameraPos/Right/Up/Fwd (X/Y/Z)，若 CameraFwd 全零则直接禁用 XeFG 的场景切换检测。
+inline bool set_camera_pose_params(SimpleNgxParameter &params,
+                                   const float pos[3], const float right[3],
+                                   const float up[3], const float fwd[3]) noexcept
+{
+    if (!is_valid_vec3_const(pos, false) ||
+        !is_valid_vec3_const(right, true) ||
+        !is_valid_vec3_const(up, true) ||
+        !is_valid_vec3_const(fwd, true))
+        return false;
+
+    XEFG_NGX_SET_FAST(params, "DLSSG.CameraPosX", pos[0]);
+    XEFG_NGX_SET_FAST(params, "DLSSG.CameraPosY", pos[1]);
+    XEFG_NGX_SET_FAST(params, "DLSSG.CameraPosZ", pos[2]);
+    XEFG_NGX_SET_FAST(params, "DLSSG.CameraRightX", right[0]);
+    XEFG_NGX_SET_FAST(params, "DLSSG.CameraRightY", right[1]);
+    XEFG_NGX_SET_FAST(params, "DLSSG.CameraRightZ", right[2]);
+    XEFG_NGX_SET_FAST(params, "DLSSG.CameraUpX", up[0]);
+    XEFG_NGX_SET_FAST(params, "DLSSG.CameraUpY", up[1]);
+    XEFG_NGX_SET_FAST(params, "DLSSG.CameraUpZ", up[2]);
+    XEFG_NGX_SET_FAST(params, "DLSSG.CameraFwdX", fwd[0]);
+    XEFG_NGX_SET_FAST(params, "DLSSG.CameraFwdY", fwd[1]);
+    XEFG_NGX_SET_FAST(params, "DLSSG.CameraFwdZ", fwd[2]);
+    return true;
+}
+
 // 与标准 NGX C ABI（参考 Ngx12Backend.cpp PFN_NGX12_Init_Ext）严格一致：
 // 第 4 参为 InSDKVersion，第 5 参为 InFeatureInfo。
 using PFN_NgxD3D12InitExt = NgxResult (*)(

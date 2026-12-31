@@ -425,7 +425,8 @@ void apply_xefg_env_vars(const GpuInfo &gpu, const Config &cfg)
         set_env("DLSSG_TO_XEFG_PORT", "1");
         set_env("DLSSG_TO_XEFG_WMMA", "1");
         set_env("DLSSG_TO_XEFG_CUDA", "0");
-        set_env("DLSSG_TO_XEFG_DOT", "0");
+        // 清除父进程遗留值而不强写 DOT="0"：避免封堵上游在支持 DP4a 回退的驱动（如 vkd3d-proton RADV）或误选的 RDNA2 卡上的回退链。
+        set_env("DLSSG_TO_XEFG_DOT", nullptr);
         if (!cfg.wmma_layout.empty())
             applied_wmma_layout = cfg.wmma_layout.c_str();
         else if (!gpu.auto_wmma_layout.empty())
@@ -443,10 +444,10 @@ void apply_xefg_env_vars(const GpuInfo &gpu, const Config &cfg)
     case BackendMode::CudaNvidia:
         set_env("DLSSG_TO_XEFG_PORT", "1");
         set_env("DLSSG_TO_XEFG_CUDA", "1");
-        // 关键：dlssg-to-xefg 将 NVIDIA CUDA Tensor Core 核挂在 WMMA 矩阵总开关内；
-        // 若设 DLSSG_TO_XEFG_WMMA=0 会直接提前返回并跳过 CUDA 初始化（退回极慢的通用 Shader）。
+        // 兼容 build-29（旧版将 CUDA 初始化挂在 WMMA 开关下）；新版已解耦，设 "1" 对 NVIDIA 无害。
         set_env("DLSSG_TO_XEFG_WMMA", "1");
-        set_env("DLSSG_TO_XEFG_DOT", "0");
+        // 清除父进程遗留值而不强写 DOT="0"，保留上游默认内核回退策略。
+        set_env("DLSSG_TO_XEFG_DOT", nullptr);
         break;
     case BackendMode::Stock:
         set_env("DLSSG_TO_XEFG_PORT", "0");
@@ -1441,6 +1442,25 @@ sl::Result sl_set_constants(const sl::Constants &values, const sl::FrameToken &f
     cc.has_view_to_clip = is_valid_matrix_const(values.cameraViewToClip);
     if (cc.has_view_to_clip)
         cc.camera_view_to_clip = values.cameraViewToClip;
+
+    const float pos[3] = { values.cameraPos.x, values.cameraPos.y, values.cameraPos.z };
+    const float right[3] = { values.cameraRight.x, values.cameraRight.y, values.cameraRight.z };
+    const float up[3] = { values.cameraUp.x, values.cameraUp.y, values.cameraUp.z };
+    const float fwd[3] = { values.cameraFwd.x, values.cameraFwd.y, values.cameraFwd.z };
+    if (is_valid_vec3_const(pos, false) &&
+        is_valid_vec3_const(right, true) &&
+        is_valid_vec3_const(up, true) &&
+        is_valid_vec3_const(fwd, true))
+    {
+        cc.has_camera_pose = true;
+        for (int k = 0; k < 3; ++k)
+        {
+            cc.camera_pos[k] = pos[k];
+            cc.camera_right[k] = right[k];
+            cc.camera_up[k] = up[k];
+            cc.camera_fwd[k] = fwd[k];
+        }
+    }
 
     std::lock_guard<std::mutex> lk(g_state.state_mtx);
     g_state.current_inputs.frame_index = frame_idx;

@@ -514,7 +514,7 @@ struct EditableConfig
     int xefg_mode = 0; // 0=2x, 1=3x, 2=4x, 3=5x, 4=6x, 5=dynamic（XeFG 运行时热切换）
     int xefg_dynamic_target_fps = 0; // 0=自动显示器刷新率；30..1000 仅 xefg_mode==5 时有效
     int xefg_backend = 0; // 0=auto, 1=wmma, 2=dp4a, 3=cuda, 4=stock（重启生效）
-    int xefg_model = 0; // 0=default(18), 1=18, 2=17, 3=16, 4=15（重启生效）
+    int xefg_model = 0; // 0=default(18), 1=18, 2=17（重启生效；build-37 已移除 16/15）
     bool xefg_clean_ui = false;
     bool xefg_sharp = true;
     bool xefg_async_compute = true;
@@ -563,8 +563,6 @@ inline int xefg_model_str_to_idx(const std::string &s) noexcept
 {
     if (s == "18") return 1;
     if (s == "17") return 2;
-    if (s == "16") return 3;
-    if (s == "15") return 4;
     return 0;
 }
 
@@ -574,8 +572,6 @@ inline const char *xefg_model_idx_to_str(int idx) noexcept
     {
     case 1: return "18";
     case 2: return "17";
-    case 3: return "16";
-    case 4: return "15";
     default: return "";
     }
 }
@@ -952,7 +948,7 @@ inline std::vector<IniEdit> build_ini_edits(const EditableConfig &c,
     if (baseline == nullptr || baseline->xefg_backend != c.xefg_backend)
         add(S, "XeFgBackend", kXeFgBackendStr[std::clamp(c.xefg_backend, 0, 4)]);
     if (baseline == nullptr || baseline->xefg_model != c.xefg_model)
-        add(S, "XeFgModel", xefg_model_idx_to_str(std::clamp(c.xefg_model, 0, 4)));
+        add(S, "XeFgModel", xefg_model_idx_to_str(std::clamp(c.xefg_model, 0, 2)));
     if (baseline == nullptr || baseline->xefg_clean_ui != c.xefg_clean_ui)
         add(S, "XeFgCleanUi", c.xefg_clean_ui ? "1" : "0");
     if (baseline == nullptr || baseline->xefg_sharp != c.xefg_sharp)

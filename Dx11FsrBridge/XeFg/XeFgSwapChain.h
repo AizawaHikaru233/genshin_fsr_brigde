@@ -106,6 +106,7 @@ struct CompactConstants
     bool has_fov = false;
     bool has_aspect = false;
     bool has_view_to_clip = false;
+    bool has_camera_pose = false;
     float mvec_scale_x = 1.0f;
     float mvec_scale_y = 1.0f;
     float jitter_x = 0.0f;
@@ -115,6 +116,10 @@ struct CompactConstants
     float camera_fov = 0.0f;
     float camera_aspect = 0.0f;
     sl::float4x4 camera_view_to_clip {};
+    float camera_pos[3] {};
+    float camera_right[3] {};
+    float camera_up[3] {};
+    float camera_fwd[3] {};
 };
 
 struct FrameInputSnapshot
@@ -410,7 +415,6 @@ private:
     std::uint32_t m_ngx_width = 0u;
     std::uint32_t m_ngx_height = 0u;
     DXGI_FORMAT m_ngx_format = DXGI_FORMAT_UNKNOWN;
-    bool m_ngx_has_hudless = false;
     std::uint64_t m_frames_evaluated = 0u;
     bool m_reset_next_frame = true;
 
