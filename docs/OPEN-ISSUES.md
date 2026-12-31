@@ -280,7 +280,7 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 ---
 
-## 47. N 卡 DLSS-G 前台/切回掉帧（主因已修复并实机验证，待补长后台与 XeFG 回归）
+## 47. N 卡 DLSS-G 前台/切回掉帧（已修复；逐帧占位 Present 会干扰浮窗读数，当前切换为仅建链策略待补长时回归）
 
 **现状（实机，2026-12-31）**　开启垂直同步、DLSS-G 2×，目标显示帧率 153 FPS，正常基础帧率约 76.5 FPS。此前在长时间切后台再切回并传送、或前台频繁传送/转视角后，基础帧率跌至 ~68 FPS 且 GPU 占用偏低，重启游戏后恢复。根因现已通过多轮零丢包双 Provider ETW（DxgKrnl + D3D11 + CPU 调用栈）与单变量隔离实验定位并修复，前台 2× DLSS-G（含 Reflex、ReShade、RTSS）频繁传送复测已恢复满帧。
 
@@ -297,13 +297,16 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 - **E2（代理单测 `mode=sync`，`fg=0`、`RTSS=0`、`ReShade=0`、`Reflex=0`）**：频繁传送后真实主窗口恢复 `152.15 FPS`（153 Hz 刷新率），`CResource::Map` 阻塞 `4,679.9 ms → 17.50 ms`（`>300 µs`: `2,145 → 4`），`Unlock` `31,959 → 0`，共享上下文 NV 包 `17.63 → 4.52/帧`，驱动工作线程 CPU `79.13% → <7.51%`。
 - **E2（`mode=streamline` DLSS-G 2× + Reflex + ReShade + RTSS 全开，零丢包 ETW）**：频繁传送后按 `HWND` 分离双交换链，真实主窗口 `152.38 FPS`（基础 `76.15 FPS`），1×1 占位窗口 `76.15 FPS`；`CResource::Map` 阻塞 `6,323.5 ms → 7.59 ms`（`>300 µs`: `2,173 → 0`），`Unlock` `0`，`AdapterAllocation/Start` `75`（退化期 `1,120–2,732`），`GetDeviceState` `144,886 → 1,861`，共享上下文 NV 包 `5.51/帧`，驱动工作线程最高 CPU `32.11%`；日志 `d3d12_proxy_d11_boundary_sc ok=1 mode=discard_1x1 streamline=1 reshade_wrap=1`、`first_present hr=0` 且无 `occluded` / `disabled` / 围栏等待失败。用户主观确认频繁传送与转视角无掉帧或卡顿。注：`reshade_wrap=1` 确认 ReShade 以 COM wrapper 包裹了 1×1 占位链，本次实机未见异常。
 
+**后续浮窗/监测软件问题与第 1 步（仅建链）验证（2026-12-31）**　每帧调用占位 `Present()` 后，部分环境反馈监测软件低帧异常或浮窗 FPS 跳动；按单变量隔离将占位链创建与调用解耦，在 `Dx11FsrBridge/D3D12SwapChainProxy.cpp` 新增编译期宏 `DX11FSRBRIDGE_D11_BOUNDARY_CREATE_ONLY`（默认 `1`，无新增 INI 键）：仅创建并持有 1×1 隐藏窗口 `DISCARD` 占位交换链，跳过全部占位 `Present()`（`present_d11_frame_boundary_locked()` 为空操作），保留建链、释放、围栏与 `Flush()` 顺序不变。实测（`policy=create_only`、`streamline=1`、`reshade_wrap=1`、0 `first_present`）：启动日志确认仅建链、全 ETL 仅主窗口 `0x1B0EBC` 有 `Present` 事件（`1,634` 次 / `10.66s` = `153.19 Hz`，`1% Low = 71.1 fps`，占位窗口 `0` 事件），`CResource::Map` 阻塞 `0.689 ms`（`>300 µs = 0`）、`Unlock = 0`、`AdapterAllocation = 6`、共享上下文 NV 包 `2.50/帧`、`dxg_wait = 0.0 ms`，基础帧率 `76.55 FPS`（2× 输出 153 Hz），零丢包且无 `occluded` / `disabled` / 围栏等待失败；用户确认监测软件读数恢复正常。该路径已列为当前首选部署（编译期宏切回 `0` 可恢复每帧 `Present()`），第 2–5 步（`first_ok` / 每 16 帧 / 调间隔 / `Flush1`）暂不继续。
+
 **剩余待验项**
 
 - 长时间切后台（如 10 分钟）→ 切回 → 传送的长时回归（`NOT VERIFIED`）。
 - `FbFrameGenBackend=xefg` 回归：确认无 `ngx_dlssg background_suspend`，允许代理输出 `streamline_bg`（`NOT VERIFIED`）。
 - `ffx_fg` 路径当前有意未纳入 1×1 占位 `Present()`；若后续在 FFX FG 下观测到同类 D3D11 驱动池退化再单独评估。
+- 若仅建链（`create_only`）在更长时间重度传送游玩后仍复发旧 `Map` 长阻塞退化，再按序评估第 2 步 `first_ok`（每链仅允许一次精确 `S_OK` 的占位 `Present()`）。
 
-**相关代码位置**　`Dx11FsrBridge/D3D12SwapChainProxy.h`（`StreamlineHooks::on_background`、`decide_sync_post_wait`、`notify_midframe_before_upscale_dispatch`）、`Dx11FsrBridge/D3D12SwapChainProxy.cpp`（`SwapChainProxy::m_streamline_bg`、`m_last_streamline_present_ms`、`present_sync`、`destroy`、`create_d11_frame_boundary_swapchain_unlocked`、`present_d11_frame_boundary_locked`）、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`cb.streamline.on_background`）、`Dx11FsrBridge/D3D12ProxyFrameLatencyTest.cpp`、`Dx11FsrBridge/NgxDlssG.h` / `Dx11FsrBridge/NgxDlssG.cpp`（`set_mfg_config`、`set_background_suspended`、`suspend_common`、`dlssg_submission_allowed`、`on_swapchain_created`、`on_present_pre`、`on_present_post`、`on_render_submit_start`、`detach_on_process_exit`、`shutdown`）。
+**相关代码位置**　`Dx11FsrBridge/D3D12SwapChainProxy.h`（`StreamlineHooks::on_background`、`decide_sync_post_wait`、`notify_midframe_before_upscale_dispatch`）、`Dx11FsrBridge/D3D12SwapChainProxy.cpp`（`SwapChainProxy::m_streamline_bg`、`m_last_streamline_present_ms`、`present_sync`、`destroy`、`create_d11_frame_boundary_swapchain_unlocked`、`present_d11_frame_boundary_locked`、`DX11FSRBRIDGE_D11_BOUNDARY_CREATE_ONLY`）、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`cb.streamline.on_background`）、`Dx11FsrBridge/D3D12ProxyFrameLatencyTest.cpp`、`Dx11FsrBridge/NgxDlssG.h` / `Dx11FsrBridge/NgxDlssG.cpp`（`set_mfg_config`、`set_background_suspended`、`suspend_common`、`dlssg_submission_allowed`、`on_swapchain_created`、`on_present_pre`、`on_present_post`、`on_render_submit_start`、`detach_on_process_exit`、`shutdown`）。
 
 ---
 
