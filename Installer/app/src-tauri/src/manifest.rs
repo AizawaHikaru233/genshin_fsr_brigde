@@ -14,6 +14,34 @@ pub struct Manifest {
     pub dlss: Option<Dlss>,
     pub reshade: Option<Reshade>,
     pub xefg: Option<Xefg>,
+    #[serde(default)]
+    pub optiscaler: Option<OptiScalerManifest>,
+    #[serde(default)]
+    pub fpsunlock: Option<FpsUnlockManifest>,
+}
+
+#[derive(Deserialize, Default, Debug, Clone)]
+pub struct OptiScalerManifest {
+    #[serde(rename = "Tag", default)]
+    pub tag: Option<String>,
+    #[serde(rename = "Asset", default)]
+    pub asset: Option<String>,
+    #[serde(rename = "ArchiveSha256", default)]
+    pub archive_sha256: Option<String>,
+    #[serde(rename = "FileVersion", default)]
+    pub file_version: Option<String>,
+}
+
+#[derive(Deserialize, Default, Debug, Clone)]
+pub struct FpsUnlockManifest {
+    #[serde(rename = "Tag", default)]
+    pub tag: Option<String>,
+    // 保留与清单字段映射一致，当前仅在单测中读取。
+    #[allow(dead_code)]
+    #[serde(rename = "Asset", default)]
+    pub asset: Option<String>,
+    #[serde(rename = "Sha256", default)]
+    pub sha256: Option<String>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -40,14 +68,20 @@ pub struct Dlss {
     pub dll_sha256: Option<String>,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Clone)]
 pub struct Reshade {
+    #[serde(rename = "Version", default)]
+    pub version: Option<String>,
     #[serde(rename = "SetupUrl", default)]
     pub setup_url: Option<String>,
     #[serde(rename = "SetupSha256", default)]
     pub setup_sha256: Option<String>,
     #[serde(rename = "DllSha256", default)]
     pub dll_sha256: Option<String>,
+    // 保留与清单字段映射一致，当前仅在单测中读取。
+    #[allow(dead_code)]
+    #[serde(rename = "DllVersion", default)]
+    pub dll_version: Option<String>,
 }
 
 fn candidates() -> Vec<PathBuf> {
@@ -164,6 +198,21 @@ pub fn xefg_expectation() -> Result<(String, String, String, String), String> {
     extract_xefg_expectation(manifest)
 }
 
+/// 清单里的 FPS Unlocker 基线（用于单独更新组件预检，缺失返回 None）。
+pub fn fpsunlock_baseline() -> Option<FpsUnlockManifest> {
+    load()?.fpsunlock
+}
+
+/// 清单里的 OptiScaler 基线（用于单独更新组件预检，缺失返回 None）。
+pub fn optiscaler_baseline() -> Option<OptiScalerManifest> {
+    load()?.optiscaler
+}
+
+/// 清单里的 ReShade 基线（用于单独更新组件预检，缺失返回 None）。
+pub fn reshade_baseline() -> Option<Reshade> {
+    load()?.reshade
+}
+
 /// 清单实际路径（日志/自检用）。
 pub fn manifest_path() -> Option<PathBuf> {
     candidates().into_iter().find(|p| p.is_file())
@@ -180,12 +229,61 @@ mod tests {
         "xefg": { "Tag": "build-37", "Asset": "dlssg-to-xefg-37.zip", "ArchiveSha256": "CC", "DllSha256": "DD" }
     }"#;
 
+    const FULL_MANIFEST: &str = r#"{
+        "optiscaler": {
+            "Tag": "v0.9.5",
+            "Asset": "Optiscaler_0.9.5-final.20261116.7z",
+            "ArchiveSha256": "77E3",
+            "FileVersion": "0.9.5.5"
+        },
+        "dlss": { "Tag": "v2.14.16", "Asset": "streamline.zip", "ArchiveSha256": "AA" },
+        "fpsunlock": {
+            "Tag": "v3.6.3",
+            "Asset": "unlockfps_nc.exe",
+            "Sha256": "C8DD"
+        },
+        "reshade": {
+            "Version": "6.9.1",
+            "SetupUrl": "https://reshade.me/Setup.exe",
+            "SetupSha256": "BB",
+            "DllSha256": "DF86",
+            "DllVersion": "6.9.1.2251"
+        },
+        "xefg": { "Tag": "build-29", "Asset": "dlssg-to-xefg-29.zip", "ArchiveSha256": "CC", "DllSha256": "DD" }
+    }"#;
+
     #[test]
     fn parse_accepts_plain_manifest() {
         let manifest = parse(MANIFEST).expect("无 BOM 的清单必须能解析");
         assert!(manifest.dlss.is_some());
         assert!(manifest.reshade.is_some());
         assert!(manifest.xefg.is_some());
+        // 老版清单缺少新增字段时必须向后兼容
+        assert!(manifest.optiscaler.is_none());
+        assert!(manifest.fpsunlock.is_none());
+        let reshade = manifest.reshade.as_ref().unwrap();
+        assert!(reshade.version.is_none());
+        assert!(reshade.dll_version.is_none());
+    }
+
+    #[test]
+    fn parse_accepts_full_manifest_with_baselines() {
+        let manifest = parse(FULL_MANIFEST).expect("完整清单必须能解析");
+        let opti = manifest.optiscaler.expect("optiscaler 段必须解析");
+        assert_eq!(opti.tag.as_deref(), Some("v0.9.5"));
+        assert_eq!(opti.asset.as_deref(), Some("Optiscaler_0.9.5-final.20261116.7z"));
+        assert_eq!(opti.archive_sha256.as_deref(), Some("77E3"));
+        assert_eq!(opti.file_version.as_deref(), Some("0.9.5.5"));
+
+        let fpsun = manifest.fpsunlock.expect("fpsunlock 段必须解析");
+        assert_eq!(fpsun.tag.as_deref(), Some("v3.6.3"));
+        assert_eq!(fpsun.asset.as_deref(), Some("unlockfps_nc.exe"));
+        assert_eq!(fpsun.sha256.as_deref(), Some("C8DD"));
+
+        let reshade = manifest.reshade.expect("reshade 段必须解析");
+        assert_eq!(reshade.version.as_deref(), Some("6.9.1"));
+        assert_eq!(reshade.dll_sha256.as_deref(), Some("DF86"));
+        assert_eq!(reshade.dll_version.as_deref(), Some("6.9.1.2251"));
     }
 
     #[test]

@@ -1437,40 +1437,48 @@ fn on_update_component(app: &AppHandle, msg: &Value) {
             );
         };
         let s = snapshot(&handle);
-        let result: Result<(String, Option<String>), String> = match id.as_str() {
-            "fpsun" => fetch::update_fps_unlocker(&report).map(|v| (v, None)),
-            "opti_stable" => fetch::update_optiscaler(false, &report).map(|(v, d)| (v, Some(d))),
-            "opti_nightly" => fetch::update_optiscaler(true, &report).map(|(v, d)| (v, Some(d))),
-            "reshade" => fetch::update_reshade_latest(&report).map(|v| (v, None)),
+        let result: Result<fetch::ComponentUpdateOutcome, String> = match id.as_str() {
+            "fpsun" => fetch::update_fps_unlocker(&report),
+            "opti_stable" => fetch::update_optiscaler(false, &report),
+            "opti_nightly" => fetch::update_optiscaler(true, &report),
+            "reshade" => fetch::update_reshade_latest(&report),
             _ => Err("不支持的组件".to_string()),
         };
         match result {
-            Ok((version, opti_dir_name)) => {
-                if let Some(dir_name) = opti_dir_name.as_deref() {
-                    // 若当前启用 Streamline DLSS-G，顺手把已有的帧生成组件同步到新更新的 OptiScaler 目录。
-                    if srinput::needs_streamline_fg(&s) {
-                        if let Some(ver_info) = pkg::versions_of("opti")
-                            .into_iter()
-                            .find(|v| v.dir.eq_ignore_ascii_case(dir_name))
-                        {
-                            let _ = fetch::sync_fg_to_opti(&ver_info.component_dir);
+            Ok(outcome) => {
+                if outcome.skipped {
+                    log::write(&format!(
+                        "[update-component] {id} 已是最新版本 {}，跳过下载",
+                        outcome.version
+                    ));
+                } else {
+                    if let Some(dir_name) = outcome.dir.as_deref() {
+                        // 若当前启用 Streamline DLSS-G，顺手把已有的帧生成组件同步到新更新的 OptiScaler 目录。
+                        if srinput::needs_streamline_fg(&s) {
+                            if let Some(ver_info) = pkg::versions_of("opti")
+                                .into_iter()
+                                .find(|v| v.dir.eq_ignore_ascii_case(dir_name))
+                            {
+                                let _ = fetch::sync_fg_to_opti(&ver_info.component_dir);
+                            }
+                        }
+                        // 若当前正启用这个 OptiScaler 目录，刷新其托管 ini。
+                        if pkg::chosen_dir("opti", &s).eq_ignore_ascii_case(dir_name) {
+                            let _ = install::prepare_component_ini("opti", &s);
                         }
                     }
-                    // 若当前正启用这个 OptiScaler 目录，刷新其托管 ini。
-                    if pkg::chosen_dir("opti", &s).eq_ignore_ascii_case(dir_name) {
-                        let _ = install::prepare_component_ini("opti", &s);
-                    }
+                    log::write(&format!("[update-component] {id} 已更新到 {}", outcome.version));
+                    post_state(&handle);
                 }
-                log::write(&format!("[update-component] {id} 已更新到 {version}"));
-                post_state(&handle);
                 send(
                     &handle,
                     json!({
                         "type": "compUpdate",
                         "id": id,
                         "phase": "done",
-                        "version": version,
-                        "dir": opti_dir_name.unwrap_or_default(),
+                        "version": outcome.version,
+                        "dir": outcome.dir.unwrap_or_default(),
+                        "skipped": outcome.skipped,
                     }),
                 );
             }

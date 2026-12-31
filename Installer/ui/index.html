@@ -2714,7 +2714,12 @@
     } else if (msg.phase === 'done'){
       setCompUpdBusy(false);
       var suffix = msg.dir ? (' (' + msg.dir + ')') : '';
-      compUpdNote.textContent = T('已更新到 ','Updated to ') + (msg.version || 'latest') + suffix;
+      var verText = fmtVer(msg.version) || 'latest';
+      if (msg.skipped){
+        compUpdNote.textContent = T('已是最新版本 ','Already up to date: ') + verText + suffix + T('，无需下载',' — no download needed');
+      } else {
+        compUpdNote.textContent = T('已更新到 ','Updated to ') + verText + suffix;
+      }
       compUpdNote.className = 'rvalue ok';
     } else if (msg.phase === 'error'){
       setCompUpdBusy(false);
@@ -3451,6 +3456,7 @@ $('#warnscrim').addEventListener('click', function(){ closeWarn(false, false); }
     [/^(\d+(?:\.\d+)?) (KB|MB|GB|B) · (.*) · (\d+) 个文件$/, '$1 $2 · $3 · $4 files'],
     [/^发现新版本 v(.*)（当前 v(.*)）$/, 'New version v$1 (current v$2)'],
     [/^已是最新版本 · v(.*)$/, 'Up to date · v$1'],
+    [/^已是最新版本 (.+)，无需下载$/, 'Already up to date: $1 — no download needed'],
     [/^默认 · (.*)$/, 'Default · $1'],
     [/^v(.*)（跟随插件包）$/, 'v$1 (follows package)'],
     [/^v(.*)（跟随安装器）$/, 'v$1 (follows installer)'],

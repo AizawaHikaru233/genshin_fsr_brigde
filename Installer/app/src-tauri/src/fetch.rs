@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use winreg::enums::HKEY_CURRENT_USER;
 use winreg::RegKey;
@@ -1240,8 +1241,260 @@ fn find_file_recursive(root: &Path, file_name: &str) -> Option<PathBuf> {
     None
 }
 
+/// 单独更新上游组件的结果。`skipped` 为 true 表示本地已与远端一致，未执行下载与覆盖。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComponentUpdateOutcome {
+    pub version: String,
+    pub dir: Option<String>,
+    pub skipped: bool,
+}
+
+const COMP_VERSION_FILE: &str = ".component-version.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct ComponentVersionMarker {
+    #[serde(default)]
+    tag: String,
+    #[serde(default)]
+    asset: String,
+    #[serde(default)]
+    archive_sha256: Option<String>,
+    #[serde(default)]
+    main_file_sha256: String,
+}
+
+fn non_empty_trimmed(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|v| !v.is_empty())
+}
+
+fn versions_equal(a: &str, b: &str) -> bool {
+    let na = crate::update::normalize_version(a);
+    let nb = crate::update::normalize_version(b);
+    if na.is_empty() || nb.is_empty() {
+        return false;
+    }
+    na.eq_ignore_ascii_case(&nb)
+}
+
+fn parse_file_version4(raw: &str) -> Option<(u16, u16, u16, u16)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    // 同时兼容点分（0.9.5.5）与逗号分隔（2, 14, 16, 0），每段 trim 后严格要求 4 段 u16。
+    let mut parts = s.split(['.', ',']).map(str::trim);
+    let a = parts.next()?.parse::<u16>().ok()?;
+    let b = parts.next()?.parse::<u16>().ok()?;
+    let c = parts.next()?.parse::<u16>().ok()?;
+    let d = parts.next()?.parse::<u16>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((a, b, c, d))
+}
+
+fn opti_main_dll(dir: &Path) -> Option<PathBuf> {
+    let flat = dir.join("OptiScaler.dll");
+    if flat.is_file() {
+        return Some(flat);
+    }
+    let nested = dir.join("OptiScaler").join("OptiScaler.dll");
+    if nested.is_file() {
+        return Some(nested);
+    }
+    None
+}
+
+fn read_component_marker(dir: &Path, main_file_sha: &str) -> Option<ComponentVersionMarker> {
+    let expected = main_file_sha.trim();
+    if expected.is_empty() {
+        return None;
+    }
+    let text = fs::read_to_string(dir.join(COMP_VERSION_FILE)).ok()?;
+    let marker: ComponentVersionMarker =
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let stored = marker.main_file_sha256.trim();
+    if stored.is_empty() || !stored.eq_ignore_ascii_case(expected) {
+        return None;
+    }
+    Some(marker)
+}
+
+fn write_component_marker(dir: &Path, marker: &ComponentVersionMarker) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("无法创建标记目录 {}：{e}", dir.display()))?;
+    let json = serde_json::to_string_pretty(marker)
+        .map_err(|e| format!("序列化组件版本标记失败：{e}"))?;
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let target = dir.join(COMP_VERSION_FILE);
+    let tmp = dir.join(format!(".{COMP_VERSION_FILE}.tmp.{pid}.{seq}"));
+    let bak = dir.join(format!(".{COMP_VERSION_FILE}.bak.{pid}.{seq}"));
+
+    let write_res: std::io::Result<()> = (|| {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("写入临时标记 {} 失败：{e}", tmp.display()));
+    }
+    if target.exists() {
+        if let Err(e) = fs::rename(&target, &bak) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("备份旧标记 {} 失败：{e}", target.display()));
+        }
+        if let Err(e) = fs::rename(&tmp, &target) {
+            let _ = fs::rename(&bak, &target);
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("替换标记 {} 失败：{e}", target.display()));
+        }
+        let _ = fs::remove_file(&bak);
+    } else if let Err(e) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("写入标记 {} 失败：{e}", target.display()));
+    }
+    Ok(())
+}
+
+fn is_fpsun_up_to_date(
+    dst: &Path,
+    rel: &Release,
+    baseline: Option<&crate::manifest::FpsUnlockManifest>,
+) -> bool {
+    if !dst.is_file() {
+        return false;
+    }
+    let Ok(local_sha) = crate::verify::sha256_file(dst) else {
+        return false;
+    };
+    if let Some(remote_sha) = non_empty_trimmed(rel.sha256.as_deref()) {
+        return local_sha.eq_ignore_ascii_case(remote_sha);
+    }
+    if let Some(parent) = dst.parent() {
+        if let Some(marker) = read_component_marker(parent, &local_sha) {
+            if versions_equal(&marker.tag, &rel.tag) {
+                return true;
+            }
+        }
+    }
+    if let Some(base) = baseline {
+        if let (Some(sha), Some(tag)) = (
+            non_empty_trimmed(base.sha256.as_deref()),
+            non_empty_trimmed(base.tag.as_deref()),
+        ) {
+            if local_sha.eq_ignore_ascii_case(sha) && versions_equal(tag, &rel.tag) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_optiscaler_up_to_date(
+    dst: &Path,
+    nightly: bool,
+    rel: &Release,
+    baseline: Option<&crate::manifest::OptiScalerManifest>,
+) -> bool {
+    let Some(dll_path) = opti_main_dll(dst) else {
+        return false;
+    };
+    let Ok(local_sha) = crate::verify::sha256_file(&dll_path) else {
+        return false;
+    };
+    if let Some(marker) = read_component_marker(dst, &local_sha) {
+        // 2026-12-31（前置审核 NOTE-1）：有效 marker 命中时直接按 marker 分支返回，不回退 baseline。
+        let m_sha = non_empty_trimmed(marker.archive_sha256.as_deref());
+        let r_sha = non_empty_trimmed(rel.sha256.as_deref());
+        return match (m_sha, r_sha) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            (Some(_), None) | (None, Some(_)) => false,
+            (None, None) => {
+                if nightly {
+                    false
+                } else {
+                    let rel_name = rel.name.trim();
+                    versions_equal(&marker.tag, &rel.tag)
+                        && !rel_name.is_empty()
+                        && marker.asset.trim().eq_ignore_ascii_case(rel_name)
+                }
+            }
+        };
+    }
+    if nightly {
+        return false;
+    }
+    let Some(base) = baseline else {
+        return false;
+    };
+    let Some(base_ver) =
+        non_empty_trimmed(base.file_version.as_deref()).and_then(parse_file_version4)
+    else {
+        return false;
+    };
+    let Some(disk_ver) = crate::verify::pe_file_version(&dll_path) else {
+        return false;
+    };
+    if base_ver != disk_ver {
+        return false;
+    }
+    let b_sha = non_empty_trimmed(base.archive_sha256.as_deref());
+    let r_sha = non_empty_trimmed(rel.sha256.as_deref());
+    match (b_sha, r_sha) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (Some(_), None) | (None, Some(_)) => false,
+        (None, None) => {
+            let (Some(b_tag), Some(b_asset)) = (
+                non_empty_trimmed(base.tag.as_deref()),
+                non_empty_trimmed(base.asset.as_deref()),
+            ) else {
+                return false;
+            };
+            let rel_name = rel.name.trim();
+            versions_equal(b_tag, &rel.tag)
+                && !rel_name.is_empty()
+                && b_asset.eq_ignore_ascii_case(rel_name)
+        }
+    }
+}
+
+fn is_reshade_up_to_date(
+    dst: &Path,
+    remote_version: &str,
+    baseline: Option<&crate::manifest::Reshade>,
+) -> bool {
+    if !dst.is_file() {
+        return false;
+    }
+    let Ok(local_sha) = crate::verify::sha256_file(dst) else {
+        return false;
+    };
+    if let Some(parent) = dst.parent() {
+        if let Some(marker) = read_component_marker(parent, &local_sha) {
+            if versions_equal(&marker.tag, remote_version) {
+                return true;
+            }
+        }
+    }
+    // 故意不做 PE 前三段兜底，避免非 Addon 版或 .rsrc 完好的损坏 DLL 误跳过。
+    if let Some(base) = baseline {
+        if let (Some(sha), Some(ver)) = (
+            non_empty_trimmed(base.dll_sha256.as_deref()),
+            non_empty_trimmed(base.version.as_deref()),
+        ) {
+            if local_sha.eq_ignore_ascii_case(sha) && versions_equal(ver, remote_version) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// 独立更新 FPS Unlocker 到最新正式版并替换 `payload\FpsUnlocker\unlockfps_nc.exe`。
-pub fn update_fps_unlocker(report: Report) -> Result<String, String> {
+pub fn update_fps_unlocker(report: Report) -> Result<ComponentUpdateOutcome, String> {
     report("正在查询 FPS Unlocker 最新版本…");
     let rel = latest_release_matching(FPSUN_RELEASE_API, &|name| {
         if name.eq_ignore_ascii_case("unlockfps_nc.exe") {
@@ -1250,7 +1503,19 @@ pub fn update_fps_unlocker(report: Report) -> Result<String, String> {
             0
         }
     })?;
+    let dst = paths::payload_dir()
+        .join("FpsUnlocker")
+        .join("unlockfps_nc.exe");
+    let baseline = crate::manifest::fpsunlock_baseline();
+    if is_fpsun_up_to_date(&dst, &rel, baseline.as_ref()) {
+        return Ok(ComponentUpdateOutcome {
+            version: rel.tag,
+            dir: None,
+            skipped: true,
+        });
+    }
     let dir = temp_dir("upd-fpsun")?;
+    let _guard = TempDirGuard(dir.clone());
     let downloaded = dir.join(&rel.name);
     download_mirrored(
         &rel.url,
@@ -1261,22 +1526,36 @@ pub fn update_fps_unlocker(report: Report) -> Result<String, String> {
     if let Some(sha) = rel.sha256.as_deref() {
         crate::verify::check_sha256(&downloaded, sha, "FPS Unlocker")?;
     }
-    let dst = paths::payload_dir()
-        .join("FpsUnlocker")
-        .join("unlockfps_nc.exe");
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("无法创建 FpsUnlocker 目录：{e}"))?;
     }
     fs::copy(&downloaded, &dst).map_err(|e| {
         format!("替换 unlockfps_nc.exe 失败（请先关闭正在运行的解帧工具或游戏）：{e}")
     })?;
-    let _ = fs::remove_dir_all(&dir);
-    Ok(rel.tag)
+    if let Some(parent) = dst.parent() {
+        if let Ok(main_sha) = crate::verify::sha256_file(&dst) {
+            let marker = ComponentVersionMarker {
+                tag: rel.tag.clone(),
+                asset: rel.name.clone(),
+                archive_sha256: non_empty_trimmed(rel.sha256.as_deref())
+                    .map(|s| s.to_uppercase()),
+                main_file_sha256: main_sha,
+            };
+            if let Err(err) = write_component_marker(parent, &marker) {
+                crate::log::write(&format!("[fetch] 写入 FPS Unlocker 版本标记失败：{err}"));
+            }
+        }
+    }
+    Ok(ComponentUpdateOutcome {
+        version: rel.tag,
+        dir: None,
+        skipped: false,
+    })
 }
 
 /// 独立更新 OptiScaler（正式版写 `payload\OptiScaler`，每夜版写 `payload\OptiScaler_Nightly`，互不覆盖）。
 /// 裁切规则放行全部 DX12 帧生成组件，并保留目标目录中已有的 `OptiScaler.ini`。
-pub fn update_optiscaler(nightly: bool, report: Report) -> Result<(String, String), String> {
+pub fn update_optiscaler(nightly: bool, report: Report) -> Result<ComponentUpdateOutcome, String> {
     let channel = if nightly { "每夜版" } else { "正式版" };
     report(&format!("正在查询 OptiScaler 最新{channel}…"));
     let score = |name: &str| -> u8 {
@@ -1298,7 +1577,31 @@ pub fn update_optiscaler(nightly: bool, report: Report) -> Result<(String, Strin
         latest_release_matching(OPTI_STABLE_API, &score)?
     };
 
-    let dir = temp_dir(if nightly { "upd-opti-nightly" } else { "upd-opti-stable" })?;
+    let target_dir_name = if nightly {
+        "OptiScaler_Nightly"
+    } else {
+        "OptiScaler"
+    };
+    let dst = paths::payload_dir().join(target_dir_name);
+    let baseline = if nightly {
+        None
+    } else {
+        crate::manifest::optiscaler_baseline()
+    };
+    if is_optiscaler_up_to_date(&dst, nightly, &rel, baseline.as_ref()) {
+        return Ok(ComponentUpdateOutcome {
+            version: rel.tag,
+            dir: Some(target_dir_name.to_string()),
+            skipped: true,
+        });
+    }
+
+    let dir = temp_dir(if nightly {
+        "upd-opti-nightly"
+    } else {
+        "upd-opti-stable"
+    })?;
+    let _guard = TempDirGuard(dir.clone());
     let archive = dir.join(&rel.name);
     download_mirrored(
         &rel.url,
@@ -1318,16 +1621,29 @@ pub fn update_optiscaler(nightly: bool, report: Report) -> Result<(String, Strin
         .parent()
         .ok_or_else(|| "无法定位 OptiScaler 根目录".to_string())?;
 
-    let target_dir_name = if nightly {
-        "OptiScaler_Nightly"
-    } else {
-        "OptiScaler"
-    };
-    let dst = paths::payload_dir().join(target_dir_name);
     report(&format!("正在写入 payload\\{target_dir_name}…"));
     copy_opti_tree_filtered(src_root, &dst)?;
-    let _ = fs::remove_dir_all(&dir);
-    Ok((rel.tag, target_dir_name.to_string()))
+    if let Some(dll_after) = opti_main_dll(&dst) {
+        if let Ok(main_sha) = crate::verify::sha256_file(&dll_after) {
+            let marker = ComponentVersionMarker {
+                tag: rel.tag.clone(),
+                asset: rel.name.clone(),
+                archive_sha256: non_empty_trimmed(rel.sha256.as_deref())
+                    .map(|s| s.to_uppercase()),
+                main_file_sha256: main_sha,
+            };
+            if let Err(err) = write_component_marker(&dst, &marker) {
+                crate::log::write(&format!(
+                    "[fetch] 写入 {target_dir_name} 版本标记失败：{err}"
+                ));
+            }
+        }
+    }
+    Ok(ComponentUpdateOutcome {
+        version: rel.tag,
+        dir: Some(target_dir_name.to_string()),
+        skipped: false,
+    })
 }
 
 fn parse_latest_reshade_version(html: &str) -> Option<String> {
@@ -1349,20 +1665,46 @@ fn parse_latest_reshade_version(html: &str) -> Option<String> {
 }
 
 /// 独立更新 ReShade 到官网最新 Addon 正式版并替换 `payload\ReShade\ReShade64.dll`。
-pub fn update_reshade_latest(report: Report) -> Result<String, String> {
+pub fn update_reshade_latest(report: Report) -> Result<ComponentUpdateOutcome, String> {
     report("正在查询 ReShade 官网最新版本…");
     let html = http_text("https://reshade.me")?;
     let version = parse_latest_reshade_version(&html)
         .ok_or_else(|| "无法从 reshade.me 解析最新 ReShade 版本号".to_string())?;
-    let url = format!("https://reshade.me/downloads/ReShade_Setup_{version}_Addon.exe");
+    let dst = paths::payload_dir().join("ReShade").join("ReShade64.dll");
+    let baseline = crate::manifest::reshade_baseline();
+    if is_reshade_up_to_date(&dst, &version, baseline.as_ref()) {
+        return Ok(ComponentUpdateOutcome {
+            version,
+            dir: None,
+            skipped: true,
+        });
+    }
+    let asset_name = format!("ReShade_Setup_{version}_Addon.exe");
+    let url = format!("https://reshade.me/downloads/{asset_name}");
     let dir = temp_dir("upd-reshade")?;
-    let setup = dir.join(format!("ReShade_Setup_{version}_Addon.exe"));
+    let _guard = TempDirGuard(dir.clone());
+    let setup = dir.join(&asset_name);
     download_direct(&url, &setup, &format!(" ReShade {version}"), report)?;
     report("正在提取 ReShade64.dll…");
-    let dst = paths::payload_dir().join("ReShade").join("ReShade64.dll");
     extract_reshade_dll(&setup, &dst)?;
-    let _ = fs::remove_dir_all(&dir);
-    Ok(version)
+    if let Some(parent) = dst.parent() {
+        if let Ok(main_sha) = crate::verify::sha256_file(&dst) {
+            let marker = ComponentVersionMarker {
+                tag: version.clone(),
+                asset: asset_name,
+                archive_sha256: None,
+                main_file_sha256: main_sha,
+            };
+            if let Err(err) = write_component_marker(parent, &marker) {
+                crate::log::write(&format!("[fetch] 写入 ReShade 版本标记失败：{err}"));
+            }
+        }
+    }
+    Ok(ComponentUpdateOutcome {
+        version,
+        dir: None,
+        skipped: false,
+    })
 }
 
 #[cfg(test)]
@@ -1505,6 +1847,329 @@ mod tests {
         let html = r#"<a href="/downloads/ReShade_Setup_6.4.1_Addon.exe">Download</a>"#;
         assert_eq!(parse_latest_reshade_version(html).as_deref(), Some("6.4.1"));
         assert_eq!(parse_latest_reshade_version("no link"), None);
+    }
+
+    #[test]
+    fn versions_equal_normalizes_and_rejects_empty() {
+        assert!(versions_equal("v0.9.5", "0.9.5"));
+        assert!(versions_equal(" V3.6.3 ", "3.6.3"));
+        assert!(versions_equal("build-29", "BUILD-29"));
+        assert!(!versions_equal("", "0.9.5"));
+        assert!(!versions_equal("   ", ""));
+        assert!(!versions_equal("v0.9.5", "v0.9.6"));
+    }
+
+    #[test]
+    fn parse_file_version4_strict_and_trimmed() {
+        assert_eq!(parse_file_version4("0.9.5.5"), Some((0, 9, 5, 5)));
+        assert_eq!(parse_file_version4(" 2, 14, 16, 0 "), Some((2, 14, 16, 0)));
+        assert_eq!(parse_file_version4("0.9.5"), None);
+        assert_eq!(parse_file_version4("0.9.5.5.1"), None);
+        assert_eq!(parse_file_version4("0.9..5"), None);
+        assert_eq!(parse_file_version4("0.9.5.70000"), None);
+        assert_eq!(parse_file_version4(""), None);
+    }
+
+    #[test]
+    fn component_marker_roundtrip_overwrite_and_hash_drift() {
+        let dir = temp_dir("marker").unwrap();
+        let _guard = TempDirGuard(dir.clone());
+
+        let m1 = ComponentVersionMarker {
+            tag: "v1.0.0".to_string(),
+            asset: "pkg-v1.7z".to_string(),
+            archive_sha256: Some("AAAA".to_string()),
+            main_file_sha256: "1111".to_string(),
+        };
+        write_component_marker(&dir, &m1).unwrap();
+        assert_eq!(read_component_marker(&dir, "1111"), Some(m1.clone()));
+        assert_eq!(read_component_marker(&dir, "1111".to_uppercase().as_str()), Some(m1));
+        assert_eq!(read_component_marker(&dir, "2222"), None);
+        assert_eq!(read_component_marker(&dir, ""), None);
+
+        let m2 = ComponentVersionMarker {
+            tag: "v1.1.0".to_string(),
+            asset: "pkg-v1.1.7z".to_string(),
+            archive_sha256: None,
+            main_file_sha256: "abcd".to_string(),
+        };
+        write_component_marker(&dir, &m2).unwrap();
+        assert_eq!(read_component_marker(&dir, "ABCD"), Some(m2));
+        assert_eq!(read_component_marker(&dir, "1111"), None);
+
+        // 不应残留任何 .tmp / .bak 文件
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![COMP_VERSION_FILE.to_string()]);
+    }
+
+    #[test]
+    fn fpsun_up_to_date_checks_remote_sha_marker_and_baseline() {
+        let dir = temp_dir("fpsun-precheck").unwrap();
+        let _guard = TempDirGuard(dir.clone());
+        let exe = dir.join("unlockfps_nc.exe");
+
+        let rel_with_sha = |tag: &str, sha: &str| Release {
+            tag: tag.to_string(),
+            name: "unlockfps_nc.exe".to_string(),
+            url: String::new(),
+            sha256: Some(sha.to_string()),
+        };
+        let rel_no_sha = |tag: &str| Release {
+            tag: tag.to_string(),
+            name: "unlockfps_nc.exe".to_string(),
+            url: String::new(),
+            sha256: None,
+        };
+
+        // 主文件缺失
+        assert!(!is_fpsun_up_to_date(&exe, &rel_no_sha("v3.6.3"), None));
+
+        fs::write(&exe, b"fpsun-bin").unwrap();
+        let exe_sha = crate::verify::sha256_file(&exe).unwrap();
+
+        // 远端有 SHA-256：直接比对本地哈希
+        assert!(is_fpsun_up_to_date(&exe, &rel_with_sha("v9.9.9", &exe_sha.to_lowercase()), None));
+        assert!(!is_fpsun_up_to_date(&exe, &rel_with_sha("v3.6.3", &"0".repeat(64)), None));
+
+        // 远端无 SHA-256：走基线
+        let base = crate::manifest::FpsUnlockManifest {
+            tag: Some("v3.6.3".to_string()),
+            asset: Some("unlockfps_nc.exe".to_string()),
+            sha256: Some(exe_sha.clone()),
+        };
+        assert!(is_fpsun_up_to_date(&exe, &rel_no_sha("3.6.3"), Some(&base)));
+        assert!(!is_fpsun_up_to_date(&exe, &rel_no_sha("3.6.4"), Some(&base)));
+
+        // 写入有效 marker：远端无 SHA-256 时优先匹配 marker
+        write_component_marker(
+            &dir,
+            &ComponentVersionMarker {
+                tag: "v3.7.0".to_string(),
+                asset: "unlockfps_nc.exe".to_string(),
+                archive_sha256: None,
+                main_file_sha256: exe_sha,
+            },
+        )
+        .unwrap();
+        assert!(is_fpsun_up_to_date(&exe, &rel_no_sha("3.7.0"), None));
+        assert!(!is_fpsun_up_to_date(&exe, &rel_no_sha("3.7.1"), None));
+    }
+
+    #[test]
+    fn optiscaler_up_to_date_covers_stable_nightly_sha_mismatch_and_nested_layout() {
+        let dir = temp_dir("opti-precheck").unwrap();
+        let _guard = TempDirGuard(dir.clone());
+        let nested_dir = dir.join("OptiScaler");
+        fs::create_dir_all(&nested_dir).unwrap();
+        let dll = nested_dir.join("OptiScaler.dll");
+        fs::write(&dll, b"fake-opti-dll").unwrap();
+        assert_eq!(opti_main_dll(&dir), Some(dll.clone()));
+        let dll_sha = crate::verify::sha256_file(&dll).unwrap();
+
+        let make_rel = |tag: &str, name: &str, sha: Option<&str>| Release {
+            tag: tag.to_string(),
+            name: name.to_string(),
+            url: String::new(),
+            sha256: sha.map(|s| s.to_string()),
+        };
+
+        // 无 marker 且为 nightly：绝不跳过
+        assert!(!is_optiscaler_up_to_date(
+            &dir,
+            true,
+            &make_rel("nightly", "OptiScaler-nightly.7z", Some("AA")),
+            None
+        ));
+
+        // 无 marker 且为 stable：基线 FileVersion 缺失或磁盘 DLL 非 PE（读不到版本）时绝不跳过
+        let base_no_ver = crate::manifest::OptiScalerManifest {
+            tag: Some("v0.9.5".to_string()),
+            asset: Some("OptiScaler_0.9.5.7z".to_string()),
+            archive_sha256: Some("AA".to_string()),
+            file_version: None,
+        };
+        assert!(!is_optiscaler_up_to_date(
+            &dir,
+            false,
+            &make_rel("v0.9.5", "OptiScaler_0.9.5.7z", Some("AA")),
+            Some(&base_no_ver)
+        ));
+
+        // 借用系统 kernel32.dll 测试：
+        // (1) 无 marker 时基线 FileVersion 不符必不跳过；
+        // (2) 有有效 marker 但哈希不等时，即使基线 FileVersion/tag/asset 完全匹配也必须直接返回 false（NOTE-1）。
+        let k32 = Path::new("C:\\Windows\\System32\\kernel32.dll");
+        if k32.is_file() {
+            let pe_dir = temp_dir("opti-pe").unwrap();
+            let _pe_guard = TempDirGuard(pe_dir.clone());
+            let pe_dll = pe_dir.join("OptiScaler.dll");
+            fs::copy(k32, &pe_dll).unwrap();
+            let wrong_ver = crate::manifest::OptiScalerManifest {
+                tag: Some("v0.9.5".to_string()),
+                asset: Some("OptiScaler_0.9.5.7z".to_string()),
+                archive_sha256: Some("AA".to_string()),
+                file_version: Some("0.9.5.5".to_string()),
+            };
+            assert!(!is_optiscaler_up_to_date(
+                &pe_dir,
+                false,
+                &make_rel("v0.9.5", "OptiScaler_0.9.5.7z", Some("AA")),
+                Some(&wrong_ver)
+            ));
+
+            let (a, b, c, d) = crate::verify::pe_file_version(&pe_dll).unwrap();
+            let pe_ver_str = format!("{a}.{b}.{c}.{d}");
+            let pe_sha = crate::verify::sha256_file(&pe_dll).unwrap();
+            let base_matching_pe = crate::manifest::OptiScalerManifest {
+                tag: Some("v0.9.5".to_string()),
+                asset: Some("OptiScaler_0.9.5.7z".to_string()),
+                archive_sha256: Some("AABB".to_string()),
+                file_version: Some(pe_ver_str),
+            };
+            // 无 marker 时该基线确实能命中（证明下面 marker 拦截不是靠基线本身失败）
+            assert!(is_optiscaler_up_to_date(
+                &pe_dir,
+                false,
+                &make_rel("v0.9.5", "OptiScaler_0.9.5.7z", Some("AABB")),
+                Some(&base_matching_pe)
+            ));
+            // 写入主文件哈希匹配、但 archive_sha256 不匹配的 marker → 必须直接返回 false，不回退 baseline
+            write_component_marker(
+                &pe_dir,
+                &ComponentVersionMarker {
+                    tag: "v0.9.5".to_string(),
+                    asset: "OptiScaler_0.9.5.7z".to_string(),
+                    archive_sha256: Some("DEAD".to_string()),
+                    main_file_sha256: pe_sha,
+                },
+            )
+            .unwrap();
+            assert!(!is_optiscaler_up_to_date(
+                &pe_dir,
+                false,
+                &make_rel("v0.9.5", "OptiScaler_0.9.5.7z", Some("AABB")),
+                Some(&base_matching_pe)
+            ));
+        }
+
+        // marker 存在（有 archive_sha256）：匹配则跳过，不匹配或单侧缺 sha256 保守返回 false
+        write_component_marker(
+            &dir,
+            &ComponentVersionMarker {
+                tag: "v0.9.5".to_string(),
+                asset: "OptiScaler_0.9.5.7z".to_string(),
+                archive_sha256: Some("AABB".to_string()),
+                main_file_sha256: dll_sha.clone(),
+            },
+        )
+        .unwrap();
+        assert!(is_optiscaler_up_to_date(
+            &dir,
+            false,
+            &make_rel("v0.9.5", "OptiScaler_0.9.5.7z", Some("aabb")),
+            None
+        ));
+        assert!(!is_optiscaler_up_to_date(
+            &dir,
+            false,
+            &make_rel("v0.9.5", "OptiScaler_0.9.5.7z", Some("CCDD")),
+            None
+        ));
+        assert!(!is_optiscaler_up_to_date(
+            &dir,
+            false,
+            &make_rel("v0.9.5", "OptiScaler_0.9.5.7z", None),
+            None
+        ));
+
+        // marker 无 archive_sha256：nightly 保守返回 false；stable 严格校验 tag + asset
+        write_component_marker(
+            &dir,
+            &ComponentVersionMarker {
+                tag: "v0.9.5".to_string(),
+                asset: "OptiScaler_0.9.5-a.7z".to_string(),
+                archive_sha256: None,
+                main_file_sha256: dll_sha,
+            },
+        )
+        .unwrap();
+        assert!(!is_optiscaler_up_to_date(
+            &dir,
+            true,
+            &make_rel("v0.9.5", "OptiScaler_0.9.5-a.7z", None),
+            None
+        ));
+        assert!(is_optiscaler_up_to_date(
+            &dir,
+            false,
+            &make_rel("0.9.5", "optiscaler_0.9.5-a.7z", None),
+            None
+        ));
+        // 同 tag 不同 asset 不误跳过
+        assert!(!is_optiscaler_up_to_date(
+            &dir,
+            false,
+            &make_rel("0.9.5", "OptiScaler_0.9.5-b.7z", None),
+            None
+        ));
+        // 单侧远端有 sha256 不误跳过
+        assert!(!is_optiscaler_up_to_date(
+            &dir,
+            false,
+            &make_rel("0.9.5", "OptiScaler_0.9.5-a.7z", Some("EE")),
+            None
+        ));
+    }
+
+    #[test]
+    fn reshade_up_to_date_no_pe_fallback_for_corrupt_or_non_addon() {
+        let dir = temp_dir("reshade-precheck").unwrap();
+        let _guard = TempDirGuard(dir.clone());
+        let dll = dir.join("ReShade64.dll");
+
+        assert!(!is_reshade_up_to_date(&dll, "6.9.1", None));
+
+        // 模拟损坏或非 Addon 的同版本 DLL：即使远端版本等于基线版本，只要哈希不等且无 marker 就必不跳过
+        fs::write(&dll, b"corrupt-or-non-addon-reshade").unwrap();
+        let dll_sha = crate::verify::sha256_file(&dll).unwrap();
+        let base_mismatch = crate::manifest::Reshade {
+            version: Some("6.9.1".to_string()),
+            setup_url: None,
+            setup_sha256: None,
+            dll_sha256: Some("0".repeat(64)),
+            dll_version: Some("6.9.1.2251".to_string()),
+        };
+        assert!(!is_reshade_up_to_date(&dll, "6.9.1", Some(&base_mismatch)));
+
+        // 基线哈希与版本同时匹配才跳过
+        let base_match = crate::manifest::Reshade {
+            version: Some("6.9.1".to_string()),
+            setup_url: None,
+            setup_sha256: None,
+            dll_sha256: Some(dll_sha.to_lowercase()),
+            dll_version: Some("6.9.1.2251".to_string()),
+        };
+        assert!(is_reshade_up_to_date(&dll, "v6.9.1", Some(&base_match)));
+        assert!(!is_reshade_up_to_date(&dll, "6.9.2", Some(&base_match)));
+
+        // 有效 marker 匹配远端版本时跳过；文件被替换（哈希漂移）后失效
+        write_component_marker(
+            &dir,
+            &ComponentVersionMarker {
+                tag: "6.9.2".to_string(),
+                asset: "ReShade_Setup_6.9.2_Addon.exe".to_string(),
+                archive_sha256: None,
+                main_file_sha256: dll_sha,
+            },
+        )
+        .unwrap();
+        assert!(is_reshade_up_to_date(&dll, "6.9.2", None));
+        fs::write(&dll, b"replaced-dll").unwrap();
+        assert!(!is_reshade_up_to_date(&dll, "6.9.2", None));
     }
 
     #[test]

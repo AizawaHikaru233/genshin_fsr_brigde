@@ -202,6 +202,112 @@ pub fn require_authenticode(path: &Path, label: &str) -> Result<(), String> {
     }
 }
 
+#[repr(C)]
+struct VsFixedFileInfo {
+    dw_signature: u32,
+    dw_struc_version: u32,
+    dw_file_version_ms: u32,
+    dw_file_version_ls: u32,
+    dw_product_version_ms: u32,
+    dw_product_version_ls: u32,
+    dw_file_flags_mask: u32,
+    dw_file_flags: u32,
+    dw_file_os: u32,
+    dw_file_type: u32,
+    dw_file_subtype: u32,
+    dw_file_date_ms: u32,
+    dw_file_date_ls: u32,
+}
+
+type GetFileVersionInfoSizeWFn =
+    unsafe extern "system" fn(filename: *const u16, handle: *mut u32) -> u32;
+type GetFileVersionInfoWFn = unsafe extern "system" fn(
+    filename: *const u16,
+    handle: u32,
+    len: u32,
+    data: *mut c_void,
+) -> i32;
+type VerQueryValueWFn = unsafe extern "system" fn(
+    block: *const c_void,
+    sub_block: *const u16,
+    buffer: *mut *mut c_void,
+    len: *mut u32,
+) -> i32;
+
+/// 读取 PE 文件的四段 FileVersion；动态加载 `version.dll`，避免额外 import lib。
+pub fn pe_file_version(path: &Path) -> Option<(u16, u16, u16, u16)> {
+    use std::os::windows::ffi::OsStrExt;
+    const MAX_VERSION_INFO_BYTES: u32 = 4 * 1024 * 1024;
+    const VS_FFI_SIGNATURE: u32 = 0xFEEF_04BD;
+
+    if !path.is_file() {
+        return None;
+    }
+    let dll_name: Vec<u16> = std::ffi::OsStr::new("version.dll")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let (get_size, get_info, ver_query) = unsafe {
+        let module = LoadLibraryW(dll_name.as_ptr());
+        if module.is_null() {
+            return None;
+        }
+        let p_size = GetProcAddress(module, b"GetFileVersionInfoSizeW\0".as_ptr());
+        let p_info = GetProcAddress(module, b"GetFileVersionInfoW\0".as_ptr());
+        let p_query = GetProcAddress(module, b"VerQueryValueW\0".as_ptr());
+        if p_size.is_null() || p_info.is_null() || p_query.is_null() {
+            return None;
+        }
+        (
+            std::mem::transmute::<*mut c_void, GetFileVersionInfoSizeWFn>(p_size),
+            std::mem::transmute::<*mut c_void, GetFileVersionInfoWFn>(p_info),
+            std::mem::transmute::<*mut c_void, VerQueryValueWFn>(p_query),
+        )
+    };
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut handle: u32 = 0;
+    let size = unsafe { get_size(wide.as_ptr(), &mut handle) };
+    if size == 0 || size > MAX_VERSION_INFO_BYTES {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    if unsafe { get_info(wide.as_ptr(), handle, size, buf.as_mut_ptr() as *mut c_void) } == 0 {
+        return None;
+    }
+    let sub_block: [u16; 2] = [b'\\' as u16, 0];
+    let mut ptr: *mut c_void = std::ptr::null_mut();
+    let mut len: u32 = 0;
+    if unsafe {
+        ver_query(
+            buf.as_ptr() as *const c_void,
+            sub_block.as_ptr(),
+            &mut ptr,
+            &mut len,
+        )
+    } == 0
+    {
+        return None;
+    }
+    if ptr.is_null() || (len as usize) < std::mem::size_of::<VsFixedFileInfo>() {
+        return None;
+    }
+    let info = unsafe { std::ptr::read_unaligned(ptr as *const VsFixedFileInfo) };
+    if info.dw_signature != VS_FFI_SIGNATURE {
+        return None;
+    }
+    Some((
+        ((info.dw_file_version_ms >> 16) & 0xFFFF) as u16,
+        (info.dw_file_version_ms & 0xFFFF) as u16,
+        ((info.dw_file_version_ls >> 16) & 0xFFFF) as u16,
+        (info.dw_file_version_ls & 0xFFFF) as u16,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,5 +353,19 @@ mod tests {
         assert!(check_sha256(&path, "00", "x").is_err());
         assert!(check_sha256(&path, &"0".repeat(64), "x").is_err());
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn pe_file_version_reads_system_dll_and_rejects_non_pe() {
+        let k32 = Path::new("C:\\Windows\\System32\\kernel32.dll");
+        if k32.is_file() {
+            let ver = pe_file_version(k32).expect("kernel32.dll 应有 FileVersion");
+            assert!(ver.0 >= 6, "系统 DLL 主版本号异常：{ver:?}");
+        }
+        let dir = std::env::temp_dir();
+        let non_pe = dir.join(format!("gfsr-non-pe-{}.bin", std::process::id()));
+        fs::write(&non_pe, b"not a pe file").unwrap();
+        assert_eq!(pe_file_version(&non_pe), None);
+        let _ = fs::remove_file(&non_pe);
     }
 }

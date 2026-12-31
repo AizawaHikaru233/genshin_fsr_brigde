@@ -21,7 +21,7 @@ use crate::{gamepath, install, paths, pkg};
 
 /// 去掉数字型版本号前多余的 `v`/`V` 前缀，避免前端拼装或日志输出出现 `vv3.0.1`；
 /// 非数字占位符（如 `未知`、`vNext`）保持原样，避免误剥字符。
-fn normalize_version(raw: &str) -> String {
+pub(crate) fn normalize_version(raw: &str) -> String {
     let s = raw.trim();
     let stripped = s.trim_start_matches(['v', 'V']);
     if stripped.chars().next().is_some_and(|c| c.is_ascii_digit()) {
@@ -32,7 +32,7 @@ fn normalize_version(raw: &str) -> String {
 }
 
 /// 生成带单个小写 `v` 前缀的展示用版本号；非数字占位符原样返回，避免出现 `v未知`。
-fn display_version(raw: &str) -> String {
+pub(crate) fn display_version(raw: &str) -> String {
     let norm = normalize_version(raw);
     if norm.chars().next().is_some_and(|c| c.is_ascii_digit()) {
         format!("v{norm}")
