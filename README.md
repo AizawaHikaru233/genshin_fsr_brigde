@@ -18,7 +18,7 @@
   <img src="assets/readme/hero.svg" alt="原神 DX11 原生 FSR2 调用经 Dx11FsrBridge 转接到 AMD FFX12（FSR4/3/2 · FSR-FG · Anti-Lag 2）与 NVIDIA NGX/Streamline（DLSS · DLSS-G · Reflex）" width="100%">
 </div>
 
-面向原神 Windows DX11 客户端的图形插件套件。核心组件 `Dx11FsrBridge` 独立 hook 游戏原生 FSR2 调用并转接到 AMD FFX12 SDK 与 NVIDIA NGX / Streamline，在支持的显卡上直接提供 **FSR4 / FSR3 / FSR2** 与 **DLSS** 超分、**FFX FSR 帧生成 / NVIDIA DLSS-G**、**AMD Anti-Lag 2 / NVIDIA Reflex** 低延迟与内置 OSD 叠加层，无需 OptiScaler 等外部插件；接入 OptiScaler 后还可进一步扩展 XeSS、FSR4 INT8 与自定义帧生成。
+面向原神 Windows DX11 客户端的图形插件套件。核心组件 `Dx11FsrBridge` 独立 hook 游戏原生 FSR2 调用并转接到 AMD FFX12 SDK 与 NVIDIA NGX / Streamline，在支持的显卡上直接提供 **FSR4 / FSR3 / FSR2** 与 **DLSS** 超分、**FFX FSR 帧生成 / NVIDIA DLSS-G / XeFG 多帧生成**、**AMD Anti-Lag 2 / NVIDIA Reflex** 低延迟与内置 OSD 叠加层，无需 OptiScaler 等外部插件；接入 OptiScaler 后还可进一步扩展 XeSS、FSR4 INT8 与自定义帧生成。
 
 仓库同时包含 `AntiPlayerMosaic/`（马赛克修复与 UID 隐藏）和 `TextureLoader/`（3DMigoto 兼容纯纹理贴图加载器，支持 DDS 与 DirectStorage GDDS），详见各自目录 README。
 
@@ -83,7 +83,7 @@ flowchart LR
 | 模块 | 能力 | 说明 |
 | :---: | --- | --- |
 | 🎯 | **双后端超分** | 独立转接原生 FSR2 调用：支持 **AMD FFX12（FSR4 / FSR3 / FSR2）** 与 **NVIDIA NGX（DLSS）**，支持运行期热切换后端与模型版本。 |
-| 🎞 | **原生帧生成** | 内置 D3D12 代理交换链，支持 **FFX FSR 帧生成**（含 `4.0.2` / `3.1.6` 热切与直派发模式）与 **NVIDIA DLSS-G**；支持跨后端组合，不支持所选后端时自动回落 FFX FG。 |
+| 🎞 | **原生帧生成** | 内置 D3D12 代理交换链，支持 **FFX FSR 帧生成**（含 `4.0.2` / `3.1.6` 热切与直派发模式）、**NVIDIA DLSS-G** 与 **XeFG（`dlssg-to-xefg`，2x–6x 与 Dynamic 多帧生成）**；支持跨后端组合，不支持或缺少运行库时自动回落 FFX FG。 |
 | ⚡ | **低延迟联动** | 支持 **AMD Anti-Lag 2** 与 **NVIDIA Reflex**；NGX 帧生成启动时自动启用 Reflex，FFX 帧生成由 `FbLowLatency` 独立控制。 |
 | 🖥 | **内置 OSD 叠加层** | 按 `Insert` 呼出/关闭，支持实时开关超分与帧生成、热切后端、常驻 FPS 浮窗与一键保存 INI，并与 OptiScaler 菜单共存。 |
 | 🎚 | **画质与渲染扩展** | 9 档自定义渲染精度（`0.2–2.0`，自动解锁高分辨率 1.0 上限）、HDR10 ST.2084 PQ 链、世界空间名牌防拖影分流与 PS5 体积云海解锁。 |
@@ -95,12 +95,14 @@ flowchart LR
 | --- | --- | --- | --- |
 | Dx11FsrBridge（FSR4/3/2 · FSR-FG） | ✅ | ✅ | ✅ |
 | Dx11FsrBridge 内置 DLSS / DLSS-G（NGX） | ❌（可经 OptiScaler 转接） | ✅ RTX 20 系及以上（GTX 16 / MX 不支持） | ❌（可经 OptiScaler 转接） |
+| Dx11FsrBridge 内置 XeFG（`dlssg-to-xefg`） | ✅ RDNA2 及以上 | ✅ RTX 20 系及以上 | ✅ Arc |
 | OptiScaler（DLSS / XeSS / FSR4 INT8） | ✅ | ✅ | ✅ |
 | AntiPlayerMosaic / ReShade + RenoDX | ✅ | ✅（N 卡同时开 OptiScaler + ReShade 可能不稳定） | ✅ |
 | TextureLoader（纯纹理贴图 Mod） | ✅ | ⚠️ 不推荐（默认不勾选，可手动开启） | ⚠️ 未验证 |
 
 - **NGX（DLSS / DLSS-G）前提**：需 NVIDIA RTX 显卡与正常驱动（提供 `_nvngx.dll`），以及 `nvngx_dlss.dll` / Streamline 运行时（不随发布包内置，安装器会自动从 NVIDIA 官方 Streamline 下载验签并补齐到 `payload\NVIDIA\DLSS\` 与 `payload\NVIDIA\Streamline\`，也可手动放入）。
-- **超分与帧生成四档开关**：安装器主页提供 **超分**（默认 `Auto`）与 **帧生成**（默认 `Off`）四档控制：
+- **XeFG（`dlssg-to-xefg`）前提**：不随发布包内置；启用 XeFG 时，安装器会按 `upstream-versions.json` 双 SHA-256 校验从 [dlssg-to-xefg](https://github.com/FakeMichau/dlssg-to-xefg) 官方 Release 获取 `dlssg_to_xefg_intel_is_better.dll`，并复用或补齐 `libxess_fg.dll` 至 `payload\Bridge\XeFG\`（也支持手动放置）。
+- **超分与帧生成开关**：安装器主页提供 **超分**（四档，默认 `Auto`）与 **帧生成**（五档，默认 `Off`）控制：
 
 | 选项 | 超分写入值 | 帧生成写入值 | 说明 |
 | --- | --- | --- | --- |
@@ -108,14 +110,16 @@ flowchart LR
 | **Auto** | `FbUpscale=1` + `auto` | `FbFrameGen=1` + `auto` | 超分按显卡自动（RTX→NGX，其余→FFX）；帧生成跟随超分后端 |
 | **FFX** | `FbUpscale=1` + `native` | `FbFrameGen=1` + `native` | 强制使用 FFX（FSR / FSR-FG） |
 | **NVNGX** | `FbUpscale=1` + `ngx` | `FbFrameGen=1` + `ngx` | 强制使用 NGX（DLSS / DLSS-G），不支持时帧生成自动回落 FFX FG |
+| **XeFG** | — | `FbFrameGen=1` + `xefg` | 强制使用原生内置 XeFG（2x–6x / Dynamic 多帧生成），缺少运行库时自动回落 FFX FG |
 
 - **N 卡兼容性**：单独使用 OptiScaler 或 ReShade 均正常，两者在 N 卡上同时启用可能不稳定；TextureLoader 在 N 卡上存在较高概率贴图丢失，默认关闭但允许手动开启。
 
 ## 发布包与使用方法
 
-GitHub 发布包不内置 ReShade 二进制与 NVIDIA DLSS / Streamline 运行时，由图形安装器在用户机器上按需从官方源下载并校验 SHA-256 / 签名：
+GitHub 发布包不内置 ReShade 二进制、NVIDIA DLSS / Streamline 与 XeFG（`dlssg-to-xefg`）运行时，由图形安装器在用户机器上按需从官方源下载并校验 SHA-256 / 签名：
 - 勾选 ReShade 时从 `reshade.me` 获取 `ReShade64.dll`；
 - RTX 启用 DLSS 或开启帧生成时从 NVIDIA 官方 Streamline 获取 `nvngx_dlss.dll`、`nvngx_dlssg.dll` 与 `sl.*.dll`，勾选 OptiScaler 时同步放置到 OptiScaler 对应目录；
+- 帧生成选择 XeFG 时从 [dlssg-to-xefg](https://github.com/FakeMichau/dlssg-to-xefg) 官方 Release 获取 `dlssg_to_xefg_intel_is_better.dll`（并复用或补齐 `libxess_fg.dll`）至 `payload\Bridge\XeFG\`；
 - 「关于」页提供 **FPS Unlocker**、**OptiScaler（正式版与每夜版独立目录、互不覆盖）**、**ReShade** 一键单独更新。
 
 ### Windows 图形安装器（Windows 10 1809+ / 11）
@@ -164,14 +168,15 @@ powershell -ExecutionPolicy Bypass -File .\Build-OnlineInstaller.ps1 -Configurat
 | :---: | --- | --- |
 | 1 | `payload/Bridge/Dx11FsrBridge.log` | **必须** |
 | 2 | `payload/Bridge/ngx/nvngx*.log` | 使用内置 DLSS（NGX）时（以日志 `ngx_core appdata=` 路径为准） |
-| 3 | `payload/OptiScaler/OptiScaler.log` 与 `OptiScaler.ini` | 接入 OptiScaler 时 |
-| 4 | `payload/ReShade/ReShade.log` / `AntiPlayerMosaic.log` / `TextureLoader.log` | 涉及对应组件时 |
+| 3 | `payload/Bridge/XeFG/dlssg_to_xefg_intel_is_better.log` | 使用 XeFG 帧生成时（若设置了 `XeFgDllDir` 则以自定义目录为准） |
+| 4 | `payload/OptiScaler/OptiScaler.log` 与 `OptiScaler.ini` | 接入 OptiScaler 时 |
+| 5 | `payload/ReShade/ReShade.log` / `AntiPlayerMosaic.log` / `TextureLoader.log` | 涉及对应组件时 |
 
 ## 第三方组件与许可证
 
 - 本项目自有代码采用 [GPL-3.0-or-later](Dx11FsrBridge/LICENSE) 开源；分发修改版本须同步提供完整源码并保持相同许可。
 - FFX12 ffx-api 头文件、Microsoft Detours 与 NVIDIA NGX 头文件仅作为构建依赖，遵循各自原始许可（NVIDIA NGX 遵循 NVIDIA RTX SDKs License，不受 GPL-3.0 覆盖）。
-- 本项目不内置 NVIDIA DLSS / Streamline 与 ReShade 二进制，由安装器在用户机器上按需获取；[OptiScaler](https://github.com/optiscaler/OptiScaler) 与其他上游组件版权归原作者所有。
+- 本项目不内置 NVIDIA DLSS / Streamline、ReShade 与 XeFG（`dlssg-to-xefg` / `libxess_fg.dll`）二进制，由安装器在用户机器上按需获取；[OptiScaler](https://github.com/optiscaler/OptiScaler)、[dlssg-to-xefg](https://github.com/FakeMichau/dlssg-to-xefg) 与其他上游组件版权归原作者所有。
 
 ## 赞赏与支持
 

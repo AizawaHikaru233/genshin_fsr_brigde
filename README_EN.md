@@ -18,7 +18,7 @@
   <img src="assets/readme/hero-en.svg" alt="Genshin DX11 native FSR2 calls hooked by Dx11FsrBridge and routed to AMD FFX12 (FSR4/3/2, FSR-FG, Anti-Lag 2) and NVIDIA NGX/Streamline (DLSS, DLSS-G, Reflex)" width="100%">
 </div>
 
-A graphics plugin suite for the Genshin Impact Windows DX11 client. Its core `Dx11FsrBridge` independently hooks the game's native FSR2 calls and forwards them to the AMD FFX12 SDK and NVIDIA NGX / Streamline, providing **FSR4 / FSR3 / FSR2** and **DLSS** upscaling, **FFX FSR Frame Generation / NVIDIA DLSS-G**, **AMD Anti-Lag 2 / NVIDIA Reflex** low latency, and a built-in OSD overlay without external plugins. OptiScaler can optionally be connected for XeSS, FSR4 INT8, and custom frame generation.
+A graphics plugin suite for the Genshin Impact Windows DX11 client. Its core `Dx11FsrBridge` independently hooks the game's native FSR2 calls and forwards them to the AMD FFX12 SDK and NVIDIA NGX / Streamline, providing **FSR4 / FSR3 / FSR2** and **DLSS** upscaling, **FFX FSR Frame Generation / NVIDIA DLSS-G / XeFG multi-frame generation**, **AMD Anti-Lag 2 / NVIDIA Reflex** low latency, and a built-in OSD overlay without external plugins. OptiScaler can optionally be connected for XeSS, FSR4 INT8, and custom frame generation.
 
 This repository also includes `AntiPlayerMosaic/` (mosaic removal & UID hiding) and `TextureLoader/` (3DMigoto-compatible pure texture replacement loader supporting DDS and DirectStorage GDDS). See each subdirectory's README for details.
 
@@ -83,7 +83,7 @@ flowchart LR
 | Module | Capability | Notes |
 | :---: | --- | --- |
 | 🎯 | **Dual-Backend Upscaling** | Forwards native FSR2 calls to **AMD FFX12 (FSR4 / FSR3 / FSR2)** or **NVIDIA NGX (DLSS)** with live backend & model-version switching. |
-| 🎞 | **Native Frame Generation** | Built-in D3D12 proxy swapchain supporting **FFX FSR FG** (`4.0.2` / `3.1.6` live switch & direct-dispatch) and **NVIDIA DLSS-G**; cross-backend supported, auto-fallback to FFX FG if unsupported. |
+| 🎞 | **Native Frame Generation** | Built-in D3D12 proxy swapchain supporting **FFX FSR FG** (`4.0.2` / `3.1.6` live switch & direct-dispatch), **NVIDIA DLSS-G**, and **XeFG (`dlssg-to-xefg`, 2x–6x & Dynamic MFG)**; cross-backend supported, auto-fallback to FFX FG if unsupported or runtime DLLs are missing. |
 | ⚡ | **Low Latency** | Supports **AMD Anti-Lag 2** and **NVIDIA Reflex**; NGX FG auto-enables Reflex while FFX FG follows `FbLowLatency`. |
 | 🖥 | **Built-in OSD Overlay** | Press `Insert` to toggle live upscaling/FG switches, hot-switch backends, view the FPS mini-overlay, and save INI settings; coexists cleanly with OptiScaler. |
 | 🎚 | **Render & Visual Extensions** | 9 customizable render-scale tiers (`0.2–2.0`, unlocking high-res 1.0 cap), HDR10 ST.2084 PQ chain, world-space nameplate anti-ghosting split, and PS5 volumetric cloud unlock. |
@@ -95,12 +95,14 @@ flowchart LR
 | --- | --- | --- | --- |
 | Dx11FsrBridge (FSR4/3/2 · FSR-FG) | ✅ | ✅ | ✅ |
 | Dx11FsrBridge built-in DLSS / DLSS-G (NGX) | ❌ (via OptiScaler) | ✅ RTX 20 series+ (GTX 16 / MX unsupported) | ❌ (via OptiScaler) |
+| Dx11FsrBridge built-in XeFG (`dlssg-to-xefg`) | ✅ RDNA2+ | ✅ RTX 20 series+ | ✅ Arc |
 | OptiScaler (DLSS / XeSS / FSR4 INT8) | ✅ | ✅ | ✅ |
 | AntiPlayerMosaic / ReShade + RenoDX | ✅ | ✅ (OptiScaler + ReShade together may be unstable) | ✅ |
 | TextureLoader (pure texture mods) | ✅ | ⚠️ Not recommended (off by default; manual opt-in) | ⚠️ Untested |
 
 - **NGX (DLSS / DLSS-G) prerequisites**: NVIDIA RTX GPU + driver (`_nvngx.dll`), plus `nvngx_dlss.dll` / Streamline runtime (not bundled in release packages; fetched and signature-verified automatically by the installer into `payload\NVIDIA\DLSS\` and `payload\NVIDIA\Streamline\`, or placed manually).
-- **Four-state Upscaling & Frame Gen switches** on the installer Home page (Upscaling defaults to `Auto`; Frame Gen defaults to `Off`):
+- **XeFG (`dlssg-to-xefg`) prerequisites**: not bundled in release packages; when XeFG is enabled, the installer fetches `dlssg_to_xefg_intel_is_better.dll` from [dlssg-to-xefg](https://github.com/FakeMichau/dlssg-to-xefg) releases with dual SHA-256 verification against `upstream-versions.json`, and reuses or downloads `libxess_fg.dll` into `payload\Bridge\XeFG\` (manual placement is also supported).
+- **Upscaling & Frame Gen switches** on the installer Home page (Upscaling: 4 states, defaults to `Auto`; Frame Gen: 5 states, defaults to `Off`):
 
 | Option | Upscaling INI | Frame Gen INI | Behavior |
 | --- | --- | --- | --- |
@@ -108,14 +110,16 @@ flowchart LR
 | **Auto** | `FbUpscale=1` + `auto` | `FbFrameGen=1` + `auto` | Upscaling auto-picks by GPU (RTX→NGX, others→FFX); FG follows upscaler |
 | **FFX** | `FbUpscale=1` + `native` | `FbFrameGen=1` + `native` | Force FFX (FSR / FSR-FG) |
 | **NVNGX** | `FbUpscale=1` + `ngx` | `FbFrameGen=1` + `ngx` | Force NGX (DLSS / DLSS-G); FG auto-falls back to FFX FG if unsupported |
+| **XeFG** | — | `FbFrameGen=1` + `xefg` | Force native built-in XeFG (2x–6x / Dynamic MFG); auto-falls back to FFX FG if runtime DLLs are missing |
 
 - **NVIDIA caveats**: OptiScaler and ReShade work fine individually, but running both together may be unstable on NVIDIA. TextureLoader frequently drops replaced textures on NVIDIA and is disabled by default (can still be enabled manually).
 
 ## Release Packages and Usage
 
-GitHub release packages do not bundle ReShade binaries or NVIDIA DLSS / Streamline runtimes; the graphical installer fetches and verifies them on the user's machine on demand:
+GitHub release packages do not bundle ReShade binaries, NVIDIA DLSS / Streamline, or XeFG (`dlssg-to-xefg`) runtimes; the graphical installer fetches and verifies them on the user's machine on demand:
 - ReShade (`ReShade64.dll`) is fetched from `reshade.me` when ticked;
 - NVIDIA DLSS (`nvngx_dlss.dll`) and Streamline FG runtimes (`nvngx_dlssg.dll` + `sl.*.dll`) are fetched from official NVIDIA Streamline releases when DLSS or Frame Generation is enabled (and synced into OptiScaler's directory when OptiScaler is ticked);
+- XeFG (`dlssg_to_xefg_intel_is_better.dll`, reusing or fetching `libxess_fg.dll`) is downloaded from official [dlssg-to-xefg](https://github.com/FakeMichau/dlssg-to-xefg) releases into `payload\Bridge\XeFG\` when XeFG frame generation is selected;
 - The **About** page provides one-click individual updaters for **FPS Unlocker**, **OptiScaler (Stable and Nightly stored independently)**, and **ReShade**.
 
 ### Windows Graphical Installer (Windows 10 1809+ / 11)
@@ -164,14 +168,15 @@ After reproducing an issue, do not relaunch the game; attach your GPU model, gam
 | :---: | --- | --- |
 | 1 | `payload/Bridge/Dx11FsrBridge.log` | **Required** |
 | 2 | `payload/Bridge/ngx/nvngx*.log` | When using built-in DLSS (path logged as `ngx_core appdata=`) |
-| 3 | `payload/OptiScaler/OptiScaler.log` & `OptiScaler.ini` | When using OptiScaler |
-| 4 | `payload/ReShade/ReShade.log` / `AntiPlayerMosaic.log` / `TextureLoader.log` | When relevant |
+| 3 | `payload/Bridge/XeFG/dlssg_to_xefg_intel_is_better.log` | When using XeFG frame generation (or custom `XeFgDllDir` if set) |
+| 4 | `payload/OptiScaler/OptiScaler.log` & `OptiScaler.ini` | When using OptiScaler |
+| 5 | `payload/ReShade/ReShade.log` / `AntiPlayerMosaic.log` / `TextureLoader.log` | When relevant |
 
 ## Third-Party Components and License
 
 - First-party code is licensed under [GPL-3.0-or-later](Dx11FsrBridge/LICENSE); modified redistributions must include full source under the same license.
 - FFX12 ffx-api headers, Microsoft Detours, and NVIDIA NGX headers are build dependencies only under their respective licenses (NVIDIA NGX is licensed under the NVIDIA RTX SDKs License and is not covered by GPL-3.0).
-- NVIDIA DLSS / Streamline and ReShade binaries are not bundled; they are fetched on the user's machine by the installer. [OptiScaler](https://github.com/optiscaler/OptiScaler) and all other upstream components belong to their respective authors.
+- NVIDIA DLSS / Streamline, ReShade, and XeFG (`dlssg-to-xefg` / `libxess_fg.dll`) binaries are not bundled; they are fetched on the user's machine by the installer. [OptiScaler](https://github.com/optiscaler/OptiScaler), [dlssg-to-xefg](https://github.com/FakeMichau/dlssg-to-xefg), and all other upstream components belong to their respective authors.
 
 <div align="center">
   <sub>Genshin FSR Bridge · GPL-3.0-or-later · <a href="https://github.com/AizawaHikaru233/genshin_fsr_brigde/releases">Releases</a> · <a href="https://github.com/AizawaHikaru233/genshin_fsr_brigde/issues">Issues</a></sub>
