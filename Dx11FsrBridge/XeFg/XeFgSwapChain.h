@@ -156,6 +156,7 @@ struct SharedNativeState
     std::atomic<LogCallbackFn> log_fn { nullptr };
     std::atomic<bool> cfg_low_latency_enabled { true };
     std::atomic<std::uint32_t> cfg_antilag2_max_fps { 0u };
+    std::atomic<bool> cfg_needs_hudless { true };
     std::atomic<std::uint32_t> gpu_vendor_id { 0u };
 
     std::mutex state_mtx;

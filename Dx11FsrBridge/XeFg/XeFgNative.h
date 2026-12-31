@@ -39,6 +39,8 @@ std::string active_mode_label();
 int active_low_latency_kind() noexcept; // 0=Off, 1=Anti-Lag 2, 2=NVIDIA Reflex
 bool is_reflex_boost_active() noexcept;
 bool is_swapchain_active() noexcept;
+// 查询当前 XeFG 配置及上游环境变量下是否需要捕获 DLSSG.HUDLess（无锁原子读取，默认 true）。
+bool needs_hudless() noexcept;
 
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
 // 进程内直连 Streamline 11 核心接口（与 NgxDlssG::SlCoreFns 签名严格 1:1 对齐）。
