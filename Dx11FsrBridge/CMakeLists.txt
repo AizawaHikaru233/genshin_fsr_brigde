@@ -766,6 +766,15 @@ fsrbridge_configure_test(D3D12ProxyFrameLatencyTest)
 target_include_directories(D3D12ProxyFrameLatencyTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME D3D12ProxyFrameLatencyTest COMMAND D3D12ProxyFrameLatencyTest)
 
+# ---- FfxQueueGuardTest：Issue #47 FFX12 COMPUTE 队列准入与设备移除退避/熔断纯逻辑单测 ----
+# 零 D3D / Win32 / COM / FFX 依赖，在任意构型（含 Release 发布构建）默认编译运行。
+add_executable(FfxQueueGuardTest
+    FfxQueueGuardTest.cpp
+)
+fsrbridge_configure_test(FfxQueueGuardTest)
+target_include_directories(FfxQueueGuardTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME FfxQueueGuardTest COMMAND FfxQueueGuardTest)
+
 if(DX11FSRBRIDGE_BUILD_TESTS)
     # il2cpp callsite hook：观察/跳过/还原模式 + per-instance 隔离 + 相机 hook。
     # 需链 Il2CppCallSiteHook.cpp。**此测试已实测通过**。

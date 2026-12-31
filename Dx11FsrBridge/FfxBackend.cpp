@@ -7,6 +7,7 @@
 #include "NgxDlssG.h"
 #include "MvPrecisionUpgrade.h"
 #include "OptiScalerTimeBridge.h"
+#include "FfxQueueGuard.h"
 #include "PerfProbe.h"
 
 #include <Windows.h>
@@ -256,6 +257,10 @@ OverlayStageFgUiFn g_overlay_stage_fg_ui_fn = nullptr;
 // 安装器/启动器按显卡写入 ini（RDNA2=0、其余=1）；实际落位类型写入 g_queue_type_name（失败自动回退 "direct"）。
 std::atomic_bool g_compute_queue { true };
 std::atomic<const char *> g_queue_type_name { "direct" };
+// 2026-12-31（Issue #47）：均受 g_mutex 保护；g_queue_type_name/g_active_queue_choice
+// 记录最近一次建队结果（供失败焦点框展示，仅下次建队尝试或 shutdown() 复位）。
+queue_guard::QueueChoice g_active_queue_choice = queue_guard::QueueChoice::Direct;
+queue_guard::DeviceRecoveryState g_recovery_state {};
 
 // ---- 输入颜色零拷贝（FfxZeroCopy，opt-in，默认 0）----
 // 2026-11-28（Stage 1）：桥在 CreateTexture2D 钩子里给游戏颜色纹理注入
@@ -4306,6 +4311,8 @@ bool dispatch_gpu_shared(const FrameInput &input, ID3D11DeviceContext *game_cont
     {
         g_gpu_only_transport_available = true;
         const std::uint64_t count = g_on12_direct_dispatch_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        // 2026-12-31（Issue #47）：当前设备健康提交满阈值时清零连续移除计数与退避，保持 compute_demoted 粘滞。
+        queue_guard::on_healthy_dispatches(g_recovery_state, count);
         if (count <= 4 || (count % 1024u) == 0)
             sdk_note(L"gpu interop ffx12 completed count=%llu no_cpu_bridge=1",
                      static_cast<unsigned long long>(count));
@@ -4686,7 +4693,9 @@ void cleanup_partial_init_locked()
     g_on12_command_slot_cursor = 0;
     reset_optiscaler_time_state();
     g_queue.Reset();
-    g_queue_type_name.store("direct", std::memory_order_relaxed);
+    // 2026-12-31（Issue #47）：不在此将 g_queue_type_name 洗回 "direct"，保留失败建队结果供焦点框展示；
+    // 同源清零当前设备提交计数，避免跨失败会话残留。
+    g_on12_direct_dispatch_count.store(0, std::memory_order_relaxed);
     g_d12dev.Reset();
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
     reset_ngx_to_ffx_fg_ring(false);
@@ -4787,6 +4796,8 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
         return true;
     if (game_device == nullptr)
         return false;
+    // 2026-12-31（Issue #47）：放在两个早退判断之后清零，避免重复 init 或空设备调用误清健康设备计数。
+    g_on12_direct_dispatch_count.store(0, std::memory_order_relaxed);
     // 失败即统一回滚：任何中途 return false 都不会残留半初始化资源。
     struct InitGuard
     {
@@ -4816,9 +4827,11 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
     ComPtr<IDXGIAdapter> adapter;
     if (FAILED(g_d11dev.As(&dxgi_dev)) || FAILED(dxgi_dev->GetAdapter(&adapter)))
         return false;
+    UINT adapter_vendor_id = 0;
     {
         DXGI_ADAPTER_DESC ad {};
-        adapter->GetDesc(&ad);
+        if (SUCCEEDED(adapter->GetDesc(&ad)))
+            adapter_vendor_id = ad.VendorId;
         g_d11_luid = (static_cast<std::uint64_t>(ad.AdapterLuid.HighPart) << 32) | ad.AdapterLuid.LowPart;
     }
 #if defined(FFX_DEBUG_STEPS)
@@ -4931,7 +4944,19 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
             return false;
         return true;
     };
-    if (g_compute_queue.load(std::memory_order_relaxed) && g_async_upscale)
+    // 2026-12-31（Issue #47）：Intel GPU（0x8086）且已加载 OptiScaler.dll / libxess.dll 时规避 COMPUTE，
+    // 设备移除后粘滞降级为 DIRECT；不探测 libxess_fg.dll（原生 XeFG）。
+    const bool optiscaler_or_xess =
+        (GetModuleHandleW(L"OptiScaler.dll") != nullptr) ||
+        (GetModuleHandleW(L"libxess.dll") != nullptr);
+    queue_guard::QueuePolicyInput policy_in {};
+    policy_in.compute_requested = g_compute_queue.load(std::memory_order_relaxed);
+    policy_in.async_upscale = g_async_upscale;
+    policy_in.compute_demoted = g_recovery_state.compute_demoted;
+    policy_in.adapter_vendor_id = adapter_vendor_id;
+    policy_in.optiscaler_or_xess_loaded = optiscaler_or_xess;
+    const queue_guard::QueuePolicyDecision policy = queue_guard::decide_queue_policy(policy_in);
+    if (policy.choice == queue_guard::QueueChoice::Compute)
     {
         if (try_create_queue_and_cmd(D3D12_COMMAND_LIST_TYPE_COMPUTE))
         {
@@ -4946,11 +4971,24 @@ bool init_locked(ID3D11Device *game_device, const wchar_t *sdk_dll_path)
     }
     else
     {
+        if (policy.reason == queue_guard::QueueChoiceReason::IntelOptiScalerQuirk ||
+            policy.reason == queue_guard::QueueChoiceReason::DemotedAfterDeviceRemoved)
+        {
+            sdk_note(L"compute queue skipped reason=%S vendor=0x%04X opti=%d demoted=%d",
+                     queue_guard::queue_reason_name(policy.reason),
+                     static_cast<unsigned>(adapter_vendor_id),
+                     optiscaler_or_xess ? 1 : 0,
+                     g_recovery_state.compute_demoted ? 1 : 0);
+        }
         if (!try_create_queue_and_cmd(D3D12_COMMAND_LIST_TYPE_DIRECT))
             return false;
     }
+    g_active_queue_choice =
+        active_queue_type == D3D12_COMMAND_LIST_TYPE_COMPUTE
+            ? queue_guard::QueueChoice::Compute
+            : queue_guard::QueueChoice::Direct;
     g_queue_type_name.store(
-        active_queue_type == D3D12_COMMAND_LIST_TYPE_COMPUTE ? "compute" : "direct",
+        queue_guard::queue_choice_name(g_active_queue_choice),
         std::memory_order_relaxed);
     sdk_note(L"d3d12 queue ready type=%S", g_queue_type_name.load(std::memory_order_relaxed));
     g_fence_event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
@@ -5518,6 +5556,12 @@ void shutdown()
         return;
     }
 
+    // 2026-12-31（Issue #47）：放在 !g_active 早退之前，确保设备移除或熔断态显式 shutdown 也完整复位。
+    queue_guard::reset_recovery_state(g_recovery_state, true);
+    g_active_queue_choice = queue_guard::QueueChoice::Direct;
+    g_queue_type_name.store("direct", std::memory_order_relaxed);
+    g_on12_direct_dispatch_count.store(0, std::memory_order_relaxed);
+
     if (!g_active.exchange(false, std::memory_order_acq_rel))
     {
         return;
@@ -5708,7 +5752,8 @@ void recover_device_removed_locked()
     g_shared_fence_value = 0;
     g_d12dev.Reset();
     g_queue.Reset();
-    g_queue_type_name.store("direct", std::memory_order_relaxed);
+    // 2026-12-31（Issue #47）：保留出事时的实际队列名供外层 log_focus_block("FAILED") 如实输出；
+    // 仅下次建队尝试或显式 shutdown() 才复位 g_queue_type_name。
     g_pending_count.store(0, std::memory_order_release);
     g_ctx_lru_tick = 0;
     if (g_fence_event)
@@ -5742,13 +5787,29 @@ void recover_device_removed_locked()
 // 保留原有可观测性与自动恢复语义。
 bool check_device_removed_locked(const wchar_t *stage)
 {
+    const bool was_active = g_active.load(std::memory_order_relaxed);
+    const queue_guard::QueueChoice active_q = g_active_queue_choice;
     if (g_d12dev)
     {
         const HRESULT drr = g_d12dev->GetDeviceRemovedReason();
         if (FAILED(drr))
         {
-            sdk_note(L"dispatch device-removed d3d12 reason=0x%08X stage=%s",
-                     static_cast<unsigned>(drr), stage ? stage : L"unknown");
+            if (was_active)
+            {
+                const queue_guard::RemovalEventResult res =
+                    queue_guard::on_device_removed(g_recovery_state, active_q, true, GetTickCount64());
+                sdk_note(L"dispatch device-removed d3d12 reason=0x%08X stage=%s queue=%S removals=%u demoted=%d circuit=%d",
+                         static_cast<unsigned>(drr), stage ? stage : L"unknown",
+                         queue_guard::queue_choice_name(active_q),
+                         static_cast<unsigned>(res.consecutive_removals),
+                         g_recovery_state.compute_demoted ? 1 : 0,
+                         g_recovery_state.circuit_broken ? 1 : 0);
+            }
+            else
+            {
+                sdk_note(L"dispatch device-removed d3d12 reason=0x%08X stage=%s",
+                         static_cast<unsigned>(drr), stage ? stage : L"unknown");
+            }
             recover_device_removed_locked(); // 放弃后端，下次 dispatch 惰性重建
             return true;
         }
@@ -5758,8 +5819,21 @@ bool check_device_removed_locked(const wchar_t *stage)
         const HRESULT drr11 = g_d11dev->GetDeviceRemovedReason();
         if (FAILED(drr11))
         {
-            sdk_note(L"dispatch device-removed d3d11 reason=0x%08X stage=%s",
-                     static_cast<unsigned>(drr11), stage ? stage : L"unknown");
+            if (was_active)
+            {
+                const queue_guard::RemovalEventResult res =
+                    queue_guard::on_device_removed(g_recovery_state, active_q, false, GetTickCount64());
+                sdk_note(L"dispatch device-removed d3d11 reason=0x%08X stage=%s queue=%S removals=%u circuit=%d",
+                         static_cast<unsigned>(drr11), stage ? stage : L"unknown",
+                         queue_guard::queue_choice_name(active_q),
+                         static_cast<unsigned>(res.consecutive_removals),
+                         g_recovery_state.circuit_broken ? 1 : 0);
+            }
+            else
+            {
+                sdk_note(L"dispatch device-removed d3d11 reason=0x%08X stage=%s",
+                         static_cast<unsigned>(drr11), stage ? stage : L"unknown");
+            }
             recover_device_removed_locked();
             return true;
         }
@@ -6008,12 +6082,18 @@ bool dispatch(const FrameInput &input, ID3D11DeviceContext *game_context, std::u
     // 懒初始化：用游戏 context 的设备 + 配置的 DLL 路径（调用方已持锁）
     if (!g_active.load(std::memory_order_relaxed))
     {
+        // 2026-12-31（Issue #47）：设备移除退避/熔断门禁，消除失败后每帧重调 D3D12CreateDevice 风暴。
+        if (queue_guard::check_reinit_gate(g_recovery_state, GetTickCount64()) != queue_guard::ReinitGate::Allow)
+            return false;
         ComPtr<ID3D11Device> device;
         game_context->GetDevice(device.GetAddressOf());
         if (!device || g_sdk_path.empty())
             return false;
         if (!init_locked(device.Get(), g_sdk_path.c_str()))
+        {
+            queue_guard::on_init_failed(g_recovery_state, GetTickCount64());
             return false;
+        }
     }
 #if defined(FFX_DEBUG_STEPS)
     std::printf("[sdk234] init done, ensuring pool %ux%u -> %ux%u\n", input.render_w, input.render_h,
