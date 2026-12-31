@@ -280,15 +280,30 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 ---
 
-## 47. N 卡 DLSS-G 后台/失焦后帧率与 GPU 占用异常（后台挂起待验证）
+## 47. N 卡 DLSS-G 前台/切回掉帧（主因已修复并实机验证，待补长后台与 XeFG 回归）
 
-**现状（E2，2026-12-31）**　N 卡开启 DLSS-G 时，用户偶发在“长时间切到后台 → 切回 → 传送一次”后基础帧明显下降、GPU 占用偏低，重启游戏后恢复；正常重启后回到基础帧约 76.5 / 2× 总帧 153（开启垂直同步）。`NgxReflexSleep=0` 测试开关造成的可复现掉帧已证伪并撤回，不作为本问题依据。仓库历史日志里的 `ngx_dlssg suspend reason=` 只出现过 `resize_target` / `set_color_space1` / `set_fullscreen_state` / `process_exit`；Streamline 的 DLSS-G 编程指南要求窗口操作（含最小化/最大化）前先把 DLSS-G 置为 `eOff`。为此已实现：① Present 路径检测窗口失焦或最小化时通知 DLSS-G 暂停提交（清 token、primed 状态与选项缓存并下发 `eOff`，不改写状态机的粘滞暂停位），回前台后恢复；② 前台且与上次 Present 间隔达到 1 秒时执行一次「挂起→恢复」重置；③ 代理析构的 Streamline 回调按活跃代理守卫。**验证结果**：后台挂起按设计生效（日志出现 `streamline_bg active=1` 与 `ngx_dlssg background_suspend active=1`，回前台 `active=0` 后恢复 `presented=2 mode=eOn`，正常前台基线 76.5 / 153），但随后一次后台 10 分钟→切回→传送仍复现（基础帧 53→63.5、总帧约 127），说明该处理必要但不充分。隔离：`FbFrameGen=0`（仅 NGX 超分 + 原生 Reflex）同流程保持 153，问题在 DLSS-G/FrameGen 路径。诊断构建（DIAGNOSTICS）正常前台 `d3d12_proxy_prof present_us≈74µs、avg_dt≈13064µs`，退化时 `present_us≈73µs、avg_dt≈14050µs`、`wait_*` 全 0（代理 Present 调用耗时未变，多出的约 1 ms 在 Present 之外）；`ngx_dlssg_prof` 正常基线 `reflex_sleep_us≈7.9 ms/帧、upscale_cpu_us≈32µs`。带 sleep 计时的诊断构建再次按流程操作未复现，退化时的 `reflex_sleep_us` 尚未采到。
+**现状（实机，2026-12-31）**　开启垂直同步、DLSS-G 2×，目标显示帧率 153 FPS，正常基础帧率约 76.5 FPS。此前在长时间切后台再切回并传送、或前台频繁传送/转视角后，基础帧率跌至 ~68 FPS 且 GPU 占用偏低，重启游戏后恢复。根因现已通过多轮零丢包双 Provider ETW（DxgKrnl + D3D11 + CPU 调用栈）与单变量隔离实验定位并修复，前台 2× DLSS-G（含 Reflex、ReShade、RTSS）频繁传送复测已恢复满帧。
 
-**影响**　N 卡开启 DLSS-G 的用户在长时间后台或失焦后切回并传送，偶发遇到帧率偏低、GPU 占用偏低，重启游戏才能恢复；尚未定位根因，问题仍存在。后台门控只作用于 DLSS-G，XeFG 模式直接跳过，FFX FG 与非 Streamline 路径不受影响。
+**根因定位（已实证）**　逐项单变量隔离排除 ReShade（彻底未加载仍复现）、RTSS/`d3d11on12`（`Device/DC_Start=1` 仍复现）、NVCP 线程优化（仍创建驱动工作线程并退化）、Streamline/DLSS-G（`fg=0` 仅启代理 `D3D12SwapChain=1` 仍复现）、Reflex `dev=d12`（`FbLowLatency=off` 仍复现）及 `present_sync` 队首跨 API 围栏等待（消除后仍复现）后，确认主因是：D3D12 代理模式下原神的 D3D11 设备从未调用原生 `IDXGISwapChain::Present()`，导致 NVIDIA 用户态驱动（`nvwgf2umx.dll`）的动态 VB/IB 重命名池在频繁传送周转后耗尽，退化为 `d3d11.dll!CResource::Map` 长阻塞（6.0–6.5 s / 10 s）、`DxgKrnl/Unlock` 风暴（最高 47,288 / 10 s）、私有 90–110 KB 重命名分配风暴与驱动工作线程 `SleepEx` 自旋（占核 79%–85%）。
 
-**推进需要什么**　该问题间歇出现、不能按需复现。下次复现时用 `DX11FSRBRIDGE_DIAGNOSTICS=ON` 的诊断构建采集：`ngx_dlssg_prof` 的 `reflex_sleep_us / reflex_sleep_max_us / upscale_cpu_us`、`d3d12_proxy_prof` 的 `sig11_us / exec12_us / present_us / wait_* / avg_dt_us`、`streamline_bg` 与 `background_suspend` 事件、`ngx_dlssg state` 与 `ffx12_instance` 帧计数。若退化时 `reflex_sleep_us` 明显高于正常约 7.9 ms/帧，则根因指向后台恢复后的 Streamline Reflex 休眠节拍（可评估在恢复时重发 `slReflexSetOptions` / 重置节拍，而不是简单跳过休眠）；若基本不变，则继续区分游戏渲染线程、NGX 超分与 D3D11 等待。另需补 `FbFrameGenBackend=xefg` 回归一局（确认无 `ngx_dlssg background_suspend`，代理 `streamline_bg` 日志可保留）。若出现黑屏、卡死、status 非 0 或正常前台误触发，应立即回退并记录。
+**已合入修复**
 
-**相关代码位置**　`Dx11FsrBridge/D3D12SwapChainProxy.h`（`StreamlineHooks::on_background`）、`Dx11FsrBridge/D3D12SwapChainProxy.cpp`（`SwapChainProxy::m_streamline_bg`、`m_last_streamline_present_ms`、`present_sync`、`destroy`）、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`cb.streamline.on_background`）、`Dx11FsrBridge/NgxDlssG.h` / `Dx11FsrBridge/NgxDlssG.cpp`（`set_background_suspended`、`suspend_common`、`dlssg_submission_allowed`、`on_swapchain_created`、`on_present_pre`、`on_present_post`、`on_render_submit_start`、`detach_on_process_exit`、`shutdown`）。
+- `8d45d02`（延迟同步 Present 跨 API 围栏等待）：消除 `present_sync` 队首 `Wait(next_v_post)` 对下一帧前段 3D 渲染批次的串行阻塞。`mode=sync` 将 `Wait(v2)` 延后至下一帧 `on_midframe_before_backbuffer_write`；`mode=streamline` 将 `Wait(next_v_post)` 延后至下一帧 `ffx::dispatch()` 前消费；纯逻辑策略 `decide_sync_post_wait` 覆盖三种模式并配单测，延后/兜底 `Wait` 失败时统一回落有界等待并限频记录 Release 日志。
+- `dd3ebae`（1×1 离屏 D3D11 帧边界 `Present()`）：在 `SwapChainProxy::init()` 锁外为 `mode=sync` 与 `mode=streamline`（排除 `ffx_fg`）创建 1×1 隐藏窗口 `DISCARD` BitBlt 占位 D3D11 交换链（`BufferCount=1`、`Scaling=DXGI_SCALING_STRETCH`、`AlphaMode=DXGI_ALPHA_MODE_IGNORE`、`Flags=0`，不调用 `ShowWindow` 与 `slUpgradeInterface`，失败 fail-open），每帧 `Signal(v1)` 后、`Flush()` 前调用一次非阻塞 `Present(0, DXGI_PRESENT_DO_NOT_WAIT)`，补齐驱动重命名池回收所需的 D3D11 帧边界。致命错误立即停用；析构先于 D3D11 设备释放交换链、锁外按同线程销毁窗口，退出路径仅 `Detach`。
+
+**验证结果（E1 + E2）**
+
+- **E1**：Release 构建零错误零警告，`DllMain` 归属 `Dx11FsrBridge.cpp.obj`，`D3D12ProxyFrameLatencyTest`（`120 checks, 0 failures`）与六道 NGX 门禁（含 `ctest` 29/29）全部通过。
+- **E2（代理单测 `mode=sync`，`fg=0`、`RTSS=0`、`ReShade=0`、`Reflex=0`）**：频繁传送后真实主窗口恢复 `152.15 FPS`（153 Hz 刷新率），`CResource::Map` 阻塞 `4,679.9 ms → 17.50 ms`（`>300 µs`: `2,145 → 4`），`Unlock` `31,959 → 0`，共享上下文 NV 包 `17.63 → 4.52/帧`，驱动工作线程 CPU `79.13% → <7.51%`。
+- **E2（`mode=streamline` DLSS-G 2× + Reflex + ReShade + RTSS 全开，零丢包 ETW）**：频繁传送后按 `HWND` 分离双交换链，真实主窗口 `152.38 FPS`（基础 `76.15 FPS`），1×1 占位窗口 `76.15 FPS`；`CResource::Map` 阻塞 `6,323.5 ms → 7.59 ms`（`>300 µs`: `2,173 → 0`），`Unlock` `0`，`AdapterAllocation/Start` `75`（退化期 `1,120–2,732`），`GetDeviceState` `144,886 → 1,861`，共享上下文 NV 包 `5.51/帧`，驱动工作线程最高 CPU `32.11%`；日志 `d3d12_proxy_d11_boundary_sc ok=1 mode=discard_1x1 streamline=1 reshade_wrap=1`、`first_present hr=0` 且无 `occluded` / `disabled` / 围栏等待失败。用户主观确认频繁传送与转视角无掉帧或卡顿。注：`reshade_wrap=1` 确认 ReShade 以 COM wrapper 包裹了 1×1 占位链，本次实机未见异常。
+
+**剩余待验项**
+
+- 长时间切后台（如 10 分钟）→ 切回 → 传送的长时回归（`NOT VERIFIED`）。
+- `FbFrameGenBackend=xefg` 回归：确认无 `ngx_dlssg background_suspend`，允许代理输出 `streamline_bg`（`NOT VERIFIED`）。
+- `ffx_fg` 路径当前有意未纳入 1×1 占位 `Present()`；若后续在 FFX FG 下观测到同类 D3D11 驱动池退化再单独评估。
+
+**相关代码位置**　`Dx11FsrBridge/D3D12SwapChainProxy.h`（`StreamlineHooks::on_background`、`decide_sync_post_wait`、`notify_midframe_before_upscale_dispatch`）、`Dx11FsrBridge/D3D12SwapChainProxy.cpp`（`SwapChainProxy::m_streamline_bg`、`m_last_streamline_present_ms`、`present_sync`、`destroy`、`create_d11_frame_boundary_swapchain_unlocked`、`present_d11_frame_boundary_locked`）、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`cb.streamline.on_background`）、`Dx11FsrBridge/D3D12ProxyFrameLatencyTest.cpp`、`Dx11FsrBridge/NgxDlssG.h` / `Dx11FsrBridge/NgxDlssG.cpp`（`set_mfg_config`、`set_background_suspended`、`suspend_common`、`dlssg_submission_allowed`、`on_swapchain_created`、`on_present_pre`、`on_present_post`、`on_render_submit_start`、`detach_on_process_exit`、`shutdown`）。
 
 ---
 
