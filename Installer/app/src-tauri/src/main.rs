@@ -34,6 +34,8 @@ pub struct AppState {
     busy: AtomicBool,
     cancel: AtomicBool,
     watch: AtomicBool,
+    // 2027-01-01（issue #54）：在线更新替换 exe 后记录新 exe 路径，「立即重启」优先拉起它
+    launch_exe: Mutex<Option<PathBuf>>,
 }
 
 fn send(app: &AppHandle, value: Value) {
@@ -70,6 +72,9 @@ fn post_state(app: &AppHandle) {
     // 没选游戏目录就没有「已安装」可言：包内可能残留上次的 fps_config.json。
     let have_game = !s.game_dir.trim().is_empty()
         && gamepath::find_game_exe(std::path::Path::new(&s.game_dir)).is_some();
+    let local_version = update::local_version();
+    let installer_version = update::installer_version();
+    let installer_outdated = update::installer_behind_package(&local_version, &installer_version);
     let components: Vec<Value> = pkg::CATALOG
         .iter()
         .map(|c| {
@@ -99,7 +104,9 @@ fn post_state(app: &AppHandle) {
             "logPath": paths::to_display(&paths::log_file()),
             "unlocking": launch::running(),
             "build": env!("GFSR_BUILD_DATE"),
-            "version": update::local_version(),
+            "version": local_version,
+            "installerVersion": installer_version,
+            "installerOutdated": installer_outdated,
             "backdrop": s.backdrop,
             "opacity": s.opacity,
             "packageVersion": paths::package_version(),
@@ -1535,13 +1542,30 @@ fn on_apply_update(app: &AppHandle) {
             .unwrap_or_else(|e| e.into_inner().clone());
         match update::apply(&mut settings_now, &report) {
             Ok(info) => {
+                // 2027-01-01（issue #54）：exe 已替换时记住新 exe 路径，供「立即重启」优先拉起它
+                if let Some(raw) = info.get("launchExe").and_then(Value::as_str) {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        let path = PathBuf::from(trimmed);
+                        if path.is_file() {
+                            if let Ok(mut guard) = st.launch_exe.lock() {
+                                *guard = Some(path);
+                            }
+                        }
+                    }
+                }
                 if !settings::save(&settings_now) {
                     let message = "更新已完成，但写入 settings.json 失败；请检查配置目录权限或磁盘空间".to_string();
                     log::write(&format!("[update] {message}"));
-                    send(
-                        &handle,
-                        json!({ "type": "update", "phase": "error", "message": message }),
-                    );
+                    // 配置保存失败时也要把 exe 已替换的信息透传给前端，切到「立即重启」
+                    let mut payload = json!({ "type": "update", "phase": "error", "message": message });
+                    if let Some(v) = info.get("exeUpdated") {
+                        payload["exeUpdated"] = v.clone();
+                    }
+                    if let Some(v) = info.get("launchExe") {
+                        payload["launchExe"] = v.clone();
+                    }
+                    send(&handle, payload);
                     st.busy.store(false, Ordering::SeqCst);
                     return;
                 }
@@ -1561,6 +1585,68 @@ fn on_apply_update(app: &AppHandle) {
         }
         st.busy.store(false, Ordering::SeqCst);
     });
+}
+
+/// 重启安装器以启用已替换的新 exe：拉起目标 exe 后退出当前进程。
+fn on_relaunch(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    if st.busy.swap(true, Ordering::SeqCst) {
+        send(
+            app,
+            json!({
+                "type": "update",
+                "phase": "error",
+                "message": "正在执行其他更新或写入任务，请稍后再试",
+                "exeUpdated": true,
+            }),
+        );
+        return;
+    }
+    // 优先用在线更新返回的新 exe 路径；缺失或文件不在时回退当前进程 exe
+    let saved = st.launch_exe.lock().ok().and_then(|guard| guard.clone());
+    let candidate = saved
+        .filter(|p| p.is_file())
+        .or_else(|| std::env::current_exe().ok().filter(|p| p.is_file()));
+    let exe = match candidate {
+        Some(path) if !update::is_staged_old_path(&path) => path,
+        _ => {
+            log::write("[update] 找不到可重启的安装器文件");
+            st.busy.store(false, Ordering::SeqCst);
+            send(
+                app,
+                json!({
+                    "type": "update",
+                    "phase": "error",
+                    "message": "找不到可重启的安装器文件，请手动关闭并重新打开安装器",
+                    "exeUpdated": true,
+                }),
+            );
+            return;
+        }
+    };
+    let work_dir = exe
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    match std::process::Command::new(&exe).current_dir(work_dir).spawn() {
+        Ok(_) => {
+            log::write(&format!("安装器正在重启以应用新版: {}", exe.display()));
+            app.exit(0);
+        }
+        Err(e) => {
+            log::write(&format!("[update] 重启安装器失败: {e}"));
+            st.busy.store(false, Ordering::SeqCst);
+            send(
+                app,
+                json!({
+                    "type": "update",
+                    "phase": "error",
+                    "message": "自动重启失败，请手动关闭并重新打开安装器",
+                    "exeUpdated": true,
+                }),
+            );
+        }
+    }
 }
 
 /// 用默认浏览器打开 http(s) 链接（只放行 http/https）。
@@ -1656,6 +1742,7 @@ fn bridge(window: WebviewWindow, app: AppHandle, msg: Value) {
         "fetchComponent" => on_fetch_component(&app, &msg),
         "checkUpdate" => on_check_update(&app),
         "applyUpdate" => on_apply_update(&app),
+        "relaunch" => on_relaunch(&app),
         "updateComponent" => on_update_component(&app, &msg),
         "openUrl" => on_open_url(msg["url"].as_str().unwrap_or_default()),
         "prefs" => on_prefs(&window, &app, &msg),
@@ -1792,10 +1879,16 @@ fn main() {
             busy: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
             watch: AtomicBool::new(false),
+            launch_exe: Mutex::new(std::env::current_exe().ok()),
         })
         .invoke_handler(tauri::generate_handler![bridge])
         .setup(|app| {
-            log::write("安装器启动");
+            // 2027-01-01（issue #54）：启动日志同时记录 exe 与包版本，便于区分半更新态
+            log::write(&format!(
+                "安装器启动 (exe={}, pkg={})",
+                update::display_version(&update::installer_version()),
+                update::display_version(&update::local_version())
+            ));
             let handle = app.handle().clone();
             if let Some(window) = app.get_webview_window("main") {
                 let initial = snapshot(&handle);
@@ -1826,6 +1919,9 @@ fn main() {
             // 一律不动 —— 那是「安装 / 保存」与「恢复默认设置」的事。
             let heal = handle.clone();
             std::thread::spawn(move || {
+                // 2027-01-01（issue #54）：在线更新替换 exe 后会在同目录留下 `.old`，
+                // 放到后台线程清理，不阻塞窗口显示；清理失败静默跳过。
+                update::cleanup_old_installer_files();
                 let s = snapshot(&heal);
                 let selected = pkg::with_mandatory(&s.selected);
                 let game_exe = gamepath::find_game_exe(Path::new(&s.game_dir));

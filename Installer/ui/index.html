@@ -2609,9 +2609,11 @@
   var upBar = upProgress.querySelector('span');
   var btnUpdateNow = $('#btn-update-now');
   var updateInfo = null;
+  var updateNeedsRestart = false;
 
   function updateReset(){
     updateInfo = null;
+    updateNeedsRestart = false;
     upState.className = 'upstate';
     upState.innerHTML = '正在查询 GitHub 最新版本…';
     upMsg.textContent = '';
@@ -2646,7 +2648,11 @@
         return;
       }
       if (info.newer){
-        upState.innerHTML = T('发现新版本 ', 'New version ') + '<b>' + esc(fmtVer(info.remote)) + '</b>' + T('（当前 ', ' (current ') + esc(fmtVer(info.local)) + T('）', ')');
+        if (info.installerOutdated && !info.pkgNewer){
+          upState.innerHTML = T('安装器版本落后（当前 ', 'Installer outdated (current ') + '<b>' + esc(fmtVer(info.exeVersion || '')) + '</b>' + T('，最新 ', ', latest ') + '<b>' + esc(fmtVer(info.remote)) + '</b>' + T('）', ')');
+        } else {
+          upState.innerHTML = T('发现新版本 ', 'New version ') + '<b>' + esc(fmtVer(info.remote)) + '</b>' + T('（当前 ', ' (current ') + esc(fmtVer(info.local)) + T('）', ')');
+        }
         btnUpdateNow.disabled = false;
       } else {
         upState.innerHTML = '<b>' + T('已是最新版本', 'Up to date') + '</b> · ' + esc(fmtVer(info.local));
@@ -2668,21 +2674,36 @@
       upProgress.className = 'upprogress on';
       upBar.style.transform = 'scaleX(1)';
       upState.className = 'upstate';
-      upState.innerHTML = T('已更新到 ', 'Updated to ') + '<b>' + esc(fmtVer(ver)) + '</b>';
       var tail = info2.switched && info2.switched.length ? T(' · 版本切到 ', ' · switched to ') + info2.switched.join(' / ') : '';
       var iniCount = info2.inis && info2.inis.length ? info2.inis.length : 0;
       upMsg.textContent = T('覆盖 ', 'Overwrote ') + (info2.files || 0) + T(' 个文件', ' file(s)') + (iniCount ? T('，回填 ', ', restored ') + iniCount + T(' 个 ini', ' ini file(s)') : '') + tail;
-      btnUpdateNow.disabled = true;
-      btnUpdateNow.textContent = '已是最新';
+      if (info2.exeUpdated){
+        updateNeedsRestart = true;
+        upState.innerHTML = T('已更新到 ', 'Updated to ') + '<b>' + esc(fmtVer(ver)) + '</b>' + T(' · 请重启安装器生效', ' · restart installer to apply');
+        btnUpdateNow.disabled = false;
+        btnUpdateNow.textContent = T('立即重启', 'Restart now');
+      } else {
+        updateNeedsRestart = false;
+        upState.innerHTML = T('已更新到 ', 'Updated to ') + '<b>' + esc(fmtVer(ver)) + '</b>';
+        btnUpdateNow.disabled = true;
+        btnUpdateNow.textContent = '已是最新';
+      }
       host.send({type:'init'});
       return;
     }
     if (msg.phase === 'error'){
       state.updateBusy = false;
-      upProgress.className = 'upprogress';
       upState.className = 'upstate bad';
       upState.innerHTML = msg.message || '更新失败';
-      btnUpdateNow.disabled = !(updateInfo && updateInfo.newer);
+      if (msg.exeUpdated){
+        updateNeedsRestart = true;
+        upProgress.className = 'upprogress on';
+        btnUpdateNow.disabled = false;
+        btnUpdateNow.textContent = T('立即重启', 'Restart now');
+      } else {
+        upProgress.className = 'upprogress';
+        btnUpdateNow.disabled = !(updateInfo && updateInfo.newer);
+      }
     }
   }
 
@@ -2728,6 +2749,11 @@
     }
   }
   $('#btn-update-now').addEventListener('click', function(){
+    if (updateNeedsRestart){
+      btnUpdateNow.disabled = true;
+      host.send({type:'relaunch'});
+      return;
+    }
     if (state.updateBusy) return;
     state.updateBusy = true;
     upProgress.className = 'upprogress on anon';
@@ -3017,7 +3043,12 @@ $('#warnscrim').addEventListener('click', function(){ closeWarn(false, false); }
       var rawPkgVer = msg.packageVersion || (msg.version && msg.version !== '未知' ? msg.version : '');
       var pkgVer = fmtVer(rawPkgVer);
       $('#pkgversion').textContent = pkgVer || '未知版本';
-      $('#installerversion').textContent = pkgVer ? pkgVer + '（跟随插件包）' : '未知版本';
+      var instVer = fmtVer(msg.installerVersion || '');
+      if (instVer){
+        $('#installerversion').textContent = msg.installerOutdated ? instVer + '（落后于插件包，请更新）' : instVer;
+      } else {
+        $('#installerversion').textContent = pkgVer ? pkgVer + '（跟随插件包）' : '未知版本';
+      }
       buildVersions(msg);
       buildUnlocker(msg.unlocker);
       state.modsDir = msg.modsDir || '';
@@ -3401,6 +3432,11 @@ $('#warnscrim').addEventListener('click', function(){ closeWarn(false, false); }
     'payload 里放多份组件目录时，可以在这里切换当前使用的版本；切换会立刻写进解帧工具的注入链。':'With several component folders in the payload you can switch here; the injection chain is rewritten immediately.',
     '正在查询 GitHub 最新版本…':'Checking GitHub for the latest version…',
     '立即更新':'Update now', '已是最新':'Up to date', '正在更新…':'Updating…', '更新失败':'Update failed',
+    '立即重启':'Restart now', '落后于插件包，请更新':'behind package, update required',
+    '请重启安装器生效':'restart installer to apply',
+    '找不到可重启的安装器文件，请手动关闭并重新打开安装器':'Installer file not found for restart — please close and reopen the installer manually',
+    '自动重启失败，请手动关闭并重新打开安装器':'Automatic restart failed — please close and reopen the installer manually',
+    '正在执行其他更新或写入任务，请稍后再试':'Another update or write task is in progress — try again later',
     '手动更新':'Manual update', '国内网盘镜像，蓝奏云密码 549a。下载后解压覆盖到安装器目录即可。':'Mainland mirrors — Lanzou password 549a. Unzip over the installer folder.',
     '扫描到的安装位置':'Found installs', '没有自动找到，手动选择':'Not found automatically — choose manually',
     '浏览…':'Browse…', '正在准备下载…':'Preparing download…', '正在下载…':'Downloading…',
@@ -3455,6 +3491,12 @@ $('#warnscrim').addEventListener('click', function(){ closeWarn(false, false); }
     [/^(\d+(?:\.\d+)?) (KB|MB|GB|B) · (.*)$/, '$1 $2 · $3'],
     [/^(\d+(?:\.\d+)?) (KB|MB|GB|B) · (.*) · (\d+) 个文件$/, '$1 $2 · $3 · $4 files'],
     [/^发现新版本 v(.*)（当前 v(.*)）$/, 'New version v$1 (current v$2)'],
+    [/^v(.*)（落后于插件包，请更新）$/, 'v$1 (behind package, update required)'],
+    [/^安装器版本落后（当前 v(.*)，最新 v(.*)）$/, 'Installer outdated (current v$1, latest v$2)'],
+    [/^安装器版本落后（当前$/, 'Installer outdated (current'],
+    [/^，最新$/, ', latest'],
+    [/^已更新到 v(.*) · 请重启安装器生效$/, 'Updated to v$1 · restart installer to apply'],
+    [/^· 请重启安装器生效$/, '· restart installer to apply'],
     [/^已是最新版本 · v(.*)$/, 'Up to date · v$1'],
     [/^已是最新版本 (.+)，无需下载$/, 'Already up to date: $1 — no download needed'],
     [/^默认 · (.*)$/, 'Default · $1'],

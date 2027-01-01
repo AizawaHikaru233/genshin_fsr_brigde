@@ -52,7 +52,7 @@ CDP 驱动脚本在 `..\tools\wv.mjs`（`eval` / `shot` / `press` / `targets`）
 
 | 路径 | 作用 |
 | --- | --- |
-| `src-tauri\src\main.rs` | 前后端协议：`init/scan/pickFolder/save/install/launch/stop/window/openPath/appearance/switchVersion/modsDir/pickMods/pickCustomDll/removeCustomDll/restoreDefaults/fetchComponent/openLog/bundleLogs/checkUpdate/applyUpdate/openUrl/setShortcut` |
+| `src-tauri\src\main.rs` | 前后端协议：`init/scan/pickFolder/save/install/launch/stop/window/openPath/appearance/switchVersion/modsDir/pickMods/pickCustomDll/removeCustomDll/restoreDefaults/fetchComponent/openLog/bundleLogs/checkUpdate/applyUpdate/relaunch/openUrl/setShortcut` |
 | `src-tauri\src\pkg.rs` | 组件清单、payload 内路径、必装项补全、注入链顺序、版本目录扫描 |
 | `src-tauri\src\install.rs` | 各组件 ini 写入（Bridge / OptiScaler / ReShade）+ 刷新 `fps_config.json` |
 | `src-tauri\src\launch.rs` | 在 `payload\FpsUnlocker` 原地拉起 `unlockfps_nc.exe`、读写 `fps_config.json` |
@@ -61,7 +61,7 @@ CDP 驱动脚本在 `..\tools\wv.mjs`（`eval` / `shot` / `press` / `targets`）
 | `src-tauri\src\gamepath.rs` | 注册表 + 常见目录扫描、目录校验 |
 | `src-tauri\src\backdrop.rs` | Mica / 亚克力 / 纯色窗口材质 |
 | `src-tauri\src\fetch.rs` | 系统代理、镜像测速、下载、7z/zip 解压、从 Releases 补缺件 |
-| `src-tauri\src\update.rs` | 插件包自更新：查版本、下整包、备份/回填 ini、切版本目录 |
+| `src-tauri\src\update.rs` | 插件包自更新：查版本、下整包、备份/回填 ini、切版本目录、替换安装器 exe 并清理 `.old` 残留 |
 | `src-tauri\src\logs.rs` | 组件日志清单与打包 |
 | `src-tauri\src\shortcut.rs` | 桌面快捷方式：读 User Shell Folders、经 WScript.Shell 建/删/读目标，只动自己建的那个 |
 | `src-tauri\capabilities\default.json` | 主窗口权限（缺了它前端收不到事件） |
@@ -211,21 +211,32 @@ Windows 的 `curl.exe` 并不保证存在（本机 `System32` 里就没有）。
 
 ## 检查更新（插件包自更新）
 
-关于页「插件包」一行显示 `Package-Version.txt` 的版本，按钮「检查更新」弹窗：
+关于页显示安装器 exe 自身版本（`installerVersion`）与落后标记（`installerOutdated`：包版本比 exe 新时提示
+「落后于插件包，请更新」）；「插件包」一行显示 `Package-Version.txt` 的版本，按钮「检查更新」弹窗：
 
-- 第一行：查 GitHub Releases 的最新 tag，比本地版本（数字段逐位比较，`v2.3.1` 与 `2.3.1` 视为相同）。
-  有新版才启用「立即更新」。
+- 第一行：查 GitHub Releases 的最新 tag，与本地包版本和安装器 exe 版本比较（数字段逐位比较，
+  `v2.3.1` 与 `2.3.1` 视为相同；`pkgNewer` / `exeNewer` / `newer` / `installerOutdated` 随 `checkUpdate` 下发）。
+  任一落后才启用「立即更新」；只有安装器 exe 落后时提示「安装器版本落后（当前 …，最新 …）」。
 - 「立即更新」：下载整包（`.7z` 优先于 `.zip`）→ 解压 → 找到 `payload` → **先把正在用的 ini
   备份到临时目录**（游戏目录 `ReShade.ini`/`ReShadePreset.ini`、当前 Bridge 版本目录
   `Dx11FsrBridge.ini`、当前 OptiScaler 目录 `OptiScaler.ini`、`payload\TextureLoader\TextureLoader.ini`）
-  → 覆盖 `payload\` 与根文件（`Package-Version.txt`/`upstream-versions.json`/`README.md`/`Feedback.txt`/`license\`，
-  不覆盖正在运行的安装器 exe）→ 把 `bridgeDir`/`optiDir` 切到新包里版本号最大的目录 → 回填备份的 ini
-  → 再跑一次 `install::apply` 重算托管键与注入链。
+  → 覆盖 `payload\`；在发布包目录（根目录有 `Package-Version.txt`）里再覆盖根文件
+  （`Package-Version.txt`/`upstream-versions.json`/`README.md`/`Feedback.txt`/`license\`）与安装器 exe
+  （运行中的自身先改名成同目录 `.old` 再写入新 exe，失败由回滚账本恢复；非运行中的 exe 直接覆盖；
+  开发目录缺 `Package-Version.txt` 时跳过根元数据与 exe；新包根目录带 `Package-Version.txt` 却缺
+  `GenshinFSRBridgeInstaller.exe` 直接报错并回滚）→ 把 `bridgeDir`/`optiDir` 切到新包里版本号最大的
+  目录 → 回填备份的 ini → 再跑一次 `install::apply` 重算托管键与注入链。
+- 替换了安装器 exe 时，`applyUpdate` 的 `done` 携带 `exeUpdated:true` 与 `launchExe`，弹窗提示
+  「已更新到 … · 请重启安装器生效」并把按钮切为「立即重启」；点它发 `relaunch` 启动新 exe 并退出当前进程
+  （失败时解除繁忙标记并提示手动重新打开，按钮仍可重试）。
+- 上次更新遗留的旧 `.old` 文件由下次启动的后台线程清理（日志 `[update] 已清理旧版安装器残留: <name>`）。
 - 第二行「手动更新」：GitHub Releases、蓝奏云【CN】、夸克网盘【CN】三个按钮用默认浏览器打开
   （协议 `openUrl`，只放行 http/https）。
 
-协议：`checkUpdate`（回 `{type:"update", phase:"checking"|"checked", info}`）、
-`applyUpdate`（回 `phase:"working"` 带 `message` 进度，结束 `phase:"done"|"error"`）、`openUrl`（字段 `url`）。
+协议：`checkUpdate`（回 `{type:"update", phase:"checking"|"checked", info}`，`info` 含
+`local`/`exeVersion`/`remote`/`newer`/`pkgNewer`/`exeNewer`/`installerOutdated`/`asset`）、
+`applyUpdate`（回 `phase:"working"` 带 `message` 进度，结束 `phase:"done"` 带 `info`（含 `exeUpdated`/`launchExe`）
+或 `phase:"error"`）、`relaunch`、`openUrl`（字段 `url`）。
 查询与下载都走系统代理和加速线路，见上一节。更新不可中途取消，界面在写入期间不允许关闭弹窗。
 
 ## 语言与主题
