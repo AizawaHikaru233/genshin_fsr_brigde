@@ -288,7 +288,7 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 **已合入修复**
 
-- `8d45d02`（延迟同步 Present 跨 API 围栏等待）：消除 `present_sync` 队首 `Wait(next_v_post)` 对下一帧前段 3D 渲染批次的串行阻塞。`mode=sync` 将 `Wait(v2)` 延后至下一帧 `on_midframe_before_backbuffer_write`；`mode=streamline` 将 `Wait(next_v_post)` 延后至下一帧 `ffx::dispatch()` 前消费；纯逻辑策略 `decide_sync_post_wait` 覆盖三种模式并配单测，延后/兜底 `Wait` 失败时统一回落有界等待并限频记录 Release 日志。
+- `8d45d02` 曾将 `mode=streamline` 的 `Wait(next_v_post)` 延后至下一帧超分派发前。针对同点位测得的帧率下降，`2715021` 调整了 `decide_sync_post_wait`。DLSS-G 和 XeFG 在 `Present()` 返回、`Signal(next_v_post)` 成功且围栏尚未完成时立即向 D3D11 提交等待。`mode=sync` 和 `ffx_fg` 保留原有的 `v2` 延后等待条件，1×1 交换链仍仅建链。
 - `dd3ebae`（1×1 离屏 D3D11 帧边界 `Present()`）：在 `SwapChainProxy::init()` 锁外为 `mode=sync` 与 `mode=streamline`（排除 `ffx_fg`）创建 1×1 隐藏窗口 `DISCARD` BitBlt 占位 D3D11 交换链（`BufferCount=1`、`Scaling=DXGI_SCALING_STRETCH`、`AlphaMode=DXGI_ALPHA_MODE_IGNORE`、`Flags=0`，不调用 `ShowWindow` 与 `slUpgradeInterface`，失败 fail-open），每帧 `Signal(v1)` 后、`Flush()` 前调用一次非阻塞 `Present(0, DXGI_PRESENT_DO_NOT_WAIT)`，补齐驱动重命名池回收所需的 D3D11 帧边界。致命错误立即停用；析构先于 D3D11 设备释放交换链、锁外按同线程销毁窗口，退出路径仅 `Detach`。
 
 **验证结果（E1 + E2）**
@@ -301,6 +301,7 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 **剩余待验项**
 
+- 2027-01-01 短时前台复测（RTX 4070 SUPER，4K 输出，2×）中，DLSS-G 4K DLAA 延后等待时按实例帧计数折算约 125.6 FPS，立即等待时约 132.7 FPS，浮窗均值 133 FPS。XeFG CUDA（1080p 输入）按连续 180 帧状态日志间隔折算，v3.1.0 约 182.9–183.0 FPS，`2715021` 约 186.5–186.7 FPS。两端均正常退出。折算值假设每个真实帧对应两帧输出，未逐帧测量实际呈现。DLSS-G 对照窗口含菜单操作，XeFG 跨版本对照包含其他改动，等待时机的独立收益仍待复测。
 - 长时间切后台（如 10 分钟）→ 切回 → 传送的长时回归（`NOT VERIFIED`）。
 - `FbFrameGenBackend=xefg` 回归：确认无 `ngx_dlssg background_suspend`，允许代理输出 `streamline_bg`（`NOT VERIFIED`）。
 - `ffx_fg` 路径当前有意未纳入 1×1 占位 `Present()`；若后续在 FFX FG 下观测到同类 D3D11 驱动池退化再单独评估。
