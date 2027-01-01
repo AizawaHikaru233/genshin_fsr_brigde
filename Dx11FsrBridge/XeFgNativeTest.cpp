@@ -941,13 +941,14 @@ void test_eval_barrier_plan()
     auto *const mvecs = reinterpret_cast<ID3D12Resource *>(static_cast<std::uintptr_t>(0x4000u));
     auto *const hud = reinterpret_cast<ID3D12Resource *>(static_cast<std::uintptr_t>(0x5000u));
 
-    // 1) 首子帧且全部处于 COMMON（零拷贝/快照拷贝/状态桥接标准路径）-> 5 条屏障
+    // 1) 首子帧且全部处于 COMMON（零拷贝/快照拷贝/状态桥接标准路径）-> 5 条屏障且无冲突
     {
         const EvalBarrierPlan p = build_eval_barriers(
             true, bb, out,
             depth, D3D12_RESOURCE_STATE_COMMON,
             mvecs, D3D12_RESOURCE_STATE_COMMON,
             hud, D3D12_RESOURCE_STATE_COMMON);
+        CHECK(!p.has_state_conflict);
         CHECK(p.count == 5u);
         CHECK(p.items[0].res == bb && p.items[0].before == D3D12_RESOURCE_STATE_COMMON &&
               p.items[0].after == kXeFgEvalBackbufferState);
@@ -961,13 +962,14 @@ void test_eval_barrier_plan()
               p.items[4].after == kXeFgEvalInputState);
     }
 
-    // 2) 首子帧无 HUDLess -> 4 条屏障
+    // 2) 首子帧无 HUDLess -> 4 条屏障且无冲突
     {
         const EvalBarrierPlan p = build_eval_barriers(
             true, bb, out,
             depth, D3D12_RESOURCE_STATE_COMMON,
             mvecs, D3D12_RESOURCE_STATE_COMMON,
             nullptr, D3D12_RESOURCE_STATE_COMMON);
+        CHECK(!p.has_state_conflict);
         CHECK(p.count == 4u);
     }
 
@@ -978,9 +980,12 @@ void test_eval_barrier_plan()
             depth, D3D12_RESOURCE_STATE_COMMON,
             mvecs, D3D12_RESOURCE_STATE_COMMON,
             hud, D3D12_RESOURCE_STATE_COMMON);
+        CHECK(!p.has_state_conflict);
         CHECK(p.count == 2u);
-        CHECK(p.items[0].res == bb && p.items[0].after == kXeFgEvalBackbufferState);
-        CHECK(p.items[1].res == out && p.items[1].after == kXeFgEvalOutputState);
+        CHECK(p.items[0].res == bb && p.items[0].before == D3D12_RESOURCE_STATE_COMMON &&
+              p.items[0].after == kXeFgEvalBackbufferState);
+        CHECK(p.items[1].res == out && p.items[1].before == D3D12_RESOURCE_STATE_COMMON &&
+              p.items[1].after == kXeFgEvalOutputState);
     }
 
     // 4) 输入已处于 COPY_DEST 时跳过冗余屏障，非 COMMON 输入直转至 COPY_DEST
@@ -990,24 +995,73 @@ void test_eval_barrier_plan()
             depth, D3D12_RESOURCE_STATE_COPY_DEST,
             mvecs, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             hud, D3D12_RESOURCE_STATE_COPY_DEST);
+        CHECK(!p.has_state_conflict);
         CHECK(p.count == 3u);
+        CHECK(p.items[0].res == bb && p.items[0].after == kXeFgEvalBackbufferState);
+        CHECK(p.items[1].res == out && p.items[1].after == kXeFgEvalOutputState);
         CHECK(p.items[2].res == mvecs &&
               p.items[2].before == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE &&
-              p.items[2].after == D3D12_RESOURCE_STATE_COPY_DEST);
+              p.items[2].after == kXeFgEvalInputState);
     }
 
-    // 5) 指针别名去重（mvecs==depth 且 hud==bb）不产生重复冲突屏障
+    // 5a) 同目标状态指针别名去重（mvecs == depth，均要求 COPY_DEST）：合法去重且无冲突
     {
         const EvalBarrierPlan p = build_eval_barriers(
             true, bb, out,
             depth, D3D12_RESOURCE_STATE_COMMON,
-            depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            bb, D3D12_RESOURCE_STATE_COMMON);
-        CHECK(p.count == 3u);
-        CHECK(p.items[0].res == bb && p.items[0].after == kXeFgEvalBackbufferState);
-        CHECK(p.items[1].res == out && p.items[1].after == kXeFgEvalOutputState);
+            depth, D3D12_RESOURCE_STATE_COMMON,
+            hud, D3D12_RESOURCE_STATE_COMMON);
+        CHECK(!p.has_state_conflict);
+        CHECK(p.count == 4u);
+        CHECK(p.items[0].res == bb && p.items[0].before == D3D12_RESOURCE_STATE_COMMON &&
+              p.items[0].after == kXeFgEvalBackbufferState);
+        CHECK(p.items[1].res == out && p.items[1].before == D3D12_RESOURCE_STATE_COMMON &&
+              p.items[1].after == kXeFgEvalOutputState);
         CHECK(p.items[2].res == depth && p.items[2].before == D3D12_RESOURCE_STATE_COMMON &&
               p.items[2].after == kXeFgEvalInputState);
+        CHECK(p.items[3].res == hud && p.items[3].before == D3D12_RESOURCE_STATE_COMMON &&
+              p.items[3].after == kXeFgEvalInputState);
+    }
+
+    // 5b) 跨目标状态别名冲突（hud == bb 要求 COPY_DEST vs NON_PIXEL_SHADER_RESOURCE）：
+    //     build_eval_barriers 显式报告 has_state_conflict，且先到者 Backbuffer 胜出
+    {
+        const EvalBarrierPlan p = build_eval_barriers(
+            true, bb, out,
+            depth, D3D12_RESOURCE_STATE_COMMON,
+            mvecs, D3D12_RESOURCE_STATE_COMMON,
+            bb, D3D12_RESOURCE_STATE_COMMON);
+        CHECK(p.has_state_conflict);
+        CHECK(p.count == 4u);
+        CHECK(p.items[0].res == bb && p.items[0].before == D3D12_RESOURCE_STATE_COMMON &&
+              p.items[0].after == kXeFgEvalBackbufferState);
+        CHECK(p.items[1].res == out && p.items[1].after == kXeFgEvalOutputState);
+        CHECK(p.items[2].res == depth && p.items[2].after == kXeFgEvalInputState);
+        CHECK(p.items[3].res == mvecs && p.items[3].after == kXeFgEvalInputState);
+    }
+
+    // 5c) sanitize_eval_hudless 拦截与 Backbuffer / OutputInterpolated 冲突的 HUDLess（跳过标签），
+    //     独立资源及与 Depth/MVecs 同状态资源放行；跳过冲突 HUDLess 后 build_eval_barriers 无冲突
+    {
+        ID3D12Resource *const outputs[2] = { out, nullptr };
+        CHECK(sanitize_eval_hudless(hud, bb, outputs, 2u) == hud);
+        CHECK(sanitize_eval_hudless(depth, bb, outputs, 2u) == depth);
+        CHECK(sanitize_eval_hudless(bb, bb, outputs, 2u) == nullptr);
+        CHECK(sanitize_eval_hudless(out, bb, outputs, 2u) == nullptr);
+        CHECK(sanitize_eval_hudless(nullptr, bb, outputs, 2u) == nullptr);
+
+        ID3D12Resource *const safe_hud = sanitize_eval_hudless(bb, bb, outputs, 2u);
+        const EvalBarrierPlan p = build_eval_barriers(
+            true, bb, out,
+            depth, D3D12_RESOURCE_STATE_COMMON,
+            mvecs, D3D12_RESOURCE_STATE_COMMON,
+            safe_hud, D3D12_RESOURCE_STATE_COMMON);
+        CHECK(!p.has_state_conflict);
+        CHECK(p.count == 4u);
+        CHECK(p.items[0].res == bb && p.items[0].after == kXeFgEvalBackbufferState);
+        CHECK(p.items[1].res == out && p.items[1].after == kXeFgEvalOutputState);
+        CHECK(p.items[2].res == depth && p.items[2].after == kXeFgEvalInputState);
+        CHECK(p.items[3].res == mvecs && p.items[3].after == kXeFgEvalInputState);
     }
 }
 

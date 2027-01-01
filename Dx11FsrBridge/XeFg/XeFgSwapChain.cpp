@@ -2910,6 +2910,7 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
             return D3D12_RESOURCE_STATE_COMMON;
         return static_cast<D3D12_RESOURCE_STATES>(raw_state);
     };
+    eval_hudless_res = sanitize_eval_hudless(eval_hudless_res, cur_bb, slot.interp_out, N);
     const D3D12_RESOURCE_STATES eval_depth_state = resolve_eval_input_state(snap.depth.state);
     const D3D12_RESOURCE_STATES eval_mvecs_state = resolve_eval_input_state(snap.mvecs.state);
     const D3D12_RESOURCE_STATES eval_hudless_state =
@@ -2962,7 +2963,7 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
     }
     set_motion_params(m_eval_params, snap.mvecs.extent, mvecs_desc, snap.has_constants,
                       c.mvec_scale_x, c.mvec_scale_y);
-    if (hudless_res && is_valid_subrect(snap.hudless.extent, hudless_desc.Width, hudless_desc.Height))
+    if (eval_hudless_res && is_valid_subrect(snap.hudless.extent, hudless_desc.Width, hudless_desc.Height))
     {
         XEFG_NGX_SET_FAST(m_eval_params, "DLSSG.HUDLessSubrectBaseX", snap.hudless.extent.left);
         XEFG_NGX_SET_FAST(m_eval_params, "DLSSG.HUDLessSubrectBaseY", snap.hudless.extent.top);

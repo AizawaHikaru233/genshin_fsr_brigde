@@ -557,9 +557,35 @@ struct EvalBarrierPlan
 {
     EvalBarrierPair items[5] {};
     std::uint32_t count = 0u;
+    bool has_state_conflict = false;
 };
 
-// 规划单次 EvaluateFeature 命令列表内成对的进入/退出状态屏障（自动指针去重、跳过 before==after）。
+// 当可选的 HUDLess 与目标状态不同的 Backbuffer (NON_PIXEL_SHADER_RESOURCE) 或
+// OutputInterpolated (UNORDERED_ACCESS) 发生指针别名冲突时，跳过 HUDLess 标签以避免
+// 上游按 COPY_DEST 读取时出现 D3D12 状态失配（与 Depth/MVecs 同为 COPY_DEST 则不冲突）。
+inline ID3D12Resource *sanitize_eval_hudless(
+    ID3D12Resource *hudless,
+    ID3D12Resource *backbuffer,
+    ID3D12Resource *const *outputs,
+    std::uint32_t output_count) noexcept
+{
+    if (!hudless)
+        return nullptr;
+    if (hudless == backbuffer)
+        return nullptr;
+    if (outputs)
+    {
+        for (std::uint32_t i = 0u; i < output_count; ++i)
+        {
+            if (hudless == outputs[i])
+                return nullptr;
+        }
+    }
+    return hudless;
+}
+
+// 规划单次 EvaluateFeature 命令列表内成对的进入/退出状态屏障（自动同状态指针去重、跳过 before==after；
+// 若同一指针被要求转换到不同目标状态，保留先到者并置位 has_state_conflict 供调用方/测试显式观测）。
 // 仅首子帧（is_first_subframe==true，即 MultiFrameIndex==1）会由上游读取 Depth/MVecs/HUDLess。
 inline EvalBarrierPlan build_eval_barriers(
     bool is_first_subframe,
@@ -571,6 +597,7 @@ inline EvalBarrierPlan build_eval_barriers(
 {
     EvalBarrierPlan plan {};
     ID3D12Resource *seen[5] {};
+    D3D12_RESOURCE_STATES seen_after[5] {};
     std::uint32_t seen_count = 0u;
 
     auto add = [&](ID3D12Resource *res, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) noexcept
@@ -580,10 +607,18 @@ inline EvalBarrierPlan build_eval_barriers(
         for (std::uint32_t k = 0; k < seen_count; ++k)
         {
             if (seen[k] == res)
+            {
+                if (seen_after[k] != after)
+                    plan.has_state_conflict = true;
                 return;
+            }
         }
         if (seen_count < 5u)
-            seen[seen_count++] = res;
+        {
+            seen[seen_count] = res;
+            seen_after[seen_count] = after;
+            ++seen_count;
+        }
         if (before != after && plan.count < 5u)
             plan.items[plan.count++] = { res, before, after };
     };
