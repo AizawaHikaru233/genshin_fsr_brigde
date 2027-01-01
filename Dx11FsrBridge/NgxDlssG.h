@@ -1787,6 +1787,22 @@ inline DilateBoundary3aStats dilate_mv_nearest_3b_cpu(
 inline constexpr float kDilate3cDefaultVelDeadzonePx = 2.0f;
 inline constexpr float kDilate3cDefaultVelHalfScale = 0.5f;
 
+// 2027-01-01（DLSS-G 3c 固定半径特化）：
+// 为什么 r=1..8 独立 8 槽缓存：RTX 4070 SUPER 离线基准实测三档分辨率（4K/1440p/1080p）
+// 26 项净收益、逐位 0 diff；r>8 保持原 kDilateMvVel3cHlsl 直采分支，不进入特化表。
+inline constexpr std::uint32_t kDilate3cSpecMaxRadius = 8u;
+
+inline std::uint32_t dilate_3c_spec_slot_index(std::uint32_t radius) noexcept
+{
+    return (radius >= 1u && radius <= kDilate3cSpecMaxRadius) ? (radius - 1u)
+                                                              : kDilate3cSpecMaxRadius;
+}
+
+inline std::uint32_t dilate_3c_spec_span(std::uint32_t radius) noexcept
+{
+    return (radius >= 1u && radius <= kDilate3cSpecMaxRadius) ? (10u + 2u * radius) : 0u;
+}
+
 // 2026-12-29（§43 3c）：将显示像素保护宽度换算为单轴输入像素半径。
 // 入参口径：调用方通常传入 <=0 或 >=1 的整数显示像素宽度（max(1, ceil(eff_half_scale * v))）；
 // 若传入 (0, 1) 或小数宽度，按最小 1 显示像素 / std::ceil 向上取整兜底。

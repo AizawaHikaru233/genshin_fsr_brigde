@@ -699,6 +699,11 @@ DilateRawSrvSlot g_dilate_raw_motion_srvs[4];
 std::uint64_t g_dilate_raw_tick = 0;
 bool g_dilate_3a_hlsl_compile_failed = false; // 进程级，不因设备切换复位
 bool g_dilate_3a_dev_failed = false;          // 设备级，随设备切换/缓存失效复位
+// 2027-01-01（DLSS-G 3c 固定半径特化）：r=1..8 八槽缓存与逐槽熔断，全受既有 g_flip_mutex 保护（不新增锁）。
+// 证据：RTX 4070 SUPER 离线三档分辨率（4K/1440p/1080p）× 6 场景 26 项全净收益、逐位 0 diff。
+ComPtr<ID3D11ComputeShader> g_dilate_mv_3c_spec_cs[kDilate3cSpecMaxRadius];
+bool g_dilate_3c_spec_compile_failed[kDilate3cSpecMaxRadius] {}; // 进程级，不因设备切换复位
+bool g_dilate_3c_spec_dev_failed[kDilate3cSpecMaxRadius] {};     // 设备级，随设备切换/缓存失效复位
 
 // 2026-12-23（DLSS-G 无深度半透明布料/丝带前景深度补全，方向 A）：
 // 复用的既有 g_flip_mutex 保护（不新增锁，锁纪律同上）。
@@ -3154,14 +3159,15 @@ enum class CsCompileResult
 };
 
 CsCompileResult compile_cs_hlsl(ID3D11Device *dev, const char *hlsl, std::size_t hlsl_len,
-                                const char *source_name, ComPtr<ID3D11ComputeShader> &out)
+                                const char *source_name, ComPtr<ID3D11ComputeShader> &out,
+                                const D3D_SHADER_MACRO *defines = nullptr)
 {
     out.Reset();
     if (dev == nullptr || hlsl == nullptr || hlsl_len == 0)
         return CsCompileResult::CompileFailed;
     ComPtr<ID3DBlob> code;
     ComPtr<ID3DBlob> err;
-    const HRESULT hr = D3DCompile(hlsl, hlsl_len, source_name, nullptr, nullptr,
+    const HRESULT hr = D3DCompile(hlsl, hlsl_len, source_name, defines, nullptr,
                                   "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
                                   code.ReleaseAndGetAddressOf(),
                                   err.ReleaseAndGetAddressOf());
@@ -3558,6 +3564,7 @@ struct DilateMvCacheDetached
     ComPtr<ID3D11UnorderedAccessView> scratch_uav;
     ComPtr<ID3D11ComputeShader> cs_3a;
     ComPtr<ID3D11Buffer> cb_3a;
+    ComPtr<ID3D11ComputeShader> cs_3c_spec[kDilate3cSpecMaxRadius];
     ComPtr<ID3D11Texture2D> raw_motion_tex[4];
     ComPtr<ID3D11ShaderResourceView> raw_motion_srv[4];
 
@@ -3579,6 +3586,8 @@ struct DilateMvCacheDetached
         (void)scratch_uav.Detach();
         (void)cs_3a.Detach();
         (void)cb_3a.Detach();
+        for (std::uint32_t i = 0u; i < kDilate3cSpecMaxRadius; ++i)
+            (void)cs_3c_spec[i].Detach();
         for (int i = 0; i < 4; ++i)
         {
             (void)raw_motion_tex[i].Detach();
@@ -3607,6 +3616,8 @@ void detach_dilate_mv_cache_locked(DilateMvCacheDetached &out) noexcept
     g_dilate_scratch_h = 0;
     out.cs_3a.Attach(g_dilate_mv_3a_cs.Detach());
     out.cb_3a.Attach(g_dilate_mv_3a_cb.Detach());
+    for (std::uint32_t i = 0u; i < kDilate3cSpecMaxRadius; ++i)
+        out.cs_3c_spec[i].Attach(g_dilate_mv_3c_spec_cs[i].Detach());
     for (int i = 0; i < 4; ++i)
     {
         out.raw_motion_tex[i].Attach(g_dilate_raw_motion_srvs[i].tex.Detach());
@@ -4204,6 +4215,14 @@ void latch_dilate_3a_dev_failed(ID3D11Device *dev) noexcept
         g_dilate_3a_dev_failed = true;
 }
 
+// 2027-01-01（DLSS-G 3c 固定半径特化）：设备切换/缓存失效时复位 8 槽设备级失败标志。
+// 调用方已持非递归 g_flip_mutex；本函数严禁再加锁，避免自死锁。
+void reset_dilate_3c_spec_dev_failed_locked() noexcept
+{
+    for (std::uint32_t i = 0u; i < kDilate3cSpecMaxRadius; ++i)
+        g_dilate_3c_spec_dev_failed[i] = false;
+}
+
 // 2026-12-29（§43 3a）：3a 与旧两遍共用的输入 SRV / scratch 纹理集合，熔断完全隔离。
 struct DilateSharedResources
 {
@@ -4647,6 +4666,7 @@ bool dispatch_dilate_mv_vel_3c(ID3D11DeviceContext *ctx, ID3D11Device *dev,
         ComPtr<ID3D11ShaderResourceView> local_raw_motion_srv;
         ComPtr<ID3D11ComputeShader> new_cs;
         ComPtr<ID3D11Buffer> new_cb;
+        ComPtr<ID3D11ComputeShader> ready_cs;
         DilateSharedResources shared;
 
         ~Dilate3aLocals() noexcept
@@ -4658,10 +4678,13 @@ bool dispatch_dilate_mv_vel_3c(ID3D11DeviceContext *ctx, ID3D11Device *dev,
                 (void)local_raw_motion_srv.Detach();
                 (void)new_cs.Detach();
                 (void)new_cb.Detach();
+                (void)ready_cs.Detach();
             }
         }
     } locals;
 
+    bool used_spec = false;
+    bool need_spec_compile = false;
     {
         std::lock_guard<std::mutex> lock(g_flip_mutex);
         if (g_exiting.load(std::memory_order_acquire))
@@ -4672,12 +4695,96 @@ bool dispatch_dilate_mv_vel_3c(ID3D11DeviceContext *ctx, ID3D11Device *dev,
             return false;
         if (g_dilate_3a_hlsl_compile_failed || g_dilate_3a_dev_failed)
             return false;
-        locals.local_cs = g_dilate_mv_3a_cs;
+        // 2027-01-01（DLSS-G 3c 固定半径特化）：锁内仅查 1..8 槽缓存/失败标志，编译严禁持锁。
+        // 锁内只允许对空 ComPtr 做 AddRef；非空 locals.local_cs 的覆盖与旧引用 Release 必须留在锁外。
+        if (radius >= 1u && radius <= kDilate3cSpecMaxRadius)
+        {
+            const std::uint32_t spec_slot = dilate_3c_spec_slot_index(radius);
+            if (spec_slot < kDilate3cSpecMaxRadius &&
+                !g_dilate_3c_spec_compile_failed[spec_slot] &&
+                !g_dilate_3c_spec_dev_failed[spec_slot])
+            {
+                if (g_dilate_mv_3c_spec_cs[spec_slot])
+                {
+                    locals.local_cs = g_dilate_mv_3c_spec_cs[spec_slot];
+                    used_spec = true;
+                }
+                else
+                {
+                    need_spec_compile = true;
+                }
+            }
+        }
+        if (!locals.local_cs)
+            locals.local_cs = g_dilate_mv_3a_cs;
         locals.local_cb = g_dilate_mv_3a_cb;
     }
 
     if (!ensure_dilate_raw_motion_srv(dev, raw_motion, w, h, locals.local_raw_motion_srv))
         return false;
+
+    if (need_spec_compile)
+    {
+        const std::uint32_t spec_slot = dilate_3c_spec_slot_index(radius);
+        char radius_str[4] {};
+        std::snprintf(radius_str, sizeof(radius_str), "%u", radius);
+        D3D_SHADER_MACRO macros[2] = {
+            { "DILATE_FIXED_R", radius_str },
+            { nullptr, nullptr }
+        };
+        const CsCompileResult spec_rc =
+            compile_cs_hlsl(dev, kDilateMvVel3cSpecHlsl, sizeof(kDilateMvVel3cSpecHlsl) - 1,
+                            "ngx_dlssg_dilate_mv_3c_spec", locals.new_cs, macros);
+        if (spec_rc == CsCompileResult::Ok && locals.new_cs)
+        {
+            bool spec_committed = false;
+            {
+                std::lock_guard<std::mutex> lock(g_flip_mutex);
+                if (g_flip_device == dev && !g_exiting.load(std::memory_order_acquire) &&
+                    !g_dilate_3a_hlsl_compile_failed && !g_dilate_3a_dev_failed &&
+                    !g_dilate_3c_spec_compile_failed[spec_slot] &&
+                    !g_dilate_3c_spec_dev_failed[spec_slot])
+                {
+                    if (!g_dilate_mv_3c_spec_cs[spec_slot])
+                        g_dilate_mv_3c_spec_cs[spec_slot].Attach(locals.new_cs.Detach());
+                    locals.ready_cs = g_dilate_mv_3c_spec_cs[spec_slot];
+                    spec_committed = static_cast<bool>(locals.ready_cs);
+                }
+            }
+            if (!spec_committed)
+                return false;
+            // 锁外覆盖 locals.local_cs（旧 legacy 引用 Release 不在 g_flip_mutex 内）。
+            locals.local_cs = locals.ready_cs;
+            used_spec = true;
+        }
+        else
+        {
+            // 2027-01-01（DLSS-G 3c 固定半径特化）：特殊失败仅熔断本槽，绝不污染 g_dilate_3a_*，
+            // 随后自动落入下方 if (!locals.local_cs) 走原 kDilateMvVel3cHlsl（fail-open）。
+            if (spec_rc == CsCompileResult::CompileFailed)
+            {
+                {
+                    std::lock_guard<std::mutex> lock(g_flip_mutex);
+                    if (g_flip_device == dev && !g_exiting.load(std::memory_order_acquire))
+                        g_dilate_3c_spec_compile_failed[spec_slot] = true;
+                }
+            }
+            else
+            {
+                std::lock_guard<std::mutex> lock(g_flip_mutex);
+                if (g_flip_device == dev && !g_exiting.load(std::memory_order_acquire))
+                    g_dilate_3c_spec_dev_failed[spec_slot] = true;
+            }
+            NGX_DLSSG_LOG_ONCE(2, dlssg_dilate_mv_3c_spec_fallback, [&]() -> std::string
+            {
+                char buf[96] {};
+                std::snprintf(buf, sizeof(buf),
+                              "ngx_dlssg dilate_mv_3c_spec_fallback r=%u rc=%d",
+                              radius, static_cast<int>(spec_rc));
+                return std::string(buf);
+            }());
+        }
+    }
 
     if (!locals.local_cs)
     {
@@ -4875,7 +4982,7 @@ bool dispatch_dilate_mv_vel_3c(ID3D11DeviceContext *ctx, ID3D11Device *dev,
                " dw=" + std::to_string(display_w) +
                " dh=" + std::to_string(display_h) +
                " mvscale=" + mvscale_buf +
-               " algo=vel3c";
+               " algo=vel3c spec=" + std::string(used_spec ? "1" : "0");
     }());
     return true;
 }
@@ -6105,6 +6212,7 @@ bool ensure_flip_device_bound(ID3D11Device *dev) noexcept
             g_dequant_dev_failed = false;
             g_dilate_dev_failed = false;
             g_dilate_3a_dev_failed = false;
+            reset_dilate_3c_spec_dev_failed_locked();
             g_cloth_dev_failed = false;
             g_cloth_apply_dequant_dev_failed = false;
             g_src_depth_ptr = nullptr;
@@ -6224,6 +6332,7 @@ bool ensure_flip_shaders(ID3D11Device *dev, ComPtr<ID3D11ComputeShader> *out_dm,
             g_dequant_dev_failed = false;
             g_dilate_dev_failed = false;
             g_dilate_3a_dev_failed = false;
+            reset_dilate_3c_spec_dev_failed_locked();
             g_cloth_dev_failed = false;
             g_cloth_apply_dequant_dev_failed = false;
             g_src_depth_ptr = nullptr;
@@ -6335,6 +6444,7 @@ void invalidate_flip_cache()
         g_dequant_dev_failed = false;
         g_dilate_dev_failed = false;
         g_dilate_3a_dev_failed = false;
+        reset_dilate_3c_spec_dev_failed_locked();
         g_cloth_dev_failed = false;
         g_cloth_apply_dequant_dev_failed = false;
         g_src_depth_ptr = nullptr;
@@ -11986,6 +12096,8 @@ void detach_on_process_exit() noexcept
             g_dilate_scratch_h = 0;
             (void)g_dilate_mv_3a_cs.Detach();
             (void)g_dilate_mv_3a_cb.Detach();
+            for (std::uint32_t si = 0u; si < kDilate3cSpecMaxRadius; ++si)
+                (void)g_dilate_mv_3c_spec_cs[si].Detach();
             for (int di = 0; di < 4; ++di)
             {
                 (void)g_dilate_raw_motion_srvs[di].tex.Detach();

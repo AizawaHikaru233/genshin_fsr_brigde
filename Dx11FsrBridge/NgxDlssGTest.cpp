@@ -1696,6 +1696,31 @@ void test_dilate_mv_vel_3c_pure_logic()
     }
 }
 
+// 2027-01-01（DLSS-G 3c 固定半径特化）：槽位索引与 LDS 跨度纯逻辑映射测试。
+void test_dilate_3c_spec_slot_pure_logic()
+{
+    using ngx_dlssg::dilate_3c_spec_slot_index;
+    using ngx_dlssg::dilate_3c_spec_span;
+    using ngx_dlssg::kDilate3cSpecMaxRadius;
+
+    CHECK_EQ(kDilate3cSpecMaxRadius, 8u);
+    CHECK_EQ(dilate_3c_spec_slot_index(0u), 8u);
+    CHECK_EQ(dilate_3c_spec_span(0u), 0u);
+
+    for (std::uint32_t r = 1u; r <= 8u; ++r)
+    {
+        CHECK_EQ(dilate_3c_spec_slot_index(r), r - 1u);
+        CHECK_EQ(dilate_3c_spec_span(r), 10u + 2u * r);
+    }
+
+    CHECK_EQ(dilate_3c_spec_slot_index(9u), 8u);
+    CHECK_EQ(dilate_3c_spec_span(9u), 0u);
+    CHECK_EQ(dilate_3c_spec_slot_index(16u), 8u);
+    CHECK_EQ(dilate_3c_spec_span(16u), 0u);
+    CHECK_EQ(dilate_3c_spec_slot_index(std::numeric_limits<std::uint32_t>::max()), 8u);
+    CHECK_EQ(dilate_3c_spec_span(std::numeric_limits<std::uint32_t>::max()), 0u);
+}
+
 bool pcl_eq(const std::uint8_t *got, std::size_t got_n, const std::uint8_t *want,
             std::size_t want_n)
 {
@@ -4775,6 +4800,7 @@ int main()
     test_dilate_mv_boundary_3a_pure_logic();
     test_dilate_mv_nearest_3b_pure_logic();
     test_dilate_mv_vel_3c_pure_logic();
+    test_dilate_3c_spec_slot_pure_logic();
     test_state_machine_3d();
     test_state_machine_rollback_and_non3d();
     test_state_machine_latch_suspend_fatal();
