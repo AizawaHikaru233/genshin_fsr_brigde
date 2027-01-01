@@ -998,6 +998,19 @@ sl::Result impl_pcl_get_state(sl::PCLState &state)
     return sl::Result::eOk;
 }
 
+bool refresh_needs_hudless(const Config &cfg) noexcept
+{
+    // 缓冲区 64 字节对齐上游 dlssg-to-xefg Settings::Variable(char value[64])。
+    char ui_buf[64] {};
+    const DWORD ui_len = GetEnvironmentVariableA(
+        "DLSSG_TO_XEFG_UI_INTERPOLATION", ui_buf, static_cast<DWORD>(sizeof(ui_buf)));
+    const char *ui_env = (ui_len > 0u && ui_len < sizeof(ui_buf)) ? ui_buf : nullptr;
+
+    const bool needed = should_capture_hudless_for_xefg(cfg.clean_ui, cfg.sharp, ui_env);
+    g_state.cfg_needs_hudless.store(needed, std::memory_order_release);
+    return needed;
+}
+
 } // namespace
 
 // ============================================================================
@@ -1011,6 +1024,7 @@ void set_config(const Config &cfg)
     }
     g_state.cfg_low_latency_enabled.store(cfg.low_latency_enabled, std::memory_order_release);
     g_state.cfg_antilag2_max_fps.store(cfg.antilag2_max_fps, std::memory_order_release);
+    (void)refresh_needs_hudless(cfg);
 }
 
 Config get_config()
@@ -1139,6 +1153,11 @@ bool is_swapchain_active() noexcept
     return g_state.live_proxy_count.load(std::memory_order_acquire) > 0u;
 }
 
+bool needs_hudless() noexcept
+{
+    return g_state.cfg_needs_hudless.load(std::memory_order_acquire);
+}
+
 // ============================================================================
 // 进程内 11 Streamline Core 接口实现
 // ============================================================================
@@ -1149,14 +1168,16 @@ sl::Result sl_init(const sl::Preferences &, std::uint64_t sdk_version)
     g_state.shutting_down.store(false, std::memory_order_release);
     g_state.unregister_proxy_fn = &unregister_proxy;
     Config cfg = get_config();
+    const bool hudless_needed = refresh_needs_hudless(cfg);
     xefg_logf(g_state.log_fn, 3,
-              "xefg native sl_init sdk=0x%llX backend=%s model=\"%s\" async=%d clean_ui=%d sharp=%d",
+              "xefg native sl_init sdk=0x%llX backend=%s model=\"%s\" async=%d clean_ui=%d sharp=%d hudless_capture=%d",
               static_cast<unsigned long long>(sdk_version),
               backend_mode_to_key(cfg.backend),
               cfg.model.c_str(),
               cfg.async_compute ? 1 : 0,
               cfg.clean_ui ? 1 : 0,
-              cfg.sharp ? 1 : 0);
+              cfg.sharp ? 1 : 0,
+              hudless_needed ? 1 : 0);
     return sl::Result::eOk;
 }
 
@@ -1439,7 +1460,8 @@ sl::Result sl_set_constants(const sl::Constants &values, const sl::FrameToken &f
     cc.camera_fov = cc.has_fov ? values.cameraFOV : 0.0f;
     cc.has_aspect = is_valid_float_const(values.cameraAspectRatio);
     cc.camera_aspect = cc.has_aspect ? values.cameraAspectRatio : 0.0f;
-    cc.has_view_to_clip = is_valid_matrix_const(values.cameraViewToClip);
+    const bool proj_is_identity = is_identity_matrix_4x4(values.cameraViewToClip);
+    cc.has_view_to_clip = is_valid_matrix_const(values.cameraViewToClip) && !proj_is_identity;
     if (cc.has_view_to_clip)
         cc.camera_view_to_clip = values.cameraViewToClip;
 
@@ -1447,7 +1469,12 @@ sl::Result sl_set_constants(const sl::Constants &values, const sl::FrameToken &f
     const float right[3] = { values.cameraRight.x, values.cameraRight.y, values.cameraRight.z };
     const float up[3] = { values.cameraUp.x, values.cameraUp.y, values.cameraUp.z };
     const float fwd[3] = { values.cameraFwd.x, values.cameraFwd.y, values.cameraFwd.z };
-    if (is_valid_vec3_const(pos, false) &&
+    // 当上游相机提取失败时 NgxDlssG::build_constants 保留默认单位投影阵与原点单位正交基；
+    // 此回退态不应作为真实位姿下发，避免 dlssg-to-xefg GetViewMatrix() 误判相机瞬移到原点。
+    const bool is_fallback_pose =
+        proj_is_identity && is_default_identity_camera_pose(pos, right, up, fwd);
+    if (!is_fallback_pose &&
+        is_valid_vec3_const(pos, false) &&
         is_valid_vec3_const(right, true) &&
         is_valid_vec3_const(up, true) &&
         is_valid_vec3_const(fwd, true))

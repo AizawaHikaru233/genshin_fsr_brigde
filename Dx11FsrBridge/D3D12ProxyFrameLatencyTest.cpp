@@ -498,6 +498,29 @@ static void test_decide_sync_post_wait()
         CHECK_EQ(d_fg.action, SyncPostWaitAction::None);
         CHECK_EQ(d_fg.target_fence, 0u);
     }
+    // 12. Streamline 模式对 DLSS-G 与 XeFG 均立即等待：忽略 saw_midframe，
+    //     不影响 mode=sync、ffx_fg_run、completed>=next_v_post 与 !v_post_signaled。
+    {
+        const SyncPostWaitDecision d_streamline =
+            decide_sync_post_wait(false, true, true, true, kV2, kVPost, kV2);
+        CHECK_EQ(d_streamline.action, SyncPostWaitAction::WaitImmediate);
+        CHECK_EQ(d_streamline.target_fence, kVPost);
+
+        const SyncPostWaitDecision d_streamline_done =
+            decide_sync_post_wait(false, true, true, true, kV2, kVPost, kVPost);
+        CHECK_EQ(d_streamline_done.action, SyncPostWaitAction::None);
+        CHECK_EQ(d_streamline_done.target_fence, 0u);
+
+        const SyncPostWaitDecision d_streamline_fail =
+            decide_sync_post_wait(false, true, true, false, kV2, kVPost, kV2);
+        CHECK_EQ(d_streamline_fail.action, SyncPostWaitAction::WaitIdleFallback);
+        CHECK_EQ(d_streamline_fail.target_fence, 0u);
+
+        const SyncPostWaitDecision d_sync_still_defer =
+            decide_sync_post_wait(false, false, true, true, kV2, kVPost, 99u);
+        CHECK_EQ(d_sync_still_defer.action, SyncPostWaitAction::DeferToMidframe);
+        CHECK_EQ(d_sync_still_defer.target_fence, kV2);
+    }
 }
 
 int main()

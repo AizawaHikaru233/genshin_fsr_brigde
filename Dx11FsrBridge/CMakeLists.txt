@@ -610,6 +610,16 @@ target_include_directories(NgxDlssGDilate3cTest PRIVATE "${CMAKE_CURRENT_SOURCE_
 target_link_libraries(NgxDlssGDilate3cTest PRIVATE d3d11 d3dcompiler dxgi)
 add_test(NAME NgxDlssGDilate3cTest COMMAND NgxDlssGDilate3cTest)
 
+# ---- NgxDlssGClothJfaTest：布料深度修复 JFA 单步链 vs 8/4/2/1 LDS 融合版 GPU 逐比特对照 ----
+# 不依赖 DX11FSRBRIDGE_ENABLE_NGX / DLSSG 宏；硬件 D3D11 优先，失败回退 WARP。
+add_executable(NgxDlssGClothJfaTest
+    NgxDlssGClothJfaTest.cpp
+)
+fsrbridge_configure_test(NgxDlssGClothJfaTest)
+target_include_directories(NgxDlssGClothJfaTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(NgxDlssGClothJfaTest PRIVATE d3d11 d3dcompiler dxgi)
+add_test(NAME NgxDlssGClothJfaTest COMMAND NgxDlssGClothJfaTest)
+
 # ---- Ngx12BackendTest：D3D12 NGX 超分后端纯逻辑层单测（2026-12-20）----
 # 与 NgxDlssGTest 同性质：Ngx12Backend.h 纯逻辑段只依赖标准 C++ 头（零 D3D / Win32 / NGX /
 # 全局），不需要任何开关（NGX OFF 构型同样构建并通过）、不需要 GPU / 游戏 / DLL。

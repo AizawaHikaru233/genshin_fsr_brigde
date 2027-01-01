@@ -492,4 +492,31 @@ struct InputBankTracker
     }
 };
 
+// 解析上游 dlssg-to-xefg 同源开关环境变量值，严格对齐上游 Settings::Switch
+// （dlssg-to-xefg Settings.cpp: value->front() != '0'）：
+// 空指针/空串返回 -1（沿用上游默认），首字符为 '0' 返回 0，其余非空串返回 1；零堆分配。
+inline int parse_xefg_env_switch(const char *raw) noexcept
+{
+    if (!raw || raw[0] == '\0')
+        return -1;
+    return (raw[0] == '0') ? 0 : 1;
+}
+
+// 判断上游 dlssg-to-xefg (FrameGenerator.cpp:1110-1119 & Plugin.cpp:69,99-110) 当前配置是否会消费 DLSSG.HUDLess：
+//   - 若外部显式设置 DLSSG_TO_XEFG_UI_INTERPOLATION=0（uiInterpolation=false），上游进入
+//     XEFGD_UI_MODE_BACKBUFFER_HUDLESS，必须保留 HUDLess；
+//   - 否则 uiInterpolation=true，上游丢弃 hudless，仅在 cleanUi = (clean_ui && sharp) 时
+//     以 bare 传给 CaptureCentre（XeFgNative 始终显式设置 CLEAN_UI/SHARP 覆盖 TWEAKS 默认）；
+//     其余情况（默认 XeFgCleanUi=0）上游完全忽略 HUDLess，可跳过捕获。
+inline bool should_capture_hudless_for_xefg(
+    bool clean_ui,
+    bool sharp,
+    const char *ui_interp_env) noexcept
+{
+    const int ui_interp = parse_xefg_env_switch(ui_interp_env);
+    if (ui_interp == 0)
+        return true;
+    return clean_ui && sharp;
+}
+
 } // namespace xefg_native

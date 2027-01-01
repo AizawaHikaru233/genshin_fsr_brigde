@@ -1879,13 +1879,14 @@ void XeFgSwapChainProxy::PresentThreadMain()
             ? std::clamp((base_period_us * 0.98) / static_cast<double>(total_presents), 350.0, 20000.0)
             : 0.0;
 
-        // 2026-12-30（4× 跨组长短帧）：使用入队时的模式，避免切档后用新倍率处理旧组。
-        const bool pace_four = pkt.fixed_four && fence_ok &&
+        // 2026-12-30（固定 3×/4× 跨组长短帧）：使用入队时的模式，避免切档后用新倍率处理旧组。
+        const bool pace_group = pkt.fixed_group_pace && fence_ok &&
             !m_worker_drain_atomic.load(std::memory_order_acquire) && !IsTrueBacklog();
         FourPace::Plan plan {};
-        if (pace_four)
+        if (pace_group)
         {
-            plan = four.begin(ready_us, m_last_real_present_us, pkt.dt_real_us, waited_for_gen0);
+            plan = four.begin(ready_us, m_last_real_present_us, pkt.dt_real_us,
+                              waited_for_gen0, pkt.num_generated + 1u);
             base_period_us = four.period; // 日志记录实际采用的周期，step 另含相位纠偏。
             step_us = plan.step;
         }
@@ -1927,7 +1928,7 @@ void XeFgSwapChainProxy::PresentThreadMain()
             last_phase_mult = pkt.num_generated;
             gen1_late_ema_us = 0.0;
         }
-        if (pkt.num_generated < 2u)
+        if (pkt.num_generated < 2u || pace_group)
             gen1_late_ema_us = 0.0;
 
         // 1) 呈递全部生成帧 0..N-1（绝不丢弃生成帧）
@@ -1950,7 +1951,7 @@ void XeFgSwapChainProxy::PresentThreadMain()
             double target_g_us = 0.0;
             if (g == 0u)
             {
-                if (pace_four)
+                if (pace_group)
                 {
                     if (plan.first > NowUs() && PreciseSleepOrWake(plan.first, true))
                     {
@@ -1997,8 +1998,8 @@ void XeFgSwapChainProxy::PresentThreadMain()
             else if (step_us > 0.0)
             {
                 double target = anchor_us + step_us * static_cast<double>(g);
-                // 4× 纠偏时也要防止相邻两拍连发，其他档仍只在 GPU 晚到后限制最短间隔。
-                if ((pace_four || had_late_gen) && last_pkt_present_us > 0.0 && !IsTrueBacklog())
+                // 固定 3×/4× 纠偏时也要防止相邻两拍连发，其他档仍只在 GPU 晚到后限制最短间隔。
+                if ((pace_group || had_late_gen) && last_pkt_present_us > 0.0 && !IsTrueBacklog())
                 {
                     const double min_target = last_pkt_present_us + step_us * 0.78;
                     if (min_target > target)
@@ -2009,7 +2010,7 @@ void XeFgSwapChainProxy::PresentThreadMain()
                 if (!pacing_aborted && target > now && target - now <= step_us * 2.0 &&
                     PreciseSleepOrWake(target, true))
                 {
-                    pacing_aborted = pace_four;
+                    pacing_aborted = pace_group;
                     ++stat_wake_aborts;
                 }
             }
@@ -2089,7 +2090,7 @@ void XeFgSwapChainProxy::PresentThreadMain()
             {
                 double target = anchor_us + step_us * static_cast<double>(pkt.num_generated);
                 planned_real = target;
-                if ((pace_four || had_late_gen) && last_pkt_present_us > 0.0 && !IsTrueBacklog())
+                if ((pace_group || had_late_gen) && last_pkt_present_us > 0.0 && !IsTrueBacklog())
                 {
                     const double min_target = last_pkt_present_us + step_us * 0.78;
                     if (min_target > target)
@@ -2099,7 +2100,7 @@ void XeFgSwapChainProxy::PresentThreadMain()
                 if (!pacing_aborted && target > now && target - now <= step_us * 2.0 &&
                     PreciseSleepOrWake(target, true))
                 {
-                    pacing_aborted = pace_four;
+                    pacing_aborted = pace_group;
                     ++stat_wake_aborts;
                 }
             }
@@ -2129,7 +2130,7 @@ void XeFgSwapChainProxy::PresentThreadMain()
             }
         }
 
-        if (pace_four)
+        if (pace_group)
         {
             if (pacing_aborted || !fence_ok || failed_packet || !real_bb_wait_ok || planned_real <= 0.0 ||
                 m_worker_drain_atomic.load(std::memory_order_acquire) || IsTrueBacklog())
@@ -2898,11 +2899,22 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
     pkt.only_interpolated = (opts.flags & sl::DLSSGFlags::eShowOnlyInterpolatedFrame);
 
     bool eval_all_ok = true;
-    bool eval_pre_transitioned = false;
-    bool eval_post_transitioned = false;
     bool any_eval_exec_untracked = false;
     HRESULT eval_sig_err = S_OK;
     std::uint64_t final_fv = 0u;
+
+    const bool eval_inputs_in_common = input_snapshot_copied || need_direct_state_bridge;
+    auto resolve_eval_input_state = [&](std::uint32_t raw_state) noexcept -> D3D12_RESOURCE_STATES
+    {
+        if (eval_inputs_in_common || raw_state == UINT_MAX)
+            return D3D12_RESOURCE_STATE_COMMON;
+        return static_cast<D3D12_RESOURCE_STATES>(raw_state);
+    };
+    eval_hudless_res = sanitize_eval_hudless(eval_hudless_res, cur_bb, slot.interp_out, N);
+    const D3D12_RESOURCE_STATES eval_depth_state = resolve_eval_input_state(snap.depth.state);
+    const D3D12_RESOURCE_STATES eval_mvecs_state = resolve_eval_input_state(snap.mvecs.state);
+    const D3D12_RESOURCE_STATES eval_hudless_state =
+        eval_hudless_res ? resolve_eval_input_state(snap.hudless.state) : D3D12_RESOURCE_STATE_COMMON;
 
     m_eval_params.Reset();
     XEFG_NGX_SET_FAST(m_eval_params, "DLSSG.Backbuffer", cur_bb);
@@ -2951,7 +2963,7 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
     }
     set_motion_params(m_eval_params, snap.mvecs.extent, mvecs_desc, snap.has_constants,
                       c.mvec_scale_x, c.mvec_scale_y);
-    if (hudless_res && is_valid_subrect(snap.hudless.extent, hudless_desc.Width, hudless_desc.Height))
+    if (eval_hudless_res && is_valid_subrect(snap.hudless.extent, hudless_desc.Width, hudless_desc.Height))
     {
         XEFG_NGX_SET_FAST(m_eval_params, "DLSSG.HUDLessSubrectBaseX", snap.hudless.extent.left);
         XEFG_NGX_SET_FAST(m_eval_params, "DLSSG.HUDLessSubrectBaseY", snap.hudless.extent.top);
@@ -2970,13 +2982,23 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
             break;
         }
 
-        const bool emit_pre = (i == 1u && tagged_barrier_count > 0u && !need_direct_state_bridge);
-        if (emit_pre)
+        // 在单条命令列表内严格成对满足 dlssg-to-xefg 资源状态契约：
+        // Backbuffer=NON_PIXEL_SHADER_RESOURCE、Depth/MVecs/HUDLess=COPY_DEST（仅首子帧）、
+        // OutputInterpolated=UNORDERED_ACCESS，调用结束后立即恢复原状态（默认 COMMON），
+        // 消除 Compute 队列上的显式屏障状态失配及跨子帧半截转换风险。
+        const EvalBarrierPlan eval_barriers = build_eval_barriers(
+            i == 1u, cur_bb, slot.interp_out[i - 1u],
+            eval_depth_res, eval_depth_state,
+            eval_mvecs_res, eval_mvecs_state,
+            eval_hudless_res, eval_hudless_state);
+        if (eval_barriers.count > 0u)
         {
-            D3D12_RESOURCE_BARRIER pre[4] {};
-            for (std::uint32_t b = 0; b < tagged_barrier_count; ++b)
-                pre[b] = make_transition(tagged_barriers[b].res, tagged_barriers[b].orig_state, D3D12_RESOURCE_STATE_COMMON);
-            cl->ResourceBarrier(tagged_barrier_count, pre);
+            D3D12_RESOURCE_BARRIER pre[5] {};
+            for (std::uint32_t b = 0; b < eval_barriers.count; ++b)
+                pre[b] = make_transition(eval_barriers.items[b].res,
+                                         eval_barriers.items[b].before,
+                                         eval_barriers.items[b].after);
+            cl->ResourceBarrier(eval_barriers.count, pre);
         }
 
         XEFG_NGX_SET_FAST(m_eval_params, "DLSSG.OutputInterpolated", slot.interp_out[i - 1u]);
@@ -3020,13 +3042,14 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
             }
         }
 
-        const bool emit_post = (i == N && tagged_barrier_count > 0u && !need_direct_state_bridge);
-        if (emit_post)
+        if (eval_barriers.count > 0u)
         {
-            D3D12_RESOURCE_BARRIER post[4] {};
-            for (std::uint32_t b = 0; b < tagged_barrier_count; ++b)
-                post[b] = make_transition(tagged_barriers[b].res, D3D12_RESOURCE_STATE_COMMON, tagged_barriers[b].orig_state);
-            cl->ResourceBarrier(tagged_barrier_count, post);
+            D3D12_RESOURCE_BARRIER post[5] {};
+            for (std::uint32_t b = 0; b < eval_barriers.count; ++b)
+                post[b] = make_transition(eval_barriers.items[b].res,
+                                          eval_barriers.items[b].after,
+                                          eval_barriers.items[b].before);
+            cl->ResourceBarrier(eval_barriers.count, post);
         }
 
         if (FAILED(cl->Close()))
@@ -3056,11 +3079,6 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
             if (SUCCEEDED(sig_hr))
                 fv = m_eval_fence_val = next_fv;
         }
-        if (emit_pre)
-            eval_pre_transitioned = true;
-        if (emit_post)
-            eval_post_transitioned = true;
-
         if (FAILED(sig_hr))
         {
             any_eval_exec_untracked = true;
@@ -3086,44 +3104,6 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
         XEFG_LOG_ERR("xefg eval Signal failed hr=0x%08lX after ExecuteCommandLists; skipping unsafe allocator reset",
                      static_cast<unsigned long>(eval_sig_err));
         return FAILED(eval_sig_err) ? eval_sig_err : DXGI_ERROR_DEVICE_REMOVED;
-    }
-
-    // 异常分支屏障成对兜底：若已将调用方资源转入 COMMON 但未完成配对恢复，
-    // 仅在 final_fv 有效且 GPU 已完成时才复用 slot.alloc[0] 补发恢复屏障。
-    if (eval_pre_transitioned && !eval_post_transitioned && tagged_barrier_count > 0u)
-    {
-        if (!any_eval_exec_untracked && final_fv > 0u &&
-            WaitForFence(m_eval_fence, m_eval_fence_event, final_fv))
-        {
-            ID3D12CommandAllocator *r_alloc = slot.alloc[0];
-            ID3D12GraphicsCommandList *r_cl = slot.list[0];
-            if (SUCCEEDED(r_alloc->Reset()) && SUCCEEDED(r_cl->Reset(r_alloc, nullptr)))
-            {
-                D3D12_RESOURCE_BARRIER post[4] {};
-                for (std::uint32_t b = 0; b < tagged_barrier_count; ++b)
-                    post[b] = make_transition(tagged_barriers[b].res, D3D12_RESOURCE_STATE_COMMON, tagged_barriers[b].orig_state);
-                r_cl->ResourceBarrier(tagged_barrier_count, post);
-                if (SUCCEEDED(r_cl->Close()))
-                {
-                    ID3D12CommandList *lists[] = { r_cl };
-                    if (m_use_async_compute)
-                    {
-                        m_compute_queue->ExecuteCommandLists(1, lists);
-                        const std::uint64_t next_fv = m_eval_fence_val + 1u;
-                        if (SUCCEEDED(m_compute_queue->Signal(m_eval_fence, next_fv)))
-                            final_fv = m_eval_fence_val = next_fv;
-                    }
-                    else
-                    {
-                        std::lock_guard<std::mutex> qlk(m_queue_mtx);
-                        m_cmd_queue->ExecuteCommandLists(1, lists);
-                        const std::uint64_t next_fv = m_eval_fence_val + 1u;
-                        if (SUCCEEDED(m_cmd_queue->Signal(m_eval_fence, next_fv)))
-                            final_fv = m_eval_fence_val = next_fv;
-                    }
-                }
-            }
-        }
     }
 
     if (direct_bridge_pre_ok && tagged_barrier_count > 0u)
@@ -3187,6 +3167,9 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
     pkt.final_fence_val = final_fv;
     pkt.num_generated = (eval_all_ok && final_fv > 0u && m_frames_evaluated > 0u && !is_reset) ? N : 0u;
     pkt.fixed_four = opts.mode == sl::DLSSGMode::eOn && pkt.num_generated == 3u && !pkt.only_interpolated;
+    pkt.fixed_group_pace = opts.mode == sl::DLSSGMode::eOn &&
+                           (pkt.num_generated == 2u || pkt.num_generated == 3u) &&
+                           !pkt.only_interpolated;
 
     // 只要 eval 队列或 m_cmd_queue（快照拷贝/状态桥接）已提交对源输入纹理的引用，就移交给 slot 持留，
     // 直至下次槽复用等完 last_fence_val 与 input_copy_fence_val 后才统一 Release。
