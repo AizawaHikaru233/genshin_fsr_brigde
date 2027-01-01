@@ -1065,6 +1065,43 @@ void test_eval_barrier_plan()
     }
 }
 
+void test_hudless_capture_policy()
+{
+    using namespace xefg_native;
+
+    // 环境变量开关解析（严格对齐上游 Settings::Switch：value->front() != '0'）
+    CHECK(parse_xefg_env_switch(nullptr) == -1);
+    CHECK(parse_xefg_env_switch("") == -1);
+    CHECK(parse_xefg_env_switch("0") == 0);
+    CHECK(parse_xefg_env_switch("00") == 0);
+    CHECK(parse_xefg_env_switch("0_off") == 0);
+    CHECK(parse_xefg_env_switch("1") == 1);
+    CHECK(parse_xefg_env_switch(" 0") == 1);
+    CHECK(parse_xefg_env_switch("\t0\r\n") == 1);
+    CHECK(parse_xefg_env_switch("false") == 1);
+    CHECK(parse_xefg_env_switch("auto") == 1);
+
+    // 默认 uiInterpolation=true 且 clean_ui=0 -> 上游丢弃 HUDLess，可跳过捕获
+    CHECK(!should_capture_hudless_for_xefg(false, true, nullptr));
+    CHECK(!should_capture_hudless_for_xefg(false, false, nullptr));
+    CHECK(!should_capture_hudless_for_xefg(false, true, "1"));
+    CHECK(!should_capture_hudless_for_xefg(false, true, "auto"));
+    CHECK(!should_capture_hudless_for_xefg(false, true, " 0"));
+    // clean_ui=1 且 sharp=1 -> 上游 CaptureCentre 消费 bare(HUDLess)，必须捕获
+    CHECK(should_capture_hudless_for_xefg(true, true, nullptr));
+    CHECK(should_capture_hudless_for_xefg(true, true, "1"));
+    CHECK(should_capture_hudless_for_xefg(true, true, "0"));
+    CHECK(should_capture_hudless_for_xefg(true, true, "auto"));
+    // clean_ui=1 但 sharp=0 -> 仅在 uiInterpolation=false 时消费 HUDLess
+    CHECK(!should_capture_hudless_for_xefg(true, false, nullptr));
+    CHECK(!should_capture_hudless_for_xefg(true, false, "1"));
+    CHECK(should_capture_hudless_for_xefg(true, false, "0"));
+    // 外部显式设置 DLSSG_TO_XEFG_UI_INTERPOLATION 为 '0' 开头 -> 上游切至 BACKBUFFER_HUDLESS，必须保留
+    CHECK(should_capture_hudless_for_xefg(false, false, "0"));
+    CHECK(should_capture_hudless_for_xefg(false, true, "00"));
+    CHECK(should_capture_hudless_for_xefg(false, true, "0_off"));
+}
+
 } // namespace
 
 int main()
@@ -1075,6 +1112,7 @@ int main()
     test_motion_params();
     test_camera_pose_params();
     test_eval_barrier_plan();
+    test_hudless_capture_policy();
     test_four_pace();
     test_first_generated_gate();
     test_low_latency_abi_layout();
