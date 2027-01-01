@@ -418,11 +418,18 @@ static void test_decide_sync_post_wait()
         CHECK_EQ(d.action, SyncPostWaitAction::WaitIdleFallback);
         CHECK_EQ(d.target_fence, 0u);
     }
-    // 5. mode=streamline + saw_midframe=true + completed == v2（< next_v_post）-> DeferToMidframe, next_v_post
+    // 5. mode=streamline + saw_midframe=true + completed == v2（< next_v_post）-> WaitImmediate, next_v_post
     {
         const SyncPostWaitDecision d =
             decide_sync_post_wait(false, true, true, true, kV2, kVPost, kV2);
-        CHECK_EQ(d.action, SyncPostWaitAction::DeferToMidframe);
+        CHECK_EQ(d.action, SyncPostWaitAction::WaitImmediate);
+        CHECK_EQ(d.target_fence, kVPost);
+    }
+    // 5b. mode=streamline + saw_midframe=true + completed < v2（< next_v_post）-> WaitImmediate, next_v_post
+    {
+        const SyncPostWaitDecision d =
+            decide_sync_post_wait(false, true, true, true, kV2, kVPost, 99u);
+        CHECK_EQ(d.action, SyncPostWaitAction::WaitImmediate);
         CHECK_EQ(d.target_fence, kVPost);
     }
     // 6. mode=streamline + saw_midframe=true + completed >= next_v_post -> None, 0
@@ -438,6 +445,20 @@ static void test_decide_sync_post_wait()
             decide_sync_post_wait(false, true, false, true, kV2, kVPost, kV2);
         CHECK_EQ(d.action, SyncPostWaitAction::WaitImmediate);
         CHECK_EQ(d.target_fence, kVPost);
+    }
+    // 7b. mode=streamline + saw_midframe=false + completed >= next_v_post -> None, 0
+    {
+        const SyncPostWaitDecision d =
+            decide_sync_post_wait(false, true, false, true, kV2, kVPost, kVPost);
+        CHECK_EQ(d.action, SyncPostWaitAction::None);
+        CHECK_EQ(d.target_fence, 0u);
+    }
+    // 7c. mode=sync + saw_midframe=false + completed >= v2 -> None, 0
+    {
+        const SyncPostWaitDecision d =
+            decide_sync_post_wait(false, false, false, true, kV2, kVPost, kV2);
+        CHECK_EQ(d.action, SyncPostWaitAction::None);
+        CHECK_EQ(d.target_fence, 0u);
     }
     // 8. mode=streamline + v_post_signaled=false -> WaitIdleFallback, 0
     {

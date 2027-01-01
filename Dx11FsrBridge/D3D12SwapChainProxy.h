@@ -141,8 +141,8 @@ namespace d3d12_proxy
         return target != 0u && !is_device_removed_fence_value(completed) && completed < target;
     }
 
-    // 2026-12-31（延迟同步 Present 跨 API 围栏等待）：纯逻辑策略层，消除 D3D11 队首 Wait(next_v_post)
-    // 对下一帧前段 3D 渲染批次的串行阻塞。
+    // 2026-12-31（延迟同步 Present 跨 API 围栏等待）：纯逻辑策略层，区分不同呈现模式的跨 API 围栏等待时机：
+    // mode=streamline 保持立即 Wait(next_v_post)；mode=sync 与 ffx_fg 将 3D 帧的 v2 等待延后至下一帧超分后。
     enum class SyncPostWaitAction : std::uint8_t
     {
         None = 0,
@@ -157,6 +157,9 @@ namespace d3d12_proxy
         std::uint64_t target_fence = 0u;
     };
 
+    // mode=streamline 在 Signal(next_v_post) 成功且尚未完成 next_v_post 时一律返回 WaitImmediate(next_v_post)；
+    // mode=sync 在 3D 帧内返回 DeferToMidframe(v2)，ffx_fg 在 v2 未完成时返回 DeferToMidframe(v2)；
+    // Signal 失败统一走 WaitIdleFallback，围栏已完成或设备移除（UINT64_MAX）返回 None。
     inline constexpr SyncPostWaitDecision decide_sync_post_wait(
         bool ffx_fg_run,
         bool streamline_mode,
@@ -178,7 +181,7 @@ namespace d3d12_proxy
         const std::uint64_t target = streamline_mode ? next_v_post : v2;
         if (!is_fence_wait_needed(completed_d12, target))
             return { SyncPostWaitAction::None, 0u };
-        if (saw_midframe)
+        if (!streamline_mode && saw_midframe)
             return { SyncPostWaitAction::DeferToMidframe, target };
         return { SyncPostWaitAction::WaitImmediate, target };
     }
@@ -360,9 +363,9 @@ namespace d3d12_proxy
         const CreateCallbacks &callbacks,
         CreateResult &out);
 
-    // 2026-12-31（延迟同步 Present 跨 API 围栏等待）：Streamline 模式下在 ffx::dispatch() 前
-    // 消费上一帧延迟的 next_v_post 等待，避免前段 3D 渲染与 Map 被堵在 D3D11 队首，
-    // 同时保证共享 depth/motion/hudless 写入严格排在 next_v_post 之后。
+    // 2026-12-31（延迟同步 Present 跨 API 围栏等待）：Streamline 模式下的防御性排空入口。
+    // mode=streamline 已在 Present 内立即提交 WaitImmediate(next_v_post)，此处仅防御性消费并清零
+    // 可能残留的延迟围栏值；非 Streamline 模式立即早退（mode=sync / ffx_fg 的 v2 由后缓冲写入前入口排空）。
     void notify_midframe_before_upscale_dispatch();
 
     // 2026-12-20（1-Copy 延迟等待）：每帧 3D 超分派发后、最终合成/UI 写入后缓冲前调用，

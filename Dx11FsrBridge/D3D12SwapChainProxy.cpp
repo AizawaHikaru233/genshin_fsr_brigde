@@ -620,8 +620,9 @@ MrtOut main(float4 pos : SV_Position)
             }
 
         public:
-            // 2026-12-31（延迟同步 Present 跨 API 围栏等待）：Streamline 模式在 ffx::dispatch() 前
-            // 消费上一帧 next_v_post，非 Streamline 模式必须先早退，避免误耗 mode=sync 延后的 v2。
+            // 2026-12-31（延迟同步 Present 跨 API 围栏等待）：Streamline 模式下的防御性排空入口。
+            // mode=streamline 已在 Present 内立即提交 WaitImmediate(next_v_post)，此处仅防御性消费可能残留的
+            // 延迟围栏值；非 Streamline 模式必须先早退，避免误耗 mode=sync / ffx_fg 延后的 v2。
             void on_midframe_before_upscale_dispatch()
             {
                 if (m_torn_down.load(std::memory_order_acquire) || !m_streamline_mode)
@@ -6939,8 +6940,8 @@ MrtOut main(float4 pos : SV_Position)
                                         break;
                                     case SyncPostWaitAction::DeferToMidframe:
                                         // 2026-12-31（延迟同步 Present 跨 API 围栏等待）：
-                                        // FFX FG 与 mode=sync 延迟等 v2 至 ffx::dispatch() 后；
-                                        // mode=streamline 延迟等 next_v_post 至 ffx::dispatch() 前。
+                                        // 仅 mode=sync 与 ffx_fg 将 v2 等待延后至下一帧 ffx::dispatch() 后；
+                                        // mode=streamline 已在 Present 内立即等待 next_v_post，不进入此分支。
                                         m_pending_bb_wait_v2.store(
                                             wait_dec.target_fence, std::memory_order_release);
                                         if (v_post_signaled)

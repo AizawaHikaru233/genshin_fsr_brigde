@@ -9790,8 +9790,8 @@ bool try_fb_upscale_draw(
                         ffx::set_upscale_timing_enabled(want_timing);
                     }
                 }
-                // 2026-12-31（延迟同步 Present 跨 API 围栏等待）：Streamline 模式下在超分派发写入共享
-                // depth/motion/hudless 前等待上一帧 next_v_post；非 Streamline 模式内部立即早退。
+                // 2026-12-31（延迟同步 Present 跨 API 围栏等待）：mode=streamline 已在 Present 内立即等待
+                // next_v_post，此处仅作防御性排空入口；mode=sync / ffx_fg 的延迟等待由 ffx::dispatch() 后的后缓冲入口排空。
                 d3d12_proxy::notify_midframe_before_upscale_dispatch();
                 const bool ffx_dispatched = ffx::dispatch(sdk_in, context, call_params.instance);
                 d3d12_proxy::notify_midframe_before_backbuffer_write();
