@@ -102,6 +102,7 @@ flowchart LR
 
 - **NGX（DLSS / DLSS-G）前提**：需 NVIDIA RTX 显卡与正常驱动（提供 `_nvngx.dll`），以及 `nvngx_dlss.dll` / Streamline 运行时（不随发布包内置，安装器会自动从 NVIDIA 官方 Streamline 下载验签并补齐到 `payload\NVIDIA\DLSS\` 与 `payload\NVIDIA\Streamline\`，也可手动放入）。
 - **XeFG（`dlssg-to-xefg`）前提**：不随发布包内置；启用 XeFG 时，安装器会按 `upstream-versions.json` 双 SHA-256 校验从 [dlssg-to-xefg](https://github.com/FakeMichau/dlssg-to-xefg) 官方 Release 获取 `dlssg_to_xefg_intel_is_better.dll`，并复用或补齐 `libxess_fg.dll` 至 `payload\Bridge\XeFG\`（也支持手动放置）。
+- **AMD 显卡使用 XeFG 注意事项**：XeFG 模式下内置 AMD Anti-Lag 2 已自动跳过以避免与异步呈现节拍冲突；同时请在 AMD Adrenalin 驱动面板中为本游戏关闭 **Radeon™ Anti-Lag**，否则驱动级 Anti-Lag 在 `Present` 内自旋可能导致帧时间周期性波动。
 - **超分与帧生成开关**：安装器主页提供 **超分**（四档，默认 `Auto`）与 **帧生成**（五档，默认 `Off`）控制：
 
 | 选项 | 超分写入值 | 帧生成写入值 | 说明 |

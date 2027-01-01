@@ -519,4 +519,33 @@ inline bool should_capture_hudless_for_xefg(
     return clean_ui && sharp;
 }
 
+// 2027-01-02（XeFG + AMD Anti-Lag 2 冲突治理）：XeFG 模式下低延迟后端选择策略。
+//   - AMD GPU（0x1002）：跳过 DX12 Anti-Lag 2 并让 DX11 Anti-Lag 2 退让。
+//     实机验证 AMD Anti-Lag 2 会在 Present 内插队忙等/等待，与 XeFgSwapChain 独立异步呈现线程冲突；
+//     且用户需在 Adrenalin 面板关闭 Radeon Anti-Lag。
+//   - NVIDIA GPU（0x10DE）：遵循 low_latency_enabled 与 backend（0=auto / 2=ngx）启用原生 Reflex。
+//   - 其余显卡：不启用。
+enum class LowLatencyAction : std::uint8_t
+{
+    None = 0,
+    InitNvReflex = 1,
+    SkipAmdAntiLag = 2,
+};
+
+inline constexpr LowLatencyAction select_xefg_low_latency_action(
+    bool low_latency_enabled,
+    int low_latency_backend,
+    std::uint32_t vendor_id) noexcept
+{
+    if (vendor_id == 0x1002u)
+        return LowLatencyAction::SkipAmdAntiLag;
+    if (!low_latency_enabled)
+        return LowLatencyAction::None;
+    const bool want_nv = (low_latency_backend == 2) ||
+                         (low_latency_backend == 0 && vendor_id == 0x10DEu);
+    if (want_nv && vendor_id == 0x10DEu)
+        return LowLatencyAction::InitNvReflex;
+    return LowLatencyAction::None;
+}
+
 } // namespace xefg_native

@@ -459,7 +459,8 @@ bool upload_font_atlas_locked(ID3D11Device *device, float scale)
         "直派发绕过半节拍零残留通接管调整请内细项下卡支持所选或初始化生效"
         "预设覆盖渲染重组标准质量轻量高性能开销通过为"
         "异步计算队列原版目标动态锐化最高兼容稳定探测回退显刷率"
-        "减轻区域重影画面清晰且佳取消勾选将显式混合");
+        "减轻区域重影画面清晰且佳取消勾选将显式混合"
+        "™使在板");
     builder.BuildRanges(&ranges);
 
     wchar_t win_dir[MAX_PATH] {};
@@ -1302,6 +1303,11 @@ void draw_single_page_body()
             ImGui::TextColored(ImVec4(0.45f, 0.78f, 1.00f, 1.00f), "%s",
                                tr("XeFG 帧生成（保存并重启生效）", "XeFG Frame Gen (Save & Restart)"));
         }
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.80f, 0.42f, 1.00f));
+        ImGui::TextWrapped("%s", tr(
+            "AMD 显卡使用 XeFG 时请在 Adrenalin 面板关闭 Radeon™ Anti-Lag",
+            "AMD GPUs: disable Radeon™ Anti-Lag in Adrenalin when using XeFG"));
+        ImGui::PopStyleColor();
         const char *xefg_mode_items[] = { "2x", "3x", "4x", "5x", "6x", "dynamic" };
         ImGui::SetNextItemWidth(combo_w);
         ImGui::Combo(g_rt.fg_is_xefg ? tr("XeFG 倍率", "XeFG Mode")

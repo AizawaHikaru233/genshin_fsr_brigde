@@ -1102,6 +1102,35 @@ void test_hudless_capture_policy()
     CHECK(should_capture_hudless_for_xefg(false, true, "0_off"));
 }
 
+void test_xefg_low_latency_policy()
+{
+    using namespace xefg_native;
+
+    // AMD GPU (0x1002)：无论 FbLowLatency 开关与后端配置如何，XeFG 均跳过 Anti-Lag 2（并让 DX11 退让）
+    CHECK(select_xefg_low_latency_action(true, 0, 0x1002u) == LowLatencyAction::SkipAmdAntiLag);
+    CHECK(select_xefg_low_latency_action(true, 1, 0x1002u) == LowLatencyAction::SkipAmdAntiLag);
+    CHECK(select_xefg_low_latency_action(true, 2, 0x1002u) == LowLatencyAction::SkipAmdAntiLag);
+    CHECK(select_xefg_low_latency_action(false, 0, 0x1002u) == LowLatencyAction::SkipAmdAntiLag);
+    CHECK(select_xefg_low_latency_action(false, 1, 0x1002u) == LowLatencyAction::SkipAmdAntiLag);
+    CHECK(select_xefg_low_latency_action(false, 2, 0x1002u) == LowLatencyAction::SkipAmdAntiLag);
+
+    // NVIDIA GPU (0x10DE)：仅在启用低延迟且后端为 auto(0) 或 ngx(2) 时启用原生 Reflex
+    CHECK(select_xefg_low_latency_action(true, 0, 0x10DEu) == LowLatencyAction::InitNvReflex);
+    CHECK(select_xefg_low_latency_action(true, 2, 0x10DEu) == LowLatencyAction::InitNvReflex);
+    CHECK(select_xefg_low_latency_action(true, 1, 0x10DEu) == LowLatencyAction::None);
+    CHECK(select_xefg_low_latency_action(true, -1, 0x10DEu) == LowLatencyAction::None);
+    CHECK(select_xefg_low_latency_action(true, 3, 0x10DEu) == LowLatencyAction::None);
+    CHECK(select_xefg_low_latency_action(false, 0, 0x10DEu) == LowLatencyAction::None);
+    CHECK(select_xefg_low_latency_action(false, 1, 0x10DEu) == LowLatencyAction::None);
+    CHECK(select_xefg_low_latency_action(false, 2, 0x10DEu) == LowLatencyAction::None);
+
+    // Intel (0x8086) 与未知厂商：不启用
+    CHECK(select_xefg_low_latency_action(true, 0, 0x8086u) == LowLatencyAction::None);
+    CHECK(select_xefg_low_latency_action(true, 1, 0x8086u) == LowLatencyAction::None);
+    CHECK(select_xefg_low_latency_action(true, 2, 0x8086u) == LowLatencyAction::None);
+    CHECK(select_xefg_low_latency_action(true, 0, 0u) == LowLatencyAction::None);
+}
+
 } // namespace
 
 int main()
@@ -1116,6 +1145,7 @@ int main()
     test_four_pace();
     test_first_generated_gate();
     test_low_latency_abi_layout();
+    test_xefg_low_latency_policy();
     test_osd_logic_xefg_integration();
     test_input_bank_tracker();
     if (g_failures > 0)

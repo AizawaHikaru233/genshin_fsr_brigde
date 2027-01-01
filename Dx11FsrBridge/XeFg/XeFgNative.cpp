@@ -571,23 +571,23 @@ bool init_xefg_ngx(ID3D12Device *device)
     xefg_logf(g_state.log_fn, 3, "xefg dlssg_to_xefg initialized ok dir=%s",
               wide_to_utf8(dll_dir).c_str());
 
-    // 跨厂商原生低延迟：遵循 Bridge FbLowLatency / FbLowLatencyBackend
-    if (cfg.low_latency_enabled)
+    // 2027-01-02（XeFG + AMD Anti-Lag 2 冲突治理）：遵循 Bridge FbLowLatency / FbLowLatencyBackend，
+    // AMD GPU 在 XeFG 模式下跳过 DX12 Anti-Lag 2 并让 DX11 Anti-Lag 2 退让，
+    // 避免驱动在 Present 内忙等/插入等待与 XeFgSwapChain 异步呈现线程冲突。
+    switch (select_xefg_low_latency_action(
+        cfg.low_latency_enabled, cfg.low_latency_backend, gpu.vendor_id))
     {
-        LogCallbackFn log_cb = g_state.log_fn.load(std::memory_order_acquire);
-        const bool want_nv = (cfg.low_latency_backend == 2) ||
-                             (cfg.low_latency_backend == 0 && gpu.vendor_id == 0x10DEu);
-        const bool want_amd = (cfg.low_latency_backend == 1) ||
-                              (cfg.low_latency_backend == 0 && gpu.vendor_id == 0x1002u);
-        if (want_nv && gpu.vendor_id == 0x10DEu)
-        {
-            g_state.nv_reflex.init(device, cfg.low_latency_boost, log_cb);
-        }
-        else if (want_amd && gpu.vendor_id == 0x1002u)
-        {
-            if (g_state.antilag2.init(device, cfg.antilag2_max_fps, log_cb))
-                amd_antilag2::dx11_yield_to_dx12();
-        }
+    case LowLatencyAction::InitNvReflex:
+        g_state.nv_reflex.init(device, cfg.low_latency_boost,
+                               g_state.log_fn.load(std::memory_order_acquire));
+        break;
+    case LowLatencyAction::SkipAmdAntiLag:
+        amd_antilag2::dx11_yield_to_dx12();
+        xefg_logf(g_state.log_fn, 3,
+                  "xefg antilag2 skipped reason=xefg_present_pacing (disable Radeon Anti-Lag in Adrenalin)");
+        break;
+    case LowLatencyAction::None:
+        break;
     }
     return true;
 }
