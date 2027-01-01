@@ -775,6 +775,15 @@ fsrbridge_configure_test(FfxQueueGuardTest)
 target_include_directories(FfxQueueGuardTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME FfxQueueGuardTest COMMAND FfxQueueGuardTest)
 
+# ---- RenderScaleMenuTest：Issue #52 渲染精度菜单纯逻辑、倒计时隔离与字节码匹配单测 ----
+# 零 Win32 / D3D / Detours 依赖，仅 include RenderScaleMenuLogic.h，默认构建即编译。
+add_executable(RenderScaleMenuTest
+    RenderScaleMenuTest.cpp
+)
+fsrbridge_configure_test(RenderScaleMenuTest)
+target_include_directories(RenderScaleMenuTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME RenderScaleMenuTest COMMAND RenderScaleMenuTest)
+
 if(DX11FSRBRIDGE_BUILD_TESTS)
     # il2cpp callsite hook：观察/跳过/还原模式 + per-instance 隔离 + 相机 hook。
     # 需链 Il2CppCallSiteHook.cpp。**此测试已实测通过**。

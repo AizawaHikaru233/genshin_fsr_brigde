@@ -29,6 +29,8 @@ struct SemanticMenuTargets
     std::uint32_t build_rva = 0;
     std::uint32_t update_rva = 0;
     std::uint32_t get_text_rva = 0;
+    // 2027-01-01（Issue #52）：引擎 ApplyRenderScale 入口 RVA；未唯一命中时为 0（fail-open 走菜单兜底）。
+    std::uint32_t apply_rva = 0;
     std::size_t scale_offset = 0;
 };
 

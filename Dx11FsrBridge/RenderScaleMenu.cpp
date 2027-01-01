@@ -4,6 +4,7 @@
 
 #include <Windows.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -21,6 +22,7 @@
 #include "detours.h"
 #include "Il2CppCallSiteHook.h"
 #include "RenderScaleMenu.h"
+#include "RenderScaleMenuLogic.h"
 #include "PerfProbe.h"
 
 namespace
@@ -28,21 +30,22 @@ namespace
 using build_cmd_buffers_fn = void(__fastcall *)(void *);
 using update_inner_target_fn = void(__fastcall *)(void *);
 using get_text_fn = void *(__fastcall *)(void *);
+using apply_render_scale_fn = void(__fastcall *)(float, void *);
+
+// 2027-01-01（Issue #52）：标签/倍率映射统一委托纯逻辑层，避免与 RenderScaleMenuTest 口径漂移。
+using render_scale_menu_logic::is_short_decimal_timer_text;
+using render_scale_menu_logic::k_native_labels;
+using render_scale_menu_logic::k_native_scales;
+using render_scale_menu_logic::native_label_to_index;
+using render_scale_menu_logic::native_scale_to_index;
 
 // 2026-12-19（方案 B）：运行期 9 档与标签。原先是硬编码 0.2..0.999，现改由
 // RenderScaleScales ini 键自定义；在该数组初始化（CreateThread 前）后全程只读，
 // 零热路径锁。
 std::array<float, 9> g_render_scales = k_default_render_scales;
-constexpr std::array<const wchar_t *, 9> k_native_labels {
-    L"0.6", L"0.8", L"0.9", L"1.0", L"1.1", L"1.2", L"1.3", L"1.4", L"1.5"
-};
 
 std::array<std::wstring, 9> g_bridge_labels {
     L"0.5", L"0.6", L"0.7", L"0.8", L"0.9", L"1.0", L"1.2", L"1.5", L"2.0"
-};
-
-constexpr std::array<float, 9> k_native_scales {
-    0.6f, 0.8f, 0.9f, 1.0f, 1.1f, 1.2f, 1.3f, 1.4f, 1.5f
 };
 
 struct Il2CppStringSnapshot
@@ -58,12 +61,19 @@ std::atomic_bool g_shutdown_requested { false };
 build_cmd_buffers_fn g_original_build_cmd_buffers = nullptr;
 update_inner_target_fn g_original_update_inner_target = nullptr;
 get_text_fn g_original_get_text = nullptr;
+apply_render_scale_fn g_original_apply_render_scale = nullptr;
 std::array<std::atomic<void *>, 9> g_label_replacements {};
 std::mutex g_replacement_mutex;
-std::unordered_map<std::uintptr_t, std::size_t> g_last_label_by_object;
+// 2027-01-01（Issue #52）：主路径标志（ApplyRenderScale 钩子已提交）；true 时 get_text
+// 100% 禁止改写 g_selected_index 与写盘。
+std::atomic_bool g_apply_hook_active { false };
 std::mutex g_selection_mutex;
+// 2027-01-01（Issue #52）：g_selection_mutex 只保护内存状态机；文件写盘用独立锁，
+// 两把锁永不嵌套（必须先释放 g_selection_mutex 再调 save_selection_cache / log_line）。
+std::mutex g_cache_io_mutex;
+render_scale_menu_logic::SelectionState g_selection_state;
 std::atomic_int32_t g_selected_index { -1 };
-// 2026-12-16（跨版本语义适配）：由语义扫描或 version 2 缓存动态填充，提交事务前 release 写入。
+// 2026-12-16（跨版本语义适配）：由语义扫描或 version 3 缓存动态填充，提交事务前 release 写入。
 std::atomic<std::size_t> g_render_scale_member_offset { 0 };
 std::atomic_int32_t g_last_written_index { -1 };
 std::atomic_bool g_started { false };
@@ -221,6 +231,7 @@ bool read_feature_cache(HMODULE module, const ModuleFingerprint &fingerprint,
     std::uint64_t build_rva = 0;
     std::uint64_t update_rva = 0;
     std::uint64_t get_text_rva = 0;
+    std::uint64_t apply_rva = 0;
     std::uint64_t scale_offset = 0;
     while (input >> key)
     {
@@ -231,15 +242,19 @@ bool read_feature_cache(HMODULE module, const ModuleFingerprint &fingerprint,
         else if (key == "build_rva") input >> build_rva;
         else if (key == "update_rva") input >> update_rva;
         else if (key == "get_text_rva") input >> get_text_rva;
+        else if (key == "apply_rva") input >> apply_rva;
         else if (key == "scale_offset") input >> scale_offset;
         else { std::string ignored; input >> ignored; }
     }
-    if (version != 2 ||
+    // 2027-01-01（Issue #52）：升级到 version 3（旧 version 2 自动失效重扫一次），
+    // 强制要求 update_rva 与 apply_rva 均存在且落入镜像范围。
+    if (version != 3 ||
         timestamp != fingerprint.timestamp || image_size != fingerprint.image_size ||
         checksum != fingerprint.checksum ||
         build_rva == 0 || build_rva >= fingerprint.image_size ||
+        update_rva == 0 || update_rva >= fingerprint.image_size ||
         get_text_rva == 0 || get_text_rva >= fingerprint.image_size ||
-        (update_rva != 0 && update_rva >= fingerprint.image_size) ||
+        apply_rva == 0 || apply_rva >= fingerprint.image_size ||
         scale_offset < 0x20 || scale_offset > 0x400 || (scale_offset % 4) != 0)
         return false;
 
@@ -247,15 +262,44 @@ bool read_feature_cache(HMODULE module, const ModuleFingerprint &fingerprint,
     const auto *cached_build = reinterpret_cast<const std::uint8_t *>(base + build_rva);
     const auto *cached_update = reinterpret_cast<const std::uint8_t *>(base + update_rva);
     const auto *cached_get_text = reinterpret_cast<const std::uint8_t *>(base + get_text_rva);
+    const auto *cached_apply = reinterpret_cast<const std::uint8_t *>(base + apply_rva);
 
     if (!is_executable_address(cached_build, 24) ||
         safe_decode_prologue_len(cached_build, 64, 12, 24) < 12)
         return false;
-    if (update_rva != 0 &&
-        (!is_executable_address(cached_update, 24) ||
-         safe_decode_prologue_len(cached_update, 64, 12, 24) < 12))
+    if (!is_executable_address(cached_update, 24) ||
+        safe_decode_prologue_len(cached_update, 64, 12, 24) < 12)
         return false;
     if (!is_executable_address(cached_get_text, 16))
+        return false;
+
+    // 2027-01-01（Issue #52）：对缓存中的 apply_rva 做局部语义复检。探测窗口先按
+    // VirtualQuery 裁剪到所在可执行区剩余长度，至少 0x180 字节，避免跨入不可执行页。
+    constexpr std::size_t k_apply_cache_probe_bytes = 0x400;
+    constexpr std::size_t k_apply_min_probe_bytes = 0x180;
+    MEMORY_BASIC_INFORMATION apply_mbi {};
+    std::size_t probe_len = 0;
+    if (VirtualQuery(cached_apply, &apply_mbi, sizeof(apply_mbi)) == sizeof(apply_mbi) &&
+        apply_mbi.RegionSize > 0)
+    {
+        const std::uintptr_t region_lo = reinterpret_cast<std::uintptr_t>(apply_mbi.BaseAddress);
+        const std::uintptr_t region_hi = region_lo + apply_mbi.RegionSize;
+        const std::uintptr_t apply_ptr = reinterpret_cast<std::uintptr_t>(cached_apply);
+        if (region_hi > apply_ptr)
+            probe_len = (std::min)(k_apply_cache_probe_bytes, static_cast<std::size_t>(region_hi - apply_ptr));
+    }
+    if (probe_len < k_apply_min_probe_bytes || !is_executable_address(cached_apply, probe_len))
+        return false;
+    const std::size_t apply_prologue_len =
+        safe_decode_prologue_len(cached_apply, (std::min)(static_cast<std::size_t>(64), probe_len), 12, 24);
+    if (apply_prologue_len < 12 || apply_prologue_len > 24)
+        return false;
+    if (!render_scale_menu_logic::match_apply_render_scale_body(
+            cached_apply, probe_len, static_cast<std::size_t>(scale_offset), apply_prologue_len))
+        return false;
+    if (!render_scale_menu_logic::has_direct_call_to_rva(
+            cached_apply, probe_len, static_cast<std::uint32_t>(apply_rva),
+            static_cast<std::uint32_t>(update_rva)))
         return false;
 
     // 轻量局部语义复检：Text::get_text 首指令必须为 `mov rax, [rcx+off32]; ret` (48 8B 81 <off32> C3)
@@ -272,6 +316,7 @@ bool read_feature_cache(HMODULE module, const ModuleFingerprint &fingerprint,
     out.build_rva = static_cast<std::uint32_t>(build_rva);
     out.update_rva = static_cast<std::uint32_t>(update_rva);
     out.get_text_rva = static_cast<std::uint32_t>(get_text_rva);
+    out.apply_rva = static_cast<std::uint32_t>(apply_rva);
     out.scale_offset = static_cast<std::size_t>(scale_offset);
     return true;
 }
@@ -279,19 +324,22 @@ bool read_feature_cache(HMODULE module, const ModuleFingerprint &fingerprint,
 void write_feature_cache(const ModuleFingerprint &fingerprint, const SemanticMenuTargets &targets)
 {
     // 2026-12-16（缓存完整性）：仅在全部目标与偏移均成功定位时写盘，避免写入残缺缓存。
+    // 2027-01-01（Issue #52）：升至 version 3，apply_rva 缺一不可。
     if (targets.build_rva == 0 || targets.update_rva == 0 ||
-        targets.get_text_rva == 0 || targets.scale_offset == 0)
+        targets.get_text_rva == 0 || targets.apply_rva == 0 ||
+        targets.scale_offset == 0)
         return;
     std::ofstream output(module_directory(g_bridge_module) / L"Dx11FsrBridge.features.cache", std::ios::trunc);
     if (!output)
         return;
-    output << "version 2\n"
+    output << "version 3\n"
         << "timestamp " << fingerprint.timestamp << "\n"
         << "image_size " << fingerprint.image_size << "\n"
         << "checksum " << fingerprint.checksum << "\n"
         << "build_rva " << targets.build_rva << "\n"
         << "update_rva " << targets.update_rva << "\n"
         << "get_text_rva " << targets.get_text_rva << "\n"
+        << "apply_rva " << targets.apply_rva << "\n"
         << "scale_offset " << targets.scale_offset << "\n";
 }
 
@@ -318,6 +366,8 @@ void save_selection_cache(std::int32_t index)
     if (index < 0 || index >= static_cast<std::int32_t>(g_render_scales.size()))
         return;
 
+    // 2027-01-01（Issue #52）：独立文件锁，只保护写盘；绝不与 g_selection_mutex 嵌套。
+    std::lock_guard lock(g_cache_io_mutex);
     std::ofstream output(selection_cache_path(), std::ios::trunc);
     if (!output)
         return;
@@ -403,18 +453,8 @@ bool snapshot_il2cpp_string(void *object, Il2CppStringSnapshot &snapshot)
 
 std::int32_t label_index(const Il2CppStringSnapshot &snapshot)
 {
-    // 2026-12-20：k_native_labels 全为 "0.6".."1.5"（长度 3 且第 2 字符为 '.'），
-    // 绝大多数 UI 文本在 1 次整数/字符比较后直接排除。
-    if (snapshot.length != 3 || snapshot.text[1] != L'.')
-        return -1;
-    for (std::size_t index = 0; index < k_native_labels.size(); ++index)
-    {
-        const auto length = static_cast<std::int32_t>(wcslen(k_native_labels[index]));
-        if (snapshot.length == length &&
-            std::memcmp(snapshot.text, k_native_labels[index], static_cast<std::size_t>(length) * sizeof(wchar_t)) == 0)
-            return static_cast<std::int32_t>(index);
-    }
-    return -1;
+    // 2027-01-01（Issue #52）：委托纯逻辑层 native_label_to_index，与 RenderScaleMenuTest 共用实现。
+    return native_label_to_index(snapshot.text, snapshot.length);
 }
 
 // 构造 il2cpp String 的替身（托管堆外的裸内存，布局与 il2cpp 期望一致）。
@@ -454,30 +494,6 @@ void *make_il2cpp_string(void *template_string, const wchar_t *text)
     }
 }
 
-void record_selection(void *instance, std::int32_t index)
-{
-    const auto object = reinterpret_cast<std::uintptr_t>(instance);
-    std::lock_guard lock(g_selection_mutex);
-    const auto [entry, inserted] = g_last_label_by_object.emplace(object, static_cast<std::size_t>(index));
-    if (inserted)
-    {
-        // get_text is also called while the menu enumerates every available
-        // label.  A first observation only identifies an option object; it is
-        // not evidence that the player selected that option.  Persisting it
-        // here made the final enumerated label (often 0.7) become the startup
-        // render scale on the next launch.
-        return;
-    }
-    if (entry->second == static_cast<std::size_t>(index))
-        return;
-
-    entry->second = static_cast<std::size_t>(index);
-    g_selected_index.store(index, std::memory_order_release);
-    save_selection_cache(index);
-    log_line("selection_changed index=" + std::to_string(index) +
-        " scale=" + std::to_string(g_render_scales[static_cast<std::size_t>(index)]));
-}
-
 bool seed_selection_from_native_scale(void *instance)
 {
     const std::size_t scale_offset = g_render_scale_member_offset.load(std::memory_order_acquire);
@@ -489,15 +505,8 @@ bool seed_selection_from_native_scale(void *instance)
     if (!read_float_value(reinterpret_cast<const void *>(field), native_scale))
         return false;
 
-    std::int32_t index = -1;
-    for (std::size_t candidate = 0; candidate < k_native_scales.size(); ++candidate)
-    {
-        if (std::fabs(native_scale - k_native_scales[candidate]) <= 0.0001f)
-        {
-            index = static_cast<std::int32_t>(candidate);
-            break;
-        }
-    }
+    // 2027-01-01（Issue #52）：与 ApplyRenderScale 钩子共用 native_scale_to_index（容差 0.0001f）。
+    const std::int32_t index = native_scale_to_index(native_scale);
     if (index < 0)
         return false;
 
@@ -757,11 +766,52 @@ void * __fastcall hooked_get_text(void *instance)
     if (!snapshot_il2cpp_string(text, snapshot))
         return text;
 
-    const auto index = label_index(snapshot);
+    const std::int32_t index = label_index(snapshot);
     if (index < 0)
+    {
+        // 2027-01-01（Issue #52）：热路径零锁返回；仅短小数倒计时文本才取锁打 timer_taint。
+        // 已知视觉残余（诚实记录）：起始值落在 9 档内的倒计时（如 1.0→0.9→0.8 尚未
+        // 命中 0.7 的前 ~300ms）在首次命中非 9 档小数前仍可能暂时替换标签；起始 >1.5
+        // 的倒计时（1.8→1.7→1.6→1.5…）在进入原生档位前已被 taint，全程不替换。
+        if (is_short_decimal_timer_text(snapshot.text, snapshot.length))
+        {
+            const auto object = reinterpret_cast<std::uintptr_t>(instance);
+            const std::uint64_t now_ms = GetTickCount64();
+            std::lock_guard lock(g_selection_mutex);
+            g_selection_state.note_non_scale_text(object, now_ms, true);
+        }
+        return text;
+    }
+
+    // 2027-01-01（Issue #52）：主路径（apply_hook_active == true）下 observe_scale_label
+    // 恒返回 selection_changed = false；仅 ApplyRenderScale 未命中时的兜底模式才可能在
+    // 枚举武装窗口内返回 selection_changed。锁内只操作内存状态机，锁外写盘与打日志。
+    render_scale_menu_logic::TextObservationResult decision {};
+    {
+        const auto object = reinterpret_cast<std::uintptr_t>(instance);
+        const std::uint64_t now_ms = GetTickCount64();
+        const bool apply_active = g_apply_hook_active.load(std::memory_order_acquire);
+        std::lock_guard lock(g_selection_mutex);
+        decision = g_selection_state.observe_scale_label(object, index, now_ms, apply_active);
+    }
+
+    if (decision.selection_changed && decision.new_index >= 0 &&
+        decision.new_index < static_cast<std::int32_t>(g_render_scales.size()))
+    {
+        const std::int32_t previous =
+            g_selected_index.exchange(decision.new_index, std::memory_order_acq_rel);
+        if (previous != decision.new_index)
+        {
+            save_selection_cache(decision.new_index);
+            log_line("selection_changed source=menu_fallback index=" +
+                std::to_string(decision.new_index) +
+                " scale=" + std::to_string(g_render_scales[static_cast<std::size_t>(decision.new_index)]));
+        }
+    }
+
+    if (!decision.replace_label)
         return text;
 
-    record_selection(instance, index);
     // 2026-12-20：替换字符串缓存改原子读，命中后免 g_replacement_mutex。
     void *replacement = g_label_replacements[static_cast<std::size_t>(index)].load(std::memory_order_acquire);
     if (replacement == nullptr)
@@ -805,6 +855,34 @@ bool apply_selected_render_scale(void *instance, const char *source)
     return true;
 }
 
+// 2027-01-01（Issue #52）：引擎 ApplyRenderScale(float native_scale /* xmm0 */, void *layer /* rdx */)
+// 钩子——渲染倍率选档权威入口；恢复画质菜单正常选档，并自愈旧版被 Issue #52 写坏的缓存。
+void __fastcall hooked_apply_render_scale(float native_scale, void *layer)
+{
+    const std::int32_t index = (layer != nullptr) ? native_scale_to_index(native_scale) : -1;
+    if (index >= 0)
+    {
+        // 必须先更新 g_selected_index 再调原函数：原函数 +0x9E 同步调用 UpdateInnerTarget，
+        // hooked_update_inner_target 会立刻读取 g_selected_index 写 [layer+scale_offset]；
+        // 若顺序反了会被旧档位覆盖。仅 previous != index 才写盘/打日志，同档零 I/O。
+        const std::int32_t previous = g_selected_index.exchange(index, std::memory_order_acq_rel);
+        if (previous != index)
+        {
+            save_selection_cache(index);
+            log_line("selection_changed source=apply_render_scale index=" + std::to_string(index) +
+                " native=" + std::to_string(native_scale) +
+                " scale=" + std::to_string(g_render_scales[static_cast<std::size_t>(index)]));
+        }
+    }
+
+    if (g_original_apply_render_scale != nullptr)
+        g_original_apply_render_scale(native_scale, layer);
+
+    // 原函数返回后兜底写入桥档位：覆盖 ApplyRenderScale 跳过 UpdateInnerTarget 的分支。
+    if (index >= 0)
+        apply_selected_render_scale(layer, "apply_render_scale");
+}
+
 void __fastcall hooked_update_inner_target(void *instance)
 {
     // 【诊断】FbPerfProbe：本钩子**每次被游戏调用**都会 `apply_selected_render_scale`
@@ -838,9 +916,13 @@ DWORD WINAPI initialize_menu(void *)
     const bool fingerprint_ready = get_module_fingerprint(game_module, fingerprint);
     if (fingerprint_ready && read_feature_cache(game_module, fingerprint, targets))
     {
+        const bool cache_apply = targets.apply_rva != 0;
         log_line("feature_cache_hit build_rva=0x" + hex_address(targets.build_rva) +
             " update_rva=0x" + hex_address(targets.update_rva) +
             " get_text_rva=0x" + hex_address(targets.get_text_rva) +
+            " apply_rva=0x" + hex_address(targets.apply_rva) +
+            " apply_render_scale=" + std::to_string(cache_apply ? 1 : 0) +
+            " selection_mode=" + std::string(cache_apply ? "apply_render_scale" : "menu_fallback") +
             " scale_offset=0x" + hex_address(targets.scale_offset));
     }
     else
@@ -870,7 +952,8 @@ DWORD WINAPI initialize_menu(void *)
         }
 
         if (targets.build_rva != 0 && targets.update_rva != 0 &&
-            targets.get_text_rva != 0 && targets.scale_offset != 0 && fingerprint_ready)
+            targets.get_text_rva != 0 && targets.apply_rva != 0 &&
+            targets.scale_offset != 0 && fingerprint_ready)
             write_feature_cache(fingerprint, targets);
     }
 
@@ -902,6 +985,22 @@ DWORD WINAPI initialize_menu(void *)
             " scale_offset=0x" + hex_address(targets.scale_offset));
     }
 
+    // 2027-01-01（Issue #52）：ApplyRenderScale 目标校验失败时仅跳过 apply 钩子（fail-open
+    // 到 menu_fallback），绝不阻断其余 3 个钩子。
+    void *apply_target = nullptr;
+    if (targets.apply_rva != 0)
+    {
+        void *const candidate = reinterpret_cast<void *>(base + targets.apply_rva);
+        const std::size_t apply_prologue_len = is_executable_address(candidate, 64)
+            ? safe_decode_prologue_len(reinterpret_cast<const std::uint8_t *>(candidate), 64, 12, 24)
+            : 0;
+        if (apply_prologue_len >= 12 && apply_prologue_len <= 24)
+            apply_target = candidate;
+        else
+            log_line("apply_render_scale_skipped rva=0x" + hex_address(targets.apply_rva) +
+                " reason=prologue_or_non_executable");
+    }
+
     if (g_shutdown_requested.load(std::memory_order_acquire))
         return 0;
 
@@ -919,24 +1018,39 @@ DWORD WINAPI initialize_menu(void *)
     g_original_build_cmd_buffers = reinterpret_cast<build_cmd_buffers_fn>(build_target);
     g_original_update_inner_target = reinterpret_cast<update_inner_target_fn>(update_target);
     g_original_get_text = reinterpret_cast<get_text_fn>(get_text_target);
+    g_original_apply_render_scale = apply_target != nullptr
+        ? reinterpret_cast<apply_render_scale_fn>(apply_target)
+        : nullptr;
     if (DetourAttach(reinterpret_cast<PVOID *>(&g_original_build_cmd_buffers), &hooked_build_cmd_buffers) != NO_ERROR ||
         (g_original_update_inner_target != nullptr && DetourAttach(
             reinterpret_cast<PVOID *>(&g_original_update_inner_target), &hooked_update_inner_target) != NO_ERROR) ||
-        DetourAttach(reinterpret_cast<PVOID *>(&g_original_get_text), &hooked_get_text) != NO_ERROR)
+        DetourAttach(reinterpret_cast<PVOID *>(&g_original_get_text), &hooked_get_text) != NO_ERROR ||
+        (g_original_apply_render_scale != nullptr && DetourAttach(
+            reinterpret_cast<PVOID *>(&g_original_apply_render_scale), &hooked_apply_render_scale) != NO_ERROR))
     {
+        g_apply_hook_active.store(false, std::memory_order_release);
+        g_original_apply_render_scale = nullptr;
         DetourTransactionAbort();
         log_line("hook_install_failed");
         return 0;
     }
 
+    // 2027-01-01（Issue #52）：提交前先以 release 置位主路径标志，保证钩子刚生效时
+    // get_text 即进入“禁止文本选档”模式；任何中止路径都必须清零并清空原函数指针。
+    g_apply_hook_active.store(g_original_apply_render_scale != nullptr, std::memory_order_release);
+
     if (g_shutdown_requested.load(std::memory_order_acquire))
     {
+        g_apply_hook_active.store(false, std::memory_order_release);
+        g_original_apply_render_scale = nullptr;
         DetourTransactionAbort();
         return 0;
     }
 
     if (DetourTransactionCommit() != NO_ERROR)
     {
+        g_apply_hook_active.store(false, std::memory_order_release);
+        g_original_apply_render_scale = nullptr;
         DetourTransactionAbort();
         log_line("hook_install_failed");
         return 0;
@@ -949,10 +1063,14 @@ DWORD WINAPI initialize_menu(void *)
             scales_text += ',';
         scales_text += std::to_string(g_render_scales[i]);
     }
+    const bool apply_active = g_apply_hook_active.load(std::memory_order_acquire);
     log_line("hook_ready mode=semantic_query update_inner_target=" + std::to_string(
         g_original_update_inner_target != nullptr ? 1 : 0) +
         " build_rva=0x" + hex_address(targets.build_rva) +
         " get_text_rva=0x" + hex_address(targets.get_text_rva) +
+        " apply_rva=0x" + hex_address(targets.apply_rva) +
+        " apply_render_scale=" + std::to_string(apply_active ? 1 : 0) +
+        " selection_mode=" + std::string(apply_active ? "apply_render_scale" : "menu_fallback") +
         " scale_offset=0x" + hex_address(targets.scale_offset) +
         " scales=" + scales_text);
     return 0;
@@ -1383,6 +1501,41 @@ bool detect_render_scale_menu_targets(HMODULE game_module, std::uint32_t fb_rend
     out.update_rva = update_hits[0].rva;
     out.get_text_rva = get_text_hits[0];
     out.scale_offset = update_hits[0].scale_offset;
+
+    // 4) 2027-01-01（Issue #52）：沿 UpdateInnerTarget 直接调用者扫描唯一的 ApplyRenderScale：
+    //    调用者本身来自 rvas 真实函数起点；仅 apply_hits.size() == 1 时填 apply_rva，
+    //    否则 fail-open 置 0（降级到加固后的菜单枚举兜底），绝不阻断菜单模块启动。
+    std::vector<std::size_t> update_callers;
+    scan_il2cpp_calls_to(update_hits[0].rva, update_callers, false);
+    std::vector<std::uint32_t> apply_hits;
+    for (const std::size_t caller_idx : update_callers)
+    {
+        if (caller_idx >= rvas.size())
+            continue;
+        const std::uint32_t fn_rva = rvas[caller_idx];
+        const std::uint32_t next_rva = (caller_idx + 1 < rvas.size())
+            ? rvas[caller_idx + 1]
+            : static_cast<std::uint32_t>(il2_end);
+        if (next_rva <= fn_rva || next_rva - fn_rva < 32u || next_rva - fn_rva > 0x10000u)
+            continue;
+        const std::size_t fn_size = next_rva - fn_rva;
+        if (!is_executable_address(reinterpret_cast<const void *>(base + fn_rva), fn_size))
+            continue;
+        std::vector<std::uint8_t> code(fn_size);
+        if (!safe_copy_bytes(reinterpret_cast<const void *>(base + fn_rva), code.data(), fn_size))
+            continue;
+        const std::size_t prologue_len =
+            safe_decode_prologue_len(code.data(), (std::min)(fn_size, static_cast<std::size_t>(64)), 12, 24);
+        if (prologue_len < 12 || prologue_len > 24)
+            continue;
+        if (render_scale_menu_logic::match_apply_render_scale_body(
+                code.data(), fn_size, out.scale_offset, prologue_len))
+            apply_hits.push_back(fn_rva);
+    }
+    if (apply_hits.size() == 1)
+        out.apply_rva = apply_hits[0];
+    else
+        out.apply_rva = 0;
     return true;
 }
 
