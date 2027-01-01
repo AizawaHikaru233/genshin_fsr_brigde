@@ -3326,6 +3326,15 @@ void load_config()
     else
         ngx_reflex::set_mode(ngx_reflex::Mode::Off);
     ngx_reflex::set_conflict_probe(&optiscaler_reflex_conflict_probe);
+    // 2027-01-01（PCL Stats 接入）：注入 BridgeOsd 观察者 setter，供 NgxReflex 注册/条件清理 WndProc ping 回调；
+    // msg==0 或 cb==nullptr 走条件清理，绝不误清 NgxDlssG 的 observer。
+    ngx_reflex::set_pcl_ping_observer_setter(
+        [](std::uint32_t msg, void (*cb)() noexcept) noexcept {
+            if (msg == 0u || cb == nullptr)
+                bridge_osd::clear_pcl_ping_observer_if(cb);
+            else
+                bridge_osd::set_pcl_ping_observer(static_cast<UINT>(msg), cb);
+        });
 
     // ---- NgxDlssgMode（2026-12-25 合并键；仅 FbFrameGen=1 且非 native 帧生成后端时生效）----
     {
@@ -4670,16 +4679,20 @@ void install_loader_hooks_for_loaded_modules()
         LOG_INFO(blog::cat::core, summary);
 }
 
-#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
 // 2026-12-21（退出崩溃修复）：宿主 ExitProcess 在进入 LdrShutdownProcess 之前钩出，
 // 在 loader lock 尚未持有时按序释放 D3D12/Streamline/NGX 资源并调用 slShutdown()，
 // 避免 nvngx_dlssg.dll 先于 sl.dlss_g.dll 执行静态析构导致 NVSDK_NGX_D3D12_ReleaseFeature
 // 访问已销毁单例（AV=0x48）并死锁崩溃处理器。
+// 2027-01-01（BLOCKER-1）：整块守卫改为 NGX，覆盖 FbFrameGen=0 / DLSSG=OFF 构型下的
+// NgxReflex PCL Stats 优雅停线程与 ETW 注销；DLSS-G 专属清理与标志独立用 DLSSG 守卫。
 using ExitProcessFn = VOID(WINAPI *)(UINT);
 std::atomic<ExitProcessFn> g_original_exit_process { nullptr };
 std::mutex g_exit_process_cleanup_mutex;
 std::atomic<bool> g_exit_process_hook_installed { false };
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
 std::atomic<bool> g_exit_process_cleanup_done { false };
+#endif
 
 VOID WINAPI hooked_exit_process(UINT exit_code)
 {
@@ -4688,10 +4701,12 @@ VOID WINAPI hooked_exit_process(UINT exit_code)
         // 多线程同时调 ExitProcess 时，非首个线程必须等清理完成后再进入系统停机，
         // 防止与 DllMain(DETACH) 的 detach_on_process_exit 并发竞态。
         std::lock_guard<std::mutex> lock(g_exit_process_cleanup_mutex);
-#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
-        // 2026-12-27（DLSS-G PCL Ping 握手）：退出清理期无条件解除 observer，即使 Streamline 未加载也幂等无害。
-        bridge_osd::set_pcl_ping_observer(0u, nullptr);
-#endif
+        // 2027-01-01（PCL Stats 接入）：离开 loader-lock 的优雅退出点，无条件幂等停 ping 线程并注销 ETW；
+        // 未武装 / 非 N 卡 / 未启动时为空转，不依赖 DLSS-G 是否加载。
+        ngx_reflex::pre_exit_shutdown();
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+        // 2026-12-27（PCL Ping 握手）：退出清理期条件清理 DLSS-G 的 observer（不误清 Reflex）。
+        bridge_osd::clear_pcl_ping_observer_if(&ngx_dlssg::on_pcl_ping_message);
         if (!g_exit_process_cleanup_done.load(std::memory_order_acquire) &&
             ngx_dlssg::is_streamline_loaded())
         {
@@ -4717,6 +4732,7 @@ VOID WINAPI hooked_exit_process(UINT exit_code)
             g_exit_process_cleanup_done.store(true, std::memory_order_release);
             LOG_INFO(blog::cat::fg, "ngx_dlssg pre_exit_shutdown done");
         }
+#endif
     }
     ExitProcessFn orig = g_original_exit_process.load(std::memory_order_acquire);
     if (orig != nullptr)
@@ -4729,12 +4745,15 @@ void install_exit_process_hook()
 {
     if (g_exit_process_hook_installed.load(std::memory_order_acquire))
         return;
-#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
-    if (!g_config.fb_frame_gen || g_config.fb_frame_gen_backend == FgBackendPref::Native)
+    // 2027-01-01（BLOCKER-1）：启动期 g_adapter_vendor 未解析，按配置判定是否覆盖 DLSS-G 或 Reflex；
+    // 任一开启即安装 ExitProcess IAT 钩子，保证 FbFrameGen=0 / DLSSG=OFF 构型也能优雅停止 ping 线程。
+    const bool want_dlssg =
+        g_config.fb_frame_gen && g_config.fb_frame_gen_backend != FgBackendPref::Native;
+    const bool want_reflex =
+        g_config.fb_low_latency != ngx_reflex::Mode::Off &&
+        g_config.fb_low_latency_backend != BackendPref::Native;
+    if (!want_dlssg && !want_reflex)
         return;
-#else
-    return;
-#endif
     HMODULE main_mod = GetModuleHandleW(nullptr);
     if (main_mod == nullptr)
         return;
@@ -5239,14 +5258,21 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_in
         low_latency_uses_reflex() && (flags & DXGI_PRESENT_TEST) == 0;
     if (reflex_present)
         ngx_reflex::on_present_pre(swapchain);
+#else
+    // 2027-01-01（MINOR-1）：NGX=OFF 构型下无 reflex_present，补常量避免 C2065 / 未用变量。
+    const bool reflex_present = false;
 #endif
     // 2026-12-25（Feat OSD v2）：原生 D3D11 交换链路径在 Present 前合成内置 OSD（关闭态零 GetBuffer）。
-    if (g_config.fb_osd && (flags & DXGI_PRESENT_TEST) == 0)
+    if ((flags & DXGI_PRESENT_TEST) == 0)
     {
-        if (desc_available && desc.OutputWindow != nullptr)
+        // 2027-01-01（PCL Stats 接入）：Reflex 激活时即使 OSD 关闭也需捕获游戏窗口句柄以安装 WndProc 观测；
+        // render_on_swapchain 仍仅在 FbOsd 开启时调用，不因 desc_available/OutputWindow 为假被跳过。
+        if ((g_config.fb_osd || reflex_present) && desc_available &&
+            desc.OutputWindow != nullptr)
             bridge_osd::on_hwnd_seen(desc.OutputWindow);
-        bridge_osd::render_on_swapchain(
-            swapchain, g_osd_swapchain_hdr10.load(std::memory_order_acquire));
+        if (g_config.fb_osd)
+            bridge_osd::render_on_swapchain(
+                swapchain, g_osd_swapchain_hdr10.load(std::memory_order_acquire));
     }
     const HRESULT present_hr = original_present(swapchain, sync_interval, flags);
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
@@ -13577,9 +13603,9 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             // 避免共享外部 D3D12 设备在代理销毁后仍指向已释放设备（含 FFX 与 NGX 两处引用）。
             cb.on_destroy = []() {
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
-                // 2026-12-27（DLSS-G PCL Ping 握手）：销毁代理交换链时清零 observer；
-                // NgxDlssG::on_destroy() 保留 g_pcl_ping_msg 以便同设备重建交换链后恢复。
-                bridge_osd::set_pcl_ping_observer(0u, nullptr);
+                // 2027-01-01（PCL Stats 接入）：销毁代理交换链时仅条件清理 DLSS-G 的 observer，
+                // 绝不误清 NgxReflex 的 observer；NgxDlssG::on_destroy() 保留 g_pcl_ping_msg 以便重建恢复。
+                bridge_osd::clear_pcl_ping_observer_if(&ngx_dlssg::on_pcl_ping_message);
 #endif
                 ffx::set_fg_frame_export_callback(nullptr);
                 ffx::set_overlay_fg_ui_callbacks(nullptr, nullptr);
@@ -15126,7 +15152,7 @@ void initialize()
     LOG_DEBUG(blog::cat::hook, std::string("d3d11_loaded=") + (GetModuleHandleW(L"d3d11.dll") != nullptr ? "1" : "0"));
     install_create_hooks_for_loaded_modules();
     install_loader_hooks_for_loaded_modules();
-#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
     install_exit_process_hook();
 #endif
 }
@@ -15246,7 +15272,7 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         }
         else
         {
-#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
             uninstall_exit_process_hook();
 #endif
             uninstall_swapchain_detour_hooks();

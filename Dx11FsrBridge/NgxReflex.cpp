@@ -1,6 +1,8 @@
 #include "NgxReflex.h"
 
 #include <Windows.h>
+#include <evntrace.h>
+#include <TraceLoggingProvider.h>
 #include <d3d11.h>
 #include <d3d12.h>
 #include <dxgi.h>
@@ -17,8 +19,20 @@
 
 #include "BridgeLogger.h"
 
+#pragma comment(lib, "advapi32.lib")
+
 namespace ngx_reflex
 {
+
+// 2027-01-01（PCL Stats 接入）：ETW 提供程序元数据精确对齐 sl.pcl.dll（提供程序名、GUID、事件名）；
+// NVIDIA App 信息浮窗 / FrameView 依赖该提供程序读取 PC 延迟（PCL）。
+// 必须定义在 ngx_reflex 命名空间（非匿名命名空间），由本 TU 独占使用。
+TRACELOGGING_DEFINE_PROVIDER(
+    g_ngx_reflex_pcl_provider,
+    "PCLStatsTraceLoggingProvider",
+    // {0d216f06-82a6-4d49-bc4f-8f38ae56efab}
+    (0x0d216f06, 0x82a6, 0x4d49, 0xbc, 0x4f, 0x8f, 0x38, 0xae, 0x56, 0xef, 0xab));
+
 namespace
 {
 
@@ -254,6 +268,23 @@ std::atomic<bool> g_applied_boost { false };
 std::atomic<bool> g_render_submit_pending { false };
 std::atomic<DWORD> g_present_thread_id { 0 };
 
+// 2027-01-01（PCL Stats 接入）：唯一锁序 g_pcl_lifecycle_mutex -> g_mutex，严禁反向；
+// g_pcl_lifecycle_mutex 仅保护 ETW 注册/注销与 ping 线程启停（冷路径），热路径永不触碰。
+// g_pcl_quit_event_atomic 供 detach_on_process_exit 在 loader-lock 下无锁 SetEvent。
+std::mutex g_pcl_lifecycle_mutex;
+bool g_pcl_provider_registered = false; // 仅持 g_pcl_lifecycle_mutex 访问
+HANDLE g_pcl_quit_event = nullptr;      // 仅持 g_pcl_lifecycle_mutex 访问
+HANDLE g_pcl_ping_thread = nullptr;     // 仅持 g_pcl_lifecycle_mutex 访问
+std::atomic<HANDLE> g_pcl_quit_event_atomic { nullptr };
+std::atomic<bool> g_pcl_stats_enabled { false };
+std::atomic<bool> g_pcl_etw_active { false };
+std::atomic<std::uint32_t> g_pcl_ping_msg { 0u };
+std::atomic<bool> g_pcl_ping_pending { false };
+std::atomic<std::uint64_t> g_pcl_ping_rx_count { 0u };
+std::atomic<bool> g_pcl_ping_emitted_logged { false };
+std::atomic<bool> g_pcl_ping_nvapi_warn_logged { false };
+std::atomic<PclPingObserverSetterFn> g_pcl_observer_setter { nullptr };
+
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
 // 专用锁 + 静态缓冲：15,400 B 不放栈上，且不占 g_mutex；uint32 计数规避 MSVC 19.52 /O2 64 位位掩码误优化。
 std::mutex g_diag_latency_mutex;
@@ -262,11 +293,331 @@ std::atomic<std::uint32_t> g_diag_sleep_count { 0 };
 std::atomic<std::uint32_t> g_diag_latency_warn_count { 0 };
 #endif
 
+// ============================================================================
+// PCL Stats（2027-01-01）：对齐 sl.pcl.dll 的 ETW TraceLogging + Ping WndProc 握手
+// ============================================================================
+
+// 分层锁屏障：调用方已持 g_pcl_lifecycle_mutex；短暂获取并释放内层 g_mutex，
+// 确保渲染线程与 ETW CAPTURE_STATE 回调都不再处于 TraceLoggingWrite 内才开始注销。
+void pcl_etw_barrier_locked() noexcept
+{
+    std::lock_guard barrier_lock(g_mutex);
+}
+
+VOID NTAPI pcl_stats_enable_callback(LPCGUID source_id, ULONG is_enabled, UCHAR level,
+                                     ULONGLONG match_any_keyword, ULONGLONG match_all_keyword,
+                                     PEVENT_FILTER_DESCRIPTOR filter_data,
+                                     PVOID callback_context)
+{
+    (void)source_id;
+    (void)level;
+    (void)match_any_keyword;
+    (void)match_all_keyword;
+    (void)filter_data;
+    // 按 TraceLoggingRegisterEx(..., &pcl_stats_enable_callback, nullptr) 约定传入 nullptr，绝不解引用。
+    (void)callback_context;
+    if (is_enabled == EVENT_CONTROL_CODE_DISABLE_PROVIDER)
+    {
+        g_pcl_stats_enabled.store(false, std::memory_order_release);
+    }
+    else if (is_enabled == EVENT_CONTROL_CODE_ENABLE_PROVIDER)
+    {
+        g_pcl_stats_enabled.store(true, std::memory_order_release);
+    }
+    else if (is_enabled == EVENT_CONTROL_CODE_CAPTURE_STATE)
+    {
+        // 2027-01-01（MAJOR-2）：与 stop_pcl_stats() 的 TraceLoggingUnregister 串行化；
+        // 回调只取 g_mutex，不取 g_pcl_lifecycle_mutex，不产生锁序反转。
+        std::lock_guard lock(g_mutex);
+        if (g_pcl_etw_active.load(std::memory_order_acquire) &&
+            !g_exiting.load(std::memory_order_acquire))
+        {
+            TraceLoggingWrite(g_ngx_reflex_pcl_provider, "PCLStatsFlags",
+                              TraceLoggingUInt32(0u, "Flags"));
+        }
+    }
+}
+
+DWORD WINAPI pcl_ping_thread_proc(LPVOID param)
+{
+    HANDLE quit_event = static_cast<HANDLE>(param);
+    // 2027-01-01（xorshift32）：线程局部随机源规避 CRT rand() 全局锁；零种子保护避免序列退化。
+    std::uint32_t rng = static_cast<std::uint32_t>(GetTickCount64()) ^
+                        static_cast<std::uint32_t>(GetCurrentThreadId()) ^ 0x9E3779B9u;
+    if (rng == 0u)
+        rng = 0x9E3779B9u;
+    for (;;)
+    {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        const DWORD wait_rc = WaitForSingleObject(quit_event, compute_pcl_ping_interval_ms(rng));
+        if (wait_rc != WAIT_TIMEOUT)
+            break;
+        if (g_exiting.load(std::memory_order_acquire) ||
+            !g_pcl_etw_active.load(std::memory_order_acquire))
+            break;
+        // 浮窗/FrameView 未开启时零 GetForegroundWindow、零 PostMessageW、零 ETW 写入。
+        if (!g_pcl_stats_enabled.load(std::memory_order_acquire))
+            continue;
+        const std::uint32_t ping_msg = g_pcl_ping_msg.load(std::memory_order_acquire);
+        if (!is_valid_pcl_ping_message(ping_msg))
+            continue;
+        HWND fg = GetForegroundWindow();
+        DWORD fg_pid = 0;
+        if (fg == nullptr || GetWindowThreadProcessId(fg, &fg_pid) == 0 ||
+            fg_pid != GetCurrentProcessId())
+            continue;
+        // 严格对齐 sl.pcl.dll：先写 PCLStatsInput（MsgId），再向游戏窗口投递 ping 消息。
+        TraceLoggingWrite(g_ngx_reflex_pcl_provider, "PCLStatsInput",
+                          TraceLoggingUInt32(ping_msg, "MsgId"));
+        PostMessageW(fg, static_cast<UINT>(ping_msg), 0, 0);
+    }
+    return 0;
+}
+
+// 2027-01-01（启动期已发 PCLStatsInit 后的完整回滚）：仅在持有 g_pcl_lifecycle_mutex 时调用。
+void rollback_pcl_stats_after_init_locked(HANDLE qe) noexcept
+{
+    g_pcl_etw_active.store(false, std::memory_order_release);
+    pcl_etw_barrier_locked();
+    TraceLoggingWrite(g_ngx_reflex_pcl_provider, "PCLStatsShutdown");
+    TraceLoggingUnregister(g_ngx_reflex_pcl_provider);
+    g_pcl_provider_registered = false;
+    g_pcl_quit_event_atomic.store(nullptr, std::memory_order_release);
+    g_pcl_quit_event = nullptr;
+    g_pcl_ping_msg.store(0u, std::memory_order_release);
+    CloseHandle(qe);
+}
+
+void start_pcl_stats() noexcept
+{
+    std::lock_guard lifecycle_lock(g_pcl_lifecycle_mutex);
+    if (g_exiting.load(std::memory_order_acquire) ||
+        g_yielded.load(std::memory_order_acquire) ||
+        g_disabled.load(std::memory_order_acquire) ||
+        !g_armed.load(std::memory_order_acquire))
+        return;
+    const PclPingObserverSetterFn setter =
+        g_pcl_observer_setter.load(std::memory_order_acquire);
+    if (g_pcl_provider_registered)
+    {
+        const std::uint32_t existing_msg = g_pcl_ping_msg.load(std::memory_order_acquire);
+        if (setter != nullptr && is_valid_pcl_ping_message(existing_msg))
+            setter(existing_msg, &on_pcl_ping_message);
+        return;
+    }
+    const UINT reg_msg = RegisterWindowMessageW(L"PC_Latency_Stats_Ping");
+    if (reg_msg == 0u ||
+        !is_valid_pcl_ping_message(static_cast<std::uint32_t>(reg_msg)))
+    {
+        LOG_WARN(blog::cat::upscale, "ngx_reflex pcl_ping_unavailable reason=reg_msg_failed");
+        return;
+    }
+    HANDLE qe = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (qe == nullptr)
+    {
+        LOG_WARN(blog::cat::upscale, "ngx_reflex pcl_ping_unavailable reason=create_event_failed");
+        return;
+    }
+    const HRESULT reg_hr = TraceLoggingRegisterEx(g_ngx_reflex_pcl_provider,
+                                                  &pcl_stats_enable_callback, nullptr);
+    if (reg_hr != S_OK)
+    {
+        CloseHandle(qe);
+        LOG_WARN(blog::cat::upscale,
+                 "ngx_reflex pcl_ping_unavailable reason=etw_register_failed hr=" +
+                     std::to_string(static_cast<long>(reg_hr)));
+        return;
+    }
+    g_pcl_provider_registered = true;
+    g_pcl_quit_event = qe;
+    g_pcl_quit_event_atomic.store(qe, std::memory_order_seq_cst);
+    // 2027-01-01（MAJOR-3，Dekker seq_cst 握手）：与 detach_on_process_exit 的
+    // g_exiting.store(true, seq_cst) + g_pcl_quit_event_atomic.load(seq_cst) 配对；
+    // 命中即完整回滚，绝不建线程或发布 observer。
+    if (g_exiting.load(std::memory_order_seq_cst) ||
+        g_yielded.load(std::memory_order_acquire) ||
+        g_disabled.load(std::memory_order_acquire) ||
+        !g_armed.load(std::memory_order_acquire))
+    {
+        g_pcl_quit_event_atomic.store(nullptr, std::memory_order_release);
+        g_pcl_quit_event = nullptr;
+        TraceLoggingUnregister(g_ngx_reflex_pcl_provider);
+        g_pcl_provider_registered = false;
+        CloseHandle(qe);
+        return;
+    }
+    const std::uint32_t ping_msg = static_cast<std::uint32_t>(reg_msg);
+    g_pcl_ping_msg.store(ping_msg, std::memory_order_release);
+    g_pcl_ping_pending.store(false, std::memory_order_release);
+    g_pcl_etw_active.store(true, std::memory_order_release);
+    TraceLoggingWrite(g_ngx_reflex_pcl_provider, "PCLStatsInit");
+    if (g_exiting.load(std::memory_order_seq_cst))
+    {
+        rollback_pcl_stats_after_init_locked(qe);
+        return;
+    }
+    HANDLE thread = CreateThread(nullptr, 0, &pcl_ping_thread_proc, qe, 0, nullptr);
+    if (thread == nullptr)
+    {
+        rollback_pcl_stats_after_init_locked(qe);
+        LOG_WARN(blog::cat::upscale, "ngx_reflex pcl_ping_unavailable reason=create_thread_failed");
+        return;
+    }
+    g_pcl_ping_thread = thread;
+    if (setter != nullptr)
+        setter(ping_msg, &on_pcl_ping_message);
+    LOG_INFO(blog::cat::upscale,
+             "ngx_reflex pcl_ping_ready msg=" + std::to_string(static_cast<unsigned long>(ping_msg)));
+}
+
+void stop_pcl_stats() noexcept
+{
+    // 2027-01-01（严格幂等）：绝不在 DllMain / loader-lock 下调用；
+    // 线程句柄与 quit_event 关闭后均显式置空，重复调用不会二次 CloseHandle。
+    std::lock_guard lifecycle_lock(g_pcl_lifecycle_mutex);
+    const PclPingObserverSetterFn setter =
+        g_pcl_observer_setter.load(std::memory_order_acquire);
+    if (setter != nullptr)
+        setter(0u, &on_pcl_ping_message); // 条件清零，绝不误清 NgxDlssG 的 observer
+    g_pcl_ping_msg.store(0u, std::memory_order_release);
+    g_pcl_ping_pending.store(false, std::memory_order_release);
+    g_pcl_stats_enabled.store(false, std::memory_order_release);
+    if (g_pcl_quit_event != nullptr)
+        SetEvent(g_pcl_quit_event);
+    bool thread_stopped = (g_pcl_ping_thread == nullptr);
+    if (g_pcl_ping_thread != nullptr)
+    {
+        const DWORD wait_rc = WaitForSingleObject(g_pcl_ping_thread, 1000u);
+        if (wait_rc == WAIT_OBJECT_0)
+        {
+            CloseHandle(g_pcl_ping_thread);
+            g_pcl_ping_thread = nullptr;
+            thread_stopped = true;
+        }
+    }
+    if (!thread_stopped)
+    {
+        // 2027-01-01（MAJOR-1）：等待超时说明线程可能仍持有 event/ETW，保留句柄与注册不释放防 UAF。
+        return;
+    }
+    g_pcl_etw_active.store(false, std::memory_order_release);
+    pcl_etw_barrier_locked();
+    if (g_pcl_provider_registered)
+    {
+        TraceLoggingWrite(g_ngx_reflex_pcl_provider, "PCLStatsShutdown");
+        TraceLoggingUnregister(g_ngx_reflex_pcl_provider);
+        g_pcl_provider_registered = false;
+    }
+    g_pcl_quit_event_atomic.store(nullptr, std::memory_order_release);
+    if (g_pcl_quit_event != nullptr)
+    {
+        CloseHandle(g_pcl_quit_event);
+        g_pcl_quit_event = nullptr;
+    }
+}
+
+// 2027-01-01（PCL Stats 接入）：主渲染路径发射 PCLStatsEvent；调用前提为持 g_mutex。
+// 无 ETW 会话时仅常数级标志判断跳过，无计时探针、无日志、无分配。
+void emit_pcl_stats_event_locked(LatencyMarker marker, std::uint64_t frame_id) noexcept
+{
+    if (!g_pcl_etw_active.load(std::memory_order_acquire) ||
+        g_exiting.load(std::memory_order_acquire))
+        return;
+    TraceLoggingWrite(g_ngx_reflex_pcl_provider, "PCLStatsEvent",
+                      TraceLoggingUInt32(static_cast<std::uint32_t>(marker), "Marker"),
+                      TraceLoggingUInt64(static_cast<UINT64>(frame_id), "FrameID"));
+}
+
+// 锁内只收集日志字段，所有字符串拼接与日志输出由调用方在释放 g_mutex 后执行。
+struct PclPingLog
+{
+    bool log_emitted = false;
+    bool log_nvapi_warn = false;
+    int nvapi_rc = 0;
+    unsigned long nvapi_crash = 0;
+    std::uint64_t rx_count = 0;
+};
+
+// 2027-01-01（PC_LATENCY_PING=8）：调用前提为持 g_mutex 且处于 marker 成功分支；
+// 先发 ETW PCLStatsEvent(8)，再 fail-open 调 NVAPI SetLatencyMarker(8)（失败绝不锁存 disabled）。
+void emit_pending_pcl_ping_locked(std::uint64_t frame_id, PclPingLog *log_out) noexcept
+{
+    if (frame_id == 0u || !g_pcl_ping_pending.exchange(false, std::memory_order_acq_rel))
+        return;
+    emit_pcl_stats_event_locked(LatencyMarker::PcLatencyPing, frame_id);
+    int nvapi_rc = -1;
+    unsigned long nvapi_crash = 0;
+    if (g_api.set_latency_marker != nullptr && g_device)
+    {
+        LatencyMarkerParams params {};
+        params.version = kLatencyMarkerParamsVersion;
+        params.frameID = frame_id;
+        params.markerType = static_cast<std::uint32_t>(LatencyMarker::PcLatencyPing);
+        nvapi_rc = se_d3d_set_latency_marker(
+            g_api.set_latency_marker, g_device.Get(), &params, &nvapi_crash);
+    }
+    if (!g_pcl_ping_emitted_logged.exchange(true, std::memory_order_acq_rel))
+    {
+        if (log_out != nullptr)
+        {
+            log_out->log_emitted = true;
+            log_out->nvapi_rc = nvapi_rc;
+            log_out->nvapi_crash = nvapi_crash;
+            log_out->rx_count = g_pcl_ping_rx_count.load(std::memory_order_relaxed);
+        }
+    }
+    if ((nvapi_rc != 0 || nvapi_crash != 0) &&
+        !g_pcl_ping_nvapi_warn_logged.exchange(true, std::memory_order_acq_rel))
+    {
+        if (log_out != nullptr)
+        {
+            log_out->log_nvapi_warn = true;
+            log_out->nvapi_rc = nvapi_rc;
+            log_out->nvapi_crash = nvapi_crash;
+        }
+    }
+}
+
+// 2027-01-01（PCL Stats loader-lock 纪律）：DllMain 退出路径只做原子置位 + SetEvent，
+// 绝不取锁、绝不等待线程、绝不 TraceLoggingUnregister（随进程回收）。
+void pcl_stats_detach_atomic() noexcept
+{
+    g_pcl_etw_active.store(false, std::memory_order_release);
+    g_pcl_stats_enabled.store(false, std::memory_order_release);
+    g_pcl_ping_msg.store(0u, std::memory_order_release);
+    g_pcl_ping_pending.store(false, std::memory_order_release);
+    HANDLE qe = g_pcl_quit_event_atomic.load(std::memory_order_seq_cst);
+    if (qe != nullptr)
+        SetEvent(qe);
+}
+
 std::string hex32(unsigned long value)
 {
     char buf[16] {};
     std::snprintf(buf, sizeof(buf), "0x%08lX", value);
     return std::string(buf);
+}
+
+// 2027-01-01（PCL Stats 锁外日志）：字符串拼接与日志输出必须在释放 g_mutex 后执行。
+void log_pcl_ping(const PclPingLog &ping_log)
+{
+    if (ping_log.log_emitted)
+    {
+        LOG_INFO(blog::cat::upscale,
+                 "ngx_reflex pcl_ping_emitted nvapi_rc=" + std::to_string(ping_log.nvapi_rc) +
+                     " rx=" + std::to_string(ping_log.rx_count));
+    }
+    if (ping_log.log_nvapi_warn)
+    {
+        std::string detail = "ngx_reflex pcl_ping_nvapi_warn rc=" +
+                             std::to_string(ping_log.nvapi_rc);
+        if (ping_log.nvapi_crash != 0)
+            detail += " ex=" + hex32(ping_log.nvapi_crash);
+        detail += " rx=" + std::to_string(ping_log.rx_count);
+        LOG_WARN(blog::cat::upscale, detail);
+    }
 }
 
 // 失败锁存参数包：锁内只装 POD/局部引用，解锁后才调 SetSleepMode(disable) 与写日志。
@@ -307,6 +658,8 @@ void execute_failure_plan(const FailurePlan &plan)
     if (plan.crash != 0)
         detail += " ex=" + hex32(plan.crash);
     LOG_ERROR(blog::cat::upscale, std::string("ngx_reflex disabled reason=") + plan.reason + detail);
+    // 2027-01-01（PCL Stats 接入）：在 g_mutex 外优雅停 ping 线程并注销 ETW（幂等）。
+    stop_pcl_stats();
 }
 
 // 激活期（尚未进入 g_armed）失败：置原子标志并只记一次错误。
@@ -587,6 +940,8 @@ bool try_arm(void *swapchain, void *explicit_device)
     armed += " vrr=" + std::to_string(fs_vrr);
     armed += " cpl_vsync=" + std::to_string(cpl_vsync);
     LOG_INFO(blog::cat::upscale, armed);
+    // 2027-01-01（PCL Stats 接入）：已提交 g_armed 且释放 g_mutex 后启动 ETW/ping 线程（fail-open）。
+    start_pcl_stats();
     return true;
 }
 
@@ -609,6 +964,7 @@ bool rebind_device(void *swapchain, void *explicit_device)
                 g_applied_boost.store(false, std::memory_order_release);
                 g_sleep_reapply_pending = false;
                 g_render_submit_pending.store(false, std::memory_order_release);
+                g_pcl_ping_pending.store(false, std::memory_order_release);
                 g_present_thread_id.store(0, std::memory_order_release);
                 if (decision.newly_disabled)
                     g_disabled.store(true, std::memory_order_release);
@@ -648,24 +1004,45 @@ bool rebind_device(void *swapchain, void *explicit_device)
                 g_sleep_mode_dirty.store(true, std::memory_order_release);
             }
             g_render_submit_pending.store(false, std::memory_order_release);
+            g_pcl_ping_pending.store(false, std::memory_order_release);
             g_present_thread_id.store(GetCurrentThreadId(), std::memory_order_release);
             (void)frame_reset_binding(g_frame);
             keep_armed = true;
         }
     }
+    if (keep_armed)
+    {
+        // 2027-01-01（PCL Stats 重绑恢复）：设备重绑成功后锁外重新注册 WndProc observer；
+        // 仅当 ETW 已激活且未退让/未退出（停止期 observer 可能已被条件清理）。
+        const std::uint32_t ping_msg = g_pcl_ping_msg.load(std::memory_order_acquire);
+        const PclPingObserverSetterFn setter =
+            g_pcl_observer_setter.load(std::memory_order_acquire);
+        if (g_pcl_etw_active.load(std::memory_order_acquire) &&
+            is_valid_pcl_ping_message(ping_msg) &&
+            !g_yielded.load(std::memory_order_acquire) &&
+            !g_exiting.load(std::memory_order_acquire) &&
+            setter != nullptr)
+            setter(ping_msg, &on_pcl_ping_message);
+    }
     return keep_armed;
 }
 
-bool emit_markers_locked(const FrameActions &actions, int &failure_rc, unsigned long &failure_crash)
+bool emit_markers_locked(const FrameActions &actions, int &failure_rc, unsigned long &failure_crash,
+                         bool emit_ping_before_present, PclPingLog *ping_log) noexcept
 {
     if (g_api.set_latency_marker == nullptr || !g_device)
         return false;
     for (std::size_t i = 0; i < actions.marker_count; ++i)
     {
+        const LatencyMarker marker = actions.markers[i];
+        // 2027-01-01（PCL Stats 接入）：PC_LATENCY_PING(8) 严格插在 0 之后、PresentStart(4) 之前。
+        if (emit_ping_before_present && marker == LatencyMarker::PresentStart &&
+            ping_log != nullptr)
+            emit_pending_pcl_ping_locked(actions.frame_id, ping_log);
         LatencyMarkerParams params {};
         params.version = kLatencyMarkerParamsVersion;
         params.frameID = actions.frame_id;
-        params.markerType = static_cast<std::uint32_t>(actions.markers[i]);
+        params.markerType = static_cast<std::uint32_t>(marker);
         unsigned long crash = 0;
         const int rc = se_d3d_set_latency_marker(
             g_api.set_latency_marker, g_device.Get(), &params, &crash);
@@ -675,6 +1052,7 @@ bool emit_markers_locked(const FrameActions &actions, int &failure_rc, unsigned 
             failure_crash = crash;
             return true;
         }
+        emit_pcl_stats_event_locked(marker, actions.frame_id);
     }
     return false;
 }
@@ -758,6 +1136,24 @@ void set_conflict_probe(ConflictProbeFn probe) noexcept
     g_conflict_probe.store(probe, std::memory_order_release);
 }
 
+void set_pcl_ping_observer_setter(PclPingObserverSetterFn setter) noexcept
+{
+    g_pcl_observer_setter.store(setter, std::memory_order_release);
+}
+
+void on_pcl_ping_message() noexcept
+{
+    // 2027-01-01（PCL Stats 接入）：WndProc 无锁回调，零锁、零日志、零 API 调用；
+    // 仅在已武装且未退让/未禁用/未退出时登记待发 PC_LATENCY_PING。
+    if (!g_armed.load(std::memory_order_acquire) ||
+        g_disabled.load(std::memory_order_acquire) ||
+        g_yielded.load(std::memory_order_acquire) ||
+        g_exiting.load(std::memory_order_acquire))
+        return;
+    g_pcl_ping_pending.store(true, std::memory_order_release);
+    g_pcl_ping_rx_count.fetch_add(1u, std::memory_order_relaxed);
+}
+
 // 2026-12-20（Stage B，SDS §3.3）：DLSS-G 激活接管后让 NgxReflex 自动退让。
 // 幂等：仅首次打 yield 日志；若竞态中已 armed 且未退出，按 FailurePlan 模式锁外关闭驱动 sleep mode。
 void set_yielded() noexcept
@@ -796,6 +1192,8 @@ void set_yielded() noexcept
     }
     if (plan.active)
         execute_failure_plan(plan);
+    // 2027-01-01（PCL Stats 接入）：退让给 DLSS-G 后停自身 ETW/ping 线程并条件清理 observer（幂等）。
+    stop_pcl_stats();
 }
 
 void on_render_submit_start() noexcept
@@ -814,6 +1212,7 @@ void on_render_submit_start() noexcept
         return;
 
     FailurePlan plan {};
+    PclPingLog ping_log {};
     {
         std::lock_guard lock(g_mutex);
         if (!g_armed.load(std::memory_order_relaxed) ||
@@ -827,14 +1226,20 @@ void on_render_submit_start() noexcept
         {
             int rc = 0;
             unsigned long crash = 0;
-            if (emit_markers_locked(actions, rc, crash))
+            if (emit_markers_locked(actions, rc, crash, false, nullptr))
             {
                 const char *reason = crash != 0 ? "set_latency_marker_crash"
                                                 : "set_latency_marker_failed";
                 latch_disable_locked(plan, reason, rc, crash);
             }
+            else
+            {
+                // 2027-01-01（PCL Stats 接入）：仅在成功分支消费 pending（0 之后、4 之前）。
+                emit_pending_pcl_ping_locked(actions.frame_id, &ping_log);
+            }
         }
     }
+    log_pcl_ping(ping_log);
     if (plan.active)
         execute_failure_plan(plan);
 }
@@ -853,10 +1258,12 @@ void on_resize(void *swapchain) noexcept
         return;
     g_rebind_needed.store(true, std::memory_order_release);
     g_render_submit_pending.store(false, std::memory_order_release);
+    g_pcl_ping_pending.store(false, std::memory_order_release);
     if (!g_armed.load(std::memory_order_acquire))
         return;
     std::lock_guard lock(g_mutex);
     g_render_submit_pending.store(false, std::memory_order_release);
+    g_pcl_ping_pending.store(false, std::memory_order_release);
     if (g_armed.load(std::memory_order_relaxed))
         (void)frame_reset_binding(g_frame);
 }
@@ -973,6 +1380,7 @@ void on_present_pre(void *swapchain, void *explicit_device) noexcept
     }
 
     FailurePlan plan {};
+    PclPingLog ping_log {};
     {
         std::lock_guard lock(g_mutex);
         if (!g_armed.load(std::memory_order_relaxed) ||
@@ -987,7 +1395,8 @@ void on_present_pre(void *swapchain, void *explicit_device) noexcept
         {
             int rc = 0;
             unsigned long crash = 0;
-            if (emit_markers_locked(actions, rc, crash))
+            if (emit_markers_locked(actions, rc, crash,
+                                    /*emit_ping_before_present=*/true, &ping_log))
             {
                 const char *reason = crash != 0 ? "set_latency_marker_crash"
                                                 : "set_latency_marker_failed";
@@ -995,6 +1404,7 @@ void on_present_pre(void *swapchain, void *explicit_device) noexcept
             }
         }
     }
+    log_pcl_ping(ping_log);
     if (plan.active)
         execute_failure_plan(plan);
 }
@@ -1023,7 +1433,7 @@ void on_present_post(void *swapchain, std::int32_t present_hr) noexcept
         {
             int rc = 0;
             unsigned long crash = 0;
-            if (emit_markers_locked(actions, rc, crash))
+            if (emit_markers_locked(actions, rc, crash, false, nullptr))
             {
                 const char *reason = crash != 0 ? "set_latency_marker_crash"
                                                 : "set_latency_marker_failed";
@@ -1056,6 +1466,7 @@ void on_present_post(void *swapchain, std::int32_t present_hr) noexcept
     if (sleep_rc == 0 && sleep_crash == 0)
     {
         FailurePlan sim_failure {};
+        PclPingLog ping_log {};
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
         PFN_NvAPI_D3D_GetLatency get_latency_fn = nullptr;
 #endif
@@ -1075,7 +1486,7 @@ void on_present_post(void *swapchain, std::int32_t present_hr) noexcept
             {
                 int rc = 0;
                 unsigned long crash = 0;
-                if (emit_markers_locked(sim_actions, rc, crash))
+                if (emit_markers_locked(sim_actions, rc, crash, false, nullptr))
                 {
                     const char *reason = crash != 0 ? "set_latency_marker_crash"
                                                     : "set_latency_marker_failed";
@@ -1083,10 +1494,14 @@ void on_present_post(void *swapchain, std::int32_t present_hr) noexcept
                 }
                 else
                 {
+                    // 2027-01-01（PCL Stats 接入）：仅在 Sleep 后 SimulationStart(0) 成功分支消费 pending，
+                    // 严格限定在 marker_count > 0 且 emit 成功内，避免 4 后误发 8。
+                    emit_pending_pcl_ping_locked(sim_actions.frame_id, &ping_log);
                     g_render_submit_pending.store(true, std::memory_order_release);
                 }
             }
         }
+        log_pcl_ping(ping_log);
         if (sim_failure.active)
         {
             execute_failure_plan(sim_failure);
@@ -1184,25 +1599,38 @@ void on_present_post(void *swapchain, std::int32_t present_hr) noexcept
         execute_failure_plan(sleep_failure);
 }
 
+void pre_exit_shutdown() noexcept
+{
+    // 2027-01-01（PCL Stats 接入）：供 hooked_exit_process 在非 loader-lock 下调用，
+    // 置退出标志后优雅停 ping 线程并注销 ETW；幂等，未武装/非 N 卡/未启动时空转。
+    g_exiting.store(true, std::memory_order_seq_cst);
+    g_armed.store(false, std::memory_order_release);
+    stop_pcl_stats();
+}
+
 void detach_on_process_exit() noexcept
 {
-    g_exiting.store(true, std::memory_order_release);
+    // 2027-01-01（MAJOR-3）：g_exiting 必须 seq_cst，与 start_pcl_stats 的
+    // g_pcl_quit_event_atomic seq_cst 存储/加载组成 Dekker 握手。
+    g_exiting.store(true, std::memory_order_seq_cst);
     g_armed.store(false, std::memory_order_release);
     g_sleep_mode_dirty.store(false, std::memory_order_release);
     g_applied_boost.store(false, std::memory_order_release);
     g_render_submit_pending.store(false, std::memory_order_release);
     g_present_thread_id.store(0, std::memory_order_release);
+    pcl_stats_detach_atomic();
     (void)g_device.Detach();
 }
 
 void shutdown() noexcept
 {
-    g_exiting.store(true, std::memory_order_release);
+    g_exiting.store(true, std::memory_order_seq_cst);
     g_armed.store(false, std::memory_order_release);
     g_sleep_mode_dirty.store(false, std::memory_order_release);
     g_applied_boost.store(false, std::memory_order_release);
     g_render_submit_pending.store(false, std::memory_order_release);
     g_present_thread_id.store(0, std::memory_order_release);
+    pcl_stats_detach_atomic();
     (void)g_device.Detach();
 }
 

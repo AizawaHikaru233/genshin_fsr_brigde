@@ -73,9 +73,13 @@ bool should_render() noexcept;
 // 首次拿到游戏窗口时调用，安装 WndProc 子类化与输入过滤。
 void on_hwnd_seen(HWND hwnd) noexcept;
 
-// 2026-12-27（DLSS-G PCL Ping 握手）：注册或清除 WndProc 内的自定义延迟检测消息无锁观测回调。
-// msg==0 或 cb==nullptr 时清除；启用时先清 msg、写 cb、再发布 msg（均为 release）。
+// 2026-12-27（PCL Ping 握手）：注册或清除 WndProc 内的自定义延迟检测消息无锁观测回调；
+// 由 NgxDlssG / NgxReflex 注入。msg==0 或 cb==nullptr 时清除；启用时先清 msg、写 cb、再发布 msg（均为 release）。
 void set_pcl_ping_observer(UINT msg, void (*cb)() noexcept) noexcept;
+
+// 2027-01-01（PCL Ping 握手隔离）：仅当当前 observer 等于 expected_cb 时条件清零，
+// 避免 NgxDlssG 与 NgxReflex 互相误清对方的 WndProc 观察者。
+void clear_pcl_ping_observer_if(void (*expected_cb)() noexcept) noexcept;
 
 // D3D12 代理路径（FFX 帧生成 / D3D12 SwapChain 代理）在 Present 前 v1 Signal 前调用：
 //   explicit_rtv 非空（FFX 独立 UI 通道 m_ui_rtv）→ 直接合到独立 UI 通道（premul_out=true）；

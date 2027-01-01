@@ -72,10 +72,13 @@ std::atomic_bool g_optiscaler_present { false };
 std::atomic_bool g_want_capture_mouse { false };
 std::atomic_bool g_cursor_unclipped { false };
 
-// 2026-12-27（DLSS-G PCL Ping 握手）：由 NgxDlssG 注入 statsWindowMessage 与无锁回调；
-// 仅在 WndProc 中做原子读并直调，零锁、零分配、零 Streamline 调用。
+// 2026-12-27（PCL Ping 握手）：由 NgxDlssG / NgxReflex 注入 statsWindowMessage / Ping 消息与无锁回调；
+// 仅在 WndProc 中做原子读并直调，零锁、零分配、零 Streamline/NVAPI 调用。
 std::atomic<UINT> g_pcl_ping_msg { 0u };
 std::atomic<void (*)() noexcept> g_pcl_ping_cb { nullptr };
+// 2027-01-01（PCL Ping 写侧串行化）：仅用于 set_pcl_ping_observer / clear_pcl_ping_observer_if；
+// osd_wndproc 与 shutdown_on_detach 保持 100% 无锁，绝不获取此锁。
+std::mutex g_pcl_ping_ctl_mutex;
 
 // ---- 受 g_mutex 保护的状态 ----
 // 2026-12-25（Fix 0xC000041D）：必须用 recursive_mutex。
@@ -2699,6 +2702,9 @@ void on_hwnd_seen(HWND hwnd) noexcept
 
 void set_pcl_ping_observer(UINT msg, void (*cb)() noexcept) noexcept
 {
+    // 2027-01-01（PCL Ping 写侧串行化）：与 clear_pcl_ping_observer_if 串行化 NgxDlssG / NgxReflex 的注册与清理；
+    // 热路径 osd_wndproc 与卸载路径 shutdown_on_detach 保持无锁原子读，绝不获取此锁。
+    std::lock_guard ctl_lock(g_pcl_ping_ctl_mutex);
     // 2026-12-27（DLSS-G PCL Ping 握手）：发布顺序保证 WndProc 在看到非零 msg 时不会读到旧 cb；
     // 清零时先清 msg 再清 cb，避免与窗口线程并发时调用正在失效的观察者。
     if (msg == 0u || cb == nullptr)
@@ -2710,6 +2716,19 @@ void set_pcl_ping_observer(UINT msg, void (*cb)() noexcept) noexcept
     g_pcl_ping_msg.store(0u, std::memory_order_release);
     g_pcl_ping_cb.store(cb, std::memory_order_release);
     g_pcl_ping_msg.store(msg, std::memory_order_release);
+}
+
+void clear_pcl_ping_observer_if(void (*expected_cb)() noexcept) noexcept
+{
+    // 2027-01-01（PCL Ping 握手隔离）：仅当当前 observer 仍属于调用方时才清零，
+    // 避免 NgxDlssG 与 NgxReflex 互相误清对方的 WndProc 观察者；先清 msg 再清 cb 保持既有发布顺序。
+    std::lock_guard ctl_lock(g_pcl_ping_ctl_mutex);
+    if (expected_cb != nullptr &&
+        g_pcl_ping_cb.load(std::memory_order_acquire) == expected_cb)
+    {
+        g_pcl_ping_msg.store(0u, std::memory_order_release);
+        g_pcl_ping_cb.store(nullptr, std::memory_order_release);
+    }
 }
 
 void render_on_target(ID3D11DeviceContext *ctx,

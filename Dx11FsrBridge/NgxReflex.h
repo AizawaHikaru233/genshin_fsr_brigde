@@ -12,7 +12,7 @@
 //   - NV_GET_SLEEP_STATUS_PARAMS_V1 136 B（version=0x10088；132 B 实测返回 -9）
 //   - NV_LATENCY_MARKER_PARAMS_V1 88 B（version=0x10058；80 B 实测返回 -9）
 //   - NV_LATENCY_RESULT_PARAMS_V1 15400 B（version=0x13C28；15396/15404 B 实测返回 -9，2026-12-25 E1）
-//   - LatencyMarker 只发 0..5（6=INPUT_SAMPLE 已被 Streamline 标为废弃）。
+//   - LatencyMarker 发 0..5，并新增 PCL 握手用 PC_LATENCY_PING=8（6=INPUT_SAMPLE 已废弃）。
 //
 // 为什么不 include <Windows.h>/<d3d11.h>：本头被 Dx11FsrBridge.cpp 无条件包含（含 NGX OFF
 // 构型），且测试 target 不链接 D3D/Win32；运行期接口用不透明 `void *swapchain` 与
@@ -279,7 +279,7 @@ inline const char *conflict_reason_token(ConflictReason reason) noexcept
     }
 }
 
-// ---- NVIDIA Reflex 延迟标记（Phase 1 只发 0..5；6=INPUT_SAMPLE 已废弃）----
+// ---- NVIDIA Reflex 延迟标记（发 0..5，并新增 PCL 握手用 PC_LATENCY_PING=8；6=INPUT_SAMPLE 已废弃，7=TRIGGER_FLASH）----
 enum class LatencyMarker : std::uint32_t
 {
     SimulationStart = 0,
@@ -288,7 +288,21 @@ enum class LatencyMarker : std::uint32_t
     RenderSubmitEnd = 3,
     PresentStart = 4,
     PresentEnd = 5,
+    // 2027-01-01（PCL Stats 接入）：6=INPUT_SAMPLE 已废弃、7=TRIGGER_FLASH，8=PC_LATENCY_PING。
+    PcLatencyPing = 8,
 };
+
+// 2027-01-01（PCL Stats 接入）：与 sl.pcl.dll 对齐的 Ping 窗口消息范围校验（0xC000..0xFFFF）
+// 与随机间隔（100 + r % 200 ms，实测 0x18003ACF1..0x18003ACF9）。
+inline constexpr bool is_valid_pcl_ping_message(std::uint32_t msg) noexcept
+{
+    return msg >= 0xC000u && msg <= 0xFFFFu;
+}
+
+inline constexpr std::uint32_t compute_pcl_ping_interval_ms(std::uint32_t random_value) noexcept
+{
+    return 100u + (random_value % 200u);
+}
 
 // ---- NVAPI ABI POD 结构（2026-12-20 实测尺寸与版本常量）----
 // NV_SET_SLEEP_MODE_PARAMS_V1（44 B，0x1002C）
@@ -710,5 +724,11 @@ void on_resize(void *swapchain) noexcept;
 // 进程正常退出 / 动态卸载：仅置原子停用标志并 ComPtr::Detach()，满足 loader-lock 纪律。
 void detach_on_process_exit() noexcept;
 void shutdown() noexcept;
+
+// 2027-01-01（PCL Stats 接入）：BridgeOsd 观察者注入、WndProc 无锁回调与非 loader-lock 退出收尾。
+using PclPingObserverSetterFn = void (*)(std::uint32_t msg, void (*cb)() noexcept) noexcept;
+void set_pcl_ping_observer_setter(PclPingObserverSetterFn setter) noexcept;
+void on_pcl_ping_message() noexcept;
+void pre_exit_shutdown() noexcept;
 
 } // namespace ngx_reflex

@@ -952,6 +952,39 @@ void test_can_hot_switch_boost()
     }
 }
 
+void test_pcl_ping_helpers()
+{
+    using ngx_reflex::LatencyMarker;
+    using ngx_reflex::compute_pcl_ping_interval_ms;
+    using ngx_reflex::is_valid_pcl_ping_message;
+
+    CHECK_EQ(static_cast<std::uint32_t>(LatencyMarker::PcLatencyPing), 8u);
+
+    CHECK(!is_valid_pcl_ping_message(0u));
+    CHECK(!is_valid_pcl_ping_message(0x000Fu));
+    CHECK(!is_valid_pcl_ping_message(0x0400u));
+    CHECK(!is_valid_pcl_ping_message(0x7FFFu));
+    CHECK(!is_valid_pcl_ping_message(0x8000u));
+    CHECK(!is_valid_pcl_ping_message(0xBFFFu));
+    CHECK(is_valid_pcl_ping_message(0xC000u));
+    CHECK(is_valid_pcl_ping_message(0xC2E3u));
+    CHECK(is_valid_pcl_ping_message(0xFFFFu));
+    CHECK(!is_valid_pcl_ping_message(0x10000u));
+    CHECK(!is_valid_pcl_ping_message(0xFFFFFFFFu));
+
+    CHECK_EQ(compute_pcl_ping_interval_ms(0u), 100u);
+    CHECK_EQ(compute_pcl_ping_interval_ms(1u), 101u);
+    CHECK_EQ(compute_pcl_ping_interval_ms(199u), 299u);
+    CHECK_EQ(compute_pcl_ping_interval_ms(200u), 100u);
+    CHECK_EQ(compute_pcl_ping_interval_ms(399u), 299u);
+    CHECK_EQ(compute_pcl_ping_interval_ms(0xFFFFFFFFu), 100u + (0xFFFFFFFFu % 200u));
+    for (std::uint32_t r = 0u; r < 1000u; ++r)
+    {
+        const std::uint32_t interval = compute_pcl_ping_interval_ms(r);
+        CHECK(interval >= 100u && interval <= 299u);
+    }
+}
+
 } // namespace
 
 int main()
@@ -968,6 +1001,7 @@ int main()
     test_frame_id_progression_and_reset_binding();
     test_phase2_state_machine();
     test_latch_state_machine();
+    test_pcl_ping_helpers();
 
     std::printf("NgxReflexTest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
