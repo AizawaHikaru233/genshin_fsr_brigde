@@ -296,7 +296,8 @@ private:
         UINT flags = 0u;
         double dt_real_us = 16666.0;
         bool only_interpolated = false;
-        bool fixed_four = false;
+        bool fixed_four = false;       // 仅固定 4×（驱动 FirstGeneratedGate 原生 Reflex 低基帧预排队限流）
+        bool fixed_group_pace = false; // 固定 3×/4×（驱动 FourPace 跨组均匀节拍）
     };
 
     HRESULT PresentImpl(UINT SyncInterval, UINT Flags);

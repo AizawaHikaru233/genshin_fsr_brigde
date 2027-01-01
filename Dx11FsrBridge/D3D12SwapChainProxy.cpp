@@ -6929,7 +6929,8 @@ MrtOut main(float4 pos : SV_Position)
                                     v_post_signaled,
                                     v2,
                                     next_v_post,
-                                    completed_d12);
+                                    completed_d12,
+                                    m_cb.streamline.allow_defer_post_wait);
                                 switch (wait_dec.action)
                                 {
                                     case SyncPostWaitAction::None:

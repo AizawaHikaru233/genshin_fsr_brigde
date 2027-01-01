@@ -477,6 +477,29 @@ static void test_decide_sync_post_wait()
         CHECK_EQ(d_fg.action, SyncPostWaitAction::None);
         CHECK_EQ(d_fg.target_fence, 0u);
     }
+    // 12. XeFG 豁免延迟等待（allow_streamline_defer=false）：streamline+saw_midframe 走 WaitImmediate，
+    //     不影响 mode=sync、ffx_fg_run、completed>=next_v_post 与 !v_post_signaled。
+    {
+        const SyncPostWaitDecision d_xefg =
+            decide_sync_post_wait(false, true, true, true, kV2, kVPost, kV2, false);
+        CHECK_EQ(d_xefg.action, SyncPostWaitAction::WaitImmediate);
+        CHECK_EQ(d_xefg.target_fence, kVPost);
+
+        const SyncPostWaitDecision d_xefg_done =
+            decide_sync_post_wait(false, true, true, true, kV2, kVPost, kVPost, false);
+        CHECK_EQ(d_xefg_done.action, SyncPostWaitAction::None);
+        CHECK_EQ(d_xefg_done.target_fence, 0u);
+
+        const SyncPostWaitDecision d_xefg_fail =
+            decide_sync_post_wait(false, true, true, false, kV2, kVPost, kV2, false);
+        CHECK_EQ(d_xefg_fail.action, SyncPostWaitAction::WaitIdleFallback);
+        CHECK_EQ(d_xefg_fail.target_fence, 0u);
+
+        const SyncPostWaitDecision d_sync_still_defer =
+            decide_sync_post_wait(false, false, true, true, kV2, kVPost, 99u, false);
+        CHECK_EQ(d_sync_still_defer.action, SyncPostWaitAction::DeferToMidframe);
+        CHECK_EQ(d_sync_still_defer.target_fence, kV2);
+    }
 }
 
 int main()
