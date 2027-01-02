@@ -9245,9 +9245,19 @@ bool try_fb_upscale_draw(
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
                 if (rc_draw.claim(match_inst, call_gen, call_params.instance))
                 {
+                    // 2027-01-02（Issue #58）：仅在诊断采集块内按固定槽位布局补读 t4/t7，
+                    // 不改动 fixed_slot_identify() 或任何生产 transparency_slot 语义。
+                    const bool rc_fixed_layout = (color_slot == 0u && depth_slot == 2u &&
+                                                  motion_slot == 3u && output_slot == 1u);
+                    const UINT rc_diag_transparency_slot =
+                        (transparency_slot != UINT_MAX) ? transparency_slot
+                        : (rc_fixed_layout ? 4u : UINT_MAX);
+                    const UINT rc_diag_aux_t7_slot = rc_fixed_layout ? 7u : UINT_MAX;
                     ID3D11ShaderResourceView *rc_srvs[128] = {};
                     UINT rc_srv_count = 0;
-                    const UINT rc_slot_values[4] = { color_slot, depth_slot, motion_slot, transparency_slot };
+                    const UINT rc_slot_values[5] = {
+                        color_slot, depth_slot, motion_slot, rc_diag_transparency_slot, rc_diag_aux_t7_slot
+                    };
                     for (UINT rc_slot : rc_slot_values)
                     {
                         if (rc_slot < 128u && rc_slot + 1u > rc_srv_count)
@@ -9273,8 +9283,10 @@ bool try_fb_upscale_draw(
                     rc_pre.depth_srv_slot = depth_slot;
                     rc_pre.motion_srv = rc_get_srv(motion_slot);
                     rc_pre.motion_srv_slot = motion_slot;
-                    rc_pre.transparency_srv = rc_get_srv(transparency_slot);
-                    rc_pre.transparency_srv_slot = transparency_slot;
+                    rc_pre.transparency_srv = rc_get_srv(rc_diag_transparency_slot);
+                    rc_pre.transparency_srv_slot = rc_diag_transparency_slot;
+                    rc_pre.aux_t7_srv = rc_get_srv(rc_diag_aux_t7_slot);
+                    rc_pre.aux_t7_srv_slot = rc_diag_aux_t7_slot;
                     rc_pre.dsv = rc_dsv;
                     rc_pre.has_instance_key = match_inst != 0;
                     rc_pre.instance_key = match_inst;

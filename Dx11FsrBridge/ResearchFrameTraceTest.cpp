@@ -1648,6 +1648,232 @@ void run_live_dsv_depth_copy_tests(D3DEnv &env)
     }
 }
 
+void run_issue58_t4_t7_trace_tests(D3DEnv &env)
+{
+    using namespace research_frame_trace;
+    configure(&test_ps_lookup, &test_vs_lookup, &test_cs_lookup, &test_epoch_fn);
+
+    const UINT W = 16;
+    const UINT H = 16;
+    auto color_tex = make_tex2d(env.device.Get(), W, H, DXGI_FORMAT_R8G8B8A8_UNORM,
+                                D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+    auto t4_tex = make_tex2d(env.device.Get(), W, H, DXGI_FORMAT_R8_TYPELESS,
+                             D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+    auto t7_tex = make_tex2d(env.device.Get(), W, H, DXGI_FORMAT_R8G8B8A8_TYPELESS,
+                             D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+    auto other_tex = make_tex2d(env.device.Get(), W, H, DXGI_FORMAT_R8G8B8A8_UNORM,
+                                D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+
+    D3D11_RENDER_TARGET_VIEW_DESC rtv4d {};
+    rtv4d.Format = DXGI_FORMAT_R8_UNORM;
+    rtv4d.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    D3D11_SHADER_RESOURCE_VIEW_DESC srv4d {};
+    srv4d.Format = DXGI_FORMAT_R8_UNORM;
+    srv4d.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srv4d.Texture2D.MipLevels = 1;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC uav4d {};
+    uav4d.Format = DXGI_FORMAT_R8_UNORM;
+    uav4d.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+
+    D3D11_RENDER_TARGET_VIEW_DESC rtv7d {};
+    rtv7d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rtv7d.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    D3D11_SHADER_RESOURCE_VIEW_DESC srv7d {};
+    srv7d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    srv7d.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srv7d.Texture2D.MipLevels = 1;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC uav7d {};
+    uav7d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    uav7d.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+
+    ComPtr<ID3D11RenderTargetView> color_rtv, t4_rtv, t7_rtv, other_rtv;
+    ComPtr<ID3D11ShaderResourceView> t4_srv, t7_srv, other_srv;
+    ComPtr<ID3D11UnorderedAccessView> t4_uav, t7_uav, other_uav;
+    const bool views_ok =
+        SUCCEEDED(env.device->CreateRenderTargetView(color_tex.Get(), nullptr, color_rtv.GetAddressOf())) &&
+        SUCCEEDED(env.device->CreateRenderTargetView(t4_tex.Get(), &rtv4d, t4_rtv.GetAddressOf())) &&
+        SUCCEEDED(env.device->CreateRenderTargetView(t7_tex.Get(), &rtv7d, t7_rtv.GetAddressOf())) &&
+        SUCCEEDED(env.device->CreateRenderTargetView(other_tex.Get(), nullptr, other_rtv.GetAddressOf())) &&
+        SUCCEEDED(env.device->CreateShaderResourceView(t4_tex.Get(), &srv4d, t4_srv.GetAddressOf())) &&
+        SUCCEEDED(env.device->CreateShaderResourceView(t7_tex.Get(), &srv7d, t7_srv.GetAddressOf())) &&
+        SUCCEEDED(env.device->CreateShaderResourceView(other_tex.Get(), nullptr, other_srv.GetAddressOf())) &&
+        SUCCEEDED(env.device->CreateUnorderedAccessView(t4_tex.Get(), &uav4d, t4_uav.GetAddressOf())) &&
+        SUCCEEDED(env.device->CreateUnorderedAccessView(t7_tex.Get(), &uav7d, t7_uav.GetAddressOf())) &&
+        SUCCEEDED(env.device->CreateUnorderedAccessView(other_tex.Get(), nullptr, other_uav.GetAddressOf()));
+    check("issue58_trace_views_created", views_ok);
+    if (!views_ok)
+        return;
+
+    check("issue58_trace_begin", begin_frame(env.context.Get(), GetCurrentThreadId(), W, H, 200, 1, 1, 1));
+
+    auto unbind_all = [&]()
+    {
+        ID3D11ShaderResourceView *ns[8] = {};
+        ID3D11UnorderedAccessView *nu[2] = {};
+        ID3D11RenderTargetView *nr[2] = {};
+        env.context->OMSetRenderTargets(2, nr, nullptr);
+        env.context->PSSetShaderResources(0, 8, ns);
+        env.context->CSSetShaderResources(0, 8, ns);
+        env.context->CSSetUnorderedAccessViews(0, 2, nu, nullptr);
+    };
+
+    // seq=1: Draw 写 t4 + 读 t7
+    unbind_all();
+    ID3D11RenderTargetView *rtv_w4 = t4_rtv.Get();
+    env.context->OMSetRenderTargets(1, &rtv_w4, nullptr);
+    ID3D11ShaderResourceView *srv_r7 = t7_srv.Get();
+    env.context->PSSetShaderResources(7, 1, &srv_r7);
+    record_draw(env.context.Get(), EventApi::DrawIndexed, 3, 1, 0, 0, 0, 0, false);
+
+    // seq=2: Draw 重定向到 OverlayRT，仅清 touches_color，不清 touches_transparency/touches_aux_t7
+    unbind_all();
+    ID3D11RenderTargetView *mrt_ct7[2] = { color_rtv.Get(), t7_rtv.Get() };
+    env.context->OMSetRenderTargets(2, mrt_ct7, nullptr);
+    ID3D11ShaderResourceView *srv_r4 = t4_srv.Get();
+    env.context->PSSetShaderResources(4, 1, &srv_r4);
+    record_draw(env.context.Get(), EventApi::DrawIndexed, 3, 1, 0, 0, 0, 0, true);
+
+    // seq=3: Draw 反例（均不涉及 t4/t7；避免将同一资源同时绑为 RTV 与 SRV）
+    unbind_all();
+    ID3D11RenderTargetView *rtv_o = other_rtv.Get();
+    env.context->OMSetRenderTargets(1, &rtv_o, nullptr);
+    record_draw(env.context.Get(), EventApi::Draw, 3, 1, 0, 0, 0, 0, false);
+
+    // seq=4: Dispatch 写 t7 + 读 t4
+    unbind_all();
+    ID3D11UnorderedAccessView *uav_w7 = t7_uav.Get();
+    env.context->CSSetUnorderedAccessViews(0, 1, &uav_w7, nullptr);
+    env.context->CSSetShaderResources(4, 1, &srv_r4);
+    record_dispatch(env.context.Get(), EventApi::Dispatch, 1, 1, 1, 0);
+
+    // seq=5: ClearRTV t4
+    unbind_all();
+    const float cc[4] = { 0, 0, 0, 1 };
+    record_clear_rtv(env.context.Get(), t4_rtv.Get(), cc);
+
+    // seq=6: CopyResource dst=t4, src=t7
+    record_copy_resource(env.context.Get(), t4_tex.Get(), t7_tex.Get());
+
+    // seq=7: CopyResource 反例
+    record_copy_resource(env.context.Get(), other_tex.Get(), color_tex.Get());
+
+    unbind_all();
+    TraceCapture cap = finish_frame();
+    TargetResources tgt {};
+    tgt.color_id = reinterpret_cast<std::uint64_t>(color_tex.Get());
+    tgt.transparency_id = reinterpret_cast<std::uint64_t>(t4_tex.Get());
+    tgt.aux_t7_id = reinterpret_cast<std::uint64_t>(t7_tex.Get());
+    tgt.display_w = W;
+    tgt.display_h = H;
+
+    TraceWriteSummary sum {};
+    TraceWriteResult wr = TraceWriteResult::Ok;
+    const std::string jsonl = serialize_to_string(cap, tgt, kMaxTraceJsonlBytes, sum, wr);
+    auto extract_line = [&](const char *needle) -> std::string
+    {
+        const std::size_t hit = jsonl.find(needle);
+        if (hit == std::string::npos)
+            return {};
+        const std::size_t start = jsonl.rfind('\n', hit);
+        const std::size_t from = (start == std::string::npos) ? 0 : (start + 1);
+        const std::size_t end = jsonl.find('\n', hit);
+        return jsonl.substr(from, end == std::string::npos ? std::string::npos : (end - from));
+    };
+
+    const std::string hdr = extract_line("\"record_type\":\"header\"");
+    const std::string e1 = extract_line("\"seq\":1,");
+    const std::string e2 = extract_line("\"seq\":2,");
+    const std::string e3 = extract_line("\"seq\":3,");
+    const std::string e4 = extract_line("\"seq\":4,");
+    const std::string e5 = extract_line("\"seq\":5,");
+    const std::string e6 = extract_line("\"seq\":6,");
+    const std::string e7 = extract_line("\"seq\":7,");
+    const std::string want_t4 = "\"transparency_id\":\"" + hex_u64_test(tgt.transparency_id) + "\"";
+    const std::string want_t7 = "\"aux_t7_id\":\"" + hex_u64_test(tgt.aux_t7_id) + "\"";
+
+    check("issue58_trace_header_ids",
+          wr == TraceWriteResult::Ok &&
+          hdr.find(want_t4) != std::string::npos &&
+          hdr.find(want_t7) != std::string::npos);
+    check("issue58_trace_draw_flags",
+          e1.find("\"touches_transparency\":true,\"touches_aux_t7\":false,\"reads_transparency\":false,\"reads_aux_t7\":true") != std::string::npos &&
+          e2.find("\"touches_color\":false,") != std::string::npos &&
+          e2.find("\"touches_transparency\":false,\"touches_aux_t7\":true,\"reads_transparency\":true,\"reads_aux_t7\":false") != std::string::npos &&
+          e3.find("\"touches_transparency\":false,\"touches_aux_t7\":false,\"reads_transparency\":false,\"reads_aux_t7\":false") != std::string::npos);
+    check("issue58_trace_dispatch_clear_copy_flags",
+          e4.find("\"touches_transparency\":false,\"touches_aux_t7\":true,\"reads_transparency\":true,\"reads_aux_t7\":false") != std::string::npos &&
+          e5.find("\"touches_transparency\":true,\"touches_aux_t7\":false,\"reads_transparency\":false,\"reads_aux_t7\":false") != std::string::npos &&
+          e6.find("\"touches_transparency\":true,\"touches_aux_t7\":false,\"reads_transparency\":false,\"reads_aux_t7\":true") != std::string::npos &&
+          e7.find("\"touches_transparency\":false,\"touches_aux_t7\":false,\"reads_transparency\":false,\"reads_aux_t7\":false") != std::string::npos);
+
+    // 验证 submit_manual 在 post.transparency == nullptr 时从 pre 回退 transparency_id，且填入 aux_t7_id
+    {
+        using namespace research_capture;
+        const auto dir = make_clean_dir(L"issue58_pre_fallback_trace");
+        fixture::clock_ms(600);
+        fixture::foreground(1);
+        check("issue58_fallback_arm", configure_and_arm(manual_cfg(dir, true)) && trigger_manual());
+        {
+            DrawCapture f_draw(env.context.Get());
+            (void)f_draw.claim(888, 1, 888);
+            fixture::clock_ms(600);
+            f_draw.after_upscale_submit(W, H, 99);
+        }
+        record_clear_rtv(env.context.Get(), t4_rtv.Get(), cc);
+        record_copy_resource(env.context.Get(), t7_tex.Get(), color_tex.Get());
+        fixture::clock_ms(700);
+        {
+            DrawCapture f1(env.context.Get());
+            const bool claimed = f1.claim(888, 2, 888);
+            check("issue58_fallback_claim", claimed);
+            PreSelectionObservation pre {};
+            pre.transparency_srv = t4_srv.Get();
+            pre.transparency_srv_slot = 4;
+            pre.aux_t7_srv = t7_srv.Get();
+            pre.aux_t7_srv_slot = 7;
+            pre.has_instance_key = true;
+            pre.instance_key = 888;
+            pre.has_render_generation = true;
+            pre.render_generation = 2;
+            pre.has_frame_index = true;
+            pre.frame_index = 12;
+            f1.pre(pre);
+            PostSelectionObservation post {};
+            post.transparency = nullptr;
+            post.render_w = W;
+            post.render_h = H;
+            post.display_w = W;
+            post.display_h = H;
+            post.has_instance_key = true;
+            post.instance_key = 888;
+            post.has_render_generation = true;
+            post.render_generation = 2;
+            post.has_frame_index = true;
+            post.frame_index = 12;
+            f1.post(post, 888);
+            fixture::clock_ms(720);
+            f1.receipt(true);
+        }
+        env.context->Flush();
+        for (int i = 0; i < 400 && phase() != Phase::Terminal; ++i)
+        {
+            DrawCapture poll(env.context.Get());
+            Sleep(5);
+        }
+        std::string fjsonl;
+        const bool j_ok = await_phase(Phase::Terminal) &&
+                          read_all_text(dir / L"manual-01" / L"event_00000001_frame_trace.jsonl", fjsonl);
+        check("issue58_fallback_header_uses_pre_t4_and_t7",
+              j_ok &&
+              fjsonl.find(want_t4) != std::string::npos &&
+              fjsonl.find(want_t7) != std::string::npos &&
+              fjsonl.find("\"touches_transparency\":true") != std::string::npos &&
+              fjsonl.find("\"touches_aux_t7\":true") != std::string::npos);
+        shutdown();
+        cleanup_dir(dir);
+    }
+}
+
 void run_bridge_wiring_guards()
 {
     std::string src;
@@ -1884,6 +2110,7 @@ int main(int argc, char **argv)
         run_d3d11_full_path_tests(env);
         run_two_frame_state_machine_tests(env, env2);
         run_live_dsv_depth_copy_tests(env);
+        run_issue58_t4_t7_trace_tests(env);
         std::string first_msg;
         const int dbg_issues = count_debug_issues(env.info_queue.Get(), first_msg);
         check("d3d11_debug_layer_zero_issues", dbg_issues == 0, first_msg);

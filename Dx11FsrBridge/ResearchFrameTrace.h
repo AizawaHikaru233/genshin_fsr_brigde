@@ -274,6 +274,8 @@ struct TargetResources
     std::uint64_t color_id = 0;
     std::uint64_t depth_id = 0;
     std::uint64_t motion_id = 0;
+    std::uint64_t transparency_id = 0;
+    std::uint64_t aux_t7_id = 0;
     std::uint64_t output_id = 0;
     std::uint32_t display_w = 0;
     std::uint32_t display_h = 0;

@@ -82,6 +82,8 @@ const FormatInfo &lookup_format_internal(DXGI_FORMAT fmt) noexcept
         { { DXGI_FORMAT_R10G10B10A2_UNORM, "R10G10B10A2_UNORM", "color", 4, true, false, false, false, "", "", false, false } },
         { { DXGI_FORMAT_R10G10B10A2_TYPELESS, "R10G10B10A2_TYPELESS", "color", 4, true, false, false, false, "", "", false, true } },
         { { DXGI_FORMAT_R8_UNORM, "R8_UNORM", "color", 1, true, false, false, false, "", "", false, false } },
+        // 2027-01-02（Issue #58）：原生累积绘制绑定 t4（R8_TYPELESS / view=R8_UNORM），补齐格式表以抓取原始字节。
+        { { DXGI_FORMAT_R8_TYPELESS, "R8_TYPELESS", "color", 1, true, false, false, false, "", "", false, true } },
         // 深度/模板族（D32_FLOAT_S8X24 与 D24_UNORM_S8）。资源声明格式与视图格式分别记录。
         { { DXGI_FORMAT_R32G8X24_TYPELESS, "R32G8X24_TYPELESS", "depth_stencil", 8, true, true, true, true,
             "D32S8: bytes[0..3]=float32 depth LE; byte[4]=uint8 stencil; bytes[5..7]=padding",
@@ -884,6 +886,7 @@ struct PreMeta
     std::uint32_t depth_srv_slot = UINT32_MAX;
     std::uint32_t motion_srv_slot = UINT32_MAX;
     std::uint32_t transparency_srv_slot = UINT32_MAX;
+    std::uint32_t aux_t7_srv_slot = UINT32_MAX;
     std::uint32_t output_rtv_slot = UINT32_MAX;
     InteropState interop {};
     std::string macro_flags;
@@ -1038,6 +1041,8 @@ struct Packet
     std::uint64_t pre_motion_res = 0;
     bool has_pre_transparency_res = false;
     std::uint64_t pre_transparency_res = 0;
+    bool has_pre_aux_t7_res = false;
+    std::uint64_t pre_aux_t7_res = 0;
     bool has_pre_dsv_res = false;
     std::uint64_t pre_dsv_res = 0;
     bool has_post_color_res = false;
@@ -1474,6 +1479,7 @@ void write_pre_snapshot(JsonBuilder &j, const PreMeta &m)
         s.slot_value("depth_srv_slot", true, m.depth_srv_slot);
         s.slot_value("motion_srv_slot", true, m.motion_srv_slot);
         s.slot_value("transparency_srv_slot", true, m.transparency_srv_slot);
+        s.slot_value("aux_t7_srv_slot", true, m.aux_t7_srv_slot);
         s.slot_value("output_rtv_slot", true, m.output_rtv_slot);
     }
     o.key_only("interop");
@@ -1612,13 +1618,20 @@ void write_manual(JsonBuilder &j,
     {
         const bool transparency = it.role == "pre_selection_transparency_srv" ||
                                   it.role == "post_selection_input_transparency";
+        const bool is_aux_t7 = it.role == "pre_selection_aux_t7_srv";
+        // 2027-01-02（Issue #58）：诊断固定槽位布局会主动读取 t4/t7，未绑定 SRV 不应降级整包；
+        // 保留 post_selection_input_transparency 既有判定，不掩盖非 Complete 或 !has_desc 的真实异常。
         if ((transparency && it.reason == "slot_not_configured") ||
+            (it.role == "pre_selection_transparency_srv" && it.reason == "no_bound_srv") ||
+            (is_aux_t7 && (it.reason == "slot_not_configured" || it.reason == "no_bound_srv")) ||
             (it.role == "pre_selection_dsv" && it.reason == "no_bound_dsv") ||
             (it.role == "pre_selection_live_dsv_depth" && it.reason == "no_live_dsv_copy_observed")) continue;
         if (it.status != ItemStatus::Complete) partial = true;
         if (!it.has_desc) dims_known = false;
-        else if ((b.render_w && it.desc.width != b.render_w) ||
-                 (b.render_h && it.desc.height != b.render_h)) dims_conflict = true;
+        // aux_t7 在非 1.0x 渲染比例下可能为输出尺寸，仅跳过 dims_conflict 检查避免误报。
+        else if (!is_aux_t7 &&
+                 ((b.render_w && it.desc.width != b.render_w) ||
+                  (b.render_h && it.desc.height != b.render_h))) dims_conflict = true;
     }
     root.u64("request_id", 1);
     root.key_only("requested_roi");
@@ -1955,6 +1968,13 @@ void submit_manual(Packet &pkt) noexcept
             job.frame_trace_targets.color_id = pkt.has_post_color_res ? pkt.post_color_res : 0;
             job.frame_trace_targets.depth_id = pkt.has_post_depth_res ? pkt.post_depth_res : 0;
             job.frame_trace_targets.motion_id = pkt.has_post_motion_res ? pkt.post_motion_res : 0;
+            // 2027-01-02（Issue #58）：post 未传入 transparency 时回退 pre 观察到的 t4 ID，
+            // 以便在 frame_trace.jsonl 中索引全部读写 t4/t7 的上游 Pass。
+            job.frame_trace_targets.transparency_id =
+                pkt.has_post_transparency_res ? pkt.post_transparency_res
+                : (pkt.has_pre_transparency_res ? pkt.pre_transparency_res : 0);
+            job.frame_trace_targets.aux_t7_id =
+                pkt.has_pre_aux_t7_res ? pkt.pre_aux_t7_res : 0;
             job.frame_trace_targets.output_id = pkt.post_meta.has_output_target ? pkt.post_meta.output_target_id : 0;
             job.frame_trace_targets.display_w = pkt.post_meta.display_w;
             job.frame_trace_targets.display_h = pkt.post_meta.display_h;
@@ -2158,6 +2178,7 @@ void fill_pre_meta(PreMeta &m, const PreSelectionObservation &obs, const Interop
     m.depth_srv_slot = obs.depth_srv_slot;
     m.motion_srv_slot = obs.motion_srv_slot;
     m.transparency_srv_slot = obs.transparency_srv_slot;
+    m.aux_t7_srv_slot = obs.aux_t7_srv_slot;
     m.output_rtv_slot = obs.output_rtv_slot;
     m.interop = interop;
     m.macro_flags = obs.macro_flags;
@@ -2506,6 +2527,14 @@ void append_pre_items(Packet &pkt,
         obs.transparency_srv_slot,
         obs.transparency_srv_slot == UINT32_MAX ? "slot_not_configured" : "no_bound_srv",
         &pkt.has_pre_transparency_res, &pkt.pre_transparency_res);
+    // 2027-01-02（Issue #58）：默认未设 aux_t7 时不追加条目，维持既有 9-item 单测契约。
+    if (obs.aux_t7_srv_slot != UINT32_MAX || obs.aux_t7_srv != nullptr)
+    {
+        add(obs.aux_t7_srv, nullptr, "pre_selection_aux_t7_srv", "aux_t7_srv_slot",
+            obs.aux_t7_srv_slot,
+            obs.aux_t7_srv_slot == UINT32_MAX ? "slot_not_configured" : "no_bound_srv",
+            &pkt.has_pre_aux_t7_res, &pkt.pre_aux_t7_res);
+    }
     // DSV 没有槽位号（OM 唯一）；slot_name 固定 om_dsv。
     const std::size_t dsv_idx = append_view_item(pkt, use_roi, roi, dev, ctx, nullptr, obs.dsv,
                                                  "pre_selection_dsv", "pre_selection", "om_dsv",

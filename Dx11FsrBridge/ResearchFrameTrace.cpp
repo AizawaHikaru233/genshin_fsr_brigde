@@ -777,6 +777,10 @@ struct TargetFlags
     bool reads_color = false;
     bool reads_depth = false;
     bool reads_motion = false;
+    bool touches_transparency = false;
+    bool touches_aux_t7 = false;
+    bool reads_transparency = false;
+    bool reads_aux_t7 = false;
 };
 
 TargetFlags compute_target_flags(const TraceEvent &ev, const TargetResources &tgt) noexcept
@@ -790,6 +794,10 @@ TargetFlags compute_target_flags(const TraceEvent &ev, const TargetResources &tg
             f.touches_depth = true;
         if (tex_matches_id(t, tgt.motion_id))
             f.touches_motion = true;
+        if (tex_matches_id(t, tgt.transparency_id))
+            f.touches_transparency = true;
+        if (tex_matches_id(t, tgt.aux_t7_id))
+            f.touches_aux_t7 = true;
         if (tex_matches_id(t, tgt.output_id))
             f.touches_output = true;
     };
@@ -801,6 +809,10 @@ TargetFlags compute_target_flags(const TraceEvent &ev, const TargetResources &tg
             f.reads_depth = true;
         if (tex_matches_id(t, tgt.motion_id))
             f.reads_motion = true;
+        if (tex_matches_id(t, tgt.transparency_id))
+            f.reads_transparency = true;
+        if (tex_matches_id(t, tgt.aux_t7_id))
+            f.reads_aux_t7 = true;
     };
     if (is_draw_api(ev.api))
     {
@@ -896,6 +908,12 @@ void format_header_line(LineBuf &lb, const TraceCapture &trace, const TargetReso
     lb.key("motion_id");
     lb.hex64_str(tgt.motion_id);
     lb.ch(',');
+    lb.key("transparency_id");
+    lb.hex64_str(tgt.transparency_id);
+    lb.ch(',');
+    lb.key("aux_t7_id");
+    lb.hex64_str(tgt.aux_t7_id);
+    lb.ch(',');
     lb.key("output_id");
     lb.hex64_str(tgt.output_id);
     lb.raw("},");
@@ -973,6 +991,18 @@ void format_event_line(LineBuf &lb, const TraceEvent &ev, const TargetResources 
     lb.ch(',');
     lb.key("reads_motion");
     lb.boolean(tf.reads_motion);
+    lb.ch(',');
+    lb.key("touches_transparency");
+    lb.boolean(tf.touches_transparency);
+    lb.ch(',');
+    lb.key("touches_aux_t7");
+    lb.boolean(tf.touches_aux_t7);
+    lb.ch(',');
+    lb.key("reads_transparency");
+    lb.boolean(tf.reads_transparency);
+    lb.ch(',');
+    lb.key("reads_aux_t7");
+    lb.boolean(tf.reads_aux_t7);
 
     if (is_draw_api(ev.api))
     {

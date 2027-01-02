@@ -222,6 +222,8 @@ struct PreSelectionObservation
     std::uint32_t motion_srv_slot = UINT32_MAX;
     ID3D11ShaderResourceView *transparency_srv = nullptr;
     std::uint32_t transparency_srv_slot = UINT32_MAX;
+    ID3D11ShaderResourceView *aux_t7_srv = nullptr;
+    std::uint32_t aux_t7_srv_slot = UINT32_MAX;
     ID3D11DepthStencilView *dsv = nullptr;
 
     bool has_instance_key = false;

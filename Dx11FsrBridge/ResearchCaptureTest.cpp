@@ -1459,6 +1459,7 @@ void run_logic_tests()
             { DXGI_FORMAT_R10G10B10A2_UNORM, 4, false, "R10G10B10A2_UNORM" },
             { DXGI_FORMAT_R10G10B10A2_TYPELESS, 4, false, "R10G10B10A2_TYPELESS" },
             { DXGI_FORMAT_R8_UNORM, 1, false, "R8_UNORM" },
+            { DXGI_FORMAT_R8_TYPELESS, 1, false, "R8_TYPELESS" },
             { DXGI_FORMAT_R32G8X24_TYPELESS, 8, true, "R32G8X24_TYPELESS" },
             { DXGI_FORMAT_D32_FLOAT_S8X24_UINT, 8, true, "D32_FLOAT_S8X24_UINT" },
             { DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, 8, true, "R32_FLOAT_X8X24_TYPELESS" },
@@ -1491,6 +1492,8 @@ void run_logic_tests()
         check("srgb_and_typeless_flags",
               format_info(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB).is_srgb &&
               format_info(DXGI_FORMAT_R8G8B8A8_TYPELESS).is_typeless &&
+              format_info(DXGI_FORMAT_R8_TYPELESS).is_typeless &&
+              std::strcmp(format_info(DXGI_FORMAT_R8_TYPELESS).family, "color") == 0 &&
               !format_info(DXGI_FORMAT_R8G8B8A8_UNORM).is_srgb);
         check("depth_family_plane_layouts",
               format_info(DXGI_FORMAT_R32G8X24_TYPELESS).has_depth_plane &&
@@ -5787,6 +5790,235 @@ void test_auto_limit_baseline(const DeviceBundle &db)
     }
 }
 
+void test_manual_t4_t7_diag(const DeviceBundle &db)
+{
+    section("Issue #58: manual diagnostic t4 (R8_TYPELESS) + t7 (R8G8B8A8_TYPELESS)");
+    const UINT w = 8, h = 8;
+    auto make_tex = [&](UINT tw, UINT th, DXGI_FORMAT fmt, UINT bind, const std::vector<std::uint8_t> &bytes, UINT bpp,
+                        ComPtr<ID3D11Texture2D> &out) -> bool
+    {
+        D3D11_TEXTURE2D_DESC td {};
+        td.Width = tw;
+        td.Height = th;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = fmt;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = bind;
+        D3D11_SUBRESOURCE_DATA init {};
+        init.pSysMem = bytes.data();
+        init.SysMemPitch = tw * bpp;
+        return SUCCEEDED(db.device->CreateTexture2D(&td, &init, out.GetAddressOf())) && out != nullptr;
+    };
+
+    std::vector<std::uint8_t> color_bytes(w * h * 4, 0);
+    std::vector<std::uint8_t> depth_bytes(w * h * 4, 0);
+    std::vector<std::uint8_t> motion_bytes(w * h * 4, 0);
+    std::vector<std::uint8_t> output_bytes(w * h * 4, 0);
+    std::vector<std::uint8_t> t4_bytes(w * h, 0);
+    std::vector<std::uint8_t> t7_bytes(w * h * 4, 0);
+    std::vector<std::uint8_t> t7_big_bytes((w * 2) * (h * 2) * 4, 0);
+    for (std::size_t i = 0; i < color_bytes.size(); ++i)
+    {
+        color_bytes[i] = static_cast<std::uint8_t>((i * 7u + 11u) & 0xFFu);
+        motion_bytes[i] = static_cast<std::uint8_t>((i * 13u + 3u) & 0xFFu);
+        t7_bytes[i] = static_cast<std::uint8_t>((i * 19u + 5u) & 0xFFu);
+    }
+    for (std::size_t i = 0; i < t4_bytes.size(); ++i)
+        t4_bytes[i] = static_cast<std::uint8_t>((i * 17u + 29u) & 0xFFu);
+    for (std::size_t i = 0; i < t7_big_bytes.size(); ++i)
+        t7_big_bytes[i] = static_cast<std::uint8_t>((i * 23u + 7u) & 0xFFu);
+
+    ComPtr<ID3D11Texture2D> color_tex, depth_tex, motion_tex, out_tex, t4_tex, t7_tex, t7_big_tex;
+    ComPtr<ID3D11ShaderResourceView> color_srv, depth_srv, motion_srv, t4_srv, t7_srv, t7_big_srv;
+    const bool tex_ok =
+        make_tex(w, h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, color_bytes, 4, color_tex) &&
+        make_tex(w, h, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_SHADER_RESOURCE, depth_bytes, 4, depth_tex) &&
+        make_tex(w, h, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE, motion_bytes, 4, motion_tex) &&
+        make_tex(w, h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET, output_bytes, 4, out_tex) &&
+        make_tex(w, h, DXGI_FORMAT_R8_TYPELESS, D3D11_BIND_SHADER_RESOURCE, t4_bytes, 1, t4_tex) &&
+        make_tex(w, h, DXGI_FORMAT_R8G8B8A8_TYPELESS, D3D11_BIND_SHADER_RESOURCE, t7_bytes, 4, t7_tex) &&
+        make_tex(w * 2, h * 2, DXGI_FORMAT_R8G8B8A8_TYPELESS, D3D11_BIND_SHADER_RESOURCE, t7_big_bytes, 4, t7_big_tex);
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC t4_sv {};
+    t4_sv.Format = DXGI_FORMAT_R8_UNORM;
+    t4_sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    t4_sv.Texture2D.MipLevels = 1;
+    D3D11_SHADER_RESOURCE_VIEW_DESC t7_sv {};
+    t7_sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    t7_sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    t7_sv.Texture2D.MipLevels = 1;
+
+    const bool srv_ok = tex_ok &&
+        SUCCEEDED(db.device->CreateShaderResourceView(color_tex.Get(), nullptr, color_srv.GetAddressOf())) &&
+        SUCCEEDED(db.device->CreateShaderResourceView(depth_tex.Get(), nullptr, depth_srv.GetAddressOf())) &&
+        SUCCEEDED(db.device->CreateShaderResourceView(motion_tex.Get(), nullptr, motion_srv.GetAddressOf())) &&
+        SUCCEEDED(db.device->CreateShaderResourceView(t4_tex.Get(), &t4_sv, t4_srv.GetAddressOf())) &&
+        SUCCEEDED(db.device->CreateShaderResourceView(t7_tex.Get(), &t7_sv, t7_srv.GetAddressOf())) &&
+        SUCCEEDED(db.device->CreateShaderResourceView(t7_big_tex.Get(), &t7_sv, t7_big_srv.GetAddressOf()));
+    check("issue58_t4_t7_resources_ready", srv_ok);
+    if (!srv_ok)
+        return;
+
+    auto run_case = [&](const wchar_t *tag, ID3D11ShaderResourceView *opt_t4, ID3D11ShaderResourceView *opt_t7,
+                        JsonVal &out_meta, std::wstring &out_dir) -> bool
+    {
+        CaptureConfig cfg = manual_config(tag);
+        // manual 模式要求显式非空 ROI（禁止 use_roi=false）；用覆盖整幅 render 尺寸的 ROI 兼顾 t7_big。
+        cfg.use_roi = true;
+        cfg.roi = { 0, 0, w, h };
+        if (!configure_and_arm(cfg) || !trigger_manual())
+        {
+            cleanup_manual(cfg);
+            return false;
+        }
+        auto *ctx = db.context.Get();
+        PreSelectionObservation pre {};
+        pre.color_srv = color_srv.Get();
+        pre.color_srv_slot = 0;
+        pre.depth_srv = depth_srv.Get();
+        pre.depth_srv_slot = 2;
+        pre.motion_srv = motion_srv.Get();
+        pre.motion_srv_slot = 3;
+        pre.transparency_srv = opt_t4;
+        pre.transparency_srv_slot = 4;
+        pre.aux_t7_srv = opt_t7;
+        pre.aux_t7_srv_slot = 7;
+        pre.has_instance_key = true;
+        pre.instance_key = 0x4455;
+        pre.has_render_generation = true;
+        pre.render_generation = 2;
+        pre.has_frame_index = true;
+        pre.frame_index = 10;
+        pre.output_rtv_slot = 1;
+
+        PostSelectionObservation post {};
+        post.color = color_tex.Get();
+        post.depth = depth_tex.Get();
+        post.motion = motion_tex.Get();
+        post.transparency = nullptr;
+        post.output_target = out_tex.Get();
+        post.render_w = w;
+        post.render_h = h;
+        post.display_w = w;
+        post.display_h = h;
+        post.has_instance_key = true;
+        post.instance_key = 0x4455;
+        post.has_render_generation = true;
+        post.render_generation = 2;
+        post.has_frame_index = true;
+        post.frame_index = 10;
+        post.color_srv_slot = 0;
+        post.depth_srv_slot = 2;
+        post.motion_srv_slot = 3;
+        post.transparency_srv_slot = UINT32_MAX;
+        post.output_rtv_slot = 1;
+
+        {
+            DrawCapture owner(ctx);
+            if (!owner.claim(0x4455, 2, 0x4455))
+            {
+                cleanup_manual(cfg);
+                return false;
+            }
+            owner.pre(pre);
+            if (!owner.wants_post())
+            {
+                cleanup_manual(cfg);
+                return false;
+            }
+            owner.post(post, 0x4455);
+            owner.receipt(true);
+        }
+        ctx->Flush();
+        const bool ok = harvest_manual(ctx) && await_phase(Phase::Terminal);
+        std::string json;
+        out_dir = manual_dir(cfg);
+        const bool loaded = ok && load_event_meta(out_dir, json, out_meta);
+        return loaded;
+    };
+
+    // 用例 1：绑定 t4 (R8_TYPELESS) + t7 (R8G8B8A8_TYPELESS)，逐字节校验且 post.transparency_srv_slot 为 null。
+    {
+        JsonVal meta;
+        std::wstring dir;
+        const bool ok = run_case(L"issue58_bound", t4_srv.Get(), t7_srv.Get(), meta, dir);
+        std::string raw_t4, raw_t7;
+        const bool t4_eq = ok && read_item_raw(dir, meta, "pre_selection_transparency_srv", raw_t4) &&
+                           raw_t4.size() == t4_bytes.size() &&
+                           std::memcmp(raw_t4.data(), t4_bytes.data(), t4_bytes.size()) == 0;
+        const bool t7_eq = ok && read_item_raw(dir, meta, "pre_selection_aux_t7_srv", raw_t7) &&
+                           raw_t7.size() == t7_bytes.size() &&
+                           std::memcmp(raw_t7.data(), t7_bytes.data(), t7_bytes.size()) == 0;
+        const JsonVal *pre_slots = ok && meta.get("snapshots") && meta.get("snapshots")->get("pre_selection")
+            ? meta.get("snapshots")->get("pre_selection")->get("slots") : nullptr;
+        const JsonVal *post_route = ok && meta.get("snapshots") && meta.get("snapshots")->get("post_selection")
+            ? meta.get("snapshots")->get("post_selection")->get("route") : nullptr;
+        const JsonVal *post_slots = post_route ? post_route->get("slots") : nullptr;
+        const JsonVal *post_trans = ok ? find_item_by_role(meta, "post_selection_input_transparency") : nullptr;
+        const JsonVal *post_trans_res = post_trans ? post_trans->get("result") : nullptr;
+        check("issue58_bound_t4_t7_complete_and_exact",
+              ok && t4_eq && t7_eq &&
+              text_is(meta, "capture_status", "complete") &&
+              text_is(meta, "dimensions", "match") &&
+              pre_slots && pre_slots->get("transparency_srv_slot") &&
+              pre_slots->get("transparency_srv_slot")->as_i64(-1) == 4 &&
+              pre_slots->get("aux_t7_srv_slot") &&
+              pre_slots->get("aux_t7_srv_slot")->as_i64(-1) == 7 &&
+              post_slots && post_slots->get("transparency_srv_slot") &&
+              post_slots->get("transparency_srv_slot")->is_null() &&
+              post_trans_res && text_is(*post_trans_res, "reason", "slot_not_configured"));
+        shutdown();
+        remove_dir_files_best_effort(std::filesystem::path(dir).parent_path().wstring());
+    }
+
+    // 用例 2：t4 与 t7 槽位均配置但未绑定 SRV（no_bound_srv），不得触发 partial 或 dims_unknown。
+    {
+        JsonVal meta;
+        std::wstring dir;
+        const bool ok = run_case(L"issue58_unbound", nullptr, nullptr, meta, dir);
+        const JsonVal *pre_t4 = ok ? find_item_by_role(meta, "pre_selection_transparency_srv") : nullptr;
+        const JsonVal *pre_t7 = ok ? find_item_by_role(meta, "pre_selection_aux_t7_srv") : nullptr;
+        const JsonVal *r4 = pre_t4 ? pre_t4->get("result") : nullptr;
+        const JsonVal *r7 = pre_t7 ? pre_t7->get("result") : nullptr;
+        check("issue58_unbound_t4_t7_no_partial",
+              ok &&
+              text_is(meta, "capture_status", "complete") &&
+              text_is(meta, "dimensions", "match") &&
+              r4 && text_is(*r4, "reason", "no_bound_srv") &&
+              r7 && text_is(*r7, "reason", "no_bound_srv"));
+        shutdown();
+        remove_dir_files_best_effort(std::filesystem::path(dir).parent_path().wstring());
+    }
+
+    // 用例 3：aux_t7 尺寸不同于 render_w x render_h 时仅跳过 dims_conflict，保持 complete + match。
+    {
+        JsonVal meta;
+        std::wstring dir;
+        const bool ok = run_case(L"issue58_t7_diff_size", t4_srv.Get(), t7_big_srv.Get(), meta, dir);
+        std::string raw_t7_big;
+        std::vector<std::uint8_t> expected_t7_big;
+        expected_t7_big.reserve(w * h * 4);
+        for (UINT y = 0; y < h; ++y)
+        {
+            const std::size_t off = static_cast<std::size_t>(y) * (w * 2) * 4;
+            expected_t7_big.insert(expected_t7_big.end(),
+                                   t7_big_bytes.begin() + off,
+                                   t7_big_bytes.begin() + off + w * 4);
+        }
+        const bool raw_ok = ok && read_item_raw(dir, meta, "pre_selection_aux_t7_srv", raw_t7_big) &&
+                            raw_t7_big.size() == expected_t7_big.size() &&
+                            std::memcmp(raw_t7_big.data(), expected_t7_big.data(), expected_t7_big.size()) == 0;
+        check("issue58_aux_t7_diff_size_no_dims_conflict",
+              ok && raw_ok &&
+              text_is(meta, "capture_status", "complete") &&
+              text_is(meta, "dimensions", "match"));
+        shutdown();
+        remove_dir_files_best_effort(std::filesystem::path(dir).parent_path().wstring());
+    }
+}
+
 void run_d3d11_tests()
 {
     section("D3D11 device creation");
@@ -5814,6 +6046,7 @@ void run_d3d11_tests()
     test_off_on_equivalence_and_bindings(db);
     test_manual_failures(db);
     test_manual_writer(db);
+    test_manual_t4_t7_diag(db);
     test_child_lifecycle();
     RemoveDirectoryW(test_base_dir().c_str());
 }
