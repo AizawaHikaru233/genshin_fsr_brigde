@@ -362,6 +362,23 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 ---
 
+## 51. GitHub Issue #58：幽境危战紫色裂隙折射波后方草地拖影（`t4` 透明蒙版假设已证伪，待补复现条件）
+
+**现状（E2 实机证伪 + 录屏核验）**　围绕 Issue #58（半透明扭曲特效后方草地在转视角时拖影，原生 FSR 2 清晰而桥接下 NGX DLSS / FFX FSR 3.1.6 拖影）完成了源码核查、诊断探针补强与两轮实机抓取：
+- **`t4`（`R8_TYPELESS / view=R8_UNORM`）不是半透明/扭曲权重蒙版**：两轮实机帧追踪均证实 `t4` 仅在 G-buffer 不透明阶段被写入（`RTV 3`，`475` 次写入事件），并在延迟光照阶段读取；延迟光照之后的全部前向/透明/后处理阶段对 `t4` 写入次数为 `0`。实机 ROI（`960×540 = 518,400 px`）仅出现 `9` 个离散值 `{0, 2, 3, 4, 5, 8, 15, 21, 22}`，最大值仅 `22/255`，覆盖 `75.51%` 画面并与冻结模板严格对应（`st=0/144 → 0`、`st=136 → 2`、`st=137 → 3`、`st=133 → 4/5/22`、`st=128 → 0/8`）。它本质上是 G-buffer 离散材质/着色类别 ID，**绝不能**直接喂给 `dispatch.transparencyAndComposition` 或 `Bias_Current_Color_Mask`。
+- **扭曲云与 `t7`（`R8G8B8A8_TYPELESS / view=R8G8B8A8_UNORM`）**：实机抓取样本中的黄色半透明扭曲云（藏金之花）在 `t4`、`mv.B` 与 `t7` 上均无响应。`t7` 在累积前由 `DispatchIndirect`（`cs=0x1BE96F5F3C9121A7`）读取 `Color` + `Motion+B` + `R16_FLOAT` 全分辨率中间纹理 + G-buffer `RTV 2` 合成；本样本中 ROI 仅 `199` 像素（`0.04%`）非零，集中于角色右肩细小高亮边缘，与半透明扭曲云无关。
+- **报告者录屏特征与本地复现边界**：报告者 `1920×1080` SDR 60fps 录屏显示，拖影出现在璃月幽境危战紫色裂隙传送门旁——周期性向外扩散的透明球形折射/能量波边界内部草地在镜头微动时糊成均质色块，同一帧球体边界外草地保持锐利，分界为锋利弧形网格轮廓线，波面扫过后约 `0.3–1` 秒恢复。本地 4K HDR10（`1920x1080 -> 3840x2160`，NGX DLSS 默认预设 / Preset K，`FbUseReactiveMask=0/1`）在同一地点暂未复现（可能差异：特效质量、贴近裂隙的站位与波面触发时机、1080p SDR vs 4K HDR10、或配置/版本差异）。
+
+**影响**　尚未锁定原生 FSR 2 与桥接后端观感差异的真实数据源；生产渲染路径未作改动。
+
+**推进需要什么**
+1. 向报告者核实复现时的完整 `Dx11FsrBridge.ini`、`Dx11FsrBridge.log` 及游戏内画质设置（尤其是特效质量与渲染精度）。
+2. 若在紫色裂隙的透明球形折射波扫过草地瞬间能够稳定复现，使用诊断探针抓取该帧，核验 `motion`、`live_dsv_depth`、`t7`（及其上游 `R16_FLOAT` 纹理）是否被该球体网格写入或改写。
+
+**相关代码位置**　`Dx11FsrBridge/Dx11FsrBridge.cpp`（`fixed_slot_identify`、诊断采集块）、`Dx11FsrBridge/FfxBackend.cpp`、`Dx11FsrBridge/NgxBackend.cpp`、`Dx11FsrBridge/Ngx12Backend.cpp`、`Dx11FsrBridge/ResearchCapture.{h,cpp}`、`Dx11FsrBridge/ResearchFrameTrace.{h,cpp}`。
+
+---
+
 ## 已解决
 
 ### `g_hdr` / `set_hdr` 死状态清理（原 §38 第一组，2026-12-05）
