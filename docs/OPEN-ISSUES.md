@@ -6,7 +6,7 @@
 > 条目关闭后直接删除；要留结论就移入文末「已解决」，并注明解决它的提交。
 > **章节号一经分配不再复用** —— 条目删除后编号留空（例如 13 之后直接是 16），因为代码注释按编号引用，重编号会让旧注释指向错误条目。
 
-最后更新：2026-12-30
+最后更新：2027-01-02
 
 > 本文用 E0–E3 标注证据强度：E0 静态阅读 / E1 离线可复现实验 / E2 实机运行日志 / E3 玩家侧反馈。
 
@@ -308,6 +308,49 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 - 若仅建链（`create_only`）在更长时间重度传送游玩后仍复发旧 `Map` 长阻塞退化，再按序评估第 2 步 `first_ok`（每链仅允许一次精确 `S_OK` 的占位 `Present()`）。
 
 **相关代码位置**　`Dx11FsrBridge/D3D12SwapChainProxy.h`（`StreamlineHooks::on_background`、`decide_sync_post_wait`、`notify_midframe_before_upscale_dispatch`）、`Dx11FsrBridge/D3D12SwapChainProxy.cpp`（`SwapChainProxy::m_streamline_bg`、`m_last_streamline_present_ms`、`present_sync`、`destroy`、`create_d11_frame_boundary_swapchain_unlocked`、`present_d11_frame_boundary_locked`、`DX11FSRBRIDGE_D11_BOUNDARY_CREATE_ONLY`）、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`cb.streamline.on_background`）、`Dx11FsrBridge/D3D12ProxyFrameLatencyTest.cpp`、`Dx11FsrBridge/NgxDlssG.h` / `Dx11FsrBridge/NgxDlssG.cpp`（`set_mfg_config`、`set_background_suspended`、`suspend_common`、`dlssg_submission_allowed`、`on_swapchain_created`、`on_present_pre`、`on_present_post`、`on_render_submit_start`、`detach_on_process_exit`、`shutdown`）。
+
+---
+
+## 48. 输入边界诊断探针：场景归属、异常记录上限与退出安全待验证
+
+**现状（E1）**　诊断侧车的自动模式 `Enable=1` 仍在启动时抓取，`MaxEvents` 只限制已启动的包。限额为 1 时，连续 6 次不安全互操作拒绝或一个在途包加 5 次忙丢弃均可产生 6 份元数据。手动模式 `Enable=manual` 只允许一次请求，要求独占新目录；轮询及焦点切换可能漏采。DLL 分离后不再依赖普通退出回调排空，子进程测试不替代真实进程退出。
+
+**实机边界（E2）**　4K DLAA、HDR10、NGX D3D11 直接路径下，自动模式首两笔可按代次、实例低位、帧号、reset、输入和输出资源对上成功派发，但帧号均为 1 且早于首次记录的 FG 开启和后续实例切换。手动模式已完成三局前台单次采集与正常进程退出验证：均产出唯一一组 A/B 同调用派发收据（`dsv_bound=false`，选源前后颜色、深度、运动各自逐字节一致），退出阶段无 `device_removed` 或 `DXGI_ERROR`。同帧溯源与实时 DSV 深度平面读回已证实：桥传给后端的深度纹理在帧内 `CopyResource` 冻结后本帧再无同步，但其后仍有 `dwm=ALL` 绘制写入实时场景 DSV（含前向不透明与半透明+描边成对绘制），后续 MV 绘制全部 `blend_enable=false` 且测试实时 DSV（故 `st==133` 内分数 `B` 像素非 OM 混合），且上采样前 `ClearDSV` 仅含 `STENCIL` 位（`clear_flags=2`）。在最新 `1280×720` ROI 实测中，实时 DSV 模板平面全为 `0`，但浮点深度平面共有 `16,548` 像素严格更近（`100%` `live_z > froz_z`，reverse-Z）：其中 `st==128 & B==65535` 有 `14,026 / 14,034`（`99.94%`）保留前景深度，`st==133` 有 `2,324` 像素自遮挡更近（`295` 个分数 `B` 像素深度不变），另有 `210` 个 `B==0` 边缘/描边像素深度更近。实时 DSV 模板已被清零，而冻结深度保留了不透明阶段模板平面（`128/129/133/137`）。在后续高速镜头运动（约 `153.7 px/帧`）第 2 帧采集（`1920×1080` ROI）中，再次复现 3 次半透明描边颜色绘制无对应 MV 绘制（`773 px` 中 `714/773` 即 `92.4%` 携带背景 MV，与背景运动中位差 `0.0074 px`）。多场景（水面、粒子、UI）安全性、分数 `B` 语义与透明槽仍未验证；另有 `backend_name=ngx` 与 `selected_version=ffx/FSR4`、`pq_chain_active=false` 并存，而 NGX 自身报告 PQ 线性链已启用；派发前 FFX 状态不能代替 NGX 生效参数。
+
+**影响**　首批自动样本可能来自加载期，按帧号单独配对会合并不同事件。自动模式持续拒绝时可能反复写元数据，复用目录可能覆盖旧样本。手动模式只有等待日志、无终态文件时，无法区分未触发、后续无收割入口和写入失败；不得由此推断不存在目标 draw。未编译诊断模块的生产路径不受影响。
+
+**推进需要什么**　针对选源前已存在的 `B` 通道覆盖与部分写入差异补做同帧上游绘制/计算/拷贝/清屏溯源（含 RTV/DSV/混合/模板/描边 VS 标记），以及镜头转动条件下的描边核查。独立核对跨进程目录竞争和过期裁决与渲染领取的并发边界，测试超时阈值应与配置同源。另评估自动模式拒绝记录的总上限和无文件时可观测性，不通过增加抓取量规避。
+
+**相关代码位置**　`Dx11FsrBridge/Dx11FsrBridge.cpp`（`initialize`、`try_fb_upscale_draw`），`Dx11FsrBridge/ResearchCapture.cpp`（`manual_poll`、`DrawCapture`、`submit_manual`、`observe_pre_selection_impl`），`Dx11FsrBridge/ResearchCaptureTest.cpp`（`test_manual_logic`、`test_manual_failures`、`run_manual_detach`），`Dx11FsrBridge/FfxBackend.cpp`（`selected_version_name`、`pq_chain_active`、`create_flags_hex`）。需分别标明派发前观测值和实际后端状态的来源及生效时刻。退出路径核对桥的 `final_shutdown`、`DllMain` 与探针的 `detach_on_process_exit`、`shutdown`。
+
+---
+
+## 49. DLSS-G：间隔重置附近出现同帧重复设置不同常量的错误
+
+**现状（E2）**　4K DLAA、HDR10、原生 DLSS-G 2× 的一局日志中，两次 `streamline_gap_reset`（7282 ms、1031 ms）后紧邻 Streamline 报错 `Setting different 'common' constants multiple times within the same frame is NOT allowed!`。稍后仍可观察到 `status=0 presented=2 mode=eOn gen=1`。仅证实时序相关，未证明由间隔重置、前后台切换或诊断采集导致。
+
+**影响**　同一帧的相机或重置常量是否被拒收、是否影响恢复后的第一帧尚不清楚。不能从后续双帧呈现推断出错帧无影响，也没有证据将其归因于描边或布料修复。
+
+**推进需要什么**　固定同一条渲染链，分别核对稳定前台、恢复和非 3D 切换时的帧令牌、视口、reset、常量提交顺序和 SDK 返回值；确认复现条件及实际呈现影响后再决定是否改动。仅启动就退出的日志不能作为同场景对照。
+
+**相关代码位置**　`Dx11FsrBridge/D3D12SwapChainProxy.cpp`（`streamline_gap_reset` 日志点）、`Dx11FsrBridge/NgxDlssG.cpp`（`se_sl_set_constants`、`on_upscale_submit`、`on_present_pre`、`suspend_common`）。
+
+---
+
+## 50. NGX 实时 DSV 深度与半透明描边 MV 修复（默认关闭实验基线）及高速膨胀半径权衡
+
+**现状（E1 + E3）**　针对上述冻结深度缺失前景深度与半透明描边缺失 MV 写入两类数据源头缺陷，已合入两项默认关闭（`0`）的实验开关，并复用同一生产构建完成 4K DLAA + DLSS-G 2× 受控单变量实机对比（按高频能量对齐真实帧与生成帧）：
+- **`NgxLiveDsvDepth`（第 1 层，默认 `0`）**：离线验证已证实修复冻结深度缺口（`16,548` 像素严格更近，使 `vel3c` 对 `outside_cloth_d1` 放行率由 `0.68%` 升至 `70.80%`），`LiveDsvDepthTrackerTest` `131/0` 通过；但在中低速运镜（`~31–33 px/真实帧`）及静止镜头待机飘带摆动下，对比 `1` vs `0` **未测出肉眼收益**。
+- **`NgxTransOutlineMvRepair`（第 2 层，默认 `0`）**：离线单遍修复命中 `210/210` 与 `771/773`（`0` 误报），`NgxTransOutlineMvTest` `219/0` 及 3 项等行对抗变异全红通过；但在中低速运镜（`~25–32 px/真实帧`）下，对比 `1` vs `0` **未测出可确证的肉眼正收益**（两组均未出现高速下的明显 1px 黑虚线，且配对帧存在姿势/飘带角度与武器消失动画混淆）。
+- **高速甩镜头膨胀策略对比（`NgxDlssgDilateMv=auto` vs `12`）**：固定 `NgxLiveDsvDepth=1` 与 `NgxTransOutlineMvRepair=1`，在高速甩镜头（`~220–230 px/真实帧`）下，`manual 12`（旧两遍固定半径 `12`）相对 `auto`（`vel3c r=6`）**明显消除**了深色半透明飘带上贯穿的 1px 黑虚线/断续锯齿，但同时引入**轻微全局边缘发糊**及小前景（漂浮伴宠、蝴蝶结）周围约 `12 px` 的**块状模糊光晕**。
+
+**影响**　默认配置（`NgxLiveDsvDepth=0`、`NgxTransOutlineMvRepair=0`、`NgxDlssgDilateMv=auto`）下生产画质与性能不变；大幅高速甩镜头时，`vel3c r=6` 饱和后仍会出现局部 1px 深色飘带描边虚线。不建议将固定全局膨胀半径硬改为 `12`。
+
+**推进需要什么**
+1. 评估在 `vel3c` 中按像素速度自适应扩大膨胀半径（设安全上限），避免对静态/低速小前景轮廓盲目外扩导致光晕和发糊。
+2. 在更高对比度背景、更大相对运动速度且严格锁定同一姿势/动画的条件下复验 `NgxLiveDsvDepth` 与 `NgxTransOutlineMvRepair`，再决定是否具备默认开启收益。
+
+**相关代码位置**　`Dx11FsrBridge/LiveDsvDepthTracker.{h,cpp}`、`Dx11FsrBridge/LiveDsvDepthTrackerTest.cpp`、`Dx11FsrBridge/NgxDlssGDilateHlsl.h`、`Dx11FsrBridge/NgxDlssG.{h,cpp}`（`dispatch_dilate_mv`、`ensure_trans_outline_frozen_depth_srv`、`set_trans_outline_mv_repair`）、`Dx11FsrBridge/NgxTransOutlineMvTest.cpp`、`Dx11FsrBridge/NgxBackend.cpp`、`Dx11FsrBridge/Ngx12Backend.cpp`、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`load_config`）、`Dx11FsrBridge/Dx11FsrBridge.package.ini`、`scripts/Deploy-Bridge.ps1`。
 
 ---
 
