@@ -61,6 +61,9 @@ struct FrameInput
     // 2027-01-02（CO-LIVE-DSV-DEPTH-01）：本帧已切换至实时场景 DSV 深度时置 true，
     // 通知 NGX SR / DLSS-G 跳过 JFA 布料深度补全（仍保留去量化兜底）。
     bool live_dsv_depth_active = false;
+    // 2027-01-02（CO-TRANS-OUTLINE-MV-01）：DSV 切换前的冻结深度（原始底向上）供 DLSS-G
+    // 半透明描边 MV 源头修复读取；默认/未切换/未开启时为 nullptr。
+    ID3D11Texture2D *frozen_depth = nullptr;
     float sharpness = 0.0f;
     // 2026-12-18（NPC 名牌分流）：本帧超分后需叠回的 OverlayRT 槽位 token（0=无）。
     // 由桥在 dispatch 前填入，后端在输出真正写回 output_target 后调合成回调消费该 token。

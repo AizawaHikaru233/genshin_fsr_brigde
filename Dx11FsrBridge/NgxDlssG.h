@@ -3820,6 +3820,159 @@ struct InputBankFlipper
     }
 };
 
+// 2027-01-02（CO-TRANS-OUTLINE-MV-01）：半透明布料/飘带反面描边 MV 源头修复纯逻辑层。
+// 放在 NGX/DLSSG 宏外，供运行期与独立离线测试共用同一份规格与 CPU 参考实现。
+inline constexpr int kTransOutlineMvRepairRadius = 2;
+inline constexpr float kTransOutlineMvRepairMinRelDiff = -0.05f;
+inline constexpr float kTransOutlineMvRepairMaxRelDiff = 0.25f;
+
+inline constexpr bool should_run_trans_outline_mv_repair(
+    bool repair_enabled,
+    bool xefg_mode,
+    bool live_dsv_depth_active,
+    bool has_frozen_depth,
+    bool frozen_differs_from_live,
+    bool frame_accepted,
+    bool flip_ok) noexcept
+{
+    return repair_enabled && !xefg_mode && live_dsv_depth_active &&
+           has_frozen_depth && frozen_differs_from_live &&
+           frame_accepted && flip_ok;
+}
+
+struct TransOutlineMvRepairStats
+{
+    std::uint32_t candidate_pixels = 0u;
+    std::uint32_t repaired_pixels = 0u;
+    std::uint32_t skipped_pixels = 0u;
+};
+
+// CPU 参考实现：in_live_depth/in_mv_*/out_mv_* 为顶向下翻转坐标系，
+// in_raw_b/in_frozen_depth 为原始底向上坐标系（按 raw_y = h - 1 - y 采样），逐位对齐 HLSL。
+inline TransOutlineMvRepairStats repair_trans_outline_mv_cpu(
+    const float *in_live_depth,
+    const float *in_mv_x,
+    const float *in_mv_y,
+    const float *in_raw_b,
+    const float *in_frozen_depth,
+    std::uint32_t w,
+    std::uint32_t h,
+    float *out_mv_x,
+    float *out_mv_y) noexcept
+{
+    TransOutlineMvRepairStats stats {};
+    if (in_live_depth == nullptr || in_mv_x == nullptr || in_mv_y == nullptr ||
+        in_raw_b == nullptr || in_frozen_depth == nullptr ||
+        out_mv_x == nullptr || out_mv_y == nullptr || w == 0u || h == 0u)
+        return stats;
+
+    const int iw = static_cast<int>(w);
+    const int ih = static_cast<int>(h);
+    const int r = kTransOutlineMvRepairRadius;
+
+    for (std::uint32_t uy = 0u; uy < h; ++uy)
+    {
+        const int py = static_cast<int>(uy);
+        const std::size_t row = static_cast<std::size_t>(uy) * w;
+        const std::size_t raw_row = static_cast<std::size_t>(h - 1u - uy) * w;
+        for (std::uint32_t ux = 0u; ux < w; ++ux)
+        {
+            const int px = static_cast<int>(ux);
+            const std::size_t idx = row + ux;
+            const std::size_t raw_idx = raw_row + ux;
+
+            const float mv_px = in_mv_x[idx];
+            const float mv_py = in_mv_y[idx];
+            const float d_p = in_live_depth[idx];
+            const float fz_p = in_frozen_depth[raw_idx];
+            const bool fg_p = in_raw_b[raw_idx] > 0.5f;
+
+            if (fg_p || !is_finite_f32_bits(d_p) || !is_finite_f32_bits(fz_p) ||
+                !(d_p > 0.0f) || !(fz_p >= 0.0f) || !(d_p > fz_p))
+            {
+                out_mv_x[idx] = mv_px;
+                out_mv_y[idx] = mv_py;
+                ++stats.skipped_pixels;
+                continue;
+            }
+
+            ++stats.candidate_pixels;
+            bool found = false;
+            std::uint32_t best_dist2 = 0u;
+            float best_d = 0.0f;
+            int best_qx = px;
+            int best_qy = py;
+
+            for (int dy = -r; dy <= r; ++dy)
+            {
+                const int qy = py + dy;
+                if (qy < 0 || qy >= ih)
+                    continue;
+                const std::size_t q_row = static_cast<std::size_t>(qy) * w;
+                const std::size_t q_raw_row =
+                    static_cast<std::size_t>(h - 1u - static_cast<std::uint32_t>(qy)) * w;
+                for (int dx = -r; dx <= r; ++dx)
+                {
+                    if (dx == 0 && dy == 0)
+                        continue;
+                    const int qx = px + dx;
+                    if (qx < 0 || qx >= iw)
+                        continue;
+                    const std::size_t q_idx = q_row + static_cast<std::size_t>(qx);
+                    const std::size_t q_raw_idx = q_raw_row + static_cast<std::size_t>(qx);
+                    if (!(in_raw_b[q_raw_idx] > 0.5f))
+                        continue;
+
+                    const float d_q = in_live_depth[q_idx];
+                    const float fz_q = in_frozen_depth[q_raw_idx];
+                    if (!is_finite_f32_bits(d_q) || !is_finite_f32_bits(fz_q) ||
+                        !(d_q > 0.0f) || !(fz_q >= 0.0f) || !(d_q > fz_q))
+                        continue;
+
+                    const float denom = d_q > 1e-6f ? d_q : 1e-6f;
+                    const float rel = (d_q - d_p) / denom;
+                    if (!(rel >= kTransOutlineMvRepairMinRelDiff &&
+                          rel <= kTransOutlineMvRepairMaxRelDiff))
+                        continue;
+
+                    const std::uint32_t cand_dist2 =
+                        static_cast<std::uint32_t>(dx * dx + dy * dy);
+                    if (!found ||
+                        cand_dist2 < best_dist2 ||
+                        (cand_dist2 == best_dist2 &&
+                         (d_q > best_d ||
+                          (d_q == best_d &&
+                           (qy < best_qy || (qy == best_qy && qx < best_qx))))))
+                    {
+                        found = true;
+                        best_dist2 = cand_dist2;
+                        best_d = d_q;
+                        best_qx = qx;
+                        best_qy = qy;
+                    }
+                }
+            }
+
+            if (found)
+            {
+                const std::size_t best_idx =
+                    static_cast<std::size_t>(best_qy) * w + static_cast<std::size_t>(best_qx);
+                out_mv_x[idx] = in_mv_x[best_idx];
+                out_mv_y[idx] = in_mv_y[best_idx];
+                ++stats.repaired_pixels;
+            }
+            else
+            {
+                out_mv_x[idx] = mv_px;
+                out_mv_y[idx] = mv_py;
+                ++stats.skipped_pixels;
+            }
+        }
+    }
+
+    return stats;
+}
+
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
 
 using Microsoft::WRL::ComPtr;
@@ -3889,6 +4042,9 @@ int render_preset() noexcept;
 // 2026-12-26（DLSS-G 专属深度+运动矢量同步膨胀）：配置 NgxDlssgDilateMv（Off/Auto/Manual）。
 void set_dilate_mv_config(const DilateMvConfig &cfg) noexcept;
 DilateMvConfig dilate_mv_config() noexcept;
+// 2027-01-02（CO-TRANS-OUTLINE-MV-01）：配置半透明布料描边 MV 源头修复开关（仅原生 DLSS-G）。
+void set_trans_outline_mv_repair(bool enable) noexcept;
+bool trans_outline_mv_repair_enabled() noexcept;
 // 2026-12-20：追加 Streamline 插件搜索目录（由 load_config 注入 NgxFeatureDirs）。
 void add_extra_plugin_dir(const wchar_t *dir);
 

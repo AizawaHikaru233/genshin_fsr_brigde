@@ -495,6 +495,12 @@ struct Config
     bool ngx_sr_mv_dequant = false;
     // 2027-01-02（CO-LIVE-DSV-DEPTH-01）：同帧实时场景 DSV 深度直通开关（NgxLiveDsvDepth，默认 0=关）。
     bool ngx_live_dsv_depth = false;
+    // 2027-01-02（CO-TRANS-OUTLINE-MV-01）：记录 NgxDepthScale 归一化后是否为 1.0。
+    bool ngx_depth_scale_is_one = true;
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    // 2027-01-02（CO-TRANS-OUTLINE-MV-01）：半透明布料描边 MV 源头修复（仅原生 DLSS-G，默认 0=关）。
+    bool ngx_trans_outline_mv_repair = false;
+#endif
 #endif
     std::wstring run_label;
 };
@@ -3273,6 +3279,11 @@ void load_config()
         // 十六进制及非 C locale 误拒；解析失败时传 0.0f 触发 setter 的 depth_scale_invalid 告警。
         const ngx_config::FloatParseResult ds_parsed =
             ngx_config::parse_ini_decimal_float(ds_buf, static_cast<std::size_t>(ds_len), std::size(ds_buf));
+        const float eff_ds =
+            (ds_parsed.ok && ds_parsed.value > 0.0f && ds_parsed.value <= 64.0f)
+                ? ds_parsed.value
+                : 1.0f;
+        g_config.ngx_depth_scale_is_one = (std::fabs(eff_ds - 1.0f) < 1e-6f);
         ngx::set_depth_scale(ds_parsed.ok ? ds_parsed.value : 0.0f);
         ngx12::set_depth_scale(ds_parsed.ok ? ds_parsed.value : 0.0f);
     }
@@ -3542,6 +3553,9 @@ void load_config()
         if (use_xefg)
         {
             ngx_dlssg::set_dilate_mv_config(g_config.xefg_dilate_mv);
+            // 2027-01-02（CO-TRANS-OUTLINE-MV-01）：本键仅作用于原生 DLSS-G，XeFG 模式显式关闭。
+            g_config.ngx_trans_outline_mv_repair = false;
+            ngx_dlssg::set_trans_outline_mv_repair(false);
         }
         else
         {
@@ -3561,6 +3575,19 @@ void load_config()
                 dilate_parsed.manual_radius = 0u;
             }
             ngx_dlssg::set_dilate_mv_config({ dilate_parsed.mode, dilate_parsed.manual_radius });
+            // 2027-01-02（CO-TRANS-OUTLINE-MV-01）：仅在原生 DLSS-G 分支读取一次；
+            // NgxDepthScale != 1.0 时告警并强制关闭，避免 live_z 与 frozen_z 量纲失配。
+            const int trans_outline_raw = GetPrivateProfileIntW(
+                L"Dx11FsrBridge", L"NgxTransOutlineMvRepair", 0, config_path.c_str());
+            bool trans_outline_on = (trans_outline_raw != 0);
+            if (trans_outline_on && !g_config.ngx_depth_scale_is_one)
+            {
+                g_config.logging.pending_warnings.emplace_back(
+                    "ngx_dlssg config_warn reason=trans_outline_mv_repair_requires_depth_scale_1");
+                trans_outline_on = false;
+            }
+            g_config.ngx_trans_outline_mv_repair = trans_outline_on;
+            ngx_dlssg::set_trans_outline_mv_repair(trans_outline_on);
         }
         ngx_dlssg::set_pool_exporter(&dlssg_pool_export_adapter, nullptr);
         ngx_dlssg::set_completed_fence_getter(&dlssg_completed_fence_adapter, nullptr);
@@ -9274,6 +9301,19 @@ bool try_fb_upscale_draw(
                 bool switched_to_bound_dsv = false;
                 ID3D11Texture2D *bound_dsv_tex = nullptr; // 仅地址比较，禁止解引用
                 bool bound_dsv_writable = false;
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+                // 2027-01-02（CO-TRANS-OUTLINE-MV-01）：仅开启且 depth_scale==1.0 时接管原 depth_tex
+                // 既有 +1 引用，避免关闭态改变生命周期；全部后置 return 自动 Release。
+                struct FrozenDepthRef
+                {
+                    ID3D11Texture2D *tex = nullptr;
+                    ~FrozenDepthRef()
+                    {
+                        if (tex != nullptr)
+                            tex->Release();
+                    }
+                } frozen_depth_ref;
+#endif
 #endif
                 {
                     ID3D11DepthStencilView *cur_dsv = nullptr;
@@ -9355,7 +9395,19 @@ bool try_fb_upscale_draw(
                             }
                             else if (live_tex != depth_tex)
                             {
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+                                // 2027-01-02（CO-TRANS-OUTLINE-MV-01）：若原 depth_tex 仍绑定为可写 DSV，
+                                // D3D11 绑定其 t3 SRV（in_frozen_depth）时会被静默置空并读到 0.0f，
+                                // 故同时守卫避免将可写绑定 DSV 传入冻结深度路径。
+                                if (g_config.ngx_trans_outline_mv_repair &&
+                                    g_config.ngx_depth_scale_is_one &&
+                                    !(depth_tex == bound_dsv_tex && bound_dsv_writable))
+                                    frozen_depth_ref.tex = depth_tex;
+                                else
+                                    depth_tex->Release();
+#else
                                 depth_tex->Release();
+#endif
                                 depth_tex = live_tex; // 接管 live_tex 的 +1 引用
                                 live_dsv_switched = true;
                                 static std::atomic_bool live_dsv_logged { false };
@@ -9380,6 +9432,9 @@ bool try_fb_upscale_draw(
                 sdk_in.color = color_tex;
                 sdk_in.depth = depth_tex;
                 sdk_in.live_dsv_depth_active = live_dsv_switched;
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+                sdk_in.frozen_depth = frozen_depth_ref.tex;
+#endif
                 sdk_in.motion = motion_tex;
                 sdk_in.transparency = transparency_tex;
                 sdk_in.output_target = output_tex;

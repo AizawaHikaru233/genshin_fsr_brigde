@@ -614,6 +614,16 @@ target_include_directories(NgxDlssGDilate3cTest PRIVATE "${CMAKE_CURRENT_SOURCE_
 target_link_libraries(NgxDlssGDilate3cTest PRIVATE d3d11 d3dcompiler dxgi)
 add_test(NAME NgxDlssGDilate3cTest COMMAND NgxDlssGDilate3cTest)
 
+# ---- NgxTransOutlineMvTest：CO-TRANS-OUTLINE-MV-01 半透明描边 MV 源头修复 GPU/CPU 逐位对照 ----
+# 不依赖 DX11FSRBRIDGE_ENABLE_NGX / DLSSG 宏；硬件 D3D11 优先，失败回退 WARP。
+add_executable(NgxTransOutlineMvTest
+    NgxTransOutlineMvTest.cpp
+)
+fsrbridge_configure_test(NgxTransOutlineMvTest)
+target_include_directories(NgxTransOutlineMvTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(NgxTransOutlineMvTest PRIVATE d3d11 d3dcompiler dxgi)
+add_test(NAME NgxTransOutlineMvTest COMMAND NgxTransOutlineMvTest)
+
 # ---- NgxDlssGClothJfaTest：布料深度修复 JFA 单步链 vs 8/4/2/1 LDS 融合版 GPU 逐比特对照 ----
 # 不依赖 DX11FSRBRIDGE_ENABLE_NGX / DLSSG 宏；硬件 D3D11 优先，失败回退 WARP。
 add_executable(NgxDlssGClothJfaTest

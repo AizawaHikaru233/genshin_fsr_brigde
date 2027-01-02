@@ -47,6 +47,7 @@
 #include "MvPrecisionUpgrade.h"
 #include "Ngx12Backend.h"
 #include "NgxBackend.h"
+#include "NgxDepthSrvFmt.h"
 #include "NgxDlssGClothJfaHlsl.h"
 #include "NgxDlssGDilateHlsl.h"
 // 2026-12-20（Stage B）：on_upscale_submit(const void *input, ...) 由桥主文件传入
@@ -294,6 +295,8 @@ std::atomic<bool> g_background_suspend { false };
 // 0 = Off；0x80000000u = Auto（默认）；1..16 = Manual 像素半径。
 constexpr std::uint32_t kDilateMvAutoPacked = 0x80000000u;
 std::atomic<std::uint32_t> g_dilate_mv_packed { kDilateMvAutoPacked };
+// 2027-01-02（CO-TRANS-OUTLINE-MV-01）：半透明布料描边 MV 源头修复开关（仅原生 DLSS-G，默认 0=关）。
+std::atomic<bool> g_trans_outline_mv_repair { false };
 // 2026-12-25（OSD/FPS 浮窗 FG 呈现帧率检测）：缓存最近一次有效 3D FG 呈现倍率（钳制到 [1, 6]），
 // 热路径仅做一次无锁原子读，不在 Present 上增加 slDLSSGGetState 调用。
 std::atomic<std::uint32_t> g_last_presented_frames { 1u };
@@ -705,6 +708,20 @@ bool g_dilate_3a_dev_failed = false;          // 设备级，随设备切换/缓
 ComPtr<ID3D11ComputeShader> g_dilate_mv_3c_spec_cs[kDilate3cSpecMaxRadius];
 bool g_dilate_3c_spec_compile_failed[kDilate3cSpecMaxRadius] {}; // 进程级，不因设备切换复位
 bool g_dilate_3c_spec_dev_failed[kDilate3cSpecMaxRadius] {};     // 设备级，随设备切换/缓存失效复位
+
+// 2027-01-02（CO-TRANS-OUTLINE-MV-01）：半透明描边 MV 源头修复独立状态（与旧两遍/3c/布料完全隔离）。
+struct TransOutlineFrozenSrvSlot
+{
+    ComPtr<ID3D11Texture2D> tex;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    DXGI_FORMAT srv_fmt = DXGI_FORMAT_UNKNOWN;
+    std::uint64_t tick = 0;
+};
+ComPtr<ID3D11ComputeShader> g_trans_outline_mv_cs;
+TransOutlineFrozenSrvSlot g_trans_outline_frozen_depth_srvs[4];
+std::uint64_t g_trans_outline_frozen_tick = 0;
+bool g_trans_outline_mv_hlsl_compile_failed = false; // 进程级，不因设备切换复位
+bool g_trans_outline_mv_dev_failed = false;          // 设备级，随设备切换/缓存失效复位
 
 // 2026-12-23（DLSS-G 无深度半透明布料/丝带前景深度补全，方向 A）：
 // 复用的既有 g_flip_mutex 保护（不新增锁，锁纪律同上）。
@@ -3514,6 +3531,9 @@ struct DilateMvCacheDetached
     ComPtr<ID3D11ComputeShader> cs_3c_spec[kDilate3cSpecMaxRadius];
     ComPtr<ID3D11Texture2D> raw_motion_tex[4];
     ComPtr<ID3D11ShaderResourceView> raw_motion_srv[4];
+    ComPtr<ID3D11ComputeShader> trans_outline_mv_cs;
+    ComPtr<ID3D11Texture2D> trans_outline_frozen_tex[4];
+    ComPtr<ID3D11ShaderResourceView> trans_outline_frozen_srv[4];
 
     void detach_all() noexcept
     {
@@ -3539,7 +3559,10 @@ struct DilateMvCacheDetached
         {
             (void)raw_motion_tex[i].Detach();
             (void)raw_motion_srv[i].Detach();
+            (void)trans_outline_frozen_tex[i].Detach();
+            (void)trans_outline_frozen_srv[i].Detach();
         }
+        (void)trans_outline_mv_cs.Detach();
     }
 };
 
@@ -3573,6 +3596,15 @@ void detach_dilate_mv_cache_locked(DilateMvCacheDetached &out) noexcept
         g_dilate_raw_motion_srvs[i].tick = 0;
     }
     g_dilate_raw_tick = 0;
+    out.trans_outline_mv_cs.Attach(g_trans_outline_mv_cs.Detach());
+    for (int i = 0; i < 4; ++i)
+    {
+        out.trans_outline_frozen_tex[i].Attach(g_trans_outline_frozen_depth_srvs[i].tex.Detach());
+        out.trans_outline_frozen_srv[i].Attach(g_trans_outline_frozen_depth_srvs[i].srv.Detach());
+        g_trans_outline_frozen_depth_srvs[i].srv_fmt = DXGI_FORMAT_UNKNOWN;
+        g_trans_outline_frozen_depth_srvs[i].tick = 0;
+    }
+    g_trans_outline_frozen_tick = 0;
 }
 
 // 2026-12-23（DLSS-G 无深度半透明布料/丝带前景深度补全，方向 A）：公共清理容器。
@@ -4170,6 +4202,29 @@ void latch_dilate_3a_dev_failed(ID3D11Device *dev) noexcept
         g_dilate_3a_dev_failed = true;
 }
 
+void log_trans_outline_mv_failure_limited() noexcept
+{
+    static std::atomic<std::uint32_t> s_trans_outline_fail_count { 0 };
+    const std::uint32_t n = s_trans_outline_fail_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 4u || (n % 256u) == 0u)
+        log_msg(2, "ngx_dlssg trans_outline_mv_failed");
+}
+
+void latch_trans_outline_mv_dev_failed(ID3D11Device *dev) noexcept
+{
+    std::lock_guard<std::mutex> lock(g_flip_mutex);
+    if (g_flip_device == dev)
+        g_trans_outline_mv_dev_failed = true;
+}
+
+// 2027-01-02（CO-TRANS-OUTLINE-MV-01）：三态熔断类别，保证各 Pass 共享缓存但失败互不污染。
+enum class DilateFuseKind : std::uint8_t
+{
+    Legacy = 0,
+    Vel3a = 1,
+    TransOutlineMv = 2,
+};
+
 // 2027-01-01（DLSS-G 3c 固定半径特化）：设备切换/缓存失效时复位 8 槽设备级失败标志。
 // 调用方已持非递归 g_flip_mutex；本函数严禁再加锁，避免自死锁。
 void reset_dilate_3c_spec_dev_failed_locked() noexcept
@@ -4211,26 +4266,42 @@ bool ensure_dilate_shared_inputs_and_scratch(ID3D11Device *dev,
                                              ID3D11Texture2D *flipped_motion,
                                              std::uint32_t w, std::uint32_t h,
                                              std::uint32_t bank,
-                                             bool is_3a,
+                                             DilateFuseKind kind,
                                              DilateSharedResources &out) noexcept
 {
     const std::uint32_t b = bank & 1u;
-    auto can_commit_locked = [is_3a]() noexcept -> bool
+    auto can_commit_locked = [kind]() noexcept -> bool
     {
-        return is_3a ? (!g_dilate_3a_hlsl_compile_failed && !g_dilate_3a_dev_failed)
-                     : (!g_dilate_hlsl_compile_failed && !g_dilate_dev_failed);
-    };
-    auto latch_fail = [dev, is_3a]() noexcept
-    {
-        if (is_3a)
+        switch (kind)
         {
-            latch_dilate_3a_dev_failed(dev);
-            log_dilate_3a_failure_limited();
+        case DilateFuseKind::Legacy:
+            return !g_dilate_hlsl_compile_failed && !g_dilate_dev_failed;
+        case DilateFuseKind::Vel3a:
+            return !g_dilate_3a_hlsl_compile_failed && !g_dilate_3a_dev_failed;
+        case DilateFuseKind::TransOutlineMv:
+            return !g_trans_outline_mv_hlsl_compile_failed && !g_trans_outline_mv_dev_failed;
+        default:
+            return false;
         }
-        else
+    };
+    auto latch_fail = [dev, kind]() noexcept
+    {
+        switch (kind)
         {
+        case DilateFuseKind::Legacy:
             latch_dilate_dev_failed(dev);
             log_dilate_failure_limited();
+            break;
+        case DilateFuseKind::Vel3a:
+            latch_dilate_3a_dev_failed(dev);
+            log_dilate_3a_failure_limited();
+            break;
+        case DilateFuseKind::TransOutlineMv:
+            latch_trans_outline_mv_dev_failed(dev);
+            log_trans_outline_mv_failure_limited();
+            break;
+        default:
+            break;
         }
     };
 
@@ -4480,16 +4551,49 @@ bool ensure_dilate_shared_inputs_and_scratch(ID3D11Device *dev,
 }
 
 // 2026-12-29（§43 3a）：独立 raw_motion SRV 4 槽 LRU 缓存。
-// 为什么不复用 ensure_cloth_raw_srv：彻底避免与布料补深度共享缓存及 g_cloth_dev_failed。
-// 为什么先校验完整描述符且不使用兜底格式转换：单帧异常仅回退旧两遍，绝不锁存 3a 设备级熔断。
+// 2027-01-02（CO-TRANS-OUTLINE-MV-01）：扩展为三态 DilateFuseKind，显式拒绝 Legacy；
+// Vel3a 与 TransOutlineMv 共享缓存槽，但 SRV 创建失败仅锁存调用方自身熔断标志。
 bool ensure_dilate_raw_motion_srv(ID3D11Device *dev, ID3D11Texture2D *raw_motion,
                                   std::uint32_t w, std::uint32_t h,
+                                  DilateFuseKind kind,
                                   ComPtr<ID3D11ShaderResourceView> &out_srv) noexcept
 {
+    switch (kind)
+    {
+    case DilateFuseKind::Vel3a:
+    case DilateFuseKind::TransOutlineMv:
+        break;
+    case DilateFuseKind::Legacy:
+    default:
+        return false;
+    }
+
     if (dev == nullptr || raw_motion == nullptr || w == 0u || h == 0u)
         return false;
     if (g_exiting.load(std::memory_order_acquire))
         return false;
+
+    auto can_commit_locked = [kind]() noexcept -> bool
+    {
+        if (kind == DilateFuseKind::Vel3a)
+            return !g_dilate_3a_hlsl_compile_failed && !g_dilate_3a_dev_failed;
+        if (kind == DilateFuseKind::TransOutlineMv)
+            return !g_trans_outline_mv_hlsl_compile_failed && !g_trans_outline_mv_dev_failed;
+        return false;
+    };
+    auto latch_fail = [dev, kind]() noexcept
+    {
+        if (kind == DilateFuseKind::Vel3a)
+        {
+            latch_dilate_3a_dev_failed(dev);
+            log_dilate_3a_failure_limited();
+        }
+        else if (kind == DilateFuseKind::TransOutlineMv)
+        {
+            latch_trans_outline_mv_dev_failed(dev);
+            log_trans_outline_mv_failure_limited();
+        }
+    };
 
     D3D11_TEXTURE2D_DESC md {};
     raw_motion->GetDesc(&md);
@@ -4504,7 +4608,7 @@ bool ensure_dilate_raw_motion_srv(ID3D11Device *dev, ID3D11Texture2D *raw_motion
     {
         std::lock_guard<std::mutex> lock(g_flip_mutex);
         if (g_exiting.load(std::memory_order_acquire) || g_flip_device != dev ||
-            g_dilate_3a_hlsl_compile_failed || g_dilate_3a_dev_failed)
+            !can_commit_locked())
             return false;
         for (int i = 0; i < 4; ++i)
         {
@@ -4545,10 +4649,7 @@ bool ensure_dilate_raw_motion_srv(ID3D11Device *dev, ID3D11Texture2D *raw_motion
         !locals.new_srv)
     {
         if (!g_exiting.load(std::memory_order_acquire))
-        {
-            latch_dilate_3a_dev_failed(dev);
-            log_dilate_3a_failure_limited();
-        }
+            latch_fail();
         return false;
     }
 
@@ -4556,7 +4657,7 @@ bool ensure_dilate_raw_motion_srv(ID3D11Device *dev, ID3D11Texture2D *raw_motion
     {
         std::lock_guard<std::mutex> lock(g_flip_mutex);
         if (g_flip_device == dev && !g_exiting.load(std::memory_order_acquire) &&
-            !g_dilate_3a_hlsl_compile_failed && !g_dilate_3a_dev_failed)
+            can_commit_locked())
         {
             DilateRawSrvSlot *evict = &g_dilate_raw_motion_srvs[0];
             for (int i = 0; i < 4; ++i)
@@ -4591,6 +4692,387 @@ bool ensure_dilate_raw_motion_srv(ID3D11Device *dev, ID3D11Texture2D *raw_motion
         return false;
     }
     return committed;
+}
+
+// 2027-01-02（CO-TRANS-OUTLINE-MV-01）：冻结深度 SRV 4 槽 LRU 缓存。
+// 经 ngx_depth_srv::depth_srv_format 映射；!mapped 时 fail-open 返回 false 且不锁存设备熔断。
+bool ensure_trans_outline_frozen_depth_srv(ID3D11Device *dev, ID3D11Texture2D *frozen_depth,
+                                           std::uint32_t w, std::uint32_t h,
+                                           ComPtr<ID3D11ShaderResourceView> &out_srv) noexcept
+{
+    if (dev == nullptr || frozen_depth == nullptr || w == 0u || h == 0u)
+        return false;
+    if (g_exiting.load(std::memory_order_acquire))
+        return false;
+
+    D3D11_TEXTURE2D_DESC fd {};
+    frozen_depth->GetDesc(&fd);
+    if (fd.Width != w || fd.Height != h || fd.MipLevels != 1u || fd.ArraySize != 1u ||
+        fd.SampleDesc.Count != 1u || (fd.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0u)
+        return false;
+
+    bool mapped = false;
+    const DXGI_FORMAT srv_fmt = ngx_depth_srv::depth_srv_format(fd.Format, &mapped);
+    if (!mapped)
+        return false;
+
+    {
+        std::lock_guard<std::mutex> lock(g_flip_mutex);
+        if (g_exiting.load(std::memory_order_acquire) || g_flip_device != dev ||
+            g_trans_outline_mv_hlsl_compile_failed || g_trans_outline_mv_dev_failed)
+            return false;
+        for (int i = 0; i < 4; ++i)
+        {
+            if (g_trans_outline_frozen_depth_srvs[i].tex.Get() == frozen_depth &&
+                g_trans_outline_frozen_depth_srvs[i].srv_fmt == srv_fmt &&
+                g_trans_outline_frozen_depth_srvs[i].srv)
+            {
+                g_trans_outline_frozen_depth_srvs[i].tick = ++g_trans_outline_frozen_tick;
+                out_srv = g_trans_outline_frozen_depth_srvs[i].srv;
+                return true;
+            }
+        }
+    }
+
+    struct FrozenSrvLocals
+    {
+        ComPtr<ID3D11ShaderResourceView> new_srv;
+        ComPtr<ID3D11Texture2D> old_tex;
+        ComPtr<ID3D11ShaderResourceView> old_srv;
+
+        ~FrozenSrvLocals() noexcept
+        {
+            if (g_exiting.load(std::memory_order_acquire))
+            {
+                (void)new_srv.Detach();
+                (void)old_tex.Detach();
+                (void)old_srv.Detach();
+            }
+        }
+    } locals;
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd {};
+    sd.Format = srv_fmt;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D.MostDetailedMip = 0;
+    sd.Texture2D.MipLevels = 1;
+    if (FAILED(dev->CreateShaderResourceView(frozen_depth, &sd, locals.new_srv.GetAddressOf())) ||
+        !locals.new_srv)
+    {
+        if (!g_exiting.load(std::memory_order_acquire))
+        {
+            latch_trans_outline_mv_dev_failed(dev);
+            log_trans_outline_mv_failure_limited();
+        }
+        return false;
+    }
+
+    bool committed = false;
+    {
+        std::lock_guard<std::mutex> lock(g_flip_mutex);
+        if (g_flip_device == dev && !g_exiting.load(std::memory_order_acquire) &&
+            !g_trans_outline_mv_hlsl_compile_failed && !g_trans_outline_mv_dev_failed)
+        {
+            TransOutlineFrozenSrvSlot *evict = &g_trans_outline_frozen_depth_srvs[0];
+            for (int i = 0; i < 4; ++i)
+            {
+                if (g_trans_outline_frozen_depth_srvs[i].tex.Get() == frozen_depth &&
+                    g_trans_outline_frozen_depth_srvs[i].srv_fmt == srv_fmt)
+                {
+                    evict = &g_trans_outline_frozen_depth_srvs[i];
+                    break;
+                }
+                if (!g_trans_outline_frozen_depth_srvs[i].tex)
+                {
+                    evict = &g_trans_outline_frozen_depth_srvs[i];
+                    break;
+                }
+                if (g_trans_outline_frozen_depth_srvs[i].tick < evict->tick)
+                    evict = &g_trans_outline_frozen_depth_srvs[i];
+            }
+            locals.old_tex.Attach(evict->tex.Detach());
+            locals.old_srv.Attach(evict->srv.Detach());
+            evict->tex = frozen_depth;
+            evict->srv.Attach(locals.new_srv.Detach());
+            evict->srv_fmt = srv_fmt;
+            evict->tick = ++g_trans_outline_frozen_tick;
+            out_srv = evict->srv;
+            committed = static_cast<bool>(out_srv);
+        }
+    }
+    if (g_exiting.load(std::memory_order_acquire))
+    {
+        (void)out_srv.Detach();
+        return false;
+    }
+    return committed;
+}
+
+// 2027-01-02（CO-TRANS-OUTLINE-MV-01）：零 CB 计算管线守卫，仅保存/恢复 CS + 类实例 + t0..t3 + u0。
+class TransOutlineMvCsStateGuard
+{
+public:
+    TransOutlineMvCsStateGuard() noexcept = default;
+    ~TransOutlineMvCsStateGuard() noexcept { restore(); }
+    TransOutlineMvCsStateGuard(const TransOutlineMvCsStateGuard &) = delete;
+    TransOutlineMvCsStateGuard &operator=(const TransOutlineMvCsStateGuard &) = delete;
+
+    bool save(ID3D11DeviceContext *ctx) noexcept
+    {
+        if (ctx == nullptr || ctx_ != nullptr)
+            return false;
+        if (g_exiting.load(std::memory_order_acquire))
+            return false;
+        ctx_ = ctx;
+        prev_inst_count_ = D3D11_SHADER_MAX_INTERFACES;
+        ctx_->CSGetShader(orig_cs_.GetAddressOf(), prev_inst_, &prev_inst_count_);
+        ctx_->CSGetShaderResources(0u, 4u, orig_srvs_);
+        ctx_->CSGetUnorderedAccessViews(0u, 1u, orig_uav_.GetAddressOf());
+        if (prev_inst_count_ > D3D11_SHADER_MAX_INTERFACES)
+        {
+            if (g_exiting.load(std::memory_order_acquire))
+            {
+                (void)orig_cs_.Detach();
+                for (UINT i = 0u; i < 4u; ++i)
+                    orig_srvs_[i] = nullptr;
+                (void)orig_uav_.Detach();
+                for (UINT i = 0u; i < D3D11_SHADER_MAX_INTERFACES; ++i)
+                    prev_inst_[i] = nullptr;
+            }
+            else
+            {
+                for (UINT i = 0u; i < D3D11_SHADER_MAX_INTERFACES; ++i)
+                {
+                    if (prev_inst_[i] != nullptr)
+                    {
+                        prev_inst_[i]->Release();
+                        prev_inst_[i] = nullptr;
+                    }
+                }
+                for (UINT i = 0u; i < 4u; ++i)
+                {
+                    if (orig_srvs_[i] != nullptr)
+                    {
+                        orig_srvs_[i]->Release();
+                        orig_srvs_[i] = nullptr;
+                    }
+                }
+                orig_cs_.Reset();
+                orig_uav_.Reset();
+            }
+            prev_inst_count_ = 0u;
+            ctx_ = nullptr;
+            return false;
+        }
+        return true;
+    }
+
+    void restore() noexcept
+    {
+        if (ctx_ == nullptr)
+            return;
+        if (g_exiting.load(std::memory_order_acquire))
+        {
+            (void)orig_cs_.Detach();
+            for (UINT i = 0u; i < 4u; ++i)
+                orig_srvs_[i] = nullptr;
+            (void)orig_uav_.Detach();
+            for (UINT i = 0u; i < prev_inst_count_ && i < D3D11_SHADER_MAX_INTERFACES; ++i)
+                prev_inst_[i] = nullptr;
+            prev_inst_count_ = 0u;
+            ctx_ = nullptr;
+            return;
+        }
+        ID3D11UnorderedAccessView *null_uav = nullptr;
+        ctx_->CSSetUnorderedAccessViews(0u, 1u, &null_uav, nullptr);
+        ID3D11ShaderResourceView *null_srvs[4] = { nullptr, nullptr, nullptr, nullptr };
+        ctx_->CSSetShaderResources(0u, 4u, null_srvs);
+        UINT keep = static_cast<UINT>(-1);
+        ctx_->CSSetShaderResources(0u, 4u, orig_srvs_);
+        ID3D11UnorderedAccessView *uav0 = orig_uav_.Get();
+        ctx_->CSSetUnorderedAccessViews(0u, 1u, &uav0, &keep);
+        ctx_->CSSetShader(orig_cs_.Get(), prev_inst_, prev_inst_count_);
+        for (UINT i = 0u; i < 4u; ++i)
+        {
+            if (orig_srvs_[i] != nullptr)
+            {
+                orig_srvs_[i]->Release();
+                orig_srvs_[i] = nullptr;
+            }
+        }
+        for (UINT i = 0u; i < prev_inst_count_ && i < D3D11_SHADER_MAX_INTERFACES; ++i)
+        {
+            if (prev_inst_[i] != nullptr)
+            {
+                prev_inst_[i]->Release();
+                prev_inst_[i] = nullptr;
+            }
+        }
+        prev_inst_count_ = 0u;
+        orig_uav_.Reset();
+        orig_cs_.Reset();
+        ctx_ = nullptr;
+    }
+
+private:
+    ID3D11DeviceContext *ctx_ = nullptr;
+    ComPtr<ID3D11ComputeShader> orig_cs_;
+    ID3D11ClassInstance *prev_inst_[D3D11_SHADER_MAX_INTERFACES] {};
+    UINT prev_inst_count_ = 0u;
+    ID3D11ShaderResourceView *orig_srvs_[4] {};
+    ComPtr<ID3D11UnorderedAccessView> orig_uav_;
+};
+
+// 2027-01-02（CO-TRANS-OUTLINE-MV-01）：单 pass 修复半透明布料描边背景 MV；
+// 仅改写 DLSS-G 翻转 motion，不触碰 raw_motion.b、SR 或 XeFG。
+bool dispatch_repair_trans_outline_mv(ID3D11DeviceContext *ctx, ID3D11Device *dev,
+                                      ID3D11Texture2D *flipped_depth,
+                                      ID3D11Texture2D *flipped_motion,
+                                      ID3D11Texture2D *raw_motion,
+                                      ID3D11Texture2D *frozen_depth,
+                                      std::uint32_t w, std::uint32_t h,
+                                      std::uint64_t epoch, std::uint32_t bank) noexcept
+{
+    if (g_xefg_native_mode.load(std::memory_order_acquire))
+        return false;
+    if (ctx == nullptr || dev == nullptr || flipped_depth == nullptr ||
+        flipped_motion == nullptr || raw_motion == nullptr || frozen_depth == nullptr ||
+        frozen_depth == flipped_depth || w == 0u || h == 0u)
+        return false;
+    if (g_exiting.load(std::memory_order_acquire))
+        return false;
+    const std::uint32_t b = bank & 1u;
+
+    struct TransOutlineLocals
+    {
+        ComPtr<ID3D11ComputeShader> local_cs;
+        ComPtr<ID3D11ComputeShader> new_cs;
+        ComPtr<ID3D11ShaderResourceView> local_raw_motion_srv;
+        ComPtr<ID3D11ShaderResourceView> local_frozen_depth_srv;
+        DilateSharedResources shared;
+
+        ~TransOutlineLocals() noexcept
+        {
+            if (g_exiting.load(std::memory_order_acquire))
+            {
+                (void)local_cs.Detach();
+                (void)new_cs.Detach();
+                (void)local_raw_motion_srv.Detach();
+                (void)local_frozen_depth_srv.Detach();
+            }
+        }
+    } locals;
+
+    {
+        std::lock_guard<std::mutex> lock(g_flip_mutex);
+        if (g_exiting.load(std::memory_order_acquire))
+            return false;
+        if (g_flip_device != dev || g_flipped_depth_d11[b].Get() != flipped_depth ||
+            g_flipped_motion_d11[b].Get() != flipped_motion ||
+            g_flipped_epoch[b] != epoch || g_flipped_w[b] != w || g_flipped_h[b] != h)
+            return false;
+        if (g_trans_outline_mv_hlsl_compile_failed || g_trans_outline_mv_dev_failed)
+            return false;
+        locals.local_cs = g_trans_outline_mv_cs;
+    }
+
+    if (!ensure_dilate_raw_motion_srv(dev, raw_motion, w, h,
+                                      DilateFuseKind::TransOutlineMv,
+                                      locals.local_raw_motion_srv))
+        return false;
+    if (!ensure_trans_outline_frozen_depth_srv(dev, frozen_depth, w, h,
+                                               locals.local_frozen_depth_srv))
+        return false;
+
+    if (!locals.local_cs)
+    {
+        const CsCompileResult rc =
+            compile_cs_hlsl(dev, kRepairTransOutlineMvHlsl,
+                            sizeof(kRepairTransOutlineMvHlsl) - 1,
+                            "ngx_dlssg_repair_trans_outline_mv", locals.new_cs);
+        if (rc != CsCompileResult::Ok || !locals.new_cs)
+        {
+            if (rc == CsCompileResult::CompileFailed)
+            {
+                {
+                    std::lock_guard<std::mutex> lock(g_flip_mutex);
+                    if (g_flip_device == dev)
+                        g_trans_outline_mv_hlsl_compile_failed = true;
+                }
+                NGX_DLSSG_LOG_ONCE(1, dlssg_trans_outline_mv_shader_failed,
+                                   std::string("ngx_dlssg trans_outline_mv_shader_failed rc=") +
+                                       std::to_string(static_cast<int>(rc)));
+            }
+            else if (!g_exiting.load(std::memory_order_acquire))
+            {
+                latch_trans_outline_mv_dev_failed(dev);
+                log_trans_outline_mv_failure_limited();
+            }
+            return false;
+        }
+        bool committed = false;
+        {
+            std::lock_guard<std::mutex> lock(g_flip_mutex);
+            if (g_flip_device == dev && !g_exiting.load(std::memory_order_acquire) &&
+                !g_trans_outline_mv_hlsl_compile_failed && !g_trans_outline_mv_dev_failed)
+            {
+                if (!g_trans_outline_mv_cs)
+                    g_trans_outline_mv_cs.Attach(locals.new_cs.Detach());
+                locals.local_cs = g_trans_outline_mv_cs;
+                committed = static_cast<bool>(locals.local_cs);
+            }
+        }
+        if (!committed)
+            return false;
+    }
+
+    if (!ensure_dilate_shared_inputs_and_scratch(dev, flipped_depth, flipped_motion,
+                                                 w, h, b, DilateFuseKind::TransOutlineMv,
+                                                 locals.shared))
+        return false;
+
+    if (g_exiting.load(std::memory_order_acquire))
+        return false;
+
+    TransOutlineMvCsStateGuard guard;
+    if (!guard.save(ctx))
+    {
+        if (g_exiting.load(std::memory_order_acquire))
+            return false;
+        latch_trans_outline_mv_dev_failed(dev);
+        log_trans_outline_mv_failure_limited();
+        return false;
+    }
+
+    ID3D11ShaderResourceView *srvs[4] = {
+        locals.shared.depth_srv.Get(),
+        locals.shared.motion_srv.Get(),
+        locals.local_raw_motion_srv.Get(),
+        locals.local_frozen_depth_srv.Get()
+    };
+    ID3D11UnorderedAccessView *uav0 = locals.shared.scratch_uav.Get();
+    UINT keep = static_cast<UINT>(-1);
+    ctx->CSSetShader(locals.local_cs.Get(), nullptr, 0u);
+    ctx->CSSetShaderResources(0u, 4u, srvs);
+    ctx->CSSetUnorderedAccessViews(0u, 1u, &uav0, &keep);
+    ctx->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+
+    ID3D11UnorderedAccessView *null_uav = nullptr;
+    ctx->CSSetUnorderedAccessViews(0u, 1u, &null_uav, nullptr);
+    ID3D11ShaderResourceView *null_srvs[4] = { nullptr, nullptr, nullptr, nullptr };
+    ctx->CSSetShaderResources(0u, 4u, null_srvs);
+
+    if (g_exiting.load(std::memory_order_acquire))
+        return false;
+
+    ctx->CopyResource(flipped_motion, locals.shared.scratch.Get());
+    guard.restore();
+
+    NGX_DLSSG_LOG_ONCE(3, dlssg_trans_outline_mv_active,
+                       std::string("ngx_dlssg trans_outline_mv_active w=") +
+                           std::to_string(w) + " h=" + std::to_string(h) +
+                           " r=" + std::to_string(kTransOutlineMvRepairRadius));
+    return true;
 }
 
 // 2026-12-29（§43 3c）：固定 3b-rev2 选点与遮挡阻断逻辑，仅新增选点后相对显示像素速度各向同性宽度门控。
@@ -4675,7 +5157,8 @@ bool dispatch_dilate_mv_vel_3c(ID3D11DeviceContext *ctx, ID3D11Device *dev,
         locals.local_cb = g_dilate_mv_3a_cb;
     }
 
-    if (!ensure_dilate_raw_motion_srv(dev, raw_motion, w, h, locals.local_raw_motion_srv))
+    if (!ensure_dilate_raw_motion_srv(dev, raw_motion, w, h, DilateFuseKind::Vel3a,
+                                      locals.local_raw_motion_srv))
         return false;
 
     if (need_spec_compile)
@@ -4872,7 +5355,7 @@ bool dispatch_dilate_mv_vel_3c(ID3D11DeviceContext *ctx, ID3D11Device *dev,
     }
 
     if (!ensure_dilate_shared_inputs_and_scratch(dev, flipped_depth, flipped_motion,
-                                                 w, h, b, true, locals.shared))
+                                                 w, h, b, DilateFuseKind::Vel3a, locals.shared))
         return false;
 
     if (g_exiting.load(std::memory_order_acquire))
@@ -5124,7 +5607,7 @@ bool dispatch_dilate_mv(ID3D11DeviceContext *ctx, ID3D11Device *dev,
     }
 
     if (!ensure_dilate_shared_inputs_and_scratch(dev, flipped_depth, flipped_motion,
-                                                 w, h, b, false, locals.shared))
+                                                 w, h, b, DilateFuseKind::Legacy, locals.shared))
         return false;
 
     if (g_exiting.load(std::memory_order_acquire))
@@ -6333,6 +6816,7 @@ bool ensure_flip_device_bound(ID3D11Device *dev) noexcept
             g_dequant_dev_failed = false;
             g_dilate_dev_failed = false;
             g_dilate_3a_dev_failed = false;
+            g_trans_outline_mv_dev_failed = false;
             reset_dilate_3c_spec_dev_failed_locked();
             g_cloth_dev_failed = false;
             g_cloth_jfa_8421_dev_failed = false;
@@ -6455,6 +6939,7 @@ bool ensure_flip_shaders(ID3D11Device *dev, ComPtr<ID3D11ComputeShader> *out_dm,
             g_dequant_dev_failed = false;
             g_dilate_dev_failed = false;
             g_dilate_3a_dev_failed = false;
+            g_trans_outline_mv_dev_failed = false;
             reset_dilate_3c_spec_dev_failed_locked();
             g_cloth_dev_failed = false;
             g_cloth_jfa_8421_dev_failed = false;
@@ -6569,6 +7054,7 @@ void invalidate_flip_cache()
         g_dequant_dev_failed = false;
         g_dilate_dev_failed = false;
         g_dilate_3a_dev_failed = false;
+        g_trans_outline_mv_dev_failed = false;
         reset_dilate_3c_spec_dev_failed_locked();
         g_cloth_dev_failed = false;
         g_cloth_jfa_8421_dev_failed = false;
@@ -7864,6 +8350,16 @@ void set_dilate_mv_config(const DilateMvConfig &cfg) noexcept
     g_dilate_mv_packed.store(packed, std::memory_order_release);
 }
 
+void set_trans_outline_mv_repair(bool enable) noexcept
+{
+    g_trans_outline_mv_repair.store(enable, std::memory_order_release);
+}
+
+bool trans_outline_mv_repair_enabled() noexcept
+{
+    return g_trans_outline_mv_repair.load(std::memory_order_acquire);
+}
+
 DilateMvConfig dilate_mv_config() noexcept
 {
     const std::uint32_t packed = g_dilate_mv_packed.load(std::memory_order_acquire);
@@ -9002,6 +9498,28 @@ void on_upscale_submit(const void *input, void *context) noexcept
                                   flip_d3d11_device.Get(), local_flipped_depth_d11.Get(),
                                   local_flipped_motion_d11.Get(), local_flipped_motion_uav.Get(),
                                   cd, snap_rw, snap_rh, snap.pool_epoch, bank);
+    }
+
+    // 2027-01-02（CO-TRANS-OUTLINE-MV-01）：在去量化之后、膨胀之前独立执行半透明描边 MV 修复
+    // （即使 dilate_cfg.mode == Off 也运行），仅修复 DLSS-G 翻转 MV，不改 SR 与 raw_motion.b。
+    if (should_run_trans_outline_mv_repair(
+            trans_outline_mv_repair_enabled(),
+            g_xefg_native_mode.load(std::memory_order_acquire),
+            fi != nullptr && fi->live_dsv_depth_active,
+            fi != nullptr && fi->frozen_depth != nullptr,
+            fi != nullptr && fi->frozen_depth != fi->depth,
+            accepted,
+            flip_ok) &&
+        !did_cloth_repair_this_frame &&
+        context != nullptr && flip_d3d11_device &&
+        local_flipped_depth_d11 && local_flipped_motion_d11 &&
+        fi != nullptr && fi->motion != nullptr &&
+        snap_rw > 0u && snap_rh > 0u)
+    {
+        (void)dispatch_repair_trans_outline_mv(
+            static_cast<ID3D11DeviceContext *>(context), flip_d3d11_device.Get(),
+            local_flipped_depth_d11.Get(), local_flipped_motion_d11.Get(),
+            fi->motion, fi->frozen_depth, snap_rw, snap_rh, snap.pool_epoch, bank);
     }
 
     // 2026-12-26（DLSS-G 专属深度+运动矢量同步膨胀）：
@@ -12253,6 +12771,15 @@ void detach_on_process_exit() noexcept
                 g_dilate_raw_motion_srvs[di].tick = 0;
             }
             g_dilate_raw_tick = 0;
+            (void)g_trans_outline_mv_cs.Detach();
+            for (int ti = 0; ti < 4; ++ti)
+            {
+                (void)g_trans_outline_frozen_depth_srvs[ti].tex.Detach();
+                (void)g_trans_outline_frozen_depth_srvs[ti].srv.Detach();
+                g_trans_outline_frozen_depth_srvs[ti].srv_fmt = DXGI_FORMAT_UNKNOWN;
+                g_trans_outline_frozen_depth_srvs[ti].tick = 0;
+            }
+            g_trans_outline_frozen_tick = 0;
             (void)g_cloth_seed_cs.Detach();
             (void)g_cloth_jfa_cs.Detach();
             (void)g_cloth_jfa_8421_cs.Detach();

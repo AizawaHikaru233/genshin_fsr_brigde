@@ -2011,4 +2011,99 @@ void main(uint3 id : SV_DispatchThreadID,
 }
 )";
 
+// 2027-01-02（CO-TRANS-OUTLINE-MV-01）：半透明布料/飘带反面描边 MV 源头单 pass 修复着色器。
+// 零常量缓冲，固定 r=2、rel ∈ [-0.05, 0.25]；仅当像素 p 满足 !fg_p && d_p > fz_p 且
+// 邻域像素 q 满足 fg_q && d_q > fz_q 时才借用 q 的 MV，绝不从不透明像素或非正深度借值。
+// 为什么 t2/t3 均按 ih - 1 - y 采样：raw_motion 与 frozen_depth 为原始底向上坐标，
+// 而 t0/t1/u0 为已翻转顶向下坐标，需严格对齐以免上下镜像误判。
+inline constexpr char kRepairTransOutlineMvHlsl[] = R"(
+Texture2D<float> in_live_depth : register(t0);
+Texture2D<float2> in_mv : register(t1);
+Texture2D<float4> in_motion_raw : register(t2);
+Texture2D<float> in_frozen_depth : register(t3);
+RWTexture2D<float2> out_mv : register(u0);
+
+bool is_finite_f32(float v)
+{
+    return (asuint(v) & 0x7F800000u) != 0x7F800000u;
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint w = 0;
+    uint h = 0;
+    out_mv.GetDimensions(w, h);
+    if (id.x >= w || id.y >= h)
+        return;
+
+    int iw = int(w);
+    int ih = int(h);
+    int px = int(id.x);
+    int py = int(id.y);
+    int raw_py = ih - 1 - py;
+
+    float2 mv_p = in_mv.Load(int3(px, py, 0));
+    float d_p = in_live_depth.Load(int3(px, py, 0));
+    float fz_p = in_frozen_depth.Load(int3(px, raw_py, 0));
+    bool fg_p = in_motion_raw.Load(int3(px, raw_py, 0)).b > 0.5;
+
+    if (fg_p || !is_finite_f32(d_p) || !is_finite_f32(fz_p) ||
+        !(d_p > 0.0) || !(fz_p >= 0.0) || !(d_p > fz_p))
+    {
+        out_mv[id.xy] = mv_p;
+        return;
+    }
+
+    bool found = false;
+    uint best_dist2 = 0u;
+    float best_d = 0.0;
+    int2 best_q = int2(px, py);
+
+    for (int dy = -2; dy <= 2; ++dy)
+    {
+        int qy = py + dy;
+        if (qy < 0 || qy >= ih)
+            continue;
+        int raw_qy = ih - 1 - qy;
+        for (int dx = -2; dx <= 2; ++dx)
+        {
+            if (dx == 0 && dy == 0)
+                continue;
+            int qx = px + dx;
+            if (qx < 0 || qx >= iw)
+                continue;
+            if (!(in_motion_raw.Load(int3(qx, raw_qy, 0)).b > 0.5))
+                continue;
+
+            float d_q = in_live_depth.Load(int3(qx, qy, 0));
+            float fz_q = in_frozen_depth.Load(int3(qx, raw_qy, 0));
+            if (!is_finite_f32(d_q) || !is_finite_f32(fz_q) ||
+                !(d_q > 0.0) || !(fz_q >= 0.0) || !(d_q > fz_q))
+                continue;
+
+            float rel = (d_q - d_p) / max(d_q, 1e-6);
+            if (!(rel >= -0.05 && rel <= 0.25))
+                continue;
+
+            uint cand_dist2 = uint(dx * dx + dy * dy);
+            if (!found ||
+                cand_dist2 < best_dist2 ||
+                (cand_dist2 == best_dist2 &&
+                 (d_q > best_d ||
+                  (d_q == best_d &&
+                   (qy < best_q.y || (qy == best_q.y && qx < best_q.x))))))
+            {
+                found = true;
+                best_dist2 = cand_dist2;
+                best_d = d_q;
+                best_q = int2(qx, qy);
+            }
+        }
+    }
+
+    out_mv[id.xy] = found ? in_mv.Load(int3(best_q, 0)) : mv_p;
+}
+)";
+
 } // namespace ngx_dlssg
