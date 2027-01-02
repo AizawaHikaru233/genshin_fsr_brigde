@@ -788,13 +788,13 @@ struct RuntimeSnapshot
     std::vector<ModelVersionOption> ngx_fg_options;
 };
 
-// 2027-01-02（AMD XeFG 方案 4 帧首软件低延迟限帧）：
-// 仅当 AMD 显卡（0x1002）且原生 XeFG 实际运行时返回 true，OSD 将限帧滑块切换为「软件限帧 (XeFG)」并保持可调；
-// 回落 FFX FG（fg_is_xefg=false）或非 AMD 显卡时返回 false，保留原有 Anti-Lag 2 限帧语义。
+// 2027-01-02（XeFG 方案 4 帧首软件低延迟限帧）：
+// 非 NVIDIA 显卡（AMD / Intel / 未探测厂商）且原生 XeFG 实际运行时返回 true，OSD 将限帧滑块切换为「软件限帧 (XeFG)」；
+// 与 xefg_soft_low_latency_visible() 口径保持一致；NVIDIA（0x10DE，走原生 Reflex）或回落 FFX FG 时返回 false。
 inline constexpr bool xefg_uses_soft_max_fps(
     bool fg_is_xefg, std::uint32_t gpu_vendor_id) noexcept
 {
-    return fg_is_xefg && gpu_vendor_id == 0x1002u;
+    return fg_is_xefg && gpu_vendor_id != 0x10DEu;
 }
 
 // 2027-01-02（XeFG 软件低延迟热开关显隐）：

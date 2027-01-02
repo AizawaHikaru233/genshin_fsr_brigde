@@ -28,6 +28,8 @@ void set_log_callback(LogFn fn) noexcept;
 void set_antilag2_max_fps(std::uint32_t max_fps) noexcept;
 void set_soft_low_latency(bool enabled) noexcept;
 void set_low_latency_boost(bool boost) noexcept;
+void sleep_soft_cap_if_active() noexcept;
+void mark_process_exiting() noexcept;
 void detach_on_process_exit() noexcept;
 
 // 探测 dlssg_to_xefg_intel_is_better.dll 与 libxess_fg.dll 是否就绪（支持中文路径）。

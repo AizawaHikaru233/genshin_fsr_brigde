@@ -1712,8 +1712,8 @@ void draw_single_page_body()
         if (use_xefg_soft_cap)
         {
             help_tooltip(
-                "AMD 显卡运行 XeFG 时采用帧首软件低延迟限帧（按最终输出帧率，0=不限，点「应用」实时生效），不触发驱动 Anti-Lag 冲突。",
-                "Uses frame-start soft low-latency FPS cap (final output FPS, 0=unlimited, live on Apply) on AMD XeFG without triggering driver Anti-Lag conflicts.");
+                "AMD / Intel 显卡运行 XeFG 时采用帧首软件低延迟限帧（按最终输出帧率，0=不限，最低 10 FPS，点「应用」实时生效），不触发驱动 Anti-Lag 冲突。",
+                "Uses frame-start soft low-latency FPS cap (final output FPS, 0=unlimited, min 10 FPS, live on Apply) on AMD/Intel XeFG without triggering driver Anti-Lag conflicts.");
         }
     }
 

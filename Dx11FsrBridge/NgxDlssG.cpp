@@ -11883,6 +11883,8 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
     sl::FrameToken *ft = nullptr;
     bool was_3d = false;
     bool allow_prime = false;
+    bool xefg_mode_snap = false;
+    bool is_suspended_snap = false;
     std::uint64_t captured_epoch = 0;
     SwapchainDescSnapshot sc_desc {};
     FrameDimsCache dims {};
@@ -11898,6 +11900,8 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
         // 2026-12-30（XeFG 双缓冲共享输入 Ping-Pong）：仅 XeFG、本帧确有 3D 帧且 Present 成功（present_hr >= 0）时翻槽，
         // 避免 FAILED(hr) 跳过 inputs_fence Wait 后翻槽导致下一帧覆写仍在飞的另一 bank（WAR 竞态）。
         const bool xefg_mode = g_xefg_native_mode.load(std::memory_order_acquire);
+        xefg_mode_snap = xefg_mode;
+        is_suspended_snap = g_frame_sm.suspended;
         const std::uint32_t cur_bank = g_input_bank_idx.load(std::memory_order_acquire);
         g_input_bank_idx.store(
             next_input_bank_after_present(xefg_mode, act.emit_present_end && was_3d,
@@ -12320,6 +12324,12 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
                 }
             }
         }
+    }
+    else if (xefg_mode_snap && !is_suspended_snap && present_hr >= 0 &&
+             !g_exiting.load(std::memory_order_acquire))
+    {
+        // XeFG 交换链存活但热关闭帧生成（1x）或非 3D 帧跳过 prime 时，仍执行帧首软件限帧（不碰 DLSS-G/PCL 状态机）。
+        xefg_native::sleep_soft_cap_if_active();
     }
     if (latch_sleep_failed)
         best_effort_options_off();
@@ -13071,6 +13081,7 @@ void shutdown_streamline_before_exit() noexcept
     // 否则 nvngx_dlssg.dll 的 atexit 析构会先于 sl.dlss_g.dll 执行，随后后者静态析构调用
     // NVSDK_NGX_D3D12_ReleaseFeature 访问已销毁的 NGXDLSSGContext 单例（AV=0x48）并卡死退出。
     g_exiting.store(true, std::memory_order_release);
+    xefg_native::mark_process_exiting();
     g_active.store(false, std::memory_order_release);
     g_upscaler_paused.store(false, std::memory_order_release);
     g_reflex_opts_dirty.store(false, std::memory_order_release);

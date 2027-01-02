@@ -540,15 +540,17 @@ static void test_dlssg_mode_combo_mapping()
 
 static void test_xefg_soft_max_fps_and_hot_toggle()
 {
-    // AMD 显卡实际运行 XeFG 时改用帧首软件低延迟限帧（方案 4）
+    // AMD / Intel / 未知厂商实际运行 XeFG 时改用帧首软件低延迟限帧（与软件低延迟按钮口径一致）
     CHECK(xefg_uses_soft_max_fps(true, 0x1002u));
+    CHECK(xefg_uses_soft_max_fps(true, 0x8086u));
+    CHECK(xefg_uses_soft_max_fps(true, 0u));
     // 回落 FFX FG（fg_is_xefg=false）后恢复原有 Anti-Lag 2 限帧语义
     CHECK(!xefg_uses_soft_max_fps(false, 0x1002u));
-    // 非 AMD 显卡（NVIDIA / Intel / 未知）无论 XeFG 是否运行均不切至该路径
+    CHECK(!xefg_uses_soft_max_fps(false, 0x8086u));
+    CHECK(!xefg_uses_soft_max_fps(false, 0u));
+    // NVIDIA（0x10DE，原生 Reflex）无论 XeFG 是否运行均不切至软件限帧
     CHECK(!xefg_uses_soft_max_fps(true, 0x10DEu));
     CHECK(!xefg_uses_soft_max_fps(false, 0x10DEu));
-    CHECK(!xefg_uses_soft_max_fps(true, 0x8086u));
-    CHECK(!xefg_uses_soft_max_fps(true, 0u));
 
     // XeFG 软件低延迟按钮对 NVIDIA（0x10DE）隐藏，AMD / Intel / 未知厂商可见
     CHECK(!xefg_soft_low_latency_visible(0x10DEu));

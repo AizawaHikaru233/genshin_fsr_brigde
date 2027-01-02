@@ -143,6 +143,7 @@ struct DlssgRuntimeOptions
 };
 
 class XeFgSwapChainProxy;
+struct DeferredProxyCleanup;
 
 struct SharedNativeState
 {
@@ -174,6 +175,7 @@ struct SharedNativeState
     std::atomic<std::uint32_t> active_multiplier { 1u };
     std::atomic<bool> fg_active { false };
     std::atomic<bool> shutting_down { false };
+    std::atomic<bool> process_exiting { false };
     std::atomic<bool> process_detaching { false };
     std::atomic<bool> reflex_enabled { false };
     std::atomic<bool> reflex_boost { false };
@@ -189,7 +191,16 @@ struct SharedNativeState
     std::uint32_t retired_fence_count = 0u;
     std::atomic<ID3D12Fence *> inputs_completion_fence { nullptr };
     std::atomic<std::uint64_t> last_inputs_fence_value { 0u };
+
+    // 进程内非设备移除场景下，若代理析构时 GPU 仍未在限时内排空，将仍在飞的 D3D12 资源与交换链
+    // 移交至此延迟回收链表，待围栏完成或设备移除后在重建/关停路径主动回收，避免 UAF 与 HWND 永久占锁。
+    std::mutex deferred_mtx;
+    DeferredProxyCleanup *deferred_head = nullptr;
+    std::atomic<std::uint32_t> deferred_count { 0u };
 };
+
+void reap_deferred_cleanups(SharedNativeState *shared, std::uint32_t wait_ms) noexcept;
+bool has_deferred_cleanups(const SharedNativeState *shared) noexcept;
 
 class XeFgSwapChainProxy final : public IDXGISwapChain4
 {
@@ -203,7 +214,16 @@ public:
         bool allow_tearing);
     ~XeFgSwapChainProxy();
 
+    struct DrainOutcome
+    {
+        bool drained = false;
+        bool worker_stopped = false;
+        bool gpu_idle = false;
+        bool device_removed = false;
+    };
+
     bool InitializeResources();
+    DrainOutcome DrainAndStopDetailed(bool permanent_shutdown);
     bool DrainAndStop(bool permanent_shutdown);
     bool ShutdownAndDrain();
     void ReleaseNgxResources();
@@ -346,7 +366,10 @@ private:
     static unsigned __stdcall PresentThreadEntry(void *arg) noexcept;
     void PresentThreadMain();
 
-    std::uint32_t ResolveFrameGenCount(const DlssgRuntimeOptions &opts);
+    std::uint32_t ResolveFrameGenCount(
+        const DlssgRuntimeOptions &opts,
+        std::uint32_t active_cap_fps,
+        bool cap_dominant);
     float DetectDisplayRefreshRate();
     static double NowUs();
     bool IsTrueBacklog() const noexcept;
@@ -438,9 +461,8 @@ private:
     std::uint32_t m_gpu_dt_count = 0u;
     std::uint32_t m_gpu_dt_cursor = 0u;
     double m_last_real_present_us = 0.0;
-    std::uint32_t m_dynamic_current_n = 1u;
-    std::uint32_t m_dynamic_pending_n = 1u;
-    std::uint32_t m_dynamic_stable_frames = 0u;
+    DynamicMfgController m_dynamic_mfg {};
+    std::atomic<double> m_active_cap_period_us { 0.0 };
     float m_cached_refresh_hz = 0.0f;
 
     std::mutex m_eval_mtx;

@@ -57,6 +57,19 @@ inline constexpr const char *soft_ll_mode_name(SoftLlMode mode) noexcept
     }
 }
 
+inline constexpr std::uint32_t resolve_effective_soft_cap_fps(
+    std::uint32_t cfg_max_fps,
+    std::uint32_t reflex_limit_us) noexcept
+{
+    if (reflex_limit_us > 0u)
+    {
+        const std::uint32_t cap = 1000000u / reflex_limit_us;
+        if (cap > 0u)
+            return cap;
+    }
+    return cfg_max_fps;
+}
+
 class SoftLowLatencyController
 {
 public:
@@ -79,13 +92,17 @@ public:
         bool allow_idle_abort = false; // true 表示仅纯 JIT 睡眠，队列排空且 worker 空闲可早醒防掉帧
     };
 
+    static constexpr std::uint32_t kMinCapOutputFps = 10u;
+    static constexpr std::uint32_t kMaxCapOutputFps = 1000u;
     static constexpr double kMinPeriodUs = 1500.0;
     static constexpr double kMaxPeriodUs = 100000.0;
     static constexpr double kMinMarginUs = 800.0;
     static constexpr double kMaxBaseMarginUs = 2000.0;
     static constexpr double kMaxJitterPadUs = 2000.0;
     static constexpr double kMaxJitSleepUs = 50000.0;
-    static constexpr double kMaxCapSleepUs = 100000.0;
+    static constexpr double kMaxCapSourcePeriodUs = 600000.0; // 覆盖 6x @ 10 FPS (600ms) 及 4x/6x @ 30 FPS (133/200ms)
+    static constexpr double kMaxSleepSliceUs = 50000.0;       // 单次定时器等待切片上限（50ms），保证退出/排空及时响应
+    static constexpr double kMaxCapSleepUs = kMaxCapSourcePeriodUs;
     static constexpr double kMaxClimbStepUs = 500.0;
 
     static double compute_target_margin_us(double period_us, double jitter_pad_us) noexcept
@@ -106,10 +123,10 @@ public:
         if (max_output_fps == 0u)
             return 0.0;
         const std::uint32_t mult = std::clamp(multiplier, 1u, 6u);
-        const std::uint32_t eff_fps = std::clamp(max_output_fps, 10u, 1000u);
+        const std::uint32_t eff_fps = std::clamp(max_output_fps, kMinCapOutputFps, kMaxCapOutputFps);
         const double raw_us =
             (1000000.0 * static_cast<double>(mult)) / static_cast<double>(eff_fps);
-        return std::clamp(raw_us, 1000.0, kMaxCapSleepUs);
+        return std::clamp(raw_us, 1000.0, kMaxCapSourcePeriodUs);
     }
 
     void reset() noexcept
@@ -238,7 +255,7 @@ public:
             }
             m_cap_last_period_us = cap_period;
             if (m_cap_next_wake_us > now_us)
-                cap_sleep = std::clamp(m_cap_next_wake_us - now_us, 0.0, kMaxCapSleepUs);
+                cap_sleep = std::clamp(m_cap_next_wake_us - now_us, 0.0, kMaxCapSourcePeriodUs);
         }
         else
         {
@@ -287,6 +304,151 @@ private:
     double m_cap_next_wake_us = 0.0;
     double m_cap_last_period_us = 0.0;
     bool m_last_cap_dominant = false;
+};
+
+// 动态倍率（XeFgMode=dynamic:<target>）与帧首软件限帧联动控制器（零 OS 依赖，供主实现与离线回归单测共用）：
+//   1. 限帧生效时将动态目标钳制在 min(raw_target_fps, active_cap_fps) 以内；
+//   2. 维护独立的无主动限帧负载估计 m_ema_load_us：仅在非限帧主导（!cap_dominant）时更新，
+//      避免把限帧睡眠误算进渲染耗时引发倍率正反馈飙升，同时避免纯 JIT 背压转移或真实 GPU 管线下盲减睡眠引发乒乓；
+//   3. 当限帧主导且已触顶达标（effective_target_fps <= active_cap_fps）时禁止继续升倍。
+class DynamicMfgController
+{
+public:
+    static constexpr std::uint32_t kWindowSize = 8u;
+    static constexpr std::uint32_t kStableThreshold = 20u;
+
+    struct ResolveResult
+    {
+        std::uint32_t num_generated = 1u;
+        std::uint32_t prev_num_generated = 1u;
+        bool switched = false;
+        double base_fps = 60.0;
+        double effective_target_fps = 120.0;
+    };
+
+    void reset() noexcept
+    {
+        m_current_n = 1u;
+        m_pending_n = 1u;
+        m_stable_frames = 0u;
+        m_ema_load_us = 8333.0;
+        m_history_count = 0u;
+        m_history_cursor = 0u;
+        for (double &v : m_history)
+            v = 0.0;
+    }
+
+    void on_present_interval(
+        double dt_us,
+        bool cap_dominant,
+        double max_valid_dt_us = 50000.0) noexcept
+    {
+        // 限帧主导时 Present 间隔由限帧目标周期决定而非真实渲染负载，冻结负载估计防污染。
+        if (cap_dominant)
+            return;
+        const double hi_bound = std::clamp(max_valid_dt_us, 50000.0, 650000.0);
+        if (!std::isfinite(dt_us) || dt_us < 1500.0 || dt_us > hi_bound)
+            return;
+
+        m_history[m_history_cursor] = dt_us;
+        m_history_cursor = (m_history_cursor + 1u) % kWindowSize;
+        if (m_history_count < kWindowSize)
+            ++m_history_count;
+
+        if (m_history_count >= 4u)
+        {
+            double sum = 0.0, lo = m_history[0], hi = m_history[0];
+            for (std::uint32_t k = 0; k < m_history_count; ++k)
+            {
+                const double v = m_history[k];
+                sum += v;
+                if (v < lo) lo = v;
+                if (v > hi) hi = v;
+            }
+            const double trimmed = (sum - lo - hi) / static_cast<double>(m_history_count - 2u);
+            m_ema_load_us = m_ema_load_us * 0.50 + trimmed * 0.50;
+        }
+        else
+        {
+            m_ema_load_us = dt_us;
+        }
+    }
+
+    ResolveResult resolve(
+        double raw_target_fps,
+        std::uint32_t active_cap_fps,
+        bool cap_dominant,
+        std::uint32_t max_generated) noexcept
+    {
+        ResolveResult out {};
+        const std::uint32_t max_gen = std::clamp(max_generated, 1u, 5u);
+        double eff_target = (std::isfinite(raw_target_fps) && raw_target_fps > 1.0)
+                                ? raw_target_fps
+                                : 120.0;
+        if (active_cap_fps > 0u)
+        {
+            const double eff_cap = static_cast<double>(std::clamp(
+                active_cap_fps,
+                SoftLowLatencyController::kMinCapOutputFps,
+                SoftLowLatencyController::kMaxCapOutputFps));
+            eff_target = std::min(eff_target, eff_cap);
+        }
+
+        const double base_fps = (m_ema_load_us > 1000.0) ? (1000000.0 / m_ema_load_us) : 60.0;
+        const double ratio = std::clamp(
+            eff_target / base_fps,
+            2.0,
+            static_cast<double>(max_gen + 1u));
+        const int desired_mult = std::clamp(
+            static_cast<int>(std::lround(ratio)),
+            2,
+            static_cast<int>(max_gen + 1u));
+        std::uint32_t desired_n = static_cast<std::uint32_t>(desired_mult - 1);
+
+        // 限帧主导且已触顶达标（eff_target <= eff_cap 恒成立）时，严禁继续升倍压低基帧率。
+        if (cap_dominant && active_cap_fps > 0u)
+            desired_n = std::min(desired_n, m_current_n);
+
+        out.prev_num_generated = m_current_n;
+        if (desired_n != m_current_n)
+        {
+            if (desired_n == m_pending_n)
+            {
+                if (++m_stable_frames >= kStableThreshold)
+                {
+                    m_current_n = desired_n;
+                    m_stable_frames = 0u;
+                    out.switched = true;
+                }
+            }
+            else
+            {
+                m_pending_n = desired_n;
+                m_stable_frames = 1u;
+            }
+        }
+        else
+        {
+            m_stable_frames = 0u;
+        }
+
+        out.num_generated = m_current_n;
+        out.base_fps = base_fps;
+        out.effective_target_fps = eff_target;
+        return out;
+    }
+
+    std::uint32_t current_num_generated() const noexcept { return m_current_n; }
+    double ema_load_us() const noexcept { return m_ema_load_us; }
+
+private:
+    std::uint32_t m_current_n = 1u;
+    std::uint32_t m_pending_n = 1u;
+    std::uint32_t m_stable_frames = 0u;
+    double m_ema_load_us = 8333.0;
+    double m_history[kWindowSize] {};
+    std::uint32_t m_history_count = 0u;
+    std::uint32_t m_history_cursor = 0u;
 };
 
 } // namespace xefg_native

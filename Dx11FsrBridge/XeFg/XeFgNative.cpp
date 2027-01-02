@@ -686,6 +686,9 @@ public:
         if (!pDevice || !pDesc || !ppSwapChain)
             return E_INVALIDARG;
 
+        // 若上一次进程内代理析构因 GPU 暂时超时移交了旧翻转交换链，创建前先有界等待回收，避免占锁同 HWND。
+        reap_deferred_cleanups(&g_state, 500u);
+
         ID3D12CommandQueue *cmd_queue = nullptr;
         if (FAILED(pDevice->QueryInterface(IID_PPV_ARGS(&cmd_queue))) || !cmd_queue)
             return m_f2->CreateSwapChainForHwnd(pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
@@ -966,13 +969,9 @@ sl::Result impl_reflex_sleep(const sl::FrameToken &)
         // 即使模式为 Off 也记录采样放行时间戳，供 fg=debug 延迟遥测做开/关 A/B 对照。
         const bool cfg_ll_en = g_state.cfg_low_latency_enabled.load(std::memory_order_acquire);
         const bool cfg_sll_en = g_state.cfg_soft_low_latency_enabled.load(std::memory_order_acquire);
-        std::uint32_t max_fps = g_state.cfg_antilag2_max_fps.load(std::memory_order_relaxed);
-        if (lim_us > 0u)
-        {
-            const std::uint32_t cap = 1000000u / lim_us;
-            if (cap > 0u)
-                max_fps = cap;
-        }
+        const std::uint32_t max_fps = resolve_effective_soft_cap_fps(
+            g_state.cfg_antilag2_max_fps.load(std::memory_order_relaxed),
+            lim_us);
         const SoftLlMode mode = decide_soft_ll_mode(false, cfg_ll_en, cfg_sll_en, max_fps);
         XeFgSwapChainProxy *sc = nullptr;
         {
@@ -1111,10 +1110,43 @@ void set_low_latency_boost(bool boost) noexcept
     }
 }
 
+void sleep_soft_cap_if_active() noexcept
+{
+    if (g_state.shutting_down.load(std::memory_order_acquire) ||
+        g_state.process_detaching.load(std::memory_order_acquire) ||
+        g_state.nv_reflex.is_active() ||
+        g_state.antilag2.is_active())
+        return;
+    const std::uint32_t max_fps = resolve_effective_soft_cap_fps(
+        g_state.cfg_antilag2_max_fps.load(std::memory_order_relaxed),
+        g_state.reflex_frame_limit_us.load(std::memory_order_relaxed));
+    if (max_fps == 0u)
+        return;
+    XeFgSwapChainProxy *sc = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_state.state_mtx);
+        if (!g_state.shutting_down.load(std::memory_order_acquire) &&
+            !g_state.process_detaching.load(std::memory_order_acquire) &&
+            g_state.active_swapchain && g_state.active_swapchain->TryAddRef())
+            sc = g_state.active_swapchain;
+    }
+    if (sc)
+    {
+        sc->WaitSoftLowLatency(SoftLlMode::CapOnly, max_fps);
+        sc->Release();
+    }
+}
+
+void mark_process_exiting() noexcept
+{
+    g_state.process_exiting.store(true, std::memory_order_release);
+}
+
 void detach_on_process_exit() noexcept
 {
     // Loader-Lock 安全：进程卸载阶段只置位原子退出标志，绝不持锁、阻塞或释放 COM/DLL。
     g_state.process_detaching.store(true, std::memory_order_release);
+    g_state.process_exiting.store(true, std::memory_order_release);
     g_state.shutting_down.store(true, std::memory_order_release);
     g_state.log_fn.store(nullptr, std::memory_order_release);
     g_state.antilag2.detach_on_process_exit();
@@ -1185,11 +1217,18 @@ int active_low_latency_kind() noexcept
         return 2;
     if (g_state.antilag2.is_active())
         return 1;
+    const std::uint32_t eff_cap = resolve_effective_soft_cap_fps(
+        g_state.cfg_antilag2_max_fps.load(std::memory_order_relaxed),
+        g_state.reflex_frame_limit_us.load(std::memory_order_relaxed));
+    // 方案 2（JIT 背压转移）仅在 XeFG 实际插帧激活时运行；1x 关闭 FG 时仅保留方案 4 软件限帧。
+    const bool jit_running =
+        g_state.fg_active.load(std::memory_order_relaxed) &&
+        g_state.cfg_soft_low_latency_enabled.load(std::memory_order_acquire);
     const SoftLlMode mode = decide_soft_ll_mode(
         false,
         g_state.cfg_low_latency_enabled.load(std::memory_order_acquire),
-        g_state.cfg_soft_low_latency_enabled.load(std::memory_order_acquire),
-        g_state.cfg_antilag2_max_fps.load(std::memory_order_relaxed));
+        jit_running,
+        eff_cap);
     if (mode == SoftLlMode::JitOnly || mode == SoftLlMode::JitAndCap)
         return 3;
     if (mode == SoftLlMode::CapOnly)
@@ -1219,6 +1258,7 @@ sl::Result sl_init(const sl::Preferences &, std::uint64_t sdk_version)
 {
     std::lock_guard<std::mutex> llk(g_lifecycle_mtx);
     g_state.process_detaching.store(false, std::memory_order_release);
+    g_state.process_exiting.store(false, std::memory_order_release);
     g_state.shutting_down.store(false, std::memory_order_release);
     g_state.unregister_proxy_fn = &unregister_proxy;
     Config cfg = get_config();
@@ -1271,15 +1311,21 @@ sl::Result sl_shutdown()
     const std::uint32_t expected_host_held = (rem_refs > 0u) ? 1u : 0u;
     if (g_state.live_proxy_count.load(std::memory_order_acquire) > expected_host_held)
         wait_proxies_destroyed_bounded(500u);
-    const bool safe_to_unload = all_stopped && (g_state.live_proxy_count.load(std::memory_order_acquire) == 0u);
+    // 先读 live_proxy_count 再读 deferred_count，与析构侧 deferred_count++ -> live_proxy_count-- 形成 acquire-release 配对，消除 TOCTOU。
+    const bool no_live_proxies = (g_state.live_proxy_count.load(std::memory_order_acquire) == 0u);
+    reap_deferred_cleanups(&g_state, 500u);
+    const bool no_deferred = !has_deferred_cleanups(&g_state);
+    const bool safe_to_shutdown_ngx = all_stopped && no_deferred;
+    const bool safe_to_unload = safe_to_shutdown_ngx && no_live_proxies;
 
-    if (all_stopped)
+    if (safe_to_shutdown_ngx)
     {
         shutdown_ngx_and_low_latency();
     }
     else
     {
-        xefg_logf(g_state.log_fn, 2, "xefg sl_shutdown drain incomplete; skipping unsafe NGX Shutdown1");
+        xefg_logf(g_state.log_fn, 2, "xefg sl_shutdown drain incomplete (deferred=%d); skipping unsafe NGX Shutdown1",
+                  no_deferred ? 0 : 1);
         g_state.ngx_ready.store(false, std::memory_order_release);
         g_state.antilag2.shutdown();
         g_state.nv_reflex.shutdown();
@@ -1370,8 +1416,20 @@ sl::Result sl_set_d3d_device(void *d3d_device)
             sc->Release();
         }
         wait_proxies_destroyed_bounded(200u);
-        const bool safe_to_unload = all_stopped && (g_state.live_proxy_count.load(std::memory_order_acquire) == 0u);
-        shutdown_ngx_and_low_latency();
+        const bool no_live_proxies = (g_state.live_proxy_count.load(std::memory_order_acquire) == 0u);
+        reap_deferred_cleanups(&g_state, 200u);
+        const bool no_deferred = !has_deferred_cleanups(&g_state);
+        const bool safe_to_unload = all_stopped && no_deferred && no_live_proxies;
+        if (all_stopped && no_deferred)
+        {
+            shutdown_ngx_and_low_latency();
+        }
+        else
+        {
+            g_state.ngx_ready.store(false, std::memory_order_release);
+            g_state.antilag2.shutdown();
+            g_state.nv_reflex.shutdown();
+        }
         reset_ngx_api_handles(safe_to_unload);
         release_shared_inputs_and_fence();
         g_state.device->Release();

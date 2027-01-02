@@ -1311,6 +1311,91 @@ void test_soft_low_latency_controller()
             ht += 14000.0; // > 1.5 * 8333us
         }
     }
+
+    // 6) 高倍率低 FPS 上限回归：4x/6x @ 30 FPS 源帧周期分别为 133.33ms/200ms，不被 100ms 截断
+    {
+        CHECK(std::fabs(SoftLowLatencyController::compute_cap_source_period_us(30u, 4u) - 133333.333) < 1.0);
+        CHECK(std::fabs(SoftLowLatencyController::compute_cap_source_period_us(30u, 6u) - 200000.0) < 1.0);
+        CHECK(std::fabs(SoftLowLatencyController::compute_cap_source_period_us(5u, 6u) - 600000.0) < 1.0);
+        CHECK(resolve_effective_soft_cap_fps(120u, 0u) == 120u);
+        CHECK(resolve_effective_soft_cap_fps(120u, 10000u) == 100u);
+
+        for (std::uint32_t mult : { 1u, 2u, 4u, 6u })
+        {
+            SoftLowLatencyController ctl;
+            double now_us = 3000000.0;
+            double start_sample_us = 0.0;
+            for (int f = 0; f < 100; ++f)
+            {
+                const auto p = ctl.plan_sleep(now_us, false, 30u, mult);
+                now_us = p.target_us;
+                ctl.on_sleep_complete(p.planned_sleep_us, now_us, false);
+                if (f == 10)
+                    start_sample_us = now_us;
+                now_us += 4000.0; // 固定 4ms 渲染工作
+            }
+            const double elapsed_s = (now_us - start_sample_us) / 1000000.0;
+            const double out_fps = (90.0 * static_cast<double>(mult)) / elapsed_s;
+            CHECK(std::fabs(out_fps - 30.0) < 0.5);
+        }
+    }
+
+    // 7) 动态倍率 + 软件限帧联动回归（XeFgMode=dynamic:180 + cap=0/180/120，200 帧离线模拟）
+    {
+        auto run_dynamic_cap_sim = [](double work_us, std::uint32_t cap_fps, std::uint32_t frames,
+                                      std::uint32_t &out_final_mult, double &out_base_fps)
+        {
+            SoftLowLatencyController sll;
+            DynamicMfgController dyn;
+            double now_us = 4000000.0;
+            double prev_enter_us = 0.0;
+            double measure_start_us = 0.0;
+            std::uint32_t mult = 2u;
+            for (std::uint32_t f = 0; f < frames; ++f)
+            {
+                const auto p = sll.plan_sleep(now_us, false, cap_fps, mult);
+                now_us = p.target_us;
+                sll.on_sleep_complete(p.planned_sleep_us, now_us, false);
+
+                const double enter_us = now_us + work_us;
+                if (f == frames / 2u)
+                    measure_start_us = enter_us;
+                if (prev_enter_us > 0.0)
+                {
+                    const double dt_us = enter_us - prev_enter_us;
+                    const double cap_period = SoftLowLatencyController::compute_cap_source_period_us(cap_fps, mult);
+                    const double max_dt = std::clamp(std::max(50000.0, cap_period * 1.25), 50000.0, 650000.0);
+                    dyn.on_present_interval(dt_us, sll.last_cap_dominant(), max_dt);
+                }
+                prev_enter_us = enter_us;
+                now_us = enter_us;
+
+                const auto res = dyn.resolve(180.0, cap_fps, sll.last_cap_dominant(), 5u);
+                mult = res.num_generated + 1u;
+            }
+            out_final_mult = mult;
+            const double sample_frames = static_cast<double>(frames - frames / 2u - 1u);
+            const double sample_sec = (prev_enter_us - measure_start_us) / 1000000.0;
+            out_base_fps = sample_frames / sample_sec;
+        };
+
+        // 轻载 9ms（基帧能力 111.11 FPS）：不限 / 180 / 120 全部保持 2x，绝不误升到 3x..6x
+        std::uint32_t m_unlim = 0u, m_180 = 0u, m_120 = 0u;
+        double b_unlim = 0.0, b_180 = 0.0, b_120 = 0.0;
+        run_dynamic_cap_sim(9000.0, 0u, 200u, m_unlim, b_unlim);
+        run_dynamic_cap_sim(9000.0, 180u, 200u, m_180, b_180);
+        run_dynamic_cap_sim(9000.0, 120u, 200u, m_120, b_120);
+        CHECK(m_unlim == 2u && std::fabs(b_unlim - 111.11) < 1.0);
+        CHECK(m_180 == 2u && std::fabs(b_180 - 90.0) < 1.0);
+        CHECK(m_120 == 2u && std::fabs(b_120 - 60.0) < 1.0);
+
+        // 重载 22ms（基帧能力 45.45 FPS）+ dynamic:180 + cap=120：
+        // 2x 仅 90.9 FPS < 120 -> 升至 3x；3x 达标 120 FPS（基帧 40 FPS）后稳住，绝不继续升至 4x..6x
+        std::uint32_t m_heavy = 0u;
+        double b_heavy = 0.0;
+        run_dynamic_cap_sim(22000.0, 120u, 200u, m_heavy, b_heavy);
+        CHECK(m_heavy == 3u && std::fabs(b_heavy - 40.0) < 1.0);
+    }
 }
 
 } // namespace
