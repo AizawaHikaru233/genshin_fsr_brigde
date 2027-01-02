@@ -1102,6 +1102,32 @@ void test_hudless_capture_policy()
     CHECK(should_capture_hudless_for_xefg(false, true, "0_off"));
 }
 
+void test_xefg_low_latency_policy()
+{
+    using namespace xefg_native;
+
+    // 全厂商（AMD / NVIDIA / Intel / 0 / 其他未知）× 开关（off/on）× 后端（含 -1/3 越界值）完整笛卡尔积验证
+    constexpr std::uint32_t kVendors[] = { 0x1002u, 0x10DEu, 0x8086u, 0u, 0x1234u };
+    constexpr bool kEnabled[] = { false, true };
+    constexpr int kBackends[] = { -1, 0, 1, 2, 3 };
+    for (std::uint32_t vendor : kVendors)
+    {
+        for (bool enabled : kEnabled)
+        {
+            for (int backend : kBackends)
+            {
+                const LowLatencyAction expected =
+                    (vendor == 0x1002u)
+                        ? LowLatencyAction::SkipAmdAntiLag
+                        : ((vendor == 0x10DEu && enabled && (backend == 0 || backend == 2))
+                               ? LowLatencyAction::InitNvReflex
+                               : LowLatencyAction::None);
+                CHECK(select_xefg_low_latency_action(enabled, backend, vendor) == expected);
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -1116,6 +1142,7 @@ int main()
     test_four_pace();
     test_first_generated_gate();
     test_low_latency_abi_layout();
+    test_xefg_low_latency_policy();
     test_osd_logic_xefg_integration();
     test_input_bank_tracker();
     if (g_failures > 0)

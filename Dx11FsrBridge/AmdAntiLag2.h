@@ -256,6 +256,21 @@ struct Dx12State
     FailureLatch latch {};
 };
 
+// 2027-01-02（XeFG 接管期按需屏蔽 DX11 Anti-Lag 2）：
+// 仅在 XeFG 交换链实际接管期间跳过纯 DX11 回退路径的 Anti-Lag 2，不写入进程级只置位不复位的
+// dx11_yield_to_dx12()；若 XeFG 建链失败且 FFX 代理回落也失败而回到原生 DX11，仍可正常启用 DX11 Anti-Lag 2。
+inline constexpr bool should_run_dx11_antilag2(
+    bool low_latency_uses_antilag2,
+    bool low_latency_uses_reflex,
+    bool is_present_test,
+    bool xefg_swapchain_active) noexcept
+{
+    return low_latency_uses_antilag2 &&
+           !low_latency_uses_reflex &&
+           !is_present_test &&
+           !xefg_swapchain_active;
+}
+
 // ---- 运行期接口（AmdAntiLag2.cpp，Release / 测试构型均无条件编译）----
 bool dx12_init(Dx12State &state, void *d12_device, void *real_swapchain,
                bool bind_ffx_swapchain, std::uint32_t max_fps,

@@ -538,6 +538,19 @@ static void test_dlssg_mode_combo_mapping()
     }
 }
 
+static void test_antilag2_max_fps_disabled_by_amd_xefg()
+{
+    // AMD 显卡实际运行 XeFG 时禁用 Anti-Lag 2 限帧滑块
+    CHECK(antilag2_max_fps_disabled_by_amd_xefg(true, 0x1002u));
+    // 回落 FFX FG（fg_is_xefg=false）后恢复可调
+    CHECK(!antilag2_max_fps_disabled_by_amd_xefg(false, 0x1002u));
+    // 非 AMD 显卡（NVIDIA / Intel / 未知）无论 XeFG 是否运行均不触发该禁用
+    CHECK(!antilag2_max_fps_disabled_by_amd_xefg(true, 0x10DEu));
+    CHECK(!antilag2_max_fps_disabled_by_amd_xefg(false, 0x10DEu));
+    CHECK(!antilag2_max_fps_disabled_by_amd_xefg(true, 0x8086u));
+    CHECK(!antilag2_max_fps_disabled_by_amd_xefg(true, 0u));
+}
+
 int main()
 {
     test_geometry_and_avoidance();
@@ -552,6 +565,7 @@ int main()
     test_closed_hotkey_poll_gate();
     test_frame_gen_backend_predicates();
     test_dlssg_mode_combo_mapping();
+    test_antilag2_max_fps_disabled_by_amd_xefg();
 
     // 2026-12-27（DLSS-G 帧生成渲染预设）：OSD 脏态、重启提示、钳制与 INI 往返测试。
     {

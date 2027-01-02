@@ -5353,8 +5353,17 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_in
 #endif
     }
     // 2026-12-25（Feat #1）：纯 D3D11 回退路径 AMD Anti-Lag 2（Present 返回后由驱动插入同步延时）。
-    if (low_latency_uses_antilag2() && !low_latency_uses_reflex() &&
-        (flags & DXGI_PRESENT_TEST) == 0)
+    // 2027-01-02（XeFG 接管期屏蔽）：仅当 XeFG 交换链实际接管时动态跳过，不提前锁死进程级退让标志，
+    // 确保 XeFG 建链失败且 FFX 代理回落也失败而回到原生 DX11 时仍可正常启用 DX11 Anti-Lag 2。
+    bool xefg_sc_active = false;
+#if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    xefg_sc_active = ngx_dlssg::is_xefg_mode() && xefg_native::is_swapchain_active();
+#endif
+    if (amd_antilag2::should_run_dx11_antilag2(
+            low_latency_uses_antilag2(),
+            low_latency_uses_reflex(),
+            (flags & DXGI_PRESENT_TEST) != 0,
+            xefg_sc_active))
     {
         amd_antilag2::dx11_on_present_post(
             true, g_config.ffx_antilag2_max_fps, static_cast<std::int32_t>(present_hr),
@@ -11942,6 +11951,7 @@ void install_context_hooks(ID3D11DeviceContext *context)
         const RouteSnapshot *const route = g_route_snapshot.load(std::memory_order_acquire);
         if (route != nullptr && !route->gpu_name.empty())
             out.gpu_name = route->gpu_name;
+        out.gpu_vendor_id = g_adapter_vendor.load(std::memory_order_relaxed);
         out.bridge_version = DX11FSRBRIDGE_VERSION_DOTTED;
         const ffx::BackendKind bk = ffx::backend();
         out.backend_is_native = (bk == ffx::BackendKind::Native);
