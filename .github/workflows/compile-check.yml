@@ -328,7 +328,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $diagTests = @('PerfProbeTest', 'FbInputDumpTest')
+          $diagTests = @('PerfProbeTest', 'FbInputDumpTest', 'ResearchCaptureLogicTest', 'ResearchCaptureD3D11Test')
           $listed = ctest --test-dir build-diag -N 2>&1 | Out-String
           if ($LASTEXITCODE -ne 0) { throw "ctest -N failed (exit=$LASTEXITCODE)" }
           foreach ($n in $diagTests) {
@@ -346,7 +346,18 @@ jobs:
                   throw "diagnostic test '$n' did not report Passed"
               }
           }
-          Write-Host 'Bridge (Diagnostics) ctest passed (including PerfProbeTest & FbInputDumpTest)'
+          # 2027-01-02：CTest 通过时隐藏标准输出，单独展示采集校准实际使用的设备和未覆盖项。
+          $lastTest = Get-Content -LiteralPath 'build-diag/Testing/Temporary/LastTest.log' -Raw
+          $sections = $lastTest -split '(?m)^\d+/\d+ Testing: '
+          $capture = @($sections -match '^ResearchCaptureD3D11Test\r?\n')
+          if ($capture.Count -ne 1 -or $capture[0] -notmatch '(?m)^DEVICE_INFO hardware=' -or
+              $capture[0] -notmatch '(?m)^=== d3d11 checks, [1-9]\d*, failures 0 ===\r?$') {
+              throw 'Missing ResearchCaptureD3D11Test device or successful calibration summary'
+          }
+          foreach ($line in $capture[0] -split '\r?\n') {
+              if ($line -match '^(DEVICE_INFO|\[SKIPPED\]) ') { Write-Host $line }
+          }
+          Write-Host "Bridge (Diagnostics) ctest passed (including $($diagTests -join ', '))"
 
   # ── TextureLoader ─────────────────────────────────────────────────────────
   build-textureloader:

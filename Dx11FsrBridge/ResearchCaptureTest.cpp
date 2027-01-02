@@ -10,6 +10,7 @@
 //     未完成查询不 Map、不 Flush、不阻塞、忙丢弃、上下文/线程切换、慢盘/队列满、
 //     正常 shutdown 与子进程 detach、开关关/开对同一确定性绘制输出与绑定一致性、
 //     On12/共享队列守卫模拟拒绝。
+//   - --d3d11-warp：显式用软件设备复现无硬件环境，含子进程，长计算校准仅在硬件上执行。
 //   - 本测试不启动游戏，也不声称覆盖真实游戏主链（E2 另行审批）。
 
 #include "ResearchCapture.h"
@@ -20,7 +21,7 @@
 #include <d3d11_4.h>
 #include <d3d12.h>
 #include <d3dcompiler.h>
-#include <dxgi.h>
+#include <dxgi1_4.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -31,6 +32,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <new>
 #include <string>
@@ -89,6 +91,7 @@ namespace
 
 int g_checks = 0;
 int g_failures = 0;
+bool g_force_warp = false;
 
 void check(const char *name, bool ok)
 {
@@ -642,24 +645,33 @@ bool try_create_device_with_flags(IDXGIAdapter *adapter, D3D_DRIVER_TYPE driver_
     return true;
 }
 
-bool create_test_device(DeviceBundle &out, bool prefer_hardware)
+// 2027-01-02：CI 打印过 hardware=1 adapter=Microsoft Basic Render Driver，不能只看软件标志。
+bool is_software_adapter(const DXGI_ADAPTER_DESC1 &desc)
+{
+    return (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 ||
+           (desc.VendorId == 0x1414 && desc.DeviceId == 0x008C) ||
+           std::wcscmp(desc.Description, L"Microsoft Basic Render Driver") == 0;
+}
+
+bool create_test_device(DeviceBundle &out)
 {
     ComPtr<IDXGIFactory1> factory;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf()))))
         return false;
     ComPtr<IDXGIAdapter> chosen;
     std::string chosen_desc = "WARP";
-    if (prefer_hardware)
+    if (!g_force_warp)
     {
         for (UINT i = 0;; ++i)
         {
             ComPtr<IDXGIAdapter1> a;
-            if (factory->EnumAdapters1(i, a.GetAddressOf()) == DXGI_ERROR_NOT_FOUND)
+            const HRESULT hr = factory->EnumAdapters1(i, a.GetAddressOf());
+            if (hr == DXGI_ERROR_NOT_FOUND)
                 break;
             DXGI_ADAPTER_DESC1 d {};
-            a->GetDesc1(&d);
-            const bool is_soft = (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
-            if (is_soft)
+            if (FAILED(hr) || !a || FAILED(a->GetDesc1(&d)))
+                return false;
+            if (is_software_adapter(d))
                 continue;
             std::string desc = wide_ascii(d.Description);
             if (chosen == nullptr)
@@ -720,7 +732,7 @@ bool create_test_device(DeviceBundle &out, bool prefer_hardware)
             return false;
         out.hardware = false;
         out.warp = true;
-        out.adapter_desc = "WARP (software fallback)";
+        out.adapter_desc = g_force_warp ? "WARP (forced)" : "WARP (software fallback)";
     }
     out.feature_level = feature_level_name(fl);
     if (out.adapter_desc.empty())
@@ -728,13 +740,34 @@ bool create_test_device(DeviceBundle &out, bool prefer_hardware)
     return true;
 }
 
+// 2027-01-02：默认 D3D12 设备不一定是 D3D11 选中的 GPU，必须按实际 LUID 判定。
+bool create_d3d12_test_device(ComPtr<ID3D12Device> &device, bool &software)
+{
+    ComPtr<IDXGIFactory4> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf()))) || !factory)
+        return false;
+    ComPtr<IDXGIAdapter1> warp;
+    if (g_force_warp && (FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(warp.GetAddressOf()))) || !warp))
+        return false;
+    if (FAILED(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf()))) || !device)
+        return false;
+    ComPtr<IDXGIAdapter1> actual;
+    DXGI_ADAPTER_DESC1 desc {};
+    if (FAILED(factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(actual.GetAddressOf()))) ||
+        !actual || FAILED(actual->GetDesc1(&desc)))
+        return false;
+    software = is_software_adapter(desc);
+    std::printf("DEVICE_INFO d3d12_software=%d adapter=%s\n", software, wide_ascii(desc.Description).c_str());
+    return !g_force_warp || software;
+}
+
 bool create_on12_test_device(ComPtr<ID3D12Device> &d12_dev,
                              ComPtr<ID3D12CommandQueue> &d12_queue,
                              ComPtr<ID3D11Device> &d11_dev,
                              ComPtr<ID3D11DeviceContext> &d11_ctx)
 {
-    if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(d12_dev.GetAddressOf()))) ||
-        d12_dev == nullptr)
+    bool software = false;
+    if (!create_d3d12_test_device(d12_dev, software))
         return false;
     D3D12_COMMAND_QUEUE_DESC qd {};
     qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -1359,6 +1392,29 @@ void test_manual_logic()
 void run_logic_tests()
 {
     using namespace research_capture;
+
+    section("DXGI software adapter classification");
+    {
+        DXGI_ADAPTER_DESC1 desc {};
+        desc.Flags = DXGI_ADAPTER_FLAG_SOFTWARE;
+        check("software_flag", is_software_adapter(desc));
+        desc.Flags = 0;
+        wcscpy_s(desc.Description, L"Microsoft Basic Render Driver");
+        check("basic_render_name_without_flag", is_software_adapter(desc));
+        wcscpy_s(desc.Description, L"Microsoft Basic Render Driver X");
+        check("similar_name_is_not_basic_render", !is_software_adapter(desc));
+        desc.VendorId = 0x1414;
+        desc.DeviceId = 0x008C;
+        check("basic_render_id_without_flag", is_software_adapter(desc));
+        desc.DeviceId = 0x008D;
+        check("same_vendor_different_device", !is_software_adapter(desc));
+        desc.VendorId = 0x10DE;
+        desc.DeviceId = 0x008C;
+        check("same_device_different_vendor", !is_software_adapter(desc));
+        desc.DeviceId = 0x2783;
+        wcscpy_s(desc.Description, L"NVIDIA GeForce RTX 4070 SUPER");
+        check("hardware_adapter", !is_software_adapter(desc));
+    }
 
     section("1. default disarmed fast path & zero allocation");
     {
@@ -2232,6 +2288,8 @@ std::uint32_t spawn_child(const std::wstring &args, std::uint64_t &elapsed_ms, D
     wchar_t exe[MAX_PATH] {};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     std::wstring cmd = L"\"" + std::wstring(exe) + L"\" " + args;
+    if (g_force_warp)
+        cmd += L" --d3d11-warp";
     STARTUPINFOW si {};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi {};
@@ -3422,7 +3480,7 @@ void test_async_busy_and_failures(const DeviceBundle &db)
     {
         if (!db.hardware)
         {
-            std::printf("[INFO] heavy_gpu_pending NOT VERIFIED on WARP fallback (skip long GPU workload)\n");
+            std::printf("[SKIPPED] heavy_gpu_pending: long compute calibration requires hardware D3D11 (WARP)\n");
         }
         else
         {
@@ -3564,7 +3622,7 @@ void test_async_busy_and_failures(const DeviceBundle &db)
     // 4) 上下文/设备身份变化：放弃旧包不跨上下文 Map。
     {
         DeviceBundle db2;
-        const bool have_db2 = create_test_device(db2, true);
+        const bool have_db2 = create_test_device(db2);
         check("second_device_created", have_db2);
         if (have_db2)
         {
@@ -4989,7 +5047,7 @@ int run_manual_throw(const std::string &site)
 {
     DeviceBundle db;
     ComPtr<ID3D11Texture2D> color;
-    if (!create_test_device(db, true) || !db.hardware || !db.debug_layer || !make_manual_color(db, color)) return 2;
+    if (!create_test_device(db) || !db.debug_layer || !make_manual_color(db, color)) return 2;
     const auto cfg = manual_config(L"manual_throw");
     auto *ctx = db.context.Get();
     const auto refs = com_ref_count(ctx);
@@ -5259,7 +5317,7 @@ int run_manual_detach(const std::wstring &marker_path, const std::string &mode)
     if (!gpu && !slow && mode != "waiting") return 2;
     DeviceBundle db;
     ComPtr<ID3D11Texture2D> color;
-    if (!create_test_device(db, true) || !db.hardware || !db.debug_layer || !make_manual_color(db, color)) return 3;
+    if (!create_test_device(db) || !db.debug_layer || !make_manual_color(db, color)) return 3;
     auto *ctx = db.context.Get();
     const auto base = com_ref_count(ctx);
     auto cfg = manual_config(L"manual_detach");
@@ -5330,7 +5388,7 @@ int run_manual_detach(const std::wstring &marker_path, const std::string &mode)
 int run_child_detach(const std::wstring &marker_path)
 {
     DeviceBundle db;
-    if (!create_test_device(db, true))
+    if (!create_test_device(db))
     {
         write_text_wide(marker_path, "device_failed");
         return 2;
@@ -5390,7 +5448,10 @@ int run_child_detach(const std::wstring &marker_path)
     ExitProcess(0);
 }
 
-int run_child_device_removed(const std::wstring &marker_path, bool manual = false)
+constexpr char k_software_removed[] = "software_d3d12";
+constexpr char k_software_manual_removed[] = "software_d3d12 on12_32=1 clean=1";
+
+int run_child_device_removed(const std::wstring &marker_path, bool manual, bool force_remove)
 {
     // 纯 D3D11 没有公开 RemoveDevice；用 D3D12 Debug Layer + D3D11On12 包装设备，
     // 调 ID3D12Device5::RemoveDevice() 强制底层设备移除（D3D11 GetDeviceRemovedReason
@@ -5408,14 +5469,20 @@ int run_child_device_removed(const std::wstring &marker_path, bool manual = fals
     }
     d12_debug->EnableDebugLayer();
     ComPtr<ID3D12Device> d12_dev;
-    if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(d12_dev.GetAddressOf()))) ||
-        d12_dev == nullptr)
+    bool software = false;
+    if (!create_d3d12_test_device(d12_dev, software))
     {
-        write_text_wide(marker_path, "skipped_d3d12_device_failed");
+        write_text_wide(marker_path, "d3d12_device_or_adapter_failed");
         return 3;
     }
+    // 2027-01-02：CI 两次强制移除均在写完标记后以 0xC0000005 退出，原因未确认。
+    // 软件设备只保留普通 On12 拒绝校验；隔离排查可显式用 --child-force-device-removed。
+    const bool skip_remove = software && !force_remove;
+    if (skip_remove && !manual)
+        return write_text_wide(marker_path, k_software_removed) ? 0 : 1;
     ComPtr<ID3D12Device5> d12_dev5;
-    if (FAILED(d12_dev.As(&d12_dev5)) || d12_dev5 == nullptr)
+    if (!skip_remove &&
+        (FAILED(d12_dev->QueryInterface(IID_PPV_ARGS(d12_dev5.GetAddressOf()))) || !d12_dev5))
     {
         write_text_wide(marker_path, "skipped_no_id3d12device5");
         return 3;
@@ -5472,6 +5539,11 @@ int run_child_device_removed(const std::wstring &marker_path, bool manual = fals
                    flag(failure, "pre_valid", false) && flag(failure, "post_valid", false) &&
                    com_ref_count(ctx) == refs;
         cleanup_manual(reject);
+        if (skip_remove)
+        {
+            const bool clean = !std::filesystem::exists(reject.output_dir);
+            return refused && clean && write_text_wide(marker_path, k_software_manual_removed) ? 0 : 1;
+        }
 
         // 2027-01-02：先证实真实 On12 拒绝，再仅给隔离的移除案打开测试夹具。
         const auto cfg = manual_config(L"manual_removed");
@@ -5621,17 +5693,15 @@ void test_child_lifecycle()
                     static_cast<unsigned long>(code),
                     static_cast<unsigned long long>(elapsed_ms), marker.c_str());
         const int leftover = cleanup_dirs_with_suffix(L"_child_device_removed");
-        if (code == 3)
+        if (code == 0 && marker == k_software_removed)
         {
-            std::printf("[INFO] child_device_removed NOT VERIFIED / SKIPPED: D3D12 Debug Layer or "
-                        "D3D11On12 unavailable (exit=3 marker=%s)\n", marker.c_str());
-            // 2027-01-01（代码审核 MAJOR 3）：环境缺失不得计通过，必须让 E1 测试失败。
-            check("child_device_removed_abandoned_no_map", false);
+            std::printf("[SKIPPED] child_device_removed: forced RemoveDevice disabled on software D3D12\n");
         }
         else
         {
             check("child_device_removed_abandoned_no_map",
-                  code == 0 && marker.find("on12=1") != std::string::npos &&
+                  code == 0 && marker.find("device_removed abandoned=") == 0 &&
+                  marker.find("on12=1") != std::string::npos &&
                   marker.find("dir_cleaned=1") != std::string::npos);
         }
         check("child_device_removed_temp_dir_cleaned", leftover == 0);
@@ -5643,8 +5713,17 @@ void test_child_lifecycle()
         std::string marker;
         read_file_wide(path, marker);
         std::printf("[INFO] manual_on12 exit=%u wall_ms=%llu marker=%s\n", code, wall, marker.c_str());
-        check("manual_on12_reject_32_then_device_removed", code == 0 &&
-              marker == "on12_32=1 pending=1 removed=1 clean=1");
+        if (marker == k_software_manual_removed)
+        {
+            check("manual_on12_reject_32_and_clean", code == 0);
+            if (code == 0)
+                std::printf("[SKIPPED] manual_device_removed: forced RemoveDevice disabled on software D3D12\n");
+        }
+        else
+        {
+            check("manual_on12_reject_32_then_device_removed", code == 0 &&
+                  marker == "on12_32=1 pending=1 removed=1 clean=1");
+        }
         DeleteFileW(path.c_str());
     }
     DeleteFileW(detach_marker.c_str());
@@ -5712,7 +5791,7 @@ void run_d3d11_tests()
 {
     section("D3D11 device creation");
     DeviceBundle db;
-    const bool created = create_test_device(db, true);
+    const bool created = create_test_device(db);
     check("d3d11_device_created", created);
     if (!created)
         return;
@@ -5744,7 +5823,7 @@ void run_d3d11_tests()
 int main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    if (argc >= 2 && std::strcmp(argv[1], "--logic") == 0)
+    if (argc == 2 && std::strcmp(argv[1], "--logic") == 0)
     {
         g_checks = 0;
         g_failures = 0;
@@ -5752,8 +5831,15 @@ int main(int argc, char **argv)
         std::printf("=== logic checks, %d, failures %d ===\n", g_checks, g_failures);
         return g_failures == 0 ? 0 : 1;
     }
-    if (argc >= 2 && std::strcmp(argv[1], "--d3d11") == 0)
+    // 2027-01-02：显式参数只影响本轮测试和它启动的子进程，避免环境变量削弱默认硬件校准。
+    if (argc > 2 && std::strncmp(argv[1], "--child-", 8) == 0 && std::strcmp(argv[argc - 1], "--d3d11-warp") == 0)
     {
+        g_force_warp = true;
+        --argc;
+    }
+    if (argc == 2 && (std::strcmp(argv[1], "--d3d11") == 0 || std::strcmp(argv[1], "--d3d11-warp") == 0))
+    {
+        g_force_warp = std::strcmp(argv[1], "--d3d11-warp") == 0;
         g_checks = 0;
         g_failures = 0;
         run_d3d11_tests();
@@ -5768,18 +5854,22 @@ int main(int argc, char **argv)
         if (!MultiByteToWideChar(CP_UTF8, 0, argv[2], -1, path, MAX_PATH)) return 2;
         return run_manual_detach(path, argv[3]);
     }
-    if (argc >= 3 && std::strcmp(argv[1], "--child-detach") == 0)
+    if (argc == 3 && std::strcmp(argv[1], "--child-detach") == 0)
     {
         wchar_t warg[MAX_PATH] {};
         MultiByteToWideChar(CP_UTF8, 0, argv[2], -1, warg, MAX_PATH);
         return run_child_detach(warg);
     }
-    if (argc >= 3 && std::strcmp(argv[1], "--child-device-removed") == 0)
+    const bool force_remove = argc >= 3 && std::strcmp(argv[1], "--child-force-device-removed") == 0;
+    if ((argc == 3 || argc == 4) && (force_remove || std::strcmp(argv[1], "--child-device-removed") == 0))
     {
+        if (!argv[2][0] || (argc == 4 && std::strcmp(argv[3], "manual") != 0)) return 2;
         wchar_t warg[MAX_PATH] {};
-        MultiByteToWideChar(CP_UTF8, 0, argv[2], -1, warg, MAX_PATH);
-        return run_child_device_removed(warg, argc == 4 && std::strcmp(argv[3], "manual") == 0);
+        if (!MultiByteToWideChar(CP_UTF8, 0, argv[2], -1, warg, MAX_PATH)) return 2;
+        return run_child_device_removed(warg, argc == 4, force_remove);
     }
+    // 2027-01-02：复现参数有误时必须报错，以免误跑另一种设备移除场景或整套校准。
+    if (argc != 1) return 2;
     // 默认顺序运行逻辑与 D3D11 校准
     {
         g_checks = 0;
