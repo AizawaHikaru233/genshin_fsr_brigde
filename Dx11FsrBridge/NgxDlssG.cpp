@@ -1237,7 +1237,8 @@ std::atomic<void *> g_sl_d3d_device { nullptr };
 std::atomic<bool> g_xefg_native_mode { false };
 // 2026-12-30（XeFG 双缓冲共享输入 Ping-Pong）：
 // 仅 XeFG 模式在 3D 帧 Present 后翻转 0<->1；非 XeFG 经 select_input_bank 恒取 0。
-// g_hudless_ready_this_frame 标记本帧是否真实写入当前槽 HUDLess，杜绝 XeFG 误读两帧前旧帧。
+// g_hudless_ready_this_frame 标记本帧是否真实写入当前槽 HUDLess；
+// 2027-01-02（CO-H4-2-HUDLESS-FRESH-01）：原生 DLSS-G 与 XeFG 统一要求本帧新鲜，杜绝误读上一帧残留。
 std::atomic<std::uint32_t> g_input_bank_idx { 0u };
 std::atomic<bool> g_hudless_ready_this_frame { false };
 
@@ -9073,11 +9074,11 @@ void on_upscale_submit(const void *input, void *context) noexcept
     }
     const bool pool_share_failed = g_pool_share_failed.load(std::memory_order_acquire);
 
-    // 2) 锁外读取 HUDLess 缓存（g_pre_overlay_mutex 叶子锁，仅拷贝纯内存字段/强引用）。
-    // 2026-12-30（XeFG 防两帧前旧帧重影）：XeFG 双缓冲模式下必须本帧真实写入才喂给本帧；
-    // 非 XeFG（上游原生 DLSS-G）保持原语义不变。
-    const bool hudless_fresh = !g_xefg_native_mode.load(std::memory_order_acquire) ||
-                               g_hudless_ready_this_frame.load(std::memory_order_acquire);
+    // 2) 锁外读取 xefg_mode，并在 g_pre_overlay_mutex 叶子锁内统一读取新鲜度与拷贝纯内存字段/强引用，
+    //    闭合与 invalidate_hudless_cache() 之间的理论 ABA 窗口。
+    // 2027-01-02（CO-H4-2-HUDLESS-FRESH-01）：原生 DLSS-G 与 XeFG 统一经
+    // InputBankFlipper::can_use_hudless_for_frame 校验本帧真实写入，杜绝误消费上一帧残留纹理。
+    const bool xefg_mode = g_xefg_native_mode.load(std::memory_order_acquire);
     ComPtr<ID3D11Texture2D> hudless_d11;
     std::uint64_t hudless_epoch = 0;
     std::uint64_t hudless_gen = 0;
@@ -9088,7 +9089,10 @@ void on_upscale_submit(const void *input, void *context) noexcept
     bool hudless_valid = false;
     {
         std::lock_guard<std::mutex> lock(g_pre_overlay_mutex);
-        if (hudless_fresh && g_hudless_valid[bank] && g_hudless_d11[bank])
+        const bool hudless_ready = g_hudless_ready_this_frame.load(std::memory_order_acquire);
+        if (InputBankFlipper::can_use_hudless_for_frame(
+                xefg_mode, g_hudless_valid[bank], hudless_ready) &&
+            g_hudless_d11[bank])
         {
             hudless_d11 = g_hudless_d11[bank];
             hudless_valid = true;
@@ -10138,7 +10142,12 @@ void on_post_dispatch_pre_overlay(void *context, void *output_target) noexcept
     ID3D11DeviceContext *ctx = static_cast<ID3D11DeviceContext *>(context);
     OmBindGuard om_guard;
     if (!direct_src && !om_guard.save_and_unbind(ctx))
+    {
+        // 2027-01-02（CO-H4-2-HUDLESS-FRESH-01）：此处未持 g_pre_overlay_mutex；
+        // OM 解绑失败导致本帧未写出 HUDLess，显式失效旧缓存防止保留上一帧状态。
+        invalidate_hudless_cache();
         return;
+    }
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     FlipTsScope ts_scope(g_flip_ts_hudless, d3d11_device.Get(), ctx);
 #endif

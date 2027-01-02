@@ -4663,7 +4663,8 @@ void test_input_bank_flipper()
 
     CHECK_EQ(kInputBankCount, 2u);
 
-    // 1) 非 XeFG（上游原生 DLSS-G）恒返回 0u、不翻槽，且 cache_valid=true 直接放行 HUDLess。
+    // 1) 非 XeFG（上游原生 DLSS-G）恒返回 0u、不翻槽；
+    // 2027-01-02（CO-H4-2-HUDLESS-FRESH-01）：与 XeFG 一致要求本帧新鲜才放行 HUDLess。
     CHECK_EQ(select_input_bank(false, 0u), 0u);
     CHECK_EQ(select_input_bank(false, 1u), 0u);
     CHECK_EQ(select_input_bank(false, 3u), 0u);
@@ -4691,11 +4692,16 @@ void test_input_bank_flipper()
         InputBankFlipper f {};
         CHECK_EQ(f.current(false), 0u);
         CHECK(!f.hudless_ready_this_frame);
-        CHECK(f.can_use_hudless(false, true));
+        CHECK(!f.can_use_hudless(false, true));
         CHECK(!f.can_use_hudless(false, false));
         f.on_frame_begin();
+        CHECK(!f.can_use_hudless(false, true));
+        f.on_hudless_written();
         CHECK(f.can_use_hudless(false, true));
+        CHECK(!f.can_use_hudless(false, false));
         CHECK_EQ(f.on_present_post(false, true), 0u);
+        CHECK(!f.hudless_ready_this_frame);
+        CHECK(!f.can_use_hudless(false, true));
         CHECK_EQ(f.current(false), 0u);
         CHECK_EQ(f.on_present_post(false, false), 0u);
         CHECK_EQ(f.current(false), 0u);
@@ -4767,8 +4773,8 @@ void test_input_bank_flipper()
         CHECK_EQ(f.current(true), 0u);
         CHECK(!f.hudless_ready_this_frame);
         CHECK(!f.can_use_hudless(true, true));
-        // 同状态下非 XeFG 仍保持上游语义放行。
-        CHECK(f.can_use_hudless(false, true));
+        // 2027-01-02（CO-H4-2-HUDLESS-FRESH-01）：同状态下非 XeFG 同样拒绝未刷新旧缓存。
+        CHECK(!f.can_use_hudless(false, true));
     }
 
     // 5) reset() 完整复位。

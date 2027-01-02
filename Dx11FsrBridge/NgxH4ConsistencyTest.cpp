@@ -1,23 +1,23 @@
 // NgxH4ConsistencyTest.cpp —— 方向 4（H4/H5）SR/FG 时空一致性离线反例套件（CO-H4-COUNTEREXAMPLES-01 v2）。
 //
-// 2027-01-02（CO-H4-1-GAP-RESET-01 v2）：
+// 2027-01-02（CO-H4-2-HUDLESS-FRESH-01）：
 //   默认模式：NgxH4ConsistencyTest <src_dir>
-//     - CE-H4-1（§49）已修复，改接真实 FrameStateMachine 新方法并转为普通 PASS 断言；
+//     - CE-H4-1（§49）与 CE-H4-2（原生 DLSS-G HUDLess 新鲜度）已修复，转为固定回归 PASS 断言；
 //     - CE-H4-4（坐标/翻转/缩放不变式 + 负例检出）全部 PASS；
-//     - CE-H4-2/3 精确复现当前基线缺陷并打印 [BASELINE_DEFECT] CE-H4-x reproduced；
+//     - CE-H4-3 精确复现当前基线缺陷并打印 [BASELINE_DEFECT] CE-H4-3 reproduced；
 //     - 结尾输出 "=== <N> checks, 0 failures ===" 且退出码 0。
 //   严格模式：NgxH4ConsistencyTest --strict-h4 <src_dir>
-//     - CE-H4-2/3 各收敛为单一聚合失败项并打印 [STRICT_FAIL] CE-H4-x；
-//     - 打印 "strict_defect_failures=<n> h4_4_failures=<m>"（H4-1 修复后应为 2 与 0）；
-//     - 结尾输出 "=== <N> checks, 2 failures ===" 且退出码非 0。
+//     - CE-H4-3 收敛为单一聚合失败项并打印 [STRICT_FAIL] CE-H4-3；
+//     - 打印 "strict_defect_failures=<n> h4_4_failures=<m>"（H4-2 修复后应为 1 与 0）；
+//     - 结尾输出 "=== <N> checks, 1 failures ===" 且退出码非 0。
 //
 // 设计边界声明（诚实记录）：
 //   1) CE-H4-1 直接调用 NgxDlssG.h 的 FrameStateMachine 新方法（try_begin_constants_send /
 //      on_gap_reset_pre / on_present_pre.forced_off / on_suspend_pre.send_reset_constants），
 //      并将只读源码锚点收紧到目标函数体作用域以防生产接线静默漂移。
-//   2) CE-H4-2 直接调用 NgxDlssG.h 的 InputBankFlipper，同时附只读源码锚点核对
-//      NgxDlssG.cpp:9079-9080 内联新鲜度表达式与 L10114-10115 om_guard 早退现状；
-//      NgxDlssG.cpp:9961-9965 与 10101-10102（!committed）属并发 generation 竞态，
+//   2) CE-H4-2 直接验证 InputBankFlipper::can_use_hudless_for_frame 全部 8 组真值表与状态序列，
+//      并在 NgxDlssG.cpp 目标函数体内检查调用接线与 om_guard 失败失效顺序；
+//      NgxDlssG.cpp:9987-9991 与 10124-10125（!committed）属并发 generation 竞态，
 //      本测试不将它们误报为确定性未失效。
 //   3) HLSL 零静态抄写：kFlipDepthMvHlsl 运行时从 <src_dir>/NgxDlssG.cpp 提取原文；
 //      g_depth_motion_merged_hlsl 直接 #include "FbShaderSource.h"。
@@ -410,57 +410,214 @@ void test_ce_h4_1(const std::string &proxy_src, const std::string &dlssg_src,
                 gr.send_reset_constants ? 1 : 0);
 }
 
-// ============================================================================
-// CE-H4-2（原生 DLSS-G 绕过 HUDLess 新鲜度）
-// 说明：NgxDlssG.cpp:9079-9080 目前内联重复了 !g_xefg_native_mode || g_hudless_ready_this_frame，
-// 尚未调用 InputBankFlipper::can_use_hudless()；此处同步校验只读源码锚点防止单边修复假绿。
-// ============================================================================
-void test_ce_h4_2(const std::string &dlssg_src, bool strict_mode)
+// 剥离 // 单行注释（跳过双引号/单引号字面量），保留换行以维持结构。
+std::string strip_line_comments(const std::string &src)
 {
+    std::string out;
+    out.reserve(src.size());
+    bool in_str = false;
+    bool in_chr = false;
+    bool escaped = false;
+    for (std::size_t i = 0; i < src.size(); ++i)
+    {
+        const char ch = src[i];
+        if (in_str || in_chr)
+        {
+            out.push_back(ch);
+            if (escaped)
+            {
+                escaped = false;
+            }
+            else if (ch == '\\')
+            {
+                escaped = true;
+            }
+            else if (in_str && ch == '"')
+            {
+                in_str = false;
+            }
+            else if (in_chr && ch == '\'')
+            {
+                in_chr = false;
+            }
+            continue;
+        }
+        if (ch == '"')
+        {
+            in_str = true;
+            out.push_back(ch);
+            continue;
+        }
+        if (ch == '\'')
+        {
+            in_chr = true;
+            out.push_back(ch);
+            continue;
+        }
+        if (ch == '/' && i + 1 < src.size() && src[i + 1] == '/')
+        {
+            while (i < src.size() && src[i] != '\n')
+                ++i;
+            if (i < src.size())
+                out.push_back('\n');
+            continue;
+        }
+        out.push_back(ch);
+    }
+    return out;
+}
+
+// ============================================================================
+// CE-H4-2（原生 DLSS-G 绕过 HUDLess 新鲜度 — 已修复，CO-H4-2-HUDLESS-FRESH-01）
+// 直接验证 can_use_hudless_for_frame 全部 8 组真值表与 InputBankFlipper 生命周期，
+// 并在目标函数体内收紧只读源码锚点（含 om_guard 闭合 ')' 后首个非空白为 '{' 校验）。
+// ============================================================================
+void test_ce_h4_2(const std::string &dlssg_src, bool /*strict_mode*/)
+{
+    // 1) 单一事实源纯函数 8 组真值表全覆盖。
+    bool truth_table_ok = true;
+    for (int x = 0; x <= 1; ++x)
+    {
+        for (int c = 0; c <= 1; ++c)
+        {
+            for (int r = 0; r <= 1; ++r)
+            {
+                const bool expected = (c != 0) && (r != 0);
+                const bool actual = ngx_dlssg::InputBankFlipper::can_use_hudless_for_frame(
+                    x != 0, c != 0, r != 0);
+                CHECK(actual == expected);
+                if (actual != expected)
+                    truth_table_ok = false;
+            }
+        }
+    }
+
+    // 2) InputBankFlipper 状态序列（原生与 XeFG 均拦截陈旧缓存并在 Present 后复位）。
     ngx_dlssg::InputBankFlipper flipper {};
     flipper.reset();
     flipper.on_frame_begin();
-
-    const bool native_stale_allowed = flipper.can_use_hudless(false, true);
+    const bool native_stale_blocked = !flipper.can_use_hudless(false, true);
     const bool xefg_stale_blocked = !flipper.can_use_hudless(true, true);
-
     flipper.on_hudless_written();
     const bool fresh_both_ok =
         flipper.can_use_hudless(false, true) && flipper.can_use_hudless(true, true);
     const bool invalid_cache_blocked =
         !flipper.can_use_hudless(false, false) && !flipper.can_use_hudless(true, false);
+    flipper.on_present_post(false, true);
+    const bool native_reset_ok = !flipper.can_use_hudless(false, true);
 
-    // 只读源码锚点校验：核对 L9079-9080 内联表达与 L10114-10115 om_guard 早退未失效现状。
-    const bool inline_freshness_present =
-        dlssg_src.find("const bool hudless_fresh = !g_xefg_native_mode.load(std::memory_order_acquire) ||") !=
-            std::string::npos &&
-        dlssg_src.find("g_hudless_ready_this_frame.load(std::memory_order_acquire);") !=
+    CHECK(native_stale_blocked);
+    CHECK(xefg_stale_blocked);
+    CHECK(fresh_both_ok);
+    CHECK(invalid_cache_blocked);
+    CHECK(native_reset_ok);
+
+    // 3) on_upscale_submit 函数体只读源码锚点：
+    //    必须调用 InputBankFlipper::can_use_hudless_for_frame(，且原始函数体（含注释）
+    //    不得再包含旧内联绕过表达 "!g_xefg_native_mode.load(std::memory_order_acquire) ||"。
+    std::string submit_body;
+    const bool submit_ok_fn = extract_function_body(
+        dlssg_src, "void on_upscale_submit(const void *input, void *context", submit_body);
+    const std::string submit_code = submit_ok_fn ? strip_line_comments(submit_body) : std::string();
+    const bool submit_calls_helper =
+        submit_ok_fn &&
+        submit_code.find("InputBankFlipper::can_use_hudless_for_frame(") != std::string::npos;
+    const bool submit_no_old_bypass =
+        submit_ok_fn &&
+        submit_body.find("!g_xefg_native_mode.load(std::memory_order_acquire) ||") ==
             std::string::npos;
-    const bool cpp_calls_helper = dlssg_src.find("can_use_hudless(") != std::string::npos;
+    CHECK(submit_ok_fn);
+    CHECK(submit_calls_helper);
+    CHECK(submit_no_old_bypass);
 
-    const std::size_t om_pos = dlssg_src.find("if (!direct_src && !om_guard.save_and_unbind(ctx))");
-    bool om_early_return_no_invalidate = false;
+    // 4) on_post_dispatch_pre_overlay 函数体只读源码锚点：
+    //    定位 if (!direct_src && !om_guard.save_and_unbind(ctx))，显式校验条件闭合 ')' 后
+    //    首个非空白字符为 '{' 再做括号配对，并在剥离 // 注释后校验 invalidate_hudless_cache();
+    //    出现在 return; 之前。
+    std::string post_overlay_body;
+    const bool post_overlay_ok_fn = extract_function_body(
+        dlssg_src, "void on_post_dispatch_pre_overlay(void *context, void *output_target) noexcept",
+        post_overlay_body);
+    const std::string post_overlay_code =
+        post_overlay_ok_fn ? strip_line_comments(post_overlay_body) : std::string();
+    const std::string om_anchor = "if (!direct_src && !om_guard.save_and_unbind(ctx))";
+    const std::size_t om_pos = post_overlay_code.find(om_anchor);
+    bool om_brace_ok = false;
+    bool om_inv_before_ret = false;
     if (om_pos != std::string::npos)
     {
-        const std::string snippet = dlssg_src.substr(om_pos, 96u);
-        om_early_return_no_invalidate =
-            snippet.find("return;") != std::string::npos &&
-            snippet.find("invalidate_hudless_cache();") == std::string::npos;
+        const std::size_t open_paren = post_overlay_code.find('(', om_pos);
+        if (open_paren != std::string::npos)
+        {
+            int paren_depth = 0;
+            std::size_t close_paren = std::string::npos;
+            for (std::size_t i = open_paren; i < post_overlay_code.size(); ++i)
+            {
+                if (post_overlay_code[i] == '(')
+                    ++paren_depth;
+                else if (post_overlay_code[i] == ')')
+                {
+                    --paren_depth;
+                    if (paren_depth == 0)
+                    {
+                        close_paren = i;
+                        break;
+                    }
+                }
+            }
+            if (close_paren != std::string::npos)
+            {
+                std::size_t cur = close_paren + 1u;
+                while (cur < post_overlay_code.size() &&
+                       (post_overlay_code[cur] == ' ' || post_overlay_code[cur] == '\t' ||
+                        post_overlay_code[cur] == '\n' || post_overlay_code[cur] == '\r'))
+                {
+                    ++cur;
+                }
+                if (cur < post_overlay_code.size() && post_overlay_code[cur] == '{')
+                {
+                    int brace_depth = 0;
+                    std::size_t close_brace = std::string::npos;
+                    for (std::size_t i = cur; i < post_overlay_code.size(); ++i)
+                    {
+                        if (post_overlay_code[i] == '{')
+                            ++brace_depth;
+                        else if (post_overlay_code[i] == '}')
+                        {
+                            --brace_depth;
+                            if (brace_depth == 0)
+                            {
+                                close_brace = i;
+                                break;
+                            }
+                        }
+                    }
+                    if (close_brace != std::string::npos)
+                    {
+                        om_brace_ok = true;
+                        const std::string om_block =
+                            post_overlay_code.substr(cur, close_brace - cur + 1u);
+                        const std::size_t inv_pos = om_block.find("invalidate_hudless_cache();");
+                        const std::size_t ret_pos = om_block.find("return;");
+                        om_inv_before_ret =
+                            inv_pos != std::string::npos && ret_pos != std::string::npos &&
+                            inv_pos < ret_pos;
+                    }
+                }
+            }
+        }
     }
+    CHECK(post_overlay_ok_fn);
+    CHECK(om_pos != std::string::npos);
+    CHECK(om_brace_ok);
+    CHECK(om_inv_before_ret);
 
-    const bool anchors_ok = (om_pos != std::string::npos) && xefg_stale_blocked &&
-                            fresh_both_ok && invalid_cache_blocked;
-    // 在未修基线上：InputBankFlipper 放行原生陈旧缓存 + 源码仍为内联绕过 + om_guard 早退未失效。
-    const bool defect_reproduced =
-        native_stale_allowed || (inline_freshness_present && !cpp_calls_helper) ||
-        om_early_return_no_invalidate;
-
-    std::printf("  [CE-H4-2] native_stale=%d xefg_blocked=%d inline_bypass=%d cpp_calls_helper=%d om_no_inv=%d\n",
-                native_stale_allowed ? 1 : 0, xefg_stale_blocked ? 1 : 0,
-                inline_freshness_present ? 1 : 0, cpp_calls_helper ? 1 : 0,
-                om_early_return_no_invalidate ? 1 : 0);
-
-    check_strict_defect(strict_mode, "CE-H4-2", defect_reproduced, anchors_ok);
+    std::printf(
+        "  [CE-H4-2] truth=%d native_stale_blocked=%d xefg_blocked=%d native_reset=%d "
+        "submit_helper=%d no_old_bypass=%d om_brace=%d om_inv_before_ret=%d\n",
+        truth_table_ok ? 1 : 0, native_stale_blocked ? 1 : 0, xefg_stale_blocked ? 1 : 0,
+        native_reset_ok ? 1 : 0, submit_calls_helper ? 1 : 0, submit_no_old_bypass ? 1 : 0,
+        om_brace_ok ? 1 : 0, om_inv_before_ret ? 1 : 0);
 }
 
 // ============================================================================

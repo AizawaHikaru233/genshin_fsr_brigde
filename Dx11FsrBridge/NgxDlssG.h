@@ -3861,9 +3861,18 @@ struct InputBankFlipper
         hudless_ready_this_frame = true;
     }
 
+    // 2027-01-02（CO-H4-2-HUDLESS-FRESH-01）：原生 DLSS-G 与 XeFG 统一要求本帧真实写入 HUDLess，
+    // 杜绝导出/缓存写入失败或并发早退时消费上一帧残留；保持单行体便于等行数对抗变异。
+    static constexpr bool can_use_hudless_for_frame(
+        bool xefg_mode, bool cache_valid, bool ready_this_frame) noexcept
+    {
+        (void)xefg_mode;
+        return cache_valid && ready_this_frame;
+    }
+
     bool can_use_hudless(bool xefg_mode, bool cache_valid) const noexcept
     {
-        return cache_valid && (!xefg_mode || hudless_ready_this_frame);
+        return can_use_hudless_for_frame(xefg_mode, cache_valid, hudless_ready_this_frame);
     }
 
     std::uint32_t on_present_post(bool xefg_mode, bool was_3d_submitted,
