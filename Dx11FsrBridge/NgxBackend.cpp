@@ -5873,6 +5873,9 @@ static void maybe_repair_sr_cloth_depth(ID3D11DeviceContext *ctx, const ffx::Fra
 {
     if (!g_cloth_depth_repair.load(std::memory_order_relaxed))
         return;
+    // 2027-01-02（CO-LIVE-DSV-DEPTH-01）：实时场景 DSV 已包含真实前景深度，跳过 JFA 补全。
+    if (in.live_dsv_depth_active)
+        return;
     if (!(g_depth_scale > 0.0f) || !g_device || in.depth == nullptr ||
         !inst.depth_srv || !inst.depth_uav || !inst.motion_src_srv)
         return;

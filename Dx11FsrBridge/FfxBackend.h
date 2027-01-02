@@ -58,6 +58,9 @@ struct FrameInput
     bool enable_sharpening = false;
     // 从游戏运动纹理的第三通道提取的 R8 reactive mask；仅在后端能够安全生成时使用。
     bool use_reactive_mask = false;
+    // 2027-01-02（CO-LIVE-DSV-DEPTH-01）：本帧已切换至实时场景 DSV 深度时置 true，
+    // 通知 NGX SR / DLSS-G 跳过 JFA 布料深度补全（仍保留去量化兜底）。
+    bool live_dsv_depth_active = false;
     float sharpness = 0.0f;
     // 2026-12-18（NPC 名牌分流）：本帧超分后需叠回的 OverlayRT 槽位 token（0=无）。
     // 由桥在 dispatch 前填入，后端在输出真正写回 output_target 后调合成回调消费该 token。

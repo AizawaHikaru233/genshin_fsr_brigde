@@ -186,6 +186,8 @@ add_library(Dx11FsrBridge SHARED
     AmdFfxDriverUpgrade.cpp
     # 2026-12-25（Feat OSD v2）：基于 Dear ImGui 的轻量化内置 OSD 叠加层与 FPS 浮窗。
     BridgeOsd.cpp
+    # 2027-01-02（CO-LIVE-DSV-DEPTH-01）：同帧实时场景 DSV 深度追踪器（ON/OFF 均编，零日志/Detours 依赖）。
+    LiveDsvDepthTracker.cpp
     third_party/imgui/imgui.cpp
     third_party/imgui/imgui_draw.cpp
     third_party/imgui/imgui_tables.cpp
@@ -829,6 +831,17 @@ if(DX11FSRBRIDGE_BUILD_TESTS)
     fsrbridge_configure_test(GpuBackendPickTest)
     target_include_directories(GpuBackendPickTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME GpuBackendPickTest COMMAND GpuBackendPickTest)
+
+    # 2027-01-02（CO-LIVE-DSV-DEPTH-01）：实时 DSV 深度追踪器硬件 D3D11 单测（不依赖 DIAGNOSTICS 或 NGX）。
+    add_executable(LiveDsvDepthTrackerTest
+        LiveDsvDepthTrackerTest.cpp
+        LiveDsvDepthTracker.cpp
+    )
+    fsrbridge_configure_test(LiveDsvDepthTrackerTest)
+    target_compile_definitions(LiveDsvDepthTrackerTest PRIVATE LIVE_DSV_DEPTH_TEST=1)
+    target_include_directories(LiveDsvDepthTrackerTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(LiveDsvDepthTrackerTest PRIVATE d3d11 dxgi)
+    add_test(NAME LiveDsvDepthTrackerTest COMMAND LiveDsvDepthTrackerTest)
 
     # ---- 以下两个 test target 是**诊断专用**，随诊断开关一起排除 ----
     #

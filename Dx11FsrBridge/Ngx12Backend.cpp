@@ -4226,7 +4226,8 @@ bool dispatch(const ffx::FrameInput &in, ID3D11DeviceContext *ctx, std::uint64_t
 
     // 2026-12-25（DLSS SR 共享深度 1/4 JFA 前景布料深度补全）：
     // 严格置于 sr_mv_dequant 与 Signal(v_in) 之前，使去量化与 DLSS SR 读到补全后的前景深度。
-    if (g_cloth_depth_repair.load(std::memory_order_relaxed) && g_depth_scale > 0.0f &&
+    if (g_cloth_depth_repair.load(std::memory_order_relaxed) && !in.live_dsv_depth_active &&
+        g_depth_scale > 0.0f &&
         depth_slot->w == key.rw && depth_slot->h == key.rh &&
         motion_slot->w == key.rw && motion_slot->h == key.rh &&
         ngx_dlssg::is_cloth_supported_depth_format(static_cast<std::uint32_t>(depth_slot->fmt)) &&

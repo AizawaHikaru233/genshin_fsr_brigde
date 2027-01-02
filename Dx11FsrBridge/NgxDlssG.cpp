@@ -8962,7 +8962,9 @@ void on_upscale_submit(const void *input, void *context) noexcept
         }
     }
 
+    const bool skip_cloth_live_dsv = (fi != nullptr && fi->live_dsv_depth_active);
     const bool can_cloth =
+        !skip_cloth_live_dsv &&
         !did_cloth_repair_this_frame &&
         accepted && local_depth && local_motion && flip_ok && context != nullptr &&
         flip_d3d11_device && local_flipped_depth_d11 && local_flipped_depth_uav &&
@@ -8979,6 +8981,11 @@ void on_upscale_submit(const void *input, void *context) noexcept
             want_dequant ? local_flipped_motion_uav.Get() : nullptr,
             want_dequant ? &cd : nullptr,
             want_dequant ? &fused_dequant_done : nullptr);
+    }
+    else if (skip_cloth_live_dsv && accepted && flip_ok)
+    {
+        NGX_DLSSG_LOG_ONCE(3, dlssg_cloth_depth_repair_skipped_live_dsv,
+                           "ngx_dlssg cloth_depth_repair_skipped reason=live_dsv_depth");
     }
     else if (did_cloth_repair_this_frame && accepted && flip_ok)
     {

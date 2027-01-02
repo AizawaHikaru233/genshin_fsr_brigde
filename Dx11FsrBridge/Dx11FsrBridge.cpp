@@ -56,6 +56,8 @@
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
 // 2026-12-24（路线 A 生产化）：16-bit 运动矢量 / 颜色 RT 池精度升格纯逻辑层，仅依赖标准库。
 #include "MvPrecisionUpgrade.h"
+// 2027-01-02（CO-LIVE-DSV-DEPTH-01）：同帧实时场景 DSV 深度追踪器（仅 NGX 后端使用）。
+#include "LiveDsvDepthTracker.h"
 #endif
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
 #include "NameplateProbe.h"
@@ -491,6 +493,8 @@ struct Config
     bool ngx_cloth_depth_repair = false;
     // 2026-12-28（Issue #38）：DLSS SR 静态世界 FP32 运动矢量去量化开关（NgxSrMvDequant，默认 0=关）。
     bool ngx_sr_mv_dequant = false;
+    // 2027-01-02（CO-LIVE-DSV-DEPTH-01）：同帧实时场景 DSV 深度直通开关（NgxLiveDsvDepth，默认 0=关）。
+    bool ngx_live_dsv_depth = false;
 #endif
     std::wstring run_label;
 };
@@ -2712,6 +2716,10 @@ void load_config()
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxSrMvDequant", 0, config_path.c_str()) != 0;
     ngx::set_sr_mv_dequant(g_config.ngx_sr_mv_dequant);
     ngx12::set_sr_mv_dequant(g_config.ngx_sr_mv_dequant);
+    // 2027-01-02（CO-LIVE-DSV-DEPTH-01）：仅 NGX 后端生效，默认 0（关）；与实时 DSV 追踪器同步。
+    g_config.ngx_live_dsv_depth =
+        GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxLiveDsvDepth", 0, config_path.c_str()) != 0;
+    live_dsv_depth::set_enabled(g_config.ngx_live_dsv_depth);
 #endif
     g_config.fb_motion_vectors_jittered =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbMotionVectorsJittered", 0, config_path.c_str()) != 0;
@@ -5311,7 +5319,12 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain *swapchain, UINT sync_in
     // DXGI_PRESENT_TEST 只查询可用性、不产出新画面；失败返回同样没有完成帧 ⇒ 都不计入，
     // 否则停帧/失败期间活性会被错误刷新，已停渲实例会继续霸占接管权。
     if ((flags & DXGI_PRESENT_TEST) == 0 && SUCCEEDED(present_hr))
+    {
         g_p1_present_epoch.fetch_add(1, std::memory_order_relaxed);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+        live_dsv_depth::on_present_boundary();
+#endif
+    }
     // 2026-12-25（Feat #1）：纯 D3D11 回退路径 AMD Anti-Lag 2（Present 返回后由驱动插入同步延时）。
     if (low_latency_uses_antilag2() && !low_latency_uses_reflex() &&
         (flags & DXGI_PRESENT_TEST) == 0)
@@ -9256,6 +9269,12 @@ bool try_fb_upscale_draw(
                 // 绑定深度（slot2 SRV）实测内容全 0（bits3x3 全 00000000）——
                 // 非游戏真实深度缓冲。改用当前 draw 的 DSV 资源（场景深度缓冲本体）：
                 // 只要 accumulate 时 DSV 仍绑定则优先替代，否则回退原绑定纹理。
+                bool live_dsv_switched = false;
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+                bool switched_to_bound_dsv = false;
+                ID3D11Texture2D *bound_dsv_tex = nullptr; // 仅地址比较，禁止解引用
+                bool bound_dsv_writable = false;
+#endif
                 {
                     ID3D11DepthStencilView *cur_dsv = nullptr;
                     ID3D11RenderTargetView *cur_rtvs[4] = {};
@@ -9264,6 +9283,12 @@ bool try_fb_upscale_draw(
                         if (r) r->Release();
                     if (cur_dsv != nullptr)
                     {
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+                        // 必须在 cur_dsv->Release() 之前查询 DSV 只读标志，避免同绑可写 DSV 为 SRV。
+                        D3D11_DEPTH_STENCIL_VIEW_DESC dsv_desc {};
+                        cur_dsv->GetDesc(&dsv_desc);
+                        bound_dsv_writable = (dsv_desc.Flags & D3D11_DSV_READ_ONLY_DEPTH) == 0;
+#endif
                         ID3D11Resource *dsv_res = nullptr;
                         cur_dsv->GetResource(&dsv_res);
                         if (dsv_res != nullptr)
@@ -9272,6 +9297,9 @@ bool try_fb_upscale_draw(
                             if (SUCCEEDED(dsv_res->QueryInterface(__uuidof(ID3D11Texture2D),
                                                                   reinterpret_cast<void **>(&dsv_tex))))
                             {
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+                                bound_dsv_tex = dsv_tex; // 仅地址比较，禁止解引用
+#endif
                                 D3D11_TEXTURE2D_DESC dtd {};
                                 dsv_tex->GetDesc(&dtd);
                                 if (dtd.Format != DXGI_FORMAT_UNKNOWN)
@@ -9286,6 +9314,9 @@ bool try_fb_upscale_draw(
                                         dsv_tex->AddRef(); // depth_tex 接管一个引用
                                         depth_tex->Release();
                                         depth_tex = dsv_tex;
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+                                        switched_to_bound_dsv = true;
+#endif
                                         if (dsl <= 4 || dsl % 256 == 0)
                                             LOG_DEBUG(blog::cat::upscale, "ffx12_depth_dsv switch fmt=" +
                                                 std::to_string(dsv_fmt) +
@@ -9300,9 +9331,55 @@ bool try_fb_upscale_draw(
                         cur_dsv->Release();
                     }
                 }
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+                // 2027-01-02（CO-LIVE-DSV-DEPTH-01）：仅 NGX 后端在冻结深度仍匹配 render 尺寸时，
+                // 尝试切换至同帧未被覆写/清深的实时场景 DSV，同时规避可写 cur_dsv 的 SRV 绑定冲突。
+                if (g_config.ngx_live_dsv_depth && ffx::backend() == ffx::BackendKind::Ngx &&
+                    !switched_to_bound_dsv && depth_tex != nullptr &&
+                    draw_info->render_width > 0 && draw_info->render_height > 0)
+                {
+                    D3D11_TEXTURE2D_DESC fdesc {};
+                    depth_tex->GetDesc(&fdesc);
+                    if (fdesc.Width == draw_info->render_width &&
+                        fdesc.Height == draw_info->render_height)
+                    {
+                        DXGI_FORMAT live_fmt = DXGI_FORMAT_UNKNOWN;
+                        ID3D11Texture2D *live_tex = live_dsv_depth::resolve_live_depth(
+                            context, depth_tex, draw_info->render_width, draw_info->render_height,
+                            &live_fmt);
+                        if (live_tex != nullptr)
+                        {
+                            if (live_tex == bound_dsv_tex && bound_dsv_writable)
+                            {
+                                live_tex->Release();
+                            }
+                            else if (live_tex != depth_tex)
+                            {
+                                depth_tex->Release();
+                                depth_tex = live_tex; // 接管 live_tex 的 +1 引用
+                                live_dsv_switched = true;
+                                static std::atomic_bool live_dsv_logged { false };
+                                if (!live_dsv_logged.exchange(true, std::memory_order_relaxed))
+                                {
+                                    LOG_INFO(blog::cat::upscale,
+                                             "ngx_live_dsv_depth active=1 fmt=" +
+                                                 std::to_string(static_cast<std::uint32_t>(live_fmt)) +
+                                                 " size=" + std::to_string(draw_info->render_width) +
+                                                 "x" + std::to_string(draw_info->render_height));
+                                }
+                            }
+                            else
+                            {
+                                live_tex->Release();
+                            }
+                        }
+                    }
+                }
+#endif
                 ffx::FrameInput sdk_in {};
                 sdk_in.color = color_tex;
                 sdk_in.depth = depth_tex;
+                sdk_in.live_dsv_depth_active = live_dsv_switched;
                 sdk_in.motion = motion_tex;
                 sdk_in.transparency = transparency_tex;
                 sdk_in.output_target = output_tex;
@@ -11284,11 +11361,16 @@ void STDMETHODCALLTYPE hooked_rs_set_viewports(ID3D11DeviceContext *context, UIN
 
 void STDMETHODCALLTYPE hooked_copy_resource(ID3D11DeviceContext *context, ID3D11Resource *dst, ID3D11Resource *src)
 {
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    if (live_dsv_depth::enabled())
+        live_dsv_depth::on_copy_resource(context, dst, src);
+#endif
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     if (research_frame_trace::is_recording())
         research_frame_trace::record_copy_resource(context, dst, src);
 #endif
-    g_original_copy_resource(context, dst, src);
+    if (g_original_copy_resource != nullptr)
+        g_original_copy_resource(context, dst, src);
 }
 
 void STDMETHODCALLTYPE hooked_copy_subresource_region(ID3D11DeviceContext *context, ID3D11Resource *dst, UINT dst_subresource, UINT dst_x, UINT dst_y, UINT dst_z, ID3D11Resource *src, UINT src_subresource, const D3D11_BOX *src_box)
@@ -11340,11 +11422,16 @@ void STDMETHODCALLTYPE hooked_clear_rtv(ID3D11DeviceContext *context, ID3D11Rend
 
 void STDMETHODCALLTYPE hooked_clear_dsv(ID3D11DeviceContext *context, ID3D11DepthStencilView *dsv, UINT flags, FLOAT depth, UINT8 stencil)
 {
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    if (live_dsv_depth::enabled() && (flags & D3D11_CLEAR_DEPTH) != 0)
+        live_dsv_depth::on_clear_dsv(dsv, flags);
+#endif
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     if (research_frame_trace::is_recording())
         research_frame_trace::record_clear_dsv(context, dsv, flags, depth, stencil);
 #endif
-    g_original_clear_dsv(context, dsv, flags, depth, stencil);
+    if (g_original_clear_dsv != nullptr)
+        g_original_clear_dsv(context, dsv, flags, depth, stencil);
 }
 
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
@@ -11567,6 +11654,19 @@ void install_context_hooks(ID3D11DeviceContext *context)
         patches.emplace_back(k_idx_om_set_blend_state,
                              reinterpret_cast<void *>(&hooked_om_set_blend_state));
     }
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    // 2027-01-02（CO-LIVE-DSV-DEPTH-01）：仅开启 NgxLiveDsvDepth 时在 Release 构型挂接
+    // CopyResource / ClearDSV 追踪实时 DSV 映射与失效（诊断构型由下方 push_unique_patch 去重）。
+    if (g_config.ngx_live_dsv_depth)
+    {
+        if (g_original_copy_resource != nullptr)
+            patches.emplace_back(k_idx_copy_resource,
+                                 reinterpret_cast<void *>(&hooked_copy_resource));
+        if (g_original_clear_dsv != nullptr)
+            patches.emplace_back(k_idx_clear_dsv,
+                                 reinterpret_cast<void *>(&hooked_clear_dsv));
+    }
+#endif
 #else
     patches.insert(patches.end(), {
         { k_idx_ps_set_shader_resources, reinterpret_cast<void *>(&hooked_ps_set_shader_resources) },
@@ -14094,7 +14194,12 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
             // 消掉未用参数告警（present_hr 已被上方 SUCCEEDED 判断使用）。
             cb.on_sync_present_post = [](void *proxy, std::int32_t present_hr) {
                 if (SUCCEEDED(static_cast<HRESULT>(present_hr)))
+                {
                     g_p1_present_epoch.fetch_add(1, std::memory_order_relaxed);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+                    live_dsv_depth::on_present_boundary();
+#endif
+                }
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
                 if (low_latency_uses_reflex())
                     ngx_reflex::on_present_post(proxy, present_hr);
@@ -14243,7 +14348,12 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                     // 2026-12-23（P1 多实例活性改用 Present 帧级）：仅成功完成时推进帧计数；
                     // ngx_dlssg::on_present_post 仍无条件调用（其内部状态机需看到失败结果）。
                     if (SUCCEEDED(static_cast<HRESULT>(present_hr)))
+                    {
                         g_p1_present_epoch.fetch_add(1, std::memory_order_relaxed);
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+                        live_dsv_depth::on_present_boundary();
+#endif
+                    }
                     ngx_dlssg::on_present_post(proxy, present_hr, v_post);
                 };
                 cb.streamline.on_suspend_pre = [](void * /*user*/, void * /*proxy*/,
@@ -15832,6 +15942,7 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
             ngx::detach_on_process_exit();
             ngx12::detach_on_process_exit();
             ngx_reflex::detach_on_process_exit();
+            live_dsv_depth::detach_on_process_exit();
 #endif
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
             ngx_dlssg::detach_on_process_exit();
@@ -15856,6 +15967,7 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
             ngx_reflex::shutdown();
             ngx12::detach_on_process_exit();
+            live_dsv_depth::detach_on_process_exit();
 #endif
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
             xefg_native::detach_on_process_exit();
