@@ -750,6 +750,15 @@ struct CameraHistoryTracker
         has_prev = true;
         return true;
     }
+
+    // 2027-01-02（CO-H4-3-CAMID-RESET-01）：同尺寸切镜时供 TemporalResetTracker 触发单帧 reset；
+    // 任一侧无效或 camera_id 为 0 时返回 false，避免正交/钩子未就绪/解码失败误触连续 reset。
+    bool switched_from_prev(const CameraBasis &cur) const noexcept
+    {
+        return has_prev && prev.valid && prev.camera_id != 0u &&
+               cur.valid && cur.camera_id != 0u &&
+               prev.camera_id != cur.camera_id;
+    }
 };
 
 inline void set_identity_4x4(float m[16]) noexcept
@@ -2996,6 +3005,7 @@ enum class TemporalResetReason : std::uint8_t
     Discontinuity,
     DimsOrFmt,
     UirSwitch,
+    CameraSwitch,
 };
 
 struct TemporalResetDecision
@@ -3021,6 +3031,8 @@ inline const char *temporal_reset_reason_name(TemporalResetReason r) noexcept
             return "dims_or_fmt";
         case TemporalResetReason::UirSwitch:
             return "uir_switch";
+        case TemporalResetReason::CameraSwitch:
+            return "camera_switch";
         default:
             return "none";
     }
@@ -3065,7 +3077,8 @@ struct TemporalResetTracker
         return epoch;
     }
 
-    TemporalResetDecision evaluate(const TemporalResetKey &cur, bool game_reset) const noexcept
+    TemporalResetDecision evaluate(const TemporalResetKey &cur, bool game_reset,
+                                   bool camera_switched = false) const noexcept
     {
         if (game_reset)
             return {true, TemporalResetReason::Game, epoch};
@@ -3077,6 +3090,8 @@ struct TemporalResetTracker
             return {true, TemporalResetReason::DimsOrFmt, epoch};
         if (pending_uir_switch)
             return {true, TemporalResetReason::UirSwitch, epoch};
+        if (camera_switched)
+            return {true, TemporalResetReason::CameraSwitch, epoch};
         return {false, TemporalResetReason::None, epoch};
     }
 

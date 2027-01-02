@@ -1,15 +1,11 @@
 // NgxH4ConsistencyTest.cpp —— 方向 4（H4/H5）SR/FG 时空一致性离线反例套件（CO-H4-COUNTEREXAMPLES-01 v2）。
 //
-// 2027-01-02（CO-H4-2-HUDLESS-FRESH-01）：
-//   默认模式：NgxH4ConsistencyTest <src_dir>
-//     - CE-H4-1（§49）与 CE-H4-2（原生 DLSS-G HUDLess 新鲜度）已修复，转为固定回归 PASS 断言；
-//     - CE-H4-4（坐标/翻转/缩放不变式 + 负例检出）全部 PASS；
-//     - CE-H4-3 精确复现当前基线缺陷并打印 [BASELINE_DEFECT] CE-H4-3 reproduced；
-//     - 结尾输出 "=== <N> checks, 0 failures ===" 且退出码 0。
-//   严格模式：NgxH4ConsistencyTest --strict-h4 <src_dir>
-//     - CE-H4-3 收敛为单一聚合失败项并打印 [STRICT_FAIL] CE-H4-3；
-//     - 打印 "strict_defect_failures=<n> h4_4_failures=<m>"（H4-2 修复后应为 1 与 0）；
-//     - 结尾输出 "=== <N> checks, 1 failures ===" 且退出码非 0。
+// 2027-01-02（CO-H4-3-CAMID-RESET-01）：
+//   默认模式与严格模式（--strict-h4）：
+//     - CE-H4-1（§49）、CE-H4-2（原生 DLSS-G HUDLess 新鲜度）、CE-H4-3（同尺寸切镜 FG reset）
+//       与 CE-H4-4（坐标/翻转/缩放不变式 + 负例检出）已全部转为固定回归 PASS 断言；
+//     - --strict-h4 额外打印 "strict_defect_failures=0 h4_4_failures=0"；
+//     - 两种模式结尾均输出 "=== <N> checks, 0 failures ===" 且退出码 0。
 //
 // 设计边界声明（诚实记录）：
 //   1) CE-H4-1 直接调用 NgxDlssG.h 的 FrameStateMachine 新方法（try_begin_constants_send /
@@ -17,9 +13,12 @@
 //      并将只读源码锚点收紧到目标函数体作用域以防生产接线静默漂移。
 //   2) CE-H4-2 直接验证 InputBankFlipper::can_use_hudless_for_frame 全部 8 组真值表与状态序列，
 //      并在 NgxDlssG.cpp 目标函数体内检查调用接线与 om_guard 失败失效顺序；
-//      NgxDlssG.cpp:9987-9991 与 10124-10125（!committed）属并发 generation 竞态，
+//      on_post_dispatch_pre_overlay 的 !committed 分支属并发 generation 竞态，
 //      本测试不将它们误报为确定性未失效。
-//   3) HLSL 零静态抄写：kFlipDepthMvHlsl 运行时从 <src_dir>/NgxDlssG.cpp 提取原文；
+//   3) CE-H4-3 直接验证 CameraHistoryTracker::switched_from_prev 与
+//      TemporalResetTracker::evaluate 的 3 帧切镜序列及无效/camera_id=0 边界，
+//      并在剥注释后的 on_upscale_submit 函数体内校验绑定顺序与第 3 实参。
+//   4) HLSL 零静态抄写：kFlipDepthMvHlsl 运行时从 <src_dir>/NgxDlssG.cpp 提取原文；
 //      g_depth_motion_merged_hlsl 直接 #include "FbShaderSource.h"。
 
 #include "FbShaderSource.h"
@@ -66,45 +65,6 @@ void check(bool cond, const char *what, int line)
         if (g_in_h4_4)
             ++g_h4_4_failures;
         std::printf("FAIL [L%d]: %s\n", line, what);
-    }
-}
-
-void check_strict_defect(bool strict_mode, const char *id, bool defect_reproduced,
-                         bool evidence_ok)
-{
-    if (!evidence_ok)
-    {
-        ++g_checks;
-        ++g_failures;
-        std::printf("FAIL [%s]: baseline evidence/anchor check failed\n", id);
-        return;
-    }
-
-    if (strict_mode)
-    {
-        ++g_checks;
-        if (defect_reproduced)
-        {
-            ++g_failures;
-            ++g_strict_defect_failures;
-            std::printf("[STRICT_FAIL] %s\n", id);
-        }
-        else
-        {
-            std::printf("[STRICT_PASS] %s\n", id);
-        }
-        return;
-    }
-
-    ++g_checks;
-    if (defect_reproduced)
-    {
-        std::printf("[BASELINE_DEFECT] %s reproduced\n", id);
-    }
-    else
-    {
-        ++g_failures;
-        std::printf("FAIL [%s]: expected baseline defect was not reproduced\n", id);
     }
 }
 
@@ -620,10 +580,71 @@ void test_ce_h4_2(const std::string &dlssg_src, bool /*strict_mode*/)
         om_brace_ok ? 1 : 0, om_inv_before_ret ? 1 : 0);
 }
 
+// 归一化 ASCII 空白（合并连续空白为单空格并去除首尾），用于剥注释后的源码绑定断言。
+std::string normalize_ascii_ws(const std::string &src)
+{
+    std::string out;
+    out.reserve(src.size());
+    bool prev_ws = true;
+    for (char ch : src)
+    {
+        const bool is_ws = (ch == ' ' || ch == '\t' || ch == '\r' ||
+                            ch == '\n' || ch == '\v' || ch == '\f');
+        if (is_ws)
+        {
+            if (!prev_ws)
+            {
+                out.push_back(' ');
+                prev_ws = true;
+            }
+            continue;
+        }
+        out.push_back(ch);
+        prev_ws = false;
+    }
+    if (!out.empty() && out.back() == ' ')
+        out.pop_back();
+    return out;
+}
+
+// 解析函数调用从 open_paren 开始的平衡实参列表（顶层逗号分隔），避免嵌套调用干扰。
+bool extract_call_args(const std::string &code, std::size_t open_paren,
+                       std::vector<std::string> &out_args)
+{
+    out_args.clear();
+    if (open_paren >= code.size() || code[open_paren] != '(')
+        return false;
+    int paren_depth = 0;
+    std::size_t arg_start = open_paren + 1u;
+    for (std::size_t i = open_paren; i < code.size(); ++i)
+    {
+        const char ch = code[i];
+        if (ch == '(')
+        {
+            ++paren_depth;
+        }
+        else if (ch == ')')
+        {
+            --paren_depth;
+            if (paren_depth == 0)
+            {
+                out_args.push_back(normalize_ascii_ws(code.substr(arg_start, i - arg_start)));
+                return true;
+            }
+        }
+        else if (ch == ',' && paren_depth == 1)
+        {
+            out_args.push_back(normalize_ascii_ws(code.substr(arg_start, i - arg_start)));
+            arg_start = i + 1u;
+        }
+    }
+    return false;
+}
+
 // ============================================================================
-// CE-H4-3（同尺寸换相机不触发 FG reset）
+// CE-H4-3（同尺寸换相机触发 FG 单帧 reset — 已修复，CO-H4-3-CAMID-RESET-01）
 // ============================================================================
-void test_ce_h4_3(bool strict_mode)
+void test_ce_h4_3(const std::string &dlssg_src)
 {
     // 真实 Unity OpenGL 列主序 w2c（左手系 camera fwd = -row2，满足 fwd x right = +up）。
     ngx_dlssg::CameraPoseInput pose1 {};
@@ -639,7 +660,7 @@ void test_ce_h4_3(bool strict_mode)
     pose1.near_z = 0.1f;
     pose1.far_z = 1000.0f;
 
-    // 第二帧切换到另一台同参数合法正交相机（绕 Y 旋转 90 度并平移，camera_id = 2）：
+    // 第二帧切换到另一台同参数透视相机配正交旋转矩阵（绕 Y 旋转 90 度并平移，camera_id = 2）：
     // right=(0,0,-1), up=(0,1,0), fwd=(1,0,0) => row2=(-1,0,0)，满足 fwd x right = +up。
     ngx_dlssg::CameraPoseInput pose2 = pose1;
     pose2.camera_id = 2u;
@@ -654,29 +675,98 @@ void test_ce_h4_3(bool strict_mode)
     ngx_dlssg::CameraBasis cam2 {};
     const bool decode_ok = ngx_dlssg::decode_unity_camera_basis(pose1, cam1) &&
                            ngx_dlssg::decode_unity_camera_basis(pose2, cam2);
+    CHECK(decode_ok);
 
-    const ngx_dlssg::CameraMatricesResult cm =
-        ngx_dlssg::compute_camera_matrices(cam2, &cam1, false);
-
+    // 3 帧序列：首帧 FirstFrame -> 换 camera_id 触发单帧 CameraSwitch 且无跨相机重投影
+    //          -> 同 camera_id 稳态恢复 reset=false 且 has_prev_reprojection=true。
     ngx_dlssg::TemporalResetTracker tracker {};
+    ngx_dlssg::CameraHistoryTracker cam_hist {};
     const ngx_dlssg::TemporalResetKey same_key {
         2560u, 1440u, 3840u, 2160u, 3840u, 2160u, 24u
     };
-    const ngx_dlssg::TemporalResetDecision dec1 = tracker.evaluate(same_key, false);
+
+    const bool sw1 = cam_hist.switched_from_prev(cam1);
+    const ngx_dlssg::TemporalResetDecision dec1 = tracker.evaluate(same_key, false, sw1);
+    const ngx_dlssg::CameraMatricesResult cm1 =
+        ngx_dlssg::compute_camera_matrices(cam1, nullptr, dec1.reset);
     const bool committed1 = tracker.commit_submitted_if_epoch(same_key, dec1.epoch);
-    const ngx_dlssg::TemporalResetDecision dec2 = tracker.evaluate(same_key, false);
+    const bool cam_committed1 =
+        cam_hist.commit_if_epoch(cam1, dec1.epoch, tracker.current_epoch());
+    CHECK(!sw1);
+    CHECK(dec1.reset && dec1.reason == ngx_dlssg::TemporalResetReason::FirstFrame);
+    CHECK(cm1.valid && !cm1.has_prev_reprojection);
+    CHECK(committed1 && cam_committed1);
 
-    const bool evidence_ok = decode_ok && cm.valid && dec1.reset && committed1 &&
-                             is_identity_4x4(cm.clip_to_prev_clip) &&
-                             is_identity_4x4(cm.prev_clip_to_clip);
-    const bool defect_reproduced = (!cm.has_prev_reprojection) && (!dec2.reset);
+    const bool sw2 = cam_hist.switched_from_prev(cam2);
+    const ngx_dlssg::TemporalResetDecision dec2 = tracker.evaluate(same_key, false, sw2);
+    const ngx_dlssg::CameraMatricesResult cm2 =
+        ngx_dlssg::compute_camera_matrices(cam2, &cam_hist.prev, dec2.reset);
+    const bool committed2 = tracker.commit_submitted_if_epoch(same_key, dec2.epoch);
+    const bool cam_committed2 =
+        cam_hist.commit_if_epoch(cam2, dec2.epoch, tracker.current_epoch());
+    CHECK(sw2);
+    CHECK(dec2.reset && dec2.reason == ngx_dlssg::TemporalResetReason::CameraSwitch);
+    CHECK(cm2.valid && !cm2.has_prev_reprojection &&
+          is_identity_4x4(cm2.clip_to_prev_clip) &&
+          is_identity_4x4(cm2.prev_clip_to_clip));
+    CHECK(committed2 && cam_committed2);
 
-    std::printf("  [CE-H4-3] decode=%d has_prev_reproj=%d id_c2p=%d dec2_reset=%d reason=%s\n",
-                decode_ok ? 1 : 0, cm.has_prev_reprojection ? 1 : 0,
-                is_identity_4x4(cm.clip_to_prev_clip) ? 1 : 0,
-                dec2.reset ? 1 : 0, ngx_dlssg::temporal_reset_reason_name(dec2.reason));
+    const bool sw3 = cam_hist.switched_from_prev(cam2);
+    const ngx_dlssg::TemporalResetDecision dec3 = tracker.evaluate(same_key, false, sw3);
+    const ngx_dlssg::CameraMatricesResult cm3 =
+        ngx_dlssg::compute_camera_matrices(cam2, &cam_hist.prev, dec3.reset);
+    CHECK(!sw3);
+    CHECK(!dec3.reset && dec3.reason == ngx_dlssg::TemporalResetReason::None);
+    CHECK(cm3.valid && cm3.has_prev_reprojection);
 
-    check_strict_defect(strict_mode, "CE-H4-3", defect_reproduced, evidence_ok);
+    // 无效相机与 camera_id == 0 不误触 reset。
+    ngx_dlssg::CameraBasis cam_invalid = cam1;
+    cam_invalid.valid = false;
+    ngx_dlssg::CameraBasis cam_zero_id = cam1;
+    cam_zero_id.camera_id = 0u;
+    const bool invalid_no_reset = !cam_hist.switched_from_prev(cam_invalid) &&
+                                  !tracker.evaluate(same_key, false,
+                                                    cam_hist.switched_from_prev(cam_invalid)).reset;
+    const bool zero_id_no_reset = !cam_hist.switched_from_prev(cam_zero_id) &&
+                                  !tracker.evaluate(same_key, false,
+                                                    cam_hist.switched_from_prev(cam_zero_id)).reset;
+    CHECK(invalid_no_reset);
+    CHECK(zero_id_no_reset);
+
+    // 剥注释后的 on_upscale_submit 函数体只读源码绑定校验（防松散子串匹配假绿）。
+    std::string submit_body;
+    const bool submit_ok_fn = extract_function_body(
+        dlssg_src, "void on_upscale_submit(const void *input, void *context", submit_body);
+    const std::string submit_norm =
+        submit_ok_fn ? normalize_ascii_ws(strip_line_comments(submit_body)) : std::string();
+    const std::string sw_decl =
+        "const bool camera_switched = g_camera_history.switched_from_prev(cur_cam);";
+    const std::string eval_anchor = "g_temporal_reset.evaluate(";
+    const std::size_t sw_pos = submit_norm.find(sw_decl);
+    const std::size_t eval_pos = submit_norm.find(eval_anchor);
+    const bool sw_before_eval =
+        submit_ok_fn && sw_pos != std::string::npos && eval_pos != std::string::npos &&
+        sw_pos < eval_pos;
+    bool eval_arg3_ok = false;
+    if (eval_pos != std::string::npos)
+    {
+        std::vector<std::string> args;
+        const std::size_t open_paren = eval_pos + eval_anchor.size() - 1u;
+        if (extract_call_args(submit_norm, open_paren, args) && args.size() >= 3u)
+            eval_arg3_ok = (args[2] == "camera_switched");
+    }
+    CHECK(submit_ok_fn);
+    CHECK(sw_before_eval);
+    CHECK(eval_arg3_ok);
+
+    std::printf(
+        "  [CE-H4-3] decode=%d dec2_reset=%d reason=%s dec3_reset=%d dec3_reproj=%d "
+        "invalid_no_reset=%d zero_no_reset=%d sw_before_eval=%d arg3_ok=%d\n",
+        decode_ok ? 1 : 0, dec2.reset ? 1 : 0,
+        ngx_dlssg::temporal_reset_reason_name(dec2.reason),
+        dec3.reset ? 1 : 0, cm3.has_prev_reprojection ? 1 : 0,
+        invalid_no_reset ? 1 : 0, zero_id_no_reset ? 1 : 0,
+        sw_before_eval ? 1 : 0, eval_arg3_ok ? 1 : 0);
 }
 
 // ============================================================================
@@ -1253,7 +1343,7 @@ int main(int argc, char **argv)
 
     test_ce_h4_1(proxy_src, dlssg_src, strict_mode);
     test_ce_h4_2(dlssg_src, strict_mode);
-    test_ce_h4_3(strict_mode);
+    test_ce_h4_3(dlssg_src);
     test_ce_h4_4(dlssg_src);
 
     if (strict_mode)

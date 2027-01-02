@@ -2482,6 +2482,8 @@ void test_temporal_reset_tracker()
                       "dims_or_fmt") == 0);
     CHECK(std::strcmp(temporal_reset_reason_name(TemporalResetReason::UirSwitch),
                       "uir_switch") == 0);
+    CHECK(std::strcmp(temporal_reset_reason_name(TemporalResetReason::CameraSwitch),
+                      "camera_switch") == 0);
 
     const TemporalResetKey base {1280u, 720u, 1920u, 1080u, 1920u, 1080u, 28u};
     const TemporalResetKey alt {1600u, 900u, 1920u, 1080u, 1920u, 1080u, 28u};
@@ -2677,6 +2679,92 @@ void test_temporal_reset_tracker()
         const TemporalResetDecision d = tr.evaluate(base, false);
         CHECK(d.reset);
         CHECK(d.reason == TemporalResetReason::FirstFrame);
+    }
+
+    // 2027-01-02（CO-H4-3-CAMID-RESET-01）：CameraSwitch 单帧触发、优先级与 switched_from_prev 边界。
+    {
+        TemporalResetTracker tr {};
+        // FirstFrame 优先于 CameraSwitch。
+        const TemporalResetDecision ff = tr.evaluate(base, false, true);
+        CHECK(ff.reset);
+        CHECK(ff.reason == TemporalResetReason::FirstFrame);
+        CHECK(tr.commit_submitted_if_epoch(base, ff.epoch));
+
+        // 稳态同 key 下 camera_switched 触发单帧 CameraSwitch，下一帧自动恢复 None。
+        const TemporalResetDecision cs = tr.evaluate(base, false, true);
+        CHECK(cs.reset);
+        CHECK(cs.reason == TemporalResetReason::CameraSwitch);
+        CHECK(cs.epoch == tr.current_epoch());
+        CHECK(tr.commit_submitted_if_epoch(base, cs.epoch));
+        const TemporalResetDecision steady = tr.evaluate(base, false, false);
+        CHECK(!steady.reset);
+        CHECK(steady.reason == TemporalResetReason::None);
+
+        // Game > CameraSwitch。
+        const TemporalResetDecision g_over = tr.evaluate(base, true, true);
+        CHECK(g_over.reset);
+        CHECK(g_over.reason == TemporalResetReason::Game);
+        CHECK(tr.commit_submitted_if_epoch(base, g_over.epoch));
+
+        // Discontinuity > CameraSwitch。
+        tr.mark_discontinuity();
+        const TemporalResetDecision disc_over = tr.evaluate(base, false, true);
+        CHECK(disc_over.reset);
+        CHECK(disc_over.reason == TemporalResetReason::Discontinuity);
+        CHECK(tr.commit_submitted_if_epoch(base, disc_over.epoch));
+
+        // DimsOrFmt > CameraSwitch。
+        const TemporalResetDecision dim_over = tr.evaluate(alt, false, true);
+        CHECK(dim_over.reset);
+        CHECK(dim_over.reason == TemporalResetReason::DimsOrFmt);
+        CHECK(tr.commit_submitted_if_epoch(alt, dim_over.epoch));
+
+        // UirSwitch > CameraSwitch。
+        CHECK(tr.note_3d_uir_if_epoch(false, tr.current_epoch()));
+        CHECK(tr.note_3d_uir_if_epoch(true, tr.current_epoch()));
+        const TemporalResetDecision uir_over = tr.evaluate(alt, false, true);
+        CHECK(uir_over.reset);
+        CHECK(uir_over.reason == TemporalResetReason::UirSwitch);
+        CHECK(tr.commit_submitted_if_epoch(alt, uir_over.epoch));
+        CHECK(!tr.evaluate(alt, false, false).reset);
+    }
+
+    {
+        ngx_dlssg::CameraBasis c1 {};
+        c1.valid = true;
+        c1.camera_id = 101u;
+        ngx_dlssg::CameraBasis c2 = c1;
+        c2.camera_id = 202u;
+        ngx_dlssg::CameraBasis c_invalid = c2;
+        c_invalid.valid = false;
+        ngx_dlssg::CameraBasis c_zero_id = c2;
+        c_zero_id.camera_id = 0u;
+
+        ngx_dlssg::CameraHistoryTracker ht {};
+        // !has_prev。
+        CHECK(!ht.switched_from_prev(c1));
+        CHECK(!ht.switched_from_prev(c2));
+
+        // prev 无效或 camera_id == 0 不误触。
+        ht.has_prev = true;
+        ht.prev = c_invalid;
+        CHECK(!ht.switched_from_prev(c2));
+        ht.prev = c_zero_id;
+        CHECK(!ht.switched_from_prev(c2));
+
+        // 提交 c1 后：自身/无效/0 返回 false；不同非零有效 camera_id 返回 true。
+        CHECK(ht.commit_if_epoch(c1, 1u, 1u));
+        CHECK(!ht.switched_from_prev(c1));
+        CHECK(!ht.switched_from_prev(c_invalid));
+        CHECK(!ht.switched_from_prev(c_zero_id));
+        CHECK(ht.switched_from_prev(c2));
+
+        // 提交 c2 后恢复 false；clear 后返回 false。
+        CHECK(ht.commit_if_epoch(c2, 1u, 1u));
+        CHECK(!ht.switched_from_prev(c2));
+        CHECK(ht.switched_from_prev(c1));
+        ht.clear();
+        CHECK(!ht.switched_from_prev(c1));
     }
 }
 

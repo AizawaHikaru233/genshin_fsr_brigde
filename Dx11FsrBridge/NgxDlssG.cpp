@@ -9340,7 +9340,11 @@ void on_upscale_submit(const void *input, void *context) noexcept
                 const std::uint32_t sc_h = g_swapchain_desc.height;
                 reset_key = TemporalResetKey { snap_rw, snap_rh, snap_dw, snap_dh,
                                                sc_w, sc_h, sc_fmt };
-                reset_dec = g_temporal_reset.evaluate(reset_key, fi != nullptr ? fi->reset : false);
+                // 2027-01-02（CO-H4-3-CAMID-RESET-01）：同尺寸切镜时按 camera_id 跳变补发单帧
+                // reset，与 compute_camera_matrices 及 FfxBackend fg_cam_switched 保持同一判据。
+                const bool camera_switched = g_camera_history.switched_from_prev(cur_cam);
+                reset_dec = g_temporal_reset.evaluate(reset_key, fi != nullptr ? fi->reset : false,
+                                                      camera_switched);
                 has_prev_cam = g_camera_history.has_prev;
                 if (has_prev_cam)
                     prev_cam_copy = g_camera_history.prev;
