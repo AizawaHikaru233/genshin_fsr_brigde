@@ -63,6 +63,7 @@
 #include "NameplateProbe.h"
 #include "ResearchCapture.h"
 #include "ResearchFrameTrace.h"
+#include "ResearchShaderDump.h"
 #endif
 #include "BridgeLogger.h"
 #include "PerfProbe.h"
@@ -13166,6 +13167,13 @@ HRESULT STDMETHODCALLTYPE hooked_create_pixel_shader(ID3D11Device *device, const
             // （命中 4 个预 pass 哈希即登记，同址换非预 pass 时立即清除防误判）。
             fb_family_takeover::note_pixel_shader_created(key, bytecode_hash);
         }
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+        research_shader_dump::maybe_dump_once(
+            "ps",
+            bytecode_hash,
+            shader_bytecode,
+            static_cast<std::size_t>(bytecode_length));
+#endif
     }
     return hr;
 }
@@ -13299,18 +13307,32 @@ HRESULT STDMETHODCALLTYPE hooked_create_compute_shader(ID3D11Device *device, con
             if (bytecode_hash != 0)
                 g_compute_shader_info_by_hash[bytecode_hash] = info;
         }
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+        research_shader_dump::maybe_dump_once(
+            "cs",
+            bytecode_hash,
+            shader_bytecode,
+            static_cast<std::size_t>(bytecode_length));
+#endif
 #elif defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-        if (research_capture::wants_frame_trace_hooks())
+        if (research_capture::wants_frame_trace_hooks() || research_shader_dump::wants_cs_hook())
         {
             const std::uint64_t bytecode_hash = shader_bytecode != nullptr && bytecode_length != 0
                 ? fnv1a64(shader_bytecode, static_cast<std::size_t>(bytecode_length))
                 : 0;
             const auto key = reinterpret_cast<std::uint64_t>(*compute_shader);
-            std::lock_guard lock(g_shader_info_mutex);
-            if (bytecode_hash != 0)
-                g_compute_shader_info[key] = { bytecode_hash, static_cast<std::size_t>(bytecode_length) };
-            else
-                g_compute_shader_info.erase(key);
+            {
+                std::lock_guard lock(g_shader_info_mutex);
+                if (bytecode_hash != 0)
+                    g_compute_shader_info[key] = { bytecode_hash, static_cast<std::size_t>(bytecode_length) };
+                else
+                    g_compute_shader_info.erase(key);
+            }
+            research_shader_dump::maybe_dump_once(
+                "cs",
+                bytecode_hash,
+                shader_bytecode,
+                static_cast<std::size_t>(bytecode_length));
         }
 #endif
     }
@@ -13506,7 +13528,7 @@ void install_device_hooks(ID3D11Device *device)
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
     patches.emplace_back(k_idx_device_create_compute_shader, reinterpret_cast<void *>(&hooked_create_compute_shader));
 #elif defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
-    if (research_capture::wants_frame_trace_hooks())
+    if (research_capture::wants_frame_trace_hooks() || research_shader_dump::wants_cs_hook())
         patches.emplace_back(k_idx_device_create_compute_shader, reinterpret_cast<void *>(&hooked_create_compute_shader));
 #endif
     clone_and_patch_vtable(device, k_device_vtable_size, patches, "device");
@@ -15604,6 +15626,29 @@ void initialize()
             }
         }
 #endif
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+        {
+            const research_shader_dump::ArmResult rsd_arm =
+                research_shader_dump::arm_from_sidecar(g_module_dir / L"ResearchShaderDump.ini");
+            if (rsd_arm.armed)
+            {
+                LOG_INFO(blog::cat::probe,
+                    "research_shader_dump armed=1 hashes=" +
+                        std::to_string(rsd_arm.hash_count) +
+                        " output_dir=" + wide_path_to_utf8(rsd_arm.output_dir));
+            }
+            else if (rsd_arm.reason != "sidecar_missing" && rsd_arm.reason != "disabled")
+            {
+                LOG_WARN(blog::cat::probe,
+                    "research_shader_dump arm_rejected reason=" + rsd_arm.reason);
+            }
+            else
+            {
+                LOG_INFO(blog::cat::probe,
+                    "research_shader_dump armed=0 reason=" + rsd_arm.reason);
+            }
+        }
+#endif
         // 后端选择状态行（SDS §3.13.2 第 2 条）：在 logger 起来 + 告警回放之后，
         // 按已生效的 ffx::backend() **恰输出一条**，两种模式都可取证。
         // 走 blog::cat::config 并在日志器初始化之后，故不依赖 NGX 编译开关或 ensure_init。
@@ -16032,6 +16077,7 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
             // 2027-01-01（CO-RESEARCH-01 M1）：DLL_PROCESS_DETACH 仅原子停机+Detach COM，不 join/不取锁/不晚调 Release。
             research_capture::detach_on_process_exit();
+            research_shader_dump::mark_detached();
 #endif
         }
         else
@@ -16057,6 +16103,7 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
             volumetric_cloud_unlock::uninstall();
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
             research_capture::detach_on_process_exit();
+            research_shader_dump::mark_detached();
 #endif
             // 无锁原子交换 + 校验后 memcpy 还原，满足 loader-lock 纪律。
             uninstall_render_scale_cap_unlock();

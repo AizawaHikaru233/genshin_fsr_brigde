@@ -208,6 +208,8 @@ if(DX11FSRBRIDGE_DIAGNOSTICS_ON)
     target_sources(Dx11FsrBridge PRIVATE NameplateProbe.cpp)
     # 2027-01-01（CO-RESEARCH-01 M1）：原始输入边界只读诊断探针（仅诊断构型；默认关闭）。
     target_sources(Dx11FsrBridge PRIVATE ResearchCapture.cpp ResearchFrameTrace.cpp)
+    # 2027-01-02（Issue #58）：最小仅诊断 Shader Dump 探针（仅诊断构型；默认关闭）。
+    target_sources(Dx11FsrBridge PRIVATE ResearchShaderDump.cpp)
 endif()
 
 # 侧车 trace 探针：**只在显式打开时**进源列表并定义宏（默认 OFF ⇒ 一行都不编译）。
@@ -919,6 +921,16 @@ if(DX11FSRBRIDGE_BUILD_TESTS)
         target_include_directories(ResearchFrameTraceTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
         target_link_libraries(ResearchFrameTraceTest PRIVATE d3d11 d3d12 dxgi d3dcompiler)
         add_test(NAME ResearchFrameTraceTest COMMAND ResearchFrameTraceTest)
+
+        # 2027-01-02（Issue #58）：最小仅诊断 Shader Dump 探针单元测试（仅诊断构型）。
+        add_executable(ResearchShaderDumpTest
+            ResearchShaderDumpTest.cpp
+            ResearchShaderDump.cpp
+        )
+        fsrbridge_configure_test(ResearchShaderDumpTest)
+        target_compile_definitions(ResearchShaderDumpTest PRIVATE DX11FSRBRIDGE_ENABLE_DIAGNOSTICS=1 RESEARCH_SHADER_DUMP_TEST=1)
+        target_include_directories(ResearchShaderDumpTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        add_test(NAME ResearchShaderDumpTest COMMAND ResearchShaderDumpTest)
     else()
         message(STATUS "Dx11FsrBridge: 跳过诊断专用 test target "
             "(PerfProbeTest / FbInputDumpTest) —— 发布构建不编译诊断代码")
