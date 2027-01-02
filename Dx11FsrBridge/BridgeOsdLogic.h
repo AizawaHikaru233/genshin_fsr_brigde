@@ -518,6 +518,7 @@ struct EditableConfig
     bool xefg_clean_ui = false;
     bool xefg_sharp = true;
     bool xefg_async_compute = true;
+    bool xefg_soft_low_latency = true; // 独立热开关：AMD 等无原生低延迟 XeFG 路径下启用纯软件低延迟（方案 2）
     bool fb_nameplate_split = true;
     bool fb_nameplate_hires = true;
     bool ffx_non_linear = false;
@@ -710,6 +711,7 @@ inline bool has_any_changes(const EditableConfig &saved, const EditableConfig &c
            saved.xefg_clean_ui != cur.xefg_clean_ui ||
            saved.xefg_sharp != cur.xefg_sharp ||
            saved.xefg_async_compute != cur.xefg_async_compute ||
+           saved.xefg_soft_low_latency != cur.xefg_soft_low_latency ||
            saved.ffx_frame_gen_hudless != cur.ffx_frame_gen_hudless ||
            saved.ffx_fg_direct_dispatch != cur.ffx_fg_direct_dispatch ||
            saved.fb_low_latency != cur.fb_low_latency ||
@@ -786,13 +788,21 @@ struct RuntimeSnapshot
     std::vector<ModelVersionOption> ngx_fg_options;
 };
 
-// 2027-01-02（AMD XeFG 禁用 Anti-Lag 2 限帧控件）：
-// 仅当 AMD 显卡（0x1002）且原生 XeFG 实际运行时返回 true；
-// 回落 FFX FG（fg_is_xefg=false）或非 AMD 显卡时返回 false，保留原有可调行为。
-inline constexpr bool antilag2_max_fps_disabled_by_amd_xefg(
+// 2027-01-02（AMD XeFG 方案 4 帧首软件低延迟限帧）：
+// 仅当 AMD 显卡（0x1002）且原生 XeFG 实际运行时返回 true，OSD 将限帧滑块切换为「软件限帧 (XeFG)」并保持可调；
+// 回落 FFX FG（fg_is_xefg=false）或非 AMD 显卡时返回 false，保留原有 Anti-Lag 2 限帧语义。
+inline constexpr bool xefg_uses_soft_max_fps(
     bool fg_is_xefg, std::uint32_t gpu_vendor_id) noexcept
 {
     return fg_is_xefg && gpu_vendor_id == 0x1002u;
+}
+
+// 2027-01-02（XeFG 软件低延迟热开关显隐）：
+// NVIDIA（0x10DE）在 XeFG 下默认使用原生 Reflex，隐藏该软件低延迟按钮以免误解；
+// AMD / Intel / 未探测厂商时显示。
+inline constexpr bool xefg_soft_low_latency_visible(std::uint32_t gpu_vendor_id) noexcept
+{
+    return gpu_vendor_id != 0x10DEu;
 }
 
 // FbFrameGenBackend 取值（与 Dx11FsrBridge.cpp 的 BackendPref 枚举一致；该枚举不对外暴露，故此处本地定义）。
@@ -965,6 +975,8 @@ inline std::vector<IniEdit> build_ini_edits(const EditableConfig &c,
         add(S, "XeFgSharp", c.xefg_sharp ? "1" : "0");
     if (baseline == nullptr || baseline->xefg_async_compute != c.xefg_async_compute)
         add(S, "XeFgAsyncCompute", c.xefg_async_compute ? "1" : "0");
+    if (baseline == nullptr || baseline->xefg_soft_low_latency != c.xefg_soft_low_latency)
+        add(S, "XeFgSoftLowLatency", c.xefg_soft_low_latency ? "1" : "0");
     if (baseline == nullptr || baseline->ffx_frame_gen_hudless != c.ffx_frame_gen_hudless)
         add(S, "FfxFrameGenHudless", c.ffx_frame_gen_hudless ? "1" : "0");
     if (baseline == nullptr || baseline->ffx_fg_direct_dispatch != c.ffx_fg_direct_dispatch)

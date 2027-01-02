@@ -5,6 +5,7 @@
 #include "XeFg/XeFgLowLatency.h"
 #include "XeFg/XeFgNgxParams.h"
 #include "XeFg/XeFgFourPace.h"
+#include "XeFg/XeFgSoftLowLatency.h"
 #include "BridgeOsdLogic.h"
 
 #include <cmath>
@@ -1128,6 +1129,190 @@ void test_xefg_low_latency_policy()
     }
 }
 
+void test_soft_low_latency_controller()
+{
+    using namespace xefg_native;
+
+    // 1) 模式决策全矩阵：原生低延迟激活时必须退让为 Off
+    for (int n = 0; n < 2; ++n)
+    {
+        for (int c = 0; c < 2; ++c)
+        {
+            for (int s = 0; s < 2; ++s)
+            {
+                for (std::uint32_t fps : { 0u, 174u })
+                {
+                    const SoftLlMode got = decide_soft_ll_mode(n != 0, c != 0, s != 0, fps);
+                    if (n != 0)
+                        CHECK(got == SoftLlMode::Off);
+                    else if (c != 0 && s != 0 && fps > 0u)
+                        CHECK(got == SoftLlMode::JitAndCap);
+                    else if (c != 0 && s != 0)
+                        CHECK(got == SoftLlMode::JitOnly);
+                    else if (fps > 0u)
+                        CHECK(got == SoftLlMode::CapOnly);
+                    else
+                        CHECK(got == SoftLlMode::Off);
+                }
+            }
+        }
+    }
+
+    // 2) 方案 2 闭环收敛：模拟 2x GPU-bound（T_base=10ms, T_cpu=3ms => S + W = 7ms）
+    {
+        SoftLowLatencyController ctl;
+        double now_us = 100000.0;
+        const double period_us = 10000.0;
+        const double cpu_us = 3000.0;
+        double last_pw = 0.0;
+        for (int i = 0; i < 60; ++i)
+        {
+            const auto plan = ctl.plan_sleep(now_us, true, 0u, 2u);
+            CHECK(!plan.cap_dominant);
+            CHECK(plan.planned_sleep_us == plan.jit_sleep_us);
+            if (plan.jit_sleep_us > 0.0)
+                CHECK(plan.allow_idle_abort);
+            now_us += plan.planned_sleep_us;
+            ctl.on_sleep_complete(plan.planned_sleep_us, now_us, false);
+            now_us += cpu_us;
+            last_pw = std::max(0.0, period_us - plan.planned_sleep_us - cpu_us);
+            now_us += last_pw;
+            SoftLowLatencyController::FrameFeedback fb {};
+            fb.period_us = period_us;
+            fb.backpressure_us = last_pw;
+            fb.soft_ll_enabled = true;
+            ctl.on_frame_feedback(fb);
+        }
+        // 安全垫 800us，稳态应收敛在 sleep≈6200us、pw≈800us 且不退回 0
+        CHECK(std::fabs(ctl.current_sleep_us() - 6200.0) < 50.0);
+        CHECK(std::fabs(last_pw - 800.0) < 50.0);
+        CHECK(ctl.current_jitter_pad_us() == 0.0);
+
+        // 突发 CPU 尖刺（pw=0 + bubble）：快退并抬高 jitter_pad
+        const double before_spike = ctl.current_sleep_us();
+        SoftLowLatencyController::FrameFeedback spike {};
+        spike.period_us = period_us;
+        spike.backpressure_us = 0.0;
+        spike.bubble_detected = true;
+        spike.soft_ll_enabled = true;
+        ctl.on_frame_feedback(spike);
+        CHECK(ctl.current_sleep_us() <= before_spike - 1400.0);
+        CHECK(ctl.current_jitter_pad_us() >= 500.0);
+
+        // 切入 CPU-bound（持续 pw=0）：数帧内自动归零退让
+        for (int i = 0; i < 15; ++i)
+        {
+            SoftLowLatencyController::FrameFeedback cb {};
+            cb.period_us = period_us;
+            cb.backpressure_us = 0.0;
+            cb.soft_ll_enabled = true;
+            ctl.on_frame_feedback(cb);
+        }
+        CHECK(ctl.current_sleep_us() == 0.0);
+    }
+
+    // 3) 4x 低基帧（T_base=33.33ms, T_cpu=3.33ms）收敛到 ~28ms（安全垫 2ms）
+    {
+        SoftLowLatencyController ctl;
+        double now_us = 200000.0;
+        const double period_us = 33333.0;
+        const double cpu_us = 3333.0;
+        for (int i = 0; i < 120; ++i)
+        {
+            const auto plan = ctl.plan_sleep(now_us, true, 0u, 4u);
+            now_us += plan.planned_sleep_us;
+            ctl.on_sleep_complete(plan.planned_sleep_us, now_us, false);
+            const double pw = std::max(0.0, period_us - plan.planned_sleep_us - cpu_us);
+            now_us += cpu_us + pw;
+            SoftLowLatencyController::FrameFeedback fb {};
+            fb.period_us = period_us;
+            fb.backpressure_us = pw;
+            fb.soft_ll_enabled = true;
+            ctl.on_frame_feedback(fb);
+        }
+        CHECK(std::fabs(ctl.current_sleep_us() - 28000.0) < 100.0);
+        CHECK(std::fabs(ctl.current_margin_us() - 2000.0) < 10.0);
+    }
+
+    // 4) 队列空早醒中断：立即下修 m_sleep_us 并抬升 jitter_pad
+    {
+        SoftLowLatencyController ctl;
+        SoftLowLatencyController::FrameFeedback fb {};
+        fb.period_us = 10000.0;
+        fb.backpressure_us = 7000.0;
+        fb.soft_ll_enabled = true;
+        for (int i = 0; i < 10; ++i)
+            ctl.on_frame_feedback(fb);
+        CHECK(ctl.current_sleep_us() >= 4000.0);
+        const auto plan = ctl.plan_sleep(500000.0, true, 0u, 2u);
+        CHECK(plan.allow_idle_abort);
+        ctl.on_sleep_complete(1500.0, 501500.0, true);
+        CHECK(ctl.current_sleep_us() <= 1500.0 + 1e-6);
+        CHECK(ctl.current_jitter_pad_us() >= 250.0);
+    }
+
+    // 5) 方案 4 限帧换算与相位锁步进 + 与方案 2 协同（限帧主导时队列空不打断，也不虚抬 jitter_pad）
+    {
+        CHECK(std::fabs(SoftLowLatencyController::compute_cap_source_period_us(180u, 2u) - 11111.111) < 1.0);
+        CHECK(std::fabs(SoftLowLatencyController::compute_cap_source_period_us(180u, 3u) - 16666.667) < 1.0);
+        CHECK(std::fabs(SoftLowLatencyController::compute_cap_source_period_us(240u, 4u) - 16666.667) < 1.0);
+        CHECK(SoftLowLatencyController::compute_cap_source_period_us(0u, 2u) == 0.0);
+
+        SoftLowLatencyController ctl;
+        double now_us = 1000000.0;
+        // 2x 120 输出 FPS -> 16666.67us 源帧周期；首帧无历史锚点不额外多睡，先建立相位基准
+        const auto p0 = ctl.plan_sleep(now_us, true, 120u, 2u);
+        CHECK(p0.cap_sleep_us == 0.0 && p0.planned_sleep_us == 0.0);
+        now_us = p0.target_us;
+        ctl.on_sleep_complete(0.0, now_us, false);
+
+        const double t_anchor = now_us;
+        now_us += 8000.0; // GPU 轻载，pw=0
+        SoftLowLatencyController::FrameFeedback fb {};
+        fb.period_us = 16666.67;
+        fb.backpressure_us = 0.0;
+        fb.bubble_detected = false;
+        fb.soft_ll_enabled = true;
+        ctl.on_frame_feedback(fb);
+        CHECK(ctl.current_jitter_pad_us() == 0.0);
+
+        const auto p1 = ctl.plan_sleep(now_us, true, 120u, 2u);
+        CHECK(p1.cap_dominant && !p1.allow_idle_abort);
+        CHECK(std::fabs((p1.target_us - t_anchor) - 16666.667) < 1.0);
+        ctl.on_sleep_complete(p1.planned_sleep_us, p1.target_us, false);
+
+        // 限帧主导状态下即使下一帧出现 bubble_detected 也不虚抬 jitter_pad
+        SoftLowLatencyController::FrameFeedback fb_cap {};
+        fb_cap.period_us = 16666.67;
+        fb_cap.backpressure_us = 0.0;
+        fb_cap.bubble_detected = true;
+        fb_cap.soft_ll_enabled = true;
+        ctl.on_frame_feedback(fb_cap);
+        CHECK(ctl.current_jitter_pad_us() == 0.0);
+
+        // 热关闭方案 2 但保留方案 4 限帧：cap 相位不受影响
+        SoftLowLatencyController::FrameFeedback off_fb {};
+        off_fb.period_us = 16666.67;
+        off_fb.backpressure_us = 0.0;
+        off_fb.soft_ll_enabled = false;
+        ctl.on_frame_feedback(off_fb);
+        const auto p2 = ctl.plan_sleep(p1.target_us + 8000.0, false, 120u, 2u);
+        CHECK(p2.cap_dominant && std::fabs((p2.target_us - p1.target_us) - 16666.667) < 1.0);
+        ctl.on_sleep_complete(p2.planned_sleep_us, p2.target_us, false);
+
+        // P0 回归防护：重载场景源帧耗时 > 1.5x cap_period 时（如 2x@240 cap=8.33ms，实际耗时 14ms）绝不补睡腰斩帧率
+        SoftLowLatencyController heavy;
+        double ht = 2000000.0;
+        for (int i = 0; i < 10; ++i)
+        {
+            const auto hp = heavy.plan_sleep(ht, false, 240u, 2u);
+            CHECK(hp.cap_sleep_us == 0.0 && hp.planned_sleep_us == 0.0);
+            heavy.on_sleep_complete(0.0, ht, false);
+            ht += 14000.0; // > 1.5 * 8333us
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -1143,6 +1328,7 @@ int main()
     test_first_generated_gate();
     test_low_latency_abi_layout();
     test_xefg_low_latency_policy();
+    test_soft_low_latency_controller();
     test_osd_logic_xefg_integration();
     test_input_bank_tracker();
     if (g_failures > 0)

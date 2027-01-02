@@ -460,7 +460,7 @@ bool upload_font_atlas_locked(ID3D11Device *device, float scale)
         "预设覆盖渲染重组标准质量轻量高性能开销通过为"
         "异步计算队列原版目标动态锐化最高兼容稳定探测回退显刷率"
         "减轻区域重影画面清晰且佳取消勾选将显式混合"
-        "™使在板跳以免冲突此");
+        "™使在板跳以免冲突此软件首转移背压待降低实时采终出触发");
     builder.BuildRanges(&ranges);
 
     wchar_t win_dir[MAX_PATH] {};
@@ -1372,6 +1372,12 @@ void draw_single_page_body()
         ImGui::Checkbox(tr("锐化 (重启)", "Sharp (Restart)"), &g_cfg.xefg_sharp);
         help_tooltip("开启 Sharp blend 混合（默认开启，画面更清晰且性能更佳；取消勾选将显式关闭，需保存重启）。",
                      "Enable Sharp blend (on by default for clarity and performance; uncheck to force off, restart required).");
+        if (bridge_osd_logic::xefg_soft_low_latency_visible(g_rt.gpu_vendor_id))
+        {
+            ImGui::Checkbox(tr("软件低延迟", "Soft Low Latency"), &g_cfg.xefg_soft_low_latency);
+            help_tooltip("AMD 等无原生驱动低延迟的 XeFG 路径下，在帧首转移背压等待以降低输入延迟（需 FbLowLatency 开启，点「应用」实时生效）。",
+                         "Transfers backpressure wait to frame-start sleep on XeFG GPUs without native low-latency (e.g. AMD; requires FbLowLatency on, live on Apply).");
+        }
     }
 
     // 2026-12-28（显示条件改用纯函数）：原版 `is_ngx || fg_is_streamline` 在超分为 FFX 且 DLSS-G
@@ -1691,25 +1697,23 @@ void draw_single_page_body()
 
     // 2026-12-28：Anti-Lag 2 限帧作用于 FFX 交换链整体（超分为 FFX 时即便帧生成走 DLSS-G 也要能调），
     // 故按「超分为 FFX 或帧生成后端为 FFX FG」显示；仍在 opti_takeover 禁用区间内。
-    // 2027-01-02：AMD 显卡实际运行 XeFG 时已跳过内置 Anti-Lag 2，禁用滑块并悬停提示原因；回落 FFX 后恢复可调。
-    if (is_native || fg_backend_native)
+    // 2027-01-02：AMD 显卡运行 XeFG 时跳过内置 Anti-Lag 2，改为帧首软件低延迟限帧（方案 4，按最终输出帧率），
+    // 保持可调并动态更新控件标题与提示；回落 FFX 后恢复 Anti-Lag 2 限帧语义。
+    const bool use_xefg_soft_cap =
+        bridge_osd_logic::xefg_uses_soft_max_fps(g_rt.fg_is_xefg, g_rt.gpu_vendor_id);
+    if (is_native || fg_backend_native || use_xefg_soft_cap)
     {
-        const bool al2_disabled_xefg =
-            bridge_osd_logic::antilag2_max_fps_disabled_by_amd_xefg(
-                g_rt.fg_is_xefg, g_rt.gpu_vendor_id);
-        if (al2_disabled_xefg)
-            ImGui::BeginDisabled(true);
         ImGui::SetNextItemWidth(combo_w);
-        ImGui::SliderInt(tr("Anti-Lag 2 限帧", "Anti-Lag 2 Max FPS"),
+        ImGui::SliderInt(use_xefg_soft_cap
+                             ? tr("软件限帧 (XeFG)", "Soft Max FPS (XeFG)")
+                             : tr("Anti-Lag 2 限帧", "Anti-Lag 2 Max FPS"),
                          &g_cfg.ffx_antilag2_max_fps, 0, 360,
                          g_cfg.ffx_antilag2_max_fps == 0 ? tr("不限 (0)", "Off (0)") : "%d FPS");
-        if (al2_disabled_xefg)
+        if (use_xefg_soft_cap)
         {
-            ImGui::EndDisabled();
             help_tooltip(
-                "AMD 显卡运行 XeFG 时已跳过内置 Anti-Lag 2 以避免帧节拍冲突，此限帧项当前不生效。",
-                "Built-in Anti-Lag 2 is skipped on AMD GPUs while XeFG is active to avoid frame-pacing conflicts; this FPS cap is inactive.",
-                true);
+                "AMD 显卡运行 XeFG 时采用帧首软件低延迟限帧（按最终输出帧率，0=不限，点「应用」实时生效），不触发驱动 Anti-Lag 冲突。",
+                "Uses frame-start soft low-latency FPS cap (final output FPS, 0=unlimited, live on Apply) on AMD XeFG without triggering driver Anti-Lag conflicts.");
         }
     }
 

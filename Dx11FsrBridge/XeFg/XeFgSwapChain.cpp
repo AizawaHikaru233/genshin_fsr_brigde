@@ -164,11 +164,7 @@ double get_qpc_freq_us() noexcept
 #define XEFG_LOG_ERR(fmt, ...)  do { if (m_shared) xefg_logf(m_shared->log_fn, 1, fmt, ##__VA_ARGS__); } while (0)
 #define XEFG_LOG_WARN(fmt, ...) do { if (m_shared) xefg_logf(m_shared->log_fn, 2, fmt, ##__VA_ARGS__); } while (0)
 #define XEFG_LOG_INFO(fmt, ...) do { if (m_shared) xefg_logf(m_shared->log_fn, 3, fmt, ##__VA_ARGS__); } while (0)
-#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
-#define XEFG_LOG_DBG(fmt, ...)  do {} while (0)
-#else
 #define XEFG_LOG_DBG(fmt, ...)  do { if (m_shared) xefg_logf(m_shared->log_fn, 4, fmt, ##__VA_ARGS__); } while (0)
-#endif
 
 double XeFgSwapChainProxy::NowUs()
 {
@@ -294,6 +290,7 @@ XeFgSwapChainProxy::XeFgSwapChainProxy(
         m_real_swapchain->AddRef();
         m_real_swapchain->QueryInterface(IID_PPV_ARGS(&m_real_swapchain4));
         m_real_swapchain->GetDesc1(&m_desc);
+        (void)m_real_swapchain->GetHwnd(&m_hwnd);
         m_width = m_desc.Width;
         m_height = m_desc.Height;
         m_format = strip_srgb(m_desc.Format);
@@ -352,6 +349,8 @@ XeFgSwapChainProxy::~XeFgSwapChainProxy()
         m_worker_drain_atomic.store(true, std::memory_order_release);
         if (m_pkt_wake_event)
             SetEvent(m_pkt_wake_event);
+        if (m_soft_ll_wake_event)
+            SetEvent(m_soft_ll_wake_event);
         if (m_shared)
             m_shared->live_proxy_count.fetch_sub(1u, std::memory_order_acq_rel);
         return;
@@ -366,7 +365,18 @@ XeFgSwapChainProxy::~XeFgSwapChainProxy()
         m_worker_handle = nullptr;
         m_worker_thread_id = 0u;
     }
-    ShutdownAndDrain();
+    const bool clean_drain = ShutdownAndDrain();
+    if (!clean_drain)
+    {
+        XEFG_LOG_WARN("xefg swapchain_proxy drain/gpu_idle incomplete; skipping unsafe D3D12 teardown");
+        if (m_pace_timer) { CancelWaitableTimer(m_pace_timer); CloseHandle(m_pace_timer); m_pace_timer = nullptr; }
+        if (m_soft_ll_timer) { CancelWaitableTimer(m_soft_ll_timer); CloseHandle(m_soft_ll_timer); m_soft_ll_timer = nullptr; }
+        if (m_pkt_wake_event) { CloseHandle(m_pkt_wake_event); m_pkt_wake_event = nullptr; }
+        if (m_soft_ll_wake_event) { CloseHandle(m_soft_ll_wake_event); m_soft_ll_wake_event = nullptr; }
+        if (m_shared)
+            m_shared->live_proxy_count.fetch_sub(1u, std::memory_order_acq_rel);
+        return;
+    }
 
     {
         std::lock_guard<std::mutex> elk(m_eval_mtx);
@@ -395,7 +405,9 @@ XeFgSwapChainProxy::~XeFgSwapChainProxy()
     if (m_present_fence_event) { CloseHandle(m_present_fence_event); m_present_fence_event = nullptr; }
     if (m_main_present_fence_event) { CloseHandle(m_main_present_fence_event); m_main_present_fence_event = nullptr; }
     if (m_pkt_wake_event) { CloseHandle(m_pkt_wake_event); m_pkt_wake_event = nullptr; }
-    if (m_pace_timer) { CloseHandle(m_pace_timer); m_pace_timer = nullptr; }
+    if (m_pace_timer) { CancelWaitableTimer(m_pace_timer); CloseHandle(m_pace_timer); m_pace_timer = nullptr; }
+    if (m_soft_ll_wake_event) { CloseHandle(m_soft_ll_wake_event); m_soft_ll_wake_event = nullptr; }
+    if (m_soft_ll_timer) { CancelWaitableTimer(m_soft_ll_timer); CloseHandle(m_soft_ll_timer); m_soft_ll_timer = nullptr; }
 
     if (m_compute_queue) { m_compute_queue->Release(); m_compute_queue = nullptr; }
     m_eval_queue = nullptr;
@@ -494,6 +506,8 @@ bool XeFgSwapChainProxy::InitializeResources()
     // 仅在系统支持高分辨率定时器时启用亚毫秒休眠；不支持时不回退到 15.6ms 粗粒度定时器以免节拍崩坏。
     m_pace_timer = CreateWaitableTimerExW(nullptr, nullptr, kHighResTimer, TIMER_ALL_ACCESS);
     m_pace_timer_high_res = (m_pace_timer != nullptr);
+    m_soft_ll_wake_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    m_soft_ll_timer = CreateWaitableTimerExW(nullptr, nullptr, kHighResTimer, TIMER_ALL_ACCESS);
 
     if (m_shared && (m_d2c_fence || m_eval_fence))
     {
@@ -1351,6 +1365,8 @@ bool XeFgSwapChainProxy::DrainPresentThread()
             m_worker_drain_atomic.store(true, std::memory_order_release);
             if (m_pkt_wake_event)
                 SetEvent(m_pkt_wake_event);
+            if (m_soft_ll_wake_event)
+                SetEvent(m_soft_ll_wake_event);
             if (m_pkt_count > 0u || m_worker_busy)
             {
                 ++m_done_waiters;
@@ -1424,6 +1440,8 @@ bool XeFgSwapChainProxy::StopPresentThread()
     }
     if (m_pkt_wake_event)
         SetEvent(m_pkt_wake_event);
+    if (m_soft_ll_wake_event)
+        SetEvent(m_soft_ll_wake_event);
     m_pkt_cv.notify_all();
     if (self_thread || missing_handle_while_running || !h_worker)
         return false;
@@ -1472,12 +1490,26 @@ bool XeFgSwapChainProxy::DrainAndStop(bool permanent_shutdown)
     }
     // 先持 m_eval_mtx 再停线程（遵循 m_eval_mtx -> m_stop_mtx -> m_pkt_mtx 锁序），
     // 与 PresentImpl 彻底串行，防止提前停线程导致 PresentImpl 抢入 PresentPacketSyncInline 或丢包。
-    std::lock_guard<std::mutex> elk(m_eval_mtx);
-    const bool drained = DrainPresentThread();
-    const bool stopped = StopPresentThread();
+    bool drained = false;
+    bool stopped = false;
     bool gpu_idle = false;
-    if (drained && stopped)
-        gpu_idle = WaitGpuIdle();
+    {
+        std::lock_guard<std::mutex> elk(m_eval_mtx);
+        drained = DrainPresentThread();
+        stopped = StopPresentThread();
+        if (drained && stopped)
+            gpu_idle = WaitGpuIdle();
+    }
+    // 释放 m_eval_mtx 后再退出独占全屏，避免 DXGI 同步发 WM_SIZE 重入 ResizeBuffers/Present 引发非递归锁自死锁。
+    if (permanent_shutdown && drained && stopped && gpu_idle && m_real_swapchain &&
+        (m_hwnd == nullptr || IsWindow(m_hwnd)) &&
+        (!m_shared || !m_shared->process_detaching.load(std::memory_order_acquire)))
+    {
+        // 销毁真实交换链前实查全屏态（不依赖外层缓存），避免带着独占全屏态销毁触发驱动异常。
+        BOOL cur_fs = FALSE;
+        if (SUCCEEDED(m_real_swapchain->GetFullscreenState(&cur_fs, nullptr)) && cur_fs != FALSE)
+            (void)m_real_swapchain->SetFullscreenState(FALSE, nullptr);
+    }
     return drained && stopped && gpu_idle;
 }
 
@@ -1610,6 +1642,11 @@ void XeFgSwapChainProxy::WaitVirtualBackBufferReady(std::uint32_t bb_idx)
 HRESULT XeFgSwapChainProxy::PresentRealWithTearingFallback(
     UINT sync_interval, UINT flags, bool auto_attach_tearing) noexcept
 {
+    if (m_hwnd != nullptr && !IsWindow(m_hwnd))
+    {
+        m_shutting_down_proxy.store(true, std::memory_order_release);
+        return DXGI_ERROR_INVALID_CALL;
+    }
     UINT p_flags = flags;
     const bool is_fs = m_is_fullscreen.load(std::memory_order_acquire);
     if (sync_interval > 0u || is_fs || !m_allow_tearing || (p_flags & DXGI_PRESENT_RESTART) != 0u)
@@ -1746,6 +1783,138 @@ void XeFgSwapChainProxy::WaitForFirstGenerated() noexcept
     m_first_gate.finish(ticket.fence);
 }
 
+void XeFgSwapChainProxy::WaitSoftLowLatency(SoftLlMode mode, std::uint32_t max_output_fps) noexcept
+{
+    const double start_us = NowUs();
+    const bool want_jit = (mode == SoftLlMode::JitOnly || mode == SoftLlMode::JitAndCap);
+    const std::uint32_t cap_fps =
+        (mode == SoftLlMode::CapOnly || mode == SoftLlMode::JitAndCap) ? max_output_fps : 0u;
+
+    SoftLowLatencyController::SleepPlan plan {};
+    bool should_sleep = false;
+    bool instant_early_wake = false;
+    {
+        std::lock_guard<std::mutex> lk(m_pkt_mtx);
+        m_soft_ll_stats.last_mode = mode;
+        m_soft_ll_stats.last_cap_fps = cap_fps;
+        if (mode == SoftLlMode::Off)
+        {
+            m_soft_ll.reset();
+            m_soft_ll.on_sleep_complete(0.0, start_us, false);
+            m_soft_ll_idle_abort_armed = false;
+            ++m_soft_ll_stats.sleep_samples;
+            return;
+        }
+        const std::uint32_t mult = m_shared
+                                       ? m_shared->active_multiplier.load(std::memory_order_acquire)
+                                       : 1u;
+        plan = m_soft_ll.plan_sleep(start_us, want_jit, cap_fps, mult);
+
+        const bool stopping = !m_worker_running || m_worker_stop ||
+                              m_worker_stop_atomic.load(std::memory_order_acquire) ||
+                              m_worker_drain_atomic.load(std::memory_order_acquire) ||
+                              m_shutting_down_proxy.load(std::memory_order_acquire);
+        if (!stopping && plan.planned_sleep_us > 150.0 && m_soft_ll_timer != nullptr)
+        {
+            if (plan.allow_idle_abort && m_pkt_count == 0u && !m_worker_busy)
+            {
+                instant_early_wake = true;
+            }
+            else
+            {
+                m_soft_ll_idle_abort_armed = plan.allow_idle_abort;
+                if (m_soft_ll_wake_event)
+                    ResetEvent(m_soft_ll_wake_event);
+                should_sleep = true;
+            }
+        }
+    }
+
+    bool interrupted = instant_early_wake;
+    if (should_sleep)
+    {
+        // 纯方案 2（JIT）无需尾部自旋（零额外 CPU 压力，误差由安全垫吸收）；
+        // 方案 4（限帧主导）提前 120us 唤醒并用极短 _mm_pause 对齐，保证限帧帧时间直线度。
+        const double spin_tail_us = plan.cap_dominant ? 120.0 : 0.0;
+        while (true)
+        {
+            if (m_worker_stop_atomic.load(std::memory_order_acquire) ||
+                m_worker_drain_atomic.load(std::memory_order_acquire) ||
+                m_shutting_down_proxy.load(std::memory_order_acquire))
+            {
+                interrupted = true;
+                break;
+            }
+            const double now = NowUs();
+            const double rem = plan.target_us - now;
+            if (rem <= spin_tail_us)
+                break;
+
+            const double sleep_us = std::min(rem - spin_tail_us, 50000.0);
+            if (sleep_us <= 100.0)
+                break;
+            LARGE_INTEGER due {};
+            due.QuadPart = -static_cast<LONGLONG>(sleep_us * 10.0);
+            if (!SetWaitableTimer(m_soft_ll_timer, &due, 0, nullptr, nullptr, FALSE))
+                break;
+
+            if (m_soft_ll_wake_event)
+            {
+                HANDLE handles[2] = { m_soft_ll_timer, m_soft_ll_wake_event };
+                const DWORD wr = WaitForMultipleObjects(2, handles, FALSE, 120);
+                if (wr == WAIT_OBJECT_0 + 1)
+                {
+                    CancelWaitableTimer(m_soft_ll_timer);
+                    interrupted = true;
+                    break;
+                }
+                if (wr != WAIT_OBJECT_0 && wr != WAIT_TIMEOUT)
+                {
+                    CancelWaitableTimer(m_soft_ll_timer);
+                    break;
+                }
+            }
+            else
+            {
+                const DWORD wr = WaitForSingleObject(m_soft_ll_timer, 120);
+                if (wr != WAIT_OBJECT_0 && wr != WAIT_TIMEOUT)
+                {
+                    CancelWaitableTimer(m_soft_ll_timer);
+                    break;
+                }
+            }
+        }
+
+        if (!interrupted && plan.cap_dominant)
+        {
+            while (NowUs() < plan.target_us)
+            {
+                if (m_worker_stop_atomic.load(std::memory_order_relaxed) ||
+                    m_worker_drain_atomic.load(std::memory_order_acquire) ||
+                    m_shutting_down_proxy.load(std::memory_order_relaxed))
+                {
+                    interrupted = true;
+                    break;
+                }
+                for (int k = 0; k < 16; ++k)
+                    _mm_pause();
+            }
+        }
+    }
+
+    const double wake_us = NowUs();
+    const double actual_slept = std::max(0.0, wake_us - start_us);
+    {
+        std::lock_guard<std::mutex> lk(m_pkt_mtx);
+        m_soft_ll_idle_abort_armed = false;
+        m_soft_ll.on_sleep_complete(actual_slept, wake_us, interrupted);
+        m_soft_ll_stats.sleep_sum_us += actual_slept;
+        ++m_soft_ll_stats.sleep_samples;
+        if (interrupted)
+            ++m_soft_ll_stats.early_wakes;
+    }
+}
+
 void XeFgSwapChainProxy::PresentThreadMain()
 {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
@@ -1753,6 +1922,7 @@ void XeFgSwapChainProxy::PresentThreadMain()
 
     m_last_gen0_ready_us = 0.0;
     m_gpu_period_us = 0.0;
+    m_gpu_period_atomic_us.store(0.0, std::memory_order_relaxed);
     m_gpu_dt_count = 0u;
     m_gpu_dt_cursor = 0u;
 
@@ -1866,6 +2036,7 @@ void XeFgSwapChainProxy::PresentThreadMain()
                     filtered = (sum - lo - hi) / static_cast<double>(m_gpu_dt_count - 2u);
                 }
                 m_gpu_period_us = (m_gpu_period_us <= 0.0) ? filtered : (m_gpu_period_us * 0.50 + filtered * 0.50);
+                m_gpu_period_atomic_us.store(m_gpu_period_us, std::memory_order_relaxed);
             }
         }
         if (pkt.num_generated > 0u)
@@ -2059,6 +2230,16 @@ void XeFgSwapChainProxy::PresentThreadMain()
                 const double presented_us = NowUs();
                 last_pkt_present_us = presented_us;
                 record_present_gap(presented_us);
+                if (g == 0u && pkt.wake_us > 0.0)
+                {
+                    const double in2g0 = presented_us - pkt.wake_us;
+                    if (in2g0 > 0.0 && in2g0 < 500000.0)
+                    {
+                        std::lock_guard<std::mutex> lk(m_pkt_mtx);
+                        m_soft_ll_stats.in2g0_sum_us += in2g0;
+                        ++m_soft_ll_stats.in2g0_samples;
+                    }
+                }
             }
         }
 
@@ -2109,7 +2290,18 @@ void XeFgSwapChainProxy::PresentThreadMain()
             {
                 const HRESULT hr = PresentRealWithTearingFallback(pkt.sync_interval, pkt.flags, true);
                 report_present_result(hr);
-                record_present_gap(NowUs());
+                const double real_presented_us = NowUs();
+                record_present_gap(real_presented_us);
+                if (pkt.wake_us > 0.0)
+                {
+                    const double in2real = real_presented_us - pkt.wake_us;
+                    if (in2real > 0.0 && in2real < 500000.0)
+                    {
+                        std::lock_guard<std::mutex> lk(m_pkt_mtx);
+                        m_soft_ll_stats.in2real_sum_us += in2real;
+                        ++m_soft_ll_stats.in2real_samples;
+                    }
+                }
             }
             else if (!real_copy_ok)
             {
@@ -2157,6 +2349,42 @@ void XeFgSwapChainProxy::PresentThreadMain()
                     static_cast<unsigned long long>(stat_wake_aborts),
                     static_cast<unsigned long long>(stat_early_gen0),
                     m_dedicated_present_queue ? 1 : 0);
+
+                SoftLlTelemetry sll_snap {};
+                {
+                    std::lock_guard<std::mutex> lk(m_pkt_mtx);
+                    sll_snap = m_soft_ll_stats;
+                    m_soft_ll_stats.sleep_sum_us = 0.0;
+                    m_soft_ll_stats.sleep_samples = 0u;
+                    m_soft_ll_stats.pw_sum_us = 0.0;
+                    m_soft_ll_stats.pw_samples = 0u;
+                    m_soft_ll_stats.in2g0_sum_us = 0.0;
+                    m_soft_ll_stats.in2g0_samples = 0u;
+                    m_soft_ll_stats.in2real_sum_us = 0.0;
+                    m_soft_ll_stats.in2real_samples = 0u;
+                    m_soft_ll_stats.bubble_hits = 0u;
+                    m_soft_ll_stats.early_wakes = 0u;
+                }
+                const double avg_sleep = sll_snap.sleep_samples > 0u
+                    ? (sll_snap.sleep_sum_us / static_cast<double>(sll_snap.sleep_samples)) / 1000.0 : 0.0;
+                const double avg_pw = sll_snap.pw_samples > 0u
+                    ? (sll_snap.pw_sum_us / static_cast<double>(sll_snap.pw_samples)) / 1000.0 : 0.0;
+                const double avg_in2g0 = sll_snap.in2g0_samples > 0u
+                    ? (sll_snap.in2g0_sum_us / static_cast<double>(sll_snap.in2g0_samples)) / 1000.0 : 0.0;
+                const double avg_in2real = sll_snap.in2real_samples > 0u
+                    ? (sll_snap.in2real_sum_us / static_cast<double>(sll_snap.in2real_samples)) / 1000.0 : 0.0;
+                XEFG_LOG_DBG(
+                    "xefg soft_ll mode=%s cap=%u mult=%ux sleep=%.2fms pw=%.2fms margin=%.2fms in2g0=%.2fms in2real=%.2fms bubble=%llu early_wake=%llu",
+                    soft_ll_mode_name(sll_snap.last_mode),
+                    sll_snap.last_cap_fps,
+                    pkt.num_generated + 1u,
+                    avg_sleep,
+                    avg_pw,
+                    sll_snap.last_margin_us / 1000.0,
+                    avg_in2g0,
+                    avg_in2real,
+                    static_cast<unsigned long long>(sll_snap.bubble_hits),
+                    static_cast<unsigned long long>(sll_snap.early_wakes));
             }
             stat_base_frames = 0u;
             stat_real_presents = 0u;
@@ -2184,6 +2412,13 @@ void XeFgSwapChainProxy::PresentThreadMain()
                 m_worker_drain_atomic.store(false, std::memory_order_release);
                 if (m_pkt_wake_event)
                     ResetEvent(m_pkt_wake_event);
+            }
+            if (m_pkt_count == 0u && !m_worker_busy && m_soft_ll_idle_abort_armed)
+            {
+                m_soft_ll_idle_abort_armed = false;
+                // 在 m_pkt_mtx 锁内置位，避免解锁后与下一帧 WaitSoftLowLatency 的 ResetEvent 交错造成跨帧误唤醒。
+                if (m_soft_ll_wake_event)
+                    SetEvent(m_soft_ll_wake_event);
             }
             notify_after_bb = (m_done_waiters > 0u);
         }
@@ -2481,10 +2716,14 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
     const std::uint32_t slot_idx = (m_eval_slot_cursor++) % kEvalSlotCount;
 
     std::uint64_t slot_copy_fv = 0u;
+    double slot_wait_us = 0.0;
+    bool queue_empty_on_enter = false;
     {
         std::unique_lock<std::mutex> lk(m_pkt_mtx);
+        queue_empty_on_enter = (m_pkt_count == 0u && !m_worker_busy && m_frames_evaluated > 1u);
         if (m_slots[slot_idx].busy)
         {
+            const double w_start = NowUs();
             ++m_done_waiters;
             const bool slot_ready = m_done_cv.wait_for(
                 lk, std::chrono::milliseconds(2000),
@@ -2493,6 +2732,7 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
                            m_shutting_down_proxy.load(std::memory_order_acquire);
                 });
             --m_done_waiters;
+            slot_wait_us = std::max(0.0, NowUs() - w_start);
             if (!slot_ready || m_slots[slot_idx].busy)
             {
                 XEFG_LOG_WARN("xefg PresentImpl wait slot %u timed out or shutting down", slot_idx);
@@ -3280,6 +3520,9 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
 
     {
         std::lock_guard<std::mutex> lk(m_pkt_mtx);
+        const double last_wake = m_soft_ll.last_wake_us();
+        if (last_wake > 0.0 && enter_us >= last_wake && (enter_us - last_wake) < 200000.0)
+            pkt.wake_us = last_wake;
         slot.busy = true;
         m_virtual_busy[cur_bb_idx] = true;
         const bool was_empty = (m_pkt_count == 0u);
@@ -3302,10 +3545,12 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
 
     m_virtual_idx = (m_virtual_idx + 1u) % m_virtual_count;
     std::uint64_t next_virt_copy_fv = 0u;
+    double bb_wait_us = 0.0;
     {
         std::unique_lock<std::mutex> lk(m_pkt_mtx);
         if (m_virtual_busy[m_virtual_idx] || m_pkt_count > 1u)
         {
+            const double w_start = NowUs();
             ++m_done_waiters;
             const bool bb_ready = m_done_cv.wait_for(
                 lk, std::chrono::milliseconds(2000),
@@ -3315,6 +3560,7 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
                            m_shutting_down_proxy.load(std::memory_order_acquire);
                 });
             --m_done_waiters;
+            bb_wait_us = std::max(0.0, NowUs() - w_start);
             if (!bb_ready || m_virtual_busy[m_virtual_idx])
             {
                 XEFG_LOG_WARN("xefg PresentImpl wait virtual_bb %u timed out or shutting down", m_virtual_idx);
@@ -3322,6 +3568,34 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
             }
         }
         next_virt_copy_fv = m_virtual_copy_fence[m_virtual_idx];
+
+        const std::uint32_t cur_mult = pkt.num_generated + 1u;
+        const bool mult_changed = (m_soft_ll_prev_mult != 0u && m_soft_ll_prev_mult != cur_mult);
+        m_soft_ll_prev_mult = cur_mult;
+        const bool native_ll = m_shared &&
+            (m_shared->nv_reflex.is_active() || m_shared->antilag2.is_active());
+        const bool cfg_ll_en = m_shared &&
+            m_shared->cfg_low_latency_enabled.load(std::memory_order_acquire);
+        const bool cfg_sll_en = m_shared &&
+            m_shared->cfg_soft_low_latency_enabled.load(std::memory_order_acquire);
+        const std::uint32_t cap_fps = m_shared
+            ? m_shared->cfg_antilag2_max_fps.load(std::memory_order_relaxed)
+            : 0u;
+        const SoftLlMode sll_mode = decide_soft_ll_mode(native_ll, cfg_ll_en, cfg_sll_en, cap_fps);
+        const double total_pw_us = slot_wait_us + bb_wait_us;
+        const double gpu_p = m_gpu_period_atomic_us.load(std::memory_order_relaxed);
+        SoftLowLatencyController::FrameFeedback fb {};
+        fb.period_us = (gpu_p > 1500.0) ? gpu_p : m_ema_render_us;
+        fb.backpressure_us = total_pw_us;
+        fb.bubble_detected = queue_empty_on_enter;
+        fb.reset_frame = is_reset || mult_changed;
+        fb.soft_ll_enabled = (sll_mode == SoftLlMode::JitOnly || sll_mode == SoftLlMode::JitAndCap);
+        m_soft_ll.on_frame_feedback(fb);
+        m_soft_ll_stats.pw_sum_us += total_pw_us;
+        ++m_soft_ll_stats.pw_samples;
+        m_soft_ll_stats.last_margin_us = m_soft_ll.current_margin_us();
+        if (queue_empty_on_enter && fb.soft_ll_enabled && !m_soft_ll.last_cap_dominant())
+            ++m_soft_ll_stats.bubble_hits;
     }
     WaitVirtualBackBufferFence(next_virt_copy_fv);
 
@@ -3478,6 +3752,7 @@ HRESULT STDMETHODCALLTYPE XeFgSwapChainProxy::ResizeBuffers(
     if (SUCCEEDED(hr))
     {
         m_real_swapchain->GetDesc1(&m_desc);
+        (void)m_real_swapchain->GetHwnd(&m_hwnd);
         m_width = m_desc.Width;
         m_height = m_desc.Height;
         m_format = strip_srgb(m_desc.Format);
@@ -3637,6 +3912,7 @@ HRESULT STDMETHODCALLTYPE XeFgSwapChainProxy::ResizeBuffers1(
     if (SUCCEEDED(hr))
     {
         m_real_swapchain->GetDesc1(&m_desc);
+        (void)m_real_swapchain->GetHwnd(&m_hwnd);
         m_width = m_desc.Width;
         m_height = m_desc.Height;
         m_format = strip_srgb(m_desc.Format);

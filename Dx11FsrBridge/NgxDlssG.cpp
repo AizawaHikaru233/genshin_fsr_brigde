@@ -8503,6 +8503,11 @@ void set_xefg_antilag2_max_fps(std::uint32_t max_fps) noexcept
     xefg_native::set_antilag2_max_fps(max_fps);
 }
 
+void set_xefg_soft_low_latency(bool enabled) noexcept
+{
+    xefg_native::set_soft_low_latency(enabled);
+}
+
 std::string xefg_active_mode_label()
 {
     return xefg_native::active_mode_label();

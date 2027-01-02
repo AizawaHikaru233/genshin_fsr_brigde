@@ -538,17 +538,36 @@ static void test_dlssg_mode_combo_mapping()
     }
 }
 
-static void test_antilag2_max_fps_disabled_by_amd_xefg()
+static void test_xefg_soft_max_fps_and_hot_toggle()
 {
-    // AMD 显卡实际运行 XeFG 时禁用 Anti-Lag 2 限帧滑块
-    CHECK(antilag2_max_fps_disabled_by_amd_xefg(true, 0x1002u));
-    // 回落 FFX FG（fg_is_xefg=false）后恢复可调
-    CHECK(!antilag2_max_fps_disabled_by_amd_xefg(false, 0x1002u));
-    // 非 AMD 显卡（NVIDIA / Intel / 未知）无论 XeFG 是否运行均不触发该禁用
-    CHECK(!antilag2_max_fps_disabled_by_amd_xefg(true, 0x10DEu));
-    CHECK(!antilag2_max_fps_disabled_by_amd_xefg(false, 0x10DEu));
-    CHECK(!antilag2_max_fps_disabled_by_amd_xefg(true, 0x8086u));
-    CHECK(!antilag2_max_fps_disabled_by_amd_xefg(true, 0u));
+    // AMD 显卡实际运行 XeFG 时改用帧首软件低延迟限帧（方案 4）
+    CHECK(xefg_uses_soft_max_fps(true, 0x1002u));
+    // 回落 FFX FG（fg_is_xefg=false）后恢复原有 Anti-Lag 2 限帧语义
+    CHECK(!xefg_uses_soft_max_fps(false, 0x1002u));
+    // 非 AMD 显卡（NVIDIA / Intel / 未知）无论 XeFG 是否运行均不切至该路径
+    CHECK(!xefg_uses_soft_max_fps(true, 0x10DEu));
+    CHECK(!xefg_uses_soft_max_fps(false, 0x10DEu));
+    CHECK(!xefg_uses_soft_max_fps(true, 0x8086u));
+    CHECK(!xefg_uses_soft_max_fps(true, 0u));
+
+    // XeFG 软件低延迟按钮对 NVIDIA（0x10DE）隐藏，AMD / Intel / 未知厂商可见
+    CHECK(!xefg_soft_low_latency_visible(0x10DEu));
+    CHECK(xefg_soft_low_latency_visible(0x1002u));
+    CHECK(xefg_soft_low_latency_visible(0x8086u));
+    CHECK(xefg_soft_low_latency_visible(0u));
+
+    // XeFgSoftLowLatency 独立热开关：变更进入差量 INI 且无需重启
+    EditableConfig base {};
+    EditableConfig cur = base;
+    CHECK(base.xefg_soft_low_latency == true);
+    cur.xefg_soft_low_latency = false;
+    CHECK(has_any_changes(base, cur));
+    CHECK(!has_restart_changes(base, cur, true, true, true, false, true));
+    const auto edits = build_ini_edits(cur, &base);
+    CHECK(edits.size() == 1 &&
+          edits[0].section == "Dx11FsrBridge" &&
+          edits[0].key == "XeFgSoftLowLatency" &&
+          edits[0].value == "0");
 }
 
 int main()
@@ -565,7 +584,7 @@ int main()
     test_closed_hotkey_poll_gate();
     test_frame_gen_backend_predicates();
     test_dlssg_mode_combo_mapping();
-    test_antilag2_max_fps_disabled_by_amd_xefg();
+    test_xefg_soft_max_fps_and_hot_toggle();
 
     // 2026-12-27（DLSS-G 帧生成渲染预设）：OSD 脏态、重启提示、钳制与 INI 往返测试。
     {

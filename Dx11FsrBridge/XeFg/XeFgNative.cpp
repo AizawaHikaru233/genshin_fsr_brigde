@@ -959,6 +959,35 @@ sl::Result impl_reflex_sleep(const sl::FrameToken &)
         }
         g_state.antilag2.update(en, max_fps);
     }
+    else if (!g_state.shutting_down.load(std::memory_order_acquire) &&
+             !g_state.process_detaching.load(std::memory_order_acquire))
+    {
+        // 无原生驱动低延迟（如 AMD 跳过 Anti-Lag 2）时走帧首纯软件低延迟（方案 2）与/或软件限帧（方案 4）。
+        // 即使模式为 Off 也记录采样放行时间戳，供 fg=debug 延迟遥测做开/关 A/B 对照。
+        const bool cfg_ll_en = g_state.cfg_low_latency_enabled.load(std::memory_order_acquire);
+        const bool cfg_sll_en = g_state.cfg_soft_low_latency_enabled.load(std::memory_order_acquire);
+        std::uint32_t max_fps = g_state.cfg_antilag2_max_fps.load(std::memory_order_relaxed);
+        if (lim_us > 0u)
+        {
+            const std::uint32_t cap = 1000000u / lim_us;
+            if (cap > 0u)
+                max_fps = cap;
+        }
+        const SoftLlMode mode = decide_soft_ll_mode(false, cfg_ll_en, cfg_sll_en, max_fps);
+        XeFgSwapChainProxy *sc = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(g_state.state_mtx);
+            if (!g_state.shutting_down.load(std::memory_order_acquire) &&
+                !g_state.process_detaching.load(std::memory_order_acquire) &&
+                g_state.active_swapchain && g_state.active_swapchain->TryAddRef())
+                sc = g_state.active_swapchain;
+        }
+        if (sc)
+        {
+            sc->WaitSoftLowLatency(mode, max_fps);
+            sc->Release();
+        }
+    }
     return sl::Result::eOk;
 }
 
@@ -1021,6 +1050,7 @@ void set_config(const Config &cfg)
         g_state.config = cfg;
     }
     g_state.cfg_low_latency_enabled.store(cfg.low_latency_enabled, std::memory_order_release);
+    g_state.cfg_soft_low_latency_enabled.store(cfg.soft_low_latency, std::memory_order_release);
     g_state.cfg_antilag2_max_fps.store(cfg.antilag2_max_fps, std::memory_order_release);
     (void)refresh_needs_hudless(cfg);
 }
@@ -1042,9 +1072,26 @@ void set_antilag2_max_fps(std::uint32_t max_fps) noexcept
         std::lock_guard<std::mutex> lk(g_cfg_mtx);
         g_state.config.antilag2_max_fps = max_fps;
     }
-    g_state.cfg_antilag2_max_fps.store(max_fps, std::memory_order_release);
+    const std::uint32_t prev = g_state.cfg_antilag2_max_fps.exchange(max_fps, std::memory_order_acq_rel);
     // 仅更新缓存值，由下一帧渲染线程 impl_reflex_sleep 统一下发，避免在 OSD 线程触发驱动 Sleep。
     g_state.antilag2.set_max_fps(max_fps);
+    if (prev != max_fps && !g_state.nv_reflex.is_active() && !g_state.antilag2.is_active())
+    {
+        xefg_logf(g_state.log_fn, 3, "xefg soft_ll max_fps=%u", max_fps);
+    }
+}
+
+void set_soft_low_latency(bool enabled) noexcept
+{
+    {
+        std::lock_guard<std::mutex> lk(g_cfg_mtx);
+        g_state.config.soft_low_latency = enabled;
+    }
+    const bool prev = g_state.cfg_soft_low_latency_enabled.exchange(enabled, std::memory_order_acq_rel);
+    if (prev != enabled)
+    {
+        xefg_logf(g_state.log_fn, 3, "xefg soft_ll live_toggle enabled=%d", enabled ? 1 : 0);
+    }
 }
 
 void set_low_latency_boost(bool boost) noexcept
@@ -1138,6 +1185,15 @@ int active_low_latency_kind() noexcept
         return 2;
     if (g_state.antilag2.is_active())
         return 1;
+    const SoftLlMode mode = decide_soft_ll_mode(
+        false,
+        g_state.cfg_low_latency_enabled.load(std::memory_order_acquire),
+        g_state.cfg_soft_low_latency_enabled.load(std::memory_order_acquire),
+        g_state.cfg_antilag2_max_fps.load(std::memory_order_relaxed));
+    if (mode == SoftLlMode::JitOnly || mode == SoftLlMode::JitAndCap)
+        return 3;
+    if (mode == SoftLlMode::CapOnly)
+        return 4;
     return 0;
 }
 
@@ -1202,18 +1258,32 @@ sl::Result sl_shutdown()
         g_state.dlssg_opts = {};
     }
     bool all_stopped = true;
+    ULONG rem_refs = 0u;
     if (sc)
     {
         all_stopped = sc->ShutdownAndDrain();
         sc->ReleaseNgxResources();
-        sc->Release();
+        rem_refs = sc->Release();
     }
 
-    // 等待正在析构中的代理离开 ~XeFgSwapChainProxy()（最多 500ms），避免并发 ReleaseFeature 撞上 FreeLibrary。
-    wait_proxies_destroyed_bounded(500u);
+    // 仅当存在除本线程宿主外仍在析构中的其他代理时才等待（最多 500ms）；
+    // 若仅有宿主 D3D12SwapChainProxy 仍持有当前代理（rem_refs > 0 && live_proxy_count <= 1），跳过无意义自等。
+    const std::uint32_t expected_host_held = (rem_refs > 0u) ? 1u : 0u;
+    if (g_state.live_proxy_count.load(std::memory_order_acquire) > expected_host_held)
+        wait_proxies_destroyed_bounded(500u);
     const bool safe_to_unload = all_stopped && (g_state.live_proxy_count.load(std::memory_order_acquire) == 0u);
 
-    shutdown_ngx_and_low_latency();
+    if (all_stopped)
+    {
+        shutdown_ngx_and_low_latency();
+    }
+    else
+    {
+        xefg_logf(g_state.log_fn, 2, "xefg sl_shutdown drain incomplete; skipping unsafe NGX Shutdown1");
+        g_state.ngx_ready.store(false, std::memory_order_release);
+        g_state.antilag2.shutdown();
+        g_state.nv_reflex.shutdown();
+    }
     reset_ngx_api_handles(safe_to_unload);
     restore_xefg_env_vars();
     release_shared_inputs_and_fence();

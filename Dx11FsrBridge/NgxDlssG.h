@@ -4246,6 +4246,7 @@ void set_xefg_mode(bool enabled) noexcept;
 bool is_xefg_mode() noexcept;
 void set_xefg_config(const xefg_native::Config &cfg) noexcept;
 void set_xefg_antilag2_max_fps(std::uint32_t max_fps) noexcept;
+void set_xefg_soft_low_latency(bool enabled) noexcept;
 std::string xefg_active_mode_label();
 int xefg_active_low_latency_kind() noexcept;
 bool xefg_is_reflex_boost_active() noexcept;
