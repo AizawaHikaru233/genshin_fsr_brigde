@@ -624,6 +624,17 @@ target_include_directories(NgxTransOutlineMvTest PRIVATE "${CMAKE_CURRENT_SOURCE
 target_link_libraries(NgxTransOutlineMvTest PRIVATE d3d11 d3dcompiler dxgi)
 add_test(NAME NgxTransOutlineMvTest COMMAND NgxTransOutlineMvTest)
 
+# ---- NgxH4ConsistencyTest：CO-H4-COUNTEREXAMPLES-01 v2 SR/FG 时空一致性离线反例套件 ----
+# 不依赖 DX11FSRBRIDGE_ENABLE_NGX / DLSSG 宏；硬件 D3D11 优先，失败回退 WARP。
+add_executable(NgxH4ConsistencyTest
+    NgxH4ConsistencyTest.cpp
+    NgxParamMap.cpp
+)
+fsrbridge_configure_test(NgxH4ConsistencyTest)
+target_include_directories(NgxH4ConsistencyTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(NgxH4ConsistencyTest PRIVATE d3d11 d3dcompiler dxgi)
+add_test(NAME NgxH4ConsistencyTest COMMAND NgxH4ConsistencyTest "${CMAKE_CURRENT_SOURCE_DIR}")
+
 # ---- NgxDlssGClothJfaTest：布料深度修复 JFA 单步链 vs 8/4/2/1 LDS 融合版 GPU 逐比特对照 ----
 # 不依赖 DX11FSRBRIDGE_ENABLE_NGX / DLSSG 宏；硬件 D3D11 优先，失败回退 WARP。
 add_executable(NgxDlssGClothJfaTest
