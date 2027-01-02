@@ -267,9 +267,12 @@ namespace d3d12_proxy
         void (*on_state_post)(void *user, void *proxy, bool ok, std::uint32_t w,
                               std::uint32_t h, std::uint32_t fmt) = nullptr;
         void (*on_destroy)(void *user, void *proxy) = nullptr;
-        // 2026-12-31（N 卡 DLSS-G 后台/失焦挂起）：Present 路径用它通知前台/后台切换与长间隔重置，
+        // 2026-12-31（N 卡 DLSS-G 后台/失焦挂起）：Present 路径用它通知前台/后台切换，
         // 让 DLSS-G 在窗口最小化或失焦时停止提交（Streamline 指南要求窗口操作前置 eOff）。
         void (*on_background)(void *user, void *proxy, bool background) = nullptr;
+        // 2027-01-02（H4-1 §49）：前台长 Present 间隔（>=1s）专用重置回调；
+        // 未注册时代理回退至旧 on_background(true/false) 双连发。
+        void (*on_gap_reset)(void *user, void *proxy) = nullptr;
         bool (*get_d12_completed_value)(void *user, std::uint64_t &out) = nullptr;
         // 2026-12-27（DLSS-G Phase 0）：当 DLSS-G 当帧激活且报告不支持 VSync 时返回 true，
         // 驱动 Present 侧将 sync_interval 钳制为 0（联动 ALLOW_TEARING）。

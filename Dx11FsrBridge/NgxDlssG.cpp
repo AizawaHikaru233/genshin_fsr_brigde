@@ -9406,11 +9406,13 @@ void on_upscale_submit(const void *input, void *context) noexcept
         }
 
         // 2026-12-20（Stage B）：锁外取 token 后重新加锁复查，防止与并发 suspend/destroy 竞态。
+        // 2027-01-02（H4-1 §49）：同步检查 forced_off_this_frame，命中时走既有回滚且不写 g_cur_token。
         {
             std::lock_guard<std::mutex> lock(g_control_mutex);
             if (g_disabled.load(std::memory_order_relaxed) ||
                 g_exiting.load(std::memory_order_relaxed) || !g_frame_sm.in_frame ||
-                !g_frame_sm.token_acquired || !g_frame_sm.is_3d_frame)
+                !g_frame_sm.token_acquired || !g_frame_sm.is_3d_frame ||
+                g_frame_sm.forced_off_this_frame)
             {
                 g_frame_sm.on_token_acquire_failed();
                 g_frame_3d_accepted.store(false, std::memory_order_release);
@@ -9545,8 +9547,19 @@ void on_upscale_submit(const void *input, void *context) noexcept
 
     // slSetConstants（ViewportHandle(0)）。
     // 按官方状态跃迁决策覆写单帧 reset；仅在返回 eOk 后提交状态机。
+    // 2027-01-02（H4-1 §49）：锁外调用前短锁占用 constants_sent，确保同一 token 最多发起 1 次。
     sc.reset = reset_dec.reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     sc.motionVectorsDilated = dilated_ok ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+    bool can_send_constants = false;
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        can_send_constants = !g_disabled.load(std::memory_order_relaxed) &&
+                             !g_exiting.load(std::memory_order_relaxed) &&
+                             g_cur_token == ft &&
+                             g_frame_sm.try_begin_constants_send();
+    }
+    if (!can_send_constants)
+        return;
     r = se_sl_set_constants(g_core.set_constants, &sc, ft, &vp);
     if (r != sl::Result::eOk)
     {
@@ -9610,6 +9623,19 @@ void on_upscale_submit(const void *input, void *context) noexcept
         sl::ResourceTag(&r_hudless, sl::kBufferTypeHUDLessColor,
                         sl::ResourceLifecycle::eValidUntilPresent, &ext_display),
     };
+    // 2027-01-02（H4-1 §49）：打 tag 前复核本帧未被并发 gap_reset 强降级/挂起；
+    // 失败则跳过打 tag 与 UI 捕获武装，保留 ft 交由 on_present_pre 正常闭合。
+    bool can_set_tags = false;
+    {
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        can_set_tags = !g_disabled.load(std::memory_order_relaxed) &&
+                       !g_exiting.load(std::memory_order_relaxed) &&
+                       !g_frame_sm.suspended &&
+                       !g_frame_sm.forced_off_this_frame &&
+                       g_cur_token == ft;
+    }
+    if (!can_set_tags)
+        return;
     const std::uint32_t num_tags = (hudless_valid && local_hudless) ? 3u : 2u;
     r = se_sl_set_tag_for_frame(g_core.set_tag_for_frame, ft, &vp, tags, num_tags);
     if (r != sl::Result::eOk)
@@ -11245,7 +11271,16 @@ void on_present_pre(void *proxy_swapchain) noexcept
         const ConstantsData cd = build_constants(ci);
         sl::Constants sc {};
         fill_sl_constants(cd, sc);
-        (void)se_sl_set_constants(g_core.set_constants, &sc, ft, &vp);
+        bool send_non_3d_constants = false;
+        {
+            std::lock_guard<std::mutex> lock(g_control_mutex);
+            send_non_3d_constants = !g_disabled.load(std::memory_order_relaxed) &&
+                                    !g_exiting.load(std::memory_order_relaxed) &&
+                                    g_cur_token == ft &&
+                                    g_frame_sm.try_begin_constants_send();
+        }
+        if (send_non_3d_constants)
+            (void)se_sl_set_constants(g_core.set_constants, &sc, ft, &vp);
 
         if (act.clear_tags)
         {
@@ -11342,6 +11377,8 @@ void on_present_pre(void *proxy_swapchain) noexcept
         if (ft == nullptr)
             return;
 
+        if (!act.forced_off)
+        {
         // 2026-12-23（官方 MFG）：固定 3x..6x 或 dynamic 时，先按 slDLSSGGetState 能力探测
         // （每交换链最多一次，锁外调用）；默认 on/2x 不探测，保持零额外调用。
         MfgConfig mfg_cfg {};
@@ -11776,6 +11813,13 @@ void on_present_pre(void *proxy_swapchain) noexcept
                 (mfg_fb_attempted || active_sl_mode != sl::DLSSGMode::eOff);
             g_cur_frame_fg_active.store(fg_active_this_frame, std::memory_order_release);
         }
+        }
+        else
+        {
+            // 2027-01-02（H4-1 §49）：本帧已被 gap_reset 强降级为 eOff，跳过 UIAlpha 与 eOn，
+            // 保持 g_cur_frame_fg_active=false / 倍率 1，交由尾部 PCL 3,4 与 on_present_post 闭合。
+            g_last_presented_frames.store(1u, std::memory_order_release);
+        }
 
         if (act.pcl_count > 0u && ft != nullptr && g_feature_fns.pcl_set_marker != nullptr)
         {
@@ -11831,7 +11875,7 @@ void on_present_post(void *proxy_swapchain, std::int32_t present_hr,
             return;
         if (v_post != 0)
             g_last_v_post = v_post;
-        was_3d = g_frame_sm.is_3d_frame;
+        was_3d = g_frame_sm.is_3d_frame && !g_frame_sm.forced_off_this_frame;
         act = g_frame_sm.on_present_post(present_hr);
         // 2026-12-30（XeFG 双缓冲共享输入 Ping-Pong）：仅 XeFG、本帧确有 3D 帧且 Present 成功（present_hr >= 0）时翻槽，
         // 避免 FAILED(hr) 跳过 inputs_fence Wait 后翻槽导致下一帧覆写仍在飞的另一 bank（WAR 竞态）。
@@ -12437,21 +12481,24 @@ static void suspend_common(const char *reason, bool mark_sm) noexcept
             };
             (void)se_sl_set_tag_for_frame(g_core.set_tag_for_frame, ft, &vp, tags, 4u);
         }
-        ConstantsInput ci {};
-        ci.reset = true;
-        const SwapchainDescSnapshot sc_desc = copy_swapchain_desc();
-        const float w = sc_desc.width != 0 ? static_cast<float>(sc_desc.width) : 1.0f;
-        const float h = sc_desc.height != 0 ? static_cast<float>(sc_desc.height) : 1.0f;
-        ci.render_w = w;
-        ci.render_h = h;
-        ci.display_w = w;
-        ci.display_h = h;
-        ci.motion_scale_x = w;
-        ci.motion_scale_y = h;
-        const ConstantsData cd = build_constants(ci);
-        sl::Constants sc {};
-        fill_sl_constants(cd, sc);
-        (void)se_sl_set_constants(g_core.set_constants, &sc, ft, &vp);
+        if (act.send_reset_constants)
+        {
+            ConstantsInput ci {};
+            ci.reset = true;
+            const SwapchainDescSnapshot sc_desc = copy_swapchain_desc();
+            const float w = sc_desc.width != 0 ? static_cast<float>(sc_desc.width) : 1.0f;
+            const float h = sc_desc.height != 0 ? static_cast<float>(sc_desc.height) : 1.0f;
+            ci.render_w = w;
+            ci.render_h = h;
+            ci.display_w = w;
+            ci.display_h = h;
+            ci.motion_scale_x = w;
+            ci.motion_scale_y = h;
+            const ConstantsData cd = build_constants(ci);
+            sl::Constants sc {};
+            fill_sl_constants(cd, sc);
+            (void)se_sl_set_constants(g_core.set_constants, &sc, ft, &vp);
+        }
     }
     if (act.send_options_off)
         best_effort_options_off();
@@ -12495,6 +12542,106 @@ void set_background_suspended(bool background) noexcept
         return;
     // 不调用 on_state_post：仅门控提交，窗口操作失败留下的粘滞 suspended 保持不变。
     log_msg(2, "ngx_dlssg background_suspend active=0");
+}
+
+// 2027-01-02（H4-1 §49）：长间隔重置独立入口，替代旧 on_background(true/false) 双连发。
+// 若同帧已有活跃 3D token，则保留 token 并强制降级本帧为 eOff（绝不二次发常量或孤立 ft1）。
+void on_gap_reset_pre() noexcept
+{
+    if (g_xefg_native_mode.load(std::memory_order_acquire))
+        return;
+    if (!g_active.load(std::memory_order_acquire) ||
+        g_exiting.load(std::memory_order_acquire) ||
+        g_background_suspend.load(std::memory_order_acquire))
+        return;
+
+    g_cur_frame_fg_active.store(false, std::memory_order_release);
+    g_ui_capture_armed.store(false, std::memory_order_release);
+    g_sdr_ui_blit_armed.store(false, std::memory_order_release);
+    clear_all_fusion_flags();
+    g_hudless_ready_this_frame.store(false, std::memory_order_release);
+    g_frame_queried_presented.store(0u, std::memory_order_release);
+
+    GapResetActions act {};
+    sl::FrameToken *ft = nullptr;
+    {
+        // 严格保持 g_pcl_mutex -> g_control_mutex 锁序，绝不持锁调 Streamline API 或释放 COM。
+        std::lock_guard<std::mutex> pcl_lock(g_pcl_mutex);
+        std::lock_guard<std::mutex> lock(g_control_mutex);
+        if (g_exiting.load(std::memory_order_relaxed))
+            return;
+        act = g_frame_sm.on_gap_reset_pre();
+        if (!act.active)
+            return;
+        if (act.mark_discontinuity)
+            g_temporal_reset.mark_discontinuity();
+        g_camera_history.clear();
+        g_uialpha_tagged_prev = false;
+        g_last_dims.uialpha_fmt = 0u;
+        g_last_presented_frames.store(1u, std::memory_order_release);
+        g_presented_warmup_probes = 0u;
+        invalidate_dlssg_opts_locked();
+        ft = g_cur_token;
+        if (!act.keep_active_token)
+        {
+            g_cur_token = nullptr;
+            clear_primed_state_locked();
+            g_frame_3d_accepted.store(false, std::memory_order_release);
+        }
+    }
+
+    invalidate_hudless_cache();
+    invalidate_uialpha_cache();
+    clear_staged_snap(false);
+
+    const sl::ViewportHandle vp(0);
+    if (ft != nullptr)
+    {
+        if (act.clear_tags)
+        {
+            sl::ResourceTag tags[4] = {
+                sl::ResourceTag(nullptr, sl::kBufferTypeDepth,
+                                sl::ResourceLifecycle::eValidUntilPresent, nullptr),
+                sl::ResourceTag(nullptr, sl::kBufferTypeMotionVectors,
+                                sl::ResourceLifecycle::eValidUntilPresent, nullptr),
+                sl::ResourceTag(nullptr, sl::kBufferTypeHUDLessColor,
+                                sl::ResourceLifecycle::eValidUntilPresent, nullptr),
+                sl::ResourceTag(nullptr, sl::kBufferTypeUIAlpha,
+                                sl::ResourceLifecycle::eValidUntilPresent, nullptr),
+            };
+            (void)se_sl_set_tag_for_frame(g_core.set_tag_for_frame, ft, &vp, tags, 4u);
+        }
+        if (act.send_reset_constants)
+        {
+            ConstantsInput ci {};
+            ci.reset = true;
+            const SwapchainDescSnapshot sc_desc = copy_swapchain_desc();
+            const float w = sc_desc.width != 0 ? static_cast<float>(sc_desc.width) : 1.0f;
+            const float h = sc_desc.height != 0 ? static_cast<float>(sc_desc.height) : 1.0f;
+            ci.render_w = w;
+            ci.render_h = h;
+            ci.display_w = w;
+            ci.display_h = h;
+            ci.motion_scale_x = w;
+            ci.motion_scale_y = h;
+            const ConstantsData cd = build_constants(ci);
+            sl::Constants sc {};
+            fill_sl_constants(cd, sc);
+            (void)se_sl_set_constants(g_core.set_constants, &sc, ft, &vp);
+        }
+    }
+    if (act.send_options_off)
+        best_effort_options_off();
+
+    static std::atomic<std::uint32_t> s_gap_reset_tick { 0 };
+    const std::uint32_t tick = s_gap_reset_tick.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (tick <= 8u || (tick % 120u) == 0u)
+    {
+        log_msg(2, std::string("ngx_dlssg gap_reset keep_token=") +
+                       (act.keep_active_token ? "1" : "0") +
+                       " clear_tags=" + (act.clear_tags ? "1" : "0") +
+                       " reset_const=" + (act.send_reset_constants ? "1" : "0"));
+    }
 }
 
 void on_state_post(bool ok, std::uint32_t w, std::uint32_t h,

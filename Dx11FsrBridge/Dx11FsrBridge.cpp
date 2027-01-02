@@ -14420,10 +14420,14 @@ HRESULT STDMETHODCALLTYPE hooked_factory2_create_swap_chain_for_hwnd(IDXGIFactor
                                                  std::uint32_t fmt) {
                     ngx_dlssg::on_state_post(ok, w, h, fmt);
                 };
-                // 2026-12-31（N 卡 DLSS-G 后台/失焦挂起）：把代理检测到的前台/后台切换与长 Present
-                // 间隔重置同步给 DLSS-G 提交门控；XeFG 模式下 set_background_suspended 内部直接早退。
+                // 2026-12-31（N 卡 DLSS-G 后台/失焦挂起）：把代理检测到的前台/后台切换同步给
+                // DLSS-G 提交门控；XeFG 模式下内部直接早退。
                 cb.streamline.on_background = [](void * /*user*/, void * /*proxy*/, bool bg) {
                     ngx_dlssg::set_background_suspended(bg);
+                };
+                // 2027-01-02（H4-1 §49）：长间隔重置走专用入口，避免同帧活跃 token 常量冲突。
+                cb.streamline.on_gap_reset = [](void * /*user*/, void * /*proxy*/) {
+                    ngx_dlssg::on_gap_reset_pre();
                 };
                 cb.streamline.on_destroy = [](void * /*user*/, void * /*proxy*/) {
                     ngx_dlssg::on_destroy();

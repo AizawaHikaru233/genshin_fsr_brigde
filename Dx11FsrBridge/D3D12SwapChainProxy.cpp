@@ -6112,7 +6112,11 @@ MrtOut main(float4 pos : SV_Position)
                             m_last_streamline_present_ms.load(std::memory_order_acquire);
                         if (!bg && last != 0 && now > last && (now - last) >= 1000)
                         {
-                            if (m_cb.streamline.on_background != nullptr)
+                            if (m_cb.streamline.on_gap_reset != nullptr)
+                            {
+                                m_cb.streamline.on_gap_reset(m_cb.streamline.user, this);
+                            }
+                            else if (m_cb.streamline.on_background != nullptr)
                             {
                                 m_cb.streamline.on_background(m_cb.streamline.user, this, true);
                                 m_cb.streamline.on_background(m_cb.streamline.user, this, false);

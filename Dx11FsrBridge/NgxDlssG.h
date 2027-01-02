@@ -2378,6 +2378,7 @@ struct PresentPreActions
     bool send_constants = false;
     bool reset = false;
     bool clear_tags = false;
+    bool forced_off = false;
     Mode options_mode = Mode::Off;
     std::uint32_t num_frames_to_generate = 0;
     std::uint8_t pcl_markers[5] {};
@@ -2396,6 +2397,18 @@ struct SuspendActions
     bool send_options_off = false;
     std::uint32_t num_frames_to_generate = 0;
     bool clear_tags = false;
+    bool send_reset_constants = false;
+};
+
+// 2027-01-02（H4-1 §49）：长间隔重置（streamline_gap_reset）的纯逻辑决策输出。
+struct GapResetActions
+{
+    bool active = false;
+    bool clear_tags = false;
+    bool send_options_off = false;
+    bool send_reset_constants = false;
+    bool keep_active_token = false;
+    bool mark_discontinuity = false;
 };
 
 struct FrameStateMachine
@@ -2405,6 +2418,8 @@ struct FrameStateMachine
     bool present_pre_done = false;
     bool tags_set = false;
     bool is_3d_frame = false;
+    bool constants_sent = false;
+    bool forced_off_this_frame = false;
     bool primed = false;
     bool sim_start_emitted = false;
     bool render_submit_started = false;
@@ -2419,6 +2434,19 @@ struct FrameStateMachine
         present_pre_done = false;
         tags_set = false;
         is_3d_frame = false;
+        constants_sent = false;
+        forced_off_this_frame = false;
+    }
+
+    // 2027-01-02（H4-1 §49）：constants_sent 表示“已占用/已发起本 token 的 slSetConstants”。
+    // 任意同一 token 最多只允许发起 1 次（无论并发打断或 Streamline 返回非 eOk）。
+    inline bool try_begin_constants_send() noexcept
+    {
+        if (!in_frame || !token_acquired || disabled || suspended ||
+            forced_off_this_frame || constants_sent)
+            return false;
+        constants_sent = true;
+        return true;
     }
 
     inline void clear_primed_flags() noexcept
@@ -2540,6 +2568,7 @@ struct FrameStateMachine
         if (in_frame && token_acquired && is_3d_frame)
         {
             present_pre_done = true;
+            out.forced_off = forced_off_this_frame;
             out.pcl_markers[0] = 3;
             out.pcl_markers[1] = 4;
             out.pcl_count = 2;
@@ -2621,12 +2650,39 @@ struct FrameStateMachine
         SuspendActions out {};
         suspended = true;
         const bool clear = tags_set;
+        // 仅在当前 token 尚未发起过 slSetConstants 时才补发 reset 常量，杜绝同 token 冲突。
+        const bool send_rst = in_frame && token_acquired && !constants_sent;
         clear_frame_flags();
         clear_primed_flags();
         out.send_options_off = true;
         out.num_frames_to_generate = 1;
         out.clear_tags = clear;
+        out.send_reset_constants = send_rst;
         return out;
+    }
+
+    // 2027-01-02（H4-1 §49）：长间隔重置时若本帧已有活跃 3D token 且尚未进入 on_present_pre，
+    // 保留该 token 并强制降级本帧为 eOff（绝不二次发常量或孤立 ft1），交由 on_present_pre
+    // 与 on_present_post 正常闭合；否则按无活跃 3D 帧清理状态并标记时序中断。
+    inline GapResetActions on_gap_reset_pre() noexcept
+    {
+        GapResetActions out {};
+        if (disabled || suspended)
+            return out;
+        if (in_frame && token_acquired && is_3d_frame && !present_pre_done)
+        {
+            const bool prev_tags = tags_set;
+            const bool send_rst = !constants_sent;
+            constants_sent = true;
+            forced_off_this_frame = true;
+            tags_set = false;
+            return { true, prev_tags, true, send_rst, true, true };
+        }
+        const bool prev_tags = tags_set;
+        const bool send_rst = in_frame && token_acquired && !constants_sent;
+        clear_frame_flags();
+        clear_primed_flags();
+        return { true, prev_tags, true, send_rst, false, true };
     }
 
     inline void on_state_post(bool ok) noexcept
@@ -4019,6 +4075,9 @@ void set_upscaler_paused(bool paused) noexcept;
 // XeFG 模式下直接早退（行为不变）；挂起只清 token/primed/选项缓存并下发 eOff，仅门控提交，
 // 不改 FrameStateMachine::suspended（避免清掉窗口操作失败留下的粘滞暂停态）。
 void set_background_suspended(bool background) noexcept;
+// 2027-01-02（H4-1 §49）：长间隔重置独立入口（取代代理侧 on_background(true/false) 双连发），
+// 防止同帧活跃 3D token 上重复提交 slSetConstants 并避免孤立 token。
+void on_gap_reset_pre() noexcept;
 // 2026-12-25（Reflex Boost 热切）：记录目标 Boost 模式并置脏，由建链或下一帧 Present 前安全下发。
 void set_reflex_boost(bool boost) noexcept;
 bool is_reflex_boost() noexcept;

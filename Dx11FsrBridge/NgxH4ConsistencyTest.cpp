@@ -1,20 +1,20 @@
 // NgxH4ConsistencyTest.cpp —— 方向 4（H4/H5）SR/FG 时空一致性离线反例套件（CO-H4-COUNTEREXAMPLES-01 v2）。
 //
-// 2027-01-02（CO-H4-COUNTEREXAMPLES-01 v2）：
+// 2027-01-02（CO-H4-1-GAP-RESET-01 v2）：
 //   默认模式：NgxH4ConsistencyTest <src_dir>
+//     - CE-H4-1（§49）已修复，改接真实 FrameStateMachine 新方法并转为普通 PASS 断言；
 //     - CE-H4-4（坐标/翻转/缩放不变式 + 负例检出）全部 PASS；
-//     - CE-H4-1/2/3 精确复现当前基线缺陷并打印 [BASELINE_DEFECT] CE-H4-x reproduced；
+//     - CE-H4-2/3 精确复现当前基线缺陷并打印 [BASELINE_DEFECT] CE-H4-x reproduced；
 //     - 结尾输出 "=== <N> checks, 0 failures ===" 且退出码 0。
 //   严格模式：NgxH4ConsistencyTest --strict-h4 <src_dir>
-//     - CE-H4-1/2/3 各收敛为单一聚合失败项并打印 [STRICT_FAIL] CE-H4-x；
-//     - 打印 "strict_defect_failures=<n> h4_4_failures=<m>"（未修基线应为 3 与 0）；
-//     - 结尾输出 "=== <N> checks, 3 failures ===" 且退出码非 0。
+//     - CE-H4-2/3 各收敛为单一聚合失败项并打印 [STRICT_FAIL] CE-H4-x；
+//     - 打印 "strict_defect_failures=<n> h4_4_failures=<m>"（H4-1 修复后应为 2 与 0）；
+//     - 结尾输出 "=== <N> checks, 2 failures ===" 且退出码非 0。
 //
 // 设计边界声明（诚实记录）：
-//   1) CE-H4-1 是基于 D3D12SwapChainProxy.cpp / NgxDlssG.cpp 当前控制流的可执行时序规格复现
-//      （非生产胶水函数直测），附只读源码锚点校验防止与真实源码静默漂移；
-//      未来 L2-Maint 修复 H4-1 时必须将对应决策抽入 NgxDlssG.h 纯逻辑层并改接本测试，
-//      禁止仅改 Mock 宣布转绿。
+//   1) CE-H4-1 直接调用 NgxDlssG.h 的 FrameStateMachine 新方法（try_begin_constants_send /
+//      on_gap_reset_pre / on_present_pre.forced_off / on_suspend_pre.send_reset_constants），
+//      并将只读源码锚点收紧到目标函数体作用域以防生产接线静默漂移。
 //   2) CE-H4-2 直接调用 NgxDlssG.h 的 InputBankFlipper，同时附只读源码锚点核对
 //      NgxDlssG.cpp:9079-9080 内联新鲜度表达式与 L10114-10115 om_guard 早退现状；
 //      NgxDlssG.cpp:9961-9965 与 10101-10102（!committed）属并发 generation 竞态，
@@ -228,154 +228,186 @@ bool is_identity_4x4(const float m[16]) noexcept
     return true;
 }
 
+// 提取从函数签名锚点开始到配对 '}' 结束的函数体（仅用于只读源码锚点作用域收紧）。
+bool extract_function_body(const std::string &src_text, const char *sig_anchor,
+                           std::string &out_body)
+{
+    out_body.clear();
+    const std::size_t sig_pos = src_text.find(sig_anchor);
+    if (sig_pos == std::string::npos)
+        return false;
+    const std::size_t open_pos = src_text.find('{', sig_pos);
+    if (open_pos == std::string::npos)
+        return false;
+    int depth = 0;
+    for (std::size_t i = open_pos; i < src_text.size(); ++i)
+    {
+        if (src_text[i] == '{')
+            ++depth;
+        else if (src_text[i] == '}')
+        {
+            --depth;
+            if (depth == 0)
+            {
+                out_body = src_text.substr(open_pos, i - open_pos + 1u);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // ============================================================================
-// CE-H4-1（§49 同帧常量冲突）
-// 边界声明：本用例为基于 D3D12SwapChainProxy.cpp / NgxDlssG.cpp 当前控制流的
-// 可执行时序规格复现（非生产胶水函数直测）；未来 L2-Maint 修复 H4-1 时必须将
-// 对应决策抽入 NgxDlssG.h 纯逻辑层并改接本测试，禁止仅改 Mock 宣布转绿。
+// CE-H4-1（§49 同帧常量冲突 — 已修复，CO-H4-1-GAP-RESET-01 v2）
+// 直接验证 NgxDlssG.h 的 FrameStateMachine 新方法，并将只读源码锚点收紧至目标函数体。
 // ============================================================================
 void test_ce_h4_1(const std::string &proxy_src, const std::string &dlssg_src,
-                  bool strict_mode)
+                  bool /*strict_mode*/)
 {
-    // 只读源码锚点校验：防止 Mock 与真实源码静默漂移。
-    const std::size_t gap_pos = proxy_src.find("streamline_gap_reset");
+    // 1) 代理侧长间隔重置分支锚点（收紧至 if (!bg && ... >= 1000) 块内）。
+    std::string proxy_gap_body;
+    const bool proxy_gap_found = extract_function_body(
+        proxy_src, "if (!bg && last != 0 && now > last && (now - last) >= 1000)",
+        proxy_gap_body);
+    const std::size_t gap_cb_pos =
+        proxy_gap_body.find("m_cb.streamline.on_gap_reset(m_cb.streamline.user, this);");
+    const std::size_t bg_fb_pos =
+        proxy_gap_body.find("else if (m_cb.streamline.on_background != nullptr)");
     const bool proxy_anchors_ok =
-        gap_pos != std::string::npos &&
-        proxy_src.find("if (!bg && last != 0 && now > last && (now - last) >= 1000)") !=
-            std::string::npos &&
-        proxy_src.find("m_cb.streamline.on_background(m_cb.streamline.user, this, true);") !=
-            std::string::npos &&
-        proxy_src.find("m_cb.streamline.on_background(m_cb.streamline.user, this, false);") !=
+        proxy_gap_found && gap_cb_pos != std::string::npos &&
+        bg_fb_pos != std::string::npos && gap_cb_pos < bg_fb_pos;
+
+    // 2) NgxDlssG.cpp 目标函数体作用域锚点。
+    std::string submit_body, pre_body, post_body, suspend_body, gap_body;
+    const bool submit_ok_fn = extract_function_body(
+        dlssg_src, "void on_upscale_submit(const void *input, void *context", submit_body);
+    const bool pre_ok_fn = extract_function_body(
+        dlssg_src, "void on_present_pre(void *proxy_swapchain) noexcept", pre_body);
+    const bool post_ok_fn = extract_function_body(
+        dlssg_src, "void on_present_post(void *proxy_swapchain, std::int32_t present_hr,",
+        post_body);
+    const bool suspend_ok_fn = extract_function_body(
+        dlssg_src, "static void suspend_common(const char *reason, bool mark_sm) noexcept",
+        suspend_body);
+    const bool gap_ok_fn = extract_function_body(
+        dlssg_src, "void on_gap_reset_pre() noexcept", gap_body);
+
+    const bool dlssg_submit_anchors =
+        submit_ok_fn &&
+        submit_body.find("g_frame_sm.forced_off_this_frame") != std::string::npos &&
+        submit_body.find("g_frame_sm.try_begin_constants_send()") != std::string::npos &&
+        submit_body.find("!g_frame_sm.forced_off_this_frame &&") != std::string::npos;
+    const bool dlssg_pre_anchors =
+        pre_ok_fn &&
+        pre_body.find("g_frame_sm.try_begin_constants_send()") != std::string::npos &&
+        pre_body.find("if (!act.forced_off)") != std::string::npos;
+    const bool dlssg_post_anchors =
+        post_ok_fn &&
+        post_body.find("was_3d = g_frame_sm.is_3d_frame && !g_frame_sm.forced_off_this_frame;") !=
             std::string::npos;
+    const bool dlssg_suspend_anchors =
+        suspend_ok_fn &&
+        suspend_body.find("if (act.send_reset_constants)") != std::string::npos;
+    const bool dlssg_gap_anchors =
+        gap_ok_fn &&
+        gap_body.find("act = g_frame_sm.on_gap_reset_pre();") != std::string::npos &&
+        gap_body.find("if (!act.keep_active_token)") != std::string::npos &&
+        gap_body.find("if (act.send_reset_constants)") != std::string::npos;
 
-    const std::size_t suspend_pos =
-        dlssg_src.find("static void suspend_common(const char *reason, bool mark_sm) noexcept");
-    const bool dlssg_suspend_ok =
-        suspend_pos != std::string::npos &&
-        dlssg_src.find("const bool prev_suspended = g_frame_sm.suspended;", suspend_pos) !=
-            std::string::npos &&
-        dlssg_src.find("act = g_frame_sm.on_suspend_pre();", suspend_pos) !=
-            std::string::npos &&
-        dlssg_src.find("g_frame_sm.suspended = prev_suspended;", suspend_pos) !=
-            std::string::npos &&
-        dlssg_src.find("if (act.send_options_off)\n        best_effort_options_off();",
-                       suspend_pos) != std::string::npos &&
-        dlssg_src.find("suspend_common(\"background\", false);", suspend_pos) !=
-            std::string::npos;
+    const bool anchors_ok = proxy_anchors_ok && dlssg_submit_anchors && dlssg_pre_anchors &&
+                            dlssg_post_anchors && dlssg_suspend_anchors && dlssg_gap_anchors;
+    CHECK(proxy_anchors_ok);
+    CHECK(dlssg_submit_anchors);
+    CHECK(dlssg_pre_anchors);
+    CHECK(dlssg_post_anchors);
+    CHECK(dlssg_suspend_anchors);
+    CHECK(dlssg_gap_anchors);
 
-    const bool dlssg_submit_present_ok =
-        dlssg_src.find("sc.motionVectorsDilated = dilated_ok ? sl::Boolean::eTrue : sl::Boolean::eFalse;") !=
-            std::string::npos &&
-        dlssg_src.find("act = g_frame_sm.on_present_pre();") != std::string::npos &&
-        dlssg_src.find("se_sl_set_constants(g_core.set_constants, &sc, ft, &vp);") !=
-            std::string::npos;
-
-    struct ConstCall
-    {
-        std::uint64_t token = 0u;
-        bool reset = false;
-        bool dilated = false;
-        bool identity_cam = false;
-    };
-
+    // 3) 场景 A：3D 帧已提交常量 -> gap_reset 强降级保留 token -> on_present_pre 保持 eOff ->
+    //    on_present_post 按 was_3d=false 闭合，同 token 全程仅发 1 次常量。
     ngx_dlssg::FrameStateMachine sm {};
-    std::uint64_t next_token = 1u;
-    std::uint64_t cur_token = 0u;
-    std::uint32_t options_off_calls = 0u;
-    std::vector<ConstCall> calls;
-
-    // 1) 3D 帧 on_upscale_submit：分配 ft1 并提交真实常量（reset=false, dilated=true）。
     const ngx_dlssg::SubmitActions sub = sm.on_upscale_submit(true, false);
-    const bool submit_ok = sub.accepted && sub.acquire_token && sub.send_constants &&
-                           sub.set_tags && sm.tags_set && sm.in_frame && !sm.present_pre_done;
-    cur_token = next_token++;
-    const std::uint64_t ft1 = cur_token;
+    CHECK(sub.accepted && sub.acquire_token && sm.in_frame && sm.is_3d_frame && sm.tags_set);
+    CHECK(!sm.constants_sent && !sm.forced_off_this_frame);
 
-    ngx_dlssg::ConstantsInput ci_3d {};
-    ci_3d.jitter_x = 0.25f;
-    ci_3d.jitter_y = -0.125f;
-    ci_3d.render_w = 2560.0f;
-    ci_3d.render_h = 1440.0f;
-    ci_3d.display_w = 3840.0f;
-    ci_3d.display_h = 2160.0f;
-    ci_3d.motion_scale_x = 2560.0f;
-    ci_3d.motion_scale_y = 1440.0f;
-    ci_3d.reset = false;
-    ci_3d.motion_vectors_dilated = true;
-    const ngx_dlssg::ConstantsData cd_3d = ngx_dlssg::build_constants(ci_3d);
-    calls.push_back({ ft1, cd_3d.reset, cd_3d.motion_vectors_dilated,
-                      is_identity_4x4(cd_3d.camera_view_to_clip) });
+    const bool first_send_ok = sm.try_begin_constants_send();
+    const bool second_send_blocked = !sm.try_begin_constants_send();
+    CHECK(first_send_ok);
+    CHECK(second_send_blocked);
+    CHECK(sm.constants_sent);
 
-    // 2) streamline_gap_reset -> set_background_suspended(true) -> suspend_common("background", false)。
-    //    保存并恢复 suspended，清空 tags_set / in_frame / present_pre_done，
-    //    仍持局部变量 ft1 写单位阵 + reset=true，并调 best_effort_options_off()。
-    const bool prev_suspended = sm.suspended;
-    const ngx_dlssg::SuspendActions sact = sm.on_suspend_pre();
-    sm.suspended = prev_suspended;
-    const std::uint64_t ft_suspend = cur_token;
-    cur_token = 0u;
-    const bool suspend_state_ok = !sm.suspended && !sm.tags_set && !sm.in_frame &&
-                                  !sm.present_pre_done && ft_suspend == ft1;
+    const ngx_dlssg::GapResetActions gr = sm.on_gap_reset_pre();
+    CHECK(gr.active && gr.keep_active_token && gr.clear_tags && gr.send_options_off);
+    CHECK(!gr.send_reset_constants && gr.mark_discontinuity);
+    CHECK(sm.in_frame && sm.token_acquired && sm.is_3d_frame);
+    CHECK(sm.forced_off_this_frame && sm.constants_sent && !sm.tags_set);
+    CHECK(!sm.try_begin_constants_send());
 
-    if (ft_suspend != 0u)
-    {
-        ngx_dlssg::ConstantsInput ci_sup {};
-        ci_sup.reset = true;
-        ci_sup.render_w = 3840.0f;
-        ci_sup.render_h = 2160.0f;
-        ci_sup.display_w = 3840.0f;
-        ci_sup.display_h = 2160.0f;
-        ci_sup.motion_scale_x = 3840.0f;
-        ci_sup.motion_scale_y = 2160.0f;
-        const ngx_dlssg::ConstantsData cd_sup = ngx_dlssg::build_constants(ci_sup);
-        calls.push_back({ ft_suspend, cd_sup.reset, cd_sup.motion_vectors_dilated,
-                          is_identity_4x4(cd_sup.camera_view_to_clip) });
-    }
-    if (sact.send_options_off)
-        ++options_off_calls;
-
-    // 3) streamline_gap_reset 紧接 set_background_suspended(false)（不改动 sm.suspended），
-    //    随后进入 on_present_pre()：走非 3D 分支且 act.clear_tags == false，新取 ft2 写第 3 次常量。
     const ngx_dlssg::PresentPreActions pact = sm.on_present_pre();
-    const bool pre_state_ok = pact.is_non_3d && !pact.clear_tags && pact.acquire_token;
-    std::uint64_t ft2 = 0u;
-    if (pact.acquire_token)
-    {
-        ft2 = next_token++;
-        cur_token = ft2;
-    }
-    if (pact.send_constants)
-    {
-        ngx_dlssg::ConstantsInput ci_pre {};
-        ci_pre.reset = pact.reset;
-        ci_pre.render_w = 3840.0f;
-        ci_pre.render_h = 2160.0f;
-        ci_pre.display_w = 3840.0f;
-        ci_pre.display_h = 2160.0f;
-        ci_pre.motion_scale_x = 3840.0f;
-        ci_pre.motion_scale_y = 2160.0f;
-        const ngx_dlssg::ConstantsData cd_pre = ngx_dlssg::build_constants(ci_pre);
-        calls.push_back({ ft2, cd_pre.reset, cd_pre.motion_vectors_dilated,
-                          is_identity_4x4(cd_pre.camera_view_to_clip) });
-    }
+    CHECK(!pact.is_non_3d && pact.forced_off && pact.pcl_count == 2u);
+    CHECK(pact.pcl_markers[0] == 3u && pact.pcl_markers[1] == 4u);
+    const bool was_3d_a = sm.is_3d_frame && !sm.forced_off_this_frame;
+    CHECK(!was_3d_a);
 
-    const bool anchors_ok = proxy_anchors_ok && dlssg_suspend_ok && dlssg_submit_present_ok;
-    const bool seq_valid = submit_ok && suspend_state_ok && pre_state_ok &&
-                           cd_3d.valid && (ft2 != 0u) && (ft2 != ft1);
-    const bool defect_reproduced =
-        (calls.size() == 3u) &&
-        (calls[0].token == ft1 && !calls[0].reset && calls[0].dilated) &&
-        (calls[1].token == ft1 && calls[1].reset && !calls[1].dilated && calls[1].identity_cam) &&
-        (calls[2].token == ft2 && calls[2].reset && !calls[2].dilated && calls[2].identity_cam) &&
-        (!pact.clear_tags) && (options_off_calls == 1u);
+    const ngx_dlssg::PresentPostActions post_a = sm.on_present_post(0);
+    CHECK(post_a.emit_present_end && post_a.query_state);
+    CHECK(!sm.in_frame && !sm.constants_sent && !sm.forced_off_this_frame);
 
-    std::printf("  [CE-H4-1] anchors=%d calls=%zu ft1_conflict=%d clear_tags=%d options_off=%u\n",
-                anchors_ok ? 1 : 0, calls.size(),
-                (calls.size() >= 2u && calls[0].token == calls[1].token &&
-                 calls[0].reset != calls[1].reset) ? 1 : 0,
-                pact.clear_tags ? 1 : 0, options_off_calls);
+    // 4) 场景 B：3D 帧在 L9412/L9550 之间（尚未发常量）遇 gap_reset，仍保留 token 并置 constants_sent。
+    ngx_dlssg::FrameStateMachine sm_mid {};
+    CHECK(sm_mid.on_upscale_submit(true, false).accepted);
+    const ngx_dlssg::GapResetActions gr_mid = sm_mid.on_gap_reset_pre();
+    CHECK(gr_mid.active && gr_mid.keep_active_token && gr_mid.send_reset_constants);
+    CHECK(sm_mid.constants_sent && sm_mid.forced_off_this_frame);
+    CHECK(!sm_mid.try_begin_constants_send());
+    CHECK(sm_mid.on_present_pre().forced_off);
+    CHECK(sm_mid.on_present_post(0).emit_present_end);
 
-    check_strict_defect(strict_mode, "CE-H4-1", defect_reproduced, anchors_ok && seq_valid);
+    // 5) 场景 C：无活跃 3D 帧时 gap_reset 清理状态并标记中断，随后 on_present_pre 走非 3D 且仅发 1 次常量。
+    ngx_dlssg::FrameStateMachine sm_non3d {};
+    const ngx_dlssg::GapResetActions gr_idle = sm_non3d.on_gap_reset_pre();
+    CHECK(gr_idle.active && !gr_idle.keep_active_token && gr_idle.send_options_off);
+    CHECK(!gr_idle.send_reset_constants && gr_idle.mark_discontinuity);
+    const ngx_dlssg::PresentPreActions pact_n3 = sm_non3d.on_present_pre();
+    CHECK(pact_n3.is_non_3d && !pact_n3.forced_off && pact_n3.acquire_token);
+    CHECK(sm_non3d.try_begin_constants_send());
+    CHECK(!sm_non3d.try_begin_constants_send());
+    CHECK(sm_non3d.on_present_post(0).emit_present_end);
+
+    // 6) 场景 D：suspended / disabled 下 on_gap_reset_pre 均早退返回全 false。
+    ngx_dlssg::FrameStateMachine sm_sup {};
+    sm_sup.suspended = true;
+    const ngx_dlssg::GapResetActions gr_sup = sm_sup.on_gap_reset_pre();
+    CHECK(!gr_sup.active && !gr_sup.send_options_off && !gr_sup.send_reset_constants);
+    ngx_dlssg::FrameStateMachine sm_dis {};
+    sm_dis.disabled = true;
+    const ngx_dlssg::GapResetActions gr_dis = sm_dis.on_gap_reset_pre();
+    CHECK(!gr_dis.active && !gr_dis.send_options_off && !gr_dis.send_reset_constants);
+
+    // 7) 场景 E：on_suspend_pre 边界（已发常量不重发；未发常量需补发 reset）。
+    ngx_dlssg::FrameStateMachine sm_s1 {};
+    CHECK(sm_s1.on_upscale_submit(true, false).accepted);
+    CHECK(sm_s1.try_begin_constants_send());
+    const ngx_dlssg::SuspendActions sa1 = sm_s1.on_suspend_pre();
+    CHECK(sa1.send_options_off && sa1.clear_tags && !sa1.send_reset_constants);
+
+    ngx_dlssg::FrameStateMachine sm_s2 {};
+    CHECK(sm_s2.on_upscale_submit(true, false).accepted);
+    const ngx_dlssg::SuspendActions sa2 = sm_s2.on_suspend_pre();
+    CHECK(sa2.send_options_off && sa2.clear_tags && sa2.send_reset_constants);
+
+    // 8) 场景 F：未预热 L9412 复查命中 forced_off 后走 on_token_acquire_failed 回滚清零。
+    ngx_dlssg::FrameStateMachine sm_rb {};
+    CHECK(sm_rb.on_upscale_submit(true, false).accepted);
+    CHECK(sm_rb.on_gap_reset_pre().keep_active_token);
+    sm_rb.on_token_acquire_failed();
+    CHECK(!sm_rb.in_frame && !sm_rb.token_acquired && !sm_rb.constants_sent &&
+          !sm_rb.forced_off_this_frame);
+
+    std::printf("  [CE-H4-1] anchors=%d keep_token=%d forced_off=%d was_3d=%d send_reset_after_const=%d\n",
+                anchors_ok ? 1 : 0, gr.keep_active_token ? 1 : 0,
+                pact.forced_off ? 1 : 0, was_3d_a ? 1 : 0,
+                gr.send_reset_constants ? 1 : 0);
 }
 
 // ============================================================================
