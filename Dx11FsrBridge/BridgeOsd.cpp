@@ -460,7 +460,7 @@ bool upload_font_atlas_locked(ID3D11Device *device, float scale)
         "预设覆盖渲染重组标准质量轻量高性能开销通过为"
         "异步计算队列原版目标动态锐化最高兼容稳定探测回退显刷率"
         "减轻区域重影画面清晰且佳取消勾选将显式混合"
-        "™使在板");
+        "™使在板跳以免冲突此");
     builder.BuildRanges(&ranges);
 
     wchar_t win_dir[MAX_PATH] {};
@@ -1148,9 +1148,12 @@ void poll_hotkey_and_tick_locked(bool prechecked_down = false)
 
 // ---- ImGui 单页紧凑界面（按当前激活后端条件显示 FFX / NGX 专属项）----
 
-void help_tooltip(const char *zh, const char *en)
+void help_tooltip(const char *zh, const char *en, bool allow_disabled = false)
 {
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+    ImGuiHoveredFlags flags = ImGuiHoveredFlags_DelayShort;
+    if (allow_disabled)
+        flags |= ImGuiHoveredFlags_AllowWhenDisabled;
+    if (ImGui::IsItemHovered(flags))
     {
         ImGui::BeginTooltip();
         ImGui::PushTextWrapPos(ImGui::GetFontSize() * 24.0f);
@@ -1688,12 +1691,26 @@ void draw_single_page_body()
 
     // 2026-12-28：Anti-Lag 2 限帧作用于 FFX 交换链整体（超分为 FFX 时即便帧生成走 DLSS-G 也要能调），
     // 故按「超分为 FFX 或帧生成后端为 FFX FG」显示；仍在 opti_takeover 禁用区间内。
+    // 2027-01-02：AMD 显卡实际运行 XeFG 时已跳过内置 Anti-Lag 2，禁用滑块并悬停提示原因；回落 FFX 后恢复可调。
     if (is_native || fg_backend_native)
     {
+        const bool al2_disabled_xefg =
+            bridge_osd_logic::antilag2_max_fps_disabled_by_amd_xefg(
+                g_rt.fg_is_xefg, g_rt.gpu_vendor_id);
+        if (al2_disabled_xefg)
+            ImGui::BeginDisabled(true);
         ImGui::SetNextItemWidth(combo_w);
         ImGui::SliderInt(tr("Anti-Lag 2 限帧", "Anti-Lag 2 Max FPS"),
                          &g_cfg.ffx_antilag2_max_fps, 0, 360,
                          g_cfg.ffx_antilag2_max_fps == 0 ? tr("不限 (0)", "Off (0)") : "%d FPS");
+        if (al2_disabled_xefg)
+        {
+            ImGui::EndDisabled();
+            help_tooltip(
+                "AMD 显卡运行 XeFG 时已跳过内置 Anti-Lag 2 以避免帧节拍冲突，此限帧项当前不生效。",
+                "Built-in Anti-Lag 2 is skipped on AMD GPUs while XeFG is active to avoid frame-pacing conflicts; this FPS cap is inactive.",
+                true);
+        }
     }
 
     if (opti_takeover)

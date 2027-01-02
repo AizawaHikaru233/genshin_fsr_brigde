@@ -212,6 +212,27 @@ int main()
         CHECK(!mock.dtor_called);
     }
 
+    // ---- DX11 Anti-Lag 2 运行门控（XeFG 接管期动态屏蔽 & 建链失败回落原生 DX11 恢复）----
+    {
+        // 1) XeFG 设备已初始化但尚未建链 / 建链失败且 FFX 代理也失败回到原生 DX11：
+        //    xefg_swapchain_active=false，允许原生 DX11 Anti-Lag 2 正常运行
+        CHECK(should_run_dx11_antilag2(true, false, false, false));
+
+        // 2) XeFG 交换链实际接管期间：屏蔽 DX11 Anti-Lag 2
+        CHECK(!should_run_dx11_antilag2(true, false, false, true));
+
+        // 3) 模拟生命周期：XeFG 接管 -> 销毁/回退原生 DX11，非进程级单向锁存，立即可恢复
+        bool xefg_active = true;
+        CHECK(!should_run_dx11_antilag2(true, false, false, xefg_active));
+        xefg_active = false;
+        CHECK(should_run_dx11_antilag2(true, false, false, xefg_active));
+
+        // 4) 其他阻断条件：未启 Anti-Lag 2 / 已选 Reflex / DXGI_PRESENT_TEST
+        CHECK(!should_run_dx11_antilag2(false, false, false, false));
+        CHECK(!should_run_dx11_antilag2(true, true, false, false));
+        CHECK(!should_run_dx11_antilag2(true, false, true, false));
+    }
+
     std::printf("AmdAntiLag2Test: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

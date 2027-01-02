@@ -746,6 +746,7 @@ inline constexpr bool should_auto_disable_fg_on_yield(bool fg_enabled,
 struct RuntimeSnapshot
 {
     std::string gpu_name;
+    std::uint32_t gpu_vendor_id = 0u;
     std::string bridge_version;
     std::string backend_label;
     std::string version_label;
@@ -784,6 +785,15 @@ struct RuntimeSnapshot
     std::vector<ModelVersionOption> ngx_sr_options;
     std::vector<ModelVersionOption> ngx_fg_options;
 };
+
+// 2027-01-02（AMD XeFG 禁用 Anti-Lag 2 限帧控件）：
+// 仅当 AMD 显卡（0x1002）且原生 XeFG 实际运行时返回 true；
+// 回落 FFX FG（fg_is_xefg=false）或非 AMD 显卡时返回 false，保留原有可调行为。
+inline constexpr bool antilag2_max_fps_disabled_by_amd_xefg(
+    bool fg_is_xefg, std::uint32_t gpu_vendor_id) noexcept
+{
+    return fg_is_xefg && gpu_vendor_id == 0x1002u;
+}
 
 // FbFrameGenBackend 取值（与 Dx11FsrBridge.cpp 的 BackendPref 枚举一致；该枚举不对外暴露，故此处本地定义）。
 inline constexpr int k_frame_gen_backend_auto = 0;

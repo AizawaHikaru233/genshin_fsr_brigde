@@ -1106,29 +1106,26 @@ void test_xefg_low_latency_policy()
 {
     using namespace xefg_native;
 
-    // AMD GPU (0x1002)：无论 FbLowLatency 开关与后端配置如何，XeFG 均跳过 Anti-Lag 2（并让 DX11 退让）
-    CHECK(select_xefg_low_latency_action(true, 0, 0x1002u) == LowLatencyAction::SkipAmdAntiLag);
-    CHECK(select_xefg_low_latency_action(true, 1, 0x1002u) == LowLatencyAction::SkipAmdAntiLag);
-    CHECK(select_xefg_low_latency_action(true, 2, 0x1002u) == LowLatencyAction::SkipAmdAntiLag);
-    CHECK(select_xefg_low_latency_action(false, 0, 0x1002u) == LowLatencyAction::SkipAmdAntiLag);
-    CHECK(select_xefg_low_latency_action(false, 1, 0x1002u) == LowLatencyAction::SkipAmdAntiLag);
-    CHECK(select_xefg_low_latency_action(false, 2, 0x1002u) == LowLatencyAction::SkipAmdAntiLag);
-
-    // NVIDIA GPU (0x10DE)：仅在启用低延迟且后端为 auto(0) 或 ngx(2) 时启用原生 Reflex
-    CHECK(select_xefg_low_latency_action(true, 0, 0x10DEu) == LowLatencyAction::InitNvReflex);
-    CHECK(select_xefg_low_latency_action(true, 2, 0x10DEu) == LowLatencyAction::InitNvReflex);
-    CHECK(select_xefg_low_latency_action(true, 1, 0x10DEu) == LowLatencyAction::None);
-    CHECK(select_xefg_low_latency_action(true, -1, 0x10DEu) == LowLatencyAction::None);
-    CHECK(select_xefg_low_latency_action(true, 3, 0x10DEu) == LowLatencyAction::None);
-    CHECK(select_xefg_low_latency_action(false, 0, 0x10DEu) == LowLatencyAction::None);
-    CHECK(select_xefg_low_latency_action(false, 1, 0x10DEu) == LowLatencyAction::None);
-    CHECK(select_xefg_low_latency_action(false, 2, 0x10DEu) == LowLatencyAction::None);
-
-    // Intel (0x8086) 与未知厂商：不启用
-    CHECK(select_xefg_low_latency_action(true, 0, 0x8086u) == LowLatencyAction::None);
-    CHECK(select_xefg_low_latency_action(true, 1, 0x8086u) == LowLatencyAction::None);
-    CHECK(select_xefg_low_latency_action(true, 2, 0x8086u) == LowLatencyAction::None);
-    CHECK(select_xefg_low_latency_action(true, 0, 0u) == LowLatencyAction::None);
+    // 全厂商（AMD / NVIDIA / Intel / 0 / 其他未知）× 开关（off/on）× 后端（含 -1/3 越界值）完整笛卡尔积验证
+    constexpr std::uint32_t kVendors[] = { 0x1002u, 0x10DEu, 0x8086u, 0u, 0x1234u };
+    constexpr bool kEnabled[] = { false, true };
+    constexpr int kBackends[] = { -1, 0, 1, 2, 3 };
+    for (std::uint32_t vendor : kVendors)
+    {
+        for (bool enabled : kEnabled)
+        {
+            for (int backend : kBackends)
+            {
+                const LowLatencyAction expected =
+                    (vendor == 0x1002u)
+                        ? LowLatencyAction::SkipAmdAntiLag
+                        : ((vendor == 0x10DEu && enabled && (backend == 0 || backend == 2))
+                               ? LowLatencyAction::InitNvReflex
+                               : LowLatencyAction::None);
+                CHECK(select_xefg_low_latency_action(enabled, backend, vendor) == expected);
+            }
+        }
+    }
 }
 
 } // namespace

@@ -3,7 +3,6 @@
 
 #include "XeFgNative.h"
 #include "XeFgSwapChain.h"
-#include "../AmdAntiLag2.h"
 
 #include <algorithm>
 #include <atomic>
@@ -572,8 +571,8 @@ bool init_xefg_ngx(ID3D12Device *device)
               wide_to_utf8(dll_dir).c_str());
 
     // 2027-01-02（XeFG + AMD Anti-Lag 2 冲突治理）：遵循 Bridge FbLowLatency / FbLowLatencyBackend，
-    // AMD GPU 在 XeFG 模式下跳过 DX12 Anti-Lag 2 并让 DX11 Anti-Lag 2 退让，
-    // 避免驱动在 Present 内忙等/插入等待与 XeFgSwapChain 异步呈现线程冲突。
+    // AMD GPU 在 XeFG 模式下跳过 DX12 Anti-Lag 2（避免驱动在 Present 内忙等/插入等待与异步呈现线程冲突）；
+    // DX11 回退路径的 Anti-Lag 2 由 Dx11FsrBridge.cpp 的 hooked_present 按 XeFG 实际接管态动态屏蔽。
     switch (select_xefg_low_latency_action(
         cfg.low_latency_enabled, cfg.low_latency_backend, gpu.vendor_id))
     {
@@ -582,7 +581,6 @@ bool init_xefg_ngx(ID3D12Device *device)
                                g_state.log_fn.load(std::memory_order_acquire));
         break;
     case LowLatencyAction::SkipAmdAntiLag:
-        amd_antilag2::dx11_yield_to_dx12();
         xefg_logf(g_state.log_fn, 3,
                   "xefg antilag2 skipped reason=xefg_present_pacing (disable Radeon Anti-Lag in Adrenalin)");
         break;
