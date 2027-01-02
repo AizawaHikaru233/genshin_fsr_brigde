@@ -204,6 +204,8 @@ if(DX11FSRBRIDGE_DIAGNOSTICS_ON)
     target_sources(Dx11FsrBridge PRIVATE NgxDiagCopyGpu.cpp)
     # 2026-12-18（NPC 名牌拖影取证）：单帧 ColorRT 写入抓录 + 可选 PS 跳过验证探针（仅诊断构型）。
     target_sources(Dx11FsrBridge PRIVATE NameplateProbe.cpp)
+    # 2027-01-01（CO-RESEARCH-01 M1）：原始输入边界只读诊断探针（仅诊断构型；默认关闭）。
+    target_sources(Dx11FsrBridge PRIVATE ResearchCapture.cpp ResearchFrameTrace.cpp)
 endif()
 
 # 侧车 trace 探针：**只在显式打开时**进源列表并定义宏（默认 OFF ⇒ 一行都不编译）。
@@ -856,6 +858,33 @@ if(DX11FSRBRIDGE_BUILD_TESTS)
         fsrbridge_configure_test(PerfProbeTest)
         target_include_directories(PerfProbeTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
         add_test(NAME PerfProbeTest COMMAND PerfProbeTest)
+
+        # 2027-01-01（CO-RESEARCH-01 M1）：原始输入捕获探针纯逻辑 + 独立 D3D11 校准测试。
+        # 仅诊断构型 + BUILD_TESTS 构建与注册；不依赖游戏/NGX/Streamline/FFX SDK。
+        add_executable(ResearchCaptureTest
+            ResearchCaptureTest.cpp
+            ResearchCapture.cpp
+            ResearchFrameTrace.cpp
+        )
+        fsrbridge_configure_test(ResearchCaptureTest)
+        target_compile_definitions(ResearchCaptureTest PRIVATE DX11FSRBRIDGE_ENABLE_DIAGNOSTICS=1 RESEARCH_CAPTURE_TEST=1)
+        target_include_directories(ResearchCaptureTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        target_link_libraries(ResearchCaptureTest PRIVATE d3d11 d3d12 dxgi d3dcompiler)
+        add_test(NAME ResearchCaptureLogicTest COMMAND ResearchCaptureTest --logic)
+        add_test(NAME ResearchCaptureD3D11Test COMMAND ResearchCaptureTest --d3d11)
+
+        # 2027-01-02（CO-RESEARCH-03）：单帧上游 D3D11 绘制/Pass 溯源追踪器单元测试（仅诊断构型）。
+        add_executable(ResearchFrameTraceTest
+            ResearchFrameTraceTest.cpp
+            ResearchFrameTrace.cpp
+            ResearchCapture.cpp
+            OutlineWidthPatcher.cpp
+        )
+        fsrbridge_configure_test(ResearchFrameTraceTest)
+        target_compile_definitions(ResearchFrameTraceTest PRIVATE DX11FSRBRIDGE_ENABLE_DIAGNOSTICS=1 RESEARCH_CAPTURE_TEST=1)
+        target_include_directories(ResearchFrameTraceTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        target_link_libraries(ResearchFrameTraceTest PRIVATE d3d11 d3d12 dxgi d3dcompiler)
+        add_test(NAME ResearchFrameTraceTest COMMAND ResearchFrameTraceTest)
     else()
         message(STATUS "Dx11FsrBridge: 跳过诊断专用 test target "
             "(PerfProbeTest / FbInputDumpTest) —— 发布构建不编译诊断代码")

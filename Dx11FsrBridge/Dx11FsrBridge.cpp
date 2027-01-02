@@ -59,6 +59,8 @@
 #endif
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
 #include "NameplateProbe.h"
+#include "ResearchCapture.h"
+#include "ResearchFrameTrace.h"
 #endif
 #include "BridgeLogger.h"
 #include "PerfProbe.h"
@@ -150,6 +152,14 @@ constexpr std::size_t k_idx_draw = k_context_base_methods + 6;
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
 constexpr std::size_t k_idx_draw_indexed_instanced = k_context_base_methods + 13;
 constexpr std::size_t k_idx_draw_instanced = k_context_base_methods + 14;
+// 2027-01-02（CO-RESEARCH-03）：已对照 Windows SDK 10.0.26100.0\um\d3d11.h ID3D11DeviceContextVtbl 核验（均 < 115 < 128）。
+constexpr std::size_t k_idx_draw_indexed_instanced_indirect = k_context_base_methods + 32;
+constexpr std::size_t k_idx_draw_instanced_indirect = k_context_base_methods + 33;
+constexpr std::size_t k_idx_dispatch_indirect = k_context_base_methods + 35;
+constexpr std::size_t k_idx_clear_uav_uint = k_context_base_methods + 44;
+constexpr std::size_t k_idx_clear_uav_float = k_context_base_methods + 45;
+constexpr std::size_t k_idx_resolve_subresource = k_context_base_methods + 50;
+constexpr std::size_t k_idx_execute_command_list = k_context_base_methods + 51;
 #endif
 constexpr std::size_t k_idx_om_set_render_targets = k_context_base_methods + 26;
 constexpr std::size_t k_idx_om_set_render_targets_and_uavs = k_context_base_methods + 27;
@@ -757,6 +767,10 @@ std::unordered_map<std::uint64_t, ShaderInfo> g_compute_shader_info;
 std::unordered_map<std::uint64_t, ShaderInfo> g_vertex_shader_info;
 std::unordered_map<std::uint64_t, ShaderInfo> g_pixel_shader_info;
 std::unordered_map<std::uint64_t, ShaderInfo> g_compute_shader_info_by_hash;
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+// 2027-01-02（CO-RESEARCH-03）：描边 VS 指针集合，受 g_shader_info_mutex 保护，create 时防 ABA 覆盖/擦除。
+std::unordered_set<std::uint64_t> g_outline_vs_keys;
+#endif
 std::mutex g_buffer_info_mutex;
 std::unordered_map<std::uint64_t, BufferInfo> g_buffer_info;
 struct MappedBufferInfo
@@ -832,7 +846,14 @@ using draw_indexed_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, U
 using draw_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT);
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
 using draw_indexed_instanced_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT, UINT, INT, UINT);
-using draw_instanced_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT, UINT);
+using draw_instanced_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT, UINT, UINT);
+using draw_indexed_instanced_indirect_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11Buffer *, UINT);
+using draw_instanced_indirect_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11Buffer *, UINT);
+using dispatch_indirect_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11Buffer *, UINT);
+using clear_uav_uint_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11UnorderedAccessView *, const UINT[4]);
+using clear_uav_float_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11UnorderedAccessView *, const FLOAT[4]);
+using resolve_subresource_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11Resource *, UINT, ID3D11Resource *, UINT, DXGI_FORMAT);
+using execute_command_list_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11CommandList *, BOOL);
 #endif
 using map_fn = HRESULT(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11Resource *, UINT, D3D11_MAP, UINT, D3D11_MAPPED_SUBRESOURCE *);
 using unmap_fn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11Resource *, UINT);
@@ -1001,6 +1022,13 @@ draw_fn g_original_draw = nullptr;
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
 draw_indexed_instanced_fn g_original_draw_indexed_instanced = nullptr;
 draw_instanced_fn g_original_draw_instanced = nullptr;
+draw_indexed_instanced_indirect_fn g_original_draw_indexed_instanced_indirect = nullptr;
+draw_instanced_indirect_fn g_original_draw_instanced_indirect = nullptr;
+dispatch_indirect_fn g_original_dispatch_indirect = nullptr;
+clear_uav_uint_fn g_original_clear_uav_uint = nullptr;
+clear_uav_float_fn g_original_clear_uav_float = nullptr;
+resolve_subresource_fn g_original_resolve_subresource = nullptr;
+execute_command_list_fn g_original_execute_command_list = nullptr;
 #endif
 map_fn g_original_map = nullptr;
 unmap_fn g_original_unmap = nullptr;
@@ -5933,6 +5961,12 @@ void STDMETHODCALLTYPE hooked_om_set_render_targets_and_uavs(
 
 void STDMETHODCALLTYPE hooked_dispatch(ID3D11DeviceContext *context, UINT group_x, UINT group_y, UINT group_z)
 {
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    if (research_frame_trace::is_recording())
+        research_frame_trace::record_dispatch(
+            context, research_frame_trace::EventApi::Dispatch,
+            group_x, group_y, group_z, 0);
+#endif
     g_original_dispatch(context, group_x, group_y, group_z);
 }
 
@@ -7404,6 +7438,26 @@ void log_sdk234_skip_reason(
 //
 // 外部依赖仅 5 个：context、call_params，以及 color/depth/motion 三张纹理（用于记录格式）。
 
+// 2027-01-01（CO-RESEARCH-01 M1）：原始输入捕获探针的编译期宏/路径标记（仅诊断构型）。
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+std::string research_capture_macro_flags()
+{
+    std::string flags = "DX11FSRBRIDGE_ENABLE_DIAGNOSTICS=1";
+#if defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
+    flags += ";DX11FSRBRIDGE_RELEASE_RUNTIME=1";
+#else
+    flags += ";DX11FSRBRIDGE_RELEASE_RUNTIME=0";
+#endif
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    flags += ";DX11FSRBRIDGE_ENABLE_NGX=1";
+#endif
+#if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
+    flags += ";DX11FSRBRIDGE_ENABLE_DLSSG=1";
+#endif
+    return flags;
+}
+#endif
+
 // 2026-12-17（多机位斜切分屏串台）：禁止做成模板函数——此前未使用的 DrawCall 模板参数
 // 让 hooked_draw_indexed 与 hooked_draw 各自实例化了一份 try_fb_upscale_draw，
 // 导致内部 sdk234_insts[8] 等 29 个 static 状态分裂成两套互不可见的副本，跨 Draw/DrawIndexed
@@ -7415,6 +7469,11 @@ bool try_fb_upscale_draw(
 {
     if (context == nullptr)
         return false;
+
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    // 2027-01-02：只认入口时已发布的票；本次调用早退由同一局部令牌闭合。
+    research_capture::DrawCapture rc_draw(context);
+#endif
 
     // 两个调用点（hooked_draw / hooked_draw_indexed）都已在本帧对该 draw inspect
     // 过一次并传入结果；这里不再回退重查，避免按需查询模式下的重复内省。
@@ -9130,6 +9189,70 @@ bool try_fb_upscale_draw(
                     }
                 }
                 {
+                // 2027-01-01（CO-RESEARCH-01 M1）：观察时刻 A —— 深度选源/DSV 替换前的原生候选。
+                // 只读查询当前 SRV 槽位（按 draw_info 实际槽位，不写死 t0/t2/t3）与 OM DSV；
+                // 不修改绑定、不改变任何选源/绘制/参数。上一轮 bound_srvs/bound_dsv 已释放，
+                // 故在替换处之前只读重查。仅诊断构型且已武装时进入。
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                if (rc_draw.claim(match_inst, call_gen, call_params.instance))
+                {
+                    ID3D11ShaderResourceView *rc_srvs[128] = {};
+                    UINT rc_srv_count = 0;
+                    const UINT rc_slot_values[4] = { color_slot, depth_slot, motion_slot, transparency_slot };
+                    for (UINT rc_slot : rc_slot_values)
+                    {
+                        if (rc_slot < 128u && rc_slot + 1u > rc_srv_count)
+                            rc_srv_count = rc_slot + 1u;
+                    }
+                    if (rc_srv_count != 0)
+                        context->PSGetShaderResources(0, rc_srv_count, rc_srvs);
+                    ID3D11RenderTargetView *rc_rtvs[4] = {};
+                    ID3D11DepthStencilView *rc_dsv = nullptr;
+                    context->OMGetRenderTargets(4, rc_rtvs, &rc_dsv);
+                    for (auto *rc_rtv : rc_rtvs)
+                        if (rc_rtv != nullptr)
+                            rc_rtv->Release();
+
+                    research_capture::PreSelectionObservation rc_pre {};
+                    auto rc_get_srv = [&](UINT rc_slot) -> ID3D11ShaderResourceView *
+                    {
+                        return rc_slot < rc_srv_count ? rc_srvs[rc_slot] : nullptr;
+                    };
+                    rc_pre.color_srv = rc_get_srv(color_slot);
+                    rc_pre.color_srv_slot = color_slot;
+                    rc_pre.depth_srv = rc_get_srv(depth_slot);
+                    rc_pre.depth_srv_slot = depth_slot;
+                    rc_pre.motion_srv = rc_get_srv(motion_slot);
+                    rc_pre.motion_srv_slot = motion_slot;
+                    rc_pre.transparency_srv = rc_get_srv(transparency_slot);
+                    rc_pre.transparency_srv_slot = transparency_slot;
+                    rc_pre.dsv = rc_dsv;
+                    rc_pre.has_instance_key = match_inst != 0;
+                    rc_pre.instance_key = match_inst;
+                    rc_pre.has_render_generation = call_gen != 0;
+                    rc_pre.render_generation = call_gen;
+                    rc_pre.has_frame_index = call_gen != 0;
+                    rc_pre.frame_index = call_params.frame_index;
+                    rc_pre.match_path = match_path;
+                    rc_pre.output_rtv_slot = output_slot;
+                    bool rc_probe_on12 = false, rc_gpu_only = false;
+                    ffx::interop_capabilities(rc_probe_on12, rc_gpu_only);
+                    // 2027-01-01（代码审核 MAJOR 1）：ffx::interop_capabilities 的 dx11on12 只是
+                    // 能力探测（本仓库无赋值恒 false），不代表当前 context；真实 On12 由模块对
+                    // context 的 ID3D11Device 做 QueryInterface(IID_ID3D11On12Device) 检测。
+                    // gpu_only_transport 是 native FFX 正常路径，仅记录元数据，不拒绝采集。
+                    (void)rc_probe_on12;
+                    rc_pre.interop.dx11on12 = false;
+                    rc_pre.interop.gpu_only_transport = rc_gpu_only;
+                    rc_pre.macro_flags = research_capture_macro_flags();
+                    rc_draw.pre(rc_pre);
+                    for (UINT rc_i = 0; rc_i < rc_srv_count; ++rc_i)
+                        if (rc_srvs[rc_i] != nullptr)
+                            rc_srvs[rc_i]->Release();
+                    if (rc_dsv != nullptr)
+                        rc_dsv->Release();
+                }
+#endif
                 // 绑定深度（slot2 SRV）实测内容全 0（bits3x3 全 00000000）——
                 // 非游戏真实深度缓冲。改用当前 draw 的 DSV 资源（场景深度缓冲本体）：
                 // 只要 accumulate 时 DSV 仍绑定则优先替代，否则回退原绑定纹理。
@@ -9793,10 +9916,101 @@ bool try_fb_upscale_draw(
                 // 2026-12-31（延迟同步 Present 跨 API 围栏等待）：mode=streamline 已在 Present 内立即等待
                 // next_v_post，此处仅作防御性排空入口；mode=sync / ffx_fg 的延迟等待由 ffx::dispatch() 后的后缓冲入口排空。
                 d3d12_proxy::notify_midframe_before_upscale_dispatch();
+                // 2027-01-01（CO-RESEARCH-01 M1）：观察时刻 B —— 选源后、ffx::dispatch 前的实际 FrameInput。
+                // 记录实际纹理/格式/尺寸/jitter/motion_scale/reset/相机来源与识别/路由状态；
+                // 与时刻 A 关联到同一捕获事件；只读，不改变任何参数或后端行为。
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                if (rc_draw.wants_post())
+                {
+                    research_capture::PostSelectionObservation rc_post {};
+                    rc_post.color = sdk_in.color;
+                    rc_post.depth = sdk_in.depth;
+                    rc_post.motion = sdk_in.motion;
+                    rc_post.transparency = sdk_in.transparency;
+                    rc_post.output_target = sdk_in.output_target;
+                    rc_post.render_w = sdk_in.render_w;
+                    rc_post.render_h = sdk_in.render_h;
+                    rc_post.display_w = sdk_in.display_w;
+                    rc_post.display_h = sdk_in.display_h;
+                    rc_post.jitter_x = sdk_in.jitter_x;
+                    rc_post.jitter_y = sdk_in.jitter_y;
+                    rc_post.motion_scale_x = sdk_in.motion_scale_x;
+                    rc_post.motion_scale_y = sdk_in.motion_scale_y;
+                    rc_post.frame_time_delta_ms = sdk_in.frame_time_delta_ms;
+                    rc_post.reset = sdk_in.reset;
+                    rc_post.use_reactive_mask = sdk_in.use_reactive_mask;
+                    rc_post.enable_sharpening = sdk_in.enable_sharpening;
+                    rc_post.sharpness = sdk_in.sharpness;
+                    rc_post.camera_near = sdk_in.camera_near;
+                    rc_post.camera_far = sdk_in.camera_far;
+                    rc_post.camera_fov_vertical = sdk_in.camera_fov_vertical;
+                    rc_post.camera_pose_valid = sdk_in.camera_pose_valid;
+                    rc_post.camera_struct_valid = sdk_in.camera_pose.valid;
+                    rc_post.camera_struct_orthographic = sdk_in.camera_pose.orthographic;
+                    rc_post.camera_struct_camera_id = sdk_in.camera_pose.camera_id;
+                    rc_post.camera_struct_fov_v_rad = sdk_in.camera_pose.fov_v_rad;
+                    rc_post.camera_struct_aspect = sdk_in.camera_pose.aspect;
+                    rc_post.camera_struct_near_z = sdk_in.camera_pose.near_z;
+                    rc_post.camera_struct_far_z = sdk_in.camera_pose.far_z;
+                    rc_post.camera_position_source = call_params.camera_pose.valid
+                        ? "render_token_camera_pose"
+                        : (sdk_in.camera_pose_valid ? "latest_camera_pose" : "fallback_defaults");
+                    rc_post.camera_struct_source = call_params.camera.valid
+                        ? "captured_camera"
+                        : "absent";
+                    rc_post.jitter_source = jit_src_name != nullptr ? jit_src_name : "";
+                    rc_post.jitter_mode = jit_mode;
+                    rc_post.jitter_delay = g_config.fb_jitter_delay;
+                    rc_post.render_jitter_valid = render_jitter_valid;
+                    rc_post.match_path = match_path;
+                    rc_post.match_token_candidates = match_token_candidates;
+                    rc_post.match_token_ghosts = match_token_ghosts;
+                    rc_post.has_instance_key = match_inst != 0;
+                    rc_post.instance_key = match_inst;
+                    rc_post.has_render_generation = call_gen != 0;
+                    rc_post.render_generation = call_gen;
+                    rc_post.has_frame_index = call_gen != 0;
+                    rc_post.frame_index = call_params.frame_index;
+                    rc_post.color_srv_slot = color_slot;
+                    rc_post.depth_srv_slot = depth_slot;
+                    rc_post.motion_srv_slot = motion_slot;
+                    rc_post.transparency_srv_slot = transparency_slot;
+                    rc_post.output_rtv_slot = output_slot;
+                    rc_post.call_dims_mismatch =
+                        call_params.render_w != sdk_in.render_w ||
+                        call_params.render_h != sdk_in.render_h ||
+                        call_params.display_w != sdk_in.display_w ||
+                        call_params.display_h != sdk_in.display_h;
+                    rc_post.backend_name = ffx::backend() == ffx::BackendKind::Ngx ? "ngx" : "native";
+                    const char *rc_version = ffx::selected_version_name();
+                    rc_post.selected_version = rc_version != nullptr ? rc_version : "";
+                    rc_post.pq_chain_active = ffx::pq_chain_active();
+                    const char *rc_flags = ffx::create_flags_hex();
+                    rc_post.create_flags_hex = rc_flags != nullptr ? rc_flags : "";
+                    bool rc_probe_on12 = false, rc_gpu_only = false;
+                    ffx::interop_capabilities(rc_probe_on12, rc_gpu_only);
+                    // 2027-01-01（代码审核 MAJOR 1）：同 A 时刻，真实 On12 由模块检测；
+                    // ffx::interop_capabilities 的 dx11on12 探测值不写入拒绝字段，gpu_only 仅记录。
+                    (void)rc_probe_on12;
+                    rc_post.interop.dx11on12 = false;
+                    rc_post.interop.gpu_only_transport = rc_gpu_only;
+                    rc_post.macro_flags = research_capture_macro_flags();
+                    rc_draw.post(rc_post, call_params.instance);
+                }
+#endif
                 const bool ffx_dispatched = ffx::dispatch(sdk_in, context, call_params.instance);
                 d3d12_proxy::notify_midframe_before_backbuffer_write();
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                rc_draw.receipt(ffx_dispatched);
+#endif
                 if (ffx_dispatched)
                 {
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                    // 2027-01-02（CO-RESEARCH-03）：置于 DLSS-G 宏块外，保证任意 NGX/DLSSG 构型均能启动单帧溯源。
+                    rc_draw.after_upscale_submit(
+                        sdk_in.render_w, sdk_in.render_h,
+                        g_p1_present_epoch.load(std::memory_order_relaxed));
+#endif
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
                     // 2026-12-26（FFX 超分 + NGX/OptiScaler DLSS-G 协同）：双后端均已提供 D3D11 depth/mv 快照，
                     // 不再限定仅 NGX 超分才能向 DLSS-G 提交帧（未激活时内部 1 次原子读早退）。
@@ -10594,13 +10808,18 @@ void STDMETHODCALLTYPE hooked_draw_indexed_instanced(
                                      start_index_location, base_vertex_location);
     if (nameplate_probe::is_skip_active() && nameplate_probe::should_skip_draw(context))
         return;
+    if (research_frame_trace::is_recording())
+        research_frame_trace::record_draw(
+            context, research_frame_trace::EventApi::DrawIndexedInstanced,
+            index_count_per_instance, instance_count, start_index_location,
+            base_vertex_location, start_instance_location, 0, false);
     g_original_draw_indexed_instanced(context, index_count_per_instance, instance_count,
                                       start_index_location, base_vertex_location, start_instance_location);
 }
 
 void STDMETHODCALLTYPE hooked_draw_instanced(
     ID3D11DeviceContext *context, UINT vertex_count_per_instance, UINT instance_count,
-    UINT start_vertex_location)
+    UINT start_vertex_location, UINT start_instance_location)
 {
     if (nameplate_probe::is_capturing())
         nameplate_probe::record_draw(context, nameplate_probe::DrawApi::DrawInstanced,
@@ -10608,8 +10827,13 @@ void STDMETHODCALLTYPE hooked_draw_instanced(
                                      start_vertex_location, 0);
     if (nameplate_probe::is_skip_active() && nameplate_probe::should_skip_draw(context))
         return;
+    if (research_frame_trace::is_recording())
+        research_frame_trace::record_draw(
+            context, research_frame_trace::EventApi::DrawInstanced,
+            vertex_count_per_instance, instance_count, start_vertex_location,
+            0, start_instance_location, 0, false);
     g_original_draw_instanced(context, vertex_count_per_instance, instance_count,
-                              start_vertex_location);
+                              start_vertex_location, start_instance_location);
 }
 #endif
 
@@ -10646,6 +10870,13 @@ void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT in
                     },
                     &args))
             {
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                // 2027-01-02（Note 2）：重定向到 OverlayRT 的 draw 单独记账，序列化时禁置 touches_color=true。
+                if (research_frame_trace::is_recording())
+                    research_frame_trace::record_draw(
+                        context, research_frame_trace::EventApi::DrawIndexed,
+                        index_count, 1, start_index_location, base_vertex_location, 0, 0, true);
+#endif
                 return;
             }
         }
@@ -10716,6 +10947,12 @@ void STDMETHODCALLTYPE hooked_draw_indexed(ID3D11DeviceContext *context, UINT in
     // Phase 1：FSR2 合成族预处理 pass 跳过（仅当上一帧累积 pass 被桥成功替换且未超时）
     if (fb_family_skip_gate(context, index_count, true))
         return;
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    if (research_frame_trace::is_recording())
+        research_frame_trace::record_draw(
+            context, research_frame_trace::EventApi::DrawIndexed,
+            index_count, 1, start_index_location, base_vertex_location, 0, 0, false);
+#endif
     // ⚠️ 内省窗口只包住这一次调用（B105）：`perf_inspect_scope` 在出口按情况记
     // "本次耗时"或"未内省 = 0"，两槽样本集合因此恒等。
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
@@ -10850,6 +11087,12 @@ void STDMETHODCALLTYPE hooked_draw(ID3D11DeviceContext *context, UINT vertex_cou
                     },
                     &args))
             {
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+                if (research_frame_trace::is_recording())
+                    research_frame_trace::record_draw(
+                        context, research_frame_trace::EventApi::Draw,
+                        vertex_count, 1, start_vertex_location, 0, 0, 0, true);
+#endif
                 return;
             }
         }
@@ -10899,6 +11142,12 @@ void STDMETHODCALLTYPE hooked_draw(ID3D11DeviceContext *context, UINT vertex_cou
     // Phase 1：FSR2 合成族预处理 pass 跳过（仅当上一帧累积 pass 被桥成功替换且未超时）
     if (fb_family_skip_gate(context, vertex_count, false))
         return;
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    if (research_frame_trace::is_recording())
+        research_frame_trace::record_draw(
+            context, research_frame_trace::EventApi::Draw,
+            vertex_count, 1, start_vertex_location, 0, 0, 0, false);
+#endif
 #if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
     perf_inspect_scope.start();
 #endif
@@ -11035,11 +11284,20 @@ void STDMETHODCALLTYPE hooked_rs_set_viewports(ID3D11DeviceContext *context, UIN
 
 void STDMETHODCALLTYPE hooked_copy_resource(ID3D11DeviceContext *context, ID3D11Resource *dst, ID3D11Resource *src)
 {
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    if (research_frame_trace::is_recording())
+        research_frame_trace::record_copy_resource(context, dst, src);
+#endif
     g_original_copy_resource(context, dst, src);
 }
 
 void STDMETHODCALLTYPE hooked_copy_subresource_region(ID3D11DeviceContext *context, ID3D11Resource *dst, UINT dst_subresource, UINT dst_x, UINT dst_y, UINT dst_z, ID3D11Resource *src, UINT src_subresource, const D3D11_BOX *src_box)
 {
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    if (research_frame_trace::is_recording())
+        research_frame_trace::record_copy_subresource_region(
+            context, dst, dst_subresource, dst_x, dst_y, dst_z, src, src_subresource, src_box);
+#endif
     g_original_copy_subresource_region(context, dst, dst_subresource, dst_x, dst_y, dst_z, src, src_subresource, src_box);
 }
 
@@ -11073,13 +11331,94 @@ void STDMETHODCALLTYPE hooked_update_subresource(ID3D11DeviceContext *context, I
 
 void STDMETHODCALLTYPE hooked_clear_rtv(ID3D11DeviceContext *context, ID3D11RenderTargetView *rtv, const FLOAT color[4])
 {
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    if (research_frame_trace::is_recording())
+        research_frame_trace::record_clear_rtv(context, rtv, color);
+#endif
     g_original_clear_rtv(context, rtv, color);
 }
 
 void STDMETHODCALLTYPE hooked_clear_dsv(ID3D11DeviceContext *context, ID3D11DepthStencilView *dsv, UINT flags, FLOAT depth, UINT8 stencil)
 {
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    if (research_frame_trace::is_recording())
+        research_frame_trace::record_clear_dsv(context, dsv, flags, depth, stencil);
+#endif
     g_original_clear_dsv(context, dsv, flags, depth, stencil);
 }
+
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+void STDMETHODCALLTYPE hooked_draw_indexed_instanced_indirect(
+    ID3D11DeviceContext *context, ID3D11Buffer *buffer_for_args, UINT aligned_byte_offset)
+{
+    if (research_frame_trace::is_recording())
+        research_frame_trace::record_draw(
+            context, research_frame_trace::EventApi::DrawIndexedInstancedIndirect,
+            0, 0, 0, 0, 0, aligned_byte_offset, false);
+    if (g_original_draw_indexed_instanced_indirect != nullptr)
+        g_original_draw_indexed_instanced_indirect(context, buffer_for_args, aligned_byte_offset);
+}
+
+void STDMETHODCALLTYPE hooked_draw_instanced_indirect(
+    ID3D11DeviceContext *context, ID3D11Buffer *buffer_for_args, UINT aligned_byte_offset)
+{
+    if (research_frame_trace::is_recording())
+        research_frame_trace::record_draw(
+            context, research_frame_trace::EventApi::DrawInstancedIndirect,
+            0, 0, 0, 0, 0, aligned_byte_offset, false);
+    if (g_original_draw_instanced_indirect != nullptr)
+        g_original_draw_instanced_indirect(context, buffer_for_args, aligned_byte_offset);
+}
+
+void STDMETHODCALLTYPE hooked_dispatch_indirect(
+    ID3D11DeviceContext *context, ID3D11Buffer *buffer_for_args, UINT aligned_byte_offset)
+{
+    if (research_frame_trace::is_recording())
+        research_frame_trace::record_dispatch(
+            context, research_frame_trace::EventApi::DispatchIndirect,
+            0, 0, 0, aligned_byte_offset);
+    if (g_original_dispatch_indirect != nullptr)
+        g_original_dispatch_indirect(context, buffer_for_args, aligned_byte_offset);
+}
+
+void STDMETHODCALLTYPE hooked_clear_uav_uint(
+    ID3D11DeviceContext *context, ID3D11UnorderedAccessView *uav, const UINT values[4])
+{
+    if (research_frame_trace::is_recording())
+        research_frame_trace::record_clear_uav_uint(context, uav, values);
+    if (g_original_clear_uav_uint != nullptr)
+        g_original_clear_uav_uint(context, uav, values);
+}
+
+void STDMETHODCALLTYPE hooked_clear_uav_float(
+    ID3D11DeviceContext *context, ID3D11UnorderedAccessView *uav, const FLOAT values[4])
+{
+    if (research_frame_trace::is_recording())
+        research_frame_trace::record_clear_uav_float(context, uav, values);
+    if (g_original_clear_uav_float != nullptr)
+        g_original_clear_uav_float(context, uav, values);
+}
+
+void STDMETHODCALLTYPE hooked_resolve_subresource(
+    ID3D11DeviceContext *context, ID3D11Resource *dst, UINT dst_subresource,
+    ID3D11Resource *src, UINT src_subresource, DXGI_FORMAT format)
+{
+    if (research_frame_trace::is_recording())
+        research_frame_trace::record_resolve_subresource(
+            context, dst, dst_subresource, src, src_subresource, format);
+    if (g_original_resolve_subresource != nullptr)
+        g_original_resolve_subresource(context, dst, dst_subresource, src, src_subresource, format);
+}
+
+void STDMETHODCALLTYPE hooked_execute_command_list(
+    ID3D11DeviceContext *context, ID3D11CommandList *cmd_list, BOOL restore_context_state)
+{
+    if (research_frame_trace::is_recording())
+        research_frame_trace::record_execute_command_list(context, cmd_list, restore_context_state);
+    if (g_original_execute_command_list != nullptr)
+        g_original_execute_command_list(context, cmd_list, restore_context_state);
+}
+#endif
 
 void STDMETHODCALLTYPE hooked_ps_set_samplers(
     ID3D11DeviceContext *context, UINT start_slot, UINT count, ID3D11SamplerState *const *samplers)
@@ -11259,6 +11598,90 @@ void install_context_hooks(ID3D11DeviceContext *context)
     {
         patches.emplace_back(k_idx_ps_set_samplers, reinterpret_cast<void *>(&hooked_ps_set_samplers));
     }
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    // 2027-01-02（CO-RESEARCH-03 / Note 4 & Note 5）：仅 FrameTrace 武装成功时轻量只读探测并挂新 7 槽位与复用 5 槽位。
+    if (research_capture::wants_frame_trace_hooks())
+    {
+        auto push_unique_patch = [&patches](std::size_t slot, void *fn)
+        {
+            for (const auto &existing : patches)
+            {
+                if (existing.first == slot)
+                    return;
+            }
+            patches.emplace_back(slot, fn);
+        };
+        auto slot_readable_full_ptr = [](void **base, std::size_t slot) noexcept -> bool
+        {
+            MEMORY_BASIC_INFORMATION mbi {};
+            if (VirtualQuery(&base[slot], &mbi, sizeof(mbi)) != sizeof(mbi))
+                return false;
+            if (mbi.State != MEM_COMMIT)
+                return false;
+            if ((mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS | PAGE_EXECUTE)) != 0)
+                return false;
+            // 2027-01-02（MINOR-1）：确保当前页剩余字节完整覆盖整个 void* 槽位，避免跨页尾半槽读。
+            const auto slot_addr = reinterpret_cast<std::uintptr_t>(&base[slot]);
+            const auto region_base = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
+            if (slot_addr < region_base || mbi.RegionSize < sizeof(void *) ||
+                slot_addr - region_base > mbi.RegionSize - sizeof(void *))
+                return false;
+            return true;
+        };
+        auto slot_exec_ro = [&](void **base, std::size_t slot) noexcept -> bool
+        {
+            for (std::size_t i = 0; i <= slot; ++i)
+            {
+                if (!slot_readable_full_ptr(base, i))
+                    return false;
+            }
+            void *entry = base[slot];
+            if (entry == nullptr)
+                return false;
+            MEMORY_BASIC_INFORMATION target {};
+            if (VirtualQuery(entry, &target, sizeof(target)) != sizeof(target))
+                return false;
+            if (target.State != MEM_COMMIT || target.RegionSize == 0)
+                return false;
+            constexpr DWORD k_exec_mask =
+                PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+            return (target.Protect & k_exec_mask) != 0;
+        };
+        auto attach_trace_slot = [&](std::size_t slot, auto &orig_fn, auto hooked_fn)
+        {
+            if (orig_fn == nullptr && slot_exec_ro(vtable, slot))
+                orig_fn = reinterpret_cast<std::remove_reference_t<decltype(orig_fn)>>(vtable[slot]);
+            if (orig_fn != nullptr)
+                push_unique_patch(slot, reinterpret_cast<void *>(hooked_fn));
+        };
+        attach_trace_slot(k_idx_draw_indexed_instanced_indirect,
+                          g_original_draw_indexed_instanced_indirect,
+                          &hooked_draw_indexed_instanced_indirect);
+        attach_trace_slot(k_idx_draw_instanced_indirect,
+                          g_original_draw_instanced_indirect,
+                          &hooked_draw_instanced_indirect);
+        attach_trace_slot(k_idx_dispatch_indirect,
+                          g_original_dispatch_indirect,
+                          &hooked_dispatch_indirect);
+        attach_trace_slot(k_idx_clear_uav_uint,
+                          g_original_clear_uav_uint,
+                          &hooked_clear_uav_uint);
+        attach_trace_slot(k_idx_clear_uav_float,
+                          g_original_clear_uav_float,
+                          &hooked_clear_uav_float);
+        attach_trace_slot(k_idx_resolve_subresource,
+                          g_original_resolve_subresource,
+                          &hooked_resolve_subresource);
+        attach_trace_slot(k_idx_execute_command_list,
+                          g_original_execute_command_list,
+                          &hooked_execute_command_list);
+        push_unique_patch(k_idx_dispatch, reinterpret_cast<void *>(&hooked_dispatch));
+        push_unique_patch(k_idx_copy_resource, reinterpret_cast<void *>(&hooked_copy_resource));
+        push_unique_patch(k_idx_copy_subresource_region, reinterpret_cast<void *>(&hooked_copy_subresource_region));
+        push_unique_patch(k_idx_clear_rtv, reinterpret_cast<void *>(&hooked_clear_rtv));
+        push_unique_patch(k_idx_clear_dsv, reinterpret_cast<void *>(&hooked_clear_dsv));
+    }
+#endif
     // 2026-12-23（SDR 独立 UI 重定向）：在 patch vtable 前注入原始未挂钩 OM 函数指针（零重入）。
     d3d12_proxy::set_d3d11_orig_fns(
         g_original_om_set_render_targets,
@@ -12647,9 +13070,36 @@ HRESULT STDMETHODCALLTYPE hooked_create_vertex_shader(ID3D11Device *device, cons
     if (SUCCEEDED(hr) && vertex_shader != nullptr && *vertex_shader != nullptr)
     {
         const auto key = reinterpret_cast<std::uint64_t>(*vertex_shader);
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+        bool trace_check_outline = false;
+        bool trace_is_outline_vs = false;
+        if (research_capture::wants_frame_trace_hooks() &&
+            shader_bytecode != nullptr && bytecode_length != 0)
+        {
+            // 2027-01-02（CO-RESEARCH-03）：独立局部缓冲只读探测描边指纹，绝不替换原字节码。
+            std::vector<std::uint8_t> trace_scratch;
+            const outline_patcher::PatchResult trace_res =
+                outline_patcher::try_patch_vertex_shader(
+                    shader_bytecode,
+                    static_cast<std::size_t>(bytecode_length),
+                    2.0f,
+                    trace_scratch);
+            trace_check_outline = true;
+            trace_is_outline_vs = trace_res.patched;
+        }
+#endif
         {
             std::lock_guard lock(g_shader_info_mutex);
             g_vertex_shader_info[key] = { bytecode_hash, static_cast<std::size_t>(bytecode_length) };
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+            if (trace_check_outline)
+            {
+                if (trace_is_outline_vs)
+                    g_outline_vs_keys.insert(key);
+                else
+                    g_outline_vs_keys.erase(key);
+            }
+#endif
         }
     }
     return hr;
@@ -12671,6 +13121,19 @@ HRESULT STDMETHODCALLTYPE hooked_create_compute_shader(ID3D11Device *device, con
             g_compute_shader_info[key] = info;
             if (bytecode_hash != 0)
                 g_compute_shader_info_by_hash[bytecode_hash] = info;
+        }
+#elif defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+        if (research_capture::wants_frame_trace_hooks())
+        {
+            const std::uint64_t bytecode_hash = shader_bytecode != nullptr && bytecode_length != 0
+                ? fnv1a64(shader_bytecode, static_cast<std::size_t>(bytecode_length))
+                : 0;
+            const auto key = reinterpret_cast<std::uint64_t>(*compute_shader);
+            std::lock_guard lock(g_shader_info_mutex);
+            if (bytecode_hash != 0)
+                g_compute_shader_info[key] = { bytecode_hash, static_cast<std::size_t>(bytecode_length) };
+            else
+                g_compute_shader_info.erase(key);
         }
 #endif
     }
@@ -12865,6 +13328,9 @@ void install_device_hooks(ID3D11Device *device)
 #endif
 #if !defined(DX11FSRBRIDGE_RELEASE_RUNTIME)
     patches.emplace_back(k_idx_device_create_compute_shader, reinterpret_cast<void *>(&hooked_create_compute_shader));
+#elif defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+    if (research_capture::wants_frame_trace_hooks())
+        patches.emplace_back(k_idx_device_create_compute_shader, reinterpret_cast<void *>(&hooked_create_compute_shader));
 #endif
     clone_and_patch_vtable(device, k_device_vtable_size, patches, "device");
 
@@ -14845,6 +15311,108 @@ void initialize()
         for (const std::string &warning : g_config.logging.pending_warnings)
             LOG_WARN(blog::cat::config, warning);
         g_config.logging.pending_warnings.clear();
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+        // 2027-01-01（CO-RESEARCH-01A）：诊断构型在日志器就绪与告警回放后、安装渲染钩子前
+        // 读取独立侧车 ResearchCapture.ini 并尝试武装一次；不新增生产 INI 键，不热重载。
+        // 任何配置缺失/非法/武装失败仅记日志并保持关闭，不影响游戏继续启动或渲染行为。
+        {
+            const research_capture::SidecarArmResult rc_arm =
+                research_capture::arm_from_sidecar(g_module_dir / L"ResearchCapture.ini");
+            if (rc_arm.armed && rc_arm.cfg.manual)
+            {
+                if (rc_arm.cfg.frame_trace)
+                {
+                    research_frame_trace::configure(
+                        [](ID3D11PixelShader *ps) noexcept -> research_frame_trace::ShaderLookupResult
+                        {
+                            try
+                            {
+                                if (ps == nullptr)
+                                    return {};
+                                std::lock_guard lock(g_shader_info_mutex);
+                                const auto it = g_pixel_shader_info.find(reinterpret_cast<std::uint64_t>(ps));
+                                if (it == g_pixel_shader_info.end())
+                                    return {};
+                                return { it->second.hash, it->second.bytecode_size, false };
+                            }
+                            catch (...)
+                            {
+                                return {};
+                            }
+                        },
+                        [](ID3D11VertexShader *vs) noexcept -> research_frame_trace::ShaderLookupResult
+                        {
+                            try
+                            {
+                                if (vs == nullptr)
+                                    return {};
+                                const auto key = reinterpret_cast<std::uint64_t>(vs);
+                                std::lock_guard lock(g_shader_info_mutex);
+                                const auto it = g_vertex_shader_info.find(key);
+                                const bool is_outline = (g_outline_vs_keys.find(key) != g_outline_vs_keys.end());
+                                if (it == g_vertex_shader_info.end())
+                                    return { 0, 0, is_outline };
+                                return { it->second.hash, it->second.bytecode_size, is_outline };
+                            }
+                            catch (...)
+                            {
+                                return {};
+                            }
+                        },
+                        [](ID3D11ComputeShader *cs) noexcept -> research_frame_trace::ShaderLookupResult
+                        {
+                            try
+                            {
+                                if (cs == nullptr)
+                                    return {};
+                                std::lock_guard lock(g_shader_info_mutex);
+                                const auto it = g_compute_shader_info.find(reinterpret_cast<std::uint64_t>(cs));
+                                if (it == g_compute_shader_info.end())
+                                    return {};
+                                return { it->second.hash, it->second.bytecode_size, false };
+                            }
+                            catch (...)
+                            {
+                                return {};
+                            }
+                        },
+                        []() noexcept -> std::uint64_t
+                        {
+                            return g_p1_present_epoch.load(std::memory_order_relaxed);
+                        });
+                }
+                LOG_INFO(blog::cat::probe,
+                    "research_capture mode=manual state=waiting frame_trace=" +
+                        std::string(rc_arm.cfg.frame_trace ? "1" : "0") +
+                        " output_dir=" + wide_path_to_utf8(rc_arm.cfg.output_dir + L"\\manual-01"));
+            }
+            else if (rc_arm.armed)
+            {
+                LOG_INFO(blog::cat::probe,
+                    "research_capture armed=1 max_events=" +
+                        std::to_string(rc_arm.cfg.max_events) +
+                        " use_roi=" + (rc_arm.cfg.use_roi ? "1" : "0") +
+                        " roi=" + std::to_string(rc_arm.cfg.roi.x) + "," +
+                        std::to_string(rc_arm.cfg.roi.y) + "," +
+                        std::to_string(rc_arm.cfg.roi.width) + "," +
+                        std::to_string(rc_arm.cfg.roi.height) +
+                        " output_dir=" + wide_path_to_utf8(rc_arm.cfg.output_dir));
+            }
+            else if (rc_arm.status == research_capture::ConfigLoadStatus::Invalid ||
+                     rc_arm.status == research_capture::ConfigLoadStatus::Loaded)
+            {
+                const std::string reason = rc_arm.reason.empty() ? std::string("unknown")
+                                                                 : rc_arm.reason;
+                LOG_WARN(blog::cat::probe, "research_capture arm_rejected reason=" + reason);
+            }
+            else
+            {
+                const std::string reason = rc_arm.reason.empty() ? std::string("disabled")
+                                                                 : rc_arm.reason;
+                LOG_INFO(blog::cat::probe, "research_capture armed=0 reason=" + reason);
+            }
+        }
+#endif
         // 后端选择状态行（SDS §3.13.2 第 2 条）：在 logger 起来 + 告警回放之后，
         // 按已生效的 ffx::backend() **恰输出一条**，两种模式都可取证。
         // 走 blog::cat::config 并在日志器初始化之后，故不依赖 NGX 编译开关或 ensure_init。
@@ -15269,6 +15837,10 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
             ngx_dlssg::detach_on_process_exit();
 #endif
             sampler_mip_bias::detach_on_process_exit();
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+            // 2027-01-01（CO-RESEARCH-01 M1）：DLL_PROCESS_DETACH 仅原子停机+Detach COM，不 join/不取锁/不晚调 Release。
+            research_capture::detach_on_process_exit();
+#endif
         }
         else
         {
@@ -15290,6 +15862,9 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
             ngx_dlssg::shutdown();
 #endif
             volumetric_cloud_unlock::uninstall();
+#if defined(DX11FSRBRIDGE_ENABLE_DIAGNOSTICS)
+            research_capture::detach_on_process_exit();
+#endif
             // 无锁原子交换 + 校验后 memcpy 还原，满足 loader-lock 纪律。
             uninstall_render_scale_cap_unlock();
         }
