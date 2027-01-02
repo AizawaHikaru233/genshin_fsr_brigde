@@ -494,8 +494,8 @@ struct Config
     bool ngx_cloth_depth_repair = false;
     // 2026-12-28（Issue #38）：DLSS SR 静态世界 FP32 运动矢量去量化开关（NgxSrMvDequant，默认 0=关）。
     bool ngx_sr_mv_dequant = false;
-    // 2027-01-02（CO-LIVE-DSV-DEPTH-01）：同帧实时场景 DSV 深度直通开关（NgxLiveDsvDepth，默认 0=关）。
-    bool ngx_live_dsv_depth = false;
+    // 2027-01-02（CO-LIVE-DSV-DEPTH-01）：同帧实时场景 DSV 深度直通开关（NgxLiveDsvDepth，默认 1=开）。
+    bool ngx_live_dsv_depth = true;
     // 2027-01-02（CO-TRANS-OUTLINE-MV-01）：记录 NgxDepthScale 归一化后是否为 1.0。
     bool ngx_depth_scale_is_one = true;
 #if defined(DX11FSRBRIDGE_ENABLE_DLSSG)
@@ -632,6 +632,11 @@ static std::atomic_bool g_route_applied { false }; // 路由已应用（防止�
 //   与旧代码同形、非本次引入。未改成原子：本值只判一次且写点早于 hook 安装，实测未观察到
 //   问题；但按 §二.4 严格说它不合规，留给后续独立改动（§一.3：不混进本次）。
 static bool g_backend_auto_requested = false;
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+// 2027-01-02（CO-LIVE-DSV-DEPTH-01）：记录显式 native/非法后端静态态与实时 DSV 钩子实际挂齐状态。
+static std::atomic<bool> g_backend_non_ngx_static { false };
+static std::atomic<bool> g_live_dsv_hooks_installed { false };
+#endif
 // 2026-11-14（见上方 RouteSnapshot 注释）：resolved 必须在发布快照**之前**落位，
 // 故不能塞进快照；用原子 + exchange 保证"落位"这件事在并发下只发生一次。
 static std::atomic_bool g_backend_auto_resolved { false };
@@ -2723,10 +2728,10 @@ void load_config()
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxSrMvDequant", 0, config_path.c_str()) != 0;
     ngx::set_sr_mv_dequant(g_config.ngx_sr_mv_dequant);
     ngx12::set_sr_mv_dequant(g_config.ngx_sr_mv_dequant);
-    // 2027-01-02（CO-LIVE-DSV-DEPTH-01）：仅 NGX 后端生效，默认 0（关）；与实时 DSV 追踪器同步。
+    // 2027-01-02（CO-LIVE-DSV-DEPTH-01）：仅 NGX 后端生效，默认 1（开）；
+    // 实际是否启用待后端解析完成后在 FbUpscaleBackend 读取处统一同步。
     g_config.ngx_live_dsv_depth =
-        GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxLiveDsvDepth", 0, config_path.c_str()) != 0;
-    live_dsv_depth::set_enabled(g_config.ngx_live_dsv_depth);
+        GetPrivateProfileIntW(L"Dx11FsrBridge", L"NgxLiveDsvDepth", 1, config_path.c_str()) != 0;
 #endif
     g_config.fb_motion_vectors_jittered =
         GetPrivateProfileIntW(L"Dx11FsrBridge", L"FbMotionVectorsJittered", 0, config_path.c_str()) != 0;
@@ -3209,6 +3214,10 @@ void load_config()
     // 早于 swapchain_hook_needed() 的求值）。
     g_backend_auto_requested = auto_mode;
     ffx::set_backend(ngx_mode ? ffx::BackendKind::Ngx : ffx::BackendKind::Native);
+    // 2027-01-02（CO-LIVE-DSV-DEPTH-01）：仅 ngx 或 auto（等待适配器落位）允许挂钩与预置追踪；
+    // 显式 native 与非法后端保持不挂钩、不追踪。
+    g_backend_non_ngx_static.store(!ngx_mode && !auto_mode, std::memory_order_release);
+    live_dsv_depth::set_enabled(g_config.ngx_live_dsv_depth && (ngx_mode || auto_mode));
 
     // ---- 键 2：NgxApplicationId（uint64；0 → 1337，warn 位由 set_ 内部记）----
     wchar_t appid_buf[32] {};
@@ -11732,9 +11741,9 @@ void install_context_hooks(ID3D11DeviceContext *context)
                              reinterpret_cast<void *>(&hooked_om_set_blend_state));
     }
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
-    // 2027-01-02（CO-LIVE-DSV-DEPTH-01）：仅开启 NgxLiveDsvDepth 时在 Release 构型挂接
-    // CopyResource / ClearDSV 追踪实时 DSV 映射与失效（诊断构型由下方 push_unique_patch 去重）。
-    if (g_config.ngx_live_dsv_depth)
+    // 2027-01-02（CO-LIVE-DSV-DEPTH-01）：仅开启 NgxLiveDsvDepth 且非显式 native/非法后端时在
+    // Release 构型挂接 CopyResource / ClearDSV 追踪实时 DSV 映射与失效（诊断构型由下方 push_unique_patch 去重）。
+    if (g_config.ngx_live_dsv_depth && !g_backend_non_ngx_static.load(std::memory_order_acquire))
     {
         if (g_original_copy_resource != nullptr)
             patches.emplace_back(k_idx_copy_resource,
@@ -11876,7 +11885,34 @@ void install_context_hooks(ID3D11DeviceContext *context)
         g_original_om_set_blend_state,
         g_original_om_set_render_targets);
 #endif
-    clone_and_patch_vtable(context, context_vtable_size(context), patches, "context");
+    const bool context_patched =
+        clone_and_patch_vtable(context, context_vtable_size(context), patches, "context");
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+    // 2027-01-02（CO-LIVE-DSV-DEPTH-01）：仅在 vtable 克隆修补成功且两个槽位实际写入 patches、
+    // 原指针均非空后发布已安装标记，防止 auto->NGX 竞态误关闭；若未挂齐且本意启用，则主动回退关闭以保持状态一致。
+    const bool live_dsv_copy_patched = std::any_of(
+        patches.begin(), patches.end(),
+        [](const auto &p)
+        {
+            return p.first == k_idx_copy_resource;
+        });
+    const bool live_dsv_clear_patched = std::any_of(
+        patches.begin(), patches.end(),
+        [](const auto &p)
+        {
+            return p.first == k_idx_clear_dsv;
+        });
+    if (context_patched && live_dsv_copy_patched && live_dsv_clear_patched &&
+        g_original_copy_resource != nullptr && g_original_clear_dsv != nullptr)
+    {
+        g_live_dsv_hooks_installed.store(true, std::memory_order_release);
+    }
+    else if (g_config.ngx_live_dsv_depth &&
+             !g_backend_non_ngx_static.load(std::memory_order_acquire))
+    {
+        live_dsv_depth::set_enabled(false);
+    }
+#endif
     // 2026-12-18（NPC 名牌分流）：登记分流/合成回调与原始未挂钩函数指针（零递归重入）。
     nameplate_overlay::configure(
         g_config.nameplate_overlay_split,
@@ -12136,6 +12172,10 @@ void install_context_hooks(ID3D11DeviceContext *context)
                 ffx::set_backend(ffx::BackendKind::Native);
                 LOG_INFO(blog::cat::core, "bridge_osd live_backend_switch target=native");
             }
+#if defined(DX11FSRBRIDGE_ENABLE_NGX)
+            // 放在 if 外侧防极端失配漏清，切到 native 时停用实时 DSV 追踪并清空表项。
+            live_dsv_depth::set_enabled(false);
+#endif
         }
         else if (c.fb_upscale_backend == 2)
         {
@@ -12149,6 +12189,9 @@ void install_context_hooks(ID3D11DeviceContext *context)
                 ffx::set_backend(ffx::BackendKind::Ngx);
                 LOG_INFO(blog::cat::core, "bridge_osd live_backend_switch target=ngx");
             }
+            live_dsv_depth::set_enabled(
+                g_config.ngx_live_dsv_depth &&
+                g_live_dsv_hooks_installed.load(std::memory_order_acquire));
 #endif
         }
         else
@@ -12170,6 +12213,9 @@ void install_context_hooks(ID3D11DeviceContext *context)
                 LOG_INFO(blog::cat::core, std::string("bridge_osd live_backend_switch target=auto(") +
                                               (want_ngx ? "ngx)" : "native)"));
             }
+            live_dsv_depth::set_enabled(
+                g_config.ngx_live_dsv_depth && want_ngx &&
+                g_live_dsv_hooks_installed.load(std::memory_order_acquire));
 #else
             ffx::set_backend(ffx::BackendKind::Native);
 #endif
@@ -14934,6 +14980,13 @@ static void apply_backend_auto_result(bool want_ngx, const std::string &note)
 {
 #if defined(DX11FSRBRIDGE_ENABLE_NGX)
     ffx::set_backend(want_ngx ? ffx::BackendKind::Ngx : ffx::BackendKind::Native);
+    // 2027-01-02（CO-LIVE-DSV-DEPTH-01）：落位 Native 时立即停用并清空追踪；
+    // 落位 NGX 且钩子尚未完成安装时不覆写 false，避免并发交错永久静默关闭。
+    if (!want_ngx)
+        live_dsv_depth::set_enabled(false);
+    else if (g_config.ngx_live_dsv_depth &&
+             g_live_dsv_hooks_installed.load(std::memory_order_acquire))
+        live_dsv_depth::set_enabled(true);
     LOG_INFO(blog::cat::config, std::string(ffx::backend() == ffx::BackendKind::Ngx
                                                ? "ngx_core backend=ngx "
                                                : "ngx_core backend=native ") +
