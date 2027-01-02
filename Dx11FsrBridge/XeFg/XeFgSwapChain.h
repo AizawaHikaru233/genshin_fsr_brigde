@@ -26,6 +26,7 @@
 #include "XeFgConfig.h"
 #include "XeFgLowLatency.h"
 #include "XeFgNgxParams.h"
+#include "XeFgSoftLowLatency.h"
 
 namespace xefg_native
 {
@@ -142,6 +143,7 @@ struct DlssgRuntimeOptions
 };
 
 class XeFgSwapChainProxy;
+struct DeferredProxyCleanup;
 
 struct SharedNativeState
 {
@@ -155,6 +157,7 @@ struct SharedNativeState
     std::wstring xess_path;
     std::atomic<LogCallbackFn> log_fn { nullptr };
     std::atomic<bool> cfg_low_latency_enabled { true };
+    std::atomic<bool> cfg_soft_low_latency_enabled { true };
     std::atomic<std::uint32_t> cfg_antilag2_max_fps { 0u };
     std::atomic<bool> cfg_needs_hudless { true };
     std::atomic<std::uint32_t> gpu_vendor_id { 0u };
@@ -172,6 +175,7 @@ struct SharedNativeState
     std::atomic<std::uint32_t> active_multiplier { 1u };
     std::atomic<bool> fg_active { false };
     std::atomic<bool> shutting_down { false };
+    std::atomic<bool> process_exiting { false };
     std::atomic<bool> process_detaching { false };
     std::atomic<bool> reflex_enabled { false };
     std::atomic<bool> reflex_boost { false };
@@ -187,7 +191,19 @@ struct SharedNativeState
     std::uint32_t retired_fence_count = 0u;
     std::atomic<ID3D12Fence *> inputs_completion_fence { nullptr };
     std::atomic<std::uint64_t> last_inputs_fence_value { 0u };
+
+    // 进程内非设备移除场景下，若代理析构时 GPU 仍未在限时内排空，将仍在飞的 D3D12 资源与交换链
+    // 移交至此延迟回收链表，待围栏完成或设备移除后在重建/关停路径主动回收，避免 UAF 与 HWND 永久占锁。
+    std::mutex deferred_mtx;
+    DeferredProxyCleanup *deferred_head = nullptr;
+    ID3D12Device *pending_ngx_shutdown_device = nullptr;
+    std::uint64_t pending_ngx_shutdown_epoch = 0u;
+    std::atomic<std::uint32_t> deferred_count { 0u };
+    std::atomic<bool> has_pending_ngx_shutdown { false };
 };
+
+void reap_deferred_cleanups(SharedNativeState *shared, std::uint32_t wait_ms) noexcept;
+bool has_deferred_cleanups(const SharedNativeState *shared) noexcept;
 
 class XeFgSwapChainProxy final : public IDXGISwapChain4
 {
@@ -201,12 +217,22 @@ public:
         bool allow_tearing);
     ~XeFgSwapChainProxy();
 
+    struct DrainOutcome
+    {
+        bool drained = false;
+        bool worker_stopped = false;
+        bool gpu_idle = false;
+        bool device_removed = false;
+    };
+
     bool InitializeResources();
+    DrainOutcome DrainAndStopDetailed(bool permanent_shutdown);
     bool DrainAndStop(bool permanent_shutdown);
     bool ShutdownAndDrain();
     void ReleaseNgxResources();
     bool TryAddRef() noexcept;
     void WaitForFirstGenerated() noexcept;
+    void WaitSoftLowLatency(SoftLlMode mode, std::uint32_t max_output_fps) noexcept;
 
     IDXGISwapChain3 *GetNativeSwapChain() const noexcept { return m_real_swapchain; }
     ID3D12CommandQueue *GetCommandQueue() const noexcept { return m_cmd_queue; }
@@ -296,6 +322,7 @@ private:
         UINT sync_interval = 0u;
         UINT flags = 0u;
         double dt_real_us = 16666.0;
+        double wake_us = 0.0;          // 帧首采样放行时刻（供延迟遥测计算 in2g0 / in2real）
         bool only_interpolated = false;
         bool fixed_four = false;       // 仅固定 4×（驱动 FirstGeneratedGate 原生 Reflex 低基帧预排队限流）
         bool fixed_group_pace = false; // 固定 3×/4×（驱动 FourPace 跨组均匀节拍）
@@ -342,7 +369,10 @@ private:
     static unsigned __stdcall PresentThreadEntry(void *arg) noexcept;
     void PresentThreadMain();
 
-    std::uint32_t ResolveFrameGenCount(const DlssgRuntimeOptions &opts);
+    std::uint32_t ResolveFrameGenCount(
+        const DlssgRuntimeOptions &opts,
+        std::uint32_t active_cap_fps,
+        bool cap_dominant);
     float DetectDisplayRefreshRate();
     static double NowUs();
     bool IsTrueBacklog() const noexcept;
@@ -365,6 +395,7 @@ private:
     bool m_dedicated_present_queue = false;
 
     DXGI_SWAP_CHAIN_DESC1 m_desc {};
+    HWND m_hwnd = nullptr;
     std::uint32_t m_width = 0u;
     std::uint32_t m_height = 0u;
     DXGI_FORMAT m_format = DXGI_FORMAT_UNKNOWN;
@@ -409,6 +440,9 @@ private:
     HANDLE m_present_fence_event = nullptr;
     HANDLE m_main_present_fence_event = nullptr;
     std::uint64_t m_present_fence_val = 0u;
+    // 队列提交后 Signal 失败标记（0=d2c/cmd_queue, 1=eval_queue, 2=present_queue）：
+    // 若提交与析构 WaitGpuIdle 补发均失败且设备未报移除，禁止延迟回收按旧围栏值提前放行。
+    std::atomic<bool> m_queue_untracked[3] {};
 
     SimpleNgxParameter m_eval_params;
 
@@ -428,13 +462,13 @@ private:
     std::uint32_t m_dt_history_cursor = 0u;
     double m_last_gen0_ready_us = 0.0;
     double m_gpu_period_us = 0.0;
+    std::atomic<double> m_gpu_period_atomic_us { 0.0 };
     double m_gpu_dt_history[kDtWindowSize] {};
     std::uint32_t m_gpu_dt_count = 0u;
     std::uint32_t m_gpu_dt_cursor = 0u;
     double m_last_real_present_us = 0.0;
-    std::uint32_t m_dynamic_current_n = 1u;
-    std::uint32_t m_dynamic_pending_n = 1u;
-    std::uint32_t m_dynamic_stable_frames = 0u;
+    DynamicMfgController m_dynamic_mfg {};
+    std::atomic<double> m_active_cap_period_us { 0.0 };
     float m_cached_refresh_hz = 0.0f;
 
     std::mutex m_eval_mtx;
@@ -460,6 +494,27 @@ private:
     std::uint32_t m_done_waiters = 0u;
 
     FirstGeneratedGate m_first_gate {};
+    SoftLowLatencyController m_soft_ll {};
+    HANDLE m_soft_ll_timer = nullptr;
+    HANDLE m_soft_ll_wake_event = nullptr;
+    bool m_soft_ll_idle_abort_armed = false;
+    std::uint32_t m_soft_ll_prev_mult = 0u;
+    struct SoftLlTelemetry
+    {
+        double sleep_sum_us = 0.0;
+        std::uint64_t sleep_samples = 0u;
+        double pw_sum_us = 0.0;
+        std::uint64_t pw_samples = 0u;
+        double in2g0_sum_us = 0.0;
+        std::uint64_t in2g0_samples = 0u;
+        double in2real_sum_us = 0.0;
+        std::uint64_t in2real_samples = 0u;
+        std::uint64_t bubble_hits = 0u;
+        std::uint64_t early_wakes = 0u;
+        double last_margin_us = 0.0;
+        SoftLlMode last_mode = SoftLlMode::Off;
+        std::uint32_t last_cap_fps = 0u;
+    } m_soft_ll_stats {};
     HANDLE m_worker_handle = nullptr;
     std::uint32_t m_worker_thread_id = 0u;
 };

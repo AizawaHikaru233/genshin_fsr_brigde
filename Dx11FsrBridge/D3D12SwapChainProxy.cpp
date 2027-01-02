@@ -7597,11 +7597,19 @@ MrtOut main(float4 pos : SV_Position)
 
             void exit_fullscreen_if_needed_locked()
             {
-                if (m_real_sc && m_fullscreen.exchange(false, std::memory_order_acq_rel))
+                if (!m_real_sc)
+                    return;
+                const bool hwnd_valid = (m_hwnd == nullptr || IsWindow(m_hwnd) != FALSE);
+                bool need_exit = m_fullscreen.exchange(false, std::memory_order_acq_rel);
+                StateCallLockOwnerScope state_call_owner(this);
+                if (!need_exit && hwnd_valid)
                 {
-                    StateCallLockOwnerScope state_call_owner(this);
-                    (void)m_real_sc->SetFullscreenState(FALSE, nullptr);
+                    BOOL cur_fs = FALSE;
+                    if (SUCCEEDED(m_real_sc->GetFullscreenState(&cur_fs, nullptr)) && cur_fs != FALSE)
+                        need_exit = true;
                 }
+                if (need_exit && hwnd_valid)
+                    (void)m_real_sc->SetFullscreenState(FALSE, nullptr);
             }
 
             void destroy_release_all(HWND *out_boundary_hwnd = nullptr, DWORD *out_boundary_tid = nullptr)

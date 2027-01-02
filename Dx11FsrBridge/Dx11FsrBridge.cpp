@@ -322,6 +322,7 @@ struct Config
     bool xefg_sharp = true;
     std::string xefg_tweaks;
     bool xefg_async_compute = true;
+    bool xefg_soft_low_latency = true;
     ngx_dlssg::DilateMvConfig xefg_dilate_mv { ngx_dlssg::DilateMvMode::Off, 0u };
     // 2026-12-25（Feat OSD v2）：内置 OSD 叠加层与常驻 FPS 小浮窗配置。
     bool fb_osd = true;
@@ -3068,6 +3069,8 @@ void load_config()
 
             g_config.xefg_async_compute =
                 GetPrivateProfileIntW(L"Dx11FsrBridge", L"XeFgAsyncCompute", 1, config_path.c_str()) != 0;
+            g_config.xefg_soft_low_latency =
+                GetPrivateProfileIntW(L"Dx11FsrBridge", L"XeFgSoftLowLatency", 1, config_path.c_str()) != 0;
 
             wchar_t xdil_buf[32] {};
             const DWORD xdil_len = GetPrivateProfileStringW(
@@ -3518,6 +3521,7 @@ void load_config()
             xcfg.sharp = g_config.xefg_sharp;
             xcfg.tweaks = g_config.xefg_tweaks;
             xcfg.async_compute = g_config.xefg_async_compute;
+            xcfg.soft_low_latency = g_config.xefg_soft_low_latency;
             xcfg.low_latency_enabled = (g_config.fb_low_latency != ngx_reflex::Mode::Off);
             xcfg.low_latency_boost = (g_config.fb_low_latency == ngx_reflex::Mode::Boost);
             xcfg.low_latency_backend = static_cast<int>(g_config.fb_low_latency_backend);
@@ -7287,6 +7291,13 @@ void dlssg_log_adapter(int level, const char *msg)
 {
     if (msg == nullptr)
         return;
+    if (level >= 4)
+    {
+        if (!blog::enabled(blog::Level::Debug, blog::cat::fg))
+            return;
+        LOG_DEBUG(blog::cat::fg, std::string(msg));
+        return;
+    }
     const std::string line(msg);
     if (level <= 1)
         LOG_ERROR(blog::cat::fg, line);
@@ -11976,6 +11987,7 @@ void install_context_hooks(ID3D11DeviceContext *context)
     osd_cfg.xefg_clean_ui = g_config.xefg_clean_ui;
     osd_cfg.xefg_sharp = g_config.xefg_sharp;
     osd_cfg.xefg_async_compute = g_config.xefg_async_compute;
+    osd_cfg.xefg_soft_low_latency = g_config.xefg_soft_low_latency;
     osd_cfg.ffx_frame_gen_hudless = g_config.ffx_frame_gen_hudless;
     osd_cfg.fb_low_latency = static_cast<int>(g_config.fb_low_latency);
     osd_cfg.fb_low_latency_backend = static_cast<int>(g_config.fb_low_latency_backend);
@@ -12090,6 +12102,16 @@ void install_context_hooks(ID3D11DeviceContext *context)
             else if (xefg_ll == 1)
             {
                 out.low_latency_label = "AMD Anti-Lag 2";
+            }
+            else if (xefg_ll == 3)
+            {
+                out.low_latency_label = (g_config.ffx_antilag2_max_fps > 0u)
+                                            ? "Soft (XeFG) + Cap"
+                                            : "Soft (XeFG)";
+            }
+            else if (xefg_ll == 4)
+            {
+                out.low_latency_label = "Soft Cap (XeFG)";
             }
             else
             {
@@ -12409,9 +12431,13 @@ void install_context_hooks(ID3D11DeviceContext *context)
 #endif
         g_config.fb_motion_scale = std::clamp(c.fb_motion_scale, 0.0f, 4.0f);
         g_config.ffx_antilag2_max_fps = amd_antilag2::clamp_max_fps(c.ffx_antilag2_max_fps);
+        g_config.xefg_soft_low_latency = c.xefg_soft_low_latency;
 #if defined(DX11FSRBRIDGE_ENABLE_NGX) && defined(DX11FSRBRIDGE_ENABLE_DLSSG)
         if (ngx_dlssg::is_xefg_mode())
+        {
             ngx_dlssg::set_xefg_antilag2_max_fps(g_config.ffx_antilag2_max_fps);
+            ngx_dlssg::set_xefg_soft_low_latency(g_config.xefg_soft_low_latency);
+        }
 #endif
         g_config.log_level = c.log_level;
         const blog::Level lv = (c.log_level <= 0) ? blog::Level::Off

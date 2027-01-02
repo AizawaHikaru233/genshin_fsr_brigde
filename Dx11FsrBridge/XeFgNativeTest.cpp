@@ -5,6 +5,8 @@
 #include "XeFg/XeFgLowLatency.h"
 #include "XeFg/XeFgNgxParams.h"
 #include "XeFg/XeFgFourPace.h"
+#include "XeFg/XeFgDeferredReap.h"
+#include "XeFg/XeFgSoftLowLatency.h"
 #include "BridgeOsdLogic.h"
 
 #include <cmath>
@@ -13,6 +15,8 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <mutex>
+#include <process.h>
 #include <string>
 #include <type_traits>
 
@@ -1128,6 +1132,598 @@ void test_xefg_low_latency_policy()
     }
 }
 
+void test_soft_low_latency_controller()
+{
+    using namespace xefg_native;
+
+    // 1) 模式决策全矩阵：原生低延迟激活时必须退让为 Off
+    for (int n = 0; n < 2; ++n)
+    {
+        for (int c = 0; c < 2; ++c)
+        {
+            for (int s = 0; s < 2; ++s)
+            {
+                for (std::uint32_t fps : { 0u, 174u })
+                {
+                    const SoftLlMode got = decide_soft_ll_mode(n != 0, c != 0, s != 0, fps);
+                    if (n != 0)
+                        CHECK(got == SoftLlMode::Off);
+                    else if (c != 0 && s != 0 && fps > 0u)
+                        CHECK(got == SoftLlMode::JitAndCap);
+                    else if (c != 0 && s != 0)
+                        CHECK(got == SoftLlMode::JitOnly);
+                    else if (fps > 0u)
+                        CHECK(got == SoftLlMode::CapOnly);
+                    else
+                        CHECK(got == SoftLlMode::Off);
+                }
+            }
+        }
+    }
+
+    // 2) 方案 2 闭环收敛：模拟 2x GPU-bound（T_base=10ms, T_cpu=3ms => S + W = 7ms）
+    {
+        SoftLowLatencyController ctl;
+        double now_us = 100000.0;
+        const double period_us = 10000.0;
+        const double cpu_us = 3000.0;
+        double last_pw = 0.0;
+        for (int i = 0; i < 60; ++i)
+        {
+            const auto plan = ctl.plan_sleep(now_us, true, 0u, 2u);
+            CHECK(!plan.cap_dominant);
+            CHECK(plan.planned_sleep_us == plan.jit_sleep_us);
+            if (plan.jit_sleep_us > 0.0)
+                CHECK(plan.allow_idle_abort);
+            now_us += plan.planned_sleep_us;
+            ctl.on_sleep_complete(plan.planned_sleep_us, now_us, false);
+            now_us += cpu_us;
+            last_pw = std::max(0.0, period_us - plan.planned_sleep_us - cpu_us);
+            now_us += last_pw;
+            SoftLowLatencyController::FrameFeedback fb {};
+            fb.period_us = period_us;
+            fb.backpressure_us = last_pw;
+            fb.soft_ll_enabled = true;
+            ctl.on_frame_feedback(fb);
+        }
+        // 安全垫 800us，稳态应收敛在 sleep≈6200us、pw≈800us 且不退回 0
+        CHECK(std::fabs(ctl.current_sleep_us() - 6200.0) < 50.0);
+        CHECK(std::fabs(last_pw - 800.0) < 50.0);
+        CHECK(ctl.current_jitter_pad_us() == 0.0);
+
+        // 突发 CPU 尖刺（pw=0 + bubble）：快退并抬高 jitter_pad
+        const double before_spike = ctl.current_sleep_us();
+        SoftLowLatencyController::FrameFeedback spike {};
+        spike.period_us = period_us;
+        spike.backpressure_us = 0.0;
+        spike.bubble_detected = true;
+        spike.soft_ll_enabled = true;
+        ctl.on_frame_feedback(spike);
+        CHECK(ctl.current_sleep_us() <= before_spike - 1400.0);
+        CHECK(ctl.current_jitter_pad_us() >= 500.0);
+
+        // 切入 CPU-bound（持续 pw=0）：数帧内自动归零退让
+        for (int i = 0; i < 15; ++i)
+        {
+            SoftLowLatencyController::FrameFeedback cb {};
+            cb.period_us = period_us;
+            cb.backpressure_us = 0.0;
+            cb.soft_ll_enabled = true;
+            ctl.on_frame_feedback(cb);
+        }
+        CHECK(ctl.current_sleep_us() == 0.0);
+    }
+
+    // 3) 4x 低基帧（T_base=33.33ms, T_cpu=3.33ms）收敛到 ~28ms（安全垫 2ms）
+    {
+        SoftLowLatencyController ctl;
+        double now_us = 200000.0;
+        const double period_us = 33333.0;
+        const double cpu_us = 3333.0;
+        for (int i = 0; i < 120; ++i)
+        {
+            const auto plan = ctl.plan_sleep(now_us, true, 0u, 4u);
+            now_us += plan.planned_sleep_us;
+            ctl.on_sleep_complete(plan.planned_sleep_us, now_us, false);
+            const double pw = std::max(0.0, period_us - plan.planned_sleep_us - cpu_us);
+            now_us += cpu_us + pw;
+            SoftLowLatencyController::FrameFeedback fb {};
+            fb.period_us = period_us;
+            fb.backpressure_us = pw;
+            fb.soft_ll_enabled = true;
+            ctl.on_frame_feedback(fb);
+        }
+        CHECK(std::fabs(ctl.current_sleep_us() - 28000.0) < 100.0);
+        CHECK(std::fabs(ctl.current_margin_us() - 2000.0) < 10.0);
+    }
+
+    // 4) 队列空早醒中断：立即下修 m_sleep_us 并抬升 jitter_pad
+    {
+        SoftLowLatencyController ctl;
+        SoftLowLatencyController::FrameFeedback fb {};
+        fb.period_us = 10000.0;
+        fb.backpressure_us = 7000.0;
+        fb.soft_ll_enabled = true;
+        for (int i = 0; i < 10; ++i)
+            ctl.on_frame_feedback(fb);
+        CHECK(ctl.current_sleep_us() >= 4000.0);
+        const auto plan = ctl.plan_sleep(500000.0, true, 0u, 2u);
+        CHECK(plan.allow_idle_abort);
+        ctl.on_sleep_complete(1500.0, 501500.0, true);
+        CHECK(ctl.current_sleep_us() <= 1500.0 + 1e-6);
+        CHECK(ctl.current_jitter_pad_us() >= 250.0);
+    }
+
+    // 5) 方案 4 限帧换算与相位锁步进 + 与方案 2 协同（限帧主导时队列空不打断，也不虚抬 jitter_pad）
+    {
+        CHECK(std::fabs(SoftLowLatencyController::compute_cap_source_period_us(180u, 2u) - 11111.111) < 1.0);
+        CHECK(std::fabs(SoftLowLatencyController::compute_cap_source_period_us(180u, 3u) - 16666.667) < 1.0);
+        CHECK(std::fabs(SoftLowLatencyController::compute_cap_source_period_us(240u, 4u) - 16666.667) < 1.0);
+        CHECK(SoftLowLatencyController::compute_cap_source_period_us(0u, 2u) == 0.0);
+
+        SoftLowLatencyController ctl;
+        double now_us = 1000000.0;
+        // 2x 120 输出 FPS -> 16666.67us 源帧周期；首帧无历史锚点不额外多睡，先建立相位基准
+        const auto p0 = ctl.plan_sleep(now_us, true, 120u, 2u);
+        CHECK(p0.cap_sleep_us == 0.0 && p0.planned_sleep_us == 0.0);
+        now_us = p0.target_us;
+        ctl.on_sleep_complete(0.0, now_us, false);
+
+        const double t_anchor = now_us;
+        now_us += 8000.0; // GPU 轻载，pw=0
+        SoftLowLatencyController::FrameFeedback fb {};
+        fb.period_us = 16666.67;
+        fb.backpressure_us = 0.0;
+        fb.bubble_detected = false;
+        fb.soft_ll_enabled = true;
+        ctl.on_frame_feedback(fb);
+        CHECK(ctl.current_jitter_pad_us() == 0.0);
+
+        const auto p1 = ctl.plan_sleep(now_us, true, 120u, 2u);
+        CHECK(p1.cap_dominant && !p1.allow_idle_abort);
+        CHECK(std::fabs((p1.target_us - t_anchor) - 16666.667) < 1.0);
+        ctl.on_sleep_complete(p1.planned_sleep_us, p1.target_us, false);
+
+        // 限帧主导状态下即使下一帧出现 bubble_detected 也不虚抬 jitter_pad
+        SoftLowLatencyController::FrameFeedback fb_cap {};
+        fb_cap.period_us = 16666.67;
+        fb_cap.backpressure_us = 0.0;
+        fb_cap.bubble_detected = true;
+        fb_cap.soft_ll_enabled = true;
+        ctl.on_frame_feedback(fb_cap);
+        CHECK(ctl.current_jitter_pad_us() == 0.0);
+
+        // 热关闭方案 2 但保留方案 4 限帧：cap 相位不受影响
+        SoftLowLatencyController::FrameFeedback off_fb {};
+        off_fb.period_us = 16666.67;
+        off_fb.backpressure_us = 0.0;
+        off_fb.soft_ll_enabled = false;
+        ctl.on_frame_feedback(off_fb);
+        const auto p2 = ctl.plan_sleep(p1.target_us + 8000.0, false, 120u, 2u);
+        CHECK(p2.cap_dominant && std::fabs((p2.target_us - p1.target_us) - 16666.667) < 1.0);
+        ctl.on_sleep_complete(p2.planned_sleep_us, p2.target_us, false);
+
+        // P0 回归防护：重载场景源帧耗时 > 1.5x cap_period 时（如 2x@240 cap=8.33ms，实际耗时 14ms）绝不补睡腰斩帧率
+        SoftLowLatencyController heavy;
+        double ht = 2000000.0;
+        for (int i = 0; i < 10; ++i)
+        {
+            const auto hp = heavy.plan_sleep(ht, false, 240u, 2u);
+            CHECK(hp.cap_sleep_us == 0.0 && hp.planned_sleep_us == 0.0);
+            heavy.on_sleep_complete(0.0, ht, false);
+            ht += 14000.0; // > 1.5 * 8333us
+        }
+    }
+
+    // 6) 高倍率低 FPS 上限回归：4x/6x @ 30 FPS 源帧周期分别为 133.33ms/200ms，不被 100ms 截断
+    {
+        CHECK(std::fabs(SoftLowLatencyController::compute_cap_source_period_us(30u, 4u) - 133333.333) < 1.0);
+        CHECK(std::fabs(SoftLowLatencyController::compute_cap_source_period_us(30u, 6u) - 200000.0) < 1.0);
+        CHECK(std::fabs(SoftLowLatencyController::compute_cap_source_period_us(5u, 6u) - 600000.0) < 1.0);
+        CHECK(resolve_effective_soft_cap_fps(120u, 0u) == 120u);
+        CHECK(resolve_effective_soft_cap_fps(120u, 10000u) == 100u);
+
+        for (std::uint32_t mult : { 1u, 2u, 4u, 6u })
+        {
+            SoftLowLatencyController ctl;
+            double now_us = 3000000.0;
+            double start_sample_us = 0.0;
+            for (int f = 0; f < 100; ++f)
+            {
+                const auto p = ctl.plan_sleep(now_us, false, 30u, mult);
+                now_us = p.target_us;
+                ctl.on_sleep_complete(p.planned_sleep_us, now_us, false);
+                if (f == 10)
+                    start_sample_us = now_us;
+                now_us += 4000.0; // 固定 4ms 渲染工作
+            }
+            const double elapsed_s = (now_us - start_sample_us) / 1000000.0;
+            const double out_fps = (90.0 * static_cast<double>(mult)) / elapsed_s;
+            CHECK(std::fabs(out_fps - 30.0) < 0.5);
+        }
+    }
+
+    // 7) 动态倍率 + 软件限帧联动回归（XeFgMode=dynamic:180 + cap=0/180/120，200 帧离线模拟）
+    {
+        auto run_dynamic_cap_sim = [](double work_us, std::uint32_t cap_fps, std::uint32_t frames,
+                                      std::uint32_t &out_final_mult, double &out_base_fps)
+        {
+            SoftLowLatencyController sll;
+            DynamicMfgController dyn;
+            double now_us = 4000000.0;
+            double prev_enter_us = 0.0;
+            double measure_start_us = 0.0;
+            std::uint32_t mult = 2u;
+            for (std::uint32_t f = 0; f < frames; ++f)
+            {
+                const auto p = sll.plan_sleep(now_us, false, cap_fps, mult);
+                now_us = p.target_us;
+                sll.on_sleep_complete(p.planned_sleep_us, now_us, false);
+
+                const double enter_us = now_us + work_us;
+                if (f == frames / 2u)
+                    measure_start_us = enter_us;
+                if (prev_enter_us > 0.0)
+                {
+                    const double dt_us = enter_us - prev_enter_us;
+                    const double cap_period = SoftLowLatencyController::compute_cap_source_period_us(cap_fps, mult);
+                    const double max_dt = std::clamp(std::max(50000.0, cap_period * 1.25), 50000.0, 650000.0);
+                    dyn.on_present_interval(
+                        dt_us, sll.last_applied_sleep_us(), sll.last_cap_dominant(), max_dt);
+                }
+                prev_enter_us = enter_us;
+                now_us = enter_us;
+
+                const auto res = dyn.resolve(180.0, cap_fps, sll.last_cap_dominant(), 5u);
+                mult = res.num_generated + 1u;
+            }
+            out_final_mult = mult;
+            const double sample_frames = static_cast<double>(frames - frames / 2u - 1u);
+            const double sample_sec = (prev_enter_us - measure_start_us) / 1000000.0;
+            out_base_fps = sample_frames / sample_sec;
+        };
+
+        // 轻载 9ms（基帧能力 111.11 FPS）：不限 / 180 / 120 全部保持 2x，绝不误升到 3x..6x
+        std::uint32_t m_unlim = 0u, m_180 = 0u, m_120 = 0u;
+        double b_unlim = 0.0, b_180 = 0.0, b_120 = 0.0;
+        run_dynamic_cap_sim(9000.0, 0u, 200u, m_unlim, b_unlim);
+        run_dynamic_cap_sim(9000.0, 180u, 200u, m_180, b_180);
+        run_dynamic_cap_sim(9000.0, 120u, 200u, m_120, b_120);
+        CHECK(m_unlim == 2u && std::fabs(b_unlim - 111.11) < 1.0);
+        CHECK(m_180 == 2u && std::fabs(b_180 - 90.0) < 1.0);
+        CHECK(m_120 == 2u && std::fabs(b_120 - 60.0) < 1.0);
+
+        // 重载 22ms（基帧能力 45.45 FPS）+ dynamic:180 + cap=120：
+        // 2x 仅 90.9 FPS < 120 -> 升至 3x；3x 达标 120 FPS（基帧 40 FPS）后稳住，绝不继续升至 4x..6x
+        std::uint32_t m_heavy = 0u;
+        double b_heavy = 0.0;
+        run_dynamic_cap_sim(22000.0, 120u, 200u, m_heavy, b_heavy);
+        CHECK(m_heavy == 3u && std::fabs(b_heavy - 40.0) < 1.0);
+
+        // 8) 不重置控制器的三段式负载恢复往返回归（1000 / 200 / 1000 帧，dynamic:180 + cap=120，关闭 JIT）：
+        //    9 -> 22 -> 9 ms 须走 2x -> 3x -> 2x（基帧 60 -> 40 -> 60 FPS）
+        //    9 -> 38 -> 9 ms 须走 2x -> 5x -> 2x（基帧 60 -> 24 -> 60 FPS）
+        auto run_roundtrip_sim = [](double heavy_work_us,
+                                    std::uint32_t expected_heavy_mult,
+                                    double expected_heavy_base_fps)
+        {
+            SoftLowLatencyController sll;
+            DynamicMfgController dyn;
+            double now_us = 5000000.0;
+            double prev_enter_us = 0.0;
+            std::uint32_t mult = 2u;
+
+            auto run_stage = [&](double work_us, std::uint32_t stage_frames,
+                                 std::uint32_t &out_mult, double &out_tail_base_fps)
+            {
+                const std::uint32_t tail_begin = (stage_frames > 100u) ? (stage_frames - 100u) : 0u;
+                double tail_start_us = 0.0;
+                for (std::uint32_t f = 0; f < stage_frames; ++f)
+                {
+                    const auto p = sll.plan_sleep(now_us, false, 120u, mult);
+                    now_us = p.target_us;
+                    sll.on_sleep_complete(p.planned_sleep_us, now_us, false);
+
+                    const double enter_us = now_us + work_us;
+                    if (f == tail_begin)
+                        tail_start_us = enter_us;
+                    if (prev_enter_us > 0.0)
+                    {
+                        const double dt_us = enter_us - prev_enter_us;
+                        const double cap_period =
+                            SoftLowLatencyController::compute_cap_source_period_us(120u, mult);
+                        const double max_dt =
+                            std::clamp(std::max(50000.0, cap_period * 1.25), 50000.0, 650000.0);
+                        dyn.on_present_interval(
+                            dt_us, sll.last_applied_sleep_us(), sll.last_cap_dominant(), max_dt);
+                    }
+                    prev_enter_us = enter_us;
+                    now_us = enter_us;
+
+                    const auto res = dyn.resolve(180.0, 120u, sll.last_cap_dominant(), 5u);
+                    mult = res.num_generated + 1u;
+                }
+                out_mult = mult;
+                const double tail_frames = static_cast<double>(stage_frames - tail_begin - 1u);
+                const double tail_sec = (prev_enter_us - tail_start_us) / 1000000.0;
+                out_tail_base_fps = tail_frames / tail_sec;
+            };
+
+            std::uint32_t m1 = 0u, m2 = 0u, m3 = 0u;
+            double b1 = 0.0, b2 = 0.0, b3 = 0.0;
+            run_stage(9000.0, 1000u, m1, b1);
+            run_stage(heavy_work_us, 200u, m2, b2);
+            run_stage(9000.0, 1000u, m3, b3);
+            CHECK(m1 == 2u && std::fabs(b1 - 60.0) < 1.0);
+            CHECK(m2 == expected_heavy_mult && std::fabs(b2 - expected_heavy_base_fps) < 1.0);
+            CHECK(m3 == 2u && std::fabs(b3 - 60.0) < 1.0);
+        };
+
+        run_roundtrip_sim(22000.0, 3u, 40.0);
+        run_roundtrip_sim(38000.0, 5u, 24.0);
+
+        // 9) 并行 GPU 管线防乒乓退避回归：模拟 T_cpu=2ms、T_gpu=22ms 持续重载不恢复（dynamic:180 + cap=120）：
+        //    3x 达标后即使 CPU 活跃耗时仅 2ms，试降到 2x 后因 GPU 22ms 跌破上限会快速退回 3x 并指数退避冷却，
+        //    1000 帧内绝不会每 20 帧来回乒乓。
+        {
+            SoftLowLatencyController sll;
+            DynamicMfgController dyn;
+            double now_us = 6000000.0;
+            double prev_enter_us = 0.0;
+            std::uint32_t mult = 2u;
+            std::uint32_t switches = 0u;
+            for (std::uint32_t f = 0; f < 1000u; ++f)
+            {
+                const auto p = sll.plan_sleep(now_us, false, 120u, mult);
+                now_us = p.target_us;
+                sll.on_sleep_complete(p.planned_sleep_us, now_us, false);
+
+                // 并行管线：实际帧完成间隔为 max(slept + T_cpu, T_gpu)，其中 T_cpu=2ms, T_gpu=22ms
+                const double cpu_end_us = now_us + 2000.0;
+                const double gpu_end_us = (prev_enter_us > 0.0) ? (prev_enter_us + 22000.0) : cpu_end_us;
+                const double enter_us = std::max(cpu_end_us, gpu_end_us);
+                if (prev_enter_us > 0.0)
+                {
+                    const double dt_us = enter_us - prev_enter_us;
+                    const double cap_period =
+                        SoftLowLatencyController::compute_cap_source_period_us(120u, mult);
+                    const double max_dt =
+                        std::clamp(std::max(50000.0, cap_period * 1.25), 50000.0, 650000.0);
+                    dyn.on_present_interval(
+                        dt_us, sll.last_applied_sleep_us(), sll.last_cap_dominant(), max_dt);
+                }
+                prev_enter_us = enter_us;
+                now_us = enter_us;
+
+                const auto res = dyn.resolve(180.0, 120u, sll.last_cap_dominant(), 5u);
+                if (res.switched)
+                    ++switches;
+                mult = res.num_generated + 1u;
+            }
+            CHECK(mult == 3u);
+            // 首次升到 3x（1 次）+ 指数退避（60/180/360/600）下 1000 帧最多试降并快速回退 3 轮（<= 8 次切换）
+            CHECK(switches <= 8u);
+            CHECK(dyn.probe_wait_frames() >= 360u);
+        }
+    }
+}
+
+void test_deferred_reap_concurrency()
+{
+    using namespace xefg_native;
+
+    struct FakeDevice
+    {
+        std::atomic<int> ref_count { 1 };
+        void Release() noexcept { ref_count.fetch_sub(1, std::memory_order_acq_rel); }
+    };
+
+    struct FakeItem
+    {
+        FakeItem *next = nullptr;
+        bool has_ngx = false;
+        std::uint64_t ngx_epoch = 0u;
+        HANDLE entered_evt = nullptr;
+        HANDLE resume_evt = nullptr;
+        bool try_advance_and_is_ready() noexcept { return true; }
+    };
+
+    struct FakeState
+    {
+        std::atomic<bool> process_detaching { false };
+        std::atomic<std::uint32_t> live_proxy_count { 0u };
+        std::mutex deferred_mtx;
+        FakeItem *deferred_head = nullptr;
+        FakeDevice *pending_ngx_shutdown_device = nullptr;
+        std::uint64_t pending_ngx_shutdown_epoch = 0u;
+        std::atomic<std::uint32_t> deferred_count { 0u };
+        std::atomic<bool> has_pending_ngx_shutdown { false };
+
+        std::mutex ngx_api_mtx;
+        bool ngx_initialized = true;
+        std::atomic<std::uint64_t> ngx_epoch { 7u };
+
+        std::atomic<int> release_feature_calls { 0 };
+        std::atomic<int> shutdown_calls { 0 };
+        std::mutex order_mtx;
+        int order[4] {}; // 1 = ReleaseFeature, 2 = Shutdown1
+        int order_count = 0;
+
+        void record_event(int ev) noexcept
+        {
+            std::lock_guard<std::mutex> lk(order_mtx);
+            if (order_count < 4)
+                order[order_count++] = ev;
+        }
+    };
+
+    struct ReapArgs
+    {
+        FakeState *st = nullptr;
+        std::uint32_t wait_ms = 0u;
+    };
+
+    struct ThreadThunk
+    {
+        static unsigned __stdcall entry(void *p) noexcept
+        {
+            auto *a = static_cast<ReapArgs *>(p);
+            reap_deferred_cleanups_core<FakeState, FakeItem>(
+                *a->st,
+                a->wait_ms,
+                [st = a->st](FakeItem *item) noexcept {
+                    if (item->entered_evt)
+                        SetEvent(item->entered_evt);
+                    if (item->resume_evt)
+                        WaitForSingleObject(item->resume_evt, 5000);
+                    if (item->has_ngx)
+                    {
+                        std::lock_guard<std::mutex> nlk(st->ngx_api_mtx);
+                        if (st->ngx_epoch.load(std::memory_order_acquire) == item->ngx_epoch &&
+                            st->ngx_initialized)
+                        {
+                            st->release_feature_calls.fetch_add(1, std::memory_order_acq_rel);
+                            st->record_event(1);
+                        }
+                        item->has_ngx = false;
+                    }
+                    delete item;
+                },
+                [st = a->st](FakeDevice *pending_dev, std::uint64_t pending_epoch) noexcept {
+                    {
+                        std::lock_guard<std::mutex> nlk(st->ngx_api_mtx);
+                        if (st->ngx_epoch.load(std::memory_order_acquire) == pending_epoch &&
+                            st->ngx_initialized)
+                        {
+                            st->shutdown_calls.fetch_add(1, std::memory_order_acq_rel);
+                            st->record_event(2);
+                            st->ngx_initialized = false;
+                            st->ngx_epoch.fetch_add(1u, std::memory_order_acq_rel);
+                        }
+                    }
+                    pending_dev->Release();
+                },
+                []() noexcept { Sleep(1); },
+                []() noexcept -> std::uint64_t { return static_cast<std::uint64_t>(GetTickCount64()); });
+            return 0u;
+        }
+    };
+
+    // 子用例 1：线程 A 摘下两项并停在第一项的 COM Release()，线程 B 并发回收（wait_ms=0）不得抢跑 Shutdown1；
+    // 放行 A 后必须严格按先 ReleaseFeature、再 Shutdown1 各执行恰好 1 次。
+    {
+        FakeDevice dev {};
+        FakeState st {};
+        st.pending_ngx_shutdown_device = &dev;
+        st.pending_ngx_shutdown_epoch = 7u;
+        st.has_pending_ngx_shutdown.store(true, std::memory_order_release);
+
+        HANDLE entered_evt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE resume_evt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        CHECK(entered_evt != nullptr && resume_evt != nullptr);
+
+        // 头插反转后 ready_list 顺序为：item_pause（先释放并暂停）-> item_ngx（后释放，持有旧代 NGX 句柄）
+        auto *item_pause = new FakeItem {};
+        item_pause->entered_evt = entered_evt;
+        item_pause->resume_evt = resume_evt;
+        auto *item_ngx = new FakeItem {};
+        item_ngx->has_ngx = true;
+        item_ngx->ngx_epoch = 7u;
+        item_ngx->next = item_pause;
+        st.deferred_head = item_ngx;
+        st.deferred_count.store(2u, std::memory_order_release);
+
+        ReapArgs args_a { &st, 0u };
+        HANDLE th_a = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0u, &ThreadThunk::entry, &args_a, 0u, nullptr));
+        CHECK(th_a != nullptr);
+        CHECK(WaitForSingleObject(entered_evt, 5000) == WAIT_OBJECT_0);
+
+        // A 已摘链但停在第一项 Release()：此时 deferred_head 为空，但 deferred_count 仍为 2，视为待清理
+        CHECK(has_deferred_cleanups_core(st));
+        CHECK(st.deferred_count.load(std::memory_order_acquire) == 2u);
+
+        ReapArgs args_b { &st, 0u };
+        HANDLE th_b = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0u, &ThreadThunk::entry, &args_b, 0u, nullptr));
+        CHECK(th_b != nullptr);
+        CHECK(WaitForSingleObject(th_b, 5000) == WAIT_OBJECT_0);
+        CloseHandle(th_b);
+
+        // B 完成后不得执行 Shutdown1，也不得推进 epoch 或释放设备
+        CHECK(st.shutdown_calls.load(std::memory_order_acquire) == 0);
+        CHECK(st.release_feature_calls.load(std::memory_order_acquire) == 0);
+        CHECK(st.ngx_epoch.load(std::memory_order_acquire) == 7u);
+        CHECK(dev.ref_count.load(std::memory_order_acquire) == 1);
+        CHECK(has_deferred_cleanups_core(st));
+
+        // 放行 A：先 ReleaseFeature，再 Shutdown1，各恰好 1 次
+        SetEvent(resume_evt);
+        CHECK(WaitForSingleObject(th_a, 5000) == WAIT_OBJECT_0);
+        CloseHandle(th_a);
+        CloseHandle(entered_evt);
+        CloseHandle(resume_evt);
+
+        CHECK(st.release_feature_calls.load(std::memory_order_acquire) == 1);
+        CHECK(st.shutdown_calls.load(std::memory_order_acquire) == 1);
+        CHECK(st.order_count == 2 && st.order[0] == 1 && st.order[1] == 2);
+        CHECK(!has_deferred_cleanups_core(st));
+        CHECK(st.deferred_count.load(std::memory_order_acquire) == 0u);
+        CHECK(st.ngx_epoch.load(std::memory_order_acquire) == 8u);
+        CHECK(dev.ref_count.load(std::memory_order_acquire) == 0);
+    }
+
+    // 子用例 2：线程 B 带 wait_ms=2000 并发等待（模拟 sl_set_d3d_device），A 暂停期间 B 阻塞且不抢跑，
+    // 放行后 A/B 共同竞争收尾仍严格满足先 ReleaseFeature、后 Shutdown1 各恰好 1 次。
+    {
+        FakeDevice dev {};
+        FakeState st {};
+        st.pending_ngx_shutdown_device = &dev;
+        st.pending_ngx_shutdown_epoch = 7u;
+        st.has_pending_ngx_shutdown.store(true, std::memory_order_release);
+
+        HANDLE entered_evt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE resume_evt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        CHECK(entered_evt != nullptr && resume_evt != nullptr);
+
+        auto *item_pause = new FakeItem {};
+        item_pause->entered_evt = entered_evt;
+        item_pause->resume_evt = resume_evt;
+        auto *item_ngx = new FakeItem {};
+        item_ngx->has_ngx = true;
+        item_ngx->ngx_epoch = 7u;
+        item_ngx->next = item_pause;
+        st.deferred_head = item_ngx;
+        st.deferred_count.store(2u, std::memory_order_release);
+
+        ReapArgs args_a { &st, 0u };
+        HANDLE th_a = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0u, &ThreadThunk::entry, &args_a, 0u, nullptr));
+        CHECK(th_a != nullptr);
+        CHECK(WaitForSingleObject(entered_evt, 5000) == WAIT_OBJECT_0);
+
+        ReapArgs args_b { &st, 2000u };
+        HANDLE th_b = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0u, &ThreadThunk::entry, &args_b, 0u, nullptr));
+        CHECK(th_b != nullptr);
+        // A 仍暂停时，B 在等待窗口内不得退出也不得执行 Shutdown1
+        CHECK(WaitForSingleObject(th_b, 30) == WAIT_TIMEOUT);
+        CHECK(st.shutdown_calls.load(std::memory_order_acquire) == 0);
+        CHECK(st.release_feature_calls.load(std::memory_order_acquire) == 0);
+
+        SetEvent(resume_evt);
+        CHECK(WaitForSingleObject(th_a, 5000) == WAIT_OBJECT_0);
+        CHECK(WaitForSingleObject(th_b, 5000) == WAIT_OBJECT_0);
+        CloseHandle(th_a);
+        CloseHandle(th_b);
+        CloseHandle(entered_evt);
+        CloseHandle(resume_evt);
+
+        CHECK(st.release_feature_calls.load(std::memory_order_acquire) == 1);
+        CHECK(st.shutdown_calls.load(std::memory_order_acquire) == 1);
+        CHECK(st.order_count == 2 && st.order[0] == 1 && st.order[1] == 2);
+        CHECK(!has_deferred_cleanups_core(st));
+        CHECK(st.ngx_epoch.load(std::memory_order_acquire) == 8u);
+        CHECK(dev.ref_count.load(std::memory_order_acquire) == 0);
+    }
+}
+
 } // namespace
 
 int main()
@@ -1143,6 +1739,8 @@ int main()
     test_first_generated_gate();
     test_low_latency_abi_layout();
     test_xefg_low_latency_policy();
+    test_soft_low_latency_controller();
+    test_deferred_reap_concurrency();
     test_osd_logic_xefg_integration();
     test_input_bank_tracker();
     if (g_failures > 0)

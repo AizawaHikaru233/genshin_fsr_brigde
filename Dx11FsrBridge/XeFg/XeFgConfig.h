@@ -30,6 +30,7 @@ struct Config
     bool sharp = true;                // 默认 1（与 dlssg-to-xefg 内置 Sharp blend 默认行为一致）；0 显式关闭
     std::string tweaks;               // 空=默认，或 0/1
     bool async_compute = true;        // 独立异步计算队列（AMD/Intel=HIGH，NVIDIA=NORMAL，失败自动静默回退 DIRECT）
+    bool soft_low_latency = true;     // 独立热开关：无原生低延迟时（如 AMD XeFG）启用帧首纯软件低延迟（方案 2）
     bool low_latency_enabled = true;  // 跟随 Bridge FbLowLatency != Off
     bool low_latency_boost = false;   // 跟随 Bridge FbLowLatency == Boost
     int low_latency_backend = 0;      // 0=auto, 1=native(Anti-Lag 2), 2=ngx(Reflex)

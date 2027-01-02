@@ -102,7 +102,7 @@ flowchart LR
 
 - **NGX (DLSS / DLSS-G) prerequisites**: NVIDIA RTX GPU + driver (`_nvngx.dll`), plus `nvngx_dlss.dll` / Streamline runtime (not bundled in release packages; fetched and signature-verified automatically by the installer into `payload\NVIDIA\DLSS\` and `payload\NVIDIA\Streamline\`, or placed manually).
 - **XeFG (`dlssg-to-xefg`) prerequisites**: not bundled in release packages; when XeFG is enabled, the installer fetches `dlssg_to_xefg_intel_is_better.dll` from [dlssg-to-xefg](https://github.com/FakeMichau/dlssg-to-xefg) releases with dual SHA-256 verification against `upstream-versions.json`, and reuses or downloads `libxess_fg.dll` into `payload\Bridge\XeFG\` (manual placement is also supported).
-- **AMD GPU note for XeFG**: Built-in AMD Anti-Lag 2 is automatically skipped in XeFG mode to avoid conflicting with the async presentation pacer; please also disable **Radeon™ Anti-Lag** for this game in AMD Adrenalin, otherwise driver-level Anti-Lag spinning inside `Present` can cause periodic frame-time waves.
+- **AMD GPU note for XeFG**: Built-in AMD Anti-Lag 2 is automatically skipped in XeFG mode to avoid conflicting with the async presentation pacer, and is replaced by **frame-start soft low-latency** (`XeFgSoftLowLatency`, live-toggleable in OSD) plus **frame-start soft FPS capping** (OSD `Soft Max FPS (XeFG)`, targeting final output FPS); please still disable **Radeon™ Anti-Lag** for this game in AMD Adrenalin, otherwise driver-level Anti-Lag spinning inside `Present` can cause periodic frame-time waves.
 - **Upscaling & Frame Gen switches** on the installer Home page (Upscaling: 4 states, defaults to `Auto`; Frame Gen: 5 states, defaults to `Off`):
 
 | Option | Upscaling INI | Frame Gen INI | Behavior |

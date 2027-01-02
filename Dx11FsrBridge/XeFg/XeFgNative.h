@@ -26,7 +26,10 @@ void set_config(const Config &cfg);
 Config get_config();
 void set_log_callback(LogFn fn) noexcept;
 void set_antilag2_max_fps(std::uint32_t max_fps) noexcept;
+void set_soft_low_latency(bool enabled) noexcept;
 void set_low_latency_boost(bool boost) noexcept;
+void sleep_soft_cap_if_active() noexcept;
+void mark_process_exiting() noexcept;
 void detach_on_process_exit() noexcept;
 
 // 探测 dlssg_to_xefg_intel_is_better.dll 与 libxess_fg.dll 是否就绪（支持中文路径）。
@@ -36,7 +39,7 @@ bool check_runtime_files(std::wstring &out_dll_dir, std::wstring &out_xess_path)
 
 // 运行期状态查询（供 BridgeOsd 顶栏/低延迟/浮窗原生展示）。
 std::string active_mode_label();
-int active_low_latency_kind() noexcept; // 0=Off, 1=Anti-Lag 2, 2=NVIDIA Reflex
+int active_low_latency_kind() noexcept; // 0=Off, 1=Anti-Lag 2, 2=NVIDIA Reflex, 3=Soft LL (XeFG), 4=Soft Cap (XeFG)
 bool is_reflex_boost_active() noexcept;
 bool is_swapchain_active() noexcept;
 // 查询当前 XeFG 配置及上游环境变量下是否需要捕获 DLSSG.HUDLess（无锁原子读取，默认 true）。
