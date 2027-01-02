@@ -364,18 +364,19 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 ## 51. GitHub Issue #58：幽境危战紫色裂隙折射波后方草地拖影（`t4` 透明蒙版假设已证伪，待补复现条件）
 
-**现状（E2 实机证伪 + 录屏核验）**　围绕 Issue #58（半透明扭曲特效后方草地在转视角时拖影，原生 FSR 2 清晰而桥接下 NGX DLSS / FFX FSR 3.1.6 拖影）完成了源码核查、诊断探针补强与两轮实机抓取：
-- **`t4`（`R8_TYPELESS / view=R8_UNORM`）不是半透明/扭曲权重蒙版**：两轮实机帧追踪均证实 `t4` 仅在 G-buffer 不透明阶段被写入（`RTV 3`，`475` 次写入事件），并在延迟光照阶段读取；延迟光照之后的全部前向/透明/后处理阶段对 `t4` 写入次数为 `0`。实机 ROI（`960×540 = 518,400 px`）仅出现 `9` 个离散值 `{0, 2, 3, 4, 5, 8, 15, 21, 22}`，最大值仅 `22/255`，覆盖 `75.51%` 画面并与冻结模板严格对应（`st=0/144 → 0`、`st=136 → 2`、`st=137 → 3`、`st=133 → 4/5/22`、`st=128 → 0/8`）。它本质上是 G-buffer 离散材质/着色类别 ID，**绝不能**直接喂给 `dispatch.transparencyAndComposition` 或 `Bias_Current_Color_Mask`。
-- **扭曲云与 `t7`（`R8G8B8A8_TYPELESS / view=R8G8B8A8_UNORM`）**：实机抓取样本中的黄色半透明扭曲云（藏金之花）在 `t4`、`mv.B` 与 `t7` 上均无响应。`t7` 在累积前由 `DispatchIndirect`（`cs=0x1BE96F5F3C9121A7`）读取 `Color` + `Motion+B` + `R16_FLOAT` 全分辨率中间纹理 + G-buffer `RTV 2` 合成；本样本中 ROI 仅 `199` 像素（`0.04%`）非零，集中于角色右肩细小高亮边缘，与半透明扭曲云无关。
-- **报告者录屏特征与本地复现边界**：报告者 `1920×1080` SDR 60fps 录屏显示，拖影出现在璃月幽境危战紫色裂隙传送门旁——周期性向外扩散的透明球形折射/能量波边界内部草地在镜头微动时糊成均质色块，同一帧球体边界外草地保持锐利，分界为锋利弧形网格轮廓线，波面扫过后约 `0.3–1` 秒恢复。本地 4K HDR10（`1920x1080 -> 3840x2160`，NGX DLSS 默认预设 / Preset K，`FbUseReactiveMask=0/1`）在同一地点暂未复现（可能差异：特效质量、贴近裂隙的站位与波面触发时机、1080p SDR vs 4K HDR10、或配置/版本差异）。
+**现状（E2 实机证伪 + E1 反汇编核验 + 录屏核验）**　围绕 Issue #58（半透明扭曲特效后方草地在转视角时拖影，原生 FSR 2 清晰而桥接下 NGX DLSS / FFX FSR 3.1.6 拖影）完成了源码核查、诊断探针补强、两轮实机抓取与 9 份目标 DXBC（`fxc /dumpbin`）离线反汇编：
+- **`t4`（`R8_TYPELESS / view=R8_UNORM`）不是防拖影蒙版**：两轮实机帧追踪证实 `t4` 仅在 G-buffer 不透明阶段写入（`RTV 3`，`475` 次），延迟光照后零写入；ROI 仅 `9` 个离散值 `{0, 2, 3, 4, 5, 8, 15, 21, 22}`（最大 `22/255`），对应模板材质类别。原生 FSR 2（`ps=0xFEAC669E48FD931E`）经 `ubfe(2, 6)` 仅取高 2 位；高 2 位 `== 1` 时反而执行 `max(current, history)` 并置 `o0.x = 1.0`（抗闪烁锁历史），为 `0` 时走常规速度自适应邻域裁剪。**绝不能**直接喂给 `dispatch.transparencyAndComposition` 或 `Bias_Current_Color_Mask`。
+- **`t7`（`R8G8B8A8_TYPELESS / view=R8G8B8A8_UNORM`）不参与防拖影**：反汇编证实 `R16_FLOAT` 中间纹理（`ps=0x25180CED807AD7CB` / `0xBE162B710C1BFC29`）实为带 dither/alpha-test 的 16-bit 浮点深度；`cs=0x1BE96F5F3C9121A7` 仅对 `0.15 < motion.B < 0.85` 像素（及其 4-邻域深度连续区）按编码方向角做 `2N+1`（`N∈[2..8]`）点深度感知 1D 定向平均模糊并输出 `float4(blurred_rgb, 1.0)`；原生 FSR 2 仅对其做 `lerp(current_color, t7.rgb, t7.a)`，不参与历史权重或裁剪。
+- **原生 FSR 2 的硬清历史闸门与上游写入逻辑**：`ps=0xFEAC669E48FD931E` 真正强制清历史的是 **`Color.A > 0`（`t0.w`）**（设 `r3.x = lerp(0.95, 1.0, saturate(length(MV) * 6000))`，移动时历史上限归零并关抖动偏移）与 **`Motion.A > 0.25`（`t3.w`）**（直接置 `r3.x = 1.0`），配合移动时从 `2.0 * |luma_diff|` 收窄至 `0.1 * |luma_diff|` 的邻域裁剪。上游反汇编证实：`Color` 写入者（`ps=0x218A0A25E9147BD5`）仅按全局开关 `cb0[104].x > 0.5` 把 Rec.709 亮度写入 `o0.w`（否则恒 `0`），不读逐像素扭曲蒙版；`Motion` 背景 Pass（`ps=0x74E5B61C7D20BE61`）透传 G-buffer `RTV 6` 中 `|t0.x| > 0.005` 或 `t0.w > 0.5` 的像素（其余 `o0.zw = 0`），动态物体 Pass（`ps=0xC67DF74E30E43FFF` / `0xD6A9E6978719881C`）仅在抖动淡出（`fade < 0.95`）时置 `Motion.A = 1.0`。
+- **报告者录屏特征与本地复现边界**：报告者 `1920×1080` SDR 60fps 录屏显示，拖影集中在璃月幽境危战紫色裂隙周期性向外扩散的透明球形折射波边界内部（镜头微动时球体内草地糊成均质色块，边界外草地保持锐利，波面扫过后约 `0.3–1` 秒恢复）。本地 4K HDR10（`1920x1080 -> 3840x2160`，NGX 默认预设 / Preset K，`FbUseReactiveMask=0/1`）在同一地点暂未复现。
 
-**影响**　尚未锁定原生 FSR 2 与桥接后端观感差异的真实数据源；生产渲染路径未作改动。
+**影响**　已排除 `t4`/`t7` 误接线方向，但尚未在复现帧上锁定原生 FSR 2 与桥接后端观感差异的真实触发源；生产渲染路径未作改动。
 
 **推进需要什么**
-1. 向报告者核实复现时的完整 `Dx11FsrBridge.ini`、`Dx11FsrBridge.log` 及游戏内画质设置（尤其是特效质量与渲染精度）。
-2. 若在紫色裂隙的透明球形折射波扫过草地瞬间能够稳定复现，使用诊断探针抓取该帧，核验 `motion`、`live_dsv_depth`、`t7`（及其上游 `R16_FLOAT` 纹理）是否被该球体网格写入或改写。
+1. 等待报告者补充复现时的游戏内画质设置（特效质量、场景细节、动态模糊、泛光）与 `FbTransparentJitter=1` 对照结果。
+2. 若在紫色裂隙透明球形折射波扫过草地瞬间能够稳定复现，抓帧核验 `Color.A`（是否打开 `cb0[104].x`）、`Motion.A > 0.25` 及 G-buffer `RTV 6` 是否被该球体改写；否则差异可能源于原生 FSR 2 与 DLSS/FSR 3.1.6 的移动邻域裁剪策略不同。
 
-**相关代码位置**　`Dx11FsrBridge/Dx11FsrBridge.cpp`（`fixed_slot_identify`、诊断采集块）、`Dx11FsrBridge/FfxBackend.cpp`、`Dx11FsrBridge/NgxBackend.cpp`、`Dx11FsrBridge/Ngx12Backend.cpp`、`Dx11FsrBridge/ResearchCapture.{h,cpp}`、`Dx11FsrBridge/ResearchFrameTrace.{h,cpp}`。
+**相关代码位置**　`Dx11FsrBridge/Dx11FsrBridge.cpp`（`fixed_slot_identify`、诊断采集块、shader dump 钩子）、`Dx11FsrBridge/FfxBackend.cpp`、`Dx11FsrBridge/NgxBackend.cpp`、`Dx11FsrBridge/Ngx12Backend.cpp`、`Dx11FsrBridge/ResearchCapture.{h,cpp}`、`Dx11FsrBridge/ResearchFrameTrace.{h,cpp}`、`Dx11FsrBridge/ResearchShaderDump.{h,cpp}`。
 
 ---
 
