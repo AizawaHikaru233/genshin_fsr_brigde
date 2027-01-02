@@ -221,6 +221,76 @@ inline bool p1_candidate_is_live(const P1LivenessInput &in) noexcept
     return true;
 }
 
+// 2027-01-02（角色界面交棒）：实测 NGX 优先最新实例时 11 次进入正常，但 10 次退出
+// 均是旧实例 A 先回画、新实例 B 只在上一帧可见，SR 间隔 2。只改本次胜者，不改活性口径。
+inline constexpr std::uint32_t p1_effective_pick(bool ngx, std::uint32_t configured) noexcept
+{
+    return ngx && configured == 0 ? 2u : configured;
+}
+
+struct P1Choice
+{
+    std::uint64_t instance = 0, area = 0, seq = 0, present = 0;
+
+    bool beats(const P1Choice &other, std::uint32_t pick) const noexcept
+    {
+        if (other.instance == 0) return true;
+        if (pick == 2) return seq > other.seq;
+        if (pick == 1 || area == other.area) return seq < other.seq;
+        return area > other.area;
+    }
+};
+
+struct P1ReturnMark
+{
+    std::uint64_t epoch = 0, other_seq = 0; // 同帧配对只认交还时的 B，槽位重用后不继承
+};
+
+struct P1ReturnFacts
+{
+    bool ngx, sticky, first_this_epoch;
+    std::uint32_t pick, live;
+    std::uint64_t epoch, current, self_order, self_prev, leaves;
+    std::uint32_t path, live_tokens, ghost_tokens;
+    std::uint64_t matched, token_instance, generation, last_gen, input_color, claim_color;
+};
+
+inline constexpr bool p1_fresh_generation(std::uint64_t generation, std::uint64_t last_gen) noexcept
+{
+    return generation != 0 && generation != last_gen;
+}
+
+// 首次回归才解除 A 的纯原生窗口；配对 draw 只保留胜者，不能由此获得派发资格。
+inline bool p1_apply_return(const P1ReturnFacts &f, const P1Choice &self, P1Choice &winner,
+                            P1ReturnMark &mark, std::uint64_t &native_until_tick) noexcept
+{
+    if (!f.ngx || f.pick != 2 || f.sticky || f.live != 2 || f.self_order != 1 || f.leaves == 0 ||
+        self.instance == 0 || self.instance != f.matched || self.present != f.epoch ||
+        winner.instance == 0 || winner.instance == self.instance || self.seq == 0 || self.seq >= winner.seq ||
+        f.self_prev == 0 || f.epoch <= f.self_prev || f.epoch - f.self_prev <= 1 ||
+        winner.present == 0 || f.epoch <= winner.present || f.epoch - winner.present != 1)
+        return false;
+    if (f.first_this_epoch)
+    {
+        if (f.current != winner.instance || f.token_instance != self.instance ||
+            !p1_fresh_generation(f.generation, f.last_gen) || (f.path != 1 && f.path != 2))
+            return false;
+        // A 在轮转前可能不活跃。仅数 live 会漏掉它或另一路的同尺寸竞争 token。
+        if (f.path == 2)
+        {
+            const auto tokens = f.live_tokens + f.ghost_tokens;
+            if (tokens == 0 || (tokens > 1 && (f.input_color == 0 || f.input_color != f.claim_color)))
+                return false;
+        }
+        mark = { f.epoch, winner.seq };
+        native_until_tick = 0;
+    }
+    else if (f.current != self.instance || mark.epoch != f.epoch || mark.other_seq != winner.seq)
+        return false;
+    winner = self;
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // ★★【发布构建裁剪（2026-10-01 · 收尾清理）】下面这一段（直到本文件末尾的三个 `#endif`
 //   之前）全部是**只喂日志**的东西，发布构建整体排除（`DX11FSRBRIDGE_ENABLE_DIAGNOSTICS`

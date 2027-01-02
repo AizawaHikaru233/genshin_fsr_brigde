@@ -3743,6 +3743,16 @@ struct UiExpectedOutputs
             return;
         alts[alt_count++] = ptr;
     }
+    // 2027-01-02（同帧双路 SR）：原生直通可先登记备选，any() 不能证明已有有效的首路提交。
+    void add_duplicate_output(const void *ptr, std::uint32_t display_w, std::uint32_t display_h,
+                              std::uint32_t expected_w, std::uint32_t expected_h,
+                              bool accepted, bool armed) noexcept
+    {
+        if (!accepted || !armed || primary == nullptr || expected_w == 0u || expected_h == 0u ||
+            display_w != expected_w || display_h != expected_h)
+            return;
+        add_alt(ptr);
+    }
     bool matches(const void *ptr) const noexcept
     {
         if (ptr == nullptr)

@@ -9023,6 +9023,19 @@ void on_upscale_submit(const void *input, void *context) noexcept
     // 防止二次派发走兜底翻转 CS 覆写已打 eValidUntilPresent tag 的共享纹理。
     if (g_frame_3d_accepted.load(std::memory_order_acquire))
     {
+        // 2027-01-02（角色界面重叠）：优先新实例时 9 次进入均有同帧两次 SR 成功，另见 uir_switch。
+        // 非 SDR 最终合成可能采样第二路，仅补记输出身份，仍由首路提交 FG。HDR10 实测 11 次进入未再见 uir_switch。
+        const auto *second = static_cast<const ffx::FrameInput *>(input);
+        if (second != nullptr && g_ui_capture_armed.load(std::memory_order_acquire) &&
+            second->output_target != nullptr)
+        {
+            std::lock_guard<std::mutex> lock(g_uialpha_mutex);
+            g_uialpha_expected_outputs.add_duplicate_output(
+                second->output_target, second->display_w, second->display_h,
+                g_uialpha_expected_w, g_uialpha_expected_h,
+                g_frame_3d_accepted.load(std::memory_order_acquire),
+                g_ui_capture_armed.load(std::memory_order_acquire));
+        }
         g_did_flip_this_frame.store(false, std::memory_order_release);
         g_did_cloth_repair_this_frame.store(false, std::memory_order_release);
         return;

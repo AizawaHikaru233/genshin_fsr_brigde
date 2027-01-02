@@ -3848,6 +3848,116 @@ void test_cloth_depth_repair_pure_logic()
     }
 }
 
+// 2027-01-02（角色界面进入/退出）：覆盖选举来源、同帧交还、配对保持及独立的派发代次门。
+void test_p1_ngx_return()
+{
+    using namespace fb_family_takeover;
+    const P1Choice a { 11, 200, 1, 100 }, b { 22, 100, 2, 99 };
+    const auto pick = p1_effective_pick(true, 0);
+    CHECK_EQ(pick, 2u);
+    CHECK_EQ(p1_effective_pick(false, 0), 0u);
+    CHECK_EQ(p1_effective_pick(true, 1), 1u);
+    CHECK_EQ(p1_effective_pick(false, 1), 1u);
+    CHECK_EQ(p1_effective_pick(true, 2), 2u);
+    CHECK_EQ(p1_effective_pick(false, 2), 2u);
+    CHECK(b.beats(a, pick) && !a.beats(b, pick));
+    CHECK(a.beats(b, 1) && !b.beats(a, 1));
+    P1Choice larger = b;
+    larger.area = a.area + 1;
+    CHECK(larger.beats(a, 0) && !larger.beats(a, 1));
+    larger.area = a.area;
+    CHECK(a.beats(larger, 0) && !larger.beats(a, 0));
+
+    // A 在 P-2 交出接管权，P-1 仅 B，P 的首个 draw 带 A 的新 token（此前不在 live 中）。
+    const P1ReturnFacts base { true, false, true, pick, 2, a.present, b.instance, 1, 98, 1,
+                               2, 0, 1, a.instance, a.instance, 81, 80, 0, 0 };
+    const auto refused = [&](P1ReturnFacts f, P1Choice natural, P1Choice self)
+    {
+        P1ReturnMark mark {};
+        std::uint64_t until = 900;
+        const auto before = natural;
+        return !p1_apply_return(f, self, natural, mark, until) && natural.instance == before.instance &&
+               mark.epoch == 0 && until == 900;
+    };
+    auto f = base;
+    f.ngx = false; CHECK(refused(f, b, a));
+    f = base; f.pick = 1; CHECK(refused(f, b, a));
+    f = base; f.sticky = true; CHECK(refused(f, b, a));
+    f = base; f.live = 3; CHECK(refused(f, b, a));
+    f = base; f.live = 1; CHECK(refused(f, b, a));
+    f = base; f.self_order = 2; CHECK(refused(f, b, a));
+    f = base; f.self_prev = 99; CHECK(refused(f, b, a)); // 进入的第二个重叠帧，A 也在 P-1
+    f = base; f.self_prev = 0; CHECK(refused(f, b, a));
+    f = base; f.self_prev = 101; CHECK(refused(f, b, a));
+    f = base; f.epoch = 0; CHECK(refused(f, b, a));
+    f = base; f.leaves = 0; CHECK(refused(f, b, a));
+    f = base; f.current = a.instance; CHECK(refused(f, b, a));
+    f = base; f.first_this_epoch = false; CHECK(refused(f, b, a));
+    f = base; f.generation = 0; CHECK(refused(f, b, a));
+    f = base; f.generation = f.last_gen; CHECK(refused(f, b, a));
+    f = base; f.matched = b.instance; CHECK(refused(f, b, a));
+    f = base; f.token_instance = b.instance; CHECK(refused(f, b, a));
+    f = base; f.path = 3; CHECK(refused(f, b, a));
+    f = base; f.path = 0; CHECK(refused(f, b, a));
+    f = base; f.ghost_tokens = 0; CHECK(refused(f, b, a));
+    f = base; f.live_tokens = 1; CHECK(refused(f, b, a)); // 一活一隐，无同源正证
+    f.input_color = 8; f.claim_color = 9; CHECK(refused(f, b, a));
+    f = base; f.ghost_tokens = 2; CHECK(refused(f, b, a));
+    P1Choice other = b;
+    other.present = 0; CHECK(refused(base, other, a));
+    other.present = 98; CHECK(refused(base, other, a));
+    other.present = 100; CHECK(refused(base, other, a));
+    other.present = 101; CHECK(refused(base, other, a));
+    other = b; other.seq = a.seq; CHECK(refused(base, other, a));
+    auto self = a;
+    self.seq = b.seq + 1; CHECK(refused(base, b, self));
+    self.seq = 0; CHECK(refused(base, b, self));
+
+    // 从后端和配置得到排序，再将自然胜者传给回归判据，最后检查窗口与派发资格。
+    auto winner = b.beats(a, pick) ? b : a;
+    P1ReturnMark mark {};
+    std::uint64_t until = 900;
+    CHECK(p1_apply_return(base, a, winner, mark, until));
+    CHECK(winner.instance == a.instance && winner.area == a.area && winner.seq == a.seq);
+    CHECK(mark.epoch == a.present && mark.other_seq == b.seq);
+    CHECK(winner.instance == base.matched && until == 0 && p1_fresh_generation(base.generation, base.last_gen));
+    f = base;
+    f.current = winner.instance;
+    f.first_this_epoch = false;
+    f.path = 3;
+    f.last_gen = base.generation;
+    f.generation = f.token_instance = 0;
+    winner = b;
+    CHECK(p1_apply_return(f, a, winner, mark, until) && winner.instance == a.instance);
+    CHECK(!p1_fresh_generation(f.generation, f.last_gen) && !p1_fresh_generation(base.generation, f.last_gen));
+    winner = b;
+    CHECK(refused(f, b, a)); // 淘汰后即使同地址也没有交还记录
+    auto stale = mark;
+    --stale.epoch;
+    CHECK(!p1_apply_return(f, a, winner, stale, until));
+    stale = mark;
+    ++stale.other_seq;
+    CHECK(!p1_apply_return(f, a, winner, stale, until));
+    f.current = b.instance;
+    CHECK(!p1_apply_return(f, a, winner, mark, until));
+    f.current = a.instance;
+    winner.present = a.present;
+    CHECK(!p1_apply_return(f, a, winner, mark, until) && winner.instance == b.instance); // B 本帧晚到
+
+    // B 快速重入即便自然胜出，也不能绕过 B 自己的原生保护窗。
+    auto late_b = winner;
+    f = base;
+    f.matched = f.token_instance = late_b.instance;
+    f.current = a.instance;
+    CHECK(refused(f, winner, late_b));
+    winner = b;
+    f = base; f.live_tokens = 1; f.input_color = f.claim_color = 9;
+    CHECK(p1_apply_return(f, a, winner, mark, until)); // 竞争有正证
+    winner = b;
+    f = base; f.path = 1; f.ghost_tokens = 0;
+    CHECK(p1_apply_return(f, a, winner, mark, until)); // 已有输出归属，不依赖 bootstrap 计数
+}
+
 // 2026-12-23（P1 多实例活性改用 Present 帧级 + 同帧次序交棒）：纯函数判据边界全覆盖。
 void test_p1_present_liveness()
 {
@@ -4202,6 +4312,60 @@ void test_ui_expected_outputs()
         CHECK(!out.matches(&b));
         CHECK_EQ(out.alt_count, 0u);
         CHECK(out.primary == nullptr);
+    }
+
+    // 2027-01-02（同帧双路 SR）：第二路只扩展匹配范围，不能替换首路或占用重复槽位。
+    {
+        UiExpectedOutputs out {};
+        out.add_alt(&x);
+        out.set_primary(&a);
+        out.add_duplicate_output(&b, 1920, 1080, 1920, 1080, true, true);
+        CHECK(out.primary == &a && out.matches(&x) && out.matches(&b));
+        out.add_duplicate_output(&a, 1920, 1080, 1920, 1080, true, true);
+        out.add_duplicate_output(&b, 1920, 1080, 1920, 1080, true, true);
+        CHECK_EQ(out.alt_count, 2u);
+        out.clear_all();
+        out.set_primary(&c);
+        CHECK(!out.matches(&a) && !out.matches(&x) && !out.matches(&b));
+    }
+
+    // 锁外判定后可能已解除武装或结束当帧；原生备选也可能早于首路到达。
+    {
+        UiExpectedOutputs out {};
+        out.add_duplicate_output(&b, 1920, 1080, 1920, 1080, true, true);
+        CHECK(!out.any());
+        out.add_alt(&x);
+        out.add_duplicate_output(&b, 1920, 1080, 1920, 1080, true, true);
+        CHECK(out.matches(&x) && !out.matches(&b) && out.primary == nullptr);
+    }
+    {
+        const auto rejected = [&](const void *ptr, std::uint32_t w, std::uint32_t h,
+                                  std::uint32_t expected_w, std::uint32_t expected_h, bool accepted, bool armed)
+        {
+            UiExpectedOutputs out {};
+            out.set_primary(&a);
+            out.add_duplicate_output(ptr, w, h, expected_w, expected_h, accepted, armed);
+            return out.primary == &a && out.alt_count == 0u;
+        };
+        CHECK(rejected(nullptr, 1920, 1080, 1920, 1080, true, true));
+        CHECK(rejected(&b, 1920, 1080, 1920, 1080, false, true));
+        CHECK(rejected(&b, 1920, 1080, 1920, 1080, true, false));
+        CHECK(rejected(&b, 1919, 1080, 1920, 1080, true, true));
+        CHECK(rejected(&b, 1920, 1081, 1920, 1080, true, true));
+        CHECK(rejected(&b, 0, 1080, 0, 1080, true, true));
+        CHECK(rejected(&b, 1920, 0, 1920, 0, true, true));
+    }
+    {
+        UiExpectedOutputs out {};
+        int slots[UiExpectedOutputs::kMaxAlts] = {};
+        out.set_primary(&a);
+        for (int &slot : slots)
+            out.add_duplicate_output(&slot, 1920, 1080, 1920, 1080, true, true);
+        out.add_duplicate_output(&b, 1920, 1080, 1920, 1080, true, true);
+        CHECK_EQ(out.alt_count, UiExpectedOutputs::kMaxAlts);
+        CHECK(out.primary == &a && !out.matches(&b));
+        for (int &slot : slots)
+            CHECK(out.matches(&slot));
     }
 }
 
@@ -4913,6 +5077,7 @@ int main()
     test_mfg_resolve();
     test_cloth_depth_repair_pure_logic();
     test_p1_present_liveness();
+    test_p1_ngx_return();
     test_ui_expected_outputs();
     test_dlssg_should_submit_frame();
     test_clamp_presented_frames();

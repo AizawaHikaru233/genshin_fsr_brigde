@@ -22,6 +22,7 @@
 | §48 | 输入边界诊断探针自身边界与 CI 异常 | 仅诊断构建 | 自动模式拒绝记录上限、手动模式可观测性、托管 CI Basic Render Driver `0xC0000005` |
 | §50 | NGX 实时 DSV 深度（默认 `1`）、描边 MV（默认 `0`）与 `vel3c` | 已默认转正，合入 `V4_opt2F` | `V4_opt2F` 新产物实机巡检、纯默认组合与 `auto -> Native` 实机、JFA 下段空洞排查 |
 | §51 | GitHub Issue #58：紫色裂隙折射波后方草地拖影 | `t4`/`t7` 误接线假设已证伪 | 等报告者画质设置与 `FbTransparentJitter=1` 对照、复现帧 `Color.A`/`Motion.A`/`RTV 6` 核验 |
+| §52 | NGX 角色界面快速重入 | 常规进出已通过实机验证 | 验证 500 ms 原生保护窗口内重入 |
 
 ---
 
@@ -204,6 +205,14 @@
 2. 若在紫色裂隙透明球形折射波扫过草地瞬间能够稳定复现，抓帧核验 `Color.A`（是否打开 `cb0[104].x`）、`Motion.A > 0.25` 及 G-buffer `RTV 6` 是否被该球体改写；否则差异可能源于原生 FSR 2 与 DLSS/FSR 3.1.6 的移动邻域裁剪策略不同。
 
 **相关代码位置**　`Dx11FsrBridge/Dx11FsrBridge.cpp`（`fixed_slot_identify`、诊断采集块、shader dump 钩子）、`Dx11FsrBridge/FfxBackend.cpp`、`Dx11FsrBridge/NgxBackend.cpp`、`Dx11FsrBridge/Ngx12Backend.cpp`、`Dx11FsrBridge/ResearchCapture.{h,cpp}`、`Dx11FsrBridge/ResearchFrameTrace.{h,cpp}`、`Dx11FsrBridge/ResearchShaderDump.{h,cpp}`。
+
+---
+
+## 52. NGX 角色界面在原生保护窗口内快速重入待验证
+
+- **现状与影响**　4K HDR10、NGX 超分、DLSS-G 2×、`FbSingleInstancePick=0` 下，6 次返回大世界的相邻成功超分派发均相差 1 个 Present。实测最短切换间隔为 686 ms，未覆盖 500 ms 内再次打开角色界面的情况。此时角色实例可能仍受原生保护窗口限制。
+- **推进需要**　在游戏允许的最短间隔内退出后重新进入，对照 `return_hit`、成功派发的 Present 序号和目视画面，检查是否有超分中断、回切反复或 UI 错位。
+- **相关位置**　`Dx11FsrBridge/Dx11FsrBridge.cpp` 的 `try_fb_upscale_draw`、`k_p1_native_release_ms` 和 `Dx11FsrBridge/FbFamilyTakeover.h` 的 `p1_apply_return`。
 
 ---
 

@@ -426,8 +426,8 @@ struct Config
     // ⚠️ NGX 后端例外：它的 feature/资源池是真全局单实例 ⇒ 无视本键，一律按 1 处理
     //   （见 single_instance_takeover_effective()）。
     bool fb_single_instance = false;
-    // 接管哪一个（默认 0 = 自动）：0 = render 面积大者优先、面积相同取**最早出现**；
-    // 1 = 强制最早出现；2 = 强制最新出现（与 1 互补：改一行 ini 即可换成"另一路"验证）。
+    // 0 = 自动：NGX 优先最新，原生后端优先最大 render 面积、同面积取最早；1 = 最早，2 = 最新。
+    // 保留配置原值，后端热切换时按当前实际路由重新解释自动策略。
     std::uint32_t fb_single_instance_pick = 0;
     // ---- P2 追加：诊断 + 两个**默认关**的实验开关（默认值下行为与 P1 完全一致）----
     // diag：把裁决的输入/输出逐项落日志（候选集的年龄/次序/面积、每次交棒的原因、
@@ -7632,6 +7632,7 @@ bool try_fb_upscale_draw(
             // （窗口内绝不拦截它的累积 draw，见下方 k_p1_native_release_ms）。
             std::uint64_t takeover_leave_count = 0;
             std::uint64_t native_until_tick = 0;
+            fb_family_takeover::P1ReturnMark p1_return {}; // 与实例槽一同淘汰
             std::uint64_t native_window_count = 0;
             // 诊断（FbSingleInstanceDiag=1 才写）：本实例最近一次真正派发时用的
             // 输入纹理对。用于检测"同一组 color/depth 被两个实例先后使用"=
@@ -7812,7 +7813,7 @@ bool try_fb_upscale_draw(
         // 把"另一路视图"的帧喂进接管者的 FSR 历史（跟随剪影的短暂覆盖层）。日志可定案。
         std::uint32_t match_path = 0;
         std::uint32_t match_token_candidates = 0; // bootstrap 时"仍有未消费 token 且**当前活跃**"的实例数
-        std::uint32_t match_token_ghosts = 0;     // 诊断：有未消费 token 但**已经不再画**的实例数
+        std::uint32_t match_token_ghosts = 0;     // 匹配前不活跃的同尺寸 token，回归时也要计入竞争
         // ---- P1 活性判据（**非粘性**）：某个实例**当前**是否真在画目标累积 draw ----
         // 纯函数 `fb_family_takeover::p1_candidate_is_live`（输入 `P1LivenessInput`，可离线单测）定义口径；
         // 下面建一张查询表，供本次匹配（token 候选计数）与后续所有"多实例/多义"判据（拒绝认领、
@@ -8033,7 +8034,7 @@ bool try_fb_upscale_draw(
                     if (p1_instance_is_live(insts[i]))
                         ++match_token_candidates;
                     else
-                        ++match_token_ghosts;  // 诊断：只计数，不参与裁决
+                        ++match_token_ghosts;  // 不改变 bootstrap 排序
                     if (token.generation > best_gen)
                     {
                         best_gen = token.generation;
@@ -8301,10 +8302,9 @@ bool try_fb_upscale_draw(
 #endif // DX11FSRBRIDGE_ENABLE_DIAGNOSTICS（ffx12_accum_dest 对账行 + 去向计数 + 共享几何/抖动字段）
 
         // ---- P1：多实例裁决（只接管一个实例，其余放行游戏原生上采样） ----
-        // 判据（全序 ⇒ 天然粘滞，不逐帧漂移）：① render 面积大者优先；② 面积相同取
-        // **最早出现**的实例。候选只在"最近 k_p1_live_ms 内仍被匹配到"的实例间产生，
-        // 已退场的实例不会长期占着接管权。理由见交付说明，FbSingleInstancePick 可覆盖。
-        if (single_instance_takeover_effective() && st != nullptr)
+        // 同一后端快照决定是否单选以及自动排序，避免热切时把 NGX 策略带到原生后端。
+        const bool p1_ngx = ffx::backend() == ffx::BackendKind::Ngx;
+        if ((g_config.fb_single_instance || p1_ngx) && st != nullptr)
         {
             constexpr std::uint64_t k_p1_live_ms = 200;
             const std::uint64_t p1_now = GetTickCount64();
@@ -8312,8 +8312,10 @@ bool try_fb_upscale_draw(
             // 2026-12-23（P1 同帧次序记录）：必须在选举循环构造候选输入之前轮转，
             // 这样本次循环看到的是"上一帧的 self 次序"与"本帧候选次序"。
             // 同一 Present 帧内的二次/配对匹配不覆写上一帧次序与首次匹配次序。
-            if (p1_present_snap != 0 && st->p1_last_seen_present != p1_present_snap)
+            const bool first_this_epoch = p1_present_snap != 0 && st->p1_last_seen_present != p1_present_snap;
+            if (first_this_epoch)
             {
+                st->p1_return = {};
                 if (sdk234_order_present != p1_present_snap)
                 {
                     sdk234_order_seq = 0;
@@ -8324,9 +8326,8 @@ bool try_fb_upscale_draw(
                 st->p1_last_seen_present = p1_present_snap;
                 st->p1_last_frame_order = ++sdk234_order_seq;
             }
-            std::uint64_t take_inst = 0;
-            std::uint64_t take_area = 0;
-            std::uint64_t take_seq = 0;
+            const auto p1_pick = fb_family_takeover::p1_effective_pick(p1_ngx, g_config.fb_single_instance_pick);
+            fb_family_takeover::P1Choice winner {};
             std::uint32_t p1_live = 0;
             for (std::size_t j = 0; j < sdk234_inst_count; ++j)
             {
@@ -8352,25 +8353,24 @@ bool try_fb_upscale_draw(
                 if (!fb_family_takeover::p1_candidate_is_live(liveness))
                     continue;
                 ++p1_live;
-                bool better = take_inst == 0;
-                if (!better)
-                {
-                    if (g_config.fb_single_instance_pick == 1)
-                        better = c.first_seen_seq < take_seq;
-                    else if (g_config.fb_single_instance_pick == 2)
-                        better = c.first_seen_seq > take_seq;
-                    else
-                        better = c.render_area > take_area ||
-                            (c.render_area == take_area && c.first_seen_seq < take_seq);
-                }
-                if (better)
-                {
-                    take_inst = c.instance;
-                    take_area = c.render_area;
-                    take_seq = c.first_seen_seq;
-                }
+                const fb_family_takeover::P1Choice candidate {
+                    c.instance, c.render_area, c.first_seen_seq, c.p1_last_seen_present };
+                if (candidate.beats(winner, p1_pick))
+                    winner = candidate;
             }
-            const std::uint64_t p1_natural_take = take_inst; // 诊断：粘滞覆盖前的"自然胜者"
+            const std::uint64_t p1_natural_take = winner.instance; // 回归、粘滞覆盖前的自然胜者
+            // 2027-01-02（角色界面退出）：10 次退出均迟一帧交棒；仅有回归证据时提前选回 A。
+            // 保留 reset_next 和下方归属与代次门。实机复测 6 次退出，相邻成功派发的 Present 序号差均为 1。
+            const bool p1_return_hit = fb_family_takeover::p1_apply_return(
+                { p1_ngx, g_config.fb_single_instance_sticky, first_this_epoch, p1_pick, p1_live,
+                  p1_present_snap, sdk234_take_cur, st->p1_last_frame_order, st->p1_prev_seen_present,
+                  st->takeover_leave_count, match_path, match_token_candidates, match_token_ghosts,
+                  match_inst, call_params.instance, call_gen, st->last_gen, st->acc_in_color, claim_color_ptr },
+                { st->instance, st->render_area, st->first_seen_seq, st->p1_last_seen_present },
+                winner, st->p1_return, st->native_until_tick);
+            auto take_inst = winner.instance;
+            auto take_area = winner.area;
+            auto take_seq = winner.seq;
             // ---- 粘滞覆盖（FbSingleInstanceSticky=1，**默认关**）----
             // 只要**上一任接管者**仍在 hold_ms 内被匹配到，就不换人。用于 A/B 判定
             // "闪烁是否由交棒本身引起"：把换人频率压下来看闪烁是否随之消失。
@@ -8565,7 +8565,7 @@ bool try_fb_upscale_draw(
                         std::to_string(sdk234_flip_total.load(std::memory_order_relaxed)) +
                         " win=" + std::to_string(k_p1_live_ms) +
                         " hold=" + std::to_string(g_config.fb_single_instance_hold_ms) +
-                        " pick=" + std::to_string(g_config.fb_single_instance_pick) +
+                        " pick=" + std::to_string(p1_pick) +
                         " cand=[" + dump + "]");
                 }
             }
@@ -8627,7 +8627,9 @@ bool try_fb_upscale_draw(
                     hex64(take_inst & 0xFFFFFFFFull) +
                     " area=" + std::to_string(take_area) +
                     " live=" + std::to_string(p1_live) +
-                    " pick=" + std::to_string(g_config.fb_single_instance_pick) +
+                    " pick=" + std::to_string(p1_pick) +
+                    " pick_cfg=" + std::to_string(g_config.fb_single_instance_pick) +
+                    " return_hit=" + std::to_string(p1_return_hit) +
                     " all=" + p1_all +
                     " passthrough_total=" +
                     std::to_string(g_sdk234_passthrough_count.load(std::memory_order_relaxed)));
@@ -8841,7 +8843,7 @@ bool try_fb_upscale_draw(
         //    这等价于错误地额外推进一次 FSR history，会形成方向性残影；无法证明新帧时
         //    必须回退原生路径，不能用时间阈值猜测。
         const std::uint64_t sdk234_now = GetTickCount64();
-        const bool sdk234_gen_fresh = st != nullptr && call_gen != 0 && call_gen != st->last_gen;
+        const bool sdk234_gen_fresh = st != nullptr && fb_family_takeover::p1_fresh_generation(call_gen, st->last_gen);
         const bool sdk234_duplicate_game_frame = sdk234_gen_fresh &&
             st->last_dispatched_frame_gen != 0 &&
             call_params.frame_index == st->last_dispatched_frame;
