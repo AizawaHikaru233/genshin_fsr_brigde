@@ -5,6 +5,7 @@
 #include "XeFg/XeFgLowLatency.h"
 #include "XeFg/XeFgNgxParams.h"
 #include "XeFg/XeFgFourPace.h"
+#include "XeFg/XeFgDeferredReap.h"
 #include "XeFg/XeFgSoftLowLatency.h"
 #include "BridgeOsdLogic.h"
 
@@ -14,6 +15,8 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <mutex>
+#include <process.h>
 #include <string>
 #include <type_traits>
 
@@ -1505,6 +1508,222 @@ void test_soft_low_latency_controller()
     }
 }
 
+void test_deferred_reap_concurrency()
+{
+    using namespace xefg_native;
+
+    struct FakeDevice
+    {
+        std::atomic<int> ref_count { 1 };
+        void Release() noexcept { ref_count.fetch_sub(1, std::memory_order_acq_rel); }
+    };
+
+    struct FakeItem
+    {
+        FakeItem *next = nullptr;
+        bool has_ngx = false;
+        std::uint64_t ngx_epoch = 0u;
+        HANDLE entered_evt = nullptr;
+        HANDLE resume_evt = nullptr;
+        bool try_advance_and_is_ready() noexcept { return true; }
+    };
+
+    struct FakeState
+    {
+        std::atomic<bool> process_detaching { false };
+        std::atomic<std::uint32_t> live_proxy_count { 0u };
+        std::mutex deferred_mtx;
+        FakeItem *deferred_head = nullptr;
+        FakeDevice *pending_ngx_shutdown_device = nullptr;
+        std::uint64_t pending_ngx_shutdown_epoch = 0u;
+        std::atomic<std::uint32_t> deferred_count { 0u };
+        std::atomic<bool> has_pending_ngx_shutdown { false };
+
+        std::mutex ngx_api_mtx;
+        bool ngx_initialized = true;
+        std::atomic<std::uint64_t> ngx_epoch { 7u };
+
+        std::atomic<int> release_feature_calls { 0 };
+        std::atomic<int> shutdown_calls { 0 };
+        std::mutex order_mtx;
+        int order[4] {}; // 1 = ReleaseFeature, 2 = Shutdown1
+        int order_count = 0;
+
+        void record_event(int ev) noexcept
+        {
+            std::lock_guard<std::mutex> lk(order_mtx);
+            if (order_count < 4)
+                order[order_count++] = ev;
+        }
+    };
+
+    struct ReapArgs
+    {
+        FakeState *st = nullptr;
+        std::uint32_t wait_ms = 0u;
+    };
+
+    struct ThreadThunk
+    {
+        static unsigned __stdcall entry(void *p) noexcept
+        {
+            auto *a = static_cast<ReapArgs *>(p);
+            reap_deferred_cleanups_core<FakeState, FakeItem>(
+                *a->st,
+                a->wait_ms,
+                [st = a->st](FakeItem *item) noexcept {
+                    if (item->entered_evt)
+                        SetEvent(item->entered_evt);
+                    if (item->resume_evt)
+                        WaitForSingleObject(item->resume_evt, 5000);
+                    if (item->has_ngx)
+                    {
+                        std::lock_guard<std::mutex> nlk(st->ngx_api_mtx);
+                        if (st->ngx_epoch.load(std::memory_order_acquire) == item->ngx_epoch &&
+                            st->ngx_initialized)
+                        {
+                            st->release_feature_calls.fetch_add(1, std::memory_order_acq_rel);
+                            st->record_event(1);
+                        }
+                        item->has_ngx = false;
+                    }
+                    delete item;
+                },
+                [st = a->st](FakeDevice *pending_dev, std::uint64_t pending_epoch) noexcept {
+                    {
+                        std::lock_guard<std::mutex> nlk(st->ngx_api_mtx);
+                        if (st->ngx_epoch.load(std::memory_order_acquire) == pending_epoch &&
+                            st->ngx_initialized)
+                        {
+                            st->shutdown_calls.fetch_add(1, std::memory_order_acq_rel);
+                            st->record_event(2);
+                            st->ngx_initialized = false;
+                            st->ngx_epoch.fetch_add(1u, std::memory_order_acq_rel);
+                        }
+                    }
+                    pending_dev->Release();
+                },
+                []() noexcept { Sleep(1); },
+                []() noexcept -> std::uint64_t { return static_cast<std::uint64_t>(GetTickCount64()); });
+            return 0u;
+        }
+    };
+
+    // 子用例 1：线程 A 摘下两项并停在第一项的 COM Release()，线程 B 并发回收（wait_ms=0）不得抢跑 Shutdown1；
+    // 放行 A 后必须严格按先 ReleaseFeature、再 Shutdown1 各执行恰好 1 次。
+    {
+        FakeDevice dev {};
+        FakeState st {};
+        st.pending_ngx_shutdown_device = &dev;
+        st.pending_ngx_shutdown_epoch = 7u;
+        st.has_pending_ngx_shutdown.store(true, std::memory_order_release);
+
+        HANDLE entered_evt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE resume_evt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        CHECK(entered_evt != nullptr && resume_evt != nullptr);
+
+        // 头插反转后 ready_list 顺序为：item_pause（先释放并暂停）-> item_ngx（后释放，持有旧代 NGX 句柄）
+        auto *item_pause = new FakeItem {};
+        item_pause->entered_evt = entered_evt;
+        item_pause->resume_evt = resume_evt;
+        auto *item_ngx = new FakeItem {};
+        item_ngx->has_ngx = true;
+        item_ngx->ngx_epoch = 7u;
+        item_ngx->next = item_pause;
+        st.deferred_head = item_ngx;
+        st.deferred_count.store(2u, std::memory_order_release);
+
+        ReapArgs args_a { &st, 0u };
+        HANDLE th_a = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0u, &ThreadThunk::entry, &args_a, 0u, nullptr));
+        CHECK(th_a != nullptr);
+        CHECK(WaitForSingleObject(entered_evt, 5000) == WAIT_OBJECT_0);
+
+        // A 已摘链但停在第一项 Release()：此时 deferred_head 为空，但 deferred_count 仍为 2，视为待清理
+        CHECK(has_deferred_cleanups_core(st));
+        CHECK(st.deferred_count.load(std::memory_order_acquire) == 2u);
+
+        ReapArgs args_b { &st, 0u };
+        HANDLE th_b = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0u, &ThreadThunk::entry, &args_b, 0u, nullptr));
+        CHECK(th_b != nullptr);
+        CHECK(WaitForSingleObject(th_b, 5000) == WAIT_OBJECT_0);
+        CloseHandle(th_b);
+
+        // B 完成后不得执行 Shutdown1，也不得推进 epoch 或释放设备
+        CHECK(st.shutdown_calls.load(std::memory_order_acquire) == 0);
+        CHECK(st.release_feature_calls.load(std::memory_order_acquire) == 0);
+        CHECK(st.ngx_epoch.load(std::memory_order_acquire) == 7u);
+        CHECK(dev.ref_count.load(std::memory_order_acquire) == 1);
+        CHECK(has_deferred_cleanups_core(st));
+
+        // 放行 A：先 ReleaseFeature，再 Shutdown1，各恰好 1 次
+        SetEvent(resume_evt);
+        CHECK(WaitForSingleObject(th_a, 5000) == WAIT_OBJECT_0);
+        CloseHandle(th_a);
+        CloseHandle(entered_evt);
+        CloseHandle(resume_evt);
+
+        CHECK(st.release_feature_calls.load(std::memory_order_acquire) == 1);
+        CHECK(st.shutdown_calls.load(std::memory_order_acquire) == 1);
+        CHECK(st.order_count == 2 && st.order[0] == 1 && st.order[1] == 2);
+        CHECK(!has_deferred_cleanups_core(st));
+        CHECK(st.deferred_count.load(std::memory_order_acquire) == 0u);
+        CHECK(st.ngx_epoch.load(std::memory_order_acquire) == 8u);
+        CHECK(dev.ref_count.load(std::memory_order_acquire) == 0);
+    }
+
+    // 子用例 2：线程 B 带 wait_ms=2000 并发等待（模拟 sl_set_d3d_device），A 暂停期间 B 阻塞且不抢跑，
+    // 放行后 A/B 共同竞争收尾仍严格满足先 ReleaseFeature、后 Shutdown1 各恰好 1 次。
+    {
+        FakeDevice dev {};
+        FakeState st {};
+        st.pending_ngx_shutdown_device = &dev;
+        st.pending_ngx_shutdown_epoch = 7u;
+        st.has_pending_ngx_shutdown.store(true, std::memory_order_release);
+
+        HANDLE entered_evt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE resume_evt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        CHECK(entered_evt != nullptr && resume_evt != nullptr);
+
+        auto *item_pause = new FakeItem {};
+        item_pause->entered_evt = entered_evt;
+        item_pause->resume_evt = resume_evt;
+        auto *item_ngx = new FakeItem {};
+        item_ngx->has_ngx = true;
+        item_ngx->ngx_epoch = 7u;
+        item_ngx->next = item_pause;
+        st.deferred_head = item_ngx;
+        st.deferred_count.store(2u, std::memory_order_release);
+
+        ReapArgs args_a { &st, 0u };
+        HANDLE th_a = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0u, &ThreadThunk::entry, &args_a, 0u, nullptr));
+        CHECK(th_a != nullptr);
+        CHECK(WaitForSingleObject(entered_evt, 5000) == WAIT_OBJECT_0);
+
+        ReapArgs args_b { &st, 2000u };
+        HANDLE th_b = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0u, &ThreadThunk::entry, &args_b, 0u, nullptr));
+        CHECK(th_b != nullptr);
+        // A 仍暂停时，B 在等待窗口内不得退出也不得执行 Shutdown1
+        CHECK(WaitForSingleObject(th_b, 30) == WAIT_TIMEOUT);
+        CHECK(st.shutdown_calls.load(std::memory_order_acquire) == 0);
+        CHECK(st.release_feature_calls.load(std::memory_order_acquire) == 0);
+
+        SetEvent(resume_evt);
+        CHECK(WaitForSingleObject(th_a, 5000) == WAIT_OBJECT_0);
+        CHECK(WaitForSingleObject(th_b, 5000) == WAIT_OBJECT_0);
+        CloseHandle(th_a);
+        CloseHandle(th_b);
+        CloseHandle(entered_evt);
+        CloseHandle(resume_evt);
+
+        CHECK(st.release_feature_calls.load(std::memory_order_acquire) == 1);
+        CHECK(st.shutdown_calls.load(std::memory_order_acquire) == 1);
+        CHECK(st.order_count == 2 && st.order[0] == 1 && st.order[1] == 2);
+        CHECK(!has_deferred_cleanups_core(st));
+        CHECK(st.ngx_epoch.load(std::memory_order_acquire) == 8u);
+        CHECK(dev.ref_count.load(std::memory_order_acquire) == 0);
+    }
+}
+
 } // namespace
 
 int main()
@@ -1521,6 +1740,7 @@ int main()
     test_low_latency_abi_layout();
     test_xefg_low_latency_policy();
     test_soft_low_latency_controller();
+    test_deferred_reap_concurrency();
     test_osd_logic_xefg_integration();
     test_input_bank_tracker();
     if (g_failures > 0)

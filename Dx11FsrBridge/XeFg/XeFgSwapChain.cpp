@@ -2,6 +2,7 @@
 // 零 C++ 异常依赖（兼容无 /EHsc Release），无独立日志文件（全部统一写入 Dx11FsrBridge.log）。
 
 #include "XeFgSwapChain.h"
+#include "XeFgDeferredReap.h"
 #include "XeFgFourPace.h"
 
 #include <algorithm>
@@ -309,101 +310,37 @@ struct DeferredProxyCleanup
 
 void reap_deferred_cleanups(SharedNativeState *shared, std::uint32_t wait_ms) noexcept
 {
-    if (!shared || shared->process_detaching.load(std::memory_order_acquire))
+    if (!shared)
         return;
-    if (shared->deferred_count.load(std::memory_order_acquire) == 0u &&
-        !shared->has_pending_ngx_shutdown.load(std::memory_order_acquire))
-        return;
-
-    const ULONGLONG deadline = (wait_ms > 0u) ? (GetTickCount64() + wait_ms) : 0ull;
-    while (true)
-    {
-        DeferredProxyCleanup *ready_list = nullptr;
-        std::uint32_t remaining = 0u;
-        {
-            std::lock_guard<std::mutex> lk(shared->deferred_mtx);
-            DeferredProxyCleanup **pp = &shared->deferred_head;
-            while (*pp != nullptr)
-            {
-                DeferredProxyCleanup *cur = *pp;
-                if (cur->try_advance_and_is_ready())
-                {
-                    *pp = cur->next;
-                    cur->next = ready_list;
-                    ready_list = cur;
-                    shared->deferred_count.fetch_sub(1u, std::memory_order_acq_rel);
-                }
-                else
-                {
-                    ++remaining;
-                    pp = &cur->next;
-                }
-            }
-        }
-        while (ready_list != nullptr)
-        {
-            DeferredProxyCleanup *next = ready_list->next;
-            ready_list->release_all(shared);
-            delete ready_list;
-            ready_list = next;
+    reap_deferred_cleanups_core<SharedNativeState, DeferredProxyCleanup>(
+        *shared,
+        wait_ms,
+        [shared](DeferredProxyCleanup *item) noexcept {
+            item->release_all(shared);
+            delete item;
             xefg_logf(shared->log_fn, 3, "xefg deferred swapchain resources reaped");
-        }
-        // 当所有延迟项均已完成释放（含旧代 ReleaseFeature）且无存活代理时，收尾被延后的旧代 NGX Shutdown1。
-        // 保持 has_pending_ngx_shutdown=true 直至 ngx_api_mtx 内 Shutdown1 彻底完成且校验 epoch 匹配后再清零，
-        // 杜绝并发 sl_set_d3d_device / sl_shutdown 提前越过守卫重置 API 或初始化新代导致跨代误关。
-        if (remaining == 0u &&
-            shared->has_pending_ngx_shutdown.load(std::memory_order_acquire) &&
-            shared->live_proxy_count.load(std::memory_order_acquire) == 0u)
-        {
-            ID3D12Device *pending_dev = nullptr;
-            std::uint64_t pending_epoch = 0u;
+        },
+        [shared](ID3D12Device *pending_dev, std::uint64_t pending_epoch) noexcept {
             {
-                std::lock_guard<std::mutex> lk(shared->deferred_mtx);
-                if (shared->deferred_head == nullptr &&
-                    shared->pending_ngx_shutdown_device != nullptr &&
-                    shared->live_proxy_count.load(std::memory_order_acquire) == 0u)
+                std::lock_guard<std::mutex> nlk(shared->ngx_api_mtx);
+                if (shared->ngx_epoch.load(std::memory_order_acquire) == pending_epoch &&
+                    shared->ngx.initialized && shared->ngx.Shutdown1 && shared->ngx.module)
                 {
-                    pending_dev = shared->pending_ngx_shutdown_device;
-                    pending_epoch = shared->pending_ngx_shutdown_epoch;
-                    shared->pending_ngx_shutdown_device = nullptr;
-                    shared->pending_ngx_shutdown_epoch = 0u;
+                    ngx_shutdown1_safe_sc(shared->ngx.Shutdown1, pending_dev);
+                    shared->ngx.initialized = false;
+                    shared->ngx_epoch.fetch_add(1u, std::memory_order_acq_rel);
                 }
             }
-            if (pending_dev)
-            {
-                {
-                    std::lock_guard<std::mutex> nlk(shared->ngx_api_mtx);
-                    if (shared->ngx_epoch.load(std::memory_order_acquire) == pending_epoch &&
-                        shared->ngx.initialized && shared->ngx.Shutdown1 && shared->ngx.module)
-                    {
-                        ngx_shutdown1_safe_sc(shared->ngx.Shutdown1, pending_dev);
-                        shared->ngx.initialized = false;
-                        shared->ngx_epoch.fetch_add(1u, std::memory_order_acq_rel);
-                    }
-                }
-                {
-                    std::lock_guard<std::mutex> lk(shared->deferred_mtx);
-                    if (shared->pending_ngx_shutdown_device == nullptr)
-                        shared->has_pending_ngx_shutdown.store(false, std::memory_order_release);
-                }
-                pending_dev->Release();
-                xefg_logf(shared->log_fn, 3, "xefg deferred old-gen NGX Shutdown1 completed");
-            }
-        }
-        const bool still_pending =
-            (remaining > 0u) || shared->has_pending_ngx_shutdown.load(std::memory_order_acquire);
-        if (!still_pending || wait_ms == 0u || GetTickCount64() >= deadline ||
-            shared->process_detaching.load(std::memory_order_acquire))
-            break;
-        Sleep(1);
-    }
+            pending_dev->Release();
+            xefg_logf(shared->log_fn, 3, "xefg deferred old-gen NGX Shutdown1 completed");
+        },
+        []() noexcept { Sleep(1); },
+        []() noexcept -> std::uint64_t { return static_cast<std::uint64_t>(GetTickCount64()); });
 }
 
 bool has_deferred_cleanups(const SharedNativeState *shared) noexcept
 {
-    return shared &&
-           (shared->deferred_count.load(std::memory_order_acquire) > 0u ||
-            shared->has_pending_ngx_shutdown.load(std::memory_order_acquire));
+    return shared && has_deferred_cleanups_core(*shared);
 }
 
 double XeFgSwapChainProxy::NowUs()
