@@ -350,15 +350,18 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 **现状（E1 + E3）**　针对上述冻结深度缺失前景深度与半透明描边缺失 MV 写入两类数据源头缺陷，已合入两项默认关闭（`0`）的实验开关，并复用同一生产构建完成 4K DLAA + DLSS-G 2× 受控单变量实机对比（按高频能量对齐真实帧与生成帧）：
 - **`NgxLiveDsvDepth`（第 1 层，默认 `0`）**：离线验证已证实修复冻结深度缺口（`16,548` 像素严格更近，使 `vel3c` 对 `outside_cloth_d1` 放行率由 `0.68%` 升至 `70.80%`），`LiveDsvDepthTrackerTest` `131/0` 通过；但在中低速运镜（`~31–33 px/真实帧`）及静止镜头待机飘带摆动下，对比 `1` vs `0` **未测出肉眼收益**。
 - **`NgxTransOutlineMvRepair`（第 2 层，默认 `0`）**：离线单遍修复命中 `210/210` 与 `771/773`（`0` 误报），`NgxTransOutlineMvTest` `219/0` 及 3 项等行对抗变异全红通过；但在中低速运镜（`~25–32 px/真实帧`）下，对比 `1` vs `0` **未测出可确证的肉眼正收益**（两组均未出现高速下的明显 1px 黑虚线，且配对帧存在姿势/飘带角度与武器消失动画混淆）。
-- **高速甩镜头膨胀策略对比（`NgxDlssgDilateMv=auto` vs `12`）**：固定 `NgxLiveDsvDepth=1` 与 `NgxTransOutlineMvRepair=1`，在高速甩镜头（`~220–230 px/真实帧`）下，`manual 12`（旧两遍固定半径 `12`）相对 `auto`（`vel3c r=6`）**明显消除**了深色半透明飘带上贯穿的 1px 黑虚线/断续锯齿，但同时引入**轻微全局边缘发糊**及小前景（漂浮伴宠、蝴蝶结）周围约 `12 px` 的**块状模糊光晕**。
+- **高速甩镜头膨胀策略对比（`NgxDlssgDilateMv=auto` vs `12` / `6`）**：固定 `NgxLiveDsvDepth=1` 与 `NgxTransOutlineMvRepair=1`，在高速甩镜头（`~220–268 px/真实帧`）下，`manual 12`（旧两遍固定半径 `12`）与 `manual 6`（旧两遍固定半径 `6`）相对旧 `auto`（单槽 `vel3c r=6`）均**明显消除**了深色半透明飘带上贯穿的 1px 黑虚线/断续锯齿（`manual 12` 引入轻微全局边缘发糊及小前景周围约 `12 px` 块状光晕；`manual 6` 光晕约 `6 px`）。由此证实主因不是半径 `6` 不足，而是旧 `vel3c` 单槽最近点选点被外缘未写 MV 的静物像素（毒饵）提前截断。
+- **`vel3c` 双槽前景优先与同层高速前景挽救（保持 `NgxDlssgDilateMv=auto` 半径 `6` 与默认配置不变）**：
+  - `NgxLiveDsvDepth=1` + `NgxTransOutlineMvRepair=0`（4K DLAA，单压测）：在 `~228–256 px/真实帧` 下深色半透明飘带与蝴蝶结根部连续平滑、零 1px 黑白交替虚线，静止态与真实帧一致。
+  - 默认 `NgxLiveDsvDepth=0`（SR 共享 `JFA=1`）+ `NgxTransOutlineMvRepair=0`（4K DLAA，白天同条件）：上段蝴蝶结/飘带根部干净连续（消除旧 `auto` 1px 虚线），白天蓝色伴宠光晕显著窄于 `legacy r=6/12`，静止态无退化；但在下段细长半透明飘带上，即便在严格更慢/同速区间（负向 `~208 px/真实帧`、正向 `~216–252 px/真实帧`）仍残留斑驳/噪点式边缘碎裂与飘离的暗色孤立像素点。
 
-**影响**　默认配置（`NgxLiveDsvDepth=0`、`NgxTransOutlineMvRepair=0`、`NgxDlssgDilateMv=auto`）下生产画质与性能不变；大幅高速甩镜头时，`vel3c r=6` 饱和后仍会出现局部 1px 深色飘带描边虚线。不建议将固定全局膨胀半径硬改为 `12`。
+**影响**　默认配置（`NgxLiveDsvDepth=0`、`NgxTransOutlineMvRepair=0`、`NgxDlssgDilateMv=auto`）不变；`vel3c` 双槽修复显著改善高速下伴宠光晕与上段飘带连续度，且在 `NgxLiveDsvDepth=1` 下可单独消除下段深色半透明飘带 1px 虚线；但在默认 `JFA=1` 路径下，细长半透明飘带下端仍受深度源限制残留颗粒状碎裂。不建议将固定全局膨胀半径硬改为 `12`。
 
 **推进需要什么**
-1. 评估在 `vel3c` 中按像素速度自适应扩大膨胀半径（设安全上限），避免对静态/低速小前景轮廓盲目外扩导致光晕和发糊。
-2. 在更高对比度背景、更大相对运动速度且严格锁定同一姿势/动画的条件下复验 `NgxLiveDsvDepth` 与 `NgxTransOutlineMvRepair`，再决定是否具备默认开启收益。
+1. 排查默认 1/4 分辨率 `JFA` 布料深度补全在细长半透明飘带下端的深度空洞或边界粗糙问题（或在更高对比度场景下重评 `NgxLiveDsvDepth=1` 收益）。
+2. 补跑 `vel3c` 双槽改前/改后离线 GPU 耗时基准（含纯角色 tile 场景），确认无明显开销退化。
 
-**相关代码位置**　`Dx11FsrBridge/LiveDsvDepthTracker.{h,cpp}`、`Dx11FsrBridge/LiveDsvDepthTrackerTest.cpp`、`Dx11FsrBridge/NgxDlssGDilateHlsl.h`、`Dx11FsrBridge/NgxDlssG.{h,cpp}`（`dispatch_dilate_mv`、`ensure_trans_outline_frozen_depth_srv`、`set_trans_outline_mv_repair`）、`Dx11FsrBridge/NgxTransOutlineMvTest.cpp`、`Dx11FsrBridge/NgxBackend.cpp`、`Dx11FsrBridge/Ngx12Backend.cpp`、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`load_config`）、`Dx11FsrBridge/Dx11FsrBridge.package.ini`、`scripts/Deploy-Bridge.ps1`。
+**相关代码位置**　`Dx11FsrBridge/LiveDsvDepthTracker.{h,cpp}`、`Dx11FsrBridge/LiveDsvDepthTrackerTest.cpp`、`Dx11FsrBridge/NgxDlssGDilateHlsl.h`、`Dx11FsrBridge/NgxDlssG.{h,cpp}`（`dispatch_dilate_mv`、`ensure_trans_outline_frozen_depth_srv`、`set_trans_outline_mv_repair`）、`Dx11FsrBridge/NgxDlssGDilate3cTest.cpp`、`Dx11FsrBridge/NgxTransOutlineMvTest.cpp`、`Dx11FsrBridge/NgxBackend.cpp`、`Dx11FsrBridge/Ngx12Backend.cpp`、`Dx11FsrBridge/Dx11FsrBridge.cpp`（`load_config`）、`Dx11FsrBridge/Dx11FsrBridge.package.ini`、`scripts/Deploy-Bridge.ps1`。
 
 ---
 
