@@ -327,15 +327,21 @@ zc_vendor_gate vendor=0x…. supported=0|1 need=0x10DE action=allow|deny zc_req=
 
 ---
 
-## 49. DLSS-G：间隔重置附近出现同帧重复设置不同常量的错误
+## 49. DLSS-G：间隔重置附近出现同帧重复设置不同常量的错误（E1 已修复，E2 待补命中样本）
 
-**现状（E2）**　4K DLAA、HDR10、原生 DLSS-G 2× 的一局日志中，两次 `streamline_gap_reset`（7282 ms、1031 ms）后紧邻 Streamline 报错 `Setting different 'common' constants multiple times within the same frame is NOT allowed!`。稍后仍可观察到 `status=0 presented=2 mode=eOn gen=1`。仅证实时序相关，未证明由间隔重置、前后台切换或诊断采集导致。
+**现状（E1 + E2）**　此前在 4K DLAA、HDR10、原生 DLSS-G 2× 日志中，两次 `streamline_gap_reset`（7282 ms、1031 ms）后紧邻 Streamline 报错 `Setting different 'common' constants multiple times within the same frame is NOT allowed!`。现已在本地提交 3 批时空一致性修复并完成 E1 全量验证（`NgxH4ConsistencyTest --strict-h4` 达 `145 checks, 0 failures`、`strict_defect_failures=0`，G1–G6 与等行数对抗变异全绿）：
 
-**影响**　同一帧的相机或重置常量是否被拒收、是否影响恢复后的第一帧尚不清楚。不能从后续双帧呈现推断出错帧无影响，也没有证据将其归因于描边或布料修复。
+- **同帧常量/reset 秩序（`bed08e7`）**：通过 `try_begin_constants_send` 与 `gap_reset` 决策表约束同帧常量提交与 reset 顺序；保留活动 frame token 时显式置 `forced_off`，防止 `on_upscale_submit` 与 `on_present_post` 将该帧误判为有效 3D 帧。
+- **原生 DLSS-G HUDLess 本帧新鲜度（`36852d5`）**：通过 `InputBankFlipper::can_use_hudless_for_frame` 统一原生 DLSS-G 与 XeFG 的新鲜度判据，在 `g_pre_overlay_mutex` 锁内读取 `g_hudless_ready_this_frame` 消除内联绕过，并在 `om_guard.save_and_unbind` 失败早退前调用 `invalidate_hudless_cache()`。
+- **同尺寸切换相机单帧 FG reset（`52ed6e7`）**：通过 `CameraHistoryTracker::switched_from_prev` 与 `TemporalResetReason::CameraSwitch` 在同尺寸 `camera_id` 切换首帧触发单帧 `sc.reset` 与单位重投影阵。
 
-**推进需要什么**　固定同一条渲染链，分别核对稳定前台、恢复和非 3D 切换时的帧令牌、视口、reset、常量提交顺序和 SDK 返回值；确认复现条件及实际呈现影响后再决定是否改动。仅启动就退出的日志不能作为同场景对照。
+**实机 E2 边界（2027-01-02，4K DLAA、原生 DLSS-G 2×、`NgxLogLevel=3`）**　`11,268` 次派发（`camera_calls=11268`、`render_calls=11268`、`native_faults=0`）、`14` 次 `background_suspend` 切换、`31` 条 `presented=2` 状态行、`0` 次 `Setting different 'common' constants multiple times` / `set_constants_failed` / `ngx_dlssg disabled` / `device_removed` / `DXGI_ERROR` / `crash`，`sl_shutdown_before_exit res=0`，用户目视正常；`temporal_reset` 共打印 `8` 条（`1` 条 `first` + `7` 条 `discontinuity`），未触发第 64 次周期日志，未见 `camera_switch` 抖动风暴。
 
-**相关代码位置**　`Dx11FsrBridge/D3D12SwapChainProxy.cpp`（`streamline_gap_reset` 日志点）、`Dx11FsrBridge/NgxDlssG.cpp`（`se_sl_set_constants`、`on_upscale_submit`、`on_present_pre`、`suspend_common`）。
+**仍未验证（保持本条开启）**　① 本局 `streamline_gap_reset` 命中 `0` 次（未出现未伴随 `background_suspend` 的前台 `>1000 ms` 停顿），故该分支的实机触发仍为 `NOT VERIFIED`；② `reason=camera_switch` 因共用 `n <= 8 || n % 64 == 0` 限频配额被启动及切后台 `discontinuity` 占满而未单独打印，单帧切镜日志实证仍为 `NOT VERIFIED`；③ `om_guard` 失败失效分支属异常路径，仅由 E1 覆盖。
+
+**推进需要什么**　在出现 `streamline_gap_reset`（前台卡顿/长加载）的实机日志中确认不再伴随 `Setting different 'common' constants multiple times`；如需直接观测 `reason=camera_switch`，可在独立测试中避开前 8 条限频或按需检查单独配额。
+
+**相关代码位置**　`Dx11FsrBridge/D3D12SwapChainProxy.cpp`（`streamline_gap_reset`）、`Dx11FsrBridge/NgxDlssG.h`（`InputBankFlipper::can_use_hudless_for_frame`、`CameraHistoryTracker::switched_from_prev`、`TemporalResetReason::CameraSwitch`、`TemporalResetTracker::evaluate`）、`Dx11FsrBridge/NgxDlssG.cpp`（`try_begin_constants_send`、`on_upscale_submit`、`on_post_dispatch_pre_overlay`、`on_gap_reset_pre`、`on_present_pre`、`suspend_common`）、`Dx11FsrBridge/NgxH4ConsistencyTest.cpp`。
 
 ---
 
