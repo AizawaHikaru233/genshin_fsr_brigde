@@ -1796,6 +1796,16 @@ inline DilateBoundary3aStats dilate_mv_nearest_3b_cpu(
 inline constexpr float kDilate3cDefaultVelDeadzonePx = 2.0f;
 inline constexpr float kDilate3cDefaultVelHalfScale = 0.5f;
 
+// 2027-01-02（CO-VEL3C-V4-FG-CODEPTH）：同层高速前景挽救常量。
+// 为什么用乘法 0.25f 与平方 400.0f：HLSL cs_5_0 fdiv 仅保证 2-ULP 精度，
+// 0.25f（2^-2）零舍入误差，且直接比较 v_sq 避免 sqrt 边界 ULP 漂移。
+inline constexpr int kDilate3cCoDepthRadius = 2;
+inline constexpr float kDilate3cCoDepthMaxRelDiff = 0.25f;
+inline constexpr float kDilate3cCoDepthMinVelPx = 20.0f;
+inline constexpr float kDilate3cCoDepthMinVelSq = 400.0f;
+static_assert(kDilate3cCoDepthMinVelSq == kDilate3cCoDepthMinVelPx * kDilate3cCoDepthMinVelPx,
+              "kDilate3cCoDepthMinVelSq must equal kDilate3cCoDepthMinVelPx * kDilate3cCoDepthMinVelPx");
+
 // 2027-01-01（DLSS-G 3c 固定半径特化）：
 // 为什么 r=1..8 独立 8 槽缓存：RTX 4070 SUPER 离线基准实测三档分辨率（4K/1440p/1080p）
 // 26 项净收益、逐位 0 diff；r>8 保持原 kDilateMvVel3cHlsl 直采分支，不进入特化表。
@@ -1866,6 +1876,9 @@ inline std::uint32_t compute_dilate_3c_axis_radius(float width_disp_f,
 
 // 2026-12-29（§43 3c）：固定 3b-rev2 全部候选来源、断层/斜率判定、选点与多层遮挡阻断，
 // 仅在选定 best_q 后按相对显示像素速度大小各向同性门控采用宽度 (rx, ry)。
+// 2027-01-02（CO-VEL3C-V4-FG-CODEPTH）：升级为双槽前景优先选点（best_fg / best_st）
+// 与同层高速前景挽救（严格 d_q > d_p、|dx|,|dy|<=2、rel<=0.25、v_sq>=400），
+// 消除漏修描边/毒饵早停导致的 1px 断续泄漏，并与 HLSL 三端逐位对齐。
 // 为什么缺元数据/非有限值一律 fail-open 保留满半径：避免异常 mvec_scale 或 NaN MV 撤掉轮廓保护。
 inline DilateBoundary3aStats dilate_mv_vel_3c_cpu(
     const float *in_depth,
@@ -2028,6 +2041,44 @@ inline DilateBoundary3aStats dilate_mv_vel_3c_cpu(
         is_finite_f32_bits(mv_to_disp_x) && is_finite_f32_bits(mv_to_disp_y) &&
         std::fabs(mv_to_disp_x) > 0.0f && std::fabs(mv_to_disp_y) > 0.0f;
 
+    auto eval_dilate_3c_adopt = [&](int px, int py, int qx, int qy,
+                                    float mv_px, float mv_py,
+                                    float mv_qx, float mv_qy) noexcept -> bool
+    {
+        bool mv_valid = false;
+        float v_sq = 0.0f;
+        if (scale_valid)
+        {
+            const float dvx = (mv_qx - mv_px) * mv_to_disp_x;
+            const float dvy = (mv_qy - mv_py) * mv_to_disp_y;
+            v_sq = dvx * dvx + dvy * dvy;
+            mv_valid = is_finite_f32_bits(mv_px) && is_finite_f32_bits(mv_py) &&
+                       is_finite_f32_bits(mv_qx) && is_finite_f32_bits(mv_qy) &&
+                       is_finite_f32_bits(dvx) && is_finite_f32_bits(dvy) &&
+                       is_finite_f32_bits(v_sq);
+        }
+
+        if (!mv_valid)
+            return true;
+
+        const float v = std::sqrt(v_sq);
+        if (v < eff_deadzone)
+            return false;
+
+        const float scaled_ceil = std::ceil(eff_half_scale * v);
+        const float width_disp_f = scaled_ceil > 1.0f ? scaled_ceil : 1.0f;
+        const std::uint32_t max_r = static_cast<std::uint32_t>(r);
+        const std::uint32_t rx =
+            compute_dilate_3c_axis_radius(width_disp_f, max_r, w, display_w);
+        const std::uint32_t ry =
+            compute_dilate_3c_axis_radius(width_disp_f, max_r, h, display_h);
+        const std::uint32_t adx_q = static_cast<std::uint32_t>(
+            qx >= px ? (qx - px) : (px - qx));
+        const std::uint32_t ady_q = static_cast<std::uint32_t>(
+            qy >= py ? (qy - py) : (py - qy));
+        return (adx_q <= rx && ady_q <= ry);
+    };
+
     for (int py = 0; py < ih; ++py)
     {
         for (int px = 0; px < iw; ++px)
@@ -2066,11 +2117,21 @@ inline DilateBoundary3aStats dilate_mv_vel_3c_cpu(
                 bg_step_p = step_x > step_y ? step_x : step_y;
             }
 
-            bool found = false;
-            std::uint32_t best_dist2 = 0u;
-            float best_d = 0.0f;
-            int best_qx = px;
-            int best_qy = py;
+            bool found_fg = false;
+            std::uint32_t best_fg_dist2 = 0u;
+            float best_fg_d = 0.0f;
+            int best_fg_qx = px;
+            int best_fg_qy = py;
+
+            bool found_st = false;
+            std::uint32_t best_st_dist2 = 0u;
+            float best_st_d = 0.0f;
+            int best_st_qx = px;
+            int best_st_qy = py;
+
+            bool mv_p_loaded = false;
+            float mv_px = 0.0f;
+            float mv_py = 0.0f;
 
             for (int dy = -r; dy <= r; ++dy)
             {
@@ -2087,18 +2148,35 @@ inline DilateBoundary3aStats dilate_mv_vel_3c_cpu(
                     const std::uint32_t cand_dist2 =
                         static_cast<std::uint32_t>(dx * dx) * wx2 +
                         static_cast<std::uint32_t>(dy * dy) * wy2;
-                    if (found && cand_dist2 > best_dist2)
+                    // 预读剪枝仅允许双槽均已命中时使用较远槽距离，避免误跳过有效静态候选。
+                    const std::uint32_t max_best_dist2 =
+                        best_fg_dist2 > best_st_dist2 ? best_fg_dist2 : best_st_dist2;
+                    if (found_fg && found_st && cand_dist2 > max_best_dist2)
                         continue;
                     const std::size_t q_idx =
                         static_cast<std::size_t>(qy) * w + static_cast<std::uint32_t>(qx);
                     const float d_q = in_depth[q_idx];
                     if (!is_finite_f32_bits(d_q) || d_q <= 0.0f)
                         continue;
-                    if (found && cand_dist2 == best_dist2 && !(d_q > best_d))
-                        continue;
 
                     const bool q_is_fg = is_fg(qx, qy);
+                    if (q_is_fg)
+                    {
+                        if (found_fg &&
+                            (cand_dist2 > best_fg_dist2 ||
+                             (cand_dist2 == best_fg_dist2 && !(d_q > best_fg_d))))
+                            continue;
+                    }
+                    else
+                    {
+                        if (found_st &&
+                            (cand_dist2 > best_st_dist2 ||
+                             (cand_dist2 == best_st_dist2 && !(d_q > best_st_d))))
+                            continue;
+                    }
+
                     const float cand_rel_jump = q_is_fg ? min_rel_jump : eff_static_rel_jump;
+                    bool jump_ok = true;
                     if (p_valid)
                     {
                         const float jump = d_q - d_p;
@@ -2107,7 +2185,43 @@ inline DilateBoundary3aStats dilate_mv_vel_3c_cpu(
                         const float rel_thresh = max_dq * cand_rel_jump;
                         const float slope_thresh = bg_step_p * dist * slope_margin;
                         const float thresh = rel_thresh > slope_thresh ? rel_thresh : slope_thresh;
-                        if (!(jump > thresh))
+                        jump_ok = (jump > thresh);
+                    }
+                    if (!jump_ok)
+                    {
+                        const int adx_cd = dx >= 0 ? dx : -dx;
+                        const int ady_cd = dy >= 0 ? dy : -dy;
+                        const float max_dq_cd = d_q > 1e-6f ? d_q : 1e-6f;
+                        bool codepth_ok = false;
+                        // 2027-01-02（CO-VEL3C-V4-FG-CODEPTH）：严格 d_q > d_p 防远景覆盖近景静态像素；
+                        // 乘法 0.25f 零舍入且对齐 HLSL cs_5_0（禁 fdiv）。
+                        if (q_is_fg && p_valid && d_p > 0.0f && d_q > d_p &&
+                            adx_cd <= kDilate3cCoDepthRadius &&
+                            ady_cd <= kDilate3cCoDepthRadius &&
+                            (d_q - d_p) <= max_dq_cd * kDilate3cCoDepthMaxRelDiff &&
+                            scale_valid)
+                        {
+                            if (!mv_p_loaded)
+                            {
+                                mv_px = in_mv_x[idx];
+                                mv_py = in_mv_y[idx];
+                                mv_p_loaded = true;
+                            }
+                            const float mv_qx = in_mv_x[q_idx];
+                            const float mv_qy = in_mv_y[q_idx];
+                            const float dvx = (mv_qx - mv_px) * mv_to_disp_x;
+                            const float dvy = (mv_qy - mv_py) * mv_to_disp_y;
+                            const float v_sq = dvx * dvx + dvy * dvy;
+                            const bool mv_ok = is_finite_f32_bits(mv_px) &&
+                                               is_finite_f32_bits(mv_py) &&
+                                               is_finite_f32_bits(mv_qx) &&
+                                               is_finite_f32_bits(mv_qy) &&
+                                               is_finite_f32_bits(dvx) &&
+                                               is_finite_f32_bits(dvy) &&
+                                               is_finite_f32_bits(v_sq);
+                            codepth_ok = mv_ok && (v_sq >= kDilate3cCoDepthMinVelSq);
+                        }
+                        if (!codepth_ok)
                             continue;
                     }
                     const bool is_boundary =
@@ -2143,73 +2257,69 @@ inline DilateBoundary3aStats dilate_mv_vel_3c_cpu(
                     if (occluded)
                         continue;
 
-                    found = true;
-                    best_dist2 = cand_dist2;
-                    best_d = d_q;
-                    best_qx = qx;
-                    best_qy = qy;
-                }
-            }
-
-            if (found)
-            {
-                const std::size_t best_idx =
-                    static_cast<std::size_t>(best_qy) * w + static_cast<std::uint32_t>(best_qx);
-                const float mv_px = in_mv_x[idx];
-                const float mv_py = in_mv_y[idx];
-                const float mv_qx = in_mv_x[best_idx];
-                const float mv_qy = in_mv_y[best_idx];
-
-                bool mv_valid = false;
-                float v_sq = 0.0f;
-                if (scale_valid)
-                {
-                    const float dvx = (mv_qx - mv_px) * mv_to_disp_x;
-                    const float dvy = (mv_qy - mv_py) * mv_to_disp_y;
-                    v_sq = dvx * dvx + dvy * dvy;
-                    mv_valid = is_finite_f32_bits(mv_px) && is_finite_f32_bits(mv_py) &&
-                               is_finite_f32_bits(mv_qx) && is_finite_f32_bits(mv_qy) &&
-                               is_finite_f32_bits(dvx) && is_finite_f32_bits(dvy) &&
-                               is_finite_f32_bits(v_sq);
-                }
-
-                bool adopt = false;
-                if (!mv_valid)
-                {
-                    adopt = true;
-                }
-                else
-                {
-                    const float v = std::sqrt(v_sq);
-                    if (v < eff_deadzone)
+                    if (q_is_fg)
                     {
-                        adopt = false;
+                        found_fg = true;
+                        best_fg_dist2 = cand_dist2;
+                        best_fg_d = d_q;
+                        best_fg_qx = qx;
+                        best_fg_qy = qy;
                     }
                     else
                     {
-                        const float scaled_ceil = std::ceil(eff_half_scale * v);
-                        const float width_disp_f = scaled_ceil > 1.0f ? scaled_ceil : 1.0f;
-                        const std::uint32_t max_r = static_cast<std::uint32_t>(r);
-                        const std::uint32_t rx =
-                            compute_dilate_3c_axis_radius(width_disp_f, max_r, w, display_w);
-                        const std::uint32_t ry =
-                            compute_dilate_3c_axis_radius(width_disp_f, max_r, h, display_h);
-                        const std::uint32_t adx_q = static_cast<std::uint32_t>(
-                            best_qx >= px ? (best_qx - px) : (px - best_qx));
-                        const std::uint32_t ady_q = static_cast<std::uint32_t>(
-                            best_qy >= py ? (best_qy - py) : (py - best_qy));
-                        adopt = (adx_q <= rx && ady_q <= ry);
+                        found_st = true;
+                        best_st_dist2 = cand_dist2;
+                        best_st_d = d_q;
+                        best_st_qx = qx;
+                        best_st_qy = qy;
                     }
                 }
+            }
 
-                if (adopt)
+            if (found_fg || found_st)
+            {
+                if (!mv_p_loaded)
                 {
-                    out_depth[idx] = best_d;
-                    out_mv_x[idx] = mv_qx;
-                    out_mv_y[idx] = mv_qy;
-                    ++stats.bg_modified_pixels;
+                    mv_px = in_mv_x[idx];
+                    mv_py = in_mv_y[idx];
+                    mv_p_loaded = true;
                 }
-                else
+                bool adopted = false;
+                if (found_fg)
+                {
+                    const std::size_t best_idx =
+                        static_cast<std::size_t>(best_fg_qy) * w +
+                        static_cast<std::uint32_t>(best_fg_qx);
+                    const float mv_qx = in_mv_x[best_idx];
+                    const float mv_qy = in_mv_y[best_idx];
+                    if (eval_dilate_3c_adopt(px, py, best_fg_qx, best_fg_qy,
+                                             mv_px, mv_py, mv_qx, mv_qy))
+                    {
+                        out_depth[idx] = best_fg_d;
+                        out_mv_x[idx] = mv_qx;
+                        out_mv_y[idx] = mv_qy;
+                        ++stats.bg_modified_pixels;
+                        adopted = true;
+                    }
+                }
+                if (!adopted && found_st)
+                {
+                    const std::size_t best_idx =
+                        static_cast<std::size_t>(best_st_qy) * w +
+                        static_cast<std::uint32_t>(best_st_qx);
+                    const float mv_qx = in_mv_x[best_idx];
+                    const float mv_qy = in_mv_y[best_idx];
+                    if (eval_dilate_3c_adopt(px, py, best_st_qx, best_st_qy,
+                                             mv_px, mv_py, mv_qx, mv_qy))
+                    {
+                        out_depth[idx] = best_st_d;
+                        out_mv_x[idx] = mv_qx;
+                        out_mv_y[idx] = mv_qy;
+                        ++stats.bg_modified_pixels;
+                        adopted = true;
+                    }
+                }
+                if (!adopted)
                 {
                     out_depth[idx] = d_p;
                     out_mv_x[idx] = mv_px;

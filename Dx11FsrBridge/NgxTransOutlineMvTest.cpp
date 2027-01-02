@@ -380,41 +380,66 @@ void test_cpu_unit_cases()
 
 void test_composition_with_vel3c()
 {
-    // 构造水平条带（模拟 session-05 甩镜）：
-    //   x=0..4 背景 d=0.010, mv=(-150, 0)
-    //   x=5    m_outl（fg=0, live_z=0.020, frozen_z=0.010, 原始携带背景 mv=(-150, 0)）
+    // 2027-01-02（CO-VEL3C-V4-FG-CODEPTH）：拆分高速（dv=110 >= 20）与低速（dv=11 < 20）两段：
+    //   x=0..4 背景 d=0.010
+    //   x=5    m_outl（fg=0, live_z=0.020, frozen_z=0.010, 原始携带背景 mv）
     //   x=6..9 布料（fg=1, live_z=0.0202, frozen_z=0.010, mv=(-40, 0)）
-    // 不修改 raw_b：
-    //   - 未经 repair 时，vel3c 在外背景 x=4 选中 m_outl（x=5）但仍读到背景 mv=-150；
-    //   - 经 repair -> vel3c 后，x=5 修复为 -40，x=4 外背景经 vel3c 采纳 -40。
-    CpuScene sc(12u, 7u, 0.010f, -150.0f, 0.0f);
-    for (std::uint32_t y = 1u; y <= 5u; ++y)
+    // 1) 高速段（bg=-150, cloth=-40, dv=110 >= 20）：V4 同层高速前景挽救无需 repair 即可
+    //    直接挽救 m_outl 像素 x=5 与外背景 x=4（均等于 -40）。
     {
-        sc.set_px(5u, y, 0.0200f, 0.010f, -150.0f, 0.0f, 0.0f);
-        for (std::uint32_t x = 6u; x <= 9u; ++x)
-            sc.set_px(x, y, 0.0202f, 0.010f, -40.0f, 0.0f, 1.0f);
+        CpuScene sc(12u, 7u, 0.010f, -150.0f, 0.0f);
+        for (std::uint32_t y = 1u; y <= 5u; ++y)
+        {
+            sc.set_px(5u, y, 0.0200f, 0.010f, -150.0f, 0.0f, 0.0f);
+            for (std::uint32_t x = 6u; x <= 9u; ++x)
+                sc.set_px(x, y, 0.0202f, 0.010f, -40.0f, 0.0f, 1.0f);
+        }
+
+        const std::size_t n = sc.live_d.size();
+        std::vector<float> base_d(n), base_mx(n), base_my(n);
+        (void)dilate_mv_vel_3c_cpu(sc.live_d.data(), sc.mv_x.data(), sc.mv_y.data(), sc.raw_b.data(),
+                                   sc.w, sc.h, 6u, base_d.data(), base_mx.data(), base_my.data(),
+                                   0.02f, 0.5f, 1u, 1u, 0.15f, 1.0f, 1.0f, sc.w, sc.h, 2.0f, 0.5f);
+
+        CHECK(base_mx[sc.idx(5u, 3u)] == quant_f16(-40.0f));
+        CHECK(base_mx[sc.idx(4u, 3u)] == quant_f16(-40.0f));
     }
 
-    const std::size_t n = sc.live_d.size();
-    std::vector<float> base_d(n), base_mx(n), base_my(n);
-    (void)dilate_mv_vel_3c_cpu(sc.live_d.data(), sc.mv_x.data(), sc.mv_y.data(), sc.raw_b.data(),
-                               sc.w, sc.h, 6u, base_d.data(), base_mx.data(), base_my.data(),
-                               0.02f, 0.5f, 1u, 1u, 0.15f, 1.0f, 1.0f, sc.w, sc.h, 2.0f, 0.5f);
+    // 2) 低速段（bg=-51, cloth=-40, dv=11 < 20）：未达 codepth 20px 门限，
+    //    仅 m_outl 像素 x=5 未被挽救（base_mx[5,3] == -51），而 x=4 对 q2=(6,y) 已满足
+    //    jump_ok 且 width=6（base_mx[4,3] == -40）；经 repair 后 x=5 修复且 comp x=3..5 均为 -40。
+    {
+        CpuScene sc(12u, 7u, 0.010f, -51.0f, 0.0f);
+        for (std::uint32_t y = 1u; y <= 5u; ++y)
+        {
+            sc.set_px(5u, y, 0.0200f, 0.010f, -51.0f, 0.0f, 0.0f);
+            for (std::uint32_t x = 6u; x <= 9u; ++x)
+                sc.set_px(x, y, 0.0202f, 0.010f, -40.0f, 0.0f, 1.0f);
+        }
 
-    std::vector<float> rep_mx(n), rep_my(n);
-    const TransOutlineMvRepairStats rst = repair_trans_outline_mv_cpu(
-        sc.live_d.data(), sc.mv_x.data(), sc.mv_y.data(), sc.raw_b.data(),
-        sc.frozen_raw_d.data(), sc.w, sc.h, rep_mx.data(), rep_my.data());
-    std::vector<float> comp_d(n), comp_mx(n), comp_my(n);
-    (void)dilate_mv_vel_3c_cpu(sc.live_d.data(), rep_mx.data(), rep_my.data(), sc.raw_b.data(),
-                               sc.w, sc.h, 6u, comp_d.data(), comp_mx.data(), comp_my.data(),
-                               0.02f, 0.5f, 1u, 1u, 0.15f, 1.0f, 1.0f, sc.w, sc.h, 2.0f, 0.5f);
+        const std::size_t n = sc.live_d.size();
+        std::vector<float> base_d(n), base_mx(n), base_my(n);
+        (void)dilate_mv_vel_3c_cpu(sc.live_d.data(), sc.mv_x.data(), sc.mv_y.data(), sc.raw_b.data(),
+                                   sc.w, sc.h, 6u, base_d.data(), base_mx.data(), base_my.data(),
+                                   0.02f, 0.5f, 1u, 1u, 0.15f, 1.0f, 1.0f, sc.w, sc.h, 2.0f, 0.5f);
 
-    CHECK(rst.repaired_pixels == 5u);
-    CHECK(base_mx[sc.idx(4u, 3u)] == quant_f16(-150.0f));
-    CHECK(rep_mx[sc.idx(5u, 3u)] == quant_f16(-40.0f));
-    CHECK(comp_mx[sc.idx(4u, 3u)] == quant_f16(-40.0f));
-    CHECK(comp_mx[sc.idx(3u, 3u)] == quant_f16(-40.0f));
+        std::vector<float> rep_mx(n), rep_my(n);
+        const TransOutlineMvRepairStats rst = repair_trans_outline_mv_cpu(
+            sc.live_d.data(), sc.mv_x.data(), sc.mv_y.data(), sc.raw_b.data(),
+            sc.frozen_raw_d.data(), sc.w, sc.h, rep_mx.data(), rep_my.data());
+        std::vector<float> comp_d(n), comp_mx(n), comp_my(n);
+        (void)dilate_mv_vel_3c_cpu(sc.live_d.data(), rep_mx.data(), rep_my.data(), sc.raw_b.data(),
+                                   sc.w, sc.h, 6u, comp_d.data(), comp_mx.data(), comp_my.data(),
+                                   0.02f, 0.5f, 1u, 1u, 0.15f, 1.0f, 1.0f, sc.w, sc.h, 2.0f, 0.5f);
+
+        CHECK(rst.repaired_pixels == 5u);
+        CHECK(base_mx[sc.idx(5u, 3u)] == quant_f16(-51.0f));
+        CHECK(base_mx[sc.idx(4u, 3u)] == quant_f16(-40.0f));
+        CHECK(rep_mx[sc.idx(5u, 3u)] == quant_f16(-40.0f));
+        CHECK(comp_mx[sc.idx(5u, 3u)] == quant_f16(-40.0f));
+        CHECK(comp_mx[sc.idx(4u, 3u)] == quant_f16(-40.0f));
+        CHECK(comp_mx[sc.idx(3u, 3u)] == quant_f16(-40.0f));
+    }
 }
 
 bool create_d3d11_device(ComPtr<ID3D11Device> &dev, ComPtr<ID3D11DeviceContext> &ctx,

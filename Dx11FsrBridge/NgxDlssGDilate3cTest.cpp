@@ -50,6 +50,10 @@ using ngx_dlssg::dilate_raw_motion_srv_format;
 using ngx_dlssg::kDilate3aDefaultMinRelJump;
 using ngx_dlssg::kDilate3aDefaultSlopeMargin;
 using ngx_dlssg::kDilate3bDefaultStaticRelJump;
+using ngx_dlssg::kDilate3cCoDepthMaxRelDiff;
+using ngx_dlssg::kDilate3cCoDepthMinVelPx;
+using ngx_dlssg::kDilate3cCoDepthMinVelSq;
+using ngx_dlssg::kDilate3cCoDepthRadius;
 using ngx_dlssg::kDilate3cDefaultVelDeadzonePx;
 using ngx_dlssg::kDilate3cDefaultVelHalfScale;
 using ngx_dlssg::kDilate3cSpecMaxRadius;
@@ -1443,6 +1447,217 @@ void verify_spec_r_suite(const GpuRunner &gpu, std::uint32_t r,
     }
 }
 
+// 2027-01-02（CO-VEL3C-V4-FG-CODEPTH）：V4 双槽前景优先 + 同层高速前景挽救全对抗与三端逐位对照。
+void test_v4_fg_codepth_suite(const GpuRunner &gpu,
+                              std::vector<ReportRow> &rows)
+{
+    std::printf("---- V4 FG-PRIORITY & CO-DEPTH SUITE ----\n");
+    ComPtr<ID3D11ComputeShader> spec_r6;
+    const bool has_spec_r6 = compile_spec_shader(gpu.dev.Get(), 6u, spec_r6);
+    CHECK(has_spec_r6);
+    if (!has_spec_r6)
+        return;
+
+    auto check_case = [&](const Scenario &sc,
+                          std::uint32_t px, std::uint32_t py,
+                          float want_d, float want_mx, float want_my,
+                          bool check_spec, std::uint64_t spec_min_changed)
+    {
+        std::vector<float> cd, cmx, cmy;
+        const ReportRow row = eval_scenario(gpu, sc, nullptr, &cd, &cmx, &cmy);
+        const std::size_t idx = static_cast<std::size_t>(py) * sc.w + px;
+        CHECK(f32_bits(cd[idx]) == f32_bits(want_d));
+        CHECK(f32_bits(cmx[idx]) == f32_bits(f16_to_f32(f32_to_f16(want_mx))));
+        CHECK(f32_bits(cmy[idx]) == f32_bits(f16_to_f32(f32_to_f16(want_my))));
+        rows.push_back(row);
+        if (check_spec)
+        {
+            SpecRunOutputs out;
+            CHECK(verify_spec_scene(gpu, spec_r6.Get(), sc, 6u, spec_min_changed, &out));
+            if (out.depth_bits.size() == static_cast<std::size_t>(sc.w) * sc.h)
+            {
+                CHECK(out.depth_bits[idx] == f32_bits(want_d));
+                CHECK(out.mv_half[idx * 2u] == f32_to_f16(want_mx));
+                CHECK(out.mv_half[idx * 2u + 1u] == f32_to_f16(want_my));
+            }
+        }
+    };
+
+    const std::uint32_t px = 16u;
+    const std::uint32_t py = 16u;
+
+    // 1. poison_m_outl（r=6 与 r=9）：模拟 session-05 (1021,511) 毒饵早停，
+    //    p=(16,16) 必须越过距 1px 的漏修 m_outl=(17,16) 采纳真正前景 (18,16)。
+    for (const std::uint32_t rad : { 6u, 9u })
+    {
+        Scenario sc(rad == 6u ? "poison_m_outl_r6" : "poison_m_outl_r9",
+                    40u, 40u, rad, DXGI_FORMAT_R10G10B10A2_TYPELESS,
+                    0.01f, 40u, 40u, 1.0f, 1.0f);
+        sc.fill_bg_mv(-150.0f, 0.0f);
+        sc.set_px(17u, 16u, 0.0465f, -150.0f, 0.0f, 0u);
+        sc.set_fg(18u, 16u, 0.0504f, 4.0f, 0.0f);
+        check_case(sc, px, py, 0.0504f, 4.0f, 0.0f, rad == 6u, 1u);
+    }
+
+    // 2. codepth_slow_dv19：!jump_ok 且 dv=19 < 20，不触发 codepth。
+    {
+        Scenario sc("codepth_slow_dv19", 40u, 40u, 6u, DXGI_FORMAT_R10G10B10A2_UNORM,
+                    0.50f, 40u, 40u, 1.0f, 1.0f);
+        sc.set_fg(17u, 16u, 0.505f, 19.0f, 0.0f);
+        check_case(sc, px, py, 0.50f, 0.0f, 0.0f, true, 0u);
+    }
+
+    // 3. codepth_r3_bound：dx=3 > kDilate3cCoDepthRadius(2)，p=(16,16) 不被挽救。
+    {
+        Scenario sc("codepth_r3_bound", 40u, 40u, 6u, DXGI_FORMAT_R10G10B10A2_UNORM,
+                    0.50f, 40u, 40u, 1.0f, 1.0f);
+        sc.set_fg(19u, 16u, 0.505f, 40.0f, 0.0f);
+        check_case(sc, px, py, 0.50f, 0.0f, 0.0f, true, 1u);
+    }
+
+    // 4. codepth_nearer_bg_no_overwrite：p 比前景更近（d_p=0.55 > d_q=0.50），绝不覆盖。
+    {
+        Scenario sc("codepth_nearer_bg_no_overwrite", 40u, 40u, 6u, DXGI_FORMAT_R10G10B10A2_UNORM,
+                    0.55f, 40u, 40u, 1.0f, 1.0f);
+        sc.set_fg(17u, 16u, 0.50f, 40.0f, 0.0f);
+        check_case(sc, px, py, 0.55f, 0.0f, 0.0f, true, 0u);
+    }
+
+    // 5. codepth_equal_depth：d_q == d_p（严格 > 不满足），不触发 codepth。
+    {
+        Scenario sc("codepth_equal_depth", 40u, 40u, 6u, DXGI_FORMAT_R10G10B10A2_UNORM,
+                    0.50f, 40u, 40u, 1.0f, 1.0f);
+        sc.set_fg(17u, 16u, 0.50f, 40.0f, 0.0f);
+        check_case(sc, px, py, 0.50f, 0.0f, 0.0f, true, 0u);
+    }
+
+    // 6. codepth_rel_over_25pct：利用 y 轴邻点抬高 bg_step_p 使 jump_ok==false，
+    //    (1.0 - 0.7) = 0.30 > 1.0 * 0.25 -> codepth 拒绝。
+    {
+        Scenario sc("codepth_rel_over_25pct", 40u, 40u, 6u, DXGI_FORMAT_R10G10B10A2_UNORM,
+                    0.70f, 40u, 40u, 1.0f, 1.0f);
+        sc.set_px(16u, 15u, 0.82f, 0.0f, 0.0f, 0u);
+        sc.set_px(16u, 17u, 0.82f, 0.0f, 0.0f, 0u);
+        sc.set_fg(18u, 16u, 1.00f, 40.0f, 0.0f);
+        check_case(sc, px, py, 0.70f, 0.0f, 0.0f, true, 1u);
+    }
+
+    // 7. codepth_rel_exact_25pct（0.3/0.4 与 0.75/1.0）：同样压制 jump_ok，精确 25% 应挽救。
+    {
+        Scenario sc_a("codepth_rel_exact_25pct_0p3_0p4", 40u, 40u, 6u, DXGI_FORMAT_R10G10B10A2_UNORM,
+                      0.30f, 40u, 40u, 1.0f, 1.0f);
+        sc_a.set_px(16u, 15u, 0.35f, 0.0f, 0.0f, 0u);
+        sc_a.set_px(16u, 17u, 0.35f, 0.0f, 0.0f, 0u);
+        sc_a.set_fg(18u, 16u, 0.40f, 40.0f, 0.0f);
+        check_case(sc_a, px, py, 0.40f, 40.0f, 0.0f, true, 1u);
+
+        Scenario sc_b("codepth_rel_exact_25pct_0p75_1p0", 40u, 40u, 6u, DXGI_FORMAT_R10G10B10A2_UNORM,
+                      0.75f, 40u, 40u, 1.0f, 1.0f);
+        sc_b.set_px(16u, 15u, 0.88f, 0.0f, 0.0f, 0u);
+        sc_b.set_px(16u, 17u, 0.88f, 0.0f, 0.0f, 0u);
+        sc_b.set_fg(18u, 16u, 1.00f, 40.0f, 0.0f);
+        check_case(sc_b, px, py, 1.00f, 40.0f, 0.0f, true, 1u);
+    }
+
+    // 8. codepth_scale_zero_no_bypass：mvec_scale==0 时 codepth 不旁路 scale_valid；
+    //    前景 MV 放在 y 轴（scale_y=1.0），删掉 scale_valid 后 v_sq=1600>=400 会立即变红。
+    {
+        Scenario sc("codepth_scale_zero_no_bypass", 40u, 40u, 6u, DXGI_FORMAT_R10G10B10A2_UNORM,
+                    0.50f, 40u, 40u, 0.0f, 1.0f);
+        sc.set_fg(17u, 16u, 0.505f, 0.0f, 40.0f);
+        check_case(sc, px, py, 0.50f, 0.0f, 0.0f, true, 0u);
+    }
+
+    // 9. codepth_nan_mv_no_bypass 与 codepth_inf_mv_no_bypass：非有限 MV 不通过 codepth 旁路。
+    {
+        Scenario sc("codepth_nan_mv_no_bypass", 40u, 40u, 6u, DXGI_FORMAT_R10G10B10A2_UNORM,
+                    0.50f, 40u, 40u, 1.0f, 1.0f);
+        sc.set_fg(17u, 16u, 0.505f, std::numeric_limits<float>::quiet_NaN(), 0.0f);
+        check_case(sc, px, py, 0.50f, 0.0f, 0.0f, true, 0u);
+
+        Scenario sc_inf("codepth_inf_mv_no_bypass", 40u, 40u, 6u, DXGI_FORMAT_R10G10B10A2_UNORM,
+                        0.50f, 40u, 40u, 1.0f, 1.0f);
+        sc_inf.set_fg(17u, 16u, 0.505f, std::numeric_limits<float>::infinity(), 0.0f);
+        check_case(sc_inf, px, py, 0.50f, 0.0f, 0.0f, true, 0u);
+    }
+
+    // 10. codepth_dp_zero_huge_slope：d_p==0.0、d_nb=1.4e-7、d_q=1.4e-7 时
+    //     slope_thresh=2.8e-7 > jump=1.4e-7 且 rel<=0.25、d_q>d_p 全真，仅 d_p>0.0 拦截。
+    {
+        Scenario sc("codepth_dp_zero_huge_slope", 40u, 40u, 6u, DXGI_FORMAT_R10G10B10A2_UNORM,
+                    0.0f, 40u, 40u, 1.0f, 1.0f);
+        sc.set_px(16u, 15u, 1.4e-7f, 0.0f, 0.0f, 0u);
+        sc.set_px(16u, 17u, 1.4e-7f, 0.0f, 0.0f, 0u);
+        sc.set_fg(17u, 16u, 1.4e-7f, 40.0f, 0.0f);
+        check_case(sc, px, py, 0.0f, 0.0f, 0.0f, true, 0u);
+    }
+
+    // 11. codepth_occluded_by_pillar：中点近柱 d=0.92 阻断 dx=2 的高速同层前景挽救。
+    {
+        Scenario sc("codepth_occluded_by_pillar", 40u, 40u, 6u, DXGI_FORMAT_R10G10B10A2_UNORM,
+                    0.50f, 40u, 40u, 1.0f, 1.0f);
+        sc.set_px(17u, 16u, 0.92f, 0.0f, 0.0f, 0u);
+        sc.set_fg(18u, 16u, 0.505f, 40.0f, 0.0f);
+        check_case(sc, px, py, 0.50f, 0.0f, 0.0f, true, 1u);
+    }
+
+    // 12. codepth_dz_over_20_fallback_st：deadzone=25 > 20，codepth 命中的 fg(dv=22) 被拒收并回退 st(dv=30)。
+    {
+        Scenario sc("codepth_dz_over_20_fallback_st", 40u, 40u, 6u, DXGI_FORMAT_R10G10B10A2_UNORM,
+                    0.50f, 40u, 40u, 1.0f, 1.0f, 1u, 1u,
+                    kDilate3bDefaultStaticRelJump, 25.0f, kDilate3cDefaultVelHalfScale);
+        sc.set_fg(17u, 16u, 0.505f, 22.0f, 0.0f);
+        sc.set_px(14u, 16u, 0.80f, 30.0f, 0.0f, 0u);
+        check_case(sc, px, py, 0.80f, 30.0f, 0.0f, true, 1u);
+    }
+
+    // 13. codepth_rx_under_2_fallback_st：4x 上采样 + half_scale=0.05 使 dv=20 时 rx=1 < 2，
+    //     codepth 命中的 dx=2 前景被 eval_dilate_3c_adopt 拒收，正确回退 dx=-1 静态候选。
+    {
+        Scenario sc("codepth_rx_under_2_fallback_st", 40u, 40u, 6u, DXGI_FORMAT_R10G10B10A2_UNORM,
+                    0.50f, 160u, 160u, 1.0f, 1.0f, 1u, 1u,
+                    kDilate3bDefaultStaticRelJump, kDilate3cDefaultVelDeadzonePx, 0.05f);
+        sc.set_fg(18u, 16u, 0.505f, 20.0f, 0.0f);
+        sc.set_px(15u, 16u, 0.80f, 20.0f, 0.0f, 0u);
+        check_case(sc, px, py, 0.80f, 20.0f, 0.0f, true, 1u);
+    }
+
+    // 14. fg_near_slow_fallback_far_st：近处慢速 fg(ad=1, dv=1 拒收) 不得提前终止
+    //     spec 外层 ad 循环，必须继续找到较远快速 st(ad=3, dv=12) 并回退采纳。
+    {
+        Scenario sc("fg_near_slow_fallback_far_st", 40u, 40u, 6u, DXGI_FORMAT_R10G10B10A2_UNORM,
+                    0.10f, 40u, 40u, 1.0f, 1.0f);
+        sc.set_fg(16u, 15u, 0.60f, 1.0f, 0.0f);
+        sc.set_px(16u, 19u, 0.80f, 12.0f, 0.0f, 0u);
+        check_case(sc, px, py, 0.80f, 12.0f, 0.0f, true, 1u);
+    }
+
+    // 15. st_near_fg_far_fast：对称验证近处 st(ad=1) 不得提前终止 spec 外层 ad 循环，
+    //     必须继续扫描并采纳远处高速 fg(ad=3, dv=24 >= 20, jump_ok)。
+    {
+        Scenario sc("st_near_fg_far_fast", 40u, 40u, 6u, DXGI_FORMAT_R10G10B10A2_UNORM,
+                    0.10f, 40u, 40u, 1.0f, 1.0f);
+        sc.set_px(16u, 15u, 0.80f, 12.0f, 0.0f, 0u);
+        sc.set_fg(16u, 19u, 0.60f, 24.0f, 0.0f);
+        check_case(sc, px, py, 0.60f, 24.0f, 0.0f, true, 1u);
+    }
+
+    // 额外校验：r=9 直采分支覆盖双槽回退与 codepth 拒绝路径。
+    {
+        Scenario sc("fg_far_slow_fallback_st_r9", 40u, 40u, 9u, DXGI_FORMAT_R10G10B10A2_TYPELESS,
+                    0.10f, 40u, 40u, 1.0f, 1.0f);
+        sc.set_fg(16u, 15u, 0.60f, 1.0f, 0.0f);
+        sc.set_px(16u, 19u, 0.80f, 12.0f, 0.0f, 0u);
+        check_case(sc, px, py, 0.80f, 12.0f, 0.0f, false, 0u);
+    }
+
+    // 额外校验：常量与头定义一致性。
+    CHECK(kDilate3cCoDepthRadius == 2);
+    CHECK(kDilate3cCoDepthMaxRelDiff == 0.25f);
+    CHECK(kDilate3cCoDepthMinVelPx == 20.0f);
+    CHECK(kDilate3cCoDepthMinVelSq == 400.0f);
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -1738,7 +1953,10 @@ int main(int argc, char **argv)
         rows.push_back(row);
     }
 
-    // 12. 2027-01-01（DLSS-G 3c 固定半径特化）：DILATE_FIXED_R=1..8 专项编译、逐位对照与负例。
+    // 12. 2027-01-02（CO-VEL3C-V4-FG-CODEPTH）：V4 双槽前景优先与同层高速前景挽救全对抗测试。
+    test_v4_fg_codepth_suite(gpu, rows);
+
+    // 13. 2027-01-01（DLSS-G 3c 固定半径特化）：DILATE_FIXED_R=1..8 专项编译、逐位对照与负例。
     std::printf("---- SPEC DILATE_FIXED_R=1..8 ----\n");
     test_spec_compile_failures();
     for (std::uint32_t r = 1u; r <= kDilate3cSpecMaxRadius; ++r)

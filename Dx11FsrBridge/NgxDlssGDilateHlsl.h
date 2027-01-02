@@ -952,13 +952,11 @@ uint compute_dilate_3c_axis_radius(float width_disp_f, uint max_r, uint render_d
 }
 
 // 2026-12-29（§43 3c）：选点后各向同性相对速度门控（LDS 与直采双分支共用，保证行为严格对称）。
+// 2027-01-02（CO-VEL3C-V4-FG-CODEPTH）：拆分 eval_dilate_3c_adopt 供双槽前景优先/回退静态共用。
 // vel_deadzone_px == 0.0 表示关闭死区；v == 0.0 仍会经过 max(1.0, ceil(0.0)) 保留最小 1 显示像素。
-void write_dilate_3c_result(uint2 out_xy, int px, int py, float d_p, float best_d, int2 best_q,
-                            int r, uint w, uint h, float eff_deadzone, float eff_half_scale)
+bool eval_dilate_3c_adopt(int px, int py, int2 best_q, float2 mv_p, float2 mv_q,
+                          int r, uint w, uint h, float eff_deadzone, float eff_half_scale)
 {
-    float2 mv_p = in_mv.Load(int3(px, py, 0));
-    float2 mv_q = in_mv.Load(int3(best_q, 0));
-    bool adopt = false;
     bool scale_valid = is_finite_f32(mv_to_disp_x) && is_finite_f32(mv_to_disp_y) &&
                        abs(mv_to_disp_x) > 0.0 && abs(mv_to_disp_y) > 0.0;
     bool mv_valid = false;
@@ -974,37 +972,54 @@ void write_dilate_3c_result(uint2 out_xy, int px, int py, float d_p, float best_
     }
 
     if (!mv_valid)
+        return true;
+
+    float v = sqrt(v_sq);
+    if (v < eff_deadzone)
+        return false;
+
+    float width_disp_f = max(1.0, ceil(eff_half_scale * v));
+    uint rx = compute_dilate_3c_axis_radius(width_disp_f, uint(r), w, display_w);
+    uint ry = compute_dilate_3c_axis_radius(width_disp_f, uint(r), h, display_h);
+    uint adx_q = uint(best_q.x >= px ? (best_q.x - px) : (px - best_q.x));
+    uint ady_q = uint(best_q.y >= py ? (best_q.y - py) : (py - best_q.y));
+    return (adx_q <= rx && ady_q <= ry);
+}
+
+void write_dilate_3c_result(uint2 out_xy, int px, int py, float d_p,
+                            bool mv_p_loaded, float2 mv_p,
+                            bool found_fg, float best_fg_d, int2 best_fg_q,
+                            bool found_st, float best_st_d, int2 best_st_q,
+                            int r, uint w, uint h, float eff_deadzone, float eff_half_scale)
+{
+    if (!mv_p_loaded)
+        mv_p = in_mv.Load(int3(px, py, 0));
+
+    if (found_fg)
     {
-        adopt = true;
-    }
-    else
-    {
-        float v = sqrt(v_sq);
-        if (v < eff_deadzone)
+        float2 mv_q = in_mv.Load(int3(best_fg_q, 0));
+        if (eval_dilate_3c_adopt(px, py, best_fg_q, mv_p, mv_q, r, w, h,
+                                 eff_deadzone, eff_half_scale))
         {
-            adopt = false;
+            out_depth[out_xy] = best_fg_d;
+            out_mv[out_xy] = mv_q;
+            return;
         }
-        else
+    }
+    if (found_st)
+    {
+        float2 mv_q = in_mv.Load(int3(best_st_q, 0));
+        if (eval_dilate_3c_adopt(px, py, best_st_q, mv_p, mv_q, r, w, h,
+                                 eff_deadzone, eff_half_scale))
         {
-            float width_disp_f = max(1.0, ceil(eff_half_scale * v));
-            uint rx = compute_dilate_3c_axis_radius(width_disp_f, uint(r), w, display_w);
-            uint ry = compute_dilate_3c_axis_radius(width_disp_f, uint(r), h, display_h);
-            uint adx_q = uint(best_q.x >= px ? (best_q.x - px) : (px - best_q.x));
-            uint ady_q = uint(best_q.y >= py ? (best_q.y - py) : (py - best_q.y));
-            adopt = (adx_q <= rx && ady_q <= ry);
+            out_depth[out_xy] = best_st_d;
+            out_mv[out_xy] = mv_q;
+            return;
         }
     }
 
-    if (adopt)
-    {
-        out_depth[out_xy] = best_d;
-        out_mv[out_xy] = mv_q;
-    }
-    else
-    {
-        out_depth[out_xy] = d_p;
-        out_mv[out_xy] = mv_p;
-    }
+    out_depth[out_xy] = d_p;
+    out_mv[out_xy] = mv_p;
 }
 
 groupshared float s_depth[26][26];
@@ -1037,6 +1052,8 @@ void main(uint3 id : SV_DispatchThreadID,
     float eff_half_scale = (is_finite_f32(vel_half_scale) && vel_half_scale > 0.0)
                                ? vel_half_scale
                                : 0.5;
+    bool scale_valid = is_finite_f32(mv_to_disp_x) && is_finite_f32(mv_to_disp_y) &&
+                       abs(mv_to_disp_x) > 0.0 && abs(mv_to_disp_y) > 0.0;
 
     if (r <= 8)
     {
@@ -1166,10 +1183,18 @@ void main(uint3 id : SV_DispatchThreadID,
             bg_step_p = max(step_x, step_y);
         }
 
-        bool found = false;
-        uint best_dist2 = 0u;
-        float best_d = 0.0;
-        int2 best_q = int2(px, py);
+        bool found_fg = false;
+        uint best_fg_dist2 = 0u;
+        float best_fg_d = 0.0;
+        int2 best_fg_q = int2(px, py);
+
+        bool found_st = false;
+        uint best_st_dist2 = 0u;
+        float best_st_d = 0.0;
+        int2 best_st_q = int2(px, py);
+
+        bool mv_p_loaded = false;
+        float2 mv_p = float2(0.0, 0.0);
 
         for (int dy = -r; dy <= r; ++dy)
         {
@@ -1186,23 +1211,66 @@ void main(uint3 id : SV_DispatchThreadID,
                     continue;
                 int qlx = lx + dx;
                 uint cand_dist2 = uint(dx * dx) * wx2 + uint(dy * dy) * wy2;
-                if (found && cand_dist2 > best_dist2)
+                // 预读剪枝仅允许双槽均已命中时使用较远槽距离，避免误跳过有效静态候选。
+                if (found_fg && found_st && cand_dist2 > max(best_fg_dist2, best_st_dist2))
                     continue;
                 float d_q = s_depth[qly][qlx];
                 if (!is_finite_f32(d_q) || d_q <= 0.0)
                     continue;
-                if (found && cand_dist2 == best_dist2 && !(d_q > best_d))
-                    continue;
 
                 bool q_is_fg = (s_fg[qly][qlx] != 0u);
+                if (q_is_fg)
+                {
+                    if (found_fg &&
+                        (cand_dist2 > best_fg_dist2 ||
+                         (cand_dist2 == best_fg_dist2 && !(d_q > best_fg_d))))
+                        continue;
+                }
+                else
+                {
+                    if (found_st &&
+                        (cand_dist2 > best_st_dist2 ||
+                         (cand_dist2 == best_st_dist2 && !(d_q > best_st_d))))
+                        continue;
+                }
+
                 float cand_rel_jump = q_is_fg ? min_rel_jump : eff_static_rel_jump;
+                bool jump_ok = true;
                 if (p_valid)
                 {
                     float jump = d_q - d_p;
                     float dist = sqrt(float(dx * dx + dy * dy));
                     float rel_thresh = max(d_q, 1e-6) * cand_rel_jump;
                     float slope_thresh = bg_step_p * dist * slope_margin;
-                    if (!(jump > max(rel_thresh, slope_thresh)))
+                    jump_ok = (jump > max(rel_thresh, slope_thresh));
+                }
+                if (!jump_ok)
+                {
+                    // 2027-01-02（CO-VEL3C-V4-FG-CODEPTH）：严格 d_q > d_p 与乘法 0.25，
+                    // 与 NgxDlssG.h 中 kDilate3cCoDepth* 常量严格一致（禁 fdiv）。
+                    int adx_cd = dx >= 0 ? dx : -dx;
+                    int ady_cd = dy >= 0 ? dy : -dy;
+                    bool codepth_ok = false;
+                    if (q_is_fg && p_valid && d_p > 0.0 && d_q > d_p &&
+                        adx_cd <= 2 && ady_cd <= 2 &&
+                        (d_q - d_p) <= max(d_q, 1e-6) * 0.25 &&
+                        scale_valid)
+                    {
+                        if (!mv_p_loaded)
+                        {
+                            mv_p = in_mv.Load(int3(px, py, 0));
+                            mv_p_loaded = true;
+                        }
+                        float2 mv_q = in_mv.Load(int3(qx, qy, 0));
+                        float2 dv = (mv_q - mv_p) * float2(mv_to_disp_x, mv_to_disp_y);
+                        float v_sq = dv.x * dv.x + dv.y * dv.y;
+                        bool mv_ok = is_finite_f32(mv_p.x) && is_finite_f32(mv_p.y) &&
+                                     is_finite_f32(mv_q.x) && is_finite_f32(mv_q.y) &&
+                                     is_finite_f32(dv.x) && is_finite_f32(dv.y) &&
+                                     is_finite_f32(v_sq);
+                        codepth_ok = mv_ok && (v_sq >= 400.0);
+                    }
+                    if (!codepth_ok)
                         continue;
                 }
 
@@ -1277,22 +1345,34 @@ void main(uint3 id : SV_DispatchThreadID,
                 if (occluded)
                     continue;
 
-                found = true;
-                best_dist2 = cand_dist2;
-                best_d = d_q;
-                best_q = int2(qx, qy);
+                if (q_is_fg)
+                {
+                    found_fg = true;
+                    best_fg_dist2 = cand_dist2;
+                    best_fg_d = d_q;
+                    best_fg_q = int2(qx, qy);
+                }
+                else
+                {
+                    found_st = true;
+                    best_st_dist2 = cand_dist2;
+                    best_st_d = d_q;
+                    best_st_q = int2(qx, qy);
+                }
             }
         }
 
-        if (found)
+        if (found_fg || found_st)
         {
-            write_dilate_3c_result(id.xy, px, py, d_p, best_d, best_q, r, w, h,
-                                   eff_deadzone, eff_half_scale);
+            write_dilate_3c_result(id.xy, px, py, d_p, mv_p_loaded, mv_p,
+                                   found_fg, best_fg_d, best_fg_q,
+                                   found_st, best_st_d, best_st_q,
+                                   r, w, h, eff_deadzone, eff_half_scale);
         }
         else
         {
             out_depth[id.xy] = d_p;
-            out_mv[id.xy] = in_mv.Load(int3(px, py, 0));
+            out_mv[id.xy] = mv_p_loaded ? mv_p : in_mv.Load(int3(px, py, 0));
         }
     }
     else
@@ -1371,10 +1451,18 @@ void main(uint3 id : SV_DispatchThreadID,
             bg_step_p = max(step_x, step_y);
         }
 
-        bool found = false;
-        uint best_dist2 = 0u;
-        float best_d = 0.0;
-        int2 best_q = int2(px, py);
+        bool found_fg = false;
+        uint best_fg_dist2 = 0u;
+        float best_fg_d = 0.0;
+        int2 best_fg_q = int2(px, py);
+
+        bool found_st = false;
+        uint best_st_dist2 = 0u;
+        float best_st_d = 0.0;
+        int2 best_st_q = int2(px, py);
+
+        bool mv_p_loaded = false;
+        float2 mv_p = float2(0.0, 0.0);
 
         for (int dy = -r; dy <= r; ++dy)
         {
@@ -1389,23 +1477,66 @@ void main(uint3 id : SV_DispatchThreadID,
                 if (qx < 0 || qx >= iw)
                     continue;
                 uint cand_dist2 = uint(dx * dx) * wx2 + uint(dy * dy) * wy2;
-                if (found && cand_dist2 > best_dist2)
+                // 预读剪枝仅允许双槽均已命中时使用较远槽距离，避免误跳过有效静态候选。
+                if (found_fg && found_st && cand_dist2 > max(best_fg_dist2, best_st_dist2))
                     continue;
                 float d_q = in_depth.Load(int3(qx, qy, 0));
                 if (!is_finite_f32(d_q) || d_q <= 0.0)
                     continue;
-                if (found && cand_dist2 == best_dist2 && !(d_q > best_d))
-                    continue;
 
                 bool q_is_fg = load_fg_raw(qx, qy, ih);
+                if (q_is_fg)
+                {
+                    if (found_fg &&
+                        (cand_dist2 > best_fg_dist2 ||
+                         (cand_dist2 == best_fg_dist2 && !(d_q > best_fg_d))))
+                        continue;
+                }
+                else
+                {
+                    if (found_st &&
+                        (cand_dist2 > best_st_dist2 ||
+                         (cand_dist2 == best_st_dist2 && !(d_q > best_st_d))))
+                        continue;
+                }
+
                 float cand_rel_jump = q_is_fg ? min_rel_jump : eff_static_rel_jump;
+                bool jump_ok = true;
                 if (p_valid)
                 {
                     float jump = d_q - d_p;
                     float dist = sqrt(float(dx * dx + dy * dy));
                     float rel_thresh = max(d_q, 1e-6) * cand_rel_jump;
                     float slope_thresh = bg_step_p * dist * slope_margin;
-                    if (!(jump > max(rel_thresh, slope_thresh)))
+                    jump_ok = (jump > max(rel_thresh, slope_thresh));
+                }
+                if (!jump_ok)
+                {
+                    // 2027-01-02（CO-VEL3C-V4-FG-CODEPTH）：严格 d_q > d_p 与乘法 0.25，
+                    // 与 NgxDlssG.h 中 kDilate3cCoDepth* 常量严格一致（禁 fdiv）。
+                    int adx_cd = dx >= 0 ? dx : -dx;
+                    int ady_cd = dy >= 0 ? dy : -dy;
+                    bool codepth_ok = false;
+                    if (q_is_fg && p_valid && d_p > 0.0 && d_q > d_p &&
+                        adx_cd <= 2 && ady_cd <= 2 &&
+                        (d_q - d_p) <= max(d_q, 1e-6) * 0.25 &&
+                        scale_valid)
+                    {
+                        if (!mv_p_loaded)
+                        {
+                            mv_p = in_mv.Load(int3(px, py, 0));
+                            mv_p_loaded = true;
+                        }
+                        float2 mv_q = in_mv.Load(int3(qx, qy, 0));
+                        float2 dv = (mv_q - mv_p) * float2(mv_to_disp_x, mv_to_disp_y);
+                        float v_sq = dv.x * dv.x + dv.y * dv.y;
+                        bool mv_ok = is_finite_f32(mv_p.x) && is_finite_f32(mv_p.y) &&
+                                     is_finite_f32(mv_q.x) && is_finite_f32(mv_q.y) &&
+                                     is_finite_f32(dv.x) && is_finite_f32(dv.y) &&
+                                     is_finite_f32(v_sq);
+                        codepth_ok = mv_ok && (v_sq >= 400.0);
+                    }
+                    if (!codepth_ok)
                         continue;
                 }
 
@@ -1480,22 +1611,34 @@ void main(uint3 id : SV_DispatchThreadID,
                 if (occluded)
                     continue;
 
-                found = true;
-                best_dist2 = cand_dist2;
-                best_d = d_q;
-                best_q = int2(qx, qy);
+                if (q_is_fg)
+                {
+                    found_fg = true;
+                    best_fg_dist2 = cand_dist2;
+                    best_fg_d = d_q;
+                    best_fg_q = int2(qx, qy);
+                }
+                else
+                {
+                    found_st = true;
+                    best_st_dist2 = cand_dist2;
+                    best_st_d = d_q;
+                    best_st_q = int2(qx, qy);
+                }
             }
         }
 
-        if (found)
+        if (found_fg || found_st)
         {
-            write_dilate_3c_result(id.xy, px, py, d_p, best_d, best_q, r, w, h,
-                                   eff_deadzone, eff_half_scale);
+            write_dilate_3c_result(id.xy, px, py, d_p, mv_p_loaded, mv_p,
+                                   found_fg, best_fg_d, best_fg_q,
+                                   found_st, best_st_d, best_st_q,
+                                   r, w, h, eff_deadzone, eff_half_scale);
         }
         else
         {
             out_depth[id.xy] = d_p;
-            out_mv[id.xy] = in_mv.Load(int3(px, py, 0));
+            out_mv[id.xy] = mv_p_loaded ? mv_p : in_mv.Load(int3(px, py, 0));
         }
     }
 }
@@ -1586,13 +1729,11 @@ uint compute_dilate_3c_axis_radius(float width_disp_f, uint max_r, uint render_d
 }
 
 // 2026-12-29（§43 3c）：选点后各向同性相对速度门控（LDS 与直采双分支共用，保证行为严格对称）。
+// 2027-01-02（CO-VEL3C-V4-FG-CODEPTH）：拆分 eval_dilate_3c_adopt 供双槽前景优先/回退静态共用。
 // vel_deadzone_px == 0.0 表示关闭死区；v == 0.0 仍会经过 max(1.0, ceil(0.0)) 保留最小 1 显示像素。
-void write_dilate_3c_result(uint2 out_xy, int px, int py, float d_p, float best_d, int2 best_q,
-                            int r, uint w, uint h, float eff_deadzone, float eff_half_scale)
+bool eval_dilate_3c_adopt(int px, int py, int2 best_q, float2 mv_p, float2 mv_q,
+                          int r, uint w, uint h, float eff_deadzone, float eff_half_scale)
 {
-    float2 mv_p = in_mv.Load(int3(px, py, 0));
-    float2 mv_q = in_mv.Load(int3(best_q, 0));
-    bool adopt = false;
     bool scale_valid = is_finite_f32(mv_to_disp_x) && is_finite_f32(mv_to_disp_y) &&
                        abs(mv_to_disp_x) > 0.0 && abs(mv_to_disp_y) > 0.0;
     bool mv_valid = false;
@@ -1608,37 +1749,54 @@ void write_dilate_3c_result(uint2 out_xy, int px, int py, float d_p, float best_
     }
 
     if (!mv_valid)
+        return true;
+
+    float v = sqrt(v_sq);
+    if (v < eff_deadzone)
+        return false;
+
+    float width_disp_f = max(1.0, ceil(eff_half_scale * v));
+    uint rx = compute_dilate_3c_axis_radius(width_disp_f, uint(r), w, display_w);
+    uint ry = compute_dilate_3c_axis_radius(width_disp_f, uint(r), h, display_h);
+    uint adx_q = uint(best_q.x >= px ? (best_q.x - px) : (px - best_q.x));
+    uint ady_q = uint(best_q.y >= py ? (best_q.y - py) : (py - best_q.y));
+    return (adx_q <= rx && ady_q <= ry);
+}
+
+void write_dilate_3c_result(uint2 out_xy, int px, int py, float d_p,
+                            bool mv_p_loaded, float2 mv_p,
+                            bool found_fg, float best_fg_d, int2 best_fg_q,
+                            bool found_st, float best_st_d, int2 best_st_q,
+                            int r, uint w, uint h, float eff_deadzone, float eff_half_scale)
+{
+    if (!mv_p_loaded)
+        mv_p = in_mv.Load(int3(px, py, 0));
+
+    if (found_fg)
     {
-        adopt = true;
-    }
-    else
-    {
-        float v = sqrt(v_sq);
-        if (v < eff_deadzone)
+        float2 mv_q = in_mv.Load(int3(best_fg_q, 0));
+        if (eval_dilate_3c_adopt(px, py, best_fg_q, mv_p, mv_q, r, w, h,
+                                 eff_deadzone, eff_half_scale))
         {
-            adopt = false;
+            out_depth[out_xy] = best_fg_d;
+            out_mv[out_xy] = mv_q;
+            return;
         }
-        else
+    }
+    if (found_st)
+    {
+        float2 mv_q = in_mv.Load(int3(best_st_q, 0));
+        if (eval_dilate_3c_adopt(px, py, best_st_q, mv_p, mv_q, r, w, h,
+                                 eff_deadzone, eff_half_scale))
         {
-            float width_disp_f = max(1.0, ceil(eff_half_scale * v));
-            uint rx = compute_dilate_3c_axis_radius(width_disp_f, uint(r), w, display_w);
-            uint ry = compute_dilate_3c_axis_radius(width_disp_f, uint(r), h, display_h);
-            uint adx_q = uint(best_q.x >= px ? (best_q.x - px) : (px - best_q.x));
-            uint ady_q = uint(best_q.y >= py ? (best_q.y - py) : (py - best_q.y));
-            adopt = (adx_q <= rx && ady_q <= ry);
+            out_depth[out_xy] = best_st_d;
+            out_mv[out_xy] = mv_q;
+            return;
         }
     }
 
-    if (adopt)
-    {
-        out_depth[out_xy] = best_d;
-        out_mv[out_xy] = mv_q;
-    }
-    else
-    {
-        out_depth[out_xy] = d_p;
-        out_mv[out_xy] = mv_p;
-    }
+    out_depth[out_xy] = d_p;
+    out_mv[out_xy] = mv_p;
 }
 
 #ifndef DILATE_FIXED_R
@@ -1688,6 +1846,8 @@ void main(uint3 id : SV_DispatchThreadID,
     float eff_half_scale = (is_finite_f32(vel_half_scale) && vel_half_scale > 0.0)
                                ? vel_half_scale
                                : 0.5;
+    bool scale_valid = is_finite_f32(mv_to_disp_x) && is_finite_f32(mv_to_disp_y) &&
+                       abs(mv_to_disp_x) > 0.0 && abs(mv_to_disp_y) > 0.0;
 
     if (gidx == 0u)
     {
@@ -1919,14 +2079,23 @@ void main(uint3 id : SV_DispatchThreadID,
         bg_step_p = max(step_x, step_y);
     }
 
-    bool found = false;
-    uint best_dist2 = 0u;
-    float best_d = 0.0;
-    int2 best_q = int2(px, py);
+    bool found_fg = false;
+    uint best_fg_dist2 = 0u;
+    float best_fg_d = 0.0;
+    int2 best_fg_q = int2(px, py);
+
+    bool found_st = false;
+    uint best_st_dist2 = 0u;
+    float best_st_d = 0.0;
+    int2 best_st_q = int2(px, py);
+
+    bool mv_p_loaded = false;
+    float2 mv_p = float2(0.0, 0.0);
 
     for (int ad = 0; ad <= r; ++ad)
     {
-        if (found && uint(ad * ad) * wy2 > best_dist2)
+        // 外层 ad 早退必须等双槽均命中，避免 fg 被速度门控拒收后漏掉回退静态候选。
+        if (found_fg && found_st && uint(ad * ad) * wy2 > max(best_fg_dist2, best_st_dist2))
             break;
         for (int sign_idx = 0; sign_idx <= (ad != 0 ? 1 : 0); ++sign_idx)
         {
@@ -1947,25 +2116,72 @@ void main(uint3 id : SV_DispatchThreadID,
                     continue;
                 int qlx = lx + dx;
                 uint cand_dist2 = uint(dx * dx) * wx2 + uint(dy * dy) * wy2;
-                if (found && cand_dist2 > best_dist2)
+                // 预读剪枝仅允许双槽均已命中时使用较远槽距离，避免误跳过有效静态候选。
+                if (found_fg && found_st && cand_dist2 > max(best_fg_dist2, best_st_dist2))
                     continue;
                 float d_q = s_depth[qly][qlx];
                 if (!is_finite_f32(d_q) || d_q <= 0.0)
                     continue;
-                if (found && cand_dist2 == best_dist2 &&
-                    (d_q < best_d ||
-                     (d_q == best_d && (qy > best_q.y || (qy == best_q.y && qx >= best_q.x)))))
-                    continue;
 
                 bool q_is_fg = (s_fg[qly][qlx] != 0u);
+                if (q_is_fg)
+                {
+                    if (found_fg &&
+                        (cand_dist2 > best_fg_dist2 ||
+                         (cand_dist2 == best_fg_dist2 &&
+                          (d_q < best_fg_d ||
+                           (d_q == best_fg_d &&
+                            (qy > best_fg_q.y || (qy == best_fg_q.y && qx >= best_fg_q.x)))))))
+                        continue;
+                }
+                else
+                {
+                    if (found_st &&
+                        (cand_dist2 > best_st_dist2 ||
+                         (cand_dist2 == best_st_dist2 &&
+                          (d_q < best_st_d ||
+                           (d_q == best_st_d &&
+                            (qy > best_st_q.y || (qy == best_st_q.y && qx >= best_st_q.x)))))))
+                        continue;
+                }
+
                 float cand_rel_jump = q_is_fg ? min_rel_jump : eff_static_rel_jump;
+                bool jump_ok = true;
                 if (p_valid)
                 {
                     float jump = d_q - d_p;
                     float dist = sqrt(float(dx * dx + dy * dy));
                     float rel_thresh = max(d_q, 1e-6) * cand_rel_jump;
                     float slope_thresh = bg_step_p * dist * slope_margin;
-                    if (!(jump > max(rel_thresh, slope_thresh)))
+                    jump_ok = (jump > max(rel_thresh, slope_thresh));
+                }
+                if (!jump_ok)
+                {
+                    // 2027-01-02（CO-VEL3C-V4-FG-CODEPTH）：严格 d_q > d_p 与乘法 0.25，
+                    // 与 NgxDlssG.h 中 kDilate3cCoDepth* 常量严格一致（禁 fdiv）。
+                    int adx_cd = dx >= 0 ? dx : -dx;
+                    int ady_cd = dy >= 0 ? dy : -dy;
+                    bool codepth_ok = false;
+                    if (q_is_fg && p_valid && d_p > 0.0 && d_q > d_p &&
+                        adx_cd <= 2 && ady_cd <= 2 &&
+                        (d_q - d_p) <= max(d_q, 1e-6) * 0.25 &&
+                        scale_valid)
+                    {
+                        if (!mv_p_loaded)
+                        {
+                            mv_p = in_mv.Load(int3(px, py, 0));
+                            mv_p_loaded = true;
+                        }
+                        float2 mv_q = in_mv.Load(int3(qx, qy, 0));
+                        float2 dv = (mv_q - mv_p) * float2(mv_to_disp_x, mv_to_disp_y);
+                        float v_sq = dv.x * dv.x + dv.y * dv.y;
+                        bool mv_ok = is_finite_f32(mv_p.x) && is_finite_f32(mv_p.y) &&
+                                     is_finite_f32(mv_q.x) && is_finite_f32(mv_q.y) &&
+                                     is_finite_f32(dv.x) && is_finite_f32(dv.y) &&
+                                     is_finite_f32(v_sq);
+                        codepth_ok = mv_ok && (v_sq >= 400.0);
+                    }
+                    if (!codepth_ok)
                         continue;
                 }
 
@@ -1990,23 +2206,35 @@ void main(uint3 id : SV_DispatchThreadID,
                 if (occluded)
                     continue;
 
-                found = true;
-                best_dist2 = cand_dist2;
-                best_d = d_q;
-                best_q = int2(qx, qy);
+                if (q_is_fg)
+                {
+                    found_fg = true;
+                    best_fg_dist2 = cand_dist2;
+                    best_fg_d = d_q;
+                    best_fg_q = int2(qx, qy);
+                }
+                else
+                {
+                    found_st = true;
+                    best_st_dist2 = cand_dist2;
+                    best_st_d = d_q;
+                    best_st_q = int2(qx, qy);
+                }
             }
         }
     }
 
-    if (found)
+    if (found_fg || found_st)
     {
-        write_dilate_3c_result(id.xy, px, py, d_p, best_d, best_q, r, w, h,
-                               eff_deadzone, eff_half_scale);
+        write_dilate_3c_result(id.xy, px, py, d_p, mv_p_loaded, mv_p,
+                               found_fg, best_fg_d, best_fg_q,
+                               found_st, best_st_d, best_st_q,
+                               r, w, h, eff_deadzone, eff_half_scale);
     }
     else
     {
         out_depth[id.xy] = d_p;
-        out_mv[id.xy] = in_mv.Load(int3(px, py, 0));
+        out_mv[id.xy] = mv_p_loaded ? mv_p : in_mv.Load(int3(px, py, 0));
     }
 }
 )";
