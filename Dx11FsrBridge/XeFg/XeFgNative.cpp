@@ -342,7 +342,9 @@ void reset_ngx_api_handles(bool allow_free_library) noexcept
         g_state.ngx.CreateFeature = nullptr;
         g_state.ngx.ReleaseFeature = nullptr;
         g_state.ngx.EvaluateFeature = nullptr;
-        if (allow_free_library && g_state.live_proxy_count.load(std::memory_order_acquire) == 0u)
+        if (allow_free_library &&
+            g_state.live_proxy_count.load(std::memory_order_acquire) == 0u &&
+            !has_deferred_cleanups(&g_state))
         {
             mod_to_free = g_state.ngx.module;
             xess_to_free = g_state.ngx.xess_module;
@@ -1321,6 +1323,12 @@ sl::Result sl_shutdown()
     if (safe_to_shutdown_ngx)
     {
         shutdown_ngx_and_low_latency();
+        reset_ngx_api_handles(safe_to_unload);
+        if (g_state.device)
+        {
+            g_state.device->Release();
+            g_state.device = nullptr;
+        }
     }
     else
     {
@@ -1329,16 +1337,44 @@ sl::Result sl_shutdown()
         g_state.ngx_ready.store(false, std::memory_order_release);
         g_state.antilag2.shutdown();
         g_state.nv_reflex.shutdown();
+        const bool exiting = g_state.process_exiting.load(std::memory_order_acquire);
+        if (!exiting)
+        {
+            // 非进程退出且排空/延迟清理未完成：保留旧代 NGX API/epoch 与 device（含已挂起上下文），
+            // 供 reap_deferred_cleanups 延后完成 ReleaseFeature + Shutdown1，绝不清零函数指针导致孤儿。
+            if (g_state.device)
+            {
+                ID3D12Device *old_dev = g_state.device;
+                g_state.device = nullptr;
+                const std::uint64_t old_epoch = g_state.ngx_epoch.load(std::memory_order_acquire);
+                ID3D12Device *replaced_pending = nullptr;
+                {
+                    std::lock_guard<std::mutex> dlk(g_state.deferred_mtx);
+                    replaced_pending = g_state.pending_ngx_shutdown_device;
+                    g_state.pending_ngx_shutdown_device = old_dev;
+                    g_state.pending_ngx_shutdown_epoch = old_epoch;
+                    g_state.has_pending_ngx_shutdown.store(true, std::memory_order_release);
+                }
+                if (replaced_pending)
+                    replaced_pending->Release();
+            }
+            reap_deferred_cleanups(&g_state, 0u);
+            if (!has_deferred_cleanups(&g_state) &&
+                g_state.live_proxy_count.load(std::memory_order_acquire) == 0u)
+                reset_ngx_api_handles(true);
+        }
+        else
+        {
+            reset_ngx_api_handles(false);
+            if (g_state.device)
+            {
+                g_state.device->Release();
+                g_state.device = nullptr;
+            }
+        }
     }
-    reset_ngx_api_handles(safe_to_unload);
     restore_xefg_env_vars();
     release_shared_inputs_and_fence();
-
-    if (g_state.device)
-    {
-        g_state.device->Release();
-        g_state.device = nullptr;
-    }
     {
         std::lock_guard<std::mutex> lk(g_proxy_mtx);
         g_proxy_to_native.clear();
@@ -1399,7 +1435,8 @@ sl::Result sl_set_d3d_device(void *d3d_device)
     if (g_state.device && g_state.device != dev)
     {
         // 设备重建：先关闭 ngx_ready 门控并摘除 active_swapchain 阻断并发 PresentImpl 重建 feature，
-        // 再停旧交换链、低延迟与 NGX 实例。
+        // 再停旧交换链并等待旧代延迟回收完成；若旧代在 2000ms 内仍未就绪，保留旧代 NGX 上下文与 epoch
+        // 交由 reap_deferred_cleanups 延后收尾，绝不在未清理完的旧代上重置 API 或孤儿旧句柄。
         g_state.ngx_ready.store(false, std::memory_order_release);
         XeFgSwapChainProxy *sc = nullptr;
         {
@@ -1417,23 +1454,61 @@ sl::Result sl_set_d3d_device(void *d3d_device)
         }
         wait_proxies_destroyed_bounded(200u);
         const bool no_live_proxies = (g_state.live_proxy_count.load(std::memory_order_acquire) == 0u);
-        reap_deferred_cleanups(&g_state, 200u);
+        reap_deferred_cleanups(&g_state, 2000u);
         const bool no_deferred = !has_deferred_cleanups(&g_state);
         const bool safe_to_unload = all_stopped && no_deferred && no_live_proxies;
         if (all_stopped && no_deferred)
         {
             shutdown_ngx_and_low_latency();
+            reset_ngx_api_handles(safe_to_unload);
+            release_shared_inputs_and_fence();
+            g_state.device->Release();
+            g_state.device = nullptr;
         }
         else
         {
-            g_state.ngx_ready.store(false, std::memory_order_release);
             g_state.antilag2.shutdown();
             g_state.nv_reflex.shutdown();
+            release_shared_inputs_and_fence();
+            ID3D12Device *old_dev = g_state.device;
+            g_state.device = nullptr;
+            const std::uint64_t old_epoch = g_state.ngx_epoch.load(std::memory_order_acquire);
+            ID3D12Device *replaced_pending = nullptr;
+            {
+                std::lock_guard<std::mutex> dlk(g_state.deferred_mtx);
+                replaced_pending = g_state.pending_ngx_shutdown_device;
+                g_state.pending_ngx_shutdown_device = old_dev;
+                g_state.pending_ngx_shutdown_epoch = old_epoch;
+                g_state.has_pending_ngx_shutdown.store(old_dev != nullptr, std::memory_order_release);
+            }
+            if (replaced_pending)
+                replaced_pending->Release();
+            // 立即再触发一次零等待收尾，防止最后一个旧延迟项恰好在挂入前瞬间完成而无人唤醒。
+            reap_deferred_cleanups(&g_state, 0u);
+            if (has_deferred_cleanups(&g_state) ||
+                g_state.live_proxy_count.load(std::memory_order_acquire) > 0u)
+            {
+                xefg_logf(g_state.log_fn, 2,
+                          "xefg sl_set_d3d_device old-gen cleanup still pending; deferring old NGX shutdown and declining rebuild");
+                dev->Release();
+                return sl::Result::eErrorNGXFailed;
+            }
+            reset_ngx_api_handles(true);
         }
-        reset_ngx_api_handles(safe_to_unload);
-        release_shared_inputs_and_fence();
-        g_state.device->Release();
-        g_state.device = nullptr;
+    }
+    else if (!g_state.device && has_deferred_cleanups(&g_state))
+    {
+        // 上一次设备重建遗留了旧代清理上下文：必须等旧代清理彻底完成（含旧代 Shutdown1）后才能初始化新设备。
+        reap_deferred_cleanups(&g_state, 2000u);
+        if (has_deferred_cleanups(&g_state) ||
+            g_state.live_proxy_count.load(std::memory_order_acquire) > 0u)
+        {
+            xefg_logf(g_state.log_fn, 2,
+                      "xefg sl_set_d3d_device previous old-gen cleanup still pending; declining rebuild");
+            dev->Release();
+            return sl::Result::eErrorNGXFailed;
+        }
+        reset_ngx_api_handles(true);
     }
     if (!g_state.device)
         g_state.device = dev;

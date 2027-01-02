@@ -196,7 +196,10 @@ struct SharedNativeState
     // 移交至此延迟回收链表，待围栏完成或设备移除后在重建/关停路径主动回收，避免 UAF 与 HWND 永久占锁。
     std::mutex deferred_mtx;
     DeferredProxyCleanup *deferred_head = nullptr;
+    ID3D12Device *pending_ngx_shutdown_device = nullptr;
+    std::uint64_t pending_ngx_shutdown_epoch = 0u;
     std::atomic<std::uint32_t> deferred_count { 0u };
+    std::atomic<bool> has_pending_ngx_shutdown { false };
 };
 
 void reap_deferred_cleanups(SharedNativeState *shared, std::uint32_t wait_ms) noexcept;
@@ -437,6 +440,9 @@ private:
     HANDLE m_present_fence_event = nullptr;
     HANDLE m_main_present_fence_event = nullptr;
     std::uint64_t m_present_fence_val = 0u;
+    // 队列提交后 Signal 失败标记（0=d2c/cmd_queue, 1=eval_queue, 2=present_queue）：
+    // 若提交与析构 WaitGpuIdle 补发均失败且设备未报移除，禁止延迟回收按旧围栏值提前放行。
+    std::atomic<bool> m_queue_untracked[3] {};
 
     SimpleNgxParameter m_eval_params;
 

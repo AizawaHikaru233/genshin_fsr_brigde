@@ -1365,7 +1365,8 @@ void test_soft_low_latency_controller()
                     const double dt_us = enter_us - prev_enter_us;
                     const double cap_period = SoftLowLatencyController::compute_cap_source_period_us(cap_fps, mult);
                     const double max_dt = std::clamp(std::max(50000.0, cap_period * 1.25), 50000.0, 650000.0);
-                    dyn.on_present_interval(dt_us, sll.last_cap_dominant(), max_dt);
+                    dyn.on_present_interval(
+                        dt_us, sll.last_applied_sleep_us(), sll.last_cap_dominant(), max_dt);
                 }
                 prev_enter_us = enter_us;
                 now_us = enter_us;
@@ -1395,6 +1396,112 @@ void test_soft_low_latency_controller()
         double b_heavy = 0.0;
         run_dynamic_cap_sim(22000.0, 120u, 200u, m_heavy, b_heavy);
         CHECK(m_heavy == 3u && std::fabs(b_heavy - 40.0) < 1.0);
+
+        // 8) 不重置控制器的三段式负载恢复往返回归（1000 / 200 / 1000 帧，dynamic:180 + cap=120，关闭 JIT）：
+        //    9 -> 22 -> 9 ms 须走 2x -> 3x -> 2x（基帧 60 -> 40 -> 60 FPS）
+        //    9 -> 38 -> 9 ms 须走 2x -> 5x -> 2x（基帧 60 -> 24 -> 60 FPS）
+        auto run_roundtrip_sim = [](double heavy_work_us,
+                                    std::uint32_t expected_heavy_mult,
+                                    double expected_heavy_base_fps)
+        {
+            SoftLowLatencyController sll;
+            DynamicMfgController dyn;
+            double now_us = 5000000.0;
+            double prev_enter_us = 0.0;
+            std::uint32_t mult = 2u;
+
+            auto run_stage = [&](double work_us, std::uint32_t stage_frames,
+                                 std::uint32_t &out_mult, double &out_tail_base_fps)
+            {
+                const std::uint32_t tail_begin = (stage_frames > 100u) ? (stage_frames - 100u) : 0u;
+                double tail_start_us = 0.0;
+                for (std::uint32_t f = 0; f < stage_frames; ++f)
+                {
+                    const auto p = sll.plan_sleep(now_us, false, 120u, mult);
+                    now_us = p.target_us;
+                    sll.on_sleep_complete(p.planned_sleep_us, now_us, false);
+
+                    const double enter_us = now_us + work_us;
+                    if (f == tail_begin)
+                        tail_start_us = enter_us;
+                    if (prev_enter_us > 0.0)
+                    {
+                        const double dt_us = enter_us - prev_enter_us;
+                        const double cap_period =
+                            SoftLowLatencyController::compute_cap_source_period_us(120u, mult);
+                        const double max_dt =
+                            std::clamp(std::max(50000.0, cap_period * 1.25), 50000.0, 650000.0);
+                        dyn.on_present_interval(
+                            dt_us, sll.last_applied_sleep_us(), sll.last_cap_dominant(), max_dt);
+                    }
+                    prev_enter_us = enter_us;
+                    now_us = enter_us;
+
+                    const auto res = dyn.resolve(180.0, 120u, sll.last_cap_dominant(), 5u);
+                    mult = res.num_generated + 1u;
+                }
+                out_mult = mult;
+                const double tail_frames = static_cast<double>(stage_frames - tail_begin - 1u);
+                const double tail_sec = (prev_enter_us - tail_start_us) / 1000000.0;
+                out_tail_base_fps = tail_frames / tail_sec;
+            };
+
+            std::uint32_t m1 = 0u, m2 = 0u, m3 = 0u;
+            double b1 = 0.0, b2 = 0.0, b3 = 0.0;
+            run_stage(9000.0, 1000u, m1, b1);
+            run_stage(heavy_work_us, 200u, m2, b2);
+            run_stage(9000.0, 1000u, m3, b3);
+            CHECK(m1 == 2u && std::fabs(b1 - 60.0) < 1.0);
+            CHECK(m2 == expected_heavy_mult && std::fabs(b2 - expected_heavy_base_fps) < 1.0);
+            CHECK(m3 == 2u && std::fabs(b3 - 60.0) < 1.0);
+        };
+
+        run_roundtrip_sim(22000.0, 3u, 40.0);
+        run_roundtrip_sim(38000.0, 5u, 24.0);
+
+        // 9) 并行 GPU 管线防乒乓退避回归：模拟 T_cpu=2ms、T_gpu=22ms 持续重载不恢复（dynamic:180 + cap=120）：
+        //    3x 达标后即使 CPU 活跃耗时仅 2ms，试降到 2x 后因 GPU 22ms 跌破上限会快速退回 3x 并指数退避冷却，
+        //    1000 帧内绝不会每 20 帧来回乒乓。
+        {
+            SoftLowLatencyController sll;
+            DynamicMfgController dyn;
+            double now_us = 6000000.0;
+            double prev_enter_us = 0.0;
+            std::uint32_t mult = 2u;
+            std::uint32_t switches = 0u;
+            for (std::uint32_t f = 0; f < 1000u; ++f)
+            {
+                const auto p = sll.plan_sleep(now_us, false, 120u, mult);
+                now_us = p.target_us;
+                sll.on_sleep_complete(p.planned_sleep_us, now_us, false);
+
+                // 并行管线：实际帧完成间隔为 max(slept + T_cpu, T_gpu)，其中 T_cpu=2ms, T_gpu=22ms
+                const double cpu_end_us = now_us + 2000.0;
+                const double gpu_end_us = (prev_enter_us > 0.0) ? (prev_enter_us + 22000.0) : cpu_end_us;
+                const double enter_us = std::max(cpu_end_us, gpu_end_us);
+                if (prev_enter_us > 0.0)
+                {
+                    const double dt_us = enter_us - prev_enter_us;
+                    const double cap_period =
+                        SoftLowLatencyController::compute_cap_source_period_us(120u, mult);
+                    const double max_dt =
+                        std::clamp(std::max(50000.0, cap_period * 1.25), 50000.0, 650000.0);
+                    dyn.on_present_interval(
+                        dt_us, sll.last_applied_sleep_us(), sll.last_cap_dominant(), max_dt);
+                }
+                prev_enter_us = enter_us;
+                now_us = enter_us;
+
+                const auto res = dyn.resolve(180.0, 120u, sll.last_cap_dominant(), 5u);
+                if (res.switched)
+                    ++switches;
+                mult = res.num_generated + 1u;
+            }
+            CHECK(mult == 3u);
+            // 首次升到 3x（1 次）+ 指数退避（60/180/360/600）下 1000 帧最多试降并快速回退 3 轮（<= 8 次切换）
+            CHECK(switches <= 8u);
+            CHECK(dyn.probe_wait_frames() >= 360u);
+        }
     }
 }
 

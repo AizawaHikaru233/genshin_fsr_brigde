@@ -114,6 +114,19 @@ __declspec(noinline) void ngx_release_feature_safe(
     }
 }
 
+__declspec(noinline) void ngx_shutdown1_safe_sc(
+    PFN_NgxD3D12Shutdown1 fn,
+    ID3D12Device *device) noexcept
+{
+    __try
+    {
+        fn(device);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+}
+
 inline bool is_compute_legal_state(std::uint32_t state) noexcept
 {
     if (state == UINT_MAX || state == D3D12_RESOURCE_STATE_COMMON)
@@ -173,6 +186,8 @@ struct DeferredProxyCleanup
     ID3D12Device *device = nullptr;
     ID3D12Fence *fences[3] {};
     std::uint64_t wait_vals[3] {};
+    bool needs_signal[3] {};
+    ID3D12CommandQueue *signal_queues[3] {}; // 非独立拥有引用，指向 queues[] 中已持有的对应队列
     HANDLE events[5] {};
     IDXGISwapChain4 *real_sc4 = nullptr;
     IDXGISwapChain3 *real_sc = nullptr;
@@ -199,10 +214,39 @@ struct DeferredProxyCleanup
             cmd_objs[cmd_obj_count++] = obj;
     }
 
-    bool is_ready() const noexcept
+    bool try_advance_and_is_ready() noexcept
     {
         if (device && FAILED(device->GetDeviceRemovedReason()))
             return true;
+        // 阶段 1：对全部存在未追踪提交的队列并行尝试补发 Signal，避免前一条队列未完成推迟后续队列补发。
+        bool any_untracked = false;
+        for (int i = 0; i < 3; ++i)
+        {
+            if (!needs_signal[i])
+                continue;
+            if (!signal_queues[i] || !fences[i])
+            {
+                any_untracked = true;
+                continue;
+            }
+            const std::uint64_t cur_v = fences[i]->GetCompletedValue();
+            if (cur_v == UINT64_MAX)
+                return true;
+            const std::uint64_t next_v = std::max(wait_vals[i], cur_v) + 1u;
+            if (SUCCEEDED(signal_queues[i]->Signal(fences[i], next_v)))
+            {
+                wait_vals[i] = next_v;
+                needs_signal[i] = false;
+            }
+            else
+            {
+                any_untracked = true;
+            }
+        }
+        if (any_untracked)
+            return device && FAILED(device->GetDeviceRemovedReason());
+
+        // 阶段 2：全部队列均已追踪，统一核查目标围栏是否完成。
         for (int i = 0; i < 3; ++i)
         {
             if (fences[i] && wait_vals[i] > 0u)
@@ -246,6 +290,8 @@ struct DeferredProxyCleanup
         {
             if (fences[i]) { fences[i]->Release(); fences[i] = nullptr; }
             wait_vals[i] = 0u;
+            needs_signal[i] = false;
+            signal_queues[i] = nullptr;
         }
         for (int i = 0; i < 5; ++i)
         {
@@ -265,7 +311,8 @@ void reap_deferred_cleanups(SharedNativeState *shared, std::uint32_t wait_ms) no
 {
     if (!shared || shared->process_detaching.load(std::memory_order_acquire))
         return;
-    if (shared->deferred_count.load(std::memory_order_acquire) == 0u)
+    if (shared->deferred_count.load(std::memory_order_acquire) == 0u &&
+        !shared->has_pending_ngx_shutdown.load(std::memory_order_acquire))
         return;
 
     const ULONGLONG deadline = (wait_ms > 0u) ? (GetTickCount64() + wait_ms) : 0ull;
@@ -279,7 +326,7 @@ void reap_deferred_cleanups(SharedNativeState *shared, std::uint32_t wait_ms) no
             while (*pp != nullptr)
             {
                 DeferredProxyCleanup *cur = *pp;
-                if (cur->is_ready())
+                if (cur->try_advance_and_is_ready())
                 {
                     *pp = cur->next;
                     cur->next = ready_list;
@@ -301,7 +348,51 @@ void reap_deferred_cleanups(SharedNativeState *shared, std::uint32_t wait_ms) no
             ready_list = next;
             xefg_logf(shared->log_fn, 3, "xefg deferred swapchain resources reaped");
         }
-        if (remaining == 0u || wait_ms == 0u || GetTickCount64() >= deadline ||
+        // 当所有延迟项均已完成释放（含旧代 ReleaseFeature）且无存活代理时，收尾被延后的旧代 NGX Shutdown1。
+        // 保持 has_pending_ngx_shutdown=true 直至 ngx_api_mtx 内 Shutdown1 彻底完成且校验 epoch 匹配后再清零，
+        // 杜绝并发 sl_set_d3d_device / sl_shutdown 提前越过守卫重置 API 或初始化新代导致跨代误关。
+        if (remaining == 0u &&
+            shared->has_pending_ngx_shutdown.load(std::memory_order_acquire) &&
+            shared->live_proxy_count.load(std::memory_order_acquire) == 0u)
+        {
+            ID3D12Device *pending_dev = nullptr;
+            std::uint64_t pending_epoch = 0u;
+            {
+                std::lock_guard<std::mutex> lk(shared->deferred_mtx);
+                if (shared->deferred_head == nullptr &&
+                    shared->pending_ngx_shutdown_device != nullptr &&
+                    shared->live_proxy_count.load(std::memory_order_acquire) == 0u)
+                {
+                    pending_dev = shared->pending_ngx_shutdown_device;
+                    pending_epoch = shared->pending_ngx_shutdown_epoch;
+                    shared->pending_ngx_shutdown_device = nullptr;
+                    shared->pending_ngx_shutdown_epoch = 0u;
+                }
+            }
+            if (pending_dev)
+            {
+                {
+                    std::lock_guard<std::mutex> nlk(shared->ngx_api_mtx);
+                    if (shared->ngx_epoch.load(std::memory_order_acquire) == pending_epoch &&
+                        shared->ngx.initialized && shared->ngx.Shutdown1 && shared->ngx.module)
+                    {
+                        ngx_shutdown1_safe_sc(shared->ngx.Shutdown1, pending_dev);
+                        shared->ngx.initialized = false;
+                        shared->ngx_epoch.fetch_add(1u, std::memory_order_acq_rel);
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lk(shared->deferred_mtx);
+                    if (shared->pending_ngx_shutdown_device == nullptr)
+                        shared->has_pending_ngx_shutdown.store(false, std::memory_order_release);
+                }
+                pending_dev->Release();
+                xefg_logf(shared->log_fn, 3, "xefg deferred old-gen NGX Shutdown1 completed");
+            }
+        }
+        const bool still_pending =
+            (remaining > 0u) || shared->has_pending_ngx_shutdown.load(std::memory_order_acquire);
+        if (!still_pending || wait_ms == 0u || GetTickCount64() >= deadline ||
             shared->process_detaching.load(std::memory_order_acquire))
             break;
         Sleep(1);
@@ -310,7 +401,9 @@ void reap_deferred_cleanups(SharedNativeState *shared, std::uint32_t wait_ms) no
 
 bool has_deferred_cleanups(const SharedNativeState *shared) noexcept
 {
-    return shared && shared->deferred_count.load(std::memory_order_acquire) > 0u;
+    return shared &&
+           (shared->deferred_count.load(std::memory_order_acquire) > 0u ||
+            shared->has_pending_ngx_shutdown.load(std::memory_order_acquire));
 }
 
 double XeFgSwapChainProxy::NowUs()
@@ -582,6 +675,12 @@ XeFgSwapChainProxy::~XeFgSwapChainProxy()
                 bundle->fences[0] = m_d2c_fence;     bundle->wait_vals[0] = m_d2c_fence_val;     m_d2c_fence = nullptr;
                 bundle->fences[1] = m_eval_fence;    bundle->wait_vals[1] = m_eval_fence_val;    m_eval_fence = nullptr;
                 bundle->fences[2] = m_present_fence; bundle->wait_vals[2] = m_present_fence_val; m_present_fence = nullptr;
+                bundle->needs_signal[0] = m_queue_untracked[0].load(std::memory_order_acquire);
+                bundle->needs_signal[1] = m_queue_untracked[1].load(std::memory_order_acquire);
+                bundle->needs_signal[2] = m_queue_untracked[2].load(std::memory_order_acquire);
+                bundle->signal_queues[0] = m_cmd_queue;
+                bundle->signal_queues[1] = m_eval_queue ? m_eval_queue : m_cmd_queue;
+                bundle->signal_queues[2] = m_present_queue;
                 bundle->events[0] = m_d2c_fence_event;          m_d2c_fence_event = nullptr;
                 bundle->events[1] = m_eval_fence_event;         m_eval_fence_event = nullptr;
                 bundle->events[2] = m_worker_eval_event;        m_worker_eval_event = nullptr;
@@ -1318,9 +1417,11 @@ bool XeFgSwapChainProxy::EnsureNgxFeature(const FrameInputSnapshot &snap, bool h
         }
         if (FAILED(sig_hr))
         {
+            m_queue_untracked[1].store(true, std::memory_order_release);
             release_temp_handle();
             return false;
         }
+        m_queue_untracked[1].store(false, std::memory_order_release);
         m_slots[0].last_fence_val = fv;
         if (!WaitForFence(m_eval_fence, m_eval_fence_event, fv))
         {
@@ -1496,6 +1597,10 @@ bool XeFgSwapChainProxy::WaitGpuIdle()
             if (SUCCEEDED(hr))
                 dv = m_d2c_fence_val = next_dv;
         }
+        if (SUCCEEDED(hr) && dv > 0u)
+            m_queue_untracked[0].store(false, std::memory_order_release);
+        else
+            m_queue_untracked[0].store(true, std::memory_order_release);
         if (FAILED(hr) || dv == 0u || !WaitForFence(m_d2c_fence, m_d2c_fence_event, dv))
             all_ok = false;
     }
@@ -1518,6 +1623,10 @@ bool XeFgSwapChainProxy::WaitGpuIdle()
             if (SUCCEEDED(hr))
                 fv = m_eval_fence_val = next_fv;
         }
+        if (SUCCEEDED(hr) && fv > 0u)
+            m_queue_untracked[1].store(false, std::memory_order_release);
+        else
+            m_queue_untracked[1].store(true, std::memory_order_release);
         if (FAILED(hr) || fv == 0u || !WaitForFence(m_eval_fence, m_eval_fence_event, fv))
             all_ok = false;
     }
@@ -1532,6 +1641,10 @@ bool XeFgSwapChainProxy::WaitGpuIdle()
             if (SUCCEEDED(hr))
                 pv = m_present_fence_val = next_pv;
         }
+        if (SUCCEEDED(hr) && pv > 0u)
+            m_queue_untracked[2].store(false, std::memory_order_release);
+        else
+            m_queue_untracked[2].store(true, std::memory_order_release);
         if (FAILED(hr) || pv == 0u || !WaitForFence(m_present_fence, m_main_present_fence_event, pv))
             all_ok = false;
     }
@@ -1829,7 +1942,14 @@ HRESULT XeFgSwapChainProxy::CopyResourceToRealBB(
         const std::uint64_t next_fv = m_present_fence_val + 1u;
         hr = m_present_queue->Signal(m_present_fence, next_fv);
         if (SUCCEEDED(hr))
+        {
             fv = m_present_fence_val = next_fv;
+            m_queue_untracked[2].store(false, std::memory_order_release);
+        }
+        else
+        {
+            m_queue_untracked[2].store(true, std::memory_order_release);
+        }
     }
     if (FAILED(hr))
     {
@@ -2865,13 +2985,26 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
         ? SoftLowLatencyController::compute_cap_source_period_us(active_cap_fps, cur_mult_est)
         : 0.0;
     m_active_cap_period_us.store(active_cap_period_us, std::memory_order_relaxed);
-    bool last_cap_dominant = false;
+    bool raw_cap_dominant = false;
+    double raw_applied_sleep_us = 0.0;
+    double raw_last_wake_us = 0.0;
     {
         std::lock_guard<std::mutex> lk(m_pkt_mtx);
-        last_cap_dominant = m_soft_ll.last_cap_dominant();
+        raw_cap_dominant = m_soft_ll.last_cap_dominant();
+        raw_applied_sleep_us = m_soft_ll.last_applied_sleep_us();
+        raw_last_wake_us = m_soft_ll.last_wake_us();
     }
 
     const double enter_us = NowUs();
+    // 仅当本次 WaitSoftLowLatency 的唤醒时刻确实落在 (m_last_present_enter_us, enter_us] 内，
+    // 才将其计入本帧主动睡眠与限帧主导态，避免跳调 slReflexSleep 或双 Present 重复扣减旧睡眠。
+    const bool sleep_belongs_to_frame =
+        (raw_last_wake_us > 0.0) &&
+        (raw_last_wake_us <= enter_us) &&
+        (m_last_present_enter_us <= 0.0 || raw_last_wake_us > m_last_present_enter_us);
+    const bool last_cap_dominant = sleep_belongs_to_frame && raw_cap_dominant;
+    const double last_applied_sleep_us = sleep_belongs_to_frame ? raw_applied_sleep_us : 0.0;
+
     if (m_last_present_enter_us > 0.0)
     {
         const double dt_us = enter_us - m_last_present_enter_us;
@@ -2902,7 +3035,11 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
             {
                 m_ema_render_us = dt_us;
             }
-            m_dynamic_mfg.on_present_interval(dt_us, last_cap_dominant, max_dt_us);
+            m_dynamic_mfg.on_present_interval(dt_us, last_applied_sleep_us, last_cap_dominant, max_dt_us);
+        }
+        else
+        {
+            m_dynamic_mfg.on_interval_outlier();
         }
     }
     m_last_present_enter_us = enter_us;
@@ -3364,7 +3501,14 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
             const std::uint64_t next_dv = m_d2c_fence_val + 1u;
             bridge_sig_hr = m_cmd_queue->Signal(m_d2c_fence, next_dv);
             if (SUCCEEDED(bridge_sig_hr))
+            {
                 d2c_val = m_d2c_fence_val = next_dv;
+                m_queue_untracked[0].store(false, std::memory_order_release);
+            }
+            else if (bridge_pre_cl)
+            {
+                m_queue_untracked[0].store(true, std::memory_order_release);
+            }
         }
         if (bridge_pre_cl && d2c_val == 0u)
         {
@@ -3636,11 +3780,13 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
         }
         if (FAILED(sig_hr))
         {
+            m_queue_untracked[1].store(true, std::memory_order_release);
             any_eval_exec_untracked = true;
             eval_sig_err = sig_hr;
             eval_all_ok = false;
             break;
         }
+        m_queue_untracked[1].store(false, std::memory_order_release);
 
         pkt.gen_res[i - 1u] = slot.interp_out[i - 1u];
         pkt.gen_fence_val[i - 1u] = fv;
@@ -3695,7 +3841,12 @@ HRESULT XeFgSwapChainProxy::PresentImpl(UINT SyncInterval, UINT Flags)
                             m_d2c_fence_val = next_dv;
                             m_bridge_alloc_fence[b_idx] = next_dv;
                             slot.input_copy_fence_val = next_dv;
+                            m_queue_untracked[0].store(false, std::memory_order_release);
                             post_bridge_ok = true;
+                        }
+                        else
+                        {
+                            m_queue_untracked[0].store(true, std::memory_order_release);
                         }
                     }
                 }

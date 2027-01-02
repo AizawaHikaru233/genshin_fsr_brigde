@@ -309,13 +309,20 @@ private:
 // 动态倍率（XeFgMode=dynamic:<target>）与帧首软件限帧联动控制器（零 OS 依赖，供主实现与离线回归单测共用）：
 //   1. 限帧生效时将动态目标钳制在 min(raw_target_fps, active_cap_fps) 以内；
 //   2. 维护独立的无主动限帧负载估计 m_ema_load_us：仅在非限帧主导（!cap_dominant）时更新，
-//      避免把限帧睡眠误算进渲染耗时引发倍率正反馈飙升，同时避免纯 JIT 背压转移或真实 GPU 管线下盲减睡眠引发乒乓；
-//   3. 当限帧主导且已触顶达标（effective_target_fps <= active_cap_fps）时禁止继续升倍。
+//      避免把限帧睡眠误算进渲染耗时引发倍率正反馈飙升；
+//   3. 限帧主导且已触顶达标时禁止继续升倍；当持续观测到降一档仍有充足滞回余量（>=8%）时
+//      试降一档（配合 20 帧确认、4 帧未达标快速回退与指数退避冷却），既能在重载恢复轻载后
+//      自动回到低倍率高基帧，又避免并行 GPU 管线下倍率来回乒乓。
 class DynamicMfgController
 {
 public:
     static constexpr std::uint32_t kWindowSize = 8u;
     static constexpr std::uint32_t kStableThreshold = 20u;
+    static constexpr std::uint32_t kBaseProbeThreshold = 60u;
+    static constexpr std::uint32_t kMinBackoffThreshold = 180u;
+    static constexpr std::uint32_t kMaxBackoffThreshold = 600u;
+    static constexpr std::uint32_t kProbeVerifyThreshold = 20u;
+    static constexpr std::uint32_t kProbeFailThreshold = 4u;
 
     struct ResolveResult
     {
@@ -336,19 +343,49 @@ public:
         m_history_cursor = 0u;
         for (double &v : m_history)
             v = 0.0;
+        m_last_cap_active_us = 0.0;
+        m_has_cap_sample = false;
+        m_probe_active = false;
+        m_probe_from_n = 1u;
+        m_probe_cap_fps = 0u;
+        m_probe_verify_frames = 0u;
+        m_probe_fail_frames = 0u;
+        m_probe_headroom_frames = 0u;
+        m_probe_wait_frames = kBaseProbeThreshold;
+    }
+
+    void on_interval_outlier() noexcept
+    {
+        m_has_cap_sample = false;
+        m_probe_headroom_frames = 0u;
     }
 
     void on_present_interval(
         double dt_us,
+        double active_sleep_us,
         bool cap_dominant,
         double max_valid_dt_us = 50000.0) noexcept
     {
-        // 限帧主导时 Present 间隔由限帧目标周期决定而非真实渲染负载，冻结负载估计防污染。
-        if (cap_dominant)
-            return;
         const double hi_bound = std::clamp(max_valid_dt_us, 50000.0, 650000.0);
         if (!std::isfinite(dt_us) || dt_us < 1500.0 || dt_us > hi_bound)
+        {
+            on_interval_outlier();
             return;
+        }
+
+        // 限帧主导时 Present 间隔由限帧目标周期决定而非真实渲染负载：
+        // 冻结 m_ema_load_us 防污染，同时记录扣除主动睡眠后的活跃耗时用于余量试降判定。
+        if (cap_dominant)
+        {
+            const double slept =
+                (std::isfinite(active_sleep_us) && active_sleep_us > 0.0) ? active_sleep_us : 0.0;
+            m_last_cap_active_us = std::max(0.0, dt_us - slept);
+            m_has_cap_sample = true;
+            return;
+        }
+
+        m_has_cap_sample = false;
+        m_probe_headroom_frames = 0u;
 
         m_history[m_history_cursor] = dt_us;
         m_history_cursor = (m_history_cursor + 1u) % kWindowSize;
@@ -385,13 +422,88 @@ public:
         double eff_target = (std::isfinite(raw_target_fps) && raw_target_fps > 1.0)
                                 ? raw_target_fps
                                 : 120.0;
+        std::uint32_t eff_cap_u = 0u;
         if (active_cap_fps > 0u)
         {
-            const double eff_cap = static_cast<double>(std::clamp(
+            eff_cap_u = std::clamp(
                 active_cap_fps,
                 SoftLowLatencyController::kMinCapOutputFps,
-                SoftLowLatencyController::kMaxCapOutputFps));
-            eff_target = std::min(eff_target, eff_cap);
+                SoftLowLatencyController::kMaxCapOutputFps);
+            eff_target = std::min(eff_target, static_cast<double>(eff_cap_u));
+        }
+
+        out.prev_num_generated = m_current_n;
+
+        // 1) 试降验证窗口：若降一档后仍稳居 cap_dominant，满 20 帧确认成功并收紧负载上界；
+        //    若降一档后跌破上限（!cap_dominant 达 4 帧），立即快速退回原倍率并指数退避冷却。
+        if (m_probe_active)
+        {
+            if (eff_cap_u == 0u || eff_cap_u != m_probe_cap_fps)
+            {
+                // 用户取消或调整限帧上限：干净退出试降态，转回常规负载决策（不误触发退避）。
+                m_probe_active = false;
+                m_probe_cap_fps = 0u;
+                m_probe_verify_frames = 0u;
+                m_probe_fail_frames = 0u;
+                m_probe_headroom_frames = 0u;
+                m_probe_wait_frames = kBaseProbeThreshold;
+            }
+            else if (!cap_dominant)
+            {
+                m_probe_verify_frames = 0u;
+                if (++m_probe_fail_frames >= kProbeFailThreshold)
+                {
+                    m_current_n = std::clamp(m_probe_from_n, 1u, max_gen);
+                    m_probe_active = false;
+                    m_probe_cap_fps = 0u;
+                    m_probe_fail_frames = 0u;
+                    m_probe_headroom_frames = 0u;
+                    m_stable_frames = 0u;
+                    const std::uint32_t doubled =
+                        (m_probe_wait_frames <= kMaxBackoffThreshold / 2u)
+                            ? (m_probe_wait_frames * 2u)
+                            : kMaxBackoffThreshold;
+                    m_probe_wait_frames = std::clamp(doubled, kMinBackoffThreshold, kMaxBackoffThreshold);
+                    out.switched = (m_current_n != out.prev_num_generated);
+                    out.num_generated = m_current_n;
+                    out.base_fps = (m_ema_load_us > 1000.0) ? (1000000.0 / m_ema_load_us) : 60.0;
+                    out.effective_target_fps = eff_target;
+                    return out;
+                }
+                m_current_n = std::clamp(m_current_n, 1u, max_gen);
+                out.switched = (m_current_n != out.prev_num_generated);
+                out.num_generated = m_current_n;
+                out.base_fps = (m_ema_load_us > 1000.0) ? (1000000.0 / m_ema_load_us) : 60.0;
+                out.effective_target_fps = eff_target;
+                return out;
+            }
+            else
+            {
+                m_probe_fail_frames = 0u;
+                if (++m_probe_verify_frames >= kProbeVerifyThreshold)
+                {
+                    m_probe_active = false;
+                    m_probe_cap_fps = 0u;
+                    m_probe_verify_frames = 0u;
+                    m_probe_headroom_frames = 0u;
+                    m_probe_wait_frames = kBaseProbeThreshold;
+                    // 已证实当前倍率下可稳定达标：将冻结负载上界收紧至当前源帧周期。
+                    const double cur_cap_period =
+                        SoftLowLatencyController::compute_cap_source_period_us(eff_cap_u, m_current_n + 1u);
+                    if (cur_cap_period > 1000.0 && m_ema_load_us > cur_cap_period)
+                    {
+                        m_ema_load_us = cur_cap_period;
+                        m_history_count = 0u;
+                        m_history_cursor = 0u;
+                    }
+                }
+                m_current_n = std::clamp(m_current_n, 1u, max_gen);
+                out.switched = (m_current_n != out.prev_num_generated);
+                out.num_generated = m_current_n;
+                out.base_fps = (m_ema_load_us > 1000.0) ? (1000000.0 / m_ema_load_us) : 60.0;
+                out.effective_target_fps = eff_target;
+                return out;
+            }
         }
 
         const double base_fps = (m_ema_load_us > 1000.0) ? (1000000.0 / m_ema_load_us) : 60.0;
@@ -406,16 +518,18 @@ public:
         std::uint32_t desired_n = static_cast<std::uint32_t>(desired_mult - 1);
 
         // 限帧主导且已触顶达标（eff_target <= eff_cap 恒成立）时，严禁继续升倍压低基帧率。
-        if (cap_dominant && active_cap_fps > 0u)
+        if (cap_dominant && eff_cap_u > 0u)
             desired_n = std::min(desired_n, m_current_n);
 
-        out.prev_num_generated = m_current_n;
         if (desired_n != m_current_n)
         {
+            m_probe_headroom_frames = 0u;
             if (desired_n == m_pending_n)
             {
                 if (++m_stable_frames >= kStableThreshold)
                 {
+                    if (desired_n > m_current_n)
+                        m_probe_wait_frames = kBaseProbeThreshold;
                     m_current_n = desired_n;
                     m_stable_frames = 0u;
                     out.switched = true;
@@ -430,6 +544,35 @@ public:
         else
         {
             m_stable_frames = 0u;
+            // 2) 限帧主导下持续有充足余量时试降一档（从重载回到轻载的自动恢复路径）：
+            //    要求扣除主动睡眠后的活跃耗时 <= 降一档目标周期 * 0.92（8% 滞回余量），并持续满冷却帧数。
+            if (cap_dominant && eff_cap_u > 0u && m_current_n > 1u && m_has_cap_sample)
+            {
+                const double lower_cap_period =
+                    SoftLowLatencyController::compute_cap_source_period_us(eff_cap_u, m_current_n);
+                if (lower_cap_period > 1000.0 && m_last_cap_active_us <= lower_cap_period * 0.92)
+                {
+                    if (++m_probe_headroom_frames >= m_probe_wait_frames)
+                    {
+                        m_probe_from_n = m_current_n;
+                        --m_current_n;
+                        m_probe_active = true;
+                        m_probe_cap_fps = eff_cap_u;
+                        m_probe_verify_frames = 0u;
+                        m_probe_fail_frames = 0u;
+                        m_probe_headroom_frames = 0u;
+                        out.switched = true;
+                    }
+                }
+                else
+                {
+                    m_probe_headroom_frames = 0u;
+                }
+            }
+            else
+            {
+                m_probe_headroom_frames = 0u;
+            }
         }
 
         out.num_generated = m_current_n;
@@ -440,6 +583,8 @@ public:
 
     std::uint32_t current_num_generated() const noexcept { return m_current_n; }
     double ema_load_us() const noexcept { return m_ema_load_us; }
+    bool is_probing_down() const noexcept { return m_probe_active; }
+    std::uint32_t probe_wait_frames() const noexcept { return m_probe_wait_frames; }
 
 private:
     std::uint32_t m_current_n = 1u;
@@ -449,6 +594,15 @@ private:
     double m_history[kWindowSize] {};
     std::uint32_t m_history_count = 0u;
     std::uint32_t m_history_cursor = 0u;
+    double m_last_cap_active_us = 0.0;
+    bool m_has_cap_sample = false;
+    bool m_probe_active = false;
+    std::uint32_t m_probe_from_n = 1u;
+    std::uint32_t m_probe_cap_fps = 0u;
+    std::uint32_t m_probe_verify_frames = 0u;
+    std::uint32_t m_probe_fail_frames = 0u;
+    std::uint32_t m_probe_headroom_frames = 0u;
+    std::uint32_t m_probe_wait_frames = kBaseProbeThreshold;
 };
 
 } // namespace xefg_native
